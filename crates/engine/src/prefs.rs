@@ -1,3 +1,5 @@
+use vectorcraft_doc::{DocSetup, GridSize, setup::GRID_COLOR_PRESETS};
+
 use super::{Color, EyedropperOptions, PathfinderOptions, Value, cmd};
 
 /// Where new art goes (Illustrator's drawing modes, Shift+D cycles).
@@ -97,6 +99,11 @@ pub struct Prefs {
     /// Artboard Options › Update While Dragging: the area outside the artboards stays darker while
     /// the Artboard tool moves or resizes an artboard; off, it draws as usual until the drag ends.
     pub artboard_update_while_dragging: bool,
+    /// Use the application checkerboard colors and size for a visible transparency grid.
+    pub transparency_grid_override: bool,
+    pub transparency_grid_size: GridSize,
+    pub transparency_grid_color1: String,
+    pub transparency_grid_color2: String,
     /// General › Display Print Size at 100% Zoom (on by default): 100% shows an inch of the
     /// document in an inch of the display. A preferences file without the key reads as on.
     pub display_print_size: bool,
@@ -108,10 +115,17 @@ pub struct Prefs {
     pub zoom_with_mouse_wheel: bool,
     /// While Zoom with Mouse Wheel is off, Cmd/Ctrl-wheel scrolls sideways instead of zooming.
     pub ctrl_wheel_scrolls_sideways: bool,
+    /// General › Alt Key Selects the Menu Bar (off by default; Windows and Linux). On, a lone Alt press
+    /// gives the window's menu bar the keyboard, except while the canvas has it, and Alt with a
+    /// letter opens its menu. Off, F10 and clicks still reach the menus, and a shortcut bound to Alt
+    /// with a letter still runs. A preferences file without the key reads as off.
+    pub alt_selects_menu_bar: bool,
     /// A horizontal drag on a numeric field or its label steps its value (#400).
     pub scrub_numeric_fields: bool,
     /// A two-finger rotation on a Mac trackpad turns the view about the pointer once it reaches 5°.
     pub trackpad_rotate_view: bool,
+    /// Space pans with pointer motion alone instead of requiring a drag, off by default.
+    pub pan_with_space_without_click: bool,
     /// A single-key tool shortcut held down chooses its tool until the key is let go, and then the
     /// tool active before comes back; a quick press chooses the tool for good.
     pub hold_tool_keys: bool,
@@ -122,6 +136,9 @@ pub struct Prefs {
     /// Seconds a key with a hold shortcut must stay down before the hold shortcut runs (Hold
     /// Shortcut Delay, 0.2 to 1.0). VectorCraft's own default, 0.35.
     pub key_hold_delay: f64,
+    /// Escape Deselects (VectorCraft's own, off by default): a plain Escape that has nothing else
+    /// to end (a tool's edit, a drag, a mode, a rotated view or a full screen mode) deselects.
+    pub escape_deselects: bool,
     /// With View › Show Bounding Box on, the bounding box stays visible while a drag moves the
     /// selection, and the shape tools that show it draw it around the shape being drawn. Off (the
     /// default), it hides during a move and while a shape is drawn, except that a Selection tool
@@ -139,8 +156,15 @@ pub struct Prefs {
     pub select_inside_unfilled_shapes: bool,
     pub snap_to_point_tolerance: f64,
     pub ctrl_click_selects_behind: bool,
+    pub keep_drawing_tool_during_selection_hold: bool,
     pub zoom_to_selection: bool,
     pub move_locked_with_artboard: bool,
+    /// Selection & Anchor Display › Keep Handle Angles When Reshaping Segments: the default of the
+    /// `keepAngles` param of `path.reshapeSegment` and `object.blend.spine.reshapeSegment` (a curved
+    /// segment dragged with Direct Selection, the Anchor Point tool or the Pen with Alt). On, both handles keep their
+    /// directions and only change length; a handle pushed through its anchor makes that anchor a
+    /// corner. Shift overrides this with perpendicular bending. Off (the default), they move with the drag.
+    pub reshape_keeps_handle_angles: bool,
     pub anchor_size: u32,
     pub handle_style: String,
     pub highlight_anchors_on_hover: bool,
@@ -157,6 +181,10 @@ pub struct Prefs {
     pub type_selection_by_path_only: bool,
     pub font_names_in_english: bool,
     pub auto_size_area_type: bool,
+    /// Keep Point Type in Place When Changing Alignment (VectorCraft's own, off by default): the
+    /// alignment buttons and shortcuts and the Paragraph panel's Reset Panel move point type so its
+    /// longest line stays where it is (`text.setStyle`'s `keepPosition`); off, it stays on its anchor.
+    pub keep_point_type_in_place: bool,
     pub font_preview: bool,
     /// Type › Show samples on white: the font menus draw each family's sample in dark type on a
     /// white area in every brightness (off by default).
@@ -210,6 +238,7 @@ pub struct Prefs {
     pub spacing_guides: bool,
     pub distance_guides: bool,
     pub snap_to_last_location: bool,
+    pub force_snap_to_grid: bool,
     pub snapping_tolerance: f64,
     pub snap_tangent: bool,
     pub snap_perpendicular: bool,
@@ -239,7 +268,7 @@ pub struct Prefs {
     /// User Interface › Accent Color: the colour of what is on, chosen or focused.
     pub ui_accent: String,
     /// User Interface › Color Scheme: "modern" (with the accent above) or "classic" (neutral
-    /// greys and a blue accent).
+    /// greys and a blue accent, the default).
     pub ui_color_scheme: String,
     pub canvas_color: String,
     /// User Interface > Show Artboard Shadows: draw the shadow around each artboard in normal Preview.
@@ -253,6 +282,9 @@ pub struct Prefs {
     pub ui_tool_icons: String,
     pub open_documents_as_tabs: bool,
     pub large_tabs: bool,
+    /// User Interface › Document Tabs › Regular-Width Tab Titles. Off by default. This changes standard-size tab titles
+    /// to the semibold label face on builds that embed the condensed tab-title face.
+    pub regular_width_tab_titles: bool,
     pub ui_scaling: f64,
     pub scale_cursor_with_ui: bool,
     /// UI language: `auto` (follow the system locale) or a language code such as `en`, `zh-hant`.
@@ -312,6 +344,8 @@ pub struct Prefs {
     /// machine lacks is drawn in the file's own glyphs (on by default); off, it is set in the
     /// fallback font with the missing-font warning (#4568).
     pub pdf_import_embedded_fonts: bool,
+    /// File Handling › Use standard sizing when opening SVG files.
+    pub svg_import_standard_sizing: bool,
     /// File Handling › Display Bitmaps as Anti-aliased Images in Pixel Preview: smooths images
     /// (except images marked pixelated, such as envelope images made with Anti-Alias off) while Pixel Preview draws its own pixel raster (the view zoomed above one screen pixel per
     /// document pixel and the region within the largest texture side); otherwise
@@ -323,13 +357,17 @@ pub struct Prefs {
     /// raster; while it does, `anti_aliased_bitmaps` applies.
     pub smooth_bitmaps: bool,
     pub update_links: String,
-    /// PDF Text: what the text of a PDF, `.ai` or `.ait` file opened or placed from the app
-    /// becomes when the open or place does not say (`text`: editable type in the file's fonts;
-    /// `outlines`: the glyph outlines the file draws). The Import PDF dialog starts from it and
-    /// keeps the choice it confirms.
+    /// PDF Text: what the text of a PDF opened, or placed embedded, from the app becomes when the
+    /// open or place does not say (`text`: editable type in the file's fonts; `outlines`: the glyph
+    /// outlines the file draws). The app sends it as `textAsDefault`, which does not apply to `.ai`
+    /// or `.ait` files, to a PDF saved with an editor's copy of its art or with Preserve Editing, or
+    /// to a linked page. The Import PDF dialog starts from it for a PDF and keeps a choice the user
+    /// picked there.
     pub pdf_text_as: String,
     // Clipboard Handling
     pub copy_as_svg: bool,
+    /// On Copy: PDF: Copy and Cut also give other apps a PDF of the art (on by default). Saved
+    /// preferences keep the value they were saved with.
     pub copy_as_pdf: bool,
     pub copy_aicb: bool,
     pub aicb_mode: String,
@@ -437,9 +475,14 @@ pub struct Prefs {
     /// Preferences dialog field: resetting the preferences keeps it; `print.presets.*` edit it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub print_presets: Vec<cmd::printpresets::PrintPreset>,
+    /// The paper (`media`, `width`, `height`) that `print.setup` kept last, from the Print dialog's
+    /// Print or Done or a script: a document with no print settings of its own opens Print on it.
+    /// Not a Preferences dialog field.
+    #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
+    pub last_print_paper: serde_json::Map<String, serde_json::Value>,
     /// Constrain Width and Height Proportions: the link between W and H in the Transform panel,
     /// the Properties panel and the Control bar (their size fields pass `proportional` to
-    /// `object.setBounds`).
+    /// `object.setBounds`), and in the Pattern Options panel (to `pattern.options`).
     pub constrain_proportions: bool,
     /// One Corner Radius field sets every corner of a live rectangle (off: a field per corner).
     pub single_corner_radius: bool,
@@ -533,6 +576,20 @@ fn is_zero(v: &u32) -> bool {
 }
 
 impl Prefs {
+    /// The screen checkerboard appearance for a document. Visibility is its own View setting.
+    pub fn transparency_grid_appearance(&self, setup: &DocSetup) -> (GridSize, [Color; 2]) {
+        if self.transparency_grid_override {
+            (self.transparency_grid_size, Self::transparency_grid_colors([&self.transparency_grid_color1, &self.transparency_grid_color2]))
+        } else {
+            (setup.grid_size, setup.grid_colors)
+        }
+    }
+
+    /// Read the preference colors for drawing, also when the saved settings contain a malformed color.
+    pub fn transparency_grid_colors(colors: [&str; 2]) -> [Color; 2] {
+        std::array::from_fn(|i| Color::from_hex(colors[i]).unwrap_or(GRID_COLOR_PRESETS[0].1[i]))
+    }
+
     /// Update tool settings saved by an earlier version to [`TOOL_SETTINGS_VERSION`], once. Before
     /// version 1, leaving the Shape Builder saved its `pickColorFrom` whether or not it was
     /// changed, so a saved `artwork` becomes `swatches`. Without tool settings, nothing changes; a
@@ -562,6 +619,18 @@ impl Prefs {
         }
         let mut out = if p.is_object() { p.clone() } else { serde_json::json!({}) };
         out["embeddedFonts"] = serde_json::json!(false);
+        out
+    }
+
+    /// Supplies missing file import preferences while keeping explicit command params.
+    pub fn with_open_import_choices(&self, p: &serde_json::Value) -> serde_json::Value {
+        let mut out = self.with_pdf_font_choice(p);
+        if self.svg_import_standard_sizing && out.get("svgSizing").is_none_or(serde_json::Value::is_null) {
+            if !out.is_object() {
+                out = serde_json::json!({});
+            }
+            out["svgSizing"] = serde_json::json!("standard");
+        }
         out
     }
 
@@ -599,6 +668,10 @@ impl Default for Prefs {
             type_glyph_bounds: false,
             fade_region_outside_artboard: true,
             artboard_update_while_dragging: true,
+            transparency_grid_override: false,
+            transparency_grid_size: GridSize::default(),
+            transparency_grid_color1: GRID_COLOR_PRESETS[0].1[0].to_hex(),
+            transparency_grid_color2: GRID_COLOR_PRESETS[0].1[1].to_hex(),
             display_print_size: true,
             double_click_to_isolate: true,
             transform_pattern_tiles: false,
@@ -606,11 +679,14 @@ impl Default for Prefs {
             scale_strokes: false,
             zoom_with_mouse_wheel: false,
             ctrl_wheel_scrolls_sideways: true,
+            alt_selects_menu_bar: false,
             scrub_numeric_fields: true,
             trackpad_rotate_view: true,
+            pan_with_space_without_click: false,
             hold_tool_keys: true,
             hold_shortcuts: false,
             key_hold_delay: KEY_HOLD_DELAY,
+            escape_deselects: false,
             bounding_box_while_moving_and_drawing: false,
             paste_offset: 10.0,
             selection_tolerance: 3.0,
@@ -619,8 +695,10 @@ impl Default for Prefs {
             select_inside_unfilled_shapes: false,
             snap_to_point_tolerance: 2.0,
             ctrl_click_selects_behind: true,
+            keep_drawing_tool_during_selection_hold: false,
             zoom_to_selection: true,
             move_locked_with_artboard: false,
+            reshape_keeps_handle_angles: false,
             anchor_size: 3,
             handle_style: s("solid"),
             highlight_anchors_on_hover: true,
@@ -636,6 +714,7 @@ impl Default for Prefs {
             type_selection_by_path_only: false,
             font_names_in_english: true,
             auto_size_area_type: false,
+            keep_point_type_in_place: false,
             font_preview: true,
             font_samples_on_white: false,
             font_preview_size: s("medium"),
@@ -673,6 +752,7 @@ impl Default for Prefs {
             spacing_guides: true,
             distance_guides: true,
             snap_to_last_location: false,
+            force_snap_to_grid: true,
             snapping_tolerance: 4.0,
             snap_tangent: true,
             snap_perpendicular: true,
@@ -687,7 +767,7 @@ impl Default for Prefs {
             scratch_secondary: s("None"),
             ui_brightness: s("mediumDark"),
             ui_accent: s("coral"),
-            ui_color_scheme: s("modern"),
+            ui_color_scheme: s("classic"),
             canvas_color: s("matchUi"),
             show_artboard_shadows: true,
             auto_collapse_icon_panels: false,
@@ -695,6 +775,7 @@ impl Default for Prefs {
             ui_tool_icons: s("classic"),
             open_documents_as_tabs: true,
             large_tabs: false,
+            regular_width_tab_titles: false,
             ui_scaling: 1.0,
             scale_cursor_with_ui: false,
             interface_language: s("auto"),
@@ -719,12 +800,13 @@ impl Default for Prefs {
             recent_files_count: 20,
             low_res_proxy_eps: false,
             pdf_import_embedded_fonts: true,
+            svg_import_standard_sizing: false,
             anti_aliased_bitmaps: false,
             smooth_bitmaps: true,
             update_links: s("askWhenModified"),
             pdf_text_as: s("text"),
             copy_as_svg: true,
-            copy_as_pdf: false,
+            copy_as_pdf: true,
             copy_aicb: false,
             aicb_mode: s("preserveAppearance"),
             paste_text_formatting: s("keep"),
@@ -761,6 +843,7 @@ impl Default for Prefs {
             native_save_options: serde_json::Map::new(),
             web_export_settings: None,
             print_presets: vec![],
+            last_print_paper: serde_json::Map::new(),
             constrain_proportions: false,
             single_corner_radius: true,
             transform_panel_patterns: "default".to_string(),

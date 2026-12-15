@@ -1,6 +1,7 @@
 //! Untrusted files never crash the app: garbage, truncated, mutated and hostile SVG, PDF, DXF and HP-GL input,
 //! mutated raster images (Photoshop documents and JPEG XL images among them) placed with File → Place, Photoshop documents' slices (damaged or cut short) opened and placed, and swatch (`.vcswatches`, `.gpl`, `.ase`), graphic style (`.vcstyles`), flattener preset
-//! (`.vcflattener`) and export preset (`.vcexportpresets`) libraries, shortcut sets and action sets other apps save as text (`.kys`, `.aia`), and native files (compressed, damaged, saved for older versions),
+//! (`.vcflattener`) and export preset (`.vcexportpresets`) libraries, shortcut sets and action sets other apps save as text (`.kys`, `.aia`), and native files (compressed, damaged, saved for older versions,
+//! also as their embedded preview is read for thumbnails),
 //! must load as an error or as a document that then renders and exports, without a panic; nor may
 //! bitmaps, PDF and text pasted from other apps, nor EMF and WMF pictures (damaged files, records
 //! of every kind with random contents) opened, placed or pasted, nor PICT pictures (damaged files,
@@ -1340,6 +1341,62 @@ proptest! {
             Ok(art) => prop_assert!(!refused && art, "{what}: opened (its art read: {art})"),
             Err(e) => prop_assert!(refused && e.contains(why), "{what}: {e}"),
         }
+    }
+}
+
+/// A 4 × 4 gray (`n` 1) or RGB JPEG.
+fn small_jpeg(n: usize) -> Vec<u8> {
+    use vectorcraft_render::encode::jpeg::{ColorModel, JpegOptions, encode};
+    let color_model = if n == 1 { ColorModel::Gray } else { ColorModel::Rgb };
+    let px: Vec<u8> = (0..16 * n).map(|i| (i * 37) as u8).collect();
+    encode(&px, 4, 4, 80, None, &JpegOptions { color_model, embed_icc: false, ..JpegOptions::default() }).unwrap()
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    /// A `DCTDecode` image in any color space, with or without a profile, mask or Decode array,
+    /// holding a JPEG of either component count or a cut-short one, is imported and saved again
+    /// without a panic.
+    #[test]
+    fn pdf_jpeg_images_in_any_color_space_never_panic(
+        space in prop::sample::select(vec![
+            "/DeviceRGB", "/DeviceGray", "/DeviceCMYK", "[/CalRGB << /WhitePoint [0.95 1 1.09] >>]", "[/CalGray << /WhitePoint [0.95 1 1.09] >>]",
+            "[/ICCBased 6 0 R]", "[/Lab << /WhitePoint [0.95 1 1.09] >>]", "[/Indexed /DeviceRGB 1 <ff000000ff00>]", "/Nonsense", "[]",
+        ]),
+        n in prop::sample::select(vec![1u8, 3, 4, 0]),
+        profile in prop::sample::select(vec!["gray", "rgb", "cut short", "garbage", "empty"]),
+        components in prop::sample::select(vec![1usize, 3]),
+        cut in prop::option::of(0usize..400),
+        extra in prop::sample::select(vec!["", "/SMask 7 0 R", "/SMask 8 0 R", "/Mask [0 255 0 255 0 255]", "/Mask 7 0 R", "/Decode [1 0 1 0 1 0]", "/Decode [1 0]", "/SMask 5 0 R"]),
+    ) {
+        let icc = match profile {
+            "gray" => vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::GRAY).unwrap().to_vec(),
+            "rgb" => vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::WIDE_GAMUT_RGB).unwrap().to_vec(),
+            "cut short" => vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::WIDE_GAMUT_RGB).unwrap()[..200].to_vec(),
+            "garbage" => (0..300u32).map(|i| (i * 7) as u8).collect(),
+            _ => vec![],
+        };
+        let mut jpeg = small_jpeg(components);
+        if let Some(c) = cut {
+            jpeg.truncate(c);
+        }
+        let stream = |dict: &str, data: &[u8]| {
+            let mut s = format!("<< {dict} /Length {} >>\nstream\n", data.len()).into_bytes();
+            s.extend_from_slice(data);
+            s.extend_from_slice(b"\nendstream");
+            s
+        };
+        let mask = "/Type /XObject /Subtype /Image /Width 2 /Height 2 /BitsPerComponent 8 /ColorSpace /DeviceGray";
+        let more = [
+            stream(&format!("/Type /XObject /Subtype /Image /Width 4 /Height 4 /BitsPerComponent 8 /Filter /DCTDecode /ColorSpace {space} {extra}"), &jpeg),
+            stream(&format!("/N {n}"), &icc),
+            stream(mask, &[0, 128, 255, 64]),
+            stream(&format!("{mask} /Matte [0 0 0]"), &[0, 128, 255, 64]),
+        ];
+        let pdf = handmade_pdf_with("q 50 0 0 50 10 10 cm /Im0 Do Q q 20 0 0 20 70 70 cm /Im0 Do Q", "<< /XObject << /Im0 5 0 R >> >>", "[0 0 100 100]", &more);
+        let what = format!("{space} N {n} ({profile}), a {components}-component JPEG cut at {cut:?}, {extra}");
+        survive(&what, || vectorcraft_pdf::import(&pdf).ok())?;
     }
 }
 
@@ -3157,8 +3214,79 @@ proptest! {
         }
         let _ = vectorcraft_format::sniff(&bytes);
         let _ = vectorcraft_format::preview(&bytes);
+        preview_thumbnail(&bytes)?;
         survive("mutated native file", || vectorcraft_engine::cmd::fileio::load("x.vectorcraft", &bytes).ok().map(|l| l.doc))?;
     }
+
+    /// Damaged native files carrying a preview, as their thumbnail is read from it: flipped bytes
+    /// and cuts anywhere, the embedded PNG's included (inline, and after the JSON in v4).
+    #[test]
+    fn preview_thumbnails_read_mutated_files_without_panicking(which in 0usize..5, cut in 0usize..40_000, edits in prop::collection::vec((0usize..40_000, any::<u8>()), 0..10), tail in any::<bool>()) {
+        let mut bytes = previewed_samples()[which].clone();
+        let n = bytes.len();
+        for &(at, b) in &edits {
+            // Half the cases hit the end of the file: the PNG after the JSON.
+            let at = if tail { n - 1 - at % n.min(16_000) } else { at % n };
+            bytes[at] = b;
+        }
+        // The tail cases keep the whole file, so the damaged PNG is what gets read.
+        if !tail {
+            bytes.truncate(cut.max(2));
+        }
+        preview_thumbnail(&bytes)?;
+    }
+}
+
+/// The rich document saved with an embedded preview: a small one and a large one, in the JSON as
+/// VectorCraft writes it (uncompressed and compressed), and the large one kept after the JSON as
+/// another writer may keep it (v4, uncompressed and compressed).
+fn previewed_samples() -> &'static [Vec<u8>; 5] {
+    use vectorcraft_format::{BLOB_MAGIC, SaveOptions, save_with};
+    static SAMPLES: std::sync::OnceLock<[Vec<u8>; 5]> = std::sync::OnceLock::new();
+    SAMPLES.get_or_init(|| {
+        let png = |w: u32, h: u32| {
+            // Noise, so the PNG stays large (past INLINE_MAX) when it is the big one.
+            let img = image::RgbImage::from_fn(w, h, |x, y| {
+                let v = (x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503)).wrapping_mul(2_246_822_519);
+                image::Rgb([(v >> 24) as u8, (v >> 16) as u8, (v >> 8) as u8])
+            });
+            let mut out = Vec::new();
+            img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
+            out
+        };
+        let (small, big) = (png(16, 8), png(96, 96));
+        assert!(big.len() > vectorcraft_format::INLINE_MAX);
+        let d = rich_doc();
+        let save =
+            |preview: &Vec<u8>, compress| save_with(&d, &SaveOptions { preview: Some(preview.clone()), compress, ..SaveOptions::default() }).unwrap();
+        // Saved without a preview, then given one after the data that follows the JSON.
+        let mut after = save_with(&d, &SaveOptions { version: 4, ..SaveOptions::default() }).unwrap();
+        let tail = match after.windows(BLOB_MAGIC.len()).position(|w| w == BLOB_MAGIC) {
+            Some(at) => after.len() - at - BLOB_MAGIC.len(),
+            None => {
+                after.extend_from_slice(BLOB_MAGIC);
+                0
+            }
+        };
+        let field = format!("{{\"preview\":{{\"mime\":\"image/png\",\"blob\":[{tail},{}]}},", big.len());
+        assert_eq!(after.first(), Some(&b'{'));
+        after.splice(0..1, field.bytes());
+        after.extend_from_slice(&big);
+        assert_eq!(vectorcraft_format::preview_checked(&after).unwrap(), Some(big.clone()));
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gz, &after).unwrap();
+        let after_gz = gz.finish().unwrap();
+        assert_eq!(vectorcraft_format::preview_checked(&after_gz).unwrap(), Some(big.clone()));
+        [save(&small, false), save(&big, false), save(&big, true), after, after_gz]
+    })
+}
+
+/// A thumbnail read from the embedded preview with the bounded extractor.
+fn preview_thumbnail(bytes: &[u8]) -> Result<(), TestCaseError> {
+    catch_quiet(|| {
+        let _ = vectorcraft_quicklook::thumbnail(bytes, 128.0, 96.0);
+    })
+    .map_err(|msg| TestCaseError::fail(format!("preview thumbnail: panicked: {msg}")))
 }
 
 // ---------- generated art objects' saved fields ----------
@@ -4419,6 +4547,51 @@ proptest! {
     }
 }
 
+// ---------- PostScript Printer Descriptions ----------
+
+/// A PPD with quoted values over several lines, translations, comments and an imageable area.
+const PPD_SAMPLE: &str = "*PPD-Adobe: \"4.3\"\n*% A comment\n*NickName: \"Fuzz Setter\"\n*LanguageLevel: \"2\"\n*DefaultResolution: 600x1200dpi\n\
+    *OpenUI *PageSize/Media Size: PickOne\n*DefaultPageSize: Letter\n*PageSize Letter/US Letter: \"<</PageSize[612 792]>>\nsetpagedevice\"\n*End\n\
+    *PageSize A4/A4: \"<</PageSize [595 842]>>setpagedevice\"\n*CloseUI: *PageSize\n*ImageableArea Letter/US Letter: \"18 36 570 720\"\n\
+    *ImageableArea A4: \"12 12 583 830\"\n*PaperDimension Letter/US Letter: \"612 792\"\n";
+
+/// Read the PPD `bytes`; when it reads, lay out and print a job on each of its page sizes.
+fn ppd(what: &str, bytes: &[u8]) -> Result<(), TestCaseError> {
+    let read = catch_quiet(|| vectorcraft_eps::parse_ppd(bytes).ok()).map_err(|msg| TestCaseError::fail(format!("{what}: panicked: {msg}")))?;
+    let Some(read) = read else { return Ok(()) };
+    let dir = vectorcraft_testkit::TempDir::new("fuzz-ppd");
+    let path = dir.join("fixture.ppd");
+    std::fs::write(&path, bytes).unwrap();
+    let path = path.to_string_lossy().into_owned();
+    let mut s = rich_session();
+    let _ = no_panic(s.execute("print.ppd", &json!({"path": path})));
+    for size in read.page_sizes.iter().take(4) {
+        let settings = json!({"ppd": {"path": path, "pageSize": size.name}, "scaling": "fit"});
+        let _ = no_panic(s.execute("print.preview", &json!({"settings": settings})));
+        let _ = no_panic(s.execute("file.print", &json!({"format": "postscript", "dataFormat": "binary", "settings": settings})));
+    }
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    #[test]
+    fn ppd_garbage_never_panics(bytes in prop::collection::vec(any::<u8>(), 0..600), head in prop::sample::select(vec!["", "*PPD-Adobe: \"4.3\"\n", "*PPD-Adobe: \"4.3\"\n*PageSize X/Y: \""])) {
+        let mut data = head.as_bytes().to_vec();
+        data.extend(bytes);
+        ppd("ppd garbage", &data)?;
+    }
+
+    #[test]
+    fn mutated_ppds_never_panic(
+        cut in 0usize..2_000,
+        edits in prop::collection::vec((0usize..2_000, prop::sample::select(vec!['"', '*', '%', ':', '/', '\n', '\r', ' ', '[', ']', '-', '0', '9', '.', 'e', 'x'])), 0..12),
+    ) {
+        ppd("mutated ppd", mutate_text(PPD_SAMPLE, cut, &edits).as_bytes())?;
+    }
+}
+
 // ---------- perspective grid presets files ----------
 
 /// Import perspective grid presets from `data`, then apply each one and draw on its grid.
@@ -4560,12 +4733,7 @@ fn meshes_text() -> &'static str {
             let pts = grid_points(r, rows, cols);
             let handles = smooth_handles(rows, cols, &pts);
             let width = cols as usize + 1;
-            let points = pts
-                .iter()
-                .zip(handles)
-                .enumerate()
-                .map(|(i, (p, h))| MeshPoint { p: *p, color: color(i / width), opacity: 1.0, handles: h })
-                .collect();
+            let points = pts.iter().zip(handles).enumerate().map(|(i, (p, h))| MeshPoint::new(*p, color(i / width), 1.0, h)).collect();
             GradientMesh { rows, cols, points }
         };
         let mut doc = Document::new(300.0, 200.0);
@@ -5792,10 +5960,24 @@ proptest! {
         // How many objects C's look reached, what applying it answered, and whether that look is
         // C's red 2 pt stroke with no fill.
         let (mut styled, mut applied, mut red_stroke) = (0, Value::Null, false);
+        let expects_pattern = ops.iter().any(|(op, paint)| *paint && (op.ends_with(" p") || op.ends_with(" P")));
+        let mut rejected_incomplete_pattern = false;
+        let mut load_error = None;
         survive("one-paint styles applied", || {
             let mut s = rich_session();
             let p = json!({"dataBase64": vectorcraft_format::base64_encode(&file), "name": "fuzz.ai"});
-            let library = no_panic(s.execute("graphicStyle.loadLibrary", &p)).ok()?["library"].clone();
+            let before = s.doc().ok()?.doc.clone();
+            let library = match no_panic(s.execute("graphicStyle.loadLibrary", &p)) {
+                Ok(loaded) => loaded["library"].clone(),
+                Err(error) => {
+                    rejected_incomplete_pattern = expects_pattern
+                        && matches!(&error, vectorcraft_engine::EngineError::BadParams { cmd, msg }
+                            if cmd == "graphicStyle.loadLibrary" && msg.contains("`A`") && vectorcraft_eps::is_graphic_style_tile_loss(msg))
+                        && std::sync::Arc::ptr_eq(&before, &s.doc().ok()?.doc);
+                    load_error = Some(error);
+                    return None;
+                }
+            };
             no_panic(s.execute("select.all", &json!({}))).ok()?;
             // Every style is added and the first one, A when it reads, applied; then C is applied.
             let _ = no_panic(s.execute("graphicStyle.addFromLibrary", &json!({"library": library, "apply": true})));
@@ -5810,9 +5992,10 @@ proptest! {
             }
             Some(d)
         })?;
-        // Text that isn't a paint operator can leave a string or a comment open over the style list.
-        if ops.iter().all(|(_, paint)| *paint) {
-            prop_assert!(applied["applied"].is_string() && red_stroke && styled > 0, "the stroke style wasn't applied: {applied}");
+        // Unreadable patterns must be reported when loading a library. Other paint-only libraries
+        // must still apply C. Arbitrary text may leave a string or comment open over the style list.
+        if ops.iter().all(|(_, paint)| *paint) && !rejected_incomplete_pattern {
+            prop_assert!(applied["applied"].is_string() && red_stroke && styled > 0, "the stroke style wasn't applied: {applied}; load error: {load_error:?}");
         }
     }
 

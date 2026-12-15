@@ -35,7 +35,7 @@ use craft_geom::{Anchor, BezPath, Point, Vec2};
 use serde_json::json;
 use vectorcraft_doc::{NodeId, NodeKind};
 
-use crate::direct::hit_handle;
+use crate::direct::hit_handle_over;
 use crate::draw2::{AnchorTool, editable_anchor_owners, shown_anchor_owners, shown_paths};
 use crate::guides::{DrawSnap, Leave};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
@@ -230,7 +230,7 @@ fn pick_endpoint(first: Option<Point>, last: Point, p: Point, tol: f64, tie: End
 fn alt_converts(cx: &ToolContext, p: Point, m: Mods) -> bool {
     let point = cx.point_tol();
     m.alt
-        && (hit_handle(cx, p, point).is_some()
+        && (hit_handle_over(cx, p, point, || shown_anchor_owners(cx)).is_some()
             || crate::draw2::anchor_in(cx, shown_anchor_owners(cx), p, point).is_some()
             || crate::draw2::segment_in(cx, shown_anchor_owners(cx), p, cx.pick_tol()).is_some())
 }
@@ -239,7 +239,8 @@ fn alt_converts(cx: &ToolContext, p: Point, m: Mods) -> bool {
 /// end or an anchor, the Reshape Segment cursor over a segment.
 fn alt_cursor(cx: &ToolContext, p: Point) -> Cursor {
     let point = cx.point_tol();
-    if hit_handle(cx, p, point).is_some() || crate::draw2::anchor_in(cx, shown_anchor_owners(cx), p, point).is_some() {
+    if hit_handle_over(cx, p, point, || shown_anchor_owners(cx)).is_some() || crate::draw2::anchor_in(cx, shown_anchor_owners(cx), p, point).is_some()
+    {
         Cursor::AnchorPoint
     } else {
         Cursor::ReshapeSegment
@@ -536,8 +537,12 @@ impl Tool for PenTool {
             // The segment a click at `h` adds, if any: it leaves the last anchor along its outgoing
             // handle and arrives at the anchor the click ends it on, with that anchor's handle.
             let raw = self.hover_raw.unwrap_or(h);
-            let segment =
-                if cx.pen_rubber_band || cx.measurement_labels { click_end(cx, (id, si, first, last), raw, h, self.hover_mods) } else { None };
+            let angle_guides = cx.smart_guides && cx.alignment_guides;
+            let segment = if cx.pen_rubber_band || cx.measurement_labels || angle_guides {
+                click_end(cx, (id, si, first, last), raw, h, self.hover_mods)
+            } else {
+                None
+            };
             if cx.pen_rubber_band
                 && let Some((end, end_h)) = segment
             {
@@ -549,6 +554,14 @@ impl Tool for PenTool {
                     bp.line_to(end);
                 }
                 o.push(Overlay::Path { path: bp, color: cx.doc.layer_color(id), width: 1.0, dashed: false });
+            }
+            if angle_guides
+                && let Some((end, end_handle)) = segment
+                && out.distance(last) <= 1e-9
+                && end_handle.distance(end) <= 1e-9
+                && let Some(lines) = self.snap.parallel_edge(cx, last, end)
+            {
+                o.extend(lines);
             }
             if cx.measurement_labels
                 && let Some((end, _)) = segment

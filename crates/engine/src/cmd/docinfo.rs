@@ -322,6 +322,10 @@ fn repeat_entry(d: &Document, n: &Node, spec: &RepeatSpec) -> (Value, (String, S
             entry["type"] = json!("mirror");
             count(instances, "instance", "instances")
         }
+        RepeatKind::Repeater(_) => {
+            entry["type"] = json!("repeater");
+            count(instances, "copy", "copies")
+        }
         RepeatKind::Grid { rows, cols, .. } => {
             // `repeat_transforms` clamps the rows and columns the same way.
             let (rows, cols) = ((*rows).clamp(1, 500), (*cols).clamp(1, 500));
@@ -767,7 +771,7 @@ fn closed_path_area(path: &craft_geom::PathData, rule: craft_geom::FillRule) -> 
     if closed.subpaths.is_empty() {
         return 0.0;
     }
-    let a = vectorcraft_pathops::area(&closed, rule);
+    let a = craft_pathops::area(&closed, rule);
     if a.is_finite() && a > 0.0 { a } else { 0.0 }
 }
 

@@ -22,6 +22,7 @@ pub const TOOL_GROUPS: &[&[ToolInfo]] = &[
     &[
         t("directSelection", "Direct Selection Tool", Some("A"), "tool-direct"),
         t("groupSelection", "Group Selection Tool", None, "tool-group-select"),
+        t("selectByPath", "Select by Path Tool", None, "tool-select-by-path"),
     ],
     &[t("magicWand", "Magic Wand Tool", Some("Y"), "tool-magic-wand")],
     &[
@@ -118,7 +119,7 @@ pub const TOOL_GROUPS: &[&[ToolInfo]] = &[
     &[t("gradient", "Gradient Tool", Some("G"), "tool-gradient")],
     &[t("eyedropper", "Eyedropper Tool", Some("I"), "tool-eyedropper"), t("measure", "Measure Tool", None, "tool-measure")],
     &[t("blend", "Blend Tool", Some("W"), "tool-blend"), t("objectsOnPath", "Objects on Path Tool", None, "tool-objects-on-path")],
-    &[t("dimension", "Dimension Tool", None, "tool-dimension")],
+    &[t("dimension", "Dimension Tool", None, "tool-dimension"), t(crate::connector::ID, "Smart Connector Tool", None, "tool-connector")],
     &[
         t("symbolSprayer", "Symbol Sprayer Tool", Some("Shift+S"), "tool-symbol"),
         t("symbolShifter", "Symbol Shifter Tool", None, "tool-symbol-shifter"),
@@ -166,6 +167,7 @@ pub fn tool_info(id: &str) -> Option<&'static ToolInfo> {
 /// shows on hover.
 const DESCRIPTIONS: &[(&str, &str)] = &[
     ("selection", "Selects whole objects and groups to move, resize or rotate them."),
+    ("selectByPath", "Selects objects touched along a path you drag across them."),
     ("directSelection", "Selects anchor points and path segments to reshape a path."),
     ("pen", "Draws paths point by point, with straight segments and smooth curves."),
     ("curvature", "Draws smooth curves through the points you click."),

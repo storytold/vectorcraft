@@ -530,6 +530,102 @@ fn click(s: &mut Session, tool: &str, p: Point) {
     assert!(!s.in_interaction());
 }
 
+/// Draw the path `d` and click it with `tool` at `p`, then give the type made the text "Slide".
+fn clicked_type(s: &mut Session, d: &str, tool: &str, p: Point) -> NodeId {
+    s.execute("path.create", &json!({ "d": d })).unwrap();
+    click(s, tool, p);
+    let id = *s.doc().unwrap().selection.whole().first().expect("the new type is selected");
+    s.execute("text.setText", &json!({"ids": [id.0], "text": "Slide"})).unwrap();
+    id
+}
+
+/// Where the start bracket stands in the document.
+fn start_point(s: &Session, id: NodeId) -> Point {
+    let path = craft_geom::ArcPath::new(&type_path(s, id));
+    path.at(brackets(s, id).0 * path.len()).0
+}
+
+/// A click beside an open path sets the type on the side of the path clicked, starting at the click,
+/// whichever way the path was drawn. A click on the line keeps the side the path's direction gives,
+/// its left.
+#[test]
+fn a_click_beside_a_path_sets_the_type_on_that_side() {
+    for (d, left_is_above) in [("M100 300 L500 300", true), ("M500 300 L100 300", false)] {
+        for dy in [-2.0, 2.0, 0.0] {
+            let mut s = session();
+            let id = clicked_type(&mut s, d, "type", Point::new(260.0, 300.0 + dy));
+            let above = if dy == 0.0 { left_is_above } else { dy < 0.0 };
+            let ink = ink(&s, id);
+            assert_eq!(ink.center().y < 300.0, above, "{d} {dy}: {ink:?}");
+            assert!(close(start_point(&s, id), Point::new(260.0, 300.0)), "{d} {dy}: {}", start_point(&s, id));
+            // Above, it reads to the right from the click, and below, to the left.
+            assert_eq!(ink.center().x > 260.0, above, "{d} {dy}: {ink:?}");
+        }
+    }
+}
+
+/// On a closed path the type goes outside or inside, as clicked, and on a path with a heavy stroke
+/// the side is the one of its center line.
+#[test]
+fn a_click_outside_or_inside_a_closed_path_sets_the_type_there() {
+    for d in ["M100 200 A100 100 0 1 1 300 200 A100 100 0 1 1 100 200 Z", "M100 200 A100 100 0 1 0 300 200 A100 100 0 1 0 100 200 Z"] {
+        for (y, outside) in [(98.0, true), (102.0, false)] {
+            let mut s = session();
+            let path = s.execute("path.create", &json!({ "d": d })).unwrap()["id"].clone();
+            s.execute("stroke.set", &json!({"ids": [path], "weight": 20})).unwrap();
+            click(&mut s, "typeOnPath", Point::new(200.0, y));
+            let id = *s.doc().unwrap().selection.whole().first().expect("the new type is selected");
+            s.execute("text.setText", &json!({"ids": [id.0], "text": "Slide"})).unwrap();
+            let first = *origins(&s, id).first().unwrap();
+            assert!(first.distance(Point::new(200.0, 100.0)) < 8.0, "{d} {y}: the type starts at the click, {first}");
+            let ink = ink(&s, id);
+            assert_eq!(ink.center().distance(Point::new(200.0, 200.0)) > 100.0, outside, "{d} {y}: {ink:?}");
+        }
+    }
+}
+
+/// Vertical type stands centered on its path, so the side clicked sets the way it reads: down, on
+/// the right of a vertical path.
+#[test]
+fn a_click_beside_a_path_sets_the_way_vertical_type_reads() {
+    for d in ["M300 100 L300 500", "M300 500 L300 100"] {
+        for (dx, down) in [(2.0, true), (-2.0, false)] {
+            let mut s = session();
+            let id = clicked_type(&mut s, d, "verticalTypeOnPath", Point::new(300.0 + dx, 300.0));
+            assert!(text(&s, id).vertical);
+            assert!(close(start_point(&s, id), Point::new(300.0, 300.0)), "{d} {dx}");
+            let o = origins(&s, id);
+            assert_eq!(o.last().unwrap().y > o.first().unwrap().y, down, "{d} {dx}: {o:?}");
+        }
+    }
+}
+
+/// `flip` is part of the one step that makes the type. Left out or false, the type stands on the
+/// left of the path's direction; with area type true is an error that changes nothing, and so is a
+/// value that is not true or false.
+#[test]
+fn create_in_path_takes_the_other_side_with_flip() {
+    let mut s = session();
+    let path = s.execute("path.create", &json!({"d": "M100 300 L500 300"})).unwrap()["id"].clone();
+    let before = history(&s);
+    for bad in [json!({"path": path, "mode": "area", "flip": true}), json!({"path": path, "mode": "onPath", "flip": "yes"})] {
+        assert!(s.execute("text.createInPath", &bad).is_err(), "{bad}");
+        assert_eq!(history(&s), before, "{bad}");
+    }
+    for (flip, above) in [(None, true), (Some(false), true), (Some(true), false)] {
+        let mut p = json!({"path": path, "mode": "onPath", "text": "Slide", "size": 12, "at": [300, 290]});
+        if let Some(flip) = flip {
+            p["flip"] = json!(flip);
+        }
+        let id = NodeId(s.execute("text.createInPath", &p).unwrap()["id"].as_u64().unwrap());
+        assert_eq!(ink(&s, id).center().y < 300.0, above, "{flip:?}");
+        assert!(close(start_point(&s, id), Point::new(300.0, 300.0)), "{flip:?}");
+        assert_eq!(undo_len(&s), before.0 + 1, "{flip:?}: one step");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(matches!(s.doc().unwrap().doc.node(NodeId(path.as_u64().unwrap())).unwrap().kind, NodeKind::Path { .. }));
+    }
+}
+
 /// Type along "M100 300 L300 300 L500 300" turned a quarter turn, so a document-space edit isn't
 /// the path's own, and selected; with its path in document space.
 fn turned_path_type(s: &mut Session) -> NodeId {

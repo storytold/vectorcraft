@@ -170,7 +170,8 @@ fn blend_options_refuse_a_number_given_as_text() {
         ("steps", json!({"steps": "4"})),
         ("value", json!({"spacing": "steps", "value": "4"})),
         ("distance", json!({"distance": "20"})),
-        ("distance", json!({"spacing": "distance", "value": null, "distance": "20"})),
+        ("distance", json!({"spacing": "distance", "distance": "20"})),
+        ("value", json!({"spacing": "steps", "value": null})),
     ];
     for (key, p) in &calls {
         refuses_non_number(&mut s, "object.blend.options", p, key);
@@ -186,21 +187,21 @@ fn blend_options_refuse_a_number_given_as_text() {
 
 /// Make and Blend Options refuse a `smooth` given as text or as another value that is not true or
 /// false, also beside Specified Steps: Make makes no blend, and the selected blend and the options new
-/// blends start with keep their spacing. Null is read as `smooth` left out, and true still gives
-/// Smooth Color.
+/// blends start with keep their spacing. So is a null, and true still gives Smooth Color.
 #[test]
 fn blend_make_and_options_refuse_a_smooth_given_as_text() {
     let mut s = session();
     let (a, b) = (rect(&mut s, 0.0, 0.0, 10.0, 10.0), rect(&mut s, 100.0, 0.0, 10.0, 10.0));
     sel(&mut s, &[a, b]);
     let n = undo_len(&s);
-    let calls = [json!({"smooth": "true"}), json!({"smooth": 1}), json!({"steps": 4, "smooth": "false"}), json!({"smooth": [true]})];
+    let calls =
+        [json!({"smooth": "true"}), json!({"smooth": 1}), json!({"steps": 4, "smooth": "false"}), json!({"smooth": [true]}), json!({"smooth": null})];
     for p in &calls {
         refuses_non_boolean(&mut s, "object.blend.make", p, "smooth");
     }
     assert_eq!(undo_len(&s), n, "nothing changed");
     assert!(matches!(node(&s, a).kind, NodeKind::Path { .. }), "not blended");
-    let g = id_of(&s.execute("object.blend.make", &json!({"steps": 3, "smooth": null})).unwrap());
+    let g = id_of(&s.execute("object.blend.make", &json!({"steps": 3})).unwrap());
     let n = undo_len(&s);
     for p in &calls {
         refuses_non_boolean(&mut s, "object.blend.options", p, "smooth");
@@ -440,6 +441,225 @@ fn blend_expand_of_plain_paths_gives_no_compound_paths() {
     assert!(kinds.iter().all(|(_, members)| *members == 0), "{kinds:?}");
 }
 
+/// A 40×40 square path at `x` with no fill and a black stroke, and a one-click path at
+/// (`x` + 200, 20) with a fill of `point_fill` and a stroke of `point_stroke` (`None`: none),
+/// drawn first (the blend's first key) when `point_first`.
+fn shape_and_point(s: &mut Session, x: f64, point_fill: &str, point_stroke: Option<&str>, point_first: bool) -> (NodeId, NodeId) {
+    let click = |s: &mut Session| id_of(&s.execute("path.create", &json!({"d": format!("M{} 20", x + 200.0)})).unwrap());
+    let early = point_first.then(|| click(s));
+    let shape = id_of(&s.execute("path.create", &json!({"d": format!("M{x} 0L{} 0L{} 40L{x} 40Z", x + 40.0, x + 40.0)})).unwrap());
+    s.execute("paint.setFill", &json!({"ids": [shape.0], "none": true})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [shape.0], "color": "#000000"})).unwrap();
+    let point = early.unwrap_or_else(|| click(s));
+    fill(s, point, point_fill);
+    match point_stroke {
+        Some(c) => s.execute("paint.setStroke", &json!({"ids": [point.0], "color": c})).unwrap(),
+        None => s.execute("paint.setStroke", &json!({"ids": [point.0], "none": true})).unwrap(),
+    };
+    (shape, point)
+}
+
+/// Blend `a` to `b` with 3 steps and expand it: the three steps between the keys.
+fn expanded_steps(s: &mut Session, a: NodeId, b: NodeId) -> Vec<Node> {
+    sel(s, &[a, b]);
+    let g = id_of(&s.execute("object.blend.make", &json!({"steps": 3})).unwrap());
+    s.execute("object.blend.expand", &json!({})).unwrap();
+    let children = node(s, g).children().unwrap().to_vec();
+    assert_eq!(children.len(), 5, "two keys and three steps");
+    children[1..4].iter().map(|c| (**c).clone()).collect()
+}
+
+#[test]
+fn blend_expand_to_a_point_gives_plain_stroked_steps_without_the_points_fill() {
+    // The point first and last: every step, on either side of halfway, is a plain path with the
+    // square's black stroke and no fill.
+    for point_first in [false, true] {
+        let mut s = session();
+        let (shape, point) = shape_and_point(&mut s, 0.0, "#000000", None, point_first);
+        let steps = expanded_steps(&mut s, shape, point);
+        // The blend's first key is the one drawn first: the point's side comes first when it is.
+        let first = steps[0].geometric_bounds().unwrap();
+        assert_eq!(first.x0 > 100.0, point_first, "{first:?}");
+        for (i, step) in steps.iter().enumerate() {
+            assert!(matches!(step.kind, NodeKind::Path { .. }), "step {i} is a plain path: {}", step.kind_label());
+            assert!(step.appearance.fill_paint().is_none(), "step {i} has no fill: {:?}", step.appearance.fill_paint());
+            assert_eq!(step.appearance.stroke_paint(), Paint::solid(Color::BLACK), "step {i} keeps the stroke");
+            assert!(step.appearance.stroke_width() > 0.0, "step {i} draws its stroke");
+        }
+    }
+}
+
+#[test]
+fn a_live_blend_from_a_stroked_circle_to_a_point_draws_rings_up_to_the_point() {
+    // A 200 pt unfilled circle with a black stroke, blended in 9 steps to a filled point with no
+    // stroke at (400, 100): the steps nearest the point stay rings with no fill.
+    let mut s = session();
+    let circle = id_of(&s.execute("shape.ellipse", &json!({"x": 0, "y": 0, "width": 200, "height": 200})).unwrap());
+    s.execute("paint.setFill", &json!({"ids": [circle.0], "none": true})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [circle.0], "color": "#000000"})).unwrap();
+    let point = id_of(&s.execute("path.create", &json!({"d": "M400 100"})).unwrap());
+    fill(&mut s, point, "#000000");
+    s.execute("paint.setStroke", &json!({"ids": [point.0], "none": true})).unwrap();
+    sel(&mut s, &[circle, point]);
+    let g = id_of(&s.execute("object.blend.make", &json!({"steps": 9})).unwrap());
+    let all = steps_of(&s, g);
+    assert_eq!(all.len(), 11, "two keys and nine steps");
+    for (i, step) in all[1..10].iter().enumerate() {
+        assert!(!step.appearance.has_drawn_fill(), "step {i} has no fill: {:?}", step.appearance.items);
+        assert!(step.appearance.has_drawn_stroke(), "step {i} draws the circle's stroke");
+    }
+    // The step nearest the point, at t 0.9, is a ring of radius 10 centered at (370, 100), clear of
+    // the other rings: its outline is drawn and its middle stays empty.
+    let img = render(&s, Rect::new(0.0, 0.0, 420.0, 200.0));
+    let ink = |x: u32, y: u32| {
+        let p = img.pixel(x, y);
+        u32::from(255 - p[0]) * u32::from(p[3]) / 255
+    };
+    // The outline is sampled where the ring crosses each axis; a 1 pt stroke covers two pixels.
+    for ((x0, y0), (x1, y1)) in [((370, 89), (370, 90)), ((370, 109), (370, 110)), ((379, 100), (380, 100)), ((359, 100), (360, 100))] {
+        assert!(ink(x0, y0).max(ink(x1, y1)) > 60, "the ring nearest the point draws its outline at ({x1}, {y1})");
+    }
+    assert!(ink(370, 100) < 40, "the middle of the ring nearest the point is not filled: {:?}", img.pixel(370, 100));
+}
+
+#[test]
+fn blend_to_a_point_still_interpolates_paints_both_keys_have() {
+    let mut s = session();
+    let (shape, point) = shape_and_point(&mut s, 0.0, "#ff0000", Some("#ff0000"), false);
+    let steps = expanded_steps(&mut s, shape, point);
+    let Some([r, g, b]) = steps[1].appearance.stroke_paint().color().map(|c| c.to_rgb()) else { panic!("the middle step keeps a solid stroke") };
+    assert!(r > 0.2 && r < 0.8 && g < 0.05 && b < 0.05, "the middle stroke lies between black and red: {r} {g} {b}");
+    assert!(steps.iter().all(|n| n.appearance.fill_paint().is_none()), "the square has no fill, so no step has one");
+}
+
+#[test]
+fn blend_expand_to_a_point_gives_plain_path_steps_between_compound_keys() {
+    let mut s = session();
+    let (outer, inner) = (rect(&mut s, 0.0, 0.0, 40.0, 40.0), rect(&mut s, 10.0, 10.0, 20.0, 20.0));
+    sel(&mut s, &[outer, inner]);
+    let ring = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    let click = id_of(&s.execute("path.create", &json!({"d": "M240 20"})).unwrap());
+    let point = one_member_compound(&mut s, click);
+    let kinds = expanded_kinds(&mut s, ring, point);
+    // The keys stay as they were drawn; every step between them is a plain path.
+    assert_eq!(kinds.len(), 5, "{kinds:?}");
+    assert_eq!((kinds[0], kinds[4]), (("Compound Path", 2), ("Compound Path", 1)));
+    assert!(kinds[1..4].iter().all(|k| *k == ("Path", 0)), "{kinds:?}");
+}
+
+#[test]
+fn a_blend_to_a_point_measures_the_stroke_its_steps_carry() {
+    let mut s = session();
+    let (shape, point) = shape_and_point(&mut s, 0.0, "#000000", None, false);
+    s.edit("Widen", |d, _| {
+        d.node_mut(shape).unwrap().appearance.stroke_mut().unwrap().width = 20.0;
+        Ok(())
+    })
+    .unwrap();
+    sel(&mut s, &[shape, point]);
+    let g = id_of(&s.execute("object.blend.make", &json!({"steps": 50})).unwrap());
+    let bounds = node(&s, g).visual_bounds().unwrap();
+    // The step nearest the point draws its 20 pt stroke past the point.
+    let steps = steps_of(&s, g);
+    let last = steps[50].visual_bounds().unwrap();
+    assert!(last.x1 > 200.0, "{last:?}");
+    for (i, step) in steps.iter().enumerate() {
+        let r = step.visual_bounds().unwrap();
+        let b = bounds.inflate(1e-6, 1e-6);
+        assert!(r.x0 >= b.x0 && r.y0 >= b.y0 && r.x1 <= b.x1 && r.y1 <= b.y1, "step {i} {r:?} lies in the blend's {bounds:?}");
+    }
+}
+
+#[test]
+fn a_blend_to_a_stroked_point_measures_the_strokes_between_both_keys() {
+    // The square's stroke is 1 pt and the point's 60 pt: the steps' strokes lie between the two.
+    let mut s = session();
+    let (shape, point) = shape_and_point(&mut s, 0.0, "#000000", Some("#000000"), false);
+    s.edit("Widen", |d, _| {
+        d.node_mut(point).unwrap().appearance.stroke_mut().unwrap().width = 60.0;
+        Ok(())
+    })
+    .unwrap();
+    sel(&mut s, &[shape, point]);
+    let g = id_of(&s.execute("object.blend.make", &json!({"steps": 20})).unwrap());
+    let bounds = node(&s, g).visual_bounds().unwrap().inflate(1e-6, 1e-6);
+    let steps = steps_of(&s, g);
+    assert_eq!(steps.len(), 22, "two keys and twenty steps");
+    assert!(steps[20].appearance.stroke_width() > 30.0, "the step nearest the point is wide");
+    for (i, step) in steps.iter().enumerate() {
+        let r = step.visual_bounds().unwrap();
+        assert!(r.x0 >= bounds.x0 && r.y0 >= bounds.y0 && r.x1 <= bounds.x1 && r.y1 <= bounds.y1, "step {i} {r:?} lies in the blend's {bounds:?}");
+    }
+}
+
+#[test]
+fn a_blend_without_a_point_key_measures_its_keys_strokes_only() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 0.0, 0.0, 40.0, 40.0), rect(&mut s, 200.0, 0.0, 40.0, 40.0));
+    for id in [a, b] {
+        s.execute("paint.setStroke", &json!({"ids": [id.0], "color": "#000000"})).unwrap();
+    }
+    s.edit("Widen", |d, _| {
+        d.node_mut(a).unwrap().appearance.stroke_mut().unwrap().width = 20.0;
+        Ok(())
+    })
+    .unwrap();
+    let keys = node(&s, a).visual_bounds().unwrap().union(node(&s, b).visual_bounds().unwrap());
+    sel(&mut s, &[a, b]);
+    let g = id_of(&s.execute("object.blend.make", &json!({"steps": 3})).unwrap());
+    assert_eq!(node(&s, g).visual_bounds(), Some(keys), "no padding past the keys' own strokes");
+}
+
+#[test]
+fn a_point_key_is_measured_by_its_neighbors_strokes_only() {
+    // Wide stroke, then a filled square with no stroke, then a point: the point's neighbor has no
+    // stroke, so nothing is drawn past the keys.
+    let mut s = session();
+    let (wide, plain) = (rect(&mut s, 0.0, 0.0, 40.0, 40.0), rect(&mut s, 200.0, 0.0, 40.0, 40.0));
+    let point = id_of(&s.execute("path.create", &json!({"d": "M400 20"})).unwrap());
+    s.execute("paint.setStroke", &json!({"ids": [wide.0], "color": "#000000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [plain.0, point.0], "none": true})).unwrap();
+    for id in [plain, point] {
+        fill(&mut s, id, "#000000");
+    }
+    s.edit("Widen", |d, _| {
+        d.node_mut(wide).unwrap().appearance.stroke_mut().unwrap().width = 20.0;
+        Ok(())
+    })
+    .unwrap();
+    let keys = [wide, plain, point].iter().map(|id| node(&s, *id).visual_bounds().unwrap()).reduce(|a, b| a.union(b)).unwrap();
+    sel(&mut s, &[wide, plain, point]);
+    let g = id_of(&s.execute("object.blend.make", &json!({"steps": 3})).unwrap());
+    assert_eq!(node(&s, g).visual_bounds(), Some(keys));
+}
+
+#[test]
+fn points_paired_with_points_in_grouped_keys_are_not_measured_by_strokes() {
+    // Each key groups an unstroked point with a square that has a 20 pt stroke. The points pair
+    // with each other and the squares with each other, so no step draws a stroke past the keys.
+    let mut s = session();
+    let group = |s: &mut Session, x: f64| {
+        let point = id_of(&s.execute("path.create", &json!({"d": format!("M{x} 300")})).unwrap());
+        fill(s, point, "#000000");
+        s.execute("paint.setStroke", &json!({"ids": [point.0], "none": true})).unwrap();
+        let square = rect(s, x, 0.0, 40.0, 40.0);
+        s.execute("paint.setStroke", &json!({"ids": [square.0], "color": "#000000"})).unwrap();
+        s.edit("Widen", |d, _| {
+            d.node_mut(square).unwrap().appearance.stroke_mut().unwrap().width = 20.0;
+            Ok(())
+        })
+        .unwrap();
+        sel(s, &[point, square]);
+        id_of(&s.execute("object.group", &json!({})).unwrap())
+    };
+    let (a, b) = (group(&mut s, 0.0), group(&mut s, 400.0));
+    let keys = node(&s, a).visual_bounds().unwrap().union(node(&s, b).visual_bounds().unwrap());
+    assert!(keys.y1 >= 300.0, "the keys reach their points: {keys:?}");
+    sel(&mut s, &[a, b]);
+    let g = id_of(&s.execute("object.blend.make", &json!({"steps": 3})).unwrap());
+    assert_eq!(node(&s, g).visual_bounds(), Some(keys));
+}
+
 #[test]
 fn blend_make_undo_is_one_step() {
     let mut s = session();
@@ -459,11 +679,21 @@ fn blend_make_undo_is_one_step() {
 #[test]
 fn blend_replace_spine_follows_path() {
     let mut s = session();
-    let (_, _, g) = blend(&mut s, json!({"steps": 5}));
+    s.execute("object.blend.createSpine", &json!({"mode":"never"})).unwrap();
+    let (key, _, g) = blend(&mut s, json!({"steps": 5}));
+    let enabled = crate::find_command("object.blend.replaceSpine").unwrap().enabled;
+    let can_reverse = crate::find_command("object.blend.reverseSpine").unwrap().enabled;
+    sel(&mut s, &[g]);
+    assert!(enabled(&s).is_err(), "Replace Spine requires a separate path");
+    assert!(can_reverse(&s).is_err(), "Reverse Spine requires an existing spine");
+    sel(&mut s, &[g, key]);
+    assert!(enabled(&s).is_err(), "a key in the blend cannot be used as its replacement spine");
     // Half circle of radius 100 around (200, 300).
     let arc = id_of(&s.execute("path.create", &json!({"d": "M100 300 C100 245 145 200 200 200 C255 200 300 245 300 300"})).unwrap());
     sel(&mut s, &[g, arc]);
+    assert!(enabled(&s).is_ok(), "a separate selected path is available as a spine");
     s.execute("object.blend.replaceSpine", &json!({})).unwrap();
+    assert!(can_reverse(&s).is_ok(), "Reverse Spine is available after adding a spine");
     assert!(s.doc().unwrap().doc.node(arc).is_none(), "the path is consumed");
     let st = steps_of(&s, g);
     assert_eq!(st.len(), 7);
@@ -766,8 +996,8 @@ fn envelope_options_and_edit_contents() {
 }
 
 /// Edit Contents refuses an `editing` given as text or as another value that is not true or false,
-/// and the envelope, the selection and the undo history stay as they were; a null `editing` toggles,
-/// as a missing one does.
+/// and the envelope, the selection and the undo history stay as they were; so does a null
+/// `editing`. A missing one toggles.
 #[test]
 fn envelope_edit_contents_refuses_editing_given_as_text() {
     let mut s = session();
@@ -775,11 +1005,11 @@ fn envelope_edit_contents_refuses_editing_given_as_text() {
     sel(&mut s, &[a]);
     let e = id_of(&s.execute("object.envelope.makeWithWarp", &json!({"style": "arc", "bend": 50})).unwrap());
     let before = (node(&s, e), undo_len(&s), s.doc().unwrap().selection.objects.clone());
-    for p in [json!({"editing": "true"}), json!({"editing": 1}), json!({"editing": "false"}), json!({"editing": [true]})] {
+    for p in [json!({"editing": "true"}), json!({"editing": 1}), json!({"editing": "false"}), json!({"editing": [true]}), json!({"editing": null})] {
         refuses_non_boolean(&mut s, "object.envelope.editContents", &p, "editing");
         assert_eq!((node(&s, e), undo_len(&s), s.doc().unwrap().selection.objects.clone()), before, "{p}");
     }
-    let r = s.execute("object.envelope.editContents", &json!({"editing": null})).unwrap();
+    let r = s.execute("object.envelope.editContents", &json!({})).unwrap();
     assert_eq!((r["editing"].clone(), s.doc().unwrap().selection.objects.clone()), (json!(true), vec![a]));
 }
 
@@ -852,32 +1082,38 @@ fn envelope_reset_with_mesh_refuses_a_number_given_as_text() {
 
 /// Make with Warp and Reset with Warp refuse a `horizontal` given as text or as another value that
 /// is not true or false, also beside an `orientation`, and Reset with Mesh refuses such a
-/// `maintainShape`: no envelope is made, and a warp envelope keeps its warp. Null is read as the key
-/// left out.
+/// `maintainShape`: no envelope is made, and a warp envelope keeps its warp. So is a null.
 #[test]
 fn envelope_make_and_reset_refuse_a_boolean_given_as_text() {
     let mut s = session();
     let a = text_rect(&mut s);
     sel(&mut s, &[a]);
     let n = undo_len(&s);
-    let warps = [json!({"horizontal": "false"}), json!({"style": "arch", "horizontal": 0}), json!({"orientation": "vertical", "horizontal": "true"})];
+    let warps = [
+        json!({"horizontal": "false"}),
+        json!({"style": "arch", "horizontal": 0}),
+        json!({"orientation": "vertical", "horizontal": "true"}),
+        json!({"style": "arc", "horizontal": null}),
+    ];
     for p in &warps {
         refuses_non_boolean(&mut s, "object.envelope.makeWithWarp", p, "horizontal");
     }
     assert_eq!(undo_len(&s), n, "nothing changed");
     assert!(matches!(node(&s, a).kind, NodeKind::Path { .. }), "not enveloped");
-    let e = id_of(&s.execute("object.envelope.makeWithWarp", &json!({"style": "arc", "bend": 50, "horizontal": null})).unwrap());
+    let e = id_of(&s.execute("object.envelope.makeWithWarp", &json!({"style": "arc", "bend": 50})).unwrap());
     let (before, n) = (node(&s, e), undo_len(&s));
     for p in &warps {
         refuses_non_boolean(&mut s, "object.envelope.resetWithWarp", p, "horizontal");
     }
-    for p in [json!({"maintainShape": "false"}), json!({"rows": 2, "cols": 2, "maintainShape": 0})] {
+    for p in
+        [json!({"maintainShape": "false"}), json!({"rows": 2, "cols": 2, "maintainShape": 0}), json!({"rows": 2, "cols": 2, "maintainShape": null})]
+    {
         refuses_non_boolean(&mut s, "object.envelope.resetWithMesh", &p, "maintainShape");
     }
     assert_eq!((node(&s, e), undo_len(&s)), (before, n), "nothing changed");
     s.execute("object.envelope.resetWithWarp", &json!({"horizontal": false})).unwrap();
     assert!(matches!(&node(&s, e).kind, NodeKind::Envelope { kind, .. } if matches!(**kind, EnvelopeKind::Warp { horizontal: false, .. })));
-    s.execute("object.envelope.resetWithMesh", &json!({"rows": 2, "cols": 2, "maintainShape": null})).unwrap();
+    s.execute("object.envelope.resetWithMesh", &json!({"rows": 2, "cols": 2})).unwrap();
     assert!(matches!(&node(&s, e).kind, NodeKind::Envelope { kind, .. } if matches!(**kind, EnvelopeKind::Mesh { rows: 2, cols: 2, .. })));
 }
 
@@ -905,8 +1141,8 @@ fn envelope_options_refuse_a_number_given_as_text() {
 
 /// Envelope Options refuses Anti-Alias, the three Distort options or a warp's `horizontal` given as
 /// text or as another value that is not true or false, for a selected warp envelope, a selected mesh
-/// envelope and the options new envelopes get, and changes none of them; null keeps the current
-/// value, as a missing key does.
+/// envelope and the options new envelopes get, and changes none of them; so does a null. A missing
+/// key keeps the current value.
 #[test]
 fn envelope_options_refuse_a_boolean_given_as_text() {
     let mut s = session();
@@ -922,6 +1158,7 @@ fn envelope_options_refuse_a_boolean_given_as_text() {
         ("distortLinearGradients", json!({"distortLinearGradients": "true"})),
         ("distortPatternFills", json!({"distortPatternFills": [true]})),
         ("horizontal", json!({"horizontal": "false"})),
+        ("distortAppearance", json!({"distortAppearance": null})),
     ];
     for ids in [vec![warp], vec![mesh], vec![]] {
         sel(&mut s, &ids);
@@ -933,13 +1170,14 @@ fn envelope_options_refuse_a_boolean_given_as_text() {
     }
     assert_eq!(s.envelope_defaults, None, "the options new envelopes get stayed");
     sel(&mut s, &[warp]);
-    s.execute("object.envelope.options", &json!({"antiAlias": false, "distortAppearance": null, "horizontal": null})).unwrap();
+    s.execute("object.envelope.options", &json!({"antiAlias": false})).unwrap();
     assert!(matches!(&node(&s, warp).kind, NodeKind::Envelope { options, .. } if !options.anti_alias && options.distort_appearance));
 }
 
 /// Make with Warp, Reset with Warp and Envelope Options refuse a warp `style` that is not text or
 /// names no warp, and an `orientation` other than horizontal or vertical: no envelope is made, a
-/// warp envelope keeps its warp, and no undo step is added. Null is read as the key left out.
+/// warp envelope keeps its warp, and no undo step is added. A null `style` is refused too; a null
+/// `orientation` is read as the key left out.
 #[test]
 fn envelope_warps_refuse_an_invalid_style_or_orientation() {
     let mut s = session();
@@ -950,16 +1188,18 @@ fn envelope_warps_refuse_an_invalid_style_or_orientation() {
         (json!({"style": 5}), "`style` must be a string"),
         (json!({"style": ["arch"], "bend": 40}), "`style` must be a string"),
         (json!({"style": "foo"}), "unknown warp style `foo`"),
+        (json!({"orientation": null}), "`orientation` must be one of horizontal, vertical"),
         (json!({"orientation": 1}), "`orientation` must be one of horizontal, vertical"),
         (json!({"orientation": true, "horizontal": true}), "`orientation` must be one of horizontal, vertical"),
         (json!({"orientation": "diagonal"}), "`orientation` must be one of horizontal, vertical"),
+        (json!({"style": null}), "`style` must be a string"),
     ];
     for (p, want) in &calls {
         refuses_with(&mut s, "object.envelope.makeWithWarp", p, want);
     }
     assert_eq!(undo_len(&s), n, "nothing changed");
     assert!(matches!(node(&s, a).kind, NodeKind::Path { .. }), "not enveloped");
-    let e = id_of(&s.execute("object.envelope.makeWithWarp", &json!({"style": null, "orientation": null, "bend": 30})).unwrap());
+    let e = id_of(&s.execute("object.envelope.makeWithWarp", &json!({"bend": 30})).unwrap());
     assert!(matches!(&node(&s, e).kind, NodeKind::Envelope { kind, .. }
         if matches!(&**kind, EnvelopeKind::Warp { style, horizontal: true, .. } if style == "arc")));
     let (before, n) = (node(&s, e), undo_len(&s));
@@ -987,7 +1227,12 @@ fn envelope_options_refuse_a_preserve_shape_that_is_not_text() {
     let a = text_rect(&mut s);
     sel(&mut s, &[a]);
     let e = id_of(&s.execute("object.envelope.makeWithMesh", &json!({"rows": 2, "cols": 2})).unwrap());
-    let calls = [json!({"preserveShape": 1}), json!({"preserveShape": true, "antiAlias": false}), json!({"preserveShape": ["transparency"]})];
+    let calls = [
+        json!({"preserveShape": 1}),
+        json!({"preserveShape": true, "antiAlias": false}),
+        json!({"preserveShape": ["transparency"]}),
+        json!({"preserveShape": null, "antiAlias": false}),
+    ];
     for ids in [vec![e], vec![]] {
         sel(&mut s, &ids);
         let before = (node(&s, e), undo_len(&s));
@@ -999,7 +1244,7 @@ fn envelope_options_refuse_a_preserve_shape_that_is_not_text() {
     assert_eq!(s.envelope_defaults, None, "the options new envelopes get stayed");
     sel(&mut s, &[e]);
     s.execute("object.envelope.options", &json!({"preserveShape": "transparency"})).unwrap();
-    s.execute("object.envelope.options", &json!({"preserveShape": null, "antiAlias": false})).unwrap();
+    s.execute("object.envelope.options", &json!({"antiAlias": false})).unwrap();
     assert!(matches!(&node(&s, e).kind, NodeKind::Envelope { options, .. }
         if options.preserve_shape == PreserveShape::Transparency && !options.anti_alias));
 }
@@ -1135,6 +1380,107 @@ fn a_mesh_tool_click_keeps_a_stars_points() {
         }
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(node(&s, a).path_data(), Some(&star));
+    }
+}
+
+/// Create Gradient Mesh leaves a compound path of several paths, and a path of several subpaths,
+/// as it is (a mesh has one outline and no holes), lists it in `skipped` and gives the reasons in
+/// `warning` when other objects convert, and fails with no undo step when nothing else does; a compound path of one path
+/// still converts.
+#[test]
+fn create_gradient_mesh_refuses_a_compound_path_of_several_subpaths() {
+    let mut s = session();
+    let (outer, inner) = (rect(&mut s, 0.0, 0.0, 100.0, 100.0), rect(&mut s, 25.0, 25.0, 50.0, 50.0));
+    sel(&mut s, &[outer, inner]);
+    let ring = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    let two = id_of(&s.execute("path.create", &json!({"d": "M200 0L300 0L300 100L200 100ZM400 0L500 0L500 100L400 100Z"})).unwrap());
+    for id in [ring, two] {
+        sel(&mut s, &[id]);
+        let before = s.doc().unwrap().doc.clone();
+        let undos = undo_len(&s);
+        let e = s.execute("object.mesh.create", &json!({"rows": 2, "cols": 2})).unwrap_err().to_string();
+        assert!(e.contains("can't become a gradient mesh: release it first"), "{e}");
+        assert!(s.execute("object.mesh.create", &json!({"at": [50, 10]})).is_err());
+        assert_eq!(*s.doc().unwrap().doc, *before);
+        assert_eq!(undo_len(&s), undos);
+    }
+    let plain = rect(&mut s, 0.0, 200.0, 100.0, 100.0);
+    let one = rect(&mut s, 200.0, 200.0, 100.0, 100.0);
+    let one = one_member_compound(&mut s, one);
+    sel(&mut s, &[ring, plain, one, two]);
+    let r = s.execute("object.mesh.create", &json!({"rows": 1, "cols": 1})).unwrap();
+    let mut ids: Vec<u64> = r["ids"].as_array().unwrap().iter().map(|k| k.as_u64().unwrap()).collect();
+    ids.sort();
+    let mut want = [plain.0, one.0];
+    want.sort();
+    assert_eq!(ids, want);
+    let skipped: std::collections::BTreeMap<u64, String> =
+        r["skipped"].as_array().unwrap().iter().map(|k| (k["id"].as_u64().unwrap(), k["reason"].as_str().unwrap().to_string())).collect();
+    assert_eq!(skipped.len(), 2);
+    assert!(skipped[&ring.0].contains("a compound path can't become a gradient mesh"), "{skipped:?}");
+    assert!(skipped[&two.0].contains("a path of several subpaths can't become a gradient mesh"), "{skipped:?}");
+    let warning = r["warning"].as_str().unwrap_or_default();
+    assert_eq!(warning, format!("{}; {}", skipped[&ring.0], skipped[&two.0]), "{r}");
+    assert!(matches!(node(&s, ring).kind, NodeKind::Compound { .. }));
+    assert!(matches!(node(&s, two).kind, NodeKind::Path { .. }));
+    assert!(matches!(node(&s, one).kind, NodeKind::Mesh(_)));
+    // Two compound paths skipped for the same reason give that reason once.
+    let (outer, inner) = (rect(&mut s, 0.0, 400.0, 100.0, 100.0), rect(&mut s, 25.0, 425.0, 50.0, 50.0));
+    sel(&mut s, &[outer, inner]);
+    let ring2 = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    let plain2 = rect(&mut s, 200.0, 400.0, 100.0, 100.0);
+    sel(&mut s, &[ring, ring2, plain2]);
+    let r = s.execute("object.mesh.create", &json!({"rows": 1, "cols": 1})).unwrap();
+    assert_eq!(r["skipped"].as_array().map(Vec::len), Some(2), "{r}");
+    assert_eq!(r["warning"].as_str(), Some(skipped[&ring.0].as_str()), "{r}");
+}
+
+/// Create Gradient Mesh and a Mesh tool click refuse a second outline when a round or projecting
+/// stroke cap draws a dot at a closed one-anchor subpath. An inside-aligned dot outside the fill
+/// area, an undrawn one-anchor subpath, and an empty subpath allow conversion.
+#[test]
+fn create_gradient_mesh_keeps_a_path_with_a_stroked_dot() {
+    use vectorcraft_doc::{LineCap, StrokeAlign};
+
+    for (closed, cap, align, x, draws_dot) in [
+        (true, LineCap::Round, StrokeAlign::Center, 140.0, true),
+        (true, LineCap::Square, StrokeAlign::Center, 140.0, true),
+        (true, LineCap::Butt, StrokeAlign::Center, 140.0, false),
+        (false, LineCap::Round, StrokeAlign::Center, 140.0, false),
+        (true, LineCap::Round, StrokeAlign::Outside, 140.0, true),
+        (true, LineCap::Round, StrokeAlign::Inside, 140.0, false),
+        (true, LineCap::Round, StrokeAlign::Inside, 40.0, true),
+    ] {
+        let mut s = session();
+        let id = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+        s.execute("paint.setStroke", &json!({"ids": [id.0], "color": "#000000"})).unwrap();
+        s.edit("Add subpaths", |d, _| {
+            let n = d.node_mut(id).unwrap();
+            let stroke = n.appearance.stroke_mut().unwrap();
+            stroke.cap = cap;
+            stroke.align = align;
+            stroke.width = 4.0;
+            let NodeKind::Path { path, .. } = &mut n.kind else { panic!("expected a path") };
+            path.subpaths.push(craft_geom::SubPath::polyline(&[Point::new(x, 40.0)], closed));
+            path.subpaths.push(craft_geom::SubPath::new(Vec::new(), true));
+            Ok(())
+        })
+        .unwrap();
+        sel(&mut s, &[id]);
+        if draws_dot {
+            let before = s.doc().unwrap().doc.clone();
+            let undos = undo_len(&s);
+            for params in [json!({"rows": 1, "cols": 1}), json!({"at": [50, 50]})] {
+                let err = s.execute("object.mesh.create", &params).unwrap_err().to_string();
+                assert!(err.contains("a path of several subpaths can't become a gradient mesh"), "{err}");
+                assert_eq!(*s.doc().unwrap().doc, *before);
+                assert_eq!(undo_len(&s), undos);
+            }
+        } else {
+            let r = s.execute("object.mesh.create", &json!({"rows": 1, "cols": 1})).unwrap();
+            assert_eq!(r["ids"], json!([id.0]));
+            assert!(matches!(node(&s, id).kind, NodeKind::Mesh(_)));
+        }
     }
 }
 
@@ -1339,7 +1685,7 @@ fn mesh_commands_refuse_an_index_or_count_that_is_not_a_whole_number() {
 }
 
 /// Create Gradient Mesh refuses rows, columns or a highlight given as text, and an `at` that is not
-/// two numbers, and makes no mesh; `at: [50, 40]` with a null highlight makes one.
+/// two numbers, and makes no mesh; so does a null highlight. `at: [50, 40]` alone makes one.
 #[test]
 fn mesh_create_refuses_a_number_given_as_text() {
     let mut s = session();
@@ -1351,6 +1697,7 @@ fn mesh_create_refuses_a_number_given_as_text() {
         ("cols", json!({"cols": "2"})),
         ("columns", json!({"columns": "2"})),
         ("highlight", json!({"appearance": "center", "highlight": "50"})),
+        ("highlight", json!({"at": [50, 40], "highlight": null})),
     ] {
         refuses_non_number(&mut s, "object.mesh.create", &p, key);
     }
@@ -1360,7 +1707,7 @@ fn mesh_create_refuses_a_number_given_as_text() {
     }
     assert_eq!(undo_len(&s), n, "nothing changed");
     assert!(matches!(node(&s, a).kind, NodeKind::Path { .. }), "still a path");
-    s.execute("object.mesh.create", &json!({"at": [50, 40], "highlight": null})).unwrap();
+    s.execute("object.mesh.create", &json!({"at": [50, 40]})).unwrap();
     assert_eq!((mesh_of(&s, a).rows, mesh_of(&s, a).cols), (2, 2));
 }
 
@@ -1770,4 +2117,156 @@ fn cmyk_mesh_point_colour_keeps_k() {
     assert!(warnings.is_empty(), "{warnings:?}");
     assert!(fills.iter().all(|f| f.len() == 4 && f[0] < 1.5 / 255.0), "no cyan from a CMY black: {fills:?}");
     assert!(fills.iter().any(|f| f[3] > 0.8), "the black corner prints on K: {fills:?}");
+}
+
+/// A CMYK document with spot swatch `Gold` and a 1 × 1 mesh made from a 37% tint of it.
+fn gold_mesh() -> (Session, NodeId) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 226.77, "height": 170.08, "colorMode": "cmyk"})).unwrap();
+    s.execute("swatch.new", &json!({"name": "Gold", "color": {"c": 0, "m": 20, "y": 80, "k": 10}, "spot": true})).unwrap();
+    let a = rect(&mut s, 28.35, 28.35, 170.08, 113.39);
+    s.execute("paint.setStroke", &json!({"ids": [a.0], "none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [a.0], "swatch": "Gold", "tint": 37})).unwrap();
+    s.execute("object.mesh.create", &json!({"ids": [a.0], "rows": 1, "cols": 1})).unwrap();
+    (s, a)
+}
+
+/// The spot swatch `gold_mesh`'s mesh keeps, from its first point.
+fn mesh_link(s: &Session, a: NodeId) -> (Color, Option<String>, f32) {
+    let q = mesh_of(s, a).points[0].clone();
+    (q.color, q.swatch, q.tint)
+}
+
+/// Whether `document.exportPdf` writes a `Gold` plate (with no warnings).
+fn pdf_has_gold(s: &mut Session) -> bool {
+    let v = s.execute("document.exportPdf", &json!({"compression": {"compressText": false}})).unwrap();
+    assert_eq!(v["warnings"], json!([]));
+    let bytes = vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    text.contains("/Separation/Gold") || text.contains("/Separation /Gold")
+}
+
+/// A mesh made from a tint of a spot swatch stays linked to it: an edit of the swatch recolors
+/// the points at their tint, and the PDF writes them on the swatch's own plate.
+#[test]
+fn a_mesh_of_a_spot_tint_follows_its_swatch_and_prints_on_its_plate() {
+    let (mut s, a) = gold_mesh();
+    let base = s.doc().unwrap().doc.global_color("Gold").unwrap();
+    assert_eq!(mesh_link(&s, a), (base.tinted(0.37), Some("Gold".into()), 0.37));
+    assert!(pdf_has_gold(&mut s));
+    let (inks, _) = pdf_fill_colours(&mut s);
+    let Color::Cmyk { m, y, k, .. } = base.tinted(0.37) else { panic!("{base:?}") };
+    assert!(inks.iter().any(|f| f.len() == 4 && (f[1] - m).abs() < 0.01 && (f[2] - y).abs() < 0.01 && (f[3] - k).abs() < 0.01), "{inks:?}");
+
+    let r = s.execute("swatch.edit", &json!({"name": "Gold", "color": {"c": 90, "m": 0, "y": 0, "k": 0}})).unwrap();
+    assert_eq!(r["relinked"], 4, "each of the mesh's points");
+    let base = s.doc().unwrap().doc.global_color("Gold").unwrap();
+    assert_eq!(mesh_link(&s, a), (base.tinted(0.37), Some("Gold".into()), 0.37));
+    assert!(pdf_has_gold(&mut s));
+
+    // See-through points, and Expand, are written as flat pieces on the same plate.
+    s.execute("object.mesh.setPointColor", &json!({"id": a.0, "index": 0, "opacity": 0.5})).unwrap();
+    assert_eq!(mesh_link(&s, a).1.as_deref(), Some("Gold"), "an opacity leaves the color");
+    assert!(pdf_has_gold(&mut s));
+    sel(&mut s, &[a]);
+    s.execute("object.mesh.expand", &json!({})).unwrap();
+    assert!(pdf_has_gold(&mut s));
+}
+
+/// The colors a spot mesh's separations read carry the swatch link, a deleted swatch unlinks
+/// them, and a pasted mesh brings its swatch along.
+#[test]
+fn a_spot_meshs_link_reaches_separations_paste_and_delete_swatch() {
+    let (mut s, a) = gold_mesh();
+    let mut links = vec![];
+    let mut n = node(&s, a);
+    vectorcraft_doc::inks::map_node_colors(&mut n, &mut |c, link| {
+        links.push(link.map(|(name, tint)| (name.to_string(), tint)));
+        *c
+    });
+    assert!(links.len() >= 4 && links.iter().all(|l| *l == Some(("Gold".into(), 0.37))), "{links:?}");
+
+    sel(&mut s, &[a]);
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("file.new", &json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+    s.execute("edit.paste", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.swatch("Gold").is_some_and(|w| w.spot), "the swatch came along");
+    let pasted = s.doc().unwrap().selection.objects[0];
+    assert_eq!(mesh_link(&s, pasted).1.as_deref(), Some("Gold"));
+
+    let before = mesh_link(&s, pasted).0;
+    s.execute("swatch.delete", &json!({"names": ["Gold"]})).unwrap();
+    assert_eq!(mesh_link(&s, pasted), (before, None, 1.0));
+}
+
+/// Mesh points take a swatch's link from `paint.setFill` and from the `swatch` of
+/// `object.mesh.setPointColor` and `object.mesh.addLine`; a plain color drops it.
+#[test]
+fn mesh_points_take_and_drop_swatch_links() {
+    let (mut s, a) = gold_mesh();
+    let links = |s: &Session| mesh_of(s, a).points.iter().map(|q| q.swatch.clone().map(|n| (n, q.tint))).collect::<Vec<_>>();
+    let gold = |t: f32| Some(("Gold".to_string(), t));
+    s.execute("object.mesh.setPointColor", &json!({"id": a.0, "index": 0, "color": {"c": 1, "m": 0, "y": 0, "k": 0}})).unwrap();
+    assert_eq!(links(&s), [None, gold(0.37), gold(0.37), gold(0.37)]);
+    // A spot ink next to a process ink: both go in one DeviceN space.
+    let v = s.execute("document.exportPdf", &json!({"compression": {"compressText": false}})).unwrap();
+    assert_eq!(v["warnings"], json!([]));
+    let text = String::from_utf8_lossy(&vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap()).into_owned();
+    assert!(text.contains("/DeviceN [/Cyan /Gold]") || text.contains("/DeviceN[/Cyan/Gold]"), "no DeviceN space of Cyan and Gold");
+
+    s.execute("object.mesh.setPointColor", &json!({"id": a.0, "index": 0, "swatch": "Gold", "tint": 80})).unwrap();
+    assert_eq!(links(&s), [gold(0.8), gold(0.37), gold(0.37), gold(0.37)]);
+    for bad in [json!({"tint": 80}), json!({"swatch": "None such"}), json!({"swatch": 3}), json!({"swatch": "Gold", "tint": "80"})] {
+        let mut p = json!({"id": a.0, "index": 0});
+        p.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
+        assert!(s.execute("object.mesh.setPointColor", &p).is_err(), "{bad}");
+    }
+    let r = s.execute("object.mesh.addLine", &json!({"id": a.0, "x": 100, "y": 80, "swatch": "Gold", "tint": 10})).unwrap();
+    let i = r["index"].as_u64().unwrap() as usize;
+    assert_eq!(links(&s)[i], gold(0.1));
+    assert!(links(&s).iter().all(Option::is_some), "the new lines' points keep the ink: {:?}", links(&s));
+
+    // The point picked with the Mesh tool.
+    sel(&mut s, &[a]);
+    let v = ViewInfo::default();
+    s.select_tool("mesh", v).unwrap();
+    let q = mesh_of(&s, a).points[0].p;
+    for kind in [vectorcraft_tools::PointerKind::Down, vectorcraft_tools::PointerKind::Up] {
+        s.pointer(&vectorcraft_tools::PointerEvent::new(kind, q.x, q.y), v).unwrap();
+    }
+    s.execute("paint.setFill", &json!({"swatch": "Gold", "tint": 60})).unwrap();
+    assert_eq!(links(&s)[0], gold(0.6));
+    assert_eq!(s.proxy_paints().0, s.active().unwrap().doc.tint_paint("Gold", 0.6).unwrap());
+    s.execute("paint.setFill", &json!({"color": "#123456", "keepModel": true})).unwrap();
+    assert_eq!(s.proxy_paints().0, Paint::solid(Color::from_hex("#123456").unwrap()));
+}
+
+/// A null swatch fails before either coloring a point or adding lines; saved steps keep omission semantics.
+#[test]
+fn mesh_swatch_params_reject_null_before_editing() {
+    for (command, fields) in [("object.mesh.setPointColor", json!({"index": 0})), ("object.mesh.addLine", json!({"x": 100, "y": 80}))] {
+        let (mut s, id) = gold_mesh();
+        let mut params = fields;
+        params["id"] = json!(id.0);
+        params["color"] = json!("#123456");
+        params["keepModel"] = json!(true);
+        let before = (s.doc().unwrap().doc.clone(), undo_len(&s));
+        for value in [Value::Null, json!(3), json!(true)] {
+            params["swatch"] = value;
+            let error = s.execute(command, &params).unwrap_err().to_string();
+            assert!(error.contains("`swatch`"), "{command}: {error}");
+            assert_eq!((s.doc().unwrap().doc.clone(), undo_len(&s)), before, "{command} {params}");
+        }
+        params.as_object_mut().unwrap().remove("swatch");
+        s.execute(command, &params).unwrap();
+        assert_ne!(s.doc().unwrap().doc, before.0, "omitting the swatch allows the color edit");
+        params["swatch"] = Value::Null;
+        params["color"] = json!("#abcdef");
+        s.replay(command, &params).unwrap();
+        assert!(mesh_of(&s, id).points.iter().any(|p| p.swatch.is_none() && p.color.to_hex() == "#abcdef"));
+        params["swatch"] = json!("Gold");
+        params["tint"] = json!(80);
+        s.execute(command, &params).unwrap();
+        assert!(mesh_of(&s, id).points.iter().any(|p| p.swatch.as_deref() == Some("Gold") && (p.tint - 0.8).abs() < 1e-6));
+    }
 }

@@ -13,10 +13,12 @@ use super::{
 use crate::EngineError;
 
 pub(crate) fn on_layer(s: &mut Session, p: &Value, cmd: &str, run: impl FnOnce(&mut Session) -> Result<Value>) -> Result<Value> {
-    if p.get("onLayer").is_none() {
-        return run(s);
-    }
-    let parent = object_param(p, "onLayer", cmd)?;
+    // A null `onLayer` draws normally on the active layer, as the params text says.
+    let parent = match p.get("onLayer") {
+        None => return run(s),
+        Some(Value::Null) => None,
+        Some(_) => object_param(p, "onLayer", cmd)?,
+    };
     let d = &s.doc()?.doc;
     if let Some(id) = parent
         && !d.node(id).is_some_and(|n| n.is_layer() && d.is_editable(id))
@@ -56,7 +58,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Polygon",
             [],
             None,
-            "{cx, cy, radius, onLayer?: layer id|null (draw normally on this layer), sides=6, rotation?: deg clockwise (0: a corner straight up)} → {id}",
+            "{cx, cy, radius? (required unless edgeLength is given), edgeLength?: positive pt between adjacent corners (sets size instead of radius), onLayer?: layer id|null (draw normally on this layer), sides=6, rotation?: deg clockwise (0: a corner straight up)} → {id}",
             has_doc,
             polygon
         ),
@@ -65,7 +67,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Star",
             [],
             None,
-            "{cx, cy, radius1, radius2, onLayer?: layer id|null (draw normally on this layer), points=5, rotation?: deg clockwise (0: a point straight up)} → {id}: a live star whose points and ratio object.setLiveShape changes",
+            "{cx, cy, radius1? (required unless edgeLength is given), radius2?: pt (default: half radius1), edgeLength?: positive pt between adjacent anchors (scales both radii proportionally; with no radii, inner:outer is 1:2), onLayer?: layer id|null (draw normally on this layer), points=5, rotation?: deg clockwise (0: a point straight up)} → {id}: a live star whose points and ratio object.setLiveShape changes",
             has_doc,
             star
         ),
@@ -92,7 +94,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Circle Through Points",
             [],
             None,
-            "{points?: [[x, y], [x, y]] or [[x, y], [x, y], [x, y]] (two: the ends of a diameter; left out: the two or three selected anchor points, where a path selected whole counts all its anchors and selected segments' ends do not count), center?: [x, y] (the circle's center; `points` then holds the one point its edge passes through, [[x, y]]), anchors?: \"standard\"|\"points\" (default standard: four anchors at 0°, 90°, 180° and 270°; points: an anchor at each point and more between them so that no curve turns more than a quarter)} → {id, cx, cy, radius}: a circle with the current paint whose edge passes through the points, not pixel-aligned even while Align New Objects to Pixel Grid is on; two points that are the same, a point on `center`, three on one line, a circle reaching past the canvas, or one too small for its edges to differ at its coordinates are an error, and nothing is drawn",
+            "{points?: [[x, y], [x, y]] or [[x, y], [x, y], [x, y]] (two: the ends of a diameter; left out: the two or three selected anchor points, where a path selected whole counts all its anchors and selected segments' ends do not count), center?: [x, y] (the circle's center; `points` then holds the one point its edge passes through, [[x, y]]), diameter?: length (the circle of that diameter from the one point in `points`, or around `center` without `points`), radius?: length (around `center`, without `points`), angle?: deg counterclockwise (with diameter or radius: the direction from that point or from the center to the circle's other point, default 0, to the right), anchors?: \"standard\"|\"points\" (default standard: four anchors at 0°, 90°, 180° and 270°; points: an anchor at each point and more between them so that no curve turns more than a quarter)} → {id, cx, cy, radius}: a circle with the current paint whose edge passes through the points, not pixel-aligned even while Align New Objects to Pixel Grid is on; two points that are the same, a point on `center`, three on one line, a diameter or radius of 0 or less, both of them, an angle without one, a radius without `center`, a circle reaching past the canvas, or one too small for its edges to differ at its coordinates are an error, and nothing is drawn",
             has_doc,
             circle_through_points
         ),
@@ -120,7 +122,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Arc",
             [],
             None,
-            "{x1, y1, x2, y2, closed?, slope?: −100…100 (default 100), rotation?: deg clockwise about (x1, y1)} or {x, y, lengthX, lengthY, reference?: 0–8 (default 0), baseAlong?: x|y (either case; default x), slope?: −100…100 (default 50), closed?, fillArc?, rotation?: deg clockwise about the reference point (x, y)} (0: upright); a reference or baseAlong given as anything else (null included) or a slope outside its range is an error and draws nothing → {id}",
+            "{x1, y1, x2, y2, baseAlong?: x|y (default x; at a positive slope an x arc leaves (x1, y1) along x and a y arc along y, a negative slope swaps them and 0 is a straight chord), closed?, fillArc?, slope?: −100…100 (default 100), rotation?: deg clockwise about (x1, y1)} or {x, y, lengthX, lengthY, reference?: 0–8 (default 0), baseAlong?: x|y (either case; default x), slope?: −100…100 (default 50), closed?, fillArc?, rotation?: deg clockwise about the reference point (x, y)} (0: upright); a reference or baseAlong given as anything else (null included) or a slope outside its range is an error and draws nothing → {id}",
             has_doc,
             arc
         ),
@@ -194,17 +196,17 @@ pub(crate) fn insert_look(s: &mut Session, label: &str, kind: NodeKind, look: Ne
 
 /// Insert a new object at the top of the insertion parent with the current paint and new-art
 /// template, made turned by a `rotation` param (degrees, clockwise on the page), and select it:
-/// its bounding box turns with it, as after the Rotate tool.
-fn add_art_turned(s: &mut Session, label: &str, kind: NodeKind, rotation: f64) -> Result<Value> {
+/// its bounding box turns with it, as after the Rotate tool. With `align`, respect the document's
+/// Align New Objects to Pixel Grid setting.
+fn add_art_turned(s: &mut Session, label: &str, kind: NodeKind, rotation: f64, align: bool) -> Result<Value> {
     let look = s.new_art_look(s.paint.fill.clone(), s.paint.stroke.clone(), s.paint.stroke_width);
-    insert_look_turned(s, label, kind, look, None, true, bbox_turn(rotation), true)
+    insert_look_turned(s, label, kind, look, None, true, bbox_turn(rotation), align)
 }
 
 /// [`add_art`] for an object whose geometry must stay where it was computed: it is not
 /// pixel-aligned, even while the document's Align New Objects to Pixel Grid is on.
 fn add_art_unaligned(s: &mut Session, label: &str, kind: NodeKind) -> Result<Value> {
-    let look = s.new_art_look(s.paint.fill.clone(), s.paint.stroke.clone(), s.paint.stroke_width);
-    insert_look_turned(s, label, kind, look, None, true, 0.0, false)
+    add_art_turned(s, label, kind, 0.0, false)
 }
 
 /// The bounding-box angle (counter-clockwise, as `Node::bbox_angle` and the Rotate tool keep it)
@@ -434,7 +436,7 @@ fn rectangle(s: &mut Session, p: &Value) -> Result<Value> {
         xf: rect_transform(r, p, "shape.rectangle")?,
     };
     let label = if radius > 0.0 { "Rounded Rectangle" } else { "Rectangle" };
-    add_art_turned(s, label, path_kind(live.to_path(), Some(live)), f64_or(p, "rotation", 0.0))
+    add_art_turned(s, label, path_kind(live.to_path(), Some(live)), f64_or(p, "rotation", 0.0), true)
 }
 
 /// The most anchors `shape.ellipse` draws, as many as a polygon's sides.
@@ -455,14 +457,15 @@ fn ellipse(s: &mut Session, p: &Value) -> Result<Value> {
     if x != 4 {
         // Another count is a plain path: a live ellipse always has 4 anchors.
         let path = shapes::ellipse_with_anchors(Rect::new(0.0, 0.0, r.width(), r.height()), x as u32).transformed(xf);
-        return add_art_turned(s, "Ellipse", path_kind(path, None), rotation);
+        return add_art_turned(s, "Ellipse", path_kind(path, None), rotation, true);
     }
     let live = LiveShape::Ellipse { w: r.width(), h: r.height(), pie: (0.0, 360.0), xf };
-    add_art_turned(s, "Ellipse", path_kind(live.to_path(), Some(live)), rotation)
+    add_art_turned(s, "Ellipse", path_kind(live.to_path(), Some(live)), rotation, true)
 }
 
 /// A live ellipse whose edge passes through two or three points: `points`, or the two or three
-/// selected anchor points ([`selected_anchor_points`]). Two points are the ends of a diameter. With
+/// selected anchor points ([`selected_anchor_points`]). Two points are the ends of a diameter. A
+/// size gives the circle from one point or a center ([`sized_circle`]). With
 /// `anchors: "points"` the circle is a plain path with an anchor at each point
 /// ([`shapes::circle_with_anchors_at`]); otherwise it is a live ellipse. One undo step, named as an
 /// Ellipse tool drag is.
@@ -470,6 +473,8 @@ fn circle_through_points(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "shape.circleThroughPoints";
     const SAME: &str = "no circle passes through these points: two are the same or all three lie on one line";
     let (center, radius, points) = match p.get("center") {
+        // A size given as a number.
+        _ if SIZE_KEYS.iter().any(|k| crate::cmd::given(p, k).is_some()) => sized_circle(p, C)?,
         // From a center: the circle at `center` whose edge passes through the one point. A null
         // `center` is refused, as a null `points` with a center is.
         Some(c) => {
@@ -488,7 +493,7 @@ fn circle_through_points(s: &mut Session, p: &Value) -> Result<Value> {
             (c, r, vec![q])
         }
         None => {
-            let points = match p.get("points").filter(|v| !v.is_null()) {
+            let points = match crate::cmd::given(p, "points") {
                 Some(v) => two_or_three_points(v).ok_or_else(|| bad(C, "`points` must be two or three [x, y] pairs of numbers"))?,
                 None => selected_anchor_points(s)?.ok_or_else(|| bad(C, "direct-select two or three anchor points, or give `points`"))?,
             };
@@ -518,6 +523,42 @@ fn circle_through_points(s: &mut Session, p: &Value) -> Result<Value> {
     out["cy"] = json!(center.y);
     out["radius"] = json!(radius);
     Ok(out)
+}
+
+/// The params that give a circle's size, or the direction it is drawn in, by number.
+const SIZE_KEYS: [&str; 3] = ["diameter", "radius", "angle"];
+
+/// The center, radius and points of the circle `p` gives `cmd` by its size: `diameter` from the one
+/// point in `points` in the direction `angle`, or `diameter` or `radius` around `center`, with its
+/// point on the outline at `angle`.
+fn sized_circle(p: &Value, cmd: &str) -> Result<(Point, f64, Vec<Point>)> {
+    use vectorcraft_tools::value_box::point_at;
+    let given = |key: &str| crate::cmd::given(p, key);
+    let size = |key: &str| super::pathops::length_given(p, key, cmd);
+    let angle = number_or(p, "angle", 0.0, cmd)?;
+    let (diameter, radius) = match (size("diameter")?, size("radius")?) {
+        (Some(d), None) => (d, d / 2.0),
+        (None, Some(r)) if given("center").is_some() => (r * 2.0, r),
+        (None, Some(_)) => return Err(bad(cmd, "`radius` needs `center`")),
+        (Some(_), Some(_)) => return Err(bad(cmd, "give `diameter` or `radius`, not both")),
+        (None, None) => return Err(bad(cmd, "`angle` needs `diameter` or `radius`")),
+    };
+    if !(radius > 0.0 && diameter.is_finite() && angle.is_finite()) {
+        return Err(bad(cmd, "the circle's size must be greater than 0"));
+    }
+    if let Some(c) = given("center") {
+        if given("points").is_some() {
+            return Err(bad(cmd, "with `center`, give `points` or a size, not both"));
+        }
+        let c = pair(c).ok_or_else(|| bad(cmd, "`center` must be an [x, y] pair of numbers"))?;
+        return Ok((c, radius, vec![point_at(c, radius, angle)]));
+    }
+    let one = given("points").and_then(Value::as_array).and_then(|v| match v.as_slice() {
+        [q] => pair(q),
+        _ => None,
+    });
+    let a = one.ok_or_else(|| bad(cmd, "with `diameter`, `points` must hold one [x, y] pair of numbers, or give `center`"))?;
+    Ok((point_at(a, radius, angle), radius, vec![a, point_at(a, diameter, angle)]))
 }
 
 /// The point an `[x, y]` pair of finite numbers gives.
@@ -637,29 +678,67 @@ fn count_or(p: &Value, key: &str, default: u64, cmd: &str) -> Result<u64> {
     }
 }
 
+fn edge_length(p: &Value, command: &str) -> Result<Option<f64>> {
+    if super::given(p, "edgeLength").is_none() {
+        return Ok(None);
+    }
+    let edge = super::number_or(p, "edgeLength", 0.0, command)?;
+    if edge <= 0.0 {
+        return Err(bad(command, "edgeLength must be greater than zero"));
+    }
+    Ok(Some(edge))
+}
+
 fn polygon(s: &mut Session, p: &Value) -> Result<Value> {
-    let c = Point::new(f64_req(p, "cx", "shape.polygon")?, f64_req(p, "cy", "shape.polygon")?);
-    let r = f64_req(p, "radius", "shape.polygon")?.abs();
-    check_numbers(p, &["rotation"], "shape.polygon")?;
-    let sides = count_or(p, "sides", 6, "shape.polygon")?.clamp(3, 1000) as u32;
+    const C: &str = "shape.polygon";
+    let c = Point::new(f64_req(p, "cx", C)?, f64_req(p, "cy", C)?);
+    check_numbers(p, &["rotation"], C)?;
+    let sides = count_or(p, "sides", 6, C)?.clamp(3, 1000) as u32;
+    let edge = edge_length(p, C)?;
+    let r = match edge {
+        Some(edge) => {
+            check_numbers(p, &["radius"], C)?;
+            edge / (2.0 * (std::f64::consts::PI / f64::from(sides)).sin())
+        }
+        None => f64_req(p, "radius", C)?.abs(),
+    };
+    if !r.is_finite() {
+        return Err(bad(C, "edgeLength gives a radius outside the supported range"));
+    }
     let rot = f64_or(p, "rotation", 0.0);
     let xf = Affine::translate(c.to_vec2()) * craft_geom::rotate_deg(rot);
     let live = LiveShape::Polygon { radius: r, sides, xf, radii: vec![], kinds: vec![], radii_relative: false };
-    add_art_turned(s, "Polygon", path_kind(live.to_path(), Some(live)), constrained_turn(s, rot))
+    add_art_turned(s, "Polygon", path_kind(live.to_path(), Some(live)), constrained_turn(s, rot), edge.is_none())
 }
 
 fn star(s: &mut Session, p: &Value) -> Result<Value> {
-    let c = Point::new(f64_req(p, "cx", "shape.star")?, f64_req(p, "cy", "shape.star")?);
-    let r1 = f64_req(p, "radius1", "shape.star")?.abs();
-    check_numbers(p, &["radius2", "rotation"], "shape.star")?;
-    let r2 = f64_or(p, "radius2", r1 / 2.0).abs();
-    let n = count_or(p, "points", 5, "shape.star")?.clamp(2, 1000) as u32;
+    const C: &str = "shape.star";
+    let c = Point::new(f64_req(p, "cx", C)?, f64_req(p, "cy", C)?);
+    let edge = edge_length(p, C)?;
+    let mut r1 = if edge.is_some() { number_or(p, "radius1", 1.0, C)? } else { f64_req(p, "radius1", C)? }.abs();
+    check_numbers(p, &["radius2", "rotation"], C)?;
+    let mut r2 = f64_or(p, "radius2", r1 / 2.0).abs();
+    let n = count_or(p, "points", 5, C)?.clamp(2, 1000) as u32;
+    if let Some(edge) = edge {
+        let largest = r1.max(r2);
+        if largest == 0.0 {
+            return Err(bad(C, "edgeLength needs at least one nonzero radius"));
+        }
+        let (outer, inner) = (r1 / largest, r2 / largest);
+        let half_angle = std::f64::consts::PI / (2.0 * f64::from(n));
+        let unit_edge = (outer - inner).hypot(2.0 * (outer * inner).sqrt() * half_angle.sin());
+        let scale = edge / unit_edge;
+        (r1, r2) = (scale * outer, scale * inner);
+        if !r1.is_finite() || !r2.is_finite() {
+            return Err(bad(C, "edgeLength gives radii outside the supported range"));
+        }
+    }
     let rot = f64_or(p, "rotation", 0.0);
     // A quarter or whole turn (a Constrain Angle of 90°, say) turns the upright star exactly.
     let xf = Affine::translate(c.to_vec2()) * craft_geom::rotate_deg(rot);
     // The star stays live: its point count and ratio can change later (`object.setLiveShape`).
     let live = LiveShape::Star { r1, r2, points: n, xf, radii: vec![], kinds: vec![], radii_relative: false };
-    add_art_turned(s, "Star", path_kind(live.to_path(), Some(live)), constrained_turn(s, rot))
+    add_art_turned(s, "Star", path_kind(live.to_path(), Some(live)), constrained_turn(s, rot), edge.is_none())
 }
 
 fn line(s: &mut Session, p: &Value) -> Result<Value> {
@@ -698,7 +777,7 @@ fn spiral(s: &mut Session, p: &Value) -> Result<Value> {
         let c = c.to_vec2();
         path.transformed(Affine::translate(c) * craft_geom::rotate_deg(rotation) * Affine::translate(-c))
     };
-    add_art_turned(s, "Spiral", path_kind(path, None), constrained_turn(s, rotation))
+    add_art_turned(s, "Spiral", path_kind(path, None), constrained_turn(s, rotation), true)
 }
 
 fn arc(s: &mut Session, p: &Value) -> Result<Value> {
@@ -743,7 +822,7 @@ fn arc(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         let a = Point::new(f64_req(p, "x1", "shape.arc")?, f64_req(p, "y1", "shape.arc")?);
         let b = Point::new(f64_req(p, "x2", "shape.arc")?, f64_req(p, "y2", "shape.arc")?);
-        (shapes::arc(a, b, slope(100.0)?, closed, base_x), a)
+        (arc_between(a, b, slope(100.0)?, closed, base_x), a)
     };
     // 0 and whole turns leave the path as it is; quarter turns are exact.
     let bbox_angle = bbox_turn(rotation);
@@ -760,6 +839,27 @@ fn arc(s: &mut Session, p: &Value) -> Result<Value> {
         s.paint.stroke_width.max(0.1),
     );
     insert_look_turned(s, "Arc", path_kind(path, None), look, None, true, bbox_angle, true)
+}
+
+/// The arc of `shape.arc`'s `x1`, `y1`, `x2`, `y2` form, from `a` to `b`. With its base along x
+/// and a positive slope it leaves `a` along the x axis ([`shapes::arc`]: convex toward
+/// `(b.x, a.y)`, closed through `(a.x, b.y)`); along y it leaves `a` along the y axis, convex
+/// toward `(a.x, b.y)` and closed through `(b.x, a.y)`. A negative slope bends either one the
+/// other way. Either way it starts at `a` and ends at `b`.
+fn arc_between(a: Point, b: Point, slope: f64, closed: bool, base_x: bool) -> PathData {
+    if base_x {
+        return shapes::arc(a, b, slope, closed, true);
+    }
+    // The base-X arc from `b` to `a` is the base-Y arc from `a` to `b` run backward.
+    let mut path = shapes::arc(b, a, slope, closed, true);
+    for sp in &mut path.subpaths {
+        sp.reverse();
+        if sp.closed {
+            // Reversed, the closing corner comes first; start at `a` again.
+            sp.anchors.rotate_left(1);
+        }
+    }
+    path
 }
 
 /// An open circular arc from `start` to `end` ([`shapes::CircularArc`]): through `through`, or
@@ -866,24 +966,21 @@ fn grid_group(s: &mut Session, label: &str, (paths, bbox_angle): (Vec<PathData>,
     Ok(json!({ "id": id.0 }))
 }
 
-/// A grid's divider count `count` (5 when absent or null; a whole number of 0 or more, so 4.0 gives
-/// 4, and anything else, such as 2.5, -1 or `"3"`, is an error; at most 999) with its skew `key` in
-/// percent (0 when absent, clamped to ±[`shapes::GRID_SKEW_MAX`]).
+/// A grid's divider count `count` (5 when absent; a whole number of 0 or more, so 4.0 gives 4, and
+/// anything else, such as null, 2.5, -1 or `"3"`, is an error; at most 999) with its skew `key` in
+/// percent (0 when absent, clamped to ±[`shapes::GRID_SKEW_MAX`]; null is an error).
 fn dividers(p: &Value, count: &str, key: &str, cmd: &str) -> Result<(u32, f64)> {
     let n = count_or(p, count, 5, cmd)?.min(999) as u32;
-    let skew = match p.get(key) {
-        None | Some(Value::Null) => 0.0,
+    let skew = match super::given(p, key) {
+        None => 0.0,
         Some(v) => v.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, format!("`{key}` must be a number")))?,
     };
     Ok((n, skew.clamp(-shapes::GRID_SKEW_MAX, shapes::GRID_SKEW_MAX)))
 }
 
-/// A grid's on/off option `key` (`default` when absent).
+/// A grid's on/off option `key` (`default` when absent), read by [`switch_or`](super::switch_or).
 fn switch(p: &Value, key: &str, default: bool, cmd: &str) -> Result<bool> {
-    match p.get(key) {
-        None | Some(Value::Null) => Ok(default),
-        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, format!("`{key}` must be true or false"))),
-    }
+    super::switch_or(p, key, default, cmd)
 }
 
 fn rect_grid(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1120,7 +1217,7 @@ pub(crate) fn new_type_alignment(s: &mut Session, p: &Value, cmd: &str, t: &mut 
         t.para.justify = super::typecmd::justify_param(j).ok_or_else(|| bad(cmd, "justify must be auto|left|center|right|justifyAll"))?;
     }
     let japanese = s.japanese_interface();
-    let leading = match p.get("leadingModel").filter(|v| !v.is_null()) {
+    let leading = match crate::cmd::given(p, "leadingModel") {
         Some(v) => match v.as_str() {
             Some("romanBaseline") => LeadingModel::RomanBaseline,
             Some("emBoxTop") => LeadingModel::EmBoxTop,

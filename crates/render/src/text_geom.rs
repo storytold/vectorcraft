@@ -177,7 +177,7 @@ fn stroke_boundary(glyph: &BezPath) -> Option<BezPath> {
     if !overlaps {
         return None;
     }
-    let boundary = vectorcraft_pathops::try_normalize(&path, FillRule::NonZero).ok()?.to_bezpath();
+    let boundary = craft_pathops::try_normalize(&path, FillRule::NonZero).ok()?.to_bezpath();
     (!boundary.elements().is_empty()).then_some(boundary)
 }
 

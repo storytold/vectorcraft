@@ -9,13 +9,15 @@ use super::{
     ROTATED_TYPE, Rect, STROKES, SUBLAYERS, Shape, StrokeLayer, SubPath, TITLE_AND_COLOR_NAMES, TRANSPARENCY, TYPE, TYPE_ATTRIBUTES, TextKind,
     TextObject, UNDECODED, Vec2, Write, ai_ops, latin, ps, stroke,
 };
-use super::{CONIC, CONIC_WEDGES, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, PERCEPTUAL_STOPS, SPREAD, SPREAD_CAPPED};
+use super::{CONIC, CONIC_WEDGES, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMAGE_INK, PERCEPTUAL_STOPS, SPREAD, SPREAD_CAPPED};
 use crate::gradient_key::gradient_key;
 
 #[cfg(test)]
 thread_local! {
     /// How many times [`Writer::coverage`] has worked out an image's coverage on this thread.
     pub(super) static COVERAGE_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Source alpha scans for consecutive pieces of an opaque colorized image.
+    pub(super) static ALPHA_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Whether [`Numbered::take`] numbers names on this thread by searching the names given so
     /// far, one number at a time, for each number it tries.
     pub(super) static SCANNED_NAMES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -31,6 +33,46 @@ fn same_gradient(a: &Gradient, b: &Gradient) -> bool {
     #[cfg(test)]
     GRADIENT_COMPARISONS.with(|c| c.set(c.get() + 1));
     a == b
+}
+
+/// The type path's own fill and stroke ([`TextObject::type_path_appearance`]) as a text object's
+/// frame or path holds them: at most one solid fill below at most one plain solid stroke, each
+/// shown at full opacity in Normal mode, without effects. Strokes need a finite, positive width.
+/// `Some((None, None))` without drawable rows; `None` when the type path has fills or strokes the
+/// frame or path can't hold, or drawable rows on more than one non-empty subpath.
+fn type_path_inline(t: &TextObject) -> Option<(Option<&FillLayer>, Option<&StrokeLayer>)> {
+    let Some(ap) = t.type_path_appearance() else { return Some((None, None)) };
+    // A fill or stroke without paint, or a stroke without a drawable width, draws nothing.
+    let items: Vec<&AppearanceItem> =
+        ap.items.iter().filter(|i| !i.paint().is_none() && !matches!(i, AppearanceItem::Stroke(s) if !valid_stroke_width(s))).collect();
+    let plain = |i: &&AppearanceItem| i.visible() && i.opacity() >= 1.0 && i.blend() == BlendMode::Normal && i.effects().is_empty();
+    if !ap.effects.is_empty() || !items.iter().all(plain) {
+        return None;
+    }
+    if items.is_empty() {
+        return Some((None, None));
+    }
+    // The text object's frame or path holds one subpath; paint on more goes to a path of its own.
+    let path = match &t.kind {
+        TextKind::Point => None,
+        TextKind::Area { frame } => Some(frame),
+        TextKind::OnPath { path, .. } => Some(path),
+    };
+    if path.is_some_and(|p| p.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).take(2).count() > 1) {
+        return None;
+    }
+    let solid = |f: &FillLayer| matches!(f.paint, Paint::Solid { .. });
+    match items.as_slice() {
+        [AppearanceItem::Fill(f)] if solid(f) => Some((Some(f), None)),
+        [AppearanceItem::Stroke(s)] if direct_stroke(s) => Some((None, Some(s))),
+        [AppearanceItem::Fill(f), AppearanceItem::Stroke(s)] if solid(f) && direct_stroke(s) => Some((Some(f), Some(s))),
+        _ => None,
+    }
+}
+
+/// Whether a stroke has a finite, positive width that can draw ink.
+fn valid_stroke_width(s: &StrokeLayer) -> bool {
+    s.width > 0.0 && s.width.is_finite()
 }
 
 /// An image's coverage ([`ImageBlob::coverage`]): its width, its height and one byte a pixel.
@@ -78,6 +120,8 @@ pub(super) struct Writer<'a> {
     /// The coverage of [`Self::last_image`] once a colorized piece of it asked for it (`Some(None)`
     /// when it can't be worked out), so the pieces of a colorized warped image work it out once.
     last_coverage: Option<Option<Coverage>>,
+    /// Whether the last decoded source has transparent pixels, once requested.
+    last_alpha: Option<bool>,
     /// The images written whole so far, by the address of their data (which each entry keeps).
     whole_images: std::collections::HashMap<usize, Arc<Vec<u8>>>,
     /// Writing a graph's art with its records: a graph inside it is written as its art.
@@ -119,6 +163,7 @@ impl<'a> Writer<'a> {
             clips: vec![],
             last_image: None,
             last_coverage: None,
+            last_alpha: None,
             whole_images: std::collections::HashMap::new(),
             in_graph: false,
             gradient_names: Numbered::default(),
@@ -225,8 +270,12 @@ impl<'a> Writer<'a> {
         self.locked = false;
         self.line("0 A");
         self.in_hidden = !n.visible;
-        // Ruler guides are kept in the document's native copy only.
-        let art: Vec<Arc<Node>> = children.iter().filter(|c| !c.is_ruler_guide()).cloned().collect();
+        // Ruler guides are kept in the document's native copy only. A layer at opacity 0 draws
+        // none of its art, so none of it is written.
+        let art: Vec<Arc<Node>> = match n.opacity > 0.0 {
+            true => children.iter().filter(|c| !c.is_ruler_guide()).cloned().collect(),
+            false => vec![],
+        };
         self.contents(&art, *clip, false);
         self.in_hidden = false;
         self.line("LB\n%AI5_EndLayer--");
@@ -288,6 +337,10 @@ impl<'a> Writer<'a> {
         if n.is_ruler_guide() {
             return;
         }
+        // An object at opacity 0 draws nothing; the format has no opacity, so writing it would paint it.
+        if n.opacity.is_nan() || n.opacity <= 0.0 {
+            return;
+        }
         if !n.visible && !self.in_hidden {
             match self.hidden {
                 HiddenObjects::Omit => {
@@ -344,7 +397,7 @@ impl<'a> Writer<'a> {
             }
             NodeKind::Text(t) => {
                 self.lock(locked);
-                self.text(t);
+                self.text(n, t);
             }
             // A distorted image too deep for its pieces is written at the placement nearest its
             // corners.
@@ -362,7 +415,7 @@ impl<'a> Writer<'a> {
                     }
                     None => im.xf,
                 };
-                self.image(blob, im.width, im.height, xf, colorize.map(|p| (p, n.colorize_overprints())));
+                self.image(blob, im.width, im.height, xf, colorize.map(|p| (p, n.colorize_overprints(), n.colorize_opaque())));
             }
             NodeKind::SymbolInstance { symbol, xf } => {
                 self.warn(LIVE);
@@ -437,9 +490,12 @@ impl<'a> Writer<'a> {
     /// paint behind the art, inside the clip, and its strokes over it, outside.
     fn clip_group(&mut self, children: &[Arc<Node>], locked: bool) {
         let Some((clip, rest)) = children.split_first() else { return };
+        let paint = clip.clip_paint();
+        if let Some(background) = &paint.background {
+            self.node(background, locked);
+        }
         // Nothing to clip by hides the clipped art.
         let Some((outline, rule)) = vectorcraft_effects::clip_outline(clip) else { return };
-        let paint = clip.clip_paint();
         self.lock(locked);
         self.line("q");
         let path = PathData::from_bezpath(&outline);
@@ -483,7 +539,8 @@ impl<'a> Writer<'a> {
     }
 
     /// A path's fills and strokes: one object with one fill and a plain stroke over it where it
-    /// can be, else a group of an object for each (in paint order).
+    /// can be, else a group of an object for each (in paint order). Fills and strokes at opacity 0
+    /// draw nothing and are left out, as are strokes without a finite, positive width.
     fn shape(&mut self, n: &Node, path: &PathData, rule: FillRule) {
         if path.is_empty() {
             return;
@@ -493,8 +550,8 @@ impl<'a> Writer<'a> {
             .items
             .iter()
             .filter(|i| match i {
-                AppearanceItem::Fill(f) => f.visible && !f.paint.is_none(),
-                AppearanceItem::Stroke(s) => s.visible && !s.paint.is_none() && s.width > 0.0 && s.width.is_finite(),
+                AppearanceItem::Fill(f) => f.visible && !f.paint.is_none() && f.opacity > 0.0,
+                AppearanceItem::Stroke(s) => s.visible && !s.paint.is_none() && s.opacity > 0.0 && valid_stroke_width(s),
             })
             .collect();
         for i in &items {
@@ -726,9 +783,16 @@ impl<'a> Writer<'a> {
 
     // ---------- colour ----------
 
-    /// How `p` (a solid paint) is written.
+    /// How `p` (a solid paint) is written. Another paint is written as a color, never black: a
+    /// gradient with stops as their average color, any other paint as a middle gray.
     pub(super) fn ink(&self, p: &Paint) -> Ink {
-        let Paint::Solid { color, swatch, tint } = p else { return Ink::Gray(0.0) };
+        let Paint::Solid { color, swatch, tint } = p else {
+            let near = match p {
+                Paint::Gradient(g) if !g.gradient.stops.is_empty() => average(&g.gradient),
+                _ => Color::gray(0.5),
+            };
+            return self.ink(&Paint::solid(near));
+        };
         let doc = self.doc;
         let intent = self.cms.settings().intent;
         if let Some(name) = swatch
@@ -878,8 +942,9 @@ impl<'a> Writer<'a> {
     // ---------- type ----------
 
     /// Type: a text object when the format can hold it as text, else its outlines (type with
-    /// rotated characters among them, which keeps their rotation).
-    fn text(&mut self, t: &TextObject) {
+    /// rotated characters among them, which keeps their rotation). The node supplies the type
+    /// path and excludes its paint when the text is attached to perspective.
+    fn text(&mut self, n: &Node, t: &TextObject) {
         if !invertible(t.xf) {
             return;
         }
@@ -887,9 +952,25 @@ impl<'a> Writer<'a> {
         if t.dynamic_text && matches!(t.kind, TextKind::OnPath { .. }) {
             self.warn(DYNAMIC_TEXT);
         }
+        let as_text = !self.outline_text && writable(self.doc, t);
+        // The type path's own fills and strokes, behind the characters: painted on the text
+        // object's frame or path when it holds them there, else as a path object of their own.
+        let frame = n.type_path_shape();
+        if let Some(shape) = &frame
+            && !(as_text && type_path_inline(t).is_some())
+            && let NodeKind::Path { path, rule, .. } = &shape.kind
+        {
+            let locked = self.locked;
+            let baked = vectorcraft_effects::bake_appearance(Some(self.doc), shape);
+            if let Some(baked) = baked {
+                self.node(&baked, locked);
+            } else {
+                self.shape(shape, path, *rule);
+            }
+        }
         if !self.outline_text {
-            if writable(self.doc, t) {
-                return self.text_object(t);
+            if as_text {
+                return self.text_object(t, frame.is_some());
             }
             if !holds_as_text(t) {
                 self.warn(TYPE);
@@ -909,7 +990,8 @@ impl<'a> Writer<'a> {
     /// the sizes the Character panel shows; then a run whose font size measures a height other
     /// than the em box is written at the em size it is drawn at
     /// ([`vectorcraft_text::FontDb::font_heights_resolved`]).
-    fn text_object(&mut self, t: &TextObject) {
+    /// `paint_path` permits inline frame paint only when the node has a drawable type path.
+    fn text_object(&mut self, t: &TextObject, paint_path: bool) {
         if lost_attributes(t) {
             self.warn(TYPE_ATTRIBUTES);
         }
@@ -934,9 +1016,27 @@ impl<'a> Writer<'a> {
         ps::push_nums(&mut self.body, &[a, b, c, d, e, f, start]);
         self.line("Tp");
         if let Some(sp) = path {
+            // The type path's own fill and stroke paint the frame or path (`F`, `S` or `B`).
+            let (fill, stroke) = if paint_path { type_path_inline(t).unwrap_or((None, None)) } else { (None, None) };
+            if let Some(f) = fill {
+                self.color(&f.paint, false);
+                self.line(if f.overprint { "1 O" } else { "0 O" });
+            }
+            if let Some(s) = stroke {
+                self.color(&s.paint, true);
+                self.line(if s.overprint { "1 R" } else { "0 R" });
+                self.line_style(s);
+            }
+            self.line("0 XR");
             let placed = SubPath::new(sp.anchors.iter().map(|a| a.transform(t.xf)).collect(), sp.closed);
             self.subpath(&placed);
-            self.line(if sp.closed { "n" } else { "N" });
+            let op = match (fill.is_some(), stroke.is_some()) {
+                (true, true) => "b",
+                (true, false) => "f",
+                (false, true) => "s",
+                (false, false) => "n",
+            };
+            self.line(&if sp.closed { op.to_string() } else { op.to_ascii_uppercase() });
         }
         self.line("TP");
         let mut para = 0usize;
@@ -1129,14 +1229,17 @@ impl<'a> Writer<'a> {
     /// `%AI5_EndRaster`, then `F`. §8.4's examples have no `F`; without it, an app reading the file
     /// can leave out an image in a clipping group and the art after it. No path is open there, so
     /// the `F` paints nothing. `blob` holds the pixels, placed as a grid of `width` × `height`
-    /// by `xf`, and `colorize` is the solid color the image is colorized with and whether it
-    /// overprints. A colorized image whose pixels are all black or white is written as an image
+    /// by `xf`, and `colorize` is the solid color the image is colorized with, whether it
+    /// overprints and whether it is opaque ([`vectorcraft_doc::NodeExtras::colorize_opaque`]). A
+    /// colorized image that is not opaque and whose pixels are all black or white is written as an image
     /// mask (ImageMask 1, §8.1): its color as the fill with its fill overprint, then 1-bit
     /// samples, a 0 bit for each black pixel, which takes the color, and a 1 bit for each white
     /// pixel, which is clear. Another colorized image is written with
-    /// its color in its pixels. In a clipping group, an image whose pixels were written whole
+    /// its color in its pixels over white, in RGB (an opaque one as its color tinted to each
+    /// pixel's darkness, then converted): a spot color or overprint it has is left out,
+    /// with a warning. In a clipping group, an image whose pixels were written whole
     /// already is written as the part of them the group shows ([`ai_ops::image_window`]).
-    fn image(&mut self, blob: Option<&ImageBlob>, width: u32, height: u32, xf: Affine, colorize: Option<(&Paint, bool)>) {
+    fn image(&mut self, blob: Option<&ImageBlob>, width: u32, height: u32, xf: Affine, colorize: Option<(&Paint, bool, bool)>) {
         let flip = Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]);
         let m = self.to_art * xf * flip;
         if !invertible(m) {
@@ -1158,12 +1261,12 @@ impl<'a> Writer<'a> {
         // The object places the image's own pixel grid (its width × height) wherever the file's is.
         let fit = Affine::scale_non_uniform(f64::from(width.max(1)) / f64::from(w), f64::from(height.max(1)) / f64::from(h));
         let coverage = match colorize {
-            Some((paint, overprint)) => {
+            Some((paint, overprint, opaque)) => {
                 let Some((_, _, coverage)) = self.coverage(blob).filter(|(cw, ch, _)| (*cw, *ch) == (w, h)) else {
                     self.warn(UNDECODED);
                     return;
                 };
-                Some((paint, overprint, coverage))
+                Some((paint, overprint, opaque, coverage))
             }
             None => None,
         };
@@ -1180,9 +1283,9 @@ impl<'a> Writer<'a> {
         let (w, h) = (x1 - x0, y1 - y0);
         // Over white.
         let over = |c: u8, a: u8| ((u32::from(c) * u32::from(a) + 255 * (255 - u32::from(a)) + 127) / 255) as u8;
-        if let Some((paint, overprint, coverage)) = coverage {
+        if let Some((paint, overprint, opaque, coverage)) = coverage {
             let coverage = ai_ops::window_samples(&coverage, img.width(), 1, window);
-            if coverage.iter().all(|&v| v == 0 || v == 255) {
+            if !opaque && coverage.iter().all(|&v| v == 0 || v == 255) {
                 let stride = (w as usize).div_ceil(8);
                 let mut bits = vec![0xFF; stride.saturating_mul(h as usize)];
                 for (i, _) in coverage.iter().enumerate().filter(|(_, v)| **v == 255) {
@@ -1196,9 +1299,37 @@ impl<'a> Writer<'a> {
                 self.raster(m, &format!("0 0 {w} {h} {w} {h} 1 1 0 0 0 1"), &bits);
                 return;
             }
+            // Raster pixels are RGB: a spot ink and overprinting have no place in them.
+            if overprint || matches!(self.ink(paint), Ink::Spot { .. }) {
+                self.warn(IMAGE_INK);
+            }
             let rgb = paint.color().map_or([0; 3], |c| c.to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
-            let samples: Vec<u8> = coverage.iter().flat_map(|&a| rgb.map(|c| over(c, a))).collect();
-            self.warn(IMAGE_ALPHA);
+            let mut tints = [None; 256];
+            let samples: Vec<u8> = coverage
+                .iter()
+                .enumerate()
+                .flat_map(|(i, &a)| {
+                    if opaque {
+                        // Coverage already includes alpha. Recover darkness from the decoded
+                        // source instead, then flatten the converted color over paper.
+                        let [r, g, b, alpha] = image::GenericImageView::get_pixel(img.as_ref(), x0 + i as u32 % w, y0 + i as u32 / w).0;
+                        let dark = (255.0 - (0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b))).clamp(0.0, 255.0).round() as u8;
+                        // Scale the source inks before converting, once per darkness level.
+                        let tinted = *tints[usize::from(dark)].get_or_insert_with(|| {
+                            paint
+                                .color()
+                                .map_or([0; 3], |c| c.tinted(f32::from(dark) / 255.0).to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8))
+                        });
+                        tinted.map(|c| over(c, alpha))
+                    } else {
+                        rgb.map(|c| over(c, a))
+                    }
+                })
+                .collect();
+            // An opaque image loses only the alpha of its own pixels, if they have any.
+            if !opaque || self.has_transparency(blob) {
+                self.warn(IMAGE_ALPHA);
+            }
             self.raster(m, &format!("0 0 {w} {h} {w} {h} 8 3 0 0 0 0"), &samples);
             return;
         }
@@ -1239,7 +1370,20 @@ impl<'a> Writer<'a> {
         .map(Arc::new);
         self.last_image = Some((blob.clone(), img.clone()));
         self.last_coverage = None;
+        self.last_alpha = None;
         img
+    }
+
+    /// Source alpha, scanned once for consecutive pieces of the last decoded image.
+    fn has_transparency(&mut self, blob: &ImageBlob) -> bool {
+        if let Some(alpha) = self.last_alpha {
+            return alpha;
+        }
+        #[cfg(test)]
+        ALPHA_RUNS.with(|n| n.set(n.get() + 1));
+        let alpha = blob.has_transparency();
+        self.last_alpha = Some(alpha);
+        alpha
     }
 
     /// The coverage of `blob` ([`ImageBlob::coverage`]), worked out once for images that follow one

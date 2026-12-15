@@ -24,12 +24,20 @@ craft-codepage = { workspace = true }
 craft-docpath = { workspace = true }
 craft-proof = { workspace = true }
 craft-geom = { workspace = true }
+write-fonts = "0.48.1"
+brotli = { version = "9.1", default-features = false, features = ["std"] }
+ttf-parser = "0.25.1"
+harfrust = { workspace = true }
+unicode-bidi = "0.3.18"
+unicode-script = "0.5"
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "png-format"] }
+web-time = "1"
 vectorcraft-color = { workspace = true }
 vectorcraft-doc = { workspace = true }
 vectorcraft-tools = { workspace = true }
 vectorcraft-text = { workspace = true }
 vectorcraft-render = { workspace = true }
-vectorcraft-pathops = { workspace = true }
+craft-pathops = { workspace = true }
 # The panels and hinges of a packaging blank (Packaging Tools' Check Fold Lines).
 vectorcraft-three-d = { workspace = true }
 vectorcraft-brush = { workspace = true }
@@ -52,6 +60,7 @@ vectorcraft-js = { workspace = true }
 vectorcraft-apischema = { workspace = true }
 image = { workspace = true }
 craft-image-codecs = { workspace = true }
+craft-psd = { workspace = true }
 tiff = { workspace = true }
 jxl-oxide = { workspace = true }
 jxl-color = { workspace = true }
@@ -72,6 +81,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }
+# Content fingerprints for user libraries on every target.
+sha2 = { version = "0.10", default-features = false }
 # Whether two file names differ only in their Unicode normalization form, in a folder that ignores
 # it (`script::dom::raster_capture`). Already in Cargo.lock, so this adds no new crate.
 unicode-normalization = "0.1.26"
@@ -102,7 +113,6 @@ craft-font-catalog = { workspace = true }
 # user's key store keeps: Keychain on macOS, Credential Manager on Windows, the Secret Service on
 # Linux. All MIT OR Apache-2.0.
 hmac = "0.12.1"
-sha2 = { version = "0.10", default-features = false }
 getrandom = "0.4"
 keyring-core = "1.1"
 
@@ -127,6 +137,8 @@ craft-jxl = { workspace = true }
 hayro-ccitt = { workspace = true }
 craft-stream-codecs = { workspace = true }
 vectorcraft-affinity = { workspace = true, features = ["synth"] }
+# The embedded preview's bounded reader, fuzzed with the native files (tests/import_fuzz.rs).
+vectorcraft-quicklook = { workspace = true }
 craft-cdr = { workspace = true, features = ["synth"] }
 crc32fast = { workspace = true }
 vectorcraft-testkit = { workspace = true }

@@ -306,6 +306,9 @@ impl<'a> Scene<'a> {
             return;
         };
         let paint = first.clip_paint();
+        if let Some(background) = &paint.background {
+            self.node(background, false);
+        }
         let outline = if self.clips {
             // Nothing to clip by hides the clipped art (as on the canvas).
             let Some((path, rule)) = vectorcraft_effects::clip_outline(first) else { return };
@@ -345,7 +348,7 @@ impl<'a> Scene<'a> {
             self.warn(MASKS);
         }
         let raster = |fx: &[vectorcraft_doc::Effect]| fx.iter().any(|e| e.visible && vectorcraft_effects::is_raster(&e.id));
-        if raster(&n.appearance.effects) || n.appearance.items.iter().any(|i| raster(i.effects())) {
+        if raster(&n.appearance.effects) || n.appearance.items.iter().any(|i| vectorcraft_effects::draws_effects(n, i) && raster(i.effects())) {
             self.warn(RASTER_FX);
         }
     }

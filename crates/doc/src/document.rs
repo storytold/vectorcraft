@@ -74,6 +74,8 @@ impl Document {
             puppet,
             new_art,
             dimensions,
+            svg_size_in_points,
+            connectors,
             retired_artboard_id: _,
             type_measured: _,
             opened_artboard: _,
@@ -152,6 +154,8 @@ impl Document {
             }
             && *new_art == other.new_art
             && *dimensions == other.dimensions
+            && *svg_size_in_points == other.svg_size_in_points
+            && *connectors == other.connectors
     }
 
     /// Document Raster Effects Settings › Resolution in ppi, 1 to 2400 (72 when the stored value
@@ -263,6 +267,8 @@ impl Document {
             puppet: None,
             new_art: Default::default(),
             dimensions: false,
+            svg_size_in_points: false,
+            connectors: false,
             retired_artboard_id: Default::default(),
             type_measured: Default::default(),
             opened_artboard: None,
@@ -604,13 +610,23 @@ impl Document {
         fn holds_dimension(n: &Node) -> bool {
             n.extras().dimension.is_some() || n.children().into_iter().flatten().any(|c| holds_dimension(c))
         }
+        fn holds_connector(n: &Node) -> bool {
+            n.extras().connector.is_some() || n.children().into_iter().flatten().any(|c| holds_connector(c))
+        }
         let id = node.id;
         self.check_ruler_guide_place(&node, parent)?;
         let dimension = !self.dimensions && holds_dimension(&node);
+        let connector = !self.connectors && holds_connector(&node);
+        let index = if parent.and_then(|p| self.node(p)).is_some_and(|n| matches!(&n.kind, NodeKind::Repeat(r) if r.boundary().is_some())) {
+            index.min(self.children(parent).map_or(0, |c| c.len().saturating_sub(1)))
+        } else {
+            index
+        };
         let ch = self.children_mut(parent)?;
         let i = Node::insert_index(ch, index, &node);
         ch.insert(i, Arc::new(node));
         self.dimensions |= dimension;
+        self.connectors |= connector;
         Ok(id)
     }
 
@@ -623,6 +639,11 @@ impl Document {
     /// Remove the node at `path`, the index path [`Document::index_path`] gave for `id`, and return it.
     fn remove_at(&mut self, id: NodeId, path: &[usize]) -> Result<Arc<Node>, DocError> {
         let (&idx, up) = path.split_last().ok_or(DocError::NoNode(id))?;
+        if let Some(Node { kind: NodeKind::Repeat(r), .. }) = self.node_at(up)
+            && r.boundary().is_some_and(|b| b.id == id)
+        {
+            return Err(DocError::Invalid("release the Repeater before removing its boundary".into()));
+        }
         let ch = self.children_at(up).ok_or(DocError::NoNode(id))?;
         if idx >= ch.len() {
             return Err(DocError::NoNode(id));
@@ -643,6 +664,11 @@ impl Document {
             self.check_ruler_guide_place(n, parent)?;
         }
         let n = self.remove_at(id, &path)?;
+        let index = if parent.and_then(|p| self.node(p)).is_some_and(|n| matches!(&n.kind, NodeKind::Repeat(r) if r.boundary().is_some())) {
+            index.min(self.children(parent).map_or(0, |c| c.len().saturating_sub(1)))
+        } else {
+            index
+        };
         let ch = self.children_mut(parent)?;
         let i = Node::insert_index(ch, index, &n);
         ch.insert(i, n);
@@ -681,7 +707,7 @@ impl Document {
     /// each listed node where it is, until the nodes removed since it was built are half its
     /// entries; otherwise it is cleared.
     pub fn remove_many(&mut self, ids: &[NodeId]) -> Result<Vec<Arc<Node>>, DocError> {
-        let places = self.places(ids)?;
+        let places = self.places(ids, true)?;
         // Each listed node's place in the cache's table, while the cache has it where it is.
         let gone = self.index.get().and_then(|cache| {
             let listed = places.iter().flat_map(|(up, kids)| kids.iter().map(move |&(i, k)| (up, i, k)));
@@ -715,7 +741,7 @@ impl Document {
     /// builds from them (in the order of `ids`) in the parent of the last of them, at that node's
     /// index less the number of listed nodes below it there. Returns the new node's id.
     pub fn wrap(&mut self, ids: &[NodeId], make: impl FnOnce(Vec<Arc<Node>>) -> Node) -> Result<NodeId, DocError> {
-        let places = self.places(ids)?;
+        let places = self.places(ids, true)?;
         let last = ids.len().checked_sub(1);
         let found = places.iter().find_map(|(up, kids)| kids.iter().find(|(_, k)| Some(*k) == last).map(|(i, _)| (up.clone(), *i)));
         let Some((up, i)) = found else { return Err(DocError::Invalid("nothing to wrap".into())) };
@@ -738,7 +764,7 @@ impl Document {
     /// another listed anchor, it fails with `NoNode` and leaves the document as it was.
     pub fn insert_beside(&mut self, items: Vec<(NodeId, Vec<Node>)>, replace: bool) -> Result<(), DocError> {
         let anchors: Vec<NodeId> = items.iter().map(|(id, _)| *id).collect();
-        let places = self.places(&anchors)?;
+        let places = self.places(&anchors, true)?;
         let mut lists: Vec<Vec<Node>> = items.into_iter().map(|(_, nodes)| nodes).collect();
         self.edit_children(places, |k, anchor, children| {
             if !replace {
@@ -752,10 +778,11 @@ impl Document {
     }
 
     /// Put each list of nodes in `items` directly below its anchor, in list order, in one pass over
-    /// the children of each parent. It fails as [`Document::insert_beside`] does.
+    /// the children of each parent. It fails as [`Document::insert_beside`] does, except that
+    /// a Repeater boundary is allowed: insertion below keeps that boundary last.
     pub fn insert_below(&mut self, items: Vec<(NodeId, Vec<Node>)>) -> Result<(), DocError> {
         let anchors: Vec<NodeId> = items.iter().map(|(id, _)| *id).collect();
-        let places = self.places(&anchors)?;
+        let places = self.places(&anchors, false)?;
         let mut lists: Vec<Vec<Node>> = items.into_iter().map(|(_, nodes)| nodes).collect();
         self.edit_children(places, |k, anchor, children| {
             let nodes = lists.get_mut(k).map(std::mem::take).unwrap_or_default();
@@ -767,8 +794,9 @@ impl Document {
     }
 
     /// Where each of `ids` is ([`Places`]). Fails with `NoNode` for an id that is not in the tree,
-    /// is listed twice or lies inside another listed node.
-    fn places(&self, ids: &[NodeId]) -> Result<Places, DocError> {
+    /// is listed twice or lies inside another listed node. With `protect_boundary`, also
+    /// refuse anchors whose removal or replacement would change a Repeater boundary.
+    fn places(&self, ids: &[NodeId], protect_boundary: bool) -> Result<Places, DocError> {
         let paths = self.index_paths(ids.iter().copied());
         let mut places = Places::new();
         for (k, id) in ids.iter().enumerate() {
@@ -794,6 +822,14 @@ impl Document {
         let inner = nested.and_then(|(_, kids)| kids.first()).map(|(_, k)| *k);
         if let Some(id) = twice.or(inner).and_then(|k| ids.get(k)) {
             return Err(DocError::NoNode(*id));
+        }
+        for id in ids {
+            if protect_boundary
+                && let Some(Node { kind: NodeKind::Repeat(r), .. }) = self.parent_of(*id).and_then(|p| self.node(p))
+                && r.boundary().is_some_and(|b| b.id == *id)
+            {
+                return Err(DocError::Invalid("release the Repeater before removing its boundary".into()));
+            }
         }
         Ok(places)
     }

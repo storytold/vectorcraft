@@ -111,7 +111,26 @@ impl<'a> Reader<'a> {
         n.knockout_shape = gs.knockout_shape;
         // An `Xy` before the text object was the object's, not its layer's, when the layer's `LB` follows.
         self.layer_state = None;
+        // The story's XML id (`AI11_StoryUID` in its `/StoryDictionary`), which the variable
+        // library's text variables bind it by, besides the object's own `AI10_ArtUID`: the first
+        // frame's slot is the story's. A story written twice, plainly and on `%_` lines, keeps
+        // the plain copy's slot, the one [`super::containers::drop_commented_copies`] keeps. Any
+        // other object with the id, as two objects with one id, leaves the id to neither.
         let hidden = self.obj_hidden;
+        if let Some(s) = story
+            && frame == 0
+            && let Some(uid) = o.obj("StoryDictionary").and_then(|d| d.obj("AI11_StoryUID")).and_then(Obj::content_text).filter(|u| !u.is_empty())
+        {
+            let copy = |seen: &NodeId| self.story_slots.get(seen) == Some(&s);
+            match self.xml_ids.get(&uid).copied().flatten() {
+                Some(seen) if hidden && !self.hidden_ids.contains(&seen) && copy(&seen) => {}
+                Some(seen) if !hidden && self.hidden_ids.contains(&seen) && copy(&seen) => {
+                    self.xml_ids.insert(uid, Some(n.id));
+                }
+                _ => super::remember_xml_id(&mut self.xml_ids, &mut self.xml_id_bytes, uid, n.id),
+            }
+            self.story_slots.insert(n.id, s);
+        }
         self.add(n, hidden)
     }
 
@@ -398,8 +417,15 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    /// Stroke the path just painted (a gradient-filled one, `1 BB` or `2 BB`) with the stroke's state.
-    pub(super) fn stroke_last(&mut self) {
+    /// Stroke the path just painted (`1 BB` or `2 BB`) with the current stroke state, routing it
+    /// to the text path's own appearance while inside `Tp` and `TP`. Close its last subpath first
+    /// when `close_path` is true (`2 BB`), merging coincident endpoints through the path conversion;
+    /// preserve its closure for `1 BB`.
+    pub(super) fn stroke_last(&mut self, close_path: bool) {
+        if self.in_text_path() {
+            self.stroke_text_path(close_path);
+            return;
+        }
         let gs = self.gs.clone();
         if !self.after_object {
             return;
@@ -410,6 +436,20 @@ impl<'a> Reader<'a> {
         }
         let st = self.stroke_layer(gs.stroke.clone(), &gs);
         let Some(n) = self.frames.last_mut().and_then(|f| f.children.last_mut()) else { return };
+        if close_path
+            && let NodeKind::Path { path, .. } = &mut n.kind
+            && let Some(subpath) = path.subpaths.last_mut()
+            && !subpath.closed
+        {
+            let mut bp = BezPath::new();
+            subpath.to_bezpath_into(&mut bp);
+            let kinds: Vec<_> = subpath.anchors.iter().skip(1).map(|a| a.kind).collect();
+            close(&mut bp);
+            if let Some(closed) = path_data(&bp, &kinds).subpaths.pop() {
+                *subpath = closed;
+            }
+            subpath.closed = true;
+        }
         let mut a = (*n.appearance).clone();
         a.items.push(AppearanceItem::Stroke(st));
         n.appearance = a.into();
@@ -417,7 +457,7 @@ impl<'a> Reader<'a> {
 
     /// A stroke of `paint` with graphics state `gs`'s weight, caps, joins, miter limit, dashes and
     /// overprint, its weight and dashes at the scale the art is read at ([`Self::space_scale`]).
-    fn stroke_layer(&mut self, paint: Paint, gs: &GState) -> StrokeLayer {
+    pub(super) fn stroke_layer(&mut self, paint: Paint, gs: &GState) -> StrokeLayer {
         let k = self.space_scale();
         let mut st = StrokeLayer::new(paint, gs.line_width() * k);
         st.cap = gs.cap;
@@ -496,6 +536,9 @@ impl<'a> Reader<'a> {
             self.image_link = Self::image_link(&vals);
             return Ok(());
         }
+        if let Some(raster) = &mut self.raster {
+            raster.header_read = true;
+        }
         self.linked_image(vals, hidden)
     }
 
@@ -524,6 +567,9 @@ impl<'a> Reader<'a> {
     /// An image of operands `vals` and samples `data` (`decoded`: bytes already, whatever the
     /// operands say).
     pub(super) fn image_from(&mut self, vals: Vec<V>, data: &[u8], decoded: bool) -> Result<(), String> {
+        if let Some(raster) = &mut self.raster {
+            raster.header_read = true;
+        }
         // A file `XG` named before this image isn't the file of a later `XF`.
         self.image_link = None;
         let space = self.raster.as_ref().and_then(|r| r.space.clone()).unwrap_or_default();
@@ -567,6 +613,9 @@ impl<'a> Reader<'a> {
             self.image_left_out("an image whose data is cut short was left out");
             return Ok(());
         };
+        if alpha_len > 0 && opacity.is_none() {
+            self.images_incomplete = true;
+        }
         let opacity = opacity.filter(|_| alpha_len > 0);
         // An image in one ink's Separation space (`XC`): its samples are the ink's tints, the most
         // at 100 % (255, or a set bit). It comes in as a grayscale image of them, black at 100 %,
@@ -843,9 +892,11 @@ impl<'a> Reader<'a> {
         self.add_image_colorized(im, mask, colorize, self.image_hidden)
     }
 
-    /// An image that isn't read is left out, with `warning`; in a symbol's art, the symbol isn't
-    /// read whole, so its instances come in as the page draws them.
+    /// Leave the image out with `warning`. In a symbol's art, the symbol is not read whole,
+    /// so its instances come in as the page draws them. Mark the pattern tile or symbol
+    /// being read as incomplete.
     fn image_left_out(&mut self, warning: &str) {
+        self.images_incomplete = true;
         if self.symbol.is_some() {
             self.left_out_of_symbol();
         } else {

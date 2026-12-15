@@ -119,6 +119,11 @@ pub struct PageSummary {
     /// down (the first is where `transform` puts it).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub copies: Vec<[f64; 4]>,
+    /// Each copy's offset from the first, in page axes and points, independent of placement.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub copy_offsets: Vec<[f64; 2]>,
+    /// The imageable area on the page, `[x0, y0, x1, y1]`: inside the margin, or the PPD's.
+    pub imageable: [f64; 4],
 }
 
 /// What a job prints, without printing it.
@@ -198,6 +203,15 @@ pub fn printed_document<'a>(doc: &'a Document, set: &PrintSettings) -> Cow<'a, D
     composite_overprints(&mut d, set);
     separation_overprint_black(&mut d, set);
     Cow::Owned(d)
+}
+
+/// The plate of ink `ink` in a separation of `doc` with `set`, as the printed page draws it: the
+/// document as it prints ([`printed_document`]), every color the gray of that ink's coverage.
+/// The caller must render raster effects first, as for [`printed_document`], and render the
+/// returned document with character overprints enabled.
+pub fn plate_document(doc: &Document, set: &PrintSettings, ink: &str) -> Document {
+    let printed = printed_document(doc, set);
+    Separator::new(&printed, set, false).plate(ink)
 }
 
 /// Output › Overprint Black in separations: every fill and stroke of solid 100% process black or
@@ -458,10 +472,16 @@ pub fn prints_art_in(printed: &Document, r: kurbo::Rect) -> bool {
 impl<'a> Job<'a> {
     fn new(doc: &'a Document, set: &PrintSettings, postscript: bool) -> Result<Self, PdfError> {
         set.check()?;
-        let doc = printed_document(doc, set);
+        Self::from_printed_document(printed_document(doc, set), set, postscript)
+    }
+
+    fn from_printed_document(doc: Cow<'a, Document>, set: &PrintSettings, postscript: bool) -> Result<Self, PdfError> {
         let (mut warnings, mut setting_notes) = (vec![], vec![]);
-        let (layouts, tiles) = layout::layout(&doc, set, &mut warnings, &mut setting_notes)?;
         let separations = set.output.mode == OutputMode::Separations;
+        if postscript && !separations && !set.color.profile.trim().is_empty() {
+            setting_notes.push("the printer profile converts the colours of PDF output: PostScript prints the document's colours".into());
+        }
+        let (layouts, tiles) = layout::layout(&doc, set, &mut warnings, &mut setting_notes)?;
         let (document_inks, more) = if separations { document_inks(&doc, set) } else { Default::default() };
         setting_notes.extend(more);
         let inks: Vec<PrintInk> = document_inks.iter().filter(|i| !i.convert_to_process).cloned().collect();
@@ -525,14 +545,26 @@ impl<'a> Job<'a> {
     }
 }
 
-/// What printing `doc` with `set` makes: pages, tiles, inks and warnings.
+/// The order used by the Print dialog's sheet list and any overlay for a listed sheet.
+fn preview_sheets(sheets: &[(usize, Option<usize>)], reverse: bool) -> impl ExactSizeIterator<Item = &(usize, Option<usize>)> {
+    (0..sheets.len()).map(move |index| {
+        let index = if reverse { sheets.len() - 1 - index } else { index };
+        &sheets[index]
+    })
+}
+
+/// What printing `doc` as a PDF with `set` makes: pages, tiles, inks and warnings.
 pub fn preview(doc: &Document, set: &PrintSettings) -> Result<PrintPreview, PdfError> {
-    let job = Job::new(doc, set, false)?;
-    let sheets = job
-        .sheets
-        .iter()
+    preview_for_output(doc, set, false)
+}
+
+/// Print layout and setting notes for PDF or, when `postscript` is true, PostScript.
+pub fn preview_for_output(doc: &Document, set: &PrintSettings, postscript: bool) -> Result<PrintPreview, PdfError> {
+    let job = Job::new(doc, set, postscript)?;
+    let sheets = preview_sheets(&job.sheets, set.reverse)
         .filter_map(|(l, plate)| {
             let l = job.layouts.get(*l)?;
+            let [a, b, c, d, _, _] = l.view.as_coeffs();
             Some(PageSummary {
                 artboard: l.artboard,
                 tile: l.tile.map(|t| t.0 + 1),
@@ -545,6 +577,8 @@ pub fn preview(doc: &Document, set: &PrintSettings) -> Result<PrintPreview, PdfE
                 area: [l.area.x0, l.area.y0, l.area.x1, l.area.y1],
                 trim: [l.page_trim.x0, l.page_trim.y0, l.page_trim.x1, l.page_trim.y1],
                 copies: l.copies.iter().map(|m| l.view.transform_rect_bbox(l.trim + *m)).map(|r| [r.x0, r.y0, r.x1, r.y1]).collect(),
+                copy_offsets: l.copies.iter().map(|m| [a * m.x + c * m.y, b * m.x + d * m.y]).collect(),
+                imageable: [l.imageable.x0, l.imageable.y0, l.imageable.x1, l.imageable.y1],
             })
         })
         .collect();
@@ -557,6 +591,67 @@ pub fn preview(doc: &Document, set: &PrintSettings) -> Result<PrintPreview, PdfE
         warnings: job.warnings,
         setting_notes: job.setting_notes,
     })
+}
+
+/// Printer's marks for a preview sheet, with page-space geometry and each copy's transform.
+pub struct PreviewMarks {
+    /// The writer's marks, in drawing space and separated for the sheet's ink when applicable.
+    pub art: Node,
+    /// The paper in page space.
+    pub paper: Rect,
+    /// The visible part of a tile in page space, when tiling.
+    pub tile_clip: Option<Rect>,
+    /// Drawing space to page space, including the translation of each copy.
+    pub copies: Vec<Affine>,
+}
+
+/// Prepared printer-mark layout shared by the preview sheets of one print job.
+pub struct PreviewMarkJob {
+    job: Job<'static>,
+    settings: PrintSettings,
+}
+
+impl PreviewMarkJob {
+    pub fn new(doc: &Document, settings: &PrintSettings) -> Result<Option<Self>, PdfError> {
+        if !crate::printer_marks(&settings.marks).any() {
+            return Ok(None);
+        }
+        settings.check()?;
+        let prepared = Cow::Owned(printed_document(doc, settings).into_owned());
+        let job = Job::from_printed_document(prepared, settings, false)?;
+        Ok(Some(Self { job, settings: settings.clone() }))
+    }
+
+    pub fn sheet(&self, index: usize) -> Option<PreviewMarks> {
+        let marks = crate::printer_marks(&self.settings.marks);
+        marks_for_sheet(&self.job, &self.settings, &marks, index)
+    }
+}
+
+/// Marks for one sheet of the preview. Produce the same marks as the writer without preparing every plate's art.
+pub fn preview_marks(doc: &Document, set: &PrintSettings, index: usize) -> Result<Option<PreviewMarks>, PdfError> {
+    let marks = crate::printer_marks(&set.marks);
+    if !marks.any() {
+        return Ok(None);
+    }
+    let job = Job::new(doc, set, false)?;
+    Ok(marks_for_sheet(&job, set, &marks, index))
+}
+
+fn marks_for_sheet(job: &Job<'_>, set: &PrintSettings, marks: &vectorcraft_doc::marks::PrinterMarks, index: usize) -> Option<PreviewMarks> {
+    let mut sheets = preview_sheets(&job.sheets, set.reverse);
+    let (l, plate) = sheets.nth(index.min(sheets.len().saturating_sub(1)))?;
+    let l = &job.layouts[*l];
+    let ink = job.ink(*plate);
+    let mut art = marks_art(&job.doc, marks, l, ink, &job.doc.title, vectorcraft_doc::metadata::output_time())?;
+    if let Some(ink) = ink {
+        Separator::new(&job.doc, set, false).node(&ink.name, &mut art);
+    }
+    let paper = Rect::new(0.0, 0.0, l.size.0, l.size.1);
+    let tile_clip = l.window.map(|window| l.view.transform_rect_bbox(window).intersect(paper));
+    let moves = if l.copies.is_empty() { &[Vec2::ZERO] } else { l.copies.as_slice() };
+    let copies = moves.iter().map(|m| l.view * Affine::translate(*m)).collect();
+    Some(PreviewMarks { art, paper, tile_clip, copies })
 }
 
 /// One sheet of a laid-out job, ready for a writer (PDF here, PostScript in the EPS writer).
@@ -632,12 +727,17 @@ pub struct PrintPlan<'a> {
 
 /// Lay out printing `doc` as `opts` say, for a writer to draw.
 pub fn plan<'a>(doc: &'a Document, opts: &PrintOptions) -> Result<PrintPlan<'a>, PdfError> {
+    vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
     let set = &opts.settings;
     let job = Job::new(doc, set, opts.postscript)?;
     let title = opts.title.clone().unwrap_or_else(|| job.doc.title.clone());
     let created = opts.created.or_else(vectorcraft_doc::metadata::output_time);
     let sep = Separator::new(&job.doc, set, opts.postscript);
-    let plates: Vec<Document> = (0..job.plates.len()).filter_map(|p| job.ink(Some(p))).map(|i| sep.plate(&i.name)).collect();
+    let plates: Vec<Document> = (0..job.plates.len())
+        .filter_map(|p| job.ink(Some(p)))
+        .map(|i| sep.plate_cancellable(&i.name))
+        .collect::<Result<_, _>>()
+        .map_err(|_| PdfError::Cancelled)?;
     let marks = crate::printer_marks(&set.marks);
     let sheets = job
         .sheets
@@ -671,6 +771,7 @@ pub fn plan<'a>(doc: &'a Document, opts: &PrintOptions) -> Result<PrintPlan<'a>,
         })
         .collect();
     let order = job.order(set);
+    vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
     Ok(PrintPlan { plates, sheets, order, title, created, warnings: job.warnings, setting_notes: job.setting_notes, doc: job.doc })
 }
 
@@ -719,10 +820,12 @@ fn print_inner(doc: &Document, opts: &PrintOptions, left_out: &mut HashSet<Strin
         ex.left_out = left_out.clone();
     }
     for &i in &plan.order {
+        vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
         let Some(s) = plan.sheets.get(i) else { continue };
         let Some(ex) = exporters.get_mut(s.plate.unwrap_or(0)) else { continue };
         w.page(ex, &s.sheet())?;
     }
+    vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
     let overprinted = exporters.iter().any(|ex| ex.overprinted);
     let invisible = exporters.iter().any(|ex| ex.invisible);
     for ex in exporters {
@@ -730,6 +833,7 @@ fn print_inner(doc: &Document, opts: &PrintOptions, left_out: &mut HashSet<Strin
     }
     let (bytes, more, settings) = w.finish(left_out, false)?;
     let bytes = crate::forms::finish(bytes, doc, &pdf, false, overprinted, invisible)?;
+    vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
     let mut warnings = plan.warnings;
     for m in more {
         if !warnings.contains(&m) {

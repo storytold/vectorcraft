@@ -723,7 +723,7 @@ pub(crate) enum TypeKept {
     /// Its type is set in a font that isn't available: the fallback font doesn't draw as the file.
     Font,
     /// A text slot of it has no type of its own (none made, or type a look draws, threaded type,
-    /// type bound to a variable or a wrap object).
+    /// type bound to a visibility variable or a wrap object).
     Type,
     /// Its parts don't make a live envelope, or its drawn art is gone.
     Read,

@@ -31,7 +31,7 @@ fn square() -> Node {
 }
 
 fn area(n: &Node) -> f64 {
-    vectorcraft_pathops::area(n.path_data().unwrap(), FillRule::NonZero).abs()
+    craft_pathops::area(n.path_data().unwrap(), FillRule::NonZero).abs()
 }
 
 fn near(a: Rect, b: Rect) -> bool {

@@ -33,9 +33,10 @@ use egui::{Rect, Response, Vec2};
 
 const PROFILE_COL: ColumnKey = ColumnKey::new("profile");
 /// The narrowest the closed control and the open list get, in points: room for a built-in's thumbnail and its
-/// longest label.
+/// longest English label.
 const DROPDOWN_MIN_WIDTH: f32 = 132.0;
-/// The widest the closed control gets, in points, however long the picked profile's name.
+/// The widest a saved profile's name makes the closed control, in points, however long the name. A built-in's label
+/// widens it as far as the label needs, up to a field length.
 const CLOSED_MAX_WIDTH: f32 = 145.0;
 /// The rows Page Up and Page Down step the closed control by.
 const PAGE_ROWS: isize = 12;
@@ -378,6 +379,8 @@ impl Component for ProfileSelect {
         if in_bar {
             return size;
         }
+        // Only a saved profile's name is capped; the built-ins below keep the room their labels need in any language.
+        size.x = size.x.min(CLOSED_MAX_WIDTH);
         let paint = self.paint;
         let aspect = profile_thumb_aspect();
         for entry in self.entries.iter().filter(|e| e.built_in) {
@@ -387,7 +390,7 @@ impl Component for ProfileSelect {
             size.x = size.x.max(measured.x);
             size.y = size.y.max(measured.y);
         }
-        Vec2::new(size.x.clamp(DROPDOWN_MIN_WIDTH, CLOSED_MAX_WIDTH), size.y)
+        Vec2::new(size.x.max(DROPDOWN_MIN_WIDTH), size.y)
     }
 
     fn parts(&mut self, rect: Rect, cx: &mut PartsCx<'_, Self>) {

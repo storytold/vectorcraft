@@ -23,8 +23,8 @@
 //!   `{dialog, result}`: the dialog as the set left it, and the reply to its confirm or cancel. A confirm, or a set with
 //!   `action: "confirm"`, of a dialog that holds its OK replies once the app accepts it, or with the app's
 //!   refusal as its error
-//! - `ui.resize {width, height}`, `ui.focus`, `ui.screenshot {path?, focus?}` (without a path the
-//!   PNG comes back in the reply)
+//! - `ui.resize {width, height}`, `ui.focus`, `ui.screenshot {path?, focus?, viewport?}` (without a path the
+//!   PNG comes back in the reply; `viewport` is `"main"`, the default, `"preferences"` or a floating panel's id)
 //! - `ui.render {path?, scale?, artboard?, data?, traceViews?}`: render an artboard headlessly
 //!   (`artboard`: its 0-based index, default the first; PNG with the pixels of a PNG export on
 //!   white; `traceViews: true` draws Image Trace objects in their View, as the canvas does; without
@@ -48,6 +48,7 @@ use craft::automation::synthetic::{self, Click, Move, Release};
 use craft::automation::{ControlRequest, Reply};
 use craft::behavior::CanvasView;
 use craft::ui::canvas::ViewTurn;
+use craft::ui::dialog::DialogId;
 use craft::ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::ParamsPlace;
@@ -181,6 +182,9 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
     if let (Some(open), Some(strip)) = (dialogs.as_array_mut(), crate::dialogs::simplify_slider::inspected(app)) {
         open.insert(0, strip);
     }
+    if let (Some(open), Some(options)) = (dialogs.as_array_mut(), crate::prefs_dialog::inspect_options(app)) {
+        open.push(options);
+    }
     json!({
         "scriptRunning": app.session.script_running(),
         "scriptReport": app.session.shown_script_report(),
@@ -198,7 +202,7 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
         "view": app.view().map(|v| serde_json::to_value(v).unwrap_or_default()),
         "canvasRect": app.canvas_view().map(|v| json!([v.rect.left(), v.rect.top(), v.rect.width(), v.rect.height()])),
         // The display profile the canvas is drawn through, or why none (Preferences ›
-        // Performance › Use Monitor Profile for Canvas).
+        // User Interface › Use Monitor Profile for Canvas).
         "displayProfile": app.display_profile.status(app.session.prefs.monitor_profile_display),
         // With Preferences › General › Display Print Size at 100% Zoom on, the measured density of
         // the main window's display in points per inch (null where none was measured), and the
@@ -1170,6 +1174,47 @@ fn coord(p: &Value, key: &str, default: f32) -> Result<f32, String> {
     crate::menus::opt_number(p, key).map(|n| n.map_or(default, |n| n as f32))
 }
 
+/// The OS window a `ui.screenshot` captures, from its `viewport` param: `"main"` (also when omitted) for the
+/// main window, `"preferences"` for the Preferences window, or the id of a panel in a floating window for that window
+/// (as `ui.docking` lists them). An open window awaiting its first pass returns `None` so the control drain can
+/// defer the request. Floating windows also wait for changes to screen mode or panel visibility to reach the shell.
+/// A window that is not open or is hidden by the shell is an error.
+pub(crate) fn screenshot_viewport(app: &VectorcraftApp, p: &Value) -> Result<Option<egui::ViewportId>, String> {
+    let name = match p.get("viewport") {
+        None => return Ok(Some(egui::ViewportId::ROOT)),
+        Some(v) => v.as_str().ok_or("`viewport` must be a string")?,
+    };
+    // A confined caller uses the library panel id shown by `ui.docking`. Resolve it here so
+    // preflight and dispatch select the same window, including before its first draw.
+    let hidden = if name.contains("loaded/") && vectorcraft_engine::file_access::current().is_some() {
+        unreadable_library_ids(app)
+    } else {
+        Hiding::default()
+    };
+    let shown: Vec<_> = hidden.hidden.iter().map(|(id, shown)| (shown.as_str(), id.as_str())).collect();
+    let resolved = swap_whole_ids(name, &shown);
+    let name = resolved.as_deref().unwrap_or(name);
+    match name {
+        "main" => Ok(Some(egui::ViewportId::ROOT)),
+        "preferences" if crate::prefs_dialog::is_open(app) => Ok(crate::prefs_dialog::viewport(app)),
+        panel if crate::panel_docking::floating_window(crate::panel_docking::layout_of(&app.ui), panel).is_some() => {
+            match crate::panel_docking::floating_window_shown(app, panel) {
+                None => return Ok(None),
+                Some(false) => return Err(format!("`viewport`: the `{name}` window is hidden")),
+                Some(true) => {}
+            }
+            if app.ui_ctx.as_ref().is_some_and(|ctx| {
+                let host = craft::ui::runtime::windows::WindowHost::of(ctx);
+                !host.opens_windows() || !host.positions_reported()
+            }) {
+                return Err(format!("`viewport`: the `{name}` panel has no separate window on this platform"));
+            }
+            Ok(crate::panel_docking::window_viewport(app, panel))
+        }
+        _ => Err(format!("`viewport`: no `{name}` window is open")),
+    }
+}
+
 /// A pointer packet's `mods`: none when omitted or null, else an object of booleans.
 fn packet_mods(value: Option<&Value>) -> Result<Option<Mods>, String> {
     match value {
@@ -1183,7 +1228,8 @@ fn packet_mods(value: Option<&Value>) -> Result<Option<Mods>, String> {
 /// `engine.execute {params: {panel}}`, `ui.libraryPanel {panel, library}`), with the docking
 /// commands' destinations (`window.panel.move {anchor, before}`, `ui.dock {target}`,
 /// `window.panel.float {onto, above, below}`) and a list of panels. Only a whole id is translated
-/// ([`swap_whole_ids`]), so other text in these params stays.
+/// ([`swap_whole_ids`]), so other text in these params stays. A screenshot's `viewport` is resolved
+/// by [`screenshot_viewport`], shared with the control queue's preflight.
 const LIBRARY_PARAMS: [&str; 9] = ["panel", "library", "anchor", "target", "before", "onto", "above", "below", "panels"];
 
 /// The param of `window.panel.layout` that holds a serialized docking action: each panel id in it is
@@ -1241,6 +1287,8 @@ pub fn handle(app: &mut VectorcraftApp, ctx: &egui::Context, req: &ControlReques
 /// the dialog's held OK ([`Reply::AfterHeldOk`]). The control channel sends that answer to `answer`, and
 /// [`Self::forward`] sends it on as the request's reply.
 pub(crate) struct HeldConfirm {
+    /// The open instance whose confirmation came from the control channel.
+    target: (DialogId, u64),
     /// Where the control channel sends the answer.
     answer: std::sync::mpsc::Receiver<Value>,
     /// Where the request's reply goes.
@@ -1256,10 +1304,14 @@ pub(crate) struct HeldConfirm {
 impl HeldConfirm {
     /// Holds the reply of `req`: the control channel answers the returned confirm in its place. `dialog` is the
     /// dialog `req` set, for a set with an `action`, and `before` the libraries hidden before `req` ran.
-    pub(crate) fn hold(req: &mut ControlRequest, dialog: Option<Value>, before: Hiding) -> Self {
+    pub(crate) fn hold(req: &mut ControlRequest, target: (DialogId, u64), dialog: Option<Value>, before: Hiding) -> Self {
         let (to_confirm, answer) = std::sync::mpsc::channel();
         let reply = std::mem::replace(&mut req.reply, to_confirm);
-        Self { answer, reply, params: req.params.clone(), dialog, before }
+        Self { target, answer, reply, params: req.params.clone(), dialog, before }
+    }
+
+    pub(crate) fn confirms(&self, target: (DialogId, u64)) -> bool {
+        self.target == target
     }
 
     /// Sends the control channel's answer on as the request's reply: inside `{dialog, result}` for a set with an
@@ -1478,9 +1530,18 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             if let Err(e) = crate::menus::check_params(&app.session, id, &params) {
                 return err(e);
             }
+            // A plug-in command's menu item with parameters opens its dialog, as a click on it does.
+            if method == "ui.menu.invoke" && vectorcraft_engine::cmd::plugin::is_command_id(id) {
+                if app.session.plugins_loading() {
+                    app.session.finish_plugin_loads();
+                }
+                if let Some(opened) = crate::dialogs::plugin::try_open_command(app, id, &params) {
+                    return wrap(opened.map(|()| Value::Null));
+                }
+            }
             wrap(app.run(id, params))
         }
-        "engine.commands" => ok(all_commands(app)),
+        "engine.commands" => ok(vectorcraft_engine::cmd::filter_command_catalog(all_commands(app), p)),
         "document.inspect" => wrap(app.run("document.inspect", p.clone())),
         // Each request runs confined to the window's automation roots ([`VectorcraftApp::run_control`]).
         #[cfg(not(target_arch = "wasm32"))]
@@ -1529,12 +1590,20 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             // Create Object Mosaic and Width Point convert against the selection as it is now.
             crate::dialogs::host::sync(app);
             let Some(dialogs) = app.dialogs() else { return err("no window") };
-            // Preferences takes a request that names it, or the top dialog while no hosted dialog is open
-            // over it.
             let top = p.get("dialog").is_none_or(|d| d.is_null() || d == "top");
+            if let Some(id) = crate::prefs_dialog::options_id(app) {
+                let target = &p["dialog"];
+                if top || target.as_u64() == Some(id.value()) || target.as_str().and_then(|s| s.parse().ok()) == Some(id.value()) {
+                    return wrap(crate::prefs_dialog::options_method(app, ctx, method, p));
+                }
+            }
+            // Preferences takes a request that names it, or the top dialog while no hosted dialog is open.
             if crate::prefs_dialog::is_open(app)
                 && (p["dialog"] == "preferences" || (top && dialogs.with(|host| craft::automation::dialogs::open_ids(host).is_empty())))
             {
+                if crate::prefs_dialog::options_open(app) {
+                    return err("an options dialog is open over Preferences: confirm or cancel it first");
+                }
                 return wrap(preferences_method(app, method, p));
             }
             // The Simplify and Smooth sliders are the app's own strip over the canvas, not hosted dialogs: they take a
@@ -1591,6 +1660,12 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
                 {
                     return Some(wrap(Err(reason)));
                 }
+                // Swatch Conflict's OK asks about the next conflict while one is left, and the question stays open.
+                if method == "ui.dialog.confirm"
+                    && let Some(r) = crate::dialogs::swatch_conflict::confirm_next(host, ctx, &params)
+                {
+                    return Some(wrap(r));
+                }
                 // The answer goes to the dialog the fields went to, even when setting them opens another over it.
                 // "top" is the top dialog automation reaches, which leaves out a dialog whose accepted OK closes it.
                 if answer.is_some()
@@ -1627,6 +1702,14 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
                     // result. A confirm that files the dialog's held OK replies once the app answers it.
                     (Some(Ok(_)), Some(answer)) => {
                         let dialog = set_dialog(host, &params);
+                        if answer == "ui.dialog.confirm"
+                            && let Some(r) = crate::dialogs::swatch_conflict::confirm_next(host, ctx, &json!({ "dialog": params["dialog"] }))
+                        {
+                            return Some(match wrap(r) {
+                                Reply::Done(reply) => Reply::Done(answered_set(dialog, reply)),
+                                other => other,
+                            });
+                        }
                         if answer == "ui.dialog.confirm"
                             && let Ok(id) = craft::automation::dialogs::dialog_id(host, &params)
                         {
@@ -1666,17 +1749,22 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             if let Some(Err(e)) = s("path").map(vectorcraft_engine::file_access::check_write) {
                 return err(e);
             }
-            let focus = match crate::menus::opt_bool(p, "focus") {
-                Ok(focus) => focus,
+            let given = (|| {
+                let focus = crate::menus::opt_bool(p, "focus")?;
+                let viewport = screenshot_viewport(app, p)?.ok_or("`viewport`: the window has not drawn yet")?;
+                Ok::<_, String>((focus, viewport))
+            })();
+            let (focus, viewport) = match given {
+                Ok(given) => given,
                 Err(e) => return err(e),
             };
             if focus.unwrap_or(true) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Focus);
             }
             ctx.request_repaint();
             let mut shot = ScreenshotParams::default();
             shot.path = s("path").map(str::to_string);
-            Reply::screenshot(next_token(), shot, egui::ViewportId::ROOT)
+            Reply::screenshot(next_token(), shot, viewport)
         }
         "ui.render" => {
             let given = (|| {

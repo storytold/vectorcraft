@@ -95,6 +95,7 @@ pub(super) fn write_encoded(path: Option<&str>, name: &str, doc: &vectorcraft_do
                 }
             }
             distinct_write_targets(files.iter().map(|(p, _)| p.as_str()))?;
+            portal_grants_only(path.unwrap_or(name), files.iter().map(|(p, _)| p.as_str()))?;
         }
         for (p, bytes) in &files {
             write_file(p, bytes)?;
@@ -136,6 +137,58 @@ pub(super) fn distinct_write_targets<'a>(paths: impl IntoIterator<Item = &'a str
         }
     }
     Ok(())
+}
+
+/// Whether `path` is a file in a folder of the document portal (`/run/user/<uid>/doc/<id>/<name>`
+/// or `/run/flatpak/doc/<id>/<name>`), where the save panel's answers point in a Flatpak sandbox.
+/// The portal puts only the name the panel answered into the folder picked in it: a file written
+/// there under another name is written without an error, and the folder gets only a hidden
+/// `.xdp-` file in its place. Empty and `.` components are ignored, so `/run/user/1000/doc/a1b2/./poster.png`
+/// is the same file as `/run/user/1000/doc/a1b2/poster.png`; a path that ends in `/` or `/.` names a folder,
+/// and a path with a `..` component anywhere, the document's folder or the file included, is not recognized.
+pub fn in_document_portal(path: &str) -> bool {
+    if path.ends_with('/') || path.ends_with("/.") || path.split('/').any(|c| c == "..") {
+        return false;
+    }
+    let path = without_dot_components(path);
+    let path = path.as_str();
+    let rest = path.strip_prefix("/run/flatpak/doc/").or_else(|| {
+        let (uid, rest) = path.strip_prefix("/run/user/")?.split_once('/')?;
+        if uid.is_empty() || !uid.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        rest.strip_prefix("doc/")
+    });
+    rest.and_then(|r| r.split_once('/')).is_some_and(|(id, name)| !id.is_empty() && !name.is_empty() && !name.contains('/'))
+}
+
+/// `path` with its empty and `.` components left out (`/run//doc/./a` becomes `/run/doc/a`), which
+/// name the same file. `..` components are kept: a link before one changes the folder it leads to.
+fn without_dot_components(path: &str) -> String {
+    let parts: Vec<&str> = path.split('/').filter(|c| !c.is_empty() && *c != ".").collect();
+    format!("{}{}", if path.starts_with('/') { "/" } else { "" }, parts.join("/"))
+}
+
+/// An error when `path`, the file an export was asked to write, is in a folder of the document
+/// portal ([`in_document_portal`]) and `paths`, the files the export writes for it, name another
+/// file there: the portal keeps none of those. A spelling of `path` with other empty or `.`
+/// components counts as `path`. Checked before any file is written.
+pub fn portal_grants_only<'a>(path: &str, paths: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    if !in_document_portal(path) {
+        return Ok(());
+    }
+    let granted = without_dot_components(path);
+    let others = paths.into_iter().filter(|p| without_dot_components(p) != granted).count();
+    if others == 0 {
+        return Ok(());
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    Err(EngineError::Other(format!(
+        "{path}: the file chooser lets the app write only “{name}” in this folder, and this export writes {others} other file{s} \
+         with it (a file per artboard, linked images, an image map or a web page's images): change the options so that the \
+         export writes only “{name}”; for a file per artboard, Export for Screens writes into a folder",
+        s = if others == 1 { "" } else { "s" }
+    )))
 }
 
 /// The file a write to `path` creates when `path` is a link (or a chain of at most 40 links) that
