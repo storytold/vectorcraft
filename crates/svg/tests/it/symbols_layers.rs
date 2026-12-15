@@ -580,11 +580,7 @@ fn pattern_tiles_trim_in_their_own_space() {
     let mut def = PatternDef::new("Arc", vec![Arc::new(tile)]);
     def.tile = Rect::new(0.0, 0.0, 200.0, 200.0);
     d.patterns.push(def);
-    let art = Node::path(
-        d.alloc_id(),
-        shapes::rectangle(Rect::new(0.0, 0.0, 25.0, 25.0)),
-        Appearance::basic(pattern_paint("Arc"), Paint::None, 0.0),
-    );
+    let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 25.0, 25.0)), Appearance::basic(pattern_paint("Arc"), Paint::None, 0.0));
     let mut direct = d.clone();
     direct.insert(Some(d.layers[0].id), usize::MAX, art.clone()).unwrap();
     d.symbols.push(Symbol { dynamic: false, name: "Tiles".into(), art: Arc::new(art) });

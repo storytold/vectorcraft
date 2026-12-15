@@ -1,4 +1,4 @@
-use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_trim_inner_lobes};
+use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
 use super::save::{
     WriteContext, ask_before_losing_with, checks_replaced, export_path, is_web, notes_of, remember_active_artboard, replaced_files, report_saved,
@@ -65,6 +65,17 @@ pub fn hide_exports(app: &mut VectorcraftApp) -> Value {
 /// Black › Printing / Exporting set to rich black, RGB files draw a CMYK black as RGB black, as in
 /// `document.export`.
 pub fn export(app: &mut VectorcraftApp, format: Option<&str>, path: Option<String>, params: &Value) -> Result<Value, String> {
+    export_with_crop(app, format, path, params, fileio::selection_doc)
+}
+
+/// Prepare and write an export using `crop` to measure and isolate the selection.
+fn export_with_crop(
+    app: &mut VectorcraftApp,
+    format: Option<&str>,
+    path: Option<String>,
+    params: &Value,
+    crop: impl FnOnce(&vectorcraft_engine::DocState, &str, bool) -> Result<(vectorcraft_doc::Document, craft_geom::Rect), EngineError>,
+) -> Result<Value, String> {
     let retry = app.saves.export_retry.take();
     // Options given as anything but an object are none: the path and format still reach the
     // encoder (an exporter plug-in is told the file it writes).
@@ -88,13 +99,17 @@ pub fn export(app: &mut VectorcraftApp, format: Option<&str>, path: Option<Strin
     }
     let checked = fileio::expand_export_presets(&app.session, "file.exportAs", f, &params).map_err(|e| e.to_string())?;
     fileio::check_linked_scripts("file.exportAs", f.id, st, &checked).map_err(|e| e.to_string())?;
-    let doc = if selection {
-        std::sync::Arc::new(fileio::selection_doc(st, "document.exportSelection", f.id == "txt").map_err(|e| e.to_string())?.0)
+    let trim_inner_lobes = trims_inner_lobes();
+    let (doc, crop_lobe_fallback) = if selection {
+        let (crop, fallback) =
+            with_lobe_fallback(|| with_trim_inner_lobes(trim_inner_lobes, || crop(st, "document.exportSelection", f.id == "txt")));
+        (std::sync::Arc::new(crop.map_err(|e| e.to_string())?.0), fallback)
     } else {
-        match fileio::export_doc(st, f, &params, "file.exportAs").map_err(|e| e.to_string())? {
+        let doc = match fileio::export_doc(st, f, &params, "file.exportAs").map_err(|e| e.to_string())? {
             std::borrow::Cow::Borrowed(_) => st.doc.clone(),
             std::borrow::Cow::Owned(d) => std::sync::Arc::new(d),
-        }
+        };
+        (doc, false)
     };
     fileio::check_linked_images("file.exportAs", f.id, st, &doc, &checked).map_err(|e| e.to_string())?;
     // A PDF shows its title in the viewer's title bar only when it is the document's own, not the
@@ -107,7 +122,7 @@ pub fn export(app: &mut VectorcraftApp, format: Option<&str>, path: Option<Strin
         std::borrow::Cow::Borrowed(_) => None,
         std::borrow::Cow::Owned(options) => Some(options),
     };
-    let export = Export { f, selection, params, expanded, doc, trim_inner_lobes: trims_inner_lobes(), own_title, uid, made_at };
+    let export = Export { f, selection, params, expanded, doc, trim_inner_lobes, crop_lobe_fallback, own_title, uid, made_at };
     export_path(app, path, f, move |app, path| write_export(app, export, path))
 }
 
@@ -137,6 +152,8 @@ struct Export {
     doc: std::sync::Arc<vectorcraft_doc::Document>,
     /// The stroke trimming setting when the export's document was captured.
     trim_inner_lobes: bool,
+    /// Whether measuring the selection crop used an outline that kept its inner lobes.
+    crop_lobe_fallback: bool,
     own_title: bool,
     uid: u64,
     /// The recording and journal when the artwork was prepared.
@@ -146,7 +163,7 @@ struct Export {
 /// The rest of an [`export`] once its file is known: the questions about replacing files, then
 /// the write.
 fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Result<Value, String> {
-    let Export { f, selection, params, expanded, doc, trim_inner_lobes, own_title, uid, made_at } = export;
+    let Export { f, selection, params, expanded, doc, trim_inner_lobes, crop_lobe_fallback, own_title, uid, made_at } = export;
     let params = &params;
     let mut again = params.clone();
     if let Some(o) = again.as_object_mut() {
@@ -219,7 +236,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
             }
             let files = write_encoded(write, &doc, &path, &enc)?;
             let mut warnings = enc.notes();
-            for note in noted {
+            for note in crop_lobe_fallback.then(|| STROKE_OUTLINE_LOBES.to_string()).into_iter().chain(noted) {
                 if !warnings.contains(&note) {
                     warnings.push(note);
                 }
@@ -750,4 +767,30 @@ fn report_exported(app: &mut VectorcraftApp, r: Value, folder: &str, hidden: Opt
         }
     }
     Ok(r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vectorcraft_render::effects::stroke::note_lobe_fallback;
+
+    /// Selection export reports a fallback raised while cropping even when encoding has none.
+    #[test]
+    fn selection_crop_reports_kept_lobes_once() {
+        let services = crate::Services { write: Some(Box::new(|_, _| Ok(()))), ..Default::default() };
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), services));
+        app.run("file.new", json!({"width": 60, "height": 40})).unwrap();
+        app.run("shape.rectangle", json!({"x": 5, "y": 5, "width": 10, "height": 10})).unwrap();
+        let path = Some("/out/sel.vectorcraft".into());
+        let params = json!({ "exportSelection": true });
+        let reply = with_trim_inner_lobes(true, || {
+            export_with_crop(&mut app, Some("vectorcraft"), path, &params, |st, cmd, text| {
+                note_lobe_fallback();
+                note_lobe_fallback();
+                fileio::selection_doc(st, cmd, text)
+            })
+        })
+        .unwrap();
+        assert_eq!(reply["warnings"], json!([STROKE_OUTLINE_LOBES]));
+    }
 }

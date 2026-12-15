@@ -58,6 +58,9 @@ thread_local! {
 
     /// Whether the current fallback scope saw an outline that had to keep its lobes.
     static LOBE_FALLBACK: Cell<Option<bool>> = const { Cell::new(None) };
+
+    /// Whether an outline in the current preview measurement lost any lobes.
+    static TRIMMED_OUTLINE: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 /// Sets whether the stroke outlines of [`line_outline`], [`outline_region`] and [`for_writer`]
@@ -125,6 +128,36 @@ pub fn note_lobe_fallback() {
     LOBE_FALLBACK.with(|fallback| {
         if fallback.get().is_some() {
             fallback.set(Some(true));
+        }
+    });
+}
+
+/// Keep measured art when it was already needed or one of its outlines lost a lobe.
+pub(crate) fn with_trimmed_outline<R>(f: impl FnOnce() -> Option<(R, bool)>) -> Option<R> {
+    /// Restore the enclosing measurement's report.
+    struct Restore(Option<bool>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TRIMMED_OUTLINE.set(self.0);
+        }
+    }
+
+    let restore = Restore(TRIMMED_OUTLINE.replace(Some(false)));
+    let (art, trim_only) = f()?;
+    let trimmed = TRIMMED_OUTLINE.get() == Some(true);
+    drop(restore);
+    if trimmed {
+        note_trimmed_outline();
+    }
+    (!trim_only || trimmed).then_some(art)
+}
+
+/// Report an outline that lost lobes to the active preview measurement.
+fn note_trimmed_outline() {
+    TRIMMED_OUTLINE.with(|trimmed| {
+        if trimmed.get().is_some() {
+            trimmed.set(Some(true));
         }
     });
 }

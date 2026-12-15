@@ -17,8 +17,8 @@ use vectorcraft_doc::{LineCap, LineJoin, StrokeAlign, StrokeLayer};
 
 use super::expand::expand_lobes;
 use super::{
-    StrokePieces, aligned_width, is_closed, line_outline, line_outline_untrimmed, lobe_outline, note_lobe_fallback, outline_by, plain_outline,
-    stroke_pieces, trim_key, trims_inner_lobes,
+    StrokePieces, aligned_width, is_closed, line_outline, line_outline_untrimmed, lobe_outline, note_lobe_fallback, note_trimmed_outline,
+    outline_by, plain_outline, profile_outline, stroke_pieces, trim_key, trims_inner_lobes,
 };
 
 /// Flattening/fitting tolerance of written and outlined strokes (document points).
@@ -332,9 +332,16 @@ fn region_by(path: &PathData, rule: FillRule, st: &StrokeLayer, trim: bool) -> P
         had_lobes = lobes;
         outline
     };
-    let mut body = [outline_by(stroker, &pieces.line, st, width, OUTLINE_TOL, trim)];
+    let mut body = [if let Some(profile) = &st.profile {
+        let (outline, lobes) = profile_outline(&pieces.line, profile, st, width, OUTLINE_TOL, trim);
+        had_lobes = lobes;
+        outline
+    } else {
+        outline_by(stroker, &pieces.line, st, width, OUTLINE_TOL, trim)
+    }];
     let has_body = !body[0].elements().is_empty();
     let mut region = craft_pathops::stroke_region(&body);
+    let trimmed_body = trim && had_lobes && !region.is_empty();
     let mut kept_lobes = false;
     if region.is_empty() && st.profile.is_none() && has_body {
         // The simpler outline needs fewer points, keeps the lobes of tight turns and leaves out
@@ -361,6 +368,8 @@ fn region_by(path: &PathData, rule: FillRule, st: &StrokeLayer, trim: bool) -> P
     };
     if kept_lobes && !region.is_empty() {
         note_lobe_fallback();
+    } else if trimmed_body && !region.is_empty() {
+        note_trimmed_outline();
     }
     region
 }

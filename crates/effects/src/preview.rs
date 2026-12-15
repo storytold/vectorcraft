@@ -101,7 +101,7 @@ impl Measure {
         self.glyphs
             && matches!(&n.kind, NodeKind::Text(t) if matches!(t.kind, vectorcraft_doc::TextKind::Point))
             && n.projection().is_none()
-            && !(self.preview && drawn.needs_drawn_art(n, false))
+            && !(self.preview && drawn.needs_drawn_art(n, false, drawn.trim))
     }
 }
 
@@ -227,18 +227,22 @@ pub fn drawn_art(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
 /// geometry or 3D effect or stroke trimming can change what it draws. A symbol instance in `n`
 /// counts when its placed art can have any of those changes.
 pub fn draws_geometry(symbols: &SymbolBoxes, n: &Node) -> bool {
-    Drawn::new(symbols).needs_drawn_art(n, false)
+    let drawn = Drawn::new(symbols);
+    drawn.needs_drawn_art(n, false, drawn.trim)
 }
 
 /// Whether a resize with Use Preview Bounds must measure the art at each trial scale.
 pub fn draws_geometry_for_resize(symbols: &SymbolBoxes, n: &Node) -> bool {
-    Drawn::new(symbols).needs_drawn_art(n, true)
+    let drawn = Drawn::new(symbols);
+    drawn.needs_drawn_art(n, true, drawn.trim)
 }
 
 /// The checks cached for each symbol during a measurement.
 enum SymbolCheck {
-    /// Whether the placed art needs evaluation on its own.
+    /// Whether the placed art needs evaluation with trimming on.
     Draws,
+    /// Whether the placed art needs evaluation even with trimming off.
+    Effects,
     /// Whether live content has a stroked curve.
     LiveCurves,
     /// Whether an envelope can bend any stroked segment in its content.
@@ -251,7 +255,7 @@ enum SymbolCheck {
 struct Drawn<'s, 'd> {
     symbols: &'s SymbolBoxes<'d>,
     /// Results indexed by `SymbolCheck` for each symbol name.
-    symbol_checks: RefCell<HashMap<String, [Option<bool>; 3]>>,
+    symbol_checks: RefCell<HashMap<String, [Option<bool>; 4]>>,
     left: Cell<usize>,
     three_d: bool,
     /// Whether to measure strokes that lose lobes by their outlines.
@@ -300,23 +304,29 @@ impl<'s, 'd> Drawn<'s, 'd> {
 
     /// See [`drawn_art`]. For measurements, also project 3D and outline strokes that lose lobes.
     fn drawn_art(&self, n: &Node) -> Option<Node> {
-        let Some(mut art) = self.own_art(n) else { return self.clip_art(n).or_else(|| self.with_drawn_members(n)) };
+        let own = if self.trim { stroke::with_trimmed_outline(|| self.drawn_own_art(n)) } else { self.drawn_own_art(n).map(|(art, _)| art) };
+        own.or_else(|| self.clip_art(n).or_else(|| self.with_drawn_members(n)))
+    }
+
+    /// Evaluates the object's art and its members, with a flag when only trimming needed the evaluation.
+    fn drawn_own_art(&self, n: &Node) -> Option<(Node, bool)> {
+        let (mut art, trim_only) = self.own_art(n)?;
         // The art's members can still need evaluation: type's fills and strokes, the members of
         // an evaluated group, and the objects in a symbol's art, including their trimmed strokes.
         if let Some(m) = self.clip_art(&art).or_else(|| self.with_drawn_members(&art)) {
             art = m;
         }
-        Some(art)
+        Some((art, trim_only))
     }
 
     /// See [`draws_geometry`]. Before a resize or symbol placement, any curved stroke can lose lobes.
-    fn needs_drawn_art(&self, n: &Node, before_scaling: bool) -> bool {
+    fn needs_drawn_art(&self, n: &Node, before_scaling: bool, trim: bool) -> bool {
         let mut found = false;
         n.walk(&mut |c| {
             found = found
                 || self.projects(c)
                 || match &c.kind {
-                    NodeKind::SymbolInstance { symbol, .. } => !geometry_effects(c).is_empty() || self.instance_draws(c, symbol),
+                    NodeKind::SymbolInstance { symbol, .. } => !geometry_effects(c).is_empty() || self.instance_draws(c, symbol, trim),
                     _ => {
                         let trims_leaf = || {
                             let trimmable = |n: &Node| {
@@ -328,7 +338,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
                             };
                             trimmable(c) || c.type_path_shape().as_ref().is_some_and(trimmable)
                         };
-                        reshapes(c) || (self.trim && (self.live_strokes_can_trim(c) || has_curved_container_stroke(c) || trims_leaf()))
+                        reshapes(c) || (trim && (self.live_strokes_can_trim(c) || has_curved_container_stroke(c) || trims_leaf()))
                     }
                 };
         });
@@ -336,9 +346,10 @@ impl<'s, 'd> Drawn<'s, 'd> {
     }
 
     /// Whether the symbol named `name` needs plain art, worked out once for each name.
-    fn symbol_draws(&self, name: &str) -> bool {
-        self.symbol_check(name, SymbolCheck::Draws, || {
-            (self.trim || self.symbols.has_effects(name)) && self.symbols.measure_art(name, |art| self.needs_drawn_art(art, true)).unwrap_or(false)
+    fn symbol_draws(&self, name: &str, trim: bool) -> bool {
+        let check = if trim { SymbolCheck::Draws } else { SymbolCheck::Effects };
+        self.symbol_check(name, check, || {
+            (trim || self.symbols.has_effects(name)) && self.symbols.measure_art(name, |art| self.needs_drawn_art(art, true, trim)).unwrap_or(false)
         })
     }
 
@@ -389,8 +400,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
     }
 
     /// Whether the placed art needs checking, including stroke paint supplied by the instance.
-    fn instance_draws(&self, n: &Node, symbol: &str) -> bool {
-        self.symbol_draws(symbol) || (self.trim && has_stroke_override(n))
+    fn instance_draws(&self, n: &Node, symbol: &str, trim: bool) -> bool {
+        self.symbol_draws(symbol, trim) || (trim && has_stroke_override(n))
     }
 
     /// The plain art of `n` after geometry or 3D effects or stroke trimming, with a symbol instance's
@@ -400,8 +411,9 @@ impl<'s, 'd> Drawn<'s, 'd> {
     /// geometry before their effects. A blend, envelope or repeat whose objects have
     /// geometry effects or potentially trimmed strokes is evaluated as the renderer evaluates it
     /// ([`expanded_live_group`]). Its evaluated art keeps those objects' geometry effects.
+    /// The flag is set when trimming is the only reason to use the evaluated art.
     /// `None` when no evaluation is needed, and for a symbol instance past [`MAX_INSTANCES`].
-    fn own_art(&self, n: &Node) -> Option<Node> {
+    fn own_art(&self, n: &Node) -> Option<(Node, bool)> {
         let doc = Some(self.symbols.document());
         // A symbol instance with a 3D effect of its own counts toward MAX_INSTANCES before its art is built.
         let counted = matches!(n.kind, NodeKind::SymbolInstance { .. }) && self.projects(n);
@@ -414,19 +426,27 @@ impl<'s, 'd> Drawn<'s, 'd> {
         {
             // The builders retain later geometry on the projected group. Measure it after that
             // geometry too; item-level effects are handled by the ordinary member traversal.
-            return Some(self.own_art(&art).unwrap_or(art));
+            return Some((self.own_art(&art).map_or(art, |(art, _)| art), false));
         }
-        let inner = || n.children().is_some_and(|ch| ch.iter().any(|c| self.needs_drawn_art(c, false)));
-        let painted = || (self.trim && has_curved_container_stroke(n)) || (has_own_paint(n) && inner());
+        let inner = |trim| n.children().is_some_and(|ch| ch.iter().any(|c| self.needs_drawn_art(c, false, trim)));
+        let required = |art: Option<Node>| art.map(|art| (art, false));
         match &n.kind {
-            NodeKind::Group { .. } | NodeKind::Layer { .. } if reshapes(n) || painted() => evaluate_container(Some(self.symbols.document()), n),
+            NodeKind::Group { .. } | NodeKind::Layer { .. } => {
+                let needed = reshapes(n) || (has_own_paint(n) && inner(false));
+                if needed || (self.trim && (has_curved_container_stroke(n) || (has_own_paint(n) && inner(true)))) {
+                    evaluate_container(doc, n).map(|art| (art, !needed))
+                } else {
+                    None
+                }
+            }
             // A Transform effect that copies with a gradient, scales strokes or moves patterns makes
             // objects of their own, as the renderer draws them.
-            NodeKind::Path { .. } | NodeKind::Compound { .. } if has_transform_art(n) => reshape(Some(self.symbols.document()), n, None),
-            NodeKind::Path { .. } | NodeKind::Compound { .. } if reshapes(n) => path_art(n),
-            NodeKind::Path { .. } | NodeKind::Compound { .. } if self.trim => trimmed_path_art(n),
-            NodeKind::SymbolInstance { symbol, .. } => {
-                if geometry_effects(n).is_empty() && !self.instance_draws(n, symbol) {
+            NodeKind::Path { .. } | NodeKind::Compound { .. } if has_transform_art(n) => required(reshape(doc, n, None)),
+            NodeKind::Path { .. } | NodeKind::Compound { .. } if reshapes(n) => required(path_art(n)),
+            NodeKind::Path { .. } | NodeKind::Compound { .. } if self.trim => trimmed_path_art(n).map(|art| (art, true)),
+            NodeKind::SymbolInstance { symbol, xf } => {
+                let needed = !geometry_effects(n).is_empty() || self.instance_draws(n, symbol, false);
+                if !(needed || self.trim && self.instance_draws(n, symbol, true)) {
                     return None;
                 }
                 if !counted {
@@ -437,14 +457,25 @@ impl<'s, 'd> Drawn<'s, 'd> {
                 // Paint overrides can remove a projected surface or change its stroke outline.
                 let art =
                     if n.extras().symbol_overrides.is_empty() { art } else { Arc::new(vectorcraft_doc::symbol_overrides::dynamic_art(&art, n)) };
-                // An instance in perspective is projected by `reshape`.
-                let doc = Some(self.symbols.document());
-                reshape(doc, n, Some(&*art)).or_else(|| outline_art(doc, n, Some(&*art)))
+                if needed {
+                    return required(reshape(doc, n, Some(&*art)).or_else(|| outline_art(doc, n, Some(&*art))));
+                }
+                // Perspective and row geometry still reshape the placed art before trimming.
+                if (n.projection().is_some() || has_item_geometry(n))
+                    && let Some(art) = reshape(doc, n, Some(&*art))
+                {
+                    return Some((art, true));
+                }
+                let placed = self.symbols.document().place_symbol_art(symbol, &art, *xf)?;
+                let mut placed = Node::group(n.id, vec![Arc::new(placed)]);
+                placed.visible = n.visible;
+                Some((placed, true))
             }
-            _ if reshapes(n) => reshape(Some(self.symbols.document()), n, None),
-            NodeKind::Text(_) if self.trim => trimmed_type_path_art(n),
-            NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) if (self.trim && self.live_strokes_can_trim(n)) || inner() => {
-                Some(expanded_live_group(Some(self.symbols.document()), n))
+            _ if reshapes(n) => required(reshape(doc, n, None)),
+            NodeKind::Text(_) if self.trim => trimmed_type_path_art(n).map(|art| (art, true)),
+            NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) => {
+                let needed = inner(false);
+                (needed || (self.trim && (self.live_strokes_can_trim(n) || inner(true)))).then(|| (expanded_live_group(doc, n), !needed))
             }
             _ => None,
         }
@@ -538,7 +569,7 @@ fn lobe_strokes(n: &Node) -> impl Iterator<Item = (usize, &StrokeLayer)> {
 
 /// A path or compound path with the strokes that lose lobes replaced by filled outlines.
 /// Geometry effects are handled by [`path_art`] before its pieces reach this function.
-/// If any outline is empty, use the original object's conservative bounds.
+/// Strokes that cannot be trimmed keep their conservative bounds.
 fn trimmed_path_art(n: &Node) -> Option<Node> {
     let mut strokes = lobe_strokes(n).peekable();
     strokes.peek()?;
@@ -547,17 +578,18 @@ fn trimmed_path_art(n: &Node) -> Option<Node> {
     let mut pieces = Vec::new();
     plain.appearance.items.clear();
     for (i, item) in n.appearance.items.iter().enumerate() {
-        if let Some((_, st)) = strokes.next_if(|(index, _)| *index == i) {
-            let region = stroke::outline_region(&path, rule, st);
-            if region.is_empty() {
-                return None;
-            }
+        if let Some((_, st)) = strokes.next_if(|(index, _)| *index == i)
+            && let Some(region) = stroke::with_trimmed_outline(|| Some((stroke::outline_region(&path, rule, st), true)))
+        {
             let fill = AppearanceItem::Fill(FillLayer::new(item.paint().clone()));
             let ap = Appearance { items: vec![fill], ..Appearance::default() };
             pieces.push(Arc::new(Node::path(n.id, region, ap)));
         } else {
             plain.appearance.items.push(item.clone());
         }
+    }
+    if pieces.is_empty() {
+        return None;
     }
     if plain.appearance.items.iter().any(paints) {
         pieces.push(Arc::new(plain));
@@ -640,6 +672,63 @@ fn path_art(n: &Node) -> Option<Node> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Thin curves keep their usual bounds, and wide curves in symbols still leave area text measured by its frame.
+    #[test]
+    fn untrimmed_curves_keep_the_preview_bounds() {
+        use craft_geom::{Point, shapes};
+        use vectorcraft_doc::color::Color;
+        use vectorcraft_doc::{CharStyle, EnvelopeKind, RepeatKind, RepeatSpec, Symbol, TextKind, TextObject};
+
+        let frame = Rect::new(0.0, 0.0, 300.0, 200.0);
+        let mut text = TextObject::point(Point::ZERO, "Area text", CharStyle::default());
+        text.kind = TextKind::Area { frame: shapes::rectangle(frame) };
+        let text = Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(text))));
+        let curve = shapes::ellipse(Rect::new(70.0, 50.0, 100.0, 80.0));
+        let ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.5);
+        let path = Arc::new(Node::path(NodeId(2), curve.clone(), ap.clone()));
+        let wide = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 80.0);
+        let wide_path = Arc::new(Node::path(NodeId(9), curve, wide));
+        let art = Node::group(NodeId(3), vec![text.clone(), path.clone()]);
+        let wide_group = Node::group(NodeId(10), vec![text, wide_path]);
+        let mut doc = Document::new(400.0, 300.0);
+        doc.symbols.push(Symbol { name: "Area text and curve".into(), art: Arc::new(art), dynamic: false });
+        doc.symbols.push(Symbol { name: "Area text and wide curve".into(), art: Arc::new(wide_group), dynamic: false });
+        let instance = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Area text and curve".into(), xf: Affine::IDENTITY });
+        let wide_instance = Node::new(NodeId(11), NodeKind::SymbolInstance { symbol: "Area text and wide curve".into(), xf: Affine::IDENTITY });
+        let mut group = Node::group(NodeId(12), vec![Arc::new(instance.clone()), path.clone()]);
+        group.appearance = ap.into();
+        let envelope = Node::new(
+            NodeId(5),
+            NodeKind::Envelope {
+                content: vec![path.clone()],
+                kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 10.0, h: 0.0, v: 0.0, horizontal: true, version: 0 }),
+                fidelity: 50.0,
+                editing: false,
+                options: Default::default(),
+                frame: Box::new(Affine::IDENTITY),
+            },
+        );
+        let mut other = (*path).clone();
+        other.id = NodeId(6);
+        other.transform(Affine::translate((70.0, 10.0)), false);
+        let blend = Node::new(NodeId(7), NodeKind::Blend { children: vec![path.clone(), Arc::new(other)], spec: Default::default() });
+        let repeat =
+            Node::new(NodeId(8), NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Mirror { angle: 35.0, center: Point::ZERO }, source: vec![path] }));
+        let symbols = doc.symbol_boxes();
+        assert_eq!(stroke::with_trim_inner_lobes(false, || visual_bounds(&symbols, &instance)), Some(frame));
+        stroke::with_trim_inner_lobes(true, || {
+            assert!(Drawn::new(&symbols).drawn_art(&wide_instance).is_some());
+            assert_eq!(visual_bounds(&symbols, &wide_instance), Some(frame));
+        });
+        for n in [instance, group, envelope, blend, repeat] {
+            for a in [Affine::IDENTITY, Affine::rotate(0.5)] {
+                let original = stroke::with_trim_inner_lobes(false, || bounds_in(&symbols, &n, a));
+                let trimmed = stroke::with_trim_inner_lobes(true, || bounds_in(&symbols, &n, a));
+                assert_eq!(trimmed, original, "{}", n.id.0);
+            }
+        }
+    }
 
     /// An envelope can bend a straight stroke inside nested symbol art enough to trim it.
     #[test]
