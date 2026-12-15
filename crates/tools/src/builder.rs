@@ -559,7 +559,7 @@ impl ShapeBuilderTool {
                 .any(|n| matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. }));
             path && !chain.iter().any(|id| cx.selection.contains(*id))
         });
-        Action::Status(if unselected { SELECT_ALL_PATHS } else { NO_REGION }.into())
+        if unselected { Action::Status(SELECT_ALL_PATHS.into()) } else { Action::Status(NO_REGION.into()) }
     }
 
     /// The cursor swatch preview: the swatch before the current fill, the current fill (ringed)
