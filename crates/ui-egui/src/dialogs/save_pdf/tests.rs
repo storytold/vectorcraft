@@ -1414,8 +1414,23 @@ fn a_pending_save_summary_survives_a_profile_refresh() {
     assert_eq!(written[0].0, "/tmp/refreshed-summary.txt");
 }
 
+/// Runs each job at once. After the first one, the watch of the installed fonts says that it found some.
+struct WatchedFonts {
+    found: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    runs: std::sync::atomic::AtomicUsize,
+}
+
+impl craft::host::Jobs for WatchedFonts {
+    fn spawn(&self, _: &str, job: Box<dyn FnOnce() + Send>) {
+        job();
+        if self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            self.found.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
 /// Saving by command lays out text before checking the document, in fonts another session refreshed and in fonts the watch
-/// of the installed ones found since the last frame.
+/// of the installed ones found since the last frame. It checks again when the watch says so only during the check.
 #[test]
 fn save_summary_polls_fonts_without_a_frame() {
     if !crate::testing::in_own_process("dialogs::save_pdf::tests::save_summary_polls_fonts_without_a_frame") {
@@ -1424,9 +1439,11 @@ fn save_summary_polls_fonts_without_a_frame() {
     use vectorcraft_doc::{NodeId, NodeKind};
     use vectorcraft_text::{FontDb, test_fonts::named_copy};
 
-    for (watched, family, postscript) in
-        [(false, "Summary Relayout Sans", "SummaryRelayoutSans-Regular"), (true, "Summary Watched Sans", "SummaryWatchedSans-Regular")]
-    {
+    for (found, family, postscript) in [
+        ("refreshed", "Summary Relayout Sans", "SummaryRelayoutSans-Regular"),
+        ("watched", "Summary Watched Sans", "SummaryWatchedSans-Regular"),
+        ("during the check", "Summary Late Sans", "SummaryLateSans-Regular"),
+    ] {
         let (mut app, written) = app();
         let made = app.run("text.create", json!({"x": 10, "y": 40, "text": "Wide words", "font": family})).unwrap();
         let id = NodeId(made["id"].as_u64().unwrap());
@@ -1438,16 +1455,23 @@ fn save_summary_polls_fonts_without_a_frame() {
         let before = width(&app);
         let font = named_copy(true, (family, "Regular", "Version 1.000", postscript)).unwrap();
         assert!(FontDb::global().add_font(font) > 0);
-        if watched {
-            app.fonts_changed.store(true, std::sync::atomic::Ordering::Release);
-        } else {
-            Session::new().execute("text.rescanFonts", &json!({})).unwrap();
+        let jobs = std::sync::Arc::new(WatchedFonts { found: app.fonts_changed.clone(), runs: Default::default() });
+        match found {
+            "refreshed" => drop(Session::new().execute("text.rescanFonts", &json!({})).unwrap()),
+            "watched" => app.fonts_changed.store(true, std::sync::atomic::Ordering::Release),
+            _ => {
+                app.host =
+                    std::sync::Arc::new(craft::host::Host::builder(app.host.app().clone()).i18n(crate::i18n::shared()).jobs(jobs.clone()).build());
+            }
         }
 
         app.run(SAVE_SUMMARY, json!({"path": "/tmp/relayout-summary.txt"})).unwrap();
 
-        assert!(width(&app) > before, "the new face is wider than the fallback (watched: {watched})");
+        assert!(width(&app) > before, "the new face is wider than the fallback ({found})");
         assert_eq!(written.borrow().len(), 1);
+        if found == "during the check" {
+            assert_eq!(jobs.runs.load(std::sync::atomic::Ordering::SeqCst), 2, "the document is checked again in the new layout");
+        }
     }
 }
 

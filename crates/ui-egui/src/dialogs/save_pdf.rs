@@ -929,12 +929,9 @@ fn check<'a>(
                 Err(_) => open.stopped = Some((key, scope)),
             }
         }
-        let now = summary_key(app, open.option_generation, settings);
-        if now != key {
+        if summary_key(app, open.option_generation, settings) != key {
             open.checked = None;
-            // When the waiting command gives up after this, the Summary keeps showing its error for the same read
-            // access until a press, the command or a later change checks again.
-            open.stopped = wait.then(|| (now, scope.clone()));
+            open.stopped = None;
             if let Some(ctx) = &app.ui_ctx {
                 ctx.request_repaint();
             }
@@ -1091,22 +1088,26 @@ fn lay_out_in_fonts_now(app: &mut VectorcraftApp) {
 }
 
 /// The warnings of the document for `settings`, waiting for the check. A font scan or a color profile that arrives
-/// during the wait makes the result stale, so the document is laid out and checked again.
+/// during the wait makes the result stale, so the document is laid out and checked again. So does one that arrived after
+/// the document was laid out and before its check started: the document is laid out again before its result counts.
 fn check_now(app: &mut VectorcraftApp, open: &mut SavePdfOpen, settings: &Value) -> Result<Vec<String>, String> {
+    let scope = ScopeHandle::capture();
+    lay_out_in_fonts_now(app);
+    let mut key = summary_key(app, open.option_generation, settings);
     for _ in 0..MAX_CHECKS {
+        let checked = check(app, open, settings, &scope, true, false).map(|r| r.map(<[String]>::to_vec).map_err(str::to_owned));
         lay_out_in_fonts_now(app);
-        if let Some(checked) = check(app, open, settings, &ScopeHandle::capture(), true, false) {
-            return checked.map(<[String]>::to_vec).map_err(str::to_owned);
+        let checked_key = std::mem::replace(&mut key, summary_key(app, open.option_generation, settings));
+        if let Some(checked) = checked
+            && checked_key == key
+        {
+            return checked;
         }
     }
-    // The fonts that made the last check stale can still change the document's layout: the error stands for it too.
-    if open.stopped.as_ref().is_some_and(|(key, _)| *key == summary_key(app, open.option_generation, settings)) {
-        lay_out_in_fonts_now(app);
-        let laid_out = summary_key(app, open.option_generation, settings);
-        if let Some((key, _)) = &mut open.stopped {
-            *key = laid_out;
-        }
-    }
+    // The Summary keeps showing this error for the same read access until a press, the command or a later change checks
+    // again.
+    open.checked = None;
+    open.stopped = Some((key, scope));
     Err(CHECK_STOPPED.into())
 }
 
