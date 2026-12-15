@@ -314,6 +314,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("largeTabs", "Makes the document tabs taller and their names larger."),
     (
+        "regularWidthTabTitles",
+        "Shows document tab names in the regular semibold interface face instead of the narrower condensed face. Large Tabs are not affected.",
+    ),
+    (
         "systemTitleBar",
         "From the next start, the system draws the window's title bar where VectorCraft would otherwise draw its own; on Linux and the BSDs, the VECTORCRAFT_TITLEBAR variable takes precedence.",
     ),
@@ -352,7 +356,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "renderThreads",
-        "How many worker threads draw the artwork; -1 uses one fewer than the cores VectorCraft may use, at most 8, and 0 uses none. The web version always uses none.",
+        "How many worker threads draw the artwork; with Automatic Render Threads on, the count VECTORCRAFT_RENDER_THREADS gives when it is set, otherwise one fewer than the cores VectorCraft may use, at most 8, and with 0, none. The web version always uses none.",
     ),
     (
         "linuxDisplayServer",

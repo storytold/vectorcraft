@@ -182,6 +182,9 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
     if let (Some(open), Some(strip)) = (dialogs.as_array_mut(), crate::dialogs::simplify_slider::inspected(app)) {
         open.insert(0, strip);
     }
+    if let (Some(open), Some(options)) = (dialogs.as_array_mut(), crate::prefs_dialog::inspect_options(app)) {
+        open.push(options);
+    }
     json!({
         "scriptRunning": app.session.script_running(),
         "scriptReport": app.session.shown_script_report(),
@@ -1587,12 +1590,20 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             // Create Object Mosaic and Width Point convert against the selection as it is now.
             crate::dialogs::host::sync(app);
             let Some(dialogs) = app.dialogs() else { return err("no window") };
-            // Preferences takes a request that names it, or the top dialog while no hosted dialog is open
-            // over it.
             let top = p.get("dialog").is_none_or(|d| d.is_null() || d == "top");
+            if let Some(id) = crate::prefs_dialog::options_id(app) {
+                let target = &p["dialog"];
+                if top || target.as_u64() == Some(id.value()) || target.as_str().and_then(|s| s.parse().ok()) == Some(id.value()) {
+                    return wrap(crate::prefs_dialog::options_method(app, ctx, method, p));
+                }
+            }
+            // Preferences takes a request that names it, or the top dialog while no hosted dialog is open.
             if crate::prefs_dialog::is_open(app)
                 && (p["dialog"] == "preferences" || (top && dialogs.with(|host| craft::automation::dialogs::open_ids(host).is_empty())))
             {
+                if crate::prefs_dialog::options_open(app) {
+                    return err("an options dialog is open over Preferences: confirm or cancel it first");
+                }
                 return wrap(preferences_method(app, method, p));
             }
             // The Simplify and Smooth sliders are the app's own strip over the canvas, not hosted dialogs: they take a

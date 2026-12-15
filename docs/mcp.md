@@ -146,6 +146,34 @@ filled area after rounding to font units.
    **SVG** for a legacy SVG font or **UFOZ** for an editable UFO 3 archive.
    The editor adds a space with a 300-unit advance.
 
+### Family styles and named weights
+
+Use the same **Family** for related drawings. Choose **Regular**, **Italic**,
+**Bold**, or **Bold Italic** under **Family style** in each drawing before
+export. The style sets the exported names and metadata. Draw the outlines
+for that style on its glyph artboards.
+Set `features.italicAngle` to a whole number of degrees from -45 to 45 for an
+italic style. Use a negative angle for right-leaning outlines. SVG and UFOZ
+store the angle as font metadata. Binary font exports also set the caret slope.
+
+For a variable weight font, use Regular or Italic and add named instances
+from 401 to 900. These names identify positions between the regular and
+heavy drawings. Pass `features.style` as `regular`, `italic`, `bold`,
+or `boldItalic`. Use `features.weightInstances` to map weight values to
+names, as in `{"500":"Medium","700":"Bold","900":"Black"}`.
+Use `features.intermediateMasters` to assign additional compatible drawings
+at up to eight weights from 401 to 899. For example, `{"650":"A=C"}`
+sets C as the 650-weight drawing for A. A also needs a heavy master at
+900. All drawings for A require matching converted TrueType points.
+
+Enable **Width axis** to condense the base outlines and advances from 100%
+to 75%. Enable **Slant axis** to shear upright base outlines from 0 to
+-12 degrees. Both axes can accompany variable weight. They adjust the
+interpolated weight outlines. Kerning adjustments keep their font-unit
+values across all axis positions. Export these fonts as TTF, WOFF
+or WOFF2. The `features` object accepts `widthAxis`, `slantAxis`,
+`previewWidth` and `previewSlant`.
+
 ### OpenType features
 
 Open **OpenType features** in **Create Font** or pass a `features` object to
@@ -1114,6 +1142,17 @@ ends the wait, so the sampler can be shown again. The BSDs and headless sessions
 | `agent_folders` | `{}` | Where VectorCraft opens and saves files for this session: `{read_folder, write_folder}`, each a path or `null`. In the open window, the agent folders the window enforces: those of Preferences › AI Integrations (`Documents/ArtCraft/Agents/VectorCraft` for an empty one), or `null` for both when a saved folder can't be used (a deleted folder, a file) and the window refuses every file (a window from before `agent.folders` was added answers with the saved folders, even one it can't use); in a headless session started for agents, the folders it was confined to (`read_folders` / `write_folders` list them all when a kind has several); a session started without automation roots answers `unrestricted: true`. An app reached with the deprecated `--connect` answers an error: its own `--automation-*-root` flags, if any, confine it. |
 
 For `ui.dialog.*`, until the next pass closes a dialog whose OK the app accepted, it is unreachable: `"top"` names the dialog under it; with no other dialog open, `"top"` goes to Preferences when it is open, otherwise to an open Simplify or Smooth strip. Confirming or canceling a dialog it was opened from, directly or through other dialogs, is refused without setting any fields. A dialog under it that it was not opened from can still be confirmed or canceled.
+
+When a Preferences button opens Eyedropper, Pathfinder, Perspective Grid, Pixel Snapping or Snap to Glyph Options,
+`ui.inspect` lists the options dialog last in `dialogs`, and `ui.dialog.fields` still shows the Preferences draft.
+Use the options dialog's `id` or `"top"` with `ui.dialog.set`, `ui.dialog.confirm` or `ui.dialog.cancel`.
+`answer_dialog` edits and answers the options dialog while it is on top. Requests that would edit or answer
+Preferences return an error until the options dialog closes, including after it accepts OK. If the form or its
+command refuses OK, the call returns an error and the options dialog stays open. A successful OK applies the
+options immediately. The fields it changes replace any staged values for those fields, including a pending
+Reset All Preferences. OK or Apply in Preferences saves the remaining staged fields in each group. Later changes
+to fields applied by the options dialog stay in effect. Cancel in Preferences leaves the options already applied
+in effect.
 
 For example, create editable Japanese area type with the engine's vertical writing mode:
 
@@ -2181,7 +2220,7 @@ are compared with the first page only. An artboard, or the page of an EPS's edit
 a point of its page's is compared on an area of the page's size. A file whose editing data is for a page of another
 size opens the same way, and its warning gives both sizes in points, with the scale of the editing data's page to the
 file's page (1:10 for a tenth of its size) when their sides are in proportion.
-Type in a font a PDF embeds and this machine lacks is drawn in glyphs built from the file's own, kept with the document (#4568); `embeddedFonts: false` (default `true`) sets it in the fallback font with the missing-font warning instead, as before. Preferences › File Handling › Use fonts embedded in imported PDFs (`pdfImportEmbeddedFonts`, on by default) is the choice `document.open` and `file.place` take when they give none; a call's own `embeddedFonts` wins. With `textAs: "outlines"` a `.ai` file whose type shows opens from its PDF content, which has the type's outlines. A PDF
+Type in a font a PDF embeds and this machine lacks is drawn in glyphs built from the file's own, kept with the document (#4568); `embeddedFonts: false` (default `true`) sets it in the fallback font with the missing-font warning instead, as before. Preferences › File Handling › Use Fonts Embedded in Imported PDFs (`pdfImportEmbeddedFonts`, on by default) is the choice `document.open` and `file.place` take when they give none; a call's own `embeddedFonts` wins. With `textAs: "outlines"` a `.ai` file whose type shows opens from its PDF content, which has the type's outlines. A PDF
 With `textAs: "outlines"` a `.ai` file whose type shows opens from its PDF content, which has the type's outlines. A PDF
 saved with Illustrator's editing data holds it in `AIPDFPrivateData` streams and opens from it as a `.ai` file does.
 
@@ -2327,7 +2366,7 @@ links, and a linked place dims the choice: a linked page shows the file's own te
 text choice it was opened with (its `warnings` include the notes of reading the file, as `document.open` gives them),
 until the document is saved; a recovered document keeps that choice. When a PDF read from its PDF content with its
 text as type misses fonts, the app's Missing Fonts dialog says that it can open with its text as outlines, which keep
-the shapes of the fonts it embeds, and names the PDF Text preference (field `pdfOutlines`). A PDF that carries an
+the shapes of the fonts it embeds, and names the Import PDF Text As preference (field `pdfOutlines`). A PDF that carries an
 editor's copy of its art or a VectorCraft document, and a document opened with `linkPages`, do not show this line. Lines wrapped in a frame (each wrapped line ending in a space, sharing a left
 edge, font and leading) come back as one area type object, left aligned or justified, where laying it out breaks the
 lines where the file does; a stroke written as each glyph's outline stroked is the type object's stroke; glyphs set
@@ -12126,8 +12165,8 @@ more after it, or that starts with a tab or a carriage return, starts with an ap
 ```
 
 A tool or command can also have a hold shortcut: a key that types a character (a letter, a digit or a punctuation
-key), alone or with Shift. Space and the backtick key cannot be hold shortcuts, and neither can a key with Cmd, Ctrl or
-Alt. Hold shortcuts act only while the preference `holdShortcuts` is on; it is off by default, and Edit › Keyboard
+key), alone or with Alt, Shift or both. Space and the backtick key cannot be hold shortcuts, and neither can a key with
+Cmd or Ctrl. Hold shortcuts act only while the preference `holdShortcuts` is on; it is off by default, and Edit › Keyboard
 Shortcuts shows it as the Hold Shortcuts checkbox, with a ? button that explains it. While it is off, the dialog shows
 no Hold column and every key runs on its press. While it is on, the dialog shows a Hold column and the Hold Shortcut
 Delay (`keyHoldDelay`, 0.2 to 1.0 s, 0.35 s by default; VectorCraft's own values). Preferences › General › Mouse, Trackpad and Keyboard
@@ -12494,11 +12533,19 @@ Pixel Preview draws its own pixel raster, which requires a document pixel larger
 within the display's texture limit; off, placed and embedded bitmaps drawn larger than their pixels show each pixel
 as a hard-edged square. Both preferences also cover images inside pattern tiles and placed documents. An image marked
 pixelated is never softened.
-`pdfTextAs` (Preferences › File Handling › PDF Text, `text` by default; `text` or `outlines`): what the text of a PDF
+`pdfTextAs` (Preferences › File Handling › Import PDF Text As, `text` by default; `text` or `outlines`): what the text of a PDF
 the user opens or places embedded in the app, or that `file.place` run in the app places embedded, becomes when no
 `textAs` is given: the app sends it as `textAsDefault` (see `document.open`).
 `disableAutoAddDelete` (off by default): on, the Pen no longer adds or deletes an anchor when a click lands on a
 segment or an anchor of a selected path.
+`regularWidthTabTitles` (Preferences › User Interface › Document Tabs › Regular-Width Tab Titles, off by default).
+On builds that embed the condensed tab-title face from craft-fonts, turn on this setting to draw standard-size tab
+titles in the semibold label face and widen the tabs to fit. It applies when Large Tabs (`largeTabs`) is off.
+Web builds and desktop builds without the face already use the semibold label face and hide the Preferences row.
+There `prefs.set` still stores the value without changing tab titles. Its reply adds `warnings: [<message>]` beside
+the values whenever `regularWidthTabTitles` is among the keys set. `prefs.list` adds the same array to that preference's
+row. On those builds, `prefs.import` gives the same warning when the file sets `regularWidthTabTitles` to true.
+Import Preferences… in the Preferences window shows that warning in the status bar.
 
 `monitorProfileDisplay` (Preferences › User Interface › Canvas › Use Monitor Profile for Canvas, on by default; desktop app)
 converts the canvas from sRGB into the ICC profile of the display that shows most of the main window, as the last
@@ -12784,7 +12831,7 @@ Guides off, this drag leaves a 70 × 50 and a 90 × 50 copy and the 110 × 70 re
   Type → Font menus label a family by its native-language name when the font has one. `text.fontList` and
   `text.setStyle {font}` always use the English (canonical) family name; a document may still name a font by any of
   its aliases (`ヒラギノ角ゴシック` resolves to Hiragino Sans).
-- `fontSamplesOnWhite` (off by default): Preferences › Type › Show samples on white. On, every font menu (the
+- `fontSamplesOnWhite` (off by default): Preferences › Type › Show Samples on White. On, every font menu (the
   Character panel, Control bar, Properties panel, Glyphs panel, the Composite Fonts and Dimension Tool Options dialogs, and Type → Font
   in the in-window menu bar) draws each family's sample in dark type on a white area in every interface brightness. In
   a menu row the white area leaves 2 pt above and below it, where a highlighted row's color shows; the names and the
@@ -12985,6 +13032,14 @@ first; no spaces), stored back as the object name.
 `typeSizeIncrement`, `baselineShiftIncrement`) with `measure: "general"|"type"`; they are kept in points and also take
 a string with a unit. Unit names: `Points`, `Picas`, `Inches`, `Millimeters`, `Centimeters`, `Pixels`, `Feet & Inches`,
 `Meters`, `Yards`, `Feet` (the preferences use `points`, `picas`, … `feetInches`, `meters`, `yards`, `feet`).
+`renderThreads` is -1 for automatic (one worker thread fewer than the cores VectorCraft may use, at most 8, or the count
+`VECTORCRAFT_RENDER_THREADS` gives when it is set), 0 for no worker threads, or 1 to 64 worker threads; the dialog
+shows -1 as Performance › Automatic Render Threads, a box over the field. Preferences reads the automatic count when
+the dialog opens and again when you clear the box to set a manual count. Clearing the box and checking it again before
+OK or Apply leaves Render Threads as it was, including any count set by a command while the dialog was open, unless you
+already changed the row in the dialog, for example with Reset Section. The box is not a dialog field of its own:
+`ui.dialog.set` sets `renderThreads` to -1 or a count.
+The web version always renders without worker threads, whatever `renderThreads` holds.
 `edit.preferences {category?}` opens the Preferences dialog (`preferences`) with its search field focused. Its
 `__search` field (`ui.dialog.set`) holds the search text. The category list shows pages whose title or keywords match
 or that have a matching visible row. A row matches on its label, keywords, key, help text, or tooltip. A row's keywords
@@ -13034,8 +13089,9 @@ holds every preference `prefs.list` lists and the `eyedropper`, `perspectiveWidg
 `pixelSnap` groups. It leaves out the folder preferences (`fontsFolder`, `pluginsFolder`, `scratchPrimary`, `scratchSecondary`,
 `recoveryFolder`, `templatesFolder`) and saved presets. An export over 1 MB, the most `prefs.import` reads, is an error and writes nothing.
 `prefs.import {path | data}` applies such a file and replies `{imported}`, the number of preferences it
-set. It checks every value first, as `prefs.set` does: a file over 1 MB, malformed JSON, another `format`, a newer
-`version`, an empty `prefs`, an unknown preference, a value of the wrong type or out of range, or a folder preference
+set. The reply also has `warnings?: [string]` when the file sets `regularWidthTabTitles` to true on a build without
+the condensed tab-title face. It checks every value first, as `prefs.set` does: a file over 1 MB, malformed JSON,
+another `format`, a newer `version`, an empty `prefs`, an unknown preference, a value of the wrong type or out of range, or a folder preference
 is an error, and nothing changes. For `scratchPrimary` and `scratchSecondary` only a folder is an error: an empty
 value and the choices `Startup` and `None` are read. Preferences the file leaves out keep their values. An import leaves the open
 document's units as they are, records no undo step, and is saved with the other preferences. An open Preferences
@@ -13126,8 +13182,8 @@ document current, and its tool keeps its state; closing the current document mak
 current, or the one before it when it was the last tab. In the desktop app a modified document comes to the front first,
 to ask whether to save it.
 `window.arrange.tile` (Window › Arrange › Tile) shows every open document in its own pane, edge to edge in the document
-area, in a grid of as many columns as the square root of the number of windows, rounded up, and fits each document to
-its pane. Each view of a document counts as a window (see `window.newWindow` below). With fewer than two windows open it
+area, in a grid of as many columns as the square root of the number of windows, rounded up, filled column by column in
+tab order, and fits each document to its pane. Each view of a document counts as a window (see `window.newWindow` below). With fewer than two windows open it
 leaves the view, `tiled` and the layout as they are. It returns
 `{tiled, panes, layout}`. `window.arrange.tile {layout}` picks another layout, as the other Tile items of Window ›
 Arrange do: `grid` (the default), `vertical` (Tile All
@@ -14825,7 +14881,9 @@ answers what it would print without writing it: `{pages (copies included), sheet
 height, orientation, scale}] (one copy, in order), tiles: [{artboard, columns, rows, printed, tiles}] (document
 space), inks: [{name, spot, print, frequency, angle}] (the plates), documentInks: [{name, spot, print, frequency,
 angle, convertToProcess?}] (every ink of the document, the spot inks printing as process included), warnings,
-settings}`. `print.setup {settings?}` saves the
+settings, layout: {settings, imageable}}`. The preview's `layout.settings` records the resolved paper settings,
+and `layout.imageable` records the unprintable edges (`[left, top, right, bottom]` in points on the upright paper,
+or null when the margin applies). Preview artwork and marks use this same paper. `print.setup {settings?}` saves the
 settings with the document (one undo step, kept in the native file as `print_setup`) and keeps their paper (`media`,
 `width`, `height`) in the preferences, where the Print dialog reads it for a document never set up; both other commands start from
 the saved settings, or from a print preset's with `preset` (see Print presets), with `settings` over them (`null` keeps
@@ -21198,7 +21256,7 @@ dots from light to dark; the strips are not settings and change no parameter.
 
 | Parameter | Values (default) | Does |
 |---|---|---|
-| `shape` | `circle`, `ellipse`, `square`, `diamond`, `line`, `euclidean`, `elliptical`, `merging` (`circle`) | The dot shape; with AM screening from 1% up to full tone `circle`, `ellipse` and `diamond` dots stay inside their cell, sized to preserve the tone's coverage; below 1% these three shapes draw no dot; lines join along a row; `euclidean` dots are round, flatten into diamonds from 39%, meet corner to corner at 50% and turn into light holes past it, diamonds at first and round from 61%; `elliptical` dots are long, join into chains along their length at 40% and on every side at 60%, then turn into long holes; `merging` dots are round, touch their neighbors at the middle of each side at 78.5% and merge with them along the sides past it, leaving holes with curved sides on the cell corners that shrink to points at full tone, each hole sized by the tones of the four cells around it so neighbors of different tones meet along their shared side; a dot's dark runs along its sides only toward a corner whose tone (the mean of the surrounding cells, with `clip` only those that reach into the art, when any does) is past touching, a little over 78.5%, so a black cell in white art stays the circle that touches its sides; with AM at full tone every shape but `line` is the cell's own square, for `euclidean`, `elliptical` and `merging` once the surrounding cells are at full tone too |
+| `shape` | `circle`, `ellipse`, `square`, `diamond`, `line`, `euclidean`, `elliptical`, `merging` (`circle`) | The dot shape; with AM screening from 1% up to full tone `circle`, `ellipse` and `diamond` dots stay inside their cell, sized to preserve the tone's coverage; below 1% these three shapes draw no dot; lines join along a row; `euclidean` dots are round, become diamonds with rounded corners from 39%, meet corner to corner at 50% and turn into light holes past it, diamonds with rounded corners at first and round from 61%; `elliptical` dots are long, join into chains along their length at 40% and on every side at 60%, then turn into long holes; `merging` dots are round, touch their neighbors at the middle of each side at 78.5% and merge with them along the sides past it, leaving holes with curved sides on the cell corners that shrink to points at full tone, each hole sized by the tones of the four cells around it so neighbors of different tones meet along their shared side; a dot's dark runs along its sides only toward a corner whose tone (the mean of the surrounding cells, with `clip` only those that reach into the art, when any does) is past touching, a little over 78.5%, so a black cell in white art stays the circle that touches its sides; with AM at full tone every shape but `line` is the cell's own square, for `euclidean`, `elliptical` and `merging` once the surrounding cells are at full tone too |
 | `style` | `custom`, `grid`, `gridAngle`, `gridDots`, `gridDotsAngle`, `mergingDots`, `mergingDotsAngle`, `gridEllipses`, `gridEllipsesAngle`, `gridSquares`, `gridSquaresAngle`, `gridDiamonds`, `gridDiamondsAngle`, `gridLines`, `gridLinesAngle`, `gridChains`, `gridChainsAngle` (`custom`) | A named style sets the shape and angle in place of the stored ones: `grid` is `euclidean`, `gridDots` `circle`, `mergingDots` `merging`, `gridEllipses` `ellipse`, `gridSquares` `square`, `gridDiamonds` `diamond`, `gridLines` `line` and `gridChains` `elliptical`, each at 0°, and the same name ending in `Angle` (`gridAngle`, `gridDotsAngle`, `gridSquaresAngle` and so on) is that shape at 45°; the Style list shows every one of them, and the dialog hides Shape and Angle while one is chosen. Names match in any letter case, and `effect.apply` and `effect.setParams` refuse an unknown style |
 | `frequency` | lines per inch 1…300 (20) | Cells per inch of the screen |
 | `angle` | degrees (45) | The screen angle; CMYK: the black screen's, cyan −30°, magenta +30°, yellow −45° from it |

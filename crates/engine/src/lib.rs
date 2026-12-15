@@ -556,6 +556,10 @@ pub struct Session {
     pub link_stamps: std::collections::HashMap<(u64, String), link_watch::Stamp>,
     /// The stamps being taken on a worker thread ([`Session::start_link_scan`]).
     pub link_scan: Option<link_watch::LinkScan>,
+    /// Result of the last desktop DCS plate content check.
+    pub(crate) plate_scan: Option<link_watch::PlateScan>,
+    /// The Links panel asks for plate content checks while it is being shown.
+    pub(crate) plate_scan_requested: bool,
     /// The Global Edit Options Start Global Edit matches with (`select.globalEditOptions`); not
     /// saved.
     pub global_edit_options: cmd::globaledit::Options,

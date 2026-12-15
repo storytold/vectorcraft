@@ -266,7 +266,7 @@ fn a_preview_left_open_by_a_menu_that_is_gone_is_undone() {
     let steps = app.session.active().unwrap().history.undo.len();
     apply_preview(&mut app, owner(), Preview::Shows("Source Serif 4".into()), None);
     assert!(app.session.in_interaction());
-    let previewer = app.font_preview_owner.expect("the app records who previews");
+    let previewer = app.font_preview_owner.expect("the app records who previews").widget;
     end_previews(&mut app, &[previewer]);
     assert!(!app.session.in_interaction(), "the picker is gone: the preview is undone");
     assert_eq!((font_of(&app, id).as_str(), app.session.active().unwrap().history.undo.len()), ("Inter", steps));

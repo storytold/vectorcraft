@@ -555,6 +555,7 @@ impl ToolContext<'_> {
             tol: self.pick_tol(),
             outline: self.outline,
             path_only: self.path_only,
+            fill_only: false,
             type_path_only: self.type_path_only,
             scope: self.isolation,
             skip_guides: !self.guides,
