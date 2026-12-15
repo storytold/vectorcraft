@@ -734,12 +734,12 @@ fn measure_document(st: &mut DocState, now: u64) -> bool {
     // The canvas redraws type in the fonts now either way: a face may draw differently in the
     // same measurements.
     st.revision += 1;
-    if trees.is_empty() && original.is_empty() {
-        st.doc.type_measured.set(now);
-        return false;
-    }
+    let changed = !(trees.is_empty() && original.is_empty());
+    let before = st.doc.clone();
     st.change_unsaved(|doc| {
-        let before = doc.clone();
+        if !changed {
+            return;
+        }
         let d = Arc::make_mut(doc);
         let mut trees = trees.into_iter().peekable();
         for (i, tree) in text_trees_mut(d).enumerate() {
@@ -792,9 +792,22 @@ fn measure_document(st: &mut DocState, now: u64) -> bool {
         if d.mask_edit.is_some() {
             cmd::maskedit::sync(d);
         }
-        d.type_measured.set(now);
     });
-    true
+    let mut sampled = st.doc.clone();
+    let sampled_changed =
+        match cmd::repeater::refresh_backdrops(&before, &mut sampled, &HashSet::new(), &mut cmd::textwrap::WrapRefreshBudget::new(), true) {
+            Ok(Some(_)) => {
+                st.change_unsaved(|doc| *doc = sampled);
+                true
+            }
+            Ok(None) => false,
+            Err(e) => {
+                log::warn!("Repeater backdrops keep their previous samples after refreshing fonts: {e}");
+                false
+            }
+        };
+    st.doc.type_measured.set(now);
+    changed || sampled_changed
 }
 
 /// Measure the type in tree `n` (opacity mask art included) in the fonts now → whether any of it

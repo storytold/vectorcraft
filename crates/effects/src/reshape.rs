@@ -3064,9 +3064,10 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
                     pieces.retain(|(_, _, items, _)| !items.is_empty());
                     pieces
                 });
-            // The one-piece estimate above already includes the first returned piece's root.
+            // The estimate includes the first piece's root. Reserve the item group and the
+            // remaining piece nodes. The same group also wraps the fallback piece.
             if !vectorcraft_doc::live::reserve_placement_work(|| {
-                painted.as_ref().map_or(0, |pieces| painted_piece_nodes(pieces.iter().map(|(path, ..)| path)).saturating_sub(1))
+                painted.as_ref().map_or(0, |pieces| painted_piece_nodes(pieces.iter().map(|(path, ..)| path)).saturating_sub(1)).saturating_add(1)
             }) {
                 *used = used_before;
                 return;

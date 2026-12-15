@@ -34,7 +34,7 @@ mod settings;
 mod tiling;
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use kurbo::{Affine, Rect, Vec2};
@@ -273,37 +273,39 @@ fn place_repainted_instances_bounded(doc: &mut Document, overprint_black: bool, 
     {
         return false;
     }
-    let held = doc.layers.iter().map(|n| n.count_with_masks() as u64).fold(0u64, u64::saturating_add);
-    let mut placing = Placing {
-        holders,
-        overprint_black,
-        heights: PlacementDepth::of(doc),
-        budget: (limit as u64).saturating_sub(held),
-        generation_left: limit,
-        limited: false,
-    };
-    let mut counted_patterns = HashSet::new();
+    let held: i128 = doc.layers.iter().map(|n| n.count_with_masks() as i128).sum();
+    let mut placing =
+        Placing { holders, overprint_black, heights: PlacementDepth::of(doc), budget: limit as i128 - held, generation_left: limit, limited: false };
+    let mut counted_patterns = HashMap::new();
     let mut refused_definitions = HashSet::new();
     // Placement can expose new instances, patterns or inline graphics. Revisit the drawing
     // graph after each pass, up to the drawing depth limit.
+    placing.charge_patterns(doc, &mut counted_patterns);
     for _ in 0..=vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
-        placing.charge_patterns(doc, &mut counted_patterns);
+        placing.limited = false;
         let mut changed = false;
         for i in 0..doc.layers.len() {
             if let Some(layer) = placing.subtree(doc, &doc.layers[i], Some(1)) {
                 placing.heights.replace_layer(doc, i, &layer);
                 doc.layers[i] = layer;
+                placing.charge_patterns(doc, &mut counted_patterns);
                 changed = true;
             }
         }
-        placing.charge_patterns(doc, &mut counted_patterns);
         let roots = placing.heights.definition_roots().to_vec();
         let layer_limited = std::mem::take(&mut placing.limited);
         for root in roots {
             if placing.heights.definition_roots().binary_search(&root).is_err() {
                 continue;
             }
-            changed |= placing.definitions(doc, &[root]);
+            let before = placing.budget;
+            if placing.definitions(doc, &[root]) {
+                if let Some(charge) = counted_patterns.get_mut(&root) {
+                    *charge += before - placing.budget;
+                }
+                placing.charge_patterns(doc, &mut counted_patterns);
+                changed = true;
+            }
             if std::mem::take(&mut placing.limited) {
                 refused_definitions.insert(root);
             } else {
@@ -387,8 +389,9 @@ struct Placing {
     holders: HashSet<String>,
     overprint_black: bool,
     heights: PlacementDepth,
-    /// The objects left to place.
-    budget: u64,
+    /// The objects left to place. A document can already be over this limit until staged
+    /// artwork removes a pattern's last use.
+    budget: i128,
     /// Objects that can still be generated across all passes, including discarded art.
     generation_left: usize,
     /// Whether a limit left any required art live.
@@ -423,11 +426,21 @@ impl Placing {
         result
     }
 
-    fn charge_patterns(&mut self, doc: &Document, counted: &mut HashSet<DefinitionRoot>) {
-        for &root in self.heights.definition_roots().iter().take_while(|root| matches!(root, DefinitionRoot::Pattern(..))) {
-            if counted.insert(root) {
-                self.budget = self.budget.saturating_sub(root.art(doc).count_with_masks() as u64);
+    fn charge_patterns(&mut self, doc: &Document, counted: &mut HashMap<DefinitionRoot, i128>) {
+        let roots = self.heights.definition_roots();
+        counted.retain(|root, charge| {
+            let drawn = roots.binary_search(root).is_ok();
+            if !drawn {
+                self.budget += *charge;
             }
+            drawn
+        });
+        for &root in roots.iter().take_while(|root| matches!(root, DefinitionRoot::Pattern(..))) {
+            counted.entry(root).or_insert_with(|| {
+                let charge = root.art(doc).count_with_masks() as i128;
+                self.budget -= charge;
+                charge
+            });
         }
     }
 
@@ -608,7 +621,7 @@ impl Placing {
 
     /// Place the original layout before replacing its members or testing generated paints.
     fn arrangement(&mut self, doc: &Document, n: &Node, level: Option<usize>) -> Option<Node> {
-        let limit = self.generation_left.min(usize::try_from(self.budget).unwrap_or(usize::MAX));
+        let limit = self.generation_left.min(usize::try_from(self.budget.max(0)).unwrap_or(usize::MAX));
         self.check_limit((limit > 0 && level.is_none_or(|at| at <= vectorcraft_doc::depth::MAX_DRAWN_DEPTH)).then_some(()))?;
         let mut generation_left = limit;
         let expanded = vectorcraft_doc::symbol_overrides::with_source_inks(|| {
@@ -616,7 +629,8 @@ impl Placing {
         });
         self.generation_left -= limit - generation_left;
         let (mut g, used) = self.check_limit(expanded)?;
-        let left = self.check_limit(self.budget.checked_sub(used as u64))?;
+        let left = self.budget - used as i128;
+        self.check_limit((left >= 0).then_some(()))?;
         self.check_limit((level.is_none_or(|at| self.heights.deepest(doc, &g, at) <= vectorcraft_doc::depth::MAX_DRAWN_DEPTH)).then_some(()))?;
         g.appearance.effects = n.appearance.effects.clone();
         g.extras_mut().attrs = n.extras().attrs.clone();
@@ -646,7 +660,8 @@ impl Placing {
         // Placing can split the repainted art at its slice guides. Charge the larger count
         // before cloning the placed art so a rejected instance still spends generation work.
         let most = doc.symbol_slice_map(symbol, *xf).map_or(source_count as u64, |m| m.most_placed(&art, doc));
-        let left = self.check_limit(self.budget.checked_sub(most))?;
+        let left = self.budget - i128::from(most);
+        self.check_limit((left >= 0).then_some(()))?;
         let additional = usize::try_from(most.saturating_sub(source_count as u64)).ok();
         self.generation_left = self.check_limit(additional.and_then(|count| self.generation_left.checked_sub(count)))?;
         let mut placed = self.check_limit(doc.place_symbol_art(symbol, &art, *xf))?;
@@ -1415,12 +1430,12 @@ mod repeater_review_tests {
             holders: HashSet::new(),
             overprint_black: true,
             heights: PlacementDepth::of(&doc),
-            budget: cost as u64,
+            budget: cost as i128,
             generation_left: cost,
             limited: false,
         };
         assert!(!placing.definitions(&mut doc, &[DefinitionRoot::Pattern(0, 0)]));
-        assert_eq!(placing.budget, cost as u64, "discarded art does not take retained capacity");
+        assert_eq!(placing.budget, cost as i128, "discarded art does not take retained capacity");
         assert!(Arc::ptr_eq(&doc.patterns[0].art[0], &rejected));
         assert!(!placing.definitions(&mut doc, &[DefinitionRoot::Pattern(2, 0)]), "earlier discarded art used the generation allowance");
         assert!(Arc::ptr_eq(&doc.patterns[2].art[0], &independent));
@@ -1510,7 +1525,7 @@ mod repeater_review_tests {
             // the independent definition a chance even if it could not stage on the first try.
             let deep = if inline { doc.symbols.last().unwrap().art.clone() } else { doc.patterns[0].art[0].clone() };
             assert!(placing.subtree(&doc, &deep, Some(1)).is_some());
-            let budget = 1000 - placing.budget + siblings as u64;
+            let budget = 1000 - placing.budget + siblings as i128;
             placing.budget = budget;
             let source = Arc::new(shape(doc.alloc_id(), 10.0));
             doc.symbols.push(Symbol { name: "Source".into(), dynamic: true, art: source });
@@ -1550,7 +1565,7 @@ mod repeater_review_tests {
             assert!(changed, "the independent definition is still placed");
             assert!(placing.limited, "the depth refusal stays reportable");
             assert_placement_preserves_siblings(&mut doc, inline, name, &deep, siblings, rejected);
-            assert_eq!(placing.budget, budget - siblings.max(1) as u64, "only the accepted placement spends budget");
+            assert_eq!(placing.budget, budget - siblings.max(1) as i128, "only the accepted placement spends budget");
             assert_eq!(placing.heights.deepest(&doc, &doc.layers[0], 1), old_depth);
             assert_eq!(PlacementDepth::of(&doc).deepest(&doc, &doc.layers[0], 1), old_depth);
             return;
@@ -1587,7 +1602,7 @@ mod repeater_review_tests {
         assert!(placing.subtree(&doc, &n, Some(1)).is_none());
         assert!(placing.limited, "a sampled Repeater left live must flag the placement limit");
         placing.limited = false;
-        placing.budget = vectorcraft_doc::MAX_SYMBOL_NODES;
+        placing.budget = i128::from(vectorcraft_doc::MAX_SYMBOL_NODES);
         assert!(placing.subtree(&doc, &n, Some(vectorcraft_doc::depth::MAX_DRAWN_DEPTH + 1)).is_none());
         assert!(placing.limited, "a depth refusal must flag the placement limit");
         assert!(placing.subtree(&doc, &n, Some(1)).is_some());
@@ -1595,7 +1610,7 @@ mod repeater_review_tests {
         placing.budget = 1;
         assert!(placing.subtree(&doc, &outer, Some(1)).is_none());
         assert_eq!(placing.budget, 1, "refusing the enclosing layout spends no budget");
-        placing.budget = vectorcraft_doc::MAX_SYMBOL_NODES;
+        placing.budget = i128::from(vectorcraft_doc::MAX_SYMBOL_NODES);
         let placed = placing.subtree(&doc, &outer, Some(1)).unwrap();
         let first = &placed.children().unwrap()[0].children().unwrap()[0];
         assert!(matches!(first.kind, NodeKind::Repeat(_)), "the enclosing Grid Repeat is evaluated first");
@@ -1618,7 +1633,7 @@ mod repeater_review_tests {
         hidden.visible = false;
         let hidden = Arc::new(hidden);
         let outer = Arc::new(Node::new(NodeId(4), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::clone(&hidden), square(5, 20.0)], 0.0, 0.0))));
-        for budget in [0, vectorcraft_doc::MAX_SYMBOL_NODES] {
+        for budget in [0, i128::from(vectorcraft_doc::MAX_SYMBOL_NODES)] {
             let mut placing = Placing {
                 holders: HashSet::new(),
                 overprint_black: true,
@@ -1677,7 +1692,7 @@ mod repeater_review_tests {
             holders: HashSet::new(),
             overprint_black: true,
             heights: PlacementDepth::of(&doc),
-            budget: repeat_cost,
+            budget: i128::from(repeat_cost),
             generation_left: usize::MAX,
             limited: false,
         };
@@ -1687,11 +1702,49 @@ mod repeater_review_tests {
         assert!(matches!(children[1].kind, NodeKind::SymbolInstance { .. }));
         assert!(placing.limited, "the remaining black override may knock out the cyan plate");
 
-        placing.budget = repeat_cost + 1;
+        placing.budget = i128::from(repeat_cost) + 1;
         placing.limited = false;
         let placed = placing.subtree(&doc, &group, Some(1)).unwrap();
         assert!(matches!(placed.children().unwrap()[1].kind, NodeKind::Group { .. }));
         assert!(!placing.limited, "a budget that fits both placements needs no warning");
+    }
+
+    #[test]
+    fn removing_the_last_pattern_use_releases_capacity_for_the_next_placement() {
+        use craft_geom::shapes;
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::repeater::{BackdropMode, BackdropSample};
+        use vectorcraft_doc::symbol_overrides::SymbolOverride;
+        use vectorcraft_doc::{Appearance, PatternDef, RepeatKind, RepeatSpec, Symbol};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let mut square = |size| Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, size, size)), Appearance::default_art());
+        let tile = Arc::new(square(8.0));
+        let mut source = square(10.0);
+        source.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Tile"));
+        let boundary = Arc::new(square(20.0));
+        let definition = Arc::new(square(10.0));
+        doc.symbols.push(Symbol { name: "Ink".into(), art: definition, dynamic: true });
+        doc.patterns.push(PatternDef::new("Tile", vec![tile]));
+
+        let mut repeat = RepeatSpec::repeater(vec![Arc::new(source)], boundary);
+        let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("the sampled Repeater") };
+        grid.backdrop.colorizer = BackdropMode::BackdropContent;
+        grid.backdrop.sample = Some(Arc::new(BackdropSample::new(1, 1, Affine::scale(100.0), vec![[255, 0, 0]]).unwrap()));
+        let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(repeat));
+        let repeat_cost = vectorcraft_effects::expanded_live_group_bounded(Some(&doc), &repeat, usize::MAX).unwrap().1;
+        let mut instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Ink".into(), xf: Affine::IDENTITY });
+        instance.extras_mut().symbol_overrides.push(SymbolOverride { fill: Some(Paint::solid(Color::BLACK)), ..Default::default() });
+        let instance_id = instance.id;
+        let layer = doc.default_layer();
+        doc.insert(layer, usize::MAX, repeat).unwrap();
+        doc.insert(layer, usize::MAX, instance).unwrap();
+        assert!(PlacementDepth::of(&doc).definition_roots().contains(&DefinitionRoot::Pattern(0, 0)));
+
+        let held = doc.layers[0].count_with_masks();
+        assert!(!place_repainted_instances_bounded(&mut doc, true, held + repeat_cost + 1));
+        assert!(matches!(doc.node(instance_id).unwrap().kind, NodeKind::Group { .. }));
+        assert!(PlacementDepth::of(&doc).definition_roots().is_empty());
     }
 
     #[test]

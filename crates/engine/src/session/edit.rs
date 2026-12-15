@@ -59,7 +59,7 @@ fn refresh_repeater_dependents(
         let baseline = previous.as_deref().unwrap_or(before);
         // Sampling needs the earlier artwork to detect invalidation. Layout has already
         // caught up and only needs to follow changes made by this pass.
-        let laid_out = match cmd::repeater::refresh_backdrops(baseline, &mut st.doc, placed_backdrops, wrap)? {
+        let laid_out = match cmd::repeater::refresh_backdrops(baseline, &mut st.doc, placed_backdrops, wrap, false)? {
             Some(doc) => doc,
             None if previous.is_some() => st.doc.clone(),
             None => return Ok(()),

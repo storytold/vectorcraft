@@ -1122,11 +1122,16 @@ fn repeat_targets(s: &Session, p: &Value, command: &str) -> Result<Vec<NodeId>> 
     }
     let mut seen = std::collections::HashSet::new();
     ids.retain(|id| seen.insert(*id));
+    let doc = &s.doc()?.doc;
+    let editable = doc.editable();
     for id in &ids {
-        if !s.doc()?.doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Repeat(_))) {
+        if !doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Repeat(_))) {
             return Err(bad(command, "each target must be a Repeat"));
         }
-        if s.doc()?.doc.ancestry(*id).is_some_and(|ancestors| ancestors.iter().any(|a| a != id && seen.contains(a))) {
+        if !editable(*id) {
+            return Err(bad(command, "each target must be editable"));
+        }
+        if doc.ancestry(*id).is_some_and(|ancestors| ancestors.iter().any(|a| a != id && seen.contains(a))) {
             return Err(bad(command, "Repeat targets must not contain one another"));
         }
     }
@@ -1356,7 +1361,7 @@ mod expansion_tests {
         doc.insert(doc.default_layer(), 0, instance).unwrap();
         let mut doc = Arc::new(doc);
         let mut wrap = super::super::textwrap::WrapRefreshBudget::new();
-        let refreshed = super::super::repeater::refresh_backdrops(&before, &mut doc, &placed, &mut wrap).unwrap();
+        let refreshed = super::super::repeater::refresh_backdrops(&before, &mut doc, &placed, &mut wrap, false).unwrap();
         assert!(refreshed.is_none(), "the live copies keep their placed samples during the edit refresh");
     }
 }

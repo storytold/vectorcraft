@@ -35,6 +35,31 @@ fn undo_steps(s: &Session) -> usize {
 }
 
 #[test]
+fn repeat_commands_refuse_explicit_targets_on_locked_artboards() {
+    for command in ["object.repeat.expand", "object.repeat.release"] {
+        let mut s = session();
+        shapes(&mut s);
+        let target = id_of(&s.execute("object.repeater.make", &json!({})).unwrap());
+        select(&mut s, &[]);
+        {
+            let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            d.artboards[0].rect = craft_geom::Rect::new(-500.0, -500.0, 500.0, 500.0);
+            d.artboards[0].locked = true;
+            assert!(d.on_locked_artboard(target));
+        }
+        let before = s.doc().unwrap().doc.clone();
+        let steps = undo_steps(&s);
+        assert!(s.execute(command, &json!({"ids":[target.0]})).is_err());
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(undo_steps(&s), steps);
+
+        Arc::make_mut(&mut s.doc_mut().unwrap().doc).artboards[0].locked = false;
+        select(&mut s, &[]);
+        s.execute(command, &json!({"ids":[target.0]})).unwrap();
+    }
+}
+
+#[test]
 fn repeater_review_duplicate_ids_change_one_repeater_once() {
     let mut s = session();
     shapes(&mut s);
@@ -509,7 +534,7 @@ fn object_expand_keeps_the_inner_repeaters_sampled_color() {
     s.doc().unwrap().doc.node(art).unwrap().walk(&mut |n| assert!(!matches!(n.kind, NodeKind::Repeat(_))));
 }
 
-fn check_sampled_symbol_grid_spacing(command: &str) {
+fn check_sampled_symbol_grid_spacing(command: &str, shadow: bool) {
     use craft_geom::{Rect, shapes};
     use vectorcraft_doc::color::{Color, Paint};
     use vectorcraft_doc::{Appearance, Symbol};
@@ -523,7 +548,15 @@ fn check_sampled_symbol_grid_spacing(command: &str) {
             Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
         );
         d.symbols.push(Symbol { name: "Narrow".into(), art: Arc::new(art), dynamic: false });
-        d.node_mut(source).unwrap().kind = NodeKind::SymbolInstance { symbol: "Narrow".into(), xf: Affine::translate((20.0, 20.0)) };
+        let symbol = d.node_mut(source).unwrap();
+        symbol.kind = NodeKind::SymbolInstance { symbol: "Narrow".into(), xf: Affine::translate((20.0, 20.0)) };
+        if shadow {
+            symbol.appearance.effects.push(vectorcraft_doc::Effect {
+                id: "stylize.dropShadow".into(),
+                params: json!({"x":9,"y":9,"blur":0,"opacity":100,"mode":"normal","color":"#00ff00"}),
+                visible: true,
+            });
+        }
         Ok(())
     })
     .unwrap();
@@ -543,6 +576,9 @@ fn check_sampled_symbol_grid_spacing(command: &str) {
     );
     let before = render(&s);
     assert!(before.pixels.as_chunks::<4>().0.iter().any(|px| px[0] > 220 && px[1] < 40 && px[3] > 235));
+    if shadow {
+        assert!(before.pixels.as_chunks::<4>().0.iter().any(|px| px[1] > 220 && px[0] < 40 && px[3] > 235));
+    }
     let params = if command == "object.expand" { json!({"stroke":false,"fill":false}) } else { json!({}) };
     s.execute(command, &params).unwrap();
     let after = render(&s);
@@ -565,14 +601,20 @@ fn check_sampled_symbol_grid_spacing(command: &str) {
 
 #[test]
 fn sampled_symbols_keep_nested_grid_spacing_on_repeat_expand() {
-    check_sampled_symbol_grid_spacing("object.repeat.expand");
+    check_sampled_symbol_grid_spacing("object.repeat.expand", false);
 }
 
 #[test]
 fn sampled_symbols_keep_nested_grid_spacing_on_object_expand() {
-    check_sampled_symbol_grid_spacing("object.expand");
+    check_sampled_symbol_grid_spacing("object.expand", false);
 }
 
+#[test]
+fn sampled_symbols_keep_instance_shadows_on_expand() {
+    for command in ["object.repeat.expand", "object.expand"] {
+        check_sampled_symbol_grid_spacing(command, true);
+    }
+}
 #[test]
 fn object_expand_does_not_look_up_generated_nested_repeats() {
     let mut s = session();

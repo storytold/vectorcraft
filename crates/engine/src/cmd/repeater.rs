@@ -166,16 +166,18 @@ fn backdrop_resources_changed(old: &Document, doc: &Document) -> bool {
         || old.unknown.get(vectorcraft_brush::DOC_KEY) != doc.unknown.get(vectorcraft_brush::DOC_KEY)
 }
 
-/// Refresh after an edit to a live Repeater boundary or an artwork definition it may use, in the
-/// same undo step as that edit. Return the laid-out document before the first sample changes.
+/// Refresh after an edit to a live Repeater boundary or a resource change. A font scan can
+/// change the painting of existing resource art without changing its measurements.
+/// Return the laid-out document before the first sample changes.
 pub(crate) fn refresh_backdrops(
     before: &Document,
     doc: &mut Arc<Document>,
     placed: &HashSet<NodeId>,
     wrap: &mut WrapRefreshBudget,
+    fonts_changed: bool,
 ) -> Result<Option<Arc<Document>>> {
     let mut laid_out = None;
-    let mut resources = backdrop_resources_changed(before, doc);
+    let mut resources = fonts_changed || backdrop_resources_changed(before, doc);
     let rendering_changed =
         before.color_mode != doc.color_mode || before.color_profiles != doc.color_profiles || before.raster_effects_ppi != doc.raster_effects_ppi;
     // Stored art must settle before layers sample it. A pass can change a definition used by

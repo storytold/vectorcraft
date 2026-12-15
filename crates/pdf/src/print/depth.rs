@@ -309,11 +309,16 @@ impl PlacementDepth {
         #[cfg(test)]
         SUMMARY_NODES.with(|count| count.set(count.get() + 1));
         overridden.record(visit, None, at);
-        if let NodeKind::SymbolInstance { symbol, .. } = &node.kind
+        if let NodeKind::SymbolInstance { symbol, xf } = &node.kind
             && let Some(&target) = self.symbols.get(symbol)
         {
             let extra = node.extras();
-            if extra.symbol_overrides.is_empty() && extra.repeater_color.is_none() {
+            // Even unchanged paints can be placed inside cell clipping groups.
+            if extra.symbol_overrides.is_empty()
+                && extra.repeater_color.is_none()
+                && vectorcraft_doc::symbol_overrides::stain(node).is_none()
+                && (doc.symbol_nine_slice(symbol).is_none() || doc.symbol_slice_map(symbol, *xf).is_none())
+            {
                 overridden.record(visit, Some(Reference { target, kind: ReferenceKind::Art }), at);
             } else if let Some(root) = self.art[target].root {
                 overridden.record(visit, Some(Reference { target, kind: ReferenceKind::Overridden }), at);
@@ -1127,6 +1132,33 @@ mod tests {
             let replacement = Node::group(doc.alloc_id(), vec![tile]);
             let mut index = PlacementDepth::of(&doc);
             assert_eq!(index.replace_definition(&doc, DefinitionRoot::Pattern(0, 0), &replacement), !overridden);
+        }
+    }
+
+    #[test]
+    fn pattern_depth_includes_the_clipping_groups_of_unpainted_nine_slice_instances() {
+        use craft_geom::Affine;
+        use vectorcraft_doc::SymbolNineSlice;
+
+        for scaled in [false, true] {
+            let mut doc = Document::new(100.0, 100.0);
+            let tile = Arc::new(square(doc.alloc_id()));
+            doc.patterns.push(PatternDef::new("Tile", vec![Arc::clone(&tile)]));
+            let mut art = square(doc.alloc_id());
+            art.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Tile"));
+            doc.symbols.push(Symbol { name: "Panel".into(), art: Arc::new(art), dynamic: false });
+            doc.set_symbol_nine_slice("Panel", Some(SymbolNineSlice::default()));
+            let xf = if scaled { Affine::scale(2.0) } else { Affine::IDENTITY };
+            let mut instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Panel".into(), xf });
+            // The original tile fits even after the cell wrapper and its clip group. One more
+            // level still fits under the unsliced instance, but exceeds the scaled one's limit.
+            for _ in 0..MAX_DRAWN_DEPTH - 6 {
+                instance = Node::group(doc.alloc_id(), vec![Arc::new(instance)]);
+            }
+            doc.insert(doc.default_layer(), usize::MAX, instance).unwrap();
+            let replacement = Node::group(doc.alloc_id(), vec![tile]);
+            let mut index = PlacementDepth::of(&doc);
+            assert_eq!(index.replace_definition(&doc, DefinitionRoot::Pattern(0, 0), &replacement), !scaled);
         }
     }
 

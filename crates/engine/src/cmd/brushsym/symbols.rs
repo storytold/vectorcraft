@@ -481,8 +481,9 @@ pub(super) fn symbol_place(s: &mut Session, p: &Value) -> Result<Value> {
 /// appearance changes, stain and generated color, placed through its symbol's 9-slice
 /// guides when it has them. The art's bounding boxes turn with the instance's own box, so after
 /// Reset Bounding Box they stand as the instance's box does. The instance's opacity mask goes on
-/// the art, or on a group around it when the art has a mask of its own; a group added around the
-/// art takes the instance's box angle.
+/// the art, or on a group around it when the art has a mask of its own. Instance effects apply
+/// to a group around the whole definition's art. A group added around the art takes the
+/// instance's box angle.
 fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, xf } = &inst.kind else { return None };
     let sym = d.symbols.iter().find(|s| &s.name == symbol)?;
@@ -493,6 +494,17 @@ fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
         art.turn_boxes(turn);
     }
     let mut art = d.reid_with_connectors(&art);
+    if !inst.appearance.effects.is_empty() {
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(art)]);
+        group.bbox_angle = inst.bbox_angle;
+        group.appearance.effects = inst.appearance.effects.clone();
+        group.opacity = inst.opacity;
+        group.blend = inst.blend;
+        group.isolate = inst.isolate;
+        group.knockout_shape = inst.knockout_shape;
+        group.extras_mut().mask = inst.extras().mask.clone();
+        return Some(group);
+    }
     if inst.opacity < 1.0 || inst.blend != vectorcraft_color::BlendMode::Normal {
         if !matches!(art.kind, NodeKind::Group { .. }) {
             let id = d.alloc_id();
@@ -516,8 +528,8 @@ fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
 /// The most objects [`expanded_instance`] makes of instance `inst` in `d`: its
 /// symbol's object count with the art of its opacity masks, or
 /// [`vectorcraft_doc::NineSliceMap::most_placed`] when it is placed through 9-slice guides, plus
-/// the group that opacity, a blending mode or the instance's opacity mask adds, plus the art of
-/// the instance's opacity mask. 0 for any other object.
+/// the group that effects, opacity, a blending mode or the instance's opacity mask adds, plus the
+/// art of the instance's opacity mask. 0 for any other object.
 fn expanded_bound(d: &Document, inst: &Node) -> u64 {
     let NodeKind::SymbolInstance { symbol, xf } = &inst.kind else { return 0 };
     let Some(sym) = d.symbols.iter().find(|s| &s.name == symbol) else { return 0 };

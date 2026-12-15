@@ -445,6 +445,52 @@ fn a_batch_step_after_refresh_font_list_reads_the_type_measured() {
     assert!(read > fallback + 1.0, "the step read {read}, the fallback's width {fallback}");
 }
 
+#[test]
+fn refreshing_fonts_resamples_a_repeaters_pattern_backdrop() {
+    use vectorcraft_doc::{RepeatKind, repeater::BackdropSample};
+
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Backdrop Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let rectangle = |s: &mut Session| id_of(&s.execute("shape.rectangle", &json!({"x":0,"y":0,"width":100,"height":70})).unwrap());
+    let tile = rectangle(&mut s);
+    let title = point_type(&mut s, 35.0, FAMILY);
+    s.execute("object.pattern.make", &json!({"ids":[tile,title],"name":"Font Tile","edit":false})).unwrap();
+    let boundary = rectangle(&mut s);
+    s.execute("paint.setFill", &json!({"ids":[boundary],"swatch":"Font Tile"})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids":[boundary],"none":true})).unwrap();
+    let piece = id_of(&s.execute("shape.rectangle", &json!({"x":0,"y":0,"width":12,"height":12})).unwrap());
+    let id = NodeId(id_of(
+        &s.execute("object.repeater.make", &json!({"ids":[piece,boundary],"boundary":boundary,"colorizer":"backdropContent"})).unwrap(),
+    ));
+    let sample = |s: &Session| -> Arc<BackdropSample> {
+        let node = s.doc().unwrap().doc.node(id).unwrap();
+        let NodeKind::Repeat(repeat) = &node.kind else { panic!("the sampled Repeater") };
+        let RepeatKind::Repeater(grid) = &repeat.kind else { panic!("the sampled Repeater") };
+        grid.backdrop.sample.clone().unwrap()
+    };
+    let fallback = sample(&s);
+    s.doc_mut().unwrap().mark_saved();
+    let undo = s.doc().unwrap().history.undo.len();
+    install(&mut s, FAMILY);
+    assert!(*sample(&s) != *fallback, "painting in the installed font changes the saved backdrop");
+    assert!(!s.doc().unwrap().is_dirty());
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+
+    // A saved sample may be stale even when the current type metrics are already correct.
+    let installed = sample(&s);
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let NodeKind::Repeat(repeat) = &mut doc.node_mut(id).unwrap().kind else { panic!("the sampled Repeater") };
+    let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("the sampled Repeater") };
+    grid.backdrop.sample = Some(fallback);
+    s.doc_mut().unwrap().mark_saved();
+    install(&mut s, "Relayout Backdrop Unrelated Sans");
+    assert!(*sample(&s) == *installed, "resampling also works when no type measurements change");
+    assert!(!s.doc().unwrap().is_dirty());
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+}
+
 /// A command reads type measured in the fonts now, also when another session changed them.
 #[test]
 fn a_command_reads_type_measured_in_the_fonts_now() {

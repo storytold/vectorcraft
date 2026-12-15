@@ -139,6 +139,17 @@ impl Reuse {
                 if doc.symbol_nine_slice(symbol).is_some() {
                     self.scales = false;
                 }
+                let overrides = &n.extras().symbol_overrides;
+                if overrides.iter().flat_map(|part| [part.fill.as_ref(), part.stroke.as_ref()]).flatten().any(pattern) {
+                    *self = Self::NONE;
+                    return;
+                }
+                // An override can enable a stroke absent from the painted definition.
+                // Its weight stays fixed under scaling, and its brush can stay page-aligned.
+                if overrides.iter().any(|part| part.stroke.as_ref().is_some_and(|paint| !paint.is_none())) {
+                    self.scales = false;
+                    self.turns = false;
+                }
                 if let Some(s) = find(symbol) {
                     self.scan(doc, find, &s.art, depth + 1);
                 }

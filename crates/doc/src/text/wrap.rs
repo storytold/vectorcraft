@@ -294,6 +294,19 @@ struct ReleasedWrap {
     frames: Vec<(NodeId, Vec<usize>)>,
 }
 
+fn same_wrap_source(before: &Node, after: &Node) -> bool {
+    if std::ptr::eq(before, after) {
+        return true;
+    }
+    // A path's wrap uses its own contours, independent of its appearance.
+    before.id == after.id
+        && before.extras().wrap == after.extras().wrap
+        && matches!(
+            (&before.kind, &after.kind),
+            (NodeKind::Path { path: a, guide: false, .. }, NodeKind::Path { path: b, guide: false, .. }) if a == b
+        )
+}
+
 /// The cached shapes to remove when a full rebuild is too expensive.
 fn released_wrap_frames(old_layer: &Node, layer: &Node, mut remaining: usize) -> Option<ReleasedWrap> {
     let mut updates = Vec::new();
@@ -307,7 +320,7 @@ fn released_wrap_frames(old_layer: &Node, layer: &Node, mut remaining: usize) ->
     for item in old.into_iter().rev() {
         match item {
             Item::Wrap(source) => {
-                let kept = matches!(current.peek(), Some(Item::Wrap(node)) if std::ptr::eq(*node, source));
+                let kept = matches!(current.peek(), Some(Item::Wrap(node)) if same_wrap_source(source, node));
                 if kept {
                     current.next();
                 }

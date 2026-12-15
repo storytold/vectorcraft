@@ -88,6 +88,25 @@ fn copies_with_matching_sampled_colors_share_their_svg_symbol() {
 }
 
 #[test]
+fn sampled_symbol_scaling_keeps_nested_override_strokes_at_their_width() {
+    use vectorcraft_doc::symbol_overrides::SymbolOverride;
+
+    let mut d = symbol_doc(4.0, &[]);
+    Arc::make_mut(&mut d.symbols[0].art).appearance.stroke_mut().unwrap().paint = Paint::None;
+    d.symbols[0].dynamic = true;
+    let mut nested = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "My Mark".into(), xf: Affine::IDENTITY });
+    nested.extras_mut().symbol_overrides.push(SymbolOverride { stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() });
+    d.symbols.push(Symbol { name: "Holder".into(), art: Arc::new(nested), dynamic: false });
+    for xf in [Affine::translate((30.0, 60.0)), Affine::translate((120.0, 60.0)) * Affine::scale(3.0)] {
+        let stamp = instance(&mut d, "Holder", xf);
+        d.node_mut(stamp.id).unwrap().extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::lab(30.0, 12.0, -6.0))));
+    }
+    let svg = export(&d, &ExportOptions::default());
+    assert_eq!(svg.matches("<use ").count(), 1, "{svg}");
+    assert_similar(&render_artboard(&d), &resvg_render(&svg, 200, 120), 24.0, 0.002);
+}
+
+#[test]
 fn a_sampled_symbol_written_deeply_does_not_truncate_a_shallow_copy() {
     let mut d = symbol_doc(1.0, &[]);
     let ink = Paint::solid(Color::lab(30.0, 12.0, -6.0));
