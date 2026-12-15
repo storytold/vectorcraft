@@ -187,14 +187,12 @@ impl ImageBlob {
         };
         let pixels = inks.data.as_chunks::<4>().0;
         let opaque = alpha.is_none_or(|a| a.iter().all(|&v| v == 255));
-        if opaque {
-            if let Some(data) = all_ink_bytes(pixels.iter().copied().map(&mut map)) {
-                if data == inks.data {
-                    return None;
-                }
-                let out = Inks::new(inks.width, inks.height, data)?;
-                return Self::cmyk_tiff_with_icc(&out, icc);
+        if opaque && let Some(data) = all_ink_bytes(pixels.iter().copied().map(&mut map)) {
+            if data == inks.data {
+                return None;
             }
+            let out = Inks::new(inks.width, inks.height, data)?;
+            return Self::cmyk_tiff_with_icc(&out, icc);
         }
         let channels = if opaque { 3 } else { 4 };
         let mut rgb = Vec::with_capacity(pixels.len() * channels);
