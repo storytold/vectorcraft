@@ -77,12 +77,13 @@ use vectorcraft_doc::{AnchorRef, Node, NodeId, NodeKind, Selection, symbol_overr
 
 use crate::bbox::move_delta;
 use crate::corners::{self, CornerDrag};
+use crate::distort::perspective::PerspectiveGrid;
 use crate::guides::{HandleSnap, Leave, PointSnap, Targets};
 use crate::meshedit::{MeshEdit, grid_of};
 use crate::pathtype::{self, BracketDrag, near_bracket};
 use crate::rulerguide::GuideEdit;
 use crate::select::{MoveSnap, held_on_path, hit_center, hold_point, is_area_type, is_path_type, matrix_json, release_guide_at, selection_bounds};
-use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, PressCmd, Tool, ToolContext, ToolKey};
+use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, PressCmd, ScreenFrame, Tool, ToolContext, ToolKey};
 
 /// An ordinary path's handle drag keeps its owner across previews, which each start at Begin.
 #[derive(Clone, Debug)]
@@ -263,6 +264,19 @@ fn snapped(d: Vec2, unsnapped: Vec2, shift: bool, guides: &[Overlay]) -> bool {
     if shift { guides.iter().any(|guide| !matches!(guide, Overlay::GridSnapGuide { .. })) } else { (d - unsnapped).hypot() > SNAPPED }
 }
 
+/// The anchor or mesh point a hover can mark.
+#[derive(Clone, Copy)]
+struct HoverPoint {
+    /// The object that owns the point.
+    owner: NodeId,
+    /// The position of the marked point.
+    point: Point,
+    /// The pointer position in document coordinates.
+    pointer: Point,
+    /// The view frame in which the tool picks the point.
+    screen: Option<ScreenFrame>,
+}
+
 pub struct DirectSelectionTool {
     group: bool,
     state: State,
@@ -303,8 +317,7 @@ pub struct DirectSelectionTool {
     partial_grid: Option<MoveSnap>,
     /// The drag snapped to a point or a guide at its last step: the arrow turns hollow.
     snapped: bool,
-    /// The owner and position of the path anchor or mesh point Highlight anchors on mouse over marks.
-    hover: Option<(NodeId, Point)>,
+    hover: Option<HoverPoint>,
     segment_hover: Option<SegmentEdit>,
     guide: GuideEdit,
     /// The already selected anchor the press landed on: a click (no drag) selects it alone, as a
@@ -1376,7 +1389,11 @@ impl Tool for DirectSelectionTool {
             (PointerKind::DoubleClick, _) if self.group => release_guide_at(cx, p, ev.mods).into_iter().collect(),
             (PointerKind::DoubleClick, _) if !self.group => self.double_click(cx, ev, p),
             (PointerKind::Move, State::Idle) => {
-                self.hover = if self.group || !cx.highlight_anchors { None } else { self.hovered_point(cx, p, ev.mods) };
+                self.hover = if self.group || !cx.highlight_anchors {
+                    None
+                } else {
+                    self.hovered_point(cx, p, ev.mods).map(|(owner, point)| HoverPoint { owner, point, pointer: p, screen: cx.screen })
+                };
                 self.segment_hover = self.segment_edit_at(cx, p, ev.mods);
                 vec![]
             }
@@ -1636,7 +1653,7 @@ impl Tool for DirectSelectionTool {
                 if matches!(self.state, State::Handle { .. } | State::Handles { .. } | State::MoveAnchors { .. } | State::MoveObject { .. }) {
                     out.extend(self.guides.iter().cloned());
                 }
-                if let Some((id, p)) = self.hover.filter(|_| cx.highlight_anchors && matches!(self.state, State::Idle)) {
+                if let Some((id, p)) = self.hover_mark(cx) {
                     let color = cx.doc.layer_color(id);
                     // A picked mesh point keeps its filled square; the ring marks it.
                     if !out.iter().any(|o| matches!(o, Overlay::Anchor { p: q, filled: true, .. } if *q == p)) {
@@ -1701,8 +1718,8 @@ impl Tool for DirectSelectionTool {
                 _ => {}
             }
         }
-        // A press on the highlighted anchor picks it, not the guide.
-        self.guide.cursor(cx, p).filter(|_| self.hover.is_none() || self.guide.busy()).unwrap_or(rest)
+        // A marked point takes a new press before a guide does.
+        self.guide.cursor(cx, p).filter(|_| self.hover_mark(cx).is_none() || self.guide.busy()).unwrap_or(rest)
     }
 }
 
@@ -1836,14 +1853,27 @@ fn frame_overlays(cx: &ToolContext, selected: &[(NodeId, Vec<AnchorRef>)]) -> Ve
 }
 
 impl DirectSelectionTool {
-    /// The point Highlight anchors on mouse over marks at `p`: a point of a selected gradient mesh,
+    /// The mark to show in the same view frame. A visible Plane Switching Widget takes priority at
+    /// the cached pointer position, even if it appears after the pointer comes to rest.
+    fn hover_mark(&self, cx: &ToolContext) -> Option<(NodeId, Point)> {
+        let hover = self.hover.filter(|h| h.screen == cx.screen && cx.highlight_anchors && matches!(self.state, State::Idle))?;
+        if cx.plane_widget.is_some() {
+            let grid = PerspectiveGrid::current(cx.doc);
+            if grid.visible && grid.widget_hit_cx(cx, hover.pointer).is_some() {
+                return None;
+            }
+        }
+        Some((hover.owner, hover.point))
+    }
+
+    /// The candidate for Highlight anchors on mouse over at `p`: a point of a selected gradient mesh,
     /// mesh envelope or warp envelope ([`MeshEdit::hit`]); else the path anchor [`hovered_anchor`]
     /// finds; else the point of the unselected gradient mesh under `p` that a press picks
     /// ([`crate::meshedit::part_points`]). A mesh point is not marked where a press takes something
     /// else first (the focused point's handle, a corner widget, a bracket, a spine control, and for
     /// an unselected mesh also Alt, a handle, a center, a frame edge or a ruler guide); a path
-    /// anchor a press takes first is marked instead. Nothing is marked where Cmd (Ctrl elsewhere)
-    /// lends the press to Selection or Group Selection ([`Tool::keeps_cmd_press`]).
+    /// anchor a press takes first is the candidate instead. A press Cmd (Ctrl elsewhere) lends to
+    /// Selection or Group Selection leaves no candidate ([`Tool::keeps_cmd_press`]).
     fn hovered_point(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<(NodeId, Point)> {
         if mods.cmd && !self.keeps_cmd_press(cx, p, mods) {
             return None;

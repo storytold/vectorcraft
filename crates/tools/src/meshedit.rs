@@ -397,7 +397,7 @@ mod tests {
     use super::*;
     use crate::testutil::*;
     use crate::{PointerEvent, PointerKind, Tool};
-    use craft_geom::{Affine, Rect};
+    use craft_geom::{Affine, Rect, Shape as _};
     use vectorcraft_doc::live::{EnvelopeOptions, grid_points};
     use vectorcraft_doc::{Document, Selection};
 
@@ -503,20 +503,25 @@ mod tests {
         s.set([e]);
         let p = paint();
         let c = cx(&d, &s, &p);
-        let hovered = |t: &crate::direct::DirectSelectionTool| {
-            t.overlays(&c).into_iter().find_map(|o| match o {
-                Overlay::Anchor { p, filled: false, size, .. } if size > 5.0 => Some(p),
-                _ => None,
-            })
+        let point = Point::new(200.0, 100.0);
+        let ring_at_point = |t: &crate::direct::DirectSelectionTool| {
+            t.overlays(&c).iter().any(|o| matches!(o, Overlay::Path { path, .. } if path.bounding_box().center().distance(point) < 1e-6))
         };
         let mut t = crate::direct::DirectSelectionTool::new(false);
         t.pointer(&c, &PointerEvent::new(PointerKind::Move, 202.0, 101.0));
-        assert_eq!(hovered(&t), Some(Point::new(200.0, 100.0)));
-        t.pointer(&c, &PointerEvent::new(PointerKind::Down, 200.0, 100.0));
-        t.pointer(&c, &PointerEvent::new(PointerKind::Up, 200.0, 100.0));
-        assert!(t.overlays(&c).iter().any(|o| matches!(o, Overlay::Handle { .. })), "the clicked point is focused");
-        t.pointer(&c, &PointerEvent::new(PointerKind::Move, 200.0, 133.33333));
-        assert_eq!(hovered(&t), None, "over the focused point's handle");
+        assert!(t.overlays(&c).iter().any(|o| matches!(o, Overlay::Anchor { p, filled: false, .. } if *p == point)));
+        assert!(ring_at_point(&t), "hovering the point shows its ring");
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, point.x, point.y));
+        t.pointer(&c, &PointerEvent::new(PointerKind::Up, point.x, point.y));
+        let handle = t.overlays(&c).into_iter().find_map(|o| match o {
+            Overlay::Handle { p, .. } => Some(p),
+            _ => None,
+        });
+        let handle = handle.expect("the clicked point is focused and shows a handle");
+        t.pointer(&c, &PointerEvent::new(PointerKind::Move, point.x, point.y));
+        assert!(ring_at_point(&t), "the focused point still shows its ring on hover");
+        t.pointer(&c, &PointerEvent::new(PointerKind::Move, handle.x, handle.y));
+        assert!(!ring_at_point(&t), "hovering the focused point's handle clears the ring");
     }
 
     /// The rectangle of [`doc_with_rect`] in an arc warp envelope.
