@@ -122,7 +122,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Arc",
             [],
             None,
-            "{x1, y1, x2, y2, baseAlong?: x|y (default x; at a positive slope an x arc leaves (x1, y1) along x and a y arc along y, a negative slope swaps them and 0 is a straight chord), closed?, fillArc?, slope?: −100…100 (default 100), rotation?: deg clockwise about (x1, y1), easeEnds?: bool (default: prefs easeArcEnds)} or {x, y, lengthX, lengthY, reference?: 0–8 (default 0), baseAlong?: x|y (either case; default x), slope?: −100…100 (default 50), closed?, fillArc?, rotation?: deg clockwise about the reference point (x, y), easeEnds?: bool (default: prefs easeArcEnds)} (0: upright); easeEnds true blends an open arc whose slope is between 0 and ±100 with its straight chord, the chord weighted by 1 − |slope|/100, so each end leaves partly along the chord; a reference or baseAlong given as anything else (null included) or a slope outside its range is an error and draws nothing → {id}",
+            "{x1, y1, x2, y2, baseAlong?: x|y (default x; at a positive slope an x arc leaves (x1, y1) along x and a y arc along y, a negative slope swaps them and 0 is a straight chord), closed?, fillArc?, slope?: −100…100 (default 100), rotation?: deg clockwise about (x1, y1), easeEnds?: bool (default: prefs easeArcEnds)} or {x, y, lengthX, lengthY, reference?: 0–8 (default 0), baseAlong?: x|y (either case; default x), slope?: −100…100 (default 50), closed?, fillArc?, rotation?: deg clockwise about the reference point (x, y), easeEnds?: bool (default: prefs easeArcEnds)} (0: upright); easeEnds true draws an open arc whose slope is between 0 and ±100 as the quarter ellipse of slope ±100 blended with its straight chord, the chord weighted by 1 − |slope|/100, so each end leaves partly along the chord; a reference or baseAlong given as anything else (null included) or a slope outside its range is an error and draws nothing → {id}",
             has_doc,
             arc
         ),
@@ -850,9 +850,10 @@ fn arc(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// General › Ease Arc Ends Toward the Chord: turns the arc segment of `path` (its first subpath's
-/// first segment, as [`shapes::arc`] and [`arc_between`] build it) into its curve blended with the
-/// straight chord between its ends, weighted by `1 − |slope| / 100`. Each handle moves along the
-/// chord by that share of a third of the chord, so an end leaves between its base axis and the
+/// first segment, as [`shapes::arc`] and [`arc_between`] build it) into its quarter ellipse (the arc
+/// at a slope of ±100) blended with the straight chord between its ends, the chord weighted by
+/// `1 − |slope| / 100`. `path` already holds the quarter ellipse's share, so each handle moves along the
+/// chord by the chord's weight times a third of the chord, so an end leaves between its base axis and the
 /// chord. At a slope of ±100 (a quarter ellipse) and at 0 (the straight chord) the path is left
 /// as it is, and so is a closed arc: its ends are corners where the arc meets its straight sides,
 /// and easing them could narrow those corners into miter spikes. Arc Segment Tool

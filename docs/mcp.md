@@ -1328,11 +1328,11 @@ the x axis, convex toward (`x2`, `y1`) and closed through (`x1`, `y2`); with `y`
 toward (`x1`, `y2`) and closed through (`x2`, `y1`). A negative `slope` bends either arc the other way, so it leaves
 the first point along the other axis, and a `slope` of 0 draws a straight chord. Both forms take `easeEnds`
 (default: the `easeArcEnds` preference, off by default). With `easeEnds: true`, an open arc whose `slope` is between
-0 and ±100 is that arc blended with the straight chord between its ends, the chord weighted by 1 − |`slope`|/100, so
-each end leaves between its base axis and the chord. A narrow or shallow arc then turns less sharply at its ends,
-where a thick stroke shows a hook when the arc turns on a radius smaller than half the stroke. A closed arc, and a
-`slope` of ±100 or 0, draw the same arc either way, and a saved step without
-`easeEnds` draws as with it false. An `easeEnds` other than true or false is an error. A
+0 and ±100 is the quarter ellipse of a `slope` of 100 (−100 for a negative `slope`) blended with the straight chord
+between its ends, the chord weighted by 1 − |`slope`|/100, so each end leaves between its base axis and the chord. A
+narrow or shallow arc then turns less sharply at its ends, where a thick stroke shows a hook when the arc turns on a
+radius smaller than half the stroke. A closed arc, and a `slope` of ±100 or 0, draw the same arc either way, and a saved
+step without `easeEnds` draws as with it false. An `easeEnds` other than true or false is an error. A
 `reference` or `baseAlong` given as anything else, null included, is an error naming the key (for example
 `` `baseAlong` must be one of x, y ``), as is a `slope` outside its range; the arc is not drawn and no undo step is
 added.
@@ -12455,10 +12455,11 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   farther from the path, adds nothing and does what it did before. Group Selection is unchanged. Off, a Direct
   Selection double-click on a segment adds nothing.
 - `easeArcEnds` (General › Ease Arc Ends Toward the Chord, off by default): the default of the `easeEnds` param of
-  `shape.arc`, which an Arc tool drag and Arc Segment Tool Options send, and the picture in Arc Segment Tool Options
-  follows it. On, an open arc whose slope is between 0 and ±100 is that arc blended with the straight chord between its
-  ends, so a narrow or shallow arc turns less sharply at its ends and a thick stroke shows less of a hook there. A
-  closed arc, and a slope of ±100 or 0, draw the same arc either way. Off, each end leaves along its base axis.
+  `shape.arc`, so an Arc tool drag and the dialog a click with the tool opens follow it, and so does the picture in Arc
+  Segment Tool Options. On, an open arc whose slope is between 0 and ±100 is the quarter ellipse of a slope of 100 (−100
+  for a negative slope) blended with the straight chord between its ends, so a narrow or shallow arc turns less sharply at
+  its ends and a thick stroke shows less of a hook there. A closed arc, and a slope of ±100 or 0, draw the same arc either
+  way. Off, each end leaves along its base axis.
 - `hideCornerWidgetAbove` (177° by default): corners wider than this show no Live Corners widget (a rectangle's right
   angles hide below 90°).
 - `transformPatternTiles` (off by default): the default of the transforms' `patterns` param (`object.transform`,

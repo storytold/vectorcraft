@@ -57,7 +57,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("doubleClickAddsAnchorPoints", "Double-clicking a path segment with the Direct Selection tool adds an anchor point there."),
     (
         "easeArcEnds",
-        "Open arcs with a slope below 100 leave their ends partly along the line between the ends, so they turn less sharply there and a thick stroke shows less of a hook. When off, each end leaves along its base axis.",
+        "Open arcs with a slope between 0 and 100, or 0 and −100, leave their ends partly along the line between the ends, so they turn less sharply there and a thick stroke shows less of a hook. When off, each end leaves along its base axis.",
     ),
     (
         "holdToolKeys",
