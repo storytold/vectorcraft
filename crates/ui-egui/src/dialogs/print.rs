@@ -54,6 +54,8 @@ use crate::panels::separations::intent_label;
 use crate::print::{Paper, Papers};
 use crate::{VectorcraftApp, graphics};
 
+mod marked_preview;
+
 pub(crate) const SECTIONS: [&str; 7] = ["General", "Marks and Bleed", "Output", "Graphics", "Color Management", "Advanced", "Summary"];
 
 /// The default print settings as JSON: what a field an agent left out reads as.
@@ -122,6 +124,10 @@ struct Open {
     editing: String,
     /// The picture of the art, with what it was made for.
     art: Option<(ArtKey, egui::TextureHandle)>,
+    marked: Option<marked_preview::Picture>,
+    /// The live top-left of the artwork in paper points, independent of the picture cache.
+    drag_position: Option<egui::Pos2>,
+    marks_warning: bool,
     /// `print.preview` of the settings and document it was run for.
     preview: Option<(Stamp, Arc<Result<Value, String>>)>,
     /// Last failed preview with a PPD, retried independently of the metadata read.
@@ -223,6 +229,19 @@ impl CopyGrid {
     }
 
     /// Paint the same picture in every copy box, at a resolution bounded by the whole grid.
+    /// The opaque copy areas of the grid raster, in sheet points.
+    fn covered_paper(&self, image: egui::Rect) -> Vec<egui::Rect> {
+        let points_per_pixel = image.size() / egui::vec2(self.size[0] as f32, self.size[1] as f32);
+        let size = egui::vec2(self.copy_size[0] as f32, self.copy_size[1] as f32) * points_per_pixel;
+        self.offsets
+            .iter()
+            .map(|&(x, y)| {
+                let min = image.min + egui::vec2(x as f32, y as f32) * points_per_pixel;
+                egui::Rect::from_min_size(min, size)
+            })
+            .collect()
+    }
+
     fn paint(&self, art: &egui::ColorImage) -> egui::ColorImage {
         let [w, h] = self.size;
         let mut grid = image::RgbaImage::new(w, h);
@@ -559,6 +578,9 @@ fn start(
         preset,
         editing,
         art: None,
+        marked: None,
+        drag_position: None,
+        marks_warning: false,
         preview: None,
         preview_failed: None,
         driver,
@@ -802,6 +824,7 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         let _ = dialogs.with(|h| h.take_by_id::<HostedPrint>(open.id));
         return false;
     };
+    marked_preview::prepare_frame(ctx, open, &d.moves);
     for event in std::mem::take(&mut d.events) {
         apply_preset_event(app, dialogs, open, &mut d.settings, event);
     }
@@ -919,6 +942,8 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         announce(ctx, tl!("Finding printers. PDF File and Done are available."), Politeness::Polite);
     }
     if open.document.is_some_and(|document| app.session.active().is_none_or(|st| st.uid != document)) {
+        open.drag_position = None;
+        open.marks_warning = false;
         let message = tl!("Return to the original drawing to print it");
         on(dialogs, |p| {
             p.set_sheet(None);
@@ -979,6 +1004,10 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
     }
     let has_doc = app.session.active().is_some();
     let sheet = pv.as_ref().ok().and_then(|v| print_sheet(app, open, v, d.sheet, &d.settings));
+    if sheet.is_none() {
+        open.drag_position = None;
+    }
+    announce_marks_warning(ctx, open, sheet.is_some());
     let message = match pv {
         _ if sheet.is_some() => None,
         _ if !has_doc => Some(tl!("Open a document to preview its pages")),
@@ -1021,6 +1050,21 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         on(dialogs, |p| p.answer_ok(result.map_err(|e| crate::i18n::message(crate::i18n::current(), &e).into())));
     }
     true
+}
+
+fn marks_warning() -> &'static str {
+    tl!("Printer marks are temporarily unavailable in the preview.")
+}
+
+fn announce_marks_warning(ctx: &egui::Context, open: &mut Open, shows_sheet: bool) {
+    let visible = shows_sheet && marked_preview::failed(open);
+    if visible != std::mem::replace(&mut open.marks_warning, visible) {
+        // The pump runs after the sheet has painted.
+        ctx.request_repaint();
+        if visible {
+            announce(ctx, marks_warning(), Politeness::Polite);
+        }
+    }
 }
 
 /// Resolve the Size and language level from the PPD for both live fields and held answers.
@@ -1257,7 +1301,8 @@ fn sheet_art(sheet: &Value, area: DRect) -> Option<(egui::Rect, PixelOrder, Opti
 /// The sheet the preview shows: sheet `index` (clamped to the pages there are) of the `print.preview` reply `pv`.
 fn print_sheet(app: &mut VectorcraftApp, open: &mut Open, pv: &Value, index: usize, settings: &Value) -> Option<PrintSheet> {
     let sheets = pv["sheets"].as_array()?;
-    let sheet = sheets.get(index.min(sheets.len().checked_sub(1)?))?;
+    let index = index.min(sheets.len().checked_sub(1)?);
+    let sheet = sheets.get(index)?;
     let paper = egui::vec2(sheet["width"].as_f64().unwrap_or(0.0) as f32, sheet["height"].as_f64().unwrap_or(0.0) as f32);
     if !(paper.x.is_finite() && paper.y.is_finite() && paper.x > 0.0 && paper.y > 0.0) {
         return None;
@@ -1285,7 +1330,13 @@ fn print_sheet(app: &mut VectorcraftApp, open: &mut Open, pv: &Value, index: usi
     if let Some(ink) = sheet["ink"].as_str() {
         what.push(ink.to_string());
     }
-    let texture = art_texture(app, open, layers, area, plate, (order, grid))?;
+    let key = art_key(app.session.active()?, layers, area, plate.as_ref(), (order, grid.clone()))?;
+    let (image, texture) =
+        marked_preview::picture(app, open, &pv["layout"], (index, paper), (image, grid.as_ref(), Some(&key)), crate::print::PpdInstant::now, |doc| {
+            order.apply(art_image(doc, layers, area, plate.as_ref().map(|(set, ink)| (set, *ink))))
+        })
+        .map(|marked| marked.sheet_image())
+        .or_else(|| art_texture(app, open, area, plate, key).map(|texture| (image, texture)))?;
     let unit = app.session.general_unit();
     let scale = sheet["scale"].as_array().map(|s| s.iter().filter_map(Value::as_f64).collect::<Vec<_>>()).unwrap_or_default();
     let scale = match scale.as_slice() {
@@ -1294,7 +1345,11 @@ fn print_sheet(app: &mut VectorcraftApp, open: &mut Open, pv: &Value, index: usi
         _ => String::new(),
     };
     let size = format!("{} × {}", unit.number(f64::from(paper.x)), unit.format(f64::from(paper.y)));
-    let readout = format!("{}\n{size} · {scale}", what.join(" · "));
+    let mut readout = format!("{}\n{size} · {scale}", what.join(" · "));
+    if marked_preview::failed(open) {
+        readout.push('\n');
+        readout.push_str(marks_warning());
+    }
     let mut out = PrintSheet::new(paper, image, egui::load::SizedTexture::new(texture.id(), texture.size_vec2()), readout.into())
         .count(sheets.len())
         .outlines(outlines);
@@ -1339,28 +1394,31 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
-/// The art of `area` as it prints ([`art_image`]); kept until the document, layers, area, plate or copy grid changes.
-fn art_texture(
-    app: &mut VectorcraftApp,
-    open: &mut Open,
+/// Pixel inputs shared by the marked preview and its plain artwork fallback.
+fn art_key(
+    st: &vectorcraft_engine::DocState,
     layers: PrintLayers,
     area: DRect,
-    plate: Option<(PrintSettings, &str)>,
+    plate: Option<&(PrintSettings, &str)>,
     (order, copies): (PixelOrder, Option<CopyGrid>),
-) -> Option<egui::TextureHandle> {
-    let st = app.session.active()?;
+) -> Option<ArtKey> {
     // A plate also changes with the output and color settings it is separated with.
     let separated = match &plate {
         Some((set, ink)) => Some(serde_json::to_string(&(ink, &set.output, &set.color)).ok()?),
         None => None,
     };
-    let key: ArtKey = (st.uid, st.revision, layers, [area.x0, area.y0, area.x1, area.y1].map(f64::to_bits), ART_PX as u32, separated, order, copies);
+    Some((st.uid, st.revision, layers, [area.x0, area.y0, area.x1, area.y1].map(f64::to_bits), ART_PX as u32, separated, order, copies))
+}
+
+/// The art of `area` as it prints ([`art_image`]); kept until its pixel inputs change.
+fn art_texture(app: &VectorcraftApp, open: &mut Open, area: DRect, plate: Option<(PrintSettings, &str)>, key: ArtKey) -> Option<egui::TextureHandle> {
+    let st = app.session.active()?;
     if let Some((k, tex)) = &open.art
         && *k == key
     {
         return Some(tex.clone());
     }
-    let mut image = order.apply(art_image(&st.doc, layers, area, plate.as_ref().map(|(set, ink)| (set, *ink))));
+    let mut image = key.6.apply(art_image(&st.doc, key.2, area, plate.as_ref().map(|(set, ink)| (set, *ink))));
     if let Some(copies) = &key.7 {
         image = copies.paint(&image);
     }
@@ -2064,32 +2122,28 @@ mod plate_cache_tests {
         let area = DRect::new(0.0, 0.0, 100.0, 100.0);
         let mut set = PrintSettings::default();
         set.output.mode = OutputMode::Separations;
-        let cyan = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Cyan")), (PixelOrder::default(), None)).unwrap().id();
-        let same = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Cyan")), (PixelOrder::default(), None)).unwrap().id();
+        let texture = |app: &VectorcraftApp, open: &mut Open, set: &PrintSettings, ink: Option<&str>| {
+            let plate = ink.map(|ink| (set.clone(), ink));
+            let key = art_key(app.session.active()?, set.print_layers, area, plate.as_ref(), (PixelOrder::default(), None))?;
+            art_texture(app, open, area, plate, key).map(|texture| texture.id())
+        };
+        let cyan = texture(&app, &mut open, &set, Some("Cyan")).unwrap();
+        let same = texture(&app, &mut open, &set, Some("Cyan")).unwrap();
         assert_eq!(cyan, same, "an unchanged plate reuses its texture");
-        let magenta =
-            art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Magenta")), (PixelOrder::default(), None)).unwrap().id();
+        let magenta = texture(&app, &mut open, &set, Some("Magenta")).unwrap();
         assert_ne!(cyan, magenta, "changing ink redraws the plate");
         set.color.preserve_numbers = !set.color.preserve_numbers;
-        let color =
-            art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Magenta")), (PixelOrder::default(), None)).unwrap().id();
+        let color = texture(&app, &mut open, &set, Some("Magenta")).unwrap();
         assert_ne!(magenta, color, "changing color settings redraws the plate");
         set.output.overprint_black = true;
-        let output =
-            art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Magenta")), (PixelOrder::default(), None)).unwrap().id();
+        let output = texture(&app, &mut open, &set, Some("Magenta")).unwrap();
         assert_ne!(color, output, "changing output settings redraws the plate");
-        let composite = art_texture(&mut app, &mut open, set.print_layers, area, None, (PixelOrder::default(), None)).unwrap().id();
+        let composite = texture(&app, &mut open, &set, None).unwrap();
         assert_ne!(output, composite, "composite art cannot reuse a plate");
         app.ui_ctx = None;
-        assert!(
-            art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Cyan")), (PixelOrder::default(), None)).is_none(),
-            "no context cannot upload a new plate"
-        );
+        assert!(texture(&app, &mut open, &set, Some("Cyan")).is_none(), "no context cannot upload a new plate");
         app.session = Session::new();
-        assert!(
-            art_texture(&mut app, &mut open, set.print_layers, area, None, (PixelOrder::default(), None)).is_none(),
-            "no document cannot reuse stale art"
-        );
+        assert!(texture(&app, &mut open, &set, None).is_none(), "no document cannot reuse stale art");
     }
 }
 

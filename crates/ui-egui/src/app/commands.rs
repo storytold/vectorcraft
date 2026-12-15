@@ -232,6 +232,22 @@ impl VectorcraftApp {
     }
 
     fn run_command(&mut self, id: &str, params: Value, for_download: bool) -> Result<Value, String> {
+        if self.font_preview_owner.is_some() {
+            let dismiss = match id {
+                "document.find" => params.get("select").and_then(Value::as_bool) == Some(true),
+                // The font menu can resize its own sample rows while a preview is active.
+                "prefs.set" if params.get("key").and_then(Value::as_str) == Some("fontPreviewSize") => false,
+                _ => {
+                    vectorcraft_engine::waits_for_tool_edit(id)
+                        || matches!(id, "edit.undo" | "edit.redo" | "tool.select")
+                        || id.starts_with("select.")
+                        || id.starts_with("file.")
+                }
+            };
+            if dismiss {
+                crate::font_menu::dismiss_preview(self);
+            }
+        }
         // A plug-in run that holds the documents (the web's worker runs of a filter that calls
         // commands) lets only its Cancel through, and the `plugin.run` that applies its output.
         if crate::plugin_runs::holds_documents(self) && id != "plugin.cancelRuns" && !self.session.plugin_calls_end_with(id) {
