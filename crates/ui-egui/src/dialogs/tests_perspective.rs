@@ -479,26 +479,28 @@ fn define_grids_custom_scale_shows_its_fields_at_a_named_ratio() {
 fn a_named_define_grid_scale_replaces_the_custom_one_being_typed() {
     const SHOWN: &str = "The Artboard and Real World scale fields are shown.";
     const HIDDEN: &str = "The Artboard and Real World scale fields are hidden.";
-    // Chooses `entry` from the Scale menu: whether the frame of the click or the one after it announces `message`, and
-    // whether a frame half a second later, after the status node lets the announcement go, announces it again.
+    // Chooses `entry` from the Scale menu: how many times the frame of the click, the one after it and a frame half a
+    // second later make the announcement `message`, whether the status node shows it in the frame of the click or the
+    // one after it, and whether the status node still shows it in the last frame.
     let announced = |panel: &mut Panel, entry: &str, message: &str| {
         panel.click_role("Scale:", Role::COMBO_BOX);
         let at = panel.rect_role(entry, Role::LIST_BOX_OPTION).center();
+        panel.take_said();
         panel.click_at_next_frame(at);
-        let mut now = panel.announces(message);
+        let mut shown = panel.announces(message);
         panel.frame();
-        now |= panel.announces(message);
+        shown |= panel.announces(message);
         panel.advance(0.5);
         panel.frame();
-        (now, panel.announces(message))
+        (panel.take_said().iter().filter(|said| *said == message).count(), shown, panel.announces(message))
     };
     let mut panel = scale_panel();
-    assert_eq!(announced(&mut panel, "Custom", SHOWN), (true, false), "choosing Custom announces its fields once");
-    assert_eq!(announced(&mut panel, "Custom", SHOWN), (false, false), "choosing Custom again leaves the fields as they were");
+    assert_eq!(announced(&mut panel, "Custom", SHOWN), (1, true, false), "choosing Custom announces its fields once");
+    assert_eq!(announced(&mut panel, "Custom", SHOWN), (0, false, false), "choosing Custom again leaves the fields as they were");
     type_scale(&mut panel, "Real World:", "7");
     assert!(!panel.announces(SHOWN), "typing leaves the fields as they were");
     assert_eq!(scale(&panel), json!([1.0, 7.0]));
-    assert_eq!(announced(&mut panel, "1:2", HIDDEN), (true, false), "choosing a named scale announces the hidden fields once");
+    assert_eq!(announced(&mut panel, "1:2", HIDDEN), (1, true, false), "choosing a named scale announces the hidden fields once");
     assert_eq!(shown_scale(&panel), named("1:2"), "a named scale hides the fields");
     assert_eq!(scale(&panel), json!([1.0, 2.0]));
     choose_scale(&mut panel, "Custom");
@@ -512,14 +514,18 @@ fn a_named_define_grid_scale_replaces_the_custom_one_being_typed() {
 fn define_grid_announces_scale_field_visibility_changes_from_presets_and_scripts() {
     const SHOWN: &str = "The Artboard and Real World scale fields are shown.";
     const HIDDEN: &str = "The Artboard and Real World scale fields are hidden.";
-    // Checks this frame and the next, then checks again after the status node lets the announcement go.
-    let announced = |panel: &mut Panel, message: &str| {
-        let mut now = panel.announces(message);
+    // Runs `change`: how many times its frames, the next frame and a frame half a second later make the announcement
+    // `message`, whether the status node shows it after `change` or in the next frame, and whether the status node still
+    // shows it in the last frame.
+    let announced = |panel: &mut Panel, message: &str, change: &dyn Fn(&mut Panel)| {
+        panel.take_said();
+        change(panel);
+        let mut shown = panel.announces(message);
         panel.frame();
-        now |= panel.announces(message);
+        shown |= panel.announces(message);
         panel.advance(0.5);
         panel.frame();
-        (now, panel.announces(message))
+        (panel.take_said().iter().filter(|said| *said == message).count(), shown, panel.announces(message))
     };
     let mut panel = scale_panel();
     assert!(!panel.announces(SHOWN) && !panel.announces(HIDDEN), "opening announces no visibility change");
@@ -528,22 +534,24 @@ fn define_grid_announces_scale_field_visibility_changes_from_presets_and_scripts
     panel.advance(0.5);
     panel.frame();
     assert!(!panel.announces(SHOWN) && !panel.announces(HIDDEN), "opening stays quiet on later frames");
+    assert!(!panel.take_said().iter().any(|said| said == SHOWN || said == HIDDEN), "opening makes no visibility announcement");
     assert_eq!(shown_scale(&panel), named("1:1"));
 
-    choose_preset(&mut panel, "Two to Three");
-    assert_eq!(announced(&mut panel, SHOWN), (true, false), "a custom preset announces the shown fields once");
+    let preset = |name: &'static str| move |panel: &mut Panel| choose_preset(panel, name);
+    assert_eq!(announced(&mut panel, SHOWN, &preset("Two to Three")), (1, true, false), "a custom preset announces the shown fields once");
     assert_eq!(shown_scale(&panel), custom(["2", "3"]));
-    choose_preset(&mut panel, "Half");
-    assert_eq!(announced(&mut panel, HIDDEN), (true, false), "a named-scale preset announces the hidden fields once");
+    assert_eq!(announced(&mut panel, HIDDEN, &preset("Half")), (1, true, false), "a named-scale preset announces the hidden fields once");
     assert_eq!(shown_scale(&panel), named("1:2"));
 
-    set(&mut panel.app(), "scale", json!([2, 3])).unwrap();
-    panel.frame();
-    assert_eq!(announced(&mut panel, SHOWN), (true, false), "a scripted custom scale announces the shown fields once");
+    let script = |scale: Value| {
+        move |panel: &mut Panel| {
+            set(&mut panel.app(), "scale", scale.clone()).unwrap();
+            panel.frame();
+        }
+    };
+    assert_eq!(announced(&mut panel, SHOWN, &script(json!([2, 3]))), (1, true, false), "a scripted custom scale announces the shown fields once");
     assert_eq!(shown_scale(&panel), custom(["2", "3"]));
-    set(&mut panel.app(), "scale", json!([1, 4])).unwrap();
-    panel.frame();
-    assert_eq!(announced(&mut panel, HIDDEN), (true, false), "a scripted named scale announces the hidden fields once");
+    assert_eq!(announced(&mut panel, HIDDEN, &script(json!([1, 4]))), (1, true, false), "a scripted named scale announces the hidden fields once");
     assert_eq!(shown_scale(&panel), named("1:4"));
 }
 
