@@ -10157,6 +10157,7 @@ the preferences and work as `preset` in `object.flattenTransparency` (and anywhe
 strokes and type, rasterized complex regions (areas the raster/vector balance rasterizes whole), all rasterized areas
 and flat-colour regions, plus `regions` (bounds, and `id` for objects) for the `highlight` asked for. `overprints:
 "discard"` or `"simulate"` flatten without preserving overprints.
+The result includes `warning` if an outline was too complex to trim and kept its inner stroke lobes.
 
 ```json
 {"name":"run_command","arguments":{"command":"flattener.preview","params":{"highlight":"allRasterized","preset":"low"}}}

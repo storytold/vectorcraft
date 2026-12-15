@@ -12,11 +12,13 @@
 use std::sync::Arc;
 
 use craft::behavior::CanvasTransform;
+use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _, Sizing};
+use craft::ui::contract::{Bind, Entry, Politeness, Props as _, Show as _, ShowContainer as _, Sizing};
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::menu::PanelRow;
+use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::patterns::form_dialogs::{DialogFields, ParamRows, PreviewPane, PreviewView, PreviewZoom};
 use craft::ui::pickers::Select;
 use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
@@ -268,6 +270,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             crate::i18n::tn(n, "{n} object highlighted", "{n} objects highlighted")
         };
         Text::new(msg).shade(Shade::Muted).show(ui);
+    }
+    if let Some(warning) = app.flattener_preview.shot.as_ref().and_then(|s| s.report.warning) {
+        Notice::new(Tone::Warn, crate::i18n::msg(warning)).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
     }
     if stale(app) {
         Text::new(tl!("Changed since the last Refresh.")).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
@@ -560,6 +565,24 @@ mod tests {
                 assert!(!stale(&app));
             });
             assert!(stale(&app));
+        });
+    }
+
+    /// The panel exposes its snapshot's outline warning as a status and clears it after a clean refresh.
+    #[test]
+    fn the_snapshot_announces_its_stroke_outline_warning() {
+        use vectorcraft_render::effects::stroke::STROKE_OUTLINE_LOBES;
+
+        with_trim_inner_lobes(true, || {
+            let mut panel = crate::tests::panel_harness::Panel::new(app(), show);
+            let warning = crate::i18n::msg(STROKE_OUTLINE_LOBES);
+            panel.app().flattener_preview.shot.as_mut().unwrap().report.warning = Some(STROKE_OUTLINE_LOBES);
+            panel.frame();
+            assert!(panel.announces(&warning));
+
+            refresh(&mut panel.app()).unwrap();
+            panel.frame();
+            assert!(!panel.announces(&warning));
         });
     }
 

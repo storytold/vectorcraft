@@ -1,4 +1,6 @@
-use super::apply::{opaque, plan, stroked};
+use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
+
+use super::apply::{Plan, opaque, plan, stroked};
 use super::options::FlattenOptions;
 use super::{
     Appearance, Color, Deserialize, Document, Node, NodeId, NodeKind, Paint, PathData, Rect, Result, Serialize, Session, Value, bad, isolated_doc,
@@ -157,6 +159,8 @@ pub struct FlattenReport {
     pub rasterized: Vec<PathData>,
     /// Flat-colour regions made.
     pub vector: usize,
+    /// Warning when the plan used an outline that kept its inner lobes.
+    pub warning: Option<&'static str>,
 }
 
 impl FlattenReport {
@@ -196,12 +200,16 @@ impl FlattenReport {
     }
 
     /// The report as `flattener.preview` answers: the highlighted objects (or areas) of `doc` and
-    /// the counts.
+    /// the counts, with a warning if an outline kept its inner lobes.
     pub fn to_json(&self, doc: &Document, h: Highlight) -> Value {
         let rect = |r: Rect| json!({"x": r.x0, "y": r.y0, "width": r.width(), "height": r.height()});
         let objects = self.objects(h).iter().filter_map(|id| Some(json!({"id": id.0, "bounds": rect(doc.node(*id)?.visual_bounds()?)})));
         let areas = self.areas(h).iter().filter_map(|p| Some(json!({ "bounds": rect(p.bounds()?) })));
-        json!({"highlight": h.id(), "regions": objects.chain(areas).collect::<Vec<_>>(), "counts": self.counts()})
+        let mut out = json!({"highlight": h.id(), "regions": objects.chain(areas).collect::<Vec<_>>(), "counts": self.counts()});
+        if let Some(warning) = self.warning {
+            out["warning"] = json!(warning);
+        }
+        out
     }
 
     /// The art `h` highlights, opaque, alone in a copy of `doc`: the objects and the areas (filled
@@ -225,8 +233,14 @@ impl FlattenReport {
 
 /// What flattening `roots` of `doc` with `o` would do.
 pub fn report(doc: &Document, roots: &[NodeId], o: &FlattenOptions) -> Result<FlattenReport> {
-    let plan = plan(doc, roots, o, false)?;
-    let mut r = FlattenReport { transparent: plan.transparent, ..Default::default() };
+    report_with_plan(doc, || plan(doc, roots, o, false))
+}
+
+/// Build the preview plan, collecting any stroke outline fallback for the report.
+fn report_with_plan(doc: &Document, make_plan: impl FnOnce() -> Result<Plan>) -> Result<FlattenReport> {
+    let (plan, fallback) = with_lobe_fallback(make_plan);
+    let plan = plan?;
+    let mut r = FlattenReport { transparent: plan.transparent, warning: fallback.then_some(STROKE_OUTLINE_LOBES), ..Default::default() };
     // Every object under `id` (but a compound path's own pieces), visible ones only.
     fn visit(n: &Node, f: &mut dyn FnMut(&Node)) {
         if !n.visible {
@@ -302,4 +316,26 @@ pub(super) fn preview(s: &mut Session, p: &Value) -> Result<Value> {
     let mut out = r.to_json(&s.doc()?.doc, h);
     out["options"] = serde_json::to_value(&o).unwrap_or_default();
     Ok(out)
+}
+
+/// A fallback during preview planning appears in both the shared report and its automation reply.
+#[cfg(test)]
+#[test]
+fn preview_reports_stroke_outline_fallbacks() {
+    use vectorcraft_render::effects::stroke::{note_lobe_fallback, with_trim_inner_lobes};
+
+    let doc = Document::new(100.0, 100.0);
+    let options = FlattenOptions::default();
+    with_trim_inner_lobes(true, || {
+        let r = report_with_plan(&doc, || {
+            note_lobe_fallback();
+            plan(&doc, &[], &options, false)
+        })
+        .unwrap();
+        assert_eq!(r.warning, Some(STROKE_OUTLINE_LOBES));
+        assert_eq!(r.to_json(&doc, Highlight::None)["warning"], STROKE_OUTLINE_LOBES);
+
+        let r = report(&doc, &[], &options).unwrap();
+        assert!(r.to_json(&doc, Highlight::None).get("warning").is_none());
+    });
 }

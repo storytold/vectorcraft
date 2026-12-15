@@ -533,25 +533,27 @@ fn lobe_strokes(n: &Node) -> impl Iterator<Item = (usize, &StrokeLayer)> {
 
 /// A path or compound path with the strokes that lose lobes replaced by filled outlines.
 /// Geometry effects are handled by [`path_art`] before its pieces reach this function.
+/// If any outline is empty, use the original object's conservative bounds.
 fn trimmed_path_art(n: &Node) -> Option<Node> {
     let mut strokes = lobe_strokes(n).peekable();
     strokes.peek()?;
     let (path, rule) = leaf_geometry(n)?;
     let mut plain = n.clone();
     let mut pieces = Vec::new();
-    plain.appearance.items = n
-        .appearance
-        .items
-        .iter()
-        .enumerate()
-        .filter_map(|(i, item)| {
-            if let Some((_, st)) = strokes.next_if(|(index, _)| *index == i) {
-                replace_trimmed_stroke(n.id, item, stroke::outline_region(&path, rule, st), &mut pieces)
-            } else {
-                Some(item.clone())
+    plain.appearance.items.clear();
+    for (i, item) in n.appearance.items.iter().enumerate() {
+        if let Some((_, st)) = strokes.next_if(|(index, _)| *index == i) {
+            let region = stroke::outline_region(&path, rule, st);
+            if region.is_empty() {
+                return None;
             }
-        })
-        .collect();
+            let fill = AppearanceItem::Fill(FillLayer::new(item.paint().clone()));
+            let ap = Appearance { items: vec![fill], ..Appearance::default() };
+            pieces.push(Arc::new(Node::path(n.id, region, ap)));
+        } else {
+            plain.appearance.items.push(item.clone());
+        }
+    }
     if plain.appearance.items.iter().any(paints) {
         pieces.push(Arc::new(plain));
     }
@@ -565,17 +567,6 @@ fn trimmed_type_path_art(n: &Node) -> Option<Node> {
     let NodeKind::Text(t) = &mut text.kind else { return None };
     t.type_path_paint = None;
     Some(Node::group(n.id, vec![Arc::new(frame), Arc::new(text)]))
-}
-
-/// Add the filled outline, or keep the stroke for its conservative bounds when the region is empty.
-fn replace_trimmed_stroke(id: NodeId, item: &AppearanceItem, region: PathData, pieces: &mut Vec<Arc<Node>>) -> Option<AppearanceItem> {
-    if region.is_empty() {
-        return Some(item.clone());
-    }
-    let fill = AppearanceItem::Fill(FillLayer::new(item.paint().clone()));
-    let ap = Appearance { items: vec![fill], ..Appearance::default() };
-    pieces.push(Arc::new(Node::path(id, region, ap)));
-    None
 }
 
 /// Clipping path `clip` without its strokes or its characters' strokes.
@@ -775,14 +766,30 @@ mod tests {
         });
     }
 
-    /// A stroke whose outline could not be united still contributes its original appearance.
+    /// An inside stroke on coincident even-odd contours has an empty region and keeps its conservative bounds.
     #[test]
-    fn an_empty_trimmed_outline_keeps_the_stroke() {
+    fn an_empty_trimmed_outline_keeps_the_original_bounds() {
+        use craft_geom::{FillRule, shapes::ellipse};
+        use vectorcraft_doc::{StrokeAlign, color::Color};
+
+        let mut path = ellipse(Rect::new(10.0, 10.0, 70.0, 70.0));
+        path.subpaths.extend(path.subpaths.clone());
+        let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 150.0);
+        st.align = StrokeAlign::Inside;
+        let mut n = Node::new(NodeId(1), NodeKind::Path { path: path.clone(), rule: FillRule::EvenOdd, live: None, clipping: false, guide: false });
+        n.appearance.items.push(AppearanceItem::Stroke(st.clone()));
+
+        let d = Document::new(100.0, 100.0);
+        let symbols = d.symbol_boxes();
         stroke::with_trim_inner_lobes(true, || {
-            let item = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(vectorcraft_doc::color::Color::BLACK), 150.0));
-            let mut pieces = vec![];
-            assert_eq!(replace_trimmed_stroke(NodeId(1), &item, PathData::default(), &mut pieces), Some(item));
-            assert!(pieces.is_empty());
+            assert!(stroke::loses_inner_lobe(&path.to_bezpath(), &st));
+            assert!(stroke::outline_region(&path, FillRule::EvenOdd, &st).is_empty());
+            assert!(trimmed_path_art(&n).is_none());
+            let original = n.visual_bounds_with(&symbols);
+            assert!(original.is_some());
+            assert_eq!(visual_bounds(&symbols, &n), original);
+            let a = Affine::rotate(0.5);
+            assert_eq!(bounds_in(&symbols, &n, a), n.bounds_in(&symbols, a, true));
         });
     }
 }
