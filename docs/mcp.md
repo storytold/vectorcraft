@@ -11700,7 +11700,8 @@ SVG export writes opacity with three decimals, stop offsets with four, and coord
 stroke row whose opacity rounds to zero supplies no cut paint, and neither does a gradient whose rounded stops
 leave no range of offsets painted. A gap center counts as clear only when the gradient is clear there both in the
 document and wherever the rounded SVG values can move it. The command refuses a cut that is hidden or fully
-transparent, or whose final containers are, after grouping or on the cut layer.
+transparent, or whose final containers are, after grouping or on the cut layer. The stroke width and gap clearance
+checks use the document's own values, so export with more `decimals` when a stroke, gap or clearance is below 0.002 pt.
 If the only strokes use painted patterns, freeform gradients, or rasterized gradients whose alpha may round
 to zero, the command adds a fallback stroke. If the topmost drawn fill chosen for that stroke is a painted pattern,
 a freeform gradient, or a rasterized gradient whose alpha may round to zero, the command is refused because it

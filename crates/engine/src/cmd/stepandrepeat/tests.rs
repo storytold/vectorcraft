@@ -1742,6 +1742,11 @@ fn cut_bridges_allow_for_svg_coordinate_rounding_at_the_gap_center() {
     // The seam lies at the gap center. The probe at x = 35, a quarter of the way along the
     // retained top segment from x = 30 to x = 50, samples the opaque stop at offset 0.5.
     let clear_seam = repeat(&[(0.0, 0.0), (0.2, 0.0), (0.5, 1.0), (0.8, 0.0), (1.0, 0.0)]);
+    // The vector ends at x = 20, so the center lies at 0.8 of the mirrored run, which is clear.
+    // The left side lies at 0.2, which is opaque.
+    let mut mirrored =
+        gradient(GradientKind::Linear, &[(0.0, 1.0), (0.4, 1.0), (0.6, 0.0), (1.0, 0.0)], Point::new(-5.0, 0.0), Point::new(20.0, 0.0), 1.0);
+    mirrored.gradient.spread = GradientSpread::Reflect;
     let painted_before_seam = repeat(&[(0.0, 0.0), (0.2, 0.0), (0.5, 1.0), (0.8, 1.0), (1.0, 1.0)]);
     for (gradient, accepted) in [
         (linear(24.9996), false),
@@ -1751,6 +1756,7 @@ fn cut_bridges_allow_for_svg_coordinate_rounding_at_the_gap_center() {
         (padded, true),
         (radial(1000.0, 0.10049), false),
         (radial(50.75, 2.0), true),
+        (mirrored, true),
         (clear_seam, true),
         (painted_before_seam, false),
     ] {
