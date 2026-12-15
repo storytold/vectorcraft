@@ -2457,10 +2457,14 @@ fn object_expand_covers_the_seams_of_an_opaque_mesh() {
     assert_eq!(meshes(&s), 0);
     let after = render(&s);
     let inside = bounds.inflate(-2.0, -2.0);
-    for y in inside.y0.ceil() as u32..inside.y1.floor() as u32 {
-        for x in inside.x0.ceil() as u32..inside.x1.floor() as u32 {
+    let columns = inside.x0.ceil() as u32..inside.x1.floor() as u32;
+    let rows = inside.y0.ceil() as u32..inside.y1.floor() as u32;
+    assert!(!columns.is_empty() && !rows.is_empty(), "sampled mesh interior contains pixels");
+    for y in rows {
+        for x in columns.clone() {
             let (live, expanded) = (before.pixel(x, y), after.pixel(x, y));
-            assert!(live.iter().zip(expanded).all(|(a, b)| a.abs_diff(b) <= 24), "pixel ({x}, {y}): {live:?} vs {expanded:?}");
+            let worst = live.into_iter().zip(expanded).map(|(a, b)| a.abs_diff(b)).max().expect("a pixel has four channels");
+            assert!(worst <= 24, "pixel ({x}, {y}): largest channel difference {worst}, {live:?} vs {expanded:?}");
         }
     }
 }
