@@ -1231,6 +1231,32 @@ fn mark_text_reader_round_trip_dots() {
     assert_eq!(texts(&import_as(&pdf(&doc(vec![t]), false).bytes, TextAs::Text)), ["شنطة"]);
 }
 
+/// Type `runs` (with no paint of their own) styled by one solid fill under a solid stroke `weight`
+/// wide, at `size` and scaled `scale` times.
+fn fill_under_stroke(runs: Vec<TextRun>, size: f64, scale: f64, weight: f64) -> Document {
+    use vectorcraft_doc::{AppearanceItem, FillLayer, StrokeLayer};
+    let mut t = TextObject::point(Point::new(20.0, 60.0), "", style(size));
+    t.runs = runs;
+    t.xf *= Affine::scale(scale);
+    let mut d = doc(vec![t]);
+    let id = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(id).unwrap().appearance.items = vec![
+        AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(1.0, 0.7, 0.2)))),
+        AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::rgb(0.9, 0.3, 0.1)), weight)),
+    ];
+    d
+}
+
+/// A run of `text` with no paint, at `size`.
+fn unpainted(text: &str, size: f64) -> TextRun {
+    TextRun { text: text.into(), style: CharStyle { fill: Paint::None, ..style(size) }, inline: None }
+}
+
+/// The operators of `d`'s export with real text, space-separated.
+fn ops(d: &Document) -> String {
+    String::from_utf8_lossy(&pdf(d, false).bytes).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Type whose characters have no paint, styled by one solid fill under one solid stroke, is
 /// written as its own text, filled then stroked (rendering mode 2), not as outlines with invisible
 /// text: a PDF editor that changes the text changes what shows (#9311). The stroke keeps its
@@ -1238,19 +1264,7 @@ fn mark_text_reader_round_trip_dots() {
 /// filled then stroked, so that stays as it was.
 #[test]
 fn type_styled_by_a_fill_under_a_stroke_is_written_as_filled_and_stroked_text() {
-    use vectorcraft_doc::{AppearanceItem, FillLayer, StrokeLayer};
-    let styled = |stroke_on_top: bool| {
-        let mut t = TextObject::point(Point::new(20.0, 60.0), "Styled", CharStyle { fill: Paint::None, ..style(12.0) });
-        t.xf *= Affine::scale(2.0);
-        let mut d = doc(vec![t]);
-        let id = d.layers[0].children().unwrap()[0].id;
-        let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(1.0, 0.7, 0.2))));
-        let stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::rgb(0.9, 0.3, 0.1)), 3.0));
-        d.node_mut(id).unwrap().appearance.items = if stroke_on_top { vec![fill, stroke] } else { vec![stroke, fill] };
-        d
-    };
-    let ops = |d: &Document| String::from_utf8_lossy(&pdf(d, false).bytes).split_whitespace().collect::<Vec<_>>().join(" ");
-    let d = styled(true);
+    let d = fill_under_stroke(vec![unpainted("Styled", 12.0)], 12.0, 2.0, 3.0);
     let written = ops(&d);
     assert!(written.contains("2 Tr") && !written.contains("3 Tr"), "filled and stroked text, no invisible copy");
     let back = import_as(&pdf(&d, false).bytes, TextAs::Text);
@@ -1263,6 +1277,39 @@ fn type_styled_by_a_fill_under_a_stroke_is_written_as_filled_and_stroked_text() 
         }
     });
     assert!(!weights.is_empty() && weights.iter().all(|w| (w - 3.0).abs() < 0.05), "the stroke's weight on the page: {weights:?}");
-    let under = ops(&styled(false));
+    let mut under = d.clone();
+    let id = under.layers[0].children().unwrap()[0].id;
+    under.node_mut(id).unwrap().appearance.items.reverse();
+    let under = ops(&under);
     assert!(!under.contains("2 Tr") && under.contains("3 Tr"), "a stroke under the fill stays outlines with invisible text");
+}
+
+/// The style's stroke paints over every fill. A strikethrough bar is a path: it is filled before
+/// the text and stroked after it, so its fill doesn't cover the glyphs' stroke. Runs written
+/// apart whose glyphs overlap, stroke included, stay outlines, where one path takes the fill and
+/// then the stroke.
+#[test]
+fn the_stroke_of_type_written_filled_and_stroked_stays_over_every_fill() {
+    let struck = TextRun { style: CharStyle { strikethrough: true, ..unpainted("Struck", 48.0).style }, ..unpainted("Struck", 48.0) };
+    let written = ops(&fill_under_stroke(vec![struck], 48.0, 1.0, 1.0));
+    // The page's content stream: the one that writes the text.
+    let bt = written.find(" BT ").unwrap();
+    let content = &written[written[..bt].rfind(" stream ").unwrap()..];
+    let content = &content[..content.find(" endstream ").unwrap()];
+    let (bt, et) = (content.find(" BT ").unwrap(), content.rfind(" ET ").unwrap());
+    assert!(content[..bt].contains(" f ") && !content[..bt].contains(" S "), "the bar filled before the text: {content}");
+    assert!(content[et..].contains(" S ") && !content[et..].contains(" f "), "the bar stroked after it: {content}");
+    let touching = fill_under_stroke(vec![unpainted("A", 48.0), unpainted("V", 48.0)], 48.0, 1.0, 12.0);
+    let written = ops(&touching);
+    assert!(!written.contains("2 Tr") && written.contains("3 Tr"), "overlapping runs stay outlines with invisible text");
+}
+
+/// A line real text leaves out (its pen beyond the writer's coordinate limit, though the type is
+/// small on the page) is drawn as the outlines it stands for, as type with this style was before.
+#[test]
+fn a_filled_and_stroked_line_too_long_to_write_as_text_is_drawn_as_outlines() {
+    let d = fill_under_stroke(vec![unpainted(&"H".repeat(16_000), 100_000.0)], 100_000.0, 1e-4, 1.0);
+    let drawn = ink(&import_as(&pdf(&d, false).bytes, TextAs::Outlines));
+    let outlined = ink(&import_as(&pdf(&d, true).bytes, TextAs::Outlines));
+    assert!(drawn.width() > outlined.width() * 0.99, "{drawn:?} against {outlined:?}");
 }
