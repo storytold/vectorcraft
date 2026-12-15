@@ -20,10 +20,10 @@ use craft_geom::FillRule;
 use kurbo::{BezPath, Point, Shape, Vec2};
 use vectorcraft_doc::color::{Gradient, GradientGeom, GradientPaint, Paint};
 use vectorcraft_doc::live::{H_DOWN, H_LEFT, H_RIGHT, H_UP};
-use vectorcraft_doc::{GradientMesh, LineCap, LineJoin, MeshPoint, StrokeAlign, StrokeGradientMode, StrokeLayer};
+use vectorcraft_doc::{GradientMesh, LineCap, LineJoin, MeshPoint, StepClusters, StrokeAlign, StrokeGradientMode, StrokeLayer};
 
 use super::dash::{Dashed, dash};
-use super::width::{flatten, left, length, split_at};
+use super::width::{VertexMark, flatten, left, length, split_at_marked};
 use super::{aligned_width, arrow, cap_extent, is_closed, segments, stroke_pieces, subpaths, unit};
 
 /// Largest stretch of a rib on a turn's bisector (1 / cos of half the turn, about 74°) before the
@@ -86,6 +86,7 @@ impl Rib {
 /// What lays out the ribs of one stroke.
 struct Lay<'a> {
     st: &'a StrokeLayer,
+    clusters: Option<StepClusters>,
     /// Half the stroked width ([`aligned_width`]).
     hw: f64,
     /// How far ribs reach past the stroke's edge.
@@ -96,9 +97,8 @@ struct Lay<'a> {
 
 impl Lay<'_> {
     /// Width profile factors `(before, after)` at subpath fraction `t`, accounting for
-    /// [`StrokeLayer::profile_start`] and closed-seam steps (using the outline's `1e-9` seam
-    /// tolerance so arc-length rounding near `profile_start` does not miss the step).
-    fn around(&self, t: f64, closed: bool) -> ((f64, f64), (f64, f64)) {
+    /// [`StrokeLayer::profile_start`], closed-seam steps, and carried step coordinates `step_u`.
+    fn around(&self, t: f64, closed: bool, step_u: Option<f64>) -> ((f64, f64), (f64, f64)) {
         let Some(p) = &self.st.profile else { return ((1.0, 1.0), (1.0, 1.0)) };
         let ps = if closed { self.st.profile_start_norm() } else { 0.0 };
         let u = if ps > 0.0 {
@@ -109,13 +109,19 @@ impl Lay<'_> {
         } else {
             t
         };
-        if closed && u == 0.0 { p.seam_limits() } else { p.around(u) }
+        if closed && u == 0.0 {
+            p.seam_limits()
+        } else if let Some(pair) = step_u.and_then(|su| self.clusters.as_ref()?.at(su)).or_else(|| self.clusters.as_ref()?.at(u)) {
+            pair
+        } else {
+            p.around(u)
+        }
     }
 
     /// How far the stroke reaches either side of the path at fraction `t` of a subpath: its wider
     /// side, just before or just after a step there.
     fn half(&self, t: f64, closed: bool) -> f64 {
-        let ((bl, br), (al, ar)) = self.around(t, closed);
+        let ((bl, br), (al, ar)) = self.around(t, closed, None);
         self.hw * bl.max(br).max(al).max(ar).max(0.0)
     }
 
@@ -162,7 +168,7 @@ impl Lay<'_> {
         if at_seam {
             let (b, a) = p.seam_limits();
             if outgoing { a } else { b }
-        } else if let Some((b, a)) = super::exact_step_at(p, u) {
+        } else if let Some((b, a)) = self.clusters.as_ref().and_then(|c| c.at(u)) {
             if outgoing { a } else { b }
         } else {
             p.at(u)
@@ -184,15 +190,15 @@ impl Lay<'_> {
     /// Incoming and outgoing across bands at fraction `t` of a subpath whose visible side is `side`
     /// (`Some(true)`: left; `None`: both, a centred stroke). They differ at a closed seam or a
     /// discontinuous width step.
-    fn bands(&self, t: f64, closed: bool, side: Option<bool>) -> ((f64, f64), (f64, f64)) {
-        let ((bl, br), (al, ar)) = self.around(t, closed);
+    fn bands(&self, t: f64, closed: bool, side: Option<bool>, step_u: Option<f64>) -> ((f64, f64), (f64, f64)) {
+        let ((bl, br), (al, ar)) = self.around(t, closed, step_u);
         (self.clip_band((bl, br), side), self.clip_band((al, ar), side))
     }
 
     /// The across band at fraction `t` of a subpath whose visible side is `side` (`Some(true)`:
     /// left; `None`: both, a centred stroke).
     fn band(&self, t: f64, closed: bool, side: Option<bool>) -> (f64, f64) {
-        self.bands(t, closed, side).1
+        self.bands(t, closed, side, None).1
     }
 
     /// The ribs at a turn at `p` from direction `din` to `dout` (unit vectors), reaching `r`
@@ -606,8 +612,13 @@ fn zone_band_at(zones: &[CapZone], s: f64, after: bool, total: f64) -> Option<(f
     }
 }
 
-fn vertex_bands(lay: &Lay, s: f64, t: f64, closed: bool, side: Option<bool>, zones: &[CapZone], total: f64) -> ((f64, f64), (f64, f64)) {
-    let (mut b, mut a) = lay.bands(t, closed, side);
+fn vertex_bands(
+    lay: &Lay,
+    (s, t, step_u): (f64, f64, Option<f64>),
+    (closed, total, side): (bool, f64, Option<bool>),
+    zones: &[CapZone],
+) -> ((f64, f64), (f64, f64)) {
+    let (mut b, mut a) = lay.bands(t, closed, side, step_u);
     if !zones.is_empty() {
         if let Some(zb) = zone_band_at(zones, s, false, total) {
             b = zb;
@@ -638,7 +649,7 @@ fn strips(bp: &BezPath, rule: FillRule, st: &StrokeLayer, (tol, margin): (f64, f
             st.dash.as_ref().and_then(|d| dash(line.as_deref().unwrap_or(bp), d))
         })
         .flatten();
-    let mut lay = Lay { st, hw, margin, ext: (0.0, 0.0) };
+    let mut lay = Lay { st, clusters: st.profile.as_ref().map(|p| p.step_clusters()), hw, margin, ext: (0.0, 0.0) };
     // Caps reach as far past the ends as the stroke is wide there.
     let cap = |t: f64| cap_extent(st.cap, 2.0 * lay.half(t, false));
     lay.ext = (cap(0.0).max(heads.0) + margin, cap(1.0).max(heads.1) + margin);
@@ -685,25 +696,32 @@ fn strips(bp: &BezPath, rule: FillRule, st: &StrokeLayer, (tol, margin): (f64, f
                 let profile = st
                     .profile
                     .iter()
-                    .flat_map(|p| p.points.iter().map(move |q| st.path_t(q.0, closed)))
-                    .chain(std::iter::once(ps).filter(|_| st.profile.is_some() && ps > 0.0));
+                    .flat_map(|p| {
+                        let clusters = lay.clusters.as_ref();
+                        p.points.iter().map(move |q| {
+                            let step_u = clusters.and_then(|c| c.at(q.0)).map(|_| q.0);
+                            (st.path_t(q.0, closed), VertexMark { seam: false, step_u })
+                        })
+                    })
+                    .chain(std::iter::once((ps, VertexMark::default())).filter(|_| st.profile.is_some() && ps > 0.0));
                 let heads = if closed { (0.0, 0.0) } else { heads };
                 // Where an arrowhead's reach ends gets a rib of its own, so the ribs that reach
                 // across a head run all the way there instead of narrowing towards the next corner
                 // from the head's tip, which leaves the corners of its base outside (#5964).
                 let head_ends = [heads.0, total - heads.1].into_iter().filter(|&s| s > 0.0 && s < total);
                 let zone_ends = zones.iter().flat_map(|z| [z.lo, z.hi]).filter(|&s| s > 0.0 && s < total);
-                let at: Vec<f64> = marks
+                let at: Vec<(f64, VertexMark)> = marks
                     .iter()
                     .copied()
+                    .map(|t| (t, VertexMark::default()))
                     .chain(profile)
-                    .chain((1..steps).map(|i| i as f64 / steps as f64))
-                    .map(|t| span.0 + (span.1 - span.0) * t)
-                    .chain(head_ends)
-                    .chain(zone_ends)
+                    .chain((1..steps).map(|i| (i as f64 / steps as f64, VertexMark::default())))
+                    .map(|(t, m)| (span.0 + (span.1 - span.0) * t, m))
+                    .chain(head_ends.map(|s| (s, VertexMark::default())))
+                    .chain(zone_ends.map(|s| (s, VertexMark::default())))
                     .collect();
-                let (pts, _, _) = split_at(&flat, closed, &at, &segs);
-                strip(&lay, &pts, (closed, total, side), heads, span, &zones)
+                let ((pts, _, _), vmarks) = split_at_marked(&flat, closed, &at, &segs);
+                strip(&lay, &pts, &vmarks, (closed, total, side), heads, span, &zones)
             }
         };
         out.push(ribs);
@@ -730,6 +748,7 @@ fn band_on_left(bp: &BezPath, rule: FillRule, pts: &[Point], align: StrokeAlign,
 fn strip(
     lay: &Lay,
     pts: &[Point],
+    vmarks: &[VertexMark],
     (closed, total, side): (bool, f64, Option<bool>),
     heads: (f64, f64),
     span: (f64, f64),
@@ -761,7 +780,7 @@ fn strip(
     let diag = if lay.st.dash.is_some() && lay.st.cap == LineCap::Square { std::f64::consts::SQRT_2 } else { 1.0 };
     let cover: Vec<f64> = (0..n)
         .map(|i| {
-            let (b, a) = vertex_bands(lay, along[i], t_at(along[i]), closed, side, zones, total);
+            let (b, a) = vertex_bands(lay, (along[i], t_at(along[i]), vmarks[i].step_u), (closed, total, side), zones);
             let zreach = b.0.max(b.1).max(a.0).max(a.1) * diag + lay.margin;
             lay.cover(t_at(along[i]), closed).max(zreach)
         })
@@ -788,7 +807,7 @@ fn strip(
     };
     let mut out = Vec::with_capacity(n + 4);
     if !closed {
-        let (d, b) = (dir[0], vertex_bands(lay, 0.0, 0.0, closed, side, zones, total).1);
+        let (d, b) = (dir[0], vertex_bands(lay, (0.0, 0.0, vmarks[0].step_u), (closed, total, side), zones).1);
         out.push(Rib::square(pts[0] - d * lay.ext.0, d, reach(0), 0.0, b));
         out.push(Rib::square(pts[0], d, reach(0), 0.0, b));
     }
@@ -796,7 +815,7 @@ fn strip(
     for i in first..last {
         let v = i % n;
         let t = t_at(along[v]);
-        let (before, after) = vertex_bands(lay, along[v], t, closed, side, zones, total);
+        let (before, after) = vertex_bands(lay, (along[v], t, vmarks[v].step_u), (closed, total, side), zones);
         let (din, dout) = (dir[(v + seg_count - 1) % seg_count], dir[v % seg_count]);
         if closed && i == 0 {
             let ribs = lay.turn(pts[v], din, dout, reach(v), t, after);
@@ -810,8 +829,8 @@ fn strip(
         }
     }
     if closed {
-        let before = vertex_bands(lay, total, 1.0, closed, side, zones, total).0;
-        let after = vertex_bands(lay, 0.0, 0.0, closed, side, zones, total).1;
+        let before = vertex_bands(lay, (total, 1.0, vmarks[0].step_u), (closed, total, side), zones).0;
+        let after = vertex_bands(lay, (0.0, 0.0, vmarks[0].step_u), (closed, total, side), zones).1;
         let (din, dout) = (dir[seg_count - 1], dir[0]);
         if before != after {
             lay.step_turn(&mut out, (pts[0], din, dout, reach(0), 1.0), (before, after), false);
@@ -819,7 +838,7 @@ fn strip(
             out.extend(lay.turn(pts[0], din, dout, reach(0), 1.0, before));
         }
     } else {
-        let (d, b) = (dir[seg_count - 1], vertex_bands(lay, total, 1.0, closed, side, zones, total).0);
+        let (d, b) = (dir[seg_count - 1], vertex_bands(lay, (total, 1.0, vmarks[n - 1].step_u), (closed, total, side), zones).0);
         out.push(Rib::square(pts[n - 1], d, reach(n - 1), 1.0, b));
         out.push(Rib::square(pts[n - 1] + d * lay.ext.1, d, reach(n - 1), 1.0, b));
     }
@@ -1053,44 +1072,51 @@ fn dedup_us(mut us: Vec<f64>) -> Vec<f64> {
     us
 }
 
-fn fitted_stop_us(g: &Gradient, max_us: usize) -> Vec<f64> {
-    let mut stop_budget = MAX_MESH_STOPS;
-    loop {
-        let fitted = g.fitted(stop_budget);
-        let us = dedup_us([0.0, 1.0].into_iter().chain(mesh_marks(&fitted)).collect());
-        if us.len() <= max_us {
-            return us;
+fn shared_stop_marks(g: &Gradient) -> Vec<f64> {
+    let offsets: Vec<f64> = g.expanded_stops().iter().map(|s| f64::from(s.0)).collect();
+    let shared = |i: usize| {
+        let t = offsets.get(i).copied().unwrap_or(0.0);
+        let near = |j: Option<usize>| j.and_then(|j| offsets.get(j)).is_some_and(|&u| (u - t).abs() < 1e-6);
+        near(i.checked_sub(1)) || near(i.checked_add(1))
+    };
+    let mut out = vec![0.0, 1.0];
+    for (i, &t) in offsets.iter().enumerate() {
+        if shared(i) {
+            out.extend([(t - STEP_GAP).max(0.0), t, (t + STEP_GAP).min(1.0)]);
         }
-        if stop_budget <= 2 {
-            let mut kept = vec![0.0, 1.0];
-            for m in mesh_marks(&fitted) {
-                if kept.len() >= max_us {
-                    break;
-                }
-                if kept.iter().all(|&x| (x - m).abs() >= 1e-6) {
-                    kept.push(m);
-                }
-            }
-            return dedup_us(kept);
-        }
-        stop_budget = (stop_budget / 2).max(2);
     }
+    dedup_us(out)
 }
 
-fn build_across_us(g: &Gradient, max_us: usize) -> Vec<f64> {
-    let stop_us = fitted_stop_us(g, max_us);
-    let full = dedup_us((0..=MESH_ROWS).map(|i| i as f64 / MESH_ROWS as f64).chain(stop_us.iter().copied()).collect());
-    if full.len() <= max_us {
-        return full;
+fn fit_across_gradient(g: &Gradient, max_us: usize) -> (std::borrow::Cow<'_, Gradient>, Vec<f64>) {
+    let full_fit = g.fitted(MAX_MESH_STOPS);
+    let full_marks = mesh_marks(&full_fit);
+    let full_us = dedup_us((0..=MESH_ROWS).map(|i| i as f64 / MESH_ROWS as f64).chain(full_marks.iter().copied()).collect());
+    if full_us.len() <= max_us {
+        return (full_fit, full_us);
     }
+    // Preserve repeat boundaries and hard color edges: if their required rows already exceed
+    // `max_us`, keep `full_fit` and let `rib_pieces` split the strip across bounded meshes.
+    if shared_stop_marks(&full_fit).len() > max_us {
+        return (full_fit, full_us);
+    }
+    let mut stop_budget = MAX_MESH_STOPS;
+    let (fitted, stop_us) = loop {
+        let fitted = g.fitted(stop_budget);
+        let us = dedup_us([0.0, 1.0].into_iter().chain(mesh_marks(&fitted)).collect());
+        if us.len() <= max_us || stop_budget <= 2 {
+            break (fitted, us);
+        }
+        stop_budget = (stop_budget / 2).max(2);
+    };
     let extra = max_us.saturating_sub(stop_us.len());
     for rows in (1..=MESH_ROWS.min(extra + 1)).rev() {
         let combined = dedup_us((0..=rows).map(|i| i as f64 / rows as f64).chain(stop_us.iter().copied()).collect());
         if combined.len() <= max_us {
-            return combined;
+            return (fitted, combined);
         }
     }
-    stop_us
+    (fitted, stop_us)
 }
 
 /// Outline Stroke of stroke `st` of `bp` (filled with `rule`) whose gradient `g` runs along or
@@ -1110,23 +1136,20 @@ pub fn gradient_meshes(bp: &BezPath, rule: FillRule, st: &StrokeLayer, g: &Gradi
     };
     let raw_strips: Vec<Vec<Rib>> =
         strips(bp, rule, st, (SLICE_TOL, SLICE_MARGIN), &marks, max_dt).into_iter().filter(|ribs| ribs.len() > 1).collect();
-    // Rows across: keep all cap-band ribs intact and fit across rows/stops to the point budget.
-    let us: Vec<f64> = if across {
+    // Fit and sample the same gradient; keep repeat/hard-stop rows intact (multi-mesh splitting
+    // bounds each mesh when required rows exceed single-mesh room).
+    let fitted_across;
+    let (g_ref, us): (&Gradient, Vec<f64>) = if across {
         let total_ribs: usize = raw_strips.iter().map(Vec::len).sum();
         let max_row_pts = (MAX_MESH_POINTS.saturating_sub(1) / total_ribs.max(1)).max(4);
         let max_us = max_row_pts.saturating_sub(2).max(2);
-        build_across_us(g, max_us)
+        let (fit, us) = fit_across_gradient(g, max_us);
+        fitted_across = fit;
+        (&*fitted_across, us)
     } else {
-        vec![0.5]
+        (fitted_along.as_deref().unwrap_or(g), vec![0.5])
     };
     let us = &us;
-    let sampled_grad;
-    let g_ref: &Gradient = if let Some(f) = &fitted_along {
-        f
-    } else {
-        sampled_grad = g.fitted(MAX_MESH_STOPS);
-        &sampled_grad
-    };
     let color = |t: f64| g_ref.sample_keep_model(t.clamp(0.0, 1.0) as f32);
     // A mesh is a point for each row (and its two edges) on each rib: a strip with more ribs than
     // that leaves room for is split into meshes of fewer ribs.

@@ -10,6 +10,28 @@ pub struct WidthProfile {
     pub points: Vec<(f64, f64, f64)>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct StepCluster {
+    lo: f64,
+    hi: f64,
+    before: (f64, f64),
+    after: (f64, f64),
+}
+
+/// Pre-indexed step clusters for `O(log C)` lookup across dense profiles.
+#[derive(Clone, Debug, Default)]
+pub struct StepClusters {
+    clusters: Vec<StepCluster>,
+}
+
+impl StepClusters {
+    /// Return the outer `(before, after)` limits of the step cluster covering `u` (within `1e-12`).
+    pub fn at(&self, u: f64) -> Option<((f64, f64), (f64, f64))> {
+        let i = self.clusters.partition_point(|c| c.hi < u - 1e-12);
+        self.clusters.get(i).filter(|c| c.lo <= u + 1e-12 && c.hi >= u - 1e-12).map(|c| (c.before, c.after))
+    }
+}
+
 /// A built-in width profile (the Stroke panel's Profile list).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ProfilePreset {
@@ -220,8 +242,8 @@ impl WidthProfile {
         ((p[i1].1, p[i1].2), (o0.1, o0.2))
     }
     /// If this profile has a step cluster (consecutive knots spaced within `1e-9`) covering `u`
-    /// (within `1e-12`), return the `(before, after)` width limits across that step directly so a
-    /// nearby singleton knot within `1e-7` cannot mask the step.
+    /// (within `1e-12`), return the outer `(before, after)` width limits across the entire cluster
+    /// so a nearby singleton knot within `1e-7` cannot mask the step.
     pub fn step_limits_at(&self, u: f64) -> Option<((f64, f64), (f64, f64))> {
         let pts = &self.points;
         let i = pts.partition_point(|q| q.0 < u - 1e-9 - 1e-12);
@@ -230,14 +252,36 @@ impl WidthProfile {
                 break;
             }
             if pts[k + 1].0 >= u - 1e-12 && (pts[k + 1].0 - pts[k].0).abs() <= 1e-9 {
+                let mut start = k;
+                while start > 0 && (pts[start].0 - pts[start - 1].0).abs() <= 1e-9 {
+                    start -= 1;
+                }
                 let mut end = k + 1;
                 while end + 1 < pts.len() && (pts[end + 1].0 - pts[end].0).abs() <= 1e-9 {
                     end += 1;
                 }
-                return Some(((pts[k].1, pts[k].2), (pts[end].1, pts[end].2)));
+                return Some(((pts[start].1, pts[start].2), (pts[end].1, pts[end].2)));
             }
         }
         None
+    }
+    /// Pre-index all step clusters (`<= 1e-9` consecutive knot spacing) once in `O(N)` so repeated
+    /// lookups over dense profiles run in `O(log C)` without rescanning clusters.
+    pub fn step_clusters(&self) -> StepClusters {
+        let pts = &self.points;
+        let mut clusters = Vec::new();
+        let mut i = 0;
+        while i < pts.len() {
+            let mut end = i;
+            while end + 1 < pts.len() && (pts[end + 1].0 - pts[end].0).abs() <= 1e-9 {
+                end += 1;
+            }
+            if end > i {
+                clusters.push(StepCluster { lo: pts[i].0, hi: pts[end].0, before: (pts[i].1, pts[i].2), after: (pts[end].1, pts[end].2) });
+            }
+            i = end + 1;
+        }
+        StepClusters { clusters }
     }
     /// Whether this profile has a step pair (adjacent knots within `1e-9`) covering `u`
     /// (within `1e-12`), in `O(log N)` using sorted knot positions.
@@ -681,5 +725,10 @@ mod tests {
         let straddle = WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5 - 4e-10, 1.0, 1.0), (0.5 + 4e-10, 0.0, 0.0), (1.0, 0.0, 0.0)] };
         assert!(straddle.has_step_at(0.5));
         assert!(!straddle.has_step_at(0.25));
+
+        let triple =
+            WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5, 1.0, 1.0), (0.5000000008, 0.5, 0.5), (0.5000000016, 0.0, 0.0), (1.0, 0.0, 0.0)] };
+        assert_eq!(triple.step_limits_at(0.5000000016), Some(((1.0, 1.0), (0.0, 0.0))));
+        assert_eq!(triple.step_clusters().at(0.5000000016), Some(((1.0, 1.0), (0.0, 0.0))));
     }
 }

@@ -288,11 +288,22 @@ fn crosses_closed_seam(sp: &SubPath, prev_t: f64, next_t: f64, chord: f64) -> bo
     }
     let seg_n = lens.len();
     let mut edge_of = vec![0usize; seg_n];
-    for k in 1..seg_n {
-        let prev_tan = unit_vec(tangent(&sp.segment(k - 1), 1.0));
-        let next_tan = unit_vec(tangent(&sp.segment(k), 0.0));
-        let collinear = lens[k - 1] > 1e-12 && lens[k] > 1e-12 && prev_tan.dot(next_tan) >= 1.0 - 1e-4;
-        edge_of[k] = edge_of[k - 1] + usize::from(!collinear);
+    let mut last_live: Option<usize> = None;
+    let mut cur_edge = 0usize;
+    for k in 0..seg_n {
+        if lens[k] <= 1e-12 {
+            edge_of[k] = cur_edge;
+            continue;
+        }
+        if let Some(prev) = last_live {
+            let prev_tan = unit_vec(tangent(&sp.segment(prev), 1.0));
+            let next_tan = unit_vec(tangent(&sp.segment(k), 0.0));
+            if prev_tan.dot(next_tan) < 1.0 - 1e-4 {
+                cur_edge += 1;
+            }
+        }
+        edge_of[k] = cur_edge;
+        last_live = Some(k);
     }
     let (s0, s1) = (seg_index_at_fraction(&lens, total, prev_t), seg_index_at_fraction(&lens, total, next_t));
     let (e0, e1) = (edge_of[s0], edge_of[s1]);
@@ -820,7 +831,7 @@ impl WidthTool {
             }
             let Some(NodeKind::Path { path, .. }) = cx.doc.node(id).map(|n| &n.kind) else { continue };
             for (sub, sp) in path.subpaths.iter().enumerate() {
-                if !sp.closed || sp.segment_count() == 0 {
+                if !sp.closed || sp.segment_count() == 0 || seg_lengths(sp).into_iter().sum::<f64>() <= 1e-12 {
                     continue;
                 }
                 if let Some((p, tan)) = eval_fraction(sp, start) {
@@ -906,8 +917,9 @@ impl WidthTool {
     /// All currently shown starting-point handles (selected closed profiled strokes, plus hovered).
     fn visible_start_handles(&self, cx: &ToolContext) -> Vec<StartHandle> {
         let mut owners = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         let mut push_owner = |owner: NodeId| {
-            if !owners.contains(&owner) {
+            if seen.insert(owner) {
                 owners.push(owner);
             }
         };
@@ -3177,5 +3189,41 @@ mod tests {
         let ovs = t_ov.overlays(&c_ov);
         let has_preview_line = ovs.iter().any(|ov| matches!(ov, Overlay::Line { a, b, .. } if a.midpoint(*b).distance(p_mid) < 1e-6));
         assert!(has_preview_line, "start drag overlays move width markers to h.start (0.875)");
+
+        // eval_fraction_side(0.2500000005, None/Some(true)) stays on the second edge of a 200 pt square (vertical tangent).
+        let sq200 =
+            SubPath::polyline(&[Point::new(100.0, 100.0), Point::new(300.0, 100.0), Point::new(300.0, 300.0), Point::new(100.0, 300.0)], true);
+        let (_, tan_none) = eval_fraction_side(&sq200, 0.2500000005, None).unwrap();
+        let (_, tan_in) = eval_fraction_side(&sq200, 0.2500000005, Some(true)).unwrap();
+        assert!(tan_none.x.abs() < 1e-6 && (tan_none.y - 1.0).abs() < 1e-6, "strict None selects second edge: {tan_none:?}");
+        assert!(tan_in.x.abs() < 1e-6 && (tan_in.y - 1.0).abs() < 1e-6, "rounding-scale Some(true) selects second edge: {tan_in:?}");
+
+        // Coincident duplicate anchor at (115, 100) still wraps grouped seam drag across top edge.
+        let dup_sp = SubPath::polyline(
+            &[
+                Point::new(100.0, 100.0),
+                Point::new(115.0, 100.0),
+                Point::new(115.0, 100.0),
+                Point::new(300.0, 100.0),
+                Point::new(300.0, 300.0),
+                Point::new(100.0, 300.0),
+            ],
+            true,
+        );
+        assert!(crosses_closed_seam(&dup_sp, 0.985, 0.02, 20.0), "zero-length segment does not split collinear top edge");
+
+        // Zero-length closed contour gets no start triangle while valid sibling contour keeps one.
+        let mut d_zero = Document::new(500.0, 500.0);
+        let l_zero = d_zero.layers[0].id;
+        let id_zero = d_zero.alloc_id();
+        let mut ap_zero = Appearance::default_art();
+        ap_zero.stroke_mut().unwrap().profile = Some(WidthProfile::lens());
+        let deg_sp = SubPath::polyline(&[Point::new(50.0, 50.0), Point::new(50.0, 50.0), Point::new(50.0, 50.0)], true);
+        d_zero.insert(Some(l_zero), 0, Node::path(id_zero, PathData::new(vec![deg_sp, sq200]), ap_zero)).unwrap();
+        let c_zero = cx(&d_zero, &s, &p);
+        let t_zero_h = WidthTool { hover_start_owner: Some(id_zero), ..Default::default() };
+        let zhs = t_zero_h.visible_start_handles(&c_zero);
+        assert_eq!(zhs.len(), 1);
+        assert_eq!(zhs[0].sub, 1, "only nonzero sibling contour gets a start triangle");
     }
 }

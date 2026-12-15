@@ -12,7 +12,7 @@ use std::f64::consts::PI;
 
 use craft_pathops::fit_cubics_through;
 use kurbo::{BezPath, Line, ParamCurve, ParamCurveNearest, PathEl, PathSeg, Point, Rect, Vec2};
-use vectorcraft_doc::{LineCap, LineJoin, StrokeLayer, WidthProfile};
+use vectorcraft_doc::{LineCap, LineJoin, StepClusters, StrokeLayer, WidthProfile};
 
 use super::expand::corners_of;
 use super::{kink, segments, subpaths, tangent, unit};
@@ -307,7 +307,7 @@ fn densify(
     flat: &Flat,
     segs: &[PathSeg],
     (closed, closed_source): (bool, bool),
-    profile: &WidthProfile,
+    (profile, clusters): (&WidthProfile, &StepClusters),
     profile_start: f64,
     span: (f64, f64),
     bend: f64,
@@ -411,21 +411,19 @@ fn densify(
             let raw = t - profile_start;
             let seam = closed_source && (raw - raw.round()).abs() <= 1e-12;
             let d = (t - span.0) / range * total;
-            let interior = d > 1e-9 && d < total - 1e-9;
-            let keep = interior || (whole_closed && seam && d >= -1e-9 && d <= total + 1e-9);
-            if !keep {
-                return None;
-            }
             let step_u = (!seam)
                 .then(|| {
                     let mut u = if closed_source { raw.rem_euclid(1.0) } else { t };
                     if closed_source && u >= 1.0 - 1e-12 {
                         u = 0.0;
                     }
-                    (!closed_source || (u > 1e-12 && u < 1.0 - 1e-12)).then(|| profile.step_limits_at(u).map(|_| u)).flatten()
+                    (!closed_source || (u > 1e-12 && u < 1.0 - 1e-12)).then(|| clusters.at(u).map(|_| u)).flatten()
                 })
                 .flatten();
-            Some((d, VertexMark { seam, step_u }))
+            let interior = d > 1e-9 && d < total - 1e-9;
+            let dash_inner_step = !closed && (seam || step_u.is_some()) && d > 1e-12 && d < total - 1e-12;
+            let keep = interior || dash_inner_step || (whole_closed && seam && d >= -1e-9 && d <= total + 1e-9);
+            keep.then_some((d, VertexMark { seam, step_u }))
         })
         .collect();
     split_at_marked(flat, closed, &marks, segs)
@@ -507,9 +505,9 @@ pub(super) fn length(pts: &[Point], closed: bool) -> f64 {
 type Samples = (Vec<Point>, Vec<bool>, Vec<(Vec2, Vec2)>);
 
 #[derive(Clone, Copy, Default)]
-struct VertexMark {
-    seam: bool,
-    step_u: Option<f64>,
+pub(super) struct VertexMark {
+    pub(super) seam: bool,
+    pub(super) step_u: Option<f64>,
 }
 
 /// A flattened subpath (see [`flatten`]) with points added `marks` along it (distances from its
@@ -519,7 +517,7 @@ pub(super) fn split_at(flat: &Flat, closed: bool, marks: &[f64], segs: &[PathSeg
     split_at_marked(flat, closed, &tagged, segs).0
 }
 
-fn split_at_marked(flat: &Flat, closed: bool, marks: &[(f64, VertexMark)], segs: &[PathSeg]) -> (Samples, Vec<VertexMark>) {
+pub(super) fn split_at_marked(flat: &Flat, closed: bool, marks: &[(f64, VertexMark)], segs: &[PathSeg]) -> (Samples, Vec<VertexMark>) {
     let Flat { pts, corner, seg_of, param } = flat;
     let n = pts.len();
     let seg_count = if closed { n } else { n.saturating_sub(1) };
@@ -572,11 +570,16 @@ fn split_at_marked(flat: &Flat, closed: bool, marks: &[(f64, VertexMark)], segs:
     for i in 0..seg_count {
         let (a, b) = (pts[i], pts[(i + 1) % n]);
         let len = a.distance(b);
-        let lo = acc + 1e-9;
+        let lo_plain = acc + 1e-9;
+        let lo_step = if !closed && i == 0 { acc + 1e-12 } else { lo_plain };
         let mut on_corner = VertexMark::default();
-        while mark_ix < sorted_marks.len() && sorted_marks[mark_ix].0 <= lo {
-            if (sorted_marks[mark_ix].0 - acc).abs() <= 1e-9 {
-                let m = sorted_marks[mark_ix].1;
+        while mark_ix < sorted_marks.len() {
+            let (d, m) = sorted_marks[mark_ix];
+            let limit = if m.seam || m.step_u.is_some() { lo_step } else { lo_plain };
+            if d > limit {
+                break;
+            }
+            if (d - acc).abs() <= 1e-9 {
                 on_corner.seam |= m.seam;
                 on_corner.step_u = on_corner.step_u.or(m.step_u);
             }
@@ -586,10 +589,15 @@ fn split_at_marked(flat: &Flat, closed: bool, marks: &[(f64, VertexMark)], segs:
         out.1.push(corner[i]);
         out.2.push(dir_at(i));
         out_marks.push(on_corner);
-        let hi = acc + len - 1e-9;
+        let hi_plain = acc + len - 1e-9;
+        let hi_step = if !closed && i + 1 == seg_count { acc + len - 1e-12 } else { hi_plain };
         let mut prev_d: Option<f64> = None;
-        while mark_ix < sorted_marks.len() && sorted_marks[mark_ix].0 < hi {
+        while mark_ix < sorted_marks.len() {
             let (d, m) = sorted_marks[mark_ix];
+            let limit = if m.seam || m.step_u.is_some() { hi_step } else { hi_plain };
+            if d >= limit {
+                break;
+            }
             mark_ix += 1;
             if prev_d.is_some_and(|p| (d - p).abs() <= 1e-9) {
                 if let Some(last) = out_marks.last_mut() {
@@ -635,6 +643,7 @@ fn split_at_marked(flat: &Flat, closed: bool, marks: &[(f64, VertexMark)], segs:
 struct Ctx<'a> {
     half: f64,
     profile: &'a WidthProfile,
+    clusters: StepClusters,
     profile_start: f64,
     cap: LineCap,
     join: LineJoin,
@@ -776,6 +785,7 @@ impl<'a> Ctx<'a> {
         Self {
             half: width / 2.0,
             profile,
+            clusters: profile.step_clusters(),
             profile_start: st.profile_start_norm(),
             cap: st.cap,
             join: st.join,
@@ -798,7 +808,7 @@ impl<'a> Ctx<'a> {
         // strays further would show as a dent or a bulge that the plain stroke does not have.
         let bend = self.tol.max(1e-9) / self.half.max(1e-12);
         let start = if closed_source { self.profile_start } else { 0.0 };
-        let ((pts, corner, dirs), marks) = densify(flat, segs, (closed, closed_source), self.profile, start, span, bend);
+        let ((pts, corner, dirs), marks) = densify(flat, segs, (closed, closed_source), (self.profile, &self.clusters), start, span, bend);
         let n = pts.len();
         let seg_count = if closed { n } else { n - 1 };
         let seg_dir: Vec<Vec2> = (0..seg_count)
@@ -843,7 +853,7 @@ impl<'a> Ctx<'a> {
             let interior_step = !closed_source || (step_u > 1e-12 && step_u < 1.0 - 1e-12);
             let (b, a) = if at_seam {
                 self.profile.seam_limits()
-            } else if let Some(pair) = interior_step.then(|| super::exact_step_at(self.profile, step_u)).flatten() {
+            } else if let Some(pair) = interior_step.then(|| self.clusters.at(step_u)).flatten() {
                 pair
             } else {
                 let v = self.profile.at(u);
@@ -1738,5 +1748,22 @@ mod tests {
         let step_prof = WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5, 1.0, 1.0), (0.5, 0.0, 0.0), (1.0, 0.0, 0.0)] };
         let out_col = width_outline(&col_line, 10.0, &step_prof, &step_open, 0.01);
         assert!(!out_col.contains(Point::new(0.75, -2.0)), "after step at 0.5 stays zero width despite collinear vertex at 0.5 - 5e-10: {out_col:?}");
+
+        // Closed dash dot at t = 0 with profile_start = 0 (e.g. after reversing) uses seam_limits() (5 pt radius).
+        let mut rev_dot = capped(LineCap::Round);
+        rev_dot.profile = Some(WidthProfile::taper_start());
+        rev_dot.profile_start = 0.0;
+        rev_dot.dash = Some(vectorcraft_doc::Dash { pattern: vec![0.0, 400.0], offset: 0.0, ..Default::default() });
+        let out_rev_dot = super::super::line_outline(&sq, &rev_dot, 10.0, 0.01);
+        assert!(out_rev_dot.contains(Point::new(0.0, -3.5)), "closed dot at t=0 keeps 5 pt seam radius: {out_rev_dot:?}");
+
+        // Dash starting 6e-10 pt before shifted seam keeps full start cap and still steps down to zero after x=50.
+        let mut tiny_before = capped(LineCap::Round);
+        tiny_before.profile = Some(WidthProfile::taper_start());
+        tiny_before.profile_start = 0.125;
+        tiny_before.dash = Some(vectorcraft_doc::Dash { pattern: vec![50.0, 350.0], offset: 350.0000000006, ..Default::default() });
+        let out_tiny_before = super::super::line_outline(&sq, &tiny_before, 10.0, 0.01);
+        assert!(out_tiny_before.contains(Point::new(47.0, 0.0)), "start cap 6e-10 pt before seam keeps 5 pt radius");
+        assert!(!out_tiny_before.contains(Point::new(75.0, -2.0)), "dash body past seam drops to zero width instead of ramping");
     }
 }

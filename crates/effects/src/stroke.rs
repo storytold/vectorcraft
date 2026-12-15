@@ -20,8 +20,10 @@ mod width;
 
 pub(crate) use craft_geom::bez::{kink, segments, subpaths, tangent, unit};
 use kurbo::{BezPath, ParamCurve, ParamCurveNearest, PathEl, PathSeg, Rect, Shape};
+#[cfg(test)]
+use vectorcraft_doc::WidthProfile;
 use vectorcraft_doc::arrow;
-use vectorcraft_doc::{LineCap, LineJoin, StrokeAlign, StrokeLayer, WidthProfile};
+use vectorcraft_doc::{LineCap, LineJoin, StrokeAlign, StrokeLayer};
 
 pub(crate) use arrow::push_seg;
 pub use arrow::{Arrow, StrokePieces, cap_extent, stroke_pieces};
@@ -36,6 +38,7 @@ const ARCLEN_ACCURACY: f64 = 1e-6;
 
 /// If `profile` has an explicit step cluster (consecutive knots within `1e-9`) covering `u`
 /// (within `1e-12`), returns its `(before, after)` factors directly in `O(log N)`.
+#[cfg(test)]
 pub(super) fn exact_step_at(profile: &WidthProfile, u: f64) -> Option<((f64, f64), (f64, f64))> {
     profile.step_limits_at(u)
 }

@@ -117,10 +117,19 @@ fn seam_join_width(profile: &WidthProfile) -> (f64, f64) {
     (bl.max(al), br.max(ar))
 }
 
-fn profile_sample_at(profile: &WidthProfile, start: f64, closed: bool, u: f64) -> (f64, f64) {
+fn seam_join_width_painted(st: &StrokeLayer, profile: &WidthProfile, total: f64, closed: bool, pf: f64) -> (f64, f64) {
+    let ((bl, br), (al, ar)) = profile.seam_limits();
+    let before_ok = step_side_painted(st, total, closed, pf, true);
+    let after_ok = step_side_painted(st, total, closed, pf, false);
+    let l = if before_ok { bl } else { 0.0 }.max(if after_ok { al } else { 0.0 });
+    let r = if before_ok { br } else { 0.0 }.max(if after_ok { ar } else { 0.0 });
+    (l, r)
+}
+
+fn profile_sample_at(st: &StrokeLayer, profile: &WidthProfile, start: f64, (total, closed): (f64, bool), u: f64) -> (f64, f64) {
     if closed && start != 0.0 {
         let (at_seam, s) = signed_seam_u(start, true, u);
-        if at_seam { seam_join_width(profile) } else { profile.at(s) }
+        if at_seam { seam_join_width_painted(st, profile, total, true, u) } else { profile.at(s) }
     } else {
         profile.at(u)
     }
@@ -152,7 +161,7 @@ fn side_factor((l, rt): (f64, f64), seg: &PathSeg, t: f64, p: Point) -> f64 {
 
 /// Checks whether any capped dash/dot center in `[s_nr - win, s_nr + win]` along `seg` reaches `p`.
 fn cap_window_hits(
-    (pr, ps): (&WidthProfile, f64),
+    (st, pr, ps): (&StrokeLayer, &WidthProfile, f64),
     (seg, seg_len, before, total, closed): (PathSeg, f64, f64, f64, bool),
     (nr_t, p, win): (f64, Point, f64),
     (half_cap, tol): (f64, f64),
@@ -161,7 +170,7 @@ fn cap_window_hits(
         let local_s = local_s.clamp(0.0, seg_len);
         let frac = ((before + local_s) / total).clamp(0.0, 1.0);
         let u = if seg_len <= 1e-12 { 0.0 } else { seg.inv_arclen(local_s, ARCLEN_ACCURACY).clamp(0.0, 1.0) };
-        let (l, r) = profile_sample_at(pr, ps, closed, frac);
+        let (l, r) = profile_sample_at(st, pr, ps, (total, closed), frac);
         p.distance(seg.eval(u)) <= half_cap * l.max(r).max(0.0) + tol
     };
     if seg_len <= 1e-12 {
@@ -528,7 +537,7 @@ impl StrokeLayer {
                     let al = lengths.get_or_insert_with(|| SubpathArcLen::new(&segs));
                     let corner_scale = half * dash_caps.unwrap_or(1.0) * if self.join == LineJoin::Miter { self.miter_limit.max(1.0) } else { 1.0 };
                     side_factor(
-                        profile_at_prefix((pr, self.profile_start_norm()), &segs, al, (closed, i, nr.t), (p, corner_scale, tol)),
+                        profile_at_prefix((self, pr, self.profile_start_norm()), &segs, al, (closed, i, nr.t), (p, corner_scale, tol)),
                         &segs[i],
                         nr.t,
                         p,
@@ -556,7 +565,7 @@ impl StrokeLayer {
                     && let Some(al) = &lengths
                     && on_side(region, d)
                     && cap_window_hits(
-                        (pr, self.profile_start_norm()),
+                        (self, pr, self.profile_start_norm()),
                         (segs[i], al.lens[i], al.prefix[i], al.total, closed),
                         (nr.t, p, full + tol),
                         (half * cap_scale, tol),
@@ -800,7 +809,7 @@ impl StrokeLayer {
                         return true;
                     }
                     let tn = tangent(&seg, u);
-                    let (lf, rf) = profile_sample_at(pr, ps, closed, frac);
+                    let (lf, rf) = profile_sample_at(self, pr, ps, (total, closed), frac);
                     let ln = Vec2::new(tn.y, -tn.x);
                     let c0 = at - ln * (half * rf.max(0.0));
                     let c1 = at + ln * (half * lf.max(0.0));
@@ -929,7 +938,7 @@ impl StrokeLayer {
             let n = seg.nearest(p, 1e-9);
             let corner_scale = sub.half * sub.dash_caps.unwrap_or(1.0) * if self.join == LineJoin::Miter { self.miter_limit.max(1.0) } else { 1.0 };
             let factor = side_factor(
-                profile_at_prefix((pr, self.profile_start_norm()), sub.segs, al, (sub.closed, i, n.t), (p, corner_scale, 0.0)),
+                profile_at_prefix((self, pr, self.profile_start_norm()), sub.segs, al, (sub.closed, i, n.t), (p, corner_scale, 0.0)),
                 &seg,
                 n.t,
                 p,
@@ -1265,7 +1274,7 @@ impl SubpathArcLen {
 /// Width factors where `p`'s nearest point on subpath `segs` sits (using prefix lengths `al`),
 /// widening at corners via incoming and outgoing limits when `p` falls within `corner_reach`.
 fn profile_at_prefix(
-    (profile, start): (&WidthProfile, f64),
+    (st, profile, start): (&StrokeLayer, &WidthProfile, f64),
     segs: &[PathSeg],
     al: &SubpathArcLen,
     (closed, i, t): (bool, usize, f64),
@@ -1273,7 +1282,7 @@ fn profile_at_prefix(
 ) -> (f64, f64) {
     let n = segs.len();
     let before = al.prefix[i];
-    let mut w = profile_sample_at(profile, start, closed, (before + segs[i].subsegment(0.0..t).arclen(ARCLEN_ACCURACY)) / al.total);
+    let mut w = profile_sample_at(st, profile, start, (al.total, closed), (before + segs[i].subsegment(0.0..t).arclen(ARCLEN_ACCURACY)) / al.total);
     let corner = |a: usize, b: usize| (closed || a < b) && kink(&segs[a], &segs[b]);
     let starts = n > 1 && corner((i + n - 1) % n, i);
     let ends = n > 1 && corner(i, (i + 1) % n);
@@ -1331,7 +1340,7 @@ impl SubpathCtx<'_> {
             let corner_scale =
                 self.half * self.dash_caps.unwrap_or(1.0) * if stroke.join == LineJoin::Miter { stroke.miter_limit.max(1.0) } else { 1.0 };
             side_factor(
-                profile_at_prefix((pr, stroke.profile_start_norm()), self.segs, al, (self.closed, i, nr.t), (p, corner_scale, 0.0)),
+                profile_at_prefix((stroke, pr, stroke.profile_start_norm()), self.segs, al, (self.closed, i, nr.t), (p, corner_scale, 0.0)),
                 &self.segs[i],
                 nr.t,
                 p,
@@ -1350,7 +1359,7 @@ impl SubpathCtx<'_> {
             && self.on_side(p, d)
         {
             return cap_window_hits(
-                (pr, stroke.profile_start_norm()),
+                (stroke, pr, stroke.profile_start_norm()),
                 (self.segs[i], al.lens[i], al.prefix[i], al.total, self.closed),
                 (nr.t, p, self.full),
                 (self.half * cap_scale, 0.0),
@@ -2318,6 +2327,16 @@ mod tests {
         assert!(
             !dashed_rise.hits_segment(&open_line, FillRule::NonZero, Point::new(49.9, -4.0), Point::new(50.0, -4.0)),
             "unpainted gap step face segment must not hit"
+        );
+
+        // Shifted seam in an exact dash gap [20, 160] on closed square does not hit at (50, -4).
+        let mut seam_gap = seam_face.clone();
+        seam_gap.dash = Some(Dash { pattern: vec![20.0, 160.0], offset: 0.0, align_corners: false });
+        assert!(seam_face.hits(&sq, FillRule::NonZero, Point::new(50.0, -4.0), 0.0), "solid shifted seam hits (50, -4)");
+        assert!(!seam_gap.hits(&sq, FillRule::NonZero, Point::new(50.0, -4.0), 0.0), "gap shifted seam must not hit (50, -4)");
+        assert!(
+            !seam_gap.hits_segment(&sq, FillRule::NonZero, Point::new(50.0, -4.0), Point::new(52.0, -4.0)),
+            "gap shifted seam segment endpoint must not hit"
         );
     }
 }

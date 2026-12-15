@@ -9,7 +9,7 @@ mod profile;
 mod stroke_style;
 
 pub use layers::{Effect, FillLayer, StrokeGradientMode, StrokeLayer, stroke_paint_bounds};
-pub use profile::{AngleProfile, PressureProfile, ProfilePreset, SavedProfile, WidthProfile};
+pub use profile::{AngleProfile, PressureProfile, ProfilePreset, SavedProfile, StepClusters, WidthProfile};
 pub use stroke_style::{ArrowAlign, Arrowhead, CustomArrowhead, Dash, LineCap, LineJoin, StrokeAlign};
 
 /// Source inks of a transient generated paint, retained only for export diagnostics.

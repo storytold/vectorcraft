@@ -35,7 +35,7 @@ pub fn eval_fraction_side(sp: &SubPath, f: f64, incoming: Option<bool>) -> Optio
         let c = sp.segment(0);
         return Some((c.eval(0.0), tangent(&c, 0.0)));
     }
-    let eps = 1e-9 * total;
+    let eps = if incoming.is_some() { 1e-12 * total.max(1.0) } else { 0.0 };
     let mut target = f.clamp(0.0, 1.0) * total;
     if sp.closed && incoming == Some(true) && target <= eps {
         target = total;
@@ -45,7 +45,8 @@ pub fn eval_fraction_side(sp: &SubPath, f: f64, incoming: Option<bool>) -> Optio
     for (i, len) in l.iter().enumerate() {
         let pick = match incoming {
             Some(false) => (target + eps < *len && *len > 1e-12) || i == l.len() - 1,
-            _ => (target <= *len + eps && (*len > 1e-12 || target <= eps)) || i == l.len() - 1,
+            Some(true) => (target <= *len + eps && (*len > 1e-12 || target <= eps)) || i == l.len() - 1,
+            None => (target <= *len && *len > 1e-12) || i == l.len() - 1,
         };
         if pick {
             if sp.closed && incoming == Some(false) && i == l.len() - 1 && target + eps >= *len {

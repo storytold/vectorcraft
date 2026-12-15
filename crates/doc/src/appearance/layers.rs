@@ -295,16 +295,18 @@ impl StrokeLayer {
     /// (the profile's end coming in, its start going out), not an end point neither side uses;
     /// positions just before or after the seam stay on their own side.
     pub fn profile_width_at(&self, profile: &WidthProfile, path_t: f64, closed: bool) -> (f64, f64) {
-        let start = if closed { self.profile_start_norm() } else { 0.0 };
-        if start != 0.0 {
+        if closed {
+            let start = self.profile_start_norm();
             let raw = path_t - start;
             let signed = raw - raw.round();
             if signed.abs() <= 1e-12 {
                 let ((bl, br), (al, ar)) = profile.seam_limits();
                 return (bl.max(al), br.max(ar));
             }
-            let u = if signed < 0.0 { (1.0 + signed).min(1.0 - 1e-12) } else { signed.max(1e-12) };
-            return profile.at(u);
+            if start != 0.0 {
+                let u = if signed < 0.0 { (1.0 + signed).min(1.0 - 1e-12) } else { signed.max(1e-12) };
+                return profile.at(u);
+            }
         }
         profile.at(self.profile_t(path_t, closed))
     }

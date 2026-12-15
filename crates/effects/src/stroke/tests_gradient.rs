@@ -698,7 +698,21 @@ fn dash_cap_across_gradient_uses_endpoint_width_across_shifted_seam() {
     assert!(!hard_meshes.is_empty());
     let hard_m = &hard_meshes[0];
     let stride = hard_m.cols as usize + 1;
-    let has_hard_step_rows = (0..hard_m.rows as usize)
-        .any(|r| hard_m.points[r * stride].color.to_hex() == "#000000" && hard_m.points[(r + 1) * stride].color.to_hex() == "#ffffff");
-    assert!(has_hard_step_rows, "hard color edge at 0.53 preserved across mesh rows");
+    let has_hard_step_rows = (1..hard_m.rows as usize - 1).any(|r| {
+        let p0 = &hard_m.points[r * stride];
+        let p1 = &hard_m.points[(r + 1) * stride];
+        let u0 = (p0.p.y + 5.0) / 10.0;
+        let u1 = (p1.p.y + 5.0) / 10.0;
+        p0.color.to_hex() == "#000000" && p1.color.to_hex() == "#ffffff" && u0 <= 0.53 + 1e-6 && u1 >= 0.53 - 1e-6 && (u1 - u0) <= 5e-4
+    });
+    assert!(has_hard_step_rows, "hard color edge at 0.53 preserved at tight row positions across mesh");
+
+    // Across gradient slices use step_limits_at so a singleton 5e-8 before a shifted step does not widen outgoing slices.
+    let mut across_sing = stroke(10.0, StrokeGradientMode::Across);
+    across_sing.profile =
+        Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.0625 - 5e-8, 1.0, 1.0), (0.0625, 1.0, 1.0), (0.0625, 0.4, 0.4), (1.0, 0.4, 0.4)] });
+    across_sing.profile_start = 0.0625;
+    let as_sl = slices(&sq, &across_sing);
+    let out_sl = as_sl.iter().rev().find(|s| s.shape.contains(Point::new(51.0, 0.0))).expect("outgoing slice past (50, 0)");
+    assert!((out_sl.from.distance(out_sl.to) - 4.0).abs() < 0.2, "outgoing slice past step uses 4 pt band, not 7 pt: {:?}", out_sl);
 }

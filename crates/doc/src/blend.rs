@@ -3409,20 +3409,32 @@ fn profile_tuple_weight(tuples: usize) -> usize {
     tuples.saturating_sub(2 * MAX_BLEND_PROFILE_POINTS) / 32
 }
 
-/// Mandatory step-knot tuple count for `p` when shifted/thinned (at most `2 * points.len()`).
+/// Mandatory step-knot tuple count for `p` when shifted/thinned, matching `must_keep_at` (both
+/// coincident steps `<= 1e-12` and close step pairs `<= 1e-9`).
 fn profile_step_tuples(p: &WidthProfile) -> usize {
+    let pts = &p.points;
     let mut n = 0usize;
     let mut i = 0;
-    while i < p.points.len() {
-        let t = p.points[i].0;
-        let mut j = i + 1;
-        while j < p.points.len() && (p.points[j].0 - t).abs() <= 1e-12 {
-            j += 1;
+    while i < pts.len() {
+        let mut end = i;
+        while end + 1 < pts.len() && (pts[end + 1].0 - pts[end].0).abs() <= 1e-9 {
+            end += 1;
         }
-        if j - i > 1 {
-            n += 2;
+        if end > i {
+            // Count each distinct position (`<= 1e-12`) in the cluster, emitting 2 tuples where
+            // knots are coincident at the same position.
+            let mut k = i;
+            while k <= end {
+                let t = pts[k].0;
+                let mut m = k + 1;
+                while m <= end && (pts[m].0 - t).abs() <= 1e-12 {
+                    m += 1;
+                }
+                n += if m - k > 1 { 2 } else { 1 };
+                k = m;
+            }
         }
-        i = j;
+        i = end + 1;
     }
     n
 }
@@ -3439,8 +3451,18 @@ fn appearance_profile_weight(a: &Appearance, b: &Appearance, closure: (StrokeClo
         let ys = if closure.1 == StrokeClosure::Open { 0.0 } else { y.profile_start_norm() };
         let thinned = (xs - ys).abs() > 1e-12 && closure.0 != StrokeClosure::Mixed && closure.1 != StrokeClosure::Mixed;
         let est = if !thinned {
-            // Unshifted/mixed path keeps input positions plus step duplicates.
-            sum.saturating_mul(2)
+            let same_positions = match (&x.profile, &y.profile) {
+                (Some(xp), Some(yp)) => {
+                    xp.points.len() == yp.points.len() && xp.points.iter().zip(&yp.points).all(|(p, q)| (p.0 - q.0).abs() <= 1e-12)
+                }
+                _ => false,
+            };
+            if same_positions {
+                nx
+            } else {
+                // Unshifted/mixed path merging distinct grids keeps both input tables plus step duplicates.
+                sum.saturating_mul(2)
+            }
         } else {
             let mandatory = x.profile.as_ref().map_or(0, profile_step_tuples) + y.profile.as_ref().map_or(0, profile_step_tuples);
             mandatory.saturating_add(MAX_BLEND_PROFILE_POINTS).min(sum.saturating_mul(2))
@@ -7179,8 +7201,14 @@ mod tests {
         let n_zero = Arc::new(Node::path(NodeId(17), sq, ap_zero));
         let half_eps = Lerp::new(&n_eps, &n_zero, (None, None)).at(0.5);
         let st_eps = half_eps.appearance.stroke().unwrap();
-        let dot_w = st_eps.profile_width_at(st_eps.profile.as_ref().unwrap(), 0.0, true);
-        assert!((dot_w.0 - 0.5).abs() < 1e-4 && (dot_w.1 - 0.5).abs() < 1e-4, "5e-10 offset blends to ~0.5 dot factor: {dot_w:?}");
+        let prof_eps = st_eps.profile.as_ref().unwrap();
+        let out_w = prof_eps.at(0.0);
+        assert!((out_w.0 - 0.5).abs() < 1e-4 && (out_w.1 - 0.5).abs() < 1e-4, "5e-10 offset blends outgoing start to ~0.5: {out_w:?}");
+        let dot_w = st_eps.profile_width_at(prof_eps, 0.0, true);
+        assert!(
+            (dot_w.0 - 1.0).abs() < 1e-4 && (dot_w.1 - 1.0).abs() < 1e-4,
+            "closed seam dot at 0 takes wider incoming/outgoing limit (~1.0): {dot_w:?}"
+        );
 
         // Distinct shifted seams 2^-25 apart (~2.98e-8) keep their own step positions (~0.5 halfway).
         let sq2 = PathData::single(SubPath::polyline(
@@ -7254,5 +7282,32 @@ mod tests {
         let cmp_keys = [compound(24, 0.0), compound(25, 0.25)];
         let cmp_steps = blend_steps(&cmp_keys, &spec_many);
         assert!(cmp_steps[0] < 1000 && cmp_steps[0] >= 10, "compound 4096-step blend throttles step count: {cmp_steps:?}");
+
+        // Identical 2,048-knot open lines with zero offset keep all 1,000 steps (no double-grid charge).
+        let open_2048 = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(100.0, 0.0)], false));
+        let pts_2048: Vec<(f64, f64, f64)> = (0..2048).map(|k| (k as f64 / 2047.0, 0.5, 0.5)).collect();
+        let mut ap_2048 = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0);
+        ap_2048.stroke_mut().unwrap().profile = Some(WidthProfile { points: pts_2048 });
+        let n_2048_a = Arc::new(Node::path(NodeId(26), open_2048.clone(), ap_2048.clone()));
+        let n_2048_b = Arc::new(Node::path(NodeId(27), open_2048, ap_2048));
+        assert_eq!(blend_steps(&[n_2048_a, n_2048_b], &spec_many), vec![1000]);
+
+        // 4,096 close pairs spaced 8e-10 apart per key throttle the shifted blend budget just like duplicate steps.
+        let mut close_many = Vec::with_capacity(8192);
+        for k in 0..4096 {
+            let t = (k as f64 + 0.5) / 4096.0;
+            close_many.push((t - 4e-10, 1.0, 1.0));
+            close_many.push((t + 4e-10, 0.25, 0.25));
+        }
+        let close_many_prof = WidthProfile { points: close_many };
+        let make_close_many = |id: u64, start: f64| {
+            let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0);
+            let st = ap.stroke_mut().unwrap();
+            st.profile = Some(close_many_prof.clone());
+            st.profile_start = start;
+            Arc::new(Node::path(NodeId(id), sq2.clone(), ap))
+        };
+        let cm_steps = blend_steps(&[make_close_many(28, 0.0), make_close_many(29, 1.0 / 8192.0)], &spec_many);
+        assert!(cm_steps[0] < 300 && cm_steps[0] >= 10, "4096 close-pair shifted blend throttles tightly: {cm_steps:?}");
     }
 }
