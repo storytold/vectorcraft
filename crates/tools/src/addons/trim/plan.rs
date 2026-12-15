@@ -78,7 +78,7 @@ pub struct Trimmed {
     /// For each subpath of `pieces`, as `cut_ends`: whether its first and its last anchor are where the
     /// trim only divided the path at a crossing (with `join` off), neither a cut nor an end before.
     pub divided_ends: Vec<(bool, bool)>,
-    /// Where cuts were made: the ends of the removed stretches that were not open ends before.
+    /// Where cuts were made: the new ends of the pieces left, where a removed stretch was beside them.
     pub cuts: Vec<Point>,
     /// How many stretches were removed.
     pub count: usize,
@@ -326,25 +326,13 @@ fn trimmed<'a>(
         match left {
             Some(pieces) => {
                 count += marks.iter().filter(|m| **m).count();
-                // An end of a removed stretch is a cut place unless it is one of the subpath's own open
-                // ends: told by its position along this subpath, not by where it lies (the subpath may
-                // come back to its own start, and other subpaths may end there).
-                let ends = |p: &SubPath| (p.anchors.first().map(|a| a.p), p.anchors.last().map(|a| a.p));
-                let gone: Vec<(pt::Span, SubPath)> = spans
-                    .iter()
-                    .zip(&marks)
-                    .filter(|(_, m)| **m)
-                    .map(|(s, _)| (*s, pt::slice(sp, *s)))
-                    .filter(|(_, p)| p.anchors.len() >= 2)
-                    .collect();
-                for ((from, to), g) in &gone {
-                    let (a, b) = ends(g);
-                    cuts.extend(a.filter(|_| !own_end(*from)));
-                    cuts.extend(b.filter(|_| !own_end(*to)));
-                }
-                removed.extend(gone.into_iter().map(|(_, g)| g));
-                for ((from, to), _, first, last) in &pieces {
+                removed.extend(spans.iter().zip(&marks).filter(|(_, m)| **m).map(|(s, _)| pt::slice(sp, *s)).filter(|p| p.anchors.len() >= 2));
+                for ((from, to), p, first, last) in &pieces {
                     cut_ends.push((*first, *last));
+                    // A cut place is where a piece left has a new end: a crossing that loses the
+                    // stretches on both sides leaves no end there.
+                    cuts.extend(p.anchors.first().map(|a| a.p).filter(|_| *first));
+                    cuts.extend(p.anchors.last().map(|a| a.p).filter(|_| *last));
                     // Neither the subpath's own end nor a cut: the trim only divided the path there.
                     divided_ends.push((!*first && !own_end(*from), !*last && !own_end(*to)));
                 }
@@ -478,5 +466,27 @@ mod tests {
         assert!(!kept.too_much.contains(&ids[1]));
         kept.clear();
         assert!(kept.too_much.is_empty() && kept.by_path.is_empty());
+    }
+
+    /// Review #11545: a crossing where a trim removes the stretches on both sides leaves no end, so it
+    /// is no cut place; only the ends of the pieces left count.
+    #[test]
+    fn a_crossing_that_loses_both_sides_is_no_cut_place() {
+        let mut d = Document::new(500.0, 500.0);
+        let l = d.layers[0].id;
+        let line = |a: (f64, f64), b: (f64, f64)| PathData::single(SubPath::polyline(&[Point::new(a.0, a.1), Point::new(b.0, b.1)], false));
+        let mut ids = vec![];
+        for (i, p) in
+            [line((0.0, 100.0), (300.0, 100.0)), line((100.0, 50.0), (100.0, 150.0)), line((200.0, 50.0), (200.0, 150.0))].into_iter().enumerate()
+        {
+            let id = d.alloc_id();
+            d.insert(Some(l), i, Node::path(id, p, Appearance::default_art())).unwrap();
+            ids.push(id);
+        }
+        // Touches the line on both sides of x = 100 and the upright there above and below it.
+        let rect = Pick::Rect(Rect::new(50.0, 90.0, 150.0, 110.0));
+        let t = plan(&d, None, &rect, Limits::COMMAND, &mut Stretches::default()).unwrap();
+        let cuts: Vec<Point> = t.iter().flat_map(|t| t.cuts.iter().copied()).collect();
+        assert!(!cuts.is_empty() && cuts.iter().all(|p| p.distance(Point::new(200.0, 100.0)) < 1e-6), "only x = 200 keeps an end: {cuts:?}");
     }
 }

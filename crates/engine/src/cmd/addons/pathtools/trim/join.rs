@@ -333,8 +333,10 @@ pub(super) fn index_fits(d: &Document, at: &[Point], budget: usize) -> bool {
 pub(super) struct Welded {
     /// The paths left that took part in a join.
     pub kept: Vec<NodeId>,
-    /// Each join of two paths: (the path kept, the path joined into it).
-    pub merged: Vec<(NodeId, NodeId)>,
+    /// Each join in turn, by the ends it joined: (`keep`, `other`). `keep`'s subpath takes the result
+    /// (one lower when `other` was a lower subpath of the same path); `other`'s subpath goes, the
+    /// subpaths after it on its path moving down one; the two ends of one subpath close it.
+    pub merged: Vec<(End, End)>,
     /// How many joins.
     pub count: usize,
     /// A limit stopped the joining; the ends not reached stay open.
@@ -390,6 +392,10 @@ pub(super) fn weld(
         for &p in at {
             // Each join takes two ends away from this place, so the loop ends.
             loop {
+                // With every new end joined there is nothing left to look for.
+                if new.is_empty() {
+                    break 'passes;
+                }
                 let Some(here) = ends.at(p, limits.scanned) else {
                     out.limited = true;
                     break 'passes;
@@ -464,8 +470,8 @@ pub(super) fn weld(
                     } else if !out.kept.contains(&other.0) {
                         out.kept.push(other.0);
                     }
-                    out.merged.push((keep.0, other.0));
                 }
+                out.merged.push((keep, other));
                 // Where the ends met: the first anchor of a subpath that closed, else the last anchor
                 // `keep`'s subpath had, in the subpath that took the result.
                 let junction = match (keep.0 == other.0, keep.1.cmp(&other.1)) {

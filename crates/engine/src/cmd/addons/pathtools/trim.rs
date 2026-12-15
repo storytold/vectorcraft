@@ -4,7 +4,7 @@
 //! be edited, selected or not. What it removes is worked out by
 //! [`vectorcraft_tools::addons::trim::plan`], which the tool also uses to show it beforehand.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
@@ -198,22 +198,42 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
                     });
                 }
             }
+            // The subpaths that carry selection, before any join: each subpath of a path selected
+            // itself or through a selected compound path or group. A join passes it on only with the
+            // subpath it joins.
+            let mut carriers: HashMap<NodeId, HashSet<usize>> = HashMap::new();
+            for id in selected_ids.iter().chain(&held) {
+                if let Some(pd) = d.node(*id).and_then(|n| n.path_data()) {
+                    carriers.insert(*id, (0..pd.subpaths.len()).collect());
+                }
+            }
             welded = join::weld(d, root, &cuts, std::mem::take(&mut new_ends), divided, rule, join::Limits::TRIM)?;
             // A path a join changed has its anchors numbered anew: what was direct-selected on it goes,
             // Align's key anchor included.
             for id in &welded.changed {
                 sel.select_path_whole(*id);
             }
-            // A path that took in a selected one is selected in its place.
+            // A path that took in a subpath carrying selection is selected in its place.
             for (keep, other) in &welded.merged {
-                if !selected_ids.contains(other) && !held.contains(other) {
+                let mut take = |n: NodeId, si: usize| carriers.get_mut(&n).is_some_and(|c| c.remove(&si));
+                let carried = take(other.0, other.1) | take(keep.0, keep.1);
+                // `other`'s subpath went (unless the subpath closed on itself): those after it on its
+                // path move down one. Only that path's own subpaths are gone through.
+                if (keep.0, keep.1) != (other.0, other.1)
+                    && let Some(c) = carriers.get_mut(&other.0)
+                {
+                    *c = c.iter().map(|si| if *si > other.1 { si - 1 } else { *si }).collect();
+                }
+                let at = if keep.0 == other.0 && other.1 < keep.1 { keep.1 - 1 } else { keep.1 };
+                if !carried {
                     continue;
                 }
-                // Inside a selected compound path the path is selected with it already.
-                if within_selected(d, &selected_ids, *keep) {
-                    held.insert(*keep);
-                } else if selected_ids.insert(*keep) {
-                    joining.push(*keep);
+                carriers.entry(keep.0).or_default().insert(at);
+                // Inside a selected compound path or group the path is selected with it already.
+                if within_selected(d, &selected_ids, keep.0) {
+                    held.insert(keep.0);
+                } else if selected_ids.insert(keep.0) {
+                    joining.push(keep.0);
                 }
             }
             // What a join took away is gone from the selection and the result.

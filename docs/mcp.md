@@ -20424,11 +20424,13 @@ Commands:
   the same appearance, opacity and blending mode (for a member of a compound path, the compound path's, which is what
   is drawn). Only editable paths in scope take part, as for the trim, and with a locked artboard in the document a
   path in an object an earlier join of the trim changed is checked again before it joins (a join can move a path onto
-  a locked artboard). A path that takes in a selected path, or a piece of one (also one selected through the compound
-  path or group it is in), is selected in its place. The joining is part of the trim's undo step. Its work is bounded:
-  the open ends near the cut places are gathered once per trim by position, and a trim joins at no more than 4,000
-  places, makes no more than 1,000 joins, compares no more than 100,000 pairs of ends (every pair looked at, also two
-  too far apart to join), looks at no more than 1,000,000 ends near the cut places (those it gathers, a locked path's
+  a locked artboard). A path that takes in a subpath of a selected path, or a piece of one (also one selected through
+  the compound path or group it is in), is selected in its place; the selection goes on only with the subpath that
+  carries it. The joining is part of the trim's undo step. Its work is bounded: the open ends near the cut places
+  (where a piece the trim leaves has a new end) are gathered once per trim by position, and a trim joins at no more
+  than 4,000 places, makes no more than 1,000 joins, compares no more than 100,000 pairs of ends (every pair looked
+  at, also two too far apart to join), looks at no more than 1,000,000 ends near the cut places (those it gathers, a
+  locked path's
   included, and those each lookup reads count, and each stops before going past it; finding them walks the drawing's
   paths once, as the trim does) and walks no more than 1,000,000 ends putting joined paths back into its index (two
   for each subpath of both paths, far ones included, checked before each join). Two ends join only when they lie

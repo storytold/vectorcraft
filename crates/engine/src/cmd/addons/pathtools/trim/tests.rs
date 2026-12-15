@@ -1763,3 +1763,37 @@ fn an_end_at_the_edge_of_reach_across_a_cell_edge_joins() {
     assert_eq!(w.count, 1, "{w:?}");
     assert!(d.node(old).is_some() != d.node(cut).is_some(), "one path is left");
 }
+
+/// Review #11545: once every new end has joined, no further lookup is made, so a budget that the
+/// joins fit in does not report a limit.
+#[test]
+fn no_lookup_is_made_once_no_new_end_is_left() {
+    let mut s = session();
+    let cut = line(&mut s, &[(-100.0, 0.0), (0.0, 0.0)], false);
+    line(&mut s, &[(0.0, 0.0), (100.0, 0.0)], false);
+    line(&mut s, &[(0.0, 0.0), (0.0, 100.0)], false);
+    let mut d: vectorcraft_doc::Document = (*s.doc().unwrap().doc).clone();
+    let rule = super::join::join_rule(&json!({"joinEnds": true})).unwrap().unwrap();
+    let at = [craft_geom::Point::new(0.0, 0.0)];
+    let new: std::collections::HashSet<super::join::End> = [(cut, 0, false)].into_iter().collect();
+    // The index finds three ends, the first lookup reads them: six; the join takes the only new end.
+    let limits = super::join::Limits { scanned: 7, ..super::join::Limits::TRIM };
+    let w = super::join::weld(&mut d, None, &at, new, Default::default(), rule, limits).unwrap();
+    assert_eq!(w.count, 1, "{w:?}");
+    assert!(!w.limited, "nothing was left to join: {w:?}");
+}
+
+/// Review #11545: selection goes with the subpath that carries it. A selected line joins one
+/// subpath of A; A's other subpath, which took in nothing selected, then joins B: B is not selected.
+#[test]
+fn selection_follows_only_the_subpath_that_carries_it() {
+    let mut s = session();
+    let h = line(&mut s, &[(0.0, 100.0), (200.0, 100.0)], false);
+    let a = NodeId(s.execute("path.create", &json!({"anchors": [], "d": "M100 0 L100 100 M0 300 L200 300"})).unwrap()["id"].as_u64().unwrap());
+    let b = line(&mut s, &[(100.0, 200.0), (100.0, 300.0)], false);
+    s.execute("select.set", &json!({"ids": [h.0]})).unwrap();
+    let r = s.execute(TRIM, &json!({"rect": [150, 90, 10, 220], "joinEnds": true})).unwrap();
+    assert_eq!(r["joined"], json!(2), "{r}");
+    assert!(!exists(&s, h) && exists(&s, a) && exists(&s, b), "{r}");
+    assert_eq!(s.doc().unwrap().selection.objects, [a]);
+}
