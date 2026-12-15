@@ -37,7 +37,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Print Preview",
             [],
             None,
-            "{preset?: name (as print.setup's: its settings instead of the document's), settings?: {…settings of print.setup} (over the document's or the preset's), includeArtboardFill?: true (each artboard's background color prints behind its art; false leaves it out)} → {pages (copies included), sheets: [{artboard (0-based; null with artboards ignored), tile? (1-based), ink? (separations), width, height (pt, the page), orientation, scale: [width %, height %], transform: [a, b, c, d, e, f] (document space → the page, pt, y down), area: [x0, y0, x1, y1] (the document region the page prints), trim: [x0, y0, x1, y1] (the artboard on the page; with copies per sheet, the box around every copy's), copies?: [[x0, y0, x1, y1]…] (copies per sheet: each copy's artboard on the page, across then down), copyOffsets?: [[dx, dy]…] (each copy's offset from the first, in page axes and points, in the same order as copies), imageable: [x0, y0, x1, y1] (the imageable area on the page)}] (one copy, in order), ppd?: {path, nickname, pageSize, label, width, height, edges: [left, top, right, bottom] (pt the device can't print; null: the margin), languageLevel, resolution: [x, y] (dpi)} (the PPD's paper, when the settings name one), tiles: [{artboard, columns, rows, printed: [1-based tiles], tiles: [[x0, y0, x1, y1]…] (document space)}], inks: [{name, spot, print, frequency, angle}] (separations: the plates), documentInks: [{name, spot, print, frequency, angle, convertToProcess?: true (a spot ink printing as process, with no plate)}] (separations: every ink of the document), warnings (art larger than the imageable area, type that prints in the fallback font, type that doesn't fit its frame, options not applied yet…), settings, layout: {settings (resolved paper settings), imageable: [left, top, right, bottom] | null (resolved unprintable edges, pt)} (one paper snapshot for artwork and marks)} without printing",
+            "{preset?: name (as print.setup's: its settings instead of the document's), settings?: {…settings of print.setup} (over the document's or the preset's), includeArtboardFill?: true (each artboard's background color prints behind its art; false leaves it out), format?: pdf (default) | postscript (for output-specific setting notes)} → {pages (copies included), sheets: [{artboard (0-based; null with artboards ignored), tile? (1-based), ink? (separations), width, height (pt, the page), orientation, scale: [width %, height %], transform: [a, b, c, d, e, f] (document space → the page, pt, y down), area: [x0, y0, x1, y1] (the document region the page prints), trim: [x0, y0, x1, y1] (the artboard on the page; with copies per sheet, the box around every copy's), copies?: [[x0, y0, x1, y1]…] (copies per sheet: each copy's artboard on the page, across then down), copyOffsets?: [[dx, dy]…] (each copy's offset from the first, in page axes and points, in the same order as copies), imageable: [x0, y0, x1, y1] (the imageable area on the page)}] (one copy, in order), ppd?: {path, nickname, pageSize, label, width, height, edges: [left, top, right, bottom] (pt the device can't print; null: the margin), languageLevel, resolution: [x, y] (dpi)} (the PPD's paper, when the settings name one), tiles: [{artboard, columns, rows, printed: [1-based tiles], tiles: [[x0, y0, x1, y1]…] (document space)}], inks: [{name, spot, print, frequency, angle}] (separations: the plates), documentInks: [{name, spot, print, frequency, angle, convertToProcess?: true (a spot ink printing as process, with no plate)}] (separations: every ink of the document), warnings (art larger than the imageable area, type that prints in the fallback font, type that doesn't fit its frame, options not applied yet…), settings, layout: {settings (resolved paper settings), imageable: [left, top, right, bottom] | null (resolved unprintable edges, pt)} (one paper snapshot for artwork and marks)} without printing",
             has_doc,
             preview
         ),
@@ -324,6 +324,7 @@ fn preview_layout(s: &Session, p: &Value, cache: Option<&mut PreviewArtCache>) -
     const C: &str = "print.preview";
     let state = s.doc()?;
     let doc = &state.doc;
+    let postscript = to_postscript(C, p.get("format"), None)?;
     let set = preset_or_saved(C, s, doc, p)?;
     super::printadvanced::flattener(C, &set, &s.prefs.flattener_presets)?;
     let include_fill = super::fileio::include_artboard_fill(p).map_err(|e| bad(C, e))?;
@@ -335,7 +336,7 @@ fn preview_layout(s: &Session, p: &Value, cache: Option<&mut PreviewArtCache>) -
     let _reads = full.use_prepared_placed_reads();
     let filled = include_fill.then(|| full.with_artboard_fills(0..full.artboards.len())).flatten();
     let doc = filled.as_ref().unwrap_or(&full);
-    let mut pv = vectorcraft_pdf::preview(doc, &laid).map_err(|e| pdf_error(C, e))?;
+    let mut pv = vectorcraft_pdf::preview_for_output(doc, &laid, postscript).map_err(|e| pdf_error(C, e))?;
     pv.setting_notes.extend(super::printadvanced::bitmap_notes(C, doc, &laid)?);
     let bitmap = laid.advanced.print_as_bitmap && laid.output.mode == vectorcraft_pdf::OutputMode::Composite;
     let (mut warnings, typed) = art_warnings(&full, laid.print_layers, &areas(&pv), bitmap);
@@ -470,13 +471,13 @@ pub(super) fn fallback_warnings(fallbacks: &super::fonts::PrintedFallbacks) -> V
 
 const PRINT: &str = "file.print";
 
-/// Whether `file.print` writes PostScript: `format`, else a `.ps` path.
-fn to_postscript(p: &Value) -> Result<bool> {
-    match str_param(p, "format") {
-        None => Ok(str_param(p, "path").is_some_and(|path| extension(path) == "ps")),
-        Some("postscript") => Ok(true),
-        Some("pdf") => Ok(false),
-        Some(f) => Err(bad(PRINT, format!("format `{f}`: pdf or postscript"))),
+/// Whether to use PostScript. A named format takes precedence over the path's `.ps` suffix.
+pub fn to_postscript(cmd: &str, format: Option<&Value>, path: Option<&str>) -> Result<bool> {
+    match format {
+        None | Some(Value::Null) => Ok(path.is_some_and(|path| extension(path) == "ps")),
+        Some(Value::String(f)) if f == "postscript" => Ok(true),
+        Some(Value::String(f)) if f == "pdf" => Ok(false),
+        Some(f) => Err(bad(cmd, format!("format `{}`: pdf or postscript", super::fileio::dxf::text(f)))),
     }
 }
 
@@ -515,7 +516,7 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(path) = str_param(p, "path") {
         super::fileio::check_not_lossy_overwrite(s.doc()?, path, p, PRINT)?;
     }
-    let postscript = to_postscript(p)?;
+    let postscript = to_postscript(PRINT, p.get("format"), str_param(p, "path"))?;
     let spooler_copies = switch_or(p, "spoolerCopies", false, PRINT)?;
     if spooler_copies && (postscript || str_param(p, "path").is_some()) {
         return Err(bad(PRINT, "spoolerCopies is for a PDF that goes to a print queue: a file holds every copy"));
@@ -633,15 +634,14 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
         PrintDataFormat::Binary => DataFormat::Binary,
     });
     let transparency_warning = if !bitmap {
-        let transparent =
-            tile_images || doc.layers.iter().any(|l| l.shows_transparency()) || placed_art_shows_transparency(doc, &FlattenOptions::default());
+        let selected = select_print_layers(doc, set.print_layers);
+        let transparent = tile_images
+            || selected.layers.iter().any(|l| l.shows_transparency())
+            || placed_art_shows_transparency(&selected, &FlattenOptions::default());
         transparent.then(|| "transparency is flattened into opaque art and images (PostScript has none): see flattenerPreset".to_string())
     } else {
         None
     };
-    if !set.color.profile.trim().is_empty() && set.output.mode == vectorcraft_pdf::OutputMode::Composite {
-        setting_notes.push("the printer profile converts the colours of PDF output: PostScript prints the document's colours".to_string());
-    }
     let flatness = (!set.graphics.auto_flatness).then_some(set.graphics.flatness);
     let fonts = match set.graphics.fonts {
         vectorcraft_pdf::FontDownload::None => PrintFonts::Resident,
