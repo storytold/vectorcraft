@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
 // PLAN: assumed the framework paths below (craft::text::ui re-exports, craft_ui widgets and runtime, craft::font_manager).
-use craft::behavior::EditEvent;
+use craft::behavior::{EditEvent, Mixed, Preview};
 use craft::font_manager::axes::{FontAxis, NamedInstance};
 use craft::font_manager::picker::{FilterLayout, FontScript};
 use craft::keymap::CommandRef;
@@ -51,7 +51,7 @@ pub(crate) fn text_style(app: &VectorcraftApp) -> Option<(CharStyle, vectorcraft
     let state = app.session.active()?;
     // Hover changes the canvas, but the picker compares its next row click against the committed font. The
     // range is clamped to that document's text too, which a preview's reflow of a threaded story shortens.
-    let doc = state.interaction.as_ref().filter(|_| app.font_preview_owner.is_some()).map_or(&state.doc, |preview| &preview.doc);
+    let doc = character_field_doc(app, state);
     if let Some((id, a, b)) = editing_in(app, doc)
         && let Some(NodeKind::Text(t)) = doc.node(id).map(|n| &n.kind)
     {
@@ -61,6 +61,10 @@ pub(crate) fn text_style(app: &VectorcraftApp) -> Option<(CharStyle, vectorcraft
     Some((t.first_style(), t.para_at(0).clone()))
 }
 
+fn character_field_doc<'a>(app: &VectorcraftApp, state: &'a DocState) -> &'a vectorcraft_doc::Document {
+    state.interaction.as_ref().filter(|_| font_menu::owns_preview(app)).map_or(&state.doc, |preview| &preview.doc)
+}
+
 /// The character style [`font_menu::font_fields`] shows: [`text_style`]'s, or, during a wheel run over them, the
 /// style the selected characters have in the notch's preview, which can move them on to the next frame of their
 /// story. The family picker cancels a wheel run whose field is given a family other than the run's first or latest.
@@ -68,7 +72,7 @@ pub(crate) fn text_style(app: &VectorcraftApp) -> Option<(CharStyle, vectorcraft
 pub(crate) fn font_field_style(app: &VectorcraftApp) -> Option<CharStyle> {
     let preview = || {
         let state = app.session.active()?;
-        let run = state.interaction.as_ref().filter(|it| it.label == font_menu::PREVIEW_LABEL && app.font_preview_owner.is_none())?;
+        let run = state.interaction.as_ref().filter(|it| it.label == font_menu::PREVIEW_LABEL && !font_menu::owns_preview(app))?;
         // At a caret the run sets the whole frame, so the characters left there have its style.
         let (id, a, _) = editing_in(app, &run.doc).filter(|&(_, a, b)| b > a)?;
         let story = run.doc.story_of(id);
@@ -228,11 +232,12 @@ fn each_style(app: &VectorcraftApp, mut f: impl FnMut(&vectorcraft_doc::TextObje
     let Some(st) = app.session.active() else {
         return;
     };
-    let text = |id: NodeId| match st.doc.node(id).map(|n| &n.kind) {
+    let doc = character_field_doc(app, st);
+    let text = |id: NodeId| match doc.node(id).map(|n| &n.kind) {
         Some(NodeKind::Text(t)) => Some(t),
         _ => None,
     };
-    if let Some((id, a, b)) = text_editing(app) {
+    if let Some((id, a, b)) = editing_in(app, doc) {
         let Some(t) = text(id) else {
             return;
         };
@@ -251,7 +256,7 @@ fn each_style(app: &VectorcraftApp, mut f: impl FnMut(&vectorcraft_doc::TextObje
             None => each_paragraph_run(t, Some((a, b)), |para, style, inline| f(t, para, style, inline)),
         }
     } else {
-        for t in selected_story_texts(app) {
+        for t in story_frames(st).iter().filter_map(|id| text(*id)) {
             each_paragraph_run(t, None, |para, style, inline| f(t, para, style, inline));
         }
     }
@@ -388,12 +393,13 @@ fn character_target(app: &VectorcraftApp, caret: bool) -> Option<(u64, u64, u64,
     // whether a drag or Select All, whose end lies past the text, selected them.
     let o = app.session.tool_options();
     let offset = |k: &str| o.get(k).and_then(Value::as_u64).map_or(0, |v| v as usize);
-    let editing = text_editing(app).map(|(id, a, b)| {
+    let doc = character_field_doc(app, st);
+    let editing = editing_in(app, doc).map(|(id, a, b)| {
         let (a, b, len) = if unapplied_typing(app, st) {
             let (a, b) = (offset("start"), offset("end"));
             pending_text_len(st, id).map_or((a, b, None), |len| (a.min(len), b.min(len), Some(len)))
         } else {
-            let len = st.doc.node(id).and_then(|node| match &node.kind {
+            let len = doc.node(id).and_then(|node| match &node.kind {
                 NodeKind::Text(t) => Some(vectorcraft_text::edit::runs_len(&t.runs)),
                 _ => None,
             });
@@ -480,11 +486,13 @@ fn set_kerning(app: &mut VectorcraftApp, value: Value) {
 /// The kerning at the caret, in 1/1000 em, using the layout the canvas draws: the pair before it,
 /// or at the start of a line the space before the character after it.
 fn caret_kerning(app: &mut VectorcraftApp) -> Option<(f64, bool)> {
-    let (id, a, b) = text_editing(app)?;
+    let state = app.session.active()?;
+    let doc = character_field_doc(app, state);
+    let (id, a, b) = editing_in(app, doc)?;
     if a != b {
         return None;
     }
-    let NodeKind::Text(t) = &app.session.active()?.doc.node(id)?.kind else { return None };
+    let NodeKind::Text(t) = &doc.node(id)?.kind else { return None };
     let text = t.plain_text();
     let (target, before) = vectorcraft_text::edit::caret_kerning_target(&text, a)?;
     let start = target.start;
@@ -495,7 +503,6 @@ fn caret_kerning(app: &mut VectorcraftApp) -> Option<(f64, bool)> {
     if let Some(v) = style.kerning {
         return Some((v, false));
     }
-    let state = app.session.active()?;
     let key = (state.uid, state.revision, id, a);
     // PLAN: assumed app.canvas.caret_kerning: Option<((u64, u64, NodeId, usize), f64)> (ty.S18).
     if let Some((cached_key, value)) = app.canvas.caret_kerning
@@ -1150,7 +1157,7 @@ fn axis_values(app: &VectorcraftApp) -> (Option<Vec<AxisSetting>>, Vec<[u8; 4]>)
 pub(crate) fn values(app: &mut VectorcraftApp) -> CharacterValues {
     let single = |v: Option<f64>| v.map(|v| v as f32);
     let mode = shared(app, |s| (s.optical_kerning, s.kerning));
-    let at_caret = if text_editing(app).is_some_and(|(_, a, b)| a == b) { caret_kerning(app) } else { None };
+    let at_caret = caret_kerning(app);
     let optical = mode.is_some_and(|(optical, _)| optical);
     let (kerning, auto_kerning) = match at_caret {
         Some((v, true)) => (Some(if optical { Kerning::Optical } else { Kerning::Metrics }), Some(v as f32)),
@@ -1302,6 +1309,14 @@ fn apply_character_event(app: &mut VectorcraftApp, event: EditEvent<CharacterCha
         }
         return;
     }
+    // Style navigation is local to the list. Only an accepted choice edits the document, even with previews off.
+    let event = match event {
+        EditEvent::Begin { before: Mixed::Same(CharacterChange::Style(_)), .. }
+        | EditEvent::Update { value: CharacterChange::Style(_), .. }
+        | EditEvent::Cancel { before: Some(Mixed::Same(CharacterChange::Style(_))), .. } => return,
+        EditEvent::Commit { before, after: after @ CharacterChange::Style(_), .. } => EditEvent::set(before, after, tl!("Style").into(), None),
+        event => event,
+    };
     apply_event(app, &event, &EditPath::Scope, &mut |app, change, _| apply(app, change));
 }
 
@@ -1336,6 +1351,7 @@ pub(crate) fn controls(app: &mut VectorcraftApp, ui: &mut Ui, rows: CharacterRow
         .rows(rows)
         .font_picker(source)
         .axes_layout(AxesLayout::Button)
+        .preview_font_choices(app.session.prefs.font_preview)
         .anti_alias_methods(&ANTI_ALIAS_METHODS)
         .edit_target(target);
     if let Some(languages) = &languages {
@@ -1346,9 +1362,16 @@ pub(crate) fn controls(app: &mut VectorcraftApp, ui: &mut Ui, rows: CharacterRow
     }
     let out = controls.show(ui);
     hold.store(app, &before);
-    let CharacterControlsOutput { picker, preview_family, preview_style, edits, .. } = out;
+    let CharacterControlsOutput { picker, preview_family, preview_style, size_picker, preview_size, style_picker, preview_face_style, edits, .. } =
+        out;
     if let Some(owner) = picker {
         font_menu::apply_preview(app, owner, preview_family, preview_style.as_deref());
+    }
+    if let Some(owner) = size_picker {
+        font_menu::apply_style_preview(app, owner, preview_size.map(|size| json!({"size": number(size)})));
+    }
+    if let Some(owner) = style_picker {
+        font_menu::apply_style_preview(app, owner, preview_face_style.map(|style| json!({"style": style})));
     }
     for event in edits {
         apply_character_event(app, event);
@@ -1763,7 +1786,18 @@ fn size_field(app: &mut VectorcraftApp, ui: &mut Ui, name: &'static str) {
         })
         .collect();
     let mut size = shared_effective(app, |s| s.size);
-    let out = NumberField::length(name, Bind::bound(&mut size), lengths).range(0.1..=1296.0).presets(&presets).edit_target(&target).show(ui);
+    let out = NumberField::length(name, Bind::bound(&mut size), lengths)
+        .range(0.1..=1296.0)
+        .presets(&presets)
+        .preview_presets(app.session.prefs.font_preview)
+        .edit_target(&target)
+        .show(ui);
+    let preview = match out.preset_preview {
+        Preview::Shows(NumberPick::Number(size)) => Preview::Shows(json!({"size": size})),
+        Preview::Ended | Preview::Shows(_) => Preview::Ended,
+        _ => Preview::Unchanged,
+    };
+    font_menu::apply_style_preview(app, out.edit.response.id, preview);
     apply_edits(app, &out.edit, EditPath::Scope, |app, value, _| {
         if let Some(v) = value {
             style(app, json!({ "size": v }));

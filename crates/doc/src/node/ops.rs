@@ -626,7 +626,16 @@ impl Node {
             }
             NodeKind::Blend { children, spec } => {
                 let b = children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, c.visual(symbols)));
-                let o = crate::live::max_outset(children, symbols);
+                let mut o = crate::live::max_outset(children, symbols);
+                // A key that is a single point takes the strokes of the object it pairs with, so the
+                // steps next to it, and those placed on the spine, draw those strokes past it.
+                let b = children.windows(2).fold(b, |acc, w| match w {
+                    [x, y] => {
+                        o = o.max(crate::blend::point_pair_pad(x, y, symbols));
+                        craft_geom::union_opt(acc, crate::blend::point_pair_reach(x, y, symbols))
+                    }
+                    _ => acc,
+                });
                 craft_geom::union_opt(b, spec.spine.as_ref().and_then(|s| s.bounds()).map(|r| r.inflate(o, o)))
             }
             NodeKind::Envelope { content, .. } => {

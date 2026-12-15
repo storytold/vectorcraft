@@ -1397,6 +1397,100 @@ fn the_shear_field_shows_the_error_for_an_angle_with_no_shear() {
     }
 }
 
+/// Types `first` into the number field `name`, checks that it shows in the document, then empties the field, types
+/// `then` (nothing when empty) and presses Enter: the document is as it was, with no preview open and no undo step.
+fn a_field_puts_back(app: VectorcraftApp, name: &str, first: &str, then: &str) {
+    use egui::{Key, Modifiers};
+    let before = app.session.doc().unwrap().doc.clone();
+    let steps = undo_depth(&app);
+    let mut p = panel(app);
+    p.click_role(name, craft::ui::contract::Role::SPIN_BUTTON);
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text(first);
+    assert_ne!(*p.app().session.doc().unwrap().doc, *before, "{name}: {first} shows as it is typed");
+    p.key(Key::A, Modifiers::COMMAND);
+    p.key(Key::Backspace, Modifiers::NONE);
+    assert_eq!(*p.app().session.doc().unwrap().doc, *before, "{name}: blank restores before commit");
+    p.type_text(then);
+    p.key(Key::Enter, Modifiers::NONE);
+    let app = p.app();
+    assert!(!app.session.in_interaction(), "{name}: {first}, then {then:?}: no preview is open");
+    assert_eq!(*app.session.doc().unwrap().doc, *before, "{name}: {first}, then {then:?}: the document is as it was");
+    assert_eq!(undo_depth(&app), steps, "{name}: {first}, then {then:?}: no undo step");
+}
+
+/// Rotate and the two Shear fields put the art back when a value that showed is replaced by a blank field, and Shear also
+/// when it is replaced by 0°.
+#[test]
+fn rotate_and_shear_put_the_art_back_when_left_blank_or_at_0() {
+    for (name, then) in [("Rotate", ""), ("Shear", ""), ("Shear", "0"), ("Vertical Shear", ""), ("Vertical Shear", "0")] {
+        a_field_puts_back(shear_app(), name, "5", then);
+    }
+}
+
+/// A field's own rollback keeps typing in the same gesture. Shear also treats zero as a cleared preview.
+#[test]
+fn rotate_and_shear_accept_replacement_after_clearing_their_preview() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    for (name, command, axis) in
+        [("Rotate", "object.rotate", "horizontal"), ("Shear", "object.shear", "horizontal"), ("Vertical Shear", "object.shear", "vertical")]
+    {
+        for zero in [false, true] {
+            if zero && name == "Rotate" {
+                continue;
+            }
+            let app = shear_app();
+            let original = app.session.doc().unwrap().doc.clone();
+            let depth = undo_depth(&app);
+            let mut p = panel(app);
+            p.click_role(name, Role::SPIN_BUTTON);
+            p.key(Key::A, Modifiers::COMMAND);
+            p.type_text("25");
+            let gesture = *p.app().edit_previews.keys().next().unwrap();
+            let first = p.app().selection_box().unwrap();
+            let params = |angle| {
+                if name == "Rotate" {
+                    json!({"angle": angle, "absolute": true, "origin": [150, 70]})
+                } else {
+                    json!({"angle": angle, "axis": axis, "origin": [150, 70]})
+                }
+            };
+            let mut expected_first = shear_app();
+            expected_first.run(command, params(25)).unwrap();
+            assert_eq!(first, expected_first.selection_box().unwrap(), "{name}: 25 previews before clearing");
+            assert_ne!(*p.app().session.doc().unwrap().doc, *original, "{name}: 25 previews");
+            assert_eq!(undo_depth(&p.app()), depth);
+            p.key(Key::A, Modifiers::COMMAND);
+            p.key(Key::Backspace, Modifiers::NONE);
+            if zero {
+                p.type_text("0");
+            }
+            assert_eq!(*p.app().session.doc().unwrap().doc, *original, "{name}: clear restores immediately");
+            assert_eq!(undo_depth(&p.app()), depth);
+            p.frame();
+            if zero {
+                p.key(Key::A, Modifiers::COMMAND);
+            }
+            p.type_text("40");
+            let replacement = p.app().selection_box().unwrap();
+            assert_ne!(replacement, first, "{name}: replacement changes the preview before Enter");
+            let mut expected = shear_app();
+            expected.run(command, params(40)).unwrap();
+            assert_eq!(replacement, expected.selection_box().unwrap(), "{name}: replacement uses the original artwork");
+            assert!(p.app().session.in_interaction());
+            assert!(p.app().edit_previews.contains_key(&gesture), "{name}: replacement keeps the gesture");
+            assert_eq!(undo_depth(&p.app()), depth);
+            p.key(Key::Enter, Modifiers::NONE);
+            assert_eq!(p.app().selection_box().unwrap(), replacement);
+            assert_eq!(undo_depth(&p.app()), depth + 1);
+            assert!(!p.app().session.in_interaction());
+            p.app().run("edit.undo", json!({})).unwrap();
+            assert_eq!(*p.app().session.doc().unwrap().doc, *original, "{name}: one Undo restores the original");
+        }
+    }
+}
+
 /// An asymmetric path selected with the top-left reference point at (30, 40).
 fn vertical_shear_app() -> (VectorcraftApp, vectorcraft_doc::NodeId) {
     let mut app = new_app();

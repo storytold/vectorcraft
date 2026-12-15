@@ -573,6 +573,7 @@ struct Measured {
     painted: [Option<Option<Rect>>; 2],
     /// [`selected_part_boxes`].
     part_boxes: Option<std::sync::Arc<[(NodeId, Rect)]>>,
+    lone_anchors: Option<ScopedAnchors>,
     /// [`selects_behind_at`]'s last answer, with the point and settings it was for.
     behind: Option<(BehindKey, bool)>,
     /// The last guide point used by Selection's pointer, cursor, or press at the same position.
@@ -580,6 +581,7 @@ struct Measured {
 }
 
 type HoverPoint = Option<(Point, &'static str)>;
+type ScopedAnchors = (Option<NodeId>, std::sync::Arc<[(NodeId, Point)]>);
 
 struct MeasuredHoverPoint {
     key: HoverPointKey,
@@ -680,6 +682,7 @@ impl PreviewMemo {
             raster_art: HashMap::new(),
             painted: [None, None],
             part_boxes: None,
+            lone_anchors: None,
             behind: None,
             hover_point: None,
         };
@@ -773,6 +776,21 @@ fn painted_bounds(cx: &ToolContext) -> Option<Rect> {
 /// ([`crate::direct::over_selected_part`]).
 pub(crate) fn selected_part_boxes(cx: &ToolContext, measure: impl FnOnce() -> std::sync::Arc<[(NodeId, Rect)]>) -> std::sync::Arc<[(NodeId, Rect)]> {
     remembered(cx, |m| &mut m.part_boxes, measure)
+}
+
+/// The positions of anchors on one-point subpaths, sorted by x for a small hover search.
+pub(crate) fn lone_anchors(cx: &ToolContext, read: impl FnOnce() -> std::sync::Arc<[(NodeId, Point)]>) -> std::sync::Arc<[(NodeId, Point)]> {
+    remembered(
+        cx,
+        |m| {
+            if m.lone_anchors.as_ref().is_some_and(|(scope, _)| *scope != cx.isolation) {
+                m.lone_anchors = None;
+            }
+            &mut m.lone_anchors
+        },
+        || (cx.isolation, read()),
+    )
+    .1
 }
 
 /// [`selection_box`] while the canvas shows it (View › Show Bounding Box, and no anchors selected
@@ -2157,11 +2175,12 @@ impl Tool for SelectionTool {
         if selected_source_hit(cx, p).is_some() {
             return Cursor::SelectionMove;
         }
-        if let Some(h) = hit_test(cx.doc, p, cx.selection_hit_options()) {
-            if selected_under(cx, &h, h.top_object(cx.isolation)).is_some() || m.alt {
-                return Cursor::SelectionMove;
-            }
-            return Cursor::Arrow;
+        // A plain arrow is the same over art and empty space when nothing is selected.
+        if (m.alt || !cx.selection.objects.is_empty())
+            && let Some(h) = hit_test(cx.doc, p, cx.selection_hit_options())
+            && (selected_under(cx, &h, h.top_object(cx.isolation)).is_some() || m.alt)
+        {
+            return Cursor::SelectionMove;
         }
         Cursor::Arrow
     }
