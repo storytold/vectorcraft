@@ -158,6 +158,57 @@ fn profile_at(
     w
 }
 
+/// Checks whether any capped dash/dot center in `[s_nr - win, s_nr + win]` along `seg` reaches `p`.
+fn cap_window_hits(
+    (pr, ps): (&WidthProfile, f64),
+    (seg, seg_len, before, total, closed): (PathSeg, f64, f64, f64, bool),
+    (nr_t, p, win): (f64, Point, f64),
+    (half_cap, tol): (f64, f64),
+) -> bool {
+    let hits_at = |local_s: f64| {
+        let local_s = local_s.clamp(0.0, seg_len);
+        let frac = ((before + local_s) / total).clamp(0.0, 1.0);
+        let u = if seg_len <= 1e-12 { 0.0 } else { seg.inv_arclen(local_s, ARCLEN_ACCURACY).clamp(0.0, 1.0) };
+        let (l, r) = profile_sample_at(pr, ps, closed, frac);
+        p.distance(seg.eval(u)) <= half_cap * l.max(r).max(0.0) + tol
+    };
+    if seg_len <= 1e-12 {
+        return hits_at(0.0);
+    }
+    let s_nr = seg.subsegment(0.0..nr_t).arclen(ARCLEN_ACCURACY);
+    let (lo_s, hi_s) = ((s_nr - win).max(0.0), (s_nr + win).min(seg_len));
+    const SAMPLES: usize = 8;
+    for k in 0..=SAMPLES {
+        if hits_at(lo_s + (hi_s - lo_s) * k as f64 / SAMPLES as f64) {
+            return true;
+        }
+    }
+    let (f_lo, f_hi) = ((before + lo_s) / total, (before + hi_s) / total);
+    let ps_eff = if closed { ps } else { 0.0 };
+    if closed && ps_eff > 0.0 && ps_eff >= f_lo - 1e-9 && ps_eff <= f_hi + 1e-9 && hits_at(ps_eff * total - before) {
+        return true;
+    }
+    for (r0, r1) in shifted_ranges(f_lo, f_hi, ps_eff).into_iter().flatten() {
+        let start = pr.points.partition_point(|q| q.0.clamp(0.0, 1.0) < r0 - 1e-9);
+        for &(t, _, _) in &pr.points[start..] {
+            let prof_f = t.clamp(0.0, 1.0);
+            if prof_f > r1 + 1e-9 {
+                break;
+            }
+            let frac = if ps_eff == 0.0 {
+                prof_f
+            } else {
+                let pf = (prof_f + ps_eff).rem_euclid(1.0);
+                if pf >= 1.0 - 1e-12 { 0.0 } else { pf }
+            };
+            if frac >= f_lo - 1e-9 && frac <= f_hi + 1e-9 && hits_at(frac * total - before) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Does the curvature of `seg` stay below one over `side` all along it? A curve's first derivative
 /// is a mix of its three control differences, and its second a mix of their two differences, which
 /// bound the curvature from above. Then the edges of a stroke reaching `side` from it do not fold
@@ -498,6 +549,18 @@ impl StrokeLayer {
                 });
                 let factor = local * dash_caps.unwrap_or(1.0);
                 if d <= half * factor.max(0.0) + tol && on_side(region, d) && (!squared || self.paints_at_end(&segs, closed, (i, nr.t), p, half, tol))
+                {
+                    return true;
+                }
+                if let (Some(cap_scale), Some(pr)) = (dash_caps, &self.profile)
+                    && let Some((lens, total)) = &lengths
+                    && on_side(region, d)
+                    && cap_window_hits(
+                        (pr, self.profile_start_norm()),
+                        (segs[i], lens[i], lens[..i].iter().sum(), *total, closed),
+                        (nr.t, p, full + tol),
+                        (half * cap_scale, tol),
+                    )
                 {
                     return true;
                 }
@@ -1272,9 +1335,23 @@ impl SubpathCtx<'_> {
             1.0
         };
         let factor = local * self.dash_caps.unwrap_or(1.0);
-        d <= self.half * factor.max(0.0)
+        if d <= self.half * factor.max(0.0)
             && self.on_side(p, d)
             && (!self.squared || stroke.paints_at_end(self.segs, self.closed, (i, nr.t), p, self.half, 0.0))
+        {
+            return true;
+        }
+        if let (Some(cap_scale), Some(pr), Some(al)) = (self.dash_caps, &stroke.profile, al)
+            && self.on_side(p, d)
+        {
+            return cap_window_hits(
+                (pr, stroke.profile_start_norm()),
+                (self.segs[i], al.lens[i], al.prefix[i], al.total, self.closed),
+                (nr.t, p, self.full),
+                (self.half * cap_scale, 0.0),
+            );
+        }
+        false
     }
 }
 
@@ -2056,6 +2133,24 @@ mod tests {
         assert!(
             !dot_zero_seam.hits_segment(&sq, FillRule::NonZero, Point::new(49.0, -1.0), Point::new(51.0, -1.0)),
             "selection segment across zero-width shifted dot must not hit"
+        );
+
+        // Capped-dash spike on a closed square hits offset points inside the painted radius-5 dot at (50, 0).
+        let dot_spike = stroke(10.0, |s| {
+            s.join = LineJoin::Bevel;
+            s.cap = LineCap::Round;
+            s.dash = Some(Dash { pattern: vec![0.0, 400.0], offset: 350.0, ..Default::default() });
+            s.profile = Some(WidthProfile { points: vec![(0.0, 0.0, 0.0), (0.0625, 1.0, 1.0), (0.065, 0.0, 0.0), (1.0, 0.0, 0.0)] });
+            s.profile_start = 0.0625;
+        });
+        assert!(dot_spike.hits(&sq, FillRule::NonZero, Point::new(53.0, -1.0), 0.0), "point inside dot radius at (53, -1) hits");
+        assert!(
+            dot_spike.hits_segment(&sq, FillRule::NonZero, Point::new(53.0, -1.0), Point::new(54.0, -1.0)),
+            "short selection segment inside dot at (53,-1)..(54,-1) hits"
+        );
+        assert!(
+            dot_spike.hits_segment(&sq, FillRule::NonZero, Point::new(44.0, -2.0), Point::new(56.0, -2.0)),
+            "passing segment across dot top at (44,-2)..(56,-2) hits"
         );
     }
 }

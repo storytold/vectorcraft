@@ -1139,17 +1139,33 @@ fn fold_stroke(s: &mut StrokeLayer) {
     }
 }
 
+fn reverse_closed_offset(s: &mut StrokeLayer, seam: f64, orig_start: f64) {
+    if orig_start > 0.0 && s.profile.is_some() {
+        let new_start = (seam - orig_start).rem_euclid(1.0);
+        s.profile_start = if new_start >= 1.0 - 1e-12 || new_start <= 1e-12 { 0.0 } else { new_start };
+    }
+}
+
 /// `n` with every stroke read along its subpaths turned as `o` says, and on a reversed open path
 /// its arrowheads swapped.
 fn reorient_strokes(n: &mut Node, o: Orient) {
     if o.is_identity() {
         return;
     }
-    let lens: Vec<f64> =
-        node_path(n).map(|(p, ..)| p.subpaths.iter().map(|sp| PathData::new(vec![sp.clone()]).length()).collect()).unwrap_or_default();
+    let (lens, has_closed) = node_path(n)
+        .map(|(p, ..)| {
+            let lens: Vec<f64> = p.subpaths.iter().map(|sp| PathData::new(vec![sp.clone()]).length()).collect();
+            let has_closed = p.subpaths.iter().any(|sp| sp.closed);
+            (lens, has_closed)
+        })
+        .unwrap_or_default();
     for it in n.appearance.items.iter_mut() {
         if let AppearanceItem::Stroke(s) = it {
+            let ps = s.profile_start_norm();
             reorient_stroke(s, o, &lens);
+            if !o.closed && has_closed && o.reversed && o.fold.is_none() {
+                reverse_closed_offset(s, o.seam(), ps);
+            }
             if o.reversed && !o.closed {
                 std::mem::swap(&mut s.start_arrow, &mut s.end_arrow);
                 s.arrow_scale = (s.arrow_scale.1, s.arrow_scale.0);
@@ -1209,9 +1225,8 @@ pub fn reverse_stroke_records(n: &mut Node, reversed: &[bool]) {
             } else {
                 let ps = s.profile_start_norm();
                 reorient_stroke(s, orient, &lens);
-                if ps > 0.0 && s.profile.is_some() && orient.reversed && orient.fold.is_none() && turns.iter().any(|t| t.closed) {
-                    let new_start = (orient.seam() - ps).rem_euclid(1.0);
-                    s.profile_start = if new_start >= 1.0 - 1e-12 || new_start <= 1e-12 { 0.0 } else { new_start };
+                if orient.reversed && orient.fold.is_none() && turns.iter().any(|t| t.closed) {
+                    reverse_closed_offset(s, orient.seam(), ps);
                 }
             }
         }
@@ -5284,6 +5299,33 @@ mod tests {
         let mix_rev = stroke(&Lerp::new(&line_rev_a, &line_rev_b, (None, Some(4))).at(1.0));
         assert!(mix_rev.profile.as_ref().unwrap().at(0.0).0 > 0.9, "mixed reversed key keeps thin end at x=300 (now end)");
         assert!(mix_rev.profile.as_ref().unwrap().at(1.0).0 < 1e-3);
+
+        // With nonzero profile_start = 0.25 on both mixed keys, reversing key B transforms its closed
+        // offset to 0.75 while preserving the reversed profile table for its open line.
+        let shifted_rev_a = keyed(
+            PathData::new(vec![
+                SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(50.0, 0.0), Point::new(50.0, 50.0)], true),
+                SubPath::polyline(&[Point::new(0.0, 100.0), Point::new(100.0, 100.0)], false),
+            ]),
+            &|s| {
+                s.profile = Some(WidthProfile::taper_start());
+                s.profile_start = 0.25;
+            },
+        );
+        let shifted_rev_b = keyed(
+            PathData::new(vec![
+                SubPath::polyline(&[Point::new(200.0, 0.0), Point::new(200.0, 50.0), Point::new(250.0, 0.0)], true),
+                SubPath::polyline(&[Point::new(200.0, 100.0), Point::new(300.0, 100.0)], false),
+            ]),
+            &|s| {
+                s.profile = Some(WidthProfile::taper_start());
+                s.profile_start = 0.25;
+            },
+        );
+        let mix_shifted = stroke(&Lerp::new(&shifted_rev_a, &shifted_rev_b, (None, Some(4))).at(1.0));
+        assert!((mix_shifted.profile_start - 0.75).abs() < 1e-9, "reversed closed offset moves to 0.75: {}", mix_shifted.profile_start);
+        assert!(mix_shifted.profile.as_ref().unwrap().at(0.0).0 > 0.9, "open line keeps thin end at x=300");
+        assert!((mix_shifted.profile.as_ref().unwrap().at(mix_shifted.profile_t(0.125, true)).0 - 0.625).abs() < 2e-3);
 
         // Blending an unstroked open 1-anchor point to a closed key with shifted Lens preserves the active offset.
         let unstroked_pt = Node::path(NodeId(1), PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0)], false)), Appearance::default());
