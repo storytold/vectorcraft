@@ -15,7 +15,7 @@ wgpu = ["eframe/wgpu", "dep:winsafe"]
 accessibility = ["eframe/accesskit"]
 
 [dependencies]
-vectorcraft-engine = { workspace = true, features = ["bundled-fonts", "heif"] }
+vectorcraft-engine = { workspace = true, features = ["bundled-fonts", "heif", "word-doc"] }
 vectorcraft-ui-egui = { workspace = true }
 vectorcraft-text = { workspace = true }
 # Shared across the Craft suite: the UI runtime and its eframe hooks, settings, control server, file dialogs, the window

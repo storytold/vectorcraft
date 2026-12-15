@@ -43,13 +43,20 @@
 
 pub(crate) mod adopt;
 pub(crate) mod dcs;
+#[cfg(feature = "word-doc")]
 mod doc;
+/// Without the `word-doc` feature (vectorcraft-engine's Cargo.toml) there is no Word 97-2003
+/// reader: a Word 97-2003 document is recognized and refused.
+#[cfg(not(feature = "word-doc"))]
+#[path = "place/doc_refused.rs"]
+mod doc;
+mod doc_format;
 pub(crate) mod document;
 pub(crate) mod docx;
 mod rtf;
 pub(super) mod text;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "word-doc"))]
 pub(crate) use doc::PRLS_READ;
 
 use std::sync::Arc;
@@ -263,7 +270,8 @@ fn text_story(name: &str, bytes: &[u8], p: &Value, cmd: &str) -> Result<Option<(
 }
 
 /// Whether File › Open reads the file `name` holding `bytes` as a text, RTF or Word document: its
-/// extension is one of [`fileio::TEXT_DOCUMENT_EXTS`], and it does not start with a PDF header
+/// extension is one of [`fileio::TEXT_DOCUMENT_EXTS`] or it is a .doc to refuse in a build
+/// without the reader, and it does not start with a PDF header
 /// (`%PDF-`, a digit, `.`, and a digit) or an Affinity signature (such a file opens as that format,
 /// whatever its name says).
 pub fn opens_as_text(name: &str, bytes: &[u8]) -> bool {
@@ -271,7 +279,9 @@ pub fn opens_as_text(name: &str, bytes: &[u8]) -> bool {
         && bytes.get(5).is_some_and(u8::is_ascii_digit)
         && bytes.get(6) == Some(&b'.')
         && bytes.get(7).is_some_and(u8::is_ascii_digit);
-    fileio::TEXT_DOCUMENT_EXTS.contains(&fileio::extension(name).as_str()) && !pdf && !vectorcraft_affinity::is_affinity(bytes)
+    let ext = fileio::extension(name);
+    let text = fileio::TEXT_DOCUMENT_EXTS.contains(&ext.as_str()) || (ext == "doc" && doc::is_doc(name, bytes));
+    text && !pdf && !vectorcraft_affinity::is_affinity(bytes)
 }
 
 /// The size of the document File › Open makes of a text, RTF or Word file: a letter page.

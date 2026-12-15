@@ -194,6 +194,16 @@ CRAFT_FONTS_DIR="$PWD/../craft-fonts" cargo xtask ci   # also runs the Japanese-
   CI job and every release job (`release.yml`) check craft-fonts out at a pinned commit; release
   packages carry each embedded font's `OFL-<family>.txt`.
 
+### Placing Word 97–2003 documents in an embedded engine
+
+The apps enable the engine's default `word-doc` feature for legacy Word placement. A Wasm
+embedder can disable default features to leave out the compound file reader (`cfb`) and its
+JavaScript clock. Enable `word-doc` explicitly to keep the reader when omitting bundled fonts.
+The panel and MCP crates forward the feature.
+
+Without the reader, Place omits `.doc` from the picker. Trying to place a Word binary document
+reports the unsupported format and suggests `.docx` or RTF. Both readers remain available.
+
 ### Leaving out the bundled fonts (embedders)
 
 The Latin fonts in `assets/fonts/` are compiled into `vectorcraft-text` by its `bundled-fonts`
