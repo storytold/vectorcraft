@@ -125,12 +125,12 @@ fn at_mut<'a>(mut n: &'a mut Arc<Node>, steps: &[Step]) -> Option<&'a mut Node> 
 /// Gives every node from `n` down that `fresh` names a new id from `next`, counting nodes in
 /// [`visit`] order from `*count`; only the nodes on the way to one are copied. Each part below is
 /// renumbered through a second handle, so a new pointer marks a change.
-fn renumber(n: &mut Arc<Node>, fresh: &HashSet<usize>, count: &mut usize, next: &mut u64) {
-    let own = fresh.contains(count);
+fn renumber(n: &mut Arc<Node>, fresh: &impl Fn(usize) -> bool, count: &mut usize, next: &mut impl FnMut() -> u64, copied: bool) {
+    let own = fresh(*count);
     *count += 1;
     let mask = n.extras().mask.as_ref().and_then(|m| {
         let mut art = Arc::clone(&m.art);
-        renumber(&mut art, fresh, count, next);
+        renumber(&mut art, fresh, count, next, copied);
         (!Arc::ptr_eq(&art, &m.art)).then_some(art)
     });
     let mut slots = vec![];
@@ -140,7 +140,7 @@ fn renumber(n: &mut Arc<Node>, fresh: &HashSet<usize>, count: &mut usize, next: 
     let mut kept = HashSet::new();
     for (i, c) in n.children().into_iter().flatten().enumerate() {
         let mut new = Arc::clone(c);
-        renumber(&mut new, fresh, count, next);
+        renumber(&mut new, fresh, count, next, copied);
         if new.id == c.id {
             kept.insert(c.id);
         } else {
@@ -154,10 +154,10 @@ fn renumber(n: &mut Arc<Node>, fresh: &HashSet<usize>, count: &mut usize, next: 
     if !own && mask.is_none() && slots.is_empty() {
         return;
     }
+    let traced = copied.then(|| n.trace_made().map(|made| (Arc::clone(n), made))).flatten();
     let node = Arc::make_mut(n);
     if own {
-        node.id = NodeId(*next);
-        *next += 1;
+        node.id = NodeId(next());
     }
     if let (Some(art), Some(m)) = (mask, node.extras_if_any().and_then(|e| e.mask.as_mut())) {
         m.art = art;
@@ -174,6 +174,114 @@ fn renumber(n: &mut Arc<Node>, fresh: &HashSet<usize>, count: &mut usize, next: 
     {
         on_path.rename(&renamed);
     }
+    if let Some((old, made)) = traced {
+        let mut previous = vec![];
+        let mut updated = vec![];
+        old.walk(&mut |node| previous.push(node.id));
+        node.walk(&mut |node| updated.push(node.id));
+        node.set_trace_made(&crate::TraceMade::of(
+            previous.into_iter().zip(updated).skip(1).filter(|(old, _)| made.contains(*old)).map(|(_, new)| new),
+        ));
+    }
+}
+
+/// Fresh IDs for temporary copies of stored artwork.
+pub struct CopiedArtIds {
+    start: u64,
+    next: u64,
+    gaps: Option<GapIds>,
+}
+
+struct GapIds {
+    next: u64,
+    used: std::iter::Peekable<std::vec::IntoIter<u64>>,
+}
+
+fn each_stored_id<'a>(doc: &Document, unmounted: impl IntoIterator<Item = &'a Node>, mut see: impl FnMut(u64)) {
+    doc.visit_stored(|n, _| see(n.id.0));
+    doc.slices.iter().for_each(|slice| see(slice.id.0));
+    doc.assets.iter().for_each(|asset| see(asset.id));
+    for root in unmounted {
+        crate::swatches::walk_with_masks(root, &mut |node| see(node.id.0));
+    }
+}
+
+fn copy_size(roots: &[Arc<Node>]) -> u64 {
+    let mut count = 0u64;
+    for root in roots {
+        crate::swatches::walk_with_masks(root, &mut |_| count = count.saturating_add(1));
+    }
+    count
+}
+
+fn number_copies(roots: &mut [Arc<Node>], mut next: impl FnMut() -> u64) {
+    for root in roots {
+        renumber(root, &|_| true, &mut 0, &mut next, true);
+    }
+}
+
+impl CopiedArtIds {
+    /// Start above the stored IDs in `doc` and the IDs in the supplied unmounted art.
+    pub fn new<'a>(doc: &Document, unmounted: impl IntoIterator<Item = &'a Node>) -> Self {
+        let mut max = 0;
+        each_stored_id(doc, unmounted, |id| {
+            if id < MAX_NEXT_ID {
+                max = max.max(id);
+            }
+        });
+        let start = doc.peek_next_id().min(MAX_NEXT_ID).max(max + 1);
+        Self { start, next: start, gaps: None }
+    }
+
+    /// Number all the private trees, including masks and internal references. Returns false
+    /// without changing any tree or spending IDs if the entire batch will not fit.
+    pub fn number(&mut self, roots: &mut [Arc<Node>]) -> bool {
+        if copy_size(roots) > MAX_NEXT_ID - self.next {
+            return false;
+        }
+        number_copies(roots, || take_id(&mut self.next));
+        true
+    }
+
+    /// For a temporary document only, fall back to unused IDs below the original counter.
+    /// Pass the same original document and unmounted art used to construct this allocator.
+    pub fn number_with_gaps<'a>(&mut self, roots: &mut [Arc<Node>], doc: &Document, unmounted: impl IntoIterator<Item = &'a Node>) -> bool {
+        if self.number(roots) {
+            return true;
+        }
+        let gaps = self.gaps.get_or_insert_with(|| {
+            let mut used = Vec::new();
+            each_stored_id(doc, unmounted, |id| {
+                if id > 0 && id < self.start {
+                    used.push(id);
+                }
+            });
+            used.sort_unstable();
+            used.dedup();
+            GapIds { next: 1, used: used.into_iter().peekable() }
+        });
+        if copy_size(roots) > self.start - gaps.next - gaps.used.len() as u64 {
+            return false;
+        }
+        number_copies(roots, || {
+            while gaps.used.next_if_eq(&gaps.next).is_some() {
+                gaps.next += 1;
+            }
+            take_id(&mut gaps.next)
+        });
+        true
+    }
+
+    /// Reserve the allotted IDs in `doc`.
+    pub fn finish(self, doc: &mut Document) {
+        doc.raise_next_id(self.next);
+    }
+}
+
+fn take_id(next: &mut u64) -> u64 {
+    let id = *next;
+    *next += 1;
+    id
 }
 
 impl Document {
@@ -322,7 +430,7 @@ impl Document {
         let mut next = self.peek_next_id();
         for (r, f) in fresh {
             if let Some(root) = self.stored_root_mut(r) {
-                renumber(root, &f, &mut 0, &mut next);
+                renumber(root, &|i| f.contains(&i), &mut 0, &mut || take_id(&mut next), false);
             }
         }
         self.raise_next_id(next);
@@ -446,5 +554,28 @@ mod tests {
         let on_path = art.extras().objects_on_path.as_ref().unwrap();
         assert_eq!(on_path.path, kids[0]);
         assert_eq!(on_path.members.iter().map(|m| m.id).collect::<Vec<_>>(), [kids[1]]);
+    }
+}
+
+#[cfg(test)]
+mod copied_art_id_tests {
+    use super::*;
+
+    #[test]
+    fn copied_art_leaves_the_whole_tree_unmodified_when_it_cannot_fit() {
+        let mut doc = Document::new(100.0, 100.0);
+        doc.raise_next_id(MAX_NEXT_ID - 1);
+        let child = Arc::new(Node::group(NodeId(6), vec![]));
+        let mut tree = Arc::new(Node::group(NodeId(7), vec![child]));
+        let original = Arc::clone(&tree);
+        let mut ids = CopiedArtIds::new(&doc, []);
+        assert!(!ids.number(std::slice::from_mut(&mut tree)));
+        assert!(Arc::ptr_eq(&tree, &original));
+        let mut single = Arc::new(Node::group(NodeId(9), vec![]));
+        assert!(ids.number(std::slice::from_mut(&mut single)));
+        assert_eq!(single.id, NodeId(MAX_NEXT_ID - 1));
+        let original = Arc::clone(&single);
+        assert!(!ids.number(std::slice::from_mut(&mut single)));
+        assert!(Arc::ptr_eq(&single, &original));
     }
 }

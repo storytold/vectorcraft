@@ -98,6 +98,7 @@ fn rasters_of_type_follow_image_smoothing() {
             unseparated_art: None,
             editor_marks: None,
             unseparated: None,
+            brush_plate: None,
             blended_editor_marks: None,
             editor_probe: None,
             blending_editor_marks: false,
