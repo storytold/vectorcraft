@@ -6542,6 +6542,9 @@ the window's edge.
 {"name":"invoke_menu","arguments":{"command":"window.toolsBesideCanvas","params":{"on":true}}}
 ```
 
+`window.floatTools {tool, floating?}` (remote mode, `invoke_menu`) opens a strip for a group of several tools on the
+Tools panel. Set `floating` to `false` or omit it to put back a strip that Edit Toolbar leaves open with one tool.
+
 ## Tool icons
 
 Preferences › User Interface › Tool Icons (`prefs.set {key: "uiToolIcons", value}`) chooses the pictures the tools
@@ -6569,7 +6572,9 @@ Preferences saved without the key use `language`. Any other value is an error an
 
 ## Docking toolbars made with New Toolbar
 
-A toolbar made with New Toolbar floats when it is made. `window.toolbar.dock {name, side?, order?}` (remote mode,
+A toolbar made with New Toolbar floats when it is made. When the toolbar shows again, a strip hidden with it reopens
+if a current group of several tools starts with the strip's first tool, and an edit that removes a strip's group or
+leaves it one tool closes the open strip. `window.toolbar.dock {name, side?, order?}` (remote mode,
 `invoke_menu`) docks it as a column of the dock along the window's left or right edge, and a hidden toolbar shows.
 `side` is `left` or `right` (`start` and `end` also work); without it, the toolbar docks at the edge it docks at
 now, else at the edge of the docked panel it left when it floated or was hidden, else at the left. `order` is the
@@ -6749,7 +6754,8 @@ keyboard focus, runs `learn.locateTool {tool}`, which marks where the tool is in
 it: its toolbar button, or the tool's row in its group's flyout, which opens when the button shows another tool of the
 group. A group torn off into a strip comes to the front with the tool marked in it. A tool that no shown toolbar holds
 is marked in the All Tools drawer, which opens; the tool is not added to a toolbar. A Tools panel hidden with
-Window › Tools shows again. A target below the window's bottom scrolls into view. The mark lasts 3 seconds after it
+Window › Tools shows again, reopening a hidden strip if a current group starts with the strip's first tool. A target
+below the window's bottom scrolls into view. The mark lasts 3 seconds after it
 first shows; Escape or the next locate removes it. The reply is `{tool, location, toolbar}`: `location` is `toolbar`,
 `flyout`, `strip`, `allTools` or `unavailable`, and `toolbar` names the toolbar made with New Toolbar that holds the
 tool (null for the Tools panel's). While Presentation Mode or Tab hides the toolbars, the reply is `unavailable` with
