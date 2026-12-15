@@ -36,6 +36,12 @@ pub(crate) fn painting_tool_of(id: &str, stroke: bool) -> Option<&'static str> {
     }
 }
 
+/// Whether the stored sources include any opacity, using explicit freeform points when present.
+pub(super) fn gradient_has_positive_opacity(g: &GradientPaint) -> bool {
+    let points = g.freeform.as_ref().filter(|f| g.gradient.kind == vectorcraft_color::GradientKind::Freeform && !f.points.is_empty());
+    points.map_or_else(|| g.gradient.stops.iter().any(|s| s.opacity > 0.0), |f| f.points.iter().any(|p| p.opacity > 0.0))
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
