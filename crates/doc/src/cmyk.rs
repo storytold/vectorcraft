@@ -972,6 +972,11 @@ fn oversized_tiff_metadata(bytes: &[u8]) -> bool {
     ifd != 0 && !seen.contains(&ifd)
 }
 
+#[cfg(test)]
+thread_local! {
+    static CMYK_TIFF_PIXELS_STARTED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// The samples of CMYK TIFF `bytes` (8 or 16 bits), their inks together or one plane per ink, with
 /// the TIFF's CMYK ICC profile; `None` for other images, CMYK ones with alpha, ones larger than
 /// [`MAX_CMYK_PIXELS`], truncated ones, and ones whose samples take more than
@@ -980,10 +985,19 @@ fn tiff_source(bytes: &[u8]) -> Option<CmykSource> {
     if !is_tiff(bytes) || oversized_tiff(bytes).is_some() || oversized_tiff_metadata(bytes) {
         return None;
     }
+    let photometric = tiff::decoder::Decoder::new(Cursor::new(bytes))
+        .ok()
+        .and_then(|mut header| header.find_tag_unsigned::<u16>(tiff::tags::Tag::PhotometricInterpretation).ok().flatten());
+    // Keep the codec fallback for unfamiliar headers, but don't decompress known non-CMYK images.
+    if photometric.is_some_and(|value| value != tiff::tags::PhotometricInterpretation::CMYK as u16) {
+        return None;
+    }
     let limits =
         craft_image_codecs::Limits { max_pixels: MAX_CMYK_PIXELS, max_alloc: crate::MAX_RASTER_ALLOC, ..craft_image_codecs::Limits::default() };
     let opts = craft_image_codecs::DecodeOptions { limits, keep_orientation: true };
     // Header and metadata readers use IFD0; keep samples on the same page.
+    #[cfg(test)]
+    CMYK_TIFF_PIXELS_STARTED.with(|count| count.set(count.get() + 1));
     let mut img = craft_image_codecs::decode_tiff_page(bytes, 0, &opts).ok()?;
     if img.layout() != craft_image_codecs::ChannelLayout::Cmyk
         || img.warnings.iter().any(|w| matches!(w, craft_image_codecs::DecodeWarning::Truncated { .. }))
@@ -1797,6 +1811,27 @@ mod tests {
     #[test]
     fn recoloring_alpha_cmyk_tiff_honors_profile_without_a_known_color_type() {
         assert_alpha_cmyk_recolor_uses_enabled_profile::<Cmyk8x8>(&[0, 2], &[0, 255, 0, 0, 11, 128, 17, 23], None);
+    }
+
+    #[test]
+    fn recoloring_non_cmyk_tiffs_does_not_start_a_cmyk_pixel_decode() {
+        use tiff::encoder::{TiffEncoder, colortype};
+        use vectorcraft_color::Color;
+
+        let mut gray = Cursor::new(Vec::new());
+        TiffEncoder::new(&mut gray).unwrap().write_image::<colortype::Gray8>(1, 1, &[120]).unwrap();
+        let mut rgb = Cursor::new(Vec::new());
+        TiffEncoder::new(&mut rgb).unwrap().write_image::<colortype::RGB8>(1, 1, &[80, 120, 160]).unwrap();
+
+        let attempted = [gray.into_inner(), rgb.into_inner()].map(|bytes| {
+            CMYK_TIFF_PIXELS_STARTED.with(|count| count.set(0));
+            let source = ImageBlob::new("image/tiff", bytes);
+            let result = source.map_colors(false, |_| Color::rgb8(0, 0, 0)).unwrap();
+            let pixels = image::load_from_memory(&result.bytes).unwrap().into_rgba8().into_raw();
+            assert_eq!(pixels, [0, 0, 0, 255], "the regular RGB decoder supplies the recolored pixel");
+            CMYK_TIFF_PIXELS_STARTED.with(std::cell::Cell::get)
+        });
+        assert_eq!(attempted, [0, 0], "neither grayscale nor RGB should start the CMYK pixel decoder");
     }
 
     /// A CMYK TIFF of six samples a pixel whose ExtraSamples has only one value: the sample after
