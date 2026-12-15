@@ -242,6 +242,7 @@ pub fn open(app: &mut VectorcraftApp) {
         presets: export_presets(app),
         pdf_presets: pdf::presets(&app.session),
         pending: None,
+        focus_preset_name: false,
         renaming_in: None,
         tab_shown: None,
         items_view_rect: None,
@@ -620,6 +621,8 @@ pub(crate) struct ExportForScreensDialog {
     pdf_presets: Vec<String>,
     /// What the format presets menu asked for, for the pump to run.
     pending: Option<PresetPick>,
+    /// Whether the preset's Name field should take keyboard focus when it next appears.
+    focus_preset_name: bool,
     /// The document an artboard or asset rename began in, while it runs.
     renaming_in: Option<(u64, u64)>,
     /// The tab the last pass showed (its index in [`TABS`]); `None` before the first pass.
@@ -940,7 +943,7 @@ impl ExportForScreensDialog {
         }
         let presets = self.presets.as_array().map_or(&[][..], Vec::as_slice);
         let extended = self.extended;
-        let mut picked = if extended { screen_extended::export_preset_row(ui, fields, presets) } else { None };
+        let mut picked = if extended { screen_extended::export_preset_row(ui, fields, presets, &mut self.focus_preset_name) } else { None };
         if text(fields, "tab") != "assets" {
             let n = self.doc.as_ref().map_or(0, |s| s.doc.artboards.len());
             crate::panels::section(tl!("Select:")).show(ui, |ui, _| select_options(ui, fields, n));
@@ -957,7 +960,7 @@ impl ExportForScreensDialog {
             }
         };
         screen_formats::rows(ui, fields, Some(&mut menu));
-        let saved = screen_formats::save_preset_row(ui, fields, &mut false);
+        let saved = screen_formats::save_preset_row(ui, fields, &mut self.focus_preset_name);
         if let Some(pick) = picked.or(saved) {
             self.pending = Some(pick);
         }

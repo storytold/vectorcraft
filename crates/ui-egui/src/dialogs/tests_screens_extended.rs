@@ -114,6 +114,17 @@ fn the_preference_applies_to_an_open_dialog() {
     assert!(panel.shows("Folders:"));
 }
 
+#[test]
+fn save_preset_button_focuses_the_name_field() {
+    let mut panel = panel(true);
+    panel.click("Save Preset…");
+    panel.frame();
+    panel.frame();
+    panel.type_text("Digital");
+    panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+    assert_eq!(fields(&panel)["__savePreset"], "Digital");
+}
+
 /// Digital and Print saved with the Save button round-trip: picking one in Export Preset sets its rows again, and
 /// Delete removes the saved preset applied last.
 #[test]

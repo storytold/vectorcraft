@@ -52,11 +52,11 @@ fn text<'a>(fields: &'a Map<String, Value>, key: &str) -> &'a str {
 }
 
 /// Export Preset: the built-in and saved format presets of `presets` (the rows of
-/// `document.exportPresets.list`) after Custom, a Save button (which opens the name row, as Save
-/// Preset… in the ☰ menu does) and a Delete button (enabled while the preset applied last is a
+/// `document.exportPresets.list`) after Custom, a Save button (which opens the name row and sets
+/// `focus_name` to focus the Name field) and a Delete button (enabled while the preset applied last is a
 /// saved one) → the pick to act on with `screen_formats::preset_pick`. Custom clears `exportPreset`
 /// and leaves the settings as they are.
-pub(crate) fn export_preset_row(ui: &mut Ui, fields: &mut Map<String, Value>, presets: &[Value]) -> Option<PresetPick> {
+pub(crate) fn export_preset_row(ui: &mut Ui, fields: &mut Map<String, Value>, presets: &[Value], focus_name: &mut bool) -> Option<PresetPick> {
     let current = text(fields, "exportPreset").to_string();
     let at = presets.iter().position(|p| p["name"] == current.as_str()).map_or(0, |i| i + 1);
     let saved = at > 0 && presets.get(at - 1).is_some_and(|p| p["builtIn"] == false);
@@ -75,6 +75,7 @@ pub(crate) fn export_preset_row(ui: &mut Ui, fields: &mut Map<String, Value>, pr
         let save = Label::from(tl!("Save Preset…"));
         if IconButton::new(IconId::new("save")).label(save.clone()).tooltip(save).id_salt("efs-export-preset-save").show(ui).clicked() {
             fields.insert("__savePreset".into(), json!(if saved { current.clone() } else { String::new() }));
+            *focus_name = true;
         }
         let delete = Label::from(tl!("Delete Preset"));
         let deleted =
