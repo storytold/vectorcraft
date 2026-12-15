@@ -781,7 +781,7 @@ mod tests {
         assert!(app.session.in_interaction());
         let bounding = selected_circle(&app);
 
-        set(&mut app, "bounding", json!(false));
+        set(&mut app, "bounding", json!("false"));
         let inscribed = selected_circle(&app);
         assert_eq!(bounding.0, inscribed.0);
         assert!(inscribed.1 < bounding.1, "inscribed mode fits within the selected rectangle");
@@ -801,7 +801,7 @@ mod tests {
         );
         crate::menus::invoke(&mut app, &command, params);
         set(&mut app, "preview", json!(true));
-        set(&mut app, "bounding", json!(false));
+        set(&mut app, "bounding", json!("false"));
         set(&mut app, "offset", json!(5));
         answer_ok(&mut app);
         assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1, "preview commit is one undo step");
