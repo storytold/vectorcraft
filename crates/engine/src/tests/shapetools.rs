@@ -979,6 +979,29 @@ fn switching_tools_during_the_first_deferred_pen_press_restores_the_prior_select
     }
 }
 
+#[test]
+fn switching_tools_after_a_deferred_pen_click_preserves_an_explicit_pick() {
+    for pick_other in [false, true] {
+        let (mut s, seed) = seeded(false);
+        let path = json!({"anchors": [{"x": 100, "y": 300}, {"x": 200, "y": 300}]});
+        let other = NodeId(s.execute("path.create", &path).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [seed.0]})).unwrap();
+        s.execute("prefs.set", &json!({"key": "realTimeDrawing", "value": false})).unwrap();
+        s.select_tool("pen", view()).unwrap();
+
+        pen_clicks(&mut s, &[(100.0, 200.0)]);
+        assert_eq!(objects(&s), 3);
+        assert_eq!(selected(&s), [newest(&s)]);
+        if pick_other {
+            s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+            assert_eq!(selected(&s), [other]);
+        }
+        s.select_tool("selection", view()).unwrap();
+
+        assert_eq!(selected(&s), [if pick_other { other } else { seed }], "explicit pick: {pick_other}");
+    }
+}
+
 /// Switching documents ends the new Pen path; the journal records the selection given back in the
 /// document left, so a recorded action plays back the same selection there.
 #[test]

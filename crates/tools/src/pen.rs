@@ -280,9 +280,7 @@ impl Tool for PenTool {
     }
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let tol = cx.tol(5.0).max(cx.point_tol());
-        // The path a press began is the selected one by the next event. A path selected before a new
-        // path was started is not: with Real-time Drawing off the release that makes the new one comes
-        // first.
+        // A live preview selects the new path before release.
         if self.drawing
             && self.path.is_none()
             && let Some(a) = active_path(cx)
@@ -504,6 +502,12 @@ impl Tool for PenTool {
             _ => vec![],
         }
     }
+    fn drew(&mut self, _cx: &ToolContext, id: NodeId) {
+        if self.drawing && self.before.is_some() && self.path.is_none() {
+            self.path = Some(id);
+            self.subpath = Some(0);
+        }
+    }
     /// Choosing the Pen again (P, its toolbar button, `tool.select`) ends the path being drawn as
     /// Escape does: the path stays open, the Pen stays chosen, and the next click starts a new
     /// path. With no path being drawn it changes nothing.
@@ -524,13 +528,16 @@ impl Tool for PenTool {
     }
     /// Deactivate the pen tool, committing in-flight operations and restoring compound path selection.
     fn deactivate(&mut self, cx: &ToolContext) -> Vec<Action> {
-        // The first press may already show the new path, or its creation may still be queued.
-        let new_path = |id: &NodeId| self.is_new_path(cx, *id);
-        let path = self.path.or_else(|| if self.drawing { active_path(cx).map(|a| a.0).filter(new_path) } else { None });
+        // A live preview can show the new path before the first release.
+        let place = self.drag.take();
+        let first_press = place.is_some_and(|p| p.path.is_none());
+        let path = match (self.path, first_press) {
+            (None, true) => active_path(cx).map(|a| a.0).filter(|&id| self.is_new_path(cx, id)),
+            (path, _) => path,
+        };
         let closing_selection = self.closing_selection.take();
         self.stop();
         self.snap.clear();
-        let place = self.drag.take();
         self.first = None;
         let handling = self.handle.take().is_some();
         self.vector = None;
@@ -541,7 +548,7 @@ impl Tool for PenTool {
         }
         // Ending the new path selects again what was selected before it, with the preference off.
         let reselect = self.before.take().and_then(|before| {
-            if !cx.select_new_art && place.is_some_and(|p| p.path.is_none()) && cx.selection.objects == before.selection.objects {
+            if !cx.select_new_art && first_press && cx.selection.objects == before.selection.objects {
                 // The first press still shows the prior selection. Restore it after the commit.
                 Some(Action::Reselect(Box::new(before)))
             } else {
@@ -660,10 +667,9 @@ impl PenTool {
     fn is_new_path(&self, cx: &ToolContext, id: NodeId) -> bool {
         self.before.as_ref().is_none_or(|before| {
             !before.selection.contains(id)
-                && (cx.select_new_art
-                    || !cx.doc.parent_of(id).is_some_and(|parent| {
-                        before.selection.contains(parent) && cx.doc.node(parent).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }))
-                    }))
+                && !cx.doc.parent_of(id).is_some_and(|parent| {
+                    before.selection.contains(parent) && cx.doc.node(parent).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }))
+                })
         })
     }
 

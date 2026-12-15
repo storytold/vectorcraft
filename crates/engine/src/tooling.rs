@@ -2214,9 +2214,11 @@ impl Session {
                 // The drag is over: the dabs of a Liquify stroke have no further use.
                 Action::Commit => {
                     self.liquify_stroke = None;
+                    let mut drawn = None;
                     if let Some((cmd, p)) = self.interaction_preview_for_commit() {
                         match self.preview(&cmd, &p) {
                             Ok(v) => {
+                                drawn = v.get("id").and_then(Value::as_u64).map(NodeId);
                                 if let Some(w) = v.get("warning").and_then(Value::as_str)
                                     && !ui.iter().any(|r| matches!(r, UiRequest::Status(s) if s == w))
                                 {
@@ -2230,7 +2232,10 @@ impl Session {
                             }
                         }
                     }
-                    self.commit_interaction()?
+                    self.commit_interaction()?;
+                    if let Some(id) = drawn {
+                        self.with_tool_cx(self.last_view, |t, cx| t.drew(cx, id));
+                    }
                 }
                 Action::Cancel => {
                     self.liquify_stroke = None;
