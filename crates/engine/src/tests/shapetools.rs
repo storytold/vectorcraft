@@ -207,6 +207,39 @@ fn a_shape_trail_rolls_back_if_a_step_is_not_a_valid_shape() {
     }
 }
 
+#[test]
+fn a_failed_shape_trail_rolls_back_the_enclosing_batch() {
+    let (mut s, seed) = seeded(true);
+    s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+    let moved = bounds(&s, seed);
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    let st = s.doc().unwrap();
+    let artwork = st.doc.layers.clone();
+    let selection = st.selection.clone();
+    let (undo, redo) = (st.history.undo.len(), st.history.redo.len());
+    let batch = json!({"commands": [
+        {"command": "object.move", "params": {"dx": 50, "dy": 0}},
+        {"command": "shape.drawTrail", "params": {"commands": [
+            {"command": "shape.rectangle", "params": {"x": 100, "y": 100, "width": 40, "height": 40}},
+            {"command": "shape.rectangle", "params": {"x": vectorcraft_doc::MAX_COORD - 10.0, "y": 0, "width": 20, "height": 20}}
+        ]}}
+    ]});
+    let error = s.execute("command.batch", &batch).unwrap_err().to_string();
+    assert!(error.contains("batch step 1 (`shape.drawTrail`) failed: batch step 1 (`shape.rectangle`) failed:"), "{error}");
+    assert!(error.contains("coordinates out of range"), "{error}");
+
+    let st = s.doc().unwrap();
+    assert_eq!(st.doc.layers, artwork);
+    assert_eq!(st.selection, selection);
+    assert_eq!((st.history.undo.len(), st.history.redo.len()), (undo, redo));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(bounds(&s, seed), moved);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(objects(&s), 0);
+}
+
 /// With the Rectangle tool still active, a drag from the shape's centre point moves it, in one
 /// undo step; Alt-dragging it copies it; Escape turns a drag back.
 #[test]
@@ -846,6 +879,24 @@ fn the_pen_selects_the_prior_selection_again_when_a_new_path_is_finished() {
         }
         assert_eq!(selected(&s), [open]);
     }
+}
+
+#[test]
+fn joining_a_new_pen_path_restores_the_unrelated_selection() {
+    let (mut s, other) = seeded(false);
+    let open = json!({"anchors": [{"x": 100, "y": 300}, {"x": 200, "y": 300}]});
+    let destination = NodeId(s.execute("path.create", &open).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [destination.0, other.0]})).unwrap();
+    s.select_tool("pen", view()).unwrap();
+    pen_clicks(&mut s, &[(100.0, 100.0), (200.0, 100.0)]);
+    let drawn = newest(&s);
+    assert_eq!(selected(&s), [drawn]);
+
+    pen_clicks(&mut s, &[(200.0, 300.0)]);
+    let doc = &s.doc().unwrap().doc;
+    assert!(doc.node(destination).is_none());
+    assert_eq!(doc.node(drawn).and_then(|n| n.path_data()).map(|p| p.anchor_count()), Some(4));
+    assert_eq!(selected(&s), [other]);
 }
 
 /// Escape preserves a Pen path targeted in the Layers panel while drawing.

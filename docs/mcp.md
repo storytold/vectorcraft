@@ -12393,15 +12393,16 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   Connector, Circle Tool, Tangent Circle Tool and Curvature Circle Tool gestures keep the prior selection. This also
   applies to their drawing dialogs, the Ellipse tool's three Shift-clicks and the shapes the Shaper recognizes. The
   Pen and Curvature tools keep the path selected while drawing so the next click continues it. They restore the prior
-  selection when the path is finished (Escape, Enter, closing it, joining it to another path, or choosing another
-  tool). A path they continue stays selected. The type tools keep new type selected while typing and restore the
-  prior selection when editing ends. Quick Pen, Smart Pen, Parametric Shape, 3D Box and the graph tools still select
-  what they draw.
+  selection when the path is finished (Escape, Enter, closing it, choosing another tool, or, with the Pen, joining
+  it to another path). A path they continue stays selected. The type tools keep new type selected while typing and
+  restore the prior selection when editing ends. Quick Pen, Smart Pen, Parametric Shape, 3D Box and the graph tools
+  still select what they draw.
   `shape.rectangle` (including rounded rectangles), `shape.ellipse`, `shape.polygon`, `shape.star`, `shape.line`,
   `shape.arc`, `shape.threePointArc`, `shape.spiral`, `shape.rectangularGrid`, `shape.polarGrid`, `shape.flare`,
   `path.freehand`, `brush.freehand`, `connector.create`, `shape.circleThroughPoints` and `shape.curvatureCircle` select
-  their new object by default. `path.blob` selects its result only with `keepSelected: true` (`keepSelected` defaults to
-  `false`). Pass `select: false` to restore the prior selection in the same undo step, with the current layer as the
+  their new object by default. For `path.blob`, `keepSelected` controls whether the command selects its result (default
+  `false`), and `select: false` keeps a previously selected blob selected if the stroke merges into it and keeps its ID.
+  Pass `select: false` to restore the prior selection in the same undo step, with the current layer as the
   command left it. Objects the command removed (blobs it merged) leave that selection, and a path whose anchors the
   command changed comes back selected whole. An invalid `select` value returns an error and leaves the artwork
   unchanged. `shape.drawTrail` restores the opening selection after the whole trail is drawn.

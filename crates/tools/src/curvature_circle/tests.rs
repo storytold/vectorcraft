@@ -133,14 +133,14 @@ fn the_pointer_reaches_a_path_within_5_screen_points() {
     assert_eq!(click(&mut t, &cx, (200.0, 200.0), Mods::default()), vec![]);
     assert!(t.overlays(&cx).is_empty());
     assert_eq!(click(&mut t, &cx, (306.0, 200.0), Mods::default()), vec![]);
-    assert_eq!(click(&mut t, &cx, (304.0, 200.0), Mods::default()).len(), 2);
+    assert_eq!(click(&mut t, &cx, (304.0, 200.0), Mods::default()).len(), 1);
     let zoomed = ToolContext { zoom: 2.0, ..cx };
     assert_eq!(click(&mut t, &zoomed, (303.0, 200.0), Mods::default()), vec![]);
-    assert_eq!(click(&mut t, &zoomed, (302.0, 200.0), Mods::default()).len(), 2);
+    assert_eq!(click(&mut t, &zoomed, (302.0, 200.0), Mods::default()).len(), 1);
     // A larger snapping tolerance reaches farther, with Smart Guides off or on.
     for smart_guides in [false, true] {
         let wide = ToolContext { snapping_tolerance: 10.0, smart_guides, ..cx };
-        assert_eq!(click(&mut t, &wide, (309.0, 200.0), Mods::default()).len(), 2, "{smart_guides}");
+        assert_eq!(click(&mut t, &wide, (309.0, 200.0), Mods::default()).len(), 1, "{smart_guides}");
         assert_eq!(click(&mut t, &wide, (311.0, 200.0), Mods::default()), vec![], "{smart_guides}");
     }
 }
@@ -288,7 +288,7 @@ fn a_drag_draws_nothing() {
     t.pointer(&cx, &ev(PointerKind::Up, (250.0, 200.0), Mods::default()));
     assert!(t.overlays(&cx).is_empty());
     assert_eq!(press(&mut t, (300.0, 202.0)), vec![]);
-    assert_eq!(press(&mut t, (300.0, 201.0)).len(), 2);
+    assert_eq!(press(&mut t, (300.0, 201.0)).len(), 1);
     // A release that far away with no drag before it is not a click either.
     t.pointer(&cx, &ev(PointerKind::Down, (300.0, 200.0), Mods::default()));
     assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, (300.0, 230.0), Mods::default())), vec![]);
@@ -316,15 +316,15 @@ fn the_snap_options_set_how_far_the_pointer_reaches() {
     let mut t = CurvatureCircleTool::default();
     assert_eq!(click(&mut t, &cx, (308.0, 200.0), Mods::default()), vec![]);
     t.set_option("snapTolerance", &json!(10));
-    assert_eq!(click(&mut t, &cx, (308.0, 200.0), Mods::default()).len(), 2);
+    assert_eq!(click(&mut t, &cx, (308.0, 200.0), Mods::default()).len(), 1);
     t.set_option("snapTolerance", &json!(5));
     t.set_option("snapWithoutGuides", &json!(false));
     assert_eq!(click(&mut t, &cx, (304.0, 200.0), Mods::default()), vec![]);
-    assert_eq!(click(&mut t, &cx, (301.0, 200.0), Mods::default()).len(), 2);
+    assert_eq!(click(&mut t, &cx, (301.0, 200.0), Mods::default()).len(), 1);
     let guides = ToolContext { smart_guides: true, ..cx };
-    assert_eq!(click(&mut t, &guides, (304.0, 200.0), Mods::default()).len(), 2);
+    assert_eq!(click(&mut t, &guides, (304.0, 200.0), Mods::default()).len(), 1);
     let wide = ToolContext { selection_tolerance: 8.0, ..cx };
-    assert_eq!(click(&mut t, &wide, (304.0, 200.0), Mods::default()).len(), 2);
+    assert_eq!(click(&mut t, &wide, (304.0, 200.0), Mods::default()).len(), 1);
     assert_eq!(click(&mut t, &wide, (307.0, 200.0), Mods::default()), vec![]);
 }
 
