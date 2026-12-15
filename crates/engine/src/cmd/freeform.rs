@@ -308,7 +308,7 @@ fn edit<R>(s: &mut Session, p: &Value, cmd: &str, mut f: impl FnMut(&mut Freefor
             if xf.determinant().abs() < 1e-12 {
                 return Err(bad(cmd, "the type object is flattened to nothing"));
             }
-            for r in &mut t.runs {
+            for r in t.proxy_runs_mut() {
                 let (paint, b) = run_paint_mut(r, stroke, lb);
                 apply(paint, b, xf)?;
             }
