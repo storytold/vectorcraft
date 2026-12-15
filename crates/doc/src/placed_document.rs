@@ -588,7 +588,9 @@ pub fn read(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocument
     let loader = LOADER.get()?;
     let (doc, art, frame) = loader(p, bytes)?;
     let e = Arc::new(ReadDocument { key: p.key.clone(), preview: false, bytes: bytes.clone(), frame, art: Arc::new(art), doc: Arc::new(doc) });
-    cache().insert(e.clone());
+    let mut cache = cache();
+    crate::cancel::check().ok()?;
+    cache.insert(e.clone());
     Some(e)
 }
 
@@ -615,7 +617,9 @@ fn read_preview(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocu
     let im = ImageObject { key: "preview".into(), width: w, height: h, xf, link: None, placement: Default::default(), pixels: None };
     let art = Node::new(art_id(), NodeKind::Group { children: vec![Arc::new(Node::new(art_id(), NodeKind::Image(Box::new(im))))], clip: false });
     let e = Arc::new(ReadDocument { key: p.key.clone(), preview: true, bytes: bytes.clone(), frame, art: Arc::new(art), doc: Arc::new(doc) });
-    cache().insert(e.clone());
+    let mut cache = cache();
+    crate::cancel::check().ok()?;
+    cache.insert(e.clone());
     Some(e)
 }
 

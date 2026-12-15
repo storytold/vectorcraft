@@ -1525,6 +1525,54 @@ fn linked_pages_read_the_file_once_and_a_blank_page_keeps_its_crop_box() {
 }
 
 #[test]
+fn a_failed_page_read_only_reports_the_steps_of_the_outer_open() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use vectorcraft_doc::cancel::{self, CancelToken, ProgressSink};
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+
+    let dir = Folder::new("open-pdf-link-pages-broken");
+    let src = dir.file("broken.pdf");
+    let art = PdfPage::new(100.0, 50.0, "1 0 0 rg 10 10 20 20 re f");
+    let broken = PdfPage::new(100.0, 50.0, "1 0 0 rg 10 10 20 20 re f (unfinished");
+    write(&src, &pdf(&[broken, art.clone(), art], None));
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let reports = seen.clone();
+    let sink: ProgressSink = Rc::new(move |done, total, what| {
+        if what == vectorcraft_pdf::PAGE_STEP {
+            reports.borrow_mut().push((done, total));
+        }
+    });
+    let mut s = Session::new();
+    let result = cancel::scope(&CancelToken::new(), Some(sink.clone()), || {
+        s.execute("document.open", &json!({"path": src, "linkPages": true, "pages": "1, 3"}))
+    });
+    assert!(result.is_err());
+    assert_eq!(*seen.borrow(), [(0, 2)], "only the linked-page loop reports a step");
+    seen.borrow_mut().clear();
+
+    let mut s = session();
+    let result = cancel::scope(&CancelToken::new(), Some(sink), || s.execute("file.place", &json!({"path": src, "page": 1})));
+    assert!(result.unwrap_err().to_string().contains("PDF content is incomplete"));
+    assert!(seen.borrow().is_empty(), "placing one page reports no steps");
+}
+
+#[test]
+fn opening_malformed_linked_pages_with_a_raised_token_returns_cancellation() {
+    use vectorcraft_doc::cancel::{self, CancelToken};
+
+    let dir = Folder::new("open-canceled-linked-pages");
+    let src = dir.file("broken.pdf");
+    write(&src, b"%PDF-1.7\n");
+    let mut s = Session::new();
+    let token = CancelToken::new();
+    token.cancel();
+    let result = cancel::scope(&token, None, || s.execute("document.open", &json!({"path": src, "linkPages": true})));
+    assert!(matches!(result, Err(EngineError::Cancelled)), "{result:?}");
+}
+
+#[test]
 fn link_pages_is_refused_without_a_path_for_other_files_and_with_a_password_or_outlines() {
     let dir = Folder::new("open-pdf-link-pages-refused");
     let src = dir.file("flyer.pdf");
@@ -1577,6 +1625,38 @@ fn a_changed_pdf_is_modified_and_update_links_reads_it_again() {
     let e = s.execute("links.relink", &json!({"ids": [id.0], "path": notes})).unwrap_err().to_string();
     assert!(e.contains("isn't a VectorCraft document, a PDF or a PDF-compatible .ai file"), "{e}");
     assert_eq!(placed(&s, id).link.path, other);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn opening_with_a_raised_token_skips_linked_pdf_reads() {
+    use vectorcraft_doc::cancel::{self, CancelToken};
+
+    use crate::cmd::fileio::FILES_READ;
+
+    let dir = Folder::new("open-canceled-linked-pdfs");
+    let a = dir.file("first.pdf");
+    let b = dir.file("second.pdf");
+    let mut s = session();
+    for (path, color) in [(&a, RED), (&b, BLUE)] {
+        pdf_source(path, "pdf", &[color], 0);
+        place(&mut s, path);
+    }
+    let doc_path = dir.file("poster.vectorcraft");
+    save(&mut s, &doc_path);
+    // A size change makes each probe read the PDF regardless of its timestamp.
+    for path in [&a, &b] {
+        let mut bytes = std::fs::read(path).unwrap();
+        bytes.push(b'\n');
+        write(path, &bytes);
+    }
+
+    FILES_READ.with(|r| r.borrow_mut().clear());
+    let token = CancelToken::new();
+    token.cancel();
+    let result = cancel::scope(&token, None, || s.execute("document.open", &json!({"path": doc_path})));
+    assert!(matches!(result, Err(EngineError::Cancelled)), "{result:?}");
+    assert_eq!(FILES_READ.with(|r| r.take()), [doc_path]);
 }
 
 #[test]
@@ -2436,6 +2516,66 @@ fn a_placed_document_inside_a_placed_document_outputs_from_its_own_file() {
     let text = svg["text"].as_str().unwrap();
     assert!(!text.contains("<image"), "the logo's file, not its preview: {text}");
     assert_eq!(pdf_contents(&decode(&s.execute("document.serialize", &json!({"format": "pdf"})).unwrap())).0, 0);
+}
+
+#[test]
+fn a_canceled_placement_does_not_cache_art_with_an_unresolved_pdf() {
+    use vectorcraft_doc::cancel::{self, CancelToken};
+    use vectorcraft_doc::placed_document::{key_for, read_cached};
+    use vectorcraft_doc::{PageBox, links::hash_bytes};
+
+    let dir = Folder::new("placed-canceled-nested-pdf");
+    let (pdf, card) = (dir.file("logo.pdf"), dir.file("card.vectorcraft"));
+    pdf_source(&pdf, "pdf", &[RED], 0);
+    let pdf_bytes = std::fs::read(&pdf).unwrap();
+    let pdf_key = key_for(&hash_bytes(&pdf_bytes), 1, false, PageBox::Crop);
+    let mut d = Document::new(100.0, 50.0);
+    // The card stores the link without the PDF bytes, so resolving it reads the PDF.
+    let nested = PlacedDocument {
+        link: vectorcraft_doc::LinkInfo { page: Some(1), ..cmd::links::link_info(&pdf, &pdf_bytes) },
+        key: pdf_key.clone(),
+        bounding: false,
+        page_box: PageBox::Crop,
+        width: 100.0,
+        height: 50.0,
+        xf: craft_geom::Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let node = Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(nested)));
+    d.insert(Some(d.layers[0].id), 0, node).unwrap();
+    let bytes = vectorcraft_format::save_file(&d);
+    write(&card, &bytes);
+
+    let token = CancelToken::new();
+    token.cancel();
+    let result = cancel::scope(&token, None, || cmd::place::document::source(&card, &bytes, Some(&card), 1, false, PageBox::Crop, "file.place"));
+    assert!(matches!(result, Err(EngineError::Cancelled)));
+
+    let mut s = session();
+    let id = place(&mut s, &card);
+    let art = read_cached(&placed(&s, id)).unwrap();
+    assert_eq!(art.doc.images[&pdf_key].bytes.as_slice(), pdf_bytes.as_slice());
+}
+
+#[test]
+fn a_canceled_pdf_link_update_leaves_the_placed_document_unchanged() {
+    use vectorcraft_doc::cancel::{self, CancelToken};
+
+    let dir = Folder::new("placed-canceled-pdf-update");
+    let pdf = dir.file("logo.pdf");
+    pdf_source(&pdf, "pdf", &[RED], 0);
+    let mut s = session();
+    let id = place(&mut s, &pdf);
+    let before = placed(&s, id);
+    pdf_source(&pdf, "pdf", &[BLUE], 1);
+
+    let token = CancelToken::new();
+    token.cancel();
+    let result = cancel::scope(&token, None, || s.execute("links.update", &json!({"ids": [id.0]})));
+    assert!(matches!(result, Err(EngineError::Cancelled)), "{result:?}");
+    let after = placed(&s, id);
+    assert_eq!(after.link.hash, before.link.hash);
+    assert_eq!(after.key, before.key);
 }
 
 #[test]
