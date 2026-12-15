@@ -125,9 +125,18 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     let doc = &st.doc;
     let boundary = match p.get("boundary") {
         None => {
-            let area = |id: &NodeId| doc.node(*id).and_then(|n| n.geometric_bounds()).map_or(0.0, |b| b.area());
             // The largest; of equal ones, the bottom-most.
-            roots.iter().copied().rev().max_by(|a, b| area(a).total_cmp(&area(b))).ok_or_else(|| bad(C, "nothing selected"))?
+            roots
+                .iter()
+                .copied()
+                .rev()
+                .filter_map(|id| {
+                    let node = doc.node(id).filter(|node| boundary_kind(node))?;
+                    Some((id, node.geometric_bounds().map_or(0.0, |bounds| bounds.area())))
+                })
+                .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                .map(|(id, _)| id)
+                .ok_or_else(|| bad(C, "the boundary must be a path or compound path"))?
         }
         Some(v) => {
             let id = id_param(p, "boundary").ok_or_else(|| bad(C, format!("`boundary` must be an object id, not {v}")))?;

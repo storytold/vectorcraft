@@ -9587,9 +9587,9 @@ Without a `name`, `object.pattern.edit` edits the pattern that fills or strokes 
 even when the other entries name objects.
 
 `object.repeater.make` makes a Repeater from two or more objects (`ids`, else the selection): copies of the shapes on a
-grid that fills the boundary, a path or compound path. `boundary` names the boundary; without it, the object with the
-largest bounds is the boundary. The Repeater keeps the shapes, then the boundary, as its source. The grid is centered on
-the boundary's bounds and turned by `angle` (degrees, clockwise); the copies keep the shapes' own angle, and the flips
+grid that fills the boundary, a path or compound path. `boundary` names the boundary. When omitted, the path or compound
+path with the largest bounds becomes the boundary. The Repeater keeps the shapes, then the boundary, as its source.
+The grid is centered on the boundary's bounds and turned by `angle` (degrees, clockwise); the copies keep the shapes' own angle, and the flips
 and the fit to a cell follow the grid's axes. Each cell is `extentW` by `extentH` points (default:
 the shapes' size, at least 1 pt wide and high), cells are `spaceX` and `spaceY` apart (default: a quarter of the cell),
 and the shapes are scaled to fill `content` percent of a cell (0 to 1000, default 100), keeping their proportions.

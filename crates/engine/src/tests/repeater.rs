@@ -55,6 +55,21 @@ fn make_puts_the_shapes_then_the_largest_object_as_the_boundary() {
 }
 
 #[test]
+fn make_chooses_the_default_boundary_from_paths_even_with_larger_grouped_art() {
+    let mut s = session();
+    let large = rect(&mut s, 0.0, 0.0, 80.0, 80.0);
+    let boundary = rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+    select(&mut s, &[large]);
+    let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+    select(&mut s, &[group, boundary]);
+    let id = id_of(&s.execute("object.repeater.make", &json!({})).unwrap());
+    let node = s.doc().unwrap().doc.node(id).unwrap();
+    let NodeKind::Repeat(spec) = &node.kind else { panic!("a Repeat") };
+    assert_eq!(spec.source.iter().map(|node| node.id).collect::<Vec<_>>(), [group, boundary]);
+    assert_eq!(info(&mut s)["boundary"], json!(boundary.0));
+}
+
+#[test]
 fn make_takes_its_options_and_a_named_boundary() {
     let mut s = session();
     let (_, square) = shapes(&mut s);
