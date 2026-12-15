@@ -43,7 +43,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
             section("Increments", &["keyboardIncrement", "constrainAngle", "cornerRadius", "pasteOffset"]),
             section(
                 "Drawing and Editing Paths",
-                &["disableAutoAddDelete", "interpolateControlPoints", "deleteKeepsPathsJoined", "doubleClickAddsAnchorPoints"],
+                &["disableAutoAddDelete", "interpolateControlPoints", "deleteKeepsPathsJoined", "doubleClickAddsAnchorPoints", "easeArcEnds"],
             ),
             section(
                 "Objects and Transform",
@@ -104,6 +104,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "marqueeSelection",
                     "objectSelectionByPathOnly",
                     "selectInsideUnfilledShapes",
+                    "highlightSimilarObjects",
                     "snapToPointTolerance",
                     "ctrlClickSelectsBehind",
                     "keepDrawingToolDuringSelectionHold",
@@ -205,7 +206,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
     Page {
         id: "File Handling",
         sections: &[
-            section("Saving", &["backgroundSave", "backgroundExport", "exportForScreensExtended", "useCompression"]),
+            section("Saving", &["backgroundSave", "backgroundExport", "exportForScreensExtended", "useCompression", "hostSaveInPlace"]),
             section("Data Recovery", &["autosaveRecovery", "autosaveInterval", "recoveryFolder", "recoveryOffForComplex"]),
             section("Opening Files", &["recentFilesCount", "appendConverted", "svgImportStandardSizing", "pdfImportEmbeddedFonts", "pdfTextAs"]),
             section("Links", &["lowResProxyEps", "updateLinks", "editOriginalSystemDefaults", "editOriginal"]),

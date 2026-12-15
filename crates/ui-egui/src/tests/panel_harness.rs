@@ -54,6 +54,8 @@ const VALUED: [Role; 7] =
 pub(crate) struct Panel {
     fixture: Fixture,
     app: Rc<RefCell<VectorcraftApp>>,
+    /// The announcements the frames made since the last [`Panel::take_said`], in order.
+    said: Vec<String>,
 }
 
 impl Panel {
@@ -74,7 +76,7 @@ impl Panel {
         }
         // The fixture's context is the app's window, as a host's is.
         app.borrow_mut().ui_ctx = Some(fixture.ctx().clone());
-        let mut panel = Panel { fixture, app };
+        let mut panel = Panel { fixture, app, said: Vec::new() };
         panel.frame();
         panel.frame();
         panel
@@ -105,7 +107,9 @@ impl Panel {
     /// The app's frame input for the next frame, given as the hosts give it: the commands the frames since the last
     /// call fired run first.
     fn take_input(&mut self) {
-        let input = self.app.borrow_mut().frame_input(take_output(self.fixture.ctx()));
+        let mut out = take_output(self.fixture.ctx());
+        self.said.append(&mut out.announcements);
+        let input = self.app.borrow_mut().frame_input(out);
         self.fixture.root(input.root).commands(input.commands);
         if let Some(host) = input.host {
             self.fixture.host(host);
@@ -504,6 +508,12 @@ impl Panel {
     pub(crate) fn announces(&self, text: &str) -> bool {
         let tree = self.fixture.tree();
         tree.keys().into_iter().any(|key| tree.role_of(key) == Some(Role::STATUS) && tree.name_of(key) == Some(text))
+    }
+
+    /// The announcements the frames made since the last call, in order. An announcement counts once, in the frame
+    /// that made it, however long the status node keeps its text.
+    pub(crate) fn take_said(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.said)
     }
 
     /// Whether the latest frame shows a node of `role` named `name`, where nodes of other roles share the name.
