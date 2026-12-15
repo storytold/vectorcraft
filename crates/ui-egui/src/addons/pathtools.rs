@@ -1,6 +1,6 @@
 //! Path Precision Tools in the interface: its submenu (Object › Plug-ins › Path Precision Tools),
 //! which selects its tools, opens its panels and runs Split / Add Points at Crossings, Set Corners… ([`set_corners`]), Divide into
-//! Dashes ([`dashes`]), Expand Dashes into Paths, Convert to Parametric Shape, Tangent Circle… ([`tangent_circle`]), Common Tangents… (the tangent lines, or circles connected along them, [`tangents`]), Add Bounding Rectangle…, Add Bounding Circle… and Add Inscribed Circle; the Anchor Inspector panel (the selected
+//! Dashes ([`dashes`]), Expand Dashes into Paths, Convert to Parametric Shape, Tangent Circle… ([`tangent_circle`]), Common Tangents… (the tangent lines, or circles connected along them, [`tangents`]), Add Bounding Rectangle… and Bounding/Inscribed Circle…; the Anchor Inspector panel (the selected
 //! anchor's position and handles as numbers, the add-on's anchor edits, the Corner Tool's values,
 //! [`corner`], and the Shared Edge Merge Tool's, [`shared_edge`]); the Parametric Shape panel
 //! ([`shape`]); its tools' options dialog (a double-click on the tool); and the Tangent Circle Tool's radius dialog
@@ -49,11 +49,12 @@ pub const KIND: &str = "pathToolOptions";
 pub const COMMON_TANGENTS: &str = "addon.pathtools.commonTangents";
 /// The kinds of tangent Common Tangents' `tangents` picks, and their labels.
 pub const TANGENT_KINDS: &[(&str, &str)] = &[("All", "all"), ("External", "external"), ("Internal", "internal")];
-/// Add Bounding Rectangle's and Add Bounding Circle's commands, whose menu items open the command
-/// dialog (Offset, One per Object) with a Preview.
+/// Add Bounding Rectangle's and the original Add Bounding Circle command IDs.
 pub const BOUNDING_RECTANGLE: &str = "addon.pathtools.boundingRectangle";
 pub const BOUNDING_CIRCLE: &str = "addon.pathtools.boundingCircle";
-/// Add Inscribed Circle's command, whose menu item runs it with no dialog.
+/// Add Bounding / Inscribed Circle's combined command dialog.
+pub const CIRCLE: &str = "addon.pathtools.circle";
+/// Add Inscribed Circle's original command ID, retained for callers.
 pub const INSCRIBED_CIRCLE: &str = "addon.pathtools.inscribedCircle";
 /// The close modes, as `addon.pathtools.close` names them, and their labels.
 const CLOSE_MODES: [(&str, &str); 3] = [("handles", "Keep Handles"), ("straight", "Straight"), ("smooth", "Smooth")];
@@ -145,8 +146,7 @@ pub fn menu() -> Vec<Node> {
         c("Tangent Circle…", tangent_circle::COMMAND),
         c("Common Tangents…", COMMON_TANGENTS),
         cp("Add Bounding Rectangle…", BOUNDING_RECTANGLE, json!({ "offset": 0, "each": false })),
-        cp("Add Bounding Circle…", BOUNDING_CIRCLE, json!({ "offset": 0, "each": false })),
-        cp("Add Inscribed Circle", INSCRIBED_CIRCLE, json!({})),
+        cp("Bounding/Inscribed Circle…", CIRCLE, json!({ "bounding": true, "offset": 0, "each": false })),
     ]
 }
 
