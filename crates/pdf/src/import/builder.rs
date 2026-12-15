@@ -949,13 +949,13 @@ impl<'p> Builder<'p> {
                         },
                     }
                 }
-                Pattern::Tiling(t) => match self.tiling(t, stroke) {
-                    Some(paint) => (paint, 1.0),
-                    None => {
+                Pattern::Tiling(t) => {
+                    let paint = self.tiling(t, stroke).unwrap_or_else(|| {
                         self.warn("tiling patterns nested too deeply are imported as a flat grey");
-                        (Paint::solid(Color::rgb(0.5, 0.5, 0.5)), 1.0)
-                    }
-                },
+                        Paint::solid(Color::rgb(0.5, 0.5, 0.5))
+                    });
+                    (paint, t.opacity)
+                }
             },
         }
     }
