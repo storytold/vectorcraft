@@ -161,14 +161,14 @@ impl Host {
     }
 }
 
-struct Harness {
-    app: VectorcraftApp,
+pub(crate) struct Harness {
+    pub(crate) app: VectorcraftApp,
     ctx: egui::Context,
     host: Rc<RefCell<Host>>,
 }
 
 impl Harness {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let host = Rc::new(RefCell::new(Host { windows: HashMap::new(), focus: ViewportId::ROOT, time: 0.0 }));
         let shared = host.clone();
         egui::Context::set_immediate_viewport_renderer(move |ctx, viewport| Host::render(&shared, ctx, viewport));
@@ -210,7 +210,7 @@ impl Harness {
     }
 
     /// Float `panel` into a native window and give that window the keyboard.
-    fn float(&mut self, panel: &str) -> ViewportId {
+    pub(crate) fn float(&mut self, panel: &str) -> ViewportId {
         self.app.run("window.panel.float", json!({"panel": panel, "x": 200, "y": 200})).unwrap();
         self.frames(3);
         let viewport = self.viewport(panel);
@@ -221,7 +221,7 @@ impl Harness {
 
     /// Press and release `key` in the window `viewport`, with the text a letter types, then let
     /// the main window run.
-    fn key_in(&mut self, viewport: ViewportId, key: Key) {
+    pub(crate) fn key_in(&mut self, viewport: ViewportId, key: Key) {
         let letter = key.name().len() == 1 && key.name().chars().all(|c| c.is_ascii_alphabetic());
         for pressed in [true, false] {
             let mut events = vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() }];
