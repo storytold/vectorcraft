@@ -8824,6 +8824,11 @@ scope, but their pixels are never recolored. `includeImages: false` leaves other
 For `edit.colors.*`, `fill: false` leaves colorized image fills unchanged. `recolor.apply` always includes fills.
 `edit.colors.toGrayscale` and `edit.colors.adjustBalance` with `mode: "gray"` and `convert: true` store an embedded image
 with one gray channel, so a PDF writes it in gray.
+A CMYK embedded image is recolored from its inks, and it stays a CMYK image (8 bits per ink, keeping its CMYK ICC
+profile) when every new color is CMYK, as with `edit.colors.invert`, `edit.colors.saturate` and
+`edit.colors.adjustBalance` without `convert`. `edit.colors.toCMYK` stores an opaque RGB image as a CMYK image, and
+leaves a CMYK image unchanged. An RGB image with transparent pixels stays RGB.
+`edit.colors.toRGB`, and any other pass that gives RGB colors, stores a CMYK image as an RGB image.
 `includePatterns: false` leaves patterns out. The Blend commands also grade gradient meshes, which keep their shading.
 The `edit.colors.*` commands, including the Blend commands, and `recolor.apply`, `paint.invert`, `paint.complement`,
 `addon.color.filter` and `addon.color.applyNearestSwatch` record no undo step when they change nothing, for example
@@ -9758,8 +9763,11 @@ with the final outline. Thin clipped pieces can supply the style or name when th
 including across selected objects.
 A group whose prepared union is empty supplies neither. If the overlap check cannot determine which
 clipped objects supply the style or name, Unite reports an error and leaves the art unchanged.
-The other Shape Modes use the selected precision for clipping and the group's union. A preliminary group union
-that exceeds the budget reports a complexity error without the "select fewer objects" suffix and leaves the art unchanged.
+The other Shape Modes use the selected precision for clipping and the group's union. An empty group union still
+counts as an operand for Intersect and for the base object in Minus Front and Minus Back. These cases report an
+empty result and leave the art unchanged. When a group of lines causes the empty result, the error names Outline Stroke.
+A preliminary group union that exceeds the budget reports a complexity error without the "select fewer objects"
+suffix and leaves the art unchanged.
 ```json
 {"name":"run_command","arguments":{"command":"object.pathfinder.options","params":{"precision":0.1,"removeUnpainted":true}}}
 ```
@@ -10468,6 +10476,9 @@ unit values instead of the physical save default. Pixel rulers write bare dimens
 `pt` when the document retains point-sized SVG provenance, otherwise bare dimensions.
 
 For SVG saves, Show Code and Show in Browser use the output units resolved by the save command.
+
+SVG and SVGZ export preserve the sides of an uneven width profile when a symbol instance is mirrored.
+An instance whose stroke needs this correction is written as its own art so SVG viewers draw it as on the canvas.
 
 ## SVG interactivity
 

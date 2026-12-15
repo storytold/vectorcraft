@@ -567,9 +567,14 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) ->
                                 .overlay(|overlay| overlay.opened_by(&props.response, Trigger::Click))
                                 .show(ui, |ui, _| crate::panels::transform::live_shape_rows(app, ui, shape, live, true));
                         } else {
-                            // The Lock button is off in isolation mode, as Object › Lock › Selection is.
+                            // The Lock button is off in isolation mode, as Object › Lock › Selection is. Its tip
+                            // names the key Object › Lock › Selection has on this platform, as the menus write it.
+                            let label = match crate::menus::shortcut_of(app, "object.lock") {
+                                Some(chord) => format!("{} ({})", tl!("Lock"), chord.display(crate::keymap::platform())),
+                                None => tl!("Lock").to_string(),
+                            };
                             let lock = IconButton::new(IconSpec::svg(IconId::new("lock")))
-                                .label(tl!("Lock (⌘2)"))
+                                .label(label)
                                 .enabled(crate::menus::enabled(app, "object.lock"))
                                 .show(ui);
                             if lock.clicked() {

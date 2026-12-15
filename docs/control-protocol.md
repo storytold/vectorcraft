@@ -522,8 +522,8 @@ Floating tool groups: dragging or clicking the tear-off bar down a tool group's 
 that opened it over the bar) floats the group as a strip of tool buttons, moved by the same bar and put back in the
 toolbar by the × at its top; `window.floatTools {tool, floating?}` does the same for the group of the current
 layout holding `tool` (omitting `floating` toggles). A new strip requires several tools. You can put back a strip
-that Edit Toolbar leaves open with one tool. Window › Tools hides the strips with
-the Tools panel and reopens each strip if a group in the current layout starts with the strip's first tool, even
+that Edit Toolbar leaves open with one tool. Window › Tools hides the strips with the Tools panel and
+reopens each strip hidden with it if a group in the current layout starts with the strip's first tool, even
 when that tool is alone. Switching between the Basic and Advanced toolbars closes an open strip whose group the new
 toolbar does not have, and so does an Edit Toolbar edit or reset that changes the toolbar and leaves no group
 starting with the strip's first tool. While a group floats, the presses
