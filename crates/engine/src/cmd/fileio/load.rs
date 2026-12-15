@@ -1062,10 +1062,14 @@ impl ReadFile {
     fn finish_links(&mut self) {
         let Some((update_links, low_res_proxy_eps)) = self.links_left.take() else { return };
         let base = crate::cmd::links::LinkBase::file(self.path.as_deref());
-        self.links = vectorcraft_doc::cancel::quiet(|| crate::cmd::links::resolve(&mut self.loaded.doc, base, update_links, low_res_proxy_eps));
+        let mut doc = self.loaded.doc.clone();
+        let links = vectorcraft_doc::cancel::quiet(|| crate::cmd::links::resolve(&mut doc, base, update_links, low_res_proxy_eps));
         if vectorcraft_doc::cancel::is_cancelled() {
+            self.links_left = Some((update_links, low_res_proxy_eps));
             return;
         }
+        self.loaded.doc = doc;
+        self.links = links;
         if matches!(self.loaded.format.id, "dxf" | "dwg") {
             self.loaded.warnings.extend(super::dxfimport::missing_image_notes(&self.links.missing));
         }

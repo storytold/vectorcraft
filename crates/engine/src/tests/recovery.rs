@@ -333,17 +333,78 @@ fn canceled_restore_leaves_the_copy_available_for_retry() {
     drop(s);
 
     let mut s = relaunch(&store);
-    let params = json!({"file": file});
     let token = CancelToken::new();
     token.cancel();
-    let result = scope(&token, None, || s.execute("file.recovery.restore", &params));
-    assert!(matches!(result, Err(EngineError::Cancelled)));
-    assert!(s.documents().is_empty());
-    let listed = s.execute("file.recovery.list", &json!({})).unwrap();
-    assert_eq!(listed["copies"][0]["file"], file);
+    for params in [json!({"file": file}), json!({})] {
+        let result = scope(&token, None, || s.execute("file.recovery.restore", &params));
+        assert!(matches!(result, Err(EngineError::Cancelled)));
+        assert!(s.documents().is_empty());
+        let listed = s.execute("file.recovery.list", &json!({})).unwrap();
+        assert_eq!(listed["copies"][0]["file"], file);
+    }
 
-    assert_eq!(restored(s.execute("file.recovery.restore", &params).unwrap()), 1);
+    assert_eq!(restored(s.execute("file.recovery.restore", &json!({})).unwrap()), 1);
     assert_eq!(s.documents().len(), 1);
+}
+
+#[test]
+fn canceled_restore_returns_the_copy_already_opened() {
+    use vectorcraft_doc::cancel::{CancelToken, scope};
+
+    struct CancelOnRead {
+        inner: Arc<MemoryStore>,
+        entry: String,
+        token: CancelToken,
+    }
+
+    impl RecoveryStore for CancelOnRead {
+        fn list(&self) -> std::result::Result<Vec<String>, String> {
+            self.inner.list()
+        }
+        fn read(&self, name: &str) -> std::result::Result<Vec<u8>, String> {
+            if name == self.entry {
+                self.token.cancel();
+            }
+            self.inner.read(name)
+        }
+        fn write(&self, name: &str, bytes: &[u8]) -> std::result::Result<(), String> {
+            self.inner.write(name, bytes)
+        }
+        fn remove(&self, name: &str) -> std::result::Result<(), String> {
+            self.inner.remove(name)
+        }
+        fn location(&self) -> String {
+            self.inner.location()
+        }
+        fn lock(&self, area: &str) -> std::result::Result<cmd::recovery::Lock, String> {
+            self.inner.lock(area)
+        }
+    }
+
+    let (mut s, store) = session();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 20})).unwrap();
+    let saved = s.execute("file.recovery.save", &json!({})).unwrap();
+    let mut files: Vec<_> = saved["saved"].as_array().unwrap().iter().map(|row| row["file"].as_str().unwrap()).collect();
+    files.sort_unstable();
+    let second = files[1];
+    drop(s);
+
+    let token = CancelToken::new();
+    let mut s = Session::new();
+    s.recovery.set_store(Arc::new(CancelOnRead { inner: store, entry: format!("{second}.vectorcraft"), token: token.clone() }));
+    let result = scope(&token, None, || s.execute("file.recovery.restore", &json!({}))).unwrap();
+    assert!(token.is_cancelled());
+    assert_eq!(s.documents().len(), 1);
+    assert_eq!(result["restored"].as_array().unwrap().len(), 1);
+    assert_eq!(result["restored"][0]["file"], s.doc().unwrap().recovery.as_ref().unwrap().file.as_str());
+    assert_eq!(result["failed"], json!([]));
+
+    let listed = s.execute("file.recovery.list", &json!({})).unwrap();
+    let pending = listed["copies"].as_array().unwrap().iter().find(|row| row["file"] == second).unwrap();
+    assert_eq!(pending["open"], false);
+    assert_eq!(restored(s.execute("file.recovery.restore", &json!({"file": second})).unwrap()), 1);
+    assert_eq!(s.documents().len(), 2);
 }
 
 /// A threaded frame whose first paragraph continues from the frame before is restored without

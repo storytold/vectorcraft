@@ -253,7 +253,9 @@ fn editing_data(name: &str, bytes: &[u8]) -> Result<Option<Document>> {
     if doc.is_some() || !super::place::document::is_postscript(bytes) {
         return Ok(doc);
     }
-    Ok(vectorcraft_eps::native(bytes).and_then(|data| vectorcraft_format::load(&data).ok()))
+    let doc = vectorcraft_eps::native(bytes).and_then(|data| vectorcraft_format::load(&data).ok());
+    crate::cancel::check()?;
+    Ok(doc)
 }
 
 /// Collect dependencies depth-first so nested VectorCraft files are rewritten before

@@ -1624,10 +1624,17 @@ fn restore(s: &mut Session, p: &Value) -> Result<Value> {
     let store = need_store(s, C)?;
     let one = str_param(p, "file").is_some();
     let (mut restored, mut failed) = (vec![], vec![]);
-    for (area, files, hold) in targets(s, store.as_ref(), C, p)? {
+    'areas: for (area, files, hold) in targets(s, store.as_ref(), C, p)? {
         for f in files {
             match restore_one(s, &store, &f) {
                 Ok(r) => restored.push(r),
+                Err(EngineError::Cancelled) => {
+                    tidy(store.as_ref(), &area, hold);
+                    if restored.is_empty() {
+                        return Err(EngineError::Cancelled);
+                    }
+                    break 'areas;
+                }
                 Err(e) if one => return Err(e),
                 // A damaged copy doesn't hold the others back.
                 Err(e) => failed.push(json!({ "file": f, "error": e.to_string() })),

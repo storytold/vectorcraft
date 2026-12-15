@@ -812,9 +812,9 @@ while an export runs (#2165, #2171, #2172):
   document is exactly as it was and the engine is free for the next call. An unknown, finished or
   malformed `requestId` is ignored, and so is a cancel of `initialize`. A call without checkpoints
   (every ordinary edit is over in milliseconds) runs to its end, but its reply is dropped all the
-  same. Against a running app (`--connect`) the server stops waiting and drops the connection, but
-  the app cannot be told to stop what it started.
-  A canceled PDF import stops between pages and opens nothing.
+  same. In the headless server, a canceled PDF page import stops between pages and opens nothing.
+  With `--connect`, the server stops waiting and drops the connection if it observes cancellation
+  while waiting for the app's reply. The command can continue in the app.
   Print jobs also check for cancellation while reading separated image plates and between output
   sheets. In headless mode, the existing output file stays intact if the job observes cancellation
   before replacing it. A cancel after replacement can still suppress the reply. With `--connect`,

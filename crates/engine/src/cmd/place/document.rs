@@ -70,6 +70,7 @@ pub(crate) fn editing_data(name: &str, bytes: &[u8]) -> Option<Document> {
         return None;
     }
     let opts = fileio::LoadOptions::default();
+    vectorcraft_doc::cancel::check().ok()?;
     let opened = vectorcraft_pdf::open_pdf(bytes, None).ok();
     let read = match &opened {
         Some(opened) => fileio::opened_page_document(bytes, opened, 0, &opts),

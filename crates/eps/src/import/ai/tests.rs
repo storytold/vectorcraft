@@ -6925,7 +6925,7 @@ fn ascii85_comment_lines(bytes: &[u8]) -> String {
 }
 
 #[test]
-fn an_embedded_pdf_reports_no_pages_and_aborts_the_editing_read_when_cancelled() {
+fn an_embedded_pdf_reports_no_pages_and_an_already_canceled_editing_read_stops() {
     use std::cell::Cell;
     use std::rc::Rc;
     use vectorcraft_doc::cancel::{self, CancelToken, ProgressSink};
@@ -6964,19 +6964,6 @@ fn an_embedded_pdf_reports_no_pages_and_aborts_the_editing_read_when_cancelled()
         crate::layered_ai_from(layers, Document::new(200.0, 100.0), vec![], false, false, 1.0, NameEncoding::default())
     });
     assert_eq!(PDF_PART_RECOVERIES.with(Cell::get), recoveries);
-    assert!(matches!(cancelled, Err(e) if e == cancel::Cancelled.to_string()));
-}
-
-#[test]
-fn cancelled_editing_data_without_layers_returns_an_error() {
-    use vectorcraft_doc::cancel::{self, CancelToken};
-
-    let layers = crate::AiLayers::decoded(Ok(stream("").into_bytes()));
-    let token = CancelToken::new();
-    token.cancel();
-    let cancelled = cancel::scope(&token, None, || {
-        crate::layered_ai_from(layers, Document::new(200.0, 100.0), vec![], false, false, 1.0, NameEncoding::default())
-    });
     assert!(matches!(cancelled, Err(e) if e == cancel::Cancelled.to_string()));
 }
 

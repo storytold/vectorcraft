@@ -85,6 +85,23 @@ fn pdf_clipboard_paste_keeps_live_text_on_the_selected_page() {
 }
 
 #[test]
+fn pdf_clipboard_import_returns_canceled_from_either_read() {
+    use vectorcraft_doc::cancel::{self, CancelToken};
+
+    let data = vectorcraft_format::base64_encode(&live_text_pdf());
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let token = CancelToken::new();
+    token.cancel();
+    // The editing-data read sees cancellation first. Falling back to page 3 gives a page error.
+    for (editing, page) in [(false, 2), (true, 3)] {
+        let params = json!({"dataBase64": data, "editingData": editing, "page": page});
+        let result = cancel::scope(&token, None, || s.execute("clipboard.importPdf", &params));
+        assert!(matches!(result, Err(crate::EngineError::Cancelled)), "{result:?}");
+    }
+}
+
+#[test]
 fn pdf_place_honors_explicit_text_outlines() {
     let bytes = live_text_pdf();
     let mut s = Session::new();

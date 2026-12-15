@@ -499,8 +499,9 @@ pub fn poll(app: &mut VectorcraftApp) {
 
 /// The progress window's Cancel: the files being read, and the files picked with them that wait
 /// their turn ([`queue`]), don't open, and the DWG drawings being converted don't open or place.
-/// An importer plug-in stops between two slices of its budget; a built-in reader or a conversion
-/// finishes and the result is dropped → `{cancelled: n}`.
+/// A PDF page import stops before its next page, and reading linked files stops. An importer
+/// plug-in stops between two slices of its budget. Other built-in readers and conversions run to
+/// completion, and their results are dropped. Returns `{cancelled: n}`.
 pub fn cancel_all(app: &mut VectorcraftApp) -> Value {
     let cancelled = std::mem::take(&mut app.opening.pending);
     let converting = std::mem::take(&mut app.opening.converting);
