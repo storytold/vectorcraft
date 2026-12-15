@@ -255,11 +255,26 @@ impl Renderer {
         // Overprinting characters darken per draw, like overprinting fills and strokes
         // ([`proof`]); the object blend mode is Normal here or applied by an enclosing layer.
         let overprints = proof::overprints(f.opts);
-        // Composite symbol overrides can change the ink after proof preparation inspected the
-        // definition. Classify the final paint, keeping the proof's earlier separation decisions.
-        let check_white = overprints && f.doc.setup.discard_white_overprint && f.opts.proof.as_ref().is_none_or(|p| p.separations.is_none());
+        // Judge the effective paint after symbol overrides. In a separation an ink filtered
+        // out of the plate also looks white, so read the placed original when available.
+        let source_doc = f.unseparated.unwrap_or(f.doc);
+        let source = if overprints && f.unseparated.is_some() {
+            f.unseparated_node(n.id).and_then(|node| match &node.kind {
+                NodeKind::Text(text) => Some(text),
+                _ => None,
+            })
+        } else {
+            None
+        };
+        let composite = f.opts.proof.as_ref().is_none_or(|p| p.separations.is_none());
+        let check_white = overprints && source_doc.setup.discard_white_overprint;
         let white = std::cell::OnceCell::new();
-        let char_overprints = |on, paint| on && !(check_white && is_white(paint) && white.get_or_init(|| DiscardWhite::of(f.doc)).discards(paint));
+        let char_overprints = |on, paint, has_original| {
+            on && !(check_white
+                && (composite || has_original)
+                && is_white(paint)
+                && white.get_or_init(|| DiscardWhite::of(source_doc)).discards(paint))
+        };
         let overprint = |ctx: &mut RenderContext, on: bool| {
             if overprints {
                 ctx.set_blend_mode(if on { blend_mode(vectorcraft_color::BlendMode::Darken) } else { BlendMode::default() });
@@ -303,6 +318,8 @@ impl Renderer {
         let original_colours = separation_glyph_colours(f, n, t, g);
         let colours = original_colours.as_ref().unwrap_or(&g.colours);
         for (i, run) in t.runs.iter().enumerate() {
+            let original = source.and_then(|text| text.runs.get(i));
+            let style = &original.unwrap_or(run).style;
             // Colour bitmap glyphs paint themselves: the run's fill and stroke don't.
             for (_, image, to_text) in g.images.iter().filter(|(r, ..)| *r == i) {
                 overprint(ctx, false);
@@ -320,12 +337,12 @@ impl Renderer {
             ctx.set_fill_rule(peniko::Fill::NonZero);
             if paint::set_fill_paint(ctx, &run.style.fill, g.bounds, f) {
                 self.fold_alpha(ctx, f.ink, &run.style.fill);
-                overprint(ctx, char_overprints(run.style.overprint_fill, &run.style.fill));
+                overprint(ctx, char_overprints(style.overprint_fill, &style.fill, original.is_some()));
                 ctx.fill_path(path);
             }
             if run.style.has_stroke() {
                 // Character strokes are drawn in text space, with their cap, join and dashes.
-                overprint(ctx, char_overprints(run.style.overprint_stroke, &run.style.stroke));
+                overprint(ctx, char_overprints(style.overprint_stroke, &style.stroke, original.is_some()));
                 let chars = kept.then_some((g, i));
                 let stroke = g.stroke(Some(i));
                 self.draw_stroke(ctx, f, t.xf, &stroke, FillRule::NonZero, &run.style.stroke_layer(), chars, g.bounds);

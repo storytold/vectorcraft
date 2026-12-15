@@ -939,14 +939,30 @@ fn bitmap_simulation_checks_white_after_an_inline_symbol_override() {
     let carrier = text(&mut doc, false, &["Inline"]);
     insert(&mut doc, carrier);
 
+    let white_style = CharStyle { fill: Paint::solid(Color::WHITE), overprint_fill: true, ..Default::default() };
+    let glyph = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 28.0), "H", white_style))));
+    define(&mut doc, "White glyph", glyph);
+    doc.symbols.last_mut().unwrap().dynamic = true;
+    let mut painted = instance(&mut doc, "Yellow override", "White glyph", Affine::IDENTITY);
+    painted.extras_mut().symbol_overrides.push(SymbolOverride { fill: Some(Paint::solid(Color::rgb(1.0, 1.0, 0.0))), ..Default::default() });
+    define(&mut doc, "Yellow inline", painted);
+    let mut carrier = text(&mut doc, false, &["Yellow inline"]);
+    carrier.transform(Affine::translate((90.0, 0.0)), true);
+    insert(&mut doc, carrier);
+
     let set = settings(json!({"advanced": {"overprints": "simulate", "printAsBitmap": true}}));
-    let white_pixels = |doc: &Document| {
+    let painted_pixels = |doc: &Document| {
         let bitmap = crate::cmd::printadvanced::prepare("file.print", doc, &set, &[], false).unwrap().unwrap();
-        pixels(&bitmap, RenderOptions::default()).as_chunks::<4>().0.iter().filter(|pixel| **pixel == [255; 4]).count()
+        let image = pixels(&bitmap, RenderOptions::default());
+        let rgba = image.as_chunks::<4>().0;
+        let white = rgba.iter().filter(|pixel| **pixel == [255; 4]).count();
+        let green = rgba.iter().filter(|pixel| pixel[1].saturating_sub(pixel[0].max(pixel[2])) >= 64).count();
+        (white, green)
     };
     doc.setup.discard_white_overprint = false;
-    let overprinted = white_pixels(&doc);
+    let (overprinted, _) = painted_pixels(&doc);
     doc.setup.discard_white_overprint = true;
-    let knocked_out = white_pixels(&doc);
+    let (knocked_out, green) = painted_pixels(&doc);
     assert!(knocked_out > overprinted + 10, "the white glyph knocks out cyan: {knocked_out} white pixels vs {overprinted}");
+    assert!(green > 10, "the glyph recolored to yellow overprints cyan: {green} green pixels");
 }

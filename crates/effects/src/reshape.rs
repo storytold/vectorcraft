@@ -383,8 +383,18 @@ fn row_effects_of(fx: &[Effect]) -> Vec<Effect> {
 /// Effects an instance passes on to its artwork's fills and strokes, including outlined type.
 #[derive(Default)]
 pub struct InstanceRowEffects {
+    symbol: Option<String>,
     fill: Vec<Effect>,
     stroke: Vec<Effect>,
+}
+
+impl InstanceRowEffects {
+    /// Add the inherited effects to a piece of art produced during outlining.
+    pub fn apply_to_art(&self, doc: &Document, art: &mut Node) {
+        if let Some(symbol) = &self.symbol {
+            add_row_effects(Some(doc), symbol, art, &self.fill, &self.stroke, true);
+        }
+    }
 }
 
 /// `art`, the art symbol instance `n` places, with the visible geometry and raster effects of
@@ -417,8 +427,9 @@ fn add_instance_rows(doc: Option<&Document>, n: &Node, art: &mut Node, live: boo
     let stroke = active_stroke(n).map_or(vec![], |s| row_effects_of(&s.effects));
     if !fill.is_empty() || !stroke.is_empty() {
         add_row_effects(doc, symbol, art, &fill, &stroke, live);
+        return InstanceRowEffects { symbol: Some(symbol.clone()), fill, stroke };
     }
-    InstanceRowEffects { fill, stroke }
+    InstanceRowEffects::default()
 }
 
 /// Does the art of the symbol named `from` in `doc` hold an instance of the symbol named `to`, at
@@ -875,7 +886,13 @@ fn outline_text_art<E>(
     let mut children: Vec<Arc<Node>> = vec![];
     for (i, (bp, run)) in runs.iter().zip(&t.runs).enumerate() {
         // Colour glyphs paint themselves, under their run's fill, as the renderer paints them.
-        children.extend(colours.iter().filter(|(r, _)| *r == i).map(|(_, art)| Arc::new(with_id(art, n.id))));
+        children.extend(colours.iter().filter(|(r, _)| *r == i).map(|(_, art)| {
+            let mut piece = with_id(art, n.id);
+            if let Some(doc) = doc {
+                rows.apply_to_art(doc, &mut piece);
+            }
+            Arc::new(piece)
+        }));
         if bp.elements().is_empty() {
             continue;
         }
@@ -919,7 +936,10 @@ fn outline_text_art<E>(
         children.push(glyphs(above));
     }
     // Shared outline consumers include 3D profiles: nondrawing frames supply no geometry.
-    if include_frame && let Some(frame) = n.type_path_shape().filter(|frame| frame.appearance.items.iter().any(crate::paints)) {
+    if include_frame && let Some(mut frame) = n.type_path_shape().filter(|frame| frame.appearance.items.iter().any(crate::paints)) {
+        if let Some(doc) = doc {
+            rows.apply_to_art(doc, &mut frame);
+        }
         children.insert(0, Arc::new(frame));
     }
     let mut g = Node::group(n.id, children);

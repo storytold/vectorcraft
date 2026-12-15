@@ -666,6 +666,11 @@ impl How<'_> {
     /// Whether type `n` has an overprinting character fill or stroke that Discard White Overprint
     /// knocks out ([`DiscardWhite::discards`]).
     fn white_characters(&self, n: &Node) -> bool {
+        // Composite drawing can still apply instance paints after preparation. The text
+        // renderer decides from the final paint, before applying Darken.
+        if self.plates.is_none() {
+            return false;
+        }
         let white = |r: &vectorcraft_doc::TextRun| {
             (r.style.overprint_fill && self.discard_white.discards(&r.style.fill))
                 || (r.style.overprint_stroke && self.discard_white.discards(&r.style.stroke))

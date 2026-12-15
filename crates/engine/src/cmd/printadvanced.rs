@@ -252,8 +252,9 @@ impl<'a> CharacterOutlines<'a> {
                 let mut placed = art.clone();
                 placed.visible = true;
                 placed.transform(xf, true);
+                rows.apply_to_art(self.doc, &mut placed);
                 let mut placed = Arc::new(placed);
-                self.outline(&mut placed, depth, inline_depth + 1, &effects::InstanceRowEffects::default())?;
+                self.outline(&mut placed, depth, inline_depth + 1, rows)?;
                 Ok::<_, EngineError>(Some(placed))
             })?,
             NodeKind::SymbolInstance { symbol, xf } => self.place_instance(node, symbol, *xf, depth, inline_depth)?,
@@ -281,7 +282,8 @@ impl<'a> CharacterOutlines<'a> {
     fn place_instance(&mut self, node: &Node, name: &str, xf: Affine, depth: usize, inline_depth: u32) -> Result<Option<Node>> {
         let Some(symbol) = self.symbols.symbol(name) else { return Ok(None) };
         self.charge_copy(&symbol.art)?;
-        let painted = vectorcraft_render::instance_art(&symbol.art, node);
+        let mut painted = vectorcraft_render::instance_art(&symbol.art, node);
+        painted.visible = true;
         cancel::check()?;
         if let Some(slice) = self.doc.symbol_slice_map(name, xf) {
             let estimate = slice.most_placed(&painted, self.doc);
