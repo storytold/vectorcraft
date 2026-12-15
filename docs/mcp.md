@@ -10303,7 +10303,17 @@ art, or the instance's own, paint onto it.
 `object.expand {object?, fill?, stroke?, gradient?, steps?}` (Object → Expand…) turns the selection into plain art in
 one undo step. `object` (on by default) turns the symbol instances in the selection without effects (on the instance
 or on its fills and strokes) and not in perspective, those in a placed document's art included, into their art as `symbol.breakLink` places it (the instances
-that art holds stay instances; a hidden or locked instance's art stays hidden or locked), outlines type, turns live shapes into paths and bakes effects; `stroke` (on)
+that art holds stay instances; a hidden or locked instance's art stays hidden or locked), outlines type, turns live shapes into paths, turns gradient meshes, those in blends, repeats and envelopes included,
+into groups of flat-colored pieces in their place in the stacking order (as `object.mesh.expand` does) and bakes effects.
+A mesh's perspective plane, Text Wrap and any effect that could not be baked stay on its group. The pieces are cut and
+colored as in SVG export. If the mesh has no see-through points, and neither it nor a group it is in has Text Wrap,
+each piece extends under later pieces, except across a fold, to keep the background from showing at their shared edges. Area type that wrapped
+around the mesh's bounding box wraps around the group's pieces after expansion, as it does around any group. A mesh in a
+blend that stays live (the steps of a blend of blends) stays a mesh. Mesh expansion makes at most 4,000,000 objects, and
+no more objects and anchor points than keep the document within the limits for opening a document (4,194,304
+objects and 33,554,432 anchor points, or 524,288 and 4,194,304 in the web build), counting its objects, the anchor
+points of its paths and the outlines area type wraps around. Past a limit, the whole Expand is an
+error that leaves the artwork unchanged. `stroke` (on)
 outlines strokes into filled paths, the stroked paths that baking effects leaves included (a group's own stroke among
 them, #3089); `fill` (on) expands gradient fills: with `gradient: "objects"` (the default) into
 `steps` (1–1000, default 255) solid objects (rectangles across a linear gradient, each from its band to the far end so
@@ -12357,7 +12367,10 @@ flyout's Use Preview Bounds), the Transform panel's and Control bar's X, Y, W an
 `object.align`, `object.distribute` and `object.distributeSpacing` measure visual bounds, which include the strokes
 (see Stroke bounds and clicks). With Trim Inner Stroke Lobes on Tight Curves enabled, a stroke without a brush
 that loses a lobe is measured by its outlined area, including painted type paths, clipping paths and strokes in
-groups or symbol instances.
+groups or symbol instances. Two kinds of stroke keep their untrimmed measure: the strokes of type's own characters
+and those in a scaled symbol with nine-slice guides. The preference is read each time a command measures, as Use
+Preview Bounds and Align to Glyph Bounds are, so an action's Align or Distribute step measures with the preferences
+in force when it plays.
 With Use Preview Bounds off, these commands measure the paths. The three Align commands also take
 `bounds: "preview"|"geometric"` for one call. `object.setBounds` then sets the visual box: with Scale Strokes &
 Effects off a 100 pt wide rectangle with a 10 pt stroke set to `width: 220` gets a 210 pt path.
@@ -12939,6 +12952,22 @@ File Handling › `appendConverted` (on by default): an older native file (the f
 older format version) opens titled `<name> [Converted]`, and Save doesn't write over it: `document.save` without a
 `path` answers with a suggested `.vectorcraft` name (the app asks for one). Off, it opens under its own name and Save
 writes over it.
+
+The File Handling preference `hostSaveInPlace` is off by default and appears when a web host can open files.
+With it on, a document the hosting page opens
+(`vectorcraft:open`, `window.vectorcraft.openFile`) keeps the file's name as its file, so Save sends it back to the page
+under that name and in its format without asking, where a file of that format opened from disk would save back. A
+file whose name another open document already has as its file opens untitled, and on the web Save of a document whose
+file name another open document shares asks for a name and a format, suggesting a numbered name no open document
+uses. The app checks the suggestion again after any follow-up options or confirmation dialog. If another document
+took the name, Save asks again with the next available number. You can replace the suggestion with a name of your
+choice. An automatic save to the hosting page checks every filename it will write, including companion files.
+If a name is taken or too long, the app stops before writing any files.
+With the preference off, the document opens untitled and its first Save asks for a name and a format
+(see `docs/web-embed.md`). Keep the cleaned filename within 255 characters, including the extension.
+The `vectorcraft:open` bridge keeps the first 255 characters. With `window.vectorcraft.openFile`, a longer
+cleaned name opens the document untitled even with the preference on, so its first Save asks for a name
+and a format. `prefs.set` requires a boolean.
 
 ## Width points
 
@@ -14908,6 +14937,14 @@ Batch exports (#1935):
   `preset`, its format settings, its prefix (none when it has none), its `folders` (Create Sub-folders is on for `rows`
   only) and anti-aliasing. With Create Sub-folders off, `assets.export` writes every file into the folder itself,
   mobile and density rows included.
+- **Extended dialog options:** with the File Handling preference `exportForScreensExtended` on (`prefs.set`; off by
+  default), the Export for Screens dialog also shows Export Preset (Custom and every preset, with Save Preset… and
+  Delete Preset buttons; Delete applies to a saved preset only), Folders (the five `folders` modes, in place of
+  Create Sub-folders), Insert (adds a token to the end of the filename pattern), Start at (`counterStart`, a whole
+  number from 0 to 999999), an example of the first file's name, and a Preset list for the format rows (Custom, or the
+  mobile or density rows). With it off, the dialog shows its standard controls only. Whatever the preference, `ui.dialog.set` on the dialog takes `folders`
+  (one of the five modes) and `counterStart` (a whole number from 0 to 999999) and refuses other values, and
+  `ui.inspect` reports the folder mode in effect as `folders`.
 
 ```json
 {"name":"run_command","arguments":{"command":"document.exportForScreens","params":{"range":"1-3","name":"COMPANY-Logo-<filename>-####-YYYYMMDD","folders":"format","formats":[{"format":"svg"},{"format":"png"},{"format":"pdf"},{"format":"pdf","suffix":"-print","marks":{"trim":true,"registration":true,"colorBars":true,"pageInfo":true}}]}}}
@@ -15097,6 +15134,10 @@ each `%%Page` sets its paper size, separations name their ink (`%%PlateColor`) a
 (`frequency`, `angle`, a round dot), a fixed flatness is written
 (`setflat`), negatives invert the transfer, and the marks print in Registration. PostScript has no transparency: it
 is flattened first with `flattenerPreset` (`medium` by default; `high`, `low` or a saved one), with a warning.
+
+PostScript separations apply brush overprint to symbol paints and colorized images in brush stamps. They warn when
+the symbol expansion limit leaves artwork out of an overprinting stamp. Print separations preserve source pixels
+for colorized brush tips and brush opacity masks when the same image also prints as artwork.
 
 The Graphics section's Fonts setting (`settings.graphics.fonts`) sets how the PostScript file carries type in a solid
 fill, as [the help page](https://help.adobe.com/archive/en_US/illustrator/cs3/illustrator_cs3_help.pdf#page=418)

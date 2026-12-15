@@ -70,6 +70,12 @@ fn export_with_report_inner(doc: &Document, opts: &PdfOptions, left_out: &mut Ha
     };
     // Geometry effects can expand meshes before the page walk. Keep their diagnostic sources
     // on the baked pieces so only pieces that survive export report lost ink.
+    let scoped = (doc.has_placed() || doc.unknown.contains_key(vectorcraft_brush::DOC_KEY)).then(|| {
+        let mut scoped = doc.clone();
+        vectorcraft_brush::scope_placed_brushes(&mut scoped);
+        scoped
+    });
+    let doc = scoped.as_ref().unwrap_or(doc);
     let baked = vectorcraft_doc::symbol_overrides::with_source_inks(|| vectorcraft_effects::bake_document_placing_symbols(doc, true, layers));
     // Baking stops early when cancelled, leaving a half-baked copy that must not be written.
     vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;

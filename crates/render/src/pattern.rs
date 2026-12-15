@@ -84,6 +84,7 @@ impl Deps {
 }
 
 struct TileEntry {
+    brush_plate: Option<vectorcraft_doc::BrushPlate>,
     art: Vec<Arc<Node>>,
     /// `None` for art that shows only itself.
     deps: Option<Deps>,
@@ -276,6 +277,7 @@ fn rasterize(r: &mut Renderer, f: &Frame, def: &PatternDef, region: Rect, size: 
         ink: f.ink,
         plates: f.plates,
         unseparated: f.unseparated,
+        brush_plate: f.brush_plate,
         neutral_marks: f.neutral_editor_marks,
         editor_reference: f.editor_reference,
         editor_probe: f.editor_probe,
@@ -295,6 +297,7 @@ struct TileDraw<'a> {
     ink: Ink,
     plates: Option<&'a crate::proof::PlateLut>,
     unseparated: Option<&'a Document>,
+    brush_plate: Option<&'a vectorcraft_doc::BrushPlate>,
     neutral_marks: bool,
     editor_reference: u8,
     editor_probe: Option<u8>,
@@ -353,6 +356,7 @@ fn rasterize_as<T>(
             unseparated_art: None,
             editor_marks: tile.editor_marks,
             unseparated: tile.unseparated,
+            brush_plate: tile.brush_plate,
             blended_editor_marks: None,
             editor_probe: tile.editor_probe,
             blending_editor_marks: tile.blending_editor_marks,
@@ -449,7 +453,8 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             tiles
                 .get(key, t)
                 .filter(|e| {
-                    e.params == params
+                    e.brush_plate.as_ref() == f.brush_plate
+                        && e.params == params
                         && same_art(&e.art, &def.art)
                         && std::ptr::eq(e.cms.as_ptr(), Arc::as_ptr(&cms))
                         && e.deps.as_ref().is_none_or(|d| d.current(doc))
@@ -528,6 +533,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                 let tiles = &mut c.tiles[ink.index()];
                 let (t, bytes) = (tiles.tick(), size_of::<TileEntry>() + w as usize * h as usize * 4);
                 let entry = TileEntry {
+                    brush_plate: f.brush_plate.cloned(),
                     art: def.art.clone(),
                     deps,
                     cms: Arc::downgrade(&cms),
@@ -583,17 +589,18 @@ fn pattern_swatch<P: FramePixels>(doc: &Document, name: &str, size: u32) -> Opti
     let at = (region, (px, px), true);
     let images = (false, true, false);
     let opts = RenderOptions::default();
+    let tile = || TileDraw { brush_plate: doc.brush_plate.as_ref(), ..Default::default() };
     // A document the page draws through ink planes ([`Renderer::blends_in_cmyk`]) shows its
     // swatches through them too, so a swatch has the colors its pattern has on the page.
     let pixels = if Renderer::blends_in_cmyk(doc, &opts) {
         let (cmy, k) = with_tile_renderer(|r| {
-            let (cmy, _) = rasterize_as(r, doc, def, at, TileDraw { ink: Ink::Cmy, ..Default::default() }, images, <Vec<u8> as FramePixels>::finish);
-            let (k, _) = rasterize_as(r, doc, def, at, TileDraw { ink: Ink::K, ..Default::default() }, images, <Vec<u8> as FramePixels>::finish);
+            let (cmy, _) = rasterize_as(r, doc, def, at, TileDraw { ink: Ink::Cmy, ..tile() }, images, <Vec<u8> as FramePixels>::finish);
+            let (k, _) = rasterize_as(r, doc, def, at, TileDraw { ink: Ink::K, ..tile() }, images, <Vec<u8> as FramePixels>::finish);
             (cmy, k)
         })?;
         P::from_bytes(crate::ink::compose(&cmy, &k, &[], &opts, 0).0)
     } else {
-        with_tile_renderer(|r| rasterize_as(r, doc, def, at, TileDraw::default(), images, P::finish))?.0
+        with_tile_renderer(|r| rasterize_as(r, doc, def, at, tile(), images, P::finish))?.0
     };
     Some(Rendered { width: px as u32, height: px as u32, pixels })
 }

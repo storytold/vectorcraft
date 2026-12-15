@@ -99,6 +99,10 @@ pub fn open(app: &mut VectorcraftApp, mode: Mode, path: Option<&str>) {
 /// [`open`] for Export Selection when `selection`: the dialog has no artboards to choose, and the
 /// code and the browser preview show the selection's crop.
 pub(crate) fn open_with(app: &mut VectorcraftApp, mode: Mode, path: Option<&str>, selection: bool) {
+    open_with_suggestion(app, mode, path, selection, None);
+}
+
+pub(crate) fn open_with_suggestion(app: &mut VectorcraftApp, mode: Mode, path: Option<&str>, selection: bool, suggested_from: Option<String>) {
     let mut fields = first_use();
     // Fonts start from Document Setup → Type → Export.
     if app.session.active().is_some_and(|st| st.doc.setup.export_text == vectorcraft_doc::ExportText::Appearance) {
@@ -163,7 +167,7 @@ pub(crate) fn open_with(app: &mut VectorcraftApp, mode: Mode, path: Option<&str>
             .values(Bind::bound(fields))
             .extra_buttons(vec![(BROWSER_ACTION.into(), browser)])
     });
-    export_host::open(app, Export::Svg { mode }, selection, dialog);
+    export_host::open(app, Export::Svg { mode, suggested_from }, selection, dialog);
 }
 
 /// A choice row over `(value, label)` pairs.
@@ -262,7 +266,8 @@ fn options(mode: Mode, f: &DialogFields) -> Value {
 }
 
 pub(super) fn confirm(app: &mut VectorcraftApp, open: &Open, fields: &DialogFields) -> Result<After, String> {
-    let Export::Svg { mode } = open.kind else { return Err("not the SVG options".into()) };
+    let Export::Svg { mode, suggested_from } = &open.kind else { return Err("not the SVG options".into()) };
+    let mode = *mode;
     let selection = open.selection;
     let opts = options(mode, fields);
     if mode == Mode::Export && fields.bool("useArtboards").unwrap_or(false) && !selection {
@@ -294,7 +299,11 @@ pub(super) fn confirm(app: &mut VectorcraftApp, open: &Open, fields: &DialogFiel
         Mode::SaveCopy => "file.saveCopy",
     };
     // The command runs in OK, so a refusal keeps the dialog open; nothing follows its closing.
-    app.run(id, params).map(|_| None)
+    match suggested_from {
+        Some(base) => io::save_under_host_suggestion(app, fileio::SaveMode::SaveAs, &params, base),
+        None => app.run(id, params),
+    }
+    .map(|_| None)
 }
 
 /// The SVG options the dialog's OK writes with: [`options`], with hidden layers kept (not

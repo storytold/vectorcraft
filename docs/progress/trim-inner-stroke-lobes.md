@@ -1,0 +1,1 @@
+General has a new preference, Trim Inner Stroke Lobes on Tight Curves, off by default. With it on, where half a stroke's width is more than the radius a curve turns with, the stroke stops at the center of the turn instead of painting a round lobe past it. The canvas, Outline Stroke and the exports use the same outline.

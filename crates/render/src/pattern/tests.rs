@@ -876,3 +876,38 @@ fn tile_renderer_depth_survives_caught_panics() {
     }
     assert!(with_tile_renderer(|_| ()).is_some(), "depth leaked after caught panics");
 }
+
+#[test]
+fn pattern_swatch_uses_the_brush_plate_in_each_color_mode() {
+    let mut doc = doc_with_pattern(TileType::Grid);
+    let art = Arc::unwrap_or_clone(doc.patterns[0].art[0].clone());
+    let brush = vectorcraft_brush::Brush {
+        name: "Swatch brush".into(),
+        kind: vectorcraft_brush::BrushKind::Art(vectorcraft_brush::ArtBrush {
+            art,
+            colorization: vectorcraft_brush::Colorization::None,
+            ..Default::default()
+        }),
+    };
+    vectorcraft_brush::store(&mut doc, &[brush]);
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0);
+    look.stroke_mut().unwrap().brush = Some("Swatch brush".into());
+    let line = craft_geom::SubPath::polyline(&[(2.0, 10.0).into(), (18.0, 10.0).into()], false);
+    let path = Node::path(NodeId(901), craft_geom::PathData::new(vec![line]), look);
+    doc.patterns[0].art = vec![Arc::new(path)];
+    for mode in [ColorMode::Rgb, ColorMode::Cmyk] {
+        doc.color_mode = mode;
+        let before = render_pattern_swatch(&doc, "Checks", 40).unwrap().pixel(20, 20);
+        assert!(before[0] > before[1].saturating_add(60));
+        doc.brush_plate = Some(vectorcraft_doc::BrushPlate::new(
+            |piece| {
+                piece.appearance.set_fill(Paint::solid(Color::BLACK));
+            },
+            None,
+        ));
+        let after = render_pattern_swatch(&doc, "Checks", 40).unwrap().pixel(20, 20);
+        assert!(after[0] < 40 && after[1] < 40 && after[2] < 40 && after[3] > 224, "{mode:?}: {after:?}");
+        assert!(render_pattern_swatch(&doc, "Missing", 40).is_none());
+        doc.brush_plate = None;
+    }
+}
