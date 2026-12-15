@@ -394,6 +394,26 @@ fn overcut_order_keeps_a_fitting_direction() {
 }
 
 #[test]
+fn overcut_order_keeps_a_direction_that_fits_the_device_width() {
+    // The nearer endpoint sends the blade to 100.018 mm at the corner, or 100.025 mm in HP-GL.
+    let corner = poly(1, &[(0.0, 0.0), (pt(99.018), 0.0), (pt(99.018), pt(10.0))], false);
+    let mut options =
+        Options { language: Language::Hpgl, overcut_mm: 1.0, layout: Layout { position_mm: (0.0, 2.0), ..Layout::default() }, ..Options::default() };
+    let roomy = plan(&[&corner], &options).unwrap();
+    assert!(near(roomy.toolpaths[0][0], (0.0, 2.0)));
+
+    // Both directions fit in continuous coordinates, but the reversed cut fits once rounded.
+    options.limits.media_width_mm = Some(100.02);
+    let fitted = plan(&[&corner], &options).unwrap();
+    let written = String::from_utf8(encode(&fitted).unwrap().0).unwrap();
+    assert!(near(fitted.toolpaths[0][0], (99.018, 12.0)));
+    assert!(written.contains("PU3961,0;"), "{written}");
+
+    options.limits.media_width_mm = Some(99.02);
+    assert!(matches!(plan(&[&corner], &options).and_then(|p| program(&p)), Err(Error::PastLimits(_))));
+}
+
+#[test]
 fn overcut_order_checks_mark_boundaries_in_page_coordinates() {
     let options = Options { overcut_mm: 1.0, ..page_at(100.0, 200.0, MarkSystem::Silhouette) };
     let marks = options.print_and_cut.unwrap().marks;
