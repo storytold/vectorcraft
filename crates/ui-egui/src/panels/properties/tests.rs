@@ -3357,3 +3357,320 @@ fn canceled_property_corner_kind_keeps_the_selected_anchors_and_undo() {
     panel.app().run("edit.undo", json!({})).unwrap();
     assert!(panel.app().session.active().unwrap().doc == original);
 }
+
+#[test]
+fn scallop_tool_options_show_in_properties_with_nothing_selected() {
+    let mut app = new_app();
+    app.select_tool("scallop");
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("Width") && panel.shows("Complexity") && panel.shows("Tool Options…"));
+    let height = panel.app().session.tool_options_of("scallop")["height"].clone();
+    panel.type_into("Width", "80");
+    panel.type_into("Complexity", "7");
+    panel.type_into("Intensity", "30");
+    let opts = panel.app().session.tool_options_of("scallop");
+    assert_eq!(opts["width"].as_f64(), Some(80.0), "{opts}");
+    assert_eq!(opts["complexity"].as_f64(), Some(7.0), "{opts}");
+    assert!((opts["intensity"].as_f64().unwrap() - 0.3).abs() < 1e-9, "the percentage is kept as a fraction: {opts}");
+    assert_eq!(opts["height"], height, "only the field entered changes");
+    panel.type_into("Height", "65");
+    let opts = panel.app().session.tool_options_of("scallop");
+    assert_eq!(opts["height"].as_f64(), Some(65.0), "{opts}");
+    assert_eq!(opts["width"].as_f64(), Some(80.0), "committing Height preserves Width");
+    // The Global Brush Dimensions are shared, so another Liquify tool brushes at the new width.
+    assert_eq!(panel.app().session.tool_options_of("bloat")["width"].as_f64(), Some(80.0));
+    // A value typed and canceled with Escape sets nothing.
+    panel.focus("Width");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("120");
+    panel.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(panel.app().session.tool_options_of("scallop")["width"].as_f64(), Some(80.0), "Escape keeps the width");
+    // Pen pressure sets the intensity of each dab, so the field is dimmed, as in the dialog.
+    assert!(panel.enabled("Intensity"));
+    panel.app().run("tool.setOption", json!({"key": "usePressure", "value": true})).unwrap();
+    panel.frame();
+    assert!(!panel.enabled("Intensity"), "Use Pressure Pen dims Intensity");
+}
+
+#[test]
+fn liquify_width_scrub_changes_the_brush_only_on_commit() {
+    use craft::ui::contract::Role;
+    use craft::ui::runtime::env::{ScrubDrags, with_env};
+
+    fn show_scrub(app: &mut VectorcraftApp, ui: &mut Ui) {
+        with_env(
+            ui,
+            |env| {
+                env.values.set(ScrubDrags::LabelOnly);
+            },
+            |ui| show(app, ui),
+        );
+    }
+
+    let mut app = new_app();
+    app.select_tool("scallop");
+    let mut panel = Panel::new(app, show_scrub);
+    let width = |app: &VectorcraftApp| app.session.tool_options_of("scallop")["width"].as_f64().unwrap();
+    let before = width(&panel.app());
+    let movement = egui::vec2(30.0, 0.0);
+
+    panel.drag_hold_role("Width", Role::LABEL, movement);
+    assert_eq!(width(&panel.app()), before, "a scrub in progress leaves the brush width alone");
+    panel.key(Key::Escape, Modifiers::NONE);
+    panel.release();
+    assert_eq!(width(&panel.app()), before, "Escape cancels the scrub");
+
+    panel.drag_hold_role("Width", Role::LABEL, movement);
+    assert_eq!(width(&panel.app()), before);
+    panel.release();
+    assert!(width(&panel.app()) > before, "releasing the scrub commits the new width");
+}
+
+#[test]
+fn a_liquify_value_typed_for_one_tool_is_dropped_when_another_becomes_active() {
+    let mut app = new_app();
+    app.select_tool("scallop");
+    let mut panel = Panel::new(app, show);
+    let before = panel.app().session.tool_options_of("crystallize")["complexity"].clone();
+    panel.focus("Complexity");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("9");
+    panel.app().select_tool("crystallize");
+    panel.frame();
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(panel.app().session.tool_options_of("crystallize")["complexity"], before, "Scallop's draft is not set on Crystallize");
+}
+
+#[test]
+fn a_liquify_width_draft_is_dropped_when_document_units_change() {
+    let mut app = new_app();
+    app.select_tool("scallop");
+    app.session.prefs.numbers_without_units_are_points = false;
+    app.run("document.setUnits", json!({"units": "Inches"})).unwrap();
+    let mut panel = Panel::new(app, show);
+    let before = panel.app().session.tool_options_of("scallop")["width"].clone();
+    panel.focus("Width");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("2");
+    panel.app().run("document.setUnits", json!({"units": "Millimeters"})).unwrap();
+    panel.frame();
+    panel.frame();
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(panel.app().session.tool_options_of("scallop")["width"], before, "changing units preserves the saved width");
+}
+
+#[test]
+fn a_liquify_width_draft_is_dropped_when_unitless_numbers_preference_changes() {
+    let mut app = new_app();
+    app.select_tool("scallop");
+    app.session.prefs.numbers_without_units_are_points = false;
+    // The preference changes what a bare number means in a picas document.
+    app.run("document.setUnits", json!({"units": "Picas"})).unwrap();
+    let mut panel = Panel::new(app, show);
+    let before = panel.app().session.tool_options_of("scallop")["width"].clone();
+    panel.focus("Width");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("2");
+    panel.app().session.prefs.numbers_without_units_are_points = true;
+    panel.frame();
+    panel.frame();
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(panel.app().session.tool_options_of("scallop")["width"], before, "changing the preference preserves the saved width");
+}
+
+#[test]
+fn a_liquify_intensity_draft_is_dropped_when_use_pressure_pen_is_enabled() {
+    let mut app = new_app();
+    app.select_tool("scallop");
+    let mut panel = Panel::new(app, show);
+    let before = panel.app().session.tool_options_of("scallop")["intensity"].clone();
+    panel.focus("Intensity");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("73");
+    panel.app().run("tool.setOption", json!({"key": "usePressure", "value": true})).unwrap();
+    panel.frame();
+    panel.frame();
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"], before, "enabling pressure preserves the saved intensity");
+    assert!(!panel.enabled("Intensity"), "Use Pressure Pen disables Intensity");
+    panel.app().run("tool.setOption", json!({"key": "usePressure", "value": false})).unwrap();
+    panel.frame();
+    panel.focus("Intensity");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"], before, "the draft does not come back with the field");
+}
+
+/// A canvas press sets the Tool Options value being typed, unless what the field edits has changed or its section is
+/// no longer drawn.
+#[test]
+fn a_canvas_press_sets_a_liquify_draft_only_while_its_field_stands() {
+    let typed = |field: &str| {
+        let mut app = new_app();
+        app.select_tool("scallop");
+        let mut panel = Panel::new(app, show);
+        panel.focus(field);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("73");
+        panel
+    };
+    let option = |panel: &Panel, key: &str| panel.app().session.tool_options_of("scallop")[key].as_f64();
+    let intensity = |panel: &Panel| option(panel, "intensity");
+    let before = Some(0.5);
+
+    let panel = typed("Intensity");
+    assert_eq!(intensity(&panel), before, "typing alone sets nothing");
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(intensity(&panel), Some(0.73));
+
+    let panel = typed("Intensity");
+    panel.app().run("tool.setOption", json!({"key": "usePressure", "value": true})).unwrap();
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(intensity(&panel), before, "Use Pressure Pen dims the field, which drops the draft");
+
+    let mut panel = typed("Width");
+    panel.app().run("tool.setOption", json!({"key": "usePressure", "value": true})).unwrap();
+    panel.frame();
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(option(&panel, "width"), Some(73.0), "Use Pressure Pen leaves a Width being typed");
+
+    let mut panel = typed("Intensity");
+    // 30.4% shows as 30%. Clearing the field puts 30 back, which is no edit of the stored value.
+    panel.app().run("tool.setOption", json!({"key": "intensity", "value": 0.304})).unwrap();
+    panel.key(Key::Escape, Modifiers::NONE);
+    panel.focus("Intensity");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("70");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.key(Key::Backspace, Modifiers::NONE);
+    panel.frame();
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(intensity(&panel), Some(0.304), "a cleared field leaves the stored value");
+
+    let panel = typed("Intensity");
+    // The pass that drew the section ends, then one that did not.
+    drop_unshown_tool_draft(&mut panel.app());
+    drop_unshown_tool_draft(&mut panel.app());
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(intensity(&panel), before, "a section no longer drawn leaves no draft");
+}
+
+#[test]
+fn liquify_intensity_entered_is_compared_with_the_stored_fraction() {
+    let mut app = new_app();
+    app.select_tool("scallop");
+    // 30.4% shows as 30%; entering 30 still sets 30%.
+    app.run("tool.setOption", json!({"key": "intensity", "value": 0.304})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.type_into("Intensity", "30");
+    let intensity = panel.app().session.tool_options_of("scallop")["intensity"].as_f64().unwrap();
+    assert!((intensity - 0.3).abs() < 1e-9, "{intensity}");
+}
+
+#[test]
+fn liquify_intensity_entered_rounds_to_a_whole_percentage() {
+    let mut app = new_app();
+    app.select_tool("scallop");
+    let mut panel = Panel::new(app, show);
+    for (typed, stored) in [("31.4", 0.31), ("31.6", 0.32)] {
+        panel.type_into("Intensity", &crate::tests::regional_text(typed));
+        let intensity = panel.app().session.tool_options_of("scallop")["intensity"].as_f64().unwrap();
+        assert!((intensity - stored).abs() < 1e-9, "{typed}: {intensity}");
+    }
+}
+
+#[test]
+fn liquify_intensity_alt_wheel_steps_by_one_whole_percentage_point() {
+    use craft::ui::contract::Role;
+
+    let mut app = new_app();
+    app.select_tool("scallop");
+    app.run("tool.setOption", json!({"key": "intensity", "value": 0.5})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.click_role("Intensity", Role::SPIN_BUTTON);
+    assert!(panel.focused_role("Intensity", Role::SPIN_BUTTON));
+    let at = panel.rect_role("Intensity", Role::SPIN_BUTTON).center();
+    let mut notch = craft::ui::testing::pointer::wheel_lines(1.0);
+    if let Event::MouseWheel { modifiers, .. } = &mut notch {
+        *modifiers = Modifiers::ALT;
+    }
+    panel.frame_with(vec![Event::PointerMoved(at), notch]);
+    assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), Some(0.5), "nothing is set until the wheel ends");
+    panel.end_wheel();
+    assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), Some(0.51));
+}
+
+#[test]
+fn liquify_intensity_set_by_a_screen_reader_is_a_whole_percentage() {
+    use craft::ui::contract::Role;
+    use craft::ui::testing::focus::AccessActionKind;
+
+    let mut app = new_app();
+    app.select_tool("scallop");
+    let mut panel = Panel::new(app, show);
+    for (asked, stored) in [(33.4, 0.33), (33.6, 0.34)] {
+        panel.access_role("Intensity", Role::SPIN_BUTTON, AccessActionKind::SetValue(asked));
+        assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), Some(stored), "the stored value is the one shown");
+    }
+}
+
+#[test]
+fn twirl_tool_options_show_its_twirl_rate_and_no_complexity() {
+    let mut app = new_app();
+    app.select_tool("twirl");
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("Twirl Rate") && !panel.shows("Complexity"));
+    panel.type_into("Twirl Rate", "-90");
+    assert_eq!(panel.app().session.tool_options_of("twirl")["rate"].as_f64(), Some(-90.0));
+}
+
+#[test]
+fn tool_options_section_follows_the_active_tool_and_the_selection() {
+    let mut app = new_app();
+    app.select_tool("paintbrush");
+    let mut panel = Panel::new(app, show);
+    // A tool whose options are a dialog: the button alone.
+    assert!(panel.shows("Tool Options…") && !panel.shows("Intensity"));
+    panel.app().select_tool("pen");
+    panel.frame();
+    assert!(!panel.shows("Tool Options…"), "the Pen tool has no Tool Options");
+    panel.app().select_tool("scallop");
+    panel.frame();
+    assert!(panel.shows("Complexity"));
+    let id = rect(&mut panel.app(), 20.0, 20.0, 40.0, 40.0);
+    panel.app().run("select.set", json!({"ids": [id]})).unwrap();
+    panel.frame();
+    assert!(!panel.shows("Tool Options…") && !panel.shows("Complexity"), "a selection shows its own sections");
+    panel.app().run("select.set", json!({"ids": []})).unwrap();
+    let guide = panel.app().run("guide.add", json!({"vertical": true, "pos": 30})).unwrap()["index"].clone();
+    panel.app().run("guide.select", json!({"indexes": [guide]})).unwrap();
+    panel.frame();
+    assert!(panel.shows("Guides") && !panel.shows("Tool Options…"), "a selected ruler guide shows its own sections");
+}
+
+#[test]
+fn a_selected_slice_hides_tool_options_but_keeps_document_sections() {
+    let mut app = new_app();
+    let id = app.run("object.slice.create", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap()["id"].clone();
+    app.run("object.slice.select", json!({"slices": [id]})).unwrap();
+    app.select_tool("scallop");
+    assert_eq!(app.session.tool_id(), "scallop");
+    let selection = &app.session.active().unwrap().selection;
+    assert!(!selection.slices.is_empty() && selection.objects.is_empty());
+
+    let panel = Panel::new(app, show);
+    assert!(!panel.shows("Tool Options…"));
+    assert!(panel.shows("Document"));
+}
+
+#[test]
+fn tool_options_button_opens_the_active_tools_dialog() {
+    let mut app = new_app();
+    app.select_tool("scallop");
+    app.run("tool.setOption", json!({"key": "complexity", "value": 9})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.click("Tool Options…");
+    panel.frame();
+    let open = panel.app().dialogs().and_then(|d| d.with(|h| h.open_dialogs().pop())).expect("the button opens a dialog");
+    assert_eq!(open.key.as_deref(), Some(crate::dialogs::liquify::KIND));
+    assert_eq!(open.fields.unwrap()["complexity"].as_f64(), Some(9.0), "the dialog opens with Scallop's complexity");
+}

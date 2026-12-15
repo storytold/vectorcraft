@@ -135,6 +135,43 @@ fn a_press_on_the_canvas_commits_to_the_object_being_edited() {
     assert_eq!(app.session.doc().ok().map(|d| d.selection.objects.clone()), Some(big), "the press selected the other object");
 }
 
+/// A Liquify Intensity typed in the Properties panel's Tool Options is set before the canvas acts on the press that
+/// ends the edit: a click's dab distorts the art as it does when the intensity was set beforehand.
+#[test]
+fn a_press_on_the_canvas_brushes_at_the_liquify_intensity_being_typed() {
+    // The rectangle's box after one Bloat click just inside its left edge, with `typed` typed just before the click,
+    // and `canceled` with Escape.
+    let dab = |stored: f64, typed: Option<&str>, canceled: bool| {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.session.execute("file.new", &json!({"width": 400, "height": 300})).expect("a document");
+        app.session.execute("shape.rectangle", &json!({"x": 150, "y": 50, "width": 200, "height": 200})).expect("the rectangle");
+        let ids = app.session.doc().map(|d| d.selection.objects.clone()).expect("a document");
+        app.session.execute("select.set", &json!({"ids": []})).expect("nothing selected");
+        app.select_tool("bloat");
+        app.run("tool.setOption", json!({"key": "intensity", "value": stored})).expect("the intensity is set");
+        app.run("window.panel", json!({"panel": "properties", "open": true})).expect("the Properties panel opens");
+        let app = Rc::new(RefCell::new(app));
+        let shared = app.clone();
+        let mut fixture = Fixture::new(move |ui| window(&mut shared.borrow_mut(), ui));
+        fixture.room(egui::vec2(1600.0, 900.0)).settle();
+        if let Some(text) = typed {
+            let label = fixture.by_label("Intensity").expect("the Properties panel shows Intensity");
+            fixture.click(&label).idle(2).key(Key::A, Modifiers::COMMAND).type_text(text).idle(1);
+            if canceled {
+                fixture.key(Key::Escape, Modifiers::NONE).idle(1);
+            }
+        }
+        let inside = app.borrow().canvas_view().expect("the canvas is laid out").to_screen(craft_geom::Point::new(170.0, 150.0));
+        fixture.click_at(inside).idle(3);
+        let app = app.borrow();
+        app.session.transform_box(&ids).map(|b| b.rect.width()).expect("the rectangle is there")
+    };
+    let (weak, strong) = (dab(0.1, None, false), dab(0.9, None, false));
+    assert!((weak - strong).abs() > SAME, "the click's dab depends on the intensity: {weak} and {strong}");
+    assert_eq!(dab(0.1, Some("90"), false), strong, "the typed intensity applies to the press that ends the edit");
+    assert_eq!(dab(0.1, Some("90"), true), weak, "an intensity canceled with Escape does not apply");
+}
+
 /// The Transform panel's W field keeps the focus after Enter commits a typed width and after Up steps it. Cmd+Z then
 /// undoes that change in the document and Shift+Cmd+Z redoes it (#10824), instead of the field's own text history
 /// taking the keys and leaving the document's step in place.

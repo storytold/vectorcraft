@@ -407,6 +407,8 @@ impl CanvasTool for SessionTool<'_> {
             app.sync_views();
             app.canvas.committed_preview = true;
         }
+        // A tool option being typed in the Properties panel applies to the stroke this press begins.
+        crate::panels::properties::commit_tool_draft(&mut app);
         let mut ev = pointer_event(PointerKind::Down, pointer, cx);
         // Brush Options' Key Color pick samples the click whatever is held: Cmd or Ctrl lends no selection tool.
         let key_pick = crate::dialogs::brush_art_options::key_color_pick_active(&app);
