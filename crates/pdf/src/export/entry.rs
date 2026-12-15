@@ -163,6 +163,10 @@ fn export_with_report_inner(doc: &Document, opts: &PdfOptions, left_out: &mut Ha
         w.page(&mut ex, &sheet).map_err(|_| PdfError::BadArtboard(i))?;
     }
     vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
+    if ex.translucent_contour {
+        let kind = if set.standard.flattens() { set.standard.label() } else { "PDF 1.3" };
+        return Err(crate::pdfx::transparency_error(kind, "translucent contour gradients"));
+    }
     let (layers, overprinted, invisible) = (ex.layers, ex.overprinted, ex.invisible);
     w.absorb(ex);
     let (bytes, more, catalog) = match w.finish(left_out, display_doc_title) {

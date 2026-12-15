@@ -1,7 +1,7 @@
 use vectorcraft_color::gradient::Ramp;
 use vectorcraft_color::{GradientKind, GradientPaint};
 
-use super::analysis::{has_effects, masked, reach};
+use super::analysis::{has_effects, has_outward_contour, masked, reach};
 use super::{
     Arc, BlendMode, Color, FillRule, Knockout, Node, NodeKind, Paint, PathData, Rect, cmyk_planes, composite, effects, node_path, po, shapes,
 };
@@ -73,14 +73,10 @@ fn smooth(b: BlendMode) -> bool {
     matches!(b, BlendMode::Normal | BlendMode::Multiply | BlendMode::Screen | BlendMode::Exclusion)
 }
 
-fn has_outward_contour(n: &Node) -> bool {
-    n.appearance.items.iter().any(|i| i.visible() && i.opacity() > 0.0 && i.paint().contour_outset() > 0.0)
-}
-
 /// Paths where gradient art contributes, retaining clips before growing each path by its
 /// enclosing effects. A distant solid sibling must not enlarge these warning extents.
 fn gradient_paths(n: &Node) -> Vec<PathData> {
-    if !n.visible || n.opacity <= 0.0 || matches!(n.kind, NodeKind::Path { guide: true, .. }) {
+    if !n.visible || n.opacity <= 0.0 || n.is_guide() {
         return vec![];
     }
     let own = matches!(n.kind, NodeKind::Mesh(_))
@@ -289,7 +285,7 @@ impl Builder {
     }
 
     pub(super) fn elem(&mut self, n: &Node) -> Option<Elem> {
-        if !n.visible {
+        if !n.visible || n.is_guide() {
             return None;
         }
         // The compositor models the clipping outline, but not its fill behind the children
@@ -324,7 +320,6 @@ impl Builder {
                     self.clip = outer;
                     Body::Group { clip, children }
                 }
-                NodeKind::Path { guide: true, .. } => return None,
                 NodeKind::Path { .. } | NodeKind::Compound { .. } => {
                     let (path, rule) = node_path(n)?;
                     let shown = || n.appearance.items.iter().filter(|i| i.is_fill() && i.visible() && !i.paint().is_none());
@@ -634,5 +629,65 @@ mod ramp_tests {
         assert!(places.windows(2).all(|w| w[0] < w[1]));
         assert!(places.contains(&0.5) && places.iter().all(|t| (0.0..=1.0).contains(t)));
         assert!(PlacedRamp::new(paint(&[0.0, f32::NAN, 1.0])).places.is_none());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vectorcraft_color::{ContourDirection, ContourGradient, Gradient, GradientStop};
+    use vectorcraft_doc::{Appearance, NodeId};
+
+    fn contour_path() -> Node {
+        let gradient = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]);
+        let paint =
+            GradientPaint { contour: Some(ContourGradient { direction: ContourDirection::Outward, distance: 20.0 }), ..GradientPaint::new(gradient) };
+        Node::path(
+            NodeId(1),
+            shapes::rectangle(Rect::new(60.0, 60.0, 160.0, 160.0)),
+            Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0),
+        )
+    }
+
+    #[test]
+    fn flatten_contour_guides_do_not_contribute_arrangement_shapes() {
+        let mut n = contour_path();
+        assert!(Builder::default().elem(&n).is_some());
+        let NodeKind::Path { guide, .. } = &mut n.kind else { panic!("expected a path") };
+        *guide = true;
+        let mut builder = Builder::default();
+        assert!(builder.elem(&n).is_none());
+        assert!(builder.shapes.is_empty());
+        assert!(gradient_paths(&n).is_empty());
+    }
+
+    #[test]
+    fn flatten_contour_group_keeps_its_painted_band_and_warning_extent() {
+        let mut child = contour_path();
+        let mut group = Node::group(NodeId(2), vec![]);
+        group.appearance = child.appearance.clone();
+        child.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+        let plain = child.visual_bounds().unwrap();
+        group.children_mut().unwrap().push(Arc::new(child));
+        let extent = reach(&group).unwrap();
+        let warning = gradient_paths(&group)[0].bounds().unwrap();
+        assert!(extent.x0 < plain.x0 - 15.0, "{extent:?}");
+        assert_eq!(warning, extent);
+    }
+
+    #[test]
+    fn contour_container_preview_bounds_measure_visible_fill_on_members() {
+        let mut child = contour_path();
+        let mut group = Node::group(NodeId(2), vec![]);
+        group.appearance = child.appearance.clone();
+        child.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+        let plain = child.visual_bounds().unwrap();
+        let measured = group.visual_of_measured_members([(&child, Some(plain))].into_iter(), None).unwrap();
+        assert!(measured.x0 < plain.x0 - 15.0, "{measured:?}");
+        assert_eq!(child.painted_by_container(&group.appearance, None), Some(measured));
+        let vectorcraft_doc::AppearanceItem::Fill(fill) = &mut group.appearance.items[0] else { panic!("expected a fill") };
+        fill.visible = false;
+        assert_eq!(group.visual_of_measured_members([(&child, Some(plain))].into_iter(), None), Some(plain));
+        assert!(child.painted_by_container(&group.appearance, None).is_none());
     }
 }

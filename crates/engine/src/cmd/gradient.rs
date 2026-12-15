@@ -1418,7 +1418,7 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
         && ((!contour_default && p.get("contour").is_some())
             || (contour_default
                 && (spreads
-                    || ["angle", "aspect", "start", "end", "focal", "freeform"].iter().any(|key| p.get(*key).is_some())
+                    || ["angle", "aspect", "start", "end", "focal", "freeform", "mode"].iter().any(|key| p.get(*key).is_some())
                     || mode.is_some_and(|m| m != StrokeGradientMode::Within))));
     let new_default = if incompatible_default {
         default_paint

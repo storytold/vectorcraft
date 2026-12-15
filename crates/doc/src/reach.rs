@@ -976,8 +976,8 @@ impl StrokeLayer {
 
 impl Appearance {
     /// The visual bounds of a path with geometric bounds `bounds` painted with this appearance:
-    /// the bounds with what each visible stroke paints round it ([`StrokeLayer::bounds_on`]).
-    /// `bp` (the path) is only built when a stroke needs its shape.
+    /// the bounds with outward contour fills and what each visible stroke paints around it
+    /// ([`StrokeLayer::bounds_on`]). `bp` is only built when a stroke needs its shape.
     pub fn stroked_bounds(&self, bounds: Rect, bp: impl FnOnce() -> BezPath) -> Rect {
         let mut path = Some(bp);
         let mut shape = None;

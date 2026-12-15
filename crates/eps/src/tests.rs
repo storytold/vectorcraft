@@ -2841,3 +2841,164 @@ fn opaque_overprint_process_tints_are_converted_before_plate_selection() {
         }
     }
 }
+
+#[test]
+fn eps_contour_falls_back_to_the_first_stop_for_an_over_budget_outline() {
+    let make = |count, contour| {
+        doc_with(|d| {
+            let mut shape = shapes::rectangle(Rect::new(10.0, 10.0, 18.0, 18.0));
+            for i in 1..count {
+                let x = 10.0 + f64::from(i % 35) * 12.0;
+                let y = 10.0 + f64::from(i / 35) * 12.0;
+                shape.subpaths.extend(shapes::rectangle(Rect::new(x, y, x + 8.0, y + 8.0)).subpaths);
+            }
+            let red = Color::rgb8(200, 40, 20);
+            let paint = if contour {
+                let stops = vec![GradientStop::new(0.0, red), GradientStop::new(1.0, Color::BLACK)];
+                Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Contour, stops))))
+            } else {
+                Paint::solid(red)
+            };
+            vec![path(d, shape, paint, Paint::None, 0.0), red_rect(d)]
+        })
+    };
+    let complex = make(1100, true);
+    let solid = make(1100, false);
+    assert!(page_of(&complex, &opts(&complex)) == page_of(&solid, &opts(&solid)), "the complex contour keeps its first stop");
+    let mut simple = make(1, true);
+    let solid = make(1, false);
+    for level in [Level::Two, Level::Three] {
+        let options = EpsOptions { level, ..opts(&simple) };
+        assert!(page_of(&simple, &options).contains("/ImageType"));
+        let expected = crate::scene::Scene::new(&solid, &options).run().body;
+        simple.raster_effects_ppi = 720.0;
+        let bounded = crate::scene::Scene::new(&simple, &options).with_max_body(expected.len() + 8).run();
+        assert_eq!(bounded.body, expected, "the first stop fits when the image placement exceeds the page budget");
+        assert!(bounded.warnings.iter().any(|w| w.contains("uses its first color stop")), "{:?}", bounded.warnings);
+        assert!(bounded.warnings.iter().all(|w| !w.contains("was left out")), "{:?}", bounded.warnings);
+        let omitted = crate::scene::Scene::new(&simple, &options).with_max_body(0).run();
+        assert!(omitted.warnings.iter().any(|w| w.contains("PostScript was left out")), "{:?}", omitted.warnings);
+    }
+}
+
+#[test]
+fn eps_over_budget_contour_fallback_leaves_other_paint_rows_intact() {
+    let build = |contour: bool, stroke: bool| {
+        let mut doc = doc_with(|d| {
+            let mut first = GradientStop::new(0.0, Color::BLACK);
+            first.swatch = Some("Fallback Ink".into());
+            let gradient = Gradient::new(GradientKind::Contour, vec![first, GradientStop::new(1.0, Color::WHITE)]);
+            let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+            let stroke_paint = match (stroke, contour) {
+                (false, _) => Paint::solid(Color::BLACK),
+                (true, true) => paint.clone(),
+                (true, false) => Paint::None,
+            };
+            let mut n = path(d, shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 40.0)), Paint::solid(Color::gray(0.5)), stroke_paint, 2.0);
+            if contour && !stroke {
+                let mut fill = n.appearance.fill_mut().unwrap().clone();
+                fill.paint = paint;
+                fill.overprint = true;
+                n.appearance.items.push(AppearanceItem::Fill(fill));
+            }
+            vec![n]
+        });
+        doc.raster_effects_ppi = 720.0;
+        doc.swatches.push(Swatch { name: "Fallback Ink".into(), paint: Paint::solid(Color::BLACK), global: true, spot: true });
+        doc
+    };
+    for level in Level::ALL {
+        for stroke in [false, true] {
+            let doc = build(true, stroke);
+            let options = EpsOptions { level, overprint: Overprint::Preserve, ..opts(&doc) };
+            let expected = crate::scene::Scene::new(&build(false, stroke), &options).run();
+            let actual = crate::scene::Scene::new(&doc, &options).with_max_body(expected.body.len() + 1).run();
+            assert_eq!(actual.body, expected.body, "{level:?}, stroke={stroke}");
+            assert_eq!(actual.setup, expected.setup, "an omitted contour adds no spot ink");
+            assert!(actual.warnings.iter().any(|w| w.contains("contour gradient") && w.contains("was left out")), "{:?}", actual.warnings);
+            assert!(!actual.warnings.iter().any(|w| w.contains("first color stop")), "{:?}", actual.warnings);
+        }
+    }
+}
+
+fn over_budget_plate_contour(first: GradientStop, overprint: bool) -> Document {
+    doc_with(|d| {
+        let mut shape = shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0));
+        for _ in 0..1000 {
+            shape.subpaths.extend(shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0)).subpaths);
+        }
+        let under = path(d, shapes::rectangle(Rect::new(10.0, 10.0, 190.0, 190.0)), Paint::solid(Color::gray(1.0)), Paint::None, 0.0);
+        let gradient = Gradient::new(GradientKind::Contour, vec![first, GradientStop::new(1.0, Color::gray(1.0))]);
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+        let mut node = path(d, shape, paint, Paint::None, 0.0);
+        node.appearance.fill_mut().unwrap().overprint = overprint;
+        vec![under, node]
+    })
+}
+
+#[test]
+fn eps_contour_fallback_preserves_overprinted_plate_ink() {
+    for (coverage, overprint, fills) in [(0.0, true, 1), (0.0, false, 2), (0.7, true, 2)] {
+        let doc = over_budget_plate_contour(GradientStop::new(0.0, Color::gray(coverage)), overprint);
+        let page = crate::scene::Scene::new(&doc, &opts(&doc)).on_plate(true).run();
+        assert_eq!(page.body.lines().filter(|line| *line == "f").count(), fills, "coverage={coverage}, overprint={overprint}");
+        let outcome = if fills == 1 { "puts no ink on the plate" } else { "uses its first color stop" };
+        assert!(page.warnings.iter().any(|w| w.contains(outcome)), "{:?}", page.warnings);
+    }
+}
+
+#[test]
+fn eps_contour_fallback_uses_discard_white_overprint_in_composite_output() {
+    let white = Color::cmyk(0.0, 0.0, 0.0, 0.0);
+    for (spot, discard, overprints) in [(false, true, false), (false, false, true), (true, true, true)] {
+        let mut first = GradientStop::new(0.0, white);
+        first.swatch = spot.then(|| "Opaque White".into());
+        first.tint = if spot { 0.5 } else { 1.0 };
+        let mut doc = over_budget_plate_contour(first, true);
+        doc.setup.discard_white_overprint = discard;
+        doc.swatches.push(vectorcraft_color::Swatch { name: "Opaque White".into(), paint: Paint::solid(white), global: true, spot: true });
+        let options = EpsOptions { overprint: Overprint::Preserve, ..opts(&doc) };
+        let page = crate::scene::Scene::new(&doc, &options).run();
+        assert_eq!(page.body.lines().filter(|line| *line == "f").count(), 2, "both paths are written");
+        assert_eq!(page.body.lines().any(|line| line == "true op"), overprints, "spot={spot}, discard={discard}");
+    }
+}
+
+#[test]
+fn eps_contour_fallback_warns_about_mixed_inks() {
+    let first = GradientStop { plates: Some([0.3, 0.0, 0.0, 0.0]), ..spot_stop(0.0, "Gold Ink", GOLD, 0.5) };
+    let mut doc = over_budget_plate_contour(first, false);
+    doc.swatches.push(vectorcraft_color::Swatch { name: "Gold Ink".into(), paint: Paint::solid(GOLD), global: true, spot: true });
+    let page = crate::scene::Scene::new(&doc, &opts(&doc)).run();
+    assert!(page.warnings.iter().any(|w| w.contains("cannot preserve mixed inks")), "{:?}", page.warnings);
+}
+
+#[test]
+fn eps_contour_failure_warns_even_with_a_transparent_first_stop() {
+    let mut first = GradientStop::new(0.0, Color::gray(1.0));
+    first.opacity = 0.0;
+    let doc = over_budget_plate_contour(first, false);
+    let page = crate::scene::Scene::new(&doc, &opts(&doc)).on_plate(true).run();
+    assert_eq!(page.body.lines().filter(|line| *line == "f").count(), 1, "only the backing artwork is drawn");
+    assert!(page.warnings.iter().any(|w| w.contains("contour gradient") && w.contains("left out")), "{:?}", page.warnings);
+}
+
+#[test]
+fn eps_empty_contour_exports_without_a_fallback() {
+    let doc = doc_with(|d| {
+        let mut shape = shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0));
+        shape.subpaths.extend(shape.subpaths.clone());
+        let gradient = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]);
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+        let mut node = path(d, shape, paint, Paint::None, 0.0);
+        node.appearance.fill_mut().unwrap().overprint = true;
+        let NodeKind::Path { rule, .. } = &mut node.kind else { panic!("expected a path") };
+        *rule = craft_geom::FillRule::EvenOdd;
+        vec![node]
+    });
+    let options = EpsOptions { overprint: Overprint::Preserve, ..opts(&doc) };
+    let page = crate::scene::Scene::new(&doc, &options).with_max_body(1).run();
+    assert!(page.body.is_empty());
+    assert!(!page.warnings.iter().any(|w| w.contains("contour gradient")), "{:?}", page.warnings);
+    assert!(!page.warnings.iter().any(|w| w.contains("was left out")), "{:?}", page.warnings);
+}

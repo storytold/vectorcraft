@@ -106,13 +106,18 @@ impl Written {
 /// A body too complex to unite uses kurbo's outline for a constant-width stroke, and only the
 /// arrowheads are united if the body region remains empty.
 pub fn outline_region(path: &PathData, rule: FillRule, st: &StrokeLayer) -> PathData {
+    outline_region_with_min_width(path, rule, st, 0.0)
+}
+
+/// As [`outline_region`], with a minimum width for the line after accounting for alignment.
+pub fn outline_region_with_min_width(path: &PathData, rule: FillRule, st: &StrokeLayer, min_width: f64) -> PathData {
     if !(st.width > 0.0 && st.width.is_finite()) || path.is_empty() {
         return PathData::default();
     }
     let bp = path.to_bezpath();
     let closed = is_closed(&bp);
     let pieces = stroke_pieces(&bp, st);
-    let width = aligned_width(st, closed);
+    let width = aligned_width(st, closed).max(min_width);
     let mut body = [line_outline(&pieces.line, st, width, OUTLINE_TOL)];
     let has_body = !body[0].elements().is_empty();
     let mut region = craft_pathops::stroke_region(&body);

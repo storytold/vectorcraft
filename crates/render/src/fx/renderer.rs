@@ -115,6 +115,7 @@ impl Renderer {
             Some(e) => {
                 e.stamp = stamp;
                 self.stats.moved += usize::from(e.moved);
+                self.stats.contour_fallbacks += e.contour_fallbacks;
                 crate::paint::add_decode_failures(e.failed);
                 if e.image_left_out {
                     self.image_left_out = self.image_left_out.map(|_| true);
@@ -178,6 +179,7 @@ impl Renderer {
                 let ink = darkness.map_or(f.ink, |d| f.ink.darkened(d));
                 let crop = Frame { mt: false, exact_pans: true, view, visible, ink, ..*f };
                 let before = self.stats.moved;
+                let fallbacks = self.stats.contour_fallbacks;
                 let decoded = crate::paint::decode_failures();
                 let outer_image_left_out = self.image_left_out.replace(false);
                 let pattern_images_left_out = crate::pattern::images_left_out();
@@ -237,8 +239,23 @@ impl Renderer {
                 let node = Drawn::of(n, owner);
                 let rel = (x0 - p.x, y0 - p.y);
                 let view = cropped.map(|room| ViewCrop::of(f.view, room));
-                let entry =
-                    ShadowEntry { node, linear, anchor, rel, image: image.clone(), scale, view, made, inputs, moved, failed, image_left_out, stamp };
+                let contour_fallbacks = self.stats.contour_fallbacks - fallbacks;
+                let entry = ShadowEntry {
+                    node,
+                    linear,
+                    anchor,
+                    rel,
+                    image: image.clone(),
+                    scale,
+                    view,
+                    made,
+                    inputs,
+                    moved,
+                    failed,
+                    image_left_out,
+                    contour_fallbacks,
+                    stamp,
+                };
                 if !showed_still {
                     self.shadows.insert(key, entry);
                     self.trim_fx_rasters(FX_RASTER_BUDGET);

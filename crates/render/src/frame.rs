@@ -143,6 +143,7 @@ pub(crate) struct TypeEdgeEntry {
     /// The output pixel at the image's top-left corner.
     pub(crate) origin: (f64, f64),
     pub(crate) image: Arc<Pixmap>,
+    pub(crate) contour_fallbacks: usize,
 }
 
 /// How deep inline graphics nest (text in a symbol shown inline in text…) before they draw nothing.

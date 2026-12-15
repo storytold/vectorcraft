@@ -387,7 +387,11 @@ impl TextObject {
     /// with the type.
     pub fn char_stroke_outset(&self) -> f64 {
         let k = crate::node::Scaling::factor(self.xf).unwrap_or(1.0);
-        self.runs.iter().map(|r| r.style.stroke_outset()).fold(0.0, f64::max) * k
+        self.runs
+            .iter()
+            .filter(|r| r.style.has_stroke())
+            .map(|r| r.style.stroke_weight_outset() * k + self.transformed_outset(r.style.stroke.contour_outset()))
+            .fold(0.0, f64::max)
     }
     /// How far character paint grows the visual bounds, in document space.
     pub fn char_paint_outset(&self) -> f64 {

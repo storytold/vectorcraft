@@ -2,11 +2,11 @@
 
 use std::cell::RefCell;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Once, Weak};
 
 use craft_geom::kurbo::{Affine, BezPath, PathEl, Rect, Shape as _};
-use vectorcraft_color::GradientPaint;
-use vectorcraft_effects::contour::ContourRaster;
+use vectorcraft_color::{GradientPaint, cms};
+use vectorcraft_effects::contour::{ContourRaster, ContourRasterError};
 use vello_cpu::color::PremulRgba8;
 use vello_cpu::peniko::{Extend, Fill, ImageQuality, ImageSampler};
 use vello_cpu::{Image, ImageSource, Pixmap, RenderContext};
@@ -15,15 +15,30 @@ use crate::ink::Ink;
 use crate::lru::FrameCache;
 use crate::{FillRule, Frame, Renderer};
 
-type ContourImage = (Rect, Arc<Pixmap>);
+#[derive(Clone)]
+struct ContourImage {
+    bounds: Rect,
+    pixels: Arc<Pixmap>,
+    hard_edge_path: Option<Arc<BezPath>>,
+    // Reserves this context's address until the entry is evicted.
+    _cms: Weak<cms::Cms>,
+}
 
 thread_local! {
     static IMAGES: RefCell<FrameCache<u64, ContourImage>> = RefCell::new(FrameCache::new(24 << 20, 64));
 }
 
-fn key(g: &GradientPaint, path: &BezPath, even_odd: bool, scale: f64, fill: bool, ink: Ink) -> u64 {
+#[derive(Clone, Copy, Hash)]
+struct Sampling {
+    even_odd: bool,
+    fill: bool,
+    hard_edges: bool,
+    ink: Ink,
+}
+
+fn key(g: &GradientPaint, path: &BezPath, scale: f64, sampling: Sampling, cms: &Arc<cms::Cms>) -> u64 {
     let mut key = DefaultHasher::new();
-    (even_odd, scale.to_bits(), fill, ink, Arc::as_ptr(&vectorcraft_color::cms::active()) as usize).hash(&mut key);
+    (scale.to_bits(), sampling, Arc::as_ptr(cms)).hash(&mut key);
     if let Some(c) = g.contour() {
         (c.direction as u8, c.distance.to_bits()).hash(&mut key);
     }
@@ -53,14 +68,15 @@ fn key(g: &GradientPaint, path: &BezPath, even_odd: bool, scale: f64, fill: bool
 
 impl Renderer {
     pub(crate) fn draw_contour(&mut self, ctx: &mut RenderContext, f: &Frame, g: &GradientPaint, path: &BezPath, rule: FillRule, fill: bool) {
-        if draw(ctx, g, path, rule == FillRule::EvenOdd, f.ink, fill) {
+        let sampling = Sampling { even_odd: rule == FillRule::EvenOdd, fill, hard_edges: f.opts.anti_alias == crate::AntiAlias::None, ink: f.ink };
+        if draw(ctx, g, path, sampling) {
             self.stats.contour_fallbacks += 1;
         }
     }
 }
 
 /// Draw a contour, returning true when it painted its first stop as a fallback.
-fn draw(ctx: &mut RenderContext, g: &GradientPaint, path: &BezPath, even_odd: bool, ink: Ink, fill: bool) -> bool {
+fn draw(ctx: &mut RenderContext, g: &GradientPaint, path: &BezPath, mut sampling: Sampling) -> bool {
     let Some(contour) = g.contour() else { return false };
     if path.elements().is_empty() {
         return false;
@@ -75,52 +91,69 @@ fn draw(ctx: &mut RenderContext, g: &GradientPaint, path: &BezPath, even_odd: bo
     let [a, b, c, d, _, _] = view.as_coeffs();
     // Quantized steps let redraws at nearby zooms use the same raster.
     let scale = 2.0f64.powf((4.0 * a.hypot(b).max(c.hypot(d)).log2()).ceil() / 4.0);
-    let adjusted = ink.gradient(&g.gradient).map(|gradient| GradientPaint { gradient, ..g.clone() });
-    let ink = if adjusted.is_some() { ink.base() } else { ink };
+    let adjusted = sampling.ink.gradient(&g.gradient).map(|gradient| GradientPaint { gradient, ..g.clone() });
+    if adjusted.is_some() {
+        sampling.ink = sampling.ink.base();
+    }
     let g = adjusted.as_ref().unwrap_or(g);
     if !contour.valid() || !ContourRaster::can_sample(path) || !crate::node_checks::device_bounds(screen) {
-        return fallback(ctx, g, path, ink, even_odd);
+        return fallback(ctx, g, path, sampling.ink, sampling.even_odd);
     }
-    let image = cached_image(g, path, even_odd, scale, ink, fill);
-    let Some((bounds, image)) = image else {
-        return fallback(ctx, g, path, ink, even_odd);
+    let ContourImage { bounds, pixels: image, hard_edge_path, .. } = match cached_image(g, path, scale, sampling) {
+        Ok(Some(image)) => image,
+        Ok(None) => return false,
+        Err(_) => return fallback(ctx, g, path, sampling.ink, sampling.even_odd),
     };
     let sampler = ImageSampler { x_extend: Extend::Pad, y_extend: Extend::Pad, quality: ImageQuality::Medium, alpha: 1.0 };
     let scale = Affine::scale_non_uniform(bounds.width() / f64::from(image.width()), bounds.height() / f64::from(image.height()));
     ctx.set_paint(Image { image: ImageSource::Pixmap(image), sampler });
     ctx.set_paint_transform(Affine::translate(bounds.origin().to_vec2()) * scale);
     ctx.set_fill_rule(Fill::NonZero);
-    ctx.fill_path(&bounds.to_path(0.0));
+    if let Some(path) = &hard_edge_path {
+        ctx.fill_path(path);
+    } else {
+        ctx.fill_path(&bounds.to_path(0.0));
+    }
     false
 }
 
-fn cached_image(g: &GradientPaint, path: &BezPath, even_odd: bool, scale: f64, ink: Ink, fill: bool) -> Option<ContourImage> {
-    let k = key(g, path, even_odd, scale, fill, ink);
+fn cached_image(g: &GradientPaint, path: &BezPath, scale: f64, sampling: Sampling) -> Result<Option<ContourImage>, ContourRasterError> {
+    let cms = cms::active();
+    let k = key(g, path, scale, sampling, &cms);
     let cached = IMAGES.with(|images| {
         let mut cache = images.borrow_mut();
         let tick = cache.tick();
         cache.get(&k, tick).cloned()
     });
-    cached.or_else(|| {
-        let raster = ContourRaster::new(g, path, even_odd, scale, fill, &|c| ink.rgb(c))?;
-        let data = raster
-            .rgba
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&[r, g, b, a]| {
-                let premul = |v: u8| ((u16::from(v) * u16::from(a) + 127) / 255) as u8;
-                PremulRgba8 { r: premul(r), g: premul(g), b: premul(b), a }
-            })
-            .collect();
-        let image = (raster.bounds, Arc::new(Pixmap::from_parts(data, raster.width, raster.height)));
-        IMAGES.with(|images| {
-            let mut cache = images.borrow_mut();
-            let tick = cache.tick();
-            cache.insert(k, image.clone(), usize::from(raster.width) * usize::from(raster.height) * 4, tick);
-        });
-        Some(image)
-    })
+    if cached.is_some() {
+        return Ok(cached);
+    }
+    let Some(raster) = ContourRaster::sample(g, path, sampling.even_odd, scale, sampling.fill, sampling.hard_edges, &|c| sampling.ink.rgb(c))? else {
+        return Ok(None);
+    };
+    let data = raster
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&[r, g, b, a]| {
+            let premul = |v: u8| ((u16::from(v) * u16::from(a) + 127) / 255) as u8;
+            PremulRgba8 { r: premul(r), g: premul(g), b: premul(b), a }
+        })
+        .collect();
+    let bytes = raster.rgba.len() + raster.hard_edge_path.as_ref().map_or(0, |p| std::mem::size_of_val(p.elements()));
+    let image = ContourImage {
+        bounds: raster.bounds,
+        pixels: Arc::new(Pixmap::from_parts(data, raster.width, raster.height)),
+        hard_edge_path: raster.hard_edge_path.map(Arc::new),
+        _cms: Arc::downgrade(&cms),
+    };
+    IMAGES.with(|images| {
+        let mut cache = images.borrow_mut();
+        let tick = cache.tick();
+        cache.insert(k, image.clone(), bytes, tick);
+    });
+    Ok(Some(image))
 }
 
 fn fallback(ctx: &mut RenderContext, g: &GradientPaint, path: &BezPath, ink: Ink, even_odd: bool) -> bool {
@@ -134,4 +167,23 @@ fn fallback(ctx: &mut RenderContext, g: &GradientPaint, path: &BezPath, ink: Ink
     ctx.set_fill_rule(if even_odd { Fill::EvenOdd } else { Fill::NonZero });
     ctx.fill_path(path);
     true
+}
+
+#[cfg(test)]
+#[test]
+fn contour_cache_reserves_its_color_context_address_until_eviction() {
+    use vectorcraft_color::{Color, Gradient, GradientKind, GradientStop};
+
+    let paint =
+        GradientPaint::new(Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]));
+    let path = Rect::new(5.0, 5.0, 40.0, 40.0).to_path(0.1);
+    let sampling = Sampling { fill: true, even_odd: false, hard_edges: false, ink: Ink::Display };
+    let first = Arc::new(cms::Cms::default());
+    let second = Arc::new(cms::Cms::default());
+    let render = |context: &Arc<cms::Cms>| cms::with_active(context.clone(), || cached_image(&paint, &path, 1.0, sampling).unwrap().unwrap().pixels);
+    let image = render(&first);
+    assert!(Arc::ptr_eq(&image, &render(&first)), "the same color context reuses the image");
+    assert!(!Arc::ptr_eq(&image, &render(&second)), "a different context gets a new image");
+    assert!(Arc::weak_count(&first) > 0, "the cached image keeps the context address reserved");
+    assert_eq!(Arc::strong_count(&first), 1, "the cache permits the context itself to be dropped");
 }

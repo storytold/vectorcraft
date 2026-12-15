@@ -747,11 +747,31 @@ impl Writer<'_> {
     }
 
     pub(super) fn contour_image(&mut self, g: &GradientPaint, path: &BezPath, even_odd: bool, props: &Props, fill: bool) {
+        if self.write_contour_image(g, path, even_odd, props, fill).is_some() {
+            return;
+        }
+        let Some(stop) = g.gradient.stops.first() else {
+            self.warn("a contour gradient could not be rasterized and was left out");
+            return;
+        };
+        self.warn("a contour gradient could not be rasterized and uses its first color stop");
+        let paint = Paint::Solid { color: stop.color, swatch: stop.swatch.clone(), tint: stop.tint };
+        let mut props = props.clone();
+        props.push(("fill", self.paint(&paint, None)));
+        props.push(("fill-opacity", fmt_num(f64::from(stop.opacity), 3)));
+        if even_odd {
+            props.push(("fill-rule", "evenodd".into()));
+        }
+        let attrs = self.attrs(&props);
+        let d = self.path_d(&PathData::from_bezpath(path), self.xf);
+        self.line(&format!("<path d=\"{d}\"{attrs}/>"));
+    }
+
+    fn write_contour_image(&mut self, g: &GradientPaint, path: &BezPath, even_odd: bool, props: &Props, fill: bool) -> Option<()> {
         let [a, b, c, d, _, _] = self.xf.as_coeffs();
         let scale = a.hypot(b).max(c.hypot(d)) * self.doc.raster_effects_ppi / 72.0;
-        let Some(raster) = vectorcraft_effects::contour::ContourRaster::new(g, path, even_odd, scale, fill, &Color::to_rgb) else {
-            self.warn("a contour gradient exceeded the raster limits and was left out");
-            return;
+        let Some(raster) = vectorcraft_effects::contour::ContourRaster::new(g, path, even_odd, scale, fill, &Color::to_rgb).ok()? else {
+            return Some(());
         };
         let png = craft_image_codecs::Image::from_raw(
             raster.width.into(),
@@ -761,11 +781,7 @@ impl Writer<'_> {
             raster.rgba,
         )
         .ok()
-        .and_then(|img| craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).ok());
-        let Some(png) = png else {
-            self.warn("a contour gradient image could not be encoded and was left out");
-            return;
-        };
+        .and_then(|img| craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).ok())?;
         self.warn("contour gradients are exported as raster images");
         self.note_gradient_paint(g);
         let href = self.blob_href(&ImageBlob::new("image/png", png));
@@ -777,6 +793,7 @@ impl Writer<'_> {
             "<image x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\"{tr}{attrs} preserveAspectRatio=\"none\" xlink:href=\"{}\"/>",
             xml_escape(&href)
         ));
+        Some(())
     }
 
     /// Raster effects (drop shadow, glows, Gaussian blur, feather) as SVG filters: one `<g filter>`

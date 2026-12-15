@@ -2630,7 +2630,8 @@ without replacing the stops. `distance` is a positive length in points, up to 4,
 The defaults are 12 points and `inward`. An inward gradient starts at the outline and holds
 the last color beyond the chosen distance. An outward gradient uses the first color inside
 the shape and grades out to the last color at the edge of its painted extent. A contour stroke
-uses the stroke's outline, including its two sides, caps and joins.
+uses the stroke's outline, including its two sides, caps, and joins. Selection spanning
+requires a linear, radial, conic, or diamond gradient.
 
 ```json
 {"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"showContourGradient","value":true}}}
@@ -2638,12 +2639,16 @@ uses the stroke's outline, including its two sides, caps and joins.
 ```
 
 Native VectorCraft files keep the settings editable. SVG, PDF and EPS export their appearance
-as images and report the conversion. PDF 1.3 uses a hard clip because it has no soft masks.
-Editable AI output reports its flat color fallback. Resolution decreases for large or complex
-paths. If the outline exceeds the raster limit, the canvas reports its first-stop fallback and
-the exporters report the omitted gradient. `ui.inspect` exposes the canvas condition in
-`contourGradientFallback`. Use Rasterize to bake a contour fill for editing as pixels. CSS
-palette export skips contour swatches. Metafile exports report their flat-color fallback.
+as images and report the conversion. PDF 1.3 clips opaque contour images at their edges.
+PDF 1.3 requires flattening if a covered contour sample has ramp opacity below 100% or
+a solid fallback uses a translucent first stop. Zero-opacity paint rows are skipped.
+Editable `.ai` and metafile exports report their flat-color fallback.
+Resolution decreases for large or complex paths. When sampling exceeds its limits, the canvas
+and exports report the first-stop fallback when used. PDF and EPS warn when that fallback
+loses mixed inks. EPS reports the omission if the fallback exceeds the remaining page budget.
+PDF omits artwork whose opacity mask cannot be fully written.
+`ui.inspect` exposes the canvas fallback in `contourGradientFallback`. Rasterize includes the
+outward band unless you enable Create Clipping Mask. CSS palette export skips contour swatches.
 
 ### Freeform gradients
 

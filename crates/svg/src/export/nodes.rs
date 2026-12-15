@@ -245,10 +245,13 @@ impl Writer<'_> {
     ) {
         let (tag, geom) = basic.unwrap_or_else(|| ("path", format!(" d=\"{}\"", path_data(self))));
         let id = self.id_attr(n);
+        let clear_contour =
+            |i: &AppearanceItem| (i.opacity() <= 0.0 || i.opacity().is_nan()) && matches!(i.paint(), Paint::Gradient(g) if g.contour().is_some());
         let items: Vec<&AppearanceItem> = n
             .appearance
             .items
             .iter()
+            .filter(|i| !clear_contour(i) || has_raster(i.effects()))
             .filter(|i| match i {
                 AppearanceItem::Fill(f) => f.visible && !f.paint.is_none(),
                 AppearanceItem::Stroke(s) => s.visible && !s.paint.is_none() && s.width > 0.0,
@@ -258,8 +261,8 @@ impl Writer<'_> {
         let plans: Vec<Option<StrokePlan>> = items
             .iter()
             .map(|i| match i {
-                AppearanceItem::Stroke(s) => Some(self.stroke_plan(s, &mut bp, paths)),
-                AppearanceItem::Fill(_) => None,
+                AppearanceItem::Stroke(s) if !clear_contour(i) => Some(self.stroke_plan(s, &mut bp, paths)),
+                _ => None,
             })
             .collect();
         let fills = items.iter().filter(|i| matches!(i, AppearanceItem::Fill(_))).count();
@@ -300,6 +303,10 @@ impl Writer<'_> {
         for (it, plan) in items.into_iter().zip(plans) {
             // The item's own raster effects filter that item alone.
             let filters = self.open_filters(n, it.effects());
+            if clear_contour(it) {
+                self.close_filters(filters);
+                continue;
+            }
             let mut p = Props::new();
             match (it, plan) {
                 (AppearanceItem::Fill(f), _) => {

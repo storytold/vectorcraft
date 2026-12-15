@@ -526,7 +526,7 @@ impl Rules<'_> {
                 Paint::Solid { color, .. } => art.props.push(("background-color", color_css(color, f.opacity))),
                 Paint::Gradient(g) => match self.gradient(g, bounds, f.opacity) {
                     Some(css) => art.props.push(("background-image", css)),
-                    None => art.unsupported("a freeform gradient"),
+                    None => art.unsupported(if g.gradient.kind == GradientKind::Contour { "a contour gradient" } else { "a freeform gradient" }),
                 },
                 Paint::Pattern { .. } => art.unsupported("a pattern"),
                 Paint::None => {}
@@ -564,7 +564,7 @@ impl Rules<'_> {
                     art.props.push(("border", format!("{width} {style}")));
                     art.props.push(("border-image", format!("{css} 1")));
                 }
-                None => art.unsupported("a freeform gradient"),
+                None => art.unsupported(if g.gradient.kind == GradientKind::Contour { "a contour gradient" } else { "a freeform gradient" }),
             },
             Paint::Pattern { .. } => art.unsupported("a pattern"),
             Paint::None => {}
@@ -572,7 +572,7 @@ impl Rules<'_> {
     }
 
     /// A linear, radial, conic or diamond gradient over `b` at `opacity`, with the stops SVG export
-    /// writes (midpoints as stops of their own). `None` for freeform gradients.
+    /// writes (midpoints as stops of their own). `None` for freeform and contour gradients.
     fn gradient(&mut self, g: &GradientPaint, b: Rect, opacity: f32) -> Option<String> {
         let geom = g.resolve(b);
         // A linear, radial or diamond gradient that repeats or reflects: a repeating gradient of
@@ -894,6 +894,28 @@ mod tests {
             let tag = std::str::from_utf8(form.feature().unwrap()).unwrap();
             assert_eq!(prop(form, "font-feature-settings"), Some(format!("\"{tag}\" 1")), "{form:?}");
             assert_eq!(prop(form, "font-kerning").as_deref(), Some("none"), "{form:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn css_contour_fills_and_borders_report_their_own_unsupported_reason() {
+    use vectorcraft_color::{Gradient, GradientPaint, GradientStop};
+    use vectorcraft_doc::Appearance;
+
+    for (kind, expected) in
+        [(GradientKind::Contour, Some("a contour gradient")), (GradientKind::Freeform, Some("a freeform gradient")), (GradientKind::Linear, None)]
+    {
+        for stroke in [false, true] {
+            let mut d = Document::new(100.0, 100.0);
+            let gradient = Gradient::new(kind, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]);
+            let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+            let appearance = if stroke { Appearance::basic(Paint::None, paint, 4.0) } else { Appearance::basic(paint, Paint::None, 0.0) };
+            let id = d.alloc_id();
+            let art = Node::path(id, craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 40.0)), appearance);
+            d.insert(d.default_layer(), 0, art).unwrap();
+            assert_eq!(css_rules(&d, &[id], &CssOptions::default()).rules[0].unsupported, expected);
         }
     }
 }

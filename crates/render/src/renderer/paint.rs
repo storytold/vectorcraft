@@ -139,7 +139,9 @@ impl Renderer {
         if let vectorcraft_color::Paint::Gradient(g) = &st.paint
             && g.contour().is_some()
         {
-            let region = effects::stroke::outline_region(&craft_geom::PathData::from_bezpath(bp), rule, st).to_bezpath();
+            let region =
+                effects::stroke::outline_region_with_min_width(&craft_geom::PathData::from_bezpath(bp), rule, st, min_display_width(st, f.px, xf))
+                    .to_bezpath();
             let opacity = st.opacity * self.alpha;
             let layered = opacity < 1.0 || st.blend != vectorcraft_color::BlendMode::Normal;
             if layered {
@@ -168,8 +170,7 @@ impl Renderer {
         // Keep hairlines visible when zoomed far out (at least ~1 device pixel). A width profile
         // multiplies the weight, so it is the profile's widest point that is kept visible: raising
         // the weight further would swell the whole stroke while the view zooms out (#995).
-        let widest = st.profile.as_ref().map_or(1.0, |p| p.widest().max(1e-3));
-        let width = effects::stroke::aligned_width(st, closed).max(f.px * 0.5 / xf.determinant().abs().sqrt().max(1e-9) / widest);
+        let width = effects::stroke::aligned_width(st, closed).max(min_display_width(st, f.px, xf));
         let inside = st.align == StrokeAlign::Inside && closed;
         if inside {
             ctx.set_fill_rule(fill_rule(rule));
@@ -664,6 +665,12 @@ fn crops() -> bool {
     return CROP_STROKES.with(std::cell::Cell::get);
     #[cfg(not(test))]
     true
+}
+
+/// Keep the widest part of a stroke visible at small scales, including width profiles.
+pub(crate) fn min_display_width(st: &StrokeLayer, px: f64, xf: Affine) -> f64 {
+    let widest = st.profile.as_ref().map_or(1.0, |p| p.widest().max(1e-3));
+    px * 0.5 / xf.determinant().abs().sqrt().max(1e-9) / widest
 }
 
 /// The outline of the line `line` of stroke `st` at `width` and tolerance `tol`, for a stroke that

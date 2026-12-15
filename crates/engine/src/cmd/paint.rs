@@ -1749,8 +1749,8 @@ fn spans_targets(p: &Value, paint: &Paint) -> std::result::Result<bool, String> 
     if p.get("swatch").is_some() {
         return Err("span: \"selection\" places a `gradient`, not a swatch".into());
     }
-    if g.gradient.kind == vectorcraft_color::GradientKind::Freeform || g.freeform.is_some() {
-        return Err("span: \"selection\" places a linear, radial, conic or diamond gradient, not a freeform one".into());
+    if matches!(g.gradient.kind, vectorcraft_color::GradientKind::Freeform | vectorcraft_color::GradientKind::Contour) || g.freeform.is_some() {
+        return Err("span: \"selection\" requires a linear, radial, conic or diamond gradient".into());
     }
     if g.geom.is_some() {
         return Err(

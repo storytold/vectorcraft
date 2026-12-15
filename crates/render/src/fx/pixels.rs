@@ -3,8 +3,8 @@ use super::entries::{Content, DocInputs, Drawn, FX_RASTER_BUDGET, Inputs, ItemGe
 #[cfg(test)]
 use super::raster::RASTERIZED;
 use super::raster::{
-    DRAG_PIXEL_BUDGET, PIXEL_BUDGET, PixelEntry, ViewCrop, bitmap_plane, content_changing, doc_raster_ppi, drag_scale, draw_placed, draw_scaled,
-    filter_region, filter_region_within, hard_edged, image_size, linear_key, looks_around, pan_margin, separate_bitmap,
+    DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, PixelEntry, ViewCrop, bitmap_plane, content_changing, doc_raster_ppi, drag_scale, draw_placed,
+    draw_scaled, filter_region, filter_region_within, hard_edged, image_size, linear_key, looks_around, pan_margin, separate_bitmap,
 };
 use super::{
     Affine, AppearanceItem, Arc, BezPath, Channels, DefaultHasher, Document, FillRule, Frame, GeomContext, Hash, Hasher, Ink, Node, PixelFx,
@@ -141,8 +141,11 @@ impl Renderer {
     ) {
         let chain: Vec<&RasterFx> = rfx.iter().filter(content_changing).collect();
         // When the first draw of this content kept its raster, that raster is drawn.
-        if let Some(KeptImage::Raster(image, place, failed, image_left_out, showed_still)) = content.kept.and_then(|k| k.image.borrow().clone()) {
+        if let Some(KeptImage::Raster(image, place, failed, image_left_out, showed_still, contour_fallbacks)) =
+            content.kept.and_then(|k| k.image.borrow().clone())
+        {
             crate::pattern::note_still_in_draft(showed_still);
+            self.stats.contour_fallbacks += contour_fallbacks;
             crate::paint::add_decode_failures(failed);
             if image_left_out {
                 self.image_left_out = self.image_left_out.map(|_| true);
@@ -294,6 +297,7 @@ impl Renderer {
             let fractional = !in_place(e, true);
             e.stamp = stamp;
             self.stats.moved += usize::from(e.moved);
+            self.stats.contour_fallbacks += e.contour_fallbacks;
             let (image, at, k) = (e.image.clone(), e.top_left(f.view, f.output), e.k);
             crate::paint::add_decode_failures(e.failed);
             if e.image_left_out {
@@ -324,7 +328,7 @@ impl Renderer {
         let to_doc = view.inverse();
         let px = f.px / k;
         let frame = Frame { mt: false, exact_pans: true, view, visible: to_doc.transform_rect_bbox(Rect::new(0.0, 0.0, w, h)), px, ..*f };
-        let (before, decoded) = (self.stats.moved, crate::paint::decode_failures());
+        let (before, decoded, fallbacks) = (self.stats.moved, crate::paint::decode_failures(), self.stats.contour_fallbacks);
         let outer_image_left_out = self.image_left_out.replace(false);
         let pattern_images_left_out = crate::pattern::images_left_out();
         let stills = crate::pattern::stills_in_draft();
@@ -339,21 +343,22 @@ impl Renderer {
             _ => None,
         };
         let mut pm = vello_cpu::Pixmap::new(wu, hu);
-        let source_anti_alias = f.opts.anti_alias != crate::AntiAlias::None && !hard_edged(&chain, px);
+        let hard_source = hard_edged(&chain, px);
+        let source_anti_alias = f.opts.anti_alias != crate::AntiAlias::None && !hard_source;
         if rasterized.is_none() {
             #[cfg(test)]
             if matches!(chain.first(), Some(RasterFx::Rasterize(_))) {
                 RASTERIZED.with(|n| n.set(n.get() + 1));
             }
-            let mut off = f.offscreen_context(wu, hu);
-            if hard_edged(&chain, px) {
-                off.set_aliasing_threshold(crate::AntiAlias::None.threshold());
-            }
-            self.inside_layer(|r| paint(r, &mut off, &frame));
+            let opts = hard_source.then(|| crate::RenderOptions { anti_alias: crate::AntiAlias::None, ..frame.opts.clone() });
+            let source = Frame { opts: opts.as_ref().unwrap_or(frame.opts), ..frame };
+            let mut off = source.offscreen_context(wu, hu);
+            self.inside_layer(|r| paint(r, &mut off, &source));
             off.flush();
             off.render(&mut pm, &mut self.resources);
         }
         let failed = crate::paint::decode_failures() - decoded;
+        let contour_fallbacks = self.stats.contour_fallbacks - fallbacks;
         let image_left_out = self.image_left_out.unwrap_or(false) || crate::pattern::images_left_out() > pattern_images_left_out;
         self.image_left_out = outer_image_left_out.map(|outer| outer || image_left_out);
         // Content drawn over moved rasters makes a moved raster, as does a drag.
@@ -457,6 +462,7 @@ impl Renderer {
                 moved,
                 failed,
                 image_left_out,
+                contour_fallbacks,
                 stamp,
             };
             self.keep_pixel_content(key, entry);
@@ -467,7 +473,7 @@ impl Renderer {
         match content.kept.filter(|kept| !kept.shared && kept.image.borrow().is_none()) {
             Some(kept) => {
                 let place = f.view.inverse() * Affine::translate((x0, y0)) * Affine::scale(1.0 / k);
-                *kept.image.borrow_mut() = Some(KeptImage::Raster(image.clone(), place, failed, image_left_out, showed_still));
+                *kept.image.borrow_mut() = Some(KeptImage::Raster(image.clone(), place, failed, image_left_out, showed_still, contour_fallbacks));
                 if f.view == call { draw_scaled(ctx, image, (x0, y0), k) } else { draw_placed(ctx, image, call * place) }
             }
             None => self.draw_kept(ctx, f, kept_low, screen, (image, (x0, y0), k)),
@@ -529,15 +535,19 @@ impl Renderer {
         rect: Rect,
         paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame),
     ) -> Option<std::rc::Rc<(Vec<u8>, usize, usize)>> {
-        if let Some(KeptImage::Grid(image, failed, image_left_out, showed_still)) = content.kept.and_then(|k| k.image.borrow().clone()) {
+        if let Some(KeptImage::Grid(image, failed, image_left_out, showed_still, contour_fallbacks)) =
+            content.kept.and_then(|k| k.image.borrow().clone())
+        {
             crate::paint::add_decode_failures(failed);
             if image_left_out {
                 self.image_left_out = self.image_left_out.map(|_| true);
             }
             crate::pattern::note_still_in_draft(showed_still);
+            self.stats.contour_fallbacks += contour_fallbacks;
             return Some(image);
         }
         let failures = crate::paint::decode_failures();
+        let fallbacks = self.stats.contour_fallbacks;
         let outer_image_left_out = self.image_left_out.replace(false);
         let pattern_images_left_out = crate::pattern::images_left_out();
         let stills = crate::pattern::stills_in_draft();
@@ -546,7 +556,13 @@ impl Renderer {
         self.image_left_out = outer_image_left_out.map(|outer| outer || left_out);
         if let (Some(k), Some(image)) = (content.kept, image.as_ref()) {
             let showed_still = crate::pattern::stills_in_draft() != stills;
-            *k.image.borrow_mut() = Some(KeptImage::Grid(image.clone(), crate::paint::decode_failures() - failures, left_out, showed_still));
+            *k.image.borrow_mut() = Some(KeptImage::Grid(
+                image.clone(),
+                crate::paint::decode_failures() - failures,
+                left_out,
+                showed_still,
+                self.stats.contour_fallbacks - fallbacks,
+            ));
         }
         image
     }
@@ -1163,9 +1179,18 @@ impl Renderer {
                 continue;
             }
             // Clipping effects use the item's silhouette. Rasterize also measures it for its image.
-            let rasterizes = rfx.iter().any(|fx| matches!(fx, RasterFx::Rasterize(_)));
+            // The first Rasterize that runs sets the grid for its source, including earlier effects.
+            let rasterize = rfx
+                .iter()
+                .rev()
+                .filter_map(|fx| match fx {
+                    RasterFx::Rasterize(r) => Some(r),
+                    _ => None,
+                })
+                .take(MAX_RASTERIZE)
+                .last();
             let clips = rfx.iter().any(|fx| matches!(fx, RasterFx::InnerGlow { .. } | RasterFx::Feather { .. }));
-            let outline = (rasterizes || clips).then(|| match item {
+            let outline = (rasterize.is_some() || clips).then(|| match item {
                 AppearanceItem::Fill(_) => ig.clone(),
                 AppearanceItem::Stroke(st) => {
                     #[cfg(test)]
@@ -1178,14 +1203,15 @@ impl Renderer {
             let outset = n.appearance.outset();
             let orule = if item.is_fill() { rule } else { FillRule::NonZero };
             // Each item's shadows get their own cache slots.
-            // Rasterize makes its image over the item's silhouette.
-            let bounds = outline.as_ref().filter(|_| rasterizes).map(Shape::bounding_box);
+            // Rasterize measures the painted area. Explicit clips keep the original silhouette.
+            let bounds = outline.as_ref().zip(rasterize).map(|(outline, r)| rasterize_item_bounds(item, ig, rule, outline, f, r));
+            let reach = bounds.map_or(ib.inflate(outset, outset), |b| b.union(ib.inflate(outset, outset)));
             let content = Content {
                 node: n,
                 owner: None,
                 cache: Some((j + 1) << 8),
-                reach: ib.inflate(outset, outset),
-                object: ib.inflate(outset, outset),
+                reach,
+                object: reach,
                 outline: outline.as_ref().map(|g| (g, orule)),
                 bounds,
                 kept: None,
@@ -1236,4 +1262,19 @@ impl Renderer {
             }
         }
     }
+}
+
+fn rasterize_item_bounds(item: &AppearanceItem, path: &BezPath, rule: FillRule, outline: &BezPath, f: &Frame, r: &effects::Rasterize) -> Rect {
+    let outset = item.paint().contour_outset();
+    let bounds = outline.bounding_box();
+    if let AppearanceItem::Stroke(st) = item
+        && matches!(&st.paint, vectorcraft_color::Paint::Gradient(g) if g.contour().is_some())
+    {
+        let st = f.stroke(st);
+        let px = r.cell(72.0 / doc_raster_ppi(f.doc));
+        let min_width = crate::renderer::min_display_width(&st, px, Affine::IDENTITY);
+        let region = effects::stroke::outline_region_with_min_width(&craft_geom::PathData::from_bezpath(path), rule, &st, min_width);
+        return region.bounds().unwrap_or(bounds).inflate(outset, outset);
+    }
+    bounds.inflate(outset, outset)
 }

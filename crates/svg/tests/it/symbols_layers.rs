@@ -1058,3 +1058,96 @@ fn editing_data_reads_physical_root_size_independently_of_native_units() {
     assert!(editing("<svg").is_none());
     assert!(editing("<svg xmlns=\"http://www.w3.org/2000/svg\"/>").is_none());
 }
+
+#[test]
+fn svg_contour_fallback_keeps_stop_opacity_and_the_fill_rule() {
+    use craft_geom::FillRule;
+    let mut d = Document::new(100.0, 100.0);
+    let mut shape = shapes::rectangle(Rect::new(5.0, 5.0, 95.0, 95.0));
+    shape.subpaths.extend(shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)).subpaths);
+    for _ in 0..550 {
+        for _ in 0..2 {
+            shape.subpaths.extend(shapes::rectangle(Rect::new(60.0, 60.0, 65.0, 65.0)).subpaths);
+        }
+    }
+    let mut stop = GradientStop::new(0.0, Color::BLACK);
+    stop.opacity = 0.5;
+    let g = Gradient::new(GradientKind::Contour, vec![stop, GradientStop::new(1.0, Color::WHITE)]);
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(g)));
+    let mut ap = Appearance::basic(paint, Paint::None, 0.0);
+    let vectorcraft_doc::AppearanceItem::Fill(fill) = &mut ap.items[0] else { panic!("expected a fill") };
+    fill.opacity = 0.5;
+    let mut art = Node::path(d.alloc_id(), shape, ap);
+    let NodeKind::Path { rule, .. } = &mut art.kind else { panic!("expected a path") };
+    *rule = FillRule::EvenOdd;
+    d.insert(d.default_layer(), 0, art).unwrap();
+    let (svg, warnings) = vectorcraft_svg::export_with_report(&d, &ExportOptions::default());
+    assert!(warnings.iter().any(|w| w.contains("first color stop")), "{warnings:?}");
+    let image = resvg_render(&svg, 100, 100);
+    let filled = image.over_white(45, 45)[0];
+    assert!((175..=205).contains(&filled), "stop and item opacities both apply: {filled}");
+    assert!(image.over_white(20, 20)[0] > 245, "the even-odd hole stays clear");
+}
+
+#[test]
+fn svg_zero_opacity_contour_rows_export_without_images_or_warnings() {
+    let mut d = Document::new(100.0, 100.0);
+    let gradient = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]);
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+    let mut appearance = Appearance::basic(paint.clone(), paint, 4.0);
+    appearance.fill_mut().unwrap().opacity = 0.0;
+    appearance.stroke_mut().unwrap().opacity = 0.0;
+    let shape = shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0));
+    let art = Node::path(d.alloc_id(), shape, appearance);
+    d.insert(d.default_layer(), 0, art).unwrap();
+    let (svg, warnings) = vectorcraft_svg::export_with_report(&d, &ExportOptions::default());
+    assert!(!svg.contains("<image") && !warnings.iter().any(|w| w.contains("contour gradient")), "{warnings:?}");
+}
+
+#[test]
+fn svg_zero_opacity_contour_rows_keep_rasterize_warnings() {
+    let gradient = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]);
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+    for stroke in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut appearance = Appearance::basic(paint.clone(), paint.clone(), 4.0);
+        appearance.fill_mut().unwrap().opacity = 0.0;
+        appearance.stroke_mut().unwrap().opacity = 0.0;
+        let row = appearance.items.iter_mut().find(|i| i.is_fill() != stroke).unwrap();
+        row.effects_mut().push(vectorcraft_doc::Effect { id: "rasterize".into(), params: serde_json::json!({"background": "white"}), visible: true });
+        let shape = shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0));
+        let art = Node::path(d.alloc_id(), shape, appearance);
+        d.insert(d.default_layer(), 0, art).unwrap();
+        let (svg, warnings) = vectorcraft_svg::export_with_report(&d, &ExportOptions::default());
+        assert!(warnings.iter().any(|w| w.contains("SVG has no pixel effects")), "{warnings:?}");
+        assert!(!svg.contains("<image") && !warnings.iter().any(|w| w.contains("contour gradient")), "{warnings:?}");
+    }
+}
+
+#[test]
+fn svg_empty_contour_exports_without_a_fallback() {
+    let mut d = Document::new(100.0, 100.0);
+    let mut shape = shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0));
+    shape.subpaths.extend(shape.subpaths.clone());
+    let gradient = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]);
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+    let mut art = Node::path(d.alloc_id(), shape, Appearance::basic(paint, Paint::None, 0.0));
+    let NodeKind::Path { rule, .. } = &mut art.kind else { panic!("expected a path") };
+    *rule = craft_geom::FillRule::EvenOdd;
+    d.insert(d.default_layer(), 0, art).unwrap();
+    let (svg, warnings) = vectorcraft_svg::export_with_report(&d, &ExportOptions::default());
+    assert!(!svg.contains("<image") && !warnings.iter().any(|w| w.contains("contour gradient")), "{warnings:?}");
+}
+
+#[test]
+fn svg_warns_when_a_contour_has_no_stops() {
+    let mut d = Document::new(100.0, 100.0);
+    let gradient = Gradient::new(GradientKind::Contour, Vec::new());
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+    let shape = shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0));
+    let art = Node::path(d.alloc_id(), shape, Appearance::basic(paint, Paint::None, 0.0));
+    d.insert(d.default_layer(), 0, art).unwrap();
+    let (svg, warnings) = vectorcraft_svg::export_with_report(&d, &ExportOptions::default());
+    assert!(!svg.contains("<image") && !svg.contains("<path"));
+    assert!(warnings.iter().any(|w| w.contains("contour gradient") && w.contains("left out")), "{warnings:?}");
+}

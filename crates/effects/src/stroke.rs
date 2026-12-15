@@ -28,7 +28,7 @@ pub use arrow::{Arrow, StrokePieces, cap_extent, stroke_pieces};
 pub use dash::{Dashed, Dot, dash, dash_kept, dot_outline};
 pub use expand::expand;
 pub use gradient::{Slice, WrittenSlices, gradient_meshes, gradient_slices, written_slices};
-pub use outline::{OUTLINE_TOL, Written, WrittenShape, for_writer, is_plain, outline_region};
+pub use outline::{OUTLINE_TOL, Written, WrittenShape, for_writer, is_plain, outline_region, outline_region_with_min_width};
 pub use width::width_outline;
 
 /// Arc-length accuracy for dashing and trimming (document points).

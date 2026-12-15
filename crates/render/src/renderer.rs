@@ -28,6 +28,7 @@ mod images;
 pub(crate) use images::image_tint;
 mod nodes;
 mod paint;
+pub(crate) use paint::min_display_width;
 mod text;
 
 #[cfg(test)]

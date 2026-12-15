@@ -8,6 +8,36 @@ use super::{
     NormalizedF32, Paint, Path, Rect, Shape, Stroke, StrokeAlign, StrokeDash, StrokeLayer, Surface, WrittenShape, krilla, stroke,
 };
 
+#[derive(Clone, Copy)]
+pub(super) enum PaintOverprint {
+    Object(bool),
+    Character(bool),
+}
+
+impl PaintOverprint {
+    pub(super) fn draw<'a>(self, ex: &mut Exporter<'a>, s: &mut Surface, paint: &Paint, draw: impl FnOnce(&mut Exporter<'a>, &mut Surface)) {
+        match self {
+            Self::Object(on) => ex.overprinting(s, on, paint, draw),
+            Self::Character(on) => ex.char_overprinting(s, on, paint, draw),
+        }
+    }
+
+    /// The contour writer selects overprint after it knows which paint it will emit.
+    pub(super) fn draw_non_contour<'a>(
+        self,
+        ex: &mut Exporter<'a>,
+        s: &mut Surface,
+        paint: &Paint,
+        draw: impl FnOnce(&mut Exporter<'a>, &mut Surface),
+    ) {
+        if matches!(paint, Paint::Gradient(g) if g.contour().is_some()) {
+            draw(ex, s);
+        } else {
+            self.draw(ex, s, paint, draw);
+        }
+    }
+}
+
 /// An object's visual box for leaving out what is off the page. A plain group or layer also holds
 /// the boxes of the members it is measured through ([`Node::editing_children`], in order), so that
 /// the walk measures them once.
@@ -672,8 +702,9 @@ impl Exporter<'_> {
                         continue;
                     }
                     self.warn_raster(&fl.effects, || "fills".into());
-                    self.overprinting(s, fl.overprint, &fl.paint, |ex, s| {
-                        if ex.area(s, (&path, bp), rule(r), &fl.paint, (fl.opacity, fl.blend), bounds, bounds, true) {
+                    let overprint = PaintOverprint::Object(fl.overprint);
+                    overprint.draw_non_contour(self, s, &fl.paint, |ex, s| {
+                        if ex.area(s, (&path, bp), rule(r), &fl.paint, (fl.opacity, fl.blend, overprint), bounds, bounds, true) {
                             ex.warn_mesh_ink_loss(n);
                             return;
                         }
@@ -696,7 +727,8 @@ impl Exporter<'_> {
                         continue;
                     }
                     self.warn_raster(&st.effects, || "strokes".into());
-                    self.overprinting(s, st.overprint, &st.paint, |ex, s| ex.stroke(s, bp, &path, r, st, page, bounds));
+                    let overprint = PaintOverprint::Object(st.overprint);
+                    self.stroke(s, bp, &path, r, st, page, bounds, overprint);
                 }
             }
         }
@@ -770,8 +802,8 @@ impl Exporter<'_> {
         }
     }
 
-    /// Paint the area `clip` (filled by `rule`; bounds `area`) with `p` at `transparency` (opacity,
-    /// blend mode) when it is an [area paint](Self::area_paint) of a fill (`fill`) or a stroke: a
+    /// Paint the area `clip` (filled by `rule`; bounds `area`) with `p` at the given opacity and
+    /// blend mode when it is an [area paint](Self::area_paint) of a fill (`fill`) or a stroke: a
     /// pattern's [tiling pattern](Self::tiling) (else its tile instances covering it), a diamond
     /// gradient's four linear gradients, a repeating or reflecting linear or radial gradient's
     /// stops repeated over `area`, or an image of a gradient drawn as pixels, placed on
@@ -784,7 +816,7 @@ impl Exporter<'_> {
         (clip, geometry): (&Path, &BezPath),
         rule: krilla::paint::FillRule,
         p: &Paint,
-        transparency: (f32, BlendMode),
+        style: (f32, BlendMode, PaintOverprint),
         bounds: Rect,
         area: Rect,
         fill: bool,
@@ -792,7 +824,13 @@ impl Exporter<'_> {
         if !self.area_paint(p, fill) {
             return false;
         }
-        let (opacity, mode) = transparency;
+        if let Paint::Gradient(g) = p
+            && g.contour().is_some()
+        {
+            self.contour_image(s, p, (clip, geometry), rule, fill, style);
+            return true;
+        }
+        let (opacity, mode, _) = style;
         let tiling = match p {
             Paint::Pattern { pattern, xf } => self.tiling(s, pattern, *xf),
             _ => None,
@@ -807,14 +845,6 @@ impl Exporter<'_> {
             s.set_fill(Some(Fill { paint, opacity: norm(opacity), rule }));
             s.draw_path(clip);
             s.set_fill(None);
-        } else if let Paint::Gradient(g) = p
-            && g.contour().is_some()
-        {
-            if opacity < 1.0 {
-                s.push_opacity(norm(opacity));
-                pushes += 1;
-            }
-            self.contour_image(s, g, geometry, rule == krilla::paint::FillRule::EvenOdd, fill);
         } else {
             s.push_clip_path(clip, &rule);
             pushes += 1;
@@ -852,10 +882,32 @@ impl Exporter<'_> {
     /// Paint stroke `st` of the shape `bp` (`path`), whose geometric bounds `bounds` place its
     /// unplaced gradients.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn stroke(&mut self, s: &mut Surface, bp: &BezPath, path: &Path, r: FillRule, st: &StrokeLayer, page: Rect, bounds: Rect) {
-        if !stroke::is_plain(st) && self.brush_art(s, bp, st, page) {
+    pub(super) fn stroke(
+        &mut self,
+        s: &mut Surface,
+        bp: &BezPath,
+        path: &Path,
+        r: FillRule,
+        st: &StrokeLayer,
+        page: Rect,
+        bounds: Rect,
+        overprint: PaintOverprint,
+    ) {
+        if !stroke::is_plain(st) && self.brush_art(s, bp, st, page, overprint) {
             return;
         }
+        overprint.draw_non_contour(self, s, &st.paint, |ex, s| ex.stroke_path(s, (bp, path), r, st, bounds, overprint));
+    }
+
+    fn stroke_path(
+        &mut self,
+        s: &mut Surface,
+        (bp, path): (&BezPath, &Path),
+        r: FillRule,
+        st: &StrokeLayer,
+        bounds: Rect,
+        overprint: PaintOverprint,
+    ) {
         if self.area_paint(&st.paint, false) && st.path_gradient().is_none() {
             // The area the stroke paints (dashes, caps, joins, profile, arrowheads, alignment), as
             // Outline Stroke makes it, painted with the pattern's tiles or the gradient's image (a
@@ -868,7 +920,7 @@ impl Exporter<'_> {
                     (&clip, &region),
                     krilla::paint::FillRule::NonZero,
                     &st.paint,
-                    (st.opacity, st.blend),
+                    (st.opacity, st.blend, overprint),
                     st.paint_bounds(bounds),
                     area,
                     false,
@@ -987,26 +1039,28 @@ impl Exporter<'_> {
 
     /// Paint stroke `st` of the shape `bp` with its brush art (the stroke's opacity and blend mode
     /// over all of it). False when it has no known brush.
-    fn brush_art(&mut self, s: &mut Surface, bp: &BezPath, st: &StrokeLayer, page: Rect) -> bool {
+    fn brush_art(&mut self, s: &mut Surface, bp: &BezPath, st: &StrokeLayer, page: Rect, overprint: PaintOverprint) -> bool {
         let doc = self.doc;
         let brushes = self.brushes.get_or_insert_with(|| vectorcraft_brush::library(doc));
         let Some(b) = st.brush.as_deref().and_then(|name| brushes.iter().find(|b| b.name == name)) else { return false };
         let art = vectorcraft_brush::stroke_pieces(doc, b, bp, st);
-        let mut pushes = 0;
-        if st.blend != BlendMode::Normal {
-            s.push_blend_mode(blend(st.blend));
-            pushes += 1;
-        }
-        if st.opacity < 1.0 {
-            s.push_opacity(norm(st.opacity));
-            pushes += 1;
-        }
-        for piece in &art {
-            self.node(s, piece, page, false);
-        }
-        for _ in 0..pushes {
-            s.pop();
-        }
+        overprint.draw(self, s, &st.paint, |ex, s| {
+            let mut pushes = 0;
+            if st.blend != BlendMode::Normal {
+                s.push_blend_mode(blend(st.blend));
+                pushes += 1;
+            }
+            if st.opacity < 1.0 {
+                s.push_opacity(norm(st.opacity));
+                pushes += 1;
+            }
+            for piece in &art {
+                ex.node(s, piece, page, false);
+            }
+            for _ in 0..pushes {
+                s.pop();
+            }
+        });
         true
     }
 }

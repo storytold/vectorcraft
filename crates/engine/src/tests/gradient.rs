@@ -2568,3 +2568,56 @@ fn canceling_an_art_only_group_keeps_its_current_default_midpoint() {
     assert_eq!(s.paint.fill, restored.fill);
     assert_eq!(s.selected_gradient_midpoint(), Some(0), "the art-only group keeps the current default midpoint");
 }
+
+#[test]
+fn contour_drawing_default_allows_freeform_mode_edits() {
+    let mut s = session();
+    let id = rect(&mut s, 60.0, 60.0, 90.0, 90.0);
+    s.execute("paint.editGradient", &json!({"kind": "freeform", "mode": "points"})).unwrap();
+    s.execute("prefs.set", &json!({"key": "showContourGradient", "value": true})).unwrap();
+    s.execute("paint.setFill", &json!({"defaultsOnly": true, "gradient": {"kind": "contour"}})).unwrap();
+    let default = s.paint.fill.clone();
+    s.execute("paint.editGradient", &json!({"id": id.0, "mode": "lines"})).unwrap();
+    let edited = fill_gradient(&s, id);
+    assert_eq!(vectorcraft_tools::params::gradient_params(&edited)["freeform"]["mode"], "lines");
+    assert!(s.execute("paint.editGradient", &json!({"id": id.0, "mode": "invalid"})).is_err());
+    assert_eq!(fill_gradient(&s, id), edited);
+    assert_eq!(s.paint.fill, default);
+}
+
+#[test]
+fn contour_paint_refuses_selection_spanning_for_fill_and_stroke() {
+    let mut s = session();
+    let a = rect(&mut s, 60.0, 60.0, 90.0, 90.0);
+    let b = rect(&mut s, 260.0, 60.0, 90.0, 90.0);
+    s.execute("prefs.set", &json!({"key": "showContourGradient", "value": true})).unwrap();
+    for command in ["paint.setFill", "paint.setStroke"] {
+        let mut params = json!({"ids": [a.0, b.0], "gradient": {"kind": "contour"}, "span": "selection"});
+        let before = node(&s, a).appearance.clone();
+        let e = s.execute(command, &params).unwrap_err();
+        assert!(e.to_string().contains("span"), "{e}");
+        assert_eq!(node(&s, a).appearance, before);
+        params["span"] = json!("object");
+        s.execute(command, &params).unwrap();
+        params["span"] = json!("selection");
+        params["gradient"]["kind"] = json!("linear");
+        s.execute(command, &params).unwrap();
+    }
+}
+
+#[test]
+fn contour_character_stroke_bounds_follow_anisotropic_text_scaling() {
+    use craft_geom::Affine;
+    use vectorcraft_color::{ContourDirection, ContourGradient};
+    use vectorcraft_doc::{CharStyle, StrokeAlign, TextObject};
+
+    let g = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]);
+    let paint = GradientPaint { contour: Some(ContourGradient { direction: ContourDirection::Outward, distance: 20.0 }), ..GradientPaint::new(g) };
+    let style = CharStyle { stroke: Paint::Gradient(Box::new(paint)), stroke_width: 2.0, stroke_align: StrokeAlign::Inside, ..Default::default() };
+    let mut text = TextObject::point(Point::ORIGIN, "A", style);
+    let initial = text.char_stroke_outset();
+    text.transform(Affine::scale_non_uniform(4.0, 1.0));
+    assert!(text.char_stroke_outset() >= 4.0 * initial, "the bounds include the longer axis of the stroke contour");
+    text.runs[0].style.stroke = Paint::solid(Color::BLACK);
+    assert_eq!(text.char_stroke_outset(), 0.0, "an ordinary inside stroke has no outset");
+}
