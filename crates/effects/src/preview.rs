@@ -303,11 +303,14 @@ impl<'s, 'd> Drawn<'s, 'd> {
                     NodeKind::SymbolInstance { symbol, .. } => !geometry_effects(c).is_empty() || self.instance_draws(c, symbol),
                     _ => {
                         let trims_leaf = || {
-                            if symbol_source {
-                                c.appearance.items.iter().any(trimmable_stroke) && has_curve(c)
-                            } else {
-                                lobe_strokes(c).next().is_some()
-                            }
+                            let trimmable = |n: &Node| {
+                                if symbol_source {
+                                    n.appearance.items.iter().any(trimmable_stroke) && has_curve(n)
+                                } else {
+                                    lobe_strokes(n).next().is_some()
+                                }
+                            };
+                            trimmable(c) || c.type_path_shape().as_ref().is_some_and(trimmable)
                         };
                         reshapes(c) || (self.trim && (live_strokes_can_trim(c) || has_curved_container_stroke(c) || trims_leaf()))
                     }
@@ -382,6 +385,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
                 reshape(doc, n, Some(&*art)).or_else(|| outline_art(doc, n, Some(&*art)))
             }
             _ if reshapes(n) => reshape(Some(self.symbols.document()), n, None),
+            NodeKind::Text(_) if self.trim => trimmed_type_path_art(n),
             NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) if (self.trim && live_strokes_can_trim(n)) || inner() => {
                 Some(expanded_live_group(Some(self.symbols.document()), n))
             }
@@ -486,16 +490,7 @@ fn lobe_strokes(n: &Node) -> impl Iterator<Item = (usize, &StrokeLayer)> {
             return None;
         }
         let bp = path.get_or_insert_with(|| has_curve(n).then(|| n.stroke_path()).flatten()).as_ref()?;
-        let width = stroke::aligned_width(st, stroke::is_closed(bp));
-        let lobe_tol = stroke::OUTLINE_TOL;
-        let lobes = if st.profile.is_some() {
-            stroke::lobe_outline(&stroke::stroke_pieces(bp, st).line, st, width, lobe_tol).is_some()
-        } else {
-            // Skip shortening for arrowheads when the whole centerline cannot have a lobe.
-            (st.start_arrow.is_none() && st.end_arrow.is_none() || stroke::may_have_inner_lobe(bp, st, width))
-                && stroke::has_inner_lobe(&stroke::stroke_pieces(bp, st).line, st, width, lobe_tol)
-        };
-        lobes.then_some((i, st))
+        stroke::loses_inner_lobe(bp, st).then_some((i, st))
     })
 }
 
@@ -524,6 +519,15 @@ fn trimmed_path_art(n: &Node) -> Option<Node> {
         pieces.push(Arc::new(plain));
     }
     Some(Node::group(n.id, pieces))
+}
+
+/// Text with its painted type path measured separately when the stroke loses a lobe.
+fn trimmed_type_path_art(n: &Node) -> Option<Node> {
+    let frame = trimmed_path_art(&n.type_path_shape()?)?;
+    let mut text = n.clone();
+    let NodeKind::Text(t) = &mut text.kind else { return None };
+    t.type_path_paint = None;
+    Some(Node::group(n.id, vec![Arc::new(frame), Arc::new(text)]))
 }
 
 /// Add the filled outline, or keep the stroke for its conservative bounds when the region is empty.
@@ -603,6 +607,47 @@ fn path_art(n: &Node) -> Option<Node> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A trimmed type path contributes its outline alongside the text's own bounds.
+    #[test]
+    fn a_trimmed_type_path_keeps_the_text_bounds() {
+        use craft_geom::{BezPath, Point, kurbo};
+        use vectorcraft_doc::{CharStyle, LineCap, TextKind, TextObject};
+
+        let center = Point::new(200.0, 150.0);
+        let mut path = BezPath::new();
+        let angle = std::f64::consts::FRAC_PI_4;
+        path.move_to(center + (30.0 * angle.cos(), -30.0 * angle.sin()));
+        kurbo::Arc::new(center, (30.0, 30.0), -angle, 2.0 * angle, 0.0).to_cubic_beziers(0.01, |a, b, c| path.curve_to(a, b, c));
+        let mut st = StrokeLayer::new(Paint::solid(vectorcraft_doc::color::Color::BLACK), 150.0);
+        st.cap = LineCap::Butt;
+        let mut t = TextObject::point(Point::ZERO, "Type on a path", CharStyle::default());
+        t.kind = TextKind::OnPath { path: PathData::from_bezpath(&path), start: 0.0, end: None };
+        let text = Node::new(NodeId(1), NodeKind::Text(Box::new(t.clone())));
+        let mut painted = text.clone();
+        t.type_path_paint = Some(Box::new(Appearance { items: vec![AppearanceItem::Stroke(st.clone())], ..Default::default() }));
+        painted.kind = NodeKind::Text(Box::new(t));
+
+        let d = Document::new(400.0, 300.0);
+        let symbols = d.symbol_boxes();
+        let frame = painted.type_path_shape().unwrap();
+        stroke::with_trim_inner_lobes(true, || {
+            assert!(draws_geometry(&symbols, &painted));
+            let measure = |n: &Node, text: &Node, a| {
+                let frame_bounds = bounds_in(&symbols, &frame, a);
+                let text_bounds = text.bounds_in(&symbols, a, true);
+                assert_eq!(bounds_in(&symbols, n, a), union_opt(frame_bounds, text_bounds));
+            };
+            measure(&painted, &text, Affine::IDENTITY);
+            assert!(visual_bounds(&symbols, &painted).unwrap().x0 > painted.visual_bounds_with(&symbols).unwrap().x0);
+
+            let mut text = text;
+            let item = AppearanceItem::Stroke(StrokeLayer::new(st.paint, 200.0));
+            text.appearance.items.push(item.clone());
+            painted.appearance.items.push(item);
+            measure(&painted, &text, Affine::rotate(0.5));
+        });
+    }
 
     /// A stroke whose outline could not be united still contributes its original appearance.
     #[test]

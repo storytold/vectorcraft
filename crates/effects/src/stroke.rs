@@ -174,6 +174,12 @@ pub fn has_inner_lobe(line: &BezPath, st: &StrokeLayer, width: f64, tol: f64) ->
     st.profile.is_none() && lobe_outline(line, st, width, tol).is_some()
 }
 
+/// Whether a brushless stroke loses a lobe on this path, after arrowhead shortening and dashing.
+pub fn loses_inner_lobe(bp: &BezPath, st: &StrokeLayer) -> bool {
+    let width = aligned_width(st, is_closed(bp));
+    (st.profile.is_some() || may_have_inner_lobe(bp, st, width)) && lobe_outline(&stroke_pieces(bp, st).line, st, width, OUTLINE_TOL).is_some()
+}
+
 /// The trimmed [`line_outline`] of `st` along `line` at `width` and `tol`, when trimming leaves out
 /// an inner lobe of a tight turn. Includes width profiles, dashes, and dots.
 pub(crate) fn lobe_outline(line: &BezPath, st: &StrokeLayer, width: f64, tol: f64) -> Option<BezPath> {

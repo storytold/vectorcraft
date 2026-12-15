@@ -331,6 +331,32 @@ fn instances_the_def_cant_stand_for_get_their_own_art() {
     assert_similar(&render_artboard(&d), &resvg_render(&svg, 200, 120), 24.0, 0.002);
 }
 
+/// Scaling a broad curve down or a tight curve up keeps the stroke weight and trims in page space.
+#[test]
+fn scaled_symbols_trim_their_placed_curves() {
+    use craft_geom::{BezPath, PathData, Point, kurbo};
+    use vectorcraft_doc::{LineCap, StrokeLayer};
+    use vectorcraft_effects::stroke::with_trim_inner_lobes;
+
+    let mut d = Document::new(520.0, 260.0);
+    for (name, radius, scale, x) in [("Broad", 120.0, 0.25, 130.0), ("Tight", 15.0, 2.0, 390.0)] {
+        let mut arc = BezPath::new();
+        arc.move_to(Point::new(radius, 0.0));
+        kurbo::Arc::new(Point::ZERO, (radius, radius), 0.0, 1.5 * std::f64::consts::PI, 0.0).to_cubic_beziers(0.01, |a, b, c| arc.curve_to(a, b, c));
+        let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 150.0);
+        stroke.cap = LineCap::Butt;
+        let ap = Appearance { items: vec![vectorcraft_doc::AppearanceItem::Stroke(stroke)], ..Default::default() };
+        let art = Node::path(d.alloc_id(), PathData::from_bezpath(&arc), ap);
+        d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        instance(&mut d, name, Affine::translate((x, 130.0)) * Affine::scale(scale));
+    }
+    with_trim_inner_lobes(true, || {
+        let svg = export(&d, &ExportOptions::default());
+        assert!(!svg.contains("stroke-width=\"150\""), "{svg}");
+        assert_similar(&render_artboard(&d), &resvg_render(&svg, 520, 260), 24.0, 0.003);
+    });
+}
+
 /// Area type with a stroked type path reuses its symbol when moved, but a scaled instance gets
 /// its own art so the type path's stroke weight stays unchanged.
 #[test]

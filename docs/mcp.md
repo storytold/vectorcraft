@@ -12340,7 +12340,8 @@ With the preference `usePreviewBounds` on (`prefs.set {key: "usePreviewBounds", 
 flyout's Use Preview Bounds), the Transform panel's and Control bar's X, Y, W and H, the bounding box, and
 `object.align`, `object.distribute` and `object.distributeSpacing` measure visual bounds, which include the strokes
 (see Stroke bounds and clicks). With Trim Inner Stroke Lobes on Tight Curves enabled, a stroke without a brush
-that loses a lobe is measured by its outlined area, including in groups, clipping paths and symbol instances.
+that loses a lobe is measured by its outlined area, including painted type paths, clipping paths and strokes in
+groups or symbol instances.
 With Use Preview Bounds off, these commands measure the paths. The three Align commands also take
 `bounds: "preview"|"geometric"` for one call. `object.setBounds` then sets the visual box: with Scale Strokes &
 Effects off a 100 pt wide rectangle with a 10 pt stroke set to `width: 220` gets a 210 pt path.
@@ -12565,8 +12566,8 @@ inner side of the stroke stops at the center of the turn, so the lobe the stroke
 left out. The canvas, Outline Stroke and the PDF, EPS, SVG and metafile exports draw the same outline: a plain
 stroke with such a curve is written as its filled outline, and a stroke with a width profile leaves out the same
 lobes. Outline Stroke, Expand, Expand Appearance, Flatten Transparency, Create Outlines, Expand Envelope,
-Expand Compound Shape, Expand Brush Strokes, Rasterize, Arrange Intertwine Area and the Pathfinder operations from Unite
-through Minus Back accept a `trimInnerStrokeLobes` override, and the value used joins each command's journal entry.
+Expand Compound Shape, Expand Brush Strokes, Rasterize, Arrange Intertwine Area, Fill Area, Weed Box and Lines,
+Fix All Issues and the Pathfinder operations from Unite through Minus Back accept a `trimInnerStrokeLobes` override, and the value used joins each command's journal entry.
 When a trimmed stroke outline is too complex to unite, it falls back to a simpler outline that keeps the lobes.
 These commands report the fallback in `warning` alongside any existing warning.
 A stroke that names a brush keeps its whole area for clicks and selection. Native `.ai` editing data keeps the
@@ -19496,8 +19497,10 @@ or group, directly above the object in it that holds that path. No area is found
 or compound path), is a Live Paint group, compound shape, Shaper group, graph, Image Trace result, dimension, flare or
 Objects on Path group, is a layer or group with a live effect or a clipping mask, or lies inside one of these or
 inside an envelope. A point in no enclosed area is the error "Fill Area: no enclosed area under the pointer" and records no undo
-step; a `gap` outside 0 to 72 is an error. It returns `{id, above}`. The command looks for the area among the paths
-near the point first. When the paths together have more than 65,536 segments and the paths near the point do not
+step; a `gap` outside 0 to 72 is an error. The command accepts `trimInnerStrokeLobes` for live clipping masks,
+defaults to the General preference and records the value used in the journal. It returns `{id, above, warning?}`.
+A stroke outline that was too complex to trim adds a warning. The command looks for the area among the paths near
+the point first. When the paths together have more than 65,536 segments and the paths near the point do not
 enclose it, the point counts as in no enclosed area. A path that this search leaves out to stay within that limit
 stops the command from finding the area only when it crosses the area or comes within the gap plus 0.05 pt of its
 outline.
@@ -20306,8 +20309,9 @@ envelopes, graphs, symbols), are left out.
 - `addon.cleanup.check {scope?, kinds?}` changes nothing and lists `findings`: for each kind found, its `count`, the
   `ids` of the objects it is on (at most 1,000) and, for empty artboards, their indexes.
 - `addon.cleanup.show {kind, scope?}` selects the objects with that issue.
-- `addon.cleanup.fix {scope?, kinds?}` fixes the issues as one undo step and reports how many of each kind it fixed. When the fixes would delete the
-  artboard an open Create Font Sheet… dialog uses, it returns an error and fixes nothing; close the dialog or leave
+- `addon.cleanup.fix {scope?, kinds?, trimInnerStrokeLobes?}` fixes the issues as one undo step and reports how many of each kind it fixed.
+  For live clipping paths, trimming defaults to the General preference, the journal records the value used, and an outline
+  that was too complex to trim adds a `warning`. When the fixes would delete the artboard an open Create Font Sheet… dialog uses, it returns an error and fixes nothing; close the dialog or leave
   `emptyArtboards` out of `kinds`.
   The kinds run in a fixed order, so art removed by one kind can leave a group that a later kind unwraps, and they
   run again (three rounds at most) while a round still fixes something.
@@ -21086,7 +21090,7 @@ Crossing) and Keep Original.
 
 ### Weed Box and Lines
 
-`addon.cutting.weed {margin?, box?, direction?, count?, spacing?, gap?, weight?, swatch?}` adds a weed box around the
+`addon.cutting.weed {margin?, box?, direction?, count?, spacing?, gap?, weight?, swatch?, trimInnerStrokeLobes?}` adds a weed box around the
 selected art and weeding lines across the box, so the waste vinyl around the art lifts off in pieces
 ([what a weeding border is](https://help.arlon.com/what-is-a-weeding-border)). The ranges, defaults and rules below are
 VectorCraft's own. The weed box is a rectangle `margin` points (0 to 100000, default 9) outside the art's bounds;
@@ -21096,7 +21100,8 @@ or with `spacing` points instead (more than 0 and at most 100000), as few lines 
 `spacing` that needs more than 1000 lines each way is refused, and so is a request that gives both `count` and
 `spacing`. A line is left out over the art's area and within `gap` points of its outlines (0 to 100000, default 0: the
 lines stop at the outlines), so it ends in several pieces, each a straight path. The lines and the box are stroked `weight` points wide (0.01 to 1000, default 0.3) in the
-color swatch `swatch` (default `"[Registration]"`), with no fill.
+color swatch `swatch` (default `"[Registration]"`), with no fill. For live clipping paths, trimming defaults to the
+General preference, the journal records the value used, and an outline that was too complex to trim adds a `warning`.
 
 The art is measured by the outlines a cutter cuts. Closed paths enclose their area by their fill rule, so the hole of a
 compound path filled even-odd gets lines too, and open paths are lines with no area. Type is measured by its glyph

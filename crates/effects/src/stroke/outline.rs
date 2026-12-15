@@ -164,13 +164,7 @@ struct HitOutline {
 impl HitOutline {
     /// The number of path elements retained by the key and all its outlines.
     fn elements(&self) -> usize {
-        self.trimmed
-            .iter()
-            .chain(&self.untrimmed)
-            .chain(&self.heads)
-            .map(|path| path.elements().len())
-            .sum::<usize>()
-            + self.key.0.elements().len()
+        self.trimmed.iter().chain(&self.untrimmed).chain(&self.heads).map(|path| path.elements().len()).sum::<usize>() + self.key.0.elements().len()
     }
 
     /// Keep the existing tester unless the probe lands only in a removed lobe, where the

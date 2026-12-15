@@ -738,6 +738,8 @@ fn pf_options(s: &mut Session, p: &Value, id: &str) -> Result<PathfinderOptions>
 
 /// Commands that journal the effective stroke trimming setting, which inserted menu steps also keep.
 pub const TRIM_PARAM_COMMANDS: &[&str] = &[
+    "addon.cleanup.fix",
+    "addon.cutting.weed",
     "effect.expandAppearance",
     "object.compoundShape.expand",
     "object.envelope.expand",
@@ -757,6 +759,7 @@ pub const TRIM_PARAM_COMMANDS: &[&str] = &[
     "object.pathfinder.outline",
     "object.pathfinder.minusBack",
     "object.rasterize",
+    "shapeBuilder.copyRegion",
     "type.createOutlines",
 ];
 
@@ -774,9 +777,7 @@ pub(super) fn with_trim_param(s: &mut Session, p: &Value, cmd: &str, run: impl F
     }
     let (result, fallback) = with_lobe_fallback(|| with_trim_inner_lobes(true, || run(s)));
     let mut result = result?;
-    if fallback
-        && let Some(fields) = result.as_object_mut()
-    {
+    if fallback && let Some(fields) = result.as_object_mut() {
         let warning = match fields.get("warning").and_then(Value::as_str) {
             Some(warning) if !warning.is_empty() => format!("{warning}; {LOBE_FALLBACK_WARNING}"),
             _ => LOBE_FALLBACK_WARNING.to_string(),

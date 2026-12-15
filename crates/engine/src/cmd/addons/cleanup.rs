@@ -65,7 +65,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Fix All Issues",
             ["Object", "Plug-ins", "Artwork Cleanup"],
             None,
-            "{scope?: \"selection\"|\"document\", kinds?: [kind…] (default: all; see addon.cleanup.check)} fix the issues addon.cleanup.check finds, in up to three rounds while a round still finds some (a fix can leave issues for another kind), as one undo step: what is empty, unpainted, invisible, duplicated or off the artboards goes, anchors merge, snap or go, tiny handles retract, paths close and needless groups, compound paths and clipping groups give way to their contents. An error, with nothing fixed, when the fixes would delete the artboard an open Create Font Sheet dialog uses → {scope, total, fixed: {kind: count}}",
+            "{scope?: \"selection\"|\"document\", kinds?: [kind…] (default: all; see addon.cleanup.check), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} fix the issues addon.cleanup.check finds, in up to three rounds while a round still finds some (a fix can leave issues for another kind), as one undo step: what is empty, unpainted, invisible, duplicated or off the artboards goes, anchors merge, snap or go, tiny handles retract, paths close and needless groups, compound paths and clipping groups give way to their contents. An error, with nothing fixed, when the fixes would delete the artboard an open Create Font Sheet dialog uses → {scope, total, fixed: {kind: count}, warning?: a stroke outline was too complex to trim}",
             has_doc,
             fix
         ),
@@ -254,8 +254,13 @@ fn show(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn fix(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "addon.cleanup.fix";
-    let (mut scope, name) = scope_of(s, p, C)?;
-    let kinds = kinds_of(p, C)?;
+    super::super::pathops::with_trim_param(s, p, C, |s| fix_with_trim(s, p, C))
+}
+
+/// Fix issues using the current trimming setting when evaluating clipping paths.
+fn fix_with_trim(s: &mut Session, p: &Value, c: &str) -> Result<Value> {
+    let (mut scope, name) = scope_of(s, p, c)?;
+    let kinds = kinds_of(p, c)?;
     // Fixed on a copy, kind after kind (what one leaves, the next cleans up), then kept as one step.
     let st = s.doc()?;
     let (mut d, mut sel) = ((*st.doc).clone(), st.selection.clone());

@@ -1,9 +1,9 @@
-use super::nodes::{MASK, UNDECODED, doc_path};
+use super::nodes::{MASK, UNDECODED, doc_path, preserves_stroke_width};
 use super::output::sanitize_id;
 use super::{
     Affine, BezPath, BlendMode, Color, FillLayer, FillRule, GradientKind, GradientPaint, HashMap, ImageBlob, ImageMode, LineCap, LineJoin,
-    LinkedImage, Node, NodeKind, Paint, PathData, Point, Props, Rect, StrokeAlign, StrokeLayer, Writer, Written, base64_encode, blend_css, css,
-    fmt_num, stroke, xml_escape,
+    LinkedImage, Node, NodeKind, Paint, PathData, Point, Props, Rect, StrokeAlign, StrokeLayer, Writer, Written, WrittenShape, base64_encode,
+    blend_css, css, fmt_num, stroke, xml_escape,
 };
 
 /// Image `b` as SVG viewers show it: PNG, JPEG, GIF, WebP and SVG as they are, other formats (a
@@ -39,10 +39,13 @@ fn image_ext(mime: &str) -> &str {
 /// How one stroke is written.
 pub(super) enum StrokePlan {
     /// Its brush art in document space after applying the stroke's brush options.
-    Brush {
-        art: Vec<Node>,
+    Brush { art: Vec<Node> },
+    /// A plain stroke or filled outlines in the path's own space.
+    Written {
+        stroke: Written,
+        /// The placed centerline when a scaled symbol needs its own stroke geometry.
+        placed: Option<BezPath>,
     },
-    Written(Written),
 }
 
 /// Visit `n` and the descendants the writer draws ([`Writer::node_body`]): a hidden layer or object
@@ -543,14 +546,33 @@ impl Writer<'_> {
         // A plain stroke needs its shape only when the outlines leave out the inner lobes of tight
         // turns, which a plain stroke would paint.
         if stroke::is_plain(st) && !stroke::trims_inner_lobes() {
-            return StrokePlan::Written(stroke::for_writer(&BezPath::new(), st));
+            return StrokePlan::Written { stroke: stroke::for_writer(&BezPath::new(), st), placed: None };
         }
         let bp = bp.get_or_insert_with(|| doc_path(paths));
         let doc = self.doc;
         let brushes = self.brushes.get_or_insert_with(|| vectorcraft_brush::library(doc));
         match st.brush.as_deref().and_then(|name| brushes.iter().find(|b| b.name == name)) {
             Some(b) => StrokePlan::Brush { art: vectorcraft_brush::stroke_pieces(doc, b, bp, st) },
-            None => StrokePlan::Written(stroke::for_writer(bp, st)),
+            None => {
+                // A scaled instance already writes its own art. Place the centerline before
+                // outlining a stroke affected by trimming, keeping its weight as for a plain SVG
+                // stroke. Return the outlines to the writer's current space for paint and clips.
+                let xf = self.instance_xf;
+                if stroke::trims_inner_lobes() && st.brush.is_none() && !preserves_stroke_width(xf) && xf.determinant().abs() > 1e-12 {
+                    let placed = xf * &*bp;
+                    if stroke::loses_inner_lobe(&placed, st) || stroke::loses_inner_lobe(bp, st) {
+                        let mut stroke = stroke::for_writer(&placed, st);
+                        if let WrittenShape::Fill(outlines) = &mut stroke.shape {
+                            let local = xf.inverse();
+                            for outline in outlines {
+                                outline.apply_affine(local);
+                            }
+                        }
+                        return StrokePlan::Written { stroke, placed: Some(placed) };
+                    }
+                }
+                StrokePlan::Written { stroke: stroke::for_writer(bp, st), placed: None }
+            }
         }
     }
 

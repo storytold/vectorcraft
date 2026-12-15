@@ -135,9 +135,15 @@ impl Reuse {
         if (a - 1.0).abs() < EPS && b.abs() < EPS && c.abs() < EPS && (d - 1.0).abs() < EPS {
             return self.moves;
         }
-        let rigid = (a * a + b * b - 1.0).abs() < EPS && (c * c + d * d - 1.0).abs() < EPS && (a * c + b * d).abs() < EPS;
-        if rigid { self.turns } else { self.scales }
+        if preserves_stroke_width(xf) { self.turns } else { self.scales }
     }
+}
+
+/// Whether the transform's linear part is a rotation or reflection, preserving distances.
+pub(super) fn preserves_stroke_width(xf: Affine) -> bool {
+    const EPS: f64 = 1e-9;
+    let [a, b, c, d, _, _] = xf.as_coeffs();
+    (a * a + b * b - 1.0).abs() < EPS && (c * c + d * d - 1.0).abs() < EPS && (a * c + b * d).abs() < EPS
 }
 
 /// Are `children` the pieces of a raster mesh warp ([`vectorcraft_doc::live::mesh_warp_image`]):
@@ -256,7 +262,10 @@ impl Writer<'_> {
             && !items.iter().any(|i| has_raster(i.effects()))
             && items.iter().all(|i| i.blend() == BlendMode::Normal)
             && !items.iter().any(|i| pixel_gradient(i.paint(), matches!(i, AppearanceItem::Fill(_))).is_some())
-            && plans.iter().flatten().all(|p| matches!(p, StrokePlan::Written(Written { shape: WrittenShape::Stroke { .. }, side: None })));
+            && plans
+                .iter()
+                .flatten()
+                .all(|p| matches!(p, StrokePlan::Written { stroke: Written { shape: WrittenShape::Stroke { .. }, side: None }, .. }));
         if simple {
             let mut p = Props::new();
             match items.iter().find_map(|i| if let AppearanceItem::Fill(f) = i { Some(f) } else { None }) {
@@ -318,7 +327,7 @@ impl Writer<'_> {
                     self.depth -= 1;
                     self.line("</g>");
                 }
-                (AppearanceItem::Stroke(s), Some(StrokePlan::Written(w))) => {
+                (AppearanceItem::Stroke(s), Some(StrokePlan::Written { stroke: w, placed })) => {
                     let d = w.side.map_or("", |_| path_data(self));
                     let side = self.side_attr(w.side, d, rule, w.reach(s, bounds.unwrap_or_default()));
                     let blend = (s.blend != BlendMode::Normal).then(|| ("mix-blend-mode", blend_css(s.blend).to_string()));
@@ -328,8 +337,12 @@ impl Writer<'_> {
                         (WrittenShape::Fill(outlines), _) if outlines.is_empty() => {}
                         (WrittenShape::Stroke { width }, Some((g, b))) => {
                             // The stroke's outline clips the gradient's image.
-                            let bp = bp.get_or_insert_with(|| doc_path(paths));
-                            let outline = stroke::line_outline(bp, s, *width, OUTLINE_TOLERANCE);
+                            let outline = if let Some(line) = placed {
+                                self.instance_xf.inverse() * stroke::line_outline(&line, s, *width, OUTLINE_TOLERANCE)
+                            } else {
+                                let bp = bp.get_or_insert_with(|| doc_path(paths));
+                                stroke::line_outline(bp, s, *width, OUTLINE_TOLERANCE)
+                            };
                             if !outline.elements().is_empty() {
                                 let clip = self.path_d(&PathData::from_bezpath(&outline), self.xf);
                                 p.extend(opacity);
@@ -357,12 +370,21 @@ impl Writer<'_> {
                         }
                         (WrittenShape::Fill(outlines), _) if s.path_gradient().is_some() => {
                             // A gradient along or across the stroke: slices clipped to its outlines.
-                            if let Some(ws) = bp.as_ref().and_then(|bp| stroke::written_slices(bp, rule, s, outlines)) {
+                            let (slices, xf) = if let Some(line) = placed {
+                                let xf = self.instance_xf;
+                                let outlines: Vec<_> = outlines.iter().map(|o| xf * o).collect();
+                                (stroke::written_slices(&line, rule, s, &outlines), self.xf * xf.inverse())
+                            } else {
+                                (bp.as_ref().and_then(|bp| stroke::written_slices(bp, rule, s, outlines)), self.xf)
+                            };
+                            if let Some(ws) = slices {
                                 // Note original stops as well as colors derived for the slices.
                                 self.note_paint(&s.paint);
                                 p.extend(opacity);
                                 p.extend(blend);
+                                let saved = std::mem::replace(&mut self.xf, xf);
                                 self.sliced(&ws, &p, &side);
+                                self.xf = saved;
                             }
                         }
                         (WrittenShape::Fill(outlines), _) => {

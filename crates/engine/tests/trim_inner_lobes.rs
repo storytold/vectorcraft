@@ -195,6 +195,37 @@ fn the_preference_shapes_every_stroke_outline_and_redraws_the_canvas() {
     assert_ne!(baked.to_bezpath().winding(band()), 0, "and keeps the band");
 }
 
+/// Fill Area replays with the trimming setting that determined its live clipping mask.
+#[test]
+fn fill_area_replays_the_live_mask_with_the_recorded_trimming() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let rect = s.execute("shape.rectangle", &json!({"x": 210, "y": 132, "width": 8, "height": 8})).unwrap()["id"].clone();
+    arc(&mut s);
+    let arc = s.doc().unwrap().selection.objects[0].0;
+    s.execute("select.set", &json!({"ids": [rect, arc]})).unwrap();
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    s.execute("effect.apply", &json!({"ids": [arc], "item": null, "effect": "path.outlineStroke", "params": {"width": 150}})).unwrap();
+
+    let cmd = "shapeBuilder.copyRegion";
+    let params = json!({"ids": [rect], "point": [214, 136]});
+    let copied_path = |s: &Session, result: Value| {
+        let id = NodeId(result["id"].as_u64().unwrap());
+        s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().clone()
+    };
+    let first = with_trim_inner_lobes(false, || s.execute(cmd, &params)).unwrap();
+    let first = copied_path(&s, first);
+    let (recorded, replay) = s.journal.last().unwrap().clone();
+    assert_eq!(recorded, cmd);
+    assert_eq!(replay["trimInnerStrokeLobes"], json!(false));
+    s.execute("edit.undo", &json!({})).unwrap();
+    with_trim_inner_lobes(true, || {
+        assert!(s.execute(cmd, &params).unwrap_err().to_string().contains("no enclosed area"));
+        let result = s.replay(&recorded, &replay).unwrap();
+        assert_eq!(copied_path(&s, result), first);
+    });
+}
+
 /// A uniform width profile loses the lobe as a click target when trimming is on.
 #[test]
 fn clicks_follow_trimmed_width_profiles() {

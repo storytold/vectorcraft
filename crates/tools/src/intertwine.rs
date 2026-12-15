@@ -218,8 +218,8 @@ pub struct IntertwineTool {
     /// The overlap areas of the group, for the revision and trimming setting they were found with.
     cache: Option<Found>,
     /// What the pointer highlights: the overlap area under it, or where [`MENU_MEMBERS`] or more
-    /// members overlap, the outline of the member nearest to it.
-    hover: Option<BezPath>,
+    /// members overlap, the outline of the member nearest to it, with its trimming key.
+    hover: Option<(BezPath, u64)>,
     /// A drag's points (document space); the first is where it started.
     points: Vec<Point>,
     /// The drag draws a rectangle (Shift at its start).
@@ -283,7 +283,8 @@ impl Tool for IntertwineTool {
         let p = ev.pos;
         match ev.kind {
             PointerKind::Move => {
-                self.hover = self.highlight(cx, p);
+                let trim = effects::stroke::trim_key();
+                self.hover = self.highlight(cx, p).map(|path| (path, trim));
                 vec![]
             }
             PointerKind::Down => {
@@ -346,8 +347,10 @@ impl Tool for IntertwineTool {
             if let Some(l) = self.lasso() {
                 out.push(Overlay::Path { path: l.to_bezpath(), color, width: 1.0, dashed: true });
             }
-        } else if let Some(h) = &self.hover {
-            out.push(Overlay::Path { path: h.clone(), color, width: 2.0, dashed: false });
+        } else if let Some((path, trim)) = &self.hover
+            && *trim == effects::stroke::trim_key()
+        {
+            out.push(Overlay::Path { path: path.clone(), color, width: 2.0, dashed: false });
         }
         out
     }
@@ -434,6 +437,7 @@ mod tests {
             assert!(!tool.overlays(&cx).is_empty());
         });
         with_trim_inner_lobes(true, || {
+            assert!(tool.overlays(&cx).is_empty(), "the old highlight disappears before another pointer move");
             tool.pointer(&cx, &hover);
             assert!(tool.overlays(&cx).is_empty());
         });
