@@ -9586,11 +9586,14 @@ Without a `name`, `object.pattern.edit` edits the pattern that fills or strokes 
 `object.repeat.mirror` return the error "no such object id N", and change nothing, when an `ids` entry names no object,
 even when the other entries name objects.
 
-`object.repeater.make` makes a Repeater from two or more objects (`ids`, else the selection): copies of the shapes on a
-grid that fills the boundary, a path or compound path. `boundary` names the boundary. When omitted, the path or compound
-path with the largest bounds becomes the boundary. The Repeater keeps the shapes, then the boundary, as its source.
-The grid is centered on the boundary's bounds and turned by `angle` (degrees, clockwise); the copies keep the shapes' own angle, and the flips
-and the fit to a cell follow the grid's axes. Each cell is `extentW` by `extentH` points (default:
+`object.repeater.make` makes a Repeater from two or more outermost objects (`ids`, else the selection).
+`boundary` names one of those objects, a path or compound path that the copies fill. When omitted, only the
+outermost objects given are candidates. The command chooses the path or compound path with the largest geometric
+bounds area, favoring the backmost object in a tie. Guide paths are never chosen as the default boundary.
+If `ids` names a group, its larger child path, and a smaller separate path, the separate path becomes the boundary.
+The Repeater keeps the shapes, then the boundary, as its source.
+The grid is centered on the boundary's bounds and turned by `angle` (degrees, clockwise). The copies keep the shapes'
+own angle, and the flips and the fit to a cell follow the grid's axes. Each cell is `extentW` by `extentH` points (default:
 the shapes' size, at least 1 pt wide and high), cells are `spaceX` and `spaceY` apart (default: a quarter of the cell),
 and the shapes are scaled to fill `content` percent of a cell (0 to 1000, default 100), keeping their proportions.
 `shiftX` moves every other row across and `shiftY` every other column down, in percent of a step (-1000 to 1000 inclusive,

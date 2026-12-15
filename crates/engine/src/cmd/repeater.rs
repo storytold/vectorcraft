@@ -32,7 +32,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Repeater",
             ["Object", "Repeat"],
             None,
-            "{ids?: the shapes and the boundary (default: the selection; two or more objects), boundary?: id (the path or compound path the copies fill; default: the one among them with the largest bounds), extentW?, extentH?: pt (the cell; default: the shapes' size, at least 1 pt wide and high), spaceX?, spaceY?: pt (the gap between cells; default: a quarter of the cell), shiftX?, shiftY?: % (every other row moves across, every other column down, by this much of a step; -1000..1000 inclusive; 0), content?: % of the cell a copy fills (0..1000; 100), angle?: deg clockwise (0), fixedTileCount?: bool (a whole number of cells across and down the boundary), verticalFirst?: bool (draw column by column), flipRowsHorizontal?, flipRowsVertical?, flipColumnsHorizontal?, flipColumnsVertical?: bool (flip every other row or column), clipped?: bool (true: clip the copies to the boundary; false: draw whole the copies centered inside it)} make a Repeater: copies of the shapes on a grid that fills the boundary → {id}",
+            "{ids?: two or more outermost objects (default: the selection), boundary?: id (the path or compound path the copies fill; default: the outermost path or compound path with the largest geometric bounds area, guides excluded, backmost in a tie), extentW?, extentH?: pt (the cell; default: the shapes' size, at least 1 pt wide and high), spaceX?, spaceY?: pt (the gap between cells; default: a quarter of the cell), shiftX?, shiftY?: % (every other row moves across, every other column down, by this much of a step; -1000..1000 inclusive; 0), content?: % of the cell a copy fills (0..1000; 100), angle?: deg clockwise (0), fixedTileCount?: bool (a whole number of cells across and down the boundary), verticalFirst?: bool (draw column by column), flipRowsHorizontal?, flipRowsVertical?, flipColumnsHorizontal?, flipColumnsVertical?: bool (flip every other row or column), clipped?: bool (true: clip the copies to the boundary; false: draw whole copies whose centers are inside it)} make a Repeater: copies of the shapes on a grid that fills the boundary → {id}",
             has_selection,
             make
         ),
@@ -125,7 +125,7 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     let doc = &st.doc;
     let boundary = match p.get("boundary") {
         None => {
-            // The largest; of equal ones, the bottom-most.
+            // max_by keeps the last tie, so reverse paint order to favor the backmost candidate.
             roots
                 .iter()
                 .copied()
