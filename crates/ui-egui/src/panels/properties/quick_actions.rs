@@ -18,8 +18,8 @@ use craft::ui::menu::{Menu, MenuItem, PanelRow};
 use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
 use egui::Ui;
 use serde_json::{Value, json};
-use vectorcraft_doc::NodeKind;
-use vectorcraft_engine::cmd::{selected_root_ids, selection_has_edit_points_target, selection_has_releasable_container};
+use vectorcraft_doc::{ColorMode, NodeKind};
+use vectorcraft_engine::cmd::{selected_root_ids, selection_has_corner_target, selection_has_edit_points_target, selection_has_releasable_container};
 use vectorcraft_tools::builder::{has_live_paint_outline, is_live_paint, live_paint_takes};
 use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
 
@@ -109,12 +109,18 @@ fn default_shown(action: &super::QuickAction) -> Shown {
 }
 
 /// The added command `id`, a menu bar item that does something, by the item's own id (a saved menu path finds it);
-/// none for an id that is not one, such as an item a later version took out. The selection is asked for a target only
-/// for a [`Without::Fails`] command, whose button is off without one.
+/// none for an id that is not one, such as an item a later version took out. The button is on when the command has
+/// a target or can run without one.
 fn added(app: &VectorcraftApp, id: &str, lang: crate::i18n::Lang) -> Option<Shown> {
     let items = items::menu_bar_items();
     let item = items.find(id).filter(|item| item.built())?;
-    let enabled = selection_target(&item.command.id).is_none_or(|(without, has_target)| without == Without::Runs || has_target(app));
+    let enabled = selection_target(&item.command.id).is_none_or(|(without, has_target)| {
+        (match without {
+            Without::Fails => false,
+            Without::Runs => true,
+            Without::RunsIf(can_run) => can_run(app),
+        }) || has_target(app)
+    });
     let label = item_label(app, item, &item.label, lang);
     let label = match item.path.as_slice() {
         [_, .., title] => format!("{}: {label}", crate::i18n::tr(lang, title)),
@@ -159,12 +165,14 @@ fn trace_button_run(app: &VectorcraftApp) -> Option<CommandRef> {
 }
 
 /// What a command of [`SELECTION_TARGETS`] does without a target in the selection.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum Without {
     /// It is an error, has nothing to change or only sets the paint of new art, so its button is off.
     Fails,
     /// It acts on the whole document or sets defaults, so its button stays on.
     Runs,
+    /// It can run without a target when the given condition holds.
+    RunsIf(HasTarget),
 }
 
 /// Whether the selection holds an object the command of a [`SELECTION_TARGETS`] row acts on.
@@ -181,7 +189,7 @@ const SELECTION_TARGETS: &[(&str, Without, HasTarget)] = &[
     ("livePaint.merge", Without::Fails, super::can_merge_live_paint),
     ("livePaint.release", Without::Fails, has_live_paint),
     ("livePaint.expand", Without::Fails, has_live_paint),
-    ("text.setStyle", Without::Fails, has_selected_text),
+    ("text.setStyle", Without::Fails, |app| has_selected_roots(app) && has_selected_text(app)),
     ("type.smartPunctuation", Without::Runs, has_selected_text),
     ("text.insertInline", Without::Fails, |app| {
         crate::panels::character::text_editing(app).is_some()
@@ -200,7 +208,7 @@ const SELECTION_TARGETS: &[(&str, Without, HasTarget)] = &[
                 .any(|item| matches!(item.paint(), vectorcraft_color::Paint::Pattern { .. }))
         })
     }),
-    ("object.createTrimMarks", Without::Runs, has_selected_roots),
+    ("object.createTrimMarks", Without::RunsIf(nothing_selected), has_selected_roots),
     ("perspective.attach", Without::Fails, |app| {
         has_selected_roots(app) && app.session.active().is_some_and(|st| PerspectiveGrid::current(&st.doc).plane != Plane::None)
     }),
@@ -220,19 +228,19 @@ const SELECTION_TARGETS: &[(&str, Without, HasTarget)] = &[
     }),
     ("graph.design", Without::Runs, has_selected_roots),
     ("ui.collectForExport", Without::Fails, has_selected_roots),
-    ("plugin.applyLastFilter", Without::Runs, has_selected_objects),
-    ("plugin.lastFilter", Without::Runs, has_selected_objects),
-    ("addon.cutting.banner", Without::Runs, has_selected_objects),
-    ("addon.cleanup.fix", Without::Runs, has_selected_objects),
-    ("addon.cleanup.releaseAll", Without::Runs, |app| selection_has_releasable_container(&app.session)),
-    ("effect.apply", Without::Runs, has_selected_objects),
-    ("addon.color.printFixes", Without::Runs, |app| {
-        has_selected_objects(app) && app.session.active().is_some_and(|st| st.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk)
+    ("plugin.applyLastFilter", Without::RunsIf(nothing_selected), has_selected_roots),
+    ("plugin.lastFilter", Without::RunsIf(nothing_selected), has_selected_roots),
+    ("addon.cutting.banner", Without::RunsIf(nothing_selected), has_selected_roots),
+    ("addon.cleanup.fix", Without::RunsIf(nothing_selected), has_selected_roots),
+    ("addon.cleanup.releaseAll", Without::RunsIf(|app| app.session.active().is_some_and(|st| st.selection.symbol_part.is_none())), |app| {
+        selection_has_releasable_container(&app.session)
     }),
-    ("addon.color.fillToStroke", Without::Fails, has_selected_objects),
-    ("addon.color.strokeToFill", Without::Fails, has_selected_objects),
-    ("addon.packaging.check", Without::Runs, has_selected_objects),
-    ("addon.pathtools.cornerSet", Without::Fails, |app| vectorcraft_engine::cmd::has_selected_path(&app.session).is_ok()),
+    ("effect.apply", Without::Fails, |app| app.session.appearance_effect_target(&Value::Null).is_some()),
+    ("addon.color.printFixes", Without::RunsIf(|app| is_cmyk(app) && nothing_selected(app)), |app| is_cmyk(app) && has_selected_roots(app)),
+    ("addon.color.fillToStroke", Without::Fails, has_paint_copy_target),
+    ("addon.color.strokeToFill", Without::Fails, has_paint_copy_target),
+    ("addon.packaging.check", Without::RunsIf(nothing_selected), has_selected_roots),
+    ("addon.pathtools.cornerSet", Without::Fails, |app| selection_has_corner_target(&app.session)),
     ("addon.select.editPointsOnly", Without::Fails, |app| selection_has_edit_points_target(&app.session)),
 ];
 
@@ -262,14 +270,24 @@ fn has_live_paint(app: &VectorcraftApp) -> bool {
     app.session.active().is_some_and(|st| selected_root_ids(&app.session).into_iter().any(|id| st.doc.node(id).is_some_and(is_live_paint)))
 }
 
-/// Whether the selection holds any objects.
-fn has_selected_objects(app: &VectorcraftApp) -> bool {
-    app.session.active().is_some_and(|st| !st.selection.objects.is_empty())
+/// Whether the active document has no selected objects.
+fn nothing_selected(app: &VectorcraftApp) -> bool {
+    app.session.active().is_some_and(|st| st.selection.is_empty())
+}
+
+/// Whether the active document is in CMYK mode.
+fn is_cmyk(app: &VectorcraftApp) -> bool {
+    app.session.active().is_some_and(|st| st.doc.color_mode == ColorMode::Cmyk)
 }
 
 /// Whether the selection supplies an object to a command that takes whole objects.
 fn has_selected_roots(app: &VectorcraftApp) -> bool {
     !selected_root_ids(&app.session).is_empty()
+}
+
+/// Whether the paint copy commands can act on selected text characters or whole objects.
+fn has_paint_copy_target(app: &VectorcraftApp) -> bool {
+    crate::panels::character::text_editing(app).is_some_and(|(_, start, end)| start != end) || has_selected_roots(app)
 }
 
 /// Whether the selection holds type.
@@ -693,8 +711,7 @@ fn remove(app: &mut VectorcraftApp, id: &str) -> Result<Value, String> {
     Ok(keep(app, kind, list))
 }
 
-/// Moves the button `id` one place earlier (-1) or later (1) in the saved order among the buttons the selection shows.
-/// In a left-to-right interface, these moves are left and right, respectively.
+/// Swaps `id` with the previous (-1) or next (1) button shown for the selection, skipping hidden entries in the saved order.
 fn move_by(app: &mut VectorcraftApp, id: &str, by: i64) -> Result<Value, String> {
     let kind = selected_kind(app)?;
     let shown: Vec<String> = shown(app).into_iter().map(|s| s.id).collect();

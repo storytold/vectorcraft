@@ -426,13 +426,13 @@ pub(crate) fn default_actions(app: &mut VectorcraftApp) -> Vec<(QuickAction, boo
 }
 
 /// Whether Merge Live Paint can take the selection: a Live Paint group and something more among the selected objects
-/// it acts on, and nothing Live Paint refuses (type, images and the rest; `livePaint.merge` refuses them too).
+/// it acts on, an outline to merge, and nothing Live Paint refuses.
 fn can_merge_live_paint(app: &VectorcraftApp) -> bool {
-    use vectorcraft_tools::builder::{is_live_paint, live_paint_takes};
+    use vectorcraft_tools::builder::{has_live_paint_outline, is_live_paint, live_paint_takes};
     let roots = vectorcraft_engine::cmd::selected_root_ids(&app.session);
     app.session.active().is_some_and(|st| {
         let nodes = || roots.iter().filter_map(|id| st.doc.node(*id));
-        roots.len() > 1 && nodes().any(is_live_paint) && nodes().all(live_paint_takes)
+        roots.len() > 1 && nodes().any(is_live_paint) && nodes().all(live_paint_takes) && nodes().any(has_live_paint_outline)
     })
 }
 

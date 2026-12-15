@@ -137,10 +137,11 @@ fn attach_to_active_plane_needs_a_plane() {
     assert!(shown(&mut app).iter().any(|action| action.id == attach && !action.enabled));
 }
 
-/// Create Trim Marks, Attach to Active Plane, and both Collect for Export choices need whole objects.
+/// Quick Actions that need whole objects leave out dynamic symbol parts.
 #[test]
 fn whole_object_actions_leave_out_dynamic_symbol_parts() {
-    let mut app = new_app();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300, "colorMode": "cmyk"})).unwrap();
     let plain = rect(&mut app, 120.0);
     let (back, front) = front_rect(&mut app);
     app.run("select.set", json!({"ids": [back, front]})).unwrap();
@@ -149,12 +150,56 @@ fn whole_object_actions_leave_out_dynamic_symbol_parts() {
     app.run("perspective.plane.set", json!({"plane": "right"})).unwrap();
     let collect = |multiple| items::current_id(&CommandRef::with_params("ui.collectForExport", json!({"multiple": multiple})).key());
     let [single, multiple] = [false, true].map(collect);
+    let menu = items::menu_bar_items();
+    let item_id = |command: &str| menu.items.iter().find(|item| item.command.id == command).unwrap().id.as_str();
     let commands = ["object.createTrimMarks", "perspective.attach", single.as_str(), multiple.as_str()];
+    let added_rows = [
+        item_id("addon.cutting.banner"),
+        item_id("addon.cleanup.fix"),
+        item_id("addon.color.printFixes"),
+        item_id("addon.packaging.check"),
+        item_id("addon.pathtools.cornerSet"),
+    ];
 
     app.run("symbol.instance.selectPart", json!({"id": instance, "path": [0]})).unwrap();
     assert!(listed_of(&mut app, commands).is_empty());
+    assert!(listed_of(&mut app, added_rows).is_empty());
+    for id in added_rows.into_iter().chain(
+        [
+            "object.createTrimMarks",
+            "plugin.applyLastFilter",
+            "plugin.lastFilter",
+            "addon.cleanup.releaseAll",
+            "effect.apply",
+            "addon.color.fillToStroke",
+            "addon.color.strokeToFill",
+            "text.setStyle",
+        ]
+        .map(item_id),
+    ) {
+        assert!(!added(&app, id, crate::i18n::current()).unwrap().enabled, "{id}");
+    }
     app.run("select.set", json!({"ids": [plain]})).unwrap();
     assert_eq!(listed_of(&mut app, commands), commands);
+    assert_eq!(listed_of(&mut app, added_rows), added_rows);
+}
+
+/// An added Print Ink Fixes button requires a CMYK document.
+#[test]
+fn print_ink_fixes_requires_cmyk() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let menu = items::menu_bar_items();
+    let id = &menu.items.iter().find(|item| item.command.id == "addon.color.printFixes").unwrap().id;
+    for (mode, enabled) in [("rgb", false), ("cmyk", true)] {
+        app.run("file.new", json!({"width": 400, "height": 300, "colorMode": mode})).unwrap();
+        assert_eq!(added(&app, id, crate::i18n::current()).unwrap().enabled, enabled, "{mode} with no selection");
+        front_rect(&mut app);
+        if mode == "rgb" {
+            app.run(ADD, json!({"command": id})).unwrap();
+        }
+        let actions = shown(&mut app);
+        assert_eq!(actions.iter().find(|action| action.id == *id).unwrap().enabled, enabled, "{mode} with a rectangle selected");
+    }
 }
 
 /// Added Make buttons include their submenu titles, while the submenu rows read Make.

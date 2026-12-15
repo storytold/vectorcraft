@@ -1090,7 +1090,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.quickActions.move",
         "Move Quick Action",
         "",
-        "{command: id, by: -1|1} move the button for `command` one place earlier (-1) or later (1) in the saved order among the Properties panel's Quick Actions for the selection, which is left and right, respectively, in a left-to-right interface; kept in the preferences; nothing selected, a command the Quick Actions do not show, `by` other than -1 or 1, or a move past either end is an error and changes nothing → {kind, changed, actions}",
+        "{command: id, by: -1|1} swap the button for `command` with the previous (-1) or next (1) Quick Action shown for the selection, skipping hidden entries in the saved order. The order is saved in preferences. An empty selection, hidden or unknown button, invalid `by`, or move past either end is an error → {kind, changed, actions}",
     ),
     (
         "ui.quickActions.reset",

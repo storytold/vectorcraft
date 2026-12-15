@@ -6646,8 +6646,8 @@ automation refuses them.
   the Global Edit control already runs it. This applies even when the control is hidden.
 - `ui.quickActions.remove {command}` takes a button out. A default Quick Action stays out until it is added
   again or the kind is reset.
-- `ui.quickActions.move {command, by}` moves a button one place earlier (-1) or later (1) in the saved order, which is
-  left and right, respectively, in a left-to-right interface.
+- `ui.quickActions.move {command, by}` swaps a button with the previous (-1) or next (1) button shown for the
+  selection, skipping hidden entries in the saved order.
 - `ui.quickActions.reset {kind?}` shows the default Quick Actions again for `kind`
   (omitted or null: the kind of the selection) and answers `{kind, reset}`. `reset` is true if it removed a saved
   arrangement for that kind, even if the visible buttons stayed the same.
