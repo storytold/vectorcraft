@@ -1546,6 +1546,7 @@ impl UiState {
             self.group_tool = UiState::default().group_tool;
         }
         sanitize_toolbar_pos(&mut self.control_bar_float_pos);
+        let before_circle_slot = self.toolbar_edits.version < crate::edit_toolbar::EDITS_VERSION;
         let split_circle_group = crate::edit_toolbar::sanitize(&mut self.toolbar_edits);
         // `read_preferences` converted the file's older layouts already; this covers a state read
         // any other way. What it reports lost was dropped there.
@@ -1553,7 +1554,13 @@ impl UiState {
         crate::panel_docking::reconcile(&mut self.dock_workspace);
         self.workspaces.sanitize();
         if split_circle_group.contains(&true) {
-            crate::edit_toolbar::move_circle_strip(&mut self, split_circle_group);
+            crate::edit_toolbar::move_circle_strip(&mut self);
+        }
+        if before_circle_slot {
+            crate::edit_toolbar::copy_circle_choice(&mut self.tools_last_used, self.toolbar_advanced);
+            for record in self.workspaces.records.values_mut().chain(self.workspaces.edited.values_mut()) {
+                crate::edit_toolbar::copy_circle_choice(&mut record.tools_last_used, record.toolbar_advanced);
+            }
         }
         // A file from before the shortcut sets: its overrides, set name and holds become the sets.
         let legacy = std::mem::take(&mut self.legacy_shortcuts);

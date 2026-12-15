@@ -15,6 +15,7 @@
 //! `toolbar` param they edit a toolbar made with New Toolbar instead (`custom_toolbars`), whose •••
 //! button opens the drawer beside it.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
@@ -28,7 +29,7 @@ use craft::ui::form::Field;
 use craft::ui::layout_components::Row;
 use craft::ui::menu::PanelRow;
 use craft::ui::primitives::IconSpec;
-use craft::ui::rails::{DrawerGroup, DropAt, SlotId, ToolRailOutput, ToolSlot, ToolbarDrawer, ToolbarEdit};
+use craft::ui::rails::{DrawerGroup, DropAt, LastUsed, SlotId, ToolRailOutput, ToolSlot, ToolbarDrawer, ToolbarEdit};
 use craft::ui::runtime::commands::CommandRef;
 use egui::Ui;
 use serde_json::{Value, json};
@@ -156,38 +157,40 @@ fn slot_led_by<'a>(cats: &'a [ToolbarCategory], first: &str) -> Option<&'a [Stri
     cats.iter().flat_map(|c| &c.slots).find(|s| s.first().is_some_and(|id| id == first)).map(Vec::as_slice)
 }
 
-/// Basic and Advanced share strip IDs, so use one migration decision for every layout.
-/// Move the old Ellipse strip to Circle when either older toolbar split an Ellipse-led group,
-/// neither toolbar still has an Ellipse-led group of several tools, and Circle leads a group
-/// of several tools in at least one toolbar. Check the upgraded edits or the shipped groups
-/// for each toolbar. A layout with the Circle strip already open keeps it. Pending restores
-/// change from Ellipse to Circle and keep one Circle entry per rail.
-/// `split` is what [`sanitize`] returned, Basic first. The Basic flag also covers the older
-/// shipped Basic toolbar when there were no saved Basic edits.
-pub(crate) fn move_circle_strip(ui: &mut crate::state::UiState, split: [bool; 2]) {
-    if !split.contains(&true) {
-        return;
-    }
-    let mut circle_leads_group = false;
-    for (advanced, edits) in [(false, &ui.toolbar_edits.basic), (true, &ui.toolbar_edits.advanced)] {
-        let defaults;
-        let cats = if let Some(cats) = edits {
-            cats
-        } else {
-            defaults = shipped(advanced);
-            &defaults
-        };
-        if slot_led_by(cats, "ellipse").is_some_and(|slot| slot.len() > 1) {
-            return;
-        }
-        circle_leads_group |= slot_led_by(cats, vectorcraft_tools::circle::ID).is_some_and(|slot| slot.len() > 1);
-    }
-    if !circle_leads_group {
-        return;
-    }
+/// The Basic or Advanced toolbar's categories: the edited ones, else the shipped ones.
+fn effective_categories(edits: &ToolbarEdits, advanced: bool) -> Cow<'_, [ToolbarCategory]> {
+    let cats = if advanced { &edits.advanced } else { &edits.basic };
+    cats.as_deref().map_or_else(|| Cow::Owned(shipped(advanced)), Cow::Borrowed)
+}
 
-    let owner = crate::toolbar::Owner::Tools;
-    let (from, to) = (crate::toolbar::strip_id(&owner, "ellipse"), crate::toolbar::strip_id(&owner, vectorcraft_tools::circle::ID));
+/// The strip to rename and its new name, in a layout saved before the split: the Ellipse strip to
+/// the Circle strip when neither toolbar has an Ellipse-led group of several tools and Circle leads
+/// a group of several tools in at least one. `None`: the layout keeps its strips.
+pub(crate) fn circle_strip_move(edits: &ToolbarEdits) -> Option<(String, String)> {
+    let mut circle_leads_group = false;
+    for advanced in [false, true] {
+        let cats = effective_categories(edits, advanced);
+        if slot_led_by(&cats, "ellipse").is_some_and(|slot| slot.len() > 1) {
+            return None;
+        }
+        circle_leads_group |= slot_led_by(&cats, vectorcraft_tools::circle::ID).is_some_and(|slot| slot.len() > 1);
+    }
+    circle_leads_group.then(|| {
+        let owner = crate::toolbar::Owner::Tools;
+        (crate::toolbar::strip_id(&owner, "ellipse"), crate::toolbar::strip_id(&owner, vectorcraft_tools::circle::ID))
+    })
+}
+
+/// Basic and Advanced share strip IDs, so use one migration decision for every layout.
+/// Move the old Ellipse strip to Circle when [`circle_strip_move`] allows it. The caller checks
+/// first that an older toolbar split an Ellipse-led group ([`sanitize`]). A layout with the Circle
+/// strip already open keeps it. Pending restores change from Ellipse to Circle and keep one Circle
+/// entry per rail.
+pub(crate) fn move_circle_strip(ui: &mut crate::state::UiState) {
+    let Some((from, to)) = circle_strip_move(&ui.toolbar_edits) else {
+        return;
+    };
+
     rename_strip(std::sync::Arc::make_mut(&mut ui.dock_workspace), &from, &to);
     let set = &mut ui.workspaces.set;
     for saved in &mut set.saved {
@@ -209,7 +212,7 @@ pub(crate) fn move_circle_strip(ui: &mut crate::state::UiState, split: [bool; 2]
 
 /// Rename the strip `from` of `layout` to `to`. A closed `to` strip's records give way to a `from` strip that is
 /// open or closed; a layout without `from`, with `to` open, or saved by a newer version is left as it is.
-fn rename_strip(layout: &mut Workspace<String>, from: &String, to: &String) {
+pub(crate) fn rename_strip(layout: &mut Workspace<String>, from: &String, to: &String) {
     if layout.version() > Workspace::<String>::VERSION {
         return;
     }
@@ -225,6 +228,25 @@ fn rename_strip(layout: &mut Workspace<String>, from: &String, to: &String) {
     }
     // `Err` leaves the layout as it was: `from` is missing or `to` is open.
     let _ = layout.rename(from, to.clone());
+}
+
+/// Give the Circle tool's slot the Circle or Curvature Circle choice that `memory`, saved before the
+/// split, holds for the group either tool was in. The shipped group of the toolbar in use comes
+/// first (the Rectangle tool's when `advanced`, else the Ellipse tool's), then the other one, then a
+/// group the user made. A choice of either tool the Circle slot already has stays. The old entry stays too:
+/// [`crate::toolbar::shown_tool`] skips it in a slot without the tool.
+pub(crate) fn copy_circle_choice(memory: &mut LastUsed<String>, advanced: bool) {
+    let circles = [vectorcraft_tools::circle::ID, vectorcraft_tools::curvature_circle::ID];
+    let circle = crate::toolbar::slot_id(vectorcraft_tools::circle::ID);
+    if memory.get(circle).is_some_and(|id| circles.contains(&id.as_str())) {
+        return;
+    }
+    let shipped = if advanced { ["rectangle", "ellipse"] } else { ["ellipse", "rectangle"] };
+    let leaders = shipped.into_iter().chain(vectorcraft_tools::catalog::all_tools().map(|t| t.id));
+    let mut old = leaders.filter_map(|first| memory.get(crate::toolbar::slot_id(first)));
+    if let Some(choice) = old.find(|id| circles.contains(&id.as_str())).cloned() {
+        memory.set(circle, choice);
+    }
 }
 
 /// Bring older layouts up to date ([`upgrade`]), then keep known tools, each once, and known

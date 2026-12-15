@@ -721,6 +721,71 @@ fn a_saved_toolbar_with_circle_in_the_ellipse_slot_gives_it_its_own() {
     }
 }
 
+#[test]
+fn loading_old_preferences_shows_the_remembered_curvature_circle_in_its_new_slot() {
+    let mut app = app();
+    let ellipse = crate::toolbar::slot_id("ellipse");
+    let circle = crate::toolbar::slot_id("circle");
+    app.ui.tools_last_used.set(ellipse, "curvatureCircle".into());
+    crate::workspaces::save_as(&mut app.ui, "Studio").unwrap();
+    let studio = app.ui.workspaces.set.current.clone();
+    crate::workspaces::switch(&mut app, "Essentials").unwrap();
+    let mut saved = serde_json::to_value(&app.ui).unwrap();
+    saved.as_object_mut().unwrap().remove("toolbar_edits");
+    saved["slot_tool"] = json!({"ellipse": "curvatureCircle"});
+
+    let bytes = serde_json::to_vec(&saved).unwrap();
+    app.ui = crate::state::UiState::read_preferences(&bytes).unwrap().ui.sanitized();
+
+    let slot = slot_of(&app, "circle").unwrap();
+    assert_eq!(crate::toolbar::shown_tool(&app, &slots(&app)[slot]), "curvatureCircle");
+    for record in [&app.ui.workspaces.records[&studio], &app.ui.workspaces.edited[&studio]] {
+        assert_eq!(record.tools_last_used.get(circle).map(String::as_str), Some("curvatureCircle"));
+    }
+    let slot = slot_of(&app, "ellipse").unwrap();
+    assert_eq!(crate::toolbar::shown_tool(&app, &slots(&app)[slot]), "ellipse", "the old slot shows its own tool");
+}
+
+/// The Circle choice comes from the slot of the toolbar in use (the Advanced toolbar grouped Circle
+/// under Rectangle), else from the other toolbar's or from a group the user made.
+#[test]
+fn loading_old_preferences_prefers_the_circle_choice_of_the_toolbar_in_use() {
+    let shown = |advanced: bool, choices: &[(&str, &str)]| {
+        let mut app = app();
+        app.ui.toolbar_edits.version = 0;
+        app.ui.toolbar_advanced = advanced;
+        for (first, choice) in choices {
+            app.ui.tools_last_used.set(crate::toolbar::slot_id(first), choice.to_string());
+        }
+        let saved = serde_json::to_value(&app.ui).unwrap();
+        app.ui = serde_json::from_value::<crate::state::UiState>(saved).unwrap().sanitized();
+        let slot = slot_of(&app, "circle").unwrap();
+        crate::toolbar::shown_tool(&app, &slots(&app)[slot])
+    };
+    let both = [("ellipse", "circle"), ("rectangle", "curvatureCircle")];
+    assert_eq!(shown(true, &both), "curvatureCircle");
+    assert_eq!(shown(false, &both), "circle");
+    assert_eq!(shown(false, &both[1..]), "curvatureCircle");
+    assert_eq!(shown(false, &[("ellipse", "star"), ("star", "curvatureCircle")]), "curvatureCircle", "a group led by Star");
+    assert_eq!(shown(false, &[("circle", "star"), ("ellipse", "curvatureCircle")]), "curvatureCircle", "Star is not in the new slot");
+}
+
+#[test]
+fn loading_old_preferences_keeps_an_existing_circle_choice() {
+    let mut app = app();
+    let ellipse = crate::toolbar::slot_id("ellipse");
+    let circle = crate::toolbar::slot_id("circle");
+    app.ui.toolbar_edits.version = 0;
+    app.ui.tools_last_used.set(ellipse, "circle".into());
+    app.ui.tools_last_used.set(circle, "curvatureCircle".into());
+    let saved = serde_json::to_value(&app.ui).unwrap();
+
+    app.ui = serde_json::from_value::<crate::state::UiState>(saved).unwrap().sanitized();
+
+    let slot = slot_of(&app, "circle").unwrap();
+    assert_eq!(crate::toolbar::shown_tool(&app, &slots(&app)[slot]), "curvatureCircle");
+}
+
 /// Preferences saved while the Circle tool shared the Ellipse tool's slot can hold that group torn off the Tools
 /// panel: it comes back as the Circle tool's group, in the live layout and in a saved workspace. A torn-off Ellipse
 /// group that still holds several tools stays, and so does the layout of current preferences.
