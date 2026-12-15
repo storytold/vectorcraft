@@ -794,6 +794,7 @@ impl Session {
         let hyphen_exceptions_changed = p.hyphenation_exceptions != self.prefs.hyphenation_exceptions;
         let corner_radius_changed = p.corner_radius != self.prefs.corner_radius;
         let lock_guides_changed = p.lock_guides_by_default != self.prefs.lock_guides_by_default;
+        let similar_turned_off = self.prefs.highlight_similar_objects && !p.highlight_similar_objects;
         if p.trace_presets != self.prefs.trace_presets {
             self.trace_preset_changes.replaced();
         }
@@ -841,6 +842,9 @@ impl Session {
             if history_changed {
                 st.history.limit = self.prefs.history_states as usize;
                 st.history.trim();
+            }
+            if similar_turned_off {
+                super::globaledit::forget_similar(st);
             }
             // Documents in pattern editing mode redraw their tile edge.
             if tile_edge_changed && st.doc.pattern_edit.is_some() {

@@ -387,8 +387,11 @@ fn highlight_similar_objects_off_outlines_the_matches_only_while_global_edit_is_
     s.select_tool("selection", ViewInfo::default()).unwrap();
     sel(&mut s, &[a]);
     assert!(shown(&mut s), "on by default");
+    let kept = |s: &Session| s.active().is_some_and(|d| d.similar_outlines.borrow().is_some());
+    assert!(kept(&s), "on: the outlines are kept for the next frame");
     s.execute("prefs.set", &json!({"key": "highlightSimilarObjects", "value": false})).unwrap();
     assert!(!shown(&mut s), "off: the copy is not outlined while the square is selected");
+    assert!(!kept(&s), "off: the kept outlines and their document are dropped");
     assert!(crate::cmd::globaledit::highlights(&s).is_empty());
     let r = s.execute("select.globalEditOptions", &json!({})).unwrap();
     assert_eq!(r["count"], 3, "Global Edit still finds the square, its copy and the smaller square: {r}");
@@ -398,6 +401,33 @@ fn highlight_similar_objects_off_outlines_the_matches_only_while_global_edit_is_
     assert!(!shown(&mut s), "stopped, nothing is outlined again");
     s.execute("prefs.set", &json!({"key": "highlightSimilarObjects", "value": true})).unwrap();
     assert!(shown(&mut s), "on again, the copy is outlined");
+}
+
+/// Turning Highlight Similar Objects off drops the outlines and forms kept for them in every open document, with another
+/// tool active too; the next count of the matches makes the forms again, and the frames and counts after it keep them.
+#[test]
+fn highlight_similar_objects_off_drops_what_every_open_document_kept() {
+    use crate::cmd::globaledit::FORMS_MADE;
+    let mut s = session();
+    let [a, ..] = squares(&mut s);
+    s.select_tool("selection", ViewInfo::default()).unwrap();
+    sel(&mut s, &[a]);
+    s.overlays(ViewInfo::default());
+    let count = |s: &mut Session| {
+        let before = FORMS_MADE.with(std::cell::Cell::get);
+        s.execute("select.globalEditOptions", &json!({})).unwrap();
+        FORMS_MADE.with(std::cell::Cell::get) - before
+    };
+    let kept = count(&mut s);
+    s.execute("file.new", &json!({})).unwrap();
+    s.select_tool("pen", ViewInfo::default()).unwrap();
+    assert!(s.docs[0].similar_outlines.borrow().is_some(), "on: the first document keeps its outlines in the background");
+    s.execute("prefs.set", &json!({"key": "highlightSimilarObjects", "value": false})).unwrap();
+    assert!(s.docs[0].similar_outlines.borrow().is_none(), "off: they are dropped, though it is not the active document");
+    s.set_active(0);
+    assert!(count(&mut s) > kept, "off: the forms were dropped too, so the count makes them again");
+    s.overlays(ViewInfo::default());
+    assert_eq!(count(&mut s), kept, "off: a later frame keeps the count's forms");
 }
 
 /// With Highlight Similar Objects off before anything was looked up, a selection does not walk the document for the

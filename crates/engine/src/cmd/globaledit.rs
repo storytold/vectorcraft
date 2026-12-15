@@ -1096,6 +1096,13 @@ pub struct Similar {
     out: Arc<Highlights>,
 }
 
+/// Drop the outlines [`similar`] kept for a document and what they were found from, with the
+/// document and the layers those hold: Highlight Similar Objects was turned off.
+pub(crate) fn forget_similar(st: &mut crate::DocState) {
+    st.similar_outlines.take();
+    st.global_edit_forms = FormCache::default();
+}
+
 /// Before Global Edit starts: with one supported object selected, the outlines of the other
 /// objects Start Global Edit would take now with the session's Global Edit Options, so the canvas
 /// shows them as soon as the object is selected. None while Selection & Anchor Display ›
