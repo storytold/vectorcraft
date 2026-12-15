@@ -87,6 +87,8 @@ pub struct Services {
     pub page_inbox: Option<Inbox>,
     /// Web: trigger a browser download instead of writing a path.
     pub download: Option<DownloadFn>,
+    /// Web: saves go to a hosting page that keeps files by name.
+    pub host_bridge: bool,
     /// Files that arrived asynchronously to be placed (web: dropped on the canvas).
     pub place_inbox: Option<place::PlaceInbox>,
     /// File → Show in Folder: select a file in the system file manager (desktop).

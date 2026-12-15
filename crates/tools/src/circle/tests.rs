@@ -910,14 +910,13 @@ fn the_options_are_checked() {
     assert_eq!(t.check_option("radius", &json!(5)), Err("unknown Circle tool option `radius`".into()));
 }
 
-/// The tool is in the Ellipse tool's group, after the Ellipse tool.
+/// The tool heads a toolbar group of its own, right after the group holding the Ellipse tool, so
+/// its button shows without opening the Ellipse tool's flyout.
 #[test]
-fn the_circle_tool_follows_the_ellipse_tool() {
+fn the_circle_tool_has_a_group_of_its_own_after_the_ellipse_tool() {
     let tool = crate::create(ID);
     assert_eq!(tool.id(), ID);
     let group = crate::catalog::group_of(ID).unwrap();
-    assert_eq!(crate::catalog::group_of("ellipse"), Some(group));
-    let ids: Vec<&str> = crate::TOOL_GROUPS[group].iter().map(|t| t.id).collect();
-    let ellipse = ids.iter().position(|id| *id == "ellipse").unwrap();
-    assert_eq!(ids.get(ellipse + 1), Some(&ID));
+    assert_eq!(crate::TOOL_GROUPS[group][0].id, ID);
+    assert_eq!(crate::catalog::group_of("ellipse").map(|g| g + 1), Some(group));
 }
