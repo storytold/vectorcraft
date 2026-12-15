@@ -17,6 +17,14 @@ use crate::script;
 /// File extensions that Check Script and File › Open accept: runnable scripts, includes and compiled scripts.
 pub const EXTS: &[&str] = &["js", "mjs", "jsx", "jsxinc", "jsxbin"];
 
+/// Parameters for checking a script provided as file bytes. Keep one byte past the limit so
+/// `script.check` can still report that the file is too large.
+pub fn check_bytes_params(name: &str, bytes: &[u8]) -> Value {
+    let max = Limits::default().file_bytes.saturating_add(1);
+    let bytes = &bytes[..bytes.len().min(max)];
+    json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(bytes)})
+}
+
 /// The extensions of the scripts `script.run` takes as a file, in any case.
 pub const RUN_EXTS: &[&str] = &["js", "mjs", "jsx"];
 

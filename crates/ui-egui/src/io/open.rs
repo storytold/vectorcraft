@@ -42,11 +42,11 @@ fn open_bytes_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Opt
         return dialogs::shortcut_import::open(app, name, bytes).map(|_| Value::Null);
     }
     if opens == Some(OpensAs::Script) {
-        let p = match path {
+        let params = match path {
             Some(path) => json!({ "path": path }),
-            None => json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(bytes)}),
+            None => vectorcraft_engine::cmd::scripts::check_bytes_params(name, bytes),
         };
-        return dialogs::script_check::command(app, &p).map(|_| Value::Null);
+        return dialogs::script_check::check(app, params).map(|_| Value::Null);
     }
     if let Some(OpensAs::Presets { import: "imageTrace.presets.import", .. }) = opens {
         return dialogs::tracing_presets::open_file(app, bytes).map(|_| Value::Null);
@@ -834,7 +834,7 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     }
     // A script is read by `script.check`, up to its limit.
     if opens_as(path) == Some(OpensAs::Script) {
-        dialogs::script_check::command(app, &json!({ "path": path }))?;
+        dialogs::script_check::check(app, json!({ "path": path }))?;
         note_recent(app, path);
         return Ok(Value::Null);
     }
