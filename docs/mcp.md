@@ -9751,8 +9751,11 @@ with the final outline. Thin clipped pieces can supply the style or name when th
 including across selected objects.
 A group whose prepared union is empty supplies neither. If the overlap check cannot determine which
 clipped objects supply the style or name, Unite reports an error and leaves the art unchanged.
-The other Shape Modes use the selected precision for clipping and the group's union. A preliminary group union
-that exceeds the budget reports a complexity error without the "select fewer objects" suffix and leaves the art unchanged.
+The other Shape Modes use the selected precision for clipping and the group's union. An empty group union still
+counts as an operand for Intersect and for the base object in Minus Front and Minus Back. These cases report an
+empty result and leave the art unchanged. When a group of lines causes the empty result, the error names Outline Stroke.
+A preliminary group union that exceeds the budget reports a complexity error without the "select fewer objects"
+suffix and leaves the art unchanged.
 ```json
 {"name":"run_command","arguments":{"command":"object.pathfinder.options","params":{"precision":0.1,"removeUnpainted":true}}}
 ```
