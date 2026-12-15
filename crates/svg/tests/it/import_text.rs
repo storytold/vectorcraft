@@ -338,6 +338,32 @@ fn invalid_text_path_arcs_keep_text_with_a_warning() {
 }
 
 #[test]
+fn large_text_paths_without_arcs_stay_editable_on_the_path() {
+    let data = format!("M0 100{}", "h1".repeat(350_000));
+    let source = format!(r#"<text><textPath path="{data}">Text</textPath></text>"#);
+    let (doc, warnings) = import_with_report(&svg(&source)).unwrap();
+    let text = only_text(&doc);
+    let TextKind::OnPath { path, .. } = &text.kind else { panic!("expected editable text on a path: {warnings:?}") };
+    assert_eq!(path.subpaths[0].segment_count(), 350_000);
+    assert_eq!(text.plain_text(), "Text");
+}
+
+#[test]
+fn oversized_text_paths_keep_text_with_a_warning() {
+    let data = format!("M0 100 A10 10 0 0 1 20 100 {}", "h1 ".repeat(100_000));
+    for source in [
+        format!(r#"<text><textPath path="{data}">Text</textPath></text>"#),
+        format!(r##"<defs><path id="p" d="{data}"/></defs><text><textPath href="#p">Text</textPath></text>"##),
+    ] {
+        let (doc, warnings) = import_with_report(&svg(&source)).unwrap();
+        let text = only_text(&doc);
+        assert!(matches!(text.kind, TextKind::Point));
+        assert_eq!(text.plain_text(), "Text");
+        assert!(warnings.iter().any(|warning| warning.contains("textPath")), "{warnings:?}");
+    }
+}
+
+#[test]
 fn a_text_path_transform_that_overflows_keeps_text_with_a_warning() {
     let source = r##"<defs><path id="p" d="M0 100 A10 10 0 0 1 20 100" transform="scale(1e308)"/></defs>
         <text><textPath href="#p">Text</textPath></text>"##;

@@ -4,14 +4,17 @@ use craft_geom::BezPath;
 use craft_svg::prefix_path::{MAX_PATH_ELEMENTS, parse_path_data_bounded};
 
 /// Parse complete SVG path data, limiting the number of commands and output elements.
-/// Elliptical arcs expand to at most four cubics.
+/// Paths with arcs allow up to 100,000 elements, with up to four cubics per arc.
+/// Paths without arcs allow up to 1,000,000 elements.
 pub fn parse_svg_path(data: &str) -> Result<BezPath, String> {
-    parse_with_limit(data, MAX_PATH_ELEMENTS)
+    parse_with_limit(data, MAX_NON_ARC_ELEMENTS)
 }
 
+const MAX_NON_ARC_ELEMENTS: usize = 1_000_000;
 const CONVERSION_LIMIT: &str = "SVG path exceeds the path conversion limit";
 
-const SVG_SPACE: [char; 4] = [' ', '\t', '\r', '\n'];
+// Match the whitespace accepted by both path readers.
+const SVG_SPACE: [char; 5] = [' ', '\t', '\r', '\n', '\x0c'];
 
 /// The prefix reader handles SVG separators while converting arcs. Check the complete
 /// command stream separately because that reader intentionally accepts a malformed suffix.
@@ -22,13 +25,14 @@ fn validate_commands(data: &str, max_commands: usize) -> Result<bool, String> {
     let mut commands = 0;
     let mut has_arcs = false;
     while let Some(&first) = tail.as_bytes().first() {
-        if commands == max_commands {
-            return Err(CONVERSION_LIMIT.into());
-        }
-
         let explicit = first.is_ascii_alphabetic();
         if explicit {
             command = first.to_ascii_uppercase();
+        }
+        has_arcs |= command == b'A';
+        let limit = if has_arcs { max_commands.min(MAX_PATH_ELEMENTS) } else { max_commands };
+        if commands >= limit {
+            return Err(CONVERSION_LIMIT.into());
         }
         if commands == 0 && command != b'M' {
             return Err(invalid(tail));
@@ -58,7 +62,6 @@ fn validate_commands(data: &str, max_commands: usize) -> Result<bool, String> {
         if arguments > 0 {
             tail = skip_comma(tail);
         }
-        has_arcs |= command == b'A';
         commands += 1;
     }
     Ok(has_arcs)
@@ -85,7 +88,7 @@ fn parse_with_limit(data: &str, max_elements: usize) -> Result<BezPath, String> 
     let has_arcs = validate_commands(data, max_elements)?;
 
     if has_arcs {
-        let (path, exceeded) = parse_path_data_bounded(data, max_elements);
+        let (path, exceeded) = parse_path_data_bounded(data, max_elements.min(MAX_PATH_ELEMENTS));
         return if exceeded { Err(format!("{CONVERSION_LIMIT} or contains non-finite geometry")) } else { Ok(path) };
     }
 
@@ -153,6 +156,49 @@ mod tests {
         assert!(elements > 2);
         assert!(parse_with_limit(data, elements).is_ok());
         assert!(parse_with_limit(data, elements - 1).unwrap_err().contains("conversion limit"));
+    }
+
+    #[test]
+    fn terminal_close_fits_at_the_arc_element_cap() {
+        let lines = "h1 ".repeat(MAX_PATH_ELEMENTS - 4);
+        let data = format!("M0 0 A10 10 0 0 1 20 0 {lines}Z");
+        let path = parse_svg_path(&data).unwrap();
+        assert_eq!(path.elements().len(), MAX_PATH_ELEMENTS);
+        assert_eq!(path.elements().last(), Some(&PathEl::ClosePath));
+        assert!(parse_svg_path(&format!("{data} l5 6")).unwrap_err().contains("conversion limit"));
+
+        let continued = parse_svg_path("M0 0 A10 10 0 0 1 20 0 Z l5 6").unwrap();
+        assert_eq!(continued.elements()[4..], [PathEl::MoveTo(Point::ORIGIN), PathEl::LineTo(Point::new(5.0, 6.0))]);
+    }
+
+    #[test]
+    fn large_paths_without_arcs_can_exceed_the_shared_arc_budget() {
+        let lines = "h1 ".repeat(MAX_NON_ARC_ELEMENTS - 2);
+        let data = format!("M0 0 {lines}Z");
+        let path = parse_svg_path(&data).unwrap();
+        assert_eq!(path.elements().len(), MAX_NON_ARC_ELEMENTS);
+        assert_eq!(path.elements().last(), Some(&PathEl::ClosePath));
+        assert!(parse_svg_path(&format!("{data} h1")).unwrap_err().contains("conversion limit"));
+
+        let prefix = "h1 ".repeat(MAX_PATH_ELEMENTS);
+        let late_arc = format!("M0 0 {prefix} a1 1 0 0 1 0 0");
+        assert!(parse_svg_path(&late_arc).unwrap_err().contains("conversion limit"));
+    }
+
+    #[test]
+    fn coincident_arcs_count_toward_the_command_cap() {
+        let arcs = "a1 1 0 0 1 0 0 ".repeat(MAX_PATH_ELEMENTS - 1);
+        let at_cap = format!("M0 0 {arcs}");
+        assert!(matches!(parse_svg_path(&at_cap).unwrap().elements(), [PathEl::MoveTo(p)] if *p == Point::ORIGIN));
+        assert!(parse_svg_path(&format!("{at_cap} a1 1 0 0 1 0 0")).unwrap_err().contains("conversion limit"));
+    }
+
+    #[test]
+    fn form_feed_separates_svg_path_arguments() {
+        let data = "M0\x0c0 L10 2";
+        let expected = BezPath::from_svg("M0 0 L10 2").unwrap();
+        assert_eq!(BezPath::from_svg(data).unwrap(), expected);
+        assert_eq!(parse_svg_path(data).unwrap(), expected);
     }
 
     #[test]
