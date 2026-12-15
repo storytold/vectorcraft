@@ -971,6 +971,8 @@ mod tests {
             let mut cmd = cargo();
             cmd.args([
                 "tree",
+                "--color",
+                "never",
                 "--locked",
                 "-p",
                 package,
