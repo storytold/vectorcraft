@@ -36,7 +36,8 @@
 //!   before the rotation.
 //! - Selecting one of the repeated objects with the Selection tool highlights the similar objects
 //!   at once, before Global Edit starts. Here they are the objects Start Global Edit would take
-//!   with the current Global Edit Options ([`similar`]).
+//!   with the current Global Edit Options ([`similar`]), while Selection & Anchor Display ›
+//!   Highlight Similar Objects is on (the default).
 //! - While Global Edit is on, an edit made to one of the found objects is made to all of them,
 //!   each in proportion to its own size: halving the height of a 100 pt object halves a 20 pt
 //!   match to 10 pt. Stop Global Edit (or Escape) ends it.
@@ -934,6 +935,8 @@ fn give_item(a: &AppearanceItem, b: &AppearanceItem, m: &AppearanceItem, n: &mut
         (Stroke(a), Stroke(b), Stroke(m), Stroke(n)) => {
             let StrokeLayer {
                 source_inks: _,
+                plate_source: _,
+                brush_placement: _,
                 paint,
                 width,
                 cap,
@@ -1066,10 +1069,14 @@ fn keep_series_changes(before: &Document, d: &mut Document, edited: &[NodeId]) {
 /// no selected object and sit inside no selected object, in their layer's colour: the canvas
 /// highlights them while Global Edit is on. While it is off, with one supported object selected,
 /// they are the outlines of the objects Start Global Edit would take with the Global Edit Options
-/// ([`similar`]).
+/// ([`similar`]), or none with Highlight Similar Objects off.
 pub fn highlights(s: &Session) -> std::sync::Arc<Highlights> {
     let Some(st) = s.active() else { return NO_HIGHLIGHTS.clone() };
     let Some(ge) = &st.global_edit else { return similar(s) };
+    // A rollback can restore the preview cache even while Global Edit supplies the outlines.
+    if !s.prefs.highlight_similar_objects {
+        forget_similar(st);
+    }
     if let Some((rev, out)) = &*ge.outlines.borrow()
         && *rev == st.revision
     {
@@ -1095,15 +1102,30 @@ pub struct Similar {
     out: Arc<Highlights>,
 }
 
+/// Drop the outlines [`similar`] kept for a document, if any, and the forms they were found from,
+/// with the document and the layers those hold: Highlight Similar Objects is off.
+pub(crate) fn forget_similar(st: &crate::DocState) {
+    if st.similar_outlines.take().is_some() {
+        st.global_edit_forms.0.take();
+    }
+}
+
 /// Before Global Edit starts: with one supported object selected, the outlines of the other
 /// objects Start Global Edit would take now with the session's Global Edit Options, so the canvas
-/// shows them as soon as the object is selected. None while an interaction (a drag) is in
-/// progress, or when fewer than two objects would be taken. Kept per document revision and
+/// shows them as soon as the object is selected. None while Selection & Anchor Display ›
+/// Highlight Similar Objects is off (without a walk), during a document-editing interaction,
+/// or when fewer than two objects would be taken. Kept per document revision and
 /// options, as finding them walks the whole document. After an edit that replaced only the
 /// selected object, and left what the others are compared with as it was (a move), the outlines
 /// found before are kept without a walk.
 pub fn similar(s: &Session) -> std::sync::Arc<Highlights> {
     let Some(st) = s.active() else { return NO_HIGHLIGHTS.clone() };
+    if !s.prefs.highlight_similar_objects {
+        // A document put back after a failed batch or script can bring outlines kept before the
+        // preference was turned off.
+        forget_similar(st);
+        return NO_HIGHLIGHTS.clone();
+    }
     // Global Edit is refused while an object of a dynamic symbol instance's art is selected.
     if st.global_edit.is_some() || st.interaction.is_some() || st.selection.objects.len() != 1 || super::edit::refuse_symbol_part(s).is_err() {
         return NO_HIGHLIGHTS.clone();
