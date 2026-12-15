@@ -33,11 +33,13 @@ pub const FIT_ACTIVE_ARTBOARD: [&str; 2] = ["artboard.fitToArt", "artboard.fitTo
 /// ([`crate::Session::take_shape_drawn`]).
 pub const DRAWS_SHAPE: [&str; 5] = ["shape.rectangle", "shape.ellipse", "shape.polygon", "shape.star", "shape.line"];
 
-/// The commands that the Arc, Three-Point Arc, Spiral, Rectangular Grid, Polar Grid, Flare, Pencil,
-/// Paintbrush, Blob Brush and Smart Connector tools and their dialogs run to draw. Each takes
-/// `select: false`, which gives back the selection from before the command once it has drawn, in
-/// the same undo step. [`DRAWS_SHAPE`]'s commands take it as well.
-pub const DRAWS_NEW_ART: [&str; 10] = [
+/// Drawing commands for Arc, Three-Point Arc, Spiral, Rectangular Grid, Polar Grid, Flare, Pencil,
+/// Paintbrush, Blob Brush, Smart Connector and their drawing dialogs. They also cover the Circle
+/// Tool, the Tangent Circle Tool and its radius dialog, the Curvature Circle Tool, and the Ellipse
+/// tool's three Shift-clicks. Like [`DRAWS_SHAPE`], these commands take `select: false` to restore the
+/// prior selection in the same undo step. Quick Pen, Smart Pen, Parametric Shape, 3D Box and the
+/// graph tools still select what they draw when Select Newly Drawn Objects is off.
+pub const DRAWS_NEW_ART: [&str; 12] = [
     "shape.arc",
     "shape.threePointArc",
     "shape.spiral",
@@ -48,6 +50,8 @@ pub const DRAWS_NEW_ART: [&str; 10] = [
     "brush.freehand",
     "path.blob",
     "connector.create",
+    "shape.circleThroughPoints",
+    "shape.curvatureCircle",
 ];
 
 /// `(command, param)` pairs the journal records only so a replay reproduces the original run

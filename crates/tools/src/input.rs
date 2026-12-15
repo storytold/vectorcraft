@@ -1,4 +1,4 @@
-use super::{Deserialize, Point, Serialize, Value};
+use super::{Deserialize, DrawingSelection, Point, Serialize, Value};
 
 /// Modifier keys.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -282,8 +282,7 @@ pub enum Action {
     /// nothing); an empty message clears the status bar. It changes nothing in the document and
     /// records no undo step.
     Status(String),
-    /// Select again a selection the document had: anchors, segments and the key included, without
-    /// the objects that are gone since (e.g. what was selected before the Pen started a new path,
-    /// once the path is finished while Select Newly Drawn Objects is off). It records no undo step.
-    Reselect(Box<vectorcraft_doc::Selection>),
+    /// Restore a saved selection against the current document. Drop missing or uneditable
+    /// objects and picks on paths whose subpaths changed. Records no undo step.
+    Reselect(Box<DrawingSelection>),
 }

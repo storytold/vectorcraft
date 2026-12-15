@@ -1083,12 +1083,11 @@ impl TypeTool {
         }
         // What is selected when the new type is made: what ending the last edit selected again, or else
         // the selection now, without point type that ending the edit discards.
-        self.before_new = Some(DrawingSelection::new(
-            cx.doc,
+        self.before_new = Some(
             out.iter()
                 .rev()
                 .find_map(|a| match a {
-                    Action::Reselect(selection) => Some(selection.as_ref().clone()),
+                    Action::Reselect(before) => Some(before.as_ref().clone()),
                     _ => None,
                 })
                 .unwrap_or_else(|| {
@@ -1100,9 +1099,9 @@ impl TypeTool {
                     if let Some(id) = discarded {
                         selection.remove(id);
                     }
-                    selection
+                    DrawingSelection::new(cx.doc, selection)
                 }),
-        ));
+        );
         // A click on a path: type in it or along it.
         if drag.is_none()
             && let Some((pid, on_path)) = Self::in_path(cx, start, mode)

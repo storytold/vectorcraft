@@ -558,6 +558,104 @@ fn a_smart_connector_drag_follows_select_newly_drawn_objects() {
     }
 }
 
+/// The Ellipse tool's three Shift-clicks and a Curvature Circle tool click draw a circle at once:
+/// with the preference off the circle is left unselected in one undo step whose Undo and Redo keep
+/// the selection, on it is selected.
+#[test]
+fn circle_clicks_follow_select_newly_drawn_objects() {
+    use PointerKind::{Down, Move, Up};
+    let shift = Mods { shift: true, ..NONE };
+    for tool in ["ellipse", "curvatureCircle"] {
+        for select_new in [true, false] {
+            let (mut s, seed) = seeded(select_new);
+            // A circle for the Curvature Circle tool to touch, drawn without changing the selection.
+            s.execute("shape.ellipse", &json!({"x": 100, "y": 100, "width": 200, "height": 200, "select": false})).unwrap();
+            assert_eq!(selected(&s), [seed]);
+            s.select_tool(tool, view()).unwrap();
+            let steps = undo_steps(&s);
+            let (mods, clicks): (Mods, &[(f64, f64)]) =
+                if tool == "ellipse" { (shift, &[(400.0, 400.0), (480.0, 400.0), (400.0, 460.0)]) } else { (NONE, &[(301.0, 200.0)]) };
+            for (x, y) in clicks {
+                gesture(&mut s, mods, &[(Move, *x, *y), (Down, *x, *y), (Up, *x, *y)]);
+            }
+            let what = format!("{tool}: select new {select_new}");
+            assert_eq!(objects(&s), 3, "{what}: the clicks draw a circle");
+            let circle = newest(&s);
+            let picked = if select_new { circle } else { seed };
+            assert_eq!(selected(&s), [picked], "{what}");
+            assert_eq!(undo_steps(&s), steps + 1, "{what}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!((objects(&s), selected(&s)), (2, vec![seed]), "{what}: Undo");
+            s.execute("edit.redo", &json!({})).unwrap();
+            assert_eq!((objects(&s), selected(&s)), (3, vec![picked]), "{what}: Redo");
+        }
+    }
+}
+
+#[test]
+fn curvature_circle_skips_its_unselected_circles_until_selection_changes() {
+    use PointerKind::{Down, Move, Up};
+    let (mut s, other) = seeded(false);
+    let result = s.execute("shape.ellipse", &json!({"x": 100, "y": 100, "width": 200, "height": 200})).unwrap();
+    let source = NodeId(result["id"].as_u64().unwrap());
+    s.select_tool("curvatureCircle", view()).unwrap();
+    assert_eq!(selected(&s), [source]);
+
+    let shift = Mods { shift: true, ..NONE };
+    gesture(&mut s, shift, &[(Move, 301.0, 200.0), (Down, 301.0, 200.0), (Up, 301.0, 200.0)]);
+    assert_eq!(objects(&s), 3);
+    let first = newest(&s);
+    assert_eq!(selected(&s), [source]);
+
+    // Both outlines are in reach here, with the first circle closer to the pointer.
+    let click = [(Move, 301.0, 220.0), (Down, 301.0, 220.0), (Up, 301.0, 220.0)];
+    gesture(&mut s, NONE, &click);
+    assert_eq!(objects(&s), 4);
+    let (cmd, params) = s.journal.last().unwrap();
+    assert_eq!(cmd, "shape.curvatureCircle");
+    assert_eq!(params["id"], json!(source.0));
+    assert_eq!(selected(&s), [source]);
+
+    s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+    assert_eq!(selected(&s), [other]);
+    gesture(&mut s, NONE, &click);
+    assert_eq!(objects(&s), 5);
+    let (cmd, params) = s.journal.last().unwrap();
+    assert_eq!(cmd, "shape.curvatureCircle");
+    assert_eq!(params["id"], json!(first.0));
+}
+
+#[test]
+fn deselect_makes_curvature_circles_reachable_with_an_empty_selection() {
+    use PointerKind::{Down, Move, Up};
+    let mut s = new_doc();
+    s.execute("prefs.set", &json!({"key": "selectNewlyDrawnObjects", "value": false})).unwrap();
+    let result = s.execute("shape.ellipse", &json!({"x": 100, "y": 100, "width": 200, "height": 200, "select": false})).unwrap();
+    let source = NodeId(result["id"].as_u64().unwrap());
+    s.select_tool("curvatureCircle", view()).unwrap();
+    assert!(selected(&s).is_empty());
+
+    let shift = Mods { shift: true, ..NONE };
+    gesture(&mut s, shift, &[(Move, 301.0, 200.0), (Down, 301.0, 200.0), (Up, 301.0, 200.0)]);
+    assert_eq!(objects(&s), 2);
+    let first = newest(&s);
+
+    let click = [(Move, 301.0, 220.0), (Down, 301.0, 220.0), (Up, 301.0, 220.0)];
+    gesture(&mut s, NONE, &click);
+    assert_eq!(objects(&s), 3);
+    let (cmd, params) = s.journal.last().unwrap();
+    assert_eq!(cmd, "shape.curvatureCircle");
+    assert_eq!(params["id"], json!(source.0));
+    assert!(selected(&s).is_empty());
+
+    s.execute("select.none", &json!({})).unwrap();
+    gesture(&mut s, NONE, &click);
+    assert_eq!(objects(&s), 4);
+    let (cmd, params) = s.journal.last().unwrap();
+    assert_eq!(cmd, "shape.curvatureCircle");
+    assert_eq!(params["id"], json!(first.0));
+}
+
 /// `connector.create` with `select: false` keeps the selection; a `select` that is not true or
 /// false is an error, and nothing is drawn.
 #[test]

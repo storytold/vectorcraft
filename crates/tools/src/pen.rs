@@ -361,12 +361,7 @@ impl Tool for PenTool {
                         let end = if at_first { "first" } else { "last" };
                         let mut params = json!({"ids": [id.0, other.0], "ends": ["last", end]});
                         params["subpaths"] = json!([si, other_si]);
-                        // The engine leaves out the other path if the join removes it; if it stays,
-                        // its subpaths change, so it comes back selected whole.
-                        let reselect = self.before.take().and_then(|mut before| {
-                            DrawingSelection::clear_path_picks(&mut before.selection, other);
-                            crate::reselect_after_drawing(cx, before, id)
-                        });
+                        let reselect = self.before.take().and_then(|before| crate::reselect_after_drawing(cx, before, id));
                         return std::iter::once(Action::Exec("path.join".into(), params)).chain(reselect).collect();
                     }
                     self.drag = Some(Place { at: p, path: Some(id), subpath: Some(si), closing: false, moved: false });
@@ -548,7 +543,7 @@ impl Tool for PenTool {
         let reselect = self.before.take().and_then(|before| {
             if !cx.select_new_art && place.is_some_and(|p| p.path.is_none()) && cx.selection.objects == before.selection.objects {
                 // The first press still shows the prior selection. Restore it after the commit.
-                Some(before.reselect(cx.doc))
+                Some(Action::Reselect(Box::new(before)))
             } else {
                 let at_press = ToolContext { selection: closing_selection.as_ref().unwrap_or(cx.selection), ..*cx };
                 path.and_then(|id| crate::reselect_after_drawing(&at_press, before, id))

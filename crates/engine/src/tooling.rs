@@ -2043,7 +2043,7 @@ impl Session {
 
     /// Let the active tool finish work a command from outside it ended ([`vectorcraft_tools::Tool::after_command`]):
     /// the Type tool and the Eyedropper clear a character range whose text is no longer selected,
-    /// and the Curvature Circle tool lets the pointer reach its circles once none is selected.
+    /// and the Curvature Circle tool lets the pointer reach its circles after Deselect or a selection change.
     /// After `edit.undo` or `edit.redo` (`cmd`), the tool is told first, so the Type tool puts the
     /// caret where the step changed the text.
     pub(crate) fn after_command(&mut self, cmd: Option<&str>) {
@@ -2052,6 +2052,8 @@ impl Session {
         }
         if let Some(cmd @ ("edit.undo" | "edit.redo")) = cmd {
             self.notify_text_tool(cmd);
+        } else if cmd == Some("select.none") && self.tool.id() == vectorcraft_tools::curvature_circle::ID {
+            self.with_tool_cx(self.last_view, |t, cx| t.notify(cx, "select.none"));
         }
         let acts = self.with_tool_cx(self.last_view, |t, cx| t.after_command(cx));
         // The command itself succeeded: a failure here only leaves the edit as it was.
@@ -2264,20 +2266,25 @@ impl Session {
                     }
                     // A command's warning (Crop Image's when the image couldn't be decoded) goes to the
                     // status bar too.
-                    if let Some(w) = self.execute(&cmd, &p)?.get("warning").and_then(Value::as_str) {
+                    let result = self.execute(&cmd, &p)?;
+                    if let Some(w) = result.get("warning").and_then(Value::as_str) {
                         ui.push(UiRequest::Status(w.to_string()));
+                    }
+                    if let Some(id) = result.get("id").and_then(Value::as_u64) {
+                        self.with_tool_cx(self.last_view, |t, cx| t.drew(cx, NodeId(id)));
                     }
                 }
                 Action::Dialog(k, p) => ui.push(UiRequest::Dialog(k, p)),
                 Action::Panel(panel) => ui.push(UiRequest::Panel(panel)),
                 Action::SwitchTool(t) => ui.push(UiRequest::SwitchTool(t)),
                 Action::Status(msg) => ui.push(UiRequest::Status(msg)),
-                Action::Reselect(mut selection) => {
+                Action::Reselect(before) => {
                     let st = self.doc()?;
                     let uid = st.uid;
+                    let mut selection = before.into_selection(&st.doc);
                     selection.prune(&st.doc);
                     selection.deselect_uneditable(&st.doc);
-                    self.restore_tool_selection(uid, *selection)?;
+                    self.restore_tool_selection(uid, selection)?;
                 }
                 Action::Notify(what) => {
                     let view = self.last_view;

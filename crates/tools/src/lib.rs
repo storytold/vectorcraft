@@ -321,6 +321,8 @@ pub trait Tool: Send {
         None
     }
     fn notify(&mut self, _cx: &ToolContext, _what: &str) {}
+    /// A command the tool ran returned an object ID.
+    fn drew(&mut self, _cx: &ToolContext, _id: NodeId) {}
     /// The pointer stopped hovering for the tool while it holds no press: it left the canvas (for a
     /// panel or out of the window), went under a floating panel, menu, popup or dialog, or a press
     /// started panning, zooming or turning the view. Drop what shows only for the hover (the
@@ -500,7 +502,7 @@ pub(crate) fn previews_at(n: usize) -> bool {
 }
 
 /// The selection before drawing and the subpaths its point and segment picks refer to.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DrawingSelection {
     selection: Selection,
     subpaths: Vec<(NodeId, Vec<SubPath>)>,
@@ -514,22 +516,15 @@ impl DrawingSelection {
         Self { selection, subpaths }
     }
 
-    fn clear_path_picks(selection: &mut Selection, id: NodeId) {
-        selection.anchors.remove(&id);
-        selection.segments.remove(&id);
-        if selection.key_anchor.is_some_and(|(path, _)| path == id) {
-            selection.key_anchor = None;
-        }
-    }
-
-    fn reselect(self, doc: &Document) -> Action {
+    /// Return the saved selection with picks cleared on paths whose subpaths changed or disappeared.
+    pub fn into_selection(self, doc: &Document) -> Selection {
         let mut selection = self.selection;
         for (id, subpaths) in self.subpaths {
             if doc.node(id).and_then(|n| n.path_data()).is_none_or(|path| path.subpaths != subpaths) {
-                Self::clear_path_picks(&mut selection, id);
+                selection.select_path_whole(id);
             }
         }
-        Action::Reselect(Box::new(selection))
+        selection
     }
 }
 
@@ -545,7 +540,7 @@ pub(crate) fn reselect_after_drawing(cx: &ToolContext, before: DrawingSelection,
     {
         return None;
     }
-    Some(before.reselect(cx.doc))
+    Some(Action::Reselect(Box::new(before)))
 }
 
 pub(crate) fn json_ids(ids: &[NodeId]) -> Value {

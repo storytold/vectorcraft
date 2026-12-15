@@ -11189,10 +11189,11 @@ it touches and, with Measurement Labels on, its radius by the pointer, followed 
 radius. A click draws the circle, and a press dragged 2 screen points or more, or canceled with Escape, draws nothing;
 Shift held at the press puts the circle on the other side of the path. On a straight segment, at a cusp, at a corner
 anchor, or where the circle would reach past the canvas, the pointer shows "Straight segment", "Cusp", "Corner" or
-"Circle too large", and a click draws nothing. The pointer passes over the circles the tool drew until Deselect or a
-selection made outside the tool leaves none of them selected, another tool is chosen, another document becomes
-active, or an edit, Undo or Redo is made outside the tool. Selecting one of them again does not put it back out of
-reach.
+"Circle too large", and a click draws nothing. The pointer passes over the circles the tool drew until Deselect, a
+change to the selected objects that leaves none of those circles selected, a switch to another tool or document, or
+an edit, Undo or Redo outside the tool. With Select Newly Drawn Objects off, the pointer skips the circles while the
+same objects stay selected. Deselect makes them reachable even when the selection is already empty. Selecting a
+circle again leaves it reachable.
 
 Curvature Circle Tool Options (`tool.options {tool: "curvatureCircle"}`, or a double-click on the tool, dialog
 `curvatureCircleOptions`) sets the tool's options, which `tool.setOption {tool: "curvatureCircle", values}` also sets
@@ -12384,22 +12385,23 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   there, by its fill, stroke, path or bounds (a symbol instance, for example,
   is hit anywhere in its bounds), the topmost such path first, except in Outline view and on a layer whose Preview is
   off; guides and clipping paths are still picked by their path only (#9175).
-- `selectNewlyDrawnObjects` (on by default): off, the drawing tools keep the old selection rather than selecting what
-  they draw. Rectangle, Rounded Rectangle, Ellipse, Polygon, Star, Line Segment, Arc, Three-Point Arc, Spiral,
-  Rectangular Grid, Polar Grid, Flare, Pencil, Paintbrush, Blob Brush and Smart Connector gestures, their click-to-size
-  dialogs, and the shapes the Shaper recognizes, leave the new art unselected. The Pen and the Curvature tool keep the path being drawn
-  selected, so the next click goes on with it, and select the old selection again when the path is finished (Escape,
-  Enter, closing it, joining it to another path, or choosing another tool); a path they go on with that was already
-  drawn stays selected. The type tools keep new type selected while it is typed and select the old selection again
-  when the editing ends.
+- `selectNewlyDrawnObjects` (on by default): when off, Rectangle, Rounded Rectangle, Ellipse, Polygon, Star, Line
+  Segment, Arc, Three-Point Arc, Spiral, Rectangular Grid, Polar Grid, Flare, Pencil, Paintbrush, Blob Brush, Smart
+  Connector, Circle Tool, Tangent Circle Tool and Curvature Circle Tool gestures keep the prior selection. This also
+  applies to their drawing dialogs, the Ellipse tool's three Shift-clicks and the shapes the Shaper recognizes. The
+  Pen and Curvature tools keep the path selected while drawing so the next click continues it. They restore the prior
+  selection when the path is finished (Escape, Enter, closing it, joining it to another path, or choosing another
+  tool). A path they continue stays selected. The type tools keep new type selected while typing and restore the
+  prior selection when editing ends. Quick Pen, Smart Pen, Parametric Shape, 3D Box and the graph tools still select
+  what they draw.
   `shape.rectangle` (including rounded rectangles), `shape.ellipse`, `shape.polygon`, `shape.star`, `shape.line`,
   `shape.arc`, `shape.threePointArc`, `shape.spiral`, `shape.rectangularGrid`, `shape.polarGrid`, `shape.flare`,
-  `path.freehand`, `brush.freehand` and `connector.create` select their new object by default. `path.blob` selects its result only with
-  `keepSelected: true` (`keepSelected` defaults to `false`). Pass `select: false` to restore the prior selection in
-  the same undo step, with the current layer as the command left it. Objects the command
-  removed (blobs it merged) leave that selection, and a path whose anchors the command changed comes back selected
-  whole. A `select` that is not true or false is an error, and nothing is drawn.
-  `shape.drawTrail` restores the opening selection after the whole trail is drawn.
+  `path.freehand`, `brush.freehand`, `connector.create`, `shape.circleThroughPoints` and `shape.curvatureCircle` select
+  their new object by default. `path.blob` selects its result only with `keepSelected: true` (`keepSelected` defaults to
+  `false`). Pass `select: false` to restore the prior selection in the same undo step, with the current layer as the
+  command left it. Objects the command removed (blobs it merged) leave that selection, and a path whose anchors the
+  command changed comes back selected whole. An invalid `select` value returns an error and leaves the artwork
+  unchanged. `shape.drawTrail` restores the opening selection after the whole trail is drawn.
 - `ctrlClickSelectsBehind` (on by default): after a first Selection tool click with `mods: {cmd: true}` (Command on
   macOS, Ctrl elsewhere), which Direct Selection or Group Selection takes, each further such click with Cmd held
   selects the object under the selected one there, members of groups one by one, the next such click the one under

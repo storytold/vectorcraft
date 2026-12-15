@@ -30,11 +30,10 @@ fn click(t: &mut CurvatureCircleTool, cx: &ToolContext, p: (f64, f64), mods: Mod
     acts
 }
 
-/// The one command `acts` runs, followed by the tool's notice that it drew: the command's params.
+/// The parameters of the drawing command.
 fn params(acts: &[Action]) -> serde_json::Value {
-    let [Action::Exec(c, v), Action::Notify(what)] = acts else { panic!("one command: {acts:?}") };
+    let [Action::Exec(c, v)] = acts else { panic!("one command: {acts:?}") };
     assert_eq!(c, "shape.curvatureCircle");
-    assert_eq!(what, "created");
     v.clone()
 }
 
@@ -190,7 +189,7 @@ fn the_next_click_passes_over_the_circle_just_drawn() {
     let p = paint();
     let cx = ToolContext { smart_guides: false, ..cx(&d, &s, &p) };
     let mut t = CurvatureCircleTool::default();
-    t.notify(&cx, "created");
+    t.drew(&cx, drawn);
     t.pointer(&cx, &ev(PointerKind::Move, (302.0, 200.0), Mods::default()));
     assert_eq!(t.hover.map(|(h, _)| h.id), Some(under));
     assert_eq!(params(&click(&mut t, &cx, (302.0, 200.0), Mods::default()))["id"], json!(under.0));
@@ -213,7 +212,7 @@ fn a_selection_without_the_drawn_circles_makes_them_reachable() {
     let picked = Selection { objects: vec![other], ..Selection::default() };
     for (after, want) in [(&holding, under), (&both, under), (&none, drawn), (&picked, drawn)] {
         let mut t = CurvatureCircleTool::default();
-        t.notify(&ToolContext { smart_guides: false, ..cx(&d, &holding, &p) }, "created");
+        t.drew(&ToolContext { smart_guides: false, ..cx(&d, &holding, &p) }, drawn);
         let cx = ToolContext { smart_guides: false, ..cx(&d, after, &p) };
         assert_eq!(params(&click(&mut t, &cx, (302.0, 200.0), Mods::default()))["id"], json!(want.0), "{:?}", after.objects);
     }
