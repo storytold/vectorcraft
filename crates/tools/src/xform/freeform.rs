@@ -45,8 +45,8 @@ pub(super) struct Annotator {
 
 impl Annotator {
     pub fn of(cx: &ToolContext) -> Option<Self> {
-        let row = super::gradient::active_row(cx);
-        super::gradient::paint_ids(cx).iter().find_map(|id| {
+        let (ids, row) = super::gradient::active_row(cx);
+        ids.iter().find_map(|id| {
             let n = super::gradient::paint_node(cx, *id)?;
             let item = row(&n);
             let (freeform, scale) = n.proxy_freeform(!cx.fill_active, item)?;

@@ -251,7 +251,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Appearance Attribute",
             ["Select", "Same"],
             None,
-            "{item?: appearance item index (0-based whole number; default: the Appearance panel's active item)} the objects sharing an appearance attribute of the first selected object: its fill or stroke `item` (default: the Appearance panel's active item), else its first effect, else its topmost fill (compound paths as select.same.fillColor)",
+            "{item?: appearance item index (0-based whole number; default: the Appearance panel's active item)} the objects sharing an appearance attribute of the first selected object: its fill or stroke `item` (default: the Appearance panel's active item), else its first effect, else its topmost fill (compound paths as select.same.fillColor, but inside an isolated one the panel's active item is compared with the compound path that draws each member)",
             has_selection,
             same_attribute
         ),
@@ -1517,21 +1517,25 @@ enum Attribute {
 
 fn same_attribute(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "select.same.appearanceAttribute";
-    let item = index_opt(p, "item", cmd)?.or(s.appearance_item());
+    let explicit = index_opt(p, "item", cmd)?;
+    let item = explicit.or(s.appearance_item());
     let st = s.doc()?;
     let (refn, members) = same_reference(st, cmd)?;
-    // A row, given or active, is one of the stack the Appearance panel lists, but for the member paths compared in an
-    // isolated compound path.
-    let refn = if item.is_some() && !members { super::appearance::selected_appearance_owner(st, refn) } else { refn };
-    let ap = &refn.appearance;
-    let attr = match (item.and_then(|i| ap.items.get(i)), ap.effects.first()) {
+    // A row, given or active, is one of the stack the Appearance panel lists, but inside an isolated compound path a
+    // given one is the member's own.
+    let listed = if item.is_some() && (!members || explicit.is_none()) { super::appearance::selected_appearance_owner(st, refn) } else { refn };
+    let row = item.and_then(|i| listed.appearance.items.get(i));
+    let match_owner = members && row.is_some() && listed.id != refn.id;
+    let ap = if members { &refn.appearance } else { &listed.appearance };
+    let attr = match (row, ap.effects.first()) {
         (Some(it), _) => Attribute::Item(it.clone()),
         (None, Some(e)) => Attribute::Effect(e.clone()),
         (None, None) => {
             Attribute::Item(ap.items.iter().rev().find(|i| i.is_fill()).cloned().ok_or_else(|| bad(cmd, "the object has no fill, stroke or effect"))?)
         }
     };
-    select_where(s, cmd, p, |_, n, _| match &attr {
+    select_where(s, cmd, p, |d, n, _| match &attr {
+        Attribute::Item(it) if match_owner => super::appearance_owner(d, n).appearance.items.contains(it),
         Attribute::Item(it) => n.appearance.items.contains(it),
         Attribute::Effect(e) => n.appearance.effects.iter().any(|x| x.id == e.id && x.params == e.params),
     })

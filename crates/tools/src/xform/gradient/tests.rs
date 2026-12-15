@@ -368,6 +368,87 @@ fn annotator_follows_the_active_appearance_item() {
     assert_eq!(exec(&a[0]).1["item"], 1);
 }
 
+fn select_parent(d: &mut Document, s: &mut Selection) -> NodeId {
+    let child = d.remove(s.objects[0]).unwrap();
+    let group = d.alloc_id();
+    d.insert(Some(d.layers[0].id), 0, Node::group(group, vec![child])).unwrap();
+    s.add(group);
+    group
+}
+
+#[test]
+fn active_row_uses_the_selected_groups_index_when_the_child_is_selected_first() {
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::{AppearanceItem, FillLayer};
+
+    let (mut d, mut s) = graded(two());
+    let group = select_parent(&mut d, &mut s);
+    let red = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb8(255, 0, 0))));
+    d.node_mut(s.objects[0]).unwrap().appearance.items = vec![red.clone()];
+    let gradient = Gradient::new(GradientKind::Linear, three());
+    let fill = FillLayer::new(Paint::Gradient(Box::new(GradientPaint::new(gradient.clone()))));
+    d.node_mut(group).unwrap().appearance.items = vec![AppearanceItem::Fill(fill), red.clone()];
+
+    let p = paint();
+    let mut context = cx(&d, &s, &p);
+    context.appearance_item = Some(0);
+    assert_eq!(Annotator::of(&context).unwrap().gradient, gradient);
+
+    let front = d.alloc_id();
+    let mut other = Node::path(front, craft_geom::shapes::rectangle(craft_geom::Rect::new(220.0, 100.0, 320.0, 200.0)), Default::default());
+    other.appearance.items = vec![red];
+    d.insert(Some(d.layers[0].id), 1, other).unwrap();
+    s.set([s.objects[0], front, group]);
+    let mut context = cx(&d, &s, &p);
+    context.appearance_item = Some(0);
+    assert_eq!(Annotator::of(&context).unwrap().gradient, gradient);
+}
+
+#[test]
+fn click_uses_the_selected_childs_index_when_its_group_is_also_selected() {
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::{AppearanceItem, FillLayer};
+
+    let (mut d, child) = doc_with_rect();
+    let mut s = Selection::default();
+    s.add(child);
+    let group = select_parent(&mut d, &mut s);
+    let red = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb8(255, 0, 0))));
+    let black = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)));
+    d.node_mut(child).unwrap().appearance.items = vec![black, red.clone()];
+    d.node_mut(group).unwrap().appearance.items = vec![red];
+
+    let p = paint();
+    let mut context = cx(&d, &s, &p);
+    context.appearance_item = Some(0);
+    let mut t = GradientTool::default();
+    let at = Point::new(150.0, 120.0);
+    t.pointer(&context, &ev(PointerKind::Down, at));
+    let actions = t.pointer(&context, &ev(PointerKind::Up, at));
+    let (cmd, params) = exec(&actions[0]);
+    assert_eq!(cmd, "paint.setGradientGeom");
+    assert_eq!((&params["ids"], &params["item"]), (&json!([child.0]), &json!(0)));
+}
+
+#[test]
+fn active_row_leaves_out_a_child_whose_selected_group_has_a_solid_fill() {
+    for kind in [GradientKind::Linear, GradientKind::Freeform] {
+        let (mut d, mut s) = graded(two());
+        let group = select_parent(&mut d, &mut s);
+        let gradient = GradientPaint::new(Gradient::new(kind, two()));
+        d.node_mut(s.objects[0]).unwrap().appearance.set_fill(Paint::Gradient(Box::new(gradient)));
+        d.node_mut(group).unwrap().appearance.set_fill(Paint::solid(vectorcraft_color::Color::BLACK));
+
+        let p = paint();
+        let mut context = cx(&d, &s, &p);
+        assert_eq!(Annotator::of(&context).is_some(), kind == GradientKind::Linear);
+        assert_eq!(FreeformAnnotator::of(&context).is_some(), kind == GradientKind::Freeform);
+        context.appearance_item = Some(0);
+        assert!(Annotator::of(&context).is_none());
+        assert!(FreeformAnnotator::of(&context).is_none());
+    }
+}
+
 fn compound_with_gradient_member() -> (Document, Selection, NodeId, NodeId) {
     use std::sync::Arc;
     use vectorcraft_doc::Appearance;

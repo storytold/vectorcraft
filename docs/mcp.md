@@ -6292,9 +6292,11 @@ leaves the selection empty. A selected object that is hidden or locked, inside a
 template layer, on a locked artboard while nothing is isolated, or outside the isolated group is passed over. New art,
 such as a symbol instance just placed, is not passed over for being on a locked artboard while it stays selected. When
 the selection holds no other object, they return the error "nothing selected". `appearanceAttribute {item?}` takes
-the fill or stroke at appearance item `item`, or the Appearance panel's active item when the call gives none or null; a
-value that is not a whole number of 0 or more fails with "`item` must be a whole number" and leaves the selection as it
-was.
+the fill or stroke at appearance item `item`, or the Appearance panel's active item when the call gives none or null,
+else the object's first effect, else its topmost fill. Inside an isolated compound path, the active item matches the
+members drawn by a compound path with that fill or stroke, while a given item, the first effect and the topmost fill
+are compared with the members' own. An `item` value that is not a whole number of 0 or more fails with "`item` must be
+a whole number" and leaves the selection as it was.
 
 `select.similar {by?}` is the Control bar's Select Similar Objects button and the Select Similar Options menu beside it
 ([help](https://help.adobe.com/archive/en_US/illustrator/cs5/illustrator_cs5_help.pdf#page=165)). It selects the

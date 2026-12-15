@@ -40,6 +40,7 @@
 //! On a freeform gradient the tool edits its points instead (see `freeform`).
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 
 use craft_geom::{Affine, Point, Shape, Vec2, constrain_angle_from};
 use serde_json::{Value, json};
@@ -116,8 +117,8 @@ pub enum Part {
 impl Annotator {
     /// The first selected gradient, reading the frame paint when only type paths are selected.
     pub fn of(cx: &ToolContext) -> Option<Self> {
-        let row = active_row(cx);
-        paint_ids(cx).iter().find_map(|id| {
+        let (ids, row) = active_row(cx);
+        ids.iter().find_map(|id| {
             let n = paint_node(cx, *id)?;
             let (g, geom) = n.proxy_gradient(!cx.fill_active, row(&n))?;
             (g.gradient.kind != GradientKind::Freeform).then(|| Self { geom, gradient: g.gradient.clone() })
@@ -372,10 +373,25 @@ pub(super) fn paint_node<'a>(cx: &ToolContext<'a>, id: NodeId) -> Option<Cow<'a,
     Some(Cow::Borrowed(if cx.selection.target == Some(id) { n } else { cx.doc.appearance_owner(n) }))
 }
 
-/// The objects whose paint the annotators show: the targeted object or layer while one of its own rows of the
-/// active kind is the active Appearance row, else the selected objects, which the paint edits change then.
-pub(super) fn paint_ids<'a>(cx: &ToolContext<'a>) -> &'a [NodeId] {
-    active_target(cx).map_or(&cx.selection.objects, std::slice::from_ref)
+/// The objects whose paint the annotators show. An active row edit goes to the outermost selected appearance owners.
+fn paint_ids<'a>(cx: &ToolContext<'a>, item: Option<usize>) -> Cow<'a, [NodeId]> {
+    if let Some(id) = active_target(cx) {
+        return Cow::Borrowed(std::slice::from_ref(id));
+    }
+    let objects = &cx.selection.objects;
+    if item.is_none() || cx.selection.is_type_paths() {
+        return Cow::Borrowed(objects);
+    }
+    let mut owners = HashSet::new();
+    let mut ids: Vec<_> = objects
+        .iter()
+        .filter_map(|id| cx.doc.node(*id))
+        .map(|n| cx.doc.appearance_owner(n))
+        .filter(|n| owners.insert(n.id) && !n.is_layer())
+        .map(|n| n.id)
+        .collect();
+    ids.retain(|id| cx.doc.ancestry(*id).is_some_and(|up| up.iter().all(|a| a == id || !owners.contains(a))));
+    Cow::Owned(ids)
 }
 
 /// The targeted object or layer while one of its own rows of the active kind is the active Appearance row.
@@ -416,22 +432,46 @@ pub(super) fn paint_item(cx: &ToolContext) -> Option<usize> {
     })
 }
 
-/// Where the active Appearance row is in the stack of any object, as the paint edits of the selection find it: it is
-/// a row of the first object's stack, and in another one the row equal to it there, else the same index. `None` when
-/// it is not a row of the active kind. Selected type paths share one index ([`paint_item`]).
-pub(super) fn active_row<'a>(cx: &ToolContext<'a>) -> impl Fn(&Node) -> Option<usize> + 'a {
-    let item = paint_item(cx);
-    let first = (!cx.selection.is_type_paths()).then(|| cx.selection.subjects().first().and_then(|id| paint_node(cx, *id))).flatten();
-    let item = match &first {
-        Some(first) => first.appearance.item_of_kind(item, cx.fill_active),
-        None => item,
-    };
-    move |n| match &first {
-        Some(first) if first.id != n.id && first.appearance.items != n.appearance.items => {
-            item.map(|i| SharedStack::of(&[&first.appearance, &n.appearance]).item_in(i, 1).unwrap_or(i))
+/// The first selected object's appearance owner, whose stack the active Appearance row is in.
+fn first_selected_paint<'a>(cx: &ToolContext<'a>) -> Option<Cow<'a, Node>> {
+    paint_node(cx, *cx.selection.subjects().first()?)
+}
+
+/// Where row `item` of `first`'s stack is in `n`'s: the row equal to it there, else the same index.
+fn match_row(first: Option<&Node>, item: Option<usize>, n: &Node) -> Option<usize> {
+    match (first, item) {
+        (Some(first), Some(i)) if first.id != n.id && first.appearance.items != n.appearance.items => {
+            Some(SharedStack::of(&[&first.appearance, &n.appearance]).item_in(i, 1).unwrap_or(i))
         }
         _ => item,
     }
+}
+
+/// Match the clicked object's row against the first selected stack. A type path uses its own index.
+fn click_row(cx: &ToolContext, n: &Node) -> Option<usize> {
+    if cx.selection.is_type_paths() {
+        return cx.appearance_item;
+    }
+    let first = first_selected_paint(cx);
+    let item = first.as_ref().map_or(cx.appearance_item, |n| n.appearance.item_of_kind(cx.appearance_item, cx.fill_active));
+    match_row(first.as_deref(), item, n)
+}
+
+/// The annotator targets and their active Appearance row. The row must be of the edited kind in the first
+/// selected object's stack. If that object is dropped, the same index applies to the first target in paint
+/// order. In each other stack, use the matching row or the same index. Type paths share one index ([`paint_item`]).
+pub(super) fn active_row<'a>(cx: &ToolContext<'a>) -> (Cow<'a, [NodeId]>, impl Fn(&Node) -> Option<usize> + 'a) {
+    let mut first = (!cx.selection.is_type_paths()).then(|| first_selected_paint(cx)).flatten();
+    let item = if cx.selection.is_type_paths() {
+        paint_item(cx)
+    } else {
+        first.as_ref().and_then(|n| n.appearance.item_of_kind(cx.appearance_item, cx.fill_active))
+    };
+    let ids = paint_ids(cx, item);
+    if item.is_some() && first.as_ref().is_some_and(|n| !ids.contains(&n.id)) {
+        first = ids.iter().filter_map(|id| Some((cx.doc.index_path(*id)?, *id))).min().and_then(|(_, id)| paint_node(cx, id));
+    }
+    (ids, move |n: &Node| match_row(first.as_deref(), item, n))
 }
 
 /// The vector a click applies to `n`: the current gradient of its `row`, else the default fit on its box.
@@ -632,8 +672,7 @@ impl GradientTool {
             // A click inside selected art applies the gradient from that point, snapped.
             Grab::Art => {
                 let Some(n) = selected_paint_at(cx, p) else { return vec![] };
-                // The command names one type path, which is edited on its own row whatever the other ones have.
-                let row = if cx.selection.is_type_paths() { cx.appearance_item } else { active_row(cx)(&n) };
+                let row = click_row(cx, &n);
                 let Some(v) = click_vector(cx, &n, row) else { return vec![] };
                 let mut params = Self::geom_params(cx, g.start, g.start + v);
                 // Without `ids`, the engine refuses the gradient while an object of a dynamic symbol
