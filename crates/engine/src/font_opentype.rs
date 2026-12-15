@@ -554,7 +554,7 @@ impl Features {
         let (path, _) = letters.get(&ch).ok_or("Enter one mapped character.")?;
         let sources: Vec<_> = std::iter::once(path).chain(masters.filter_map(|master| letters.get(&master).map(|(path, _)| path))).collect();
         if sources.len() > 1 {
-            return crate::font_design::masters(&sources)?.into_iter().next().ok_or_else(|| "Missing regular outline.".into());
+            return crate::font_design::master_outline(&sources, 0);
         }
         crate::font_design::outline(path)
     }
