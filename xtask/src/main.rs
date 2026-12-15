@@ -58,8 +58,9 @@ commands:
   ci archive      build every shard's tests once and write shard k's nextest archive to
                   $NEXTEST_ARCHIVE_DIR/<k>/$NEXTEST_ARCHIVE_NAME for k from 1 to $GATE_SHARDS; with
                   CRAFT_CACHE_UNITS set, appends Cargo's JSON messages for the build to that file
-  ci doctests     the doctests of the crates ci archive builds, in one cargo command that selects the
-                  same packages and so reuses that build
+  ci doctests     the doctests of the crates ci archive builds; after ci archive it reuses that
+                  build, since it selects the same packages. Runs nothing when none of the selected
+                  crates has a library whose doctests Cargo can run
   ci after-archive
                   ci doctests, then the tests built without the bundled fonts
                   (no-bundled-fonts-tests), for the gate's build job
@@ -501,7 +502,7 @@ fn cmd_ci_archive() -> Result<(), String> {
     }
     cache_units::record_xtask()?;
     let checked = shards::run()?;
-    let archived = archived_runs(&checked)?;
+    let archived = archived_runs(&checked, "ci archive")?;
     let all = archive_selection(&archived, &selection_skip(), "ci archive");
     if all.len() < archived_crates(&archived).len() {
         let _ = WITHOUT_LIBRARY.set(members_without_library(&metadata()?));
@@ -603,14 +604,14 @@ fn targets_for(crates: &[shards::Member], without_library: Option<&[String]>) ->
 
 /// The run of each shard, whose tests `ci archive` writes to the shard's archive with one cargo
 /// selection. A shard that makes more than one run is an error.
-fn archived_runs(shards: &[shards::Shard]) -> Result<Vec<&shards::Run>, String> {
+fn archived_runs<'a>(shards: &'a [shards::Shard], what: &str) -> Result<Vec<&'a shards::Run>, String> {
     shards
         .iter()
         .enumerate()
         .map(|(i, s)| match s.runs.as_slice() {
             [r] => Ok(r),
             runs => Err(format!(
-                "ci archive: shard {} makes {} runs, and its archive holds the tests of one (xtask/src/shards.rs › GROUPS)",
+                "{what}: shard {} makes {} runs, and its archive holds the tests of one (xtask/src/shards.rs › GROUPS)",
                 i + 1,
                 runs.len()
             )),
@@ -656,14 +657,15 @@ fn archive_command(crates: &[shards::Member], filter: &str, file: &Path) -> (Com
     (c, format!("cargo nextest archive {} ({} crates) -E '{filter}' --archive-file {}", all_targets(crates).join(" "), crates.len(), file.display()))
 }
 
-/// `cargo xtask ci doctests`: the doctests of the crates `ci archive` built, with one cargo command
-/// that selects the same packages, so it finds their libraries already compiled.
+/// `cargo xtask ci doctests`: the doctests of the crates `ci archive` builds. After `ci archive` it
+/// reuses that build, since it selects the same packages. It runs nothing when none of the selected
+/// crates has a library whose doctests Cargo can run.
 fn cmd_ci_doctests() -> Result<(), String> {
-    let crates = archive_selection(&archived_runs(&shards::assigned()?)?, &selection_skip(), "ci doctests");
+    let crates = archive_selection(&archived_runs(&shards::assigned()?, "ci doctests")?, &selection_skip(), "ci doctests");
     match archive_doctests(&crates, &members_without_library(&metadata()?)) {
         Some((c, what)) => run(c, &what),
         None => {
-            eprintln!("ci doctests: none of the selected crates has a library, so there are no doctests");
+            eprintln!("ci doctests: none of the selected crates has a library with doctests Cargo can run");
             Ok(())
         }
     }
@@ -994,7 +996,7 @@ mod tests {
         ];
         let members = [m("a"), m("b"), m("c"), m("d")];
         let shards = shards::assign(&groups, &members).unwrap();
-        let archived = archived_runs(&shards).unwrap();
+        let archived = archived_runs(&shards, "ci archive").unwrap();
         let all = archived_crates(&archived);
         assert_eq!(all, members, "every crate once, from the runs that name it");
         let args = |c: &Command| c.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
@@ -1025,7 +1027,7 @@ mod tests {
             ["(package(=a))", "(package(=a))", "(package(=b)) & !kind(test)", "(package(=b)) & kind(test)", "(package(=c) | package(=d))"]
         );
         let real = shards::assigned().unwrap();
-        let archived = archived_runs(&real).unwrap();
+        let archived = archived_runs(&real, "ci archive").unwrap();
         assert_eq!(archived.len(), shards::GROUPS.len());
         assert!(archived.iter().zip(&real).all(|(r, s)| s.runs == [(*r).clone()]));
         assert_eq!(archived_crates(&archived).len(), shards::members(&metadata().unwrap()).unwrap().len());
@@ -1216,7 +1218,8 @@ mod tests {
         let groups =
             [Group::Targets(&[(Targets::Units, &["b"])]), Group::Targets(&[(Targets::All, &["c"]), (Targets::Integration, &["b"])]), Group::Rest];
         let shards = shards::assign(&groups, &[m("b"), m("c"), m("d")]).unwrap();
-        let two = archived_runs(&shards).unwrap_err();
+        let two = archived_runs(&shards, "ci doctests").unwrap_err();
+        assert!(two.starts_with("ci doctests:"), "{two}");
         assert!(two.contains("shard 2 makes 2 runs"), "{two}");
     }
 
