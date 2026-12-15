@@ -361,6 +361,9 @@ fn along_bar(geom: &GradientGeom, p: Point, min: f64) -> Option<Point> {
 /// The selected paint owner, using a type path's own appearance and document-space geometry
 /// while only type paths are selected, including frames that have no paint yet.
 pub(super) fn paint_node<'a>(cx: &ToolContext<'a>, id: NodeId) -> Option<Cow<'a, Node>> {
+    if cx.doc.is_graph_design_art(id) {
+        return None;
+    }
     let n = cx.doc.node(id)?;
     if cx.selection.is_type_paths() {
         let NodeKind::Text(t) = &n.kind else { return None };
@@ -434,7 +437,13 @@ impl GradientTool {
                         self.snap.clear();
                         return out;
                     };
-                    out.push(Action::Exec("select.set".into(), json!({ "ids": [paint_owner(cx.doc, h.leaf).0] })));
+                    let id = paint_owner(cx.doc, h.leaf);
+                    if cx.doc.is_graph_design_art(id) {
+                        return out;
+                    }
+                    out.push(Action::Exec("select.set".into(), json!({ "ids": [id.0] })));
+                } else if cx.selection.objects.iter().all(|id| cx.doc.is_graph_design_art(*id)) {
+                    return out;
                 }
                 Grab::Art
             }

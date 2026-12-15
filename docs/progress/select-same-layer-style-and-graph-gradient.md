@@ -1,0 +1,1 @@
+Select Same Graphic Style uses the targeted layer's linked style, including on an empty layer. The Gradient tool shows editable handles on ordinary series paths and omits them on art regenerated from a graph design.

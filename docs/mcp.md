@@ -1244,7 +1244,8 @@ edited kind from the active type path row. Repainting a type path stroke cleared
 weight with `paint.setStroke`, `paint.editGradient` or `paint.setGradientGeom`, keeping its other stroke options.
 `paint.setGradientGeom` also accepts `typePath: objectId` to edit only that selected type path, as a Gradient tool
 click does. It requires a type path selection and no `ids` or `id`; an invalid or unselected id is refused.
-The Gradient tool's vector and freeform annotators read the selected type path's gradient. Freeform point and line
+The Gradient tool's vector and freeform annotators read the selected type path's gradient. The tool skips art drawn
+from a graph design in a graph series, while an editable series path can still show its gradient. Freeform point and line
 edits also use that paint and refuse a type path without a freeform gradient, leaving the characters unchanged.
 Point selection with `index: null` clears the mark even after the frame paint ceases to be freeform; the named
 frame and row must still be valid. Freeform edits and point selection accept `typePath: objectId` with an optional `item` to address the displayed
@@ -8264,8 +8265,9 @@ style dragged onto another in the Graphic Styles panel with Alt held runs it wit
 without Alt the style moves (`graphicStyle.move`). The art of a column or marker design in a graph series is never
 linked:
 `graphicStyle.new` can make a style from it, and `graphicStyle.redefine` leaves its look as it was and unlinks it,
-whether it is the source or a linked object. `graphicStyle.list` returns each style with the ids linked to it and the
-style of the first selected object; `select.same.graphicStyle` selects an object's fellow users.
+whether it is the source or a linked object. `graphicStyle.list` returns each style with the ids linked to it and reports
+the linked style of the appearance target or first selected object. `select.same.graphicStyle` selects the objects linked
+to the targeted layer's graphic style, or to the first selected object's style when no layer is targeted.
 Styles keep placed gradients relative to the bounds of the object they were made from, and each object a
 style is applied to gets them at the same place relative to its own bounds.
 

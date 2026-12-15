@@ -33,6 +33,34 @@ fn three() -> Vec<GradientStop> {
     insert_stop(&Gradient::default(), 0.5).0
 }
 
+#[test]
+fn gradient_tool_hides_handles_on_generated_graph_design_art() {
+    let (mut d, mut s) = graded(two());
+    let layer = d.layers[0].id;
+    let art = d.remove(*s.objects.first().expect("the gradient path is selected")).unwrap();
+    let mark_id = d.alloc_id();
+    let mut mark = (*art).clone();
+    mark.id = mark_id;
+    let design_id = d.alloc_id();
+    let series_id = d.alloc_id();
+    let graph_id = d.alloc_id();
+    let design = Node::group(design_id, vec![art]);
+    let mut series = Node::group(series_id, vec![std::sync::Arc::new(design), std::sync::Arc::new(mark)]);
+    series.extras_mut().series_index = Some(0);
+    let mut graph = Node::group(graph_id, vec![std::sync::Arc::new(series)]);
+    graph.extras_mut().graph = Some(Box::default());
+    d.insert(Some(layer), 0, graph).unwrap();
+
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let mut tool = GradientTool::default();
+    assert!(tool.overlays(&cx).is_empty(), "generated art does not offer editable gradient handles");
+    tool.pointer(&cx, &ev(PointerKind::Down, Point::new(100.0, 150.0)));
+    assert!(tool.pointer(&cx, &ev(PointerKind::Drag, Point::new(140.0, 150.0))).is_empty(), "generated art does not start a gradient edit");
+    s.set([mark_id]);
+    assert!(Annotator::of(&crate::testutil::cx(&d, &s, &p)).is_some(), "an editable series path still has an annotator");
+}
+
 fn preview(a: &[Action]) -> &Value {
     a.iter().find_map(|a| if let Action::Preview(_, v) = a { Some(v) } else { None }).unwrap_or_else(|| panic!("no preview in {a:?}"))
 }

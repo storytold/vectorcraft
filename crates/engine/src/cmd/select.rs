@@ -242,8 +242,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "Graphic Style",
             ["Select", "Same"],
             None,
-            "{} the objects linked to the graphic style the first selected object is linked to (compound paths as select.same.fillColor)",
-            has_selection,
+            "{} the objects linked to the graphic style of the targeted layer or, when no layer is targeted, the first selected object (compound paths as select.same.fillColor)",
+            has_style_reference,
             same_graphic_style
         ),
         cmd!(
@@ -1497,10 +1497,22 @@ fn matching(d: &Document, iso: Option<NodeId>, f: impl Fn(&Node, Option<&Node>) 
     ids
 }
 
+fn targeted_style_layer(st: &DocState) -> Option<&Node> {
+    st.selection.target.and_then(|id| st.doc.node(id)).filter(|n| n.is_layer())
+}
+
+fn has_style_reference(s: &Session) -> std::result::Result<(), String> {
+    if s.active().and_then(targeted_style_layer).is_some() { Ok(()) } else { has_selection(s) }
+}
+
 fn same_graphic_style(s: &mut Session, _: &Value) -> Result<Value> {
     let cmd = "select.same.graphicStyle";
     let st = s.doc()?;
-    let (refn, _) = same_reference(st, cmd)?;
+    let refn = match targeted_style_layer(st) {
+        Some(layer) if (st.editable_in_isolation())(layer.id) => layer,
+        Some(_) => return Err(bad(cmd, "the targeted layer is unavailable")),
+        None => same_reference(st, cmd)?.0,
+    };
     let id = super::style::linked_style(&st.doc, refn).map(|g| g.id).ok_or_else(|| bad(cmd, "the selection has no graphic style"))?;
     select_where(s, cmd, &json!({}), |d, n, _| n.extras().graphic_style == Some(id) && super::style::linked_style(d, n).is_some())
 }

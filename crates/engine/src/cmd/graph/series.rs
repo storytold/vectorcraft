@@ -85,11 +85,6 @@ struct SeriesRef {
     index: usize,
 }
 
-/// How many series groups `spec`'s graph has: a group whose index is past it (the index comes from the file) is not one.
-fn series_count(spec: &GraphSpec) -> usize {
-    spec.rows.iter().map(Vec::len).max().unwrap_or(0).clamp(1, vectorcraft_doc::MAX_GRAPH_SERIES)
-}
-
 /// Every node in a graph's series groups (the groups too), found in one pass over the document.
 /// Axes, the legend and groups whose index is past the graph's series (the index comes from the
 /// file) are left out.
@@ -97,7 +92,7 @@ fn series_members(doc: &Document) -> HashMap<NodeId, SeriesRef> {
     let mut out = HashMap::new();
     doc.walk(|n| {
         let Some(spec) = n.extras().graph.as_deref() else { return };
-        let count = series_count(spec);
+        let count = spec.series_count();
         for group in n.children().into_iter().flatten() {
             let Some(index) = group.extras().series_index.and_then(|i| usize::try_from(i).ok()).filter(|i| *i < count) else { continue };
             let r = SeriesRef { graph: n.id, group: group.id, index };
@@ -205,21 +200,13 @@ pub(crate) fn series_group_marks_where(doc: &Document, ids: &[NodeId], stands: i
 /// Whether `n` is a graph series group: a child of a graph with one of the graph's series indexes ([`series_members`]).
 /// It is looked up through its parent, with no pass over the document: the panels call this while they draw.
 pub(crate) fn is_series_group(doc: &Document, n: &Node) -> bool {
-    let Some(index) = n.extras().series_index.and_then(|i| usize::try_from(i).ok()) else { return false };
-    let graph = doc.parent_of(n.id).and_then(|parent| doc.node(parent)).and_then(|parent| parent.extras().graph.as_deref());
-    graph.is_some_and(|spec| index < series_count(spec))
+    doc.is_graph_series_group(n)
 }
 
 /// Whether `id` is the art of a graph design drawn in a graph series (Object › Graph › Column or Marker): an object
 /// inside a series group other than a path directly in it. The graph draws that art again from the design.
 pub(crate) fn is_design_art(doc: &Document, id: NodeId) -> bool {
-    let Some(chain) = doc.ancestry(id) else { return false };
-    let Some(at) = chain.iter().position(|a| doc.node(*a).is_some_and(|n| is_series_group(doc, n))) else { return false };
-    match chain.len() - at {
-        1 => false,
-        2 => doc.node(id).is_some_and(|n| !matches!(n.kind, NodeKind::Path { .. })),
-        _ => true,
-    }
+    doc.is_graph_design_art(id)
 }
 
 /// The paint of the topmost visible fill (`true`) or stroke (`false`) of `node`, and a stroke's weight (0 without paint).
@@ -596,7 +583,7 @@ fn series_group_or_mark(doc: &Document, id: NodeId) -> Option<SeriesRef> {
     let parent = doc.node(*chain.iter().rev().nth(1)?)?;
     let in_graph = |group: &Node, graph: &Node| {
         let index = group.extras().series_index.and_then(|i| usize::try_from(i).ok())?;
-        graph.extras().graph.as_deref().filter(|spec| index < series_count(spec)).map(|_| SeriesRef { graph: graph.id, group: group.id, index })
+        graph.extras().graph.as_deref().filter(|spec| index < spec.series_count()).map(|_| SeriesRef { graph: graph.id, group: group.id, index })
     };
     if let Some(r) = in_graph(node, parent) {
         return Some(r);

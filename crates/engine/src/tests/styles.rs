@@ -393,6 +393,34 @@ fn unused_styles_and_sort_by_name() {
 }
 
 #[test]
+fn select_same_graphic_style_uses_the_targeted_layers_link() {
+    let mut s = session();
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    let child = rect(&mut s, 10.0);
+    run(&mut s, "graphicStyle.new", json!({"name": "Child style"}));
+    run(&mut s, "layer.target", json!({"id": layer.0}));
+    run(&mut s, "graphicStyle.new", json!({"id": layer.0, "name": "Layer style"}));
+    run(&mut s, "layer.new", json!({}));
+    let other = rect(&mut s, 100.0);
+    run(&mut s, "graphicStyle.apply", json!({"id": other.0, "name": "Layer style"}));
+
+    run(&mut s, "layer.target", json!({"id": layer.0}));
+    run(&mut s, "select.same.graphicStyle", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, vec![other], "the layer's style takes precedence over its child's");
+
+    let empty = NodeId(run(&mut s, "layer.new", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "graphicStyle.apply", json!({"id": empty.0, "name": "Layer style"}));
+    run(&mut s, "layer.target", json!({"id": empty.0}));
+    assert!(s.doc().unwrap().selection.objects.is_empty());
+    run(&mut s, "select.same.graphicStyle", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, vec![other], "an empty layer supplies its own linked style");
+
+    run(&mut s, "select.set", json!({"ids": [child.0]}));
+    run(&mut s, "select.same.graphicStyle", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, vec![child]);
+}
+
+#[test]
 fn select_same_appearance_attribute() {
     let mut s = session();
     let a = rect(&mut s, 10.0);
