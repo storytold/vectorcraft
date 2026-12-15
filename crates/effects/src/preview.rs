@@ -176,6 +176,17 @@ pub fn anchor_bounds_with(selection: &Selection, doc: &Document, m: Measure) -> 
     union_opt(bounds_of_with(doc, &selection.whole(), m), selection.anchors_box(doc))
 }
 
+/// The Page readout for mixed Direct Selection, including exact or approximate whole-object
+/// bounds and the selected anchors in page coordinates.
+pub fn anchor_page_readout_with(selection: &Selection, doc: &Document, m: Measure) -> Option<PageBoundsReadout> {
+    if selection.anchors.is_empty() {
+        return None;
+    }
+    let objects = page_bounds_readout_with(doc, &selection.whole(), m);
+    let rect = union_opt(objects.map(|result| result.rect), selection.anchors_box(doc))?;
+    Some(PageBoundsReadout { rect, approximate: objects.is_some_and(|result| result.approximate) })
+}
+
 /// The box of `n` as `a` would place it, without changing it, measured by `m`: [`bounds_in`] with
 /// `preview`, else [`Node::bounds_in`] of its geometric bounds, and point type by its glyphs as
 /// [`Measure`] says.

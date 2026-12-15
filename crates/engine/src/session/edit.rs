@@ -1083,21 +1083,30 @@ impl Session {
         // The previous preview's Assign Profile is undone with it.
         self.sync_front_profiles();
         cmd::compositefonts::sync(self);
-        let rw =
-            cmd::distortcmds::perspective_rewrite(self, cmd, params).map(|(c, p)| (c, p, false)).or_else(|| cmd::bounds_rewrite(self, cmd, params));
+        let (rw, rewrite_error) = if let Some((c, p)) = cmd::distortcmds::perspective_rewrite(self, cmd, params) {
+            (Some((c, p, false)), None)
+        } else {
+            match cmd::bounds_rewrite(self, cmd, params) {
+                Ok(rw) => (rw, None),
+                Err(error) => (None, Some(error)),
+            }
+        };
         let (cmd, params, warn_on_snap) = rw.as_ref().map_or((cmd, params, false), |(c, p, warn)| (c.as_str(), p, *warn));
         // A selected object's converted appearance must not replace the current paints while
         // this tentative color-mode preview is still cancellable.
         let color_mode_paint = matches!(cmd, "file.documentColorMode" | "object.convertDocumentColorMode").then(|| self.paint.clone());
         let outer = std::mem::replace(&mut self.previewing, true);
-        let r = if warn_on_snap {
+        let rewrite_failed = rewrite_error.is_some();
+        let r = if let Some(error) = rewrite_error {
+            Err(error)
+        } else if warn_on_snap {
             self.execute_with(cmd, params, |s, _, p| cmd::transform_with_snap_warning(s, p, true))
         } else {
             self.execute(cmd, params)
         };
         self.previewing = outer;
         // A step inside a batch that changed only the defaults counts as well.
-        let ran_defaults_only = self.defaults_only_ran.is_some();
+        let ran_defaults_only = !rewrite_failed && self.defaults_only_ran.is_some();
         if let Some(paint) = color_mode_paint {
             self.paint = paint;
         }

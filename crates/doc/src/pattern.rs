@@ -596,7 +596,7 @@ impl RepeatKind {
     }
     /// How many instances [`repeat_transforms`] makes (with its clamps). A Repeater's count
     /// depends on its boundary: [`RepeatSpec::transforms`] lays it out.
-    fn count(&self) -> usize {
+    pub(crate) fn count(&self) -> usize {
         match self {
             RepeatKind::Radial { instances, .. } => (*instances).clamp(1, 1000) as usize,
             RepeatKind::Grid { rows, cols, .. } => (*rows).clamp(1, 500) as usize * (*cols).clamp(1, 500) as usize,

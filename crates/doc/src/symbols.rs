@@ -515,7 +515,7 @@ impl<'a> SymbolBoxes<'a> {
                 let linear = Affine::new([a, b, c, d, 0.0, 0.0]);
                 let bounds = self
                     .measure_art(name, |art| {
-                        let remaining = remaining.checked_sub(art.count_with_masks() as u64);
+                        let remaining = remaining.checked_sub(geometric_measurement_cost(art));
                         self.geometric_work.set(remaining);
                         remaining.and_then(|_| art.bounds_in(self, linear, false))
                     })
@@ -804,6 +804,19 @@ impl<'a> SymbolBoxes<'a> {
         });
         names
     }
+}
+
+/// The cost of copying and measuring authored art, including transforms that live repeats can
+/// allocate before their own placement limits are applied. Nested symbol placements are charged
+/// separately on their cache misses.
+fn geometric_measurement_cost(node: &Node) -> u64 {
+    let repeats = match &node.kind {
+        NodeKind::Repeat(repeat) => repeat.kind.count() as u64,
+        _ => 0,
+    };
+    let own = u64::from(!node.is_ruler_guide()).saturating_add(repeats);
+    let mask = node.extras().mask.as_ref().map_or(0, |m| geometric_measurement_cost(&m.art));
+    node.children().into_iter().flatten().fold(own.saturating_add(mask), |total, child| total.saturating_add(geometric_measurement_cost(child)))
 }
 
 /// Whether the linear part of a placement maps each coordinate axis to a coordinate axis.
