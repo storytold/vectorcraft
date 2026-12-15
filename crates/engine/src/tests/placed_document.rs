@@ -344,10 +344,38 @@ fn print_preflight_reuses_prepared_links_until_a_file_changes() {
     let again = job.preflight_panel_report(&params).unwrap();
     assert_eq!(again, first);
     assert!(std::sync::Arc::ptr_eq(&prepared, &job.preflight_print_art.prepared_art().unwrap()));
+    job.preflight_print_link_check().unwrap()();
+    assert!(!job.poll_preflight_print_links(), "a matching fingerprint keeps the cached artwork");
+    let abandoned = job.preflight_print_link_check().unwrap();
+    drop(abandoned);
+    assert!(!job.poll_preflight_print_links());
+    let verify = job.preflight_print_link_check().unwrap();
+    assert!(job.preflight_print_link_check().is_none(), "only one check of this artwork is queued");
+    assert!(!job.poll_preflight_print_links());
+    let mut corrupt = pixels.clone();
+    corrupt[0] ^= 1;
+    write(&photo, &corrupt);
+    // Reproduce a rewrite with unchanged metadata even on filesystems that report a new ctime.
+    job.preflight_print_art.assume_current_link_stamps();
+    let pending = job.preflight_panel_report(&params).unwrap();
+    assert_eq!(pending["outputWarnings"], first["outputWarnings"], "the report keeps the prepared artwork until its content check completes");
+    verify();
+    assert!(job.poll_preflight_print_links());
+    let changed = job.preflight_panel_report(&params).unwrap();
+    assert!(changed["outputWarnings"].to_string().contains(warning));
+    write(&photo, &pixels);
+    job.preflight_print_art.assume_current_link_stamps();
+    job.preflight_print_link_check().unwrap()();
+    assert!(job.poll_preflight_print_links());
+    assert_eq!(job.preflight_panel_report(&params).unwrap(), first);
+
     std::fs::remove_file(&photo).unwrap();
+    let old_check = job.preflight_print_link_check().unwrap();
     let missing = job.preflight_panel_report(&params).unwrap();
     assert!(!std::sync::Arc::ptr_eq(&prepared, &job.preflight_print_art.prepared_art().unwrap()));
     assert!(missing["outputWarnings"].to_string().contains(warning));
+    old_check();
+    assert!(!job.poll_preflight_print_links(), "a completed check of discarded artwork is ignored");
 }
 
 #[test]
@@ -578,6 +606,49 @@ fn printing_recovers_a_nested_image_beside_an_identical_outer_copy() {
     write(&dir.file("moved/backup/photo.png"), &pixels);
     let (full_size, warnings) = print_image_resolution(&mut s);
     assert!(full_size && !warnings.contains("linked image output as its preview"), "{warnings}");
+}
+
+#[cfg(windows)]
+#[test]
+fn print_preview_recovers_a_nested_image_after_a_locked_copy_becomes_readable() {
+    use crate::cmd::print::{PreviewArtCache, preview_with_art};
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = Folder::new("print-locked-enclosing-copy");
+    let photo = dir.file("primary/photo.png");
+    let primary = dir.file("primary/card.vectorcraft");
+    let copy = dir.file("backup/card.vectorcraft");
+    let saved = dir.file("job.vectorcraft");
+    let pixels = crate::tests_links::png(600, 300, RED);
+    write(&photo, &pixels);
+    let mut child = session();
+    crate::tests_links::place(&mut child, &photo);
+    save(&mut child, &primary);
+    write(&copy, &std::fs::read(&primary).unwrap());
+    let mut job = session();
+    let id = place(&mut job, &primary);
+    let hidden = job.execute("layer.new", &json!({"top": true})).unwrap()["id"].clone();
+    job.execute("layer.setCurrent", &json!({"id": hidden})).unwrap();
+    let duplicate = place(&mut job, &copy);
+    assert_eq!(placed(&job, id).key, placed(&job, duplicate).key);
+    job.execute("layer.setProps", &json!({"id": hidden, "visible": false})).unwrap();
+    save(&mut job, &saved);
+    std::fs::remove_file(&photo).unwrap();
+    write(&dir.file("backup/photo.png"), &pixels);
+    let locked = std::fs::OpenOptions::new().read(true).share_mode(0).open(&copy).unwrap();
+
+    let params = json!({});
+    let warning = "linked image output as its preview";
+    let mut cache = PreviewArtCache::default();
+    let (before, _) = preview_with_art(&job, &params, &mut cache).unwrap();
+    assert!(before["warnings"].to_string().contains(warning));
+    assert!(!cache.submission_link_check().unwrap()());
+    drop(locked);
+    assert!(!cache.invalidate_changed_links(job.active()), "unlocking leaves file metadata unchanged");
+    assert!(cache.submission_link_check().unwrap()());
+    cache.clear();
+    let (after, _) = preview_with_art(&job, &params, &mut cache).unwrap();
+    assert!(!after["warnings"].to_string().contains(warning), "{after}");
 }
 
 #[test]

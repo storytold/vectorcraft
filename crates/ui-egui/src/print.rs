@@ -11,7 +11,7 @@
 //! ([`crate::dialogs::script_run::PRINT_KIND`], [`send_script_prints`]).
 
 use serde_json::{Value, json};
-use vectorcraft_engine::cmd::print::to_postscript;
+use vectorcraft_engine::cmd::print::{PreviewArtwork, to_postscript};
 use vectorcraft_engine::script::printing::{PreparedPrint, Printers};
 use vectorcraft_pdf::Media;
 
@@ -36,6 +36,12 @@ pub struct PpdStamp {
     digest: Option<u64>,
 }
 
+impl PpdStamp {
+    pub(crate) fn was_read(&self) -> bool {
+        self.digest.is_some()
+    }
+}
+
 /// Retry failures and check content at most once a second when metadata is unchanged.
 pub(crate) const PPD_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -51,6 +57,16 @@ pub(crate) struct PpdWatch {
 }
 
 impl PpdWatch {
+    #[cfg(test)]
+    pub(crate) fn hold_digest(&mut self, path: &str) -> Option<PpdStamp> {
+        let digest = self.stamp.take()?.digest;
+        let mut stamp = self.stamp(path)?;
+        stamp.digest = digest;
+        self.stamp = Some(stamp.clone());
+        self.checked = Some(PpdInstant::now() + std::time::Duration::from_secs(86_400));
+        Some(stamp)
+    }
+
     pub(crate) fn stamp(&mut self, path: &str) -> Option<PpdStamp> {
         if path.is_empty() {
             self.stamp = None;
@@ -650,6 +666,10 @@ pub fn is_paper_keyword(k: &str) -> bool {
 /// `path` or no print service. PostScript is saved the same way, with `level`, `dataFormat`, and `flattenerPreset`.
 /// An explicit `format` takes precedence over the path suffix.
 pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    run_with_preview(app, p, None)
+}
+
+pub(crate) fn run_with_preview(app: &mut VectorcraftApp, p: &Value, preview: Option<&PreviewArtwork>) -> Result<Value, String> {
     let s = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string);
     let path = p.get("path").and_then(Value::as_str);
     let postscript = to_postscript("file.print", p.get("format"), path).map_err(|err| err.to_string())?;
@@ -671,19 +691,24 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         q["format"] = json!("postscript");
     }
     if to_file || app.services.print.is_none() {
-        if let Some(path) = path {
-            q["path"] = json!(path);
-        }
-        return io::run_to_file(app, "file.print", if postscript { "ps" } else { "pdf" }, q, move |app, path, mut v| {
-            let mut status = io::save::saved_status(&path, &v);
-            if !to_file {
-                status.push_str(" (printing isn't available here: the job was saved as a PDF)");
-            }
-            io::show_with_notes(app, status, io::notes_of(&v));
-            v["path"] = json!(path);
-            v["printed"] = json!(false);
-            Ok(v)
-        });
+        return io::export::write_output(
+            app,
+            "file.print",
+            if postscript { "ps" } else { "pdf" },
+            q,
+            path.map(str::to_owned),
+            preview,
+            move |app, path, mut v| {
+                let mut status = io::save::saved_status(&path, &v);
+                if !to_file {
+                    status.push_str(" (printing isn't available here: the job was saved as a PDF)");
+                }
+                io::show_with_notes(app, status, io::notes_of(&v));
+                v["path"] = json!(path);
+                v["printed"] = json!(false);
+                Ok(v)
+            },
+        );
     }
     if app.services.print.as_ref().is_some_and(|s| !s.turns_landscape()) {
         q["forPrinter"] = json!(true);
@@ -692,7 +717,11 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     if !direct_pdf && app.services.print.as_ref().is_some_and(|s| s.makes_copies()) {
         q["spoolerCopies"] = json!(true);
     }
-    let mut v = app.session.execute("file.print", &q).map_err(|e| e.to_string())?;
+    let mut v = match preview {
+        Some(preview) => app.session.execute_print_preview(&q, preview),
+        None => app.session.execute("file.print", &q),
+    }
+    .map_err(|e| e.to_string())?;
     // A job past `maxPages` is not composed: the reply is `{pages, format}` and nothing is sent.
     if q.get("maxPages").is_some() && v.get("dataBase64").is_none() {
         return Ok(v);

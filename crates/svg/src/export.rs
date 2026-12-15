@@ -11,7 +11,7 @@ use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{
     AppearanceItem, Document, FillLayer, LineCap, LineJoin, Node, NodeId, NodeKind, SVG_EVENTS, StrokeAlign, StrokeLayer, TextKind, TextObject, Unit,
 };
-use vectorcraft_doc::{CharStyle, ImageBlob, Justify};
+use vectorcraft_doc::{CharStyle, ImageBlob, Justify, LinkInfo};
 use vectorcraft_effects::stroke::{self, Written, WrittenShape};
 
 use vectorcraft_text::{FontDb, FontFace};
@@ -39,14 +39,20 @@ use text::FontUse;
 
 const UNIQUE_PLACEHOLDER: &str = "u_vc_unique_-";
 
-/// A callback receiving an emitted image's key and original pixel blob.
-pub type ImageObserver<'a> = dyn Fn(&str, &ImageBlob) + 'a;
+/// The source used by an emitted SVG image.
+pub enum ImageSource<'a> {
+    Pixels(&'a ImageBlob),
+    External { link: &'a LinkInfo, blob: Option<&'a ImageBlob> },
+}
 
-pub(crate) fn export(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, observe: Option<&ImageObserver<'_>>) -> Output {
+/// A callback receiving the drawing document, image key and emitted source.
+pub type ImageSourceObserver<'a> = dyn Fn(&Document, &str, ImageSource<'_>) + 'a;
+
+pub(crate) fn export(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, observe: Option<&ImageSourceObserver<'_>>) -> Output {
     vectorcraft_doc::symbol_overrides::with_source_inks(|| export_scoped(doc, opts, native, observe))
 }
 
-fn export_scoped(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, observe: Option<&ImageObserver<'_>>) -> Output {
+fn export_scoped(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, observe: Option<&ImageSourceObserver<'_>>) -> Output {
     // Live geometry effects (Roughen, Warp, Offset Path, Effect → Pathfinder…) export as their result.
     // An instance of a symbol whose art has such effects is written as that art placed by the
     // instance and then baked, as the canvas draws it; other symbols keep one `<symbol>` def.
@@ -109,7 +115,7 @@ fn physical_num(v: f64) -> String {
 
 /// `doc` as SVG with `opts`, the native file `native` embedded for Preserve Editing, its generated
 /// ids starting with `id_prefix`.
-fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix: &str, observe_image: Option<&ImageObserver<'_>>) -> Output {
+fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix: &str, observe_image: Option<&ImageSourceObserver<'_>>) -> Output {
     let rect = opts
         .artboard
         .and_then(|i| doc.artboards.get(i))
@@ -302,7 +308,9 @@ fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix:
 /// component bits, since its midtones are tints in that model.
 type ColorizedKey = (String, u32, u32, Option<[u8; 3]>, bool, Option<[u32; 5]>);
 
-type SharedImageKey = (String, u32, u32, Option<String>);
+// Shared external images must carry the same saved source identity to the observer.
+type SharedImageLink = (String, Option<String>, BTreeMap<String, String>);
+type SharedImageKey = (String, u32, u32, Option<SharedImageLink>);
 
 struct Writer<'a> {
     doc: &'a Document,
@@ -352,7 +360,7 @@ struct Writer<'a> {
     id_prefix: &'a str,
     /// Image files the SVG links to ([`ImageMode::Link`]).
     linked: Vec<LinkedImage>,
-    observe_image: Option<&'a ImageObserver<'a>>,
+    observe_image: Option<&'a ImageSourceObserver<'a>>,
     /// The transform of the symbol instances written out as their own art around the object
     /// being written (document space; identity outside them and in symbol defs).
     instance_xf: Affine,

@@ -494,6 +494,92 @@ fn svg_link_export_verifies_dcs_sidecars_at_every_placement_depth() {
 }
 
 #[test]
+fn svg_link_export_verifies_sidecars_of_full_dcs_images() {
+    let dir = temp_dir("svg-full-dcs-plates");
+    let main = b"%!PS-Adobe-2.0 EPSF-1.2\n%%BoundingBox: 0 0 20 10\n%%CyanPlate: pic.C\n%%EndComments\nshowpage\n";
+    let eps = write(&dir, "pic.eps", main);
+    let original = plate_eps([0, 255, 255, 255]);
+    let plate = write(&dir, "pic.C", original.as_bytes());
+    let mut s = session();
+    let placed = s.execute("file.place", &json!({"path": eps, "at": [200, 150]})).unwrap();
+    let NodeKind::Image(image) = image_of(&s, &placed["ids"][0]).kind else { not_an_image() };
+    let blob = &s.doc().unwrap().doc.images[&image.key];
+    assert!(!blob.is_proxy() && !blob.plate_files().is_empty());
+    let saved = dir.join("card.vectorcraft");
+    let contents =
+        vectorcraft_format::save_with(&s.doc().unwrap().doc, &vectorcraft_format::SaveOptions { include_linked: true, ..Default::default() })
+            .unwrap();
+    std::fs::write(&saved, contents).unwrap();
+    let mut parent = session();
+    parent.execute("file.place", &json!({"path": saved, "at": [200, 150]})).unwrap();
+    let export = |s: &mut Session| {
+        let svg = s.execute("document.serialize", &json!({"format": "svg", "images": "link"})).unwrap();
+        assert!(svg["text"].as_str().unwrap().contains(&vectorcraft_svg::xml_escape(&eps)));
+        svg["warnings"].to_string().contains("changed or unverifiable linked image source")
+    };
+    for (sidecar, verified) in [(Some(original.clone()), true), (None, false), (Some(plate_eps([255, 0, 255, 255])), false), (Some(original), true)] {
+        if let Some(bytes) = sidecar {
+            write(&dir, "pic.C", bytes.as_bytes());
+        } else {
+            std::fs::remove_file(&plate).unwrap();
+        }
+        assert_eq!(!export(&mut s), verified);
+        assert_eq!(!export(&mut parent), verified);
+    }
+}
+
+#[test]
+fn svg_link_export_checks_the_saved_source_of_each_written_dcs_image() {
+    let dir = temp_dir("svg-dcs-source-identity");
+    let main = b"%!PS-Adobe-2.0 EPSF-1.2\n%%BoundingBox: 0 0 20 10\n%%CyanPlate: pic.C\n%%EndComments\nshowpage\n";
+    let eps = write(&dir, "pic.eps", main);
+    write(&dir, "pic.C", plate_eps([0, 255, 255, 255]).as_bytes());
+    let mut s = session();
+    let visible = s.doc().unwrap().doc.layers[0].id.0;
+    let hidden = s.execute("layer.new", &json!({"top": true})).unwrap()["id"].as_u64().unwrap();
+    s.execute("layer.setCurrent", &json!({"id": hidden})).unwrap();
+    let stale = s.execute("file.place", &json!({"path": eps, "at": [200, 150]})).unwrap();
+    s.execute("layer.setProps", &json!({"id": hidden, "visible": false})).unwrap();
+
+    write(&dir, "pic.eps", &[main.as_slice(), b"% Changed comment\n"].concat());
+    s.execute("layer.setCurrent", &json!({"id": visible})).unwrap();
+    let verified = s.execute("file.place", &json!({"path": eps, "at": [200, 150]})).unwrap();
+    let old = image_of(&s, &stale["ids"][0]);
+    let new = image_of(&s, &verified["ids"][0]);
+    let (NodeKind::Image(old), NodeKind::Image(new)) = (&old.kind, &new.kind) else { not_an_image() };
+    assert_eq!(old.key, new.key, "both placements share their stored TIFF");
+    assert_ne!(old.link.as_ref().unwrap().hash, new.link.as_ref().unwrap().hash);
+
+    let export = |s: &mut Session, hidden| {
+        let svg = s.execute("document.serialize", &json!({"format": "svg", "images": "link", "hiddenLayers": hidden})).unwrap();
+        assert!(svg["text"].as_str().unwrap().contains(&vectorcraft_svg::xml_escape(&eps)));
+        svg["warnings"].to_string()
+    };
+    let warning = "changed or unverifiable linked image source";
+    let warnings = export(&mut s, false);
+    assert!(!warnings.contains(warning), "{warnings}");
+    assert!(export(&mut s, true).contains(warning), "including the stale image reports its failed check");
+}
+
+#[test]
+fn svg_link_export_skips_sidecar_warnings_for_rasterized_full_dcs_images() {
+    let dir = temp_dir("svg-rasterized-full-dcs");
+    let main = b"%!PS-Adobe-2.0 EPSF-1.2\n%%BoundingBox: 0 0 20 10\n%%CyanPlate: pic.C\n%%EndComments\nshowpage\n";
+    let eps = write(&dir, "pic.eps", main);
+    let plate = write(&dir, "pic.C", plate_eps([0, 255, 255, 255]).as_bytes());
+    let mut s = session();
+    let placed = s.execute("file.place", &json!({"path": eps, "at": [200, 150]})).unwrap();
+    let group = s.execute("object.group", &json!({"ids": placed["ids"]})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "rasterize", "ids": [group["id"]]})).unwrap();
+    std::fs::remove_file(&plate).unwrap();
+
+    let svg = s.execute("document.serialize", &json!({"format": "svg", "images": "link"})).unwrap();
+    assert!(!svg["text"].as_str().unwrap().contains(&vectorcraft_svg::xml_escape(&eps)));
+    assert!(svg["linked"].as_array().is_some_and(|files| !files.is_empty()));
+    assert!(!svg["warnings"].to_string().contains("changed or unverifiable linked image source"), "{}", svg["warnings"]);
+}
+
+#[test]
 fn printing_recovers_alternate_dcs_plates_after_paste_renames() {
     let dir = temp_dir("print-pasted-ink");
     let eps = two_plates();

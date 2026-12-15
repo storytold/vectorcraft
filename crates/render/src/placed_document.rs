@@ -676,14 +676,40 @@ fn read_placed(p: &PlacedDocument, blob: &ImageBlob) -> Option<Arc<vectorcraft_d
     read_placed_at_depth(p, blob, depth())
 }
 
-/// Resolve the full art for exact bitmap drawing at this placement depth.
-pub fn read_placed_at_depth(p: &PlacedDocument, blob: &ImageBlob, depth: usize) -> Option<Arc<vectorcraft_doc::placed_document::ReadDocument>> {
+fn read_placed_at_depth(p: &PlacedDocument, blob: &ImageBlob, depth: usize) -> Option<Arc<vectorcraft_doc::placed_document::ReadDocument>> {
     let full = match depth {
         0 => vectorcraft_doc::placed_document::full_bytes_cached(p, blob),
         d if d < MAX_DEPTH => vectorcraft_doc::placed_document::full_bytes(p, blob),
         _ => None,
     };
     full.and_then(|bytes| vectorcraft_doc::placed_document::read(p, &bytes))
+}
+
+/// The art selected for exact bitmap drawing of a placement.
+pub enum ExactPlacedArt {
+    Document { read: Arc<vectorcraft_doc::placed_document::ReadDocument>, saved_preview: bool },
+    Preview(Box<vectorcraft_doc::ImageObject>),
+}
+
+/// Resolve the art that exact bitmap drawing uses, including saved previews.
+pub fn exact_placed_art(p: &PlacedDocument, blob: &ImageBlob, depth: usize) -> Option<ExactPlacedArt> {
+    placed_art(p, blob, depth, || None)
+}
+
+fn placed_art(
+    p: &PlacedDocument,
+    blob: &ImageBlob,
+    depth: usize,
+    read_again: impl FnOnce() -> Option<Arc<vectorcraft_doc::placed_document::ReadDocument>>,
+) -> Option<ExactPlacedArt> {
+    if let Some(read) = read_placed_at_depth(p, blob, depth).or_else(read_again) {
+        return Some(ExactPlacedArt::Document { read, saved_preview: false });
+    }
+    if blob.is_proxy() {
+        p.preview_image(&blob.bytes).map(|im| ExactPlacedArt::Preview(Box::new(im)))
+    } else {
+        vectorcraft_doc::placed_document::read_saved_preview(p, blob).map(|read| ExactPlacedArt::Document { read, saved_preview: true })
+    }
 }
 
 /// The mean scale of `a`.
@@ -780,20 +806,10 @@ impl Renderer {
             }
             bytes.and_then(|b| vectorcraft_doc::placed_document::read(p, &b))
         };
-        let saved_preview = || {
-            if blob.is_proxy() {
-                return None;
-            }
-            vectorcraft_doc::placed_document::read_saved_preview(p, blob)
-        };
-        let Some(e) = read_placed(p, blob).or_else(read_again).or_else(saved_preview) else {
-            // Only the preview: drawn scaled into the box.
-            if blob.is_proxy()
-                && let Some(im) = p.preview_image(&blob.bytes)
-            {
-                self.draw_image(ctx, f, &im, None);
-            }
-            return;
+        let e = match placed_art(p, blob, depth(), read_again) {
+            Some(ExactPlacedArt::Document { read, .. }) => read,
+            Some(ExactPlacedArt::Preview(im)) => return self.draw_image(ctx, f, &im, None),
+            None => return,
         };
         let Some(m) = p.art_xf(e.frame) else { return };
         let k = mean_scale(m);

@@ -16,7 +16,7 @@ use super::super::fileio::{self, RasterImage};
 use super::super::{EngineError, Result};
 
 /// The largest plate file read (bytes).
-const MAX_PLATE_FILE: u64 = 1 << 30;
+pub(in crate::cmd) const MAX_PLATE_FILE: u64 = 1 << 30;
 
 /// What refuses to open or embed a DCS file.
 pub(crate) const LINK_ONLY: &str = "DCS files can only be placed linked: use File › Place with Link on";
@@ -142,7 +142,9 @@ fn plate_file(main: Option<&str>, name: &str, files: &mut Vec<PlateFile>) -> std
         Some((size, _)) if size > MAX_PLATE_FILE => Err(format!("`{base}` is larger than {} MB", MAX_PLATE_FILE >> 20)),
         Some((size, modified)) => {
             let limit = MAX_PLATE_FILE as usize;
-            let bytes = fileio::with_read_limit(limit, || fileio::read_file(&path)).map_err(|e| e.to_string())?;
+            let bytes = fileio::with_read_limit(limit, || fileio::read_file(&path))
+                .inspect_err(|_| super::super::links::watch_output_read_failure(&path, MAX_PLATE_FILE))
+                .map_err(|e| e.to_string())?;
             if bytes.len() as u64 != size || fileio::file_stamp(&path) != Some((size, modified)) {
                 return Err(format!("{base} changed while reading its plate"));
             }

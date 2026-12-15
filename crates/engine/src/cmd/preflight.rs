@@ -28,7 +28,18 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 impl Session {
-    /// Refresh the desktop Preflight panel using external plate fingerprints from the link worker.
+    /// Snapshot cached print sources for content verification on the panel's job runner.
+    pub fn preflight_print_link_check(&mut self) -> Option<impl FnOnce() + Send + use<>> {
+        self.preflight_print_art.start_link_check()
+    }
+
+    /// Invalidate the cached print report's artwork when its worker finds changed content.
+    pub fn poll_preflight_print_links(&mut self) -> bool {
+        self.preflight_print_art.poll_link_check()
+    }
+
+    /// Refresh the desktop panel using its cached print artwork and the link worker's plate checks.
+    /// Cached print sources are checked by metadata here and by fingerprint in the panel's job.
     pub fn preflight_panel_report(&mut self, p: &Value) -> Result<Value> {
         self.plate_scan_requested = true;
         let checks = if let Some(checks) = self.scanned_plate_links() {

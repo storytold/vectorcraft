@@ -233,6 +233,7 @@ fn preview(s: &mut Session, p: &Value) -> Result<Value> {
 #[derive(Default)]
 pub struct PreviewArtCache {
     prepared: Option<CachedPreviewArt>,
+    link_check: Option<std::sync::mpsc::Receiver<bool>>,
 }
 
 struct CachedPreviewArt {
@@ -242,7 +243,7 @@ struct CachedPreviewArt {
     layers: PrintLayers,
     changed_plates: BTreeSet<vectorcraft_doc::NodeId>,
     art: Arc<Document>,
-    files: super::links::OutputFiles,
+    files: Arc<super::links::OutputFiles>,
 }
 
 impl CachedPreviewArt {
@@ -254,26 +255,57 @@ impl CachedPreviewArt {
 impl PreviewArtCache {
     pub(crate) fn forget_document(&mut self, uid: u64) {
         if self.prepared.as_ref().is_some_and(|art| art.document.0 == uid) {
-            self.prepared = None;
+            self.clear();
         }
     }
 
     /// Drop the prepared artwork if any file its recovery depended on changed.
     pub fn invalidate_changed_links(&mut self, state: Option<&crate::DocState>) -> bool {
-        self.invalidate_links(state, false)
-    }
-
-    /// Before accepting a print job, check the contents read while preparing the preview.
-    pub fn verify_links_for_submission(&mut self, state: Option<&crate::DocState>) -> bool {
-        self.invalidate_links(state, true)
-    }
-
-    fn invalidate_links(&mut self, state: Option<&crate::DocState>, verify_contents: bool) -> bool {
-        let changed = self.prepared.as_ref().zip(state).is_some_and(|(art, state)| {
-            art.document == (state.uid, state.revision) && (!art.matches_document(state) || art.files.changed(verify_contents))
-        });
+        let changed =
+            self.prepared.as_ref().zip(state).is_some_and(|(art, state)| {
+                art.document == (state.uid, state.revision) && (!art.matches_document(state) || art.files.changed(false))
+            });
         if changed {
-            self.prepared = None;
+            self.clear();
+        }
+        changed
+    }
+
+    /// Snapshot the prepared preview's file checks so the dialog can run them off its UI thread.
+    pub fn submission_link_check(&self) -> Option<impl FnOnce() -> bool + Send + use<>> {
+        let files = self.prepared.as_ref()?.files.clone();
+        let scope = crate::file_access::ScopeHandle::capture();
+        (!files.is_empty()).then_some(move || scope.run(|| files.changed(true)))
+    }
+
+    /// Drop the artwork and any pending check of that snapshot.
+    pub fn clear(&mut self) {
+        self.prepared = None;
+        self.link_check = None;
+    }
+
+    pub(super) fn start_link_check(&mut self) -> Option<impl FnOnce() + Send + use<>> {
+        if self.link_check.is_some() {
+            return None;
+        }
+        let check = self.submission_link_check()?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.link_check = Some(rx);
+        Some(move || {
+            let _ = tx.send(check());
+        })
+    }
+
+    pub(super) fn poll_link_check(&mut self) -> bool {
+        let Some(rx) = &self.link_check else { return false };
+        let changed = match rx.try_recv() {
+            Ok(changed) => changed,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => false,
+        };
+        self.link_check = None;
+        if changed {
+            self.clear();
         }
         changed
     }
@@ -281,6 +313,11 @@ impl PreviewArtCache {
     #[cfg(test)]
     pub(crate) fn prepared_art(&self) -> Option<Arc<Document>> {
         self.prepared.as_ref().map(|art| art.art.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assume_current_link_stamps(&mut self) {
+        Arc::make_mut(&mut self.prepared.as_mut().unwrap().files).assume_current_stamps();
     }
 
     /// Whether an external file can change the prepared artwork.
@@ -298,6 +335,7 @@ impl PreviewArtCache {
         }
         let (art, files) = super::links::OutputFiles::capture(|| full_print_art(state, layers));
         let art = Arc::new(art);
+        self.link_check = None;
         self.prepared = Some(CachedPreviewArt {
             document: (state.uid, state.revision),
             path: state.path.clone(),
@@ -305,22 +343,24 @@ impl PreviewArtCache {
             layers,
             changed_plates: changed_plates.clone(),
             art: art.clone(),
-            files,
+            files: Arc::new(files),
         });
         art
     }
 }
 
 /// The print preview and the prepared artwork used for its sheet layout.
-pub fn preview_with_art(s: &Session, p: &Value, cache: &mut PreviewArtCache) -> Result<(Value, Arc<Document>)> {
+pub type PreviewArtwork = (Value, Arc<Document>);
+
+pub fn preview_with_art(s: &Session, p: &Value, cache: &mut PreviewArtCache) -> Result<PreviewArtwork> {
     let (preview, files) = super::links::OutputFiles::capture(|| preview_layout(s, p, Some(cache)));
     if let Some(art) = &mut cache.prepared {
-        art.files.include(files);
+        Arc::make_mut(&mut art.files).include(files);
     }
     preview
 }
 
-fn preview_layout(s: &Session, p: &Value, cache: Option<&mut PreviewArtCache>) -> Result<(Value, Arc<Document>)> {
+fn preview_layout(s: &Session, p: &Value, cache: Option<&mut PreviewArtCache>) -> Result<PreviewArtwork> {
     const C: &str = "print.preview";
     let state = s.doc()?;
     let doc = &state.doc;
@@ -353,6 +393,13 @@ fn preview_layout(s: &Session, p: &Value, cache: Option<&mut PreviewArtCache>) -
     // Keep the resolved paper and unprintable edges together for preview consumers.
     v["layout"] = json!({"settings": to_json(&laid)?, "imageable": laid.imageable});
     Ok((v, full))
+}
+
+/// Read the paper settings from a preview, including the edges omitted when saving settings.
+pub fn preview_paper_settings(layout: &Value) -> serde_json::Result<PrintSettings> {
+    let mut settings: PrintSettings = serde_json::from_value(layout["settings"].clone())?;
+    settings.imageable = serde_json::from_value(layout["imageable"].clone())?;
+    Ok(settings)
 }
 
 /// Reuse the Print dialog's saved settings and page geometry for production preflight, without
@@ -512,6 +559,10 @@ fn full_print_art(state: &crate::DocState, which: PrintLayers) -> Document {
 }
 
 fn print(s: &mut Session, p: &Value) -> Result<Value> {
+    print_with_art(s, p, None)
+}
+
+pub(crate) fn print_with_art(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Result<Value> {
     vectorcraft_doc::cancel::check()?;
     if let Some(path) = str_param(p, "path") {
         super::fileio::check_not_lossy_overwrite(s.doc()?, path, p, PRINT)?;
@@ -534,7 +585,12 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let state = s.doc()?;
     let doc = &state.doc;
-    let (mut set, ppd) = laid_out(PRINT, preset_or_saved(PRINT, s, doc, p)?)?;
+    let (mut set, ppd) = if let Some((layout, _)) = preview {
+        let settings = preview_paper_settings(&layout["layout"]).map_err(|e| bad(PRINT, e.to_string()))?;
+        (settings, layout.get("ppd").cloned())
+    } else {
+        laid_out(PRINT, preset_or_saved(PRINT, s, doc, p)?)?
+    };
     if postscript {
         // PostScript has no transparency: `flattenerPreset`, else the Advanced preset, else medium.
         let given = str_param(p, "flattenerPreset").filter(|n| !n.trim().is_empty());
@@ -579,7 +635,10 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
             return Ok(json!({ "pages": pv.pages, "format": if postscript { "postscript" } else { "pdf" } }));
         }
     }
-    let full = full_print_art(state, set.print_layers);
+    let full = match preview {
+        Some((_, art)) => Cow::Borrowed(art.as_ref()),
+        None => Cow::Owned(full_print_art(state, set.print_layers)),
+    };
     let _reads = full.use_prepared_placed_reads();
     // The artboards' background colors print behind the art.
     let filled = include_fill.then(|| full.with_artboard_fills(0..full.artboards.len())).flatten();

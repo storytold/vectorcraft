@@ -211,8 +211,12 @@ pub(super) fn encode(doc: &Document, p: &Value, compressed: bool, base: crate::c
     // Draw linked files as vectors when available, or their previews with a warning. Keep
     // that preparation out of the native attachment so missing links remain relinkable.
     let links = opts.images == vectorcraft_svg::ImageMode::Link;
-    let (full, warnings) =
-        if links { crate::cmd::place::document::full_documents_for_svg_links(doc, base) } else { crate::cmd::place::document::full_documents(doc) };
+    let checks = super::super::links::SvgLinkChecks::default();
+    let (full, warnings) = if links {
+        crate::cmd::place::document::full_documents_for_svg_links(doc, base, &checks)
+    } else {
+        crate::cmd::place::document::full_documents(doc)
+    };
     let _reads = full.use_prepared_placed_reads();
     // The artboards' background colors, behind the art (the editing data keeps them as colors).
     let filled = super::export::with_artboard_fills(&full, p, boards.iter().flatten().copied())?;
@@ -232,16 +236,21 @@ pub(super) fn encode(doc: &Document, p: &Value, compressed: bool, base: crate::c
     let mut enc = Encoded { warnings, ..Encoded::default() };
     // One renderer measures the art over every artboard: each 3D solid is built once.
     let mut renderer = vectorcraft_render::Renderer::new();
+    let observe = |source: &Document, key: &str, image: vectorcraft_svg::ImageSource<'_>| match image {
+        vectorcraft_svg::ImageSource::External { link, blob: Some(blob) } => checks.href_written(blob, link),
+        vectorcraft_svg::ImageSource::External { blob: None, .. } => {}
+        vectorcraft_svg::ImageSource::Pixels(blob) => {
+            if let Some(previews) = &previews {
+                previews.image_written(source, key, blob);
+            }
+        }
+    };
+    let observer = links.then_some(&observe as &vectorcraft_svg::ImageSourceObserver<'_>);
     for artboard in boards {
         // A chosen artboard's file holds the art over it (#550) and is named after it (#3544).
         let over = artboard.filter(|_| chosen).and_then(|b| doc.artboards.get(b)).map(|a| super::export::art_over(doc, a.rect, &mut renderer));
         let file = ExportOptions { artboard, artboard_title: chosen, ..opts.clone() };
-        let mut out = if let Some(previews) = &previews {
-            let observe = |key: &str, blob: &vectorcraft_doc::ImageBlob| previews.image_written(key, blob);
-            vectorcraft_svg::export_full_observing_images(over.as_ref().unwrap_or(doc), &file, native.as_deref(), Some(&observe))
-        } else {
-            vectorcraft_svg::export_full(over.as_ref().unwrap_or(doc), &file, native.as_deref())
-        };
+        let mut out = vectorcraft_svg::export_full_observing_image_sources(over.as_ref().unwrap_or(doc), &file, native.as_deref(), observer);
         let bytes = out.take_bytes();
         for l in out.linked {
             if !enc.linked.iter().any(|e| e.name == l.name) {
@@ -256,6 +265,7 @@ pub(super) fn encode(doc: &Document, p: &Value, compressed: bool, base: crate::c
         enc.add_setting_notes(out.setting_notes);
         enc.files.push((artboard, if compressed { vectorcraft_svg::compress_bytes(&bytes) } else { bytes }));
     }
+    checks.warn(&mut enc.warnings);
     if let Some(previews) = previews {
         previews.warn(&mut enc.warnings);
     }

@@ -722,6 +722,21 @@ thread_local! {
     static KNOCKOUT_INTERSECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// The combined offset of visible effects that only translate their input.
+fn print_move(n: &Node) -> Option<Vec2> {
+    n.appearance.effects.iter().filter(|effect| effect.visible).try_fold(Vec2::ZERO, |offset, effect| {
+        if effect.id != "distort.transform" {
+            return None;
+        }
+        let (shift, copies) = vectorcraft_render::effects::transform_move(&effect.params)?;
+        (copies == 0).then_some(offset + shift)
+    })
+}
+
+fn translated_areas<'a>(areas: Option<&'a PrintAreas<'a>>, offset: Option<Vec2>) -> Option<PrintAreas<'a>> {
+    areas.zip(offset).filter(|(_, offset)| *offset != Vec2::ZERO).map(|(areas, offset)| PrintAreas::Translated(offset, areas))
+}
+
 impl<'a> Printed<'a> {
     /// A walk of `d` among its own objects, nothing found yet.
     fn new(d: &'a Document) -> Self {
@@ -820,10 +835,17 @@ impl<'a> Printed<'a> {
         // A layer or group with effects, fills or strokes of its own prints where they paint (moved,
         // shadowed…), drawn from its members' shapes.
         let moved = vectorcraft_render::effects::has_container_appearance(n);
-        let open = !moved && matches!(n.kind, NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. });
+        let container_clip = match &n.kind {
+            NodeKind::Layer { clip, .. } | NodeKind::Group { clip, .. } => Some(*clip),
+            _ => None,
+        };
+        let open = !moved && container_clip == Some(false);
+        let bounds = (!open && (areas.is_some() || container_clip == Some(true)))
+            .then(|| vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), n))
+            .flatten();
         if let Some(a) = areas
             && !open
-            && !self.meets(n, a)
+            && !bounds.is_some_and(|b| a.meets(b))
         {
             // An entirely overset frame paints nothing, but is still a delivery problem. Keep
             // the export walk unchanged; only preflight checks the frame itself in this case.
@@ -846,6 +868,7 @@ impl<'a> Printed<'a> {
             NodeKind::Text(t) => ruby_runs(t),
             _ => HashSet::new(),
         };
+        let own_paint = items.iter().any(|i| !i.paint().is_none());
         let run_patterns = runs.iter().flat_map(|r| match &n.kind {
             NodeKind::Text(t) => Some(drawn_run_paints(t, &ruby, r)),
             _ => None,
@@ -901,7 +924,7 @@ impl<'a> Printed<'a> {
                     }
                 }
             }
-            NodeKind::Image(im) => self.record_image(n.id, im),
+            NodeKind::Image(im) => self.record_image(n.id, &self.d.shown_image(n, im)),
             NodeKind::SymbolInstance { symbol, .. } => self.symbol(symbol),
             NodeKind::PlacedDocument(p) => {
                 if let Some(depth) = self.raster_depth {
@@ -914,15 +937,8 @@ impl<'a> Printed<'a> {
                 // The sheet is in output coordinates, while the placed children are still in
                 // their original positions. Translate the sheet back for simple moves. Other
                 // effects can change the children independently, so keep the outer bounds test.
-                let offset = n.appearance.effects.iter().filter(|effect| effect.visible).try_fold(Vec2::ZERO, |offset, effect| {
-                    if effect.id != "distort.transform" {
-                        return None;
-                    }
-                    let (shift, copies) = vectorcraft_render::effects::transform_move(&effect.params)?;
-                    (copies == 0).then_some(offset + shift)
-                });
-                let shifted =
-                    areas.zip(offset).filter(|(_, offset)| *offset != Vec2::ZERO).map(|(areas, offset)| PrintAreas::Translated(offset, areas));
+                let offset = print_move(n);
+                let shifted = translated_areas(areas, offset);
                 let areas = offset.and(shifted.as_ref().or(areas));
                 let own = std::mem::replace(&mut self.own, false);
                 for art in p.art(n) {
@@ -930,13 +946,17 @@ impl<'a> Printed<'a> {
                 }
                 self.own = own;
             }
-            NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } if !moved => {
-                // Each object prints where it lies, inside the clipping path of a clip group.
-                let clipped = if *clip {
-                    vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), n).map(|bounds| PrintAreas::Clip(bounds, areas))
-                } else {
-                    None
-                };
+            NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } => {
+                let offset = print_move(n);
+                if moved && (own_paint || offset.is_none()) {
+                    self.children(children, None);
+                    return;
+                }
+                let shifted = translated_areas(areas, offset);
+                let areas = shifted.as_ref().or(areas);
+                // The measured bounds include the move. Bring them back to child coordinates
+                // so the clip is intersected before the query is translated to its parent.
+                let clipped = bounds.filter(|_| *clip).map(|bounds| PrintAreas::Clip(bounds + -offset.unwrap_or(Vec2::ZERO), areas));
                 let areas = clipped.as_ref().or(areas);
                 if *clip && let Some((mask, rest)) = children.split_first() {
                     self.node(mask, areas);
@@ -953,12 +973,21 @@ impl<'a> Printed<'a> {
 
     fn rasterized_placement(&mut self, p: &vectorcraft_doc::PlacedDocument, depth: usize) {
         let Some(blob) = self.d.images.get(&p.key) else { return };
-        let Some(read) = vectorcraft_render::placed_document::read_placed_at_depth(p, blob, depth) else { return };
+        use vectorcraft_render::placed_document::{ExactPlacedArt, exact_placed_art};
+
+        let (read, saved_preview) = match exact_placed_art(p, blob, depth) {
+            Some(ExactPlacedArt::Document { read, saved_preview }) => (read, saved_preview),
+            Some(ExactPlacedArt::Preview(_)) => return self.record_rasterized_placed_preview(&p.key, depth),
+            None => return,
+        };
         if p.art_xf(read.frame).is_none_or(|m| {
             let scale = m.determinant().abs().sqrt();
             !scale.is_finite() || scale <= 1e-12
         }) {
             return;
+        }
+        if saved_preview {
+            return self.record_rasterized_placed_preview(&p.key, depth);
         }
         // Exact bitmap drawing enters the file with its own resources and prepared child reads.
         let _reads = read.doc.use_prepared_placed_reads();
@@ -974,6 +1003,18 @@ impl<'a> Printed<'a> {
             let qualified = |key: String| format!("{prefix}{}/{key}", p.key);
             out.images.extend(inside.images.into_iter().map(qualified));
             out.image_read_limit.extend(inside.image_read_limit.into_iter().map(qualified));
+            out.placed.extend(inside.placed.into_iter().map(qualified));
+            out.placed_read_limit.extend(inside.placed_read_limit.into_iter().map(qualified));
+        }
+    }
+
+    fn record_rasterized_placed_preview(&mut self, key: &str, depth: usize) {
+        if let Some(out) = &mut self.fallbacks {
+            if depth >= vectorcraft_doc::placed_document::MAX_DEPTH || self.d.placed_preview_hit_read_limit(key) {
+                out.placed_read_limit.insert(key.to_owned());
+            } else {
+                out.placed.insert(key.to_owned());
+            }
         }
     }
 

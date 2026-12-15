@@ -463,14 +463,33 @@ pub fn export_with_report(doc: &Document, opts: &ExportOptions) -> (String, Vec<
 /// Export a document as SVG plus the image files it links to. `native`: the document in the
 /// native format, embedded when [`ExportOptions::preserve_editing`] is on.
 pub fn export_full(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>) -> Output {
-    export_full_observing_images(doc, opts, native, None)
+    export_full_observing_image_sources(doc, opts, native, None)
 }
 
-pub use export::ImageObserver;
+pub use export::{ImageSource, ImageSourceObserver};
+
+/// A callback receiving an emitted image's key and original pixel blob.
+pub type ImageObserver<'a> = dyn Fn(&str, &vectorcraft_doc::ImageBlob) + 'a;
 
 /// Export SVG with a callback for image objects whose stored pixels the writer uses.
-/// The callback receives the image key and its source blob before conversion or sidecar deduplication.
 pub fn export_full_observing_images(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, observe: Option<&ImageObserver<'_>>) -> Output {
+    let Some(observe) = observe else { return export_full_observing_image_sources(doc, opts, native, None) };
+    let pixels = |_: &Document, key: &str, source: ImageSource<'_>| {
+        if let ImageSource::Pixels(blob) = source {
+            observe(key, blob);
+        }
+    };
+    export_full_observing_image_sources(doc, opts, native, Some(&pixels))
+}
+
+/// Export SVG with a callback for emitted image objects. The callback sees their external href
+/// or their stored pixels before conversion or sidecar deduplication.
+pub fn export_full_observing_image_sources(
+    doc: &Document,
+    opts: &ExportOptions,
+    native: Option<&[u8]>,
+    observe: Option<&ImageSourceObserver<'_>>,
+) -> Output {
     // Type in the document's composite fonts is drawn in them, whether or not an app has the document open.
     let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
     export::export(doc, opts, native, observe)

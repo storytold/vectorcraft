@@ -1110,6 +1110,55 @@ fn a_spot_ink_converted_to_process_is_saved_and_listed_without_a_plate() {
 }
 
 #[test]
+fn print_warnings_follow_a_translated_clipping_group() {
+    use std::sync::Arc;
+
+    use craft_geom::{Affine, Rect};
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::{Appearance, Node, NodeKind};
+
+    use crate::tests_links::{Folder, RED, open, place, png, save, session, write};
+
+    let dir = Folder::new("print-translated-clip");
+    let photo = dir.file("photo.png");
+    let saved = dir.file("job.vectorcraft");
+    write(&photo, &png(600, 300, RED));
+    let mut s = session();
+    let image = place(&mut s, &photo);
+    save(&mut s, &saved);
+    std::fs::remove_file(&photo).unwrap();
+    open(&mut s, &saved);
+    let group = s
+        .edit("Clip the image", |doc, _| {
+            let mut image = doc.remove(image)?;
+            let NodeKind::Image(im) = &mut Arc::make_mut(&mut image).kind else { panic!("expected a linked image") };
+            im.xf = Affine::translate((-195.0, 40.0)) * Affine::scale_non_uniform(20.0 / f64::from(im.width), 20.0 / f64::from(im.height));
+            let path = craft_geom::shapes::rectangle(Rect::new(-200.0, 35.0, -170.0, 65.0));
+            let clip = Arc::new(Node::path(doc.alloc_id(), path, Appearance::basic(Paint::None, Paint::None, 0.0)));
+            let id = doc.alloc_id();
+            doc.insert(doc.default_layer(), usize::MAX, Node::new(id, NodeKind::Group { children: vec![clip, image], clip: true }))?;
+            Ok(id)
+        })
+        .unwrap();
+    let check = |s: &mut Session, visible| {
+        for (command, params, field) in [
+            ("print.preview", json!({}), "warnings"),
+            ("file.print", json!({"format": "pdf"}), "warnings"),
+            ("file.print", json!({"format": "postscript"}), "warnings"),
+            ("document.preflight", json!({"output": "print"}), "outputWarnings"),
+        ] {
+            let warnings = s.execute(command, &params).unwrap()[field].to_string();
+            assert_eq!(warnings.contains("linked image output as its preview"), visible, "{command}: {warnings}");
+        }
+    };
+    check(&mut s, false);
+    s.execute("effect.apply", &json!({"effect": "distort.transform", "ids": [group.0], "params": {"moveH": 250}})).unwrap();
+    check(&mut s, true);
+    s.execute("object.move", &json!({"ids": [image.0], "dx": 45, "dy": 0})).unwrap();
+    check(&mut s, false);
+}
+
+#[test]
 fn print_knockout_warning_excludes_the_gap_between_lower_objects() {
     use crate::tests_links::{Folder, RED, open, place, png, save, session, write};
     use vectorcraft_doc::{Knockout, Node, NodeId, NodeKind};
@@ -1128,30 +1177,39 @@ fn print_knockout_warning_excludes_the_gap_between_lower_objects() {
     save(&mut s, &saved);
     std::fs::remove_file(&photo).unwrap();
     open(&mut s, &saved);
-    s.edit("Make a knockout with disjoint lower objects", |d, _| {
-        let (left, right, silhouette, mut image) = (d.remove(left)?, d.remove(right)?, d.remove(silhouette)?, d.remove(image)?);
-        let NodeKind::Image(im) = &mut std::sync::Arc::make_mut(&mut image).kind else { panic!("expected a linked image") };
-        im.xf = craft_geom::Affine::translate((180.0, 140.0))
-            * craft_geom::Affine::scale_non_uniform(40.0 / f64::from(im.width), 20.0 / f64::from(im.height));
-        let mut shape = Node::group(d.alloc_id(), vec![silhouette, image]);
-        shape.opacity = 0.0;
-        let mut group = Node::group(d.alloc_id(), vec![left, right, std::sync::Arc::new(shape)]);
-        group.knockout = Knockout::On;
-        d.insert(d.default_layer(), usize::MAX, group)?;
-        Ok(())
-    })
-    .unwrap();
+    let shape = s
+        .edit("Make a knockout with disjoint lower objects", |d, _| {
+            let (left, right, silhouette, mut image) = (d.remove(left)?, d.remove(right)?, d.remove(silhouette)?, d.remove(image)?);
+            let NodeKind::Image(im) = &mut std::sync::Arc::make_mut(&mut image).kind else { panic!("expected a linked image") };
+            im.xf = craft_geom::Affine::translate((180.0, 140.0))
+                * craft_geom::Affine::scale_non_uniform(40.0 / f64::from(im.width), 20.0 / f64::from(im.height));
+            let shape_id = d.alloc_id();
+            let mut shape = Node::group(shape_id, vec![silhouette, image]);
+            shape.opacity = 0.0;
+            let mut group = Node::group(d.alloc_id(), vec![left, right, std::sync::Arc::new(shape)]);
+            group.knockout = Knockout::On;
+            d.insert(d.default_layer(), usize::MAX, group)?;
+            Ok(shape_id)
+        })
+        .unwrap();
 
     let warns =
         |s: &mut Session| s.execute("print.preview", &json!({})).unwrap()["warnings"].to_string().contains("linked image output as its preview");
     let in_gap = warns(&mut s);
-    s.edit("Move lower art under the linked image", |d, _| {
-        let n = d.node_mut(right).unwrap();
-        n.transform(craft_geom::Affine::translate((-80.0, 0.0)), vectorcraft_doc::Scaling::default());
-        Ok(())
-    })
-    .unwrap();
+    let move_right = |s: &mut Session, dx| {
+        s.edit("Move lower art", |d, _| {
+            d.node_mut(right).unwrap().transform(craft_geom::Affine::translate((dx, 0.0)), vectorcraft_doc::Scaling::default());
+            Ok(())
+        })
+        .unwrap();
+    };
+    move_right(&mut s, -80.0);
     assert!(!in_gap && warns(&mut s), "only the overlap with lower artwork should warn (gap warned: {in_gap})");
+    move_right(&mut s, 80.0);
+    s.execute("effect.apply", &json!({"effect": "distort.transform", "ids": [shape.0], "params": {"moveH": 15}})).unwrap();
+    assert!(!warns(&mut s), "moving within the gap still leaves the image clear of lower art");
+    s.execute("effect.apply", &json!({"effect": "distort.transform", "ids": [shape.0], "params": {"moveH": 70}})).unwrap();
+    assert!(warns(&mut s), "moving the image over the right object makes its preview matter");
 }
 
 #[test]

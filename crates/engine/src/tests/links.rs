@@ -3314,13 +3314,16 @@ fn svg_link_export_warns_when_effects_rasterize_a_saved_image_preview() {
     let direct = export(&mut s, "svg");
     assert!(svg_text(&direct).contains(&href));
     assert!(!direct["warnings"].to_string().contains(warning));
+    assert!(direct["warnings"].to_string().contains("source that is missing or unreadable"));
 
     s.execute("effect.apply", &json!({"effect": "blur.radial", "ids": [id.0], "params": {"amount": 30, "quality": "draft"}})).unwrap();
     for format in ["svg", "svgz"] {
         let rasterized = export(&mut s, format);
         assert!(!svg_text(&rasterized).contains(&href));
         assert!(rasterized["linked"].as_array().is_some_and(|files| !files.is_empty()));
-        assert!(rasterized["warnings"].to_string().contains(warning), "{}", rasterized["warnings"]);
+        let warnings = rasterized["warnings"].to_string();
+        assert!(warnings.contains(warning), "{warnings}");
+        assert!(!warnings.contains("source that is missing or unreadable"), "{warnings}");
     }
     write(&photo, &original);
     let recovered = export(&mut s, "svg");
@@ -3459,6 +3462,119 @@ fn svg_link_export_warns_when_effects_rasterize_nested_image_previews() {
         assert!(!export(s)["warnings"].to_string().contains(warning));
         std::fs::remove_file(&photo).unwrap();
     }
+}
+
+#[test]
+fn svg_link_export_keeps_verified_relative_paths_in_placements() {
+    let dir = Folder::new("svg-relative-links-in-placement");
+    let a = dir.file("a.png");
+    let b = dir.file("original/b.png");
+    let child = dir.file("original/card.vectorcraft");
+    let moved = dir.file("moved/card.vectorcraft");
+    let relative = dir.file("moved/b.png");
+    let pixels = png(600, 300, RED);
+    write(&a, &pixels);
+    write(&b, &pixels);
+    let mut s = session();
+    let first = place(&mut s, &a);
+    let second = place(&mut s, &b);
+    assert_eq!(image(&s, first).key, image(&s, second).key);
+    save(&mut s, &child);
+    write(&moved, &std::fs::read(&child).unwrap());
+    std::fs::remove_file(&b).unwrap();
+
+    let mut parent = session();
+    place(&mut parent, &moved);
+    let href = |path: &str| format!("xlink:href=\"{}\"", vectorcraft_svg::xml_escape(path));
+    for (replacement, expected) in [(None, false), (Some(png(600, 300, BLUE)), false), (Some(pixels), true)] {
+        if let Some(bytes) = replacement {
+            write(&relative, &bytes);
+        }
+        let svg = svg_text(&parent.execute("document.serialize", &json!({"format": "svg", "images": "link"})).unwrap());
+        assert!(svg.contains(&href(&a)), "{svg}");
+        assert_eq!(svg.contains(&href(&relative)), expected, "{svg}");
+        assert!(!svg.contains(&href(&b)), "{svg}");
+    }
+}
+
+#[test]
+fn svg_link_export_reports_nested_placed_previews_only_when_rasterized_and_written() {
+    let dir = Folder::new("svg-rasterized-nested-placement-preview");
+    let leaf = dir.file("leaf.vectorcraft");
+    let card = dir.file("card.vectorcraft");
+    let mut child = session();
+    child.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 100, "height": 100})).unwrap();
+    save(&mut child, &leaf);
+    let leaf_bytes = std::fs::read(&leaf).unwrap();
+    let mut inner = session();
+    place(&mut inner, &leaf);
+    save(&mut inner, &card);
+
+    let mut outer = session();
+    let id = place(&mut outer, &card);
+    outer.execute("effect.apply", &json!({"effect": "rasterize", "ids": [id.0]})).unwrap();
+    let export = |s: &mut Session| s.execute("document.serialize", &json!({"format": "svg", "images": "link"})).unwrap();
+    let warning = "placed document output as its preview";
+    assert!(!export(&mut outer)["warnings"].to_string().contains(warning));
+    std::fs::remove_file(&leaf).unwrap();
+    let baked = export(&mut outer);
+    assert!(baked["linked"].as_array().is_some_and(|files| !files.is_empty()));
+    assert!(baked["warnings"].to_string().contains(warning), "{}", baked["warnings"]);
+    outer
+        .edit("Hide the rasterized placement", |d, _| {
+            d.node_mut(id).unwrap().visible = false;
+            Ok(())
+        })
+        .unwrap();
+    assert!(!export(&mut outer)["warnings"].to_string().contains(warning));
+    write(&leaf, &leaf_bytes);
+}
+
+#[test]
+fn svg_link_export_checks_the_pixels_shown_by_a_color_mask() {
+    let dir = Folder::new("svg-rasterized-color-mask-preview");
+    let photo = dir.file("photo.png");
+    let saved = dir.file("card.vectorcraft");
+    let mut pixels = image::RgbImage::from_pixel(600, 300, image::Rgb(RED));
+    for (x, _, pixel) in pixels.enumerate_pixels_mut() {
+        if x >= 300 {
+            *pixel = image::Rgb([255; 3]);
+        }
+    }
+    pixels.save(&photo).unwrap();
+    let mut s = session();
+    let id = place(&mut s, &photo);
+    s.execute("addon.image.colorMask", &json!({"background": "colors", "colors": "#ffffff", "contiguous": false, "tolerance": 0, "softness": 0}))
+        .unwrap();
+    let group = s
+        .edit("Group the Color Mask image", |d, _| {
+            let child = d.remove(id)?;
+            let group = d.alloc_id();
+            d.insert(d.default_layer(), usize::MAX, vectorcraft_doc::Node::group(group, vec![child]))?;
+            Ok(group)
+        })
+        .unwrap();
+    s.execute("effect.apply", &json!({"effect": "rasterize", "ids": [group.0]})).unwrap();
+    save(&mut s, &saved);
+    std::fs::remove_file(&photo).unwrap();
+    open(&mut s, &saved);
+    let d = &s.doc().unwrap().doc;
+    let original = image(&s, id);
+    assert!(d.images[&original.key].is_proxy());
+    let shown = d.shown_image(d.node(id).unwrap(), &original);
+    assert!(shown.link.is_none() && !d.images[&shown.key].is_proxy());
+
+    let export = |s: &mut Session| s.execute("document.serialize", &json!({"format": "svg", "images": "link"})).unwrap();
+    let warning = "linked image output as its preview";
+    let masked = export(&mut s);
+    assert!(masked["linked"].as_array().is_some_and(|files| !files.is_empty()));
+    assert!(!masked["warnings"].to_string().contains(warning), "{}", masked["warnings"]);
+    s.edit("Remove the Color Mask", |d, _| {
+        d.node_mut(id).unwrap().extras_mut().color_mask = None;
+        Ok(())
+    })
+    .unwrap();
+    assert!(export(&mut s)["warnings"].to_string().contains(warning));
 }
 
 #[test]

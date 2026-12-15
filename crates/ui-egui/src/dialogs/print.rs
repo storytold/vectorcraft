@@ -129,9 +129,10 @@ struct Open {
     drag_position: Option<egui::Pos2>,
     marks_warning: bool,
     /// The sheet layout and shared artwork for these settings and document.
-    preview: Option<(Stamp, Arc<Result<Preview, String>>)>,
+    preview: Option<(Stamp, ShownPreview)>,
     preview_art: vectorcraft_engine::cmd::print::PreviewArtCache,
     links_checked: Option<crate::print::PpdInstant>,
+    submission: Option<SubmissionCheck>,
     /// Last failed preview with a PPD, retried independently of the metadata read.
     preview_failed: Option<crate::print::PpdInstant>,
     /// The printer row's driver controls, as the dialog was last given them.
@@ -155,9 +156,41 @@ struct Open {
     ppd_failed: Option<crate::print::PpdInstant>,
 }
 
-/// The settings, output format, document (uid, revision), and external PPD state of a cached preview.
-type Stamp = (String, bool, (u64, u64), Option<crate::print::PpdStamp>);
-type Preview = (Value, Arc<vectorcraft_doc::Document>);
+/// The settings, output format, document identity and paths, and external PPD state of a cached preview.
+#[derive(PartialEq)]
+struct Stamp {
+    settings: Value,
+    postscript: bool,
+    document: (u64, u64),
+    ppd: Option<crate::print::PpdStamp>,
+    path: Option<String>,
+    links_from: Option<String>,
+}
+type Preview = vectorcraft_engine::cmd::print::PreviewArtwork;
+type ShownPreview = Arc<Result<Preview, String>>;
+
+struct Submission {
+    preview: ShownPreview,
+    settings: Value,
+    printer: String,
+    direct_pdf: bool,
+    paper: Option<String>,
+}
+
+impl PartialEq for Submission {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.preview, &other.preview)
+            && self.settings == other.settings
+            && self.printer == other.printer
+            && self.direct_pdf == other.direct_pdf
+            && self.paper == other.paper
+    }
+}
+
+struct SubmissionCheck {
+    submission: Submission,
+    changed: mpsc::Receiver<bool>,
+}
 
 /// The document (uid, revision), layers, area and size a picture of the art was made for, and for a plate its ink with
 /// the output and color settings, as JSON, plus composite overprint simulation, the sheet's pixel orientation and copy grid.
@@ -415,6 +448,14 @@ fn ppd_paper_key<'a>(preview: &Value, papers: &'a [Paper]) -> Option<&'a str> {
         .map(|p| p.key.as_str())
 }
 
+fn job_paper<'a>(fields: &DialogFields, preview: &Value, papers: &'a [Paper]) -> Option<&'a str> {
+    if fields.text("ppd.path").is_some_and(|path| !path.trim().is_empty()) {
+        ppd_paper_key(preview, papers)
+    } else {
+        driver_paper_key(fields, papers)
+    }
+}
+
 /// Whether two papers have the same Width and Height, to within half a point.
 fn same_size(a: &Paper, b: &Paper) -> bool {
     (a.width - b.width).abs() <= 0.5 && (a.height - b.height).abs() <= 0.5
@@ -431,8 +472,8 @@ fn same_paper<'a>(old: &Paper, papers: &'a [Paper]) -> Option<&'a Paper> {
 fn settings_with_paper(fields: &DialogFields, papers: &[Paper]) -> Value {
     let mut out = settings(fields);
     if let Some(paper) = printer_paper(fields, papers) {
-        out["width"] = json!(paper.width);
-        out["height"] = json!(paper.height);
+        out["width"] = form::typed_number(paper.width);
+        out["height"] = form::typed_number(paper.height);
     }
     out
 }
@@ -587,6 +628,7 @@ fn start(
         preview: None,
         preview_art: Default::default(),
         links_checked: None,
+        submission: None,
         preview_failed: None,
         driver,
         papers: (printer, papers),
@@ -774,7 +816,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         app.print_dialog.open = Some(open);
         return;
     };
-    if serve(app, ctx, &dialogs, &mut open) {
+    if serve(app, ctx, &dialogs, &mut open, crate::print::PpdInstant::now()) {
         app.print_dialog.open = Some(open);
     }
 }
@@ -800,7 +842,7 @@ fn discovery_valid(p: &mut HostedPrint, mode: PrintMode, pending: bool) {
 }
 
 /// One pass of the pump over the open dialog; false once it has closed.
-fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs, open: &mut Open) -> bool {
+fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs, open: &mut Open, now: crate::print::PpdInstant) -> bool {
     // Setup… looks the printers up again on some systems, so the row shows it once the discovery has ended.
     let setup = has_setup(app) && open.discovery.is_none();
     let Some(mut d) = on(dialogs, |p| {
@@ -829,6 +871,10 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         let _ = dialogs.with(|h| h.take_by_id::<HostedPrint>(open.id));
         return false;
     };
+    // The pump runs after the dialog draws its sheet. Hold that preview before any refresh.
+    let shown = open.preview.as_ref().map(|(_, preview)| preview.clone());
+    let shown_linked = open.preview_art.watches_links();
+    let shown_ppd = open.ppd_stamp.clone();
     marked_preview::prepare_frame(ctx, open, &d.moves);
     for event in std::mem::take(&mut d.events) {
         apply_preset_event(app, dialogs, open, &mut d.settings, event);
@@ -947,13 +993,14 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         announce(ctx, tl!("Finding printers. PDF File and Done are available."), Politeness::Polite);
     }
     if open.document.is_some_and(|document| app.session.active().is_none_or(|st| st.uid != document)) {
+        let submitting = open.submission.take().is_some();
         open.drag_position = None;
         open.marks_warning = false;
         let message = tl!("Return to the original drawing to print it");
         on(dialogs, |p| {
             p.set_sheet(None);
             p.set_message(Some(message.into()));
-            if d.ok.is_some() {
+            if submitting || d.ok.is_some() {
                 p.answer_ok(Err(message.into()));
             }
         });
@@ -990,15 +1037,14 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
             });
         }
     }
-    if let Some(printer) = d.setup
+    if let Some(printer) = &d.setup
         && let Err(e) = app.run("print.printerSetup", json!({ "printer": printer }))
     {
         app.status(e);
     }
     let doc = app.session.active().map_or((0, 0), |s| (s.uid, s.revision));
-    let now = crate::print::PpdInstant::now();
     let submitting = d.ok.as_ref().is_some_and(|answer| matches!(answer.finish, PrintFinish::Print));
-    let links_changed = check_preview_links(app, open, now, submitting);
+    let links_changed = check_preview_links(app, open, now);
     let changed = load_preview(app, open, &d.settings, d.printer == POSTSCRIPT_FILE, doc, now);
     if open.preview_art.watches_links() {
         ctx.request_repaint_after(LINK_RECHECK);
@@ -1006,14 +1052,17 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
     if links_changed && !submitting {
         announce(ctx, tl!("Print preview updated after linked artwork changed.").to_string(), Politeness::Polite);
     }
-    let Some(pv) = open.preview.as_ref().map(|(_, p)| p.clone()) else { return true };
-    let pv = pv.as_ref().as_ref().map(|(layout, _)| layout);
+    let Some(current) = open.preview.as_ref().map(|(_, preview)| preview.clone()) else { return true };
+    let pv = current.as_ref().as_ref().map(|(layout, _)| layout);
     let tiling = serde_json::from_value::<PrintScaling>(d.settings["scaling"].clone()).is_ok_and(PrintScaling::tiles);
     if let (Ok(v), false) = (pv.as_ref(), tiling)
         && let Some(sheet) = v["sheets"].as_array().and_then(|s| s.get(d.sheet.min(s.len().saturating_sub(1))))
     {
         for delta in drags(std::mem::take(&mut d.moves)) {
-            on(dialogs, |p| move_placement(p.fields_mut(), sheet, delta));
+            on(dialogs, |p| {
+                move_placement(p.fields_mut(), sheet, delta);
+                d.settings = settings_of(p);
+            });
         }
     }
     let has_doc = app.session.active().is_some();
@@ -1051,21 +1100,110 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
             }
         });
     }
-    // Physical printing waits until the dialog has applied the discovered list.
-    if links_changed && submitting {
-        on(dialogs, |p| p.answer_ok(Err(tl!("Linked artwork changed. Review the updated preview before printing.").into())));
-    } else if open.mode == PrintMode::Print
-        && discovery_pending
-        && d.ok.as_ref().is_some_and(|answer| {
-            matches!(answer.finish, PrintFinish::Print) && matches!(&answer.settings.destination, Destination::Printer(name) if !is_file(name))
-        })
-    {
-        on(dialogs, HostedPrint::release_ok);
-    } else if let Some(answer) = d.ok {
-        let result = accept(app, open, &answer, &d.name);
-        on(dialogs, |p| p.answer_ok(result.map_err(|e| crate::i18n::message(crate::i18n::current(), &e).into())));
-    }
+    let refreshed_ppd = ppd_changed || shown_ppd != open.ppd_stamp;
+    let shown = if shown_linked || open.preview_art.watches_links() || refreshed_ppd { shown } else { Some(current.clone()) };
+    finish_dialog(app, ctx, dialogs, open, d, (shown, current, links_changed), discovery_pending);
     true
+}
+
+fn finish_dialog(
+    app: &mut VectorcraftApp,
+    ctx: &egui::Context,
+    dialogs: &WindowDialogs,
+    open: &mut Open,
+    d: Drained,
+    (shown, current, links_changed): (Option<ShownPreview>, ShownPreview, bool),
+    discovery_pending: bool,
+) {
+    let reply = |result: Result<(), String>| {
+        on(dialogs, |p| p.answer_ok(result.map_err(|e| crate::i18n::message(crate::i18n::current(), &e).into())));
+    };
+    let review = || tl!("Review the updated preview before printing.").to_string();
+    let linked = || tl!("Linked artwork changed. Review the updated preview before printing.").to_string();
+    let live = |open: &Open| {
+        let (stamp, _) = open.preview.as_ref().filter(|(stamp, _)| stamp.settings == d.settings)?;
+        on(dialogs, |p| submission(app, open, current.clone(), stamp.settings.clone(), &p.state().settings.destination, p.fields())).flatten()
+    };
+    let approved = if let Some(pending) = open.submission.take() {
+        if links_changed {
+            return reply(Err(linked()));
+        }
+        if live(open).as_ref() != Some(&pending.submission) {
+            return reply(Err(review()));
+        }
+        match pending.changed.try_recv() {
+            Ok(false) if !open.preview_art.invalidate_changed_links(app.session.active()) => pending.submission,
+            Ok(_) => {
+                open.preview_art.clear();
+                clear_preview(open);
+                ctx.request_repaint();
+                return reply(Err(linked()));
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                open.submission = Some(pending);
+                return;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => return reply(Err(tl!("Could not verify linked artwork. Try Print again.").into())),
+        }
+    } else {
+        let Some(answer) = d.ok else { return };
+        let mut fields = answer.fields;
+        normalize_ppd(&mut fields, open.ppd.1.as_ref());
+        let settings = settings_with_paper(&fields, &open.papers.1);
+        if open.mode == PrintMode::PresetEditor {
+            return reply(save_preset(app, open, &d.name, settings));
+        }
+        if !matches!(answer.finish, PrintFinish::Print) {
+            let result = app
+                .session
+                .execute("print.preview", &json!({ "settings": settings }))
+                .map_err(|e| e.to_string())
+                .and_then(|_| app.run("print.setup", json!({ "settings": settings })).map(|_| ()));
+            return reply(result);
+        }
+        if discovery_pending && matches!(&answer.settings.destination, Destination::Printer(name) if !is_file(name)) {
+            on(dialogs, HostedPrint::release_ok);
+            return;
+        }
+        if links_changed {
+            return reply(Err(linked()));
+        }
+        let Some(shown) = shown else { return reply(Err(review())) };
+        let Some(request) = submission(app, open, shown, settings, &answer.settings.destination, &fields) else {
+            return reply(Err(tl!("Can't print these settings: see the Summary").into()));
+        };
+        if live(open).as_ref() != Some(&request) {
+            return reply(Err(review()));
+        }
+        if let Some(check) = open.preview_art.submission_link_check() {
+            let (tx, changed) = mpsc::channel();
+            let repaint = ctx.clone();
+            app.jobs().spawn(
+                "print-link-check",
+                Box::new(move || {
+                    let _ = tx.send(check());
+                    repaint.request_repaint();
+                }),
+            );
+            open.submission = Some(SubmissionCheck { submission: request, changed });
+            announce(ctx, tl!("Checking linked artwork before printing.").to_string(), Politeness::Polite);
+            return;
+        }
+        request
+    };
+    if !open.ppd.0.is_empty() {
+        // The regular poll may still hold a digest from before a same-metadata rewrite.
+        let mut watch = crate::print::PpdWatch::default();
+        let current_ppd = watch.stamp(&open.ppd.0);
+        let preview_ppd = open.preview.as_ref().and_then(|(stamp, _)| stamp.ppd.as_ref());
+        if current_ppd.as_ref() != preview_ppd || !current_ppd.as_ref().is_some_and(crate::print::PpdStamp::was_read) {
+            open.ppd_watch = watch;
+            clear_preview(open);
+            ctx.request_repaint();
+            return reply(Err(review()));
+        }
+    }
+    reply(accept(app, open, approved));
 }
 
 fn marks_warning() -> &'static str {
@@ -1103,22 +1241,26 @@ fn normalize_ppd(fields: &mut DialogFields, ppd: Option<&Result<Value, String>>)
 /// Poll linked-file metadata between submission checks of the prepared artwork's contents.
 const LINK_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
 
-fn check_preview_links(app: &VectorcraftApp, open: &mut Open, now: crate::print::PpdInstant, force: bool) -> bool {
-    if !force && open.links_checked.is_some_and(|at| now.saturating_duration_since(at) < LINK_RECHECK) {
+fn check_preview_links(app: &VectorcraftApp, open: &mut Open, now: crate::print::PpdInstant) -> bool {
+    if open.links_checked.is_some_and(|at| now.saturating_duration_since(at) < LINK_RECHECK) {
         return false;
     }
     open.links_checked = Some(now);
-    let changed = if force {
-        open.preview_art.verify_links_for_submission(app.session.active())
-    } else {
-        open.preview_art.invalidate_changed_links(app.session.active())
-    };
+    let changed = open.preview_art.invalidate_changed_links(app.session.active());
     if changed {
-        open.preview = None;
-        open.art = None;
-        open.marked = None;
+        clear_preview(open);
     }
     changed
+}
+
+fn clear_preview(open: &mut Open) {
+    open.preview = None;
+    clear_preview_textures(open);
+}
+
+fn clear_preview_textures(open: &mut Open) {
+    open.art = None;
+    open.marked = None;
 }
 
 /// Cache the preview for the selected output and retry failed PPD reads independently of metadata.
@@ -1130,8 +1272,16 @@ fn load_preview(
     doc: (u64, u64),
     now: crate::print::PpdInstant,
 ) -> bool {
-    check_preview_links(app, open, now, false);
-    let stamp = (settings.to_string(), postscript, doc, open.ppd_stamp.clone());
+    check_preview_links(app, open, now);
+    let state = app.session.active();
+    let stamp = Stamp {
+        settings: settings.clone(),
+        postscript,
+        document: doc,
+        ppd: open.ppd_stamp.clone(),
+        path: state.and_then(|state| state.path.clone()),
+        links_from: state.and_then(|state| state.links_from.clone()),
+    };
     let has_ppd = settings["ppd"]["path"].as_str().is_some_and(|path| !path.trim().is_empty());
     let changed = open.preview.as_ref().is_none_or(|(s, _)| *s != stamp) || (has_ppd && crate::print::ppd_retry_due(open.preview_failed, now));
     if changed {
@@ -1139,6 +1289,10 @@ fn load_preview(
         let format = if postscript { "postscript" } else { "pdf" };
         let params = json!({ "settings": settings, "format": format });
         let result = vectorcraft_engine::cmd::print::preview_with_art(&app.session, &params, &mut open.preview_art).map_err(|e| e.to_string());
+        let previous_art = open.preview.as_ref().and_then(|(_, p)| p.as_ref().as_ref().ok()).map(|(_, art)| art);
+        if !previous_art.zip(result.as_ref().ok()).is_some_and(|(previous, (_, art))| Arc::ptr_eq(previous, art)) {
+            clear_preview_textures(open);
+        }
         open.preview_failed = (has_ppd && result.is_err()).then_some(now);
         open.preview = Some((stamp, Arc::new(result)));
     }
@@ -1258,52 +1412,49 @@ fn drags(moves: EditEvents<egui::Pos2>) -> Vec<(f64, f64)> {
         .collect()
 }
 
-/// Print, or Done: keep the settings with the document (one undo step when they changed), then print them; settings
-/// that can't print are refused, and the dialog stays open. The preset editor saves the preset under `name` instead.
-fn accept(app: &mut VectorcraftApp, open: &Open, answer: &PrintAnswer, name: &str) -> Result<(), String> {
-    // The answer holds the fields as they were when OK was pressed, which can be before the pump set a printer's
-    // paper's size.
-    let mut fields = answer.fields.clone();
-    normalize_ppd(&mut fields, open.ppd.1.as_ref());
-    let settings = settings_with_paper(&fields, &open.papers.1);
-    if open.mode == PrintMode::PresetEditor {
-        return save_preset(app, open, name, settings);
-    }
-    let (printer, to_file) = match &answer.settings.destination {
-        Destination::Printer(name) if !is_file(name) => (name.as_str(), false),
-        _ => ("", true),
+fn sends_direct_pdf(fields: &DialogFields) -> bool {
+    fields.bool("directPdf").unwrap_or(false)
+}
+
+fn applies_job_paper(app: &VectorcraftApp, printer: &str, fields: &DialogFields) -> bool {
+    !is_file(printer) && !sends_direct_pdf(fields) && app.services.print.as_ref().is_some_and(|s| s.applies_paper())
+}
+
+fn submission(
+    app: &VectorcraftApp,
+    open: &Open,
+    preview: ShownPreview,
+    settings: Value,
+    destination: &Destination,
+    fields: &DialogFields,
+) -> Option<Submission> {
+    let printer = match destination {
+        Destination::Printer(name) => name.clone(),
+        _ => PDF_FILE.to_owned(),
     };
-    let postscript = matches!(&answer.settings.destination, Destination::Printer(name) if name == POSTSCRIPT_FILE);
-    let direct_pdf = answer.fields.bool("directPdf").unwrap_or(false);
-    let applies_paper = !to_file && !direct_pdf && app.services.print.as_ref().is_some_and(|s| s.applies_paper());
-    if matches!(answer.finish, PrintFinish::Print) && applies_paper && (open.papers_pending || open.papers.0 != printer) {
+    let (layout, _) = preview.as_ref().as_ref().ok()?;
+    let paper = applies_job_paper(app, &printer, fields).then(|| job_paper(fields, layout, &open.papers.1)).flatten().map(str::to_owned);
+    Some(Submission { preview, settings, printer, direct_pdf: sends_direct_pdf(fields), paper })
+}
+
+/// Keep the confirmed settings and submit the prepared artwork used by the preview.
+fn accept(app: &mut VectorcraftApp, open: &Open, submission: Submission) -> Result<(), String> {
+    let Submission { preview, settings, printer, direct_pdf, paper } = submission;
+    let preview = preview.as_ref().as_ref().map_err(Clone::clone)?;
+    let to_file = is_file(&printer);
+    if !to_file && !direct_pdf && app.services.print.as_ref().is_some_and(|s| s.applies_paper()) && (open.papers_pending || open.papers.0 != printer)
+    {
         return Err("The printer's paper sizes are still loading; try Print again in a moment.".into());
     }
-    // Laid out first, so a bad range or overlap is refused before anything is kept.
-    let preview = app.session.execute("print.preview", &json!({ "settings": settings })).map_err(|e| e.to_string())?;
     app.run("print.setup", json!({ "settings": settings }))?;
-    match answer.finish {
-        PrintFinish::Print => {
-            let mut job = json!({ "settings": settings, "printer": printer, "toFile": to_file, "directPdf": direct_pdf });
-            if postscript {
-                job["format"] = json!("postscript");
-            }
-            // `paper` is left out when there is none: `file.print` refuses a null one.
-            if applies_paper {
-                let paper = if answer.fields.text("ppd.path").is_some_and(|path| !path.trim().is_empty()) {
-                    ppd_paper_key(&preview, &open.papers.1)
-                } else {
-                    driver_paper_key(&answer.fields, &open.papers.1)
-                };
-                if let Some(paper) = paper {
-                    job["paper"] = json!(paper);
-                }
-            }
-            crate::print::run(app, &job).map(|_| ())
-        }
-        // Done only keeps the settings.
-        _ => Ok(()),
+    let mut job = json!({ "settings": settings, "printer": if to_file { "" } else { &printer }, "toFile": to_file, "directPdf": direct_pdf });
+    if printer == POSTSCRIPT_FILE {
+        job["format"] = json!("postscript");
     }
+    if let Some(paper) = paper {
+        job["paper"] = json!(paper);
+    }
+    crate::print::run_with_preview(app, &job, Some(preview)).map(|_| ())
 }
 
 /// Save Preset (the preset editor's OK): `print.presets.save`, then back to Edit → Print Presets on it.
@@ -2029,6 +2180,238 @@ mod plate_cache_tests {
         let stamp = (st.uid, st.revision);
         load_preview(app, open, settings, false, stamp, crate::print::PpdInstant::now());
         open.preview.as_ref().unwrap().1.as_ref().as_ref().unwrap().0.clone()
+    }
+
+    #[test]
+    fn print_dialog_rebuilds_sheet_textures_after_save_as() {
+        let dir = vectorcraft_testkit::TempDir::new("print-dialog-save-as");
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+        let (source, saved) = super::super::tests_print::linked_print_document(&mut app, &dir);
+        let moved = dir.join("moved");
+        std::fs::create_dir(&moved).unwrap();
+        std::fs::rename(&source, moved.join("photo.png")).unwrap();
+        app.session.execute("document.open", &json!({"path": saved})).unwrap();
+        app.run("file.print", json!({})).unwrap();
+        let mut open = app.print_dialog.open.take().unwrap();
+        let state = app.session.active().unwrap();
+        let stamp = (state.uid, state.revision);
+        let now = crate::print::PpdInstant::now();
+        let plain = json!({});
+        let marked = json!({"marks": {"trim": true}});
+        let warning = "linked image output as its preview";
+        for settings in [&plain, &marked] {
+            assert!(load_preview(&mut app, &mut open, settings, false, stamp, now));
+            let preview = open.preview.as_ref().unwrap().1.clone();
+            let (layout, _) = preview.as_ref().as_ref().unwrap();
+            assert!(layout["warnings"].to_string().contains(warning), "{layout}");
+            print_sheet(&mut app, &mut open, layout, 0, settings).unwrap();
+        }
+        assert!(open.art.is_some() && open.marked.is_some());
+        app.session.execute("document.save", &json!({"path": moved.join("job.vectorcraft")})).unwrap();
+        let state = app.session.active().unwrap();
+        assert_eq!((state.uid, state.revision), stamp);
+        assert!(load_preview(&mut app, &mut open, &marked, false, stamp, now));
+        assert!(open.art.is_none() && open.marked.is_none(), "both textures belonged to the old link base");
+        let preview = open.preview.as_ref().unwrap().1.clone();
+        let (layout, _) = preview.as_ref().as_ref().unwrap();
+        assert!(!layout["warnings"].to_string().contains(warning), "{layout}");
+        assert!(print_sheet(&mut app, &mut open, layout, 0, &marked).is_some());
+        assert!(open.marked.is_some() && !marked_preview::failed(&open));
+    }
+
+    fn serve_print_at(app: &mut VectorcraftApp, now: crate::print::PpdInstant) {
+        let ctx = app.ui_ctx.clone().unwrap();
+        let dialogs = app.dialogs().unwrap();
+        let mut open = app.print_dialog.open.take().unwrap();
+        assert!(serve(app, &ctx, &dialogs, &mut open, now));
+        app.print_dialog.open = Some(open);
+    }
+
+    #[test]
+    fn print_confirmation_requires_review_after_save_as_changes_link_base() {
+        use super::super::tests_print::{confirm, hold_confirmation, is_open, linked_print_document, print_with_manual_jobs, pump};
+
+        let downloads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let captured = downloads.clone();
+        let services = Services {
+            download: Some(Box::new(move |_, _| {
+                captured.set(captured.get() + 1);
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        let (mut app, jobs) = print_with_manual_jobs(services);
+        let dir = vectorcraft_testkit::TempDir::new("print-confirm-save-as");
+        let (source, saved) = linked_print_document(&mut app, &dir);
+        let moved = dir.join("moved");
+        std::fs::create_dir(&moved).unwrap();
+        std::fs::rename(source, moved.join("photo.png")).unwrap();
+        app.session.execute("document.open", &json!({"path": saved})).unwrap();
+        app.run("file.print", json!({})).unwrap();
+        pump(&mut app);
+        let open = app.print_dialog.open.as_mut().unwrap();
+        let prior = open.preview.as_ref().unwrap().1.clone();
+        let warning = "linked image output as its preview";
+        assert!(prior.as_ref().as_ref().unwrap().0["warnings"].to_string().contains(warning));
+        let now = open.links_checked.unwrap();
+
+        let revision = app.session.active().unwrap().revision;
+        app.session.execute("document.save", &json!({"path": moved.join("job.vectorcraft")})).unwrap();
+        assert_eq!(app.session.active().unwrap().revision, revision);
+        hold_confirmation(&mut app);
+        serve_print_at(&mut app, now);
+        assert_eq!(jobs.waiting(), 0, "the replacement preview cannot start verification on the first confirmation");
+        assert_eq!(downloads.get(), 0);
+        assert!(is_open(&app));
+        let current = &app.print_dialog.open.as_ref().unwrap().preview.as_ref().unwrap().1;
+        assert!(!current.as_ref().as_ref().unwrap().0["warnings"].to_string().contains(warning));
+        confirm(&mut app);
+        assert!(jobs.run_next());
+        pump(&mut app);
+        assert_eq!(downloads.get(), 1);
+    }
+
+    #[test]
+    fn print_output_keeps_verified_artwork_after_the_link_changes() {
+        use super::super::tests_print::{print_with_manual_jobs, pump, reopen_linked_print_preview};
+
+        let written = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let captured = written.clone();
+        let services = Services {
+            download: Some(Box::new(move |_, bytes| {
+                captured.borrow_mut().push(bytes.to_vec());
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        let (mut app, _) = print_with_manual_jobs(services);
+        let dir = vectorcraft_testkit::TempDir::new("print-verified-art");
+        let source = reopen_linked_print_preview(&mut app, &dir);
+        app.run("file.print", json!({})).unwrap();
+        pump(&mut app);
+        let open = app.print_dialog.open.as_ref().unwrap();
+        let verified = open.preview.as_ref().unwrap().1.clone();
+        let verified = verified.as_ref().as_ref().unwrap();
+        assert!(!open.preview_art.submission_link_check().unwrap()());
+        // Change the source after verification and the dialog's last freshness gate.
+        std::fs::remove_file(source).unwrap();
+
+        for (format, signature) in [("pdf", &b"%PDF-"[..]), ("postscript", &b"%!PS-Adobe"[..])] {
+            let job = json!({"settings": verified.0["settings"], "format": format, "toFile": true});
+            let reply = crate::print::run_with_preview(&mut app, &job, Some(verified)).unwrap();
+            let warning = "linked image output as its preview";
+            assert!(!reply["warnings"].to_string().contains(warning), "{format} reloaded the source: {reply}");
+            assert!(written.borrow().last().unwrap().starts_with(signature));
+            let live = crate::print::run(&mut app, &job).unwrap();
+            assert!(live["warnings"].to_string().contains(warning), "{format}: {live}");
+        }
+    }
+
+    #[test]
+    fn print_output_keeps_verified_paper_after_the_ppd_changes() {
+        use super::super::tests_print::{print_with_manual_jobs, pump, set};
+
+        let services = Services { download: Some(Box::new(|_, _| Ok(()))), ..Default::default() };
+        let (mut app, _) = print_with_manual_jobs(services);
+        let dir = vectorcraft_testkit::TempDir::new("print-verified-paper");
+        let ppd = dir.join("paper.ppd");
+        std::fs::write(&ppd, "*PPD-Adobe: \"4.3\"\n*PageSize A: \"/PageSize[200 300]\"\n*ImageableArea A: \"10 20 180 280\"\n").unwrap();
+        app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
+        app.run("file.print", json!({})).unwrap();
+        pump(&mut app);
+        set(&mut app, "ppd.path", json!(ppd));
+        pump(&mut app);
+        let verified = app.print_dialog.open.as_ref().unwrap().preview.as_ref().unwrap().1.clone();
+        let verified = verified.as_ref().as_ref().unwrap();
+        assert_eq!(verified.0["ppd"]["width"], 200.0);
+        std::fs::remove_file(ppd).unwrap();
+        let job = json!({"settings": verified.0["settings"], "format": "postscript", "toFile": true});
+        assert!(crate::print::run(&mut app, &job).is_err(), "a new print resolves the missing PPD");
+        let result = crate::print::run_with_preview(&mut app, &job, Some(verified)).unwrap();
+        assert!(result["pages"].as_u64().is_some_and(|pages| pages > 0), "{result}");
+    }
+
+    #[test]
+    fn print_confirmation_checks_ppd_contents_before_submitting() {
+        assert_ppd_change_requires_review(true);
+    }
+
+    #[test]
+    fn print_confirmation_requires_review_when_the_ppd_preview_refreshes() {
+        assert_ppd_change_requires_review(false);
+    }
+
+    fn assert_ppd_change_requires_review(preserve_metadata: bool) {
+        use super::super::tests_print::{confirm, hold_confirmation, is_open, pump};
+
+        let downloads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let captured = downloads.clone();
+        let services = Services {
+            download: Some(Box::new(move |_, _| {
+                captured.set(captured.get() + 1);
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+        let dir = vectorcraft_testkit::TempDir::new("vc-confirm-ppd");
+        let path = dir.join("fixture.ppd");
+        let ppd = |width| format!("*PPD-Adobe: \"4.3\"\n*PageSize A: \"/PageSize[{width} 800]\"\n");
+        std::fs::write(&path, ppd(600)).unwrap();
+        app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+        app.run("print.setup", json!({"settings": {"ppd": {"path": path}, "autoRotate": false}})).unwrap();
+        app.run("file.print", json!({})).unwrap();
+        pump(&mut app);
+        let open = app.print_dialog.open.as_mut().unwrap();
+        let now = open.links_checked.unwrap();
+        let width = |open: &Open| open.preview.as_ref().unwrap().1.as_ref().as_ref().unwrap().0["sheets"][0]["width"].as_f64().unwrap();
+        let original = width(open);
+
+        std::fs::write(&path, if preserve_metadata { ppd(900) } else { ppd(1000) }).unwrap();
+        if preserve_metadata {
+            // Model a rewrite that the periodic metadata poll cannot distinguish.
+            open.ppd_stamp = open.ppd_watch.hold_digest(path.to_str().unwrap());
+            open.preview.as_mut().unwrap().0.ppd = open.ppd_stamp.clone();
+        }
+        hold_confirmation(&mut app);
+        serve_print_at(&mut app, now);
+        assert_eq!(downloads.get(), 0, "a PPD rewrite needs review before submission (preserved metadata: {preserve_metadata})");
+        assert!(is_open(&app));
+        pump(&mut app);
+        assert!(width(app.print_dialog.open.as_ref().unwrap()) > original);
+        confirm(&mut app);
+        assert_eq!(downloads.get(), 1, "confirming the new preview prints it");
+    }
+
+    #[test]
+    fn print_dialog_rechecks_links_after_the_worker_finishes() {
+        use super::super::tests_print::{confirm, is_open, print_with_manual_jobs, pump, reopen_linked_print_preview};
+        let downloads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let captured = downloads.clone();
+        let services = Services {
+            download: Some(Box::new(move |_, _| {
+                captured.set(captured.get() + 1);
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        let (mut app, jobs) = print_with_manual_jobs(services);
+        let dir = vectorcraft_testkit::TempDir::new("print-dialog-link-handoff");
+        let source = reopen_linked_print_preview(&mut app, &dir);
+        app.run("file.print", json!({})).unwrap();
+        pump(&mut app);
+        confirm(&mut app);
+        assert!(jobs.run_next());
+        std::fs::remove_file(&source).unwrap();
+        let now = app.print_dialog.open.as_ref().unwrap().links_checked.unwrap();
+        serve_print_at(&mut app, now);
+        assert_eq!(downloads.get(), 0, "a file changed after the check, within the metadata polling interval");
+        assert!(is_open(&app));
+        pump(&mut app);
+        confirm(&mut app);
+        assert!(jobs.run_next());
+        pump(&mut app);
+        assert_eq!(downloads.get(), 1, "confirming the new preview prints it");
     }
 
     const LINKED_INK: &str = "Recovered Press Spot";

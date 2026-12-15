@@ -81,13 +81,17 @@ pub(super) fn pump(app: &mut VectorcraftApp) {
 
 /// Presses the topmost dialog's default button (Print, or Done when `choice` says so), then runs its answer.
 pub(super) fn confirm(app: &mut VectorcraftApp) {
+    hold_confirmation(app);
+    // The held OK is answered in the first frame and the dialog closes in the second.
+    pump(app);
+    pump(app);
+}
+
+pub(super) fn hold_confirmation(app: &mut VectorcraftApp) {
     let ctx = ctx(app);
     let (id, _) = top(app).expect("a dialog is open");
     // A refused answer is read from the dialog staying open.
     let _ = app.dialogs().expect("a window host").with(|host| host.confirm_by_id(&ctx, id));
-    // The held OK is answered in the first frame and the dialog closes in the second.
-    pump(app);
-    pump(app);
 }
 
 /// One control request, answered as the control channel answers it: at once, or, for synthetic input (`ui.text`,
@@ -1258,7 +1262,7 @@ fn submit_copy_job(sent: &Copies, job: &PrintJob) -> Result<String, String> {
     Ok("Sent".into())
 }
 
-fn linked_print_document(app: &mut VectorcraftApp, dir: &vectorcraft_testkit::TempDir) -> (std::path::PathBuf, std::path::PathBuf) {
+pub(super) fn linked_print_document(app: &mut VectorcraftApp, dir: &vectorcraft_testkit::TempDir) -> (std::path::PathBuf, std::path::PathBuf) {
     let source = dir.join("photo.png");
     let saved = dir.join("print.vectorcraft");
     image::RgbaImage::from_pixel(600, 300, image::Rgba([180, 20, 40, 255])).save(&source).unwrap();
@@ -1267,6 +1271,15 @@ fn linked_print_document(app: &mut VectorcraftApp, dir: &vectorcraft_testkit::Te
     assert_eq!(placed["linked"], true);
     app.session.execute("document.save", &json!({"path": saved})).unwrap();
     (source, saved)
+}
+
+pub(super) fn reopen_linked_print_preview(app: &mut VectorcraftApp, dir: &vectorcraft_testkit::TempDir) -> std::path::PathBuf {
+    let (source, saved) = linked_print_document(app, dir);
+    let bytes = std::fs::read(&source).unwrap();
+    std::fs::remove_file(&source).unwrap();
+    app.session.execute("document.open", &json!({"path": saved})).unwrap();
+    std::fs::write(&source, bytes).unwrap();
+    source
 }
 
 #[test]
@@ -1307,6 +1320,143 @@ fn a_sent_print_shows_a_warning_when_linked_art_uses_its_preview() {
         }
         assert_eq!(sent.lock().unwrap().len(), 2);
     }
+}
+
+pub(super) fn print_with_manual_jobs(services: Services) -> (VectorcraftApp, std::sync::Arc<craft::host::ManualJobs>) {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    let jobs = std::sync::Arc::new(craft::host::ManualJobs::new());
+    app.host = std::sync::Arc::new(craft::host::Host::builder(app.host.app().clone()).i18n(crate::i18n::shared()).jobs(jobs.clone()).build());
+    (app, jobs)
+}
+
+#[test]
+fn dialog_submits_only_after_checking_the_current_linked_preview() {
+    let written = Written::default();
+    let captured = written.clone();
+    let services = Services {
+        download: Some(Box::new(move |name, bytes| {
+            captured.borrow_mut().push((name.into(), bytes.to_vec()));
+            Ok(())
+        })),
+        ..Default::default()
+    };
+    let (mut app, jobs) = print_with_manual_jobs(services);
+    let dir = vectorcraft_testkit::TempDir::new("print-link-verification");
+    let source = reopen_linked_print_preview(&mut app, &dir);
+
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    confirm(&mut app);
+    assert!(written.borrow().is_empty(), "Print waits for the background check");
+    assert_eq!(jobs.waiting(), 1);
+    set(&mut app, "copies", json!(2));
+    pump(&mut app);
+    assert!(jobs.run_next());
+    pump(&mut app);
+    assert!(written.borrow().is_empty(), "a result for older settings cannot print");
+
+    confirm(&mut app);
+    assert_eq!(jobs.waiting(), 1);
+    call(&mut app, "ui.dialog.cancel", json!({}));
+    assert!(jobs.run_next());
+    pump(&mut app);
+    assert!(written.borrow().is_empty(), "closing the dialog discards the pending print");
+
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    confirm(&mut app);
+    std::fs::remove_file(&source).unwrap();
+    assert!(jobs.run_next());
+    pump(&mut app);
+    assert!(written.borrow().is_empty(), "changed links require a new review");
+    pump(&mut app);
+    confirm(&mut app);
+    assert!(jobs.run_next());
+    pump(&mut app);
+    assert_eq!(written.borrow().len(), 1, "the refreshed preview can be accepted");
+}
+
+#[test]
+fn dialog_discards_pending_print_when_driver_bypass_changes() {
+    struct RouteQueue(Rc<RefCell<Vec<bool>>>);
+
+    impl PrintService for RouteQueue {
+        fn printers(&mut self) -> Vec<Printer> {
+            vec![Printer::new("Office").is_default(true)]
+        }
+
+        fn print(&mut self, job: &PrintJob) -> Result<String, String> {
+            self.0.borrow_mut().push(job.direct_pdf);
+            Ok("Sent".into())
+        }
+    }
+
+    let routes = Rc::new(RefCell::new(Vec::new()));
+    let services = Services { print: Some(Box::new(RouteQueue(routes.clone()))), ..Default::default() };
+    let (mut app, jobs) = print_with_manual_jobs(services);
+    let dir = vectorcraft_testkit::TempDir::new("print-dialog-driver-bypass");
+    reopen_linked_print_preview(&mut app, &dir);
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    confirm(&mut app);
+    assert!(jobs.run_next());
+    // Inject the Windows header field so the held-answer behavior can also run on the build host.
+    app.dialogs().unwrap().with(|host| {
+        host.get_mut::<craft::print::ui::HostedPrint>().unwrap().fields_mut().set("directPdf", true);
+    });
+    pump(&mut app);
+    assert!(routes.borrow().is_empty(), "the held answer used the driver before the checkbox changed");
+    assert!(is_open(&app));
+    confirm(&mut app);
+    assert!(jobs.run_next());
+    pump(&mut app);
+    assert_eq!(*routes.borrow(), [true]);
+}
+
+#[test]
+fn dialog_discards_pending_print_when_equal_size_driver_paper_changes() {
+    struct SameSizeQueue(SentPapers);
+
+    impl PrintService for SameSizeQueue {
+        fn applies_paper(&self) -> bool {
+            true
+        }
+
+        fn printers(&mut self) -> Vec<Printer> {
+            vec![Printer::new("Same Size").is_default(true)]
+        }
+
+        fn print(&mut self, job: &PrintJob) -> Result<String, String> {
+            self.0.borrow_mut().push(job.paper.map(str::to_owned));
+            Ok("Sent".into())
+        }
+
+        fn papers(&mut self, _: &str, _: bool) -> Papers {
+            Papers::Ready(
+                ["CR80", "CR80Alt"].map(|key| crate::print::Paper { key: key.into(), label: key.into(), width: 153.0, height: 243.0 }).to_vec(),
+            )
+        }
+    }
+
+    let sent = SentPapers::default();
+    let services = Services { print: Some(Box::new(SameSizeQueue(sent.clone()))), ..Default::default() };
+    let (mut app, jobs) = print_with_manual_jobs(services);
+    let dir = vectorcraft_testkit::TempDir::new("print-dialog-equal-paper");
+    reopen_linked_print_preview(&mut app, &dir);
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "media", json!("printer:CR80"));
+    pump(&mut app);
+    confirm(&mut app);
+    assert!(jobs.run_next());
+    set(&mut app, "media", json!("printer:CR80Alt"));
+    pump(&mut app);
+    assert!(sent.borrow().is_empty(), "the old driver keyword cannot print on the new selection");
+    assert!(is_open(&app));
+    confirm(&mut app);
+    assert!(jobs.run_next());
+    pump(&mut app);
+    assert_eq!(*sent.borrow(), [Some("CR80Alt".into())]);
 }
 
 #[test]

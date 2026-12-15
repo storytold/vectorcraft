@@ -25,12 +25,16 @@ pub(super) struct FlattenReport {
 struct PreviewSources {
     keys: BTreeSet<String>,
     limited: BTreeSet<String>,
+    placed: BTreeSet<String>,
+    placed_limited: BTreeSet<String>,
 }
 
 impl PreviewSources {
     fn extend(&mut self, sources: &Self) {
         self.keys.extend(sources.keys.iter().cloned());
         self.limited.extend(sources.limited.iter().cloned());
+        self.placed.extend(sources.placed.iter().cloned());
+        self.placed_limited.extend(sources.placed_limited.iter().cloned());
     }
 }
 
@@ -43,10 +47,16 @@ struct GeneratedPreview {
 pub(in crate::cmd) struct SvgPreviews {
     generated: BTreeMap<String, GeneratedPreview>,
     written: RefCell<BTreeSet<String>>,
+    direct: RefCell<PreviewSources>,
 }
 
 impl SvgPreviews {
-    pub(in crate::cmd) fn image_written(&self, key: &str, blob: &ImageBlob) {
+    pub(in crate::cmd) fn image_written(&self, doc: &Document, key: &str, blob: &ImageBlob) {
+        if doc.placed_preview_hit_read_limit(key) {
+            self.direct.borrow_mut().placed_limited.insert(key.to_owned());
+        } else if doc.is_placed_preview(key) {
+            self.direct.borrow_mut().placed.insert(key.to_owned());
+        }
         // Placed documents can have keys of their own with the same spelling.
         if let Some(generated) = self.generated.get(key)
             && Arc::ptr_eq(&generated.bytes, &blob.bytes)
@@ -56,7 +66,7 @@ impl SvgPreviews {
     }
 
     pub(in crate::cmd) fn warn(self, warnings: &mut Vec<String>) {
-        let mut sources = PreviewSources::default();
+        let mut sources = self.direct.into_inner();
         for key in self.written.into_inner() {
             if let Some(generated) = self.generated.get(&key) {
                 sources.extend(&generated.sources);
@@ -64,6 +74,8 @@ impl SvgPreviews {
         }
         super::super::links::warn_image_previews(sources.keys.len(), warnings);
         super::super::links::warn_image_preview_limit(sources.limited.len(), warnings);
+        super::super::place::document::warn_placed_previews(sources.placed.len(), warnings);
+        super::super::place::document::warn_placed_preview_limit(sources.placed_limited.len(), warnings);
     }
 }
 
@@ -95,14 +107,19 @@ impl FlattenReport {
     pub fn record_svg_previews(&mut self, doc: &Document, source: &Node, images: &[Node]) {
         let Some(report) = &mut self.svg_previews else { return };
         let (fallbacks, inputs) = super::super::fonts::rasterized_fallbacks(doc, source);
-        let mut sources = PreviewSources { keys: fallbacks.images, limited: fallbacks.image_read_limit };
+        let mut sources = PreviewSources {
+            keys: fallbacks.images,
+            limited: fallbacks.image_read_limit,
+            placed: fallbacks.placed,
+            placed_limited: fallbacks.placed_read_limit,
+        };
         // A staged Rasterize image can itself be drawn into a subsequent effect image.
         for input in inputs {
             if let Some(generated) = report.generated.get(&input) {
                 sources.extend(&generated.sources);
             }
         }
-        if sources.keys.is_empty() && sources.limited.is_empty() {
+        if sources.keys.is_empty() && sources.limited.is_empty() && sources.placed.is_empty() && sources.placed_limited.is_empty() {
             return;
         }
         let sources = Arc::new(sources);

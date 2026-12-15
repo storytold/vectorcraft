@@ -313,7 +313,8 @@ pub(crate) fn read_file_again(p: &PlacedDocument) -> Option<Vec<u8>> {
 
 fn read_linked_file(path: &str) -> Option<Vec<u8>> {
     // One byte over the limit tells a file that is too big, without reading it all.
-    let bytes = fileio::read_file_head(path, MAX_FILE + 1).ok()?;
+    let bytes =
+        fileio::read_file_head(path, MAX_FILE + 1).inspect_err(|_| super::super::links::watch_output_read_failure(path, MAX_FILE as u64)).ok()?;
     (bytes.len() <= MAX_FILE).then_some(bytes)
 }
 
@@ -528,10 +529,14 @@ pub(crate) fn full_documents(d: &Document) -> (Cow<'_, Document>, Vec<String>) {
 }
 
 /// SVG link output resolves readable image paths independently of saved-pixel recovery.
-pub(crate) fn full_documents_for_svg_links<'a>(d: &'a Document, base: LinkBase<'_>) -> (Cow<'a, Document>, Vec<String>) {
+pub(in crate::cmd) fn full_documents_for_svg_links<'a>(
+    d: &'a Document,
+    base: LinkBase<'_>,
+    checks: &super::super::links::SvgLinkChecks,
+) -> (Cow<'a, Document>, Vec<String>) {
     use super::super::links::{OutputArt, output_linked_images};
 
-    let art = OutputArt::AllWithReadableLinks;
+    let art = OutputArt::AllWithReadableLinks(checks);
     let (mut out, mut warnings) = output_linked_images(d, d, base, art);
     recover_placed(&mut out, d, d, base, &mut warnings, (None, PlacementPass::All), art);
     (out, warnings)
@@ -567,7 +572,7 @@ fn recover_placed(
     base: LinkBase<'_>,
     warnings: &mut Vec<String>,
     (remaining, pass): (Option<&Cell<usize>>, PlacementPass<'_>),
-    art: super::super::links::OutputArt,
+    art: super::super::links::OutputArt<'_>,
 ) {
     use super::super::links::{editing_brush_art, use_placed_sources, with_brush_art};
 
@@ -660,7 +665,7 @@ fn recover_placed(
     if !previews.is_empty() {
         let mut limited = staged.limited;
         limited.retain(|key| previews.contains(key));
-        if art.includes_all() {
+        if matches!(art, super::super::links::OutputArt::All) {
             warn_placed_previews(previews.len() - limited.len(), warnings);
             warn_placed_preview_limit(limited.len(), warnings);
         }
@@ -723,7 +728,7 @@ fn load_placed_file(
     preview: &ImageBlob,
     (base, search): (LinkBase<'_>, OutputSearch),
     remaining: Option<&Cell<usize>>,
-    art: super::super::links::OutputArt,
+    art: super::super::links::OutputArt<'_>,
     exhausted: &mut bool,
 ) -> Option<LoadedPlacedFile> {
     let Some(_drawing) = Drawing::enter() else {
@@ -744,7 +749,11 @@ fn load_placed_file(
     // Inspect the saved bytes directly. The canvas loader may have already followed other files.
     let mut opened = opened_document_art(name, (&bytes, None, false), None, p.page(), p.bounding, p.page_box, "draw").ok()?;
     opened.doc.layers.push(Arc::new(group(std::mem::take(&mut opened.nodes), opened.clip)));
-    if !preview.is_proxy() && !opened.doc.images.values().any(ImageBlob::is_proxy) {
+    let needs_images =
+        opened.doc.images.values().any(|blob| {
+            blob.is_proxy() || (matches!(art, super::super::links::OutputArt::AllWithReadableLinks(_)) && !blob.plate_files().is_empty())
+        });
+    if !preview.is_proxy() && !needs_images {
         let mut nested = false;
         super::super::links::with_brush_art(&opened.doc).visit_stored_where(
             |n, mask, symbol_root| art.includes(n, mask, symbol_root),
@@ -765,7 +774,7 @@ fn stage_primary_placements(
     sources: &Document,
     link: &LinkInfo,
     remaining: &Cell<usize>,
-    art: super::super::links::OutputArt,
+    art: super::super::links::OutputArt<'_>,
 ) -> PrimaryPlacements {
     let mut staged = PrimaryPlacements::default();
     let base = LinkBase::file(Some(&link.path));
@@ -787,7 +796,7 @@ fn finish_placed_file(
     base: LinkBase<'_>,
     warnings: &mut Vec<String>,
     remaining: Option<&Cell<usize>>,
-    art: super::super::links::OutputArt,
+    art: super::super::links::OutputArt<'_>,
 ) -> Option<RecoveredFile> {
     use super::super::links::{OutputImageCache, output_linked_images_with_cache};
 

@@ -68,7 +68,9 @@ fn cached(app: &mut VectorcraftApp, ui: &Ui, force: bool) -> Cache {
     let key = Some((uid, revision, o.output, board, o.min_ppi.to_bits()));
     let now = clock(ui.ctx());
     let c = &app.ui.preflight_panel.cache;
-    if force || c.key != key || now - c.at >= RECHECK {
+    let due = force || c.key != key || now - c.at >= RECHECK;
+    let links_changed = app.session.poll_preflight_print_links();
+    if due || links_changed {
         let output = ["pdf", "print", "screen"].get(o.output).copied().unwrap_or("pdf");
         let mut params = json!({ "output": output, "minPpi": o.min_ppi });
         if let Some(i) = board {
@@ -79,6 +81,19 @@ fn cached(app: &mut VectorcraftApp, ui: &Ui, force: bool) -> Cache {
             Err(e) => (Value::Null, Some(e.to_string())),
         };
         app.ui.preflight_panel.cache = Cache { key, at: now, report: Arc::new(report), error };
+    }
+    if due
+        && o.output == 1
+        && let Some(check) = app.session.preflight_print_link_check()
+    {
+        let ctx = ui.ctx().clone();
+        app.jobs().spawn(
+            "preflight-print-link-check",
+            Box::new(move || {
+                check();
+                ctx.request_repaint();
+            }),
+        );
     }
     ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(RECHECK));
     app.ui.preflight_panel.cache.clone()
