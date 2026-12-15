@@ -466,7 +466,7 @@ fn a_failed_send_says_at_least_how_much_of_the_job_had_gone_out() {
 }
 
 #[test]
-fn a_failed_first_write_warns_even_without_confirmed_progress() {
+fn a_send_failure_warns_only_after_a_program_write_was_attempted() {
     use std::io;
     use vectorcraft_cut::send::{Control, Port, send};
 
@@ -487,16 +487,27 @@ fn a_failed_first_write_warns_even_without_confirmed_progress() {
         }
     }
 
-    for drain in [false, true] {
+    for (cancel_during_open, drain) in [(true, false), (false, false), (false, true)] {
         let mut app = opened();
         let catalog = Arc::clone(&app.cut_dialog.as_ref().unwrap().catalog);
         let p = params(&catalog, &fields(&app));
         let (plan, program) = vectorcraft_engine::cmd::cutjob::program(&app.session, &p, None).unwrap();
         let control = Arc::new(Control::default());
         let mut port = FailedWrite { drain, delivered: 0 };
-        let result = send(|| Ok(&mut port), plan.language, &program, &control).map_err(|e| e.to_string());
+        let result = send(
+            || {
+                if cancel_during_open {
+                    control.cancel();
+                }
+                Ok(&mut port)
+            },
+            plan.language,
+            &program,
+            &control,
+        )
+        .map_err(|e| e.to_string());
         assert!(result.is_err());
-        assert!(port.delivered > 0);
+        assert_eq!(port.delivered > 0, !cancel_during_open);
         assert_eq!(control.progress().0, 0);
         let (tell, done) = mpsc::channel();
         tell.send(result).unwrap();
@@ -505,7 +516,12 @@ fn a_failed_first_write_warns_even_without_confirmed_progress() {
         let failed = reply(&app, SENT);
         assert_eq!(failed["ok"], false);
         assert_eq!(failed["sent"], 0);
-        assert!(partial_text(&failed).is_some_and(|text| text.contains("may have received") && text.contains("may still cut")), "{failed}");
+        let warning = partial_text(&failed);
+        if cancel_during_open {
+            assert_eq!(warning, None, "no program bytes were written: {failed}");
+        } else {
+            assert!(warning.is_some_and(|text| text.contains("may have received") && text.contains("may still cut")), "{failed}");
+        }
     }
     assert_eq!(partial_text(&json!({"ok": false, "stage": "opening", "sent": 0, "total": 2048})), None);
 }
