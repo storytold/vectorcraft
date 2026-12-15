@@ -19,7 +19,7 @@ use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
-use vectorcraft_engine::cmd::selected_root_ids;
+use vectorcraft_engine::cmd::{selected_root_ids, selection_has_releasable_container};
 use vectorcraft_tools::builder::{is_live_paint, live_paint_takes};
 use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
 
@@ -109,11 +109,12 @@ fn default_shown(action: &super::QuickAction) -> Shown {
 }
 
 /// The added command `id`, a menu bar item that does something, by the item's own id (a saved menu path finds it);
-/// none for an id that is not one, such as an item a later version took out.
+/// none for an id that is not one, such as an item a later version took out. The selection is asked for a target only
+/// for a [`Without::Fails`] command, whose button is off without one.
 fn added(app: &VectorcraftApp, id: &str, lang: crate::i18n::Lang) -> Option<Shown> {
     let items = items::menu_bar_items();
     let item = items.find(id).filter(|item| item.built())?;
-    let enabled = selection_target(app, &item.command.id).is_none_or(|(without, has_target)| has_target || without == Without::Runs);
+    let enabled = selection_target(&item.command.id).is_none_or(|(without, has_target)| without == Without::Runs || has_target(app));
     let label = item.shown_label(lang);
     let label = match item.path.as_slice() {
         [_, .., title] => format!("{}: {label}", crate::i18n::tr(lang, title)),
@@ -188,7 +189,7 @@ const SELECTION_TARGETS: &[(&str, Without, HasTarget)] = &[
     }),
     ("object.createTrimMarks", Without::Runs, has_selected_objects),
     ("perspective.attach", Without::Fails, |app| {
-        has_selected_objects(app) && app.session.active().is_some_and(|st| PerspectiveGrid::current(&st.doc).plane != Plane::None)
+        has_selected_roots(app) && app.session.active().is_some_and(|st| PerspectiveGrid::current(&st.doc).plane != Plane::None)
     }),
     ("perspective.release", Without::Fails, |app| {
         app.session.active().is_some_and(|st| {
@@ -197,19 +198,20 @@ const SELECTION_TARGETS: &[(&str, Without, HasTarget)] = &[
         })
     }),
     ("perspective.plane.matchObject", Without::Fails, |app| {
-        app.session.active().is_some_and(|st| {
-            st.selection.objects.first().is_some_and(|&id| PerspectiveGrid::current(&st.doc).attachment_of(&st.doc, id).is_some())
-        })
+        app.session
+            .active()
+            .is_some_and(|st| st.selection.objects.first().is_some_and(|&id| PerspectiveGrid::current(&st.doc).attachment_of(&st.doc, id).is_some()))
     }),
     ("perspective.editText", Without::Fails, |app| {
         crate::panels::first_selected(app).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)) && n.projection().is_some())
     }),
-    ("ui.collectForExport", Without::Fails, has_selected_objects),
+    ("graph.design", Without::Runs, has_selected_roots),
+    ("ui.collectForExport", Without::Fails, has_selected_roots),
     ("plugin.applyLastFilter", Without::Runs, has_selected_objects),
     ("plugin.lastFilter", Without::Runs, has_selected_objects),
     ("addon.cutting.banner", Without::Runs, has_selected_objects),
     ("addon.cleanup.fix", Without::Runs, has_selected_objects),
-    ("addon.cleanup.releaseAll", Without::Runs, has_releasable_container),
+    ("addon.cleanup.releaseAll", Without::Runs, |app| selection_has_releasable_container(&app.session)),
     ("effect.apply", Without::Runs, has_selected_objects),
     ("addon.color.printFixes", Without::Runs, |app| {
         has_selected_objects(app) && app.session.active().is_some_and(|st| st.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk)
@@ -221,10 +223,10 @@ const SELECTION_TARGETS: &[(&str, Without, HasTarget)] = &[
     ("addon.select.editPointsOnly", Without::Fails, |app| vectorcraft_engine::cmd::has_selected_path(&app.session).is_ok()),
 ];
 
-/// What command `id` does without a target in the selection and whether the selection holds one; none for a command
-/// that is not one of [`SELECTION_TARGETS`].
-fn selection_target(app: &VectorcraftApp, id: &str) -> Option<(Without, bool)> {
-    SELECTION_TARGETS.iter().find(|(command, ..)| *command == id).map(|(_, without, has_target)| (*without, has_target(app)))
+/// What command `id` does without a target in the selection, and what finds one there; none for a command that is not
+/// one of [`SELECTION_TARGETS`].
+fn selection_target(id: &str) -> Option<(Without, HasTarget)> {
+    SELECTION_TARGETS.iter().find(|(command, ..)| *command == id).map(|(_, without, has_target)| (*without, *has_target))
 }
 
 /// Whether Image Trace finds an object to trace in the selection.
@@ -252,26 +254,14 @@ fn has_selected_objects(app: &VectorcraftApp) -> bool {
     app.session.active().is_some_and(|st| !st.selection.objects.is_empty())
 }
 
+/// Whether the selection supplies an object to a command that takes whole objects.
+fn has_selected_roots(app: &VectorcraftApp) -> bool {
+    !selected_root_ids(&app.session).is_empty()
+}
+
 /// Whether the selection holds type.
 fn has_selected_text(app: &VectorcraftApp) -> bool {
     crate::panels::character::first_selected_text(app).is_some()
-}
-
-/// Whether the selection holds an editable group, compound path, or path with several subpaths for Release All Containers.
-fn has_releasable_container(app: &VectorcraftApp) -> bool {
-    let Some(st) = app.session.active() else { return false };
-    st.selection.objects.iter().filter_map(|id| st.doc.node(*id)).any(|node| {
-        node.try_walk(&mut |n| {
-            let container =
-                matches!(n.kind, NodeKind::Group { .. } | NodeKind::Compound { .. }) || n.path_data().is_some_and(|path| path.subpaths.len() > 1);
-            if container && !n.is_compound_shape() && st.doc.is_editable(n.id) {
-                std::ops::ControlFlow::Break(())
-            } else {
-                std::ops::ControlFlow::Continue(())
-            }
-        })
-        .is_break()
-    })
 }
 
 /// Whether Add to Quick Actions can add a command of the More Quick Actions menu.
@@ -472,8 +462,8 @@ fn probe_acting<'a>(app: &mut VectorcraftApp, ids: HashSet<&'a str>) -> HashSet<
     let mut acting = HashSet::new();
     let mut app_commands = Vec::new();
     for id in ids.into_iter().filter(|id| crate::menus::enabled(app, id)) {
-        if let Some((_, has_target)) = selection_target(app, id) {
-            acting.extend(has_target.then_some(id));
+        if let Some((_, has_target)) = selection_target(id) {
+            acting.extend(has_target(app).then_some(id));
             continue;
         }
         match vectorcraft_engine::find_command(id) {
@@ -701,7 +691,7 @@ fn move_by(app: &mut VectorcraftApp, id: &str, by: i64) -> Result<Value, String>
     Ok(keep(app, kind, list))
 }
 
-/// Shows the default Quick Actions again for `kind` (one of [`KINDS`]; omitted: the selection's kind).
+/// Shows the default Quick Actions again for `kind` (one of [`KINDS`]; omitted or null: the kind of the selection).
 fn reset(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let kind = match p.get("kind") {
         None | Some(Value::Null) => selected_kind(app)?,

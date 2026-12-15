@@ -16,6 +16,8 @@ mod shapes;
 mod typetools;
 mod units;
 
+pub use cleanup::selection_has_releasable_container;
+
 pub(crate) use color::screen_marks::{
     LAYER_NAME as SCREEN_MARKS_LAYER, adopt_layer as adopt_screen_marks_layer, copied_owners as screen_marks_copied, layer_id as screen_marks_layer,
     managed_owners as screen_marks_owners, owned_by as screen_marks_of, release as release_screen_marks, retag as retag_screen_marks,

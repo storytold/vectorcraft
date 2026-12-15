@@ -6645,8 +6645,8 @@ automation refuses them.
 - `ui.quickActions.remove {command}` takes a button out. A default Quick Action stays out until it is added
   again or the kind is reset.
 - `ui.quickActions.move {command, by}` moves a button one place left (`by` -1) or right (1).
-- `ui.quickActions.reset {kind?}` shows the default Quick Actions again for `kind`, or for the selection's kind
-  without it, and answers `{kind, reset}`.
+- `ui.quickActions.reset {kind?}` shows the default Quick Actions again for `kind`
+  (omitted or null: the kind of the selection) and answers `{kind, reset}`.
 - `ui.quickActions.list {}` answers
   `{kind, changed, actions: [{command, label}], more: [{command, label, shown, addable}]}`: the buttons the panel shows
   and the rows of the More Quick Actions menu. `actions[].label` is the button's label. `shown` is true for a command

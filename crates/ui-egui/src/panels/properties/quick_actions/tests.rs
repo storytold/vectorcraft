@@ -137,6 +137,26 @@ fn attach_to_active_plane_needs_a_plane() {
     assert!(shown(&mut app).iter().any(|action| action.id == attach && !action.enabled));
 }
 
+/// Attach to Active Plane and both Collect for Export choices need whole objects.
+#[test]
+fn whole_object_actions_leave_out_dynamic_symbol_parts() {
+    let mut app = new_app();
+    let plain = rect(&mut app, 120.0);
+    let (back, front) = front_rect(&mut app);
+    app.run("select.set", json!({"ids": [back, front]})).unwrap();
+    let instance = app.run("symbol.new", json!({"name": "Sample", "type": "dynamic"})).unwrap()["id"].clone();
+    app.run("perspective.grid.preset", json!({"kind": 2})).unwrap();
+    app.run("perspective.plane.set", json!({"plane": "right"})).unwrap();
+    let collect = |multiple| items::current_id(&CommandRef::with_params("ui.collectForExport", json!({"multiple": multiple})).key());
+    let [single, multiple] = [false, true].map(collect);
+    let commands = ["perspective.attach", single.as_str(), multiple.as_str()];
+
+    app.run("symbol.instance.selectPart", json!({"id": instance, "path": [0]})).unwrap();
+    assert!(listed_of(&mut app, commands).is_empty());
+    app.run("select.set", json!({"ids": [plain]})).unwrap();
+    assert_eq!(listed_of(&mut app, commands), commands);
+}
+
 /// Added Make buttons include their submenu titles, while the submenu rows read Make.
 #[test]
 fn added_make_buttons_include_their_submenu_titles() {
@@ -169,6 +189,32 @@ fn smart_punctuation_is_listed_for_selected_type() {
     assert!(lists_smart_punctuation(&mut app));
     app.run("select.set", json!({"ids": [rectangle]})).unwrap();
     assert!(!lists_smart_punctuation(&mut app));
+}
+
+/// Insert Inline Symbol is listed only while type is being edited and the document has a symbol.
+#[test]
+fn inline_symbol_needs_a_text_edit_and_a_symbol() {
+    let mut app = new_app();
+    let rectangle = rect(&mut app, 20.0);
+    app.run("symbol.new", json!({"ids": [rectangle], "name": "Mark"})).unwrap();
+    let text = app.run("text.create", json!({"x": 50, "y": 200, "text": "Type"})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [text]})).unwrap();
+    let inline = ["text.insertInline"];
+    let selected = !listed_of(&mut app, inline).is_empty();
+
+    let edit_text = |app: &mut VectorcraftApp| {
+        app.session.select_tool("type", Default::default()).unwrap();
+        app.session.set_tool_option("textSelection", &json!({"editing": text, "anchor": 0, "caret": 0}));
+        assert!(crate::panels::character::text_editing(app).is_some());
+    };
+    edit_text(&mut app);
+    let editing = !listed_of(&mut app, inline).is_empty();
+
+    let names: Vec<_> = app.session.active().unwrap().doc.symbols.iter().map(|s| s.name.clone()).collect();
+    app.run("symbol.delete", json!({"names": names})).unwrap();
+    edit_text(&mut app);
+    let without_symbol = !listed_of(&mut app, inline).is_empty();
+    assert_eq!((selected, editing, without_symbol), (false, true, false), "type selected, type edited, type edited with no symbol");
 }
 
 /// The More Quick Actions menu offers a Size preset while type is selected.
@@ -285,6 +331,7 @@ fn a_pinned_dialog_button_follows_its_underlying_command() {
 }
 
 /// A pinned Make and Expand button is enabled for a raster image and disabled for a placed PDF.
+/// Its context menu still opens and removes the dimmed button.
 #[test]
 fn a_pinned_trace_button_needs_a_trace_target() {
     let mut app = new_app();
@@ -298,7 +345,12 @@ fn a_pinned_trace_button_needs_a_trace_target() {
     let _pdf = place_pdf(&mut panel.app());
     panel.frame();
     assert!(panel.app().menus.states.get(&run).is_some_and(CommandState::is_enabled));
-    assert!(!panel.enabled("Image Trace: Make and Expand"));
+    let label = "Image Trace: Make and Expand";
+    assert!(!panel.enabled(label));
+    panel.secondary_click(label);
+    panel.click_menu_item("Remove from Quick Actions");
+    assert!(!panel.shows(label));
+    assert!(!shown(&mut panel.app()).iter().any(|action| action.run == run));
 }
 
 /// Object › Image Trace › Make is listed only for an object it can trace. For a raster image it counts as shown, since
@@ -462,8 +514,7 @@ fn saved_quick_actions_read_what_they_can() {
     assert_eq!(read.quick_actions, expected);
 }
 
-/// The More Quick Actions menu lists a command the app runs itself, not only the engine's: Flatten Transparency… for a
-/// selected path.
+/// The More Quick Actions menu lists Flatten Transparency and Graph Design for a selected path.
 #[test]
 fn the_more_menu_lists_dialogs_that_act_on_the_selection() {
     let mut app = new_app();
@@ -472,6 +523,7 @@ fn the_more_menu_lists_dialogs_that_act_on_the_selection() {
     let more = listed["more"].as_array().unwrap();
     let flatten = more.iter().find(|m| m["command"] == "ui.flattenTransparencyDialog");
     assert_eq!(flatten.map(|m| m["addable"].clone()), Some(json!(true)), "{more:?}");
+    assert!(more.iter().any(|m| m["command"] == "graph.design"), "{more:?}");
     app.run(ADD, json!({"command": "ui.flattenTransparencyDialog"})).unwrap();
     assert_eq!(ids(&mut app).last().map(String::as_str), Some("ui.flattenTransparencyDialog"));
 }
@@ -623,10 +675,26 @@ fn the_panel_menus_reset_is_on_only_after_a_change() {
 }
 
 /// The commands of `ids` that More Quick Actions lists for the selection.
-fn listed_of(app: &mut VectorcraftApp, ids: [&'static str; 3]) -> Vec<&'static str> {
+fn listed_of<'a, const N: usize>(app: &mut VectorcraftApp, ids: [&'a str; N]) -> Vec<&'a str> {
     let listed = app.run(LIST, json!({})).unwrap();
     let more = listed["more"].as_array().unwrap();
     ids.into_iter().filter(|id| more.iter().any(|m| m["command"] == *id)).collect()
+}
+
+/// Release All Containers is listed for a plain group and leaves out a Live Paint group selected alone.
+#[test]
+fn release_all_needs_a_releasable_container() {
+    let mut app = new_app();
+    let (back, front) = front_rect(&mut app);
+    app.run("select.set", json!({"ids": [back, front]})).unwrap();
+    app.run("object.group", json!({})).unwrap();
+    let release = ["addon.cleanup.releaseAll"];
+    assert_eq!(listed_of(&mut app, release), release);
+
+    let plain = rect(&mut app, 120.0);
+    app.run("select.set", json!({"ids": [plain]})).unwrap();
+    app.run("livePaint.make", json!({})).unwrap();
+    assert!(listed_of(&mut app, release).is_empty());
 }
 
 /// More Quick Actions lists Live Paint › Make for a path, Release and Expand for the Live Paint group it makes, and none
