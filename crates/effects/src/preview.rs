@@ -338,7 +338,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
                             };
                             trimmable(c) || c.type_path_shape().as_ref().is_some_and(|frame| reshapes(frame) || trimmable(frame))
                         };
-                        reshapes(c) || (trim && (self.live_strokes_can_trim(c) || has_curved_container_stroke(c) || trims_leaf()))
+                        reshapes(c) || (trim && (self.live_strokes_can_trim(c) || container_stroke_can_trim(c) || trims_leaf()))
                     }
                 };
         });
@@ -390,7 +390,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
                         self.symbols.measure_art(symbol, |art| self.live_content_has_stroke(art, bends_lines)).unwrap_or(false)
                     })
             };
-            if stroked(c) || has_curved_container_stroke(c) || c.type_path_shape().as_ref().is_some_and(stroked) || symbol_stroked() {
+            if stroked(c) || container_stroke_can_trim(c) || c.type_path_shape().as_ref().is_some_and(stroked) || symbol_stroked() {
                 Break(())
             } else {
                 Continue(())
@@ -433,7 +433,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         match &n.kind {
             NodeKind::Group { .. } | NodeKind::Layer { .. } => {
                 let needed = reshapes(n) || (has_own_paint(n) && inner(false));
-                if needed || (self.trim && (has_curved_container_stroke(n) || (has_own_paint(n) && inner(true)))) {
+                if needed || (self.trim && (container_stroke_can_trim(n) || (has_own_paint(n) && inner(true)))) {
                     evaluate_container(doc, n).map(|art| (art, !needed))
                 } else {
                     None
@@ -554,13 +554,15 @@ fn has_stroke_override(n: &Node) -> bool {
     n.extras().symbol_overrides.iter().any(|o| o.stroke.as_ref().is_some_and(|paint| !paint.is_none()))
 }
 
-/// Whether a group's or layer's own stroke can trim a curve in its members.
-fn has_curved_container_stroke(n: &Node) -> bool {
+/// Whether a group's or layer's own stroke can trim a curve in its members. Live objects can
+/// produce curves from straight sources. Check the stroke paths built by [`evaluate_container`]
+/// for actual trimming in [`Drawn::drawn_own_art`], sharing that evaluation with measurement.
+fn container_stroke_can_trim(n: &Node) -> bool {
     use std::ops::ControlFlow::{Break, Continue};
 
     has_own_paint(n)
         && n.appearance.items.iter().any(trimmable_stroke)
-        && n.try_walk(&mut |c| if has_curve(c) { Break(()) } else { Continue(()) }).is_break()
+        && n.try_walk(&mut |c| if has_curve(c) || (c.visible && vectorcraft_doc::live::is_live(c)) { Break(()) } else { Continue(()) }).is_break()
 }
 
 /// Indices and layers of the painted, brushless strokes that lose an inner lobe.
@@ -730,36 +732,20 @@ mod tests {
         }
     }
 
-    /// An envelope can bend a straight stroke inside nested symbol art enough to trim it.
-    #[test]
-    fn preview_bounds_trim_an_enveloped_symbol_stroke() {
-        use craft_geom::{BezPath, Point, Vec2};
-        use vectorcraft_doc::color::Color;
+    /// An envelope whose top mesh edge approximates a quarter circle of radius 30.
+    fn tight_envelope(id: NodeId, content: Arc<Node>) -> Node {
+        use craft_geom::{Point, Vec2};
         use vectorcraft_doc::live::EnvelopeKind;
-        use vectorcraft_doc::{LineCap, Symbol};
 
-        let instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Nested".into(), xf: Affine::IDENTITY });
-        let source = instance.geometric_bounds().unwrap();
-        let mut line = BezPath::new();
-        line.move_to((source.x0, source.y0));
-        line.line_to((source.x1, source.y0));
-        let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 150.0);
-        appearance.stroke_mut().unwrap().cap = LineCap::Butt;
-        let line = Node::path(NodeId(2), PathData::from_bezpath(&line), appearance);
-        let nested = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Line".into(), xf: Affine::IDENTITY });
-        let mut doc = Document::new(400.0, 300.0);
-        doc.symbols.push(Symbol { name: "Nested".into(), art: Arc::new(nested), dynamic: false });
-        doc.symbols.push(Symbol { name: "Line".into(), art: Arc::new(line), dynamic: false });
-        // The top mesh edge is a cubic approximation of a quarter circle of radius 30.
         let r = 30.0 * std::f64::consts::FRAC_1_SQRT_2;
         let h = r * (4.0 / 3.0) * (std::f64::consts::PI / 8.0).tan();
         let (start, end) = (Point::new(r, -r), Point::new(r, r));
         let (across, down) = (Vec2::new(h, h), Vec2::new(10.0, 0.0));
         let z = Vec2::ZERO;
-        let envelope = Node::new(
-            NodeId(4),
+        Node::new(
+            id,
             NodeKind::Envelope {
-                content: vec![Arc::new(instance)],
+                content: vec![content],
                 kind: Box::new(EnvelopeKind::Mesh {
                     rows: 1,
                     cols: 1,
@@ -776,7 +762,29 @@ mod tests {
                 options: Default::default(),
                 frame: Box::new(Affine::IDENTITY),
             },
-        );
+        )
+    }
+
+    /// An envelope can bend a straight stroke inside nested symbol art enough to trim it.
+    #[test]
+    fn preview_bounds_trim_an_enveloped_symbol_stroke() {
+        use craft_geom::BezPath;
+        use vectorcraft_doc::color::Color;
+        use vectorcraft_doc::{LineCap, Symbol};
+
+        let instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Nested".into(), xf: Affine::IDENTITY });
+        let source = instance.geometric_bounds().unwrap();
+        let mut line = BezPath::new();
+        line.move_to((source.x0, source.y0));
+        line.line_to((source.x1, source.y0));
+        let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 150.0);
+        appearance.stroke_mut().unwrap().cap = LineCap::Butt;
+        let line = Node::path(NodeId(2), PathData::from_bezpath(&line), appearance);
+        let nested = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Line".into(), xf: Affine::IDENTITY });
+        let mut doc = Document::new(400.0, 300.0);
+        doc.symbols.push(Symbol { name: "Nested".into(), art: Arc::new(nested), dynamic: false });
+        doc.symbols.push(Symbol { name: "Line".into(), art: Arc::new(line), dynamic: false });
+        let envelope = tight_envelope(NodeId(4), Arc::new(instance));
         let symbols = doc.symbol_boxes();
         let (expanded, untrimmed, estimate) = stroke::with_trim_inner_lobes(false, || {
             let expanded = expanded_live_group(Some(&doc), &envelope);
@@ -788,6 +796,38 @@ mod tests {
             assert!(trimmed.x0 > untrimmed.x0);
             assert_ne!(Some(trimmed), estimate);
             assert_eq!(visual_bounds(&symbols, &envelope), Some(trimmed));
+        });
+    }
+
+    /// A container's own stroke trims where its envelope bends a straight source path.
+    #[test]
+    fn preview_bounds_trim_a_group_stroke_around_an_envelope() {
+        use craft_geom::BezPath;
+        use vectorcraft_doc::{LineCap, color::Color};
+
+        let mut line = BezPath::new();
+        line.move_to((0.0, 0.0));
+        line.line_to((100.0, 0.0));
+        let source = Node::path(NodeId(1), PathData::from_bezpath(&line), Appearance::default());
+        let envelope = tight_envelope(NodeId(2), Arc::new(source));
+        let mut group = Node::group(NodeId(3), vec![Arc::new(envelope)]);
+        let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 150.0);
+        appearance.stroke_mut().unwrap().cap = LineCap::Butt;
+        group.appearance = appearance.into();
+
+        let doc = Document::new(400.0, 300.0);
+        let symbols = doc.symbol_boxes();
+        let (evaluated, untrimmed, evaluated_untrimmed) = stroke::with_trim_inner_lobes(false, || {
+            let evaluated = evaluate_container(Some(&doc), &group).unwrap();
+            let evaluated_untrimmed = visual_bounds(&symbols, &evaluated).unwrap();
+            (evaluated, visual_bounds(&symbols, &group).unwrap(), evaluated_untrimmed)
+        });
+        stroke::with_trim_inner_lobes(true, || {
+            assert!(draws_geometry(&symbols, &group));
+            let trimmed = visual_bounds(&symbols, &group).unwrap();
+            assert!(trimmed.x0 > untrimmed.x0);
+            assert!(trimmed.x0 > evaluated_untrimmed.x0);
+            assert_eq!(Some(trimmed), visual_bounds(&symbols, &evaluated));
         });
     }
 

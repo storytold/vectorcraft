@@ -1,3 +1,5 @@
+use std::collections::{HashSet, VecDeque};
+
 use super::output::{sanitize_id, valid_xml_value, xml_attr_escape};
 use super::paint::{StrokePlan, has_raster, pixel_gradient};
 use super::text::OUTLINE_TOLERANCE;
@@ -9,6 +11,8 @@ use super::{
 #[cfg(test)]
 thread_local! {
     static ART_PATH_FORMATS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Nodes inspected for strokes in nested symbol art on this thread.
+    static NESTED_STROKE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A symbol's `<symbol>` def and the instance transforms that can `<use>` it.
@@ -66,36 +70,52 @@ fn node_appearances(n: &Node) -> impl Iterator<Item = &vectorcraft_doc::Appearan
 
 /// Whether a nested ordinary instance strokes its art at the full placement. Inline graphics
 /// scale their own strokes, but can contain ordinary instances, including through their text.
-fn has_nested_strokes<'d>(find: &dyn Fn(&str) -> Option<&'d vectorcraft_doc::Symbol>, n: &Node, ordinary: bool, depth: u32) -> bool {
-    if depth > MAX_SYMBOL_NEST {
-        return false;
+/// Follow symbol references in depth order so one visit per placement mode suffices. An instance
+/// with appearance changes of its own counts as stroked.
+fn has_nested_strokes<'d>(find: &dyn Fn(&str) -> Option<&'d vectorcraft_doc::Symbol>, symbol: &'d vectorcraft_doc::Symbol) -> bool {
+    let mut visited = HashSet::from([(symbol.name.as_str(), false)]);
+    let mut pending = VecDeque::from([(&*symbol.art, false, 0)]);
+    while let Some((art, ordinary, depth)) = pending.pop_front() {
+        let mut enqueue = |name: &str, ordinary| {
+            if depth < MAX_SYMBOL_NEST
+                && let Some(s) = find(name)
+                && visited.insert((s.name.as_str(), ordinary))
+            {
+                pending.push_back((&*s.art, ordinary, depth + 1));
+            }
+        };
+        if scan_nested_strokes(art, ordinary, &mut enqueue) {
+            return true;
+        }
     }
+    false
+}
+
+/// Scan this art's own nodes and collect the symbol references to visit next.
+fn scan_nested_strokes(n: &Node, ordinary: bool, enqueue: &mut impl FnMut(&str, bool)) -> bool {
+    #[cfg(test)]
+    NESTED_STROKE_VISITS.with(|count| count.set(count.get() + 1));
+
+    // A missing brush paints an ordinary stroke. Counting all brushes only limits reuse.
     if ordinary
         && node_appearances(n)
             .flat_map(|ap| &ap.items)
-            .any(|item| matches!(item, AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() && s.width > 0.0 && s.brush.is_none()))
+            .any(|item| matches!(item, AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() && s.width > 0.0))
     {
         return true;
     }
-    let placed = match &n.kind {
-        NodeKind::SymbolInstance { symbol, .. } => find(symbol).is_some_and(|s| {
-            if n.extras().symbol_overrides.is_empty() {
-                has_nested_strokes(find, &s.art, true, depth + 1)
-            } else {
-                let art = vectorcraft_doc::symbol_overrides::dynamic_art(&s.art, n);
-                has_nested_strokes(find, &art, true, depth + 1)
+    match &n.kind {
+        NodeKind::SymbolInstance { .. } if !n.extras().symbol_overrides.is_empty() => return true,
+        NodeKind::SymbolInstance { symbol, .. } => enqueue(symbol, true),
+        NodeKind::Text(t) => {
+            for art in t.runs.iter().filter_map(|r| r.inline.as_ref()) {
+                enqueue(&art.symbol, false);
             }
-        }),
-        NodeKind::Text(t) => t
-            .runs
-            .iter()
-            .filter_map(|r| r.inline.as_ref().and_then(|art| find(&art.symbol)))
-            .any(|s| has_nested_strokes(find, &s.art, false, depth + 1)),
-        _ => false,
-    };
-    placed
-        || n.extras().mask.as_ref().is_some_and(|m| has_nested_strokes(find, &m.art, ordinary, depth))
-        || n.children().into_iter().flatten().any(|c| has_nested_strokes(find, c, ordinary, depth))
+        }
+        _ => {}
+    }
+    n.extras().mask.as_ref().is_some_and(|m| scan_nested_strokes(&m.art, ordinary, enqueue))
+        || n.children().into_iter().flatten().any(|c| scan_nested_strokes(c, ordinary, enqueue))
 }
 
 impl Reuse {
@@ -1291,7 +1311,7 @@ impl Writer<'_> {
             let lookup = &self.symbol_lookup;
             let find = |name: &str| lookup.symbol(name);
             let reuse = Reuse::of(self.doc, &find, &sym.art);
-            let nested_strokes = trim && has_nested_strokes(&find, &sym.art, false, 0);
+            let nested_strokes = trim && has_nested_strokes(&find, sym);
             self.symbols.insert(sym.name.clone(), SymbolDef { id: None, reuse, nested_strokes, nodes: 0 });
         }
         let def = self.symbols.get(&sym.name)?;
@@ -1419,5 +1439,38 @@ mod path_format_tests {
         assert!(svg.contains("M100 10 L180 10 L180 60 L100 60 Z"), "The mask needs the rectangle's full path");
         assert_eq!(formats, 2);
         Ok(())
+    }
+}
+
+/// Tests for scanning referenced symbol art.
+#[cfg(test)]
+mod nested_stroke_tests {
+    use super::*;
+
+    /// Repeated inline references visit each symbol's art once per placement mode.
+    #[test]
+    fn nested_stroke_scan_visits_shared_inline_art_once() {
+        use craft_geom::Point;
+        use std::sync::Arc;
+        use vectorcraft_doc::{CharStyle, InlineArt, NodeId, Symbol, TextObject, TextRun};
+
+        let depth = 6;
+        let symbols: Vec<_> = (0..=depth)
+            .map(|i| {
+                let style = CharStyle::default();
+                let mut text = TextObject::point(Point::ZERO, "", style.clone());
+                if i < depth {
+                    text.runs = vec![TextRun::inline(InlineArt::new(format!("Symbol {}", i + 1)), style); 4];
+                }
+                let art = Arc::new(Node::new(NodeId(i as u64 + 1), NodeKind::Text(Box::new(text))));
+                Symbol { name: format!("Symbol {i}"), art, dynamic: false }
+            })
+            .collect();
+        let find = |name: &str| symbols.iter().find(|s| s.name == name);
+        stroke::with_trim_inner_lobes(true, || {
+            NESTED_STROKE_VISITS.set(0);
+            assert!(!has_nested_strokes(&find, &symbols[0]));
+            assert_eq!(NESTED_STROKE_VISITS.get(), symbols.len());
+        });
     }
 }

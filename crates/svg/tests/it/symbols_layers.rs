@@ -357,6 +357,27 @@ fn scaled_symbols_trim_their_placed_curves() {
     });
 }
 
+/// A missing brush falls back to an ordinary stroke planned at the symbol's placed size.
+#[test]
+fn scaled_symbol_with_missing_brush_keeps_plain_stroke() {
+    use craft_geom::{BezPath, PathData};
+    use vectorcraft_doc::{AppearanceItem, LineCap, StrokeLayer};
+    use vectorcraft_effects::stroke::with_trim_inner_lobes;
+
+    let mut doc = Document::new(400.0, 400.0);
+    let arc = BezPath::from_svg("M30 0 C30 16.57 16.57 30 0 30 C-16.57 30 -30 16.57 -30 0 C-30 -16.57 -16.57 -30 0 -30").unwrap();
+    let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 150.0);
+    stroke.cap = LineCap::Butt;
+    stroke.brush = Some("Missing brush".into());
+    let ap = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() };
+    let art = Node::path(doc.alloc_id(), PathData::from_bezpath(&arc), ap);
+    doc.symbols.push(Symbol { dynamic: false, name: "Arc".into(), art: Arc::new(art) });
+    instance(&mut doc, "Arc", Affine::translate((200.0, 200.0)) * Affine::scale(4.0));
+
+    let svg = with_trim_inner_lobes(true, || export(&doc, &ExportOptions::default()));
+    assert!(svg.contains("stroke-width=\"150\""), "{svg}");
+}
+
 /// An unplaced gradient spans the trimmed outline of a reduced symbol at its unchanged stroke weight.
 #[test]
 fn scaled_symbol_gradient_covers_trimmed_stroke() {
@@ -506,9 +527,12 @@ fn inline_graphics_keep_nested_instance_stroke_placement() {
         assert_eq!(trimmed, paths(&export(&expected, &tiny)));
 
         // A larger placement opens the arc. A reusable Type def would plan the tighter arc.
-        let on = export(&scaled, &opts);
-        assert!(!on.contains("xlink:href=\"#Type\""), "{on}");
-        assert!(on.contains("stroke-width=\"150\""), "{on}");
+        for brush in [None, Some("Missing brush".into())] {
+            Arc::make_mut(&mut scaled.symbols[0].art).appearance.stroke_mut().unwrap().brush = brush;
+            let on = export(&scaled, &opts);
+            assert!(!on.contains("xlink:href=\"#Type\""), "{on}");
+            assert!(on.contains("stroke-width=\"150\""), "{on}");
+        }
     });
 }
 

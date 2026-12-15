@@ -567,7 +567,7 @@ impl Writer<'_> {
                 // outlining a stroke affected by trimming, keeping its weight as for a plain SVG
                 // stroke. Return the outlines to the writer's current space for paint and clips.
                 let xf = self.stroke_plan_xf();
-                if stroke::trims_inner_lobes() && st.brush.is_none() && !preserves_stroke_width(xf) && xf.determinant().abs() > 1e-12 {
+                if stroke::trims_inner_lobes() && !preserves_stroke_width(xf) && xf.determinant().abs() > 1e-12 {
                     let placed = xf * &*bp;
                     if stroke::loses_inner_lobe(&placed, st) || stroke::loses_inner_lobe(bp, st) {
                         let mut stroke = stroke::for_writer(&placed, st);
