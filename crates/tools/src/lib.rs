@@ -531,10 +531,13 @@ impl DrawingSelection {
 /// With Select Newly Drawn Objects off ([`ToolContext::select_new_art`]), the action that selects
 /// `before` again once the tool has finished `made`, the new object it drew ([`Action::Reselect`]).
 /// None while the preference is on, when another object selection was made, or when the current
-/// selection includes a ruler guide or Layers panel target absent from `before`.
+/// selection includes a segment, more than one anchor (the Pen itself leaves at most the last one
+/// it placed selected), or a ruler guide or Layers panel target absent from `before`.
 pub(crate) fn reselect_after_drawing(cx: &ToolContext, before: DrawingSelection, made: NodeId) -> Option<Action> {
     if cx.select_new_art
         || cx.selection.objects != [made]
+        || !cx.selection.segments.is_empty()
+        || cx.selection.anchors.values().map(BTreeSet::len).sum::<usize>() > 1
         || cx.selection.guides.iter().any(|id| !before.selection.guides.contains(id))
         || cx.selection.target.is_some_and(|id| before.selection.target != Some(id))
     {

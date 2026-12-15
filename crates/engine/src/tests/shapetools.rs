@@ -483,6 +483,26 @@ fn selected(s: &Session) -> Vec<NodeId> {
     s.doc().unwrap().selection.objects.clone()
 }
 
+#[test]
+fn a_rectangle_drag_joining_a_panel_preview_keeps_the_prior_selection() {
+    use PointerKind::{Down, Drag, Up};
+    for real_time in [true, false] {
+        let (mut s, seed) = seeded(false);
+        s.prefs.real_time_drawing = real_time;
+        s.select_tool("rectangle", view()).unwrap();
+        s.begin_interaction("Transform").unwrap();
+        s.preview("object.transform", &json!({"matrix": [1, 0, 0, 1, 5, 0]})).unwrap();
+
+        gesture(&mut s, NONE, &[(Down, 100.0, 100.0), (Drag, 200.0, 180.0)]);
+        let interaction = s.doc().unwrap().interaction.as_ref().unwrap();
+        assert!(interaction.tool_joined && !interaction.tool);
+        gesture(&mut s, NONE, &[(Up, 200.0, 180.0)]);
+        assert_eq!(selected(&s), [seed], "real-time: {real_time}");
+        assert_eq!(objects(&s), 2);
+        assert!(!s.in_interaction());
+    }
+}
+
 /// The Spiral, Arc, Pencil, Blob Brush and Rectangular Grid tools (drags that preview a drawing command, a
 /// freehand stroke, a stroke that runs its command at the release, and a drag that previews a group) select
 /// what they draw by default; with Select Newly Drawn Objects off the selection from before stays,
@@ -843,6 +863,27 @@ fn finishing_a_new_pen_path_keeps_its_explicit_target() {
     let selection = &s.doc().unwrap().selection;
     assert_eq!(selection.objects, [path]);
     assert_eq!(selection.target, Some(path));
+}
+
+#[test]
+fn finishing_a_new_pen_path_keeps_explicit_anchor_and_segment_picks() {
+    for segments in [false, true] {
+        let (mut s, _) = seeded(false);
+        s.select_tool("pen", view()).unwrap();
+        pen_clicks(&mut s, &[(100.0, 100.0), (200.0, 100.0)]);
+        let path = newest(&s);
+        if segments {
+            s.execute("select.segments", &json!({"id": path.0, "segments": [[0, 0]]})).unwrap();
+        } else {
+            s.execute("select.anchors", &json!({"id": path.0, "anchors": [[0, 0], [0, 1]]})).unwrap();
+        }
+        let selection = s.doc().unwrap().selection.clone();
+        assert_eq!(selection.objects, [path]);
+
+        s.tool_key(ToolKey::Escape, NONE, view()).unwrap();
+
+        assert_eq!(s.doc().unwrap().selection, selection);
+    }
 }
 
 /// Closing a targeted Pen path keeps it selected in both drawing modes.

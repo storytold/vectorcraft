@@ -2302,10 +2302,11 @@ impl Session {
 
     /// What still needs to run before a tool edit is kept. Shape previews select what they draw
     /// so the canvas can outline it. On release with auto-selection off, apply the same edit once
-    /// more from the snapshot, with selection disabled. A deferred edit only needs one application at commit.
+    /// more from the snapshot, with selection disabled, also when the drag joined a panel's open
+    /// preview. A deferred edit only needs one application at commit.
     pub(crate) fn interaction_preview_for_commit(&self) -> Option<(String, Value)> {
         if !self.prefs.select_newly_drawn_objects
-            && let Some(it) = self.active().and_then(|d| d.interaction.as_ref()).filter(|it| it.tool)
+            && let Some(it) = self.active().and_then(|d| d.interaction.as_ref()).filter(|it| it.tool_joined)
             && let Some((cmd, mut params)) = it.preview.clone()
         {
             if cmd == "command.batch" && crate::cmd::fileio::is_shape_trail(&params) {
