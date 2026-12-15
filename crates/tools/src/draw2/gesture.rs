@@ -1298,6 +1298,18 @@ impl GestureTool {
         }
     }
 
+    /// A smoothing pass works on where the hand went, and smooths while it moves. Alt after a press
+    /// that snapped puts the points so far back where the pointer was, so the pass starts at the
+    /// press from its first step (#3013 review).
+    fn unsnap_for_smoothing(&mut self) {
+        if self.start_shift.1 == Vec2::ZERO || self.points.len() != self.raw.len() {
+            return;
+        }
+        self.points.clone_from(&self.raw);
+        self.start_shift = (self.pressed, Vec2::ZERO);
+        self.length = self.points.iter().zip(self.points.iter().skip(1)).map(|(a, b)| a.distance(*b)).sum();
+    }
+
     /// The Eraser's marquee: the rectangle from the press point to the pointer, or with Shift held
     /// the square on the larger of its sides, in the direction the pointer went. `None` outside a
     /// marquee drag.
@@ -1984,8 +1996,11 @@ impl Tool for GestureTool {
                 if !self.active {
                     return vec![];
                 }
-                if (!self.began && !self.straight && self.id == "pencil" && self.alt_smooth && ev.mods.alt) || self.blob_alt_smooths(ev.mods) {
+                if !self.smoothing
+                    && ((!self.began && !self.straight && self.id == "pencil" && self.alt_smooth && ev.mods.alt) || self.blob_alt_smooths(ev.mods))
+                {
                     self.smoothing = true;
+                    self.unsnap_for_smoothing();
                 }
                 self.knife_shift(ev.mods);
                 self.moved |= self.points.first().is_some_and(|start| p.distance(*start) > craft_geom::EPS);

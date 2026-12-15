@@ -4521,13 +4521,14 @@ fn a_smoothing_pass_after_a_snapped_press_starts_at_the_press() {
     let mut t = GestureTool::new("pencil");
     t.set_option("altSmooth", &json!(true));
     let alt = Mods { alt: true, ..Default::default() };
-    t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 51.0, 151.0));
+    let mut acts = vec![t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 51.0, 151.0))];
     for x in [150.0, 250.0] {
-        t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, x, 151.0).with_mods(alt));
+        acts.push(t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, x, 151.0).with_mods(alt)));
     }
-    let last = t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 250.0, 151.0).with_mods(alt));
-    let Some(Action::Exec(c, v)) = last.first() else { panic!("{last:?}") };
-    assert_eq!(c, "path.smoothRegion");
+    acts.push(t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 250.0, 151.0).with_mods(alt)));
+    // The pass smooths while it moves, so the release only keeps it.
+    assert_eq!(acts.last(), Some(&vec![Action::Commit]), "{acts:?}");
+    let Some(v) = smoothed(&acts) else { panic!("{acts:?}") };
     assert_eq!(v["points"][0], json!([51.0, 151.0]), "{v}");
 }
 
