@@ -12,7 +12,7 @@
 //! replaces this module and `device`.
 
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use craft_plotter::Program;
@@ -26,6 +26,9 @@ pub const CHUNK_BYTES: usize = 1000;
 pub const READY_POLLS: u32 = 600;
 /// The wait between status queries that the machine answered without being ready.
 pub const POLL_PAUSE: Duration = Duration::from_millis(200);
+
+const CANCELED: u8 = 1;
+const PROGRAM_WRITE_ATTEMPTED: u8 = 2;
 
 /// A byte pipe to a cutter: a USB device, a serial port, a network socket or a file.
 pub trait Port {
@@ -99,9 +102,9 @@ impl Stage {
 /// to cancel it.
 #[derive(Debug, Default)]
 pub struct Control {
-    cancel: AtomicBool,
+    /// Cancellation and authorization of a program write share one atomic transition.
+    flags: AtomicU8,
     stage: AtomicU8,
-    program_write_attempted: AtomicBool,
     sent: AtomicUsize,
     total: AtomicUsize,
 }
@@ -109,12 +112,12 @@ pub struct Control {
 impl Control {
     /// Asks the send to stop before its next piece or status query.
     pub fn cancel(&self) {
-        self.cancel.store(true, Ordering::SeqCst);
+        self.flags.fetch_or(CANCELED, Ordering::SeqCst);
     }
 
     /// Whether a cancel was asked for.
     pub fn canceled(&self) -> bool {
-        self.cancel.load(Ordering::SeqCst)
+        self.flags.load(Ordering::SeqCst) & CANCELED != 0
     }
 
     /// What the send is doing.
@@ -125,7 +128,14 @@ impl Control {
     /// Whether a program write was attempted. A failed write may have delivered bytes even when
     /// progress is zero. The initialization and status commands do not count as program writes.
     pub fn program_write_attempted(&self) -> bool {
-        self.program_write_attempted.load(Ordering::SeqCst)
+        self.flags.load(Ordering::SeqCst) & PROGRAM_WRITE_ATTEMPTED != 0
+    }
+
+    fn begin_program_write(&self) -> Result<(), SendError> {
+        self.flags
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |flags| (flags & CANCELED == 0).then_some(flags | PROGRAM_WRITE_ATTEMPTED))
+            .map(|_| ())
+            .map_err(|_| SendError::Canceled)
     }
 
     /// The program bytes written so far, and the program's length. After a write fails, the count
@@ -159,14 +169,14 @@ pub enum SendError {
     NoReplies,
     #[error("the program is empty")]
     Empty,
-    #[error("sending was canceled; the cutter may still cut what it received")]
+    #[error("sending was canceled")]
     Canceled,
 }
 
 /// Opens a port with `open` and sends `program`, written in `language`, through it, then closes
 /// it. The program bytes sent when it succeeds.
 pub fn send<P: Port>(open: impl FnOnce() -> io::Result<P>, language: Language, program: &Program, control: &Control) -> Result<usize, SendError> {
-    control.program_write_attempted.store(false, Ordering::SeqCst);
+    control.flags.fetch_and(!PROGRAM_WRITE_ATTEMPTED, Ordering::SeqCst);
     if program.commands.is_empty() {
         return Err(SendError::Empty);
     }
@@ -214,10 +224,7 @@ fn session<P: Port>(port: &mut P, language: Language, parts: &[Vec<u8>; 2], cont
 fn write<P: Port>(port: &mut P, bytes: &[u8], before: usize, control: &Control) -> Result<usize, SendError> {
     control.set_stage(Stage::Sending);
     for (i, chunk) in bytes.chunks(CHUNK_BYTES).enumerate() {
-        if control.canceled() {
-            return Err(SendError::Canceled);
-        }
-        control.program_write_attempted.store(true, Ordering::SeqCst);
+        control.begin_program_write()?;
         port.write_all(chunk).map_err(SendError::Write)?;
         control.sent.store(before + i * CHUNK_BYTES + chunk.len(), Ordering::SeqCst);
     }

@@ -397,8 +397,9 @@ fn require_canceled_worker_finished(app: &mut VectorcraftApp) -> Result<(), Stri
 }
 
 fn close_open(app: &mut VectorcraftApp, mut open: Open) {
-    // Dropping the job requests cancellation. Keep the handle until the worker releases its connection.
+    // Cancel before taking the status snapshot. Keep the handle until the worker releases its connection.
     if let Some(sending) = &mut open.sending {
+        sending.control.cancel();
         app.status(closed_while_sending(sending));
         app.canceled_cut_worker = sending.thread.take();
     } else if let Some(panel) = &mut open.panel {
@@ -1045,14 +1046,24 @@ fn show_sending(app: &mut VectorcraftApp) {
 /// it is in, so its outcome is not known.
 fn closed_while_sending(sending: &Sending) -> String {
     let (sent, total) = sending.control.progress();
-    match sending.done.try_recv() {
-        Ok(Ok(bytes)) => format!("Sent {bytes} bytes."),
-        Ok(Err(message)) => message,
-        Err(mpsc::TryRecvError::Empty) => {
-            format!("Closing Cut asked the send to stop when {sent} of {total} bytes had gone out; the cutter may still cut what it received")
+    let sent = sent.to_string();
+    let total = total.to_string();
+    let mut status = match sending.done.try_recv() {
+        Ok(Ok(bytes)) => return crate::i18n::fmt(tl!("Sent {bytes} bytes."), &[("bytes", &bytes.to_string())]),
+        Ok(Err(message)) => crate::i18n::message(crate::i18n::current(), &message),
+        Err(mpsc::TryRecvError::Empty) => crate::i18n::fmt(
+            tl!("Closing Cut asked the send to stop when {sent} of {total} bytes had been confirmed."),
+            &[("sent", &sent), ("total", &total)],
+        ),
+        Err(mpsc::TryRecvError::Disconnected) => {
+            crate::i18n::fmt(tl!("Sending stopped with {sent} of {total} bytes confirmed."), &[("sent", &sent), ("total", &total)])
         }
-        Err(mpsc::TryRecvError::Disconnected) => format!("Sending stopped after {sent} of {total} bytes"),
+    };
+    if sending.control.program_write_attempted() {
+        status.push(' ');
+        status.push_str(tl!("The cutter may still cut what it received."));
     }
+    status
 }
 
 /// Waits for the running send to end, for tests: the send's own thread is the handshake.

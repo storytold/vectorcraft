@@ -510,8 +510,11 @@ fn a_send_failure_warns_only_after_a_program_write_was_attempted() {
         assert_eq!(port.delivered > 0, !cancel_during_open);
         assert_eq!(control.progress().0, 0);
         let (tell, done) = mpsc::channel();
+        let sending = Sending { control, done, thread: None, warnings: Vec::new(), file: None };
+        let closing = closed_while_sending(&sending);
+        assert_eq!(closing.contains("The cutter may still cut what it received."), !cancel_during_open, "{closing}");
         tell.send(result).unwrap();
-        app.cut_dialog.as_mut().unwrap().sending = Some(Sending { control, done, thread: None, warnings: Vec::new(), file: None });
+        app.cut_dialog.as_mut().unwrap().sending = Some(sending);
         show_sending(&mut app);
         let failed = reply(&app, SENT);
         assert_eq!(failed["ok"], false);
