@@ -771,7 +771,12 @@ mod tests {
         let (mut app, _) = prepared(crate::addons::pathtools::CIRCLE);
         let before = app.session.active().unwrap().doc.clone();
         let undo = app.session.active().unwrap().history.undo.len();
-        crate::menus::invoke(&mut app, crate::addons::pathtools::CIRCLE, json!({ "bounding": true, "offset": 0, "each": false }));
+        let (command, params) = crate::menus::click_target(
+            "Bounding/Inscribed Circle…",
+            crate::addons::pathtools::CIRCLE,
+            &json!({ "bounding": true, "offset": 0, "each": false }),
+        );
+        crate::menus::invoke(&mut app, &command, params);
         set(&mut app, "preview", json!(true));
         assert!(app.session.in_interaction());
         let bounding = selected_circle(&app);
@@ -789,7 +794,12 @@ mod tests {
         assert_eq!(app.session.active().unwrap().doc, before);
         assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
 
-        crate::menus::invoke(&mut app, crate::addons::pathtools::CIRCLE, json!({ "bounding": true, "offset": 0, "each": false }));
+        let (command, params) = crate::menus::click_target(
+            "Bounding/Inscribed Circle…",
+            crate::addons::pathtools::CIRCLE,
+            &json!({ "bounding": true, "offset": 0, "each": false }),
+        );
+        crate::menus::invoke(&mut app, &command, params);
         set(&mut app, "preview", json!(true));
         set(&mut app, "bounding", json!(false));
         set(&mut app, "offset", json!(5));
