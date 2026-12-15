@@ -875,7 +875,7 @@ impl<'a> Scene<'a> {
             self.fill(&region, FillRule::NonZero, &st.paint, paint_bounds, overprint);
             return;
         }
-        let w = stroke::for_writer(bp, st);
+        let w = stroke::for_writer(bp, rule, st);
         let sided = match w.side {
             Some(StrokeAlign::Inside) => {
                 self.line("q");

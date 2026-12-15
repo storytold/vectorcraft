@@ -2,10 +2,10 @@
 //! colour field clipped to the shape (or the stroke's outline), and the SVG reads back looking as
 //! the canvas paints it.
 
-use craft_geom::{Point, Rect, shapes};
+use craft_geom::{FillRule, Point, Rect, shapes};
 use vectorcraft_color::freeform::spread_scale;
 use vectorcraft_color::{Color, Freeform, FreeformPoint, Gradient, GradientKind, GradientPaint, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, StrokeAlign};
 use vectorcraft_svg::{ExportOptions, ImageMode, export_full, import};
 use vectorcraft_testkit::format::base64_decode;
 use vectorcraft_testkit::raster::{assert_similar, render_artboard};
@@ -100,17 +100,30 @@ fn a_freeform_fill_is_an_image_clipped_to_the_shape() {
 
 #[test]
 fn a_freeform_stroke_is_an_image_clipped_to_the_stroke_outline() {
-    let shape = shapes::rectangle(Rect::new(40.0, 40.0, 160.0, 120.0));
-    let mut ap = Appearance::basic(Paint::solid(Color::WHITE), freeform(), 16.0);
-    if let Some(AppearanceItem::Stroke(s)) = ap.items.get_mut(1) {
-        s.opacity = 0.8;
+    for align in [StrokeAlign::Center, StrokeAlign::Inside] {
+        let shape = shapes::rectangle(Rect::new(40.0, 40.0, 160.0, 120.0));
+        let mut ap = Appearance::basic(Paint::solid(Color::WHITE), freeform(), 16.0);
+        if let Some(AppearanceItem::Stroke(s)) = ap.items.get_mut(1) {
+            (s.opacity, s.align) = (0.8, align);
+        }
+        let region = vectorcraft_effects::stroke::outline_region(&shape, FillRule::NonZero, ap.stroke().unwrap());
+        let d = doc_with(Node::path(NodeId(0), shape, ap));
+        let svg = export_full(&d, &ExportOptions::default(), None).svg;
+        assert_eq!(svg.matches("<image ").count(), 1, "{align:?}: {svg}");
+        assert!(svg.contains("opacity=\"0.8\"") && !svg.contains("linearGradient"), "{align:?}: {svg}");
+        // The outline is already on its side: no second clip or mask for the alignment.
+        assert_eq!((svg.matches("<clipPath").count(), svg.matches("<mask").count()), (1, 0), "{align:?}: {svg}");
+        let back = import(&svg).unwrap();
+        // The clip, which paints nothing itself, is the one clean path that Outline Stroke makes.
+        let mut clip = vec![];
+        back.walk(|n| {
+            if let (Some(path), true) = (n.path_data(), n.appearance.items.iter().all(|i| i.paint().is_none())) {
+                clip.extend(path.subpaths.iter().map(|s| s.anchors.len()));
+            }
+        });
+        assert_eq!(clip, region.subpaths.iter().map(|s| s.anchors.len()).collect::<Vec<_>>(), "{align:?}: {svg}");
+        assert_similar(&render_artboard(&d), &render_artboard(&back), 12.0, 0.01);
     }
-    let d = doc_with(Node::path(NodeId(0), shape, ap));
-    let svg = export_full(&d, &ExportOptions::default(), None).svg;
-    assert_eq!(svg.matches("<image ").count(), 1, "{svg}");
-    assert!(svg.contains("opacity=\"0.8\"") && !svg.contains("linearGradient"), "{svg}");
-    let back = import(&svg).unwrap();
-    assert_similar(&render_artboard(&d), &render_artboard(&back), 12.0, 0.01);
 }
 
 #[test]

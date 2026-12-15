@@ -2,8 +2,8 @@
 //!
 //! - [`for_writer`]: what a file format whose strokes only have a weight, caps, joins, a miter
 //!   limit and a dash array (SVG, PDF) writes so a stroke looks as it does on the canvas: a plain
-//!   stroke where that is exact, else the canvas's filled outlines (arrowheads, width profiles,
-//!   dashes fitted to corners, dots);
+//!   stroke where that is exact, else the filled path that Outline Stroke makes (arrowheads,
+//!   width profiles, dashes fitted to corners, dots);
 //! - [`outline_region`]: the area a stroke paints as one clean path, used by the live Outline
 //!   Stroke effect. The Outline Stroke command uses [`try_outline_region`].
 
@@ -21,8 +21,9 @@ pub const OUTLINE_TOL: f64 = 0.01;
 #[derive(Clone, Debug)]
 pub struct Written {
     pub shape: WrittenShape,
-    /// `Some` for an inside or outside stroke of a closed path: the shape is drawn twice as wide
-    /// and clipped to the path's interior (inside) or has the interior removed (outside).
+    /// `Some` for an inside or outside stroke of a closed path drawn twice as wide: the shape is
+    /// clipped to the path's interior (inside) or has the interior removed (outside). `None` when
+    /// the shape is the outline that [`try_outline_region`] already keeps on its side.
     pub side: Option<StrokeAlign>,
 }
 
@@ -32,10 +33,11 @@ pub enum WrittenShape {
     /// A plain stroke of the path itself at `width`, with the layer's caps, joins, miter limit
     /// and dash pattern.
     Stroke { width: f64 },
-    /// Filled outlines (non-zero rule): the line, then each arrowhead. They overlap, so they take
-    /// the stroke's opacity once, as a group. A gradient along or across the stroke
-    /// ([`StrokeLayer::path_gradient`]) paints its [`gradient_slices`](super::gradient_slices)
-    /// clipped to them instead.
+    /// Filled outlines (non-zero rule): the one path of [`try_outline_region`], already on its
+    /// side of an aligned stroke's path. A stroke whose line and arrowheads can't be united, or
+    /// whose line is too thin to keep there, has the line's own outline, then each arrowhead. Those overlap, so they take the stroke's opacity
+    /// once, as a group. A gradient along or across the stroke ([`StrokeLayer::path_gradient`])
+    /// paints its [`gradient_slices`](super::gradient_slices) clipped to the outlines instead.
     Fill(Vec<BezPath>),
 }
 
@@ -64,8 +66,11 @@ fn needs_outline(pieces: &StrokePieces, st: &StrokeLayer) -> bool {
     !pieces.heads.is_empty() || st.profile.is_some() || needs_outline_dashes(st) || st.path_gradient().is_some()
 }
 
-/// How a writer draws stroke `st` along `bp` (brushes aside) to match the canvas.
-pub fn for_writer(bp: &BezPath, st: &StrokeLayer) -> Written {
+/// How a writer draws stroke `st` along `bp` (fill rule `rule`, brushes aside) to match the
+/// canvas. Filled outlines are the one path of [`try_outline_region`], so a file holds the
+/// anchors that Expand and Outline Stroke give. When that fails, or drops the whole line as too
+/// thin, they are the line's own outline and each arrowhead (see [`WrittenShape::Fill`]).
+pub fn for_writer(bp: &BezPath, rule: FillRule, st: &StrokeLayer) -> Written {
     if is_plain(st) {
         return Written { shape: WrittenShape::Stroke { width: st.width }, side: None };
     }
@@ -73,15 +78,18 @@ pub fn for_writer(bp: &BezPath, st: &StrokeLayer) -> Written {
     let side = (st.align != StrokeAlign::Center && closed).then_some(st.align);
     let width = aligned_width(st, closed);
     let pieces = stroke_pieces(bp, st);
-    let shape = if needs_outline(&pieces, st) {
-        let mut fills = vec![line_outline(&pieces.line, st, width, OUTLINE_TOL)];
-        fills.extend(pieces.heads.into_iter().map(|h| h.outline));
-        fills.retain(|f| !f.elements().is_empty());
-        WrittenShape::Fill(fills)
-    } else {
-        WrittenShape::Stroke { width }
-    };
-    Written { shape, side }
+    if !needs_outline(&pieces, st) {
+        return Written { shape: WrittenShape::Stroke { width }, side };
+    }
+    if let Ok(Outlined { region, line_dropped: false }) = outline(&PathData::from_bezpath(bp), rule, st, false)
+        && !region.is_empty()
+    {
+        return Written { shape: WrittenShape::Fill(vec![region.to_bezpath()]), side: None };
+    }
+    let mut fills = vec![line_outline(&pieces.line, st, width, OUTLINE_TOL)];
+    fills.extend(pieces.heads.into_iter().map(|h| h.outline));
+    fills.retain(|f| !f.elements().is_empty());
+    Written { shape: WrittenShape::Fill(fills), side }
 }
 
 impl Written {
@@ -108,7 +116,7 @@ impl Written {
 /// body with the arrowheads fails, return the body alone. A failed alignment leaves an empty outline.
 /// [`try_outline_region`] reports these failures instead.
 pub fn outline_region(path: &PathData, rule: FillRule, st: &StrokeLayer) -> PathData {
-    outline(path, rule, st, true).unwrap_or_default()
+    outline(path, rule, st, true).map(|o| o.region).unwrap_or_default()
 }
 
 /// A path operation failed, cleanup erased a nonempty piece of a cut outline, or a union of nonempty regions came back empty.
@@ -119,16 +127,24 @@ pub struct TooComplex;
 /// The same stroke area as [`outline_region`], with an error if cleanup or a path operation fails and the outline
 /// cannot be completed. A stroke that paints no area returns an empty path.
 pub fn try_outline_region(path: &PathData, rule: FillRule, st: &StrokeLayer) -> Result<PathData, TooComplex> {
-    outline(path, rule, st, false)
+    outline(path, rule, st, false).map(|o| o.region)
+}
+
+/// What [`outline`] makes of a stroke.
+struct Outlined {
+    region: PathData,
+    /// The line's outline has elements and cleans to nothing (a sliver), so `region` holds at
+    /// most the arrowheads.
+    line_dropped: bool,
 }
 
 /// The outline behind [`outline_region`] (`allow_partial`) and [`try_outline_region`]. A body
 /// without a width profile whose cleanup fails or returns an empty path is tried again as kurbo's compact
 /// outline, then as outlines of short runs ([`line_outline_pieces`], [`united`]).
 /// If the compact outline cleans to nothing and the fallback produces one piece, clean it as a whole outline.
-fn outline(path: &PathData, rule: FillRule, st: &StrokeLayer, allow_partial: bool) -> Result<PathData, TooComplex> {
+fn outline(path: &PathData, rule: FillRule, st: &StrokeLayer, allow_partial: bool) -> Result<Outlined, TooComplex> {
     if !(st.width > 0.0 && st.width.is_finite()) || path.is_empty() {
-        return Ok(PathData::default());
+        return Ok(Outlined { region: PathData::default(), line_dropped: false });
     }
     let bez = path.to_bezpath();
     let closed = is_closed(&bez);
@@ -155,6 +171,7 @@ fn outline(path: &PathData, rule: FillRule, st: &StrokeLayer, allow_partial: boo
         region = region.or(whole);
     }
     let region = keep(region)?;
+    let line_dropped = region.is_empty() && !body.elements().is_empty();
     let mut parts = Vec::new();
     for head in &pieces.heads {
         let head = keep(clean(&head.outline))?;
@@ -181,14 +198,15 @@ fn outline(path: &PathData, rule: FillRule, st: &StrokeLayer, allow_partial: boo
     };
 
     if !closed || region.is_empty() {
-        return Ok(region);
+        return Ok(Outlined { region, line_dropped });
     }
     let op = match st.align {
         StrokeAlign::Inside => BoolOp::Intersect,
         StrokeAlign::Outside => BoolOp::Difference,
-        StrokeAlign::Center => return Ok(region),
+        StrokeAlign::Center => return Ok(Outlined { region, line_dropped }),
     };
-    craft_pathops::try_boolean(&region, FillRule::NonZero, path, rule, op, craft_pathops::DEFAULT_PRECISION).map_err(|_| TooComplex)
+    let region = craft_pathops::try_boolean(&region, FillRule::NonZero, path, rule, op, craft_pathops::DEFAULT_PRECISION).map_err(|_| TooComplex)?;
+    Ok(Outlined { region, line_dropped })
 }
 
 /// Clean a single outline, using normalization to distinguish a sliver from a failed sweep.

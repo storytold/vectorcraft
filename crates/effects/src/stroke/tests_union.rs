@@ -292,9 +292,84 @@ fn outlined_and_written_strokes_have_no_hole_at_a_short_turn_back() {
         let region = outline_region(&PathData::from_bezpath(&path), FillRule::NonZero, &st).to_bezpath();
         assert_eq!(bare(&path, &region, &|_| WIDTH), None, "Outline Stroke");
         st.profile = one_width();
-        let WrittenShape::Fill(fills) = for_writer(&path, &st).shape else { panic!("a profile is written as outlines") };
+        let WrittenShape::Fill(fills) = for_writer(&path, FillRule::NonZero, &st).shape else { panic!("a profile is written as outlines") };
         assert_eq!(bare(&path, &fills[0], &|_| WIDTH), None, "written");
     }
+}
+
+/// An aligned stroke with a width profile is written as the one path of Outline Stroke, which
+/// needs no clip to its side.
+#[test]
+fn an_aligned_profile_stroke_is_written_as_its_outline_region() {
+    let path = Rect::new(0.0, 0.0, 300.0, 200.0).to_path(TOL);
+    for align in [StrokeAlign::Inside, StrokeAlign::Outside] {
+        let mut st = stroke(LineJoin::Miter, LineCap::Butt);
+        (st.profile, st.align) = (one_width(), align);
+        let written = for_writer(&path, FillRule::NonZero, &st);
+        let WrittenShape::Fill(fills) = &written.shape else { panic!("a profile is written as outlines") };
+        assert_eq!(*fills, [outline_region(&PathData::from_bezpath(&path), FillRule::NonZero, &st).to_bezpath()], "{align:?}");
+        assert_eq!(written.side, None, "{align:?}");
+        let inside = fills[0].contains(Point::new(150.0, 10.0));
+        assert_eq!((inside, fills[0].contains(Point::new(150.0, -10.0))), (align == StrokeAlign::Inside, align == StrokeAlign::Outside));
+    }
+    // Two rectangles wound the same way: the inner one is a hole only under the even-odd rule,
+    // and an inside stroke keeps to the area the path's own rule fills.
+    let mut ring = Rect::new(0.0, 0.0, 300.0, 200.0).to_path(TOL);
+    ring.extend(Rect::new(100.0, 50.0, 200.0, 150.0).to_path(TOL));
+    let mut st = stroke(LineJoin::Miter, LineCap::Butt);
+    (st.profile, st.align) = (one_width(), StrokeAlign::Inside);
+    for (rule, painted) in [(FillRule::NonZero, true), (FillRule::EvenOdd, false)] {
+        let WrittenShape::Fill(fills) = for_writer(&ring, rule, &st).shape else { panic!("a profile is written as outlines") };
+        assert_eq!(fills[0].contains(Point::new(105.0, 100.0)), painted, "{rule:?}: just inside the inner rectangle");
+        assert!(fills[0].contains(Point::new(95.0, 100.0)), "{rule:?}: just outside the inner rectangle");
+    }
+}
+
+/// A profile stroke whose line can't be united is written as the line's own outline: with its
+/// arrowhead on an open path, and clipped to its side on a closed one.
+#[test]
+fn a_profile_stroke_too_complex_to_unite_is_written_with_its_line() {
+    // Back and forth over a 100 × 30 area: every run's outline overlaps hundreds of others.
+    let mut open = BezPath::new();
+    open.move_to(Point::ZERO);
+    for i in 1..=6_000 {
+        open.line_to((if i % 2 == 0 { 0.0 } else { 100.0 }, 0.005 * f64::from(i)));
+    }
+    let mut closed = open.clone();
+    closed.close_path();
+    let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 2.0);
+    st.profile = one_width();
+    for (path, head, align) in [(open, true, StrokeAlign::Center), (closed, false, StrokeAlign::Inside)] {
+        st.end_arrow = head.then_some(vectorcraft_doc::Arrowhead::Triangle);
+        st.align = align;
+        let width = aligned_width(&st, align != StrokeAlign::Center);
+        let body = line_outline(&stroke_pieces(&path, &st).line, &st, width, OUTLINE_TOL);
+        assert!(craft_pathops::stroke_region(&[body]).is_empty(), "{align:?}: the line is too complex to unite");
+        let written = for_writer(&path, FillRule::NonZero, &st);
+        let WrittenShape::Fill(fills) = &written.shape else { panic!("a profile is written as outlines") };
+        assert_eq!(fills.len(), if head { 2 } else { 1 }, "{align:?}");
+        for y in [1.0, 15.0, 29.0] {
+            assert!(fills[0].contains(Point::new(50.0, y)), "{align:?}: the line paints the path at y = {y}");
+        }
+        assert_eq!(written.side, (align != StrokeAlign::Center).then_some(align));
+    }
+}
+
+/// A line too thin for the outline to keep is still written, with its arrowhead.
+#[test]
+fn a_sliver_line_is_written_with_its_arrowhead() {
+    let mut path = BezPath::new();
+    path.move_to(Point::ZERO);
+    path.line_to((200.0, 0.0));
+    let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 0.005);
+    st.end_arrow = Some(vectorcraft_doc::Arrowhead::Triangle);
+    let body = line_outline(&stroke_pieces(&path, &st).line, &st, st.width, OUTLINE_TOL);
+    assert!(!body.elements().is_empty() && craft_pathops::stroke_region(&[body]).is_empty(), "the line is a sliver");
+    let region = outline_region(&PathData::from_bezpath(&path), FillRule::NonZero, &st);
+    assert!(!region.is_empty(), "the arrowhead is kept");
+    let WrittenShape::Fill(fills) = for_writer(&path, FillRule::NonZero, &st).shape else { panic!("an arrowed line is written as outlines") };
+    assert_eq!(fills.len(), 2, "the line, then the head");
+    assert!(fills[0].bounding_box().width() > 150.0, "{:?}", fills[0].bounding_box());
 }
 
 /// A body with more overlapping segment pairs than the union limit still spans the path when

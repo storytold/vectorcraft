@@ -538,17 +538,18 @@ impl Writer<'_> {
     }
 
     /// How stroke `st` is written (`bp`: the shape in document space, built on first use from
-    /// `paths`): its brush art, or a plain stroke or filled outlines matching the canvas.
-    pub(super) fn stroke_plan(&mut self, st: &StrokeLayer, bp: &mut Option<BezPath>, paths: &[&PathData]) -> StrokePlan {
+    /// `paths` and filled by `rule`): its brush art, or a plain stroke or filled outlines matching
+    /// the canvas.
+    pub(super) fn stroke_plan(&mut self, st: &StrokeLayer, bp: &mut Option<BezPath>, paths: &[&PathData], rule: FillRule) -> StrokePlan {
         if stroke::is_plain(st) {
-            return StrokePlan::Written(stroke::for_writer(&BezPath::new(), st));
+            return StrokePlan::Written(stroke::for_writer(&BezPath::new(), rule, st));
         }
         let bp = bp.get_or_insert_with(|| doc_path(paths));
         let doc = self.doc;
         let brushes = self.brushes.get_or_insert_with(|| vectorcraft_brush::library(doc));
         match st.brush.as_deref().and_then(|name| brushes.iter().find(|b| b.name == name)) {
             Some(b) => StrokePlan::Brush { art: vectorcraft_brush::stroke_pieces(doc, b, bp, st) },
-            None => StrokePlan::Written(stroke::for_writer(bp, st)),
+            None => StrokePlan::Written(stroke::for_writer(bp, rule, st)),
         }
     }
 

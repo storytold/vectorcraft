@@ -243,7 +243,7 @@ impl Writer<'_> {
         let plans: Vec<Option<StrokePlan>> = items
             .iter()
             .map(|i| match i {
-                AppearanceItem::Stroke(s) => Some(self.stroke_plan(s, &mut bp, paths)),
+                AppearanceItem::Stroke(s) => Some(self.stroke_plan(s, &mut bp, paths, rule)),
                 AppearanceItem::Fill(_) => None,
             })
             .collect();
@@ -319,17 +319,31 @@ impl Writer<'_> {
                     self.line("</g>");
                 }
                 (AppearanceItem::Stroke(s), Some(StrokePlan::Written(w))) => {
-                    let d = w.side.map_or("", |_| path_data(self));
-                    let side = self.side_attr(w.side, d, rule, w.reach(s, bounds.unwrap_or_default()));
+                    let gradient = pixel_gradient(&s.paint, false).zip(paint_bounds(s));
+                    // The clean outline of a stroke whose gradient is an image, already on its side
+                    // of an aligned stroke's path. Empty when it can't be made: the line's own
+                    // outline is then clipped to its side.
+                    let region = match (&w.shape, gradient) {
+                        (WrittenShape::Stroke { .. }, Some(_)) => {
+                            let bp = bp.get_or_insert_with(|| doc_path(paths));
+                            Some(stroke::outline_region(&PathData::from_bezpath(bp), rule, s)).filter(|r| !r.is_empty())
+                        }
+                        _ => None,
+                    };
+                    let sided = if region.is_some() { None } else { w.side };
+                    let d = sided.map_or("", |_| path_data(self));
+                    let side = self.side_attr(sided, d, rule, w.reach(s, bounds.unwrap_or_default()));
                     let blend = (s.blend != BlendMode::Normal).then(|| ("mix-blend-mode", blend_css(s.blend).to_string()));
                     let opacity = (s.opacity < 1.0).then(|| ("opacity", fmt_num(s.opacity as f64, 3)));
-                    match (&w.shape, pixel_gradient(&s.paint, false).zip(paint_bounds(s))) {
+                    match (&w.shape, gradient) {
                         // Empty outlines paint no ink, including gradients clipped to them.
                         (WrittenShape::Fill(outlines), _) if outlines.is_empty() => {}
                         (WrittenShape::Stroke { width }, Some((g, b))) => {
                             // The stroke's outline clips the gradient's image.
-                            let bp = bp.get_or_insert_with(|| doc_path(paths));
-                            let outline = stroke::line_outline(bp, s, *width, OUTLINE_TOLERANCE);
+                            let outline = match &region {
+                                Some(region) => region.to_bezpath(),
+                                None => stroke::line_outline(bp.get_or_insert_with(|| doc_path(paths)), s, *width, OUTLINE_TOLERANCE),
+                            };
                             if !outline.elements().is_empty() {
                                 let clip = self.path_d(&PathData::from_bezpath(&outline), self.xf);
                                 p.extend(opacity);
