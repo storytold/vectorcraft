@@ -484,14 +484,23 @@ mod system {
         }
     }
 
-    /// The commands [`setup`] tries in order on Linux and the BSDs: the printer settings app, then the
-    /// CUPS web page for `printer` (or the printer list) in the browser.
+    /// The commands [`setup`] tries in order on Linux and the BSDs: KDE's settings dialog of `printer`, the
+    /// printer settings app, then the CUPS web page for `printer` (or the printer list) in the browser.
     #[cfg(not(any(windows, target_os = "macos")))]
-    pub(super) fn setup_commands(printer: Option<&str>) -> [Command; 2] {
+    pub(super) fn setup_commands(printer: Option<&str>) -> Vec<Command> {
+        let mut commands = Vec::new();
+        // KDE's dialog shows one printer, so it needs a name. It would read a name that starts with `-` as an option.
+        if let Some(printer) = printer.filter(|p| !p.starts_with('-')) {
+            let mut kde = Command::new("configure-printer");
+            kde.arg(printer);
+            commands.push(kde);
+        }
+        commands.push(Command::new("system-config-printer"));
         let url = printer.map_or_else(|| "http://localhost:631/printers/".to_string(), |p| format!("http://localhost:631/printers/{p}"));
         let mut open = Command::new("xdg-open");
         open.arg(url);
-        [Command::new("system-config-printer"), open]
+        commands.push(open);
+        commands
     }
 
     /// Starts the first of `commands` that starts, through [`crate::host_services::spawn_detached`], so
@@ -515,15 +524,19 @@ mod setup_tests {
     use super::system::{setup_commands, start_first};
     use std::process::Command;
 
+    /// The command lines [`setup_commands`] gives for `printer`, each as its program and arguments.
+    fn command_lines(printer: Option<&str>) -> Vec<Vec<String>> {
+        let line = |c: &Command| std::iter::once(c.get_program()).chain(c.get_args()).map(|s| s.to_string_lossy().into_owned()).collect();
+        setup_commands(printer).iter().map(line).collect()
+    }
+
     #[test]
-    fn printer_setup_tries_the_settings_app_then_the_cups_page() {
-        let [app, page] = setup_commands(Some("Office Laser"));
-        assert_eq!(app.get_program(), "system-config-printer");
-        assert_eq!(app.get_args().count(), 0);
-        assert_eq!(page.get_program(), "xdg-open");
-        assert_eq!(page.get_args().collect::<Vec<_>>(), ["http://localhost:631/printers/Office Laser"]);
-        let [_, list] = setup_commands(None);
-        assert_eq!(list.get_args().collect::<Vec<_>>(), ["http://localhost:631/printers/"]);
+    fn printer_setup_tries_the_printers_dialog_then_the_settings_app_then_the_cups_page() {
+        let page = |printer: &str| vec!["xdg-open".to_string(), format!("http://localhost:631/printers/{printer}")];
+        let app = || vec!["system-config-printer".to_string()];
+        assert_eq!(command_lines(Some("Office Laser")), [vec!["configure-printer".into(), "Office Laser".into()], app(), page("Office Laser")]);
+        assert_eq!(command_lines(None), [app(), page("")], "KDE's dialog needs a printer");
+        assert_eq!(command_lines(Some("-style")), [app(), page("-style")], "a name is never read as an option");
     }
 
     #[test]
