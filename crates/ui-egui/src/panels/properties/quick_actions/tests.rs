@@ -402,6 +402,25 @@ fn image_trace_make_is_listed_only_for_an_image_and_counts_as_the_trace_button()
     assert!(app.ui.quick_actions.is_empty(), "nothing changed");
 }
 
+/// The Global Edit control after the Quick Actions runs its command, so the command can't be added as a button.
+#[test]
+fn global_edit_cannot_be_added_even_when_its_control_is_hidden() {
+    let mut app = new_app();
+    let (back, front) = front_rect(&mut app);
+    app.run(ADD, json!({"command": SEND_TO_BACK})).unwrap();
+    let kept = app.ui.quick_actions.clone();
+    let command = "select.globalEdit";
+    let error = "the Global Edit control already runs `select.globalEdit`";
+    assert!(crate::menus::enabled(&app, command));
+    assert_eq!(app.run(ADD, json!({"command": command})).unwrap_err(), error);
+    assert_eq!(app.ui.quick_actions, kept);
+
+    app.run("select.set", json!({"ids": [back, front]})).unwrap();
+    assert!(!crate::menus::enabled(&app, command));
+    assert_eq!(app.run(ADD, json!({"command": command})).unwrap_err(), error);
+    assert_eq!(app.ui.quick_actions, kept);
+}
+
 /// Image Trace hides the Make button added for a placed PDF while a raster image is selected.
 #[test]
 fn an_added_make_button_is_hidden_when_image_trace_shows() {
@@ -477,6 +496,23 @@ fn moves_swap_a_button_with_its_shown_neighbor() {
     app.run(MOVE, json!({"command": first, "by": -1})).unwrap();
     assert_eq!(ids(&mut app), before);
     assert!(app.ui.quick_actions.is_empty(), "the default order is not kept");
+}
+
+/// Right to left, the buttons run from the right, so Move Left moves the first one a place later.
+#[test]
+fn move_left_swaps_the_first_two_buttons_in_a_right_to_left_interface() {
+    let mut app = new_app();
+    front_rect(&mut app);
+    app.session.prefs.ui_direction = "rtl".to_owned();
+    let label = shown(&mut app)[0].label.clone();
+    let mut expected = ids(&mut app);
+    expected.swap(0, 1);
+    let mut panel = Panel::new(app, super::super::quick_action_buttons);
+    panel.secondary_click(&label);
+    assert!(panel.menu_item_enabled("Move Left"));
+    assert!(!panel.menu_item_enabled("Move Right"));
+    panel.click_menu_item("Move Left");
+    assert_eq!(ids(&mut panel.app()), expected);
 }
 
 /// A move skips the default Quick Actions the selection does not offer: Group, kept between Lock and Simplify, is not

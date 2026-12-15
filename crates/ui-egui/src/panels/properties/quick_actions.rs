@@ -499,7 +499,7 @@ fn probe_acting<'a>(app: &mut VectorcraftApp, ids: HashSet<&'a str>) -> HashSet<
 
 /// One Quick Actions button, the `place.0`th of `place.1`, with its context menu: Move Left, Move Right and Remove
 /// from Quick Actions.
-pub(super) fn button(ui: &mut Ui, action: &Shown, place: (usize, usize)) {
+pub(super) fn button(ui: &mut Ui, action: &Shown, place: (usize, usize), rtl: bool) {
     let mut response = None;
     // A menu owned by a dimmed button takes no clicks, so the row around the button owns the menu and a right click
     // on the button opens it while the command is off.
@@ -512,16 +512,19 @@ pub(super) fn button(ui: &mut Ui, action: &Shown, place: (usize, usize)) {
         return;
     }
     let Some(response) = response else { return };
-    Menu::context(action.label.clone(), &row).opened_by(&response, Trigger::Context).show(ui, |ui, _| edit_items(ui, action, place));
+    Menu::context(action.label.clone(), &row).opened_by(&response, Trigger::Context).show(ui, |ui, _| edit_items(ui, action, place, rtl));
 }
 
 /// Move Left, Move Right and Remove from Quick Actions for the Quick Action `action`, the `place.0`th of `place.1`.
-fn edit_items(ui: &mut Ui, action: &Shown, place: (usize, usize)) {
+fn edit_items(ui: &mut Ui, action: &Shown, place: (usize, usize), rtl: bool) {
     let (i, n) = place;
+    let earlier = (-1, i > 0);
+    let later = (1, i + 1 < n);
+    let (left, right) = if rtl { (later, earlier) } else { (earlier, later) };
     let moved = |by: i64| CommandRef::with_params(MOVE, json!({ "command": action.id, "by": by }));
     let removed = CommandRef::with_params(REMOVE, json!({ "command": action.id }));
-    MenuItem::command(moved(-1)).label(tl!("Move Left")).enabled(i > 0).show(ui);
-    MenuItem::command(moved(1)).label(tl!("Move Right")).enabled(i + 1 < n).show(ui);
+    MenuItem::command(moved(left.0)).label(tl!("Move Left")).enabled(left.1).show(ui);
+    MenuItem::command(moved(right.0)).label(tl!("Move Right")).enabled(right.1).show(ui);
     MenuItem::command(removed).label(tl!("Remove from Quick Actions")).show(ui);
 }
 
@@ -530,6 +533,7 @@ fn edit_items(ui: &mut Ui, action: &Shown, place: (usize, usize)) {
 /// be added), and Edit Quick Actions, with a submenu for each Quick Action that holds the items of its context menu,
 /// so the keyboard reaches them also for a dimmed button.
 pub(super) fn more_button(app: &mut VectorcraftApp, ui: &mut Ui, shown: &[Shown]) {
+    let rtl = app.ui_direction().is_rtl();
     let opener = IconButton::new(IconId::new("ellipsis")).label(tl!("More Quick Actions")).popup(PopupKind::Menu).show(ui).response;
     if craft::ui::runtime::measure::active(ui.ctx()) {
         return;
@@ -542,7 +546,7 @@ pub(super) fn more_button(app: &mut VectorcraftApp, ui: &mut Ui, shown: &[Shown]
         if !shown.is_empty() {
             Menu::submenu_row(ui, tl!("Edit Quick Actions"), |ui, _| {
                 for (i, action) in shown.iter().enumerate() {
-                    Menu::submenu_row(ui, action.label.clone(), |ui, _| edit_items(ui, action, (i, shown.len())));
+                    Menu::submenu_row(ui, action.label.clone(), |ui, _| edit_items(ui, action, (i, shown.len()), rtl));
                 }
             });
         }
@@ -650,6 +654,9 @@ fn shown_result(app: &mut VectorcraftApp, kind: &str) -> Value {
 /// Adds the command `id` at the end of the selection's Quick Actions.
 fn add(app: &mut VectorcraftApp, id: &str) -> Result<Value, String> {
     let kind = selected_kind(app)?;
+    if id == "select.globalEdit" {
+        return Err("the Global Edit control already runs `select.globalEdit`".into());
+    }
     let default = super::default_actions(app).into_iter().find(|(action, _)| action.command == id);
     match default {
         Some((_, false)) => return Err(format!("this selection does not offer `{id}` as a Quick Action")),
@@ -686,7 +693,8 @@ fn remove(app: &mut VectorcraftApp, id: &str) -> Result<Value, String> {
     Ok(keep(app, kind, list))
 }
 
-/// Moves the button `id` one place left (`by` -1) or right (1) among the buttons the selection shows.
+/// Moves the button `id` one place earlier (-1) or later (1) in the saved order among the buttons the selection shows.
+/// In a left-to-right interface, these moves are left and right, respectively.
 fn move_by(app: &mut VectorcraftApp, id: &str, by: i64) -> Result<Value, String> {
     let kind = selected_kind(app)?;
     let shown: Vec<String> = shown(app).into_iter().map(|s| s.id).collect();

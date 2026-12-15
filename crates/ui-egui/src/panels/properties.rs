@@ -294,6 +294,7 @@ fn quick_action_buttons(app: &mut VectorcraftApp, ui: &mut Ui) {
     // Several images and nothing else: Embed and Unembed… for them, first.
     let images = crate::place::SeveralImages::selected(app);
     let actions = shown_quick_actions(app);
+    let rtl = app.ui_direction().is_rtl();
     Row::new().wrap(true).show(ui, |ui, _| {
         if let Some(images) = &images {
             for action in images.shown(app) {
@@ -303,7 +304,7 @@ fn quick_action_buttons(app: &mut VectorcraftApp, ui: &mut Ui) {
             }
         }
         for (i, action) in actions.iter().enumerate() {
-            quick_actions::button(ui, action, (i, actions.len()));
+            quick_actions::button(ui, action, (i, actions.len()), rtl);
         }
         quick_actions::more_button(app, ui, &actions);
     });

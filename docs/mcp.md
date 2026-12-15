@@ -6642,10 +6642,12 @@ automation refuses them.
 - `ui.quickActions.add {command}` adds `command` at the end of the selection's Quick Actions. `command` is a default
   Quick Action's command or any menu bar item a toolbar made with New Toolbar can hold, also one More Quick Actions
   leaves out, by the id `toolbar.addCommand` takes for it. A default Quick Action that this selection does not offer,
-  such as Expand Shape for a path that is not a live shape, is an error.
+  such as Expand Shape for a path that is not a live shape, is an error. Adding `select.globalEdit` is an error because
+  the Global Edit control already runs it. This applies even when the control is hidden.
 - `ui.quickActions.remove {command}` takes a button out. A default Quick Action stays out until it is added
   again or the kind is reset.
-- `ui.quickActions.move {command, by}` moves a button one place left (`by` -1) or right (1).
+- `ui.quickActions.move {command, by}` moves a button one place earlier (-1) or later (1) in the saved order, which is
+  left and right, respectively, in a left-to-right interface.
 - `ui.quickActions.reset {kind?}` shows the default Quick Actions again for `kind`
   (omitted or null: the kind of the selection) and answers `{kind, reset}`. `reset` is true if it removed a saved
   arrangement for that kind, even if the visible buttons stayed the same.

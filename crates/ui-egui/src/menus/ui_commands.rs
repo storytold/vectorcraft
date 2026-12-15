@@ -1079,7 +1079,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         crate::panels::properties::quick_actions::ADD,
         "Add to Quick Actions",
         "",
-        "{command: id} add a button for `command` at the end of the Properties panel's Quick Actions for the kind of the selection (multiple, path, group, type, image, blend, symbol or other), as Add to Quick Actions in the panel's More Quick Actions menu does: a default Quick Action the user removed, or any menu bar item a toolbar made with New Toolbar can hold, also one More Quick Actions leaves out, by the id toolbar.addCommand takes for it; the button of an item in a submenu shows the submenu's name before the item's (Slice: Make); kept in the preferences; a menu path or a command with params finds its menu bar item, as for toolbar.addCommand; nothing selected, an unknown command, one the Quick Actions or the Image Trace button show already, a default Quick Action this selection does not offer, or more than 64 commands for the kind is an error and changes nothing → {kind, changed, actions: [{command, label}]}",
+        "{command: id} add a button for `command` at the end of the Properties panel's Quick Actions for the kind of the selection (multiple, path, group, type, image, blend, symbol or other), as Add to Quick Actions in the panel's More Quick Actions menu does: a default Quick Action the user removed, or any menu bar item a toolbar made with New Toolbar can hold, also one More Quick Actions leaves out, by the id toolbar.addCommand takes for it; the button of an item in a submenu shows the submenu's name before the item's (Slice: Make); kept in the preferences; a menu path or a command with params finds its menu bar item, as for toolbar.addCommand; nothing selected, an unknown command, one the Quick Actions or the Image Trace button show already, `select.globalEdit` (even when the Global Edit control is hidden), a default Quick Action this selection does not offer, or more than 64 commands for the kind is an error and changes nothing → {kind, changed, actions: [{command, label}]}",
     ),
     (
         crate::panels::properties::quick_actions::REMOVE,
@@ -1091,7 +1091,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         crate::panels::properties::quick_actions::MOVE,
         "Move Quick Action",
         "",
-        "{command: id, by: -1|1} move the button for `command` one place left (-1) or right (1) among the Properties panel's Quick Actions for the selection, as Move Left and Move Right in the button's context menu do; kept in the preferences; nothing selected, a command the Quick Actions do not show, `by` other than -1 or 1, or a move past either end is an error and changes nothing → {kind, changed, actions}",
+        "{command: id, by: -1|1} move the button for `command` one place earlier (-1) or later (1) in the saved order among the Properties panel's Quick Actions for the selection, which is left and right, respectively, in a left-to-right interface; kept in the preferences; nothing selected, a command the Quick Actions do not show, `by` other than -1 or 1, or a move past either end is an error and changes nothing → {kind, changed, actions}",
     ),
     (
         crate::panels::properties::quick_actions::RESET,
