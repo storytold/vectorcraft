@@ -826,6 +826,79 @@ fn a_cmyk_image_that_keeps_its_numbers_carries_its_cmyk_profile() {
     assert!(!String::from_utf8_lossy(&bytes).contains("/S/Luminosity"), "no luminosity soft mask");
 }
 
+/// With Preserve Numbers to a CMYK destination, a CMYK image that carries a CMYK profile other than
+/// the destination's is converted from that profile to the destination, masked or not, and is not
+/// tagged with the profile its old numbers were in. An untagged image and one that carries the
+/// destination's profile keep their numbers, and so does one whose profile the color engine can't
+/// use, with a warning.
+#[test]
+fn preserve_numbers_converts_a_cmyk_image_that_carries_another_profile() {
+    let ink = [0u8, 102, 255, 0];
+    let own = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let dest = cms::icc_bytes(cms::FOGRA51_CMYK).unwrap();
+    let source = cms::active();
+    let from = source.with_cmyk_icc(&own).unwrap();
+    let to = source.with_cmyk_icc(&dest).unwrap();
+    let units = |v: [u8; 4]| v.map(|v| f32::from(v) / 255.0);
+    let convert = |v: [u8; 4]| {
+        let [c, m, y, k] = units(v);
+        let Color::Cmyk { c, m, y, k } = from.convert_into(&to, &Color::Cmyk { c, m, y, k }, source.settings().intent) else {
+            panic!("a CMYK color converts to CMYK");
+        };
+        [c, m, y, k].map(|v| (v * 255.0).round() as u8)
+    };
+    let want = convert(ink);
+    assert!(!close(&want, &ink, 3), "the two profiles give other numbers: {want:?}");
+    let export = |d: &Document, profiles: &str| {
+        let s = json!({"output": {"conversion": "preserveNumbers", "destination": cms::FOGRA51_CMYK, "profiles": profiles}});
+        let out = export_with_report(d, &opts(s.clone())).unwrap_or_else(|e| panic!("{s}: {e}"));
+        let w: Vec<Written> = written(&out.bytes).into_iter().filter(|w| w.space != "DeviceGray").collect();
+        assert_eq!(w.len(), 1, "{s}: {w:?}");
+        let back = import(&out.bytes).unwrap();
+        let inks: Vec<Vec<u8>> = all_images(&back).iter().filter_map(|b| b.cmyk()).map(|i| i.data).collect();
+        assert_eq!(inks.len(), 1, "{s}");
+        (w.into_iter().next().unwrap(), inks.into_iter().next().unwrap(), out.warnings)
+    };
+    for profiles in ["default", "all"] {
+        let (w, inks, warnings) = export(&image_doc(cmyk_tiff_with(ink, 4, 4, &own), 4, 4), profiles);
+        assert_eq!(inks.len(), 64, "{profiles}");
+        assert!(inks.as_chunks::<4>().0.iter().all(|p| close(p, &want, 3)), "{profiles}: {:?} vs {want:?}", &inks[..4]);
+        assert!(w.icc.as_deref() != Some(&*own), "{profiles}: not tagged with the profile it left");
+        assert!(warnings.is_empty(), "{profiles}: {warnings:?}");
+        // Masked, it is converted the same way.
+        let mut d = masked_doc(png(image::GrayImage::from_raw(2, 2, vec![255, 128, 0, 64]).unwrap()), true, false);
+        d.images.insert("img".into(), cmyk_tiff_with(ink, 2, 2, &own));
+        let (w, inks, _) = export(&d, profiles);
+        assert!(w.smask, "{profiles}: {w:?}");
+        assert_eq!(inks.len(), 16, "{profiles}");
+        assert!(inks.as_chunks::<4>().0.iter().all(|p| close(p, &want, 3)), "{profiles}, masked: {inks:?} vs {want:?}");
+        // Untagged, or in the destination's profile: the numbers as they were.
+        for blob in [ImageBlob::cmyk_tiff(&Inks::new(4, 4, flat(ink, 16)).unwrap()).unwrap(), cmyk_tiff_with(ink, 4, 4, &dest)] {
+            let (_, inks, _) = export(&image_doc(blob, 4, 4), profiles);
+            assert_eq!(inks, flat(ink, 16), "{profiles}");
+        }
+        // A profile the color engine can't use: the numbers as they were, with a warning.
+        let (_, inks, warnings) = export(&image_doc(cmyk_tiff_with(ink, 4, 4, &cmyk_profile(|_| {})), 4, 4), profiles);
+        assert_eq!(inks, flat(ink, 16), "{profiles}");
+        assert_eq!(warnings, [crate::output::CMYK_PROFILE_UNUSED], "{profiles}");
+        // So does a malformed one, which tags nothing.
+        let broken = cmyk_profile(|i| i[136..140].copy_from_slice(&150u32.to_be_bytes()));
+        let jpg = ImageBlob::new("image/jpeg", cmyk_jpeg_with(&flat(ink, 16), 4, 4, &broken));
+        assert!(jpg.cmyk_icc_profile().is_some() && crate::images::cmyk_icc(&jpg).is_none());
+        let (_, inks, warnings) = export(&image_doc(jpg, 4, 4), profiles);
+        assert!(close(&inks, &flat(ink, 16), 3), "{profiles}: {inks:?}");
+        assert_eq!(warnings, [crate::output::CMYK_PROFILE_UNUSED], "{profiles}");
+    }
+    // The converted inks look in the destination as the image's inks did in its own profile: a
+    // color both profiles print, compared in Lab.
+    let soft = [51u8, 38, 38, 13];
+    let (_, inks, _) = export(&image_doc(cmyk_tiff_with(soft, 4, 4, &own), 4, 4), "default");
+    let got = inks.get(..4).and_then(|p| <[u8; 4]>::try_from(p).ok()).unwrap();
+    assert!(!close(&got, &soft, 0), "converted: {got:?}");
+    let de = cms::lab::delta_e2000(from.cmyk_to_lab(units(soft)), to.cmyk_to_lab(units(got)));
+    assert!(de < 2.0, "ΔE2000 {de} for {soft:?} → {got:?}");
+}
+
 /// When CMYK colors are DeviceCMYK in the output intent's profile, a CMYK image that carries that
 /// profile is DeviceCMYK too, and with `none` so is one that carries another profile; elsewhere
 /// it keeps its own (#1954).

@@ -244,9 +244,14 @@ impl Exporter<'_> {
             let rgb_in_cmyk =
                 !cmyk_image && self.convert && doc.color_mode == vectorcraft_doc::ColorMode::Cmyk && !crate::images::is_grey(&blob.bytes);
             let to_cmyk = matches!(out.pixels(), Some(crate::output::Pixels::Cmyk(_)));
+            let mut profile_warning = None;
             let r = if cmyk_image {
                 let icc = out.cmyk_image_icc(blob);
-                crate::images::recode_cmyk(blob, size, c, interpolate, out.cmyk_pixels(), None, out.cmyk_tag(icc.as_deref()))
+                let convert = out.image_cmyk_pixels(blob).unwrap_or_else(|w| {
+                    profile_warning = Some(w);
+                    None
+                });
+                crate::images::recode_cmyk(blob, size, c, interpolate, convert.as_deref(), None, out.cmyk_tag(icc.as_deref()))
             } else {
                 crate::images::recode(
                     &blob.bytes,
@@ -285,7 +290,7 @@ impl Exporter<'_> {
                 set.insert(key.to_string());
             }
             // An image left out gets the warning below instead.
-            for w in [r.warning, r.note].into_iter().flatten().filter(|_| img.is_some()) {
+            for w in [profile_warning, r.warning, r.note].into_iter().flatten().filter(|_| img.is_some()) {
                 self.warn(w);
             }
             img
@@ -367,8 +372,13 @@ impl Exporter<'_> {
             }
             let icc = self.out.cmyk_image_icc(blob);
             let tag = self.out.cmyk_tag(icc.as_deref());
-            let r = crate::images::recode_cmyk(blob, size, self.compression, interpolate, self.out.cmyk_pixels(), Some(alpha), tag);
-            if let (Some(w), Some(_)) = (r.warning, &r.image) {
+            let mut profile_warning = None;
+            let convert = self.out.image_cmyk_pixels(blob).unwrap_or_else(|w| {
+                profile_warning = Some(w);
+                None
+            });
+            let r = crate::images::recode_cmyk(blob, size, self.compression, interpolate, convert.as_deref(), Some(alpha), tag);
+            for w in [profile_warning, r.warning].into_iter().flatten().filter(|_| r.image.is_some()) {
                 self.warn(w);
             }
             let written = r.written_alpha.filter(|(_, _, a)| retain_alpha && a.iter().any(|v| *v < 255));

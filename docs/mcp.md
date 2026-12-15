@@ -2167,7 +2167,10 @@ and is written at 8 bits in PDF 1.3 and 1.4 files.
 CMYK images stay CMYK (DeviceCMYK, or ICC-based with the CMYK profile when colours are tagged, as in PDF/X-3 and
 PDF/X-4, where an image in the output intent's profile is DeviceCMYK): a CMYK JPEG neither resampled nor recompressed is written unchanged except that its `ICC_PROFILE` segments are removed when `output.profiles` is `none` (except in PDF/A, and in PDF/X-3 and PDF/X-4 files that do not write CMYK colors as DeviceCMYK) and in PDF/X-3 and PDF/X-4 when they are the CMYK output intent's profile and CMYK colors are DeviceCMYK, and the others' ink amounts are
 resampled and compressed again (CMYK JPEG or ZIP). `output.conversion` converts them like CMYK colours: `destination`
-to another CMYK profile or to RGB, `preserveNumbers` (and PDF/X-1a) keeps their numbers in a CMYK destination.
+to another CMYK profile or to RGB, `preserveNumbers` (and PDF/X-1a) keeps their numbers in a CMYK destination, except
+that a CMYK image that carries a CMYK profile other than the destination's is converted from that profile to the
+destination and written without it (a profile the color engine can't use leaves its numbers as they are, with a
+warning).
 `document.pdfSettings` lists the options that differ from the preset and the warnings without writing a file.
 The Summary section's Save Summary… button writes what the section shows to a text file (UTF-8 without a byte order
 mark, LF line endings), and its save panel suggests `<document> PDF Summary.txt` in the document's folder; the web
@@ -11523,6 +11526,10 @@ RGB destination, the document's own RGB profile included (written as sRGB when c
 destination and converts from sRGB to a CMYK one. A gray image that carries one is converted to sRGB grays in an
 sRGB destination and keeps its profile in the others, and a profile the color engine can't
 read leaves the image as it is in an RGB destination, with a warning, and its numbers read as sRGB in a CMYK one.
+In a CMYK destination, a CMYK image that carries a CMYK profile other than the destination's is converted from that
+profile to the destination with the same intent and written without it, while an untagged CMYK image and one in the
+destination's profile keep their numbers (a CMYK profile the color engine can't use leaves the numbers as they are, with the warning "a CMYK image carries a
+color profile that couldn't be read, so its numbers were kept instead of being converted to the Output destination").
 In both modes, any other image whose colors are converted (a CMYK image, an RGB image going to a CMYK destination, or
 with `destination` an RGB image going to an RGB one other than sRGB) but whose pixels are more than VectorCraft decodes
 or can't be written that way is left out with the warning "an image couldn't be converted to the Output destination and

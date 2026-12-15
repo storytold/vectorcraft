@@ -9,7 +9,9 @@
 //!   model when their profile differs from the destination; `preserveNumbers` converts only the
 //!   colours of the other model (and Lab ones), keeping the numbers of those already in it.
 //!   Grey stays grey. Images (and freeform gradients' images) are converted the same way, pixel
-//!   by pixel (CMYK images too: they keep their numbers unless converted, see [`CmykPixels`]);
+//!   by pixel (CMYK images too: they keep their numbers unless converted, see [`CmykPixels`];
+//!   a CMYK image that carries a CMYK profile other than a CMYK destination whose numbers are kept
+//!   is converted from that profile to the destination, see [`ColorOut::image_cmyk_pixels`]);
 //!   printer's marks are not. With `destination` and an sRGB destination, a gray or RGB image
 //!   that carries an ICC profile is converted from it to sRGB with the same intent and written
 //!   without it ([`ColorOut::image_srgb_intent`]); with `destination` and a destination its
@@ -43,10 +45,11 @@
 //!   own output intent: neither is written there. PDF/X files always have one: blank, the CMYK
 //!   profile in effect. A profile that also tags colours is embedded once, shared by both.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use craft::pdf::write::backend as krilla;
 use krilla::image::ImageColorspace;
+use sha2::{Digest, Sha256};
 use vectorcraft_color::Color;
 use vectorcraft_color::cms::{self, Cms, CmykLut, Intent, Model, ProfileKind, ProofLut};
 use vectorcraft_doc::{ColorMode, Document};
@@ -56,6 +59,18 @@ use crate::{ColorConversion, PdfError, PdfSettings, ProfileCatalog, ProfileInclu
 
 /// Most characters of an output intent's text entries written.
 const MAX_TEXT: usize = 255;
+
+/// Most conversion tables of CMYK images' own profiles kept at once
+/// ([`ColorOut::image_cmyk_pixels`]).
+const MAX_OWN_CMYK_TABLES: usize = 8;
+
+/// A table [`ColorOut::image_cmyk_pixels`] keeps: the SHA-256 of a CMYK profile and its transform.
+type OwnCmykEntry = ([u8; 32], Option<Arc<CmykPixels>>);
+
+/// The warning for a CMYK image whose numbers are kept because the colour engine can't use the
+/// CMYK profile it carries ([`ColorOut::image_cmyk_pixels`]).
+pub(crate) const CMYK_PROFILE_UNUSED: &str =
+    "a CMYK image carries a color profile that couldn't be read, so its numbers were kept instead of being converted to the Output destination";
 
 /// The destination colours are converted to.
 struct Dest {
@@ -103,7 +118,12 @@ pub(crate) struct ColorOut {
     /// ([`Self::tagged_pixels`]).
     tagged_pixels: OnceLock<Option<Pixels>>,
     /// The CMYK image transform, built when the first CMYK image needs it.
-    cmyk_pixels: OnceLock<Option<CmykPixels>>,
+    cmyk_pixels: OnceLock<Option<Arc<CmykPixels>>>,
+    /// The transforms of CMYK images that carry a CMYK profile other than a CMYK destination whose
+    /// numbers are kept ([`Self::image_cmyk_pixels`]), keyed by the SHA-256 of the profile's bytes.
+    /// Entries are ordered from least to most recently used. Each transform is built on demand.
+    /// An entry stores `None` when the color engine can't use the profile.
+    own_cmyk_pixels: Mutex<Vec<OwnCmykEntry>>,
     intent: Intent,
     /// The output intent and Trapped entries to write.
     catalog: Option<Catalog>,
@@ -150,6 +170,7 @@ impl Default for ColorOut {
             pixels: OnceLock::new(),
             tagged_pixels: OnceLock::new(),
             cmyk_pixels: OnceLock::new(),
+            own_cmyk_pixels: Mutex::new(Vec::new()),
             intent,
             catalog: None,
             standard: Standard::None,
@@ -449,12 +470,13 @@ impl ColorOut {
     }
 
     /// The CMYK profile CMYK image `blob` is tagged with ([`crate::images::cmyk_icc`]): the one it
-    /// carries, when its numbers are kept and the Profiles setting or the standard includes source
-    /// profiles. `None` otherwise, and in PDF/X-1a, whose images are untagged CMYK. When CMYK
-    /// colors are DeviceCMYK ([`Self::device_cmyk`]), an image that carries the output intent's
-    /// profile is untagged too, and so is every CMYK image with `none`.
+    /// carries, when its numbers are kept ([`Self::image_cmyk_pixels`] gives no conversion) and the Profiles
+    /// setting or the standard includes source profiles. `None` otherwise, and in PDF/X-1a, whose
+    /// images are untagged CMYK. When CMYK colors are DeviceCMYK ([`Self::device_cmyk`]), an image
+    /// that carries the output intent's profile is untagged too, and so is every CMYK image with
+    /// `none`.
     pub(crate) fn cmyk_image_icc(&self, blob: &vectorcraft_doc::ImageBlob) -> Option<Vec<u8>> {
-        if !self.image_icc || self.cmyk_pixels().is_some() {
+        if !self.image_icc || self.image_cmyk_pixels(blob).is_ok_and(|p| p.is_some()) {
             return None;
         }
         let icc = crate::images::cmyk_icc(blob)?;
@@ -495,25 +517,76 @@ impl ColorOut {
     /// How CMYK images' ink amounts are converted; `None` when they keep their numbers (no
     /// conversion, or to a CMYK destination that keeps them).
     pub(crate) fn cmyk_pixels(&self) -> Option<&CmykPixels> {
-        self.cmyk_pixels
-            .get_or_init(|| {
-                let d = self.dest.as_ref().filter(|d| !(d.keep && d.model == Model::Cmyk))?;
-                let cmyk = d.model == Model::Cmyk;
-                // Each ink combination as a CMYK colour is written.
-                let lut = CmykLut::build(|[c, m, y, k]| {
-                    let out = self.color(&Color::Cmyk { c, m, y, k }, self.intent, false, true);
-                    if cmyk {
-                        return d.cms.to_cmyk(&out, self.intent);
-                    }
-                    let [r, g, b] = match out {
-                        Color::Rgb { r, g, b } => [r, g, b],
-                        other => d.cms.srgb_to_rgb(d.cms.display_rgb(&other)),
-                    };
-                    [r, g, b, 0.0]
-                });
-                Some(CmykPixels { lut, cmyk })
-            })
-            .as_ref()
+        self.shared_cmyk_pixels().as_deref()
+    }
+
+    /// How the ink amounts of CMYK image `blob` are converted: as [`Self::cmyk_pixels`] says, but
+    /// when a CMYK destination keeps CMYK numbers (Preserve Numbers, PDF/X-1a, or the destination
+    /// is the document's own CMYK profile), an image that carries a CMYK profile
+    /// ([`crate::images::cmyk_icc`]) other than the destination's is converted from that profile
+    /// to the destination, as only untagged CMYK and CMYK in the destination's profile keep their
+    /// numbers. The inks convert from profile to profile through ProPhoto RGB
+    /// ([`Cms::convert_into`]), the destination taken as its ICC profile, so colours outside sRGB
+    /// keep their place. `Err` with [`CMYK_PROFILE_UNUSED`] when the colour engine can't use the
+    /// image's profile, a malformed one included: its numbers are then kept.
+    pub(crate) fn image_cmyk_pixels(&self, blob: &vectorcraft_doc::ImageBlob) -> Result<Option<Arc<CmykPixels>>, &'static str> {
+        let Some(d) = self.dest.as_ref().filter(|d| d.keep && d.model == Model::Cmyk) else {
+            return Ok(self.shared_cmyk_pixels().clone());
+        };
+        let Some(icc) = crate::images::cmyk_icc(blob) else {
+            // A profile that isn't one a CMYK image can carry is not read: the numbers stay, with
+            // the warning.
+            return if blob.cmyk_icc_profile().is_some() { Err(CMYK_PROFILE_UNUSED) } else { Ok(None) };
+        };
+        let dest_icc = d.cms.cmyk_icc_bytes().ok();
+        if dest_icc.as_deref() == Some(icc.as_slice()) {
+            return Ok(None);
+        }
+        let key: [u8; 32] = Sha256::digest(&icc).into();
+        let mut own = self.own_cmyk_pixels.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(index) = own.iter().position(|(cached_key, _)| *cached_key == key) {
+            let entry = own.remove(index);
+            let p = entry.1.clone();
+            own.push(entry);
+            return p.map(Some).ok_or(CMYK_PROFILE_UNUSED);
+        }
+        let to = dest_icc.and_then(|b| d.cms.with_cmyk_icc(&b).ok());
+        let to = to.as_ref().unwrap_or(&d.cms);
+        let p = self.source.with_cmyk_icc(&icc).ok().map(|from| {
+            // Each ink combination converted from the image's profile to the destination's.
+            let lut = CmykLut::build(|[c, m, y, k]| match from.convert_into(to, &Color::Cmyk { c, m, y, k }, self.intent) {
+                Color::Cmyk { c, m, y, k } => [c, m, y, k],
+                other => to.to_cmyk(&other, self.intent),
+            });
+            Arc::new(CmykPixels { lut, cmyk: true })
+        });
+        // Each table uses about 1.3 MiB. A full cache discards its least recently used entry.
+        if own.len() >= MAX_OWN_CMYK_TABLES {
+            own.remove(0);
+        }
+        own.push((key, p.clone()));
+        p.map(Some).ok_or(CMYK_PROFILE_UNUSED)
+    }
+
+    /// The transform [`Self::cmyk_pixels`] gives, built when the first CMYK image needs it.
+    fn shared_cmyk_pixels(&self) -> &Option<Arc<CmykPixels>> {
+        self.cmyk_pixels.get_or_init(|| {
+            let d = self.dest.as_ref().filter(|d| !(d.keep && d.model == Model::Cmyk))?;
+            let cmyk = d.model == Model::Cmyk;
+            // Each ink combination as a CMYK colour is written.
+            let lut = CmykLut::build(|[c, m, y, k]| {
+                let out = self.color(&Color::Cmyk { c, m, y, k }, self.intent, false, true);
+                if cmyk {
+                    return d.cms.to_cmyk(&out, self.intent);
+                }
+                let [r, g, b] = match out {
+                    Color::Rgb { r, g, b } => [r, g, b],
+                    other => d.cms.srgb_to_rgb(d.cms.display_rgb(&other)),
+                };
+                [r, g, b, 0.0]
+            });
+            Some(Arc::new(CmykPixels { lut, cmyk }))
+        })
     }
 
     /// `pdf` with the output intent and Trapped entries, and a PDF/X file's identification
