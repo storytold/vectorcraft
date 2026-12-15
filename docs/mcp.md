@@ -826,18 +826,21 @@ log records to reach your client.
 
 A call runs to the end before its reply, and the engine runs one call at a time, in the order the
 lines arrived. A thread of its own reads the stream meanwhile, so the server still hears the client
-while an export runs (#2165, #2171, #2172):
+while a long call runs (#2165, #2171, #2172):
 
 - **Cancellation.** `notifications/cancelled {requestId}`
   ([spec](https://modelcontextprotocol.io/specification/2025-06-18/basic/utilities/cancellation))
-  takes a request out of the queue, or stops the one that is running, and **that request gets no
-  reply**. A running export, flatten, bake or render notices at its next checkpoint (between pages
+  removes a queued request or asks a running call to stop. **The canceled request
+  gets no reply.** A running export, flatten, bake or render notices at its next checkpoint (between pages
   and artboards, between flattened groups, while drawing objects), returns, and writes nothing: the
   document is exactly as it was and the engine is free for the next call. An unknown, finished or
   malformed `requestId` is ignored, and so is a cancel of `initialize`. A call without checkpoints
   (every ordinary edit is over in milliseconds) runs to its end, but its reply is dropped all the
-  same. Against a running app (`--connect`) the server stops waiting and drops the connection, but
-  the app cannot be told to stop what it started.
+  same. A headless PDF import checks for cancellation between pages and before opening the
+  document. If a checkpoint observes cancellation, the document stays closed. Cancellation
+  after the document opens can suppress a pending reply while leaving the document open.
+  With `--connect`, the server stops waiting and drops the connection if it observes cancellation
+  while waiting for the app's reply. The command can continue in the app.
   Print jobs also check for cancellation while reading separated image plates and between output
   sheets. In headless mode, the existing output file stays intact if the job observes cancellation
   before replacing it. A cancel after replacement can still suppress the reply. With `--connect`,
@@ -846,8 +849,14 @@ while an export runs (#2165, #2171, #2172):
   ([spec](https://modelcontextprotocol.io/specification/2025-06-18/basic/utilities/progress)) before
   its reply: the PDF writer reports "Writing page 2 of 5" with `progress` 2 and `total` 5, raster
   export reports each artboard, `document.exportForScreens` and `assets.export` report each file
-  ("Exporting file 3 of 250", in place of their encoders' steps), and the PDF flattening stage reports a message without a total. `progress` only grows, updates come at most every 200 ms (the last page always),
-  and none follows the reply. A client that does not read fast enough misses updates, never the reply.
+  ("Exporting file 3 of 250", in place of their encoders' steps), and the PDF flattening stage
+  reports a message without a total. Each update increases `progress`, and updates stop before
+  the reply. The server sends updates at least 200 ms apart and can send a final step with a known
+  total sooner. A slow client can miss progress updates while the server waits to deliver the reply.
+  In headless mode, `document.open`, `file.open` and `open_file` imports of several PDF pages as
+  art or linked pages start at 0, report the number of pages read between pages, and finish at
+  the number selected. The progress notifications use `"pdf page"` as the message and the number
+  selected as `total`. A one-page import reports no page steps.
 - **A busy engine.** `ping`, `tools/list`, `resources/list`, `resources/templates/list`,
   `prompts/list` and `prompts/get` need no engine and are answered at once, whatever is running.
   Anything else that arrives while a call has already run for two seconds is not queued behind it:
@@ -6404,7 +6413,8 @@ Redo, a cancelled drag or scrub), the matches it no longer has leave the Global 
 are left. An edit that would take any match past the canvas fails with the coordinates-out-of-range error and changes
 nothing. Nothing of it is saved. Before Global Edit starts, while one object that `select.globalEdit` accepts is
 selected with the Selection tool, the canvas highlights the other objects a start would take with the current Global
-Edit Options (none while a drag is in progress, or when there are none).
+Edit Options (none while a drag edits the document, when there are none, or with the `highlightSimilarObjects`
+preference off).
 
 Rotated copies are edited together as in [Design a modern geometric
 logo](https://helpx.adobe.com/vn_vi/illustrator/how-to/modern-logo-design.html), where copies of a group rotated
@@ -9650,11 +9660,14 @@ Without a `name`, `object.pattern.edit` edits the pattern that fills or strokes 
 `object.repeat.mirror` return the error "no such object id N", and change nothing, when an `ids` entry names no object,
 even when the other entries name objects.
 
-`object.repeater.make` makes a Repeater from two or more objects (`ids`, else the selection): copies of the shapes on a
-grid that fills the boundary, a path or compound path. `boundary` names the boundary; without it, the object with the
-largest bounds is the boundary. The Repeater keeps the shapes, then the boundary, as its source. The grid is centered on
-the boundary's bounds and turned by `angle` (degrees, clockwise); the copies keep the shapes' own angle, and the flips
-and the fit to a cell follow the grid's axes. Each cell is `extentW` by `extentH` points (default:
+`object.repeater.make` makes a Repeater from two or more outermost objects (`ids`, else the selection).
+`boundary` names one of those objects, a path or compound path that the copies fill. When omitted, only the
+outermost objects given are candidates. The command chooses the path or compound path with the largest geometric
+bounds area, favoring the backmost object in a tie. Guide paths are never chosen as the default boundary.
+If `ids` names a group, its larger child path, and a smaller separate path, the separate path becomes the boundary.
+The Repeater keeps the shapes, then the boundary, as its source.
+The grid is centered on the boundary's bounds and turned by `angle` (degrees, clockwise). The copies keep the shapes'
+own angle, and the flips and the fit to a cell follow the grid's axes. Each cell is `extentW` by `extentH` points (default:
 the shapes' size, at least 1 pt wide and high), cells are `spaceX` and `spaceY` apart (default: a quarter of the cell),
 and the shapes are scaled to fill `content` percent of a cell (0 to 1000, default 100), keeping their proportions.
 `shiftX` moves every other row across and `shiftY` every other column down, in percent of a step (-1000 to 1000 inclusive,
@@ -10320,7 +10333,17 @@ art, or the instance's own, paint onto it.
 `object.expand {object?, fill?, stroke?, gradient?, steps?}` (Object → Expand…) turns the selection into plain art in
 one undo step. `object` (on by default) turns the symbol instances in the selection without effects (on the instance
 or on its fills and strokes) and not in perspective, those in a placed document's art included, into their art as `symbol.breakLink` places it (the instances
-that art holds stay instances; a hidden or locked instance's art stays hidden or locked), outlines type, turns live shapes into paths and bakes effects; `stroke` (on)
+that art holds stay instances; a hidden or locked instance's art stays hidden or locked), outlines type, turns live shapes into paths, turns gradient meshes, those in blends, repeats and envelopes included,
+into groups of flat-colored pieces in their place in the stacking order (as `object.mesh.expand` does) and bakes effects.
+A mesh's perspective plane, Text Wrap and any effect that could not be baked stay on its group. The pieces are cut and
+colored as in SVG export. If the mesh has no see-through points, and neither it nor a group it is in has Text Wrap,
+each piece extends under later pieces, except across a fold, to keep the background from showing at their shared edges. Area type that wrapped
+around the mesh's bounding box wraps around the group's pieces after expansion, as it does around any group. A mesh in a
+blend that stays live (the steps of a blend of blends) stays a mesh. Mesh expansion makes at most 4,000,000 objects, and
+no more objects and anchor points than keep the document within the limits for opening a document (4,194,304
+objects and 33,554,432 anchor points, or 524,288 and 4,194,304 in the web build), counting its objects, the anchor
+points of its paths and the outlines area type wraps around. Past a limit, the whole Expand is an
+error that leaves the artwork unchanged. `stroke` (on)
 outlines strokes into filled paths, the stroked paths that baking effects leaves included (a group's own stroke among
 them, #3089); `fill` (on) expands gradient fills: with `gradient: "objects"` (the default) into
 `steps` (1–1000, default 255) solid objects (rectangles across a linear gradient, each from its band to the far end so
@@ -12452,6 +12475,9 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   there, by its fill, stroke, path or bounds (a symbol instance, for example,
   is hit anywhere in its bounds), the topmost such path first, except in Outline view and on a layer whose Preview is
   off; guides and clipping paths are still picked by their path only (#9175).
+- `highlightSimilarObjects` (on by default): while one object is selected with the Selection tool and Global Edit is
+  off, the canvas outlines the other objects `select.globalEdit` would take (see Global Edit). Off, those objects are
+  outlined only while Global Edit is on; `select.globalEditOptions` still counts them.
 - `ctrlClickSelectsBehind` (on by default): after a first Selection tool click with `mods: {cmd: true}` (Command on
   macOS, Ctrl elsewhere), which Direct Selection or Group Selection takes, each further such click with Cmd held
   selects the object under the selected one there, members of groups one by one, the next such click the one under
@@ -12936,6 +12962,22 @@ File Handling › `appendConverted` (on by default): an older native file (the f
 older format version) opens titled `<name> [Converted]`, and Save doesn't write over it: `document.save` without a
 `path` answers with a suggested `.vectorcraft` name (the app asks for one). Off, it opens under its own name and Save
 writes over it.
+
+The File Handling preference `hostSaveInPlace` is off by default and appears when a web host can open files.
+With it on, a document the hosting page opens
+(`vectorcraft:open`, `window.vectorcraft.openFile`) keeps the file's name as its file, so Save sends it back to the page
+under that name and in its format without asking, where a file of that format opened from disk would save back. A
+file whose name another open document already has as its file opens untitled, and on the web Save of a document whose
+file name another open document shares asks for a name and a format, suggesting a numbered name no open document
+uses. The app checks the suggestion again after any follow-up options or confirmation dialog. If another document
+took the name, Save asks again with the next available number. You can replace the suggestion with a name of your
+choice. An automatic save to the hosting page checks every filename it will write, including companion files.
+If a name is taken or too long, the app stops before writing any files.
+With the preference off, the document opens untitled and its first Save asks for a name and a format
+(see `docs/web-embed.md`). Keep the cleaned filename within 255 characters, including the extension.
+The `vectorcraft:open` bridge keeps the first 255 characters. With `window.vectorcraft.openFile`, a longer
+cleaned name opens the document untitled even with the preference on, so its first Save asks for a name
+and a format. `prefs.set` requires a boolean.
 
 ## Width points
 
@@ -14905,6 +14947,14 @@ Batch exports (#1935):
   `preset`, its format settings, its prefix (none when it has none), its `folders` (Create Sub-folders is on for `rows`
   only) and anti-aliasing. With Create Sub-folders off, `assets.export` writes every file into the folder itself,
   mobile and density rows included.
+- **Extended dialog options:** with the File Handling preference `exportForScreensExtended` on (`prefs.set`; off by
+  default), the Export for Screens dialog also shows Export Preset (Custom and every preset, with Save Preset… and
+  Delete Preset buttons; Delete applies to a saved preset only), Folders (the five `folders` modes, in place of
+  Create Sub-folders), Insert (adds a token to the end of the filename pattern), Start at (`counterStart`, a whole
+  number from 0 to 999999), an example of the first file's name, and a Preset list for the format rows (Custom, or the
+  mobile or density rows). With it off, the dialog shows its standard controls only. Whatever the preference, `ui.dialog.set` on the dialog takes `folders`
+  (one of the five modes) and `counterStart` (a whole number from 0 to 999999) and refuses other values, and
+  `ui.inspect` reports the folder mode in effect as `folders`.
 
 ```json
 {"name":"run_command","arguments":{"command":"document.exportForScreens","params":{"range":"1-3","name":"COMPANY-Logo-<filename>-####-YYYYMMDD","folders":"format","formats":[{"format":"svg"},{"format":"png"},{"format":"pdf"},{"format":"pdf","suffix":"-print","marks":{"trim":true,"registration":true,"colorBars":true,"pageInfo":true}}]}}}
@@ -15095,6 +15145,10 @@ each `%%Page` sets its paper size, separations name their ink (`%%PlateColor`) a
 (`setflat`), negatives invert the transfer, and the marks print in Registration. PostScript has no transparency: it
 is flattened first with `flattenerPreset` (`medium` by default; `high`, `low` or a saved one), with a warning.
 
+PostScript separations apply brush overprint to symbol paints and colorized images in brush stamps. They warn when
+the symbol expansion limit leaves artwork out of an overprinting stamp. Print separations preserve source pixels
+for colorized brush tips and brush opacity masks when the same image also prints as artwork.
+
 The Graphics section's Fonts setting (`settings.graphics.fonts`) sets how the PostScript file carries type in a solid
 fill, as [the help page](https://help.adobe.com/archive/en_US/illustrator/cs3/illustrator_cs3_help.pdf#page=418)
 describes the three choices. `subset` (the default) defines, in each page's setup, Type 3 fonts drawn from the face's
@@ -15138,8 +15192,12 @@ and an area being restored or discarded is held, so two apps launched together n
 `file.recovery.list` → `{copies: [{file, title, path, format, saved, open, running}], location}` (`open`: the copy of a
 document open here; `running`: kept by another VectorCraft that is running). `file.recovery.restore {file?}` opens
 copies left behind (default: all) as `"<name> [Recovered]"`: modified, and Save asks where to save them (suggesting
-their original file); the copy moves into this app's area. `file.recovery.discard {file?}` deletes them. Without a
-folder or browser storage the commands are disabled and say how to set one.
+their original file); the copy moves into this app's area. When cancellation stops a batch after at
+least one copy opens, the engine result lists those copies with `"cancelled": true`. An MCP request
+canceled by the client gets no reply. With `--connect`, cancellation while waiting for the app's
+reply drops the connection, and the restore can finish in the app. Check `file.recovery.list` and
+the open documents to see which copies were restored. `file.recovery.discard {file?}` deletes the
+copies. Without a folder or browser storage the commands are disabled and say how to set one.
 
 ```json
 {"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"recoveryFolder","value":"/tmp/vc-recovery"}}}
@@ -16928,19 +16986,43 @@ for near matches; when none passes, the shape stays an outline. Glyphs fused int
 or 65,536 path elements is matched whole only. One command groups at most 16,384 contours, in selection order; the shapes after them are
 matched whole only. Near matching compares a shape with the glyphs of at most the 256 outlines closest to it in
 proportion; glyphs drawn alike (copies of one font under other names, or one outline under several characters) are one
-outline and are fitted once. It takes at
-most 50 million point comparisons per shape and 2 billion per command, ranking a glyph by proportion counting as one
-comparison per contour and one more, and comparing its outline with one of at most 4 others that hash alike counting
-as one per element of its outline; past them, the glyphs not yet ranked or compared are left out. Those 256 outlines
-can all be glyphs of other fonts drawn alike (a period or a dot): a shape matched whole, whose matches are all near
-matches in other fonts than that of the line before it, is also compared with the glyphs of the 256 outlines of that
-line's font closest to it in proportion when it does not join the line, and joins the line when one of them fits. A
-shape with an exact match, a shape split into several glyphs, a shape that matches no glyph at all and a shape after an
-unmatched shape are not compared again. It looks glyphs up for at most 1,024 distinct shapes and runs per command: every selected shape first, in
-selection order, then the runs of groups of the compound paths. With letters of a selected image, the outlines and the
-letters each keep up to 512 of them when both have more, and either takes the room the other leaves. Glyphs close only to the shapes and runs past that
-limit are not looked up. At most 262,144 glyphs are drawn to check whether they could near match, and at most 32,768
-are indexed for it, each face taking an equal share of both; of a face's glyphs, those closest to the selected shapes
+outline and are fitted once. Each near-match lookup for a shape has a work budget of 50 million point comparisons. All
+near-match lookups in an index share a budget of 2 billion. Ranking a glyph by proportion counts as one comparison
+per contour plus one. Comparing its outline with one of up to four others that hash alike counts as one per outline
+element. The last check, of how far a fitted glyph's outline lies from the shape's, is not counted. The search leaves
+out glyphs it has yet to rank or compare when a budget runs out.
+
+The 256 outlines can all belong to other fonts. If a whole shape has near matches only in fonts other than the
+preceding line's font and cannot join that line, Retype searches the main indexes for up to 256 of the closest
+outlines in that font per index. The shape joins when one of those glyphs fits the line. An exact match, a split
+shape or an intervening unmatched shape prevents this lookup.
+
+After the font search, Retype retries unmatched shapes with a positive tolerance. It tries up to four of the
+highest-ranked fonts, using only matches found before the retry and the same ranking as for a line. In each font,
+it compares the whole shape with the glyphs of up to 256 outlines closest to it. It skips shapes that cannot
+be looked up for near matches, including those with more than 8 contours. Retype builds a separate index for these
+fonts using the first 1,024 distinct near keys from eligible unmatched shapes. A near key records the contour count
+and the sum of the absolute contour areas divided by the square of the total contour length. Once that limit is
+reached, the retry skips a later shape with a new key. A later shape with an already admitted key remains eligible.
+The retry index has its own budget of 2 billion point comparisons, and each lookup in one font has a budget of 50
+million, counted the same way. A recovered shape first tries any matches in the preceding line's font, then the candidates in its
+highest-ranked matched font. If it still cannot join, it can also use the preceding line's font lookup described
+above. If the shape starts a line, it uses the highest-ranked font in which it can start one.
+
+To retry a skipped shape, first undo the call if it made text. Then run Retype with a positive tolerance on smaller
+parts of the original selection that together cover it, with each shape in one part only and each skipped shape in the
+same part as nearby shapes that Retype recognized. For outlines, select the shapes of one part at a time. Retype reads a
+whole image, so for an image make a copy for each part and crop it (Crop Image or `object.cropImage` with a `rect`) so
+that the crops do not overlap and no letter is cut, then select one cropped copy at a time and delete the copies when
+done. If the image has a color mask that takes its colors from the edges or corners, leave background along the edges
+and corners of each crop, because the mask picks its colors again from the cropped pixels. Before cropping a linked image that shows its stored preview, update its link or relink it to a readable file.
+
+For the main near-match search, Retype indexes at most 1,024 distinct near keys per command. It collects keys from
+outlines and image letters separately, taking whole shapes in piece order before runs of compound path groups. If
+the outlines and image letters both supply more than 512 distinct keys, each initially gets room for 512. Either
+can use room the other leaves, and overlapping keys can leave room for more outline keys. A glyph must be close to
+an indexed key to be looked up for near matching. At most 262,144 glyphs are drawn to check whether they could near
+match, and at most 32,768 are indexed for it, each face taking an equal share of both; of a face's glyphs, those closest to the selected shapes
 in proportion are indexed. These limits apply to each set of up to 96 fonts compared and to each installed font read
 (see Retype installed fonts). When Retype finds fonts past the first 96, every shape is matched again with all the fonts
 found, and the limits start again for that match.
@@ -19994,8 +20076,13 @@ refuses a guide, a compound path, type, a path without length, a path already in
 clipping path, and a path inside a compound path, blend, envelope, repeat or Intertwine group. As objects, it skips
 layers and refuses graphs, objects already in an Objects on Path group, clipping paths, and objects inside a blend,
 envelope, repeat or Intertwine group; a member of a compound path attaches as its whole compound path. The tool
-does not highlight a clipping path or a path inside a blend, envelope, repeat or Intertwine group, and a click on one
-attaches nothing.
+does not highlight a clipping path, a path inside a blend, envelope, repeat or Intertwine group, or a path inside
+one of the selected objects, and a click on one attaches nothing. A click that misses an eligible path gives status
+bar guidance. It asks the user to select objects if the selection is empty or contains only the clicked path, and
+to click a path otherwise. A successful attachment clears the guidance if it is still visible. If the command
+refuses the attachment, the status bar shows the error. Dragging past the click threshold cancels the attachment
+for that press, even if the pointer returns to its starting point. Arrow keys stay with the gesture until release
+or cancellation.
 
 The group stays live: after every edit its objects go back on its path. Editing the path moves them, an object moved
 on its own goes back to its place, an object moved into the group (`layer.move` with `place: "inside"`) joins the end

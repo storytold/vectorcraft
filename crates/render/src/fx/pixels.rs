@@ -857,7 +857,7 @@ impl Renderer {
         if reads.three_d {
             self.three_d_draft.hash(&mut h);
         }
-        Inputs { reads, key: h.finish(), _doc: doc }
+        Inputs { reads, key: h.finish(), brush_plate: f.brush_plate.cloned(), _doc: doc }
     }
 
     /// [`DocInputs`] for document `doc`: found once a frame (and again for another document drawn
