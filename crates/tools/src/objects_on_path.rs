@@ -948,10 +948,10 @@ pub fn target(cx: &ToolContext, p: Point) -> Option<(NodeId, BezPath)> {
 
 /// The status of a click at `p` that attached nothing: [`SELECT_OBJECTS`] when nothing is selected,
 /// or nothing but the path clicked; otherwise [`CLICK_PATH`].
-fn nothing_attached(cx: &ToolContext, p: Point) -> &'static str {
+fn unattached_status(cx: &ToolContext, p: Point) -> Action {
     let path =
         vectorcraft_doc::hit::hit_test(cx.doc, p, cx.hit_options()).map(|h| h.leaf).filter(|id| cx.doc.node(*id).and_then(attachable_path).is_some());
-    if cx.selection.objects.iter().all(|id| Some(*id) == path) { SELECT_OBJECTS } else { CLICK_PATH }
+    if cx.selection.objects.iter().all(|id| Some(*id) == path) { Action::Status(SELECT_OBJECTS.into()) } else { Action::Status(CLICK_PATH.into()) }
 }
 
 pub struct ObjectsOnPathTool {
@@ -1077,7 +1077,7 @@ impl Tool for ObjectsOnPathTool {
             }
             PointerKind::Up => {
                 let Some(start) = self.press.take().filter(|q| q.distance(p) < cx.tol(3.0)) else { return vec![] };
-                let Some((path, _)) = target(cx, start) else { return vec![Action::Status(nothing_attached(cx, start).into())] };
+                let Some((path, _)) = target(cx, start) else { return vec![unattached_status(cx, start)] };
                 self.hover = None;
                 let mut out =
                     vec![Action::Exec("object.objectsOnPath.attach".into(), json!({ "path": path.0, "pivot": self.pivot, "rotate": self.rotate }))];

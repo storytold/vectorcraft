@@ -19867,7 +19867,9 @@ clipping path, and a path inside a compound path, blend, envelope, repeat or Int
 layers and refuses graphs, objects already in an Objects on Path group, clipping paths, and objects inside a blend,
 envelope, repeat or Intertwine group; a member of a compound path attaches as its whole compound path. The tool
 does not highlight a clipping path or a path inside a blend, envelope, repeat or Intertwine group, and a click on one
-attaches nothing.
+attaches nothing. A click that is not on a path the selection can attach to runs no command and says what to do next in
+the status bar: select the objects to attach when nothing is selected, or nothing but the path clicked, and click a
+path otherwise. A click that attaches clears that message; one the command refuses shows the command's error.
 
 The group stays live: after every edit its objects go back on its path. Editing the path moves them, an object moved
 on its own goes back to its place, an object moved into the group (`layer.move` with `place: "inside"`) joins the end
