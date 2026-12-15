@@ -3,7 +3,7 @@
 use craft_geom::kurbo::{BezPath, CubicBez, ParamCurve, PathEl, Point, Rect, Shape, Vec2};
 use craft_geom::{FillRule, PathData};
 use vectorcraft_doc::color::gradient::{Ramp, dither_noise};
-use vectorcraft_doc::color::{Color, ContourDirection, GradientPaint};
+use vectorcraft_doc::color::{Color, ContourDirection, ContourGradient, GradientPaint};
 
 const MAX_EDGES: usize = 4096;
 const MAX_CURVE_DEPTH: u8 = 8;
@@ -91,18 +91,8 @@ impl ContourRaster {
             return Err(ContourRasterError);
         }
         let outline = edges(&path, (0.25 / scale).min(contour.distance * 0.05).max(1e-7)).ok_or(ContourRasterError)?;
-        let along = |length: f64, k: f64| (length * k).floor().clamp(1.0, MAX_SIDE) as u16;
-        let (mut width, mut height) = (along(bounds.width(), scale), along(bounds.height(), scale));
         let budget = MAX_EDGE_SAMPLES / outline.len();
-        let cells = |w, h| usize::from(w) * usize::from(h);
-        if cells(width, height) > budget {
-            let shrink = (budget as f64 / cells(width, height) as f64).sqrt();
-            width = along(f64::from(width), shrink);
-            height = along(f64::from(height), shrink);
-            // A very thin image may have already reached one row or column.
-            width = usize::from(width).min((budget / usize::from(height)).max(1)) as u16;
-            height = height.min((budget / usize::from(width)).max(1).min(usize::from(u16::MAX)) as u16);
-        }
+        let (width, height) = raster_size(bounds, scale, pixels_per_point, contour, budget);
         let dx = bounds.width() / f64::from(width);
         let dy = bounds.height() / f64::from(height);
         let ramp = Ramp::new(&g.gradient, rgb);
@@ -116,7 +106,7 @@ impl ContourRaster {
             Some(path)
         };
         let dither = fill && g.gradient.dither;
-        let mut rgba = Vec::with_capacity(cells(width, height) * 4);
+        let mut rgba = Vec::with_capacity(usize::from(width) * usize::from(height) * 4);
         let mut has_stop_transparency = false;
         let mut has_visible_samples = false;
         for y in 0..height {
@@ -173,6 +163,41 @@ impl ContourRaster {
         }
         Some(mask)
     }
+}
+
+fn raster_size(bounds: Rect, scale: f64, pixels_per_point: f64, contour: ContourGradient, budget: usize) -> (u16, u16) {
+    let samples = |length: f64, pitch: f64| (length * pitch).floor().clamp(1.0, MAX_SIDE) as usize;
+    let (long, short) = (bounds.width().max(bounds.height()), bounds.width().min(bounds.height()));
+    let mut along = samples(long, scale);
+    let mut across = samples(short, scale);
+    if along * across > budget {
+        let shrink = (budget as f64 / (along * across) as f64).sqrt();
+        along = samples(along as f64, shrink);
+        across = samples(across as f64, shrink);
+    }
+    if contour.direction == ContourDirection::Outward {
+        // A shared scale can center the only cross-axis texel inside the shape. Reserve a
+        // square share of the budget at a pitch suited to the band.
+        let band_pitch = pixels_per_point.min(2.0 / contour.distance);
+        let mut reserved = samples(short, band_pitch).min((budget as f64).sqrt() as usize);
+        let band_diameter = 2.0 * contour.distance;
+        let keep_along = if short / band_diameter < across as f64 {
+            // The cross-axis edge samples already reach the band. Preserve the long-axis
+            // pitch so its edge samples still reach the same part of the ramp.
+            along as f64
+        } else {
+            // While gaining cross-axis coverage, keep long-axis samples inside the band
+            // if they already reach it.
+            (long / band_diameter).floor() + 1.0
+        };
+        if keep_along <= along as f64 {
+            reserved = reserved.min(budget / keep_along as usize);
+        }
+        across = across.max(reserved);
+    }
+    across = across.min(budget);
+    along = along.min(budget / across);
+    if bounds.width() >= bounds.height() { (along as u16, across as u16) } else { (across as u16, along as u16) }
 }
 
 #[derive(Clone, Copy)]
@@ -283,6 +308,52 @@ fn signed_distance(edges: &[Edge], p: Point) -> (f64, Vec2) {
 mod tests {
     use super::*;
     use vectorcraft_doc::color::{Gradient, GradientKind, GradientStop};
+
+    #[test]
+    fn thin_outward_contour_samples_both_long_edges() {
+        let mut first = GradientStop::new(0.0, Color::BLACK);
+        first.opacity = 0.0;
+        let g = GradientPaint {
+            contour: Some(ContourGradient { distance: 0.4, direction: ContourDirection::Outward }),
+            ..GradientPaint::new(Gradient::new(GradientKind::Contour, vec![first, GradientStop::new(1.0, Color::BLACK)]))
+        };
+        for bounds in [Rect::new(0.0, 0.0, 1000.0, 0.1), Rect::new(0.0, 0.0, 0.1, 1000.0), Rect::new(0.0, 0.0, 1000.0, 10.0)] {
+            for hard_edges in [false, true] {
+                let image = ContourRaster::sample(&g, &bounds.to_path(0.1), false, 8.0, true, hard_edges, &Color::to_rgb).unwrap().unwrap();
+                let (w, h) = (usize::from(image.width), usize::from(image.height));
+                assert!(w.max(h) <= MAX_SIDE as usize);
+                let alpha = |x, y| image.rgba[4 * (y * w + x) + 3];
+                let (a, b) = if w > h { (alpha(w / 2, 0), alpha(w / 2, h - 1)) } else { (alpha(0, h / 2), alpha(w - 1, h / 2)) };
+                assert!(a > 0 && b > 0, "both outward bands carry visible ramp samples");
+            }
+        }
+        let (w, h) = raster_size(Rect::new(0.0, 0.0, 1000.0, 0.9), 1.0, 8.0, g.contour().unwrap(), 32);
+        assert!(usize::from(w) * usize::from(h) <= 32 && h > 1, "the total work budget preserves samples across the band");
+    }
+
+    #[test]
+    fn outward_band_reservation_keeps_samples_on_the_long_axis() {
+        let mut first = GradientStop::new(0.0, Color::BLACK);
+        first.opacity = 0.0;
+        let mut clear = GradientStop::new(0.02, Color::BLACK);
+        clear.opacity = 0.0;
+        let g = GradientPaint {
+            contour: Some(ContourGradient { distance: 8.49, direction: ContourDirection::Outward }),
+            ..GradientPaint::new(Gradient::new(GradientKind::Contour, vec![first, clear, GradientStop::new(1.0, Color::BLACK)]))
+        };
+        let mut path = Rect::new(0.0, 0.0, 1000.0, 800.0).to_path(0.1);
+        for i in 0..600 {
+            let x = 100.0 + f64::from(i % 30) * 25.0;
+            let y = 100.0 + f64::from(i / 30) * 30.0;
+            path.extend(Rect::new(x, y, x + 4.0, y + 4.0).to_path(0.1));
+        }
+        let image = ContourRaster::new(&g, &path, true, 1.0, true, &Color::to_rgb).unwrap().unwrap();
+        let (w, h) = (usize::from(image.width), usize::from(image.height));
+        assert!(w * h * (601 * 4) <= MAX_EDGE_SAMPLES);
+        let alpha = |x, y| image.rgba[4 * (y * w + x) + 3];
+        assert!(alpha(0, h / 2) > 0 && alpha(w - 1, h / 2) > 0, "the left and right bands still carry visible ramp samples");
+        assert!(alpha(w / 2, 0) > 0 && alpha(w / 2, h - 1) > 0, "the top and bottom bands carry visible ramp samples");
+    }
 
     #[test]
     fn thin_contour_coverage_uses_the_cross_edge_pixel_pitch() {

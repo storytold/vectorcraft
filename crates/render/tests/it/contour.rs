@@ -364,3 +364,156 @@ fn an_empty_contour_draws_without_a_fallback() {
     assert!(image.pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 0));
     assert_eq!(renderer.stats.contour_fallbacks, 0);
 }
+
+#[test]
+fn contour_move_validation_counts_only_the_rendered_fallbacks() {
+    use vectorcraft_doc::Effect;
+    use vectorcraft_render::{RenderOptions, Renderer};
+
+    for (effect, params) in
+        [("blur.gaussian", serde_json::json!({"radius": 3.0})), ("stylize.dropShadow", serde_json::json!({"x": 4, "y": 3, "blur": 2, "opacity": 80}))]
+    {
+        let mut doc = DocBuilder::new(100.0, 100.0);
+        let mut outline = shapes::rectangle(Rect::new(25.0, 25.0, 75.0, 75.0));
+        for _ in 0..1000 {
+            outline.subpaths.extend(shapes::rectangle(Rect::new(26.0, 26.0, 30.0, 30.0)).subpaths);
+        }
+        doc.path(outline, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0), |node| {
+            node.appearance.effects.push(Effect { id: effect.into(), params, visible: true });
+        });
+        let base = doc.build();
+        let id = base.layers[0].children().unwrap()[0].id;
+        let mut r = Renderer::new();
+        let still = RenderOptions::default();
+        let live = RenderOptions { interacting: true, ..still.clone() };
+        r.render(&base, 100, 100, Affine::IDENTITY, &still);
+        assert_eq!(r.stats.contour_fallbacks, 0);
+        let mut moved = base.clone();
+        let node = moved.node_mut(id).unwrap();
+        node.transform(Affine::translate((3.0, 2.0)), false);
+        node.appearance.fill_mut().unwrap().paint = black_contour(ContourDirection::Inward, 1.0);
+        let hit = r.render(&moved, 100, 100, Affine::IDENTITY, &live);
+        let hit_count = r.stats.contour_fallbacks;
+        assert!(r.stats.moved > 0, "{effect} reused a moved raster");
+        let mut fresh = Renderer::new();
+        assert!(hit.pixels == fresh.render(&moved, 100, 100, Affine::IDENTITY, &still).pixels);
+        assert!(fresh.stats.contour_fallbacks > 0);
+        assert_eq!(hit_count, fresh.stats.contour_fallbacks, "{effect} must report the new fallback once when pixels match");
+
+        let node = moved.node_mut(id).unwrap();
+        node.transform(Affine::translate((3.0, 2.0)), false);
+        node.appearance.fill_mut().unwrap().paint = Paint::solid(Color::BLACK);
+        let hit = r.render(&moved, 100, 100, Affine::IDENTITY, &live);
+        assert!(r.stats.moved > 0, "{effect} reused the raster again");
+        assert_eq!(r.stats.contour_fallbacks, 0, "{effect} kept the earlier paint's fallback count");
+        assert!(hit.pixels == fresh.render(&moved, 100, 100, Affine::IDENTITY, &still).pixels);
+
+        let node = moved.node_mut(id).unwrap();
+        node.transform(Affine::translate((3.0, 2.0)), false);
+        let fill = node.appearance.fill_mut().unwrap();
+        fill.paint = black_contour(ContourDirection::Inward, 0.5);
+        let actual = r.render(&moved, 100, 100, Affine::IDENTITY, &live);
+        let miss_count = r.stats.contour_fallbacks;
+        assert!(actual.pixels == fresh.render(&moved, 100, 100, Affine::IDENTITY, &live).pixels);
+        assert_eq!(miss_count, fresh.stats.contour_fallbacks, "{effect} counted a rejected validation draw");
+    }
+}
+
+#[test]
+fn rasterized_contour_stroke_fallback_keeps_its_arrowhead() {
+    use vectorcraft_doc::{ArrowAlign, Arrowhead, Effect, WidthProfile};
+    use vectorcraft_render::Renderer;
+
+    let mut points = vec![Point::new(20.0, 50.0), Point::new(40.0, 50.0)];
+    points.extend((0..3200).map(|i| {
+        let x = if i % 2 == 0 { 45.0 } else { 85.0 };
+        Point::new(x, 20.0 + f64::from(i * 73 % 601) / 10.0)
+    }));
+    let path = PathData::single(SubPath::polyline(&points, false));
+    let mut doc = DocBuilder::new(100.0, 100.0);
+    doc.path(path, Appearance::basic(Paint::None, black_contour(ContourDirection::Inward, 1.0), 4.0), |n| {
+        let st = n.appearance.stroke_mut().unwrap();
+        st.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+        st.start_arrow = Some(Arrowhead::Square);
+        st.arrow_align = ArrowAlign::Extend;
+    });
+    let mut doc = doc.build();
+    let id = doc.layers[0].children().unwrap()[0].id;
+    let arrow_alpha = (50 * 100 + 14) * 4 + 3;
+    let mut renderer = Renderer::new();
+    let direct = renderer.render(&doc, 100, 100, Affine::IDENTITY, &Default::default());
+    assert!(renderer.stats.contour_fallbacks > 0);
+    assert!(direct.pixels[arrow_alpha] > 195, "the fallback paints the arrow beyond the line");
+
+    doc.node_mut(id).unwrap().appearance.stroke_mut().unwrap().effects.push(Effect {
+        id: "rasterize".into(),
+        visible: true,
+        params: serde_json::json!({"useDocumentResolution": false, "resolution": 72, "addAround": 0}),
+    });
+    let rasterized = renderer.render(&doc, 100, 100, Affine::IDENTITY, &Default::default());
+    assert!(renderer.stats.contour_fallbacks > 0);
+    assert!(rasterized.pixels[arrow_alpha] > 195, "Rasterize keeps the fallback arrow beyond the line");
+
+    doc.node_mut(id).unwrap().appearance.stroke_mut().unwrap().paint = Paint::solid(Color::BLACK);
+    let solid = renderer.render(&doc, 100, 100, Affine::IDENTITY, &Default::default());
+    assert_eq!(renderer.stats.contour_fallbacks, 0);
+    assert!(solid.pixels[arrow_alpha] > 195, "Rasterize also keeps the ordinary solid stroke's arrow");
+}
+
+#[test]
+fn dense_profiled_contour_stroke_reports_a_fallback() {
+    use vectorcraft_doc::{AppearanceItem, WidthProfile};
+    use vectorcraft_render::Renderer;
+
+    for count in [2, 3200] {
+        let points: Vec<_> = (0..count)
+            .map(|i| {
+                let x = if i % 2 == 0 { 15.0 } else { 85.0 };
+                Point::new(x, 20.0 + f64::from(i * 73 % 601) / 10.0)
+            })
+            .collect();
+        let mut doc = DocBuilder::new(100.0, 100.0);
+        let appearance = Appearance::basic(Paint::None, black_contour(ContourDirection::Inward, 1.0), 2.0);
+        doc.path(PathData::single(SubPath::polyline(&points, false)), appearance, |n| {
+            if let Some(AppearanceItem::Stroke(stroke)) = n.appearance.items.last_mut() {
+                stroke.profile = Some(WidthProfile::lens());
+            }
+        });
+        let mut renderer = Renderer::new();
+        let image = renderer.render(&doc.build(), 100, 100, Affine::IDENTITY, &Default::default());
+        assert_eq!(renderer.stats.contour_fallbacks > 0, count > 2);
+        assert!(image.pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0), "the stroke remains visible");
+    }
+}
+
+#[test]
+fn transparent_contour_strokes_do_not_report_fallbacks() {
+    use vectorcraft_doc::WidthProfile;
+    use vectorcraft_render::Renderer;
+
+    let points: Vec<_> = (0..3200)
+        .map(|i| {
+            let x = if i % 2 == 0 { 15.0 } else { 85.0 };
+            Point::new(x, 20.0 + f64::from(i * 73 % 601) / 10.0)
+        })
+        .collect();
+    let path = PathData::single(SubPath::polyline(&points, false));
+    let fill = Paint::solid(Color::WHITE);
+    let mut doc = DocBuilder::new(100.0, 100.0);
+    doc.path(path, Appearance::basic(fill, black_contour(ContourDirection::Inward, 1.0), 2.0), |n| {
+        n.appearance.stroke_mut().unwrap().profile = Some(WidthProfile::lens());
+    });
+    let mut doc = doc.build();
+    let id = doc.layers[0].children().unwrap()[0].id;
+    let mut renderer = Renderer::new();
+    let mut counts = Vec::new();
+    for (row, stops) in [(1.0, 1.0), (0.0, 1.0), (1.0, 0.0)] {
+        let stroke = doc.node_mut(id).unwrap().appearance.stroke_mut().unwrap();
+        stroke.opacity = row;
+        stroke.paint = black_contour(ContourDirection::Inward, stops);
+        let image = renderer.render(&doc, 100, 100, Affine::IDENTITY, &Default::default());
+        assert!(image.pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0), "the object remains visible");
+        counts.push(renderer.stats.contour_fallbacks);
+    }
+    assert_eq!(counts, [1, 0, 0]);
+}

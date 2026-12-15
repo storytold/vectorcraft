@@ -348,12 +348,16 @@ impl Writer<'_> {
                     self.line("</g>");
                 }
                 (AppearanceItem::Stroke(s), Some(StrokePlan::Written(_))) if matches!(&s.paint, Paint::Gradient(g) if g.contour().is_some()) => {
-                    if let Paint::Gradient(g) = &s.paint {
+                    if let Paint::Gradient(g) = &s.paint
+                        && !g.has_only_transparent_stops()
+                    {
                         p.extend((s.opacity < 1.0).then(|| ("opacity", fmt_num(s.opacity as f64, 3))));
                         p.extend((s.blend != BlendMode::Normal).then(|| ("mix-blend-mode", blend_css(s.blend).into())));
                         let bp = bp.get_or_insert_with(|| doc_path(paths));
-                        let region = stroke::outline_region(&PathData::from_bezpath(bp), rule, s).to_bezpath();
-                        self.contour_image(g, &region, false, &p, false);
+                        match stroke::contour_region(&PathData::from_bezpath(bp), rule, s, 0.0) {
+                            Ok(region) => self.contour_image(g, &region.to_bezpath(), false, &p, false),
+                            Err(_) => self.warn("a contour stroke outline could not be written and was left out"),
+                        }
                     }
                 }
                 (AppearanceItem::Stroke(s), Some(StrokePlan::Written(w))) => {

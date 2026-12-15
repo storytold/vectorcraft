@@ -2984,6 +2984,34 @@ fn eps_contour_failure_warns_even_with_a_transparent_first_stop() {
 }
 
 #[test]
+fn eps_transparent_contour_strokes_skip_outline_failures() {
+    for opacity in [1.0, 0.0] {
+        let doc = doc_with(|d| {
+            let stops = [Color::BLACK, Color::WHITE]
+                .into_iter()
+                .enumerate()
+                .map(|(i, color)| GradientStop { opacity, ..GradientStop::new(i as f32, color) })
+                .collect();
+            let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Contour, stops))));
+            let points: Vec<_> = (0..3200)
+                .map(|i| {
+                    let x = if i % 2 == 0 { 15.0 } else { 85.0 };
+                    Point::new(x, 20.0 + f64::from(i * 73 % 601) / 10.0)
+                })
+                .collect();
+            let shape = PathData::single(craft_geom::SubPath::polyline(&points, false));
+            let mut stroke = path(d, shape, Paint::None, paint, 4.0);
+            stroke.appearance.stroke_mut().unwrap().profile = Some(vectorcraft_doc::WidthProfile::lens());
+            let backing = path(d, shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)), Paint::solid(Color::BLACK), Paint::None, 0.0);
+            vec![backing, stroke]
+        });
+        let page = crate::scene::Scene::new(&doc, &opts(&doc)).run();
+        assert_eq!(page.body.lines().filter(|line| *line == "f").count(), 1);
+        assert_eq!(page.warnings.iter().any(|w| w.contains("contour stroke outline")), opacity > 0.0, "{:?}", page.warnings);
+    }
+}
+
+#[test]
 fn eps_empty_contour_exports_without_a_fallback() {
     let doc = doc_with(|d| {
         let mut shape = shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0));
@@ -3001,4 +3029,32 @@ fn eps_empty_contour_exports_without_a_fallback() {
     assert!(page.body.is_empty());
     assert!(!page.warnings.iter().any(|w| w.contains("contour gradient")), "{:?}", page.warnings);
     assert!(!page.warnings.iter().any(|w| w.contains("was left out")), "{:?}", page.warnings);
+}
+
+#[test]
+fn eps_contour_coverage_budgets_the_cached_image_reference() {
+    let build = |count| {
+        let mut doc = doc_with(|d| {
+            let stops = vec![GradientStop::new(0.0, Color::rgb8(220, 80, 10)), GradientStop::new(1.0, Color::BLACK)];
+            let mut gradient = Gradient::new(GradientKind::Contour, stops);
+            gradient.dither = true;
+            let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+            (0..count).map(|_| path(d, shapes::ellipse(Rect::new(10.0, 10.0, 74.0, 74.0)), paint.clone(), Paint::None, 0.0)).collect()
+        });
+        doc.raster_effects_ppi = 144.0;
+        doc
+    };
+    let one = build(1);
+    let two = build(2);
+    let o = EpsOptions { level: Level::Two, ..opts(&two) };
+    let single = crate::scene::Scene::new(&one, &o).run();
+    let full = crate::scene::Scene::new(&two, &o).run();
+    // The second ellipse clips up to 128 rows of five path elements at two pixels per point.
+    let coverage_bytes = 128 * 5 * 12;
+    let budget = (full.body.len() + full.setup.len()).max(single.body.len() + coverage_bytes) + 1024;
+    let reused = crate::scene::Scene::new(&two, &o).with_max_body(budget).run();
+    assert!(reused.body == full.body && reused.setup == full.setup, "both placements fit as references: {:?}", reused.warnings);
+    assert!(reused.body.matches("VCim").count() > single.body.matches("VCim").count());
+    let skipped = crate::scene::Scene::new(&two, &o).with_max_body(single.body.len() + 1).run();
+    assert!(skipped.warnings.iter().any(|w| w.contains("uses its first color stop")), "{:?}", skipped.warnings);
 }

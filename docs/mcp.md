@@ -2654,10 +2654,12 @@ a solid fallback uses a translucent first stop. Zero-opacity paint rows are skip
 Editable `.ai` and metafile exports report their flat-color fallback.
 Resolution decreases for large or complex paths. When sampling exceeds its limits, the canvas
 and exports report the first-stop fallback when used. PDF and EPS warn when that fallback
-loses mixed inks. EPS reports the omission if the fallback exceeds the remaining page budget.
+loses mixed inks. PDF, SVG, and EPS warn if a contour stroke outline cannot be written.
+EPS reports the omission if the fallback exceeds the remaining page budget.
 PDF omits artwork whose opacity mask cannot be fully written.
-`ui.inspect` exposes the canvas fallback in `contourGradientFallback`. Rasterize includes the
-outward band unless you enable Create Clipping Mask. CSS palette export skips contour swatches.
+`ui.inspect` sets `contourGradientFallback` when the canvas substitutes the first stop.
+Rasterize includes the outward band unless you enable Create Clipping Mask.
+CSS palette export skips contour swatches.
 
 ### Freeform gradients
 
@@ -20508,6 +20510,9 @@ lands where it was drawn.
   right with a space between them. Each line becomes a left-aligned paragraph whose leading is the distance from the
   baseline above, so the lines stay where they were. Character styles stay; the object takes the top-left piece's
   place and paint. Returns `{id, joined, lines}`.
+  Both point text commands skip pieces whose character contour would change when baking their scale. A partial
+  result includes `warning` and `skipped: [{id, reason}]`. If no pieces can be merged after a contour refusal, the
+  command returns the contour error.
 - `addon.cleanup.removeBreaks {kind, ids?}` removes the forced line breaks (`kind: "line"`) or paragraph returns
   (`"paragraph"`) in the characters selected with a Type tool, else in all the text of the selected type. After
   Select All in a frame of threaded text, it removes them from the text of every frame of the story, locked and hidden

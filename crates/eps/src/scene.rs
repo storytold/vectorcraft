@@ -916,6 +916,9 @@ impl<'a> Scene<'a> {
         if !stroke::is_plain(st) && self.brush_art(bp, st) {
             return;
         }
+        if matches!(&st.paint, Paint::Gradient(g) if g.contour().is_some() && g.has_only_transparent_stops()) {
+            return;
+        }
         self.note_item(st.opacity, st.blend);
         let overprint = self.overprints(st.overprint, &st.paint);
         let paint_bounds = st.paint_bounds(bounds);
@@ -926,9 +929,20 @@ impl<'a> Scene<'a> {
         };
         if area_paint {
             // The area the stroke paints, as Outline Stroke makes it, painted with the pattern's
-            // tiles or the freeform's image.
-            let region = stroke::outline_region(&PathData::from_bezpath(bp), rule, st).to_bezpath();
-            self.fill(&region, FillRule::NonZero, &st.paint.stroke_as_fill(), paint_bounds, overprint);
+            // tiles or the gradient's image.
+            let path = PathData::from_bezpath(bp);
+            let region = if matches!(&st.paint, Paint::Gradient(g) if g.contour().is_some()) {
+                match stroke::contour_region(&path, rule, st, 0.0) {
+                    Ok(region) => region,
+                    Err(_) => {
+                        self.warn("a contour stroke outline could not be written and was left out");
+                        return;
+                    }
+                }
+            } else {
+                stroke::outline_region(&path, rule, st)
+            };
+            self.fill(&region.to_bezpath(), FillRule::NonZero, &st.paint.stroke_as_fill(), paint_bounds, overprint);
             return;
         }
         let w = stroke::for_writer(bp, st);
@@ -1829,7 +1843,7 @@ impl<'a> Scene<'a> {
         // Level 2 has no transparent image color. Clip out completely clear cells so a contour's
         // rectangular image never puts down paper in the corners or through a hole.
         let mask = if self.o.level == Level::Two {
-            let max_edges = self.max_body.saturating_sub(self.size()).saturating_sub(image.inline_len) / 12;
+            let max_edges = self.max_body.saturating_sub(self.size()).saturating_sub(self.field_cost(&image)) / 12;
             let Some(mask) = raster.coverage_path(1, max_edges) else {
                 self.warn(TOO_LARGE);
                 return None;
@@ -1964,10 +1978,7 @@ impl<'a> Scene<'a> {
         if let Some(bp) = &cells {
             // Each row's run of cells is a rectangle of five path elements, about 60 bytes. The
             // image is a reference when one encoded the same is already drawn.
-            let cost = self
-                .kept_field(&image)
-                .and_then(|i| self.codes.get(i))
-                .map_or(image.inline_len, |c| if c.uses == 0 { c.inline_len } else { c.ref_len });
+            let cost = self.field_cost(&image);
             if self.size().saturating_add(bp.elements().len().saturating_mul(12)).saturating_add(cost) > self.max_body {
                 self.warn(TOO_LARGE);
                 return;
@@ -1981,7 +1992,12 @@ impl<'a> Scene<'a> {
         }
     }
 
-    /// Place freeform gradient image `image` on the unit square mapped by `place`, drawn from an
+    /// Bytes needed to emit a field image, using a reference when it is already placed.
+    fn field_cost(&self, image: &ImageCode) -> usize {
+        self.kept_field(image).and_then(|i| self.codes.get(i)).map_or(image.inline_len, |c| if c.uses == 0 { c.inline_len } else { c.ref_len })
+    }
+
+    /// Place gradient image `image` on the unit square mapped by `place`, drawn from an
     /// image already kept when one is encoded the same.
     fn place_field(&mut self, image: ImageCode, place: Affine) -> bool {
         let key = image.content_key();
@@ -2001,7 +2017,7 @@ impl<'a> Scene<'a> {
         self.place_image(i, place)
     }
 
-    /// The index in `codes` of a kept freeform gradient image encoded the same as `image`.
+    /// The index in `codes` of a kept gradient image encoded the same as `image`.
     fn kept_field(&self, image: &ImageCode) -> Option<usize> {
         let bucket = self.fields.get(&image.content_key())?;
         bucket.iter().copied().find(|&i| self.codes.get(i).is_some_and(|c| c.same_image(image)))

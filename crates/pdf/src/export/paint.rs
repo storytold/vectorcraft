@@ -18,6 +18,10 @@ thread_local! {
     pub(crate) static INK_COVERAGE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+pub(super) fn clear_contour(g: &vectorcraft_color::GradientPaint, opacity: f32) -> bool {
+    opacity <= 0.0 || g.has_only_transparent_stops()
+}
+
 impl Exporter<'_> {
     /// A colour for the page, as the Output settings write it ([`ColorOut::color`]): without
     /// conversion, RGB and Lab colours of CMYK documents are separated into CMYK through the
@@ -699,7 +703,7 @@ impl Exporter<'_> {
     ) {
         let Paint::Gradient(g) = paint else { return };
         let stops = &g.gradient.stops;
-        if style.0 <= 0.0 || (!stops.is_empty() && !stops.iter().any(|stop| stop.opacity > 0.0)) {
+        if clear_contour(g, style.0) {
             return;
         }
         let [a, b, c, d, _, _] = ctm(s).as_coeffs();

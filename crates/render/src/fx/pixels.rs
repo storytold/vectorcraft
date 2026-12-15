@@ -662,7 +662,7 @@ impl Renderer {
 
     /// While interacting, give `content` (cache key `key`) the filtered raster an earlier frame
     /// made at full size for its object (the same id, slot and ink, at this zoom and rotation, with
-    /// the same `inputs`) when only the content's place changed after that frame: made by the same
+    /// the same `inputs`) when the content still draws the same pixels: made by the same
     /// effects `chain`, told of the same `channels`, from content whose bounds have the same size
     /// (and the same Feather outline against its anchor), and whose pixels are the pixels of
     /// `content` drawn into a raster placed as that one was against its anchor. The raster is kept
@@ -717,10 +717,10 @@ impl Renderer {
         let px = f.px / k;
         let frame = Frame { mt: false, exact_pans: true, view, visible, px, ..*f };
         let mut off = f.offscreen_context(w, h);
-        if hard_edged(chain, px) {
-            off.set_aliasing_threshold(crate::AntiAlias::None.threshold());
-        }
+        let fallbacks = self.stats.contour_fallbacks;
         self.inside_layer(|r| paint(r, &mut off, &frame));
+        let contour_fallbacks = self.stats.contour_fallbacks - fallbacks;
+        self.stats.contour_fallbacks = fallbacks;
         off.flush();
         let mut pm = vello_cpu::Pixmap::new(w, h);
         off.render(&mut pm, &mut self.resources);
@@ -730,6 +730,7 @@ impl Renderer {
         let owner = content.owner.cloned().or_else(|| self.fx_owner.clone().filter(|o| std::ptr::eq(&**o, content.node)));
         if let Some(mut e) = self.pixel_fx.remove(&old) {
             (e.node, e.anchor, e.moved) = (Drawn::of(content.node, owner.as_ref()), anchor, true);
+            e.contour_fallbacks = contour_fallbacks;
             self.pixel_fx.insert(key, e);
         }
     }
@@ -1242,7 +1243,7 @@ impl Renderer {
                     && g.contour().is_some()
                 {
                     self.draw_contour(ctx, f, g, ig, rule, true);
-                } else if paint::set_paint(ctx, &fl.paint, ib, f) {
+                } else if paint::set_paint(ctx, &fl.paint, ib, f, &mut self.stats.contour_fallbacks) {
                     ctx.set_fill_rule(fill_rule(rule));
                     ctx.fill_path(ig);
                 }
@@ -1267,14 +1268,28 @@ impl Renderer {
 fn rasterize_item_bounds(item: &AppearanceItem, path: &BezPath, rule: FillRule, outline: &BezPath, f: &Frame, r: &effects::Rasterize) -> Rect {
     let outset = item.paint().contour_outset();
     let bounds = outline.bounding_box();
-    if let AppearanceItem::Stroke(st) = item
-        && matches!(&st.paint, vectorcraft_color::Paint::Gradient(g) if g.contour().is_some())
-    {
+    if let AppearanceItem::Stroke(st) = item {
         let st = f.stroke(st);
         let px = r.cell(72.0 / doc_raster_ppi(f.doc));
         let min_width = crate::renderer::min_display_width(&st, px, Affine::IDENTITY);
-        let region = effects::stroke::outline_region_with_min_width(&craft_geom::PathData::from_bezpath(path), rule, &st, min_width);
-        return region.bounds().unwrap_or(bounds).inflate(outset, outset);
+        if matches!(&st.paint, vectorcraft_color::Paint::Gradient(g) if g.contour().is_some()) {
+            if let Ok(region) = effects::stroke::contour_region(&craft_geom::PathData::from_bezpath(path), rule, &st, min_width) {
+                return region.bounds().map_or(bounds, |region| region.inflate(outset, outset));
+            }
+        } else if st.start_arrow.is_none() && st.end_arrow.is_none() {
+            return bounds;
+        }
+        // A normal stroke includes its heads. Measure its line at the raster's own scale.
+        let width = effects::stroke::aligned_width(&st, effects::stroke::is_closed(path)).max(min_width);
+        let pieces = effects::stroke::stroke_pieces(path, &st);
+        let fine = st.profile.is_none() && crate::stroke::fine(Affine::scale(1.0 / px), px);
+        let line = crate::renderer::uncached_outline(&pieces.line, &st, width, px * 0.25, fine);
+        return std::iter::once(&line)
+            .chain(pieces.heads.iter().map(|head| &head.outline))
+            .filter(|part| !part.elements().is_empty())
+            .map(Shape::bounding_box)
+            .reduce(|a, b| a.union(b))
+            .unwrap_or(bounds);
     }
     bounds.inflate(outset, outset)
 }

@@ -233,6 +233,10 @@ fn pdf_contour_failure_in_an_inverted_mask_rejects_the_incomplete_mask() {
         assert_eq!(masked, count == 1, "{:?}", result.warnings);
         if count > 1 {
             assert!(result.warnings.iter().any(|w| w.contains("opacity mask")));
+            let restored = import(&result.bytes).unwrap();
+            let mut visible = false;
+            restored.walk(|n| visible |= n.path_data().is_some() && n.appearance.has_drawn_fill());
+            assert!(!visible, "the protected rectangle was omitted with its failed mask");
         }
     }
 }
@@ -265,4 +269,97 @@ fn pdf_empty_contour_keeps_an_inverted_opacity_mask() {
     let result = export_with_report(&d, &options(json!({"compatibility": "1.4"}))).unwrap();
     assert!(String::from_utf8_lossy(&result.bytes).contains("/SMask"), "{:?}", result.warnings);
     assert!(!result.warnings.iter().any(|w| w.contains("contour gradient")));
+}
+
+#[test]
+fn pdf_empty_profiled_contour_stroke_keeps_an_inverted_opacity_mask() {
+    use vectorcraft_doc::{AppearanceItem, WidthProfile};
+
+    let mut d = doc(1.0);
+    let mut art = contour_art(&mut d, 1, 1.0);
+    let path = art.path_data_mut().unwrap();
+    // The zero-width outline would contain enough coincident edges to exhaust the sweep.
+    let square = path.subpaths[0].clone();
+    path.subpaths.resize(2200, square);
+    let paint = art.appearance.fill().unwrap().paint.clone();
+    art.appearance = Appearance::basic(Paint::None, paint, 4.0).into();
+    let Some(AppearanceItem::Stroke(stroke)) = art.appearance.items.last_mut() else { panic!("expected a stroke") };
+    stroke.profile = Some(WidthProfile { points: vec![(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)] });
+    let id = d.layers[0].children().unwrap()[0].id;
+    let mut mask = vectorcraft_doc::OpacityMask::new(art, true);
+    mask.invert = true;
+    d.node_mut(id).unwrap().extras_mut().mask = Some(Box::new(mask));
+
+    let result = export_with_report(&d, &options(json!({"compatibility": "1.4"}))).unwrap();
+    assert!(String::from_utf8_lossy(&result.bytes).contains("/SMask"), "{:?}", result.warnings);
+    assert!(!result.warnings.iter().any(|w| w.contains("contour gradient")));
+    let restored = import(&result.bytes).unwrap();
+    let mut visible = false;
+    restored.walk(|n| visible |= n.path_data().is_some() && n.appearance.has_drawn_fill());
+    assert!(visible, "the protected rectangle survives its empty inverted mask");
+}
+
+#[test]
+fn pdf_empty_aligned_dashes_keep_an_inverted_opacity_mask() {
+    use vectorcraft_doc::{Dash, StrokeAlign};
+
+    for align in [StrokeAlign::Inside, StrokeAlign::Outside] {
+        let mut d = doc(1.0);
+        let mut art = contour_art(&mut d, 1, 1.0);
+        let path = art.path_data_mut().unwrap();
+        // Overlapping copies make the alignment sweep exceed its pair budget.
+        let square = path.subpaths[0].clone();
+        path.subpaths.resize(2200, square);
+        let paint = art.appearance.fill().unwrap().paint.clone();
+        art.appearance = Appearance::basic(Paint::None, paint, 4.0).into();
+        let stroke = art.appearance.stroke_mut().unwrap();
+        stroke.align = align;
+        // Each closed 2 pt square starts and ends within the gap.
+        stroke.dash = Some(Dash { pattern: vec![5.0, 100.0], offset: 10.0, align_corners: false });
+        let id = d.layers[0].children().unwrap()[0].id;
+        let mut mask = vectorcraft_doc::OpacityMask::new(art, true);
+        mask.invert = true;
+        d.node_mut(id).unwrap().extras_mut().mask = Some(Box::new(mask));
+
+        let result = export_with_report(&d, &options(json!({"compatibility": "1.4"}))).unwrap();
+        assert!(String::from_utf8_lossy(&result.bytes).contains("/SMask"), "{align:?}: {:?}", result.warnings);
+        assert!(!result.warnings.iter().any(|w| w.contains("contour") || w.contains("opacity mask")), "{:?}", result.warnings);
+        let mut visible = false;
+        import(&result.bytes).unwrap().walk(|n| visible |= n.path_data().is_some() && n.appearance.has_drawn_fill());
+        assert!(visible, "{align:?}: the protected rectangle survives");
+    }
+}
+
+#[test]
+fn pdf_contour_stroke_outside_coordinate_limit_rejects_its_mask() {
+    use craft_geom::{PathData, Point, SubPath};
+    use vectorcraft_doc::{AppearanceItem, LineCap};
+
+    for (end, row_opacity, stop_opacity) in [(85.0, 1.0, 1.0), (1e9, 1.0, 1.0), (1e9, 0.0, 1.0), (1e9, 1.0, 0.0)] {
+        for masked in [false, true] {
+            let mut d = doc(1.0);
+            let mut paint = contour_art(&mut d, 1, stop_opacity).appearance.fill().unwrap().paint.clone();
+            let Paint::Gradient(g) = &mut paint else { panic!("expected a contour") };
+            for stop in &mut g.gradient.stops {
+                stop.opacity = stop_opacity;
+            }
+            let path = PathData::single(SubPath::polyline(&[Point::new(20.0, 50.0), Point::new(end, 50.0)], false));
+            let mut art = Node::path(d.alloc_id(), path, Appearance::basic(Paint::None, paint, 20.0));
+            let Some(AppearanceItem::Stroke(stroke)) = art.appearance.items.last_mut() else { panic!("expected a stroke") };
+            stroke.cap = LineCap::Square;
+            stroke.opacity = row_opacity;
+            if masked {
+                let id = d.layers[0].children().unwrap()[0].id;
+                let mut mask = vectorcraft_doc::OpacityMask::new(art, true);
+                mask.invert = true;
+                d.node_mut(id).unwrap().extras_mut().mask = Some(Box::new(mask));
+            } else {
+                d.insert(d.default_layer(), 0, art).unwrap();
+            }
+            let result = export_with_report(&d, &options(json!({"compatibility": "1.4"}))).unwrap();
+            let invalid = end > 100.0 && row_opacity > 0.0 && stop_opacity > 0.0;
+            assert_eq!(result.warnings.iter().any(|w| w.contains("stroke outline could not be written")), invalid, "{:?}", result.warnings);
+            assert_eq!(String::from_utf8_lossy(&result.bytes).contains("/SMask") && masked, masked && !invalid);
+        }
+    }
 }

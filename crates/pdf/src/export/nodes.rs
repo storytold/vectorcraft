@@ -964,6 +964,62 @@ impl Exporter<'_> {
         });
     }
 
+    fn contour_stroke_left_out(&mut self) {
+        if let Some(incomplete) = &mut self.image_left_out {
+            *incomplete = true;
+            self.warn("a contour stroke outline could not be written in an opacity mask");
+        } else {
+            self.warn("a contour stroke outline could not be written and was left out");
+        }
+    }
+
+    fn stroke_area(&mut self, s: &mut Surface, bp: &BezPath, rule: FillRule, st: &StrokeLayer, bounds: Rect, overprint: PaintOverprint) {
+        // The area the stroke paints (dashes, caps, joins, profile, arrowheads, alignment), as
+        // Outline Stroke makes it, painted with the pattern's tiles or the gradient's image (a
+        // gradient along or across the stroke is written as slices below).
+        let geometry = craft_geom::PathData::from_bezpath(bp);
+        let contour = if let Paint::Gradient(g) = &st.paint
+            && g.contour().is_some()
+        {
+            if super::paint::clear_contour(g, st.opacity) {
+                return;
+            }
+            true
+        } else {
+            false
+        };
+        let region = if contour {
+            match stroke::contour_region(&geometry, rule, st, 0.0) {
+                Ok(region) => region,
+                Err(_) => {
+                    self.contour_stroke_left_out();
+                    return;
+                }
+            }
+        } else {
+            stroke::outline_region(&geometry, rule, st)
+        };
+        if region.is_empty() {
+            return;
+        }
+        let region = region.to_bezpath();
+        if let Some(clip) = to_path(s, &region) {
+            let area = region.bounding_box();
+            self.area(
+                s,
+                (&clip, &region),
+                krilla::paint::FillRule::NonZero,
+                &st.paint,
+                (st.opacity, st.blend, overprint),
+                st.paint_bounds(bounds),
+                area,
+                false,
+            );
+        } else if contour {
+            self.contour_stroke_left_out();
+        }
+    }
+
     fn stroke_path(
         &mut self,
         s: &mut Surface,
@@ -974,23 +1030,7 @@ impl Exporter<'_> {
         overprint: PaintOverprint,
     ) {
         if self.area_paint(&st.paint, false) && st.path_gradient().is_none() {
-            // The area the stroke paints (dashes, caps, joins, profile, arrowheads, alignment), as
-            // Outline Stroke makes it, painted with the pattern's tiles or the gradient's image (a
-            // gradient along or across the stroke is written as slices below).
-            let region = stroke::outline_region(&craft_geom::PathData::from_bezpath(bp), r, st).to_bezpath();
-            if let Some(clip) = to_path(s, &region) {
-                let area = region.bounding_box();
-                self.area(
-                    s,
-                    (&clip, &region),
-                    krilla::paint::FillRule::NonZero,
-                    &st.paint,
-                    (st.opacity, st.blend, overprint),
-                    st.paint_bounds(bounds),
-                    area,
-                    false,
-                );
-            }
+            self.stroke_area(s, bp, r, st, bounds, overprint);
             return;
         }
         let Some(paint) = self.paint(s, &st.paint, st.paint_bounds(bounds)) else { return };

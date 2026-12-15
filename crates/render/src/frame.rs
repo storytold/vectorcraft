@@ -156,7 +156,8 @@ pub(crate) static MISSING_INLINE_LOGGED: std::sync::atomic::AtomicBool = std::sy
 pub struct FrameStats {
     pub drawn: usize,
     pub culled: usize,
-    /// Contour gradients drawn as a solid stop after the outline or raster budget was exceeded.
+    /// Contour gradients drawn with their first stop when rasterization could not proceed.
+    /// A raster drawn at reduced resolution does not add to this count.
     pub contour_fallbacks: usize,
     /// How many times the frame's symbol boxes measured symbol art ([`SymbolBoxes::art_measured`]):
     /// the art boxes of symbols and how far the effects in their art paint past it. Pattern tiles

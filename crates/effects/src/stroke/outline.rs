@@ -8,7 +8,7 @@
 //!   Outline Stroke effect).
 
 use craft_geom::{FillRule, PathData};
-use craft_pathops::BoolOp;
+use craft_pathops::{BoolOp, DEFAULT_PRECISION, PathOpsError, stroke_region, try_boolean, try_unite_all};
 use kurbo::{BezPath, Rect, Shape};
 use vectorcraft_doc::{LineCap, LineJoin, StrokeAlign, StrokeLayer};
 
@@ -106,18 +106,13 @@ impl Written {
 /// A body too complex to unite uses kurbo's outline for a constant-width stroke, and only the
 /// arrowheads are united if the body region remains empty.
 pub fn outline_region(path: &PathData, rule: FillRule, st: &StrokeLayer) -> PathData {
-    outline_region_with_min_width(path, rule, st, 0.0)
-}
-
-/// As [`outline_region`], with a minimum width for the line after accounting for alignment.
-pub fn outline_region_with_min_width(path: &PathData, rule: FillRule, st: &StrokeLayer, min_width: f64) -> PathData {
     if !(st.width > 0.0 && st.width.is_finite()) || path.is_empty() {
         return PathData::default();
     }
     let bp = path.to_bezpath();
     let closed = is_closed(&bp);
     let pieces = stroke_pieces(&bp, st);
-    let width = aligned_width(st, closed).max(min_width);
+    let width = aligned_width(st, closed);
     let mut body = [line_outline(&pieces.line, st, width, OUTLINE_TOL)];
     let has_body = !body[0].elements().is_empty();
     let mut region = craft_pathops::stroke_region(&body);
@@ -139,9 +134,62 @@ pub fn outline_region_with_min_width(path: &PathData, rule: FillRule, st: &Strok
             region = craft_pathops::stroke_region(&parts);
         }
     }
-    match st.align {
-        StrokeAlign::Inside if closed => craft_pathops::boolean(&region, FillRule::NonZero, path, rule, BoolOp::Intersect),
-        StrokeAlign::Outside if closed => craft_pathops::boolean(&region, FillRule::NonZero, path, rule, BoolOp::Difference),
-        _ => region,
+    match alignment_clip(st.align, closed) {
+        Some(op) => craft_pathops::boolean(&region, FillRule::NonZero, path, rule, op),
+        None => region,
+    }
+}
+
+/// The stroke region for contour sampling. Empty coverage succeeds, and incomplete geometry returns an error.
+pub fn contour_region(path: &PathData, rule: FillRule, st: &StrokeLayer, min_width: f64) -> Result<PathData, PathOpsError> {
+    if !(st.width > 0.0 && st.width.is_finite()) || path.is_empty() {
+        return Ok(PathData::default());
+    }
+    let bp = path.to_bezpath();
+    let closed = is_closed(&bp);
+    let pieces = stroke_pieces(&bp, st);
+    let width = aligned_width(st, closed).max(min_width);
+    let body = try_tidy_contour_outline(line_outline(&pieces.line, st, width, OUTLINE_TOL)).or_else(|err| {
+        if st.profile.is_some() {
+            return Err(err);
+        }
+        try_tidy_contour_outline(outline_by(plain_outline, &pieces.line, st, width, OUTLINE_TOL))
+    })?;
+    let region = if pieces.heads.is_empty() {
+        body
+    } else {
+        let parts: Vec<_> = std::iter::once(body).chain(pieces.heads.iter().map(|head| PathData::from_bezpath(&head.outline))).collect();
+        let refs: Vec<_> = parts.iter().map(|part| (part, FillRule::NonZero)).collect();
+        try_tidy_contour_outline(try_unite_all(&refs)?.to_bezpath())?
+    };
+    // Both alignment operations leave an empty stroke empty, regardless of the clip's complexity.
+    if region.is_empty() {
+        return Ok(region);
+    }
+    match alignment_clip(st.align, closed) {
+        Some(op) => try_boolean(&region, FillRule::NonZero, path, rule, op, DEFAULT_PRECISION),
+        None => Ok(region),
+    }
+}
+
+/// Use the shared stroke refit, which removes surplus anchors and chooses the sweep axis.
+fn try_tidy_contour_outline(outline: BezPath) -> Result<PathData, PathOpsError> {
+    if outline.elements().is_empty() {
+        return Ok(PathData::default());
+    }
+    // With one outline the cleanup can only fail as a whole. A fallible sweep is needed
+    // when its empty result could also represent genuinely empty coverage.
+    let region = stroke_region(std::slice::from_ref(&outline));
+    if region.is_empty() {
+        return try_unite_all(&[(&PathData::from_bezpath(&outline), FillRule::NonZero)]);
+    }
+    Ok(region)
+}
+
+fn alignment_clip(align: StrokeAlign, closed: bool) -> Option<BoolOp> {
+    match align {
+        StrokeAlign::Inside if closed => Some(BoolOp::Intersect),
+        StrokeAlign::Outside if closed => Some(BoolOp::Difference),
+        _ => None,
     }
 }

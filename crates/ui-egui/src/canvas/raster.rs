@@ -823,7 +823,7 @@ fn show_worker_frame(app: &mut VectorcraftApp, ctx: &egui::Context, done: crate:
 fn report_contour_fallback(app: &mut VectorcraftApp, doc: usize, fallback: bool) {
     let same_doc = app.canvas.key.as_ref().is_some_and(|key| key.doc == doc);
     if fallback && (!app.canvas.contour_fallback || !same_doc) {
-        app.status("A contour gradient exceeded the raster limits. The canvas displays its first color stop.");
+        app.status("A contour gradient could not be rasterized. The canvas displays its first color stop.");
     }
     app.canvas.contour_fallback = fallback;
 }

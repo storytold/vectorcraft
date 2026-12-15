@@ -1384,6 +1384,11 @@ impl GradientPaint {
     pub fn contour(&self) -> Option<ContourGradient> {
         (self.gradient.kind == GradientKind::Contour).then(|| self.contour.unwrap_or_default())
     }
+    /// Whether configured stops are all transparent. A missing ramp is left to the caller's
+    /// missing-stop handling.
+    pub fn has_only_transparent_stops(&self) -> bool {
+        !self.gradient.stops.is_empty() && !self.gradient.stops.iter().any(|stop| stop.opacity > 0.0)
+    }
     /// The freeform gradient drawn on box `bounds`: its own points, else the automatic ones
     /// (fitted to the box: [`Freeform::auto`] without a shape to keep them inside).
     pub fn freeform_on(&self, bounds: Rect) -> Cow<'_, Freeform> {

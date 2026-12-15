@@ -1125,6 +1125,32 @@ fn svg_zero_opacity_contour_rows_keep_rasterize_warnings() {
 }
 
 #[test]
+fn svg_transparent_contour_strokes_skip_outline_failures() {
+    for opacity in [1.0, 0.0] {
+        let mut d = Document::new(100.0, 100.0);
+        let stops = [Color::BLACK, Color::WHITE]
+            .into_iter()
+            .enumerate()
+            .map(|(i, color)| GradientStop { opacity, ..GradientStop::new(i as f32, color) })
+            .collect();
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Contour, stops))));
+        let points: Vec<_> = (0..3200)
+            .map(|i| {
+                let x = if i % 2 == 0 { 15.0 } else { 85.0 };
+                craft_geom::Point::new(x, 20.0 + f64::from(i * 73 % 601) / 10.0)
+            })
+            .collect();
+        let shape = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, false));
+        let mut art = Node::path(d.alloc_id(), shape, Appearance::basic(Paint::None, paint, 4.0));
+        art.appearance.stroke_mut().unwrap().profile = Some(vectorcraft_doc::WidthProfile::lens());
+        d.insert(d.default_layer(), 0, art).unwrap();
+        let (svg, warnings) = vectorcraft_svg::export_with_report(&d, &ExportOptions::default());
+        assert!(!svg.contains("<image"));
+        assert_eq!(warnings.iter().any(|w| w.contains("contour stroke outline")), opacity > 0.0, "{warnings:?}");
+    }
+}
+
+#[test]
 fn svg_empty_contour_exports_without_a_fallback() {
     let mut d = Document::new(100.0, 100.0);
     let mut shape = shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0));

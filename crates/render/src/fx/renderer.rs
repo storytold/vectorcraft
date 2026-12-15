@@ -330,7 +330,7 @@ impl Renderer {
 
     /// While interacting, give `n` (shadow-cache key `key`) the shadow or glow raster an earlier
     /// frame made for its object (the same id, effect slot and ink, at this zoom and rotation, with
-    /// the same `inputs`) when only the silhouette's place changed after that frame: made by the
+    /// the same `inputs`) when the silhouette still matches: made by the
     /// same effect `fx` from a silhouette whose bounds have the size of `reach` (the content's
     /// bounds moved by the shadow's offset), and whose alpha (and colors, under Darkness) are those
     /// of `n`'s silhouette drawn into a raster placed as that one was against its anchor
@@ -379,7 +379,10 @@ impl Renderer {
             _ => f.ink,
         };
         let crop = Frame { mt: false, exact_pans: true, view, visible, ink, ..*f };
+        let fallbacks = self.stats.contour_fallbacks;
         self.inside_layer(|r| paint(r, &mut off, &shifted(&crop, dx, dy)));
+        let contour_fallbacks = self.stats.contour_fallbacks - fallbacks;
+        self.stats.contour_fallbacks = fallbacks;
         off.flush();
         let mut pm = vello_cpu::Pixmap::new(w, h);
         off.render(&mut pm, &mut self.resources);
@@ -388,6 +391,7 @@ impl Renderer {
         }
         if let Some(mut e) = self.shadows.remove(&old) {
             (e.node, e.anchor, e.moved) = (Drawn::of(n, owner), anchor, true);
+            e.contour_fallbacks = contour_fallbacks;
             self.shadows.insert(key, e);
         }
     }
