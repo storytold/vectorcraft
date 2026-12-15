@@ -258,7 +258,7 @@ pub struct VectorcraftApp {
     /// again for them.
     pub(crate) fonts_changed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The font menu whose live preview the canvas shows, while one does.
-    pub(crate) font_preview_owner: Option<egui::Id>,
+    pub(crate) font_preview_owner: Option<font_menu::FontPreviewOwner>,
     /// Saves and exports running in the background (Preferences → File Handling).
     pub background: background::Background,
     /// Documents being read off the UI thread ([`opening`]).

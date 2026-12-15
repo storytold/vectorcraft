@@ -286,7 +286,7 @@ impl BodyInputs {
             glyphs_category: (id == "glyphs").then(|| app.ui.glyphs_panel.category.clone()),
             swatches: swatches.then(|| panels::swatches::BodyInputs::of(app)),
             swatch_libraries_open: swatches.then(|| panels::library_panel::any_open::<panels::swatches::SwatchLibraries>(&app.ui)),
-            font_preview: app.font_preview_owner.is_some(),
+            font_preview: crate::font_menu::owns_preview(app),
             fonts: vectorcraft_text::layout_inputs(),
             plugins: vectorcraft_plugins::registry::revision(),
             lang: crate::i18n::current(),

@@ -137,6 +137,13 @@ fn para_cmd(app: &mut VectorcraftApp, cmd: &str, p: Value) {
 /// the Selection tool these are the paragraphs of every frame of the selected stories
 /// ([`super::character::selected_stories`]).
 pub(crate) fn run_on_paragraphs(app: &mut VectorcraftApp, cmd: &str, mut p: Value) -> Result<Value, String> {
+    target_paragraphs(app, &mut p)?;
+    app.run(cmd, p)
+}
+
+/// Gives the command parameters `p` the paragraphs the Paragraph panel acts on ([`run_on_paragraphs`]). The Type tool's
+/// typing is kept as its own undo step first.
+pub(crate) fn target_paragraphs(app: &mut VectorcraftApp, p: &mut Value) -> Result<(), String> {
     if let Some((id, a, b)) = super::character::text_editing_kept(app)? {
         match super::character::text_story(app) {
             // After Select All in threaded text: every paragraph of every frame.
@@ -148,9 +155,9 @@ pub(crate) fn run_on_paragraphs(app: &mut VectorcraftApp, cmd: &str, mut p: Valu
             }
         }
     } else {
-        super::character::target_selected_stories(app, &mut p);
+        super::character::target_selected_stories(app, p);
     }
-    app.run(cmd, p)
+    Ok(())
 }
 
 /// Does the paragraph being edited (at the caret), else the selected text's first paragraph, run

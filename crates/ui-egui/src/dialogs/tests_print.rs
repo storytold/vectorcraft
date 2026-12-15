@@ -1487,12 +1487,44 @@ fn the_summary_names_its_pages_options_and_warnings() {
     app.run("file.print", json!({})).unwrap();
     pump(&mut app);
     set(&mut app, "section", json!("Summary"));
-    pump(&mut app);
-    let ctx = ctx(&app);
-    let out = crate::testing::app_frame(&mut app, &ctx, Default::default());
-    let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+    let nodes = summary_tree(&mut app).nodes;
     for name in ["Pages", "Options", "Warnings"] {
-        assert!(nodes.iter().any(|(_, n)| n.label() == Some(name) && n.value().is_some_and(|v| !v.is_empty())), "{name} has no summary");
+        assert!(
+            nodes.iter().any(|(_, n)| n.role() == Role::Label && n.label() == Some(name) && n.value().is_some_and(|v| !v.is_empty())),
+            "{name} has no summary"
+        );
+    }
+}
+
+/// Lay out all the Summary rows before reading the accessibility tree.
+fn summary_tree(app: &mut VectorcraftApp) -> egui::accesskit::TreeUpdate {
+    let ctx = ctx(app);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1000.0));
+    let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+    crate::testing::app_frame(app, &ctx, input.clone());
+    crate::testing::app_frame(app, &ctx, input).platform_output.accesskit_update.expect("the Summary accessibility tree")
+}
+
+#[test]
+fn print_summary_warnings_follow_the_output_format() {
+    let (mut app, _) = app();
+    app.run("print.setup", json!({"settings": {"graphics": {"fonts": "complete", "autoFlatness": false}}})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "section", json!("Summary"));
+
+    for (destination, warn_about_pdf) in [("PDF File", true), ("PostScript File", false), ("PDF File", true)] {
+        set(&mut app, "printer", json!(destination));
+        let nodes = summary_tree(&mut app).nodes;
+        // A section heading shares the label with the selectable summary value.
+        let warnings = nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Label && n.label() == Some("Warnings"))
+            .find_map(|(_, n)| n.value())
+            .unwrap_or_else(|| panic!("the Warnings value for {destination} is missing"));
+        assert_eq!(warnings.contains("PDF print embeds subsets"), warn_about_pdf, "{destination}: {warnings}");
+        assert_eq!(warnings.contains("a fixed flatness is not written"), warn_about_pdf, "{destination}: {warnings}");
+        assert!(!warnings.is_empty(), "{destination}: a successful preview has a warnings summary");
     }
 }
 
@@ -1680,7 +1712,7 @@ fn a_separations_preview_shows_each_inks_plate() {
         let sheet = &pv["sheets"][index];
         let a: Vec<f64> = sheet["area"].as_array().unwrap().iter().filter_map(Value::as_f64).collect();
         let area = craft_geom::Rect::new(a[0], a[1], a[2], a[3]);
-        let image = super::print::art_image(&doc, job.print_layers, area, Some((&job, sheet["ink"].as_str().unwrap())));
+        let image = super::print::art_image(&doc, job.print_layers, area, Some((&job, sheet["ink"].as_str().unwrap())), false);
         let scale = image.size[0] as f64 / area.width();
         [50.0, 150.0].map(|x| {
             let (px, py) = (((x - area.x0) * scale) as usize, ((50.0 - area.y0) * scale) as usize);
@@ -1724,7 +1756,7 @@ fn a_separations_preview_separates_raster_effects() {
     let doc = &s.active().unwrap().doc;
     let area = craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0);
     let set: vectorcraft_pdf::PrintSettings = serde_json::from_value(json!({"output": {"mode": "separations"}})).unwrap();
-    let render = |ink: Option<&str>| super::print::art_image(doc, set.print_layers, area, ink.map(|ink| (&set, ink)));
+    let render = |ink: Option<&str>| super::print::art_image(doc, set.print_layers, area, ink.map(|ink| (&set, ink)), false);
     let shadow = |image: &egui::ColorImage| image.pixels[(image.size[1] * 60 / 100) * image.size[0] + image.size[0] * 60 / 100];
     let composite = render(None);
     let p = shadow(&composite);
@@ -1755,8 +1787,9 @@ fn a_separations_preview_preserves_character_overprints() {
         }
         let area = craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0);
         let set: vectorcraft_pdf::PrintSettings = serde_json::from_value(json!({"output": {"mode": "separations"}})).unwrap();
-        let render =
-            |s: &Session, plate: bool| super::print::art_image(&s.active().unwrap().doc, set.print_layers, area, plate.then_some((&set, "Cyan")));
+        let render = |s: &Session, plate: bool| {
+            super::print::art_image(&s.active().unwrap().doc, set.print_layers, area, plate.then_some((&set, "Cyan")), false)
+        };
         let knockout = render(&s, true);
         let composite = render(&s, false);
         let glyph = knockout.pixels.iter().position(|p| p.r() > 100 && p.r() < 200).expect("the lighter glyph draws over cyan");

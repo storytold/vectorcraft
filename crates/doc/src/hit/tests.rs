@@ -1909,6 +1909,7 @@ const SELECTING: HitOptions = HitOptions {
     tol: 3.0,
     outline: false,
     path_only: false,
+    fill_only: false,
     type_path_only: false,
     skip_guides: false,
     clip_outlines: true,
