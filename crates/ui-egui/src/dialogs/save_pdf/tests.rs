@@ -911,6 +911,16 @@ fn a_summary_save_stops_when_automation_restores_an_option_between_frames() {
     assert!(written.borrow().is_empty());
     assert_eq!(jobs.count(), 1, "the restored options need a fresh check");
 
+    // An option that a request changes and the window puts back before the next frame counts as changed too.
+    press(&mut app, "Save Summary…");
+    app.ui.status.clear();
+    dialog_set(&mut app, "thumbnails", json!(true));
+    set_field(&app, "thumbnails", json!(false));
+    jobs.run_all();
+    pump(&mut app);
+    assert!(app.ui.status.contains("Save Summary was canceled"), "{}", app.ui.status);
+    assert!(written.borrow().is_empty());
+
     press(&mut app, "Save Summary…");
     dialog_set(&mut app, "section", json!("general"));
     dialog_set(&mut app, "thumbnails", json!(false));
@@ -1847,17 +1857,19 @@ fn the_end_of_the_check_is_announced() {
     }
 
     // A check that ends in the frame that starts it, as on the web, shows no checking line: only its end is announced.
-    let (mut app, _) = app();
-    let jobs = ArrivingProfiles::install(&mut app, (0, false), false);
-    app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf"})).unwrap();
-    for finished in [true, false] {
-        set_field(&app, "section", json!("summary"));
-        pump(&mut app);
-        assert_eq!(status(&mut app), (false, finished, false), "the end is announced once");
-        set_field(&app, "section", json!("general"));
-        pump(&mut app);
+    {
+        let (mut app, _) = app();
+        let jobs = ArrivingProfiles::install(&mut app, (0, false), false);
+        app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf"})).unwrap();
+        for finished in [true, false] {
+            set_field(&app, "section", json!("summary"));
+            pump(&mut app);
+            assert_eq!(status(&mut app), (false, finished, false), "the end is announced once");
+            set_field(&app, "section", json!("general"));
+            pump(&mut app);
+        }
+        assert_eq!(jobs.runs(), 1);
     }
-    assert_eq!(jobs.runs(), 1);
 
     // The outcome of a check that ends while another section shows is announced once, on the return to Summary, also when
     // a Save Summary… press waits for it.
