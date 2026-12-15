@@ -466,7 +466,7 @@ fn a_failed_send_says_at_least_how_much_of_the_job_had_gone_out() {
 }
 
 #[test]
-fn a_failed_first_write_warns_even_without_confirmed_progress() {
+fn a_send_failure_warns_only_after_a_program_write_was_attempted() {
     use std::io;
     use vectorcraft_cut::send::{Control, Port, send};
 
@@ -487,25 +487,45 @@ fn a_failed_first_write_warns_even_without_confirmed_progress() {
         }
     }
 
-    for drain in [false, true] {
+    for (cancel_during_open, drain) in [(true, false), (false, false), (false, true)] {
         let mut app = opened();
         let catalog = Arc::clone(&app.cut_dialog.as_ref().unwrap().catalog);
         let p = params(&catalog, &fields(&app));
         let (plan, program) = vectorcraft_engine::cmd::cutjob::program(&app.session, &p, None).unwrap();
         let control = Arc::new(Control::default());
         let mut port = FailedWrite { drain, delivered: 0 };
-        let result = send(|| Ok(&mut port), plan.language, &program, &control).map_err(|e| e.to_string());
+        let result = send(
+            || {
+                if cancel_during_open {
+                    control.cancel();
+                }
+                Ok(&mut port)
+            },
+            plan.language,
+            &program,
+            &control,
+        )
+        .map_err(|e| e.to_string());
         assert!(result.is_err());
-        assert!(port.delivered > 0);
+        assert_eq!(port.delivered > 0, !cancel_during_open);
         assert_eq!(control.progress().0, 0);
         let (tell, done) = mpsc::channel();
+        let sending = Sending { control, done, thread: None, warnings: Vec::new(), file: None };
+        let closing = closed_while_sending(&sending);
+        assert_eq!(closing.contains("The cutter may still cut what it received."), !cancel_during_open, "{closing}");
         tell.send(result).unwrap();
-        app.cut_dialog.as_mut().unwrap().sending = Some(Sending { control, done, thread: None, warnings: Vec::new(), file: None });
+        app.cut_dialog.as_mut().unwrap().sending = Some(sending);
         show_sending(&mut app);
         let failed = reply(&app, SENT);
         assert_eq!(failed["ok"], false);
         assert_eq!(failed["sent"], 0);
-        assert!(partial_text(&failed).is_some_and(|text| text.contains("may have received") && text.contains("may still cut")), "{failed}");
+        let warning = partial_text(&failed);
+        if cancel_during_open {
+            assert_eq!(failed["message"], "sending was canceled");
+            assert_eq!(warning, None, "no program bytes were written: {failed}");
+        } else {
+            assert!(warning.is_some_and(|text| text.contains("may have received") && text.contains("may still cut")), "{failed}");
+        }
     }
     assert_eq!(partial_text(&json!({"ok": false, "stage": "opening", "sent": 0, "total": 2048})), None);
 }
@@ -875,6 +895,16 @@ fn accept_send(app: &VectorcraftApp, listener: &std::net::TcpListener) -> std::n
 }
 
 #[test]
+fn cancel_send_is_disabled_only_while_closing_the_connection() {
+    let mut fields = DialogFields::new();
+    assert!(send_button(&fields).is_enabled());
+    for stage in ["opening", "waiting", "findingMarks", "sending", CLOSING] {
+        fields.set(SENDING, FieldValue::Json(json!({"stage": stage, "sent": 0, "total": 20})));
+        assert_eq!(send_button(&fields).is_enabled(), stage != CLOSING, "{stage}");
+    }
+}
+
+#[test]
 fn send_writes_the_exported_program_to_a_network_cutter_and_reports_it() {
     use std::io::Read as _;
 
@@ -1037,6 +1067,7 @@ fn ok_waits_while_a_send_runs_and_closing_cut_reports_how_far_the_send_got() {
     frame(&mut app);
     assert!(!is_open(&app));
     assert!(app.ui.status.starts_with("Closing Cut asked the send to stop when 0 of "), "{}", app.ui.status);
+    assert!(!app.ui.status.contains("may still cut"), "{}", app.ui.status);
 }
 
 #[test]
