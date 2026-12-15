@@ -201,12 +201,15 @@ impl DocState {
     }
 
     /// The distinct stacks listed by the Appearance panel, in selection order. A selected
-    /// descendant is omitted when its ancestor is also an edit target. Type paths keep their
-    /// own selected stacks.
+    /// descendant is omitted when its ancestor is also an edit target, unless the ancestor
+    /// delegates its row edits to that graph member. Type paths keep their own selected stacks.
     pub(crate) fn appearance_selection(&self) -> impl Iterator<Item = &Node> {
         let subjects = self.selection.subjects();
-        let mut targets = (subjects.len() > 1 && !self.selection.is_type_paths())
-            .then(|| appearance_owners(self, &selection_roots(self)).into_iter().collect::<HashSet<_>>());
+        let mut targets = (subjects.len() > 1 && !self.selection.is_type_paths()).then(|| {
+            let owners = appearance_owners(self, &selection_roots(self));
+            let member_targets = if owners.len() < subjects.len() { rowless_series_marks(&self.doc, &owners) } else { vec![] };
+            owners.into_iter().chain(member_targets).collect::<HashSet<_>>()
+        });
         subjects.iter().filter_map(|id| self.appearance_subject(*id)).filter(move |node| targets.as_mut().is_none_or(|ids| ids.remove(&node.id)))
     }
 }
@@ -256,8 +259,8 @@ impl Session {
     }
 
     /// The distinct stacks listed by the Appearance panel, in selection order. A selected
-    /// descendant is omitted when its ancestor is also an edit target. Type paths keep their
-    /// own selected stacks.
+    /// descendant is omitted when its ancestor is also an edit target, unless the ancestor
+    /// delegates its row edits to that graph member. Type paths keep their own selected stacks.
     pub fn appearance_selection(&self) -> impl Iterator<Item = &Node> {
         self.active().into_iter().flat_map(DocState::appearance_selection)
     }
