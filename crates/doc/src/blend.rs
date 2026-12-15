@@ -526,17 +526,21 @@ pub fn lerp_appearance(a: &Appearance, b: &Appearance, t: f64) -> Appearance {
     lerp_appearance_with_closure(a, b, t, (StrokeClosure::Closed, StrokeClosure::Closed))
 }
 
+fn clear_profile_start(ap: &mut Appearance) {
+    for it in &mut ap.items {
+        if let AppearanceItem::Stroke(s) = it {
+            s.profile_start = 0.0;
+        }
+    }
+}
+
 fn lerp_appearance_with_closure(a: &Appearance, b: &Appearance, t: f64, closure: (StrokeClosure, StrokeClosure)) -> Appearance {
     let tf = t as f32;
     let mut out = if t < 0.5 { a.clone() } else { b.clone() };
     // An open key's strokes ignore their `profile_start`; a copy of them must not carry that
     // dormant offset onto steps whose contours close.
     if (if t < 0.5 { closure.0 } else { closure.1 }) == StrokeClosure::Open {
-        for it in &mut out.items {
-            if let AppearanceItem::Stroke(s) = it {
-                s.profile_start = 0.0;
-            }
-        }
+        clear_profile_start(&mut out);
     }
     let same = a.items.len() == b.items.len()
         && a.items.iter().zip(&b.items).all(|(x, y)| {
@@ -833,12 +837,6 @@ impl Orient {
             (a, b) => a.is_none() && b.is_none(),
         };
         self.reversed == o.reversed && (self.seam() - o.seam()).abs() < 1e-9 && fold
-    }
-
-    /// Whether two subpaths were turned alike (including closure), so one stroke along both
-    /// turns the same way in blend preparation.
-    fn same_turn(&self, o: &Self) -> bool {
-        self.closed == o.closed && self.same_direction(o)
     }
 }
 
@@ -1384,11 +1382,19 @@ impl PathPair {
             if i == 0 {
                 orient = (oa, ob);
             }
-            if i < a.subpaths.len() && !orient.0.same_turn(&oa) {
-                orient.0 = Orient::default();
+            if i < a.subpaths.len() {
+                if orient.0.same_direction(&oa) {
+                    orient.0.closed &= oa.closed;
+                } else {
+                    orient.0 = Orient::default();
+                }
             }
-            if i < b.subpaths.len() && !orient.1.same_turn(&ob) {
-                orient.1 = Orient::default();
+            if i < b.subpaths.len() {
+                if orient.1.same_direction(&ob) {
+                    orient.1.closed &= ob.closed;
+                } else {
+                    orient.1 = Orient::default();
+                }
             }
             va.push(sa);
             vb.push(sb);
@@ -1983,6 +1989,7 @@ impl Lerp {
             },
         };
         let (mut a, mut b) = (a.clone(), b.clone());
+        let mut closure = (StrokeClosure::of(&a), StrokeClosure::of(&b));
         let mut heads_from = None;
         if let Shape::Path { pair, rules, members } = &mut shape {
             reorient_strokes(&mut a, pair.orient.0);
@@ -1996,19 +2003,26 @@ impl Lerp {
             }
             heads_from = match points {
                 (true, false) => {
+                    if closure.0 == StrokeClosure::Open {
+                        clear_profile_start(&mut a.appearance);
+                    }
                     paint_like(&mut a.appearance, &b.appearance);
+                    closure.0 = closure.1;
                     rules.0 = rules.1;
                     Some(1.0)
                 }
                 (false, true) => {
+                    if closure.1 == StrokeClosure::Open {
+                        clear_profile_start(&mut b.appearance);
+                    }
                     paint_like(&mut b.appearance, &a.appearance);
+                    closure.1 = closure.0;
                     rules.1 = rules.0;
                     Some(0.0)
                 }
                 _ => None,
             };
         }
-        let closure = (StrokeClosure::of(&a), StrokeClosure::of(&b));
         Self { a, b, closure, shape, heads_from }
     }
 
@@ -5237,6 +5251,62 @@ mod tests {
         let open_to_sq = stroke(&Lerp::new(&open_uniform, &sq_shifted, (Some(0), Some(0))).at(0.5));
         assert_eq!(open_to_sq.profile_start, 0.0);
         assert!((open_to_sq.profile.as_ref().unwrap().at(0.1875).0 - 0.96875).abs() < 2e-3);
+    }
+
+    #[test]
+    fn mixed_reversal_and_point_blend_offsets() {
+        let keyed = |path: PathData, edit: &dyn Fn(&mut StrokeLayer)| {
+            let mut ap = Appearance::default();
+            ap.set_stroke(Paint::solid(Color::BLACK));
+            if let Some(s) = ap.stroke_mut() {
+                edit(s);
+            }
+            Node::path(NodeId(1), path, ap)
+        };
+        let stroke = |n: &Node| n.appearance.stroke().cloned().unwrap_or_else(|| panic!("a stroke"));
+        let square = |x: f64| shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0));
+
+        // Mixed closed+open key whose every subpath reverses from seam 0 reverses its shared Taper Start profile too.
+        let line_rev_a = keyed(
+            PathData::new(vec![
+                SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(50.0, 0.0), Point::new(50.0, 50.0)], true),
+                SubPath::polyline(&[Point::new(0.0, 100.0), Point::new(100.0, 100.0)], false),
+            ]),
+            &|s| s.profile = Some(WidthProfile::taper_start()),
+        );
+        let line_rev_b = keyed(
+            PathData::new(vec![
+                SubPath::polyline(&[Point::new(200.0, 0.0), Point::new(200.0, 50.0), Point::new(250.0, 0.0)], true),
+                SubPath::polyline(&[Point::new(200.0, 100.0), Point::new(300.0, 100.0)], false),
+            ]),
+            &|s| s.profile = Some(WidthProfile::taper_start()),
+        );
+        let mix_rev = stroke(&Lerp::new(&line_rev_a, &line_rev_b, (None, Some(4))).at(1.0));
+        assert!(mix_rev.profile.as_ref().unwrap().at(0.0).0 > 0.9, "mixed reversed key keeps thin end at x=300 (now end)");
+        assert!(mix_rev.profile.as_ref().unwrap().at(1.0).0 < 1e-3);
+
+        // Blending an unstroked open 1-anchor point to a closed key with shifted Lens preserves the active offset.
+        let unstroked_pt = Node::path(NodeId(1), PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0)], false)), Appearance::default());
+        let pt_target = keyed(square(100.0), &|s| {
+            s.profile = Some(WidthProfile::lens());
+            s.profile_start = 0.25;
+        });
+        let shifted_mid = stroke(&Lerp::new(&unstroked_pt, &pt_target, (None, None)).at(0.5));
+        assert!((shifted_mid.profile_start - 0.25).abs() < 1e-9, "copied closed offset stays active: {}", shifted_mid.profile_start);
+        assert!((shifted_mid.profile.as_ref().unwrap().at(0.5).0 - 1.0).abs() < 1e-6);
+
+        // If that open point had its own stroke with a dormant offset, it stays ignored while the closed key rotates onto 0.
+        let stroked_pt = keyed(PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0)], false)), &|s| {
+            s.profile = Some(WidthProfile::lens());
+            s.profile_start = 0.375;
+        });
+        let dormant_blend = Lerp::new(&stroked_pt, &pt_target, (None, None));
+        let dormant_0 = stroke(&dormant_blend.at(0.0));
+        assert_eq!(dormant_0.profile_start, 0.0);
+        assert!((dormant_0.profile.as_ref().unwrap().at(0.5).0 - 1.0).abs() < 1e-6);
+        let dormant_mid = stroke(&dormant_blend.at(0.5));
+        assert_eq!(dormant_mid.profile_start, 0.0);
+        assert!((dormant_mid.profile.as_ref().unwrap().at(0.75).0 - 0.8125).abs() < 2e-3);
     }
 
     #[test]

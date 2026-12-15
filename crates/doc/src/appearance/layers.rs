@@ -90,7 +90,7 @@ pub struct StrokeLayer {
     pub profile: Option<WidthProfile>,
     /// Where the width profile starts along a closed subpath, as a fraction `0..1` of its length.
     /// Zero starts at the subpath's first anchor; open subpaths ignore it.
-    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    #[serde(default, deserialize_with = "deserialize_profile_start", skip_serializing_if = "crate::skip::is_default")]
     pub profile_start: f64,
     /// Brush applied to the stroke (by brush name).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -248,11 +248,7 @@ impl StrokeLayer {
     }
     /// [`Self::profile_start`] wrapped into `[0, 1)`, with non-finite values treated as `0.0`.
     pub fn profile_start_norm(&self) -> f64 {
-        if !self.profile_start.is_finite() {
-            return 0.0;
-        }
-        let s = self.profile_start.rem_euclid(1.0);
-        if s >= 1.0 - 1e-12 || s <= 1e-12 { 0.0 } else { s }
+        normalize_profile_start(self.profile_start)
     }
     /// Map a subpath arc-length fraction `path_t` (`0..=1`) to its width-profile coordinate.
     /// Open subpaths ignore [`Self::profile_start`].
@@ -330,6 +326,19 @@ impl StrokeLayer {
             _ => None,
         }
     }
+}
+
+/// Wrap `profile_start` into `[0, 1)`, treating non-finite or seam-adjacent values as `0.0`.
+fn normalize_profile_start(raw: f64) -> f64 {
+    if !raw.is_finite() {
+        return 0.0;
+    }
+    let s = raw.rem_euclid(1.0);
+    if s >= 1.0 - 1e-12 || s <= 1e-12 { 0.0 } else { s }
+}
+
+fn deserialize_profile_start<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    Ok(normalize_profile_start(<f64 as Deserialize>::deserialize(d)?))
 }
 
 /// The box an unplaced gradient on a stroke of `width` fits to: the geometric bounds grown by half

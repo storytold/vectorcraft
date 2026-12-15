@@ -113,11 +113,32 @@ fn profile_sample_at(profile: &WidthProfile, start: f64, closed: bool, u: f64) -
     }
 }
 
+/// Width factor on the struck side of `seg` at `t` (`l.max(rt)` at segment ends beside a join/cap).
+fn side_factor((l, rt): (f64, f64), seg: &PathSeg, t: f64, p: Point) -> f64 {
+    let at_end = t <= 1e-9 || t >= 1.0 - 1e-9;
+    let tn = tangent(seg, t);
+    let left = (p - seg.eval(t)).dot(Vec2::new(tn.y, -tn.x)) >= 0.0;
+    if at_end {
+        l.max(rt)
+    } else if left {
+        l
+    } else {
+        rt
+    }
+}
+
 /// (left, right) width factors where `p`'s nearest point on the subpath `segs` sits (segment `i`
 /// at `t`): the profile at that fraction of the subpath's length, or wider where an end of the
 /// segment is a corner. The stroke draws the sides there straight to the corner's join and inner
 /// meeting point, which can lie outside the exact width all along the segment.
-fn profile_at((profile, start): (&WidthProfile, f64), segs: &[PathSeg], lens: &[f64], total: f64, closed: bool, i: usize, t: f64) -> (f64, f64) {
+fn profile_at(
+    (profile, start): (&WidthProfile, f64),
+    segs: &[PathSeg],
+    lens: &[f64],
+    total: f64,
+    (closed, i, t): (bool, usize, f64),
+    (p, corner_reach): (Point, f64),
+) -> (f64, f64) {
     let n = segs.len();
     let before = lens[..i].iter().sum::<f64>();
     let mut w = profile_sample_at(profile, start, closed, (before + segs[i].subsegment(0.0..t).arclen(ARCLEN_ACCURACY)) / total);
@@ -126,10 +147,12 @@ fn profile_at((profile, start): (&WidthProfile, f64), segs: &[PathSeg], lens: &[
     let ends = n > 1 && corner(i, (i + 1) % n);
     // A closed subpath's last segment ends where it starts.
     let end = if i + 1 == n { 0.0 } else { before + lens[i] };
-    for (is, at) in [(starts, before), (ends, end)] {
+    for (is, at, pt) in [(starts, before, segs[i].start()), (ends, end, segs[i].end())] {
         if is {
             let (l, r) = profile_sample_at(profile, start, closed, at / total);
-            w = (w.0.max(l), w.1.max(r));
+            if p.distance(pt) <= corner_reach * l.max(r).max(0.0) {
+                w = (w.0.max(l), w.1.max(r));
+            }
         }
     }
     w
@@ -458,31 +481,22 @@ impl StrokeLayer {
             let mut lengths: Option<(Vec<f64>, f64)> = None;
             for (i, nr) in near {
                 let d = nr.distance_sq.sqrt();
-                let factor = if dash_caps.is_some() {
-                    full / half.max(1e-12)
-                } else {
-                    self.profile.as_ref().map_or(1.0, |pr| {
-                        let (lens, total) = lengths.get_or_insert_with(|| {
-                            let lens: Vec<f64> = segs.iter().map(|s| s.arclen(ARCLEN_ACCURACY)).collect();
-                            let total = lens.iter().sum::<f64>().max(1e-12);
-                            (lens, total)
-                        });
-                        let (l, rt) = profile_at((pr, self.profile_start_norm()), &segs, lens, *total, closed, i, nr.t);
-                        // Nearest to a segment's end, `p` is beside a join or past a cap, which
-                        // spans the widths of both sides.
-                        let at_end = nr.t <= 1e-9 || nr.t >= 1.0 - 1e-9;
-                        // Left of the direction of travel (y down) reads the left width.
-                        let tn = tangent(&segs[i], nr.t);
-                        let left = (p - segs[i].eval(nr.t)).dot(Vec2::new(tn.y, -tn.x)) >= 0.0;
-                        if at_end {
-                            l.max(rt)
-                        } else if left {
-                            l
-                        } else {
-                            rt
-                        }
-                    })
-                };
+                let local = self.profile.as_ref().map_or(1.0, |pr| {
+                    let (lens, total) = lengths.get_or_insert_with(|| {
+                        let lens: Vec<f64> = segs.iter().map(|s| s.arclen(ARCLEN_ACCURACY)).collect();
+                        let total = lens.iter().sum::<f64>().max(1e-12);
+                        (lens, total)
+                    });
+                    let corner_reach =
+                        half * dash_caps.unwrap_or(1.0) * if self.join == LineJoin::Miter { self.miter_limit.max(1.0) } else { 1.0 } + tol;
+                    side_factor(
+                        profile_at((pr, self.profile_start_norm()), &segs, lens, *total, (closed, i, nr.t), (p, corner_reach)),
+                        &segs[i],
+                        nr.t,
+                        p,
+                    )
+                });
+                let factor = local * dash_caps.unwrap_or(1.0);
                 if d <= half * factor.max(0.0) + tol && on_side(region, d) && (!squared || self.paints_at_end(&segs, closed, (i, nr.t), p, half, tol))
                 {
                     return true;
@@ -849,17 +863,10 @@ impl StrokeLayer {
         let side_clearance = |lam: f64, al: &SubpathArcLen| -> f64 {
             let p = ca.lerp(cb, lam);
             let n = seg.nearest(p, 1e-9);
-            let (lw, rw) = profile_at_prefix(pr, self.profile_start_norm(), sub.segs, al, sub.closed, i, n.t);
-            let at_end = n.t <= 1e-9 || n.t >= 1.0 - 1e-9;
-            let tn = tangent(&seg, n.t);
-            let left = (p - seg.eval(n.t)).dot(Vec2::new(tn.y, -tn.x)) >= 0.0;
-            let factor = if at_end {
-                lw.max(rw)
-            } else if left {
-                lw
-            } else {
-                rw
-            };
+            let corner_reach = sub.half * sub.dash_caps.unwrap_or(1.0) * if self.join == LineJoin::Miter { self.miter_limit.max(1.0) } else { 1.0 };
+            let factor =
+                side_factor(profile_at_prefix((pr, self.profile_start_norm()), sub.segs, al, (sub.closed, i, n.t), (p, corner_reach)), &seg, n.t, p)
+                    * sub.dash_caps.unwrap_or(1.0);
             n.distance_sq.sqrt() - half * factor.max(0.0)
         };
         let refine_interval = |mut a_l: f64, mut b_l: f64, al: &SubpathArcLen| -> bool {
@@ -1189,7 +1196,13 @@ impl SubpathArcLen {
 }
 
 /// O(1) prefix-indexed equivalent of [`profile_at`].
-fn profile_at_prefix(profile: &WidthProfile, start: f64, segs: &[PathSeg], al: &SubpathArcLen, closed: bool, i: usize, t: f64) -> (f64, f64) {
+fn profile_at_prefix(
+    (profile, start): (&WidthProfile, f64),
+    segs: &[PathSeg],
+    al: &SubpathArcLen,
+    (closed, i, t): (bool, usize, f64),
+    (p, corner_reach): (Point, f64),
+) -> (f64, f64) {
     let n = segs.len();
     let before = al.prefix[i];
     let mut w = profile_sample_at(profile, start, closed, (before + segs[i].subsegment(0.0..t).arclen(ARCLEN_ACCURACY)) / al.total);
@@ -1197,10 +1210,12 @@ fn profile_at_prefix(profile: &WidthProfile, start: f64, segs: &[PathSeg], al: &
     let starts = n > 1 && corner((i + n - 1) % n, i);
     let ends = n > 1 && corner(i, (i + 1) % n);
     let end = if i + 1 == n { 0.0 } else { al.prefix[i + 1] };
-    for (is, at) in [(starts, before), (ends, end)] {
+    for (is, at, pt) in [(starts, before, segs[i].start()), (ends, end, segs[i].end())] {
         if is {
             let (l, r) = profile_sample_at(profile, start, closed, at / al.total);
-            w = (w.0.max(l), w.1.max(r));
+            if p.distance(pt) <= corner_reach * l.max(r).max(0.0) {
+                w = (w.0.max(l), w.1.max(r));
+            }
         }
     }
     w
@@ -1230,11 +1245,7 @@ impl SubpathCtx<'_> {
         if d > self.full {
             return false;
         }
-        let al_ref = if self.dash_caps.is_none() && stroke.profile.is_some() {
-            Some(&*arclen.get_or_insert_with(|| SubpathArcLen::new(self.segs)))
-        } else {
-            None
-        };
+        let al_ref = if stroke.profile.is_some() { Some(&*arclen.get_or_insert_with(|| SubpathArcLen::new(self.segs))) } else { None };
         self.hits_seg_nr(stroke, i, p, nr, d, al_ref)
     }
 
@@ -1248,23 +1259,19 @@ impl SubpathCtx<'_> {
     }
 
     fn hits_seg_nr(&self, stroke: &StrokeLayer, i: usize, p: Point, nr: craft_geom::kurbo::Nearest, d: f64, al: Option<&SubpathArcLen>) -> bool {
-        let factor = if self.dash_caps.is_some() {
-            self.full / self.half.max(1e-12)
-        } else if let (Some(pr), Some(al)) = (&stroke.profile, al) {
-            let (l, rt) = profile_at_prefix(pr, stroke.profile_start_norm(), self.segs, al, self.closed, i, nr.t);
-            let at_end = nr.t <= 1e-9 || nr.t >= 1.0 - 1e-9;
-            let tn = tangent(&self.segs[i], nr.t);
-            let left = (p - self.segs[i].eval(nr.t)).dot(Vec2::new(tn.y, -tn.x)) >= 0.0;
-            if at_end {
-                l.max(rt)
-            } else if left {
-                l
-            } else {
-                rt
-            }
+        let local = if let (Some(pr), Some(al)) = (&stroke.profile, al) {
+            let corner_reach =
+                self.half * self.dash_caps.unwrap_or(1.0) * if stroke.join == LineJoin::Miter { stroke.miter_limit.max(1.0) } else { 1.0 };
+            side_factor(
+                profile_at_prefix((pr, stroke.profile_start_norm()), self.segs, al, (self.closed, i, nr.t), (p, corner_reach)),
+                &self.segs[i],
+                nr.t,
+                p,
+            )
         } else {
             1.0
         };
+        let factor = local * self.dash_caps.unwrap_or(1.0);
         d <= self.half * factor.max(0.0)
             && self.on_side(p, d)
             && (!self.squared || stroke.paints_at_end(self.segs, self.closed, (i, nr.t), p, self.half, 0.0))
@@ -2034,6 +2041,21 @@ mod tests {
         assert!(
             step_shift.hits_segment(&sq, FillRule::NonZero, Point::new(50.0, -4.0), Point::new(50.0, -6.0)),
             "equal-end query must hit shifted step face"
+        );
+
+        // Capped-dash dots on a shifted profile use local shifted width instead of global profile_max().
+        let dot_dash = stroke(10.0, |s| {
+            s.cap = LineCap::Round;
+            s.dash = Some(Dash { pattern: vec![0.0, 400.0], offset: 350.0, ..Default::default() });
+            s.profile = Some(WidthProfile::lens());
+        });
+        assert!(dot_dash.hits(&sq, FillRule::NonZero, Point::new(50.0, -1.0), 0.0), "unshifted dot at 0.125 covers (50, -1)");
+        let mut dot_zero_seam = dot_dash;
+        dot_zero_seam.profile_start = 0.125;
+        assert!(!dot_zero_seam.hits(&sq, FillRule::NonZero, Point::new(50.0, -1.0), 0.0), "shifted zero-seam dot must not hit (50, -1)");
+        assert!(
+            !dot_zero_seam.hits_segment(&sq, FillRule::NonZero, Point::new(49.0, -1.0), Point::new(51.0, -1.0)),
+            "selection segment across zero-width shifted dot must not hit"
         );
     }
 }
