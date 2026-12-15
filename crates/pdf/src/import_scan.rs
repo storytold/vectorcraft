@@ -760,19 +760,46 @@ struct State<'p> {
     images: ImageState<'p>,
 }
 
-/// A clip or a form the builder can gather into one group, as the reopen check follows it.
+/// Which layer a frame's group can go to, as the reopen check follows the builder's first claim.
+#[derive(Clone, Copy, Default)]
+struct Claim {
+    /// The layer may be visible.
+    on: bool,
+    /// The layer may be hidden.
+    off: bool,
+    /// The first claim is known, and later claims change nothing.
+    settled: bool,
+}
+
+impl Claim {
+    /// A claim for one layer, visible (`layer_on`) or not.
+    fn for_layer(layer_on: bool) -> Self {
+        Self { on: layer_on, off: !layer_on, settled: true }
+    }
+
+    /// Add `claim` while this one is not settled.
+    fn merge(&mut self, claim: Self) {
+        if !self.settled {
+            self.on |= claim.on;
+            self.off |= claim.off;
+            self.settled = claim.settled;
+        }
+    }
+}
+
+/// A clip or form that the builder can gather into one group.
 #[derive(Default)]
 struct ReopenFrame {
-    /// Whether the layer of the first tag or art in it (where the builder puts the group) is
-    /// visible.
-    claim: Option<bool>,
-    /// Whether the layer of its first art is visible: where its art goes first when the builder
-    /// keeps no group for it.
-    first_art: Option<bool>,
+    /// The first tag or art can settle the group layer's visibility.
+    claim: Claim,
+    /// The first art supplies the layer visibility if the builder skips the group.
+    first_art: Claim,
     /// An all-on copy draws art in it.
     art: bool,
     /// Some of that art is hidden in the file.
     hidden_art: bool,
+    /// Some of that art is visible in the file and is drawn on a visible layer.
+    shown_art: bool,
     /// The clip covers the page, so the builder keeps no group for it ([`Walker::frame_clips`]).
     covers_page: bool,
 }
@@ -991,8 +1018,8 @@ pub(crate) struct Walker<'w, 'p> {
     pub(crate) font_dicts: HashSet<u128>,
     visible: Vec<bool>,
     /// For each level of [`Self::visible`]: whether an all-on copy draws its content, and whether
-    /// the layer the builder routes that content to is visible.
-    reopen: Vec<(bool, bool)>,
+    /// the layer the builder routes that content to is visible (`None`: content no tag routes).
+    reopen: Vec<(bool, Option<bool>)>,
     /// The operators and form bytes read in forms drawn inside hidden content, which only the
     /// reopen check reads ([`Self::reopen_hidden_form`]).
     hidden_ops: usize,
@@ -1088,9 +1115,10 @@ impl<'p> Walker<'_, 'p> {
         self.reopen.pop();
     }
 
-    /// Whether an all-on copy draws the current content, and onto a visible layer.
-    fn reopen_level(&self) -> (bool, bool) {
-        self.reopen.last().copied().unwrap_or((true, true))
+    /// Whether an all-on copy draws the current content, and whether the layer a tag routes it to
+    /// is visible (`None`: no tag routes it).
+    fn reopen_level(&self) -> (bool, Option<bool>) {
+        self.reopen.last().copied().unwrap_or((true, None))
     }
 
     /// The current level is content tagged with `dict` (`id`). In an all-on copy it is drawn
@@ -1100,34 +1128,39 @@ impl<'p> Walker<'_, 'p> {
         let drawn = self.content_visible(dict, Some(id), true);
         if let Some(top) = self.reopen.last_mut() {
             top.0 &= drawn;
-            top.1 = layer_on.unwrap_or(top.1);
+            top.1 = layer_on.or(top.1);
         }
     }
 
-    /// Record art that an all-on copy draws. Hidden art routed to a visible layer blocks the
-    /// reopen. Art claims an unclaimed frame for its layer.
+    /// Record art that an all-on copy draws. Hidden art on a visible layer blocks reopening.
+    /// Art a tag routes settles any unsettled layer claims in the current frame; the builder
+    /// lets other art claim nothing.
     fn reopen_drawn(&mut self) {
-        let (drawn, layer_on) = self.reopen_level();
+        let (drawn, route) = self.reopen_level();
         if !self.check_reopen || !drawn {
             return;
         }
         let hidden = !self.is_visible();
+        let layer_on = route.unwrap_or(true);
         self.reopen_unsafe |= hidden && layer_on;
         if let Some(frame) = self.frames.last_mut() {
-            frame.claim.get_or_insert(layer_on);
-            frame.first_art.get_or_insert(layer_on);
+            if let Some(route) = route {
+                let claim = Claim::for_layer(route);
+                frame.claim.merge(claim);
+                frame.first_art.merge(claim);
+            }
             frame.art = true;
             frame.hidden_art |= hidden;
+            frame.shown_art |= !hidden && layer_on;
         }
     }
 
-    /// Let a tag routed to a group claim an unclaimed frame for that group's layer, visible
-    /// (`layer_on`) or not, as the builder lets the first tag in a clip claim it.
+    /// A routed tag settles the frame's group claim for the tag's layer if the claim is unsettled.
     fn reopen_claim(&mut self, layer_on: bool) {
         if self.check_reopen
             && let Some(frame) = self.frames.last_mut()
         {
-            frame.claim.get_or_insert(layer_on);
+            frame.claim.merge(Claim::for_layer(layer_on));
         }
     }
 
@@ -1174,27 +1207,31 @@ impl<'p> Walker<'_, 'p> {
         self.frame_clips(&mut shape).unwrap_or_default()
     }
 
-    /// Close the clips and forms past the first `keep`. A frame the builder can keep as one group
-    /// blocks reopening when it holds hidden art and its first tag or art claims it for a visible
-    /// layer. A frame passes its art to its enclosing frame, and its claim if the enclosing frame
-    /// is unclaimed: a visible claim passes even without art, because the interpreter can omit the
-    /// inner clip. A frame that might not be kept passes a visible claim when either its first tag
-    /// or its first art is on a visible layer.
+    /// Close the clips and forms past the first `keep`. A kept group blocks reopening if its
+    /// possible layers include a visible layer for hidden art or a hidden layer for visible art.
+    /// A frame with art passes its art and settles the enclosing frame's unsettled claims.
+    /// An empty frame adds its possible layers to the enclosing group claim if it is unsettled.
+    /// The interpreter can omit the inner clip and route its tags directly to the enclosing frame.
     fn close_frames(&mut self, keep: usize) {
         while self.frames.len() > keep {
-            let Some(frame) = self.frames.pop() else { break };
-            let on = frame.claim == Some(true) || frame.first_art == Some(true);
-            let claim = if on { Some(true) } else { frame.claim.or(frame.first_art) };
-            self.reopen_unsafe |= frame.hidden_art && on && !frame.covers_page;
+            let Some(mut frame) = self.frames.pop() else { break };
+            // A group nothing claimed goes to the layer of the content it ends in.
+            if let (_, Some(route)) = self.reopen_level() {
+                frame.claim.merge(Claim::for_layer(route));
+            }
+            let on = frame.claim.on || frame.first_art.on;
+            let off = frame.claim.off || frame.first_art.off;
+            self.reopen_unsafe |= !frame.covers_page && ((frame.hidden_art && on) || (frame.shown_art && off));
             if let Some(outer) = self.frames.last_mut() {
-                if frame.art || on {
-                    outer.claim = outer.claim.or(claim);
-                }
-                if frame.art {
-                    outer.first_art = outer.first_art.or(claim);
+                // Art no tag routes settles nothing.
+                let claim = Claim { on, off, settled: frame.art && (on || off) };
+                outer.claim.merge(claim);
+                if claim.settled {
+                    outer.first_art.merge(claim);
                 }
                 outer.art |= frame.art;
                 outer.hidden_art |= frame.hidden_art;
+                outer.shown_art |= frame.shown_art;
             }
         }
     }

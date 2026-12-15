@@ -232,6 +232,7 @@ fn layer_reopen_keeps_nested_plain_group_art_hidden() {
 
 /// Hidden art blocks reopening when it routes to a visible layer directly, including through a
 /// form, or through a clip that is first claimed for a visible layer and does not cover the page.
+/// Visible art in such a clip first claimed for a hidden layer blocks reopening too.
 #[test]
 fn layer_reopen_checks_hidden_art_where_it_is_drawn() {
     let a = first_extra(1);
@@ -271,6 +272,10 @@ fn layer_reopen_checks_hidden_art_where_it_is_drawn() {
         // that visible layer, with or without an empty visible tag before the hidden art.
         (format!("EMC q {clip} /OC /A BDC 0 1 0 rg 0 10 2 2 re f EMC /OC /B BDC /OC /A BDC EMC {blue} EMC Q /OC /B BDC"), "", true),
         (format!("EMC q {clip} /OC /A BDC 0 1 0 rg 0 10 2 2 re f EMC /OC /B BDC {blue} EMC Q /OC /B BDC"), "", true),
+        // A clip first claimed by hidden art goes to that hidden layer with the visible art drawn
+        // in it later, with or without an empty visible tag in the hidden content.
+        (format!("EMC q {clip} /OC /B BDC {blue} /OC /A BDC EMC EMC /OC /A BDC 0 1 0 rg 0 10 2 2 re f EMC Q /OC /B BDC"), "", true),
+        (format!("EMC q {clip} /OC /B BDC {blue} EMC /OC /A BDC 0 1 0 rg 0 10 2 2 re f EMC Q /OC /B BDC"), "", true),
         // The glyph clips the blue rectangle, and the empty visible tag claims the clip.
         (format!("q BT /F1 12 Tf 7 Tr 9 8 Td (H) Tj ET /OC /A BDC EMC {blue} Q"), "", true),
         // These operators can leave the enclosing clip open and unclaimed.
@@ -295,19 +300,21 @@ fn layer_reopen_checks_hidden_art_where_it_is_drawn() {
                     .any(|layer| { layer.visible && layer.name.as_deref() == Some("Shown") && colors(layer) == [Color::rgb(0.0, 1.0, 0.0)] })
             );
         }
-        // Whether red or blue is on a visible layer, and whether blue is on a hidden one.
+        // Whether red or blue is on a visible layer or green on a hidden one, and whether blue is
+        // on a hidden one.
         let (mut shows_hidden_art, mut recovered) = (false, false);
         for layer in &report.document.layers {
             layer.walk(&mut |node| {
                 let color = node.appearance.fill_paint().color();
                 shows_hidden_art |= layer.visible && (color == Some(Color::rgb(1.0, 0.0, 0.0)) || color == Some(Color::rgb(0.0, 0.0, 1.0)));
+                shows_hidden_art |= !layer.visible && color == Some(Color::rgb(0.0, 1.0, 0.0));
                 recovered |= !layer.visible && color == Some(Color::rgb(0.0, 0.0, 1.0));
             });
         }
         let warned = report.warnings.iter().any(|w| w.contains("the art of hidden layers was left out"));
         results.push((draw, form_content, shows_hidden_art, recovered != blocked, warned == blocked));
     }
-    assert_eq!(results.len(), 19, "{results:?}");
+    assert_eq!(results.len(), 21, "{results:?}");
     assert!(results.iter().all(|(_, _, shows_hidden_art, recovered, warned)| !shows_hidden_art && *recovered && *warned), "{results:?}");
 }
 

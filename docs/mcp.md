@@ -2368,8 +2368,9 @@ an object written as a fill and then a stroke of the same outline is one path wi
 layers of PDF and PDF-compatible `.ai` files) become layers with their name, visibility (the default configuration's,
 or a view state that is off), print state and lock, nested as sublayers the way the file's layer order nests them, stacked as the pages mark them
 (layers with no art come in empty); art that is off comes in as a hidden layer. When the layers cannot keep that art
-hidden, for example when a visible layer's group draws inside art that is off or takes a clip around it, the art that
-is off is left out and the import warns that the art of hidden layers was left out. Art outside them goes to a layer per page (except the opaque white page a `.ai`
+hidden and the other art showing, for example when a visible layer's group draws inside art that is off or takes a clip
+around it, or a hidden layer takes a clip around art that shows, the art that is off is left out and the import warns
+that the art of hidden layers was left out. Art outside them goes to a layer per page (except the opaque white page a `.ai`
 paints under its layers, which isn't art). `layers: false` gives one layer per page of only what shows:
 
 ```json
