@@ -59,7 +59,7 @@ vectorcraft-engine = { workspace = true }
 vectorcraft-svg = { workspace = true }
 vectorcraft-effects = { workspace = true }
 vectorcraft-three-d = { workspace = true }
-vectorcraft-plugins = { workspace = true, features = ["web-clock"] }
+vectorcraft-plugins = { workspace = true }
 vectorcraft-pdf = { workspace = true }
 vectorcraft-cad = { workspace = true }
 vectorcraft-eps = { workspace = true }
@@ -97,6 +97,8 @@ chrono = { workspace = true, features = ["clock"] }
 vectorcraft-cut = { workspace = true, features = ["device"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+# Enforce plug-in deadlines with the page clock. The worker enables it separately.
+vectorcraft-plugins = { workspace = true, features = ["web-clock"] }
 # The status bar's Date and Time readout reads the page's clock with this crate in the web build. It
 # is MIT OR Apache-2.0 and already in the build through eframe.
 web-time = "1"
