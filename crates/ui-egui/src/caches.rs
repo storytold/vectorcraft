@@ -10,6 +10,19 @@ use vectorcraft_doc::NodeId;
 
 use super::{canvas, render_worker};
 
+/// What the active tool last heard of the pointer resting or moving over the canvas.
+#[derive(Clone, Copy, Default)]
+pub(crate) enum ToolHover {
+    /// The canvas does not have the pointer.
+    #[default]
+    None,
+    /// The canvas got the pointer back, or the view changed under it, since the tool's last hover: the tool gets one
+    /// once the view is still.
+    Pending,
+    /// The tool got a hover in this view frame.
+    Picked(Option<vectorcraft_tools::ScreenFrame>),
+}
+
 /// The outline of the object under the pointer in document units.
 #[derive(Clone)]
 pub(crate) struct Hovered {
@@ -70,9 +83,9 @@ pub struct CanvasCache {
     /// The shown web frame can still be patched outside this enclosure in its own raster pixels.
     /// Present only when all frame-size-dependent output has a known bound.
     pub view_sized_bounds: Option<craft_geom::Rect>,
-    /// Draws for a patch against a web frame with bounded view-sensitive art.
-    /// The renderer of the whole frame keeps its raster and derived-art caches across these patches.
-    pub web_patch_renderer: Option<Box<vectorcraft_render::Renderer>>,
+    /// Draws patches of a web frame and samples artwork for Color Picker. The whole-frame
+    /// renderer keeps its raster and derived-art state across both operations.
+    pub patch_renderer: Option<Box<vectorcraft_render::Renderer>>,
     /// The frame shown holds pixels the worker copied from its last frame, and when it was shown
     /// (seconds, egui's input time): it renders whole once it has been shown for
     /// [`canvas::STILL_SECS`] with the view unmoved.
@@ -127,6 +140,8 @@ pub struct CanvasCache {
     /// The Hand, Zoom and Rotate View tools the Space key and its chords lend the canvas, between
     /// passes; the tool adapter takes it out for its call and puts it back.
     pub momentary: Option<craft::ui::canvas::Momentary>,
+    /// What took the keys from the type being edited ([`crate::type_editing::keep_keys`]).
+    pub(crate) type_keys_away: crate::type_editing::KeysAway,
     pub hand: Option<craft::ui::canvas::HandTool>,
     /// The selected Zoom tool keeps its press and drag rectangle between canvas passes.
     pub zoom_tool: Option<craft::ui::canvas::ZoomTool>,
@@ -145,6 +160,8 @@ pub struct CanvasCache {
     pub(crate) selection_marks: Option<canvas::selection::SelectionMarks>,
     /// [`VectorcraftApp::content_bounds_of`] for (document uid, revision), one entry for each open document.
     pub content_bounds: Vec<((u64, u64), Option<craft_geom::Rect>)>,
+    /// Drawing snapshots corresponding to the values in `content_bounds`.
+    pub(crate) content_bounds_sources: HashMap<u64, ContentBoundsSource>,
     /// Whether the 3D and Materials panel's Export 3D Object button is available (a selected
     /// object has a 3D effect that `assets.add3D` exports) for (document uid, revision).
     pub three_d_exportable: Option<((u64, u64), bool)>,
@@ -165,6 +182,8 @@ pub struct CanvasCache {
     /// The view the canvas last drew and when it last changed (egui's input time): while it moves,
     /// the canvas doesn't hit-test the art under the pointer ([`canvas::hover_wait`], #2452).
     pub view_moved: Option<(canvas::ViewKey, f64)>,
+    /// Whether the active tool's last hover still fits the view under the pointer.
+    pub(crate) tool_hover: ToolHover,
     /// The cursor the active tool last gave over the canvas, with the tool and the modifier keys
     /// it was for: kept while the view moves.
     pub hover_cursor: Option<(&'static str, vectorcraft_tools::Mods, vectorcraft_tools::Cursor)>,
@@ -205,6 +224,10 @@ pub struct CanvasCache {
     /// A press on the canvas committed a panel field's running preview before the tool took the press, as the field's
     /// commit came first in production: the field's own commit later in the pass has nothing left to run.
     pub committed_preview: bool,
+    /// The keys of this frame for the tool's on-canvas value box, in their order, until the tool pass takes them.
+    pub(crate) value_keys: Vec<canvas::value_box::ValueKey>,
+    /// What a screen reader was last told of the value box.
+    pub(crate) value_said: Option<canvas::value_box::Said>,
     /// What the Contour bar's Distance edit in progress began with; `None` outside one.
     pub(crate) contour_edit: Option<canvas::contour_bar::DistanceEdit>,
     /// Window › Arrange › Tile: the renders the panes of the other documents draw.
@@ -235,6 +258,8 @@ pub struct CanvasCache {
     pub(crate) trace_presets: Option<(u64, Arc<crate::panels::image_trace::PresetList>)>,
     /// What the Image Trace panel traces, for (document uid, revision).
     pub(crate) trace_target: Option<((u64, u64), Arc<crate::panels::image_trace::Target>)>,
+    /// The Repeater panel's information for document identity, revision, and full selection.
+    pub(crate) repeater_info: Option<((u64, u64, vectorcraft_doc::Selection), Option<serde_json::Value>)>,
     /// The Attributes panel's values and whether they apply, for the panel's key.
     pub(crate) attributes_info: Option<(crate::panels::attributes::AttrKey, (vectorcraft_engine::cmd::AttributesInfo, bool))>,
     /// The SVG Interactivity panel's values, for the panel's key.
@@ -307,6 +332,15 @@ pub struct MapSurfacesKey {
     pub effect: String,
     /// The effect's parameters.
     pub params: Value,
+}
+
+/// The art and artboards of one drawing snapshot. A weak reference keeps its identity distinct
+/// without keeping the art alive or requiring a clone when a uniquely owned snapshot is edited.
+pub(crate) struct ContentBoundsSource {
+    pub doc: std::sync::Weak<vectorcraft_doc::Document>,
+    pub fonts: u64,
+    pub revision: u64,
+    pub rect: Option<craft_geom::Rect>,
 }
 
 /// [`CanvasCache::placed_keys`]: a document's [`CacheKey::placed`] and the placed-document bitmap

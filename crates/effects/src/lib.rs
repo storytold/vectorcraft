@@ -83,7 +83,7 @@ pub use group::{
     member_leaves, member_shapes, paints, pathfinder_children, pinned_container_appearance, shape_art, takes_pathfinder_options,
 };
 pub use lighting_presets::{LIGHTING_PRESETS, LightingPreset, lighting_preset_params, matching_lighting_preset};
-pub use live::{expand_live, expand_live_deep, expanded_live_group, outline_object, text_outliner};
+pub use live::{expand_live, expand_live_deep, expand_live_deep_mounted, expanded_live_group, outline_object, text_outliner};
 pub use marks::{CROP_MARKS, crop_marks_art, has_crop_marks};
 pub use params::{blend_mode_id, parse_blend_mode, takes_blend_mode};
 pub use pixel::{PIXEL_EFFECTS, PixelFx, PixelSpace};
@@ -96,7 +96,7 @@ pub use reshape::{
     SYMBOL_ART_MAX_NODES, add_instance_row_effects_to_parts, expand_outlined, follows_image_pixels, geometry_makes_copies, gives_image_shape,
     has_copied_row_raster, has_gradient_copies, has_instance_row_raster, has_item_geometry, has_painted_effects, has_transform_art,
     has_transform_copies, has_transform_options, image_paint, instance_as_art, needs_outline, outer_effects, outline_art, outline_text,
-    paint_type_piece, reshape,
+    paint_type_piece, reshape, separate_type_clip,
 };
 pub use revolve::{
     CLASSIC_REVOLVE, REVOLVE, has_revolve, is_revolve, revolve_art, revolve_art_draft_in, revolve_art_drawn_in, revolve_art_in, revolve_options,

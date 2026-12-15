@@ -59,7 +59,7 @@
 //!   `width` or `height` is assigned above 0. An assigned name that is empty or only spaces,
 //!   or that holds `/`, `\` or a control character (also at either end), throws too. Each checked
 //!   name goes to `file.print` without the spaces around it. `PPDName` takes only the empty string.
-//!   Paper `width` and `height` take 0 (not assigned) or 72 to 14,400 pt.
+//!   Paper `width` and `height` take 0 (not assigned) or 3 to 14,400 pt.
 //! - A run makes at most [`MAX_OPTION_OBJECTS`] option objects.
 //! - `app.printerList` lists the printers the frontend listed for the run as `Printer` objects,
 //!   whose `name` is read-only and whose `printerInfo` is not available yet. It throws with no
@@ -181,7 +181,7 @@ enum Kind {
     Number(f64, f64),
     /// A whole number from the first to the second.
     Whole(u64, u64),
-    /// A paper side in points: 0 (not assigned) or a custom size from 72 to 14,400.
+    /// A paper side in points: 0 (not assigned) or a custom size from 3 to 14,400.
     PaperSize,
     Text,
     /// A value of the enumeration (its name and members); only the members in the last list are
@@ -371,8 +371,8 @@ const PAPER: Class = Class {
 };
 
 /// The custom paper sizes `file.print` takes, in points.
-const MIN_PAPER: f64 = 72.0;
-const MAX_PAPER: f64 = 14_400.0;
+const MIN_PAPER: f64 = vectorcraft_pdf::MIN_PAPER_SIDE;
+const MAX_PAPER: f64 = vectorcraft_pdf::MAX_PAPER_SIDE;
 
 const POSTSCRIPT: Class = Class {
     name: "PrintPostScriptOptions",

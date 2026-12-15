@@ -38,10 +38,10 @@ use vectorcraft_doc::{Document, NodeId, NodeKind, Selection};
 use vectorcraft_tools::{PaintDefaults, Tool};
 
 pub use cmd::clipboard::{Clipboard, SourceLayer};
-pub use cmd::create::constrain_click;
+pub use cmd::create::{constrain_click, ease_arc_ends};
 pub use cmd::distortcmds::{perspective_click, width_point_pair};
 pub use cmd::flare::flare_settings;
-pub use cmd::gradient::{GradientEditPaints, StopOwner};
+pub use cmd::gradient::{GradientEditPaints, GradientSelections, StopOwner};
 pub use cmd::graph::{GraphTypeSubject, calculated_axes as graph_calculated_axes, graph_type_subject, has_graph_selection};
 pub use cmd::params::{check_keys, check_params};
 pub use cmd::pathops::{HAIRLINE_SLIVER_WIDTH, HAIRLINE_SLIVER_WIDTH_RANGE, auto_simplify_level, can_outline_stroke};
@@ -79,12 +79,16 @@ pub(crate) const MAX_SWATCH_NOTIFICATIONS: usize = 4096;
 pub struct Session {
     docs: Vec<DocState>,
     active: Option<usize>,
+    preview_count: u64,
     pub prefs: Prefs,
     /// The units the current workspace uses in place of Preferences ▸ Units ([`Session::unit`]);
     /// the UI sets them when a workspace becomes current. Never saved with the preferences.
     pub unit_overrides: units::UnitOverrides,
     /// Whether Caps Lock is on, as the desktop host reports it; never saved with the preferences.
     pub caps_lock: bool,
+    /// Whether a `view.capsLock` call has set [`Session::caps_lock`]. The desktop app keeps a state set before its
+    /// first reading of the host's Caps Lock, and takes the host's state at that reading when none was set.
+    pub caps_lock_set: bool,
     pub artboard_deletion_guard: Option<ArtboardDeletionGuard>,
     /// Fill/stroke for new art (the toolbar proxy).
     pub paint: PaintDefaults,
@@ -155,6 +159,8 @@ pub struct Session {
     /// The selection tool chosen last (Selection, Direct Selection or Group Selection): the one Cmd
     /// lends the other tools. None until one is chosen.
     pub(crate) last_selection_tool: Option<&'static str>,
+    /// Temporary choice for a drawing tool's current Cmd/Ctrl hold.
+    pub(crate) lent_selection_override: Option<&'static str>,
     /// Direct Selection or Group Selection, whichever was chosen last: the one Cmd lends the
     /// Selection tool. None until one is chosen.
     pub(crate) last_part_selection_tool: Option<&'static str>,
@@ -204,9 +210,15 @@ pub struct Session {
     /// shared by the Gradient tool's annotator, the Gradient and Color panels and agents: read it
     /// with [`Session::selected_stop`].
     pub(crate) gradient_stop: Option<(usize, cmd::gradient::StopOwner)>,
+    /// Successful `gradient.selectStop` commands on any gradient, including the same index or none.
+    pub(crate) gradient_stop_writes: u64,
+    /// Live watches for successful gradient stop and midpoint selection commands, keyed by gradient owner.
+    pub(crate) gradient_selections: Vec<(StopOwner, std::sync::Weak<std::sync::atomic::AtomicU64>)>,
     /// The Gradient panel's selected midpoint diamond (the one after that stop) and whose gradient it was selected
     /// on: read it with [`Session::selected_gradient_midpoint`].
     pub(crate) gradient_mid: Option<(usize, cmd::gradient::StopOwner)>,
+    /// Successful `gradient.selectMidpoint` commands on any gradient, including the same index or none.
+    pub(crate) gradient_midpoint_writes: u64,
     /// The Appearance panel's active fill/stroke row (`appearance.setActiveItem`); not saved. Read
     /// it through [`Session::appearance_item`], which drops it once the selection changes.
     pub(crate) active_appearance_item: Option<cmd::appearance::ActiveItem>,
@@ -317,6 +329,10 @@ pub struct Session {
     pub recent_urls: Vec<String>,
     /// The saved tracing presets' revision and latest changes ([`Session::trace_presets_revision`]).
     pub(crate) trace_preset_changes: cmd::TracePresetChanges,
+    /// The saved PDF and flattener presets' revision ([`Session::export_presets_revision`]).
+    export_presets_revision: u64,
+    /// How many times another document became the current one ([`Session::activations`]).
+    activations: u64,
     /// The language the UI is drawn in (a language code, never `auto`), set by the UI each frame;
     /// `None` without one (headless), where an explicit `interfaceLanguage` preference counts.
     /// Japanese gives new type the Japanese defaults ([`Session::japanese_interface`]).
@@ -542,6 +558,10 @@ pub struct Session {
     pub link_stamps: std::collections::HashMap<(u64, String), link_watch::Stamp>,
     /// The stamps being taken on a worker thread ([`Session::start_link_scan`]).
     pub link_scan: Option<link_watch::LinkScan>,
+    /// Result of the last desktop DCS plate content check.
+    pub(crate) plate_scan: Option<link_watch::PlateScan>,
+    /// The Links panel asks for plate content checks while it is being shown.
+    pub(crate) plate_scan_requested: bool,
     /// The Global Edit Options Start Global Edit matches with (`select.globalEditOptions`); not
     /// saved.
     pub global_edit_options: cmd::globaledit::Options,

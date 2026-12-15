@@ -1830,6 +1830,41 @@ fn knife_cuts_rect_into_two_pieces() {
     assert_eq!(paths(&s).len(), 1);
 }
 
+#[test]
+fn freehand_knife_uses_fewer_anchors_without_changing_the_split() {
+    let mut s = session();
+    let shape = rect(&mut s, 120.0, 80.0, 230.0, 240.0);
+    let original = path(&s, shape);
+    let points: Vec<_> = (0..=160)
+        .map(|i| {
+            let t = f64::from(i) / 160.0;
+            [80.0 + 330.0 * t, 200.0 + 20.0 * (t * std::f64::consts::TAU).sin()]
+        })
+        .collect();
+    let count = |s: &Session| paths(s).iter().map(|(_, path)| path.anchor_count()).sum::<usize>();
+    let full_area = |s: &Session| paths(s).iter().map(|(_, path)| area(path)).sum::<f64>();
+    s.execute("path.knife", &json!({"points": points})).unwrap();
+    assert_eq!(paths(&s).len(), 2);
+    let sampled_anchors = count(&s);
+    let sampled_area = full_area(&s);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(path(&s, shape), original);
+
+    let undo = s.doc().unwrap().history.undo.len();
+    s.execute("path.knife", &json!({"points": points, "fidelity": 1.0})).unwrap();
+    let cut = paths(&s);
+    assert_eq!(cut.len(), 2);
+    assert!(cut.iter().all(|(_, path)| path.is_closed() && path.subpaths.len() == 1));
+    let fitted_anchors = count(&s);
+    assert!(fitted_anchors * 2 < sampled_anchors, "the fitted cut has {fitted_anchors} anchors versus {sampled_anchors} sampled anchors");
+    assert!((full_area(&s) - sampled_area).abs() < 5.0);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(path(&s, shape), original);
+    assert!(s.execute("path.knife", &json!({"points": points, "fidelity": "unknown"})).is_err());
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+}
+
 /// An Alt-drag with the Knife cuts along the straight line from the press point to the release,
 /// wherever the drag went between, and Shift+Alt along the nearest 45° step, in one undo step.
 #[test]
@@ -2895,6 +2930,264 @@ fn smooth_drag_along(y: f64, x0: f64, x1: f64) -> Vec<Point> {
     (0..=n).map(|i| Point::new(x0 + (x1 - x0) * i as f64 / n as f64, y)).collect()
 }
 
+/// An arch of six straight segments that turns by 15° to 36° at each of its five inner anchors.
+const SMOOTH_ARCH: [(f64, f64); 7] = [(48.0, 527.0), (114.0, 274.0), (214.0, 173.0), (510.0, 104.0), (676.0, 155.0), (801.0, 313.0), (829.0, 492.0)];
+
+/// The selected [`SMOOTH_ARCH`], scaled by `scale`.
+fn smooth_arch(s: &mut Session, scale: f64) -> NodeId {
+    let anchors: Vec<_> = SMOOTH_ARCH.iter().map(|&(x, y)| json!({"x": x * scale, "y": y * scale})).collect();
+    smooth_test_path(s, &anchors, false)
+}
+
+/// A drag along the straight lines through `pts`, points 4 pt apart.
+fn smooth_drag_through(pts: &[(f64, f64)]) -> Vec<Point> {
+    let mut drag: Vec<Point> = vec![];
+    for w in pts.windows(2) {
+        let (a, b) = (Point::from(w[0]), Point::from(w[1]));
+        let n = (a.distance(b) / 4.0).ceil();
+        drag.extend((0..=n as usize).map(|k| a.lerp(b, k as f64 / n)));
+    }
+    drag
+}
+
+/// A drag over the arch's first two corners, from 100 pt before the first to 100 pt after the second.
+fn smooth_drag_over_two_corners() -> Vec<Point> {
+    let [a, b, c, d] = [SMOOTH_ARCH[0], SMOOTH_ARCH[1], SMOOTH_ARCH[2], SMOOTH_ARCH[3]].map(Point::from);
+    let (from, to) = (b + (a - b) * (100.0 / a.distance(b)), c + (d - c) * (100.0 / c.distance(d)));
+    smooth_drag_through(&[from.into(), b.into(), c.into(), to.into()])
+}
+
+/// `path.smoothRegion` along `drag` with a reach of 12 px and a Fidelity of `fidelity` px, with the drag
+/// and both scaled by `scale`: the same drag on screen zoomed in 1 / `scale` times.
+fn smooth_pass_at(s: &mut Session, drag: &[Point], fidelity: f64, scale: f64) -> serde_json::Value {
+    let pts: Vec<_> = drag.iter().map(|p| json!([p.x * scale, p.y * scale])).collect();
+    s.execute("path.smoothRegion", &json!({"points": pts, "radius": 12.0 * scale, "fidelity": fidelity * scale})).unwrap()
+}
+
+/// The farthest any point of `a` is from the path `b`.
+fn smooth_farthest(a: &PathData, b: &PathData) -> f64 {
+    use kurbo::ParamCurveNearest;
+    let segs: Vec<_> = b.subpaths.iter().flat_map(|sp| (0..sp.segment_count()).map(|i| sp.segment(i))).collect();
+    let off = |q: &Point| segs.iter().map(|c| c.nearest(*q, 1e-6).distance_sq).fold(f64::INFINITY, f64::min).sqrt();
+    smooth_test_samples(a).iter().map(off).fold(0.0, f64::max)
+}
+
+/// One Smooth drag over two wide corners turns the whole stretch under it into one flowing curve: at
+/// the default Fidelity and at the smooth end alike no straight part and no corner is left in it, it has
+/// no more anchors than before, and the rest of the path stays as it was. The next drag adds no anchors,
+/// and at the smooth end it moves the curve on from there.
+#[test]
+fn one_smooth_drag_over_two_corners_leaves_one_flowing_curve() {
+    for fidelity in [2.5, 20.0] {
+        let mut s = session();
+        let id = smooth_arch(&mut s, 1.0);
+        let before = path(&s, id);
+        let drag = smooth_drag_over_two_corners();
+        smooth_pass_at(&mut s, &drag, fidelity, 1.0);
+        let after = path(&s, id);
+        let sp = &after.subpaths[0];
+        let (old, new) = (&before.subpaths[0].anchors, &sp.anchors);
+        assert!(new.len() <= old.len(), "Fidelity {fidelity}: {} anchors", new.len());
+        assert_eq!(new[0], old[0], "Fidelity {fidelity}: the start stays");
+        let kept = old.len() - 3;
+        let stretch = new.len() - 1 - kept;
+        assert!(stretch <= 3, "Fidelity {fidelity}: {stretch} anchors in the stretch");
+        let after_stretch: Vec<Point> = new.iter().skip(1 + stretch).map(|a| a.p).collect();
+        assert_eq!(after_stretch, old.iter().skip(3).map(|a| a.p).collect::<Vec<_>>(), "Fidelity {fidelity}: the rest stays");
+        for i in 1..stretch {
+            let c = sp.segment(i);
+            let sag = (c.p1 - c.p0).cross(c.p3 - c.p0).abs().min((c.p2 - c.p0).cross(c.p3 - c.p0).abs()) / c.p0.distance(c.p3);
+            assert!(sag > 12.0, "Fidelity {fidelity}: segment {i} is nearly straight: {c:?}");
+        }
+        let turns = smooth_anchor_turns(sp);
+        assert!(stretch >= 1 && turns.len() > stretch, "Fidelity {fidelity}: {stretch} anchors in the stretch, {turns:?}");
+        assert!(turns[1..=stretch].iter().all(|t| *t < 0.5), "Fidelity {fidelity}: the curve joins the rest smoothly: {turns:?}");
+        let out_of_reach = |q: &Point| drag.iter().all(|d| d.distance(*q) > 14.0);
+        let moved = smooth_farthest(&after, &before);
+        assert!(moved > 5.0 && moved <= 20.0, "Fidelity {fidelity}: the outline moves by {moved} pt");
+        let rest = smooth_test_samples(&before);
+        for q in rest.iter().filter(|q| out_of_reach(q)) {
+            let gap = smooth_test_samples(&after).iter().map(|r| r.distance(*q)).fold(f64::INFINITY, f64::min);
+            assert!(gap < 6.0, "Fidelity {fidelity}: {q:?} is out of reach and {gap} pt off the path");
+        }
+        smooth_pass_at(&mut s, &drag, fidelity, 1.0);
+        let again = path(&s, id);
+        assert!(again.anchor_count() <= after.anchor_count(), "Fidelity {fidelity}: {} anchors", again.anchor_count());
+        if fidelity >= 20.0 {
+            assert!(smooth_farthest(&again, &before) > moved, "Fidelity {fidelity}: the next drag goes on from there");
+        }
+    }
+}
+
+/// A Smooth drag along the whole arch leaves fewer anchors the higher the Fidelity is, and follows the
+/// path less closely. Drags repeated along the arch never add anchors.
+#[test]
+fn a_higher_fidelity_leaves_fewer_anchors_on_an_arch() {
+    let smoothed = |fidelity: f64| {
+        let mut s = session();
+        let id = smooth_arch(&mut s, 1.0);
+        let before = path(&s, id);
+        let drag = smooth_drag_through(&SMOOTH_ARCH);
+        smooth_pass_at(&mut s, &drag, fidelity, 1.0);
+        let after = path(&s, id);
+        let mut count = after.anchor_count();
+        for pass in 2..=4 {
+            smooth_pass_at(&mut s, &drag, fidelity, 1.0);
+            let now = path(&s, id).anchor_count();
+            assert!(now <= count, "Fidelity {fidelity}, pass {pass}: {count} -> {now} anchors");
+            count = now;
+        }
+        (after.anchor_count(), smooth_farthest(&after, &before))
+    };
+    let (default, middle, smooth) = (smoothed(2.5), smoothed(10.0), smoothed(20.0));
+    assert!(default.0 < SMOOTH_ARCH.len() && middle.0 < default.0 && smooth.0 < middle.0, "{default:?} {middle:?} {smooth:?}");
+    assert!(default.1 < middle.1 && middle.1 < smooth.1, "{default:?} {middle:?} {smooth:?}");
+}
+
+/// At the lowest Fidelity a Smooth drag over the arch moves it by less than 1 px. A drag that would need
+/// more anchors than the stretch has leaves the path as it was and adds no undo step.
+#[test]
+fn a_smooth_drag_at_the_lowest_fidelity_hardly_moves_an_arch() {
+    let mut s = session();
+    let id = smooth_arch(&mut s, 1.0);
+    let before = path(&s, id);
+    let undo = s.doc().unwrap().history.undo.len();
+    for drag in [smooth_drag_over_two_corners(), smooth_drag_through(&SMOOTH_ARCH)] {
+        let r = smooth_pass_at(&mut s, &drag, 0.05, 1.0);
+        let after = path(&s, id);
+        assert!(after.anchor_count() <= before.anchor_count() && smooth_farthest(&after, &before) < 1.0, "{after:?}");
+        assert_eq!((r, after), (json!({"ids": [], "before": 0, "after": 0}), before.clone()));
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    }
+}
+
+/// A drag over the arch smooths it as much on screen at 800% and at 25% as at 100%.
+#[test]
+fn a_smooth_drag_over_an_arch_is_the_same_at_any_zoom() {
+    let smoothed = |fidelity: f64, scale: f64| {
+        let mut s = session();
+        let id = smooth_arch(&mut s, scale);
+        smooth_pass_at(&mut s, &smooth_drag_over_two_corners(), fidelity, scale);
+        path(&s, id).subpaths[0].anchors.iter().map(|a| Point::new(a.p.x / scale, a.p.y / scale)).collect::<Vec<_>>()
+    };
+    for fidelity in [2.5, 20.0] {
+        let want = smoothed(fidelity, 1.0);
+        for scale in [0.125, 4.0] {
+            let got = smoothed(fidelity, scale);
+            assert_eq!(got.len(), want.len(), "Fidelity {fidelity}, scale {scale}");
+            assert!(got.iter().zip(&want).all(|(a, b)| a.distance(*b) < 0.1), "Fidelity {fidelity}, scale {scale}: {got:?} {want:?}");
+        }
+    }
+}
+
+/// A drag over one wide corner rounds it: one curve between two new anchors takes the corner's place,
+/// and drags repeated there add no more.
+#[test]
+fn a_smooth_drag_over_one_corner_rounds_it_between_two_anchors() {
+    let mut s = session();
+    let id = smooth_arch(&mut s, 1.0);
+    let corner = Point::from(SMOOTH_ARCH[1]);
+    let drag: Vec<Point> = smooth_drag_over_two_corners().into_iter().filter(|q| q.distance(corner) < 60.0).collect();
+    for pass in 1..=3 {
+        smooth_pass(&mut s, &drag);
+        let p = path(&s, id);
+        assert_eq!(p.anchor_count(), SMOOTH_ARCH.len() + 1, "pass {pass}");
+        assert_eq!(smooth_turn_at(&p.subpaths[0], corner), None, "pass {pass}: the corner is rounded");
+        let turns = smooth_anchor_turns(&p.subpaths[0]);
+        assert!(turns[1] < 0.5 && turns[2] < 0.5, "pass {pass}: {turns:?}");
+    }
+}
+
+/// A drag round the whole of a regular octagon, whose corners are all wide, rounds it without adding
+/// anchors at the default Fidelity, and leaves it closed.
+#[test]
+fn a_smooth_drag_round_an_octagon_rounds_it() {
+    let mut s = session();
+    let at = |k: usize| Point::new(430.0, 310.0) + 100.0 * kurbo::Vec2::from_angle(k as f64 * std::f64::consts::FRAC_PI_4);
+    let ring: Vec<(f64, f64)> = (0..=8).map(|k| at(k).into()).collect();
+    let anchors: Vec<_> = ring.iter().take(8).map(|p| json!({"x": p.0, "y": p.1})).collect();
+    let id = smooth_test_path(&mut s, &anchors, true);
+    smooth_pass(&mut s, &smooth_drag_through(&ring));
+    let p = path(&s, id);
+    let sp = &p.subpaths[0];
+    assert!(sp.closed && sp.anchors.len() <= 8, "{} anchors", sp.anchors.len());
+    let turns = smooth_anchor_turns(sp);
+    assert!(turns.iter().all(|t| *t < 1.0), "no corner is left: {turns:?}");
+}
+
+/// A drag along the middle of a gentle curve, at the smooth end of the Fidelity, adds no anchors to it:
+/// nothing there bends tightly enough to round between two new anchors.
+#[test]
+fn a_smooth_drag_along_a_gentle_curve_adds_no_anchors() {
+    use kurbo::ParamCurve;
+    let mut s = session();
+    let anchors = [json!({"x": 100.0, "y": 300.0, "out": [250.0, 180.0]}), json!({"x": 600.0, "y": 300.0, "in": [450.0, 180.0]})];
+    let id = smooth_test_path(&mut s, &anchors, false);
+    let seg = path(&s, id).subpaths[0].segment(0);
+    let drag: Vec<Point> = (0..=20).map(|k| seg.eval(0.35 + 0.3 * f64::from(k) / 20.0)).collect();
+    for pass in 1..=3 {
+        smooth_pass_at(&mut s, &drag, 20.0, 1.0);
+        assert_eq!(path(&s, id).anchor_count(), 2, "pass {pass}");
+    }
+}
+
+/// Drags repeated round a large regular octagon at the smooth end of the Fidelity never add anchors to
+/// it, once it is a few flowing curves too.
+#[test]
+fn smooth_drags_repeated_round_an_octagon_add_no_anchors() {
+    let mut s = session();
+    let at = |k: usize| Point::new(430.0, 310.0) + 220.0 * kurbo::Vec2::from_angle(k as f64 * std::f64::consts::FRAC_PI_4);
+    let ring: Vec<(f64, f64)> = (0..=8).map(|k| at(k).into()).collect();
+    let anchors: Vec<_> = ring.iter().take(8).map(|p| json!({"x": p.0, "y": p.1})).collect();
+    let id = smooth_test_path(&mut s, &anchors, true);
+    let drag = smooth_drag_through(&ring);
+    let mut count = 8;
+    for pass in 1..=3 {
+        smooth_pass_at(&mut s, &drag, 20.0, 1.0);
+        let p = path(&s, id);
+        assert!(p.subpaths[0].closed && p.anchor_count() <= count, "pass {pass}: {count} -> {} anchors", p.anchor_count());
+        count = p.anchor_count();
+    }
+    assert!(count < 8, "{count} anchors");
+}
+
+/// With a Smoothness of 0 a Smooth drag over the arch's corners refits it within the Fidelity alone: no
+/// part of the result runs farther from the arch than the Fidelity.
+#[test]
+fn a_smooth_drag_at_no_smoothness_stays_within_the_fidelity() {
+    for fidelity in [2.5, 10.0, 20.0] {
+        let mut s = session();
+        let id = smooth_arch(&mut s, 1.0);
+        let before = path(&s, id);
+        let pts: Vec<_> = smooth_drag_through(&SMOOTH_ARCH).iter().map(|p| json!([p.x, p.y])).collect();
+        s.execute("path.smoothRegion", &json!({"points": pts, "radius": 12.0, "fidelity": fidelity, "smoothness": 0})).unwrap();
+        let after = path(&s, id);
+        let moved = smooth_farthest(&after, &before);
+        assert!(moved <= fidelity + 1e-6, "Fidelity {fidelity}: the outline moves by {moved} pt");
+    }
+}
+
+/// A drag over two wide corners of a regular octagon, the one it starts at among them, leaves no more
+/// anchors than it had, and the path starts at an anchor of the result nearest where it started.
+#[test]
+fn a_smooth_drag_over_a_closed_paths_start_adds_no_anchor_for_it() {
+    for fidelity in [2.5, 20.0] {
+        let mut s = session();
+        let at = |k: f64| Point::new(430.0, 310.0) + 220.0 * kurbo::Vec2::from_angle(k * std::f64::consts::FRAC_PI_4);
+        let anchors: Vec<_> = (0..8).map(|k| at(f64::from(k))).map(|p| json!({"x": p.x, "y": p.y})).collect();
+        let id = smooth_test_path(&mut s, &anchors, true);
+        let start = at(0.0);
+        let from = at(7.0).lerp(start, 0.6);
+        let to = at(1.0).lerp(at(2.0), 0.4);
+        smooth_pass_at(&mut s, &smooth_drag_through(&[from.into(), start.into(), at(1.0).into(), to.into()]), fidelity, 1.0);
+        let p = path(&s, id);
+        let sp = &p.subpaths[0];
+        assert!(sp.closed && sp.anchors.len() <= 8, "Fidelity {fidelity}: {} anchors", sp.anchors.len());
+        let first = sp.anchors[0].p.distance(start);
+        assert!(sp.anchors.iter().all(|a| a.p.distance(start) >= first - 1e-9), "Fidelity {fidelity}: {sp:?}");
+    }
+}
+
 /// Each drag of the Smooth tool smooths the path under it, and a second drag over the same place
 /// smooths it further, as the help page describes
 /// (https://helpx.adobe.com/illustrator/using/tool-techniques/smooth-tool.html): a curve that wobbles
@@ -3601,9 +3894,9 @@ fn smooth_house(s: &mut Session, from_bend: bool) -> (NodeId, [Point; 4], Point)
 }
 
 /// A Smooth drag round the whole of a closed path, and one along its top side only, keep its corners,
-/// the one where the path starts included, and smooth the jags; the path still starts where it did,
-/// at a corner or at the bend, which the refit keeps, and the bend out of the second drag's reach
-/// stays as it was.
+/// the one where the path starts included, and smooth the jags; the first drag rounds the bend too. The
+/// path still starts where it did at a corner, or at its point nearest the bend, and the bend out of the
+/// second drag's reach stays as it was.
 #[test]
 fn smoothing_a_closed_path_keeps_its_corners() {
     let turns: Vec<f64> = {
@@ -3625,7 +3918,8 @@ fn smoothing_a_closed_path_keeps_its_corners() {
         let p = path(&s, id);
         let sp = &p.subpaths[0];
         assert!(sp.closed && sp.anchors.len() < before.subpaths[0].anchors.len(), "{} anchors", sp.anchors.len());
-        assert_eq!(sp.anchors[0].p, before.subpaths[0].anchors[0].p, "the path still starts where it did");
+        assert_starts_nearest(&p, before.subpaths[0].anchors[0].p, if from_bend { 12.0 } else { 1e-9 });
+        assert_eq!(smooth_turn_at(sp, bend), None, "the bend is rounded");
         for (c, t) in corners.iter().zip(&turns) {
             let at = smooth_turn_at(sp, *c);
             assert!(at.is_some_and(|a| (a - t).abs() < 0.01), "the corner at {c:?} turning {t}° is kept: {at:?}");
@@ -9030,4 +9324,280 @@ fn average_skips_locked_descendants_in_group() {
     // b was locked so it remains unchanged; a is averaged on its own corners.
     assert_eq!(path(&s, b), orig_b);
     assert!(all_at(&anchor_points(&s, a), Point::new(50.0, 50.0)), "{:?}", anchor_points(&s, a));
+}
+
+#[test]
+fn selection_edge_drag_shears_and_keeps_the_opposite_edge_fixed() {
+    use vectorcraft_tools::Cursor;
+
+    let mut s = session();
+    let v = view();
+    let id = rect(&mut s, 100.0, 100.0, 200.0, 160.0);
+    s.select_tool("selection", v).unwrap();
+    let original = path(&s, id);
+    let undo = undo_steps(&s);
+    let tests = [
+        ((160.0, 92.0), (200.0, 92.0), Cursor::ShearH, true, 100.0),
+        ((160.0, 268.0), (200.0, 268.0), Cursor::ShearH, true, 260.0),
+        ((92.0, 155.0), (92.0, 195.0), Cursor::ShearV, false, 100.0),
+        ((308.0, 155.0), (308.0, 195.0), Cursor::ShearV, false, 300.0),
+    ];
+    let none = Mods::default();
+    assert_eq!(s.cursor(Point::new(200.0, 100.0), none, v), Cursor::ResizeV, "the top size handle still resizes");
+    assert!(matches!(s.cursor(Point::new(93.0, 93.0), none, v), Cursor::RotateToward(_)));
+    for (start, end, cursor, horizontal, moving_edge) in tests {
+        assert_eq!(s.cursor(Point::new(start.0, start.1), none, v), cursor);
+        drag(&mut s, "selection", &[start, end], none);
+        let sheared = path(&s, id);
+        for (before, after) in original.subpaths[0].anchors.iter().zip(&sheared.subpaths[0].anchors) {
+            let expected = if horizontal && before.p.y == moving_edge {
+                Point::new(before.p.x + 40.0, before.p.y)
+            } else if !horizontal && before.p.x == moving_edge {
+                Point::new(before.p.x, before.p.y + 40.0)
+            } else {
+                before.p
+            };
+            assert!(after.p.distance(expected) < 1e-6, "expected {expected:?}, got {:?}", after.p);
+        }
+        assert_eq!(undo_steps(&s), undo + 1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(path(&s, id), original);
+    }
+}
+
+#[test]
+fn selection_edge_drag_uses_the_center_when_alt_is_pressed_at_release() {
+    let mut s = session();
+    let id = rect(&mut s, 100.0, 100.0, 200.0, 160.0);
+    let original = path(&s, id);
+    let undo = undo_steps(&s);
+
+    drag(&mut s, "selection", &[(160.0, 92.0), (200.0, 92.0)], Mods { alt: true, ..Mods::default() });
+    let sheared = path(&s, id);
+    for (before, after) in original.subpaths[0].anchors.iter().zip(&sheared.subpaths[0].anchors) {
+        let offset = if before.p.y == 100.0 { 40.0 } else { -40.0 };
+        assert!(near(after.p, Point::new(before.p.x + offset, before.p.y)), "anchor moved to {:?}", after.p);
+    }
+    assert_eq!(undo_steps(&s), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(path(&s, id), original);
+}
+
+#[test]
+fn selection_edge_release_applies_its_position_and_modifiers() {
+    let releases = [
+        (Some(180.0), 200.0, false, false),
+        (Some(180.0), 200.0, false, true),
+        (None, 200.0, false, false),
+        (None, 160.0, false, true),
+        (Some(200.0), 200.0, true, false),
+        (Some(200.0), 200.0, false, true),
+        (Some(180.0), 160.0, false, false),
+        (Some(180.0), 161.0, false, false),
+        (None, 163.0, false, false),
+        (None, 157.0, false, true),
+    ];
+    for (intermediate, release_x, held_alt, alt) in releases {
+        let mut s = session();
+        let id = rect(&mut s, 100.0, 100.0, 200.0, 160.0);
+        s.select_tool("selection", view()).unwrap();
+        let original = path(&s, id);
+        let undo = undo_steps(&s);
+        s.pointer(&PointerEvent::new(PointerKind::Down, 160.0, 92.0), view()).unwrap();
+        if let Some(x) = intermediate {
+            s.pointer(&PointerEvent::new(PointerKind::Drag, x, 92.0).with_mods(Mods { alt: held_alt, ..Mods::default() }), view()).unwrap();
+        }
+        s.pointer(&PointerEvent::new(PointerKind::Up, release_x, 92.0).with_mods(Mods { alt, ..Mods::default() }), view()).unwrap();
+        let result = path(&s, id);
+        for (before, after) in original.subpaths[0].anchors.iter().zip(&result.subpaths[0].anchors) {
+            let dx = if before.p.y == 100.0 {
+                release_x - 160.0
+            } else if alt {
+                160.0 - release_x
+            } else {
+                0.0
+            };
+            assert!(near(after.p, Point::new(before.p.x + dx, before.p.y)), "release {release_x}, alt {alt}: {:?}", after.p);
+        }
+        assert_eq!(undo_steps(&s), undo + usize::from(release_x != 160.0));
+        if intermediate.is_some_and(|x| x != 160.0) || release_x != 160.0 {
+            assert_eq!(s.doc().unwrap().selection.objects, vec![id]);
+        }
+        if release_x != 160.0 {
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(path(&s, id), original);
+        }
+    }
+}
+
+#[test]
+fn selection_edge_click_selects_art_or_empty_canvas_without_an_edit() {
+    for (under, stationary_drag) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut s = session();
+        let behind = under.then(|| rect(&mut s, 140.0, 80.0, 40.0, 15.0));
+        let id = rect(&mut s, 100.0, 100.0, 200.0, 160.0);
+        let original = path(&s, id);
+        let undo = undo_steps(&s);
+        s.select_tool("selection", view()).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Down, 160.0, 92.0), view()).unwrap();
+        if stationary_drag {
+            s.pointer(&PointerEvent::new(PointerKind::Drag, 160.0, 92.0), view()).unwrap();
+        }
+        s.pointer(&PointerEvent::new(PointerKind::Up, 160.0, 92.0), view()).unwrap();
+        assert_eq!(s.doc().unwrap().selection.objects, behind.into_iter().collect::<Vec<_>>());
+        assert_eq!(path(&s, id), original);
+        assert_eq!(undo_steps(&s), undo);
+    }
+}
+
+#[test]
+fn selection_edge_escape_cancels_the_preview_and_allows_another_drag() {
+    let mut s = session();
+    let id = rect(&mut s, 100.0, 100.0, 200.0, 160.0);
+    s.select_tool("selection", view()).unwrap();
+    let original = path(&s, id);
+    let undo = undo_steps(&s);
+    s.pointer(&PointerEvent::new(PointerKind::Down, 160.0, 92.0), view()).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 180.0, 92.0), view()).unwrap();
+    assert_ne!(path(&s, id), original);
+    s.tool_key(ToolKey::Escape, Mods::default(), view()).unwrap();
+    assert_eq!(path(&s, id), original);
+    assert_eq!(undo_steps(&s), undo);
+    drag(&mut s, "selection", &[(160.0, 92.0), (200.0, 92.0)], Mods::default());
+    assert_ne!(path(&s, id), original);
+    assert_eq!(undo_steps(&s), undo + 1);
+}
+
+#[test]
+fn selection_edge_targets_respect_modifiers_reach_and_degenerate_bounds() {
+    use vectorcraft_tools::Cursor;
+
+    let mut s = session();
+    rect(&mut s, 100.0, 100.0, 200.0, 160.0);
+    s.select_tool("selection", view()).unwrap();
+    let edge = Point::new(160.0, 92.0);
+    assert_eq!(s.cursor(edge, Mods::default(), view()), Cursor::ShearH);
+    assert_eq!(s.cursor(edge, Mods { alt: true, ..Mods::default() }, view()), Cursor::ShearH);
+    for mods in [
+        Mods { cmd: true, ..Mods::default() },
+        Mods { ctrl: true, ..Mods::default() },
+        Mods { shift: true, ..Mods::default() },
+        Mods { space: true, ..Mods::default() },
+    ] {
+        assert!(!matches!(s.cursor(edge, mods, view()), Cursor::ShearH | Cursor::ShearV));
+    }
+    for y in [88.0 - 0.1, 95.0, 101.0] {
+        assert!(!matches!(s.cursor(Point::new(160.0, y), Mods::default(), view()), Cursor::ShearH | Cursor::ShearV));
+    }
+    line(&mut s, 100.0, 100.0, 300.0, 100.0);
+    assert!(!matches!(s.cursor(edge, Mods::default(), view()), Cursor::ShearH | Cursor::ShearV));
+}
+
+#[test]
+fn selection_edge_jitter_stays_a_click_until_the_screen_threshold() {
+    for zoom in [1.0, 2.0] {
+        for drag_x in [None, Some(1.0), Some(-1.0)] {
+            for under in [false, true] {
+                let mut s = session();
+                let behind = under.then(|| rect(&mut s, 140.0, 80.0, 40.0, 19.0));
+                let id = rect(&mut s, 100.0, 100.0, 200.0, 160.0);
+                let v = ViewInfo { zoom, ..view() };
+                let edge_y = 100.0 - 8.0 / zoom;
+                s.select_tool("selection", v).unwrap();
+                let original = path(&s, id);
+                let undo = undo_steps(&s);
+                s.pointer(&PointerEvent::new(PointerKind::Down, 160.0, edge_y), v).unwrap();
+                if let Some(dx) = drag_x {
+                    s.pointer(&PointerEvent::new(PointerKind::Drag, 160.0 + dx, edge_y), v).unwrap();
+                }
+                s.pointer(&PointerEvent::new(PointerKind::Up, 161.0, edge_y), v).unwrap();
+                assert_eq!(s.doc().unwrap().selection.objects, behind.into_iter().collect::<Vec<_>>(), "zoom {zoom}, drag {drag_x:?}");
+                assert_eq!(path(&s, id), original);
+                assert_eq!(undo_steps(&s), undo);
+            }
+        }
+    }
+}
+
+#[test]
+fn selection_edge_click_keeps_the_press_modifiers() {
+    for press_alt in [false, true] {
+        for release_mods in
+            [Mods { shift: true, ..Mods::default() }, Mods { alt: true, ..Mods::default() }, Mods { cmd: true, ..Mods::default() }, Mods::default()]
+        {
+            let mut s = session();
+            let behind = rect(&mut s, 140.0, 80.0, 40.0, 15.0);
+            let id = rect(&mut s, 100.0, 100.0, 200.0, 160.0);
+            s.select_tool("selection", view()).unwrap();
+            let original = path(&s, id);
+            let undo = undo_steps(&s);
+            s.pointer(&PointerEvent::new(PointerKind::Down, 160.0, 92.0).with_mods(Mods { alt: press_alt, ..Mods::default() }), view()).unwrap();
+            s.pointer(&PointerEvent::new(PointerKind::Up, 160.0, 92.0).with_mods(release_mods), view()).unwrap();
+            assert_eq!(s.doc().unwrap().selection.objects, vec![behind], "press Alt {press_alt}, release {release_mods:?}");
+            assert_eq!(path(&s, id), original);
+            assert_eq!(undo_steps(&s), undo);
+        }
+    }
+}
+
+#[test]
+fn selection_edge_click_and_escape_preserve_an_existing_preview() {
+    for cancel in [false, true] {
+        for jitter in [false, true] {
+            let mut s = session();
+            let id = rect(&mut s, 100.0, 100.0, 200.0, 160.0);
+            s.select_tool("selection", view()).unwrap();
+            let original = path(&s, id);
+            let undo = undo_steps(&s);
+            s.begin_interaction("External move").unwrap();
+            s.preview("object.transform", &json!({"matrix": [1, 0, 0, 1, 0, 20]})).unwrap();
+            let preview = path(&s, id);
+            assert_ne!(preview, original);
+            s.pointer(&PointerEvent::new(PointerKind::Down, 160.0, 112.0), view()).unwrap();
+            if jitter {
+                s.pointer(&PointerEvent::new(PointerKind::Drag, 161.0, 112.0), view()).unwrap();
+            }
+            if cancel {
+                s.tool_key(ToolKey::Escape, Mods::default(), view()).unwrap();
+            } else {
+                s.pointer(&PointerEvent::new(PointerKind::Up, 161.0, 112.0), view()).unwrap();
+            }
+            assert_eq!(path(&s, id), preview, "cancel {cancel}, jitter {jitter}");
+            assert!(s.in_interaction());
+            assert_eq!(undo_steps(&s), undo);
+            s.cancel_interaction().unwrap();
+            assert_eq!(path(&s, id), original);
+        }
+    }
+}
+
+#[test]
+fn selection_edge_drag_preserves_an_external_preview() {
+    for cancel in [false, true] {
+        for send_drag in [false, true] {
+            let mut s = session();
+            let id = rect(&mut s, 100.0, 100.0, 200.0, 160.0);
+            s.select_tool("selection", view()).unwrap();
+            let original = path(&s, id);
+            let undo = undo_steps(&s);
+            s.begin_interaction("External move").unwrap();
+            s.preview("object.transform", &json!({"matrix": [1, 0, 0, 1, 0, 20]})).unwrap();
+            let preview = path(&s, id);
+            s.pointer(&PointerEvent::new(PointerKind::Down, 160.0, 112.0), view()).unwrap();
+            if send_drag {
+                s.pointer(&PointerEvent::new(PointerKind::Drag, 180.0, 112.0), view()).unwrap();
+            }
+            assert_eq!(path(&s, id), preview);
+            if cancel {
+                s.tool_key(ToolKey::Escape, Mods::default(), view()).unwrap();
+            } else {
+                s.pointer(&PointerEvent::new(PointerKind::Up, 180.0, 112.0), view()).unwrap();
+            }
+            assert_eq!(path(&s, id), preview);
+            assert!(s.in_interaction());
+            assert_eq!(undo_steps(&s), undo);
+            s.cancel_interaction().unwrap();
+            assert_eq!(path(&s, id), original);
+        }
+    }
 }

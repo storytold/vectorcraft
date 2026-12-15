@@ -29,16 +29,24 @@ pub fn set_usable_cores(n: Option<usize>) {
 /// (9 are slower again); the pixels don't depend on the count
 /// (`pixels_do_not_depend_on_the_thread_count`).
 pub fn default_threads() -> u16 {
-    #[cfg(target_arch = "wasm32")]
-    {
-        0
-    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         let o = THREADS_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
         if o >= 0 {
             return o.min(64) as u16;
         }
+    }
+    automatic_default_threads()
+}
+
+/// [`default_threads`] without a count the app set: what it gives when automatic.
+pub fn automatic_default_threads() -> u16 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        0
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
         if std::env::var_os("VECTORCRAFT_RENDER_THREADS").is_some() {
             return std::env::var("VECTORCRAFT_RENDER_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         }

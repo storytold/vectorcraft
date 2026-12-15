@@ -1,5 +1,5 @@
 use super::envelope::{EnvelopeOptions, PreserveShape, expand_envelope};
-use super::mesh::GradientMesh;
+use super::mesh::{GradientMesh, MeshPiece};
 use super::warp::map_nonlinear;
 use super::{
     Affine, Appearance, AppearanceItem, Arc, Color, FillLayer, ImageObject, Node, NodeId, NodeKind, Paint, PathData, Point, Rect, SubPath, Vec2,
@@ -140,7 +140,12 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Node {
                 *c = Arc::new(map_node(c, w));
             }
         }
-        NodeKind::Mesh(m) => m.map(w.f),
+        NodeKind::Mesh(m) => {
+            m.map(w.f);
+            if let Some(extras) = out.extras_if_any() {
+                extras.mesh_grid = None;
+            }
+        }
         NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {
             if let Some(d) = &deeper {
                 // The type's outlines in its art are type (an envelope inside the envelope, #6644).
@@ -407,11 +412,16 @@ pub fn is_drawn_live(n: &Node) -> bool {
 }
 
 /// Mesh tessellation as flat-filled paths (no stroke): each patch cut `n`×`n`, its quads joined
-/// where the colour hardly changes ([`GradientMesh::pieces`]).
+/// where the color hardly changes ([`GradientMesh::pieces`]).
 pub fn mesh_quad_nodes(m: &GradientMesh, n: usize) -> Vec<Node> {
+    mesh_piece_nodes(m, m.pieces(n))
+}
+
+/// Turn the mesh pieces into filled paths and carry over their source inks.
+pub fn mesh_piece_nodes(m: &GradientMesh, pieces: Vec<MeshPiece>) -> Vec<Node> {
     let mut patch = None;
     let mut sources = None;
-    m.pieces(n)
+    pieces
         .into_iter()
         .map(|q| {
             // Pieces of one patch share attribution, including after envelopes move them.
@@ -464,14 +474,14 @@ pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
         NodeKind::Envelope { content, kind, fidelity, options, frame, .. } => expand_envelope(content, kind, *fidelity, *options, **frame, hooks),
         NodeKind::Mesh(m) => mesh_quad_nodes(m, 8),
         NodeKind::Repeat(r) => r.expand(hooks.symbols),
-        NodeKind::PlacedDocument(p) => p.art(n),
+        NodeKind::PlacedDocument(p) => p.art_in(n, hooks.symbols),
         NodeKind::Intertwine { children } => crate::intertwine::expand(children),
         NodeKind::Image(_) => vec![crate::image_quad::distorted_art(n).unwrap_or_else(|| n.clone())],
         _ => vec![n.clone()],
     }
 }
 
-/// A live object evaluated into a plain group (keeping the object's id, name and transparency).
+/// A live object evaluated into a group (keeping the object's id, name and transparency).
 pub fn expanded_group(n: &Node, outline: Outliner) -> Node {
     expanded_group_hooks(n, outline.into())
 }
@@ -479,8 +489,22 @@ pub fn expanded_group(n: &Node, outline: Outliner) -> Node {
 /// [`expanded_group`] with [`Hooks`].
 pub fn expanded_group_hooks(n: &Node, hooks: Hooks) -> Node {
     let _generating = Generating::enter();
-    let children = expand_live_hooks(n, hooks).into_iter().map(Arc::new).collect();
-    let mut g = Node::new(n.id, NodeKind::Group { children, clip: false });
+    expanded_group_with_children(n, expand_live_hooks(n, hooks))
+}
+
+/// `n` evaluated into a group of `expanded`, with `n`'s id, name, visibility, lock, transparency
+/// and opacity mask. Its effects and other extras are left to the caller.
+pub fn expanded_group_with_children(n: &Node, mut expanded: Vec<Node>) -> Node {
+    let mut g = if matches!(&n.kind, NodeKind::Repeat(r) if matches!(&r.kind, crate::RepeatKind::Repeater(grid) if grid.clipped))
+        && expanded.len() == 1
+        && expanded[0].clips()
+    {
+        let mut clip = expanded.remove(0);
+        clip.id = n.id;
+        clip
+    } else {
+        Node::new(n.id, NodeKind::Group { children: expanded.into_iter().map(Arc::new).collect(), clip: false })
+    };
     g.name = n.name.clone();
     g.visible = n.visible;
     g.locked = n.locked;
@@ -507,7 +531,23 @@ pub fn expand_deep(n: &Node, outline: Outliner) -> Node {
 /// copy expanded on its own, so step counts capped one by one multiplied. Past it, live art
 /// expands to nothing.
 pub fn expand_deep_hooks(n: &Node, hooks: Hooks) -> Node {
+    expand_deep_drawing(n, hooks, false)
+}
+
+/// Evaluate live art while retaining mounted placements for a writer that draws them in local space.
+pub fn expand_deep_mounted_hooks(n: &Node, hooks: Hooks) -> Node {
+    expand_deep_drawing(n, hooks, true)
+}
+
+fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
     let _generating = Generating::enter();
+    if keep_mounted
+        && let NodeKind::PlacedDocument(p) = &n.kind
+        && hooks.symbols.and_then(|doc| doc.mounted_placement(p)).is_some()
+    {
+        // The writer charges the artwork when it draws this placement.
+        return n.clone();
+    }
     let mut out = if is_drawn_live(n) {
         let g = expanded_group_hooks(n, hooks);
         if !Generating::charge(g.count()) {
@@ -525,7 +565,7 @@ pub fn expand_deep_hooks(n: &Node, hooks: Hooks) -> Node {
                 continue;
             }
             if subtree_has_drawn_live(c) {
-                *c = Arc::new(expand_deep_hooks(c, hooks));
+                *c = Arc::new(expand_deep_drawing(c, hooks, keep_mounted));
             }
         }
     }
@@ -535,6 +575,17 @@ pub fn expand_deep_hooks(n: &Node, hooks: Hooks) -> Node {
 /// Most objects one evaluation of live art (an expansion, an envelope's mapping and everything
 /// inside them) may make.
 pub const MAX_GENERATED: usize = 4_000_000;
+
+/// Share one budget across a drawn expansion and the live objects it draws later.
+pub fn with_generation_budget<T>(limit: usize, run: impl FnOnce() -> T) -> T {
+    let _generating = Generating::with_limit(limit);
+    run()
+}
+
+/// Charge deferred artwork drawn inside a generation budget.
+pub fn charge_generated(n: usize) -> bool {
+    Generating::charge(n)
+}
 
 std::thread_local! {
     /// What is left of [`MAX_GENERATED`] for the evaluation running on this thread; `None` outside
@@ -547,9 +598,13 @@ struct Generating(bool);
 
 impl Generating {
     fn enter() -> Self {
+        Self::with_limit(MAX_GENERATED)
+    }
+
+    fn with_limit(limit: usize) -> Self {
         let outermost = GENERATED_LEFT.get().is_none();
         if outermost {
-            GENERATED_LEFT.set(Some(MAX_GENERATED));
+            GENERATED_LEFT.set(Some(limit.min(MAX_GENERATED)));
         }
         Self(outermost)
     }
@@ -595,11 +650,11 @@ fn subtree_has_drawn_live(n: &Node) -> bool {
 /// `symbols`, the outsets in the art of the symbols its instances show count too
 /// ([`crate::symbols::ArtBox::reach`]), grown by [`crate::SymbolBoxes::brush_pad`]. In boxes made
 /// by [`crate::SymbolBoxes::without_art_strokes`], the outsets in the art do not count, and the pad
-/// does.
+/// does. Unpainted Repeater boundary subtrees are excluded.
 pub(crate) fn max_outset(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>) -> f64 {
     let mut o = 0.0f64;
     for n in nodes {
-        n.walk(&mut |c| {
+        n.walk_art(&mut |c| {
             o = o.max(c.appearance.outset());
             if let NodeKind::Text(t) = &c.kind {
                 o = o.max(t.char_stroke_outset());

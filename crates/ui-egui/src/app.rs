@@ -6,6 +6,7 @@ use craft::platform::clipboard::{Clipboard, ClipboardProbe, EventClipboard};
 use craft::platform::clock::monotonic_ms;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::{ActiveLook, PushButtonLook};
+use craft::ui::canvas::RulerStrip;
 use craft::ui::choice::{ChoiceLook, SwatchCorners};
 use craft::ui::contract::{Bind, CaptionInk, GlyphColon, LinkLabelInk, LinkLabelUnderline, MoveBandCursor, QuietHeader, SectionRhythm};
 use craft::ui::docking::{FloatingGroupLook, IconGroupSeparator};
@@ -13,6 +14,7 @@ use craft::ui::list::{CommandHighlight, ThumbRows};
 use craft::ui::menu::{MenuTitleLook, MenuTitlePad};
 use craft::ui::patterns::form_dialogs::PresetCardLook;
 use craft::ui::primitives::DrawingCursorLook;
+use craft::ui::runtime::cursor::ToolCursorSize;
 use craft::ui::runtime::drag::{self, OsFiles};
 use craft::ui::runtime::env::{AltCodeKeys, RootEnv, Scale, ScrubDrags, WindowKey, WordsOverride, with_env};
 use craft::ui::runtime::frame::{FrameInput, FrameOutput};
@@ -22,7 +24,7 @@ use craft::ui::sections::{DialogButtonLook, QuietTitleRow};
 use craft::ui::shell::embed::CloseDecision;
 use craft::ui::shell::{AppShell, CanvasPanel, Slot};
 use craft::ui::style::{ModalBackdrop, TrackFill};
-use craft::ui::tabs::{DocumentTabLook, TabCloseLook};
+use craft::ui::tabs::{DocumentTabLook, TabCloseLook, TabTitleWidth};
 use craft::ui::text::{NumberLook, NumberPrecision};
 use vectorcraft_engine::cmd::clipboard::PASTE_ORDER;
 use vectorcraft_engine::cmd::toast::Level;
@@ -136,7 +138,7 @@ impl VectorcraftApp {
                 from_worker: false,
                 whole_frames: false,
                 view_sized_bounds: None,
-                web_patch_renderer: None,
+                patch_renderer: None,
                 reused: None,
                 isolation_frame: None,
                 waits_for_still: cfg!(target_arch = "wasm32"),
@@ -157,6 +159,7 @@ impl VectorcraftApp {
                 text_nodes: Default::default(),
                 plugin_overlays: None,
                 momentary: None,
+                type_keys_away: Default::default(),
                 hand: None,
                 zoom_tool: None,
                 rotate_view_tool: None,
@@ -166,6 +169,7 @@ impl VectorcraftApp {
                 selection_document_uid: None,
                 selection_marks: None,
                 content_bounds: Vec::new(),
+                content_bounds_sources: Default::default(),
                 variable_rows: None,
                 three_d_exportable: None,
                 pixel_aligned: None,
@@ -174,6 +178,7 @@ impl VectorcraftApp {
                 font_keys: Default::default(),
                 placed_keys: Default::default(),
                 view_moved: None,
+                tool_hover: Default::default(),
                 hover_cursor: None,
                 hover_object: None,
                 hover_outline: Default::default(),
@@ -187,6 +192,8 @@ impl VectorcraftApp {
                 host_caps_lock: None,
                 theme_handle_side: None,
                 committed_preview: false,
+                value_keys: vec![],
+                value_said: None,
                 contour_edit: None,
                 panes: Default::default(),
                 windows: crate::doc_windows::Windows::new(known),
@@ -201,6 +208,7 @@ impl VectorcraftApp {
                 trace_presets: None,
                 trace_target: None,
                 attributes_info: None,
+                repeater_info: None,
                 svg_info: None,
                 css_shown: None,
                 svg_code: None,
@@ -284,7 +292,7 @@ impl VectorcraftApp {
             held: Default::default(),
             document_setup_source: None,
             edit_scopes: Default::default(),
-            open_preview: None,
+            edit_previews: Default::default(),
             settled_previews: Default::default(),
             command_dialog: Default::default(),
             effect_dialogs: Default::default(),
@@ -292,12 +300,14 @@ impl VectorcraftApp {
             three_d: Default::default(),
             export_dialogs: Default::default(),
             cut_dialog: None,
+            canceled_cut_worker: None,
             package_document: None,
             web_export: Default::default(),
             flattener_preview: Default::default(),
             flatten_dialog: Default::default(),
             print_dialog: Default::default(),
             save_pdf: None,
+            pdf_checks_settling: Default::default(),
             object_dialogs: Default::default(),
             color_dialogs: Default::default(),
             plugin_dialog: None,
@@ -521,6 +531,7 @@ impl VectorcraftApp {
             menu.poll(ctx);
         }
         crate::type_editing::keep_layout_text(self, ctx, raw, removed);
+        crate::canvas::value_box::note_keys(self, ctx, raw);
     }
 
     /// What the runtime gets before each frame, from `embed::before_input`: the commands the last
@@ -916,6 +927,7 @@ impl VectorcraftApp {
         // The shell shows the window's dialogs under these words. Temporary: removed once the craft-libs pin includes
         // storytold/craft-libs#4891 and #5291 (`dialogs::shell_words`).
         let words = dialogs::shell_words(self).map(WordsOverride::Overlay);
+        dialogs::three_d::sync_layout(self, &ctx);
         let shown = with_env(ui, |env| env.words = words, |ui| shell.show(ui, self));
         crate::font_studio::show(self, &ctx);
         chrome::set_control_bar_place(&mut self.ui, control_bar_place);
@@ -1008,6 +1020,8 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     // The Selection, Direct Selection and Hand pointers, the drawing crosshairs and the tool cursors draw in black and
     // white over the artwork in either interface theme.
     root.values.set(DrawingCursorLook::Monochrome);
+    // At the framework's compact size: about as tall as the system's arrow, with whole-pixel lines at every display scale.
+    root.values.set(ToolCursorSize::Compact);
     root.sizes = theme::app_sizes();
     root.values.set(view::zoom_scheme(print, native_ppp));
     root.values.set(if prefs.scrub_numeric_fields { ScrubDrags::LabelOnly } else { ScrubDrags::Off });
@@ -1015,6 +1029,8 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     // whole and lengths to a thousandth of a point (357.114 pt).
     root.values.set(NumberPrecision::Measured);
     root.values.set(NumberLook::Inline);
+    // The canvas's rulers carry no text or page ruler markers, so their strips are the framework's slim ones.
+    root.values.set(RulerStrip::Slim);
     // CMYK and Gray percents show and take up to two decimals ("74.61") in every row built on the framework's rule for
     // an ink percent: the Color panel's, the Color Picker's CMYK fields and the gradient stop pop-up's.
     root.values.set(InkDecimals::Hundredths);
@@ -1065,8 +1081,10 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     root.values.set(MenuTitlePad::Control);
     // The title bar and the panel headers keep the arrow, over the menu titles too, as production's did.
     root.values.set(MoveBandCursor::Arrow);
-    // Document tabs show their title and its `*` in the label's semibold face, as production drew them.
+    // Standard-size tab titles use the condensed tab-title face where available. They use the label's semibold face
+    // otherwise or with Regular-Width Tab Titles on. The `*` uses the title's face.
     root.values.set(DocumentTabLook::Semibold);
+    root.values.set(if prefs.regular_width_tab_titles { TabTitleWidth::Regular } else { TabTitleWidth::Condensed });
     // A document tab's × is a small glyph that brightens under the pointer, with no fill, as production drew it.
     root.values.set(TabCloseLook::Glyph);
     // A collapsed panel column's icon groups stand apart by a hairline, as production drew them.

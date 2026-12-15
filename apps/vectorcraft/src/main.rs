@@ -497,7 +497,7 @@ fn opens_through_xwayland(pref: Option<&str>) -> bool {
     if let Choice::Pen(name) = &choice {
         log::info!("pen found ({name}): opening the window through XWayland, where the pen works (VECTORCRAFT_NATIVE_WAYLAND=1 keeps Wayland)");
     } else {
-        log::info!("opening the window through XWayland (Preferences › Performance › Linux Display Server)");
+        log::info!("opening the window through XWayland (Preferences › User Interface › Linux Display Server)");
     }
     true
 }
@@ -850,7 +850,7 @@ fn main() -> std::process::ExitCode {
     };
     #[cfg(feature = "wgpu")]
     let crash = left_out.crash.clone();
-    // winit picks Wayland whenever `WAYLAND_DISPLAY` is set; Preferences › Performance › Linux
+    // winit picks Wayland whenever `WAYLAND_DISPLAY` is set; Preferences › User Interface › Linux
     // Display Server › X11 opens the window through XWayland instead, where file drops work (#1151),
     // and the other choices do so when a pen is attached, where the pen draws (#2028, #4967).
     #[cfg(target_os = "linux")]
@@ -918,6 +918,10 @@ fn main() -> std::process::ExitCode {
         if options.renderer != eframe::Renderer::Wgpu {
             log::warn!("Metal listed no graphics adapter that could show the window: drawing with OpenGL");
         }
+        // On Windows, undecorated windows that wgpu draws through Direct3D or Vulkan keep their
+        // caption styles, so the desktop animates minimize, maximize, restore, open and close with
+        // the custom title bar (#11286).
+        craft::window::native::set_draws_through_opengl(window_frame::draws_through_opengl(options.renderer));
         // One frame queued, not two: the canvas is rasterized on the CPU and the GPU only
         // composites it, so the window answers the pointer a frame sooner (#444).
         // `--present-mode` and `--frame-latency` change it for a launch, and Low-Latency Drawing

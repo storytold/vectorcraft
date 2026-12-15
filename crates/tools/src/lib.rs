@@ -40,6 +40,7 @@ pub mod printtiling;
 pub mod quickpen;
 pub mod repeat_grid;
 pub mod repeat_radial;
+pub mod repeater;
 pub mod rulerguide;
 pub mod select;
 pub mod select_by_path;
@@ -54,6 +55,7 @@ pub mod three_point_arc;
 pub mod touchtype;
 pub mod trace_split;
 pub mod typewidget;
+pub mod value_box;
 pub mod xform;
 
 use craft_geom::{BezPath, Point, Rect, Vec2};
@@ -64,6 +66,7 @@ use vectorcraft_doc::{Document, NodeId, Selection, Unit};
 
 pub use catalog::{TOOL_GROUPS, ToolInfo, tool_info};
 
+pub mod connector;
 mod context;
 mod cursor;
 mod input;
@@ -114,6 +117,10 @@ pub enum Overlay {
     Label { p: Point, text: String, color: [u8; 3] },
     /// Measurement pill near the cursor (grey box with white text).
     Measure { p: Point, text: String },
+    /// The on-canvas value box ([`value_box::ValueBox`]): the values of the shape being drawn along
+    /// the line from `from` to `to`. The UI shows it by the middle of the line, inside the circle
+    /// `room` (its center and radius) when it fits there, else beside `to`, clear of both points.
+    ValueBox { cells: Vec<value_box::ValueCell>, from: Point, to: Point, room: Option<(Point, f64)> },
     /// A Distance Guides measurement: a line from `a` to `b` with a tick across each end, and
     /// `text` (its length) in a pill of `color` on its middle.
     Distance { a: Point, b: Point, text: String, color: [u8; 3] },
@@ -180,6 +187,11 @@ pub trait Tool: Send {
     fn options(&self) -> Value {
         Value::Null
     }
+    /// The selected mesh points exposed in this tool's options, without encoding them as JSON.
+    fn mesh_point_selection(&self) -> Option<&meshedit::MeshPointSelection> {
+        None
+    }
+
     fn set_option(&mut self, _key: &str, _value: &Value) {}
     /// Whether [`Self::set_option`] takes `value` for option `key` as it is: an error names an
     /// option the tool doesn't have, a value of the wrong type or a number out of range
@@ -234,6 +246,10 @@ pub trait Tool: Send {
     fn claims_key_with(&self, cx: &ToolContext, key: ToolKey, _mods: Mods) -> bool {
         self.claims_key(cx, key)
     }
+    /// The on or off state of a toggle the tool can change with `key` now.
+    fn key_toggle_state(&self, _cx: &ToolContext, _key: ToolKey) -> Option<bool> {
+        None
+    }
     /// Has the tool started something that Escape ends while no button is pressed (a path being
     /// drawn, the Blend tool's first pick)? That Escape ends nothing else, such as isolation mode or
     /// a rotated view.
@@ -255,8 +271,19 @@ pub trait Tool: Send {
     fn returns_to(&self) -> Option<&str> {
         None
     }
+    /// Typed text: for the tool's editor ([`Self::wants_text`]), or for its open value box
+    /// ([`Self::value_box_open`]), which takes only the characters a value can hold.
     fn text_input(&mut self, _cx: &ToolContext, _s: &str) -> Vec<Action> {
         vec![]
+    }
+    /// Is the tool's on-canvas value box ([`value_box::ValueBox`]) open? Digits, Backspace and Tab
+    /// then go to it, ahead of the shortcuts, while every other key keeps its meaning.
+    fn value_box_open(&self) -> bool {
+        false
+    }
+    /// Would the open value box take a character of `text`?
+    fn value_box_takes(&self, _text: &str) -> bool {
+        false
     }
     /// IME composition (marked text) for the tool that wants text: `text` replaces the previous
     /// marked text (or the selection); an empty `text` ends the composition. `active_chars` is the
@@ -411,6 +438,7 @@ pub fn create(id: &str) -> Box<dyn Tool> {
         "groupSelection" => Box::new(direct::DirectSelectionTool::new(true)),
         "pen" => Box::new(pen::PenTool::default()),
         "dimension" => Box::new(dimension::DimensionTool::default()),
+        connector::ID => Box::new(connector::ConnectorTool::default()),
         "type" | "areaType" | "typeOnPath" | "verticalType" | "verticalAreaType" | "verticalTypeOnPath" => Box::new(text::TypeTool::new(id)),
         "rectangle" | "roundedRectangle" | "ellipse" | "polygon" | "star" | "lineSegment" => Box::new(shape::ShapeTool::new(id)),
         circle::ID => Box::new(circle::CircleTool::default()),
@@ -431,6 +459,7 @@ pub fn create(id: &str) -> Box<dyn Tool> {
             .or_else(|| cropimage::create(other))
             .or_else(|| cut::create(other))
             .or_else(|| intertwine::create(other))
+            .or_else(|| repeater::create(other))
             .or_else(|| objects_on_path::create(other))
             .or_else(|| touchtype::create(other))
             .or_else(|| addons::create(other))
@@ -756,6 +785,7 @@ pub(crate) mod testutil {
             glyph_bounds: false,
             preview_memo: None,
             unit: Unit::Points,
+            bare_numbers_are_points: true,
             stroke_unit: Unit::Points,
             paste_plain_text: false,
             typed_from_keyboard: false,

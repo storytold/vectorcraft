@@ -4,8 +4,25 @@ use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
-use crate::cmd::prefscmds::{PREF_CATEGORIES, PREF_GROUPS, PREF_SPECS, validate};
+use crate::cmd::prefscmds::{
+    PREF_CATEGORIES, PREF_GROUPS, PREF_SPECS, PREFS_FORMAT, import_with_tab_title_face, list_with_tab_title_face, set_with_tab_title_face, validate,
+};
 use crate::*;
+
+#[test]
+fn keep_drawing_tool_during_selection_hold_defaults_off_and_round_trips() {
+    let key = "keepDrawingToolDuringSelectionHold";
+    let legacy: Prefs = serde_json::from_value(json!({"ctrlClickSelectsBehind": false})).unwrap();
+    assert_eq!(legacy.to_json()[key], json!(false));
+
+    let mut s = Session::new();
+    assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(false));
+    set_pref(&mut s, key, json!(true));
+    let saved: Prefs = serde_json::from_value(s.prefs.to_json()).unwrap();
+    assert_eq!(saved.to_json()[key], json!(true));
+    s.execute("prefs.reset", &json!({"category": "Selection & Anchor Display"})).unwrap();
+    assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(false));
+}
 
 #[test]
 fn transparency_grid_appearance_preserves_document_setup_and_export() {
@@ -29,7 +46,8 @@ fn transparency_grid_appearance_preserves_document_setup_and_export() {
     let read: Prefs = serde_json::from_value(saved.clone()).unwrap();
     assert_eq!(read.to_json()["transparencyGridColor1"], json!("#1e1e1e"));
     assert_eq!(read.to_json()["transparencyGridSize"], json!("small"));
-    assert!(s.execute("prefs.set", &json!({"values": {"transparencyGridOverride": false, "transparencyGridColor2": "#ffffffff"}})).is_err());
+    let invalid = json!({"values": {"transparencyGridColor1": "#abcdef", "transparencyGridColor2": "#ffffffff", "transparencyGridOverride": false}});
+    assert!(s.execute("prefs.set", &invalid).is_err());
     assert_eq!(s.prefs.to_json(), saved, "a bad color leaves the appearance and override together");
     s.execute("prefs.reset", &json!({"category": "Guides & Grid"})).unwrap();
     assert_eq!(s.execute("prefs.get", &json!({"key": "transparencyGridOverride"})).unwrap(), json!(false));
@@ -78,6 +96,77 @@ fn every_spec_matches_a_prefs_field_and_back() {
     for c in PREF_CATEGORIES {
         assert!(PREF_SPECS.iter().any(|s| s.category == *c), "category {c} is empty");
     }
+}
+
+#[test]
+fn set_reports_when_tab_title_width_cannot_take_effect() {
+    let mut s = Session::new();
+    let key = "regularWidthTabTitles";
+    for value in [true, false] {
+        let params = json!({"values": {"regularWidthTabTitles": value, "showToolTips": false}});
+        let result = set_with_tab_title_face(&mut s, &params, false).unwrap();
+        let warnings = result["warnings"].as_array().cloned().unwrap_or_default();
+        assert_eq!(warnings.len(), 1, "one warning without the face: {result}");
+        assert!(warnings[0].as_str().is_some_and(|w| w.contains(key)), "the warning names the preference: {result}");
+        assert!(warnings[0].as_str().is_some_and(|w| w.contains("does not change tab titles")), "the warning explains the effect: {result}");
+        assert_eq!(result, json!({"regularWidthTabTitles": value, "showToolTips": false, "warnings": warnings}));
+        assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(value), "the value is stored all the same");
+
+        let result = set_with_tab_title_face(&mut s, &params, true).unwrap();
+        assert_eq!(result, json!({"regularWidthTabTitles": value, "showToolTips": false}), "no warning with the face");
+    }
+    let other = set_with_tab_title_face(&mut s, &json!({"key": "showToolTips", "value": true}), false).unwrap();
+    assert_eq!(other, json!({"showToolTips": true}), "other preferences get no warning without the face");
+    let before = s.prefs.to_json();
+    // The valid change sorts before the invalid key, so applying entries one at a time would leak it.
+    let invalid = json!({"values": {"largeTabs": !s.prefs.large_tabs, "regularWidthTabTitles": "on"}});
+    assert!(set_with_tab_title_face(&mut s, &invalid, false).is_err());
+    assert_eq!(s.prefs.to_json(), before, "an invalid value changes no preferences");
+}
+
+#[test]
+fn list_reports_when_tab_title_width_cannot_take_effect() {
+    let mut s = Session::new();
+    s.prefs.regular_width_tab_titles = true;
+    let params = json!({});
+    let reply = list_with_tab_title_face(&mut s, &params, false).unwrap();
+    let warned: Vec<_> = reply.as_array().unwrap().iter().filter(|row| row.get("warnings").is_some()).collect();
+    assert_eq!(warned.len(), 1);
+    assert_eq!(warned[0]["key"], json!("regularWidthTabTitles"));
+    assert_eq!(warned[0]["value"], json!(true));
+
+    let reply = list_with_tab_title_face(&mut s, &params, true).unwrap();
+    let rows = reply.as_array().cloned().unwrap_or_default();
+    assert_eq!(rows.len(), PREF_SPECS.len(), "every preference is listed with the face");
+    assert!(rows.iter().all(|row| row.get("warnings").is_none()), "no row warns with the face");
+}
+
+#[test]
+fn import_reports_when_tab_title_width_cannot_take_effect() {
+    let mut s = Session::new();
+    let key = "regularWidthTabTitles";
+    let set_params = json!({"key": key, "value": true});
+    let set_reply = set_with_tab_title_face(&mut Session::new(), &set_params, false).unwrap();
+    for value in [true, false] {
+        let file = json!({"format": PREFS_FORMAT, "version": 1, "prefs": {"regularWidthTabTitles": value}}).to_string();
+        let params = json!({"data": file});
+        for face_embedded in [false, true] {
+            let reply = import_with_tab_title_face(&mut s, &params, face_embedded).unwrap();
+            let expected = if value && !face_embedded { json!({"imported": 1, "warnings": set_reply["warnings"]}) } else { json!({"imported": 1}) };
+            assert_eq!(reply, expected, "value={value}, face_embedded={face_embedded}");
+            assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(value));
+        }
+    }
+    set_with_tab_title_face(&mut s, &set_params, false).unwrap();
+    let file = json!({"format": PREFS_FORMAT, "version": 1, "prefs": {"showToolTips": false}}).to_string();
+    let reply = import_with_tab_title_face(&mut s, &json!({"data": file}), false).unwrap();
+    assert_eq!(reply, json!({"imported": 1}));
+    assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(true));
+
+    let before = s.prefs.to_json();
+    let file = json!({"format": PREFS_FORMAT, "version": 1, "prefs": {"largeTabs": !s.prefs.large_tabs, "regularWidthTabTitles": "off"}}).to_string();
+    assert!(import_with_tab_title_face(&mut s, &json!({"data": file}), false).is_err());
+    assert_eq!(s.prefs.to_json(), before, "an invalid value changes no preferences");
 }
 
 #[test]
@@ -168,8 +257,9 @@ fn set_normalizes_strings_labels_and_colours() {
 #[test]
 fn batch_set_is_atomic() {
     let mut s = Session::new();
-    assert!(s.execute("prefs.set", &json!({"values": {"keyboardIncrement": 3, "anchorSize": 99}})).is_err());
-    assert_eq!(s.prefs.keyboard_increment, 1.0);
+    let before = s.prefs.keyboard_increment;
+    assert!(s.execute("prefs.set", &json!({"values": {"keyboardIncrement": before + 1.0, "largeTabs": 99}})).is_err());
+    assert_eq!(s.prefs.keyboard_increment, before);
 }
 
 #[test]
@@ -845,6 +935,36 @@ fn caps_lock_gives_drawing_tools_the_crosshair() {
     assert_eq!(s.execute("view.capsLock", &json!({"on": false})).unwrap(), json!({"on": false}));
     assert!(s.execute("view.capsLock", &json!({"on": 1})).is_err());
     assert_eq!(s.execute("view.capsLock", &json!({})).unwrap(), json!({"on": false}));
+}
+
+/// A `command.batch` that fails puts back the Caps Lock state its `view.capsLock` step set, and that no call set it;
+/// a batch that finishes keeps both.
+#[test]
+fn a_failed_batch_puts_back_the_caps_lock_state() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let steps = json!({"commands": [{"command": "view.capsLock", "params": {"on": true}}, {"command": "no.such", "params": {}}]});
+    assert!(s.execute("command.batch", &steps).is_err());
+    assert_eq!((s.caps_lock, s.caps_lock_set), (false, false));
+    let steps = json!({"commands": [{"command": "view.capsLock", "params": {"on": true}}]});
+    s.execute("command.batch", &steps).unwrap();
+    assert_eq!((s.caps_lock, s.caps_lock_set), (true, true));
+}
+
+/// A preview of `view.capsLock` leaves the set flag clear through cancellation. A later call sets the flag.
+#[test]
+fn a_caps_lock_preview_leaves_the_set_flag_clear() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+
+    s.begin_interaction("Caps Lock").unwrap();
+    s.preview("view.capsLock", &json!({"on": false})).unwrap();
+    assert!(!s.caps_lock_set);
+    s.cancel_interaction().unwrap();
+    assert!(!s.caps_lock_set);
+
+    s.execute("view.capsLock", &json!({"on": false})).unwrap();
+    assert!(s.caps_lock_set);
 }
 
 /// Use Precise Cursors changes the pointer of the tools that have one of their own: off, each shows its own

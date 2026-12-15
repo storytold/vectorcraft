@@ -665,7 +665,11 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         }
         "window.toolbarAdvanced" => opt_bool(p, "advanced").and_then(|advanced| match advanced {
             Some(advanced) => crate::edit_toolbar::pick_layout(app, advanced).map(|()| json!(advanced)),
-            None => flag(&mut app.ui.toolbar_advanced),
+            None => {
+                let advanced = !app.ui.toolbar_advanced;
+                crate::edit_toolbar::set_layout(app, advanced);
+                Ok(json!(advanced))
+            }
         }),
         "imageTrace.preview" => opt_bool(p, "on").map(|on| {
             let on = on.unwrap_or(!app.ui.image_trace_preview);
@@ -741,23 +745,22 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             Ok(Value::Null)
         }
         "tool.quickPen.flipArc" => {
-            // C's flip, for the toolbar's Flip Arc button: false, with nothing changed beyond the
-            // edit finished first, while the last piece of the path being drawn is not a sharp-corner
-            // arc. Input held for an edit is finished first, so the key is made now rather than
-            // held; when that fails the error is returned and the flip is not made.
+            // The toolbar uses the same flip target as C. Settle queued input first so the command
+            // reports whether the flip was available when it ran.
             match app.session.finish_tool_edit() {
                 Ok(reqs) => crate::canvas::apply_requests(app, Ok(reqs)),
                 Err(e) => return Some(Err(e.to_string())),
             }
             let view = app.view_info();
             let key = vectorcraft_tools::ToolKey::Letter('c');
-            if app.session.tool_id() != vectorcraft_tools::quickpen::ID || !app.session.tool_claims_key(key, view) {
+            let before = app.session.tool_key_toggle_state(key, view);
+            if app.session.tool_id() != vectorcraft_tools::quickpen::ID || before.is_none() {
                 return Some(Ok(json!(false)));
             }
             match app.session.tool_key(key, vectorcraft_tools::Mods::default(), view) {
                 Ok(reqs) => {
                     crate::canvas::apply_requests(app, Ok(reqs));
-                    Ok(json!(true))
+                    Ok(json!(app.session.tool_key_toggle_state(key, view) != before))
                 }
                 Err(e) => Err(e.to_string()),
             }
@@ -765,7 +768,8 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "tool.quickPen.arcLarger" | "tool.quickPen.arcSmaller" => {
             // `]` or `[`, for Ctrl+wheel over the canvas: the arc size 15° larger or smaller. Input
             // held for an edit is finished first, as for Flip Arc. False, with nothing changed beyond
-            // that, while the Quick Pen tool is not active or the step would leave 1° to 359°.
+            // that, while the Quick Pen tool is not active, the step would leave 1° to 359°, or
+            // the resized arc would leave the canvas.
             match app.session.finish_tool_edit() {
                 Ok(reqs) => crate::canvas::apply_requests(app, Ok(reqs)),
                 Err(e) => return Some(Err(e.to_string())),
@@ -849,6 +853,13 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             switched.map(|()| json!({"tool": app.session.tool_id()}))
         }
         "tool.switchSelectionTools" => {
+            if app.session.prefs.keep_drawing_tool_during_selection_hold
+                && let Some(ctx) = app.ui_ctx.as_ref().filter(|ctx| ctx.input(|input| input.focused))
+                && let Some(tool) = app.session.switch_lent_selection_tool(&crate::canvas::held_mods(ctx), true)
+            {
+                app.canvas.hover_cursor = None;
+                return Some(Ok(json!({"tool": tool})));
+            }
             let tool = if app.session.tool_id() == "selection" { "directSelection" } else { "selection" };
             app.try_select_tool(tool).map(|()| json!({"tool": app.session.tool_id()}))
         }
@@ -1294,6 +1305,8 @@ fn run_ui_part12(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
                 json!({ "assets": ids })
             })
         }
+        // Object › Collect for Export and the Layers panel's entries: the new assets shown in Asset Export.
+        "ui.collectForExport" => crate::panels::asset_export::collect_and_show(app, p),
         "css.copy" => crate::panels::css_properties::copy(app, p),
         "css.exportFile" => crate::panels::css_properties::export_file(app, p),
         // File → Print…: its dialog; with params, print (or save the job as a PDF) without it.

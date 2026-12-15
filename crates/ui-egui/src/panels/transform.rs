@@ -37,10 +37,10 @@ use super::first_selected;
 use crate::VectorcraftApp;
 use crate::caches::PixelAligned;
 use crate::canvas::rulers::{general_lengths, general_rulers};
-use crate::edits::{EditPath, apply_edits, apply_event, end_preview};
+use crate::edits::{EditPath, apply_edits, apply_event, apply_number, apply_number_event, end_preview};
 use crate::fields::stops_stepper;
 use crate::panel_docking::visible;
-use crate::panels::{Live, part_hidden, set_part_hidden};
+use crate::panels::{Live, part_hidden, popup_view, set_part_hidden};
 
 mod shape;
 pub(crate) use shape::live_shape_rows;
@@ -334,7 +334,7 @@ struct Intent {
 }
 
 /// The groups of the panel's form: the reference point, X and Y, W and H with the link.
-fn panel_groups() -> TransformGroups {
+pub(crate) fn panel_groups() -> TransformGroups {
     let mut groups = TransformGroups::NONE;
     groups.reference = true;
     groups.position = true;
@@ -435,12 +435,12 @@ pub(crate) fn object_fields(app: &mut VectorcraftApp, ui: &mut Ui, groups: Trans
     apply_fields(app, &out, EditPath::Preview, set_object_bounds);
 }
 
-/// The Control bar's form of the selection's fields; `None` with nothing selected. The output's `submitted` carries
-/// the modifiers of the Enter that applied a value.
-pub(crate) fn object_bar_fields(app: &mut VectorcraftApp, ui: &mut Ui) -> Option<TransformFieldsOutput> {
+/// One set of the selection's Control bar fields. The output is absent with nothing selected and records the
+/// modifiers held when Enter applied a value.
+pub(crate) fn object_bar_fields(app: &mut VectorcraftApp, ui: &mut Ui, groups: TransformGroups) -> Option<TransformFieldsOutput> {
     let bx = app.selection_box()?;
     let state = box_state(app, &bx);
-    let out = fields(app, Some(state), bx.rect, panel_groups(), true).caption_press(LabelPress::Link).show(ui);
+    let out = fields(app, Some(state), bx.rect, groups, true).caption_press(LabelPress::Link).show(ui);
     apply_fields(app, &out, EditPath::Preview, set_object_bounds);
     // A click on a caption opens the Transform popover as the Transform link does, or closes it.
     if out.link.is_some() {
@@ -540,11 +540,9 @@ pub(crate) fn rotate_field(app: &mut VectorcraftApp, ui: &mut Ui, presets: &[f64
     use craft::ui::runtime::focus::{self, FocusTarget};
     let focused = focus && focus::request(ui.ctx(), FocusTarget::Id(out.edit.response.id));
     let copy = out.edit.submit_mods.alt && app.session.active().is_some_and(|st| st.selection.anchors.is_empty());
-    let mut apply = |app: &mut VectorcraftApp, v: &Option<f64>, live| {
+    let mut apply = |app: &mut VectorcraftApp, a: f64, live| {
         // The angle shown is the preview's while the gesture runs: its release keeps it.
-        if let Some(a) = *v
-            && (a != angle || app.session.in_interaction())
-        {
+        if a != angle || app.session.in_interaction() {
             let origin = gesture_origin(app);
             live_transform(app, "object.rotate", json!({"angle": a, "absolute": true, "origin": origin, "copy": copy}), live);
             if let Some(st) = app.session.active()
@@ -565,7 +563,22 @@ pub(crate) fn rotate_field(app: &mut VectorcraftApp, ui: &mut Ui, presets: &[f64
         {
             continue;
         }
-        apply_event(app, event, &EditPath::Preview, &mut apply);
+        let cleared_own = matches!(event, EditEvent::Update { id, value: None, .. }
+            if app.edit_previews.get(id).is_some_and(|preview| crate::edits::is_open(preview, app)));
+        apply_number_event(app, event, &mut apply);
+        if cleared_own
+            && let Some(st) = app.session.active()
+            && let Some(target) = app.ui.transform_panel.rotate_edit_target.as_mut()
+            && target.field == out.edit.response.id
+        {
+            // Keep this draft across its own rollback, while outside edits still change its target.
+            target.revision = (st.uid, st.revision);
+            target.interaction_id = None;
+            app.ui.transform_panel.rotate_preview_left = None;
+        }
+    }
+    if !app.session.in_interaction() {
+        app.ui.transform_panel.rotate_preview_left = None;
     }
     focused
 }
@@ -582,15 +595,13 @@ fn shear_field(app: &mut VectorcraftApp, ui: &mut Ui, axis: ShearAxis) {
         ShearAxis::Vertical => (tl!("Vertical Shear"), None, "vertical"),
     };
     let shown = app.selection_box().map(|_| 0.0);
-    let Some(out) = angle_field(ui, label, icon, shown, f64::NEG_INFINITY..=f64::INFINITY, &SHEAR_PRESETS, None) else { return };
+    let Some(mut out) = angle_field(ui, label, icon, shown, f64::NEG_INFINITY..=f64::INFINITY, &SHEAR_PRESETS, None) else { return };
     let copy = out.edit.submit_mods.alt && app.session.active().is_some_and(|st| st.selection.anchors.is_empty());
-    apply_edits(app, &out.edit, EditPath::Preview, |app, v, live| {
-        if let Some(a) = *v
-            && a != 0.0
-        {
-            let origin = gesture_origin(app);
-            live_transform(app, "object.shear", json!({"angle": a, "axis": axis, "origin": origin, "copy": copy}), live);
-        }
+    // Zero clears the field's own preview just as a blank value does. Other gestures keep their previews.
+    out.edit.events = out.edit.events.map(|value| value.filter(|angle| *angle != 0.0));
+    apply_number(app, &out.edit, |app, a, live| {
+        let origin = gesture_origin(app);
+        live_transform(app, "object.shear", json!({"angle": a, "axis": axis, "origin": origin, "copy": copy}), live);
     });
 }
 
@@ -749,6 +760,11 @@ pub fn flip_icons(app: &mut VectorcraftApp) -> [IconId; 2] {
     if angle.sin().abs() > angle.cos().abs() { [top_bottom, left_right] } else { [left_right, top_bottom] }
 }
 
+/// Whether the panel shows the object controls, whose options have two display sizes.
+pub(crate) fn has_object_options(app: &VectorcraftApp) -> bool {
+    app.session.active().is_some() && tool_artboard(app).is_none() && selected_guides(app).is_none()
+}
+
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     end_interrupted_rotate_preview(app, ui);
     if app.session.active().is_none() {
@@ -861,7 +877,8 @@ pub(crate) fn link(app: &mut VectorcraftApp, ui: &mut Ui) {
 
 /// The Transform panel in a popover under `opener`, which a click on it toggles: the Control bar's Transform [`link`],
 /// and its X:, Y:, W: and H: labels. Its body fills a column at least a dock column wide, so the fields fill that width
-/// with their labels beside them when nothing below them sets the width, as with the Artboard tool (#11163).
+/// with their labels beside them when nothing below them sets the width, as with the Artboard tool (#11163). It shows
+/// its options whatever the panel's Hide Options says ([`popup_view`]).
 pub(crate) fn popover(app: &mut VectorcraftApp, ui: &mut Ui, opener: &egui::Response) {
     // The popover's body edits the app, so the open flag is held apart from it for the pass.
     let mut open = app.ui.transform_panel.popover;
@@ -869,7 +886,7 @@ pub(crate) fn popover(app: &mut VectorcraftApp, ui: &mut Ui, opener: &egui::Resp
         open = !open;
     }
     let shown = Popover::new(tl!("Transform"), Bind::bound(&mut open)).opened_by(opener).show(ui, |ui, _| {
-        Stack::new().fill_width().least_width(LeastWidth::DockColumn).show(ui, |ui, _| show(app, ui));
+        Stack::new().fill_width().least_width(LeastWidth::DockColumn).show(ui, |ui, _| popup_view::show(app, ui, show));
     });
     let clicking = ui.input(|i| i.pointer.any_down() || i.pointer.any_released());
     let panel = &mut app.ui.transform_panel;

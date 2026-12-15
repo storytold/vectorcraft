@@ -11,7 +11,7 @@
 //! ([`crate::dialogs::script_run::PRINT_KIND`], [`send_script_prints`]).
 
 use serde_json::{Value, json};
-use vectorcraft_engine::cmd::fileio;
+use vectorcraft_engine::cmd::print::to_postscript;
 use vectorcraft_engine::script::printing::{PreparedPrint, Printers};
 use vectorcraft_pdf::Media;
 
@@ -204,9 +204,9 @@ const MAX_PAPERS: usize = 400;
 /// Longest paper label kept, in characters.
 const MAX_PAPER_LABEL: usize = 128;
 /// The smallest and largest paper side the print settings take (`media: custom`), in points.
-const PAPER_SIDE: std::ops::RangeInclusive<f64> = 72.0..=14400.0;
+const PAPER_SIDE: std::ops::RangeInclusive<f64> = vectorcraft_pdf::MIN_PAPER_SIDE..=vectorcraft_pdf::MAX_PAPER_SIDE;
 
-/// `paper`, unless the list is full, its key is taken or a side is outside 72–14400 pt.
+/// `paper`, unless the list is full, its key is taken or a side is outside 3–14400 pt.
 fn push_paper(papers: &mut Vec<Paper>, paper: Paper) {
     let fits = PAPER_SIDE.contains(&paper.width) && PAPER_SIDE.contains(&paper.height);
     if fits && papers.len() < MAX_PAPERS && papers.iter().all(|p| p.key != paper.key) {
@@ -215,7 +215,7 @@ fn push_paper(papers: &mut Vec<Paper>, paper: Paper) {
 }
 
 /// The paper sizes of a PPD: each `*PaperDimension` entry (`*PaperDimension CR80/CR80 Card: "153 243"`), named by
-/// its own label or else by the `*PageSize` entry with the same keyword. Sizes outside 72–14400 pt, repeated keywords
+/// its own label or else by the `*PageSize` entry with the same keyword. Sizes outside 3–14400 pt, repeated keywords
 /// and malformed lines are skipped.
 pub fn ppd_papers(ppd: &str) -> Vec<Paper> {
     fn entry<'a>(line: &'a str, key: &str) -> Option<(&'a str, &'a str, &'a str)> {
@@ -512,12 +512,14 @@ pub(crate) fn send_script_prints(app: &mut VectorcraftApp, jobs: Vec<PreparedPri
                         .map(|(_, notes)| notes)
                         .unwrap_or_else(|| {
                             failures.clear();
+                            app.ui.status_startup_note_text.clear();
                             Vec::new()
                         });
                     if failures.len() >= 64 {
                         let (_, index) = failures.remove(0);
                         if kept.get(index).is_some_and(|n| n.starts_with(SCRIPT_PRINT_FAILED)) {
                             kept.remove(index);
+                            app.ui.remove_note_slot(index);
                         }
                         for (_, i) in &mut failures {
                             if *i > index {
@@ -529,8 +531,9 @@ pub(crate) fn send_script_prints(app: &mut VectorcraftApp, jobs: Vec<PreparedPri
                         *i += 1;
                     }
                     kept.insert(0, failure.clone());
+                    app.ui.insert_note_slot(0);
                     failures.push((app.ui.script_print_failures, 0));
-                    io::show_with_notes(app, failure, kept);
+                    show_with_kept_notes(app, failure, kept);
                     app.ui.script_print_failure_notes = failures;
                 })?;
                 let noted = app.ui.status_notes.as_ref().is_some_and(|(_, notes)| notes.iter().any(|n| n.starts_with(SCRIPT_PRINT_FAILED)));
@@ -549,12 +552,14 @@ pub(crate) fn send_script_prints(app: &mut VectorcraftApp, jobs: Vec<PreparedPri
                                 if !note.is_empty() {
                                     if kept.len() > 1 && kept.first() == app.ui.script_print_receipt.as_ref() {
                                         kept.remove(0);
+                                        app.ui.remove_note_slot(0);
                                     }
                                     kept.insert(0, note.clone());
+                                    app.ui.insert_note_slot(0);
                                     app.ui.script_print_receipt = Some(note);
                                 }
                                 if let Some(first) = kept.first().cloned() {
-                                    io::show_with_notes(app, first, kept);
+                                    show_with_kept_notes(app, first, kept);
                                 }
                             }
                             None => app.status(note),
@@ -572,6 +577,7 @@ pub(crate) fn send_script_prints(app: &mut VectorcraftApp, jobs: Vec<PreparedPri
                         continue;
                     }
                     kept.remove(index);
+                    app.ui.remove_note_slot(index);
                     for (_, i) in &mut failures {
                         if *i > index {
                             *i -= 1;
@@ -579,20 +585,22 @@ pub(crate) fn send_script_prints(app: &mut VectorcraftApp, jobs: Vec<PreparedPri
                     }
                 }
                 if let Some(failure) = kept.iter().find(|n| n.starts_with(SCRIPT_PRINT_FAILED)).cloned() {
-                    io::show_with_notes(app, failure, kept);
+                    show_with_kept_notes(app, failure, kept);
                 } else {
                     let note = notes["notes"].as_array().and_then(|n| n.last()).and_then(Value::as_str).unwrap_or_default().to_string();
                     if !note.is_empty() && !kept.is_empty() {
                         if kept.first() == app.ui.script_print_receipt.as_ref() {
                             kept.remove(0);
+                            app.ui.remove_note_slot(0);
                         }
                         if !kept.is_empty() {
                             kept.insert(0, note.clone());
+                            app.ui.insert_note_slot(0);
                             app.ui.script_print_receipt = Some(note.clone());
                         }
                     }
                     match kept.first().cloned() {
-                        Some(first) => io::show_with_notes(app, first, kept),
+                        Some(first) => show_with_kept_notes(app, first, kept),
                         None => app.status(note),
                     }
                 }
@@ -639,13 +647,13 @@ pub fn is_paper_keyword(k: &str) -> bool {
 /// `file.print` with settings: print the active document with `settings` (over the document's, or
 /// over those of the print preset `preset` names) on `printer` (default: the system's default), or
 /// save the job as a PDF at `path` (else a picked file, the web downloads it) with `toFile`, a
-/// `path` or no print service. A PostScript file
-/// (`format: "postscript"` or a `.ps` path, at `level` with `dataFormat`, flattened with `flattenerPreset`) is saved
-/// the same way.
+/// `path` or no print service. PostScript is saved the same way, with `level`, `dataFormat`, and `flattenerPreset`.
+/// An explicit `format` takes precedence over the path suffix.
 pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let s = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string);
-    let postscript = s("format").as_deref() == Some("postscript") || s("path").is_some_and(|path| fileio::extension(&path) == "ps");
-    let to_file = p.get("toFile").and_then(Value::as_bool).unwrap_or(false) || s("path").is_some() || postscript;
+    let path = p.get("path").and_then(Value::as_str);
+    let postscript = to_postscript("file.print", p.get("format"), path).map_err(|err| err.to_string())?;
+    let to_file = p.get("toFile").and_then(Value::as_bool).unwrap_or(false) || path.is_some() || postscript;
     let paper = paper_param(p)?;
     let direct_pdf = p.get("directPdf").and_then(Value::as_bool).unwrap_or(false);
     if paper.is_some() && (to_file || direct_pdf || !app.services.print.as_ref().is_some_and(|s| s.applies_paper())) {
@@ -663,7 +671,7 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         q["format"] = json!("postscript");
     }
     if to_file || app.services.print.is_none() {
-        if let Some(path) = s("path") {
+        if let Some(path) = path {
             q["path"] = json!(path);
         }
         return io::run_to_file(app, "file.print", if postscript { "ps" } else { "pdf" }, q, move |app, path, mut v| {
@@ -747,11 +755,18 @@ fn show_failure(app: &mut VectorcraftApp, failure: String) {
         return;
     }
     notes.insert(0, failure.clone());
+    app.ui.insert_note_slot(0);
     for (_, index) in &mut tracked {
         *index += 1;
     }
-    io::show_with_notes(app, failure, notes);
+    show_with_kept_notes(app, failure, notes);
     app.ui.script_print_failure_notes = tracked;
+}
+
+fn show_with_kept_notes(app: &mut VectorcraftApp, status: String, notes: Vec<String>) {
+    let startup_text = std::mem::take(&mut app.ui.status_startup_note_text);
+    io::show_with_notes(app, status, notes);
+    app.ui.status_startup_note_text = startup_text;
 }
 
 #[cfg(test)]
