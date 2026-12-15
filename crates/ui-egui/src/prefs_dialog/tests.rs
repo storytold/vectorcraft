@@ -316,6 +316,296 @@ fn a_render_threads_change_restarts_the_renderer_at_the_next_push() {
     assert!(restarted, "the canvas renderer kept its old thread count");
 }
 
+/// The built row of `key` on any page.
+fn built_row<R>(a: &mut VectorcraftApp, key: &str, f: impl FnOnce(&craft::ui::patterns::preferences::RowSpec<'_>) -> R) -> R {
+    with_pages(a, |pages| {
+        let row = pages.iter().flat_map(|p| &p.groups).flat_map(|g| &g.rows).find(|r| r.key == key);
+        f(row.unwrap_or_else(|| panic!("no row `{key}`")))
+    })
+}
+
+/// Sets the row `key` to `value` as its control does.
+fn set_in_window(a: &mut VectorcraftApp, key: &str, value: craft::ui::patterns::preferences::PrefValue) {
+    let mut w = a.prefs.take().expect("Preferences is open");
+    model::Live { app: &mut *a, w: &mut w }.set(key, value);
+    a.prefs = Some(w);
+}
+
+/// Each number row shows the decimals its setting needs, with its own step and unit. A value saved with more decimals
+/// than its field shows is kept exactly when the field takes and loses the keyboard focus and Apply runs. A value out
+/// of range from `ui.dialog.set`, `prefs.set` or `prefs.import` changes nothing, with another edit pending too.
+#[test]
+fn number_rows_show_their_own_decimals_and_keep_untouched_values() {
+    use craft::ui::patterns::preferences::RowKind;
+    use craft::ui::runtime::env::UnitKind;
+    use vectorcraft_engine::cmd::prefscmds::PrefKind;
+    let listed: Vec<&str> = controls::numbers().collect();
+    for s in PREF_SPECS.iter().filter(|s| matches!(s.kind, PrefKind::Num { .. }) && s.key != "uiScaling") {
+        assert!(listed.contains(&s.key), "`{}` has its decimals", s.key);
+    }
+    let mut a = app();
+    a.run("prefs.set", json!({"values": {"selectionTolerance": 3.13579, "snapToPointTolerance": 2.74681, "keyHoldDelay": 0.333}})).unwrap();
+    let saved = a.session.prefs.to_json();
+    open(&mut a, Some("General"));
+    let delay = built_row(&mut a, "keyHoldDelay", |r| match &r.kind {
+        RowKind::Float { decimals, unit, .. } => (*decimals, *unit, r.step),
+        _ => panic!("Hold Shortcut Delay is a number field"),
+    });
+    assert_eq!(delay, (2, Some(UnitKind::Seconds), Some(0.05)));
+    let interval = built_row(&mut a, "autosaveInterval", |r| match &r.kind {
+        RowKind::Int { unit, .. } => *unit,
+        _ => panic!("Save Every is an integer field"),
+    });
+    assert_eq!(interval, Some(UnitKind::Minutes));
+    set_field(&mut a, "__category", json!("Selection & Anchor Display")).unwrap();
+
+    let mut p = crate::tests::panel_harness::Panel::new(a, show);
+    // The digits each field shows, whatever decimal mark the locale writes.
+    let digits = |p: &crate::tests::panel_harness::Panel, name: &str| -> String {
+        p.value(name).unwrap_or_default().trim_end_matches(" px").chars().filter(char::is_ascii_digit).collect()
+    };
+    assert_eq!(digits(&p, "Tolerance"), "31");
+    assert_eq!(digits(&p, "Snap to Point"), "27");
+    p.click("Tolerance");
+    p.key(egui::Key::Tab, egui::Modifiers::NONE);
+    p.key(egui::Key::Tab, egui::Modifiers::NONE);
+    p.frame();
+    let mut a = p.app();
+    apply(&mut a).unwrap();
+    assert_eq!(a.session.prefs.to_json(), saved, "focus alone changes no value");
+
+    set_field(&mut a, "keyHoldDelay", json!(0.25)).unwrap();
+    set_field(&mut a, "selectionTolerance", json!(42.0)).unwrap();
+    assert!(confirm(&mut a).is_err());
+    assert!(is_open(&a));
+    assert_eq!(a.session.prefs.to_json(), saved, "a refused value leaves the other edit unapplied");
+    assert!(a.run("prefs.set", json!({"values": {"keyHoldDelay": 0.25, "selectionTolerance": 42.0}})).is_err());
+    let file = json!({"format": "vectorcraft-preferences", "version": 1, "prefs": {"keyHoldDelay": 0.25, "selectionTolerance": 42.0}});
+    assert!(a.run("prefs.import", json!({"data": file.to_string()})).is_err());
+    assert_eq!(a.session.prefs.to_json(), saved);
+}
+
+/// Render Threads, Automatic Render Threads and the field under it, as the window builds them.
+fn threads_rows(a: &mut VectorcraftApp) -> (bool, bool, i64) {
+    use craft::ui::patterns::preferences::RowKind;
+    let auto = built_row(a, controls::AUTO_THREADS_KEY, |r| match r.kind {
+        RowKind::Bool(on) => on,
+        _ => panic!("Automatic Render Threads is a check box"),
+    });
+    let (enabled, value) = built_row(a, "renderThreads", |r| match r.kind {
+        RowKind::Int { value, ref range, .. } => {
+            let max = if auto { controls::MAX_THREADS.max(value) } else { controls::MAX_THREADS };
+            assert_eq!(range, &(0..=max));
+            (r.enabled, value)
+        }
+        _ => panic!("Render Threads is an integer field"),
+    });
+    (auto, enabled, value)
+}
+
+/// Performance › Automatic Render Threads is on for -1 and dims the field, which shows the count it gives; off, the
+/// field edits 0 to 64. Saved -1, 0 and 64 open and apply untouched as they were; turning the box off gives the field
+/// that count and on again -1; a value out of range is refused on every path.
+#[test]
+fn automatic_render_threads_is_a_box_over_the_threads_field() {
+    use craft::ui::patterns::preferences::PrefValue;
+    assert_eq!(spec("renderThreads").map(|s| s.label), Some("Render Threads"));
+    for saved in [-1, 0, 64, 96] {
+        let mut a = app();
+        // Set in the session only: `prefs.set` would change the renderers' count for the whole process.
+        a.session.prefs.render_threads = saved;
+        let before = a.session.prefs.to_json();
+        open(&mut a, Some("Performance"));
+        let shown = if saved < 0 { i64::from(vectorcraft_render::automatic_default_threads()) } else { i64::from(saved) };
+        assert_eq!(threads_rows(&mut a), (saved < 0, saved >= 0, shown), "{saved}");
+        apply(&mut a).unwrap();
+        assert_eq!(a.session.prefs.to_json(), before, "{saved}: Apply without an edit keeps it");
+        assert!(!a.prefs_changed, "{saved}: nothing to save");
+        cancel(&mut a);
+    }
+    let mut a = app();
+    let before = a.session.prefs.to_json();
+    open(&mut a, Some("Performance"));
+    let in_use = i64::from(vectorcraft_render::automatic_default_threads());
+    let cached = controls::MAX_THREADS + 1;
+    a.prefs.as_mut().unwrap().automatic_threads = cached;
+    assert_eq!(threads_rows(&mut a), (true, false, cached));
+    let manual = in_use.min(controls::MAX_THREADS);
+    set_in_window(&mut a, controls::AUTO_THREADS_KEY, PrefValue::Bool(false));
+    assert!(same(&field(&a, "renderThreads"), &json!(manual)));
+    assert_eq!(threads_rows(&mut a), (false, true, manual));
+    set_in_window(&mut a, controls::AUTO_THREADS_KEY, PrefValue::Bool(true));
+    assert!(same(&field(&a, "renderThreads"), &json!(-1)));
+    // A count the dimmed field commits in the pass that turned the box on leaves the box on.
+    set_in_window(&mut a, "renderThreads", PrefValue::Int(8));
+    assert!(same(&field(&a, "renderThreads"), &json!(-1)));
+    apply(&mut a).unwrap();
+    assert_eq!(a.session.prefs.to_json(), before, "Apply after toggling Automatic off and back on keeps the preferences");
+    assert!(!a.prefs_changed, "nothing to save after toggling Automatic off and back on");
+    // `ui.dialog.set` sets a count, written as a whole number or not.
+    set_field(&mut a, "renderThreads", json!(8.0)).unwrap();
+    assert_eq!(threads_rows(&mut a), (false, true, 8));
+    reset_section(&mut a, "Performance");
+    assert_eq!(threads_rows(&mut a), (true, false, in_use), "Reset Section turns Automatic back on");
+
+    set_field(&mut a, "renderThreads", json!(65)).unwrap();
+    assert!(confirm(&mut a).is_err());
+    assert_eq!(a.session.prefs.render_threads, -1);
+    assert!(a.run("prefs.set", json!({"key": "renderThreads", "value": -2})).is_err());
+    let file = json!({"format": "vectorcraft-preferences", "version": 1, "prefs": {"renderThreads": 65}});
+    assert!(a.run("prefs.import", json!({"data": file.to_string()})).is_err());
+    assert_eq!(a.session.prefs.render_threads, -1);
+}
+
+/// Turning Automatic Render Threads off and on again leaves a count a command set while the window is open.
+#[test]
+fn automatic_render_threads_round_trip_preserves_a_command_change() {
+    use craft::ui::patterns::preferences::PrefValue;
+    let mut a = app();
+    open(&mut a, Some("Performance"));
+    // The automatic count as an explicit value: the process-wide count other tests read stays the same.
+    let threads = vectorcraft_render::default_threads().min(64);
+    a.run("prefs.set", json!({"key": "renderThreads", "value": threads})).unwrap();
+    assert_eq!(a.session.prefs.render_threads, i32::from(threads));
+    assert!(same(&field(&a, "renderThreads"), &json!(-1)));
+
+    set_in_window(&mut a, controls::AUTO_THREADS_KEY, PrefValue::Bool(false));
+    set_in_window(&mut a, controls::AUTO_THREADS_KEY, PrefValue::Bool(true));
+    let applied = apply(&mut a);
+    vectorcraft_render::set_default_threads(None);
+
+    applied.unwrap();
+    assert_eq!(a.session.prefs.render_threads, i32::from(threads));
+}
+
+/// Turning Automatic Render Threads off and on again leaves a count a command set after it was turned off.
+#[test]
+fn automatic_render_threads_round_trip_keeps_a_command_change_made_after_turning_it_off() {
+    use craft::ui::patterns::preferences::PrefValue;
+    let mut a = app();
+    // `command.batch` runs with a document open.
+    a.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+    open(&mut a, Some("Performance"));
+    set_in_window(&mut a, controls::AUTO_THREADS_KEY, PrefValue::Bool(false));
+
+    // One batch: the window reads the reset after the count is set, so it reads 8.
+    let batch = a.run(
+        "command.batch",
+        json!({"commands": [
+            {"command": "prefs.reset", "params": {"category": "Performance"}},
+            {"command": "prefs.set", "params": {"key": "renderThreads", "value": 8}},
+        ]}),
+    );
+    set_in_window(&mut a, controls::AUTO_THREADS_KEY, PrefValue::Bool(true));
+    let edited = a.prefs.as_ref().map(|w| w.edited("renderThreads"));
+    let applied = apply(&mut a);
+    vectorcraft_render::set_default_threads(None);
+
+    batch.unwrap();
+    applied.unwrap();
+    assert_eq!(a.session.prefs.render_threads, 8);
+    assert_eq!(edited, Some(false));
+}
+
+/// Turning Automatic Render Threads off and on again after Reset Section still writes the reset on Apply.
+#[test]
+fn automatic_render_threads_round_trip_preserves_a_section_reset() {
+    use craft::ui::patterns::preferences::PrefValue;
+    let mut a = app();
+    open(&mut a, Some("Performance"));
+    let threads = vectorcraft_render::default_threads().min(64);
+    a.run("prefs.set", json!({"key": "renderThreads", "value": threads})).unwrap();
+    reset_section(&mut a, "Performance");
+
+    set_in_window(&mut a, controls::AUTO_THREADS_KEY, PrefValue::Bool(false));
+    set_in_window(&mut a, controls::AUTO_THREADS_KEY, PrefValue::Bool(true));
+    let applied = apply(&mut a);
+    vectorcraft_render::set_default_threads(None);
+
+    applied.unwrap();
+    assert_eq!(a.session.prefs.render_threads, -1);
+}
+
+/// The short choices listed for segments show as segments while their labels fit beside each other, a wide character
+/// counting twice; the others stay drop-downs.
+#[test]
+fn short_choices_show_as_segments_where_their_labels_fit() {
+    use craft::ui::patterns::preferences::RowKind;
+    let mut a = app();
+    open(&mut a, None);
+    for key in controls::segmented_keys() {
+        assert_eq!(built_row(&mut a, key, |r| (matches!(r.kind, RowKind::Choice { .. }), r.pills)), (true, Some(true)), "{key}");
+    }
+    for key in ["pasteTextFormatting", "uiBrightness", "updateLinks"] {
+        assert_eq!(built_row(&mut a, key, |r| r.pills), None, "{key}");
+    }
+    assert!(controls::segmented("uiColorScheme", ["Modern", "Classic"]));
+    assert!(!controls::segmented("uiColorScheme", ["Modernes Farbschema", "Klassisch"]), "too wide");
+    assert!(controls::segmented("fontPreviewSize", ["小", "中", "大"]));
+    assert!(!controls::segmented("fontPreviewSize", ["小さいサイズ", "中くらい", "大きい"]), "a wide character counts twice");
+    assert!(!controls::segmented("uiBrightness", ["Dark", "Light"]), "not listed");
+}
+
+/// Accent Color shows each accent's swatch in the color panels at the window's Brightness draw.
+#[test]
+fn accent_color_shows_each_accents_swatch() {
+    use craft::ui::patterns::preferences::RowKind;
+    let mut a = app();
+    open(&mut a, Some("User Interface"));
+    for (brightness, dark) in [("light", false), ("dark", true)] {
+        set_field(&mut a, "uiBrightness", json!(brightness)).unwrap();
+        let colors = built_row(&mut a, "uiAccent", |r| match &r.kind {
+            RowKind::Choice { colors, options, .. } => {
+                let ids: Vec<&str> = options.iter().filter_map(|o| o.value().copied()).collect();
+                assert_eq!(colors.iter().map(|c| c.0).collect::<Vec<_>>(), ids, "a swatch per option");
+                colors.iter().map(|(id, color)| (id.to_string(), *color)).collect::<Vec<_>>()
+            }
+            _ => panic!("Accent Color is a choice"),
+        });
+        let want: Vec<_> = controls::accent_colors(dark).into_iter().map(|(id, color)| (id.to_string(), color)).collect();
+        assert_eq!(colors, want, "{brightness}");
+    }
+    assert_ne!(controls::accent_colors(true), controls::accent_colors(false));
+}
+
+/// Labels are in title case, and a label that names a modifier key names Command on a Mac and Ctrl elsewhere.
+/// Hyphenation › Exceptions says how to list the words.
+#[test]
+fn labels_are_title_case_and_name_the_platforms_modifier_key() {
+    const SMALL: [&str; 14] = ["a", "an", "and", "as", "at", "by", "for", "in", "of", "on", "or", "the", "to", "with"];
+    let keys = ["ctrlClickSelectsBehind", "keepDrawingToolDuringSelectionHold", "ctrlWheelScrollsSideways", "cmdRulerDragArtboardGuides"];
+    let mut labels: Vec<&str> = PREF_SPECS.iter().map(|s| s.label).chain(UI_FIELDS.iter().map(|f| f.2)).collect();
+    labels.push(controls::AUTO_THREADS_LABEL);
+    for mac in [true, false] {
+        for key in keys {
+            let label = controls::modifier_label(key, mac).expect("a label");
+            assert_eq!((label.contains("Command"), label.contains("Ctrl"), label.contains("Cmd")), (mac, !mac, false), "{label}");
+            labels.push(label);
+        }
+    }
+    let bad: Vec<&str> = labels
+        .iter()
+        .copied()
+        .filter(|label| {
+            // "Plug-ins" is spelled as the Plug-ins & Scratch Disks page names it.
+            label.replace("Plug-ins", "Plugins").split([' ', '-']).enumerate().any(|(i, word)| {
+                let word = word.trim_start_matches(|c: char| !c.is_alphanumeric());
+                word.starts_with(char::is_lowercase) && (i == 0 || !SMALL.contains(&word))
+            })
+        })
+        .collect();
+    assert!(bad.is_empty(), "not in title case: {bad:?}");
+
+    let mut a = app();
+    open(&mut a, None);
+    let mac = crate::keymap::platform().is_mac();
+    for key in keys {
+        assert_eq!(built_row(&mut a, key, |r| r.label.to_string()), controls::modifier_label(key, mac).unwrap_or_default(), "{key}");
+    }
+    let help = built_row(&mut a, "hyphenationExceptions", |r| r.help.map(str::to_string)).unwrap_or_default();
+    assert!(help.starts_with("Separate the words with commas."), "{help}");
+}
+
 #[test]
 fn dialog_ok_applies_prefs_and_ui_fields() {
     let mut a = app();
@@ -2368,12 +2658,18 @@ fn search_finds_settings_by_section_title_and_other_words() {
     assert!(!mouse.iter().any(|(_, k)| k == "keyboardIncrement"), "{mouse:?}");
     for (query, page, key) in [
         ("autosave", "File Handling", "autosaveInterval"),
+        ("double click", "General", "doubleClickToIsolate"),
         ("undo", "Performance", "historyStates"),
         ("Panels and Tools", "User Interface", "__taskBar"),
         ("Artboards", "General", "moveLockedWithArtboard"),
     ] {
         let hits = found(&mut a, query);
         assert!(hits.contains(&(page.into(), key.into())), "{query}: {hits:?}");
+    }
+    for query in ["worker threads", controls::AUTO_THREADS_KEY] {
+        let hits = found(&mut a, query);
+        let performance: Vec<&str> = hits.iter().filter(|(page, _)| page == "Performance").map(|(_, key)| key.as_str()).collect();
+        assert_eq!(performance, [controls::AUTO_THREADS_KEY, "renderThreads"], "{query}");
     }
     let task_bar = found(&mut a, "Enable Contextual Task Bar");
     let pages: Vec<&str> = task_bar.iter().filter(|(_, k)| k == "__taskBar").map(|(p, _)| p.as_str()).collect();

@@ -19,7 +19,7 @@ fn completed_pathfinder_operation<'a>(id: &'a str, params: &'a Value) -> Option<
 /// lists its encoding's warnings, which a cut file written once the replace question is answered reports here, and Use
 /// Profile Defaults lists the color profiles and fonts of the profile's file that can't be used. Link updates
 /// and paste commands list image and swatch warnings, and `prefs.import` warns when the build cannot show the
-/// imported Regular-width Tab Titles setting. `None` for other commands and for an empty list.
+/// imported Regular-Width Tab Titles setting. `None` for other commands and for an empty list.
 fn listed_warnings(id: &str, v: &Value) -> Option<String> {
     if !matches!(id, "cut.export" | "file.newProfiles.applyDefaults" | "links.update" | "prefs.import") && !id.starts_with("edit.paste") {
         return None;
