@@ -374,6 +374,129 @@ fn the_canvas_highlights_similar_objects_before_the_start_with_the_selection_too
     assert!(shown(&mut s), "while Global Edit is on, with any tool");
 }
 
+/// Selection & Anchor Display › Highlight Similar Objects off: selecting one object outlines nothing else until Global
+/// Edit starts, which still outlines its members; on again, the objects a start would take are outlined again.
+#[test]
+fn highlight_similar_objects_off_outlines_the_matches_only_while_global_edit_is_on() {
+    let mut s = session();
+    let [a, b, ..] = squares(&mut s);
+    let outline = node(&s, b).stroke_path().unwrap();
+    let shown = |s: &mut Session| {
+        s.overlays(ViewInfo::default()).iter().any(|o| matches!(o, vectorcraft_tools::Overlay::Outlines { paths, .. } if paths.contains(&outline)))
+    };
+    s.select_tool("selection", ViewInfo::default()).unwrap();
+    sel(&mut s, &[a]);
+    assert!(shown(&mut s), "on by default");
+    let kept = |s: &Session| s.active().is_some_and(|d| d.similar_outlines.borrow().is_some());
+    assert!(kept(&s), "on: the outlines are kept for the next frame");
+    s.execute("prefs.set", &json!({"key": "highlightSimilarObjects", "value": false})).unwrap();
+    assert!(!shown(&mut s), "off: the copy is not outlined while the square is selected");
+    assert!(!kept(&s), "off: the kept outlines and their document are dropped");
+    assert!(crate::cmd::globaledit::highlights(&s).is_empty());
+    let r = s.execute("select.globalEditOptions", &json!({})).unwrap();
+    assert_eq!(r["count"], 3, "Global Edit still finds the square, its copy and the smaller square: {r}");
+    s.execute("select.globalEdit", &json!({})).unwrap();
+    assert!(shown(&mut s), "the members are outlined while Global Edit is on");
+    s.execute("select.globalEdit", &json!({})).unwrap();
+    assert!(!shown(&mut s), "stopped, nothing is outlined again");
+    s.execute("prefs.set", &json!({"key": "highlightSimilarObjects", "value": true})).unwrap();
+    assert!(shown(&mut s), "on again, the copy is outlined");
+}
+
+/// Turning Highlight Similar Objects off drops the outlines and forms kept for them in every open document, with another
+/// tool active too; the next count of the matches makes the forms again, and the frames and counts after it keep them.
+#[test]
+fn highlight_similar_objects_off_drops_what_every_open_document_kept() {
+    use crate::cmd::globaledit::FORMS_MADE;
+    let mut s = session();
+    let [a, ..] = squares(&mut s);
+    s.select_tool("selection", ViewInfo::default()).unwrap();
+    sel(&mut s, &[a]);
+    s.overlays(ViewInfo::default());
+    let count = |s: &mut Session| {
+        let before = FORMS_MADE.with(std::cell::Cell::get);
+        s.execute("select.globalEditOptions", &json!({})).unwrap();
+        FORMS_MADE.with(std::cell::Cell::get) - before
+    };
+    let kept = count(&mut s);
+    s.execute("file.new", &json!({})).unwrap();
+    s.select_tool("pen", ViewInfo::default()).unwrap();
+    assert!(s.docs[0].similar_outlines.borrow().is_some(), "on: the first document keeps its outlines in the background");
+    s.execute("prefs.set", &json!({"key": "highlightSimilarObjects", "value": false})).unwrap();
+    assert!(s.docs[0].similar_outlines.borrow().is_none(), "off: they are dropped, though it is not the active document");
+    s.set_active(0);
+    assert!(count(&mut s) > kept, "off: the forms were dropped too, so the count makes them again");
+    s.select_tool("selection", ViewInfo::default()).unwrap();
+    s.overlays(ViewInfo::default());
+    assert_eq!(count(&mut s), kept, "off: a later frame keeps the count's forms");
+}
+
+/// A failed batch restores the document and its cached outlines. The next frame clears the
+/// restored preview cache even when it draws the active Global Edit instead.
+#[test]
+fn highlight_similar_objects_off_drops_outlines_restored_by_a_failed_batch() {
+    use crate::cmd::globaledit::highlights;
+
+    for global_edit in [false, true] {
+        let mut s = session();
+        let [a, b, ..] = squares(&mut s);
+        s.select_tool("selection", ViewInfo::default()).unwrap();
+        sel(&mut s, &[a]);
+        assert!(!highlights(&s).is_empty());
+        if global_edit {
+            start(&mut s, a, json!({}));
+            s.select_tool("pen", ViewInfo::default()).unwrap();
+            assert!(!highlights(&s).is_empty());
+            assert!(s.docs[0].similar_outlines.borrow().is_some(), "on: Global Edit leaves the preview cached");
+        }
+
+        let err = s
+            .execute(
+                "command.batch",
+                &json!({"commands": [
+                    {"command": "prefs.set", "params": {"key": "highlightSimilarObjects", "value": false}},
+                    {"command": "prefs.set", "params": {"key": "highlightSimilarObjects", "value": "invalid"}}
+                ]}),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("batch step 1"), "the second step fails: {err}");
+        assert!(!s.prefs.highlight_similar_objects, "the preference change survives the failed batch");
+        assert!(s.docs[0].similar_outlines.borrow().is_some(), "rollback put the preview cache back");
+        assert_eq!(s.docs[0].global_edit.is_some(), global_edit);
+
+        let outline = node(&s, b).stroke_path().unwrap();
+        let shown = s
+            .overlays(ViewInfo::default())
+            .iter()
+            .any(|overlay| matches!(overlay, vectorcraft_tools::Overlay::Outlines { paths, .. } if paths.contains(&outline)));
+        assert_eq!(shown, global_edit, "the frame shows only active Global Edit outlines");
+        assert!(s.docs[0].similar_outlines.borrow().is_none(), "the frame drops the restored preview cache with Global Edit active: {global_edit}");
+    }
+}
+
+/// With Highlight Similar Objects off before anything was looked up, a selection does not walk the document for the
+/// outlines; turned on, the same selection walks it and outlines the matches.
+#[test]
+fn highlight_similar_objects_off_skips_the_walk() {
+    use crate::cmd::globaledit::OBJECTS_WALKED;
+    let walked = || OBJECTS_WALKED.with(std::cell::Cell::get);
+    let mut s = session();
+    s.execute("prefs.set", &json!({"key": "highlightSimilarObjects", "value": false})).unwrap();
+    let [a, b, ..] = squares(&mut s);
+    let outline = node(&s, b).stroke_path().unwrap();
+    let shown = |s: &mut Session| {
+        s.overlays(ViewInfo::default()).iter().any(|o| matches!(o, vectorcraft_tools::Overlay::Outlines { paths, .. } if paths.contains(&outline)))
+    };
+    s.select_tool("selection", ViewInfo::default()).unwrap();
+    let before = walked();
+    sel(&mut s, &[a]);
+    assert!(!shown(&mut s), "off: the copy is not outlined");
+    assert_eq!(walked(), before, "off: no object is looked at");
+    s.execute("prefs.set", &json!({"key": "highlightSimilarObjects", "value": true})).unwrap();
+    assert!(shown(&mut s), "on: the copy is outlined");
+    assert!(walked() > before, "on: the document is walked");
+}
+
 /// Each frame hands the canvas the kept outlines, one overlay per layer color sharing them, with no copy of a path; the
 /// revision changes when the outlines are found again.
 #[test]
