@@ -29,6 +29,7 @@ use crate::catalog::{EffectInfo, Lengths};
 use crate::util::{flag, num, text};
 
 mod scattered;
+mod seams;
 
 /// Vector Halftone, the live effect.
 pub const HALFTONE: &str = "addon.color.halftone";
@@ -1211,6 +1212,10 @@ impl Halftone {
         for sc in self.screens() {
             let dots = screen_dots(samples, bounds, cell, &sc, self.shape, self.screening, outline, self.mono && self.from_art);
             count += dots.len();
+            let merge = |dots| {
+                let path = merged(dots, outline);
+                if self.shape.holes_on_corners() { seams::join(path, cell, sc.angle) } else { path }
+            };
             if self.mono && self.from_art {
                 let rot = Affine::rotate(sc.angle.to_radians());
                 let mut by_color: BTreeMap<[u8; 3], Vec<PathData>> = BTreeMap::new();
@@ -1218,10 +1223,10 @@ impl Halftone {
                     by_color.entry(samples.cell_color(c, cell, rot, mask)).or_default().push(dot);
                 }
                 for (rgb, dots) in by_color {
-                    layers.push((merged(dots, outline), art_color(rgb)));
+                    layers.push((merge(dots), art_color(rgb)));
                 }
             } else {
-                layers.push((merged(dots.into_iter().map(|d| d.0).collect(), outline), sc.paint));
+                layers.push((merge(dots.into_iter().map(|d| d.0).collect()), sc.paint));
             }
         }
         layers.retain(|(path, _)| !path.is_empty());
@@ -2572,6 +2577,67 @@ mod tests {
 
     fn spot_screen(shape: DotShape, angle: f64, clip: bool) -> Halftone {
         Halftone::of(&effect(json!({"frequency": 18, "angle": angle, "shape": format!("{shape:?}"), "clip": clip}))).unwrap()
+    }
+
+    #[test]
+    fn halftone_outlines_omit_shared_cell_sides() {
+        for shape in [DotShape::Euclidean, DotShape::Elliptical, DotShape::Merging] {
+            for angle in [0.0, 30.0] {
+                let h = spot_screen(shape, angle, false);
+                let cell = h.cell();
+                let b = Rect::new(-10.0 * cell, -10.0 * cell, 10.0 * cell, 10.0 * cell);
+                let samples = flat_art(b, 0.9, &h, |p| b.contains(p));
+                let (layers, _) = h.layers(&samples, b, None);
+                let path = layers[0].0.to_bezpath();
+                let rot = Affine::rotate(angle.to_radians());
+                let mut curves = 0;
+                for segment in (rot.inverse() * path).segments() {
+                    let points = match segment {
+                        PathSeg::Line(s) => [s.p0, s.p0, s.p1, s.p1],
+                        PathSeg::Quad(s) => [s.p0, s.p1, s.p1, s.p2],
+                        PathSeg::Cubic(s) => [s.p0, s.p1, s.p2, s.p3],
+                    };
+                    let [p, _, _, q] = points;
+                    if p.distance(q) < 1e-8 * cell || !b.inflate(-2.0 * cell, -2.0 * cell).contains(rot * p.midpoint(q)) {
+                        continue;
+                    }
+                    let on_grid = |axis: fn(Point) -> f64| {
+                        let fixed = (axis(p) / cell).round();
+                        points.iter().all(|point| (axis(*point) / cell - fixed).abs() < 1e-8)
+                    };
+                    assert!(!on_grid(|p| p.x) && !on_grid(|p| p.y), "{shape:?} at {angle}° left a shared side at {segment:?}");
+                    curves += usize::from(matches!(segment, PathSeg::Cubic(_)));
+                }
+                assert!(curves > 100, "{shape:?} at {angle}° lost the curved hole outlines");
+            }
+        }
+    }
+
+    #[test]
+    fn joining_halftone_edges_keeps_ink_and_clipping() {
+        for shape in [DotShape::Euclidean, DotShape::Elliptical, DotShape::Merging] {
+            let h = spot_screen(shape, 30.0, true);
+            let cell = h.cell();
+            let b = Rect::new(-8.4 * cell, -6.5 * cell, 8.5 * cell, 6.9 * cell);
+            let hole = Rect::new(-1.6 * cell, -0.8 * cell, 1.7 * cell, 0.9 * cell);
+            let samples = flat_art(b, 0.9, &h, |p| b.contains(p) && !hole.contains(p));
+            let mut clip = shapes::rectangle(b).to_bezpath();
+            clip.extend(shapes::rectangle(hole).to_bezpath());
+            let outline = (clip, FillRule::EvenOdd);
+            let screen = &h.screens()[0];
+            let dots = screen_dots(&samples, b, cell, screen, shape, Screening::Am, Some(&outline), false);
+            let before = merged(dots.into_iter().map(|d| d.0).collect(), Some(&outline)).to_bezpath();
+            let (layers, _) = h.layers(&samples, b, Some(&outline));
+            let after = layers[0].0.to_bezpath();
+            assert!((before.area() - after.area()).abs() < 1e-6 * cell * cell, "{shape:?} changed the ink area");
+            assert!(after.segments().count() < before.segments().count(), "{shape:?} retained every edge on clipped art");
+            for y in -26..27 {
+                for x in -34..35 {
+                    let p = Point::new((f64::from(x) + 0.217) * cell / 4.0, (f64::from(y) + 0.731) * cell / 4.0);
+                    assert_eq!(fill_contains(&before, FillRule::NonZero, p), fill_contains(&after, FillRule::NonZero, p), "{shape:?} at {p:?}");
+                }
+            }
+        }
     }
 
     #[test]
