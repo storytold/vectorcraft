@@ -79,6 +79,9 @@ pub struct PrefsWindow {
     /// Automation drove the window: a pass that carried injected input showed it. OK then saves no agent setting
     /// changed in it until the window closes ([`model::Live`]'s `apply`).
     automated: bool,
+    /// The folder New from Template… and Save as Template… use while `templatesFolder` is empty, read when the window
+    /// opens; `None` where there is no home folder (the web).
+    templates_default: Option<String>,
 }
 
 impl PrefsWindow {
@@ -291,6 +294,7 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
         strings: Default::default(),
         script_access,
         automated: false,
+        templates_default: vectorcraft_engine::cmd::fileio::templates_folder(&vectorcraft_engine::Prefs::default()),
     };
     w.state.selected = selected.to_string();
     w.sync_strings();

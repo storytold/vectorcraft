@@ -1379,11 +1379,18 @@ impl DockPanels<String> for Panels<'_> {
         // A rail shares its column with nothing, so its group is the rail alone. Its view draws
         // the Edit Toolbar drawer while the drawer targets it.
         let owner = panels.iter().find_map(|p| rail_owner(&self.app.ui, p))?;
-        // A floating toolbar's OS window runs a pass of its own, as a floating panel's does.
-        if matches!(at, GroupAt::Show(_)) && ui.ctx().viewport_id() != egui::ViewportId::ROOT {
+        // A floating toolbar draws during size measurement and again in its own window. Only the
+        // real run may consume keys; measuring leaves the same Escape ready for the real run.
+        let native =
+            matches!(at, GroupAt::Show(_)) && ui.ctx().viewport_id() != egui::ViewportId::ROOT && !craft::ui::runtime::measure::active(ui.ctx());
+        if native {
             crate::shortcuts::leave_to_labels(self.app, ui.ctx());
         }
-        Some(crate::toolbar::rail_view(self.app, ui, owner, at, cx))
+        let height = crate::toolbar::rail_view(self.app, ui, owner, at, cx);
+        if native {
+            crate::shortcuts::escape(self.app, ui.ctx());
+        }
+        Some(height)
     }
 
     fn group_header(&mut self, panels: &[String], active: usize, ui: &mut egui::Ui, _cx: &mut BodyCx<'_>) {
@@ -1607,4 +1614,4 @@ mod sizes;
 mod tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod native_tests;
+pub(crate) mod native_tests;
