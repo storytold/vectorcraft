@@ -622,12 +622,20 @@ mod tests {
         panel.frame();
         panel.frame();
         assert_eq!(panel.ctx().memory(|m| m.focused()), None, "the focus of the fit margins checkbox carries over to the other document");
-        panel.app().session.set_active(0);
-        panel.frame();
-        for section in ["OpenType features", "Small caps, fractions and contextual alternates"] {
-            panel.click(section);
-            panel.advance(1.);
+        // Open the sections in both documents, so each nested field is on screen in the other document too.
+        let sections = [("OpenType features", "Ligatures (fi=ﬁ)"), ("Small caps, fractions and contextual alternates", "Small caps (a=ᴀ)")];
+        let shown = |panel: &Panel, label: &str| panel.texts().iter().any(|(text, _)| text == label);
+        for doc in [1, 0] {
+            panel.app().session.set_active(doc);
             panel.frame();
+            for (section, field) in sections {
+                if !shown(&panel, field) {
+                    panel.click(section);
+                    panel.advance(1.);
+                    panel.frame();
+                }
+                assert!(shown(&panel, field), "document {doc} shows the {field} field");
+            }
         }
         for value in ["Proof", "f=g", "a=b"] {
             let field = panel.rect_role_with_value(craft::ui::contract::Role::TEXT_INPUT, value);
@@ -636,6 +644,9 @@ mod tests {
             panel.app().session.set_active(1);
             panel.frame();
             panel.frame();
+            for (_, field) in sections {
+                assert!(shown(&panel, field), "the other document shows the {field} field");
+            }
             assert_eq!(panel.ctx().memory(|m| m.focused()), None, "the focus of the field showing {value} carries over to the other document");
             panel.app().session.set_active(0);
             panel.frame();
