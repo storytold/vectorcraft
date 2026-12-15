@@ -675,7 +675,6 @@ pub(crate) fn export_files(app: &mut VectorcraftApp, id: &str, params: Value) ->
         return report_exported(app, r, &folder, hidden.as_deref(), open_location);
     }
     let export = app.session.prepare_screen_export(id, &params).map_err(|e| e.to_string()).inspect_err(|e| app.ui.status = e.clone())?;
-    let trim_inner_lobes = trims_inner_lobes();
     let label = format!("Exporting {}", fileio::file_name(&folder));
     // The progress dialog counts the files, and its Cancel stops the export before the next one.
     let progress = Progress::of_files();
@@ -683,7 +682,7 @@ pub(crate) fn export_files(app: &mut VectorcraftApp, id: &str, params: Value) ->
     let work = move |write: Writer| {
         progress::scope(&reporting, || {
             let mut write = |path: &str, bytes: &[u8]| write(path, bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")));
-            with_trim_inner_lobes(trim_inner_lobes, || export.write(&mut write)).map_err(|e| e.to_string())
+            export.write(&mut write).map_err(|e| e.to_string())
         })
     };
     background::run_with_progress(app, true, label, None, Some(progress), work, move |app, r| {

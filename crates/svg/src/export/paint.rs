@@ -379,6 +379,7 @@ impl Writer<'_> {
         self.patterns.insert(key, id.clone());
         let (pw, ph) = def.period();
         let (saved_body, saved_xf, saved_depth) = (std::mem::take(&mut self.body), self.xf, self.depth);
+        let saved_stroke_xf = std::mem::replace(&mut self.stroke_instance_xf, Affine::IDENTITY);
         self.depth = 3;
         let suppressed = std::mem::replace(&mut self.suppress_identity, false);
         self.pattern_nest += 1;
@@ -392,6 +393,7 @@ impl Writer<'_> {
         self.suppress_identity = suppressed;
         let content = std::mem::replace(&mut self.body, saved_body);
         self.xf = saved_xf;
+        self.stroke_instance_xf = saved_stroke_xf;
         self.depth = saved_depth;
         let head = format!(
             "<pattern id=\"{id}\" patternUnits=\"userSpaceOnUse\" width=\"{}\" height=\"{}\" patternTransform=\"{}\">",
@@ -557,7 +559,7 @@ impl Writer<'_> {
                 // A scaled instance already writes its own art. Place the centerline before
                 // outlining a stroke affected by trimming, keeping its weight as for a plain SVG
                 // stroke. Return the outlines to the writer's current space for paint and clips.
-                let xf = self.instance_xf;
+                let xf = self.stroke_instance_xf;
                 if stroke::trims_inner_lobes() && st.brush.is_none() && !preserves_stroke_width(xf) && xf.determinant().abs() > 1e-12 {
                     let placed = xf * &*bp;
                     if stroke::loses_inner_lobe(&placed, st) || stroke::loses_inner_lobe(bp, st) {

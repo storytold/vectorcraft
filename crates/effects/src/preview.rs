@@ -360,12 +360,12 @@ impl<'s, 'd> Drawn<'s, 'd> {
         children.iter().any(|child| self.live_content_has_stroke(child, bends_lines))
     }
 
-    /// Whether live content has a trimmable stroke, including in nested symbol art.
+    /// Whether live content has a trimmable stroke, including on type paths and in nested symbol art.
     fn live_content_has_stroke(&self, n: &Node, bends_lines: bool) -> bool {
         use std::ops::ControlFlow::{Break, Continue};
 
         n.try_walk(&mut |c| {
-            let stroked = c.appearance.items.iter().any(trimmable_stroke);
+            let stroked = |n: &Node| n.appearance.items.iter().any(trimmable_stroke) && (bends_lines || has_curve(n));
             let symbol_stroked = || {
                 let NodeKind::SymbolInstance { symbol, .. } = &c.kind else { return false };
                 let check = if bends_lines { SymbolCheck::LiveLines } else { SymbolCheck::LiveCurves };
@@ -374,7 +374,11 @@ impl<'s, 'd> Drawn<'s, 'd> {
                         self.symbols.measure_art(symbol, |art| self.live_content_has_stroke(art, bends_lines)).unwrap_or(false)
                     })
             };
-            if (stroked && (bends_lines || has_curve(c) || has_curved_container_stroke(c))) || symbol_stroked() { Break(()) } else { Continue(()) }
+            if stroked(c) || has_curved_container_stroke(c) || c.type_path_shape().as_ref().is_some_and(stroked) || symbol_stroked() {
+                Break(())
+            } else {
+                Continue(())
+            }
         })
         .is_break()
     }
@@ -699,6 +703,34 @@ mod tests {
             assert!(trimmed.x0 > untrimmed.x0);
             assert_ne!(Some(trimmed), estimate);
             assert_eq!(visual_bounds(&symbols, &envelope), Some(trimmed));
+        });
+    }
+
+    /// A painted type path supplies curves to live art and straight segments to an envelope.
+    #[test]
+    fn live_content_checks_painted_type_path_strokes() {
+        use craft_geom::{BezPath, Point};
+        use vectorcraft_doc::color::Color;
+        use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+
+        let doc = Document::new(400.0, 300.0);
+        let symbols = doc.symbol_boxes();
+        let mut path = BezPath::new();
+        path.move_to((0.0, 0.0));
+        path.line_to((30.0, 0.0));
+        stroke::with_trim_inner_lobes(true, || {
+            let drawn = Drawn::new(&symbols);
+            for curved in [false, true] {
+                if curved {
+                    path.quad_to((40.0, 10.0), (30.0, 20.0));
+                }
+                let mut text = TextObject::point(Point::ZERO, "Type on a path", CharStyle::default());
+                text.kind = TextKind::OnPath { path: PathData::from_bezpath(&path), start: 0.0, end: None };
+                text.type_path_paint = Some(Box::new(Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 30.0)));
+                let n = Node::new(NodeId(1), NodeKind::Text(Box::new(text)));
+                assert!(drawn.live_content_has_stroke(&n, true));
+                assert_eq!(drawn.live_content_has_stroke(&n, false), curved);
+            }
         });
     }
 

@@ -562,6 +562,49 @@ fn pattern_paints_in_symbols_stay_on_the_page() {
     assert_similar(&render_artboard(&d), &resvg_render(&svg, 200, 120), 24.0, 0.003);
 }
 
+/// A page-pinned pattern trims its tile strokes in the same space inside and outside a scaled symbol.
+#[test]
+fn pattern_tiles_trim_in_their_own_space() {
+    use craft_geom::{BezPath, PathData, Point, kurbo};
+    use vectorcraft_doc::LineCap;
+    use vectorcraft_effects::stroke::with_trim_inner_lobes;
+
+    let mut d = Document::new(200.0, 200.0);
+    let center = Point::new(100.0, 100.0);
+    let mut arc = BezPath::new();
+    arc.move_to(center + (15.0, 0.0));
+    kurbo::Arc::new(center, (15.0, 15.0), 0.0, 1.5 * std::f64::consts::PI, 0.0).to_cubic_beziers(0.01, |a, b, c| arc.curve_to(a, b, c));
+    let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 150.0);
+    ap.stroke_mut().unwrap().cap = LineCap::Butt;
+    let tile = Node::path(d.alloc_id(), PathData::from_bezpath(&arc), ap);
+    let mut def = PatternDef::new("Arc", vec![Arc::new(tile)]);
+    def.tile = Rect::new(0.0, 0.0, 200.0, 200.0);
+    d.patterns.push(def);
+    let art = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(0.0, 0.0, 25.0, 25.0)),
+        Appearance::basic(pattern_paint("Arc"), Paint::None, 0.0),
+    );
+    let mut direct = d.clone();
+    direct.insert(Some(d.layers[0].id), usize::MAX, art.clone()).unwrap();
+    d.symbols.push(Symbol { dynamic: false, name: "Tiles".into(), art: Arc::new(art) });
+    instance(&mut d, "Tiles", Affine::scale(8.0));
+
+    let tile_art = |doc: &Document| {
+        let svg = export(doc, &ExportOptions::default());
+        let (_, def) = svg.split_once("<pattern ").unwrap();
+        let (_, body) = def.split_once('>').unwrap();
+        body.split_once("</pattern>").unwrap().0.to_string()
+    };
+    let full = with_trim_inner_lobes(false, || tile_art(&direct));
+    with_trim_inner_lobes(true, || {
+        let trimmed = tile_art(&direct);
+        assert!(trimmed.contains("<path "), "{trimmed}");
+        assert_ne!(trimmed, full);
+        assert_eq!(tile_art(&d), trimmed);
+    });
+}
+
 /// `d` with every top-level instance replaced by its art moved as the instance moves it.
 fn expanded(d: &Document) -> Document {
     let mut e = d.clone();

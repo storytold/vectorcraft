@@ -769,6 +769,7 @@ fn a_browser_preview_skips_a_folder_an_earlier_process_left() {
     assert_eq!(std::fs::read_dir(&root).unwrap().count(), 202);
 }
 
+/// Save for Web reports a missing image when saving, previewing in the browser or optimizing.
 #[test]
 fn saving_says_in_the_status_bar_when_an_image_could_not_be_decoded() {
     const NOTE: &str = "with 1 note: an image couldn't be decoded and is missing from the picture";
@@ -826,6 +827,18 @@ fn saving_says_in_the_status_bar_when_an_image_could_not_be_decoded() {
     desktop.status("");
     desktop.run("file.saveForWeb.browser", json!({"format": "gif"})).unwrap();
     assert!(desktop.ui.status.ends_with(NOTE), "Preview in Browser: {}", desktop.ui.status);
+    let warning = NOTE.strip_prefix("with 1 note: ").unwrap();
+    desktop.run("file.saveForWeb", json!({})).unwrap();
+    settle(&mut desktop);
+    set(&mut desktop, "optimizeOpen", json!(true));
+    settle(&mut desktop);
+    desktop.status("");
+    set(&mut desktop, "optimizeK", json!(64));
+    set(&mut desktop, "optimizeGo", json!(true));
+    settle(&mut desktop);
+    assert!(desktop.web_export.optimized.is_some());
+    assert_eq!(desktop.ui.status, warning);
+    assert_eq!(desktop.ui.status_notes.as_ref().unwrap().1.as_slice(), &[warning]);
     let (mut web, _) = app(&dir, true);
     place(&mut web);
     web.run("file.saveForWeb", json!({"format": "png8"})).unwrap();

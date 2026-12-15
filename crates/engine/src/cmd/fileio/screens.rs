@@ -15,7 +15,7 @@ use craft_geom::Rect;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::Document;
-use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
+use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
 use super::super::{EngineError, NodeId, Result, Session, bad, bool_or, str_param};
 use super::encode::{add_note, single_artboard};
@@ -1234,7 +1234,9 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
     // a selection are written on a page of their own bounds, which Include Bleed doesn't grow.
     let ungrown = (grown && o.assets.is_none() && o.layers.is_none() && o.selection.is_none()).then_some(original);
     let crop = rows.iter().any(|r| r.format.id != "pdf");
-    let (items, crop_lobe_fallback) = with_lobe_fallback(|| items(&doc, &o, selection, &selected, &naming.filename, crop, true));
+    let trim_inner_lobes = trims_inner_lobes();
+    let (items, crop_lobe_fallback) =
+        with_trim_inner_lobes(trim_inner_lobes, || with_lobe_fallback(|| items(&doc, &o, selection, &selected, &naming.filename, crop, true)));
     let items = items?;
     for row in rows.iter().filter(|row| row.format.raster) {
         for item in &items {
@@ -1291,7 +1293,7 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
             Ok(Row { options: merge(with_black_output(s, C, &r.options)?, fill.clone()), ..r })
         })
         .collect::<Result<Vec<_>>>()?;
-    let export = ScreenExport { cmd: C, o, rows, naming, items, unused, crop_lobe_fallback, hidden: None, ungrown };
+    let export = ScreenExport { cmd: C, o, rows, naming, items, unused, trim_inner_lobes, crop_lobe_fallback, hidden: None, ungrown };
     match &mut s.screens_hand_off {
         Some(slot) => {
             *slot = Some(export);
@@ -1322,6 +1324,8 @@ pub struct ScreenExport {
     items: Vec<Item>,
     /// The notes on options the files don't read ([`unused_option_notes`]).
     unused: Vec<String>,
+    /// Whether to trim inner stroke lobes, as set when the export was prepared.
+    trim_inner_lobes: bool,
     /// Whether evaluating art for a crop kept a stroke's inner lobes.
     crop_lobe_fallback: bool,
     /// The export folder and the name the request that prepared the export may see it by, when the
@@ -1377,7 +1381,8 @@ impl ScreenExport {
         let cmd = self.cmd;
         let hidden = self.hidden.take();
         // A refusal names `assets.export` when that command prepared the export, as its reply does.
-        let r = encode_and_write(self, writer).map_err(|e| if cmd == C { e } else { crate::cmd::assets::of_cmd(cmd, e) });
+        let r = with_trim_inner_lobes(self.trim_inner_lobes, || encode_and_write(self, writer))
+            .map_err(|e| if cmd == C { e } else { crate::cmd::assets::of_cmd(cmd, e) });
         match hidden {
             Some((folder, name)) => {
                 let mut r = r.map_err(|e| super::access::naming_as(e, &folder, &name))?;

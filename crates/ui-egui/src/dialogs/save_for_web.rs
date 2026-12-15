@@ -730,6 +730,10 @@ fn run_optimize(app: &mut VectorcraftApp, req: &OptimizeRequest) -> Result<Optim
     );
     let natural = WebSettings { width: None, height: None, percent: None, ..found.clone() };
     let natural = render_for(app, &natural).ok().map(|(_, r)| PixelSize::new(r.width, r.height));
+    let notes = io::notes_of(&r);
+    if let Some(first) = notes.first() {
+        io::show_with_notes(app, first.clone(), notes);
+    }
     Ok(OptimizeAnswer::new(
         Some(options_of(&found, natural)),
         r["bytes"].as_u64().unwrap_or(0),

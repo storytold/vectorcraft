@@ -338,7 +338,7 @@ impl Writer<'_> {
                         (WrittenShape::Stroke { width }, Some((g, b))) => {
                             // The stroke's outline clips the gradient's image.
                             let outline = if let Some(line) = placed {
-                                self.instance_xf.inverse() * stroke::line_outline(&line, s, *width, OUTLINE_TOLERANCE)
+                                self.stroke_instance_xf.inverse() * stroke::line_outline(&line, s, *width, OUTLINE_TOLERANCE)
                             } else {
                                 let bp = bp.get_or_insert_with(|| doc_path(paths));
                                 stroke::line_outline(bp, s, *width, OUTLINE_TOLERANCE)
@@ -371,7 +371,7 @@ impl Writer<'_> {
                         (WrittenShape::Fill(outlines), _) if s.path_gradient().is_some() => {
                             // A gradient along or across the stroke: slices clipped to its outlines.
                             let (slices, xf) = if let Some(line) = placed {
-                                let xf = self.instance_xf;
+                                let xf = self.stroke_instance_xf;
                                 let outlines: Vec<_> = outlines.iter().map(|o| xf * o).collect();
                                 (stroke::written_slices(&line, rule, s, &outlines), self.xf * xf.inverse())
                             } else {
@@ -1138,8 +1138,8 @@ impl Writer<'_> {
                         }) else {
                             break 'instance_art;
                         };
-                        let saved = (self.xf, self.instance_xf);
-                        (self.xf, self.instance_xf) = (Affine::IDENTITY, Affine::IDENTITY);
+                        let saved = (self.xf, self.instance_xf, self.stroke_instance_xf);
+                        (self.xf, self.instance_xf, self.stroke_instance_xf) = (Affine::IDENTITY, Affine::IDENTITY, Affine::IDENTITY);
                         self.line(&format!("<g{id}{a}>"));
                         self.depth += 1;
                         let knockout = std::mem::take(&mut self.knockout);
@@ -1149,7 +1149,7 @@ impl Writer<'_> {
                         self.knockout = knockout;
                         self.depth -= 1;
                         self.line("</g>");
-                        (self.xf, self.instance_xf) = saved;
+                        (self.xf, self.instance_xf, self.stroke_instance_xf) = saved;
                         break 'instance_art;
                     }
                     let m = self.xf * *xf;
@@ -1165,9 +1165,10 @@ impl Writer<'_> {
                     if moved.determinant().abs() > 1e-12 {
                         pin_to_page(&mut art, moved.inverse());
                     }
-                    let saved = (self.xf, self.instance_xf);
+                    let saved = (self.xf, self.instance_xf, self.stroke_instance_xf);
                     self.xf = saved.0 * *xf;
                     self.instance_xf = moved;
+                    self.stroke_instance_xf = saved.2 * *xf;
                     self.line(&format!("<g{id}{a}>"));
                     self.depth += 1;
                     // The symbol's art is the instance's own picture, outside any knockout around it.
@@ -1178,7 +1179,7 @@ impl Writer<'_> {
                     self.knockout = knockout;
                     self.depth -= 1;
                     self.line("</g>");
-                    (self.xf, self.instance_xf) = saved;
+                    (self.xf, self.instance_xf, self.stroke_instance_xf) = saved;
                 }
             }
             // Live blends/envelopes/meshes (and distorted images) export their evaluated
@@ -1240,6 +1241,7 @@ impl Writer<'_> {
         // (every instance shows it).
         let id = self.unique_id(&sanitize_id(&sym.name));
         let saved = (self.xf, self.instance_xf, std::mem::take(&mut self.knockout), std::mem::take(&mut self.names), self.anonymous);
+        let saved_stroke_xf = std::mem::replace(&mut self.stroke_instance_xf, Affine::IDENTITY);
         (self.xf, self.instance_xf, self.anonymous) = (Affine::IDENTITY, Affine::IDENTITY, false);
         self.symbol_nest += 1;
         let before = self.symbol_nodes;
@@ -1247,6 +1249,7 @@ impl Writer<'_> {
         let nodes = self.symbol_nodes.saturating_sub(before);
         self.symbol_nest -= 1;
         (self.xf, self.instance_xf, self.knockout, self.names, self.anonymous) = saved;
+        self.stroke_instance_xf = saved_stroke_xf;
         // The symbol's name, when the id had to differ from it, comes back on import.
         let name = if id == sym.name {
             String::new()
