@@ -94,6 +94,13 @@ impl InkPanReuse {
     }
 }
 
+/// Exact child culling bounds for one flat layer, in drawing order. An entry without
+/// boxes remembers that the layer needs ordinary traversal.
+struct FlatLayerBounds {
+    layer: std::sync::Weak<Node>,
+    children: Option<Arc<[Rect]>>,
+}
+
 /// Reusable renderer (keeps the render context, geometry and glyph caches between frames; decoded
 /// images are shared by all renderers, see [`set_image_cache_budget`]).
 pub struct Renderer {
@@ -110,6 +117,7 @@ pub struct Renderer {
     /// Worker threads for the multithreaded rasterizer (0 = single-threaded).
     pub threads: u16,
     geom: PtrMap<usize, GeomEntry>,
+    flat_layer_bounds: Option<FlatLayerBounds>,
     /// The paths of long paths and compound paths, by object id (see [`Self::kept_path`]): after
     /// an edit, `geom` makes the new object's path and bounds from the path kept for its id.
     kept: PtrMap<NodeId, kept_paths::KeptPath>,
@@ -417,6 +425,6 @@ pub(crate) use text_geom::is_opentype_alternate;
 #[cfg(test)]
 use text_geom::text_geom;
 pub(crate) use threads::single_threaded_context;
-pub use threads::{default_threads, set_default_threads, set_usable_cores};
+pub use threads::{automatic_default_threads, default_threads, set_default_threads, set_usable_cores};
 #[cfg(test)]
 mod tests;

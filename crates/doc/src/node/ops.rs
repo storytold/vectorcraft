@@ -1,7 +1,7 @@
 use super::extras::Extras;
 use super::ids::{LayerColor, NodeId};
 use super::kind::NodeKind;
-use super::live_shape::{Scaling, moves_only};
+use super::live_shape::{LiveShape, Scaling, moves_only};
 use super::opacity::Knockout;
 use super::{Affine, Appearance, Arc, BlendMode, EnvelopeKind, FillRule, Node, PathData, Point, Rect, RepeatSpec, SYMBOL_SQUARE, Shape, SymbolBoxes};
 
@@ -623,7 +623,16 @@ impl Node {
             }
             NodeKind::Blend { children, spec } => {
                 let b = children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, c.visual(symbols)));
-                let o = crate::live::max_outset(children, symbols);
+                let mut o = crate::live::max_outset(children, symbols);
+                // A key that is a single point takes the strokes of the object it pairs with, so the
+                // steps next to it, and those placed on the spine, draw those strokes past it.
+                let b = children.windows(2).fold(b, |acc, w| match w {
+                    [x, y] => {
+                        o = o.max(crate::blend::point_pair_pad(x, y, symbols));
+                        craft_geom::union_opt(acc, crate::blend::point_pair_reach(x, y, symbols))
+                    }
+                    _ => acc,
+                });
                 craft_geom::union_opt(b, spec.spine.as_ref().and_then(|s| s.bounds()).map(|r| r.inflate(o, o)))
             }
             NodeKind::Envelope { content, .. } => {
@@ -706,8 +715,32 @@ impl Node {
         }
     }
 
+    /// Whether this node uses a port frame for its path geometry.
+    fn uses_port_frame(&self) -> bool {
+        matches!(self.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+            && matches!(self.live_shape(), None | Some(LiveShape::Path { .. } | LiveShape::Line { .. }))
+    }
+
+    fn transform_port_frame(&mut self, a: Affine) {
+        let [xx, yx, xy, yy, _, _] = a.as_coeffs();
+        if !self.uses_port_frame() || (self.extras().port_frame.is_none() && (xx, yx, xy, yy) == (1.0, 0.0, 0.0, 1.0)) {
+            return;
+        }
+        let frame = self.extras().port_frame.unwrap_or_else(|| crate::orient::OrientedBox { angle: self.bbox_angle, rect: Rect::ZERO }.to_doc());
+        let [xx, yx, xy, yy, _, _] = (a * frame).as_coeffs();
+        let next = Affine::new([xx, yx, xy, yy, 0.0, 0.0]);
+        let mut delta = self.extras().port_segment_delta;
+        if delta.is_none() && (a.determinant() == 0.0 || !next.inverse().is_finite()) {
+            delta = crate::connector::port_segment_delta(self, frame);
+        }
+        let mut extras = self.extras_mut();
+        extras.port_frame = Some(next);
+        extras.port_segment_delta = delta;
+    }
+
     /// Transform geometry and paint, including type path paint, with the requested scaling policy.
     fn transform_scaled(&mut self, a: Affine, sc: &Scaling) {
+        self.transform_port_frame(a);
         self.transform_extras(a, sc);
         // The path the objects are attached to, before it is transformed.
         let on_path_before = self.on_path_data().cloned();

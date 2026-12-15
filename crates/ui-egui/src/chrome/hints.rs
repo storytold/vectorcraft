@@ -102,6 +102,12 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             (" to add a point  |  ", false),
             ("Alt", true),
             (" pressed and let go on its own switches between lines and arcs  |  ", false),
+            ("C", true),
+            (" flips the arc  |  ", false),
+            ("Up/Down", true),
+            (" choose its side  |  ", false),
+            ("Shift+Arrow", true),
+            (" nudges  |  ", false),
             ("Click the first point", true),
             (" to close  |  ", false),
             ("Enter", true),
@@ -193,6 +199,9 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             ("Click", true),
             (" for exact size", false),
         ],
+        vectorcraft_tools::connector::ID => {
+            &[("Drag", true), (" between objects to snap the connector to their anchors  |  ", false), ("Esc", true), (" cancels", false)]
+        }
         "arc" => &[
             ("Drag", true),
             (" to draw  |  ", false),

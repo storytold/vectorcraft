@@ -22,10 +22,10 @@
 //!
 //! OK (Export Cut File) asks where to save and runs `cut.export`; Dry Run (`ui.cutDryRun`) runs
 //! `cut.dryRun`. Send writes the program `cut.export` would write to the connection in the
-//! background, and becomes Cancel Send while it runs; it is a button only, never a command, only the
-//! person at the keyboard starts a send, and the web build has it disabled. OK is refused while a
-//! send runs, and closing the dialog cancels the send and reports how far it got on the status line. OK, Dry Run and Send remember the settings in the preferences, each
-//! machine's tool settings under its id, and choosing a machine loads its tool settings.
+//! background. Cancel Send is available until the connection is closing. Send is a desktop
+//! button started by the person at the keyboard. Export Cut File waits for the send to finish.
+//! Closing the dialog asks the transfer to stop and reports its progress. Export Cut File, Dry Run
+//! and Send remember each machine's settings in preferences, and choosing a machine loads them.
 //!
 //! Read Panel Settings and Write Panel Settings are buttons only too, like Send: only the person at
 //! the keyboard reads or writes a cutter's panel, in the background, and never while a job is being
@@ -74,6 +74,7 @@ const DRY_RUN: &str = "dryRun";
 const SEND: &str = "send";
 /// What a running send is doing: `{stage, sent, total}`.
 const SENDING: &str = "__sending";
+const CLOSING: &str = "closing";
 /// How the last send ended: `{ok, message}`.
 const SENT: &str = "__sent";
 /// The `usbDevice` value that sends to the one connected cutter with the chosen machine's USB ids
@@ -100,6 +101,7 @@ const PANEL: &str = "__panel";
 /// The panel setting rows, which are not remembered.
 const PANEL_KEYS: [&str; 5] = ["panelBladeOffset", "panelForce", "panelQuality", "panelSmoothing", "panelAutoUnroll"];
 /// The `panelBladeOffset` value that leaves the panel's blade offset as it is.
+#[cfg(not(target_arch = "wasm32"))]
 const KEEP: &str = "keep";
 /// Why a panel button pressed by automation reads or writes nothing.
 const PANEL_BY_PERSON: &str = "Only the person at the keyboard can read or write a cutter's panel settings";
@@ -340,9 +342,12 @@ pub(crate) struct Open {
     panel_target: [Option<FieldValue>; 7],
 }
 
-/// What a panel request that ended well brought back.
+/// What a panel request that ended well brought back. The web build starts no panel request, so
+/// there the enum has no variants.
 enum PanelDone {
+    #[cfg(not(target_arch = "wasm32"))]
     Read(vectorcraft_cut::panel::Report),
+    #[cfg(not(target_arch = "wasm32"))]
     Wrote,
 }
 
@@ -767,7 +772,7 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     Ok(Value::Null)
 }
 
-/// Send, or Cancel Send while a send runs. The web build cannot reach a cutter.
+/// Send, or Cancel Send while a transfer can still be stopped.
 fn send_button(fields: &DialogFields) -> FooterButton {
     if cfg!(target_arch = "wasm32") {
         return FooterButton::new(tl!("Send"), DialogRole::Other)
@@ -775,8 +780,13 @@ fn send_button(fields: &DialogFields) -> FooterButton {
             .disabled_reason(tl!("Sending to a cutter needs the desktop app: export the cut file instead."))
             .stays_open(true);
     }
-    let label = if fields.get(SENDING).is_some() { tl!("Cancel Send") } else { tl!("Send") };
-    FooterButton::new(label, DialogRole::Other).stays_open(true)
+    let Some(FieldValue::Json(sending)) = fields.get(SENDING) else {
+        return FooterButton::new(tl!("Send"), DialogRole::Other).stays_open(true);
+    };
+    FooterButton::new(tl!("Cancel Send"), DialogRole::Other)
+        .stays_open(true)
+        .enabled(sending["stage"].as_str() != Some(CLOSING))
+        .disabled_reason(tl!("Closing the connection…"))
 }
 
 /// Remembers the settings of `fields`: the machine and layout, and the tool settings under the machine.
@@ -975,7 +985,9 @@ fn start_send(app: &mut VectorcraftApp) -> Result<(), String> {
 /// request, or injected input) is refused and starts nothing.
 fn send_pressed(app: &mut VectorcraftApp) {
     if let Some(sending) = app.cut_dialog.as_ref().and_then(|o| o.sending.as_ref()) {
-        sending.control.cancel();
+        if sending.control.stage() != vectorcraft_cut::send::Stage::Closing {
+            sending.control.cancel();
+        }
         return;
     }
     if app.automation_is_acting() {
@@ -1003,7 +1015,7 @@ fn show_sending(app: &mut VectorcraftApp) {
         Stage::Waiting => "waiting",
         Stage::FindingMarks => "findingMarks",
         Stage::Sending => "sending",
-        Stage::Closing => "closing",
+        Stage::Closing => CLOSING,
     };
     let Some(result) = ended else {
         let (sent, total) = sending.control.progress();
@@ -1190,7 +1202,9 @@ fn show_panel(app: &mut VectorcraftApp) {
         }
     }
     let state = match result {
+        #[cfg(not(target_arch = "wasm32"))]
         Ok(PanelDone::Wrote) => json!({"ok": true, "action": action}),
+        #[cfg(not(target_arch = "wasm32"))]
         Ok(PanelDone::Read(report)) => {
             let c = report.conditions;
             let mut unread = report.unread;
@@ -1536,7 +1550,7 @@ fn send_ui(ui: &mut egui::Ui, sending: Option<&Value>, sent: Option<&Value>, pre
             "waiting" => tl!("Waiting for the cutter to be ready…").to_string(),
             "findingMarks" => tl!("Waiting for the cutter to find the registration marks…").to_string(),
             "sending" => crate::i18n::fmt(tl!("Sending: {sent} of {total} bytes."), &[("sent", &done.to_string()), ("total", &total.to_string())]),
-            "closing" => tl!("Closing the connection…").to_string(),
+            CLOSING => tl!("Closing the connection…").to_string(),
             _ => tl!("Opening the connection…").to_string(),
         };
         Text::new(stage).show(ui);
