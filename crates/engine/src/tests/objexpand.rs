@@ -2510,6 +2510,29 @@ fn object_expand_reaches_meshes_in_groups_and_blends() {
 }
 
 #[test]
+fn object_expand_reaches_meshes_in_repeats_and_envelopes() {
+    for (command, params, copies) in
+        [("object.repeat.radial", json!({"instances": 3, "radius": 45}), 3), ("object.envelope.makeWithWarp", json!({"style": "arc", "bend": 25}), 1)]
+    {
+        let mut s = session();
+        mesh_square(&mut s, Rect::new(70.0, 70.0, 120.0, 120.0), 1, 1);
+        let root = NodeId(run(&mut s, command, params)["id"].as_u64().unwrap());
+        assert_eq!(meshes(&s), 1, "{command} keeps a live mesh as its source");
+        run(&mut s, "object.expand", json!({"fill": false, "stroke": false}));
+        let expanded = node(&s, root);
+        assert_eq!(expanded.children().unwrap().len(), copies, "{command}");
+        let mut filled_paths = 0;
+        expanded.walk(&mut |child| {
+            if matches!(child.kind, NodeKind::Path { .. }) && matches!(child.appearance.fill_paint(), Paint::Solid { .. }) {
+                filled_paths += 1;
+            }
+        });
+        assert!(filled_paths > copies, "{command} preserves the mesh artwork as flat pieces");
+        assert_eq!(meshes(&s), 0, "{command}");
+    }
+}
+
+#[test]
 fn object_expand_without_object_leaves_a_mesh() {
     let mut s = session();
     let path = run(&mut s, "shape.rectangle", json!({"x": 10, "y": 120, "width": 30, "height": 30}))["id"].as_u64().unwrap();
