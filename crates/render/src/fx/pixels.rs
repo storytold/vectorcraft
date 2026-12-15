@@ -1212,7 +1212,11 @@ impl Renderer {
                     ctx.push_layer(None, Some(blend_mode(fl.blend)), Some(fl.opacity), None, None);
                 }
                 ctx.set_transform(f.view);
-                if paint::set_paint(ctx, &fl.paint, ib, f) {
+                if let vectorcraft_color::Paint::Gradient(g) = &fl.paint
+                    && g.contour().is_some()
+                {
+                    self.draw_contour(ctx, f, g, ig, rule, true);
+                } else if paint::set_paint(ctx, &fl.paint, ib, f) {
                     ctx.set_fill_rule(fill_rule(rule));
                     ctx.fill_path(ig);
                 }

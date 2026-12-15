@@ -423,11 +423,11 @@ impl Exporter<'_> {
                     }
                     // Painted areas get an image of the field, or a diamond's four linear gradients
                     // ([`Self::area`]); elsewhere (gradient slices) the average color stands in.
-                    GradientKind::Freeform | GradientKind::Diamond => {
-                        self.warn(if g.gradient.kind == GradientKind::Diamond {
-                            "diamond gradients in gradient slices are exported as their average color"
-                        } else {
-                            "freeform gradients are exported as their average colour"
+                    GradientKind::Freeform | GradientKind::Diamond | GradientKind::Contour => {
+                        self.warn(match g.gradient.kind {
+                            GradientKind::Diamond => "diamond gradients in gradient slices are exported as their average color",
+                            GradientKind::Contour => "contour paints without an outline are exported as their average color",
+                            _ => "freeform gradients are exported as their average colour",
                         });
                         let n = g.gradient.stops.len().max(1) as f32;
                         let mut acc = [0.0f32; 3];
@@ -546,7 +546,7 @@ impl Exporter<'_> {
         // Not one mixed around the hue wheel: its colors between two stops are not tints or
         // mixes of the stops' inks, so it stays an image.
         gr.method == vectorcraft_color::GradientMethod::Perceptual
-            && gr.kind != GradientKind::Freeform
+            && !matches!(gr.kind, GradientKind::Freeform | GradientKind::Contour)
             && !(fill && gr.dither)
             && (self.one_spot_ink(gr).is_some() || self.device_n_inks_only(gr))
             && gr.fits_ink_tints()
@@ -678,6 +678,56 @@ impl Exporter<'_> {
                 vectorcraft_color::gradient::MAX_SPREAD_RUNS,
                 vectorcraft_color::gradient::MAX_SPREAD_STOPS
             ));
+        }
+    }
+
+    /// Draw a contour gradient image in the path's space, including its outward extent.
+    pub(super) fn contour_image(
+        &mut self,
+        s: &mut Surface,
+        g: &vectorcraft_color::GradientPaint,
+        geometry: &craft_geom::BezPath,
+        even_odd: bool,
+        fill: bool,
+    ) {
+        let [a, b, c, d, _, _] = ctm(s).as_coeffs();
+        let scale = a.hypot(b).max(c.hypot(d)) * self.doc.raster_effects_ppi / 72.0;
+        let Some(mut raster) = vectorcraft_effects::contour::ContourRaster::new(g, geometry, even_odd, scale, fill, &Color::to_rgb) else {
+            self.warn("a contour gradient exceeded the raster limits and was left out");
+            return;
+        };
+        let bounds = raster.bounds;
+        if !super::exporter::writable(s, Affine::IDENTITY, bounds) {
+            self.warn("a contour gradient exceeded the PDF coordinate limits and was left out");
+            return;
+        }
+        self.warn("contour gradients are exported as raster images");
+        self.warn_spot_image(g);
+        let clip = if self.pdf13 {
+            let Some(mask) = raster.coverage_path(128, 65_000) else {
+                self.warn("a contour gradient exceeded the PDF 1.3 clipping limits and was left out");
+                return;
+            };
+            let Some(clip) = super::exporter::to_path(s, &mask) else { return };
+            for pixel in raster.rgba.as_chunks_mut::<4>().0 {
+                pixel[3] = 255;
+            }
+            self.warn("contour gradients have hard raster edges in PDF 1.3");
+            Some(clip)
+        } else {
+            None
+        };
+        let pixels = if self.convert { self.out.pixels() } else { None };
+        let image = crate::images::from_rgba_in(raster.rgba, raster.width.into(), raster.height.into(), self.interpolate, pixels);
+        let (Some(image), Some(size)) = (image, Size::from_wh(bounds.width() as f32, bounds.height() as f32)) else { return };
+        if let Some(clip) = &clip {
+            s.push_clip_path(clip, &krilla::paint::FillRule::NonZero);
+        }
+        s.push_transform(&xf(Affine::translate(bounds.origin().to_vec2())));
+        s.draw_image(image, size);
+        s.pop();
+        if clip.is_some() {
+            s.pop();
         }
     }
 

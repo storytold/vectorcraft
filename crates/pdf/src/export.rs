@@ -80,6 +80,8 @@ pub(crate) struct Exporter<'a> {
     lab_spots: Vec<(String, vectorcraft_color::cms::Lab)>,
     /// Images may ask viewers to smooth them (not in PDF/A).
     interpolate: bool,
+    /// PDF 1.3 page images must be opaque. Raster edge coverage uses a clipping path.
+    pdf13: bool,
     /// Conic gradients may be written as sweep shadings, whose PostScript calculator functions
     /// PDF/A forbids; otherwise they are drawn as images ([`Self::area_paint`]).
     sweeps: bool,

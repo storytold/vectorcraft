@@ -673,7 +673,7 @@ impl Exporter<'_> {
                     }
                     self.warn_raster(&fl.effects, || "fills".into());
                     self.overprinting(s, fl.overprint, &fl.paint, |ex, s| {
-                        if ex.area(s, &path, rule(r), &fl.paint, (fl.opacity, fl.blend), bounds, bounds, true) {
+                        if ex.area(s, (&path, bp), rule(r), &fl.paint, (fl.opacity, fl.blend), bounds, bounds, true) {
                             ex.warn_mesh_ink_loss(n);
                             return;
                         }
@@ -781,7 +781,7 @@ impl Exporter<'_> {
     pub(super) fn area(
         &mut self,
         s: &mut Surface,
-        clip: &Path,
+        (clip, geometry): (&Path, &BezPath),
         rule: krilla::paint::FillRule,
         p: &Paint,
         transparency: (f32, BlendMode),
@@ -807,6 +807,14 @@ impl Exporter<'_> {
             s.set_fill(Some(Fill { paint, opacity: norm(opacity), rule }));
             s.draw_path(clip);
             s.set_fill(None);
+        } else if let Paint::Gradient(g) = p
+            && g.contour().is_some()
+        {
+            if opacity < 1.0 {
+                s.push_opacity(norm(opacity));
+                pushes += 1;
+            }
+            self.contour_image(s, g, geometry, rule == krilla::paint::FillRule::EvenOdd, fill);
         } else {
             s.push_clip_path(clip, &rule);
             pushes += 1;
@@ -855,7 +863,16 @@ impl Exporter<'_> {
             let region = stroke::outline_region(&craft_geom::PathData::from_bezpath(bp), r, st).to_bezpath();
             if let Some(clip) = to_path(s, &region) {
                 let area = region.bounding_box();
-                self.area(s, &clip, krilla::paint::FillRule::NonZero, &st.paint, (st.opacity, st.blend), st.paint_bounds(bounds), area, false);
+                self.area(
+                    s,
+                    (&clip, &region),
+                    krilla::paint::FillRule::NonZero,
+                    &st.paint,
+                    (st.opacity, st.blend),
+                    st.paint_bounds(bounds),
+                    area,
+                    false,
+                );
             }
             return;
         }

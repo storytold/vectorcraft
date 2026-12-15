@@ -1624,6 +1624,27 @@ fn a_plate_leaves_out_an_overprinting_image_without_its_ink() {
     assert!(body(true, false).contains("image"), "{}", body(true, false));
 }
 
+#[test]
+fn a_contour_gradient_leaves_its_zero_ink_cells_clear_only_when_overprinting() {
+    let page = |overprint| {
+        let mut d = doc_with(|d| {
+            let stops = [GradientStop::new(0.0, Color::WHITE), GradientStop::new(0.4, Color::WHITE), GradientStop::new(1.0, Color::BLACK)];
+            let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Contour, stops.to_vec()))));
+            let shape = shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0));
+            let mut node = path(d, shape, paint, Paint::None, 0.0);
+            if let Some(AppearanceItem::Fill(fill)) = node.appearance.items.first_mut() {
+                fill.overprint = overprint;
+            }
+            vec![node]
+        });
+        d.setup.discard_white_overprint = false;
+        let o = EpsOptions { level: Level::Three, ..opts(&d) };
+        crate::scene::Scene::new(&d, &o).on_plate(true).run().body
+    };
+    assert!(page(true).contains("/ImageType 4"), "the plate's zero-ink cells are keyed out");
+    assert!(!page(false).contains("/ImageType 4"), "the same cells knock out without overprint");
+}
+
 /// With Discard White Overprint on, an overprinting colorized image in a tint of a spot ink whose
 /// color is white still overprints: it is written as that ink, which is not paper white.
 #[test]

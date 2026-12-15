@@ -8,7 +8,7 @@ use craft_svg::tree::draw::resvg;
 use std::sync::Arc;
 
 use craft_geom::{Affine, Rect, shapes};
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::{Color, ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::{Appearance, Document, Node, NodeKind, PatternDef, Symbol};
 use vectorcraft_svg::{ExportOptions, editing, export, export_full, import};
@@ -41,6 +41,43 @@ fn instance(d: &mut Document, symbol: &str, xf: Affine) -> Node {
     let l = d.layers[0].id;
     d.insert(Some(l), usize::MAX, n.clone()).unwrap();
     n
+}
+
+#[test]
+fn scaling_a_symbol_does_not_scale_its_contour_gradient_distance_in_svg() {
+    let transform = Affine::translate((60.0, 60.0)) * Affine::scale(2.0);
+    let mut d = symbol_doc(0.0, &[transform]);
+    let gradient = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::BLACK)]);
+    let settings = ContourGradient { direction: ContourDirection::Outward, distance: 12.0 };
+    let paint = GradientPaint { contour: Some(settings), ..GradientPaint::new(gradient) };
+    *Arc::make_mut(&mut d.symbols[0].art).appearance = Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0);
+    let svg = export(&d, &ExportOptions::default());
+    let readback = resvg_render(&svg, 200, 120);
+    let canvas = render_artboard(&d);
+    for image in [&canvas, &readback] {
+        assert!(image.over_white(32, 60)[0] < 30, "paint reaches eight points outside the placed path");
+        assert!(image.over_white(24, 60)[0] > 245, "paint stops before sixteen points outside the placed path");
+    }
+}
+
+#[test]
+fn scaling_a_symbol_keeps_the_contour_gradient_distance_in_its_mask() {
+    let mut d = Document::new(120.0, 120.0);
+    let outer = shapes::rectangle(Rect::new(-20.0, -20.0, 20.0, 20.0));
+    let mut art = Node::path(d.alloc_id(), outer, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let gradient = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, Color::WHITE)]);
+    let contour = Some(ContourGradient { direction: ContourDirection::Outward, distance: 12.0 });
+    let paint = Paint::Gradient(Box::new(GradientPaint { contour, ..GradientPaint::new(gradient) }));
+    let outline = shapes::rectangle(Rect::new(-10.0, -10.0, 10.0, 10.0));
+    let shape = Node::path(d.alloc_id(), outline, Appearance::basic(paint, Paint::None, 0.0));
+    art.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(shape, true)));
+    d.symbols.push(Symbol { dynamic: false, name: "Masked".into(), art: Arc::new(art) });
+    instance(&mut d, "Masked", Affine::translate((60.0, 60.0)) * Affine::scale(2.0));
+    let svg = export(&d, &ExportOptions::default());
+    for image in [render_artboard(&d), resvg_render(&svg, 120, 120)] {
+        assert!(image.over_white(32, 60)[0] < 30, "the mask includes the first eight points outside its shape");
+        assert!(image.over_white(24, 60)[0] > 245, "the mask stays clear sixteen points outside its shape");
+    }
 }
 
 #[test]

@@ -5,8 +5,8 @@ use std::borrow::Cow;
 use kurbo::{Affine, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 
-use crate::Color;
 use crate::freeform::Freeform;
+use crate::{Color, ContourGradient};
 
 mod spread;
 pub use spread::{MAX_SPREAD_LEVEL, MAX_SPREAD_RUNS, MAX_SPREAD_STOPS, Padded};
@@ -26,13 +26,15 @@ pub enum GradientKind {
     /// half-diagonal is the vector (a diamond when the vector is level), stretched across the
     /// vector by `aspect` (see [`GradientGeom::diamond_frame`]).
     Diamond,
+    /// Stops run a fixed distance in or out from the outline of the painted geometry.
+    Contour,
 }
 
 impl GradientKind {
     /// Every kind, in the order the Gradient panel lists them.
-    pub const ALL: [GradientKind; 5] =
-        [GradientKind::Linear, GradientKind::Radial, GradientKind::Conic, GradientKind::Diamond, GradientKind::Freeform];
-    /// Parse a kind name (`linear`, `radial`, `conic`, `diamond`, `freeform`; any case). `angle`
+    pub const ALL: [GradientKind; 6] =
+        [GradientKind::Linear, GradientKind::Radial, GradientKind::Conic, GradientKind::Diamond, GradientKind::Freeform, GradientKind::Contour];
+    /// Parse a kind name (`linear`, `radial`, `conic`, `diamond`, `freeform`, `contour`; any case). `angle`
     /// and `conical` also mean conic.
     pub fn parse(s: &str) -> Option<Self> {
         if s.eq_ignore_ascii_case("angle") || s.eq_ignore_ascii_case("conical") {
@@ -47,6 +49,7 @@ impl GradientKind {
             GradientKind::Freeform => "Freeform",
             GradientKind::Conic => "Conic",
             GradientKind::Diamond => "Diamond",
+            GradientKind::Contour => "Contour",
         }
     }
     /// Is it placed by a center (`start`) and an extent around it (radial, conic and diamond),
@@ -468,7 +471,7 @@ impl Gradient {
     /// stops more than once: a linear, radial, conic or diamond gradient with stops that repeats or
     /// reflects? One without stops paints as one that pads.
     pub fn is_spread(&self) -> bool {
-        !self.spread.is_pad() && self.kind != GradientKind::Freeform && !self.stops.is_empty()
+        !self.spread.is_pad() && !matches!(self.kind, GradientKind::Freeform | GradientKind::Contour) && !self.stops.is_empty()
     }
     /// The spread and count as the gradient paints them: Pad and 1 for one that pads (whatever
     /// count it keeps) and for a freeform one, else its spread and [`Self::repeat_count`]. Equal
@@ -1368,11 +1371,18 @@ pub struct GradientPaint {
     /// the object's box each render, coloured along the stops).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub freeform: Option<Freeform>,
+    /// Distance and direction for a contour gradient, independent of any gradient vector.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contour: Option<ContourGradient>,
 }
 
 impl GradientPaint {
     pub fn new(gradient: Gradient) -> Self {
-        Self { gradient, geom: None, angle: 0.0, swatch: None, freeform: None }
+        Self { gradient, geom: None, angle: 0.0, swatch: None, freeform: None, contour: None }
+    }
+    /// The contour settings of a contour paint, with defaults for a swatch or an unplaced paint.
+    pub fn contour(&self) -> Option<ContourGradient> {
+        (self.gradient.kind == GradientKind::Contour).then(|| self.contour.unwrap_or_default())
     }
     /// The freeform gradient drawn on box `bounds`: its own points, else the automatic ones
     /// (fitted to the box: [`Freeform::auto`] without a shape to keep them inside).
@@ -1409,12 +1419,17 @@ impl GradientPaint {
     /// Is the gradient placed in its paint's space (its vector, and a freeform gradient's points),
     /// rather than fitted to the object's box on each render?
     pub fn is_placed(&self) -> bool {
-        self.geom.is_some() && (self.gradient.kind != GradientKind::Freeform || self.has_freeform_points())
+        self.geom.is_some()
+            && self.gradient.kind != GradientKind::Contour
+            && (self.gradient.kind != GradientKind::Freeform || self.has_freeform_points())
     }
     /// Fix an unplaced gradient (geom None) to its fit on `bounds`, so it can follow transforms
     /// that refitting wouldn't reproduce (rotation, shear, non-uniform scale, warps).
     /// Freeform gradients get their automatic points.
     pub fn pin(&mut self, bounds: Rect) {
+        if self.gradient.kind == GradientKind::Contour {
+            return;
+        }
         if self.geom.is_none() {
             self.geom = Some(self.resolve(bounds));
         }
@@ -1444,7 +1459,9 @@ impl GradientPaint {
     /// hue wheel (its colours don't mix linearly between the stops, as SVG's and PDF's gradients
     /// do)?
     pub fn draws_as_pixels(&self, fill: bool) -> bool {
-        self.gradient.kind == GradientKind::Freeform || (fill && self.gradient.dither) || !self.gradient.method.is_classic()
+        matches!(self.gradient.kind, GradientKind::Freeform | GradientKind::Contour)
+            || (fill && self.gradient.dither)
+            || !self.gradient.method.is_classic()
     }
     /// A linear, radial, conic or diamond gradient placed on box `bounds` as a `cols` × `rows` grid of
     /// unpremultiplied RGBA8 pixels over `area`, row by row, each sampled at its centre (colours

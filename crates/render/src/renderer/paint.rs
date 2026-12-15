@@ -65,7 +65,11 @@ impl Renderer {
                         ctx.push_layer(None, Some(blend_mode(fl.blend)), Some(fl.opacity), None, None);
                     }
                     ctx.set_transform(f.view);
-                    if paint::set_fill_paint(ctx, &fl.paint, bounds, f) {
+                    if let vectorcraft_color::Paint::Gradient(g) = &fl.paint
+                        && g.contour().is_some()
+                    {
+                        self.draw_contour(ctx, f, g, bp, rule, true);
+                    } else if paint::set_fill_paint(ctx, &fl.paint, bounds, f) {
                         self.fold_alpha(ctx, f.ink, &fl.paint);
                         ctx.set_fill_rule(fill_rule(rule));
                         ctx.fill_path(bp);
@@ -132,6 +136,23 @@ impl Renderer {
             std::borrow::Cow::Owned(solid) => (solid, None),
             std::borrow::Cow::Borrowed(st) => (*st, chars),
         };
+        if let vectorcraft_color::Paint::Gradient(g) = &st.paint
+            && g.contour().is_some()
+        {
+            let region = effects::stroke::outline_region(&craft_geom::PathData::from_bezpath(bp), rule, st).to_bezpath();
+            let opacity = st.opacity * self.alpha;
+            let layered = opacity < 1.0 || st.blend != vectorcraft_color::BlendMode::Normal;
+            if layered {
+                ctx.set_transform(Affine::IDENTITY);
+                ctx.push_layer(None, Some(blend_mode(st.blend)), Some(opacity), None, None);
+            }
+            ctx.set_transform(f.view * xf);
+            self.draw_contour(ctx, f, g, &region, FillRule::NonZero, false);
+            if layered {
+                ctx.pop_layer();
+            }
+            return;
+        }
         let pieces = effects::stroke::stroke_pieces(bp, st);
         // The line and its heads overlap: they take the opacity once, in one layer, instead of
         // each folding it into its paint.

@@ -31,6 +31,88 @@ fn fill_gradient(s: &Session, id: NodeId) -> GradientPaint {
 }
 
 #[test]
+fn contour_gradient_creation_requires_an_opt_in_and_keeps_valid_geometry() {
+    let mut s = session();
+    let id = rect(&mut s, 60.0, 60.0, 90.0, 90.0);
+    let gradient = json!({"kind": "contour", "contour": {"direction": "outward", "distance": 14.0}});
+    let params = json!({"gradient": gradient});
+    for command in ["paint.setFill", "paint.setStroke"] {
+        assert!(s.execute(command, &params).is_err(), "{command} must respect the preference");
+    }
+    assert!(s.execute("paint.editGradient", &gradient).is_err());
+    s.execute("prefs.set", &json!({"key": "showContourGradient", "value": true})).unwrap();
+    s.execute("paint.setFill", &params).unwrap();
+    let before = fill_gradient(&s, id);
+    let visible = node(&s, id).visual_bounds().unwrap();
+    assert!(visible.width() > node(&s, id).geometric_bounds().unwrap().width());
+    assert!(s.execute("paint.editGradient", &json!({"contour": {"distance": 0}})).is_err());
+    assert_eq!(fill_gradient(&s, id), before);
+    s.execute("paint.setFill", &json!({"defaultsOnly": true, "color": "#ff0000"})).unwrap();
+    let default = s.paint.fill.clone();
+    s.execute("paint.editGradient", &json!({"id":id.0,"contour": {"direction": "inward"}})).unwrap();
+    assert_eq!(s.paint.fill, default, "geometry edits target the contour without changing the drawing default");
+    let readback = vectorcraft_tools::params::gradient_params(&fill_gradient(&s, id));
+    assert_eq!(readback["contour"], json!({"direction": "inward", "distance": 14.0}));
+    assert!(node(&s, id).visual_bounds().unwrap().width() < visible.width());
+    let bytes = vectorcraft_format::save(&s.doc().unwrap().doc, false);
+    let opened = vectorcraft_format::load(&bytes).unwrap();
+    assert_eq!(opened.node(id).unwrap().appearance.fill_paint(), node(&s, id).appearance.fill_paint());
+    assert!(s.execute("object.expand", &json!({"object": false, "fill": true, "stroke": false})).unwrap_err().to_string().contains("Contour"));
+    assert_eq!(opened.node(id).unwrap().appearance.fill_paint(), node(&s, id).appearance.fill_paint());
+}
+
+#[test]
+fn a_contour_drawing_default_leaves_selected_vector_gradient_edits_available() {
+    let mut s = session();
+    let id = rect(&mut s, 60.0, 60.0, 90.0, 90.0);
+    s.execute("paint.setFill", &json!({"gradient": {"kind": "linear"}})).unwrap();
+    s.execute("prefs.set", &json!({"key": "showContourGradient", "value": true})).unwrap();
+    s.execute("paint.setFill", &json!({"defaultsOnly": true, "gradient": {"kind": "contour"}})).unwrap();
+    let default = s.paint.fill.clone();
+    s.execute("paint.editGradient", &json!({"id": id.0, "angle": 40.0, "spread": "repeat"})).unwrap();
+    let gradient = fill_gradient(&s, id);
+    assert_eq!(gradient.angle, 40.0);
+    assert!(gradient.gradient.is_spread());
+    assert_eq!(s.paint.fill, default);
+}
+
+#[test]
+fn contour_gradient_exports_write_an_image_and_report_the_conversion() {
+    let mut s = session();
+    rect(&mut s, 60.0, 60.0, 90.0, 90.0);
+    s.execute("prefs.set", &json!({"key": "showContourGradient", "value": true})).unwrap();
+    s.execute("paint.editGradient", &json!({"kind": "contour", "contour": {"direction": "outward", "distance": 14.0}})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let (xml, warnings) = vectorcraft_svg::export_with_report(doc, &vectorcraft_svg::ExportOptions::default());
+    assert!(xml.contains("<image"), "{xml}");
+    assert!(warnings.iter().any(|w| w.contains("contour gradients")), "{warnings:?}");
+    let raster = vectorcraft_svg::import(&xml).unwrap();
+    let mut image = false;
+    raster.walk(|n| image |= matches!(n.kind, vectorcraft_doc::NodeKind::Image(_)));
+    assert!(image, "SVG import reads back the exported image");
+
+    for (command, options) in [
+        ("document.exportPdf", json!({})),
+        ("document.exportPdf", json!({"compatibility":"1.3"})),
+        ("document.exportEps", json!({"previewFormat":"none", "thumbnails": false})),
+    ] {
+        let out = s.execute(command, &options).unwrap();
+        let warnings = out["warnings"].as_array().unwrap();
+        assert!(warnings.iter().any(|w| w.as_str().is_some_and(|w| w.contains("contour gradients"))), "{command}: {warnings:?}");
+        let bytes = vectorcraft_format::base64_decode(out["dataBase64"].as_str().unwrap()).unwrap();
+        if command == "document.exportPdf" {
+            let readback = vectorcraft_pdf::import(&bytes).unwrap();
+            let mut image = false;
+            readback.walk(|n| image |= matches!(n.kind, vectorcraft_doc::NodeKind::Image(_)));
+            assert!(image, "PDF import reads back the exported image");
+        } else {
+            let marker = b"/ImageType";
+            assert!(bytes.windows(marker.len()).any(|w| w == marker), "EPS should include a contour image");
+        }
+    }
+}
+
+#[test]
 fn new_gradient_defaults_follow_the_cmyk_document_mode() {
     for kind in ["linear", "radial", "conic", "diamond", "freeform"] {
         let mut s = Session::new();

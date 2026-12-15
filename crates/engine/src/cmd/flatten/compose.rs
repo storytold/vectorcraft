@@ -73,6 +73,10 @@ fn smooth(b: BlendMode) -> bool {
     matches!(b, BlendMode::Normal | BlendMode::Multiply | BlendMode::Screen | BlendMode::Exclusion)
 }
 
+fn has_outward_contour(n: &Node) -> bool {
+    n.appearance.items.iter().any(|i| i.visible() && i.opacity() > 0.0 && i.paint().contour_outset() > 0.0)
+}
+
 /// Paths where gradient art contributes, retaining clips before growing each path by its
 /// enclosing effects. A distant solid sibling must not enlarge these warning extents.
 fn gradient_paths(n: &Node) -> Vec<PathData> {
@@ -83,6 +87,7 @@ fn gradient_paths(n: &Node) -> Vec<PathData> {
         || n.appearance.items.iter().any(|i| i.visible() && i.opacity() > 0.0 && matches!(i.paint(), Paint::Gradient(_)));
     if own {
         if !has_effects(n)
+            && !has_outward_contour(n)
             && let Some((path, rule)) = node_path(n)
         {
             // Warning geometry follows the painted area, including a stroke's holes. The
@@ -295,7 +300,8 @@ impl Builder {
                 let paint = first.clip_paint();
                 paint.fill.is_some() || paint.stroke.is_some()
             });
-        let body = if masked(n) || has_effects(n) || painted_clip {
+        // An outward contour contributes past the original path used by the vector arrangement.
+        let body = if masked(n) || has_effects(n) || painted_clip || has_outward_contour(n) {
             let shape = self.shape(shapes::rectangle(reach(n)?), FillRule::NonZero, Kind::Other)?;
             let paths = gradient_paths(n);
             self.gradient_art[shape] = !paths.is_empty();

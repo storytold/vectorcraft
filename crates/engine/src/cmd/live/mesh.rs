@@ -98,6 +98,12 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
                     continue;
                 }
                 match n.appearance.fill_paint() {
+                    Paint::Gradient(g) if g.contour().is_some() => {
+                        let e = bad(C, "a contour gradient cannot become a gradient mesh");
+                        skipped.push(json!({"id": id.0, "reason": e.to_string()}));
+                        refused.get_or_insert(e);
+                        continue;
+                    }
                     // The points take the colours the gradient paints there.
                     Paint::Gradient(g) => {
                         path.bounds().and_then(|b| GradientMesh::for_path_shaded(&path, rows, cols, &*gradient_sampler(&g, b, d), app, highlight))

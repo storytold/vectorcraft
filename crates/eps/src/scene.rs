@@ -799,6 +799,7 @@ impl<'a> Scene<'a> {
                 push_path(&mut self.body, bp);
                 self.body.push_str(fill_op(rule));
             }
+            Paint::Gradient(g) if g.contour().is_some() => self.contour_image(g, bp, rule, overprint),
             _ => {
                 self.line("q");
                 push_path(&mut self.body, bp);
@@ -862,14 +863,14 @@ impl<'a> Scene<'a> {
         let paint_bounds = st.paint_bounds(bounds);
         let area_paint = match &st.paint {
             Paint::Pattern { .. } => true,
-            Paint::Gradient(g) => g.gradient.kind == GradientKind::Freeform,
+            Paint::Gradient(g) => matches!(g.gradient.kind, GradientKind::Freeform | GradientKind::Contour),
             _ => false,
         };
         if area_paint {
             // The area the stroke paints, as Outline Stroke makes it, painted with the pattern's
             // tiles or the freeform's image.
             let region = stroke::outline_region(&PathData::from_bezpath(bp), rule, st).to_bezpath();
-            self.fill(&region, FillRule::NonZero, &st.paint, paint_bounds, overprint);
+            self.fill(&region, FillRule::NonZero, &st.paint.stroke_as_fill(), paint_bounds, overprint);
             return;
         }
         let w = stroke::for_writer(bp, st);
@@ -1738,6 +1739,52 @@ impl<'a> Scene<'a> {
     }
 
     // ---------- images ----------
+
+    fn contour_image(&mut self, g: &GradientPaint, path: &BezPath, rule: FillRule, overprint: bool) {
+        let scale = self.doc.raster_effects_ppi / 72.0;
+        let Some(mut raster) = vectorcraft_effects::contour::ContourRaster::new(g, path, rule == FillRule::EvenOdd, scale, true, &Color::to_rgb)
+        else {
+            self.warn("a contour gradient exceeded the raster limits and was left out");
+            return;
+        };
+        let b = raster.bounds;
+        let place = Affine::translate(b.origin().to_vec2()) * Affine::scale_non_uniform(b.width(), b.height());
+        if !invertible(place) {
+            return;
+        }
+        self.warn("contour gradients are exported as raster images");
+        if g.gradient.stops.iter().any(|s| s.swatch.as_deref().and_then(|name| self.doc.swatch(name)).is_some_and(|w| w.spot)) {
+            self.warn("contour gradients are exported without their spot inks");
+        }
+        if self.plate && overprint {
+            for [r, g, b, a] in raster.rgba.as_chunks_mut::<4>().0 {
+                let alpha = u16::from(*a);
+                let clear = |v| (255 - u16::from(v)) * alpha < 128;
+                if clear(*r) && clear(*g) && clear(*b) {
+                    *a = 0;
+                }
+            }
+        }
+        let Some(image) = self.encode_image(&raster.rgba, raster.width.into(), raster.height.into()) else { return };
+        // Level 2 has no transparent image color. Clip out completely clear cells so a contour's
+        // rectangular image never puts down paper in the corners or through a hole.
+        if self.o.level == Level::Two {
+            let max_edges = self.max_body.saturating_sub(self.size()).saturating_sub(image.inline_len) / 12;
+            let Some(mask) = raster.coverage_path(1, max_edges) else {
+                self.warn(TOO_LARGE);
+                return;
+            };
+            if mask.elements().is_empty() {
+                return;
+            }
+            self.line("q");
+            self.clip_path(&mask, FillRule::NonZero);
+            self.place_field(image, place);
+            self.line("Q");
+        } else {
+            self.place_field(image, place);
+        }
+    }
 
     /// Paint all of `area` with an image of freeform gradient `g` placed on `bounds`, sampled at
     /// the document's raster effects resolution (at most [`MAX_FIELD_PX`] a side).

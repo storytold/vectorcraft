@@ -156,7 +156,7 @@ fn measured_in(drawn: &Drawn, n: &Node, a: Affine, m: Measure) -> Option<Rect> {
         && let Some(r) = text_ink_in(t, a)
     {
         // The fills' and characters' strokes paint around the glyphs, as in `Node::visual_bounds`.
-        let o = if m.preview { n.appearance.outset().max(t.char_stroke_outset()) } else { 0.0 };
+        let o = if m.preview { n.appearance.outset().max(t.char_paint_outset()) } else { 0.0 };
         return Some(r.inflate(o, o));
     }
     match (m.preview, a == Affine::IDENTITY) {

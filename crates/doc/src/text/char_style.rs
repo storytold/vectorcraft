@@ -802,11 +802,12 @@ impl CharStyle {
         if !self.has_stroke() {
             return 0.0;
         }
-        match self.stroke_align {
+        let reach = match self.stroke_align {
             StrokeAlign::Center => self.stroke_width / 2.0,
             StrokeAlign::Outside => self.stroke_width,
             StrokeAlign::Inside => 0.0,
-        }
+        };
+        reach + self.stroke.contour_outset()
     }
     /// The character fill as a fill layer, overprinting as the characters do.
     fn fill_layer(&self) -> FillLayer {

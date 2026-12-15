@@ -64,6 +64,7 @@ fn node_appearances(n: &Node) -> impl Iterator<Item = &vectorcraft_doc::Appearan
 
 impl Reuse {
     const NONE: Self = Self { moves: false, turns: false, scales: false };
+    const RIGID: Self = Self { moves: true, turns: true, scales: false };
 
     /// What a def of symbol art `art` stands for, in `doc`. `find` finds the symbol of each
     /// instance in it by name.
@@ -89,6 +90,10 @@ impl Reuse {
                 (self.turns, self.scales) = (false, false);
             }
             for i in &ap.items {
+                if i.visible() && matches!(i.paint(), Paint::Gradient(g) if g.contour().is_some()) {
+                    // A baked raster would scale the distance along with the geometry.
+                    self.scales = false;
+                }
                 if let AppearanceItem::Stroke(s) = i
                     && s.visible
                     && !s.paint.is_none()
@@ -138,6 +143,16 @@ impl Reuse {
         let rigid = (a * a + b * b - 1.0).abs() < EPS && (c * c + d * d - 1.0).abs() < EPS && (a * c + b * d).abs() < EPS;
         if rigid { self.turns } else { self.scales }
     }
+}
+
+fn contour_art(n: &Node) -> bool {
+    let contour = |p: &Paint| matches!(p, Paint::Gradient(g) if g.contour().is_some());
+    let mut used = false;
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+        used |= node_appearances(n).any(|ap| ap.items.iter().any(|i| i.visible() && contour(i.paint())))
+            || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| contour(&r.style.fill) || contour(&r.style.stroke)));
+    });
+    used
 }
 
 /// Are `children` the pieces of a raster mesh warp ([`vectorcraft_doc::live::mesh_warp_image`]):
@@ -289,7 +304,14 @@ impl Writer<'_> {
             match (it, plan) {
                 (AppearanceItem::Fill(f), _) => {
                     let blend = (f.blend != BlendMode::Normal).then(|| ("mix-blend-mode", blend_css(f.blend).to_string()));
-                    if let (Some(g), Some(b)) = (pixel_gradient(&f.paint, true), bounds) {
+                    if let Paint::Gradient(g) = &f.paint
+                        && g.contour().is_some()
+                    {
+                        p.extend((f.opacity < 1.0).then(|| ("opacity", fmt_num(f.opacity as f64, 3))));
+                        p.extend(blend);
+                        let bp = bp.get_or_insert_with(|| doc_path(paths));
+                        self.contour_image(g, bp, rule == FillRule::EvenOdd, &p, true);
+                    } else if let (Some(g), Some(b)) = (pixel_gradient(&f.paint, true), bounds) {
                         p.extend((f.opacity < 1.0).then(|| ("opacity", fmt_num(f.opacity as f64, 3))));
                         p.extend(blend);
                         let d = path_data(self).to_string();
@@ -317,6 +339,15 @@ impl Writer<'_> {
                     }
                     self.depth -= 1;
                     self.line("</g>");
+                }
+                (AppearanceItem::Stroke(s), Some(StrokePlan::Written(_))) if matches!(&s.paint, Paint::Gradient(g) if g.contour().is_some()) => {
+                    if let Paint::Gradient(g) = &s.paint {
+                        p.extend((s.opacity < 1.0).then(|| ("opacity", fmt_num(s.opacity as f64, 3))));
+                        p.extend((s.blend != BlendMode::Normal).then(|| ("mix-blend-mode", blend_css(s.blend).into())));
+                        let bp = bp.get_or_insert_with(|| doc_path(paths));
+                        let region = stroke::outline_region(&PathData::from_bezpath(bp), rule, s).to_bezpath();
+                        self.contour_image(g, &region, false, &p, false);
+                    }
                 }
                 (AppearanceItem::Stroke(s), Some(StrokePlan::Written(w))) => {
                     let d = w.side.map_or("", |_| path_data(self));
@@ -1140,12 +1171,20 @@ impl Writer<'_> {
                     // paints and unlinked masks left in place as on the canvas.
                     let mut art = vectorcraft_brush::instance_art(&sym.art, n);
                     let moved = self.instance_xf * *xf;
-                    if moved.determinant().abs() > 1e-12 {
-                        pin_to_page(&mut art, moved.inverse());
-                    }
                     let saved = (self.xf, self.instance_xf);
                     self.xf = saved.0 * *xf;
                     self.instance_xf = moved;
+                    if moved.determinant().abs() > 1e-12 {
+                        if !Reuse::RIGID.allows(moved) && contour_art(&art) {
+                            // Work in placed coordinates, as on the canvas. Scaling an image
+                            // baked in the definition's coordinates would also scale its falloff.
+                            art.transform(moved, false);
+                            self.xf *= moved.inverse();
+                            self.instance_xf = Affine::IDENTITY;
+                        } else {
+                            pin_to_page(&mut art, moved.inverse());
+                        }
+                    }
                     self.line(&format!("<g{id}{a}>"));
                     self.depth += 1;
                     // The symbol's art is the instance's own picture, outside any knockout around it.

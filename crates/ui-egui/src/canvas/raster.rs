@@ -147,6 +147,7 @@ pub(crate) struct KeptFrame {
 /// A frame the render worker finished.
 pub(crate) struct WorkerFrame {
     pub(crate) img: vectorcraft_render::Rendered<Vec<u32>>,
+    pub(crate) contour_fallback: bool,
     /// [`vectorcraft_render::FrameStats::moved`] of the renders that made the frame.
     pub(crate) moved: usize,
     /// The frame holds pixels copied from the last frame.
@@ -166,6 +167,7 @@ pub(crate) struct WorkerFrame {
 /// of the art around an isolated group changes every pixel of the frame (#11360).
 pub(crate) struct IsolationFrame {
     texture: egui::TextureHandle,
+    contour_fallback: bool,
     key: CacheKey,
     shown: (std::sync::Arc<vectorcraft_doc::Document>, vectorcraft_render::RenderOptions),
     last_ms: f64,
@@ -181,6 +183,7 @@ impl IsolationFrame {
     fn of(canvas: &crate::CanvasCache) -> Option<Self> {
         Some(IsolationFrame {
             texture: canvas.texture.clone()?,
+            contour_fallback: canvas.contour_fallback,
             key: canvas.key.clone()?,
             shown: canvas.shown.clone()?,
             last_ms: canvas.last_ms,
@@ -195,6 +198,7 @@ impl IsolationFrame {
     /// Shows this frame on `canvas`.
     fn show(self, canvas: &mut crate::CanvasCache) {
         canvas.texture = Some(self.texture);
+        canvas.contour_fallback = self.contour_fallback;
         canvas.key = Some(self.key);
         canvas.shown = Some(self.shown);
         canvas.last_ms = self.last_ms;
@@ -333,7 +337,7 @@ fn composed_frame(
         let view = Affine::translate((-f64::from(x0), -f64::from(y0))) * job.view;
         let part = r.render(&job.doc, x1 - x0, y1 - y0, view, &job.opts);
         // A part that left stacks for a later frame would keep their wrong pixels in the next pans.
-        if r.stats.view_sized > 0 || r.stats.stacks_deferred > 0 {
+        if r.stats.view_sized > 0 || r.stats.stacks_deferred > 0 || r.stats.contour_fallbacks > 0 {
             return None;
         }
         moved += r.stats.moved;
@@ -376,10 +380,12 @@ pub(crate) fn render_job(r: &mut vectorcraft_render::Renderer, kept: &mut Option
     let view_sized = !reused && r.stats.view_sized > 0;
     // A copied frame's parts leave no stacks for later ([`composed_frame`]).
     let deferred = !reused && r.stats.stacks_deferred > 0;
+    let contour_fallback = !reused && r.stats.contour_fallbacks > 0;
     let keeps = job.may_keep
         && moved == 0
         && r.stats.view_sized == 0
         && !deferred
+        && !contour_fallback
         && img.pixels.len().saturating_mul(4) <= MAX_KEPT_BYTES
         && (img.width, img.height) == (job.w, job.h);
     *kept = keeps.then(|| KeptFrame {
@@ -392,7 +398,7 @@ pub(crate) fn render_job(r: &mut vectorcraft_render::Renderer, kept: &mut Option
     let width = img.width;
     crate::display_profile::convert_over(job.display.as_deref(), bytemuck::cast_slice_mut(&mut img.pixels), width, job.view, job.key.over());
     r.set_stack_budget(u64::MAX);
-    WorkerFrame { img, moved, reused, view_sized, deferred }
+    WorkerFrame { img, contour_fallback, moved, reused, view_sized, deferred }
 }
 
 /// [`vectorcraft_render::Renderer::set_stack_budget`] for a frame of the canvas, which draws again:
@@ -793,6 +799,7 @@ fn show_worker_frame(app: &mut VectorcraftApp, ctx: &egui::Context, done: crate:
     if done.key.doc != key_doc || !not_older || done.key.color != color_key() {
         return;
     }
+    report_contour_fallback(app, done.key.doc, done.contour_fallback);
     upload(app, ctx, done.img, done.key.pixel.is_some());
     if let Some(d) = app.session.documents().iter().find(|d| d.uid as usize == done.key.doc) {
         d.plugin_effects.first_view_done();
@@ -811,6 +818,14 @@ fn show_worker_frame(app: &mut VectorcraftApp, ctx: &egui::Context, done: crate:
     app.canvas.whole_frames = done.view_sized;
     app.canvas.view_sized_bounds = None;
     app.canvas.patch_renderer = None;
+}
+
+fn report_contour_fallback(app: &mut VectorcraftApp, doc: usize, fallback: bool) {
+    let same_doc = app.canvas.key.as_ref().is_some_and(|key| key.doc == doc);
+    if fallback && (!app.canvas.contour_fallback || !same_doc) {
+        app.status("A contour gradient exceeded the raster limits. The canvas displays its first color stop.");
+    }
+    app.canvas.contour_fallback = fallback;
 }
 
 /// The size and view matrix of the frame to render: the pixel region in Pixel Preview, else the whole canvas.
@@ -1057,6 +1072,8 @@ fn draw_changed(app: &mut VectorcraftApp, frame: &Frame, region: Option<[u32; 4]
         if renderer.stats.view_sized > 0
             || renderer.stats.previewed > 0
             || renderer.stats.stacks_deferred > 0
+            || renderer.stats.contour_fallbacks > 0
+            || app.canvas.contour_fallback
             || app.canvas.from_worker && renderer.stats.moved > 0
         {
             app.canvas.whole_frames = true;
@@ -1192,6 +1209,8 @@ fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
             let width = img.width;
             crate::display_profile::convert_over(display.as_deref(), bytemuck::cast_slice_mut(&mut img.pixels), width, view, key.over());
             upload(app, ui.ctx(), img, pixel.is_some());
+            let fallback = app.canvas.renderer.stats.contour_fallbacks > 0;
+            report_contour_fallback(app, key.doc, fallback);
             app.canvas.key = Some(key.clone());
             app.canvas.shown = Some((doc.clone(), opts.clone()));
             app.perf.render_ms = render_ms(t0);

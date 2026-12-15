@@ -678,7 +678,7 @@ impl Rules<'_> {
                 let at = format!("at {} {}", self.len(geom.start.x - b.x0), self.len(geom.start.y - b.y0));
                 Some(format!("conic-gradient(from {}deg {at}, {})", fmt_num(from, 2), stops.join(", ")))
             }
-            GradientKind::Freeform => None,
+            GradientKind::Freeform | GradientKind::Contour => None,
         }
     }
 

@@ -57,7 +57,7 @@ impl Measure {
             && let Some(ink) = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).ink_bounds()
         {
             let r = t.xf.transform_rect_bbox(ink);
-            return Some(if self.preview { r.inflate(t.char_stroke_outset(), t.char_stroke_outset()) } else { r });
+            return Some(if self.preview { r.inflate(t.char_paint_outset(), t.char_paint_outset()) } else { r });
         }
         effects::preview::bounds_of(d, &[id], self.preview)
     }

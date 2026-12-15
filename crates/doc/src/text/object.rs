@@ -389,12 +389,29 @@ impl TextObject {
         let k = crate::node::Scaling::factor(self.xf).unwrap_or(1.0);
         self.runs.iter().map(|r| r.style.stroke_outset()).fold(0.0, f64::max) * k
     }
-    /// How far the characters' strokes can paint past their glyphs, their miter spikes and square
-    /// caps included ([`StrokeLayer::reach`]), in document space: what a change of the type must
-    /// redraw. They stretch with the type, so this is as far as its transform takes them on either
-    /// axis. The visual bounds take [`Self::char_stroke_outset`].
+    /// How far character paint grows the visual bounds, in document space.
+    pub fn char_paint_outset(&self) -> f64 {
+        self.char_stroke_outset().max(self.transformed_outset(self.char_fill_outset()))
+    }
+    /// Character stroke caps, joins and outward gradient fills in the text's local space.
+    pub fn char_paint_reach_local(&self) -> f64 {
+        self.char_stroke_reach_local().max(self.char_fill_outset())
+    }
+    /// Conservative reach of character paint when the text is transformed.
+    pub fn char_paint_reach(&self) -> f64 {
+        self.char_stroke_reach().max(self.transformed_outset(self.char_fill_outset()))
+    }
+    /// Conservative reach of character strokes, including joins and caps, in document space.
     pub fn char_stroke_reach(&self) -> f64 {
-        let reach = self.runs.iter().filter(|r| r.style.has_stroke()).map(|r| r.style.stroke_layer().reach()).fold(0.0, f64::max);
+        self.transformed_outset(self.char_stroke_reach_local())
+    }
+    fn char_fill_outset(&self) -> f64 {
+        self.runs.iter().map(|r| r.style.fill.contour_outset()).fold(0.0, f64::max)
+    }
+    fn char_stroke_reach_local(&self) -> f64 {
+        self.runs.iter().filter(|r| r.style.has_stroke()).map(|r| r.style.stroke_layer().reach()).fold(0.0, f64::max)
+    }
+    fn transformed_outset(&self, reach: f64) -> f64 {
         let [a, b, c, d, ..] = self.xf.as_coeffs();
         reach * (a.abs() + c.abs()).max(b.abs() + d.abs())
     }

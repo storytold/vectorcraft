@@ -453,7 +453,7 @@ impl Writer<'_> {
                 };
                 ("radialGradient", "radial-gradient", attrs)
             }
-            GradientKind::Linear | GradientKind::Freeform | GradientKind::Conic => (
+            GradientKind::Linear | GradientKind::Freeform | GradientKind::Conic | GradientKind::Contour => (
                 "linearGradient",
                 "linear-gradient",
                 format!(" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\"", self.num(s.x), self.num(s.y), self.num(e.x), self.num(e.y)),
@@ -744,6 +744,39 @@ impl Writer<'_> {
             self.depth -= 1;
             self.line("</g>");
         }
+    }
+
+    pub(super) fn contour_image(&mut self, g: &GradientPaint, path: &BezPath, even_odd: bool, props: &Props, fill: bool) {
+        let [a, b, c, d, _, _] = self.xf.as_coeffs();
+        let scale = a.hypot(b).max(c.hypot(d)) * self.doc.raster_effects_ppi / 72.0;
+        let Some(raster) = vectorcraft_effects::contour::ContourRaster::new(g, path, even_odd, scale, fill, &Color::to_rgb) else {
+            self.warn("a contour gradient exceeded the raster limits and was left out");
+            return;
+        };
+        let png = craft_image_codecs::Image::from_raw(
+            raster.width.into(),
+            raster.height.into(),
+            craft_image_codecs::ChannelLayout::Rgba,
+            craft_image_codecs::SampleType::U8,
+            raster.rgba,
+        )
+        .ok()
+        .and_then(|img| craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).ok());
+        let Some(png) = png else {
+            self.warn("a contour gradient image could not be encoded and was left out");
+            return;
+        };
+        self.warn("contour gradients are exported as raster images");
+        self.note_gradient_paint(g);
+        let href = self.blob_href(&ImageBlob::new("image/png", png));
+        let (x, y, w, h) =
+            (self.num(raster.bounds.x0), self.num(raster.bounds.y0), self.num(raster.bounds.width()), self.num(raster.bounds.height()));
+        let tr = if self.xf == Affine::IDENTITY { String::new() } else { format!(" transform=\"{}\"", self.matrix(self.xf)) };
+        let attrs = self.attrs(props);
+        self.line(&format!(
+            "<image x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\"{tr}{attrs} preserveAspectRatio=\"none\" xlink:href=\"{}\"/>",
+            xml_escape(&href)
+        ));
     }
 
     /// Raster effects (drop shadow, glows, Gaussian blur, feather) as SVG filters: one `<g filter>`

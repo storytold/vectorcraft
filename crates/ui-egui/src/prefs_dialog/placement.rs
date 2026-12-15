@@ -58,6 +58,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                 ],
             ),
             section("Crop Marks", &["japaneseCropMarks"]),
+            section("Gradients", &["showContourGradient"]),
             section("Artboards", &["fadeRegionOutsideArtboard", "artboardUpdateWhileDragging", "moveLockedWithArtboard"]),
             section(
                 "Display",

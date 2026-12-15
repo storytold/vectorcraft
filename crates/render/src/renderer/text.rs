@@ -312,7 +312,12 @@ impl Renderer {
             }
             ctx.set_transform(xf);
             ctx.set_fill_rule(peniko::Fill::NonZero);
-            if paint::set_fill_paint(ctx, &run.style.fill, g.bounds, f) {
+            if let vectorcraft_color::Paint::Gradient(gradient) = &run.style.fill
+                && gradient.contour().is_some()
+            {
+                overprint(ctx, run.style.overprint_fill);
+                self.draw_contour(ctx, f, gradient, path, FillRule::NonZero, true);
+            } else if paint::set_fill_paint(ctx, &run.style.fill, g.bounds, f) {
                 self.fold_alpha(ctx, f.ink, &run.style.fill);
                 overprint(ctx, run.style.overprint_fill);
                 ctx.fill_path(path);
@@ -584,7 +589,11 @@ impl Renderer {
                         ctx.push_layer(None, Some(blend_mode(fl.blend)), Some(fl.opacity), None, None);
                     }
                     ctx.set_transform(f.view);
-                    if paint::set_fill_paint(ctx, &fl.paint, tb, f) {
+                    if let vectorcraft_color::Paint::Gradient(g) = &fl.paint
+                        && g.contour().is_some()
+                    {
+                        self.draw_contour(ctx, f, g, all, FillRule::NonZero, true);
+                    } else if paint::set_fill_paint(ctx, &fl.paint, tb, f) {
                         ctx.set_fill_rule(peniko::Fill::NonZero);
                         ctx.fill_path(all);
                     }
@@ -670,7 +679,7 @@ fn has_object_stroke(n: &Node) -> bool {
 /// the farthest the object's own strokes reach in document space. A stroke's reach takes in its
 /// miter spikes and square caps ([`StrokeLayer::reach`]).
 pub(crate) fn type_reach(n: &Node, t: &TextObject, g: &TextGeom) -> Rect {
-    let chars = t.runs.iter().filter(|r| r.style.has_stroke()).map(|r| r.style.stroke_layer().reach()).fold(0.0, f64::max);
+    let chars = t.char_paint_reach_local();
     let own = n.appearance.outset();
     t.xf.transform_rect_bbox(g.bounds.inflate(chars, chars)).inflate(own, own)
 }
