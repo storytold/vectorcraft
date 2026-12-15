@@ -399,7 +399,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("uiToolIcons", "User Interface", "", "Tool Icons", choice(&[("current", "Current"), ("classic", "Classic")])),
     p!("openDocumentsAsTabs", "User Interface", "", "Open Documents As Tabs", bool),
     p!("largeTabs", "User Interface", "", "Large Tabs", bool),
-    p!("regularWidthTabTitles", "User Interface", "", "Regular-width Tab Titles", bool),
+    p!("regularWidthTabTitles", "User Interface", "", "Regular-Width Tab Titles", bool),
     p!("systemTitleBar", "User Interface", "", "System Title Bar", bool),
     p!("appTitleBar", "User Interface", "", "VectorCraft Title Bar on Every Desktop", bool),
     p!("uiScaling", "User Interface", "UI Scaling", "Scale", num(0.75, 2.0, "×")),
@@ -1043,7 +1043,7 @@ fn get(s: &mut Session, p: &Value) -> Result<Value> {
     }
 }
 
-/// The warning `prefs.set`, `prefs.list`, and `prefs.import` give for `key` when it cannot take effect: Regular-width Tab Titles on a
+/// The warning `prefs.set`, `prefs.list`, and `prefs.import` give for `key` when it cannot take effect: Regular-Width Tab Titles on a
 /// build that does not embed the condensed tab-title face (`face_embedded` false), whose tab titles already draw in the
 /// label's semibold face.
 fn tab_title_warning(key: &str, face_embedded: bool) -> Option<&'static str> {

@@ -4730,7 +4730,7 @@ fn the_control_bar_s_closed_width_profile_paints_the_selected_profile() {
     }
 }
 
-/// User Interface › Regular-width Tab Titles: with a condensed tab-title face in the interface fonts, the document tabs
+/// User Interface › Regular-Width Tab Titles: with a condensed tab-title face in the interface fonts, the document tabs
 /// are narrower with the preference off (the default) than on, and turning it off again narrows them back. Large Tabs
 /// keep their widths either way. Without the condensed face, the preference has no visible effect.
 /// Source Sans 3 Semibold stands in for the condensed face.

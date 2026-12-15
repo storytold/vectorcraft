@@ -587,9 +587,8 @@ fn labels_are_title_case_and_name_the_platforms_modifier_key() {
         .iter()
         .copied()
         .filter(|label| {
-            // "Plug-ins" is spelled as the Plug-ins & Scratch Disks page names it, and "Regular-width" as the Document
-            // Tabs row and its documentation name it.
-            label.replace("Plug-ins", "Plugins").replace("Regular-width", "Regularwidth").split([' ', '-']).enumerate().any(|(i, word)| {
+            // "Plug-ins" is spelled as the Plug-ins & Scratch Disks page names it.
+            label.replace("Plug-ins", "Plugins").split([' ', '-']).enumerate().any(|(i, word)| {
                 let word = word.trim_start_matches(|c: char| !c.is_alphanumeric());
                 word.starts_with(char::is_lowercase) && (i == 0 || !SMALL.contains(&word))
             })
