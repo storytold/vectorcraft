@@ -354,6 +354,19 @@ pub(super) fn encode_save(doc: &Document, p: &Value) -> Result<Encoded> {
 }
 
 fn encode_document(doc: &Document, p: &Value, saving: bool) -> Result<Encoded> {
+    use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
+
+    let (out, fallback) = with_lobe_fallback(|| encode_document_inner(doc, p, saving));
+    let mut out = out?;
+    if fallback {
+        out.warnings.retain(|warning| warning != STROKE_OUTLINE_LOBES);
+        out.warnings.push(STROKE_OUTLINE_LOBES.into());
+    }
+    Ok(out)
+}
+
+/// Prepare the printable art and write the requested EPS files.
+fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Encoded> {
     let mut set = parse(p)?;
     // EPS flattens over white and keeps no alpha.
     set.flatten.preserve_alpha = false;

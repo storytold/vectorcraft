@@ -14,6 +14,23 @@ fn lines_only(path: &BezPath) -> bool {
     path.elements().iter().all(|el| !matches!(el, kurbo::PathEl::QuadTo(..) | kurbo::PathEl::CurveTo(..)))
 }
 
+/// Trimming a tight turn changes the outline even when the stroke is thin enough for the raster fast path.
+#[test]
+fn a_thin_stroke_uses_the_trimmed_outline_on_a_tight_turn() {
+    use crate::effects::stroke::with_trim_inner_lobes;
+
+    let (width, tol) = (0.3, 0.25);
+    let mut path = BezPath::new();
+    path.move_to((0.1, 0.0));
+    let arc = kurbo::Arc::new(kurbo::Point::ZERO, (0.1, 0.1), 0.0, 1.5 * std::f64::consts::PI, 0.0);
+    arc.to_cubic_beziers(0.0001, |a, b, c| path.curve_to(a, b, c));
+    let st = StrokeLayer::new(Paint::solid(Color::BLACK), width);
+    let outline = || raster_stroke_outline(&path, &st, width, tol);
+    let untrimmed = with_trim_inner_lobes(false, outline);
+    let trimmed = with_trim_inner_lobes(true, outline);
+    assert_ne!(untrimmed.elements(), trimmed.elements());
+}
+
 /// A thin curved stroke's outline takes at most twice the lines the stroke's plain outline takes
 /// at the raster tolerance (#7257). 200 cubic curves, each about 100 device pixels across.
 #[test]

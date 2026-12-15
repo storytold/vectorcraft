@@ -114,19 +114,35 @@ struct PatternCache {
     /// The plug-in revision ([`crate::effects::plugin_revision`]) the tiles were last checked
     /// against (see [`PatternCache::check_plugins`]).
     plugin_revision: u64,
+    /// The stroke trimming key when the tiles were last checked
+    /// (see [`PatternCache::check_plugins`]).
+    trim_key: u64,
 }
 
 impl Default for PatternCache {
     fn default() -> Self {
-        Self { tiles: std::array::from_fn(|_| FrameCache::new(lru::PATTERN_BUDGET, usize::MAX)), renderer: None, depth: 0, plugin_revision: 0 }
+        Self {
+            tiles: std::array::from_fn(|_| FrameCache::new(lru::PATTERN_BUDGET, usize::MAX)),
+            renderer: None,
+            depth: 0,
+            plugin_revision: 0,
+            trim_key: 0,
+        }
     }
 }
 
 impl PatternCache {
     /// When a plug-in has been installed or removed since the last check, drop the tiles whose art
     /// can draw differently with it: art with a plug-in effect, art that holds a placed document,
-    /// and art that shows symbols or patterns ([`crate::fx::Reads::plugins_can_change`]).
+    /// and art that shows symbols or patterns ([`crate::fx::Reads::plugins_can_change`]). When
+    /// the stroke trimming key changed ([`crate::effects::stroke::trim_key`]),
+    /// drop every tile.
     fn check_plugins(&mut self) {
+        let key = crate::effects::stroke::trim_key();
+        if key != self.trim_key {
+            self.trim_key = key;
+            self.tiles.iter_mut().for_each(FrameCache::clear);
+        }
         let revision = crate::effects::plugin_revision();
         if revision == self.plugin_revision {
             return;

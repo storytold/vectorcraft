@@ -7629,7 +7629,8 @@ already walks Image Trace. Short agent entry points:
   object or with Align to Artboard, else `selection`), so a later Align To choice does not change it, and a step that
   aligns to the key object fails in playback when the selection has no key then. In an action with `automaticAlignTo`
   on (`ui.action.new`), playback sends `to: "auto"` for every `object.align` step instead. With anchor points selected the click
-  sends no `to`, and neither does the step. These are VectorCraft's own rules. A
+  sends no `to`, and neither does the step. A command such as Outline Stroke that journals
+  `trimInnerStrokeLobes` also keeps the value in force at insertion for playback. These are VectorCraft's own rules. A
   View menu step plays as `ui.action.play` describes. Object › Collect for Export's As Single Asset and As Multiple
   Assets insert `assets.add {multiple: false}` and `assets.add {multiple: true}` respectively. Playback collects the
   current selection; ordinary menu clicks also show Asset Export through `ui.collectForExport`. With `set` and `action`, the
@@ -12306,10 +12307,13 @@ characters' strokes. [Align text](https://helpx.adobe.com/illustrator/desktop/de
 
 With the preference `usePreviewBounds` on (`prefs.set {key: "usePreviewBounds", value: true}`; also the Align panel
 flyout's Use Preview Bounds), the Transform panel's and Control bar's X, Y, W and H, the bounding box, and
-`object.align`, `object.distribute` and `object.distributeSpacing` measure visual bounds, which take in the whole
-stroke (see Stroke bounds and clicks); off, they measure the paths. The three Align commands also take
+`object.align`, `object.distribute` and `object.distributeSpacing` measure visual bounds, which include the strokes
+(see Stroke bounds and clicks). With Trim Inner Stroke Lobes on Tight Curves enabled, a stroke without a brush
+that loses a lobe is measured by its outlined area, including in groups, clipping paths and symbol instances.
+With Use Preview Bounds off, these commands measure the paths. The three Align commands also take
 `bounds: "preview"|"geometric"` for one call. `object.setBounds` then sets the visual box: with Scale Strokes &
 Effects off a 100 pt wide rectangle with a 10 pt stroke set to `width: 220` gets a 210 pt path.
+Fit to Artwork Bounds measures the full swept stroke, including inner lobes.
 
 With Use Preview Bounds on, these measures take in each object as it is drawn after its geometry effects. A path is
 measured by its effected shape, and a fill or stroke with geometry effects of its own is measured by the shape it
@@ -12515,7 +12519,20 @@ drawn; off, the box hides during both, except that a Selection tool move with `r
 box. `highlightAlternateGlyphs` (off by default: on, the canvas paints a pink cell behind glyphs OpenType features
 substituted — ligatures, contextual forms — on screen; Document Setup's Highlight Substituted Glyphs stays
 separate). `highlightSubstitutedFonts` (on by default: the canvas paints pink behind text drawn in a substitute for a
-missing font, in every document). `blackOnScreen`
+missing font, in every document). `trimInnerStrokeLobes` (General › Trim Inner Stroke Lobes on Tight Curves,
+VectorCraft's own, off by default): where half a stroke's width is more than the radius a curve turns with, the
+inner side of the stroke stops at the center of the turn, so the lobe the stroke would paint past that center is
+left out. The canvas, Outline Stroke and the PDF, EPS, SVG and metafile exports draw the same outline: a plain
+stroke with such a curve is written as its filled outline, and a stroke with a width profile leaves out the same
+lobes. Outline Stroke, Expand, Expand Appearance, Flatten Transparency, Create Outlines, Expand Envelope,
+Expand Compound Shape, Expand Brush Strokes, Rasterize, Arrange Intertwine Area and the Pathfinder operations from Unite
+through Minus Back accept a `trimInnerStrokeLobes` override, and the value used joins each command's journal entry.
+When a trimmed stroke outline is too complex to unite, it falls back to a simpler outline that keeps the lobes.
+These commands report the fallback in `warning` alongside any existing warning.
+A stroke that names a brush keeps its whole area for clicks and selection. Native `.ai` editing data keeps the
+stroke as a stroke, and opening a file reads the outlines it defines
+(PostScript `strokepath`, the art of `.ai` arrowheads) with their lobes. SVG type kept as text keeps its strokes as
+strokes. Off, a stroke paints every point within half its width of the curve, measured along the curve's normals. `blackOnScreen`
 (Appearance of Black › On Screen, `accurate` by default) sets how the canvas shows pure CMYK black, black ink alone
 at 100%: `accurate` shows it through the CMYK profile, a dark grey, and `rich` shows it as RGB black. Rich blacks,
 black tints and images show the same either way, and exports are unchanged. `blackOutput` (Appearance of Black ›

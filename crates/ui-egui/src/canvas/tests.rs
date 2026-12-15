@@ -2843,7 +2843,7 @@ fn the_first_view_reports_the_plug_in_effects_it_deferred() {
 /// queues, with [`crate::render_worker::render`] and the worker's own renderer and last frame.
 struct WorkerSide {
     jobs: crate::render_worker::Jobs,
-    done: std::sync::mpsc::Sender<crate::render_worker::Done>,
+    done: crate::render_worker::TestDoneSender,
     renderer: vectorcraft_render::Renderer,
     kept: Option<crate::canvas::KeptFrame>,
 }
@@ -8980,7 +8980,7 @@ struct WorkerCanvas {
     group: serde_json::Value,
     square: serde_json::Value,
     jobs: crate::render_worker::Jobs,
-    done: std::sync::mpsc::Sender<crate::render_worker::Done>,
+    done: crate::render_worker::TestDoneSender,
 }
 
 /// Draw canvas frames, finishing each frame the canvas asks the worker for ([`finished`]), until
@@ -8989,7 +8989,7 @@ fn finish_worker_frames(
     app: &mut VectorcraftApp,
     ctx: &egui::Context,
     jobs: &crate::render_worker::Jobs,
-    done: &std::sync::mpsc::Sender<crate::render_worker::Done>,
+    done: &crate::render_worker::TestDoneSender,
 ) {
     for _ in 0..8 {
         shapes(app, ctx);

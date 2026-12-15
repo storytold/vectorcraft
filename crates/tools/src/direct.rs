@@ -1056,6 +1056,8 @@ struct SegmentEdit {
     segment: usize,
     operation: SegmentOperation,
     revision: (u64, u64),
+    /// The setting used by the hit test that found this segment.
+    trim: u64,
 }
 
 impl SegmentEdit {
@@ -1075,7 +1077,7 @@ impl SegmentEdit {
         if operation == SegmentOperation::Straighten && sp.segment_is_line(segment) {
             return None;
         }
-        Some(Self { id, subpath, segment, operation, revision: cx.revision })
+        Some(Self { id, subpath, segment, operation, revision: cx.revision, trim: vectorcraft_effects::stroke::trim_key() })
     }
 
     fn action(self) -> Action {
@@ -1087,7 +1089,7 @@ impl SegmentEdit {
     }
 
     fn overlay(self, cx: &ToolContext) -> Option<Overlay> {
-        if self.revision != cx.revision {
+        if self.revision != cx.revision || self.trim != vectorcraft_effects::stroke::trim_key() {
             return None;
         }
         let sp = cx.doc.node(self.id)?.path_data()?.subpaths.get(self.subpath)?;
@@ -1913,7 +1915,7 @@ impl DirectSelectionTool {
     /// Keep a modified press as a click until it moves beyond the normal drag threshold.
     fn continue_segment_edit(&mut self, cx: &ToolContext, ev: &PointerEvent, press: PointerEvent, target: SegmentEdit) -> Vec<Action> {
         // Segment indices and the fallback selection belong to the press snapshot.
-        if target.revision != cx.revision {
+        if target.revision != cx.revision || target.trim != vectorcraft_effects::stroke::trim_key() {
             self.state = State::Idle;
             return vec![];
         }

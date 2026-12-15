@@ -509,6 +509,25 @@ fn hidden_and_offboard_art_is_left_out() {
     assert!(export(&d, Rect::new(0.0, 0.0, 0.0, 10.0), Kind::Emf).is_err(), "an empty region");
 }
 
+#[test]
+fn pict_keeps_the_pen_for_a_trimmed_stroke() {
+    use crate::scene::Op;
+    use vectorcraft_effects::stroke::with_trim_inner_lobes;
+
+    let center = Point::new(150.0, 150.0);
+    let mut arc = craft_geom::BezPath::new();
+    arc.move_to(center + (30.0, 0.0));
+    kurbo::Arc::new(center, (30.0, 30.0), 0.0, 1.5 * std::f64::consts::PI, 0.0).to_cubic_beziers(0.01, |a, b, c| arc.curve_to(a, b, c));
+    let d = doc_with(300.0, 300.0, vec![path(PathData::from_bezpath(&arc), Paint::None, red(), 150.0)]);
+    let region = d.artboards[0].rect;
+    with_trim_inner_lobes(true, || {
+        let (pict, _) = scene_for(&d, region, Kind::Pict).run();
+        let (wmf, _) = scene_for(&d, region, Kind::Wmf).run();
+        assert!(matches!(pict.as_slice(), [Op::Stroke { .. }]), "{pict:?}");
+        assert!(matches!(wmf.as_slice(), [Op::Fill { .. }]), "{wmf:?}");
+    });
+}
+
 /// One metafile of `doc` over `region`, applying the live effects for this region alone: what
 /// [`export`] did for each region before [`export_regions`] applied them once for all regions.
 fn export_baking_each_region(doc: &Document, region: Rect, kind: Kind) -> Result<Output, String> {

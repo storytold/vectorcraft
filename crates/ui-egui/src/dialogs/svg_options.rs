@@ -15,6 +15,7 @@ use craft::ui::sections::{DialogRole, FooterButton};
 use craft::ui::text::SelectableText;
 use serde_json::{Map, Value, json};
 use vectorcraft_engine::cmd::fileio;
+use vectorcraft_render::effects::stroke::{trim_key, with_trim_inner_lobes};
 
 use super::export_host::{self, After, Export, Open};
 use super::form::{fields_of, json_of};
@@ -68,6 +69,8 @@ const UI_KEYS: [&str; 5] = ["mode", "path", "showCode", "allArtboards", "range"]
 pub(crate) struct SvgCodeKey {
     uid: u64,
     revision: u64,
+    /// The stroke trimming setting used to encode the text.
+    trim: u64,
     options: String,
     roots: Option<String>,
     path: Option<String>,
@@ -408,6 +411,7 @@ fn code_text(app: &mut VectorcraftApp, mode: Mode, selection: bool, fields: &Dia
     let key = SvgCodeKey {
         uid: st.uid,
         revision: st.revision,
+        trim: trim_key(),
         options: opts.to_string(),
         roots: vectorcraft_engine::file_access::current().map(|r| r.describe()),
         path: st.path.clone(),
@@ -418,7 +422,7 @@ fn code_text(app: &mut VectorcraftApp, mode: Mode, selection: bool, fields: &Dia
     {
         return Some(text.clone());
     }
-    let mut text = match encode_page(st, &opts, selection) {
+    let mut text = match with_trim_inner_lobes(key.trim & 1 != 0, || encode_page(st, &opts, selection)) {
         // Shown as text whatever the file's encoding.
         Ok((_, enc)) => enc
             .files
@@ -1004,6 +1008,34 @@ mod tests {
             vectorcraft_engine::file_access::confine(roots, || frame(app));
         }
         fields(app).text("__code").unwrap_or_default().to_string()
+    }
+
+    /// Show Code rewrites a tight arc's wide stroke when trimming changes without a document edit.
+    #[test]
+    fn show_code_refreshes_when_stroke_trimming_changes() {
+        let (mut app, _) = app();
+        let k = 10.0 * 0.552_284_749_8;
+        app.run(
+            "path.create",
+            json!({"anchors": [
+                {"x": 80, "y": 40, "out": [80, 40.0 + k]},
+                {"x": 70, "y": 50, "in": [70.0 + k, 50], "out": [70.0 - k, 50]},
+                {"x": 60, "y": 40, "in": [60, 40.0 + k], "out": [60, 40.0 - k]},
+                {"x": 70, "y": 30, "in": [70.0 - k, 30]}
+            ]}),
+        )
+        .unwrap();
+        app.run("paint.setFill", json!({"none": true})).unwrap();
+        app.run("stroke.set", json!({"weight": 50, "cap": "butt"})).unwrap();
+        start(&mut app, Mode::Export, "/tmp/code.svg", false);
+        set(&mut app, "styling", json!("presentation"));
+        set(&mut app, "showCode", json!(true));
+        let revision = app.session.active().unwrap().revision;
+        let full = with_trim_inner_lobes(false, || code(&mut app, None));
+        let trimmed = with_trim_inner_lobes(true, || code(&mut app, None));
+        assert!(full.contains("stroke-width=\"50\""), "{full}");
+        assert!(trimmed.contains("<svg ") && !trimmed.contains("stroke-width=\"50\""), "{trimmed}");
+        assert_eq!(app.session.active().unwrap().revision, revision);
     }
 
     /// Show Code under read roots draws no SVG of a document that links a JavaScript file outside

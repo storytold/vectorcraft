@@ -30,17 +30,26 @@ const PARTS: usize = 8;
 /// rule: segment bands, joins and caps add up where they overlap. Closed subpaths retain holes
 /// outside those bands.
 pub fn expand(path: &BezPath, style: &Stroke, tol: f64) -> BezPath {
+    expand_lobes(path, style, tol, false).0
+}
+
+/// [`expand`], without the area beyond the centers of tight turns ([`Tight`]) when `trim` is set,
+/// and whether a tight turn had such an area. With `trim` the inner side of a turn tighter than
+/// half the width stops at the turn's centers.
+pub(super) fn expand_lobes(path: &BezPath, style: &Stroke, tol: f64, trim: bool) -> (BezPath, bool) {
     if !(style.width > 0.0 && style.width.is_finite()) {
-        return BezPath::new();
+        return (BezPath::new(), false);
     }
     if !style.dash_pattern.is_empty() {
         let dashed = kurbo::dash(path.iter(), style.dash_offset, &style.dash_pattern).collect();
-        return expand(&dashed, &Stroke { dash_pattern: Default::default(), ..style.clone() }, tol);
+        return expand_lobes(&dashed, &Stroke { dash_pattern: Default::default(), ..style.clone() }, tol, trim);
     }
     let mut ex = Expander {
         style,
         half: style.width / 2.0,
         tol,
+        trim,
+        lobes: false,
         smooth: 2.0 * tol / style.width,
         sides: [BezPath::new(), BezPath::new()],
         far: BezPath::new(),
@@ -68,7 +77,7 @@ pub fn expand(path: &BezPath, style: &Stroke, tol: f64) -> BezPath {
         }
     }
     ex.finish_open();
-    ex.out
+    (ex.out, ex.lobes)
 }
 
 /// The outline being built.
@@ -76,6 +85,10 @@ struct Expander<'a> {
     style: &'a Stroke,
     half: f64,
     tol: f64,
+    /// Leave out the parts beyond the centers of tight turns ([`Expander::far`]).
+    trim: bool,
+    /// Whether a subpath had a part beyond the centers of a tight turn.
+    lobes: bool,
     /// Two segments that turn by no more than this (its sine) meet without a join.
     smooth: f64,
     /// The subpath's two sides, both in the direction of travel: at minus and plus half the width
@@ -325,7 +338,10 @@ impl Expander<'_> {
     }
 
     fn next_subpath(&mut self) {
-        self.out.extend(self.far.iter());
+        self.lobes |= !self.far.elements().is_empty();
+        if !self.trim {
+            self.out.extend(self.far.iter());
+        }
         self.far.truncate(0);
         self.sides.iter_mut().for_each(|s| s.truncate(0));
     }
@@ -373,19 +389,25 @@ struct Tight {
     centers: Vec<(Point, Vec2)>,
 }
 
-/// The parts of `c` that turn tighter than `half`, in order, leaving out those whose inner parallel
-/// curve runs backward by no more than `tol`.
-fn tight_parts(c: &CubicBez, half: f64, tol: f64) -> Vec<Tight> {
-    let d1 = c.deriv();
+/// Whether the derivative control points leave open the possibility of a radius below `half`.
+pub(super) fn may_turn_tightly(c: &CubicBez, d1: &QuadBez, half: f64) -> bool {
     // Most curves have room everywhere, which their control points show: the curve is nowhere
     // slower than `slow` nor bends more than `most`.
     let [q0, q1, q2] = [d1.p0, d1.p1, d1.p2].map(|p| p.to_vec2());
     let along = (c.p3 - c.p0).normalize();
     let slow = q0.dot(along).min(q1.dot(along)).min(q2.dot(along));
     let most = (2.0 * q0.cross(q1)).abs().max(q0.cross(q2).abs()).max((2.0 * q1.cross(q2)).abs());
-    if slow > 0.0 && half * most <= slow.powi(3) {
+    !(slow > 0.0 && half * most <= slow.powi(3))
+}
+
+/// The parts of `c` that turn tighter than `half`, in order, leaving out those whose inner parallel
+/// curve runs backward by no more than `tol`.
+fn tight_parts(c: &CubicBez, half: f64, tol: f64) -> Vec<Tight> {
+    let d1 = c.deriv();
+    if !may_turn_tightly(c, &d1, half) {
         return vec![];
     }
+    let [q0, q1, q2] = [d1.p0, d1.p1, d1.p2].map(|p| p.to_vec2());
     let d2 = d1.deriv();
     // The signed curvature is `bend / speed³`.
     let bend = |t: f64| d1.eval(t).to_vec2().cross(d2.eval(t).to_vec2());

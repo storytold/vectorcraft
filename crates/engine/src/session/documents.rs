@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use vectorcraft_doc::{Node, TextObject};
+use vectorcraft_render::effects::stroke;
 
 use super::{
     Arc, Clipboard, Color, CommandInfo, DocState, Document, DrawMode, EngineError, GradientPaint, Journal, NodeKind, PaintDefaults, Prefs, Result,
@@ -33,11 +34,12 @@ impl Session {
         // Clicks and marquees find paths, compound paths, groups and layers where their geometry
         // effects draw them.
         vectorcraft_doc::hit::set_drawn_art(vectorcraft_render::effects::preview::drawn_art);
+        vectorcraft_doc::hit::set_trimmed_stroke_hit(stroke::trimmed_stroke_hit, stroke::trimmed_stroke_hit_segment, stroke::trims_inner_lobes);
         // Clicks find a blend's steps and an envelope's distorted art where the canvas draws them,
-        // evaluated again when the fonts, the hyphenation exceptions or the plug-ins change.
+        // evaluated again when the fonts, hyphenation exceptions, plug-ins or stroke trimming change.
         vectorcraft_doc::hit::set_live_art(vectorcraft_render::effects::expand_live, || {
             let mut h = std::hash::DefaultHasher::new();
-            std::hash::Hash::hash(&(vectorcraft_text::layout_inputs(), vectorcraft_render::effects::plugin_revision()), &mut h);
+            std::hash::Hash::hash(&(vectorcraft_text::layout_inputs(), vectorcraft_render::effects::plugin_revision(), stroke::trim_key()), &mut h);
             std::hash::Hasher::finish(&h)
         });
         // Envelopes map type from the bounds of its glyph outlines, underlines and strikethroughs.

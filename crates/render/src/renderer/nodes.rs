@@ -335,6 +335,36 @@ impl Renderer {
         self.layer_mode(f).enter()
     }
 
+    /// When the stroke trimming key changed since the last check
+    /// ([`effects::stroke::trim_key`]), drop every cached outline and piece of
+    /// geometry or art that can hold one: stroke outlines and gradient slices, effect geometry and
+    /// art, bounds, clipping regions, measured art, placed document art, live object evaluations,
+    /// cached type pixels, and the rasters of raster effects.
+    pub(crate) fn check_trim_lobes(&mut self) {
+        let key = effects::stroke::trim_key();
+        if key == self.trim_key {
+            return;
+        }
+        self.trim_key = key;
+        self.strokes.clear();
+        self.moved_strokes.clear();
+        self.char_strokes.clear();
+        self.type_edges.clear();
+        self.stroke_slices.clear();
+        self.moved_slices.clear();
+        self.geom.clear();
+        self.fx_geom.clear();
+        self.fx_stages.clear();
+        self.fx_arts.clear();
+        self.clips.clear();
+        self.clip_paints.clear();
+        self.shadows.clear();
+        self.pixel_fx.clear();
+        self.placed_arts.clear();
+        self.live.clear();
+        self.let_go_of_measured();
+    }
+
     /// When a plug-in has been installed or removed since the last check
     /// ([`effects::plugin_revision`]), drop what the caches keep from plug-in effects: the effect
     /// geometry of paths with a plug-in effect, the cull bounds of objects that have one or hold one,
@@ -347,8 +377,9 @@ impl Renderer {
     ///
     /// The same caches are dropped when a live-effect plug-in that paints its pieces is installed
     /// and the names of `doc`'s swatches or patterns have changed since the last check: whether its
-    /// pieces are used depends on those names.
+    /// pieces are used depends on those names. Before that, [`Self::check_trim_lobes`] runs.
     pub(crate) fn check_plugins(&mut self, doc: &Document) {
+        self.check_trim_lobes();
         let revision = effects::plugin_revision();
         let mut stale = false;
         if revision != self.plugin_revision {

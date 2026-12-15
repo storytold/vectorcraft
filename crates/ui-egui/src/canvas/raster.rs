@@ -606,6 +606,7 @@ pub(super) fn cache_key(
         anti_alias: app.session.prefs.anti_aliased_artwork,
         highlight_alternate_glyphs: app.session.prefs.highlight_alternate_glyphs,
         highlight_substituted_fonts: app.session.prefs.highlight_substituted_fonts,
+        trim_inner_stroke_lobes: vectorcraft_render::effects::stroke::trims_inner_lobes(),
         placed,
         plugins,
         fonts,

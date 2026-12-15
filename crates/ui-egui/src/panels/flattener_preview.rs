@@ -31,6 +31,7 @@ use vectorcraft_doc::Document;
 use vectorcraft_engine::cmd::FlattenOptions;
 use vectorcraft_engine::cmd::flatten::{FlattenReport, Highlight, Overprints};
 use vectorcraft_render::RenderOptions;
+use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_trim_inner_lobes};
 
 use crate::VectorcraftApp;
 use crate::dialogs::{flatten, form};
@@ -73,6 +74,8 @@ struct Shot {
     /// The settings it was taken with.
     options: FlattenOptions,
     overprints: Overprints,
+    /// The stroke trimming setting used to compute the report.
+    trim_inner_stroke_lobes: bool,
     report: FlattenReport,
     /// What the preview shows at its widest: the artboards and the art.
     fit: DRect,
@@ -119,7 +122,8 @@ struct Drawn {
 /// `flattener.preview`'s answer for the panel's highlight.
 pub fn refresh(app: &mut VectorcraftApp) -> Result<Value, String> {
     let set = &app.ui.flattener_preview;
-    let (o, report) = app.session.flattener_report(&set.params()).map_err(|e| e.to_string())?;
+    let trim_inner_stroke_lobes = trims_inner_lobes();
+    let (o, report) = with_trim_inner_lobes(trim_inner_stroke_lobes, || app.session.flattener_report(&set.params())).map_err(|e| e.to_string())?;
     let (options, overprints) = (set.options.clone(), set.overprints);
     let st = app.session.active().ok_or("no document open")?;
     let doc_uid = st.uid;
@@ -133,7 +137,7 @@ pub fn refresh(app: &mut VectorcraftApp) -> Result<Value, String> {
     let (doc, revision) = (st.doc.clone(), st.revision);
     let m = &mut app.flattener_preview;
     m.generation += 1;
-    m.shot = Some(Shot { doc, doc_uid, revision, options, overprints, report, fit, generation: m.generation });
+    m.shot = Some(Shot { doc, doc_uid, revision, options, overprints, trim_inner_stroke_lobes, report, fit, generation: m.generation });
     m.view = fitting_view();
     Ok(out)
 }
@@ -177,7 +181,11 @@ fn merged(base: &FlattenOptions, over: &Value) -> Value {
 fn stale(app: &VectorcraftApp) -> bool {
     let (Some(st), Some(s)) = (app.session.active(), app.flattener_preview.shot.as_ref()) else { return false };
     let set = &app.ui.flattener_preview;
-    s.doc_uid != st.uid || s.revision != st.revision || s.options != set.options || s.overprints != set.overprints
+    s.doc_uid != st.uid
+        || s.revision != st.revision
+        || s.options != set.options
+        || s.overprints != set.overprints
+        || s.trim_inner_stroke_lobes != trims_inner_lobes()
 }
 
 /// Whether the options are no preset's: the preset field then reads `[Custom]`.
@@ -364,25 +372,27 @@ fn render(
         overprint_preview: overprints == Overprints::Simulate,
         ..Default::default()
     };
-    let mut img = r.render_words(&shot.doc, w, hh, view, &opts);
-    if h != Highlight::None {
-        let mask = shot
-            .report
-            .highlight_art(&shot.doc, h)
-            .map(|art| r.render(&art, w, hh, view, &RenderOptions { skip_templates: true, ..Default::default() }));
-        let red = [color.r(), color.g(), color.b()].map(f32::from);
-        let pixels: &mut [u8] = bytemuck::cast_slice_mut(&mut img.pixels);
-        for (i, p) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            // A light grey of the art, so the highlight stands out.
-            let luma = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
-            let grey = 96.0 + luma * 0.62;
-            let a = mask.as_ref().map_or(0.0, |m| m.pixels[i * 4 + 3] as f32 / 255.0);
-            for c in 0..3 {
-                p[c] = (grey + (red[c] - grey) * a).round() as u8;
+    with_trim_inner_lobes(shot.trim_inner_stroke_lobes, || {
+        let mut img = r.render_words(&shot.doc, w, hh, view, &opts);
+        if h != Highlight::None {
+            let mask = shot
+                .report
+                .highlight_art(&shot.doc, h)
+                .map(|art| r.render(&art, w, hh, view, &RenderOptions { skip_templates: true, ..Default::default() }));
+            let red = [color.r(), color.g(), color.b()].map(f32::from);
+            let pixels: &mut [u8] = bytemuck::cast_slice_mut(&mut img.pixels);
+            for (i, p) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                // A light grey of the art, so the highlight stands out.
+                let luma = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+                let grey = 96.0 + luma * 0.62;
+                let a = mask.as_ref().map_or(0.0, |m| m.pixels[i * 4 + 3] as f32 / 255.0);
+                for c in 0..3 {
+                    p[c] = (grey + (red[c] - grey) * a).round() as u8;
+                }
             }
         }
-    }
-    crate::canvas::color_image_owned(img)
+        crate::canvas::color_image_owned(img)
+    })
 }
 
 const REFRESH: &str = "ui.flattenerPreview.refresh";
@@ -535,6 +545,22 @@ mod tests {
         // The settings persist with the UI state.
         let back: crate::UiState = serde_json::from_value(serde_json::to_value(&app.ui).unwrap()).unwrap();
         assert_eq!(back.flattener_preview, app.ui.flattener_preview);
+    }
+
+    /// A snapshot stays current only while its stroke trimming setting matches.
+    #[test]
+    fn stroke_trimming_changes_wait_for_refresh() {
+        let mut app = app();
+        with_trim_inner_lobes(false, || {
+            refresh(&mut app).unwrap();
+            assert!(!stale(&app));
+            with_trim_inner_lobes(true, || {
+                assert!(stale(&app));
+                refresh(&mut app).unwrap();
+                assert!(!stale(&app));
+            });
+            assert!(stale(&app));
+        });
     }
 
     #[test]

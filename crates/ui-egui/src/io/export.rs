@@ -1,3 +1,5 @@
+use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_trim_inner_lobes};
+
 use super::save::{
     WriteContext, ask_before_losing_with, checks_replaced, export_path, is_web, notes_of, remember_active_artboard, replaced_files, report_saved,
     report_write_error, saved_status, show_with_notes, target_path, target_path_keeping, view_file, with_path, write_encoded, write_named_for,
@@ -105,7 +107,7 @@ pub fn export(app: &mut VectorcraftApp, format: Option<&str>, path: Option<Strin
         std::borrow::Cow::Borrowed(_) => None,
         std::borrow::Cow::Owned(options) => Some(options),
     };
-    let export = Export { f, selection, params, expanded, doc, own_title, uid, made_at };
+    let export = Export { f, selection, params, expanded, doc, trim_inner_lobes: trims_inner_lobes(), own_title, uid, made_at };
     export_path(app, path, f, move |app, path| write_export(app, export, path))
 }
 
@@ -133,6 +135,8 @@ struct Export {
     params: Value,
     expanded: Option<Value>,
     doc: std::sync::Arc<vectorcraft_doc::Document>,
+    /// The stroke trimming setting when the export's document was captured.
+    trim_inner_lobes: bool,
     own_title: bool,
     uid: u64,
     /// The recording and journal when the artwork was prepared.
@@ -142,7 +146,7 @@ struct Export {
 /// The rest of an [`export`] once its file is known: the questions about replacing files, then
 /// the write.
 fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Result<Value, String> {
-    let Export { f, selection, params, expanded, doc, own_title, uid, made_at } = export;
+    let Export { f, selection, params, expanded, doc, trim_inner_lobes, own_title, uid, made_at } = export;
     let params = &params;
     let mut again = params.clone();
     if let Some(o) = again.as_object_mut() {
@@ -190,8 +194,10 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
     let rerun = with_path(&again, &path);
     // The question whether the export may replace files is asked under the request's scope.
     let asked_access = (vectorcraft_engine::file_access::ScopeHandle::capture(), app.automation_asked());
+    let encode =
+        move |doc: &vectorcraft_doc::Document, params: &Value| with_trim_inner_lobes(trim_inner_lobes, || fileio::encode_all(doc, f.id, params));
     let encoded = if selection && made_at.is_recording(app) && !is_web(app) {
-        Some(progress::scope(&reporting, || fileio::encode_all(&doc, f.id, &params)).map_err(|e| e.to_string())?)
+        Some(progress::scope(&reporting, || encode(&doc, &params)).map_err(|e| e.to_string())?)
     } else {
         None
     };
@@ -201,7 +207,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
             cancel::check().map_err(|e| e.to_string())?;
             let enc = match encoded {
                 Some(enc) => enc,
-                None => fileio::encode_all(&doc, f.id, &params).map_err(|e| e.to_string())?,
+                None => encode(&doc, &params).map_err(|e| e.to_string())?,
             };
             cancel::check().map_err(|e| e.to_string())?;
             let named = enc.named(&doc, &path);
@@ -669,6 +675,7 @@ pub(crate) fn export_files(app: &mut VectorcraftApp, id: &str, params: Value) ->
         return report_exported(app, r, &folder, hidden.as_deref(), open_location);
     }
     let export = app.session.prepare_screen_export(id, &params).map_err(|e| e.to_string()).inspect_err(|e| app.ui.status = e.clone())?;
+    let trim_inner_lobes = trims_inner_lobes();
     let label = format!("Exporting {}", fileio::file_name(&folder));
     // The progress dialog counts the files, and its Cancel stops the export before the next one.
     let progress = Progress::of_files();
@@ -676,7 +683,7 @@ pub(crate) fn export_files(app: &mut VectorcraftApp, id: &str, params: Value) ->
     let work = move |write: Writer| {
         progress::scope(&reporting, || {
             let mut write = |path: &str, bytes: &[u8]| write(path, bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")));
-            export.write(&mut write).map_err(|e| e.to_string())
+            with_trim_inner_lobes(trim_inner_lobes, || export.write(&mut write)).map_err(|e| e.to_string())
         })
     };
     background::run_with_progress(app, true, label, None, Some(progress), work, move |app, r| {

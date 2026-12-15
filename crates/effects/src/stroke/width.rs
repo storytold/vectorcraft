@@ -17,16 +17,23 @@ use vectorcraft_doc::{LineCap, LineJoin, StrokeLayer, WidthProfile};
 use super::expand::corners_of;
 use super::{kink, segments, subpaths, tangent, unit};
 
-/// Filled outline of `bp` stroked with `width` scaled by `profile`, with the caps, joins and miter
-/// limit of `st`, flattened to `tol`.
-pub fn width_outline(bp: &BezPath, width: f64, profile: &WidthProfile, st: &StrokeLayer, tol: f64) -> BezPath {
-    outline_spans(bp, &[], width, profile, st, tol)
+/// [`super::width_outline`] with inner lobes left out if `trim` is set, and whether any were found.
+pub(super) fn width_outline(bp: &BezPath, width: f64, profile: &WidthProfile, st: &StrokeLayer, tol: f64, trim: bool) -> (BezPath, bool) {
+    outline_spans(bp, &[], width, profile, st, tol, trim)
 }
 
 /// Outline only flattened segments near `near`, retaining each run's original fractions of its
 /// whole subpath for the width profile. `None` means no segments could be omitted.
-pub(super) fn width_outline_near(bp: &BezPath, width: f64, profile: &WidthProfile, st: &StrokeLayer, tol: f64, near: Rect) -> Option<BezPath> {
-    let ctx = Ctx::new(width, profile, st, tol);
+pub(super) fn width_outline_near(
+    bp: &BezPath,
+    width: f64,
+    profile: &WidthProfile,
+    st: &StrokeLayer,
+    tol: f64,
+    near: Rect,
+    trim: bool,
+) -> Option<BezPath> {
+    let ctx = Ctx::new(width, profile, st, tol, trim);
     let mut out = BezPath::new();
     let mut cut = false;
     for (r, closed) in subpaths(bp) {
@@ -94,19 +101,28 @@ pub(super) fn width_outline_near(bp: &BezPath, width: f64, profile: &WidthProfil
 
 /// [`width_outline`] of pieces of longer subpaths: subpath `i` of `bp` covers the fractions
 /// `spans[i]` of the subpath it was cut from (see [`Dashed::spans`](super::Dashed::spans));
-/// subpaths without a span are whole.
-pub(super) fn outline_spans(bp: &BezPath, spans: &[(f64, f64)], width: f64, profile: &WidthProfile, st: &StrokeLayer, tol: f64) -> BezPath {
-    let ctx = Ctx::new(width, profile, st, tol);
+/// subpaths without a span are whole. Also reports whether any subpath had an inner lobe.
+pub(super) fn outline_spans(
+    bp: &BezPath,
+    spans: &[(f64, f64)],
+    width: f64,
+    profile: &WidthProfile,
+    st: &StrokeLayer,
+    tol: f64,
+    trim: bool,
+) -> (BezPath, bool) {
+    let ctx = Ctx::new(width, profile, st, tol, trim);
     let mut out = BezPath::new();
+    let mut lobes = false;
     for (i, (r, closed)) in subpaths(bp).into_iter().enumerate() {
         let segs = segments(&bp.elements()[r]);
         let flat = ctx.flatten(&segs, closed);
         if flat.pts.len() > 1 {
             let span = spans.get(i).copied().unwrap_or((0.0, 1.0));
-            ctx.subpath(&mut out, &flat, &segs, closed, span);
+            lobes |= ctx.subpath(&mut out, &flat, &segs, closed, span);
         }
     }
-    out
+    (out, lobes)
 }
 
 /// Left normal in y-down space (left of the direction of travel).
@@ -503,6 +519,7 @@ struct Ctx<'a> {
     join: LineJoin,
     miter_limit: f64,
     tol: f64,
+    trim: bool,
 }
 
 /// One side of a subpath's outline, in the direction of travel.
@@ -635,8 +652,8 @@ struct Vertex {
 }
 
 impl<'a> Ctx<'a> {
-    fn new(width: f64, profile: &'a WidthProfile, st: &StrokeLayer, tol: f64) -> Self {
-        Self { half: width / 2.0, profile, cap: st.cap, join: st.join, miter_limit: st.miter_limit, tol: tol.max(1e-4) }
+    fn new(width: f64, profile: &'a WidthProfile, st: &StrokeLayer, tol: f64, trim: bool) -> Self {
+        Self { half: width / 2.0, profile, cap: st.cap, join: st.join, miter_limit: st.miter_limit, tol: tol.max(1e-4), trim }
     }
 
     /// The points of one subpath, as closely as its stroke needs them ([`flatten`], [`refine`]).
@@ -648,7 +665,8 @@ impl<'a> Ctx<'a> {
         if reach > 0.0 && reach.is_finite() && flat.pts.len() > 1 { refine(flat, segs, reach, self.tol) } else { flat }
     }
 
-    fn subpath(&self, out: &mut BezPath, flat: &Flat, segs: &[PathSeg], closed: bool, span: (f64, f64)) {
+    /// Append the subpath's outline and report whether any inner lobes were found.
+    fn subpath(&self, out: &mut BezPath, flat: &Flat, segs: &[PathSeg], closed: bool, span: (f64, f64)) -> bool {
         // The flattened edge and its cubic fit are already within `tol`, so a width bend that
         // strays further would show as a dent or a bulge that the plain stroke does not have.
         let bend = self.tol.max(1e-9) / self.half.max(1e-12);
@@ -668,7 +686,7 @@ impl<'a> Ctx<'a> {
         }
         let total = cum[seg_count];
         if total <= 1e-12 {
-            return;
+            return false;
         }
         // Left and right offsets just before and just after `d` along this piece (they differ
         // at a discontinuous point).
@@ -725,13 +743,17 @@ impl<'a> Ctx<'a> {
         }
         let mut far = Vec::new();
         let (lpts, rpts) = (l.finish(closed, 1.0, self.tol, &mut far), r.finish(closed, -1.0, self.tol, &mut far));
-        for rim in far {
-            polygon(out, rim.into_iter(), self.tol);
+        // The parts past the crossings are the inner lobes of tight turns.
+        let lobes = !far.is_empty();
+        if !self.trim {
+            for rim in far {
+                polygon(out, rim.into_iter(), self.tol);
+            }
         }
         if closed {
             polygon(out, lpts.into_iter(), self.tol);
             polygon(out, rpts.into_iter().rev(), self.tol);
-            return;
+            return lobes;
         }
         let (t0, t1) = (dirs[0].1, dirs[n - 1].0);
         let ((wl0, wr0), (wl1, wr1)) = (width_at(0.0).1, width_at(total).0);
@@ -742,6 +764,7 @@ impl<'a> Ctx<'a> {
         // Start cap: from the right side around the start back to the left side.
         cap_points(&mut ring, pts[0], -left(t0), -t0, wr0, wl0, self.cap, self.tol);
         polygon(out, ring.into_iter(), self.tol);
+        lobes
     }
 
     /// The offset points at `v` on one side (`side` 1: left, −1: right), `w` from the path. A
@@ -1084,6 +1107,8 @@ mod tests {
     use super::*;
     use kurbo::Shape;
 
+    use crate::stroke::width_outline;
+
     fn line() -> BezPath {
         let mut b = BezPath::new();
         b.move_to((0.0, 0.0));
@@ -1123,12 +1148,12 @@ mod tests {
         let zero = WidthProfile { points: vec![(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)] };
         let st = capped(LineCap::Butt);
         let segs = segments(curve.elements());
-        let ctx = Ctx::new(2000.0, &zero, &st, 0.05);
+        let ctx = Ctx::new(2000.0, &zero, &st, 0.05, false);
         assert_eq!(ctx.flatten(&segs, false).pts, flatten(&segs, false, 0.05).pts);
         let empty = WidthProfile { points: vec![] };
         assert!(width_outline(&BezPath::new(), 2000.0, &empty, &st, 0.05).elements().is_empty());
         for width in [0.0, -1.0, f64::INFINITY, f64::NAN] {
-            assert_eq!(Ctx::new(width, &empty, &st, 0.05).flatten(&segs, false).pts, flatten(&segs, false, 0.05).pts);
+            assert_eq!(Ctx::new(width, &empty, &st, 0.05, false).flatten(&segs, false).pts, flatten(&segs, false, 0.05).pts);
         }
     }
 

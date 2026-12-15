@@ -39,6 +39,7 @@ use craft::ui::value_drag::SliderScale;
 use craft_geom::{Point, Rect as DRect};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use vectorcraft_render::effects::stroke::{trim_key, with_trim_inner_lobes};
 use vectorcraft_three_d::fold::raster::{self, Camera, Image, MAX_PIXELS, MAX_SIDE, Print};
 use vectorcraft_three_d::fold::{Blank, Folded, fold, pick};
 
@@ -184,6 +185,8 @@ fn wrapped(angle: f64) -> f64 {
 struct PrintKey {
     uid: u64,
     revision: u64,
+    /// The stroke trimming cache key, whose low bit is the render setting.
+    trim: u64,
     fold_lines: bool,
     region: [u64; 4],
     width: u32,
@@ -371,6 +374,7 @@ impl View {
         let pkey = PrintKey {
             uid: key.0,
             revision: key.1,
+            trim: trim_key(),
             fold_lines,
             region: [region.x0.to_bits(), region.y0.to_bits(), region.x1.to_bits(), region.y1.to_bits()],
             width,
@@ -420,7 +424,7 @@ impl View {
         // A render of an older revision is of no use once this one is wanted.
         queue.reprioritize(|_, _| None);
         queue.submit(key, Priority::VISIBLE, move |_| {
-            let img = vectorcraft_render::Renderer::new().render_region_with(&doc, region, scale, &opts);
+            let img = with_trim_inner_lobes(key.trim & 1 != 0, || vectorcraft_render::Renderer::new().render_region_with(&doc, region, scale, &opts));
             Print::new(region, img.width, img.height, img.pixels)
         });
         self.pending = Some(key);

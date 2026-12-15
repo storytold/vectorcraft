@@ -52,6 +52,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "transformPatternTiles",
                     "scaleCorners",
                     "scaleStrokes",
+                    "trimInnerStrokeLobes",
                     "doubleClickToIsolate",
                     "openEyedropperOptions",
                     "openPathfinderOptions",

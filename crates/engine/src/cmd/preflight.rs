@@ -165,9 +165,9 @@ fn check_with_plates(s: &mut Session, p: &Value, checks: Option<PlateChecks>) ->
 /// The links' statuses as [`super::links::statuses`] gives them.
 type LinkStatuses = std::collections::BTreeMap<NodeId, (super::links::Status, Option<String>, bool)>;
 
-/// The document, revision, artboards and link statuses of the last [`cmyk_document_warning`], and
-/// its answer.
-type CmykCheck = ((u64, u64, Vec<usize>, LinkStatuses), Option<String>);
+/// The document, revision, artboards, link statuses and stroke trimming key of the last
+/// [`cmyk_document_warning`], and its answer.
+type CmykCheck = ((u64, u64, Vec<usize>, LinkStatuses, u64), Option<String>);
 
 thread_local! {
     static CMYK_CHECKED: std::cell::RefCell<Option<CmykCheck>> = const { std::cell::RefCell::new(None) };
@@ -181,7 +181,8 @@ thread_local! {
 /// The PDF export's warning about the RGB colors and images of the CMYK document of `st`, for the
 /// pages of `artboards` with the default PDF settings (Output › Color conversion › No conversion,
 /// which writes RGB images in RGB); `None` for an RGB document, or when it has none of either. The
-/// export runs in memory and caches its warning by document revision, artboards and link statuses.
+/// export runs in memory and caches its warning by document revision, artboards, link statuses
+/// and stroke trimming.
 /// Links shown as previews are checked on every call. A failed export produces a warning
 /// with the error, and the next check tries the export again.
 fn cmyk_document_warning(st: &crate::DocState, artboards: &[usize], statuses: &LinkStatuses) -> Option<String> {
@@ -189,7 +190,7 @@ fn cmyk_document_warning(st: &crate::DocState, artboards: &[usize], statuses: &L
         return None;
     }
     let has_preview = statuses.values().any(|(_, _, preview)| *preview);
-    let key = (!has_preview).then(|| (st.uid, st.revision, artboards.to_vec(), statuses.clone()));
+    let key = (!has_preview).then(|| (st.uid, st.revision, artboards.to_vec(), statuses.clone(), vectorcraft_render::effects::stroke::trim_key()));
     if let Some(key) = &key
         && let Some(warning) = CMYK_CHECKED.with_borrow(|c| c.as_ref().filter(|(k, _)| k == key).map(|(_, w)| w.clone()))
     {

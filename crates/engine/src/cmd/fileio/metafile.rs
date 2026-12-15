@@ -48,10 +48,13 @@ pub(super) fn encode_flattening(
         .collect::<Result<Vec<_>>>()?;
     vectorcraft_metafile::check_regions_for(&rects, kind).map_err(|e| bad(C, e))?;
     // Raster effects (shadows, glows, blurs) as images, as PDF export does.
-    let flat = flatten(doc);
+    let (flat, fallback) = vectorcraft_render::effects::stroke::with_lobe_fallback(|| flatten(doc));
     let src = flat.as_ref().unwrap_or(doc);
     let outs = vectorcraft_metafile::export_regions(src, &rects, kind).map_err(|e| bad(C, e))?;
     let mut enc = Encoded::default();
+    if fallback {
+        enc.warnings.push(vectorcraft_render::effects::stroke::STROKE_OUTLINE_LOBES.into());
+    }
     for (b, out) in boards.into_iter().zip(outs) {
         enc.files.push((Some(b), out.bytes));
         for w in out.warnings {

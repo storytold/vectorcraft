@@ -312,6 +312,24 @@ fn export_held(
     keep_wraps: bool,
     eps_page: Option<Rect>,
 ) -> Result<AiEditingOutput, String> {
+    use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
+
+    let (out, fallback) = with_lobe_fallback(|| export_held_inner(source, o, max_objects, keep_wraps, eps_page));
+    let mut out = out?;
+    if fallback {
+        out.warnings.push(STROKE_OUTLINE_LOBES.into());
+    }
+    Ok(out)
+}
+
+/// Bake and write the editing data, retrying with type outlined if needed.
+fn export_held_inner(
+    source: &Document,
+    o: &AiEditingOptions,
+    max_objects: usize,
+    keep_wraps: bool,
+    eps_page: Option<Rect>,
+) -> Result<AiEditingOutput, String> {
     let doc = source;
     let board = doc.artboards.first().ok_or("the document has no artboard")?.rect;
     if !(board.is_finite() && board.width() > 0.0 && board.height() > 0.0) {
@@ -378,7 +396,7 @@ fn export_held(
         w.layer(layer);
     }
     if w.wrapped_type_cut() {
-        return export_held(source, o, max_objects, false, eps_page);
+        return export_held_inner(source, o, max_objects, false, eps_page);
     }
     // The symbols no instance uses too; their art adds definitions.
     w.symbols();

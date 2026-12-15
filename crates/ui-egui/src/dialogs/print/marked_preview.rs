@@ -272,7 +272,8 @@ pub(super) fn prepare_frame(ctx: &Context, open: &mut Open, moves: &EditEvents<P
 }
 
 pub(super) struct Picture {
-    document: (u64, u64),
+    /// The document, its revision and the stroke trimming key for the prepared print job.
+    document: (u64, u64, u64),
     layout: Value,
     ppd: Option<PpdStamp>,
     sheet: usize,
@@ -296,7 +297,7 @@ pub(super) fn picture<'a>(
     art: impl FnOnce(&Document) -> ColorImage,
 ) -> Option<&'a MarkedTexture> {
     let st = app.session.active()?;
-    let document = (st.uid, st.revision);
+    let document = (st.uid, st.revision, super::trim_key());
     let now = clock();
     let same_job = open.marked.as_ref().is_some_and(|cached| cached.document == document && cached.layout == *layout && cached.ppd == open.ppd_stamp);
     let reusable = same_job

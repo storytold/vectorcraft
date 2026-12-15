@@ -98,6 +98,7 @@ impl Renderer {
             kept: PtrMap::default(),
             symbols: vec![],
             plugin_revision: 0,
+            trim_key: 0,
             brush_library: None,
             placed_reads: vectorcraft_doc::placed_document::reads_revision(),
             layout_fonts: vectorcraft_text::layout_inputs(),

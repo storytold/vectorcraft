@@ -42,6 +42,7 @@ mod scene;
 
 use craft_geom::Rect;
 use vectorcraft_doc::Document;
+use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
 /// A metafile format: the Windows metafiles, and QuickDraw pictures, which [`export`] writes and
 /// [`is_pict`] and [`import_pict`] read ([`sniff`] and [`import`] read only the Windows formats).
@@ -121,17 +122,31 @@ pub fn export_regions(doc: &Document, regions: &[Rect], kind: Kind) -> Result<Ve
     if regions.is_empty() {
         return Ok(Vec::new());
     }
-    // The scene writes layers that do not print and leaves hidden layers and objects out.
-    let layers = vectorcraft_effects::WrittenLayers { hidden: false, non_printing: true, hidden_objects: false };
-    let baked = vectorcraft_effects::bake_document_placing_symbols(doc, kind == Kind::Emf, layers);
-    let doc = baked.as_ref().unwrap_or(doc);
-    regions
-        .into_iter()
-        .map(|r| {
-            let (ops, mut warnings) = scene::Scene::new(doc, r, kind == Kind::Emf).run();
-            encode::write(ops, r, kind, doc.info_title(), &mut warnings).map(|bytes| Output { bytes, warnings })
-        })
-        .collect()
+    let (outputs, fallback) = with_lobe_fallback(|| {
+        // The scene writes layers that do not print and leaves hidden layers and objects out.
+        let layers = vectorcraft_effects::WrittenLayers { hidden: false, non_printing: true, hidden_objects: false };
+        let baked = vectorcraft_effects::bake_document_placing_symbols(doc, kind == Kind::Emf, layers);
+        let doc = baked.as_ref().unwrap_or(doc);
+        regions
+            .into_iter()
+            .map(|r| {
+                let (ops, mut warnings) = scene_for(doc, r, kind).run();
+                encode::write(ops, r, kind, doc.info_title(), &mut warnings).map(|bytes| Output { bytes, warnings })
+            })
+            .collect::<Result<Vec<_>, _>>()
+    });
+    let mut outputs = outputs?;
+    if fallback {
+        for out in &mut outputs {
+            out.warnings.push(STROKE_OUTLINE_LOBES.into());
+        }
+    }
+    Ok(outputs)
+}
+
+/// The scene of `doc` over `region` as the writer of `kind` takes it.
+fn scene_for(doc: &Document, region: Rect, kind: Kind) -> scene::Scene<'_> {
+    scene::Scene::new(doc, region, kind == Kind::Emf).with_outlined_pen(kind == Kind::Pict)
 }
 
 /// A fill or a stroke of the visible art, in document space ([`painted_layers`]).
@@ -178,9 +193,19 @@ pub struct PaintedLayers {
 /// The visible art of `doc` over `region` as fills and strokes, one list for each top-level
 /// layer, taken as the WMF writer takes it: live effects applied, type as glyph outlines,
 /// gradients and patterns as one colour, clipping masks not applied, and strokes a pen can't draw
-/// (aligned inside or outside, width profiles, arrowheads) as their filled outlines. Images are
-/// left out. An empty region is an error.
+/// (aligned inside or outside, width profiles, arrowheads, tight curves whose inner lobes are
+/// trimmed) as their filled outlines. Images are left out. An empty region is an error.
 pub fn painted_layers(doc: &Document, region: Rect) -> Result<PaintedLayers, String> {
+    let (out, fallback) = with_lobe_fallback(|| painted_layers_inner(doc, region));
+    let mut out = out?;
+    if fallback {
+        out.warnings.push(STROKE_OUTLINE_LOBES.into());
+    }
+    Ok(out)
+}
+
+/// Bake the live effects and collect shapes by layer.
+fn painted_layers_inner(doc: &Document, region: Rect) -> Result<PaintedLayers, String> {
     check_regions(&[region])?;
     let layers = vectorcraft_effects::WrittenLayers { hidden: false, non_printing: true, hidden_objects: false };
     let baked = vectorcraft_effects::bake_document_placing_symbols(doc, false, layers);

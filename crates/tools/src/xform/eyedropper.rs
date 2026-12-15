@@ -50,9 +50,10 @@ use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::cms::{self, Cms};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::hit::{HitKind, HitOptions, hit_test, hit_test_visible, hit_test_visible_skipping};
+use vectorcraft_doc::hit::{HitKind, HitOptions, hit_test, hit_test_visible, hit_test_visible_skipping, painted_stroke_hit};
 use vectorcraft_doc::placed_document as placed;
 use vectorcraft_doc::{ColorMode, Document, ImageBlob, Node, NodeId, NodeKind, PlacedDocument};
+use vectorcraft_effects::stroke::{trims_inner_lobes, with_trim_inner_lobes};
 
 use super::paint_owner;
 use crate::params::color_json;
@@ -271,7 +272,9 @@ pub(crate) fn sample_mask_value(cx: &ToolContext, mask: &vectorcraft_doc::Opacit
         Some((out.0 * n.opacity, out.1 * n.opacity))
     }
     let (doc, opts) = (cx.doc, HitOptions { tol: 0.0, ..sample_options(cx) });
-    vectorcraft_doc::depth::with_deep_stack(|| {
+    // The sampler thread otherwise cannot see the caller's scoped stroke trimming setting.
+    let trim = trims_inner_lobes();
+    let run = || {
         let mut s = Sampler {
             doc,
             placed: &|_, _| None,
@@ -288,7 +291,8 @@ pub(crate) fn sample_mask_value(cx: &ToolContext, mask: &vectorcraft_doc::Opacit
         let (l, a) = composite(&mut s, &mut levels, &mask.art, p)?;
         let value = l + if mask.clip { 0.0 } else { 1.0 - a };
         Some(if mask.invert { 1.0 - value } else { value })
-    })
+    };
+    vectorcraft_doc::depth::with_deep_stack(|| with_trim_inner_lobes(trim, run))
 }
 
 /// [`sample_color_at`] with the object of the document that gives the color: the object hit, the
@@ -302,10 +306,12 @@ fn sample_at(cx: &ToolContext, p: Point, read_files: bool) -> Option<(Color, Nod
 
 fn sample_with_work(cx: &ToolContext, p: Point, read_files: bool, mut work: usize) -> Option<(Color, NodeId)> {
     let (doc, opts, raster_sample) = (cx.doc, sample_options(cx), cx.raster_sample);
+    // The sampler thread otherwise cannot see the caller's scoped stroke trimming setting.
+    let trim = trims_inner_lobes();
     // Reads retain their source documents for the entire sample, keeping these identities stable.
     type Lookup = (usize, bool, String, String);
     let sample = |reads: &HashMap<Lookup, Option<Arc<placed::ReadDocument>>>, work, initial_hit| {
-        vectorcraft_doc::depth::with_deep_stack(|| {
+        let run = || {
             let unread = std::cell::RefCell::new(HashMap::new());
             let placed = |file: &Document, pd: &PlacedDocument| {
                 let root = std::ptr::eq(file, doc);
@@ -329,7 +335,8 @@ fn sample_with_work(cx: &ToolContext, p: Point, read_files: bool, mut work: usiz
             });
             let left = s.work;
             (c.filter(|_| !s.exhausted), unread.into_inner(), left)
-        })
+        };
+        vectorcraft_doc::depth::with_deep_stack(|| with_trim_inner_lobes(trim, run))
     };
     let mut reads = HashMap::new();
     let mut initial_hit = true;
@@ -489,7 +496,10 @@ fn path_paint_sample(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node,
         None
     };
     let stroke_hit = stroke_geometry.as_ref().is_some_and(|(bp, rule)| {
-        n.appearance.items.iter().any(|it| matches!(it, vectorcraft_doc::AppearanceItem::Stroke(st) if st.visible && st.hits(bp, *rule, p, 0.0)))
+        n.appearance
+            .items
+            .iter()
+            .any(|it| matches!(it, vectorcraft_doc::AppearanceItem::Stroke(st) if st.visible && painted_stroke_hit(st, bp, *rule, p, 0.0)))
     });
     // Sample from the top so paints hidden by opaque coverage consume no work.
     // Outline hits sample the fill even outside its geometry, within hit tolerance.
@@ -500,7 +510,7 @@ fn path_paint_sample(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node,
         if stroke_hit
             && let vectorcraft_doc::AppearanceItem::Stroke(st) = item
             && let Some((bp, rule)) = &stroke_geometry
-            && !st.hits(bp, *rule, p, 0.0)
+            && !painted_stroke_hit(st, bp, *rule, p, 0.0)
         {
             continue;
         }
@@ -766,8 +776,7 @@ fn paint_sample(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node, on_s
         && visible.len() > 1
         && let (NodeKind::Path { rule, .. } | NodeKind::Compound { rule, .. }, Some(bp)) = (&n.kind, n.stroke_path())
     {
-        let reach =
-            |i: &usize| matches!(n.appearance.items.get(*i), Some(vectorcraft_doc::AppearanceItem::Stroke(st)) if st.hits(&bp, *rule, p, 0.0));
+        let reach = |i: &usize| matches!(n.appearance.items.get(*i), Some(vectorcraft_doc::AppearanceItem::Stroke(st)) if painted_stroke_hit(st, &bp, *rule, p, 0.0));
         if visible.iter().any(&reach) {
             visible.retain(&reach);
         }
@@ -3211,6 +3220,35 @@ mod tests {
         let at = |x: f64| sample_color_at(&cx(&d, &s, &p), Point::new(x, 150.0)).map(|c| c.to_hex());
         // x 100 is on both strokes; x 94 is on the blue one only.
         assert_eq!((at(100.0), at(94.0)), (Some("#ff0000".to_string()), Some("#0000ff".to_string())));
+    }
+
+    /// A lower stroke's projecting caps show through a removed lobe under opaque and translucent strokes.
+    #[test]
+    fn a_trimmed_stroke_lobe_reveals_the_stroke_below() {
+        use craft_geom::{BezPath, PathData};
+        use vectorcraft_doc::{Appearance, AppearanceItem, LineCap, StrokeLayer};
+        use vectorcraft_effects::stroke::{trimmed_stroke_hit, trimmed_stroke_hit_segment};
+
+        vectorcraft_doc::hit::set_trimmed_stroke_hit(trimmed_stroke_hit, trimmed_stroke_hit_segment, trims_inner_lobes);
+        let center = Point::new(200.0, 150.0);
+        let mut path = BezPath::new();
+        path.move_to(center + (30.0, 0.0));
+        let arc = kurbo::Arc::new(center, (30.0, 30.0), 0.0, 1.5 * std::f64::consts::PI, 0.0);
+        arc.to_cubic_beziers(0.01, |a, b, c| path.curve_to(a, b, c));
+        let mut lower = StrokeLayer::new(Paint::solid(Color::rgb8(0, 0, 255)), 150.0);
+        lower.cap = LineCap::Square;
+        let upper = StrokeLayer::new(Paint::solid(Color::rgb8(255, 0, 0)), 150.0);
+        let appearance = Appearance { items: vec![AppearanceItem::Stroke(lower), AppearanceItem::Stroke(upper)], ..Default::default() };
+        let mut d = Document::new(400.0, 300.0);
+        let layer = d.layers[0].id;
+        let id = d.alloc_id();
+        d.insert(Some(layer), 0, Node::path(id, PathData::from_bezpath(&path), appearance)).unwrap();
+        let (s, p) = (Selection::default(), paint());
+        let sample = |d: &Document| sample_color_at(&cx(d, &s, &p), center + (14.0, -14.0)).map(|c| c.to_hex());
+        assert_eq!(with_trim_inner_lobes(false, || sample(&d)).as_deref(), Some("#ff0000"));
+        assert_eq!(with_trim_inner_lobes(true, || sample(&d)).as_deref(), Some("#0000ff"));
+        d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().opacity = 0.5;
+        assert_eq!(with_trim_inner_lobes(true, || sample(&d)).as_deref(), Some("#0000ff"));
     }
 
     /// The color of `n`'s fill (or stroke) at `p` from its measured proxy paints: the reference

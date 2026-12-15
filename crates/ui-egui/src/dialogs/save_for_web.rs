@@ -15,6 +15,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
 use vectorcraft_engine::cmd::webexport::{self, Optimized, WebOutput, WebRender, WebSettings};
+use vectorcraft_render::effects::stroke::{trim_key, with_trim_inner_lobes};
 use vectorcraft_render::encode::quantize::Reduction;
 
 use craft::behavior::PixelSize;
@@ -46,6 +47,10 @@ pub(crate) struct WebExport {
     opening: Arc<()>,
     /// The rendering of the art before optimisation, by [`render_key`].
     render: Option<(String, Result<Arc<WebRender>, String>)>,
+    /// The stroke trimming key last used to refresh the dialog's panes.
+    trim: u64,
+    /// The last pane requests, used to refresh the pictures when stroke trimming changes.
+    variants: Vec<WantedVariant>,
     /// The Original pane's picture, `None` while the dialog has not been given the current rendering's.
     original: Option<SizedTexture>,
     /// The last Optimize to File Size result with the art it measured ([`art_key`]).
@@ -199,6 +204,7 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let s = remembered(app);
     app.web_export = WebExport {
         document: Some(document),
+        trim: trim_key(),
         table: serde_json::to_value(&s.color_table).unwrap_or_default(),
         kept: kept_of(&s),
         ..WebExport::default()
@@ -354,10 +360,10 @@ fn temp_folder() -> Result<String, String> {
 
 /// What the rendering for `s` depends on: the active document, its revision and the settings that
 /// change the image's pixels.
-fn render_key(app: &VectorcraftApp, s: &WebSettings) -> Option<String> {
+fn render_key(app: &VectorcraftApp, s: &WebSettings, trim: u64) -> Option<String> {
     let st = app.session.active()?;
     Some(format!(
-        "{}:{}:{:?}:{:?}:{:?}:{}:{}:{:?}:{:?}",
+        "{}:{}:{trim}:{:?}:{:?}:{:?}:{}:{}:{:?}:{:?}",
         st.uid,
         st.revision,
         s.width,
@@ -376,21 +382,25 @@ pub(super) fn optimized_result<'a>(optimized: &'a Option<Value>, art: &str) -> O
     optimized.as_ref().filter(|r| r["art"] == json!(art))
 }
 
-/// The active document, its revision and its selected objects and slices, which an Optimize to File
-/// Size result was measured on. The selection decides the slices Save writes with `slices: selected`
+/// The active document, its revision, selected objects, slices and stroke trimming key for
+/// an Optimize to File Size result. The selection decides the slices Save writes with `slices: selected`
 /// and the slice Current Slice measures, and a selection made on the canvas or with the Slice
 /// Selection tool leaves the revision as it is.
 pub(super) fn art_key(app: &VectorcraftApp) -> String {
-    app.session.active().map_or_else(String::new, |st| format!("{}:{}:{:?}:{:?}", st.uid, st.revision, st.selection.objects, st.selection.slices))
+    app.session
+        .active()
+        .map_or_else(String::new, |st| format!("{}:{}:{}:{:?}:{:?}", st.uid, st.revision, trim_key(), st.selection.objects, st.selection.slices))
 }
 
 /// The rendering for `s`, made again only when [`render_key`] differs from the kept one. A new
 /// rendering makes the Original pane's picture stale ([`WebExport::original`]).
 fn render_for(app: &mut VectorcraftApp, s: &WebSettings) -> Result<(String, Arc<WebRender>), String> {
-    let key = render_key(app, s).ok_or("no document")?;
+    let trim = trim_key();
+    let key = render_key(app, s, trim).ok_or("no document")?;
     if app.web_export.render.as_ref().is_none_or(|(k, _)| *k != key) {
         let st = app.session.active().ok_or("no document")?;
-        app.web_export.render = Some((key.clone(), webexport::render(&st.doc, s).map(Arc::new)));
+        let render = with_trim_inner_lobes(trim & 1 != 0, || webexport::render(&st.doc, s));
+        app.web_export.render = Some((key.clone(), render.map(Arc::new)));
         app.web_export.original = None;
     }
     match &app.web_export.render {
@@ -536,8 +546,21 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         ask_path(app, &host, asked.id, req, &asked.options);
     }
     let wanted = on_dialog(&host, HostedSaveForWeb::wanted_variants).unwrap_or_default();
+    let trim = trim_key();
+    let trim_changed = std::mem::replace(&mut app.web_export.trim, trim) != trim;
     if !wanted.is_empty() {
         answer_variants(app, ctx, &host, &wanted);
+        app.web_export.variants = wanted;
+    } else if trim_changed {
+        let variants = std::mem::take(&mut app.web_export.variants);
+        if variants.is_empty() {
+            let p = settings_of(&asked.options, &app.web_export.table, &app.web_export.kept, None);
+            if let Ok(s) = app.session.web_settings(&p) {
+                let _ = render_for(app, &s);
+            }
+        }
+        answer_variants(app, ctx, &host, &variants);
+        app.web_export.variants = variants;
     }
 }
 

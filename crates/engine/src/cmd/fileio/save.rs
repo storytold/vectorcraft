@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::Document;
+use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_trim_inner_lobes};
 
 use super::super::{CommandSpec, Result, Session, always, bad, bool_or, clock_date, cmd, date_param, has_doc, str_param};
 use super::{
@@ -649,6 +650,8 @@ pub struct SaveJob {
     recording_options: Value,
     /// The document when the job was made: what counts as saved once the file is written.
     snapshot: Arc<Document>,
+    /// The stroke trimming setting when the job's document was captured.
+    trim_inner_lobes: bool,
     /// The live document `snapshot` was made from, and the date stamped on `snapshot` (not on the
     /// live document until the file is written).
     source: Arc<Document>,
@@ -981,6 +984,7 @@ fn job_for_stamped(s: &Session, st: &DocState, plan: SavePlan, stamped: Option<i
         own = Arc::new(d);
     }
     let mut snapshot = st.doc.clone();
+    let trim_inner_lobes = trims_inner_lobes();
     if let Some(at) = stamped {
         stamp_doc_dates(Arc::make_mut(&mut own), at);
         stamp_doc_dates(Arc::make_mut(&mut snapshot), at);
@@ -1024,7 +1028,7 @@ fn job_for_stamped(s: &Session, st: &DocState, plan: SavePlan, stamped: Option<i
     super::check_linked_scripts(cmd, plan.format.id, st, &checked)?;
     super::access::check_native_images(cmd, plan.format.id, &st.doc, crate::cmd::links::LinkBase::of(st), &checked)?;
     let redact_paths = !plan.path_given;
-    Ok(SaveJob { plan, doc, params, recording_options, snapshot, source: st.doc.clone(), stamped, boards, redact_paths })
+    Ok(SaveJob { plan, doc, params, recording_options, snapshot, trim_inner_lobes, source: st.doc.clone(), stamped, boards, redact_paths })
 }
 
 impl SaveJob {
@@ -1099,11 +1103,11 @@ impl SaveJob {
     /// Encode one file of `doc` in the job's format.
     fn encode_one(&self, doc: &Document) -> Result<Encoded> {
         let (cmd, f) = (self.plan.mode.command(), self.plan.format);
-        let enc = match f.id {
+        let enc = with_trim_inner_lobes(self.trim_inner_lobes, || match f.id {
             "ai" | "ait" => encode_ai(cmd, f, doc, &self.params),
             "eps" => super::eps::encode_save(doc, &self.params),
             _ => encode_all(doc, f.id, &self.params),
-        }
+        })
         .map_err(|e| named_for_save(cmd, e))?;
         // A legacy .ai file per artboard, or the files the EPS encoder writes: one, or with Use
         // Artboards and two or more artboards the central file at the path and a file per
@@ -1231,7 +1235,7 @@ impl SaveJob {
         let mut written = 0u64;
         let mut fill = |w: &mut dyn std::io::Write| {
             let mut out = Counted { inner: std::io::BufWriter::with_capacity(STREAM_BUFFER, StopsWhenCancelled(w)), n: 0 };
-            let r = super::native::encode_to(cmd, f, &doc, &self.params, &mut out);
+            let r = with_trim_inner_lobes(self.trim_inner_lobes, || super::native::encode_to(cmd, f, &doc, &self.params, &mut out));
             written = out.n;
             let r = match r {
                 Ok(()) => out.inner.flush(),

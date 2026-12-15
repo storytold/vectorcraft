@@ -1803,6 +1803,27 @@ fn drawings_doc() -> Document {
     d
 }
 
+/// A fallback reported during baking reaches every drawing once.
+#[test]
+fn drawings_report_a_lobe_fallback_during_baking() {
+    use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, note_lobe_fallback, with_trim_inner_lobes};
+
+    let d = drawings_doc();
+    let o = opts(&d);
+    let drawings = [(o.region, true), (o.region, false)];
+    let outputs = with_trim_inner_lobes(true, || {
+        crate::export_drawings_with(&d, &o, &drawings, |doc| {
+            note_lobe_fallback();
+            note_lobe_fallback();
+            crate::bake_for_drawings(doc)
+        })
+    })
+    .unwrap();
+    for out in outputs {
+        assert_eq!(out.warnings.iter().filter(|w| w.as_str() == STROKE_OUTLINE_LOBES).count(), 1);
+    }
+}
+
 #[test]
 fn drawings_apply_the_live_effects_once_and_match_drawings_written_alone() {
     let d = drawings_doc();

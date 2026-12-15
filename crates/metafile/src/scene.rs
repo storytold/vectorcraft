@@ -42,6 +42,8 @@ const TOO_MANY_GRADIENT_PIXELS: &str = "gradients past 64,000,000 pixels in all 
 const TEXT_OUTLINES: &str = "type is written as outlines: it can't be searched, selected or read aloud as text";
 const PATTERN_TILES: &str = "pattern fills are written as their tiles, one shape each";
 const PATTERN_SHAPES: &str = "pattern fills are written as their tiles, one shape for each part of the tile";
+/// A stroke whose outline could not be filled was drawn with the original pen settings.
+const STROKE_PEN: &str = "a stroke whose outline could not be filled was written with a plain pen";
 /// How far (points) art may lie past a convex clip, or a pattern's art past its tile, and still
 /// count as inside (what the device units round away).
 const INSIDE_TOL: f64 = 1e-6;
@@ -131,6 +133,8 @@ pub(crate) struct Scene<'a> {
     region: Rect,
     /// The format clips (EMF).
     clips: bool,
+    /// The writer outlines plain strokes at a minimum device width (PICT).
+    outline_pen: bool,
     ops: Vec<Op>,
     warnings: Vec<String>,
     /// Decoded images by key (`None`: can't be decoded, left out).
@@ -159,6 +163,7 @@ impl<'a> Scene<'a> {
             symbols: doc.symbol_boxes().quick(),
             region,
             clips,
+            outline_pen: false,
             ops: vec![],
             warnings: vec![],
             images: HashMap::new(),
@@ -170,6 +175,13 @@ impl<'a> Scene<'a> {
             whole_tiles: false,
             crop: None,
         }
+    }
+
+    /// The scene with plain strokes left to the writer's pen, for a writer that outlines them
+    /// itself (PICT).
+    pub fn with_outlined_pen(mut self, outline_pen: bool) -> Self {
+        self.outline_pen = outline_pen;
+        self
     }
 
     /// The scene with `px` pixels of gradient images to write in place of [`MAX_GRADIENT_PIXELS`].
@@ -534,10 +546,14 @@ impl<'a> Scene<'a> {
         // A pen paints one colour along the path itself: anything else is the stroke's outline,
         // filled.
         let flat_paint = matches!(st.paint, Paint::Solid { .. }) || !self.clips;
-        if !stroke::is_plain(st) || !flat_paint {
+        let plain = if self.outline_pen { stroke::is_plain(st) } else { stroke::is_plain_along(bp, st) };
+        if !plain || !flat_paint {
             let region = stroke::outline_region(&PathData::from_bezpath(bp), rule, st).to_bezpath();
-            self.fill(&region, FillRule::NonZero, &st.paint, st.opacity, st.paint_bounds(bounds));
-            return;
+            if !region.elements().is_empty() || !stroke::is_plain(st) || !flat_paint {
+                self.fill(&region, FillRule::NonZero, &st.paint, st.opacity, st.paint_bounds(bounds));
+                return;
+            }
+            self.warn(STROKE_PEN);
         }
         let Some(rgb) = self.flat(&st.paint) else { return };
         self.check_opacity(st.opacity);

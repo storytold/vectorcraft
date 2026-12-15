@@ -46,7 +46,7 @@ use std::collections::HashMap;
 
 use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::hit::{Hit, HitKind, compound_part_at, hit_test, leaves_at, marquee_in_view, selected_hidden_at};
+use vectorcraft_doc::hit::{Hit, HitKind, compound_part_at, hit_test, leaves_at, marquee_in_view, painted_stroke_hit, selected_hidden_at};
 use vectorcraft_doc::objects_on_path::is_objects_on_path;
 use vectorcraft_doc::{Node, NodeId, NodeKind, OrientedBox};
 
@@ -1103,9 +1103,9 @@ fn raster_coverage(
                         craft_geom::FillRule::EvenOdd => w % 2 != 0,
                     }
                 }
-                // Brush pieces can paint beyond the ordinary stroke tested by hits(). The
-                // broad phase still limits their coverage to the source/effect bounds.
-                vectorcraft_doc::AppearanceItem::Stroke(stroke) => stroke.brush.is_some() || stroke.hits(&bp, rule, p, 0.0),
+                // Brush pieces can paint beyond the ordinary stroke. The broad phase still
+                // limits their coverage to the source/effect bounds.
+                vectorcraft_doc::AppearanceItem::Stroke(stroke) => stroke.brush.is_some() || painted_stroke_hit(stroke, &bp, rule, p, 0.0),
             })
         })
     })

@@ -1029,15 +1029,15 @@ impl Appearance {
     }
 
     /// Does a visible stroke of this appearance along `bp` (filled with `rule`) paint within
-    /// `tol` of `p` ([`StrokeLayer::hits`])?
+    /// `tol` of `p`, including the effect of trimming tight turns?
     pub fn stroke_hit(&self, bp: &BezPath, rule: FillRule, p: Point, tol: f64) -> bool {
-        self.painted_strokes().any(|s| s.hits(bp, rule, p, tol))
+        self.painted_strokes().any(|s| crate::hit::painted_stroke_hit(s, bp, rule, p, tol))
     }
 
     /// Does a visible stroke of this appearance along `bp` (filled with `rule`) paint anywhere
-    /// along the segment `a..b` ([`StrokeLayer::hits_segment`])?
+    /// along the segment `a..b`, including the effect of trimming tight turns?
     pub fn stroke_hit_segment(&self, bp: &BezPath, rule: FillRule, a: Point, b: Point) -> bool {
-        self.painted_strokes().any(|s| s.hits_segment(bp, rule, a, b))
+        self.painted_strokes().any(|s| crate::hit::painted_stroke_hit_segment(s, bp, rule, a, b))
     }
 }
 

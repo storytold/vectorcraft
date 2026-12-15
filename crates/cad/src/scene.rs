@@ -50,6 +50,9 @@ const HATCHES_OFF: &str = "fill hatches are left out: filled areas are written a
 const WIDE_LINES: &str =
     "lines wider than 2.11 mm (the widest lineweight) are written at 2.11 mm: Alter Paths for Appearance writes their true width";
 const STROKE_EXTRAS: &str = "stroke alignment, width profiles, arrowheads and brushes are left out (Maximize Editability writes strokes as lines)";
+const STROKE_TRIMMED_LOBES: &str = "strokes on tight curves are written as lines, which paint the inner lobes that stroke trimming leaves out (Alter Paths for Appearance keeps them out)";
+const STROKE_TRIMMED_LOBES_FALLBACK: &str =
+    "a stroke whose trimmed outline could not be filled was written as a line, which paints the inner lobes that stroke trimming leaves out";
 const CLIPPING: &str = "clipping masks are not applied: the art they clip is written whole";
 const DISTORTED_IMAGES: &str = "images changed by Perspective Distort or Free Distort are written as the nearest parallelogram";
 const TYPE_ITEMS: &str = "fills and strokes added to whole type objects are left out of text entities (outline the text to keep them)";
@@ -965,18 +968,25 @@ impl<'a> Scene<'a> {
         }
         let Some(rgb) = self.paint_rgb(&st.paint) else { return };
         let plain = stroke::is_plain(st);
-        // A linetype has no phase: dashes that start part way into their pattern need outlines.
-        let lined = plain && st.dash.as_ref().is_none_or(starts_with_pattern);
+        // A linetype has no phase: dashes that start part way into their pattern need outlines. A
+        // line also paints the inner lobes of tight turns that stroke trimming leaves out.
+        let plain_along = stroke::is_plain_along(bp, st);
+        let dash_starts_with_pattern = st.dash.as_ref().is_none_or(starts_with_pattern);
+        let lined = plain_along && dash_starts_with_pattern;
         // Alter Paths for Appearance outlines a stroke only when a line can't draw it.
-        let altered = self.o.alter_paths && !(lined && self.line_keeps_width(st.width));
-        if altered || (appearance && !lined) {
+        let width_needs_outline = self.o.alter_paths && !self.line_keeps_width(st.width);
+        if width_needs_outline || ((self.o.alter_paths || appearance) && !lined) {
             let region = stroke::outline_region(&PathData::from_bezpath(bp), rule, st);
-            let style = self.style(rgb, st.opacity, None, None);
-            self.area(&region.to_bezpath(), FillRule::NonZero, &style, true);
-            return;
-        }
-        if !plain {
+            if !region.is_empty() || !plain || !dash_starts_with_pattern || width_needs_outline {
+                let style = self.style(rgb, st.opacity, None, None);
+                self.area(&region.to_bezpath(), FillRule::NonZero, &style, true);
+                return;
+            }
+            self.warn(STROKE_TRIMMED_LOBES_FALLBACK);
+        } else if !plain {
             self.warn(STROKE_EXTRAS);
+        } else if !plain_along {
+            self.warn(STROKE_TRIMMED_LOBES);
         }
         let linetype = st.dash.as_ref().filter(|d| d.is_dashed()).map(|d| self.linetype(d));
         let style = self.style(rgb, st.opacity, Some(st.width), linetype);

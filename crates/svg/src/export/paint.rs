@@ -540,7 +540,9 @@ impl Writer<'_> {
     /// How stroke `st` is written (`bp`: the shape in document space, built on first use from
     /// `paths`): its brush art, or a plain stroke or filled outlines matching the canvas.
     pub(super) fn stroke_plan(&mut self, st: &StrokeLayer, bp: &mut Option<BezPath>, paths: &[&PathData]) -> StrokePlan {
-        if stroke::is_plain(st) {
+        // A plain stroke needs its shape only when the outlines leave out the inner lobes of tight
+        // turns, which a plain stroke would paint.
+        if stroke::is_plain(st) && !stroke::trims_inner_lobes() {
             return StrokePlan::Written(stroke::for_writer(&BezPath::new(), st));
         }
         let bp = bp.get_or_insert_with(|| doc_path(paths));

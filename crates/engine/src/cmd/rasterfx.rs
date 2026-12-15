@@ -1196,11 +1196,15 @@ pub fn export_pdf_with_report(
     // The PDF writer decodes these temporary PNGs before compressing the PDF image streams.
     report.png_compression = PngCompression::Fast;
     report.shadow_cache = Some(ShadowCache::new());
-    let flat = flatten(doc, &mut report);
+    let (flat, fallback) = effects::stroke::with_lobe_fallback(|| flatten(doc, &mut report));
     // Flattening stops early when cancelled, leaving a half-flattened copy that must not be written.
     vectorcraft_doc::cancel::check().map_err(|_| vectorcraft_pdf::PdfError::Cancelled)?;
     let mut exported = vectorcraft_pdf::export_with_report(flat.as_ref().unwrap_or(doc), opts)?;
     exported.warnings.extend(report.warnings());
+    let warning = effects::stroke::STROKE_OUTLINE_LOBES;
+    if fallback && !exported.warnings.iter().any(|w| w == warning) {
+        exported.warnings.push(warning.into());
+    }
     Ok(exported)
 }
 

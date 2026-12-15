@@ -457,7 +457,7 @@ impl VectorcraftApp {
     pub fn selection_box(&mut self) -> Option<vectorcraft_doc::OrientedBox> {
         let st = self.session.active()?;
         let measure = self.session.bounds_measure();
-        let key = (st.uid, st.revision, measure);
+        let key = (st.uid, st.revision, measure, measure.preview.then(vectorcraft_render::effects::stroke::trim_key));
         if let Some((k, b)) = self.canvas.selection_box
             && k == key
         {

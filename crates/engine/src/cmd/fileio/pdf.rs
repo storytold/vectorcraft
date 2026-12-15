@@ -12,6 +12,7 @@ use vectorcraft_pdf::{
     APP, ActiveProfiles, Overprint, PdfError, PdfOptions, PdfPreset, PdfSettings, Standard, THUMBNAIL_SIZE, Thumbnail, default_preset_name,
     leaves_out_bleed, page_bleed,
 };
+use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
 use super::super::flatten::{FlattenOptions, GRADIENTS_RASTERIZED, flatten_document_noting_in, see_through_images};
 use super::super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, str_param, text_param};
@@ -622,7 +623,8 @@ fn encode_carrying_at(
         .filter(|(i, _)| opts.artboards.as_ref().is_none_or(|boards| boards.contains(i)))
         .map(|(_, a)| craft_geom::Rect::new(a.rect.x0 - left, a.rect.y0 - top, a.rect.x1 + right, a.rect.y1 + bottom))
         .collect();
-    let (flat, flattened, gradients) = flatten_for(cmd, doc, set, p, &regions)?;
+    let (flat, fallback) = with_lobe_fallback(|| flatten_for(cmd, doc, set, p, &regions));
+    let (flat, flattened, gradients) = flat?;
     vectorcraft_doc::cancel::check()?;
     if let Some(o) = flattened {
         let kind = if set.standard.flattens() { set.standard.label() } else { set.compatibility.label() };
@@ -636,7 +638,12 @@ fn encode_carrying_at(
         }
     }
     let r = super::super::rasterfx::export_pdf_with_report(flat.as_ref().unwrap_or(doc), &opts).map_err(|e| pdf_error(cmd, e))?;
-    notes.extend(r.warnings.into_iter().map(Note::loss));
+    // The flattener, the editing data and the PDF pages can report the same fallback.
+    for warning in r.warnings.into_iter().chain(fallback.then(|| STROKE_OUTLINE_LOBES.to_string())) {
+        if warning != STROKE_OUTLINE_LOBES || !notes.iter().any(|n| n.text == warning) {
+            notes.push(Note::loss(warning));
+        }
+    }
     notes.extend(r.setting_notes.into_iter().map(Note::setting));
     notes.extend(crate::cmd::fonts::substitution_warning(doc).map(Note::loss));
     Ok((r.bytes, notes))

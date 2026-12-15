@@ -200,10 +200,11 @@ pub fn in_intertwine(doc: &Document, id: NodeId) -> bool {
 
 // ---------- the tool ----------
 
-/// The overlap areas of an Intertwine group, kept for the document revision they were found in.
+/// The overlap areas of an Intertwine group for a document revision and stroke trimming setting.
 struct Found {
     revision: (u64, u64),
     group: NodeId,
+    trim: u64,
     /// What each member paints, by child index.
     areas: Arc<Vec<Option<PathData>>>,
     faces: Arc<Vec<Face>>,
@@ -214,7 +215,7 @@ struct Found {
 pub struct IntertwineTool {
     /// The tool to go back to (Esc, Enter).
     prev: Option<String>,
-    /// The overlap areas of the group, for the document revision they were found in.
+    /// The overlap areas of the group, for the revision and trimming setting they were found with.
     cache: Option<Found>,
     /// What the pointer highlights: the overlap area under it, or where [`MENU_MEMBERS`] or more
     /// members overlap, the outline of the member nearest to it.
@@ -231,14 +232,15 @@ impl IntertwineTool {
         self.found(cx).map(|c| (c.group, c.faces.clone()))
     }
 
-    /// The overlap areas of the selection's group, found again when the document changed.
+    /// The overlap areas of the selection's group, found again when the document or trimming changes.
     fn found(&mut self, cx: &ToolContext) -> Option<&Found> {
         let g = selected_group(cx.doc, &cx.selection.objects)?;
-        if !self.cache.as_ref().is_some_and(|c| c.revision == cx.revision && c.group == g) {
+        let trim = effects::stroke::trim_key();
+        if !self.cache.as_ref().is_some_and(|c| c.revision == cx.revision && c.group == g && c.trim == trim) {
             let children = cx.doc.node(g)?.children()?;
             let areas = painted_areas(children);
             let faces = Arc::new(faces_of(&areas));
-            self.cache = Some(Found { revision: cx.revision, group: g, areas: Arc::new(areas), faces });
+            self.cache = Some(Found { revision: cx.revision, group: g, trim, areas: Arc::new(areas), faces });
         }
         self.cache.as_ref()
     }
@@ -397,6 +399,44 @@ mod tests {
         assert_eq!(at.inside, Point::new(7.0, 5.0));
         assert!(face_at(&f, Point::new(2.0, 5.0)).is_none(), "one square alone is no overlap");
         assert_eq!(drawn_order(&kids, &at), [0, 1]);
+    }
+
+    #[test]
+    fn hover_rechecks_overlap_when_stroke_trimming_changes() {
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{LineCap, Selection, StrokeLayer};
+        use vectorcraft_effects::stroke::with_trim_inner_lobes;
+
+        use crate::testutil::{cx, paint};
+
+        let center = Point::new(200.0, 150.0);
+        let mut path = BezPath::new();
+        path.move_to(center + (30.0, 0.0));
+        let arc = kurbo::Arc::new(center, (30.0, 30.0), 0.0, 1.5 * std::f64::consts::PI, 0.0);
+        arc.to_cubic_beziers(0.01, |a, b, c| path.curve_to(a, b, c));
+        let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 150.0);
+        stroke.cap = LineCap::Butt;
+        let appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() };
+        let mut doc = Document::new(400.0, 300.0);
+        let rect = shapes::rectangle(Rect::new(205.0, 125.0, 225.0, 145.0));
+        let below = Node::path(doc.alloc_id(), rect, Appearance::default_art());
+        let above = Node::path(doc.alloc_id(), PathData::from_bezpath(&path), appearance);
+        let group = doc.alloc_id();
+        let children = vec![Arc::new(below), Arc::new(above)];
+        doc.insert(Some(doc.layers[0].id), 0, Node::new(group, NodeKind::Intertwine { children })).unwrap();
+        let selection = Selection { objects: vec![group], ..Default::default() };
+        let paint = paint();
+        let cx = cx(&doc, &selection, &paint);
+        let mut tool = IntertwineTool::default();
+        let hover = PointerEvent::new(PointerKind::Move, 214.0, 136.0);
+        with_trim_inner_lobes(false, || {
+            tool.pointer(&cx, &hover);
+            assert!(!tool.overlays(&cx).is_empty());
+        });
+        with_trim_inner_lobes(true, || {
+            tool.pointer(&cx, &hover);
+            assert!(tool.overlays(&cx).is_empty());
+        });
     }
 
     #[test]

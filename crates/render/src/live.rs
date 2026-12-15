@@ -78,6 +78,14 @@ impl Default for LiveCache {
 }
 
 impl LiveCache {
+    /// Drop all kept evaluations.
+    pub(crate) fn clear(&mut self) {
+        self.expanded.clear();
+        self.meshes.clear();
+        self.walks.clear();
+        self.distorted.clear();
+    }
+
     /// End of frame `stamp` (see [`FrameCache::sweep`]).
     pub(crate) fn sweep(&mut self, stamp: u64) {
         self.expanded.sweep(stamp);

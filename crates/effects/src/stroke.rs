@@ -9,7 +9,9 @@
 //! - [`width_outline`]: variable-width (profile) strokes, with the stroke's joins at corners;
 //! - [`line_outline`]: the line part of a stroke as one filled outline (profile, dashes, dots,
 //!   caps and joins);
-//! - [`for_writer`] and [`outline_region`]: strokes for the SVG/PDF writers and Outline Stroke;
+//! - [`for_writer`] and [`outline_region`]: strokes for the SVG/PDF writers and Outline Stroke.
+//!   A constant-width Outline Stroke body that exceeds the union limit keeps its lobes, with a
+//!   fallback report for commands that bake the outline;
 //! - [`gradient_slices`] and [`gradient_meshes`]: gradients laid along or across a stroke.
 
 mod dash;
@@ -18,21 +20,184 @@ mod gradient;
 mod outline;
 mod width;
 
+use std::borrow::Cow;
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
+
 pub(crate) use craft_geom::bez::{kink, segments, subpaths, tangent, unit};
-use kurbo::{BezPath, ParamCurve, ParamCurveNearest, PathEl, PathSeg, Rect, Shape};
+use kurbo::{BezPath, ParamCurve, ParamCurveDeriv, ParamCurveNearest, PathEl, PathSeg, Rect, Shape};
 use vectorcraft_doc::arrow;
-use vectorcraft_doc::{LineCap, LineJoin, StrokeAlign, StrokeLayer};
+use vectorcraft_doc::{LineCap, LineJoin, StrokeAlign, StrokeLayer, WidthProfile};
 
 pub(crate) use arrow::push_seg;
 pub use arrow::{Arrow, StrokePieces, cap_extent, stroke_pieces};
 pub use dash::{Dashed, Dot, dash, dash_kept, dot_outline};
 pub use expand::expand;
 pub use gradient::{Slice, WrittenSlices, gradient_meshes, gradient_slices, written_slices};
-pub use outline::{OUTLINE_TOL, Written, WrittenShape, for_writer, is_plain, outline_region};
-pub use width::width_outline;
+pub use outline::{
+    OUTLINE_TOL, Written, WrittenShape, for_writer, is_plain, is_plain_along, outline_region, outline_region_untrimmed, trimmed_stroke_hit,
+    trimmed_stroke_hit_segment,
+};
+
+/// Export warning when a simpler filled outline keeps a stroke's inner lobes.
+pub const STROKE_OUTLINE_LOBES: &str = "a stroke's trimmed outline was too complex to fill, so its inner lobes may be visible";
 
 /// Arc-length accuracy for dashing and trimming (document points).
 const ARCLEN_ACCURACY: f64 = 1e-6;
+
+/// The stroke trimming setting, locked while a change is published to readers.
+static TRIM_INNER_LOBES: Mutex<bool> = Mutex::new(false);
+
+/// The published stroke trimming setting and its generation. Odd generations trim inner lobes.
+static TRIM_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// The stroke trimming setting for the current operation on this thread, if captured.
+    static SCOPED_TRIM: Cell<Option<bool>> = const { Cell::new(None) };
+
+    /// Whether the current fallback scope saw an outline that had to keep its lobes.
+    static LOBE_FALLBACK: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Sets whether the stroke outlines of [`line_outline`], [`outline_region`] and [`for_writer`]
+/// leave out the inner lobes of tight turns, for the whole process (Preferences › General › Trim
+/// Inner Stroke Lobes on Tight Curves, off by default). Where a stroke's half width is more than
+/// the radius a curve turns with, each point of the curve paints out to half the width on both
+/// sides, and on the inner side that reaches past the center of the turn: the swept area then
+/// holds a lobe beyond the centers. Set, the inner side stops at the centers, so such a curve
+/// paints its outer band and its caps. Off, every outline is the swept area, as before.
+pub fn set_trim_inner_lobes(on: bool) {
+    let mut trim = TRIM_INNER_LOBES.lock().unwrap_or_else(PoisonError::into_inner);
+    if *trim != on {
+        *trim = on;
+        TRIM_GENERATION.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Whether stroke outlines on this thread leave out the inner lobes of tight turns.
+pub fn trims_inner_lobes() -> bool {
+    SCOPED_TRIM.with(Cell::get).unwrap_or_else(trims_inner_lobes_globally)
+}
+
+/// Whether the published process setting leaves out inner lobes, ignoring scoped overrides.
+pub fn trims_inner_lobes_globally() -> bool {
+    trim_generation() & 1 != 0
+}
+
+/// Run `f` with the captured stroke trimming setting on this thread, then restore the previous setting.
+pub fn with_trim_inner_lobes<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    /// Restores the previous override when the operation returns or unwinds.
+    struct Restore(Option<bool>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SCOPED_TRIM.with(|trim| trim.set(self.0));
+        }
+    }
+
+    let _restore = Restore(SCOPED_TRIM.with(|trim| trim.replace(Some(on))));
+    f()
+}
+
+/// Run `f` and report whether outlining fell back to keeping lobes. Restore the previous
+/// scope on return or unwind, passing any fallback on to it.
+pub fn with_lobe_fallback<R>(f: impl FnOnce() -> R) -> (R, bool) {
+    /// Restores the previous fallback scope.
+    struct Restore(Option<bool>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LOBE_FALLBACK.with(|fallback| {
+                let reported = fallback.get() == Some(true);
+                fallback.set(self.0.map(|previous| previous || reported));
+            });
+        }
+    }
+
+    let _restore = Restore(LOBE_FALLBACK.with(|fallback| fallback.replace(Some(false))));
+    let result = f();
+    (result, LOBE_FALLBACK.with(Cell::get) == Some(true))
+}
+
+/// Report a fallback to the current scope, including one reported by a nested command.
+pub fn note_lobe_fallback() {
+    LOBE_FALLBACK.with(|fallback| {
+        if fallback.get().is_some() {
+            fallback.set(Some(true));
+        }
+    });
+}
+
+/// The generation of the process-wide stroke trimming setting.
+pub fn trim_generation() -> u64 {
+    TRIM_GENERATION.load(Ordering::Acquire)
+}
+
+/// A cache key for stroke geometry: the process-wide generation and the setting in effect on this
+/// thread ([`trims_inner_lobes`]), so work drawn with the same setting, scoped or not, shares it.
+pub fn trim_key() -> u64 {
+    (trim_generation() << 1) | u64::from(trims_inner_lobes())
+}
+
+/// [`expand`] without the inner lobes of tight turns.
+fn expand_trimmed(path: &BezPath, style: &kurbo::Stroke, tol: f64) -> BezPath {
+    expand::expand_lobes(path, style, tol, true).0
+}
+
+/// What outlines the constant-width parts of a stroke's line, leaving out inner lobes if `trim` is set.
+fn line_stroker(trim: bool) -> Stroker {
+    if trim { expand_trimmed } else { expand }
+}
+
+/// Whether an undashed, constant-width stroke could have an inner lobe. A negative result
+/// rules out lobes using the expander's curvature bound, without fitting any offsets.
+pub fn may_have_inner_lobe(line: &BezPath, st: &StrokeLayer, width: f64) -> bool {
+    if st.profile.is_some() || !(width > 0.0 && width.is_finite()) || line.elements().is_empty() {
+        return false;
+    }
+    if !matches!(line.elements().first(), Some(PathEl::MoveTo(_))) {
+        return true;
+    }
+    line.segments().any(|seg| {
+        let c = match seg {
+            PathSeg::Quad(q) => q.raise(),
+            PathSeg::Cubic(c) => c,
+            PathSeg::Line(_) => return false,
+        };
+        expand::may_turn_tightly(&c, &c.deriv(), width / 2.0)
+    })
+}
+
+/// Whether the constant-width stroke along `line` has an inner lobe at `width` and `tol`.
+pub fn has_inner_lobe(line: &BezPath, st: &StrokeLayer, width: f64, tol: f64) -> bool {
+    st.profile.is_none() && lobe_outline(line, st, width, tol).is_some()
+}
+
+/// The trimmed [`line_outline`] of `st` along `line` at `width` and `tol`, when trimming leaves out
+/// an inner lobe of a tight turn. Includes width profiles, dashes, and dots.
+pub(crate) fn lobe_outline(line: &BezPath, st: &StrokeLayer, width: f64, tol: f64) -> Option<BezPath> {
+    if let Some(profile) = &st.profile {
+        let (out, lobes) = profile_outline(line, profile, st, width, tol, true);
+        return lobes.then_some(out);
+    }
+    if !may_have_inner_lobe(line, st, width) {
+        return None;
+    }
+    let tol = tol.max(1e-4);
+    let style = style(st, width);
+    // As `outline_by` outlines a stroke without a width profile: the dashes or the line, then the
+    // dots.
+    let (path, dots) = match st.dash.as_ref().and_then(|d| dash(line, d)) {
+        Some(d) => (Cow::Owned(d.path), d.dots),
+        None => (Cow::Borrowed(line), point_dots(line)),
+    };
+    let (mut out, lobes) = expand::expand_lobes(&path, &style, tol, true);
+    lobes.then(|| {
+        out.extend(dot_outline(&dots, width, st.cap, tol).iter());
+        out
+    })
+}
 
 /// Does `bp` end with a `ClosePath`?
 pub fn is_closed(bp: &BezPath) -> bool {
@@ -69,34 +234,70 @@ pub fn style(st: &StrokeLayer, width: f64) -> kurbo::Stroke {
 /// the width profile (each dash and dot as wide as the profile where it sits along the path), with
 /// the stroke's caps and joins. Fill it with the non-zero rule. Arrowheads are not included.
 pub fn line_outline(line: &BezPath, st: &StrokeLayer, width: f64, tol: f64) -> BezPath {
-    outline_by(expand, line, st, width, tol)
+    let trim = trims_inner_lobes();
+    outline_by(line_stroker(trim), line, st, width, tol, trim)
+}
+
+/// [`line_outline`] with the inner lobes of tight turns kept, including for width profiles,
+/// regardless of [`trims_inner_lobes`]. Use for geometry a file defines (PostScript `strokepath`).
+pub fn line_outline_untrimmed(line: &BezPath, st: &StrokeLayer, width: f64, tol: f64) -> BezPath {
+    outline_by(expand, line, st, width, tol, false)
+}
+
+/// Filled outline of `bp` stroked with `width` scaled by `profile`, with the caps, joins and miter
+/// limit of `st`, flattened to `tol`.
+pub fn width_outline(bp: &BezPath, width: f64, profile: &WidthProfile, st: &StrokeLayer, tol: f64) -> BezPath {
+    width::width_outline(bp, width, profile, st, tol, trims_inner_lobes()).0
+}
+
+/// [`width_outline`] with the full swept area. Use for geometry other than a stroke's appearance,
+/// such as the Blob Brush's swept tip.
+pub fn width_outline_untrimmed(bp: &BezPath, width: f64, profile: &WidthProfile, st: &StrokeLayer, tol: f64) -> BezPath {
+    width::width_outline(bp, width, profile, st, tol, false).0
+}
+
+/// Outline the profiled line, including its dashes and dots, and report whether it had inner lobes.
+fn profile_outline(line: &BezPath, profile: &WidthProfile, st: &StrokeLayer, width: f64, tol: f64, trim: bool) -> (BezPath, bool) {
+    if line.elements().is_empty() || width <= 0.0 || !width.is_finite() {
+        return (BezPath::new(), false);
+    }
+    let tol = tol.max(1e-4);
+    let Some(d) = st.dash.as_ref().and_then(|d| dash(line, d)) else {
+        return width::width_outline(line, width, profile, st, tol, trim);
+    };
+    let (mut out, lobes) = width::outline_spans(&d.path, &d.spans, width, profile, st, tol, trim);
+    for dot in &d.dots {
+        // The dot spans the profile's left and right widths there.
+        let (l, r) = profile.at(dot.t);
+        let (l, r) = (l.max(0.0), r.max(0.0));
+        let at = dot.at + width::left(dot.dir) * (width * (l - r) / 4.0);
+        out.extend(dot_outline(&[Dot { at, ..*dot }], width * (l + r) / 2.0, st.cap, tol).iter());
+    }
+    (out, lobes)
 }
 
 /// What outlines a constant-width stroke: the path, the stroke's style and the tolerance.
 type Stroker = fn(&BezPath, &kurbo::Stroke, f64) -> BezPath;
 
-/// [`line_outline`], with `stroker` outlining the parts of one width.
-fn outline_by(stroker: Stroker, line: &BezPath, st: &StrokeLayer, width: f64, tol: f64) -> BezPath {
+/// [`line_outline`], with `stroker` outlining the parts of one width and `trim` used for width profiles.
+fn outline_by(
+    stroker: impl FnOnce(&BezPath, &kurbo::Stroke, f64) -> BezPath,
+    line: &BezPath,
+    st: &StrokeLayer,
+    width: f64,
+    tol: f64,
+    trim: bool,
+) -> BezPath {
+    if let Some(profile) = &st.profile {
+        return profile_outline(line, profile, st, width, tol, trim).0;
+    }
     if line.elements().is_empty() || width <= 0.0 || !width.is_finite() {
         return BezPath::new();
     }
     let tol = tol.max(1e-4);
-    let dashed = st.dash.as_ref().and_then(|d| dash(line, d));
-    match (st.profile.as_ref(), dashed) {
-        (Some(profile), None) => width_outline(line, width, profile, st, tol),
-        (Some(profile), Some(d)) => {
-            let mut out = width::outline_spans(&d.path, &d.spans, width, profile, st, tol);
-            for dot in &d.dots {
-                // The dot spans the profile's left and right widths there.
-                let (l, r) = profile.at(dot.t);
-                let (l, r) = (l.max(0.0), r.max(0.0));
-                let at = dot.at + width::left(dot.dir) * (width * (l - r) / 4.0);
-                out.extend(dot_outline(&[Dot { at, ..*dot }], width * (l + r) / 2.0, st.cap, tol).iter());
-            }
-            out
-        }
-        (None, Some(d)) => dashed_outline(stroker, &d, st, width, tol),
-        (None, None) => {
+    match st.dash.as_ref().and_then(|d| dash(line, d)) {
+        Some(d) => dashed_outline(stroker, &d, st, width, tol),
+        None => {
             let mut out = stroker(line, &style(st, width), tol);
             out.extend(dot_outline(&point_dots(line), width, st.cap, tol).iter());
             out
@@ -110,7 +311,7 @@ pub fn line_outline_profile_near(line: &BezPath, st: &StrokeLayer, width: f64, t
     if st.dash.is_some() || line.elements().is_empty() || width <= 0.0 || !width.is_finite() {
         return None;
     }
-    width::width_outline_near(line, width, st.profile.as_ref()?, st, tol, near)
+    width::width_outline_near(line, width, st.profile.as_ref()?, st, tol, near, trims_inner_lobes())
 }
 
 /// [`line_outline`] of a dashed line without a width profile, made of only the dashes and dots on
@@ -124,12 +325,12 @@ pub fn dashed_line_outline_kept(line: &BezPath, st: &StrokeLayer, width: f64, to
     if width <= 0.0 || !width.is_finite() {
         return Some(BezPath::new());
     }
-    Some(dashed_outline(expand, &d, st, width, tol.max(1e-4)))
+    Some(dashed_outline(line_stroker(trims_inner_lobes()), &d, st, width, tol.max(1e-4)))
 }
 
 /// The filled outline of the dashes and dots `d` of a stroke `st` without a width profile, at
 /// `width` and flattened/fitted to `tol`, the dashes outlined by `stroker`.
-fn dashed_outline(stroker: Stroker, d: &Dashed, st: &StrokeLayer, width: f64, tol: f64) -> BezPath {
+fn dashed_outline(stroker: impl FnOnce(&BezPath, &kurbo::Stroke, f64) -> BezPath, d: &Dashed, st: &StrokeLayer, width: f64, tol: f64) -> BezPath {
     let mut out = stroker(&d.path, &style(st, width), tol);
     out.extend(dot_outline(&d.dots, width, st.cap, tol).iter());
     out

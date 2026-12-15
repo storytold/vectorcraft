@@ -55,6 +55,9 @@ impl Writer<'_> {
         // An inside or outside stroke is drawn on the glyph outlines instead
         // ([`Self::aligned_char_strokes`]): SVG strokes text centred only.
         if st.has_stroke() && !aligned(st) {
+            if vectorcraft_effects::stroke::trims_inner_lobes() {
+                self.warn("Strokes on type kept as text are written without trimming their inner lobes. Outlining the type keeps the trimmed look.");
+            }
             // Weight, cap, join, miter limit and dashes as for object strokes; a gradient spans
             // the text grown by half the weight, as on the canvas.
             let layer = st.stroke_layer();
