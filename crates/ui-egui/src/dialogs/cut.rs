@@ -172,6 +172,7 @@ struct MachineRow {
     /// The tool conditions a program selects, numbered from 1.
     conditions: Option<f64>,
     media_width: Option<f64>,
+    file_extension: Option<String>,
     notes: String,
     verified: bool,
 }
@@ -226,6 +227,7 @@ impl Catalog {
                     acceleration: range(&m["acceleration"]),
                     conditions: m["conditions"].as_f64(),
                     media_width: m["mediaWidth"].as_f64(),
+                    file_extension: m["fileExtension"].as_str().map(str::to_string),
                     notes: text(m, "notes"),
                     verified: m["verified"].as_bool().unwrap_or(false),
                 })
@@ -837,7 +839,7 @@ fn confirm(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFiel
     let fields = &fields;
     let mut p = params(catalog, fields);
     let machine = catalog.machine(fields).cloned().unwrap_or_default();
-    let ext = catalog.language(&machine, fields).map_or_else(|| "plt".to_string(), |l| l.extension.clone());
+    let ext = machine.file_extension.as_deref().or_else(|| catalog.language(&machine, fields).map(|l| l.extension.as_str())).unwrap_or("plt");
     if let Some(path) = fields.text(PATH).filter(|p| !p.is_empty()) {
         // `io::run_to_file` writes the bytes itself, so `cut.export` never sees the path: the file the
         // document was read from, when reading it left things out, is refused here as `cut.export` refuses it.
@@ -848,7 +850,7 @@ fn confirm(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFiel
             ));
         }
         p["path"] = json!(path);
-        io::run_to_file(app, "cut.export", &ext, p, exported)?;
+        io::run_to_file(app, "cut.export", ext, p, exported)?;
     } else {
         // Encoded before the save panel opens, so a refused setting keeps the dialog open. The
         // document it was made from is the one whose source file is checked, and the bytes encoded
@@ -861,7 +863,7 @@ fn confirm(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFiel
         // The cutter language comes from the job settings. The picked file's extension does not select it.
         let recorded = io::export::take_back_step(app, at, "cut.export", None);
         let bytes = io::export::take_output(&mut reply)?;
-        io::save::target_path(app, None, &ext, move |app, picked| {
+        io::save::target_path(app, None, ext, move |app, picked| {
             let write = |app: &mut VectorcraftApp, picked: String, bytes: &[u8], reply: Value, recorded: Option<(String, Value, WriteSnapshot)>| {
                 let step = io::export::written_step(app, recorded.as_ref(), &picked)?;
                 io::save::write_reporting(app, &picked, bytes)?;
