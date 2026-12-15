@@ -933,11 +933,11 @@ impl MemberDrag {
 /// The path a click at `p` attaches the selected objects to: the path object hit there, when it can
 /// take objects, is in no Objects on Path group, is not a clipping path or part of a compound path,
 /// blend, envelope, repeat or Intertwine group ([`vectorcraft_doc::objects_on_path::held`]), and
-/// something else is selected.
+/// something outside the target's ancestry is selected. No selected object can contain the path.
 pub fn target(cx: &ToolContext, p: Point) -> Option<(NodeId, BezPath)> {
     let h = vectorcraft_doc::hit::hit_test(cx.doc, p, cx.hit_options())?;
     let n = cx.doc.node(h.leaf)?;
-    if h.ancestry.iter().filter(|a| **a != h.leaf).any(|a| cx.doc.node(*a).is_some_and(is_objects_on_path)) {
+    if h.ancestry.iter().filter(|a| **a != h.leaf).any(|a| cx.selection.contains(*a) || cx.doc.node(*a).is_some_and(is_objects_on_path)) {
         return None;
     }
     if vectorcraft_doc::objects_on_path::held(cx.doc, h.leaf).is_some() || !cx.selection.objects.iter().any(|id| *id != h.leaf) {
@@ -1509,6 +1509,28 @@ mod tests {
             assert!(t.pointer(&c, &ev(PointerKind::Drag, at.x, at.y)).is_empty(), "{}", t.id());
             assert!(t.pointer(&c, &ev(PointerKind::Up, at.x, at.y)).is_empty(), "{}: the release keeps nothing", t.id());
         }
+    }
+
+    #[test]
+    fn a_path_inside_a_selected_group_is_not_highlighted_as_a_target() {
+        let (mut d, line, square) = doc();
+        let group = d.alloc_id();
+        d.wrap(&[line], |children| Node::group(group, children)).unwrap();
+        let mut selection = Selection::default();
+        selection.set([square, group]);
+        let paint = paint();
+        let at = Point::new(200.0, 300.0);
+        let mut tool = ObjectsOnPathTool::default();
+        let context = cx(&d, &selection, &paint);
+        tool.pointer(&context, &ev(PointerKind::Move, at.x, at.y));
+        assert!(tool.overlays(&context).is_empty());
+        assert_eq!(tool.cursor(&context, at, Mods::default()), Cursor::Arrow);
+        tool.pointer(&context, &ev(PointerKind::Down, at.x, at.y));
+        assert_eq!(tool.pointer(&context, &ev(PointerKind::Up, at.x, at.y)), vec![Action::Status(CLICK_PATH.into())]);
+
+        selection.set([square]);
+        let context = cx(&d, &selection, &paint);
+        assert_eq!(target(&context, at).map(|(id, _)| id), Some(line), "an unselected group can hold the target");
     }
 
     #[test]

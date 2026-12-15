@@ -19881,8 +19881,8 @@ refuses a guide, a compound path, type, a path without length, a path already in
 clipping path, and a path inside a compound path, blend, envelope, repeat or Intertwine group. As objects, it skips
 layers and refuses graphs, objects already in an Objects on Path group, clipping paths, and objects inside a blend,
 envelope, repeat or Intertwine group; a member of a compound path attaches as its whole compound path. The tool
-does not highlight a clipping path or a path inside a blend, envelope, repeat or Intertwine group, and a click on one
-attaches nothing. A click that is not on a path the selection can attach to runs no command and says what to do next in
+does not highlight a clipping path, a path inside a blend, envelope, repeat or Intertwine group, or a path inside
+one of the selected objects, and a click on one attaches nothing. A click that is not on a path the selection can attach to runs no command and says what to do next in
 the status bar: select the objects to attach when nothing is selected, or nothing but the path clicked, and click a
 path otherwise. A click that attaches clears that message; one the command refuses shows the command's error.
 
