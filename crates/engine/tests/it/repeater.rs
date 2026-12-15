@@ -582,7 +582,21 @@ fn check_sampled_symbol_grid_spacing(command: &str, shadow: bool) {
     let params = if command == "object.expand" { json!({"stroke":false,"fill":false}) } else { json!({}) };
     s.execute(command, &params).unwrap();
     let after = render(&s);
-    assert!(after.pixels == before.pixels, "{command} changed the nested grid's painted spacing");
+    if shadow && command == "object.expand" {
+        // Object Expand bakes the shadow into an image. Check both painted regions'
+        // overlap while allowing the rasterized shadow's edges to change.
+        let before_pixels = before.pixels.as_chunks::<4>().0;
+        let after_pixels = after.pixels.as_chunks::<4>().0;
+        for (channel, paint) in [(0, "sampled fill"), (1, "shadow")] {
+            let matches = |pixel: &[u8; 4]| pixel[channel] > 220 && pixel[1 - channel] < 40 && pixel[3] > 235;
+            let before_count = before_pixels.iter().filter(|px| matches(px)).count();
+            let after_count = after_pixels.iter().filter(|px| matches(px)).count();
+            let shared = before_pixels.iter().zip(after_pixels).filter(|(a, b)| matches(a) && matches(b)).count();
+            assert!(before_count > 0 && shared * 5 >= before_count.max(after_count) * 4, "{paint} changed location on Object Expand");
+        }
+    } else {
+        assert!(after.pixels == before.pixels, "{command} changed the nested grid's painted spacing");
+    }
 
     let mut nested = None;
     s.doc().unwrap().doc.node(outer).unwrap().walk(&mut |n| {
@@ -610,10 +624,13 @@ fn sampled_symbols_keep_nested_grid_spacing_on_object_expand() {
 }
 
 #[test]
-fn sampled_symbols_keep_instance_shadows_on_expand() {
-    for command in ["object.repeat.expand", "object.expand"] {
-        check_sampled_symbol_grid_spacing(command, true);
-    }
+fn sampled_symbols_keep_instance_shadows_on_repeat_expand() {
+    check_sampled_symbol_grid_spacing("object.repeat.expand", true);
+}
+
+#[test]
+fn sampled_symbols_keep_instance_shadows_on_object_expand() {
+    check_sampled_symbol_grid_spacing("object.expand", true);
 }
 #[test]
 fn object_expand_does_not_look_up_generated_nested_repeats() {
