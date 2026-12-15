@@ -1078,7 +1078,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.quickActions.add",
         "Add to Quick Actions",
         "",
-        "{command: id} add a button for `command` at the end of the Properties panel's Quick Actions for the kind of the selection (multiple, path, group, type, image, blend, symbol or other), as Add to Quick Actions in the panel's More Quick Actions menu does: a default Quick Action the user removed, or a menu bar item, by the id a toolbar made with New Toolbar holds it by (toolbar.addCommand); kept in the preferences; a menu path or a command with params finds its menu bar item, as for toolbar.addCommand; nothing selected, an unknown command, one the Quick Actions or the Image Trace button show already, a default Quick Action this selection does not offer, or more than 64 commands for the kind is an error and changes nothing → {kind, changed, actions: [{command, label}]}",
+        "{command: id} add a button for `command` at the end of the Properties panel's Quick Actions for the kind of the selection (multiple, path, group, type, image, blend, symbol or other), as Add to Quick Actions in the panel's More Quick Actions menu does: a default Quick Action the user removed, or a menu bar item, by the id a toolbar made with New Toolbar holds it by (toolbar.addCommand); the button of an item in a submenu shows the submenu's name before the item's (Slice: Make); kept in the preferences; a menu path or a command with params finds its menu bar item, as for toolbar.addCommand; nothing selected, an unknown command, one the Quick Actions or the Image Trace button show already, a default Quick Action this selection does not offer, or more than 64 commands for the kind is an error and changes nothing → {kind, changed, actions: [{command, label}]}",
     ),
     (
         "ui.quickActions.remove",
@@ -1102,7 +1102,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.quickActions.list",
         "List Quick Actions",
         "",
-        "{} the Properties panel's Quick Actions for the selection and what its More Quick Actions menu lists: the default Quick Actions the selection offers that were removed, then every Object menu item, and Type menu item for a selection that holds type, that acts on the selection and can run now; nothing selected is an error → {kind, changed, actions: [{command, label}], more: [{command, label, shown, addable}]} (`addable` false for a command shown already or run by the Image Trace button a selected image shows, a default Quick Action this selection does not offer, or any command while the kind holds 64)",
+        "{} the Properties panel's Quick Actions for the selection and what its More Quick Actions menu lists: the default Quick Actions the selection offers that were removed, then every Object menu item, and Type menu item for a selection that holds type, that acts on the selection and can run now (the Type menu's font lists and installed plug-ins' commands are left out); nothing selected is an error → {kind, changed, actions: [{command, label}], more: [{command, label, shown, addable}]} (`addable` false for a command shown already or run by the Image Trace button a selected image shows, a default Quick Action this selection does not offer, or any command while the kind holds 64)",
     ),
     (
         "ui.recolorDialog",

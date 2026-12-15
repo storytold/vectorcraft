@@ -19,6 +19,7 @@ use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
+use vectorcraft_tools::builder::{is_live_paint, live_paint_takes};
 use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
 
 use crate::VectorcraftApp;
@@ -156,6 +157,12 @@ enum Without {
 const SELECTION_TARGETS: &[(&str, Without, fn(&VectorcraftApp) -> bool)] = &[
     ("imageTrace.make", Without::Fails, has_trace_target),
     ("imageTrace.makeAndExpand", Without::Fails, has_trace_target),
+    ("imageTrace.release", Without::Fails, crate::panels::image_trace::any_trace_selected),
+    ("imageTrace.expand", Without::Fails, crate::panels::image_trace::any_trace_selected),
+    ("livePaint.make", Without::Fails, can_make_live_paint),
+    ("livePaint.merge", Without::Fails, |app| crate::panels::selection_len(app) > 1 && super::can_merge_live_paint(app)),
+    ("livePaint.release", Without::Fails, has_live_paint),
+    ("livePaint.expand", Without::Fails, has_live_paint),
     ("text.setStyle", Without::Fails, has_selected_text),
     ("type.smartPunctuation", Without::Runs, has_selected_text),
     ("text.insertInline", Without::Fails, |app| {
@@ -214,6 +221,21 @@ fn selection_target(app: &VectorcraftApp, id: &str) -> Option<(Without, bool)> {
 /// Whether Image Trace finds an object to trace in the selection.
 fn has_trace_target(app: &VectorcraftApp) -> bool {
     vectorcraft_engine::cmd::image_trace_target(&app.session, &Value::Null).is_ok()
+}
+
+/// Whether Live Paint › Make takes every selected object and has something to make: one Live Paint group selected alone
+/// is made already.
+fn can_make_live_paint(app: &VectorcraftApp) -> bool {
+    app.session.active().is_some_and(|st| {
+        let nodes: Vec<_> = st.selection.objects.iter().filter_map(|id| st.doc.node(*id)).collect();
+        let made_already = matches!(nodes.as_slice(), [only] if is_live_paint(only));
+        !nodes.is_empty() && !made_already && nodes.into_iter().all(live_paint_takes)
+    })
+}
+
+/// Whether a selected object is a Live Paint group.
+fn has_live_paint(app: &VectorcraftApp) -> bool {
+    app.session.active().is_some_and(|st| st.selection.objects.iter().any(|id| st.doc.node(*id).is_some_and(is_live_paint)))
 }
 
 /// Whether the selection holds any objects.

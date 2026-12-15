@@ -6598,12 +6598,13 @@ The Properties panel keeps its Quick Actions for each kind of selection: `multip
 A kind the user has not changed shows the default Quick Actions. The More Quick Actions button (…) after them opens
 a menu. The menu lists the default Quick Actions the selection offers that were removed, then every Object menu item,
 and Type menu item for a selection that holds type, that acts on the selection and can run now. More Quick Actions
-leaves out the Type menu's font lists. A click on a row runs it, and its Add to Quick Actions submenu adds a row's
-command to the Quick Actions. An added command from a submenu shows the innermost submenu's translated name before
-its own, as in “Slice: Make”. A Quick Actions button's context menu has Move Left, Move Right and Remove from Quick
-Actions. The More Quick Actions menu's Edit Quick Actions submenu has the same items for each button, which the
-keyboard reaches also while a button is dimmed. The Properties panel menu has Reset Quick Actions. These are
-VectorCraft's own.
+leaves out the Type menu's font lists and the commands of installed plug-ins. A click on a row runs it, and its Add to
+Quick Actions submenu adds a row's command to the Quick Actions. An added command from a submenu shows the innermost
+submenu's translated name before its own, as in “Slice: Make”. A Quick Actions button's context menu has Move Left,
+Move Right and Remove from Quick Actions. The More Quick Actions menu's Edit Quick Actions submenu has the same items
+for each button, which the keyboard reaches also while a button is dimmed. The Properties panel menu has Reset Quick
+Actions. These are VectorCraft's own. The `ui.quickActions.*` commands run in the app's window, and headless
+automation refuses them.
 
 - `ui.quickActions.add {command}` adds `command` at the end of the selection's Quick Actions. `command` is a default
   Quick Action's command or a menu bar item, by the id `toolbar.addCommand` takes for it. A default Quick Action that

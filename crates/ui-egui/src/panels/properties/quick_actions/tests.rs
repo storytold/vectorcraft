@@ -110,8 +110,7 @@ fn edit_pattern_needs_a_pattern_in_the_selection() {
     app.run("object.pattern.make", json!({"ids": [plain], "name": "Checks", "edit": false})).unwrap();
     app.run("paint.setFill", json!({"ids": [patterned], "swatch": "Checks"})).unwrap();
     let edit = "object.pattern.edit";
-    let lists_edit =
-        |app: &mut VectorcraftApp| app.run(LIST, json!({})).unwrap()["more"].as_array().unwrap().iter().any(|m| m["command"] == edit);
+    let lists_edit = |app: &mut VectorcraftApp| app.run(LIST, json!({})).unwrap()["more"].as_array().unwrap().iter().any(|m| m["command"] == edit);
     assert!(lists_edit(&mut app));
     app.run("select.set", json!({"ids": [plain]})).unwrap();
     assert!(!lists_edit(&mut app));
@@ -592,4 +591,55 @@ fn the_panel_menus_reset_is_on_only_after_a_change() {
     assert!(reset_on(&app));
     app.run(RESET, json!({})).unwrap();
     assert!(!reset_on(&app));
+}
+
+/// The commands of `ids` that More Quick Actions lists for the selection.
+fn listed_of(app: &mut VectorcraftApp, ids: [&'static str; 3]) -> Vec<&'static str> {
+    let listed = app.run(LIST, json!({})).unwrap();
+    let more = listed["more"].as_array().unwrap();
+    ids.into_iter().filter(|id| more.iter().any(|m| m["command"] == *id)).collect()
+}
+
+/// More Quick Actions lists Live Paint › Make for a path, Release and Expand for the Live Paint group it makes, and none
+/// of them for type, which Live Paint does not take.
+#[test]
+fn live_paint_rows_follow_the_selection() {
+    let live_paint = ["livePaint.make", "livePaint.release", "livePaint.expand"];
+    let mut app = new_app();
+    front_rect(&mut app);
+    assert_eq!(listed_of(&mut app, live_paint), ["livePaint.make"]);
+    app.run("livePaint.make", json!({})).unwrap();
+    assert_eq!(listed_of(&mut app, live_paint), ["livePaint.release", "livePaint.expand"]);
+    let text = app.run("text.create", json!({"x": 50, "y": 200, "text": "Hi"})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [text]})).unwrap();
+    assert_eq!(listed_of(&mut app, live_paint), [""; 0]);
+}
+
+/// Merge Live Paint removed for a Live Paint group and a path is listed again, while two plain paths list no Merge.
+#[test]
+fn live_paint_merge_needs_a_live_paint_group() {
+    let mut app = new_app();
+    let (back, _) = front_rect(&mut app);
+    let merge = "livePaint.merge";
+    let other = rect(&mut app, 120.0);
+    app.run("select.set", json!({"ids": [back, other]})).unwrap();
+    assert_eq!(listed_of(&mut app, [merge, "livePaint.release", "livePaint.make"]), ["livePaint.make"]);
+    app.run("select.set", json!({"ids": [other]})).unwrap();
+    let group = app.run("livePaint.make", json!({})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [back, group]})).unwrap();
+    app.run(REMOVE, json!({"command": merge})).unwrap();
+    assert!(listed_of(&mut app, [merge, "livePaint.release", "livePaint.make"]).contains(&merge));
+}
+
+/// More Quick Actions lists Image Trace › Release and Expand for a traced image and not for the image before it.
+#[test]
+fn image_trace_release_is_listed_for_a_trace() {
+    let trace = ["imageTrace.release", "imageTrace.expand", "object.hide"];
+    let mut app = new_app();
+    front_rect(&mut app);
+    app.run("object.rasterize", json!({"ppi": 72})).unwrap();
+    assert_eq!(listed_of(&mut app, trace), ["object.hide"]);
+    let made = app.session.execute("imageTrace.make", &json!({"preset": "Default"})).unwrap();
+    app.run("select.set", json!({"ids": [made["id"]]})).unwrap();
+    assert_eq!(listed_of(&mut app, trace), trace);
 }

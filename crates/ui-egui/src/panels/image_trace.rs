@@ -218,7 +218,7 @@ impl Target {
 }
 
 /// Whether any selected object is an Image Trace object.
-fn any_trace_selected(app: &VectorcraftApp) -> bool {
+pub(crate) fn any_trace_selected(app: &VectorcraftApp) -> bool {
     app.session.active().is_some_and(|st| st.selection.objects.iter().any(|id| st.doc.node(*id).is_some_and(is_trace)))
 }
 
