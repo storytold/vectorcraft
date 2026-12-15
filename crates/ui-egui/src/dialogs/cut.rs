@@ -22,10 +22,10 @@
 //!
 //! OK (Export Cut File) asks where to save and runs `cut.export`; Dry Run (`ui.cutDryRun`) runs
 //! `cut.dryRun`. Send writes the program `cut.export` would write to the connection in the
-//! background, and becomes Cancel Send while it runs; it is a button only, never a command, only the
-//! person at the keyboard starts a send, and the web build has it disabled. OK is refused while a
-//! send runs, and closing the dialog cancels the send and reports how far it got on the status line. OK, Dry Run and Send remember the settings in the preferences, each
-//! machine's tool settings under its id, and choosing a machine loads its tool settings.
+//! background. Cancel Send is available until the connection is closing. Send is a desktop
+//! button started by the person at the keyboard. Export Cut File waits for the send to finish.
+//! Closing the dialog asks the transfer to stop and reports its progress. Export Cut File, Dry Run
+//! and Send remember each machine's settings in preferences, and choosing a machine loads them.
 //!
 //! Read Panel Settings and Write Panel Settings are buttons only too, like Send: only the person at
 //! the keyboard reads or writes a cutter's panel, in the background, and never while a job is being
@@ -74,6 +74,7 @@ const DRY_RUN: &str = "dryRun";
 const SEND: &str = "send";
 /// What a running send is doing: `{stage, sent, total}`.
 const SENDING: &str = "__sending";
+const CLOSING: &str = "closing";
 /// How the last send ended: `{ok, message}`.
 const SENT: &str = "__sent";
 /// The `usbDevice` value that sends to the one connected cutter with the chosen machine's USB ids
@@ -100,6 +101,7 @@ const PANEL: &str = "__panel";
 /// The panel setting rows, which are not remembered.
 const PANEL_KEYS: [&str; 5] = ["panelBladeOffset", "panelForce", "panelQuality", "panelSmoothing", "panelAutoUnroll"];
 /// The `panelBladeOffset` value that leaves the panel's blade offset as it is.
+#[cfg(not(target_arch = "wasm32"))]
 const KEEP: &str = "keep";
 /// Why a panel button pressed by automation reads or writes nothing.
 const PANEL_BY_PERSON: &str = "Only the person at the keyboard can read or write a cutter's panel settings";
@@ -342,9 +344,12 @@ pub(crate) struct Open {
     panel_target: [Option<FieldValue>; 7],
 }
 
-/// What a panel request that ended well brought back.
+/// What a panel request that ended well brought back. The web build starts no panel request, so
+/// there the enum has no variants.
 enum PanelDone {
+    #[cfg(not(target_arch = "wasm32"))]
     Read(vectorcraft_cut::panel::Report),
+    #[cfg(not(target_arch = "wasm32"))]
     Wrote,
 }
 
@@ -383,6 +388,25 @@ impl Drop for Sending {
     /// A send stops when its dialog closes.
     fn drop(&mut self) {
         self.control.cancel();
+    }
+}
+
+fn require_canceled_worker_finished(app: &mut VectorcraftApp) -> Result<(), String> {
+    if app.canceled_cut_worker.as_ref().is_some_and(|worker| !worker.is_finished()) {
+        return Err(tl!("Wait for the canceled cutter operation to finish.").into());
+    }
+    app.canceled_cut_worker = None;
+    Ok(())
+}
+
+fn close_open(app: &mut VectorcraftApp, mut open: Open) {
+    // Cancel before taking the status snapshot. Keep the handle until the worker releases its connection.
+    if let Some(sending) = &mut open.sending {
+        sending.control.cancel();
+        app.status(closed_while_sending(sending));
+        app.canceled_cut_worker = sending.thread.take();
+    } else if let Some(panel) = &mut open.panel {
+        app.canceled_cut_worker = panel.thread.take();
     }
 }
 
@@ -716,8 +740,12 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         return Err("no document".into());
     }
     // Keep an open dialog's progress and result while a send or panel request is running.
-    if is_open(app) && app.cut_dialog.as_ref().is_some_and(|o| o.sending.is_some() || o.panel.is_some()) {
-        return Ok(Value::Null);
+    if is_open(app) {
+        if app.cut_dialog.as_ref().is_some_and(|o| o.sending.is_some() || o.panel.is_some()) {
+            return Ok(Value::Null);
+        }
+    } else if let Some(closed) = app.cut_dialog.take() {
+        close_open(app, closed);
     }
     let reply = app.session.execute("cut.machines", &json!({})).map_err(|e| e.to_string())?;
     let catalog = Catalog::read(&reply);
@@ -747,7 +775,7 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     Ok(Value::Null)
 }
 
-/// Send, or Cancel Send while a send runs. The web build cannot reach a cutter.
+/// Send, or Cancel Send while a transfer can still be stopped.
 fn send_button(fields: &DialogFields) -> FooterButton {
     if cfg!(target_arch = "wasm32") {
         return FooterButton::new(tl!("Send"), DialogRole::Other)
@@ -755,8 +783,13 @@ fn send_button(fields: &DialogFields) -> FooterButton {
             .disabled_reason(tl!("Sending to a cutter needs the desktop app: export the cut file instead."))
             .stays_open(true);
     }
-    let label = if fields.get(SENDING).is_some() { tl!("Cancel Send") } else { tl!("Send") };
-    FooterButton::new(label, DialogRole::Other).stays_open(true)
+    let Some(FieldValue::Json(sending)) = fields.get(SENDING) else {
+        return FooterButton::new(tl!("Send"), DialogRole::Other).stays_open(true);
+    };
+    FooterButton::new(tl!("Cancel Send"), DialogRole::Other)
+        .stays_open(true)
+        .enabled(sending["stage"].as_str() != Some(CLOSING))
+        .disabled_reason(tl!("Closing the connection…"))
 }
 
 /// Remembers the settings of `fields`: the machine and layout, and the tool settings under the machine.
@@ -782,6 +815,7 @@ fn remember(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFie
 /// The file the document was read from, when reading it left things out, is refused when typed in
 /// Path, and asked about first when picked in the save panel.
 fn confirm(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFields) -> Result<(), String> {
+    require_canceled_worker_finished(app)?;
     // OK closes the dialog, canceling any pending operation and dropping its result.
     if app.cut_dialog.as_ref().is_some_and(|o| o.sending.is_some()) {
         return Err(EXPORT_WHILE_SENDING.into());
@@ -903,6 +937,7 @@ pub(crate) fn dry_run(app: &mut VectorcraftApp) -> Result<Value, String> {
 /// a value is missing, or the job is refused.
 #[cfg(not(target_arch = "wasm32"))]
 fn start_send(app: &mut VectorcraftApp) -> Result<(), String> {
+    require_canceled_worker_finished(app)?;
     let catalog = app.cut_dialog.as_ref().map(|o| Arc::clone(&o.catalog)).ok_or("Cut is not open")?;
     if app.cut_dialog.as_ref().is_some_and(|o| o.sending.is_some()) {
         return Err("a job is being sent already".into());
@@ -953,7 +988,9 @@ fn start_send(app: &mut VectorcraftApp) -> Result<(), String> {
 /// request, or injected input) is refused and starts nothing.
 fn send_pressed(app: &mut VectorcraftApp) {
     if let Some(sending) = app.cut_dialog.as_ref().and_then(|o| o.sending.as_ref()) {
-        sending.control.cancel();
+        if sending.control.stage() != vectorcraft_cut::send::Stage::Closing {
+            sending.control.cancel();
+        }
         return;
     }
     if app.automation_is_acting() {
@@ -981,7 +1018,7 @@ fn show_sending(app: &mut VectorcraftApp) {
         Stage::Waiting => "waiting",
         Stage::FindingMarks => "findingMarks",
         Stage::Sending => "sending",
-        Stage::Closing => "closing",
+        Stage::Closing => CLOSING,
     };
     let Some(result) = ended else {
         let (sent, total) = sending.control.progress();
@@ -996,13 +1033,17 @@ fn show_sending(app: &mut VectorcraftApp) {
     let file = sending.file.take();
     // The bytes known to have gone out before a send failed: the write that failed may have taken more.
     let (done, total) = sending.control.progress();
+    let program_write_attempted = sending.control.program_write_attempted();
     if let Some(open) = app.cut_dialog.as_mut() {
         open.sending = None;
     }
     set_field(app, SENDING, None);
     let mut sent = match result {
         Ok(bytes) => json!({"ok": true, "bytes": bytes, "warnings": warnings}),
-        Err(message) => json!({"ok": false, "message": message, "stage": stage, "sent": done, "total": total, "warnings": warnings}),
+        Err(message) => json!({
+            "ok": false, "message": message, "stage": stage, "sent": done, "total": total,
+            "programWriteAttempted": program_write_attempted, "warnings": warnings,
+        }),
     };
     if let Some(file) = file {
         sent["file"] = json!(file);
@@ -1015,14 +1056,24 @@ fn show_sending(app: &mut VectorcraftApp) {
 /// it is in, so its outcome is not known.
 fn closed_while_sending(sending: &Sending) -> String {
     let (sent, total) = sending.control.progress();
-    match sending.done.try_recv() {
-        Ok(Ok(bytes)) => format!("Sent {bytes} bytes."),
-        Ok(Err(message)) => message,
-        Err(mpsc::TryRecvError::Empty) => {
-            format!("Closing Cut asked the send to stop when {sent} of {total} bytes had gone out; the cutter may still cut what it received")
+    let sent = sent.to_string();
+    let total = total.to_string();
+    let mut status = match sending.done.try_recv() {
+        Ok(Ok(bytes)) => return crate::i18n::fmt(tl!("Sent {bytes} bytes."), &[("bytes", &bytes.to_string())]),
+        Ok(Err(message)) => crate::i18n::message(crate::i18n::current(), &message),
+        Err(mpsc::TryRecvError::Empty) => crate::i18n::fmt(
+            tl!("Closing Cut asked the send to stop when {sent} of {total} bytes had been confirmed."),
+            &[("sent", &sent), ("total", &total)],
+        ),
+        Err(mpsc::TryRecvError::Disconnected) => {
+            crate::i18n::fmt(tl!("Sending stopped with {sent} of {total} bytes confirmed."), &[("sent", &sent), ("total", &total)])
         }
-        Err(mpsc::TryRecvError::Disconnected) => format!("Sending stopped after {sent} of {total} bytes"),
+    };
+    if sending.control.program_write_attempted() {
+        status.push(' ');
+        status.push_str(tl!("The cutter may still cut what it received."));
     }
+    status
 }
 
 /// Waits for the running send to end, for tests: the send's own thread is the handshake.
@@ -1070,6 +1121,7 @@ fn start_panel(app: &mut VectorcraftApp, action: &'static str) -> Result<(), Str
     use vectorcraft_cut::panel;
 
     sync_panel_target(app);
+    require_canceled_worker_finished(app)?;
     let catalog = app.cut_dialog.as_ref().map(|o| Arc::clone(&o.catalog)).ok_or("Cut is not open")?;
     if app.cut_dialog.as_ref().is_some_and(|o| o.sending.is_some()) {
         return Err(PANEL_WHILE_SENDING.into());
@@ -1167,7 +1219,9 @@ fn show_panel(app: &mut VectorcraftApp) {
         }
     }
     let state = match result {
+        #[cfg(not(target_arch = "wasm32"))]
         Ok(PanelDone::Wrote) => json!({"ok": true, "action": action}),
+        #[cfg(not(target_arch = "wasm32"))]
         Ok(PanelDone::Read(report)) => {
             let c = report.conditions;
             let mut unread = report.unread;
@@ -1277,8 +1331,10 @@ fn sync_panel_target(app: &mut VectorcraftApp) {
         return;
     }
     open.panel_target = target;
-    // Dropping the request cancels it and prevents a late reply after switching back.
-    open.panel = None;
+    // Dropping the request prevents a late reply after switching back, but its worker may still be active.
+    if let Some(mut panel) = open.panel.take() {
+        app.canceled_cut_worker = panel.thread.take();
+    }
     for key in PANEL_KEYS.into_iter().chain([PANEL]) {
         set_field(app, key, None);
     }
@@ -1298,17 +1354,17 @@ pub(crate) fn sync(app: &mut VectorcraftApp) {
 /// runs `cut.preview` again when the fields, the selection or the document have changed.
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(open) = app.cut_dialog.take() else { return };
-    let Some(dialogs) = app.dialogs() else { return };
-    let Some(action) = dialogs.with(|h| h.get_mut_by_id::<HostedParamDialog>(dialog_id(KIND)).map(|d| d.take_action())) else {
-        // The dialog closed: a send still running is canceled as `open` drops, and the status
-        // line says how far it got.
-        if let Some(sending) = &open.sending {
-            app.status(closed_while_sending(sending));
-        }
+    let Some(action) =
+        app.dialogs().and_then(|dialogs| dialogs.with(|h| h.get_mut_by_id::<HostedParamDialog>(dialog_id(KIND)).map(|d| d.take_action())))
+    else {
+        close_open(app, open);
         return;
     };
     let catalog = Arc::clone(&open.catalog);
-    let Some(fields) = fields_of(app) else { return };
+    let Some(fields) = fields_of(app) else {
+        close_open(app, open);
+        return;
+    };
     app.cut_dialog = Some(open);
     let fields = sync_machine(app, fields);
     // A Dry Run refusal stays shown when the preview below is made again in the same frame.
@@ -1511,7 +1567,7 @@ fn send_ui(ui: &mut egui::Ui, sending: Option<&Value>, sent: Option<&Value>, pre
             "waiting" => tl!("Waiting for the cutter to be ready…").to_string(),
             "findingMarks" => tl!("Waiting for the cutter to find the registration marks…").to_string(),
             "sending" => crate::i18n::fmt(tl!("Sending: {sent} of {total} bytes."), &[("sent", &done.to_string()), ("total", &total.to_string())]),
-            "closing" => tl!("Closing the connection…").to_string(),
+            CLOSING => tl!("Closing the connection…").to_string(),
             _ => tl!("Opening the connection…").to_string(),
         };
         Text::new(stage).show(ui);
@@ -1548,7 +1604,7 @@ fn sent_text(s: &Value) -> String {
 fn partial_text(s: &Value) -> Option<String> {
     let sent = s["sent"].as_u64().unwrap_or(0);
     if sent == 0 {
-        return matches!(s["stage"].as_str(), Some("sending" | "closing" | "waiting" | "findingMarks"))
+        return (s["programWriteAttempted"].as_bool() == Some(true))
             .then(|| tl!("The cutter may have received part of the job before the send failed and may still cut what it received.").to_string());
     }
     let sent = sent.to_string();

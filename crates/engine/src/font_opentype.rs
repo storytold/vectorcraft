@@ -16,6 +16,85 @@ pub struct Features {
     pub palettes: Vec<BTreeMap<String, [u8; 3]>>,
     #[serde(skip_serializing_if = "is_zero")]
     pub preview_palette: usize,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub small_caps: String,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub stylistic_sets: BTreeMap<u8, String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub fractions: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub contextual: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub preview_features: Vec<String>,
+    #[serde(skip_serializing_if = "Style::is_regular")]
+    pub style: Style,
+    #[serde(skip_serializing_if = "is_default_slant")]
+    pub italic_angle: i8,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub weight_instances: BTreeMap<u16, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub intermediate_masters: BTreeMap<u16, String>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub width_axis: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub slant_axis: bool,
+    #[serde(skip_serializing_if = "is_default_width")]
+    pub preview_width: u8,
+    #[serde(skip_serializing_if = "is_default_slant")]
+    pub preview_slant: i8,
+}
+
+fn is_default_width(value: &u8) -> bool {
+    *value == 100
+}
+
+fn is_default_slant(value: &i8) -> bool {
+    *value == 0
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Style {
+    #[default]
+    Regular,
+    Italic,
+    Bold,
+    BoldItalic,
+}
+
+impl Style {
+    fn is_regular(&self) -> bool {
+        *self == Self::Regular
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Regular => "Regular",
+            Self::Italic => "Italic",
+            Self::Bold => "Bold",
+            Self::BoldItalic => "Bold Italic",
+        }
+    }
+
+    pub(crate) fn bold(self) -> bool {
+        matches!(self, Self::Bold | Self::BoldItalic)
+    }
+
+    pub(crate) fn italic(self) -> bool {
+        matches!(self, Self::Italic | Self::BoldItalic)
+    }
+
+    fn instance_name(self, label: &str) -> String {
+        if self.italic() && !label.split([' ', '-']).any(|word| word.eq_ignore_ascii_case("Italic")) {
+            format!("{label} Italic")
+        } else {
+            label.to_owned()
+        }
+    }
 }
 
 fn is_zero(value: &usize) -> bool {
@@ -33,6 +112,19 @@ impl Default for Features {
             preview_alternate: 0,
             palettes: Vec::new(),
             preview_palette: 0,
+            small_caps: String::new(),
+            stylistic_sets: BTreeMap::new(),
+            fractions: String::new(),
+            contextual: String::new(),
+            preview_features: Vec::new(),
+            style: Style::Regular,
+            italic_angle: 0,
+            weight_instances: BTreeMap::new(),
+            intermediate_masters: BTreeMap::new(),
+            width_axis: false,
+            slant_axis: false,
+            preview_width: 100,
+            preview_slant: 0,
         }
     }
 }
@@ -44,25 +136,50 @@ pub(crate) struct Plan {
     pub layers: BTreeMap<char, Vec<(char, [u8; 3])>>,
     pub masters: BTreeMap<char, char>,
     pub palettes: Vec<BTreeMap<[u8; 3], [u8; 3]>>,
+    replacements: BTreeMap<Tag, BTreeMap<char, char>>,
+    fractions: BTreeMap<Vec<char>, char>,
+    contextual: BTreeMap<(char, char, char), char>,
+    pub style: Style,
+    pub italic_angle: i8,
+    pub weight_instances: BTreeMap<u16, String>,
+    intermediate_masters: BTreeMap<char, BTreeMap<u16, char>>,
+    width_axis: bool,
+    slant_axis: bool,
 }
 
 use write_fonts::{
     tables::{
         colr::{BaseGlyph, Colr, Layer},
         cpal::{ColorRecord, Cpal},
-        fvar::{AxisInstanceArrays, Fvar, VariationAxisRecord},
-        gsub::{AlternateSet, AlternateSubstFormat1, Gsub, Ligature, LigatureSet, LigatureSubstFormat1, SubstitutionLookup},
+        fvar::{AxisInstanceArrays, Fvar, InstanceRecord, VariationAxisRecord},
+        gsub::{
+            AlternateSet, AlternateSubstFormat1, Gsub, Ligature, LigatureSet, LigatureSubstFormat1, ReverseChainSingleSubstFormat1,
+            SingleSubstFormat2, SubstitutionChainContext, SubstitutionLookup,
+        },
         gvar::{GlyphDelta, GlyphDeltas, GlyphVariations, Gvar, Tent},
-        layout::{Feature, FeatureList, FeatureRecord, LangSys, Lookup, LookupFlag, LookupList, Script, ScriptList, ScriptRecord},
+        layout::{
+            ChainedSequenceContext, ChainedSequenceContextFormat3, CoverageTable, Feature, FeatureList, FeatureRecord, LangSys, Lookup, LookupFlag,
+            LookupList, Script, ScriptList, ScriptRecord, SequenceLookupRecord,
+        },
         name::NameRecord,
-        stat::{AxisRecord, Stat},
+        stat::{AxisRecord, AxisValueFormat1, AxisValueTableFlags, Stat},
     },
     types::{F2Dot14, Fixed, GlyphId, GlyphId16, NameId, Tag},
 };
 
 impl Plan {
     pub(crate) fn is_empty(&self) -> bool {
-        self.ligatures.is_empty() && self.alternates.is_empty() && self.layers.is_empty() && self.masters.is_empty()
+        self.ligatures.is_empty()
+            && self.alternates.is_empty()
+            && self.layers.is_empty()
+            && !self.is_variable()
+            && self.replacements.is_empty()
+            && self.fractions.is_empty()
+            && self.contextual.is_empty()
+    }
+
+    pub(crate) fn is_variable(&self) -> bool {
+        !self.masters.is_empty() || self.width_axis || self.slant_axis
     }
 
     pub(crate) fn palette_color(&self, palette: usize, color: [u8; 3]) -> [u8; 3] {
@@ -93,6 +210,21 @@ fn rules(text: &str) -> Result<Vec<(&str, &str)>, String> {
                 .ok_or_else(|| "Enter each rule as input=output and separate rules with commas.".into())
         })
         .collect()
+}
+
+fn check_normalization(letters: &Letters, sequence: &str) -> Result<(), String> {
+    use unicode_normalization::UnicodeNormalization;
+    for (start, _) in sequence.char_indices() {
+        let tail = &sequence[start..];
+        for end in tail.char_indices().skip(2).map(|(i, _)| i).chain([tail.len()]) {
+            let part = &tail[..end];
+            let composed: String = part.nfc().collect();
+            if composed != part && composed.chars().all(|ch| letters.contains_key(&ch)) {
+                return Err(format!("Use the normalized characters in the substitution or change the mapped glyphs.\n{composed}"));
+            }
+        }
+    }
+    Ok(())
 }
 
 impl Features {
@@ -133,6 +265,10 @@ impl Features {
         colors.into_iter().map(|[r, g, b]| (format!("{r:02X}{g:02X}{b:02X}"), [r, g, b])).collect()
     }
 
+    pub fn preview_tags() -> impl Iterator<Item = String> {
+        ["smcp", "frac", "calt"].into_iter().map(str::to_string).chain((1..=20).map(|i| format!("ss{i:02}")))
+    }
+
     pub fn apply(&self, letters: &mut Letters) -> Result<(), String> {
         if !(400..=900).contains(&self.preview_weight) || self.preview_alternate > 32 {
             return Err("Use a preview weight from 400 to 900 and an alternate index from 0 to 32.".into());
@@ -144,21 +280,11 @@ impl Features {
         };
         let mut plan = Plan::default();
         for (seq, dst) in rules(&self.ligatures)? {
-            use unicode_normalization::UnicodeNormalization;
             let chars: Vec<_> = seq.chars().collect();
             if !(2..=32).contains(&chars.len()) {
                 return Err("Use 2 to 32 characters per ligature.".into());
             }
-            for (start, _) in seq.char_indices() {
-                let tail = &seq[start..];
-                for end in tail.char_indices().skip(2).map(|(i, _)| i).chain([tail.len()]) {
-                    let part = &tail[..end];
-                    let composed: String = part.nfc().collect();
-                    if composed != part && composed.chars().all(|ch| letters.contains_key(&ch)) {
-                        return Err(format!("Use the normalized characters in the ligature or change the mapped glyphs.\n{composed}"));
-                    }
-                }
-            }
+            check_normalization(letters, seq)?;
             let bidi = unicode_bidi::BidiInfo::new(seq, None);
             if script_runs(seq, 0..seq.len(), false).len() > 1 || bidi.levels.windows(2).any(|p| p[0] != p[1]) {
                 return Err(format!("Keep each ligature in one script and text direction.\n{seq}"));
@@ -212,20 +338,154 @@ impl Features {
             }
             plan.palettes.push(replacements);
         }
+        if self.style.bold() && !plan.masters.is_empty() {
+            return Err("Use a regular or italic base for variable weights.".into());
+        }
+        if self.weight_instances.len() > 20 || (!self.weight_instances.is_empty() && plan.masters.is_empty()) {
+            return Err("Use up to 20 named instances with variable weight masters.".into());
+        }
+        let mut labels = std::collections::BTreeSet::new();
+        let picker_key = |name: &str| name.chars().filter(char::is_ascii_alphanumeric).flat_map(char::to_lowercase).collect::<String>();
+        for (&weight, label) in &self.weight_instances {
+            let key = picker_key(label);
+            if !self.style.italic() && (key.contains("italic") || key.contains("oblique") || key == "it") {
+                return Err("Use upright names for upright weight instances.".into());
+            }
+            if !(401..=900).contains(&weight)
+                || label.is_empty()
+                || label.len() > 48
+                || !label.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, ' ' | '-'))
+                || label.trim() != label
+                || picker_key(&self.style.instance_name(label)) == picker_key(self.style.label())
+                || key.is_empty()
+                || !labels.insert(picker_key(&self.style.instance_name(label)))
+            {
+                return Err("Give each weight from 401 to 900 a distinct style name using letters, numbers, spaces or hyphens.".into());
+            }
+        }
+        if !(-45..=45).contains(&self.italic_angle) || (!self.style.italic() && self.italic_angle != 0) {
+            return Err("Use an angle from -45 to 45 degrees for italic styles.".into());
+        }
+        plan.style = self.style;
+        plan.italic_angle = self.italic_angle;
+        plan.weight_instances.clone_from(&self.weight_instances);
+        if self.intermediate_masters.len() > 8 {
+            return Err("Use at most eight intermediate weight positions.".into());
+        }
+        for (&weight, text) in &self.intermediate_masters {
+            if !(401..900).contains(&weight) || text.trim().is_empty() {
+                return Err("Enter master rules at intermediate weights from 401 to 899.".into());
+            }
+            for (src, dst) in rules(text)? {
+                let (base, master) = (glyph(src)?, glyph(dst)?);
+                if base == master
+                    || !plan.masters.contains_key(&base)
+                    || plan.intermediate_masters.entry(base).or_default().insert(weight, master).is_some()
+                {
+                    return Err("Map a glyph with a heavy master to one different drawing at each intermediate weight.".into());
+                }
+            }
+        }
+        if !(75..=100).contains(&self.preview_width) || !(-12..=0).contains(&self.preview_slant) || (self.slant_axis && self.style.italic()) {
+            return Err("Use a preview width from 75 to 100 and a slant from -12 to 0. Start a slant axis with upright outlines.".into());
+        }
+        plan.width_axis = self.width_axis;
+        plan.slant_axis = self.slant_axis;
+        let tags: std::collections::BTreeSet<_> = Self::preview_tags().collect();
+        let previews: std::collections::BTreeSet<_> = self.preview_features.iter().collect();
+        if previews.len() != self.preview_features.len() || previews.into_iter().any(|tag| !tags.contains(tag)) {
+            return Err("Choose distinct OpenType preview tags.".into());
+        }
+        let mut add_replacements = |tag, text: &str| -> Result<(), String> {
+            let mut substitutions = BTreeMap::new();
+            for (input, output) in rules(text)? {
+                let (a, b) = (glyph(input)?, glyph(output)?);
+                if a == b || substitutions.insert(a, b).is_some() {
+                    return Err("Map each source to one different replacement glyph.".into());
+                }
+            }
+            if !substitutions.is_empty() {
+                plan.replacements.insert(tag, substitutions);
+            }
+            Ok(())
+        };
+        add_replacements(Tag::new(b"smcp"), &self.small_caps)?;
+        for (&number, rules) in &self.stylistic_sets {
+            if !(1..=20).contains(&number) {
+                return Err("Use stylistic set numbers from 1 to 20.".into());
+            }
+            let tag = Tag::new(&[b's', b's', b'0' + number / 10, b'0' + number % 10]);
+            add_replacements(tag, rules)?;
+        }
+        for (input, output) in rules(&self.fractions)? {
+            let fraction =
+                input.split_once('/').filter(|(a, b)| !a.is_empty() && !b.is_empty() && a.bytes().chain(b.bytes()).all(|n| n.is_ascii_digit()));
+            let chars: Vec<_> = input.chars().collect();
+            if fraction.is_none() || chars.len() > 32 || chars.iter().any(|c| !letters.contains_key(c)) {
+                return Err("Use mapped digits and a slash for fractions, as in 1/2=½.".into());
+            }
+            if plan.fractions.insert(chars, glyph(output)?).is_some() {
+                return Err("Enter each fraction once.".into());
+            }
+        }
+        for (input, output) in rules(&self.contextual)? {
+            let mut chars = input.chars();
+            let (Some(before), Some(base), Some(after), None) = (chars.next(), chars.next(), chars.next(), chars.next()) else {
+                return Err("Enter three characters for each contextual alternate, as in ABA=C.".into());
+            };
+            let replacement = glyph(output)?;
+            check_normalization(letters, input)?;
+            if input.chars().any(|ch| {
+                !matches!(
+                    ch.script(),
+                    WritingSystem::Latin | WritingSystem::Greek | WritingSystem::Cyrillic | WritingSystem::Hangul | WritingSystem::Common
+                ) || matches!(u32::from(ch), 0x1100..=0x11ff | 0xa960..=0xa97f | 0xd7b0..=0xd7ff)
+            }) {
+                return Err("Use unmixed Latin, Greek, Cyrillic or composed Hangul characters in contextual rules.".into());
+            }
+            let bidi = unicode_bidi::BidiInfo::new(input, None);
+            if [before, base, after].iter().any(|c| !letters.contains_key(c))
+                || replacement == base
+                || script_runs(input, 0..input.len(), false).len() > 1
+                || bidi.levels.windows(2).any(|levels| levels[0] != levels[1])
+                || plan.contextual.insert((before, base, after), replacement).is_some()
+            {
+                return Err("Use distinct contextual rules and mapped glyphs in one script.".into());
+            }
+        }
         letters.plan = plan;
         Ok(())
     }
 }
 
-fn weight_deltas(letters: &Letters, base: char, master: char) -> Result<Vec<GlyphDelta>, String> {
+use write_fonts::tables::glyf::SimpleGlyph;
+
+fn converted_masters(letters: &Letters, ch: char) -> Result<(SimpleGlyph, Vec<SimpleGlyph>), String> {
     use craft_geom::Shape;
-    let invalid = || format!("Use matching contour counts, point order and curve types for weight masters.\n{base}={master}");
-    let (a, aw) = letters.get(&base).ok_or_else(invalid)?;
-    let (b, bw) = letters.get(&master).ok_or_else(invalid)?;
-    if a.subpaths().zip(b.subpaths()).any(|(p, q)| p.area() * q.area() <= 0.) {
-        return Err(format!("Match the winding of corresponding weight contours.\n{base}={master}"));
+    let (base, _) = &letters[&ch];
+    let Some(heavy) = letters.plan.masters.get(&ch) else {
+        return Ok((crate::font_design::outline(base)?, Vec::new()));
+    };
+    let middle = letters.plan.intermediate_masters.get(&ch);
+    let mut sources = vec![base];
+    for master in std::iter::once(heavy).chain(middle.into_iter().flat_map(BTreeMap::values)) {
+        let path = &letters[master].0;
+        if base.subpaths().zip(path.subpaths()).any(|(a, b)| a.area() * b.area() <= 0.) {
+            return Err(format!("Match the winding of corresponding weight contours.\n{ch}={master}"));
+        }
+        sources.push(path);
     }
-    let (a, b) = crate::font_design::masters(a, b)?;
+    let mut compiled = crate::font_design::masters(&sources)?.into_iter();
+    let regular = compiled.next().ok_or("Missing regular outline.")?;
+    Ok((regular, compiled.collect()))
+}
+
+pub(crate) fn base_outline(letters: &Letters, ch: char) -> Result<SimpleGlyph, String> {
+    converted_masters(letters, ch).map(|(base, _)| base)
+}
+
+fn weight_deltas(a: &SimpleGlyph, b: &SimpleGlyph, aw: u16, bw: u16) -> Result<Vec<GlyphDelta>, String> {
+    let invalid = || "Use matching contour counts, point order and curve types for weight masters.".to_owned();
     if a.contours.len() != b.contours.len() {
         return Err(invalid());
     }
@@ -246,7 +506,7 @@ fn weight_deltas(letters: &Letters, base: char, master: char) -> Result<Vec<Glyp
     }
     deltas.extend([
         GlyphDelta::required(0, 0),
-        GlyphDelta::required(*bw as i16 - *aw as i16, 0),
+        GlyphDelta::required(bw as i16 - aw as i16, 0),
         GlyphDelta::required(0, 0),
         GlyphDelta::required(0, 0),
     ]);
@@ -300,19 +560,16 @@ fn script_tag(ch: char) -> Tag {
     Tag::new(&bytes)
 }
 
-pub(crate) fn add_tables(font: &mut FontBuilder<'_>, name: &mut Name, letters: &Letters, ids: &BTreeMap<char, u16>, cff: bool) -> Result<(), String> {
+fn add_gsub(font: &mut FontBuilder<'_>, letters: &Letters, ids: &BTreeMap<char, u16>) -> Result<(), String> {
     let plan = &letters.plan;
-    if plan.is_empty() {
-        return Ok(());
-    }
     let id = |ch: &char| GlyphId16::new(ids[ch]);
     let mut features = Vec::new();
     let mut lookups = Vec::new();
     let required = [b"bng2", b"dev2", b"gjr2", b"gur2", b"knd2", b"mlm2", b"ory2", b"tml2", b"tel2", b"khmr"].map(Tag::new);
     let has_required = plan.ligatures.keys().flatten().any(|&ch| required.contains(&script_tag(ch)));
-    if !plan.ligatures.is_empty() {
+    let ligature_table = |rules: &BTreeMap<Vec<char>, char>| {
         let mut sets = BTreeMap::<GlyphId16, Vec<Ligature>>::new();
-        for (input, output) in &plan.ligatures {
+        for (input, output) in rules {
             let Some((first, rest)) = input.split_first() else { continue };
             sets.entry(id(first)).or_default().push(Ligature::new(id(output), rest.iter().map(id).collect()));
         }
@@ -324,10 +581,14 @@ pub(crate) fn add_tables(font: &mut FontBuilder<'_>, name: &mut Name, letters: &
                 LigatureSet::new(v)
             })
             .collect();
-        let sub = LigatureSubstFormat1::new(coverage, sets);
-        features.push(FeatureRecord::new(Tag::new(b"liga"), Feature::new(None, vec![0])));
+        LigatureSubstFormat1::new(coverage, sets)
+    };
+    if !plan.ligatures.is_empty() {
+        let sub = ligature_table(&plan.ligatures);
+        let index = lookups.len() as u16;
+        features.push(FeatureRecord::new(Tag::new(b"liga"), Feature::new(None, vec![index])));
         if has_required {
-            features.push(FeatureRecord::new(Tag::new(b"rlig"), Feature::new(None, vec![0])));
+            features.push(FeatureRecord::new(Tag::new(b"rlig"), Feature::new(None, vec![index])));
         }
         lookups.push(SubstitutionLookup::Ligature(Lookup::new(LookupFlag::empty(), vec![sub])));
     }
@@ -338,17 +599,67 @@ pub(crate) fn add_tables(font: &mut FontBuilder<'_>, name: &mut Name, letters: &
         features.push(FeatureRecord::new(Tag::new(b"salt"), Feature::new(None, vec![lookups.len() as u16])));
         lookups.push(SubstitutionLookup::Alternate(Lookup::new(LookupFlag::empty(), vec![sub])));
     }
+    if !plan.fractions.is_empty() {
+        let ligature_lookup = lookups.len() as u16;
+        let digits: CoverageTable = ids.keys().filter(|ch| ch.is_ascii_digit()).map(id).collect();
+        let mut rules = Vec::new();
+        let mut inputs: Vec<_> = plan.fractions.keys().collect();
+        inputs.sort_by_key(|input| std::cmp::Reverse(input.len()));
+        for input in inputs {
+            let coverages: Vec<_> = input.iter().map(|ch| CoverageTable::format_1(vec![id(ch)])).collect();
+            let first = vec![coverages[0].clone()];
+            let rest = coverages[1..].to_vec();
+            rules.push(ChainedSequenceContextFormat3::new(vec![digits.clone()], first.clone(), rest.clone(), Vec::new()));
+            let mut followed_by_digit = rest;
+            followed_by_digit.push(digits.clone());
+            rules.push(ChainedSequenceContextFormat3::new(Vec::new(), first, followed_by_digit, Vec::new()));
+            rules.push(ChainedSequenceContextFormat3::new(Vec::new(), coverages, Vec::new(), vec![SequenceLookupRecord::new(0, ligature_lookup)]));
+        }
+        lookups.push(SubstitutionLookup::Ligature(Lookup::new(LookupFlag::empty(), vec![ligature_table(&plan.fractions)])));
+        features.push(FeatureRecord::new(Tag::new(b"frac"), Feature::new(None, vec![lookups.len() as u16])));
+        let subtables = rules.into_iter().map(|rule| SubstitutionChainContext::from(ChainedSequenceContext::from(rule))).collect();
+        lookups.push(SubstitutionLookup::ChainContextual(Lookup::new(LookupFlag::empty(), subtables)));
+    }
+    if !plan.contextual.is_empty() {
+        let cover = |ch: &char| CoverageTable::format_1(vec![id(ch)]);
+        let rules = plan
+            .contextual
+            .iter()
+            .map(|((before, source, after), target)| {
+                ReverseChainSingleSubstFormat1::new(cover(source), vec![cover(before)], vec![cover(after)], vec![id(target)])
+            })
+            .collect();
+        features.push(FeatureRecord::new(Tag::new(b"calt"), Feature::new(None, vec![lookups.len() as u16])));
+        lookups.push(SubstitutionLookup::Reverse(Lookup::new(LookupFlag::empty(), rules)));
+    }
+    for (&tag, rules) in &plan.replacements {
+        let sub = SingleSubstFormat2::new(rules.keys().map(id).collect(), rules.values().map(id).collect());
+        features.push(FeatureRecord::new(tag, Feature::new(None, vec![lookups.len() as u16])));
+        lookups.push(SubstitutionLookup::Single(Lookup::new(LookupFlag::empty(), vec![sub.into()])));
+    }
     if !features.is_empty() {
+        features.sort_unstable_by_key(|feature| feature.feature_tag);
         let mut tags: std::collections::BTreeSet<_> = letters.keys().copied().map(script_tag).collect();
         tags.insert(Tag::new(b"DFLT"));
         let records = tags.into_iter().map(|tag| {
-            let skip = if required.contains(&tag) { 0 } else { 1 };
-            let indices = (0..features.len() as u16).filter(|&i| !has_required || i != skip).collect();
+            let skip = if required.contains(&tag) { Tag::new(b"liga") } else { Tag::new(b"rlig") };
+            let indices =
+                features.iter().enumerate().filter(|(_, feature)| !has_required || feature.feature_tag != skip).map(|(i, _)| i as u16).collect();
             ScriptRecord::new(tag, Script::new(Some(LangSys::new(indices)), vec![]))
         });
         let scripts = ScriptList::new(records.collect());
         font.add_table(&Gsub::new(scripts, FeatureList::new(features), LookupList::new(lookups))).map_err(|e| e.to_string())?;
     }
+    Ok(())
+}
+
+pub(crate) fn add_tables(font: &mut FontBuilder<'_>, name: &mut Name, letters: &Letters, ids: &BTreeMap<char, u16>, cff: bool) -> Result<(), String> {
+    let plan = &letters.plan;
+    if plan.is_empty() {
+        return Ok(());
+    }
+    let id = |ch: &char| GlyphId16::new(ids[ch]);
+    add_gsub(font, letters, ids)?;
     if !plan.layers.is_empty() {
         let mut bases = Vec::new();
         let mut colors = Vec::new();
@@ -375,34 +686,194 @@ pub(crate) fn add_tables(font: &mut FontBuilder<'_>, name: &mut Name, letters: &
         let layers = records.len() as u16;
         font.add_table(&Colr::new(bases.len() as u16, Some(bases), Some(records), layers)).map_err(|e| e.to_string())?;
     }
-    if !plan.masters.is_empty() {
+    if plan.is_variable() {
         if cff {
-            return Err("Choose TTF, WOFF or WOFF2 for variable weights.".into());
+            return Err("Choose TTF, WOFF or WOFF2 for variable fonts.".into());
         }
-        let tag = Tag::new(b"wght");
-        let weight = NameId::new(256);
-        name.name_record.push(NameRecord::new(3, 1, 0x409, weight, "Weight".to_string().into()));
-        let axis = VariationAxisRecord::new(tag, Fixed::from_f64(400.), Fixed::from_f64(400.), Fixed::from_f64(900.), 0, weight);
-        font.add_table(&Fvar::new(AxisInstanceArrays::new(vec![axis], vec![]))).map_err(|e| e.to_string())?;
-        font.add_table(&Stat::new(vec![AxisRecord::new(tag, weight, 0)], vec![], NameId::new(2))).map_err(|e| e.to_string())?;
-        let mut vars: Vec<_> = (0..2).map(|n| GlyphVariations::new(GlyphId::new(n), vec![])).collect();
-        for ch in letters.keys() {
-            let mut tuples = Vec::new();
-            if let Some(master) = plan.masters.get(ch) {
-                let delta = weight_deltas(letters, *ch, *master)?;
-                tuples.push(GlyphDeltas::new(vec![Tent::new(F2Dot14::from_f32(1.), None)], delta));
+        let definitions = [
+            (!plan.masters.is_empty(), b"wght", "Weight", 400, 400, 900),
+            (plan.width_axis, b"wdth", "Width", 75, 100, 100),
+            (plan.slant_axis, b"slnt", "Slant", -12, 0, 0),
+        ];
+        let mut axes = Vec::new();
+        let mut stat = Vec::new();
+        let mut defaults = Vec::new();
+        for (enabled, tag, label, min, default, max) in definitions {
+            if enabled {
+                let tag = Tag::new(tag);
+                let ordering = axes.len() as u16;
+                let axis_name = NameId::new(256 + ordering);
+                name.name_record.push(NameRecord::new(3, 1, 0x409, axis_name, label.to_owned().into()));
+                axes.push(VariationAxisRecord::new(tag, Fixed::from_i32(min), Fixed::from_i32(default), Fixed::from_i32(max), 0, axis_name));
+                stat.push(AxisRecord::new(tag, axis_name, ordering));
+                defaults.push(Fixed::from_i32(default));
             }
-            vars.push(GlyphVariations::new(u32::from(ids[ch]).into(), tuples));
         }
-        let gvar = Gvar::new(vars, 1).map_err(|e| format!("Invalid weight variations.\n{e:?}"))?;
+        let mut instances = vec![InstanceRecord { subfamily_name_id: NameId::new(2), coordinates: defaults.clone(), ..Default::default() }];
+        for (index, (&value, label)) in plan.weight_instances.iter().enumerate() {
+            let label_id = NameId::new(259 + index as u16);
+            let label = plan.style.instance_name(label);
+            name.name_record.push(NameRecord::new(3, 1, 0x409, label_id, label.into()));
+            let mut coordinates = defaults.clone();
+            coordinates[0] = Fixed::from_i32(i32::from(value));
+            instances.push(InstanceRecord { subfamily_name_id: label_id, coordinates, ..Default::default() });
+        }
+        let mut values: Vec<_> = plan
+            .weight_instances
+            .keys()
+            .enumerate()
+            .map(|(index, &weight)| {
+                AxisValueFormat1::new(0, AxisValueTableFlags::empty(), NameId::new(259 + index as u16), Fixed::from_i32(i32::from(weight))).into()
+            })
+            .collect();
+        if !plan.masters.is_empty() {
+            values.insert(0, AxisValueFormat1::new(0, AxisValueTableFlags::empty(), NameId::new(2), Fixed::from_i32(400)).into());
+        }
+        for (index, axis) in axes.iter().enumerate() {
+            let (tag, value_name, value) = match axis.axis_tag.to_be_bytes() {
+                [b'w', b'd', b't', b'h'] => (279, "Normal", 100),
+                [b's', b'l', b'n', b't'] => (280, "Upright", 0),
+                _ => continue,
+            };
+            let name_id = NameId::new(tag);
+            name.name_record.push(NameRecord::new(3, 1, 0x409, name_id, value_name.to_owned().into()));
+            values.push(AxisValueFormat1::new(index as u16, AxisValueTableFlags::ELIDABLE_AXIS_VALUE_NAME, name_id, Fixed::from_i32(value)).into());
+        }
+        let count = axes.len();
+        let tents =
+            |axis: usize, edge: f32| (0..count).map(|i| Tent::new(F2Dot14::from_f32(if i == axis { edge } else { 0. }), None)).collect::<Vec<_>>();
+        font.add_table(&Fvar::new(AxisInstanceArrays::new(axes, instances))).map_err(|e| e.to_string())?;
+        font.add_table(&Stat::new(stat, values, NameId::new(2))).map_err(|e| e.to_string())?;
+        let has_weight = !plan.masters.is_empty();
+        let space = if plan.width_axis {
+            vec![GlyphDeltas::new(tents(usize::from(has_weight), -1.), axis_deltas(std::iter::empty(), -75))]
+        } else {
+            Vec::new()
+        };
+        let mut vars = vec![GlyphVariations::new(GlyphId::new(0), vec![]), GlyphVariations::new(GlyphId::new(1), space)];
+        for ch in letters.keys() {
+            let id = u32::from(ids[ch]).into();
+            if !plan.width_axis && !plan.slant_axis && !plan.masters.contains_key(ch) {
+                vars.push(GlyphVariations::new(id, vec![]));
+                continue;
+            }
+            let mut tuples = Vec::new();
+            let (regular, compiled) = converted_masters(letters, *ch)?;
+            let advance = letters[ch].1;
+            if let (Some(master), Some(heavy)) = (plan.masters.get(ch), compiled.first()) {
+                let delta = weight_deltas(&regular, heavy, advance, letters[master].1)?;
+                if let Some(middle) = plan.intermediate_masters.get(ch) {
+                    let weights: Vec<_> = std::iter::once(400).chain(middle.keys().copied()).chain([900]).collect();
+                    let normalized = |weight: u16| f32::from(weight - 400) / 500.;
+                    for ((range, (&weight, &master)), outline) in weights.windows(3).zip(middle.iter()).zip(compiled.iter().skip(1)) {
+                        let (start, end) = (normalized(range[0]), normalized(range[2]));
+                        let peak = F2Dot14::from_f32(normalized(weight)).to_fixed().to_f32();
+                        let middle_delta = weight_deltas(&regular, outline, advance, letters[&master].1)?;
+                        let mut correction = Vec::with_capacity(delta.len());
+                        for (heavy, middle) in delta.iter().zip(middle_delta) {
+                            let limit = "The intermediate weight change exceeds the font coordinate limit.";
+                            let x = i32::from(middle.x) - (f32::from(heavy.x) * peak).round() as i32;
+                            let y = i32::from(middle.y) - (f32::from(heavy.y) * peak).round() as i32;
+                            correction.push(GlyphDelta::required(i16::try_from(x).map_err(|_| limit)?, i16::try_from(y).map_err(|_| limit)?));
+                        }
+                        let mut region = tents(0, peak);
+                        region[0] = Tent::new(F2Dot14::from_f32(peak), Some((F2Dot14::from_f32(start), F2Dot14::from_f32(end))));
+                        tuples.extend(combined_axes(region, correction, plan));
+                    }
+                }
+                tuples.extend(combined_axes(tents(0, 1.), delta, plan));
+            }
+            if plan.width_axis || plan.slant_axis {
+                let points: Vec<_> = regular.contours.iter().flat_map(|c| c.iter()).collect();
+                if points.len() > 12000 {
+                    return Err("Simplify the variable glyph to at most 12,000 points.".into());
+                }
+                if plan.width_axis {
+                    let deltas = points.iter().map(|p| GlyphDelta::required((f64::from(p.x) * -0.25).round() as i16, 0));
+                    let advance = (f64::from(advance) * -0.25).round() as i16;
+                    tuples.push(GlyphDeltas::new(tents(usize::from(has_weight), -1.), axis_deltas(deltas, advance)));
+                }
+                if plan.slant_axis {
+                    let shear = 12_f64.to_radians().tan();
+                    let deltas = points.iter().map(|p| GlyphDelta::required((f64::from(p.y) * shear).round() as i16, 0));
+                    let axis = usize::from(has_weight) + usize::from(plan.width_axis);
+                    tuples.push(GlyphDeltas::new(tents(axis, -1.), axis_deltas(deltas, 0)));
+                }
+            }
+            vars.push(GlyphVariations::new(id, tuples));
+        }
+        let gvar = Gvar::new(vars, count as u16).map_err(|e| format!("Invalid font variations.\n{e:?}"))?;
         font.add_table(&gvar).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
 
+fn axis_deltas(deltas: impl Iterator<Item = GlyphDelta>, advance: i16) -> Vec<GlyphDelta> {
+    deltas.chain([GlyphDelta::required(0, 0), GlyphDelta::required(advance, 0), GlyphDelta::required(0, 0), GlyphDelta::required(0, 0)]).collect()
+}
+
+fn combined_axes(region: Vec<Tent>, weight_deltas: Vec<GlyphDelta>, plan: &Plan) -> Vec<GlyphDeltas> {
+    let mut result = Vec::new();
+    if plan.width_axis {
+        let mut support = region.clone();
+        support[1] = Tent::new(F2Dot14::from_f32(-1.), None);
+        let deltas = weight_deltas.iter().map(|delta| GlyphDelta::required((f64::from(delta.x) * -0.25).round() as i16, 0)).collect();
+        result.push(GlyphDeltas::new(support, deltas));
+    }
+    if plan.slant_axis {
+        let mut support = region.clone();
+        support[1 + usize::from(plan.width_axis)] = Tent::new(F2Dot14::from_f32(-1.), None);
+        let shear = 12_f64.to_radians().tan();
+        let deltas = weight_deltas.iter().map(|delta| GlyphDelta::required((f64::from(delta.y) * shear).round() as i16, 0)).collect();
+        result.push(GlyphDeltas::new(support, deltas));
+    }
+    result.push(GlyphDeltas::new(region, weight_deltas));
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn family_styles_and_additional_axes_reach_the_exported_font() -> Result<(), String> {
+        let mut glyphs = sample();
+        Features { style: Style::BoldItalic, italic_angle: -12, ..Default::default() }.apply(&mut glyphs)?;
+        let font = export(&glyphs, "Family Proof", "", "otf")?;
+        let face = ttf_parser::Face::parse(&font, 0).map_err(|e| e.to_string())?;
+        assert!(face.is_bold() && face.is_italic());
+        assert_eq!(face.weight().to_number(), 700);
+        assert_eq!(face.italic_angle(), -12.);
+        let cff = face.raw_face().table(ttf_parser::Tag::from_bytes(b"CFF ")).ok_or("Missing CFF table")?;
+        assert!(cff.windows(3).any(|bytes| bytes == [127, 12, 2]));
+        let svg = export(&glyphs, "Family Proof", "", "svg")?;
+        assert!(std::str::from_utf8(&svg).map_err(|e| e.to_string())?.contains(r#"slope="-12""#));
+        assert!(
+            Features { weight_masters: "A=B".into(), weight_instances: BTreeMap::from([(650, "Medium Italic".into())]), ..Default::default() }
+                .apply(&mut glyphs)
+                .is_err()
+        );
+        Features {
+            width_axis: true,
+            slant_axis: true,
+            weight_masters: "A=B".into(),
+            intermediate_masters: BTreeMap::from([(650, "A=C".into())]),
+            weight_instances: BTreeMap::from([(650, "Medium".into())]),
+            ..Default::default()
+        }
+        .apply(&mut glyphs)?;
+        let font = export(&glyphs, "Family Proof", "", "ttf")?;
+        let mut face = ttf_parser::Face::parse(&font, 0).map_err(|e| e.to_string())?;
+        let id = face.glyph_index('A').ok_or("Missing A")?;
+        assert_eq!(face.variation_axes().len(), 3);
+        face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), 650.).ok_or("Missing weight axis")?;
+        assert_eq!(face.glyph_bounding_box(id).map(|r| r.x_max), Some(450));
+        face.set_variation(ttf_parser::Tag::from_bytes(b"wdth"), 75.).ok_or("Missing width axis")?;
+        assert!(face.glyph_bounding_box(id).is_some_and(|r| (337..=339).contains(&r.x_max)));
+        face.set_variation(ttf_parser::Tag::from_bytes(b"slnt"), -12.).ok_or("Missing slant axis")?;
+        assert!(face.glyph_bounding_box(id).is_some_and(|r| r.x_max > 339));
+        Ok(())
+    }
     use crate::font_formats::export;
     use craft_geom::{Rect, Shape};
     fn sample() -> Letters {

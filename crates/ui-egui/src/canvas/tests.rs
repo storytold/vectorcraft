@@ -19,6 +19,28 @@ use crate::panels::actions::tests_support::{cancel_dialog, is_open};
 use crate::tests::taskbar::{BAR, click, offer, on_canvas};
 
 #[test]
+fn held_canvas_modifiers_follow_the_window_platform() {
+    use craft::keymap::{Mods as ShortcutMods, Platform};
+
+    for (os, raw, expected) in [
+        (Platform::Mac, ShortcutMods::CTRL.to_egui(Platform::Mac), (false, true)),
+        (Platform::Mac, egui::Modifiers::MAC_CMD, (true, false)),
+        (Platform::Windows, ShortcutMods::CMD.to_egui(Platform::Windows), (true, true)),
+        (Platform::Windows, egui::Modifiers::CTRL, (true, true)),
+    ] {
+        let ctx = crate::testing::ui_context();
+        craft::ui::testing::windows::set_os(&ctx, os);
+        let input = egui::RawInput { events: vec![egui::Event::ModifiersChanged(raw)], ..Default::default() };
+        let mut held = Mods::default();
+        let mut output = ctx.run_ui(input, |ui| {
+            held = held_mods(ui.ctx());
+        });
+        output.textures_delta.clear();
+        assert_eq!((held.cmd, held.ctrl), expected, "{os:?} {raw:?}");
+    }
+}
+
+#[test]
 fn canvas_accessibility_exposes_an_angled_ruler_guide() {
     let ctx = crate::testing::ui_context();
     ctx.enable_accesskit();
@@ -610,7 +632,7 @@ fn the_shown_tool_follows_the_pointer_in_the_frame_it_moves() {
 
 /// One headless canvas frame with `events` → the points it paints: the centres of circles and rectangles and the
 /// points of lines and paths. The selection's anchor marks paint as the shapes their mesh is made of.
-fn painted_points(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<Pos2> {
+pub(super) fn painted_points(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<Pos2> {
     let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), events, ..Default::default() };
     super::selection::tests::RAW_MARKS.with(|on| on.set(true));
     let mut out = ctx.run_ui(raw, |ui| show(app, ui));
@@ -1532,8 +1554,29 @@ fn space_key(pressed: bool) -> egui::Event {
 }
 
 #[test]
+fn space_waits_for_a_drag_by_default() {
+    let (mut app, ctx, xf) = rectangle_tool();
+    let at = xf.rect.center();
+    let delta = vec2(40.0, -20.0);
+    let start = at + delta;
+    app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at), space_key(true)]);
+    let before = app.canvas_view().unwrap();
+    app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(start)]);
+    assert_eq!(app.canvas_view().unwrap().center, before.center, "holding Space alone does not pan");
+    app_step(&mut app, &ctx, vec![primary(start, true, egui::Modifiers::NONE)]);
+    app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(start + delta)]);
+    app_step(&mut app, &ctx, vec![primary(start + delta, false, egui::Modifiers::NONE)]);
+    let moved = app.canvas_view().unwrap();
+    assert!((moved.center - (before.center - before.unmap_vec(delta))).length() < 1e-6, "dragging pans the view by the distance dragged");
+    app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at), space_key(false)]);
+    assert_eq!(app.canvas_view().unwrap().center, moved.center, "pointer motion after release leaves the view still");
+    assert!(drawn_paths(&app).is_empty(), "the temporary Hand gesture does not draw with the active tool");
+}
+
+#[test]
 fn holding_space_pans_with_pointer_motion_alone() {
     let (mut app, ctx, xf) = rectangle_tool();
+    app.run("prefs.set", json!({"key": "panWithSpaceWithoutClick", "value": true})).unwrap();
     let at = xf.rect.center();
     let delta = vec2(40.0, -20.0);
     app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
@@ -1563,6 +1606,7 @@ fn holding_space_pans_with_pointer_motion_alone() {
 fn space_pointer_pan_resets_its_anchor_outside_the_canvas_and_with_modifiers() {
     for modifiers in [egui::Modifiers::SHIFT, egui::Modifiers::CTRL, egui::Modifiers::ALT, egui::Modifiers::COMMAND] {
         let (mut app, ctx, xf) = rectangle_tool();
+        app.run("prefs.set", json!({"key": "panWithSpaceWithoutClick", "value": true})).unwrap();
         let at = xf.rect.center();
         let delta = vec2(20.0, 10.0);
         app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at), space_key(true)]);
@@ -2220,6 +2264,39 @@ fn an_edit_while_a_mask_is_viewed_renders_all_of_the_canvas() {
     let pos = delta.set.iter().find(|(t, _)| tex == Some(**t)).and_then(|(_, d)| d.last()).map(|d| d.pos);
     delta.clear();
     assert_eq!(pos, Some(None), "all of it");
+}
+
+#[test]
+fn preview_picker_samples_one_raster_pixel_for_paper() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 40, "height": 40})).unwrap();
+    app.run(
+        "prefs.set",
+        json!({"values": {
+            "canvasColor": "darkGray", "transparencyGridOverride": true, "transparencyGridSize": "medium",
+            "transparencyGridColor1": "#cceeff", "transparencyGridColor2": "#884422"
+        }}),
+    )
+    .unwrap();
+    app.run("view.transparencyGrid", json!({"on": true})).unwrap();
+    let origin = app.session.active().unwrap().doc.artboards[0].rect.origin();
+    let rect = egui::Rect::from_min_size(Pos2::ZERO, vec2(64.0, 64.0));
+    // The artboard and checker edges land a quarter of the way across their raster pixels.
+    let view = CanvasView::new(rect, origin + craft_geom::Vec2::new(11.75, 12.0), 1.0);
+    let ctx = crate::testing::ui_context();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let sample = |app: &mut VectorcraftApp, x| {
+            let color = raster::sample_color(app, ui, &view, origin + craft_geom::Vec2::new(x, 2.0)).unwrap();
+            let [r, g, b, _] = color.to_rgba().0;
+            Color32::from_rgb(r, g, b)
+        };
+        for (edge, color) in [(0.0, Color32::from_rgb(204, 238, 255)), (8.0, Color32::from_rgb(136, 68, 34))] {
+            assert_eq!(sample(&mut app, edge - 0.125), color, "paper on the near side of edge {edge}");
+            assert_eq!(sample(&mut app, edge + 0.125), color, "paper on the far side of edge {edge}");
+        }
+        assert_eq!(sample(&mut app, -1.0), Color32::from_gray(90), "the neighboring pasteboard pixel");
+    });
+    output.textures_delta.clear();
 }
 
 /// View › Pixel Preview: magnified, the art shows as the document pixels it rasterizes to (one
@@ -9246,6 +9323,86 @@ fn the_canvas_measures_a_linked_image_again_when_the_file_grows() {
     assert_eq!(app.content_bounds(), Some(expanded));
 }
 
+#[test]
+fn direct_selection_clears_the_anchor_highlight_when_the_pointer_leaves_the_canvas() {
+    use crate::dialogs::confirm::{ReplaceFilesPrompt, ask_replace_files};
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 50})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.session.prefs.highlight_anchors_on_hover = true;
+    app.select_tool("directSelection");
+    let ctx = crate::testing::ui_context();
+    for _ in 0..3 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    let anchor = Point::new(100.0, 100.0);
+    let at = app.canvas_view().unwrap().to_screen(anchor);
+    let marked = |app: &mut VectorcraftApp| {
+        let view = app.view_info();
+        app.session.overlays(view).iter().any(|o| matches!(o, Overlay::Path { path, .. } if path.bounding_box().center().distance(anchor) < 1e-6))
+    };
+
+    app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    assert!(app.hover_doc.is_some() && marked(&mut app), "hovering the anchor shows its ring");
+
+    let doc = app.session.active().unwrap().uid;
+    ask_replace_files(&mut app, doc, &["/tmp/a.svg".to_string()], &[], "file.export", json!({}));
+    for _ in 0..3 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    assert!(is_open::<ReplaceFilesPrompt>(&app));
+    assert!(app.hover_doc.is_none() && !marked(&mut app), "the modal clears the ring under a resting pointer");
+    assert!(app.dialogs().unwrap().with(|h| h.cancel::<ReplaceFilesPrompt>(&ctx)));
+    for _ in 0..20 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    assert!(app.hover_doc.is_some() && marked(&mut app), "closing the modal restores the ring without moving the pointer");
+
+    app_step(&mut app, &ctx, vec![egui::Event::PointerGone]);
+    assert!(app.hover_doc.is_none());
+    assert!(!marked(&mut app), "leaving the canvas clears the ring");
+}
+
+#[test]
+fn direct_selection_refreshes_the_anchor_highlight_after_a_pan_under_a_resting_pointer() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 50})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.session.prefs.highlight_anchors_on_hover = true;
+    app.select_tool("directSelection");
+    let ctx = crate::testing::ui_context();
+    for _ in 0..3 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    let anchor = Point::new(100.0, 100.0);
+    let canvas = app.canvas_view().unwrap();
+    let at = canvas.to_screen(anchor);
+    let marked = |app: &mut VectorcraftApp| {
+        let view = app.view_info();
+        app.session.overlays(view).iter().any(|o| matches!(o, Overlay::Path { path, .. } if path.bounding_box().center().distance(anchor) < 1e-6))
+    };
+    app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    assert!(marked(&mut app), "hovering the anchor shows its ring");
+
+    app.view_mut().unwrap().center = canvas.center + craft_geom::Vec2::new(50.0, 25.0);
+    // Empty frames advance the clock past HOVER_STILL_SECS while the pointer stays still.
+    for _ in 0..20 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    assert!(app.hover_doc.is_some() && !marked(&mut app), "the pan moves the anchor away from the resting pointer");
+
+    app.view_mut().unwrap().center = canvas.center;
+    app_step(&mut app, &ctx, vec![]);
+    assert!(!marked(&mut app), "returning to the same view does not revive the old ring during the pan");
+    for _ in 0..20 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    assert!(marked(&mut app), "the anchor under the resting pointer is marked once the view settles");
+}
+
 /// While the wheel pans the view under a resting pointer, the canvas keeps the tool's last cursor instead of asking the
 /// tool for it in every frame, which hit-tests the art under the pointer each time (#2452). Once the view has been
 /// still for `HOVER_STILL_SECS`, the tool is asked again.
@@ -9649,4 +9806,45 @@ fn a_ui_thread_frame_that_left_stacks_for_later_renders_again() {
     frame(&mut app, 1.0 + STILL_SECS + 0.2);
     super::raster::TEST_STACK_BUDGET.with(|b| b.set(vectorcraft_render::STACK_WORK_BUDGET));
     assert_eq!(app.canvas.renderer.stats.stacks_deferred, 0, "still: the frame rendered whole made the stack");
+}
+
+/// An Objects on Path click that attaches nothing says why in the status bar. The click that then
+/// attaches clears that message, and leaves a message set since in place.
+#[test]
+fn an_objects_on_path_click_says_why_it_attached_nothing_until_one_attaches() {
+    use vectorcraft_tools::objects_on_path::{CLICK_PATH, SELECT_OBJECTS};
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let id = |v: serde_json::Value| v["id"].as_u64().unwrap();
+    app.session.execute("shape.line", &json!({"x1": 50, "y1": 200, "x2": 350, "y2": 200})).unwrap();
+    let square = id(app.session.execute("shape.rectangle", &json!({"x": 100, "y": 50, "width": 20, "height": 20})).unwrap());
+    app.session.execute("select.none", &json!({})).unwrap();
+    app.select_tool("objectsOnPath");
+    let view = app.view_info();
+    let click = |app: &mut VectorcraftApp, x: f64, y: f64| {
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            crate::canvas::dispatch(app, &PointerEvent::new(kind, x, y), view);
+        }
+    };
+    click(&mut app, 200.0, 200.0);
+    assert_eq!(app.ui.status, SELECT_OBJECTS, "nothing is selected");
+    app.session.execute("select.set", &json!({"ids": [square]})).unwrap();
+    click(&mut app, 200.0, 280.0);
+    assert_eq!(app.ui.status, CLICK_PATH, "the click missed the path");
+    click(&mut app, 200.0, 200.0);
+    assert_eq!(app.ui.status, "", "the click that attaches clears the message");
+    app.session.execute("edit.undo", &json!({})).unwrap();
+    app.session.execute("select.set", &json!({"ids": [square]})).unwrap();
+    click(&mut app, 200.0, 280.0);
+    assert_eq!(app.ui.status, CLICK_PATH);
+    app.status("A newer message");
+    click(&mut app, 200.0, 200.0);
+    assert_eq!(app.ui.status, "A newer message", "a message set since stays");
+
+    app.session.execute("shape.line", &json!({"x1": 50, "y1": 250, "x2": 350, "y2": 250})).unwrap();
+    app.session.execute("select.set", &json!({"ids": [square]})).unwrap();
+    click(&mut app, 200.0, 280.0);
+    assert_eq!(app.ui.status, CLICK_PATH);
+    click(&mut app, 200.0, 250.0);
+    assert!(app.ui.status.contains("an object already on a path can't be attached again"), "the refusal replaces the guidance: {}", app.ui.status);
 }

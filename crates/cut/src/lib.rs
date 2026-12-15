@@ -476,10 +476,10 @@ pub fn plan(nodes: &[&Node], options: &Options) -> Result<Plan, Error> {
         Some(page) => on_page(&design.paths, page)?,
     };
     let start = match (options.language, options.print_and_cut, limits.media_length_mm) {
-        (Language::Hpgl, None, Some(length)) => (0.0, length),
-        // HP-GL measures up from the cut's bottom when no media length is set. Overcut can
-        // change that bottom when an open path reverses, so only use it when it is fixed.
-        (Language::Hpgl, None, None) if options.overcut_mm == 0.0 => {
+        (Language::Hpgl | Language::Dmpl, None, Some(length)) => (0.0, length),
+        // HP-GL and DMPL measure up from the cut's bottom when no media length is set. Overcut
+        // can change that bottom when an open path reverses, so only use it when it is fixed.
+        (Language::Hpgl | Language::Dmpl, None, None) if options.overcut_mm == 0.0 => {
             (0.0, craft_plotter::find_bbox(&placed.paths).map_or(0.0, |(_, _, bottom, _)| bottom))
         }
         _ => (0.0, 0.0),
@@ -624,7 +624,7 @@ pub fn program(plan: &Plan) -> Result<(Program, Vec<String>), Error> {
             plan.language.name()
         )));
     }
-    check_rounded(plan)?;
+    check_rounded_fit(plan)?;
     match plan.language {
         Language::Hpgl => hpgl(plan),
         Language::Camm(camm) => Ok((camm_gl3(plan, camm), Vec::new())),
@@ -777,9 +777,9 @@ fn check_mark_region(m: &Marks, media_width_mm: Option<f64>, media_length_mm: Op
 /// writers do. GP-GL and the Silhouette dialect add the job's origin offsets to every point first,
 /// as craft-plotter writes them; HP-GL and DMPL measure from the bottom edge instead. CAMM-GL III
 /// without marks compares the cut's rounded height with the media's top edge, both measured up from
-/// the cut's bottom and rounded as [`camm_gl3`] rounds them, and with the media's length. A print-and-cut plan's
-/// coordinates are rounded from the marks' origin, then placed on the page.
-fn check_rounded(plan: &Plan) -> Result<(), Error> {
+/// the cut's bottom and rounded as [`camm_gl3`] rounds them, and with the media's length.
+/// A print-and-cut plan's coordinates are rounded from the marks' origin, then placed on the page.
+pub fn check_rounded_fit(plan: &Plan) -> Result<(), Error> {
     let per_mm = plan.language.units_per_mm();
     let q = |mm: f64| (mm * per_mm).round() / per_mm;
     let (right, down) = match plan.language {

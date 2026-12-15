@@ -187,12 +187,22 @@ pub(crate) fn asks_first(r: &Value) -> bool {
 /// A line about the document's linked files comes before the notes ([`show_opened`]).
 pub(crate) fn opened(app: &mut VectorcraftApp, r: &Value) {
     app.sync_views();
-    // The file the document came from: a change another app makes to it is told when Save writes.
     let index = r["index"].as_u64().and_then(|i| usize::try_from(i).ok());
     if let Some(st) = index.and_then(|i| app.session.documents().get(i))
         && let Some(path) = &st.path
     {
-        app.saves.known_now(st.uid, Path::new(path));
+        // Another document may have taken this name while the open waited for an answer.
+        if crate::io::is_web(app)
+            && let Some(name) = host_file_name(path)
+            && host_name_taken(app, &name, Some(st.uid))
+        {
+            if let Some(st) = app.session.document_mut(st.uid) {
+                st.path = None;
+            }
+        } else {
+            // A change another app makes to this file is reported when Save writes.
+            app.saves.known_now(st.uid, Path::new(path));
+        }
     }
     let notes = open_notes(app, r);
     crate::dialogs::missing_links::after_open(app, r, notes);
@@ -652,8 +662,72 @@ pub fn report_open_error(app: &mut VectorcraftApp, name: &str, e: &str) {
 /// also one that a worker's check of a plug-in module finds after it returned
 /// ([`crate::plugin_runs::report_checks_as_opened`]).
 pub fn open_bytes_reporting(app: &mut VectorcraftApp, name: &str, bytes: &[u8]) {
+    open_bytes_reporting_at(app, name, bytes, None);
+}
+
+/// [`open_bytes_reporting`] for a file the hosting page handed over (web: `vectorcraft:open`,
+/// `window.vectorcraft.openFile`). With File Handling › `hostSaveInPlace` on, a document opens
+/// with the file's name as the page receives it (`host_file_name`) as its file, read in the format
+/// that name gives, so Save writes it back under that name in its format where a document opened
+/// from a file of that format saves back; off, or for a file that is not a document (a plug-in, a
+/// library, presets), it opens as any other bytes do. While another open document already saves
+/// under that name, or when the cleaned name is longer than [`HOST_FILE_NAME_LIMIT`] characters
+/// (the page would cut its extension), the new one opens untitled, so its first Save asks.
+pub fn open_page_file_reporting(app: &mut VectorcraftApp, name: &str, bytes: &[u8]) {
+    let cleaned = cleaned_host_file_name(name);
+    let file = cleaned
+        .as_ref()
+        .filter(|file| {
+            app.session.prefs.host_save_in_place
+                && file.chars().count() <= HOST_FILE_NAME_LIMIT
+                && opens_as(file).is_none()
+                && !host_name_taken(app, file, None)
+        })
+        .cloned();
+    // A file that saves back opens under that name, so the format read is the one written.
+    let read_as = file.clone().unwrap_or_else(|| name.to_string());
+    open_bytes_reporting_at(app, &read_as, bytes, file);
+}
+
+/// The most characters of a file name the hosting page receives (craft-web-host's `MAX_NAME_CHARS`).
+pub(super) const HOST_FILE_NAME_LIMIT: usize = 255;
+
+/// A file name as the hosting page receives it with `vectorcraft:save`: [`cleaned_host_file_name`]
+/// cut to at most [`HOST_FILE_NAME_LIMIT`] characters.
+pub(crate) fn host_file_name(raw: &str) -> Option<String> {
+    cleaned_host_file_name(raw).map(|name| name.chars().take(HOST_FILE_NAME_LIMIT).collect())
+}
+
+/// A file name cleaned as the hosting page cleans it, before its length limit: the writer's
+/// `fileio::file_name`, then craft-web-host's `cleaned_name` (the last `/` or `\` component,
+/// control characters dropped, surrounding space trimmed). `None` when nothing is left, or only
+/// `.` or `..`.
+pub(super) fn cleaned_host_file_name(raw: &str) -> Option<String> {
+    let name = fileio::file_name(raw);
+    let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let cleaned: String = base.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    (!matches!(trimmed, "" | "." | "..")).then(|| trimmed.to_owned())
+}
+
+/// Whether an open document other than the one with `uid` has a file the hosting page receives
+/// under `name` ([`host_file_name`]).
+pub(crate) fn host_name_taken(app: &VectorcraftApp, name: &str, uid: Option<u64>) -> bool {
+    other_host_names(app, uid).any(|other| other == name)
+}
+
+/// Host filenames belonging to other open documents, including files written beside them.
+pub(super) fn other_host_names(app: &VectorcraftApp, uid: Option<u64>) -> impl Iterator<Item = String> + '_ {
+    app.session.documents().iter().filter(move |st| Some(st.uid) != uid).flat_map(move |st| {
+        let beside = app.saves.written_beside.get(&st.uid).filter(|_| app.services.host_bridge);
+        st.path.iter().chain(beside.into_iter().flatten()).filter_map(|path| host_file_name(path))
+    })
+}
+
+/// [`open_bytes_reporting`] with the document's file `path`.
+fn open_bytes_reporting_at(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>) {
     let from = crate::plugin_runs::checks_started(app);
-    match open_bytes(app, name, bytes, None) {
+    match open_bytes(app, name, bytes, path) {
         Ok(_) => crate::plugin_runs::report_checks_as_opened(app, from, name),
         Err(e) => report_open_error(app, name, &e),
     }

@@ -466,7 +466,7 @@ fn a_failed_send_says_at_least_how_much_of_the_job_had_gone_out() {
 }
 
 #[test]
-fn a_failed_first_write_warns_even_without_confirmed_progress() {
+fn a_send_failure_warns_only_after_a_program_write_was_attempted() {
     use std::io;
     use vectorcraft_cut::send::{Control, Port, send};
 
@@ -487,25 +487,45 @@ fn a_failed_first_write_warns_even_without_confirmed_progress() {
         }
     }
 
-    for drain in [false, true] {
+    for (cancel_during_open, drain) in [(true, false), (false, false), (false, true)] {
         let mut app = opened();
         let catalog = Arc::clone(&app.cut_dialog.as_ref().unwrap().catalog);
         let p = params(&catalog, &fields(&app));
         let (plan, program) = vectorcraft_engine::cmd::cutjob::program(&app.session, &p, None).unwrap();
         let control = Arc::new(Control::default());
         let mut port = FailedWrite { drain, delivered: 0 };
-        let result = send(|| Ok(&mut port), plan.language, &program, &control).map_err(|e| e.to_string());
+        let result = send(
+            || {
+                if cancel_during_open {
+                    control.cancel();
+                }
+                Ok(&mut port)
+            },
+            plan.language,
+            &program,
+            &control,
+        )
+        .map_err(|e| e.to_string());
         assert!(result.is_err());
-        assert!(port.delivered > 0);
+        assert_eq!(port.delivered > 0, !cancel_during_open);
         assert_eq!(control.progress().0, 0);
         let (tell, done) = mpsc::channel();
+        let sending = Sending { control, done, thread: None, warnings: Vec::new(), file: None };
+        let closing = closed_while_sending(&sending);
+        assert_eq!(closing.contains("The cutter may still cut what it received."), !cancel_during_open, "{closing}");
         tell.send(result).unwrap();
-        app.cut_dialog.as_mut().unwrap().sending = Some(Sending { control, done, thread: None, warnings: Vec::new(), file: None });
+        app.cut_dialog.as_mut().unwrap().sending = Some(sending);
         show_sending(&mut app);
         let failed = reply(&app, SENT);
         assert_eq!(failed["ok"], false);
         assert_eq!(failed["sent"], 0);
-        assert!(partial_text(&failed).is_some_and(|text| text.contains("may have received") && text.contains("may still cut")), "{failed}");
+        let warning = partial_text(&failed);
+        if cancel_during_open {
+            assert_eq!(failed["message"], "sending was canceled");
+            assert_eq!(warning, None, "no program bytes were written: {failed}");
+        } else {
+            assert!(warning.is_some_and(|text| text.contains("may have received") && text.contains("may still cut")), "{failed}");
+        }
     }
     assert_eq!(partial_text(&json!({"ok": false, "stage": "opening", "sent": 0, "total": 2048})), None);
 }
@@ -890,6 +910,16 @@ fn accept_send(app: &VectorcraftApp, listener: &std::net::TcpListener) -> std::n
 }
 
 #[test]
+fn cancel_send_is_disabled_only_while_closing_the_connection() {
+    let mut fields = DialogFields::new();
+    assert!(send_button(&fields).is_enabled());
+    for stage in ["opening", "waiting", "findingMarks", "sending", CLOSING] {
+        fields.set(SENDING, FieldValue::Json(json!({"stage": stage, "sent": 0, "total": 20})));
+        assert_eq!(send_button(&fields).is_enabled(), stage != CLOSING, "{stage}");
+    }
+}
+
+#[test]
 fn send_writes_the_exported_program_to_a_network_cutter_and_reports_it() {
     use std::io::Read as _;
 
@@ -1052,6 +1082,7 @@ fn ok_waits_while_a_send_runs_and_closing_cut_reports_how_far_the_send_got() {
     frame(&mut app);
     assert!(!is_open(&app));
     assert!(app.ui.status.starts_with("Closing Cut asked the send to stop when 0 of "), "{}", app.ui.status);
+    assert!(!app.ui.status.contains("may still cut"), "{}", app.ui.status);
 }
 
 #[test]
@@ -1111,7 +1142,7 @@ fn opening_cut_again_while_a_send_runs_keeps_the_send() {
 }
 
 #[test]
-fn a_dry_run_refusal_stays_when_the_preview_is_made_again_in_the_same_frame() {
+fn the_cut_preview_rejects_rounding_past_the_media_edge() {
     use craft::ui::testing::Fixture;
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -1136,19 +1167,30 @@ fn a_dry_run_refusal_stays_when_the_preview_is_made_again_in_the_same_frame() {
     fixture.settle();
     let set = |key: &str, value: Value| with(&app.borrow(), |h| h.set_json_field(&ctx, dialog_id(KIND), key, value)).unwrap();
     // The 25.4 mm square ends 25.42 mm across, on the media's edge: HP-GL writes 1,017 units (25.425 mm), past it.
-    set("mediaWidth", json!(25.42));
+    set("mediaWidth", json!(25.45));
     set("positionX", json!(0.02));
     fixture.settle();
     assert!(fields(&app.borrow()).text(ERROR).is_none(), "{:?}", fields(&app.borrow()).text(ERROR));
     assert!(fields(&app.borrow()).get(PREVIEW).is_some());
-    // A changed field and Dry Run in one frame: the preview is made again, and the refusal stays.
+    set("mediaWidth", json!(25.42));
+    fixture.settle();
+    let error = fields(&app.borrow()).text(ERROR).map(str::to_string);
+    assert!(error.as_deref().is_some_and(|e| e.contains("past the media's width")), "{error:?}");
+    assert!(fields(&app.borrow()).get(PREVIEW).is_none());
+
+    set("mediaWidth", json!(25.45));
+    fixture.settle();
+    assert!(fields(&app.borrow()).text(ERROR).is_none());
+    assert!(fields(&app.borrow()).get(PREVIEW).is_some());
+    // Changing the width and clicking Dry Run in the same frame leaves the refusal visible.
     let at = fixture.by_label("Dry Run").expect("the Dry Run button").center();
     let button = |pressed: bool| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
     fixture.frame(vec![egui::Event::PointerMoved(at)]).frame(vec![button(true)]);
-    set("passes", json!(2));
+    set("mediaWidth", json!(25.42));
     fixture.frame(vec![button(false)]).settle();
     let error = fields(&app.borrow()).text(ERROR).map(str::to_string);
     assert!(error.as_deref().is_some_and(|e| e.contains("past the media's width")), "{error:?}");
+    assert!(fields(&app.borrow()).get(PREVIEW).is_none());
     assert!(fields(&app.borrow()).get(TRANSCRIPT).is_none());
 }
 
@@ -1440,6 +1482,30 @@ fn opening_cut_again_while_a_panel_request_runs_keeps_the_request() {
 }
 
 #[test]
+fn reconnecting_a_cutter_waits_for_the_canceled_panel_worker() {
+    let mut app = opened();
+    let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let replacement = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    set(&mut app, "machine", json!("gcc-jaguar-v-61"));
+    set(&mut app, "connection", json!("network"));
+    set(&mut app, "address", json!(first.local_addr().unwrap().to_string()));
+    let target = ("gcc-jaguar-v-61".into(), connection(&app.cut_dialog.as_ref().unwrap().catalog, &fields(&app)).unwrap());
+    let (release, hold) = mpsc::channel();
+    let (_reply, done) = mpsc::channel();
+    let control = Arc::new(vectorcraft_cut::send::Control::default());
+    let worker = std::thread::spawn(move || {
+        let _ = hold.recv();
+    });
+    app.cut_dialog.as_mut().unwrap().panel = Some(PanelJob { action: PANEL_READ, target, control: Arc::clone(&control), done, thread: Some(worker) });
+
+    set(&mut app, "address", json!(replacement.local_addr().unwrap().to_string()));
+    assert!(control.canceled(), "changing the address still cancels the old request");
+    assert!(start_panel(&mut app, PANEL_READ).is_err(), "the previous worker still holds its connection");
+    assert!(app.cut_dialog.as_ref().unwrap().panel.is_none());
+    release.send(()).unwrap();
+}
+
+#[test]
 fn changing_the_panel_target_cancels_pending_replies_even_when_changed_back() {
     let mut app = opened();
     set(&mut app, "machine", json!("gcc-jaguar-v-61"));
@@ -1456,4 +1522,50 @@ fn changing_the_panel_target_cancels_pending_replies_even_when_changed_back() {
     set(&mut app, "address", json!("127.0.0.1:1234"));
     assert!(fields(&app).get(PANEL).is_none());
     assert!(fields(&app).number("panelForce").is_none());
+}
+
+#[test]
+fn a_closed_cut_waits_for_its_canceled_send_before_using_the_same_file() {
+    let mut app = opened();
+    let dir = vectorcraft_testkit::TempDir::new("cut-reopen-canceled-send");
+    let file = dir.join("job.plt");
+    let control = Arc::new(vectorcraft_cut::send::Control::default());
+    let (release, hold) = mpsc::channel();
+    let (reply, done) = mpsc::channel();
+    // Represent a transport operation that is waiting for the device even after Cancel.
+    let worker = std::thread::spawn(move || {
+        let _ = hold.recv();
+        let _ = reply.send(Err("canceled".into()));
+    });
+    app.cut_dialog.as_mut().unwrap().sending = Some(Sending {
+        control: Arc::clone(&control),
+        done,
+        thread: Some(worker),
+        warnings: vec![],
+        file: Some(file.to_string_lossy().into_owned()),
+    });
+    let ctx = app.ui_ctx.clone().unwrap();
+    with(&app, |h| h.cancel_by_id(&ctx, dialog_id(KIND)));
+    frame(&mut app);
+    assert!(!is_open(&app));
+    assert!(control.canceled(), "closing still requests cancellation");
+
+    crate::menus::invoke(&mut app, "ui.cutDialog", json!({}));
+    frame(&mut app);
+    assert!(is_open(&app), "Cut can reopen while the worker drains");
+    set(&mut app, PATH, json!(file.to_string_lossy()));
+    confirm(&mut app);
+    assert!(!file.exists(), "export reached a destination still owned by the canceled send");
+    assert!(is_open(&app));
+
+    set(&mut app, "connection", json!("file"));
+    set(&mut app, "devicePath", json!(file.to_string_lossy()));
+    assert!(start_send(&mut app).is_err(), "a second send reached a destination still owned by the canceled send");
+    assert!(app.cut_dialog.as_ref().unwrap().sending.is_none());
+    release.send(()).unwrap();
+    while app.canceled_cut_worker.as_ref().is_some_and(|worker| !worker.is_finished()) {
+        std::thread::yield_now();
+    }
+    confirm(&mut app);
+    assert!(!std::fs::read(&file).unwrap().is_empty(), "export proceeds after the canceled worker finishes");
 }
