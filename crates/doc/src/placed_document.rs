@@ -300,6 +300,16 @@ impl Document {
     pub fn placed_preview_hit_read_limit(&self, key: &str) -> bool {
         self.placed_preview_read_limit.contains(key)
     }
+
+    /// Remember the linked raster previews whose output search ran out of enclosing copies.
+    pub fn mark_image_preview_read_limit(&mut self, keys: &BTreeSet<String>) {
+        self.image_preview_read_limit.extend(keys.iter().cloned());
+    }
+
+    /// Did the search stop before trying all enclosing copies for the linked raster preview?
+    pub fn image_preview_hit_read_limit(&self, key: &str) -> bool {
+        self.image_preview_read_limit.contains(key)
+    }
 }
 
 // ---------- previews and the files' bytes ----------
@@ -834,6 +844,7 @@ impl Document {
         self.images.retain(|k, _| !k.starts_with(RESOURCE_PREFIX));
         self.placed_preview_keys.retain(|k| !k.starts_with(RESOURCE_PREFIX));
         self.placed_preview_read_limit.retain(|k| !k.starts_with(RESOURCE_PREFIX));
+        self.image_preview_read_limit.retain(|k| !k.starts_with(RESOURCE_PREFIX));
     }
 }
 
@@ -861,6 +872,7 @@ fn add_resources(d: &mut Document, src: &Document, prefix: &str) {
     }
     d.placed_preview_keys.extend(src.placed_preview_keys.iter().map(|k| format!("{prefix}{k}")));
     d.placed_preview_read_limit.extend(src.placed_preview_read_limit.iter().map(|k| format!("{prefix}{k}")));
+    d.image_preview_read_limit.extend(src.image_preview_read_limit.iter().map(|k| format!("{prefix}{k}")));
     for w in src.swatches_iter() {
         if d.swatch(&w.name).is_none() {
             d.swatches.push(w.clone());

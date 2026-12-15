@@ -2,7 +2,7 @@
 //! (`print.preview`) and the print settings saved with the document (`print.setup`,
 //! [`vectorcraft_doc::Document::print_setup`]).
 
-use std::{borrow::Cow, sync::Arc};
+use std::{borrow::Cow, collections::BTreeSet, sync::Arc};
 
 use craft_geom::{Affine, Rect, Vec2};
 use serde::Deserialize;
@@ -240,6 +240,7 @@ struct CachedPreviewArt {
     path: Option<String>,
     links_from: Option<String>,
     layers: PrintLayers,
+    changed_plates: BTreeSet<vectorcraft_doc::NodeId>,
     art: Arc<Document>,
     files: super::links::OutputFiles,
 }
@@ -251,6 +252,12 @@ impl CachedPreviewArt {
 }
 
 impl PreviewArtCache {
+    pub(crate) fn forget_document(&mut self, uid: u64) {
+        if self.prepared.as_ref().is_some_and(|art| art.document.0 == uid) {
+            self.prepared = None;
+        }
+    }
+
     /// Drop the prepared artwork if any file its recovery depended on changed.
     pub fn invalidate_changed_links(&mut self, state: Option<&crate::DocState>) -> bool {
         self.invalidate_links(state, false)
@@ -281,10 +288,11 @@ impl PreviewArtCache {
         self.prepared.as_ref().is_some_and(|art| !art.files.is_empty())
     }
 
-    fn art(&mut self, state: &crate::DocState, layers: PrintLayers) -> Arc<Document> {
+    fn art(&mut self, state: &crate::DocState, layers: PrintLayers, changed_plates: &BTreeSet<vectorcraft_doc::NodeId>) -> Arc<Document> {
         if let Some(cached) = &self.prepared
             && cached.matches_document(state)
             && cached.layers == layers
+            && &cached.changed_plates == changed_plates
         {
             return cached.art.clone();
         }
@@ -295,6 +303,7 @@ impl PreviewArtCache {
             path: state.path.clone(),
             links_from: state.links_from.clone(),
             layers,
+            changed_plates: changed_plates.clone(),
             art: art.clone(),
             files,
         });
@@ -320,7 +329,7 @@ fn preview_layout(s: &Session, p: &Value, cache: Option<&mut PreviewArtCache>) -
     let include_fill = super::fileio::include_artboard_fill(p).map_err(|e| bad(C, e))?;
     let (laid, ppd) = laid_out(C, set.clone())?;
     let full = match cache {
-        Some(cache) => cache.art(state, laid.print_layers),
+        Some(cache) => cache.art(state, laid.print_layers, &BTreeSet::new()),
         None => Arc::new(full_print_art(state, laid.print_layers)),
     };
     let _reads = full.use_prepared_placed_reads();
@@ -355,7 +364,12 @@ pub(super) struct PreflightContext<'a> {
     pub warnings: Vec<String>,
 }
 
-pub(super) fn preflight_context<'a>(s: &'a Session, indices: &[usize], cache: Option<&mut PreviewArtCache>) -> Result<PreflightContext<'a>> {
+pub(super) fn preflight_context<'a>(
+    s: &'a Session,
+    indices: &[usize],
+    cache: Option<&mut PreviewArtCache>,
+    changed_plates: &BTreeSet<vectorcraft_doc::NodeId>,
+) -> Result<PreflightContext<'a>> {
     let state = s.doc()?;
     let settings =
         json!({ "settings": { "artboards": "range", "range": indices.iter().map(|i| (i + 1).to_string()).collect::<Vec<_>>().join(",") } });
@@ -363,7 +377,7 @@ pub(super) fn preflight_context<'a>(s: &'a Session, indices: &[usize], cache: Op
     super::printadvanced::flattener("document.preflight", &set, &s.prefs.flattener_presets)?;
     let full = if let Some(cache) = cache {
         cache.invalidate_changed_links(Some(state));
-        (*cache.art(state, set.print_layers)).clone()
+        (*cache.art(state, set.print_layers, changed_plates)).clone()
     } else {
         full_print_art(state, set.print_layers)
     };
@@ -448,6 +462,7 @@ fn art_warnings(doc: &Document, which: PrintLayers, areas: &[Rect], bitmap: bool
 pub(super) fn fallback_warnings(fallbacks: &super::fonts::PrintedFallbacks) -> Vec<String> {
     let mut warnings = vec![];
     super::links::warn_image_previews(fallbacks.images.len(), &mut warnings);
+    super::links::warn_image_preview_limit(fallbacks.image_read_limit.len(), &mut warnings);
     super::place::document::warn_placed_previews(fallbacks.placed.len(), &mut warnings);
     super::place::document::warn_placed_preview_limit(fallbacks.placed_read_limit.len(), &mut warnings);
     warnings

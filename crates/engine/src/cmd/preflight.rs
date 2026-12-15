@@ -70,7 +70,7 @@ fn check_with_plates(s: &mut Session, p: &Value, checks: Option<PlateChecks>, ca
     let checks = checks.unwrap_or_else(|| check_plate_links(&plate_links(&st.doc), LinkBase::of(st), None));
     let mut statuses = super::links::statuses_with_plates(st, Some(&checks.changed));
     let context = if output == "print" {
-        let context = super::print::preflight_context(s, &indices, cache)?;
+        let context = super::print::preflight_context(s, &indices, cache, &checks.changed)?;
         // A placement reduced to its preview no longer carries a link in the prepared art.
         // Its original status still explains the fallback.
         statuses.extend(super::links::document_statuses(&context.art, LinkBase::of(st), Some(&checks.changed)));

@@ -21,8 +21,8 @@ use super::encode::{add_note, single_artboard};
 use super::export::{export_crop, export_reads, isolated, selected_artwork, without_artboards};
 use super::naming::{self, NameParts};
 use super::{
-    ARTBOARD_PARAMS, ArtboardPick, Format, Note, artboard_file_names_keeping_dots, create_dir, distinct_names_by, encode_with_notes, merge,
-    note_texts, unique_file_names_keeping_dots, with_black_output, writable, write_file,
+    ARTBOARD_PARAMS, ArtboardPick, Format, Note, artboard_file_names_keeping_dots, create_dir, distinct_names_by, merge, note_texts,
+    unique_file_names_keeping_dots, with_black_output, writable, write_file,
 };
 
 const C: &str = "document.exportForScreens";
@@ -1289,7 +1289,9 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
             Ok(Row { options: merge(with_black_output(s, C, &r.options)?, fill.clone()), ..r })
         })
         .collect::<Result<Vec<_>>>()?;
-    let export = ScreenExport { cmd: C, o, rows, naming, items, unused, hidden: None, ungrown };
+    let st = s.doc()?;
+    let link_paths = (st.path.clone(), st.links_from.clone());
+    let export = ScreenExport { cmd: C, o, rows, naming, items, unused, hidden: None, ungrown, link_paths };
     match &mut s.screens_hand_off {
         Some(slot) => {
             *slot = Some(export);
@@ -1327,6 +1329,7 @@ pub struct ScreenExport {
     /// Include Bleed with artboards: the document with the artboards as they are, which PDF rows
     /// write (the items hold the artboards grown by the bleed).
     ungrown: Option<Arc<Document>>,
+    link_paths: (Option<String>, Option<String>),
 }
 
 impl Session {
@@ -1387,7 +1390,8 @@ impl ScreenExport {
 
 /// [`ScreenExport::write`].
 fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
-    let ScreenExport { o, rows, naming, items, unused, ungrown, .. } = export;
+    let ScreenExport { o, rows, naming, items, unused, ungrown, link_paths, .. } = export;
+    let base = crate::cmd::links::LinkBase::of_files(link_paths.0.as_deref(), link_paths.1.as_deref());
     let folder = o.folder.as_deref().filter(|f| !f.is_empty());
     if let Some(dir) = folder {
         create_dir(dir)?;
@@ -1414,7 +1418,7 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
     let artboard_page = o.assets.is_none() && o.layers.is_none() && o.selection.is_none();
     let mut write = |doc: &Document, format: &str, options: &Value| -> Result<Vec<u8>> {
         // The steps are the files: an encoder's own steps (artboards, pages) are not reported.
-        let (bytes, given) = vectorcraft_doc::cancel::quiet(|| encode_with_notes(doc, format, options))?;
+        let (bytes, given) = vectorcraft_doc::cancel::quiet(|| super::encode::encode_with_notes_and_base(doc, format, options, base))?;
         for n in given.into_iter().filter(|n| artboard_page || !super::pdf::is_short_of_bleed(&n.text)) {
             add_note(&mut notes, n);
         }

@@ -425,6 +425,9 @@ pub struct Document {
     /// Output previews whose source search hit the read limit, never saved.
     #[serde(skip)]
     placed_preview_read_limit: BTreeSet<String>,
+    /// Linked raster previews whose output search did not reach every enclosing copy.
+    #[serde(skip)]
+    image_preview_read_limit: BTreeSet<String>,
 }
 
 fn ppi72() -> f64 {

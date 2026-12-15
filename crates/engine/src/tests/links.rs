@@ -2042,6 +2042,21 @@ fn svg_export_keeps_restored_links_that_share_saved_pixels() {
         assert!(output.contains(&format!("xlink:href=\"{}\"", vectorcraft_svg::xml_escape(&a))), "{output}");
         assert!(output.contains(&format!("xlink:href=\"{}\"", vectorcraft_svg::xml_escape(&b))), "{output}");
     }
+
+    let moved = dir.file("moved/art.vectorcraft");
+    let relative = dir.file("moved/b'photo.png");
+    write(&moved, &std::fs::read(&path).unwrap());
+    std::fs::remove_file(&a).unwrap();
+    std::fs::remove_file(&b).unwrap();
+    open(&mut s, &moved);
+    assert_eq!(image(&s, first).key, image(&s, second).key);
+    write(&a, &pixels);
+    write(&relative, &png(600, 300, BLUE));
+    let p = json!({"format": "svg", "images": "link"});
+    let output = svg_text(&s.execute("document.serialize", &p).unwrap());
+    assert!(output.contains(&format!("xlink:href=\"{}\"", vectorcraft_svg::xml_escape(&a))), "{output}");
+    assert!(output.contains(&format!("xlink:href=\"{}\"", vectorcraft_svg::xml_escape(&relative))), "{output}");
+    assert!(!output.contains(&format!("xlink:href=\"{}\"", vectorcraft_svg::xml_escape(&b))), "{output}");
 }
 
 /// The half of opening that the desktop app runs on a thread of its own (`read_for_open`) reads

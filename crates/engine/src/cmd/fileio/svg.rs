@@ -204,14 +204,14 @@ fn native_attachment(doc: &Document) -> Vec<u8> {
 
 /// Encode `doc` as SVG (or gzipped, SVGZ): one file per chosen artboard, with the images they
 /// link to and the writer's warnings.
-pub(super) fn encode(doc: &Document, p: &Value, compressed: bool) -> Result<Encoded, String> {
+pub(super) fn encode(doc: &Document, p: &Value, compressed: bool, base: crate::cmd::links::LinkBase<'_>) -> Result<Encoded, String> {
     let (opts, boards, chosen) = plan(doc, p)?;
     // Preserve editing embeds the native document (once, shared by every file).
     let native = opts.preserve_editing.then(|| native_attachment(doc));
     // Draw linked files as vectors when available, or their previews with a warning. Keep
     // that preparation out of the native attachment so missing links remain relinkable.
     let (full, warnings) = if opts.images == vectorcraft_svg::ImageMode::Link {
-        crate::cmd::place::document::full_documents_for_svg_links(doc)
+        crate::cmd::place::document::full_documents_for_svg_links(doc, base)
     } else {
         crate::cmd::place::document::full_documents(doc)
     };

@@ -870,6 +870,42 @@ fn zero_opacity_group_skips_preview_warnings_but_preflight_still_reports_its_mis
     assert!(preflight["findings"].to_string().contains("missingLink"));
 }
 
+#[test]
+fn zero_opacity_image_that_shapes_a_knockout_still_warns_about_its_preview() {
+    use crate::tests_links::{Folder, RED, open, place, png, save, session, write};
+    use vectorcraft_doc::{Knockout, Node, NodeId};
+
+    let dir = Folder::new("print-knockout-preview-link");
+    let photo = dir.file("photo.png");
+    let saved = dir.file("job.vectorcraft");
+    write(&photo, &png(600, 300, RED));
+    let mut s = session();
+    let below = s.execute("shape.rectangle", &json!({"x": 190, "y": 140, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap();
+    let image = place(&mut s, &photo);
+    save(&mut s, &saved);
+    std::fs::remove_file(&photo).unwrap();
+    open(&mut s, &saved);
+    let group = s
+        .edit("Use the linked image as a knockout shape", |d, _| {
+            let below = d.remove(NodeId(below))?;
+            let mut upper = d.remove(image)?;
+            std::sync::Arc::make_mut(&mut upper).opacity = 0.0;
+            let id = d.alloc_id();
+            let mut group = Node::group(id, vec![below, upper]);
+            group.knockout = Knockout::On;
+            d.insert(d.default_layer(), usize::MAX, group)?;
+            Ok(id)
+        })
+        .unwrap();
+    let warning = "linked image output as its preview";
+    let preview = s.execute("print.preview", &json!({})).unwrap();
+    let preflight = s.execute("document.preflight", &json!({"output": "print"})).unwrap();
+    assert!(preview["warnings"].to_string().contains(warning) && preflight["outputWarnings"].to_string().contains(warning), "{preview} {preflight}");
+    s.execute("transparency.set", &json!({"ids": [group.0], "knockout": "off"})).unwrap();
+    let plain = s.execute("print.preview", &json!({})).unwrap();
+    assert!(!plain["warnings"].to_string().contains(warning), "{plain}");
+}
+
 /// The warnings of `file.print` (PDF and PostScript) and `print.preview` list what the job
 /// leaves out of the document or prints differently first, then the notes on the options.
 #[test]

@@ -350,6 +350,21 @@ fn print_preflight_reuses_prepared_links_until_a_file_changes() {
 }
 
 #[test]
+fn closing_a_document_releases_only_its_preflight_artwork() {
+    use std::sync::Arc;
+
+    let mut s = session();
+    let current = s.add_document(vectorcraft_doc::Document::new(100.0, 100.0), None);
+    s.preflight_panel_report(&json!({"output": "print"})).unwrap();
+    let prepared = Arc::downgrade(&s.preflight_print_art.prepared_art().unwrap());
+
+    assert!(s.close_document(0), "close the unrelated tab");
+    assert!(prepared.upgrade().is_some(), "unrelated tab leaves cached art available");
+    assert!(s.close_document(current - 1), "close the tab that owns cached art");
+    assert!(prepared.upgrade().is_none(), "the prepared document is released");
+}
+
+#[test]
 fn printing_recovers_raster_in_a_held_placement_without_a_cached_read() {
     use std::sync::Arc;
 
@@ -476,10 +491,53 @@ fn print_checks_a_child_document_before_searching_for_a_missing_raster_beside_co
     std::fs::remove_file(&child).unwrap();
     let exhausted = job.execute("file.print", &json!({})).unwrap()["warnings"].to_string();
 
-    let ordered = warnings.contains("linked image output as its preview") && !warnings.contains("placed document output as its preview");
+    let ordered = warnings.contains("linked image output as its preview: the source search reached its read limit")
+        && !warnings.contains("placed document output as its preview");
     let reported_limit = exhausted.contains("placed document output as its preview: the source search reached its read limit")
         && !exhausted.contains("placed document output as its preview: its file can't be found");
     assert_eq!((ordered, reported_limit), (true, true), "readable child: {warnings}; unchecked child: {exhausted}");
+}
+
+#[test]
+fn print_recovers_a_readable_grandchild_before_an_unrelated_copy_search() {
+    use std::sync::Arc;
+    use vectorcraft_doc::placed_document::MAX_PLACED_READS;
+
+    let dir = Folder::new("print-grandchild-before-enclosing-copies");
+    let grandchild = dir.file("live/grandchild.vectorcraft");
+    let readable = dir.file("live/readable.vectorcraft");
+    let missing = dir.file("live/missing.vectorcraft");
+    let parent = dir.file("live/parent.vectorcraft");
+    star_source(&grandchild, "readable grandchild");
+    star_source(&missing, "missing sibling");
+    let mut nested = session();
+    place(&mut nested, &grandchild);
+    save(&mut nested, &readable);
+    let mut siblings = session();
+    place(&mut siblings, &readable);
+    place(&mut siblings, &missing);
+    save(&mut siblings, &parent);
+    std::fs::remove_file(&missing).unwrap();
+
+    let mut job = session();
+    let id = place(&mut job, &parent);
+    let original = placed(&job, id);
+    let hidden = job.execute("layer.new", &json!({"top": true})).unwrap()["id"].as_u64().unwrap();
+    job.execute("layer.setProps", &json!({"id": hidden, "visible": false})).unwrap();
+    let doc = Arc::make_mut(&mut job.doc_mut().unwrap().doc);
+    for i in 0..=MAX_PLACED_READS {
+        let mut copy = original.clone();
+        copy.link = vectorcraft_doc::LinkInfo::new(dir.file(&format!("missing-{i}/parent.vectorcraft")));
+        let id = doc.alloc_id();
+        doc.insert(Some(NodeId(hidden)), i, Node::new(id, NodeKind::PlacedDocument(Box::new(copy)))).unwrap();
+    }
+    let printed = job.execute("file.print", &json!({})).unwrap();
+    let warnings = printed["warnings"].to_string();
+    let (_, paths) = pdf_contents(&decode(&printed));
+    assert!(
+        warnings.contains("1 placed document output as its preview: the source search reached its read limit") && paths > 0,
+        "the missing sibling remains a preview but the readable grandchild prints as vectors: {warnings}"
+    );
 }
 
 #[test]

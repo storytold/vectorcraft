@@ -1077,8 +1077,18 @@ pub(super) fn output_linked_images<'a>(
         });
     }
     let mut warnings = vec![];
-    if art.includes_all() && search != OutputSearch::Primary {
-        warn_image_previews(keys.len(), &mut warnings);
+    if search != OutputSearch::Primary && !keys.is_empty() {
+        let limited = base.alternate.is_some_and(|alternate| alternate.limited.get());
+        if limited {
+            out.to_mut().mark_image_preview_read_limit(&keys);
+        }
+        if art.includes_all() {
+            if limited {
+                warn_image_preview_limit(keys.len(), &mut warnings);
+            } else {
+                warn_image_previews(keys.len(), &mut warnings);
+            }
+        }
     }
     (out, warnings)
 }
@@ -1092,6 +1102,14 @@ pub(super) fn warn_image_previews(count: usize, warnings: &mut Vec<String>) {
         n => warnings.push(format!(
             "{n} linked images output as their previews: their sources are missing, unreadable, or have changed (relink or update them)"
         )),
+    }
+}
+
+pub(super) fn warn_image_preview_limit(count: usize, warnings: &mut Vec<String>) {
+    match count {
+        0 => {}
+        1 => warnings.push("1 linked image output as its preview: the source search reached its read limit".into()),
+        n => warnings.push(format!("{n} linked images output as their previews: the source search reached its read limit")),
     }
 }
 
@@ -1123,21 +1141,28 @@ fn use_raster_sources(
         let NodeKind::Image(im) = &mut out.kind else { return (out, ClipTo::Keep) };
         let Some((source, link)) = sources.get(&im.key).zip(im.link.as_mut()) else { return (out, ClipTo::Keep) };
         let different_path = link.path != source.link.path;
-        let kept = different_path
-            && *readable.entry((im.key.clone(), link.path.clone(), link.hash.clone(), link.plate_names.clone())).or_insert_with(|| {
-                let file = follow_from(&link.path, base.doc, base.doc, fileio::document_path).and_then(|path| {
-                    watch_output_file(&path);
-                    found_at(path)
-                });
-                file.is_some_and(|mut file| {
-                    if preserve_readable_links {
-                        file.read().is_ok()
-                    } else {
-                        read_output_image(&im.key, link, file, previews.get(&im.key), OutputImageCheck::VerifyOriginal, decoded).is_some()
-                    }
-                })
-            });
-        if !kept && (source.unread || different_path) {
+        let own_path = follow_from(&link.path, base.doc, base.doc, fileio::document_path);
+        let kept: &Option<String> = if different_path {
+            let key = (im.key.clone(), link.path.clone(), link.relative.clone(), link.hash.clone(), link.plate_names.clone());
+            readable.entry(key).or_insert_with(|| {
+                if preserve_readable_links {
+                    return primary_places(link, base).find(|path| {
+                        watch_output_file(path);
+                        found_at(path.clone()).is_some_and(|mut file| file.read().is_ok())
+                    });
+                }
+                let path = own_path?;
+                watch_output_file(&path);
+                let file = found_at(path.clone())?;
+                read_output_image(&im.key, link, file, previews.get(&im.key), OutputImageCheck::VerifyOriginal, decoded).map(|_| path)
+            })
+        } else {
+            &None
+        };
+        if preserve_readable_links && let Some(path) = kept {
+            link.path.clone_from(path);
+        }
+        if kept.is_none() && (source.unread || different_path) {
             link.path.clone_from(&source.link.path);
             link.relative.clone_from(&source.link.relative);
             link.hash.clone_from(&source.link.hash);

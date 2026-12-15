@@ -515,18 +515,17 @@ pub(crate) fn full_documents(d: &Document) -> (Cow<'_, Document>, Vec<String>) {
 
     let base = LinkBase::default();
     let (mut out, mut warnings) = full_linked_images(d, d, base);
-    recover_placed(&mut out, d, d, base, &mut warnings, None, OutputArt::All);
+    recover_placed(&mut out, d, d, base, &mut warnings, (None, PlacementPass::All), OutputArt::All);
     (out, warnings)
 }
 
 /// SVG link output keeps readable hrefs even if another link supplies the verified shared pixels.
-pub(crate) fn full_documents_for_svg_links(d: &Document) -> (Cow<'_, Document>, Vec<String>) {
+pub(crate) fn full_documents_for_svg_links<'a>(d: &'a Document, base: LinkBase<'_>) -> (Cow<'a, Document>, Vec<String>) {
     use super::super::links::{OutputArt, output_linked_images};
 
-    let base = LinkBase::default();
     let art = OutputArt::AllWithReadableLinks;
     let (mut out, mut warnings) = output_linked_images(d, d, base, false, art, OutputSearch::All);
-    recover_placed(&mut out, d, d, base, &mut warnings, None, art);
+    recover_placed(&mut out, d, d, base, &mut warnings, (None, PlacementPass::All), art);
     (out, warnings)
 }
 
@@ -536,8 +535,21 @@ pub(crate) fn full_print_documents<'a>(d: &'a Document, sources: &Document, base
     use super::super::links::{OutputArt, output_linked_images};
 
     let (mut out, mut warnings) = output_linked_images(d, sources, base, false, OutputArt::Visible, OutputSearch::All);
-    recover_placed(&mut out, d, sources, base, &mut warnings, None, OutputArt::Visible);
+    recover_placed(&mut out, d, sources, base, &mut warnings, (None, PlacementPass::All), OutputArt::Visible);
     out
+}
+
+#[derive(Default)]
+struct PrimaryPlacements {
+    loaded: Vec<(PlacedDocument, LoadedPlacedFile)>,
+    limited: BTreeSet<String>,
+    read_held: HashSet<String>,
+}
+
+enum PlacementPass<'a> {
+    All,
+    PrimaryOnly(&'a mut PrimaryPlacements),
+    AfterPrimaries(PrimaryPlacements),
 }
 
 fn recover_placed(
@@ -546,7 +558,7 @@ fn recover_placed(
     sources: &Document,
     base: LinkBase<'_>,
     warnings: &mut Vec<String>,
-    remaining: Option<&Cell<usize>>,
+    (remaining, pass): (Option<&Cell<usize>>, PlacementPass<'_>),
     art: super::super::links::OutputArt,
 ) {
     use super::super::links::{editing_brush_art, use_placed_sources, with_brush_art};
@@ -576,11 +588,20 @@ fn recover_placed(
         }
     });
     let mut recovered = BTreeMap::new();
-    let mut loaded = Vec::new();
-    let mut limited = BTreeSet::new();
-    let mut read_held = HashSet::new();
-    let searches: &[_] = if base.alternate.is_some() { &[OutputSearch::Primary, OutputSearch::Copies] } else { &[OutputSearch::All] };
-    for &search in searches {
+    let search = match &pass {
+        PlacementPass::All => OutputSearch::All,
+        PlacementPass::PrimaryOnly(_) => OutputSearch::Primary,
+        PlacementPass::AfterPrimaries(_) => OutputSearch::Copies,
+    };
+    let (mut staged, primary) = match pass {
+        PlacementPass::All => (PrimaryPlacements::default(), None),
+        PlacementPass::PrimaryOnly(out) => (PrimaryPlacements::default(), Some(out)),
+        PlacementPass::AfterPrimaries(staged) => (staged, None),
+    };
+    for (place, _) in &staged.loaded {
+        recoverable.remove(&place.key);
+    }
+    {
         let mut tried = HashSet::new();
         for (source, outside) in [(selected, false), (sources, true)] {
             if recoverable.is_empty() || (outside && std::ptr::eq(selected, sources)) {
@@ -596,7 +617,7 @@ fn recover_placed(
                         return;
                     }
                     let Some(blob) = out.images.get(&p.key) else { return };
-                    if !blob.is_proxy() && !read_held.insert(p.key.clone()) {
+                    if !blob.is_proxy() && !staged.read_held.insert(p.key.clone()) {
                         return;
                     }
                     let mut exhausted = false;
@@ -604,20 +625,23 @@ fn recover_placed(
                     if let Some(file) = load_placed_file(p, blob, (base, search), remaining, art, &mut exhausted) {
                         recoverable.remove(&p.key);
                         if remaining.is_some() {
-                            // Read siblings' direct paths before any child's nested copy search
-                            // can spend the enclosing document's shared allowance.
-                            loaded.push(((**p).clone(), copies, file));
+                            staged.loaded.push(((**p).clone(), file));
                         } else if let Some(file) = finish_placed_file(file, copies, base, warnings, remaining, art) {
                             apply_placed_file(out, p, file, &mut recovered, &mut previews);
                         }
                     } else if exhausted {
-                        limited.insert(p.key.clone());
+                        staged.limited.insert(p.key.clone());
                     }
                 },
             );
         }
     }
-    for (p, copies, file) in loaded {
+    if let Some(primary) = primary {
+        *primary = staged;
+        return;
+    }
+    for (p, file) in staged.loaded {
+        let copies = copies.get(p.key.as_str()).map_or(&[][..], Vec::as_slice);
         if let Some(file) = finish_placed_file(file, copies, base, warnings, remaining, art) {
             apply_placed_file(out, &p, file, &mut recovered, &mut previews);
         }
@@ -626,6 +650,7 @@ fn recover_placed(
         use_placed_sources(out.to_mut(), &recovered);
     }
     if !previews.is_empty() {
+        let mut limited = staged.limited;
         limited.retain(|key| previews.contains(key));
         if art.includes_all() {
             warn_placed_previews(previews.len() - limited.len(), warnings);
@@ -680,6 +705,7 @@ struct LoadedPlacedFile {
     blob: ImageBlob,
     art: DocumentArt,
     remaining: usize,
+    primaries: Option<PrimaryPlacements>,
 }
 
 /// Read and validate the source together with its path. The general full-bytes cache can supply
@@ -721,7 +747,30 @@ fn load_placed_file(
         }
     }
     let blob = ImageBlob { mime: mime(name, &bytes).into(), bytes, proxy: preview.proxy.clone(), file_font: Default::default() };
-    Some(LoadedPlacedFile { link, blob, art: opened, remaining: remaining.get() })
+    Some(LoadedPlacedFile { link, blob, art: opened, remaining: remaining.get(), primaries: None })
+}
+
+/// Finish the primary-only traversal of all readable descendants before searching beside any
+/// enclosing copy. The retained reads and the copy pass share the same per-placement allowance.
+fn stage_primary_placements(
+    doc: &Document,
+    sources: &Document,
+    link: &LinkInfo,
+    remaining: &Cell<usize>,
+    art: super::super::links::OutputArt,
+) -> PrimaryPlacements {
+    let mut staged = PrimaryPlacements::default();
+    let base = LinkBase::file(Some(&link.path));
+    recover_placed(&mut Cow::Borrowed(doc), doc, sources, base, &mut Vec::new(), (Some(remaining), PlacementPass::PrimaryOnly(&mut staged)), art);
+    for (_, child) in &mut staged.loaded {
+        if let Some(_drawing) = Drawing::enter() {
+            let doc = &child.art.doc;
+            let mut sources = doc.clone();
+            sources.layers.clone_from(&child.art.source_layers);
+            child.primaries = Some(stage_primary_placements(doc, &sources, &child.link, remaining, art));
+        }
+    }
+    staged
 }
 
 fn finish_placed_file(
@@ -735,12 +784,13 @@ fn finish_placed_file(
     use super::super::links::output_linked_images;
 
     let _drawing = Drawing::enter()?;
-    let LoadedPlacedFile { link, blob, art: opened, remaining: saved_remaining } = file;
+    let LoadedPlacedFile { link, blob, art: opened, remaining: saved_remaining, primaries } = file;
     let budget = Cell::new(saved_remaining);
     let remaining = remaining.unwrap_or(&budget);
     let mut source = opened.doc;
     let mut sources = source.clone();
     sources.layers = opened.source_layers;
+    let primaries = primaries.unwrap_or_else(|| stage_primary_placements(&source, &sources, &link, remaining, art));
     let prepared = {
         let limited = Cell::new(false);
         let candidates = verified_copy_paths(copies, &link.path, &blob.bytes, base, remaining, &limited);
@@ -758,7 +808,7 @@ fn finish_placed_file(
         };
         let base = LinkBase { alternate: Some(AlternatePaths { get: &alternate, limited: &limited }), ..LinkBase::file(Some(&link.path)) };
         let (mut prepared, _) = output_linked_images(&source, &sources, base, true, art, OutputSearch::Primary);
-        recover_placed(&mut prepared, &source, &sources, base, warnings, Some(remaining), art);
+        recover_placed(&mut prepared, &source, &sources, base, warnings, (Some(remaining), PlacementPass::AfterPrimaries(primaries)), art);
         let (with_copies, image_warnings) = output_linked_images(&prepared, &sources, base, true, art, OutputSearch::Copies);
         warnings.extend(image_warnings);
         match with_copies {

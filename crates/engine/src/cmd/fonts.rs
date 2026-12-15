@@ -521,9 +521,7 @@ fn fonts_of(d: &Document, art: &[Node], drawn: bool) -> BTreeSet<UsedFont> {
 pub(super) fn printed_art(d: &Document, layers: &[Arc<Node>], areas: &[Rect]) -> PrintedArt {
     let mut walk = Printed::new(d);
     walk.fallbacks = Some(PrintedFallbacks::default());
-    for l in layers {
-        walk.node(l, Some(areas));
-    }
+    walk.children(layers, Some(areas));
     PrintedArt { fonts: walk.fonts, overflow: walk.overflow, fallbacks: walk.fallbacks.unwrap_or_default() }
 }
 
@@ -536,6 +534,7 @@ pub(super) struct PrintedArt {
 #[derive(Default)]
 pub(super) struct PrintedFallbacks {
     pub images: BTreeSet<String>,
+    pub image_read_limit: BTreeSet<String>,
     pub placed: BTreeSet<String>,
     pub placed_read_limit: BTreeSet<String>,
 }
@@ -567,9 +566,7 @@ pub(super) fn preflight_type(d: &Document, layers: &[Arc<Node>], areas: &[Rect],
     let mut walk = Printed::new(d);
     walk.preflight = Some(PreflightType::default());
     walk.fallbacks = check_fallbacks.then(PrintedFallbacks::default);
-    for l in layers {
-        walk.node(l, Some(areas));
-    }
+    walk.children(layers, Some(areas));
     let mut report = walk.preflight.unwrap_or_default();
     report.fallbacks = walk.fallbacks.unwrap_or_default();
     report
@@ -587,11 +584,13 @@ struct Printed<'a> {
     /// The objects of the document whose text doesn't fit.
     overflow: BTreeSet<NodeId>,
     /// The symbols and patterns whose art was walked.
-    symbols: BTreeSet<(String, bool)>,
-    patterns: BTreeSet<(String, bool)>,
+    symbols: BTreeSet<(String, bool, bool)>,
+    patterns: BTreeSet<(String, bool, bool)>,
     preflight: Option<PreflightType>,
     fallbacks: Option<PrintedFallbacks>,
     painting: bool,
+    knockout: bool,
+    mask_only: bool,
     owner: Option<NodeId>,
 }
 
@@ -610,6 +609,8 @@ impl<'a> Printed<'a> {
             preflight: None,
             fallbacks: None,
             painting: true,
+            knockout: d.page_knockout,
+            mask_only: false,
             owner: None,
         }
     }
@@ -632,11 +633,61 @@ impl<'a> Printed<'a> {
             return;
         }
         let painting = self.painting;
+        let knockout = self.knockout;
+        self.knockout = n.knocks_out(knockout);
         self.painting &= self.fallbacks.is_none() || n.opacity > 0.0;
         if self.painting || self.preflight.is_some() {
             self.visible_contents(n, areas);
         }
         self.painting = painting;
+        self.knockout = knockout;
+    }
+
+    fn children(&mut self, children: &[Arc<Node>], areas: Option<&[Rect]>) {
+        for child in children {
+            self.node(child, areas);
+        }
+        if !self.knockout || !self.painting || self.fallbacks.is_none() {
+            return;
+        }
+        // Like the output renderer, use a zero-opacity element's artwork as the knockout
+        // shape only when it can erase a lower element. Its own opacity mask is excluded.
+        let elements = Node::knockout_elements(children);
+        if !elements.iter().skip(1).any(|n| n.opacity <= 0.0 && !n.knockout_shape) {
+            return;
+        }
+        let bounds = |n: &Node| vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), n);
+        let mut below: Vec<Rect> = Vec::new();
+        let mut shapes = Vec::new();
+        for n in elements {
+            if n.opacity <= 0.0 && !n.knockout_shape {
+                let mut shape = n.as_ref().clone().with_mask(None);
+                shape.opacity = 1.0;
+                if let Some(b) = bounds(&shape) {
+                    let overlap = below.iter().map(|lower| lower.intersect(b)).filter(|r| r.area() > 0.0).reduce(|a, b| a.union(b));
+                    if let Some(overlap) = overlap {
+                        shapes.push((shape, overlap));
+                    }
+                }
+            } else if n.opacity > 0.0
+                && let Some(b) = bounds(n)
+            {
+                below.push(b);
+            }
+        }
+        if shapes.is_empty() {
+            return;
+        }
+        let preflight = self.preflight.take();
+        let old = std::mem::replace(&mut self.mask_only, true);
+        for (shape, lower) in shapes {
+            let regions = areas.map_or_else(|| vec![lower], |areas| areas.iter().map(|a| a.intersect(lower)).filter(|a| a.area() > 0.0).collect());
+            if !regions.is_empty() {
+                self.node(&shape, Some(&regions));
+            }
+        }
+        self.mask_only = old;
+        self.preflight = preflight;
     }
 
     fn visible_contents(&mut self, n: &Node, areas: Option<&[Rect]>) {
@@ -683,7 +734,7 @@ impl<'a> Printed<'a> {
             }
             let d = self.d;
             for name in patterns {
-                if self.patterns.insert((name.to_string(), self.painting))
+                if self.patterns.insert((name.to_string(), self.painting, self.mask_only))
                     && let Some(p) = d.pattern(name)
                 {
                     for art in &p.art {
@@ -700,7 +751,7 @@ impl<'a> Printed<'a> {
         }
         match &n.kind {
             NodeKind::Text(t) => {
-                if overflows && self.own {
+                if overflows && self.own && !self.mask_only {
                     self.overflow.insert(n.id);
                 }
                 if overflows && let (Some(p), Some(owner)) = (&mut self.preflight, self.owner) {
@@ -709,7 +760,7 @@ impl<'a> Printed<'a> {
                 let file = in_file_fonts(t);
                 for r in runs {
                     // Drawn in a font its file carried: printed as the file drew it.
-                    if !file.contains(&(r.style.font_family.as_str(), r.style.font_style.as_str())) {
+                    if !self.mask_only && !file.contains(&(r.style.font_family.as_str(), r.style.font_style.as_str())) {
                         let fonts = run_fonts(r);
                         if let (Some(p), Some(owner)) = (&mut self.preflight, self.owner) {
                             for font in &fonts {
@@ -758,14 +809,16 @@ impl<'a> Printed<'a> {
                     (true, Some(a)) => Some(self.clip(n, a)),
                     (true, None) => vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), n).map(|c| vec![c]),
                 };
-                for c in children {
-                    self.node(c, clipped.as_deref().or(areas));
+                let areas = clipped.as_deref().or(areas);
+                if *clip && let Some((mask, rest)) = children.split_first() {
+                    self.node(mask, areas);
+                    self.children(rest, areas);
+                } else {
+                    self.children(children, areas);
                 }
             }
             _ => {
-                for c in n.children().map(Vec::as_slice).unwrap_or_default() {
-                    self.node(c, None);
-                }
+                self.children(n.children().map(Vec::as_slice).unwrap_or_default(), None);
             }
         }
     }
@@ -779,7 +832,11 @@ impl<'a> Printed<'a> {
             } else if self.d.is_placed_preview(&im.key) {
                 fallbacks.placed.insert(im.key.clone());
             } else if im.link.is_some() && self.d.image_blob(im).is_some_and(ImageBlob::is_proxy) {
-                fallbacks.images.insert(im.key.clone());
+                if self.d.image_preview_hit_read_limit(&im.key) {
+                    fallbacks.image_read_limit.insert(im.key.clone());
+                } else {
+                    fallbacks.images.insert(im.key.clone());
+                }
             }
         }
         if let (Some(p), Some(owner)) = (&mut self.preflight, self.owner) {
@@ -789,7 +846,7 @@ impl<'a> Printed<'a> {
 
     /// Adds the fonts of symbol `name`'s art, the first time it is shown.
     fn symbol(&mut self, name: &str) {
-        if self.symbols.insert((name.to_string(), self.painting))
+        if self.symbols.insert((name.to_string(), self.painting, self.mask_only))
             && let Some(s) = self.boxes.symbol(name)
         {
             let own = std::mem::replace(&mut self.own, false);
