@@ -1540,18 +1540,24 @@ fn cut_bridges_refuse_unverified_gradient_cut_paint() {
 
 #[test]
 fn cut_bridges_verify_gradient_paint_on_each_retained_span() {
-    use vectorcraft_color::{Gradient, GradientPaint, GradientStop};
+    use vectorcraft_color::{Gradient, GradientPaint, GradientSpread, GradientStop};
 
-    for (stops, accepted) in [(vec![(0.0, 1.0), (0.08, 1.0), (0.1, 0.0), (1.0, 0.0)], false), (vec![(0.0, 1.0), (0.9, 1.0), (1.0, 0.0)], true)] {
+    // The last gradient ends left of the cut, which lies in its mirrored run.
+    for (stops, spread, from, to, accepted) in [
+        (vec![(0.0, 1.0), (0.08, 1.0), (0.1, 0.0), (1.0, 0.0)], GradientSpread::Pad, 0.0, 50.0, false),
+        (vec![(0.0, 1.0), (0.9, 1.0), (1.0, 0.0)], GradientSpread::Pad, 0.0, 50.0, true),
+        (vec![(0.0, 0.0), (0.1, 1.0), (0.9, 1.0), (1.0, 0.0)], GradientSpread::Reflect, -65.0, -5.0, true),
+    ] {
         let (mut s, cut) = setup();
         let cut = NodeId(cut);
         let mut gradient = GradientPaint::new(Gradient {
             stops: stops.into_iter().map(|(offset, opacity)| GradientStop { opacity, ..GradientStop::new(offset, Color::BLACK) }).collect(),
+            spread,
             ..Gradient::default()
         });
-        gradient.pin(Rect::new(0.0, 0.0, 50.0, 30.0));
+        gradient.pin(Rect::new(from, 0.0, to, 30.0));
         let paint = Paint::Gradient(Box::new(gradient));
-        s.edit("Stroke the cut with a gradient that clears toward the right", |doc, _| {
+        s.edit("Stroke the cut with a gradient that has clear stops", |doc, _| {
             doc.node_mut(cut).unwrap().appearance.items = vec![AppearanceItem::Stroke(StrokeLayer::new(paint.clone(), 1.0))];
             Ok(())
         })
@@ -1573,7 +1579,7 @@ fn cut_bridges_verify_gradient_paint_on_each_retained_span() {
 
 #[test]
 fn cut_bridges_fall_back_when_svg_writes_the_cut_paint_as_clear() {
-    use vectorcraft_color::{Gradient, GradientPaint, GradientStop};
+    use vectorcraft_color::{Gradient, GradientPaint, GradientSpread, GradientStop};
     use vectorcraft_doc::StrokeGradientMode;
 
     let faint = |opacity: f32| {
@@ -1584,16 +1590,35 @@ fn cut_bridges_fall_back_when_svg_writes_the_cut_paint_as_clear() {
         gradient.pin(Rect::new(0.0, 0.0, 50.0, 30.0));
         Paint::Gradient(Box::new(gradient))
     };
+    // SVG writes the stop offsets with four decimals, so the first stripe's three middle stops
+    // share the offset 0.5 and leave the opaque one nothing to paint. Across a stroke, SVG writes
+    // the offsets of all 100 repeats, which are a hundredth as far apart.
+    let stripe = |start: f32, step: f32, repeats: u32| {
+        let stops = [(0.0, 0.0), (start, 0.0), (start + step, 1.0), (start + 2.0 * step, 0.0), (1.0, 0.0)];
+        let mut gradient = GradientPaint::new(Gradient {
+            stops: stops.map(|(offset, opacity)| GradientStop { opacity, ..GradientStop::new(offset, Color::BLACK) }).to_vec(),
+            spread: if repeats > 1 { GradientSpread::Repeat } else { GradientSpread::Pad },
+            repeats,
+            ..Gradient::default()
+        });
+        gradient.pin(Rect::new(0.0, 0.0, 50.0, 30.0));
+        Paint::Gradient(Box::new(gradient))
+    };
     let solid = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
-    let across = |opacity| StrokeLayer { gradient_mode: StrokeGradientMode::Across, ..StrokeLayer::new(faint(opacity), 1.0) };
+    let across = |paint| StrokeLayer { gradient_mode: StrokeGradientMode::Across, ..StrokeLayer::new(paint, 1.0) };
     // SVG keeps three decimals of opacity, so 0.00001 is written as 0 and 0.01 stays visible.
     let cases = [
         ("solid row", StrokeLayer { opacity: 0.00001, ..solid.clone() }, true),
         ("solid row", StrokeLayer { opacity: 0.01, ..solid }, false),
         ("gradient stops", StrokeLayer::new(faint(0.00001), 1.0), true),
         ("gradient stops", StrokeLayer::new(faint(0.01), 1.0), false),
-        ("stops across", across(0.00001), true),
-        ("stops across", across(0.01), false),
+        ("gradient stripe", StrokeLayer::new(stripe(0.50001, 0.00001, 1), 1.0), true),
+        ("stops across", across(faint(0.00001)), true),
+        ("stops across", across(faint(0.01)), false),
+        ("stripe across", across(stripe(0.50001, 0.00001, 1)), true),
+        ("stripe across", across(stripe(0.4, 0.1, 1)), false),
+        ("repeated stripe across", across(stripe(0.496, 0.004, 100)), true),
+        ("repeated stripe across", across(stripe(0.4, 0.1, 100)), false),
     ];
     for (case, stroke, fallback) in cases {
         let (mut s, cut) = setup();
@@ -1662,6 +1687,123 @@ fn cut_bridges_check_the_gap_center_with_the_offsets_svg_writes() {
             let err = result.expect_err("SVG paints the retained bottom stroke at the gap center");
             assert!(err.to_string().contains("covers the center"), "{err}");
             assert_eq!(s.doc().unwrap().doc, before);
+        }
+    }
+}
+
+#[test]
+fn cut_bridges_allow_for_svg_coordinate_rounding_at_the_gap_center() {
+    use craft_geom::kurbo::{BezPath, Point};
+    use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientPaint, GradientSpread, GradientStop};
+    use vectorcraft_doc::LineCap;
+
+    let gradient = |kind, stops: &[(f32, f32)], start, end, aspect| {
+        let stops = stops.iter().map(|&(offset, opacity)| GradientStop { opacity, ..GradientStop::new(offset, Color::BLACK) }).collect();
+        let mut gradient = GradientPaint::new(Gradient::new(kind, stops));
+        gradient.geom = Some(GradientGeom { start, end, aspect, focal: None });
+        gradient
+    };
+    // The linear gradient clears 0.0003 pt after it starts. Starting at 24.9996, it is clear at the
+    // top bridge's center (25, 0), but SVG writes the start as 25, which paints that center.
+    let linear = |start| {
+        gradient(
+            GradientKind::Linear,
+            &[(0.0, 1.0), (0.0003, 0.0), (0.5, 0.0), (1.0, 0.0)],
+            Point::new(start, 0.0),
+            Point::new(start + 1.0, 0.0),
+            1.0,
+        )
+    };
+    // SVG rounds both y coordinates to -100. The horizontal vector then paints the center.
+    let tilted =
+        gradient(GradientKind::Linear, &[(0.0, 0.0), (0.0, 1.0), (1.0, 1.0)], Point::new(24.996, -99.9996), Point::new(34.996, -100.0004), 1.0);
+    // This short vector lies 200 pt above the cut and steps from opaque to clear at x = 20.5. The
+    // rounding can move the center by 0.4 pt, which leaves it clear.
+    let distant =
+        gradient(GradientKind::Linear, &[(0.0, 1.0), (0.5, 1.0), (0.5, 0.0), (1.0, 0.0)], Point::new(20.0, -200.0), Point::new(21.0, -200.0), 1.0);
+    let padded = gradient(GradientKind::Linear, &[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)], Point::new(0.0, 0.0), Point::new(40.0, 0.0), 1.0);
+    // At an aspect of 0.10049 the center is clear at 0.9951 along the radius, but SVG writes the
+    // aspect as 0.1, which moves the center to the opaque edge. The shorter ellipse with aspect
+    // 2 leaves the center clear at 0.985 and paints the corners.
+    let radial = |length, aspect| {
+        gradient(
+            GradientKind::Radial,
+            &[(0.0, 0.0), (0.996, 0.0), (0.999, 1.0), (1.0, 1.0)],
+            Point::new(25.0, -100.0),
+            Point::new(25.0 + length, -100.0),
+            aspect,
+        )
+    };
+    let repeat = |stops: &[(f32, f32)]| {
+        let mut paint = gradient(GradientKind::Linear, stops, Point::new(25.0, 0.0), Point::new(45.0, 0.0), 1.0);
+        paint.gradient.spread = GradientSpread::Repeat;
+        paint
+    };
+    // The seam lies at the gap center. The probe at x = 35, a quarter of the way along the
+    // retained top segment from x = 30 to x = 50, samples the opaque stop at offset 0.5.
+    let clear_seam = repeat(&[(0.0, 0.0), (0.2, 0.0), (0.5, 1.0), (0.8, 0.0), (1.0, 0.0)]);
+    let painted_before_seam = repeat(&[(0.0, 0.0), (0.2, 0.0), (0.5, 1.0), (0.8, 1.0), (1.0, 1.0)]);
+    for (gradient, accepted) in [
+        (linear(24.9996), false),
+        (linear(20.0), true),
+        (tilted, false),
+        (distant, true),
+        (padded, true),
+        (radial(1000.0, 0.10049), false),
+        (radial(50.75, 2.0), true),
+        (clear_seam, true),
+        (painted_before_seam, false),
+    ] {
+        let (mut s, cut) = setup();
+        let cut = NodeId(cut);
+        let paint = Paint::Gradient(Box::new(gradient));
+        s.edit("Set the cut contour and its gradient stroke", |doc, _| {
+            let node = doc.node_mut(cut).unwrap();
+            *node.path_data_mut().unwrap() = PathData::from_bezpath(&BezPath::from_svg("M0 0H50V1H0Z").unwrap());
+            node.appearance.items = vec![AppearanceItem::Stroke(StrokeLayer { cap: LineCap::Butt, ..StrokeLayer::new(paint.clone(), 3.0) })];
+            Ok(())
+        })
+        .unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let result = s.execute(CMD, &json!({"cutId": cut.0, "bridges": {"count": 1, "width": 10.0, "placement": "extremes"}}));
+        if accepted {
+            result.unwrap();
+            let node = s.doc().unwrap().doc.node(cut).unwrap();
+            let [span] = node.path_data().unwrap().subpaths.as_slice() else { panic!("expected one span") };
+            assert!(!span.closed);
+            assert_eq!(node.appearance.painted_strokes().count(), 1);
+        } else {
+            let err = result.expect_err("SVG paints the retained bottom stroke at the gap center");
+            assert!(err.to_string().contains("covers the center"), "{err}");
+            assert_eq!(s.doc().unwrap().doc, before);
+        }
+    }
+}
+
+#[test]
+fn cut_bridges_use_the_requested_cut_color_when_its_row_exports_clear() {
+    let opaque = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+    let faint = StrokeLayer { opacity: 0.0004, ..opaque.clone() };
+    // The topmost stroke is faint, alone or above one that SVG shows.
+    for strokes in [vec![faint.clone()], vec![opaque, faint]] {
+        let (mut s, cut) = setup();
+        s.edit("Set a topmost stroke that SVG writes as clear", |doc, _| {
+            doc.add_layer(Some("Die Cut"));
+            doc.node_mut(NodeId(cut)).unwrap().appearance.items = strokes.iter().cloned().map(AppearanceItem::Stroke).collect();
+            Ok(())
+        })
+        .unwrap();
+        let params =
+            json!({"cutId": cut, "cutLayer": "Die Cut", "cutStroke": {"color": "#ff00ff"}, "columns": 2, "bridges": {"count": 4, "width": 2.25}});
+        let result = s.execute(CMD, &params).unwrap();
+        let cuts = result["cutIds"].as_array().unwrap();
+        assert_eq!(cuts.len(), 2);
+        for id in cuts {
+            let node = s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap();
+            let painted: Vec<_> = node.appearance.painted_strokes().cloned().collect();
+            let [kept @ .., added] = painted.as_slice() else { panic!("expected an added stroke") };
+            assert_eq!(kept, strokes);
+            assert_eq!((added.opacity, added.paint.color().unwrap().to_hex().as_str()), (1.0, "#ff00ff"));
         }
     }
 }

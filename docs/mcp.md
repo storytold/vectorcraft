@@ -11685,23 +11685,29 @@ Specify a single closed cut path with `cutId`, or select it on its own. The comm
 fills. Without `cutStroke`, if neither the cut nor its final containers supply a stroke that paints in export, the
 command uses the topmost drawn fill's paint for a new stroke, or black if none is usable. It skips plain strokes with
 no painted reach, fully transparent gradients, missing patterns, and tiles that are empty or contain only hidden,
-transparent, or unpainted art. The gray canvas placeholder for a missing pattern still counts in gap coverage. A gradient
-used for the new stroke must already have a fixed placement. Drawn strokes must be centered and undashed, with
-constant width. Brushes can draw their own artwork and are refused. The command rejects caps that touch each
+transparent, or unpainted art. With `cutStroke`, the command adds a 1 pt stroke in that color when SVG writes the
+opacity of the stroke it would recolor as zero. The gray canvas placeholder for a missing pattern still counts in gap
+coverage. A gradient used for the new stroke must already have a fixed placement. Drawn strokes must be centered and
+undashed, with constant width. Brushes can draw their own artwork and are refused. The command rejects caps that touch each
 other or the neighboring stroke across a gap, as well as stroke bodies and projecting caps that paint a gap's center.
 The cut must start outside clipped, masked, and live containers and containers with active geometry-changing
 effects. The command checks inherited paint from the cut's final ancestry after grouping or on the destination
 cut layer. For placed linear and radial gradients with Classic interpolation that stay aligned with the cut,
 the center check can account for transparent stops. The command checks stroke geometry for gradients that
-may be rasterized because raster sampling can paint across a transparent point. The command checks
-vector gradients with transparent stops on each retained contour when they supply the only candidate paint.
-SVG export writes opacity with three decimals and stop offsets with four. A stroke row whose opacity rounds
-to zero, or a gradient whose stop opacities all round to zero, supplies no cut paint. A gap center counts as clear only
-when it is clear both in the document and with the offsets and opacities SVG writes. The command refuses a
-cut that is hidden or fully transparent, or whose final containers are, after grouping or on the cut layer.
+may be rasterized because raster sampling can paint across a transparent point. When vector gradients with
+transparent stops supply the only candidate paint, the command samples points along each retained contour.
+SVG export writes opacity with three decimals, stop offsets with four, and coordinates with three by default. A
+stroke row whose opacity rounds to zero supplies no cut paint, and neither does a gradient whose rounded stops
+leave no range of offsets painted. A gap center counts as clear only when the gradient is clear there both in the
+document and wherever the rounded SVG values can move it. The command refuses a cut that is hidden or fully
+transparent, or whose final containers are, after grouping or on the cut layer.
 If the only strokes use painted patterns, freeform gradients, or rasterized gradients whose alpha may round
-to zero, the command adds a fallback stroke. Use a solid `cutStroke` on a cut layer when the existing paint cannot establish coverage.
-Stroke coverage that is too complex to check is refused. Global Edit must be off.
+to zero, the command adds a fallback stroke. If the topmost drawn fill chosen for that stroke is a painted pattern,
+a freeform gradient, or a rasterized gradient whose alpha may round to zero, the command is refused because it
+cannot verify coverage of the new stroke. Use a solid `cutStroke` on a cut layer when the existing paint cannot
+establish coverage.
+Stroke coverage that is too complex to check is refused. The gap checks cover each cut on its own. When neighboring
+contours touch or overlap, a neighbor's cut can cross a bridge, so leave a gap between them. Global Edit must be off.
 
 ```json
 {"name":"run_command","arguments":{"command":"object.stepAndRepeat","params":{"fill":true,"gap":3,"margin":9,"rotate":"columns"}}}
