@@ -91,7 +91,7 @@ pub(super) enum GridMode {
 }
 
 /// The fields the dialog edits.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct GridDraft {
     /// The grid as the dialog shows it.
     def: GridDefinition,
@@ -101,6 +101,13 @@ pub(super) struct GridDraft {
     write: u32,
     /// The script write that set each scale part, or 0 for a number set in the dialog.
     writes: [u32; 2],
+}
+
+/// Compares the grid definition and scale row, ignoring the write counts.
+impl PartialEq for GridDraft {
+    fn eq(&self, other: &Self) -> bool {
+        self.def == other.def && self.scale_row == other.scale_row
+    }
 }
 
 /// The value of the Artboard or Real World field.
