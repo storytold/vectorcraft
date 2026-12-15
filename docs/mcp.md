@@ -9563,7 +9563,7 @@ that split into many regions. For art it flattens and art it keeps as an object 
 the command retries failed outlines without 0% opacity stroke rows that have no visible effects, provided
 the object has no visible effect of its own. If that leaves no stroke to outline, the flattened art uses
 the remaining rows and the kept object retains its original rows. If outlining still fails, the command fails
-without changes for art it flattens or visible art it keeps. A hidden object it keeps stays as it is.
+without changes for art it flattens or visible art it keeps. A hidden object it keeps stays with its strokes.
 The result reports `{ids, vector, rasterized, options}`. When an image in the art
 can't be decoded, the image that replaces the art does not show it, and the result also carries `warning`: "an image
 couldn't be decoded and is missing from the picture", the note raster exports give.
@@ -10067,7 +10067,7 @@ page's two steps imply (Expand Appearance first, then Expand, whose Stroke optio
 or `object.path.outlineStroke` outline them (#3089). Object → Expand… in the menus is dimmed while the selection has
 an appearance Expand Appearance expands (`object.expand.info`'s `appearance`), and while `object.expand.info` reports
 `object`, `fill` and `stroke` all false; `object.expand` itself still bakes
-effects and outlines strokes in one step. When a stroke is too complex to outline, `object.path.outlineStroke` and
+effects and outlines strokes in one step. When a path's stroke is too complex to outline, `object.path.outlineStroke` and
 `object.expand` with `stroke` on fail with "Outline Stroke: the stroke is too complex to outline" and leave the art
 unchanged. With `object` on and `stroke` off, Expand forwards the Expand Appearance warning if any step changes the
 art. Later steps can still change objects skipped by Expand Appearance. If a stroke blocked Expand Appearance and

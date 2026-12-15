@@ -111,7 +111,8 @@ fn outline_by(stroker: Stroker, line: &BezPath, st: &StrokeLayer, width: f64, to
 /// than the stroke width and fits in the previous run within the segment cap.
 /// Skip stationary segments and include the preceding segment for the join at each cut.
 /// Cuts use butt caps. Open subpath ends keep the stroke's caps. Uncut subpaths share batches
-/// with dots (see [`dot_outline`]). Strokes thinner than [`MIN_SPLIT_WIDTH`] stay whole.
+/// with dots (see [`dot_outline`]). The subpaths of strokes thinner than [`MIN_SPLIT_WIDTH`]
+/// stay uncut.
 /// Returns `None` for strokes with a width profile, whose widths are measured along the whole line.
 pub(crate) fn line_outline_pieces(line: &BezPath, st: &StrokeLayer, width: f64, tol: f64, per: usize) -> Option<Vec<BezPath>> {
     if st.profile.is_some() {

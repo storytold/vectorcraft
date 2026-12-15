@@ -699,10 +699,8 @@ fn pairwise_union_preserves_open_holes_and_far_contours_of_overlapping_rings() {
 #[test]
 fn pairwise_union_keeps_a_ring_hole_clear_of_the_rectangle() {
     let contour = |coords: [(f64, f64); 4]| SubPath::polyline(&coords.map(Point::from), true);
-    let ring = PathData::new(vec![
-        contour([(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]),
-        contour([(2.0, 2.0), (2.0, 8.0), (8.0, 8.0), (8.0, 2.0)]),
-    ]);
+    let ring =
+        PathData::new(vec![contour([(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]), contour([(2.0, 2.0), (2.0, 8.0), (8.0, 8.0), (8.0, 2.0)])]);
     let rect = PathData::from_bezpath(&Rect::new(-1.0, 4.0, 1.0, 6.0).to_path(OUTLINE_TOL));
     let union = super::outline::unite_two(&ring, &rect).unwrap().to_bezpath();
 
