@@ -3,7 +3,7 @@ use super::kind::NodeKind;
 use super::live_shape::LiveShape;
 use super::opacity::OpacityMask;
 use super::{Node, PathData};
-use craft_geom::Point;
+use craft_geom::{Affine, Point};
 
 /// The parts of a [`Node`] that few objects have: kept out of line, so that the nodes without
 /// them stay small ([`Node::extras`]).
@@ -15,9 +15,9 @@ pub struct NodeExtras {
     /// Source inks of an expanded mesh piece that lost its swatch link. Export diagnostics
     /// retain these through geometry changes; documents do not save them.
     pub mesh_ink_sources: crate::PaintSources,
-    /// Grids created together by Global Edit share this token until their lines are edited.
-    /// It is carried by undo snapshots and never written to files.
-    pub mesh_grid: Option<u64>,
+    /// The shared Global Edit grid token and this mesh's current linear frame.
+    /// Undo snapshots keep them until the grid changes or loses its affine frame. Files omit them.
+    pub mesh_grid: Option<(u64, Affine)>,
     /// The Global Edit session that expanded this mesh. Undo snapshots keep the token
     /// so that session can preserve independently expanded artwork. Files omit it.
     pub expanded_mesh_session: Option<u64>,

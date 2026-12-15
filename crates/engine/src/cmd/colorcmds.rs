@@ -575,6 +575,21 @@ fn run_pass(s: &mut Session, p: &Value, cmd: &str, label: &str, pass: Recolor) -
 /// copy. Only a changed copy becomes the document, as one undo step named `label`; otherwise the
 /// undo and redo steps and the saved state stay as they were.
 pub(crate) fn edit_if_changed<T>(s: &mut Session, label: &str, f: impl FnOnce(&Document, &mut Document) -> Result<(T, bool)>) -> Result<T> {
+    let (value, doc) = prepare_edit_if_changed(s, f)?;
+    if let Some(doc) = doc {
+        s.edit(label, |d, _| {
+            *d = doc;
+            Ok(())
+        })?;
+    }
+    Ok(value)
+}
+
+/// Prepare a conditional edit for a caller that needs to commit with its own edit method.
+pub(crate) fn prepare_edit_if_changed<T>(
+    s: &mut Session,
+    f: impl FnOnce(&Document, &mut Document) -> Result<(T, bool)>,
+) -> Result<(T, Option<Document>)> {
     if s.script_running() {
         return Err(EngineError::Busy);
     }
@@ -586,15 +601,7 @@ pub(crate) fn edit_if_changed<T>(s: &mut Session, label: &str, f: impl FnOnce(&D
     let before = s.doc()?.doc.clone();
     let mut doc = (*before).clone();
     let (v, changed) = f(&before, &mut doc)?;
-    // The document is shared with `before` no longer, so `s.edit` does not copy it again.
-    drop(before);
-    if changed {
-        s.edit(label, |d, _| {
-            *d = doc;
-            Ok(())
-        })?;
-    }
-    Ok(v)
+    Ok((v, changed.then_some(doc)))
 }
 
 /// Run `recolor` on `d` (it returns how many objects it changed) over `roots`, then store on their graphs what it changed

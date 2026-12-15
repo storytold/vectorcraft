@@ -4,6 +4,7 @@ use super::kind::NodeKind;
 use super::live_shape::{LiveShape, Scaling, moves_only};
 use super::opacity::Knockout;
 use super::{Affine, Appearance, Arc, BlendMode, EnvelopeKind, FillRule, Node, PathData, Point, Rect, RepeatSpec, SYMBOL_SQUARE, Shape, SymbolBoxes};
+use craft_geom::Vec2;
 
 impl Node {
     pub fn new(id: NodeId, kind: NodeKind) -> Self {
@@ -690,6 +691,14 @@ impl Node {
         self.transform_scaled(a, &scaling.into());
     }
 
+    /// Keep the Global Edit grid frame with an affine geometry change.
+    pub fn transform_mesh_grid(&mut self, a: Affine) {
+        if let Some((id, frame)) = self.extras().mesh_grid {
+            let frame = a.with_translation(Vec2::ZERO) * frame;
+            self.extras_mut().mesh_grid = (frame.is_finite() && frame.inverse().is_finite()).then_some((id, frame));
+        }
+    }
+
     /// The path of the child an Objects on Path group's objects are attached to.
     fn on_path_data(&self) -> Option<&PathData> {
         let r = self.extras().objects_on_path.as_deref()?;
@@ -838,7 +847,10 @@ impl Node {
                     EnvelopeKind::Warp { .. } => {}
                 }
             }
-            NodeKind::Mesh(m) => m.transform(a),
+            NodeKind::Mesh(m) => {
+                m.transform(a);
+                self.transform_mesh_grid(a);
+            }
             NodeKind::Repeat(r) => r.transform(a, *sc),
             // A ruler guide stays where it is when the art around it (its layer) is transformed:
             // the guide commands move it.

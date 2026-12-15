@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use craft_geom::kurbo::{ParamCurveExtrema, ParamCurveNearest};
-use craft_geom::{Affine, BezPath, FillRule, Line, ParamCurve, PathData, PathEl, PathSeg, Rect, Shape, Vec2};
+use craft_geom::kurbo::{ParamCurveExtrema, ParamCurveNearest, QuadBez};
+use craft_geom::{Affine, BezPath, FillRule, Line, ParamCurve, PathData, PathSeg, Rect, Vec2};
+use vectorcraft_doc::hit::exact_segment_winding;
 use vectorcraft_doc::{LineCap, StrokeAlign, StrokeLayer};
 use vectorcraft_render::effects::stroke::{Dot, aligned_width, dash, is_closed, stroke_pieces};
 
@@ -70,7 +71,7 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(point) = point {
                 indices.insert(*id, point);
             }
-            let grid = global_edit.then(|| NEXT_MESH_GRID.fetch_add(1, Ordering::Relaxed));
+            let grid = global_edit.then(|| (NEXT_MESH_GRID.fetch_add(1, Ordering::Relaxed), Affine::IDENTITY));
             set_mesh(d.node_mut(*id).ok_or(EngineError::NoNode(*id))?, m, grid);
             out.push(*id);
         }
@@ -132,7 +133,7 @@ const NO_MESH_OUTLINE: &str = "the path has no outline a gradient mesh can follo
 
 impl MeshCreate {
     /// Use the peer's outline and paint. Build in the model's frame so rotated peers
-    /// have corresponding rows and columns, and interpret the click in that frame.
+    /// have corresponding rows and columns, then map the click into the peer's frame.
     pub(crate) fn peer(self, d: &Document, n: &Node, placement: Affine) -> std::result::Result<(GradientMesh, Option<usize>), &'static str> {
         let path = outline_of(n).ok_or(NO_MESH_OUTLINE)?;
         self.path_mesh(d, n, path, placement)
@@ -163,11 +164,13 @@ impl MeshCreate {
             }),
             p => GradientMesh::for_path_painted(&path, rows, cols, &p, app, highlight),
         };
-        let (mut mesh, index) = self.place_lines(mesh.ok_or(NO_MESH_OUTLINE)?)?;
+        let mut mesh = mesh.ok_or(NO_MESH_OUTLINE)?;
+        let mut settings = self;
         if placement != Affine::IDENTITY {
             mesh.transform(placement);
+            settings.at = self.at.map(|at| placement * at);
         }
-        Ok((mesh, index))
+        settings.place_lines(mesh)
     }
 
     fn place_lines(self, mut mesh: GradientMesh) -> std::result::Result<(GradientMesh, Option<usize>), &'static str> {
@@ -199,7 +202,7 @@ fn check_mesh_target(d: &Document, id: NodeId) -> std::result::Result<(), &'stat
     Ok(())
 }
 
-pub(crate) fn set_mesh(n: &mut Node, mesh: GradientMesh, grid: Option<u64>) {
+pub(crate) fn set_mesh(n: &mut Node, mesh: GradientMesh, grid: Option<(u64, Affine)>) {
     let image = matches!(n.kind, NodeKind::Image(_));
     n.kind = NodeKind::Mesh(mesh);
     n.appearance = Default::default();
@@ -374,7 +377,11 @@ impl DotFill {
                 FillRule::NonZero => count != 0,
                 FillRule::EvenOdd => count % 2 != 0,
             })
-            .map(|(seg, count)| DotEdge { bounds: edge_bounds(seg), seg, count })
+            .map(|(seg, count)| {
+                // Recover the curve after cancellation since the rounded control can depend on direction.
+                let seg = restore_quadratic(seg);
+                DotEdge { bounds: edge_bounds(seg), seg, count }
+            })
             .collect();
         if edges.is_empty() { Self::Empty } else { Self::Edges(DotEdges::build(&mut edges)) }
     }
@@ -406,8 +413,9 @@ impl DotFill {
         let rotate = if square { Affine::new([dir.x, -dir.y, dir.y, dir.x, 0.0, 0.0]) } else { Affine::IDENTITY };
         // Only painted regions count. An internal contour or a retraced edge can have the
         // same fill on both sides, so reaching an edge alone is insufficient.
+        let translate = Affine::translate(-at.to_vec2());
         let filled = |q| -> std::result::Result<bool, DotCheckError> {
-            let winding = edges.winding(q, work);
+            let winding = edges.winding(q, translate, work);
             work.check()?;
             Ok(match rule {
                 FillRule::NonZero => winding != 0,
@@ -425,8 +433,11 @@ impl DotFill {
         work.check()?;
         let mut indexed: Vec<_> = curves.iter().map(|&seg| DotEdge { bounds: edge_bounds(seg), seg, count: 1 }).collect();
         let local_edges = (!indexed.is_empty()).then(|| DotEdges::build(&mut indexed));
-        let back = Affine::translate(at.to_vec2()) * rotate.inverse();
-        let probe = |curve: PathSeg| -> std::result::Result<bool, DotCheckError> {
+        // Keep the cap's center at the origin for winding. Adding its document
+        // coordinates to a probe can round a narrow region back onto its boundary.
+        let back = rotate.inverse();
+        let mut inconclusive = false;
+        let mut probe = |curve: PathSeg| -> std::result::Result<bool, DotCheckError> {
             work.spend_checked()?;
             let Some(t) = cap_interior(curve, half, square) else { return Ok(false) };
             let q = curve.eval(t);
@@ -452,6 +463,12 @@ impl DotFill {
                 for pair in times.windows(2) {
                     work.spend_checked()?;
                     let p = chord.eval(pair[0] * 0.5 + pair[1] * 0.5);
+                    let (start, end) = (chord.eval(pair[0]), chord.eval(pair[1]));
+                    // A sample rounded onto a boundary cannot classify the interval.
+                    if start != end && (p == start || p == end) {
+                        inconclusive = true;
+                        continue;
+                    }
                     let norm = if square { p.x.abs().max(p.y.abs()) } else { p.x.hypot(p.y) };
                     if norm < half && filled(back * p)? == inside {
                         return Ok(true);
@@ -480,8 +497,27 @@ impl DotFill {
                 }
             }
         }
-        Ok(inside == filled(at)?)
+        if inside == filled(Point::ORIGIN)? {
+            Ok(true)
+        } else if inconclusive {
+            Err(DotCheckError::Geometry)
+        } else {
+            Ok(false)
+        }
     }
+}
+
+/// Anchor paths store quadratics as cubics. Recover a quadratic when it
+/// reproduces both stored cubic controls, before translating the outline.
+fn restore_quadratic(seg: PathSeg) -> PathSeg {
+    let PathSeg::Cubic(cubic) = seg else { return seg };
+    let from_start = cubic.p0 + (cubic.p1 - cubic.p0) * 1.5;
+    let from_end = cubic.p3 + (cubic.p2 - cubic.p3) * 1.5;
+    [from_start, from_end]
+        .into_iter()
+        .map(|control| QuadBez::new(cubic.p0, control, cubic.p3))
+        .find(|quad| quad.raise() == cubic)
+        .map_or(seg, PathSeg::Quad)
 }
 
 /// Shorten consecutive straight segments that double back, including across the closing seam.
@@ -666,27 +702,42 @@ fn cap_interior(seg: PathSeg, half: f64, square: bool) -> Option<f64> {
         }
         return Some(t);
     }
-    let mut times = vec![0.0, 1.0];
-    times.extend(seg.extrema());
-    for axis in 0..2 {
-        let coordinate = |p: Point| if axis == 0 { p.x } else { p.y };
-        let (points, len) = edge_points(seg);
-        let [a, b, c, d] = points.map(coordinate);
-        let coefficients = match len {
-            2 => [a, b - a, 0.0, 0.0],
-            3 => [a, 2.0 * (b - a), a - 2.0 * b + c, 0.0],
-            _ => [a, 3.0 * (b - a), 3.0 * (a - 2.0 * b + c), d - a + 3.0 * (b - c)],
-        };
-        for side in [-half, half] {
-            times.extend(
-                craft_geom::kurbo::common::solve_cubic(coefficients[0] - side, coefficients[1], coefficients[2], coefficients[3])
-                    .into_iter()
-                    .filter(|t| *t > 0.0 && *t < 1.0),
-            );
+    let mut extrema = vec![0.0];
+    extrema.extend(seg.extrema());
+    extrema.push(1.0);
+    let mut times = extrema.clone();
+    let coordinates: [fn(Point) -> f64; 2] = [|p| p.x, |p| p.y];
+    for pair in extrema.windows(2) {
+        for coordinate in coordinates {
+            for side in [-half, half] {
+                times.extend(cap_side_time(seg, [pair[0], pair[1]], coordinate, side));
+            }
         }
     }
     times.sort_by(f64::total_cmp);
     times.windows(2).map(|pair| pair[0] * 0.5 + pair[1] * 0.5).find(|&t| norm(seg.eval(t)) < half)
+}
+
+/// Find a square-side crossing on an interval monotonic in that coordinate.
+/// Nearly quadratic cubics can lose real roots when solved in polynomial form.
+fn cap_side_time(seg: PathSeg, [mut lo, mut hi]: [f64; 2], coordinate: fn(Point) -> f64, side: f64) -> Option<f64> {
+    let (a, b) = (coordinate(seg.eval(lo)), coordinate(seg.eval(hi)));
+    if !(a.min(b) < side && side < a.max(b)) {
+        return None;
+    }
+    if matches!(seg, PathSeg::Line(_)) {
+        return Some(lo + (hi - lo) * ((side - a) / (b - a)));
+    }
+    let increasing = b > a;
+    for _ in 0..54 {
+        let mid = 0.5 * (lo + hi);
+        if (coordinate(seg.eval(mid)) < side) == increasing {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Some(0.5 * (lo + hi))
 }
 
 #[derive(Clone, Copy)]
@@ -779,25 +830,23 @@ impl DotEdges {
         if collapsed { Err(DotCheckError::Geometry) } else { Ok(curves) }
     }
 
-    fn winding(&self, at: Point, work: &DotWork) -> i64 {
+    fn winding(&self, at: Point, translate: Affine, work: &DotWork) -> i64 {
         if !work.spend() {
             return 0;
         }
-        let crosses_ray = |b: Rect| b.x0 <= at.x && b.y0 <= at.y && at.y <= b.y1;
+        let [_, _, _, _, dx, dy] = translate.as_coeffs();
+        let crosses_ray = |b: Rect| b.x0 + dx <= at.x && b.y0 + dy <= at.y && at.y <= b.y1 + dy;
         if !crosses_ray(self.bounds) {
             return 0;
         }
         match &self.children {
-            Some(children) => children.iter().map(|child| child.winding(at, work)).sum(),
+            Some(children) => children.iter().map(|child| child.winding(at, translate, work)).sum(),
             None => self
                 .edges
                 .iter()
                 .take_while(|_| work.spend())
                 .filter(|e| crosses_ray(e.bounds))
-                .map(|e| {
-                    let path = [PathEl::MoveTo(e.seg.start()), e.seg.as_path_el()];
-                    i64::from(path.as_slice().winding(at)) * e.count
-                })
+                .map(|e| i64::from(exact_segment_winding(translate * e.seg, at)) * e.count)
                 .sum(),
         }
     }
@@ -1264,6 +1313,74 @@ mod dot_tests {
             assert_eq!(fill.shows(Point::new(0.0, 1.0), dir, 4.0, paint, rule, &DotWork::new()), Err(DotCheckError::Geometry));
             assert_eq!(fill.shows(Point::new(0.0, 10.0), dir, 4.0, paint, rule, &DotWork::new()), Ok(false));
             assert_eq!(fill.shows(Point::ORIGIN, dir, 4.0, paint, rule, &DotWork::new()), Ok(true));
+        }
+    }
+
+    #[test]
+    fn mesh_dot_keeps_a_thin_outside_overlap_at_large_coordinates() {
+        let path = PathData::from_bezpath(&BezPath::from_svg("M1048576 0h100v100h-100Z").unwrap());
+        let rule = FillRule::NonZero;
+        let fill = DotFill::new(&path, rule);
+        let at = Point::new(1_048_580.0, 50.0);
+        let dir = Vec2::new(1.0, 0.0);
+        for cap in [LineCap::Square, LineCap::Round] {
+            assert!(shows(&fill, at, dir, 4.00000000001, cap, false, rule));
+            assert!(!shows(&fill, at, dir, 4.0, cap, false, rule));
+            assert!(!shows(&fill, at, dir, 3.9, cap, false, rule));
+            assert_eq!(fill.shows(at, dir, 4.0_f64.next_up(), (cap, false), rule, &DotWork::new()), Err(DotCheckError::Geometry));
+        }
+    }
+
+    #[test]
+    fn mesh_dot_finds_square_crossing_on_a_nearly_quadratic_cubic() {
+        for (offset, crosses) in [(-0.001, true), (0.0, false), (0.001, false)] {
+            let seg = PathSeg::Cubic(craft_geom::kurbo::CubicBez::new(
+                (-3.0, 57.0 + offset - 50.0),
+                (-1.0, 51.0 + offset - 50.0),
+                (1.0, 54.0 + offset - 50.0),
+                (3.0, 66.0 + offset - 50.0),
+            ));
+            let approach = seg.subsegment(0.0..1.0 / 3.0);
+            assert_eq!(cap_interior(approach, 4.0, true).is_some(), crosses, "offset {offset}");
+        }
+    }
+
+    #[test]
+    fn mesh_dot_winding_resolves_a_shallow_cubic_crossing() {
+        let path = BezPath::from_svg("M47 56.999C49 50.999 51 53.999 53 65.999").unwrap();
+        let seg = path.segments().next().unwrap();
+        let edges = DotEdges::build(&mut [DotEdge { bounds: edge_bounds(seg), seg, count: 1 }]);
+        let translate = Affine::translate((-50.0, -50.0));
+        assert_ne!(edges.winding(Point::new(-1.0, 3.9995), translate, &DotWork::new()), 0);
+        assert_eq!(edges.winding(Point::new(-1.0, 3.9985), translate, &DotWork::new()), 0);
+    }
+
+    #[test]
+    fn mesh_dot_recovers_only_reproducible_quadratic_controls() {
+        let quad = QuadBez::new((47.0, 58.0), (50.0, 50.0), (53.0, 58.0));
+        let mut cubic = quad.raise();
+        assert_eq!(restore_quadratic(PathSeg::Cubic(cubic)), PathSeg::Quad(quad));
+        cubic.p1.y += 0.125;
+        let changed = PathSeg::Cubic(cubic);
+        assert_eq!(restore_quadratic(changed), changed);
+    }
+
+    #[test]
+    fn mesh_dot_ignores_exact_curved_retraces() {
+        // Both x controls recovered from the stored cubic round-trip, but they differ
+        // by one representable step when the cubic is reversed.
+        let path = BezPath::from_svg(concat!(
+            "M-1 0C-0.8666666666666667 0.6666666666666666 -0.7 0.6666666666666666 -0.5 0",
+            "C-0.7 0.6666666666666666 -0.8666666666666667 0.6666666666666666 -1 0Z"
+        ))
+        .unwrap();
+        let path = PathData::from_bezpath(&path);
+        for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+            let fill = DotFill::new(&path, rule);
+            for cap in [LineCap::Round, LineCap::Square] {
+                let result = fill.shows(Point::new(-0.75, 0.25), Vec2::new(1.0, 0.0), 0.5, (cap, true), rule, &DotWork::new());
+                assert_eq!(result, Ok(false), "{rule:?}, {cap:?}");
+            }
         }
     }
 

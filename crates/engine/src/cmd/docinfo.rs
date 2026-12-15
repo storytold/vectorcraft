@@ -1125,11 +1125,13 @@ fn snap_xf(b: Rect, half: bool) -> Affine {
 }
 
 fn pixel_perfect(s: &mut Session, p: &Value) -> Result<Value> {
-    let ids: Vec<NodeId> = if p.get("ids").is_some() || p.get("id").is_some() {
+    let mut ids: Vec<NodeId> = if p.get("ids").is_some() || p.get("id").is_some() {
         super::edit::outermost(&s.doc()?.doc, targets(s, p)?)
     } else {
         super::edit::selected_roots(s)?
     };
+    let mut seen = HashSet::new();
+    ids.retain(|id| seen.insert(*id));
     let n = ids.len();
     s.edit_with_mesh_transforms("Make Pixel Perfect", |d, _, record| {
         for id in &ids {

@@ -188,8 +188,8 @@ impl Session {
         self.revealing(|s| s.edit_unwatched(label, None, true, &[], effect, f)).map(|(value, _)| value)
     }
 
-    /// Record the affine transform applied to each whole object during an edit, so
-    /// Global Edit can transform each peer's own mesh or expanded pieces.
+    /// Record each whole object's affine transform, or identity to keep it in place.
+    /// Global Edit respects recorded decisions and can transform other peers' meshes or expanded pieces.
     pub(crate) fn edit_with_mesh_transforms<T>(
         &mut self,
         label: &str,
@@ -204,7 +204,7 @@ impl Session {
             }
             doc.ancestry(id)?.iter().rev().find_map(|id| transforms.get(id).copied())
         };
-        self.edit_with_mesh_effect(label, MeshEffect::Transform(&transform), |d, sel| {
+        self.edit_with_mesh_effect(label, MeshEffect::RecordedTransforms(&transform), |d, sel| {
             f(d, sel, &mut |id, xf, scaling| {
                 if track {
                     transforms.borrow_mut().insert(id, (xf, scaling));
@@ -375,9 +375,7 @@ impl Session {
                         Arc::make_mut(&mut st.doc).prune_variable_bindings();
                     }
                     st.inline_resolved = resolved;
-                    if let MeshEffect::Create { requested, .. } = mesh_effect {
-                        spread.created_meshes = select_created_meshes(&before, &st.doc, &mut st.selection, requested);
-                    }
+                    spread.created_meshes = select_created_meshes(&before, &st.doc, &mut st.selection, mesh_effect);
                     if let Err(e) = synced_art {
                         Err(e)
                     } else if st.doc.too_deep(Some(&before)) {
@@ -1411,7 +1409,8 @@ impl Session {
 }
 
 /// Keep direct conversions first and append requested peers that became meshes at their mapped clicks.
-fn select_created_meshes(before: &Document, doc: &Document, selection: &mut Selection, requested: &[NodeId]) -> Vec<NodeId> {
+fn select_created_meshes(before: &Document, doc: &Document, selection: &mut Selection, mesh_effect: MeshEffect<'_>) -> Vec<NodeId> {
+    let MeshEffect::Create { requested, .. } = mesh_effect else { return vec![] };
     let direct = std::mem::take(&mut selection.objects);
     selection.set(direct.into_iter().chain(requested.iter().copied()).filter(|id| {
         doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Mesh(_))) && before.node(*id).is_some_and(|n| !matches!(n.kind, NodeKind::Mesh(_)))

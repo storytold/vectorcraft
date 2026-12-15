@@ -3102,18 +3102,20 @@ excluding lone anchors.
 On success, `ids` lists the requested objects that converted. The command selects those meshes, including peers
 converted by Global Edit. With `at`, `index` identifies the point in the mesh for the last ID in that list.
 Global Edit builds each peer's mesh from its own outline and fill in the model's frame, maps `at` to the peer,
-and preserves object metadata such as notes, URLs, and compositing settings. Peers with multiple drawable subpaths
-or an inconclusive dot check stay as they are.
+and measures `tolerance` in document points on that peer. The conversion preserves object metadata such as notes,
+URLs, and compositing settings. Peers with multiple drawable subpaths or an inconclusive dot check stay as they are.
 After a partial conversion, paths and meshes keep their own geometry when the other type is edited. Shared changes
 such as opacity scrubs still reach both.
 The peer's bounding box follows the grid's rotation. A requested peer can convert at its mapped click even if the
 page click falls outside it. If a mapped click misses, the peer keeps its original outline and a requested peer
 appears in `skipped`. Later point edits reach peers with corresponding grids. A point
-or handle move keeps the peer's colors and opacity. Adding or removing a line makes that mesh's grid independent,
-even if later edits restore its dimensions. Whole-object transforms, including the move to the first cell in
+or handle move uses the current grid frames and keeps the peer's colors and opacity. A singular or nonlinear transform
+ends that correspondence. Adding or removing a line makes that mesh's grid independent, even if later edits restore
+its dimensions. Whole-object transforms, including the move to the first cell in
 Step and Repeat Fill mode, and `object.mesh.expand` still use each peer's own grid and paint. Affine transforms
-after expansion, including an affine Free Distort, keep each peer's own pieces and their appearance during
-the Global Edit session that expanded them. Paths that could not convert keep their own geometry after
+of expanded meshes act on each peer's visible, unlocked pieces in the Global Edit session that expanded them. Make Pixel
+Perfect also passes on changes to the group stroke width. A mesh peer keeps its own appearance when
+Expand Appearance bakes the model into an image. Paths that could not convert keep their own geometry after
 the meshes expand. A new Global Edit session matches expanded groups by their contents, as it does other groups.
 
 `skipped` lists compound-path members, live Shaper artwork, artwork inside a live dimension, and paths or compound paths with
