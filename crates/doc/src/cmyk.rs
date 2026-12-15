@@ -441,6 +441,20 @@ fn extra_samples(d: &mut tiff::decoder::Decoder<Cursor<&[u8]>>) -> Vec<u16> {
     d.find_tag_unsigned_vec::<u16>(tiff::tags::Tag::ExtraSamples).ok().flatten().unwrap_or_default()
 }
 
+/// The first extra sample named as alpha: its offset after the colorants and whether it is associated.
+fn named_extra_alpha(extras: &[u16]) -> Option<(usize, bool)> {
+    extras.iter().enumerate().find(|&(_, &sample)| matches!(sample, 1 | 2)).map(|(i, &sample)| (i, sample == 1))
+}
+
+/// Legacy files can have more samples than the decoder will recognize as a CMYK color type.
+fn has_legacy_cmyk_samples(d: &mut tiff::decoder::Decoder<Cursor<&[u8]>>, extras: &[u16]) -> bool {
+    d.find_tag_unsigned::<u16>(tiff::tags::Tag::SamplesPerPixel)
+        .ok()
+        .flatten()
+        .and_then(|all| usize::from(all).checked_sub(extras.len()))
+        .is_some_and(|uncounted| uncounted > 5)
+}
+
 /// Most samples a pixel of a TIFF is read with, its color and extra samples included, as the
 /// file's SamplesPerPixel counts them: VectorCraft's own limit.
 const MAX_EXTRA_SAMPLES_PIXEL: usize = 64;
@@ -1068,16 +1082,24 @@ impl ImageBlob {
     }
 
     /// The CMYK ICC profile a CMYK image carries: a four-component JPEG's `ICC_PROFILE` APP2
-    /// segments put together, or a CMYK TIFF's tag 34675. `None` for other images, and for a
-    /// profile that isn't one of CMYK colors. Reads only the file's headers and tags.
+    /// segments put together, or a CMYK TIFF's tag 34675, including TIFFs with alpha. `None` for
+    /// other images, and for a profile that isn't one of CMYK colors. Reads only the file's
+    /// headers and tags.
     pub fn cmyk_icc_profile(&self) -> Option<Vec<u8>> {
         let bytes = self.bytes.as_slice();
         if jpeg_components(bytes) == Some(4) {
             return cmyk_icc(jpeg_icc(bytes));
         }
-        let (kind, mut d) = tiff(bytes)?;
-        if !matches!(kind, tiff::ColorType::CMYK(8 | 16)) {
-            return None;
+        let mut d = tiff_decoder(bytes)?;
+        match d.colortype() {
+            Ok(tiff::ColorType::CMYK(8 | 16) | tiff::ColorType::CMYKA(8 | 16)) => {}
+            Err(_) if d.find_tag_unsigned::<u16>(tiff::tags::Tag::PhotometricInterpretation).ok().flatten() == Some(5) => {
+                let extras = extra_samples(&mut d);
+                if named_extra_alpha(&extras).is_none() || !has_legacy_cmyk_samples(&mut d, &extras) {
+                    return None;
+                }
+            }
+            _ => return None,
         }
         cmyk_icc(tiff_icc(&mut d))
     }
@@ -1279,16 +1301,13 @@ fn extra_samples_tiff_pixels(bytes: &[u8], rgb: impl Fn([f32; 4]) -> [f32; 3], k
     // 0: white is zero, 1: black is zero (the two grayscales), 5: CMYK.
     let photometric = d.find_tag_unsigned::<u16>(Tag::PhotometricInterpretation).ok().flatten();
     let extras = extra_samples(&mut d);
-    // The first extra sample named as alpha: (its place among the extra samples, is it associated?)
-    let named = extras.iter().position(|e| matches!(e, 1 | 2)).map(|i| (i, extras.get(i) == Some(&1)));
-    // The samples of a pixel that no ExtraSamples value counts.
-    let uncounted = d.find_tag_unsigned::<u16>(Tag::SamplesPerPixel).ok().flatten().and_then(|all| usize::from(all).checked_sub(extras.len()));
+    let named = named_extra_alpha(&extras);
     // (how many of a pixel's samples are its color, the alpha among the extra samples)
     let (colour, alpha) = match kind {
         Some(tiff::ColorType::CMYKA(8 | 16)) => (4, if extras.is_empty() { Some((0, false)) } else { named }),
         Some(tiff::ColorType::CMYK(8 | 16)) if named.is_some() => (4, named),
         Some(tiff::ColorType::Multiband { bit_depth: 8 | 16, num_samples: 2.. }) if matches!(photometric, Some(0 | 1)) => (1, named),
-        None if photometric == Some(5) && uncounted.is_some_and(|c| c > 5) => (4, named),
+        None if photometric == Some(5) && has_legacy_cmyk_samples(&mut d, &extras) => (4, named),
         _ => return None,
     };
     let n = usize::try_from(pixels(w, h)?).ok()?;
@@ -1659,11 +1678,21 @@ mod tests {
     where
         [C::Inner]: tiff::encoder::TiffValue,
     {
+        tagged_extras_tiff::<C>(extra, data, None)
+    }
+
+    fn tagged_extras_tiff<C: tiff::encoder::colortype::ColorType>(extra: &[u16], data: &[C::Inner], profile: Option<&[u8]>) -> Vec<u8>
+    where
+        [C::Inner]: tiff::encoder::TiffValue,
+    {
         let samples = C::BITS_PER_SAMPLE.len();
         let mut file = Cursor::new(Vec::new());
         let mut enc = tiff::encoder::TiffEncoder::new(&mut file).unwrap();
         let mut img = enc.new_image::<C>(u32::try_from(data.len() / samples).unwrap(), 1).unwrap();
         img.encoder().write_tag(tiff::tags::Tag::ExtraSamples, extra).unwrap();
+        if let Some(profile) = profile {
+            img.encoder().write_tag(tiff::tags::Tag::IccProfile, profile).unwrap();
+        }
         img.write_data(data).unwrap();
         file.into_inner()
     }
@@ -1728,6 +1757,46 @@ mod tests {
         let [[r0, g0, b0, a0], [r1, g1, b1, a1]] = img.as_raw().as_chunks::<4>().0 else { panic!("two recolored pixels") };
         assert_eq!([a0, a1], [&128, &255], "the original alpha survives recoloring");
         assert_eq!([r0, g0, b0], [r1, g1, b1], "both pixels have the new color");
+    }
+
+    fn assert_alpha_cmyk_recolor_uses_enabled_profile<C: tiff::encoder::colortype::ColorType>(
+        extra: &[u16],
+        samples: &[C::Inner],
+        kind: Option<tiff::ColorType>,
+    ) where
+        [C::Inner]: tiff::encoder::TiffValue,
+    {
+        use vectorcraft_color::{Color, cms};
+
+        let profile = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+        let image = ImageBlob::new("image/tiff", tagged_extras_tiff::<C>(extra, samples, Some(&profile)));
+        assert_eq!(tiff_decoder(&image.bytes).unwrap().colortype().ok(), kind, "the fixture reaches the intended TIFF layout");
+        let magenta = Color::cmyk(0.0, 1.0, 0.0, 0.0);
+        let working_pixel = magenta.to_rgba8(128.0 / 255.0);
+        let own = cms::active().with_cmyk_icc(&profile).unwrap();
+        let embedded_pixel = cms::with_active(Arc::new(own), || magenta.to_rgba8(128.0 / 255.0));
+        assert_ne!(working_pixel, embedded_pixel, "the source profile changes the displayed ink");
+        let convert = |embedded| {
+            let output = image.map_colors(embedded, |c| c.in_model(cms::Model::Rgb)).unwrap();
+            image::load_from_memory(&output.bytes).unwrap().into_rgba8().into_raw()
+        };
+        assert_eq!(convert(false), working_pixel, "disabled embedded profile uses the working colors and keeps alpha");
+        assert_eq!(convert(true), embedded_pixel, "enabled embedded profile determines the RGB colors and keeps alpha");
+    }
+
+    #[test]
+    fn recoloring_alpha_cmyk_tiff_honors_profile_at_eight_bits() {
+        assert_alpha_cmyk_recolor_uses_enabled_profile::<Cmyk6x8>(&[2, 0], &[0, 255, 0, 0, 128, 11], Some(tiff::ColorType::CMYKA(8)));
+    }
+
+    #[test]
+    fn recoloring_alpha_cmyk_tiff_honors_profile_at_sixteen_bits() {
+        assert_alpha_cmyk_recolor_uses_enabled_profile::<Cmyk6x16>(&[2, 0], &[0, 65535, 0, 0, 128 * 257, 11 * 257], Some(tiff::ColorType::CMYKA(16)));
+    }
+
+    #[test]
+    fn recoloring_alpha_cmyk_tiff_honors_profile_without_a_known_color_type() {
+        assert_alpha_cmyk_recolor_uses_enabled_profile::<Cmyk8x8>(&[0, 2], &[0, 255, 0, 0, 11, 128, 17, 23], None);
     }
 
     /// A CMYK TIFF of six samples a pixel whose ExtraSamples has only one value: the sample after
