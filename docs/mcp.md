@@ -12374,7 +12374,8 @@ in force when it plays.
 With Use Preview Bounds off, these commands measure the paths. The three Align commands also take
 `bounds: "preview"|"geometric"` for one call. `object.setBounds` then sets the visual box: with Scale Strokes &
 Effects off a 100 pt wide rectangle with a 10 pt stroke set to `width: 220` gets a 210 pt path.
-Fit to Artwork Bounds measures the full swept stroke, including inner lobes.
+Fit to Artwork Bounds and the crop of Export Selection and exported assets measure the full swept stroke, including
+inner lobes, so a crop can have empty space where a lobe was left out.
 
 With Use Preview Bounds on, these measures take in each object as it is drawn after its geometry effects. A path is
 measured by its effected shape, and a fill or stroke with geometry effects of its own is measured by the shape it
