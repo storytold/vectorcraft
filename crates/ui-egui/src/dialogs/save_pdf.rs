@@ -1081,18 +1081,25 @@ pub(crate) fn save_summary(app: &mut VectorcraftApp, p: &Value) -> Result<Value,
 /// How many checks [`check_now`] runs when the fonts or the color profiles keep changing during them.
 const MAX_CHECKS: usize = 4;
 
+/// Lays out the document's type in the fonts there are now, as the next frame would, the fonts the watch of the
+/// installed ones found included.
+fn lay_out_in_fonts_now(app: &mut VectorcraftApp) {
+    app.follow_fonts();
+    app.session.poll_fonts();
+}
+
 /// The warnings of the document for `settings`, waiting for the check. A font scan or a color profile that arrives
 /// during the wait makes the result stale, so the document is laid out and checked again.
 fn check_now(app: &mut VectorcraftApp, open: &mut SavePdfOpen, settings: &Value) -> Result<Vec<String>, String> {
     for _ in 0..MAX_CHECKS {
-        app.session.poll_fonts();
+        lay_out_in_fonts_now(app);
         if let Some(checked) = check(app, open, settings, &ScopeHandle::capture(), true, false) {
             return checked.map(<[String]>::to_vec).map_err(str::to_owned);
         }
     }
     // The fonts that made the last check stale can still change the document's layout: the error stands for it too.
     if open.stopped.as_ref().is_some_and(|(key, _)| *key == summary_key(app, open.option_generation, settings)) {
-        app.session.poll_fonts();
+        lay_out_in_fonts_now(app);
         let laid_out = summary_key(app, open.option_generation, settings);
         if let Some((key, _)) = &mut open.stopped {
             *key = laid_out;

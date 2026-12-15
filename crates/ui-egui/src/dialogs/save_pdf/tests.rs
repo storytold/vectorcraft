@@ -1414,7 +1414,8 @@ fn a_pending_save_summary_survives_a_profile_refresh() {
     assert_eq!(written[0].0, "/tmp/refreshed-summary.txt");
 }
 
-/// Saving by command lays out text in the refreshed fonts before checking the document.
+/// Saving by command lays out text before checking the document, in fonts another session refreshed and in fonts the watch
+/// of the installed ones found since the last frame.
 #[test]
 fn save_summary_polls_fonts_without_a_frame() {
     if !crate::testing::in_own_process("dialogs::save_pdf::tests::save_summary_polls_fonts_without_a_frame") {
@@ -1423,24 +1424,31 @@ fn save_summary_polls_fonts_without_a_frame() {
     use vectorcraft_doc::{NodeId, NodeKind};
     use vectorcraft_text::{FontDb, test_fonts::named_copy};
 
-    const FAMILY: &str = "Summary Relayout Sans";
-    let (mut app, written) = app();
-    let made = app.run("text.create", json!({"x": 10, "y": 40, "text": "Wide words", "font": FAMILY})).unwrap();
-    let id = NodeId(made["id"].as_u64().unwrap());
-    let width = |app: &VectorcraftApp| {
-        let NodeKind::Text(text) = &app.session.active().unwrap().doc.node(id).unwrap().kind else { panic!("expected text") };
-        text.cached_bounds.unwrap().width()
-    };
-    app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf"})).unwrap();
-    let before = width(&app);
-    let font = named_copy(true, (FAMILY, "Regular", "Version 1.000", "SummaryRelayoutSans-Regular")).unwrap();
-    assert!(FontDb::global().add_font(font) > 0);
-    Session::new().execute("text.rescanFonts", &json!({})).unwrap();
+    for (watched, family, postscript) in
+        [(false, "Summary Relayout Sans", "SummaryRelayoutSans-Regular"), (true, "Summary Watched Sans", "SummaryWatchedSans-Regular")]
+    {
+        let (mut app, written) = app();
+        let made = app.run("text.create", json!({"x": 10, "y": 40, "text": "Wide words", "font": family})).unwrap();
+        let id = NodeId(made["id"].as_u64().unwrap());
+        let width = |app: &VectorcraftApp| {
+            let NodeKind::Text(text) = &app.session.active().unwrap().doc.node(id).unwrap().kind else { panic!("expected text") };
+            text.cached_bounds.unwrap().width()
+        };
+        app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf"})).unwrap();
+        let before = width(&app);
+        let font = named_copy(true, (family, "Regular", "Version 1.000", postscript)).unwrap();
+        assert!(FontDb::global().add_font(font) > 0);
+        if watched {
+            app.fonts_changed.store(true, std::sync::atomic::Ordering::Release);
+        } else {
+            Session::new().execute("text.rescanFonts", &json!({})).unwrap();
+        }
 
-    app.run(SAVE_SUMMARY, json!({"path": "/tmp/relayout-summary.txt"})).unwrap();
+        app.run(SAVE_SUMMARY, json!({"path": "/tmp/relayout-summary.txt"})).unwrap();
 
-    assert!(width(&app) > before, "the new face is wider than the fallback");
-    assert_eq!(written.borrow().len(), 1);
+        assert!(width(&app) > before, "the new face is wider than the fallback (watched: {watched})");
+        assert_eq!(written.borrow().len(), 1);
+    }
 }
 
 /// Runs each job at once and registers a color profile after each of the first `stale` ones, so a profile arrives between
