@@ -89,7 +89,8 @@ impl Target {
     /// A gradient picker edits one appearance row by index: when the proxy no longer shows the node
     /// and row it opened on (the selection changed, or a row was removed or reordered so another
     /// row sits at its index), its preview and OK would land on an unrelated gradient. The same goes
-    /// for one opened on the default for new art when art comes behind the proxy.
+    /// for one opened on the default for new art when art comes behind the proxy, or when a text
+    /// range supplies a solid color or None while the object and row stay the same.
     fn paint_row_problem(&self, app: &VectorcraftApp) -> Option<&'static str> {
         let (stroke, owner, defaults_only) = match self {
             Self::GradientStop { stroke, owner, defaults_only, .. } => (*stroke, *owner, *defaults_only),

@@ -844,9 +844,9 @@ pub(crate) fn current_paints(app: &VectorcraftApp) -> (Paint, Paint) {
 
 /// What the proxies' fill and stroke and the mixed marks are read from: the document and its
 /// revision, the selection, the Appearance panel's active item, whether the active tool paints with
-/// the proxies' colors, the picked gradient mesh points (picking points changes no revision) and the
-/// selected characters (which also change no revision), and the defaults for new art. Every proxy, panel and menu reads them several times a frame, so the walks
-/// of the selection are kept while these stay the same.
+/// the proxies' colors, and the defaults for new art. The picked mesh points and selected
+/// characters can change without a document revision. Proxies, panels and menus
+/// read these several times a frame, so they reuse the paints while the inputs match.
 pub(crate) struct PaintInputs {
     uid: u64,
     revision: u64,
@@ -1897,6 +1897,9 @@ mod tests {
         assert_eq!(mixed_paints(&app, &ctx), (false, false));
         pick(&mut app, 1, 4);
         assert_eq!(mixed_paints(&app, &ctx), (true, false), "white and purple characters");
+        pick(&mut app, 3, 3);
+        assert_eq!(hex(&app), Some("#ffffff".into()), "a caret returns to the whole object's first color");
+        assert_eq!(mixed_paints(&app, &ctx), (true, false), "a caret returns to whole-object comparison");
     }
 
     #[test]
