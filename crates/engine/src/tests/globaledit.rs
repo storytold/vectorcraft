@@ -426,6 +426,7 @@ fn highlight_similar_objects_off_drops_what_every_open_document_kept() {
     assert!(s.docs[0].similar_outlines.borrow().is_none(), "off: they are dropped, though it is not the active document");
     s.set_active(0);
     assert!(count(&mut s) > kept, "off: the forms were dropped too, so the count makes them again");
+    s.select_tool("selection", ViewInfo::default()).unwrap();
     s.overlays(ViewInfo::default());
     assert_eq!(count(&mut s), kept, "off: a later frame keeps the count's forms");
 }
