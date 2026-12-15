@@ -455,6 +455,9 @@ fn differs_from(fields: &DialogFields, defaults: &serde_json::Map<String, Value>
     })
 }
 
+/// The decimals the Rotation X, Y and Z rows keep: a thousandth of a degree, so a typed 35.264° stays as typed.
+const ROTATION_DECIMALS: u32 = 3;
+
 /// Revolve's Rotation page: shape, view and the advanced settings.
 fn revolve_rows(rows: &Rows, effect: &str, place: Place) -> Vec<Param> {
     let mut advanced = vec![rows.plain("segments", tl!("Segments"), (8.0, 128.0), 0)];
@@ -473,9 +476,9 @@ fn revolve_rows(rows: &Rows, effect: &str, place: Place) -> Vec<Param> {
         cap,
         Param::section(tl!("View")),
         presets_row(),
-        rows.degrees("rotationX", tl!("Rotation X"), (-360.0, 360.0), 1),
-        rows.degrees("rotationY", tl!("Rotation Y"), (-360.0, 360.0), 1),
-        rows.degrees("rotationZ", tl!("Rotation Z"), (-360.0, 360.0), 1),
+        rows.degrees("rotationX", tl!("Rotation X"), (-360.0, 360.0), ROTATION_DECIMALS),
+        rows.degrees("rotationY", tl!("Rotation Y"), (-360.0, 360.0), ROTATION_DECIMALS),
+        rows.degrees("rotationZ", tl!("Rotation Z"), (-360.0, 360.0), ROTATION_DECIMALS),
         rows.degrees("perspectiveAngle", tl!("Perspective"), (0.0, 160.0), 1),
         Param::group(tl!("Advanced")).initially_open(false),
     ];
@@ -493,7 +496,7 @@ fn view_rows(rows: &Rows, effect: &str, classic: bool) -> Vec<Param> {
         out.push(super::track_cube::row());
     }
     for (key, name) in [("rotationX", tl!("Rotation X")), ("rotationY", tl!("Rotation Y")), ("rotationZ", tl!("Rotation Z"))] {
-        out.push(rows.degrees(key, name, (-180.0, 180.0), 2));
+        out.push(rows.degrees(key, name, (-180.0, 180.0), ROTATION_DECIMALS));
     }
     out.push(rows.degrees("perspectiveAngle", tl!("Perspective"), (0.0, 160.0), 1));
     out
