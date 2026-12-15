@@ -305,6 +305,49 @@ fn nine_slice_instances_share_one_object_limit_in_an_export() {
 }
 
 #[test]
+fn mirrored_symbol_width_profile_matches_the_canvas() {
+    use craft_geom::Point;
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    use vectorcraft_doc::{StrokeGradientMode, WidthProfile};
+    use vectorcraft_svg::Profile;
+
+    let mut d = Document::new(200.0, 120.0);
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 20.0);
+    appearance.stroke_mut().unwrap().profile = Some(WidthProfile { points: vec![(0.0, 1.0, 0.2), (1.0, 1.0, 0.2)] });
+    let path = shapes::line(Point::new(-25.0, 0.0), Point::new(25.0, 0.0));
+    let art = Node::path(d.alloc_id(), path, appearance);
+    d.symbols.push(Symbol { dynamic: false, name: "Uneven".into(), art: Arc::new(art) });
+    instance(&mut d, "Uneven", Affine::translate((45.0, 60.0)) * Affine::scale_non_uniform(-1.0, 1.0));
+    instance(&mut d, "Uneven", Affine::translate((145.0, 60.0)) * Affine::rotate(0.25));
+
+    let canvas = render_artboard(&d);
+    let upper = canvas.over_white(45, 53);
+    let lower = canvas.over_white(45, 67);
+    assert!(upper[0].abs_diff(lower[0]) > 200, "the canvas paints only one side at the sample points: {upper:?}, {lower:?}");
+    for (profile, uses) in [(Profile::Svg11, 1), (Profile::Tiny12, 0)] {
+        let svg = export(&d, &ExportOptions { profile, ..Default::default() });
+        let written = resvg_render(&svg, 200, 120);
+        assert_eq!(written.over_white(45, 53), upper, "{profile:?}: the mirrored instance keeps the canvas's upper width");
+        assert_eq!(written.over_white(45, 67), lower, "{profile:?}: the mirrored instance keeps the canvas's lower width");
+        assert_eq!(svg.matches("<use ").count(), uses, "{svg}");
+    }
+
+    let gradient = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]);
+    let stroke = Arc::make_mut(&mut d.symbols[0].art).appearance.stroke_mut().unwrap();
+    stroke.paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+    stroke.gradient_mode = StrokeGradientMode::Across;
+    let svg = export(&d, &ExportOptions::default());
+    assert_similar(&render_artboard(&d), &resvg_render(&svg, 200, 120), 24.0, 0.003);
+
+    let stroke = Arc::make_mut(&mut d.symbols[0].art).appearance.stroke_mut().unwrap();
+    stroke.paint = Paint::solid(Color::BLACK);
+    stroke.gradient_mode = StrokeGradientMode::Within;
+    stroke.profile = Some(WidthProfile::lens());
+    let svg = export(&d, &ExportOptions::default());
+    assert_eq!(svg.matches("<use ").count(), 2, "a symmetric profile still reuses the symbol: {svg}");
+}
+
+#[test]
 fn instances_the_def_cant_stand_for_get_their_own_art() {
     // Rotated: shared (a stroke turns with its path). Scaled: stroke weights don't scale on the
     // canvas, so that instance is its own art.

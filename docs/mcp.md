@@ -6542,6 +6542,9 @@ the window's edge.
 {"name":"invoke_menu","arguments":{"command":"window.toolsBesideCanvas","params":{"on":true}}}
 ```
 
+`window.floatTools {tool, floating?}` (remote mode, `invoke_menu`) opens a strip for a group of several tools on the
+Tools panel. Set `floating` to `false` or omit it to put back a strip that Edit Toolbar leaves open with one tool.
+
 ## Tool icons
 
 Preferences › User Interface › Tool Icons (`prefs.set {key: "uiToolIcons", value}`) chooses the pictures the tools
@@ -6569,7 +6572,9 @@ Preferences saved without the key use `language`. Any other value is an error an
 
 ## Docking toolbars made with New Toolbar
 
-A toolbar made with New Toolbar floats when it is made. `window.toolbar.dock {name, side?, order?}` (remote mode,
+A toolbar made with New Toolbar floats when it is made. When the toolbar shows again, a strip hidden with it reopens
+if a current group of several tools starts with the strip's first tool, and an edit that removes a strip's group or
+leaves it one tool closes the open strip. `window.toolbar.dock {name, side?, order?}` (remote mode,
 `invoke_menu`) docks it as a column of the dock along the window's left or right edge, and a hidden toolbar shows.
 `side` is `left` or `right` (`start` and `end` also work); without it, the toolbar docks at the edge it docks at
 now, else at the edge of the docked panel it left when it floated or was hidden, else at the left. `order` is the
@@ -6749,7 +6754,8 @@ keyboard focus, runs `learn.locateTool {tool}`, which marks where the tool is in
 it: its toolbar button, or the tool's row in its group's flyout, which opens when the button shows another tool of the
 group. A group torn off into a strip comes to the front with the tool marked in it. A tool that no shown toolbar holds
 is marked in the All Tools drawer, which opens; the tool is not added to a toolbar. A Tools panel hidden with
-Window › Tools shows again. A target below the window's bottom scrolls into view. The mark lasts 3 seconds after it
+Window › Tools shows again, reopening a hidden strip if a current group starts with the strip's first tool. A target
+below the window's bottom scrolls into view. The mark lasts 3 seconds after it
 first shows; Escape or the next locate removes it. The reply is `{tool, location, toolbar}`: `location` is `toolbar`,
 `flyout`, `strip`, `allTools` or `unavailable`, and `toolbar` names the toolbar made with New Toolbar that holds the
 tool (null for the Tools panel's). While Presentation Mode or Tab hides the toolbars, the reply is `unavailable` with
@@ -8815,6 +8821,11 @@ scope, but their pixels are never recolored. `includeImages: false` leaves other
 For `edit.colors.*`, `fill: false` leaves colorized image fills unchanged. `recolor.apply` always includes fills.
 `edit.colors.toGrayscale` and `edit.colors.adjustBalance` with `mode: "gray"` and `convert: true` store an embedded image
 with one gray channel, so a PDF writes it in gray.
+A CMYK embedded image is recolored from its inks, and it stays a CMYK image (8 bits per ink, keeping its CMYK ICC
+profile) when every new color is CMYK, as with `edit.colors.invert`, `edit.colors.saturate` and
+`edit.colors.adjustBalance` without `convert`. `edit.colors.toCMYK` stores an opaque RGB image as a CMYK image, and
+leaves a CMYK image unchanged. An RGB image with transparent pixels stays RGB.
+`edit.colors.toRGB`, and any other pass that gives RGB colors, stores a CMYK image as an RGB image.
 `includePatterns: false` leaves patterns out. The Blend commands also grade gradient meshes, which keep their shading.
 The `edit.colors.*` commands, including the Blend commands, and `recolor.apply`, `paint.invert`, `paint.complement`,
 `addon.color.filter` and `addon.color.applyNearestSwatch` record no undo step when they change nothing, for example
@@ -9754,8 +9765,11 @@ with the final outline. Thin clipped pieces can supply the style or name when th
 including across selected objects.
 A group whose prepared union is empty supplies neither. If the overlap check cannot determine which
 clipped objects supply the style or name, Unite reports an error and leaves the art unchanged.
-The other Shape Modes use the selected precision for clipping and the group's union. A preliminary group union
-that exceeds the budget reports a complexity error without the "select fewer objects" suffix and leaves the art unchanged.
+The other Shape Modes use the selected precision for clipping and the group's union. An empty group union still
+counts as an operand for Intersect and for the base object in Minus Front and Minus Back. These cases report an
+empty result and leave the art unchanged. When a group of lines causes the empty result, the error names Outline Stroke.
+A preliminary group union that exceeds the budget reports a complexity error without the "select fewer objects"
+suffix and leaves the art unchanged.
 ```json
 {"name":"run_command","arguments":{"command":"object.pathfinder.options","params":{"precision":0.1,"removeUnpainted":true}}}
 ```
@@ -10480,6 +10494,9 @@ unit values instead of the physical save default. Pixel rulers write bare dimens
 `pt` when the document retains point-sized SVG provenance, otherwise bare dimensions.
 
 For SVG saves, Show Code and Show in Browser use the output units resolved by the save command.
+
+SVG and SVGZ export preserve the sides of an uneven width profile when a symbol instance is mirrored.
+An instance whose stroke needs this correction is written as its own art so SVG viewers draw it as on the canvas.
 
 ## SVG interactivity
 
