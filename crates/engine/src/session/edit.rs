@@ -830,7 +830,7 @@ impl Session {
         // duplicate, Select All) does not change what the drag moves. A dialog's preview acts on
         // the selection the command left, and its dialog previews again on its next pass, from the
         // values it shows then, so nothing is applied here. A panel field ([`crate::Interaction::field_preview`])
-        // waits for another value before it previews on its own, so this code replays its shown preview.
+        // waits for another value before it previews on its own, so this code reapplies its last successful preview.
         if it.dialog {
             if st.selection != *it.selection {
                 it.selection = Arc::new(st.selection.clone());
@@ -853,8 +853,9 @@ impl Session {
         }
         it.copies = None;
         it.move_box = std::sync::OnceLock::new();
-        // With Real-time Drawing off the preview waits for the commit, as it did before the command.
-        let again = it.preview.clone().filter(|_| previewed && active);
+        // With Real-time Drawing off a queued preview waits for the commit, as it did before the command. A field's
+        // preview is applied again even when it left the document unchanged, since the command can change what it sets.
+        let again = it.preview.clone().filter(|_| active && (previewed || (field && !it.preview_queued)));
         // Without a preview to apply, the drag's own selection is on show, as a preview would leave
         // it before it acts.
         if again.is_none() && st.selection != *it.selection {

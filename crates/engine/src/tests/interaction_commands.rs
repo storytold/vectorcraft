@@ -146,6 +146,36 @@ fn a_panel_fields_preview_shows_again_after_a_command_from_outside_it() {
     }
 }
 
+/// A field's preview that left the text unchanged is applied again after a command from outside it changes what the
+/// preview sets, so the field's value is kept and the journal replays to the same document.
+#[test]
+fn a_panel_fields_no_op_preview_reapplies_after_an_outside_style_change() {
+    for real_time in [true, false] {
+        let mut s = Session::new();
+        s.prefs.real_time_drawing = real_time;
+        s.execute("file.new", &json!({})).unwrap();
+        let id = s.execute("text.create", &json!({"x": 100, "y": 200, "text": "Hello", "size": 12})).unwrap()["id"].as_u64().unwrap();
+        s.begin_interaction("Character").unwrap();
+        let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+        it.dialog = true;
+        it.keep_on_switch = true;
+        it.field_preview = true;
+        let before = it.doc.clone();
+        s.preview("text.setStyle", &json!({"ids": [id], "size": 12})).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&before, &s.doc().unwrap().doc), "real time {real_time}: the preview is a no-op");
+
+        s.execute("text.setRangeStyle", &json!({"id": id, "start": 0, "end": 5, "size": 24})).unwrap();
+        s.commit_interaction().unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let vectorcraft_doc::NodeKind::Text(text) = &doc.node(NodeId(id)).unwrap().kind else { panic!("not text") };
+        assert_eq!(text.runs[0].style.size, 12.0, "real time {real_time}: the field's value is kept");
+
+        let mut replayed = Session::new();
+        replay_from(&s, 0, &mut replayed);
+        assert_eq!(&replayed.doc().unwrap().doc, doc, "real time {real_time}: replay matches the document");
+    }
+}
+
 /// A command that switches documents keeps a panel field's preview as one undo step, as the document tabs do.
 #[test]
 fn activating_another_document_keeps_a_panel_fields_text_preview() {
