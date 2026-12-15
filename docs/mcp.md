@@ -2163,7 +2163,7 @@ to another CMYK profile or to RGB, `preserveNumbers` (and PDF/X-1a) keeps their 
 The Save PDF dialog's Summary section checks the artboards that OK would write: all of them, the range, or one page of the
 visible art's bounds with `useArtboards: false` (all the visible art when Export Selection opened the dialog). On the
 desktop the check runs in a background job, and Warnings lists "Checking the document…" until it ends. Activating another
-drawing cancels the check. The dialog waits for the canceled check to end before starting another. The web checks the
+drawing or pressing OK cancels the check. The dialog waits for the canceled check to end before starting another. The web checks the
 document in line without a background job and shows the result on the next frame.
 The Summary section's Save Summary… button writes what the section shows to a text file (UTF-8 without a byte order
 mark, LF line endings) once that check ends, and its save panel suggests `<document> PDF Summary.txt` in the document's folder; the web
