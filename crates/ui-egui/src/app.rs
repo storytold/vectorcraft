@@ -332,6 +332,8 @@ impl VectorcraftApp {
             queued_profile_opens: Default::default(),
             pen_end: Default::default(),
             ticked_pass: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            font_folder_warnings_shown: 0,
             #[cfg(test)]
             now_override: None,
             #[cfg(test)]
@@ -850,6 +852,13 @@ impl VectorcraftApp {
                 self.ui_frame(ui);
                 self.window_keys(&ctx);
                 io::save::after_ui(self, &ctx);
+                // A font folder problem that a font lookup found, in this pass or before, shows in
+                // the status bar once, in the next frame.
+                #[cfg(not(target_arch = "wasm32"))]
+                if vectorcraft_text::font_folder_warning_count() > self.font_folder_warnings_shown {
+                    self.report_font_folder_warnings(vectorcraft_text::font_folder_warnings());
+                    ctx.request_repaint();
+                }
                 // What the canvas, a panel, a dialog or a window key changed in this pass reaches
                 // the plug-ins that react to it now, since an idle app draws no further frame; a
                 // line a handler wrote shows in the next one. The handlers' time counts toward the

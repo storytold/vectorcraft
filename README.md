@@ -213,9 +213,9 @@ Wayland). For a pen attached later, set the same preference to **X11 (XWayland)*
 
 ### Use it from Claude Code and other agents
 
-The MCP client starts `vectorcraft-cli` itself; register it by its absolute path (`cargo install --path
-apps/vectorcraft-cli --locked` from the repository root puts it in Cargo's `bin` folder, and release packages
-ship it beside the app).
+The MCP client starts `vectorcraft-cli` itself; register it by its absolute path
+(`VECTORCRAFT_EMBED_FONTS=1 cargo install --path apps/vectorcraft-cli --locked` from the repository root puts it in
+Cargo's `bin` folder with its fonts compiled in, and release packages ship it beside the app).
 
 To let the agent work in the open VectorCraft window, turn on agents in *Edit › Preferences › AI Integrations*
 (*Let AI agents use this window* and Allow Agent Control on) and register plain `mcp`:

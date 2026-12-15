@@ -13,7 +13,7 @@ use super::face::{BUNDLED, FileStamp, FontBytes, FontFace, Instances};
 #[cfg(not(target_arch = "wasm32"))]
 use super::names::SysFallback;
 use super::names::{name, pick_native_label};
-use super::scan::enumerate_faces;
+use super::scan::{enumerate_faces, enumerate_faces_with_status};
 #[cfg(test)]
 use super::traits::faces_published;
 use super::{Arc, AtomicU64, FontDb, HashMap, Mutex, Ordering, Path, PathBuf, RwLock, StringId};
@@ -148,18 +148,41 @@ impl FontDb {
         self.bundled.get_or_init(|| {
             let mut faces = Vec::new();
             for data in bundled_fonts() {
-                for (i, spec) in enumerate_faces(data) {
-                    if let Some(f) = make_face(FontBytes::Static(data), i, spec, None) {
-                        faces.push(Arc::new(f));
-                    }
-                }
-                // The catalog reads the same bytes from the binary for its font pickers.
-                if let Err(e) = self.catalog.add_static(data, Source::Bundled) {
-                    log::warn!("a bundled font is not in the font catalog: {e}");
-                }
+                self.load_bundled_file(
+                    data,
+                    &mut faces,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    &crate::font_folder::FOLDER,
+                );
             }
             *self.faces.write().unwrap_or_else(std::sync::PoisonError::into_inner) = faces;
         });
+    }
+
+    /// Loads document faces and registers the file in the catalog for font pickers.
+    pub(crate) fn load_bundled_file(
+        &self,
+        data: &'static [u8],
+        faces: &mut Vec<Arc<FontFace>>,
+        #[cfg(not(target_arch = "wasm32"))] folder: &crate::font_folder::Folder,
+    ) {
+        let (styles, mut unreadable) = enumerate_faces_with_status(data);
+        for (i, spec) in styles {
+            if let Some(f) = make_face(FontBytes::Static(data), i, spec, None) {
+                faces.push(Arc::new(f));
+            } else {
+                unreadable = true;
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if unreadable {
+            folder.warn_unreadable(data);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = unreadable;
+        if let Err(e) = self.catalog.add_static(data, Source::Bundled) {
+            log::warn!("a bundled font is not in the font catalog: {e}");
+        }
     }
 
     /// Fonts were added or the catalog changed: cached family lists and [`FontDb::canonical`]'s

@@ -31,7 +31,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Replace Font",
             [],
             None,
-            "{from: {family, style?}, to: {family (any of its names; stored as the font's own family name, a composite font's as its own name), style?}, selectionOnly?} (style omitted: every style of the family / keep the closest style); the type in the opacity masks of the objects in scope (disabled masks too) and in the art of the symbols and patterns in scope changes too (all of the document's, or those the selected objects show through their instances and paints, so every instance of a symbol and every object a pattern paints follows); text that is hidden or locked, in a hidden or locked group or layer (or group of a symbol's, pattern's or mask's art), in the mask of a hidden or locked object, or on a locked artboard keeps its font; when no run changes (text already set in the new font, or none to change), the document and its undo history stay as they are → {runs: the runs changed, skipped?: the text objects left in the font, warning?: text (some text was left in its font, or the style set isn't available: its type is drawn in the family's closest style)}",
+            "{from: {family, style?}, to: {family (any of its names; stored as the font's own family name, a composite font's as its own name), style?}, selectionOnly?} (style omitted: every style of the family / keep the closest style); an unavailable replacement family is an error that includes any font folder problems; the type in the opacity masks of the objects in scope (disabled masks too) and in the art of the symbols and patterns in scope changes too (all of the document's, or those the selected objects show through their instances and paints, so every instance of a symbol and every object a pattern paints follows); text that is hidden or locked, in a hidden or locked group or layer (or group of a symbol's, pattern's or mask's art), in the mask of a hidden or locked object, or on a locked artboard keeps its font; when no run changes (text already set in the new font, or none to change), the document and its undo history stay as they are → {runs: the runs changed, skipped?: the text objects left in the font, warning?: text (some text was left in its font, or the style set isn't available: its type is drawn in the family's closest style)}",
             has_doc,
             replace
         ),
@@ -49,7 +49,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Font List",
             [],
             None,
-            "{family?, style?} → {families: [names]} sorted: the bundled fonts, fonts added and the fonts installed on the system (none on the web), each the family's English (canonical) name for `text.setStyle` and documents (without the system's hidden families, whose names start with a dot, nor on macOS the installed families the system does not list as available; they still resolve by name). Preferences › Type › Show Font Names in English only changes the UI menu labels, not this list; with family: {family, styles: [names] (upright styles by weight, then italics; an error when the family isn't available), axes: [{tag, name, min, default, max, value, hidden}] (a variable font's variation axes, the Character panel's Variable Font sliders, with `value` the setting of `style`, else of the first style; empty for a static font; `hidden`: the font asks for the axis not to be shown)}",
+            "{family?, style?} → {families: [names]} sorted: the bundled fonts, fonts added and the fonts installed on the system (none on the web), each the family's English (canonical) name for `text.setStyle` and documents (without the system's hidden families, whose names start with a dot, nor on macOS the installed families the system does not list as available; they still resolve by name). Preferences › Type › Show Font Names in English only changes the UI menu labels, not this list; with family: {family, styles: [names] (upright styles by weight, then italics; an error that includes any font folder problems when the family isn't available), axes: [{tag, name, min, default, max, value, hidden}] (a variable font's variation axes, the Character panel's Variable Font sliders, with `value` the setting of `style`, else of the first style; empty for a static font; `hidden`: the font asks for the axis not to be shown)}; either form adds `warnings: [lines]` when the `fonts` folder a desktop build reads most fonts from has problems (not found, written for another build, a font file missing or of another size)",
             always,
             font_list
         ),
@@ -58,7 +58,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Show Similar Fonts",
             [],
             None,
-            "{family (any of its names), limit?: whole number 1..100000 (default: all)} → {family: the family's own name, families: [names]}: the families `text.fontList` lists, ordered as a font menu's Show Similar Fonts orders them: the family itself first, then those that set the same script (Japanese, Thai or neither), then the others, each group nearest first by VectorCraft's own measure of the faces nearest an upright Regular (OS/2 PANOSE digits, weight and width classes, x-height, cap height and average character width, the italic angle, and the kind; a family that shares none of these numbers with it comes after those that share one); an error when the family isn't available or the font menus don't list it, or `limit` is not a whole number from 1 to 100000",
+            "{family (any of its names), limit?: whole number 1..100000 (default: all)} → {family: the family's own name, families: [names]}: the families `text.fontList` lists, ordered as a font menu's Show Similar Fonts orders them: the family itself first, then those that set the same script (Japanese, Thai or neither), then the others, each group nearest first by VectorCraft's own measure of the faces nearest an upright Regular (OS/2 PANOSE digits, weight and width classes, x-height, cap height and average character width, the italic angle, and the kind; a family that shares none of these numbers with it comes after those that share one); an error when the family isn't available or the font menus don't list it (including any font folder problems), or `limit` is not a whole number from 1 to 100000",
             always,
             similar_fonts
         ),
@@ -67,7 +67,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Glyph Categories",
             [],
             None,
-            "{family, style?} the OpenType categories of the font's glyphs, what the Glyphs panel's Show menu lists after Alternates for Current Selection: from the font's GSUB table, the glyphs that the single, alternate, multiple and ligature substitutions of each kind's features give, each glyph once by id, in this order: `ligatures` (liga, dlig, hlig), `swashes` (swsh, cswh), `stylisticAlternates` (salt), `ss01` to `ss20`, `smallCaps` (smcp, c2sc), `ornaments` (ornm), `fractions` (frac, afrc, numr, dnom) and `figures` (lnum, onum, pnum, tnum); a kind without glyphs is left out; for fractions, a Format 3 chained context with 2 to 32 single-glyph input positions whose first lookup record calls a ligature lookup at position 0 adds a ligature glyph only if the ligature matches the start of the input sequence, and chained contexts in Formats 1 and 2 are not read → {family, style, categories: [{id, name?: a stylistic set's name in the font, glyphs: [glyph id]}]} (style omitted: the family's first style; an error when the family or style isn't available)",
+            "{family, style?} the OpenType categories of the font's glyphs, what the Glyphs panel's Show menu lists after Alternates for Current Selection: from the font's GSUB table, the glyphs that the single, alternate, multiple and ligature substitutions of each kind's features give, each glyph once by id, in this order: `ligatures` (liga, dlig, hlig), `swashes` (swsh, cswh), `stylisticAlternates` (salt), `ss01` to `ss20`, `smallCaps` (smcp, c2sc), `ornaments` (ornm), `fractions` (frac, afrc, numr, dnom) and `figures` (lnum, onum, pnum, tnum); a kind without glyphs is left out; for fractions, a Format 3 chained context with 2 to 32 single-glyph input positions whose first lookup record calls a ligature lookup at position 0 adds a ligature glyph only if the ligature matches the start of the input sequence, and chained contexts in Formats 1 and 2 are not read → {family, style, categories: [{id, name?: a stylistic set's name in the font, glyphs: [glyph id]}]} (style omitted: the family's first style; an error that includes any font folder problems when the family or style isn't available)",
             always,
             glyph_categories
         ),
@@ -1329,7 +1329,7 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
     // composite font as its own name.
     let composite = db.composite_font(&tf).is_some();
     let Some(tf) = db.stored_family(&tf, ts.as_deref().unwrap_or("Regular")) else {
-        return Err(bad(C, format!("font family `{tf}` is not available")));
+        return Err(font_unavailable(C, format!("font family `{tf}` is not available")));
     };
     let matches = |st: &vectorcraft_doc::CharStyle| {
         st.font_family.eq_ignore_ascii_case(&ff) && fs.as_ref().is_none_or(|x| st.font_style.eq_ignore_ascii_case(x))
@@ -1549,10 +1549,10 @@ impl FontScope {
 
 fn font_list(_: &mut Session, p: &Value) -> Result<Value> {
     let db = vectorcraft_text::FontDb::global();
-    match str_param(p, "family") {
+    let result = match str_param(p, "family") {
         Some(family) => {
             if !db.has_family(family) {
-                return Err(bad("text.fontList", format!("font family `{family}` is not available")));
+                return Err(font_unavailable("text.fontList", format!("font family `{family}` is not available")));
             }
             // The name as the font spells it.
             let name = db.family_list().iter().find(|f| f.eq_ignore_ascii_case(family)).cloned().unwrap_or_else(|| family.to_string());
@@ -1572,10 +1572,35 @@ fn font_list(_: &mut Session, p: &Value) -> Result<Value> {
                         .collect()
                 })
                 .unwrap_or_default();
-            Ok(json!({ "family": name, "styles": styles, "axes": axes }))
+            json!({ "family": name, "styles": styles, "axes": axes })
         }
-        None => Ok(json!({ "families": *db.menu_family_list() })),
+        None => json!({ "families": *db.menu_family_list() }),
+    };
+    Ok(with_font_folder_warnings(result, vectorcraft_text::font_folder_warnings()))
+}
+
+fn with_font_folder_warnings(mut result: Value, warnings: Vec<String>) -> Value {
+    if !warnings.is_empty()
+        && let Some(object) = result.as_object_mut()
+    {
+        object.insert("warnings".into(), json!(warnings));
     }
+    result
+}
+
+/// `message` followed by each of `warnings`, in order, each after "; "; `message` alone when there are none.
+fn append_font_folder_warnings(mut message: String, warnings: &[String]) -> String {
+    if !warnings.is_empty() {
+        message.push_str("; ");
+        message.push_str(&warnings.join("; "));
+    }
+    message
+}
+
+/// The error `command` gives for a font, family or style that is not available: `message` followed by the font
+/// folder's warnings ([`vectorcraft_text::font_folder_warnings`]).
+pub(crate) fn font_unavailable(command: &str, message: impl Into<String>) -> super::EngineError {
+    bad(command, append_font_folder_warnings(message.into(), &vectorcraft_text::font_folder_warnings()))
 }
 
 /// The most families `text.similarFonts` takes as its `limit`.
@@ -1600,7 +1625,7 @@ fn similar_fonts(_: &mut Session, p: &Value) -> Result<Value> {
     // Any of the family's names, spelled as the font menus list it; a family they don't list is not available.
     let menu = db.menu_family_list();
     let listed = db.has_family(family).then(|| db.canonical(family, "").0).and_then(|c| menu.iter().find(|f| f.eq_ignore_ascii_case(&c)).cloned());
-    let Some(family) = listed else { return Err(bad(C, format!("font family `{family}` is not available"))) };
+    let Some(family) = listed else { return Err(font_unavailable(C, format!("font family `{family}` is not available"))) };
     let mut families = db.similar_families(&family, &menu);
     if let Some(n) = limit.and_then(|n| usize::try_from(n).ok()) {
         families.truncate(n);
@@ -1620,7 +1645,7 @@ fn glyph_categories(_: &mut Session, p: &Value) -> Result<Value> {
     let family = text("family")?.ok_or_else(|| bad(C, "missing `family`"))?;
     let db = vectorcraft_text::FontDb::global();
     if !db.has_family(family) {
-        return Err(bad(C, format!("font family `{family}` is not available")));
+        return Err(font_unavailable(C, format!("font family `{family}` is not available")));
     }
     let styles = db.styles(family);
     let style = match text("style")? {
@@ -1628,10 +1653,10 @@ fn glyph_categories(_: &mut Session, p: &Value) -> Result<Value> {
             .iter()
             .find(|s| s.eq_ignore_ascii_case(style))
             .cloned()
-            .ok_or_else(|| bad(C, format!("style `{style}` of `{family}` is not available")))?,
+            .ok_or_else(|| font_unavailable(C, format!("style `{style}` of `{family}` is not available")))?,
         None => styles.first().cloned().unwrap_or_else(|| "Regular".into()),
     };
-    let face = db.face(family, &style).ok_or_else(|| bad(C, format!("style `{style}` of `{family}` is not available")))?;
+    let face = db.face(family, &style).ok_or_else(|| font_unavailable(C, format!("style `{style}` of `{family}` is not available")))?;
     let categories: Vec<Value> = face
         .glyph_categories()
         .iter()
@@ -1684,6 +1709,26 @@ pub(crate) fn rescan(s: &mut Session, _: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn font_list_includes_warnings_only_when_the_folder_has_problems() {
+        let result = json!({ "families": ["A"] });
+        assert_eq!(with_font_folder_warnings(result.clone(), Vec::new()), result);
+        assert_eq!(
+            with_font_folder_warnings(result, vec!["folder id differs".into(), "font file is missing".into()]),
+            json!({ "families": ["A"], "warnings": ["folder id differs", "font file is missing"] }),
+        );
+    }
+
+    #[test]
+    fn font_error_includes_warnings_only_when_the_folder_has_problems() {
+        let message = "font family `Example` is not available";
+        assert_eq!(append_font_folder_warnings(message.into(), &[]), message);
+        assert_eq!(
+            append_font_folder_warnings(message.into(), &["folder id differs".into(), "font file is missing".into()]),
+            "font family `Example` is not available; folder id differs; font file is missing",
+        );
+    }
 
     /// Type › Options › Additional Fonts Folder (#683) adds its folder to the system font scan,
     /// trimmed; clearing it takes the folder out again.

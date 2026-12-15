@@ -83,6 +83,8 @@ try {
   $env:VECTORCRAFT_BUILD_CHANNEL = 'nightly-v1'
   $env:VECTORCRAFT_OVERRIDE_VERSION = $Version
   $env:VECTORCRAFT_REQUIRE_WINRES = '1'
+  # The nightly GUI compiles its fonts in and has no font folder.
+  $env:VECTORCRAFT_EMBED_FONTS = '1'
   $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = '-C target-feature=+crt-static'
   cargo build --profile nightly --locked -p vectorcraft --target $Target --target-dir $TargetDir
   if ($LASTEXITCODE -ne 0) { throw "nightly cargo build failed: $LASTEXITCODE" }

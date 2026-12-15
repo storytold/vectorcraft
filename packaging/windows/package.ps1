@@ -7,6 +7,10 @@
     vectorcraft-<version>-windows-<arch>.msi            per-machine installer (WiX v5)
     vectorcraft-<version>-windows-<arch>-portable.zip   vectorcraft.exe + vectorcraft-cli.exe +
                                                         vectorcraft_thumbnail_handler.dll + portable.txt
+                                                        + fonts\
+
+  Both packages put the fonts folder (cargo xtask font-folder) beside the executables, which read
+  their fonts from it.
 
   vectorcraft_thumbnail_handler.dll is the Explorer thumbnail handler for .vectorcraft, .drawcraft
   and .vctemplate files. It runs vectorcraft-cli.exe from its own folder, so both packages put the
@@ -64,6 +68,8 @@ New-Item -ItemType Directory -Force -Path $Dist | Out-Null
 if (-not $Nightly) {
   if (-not $env:VECTORCRAFT_BUILD_SHA) { $env:VECTORCRAFT_BUILD_SHA = (git -C $Root rev-parse HEAD 2>$null) }
   if (-not $env:VECTORCRAFT_BUILD_DATE) { $env:VECTORCRAFT_BUILD_DATE = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd') }
+  # With VECTORCRAFT_BUILD_SHA set, local builds in this session keep the build's own font folder.
+  if ($null -eq $env:VECTORCRAFT_PACKAGED) { $env:VECTORCRAFT_PACKAGED = '0' }
 }
 
 Write-Output "VectorCraft $Version for Windows $Arch ($Target)"
@@ -82,7 +88,13 @@ if (-not $SkipBuild) {
   [Environment]::SetEnvironmentVariable($flagVar, '-C target-feature=+crt-static')
   # Fail the build (rather than warn) if the icon/VERSIONINFO can't be embedded.
   $env:VECTORCRAFT_REQUIRE_WINRES = '1'
-  Invoke-Native "cargo build ($Target)" { cargo build --release --locked -p vectorcraft -p vectorcraft-cli -p vectorcraft-thumbnail-handler --target $Target }
+  $previousPackaged = $env:VECTORCRAFT_PACKAGED
+  try {
+    $env:VECTORCRAFT_PACKAGED = '1'
+    Invoke-Native "cargo build ($Target)" { cargo build --release --locked -p vectorcraft -p vectorcraft-cli -p vectorcraft-thumbnail-handler --target $Target }
+  } finally {
+    $env:VECTORCRAFT_PACKAGED = $previousPackaged
+  }
 }
 
 $Bin = Join-Path $TargetDir "$Target\release"
@@ -131,6 +143,16 @@ Remove-Item -Recurse -Force $Stage -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $Stage | Out-Null
 Copy-Item (Join-Path $Bin 'vectorcraft.exe'), (Join-Path $Bin 'vectorcraft-cli.exe'), (Join-Path $Bin $HandlerDll) $Stage
 
+# The fonts both programs read from the `fonts` folder beside them, shared by the MSI and portable ZIP.
+# The command checks both programs before they are signed.
+$FontStage = [System.IO.Path]::GetFullPath($Stage, (Get-Location).Path)
+$Fonts = Join-Path $FontStage 'fonts'
+$FontPrograms = (Join-Path $FontStage 'vectorcraft.exe'), (Join-Path $FontStage 'vectorcraft-cli.exe')
+Push-Location $Root
+try {
+  Invoke-Native 'cargo xtask font-folder --packaged' { cargo run -q --locked -p xtask -- font-folder --packaged $Fonts @FontPrograms }
+} finally { Pop-Location }
+
 & (Join-Path $PSScriptRoot 'sign.ps1') (Join-Path $Stage 'vectorcraft.exe') (Join-Path $Stage 'vectorcraft-cli.exe') (Join-Path $Stage $HandlerDll)
 
 # Documentation and dependency licences shared by the MSI and portable ZIP.
@@ -140,7 +162,7 @@ foreach ($f in 'README.md', 'LICENSE', 'LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE'
   $p = Join-Path $Root $f
   if (Test-Path $p) { Copy-Item $p $Docs }
 }
-# Built with craft-fonts (CRAFT_FONTS_DIR, release builds): the embedded fonts' licences.
+# With CRAFT_FONTS_DIR set, the package carries the craft-fonts fonts' licenses.
 if ($env:CRAFT_FONTS_DIR) {
   foreach ($ofl in Get-ChildItem -Path (Join-Path $env:CRAFT_FONTS_DIR 'fonts\*\OFL.txt') -ErrorAction SilentlyContinue) {
     Copy-Item $ofl.FullName (Join-Path $Docs "OFL-$($ofl.Directory.Name).txt")
@@ -194,7 +216,7 @@ Invoke-Native 'wix build' {
     -ext WixToolset.UI.wixext -ext WixToolset.Util.wixext `
     -culture en-US -loc (Join-Path $PSScriptRoot 'vectorcraft.en-us.wxl') `
     -d "Version=$MsiVersion" -d "DisplayVersion=$Version" -d "BinDir=$Stage" -d "IconPath=$(Join-Path $Root 'assets\app-icon\vectorcraft.ico')" `
-    -d "DocsDir=$Docs" -d "BannerBmp=$Banner" -d "DialogBmp=$Dialog" `
+    -d "DocsDir=$Docs" -d "FontsDir=$Fonts" -d "BannerBmp=$Banner" -d "DialogBmp=$Dialog" `
     -o $Msi
 }
 # Check the compiled scope, path and registration contract before signing.
@@ -209,6 +231,7 @@ Remove-Item -Recurse -Force $Portable -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $Portable | Out-Null
 Copy-Item (Join-Path $Stage '*.exe'), (Join-Path $Stage $HandlerDll) $Portable
 Copy-Item -Recurse (Join-Path $Docs '*') $Portable
+Copy-Item -Recurse $Fonts $Portable
 # portable.txt beside vectorcraft.exe switches on portable mode: settings, libraries, recovery
 # files and logs go to VectorCraftData\ next to the exe instead of %APPDATA% (#1366; see profile.rs).
 Copy-Item (Join-Path $PSScriptRoot 'portable.txt') $Portable

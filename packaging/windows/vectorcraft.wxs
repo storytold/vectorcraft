@@ -16,7 +16,9 @@
 
     <StandardDirectory Id="ProgramFiles6432Folder">
       <Directory Id="CraftSuiteFolder" Name="ArtCraft">
-        <Directory Id="INSTALLFOLDER" Name="VectorCraft" />
+        <Directory Id="INSTALLFOLDER" Name="VectorCraft">
+          <Directory Id="FontsFolder" Name="fonts" />
+        </Directory>
       </Directory>
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder" />
@@ -27,6 +29,7 @@
     <Feature Id="Main" Title="VectorCraft" Level="1">
       <ComponentGroupRef Id="VectorcraftFiles" />
       <ComponentGroupRef Id="PdfDocumentation" />
+      <ComponentGroupRef Id="FontFiles" />
       <ComponentRef Id="DesktopShortcut" />
     </Feature>
 
@@ -84,6 +87,10 @@
   <Fragment>
     <ComponentGroup Id="PdfDocumentation" Directory="INSTALLFOLDER">
       <Files Include="$(var.DocsDir)\**" />
+    </ComponentGroup>
+    <!-- The fonts both programs read from the fonts folder beside them (cargo xtask font-folder). -->
+    <ComponentGroup Id="FontFiles" Directory="FontsFolder">
+      <Files Include="$(var.FontsDir)\**" />
     </ComponentGroup>
     <ComponentGroup Id="VectorcraftFiles" Directory="INSTALLFOLDER">
       <Component Id="VectorcraftApp" Guid="0E8C6C5E-DE4A-4E1D-9DB0-44E8E38C2103">

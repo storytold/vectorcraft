@@ -1,5 +1,6 @@
 //! `cargo xtask bundle`: build the release app and wrap it as `dist/VectorCraft.app` (macOS), with the
-//! committed app icon `assets/app-icon/vectorcraft.icns` (regenerate it with `packaging/icons.sh`).
+//! committed app icon `assets/app-icon/vectorcraft.icns` (regenerate it with `packaging/icons.sh`)
+//! and the font folder in `Contents/Resources/fonts` (`cargo xtask font-folder`).
 
 use std::path::Path;
 use std::process::Command;
@@ -18,9 +19,12 @@ pub fn run(root: &Path) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(root.join("dist/VectorCraft.app"));
     std::fs::create_dir_all(app.join("MacOS")).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(app.join("Resources")).map_err(|e| e.to_string())?;
-    std::fs::copy(target.join("release/vectorcraft"), app.join("MacOS/VectorCraft")).map_err(|e| format!("copy app: {e}"))?;
-    std::fs::copy(target.join("release/vectorcraft-cli"), app.join("MacOS/vectorcraft-cli")).map_err(|e| format!("copy cli: {e}"))?;
+    let gui = app.join("MacOS/VectorCraft");
+    let cli = app.join("MacOS/vectorcraft-cli");
+    std::fs::copy(target.join("release/vectorcraft"), &gui).map_err(|e| format!("copy app: {e}"))?;
+    std::fs::copy(target.join("release/vectorcraft-cli"), &cli).map_err(|e| format!("copy cli: {e}"))?;
     std::fs::copy(root.join("assets/app-icon/vectorcraft.icns"), app.join("Resources/VectorCraft.icns")).map_err(|e| format!("copy icon: {e}"))?;
+    crate::font_folder::write_from_env(root, &app.join("Resources/fonts"), &[&gui, &cli], false).map_err(|e| format!("font folder: {e}"))?;
     let sha = std::env::var("VECTORCRAFT_BUILD_SHA").unwrap_or_else(|_| "unknown".into());
     std::fs::write(app.join("Info.plist"), info_plist(env!("CARGO_PKG_VERSION"), &sha)).map_err(|e| e.to_string())?;
     println!("built {}", root.join("dist/VectorCraft.app").display());

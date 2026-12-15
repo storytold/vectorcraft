@@ -85,28 +85,62 @@ fn outline_points(font: &skrifa::FontRef<'_>, gid: GlyphId, depth: usize, visits
 /// The family used when a requested family is unknown (Illustrator's Myriad Pro analogue).
 pub const FALLBACK_FAMILY: &str = "Source Sans 3";
 
-/// Inter Regular, one of the [`BUNDLED`] fonts, which the interface's font stack uses too.
-#[cfg(feature = "bundled-fonts")]
-pub(crate) static INTER_REGULAR: &[u8] = include_bytes!("../../../../assets/fonts/Inter-Regular.ttf");
+/// Inter Regular, one of the [`BUNDLED`] fonts, which the interface's font stack uses too. A
+/// desktop build reads it from the font folder, and it is `None` when the folder lacks it.
+#[cfg(all(feature = "bundled-fonts", not(target_arch = "wasm32"), not(embedded_fonts)))]
+pub(crate) fn inter_regular() -> Option<&'static [u8]> {
+    crate::font_folder::FOLDER.bundled("Inter-Regular.ttf")
+}
 
-/// The fonts every database starts with (feature `bundled-fonts`, on by default).
-#[cfg(feature = "bundled-fonts")]
-pub(super) static BUNDLED: &[&[u8]] = &[
-    include_bytes!("../../../../assets/fonts/SourceSans3-Regular.ttf"),
-    include_bytes!("../../../../assets/fonts/SourceSans3-Semibold.ttf"),
-    include_bytes!("../../../../assets/fonts/SourceSans3-Bold.ttf"),
-    include_bytes!("../../../../assets/fonts/SourceSans3-It.ttf"),
-    include_bytes!("../../../../assets/fonts/SourceSerif4-Regular.ttf"),
-    INTER_REGULAR,
-    include_bytes!("../../../../assets/fonts/Inter-Medium.ttf"),
-    include_bytes!("../../../../assets/fonts/Inter-SemiBold.ttf"),
-    include_bytes!("../../../../assets/fonts/JetBrainsMono-Regular.ttf"),
-];
+/// Inter Regular, one of the [`BUNDLED`] fonts, which the interface's font stack uses too.
+#[cfg(all(feature = "bundled-fonts", any(target_arch = "wasm32", embedded_fonts)))]
+pub(crate) fn inter_regular() -> Option<&'static [u8]> {
+    Some(INTER_REGULAR)
+}
+
+#[cfg(all(feature = "bundled-fonts", any(target_arch = "wasm32", embedded_fonts)))]
+static INTER_REGULAR: &[u8] = include_bytes!("../../../../assets/fonts/Inter-Regular.ttf");
+
+/// Without `bundled-fonts` there is no bundled Inter.
+#[cfg(not(feature = "bundled-fonts"))]
+pub(crate) fn inter_regular() -> Option<&'static [u8]> {
+    None
+}
+
+/// Source Sans 3 Regular, the [`FALLBACK_FAMILY`]: the one bundled font compiled into desktop
+/// builds.
+#[cfg(all(feature = "bundled-fonts", not(target_arch = "wasm32"), not(embedded_fonts)))]
+static SOURCE_SANS_REGULAR: &[u8] = include_bytes!("../../../../assets/fonts/SourceSans3-Regular.ttf");
+
+/// The fonts every database starts with (feature `bundled-fonts`, on by default): Source Sans 3
+/// Regular, then the font folder's `assets/fonts` faces that it holds.
+#[cfg(all(feature = "bundled-fonts", not(target_arch = "wasm32"), not(embedded_fonts)))]
+pub(super) static BUNDLED: std::sync::LazyLock<Vec<&'static [u8]>> = std::sync::LazyLock::new(|| {
+    let folder = &crate::font_folder::FOLDER;
+    std::iter::once(SOURCE_SANS_REGULAR).chain(crate::font_folder::list::BUNDLED_FONTS.iter().filter_map(|name| folder.bundled(name))).collect()
+});
+
+/// The fonts every database starts with (feature `bundled-fonts`, on by default), compiled in: web
+/// builds, and desktop builds made with `VECTORCRAFT_EMBED_FONTS=1`.
+#[cfg(all(feature = "bundled-fonts", any(target_arch = "wasm32", embedded_fonts)))]
+pub(super) static BUNDLED: std::sync::LazyLock<Vec<&'static [u8]>> = std::sync::LazyLock::new(|| {
+    vec![
+        include_bytes!("../../../../assets/fonts/SourceSans3-Regular.ttf"),
+        include_bytes!("../../../../assets/fonts/SourceSans3-Semibold.ttf"),
+        include_bytes!("../../../../assets/fonts/SourceSans3-Bold.ttf"),
+        include_bytes!("../../../../assets/fonts/SourceSans3-It.ttf"),
+        include_bytes!("../../../../assets/fonts/SourceSerif4-Regular.ttf"),
+        INTER_REGULAR,
+        include_bytes!("../../../../assets/fonts/Inter-Medium.ttf"),
+        include_bytes!("../../../../assets/fonts/Inter-SemiBold.ttf"),
+        include_bytes!("../../../../assets/fonts/JetBrainsMono-Regular.ttf"),
+    ]
+});
 
 /// Without `bundled-fonts` a database starts with none: the embedder adds its fonts
 /// ([`FontDb::add_font`]); until then text has no glyphs.
 #[cfg(not(feature = "bundled-fonts"))]
-pub(super) static BUNDLED: &[&[u8]] = &[];
+pub(super) static BUNDLED: std::sync::LazyLock<Vec<&'static [u8]>> = std::sync::LazyLock::new(Vec::new);
 
 /// An axis setting of a variable font: the axis tag (`wght`) and its value in user units (700).
 pub type Variation = ([u8; 4], f32);

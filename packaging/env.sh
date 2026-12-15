@@ -6,8 +6,12 @@
 #   VERSION                 [workspace.package] version from Cargo.toml (override: VECTORCRAFT_VERSION)
 #   DIST                    output directory for release artifacts (default: $ROOT/dist/release)
 #   VECTORCRAFT_BUILD_SHA    git commit baked into the binaries (see crates/engine/src/build_info.rs)
+#   VECTORCRAFT_PACKAGED     omit the build's own font folder from runtime lookup
 #   VECTORCRAFT_BUILD_DATE   UTC build date, YYYY-MM-DD
 #   CARGO_TARGET_DIR        cargo's target dir (default: $ROOT/target)
+# VECTORCRAFT_PACKAGED=1, or a nonempty VECTORCRAFT_BUILD_SHA when VECTORCRAFT_PACKAGED is unset,
+# makes a packaged build, which omits the build's own font folder from runtime lookup. Any other
+# VECTORCRAFT_PACKAGED value, 0 included, keeps that folder in the lookup.
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export ROOT
@@ -36,6 +40,7 @@ if [[ -z "${VECTORCRAFT_BUILD_SHA:-}" ]]; then
   VECTORCRAFT_BUILD_SHA="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || true)"
 fi
 export VECTORCRAFT_BUILD_SHA
+export VECTORCRAFT_PACKAGED=1
 export VECTORCRAFT_BUILD_DATE="${VECTORCRAFT_BUILD_DATE:-$(date -u +%Y-%m-%d)}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 
@@ -57,8 +62,7 @@ copy_docs() {
   copy_font_licences "$dest"
 }
 
-# Built with craft-fonts (CRAFT_FONTS_DIR, set by release.yml): the embedded fonts' licences go with
-# the package, as OFL-<family dir>.txt. Nothing to do without it.
+# With CRAFT_FONTS_DIR set, the package carries the craft-fonts fonts' licenses as OFL-<family dir>.txt.
 copy_font_licences() {
   local dest="$1" ofl family
   [[ -n "${CRAFT_FONTS_DIR:-}" ]] || return 0
@@ -67,6 +71,22 @@ copy_font_licences() {
     family="$(basename "$(dirname "$ofl")")"
     cp "$ofl" "$dest/OFL-$family.txt"
   done
+}
+
+# Write the font folder that the desktop programs read their fonts from into $1 (`cargo xtask
+# font-folder`): the craft-fonts faces of CRAFT_FONTS_DIR and the assets/fonts faces other than
+# Source Sans 3 Regular. The folder is checked against the programs passed after the destination.
+# xtask builds for the host regardless of the package's target.
+write_font_folder() {
+  local path
+  for path in "$@"; do
+    shift
+    case "$path" in
+      /*) set -- "$@" "$path" ;;
+      *) set -- "$@" "$PWD/$path" ;;
+    esac
+  done
+  (cd "$ROOT" && env -u CARGO_BUILD_TARGET cargo run -q --locked -p xtask -- font-folder --packaged "$@")
 }
 
 # Portable SHA-256 of a file (prints just the hash).

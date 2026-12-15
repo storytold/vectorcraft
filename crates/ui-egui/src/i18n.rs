@@ -122,7 +122,7 @@ fn tags_cover(tags: &[&str], script: &str) -> bool {
 /// `crates/text/web-fonts.txt`) and fetches when its text needs one of their scripts, except those
 /// whose file failed to load ([`note_served_face`]).
 fn interface_face_scripts() -> Vec<&'static [&'static str]> {
-    configured_face_scripts(true, vectorcraft_text::CRAFT_FONTS, served_faces())
+    configured_face_scripts(true, &vectorcraft_text::CRAFT_FONTS, served_faces())
 }
 
 /// Catalog membership uses the declared faces, so a failure before the first lookup cannot
@@ -223,7 +223,7 @@ fn drawable_now() -> impl Fn(Lang) -> bool {
 /// lookup in its language.
 fn shared_cell() -> &'static Arc<I18n> {
     static SHARED: OnceLock<Arc<I18n>> = OnceLock::new();
-    SHARED.get_or_init(|| Arc::new(build_catalogs(cfg!(target_arch = "wasm32"), vectorcraft_text::CRAFT_FONTS, served_faces())))
+    SHARED.get_or_init(|| Arc::new(build_catalogs(cfg!(target_arch = "wasm32"), &vectorcraft_text::CRAFT_FONTS, served_faces())))
 }
 
 fn build_catalogs(web: bool, embedded: &[craft::ui::fonts::EmbeddedFace], served: &[craft::ui::fonts::ServedFace]) -> I18n {
