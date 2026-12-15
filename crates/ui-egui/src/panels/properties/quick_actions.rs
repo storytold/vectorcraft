@@ -20,7 +20,7 @@ use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
 use vectorcraft_engine::cmd::{selected_root_ids, selection_has_edit_points_target, selection_has_releasable_container};
-use vectorcraft_tools::builder::{is_live_paint, live_paint_takes};
+use vectorcraft_tools::builder::{has_live_paint_outline, is_live_paint, live_paint_takes};
 use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
 
 use crate::VectorcraftApp;
@@ -200,7 +200,7 @@ const SELECTION_TARGETS: &[(&str, Without, HasTarget)] = &[
                 .any(|item| matches!(item.paint(), vectorcraft_color::Paint::Pattern { .. }))
         })
     }),
-    ("object.createTrimMarks", Without::Runs, has_selected_objects),
+    ("object.createTrimMarks", Without::Runs, has_selected_roots),
     ("perspective.attach", Without::Fails, |app| {
         has_selected_roots(app) && app.session.active().is_some_and(|st| PerspectiveGrid::current(&st.doc).plane != Plane::None)
     }),
@@ -253,7 +253,7 @@ fn can_make_live_paint(app: &VectorcraftApp) -> bool {
     app.session.active().is_some_and(|st| {
         let nodes: Vec<_> = selected_root_ids(&app.session).into_iter().filter_map(|id| st.doc.node(id)).collect();
         let made_already = matches!(nodes.as_slice(), [only] if is_live_paint(only));
-        !nodes.is_empty() && !made_already && nodes.into_iter().all(live_paint_takes)
+        !made_already && nodes.iter().all(|n| live_paint_takes(n)) && nodes.into_iter().any(has_live_paint_outline)
     })
 }
 

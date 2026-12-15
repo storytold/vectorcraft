@@ -137,7 +137,7 @@ fn attach_to_active_plane_needs_a_plane() {
     assert!(shown(&mut app).iter().any(|action| action.id == attach && !action.enabled));
 }
 
-/// Attach to Active Plane and both Collect for Export choices need whole objects.
+/// Create Trim Marks, Attach to Active Plane, and both Collect for Export choices need whole objects.
 #[test]
 fn whole_object_actions_leave_out_dynamic_symbol_parts() {
     let mut app = new_app();
@@ -149,7 +149,7 @@ fn whole_object_actions_leave_out_dynamic_symbol_parts() {
     app.run("perspective.plane.set", json!({"plane": "right"})).unwrap();
     let collect = |multiple| items::current_id(&CommandRef::with_params("ui.collectForExport", json!({"multiple": multiple})).key());
     let [single, multiple] = [false, true].map(collect);
-    let commands = ["perspective.attach", single.as_str(), multiple.as_str()];
+    let commands = ["object.createTrimMarks", "perspective.attach", single.as_str(), multiple.as_str()];
 
     app.run("symbol.instance.selectPart", json!({"id": instance, "path": [0]})).unwrap();
     assert!(listed_of(&mut app, commands).is_empty());
@@ -778,6 +778,23 @@ fn live_paint_rows_follow_the_selection() {
     assert_eq!(listed_of(&mut app, live_paint), [""; 0]);
 }
 
+/// Live Paint › Make is listed for a plain path, and not for a guide selected alone, which it has no outline of.
+#[test]
+fn live_paint_make_needs_an_outline() {
+    let make = ["livePaint.make"];
+    let mut app = new_app();
+    app.run("view.guides.lock", json!({"locked": false})).unwrap();
+    let guide = rect(&mut app, 20.0);
+    app.run("select.set", json!({"ids": [guide]})).unwrap();
+    app.run("view.guides.make", json!({})).unwrap();
+    app.run("select.set", json!({"ids": [guide]})).unwrap();
+    assert!(listed_of(&mut app, make).is_empty());
+
+    let plain = rect(&mut app, 120.0);
+    app.run("select.set", json!({"ids": [plain]})).unwrap();
+    assert_eq!(listed_of(&mut app, make), make);
+}
+
 /// Merge Live Paint removed for a Live Paint group and a path is listed again, while two plain paths list no Merge.
 #[test]
 fn live_paint_merge_needs_a_live_paint_group() {
@@ -850,4 +867,21 @@ fn release_with_perspective_needs_an_attached_object() {
     app.run("perspective.release", json!({})).unwrap();
     assert_eq!(listed_of(&mut app, release), ["object.hide", "object.lock"]);
     assert!(shown(&mut app).iter().any(|action| action.id == "perspective.release" && !action.enabled));
+}
+
+/// Match Object and Edit Text are listed while the first selected object is type in perspective, as the commands take it.
+#[test]
+fn perspective_match_plane_and_edit_text_use_the_first_selected_object() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 800, "height": 600})).unwrap();
+    app.run("perspective.grid.preset", json!({"kind": 2})).unwrap();
+    let plain = rect(&mut app, 20.0);
+    let text = app.run("text.create", json!({"x": 430, "y": 400, "text": "HELLO", "size": 48})).unwrap()["id"].clone();
+    app.run("perspective.attach", json!({"ids": [text], "plane": "right"})).unwrap();
+
+    let commands = ["perspective.plane.matchObject", "perspective.editText"];
+    app.run("select.set", json!({"ids": [plain, text]})).unwrap();
+    assert!(listed_of(&mut app, commands).is_empty());
+    app.run("select.set", json!({"ids": [text, plain]})).unwrap();
+    assert_eq!(listed_of(&mut app, commands), commands);
 }

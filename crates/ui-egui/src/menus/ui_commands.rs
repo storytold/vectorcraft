@@ -1097,7 +1097,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         crate::panels::properties::quick_actions::RESET,
         "Reset Quick Actions",
         "",
-        "{kind?: multiple|path|group|type|image|blend|symbol|other} show the default Quick Actions again for `kind` (omitted or null: the kind of the selection), as Reset Quick Actions in the Properties panel menu does; an unknown kind, or no kind with nothing selected, is an error → {kind, reset} (`reset` false when the kind showed the default ones already)",
+        "{kind?: multiple|path|group|type|image|blend|symbol|other} show the default Quick Actions again for `kind` (omitted or null: the kind of the selection), as Reset Quick Actions in the Properties panel menu does; an unknown kind, or no kind with nothing selected, is an error → {kind, reset} (`reset` is true if a saved arrangement for that kind was removed)",
     ),
     (
         crate::panels::properties::quick_actions::LIST,
