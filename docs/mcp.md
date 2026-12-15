@@ -10299,7 +10299,17 @@ art, or the instance's own, paint onto it.
 `object.expand {object?, fill?, stroke?, gradient?, steps?}` (Object → Expand…) turns the selection into plain art in
 one undo step. `object` (on by default) turns the symbol instances in the selection without effects (on the instance
 or on its fills and strokes) and not in perspective, those in a placed document's art included, into their art as `symbol.breakLink` places it (the instances
-that art holds stay instances; a hidden or locked instance's art stays hidden or locked), outlines type, turns live shapes into paths and bakes effects; `stroke` (on)
+that art holds stay instances; a hidden or locked instance's art stays hidden or locked), outlines type, turns live shapes into paths, turns gradient meshes, those in blends, repeats and envelopes included,
+into groups of flat-colored pieces in their place in the stacking order (as `object.mesh.expand` does) and bakes effects.
+A mesh's perspective plane, Text Wrap and any effect that could not be baked stay on its group. The pieces are cut and
+colored as in SVG export. If the mesh has no see-through points, and neither it nor a group it is in has Text Wrap,
+each piece extends under later pieces, except across a fold, to keep the background from showing at their shared edges. Area type that wrapped
+around the mesh's bounding box wraps around the group's pieces after expansion, as it does around any group. A mesh in a
+blend that stays live (the steps of a blend of blends) stays a mesh. Mesh expansion makes at most 4,000,000 objects, and
+no more objects and anchor points than keep the document within the limits for opening a document (4,194,304
+objects and 33,554,432 anchor points, or 524,288 and 4,194,304 in the web build), counting its objects, the anchor
+points of its paths and the outlines area type wraps around. Past a limit, the whole Expand is an
+error that leaves the artwork unchanged. `stroke` (on)
 outlines strokes into filled paths, the stroked paths that baking effects leaves included (a group's own stroke among
 them, #3089); `fill` (on) expands gradient fills: with `gradient: "objects"` (the default) into
 `steps` (1–1000, default 255) solid objects (rectangles across a linear gradient, each from its band to the far end so
