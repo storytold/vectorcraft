@@ -56,8 +56,10 @@ use egui::{Context, TextureHandle, Ui};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{Document, ExportAsset};
+use vectorcraft_engine::cmd::FlattenerPreset;
 use vectorcraft_engine::cmd::fileio::{self, ArtboardPick, pdf};
 use vectorcraft_engine::cmd::params::drop_unread_row_options;
+use vectorcraft_pdf::PdfPreset;
 
 use super::screen_extended;
 use super::screen_formats::{self, PresetPick, SETTINGS};
@@ -248,9 +250,18 @@ pub fn open(app: &mut VectorcraftApp) {
         held: HeldAnswer::new(),
         extended: app.session.prefs.export_for_screens_extended,
         example: None,
+        example_fields: None,
         example_settings: None,
         example_path: None,
+        example_document: None,
+        example_export_inputs: None,
+        example_uses_clock: false,
+        example_uses_profiles: false,
+        example_time: None,
+        example_computed_at: None,
         example_changed: false,
+        #[cfg(test)]
+        example_computations: 0,
     };
     if let Some(dialogs) = app.dialogs() {
         dialogs.with(|host| host.open(dialog));
@@ -457,10 +468,14 @@ pub(super) fn folders(fields: &Map<String, Value>) -> &'static str {
     }
 }
 
+/// Whether the export settings contain a PDF row.
+fn has_pdf_row(settings: &Map<String, Value>) -> bool {
+    settings.get("formats").and_then(Value::as_array).is_some_and(|rows| rows.iter().any(is_pdf_row))
+}
+
 /// Export PDFs As applies to artboards (not Full Document) with a PDF row.
 fn pdfs_enabled(fields: &Map<String, Value>) -> bool {
-    let pdf = fields.get("formats").and_then(Value::as_array).is_some_and(|rows| rows.iter().any(is_pdf_row));
-    text(fields, "tab") != "assets" && pdf && text(fields, "select") != "full"
+    text(fields, "tab") != "assets" && has_pdf_row(fields) && text(fields, "select") != "full"
 }
 
 /// How many artboards or assets are chosen and how many files the export writes (0 while the
@@ -578,6 +593,16 @@ struct Shown {
     doc: Arc<Document>,
 }
 
+/// The saved presets, plug-in registry revision, and profile catalog generation that affect how
+/// `screen_first_file` resolves rows.
+struct ExampleExportInputs {
+    pdf_presets: Vec<PdfPreset>,
+    flattener_presets: Vec<FlattenerPreset>,
+    screen_export_presets: Vec<fileio::ScreenExportPreset>,
+    plugin_revision: u64,
+    profiles_generation: u64,
+}
+
 /// Export for Screens on the window's dialog host. OK files the fields; [`pump`] runs the export
 /// and refuses OK with the reason when it fails, so the dialog stays open on the same fields.
 pub(crate) struct ExportForScreensDialog {
@@ -612,15 +637,130 @@ pub(crate) struct ExportForScreensDialog {
     /// The first file the export writes, for the extended options' example ("" while the settings
     /// choose nothing to export), from the pump; `None` before the pump first made it.
     example: Option<String>,
+    /// The dialog fields from which `example_settings` was made.
+    example_fields: Option<Map<String, Value>>,
     /// The export settings `example` was made from (`None` while they choose nothing to export).
     example_settings: Option<Map<String, Value>>,
     /// The active document's saved path when the example was made.
     example_path: Option<String>,
+    /// The active document's uid and revision when the example was made.
+    example_document: Option<(u64, u64)>,
+    /// The export inputs when the example was made.
+    example_export_inputs: Option<ExampleExportInputs>,
+    /// The settings name the date or time and leave it to the export clock.
+    example_uses_clock: bool,
+    /// A PDF row can resolve an ICC profile from the installed catalog.
+    example_uses_profiles: bool,
+    /// The export clock's reading when a pattern used it.
+    example_time: Option<i64>,
+    /// The egui input time of the last computation. After one second, the next pass checks for untracked changes.
+    example_computed_at: Option<f64>,
     /// The example changed since the last pass, for the next pass to announce.
     example_changed: bool,
+    #[cfg(test)]
+    pub(super) example_computations: usize,
 }
 
 impl ExportForScreensDialog {
+    /// Refreshes the example when the settings, document, presets, plug-ins, profile catalog, or
+    /// filename clock change. Once a second has passed since the last computation, the next pass
+    /// also refreshes the example to pick up untracked changes such as installed ICC profiles.
+    fn update_example(&mut self, session: &vectorcraft_engine::Session, ctx: &Context) {
+        let active = session.active();
+        let document = active.map(|st| (st.uid, st.revision));
+        let path = active.and_then(|st| st.path.as_deref());
+        let document_changed = self.example_document != document;
+        let fields_changed = self.example_fields.as_ref() != Some(&self.fields);
+        let (settings_changed, previous_settings) = if document_changed || fields_changed {
+            let settings = settings_params(active.map(|st| &*st.doc), &self.fields).ok().map(|(p, _)| p);
+            let changed = self.example_settings != settings;
+            let previous = std::mem::replace(&mut self.example_settings, settings);
+            self.example_uses_clock = self
+                .example_settings
+                .as_ref()
+                .is_some_and(|p| p.get("date").is_none_or(Value::is_null) && fileio::screen_name_uses_clock(text(p, "name")));
+            self.example_uses_profiles = self.example_settings.as_ref().is_some_and(has_pdf_row);
+            (changed, previous)
+        } else {
+            (false, None)
+        };
+        if fields_changed {
+            self.example_fields = Some(self.fields.clone());
+        }
+        if self.example_uses_clock || self.example_uses_profiles {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
+        let time = if self.example_uses_clock { fileio::screen_naming_time(session) } else { None };
+        let prefs = &session.prefs;
+        let plugin_revision = vectorcraft_plugins::registry::revision();
+        let profiles_generation = vectorcraft_color::cms::profiles_generation();
+        let export_inputs_changed = self.example_export_inputs.as_ref().is_none_or(|saved| {
+            saved.plugin_revision != plugin_revision
+                || saved.profiles_generation != profiles_generation
+                || saved.pdf_presets != prefs.pdf_presets
+                || saved.flattener_presets != prefs.flattener_presets
+                || saved.screen_export_presets != prefs.screen_export_presets
+        });
+        if export_inputs_changed {
+            self.example_export_inputs = Some(ExampleExportInputs {
+                pdf_presets: prefs.pdf_presets.clone(),
+                flattener_presets: prefs.flattener_presets.clone(),
+                screen_export_presets: prefs.screen_export_presets.clone(),
+                plugin_revision,
+                profiles_generation,
+            });
+        }
+        let inputs_changed = settings_changed || self.example_path.as_deref() != path || document_changed || export_inputs_changed;
+        let clock_changed = self.example_time != time;
+        let now = ctx.input(|i| i.time);
+        let expired = self.example_computed_at.is_none_or(|last| now - last >= 1.0);
+        if !inputs_changed && !clock_changed && !expired {
+            return;
+        }
+
+        #[cfg(test)]
+        {
+            self.example_computations += 1;
+        }
+        let settings = self.example_settings.clone().map(Value::Object);
+        let first_file =
+            |settings: Option<&Value>, time| settings.and_then(|p| fileio::screen_first_file_at(session, p, time).ok()).unwrap_or_default();
+        let example = first_file(settings.as_ref(), time);
+        self.example_computed_at = Some(now);
+        // Announce a changed name after a tracked input change or when a refresh finds an untracked change.
+        // The first example and filename clock changes alone are silent.
+        if self.example.as_deref().unwrap_or_default() != example {
+            if let Some(previous) = self.example.as_deref().filter(|_| !example.is_empty()) {
+                self.example_changed |= if clock_changed
+                    && inputs_changed
+                    && let Some(previous_time) = self.example_time
+                {
+                    // Compare the new settings at the previous reading with the old name. If the settings changed,
+                    // also compare the old settings at the current reading with the new name.
+                    #[cfg(test)]
+                    {
+                        self.example_computations += 1;
+                    }
+                    if first_file(settings.as_ref(), Some(previous_time)) != previous {
+                        true
+                    } else if settings_changed {
+                        #[cfg(test)]
+                        {
+                            self.example_computations += 1;
+                        }
+                        first_file(previous_settings.map(Value::Object).as_ref(), time) != example
+                    } else {
+                        false
+                    }
+                } else {
+                    inputs_changed || !clock_changed
+                };
+            }
+            ctx.request_repaint();
+        }
+        (self.example, self.example_path, self.example_document, self.example_time) = (Some(example), path.map(str::to_owned), document, time);
+    }
+
     /// The saved and built-in format presets.
     fn preset_rows(&self) -> &[Value] {
         self.presets.as_array().map_or(&[], Vec::as_slice)
@@ -1175,36 +1315,23 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
     let pdf_presets = pdf::presets(&app.session);
     let saved = &app.session.prefs.screen_export_presets;
     let extended = app.session.prefs.export_for_screens_extended;
-    let Some((shown, shown_contents, pending, rename, filed, example_of)) = dialogs.with(|host| {
+    let Some((shown, shown_contents, pending, rename, filed)) = dialogs.with(|host| {
         let d = host.get_mut_by_id::<ExportForScreensDialog>(id)?;
         screen_formats::preset_list(&mut d.presets, saved);
         if d.pdf_presets != pdf_presets {
             d.pdf_presets = pdf_presets;
         }
-        d.extended = extended;
-        let wanted = extended.then(|| settings_params(d.doc.as_ref().map(|s| &*s.doc), &d.fields).ok().map(|(p, _)| p));
-        Some((d.doc.as_ref().map(|s| s.key), d.doc.as_ref().map(|s| (s.key.0, s.reverts)), d.pending.take(), d.rename.take(), d.held.take(), wanted))
+        if d.extended != extended {
+            d.extended = extended;
+            ctx.request_repaint();
+        }
+        if extended {
+            d.update_example(&app.session, ctx);
+        }
+        Some((d.doc.as_ref().map(|s| s.key), d.doc.as_ref().map(|s| (s.key.0, s.reverts)), d.pending.take(), d.rename.take(), d.held.take()))
     }) else {
         return;
     };
-    // The example is made each pass: the document's file name and the clock it may name change without an edit.
-    if let Some(settings) = example_of {
-        let path = app.session.active().and_then(|st| st.path.clone());
-        let example = settings.as_ref().and_then(|p| fileio::screen_first_file(&app.session, &Value::Object(p.clone())).ok()).unwrap_or_default();
-        dialogs.with(|host| {
-            if let Some(d) = host.get_mut_by_id::<ExportForScreensDialog>(id) {
-                // Announce a changed example when the settings or saved path changed. The first example and clock
-                // ticks are silent.
-                if d.example.as_ref().is_some_and(|shown| *shown != example) {
-                    d.example_changed |= !example.is_empty() && (d.example_settings != settings || d.example_path != path);
-                    ctx.request_repaint();
-                }
-                (d.example, d.example_settings, d.example_path) = (Some(example), settings, path);
-            }
-        });
-        // An example that names the time follows the clock while the window is idle.
-        ctx.request_repaint_after(std::time::Duration::from_secs(1));
-    }
     if shown != key {
         let (doc, thumbs) = document_view(app, ctx);
         dialogs.with(|host| {

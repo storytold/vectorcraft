@@ -460,6 +460,13 @@ struct Naming {
     single_pdf: bool,
 }
 
+/// The timestamp filename tokens use when the export settings supply no date.
+pub fn naming_time(s: &Session) -> Option<i64> {
+    use vectorcraft_doc::metadata::{now_unix, output_time_with_clock};
+
+    output_time_with_clock(|| s.recovery.host_time().or_else(now_unix))
+}
+
 impl Naming {
     /// The naming of params `o` for a document named `title`: its file's path, or its title before it is saved.
     fn of(o: &ScreenParams, title: &str, default_time: Option<i64>) -> Result<Self> {
@@ -486,10 +493,7 @@ impl Naming {
     }
 
     fn for_session(o: &ScreenParams, title: &str, s: &Session) -> Result<Self> {
-        use vectorcraft_doc::metadata::{now_unix, output_time_with_clock};
-
-        let clock = || s.recovery.host_time().or_else(now_unix);
-        Self::of(o, title, output_time_with_clock(clock))
+        Self::of(o, title, naming_time(s))
     }
 
     /// The sub-folder (`None` for the export folder itself) and the file name of the file row `r`
@@ -1530,6 +1534,11 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
 /// selection as one file, or the Full Document with no visible art.
 /// The Export for Screens dialog shows it on its Example line.
 pub fn first_file(s: &Session, p: &Value) -> Result<String> {
+    first_file_at(s, p, naming_time(s))
+}
+
+/// The first file with a sampled export clock reading. An explicit `date` in `p` still takes precedence.
+pub fn first_file_at(s: &Session, p: &Value, time: Option<i64>) -> Result<String> {
     let p = with_preset(s, p)?;
     let o = ScreenParams::of(&p)?;
     let rows = rows_of(s, &p, o.preset.as_deref())?;
@@ -1542,7 +1551,7 @@ pub fn first_file(s: &Session, p: &Value) -> Result<String> {
     if selection == Some(true) {
         selected = selected.into_iter().find(|id| export_crop(doc, &[*id]).is_some()).into_iter().collect();
     }
-    let naming = Naming::for_session(&o, st.path.as_deref().unwrap_or(&doc.title), s)?;
+    let naming = Naming::of(&o, st.path.as_deref().unwrap_or(&doc.title), time)?;
     let items = items(doc, &o, selection, &selected, &naming.filename, false, false)?;
     let (Some(item), Some(r)) = (items.first(), rows.first()) else { return Err(bad(C, "nothing to export")) };
     // Export PDFs As › Single file: a PDF row with several artboards writes one file named as the

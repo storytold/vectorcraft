@@ -3,9 +3,12 @@
 //! preference is off, and with it on Export Preset with Save and Delete, Folders, Insert, Start at,
 //! the example file name and the format rows' Preset list.
 
-use craft::ui::contract::Role;
+use std::time::Duration;
+
+use craft::ui::{contract::Role, dialog::dialog_id};
 use serde_json::{Value, json};
 
+use super::export_for_screens::{ExportForScreensDialog, KIND};
 use super::tests_export;
 use super::tests_screens::files_under;
 use crate::VectorcraftApp;
@@ -57,6 +60,12 @@ fn type_field(panel: &mut Panel, name: &str, role: Role, text: &str) {
 /// The example line's text, when the dialog shows one.
 fn example(panel: &Panel) -> Option<String> {
     panel.texts().into_iter().map(|(t, _)| t).find(|t| t.starts_with("Example: "))
+}
+
+/// How many times the dialog computed its example.
+fn example_computations(panel: &Panel) -> usize {
+    let dialogs = panel.app().dialogs().unwrap();
+    dialogs.with(|host| host.get_mut_by_id::<ExportForScreensDialog>(dialog_id(KIND)).unwrap().example_computations)
 }
 
 /// A temporary export folder for `tag`, empty.
@@ -241,6 +250,167 @@ fn the_example_follows_the_document_file_name() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn the_example_reuses_its_result_until_the_settings_change() {
+    let _steady = vectorcraft_plugins::steady::steady_plugins();
+    let mut panel = panel(true);
+    set(&panel, "name", json!("<filename>-####"));
+    panel.frame();
+    panel.frame();
+    let before = example(&panel).unwrap();
+    let computed = example_computations(&panel);
+
+    panel.frame();
+    panel.frame();
+    assert_eq!(example_computations(&panel), computed, "unchanged inputs reuse the example");
+
+    set(&panel, "prefix", json!("Proof-"));
+    panel.frame();
+    panel.frame();
+    assert_ne!(example(&panel).unwrap(), before);
+    assert!(example_computations(&panel) > computed, "changed settings refresh the example");
+}
+
+#[test]
+fn the_idle_example_checks_for_installed_profiles_with_a_pdf_row() {
+    let panel = panel(true);
+    set(&panel, "name", json!("<filename>-####"));
+    let ctx = panel.ctx();
+    let (repaint, repaints) = std::sync::mpsc::channel();
+    ctx.set_repaint_observer(move |request| {
+        if !request.delay.is_zero() {
+            let _ = repaint.send(request.delay);
+        }
+    });
+    // Pump the dialog without drawing widgets, whose own repaint requests are unrelated to the example.
+    let frame = || {
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| super::export_for_screens::pump(&mut panel.app(), ui.ctx()));
+        repaints.try_iter().min()
+    };
+
+    set(&panel, "formats", json!([{"format": "pdf", "scale": "1x", "suffix": ""}]));
+    let _ = frame();
+    let delay = frame();
+    assert!(delay.is_some_and(|delay| delay <= Duration::from_secs(1)), "the PDF example wakes an idle window: {delay:?}");
+
+    set(&panel, "formats", json!([{"format": "png", "scale": "1x", "suffix": ""}]));
+    let _ = frame();
+    assert_eq!(frame(), None, "the PNG example leaves the window idle");
+}
+
+#[test]
+fn the_example_refreshes_when_its_cache_expires() {
+    // Keep other tests' plug-in and profile changes out of the computation count.
+    if !crate::testing::in_own_process("dialogs::tests_screens_extended::the_example_refreshes_when_its_cache_expires") {
+        return;
+    }
+    let mut panel = panel(true);
+    panel.frame();
+    let before = example(&panel).unwrap();
+    let computed = example_computations(&panel);
+
+    panel.advance(0.5);
+    panel.frame();
+    assert_eq!(example_computations(&panel), computed, "a fresh example is reused");
+
+    panel.advance(0.75);
+    panel.frame();
+    assert_eq!(example_computations(&panel), computed + 1, "expiry refreshes the example with the same inputs");
+    assert!(!panel.announces(&before), "expiry alone is silent");
+
+    panel.advance(0.5);
+    panel.frame();
+    assert_eq!(example_computations(&panel), computed + 1, "the refreshed example is reused");
+    assert_eq!(example(&panel).as_deref(), Some(before.as_str()));
+    assert!(!panel.announces(&before), "an unchanged example is silent after a refresh");
+}
+
+#[test]
+fn a_clock_tick_announces_only_when_the_edit_changes_the_example_name() {
+    if !crate::testing::in_own_process_without_env(
+        "dialogs::tests_screens_extended::a_clock_tick_announces_only_when_the_edit_changes_the_example_name",
+        &["SOURCE_DATE_EPOCH"],
+    ) {
+        return;
+    }
+    let mut panel = panel(true);
+    let clock = std::sync::Arc::new(vectorcraft_engine::cmd::recovery::MemoryStore::without_locks());
+    let time = 1_023_235_201;
+    clock.set_now(time);
+    panel.app().session.recovery.set_store(clock.clone());
+    set(&panel, "name", json!("<artboard>-<time>"));
+    set(&panel, "subfolders", json!(false));
+    panel.frame();
+    panel.frame();
+    let before = example(&panel).unwrap();
+
+    panel.app().run("shape.ellipse", json!({"x": 10, "y": 8, "width": 5, "height": 5})).unwrap();
+    clock.set_now(time + 1);
+    panel.frame();
+    if example(&panel).as_deref() == Some(before.as_str()) {
+        panel.frame();
+    }
+    let ticked = example(&panel).unwrap();
+    assert_ne!(ticked, before, "the example shows the new time");
+    assert!(!panel.announces(&ticked), "an artwork edit and a clock tick are silent when only the time changes the name");
+
+    panel.app().run("artboard.rename", json!({"index": 0, "name": "Cover"})).unwrap();
+    clock.set_now(time + 2);
+    panel.frame();
+    if example(&panel).as_deref() == Some(ticked.as_str()) {
+        panel.frame();
+    }
+    let renamed = example(&panel).unwrap();
+    assert!(renamed.starts_with("Example: Cover-"));
+    assert!(panel.announces(&renamed), "a rename on a clock tick still announces the new example");
+
+    let proof_time = 1_023_267_909; // 09:05:09 UTC
+    clock.set_now(proof_time);
+    set(&panel, "name", json!("Proof-<hh>"));
+    panel.frame();
+    panel.frame();
+    assert_eq!(example(&panel).as_deref(), Some("Example: Proof-09.png"));
+
+    set(&panel, "name", json!("Proof-<ss>"));
+    clock.set_now(proof_time + 1);
+    let seconds = "Example: Proof-10.png";
+    panel.frame();
+    if example(&panel).as_deref() != Some(seconds) {
+        panel.frame();
+    }
+    assert_eq!(example(&panel).as_deref(), Some(seconds));
+    assert!(panel.announces(seconds), "the new pattern changes the name at the current reading");
+
+    set(&panel, "includeBleed", json!(true));
+    clock.set_now(proof_time + 2);
+    let ticked = "Example: Proof-11.png";
+    panel.frame();
+    if example(&panel).as_deref() != Some(ticked) {
+        panel.frame();
+    }
+    assert_eq!(example(&panel).as_deref(), Some(ticked));
+    assert!(!panel.announces(ticked), "a bleed setting edit is silent when only the time changes the name");
+}
+
+#[test]
+fn renaming_the_first_artboard_announces_the_new_example() {
+    let mut panel = panel(true);
+    set(&panel, "name", json!("<artboard>"));
+    set(&panel, "subfolders", json!(false));
+    panel.frame();
+    panel.frame();
+    assert_eq!(example(&panel).as_deref(), Some("Example: Artboard 1.png"));
+
+    panel.app().run("artboard.rename", json!({"index": 0, "name": "Cover"})).unwrap();
+    let renamed = "Example: Cover.png";
+    panel.frame();
+    if example(&panel).as_deref() != Some(renamed) {
+        panel.frame();
+    }
+    assert_eq!(example(&panel).as_deref(), Some(renamed));
+    assert!(panel.announces(renamed), "the frame showing the renamed artboard's example announces it");
+}
+
 /// A single-file PDF of both artboards is named after the document in the example, as the export names it.
 #[test]
 fn the_example_names_a_single_file_pdf_after_the_document() {
@@ -252,6 +422,82 @@ fn the_example_names_a_single_file_pdf_after_the_document() {
     panel.frame();
     panel.frame();
     assert_eq!(example(&panel), Some(format!("Example: {title}.pdf")));
+}
+
+#[test]
+fn deleting_a_saved_pdf_preset_clears_the_example() {
+    let mut panel = panel(true);
+    panel.app().session.execute("pdf.preset.save", &json!({"name": "Proof"})).unwrap();
+    set(&panel, "formats", json!([{"format": "pdf", "scale": "1x", "suffix": "", "preset": "Proof"}]));
+    panel.frame();
+    panel.frame();
+    assert!(example(&panel).is_some_and(|line| line.ends_with(".pdf")));
+
+    panel.app().session.execute("pdf.preset.delete", &json!({"name": "Proof"})).unwrap();
+    panel.frame();
+    panel.frame();
+    assert_eq!(example(&panel), None, "the PDF row's preset no longer exists");
+}
+
+#[test]
+fn replacing_a_saved_pdf_preset_with_incompatible_settings_clears_the_example() {
+    let mut panel = panel(true);
+    panel.app().session.execute("pdf.preset.save", &json!({"name": "Proof", "compatibility": "1.7"})).unwrap();
+    set(&panel, "formats", json!([{"format": "pdf", "scale": "1x", "suffix": "", "preset": "Proof", "createLayers": true}]));
+    panel.frame();
+    panel.frame();
+    assert!(example(&panel).is_some_and(|line| line.ends_with(".pdf")));
+
+    panel.app().session.execute("pdf.preset.save", &json!({"name": "Proof", "preset": "PDF/X-1a:2001"})).unwrap();
+    panel.frame();
+    panel.frame();
+    assert_eq!(example(&panel), None, "PDF/X-1a refuses the row's createLayers option");
+}
+
+#[test]
+fn removing_a_pdf_preset_destination_clears_the_example() {
+    if !crate::testing::in_own_process("dialogs::tests_screens_extended::removing_a_pdf_preset_destination_clears_the_example") {
+        return;
+    }
+    let name = "Screens Proof CMYK";
+    let dir = vectorcraft_testkit::TempDir::new("screens-example-profile");
+    let path = dir.join("proof.icc");
+    std::fs::write(&path, crate::testing::named_cmyk_profile(name)).unwrap();
+    let mut panel = panel(true);
+    assert_eq!(panel.app().run("color.loadProfile", json!({"path": path.to_str().unwrap()})).unwrap()["name"], name);
+    let preset = json!({"name": "Proof", "output": {"conversion": "destination", "destination": name}});
+    panel.app().session.execute("pdf.preset.save", &preset).unwrap();
+    set(&panel, "formats", json!([{"format": "pdf", "scale": "1x", "suffix": "", "preset": "Proof"}]));
+    panel.frame();
+    panel.frame();
+    assert!(example(&panel).is_some_and(|line| line.ends_with(".pdf")));
+
+    let revision = panel.app().session.active().unwrap().revision;
+    panel.app().run("color.removeProfile", json!({"name": name})).unwrap();
+    assert_eq!(panel.app().session.active().unwrap().revision, revision, "the profile is used only by the preset");
+    panel.frame();
+    panel.frame();
+    assert_eq!(example(&panel), None, "the PDF row's destination profile no longer exists");
+}
+
+#[test]
+fn removing_an_exporter_plugin_clears_the_example() {
+    use vectorcraft_plugins::wat as tpl;
+
+    let mut panel = panel(true);
+    let id = "test.ui.screens.example";
+    let wasm = wat::parse_str(tpl::returning(&tpl::exporter(id, r#"["tse"]"#, "{}"), r#"{"dataBase64":"SGk="}"#)).unwrap();
+    panel.app().run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm)})).unwrap();
+    set(&panel, "formats", json!([{"format": format!("plugin.{id}"), "scale": "1x", "suffix": ""}]));
+    panel.frame();
+    panel.frame();
+    let installed = example(&panel);
+
+    panel.app().run("plugin.remove", json!({"id": id})).unwrap();
+    panel.frame();
+    panel.frame();
+    assert!(installed.is_some_and(|line| line.ends_with(".tse")));
+    assert_eq!(example(&panel), None, "the row's exporter is no longer registered");
 }
 
 /// Start at takes whole numbers from 0 to 999,999; a larger number is held to the largest.
