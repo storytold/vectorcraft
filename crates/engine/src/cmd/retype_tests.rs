@@ -3131,6 +3131,82 @@ fn an_image_holding_its_own_pixels_is_read_from_them() {
     assert_eq!(r["texts"], json!(["Type"]), "{r}");
 }
 
+/// The family of [`mirrored_letter_font`].
+const MIRRORED_LETTER_FAMILY: &str = "Retype Mirrored Crowd";
+
+/// A face of `count` glyphs, each `letter` (in document space, y down) turned by another angle and
+/// mirrored, mapped to the Yi syllables from U+A000 on (private-use characters are not matched). A
+/// mirror image is no turn of the letter, so none of them fits it, and each is exactly as close to
+/// it in proportion.
+fn mirrored_letter_font(letter: &kurbo::BezPath, count: usize) -> Vec<u8> {
+    use kurbo::{Affine, Shape};
+    let bb = letter.bounding_box();
+    // Written y down where the font is y up: each glyph is the letter mirrored top to bottom.
+    let at = Affine::translate((350.0, 350.0)) * Affine::scale(600.0 / bb.height()) * Affine::translate(-bb.center().to_vec2());
+    let glyphs: Vec<vectorcraft_text::FileGlyph> = (0..count)
+        .map(|i| vectorcraft_text::FileGlyph {
+            ch: char::from_u32(0xA000 + i as u32).unwrap(),
+            outline: Affine::rotate_about(std::f64::consts::TAU * i as f64 / count as f64, kurbo::Point::new(350.0, 350.0)) * at * letter.clone(),
+            advance: 700.0,
+        })
+        .collect();
+    let info = vectorcraft_text::FileFontInfo {
+        family: MIRRORED_LETTER_FAMILY.into(),
+        style: "Regular".into(),
+        postscript: "RetypeMirroredCrowd-Regular".into(),
+        ascent: 900.0,
+        descent: -200.0,
+        fs_type: None,
+    };
+    vectorcraft_text::build_file_font(&info, &glyphs).unwrap()
+}
+
+#[test]
+fn a_traced_letter_whose_closest_outlines_are_all_other_faces_glyphs_is_matched_in_its_neighbors_face() {
+    use kurbo::Shape;
+    let mut s = session();
+    let (img, _) = lettering(&mut s, json!({"x": 40, "y": 100, "text": "Type", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
+    let threshold = super::image::threshold_param("type.retype", &json!({})).unwrap();
+    let (mut letters, ..) = super::retype_pieces(&s.doc().unwrap().doc, &[NodeId(img)], Some(threshold)).unwrap();
+    letters.sort_by(|a, b| a.path.bounding_box().x0.total_cmp(&b.path.bounding_box().x0));
+    assert_eq!(letters.len(), 4, "T, y, p and e");
+    let y = letters[1].path.clone();
+    let db = vectorcraft_text::FontDb::global();
+    // The crowd has more outlines close to the y than near matching can compare.
+    db.add_font(mirrored_letter_font(&y, 320));
+    let (crowd, source) = (db.face(MIRRORED_LETTER_FAMILY, "Regular").unwrap(), db.face("Source Sans 3", "Regular").unwrap());
+    let tolerance = super::image::DEFAULT_TOLERANCE;
+    let (keys, near) = super::lookup_keys(letters.iter().map(|pc| (&pc.path, &[][..])), tolerance);
+    let build = |faces| vectorcraft_text::retype::RetypeIndex::build_near(db, faces, &keys, &near);
+    let index = build(vec![source.clone(), crowd]);
+    let groups = vec![vec![]; letters.len()];
+    let mut found = super::match_pieces(&letters, &groups, &[&index], 0.0, tolerance);
+    assert!(found[1].is_empty(), "the y matches nothing in the first index");
+    let build_shared = |faces, near: &[vectorcraft_text::retype::NearKey]| {
+        vectorcraft_text::retype::RetypeIndex::build_near(db, faces, &std::collections::BTreeSet::new(), near)
+    };
+    let rescued = super::matched_in_shared_faces(&letters, &mut found, build_shared, 0.0, tolerance);
+    assert!(
+        rescued.contains(&1) && found[1].iter().flatten().any(|m| m.face.id() == source.id() && m.ch == 'y'),
+        "shared-face matching finds the Source Sans 3 y"
+    );
+    // The T, p and e are glyphs of Source Sans 3, so the y is looked for among its glyphs too. Both
+    // families are named, so both are among the faces compared first, whatever else is loaded.
+    let r = s.execute("type.retype", &json!({"installed": false, "fonts": ["Source Sans 3", MIRRORED_LETTER_FAMILY]})).unwrap();
+    assert_eq!(r["texts"], json!(["Type"]), "{r}");
+    assert_eq!((r["unmatched"].clone(), r["imageLettersUnmatched"].clone()), (json!([]), json!(0)), "{r}");
+
+    letters[2].path = kurbo::BezPath::new();
+    letters[2].image = None;
+    for i in 0..9 {
+        let x = f64::from(i) * 10.0;
+        letters[2].path.extend(kurbo::Rect::new(x, 0.0, x + 5.0, 5.0).to_path(0.1).iter());
+    }
+    found[2].clear();
+    let rescued = super::matched_in_shared_faces(&letters[1..3], &mut found[1..3], |_, _| panic!("unexpected index build"), tolerance, tolerance);
+    assert!(rescued.is_empty());
+}
+
 #[test]
 fn an_image_whose_pixels_are_missing_or_unreadable_stops_the_command_and_changes_nothing() {
     for bytes in [None, Some(vec![0x89, b'P', b'N', b'G', 0, 1, 2, 3])] {

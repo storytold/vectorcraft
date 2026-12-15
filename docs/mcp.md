@@ -16817,9 +16817,17 @@ comparison per contour and one more, and comparing its outline with one of at mo
 as one per element of its outline; past them, the glyphs not yet ranked or compared are left out. Those 256 outlines
 can all be glyphs of other fonts drawn alike (a period or a dot): a shape matched whole, whose matches are all near
 matches in other fonts than that of the line before it, is also compared with the glyphs of the 256 outlines of that
-line's font closest to it in proportion when it does not join the line, and joins the line when one of them fits. A
-shape with an exact match, a shape split into several glyphs, a shape that matches no glyph at all and a shape after an
-unmatched shape are not compared again. It looks glyphs up for at most 1,024 distinct shapes and runs per command: every selected shape first, in
+line's font closest to it in proportion when it does not join the line, and joins the line when one of them fits.
+Retype skips this retry in the preceding line's font for a shape with an exact match, a shape split into several
+glyphs, or a shape after an unmatched shape. After the font search, Retype retries unmatched shapes with a positive
+tolerance. It compares each eligible shape as a whole with the glyphs of the 256 outlines closest to it in each of
+up to 4 fonts. It ranks those fonts the same way it ranks fonts for a line. It skips shapes that cannot be looked up
+for near matches, including those with more than 8 contours. Retype indexes those fonts separately using up to
+1,024 distinct near keys from eligible unmatched shapes.
+The index has its own budget of 2 billion point comparisons, and each comparison of a shape with one of the fonts
+takes at most 50 million. A shape with a match from this pass can join the preceding line in that line's font when
+its glyph fits there. It can also start a new line after an unmatched shape, using the highest-ranked font it matches.
+Outside this retry, Retype looks glyphs up for at most 1,024 distinct shapes and runs per command: every selected shape first, in
 selection order, then the runs of groups of the compound paths. With letters of a selected image, the outlines and the
 letters each keep up to 512 of them when both have more, and either takes the room the other leaves. Glyphs close only to the shapes and runs past that
 limit are not looked up. At most 262,144 glyphs are drawn to check whether they could near match, and at most 32,768
