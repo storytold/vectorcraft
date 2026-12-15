@@ -1,3 +1,8 @@
+use std::cell::Cell;
+
+use vectorcraft_doc::cancel;
+use vectorcraft_doc::depth::with_deep_stack;
+
 use super::cid::drawn_paths;
 use super::state::Builder;
 use super::{
@@ -56,6 +61,69 @@ thread_local! {
 #[cfg(test)]
 pub(super) fn max_objects() -> usize {
     TEST_MAX_OBJECTS.with(std::cell::Cell::get)
+}
+
+/// The step name an import of more than one page reports through
+/// [`vectorcraft_doc::cancel::progress`]: `(pages read, pages picked)`, before the visibility scan,
+/// before each remaining page, and after the last page.
+pub const PAGE_STEP: &str = "pdf page";
+
+thread_local! {
+    static IMPORTING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks the thread as importing until the work returns or unwinds.
+struct Importing(bool);
+
+impl Importing {
+    fn enter() -> Self {
+        Self(IMPORTING.replace(true))
+    }
+}
+
+impl Drop for Importing {
+    fn drop(&mut self) {
+        IMPORTING.set(self.0);
+    }
+}
+
+/// Run `read` on a deep stack ([`with_deep_stack`]) with the calling thread and the worker marked
+/// as importing. An import that starts while another one is under way keeps the cancel token and
+/// reports no steps, so only the pages of the outermost file are counted.
+fn import_on_deep_stack(read: impl Fn() -> Result<ImportReport, PdfError> + Sync) -> Result<ImportReport, PdfError> {
+    cancel::check().map_err(|_| PdfError::Cancelled)?;
+    let importing = Importing::enter();
+    let run = || {
+        with_deep_stack(|| {
+            let _importing = Importing::enter();
+            read()
+        })
+    };
+    let result = if importing.0 { cancel::quiet(run) } else { run() };
+    cancel::check().map_err(|_| PdfError::Cancelled)?;
+    result
+}
+
+/// Reports `done` of `total` pages read as [`PAGE_STEP`] when there is more than one page.
+/// Returns `Err(Cancelled)` if the import is cancelled before or during the report.
+/// Opening a PDF's pages as links takes the same steps.
+pub fn page_step(done: usize, total: usize) -> Result<(), PdfError> {
+    let importing = Importing::enter();
+    report_page(done, if importing.0 { 0 } else { total })
+}
+
+fn report_page(done: usize, total: usize) -> Result<(), PdfError> {
+    cancel::check().map_err(|_| PdfError::Cancelled)?;
+    if total > 1 {
+        cancel::progress(done as u64, total as u64, PAGE_STEP);
+        cancel::check().map_err(|_| PdfError::Cancelled)?;
+    }
+    Ok(())
+}
+
+fn report_page_start(done: usize, total: usize) -> Result<(), PdfError> {
+    // The visibility check already reports zero, but the first page still checks cancellation.
+    if done == 0 { cancel::check().map_err(|_| PdfError::Cancelled) } else { report_page(done, total) }
 }
 
 /// Stands for the group of art whose group couldn't be told (see [`Builder::unsure`]): it goes
@@ -217,13 +285,13 @@ pub fn holds_outlines(doc: &Document) -> bool {
 pub fn import_with_report(bytes: &[u8], opts: &ImportOptions) -> Result<ImportReport, PdfError> {
     // The interpreter draws forms, patterns, glyphs and masks inside one another by recursion, in
     // large stack frames: it caps that (50 deep), and gets room for the cap whatever thread asks.
-    vectorcraft_doc::depth::with_deep_stack(|| read(bytes, opts))
+    import_on_deep_stack(|| read(bytes, opts))
 }
 
 /// [`import_with_report`] of `opened`, the PDF `bytes` already read and checked
 /// ([`crate::open_pdf`] with `opts`' password), so the file isn't read again.
 pub fn import_opened(bytes: &[u8], opened: &crate::Opened, opts: &ImportOptions) -> Result<ImportReport, PdfError> {
-    vectorcraft_doc::depth::with_deep_stack(|| read_opened(bytes, opts, &crate::pages::open_options(), &opened.pdf))
+    import_on_deep_stack(|| read_opened(bytes, opts, &crate::pages::open_options(), &opened.pdf))
 }
 
 /// [`import_with_report`] on the thread that asks.
@@ -233,7 +301,7 @@ pub(crate) fn read(bytes: &[u8], opts: &ImportOptions) -> Result<ImportReport, P
 
 #[cfg(test)]
 pub(crate) fn import_with_reader_options(bytes: &[u8], opts: &ImportOptions, reader: &craft::pdf::OpenOptions) -> Result<ImportReport, PdfError> {
-    vectorcraft_doc::depth::with_deep_stack(|| read_with_reader_options(bytes, opts, reader))
+    import_on_deep_stack(|| read_with_reader_options(bytes, opts, reader))
 }
 
 fn read_with_reader_options(bytes: &[u8], opts: &ImportOptions, reader: &craft::pdf::OpenOptions) -> Result<ImportReport, PdfError> {
@@ -313,6 +381,14 @@ fn widest_bleed<'p, 'd: 'p>(pages: impl Iterator<Item = &'p craft::pdf::syntax::
     })
 }
 
+/// Returns cancellation in place of a page error if the token is raised during the read.
+fn page_read_result<T>(result: Result<T, PdfError>) -> Result<T, PdfError> {
+    result.or_else(|error| {
+        cancel::check().map_err(|_| PdfError::Cancelled)?;
+        Err(error)
+    })
+}
+
 /// [`read_with_reader_options`] of `original`, the PDF `bytes` read with `reader`.
 fn read_opened(
     bytes: &[u8],
@@ -373,6 +449,7 @@ fn read_opened(
     let [_, _, bleed_left, bleed_right] = doc.setup.bleed;
     let spacing = opts.artboard_gap + bleed_left + bleed_right;
     for (i, &number) in picked.iter().enumerate() {
+        report_page_start(i, picked.len())?;
         let Some(page) = pages.get(number) else { continue };
         // The chosen box sits at (x, 0); the page draws round it.
         let (init, frame) = crate::pages::frame(page, opts.crop);
@@ -392,7 +469,7 @@ fn read_opened(
         let scan = scan_page(page, &mut ocgs, all_on, &mut b.fonts, pdf.decode_limits().max_decoded_stream());
         #[cfg(any(test, feature = "read-count"))]
         note_work(bytes, 0, crate::import_scan::FORM_CONTENT_WALKED.take());
-        let mut scan = scan?;
+        let mut scan = page_read_result(scan)?;
         // The walk's ink names pick between spaces of inks that look the same to the interpreter. A
         // page keeps them only when it uses such an ink and the interpreter draws as many paths
         // there as the walk counts.
@@ -413,9 +490,9 @@ fn read_opened(
         // import stops on this page or a later one.
         #[cfg(any(test, feature = "read-count"))]
         note_work(bytes, b.function_budget.take_spent(), 0);
-        drawn.map_err(|e| PdfError::Parse(e.to_string()))?;
+        page_read_result(drawn.map_err(|e| PdfError::Parse(e.to_string())))?;
         if incomplete.load(Ordering::Relaxed) {
-            return Err(crate::import_scan::incomplete_content());
+            return page_read_result(Err(crate::import_scan::incomplete_content()));
         }
         let mut parts = b.end_page();
         // A PDF-compatible `.ai` (the editor's private data next to the PDF art).
@@ -510,6 +587,7 @@ fn read_opened(
             }
         }
     }
+    report_page(picked.len(), picked.len())?;
     if only_text && !art_boxes {
         return Err(PdfError::PlaceholderOnly);
     }
@@ -655,18 +733,27 @@ fn reopen_with_groups_on(
     ocgs: &mut Ocgs,
     route: bool,
 ) -> Result<(Option<craft::pdf::syntax::Pdf>, bool, Vec<String>), PdfError> {
+    report_page(0, picked.len())?;
     // An update can recover hidden layers when every visibility change can be routed to
     // a document layer. Keep the original configuration when reopening would change other art.
     let hide = route && ocgs.skips_any();
     let mut visibility_changes = false;
     if hide {
         for page in picked.iter().filter_map(|&n| original.pages().get(n)) {
-            visibility_changes |= reopen_changes_visibility(page, ocgs, opts.crop, original.decode_limits().max_decoded_stream())?;
+            // This walk of the pages reports no steps of its own; Cancel stops it between pages.
+            cancel::check().map_err(|_| PdfError::Cancelled)?;
+            let read = reopen_changes_visibility(page, ocgs, opts.crop, original.decode_limits().max_decoded_stream());
+            #[cfg(test)]
+            if let Some(token) = tests::CANCEL_VISIBILITY_READ.take() {
+                token.cancel();
+            }
+            visibility_changes |= page_read_result(read)?;
             if visibility_changes {
                 break;
             }
         }
     }
+    cancel::check().map_err(|_| PdfError::Cancelled)?;
     let turned_on = (hide && !visibility_changes)
         .then(|| all_on(bytes, original))
         .flatten()
@@ -756,5 +843,82 @@ fn stack_groups(slots: &mut [Slot], order: &[usize]) {
         if let Some(s) = slots.get_mut(i) {
             *s = Slot::Group(g);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf, pdf_with_catalog};
+
+    use super::*;
+
+    thread_local! {
+        // Raises the token before the visibility read returns its result to the importer.
+        pub(super) static CANCEL_VISIBILITY_READ: Cell<Option<cancel::CancelToken>> = const { Cell::new(None) };
+    }
+
+    #[test]
+    fn a_cancelled_import_returns_cancellation_for_malformed_bytes() {
+        let bytes = b"not a pdf";
+        let token = cancel::CancelToken::new();
+        let result = cancel::scope(&token, None, || import(bytes));
+        assert!(matches!(result, Err(error) if error != PdfError::Cancelled));
+
+        token.cancel();
+        let result = cancel::scope(&token, None, || import(bytes));
+        assert!(matches!(result, Err(PdfError::Cancelled)));
+    }
+
+    #[test]
+    fn a_completed_read_returns_cancellation_when_the_token_is_raised() {
+        let bytes = pdf(&[PdfPage::new(200.0, 100.0, "0 0 1 rg 10 10 20 20 re f")], None);
+        let token = cancel::CancelToken::new();
+        let result = cancel::scope(&token, None, || {
+            import_on_deep_stack(|| {
+                let report = read(&bytes, &ImportOptions::default()).unwrap();
+                token.cancel();
+                Ok(report)
+            })
+        });
+        assert!(matches!(result, Err(PdfError::Cancelled)));
+    }
+
+    #[test]
+    fn a_failed_visibility_read_returns_cancellation_when_the_token_is_raised() {
+        let group = first_extra(1);
+        let catalog = format!("/OCProperties << /OCGs [{group} 0 R] /D << /OFF [{group} 0 R] >> >>");
+        let page = PdfPage::new(200.0, 100.0, "0 0 1 rg 10 10 20 20 re f (unfinished");
+        let bytes = pdf_with_catalog(&[page], &["<< /Type /OCG /Name (Hidden) >>"], &catalog, None);
+        let opened = crate::open_pdf(&bytes, None).unwrap();
+        let opts = ImportOptions::default();
+        let reader = crate::pages::open_options();
+        let read = || {
+            let mut ocgs = Ocgs::read(&opened.pdf);
+            assert!(ocgs.skips_any());
+            reopen_with_groups_on(&bytes, &opts, &reader, &opened.pdf, &[0], &mut ocgs, true)
+        };
+        assert!(matches!(read(), Err(PdfError::Parse(_))));
+
+        let token = cancel::CancelToken::new();
+        CANCEL_VISIBILITY_READ.set(Some(token.clone()));
+        assert!(matches!(cancel::scope(&token, None, read), Err(PdfError::Cancelled)));
+    }
+
+    #[test]
+    fn a_failed_page_read_returns_cancellation_when_the_token_is_raised() {
+        let bytes = pdf(&[PdfPage::new(200.0, 100.0, "0 0 1 rg 10 10 20 20 re f (unfinished")], None);
+        let opened = crate::open_pdf(&bytes, None).unwrap();
+        let token = cancel::CancelToken::new();
+        cancel::scope(&token, None, || {
+            let pdf = &opened.pdf;
+            let read = || scan_page(&pdf.pages()[0], &mut Ocgs::read(pdf), false, &mut HashMap::new(), pdf.decode_limits().max_decoded_stream());
+            assert!(matches!(page_read_result(read()), Err(PdfError::Parse(_))));
+
+            let failed = read();
+            assert!(matches!(&failed, Err(PdfError::Parse(_))));
+            // Raise the token after the scan and before the reader propagates the error.
+            token.cancel();
+            assert!(matches!(page_read_result(failed), Err(PdfError::Cancelled)));
+        });
     }
 }
