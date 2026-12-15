@@ -1,5 +1,5 @@
 use super::envelope::{EnvelopeOptions, PreserveShape, expand_envelope};
-use super::mesh::GradientMesh;
+use super::mesh::{GradientMesh, MeshPiece};
 use super::warp::map_nonlinear;
 use super::{
     Affine, Appearance, AppearanceItem, Arc, Color, FillLayer, ImageObject, Node, NodeId, NodeKind, Paint, PathData, Point, Rect, SubPath, Vec2,
@@ -407,11 +407,16 @@ pub fn is_drawn_live(n: &Node) -> bool {
 }
 
 /// Mesh tessellation as flat-filled paths (no stroke): each patch cut `n`×`n`, its quads joined
-/// where the colour hardly changes ([`GradientMesh::pieces`]).
+/// where the color hardly changes ([`GradientMesh::pieces`]).
 pub fn mesh_quad_nodes(m: &GradientMesh, n: usize) -> Vec<Node> {
+    mesh_piece_nodes(m, m.pieces(n))
+}
+
+/// Turn the mesh pieces into filled paths and carry over their source inks.
+pub fn mesh_piece_nodes(m: &GradientMesh, pieces: Vec<MeshPiece>) -> Vec<Node> {
     let mut patch = None;
     let mut sources = None;
-    m.pieces(n)
+    pieces
         .into_iter()
         .map(|q| {
             // Pieces of one patch share attribution, including after envelopes move them.
@@ -479,7 +484,11 @@ pub fn expanded_group(n: &Node, outline: Outliner) -> Node {
 /// [`expanded_group`] with [`Hooks`].
 pub fn expanded_group_hooks(n: &Node, hooks: Hooks) -> Node {
     let _generating = Generating::enter();
-    let mut expanded = expand_live_hooks(n, hooks);
+    expanded_group_with_children(n, expand_live_hooks(n, hooks))
+}
+
+/// Group the expanded children and carry over the original object's attributes.
+pub fn expanded_group_with_children(n: &Node, mut expanded: Vec<Node>) -> Node {
     let mut g = if matches!(&n.kind, NodeKind::Repeat(r) if matches!(&r.kind, crate::RepeatKind::Repeater(grid) if grid.clipped))
         && expanded.len() == 1
         && expanded[0].clips()

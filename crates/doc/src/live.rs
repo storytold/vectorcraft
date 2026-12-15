@@ -59,7 +59,8 @@ pub use envelope::{
 };
 pub use expand::{
     Hooks, MAX_GENERATED, Outliner, PatternTiles, affine_near, expand_deep, expand_deep_hooks, expand_live, expand_live_hooks, expand_live_with,
-    expanded_group, expanded_group_hooks, is_drawn_live, is_live, mesh_quad_nodes, mesh_warp_cost, mesh_warp_image, subtree_has_live,
+    expanded_group, expanded_group_hooks, expanded_group_with_children, is_drawn_live, is_live, mesh_piece_nodes, mesh_quad_nodes, mesh_warp_cost,
+    mesh_warp_image, subtree_has_live,
 };
 pub(crate) use expand::{max_outset, mesh_warp_image_with};
 #[cfg(test)]
@@ -1368,6 +1369,63 @@ mod tests {
         assert!(tints.iter().any(|t| *t < 0.2) && tints.iter().any(|t| *t > 0.8), "{tints:?}");
         m.points.pop();
         assert!(m.pieces(8).is_empty(), "invalid meshes produce no pieces");
+    }
+
+    #[test]
+    fn opaque_mesh_pieces_overlap_across_patches_without_changing_paint() {
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let mut m = GradientMesh::for_path(&square, 1, 2, Color::rgb(1.0, 0.0, 0.0), MeshAppearance::Flat, 0.0).unwrap();
+        for row in 0..=1 {
+            let i = m.idx(row, 0);
+            m.points[i].color = Color::rgb(0.0, 0.0, 1.0);
+        }
+        let plain = m.pieces(8);
+        let overlapping = m.overlapping_pieces(8);
+        assert_eq!(plain.len(), overlapping.len());
+        for (a, b) in plain.iter().zip(&overlapping) {
+            assert_eq!((a.patch, &a.paint, a.opacity), (b.patch, &b.paint, b.opacity));
+        }
+        let bounds = |p: &MeshPiece| p.pts.iter().copied().fold(Rect::from_points(p.pts[0], p.pts[0]), |r, pt| r.union_pt(pt));
+        let (first, extended) = (bounds(&plain[0]), bounds(&overlapping[0]));
+        assert!(extended.x1 > first.x1 && extended.y1 > first.y1);
+        let patch_end = plain.iter().position(|p| p.patch == (0, 1)).unwrap() - 1;
+        assert!(bounds(&overlapping[patch_end]).x1 > bounds(&plain[patch_end]).x1);
+        let mesh = m.bounds().unwrap().inflate(1e-9, 1e-9);
+        assert!(overlapping.iter().flat_map(|p| &p.pts).all(|p| mesh.contains(*p)));
+    }
+
+    /// A fold between two patches: the piece on its near side does not reach across it.
+    #[test]
+    fn an_opaque_mesh_piece_keeps_its_outline_at_a_fold() {
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let mut m = GradientMesh::for_path(&square, 1, 2, Color::rgb(1.0, 0.0, 0.0), MeshAppearance::Flat, 0.0).unwrap();
+        let (flat, flat_reach) = (m.pieces(8), m.overlapping_pieces(8));
+        assert_ne!(flat[0].pts, flat_reach[0].pts, "without a fold the first patch reaches under the second");
+        // The right side of the second patch moves left of its first, so that patch turns the other way.
+        for row in 0..=1 {
+            let i = m.idx(row, 2);
+            m.points[i].p.x -= 80.0;
+            for h in &mut m.points[i].handles {
+                h.x = -h.x;
+            }
+            let i = m.idx(row, 1);
+            for h in &mut m.points[i].handles {
+                h.x = -h.x.abs();
+            }
+        }
+        let (plain, reach) = (m.pieces(8), m.overlapping_pieces(8));
+        let first = plain.iter().position(|p| p.patch == (0, 1)).unwrap() - 1;
+        assert_eq!(plain[first].pts, reach[first].pts);
+    }
+
+    #[test]
+    fn a_see_through_mesh_point_keeps_the_plain_piece_outlines() {
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let mut m = GradientMesh::for_path(&square, 1, 2, Color::rgb(1.0, 0.0, 0.0), MeshAppearance::Flat, 0.0).unwrap();
+        m.points[0].opacity = 0.5;
+        let plain = m.pieces(8);
+        assert!(plain.len() > 2);
+        assert_eq!(m.overlapping_pieces(8), plain);
     }
 
     /// Ink-loss provenance belongs to each patch, follows geometry, and is never saved.

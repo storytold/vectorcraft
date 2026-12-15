@@ -309,7 +309,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand Gradient Mesh",
             ["Object"],
             None,
-            "{} replace the selected meshes by groups of flat-coloured pieces → {ids}",
+            "{} replace the selected meshes by groups of flat-colored pieces that keep the meshes' effects and other object attributes (perspective plane, text wrap). The command makes at most 4,000,000 objects, and no more objects and anchor points than keep the document's layers within the limits for opening a document (4,194,304 and 33,554,432, or 524,288 and 4,194,304 in the web build). Past a limit it is an error and nothing is expanded → {ids}",
             has_mesh,
             mesh_expand
         ),
