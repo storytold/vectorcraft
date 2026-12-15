@@ -1,7 +1,7 @@
 use crate::cmd::{bad, fileio};
 pub use crate::font_design::Letters;
 pub use crate::font_import::MAX_FONT_IMPORT_BYTES;
-pub use crate::font_opentype::{Features, GlyphMetrics};
+pub use crate::font_opentype::{Features, GlyphMetrics, Style};
 use craft_geom::{Affine, BezPath, FillRule, PathData, Shape};
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
@@ -31,11 +31,34 @@ impl ttf_parser::OutlineBuilder for Pen {
     }
 }
 
+fn proof_instance(
+    face: &mut ttf_parser::Face<'_>,
+    hb: &harfrust::FontRef<'_>,
+    letters: &Letters,
+    features: &Features,
+) -> Result<harfrust::ShaperInstance, String> {
+    let mut set_variation = |tag: &[u8; 4], value| face.set_variation(ttf_parser::Tag::from_bytes(tag), value).ok_or("A variation axis is missing.");
+    if !letters.plan.masters.is_empty() {
+        let weight = f32::from(features.preview_weight);
+        let coordinate = ((weight - 400.) * 16384. / 500.).round();
+        let weight = if (400. ..900.).contains(&weight) && weight > 400. { 400. + (coordinate + 0.25) * 500. / 16384. } else { weight };
+        set_variation(b"wght", weight)?;
+    }
+    if features.width_axis {
+        set_variation(b"wdth", f32::from(features.preview_width))?;
+    }
+    if features.slant_axis {
+        set_variation(b"slnt", f32::from(features.preview_slant))?;
+    }
+    // Use the outline parser's normalized coordinates in axis order for shaping, too.
+    let coords = face.variation_coordinates().iter().map(|coord| harfrust::NormalizedCoord::from_bits(coord.get()));
+    Ok(harfrust::ShaperInstance::from_coords(hb, coords))
+}
+
 pub fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features) -> Result<tiny_skia::Pixmap, String> {
     let mut face = ttf_parser::Face::parse(bytes, 0).map_err(|e| e.to_string())?;
-    if !letters.plan.masters.is_empty() {
-        face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), f32::from(features.preview_weight)).ok_or("The weight axis is missing.")?;
-    }
+    let hb = harfrust::FontRef::from_index(bytes, 0).map_err(|e| e.to_string())?;
+    let instance = proof_instance(&mut face, &hb, letters, features)?;
     let mut image = tiny_skia::Pixmap::new(840, 180).ok_or("Cannot allocate the preview.")?;
     image.fill(tiny_skia::Color::WHITE);
     let mut x = 0.;
@@ -44,10 +67,8 @@ pub fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features)
     let bounds = face.global_bounding_box();
     let mut top = f32::from(bounds.y_max.max(face.ascender()));
     let mut bottom = f32::from(bounds.y_min.min(face.descender()));
-    let hb = harfrust::FontRef::from_index(bytes, 0).map_err(|e| e.to_string())?;
     let data = harfrust::ShaperData::new(&hb);
-    let weight = harfrust::ShaperInstance::from_variations(&hb, [(harfrust::Tag::new(b"wght"), f32::from(features.preview_weight))]);
-    let shaper = data.shaper(&hb).instance(Some(&weight)).build();
+    let shaper = data.shaper(&hb).instance(Some(&instance)).build();
     let text: String = sample.chars().take(80).collect();
     let layers: std::collections::BTreeMap<_, _> =
         letters.plan.layers.iter().filter_map(|(ch, colors)| Some((face.glyph_index(*ch)?.0, colors))).collect();
@@ -401,7 +422,7 @@ fn map_artboards(
         let mut used = sampled.clone();
         if !features.glyph_metrics.is_empty() {
             let masters = features.metric_masters()?;
-            let helpers: String = used.chars().filter(|ch| features.glyph_metrics.contains_key(ch)).filter_map(|ch| masters.get(&ch)).collect();
+            let helpers: String = used.chars().filter(|ch| features.glyph_metrics.contains_key(ch)).filter_map(|ch| masters.get(&ch)).flatten().collect();
             used.push_str(&helpers);
         }
         boards.retain(|(ch, _, _)| used.contains(*ch));
@@ -906,6 +927,30 @@ mod tests {
             face.outline_glyph(glyph, &mut pen).ok_or("Missing outline")?;
             let left = pen.0.finish().ok_or("Empty outline")?.bounds().left();
             assert_eq!(left, 30., "the outline of {character} at weight {weight}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn proof_shaping_and_outlines_share_width_and_slant_coordinates() -> Result<(), String> {
+        let rect = Rect::new(20., 0., 420., 700.).to_path(0.1);
+        let mut letters = Letters::from([('A', (rect, 500))]);
+        let mut features = Features { width_axis: true, slant_axis: true, ..Default::default() };
+        features.apply(&mut letters)?;
+        let bytes = export(&letters, "Proof Axes", "", "ttf")?;
+        let hb = harfrust::FontRef::from_index(&bytes, 0).map_err(|e| e.to_string())?;
+        let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
+
+        for (width, slant) in [(78, -11), (100, 0), (75, -12), (99, -1)] {
+            features.preview_width = width;
+            features.preview_slant = slant;
+            let instance = proof_instance(&mut face, &hb, &letters, &features)?;
+            let outlines: Vec<_> = face.variation_coordinates().iter().map(|coord| coord.get()).collect();
+            assert_eq!(outlines.len(), 2);
+            // HarfRust represents an all-default instance with no coordinate entries.
+            let coords = instance.coords();
+            let shaping = if coords.is_empty() { vec![0; outlines.len()] } else { coords.iter().map(|coord| coord.to_bits()).collect() };
+            assert_eq!(outlines, shaping, "proof width {width}, slant {slant}");
         }
         Ok(())
     }

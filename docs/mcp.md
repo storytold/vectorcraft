@@ -183,6 +183,34 @@ An import stores `features.trueTypeBearings` so the other export formats
 can preserve the same horizontal placement. TrueType measures from the stored
 points of the glyph. CFF measures from the visible edge of its outline.
 
+### Family styles and named weights
+
+Use the same **Family** for related drawings. Choose **Regular**, **Italic**,
+**Bold**, or **Bold Italic** under **Family style** in each drawing before
+export. The style sets the exported names and metadata. Draw the outlines
+for that style on its glyph artboards.
+Set `features.italicAngle` to a whole number of degrees from -45 to 45 for an
+italic style. Use a negative angle for right-leaning outlines. SVG and UFOZ
+store the angle as font metadata. Binary font exports also set the caret slope.
+
+For a variable weight font, use Regular or Italic and add named instances
+from 401 to 900. These names identify positions between the regular and
+heavy drawings. Pass `features.style` as `regular`, `italic`, `bold`,
+or `boldItalic`. Use `features.weightInstances` to map weight values to
+names, as in `{"500":"Medium","700":"Bold","900":"Black"}`.
+Use `features.intermediateMasters` to assign additional compatible drawings
+at up to eight weights from 401 to 899. For example, `{"650":"A=C"}`
+sets C as the 650-weight drawing for A. A also needs a heavy master at
+900. All drawings for A require matching converted TrueType points.
+
+Enable **Width axis** to condense the base outlines and advances from 100%
+to 75%. Enable **Slant axis** to shear upright base outlines from 0 to
+-12 degrees. Both axes can accompany variable weight. They adjust the
+interpolated weight outlines. Kerning adjustments keep their font-unit
+values across all axis positions. Export these fonts as TTF, WOFF
+or WOFF2. The `features` object accepts `widthAxis`, `slantAxis`,
+`previewWidth` and `previewSlant`.
+
 ### OpenType features
 
 Open **OpenType features** in **Create Font** or pass a `features` object to
@@ -1157,6 +1185,17 @@ ends the wait, so the sampler can be shown again. The BSDs and headless sessions
 | `agent_folders` | `{}` | Where VectorCraft opens and saves files for this session: `{read_folder, write_folder}`, each a path or `null`. In the open window, the agent folders the window enforces: those of Preferences › AI Integrations (`Documents/ArtCraft/Agents/VectorCraft` for an empty one), or `null` for both when a saved folder can't be used (a deleted folder, a file) and the window refuses every file (a window from before `agent.folders` was added answers with the saved folders, even one it can't use); in a headless session started for agents, the folders it was confined to (`read_folders` / `write_folders` list them all when a kind has several); a session started without automation roots answers `unrestricted: true`. An app reached with the deprecated `--connect` answers an error: its own `--automation-*-root` flags, if any, confine it. |
 
 For `ui.dialog.*`, until the next pass closes a dialog whose OK the app accepted, it is unreachable: `"top"` names the dialog under it; with no other dialog open, `"top"` goes to Preferences when it is open, otherwise to an open Simplify or Smooth strip. Confirming or canceling a dialog it was opened from, directly or through other dialogs, is refused without setting any fields. A dialog under it that it was not opened from can still be confirmed or canceled.
+
+When a Preferences button opens Eyedropper, Pathfinder, Perspective Grid, Pixel Snapping or Snap to Glyph Options,
+`ui.inspect` lists the options dialog last in `dialogs`, and `ui.dialog.fields` still shows the Preferences draft.
+Use the options dialog's `id` or `"top"` with `ui.dialog.set`, `ui.dialog.confirm` or `ui.dialog.cancel`.
+`answer_dialog` edits and answers the options dialog while it is on top. Requests that would edit or answer
+Preferences return an error until the options dialog closes, including after it accepts OK. If the form or its
+command refuses OK, the call returns an error and the options dialog stays open. A successful OK applies the
+options immediately. The fields it changes replace any staged values for those fields, including a pending
+Reset All Preferences. OK or Apply in Preferences saves the remaining staged fields in each group. Later changes
+to fields applied by the options dialog stay in effect. Cancel in Preferences leaves the options already applied
+in effect.
 
 For example, create editable Japanese area type with the engine's vertical writing mode:
 
@@ -2217,7 +2256,7 @@ are compared with the first page only. An artboard, or the page of an EPS's edit
 a point of its page's is compared on an area of the page's size. A file whose editing data is for a page of another
 size opens the same way, and its warning gives both sizes in points, with the scale of the editing data's page to the
 file's page (1:10 for a tenth of its size) when their sides are in proportion.
-Type in a font a PDF embeds and this machine lacks is drawn in glyphs built from the file's own, kept with the document (#4568); `embeddedFonts: false` (default `true`) sets it in the fallback font with the missing-font warning instead, as before. Preferences › File Handling › Use fonts embedded in imported PDFs (`pdfImportEmbeddedFonts`, on by default) is the choice `document.open` and `file.place` take when they give none; a call's own `embeddedFonts` wins. With `textAs: "outlines"` a `.ai` file whose type shows opens from its PDF content, which has the type's outlines. A PDF
+Type in a font a PDF embeds and this machine lacks is drawn in glyphs built from the file's own, kept with the document (#4568); `embeddedFonts: false` (default `true`) sets it in the fallback font with the missing-font warning instead, as before. Preferences › File Handling › Use Fonts Embedded in Imported PDFs (`pdfImportEmbeddedFonts`, on by default) is the choice `document.open` and `file.place` take when they give none; a call's own `embeddedFonts` wins. With `textAs: "outlines"` a `.ai` file whose type shows opens from its PDF content, which has the type's outlines. A PDF
 With `textAs: "outlines"` a `.ai` file whose type shows opens from its PDF content, which has the type's outlines. A PDF
 saved with Illustrator's editing data holds it in `AIPDFPrivateData` streams and opens from it as a `.ai` file does.
 
@@ -2281,6 +2320,29 @@ open in RGB so each draw keeps its transfer function. Images whose soft mask dec
 the decoded path, leaving color unpreblending to the decoder. Ordinary masks still preserve supported inks. In a file with a CMYK
 `/GTS_PDFX` output intent, a DeviceCMYK image carries the output intent's profile, except where it is drawn with a
 `/DefaultCMYK` in the resources in scope. Placing a CMYK TIFF keeps it CMYK too.
+A DeviceN image of one process plate and one spot ink can open as one separated image. The plates follow the file's order,
+the spot ink becomes a global spot swatch, and a supported gray soft mask becomes an opacity mask.
+Import requires a four-entry DeviceN space with a DeviceCMYK alternate and an unfiltered calculator function that copies
+each ink into its own CMYK channels. Images can have up to 4,194,304 pixels with unfiltered or ASCIIHex-encoded 8-bit
+samples. A soft mask must use DeviceGray and match the image's dimensions. The image and mask dictionaries must omit
+entries such as Decode, Interpolate, and Intent. The draw needs full fill opacity, normal blending, and no graphics-state
+soft mask, fill overprint, or isolated or knockout group.
+The file must be unencrypted, with a classic cross-reference table of up to 1,024 entries and a file size of up to 8 MiB.
+Incremental updates, output intents, DefaultCMYK or DefaultGray spaces, and transfer functions prevent plate preservation.
+The spot ink must have a single definition. Duplicate definitions can specify the same DeviceCMYK alternate directly or
+through an indirect object if the colorant order and tint function reference match.
+Editable placement copies an embedded image's spot swatch and gives conflicting plates a free name. An embedded plate
+without a source swatch keeps its stored process color. Repeated placement can reuse the renamed TIFF and pattern definition.
+Aliases include a fingerprint when the source name needs shortening or could be a prefix left by older shortening rules.
+Placement and paste can reuse an ordinary numbered alias when its full source name fits and identifies the plate.
+Linked images keep their original plates. Renaming the swatch of an embedded separated image also renames its plate.
+The new name must be free of process plates, plates used by current or restorable artwork, and active linked plate
+mappings, including mappings on missing links. The image must have its own embedded pixels.
+Placing the original TIFF file again uses the plate names from that file. When the importer identifies a mixed DeviceN
+image whose plates it cannot retain, it reports a warning and uses the alternate appearance if it can decode the image.
+A bounded scan checks named image spaces in visible tiling cell content, luminosity masks, and Type 3 glyph procedures.
+The scan follows the encoded Type 3 procedure in the resources in scope when the glyph is shown. It checks a luminosity
+mask in the resources captured when the mask was set, once paint uses that mask.
 Masked gray and RGB JPEGs keep their compressed image data when their color space and decode settings allow it.
 DeviceGray and DeviceRGB JPEGs retain embedded profiles with or without a mask. By default, export keeps valid profiles
 supported by the PDF compatibility setting. Don't Include Profiles removes the profile and its JPEG segments; PDF/X-1a omits the profile
@@ -2340,7 +2402,7 @@ links, and a linked place dims the choice: a linked page shows the file's own te
 text choice it was opened with (its `warnings` include the notes of reading the file, as `document.open` gives them),
 until the document is saved; a recovered document keeps that choice. When a PDF read from its PDF content with its
 text as type misses fonts, the app's Missing Fonts dialog says that it can open with its text as outlines, which keep
-the shapes of the fonts it embeds, and names the PDF Text preference (field `pdfOutlines`). A PDF that carries an
+the shapes of the fonts it embeds, and names the Import PDF Text As preference (field `pdfOutlines`). A PDF that carries an
 editor's copy of its art or a VectorCraft document, and a document opened with `linkPages`, do not show this line. Lines wrapped in a frame (each wrapped line ending in a space, sharing a left
 edge, font and leading) come back as one area type object, left aligned or justified, where laying it out breaks the
 lines where the file does; a stroke written as each glyph's outline stroked is the type object's stroke; glyphs set
@@ -2348,7 +2410,10 @@ apart by gaps wider than a space keep their places. Strokes stay live strokes (w
 an object written as a fill and then a stroke of the same outline is one path with both. Optional content groups (the
 layers of PDF and PDF-compatible `.ai` files) become layers with their name, visibility (the default configuration's,
 or a view state that is off), print state and lock, nested as sublayers the way the file's layer order nests them, stacked as the pages mark them
-(layers with no art come in empty); art that is off comes in as a hidden layer. Art outside them goes to a layer per page (except the opaque white page a `.ai`
+(layers with no art come in empty); art that is off comes in as a hidden layer. When the layers cannot keep that art
+hidden and the other art showing, for example when a visible layer's group draws inside art that is off or takes a clip
+around it, or a hidden layer takes a clip around art that shows, the art that is off is left out and the import warns
+that the art of hidden layers was left out. Art outside them goes to a layer per page (except the opaque white page a `.ai`
 paints under its layers, which isn't art). `layers: false` gives one layer per page of only what shows:
 
 ```json
@@ -12139,8 +12204,8 @@ more after it, or that starts with a tab or a carriage return, starts with an ap
 ```
 
 A tool or command can also have a hold shortcut: a key that types a character (a letter, a digit or a punctuation
-key), alone or with Shift. Space and the backtick key cannot be hold shortcuts, and neither can a key with Cmd, Ctrl or
-Alt. Hold shortcuts act only while the preference `holdShortcuts` is on; it is off by default, and Edit › Keyboard
+key), alone or with Alt, Shift or both. Space and the backtick key cannot be hold shortcuts, and neither can a key with
+Cmd or Ctrl. Hold shortcuts act only while the preference `holdShortcuts` is on; it is off by default, and Edit › Keyboard
 Shortcuts shows it as the Hold Shortcuts checkbox, with a ? button that explains it. While it is off, the dialog shows
 no Hold column and every key runs on its press. While it is on, the dialog shows a Hold column and the Hold Shortcut
 Delay (`keyHoldDelay`, 0.2 to 1.0 s, 0.35 s by default; VectorCraft's own values). Preferences › General › Mouse, Trackpad and Keyboard
@@ -12507,11 +12572,19 @@ Pixel Preview draws its own pixel raster, which requires a document pixel larger
 within the display's texture limit; off, placed and embedded bitmaps drawn larger than their pixels show each pixel
 as a hard-edged square. Both preferences also cover images inside pattern tiles and placed documents. An image marked
 pixelated is never softened.
-`pdfTextAs` (Preferences › File Handling › PDF Text, `text` by default; `text` or `outlines`): what the text of a PDF
+`pdfTextAs` (Preferences › File Handling › Import PDF Text As, `text` by default; `text` or `outlines`): what the text of a PDF
 the user opens or places embedded in the app, or that `file.place` run in the app places embedded, becomes when no
 `textAs` is given: the app sends it as `textAsDefault` (see `document.open`).
 `disableAutoAddDelete` (off by default): on, the Pen no longer adds or deletes an anchor when a click lands on a
 segment or an anchor of a selected path.
+`regularWidthTabTitles` (Preferences › User Interface › Document Tabs › Regular-Width Tab Titles, off by default).
+On builds that embed the condensed tab-title face from craft-fonts, turn on this setting to draw standard-size tab
+titles in the semibold label face and widen the tabs to fit. It applies when Large Tabs (`largeTabs`) is off.
+Web builds and desktop builds without the face already use the semibold label face and hide the Preferences row.
+There `prefs.set` still stores the value without changing tab titles. Its reply adds `warnings: [<message>]` beside
+the values whenever `regularWidthTabTitles` is among the keys set. `prefs.list` adds the same array to that preference's
+row. On those builds, `prefs.import` gives the same warning when the file sets `regularWidthTabTitles` to true.
+Import Preferences… in the Preferences window shows that warning in the status bar.
 
 `monitorProfileDisplay` (Preferences › User Interface › Canvas › Use Monitor Profile for Canvas, on by default; desktop app)
 converts the canvas from sRGB into the ICC profile of the display that shows most of the main window, as the last
@@ -12797,7 +12870,7 @@ Guides off, this drag leaves a 70 × 50 and a 90 × 50 copy and the 110 × 70 re
   Type → Font menus label a family by its native-language name when the font has one. `text.fontList` and
   `text.setStyle {font}` always use the English (canonical) family name; a document may still name a font by any of
   its aliases (`ヒラギノ角ゴシック` resolves to Hiragino Sans).
-- `fontSamplesOnWhite` (off by default): Preferences › Type › Show samples on white. On, every font menu (the
+- `fontSamplesOnWhite` (off by default): Preferences › Type › Show Samples on White. On, every font menu (the
   Character panel, Control bar, Properties panel, Glyphs panel, the Composite Fonts and Dimension Tool Options dialogs, and Type → Font
   in the in-window menu bar) draws each family's sample in dark type on a white area in every interface brightness. In
   a menu row the white area leaves 2 pt above and below it, where a highlighted row's color shows; the names and the
@@ -12998,6 +13071,14 @@ first; no spaces), stored back as the object name.
 `typeSizeIncrement`, `baselineShiftIncrement`) with `measure: "general"|"type"`; they are kept in points and also take
 a string with a unit. Unit names: `Points`, `Picas`, `Inches`, `Millimeters`, `Centimeters`, `Pixels`, `Feet & Inches`,
 `Meters`, `Yards`, `Feet` (the preferences use `points`, `picas`, … `feetInches`, `meters`, `yards`, `feet`).
+`renderThreads` is -1 for automatic (one worker thread fewer than the cores VectorCraft may use, at most 8, or the count
+`VECTORCRAFT_RENDER_THREADS` gives when it is set), 0 for no worker threads, or 1 to 64 worker threads; the dialog
+shows -1 as Performance › Automatic Render Threads, a box over the field. Preferences reads the automatic count when
+the dialog opens and again when you clear the box to set a manual count. Clearing the box and checking it again before
+OK or Apply leaves Render Threads as it was, including any count set by a command while the dialog was open, unless you
+already changed the row in the dialog, for example with Reset Section. The box is not a dialog field of its own:
+`ui.dialog.set` sets `renderThreads` to -1 or a count.
+The web version always renders without worker threads, whatever `renderThreads` holds.
 `edit.preferences {category?}` opens the Preferences dialog (`preferences`) with its search field focused. Its
 `__search` field (`ui.dialog.set`) holds the search text. The category list shows pages whose title or keywords match
 or that have a matching visible row. A row matches on its label, keywords, key, help text, or tooltip. A row's keywords
@@ -13047,8 +13128,9 @@ holds every preference `prefs.list` lists and the `eyedropper`, `perspectiveWidg
 `pixelSnap` groups. It leaves out the folder preferences (`fontsFolder`, `pluginsFolder`, `scratchPrimary`, `scratchSecondary`,
 `recoveryFolder`, `templatesFolder`) and saved presets. An export over 1 MB, the most `prefs.import` reads, is an error and writes nothing.
 `prefs.import {path | data}` applies such a file and replies `{imported}`, the number of preferences it
-set. It checks every value first, as `prefs.set` does: a file over 1 MB, malformed JSON, another `format`, a newer
-`version`, an empty `prefs`, an unknown preference, a value of the wrong type or out of range, or a folder preference
+set. The reply also has `warnings?: [string]` when the file sets `regularWidthTabTitles` to true on a build without
+the condensed tab-title face. It checks every value first, as `prefs.set` does: a file over 1 MB, malformed JSON,
+another `format`, a newer `version`, an empty `prefs`, an unknown preference, a value of the wrong type or out of range, or a folder preference
 is an error, and nothing changes. For `scratchPrimary` and `scratchSecondary` only a folder is an error: an empty
 value and the choices `Startup` and `None` are read. Preferences the file leaves out keep their values. An import leaves the open
 document's units as they are, records no undo step, and is saved with the other preferences. An open Preferences
@@ -13139,8 +13221,8 @@ document current, and its tool keeps its state; closing the current document mak
 current, or the one before it when it was the last tab. In the desktop app a modified document comes to the front first,
 to ask whether to save it.
 `window.arrange.tile` (Window › Arrange › Tile) shows every open document in its own pane, edge to edge in the document
-area, in a grid of as many columns as the square root of the number of windows, rounded up, and fits each document to
-its pane. Each view of a document counts as a window (see `window.newWindow` below). With fewer than two windows open it
+area, in a grid of as many columns as the square root of the number of windows, rounded up, filled column by column in
+tab order, and fits each document to its pane. Each view of a document counts as a window (see `window.newWindow` below). With fewer than two windows open it
 leaves the view, `tiled` and the layout as they are. It returns
 `{tiled, panes, layout}`. `window.arrange.tile {layout}` picks another layout, as the other Tile items of Window ›
 Arrange do: `grid` (the default), `vertical` (Tile All
@@ -14832,13 +14914,16 @@ See [Production Preflight](production-preflight.md) for the panel and coverage l
 
 File → Print lays the job out as a print-ready PDF, in which each page is a sheet of the chosen paper. The desktop app
 sends the PDF to the system's print service, and the web build opens the browser's print dialog on it. With PDF File
-picked as the printer, File → Print saves the PDF instead (see Printing). Headless, `file.print {settings?, path?}` →
-`{pages, path | dataBase64, bytes, warnings}`; `print.preview {settings?}`
-answers what it would print without writing it: `{pages (copies included), sheets: [{artboard, tile?, ink?, width,
+picked as the printer, File → Print saves the PDF instead (see Printing). Headless, `file.print {settings?, path?, format?}`
+returns `{pages, format, path | dataBase64, bytes, warnings}`. The reply from `print.preview {settings?, format?}`
+describes the layout without writing a file. It contains `{pages (copies included), sheets: [{artboard, tile?, ink?, width,
 height, orientation, scale}] (one copy, in order), tiles: [{artboard, columns, rows, printed, tiles}] (document
 space), inks: [{name, spot, print, frequency, angle}] (the plates), documentInks: [{name, spot, print, frequency,
 angle, convertToProcess?}] (every ink of the document, the spot inks printing as process included), warnings,
-settings}`. `print.setup {settings?}` saves the
+settings, layout: {settings, imageable}}`. Set `format` to `postscript` for PostScript setting notes. The default is `pdf`.
+The preview's `layout.settings` records the resolved paper settings,
+and `layout.imageable` records the unprintable edges (`[left, top, right, bottom]` in points on the upright paper,
+or null when the margin applies). Preview artwork and marks use this same paper. `print.setup {settings?}` saves the
 settings with the document (one undo step, kept in the native file as `print_setup`) and keeps their paper (`media`,
 `width`, `height`) in the preferences, where the Print dialog reads it for a document never set up; both other commands start from
 the saved settings, or from a print preset's with `preset` (see Print presets), with `settings` over them (`null` keeps
@@ -14917,9 +15002,9 @@ prints. The warnings also give the ids of the area type and type on a path that 
 (objects of the document only, not type in the art of symbols, patterns, brushes, opacity masks or placed documents;
 see [Fitting area type](#fitting-area-type-auto-size-shrink-text-to-fit-overflow)). The warnings of `file.print`
 and `print.preview` list what the job leaves out of the document or prints differently first (art outside the
-imageable area, type in a fallback font, transparency flattened for PostScript). The notes on the options follow: an
-option not applied or applied another way, such as halftone screens, a fixed flatness or copies per sheet that don't
-fit. Each kind keeps the order it is given in.
+imageable area or type in a fallback font). Only the PostScript writer reports when it flattens transparency.
+Notes on settings follow. They describe an option not applied or applied another way, including halftone screens,
+fixed flatness, and copies per sheet that don't fit. Each kind keeps the order it is given in.
 
 ```json
 {"name":"run_command","arguments":{"command":"print.setup","params":{"settings":{"media":"a4","scaling":"fit","marks":{"trim":true}}}}}
@@ -16189,11 +16274,14 @@ current ones): the copies, artboards, paper, orientation, placement, scaling and
 bleed, composite or separations output, graphics and colour management options of File › Print. The paper it keeps
 (`media`, `width`, `height`) is also kept in the preferences: File › Print opens on it for a document with no print
 settings of its own, such as a new document or an opened PDF or SVG. `print.preview
-{settings?}` lays the job out without printing: `pages`, then one copy's `sheets`, each with its page size, scale, the
-`transform` from the document onto the page (pt, y down), the document `area` it prints, its `trim` box on the page
-and, with copies per sheet, each copy's artboard on the page (`copies`), plus `tiles`, the
-`inks` of a separation and `warnings`. `file.print {settings?, path?}` writes the job as a print-ready PDF (one page per
-sheet, tile, ink and copy); headless it answers `dataBase64`. With `maxPages`, the job is composed only when it
+{settings?, format?}` lays the job out without printing. It reports `pages` and one copy's `sheets`, each with its page size,
+scale, the `transform` from the document onto the page (pt, y down), the document `area` it prints, its `trim` box on the page
+and, with copies per sheet, each copy's artboard on the page (`copies`) and its offset from the first copy in page
+points (`copyOffsets`), plus `tiles`, the `inks` of a separation and `warnings`. The option notes use `format`, which
+defaults to `pdf` and also accepts `postscript`.
+`file.print {settings?, path?, format?}` writes the job as PDF or PostScript (one page per sheet, tile, ink and copy).
+An explicit format overrides the default, which is PostScript for a `.ps` path and PDF otherwise. Without a path,
+headless output returns `dataBase64`. With `maxPages`, the job is composed only when it
 prints at most that many pages, copies counted; with more, `file.print` composes and writes nothing and answers
 `{pages, format}`. A composite job without `skipBlank` that prints its artboards is counted on the artboards before
 its raster effects are rendered. With `spoolerCopies`, for a PDF that goes to a print queue, the PDF holds one copy and
@@ -19668,13 +19756,15 @@ what `object.blend.options` set with no blend selected (`object.blend.info` read
 else Smooth Color and Align to Page. Smooth Color counts the steps between each pair of keys on its own, from the
 keys' colors and visible bounds rather than along the spine. The counts below are VectorCraft's own values. The
 colors compared are each key's solid fill and stroke, the fills and strokes of two text objects' runs at the same fraction of their characters, and
-those of two groups' members paired in order. When they differ, the count is 255 times the largest change of one
+those of two groups' members paired in order. For a single point paired with a path or compound path that is not one, they are the
+point's own fills and strokes and the ones they replace, so a gradient the point only takes from the other key is not
+compared. When they differ, the count is 255 times the largest change of one
 channel as a fraction of its range, a half step rounding down, from 1 to 254. An RGB channel's range is 256 values,
 so pure red to pure blue makes 254 steps. CMYK and gray count by their percentages, two tints of the same swatch by
 their tints, and colors in different spaces (or Lab) by their RGB values over 255. The count is then at most eight
 per point of the largest of the keys' widths and heights and the distance between their centers along either axis,
 and when a key has no bounds it is the color count alone. When the colors match, a solid paint meets no paint, or a
-key holds a gradient or a pattern, the count is the largest distance between the keys' corresponding visible
+compared paint is a gradient or a pattern, the count is the largest distance between the keys' corresponding visible
 bounding-box edges divided by their mean width (left and right edges) or height (top and bottom), rounded, less one,
 from 1 to 1000. Keys with no width or no height are measured by their other side, keys with neither in points, and
 keys without bounds make 1 step. `starts` gives, per object, the anchor the blend starts from (as the Blend
@@ -19689,7 +19779,8 @@ lie between the keys'; on an edited or replaced spine each step sits on the spin
 side spread evenly along the segments; a side that is still shorter gets the rest as anchors of no length at its last
 point. An open path paired with a closed one is matched as a closed path that runs along it and back, so every step is
 closed; a key that is a single point is not folded and takes the other key's open or closed state. A start anchor given in
-`starts` for either key also sends live rectangles through anchor matching; an all-null `starts` does not. With the
+`starts` for either key also sends live rectangles through anchor matching; an all-null `starts` does not. So does a
+zero-size live rectangle paired with one that is not zero-size. With the
 Blend tool, `press_key` Escape drops the object clicked first and stops the next click adding to the blend
 just made; the document and the selection stay as they are. A blend
 among the objects takes the others in as more key objects, keeping its options, name, transparency and whether it
@@ -19796,14 +19887,20 @@ A turned key's contours all reverse. A step takes its arrowheads from the first 
 halfway through the color transition and from the second after it, and lists its contours so that each head stays
 on the contour of that key it was drawn on when the contour order can place both heads: a turned key's in reverse
 order, and contours added to match the other key's extra ones before its last contour when it has an end head.
+When a path or compound path is blended to a single point, every step lists its contours by the path's, so the heads stay on its contours throughout.
 Strokes interpolate weight, dashes (a solid stroke counts as the dashed one with its gaps closed), miter limit, arrowhead scale,
 width profiles and the pen pressure, tilt, bearing, rotation and wheel recorded with the Paintbrush (a stroke without
 a recording counts as half pressure, half tilt, 0° and the wheel half way, as brushes read it; angles turn the shorter way round; a key's
 profiles, recordings, arrowheads, dashes and gradient along or across the stroke turn with its path when the blend
 starts it at another anchor), while caps, joins, alignment, arrowheads and brushes switch halfway; gradients of one
-kind with different stop counts resample to a common set of stops, keeping each step (two stops at one offset). Groups pair their members in stacking order (members only
-one group has grow out of the other's centre), compound paths stay compound paths (a step of one subpath is a plain
-path), and type, symbol instances and
+kind with different stop counts resample to a common set of stops, keeping each step (two stops at one offset). When
+both keys are paths or compound paths and either one is a single point (a one-click path or a zero-size rectangle), the
+steps are plain paths, even when the keys are compound paths (the steps between two zero-size live
+rectangles that pair as above stay live rectangles). When only one of them is a point, it takes the other key's fills and strokes, keeping its own
+painted ones where both keys paint, so a stroked, unfilled shape blended to a filled point gives stroked steps without the point's fill,
+and the other key keeps its start and direction unless a start is picked. Groups pair their members in stacking order (members only
+one group has grow out of the other's centre), compound paths stay compound paths unless one key is a single point (a step of
+one subpath is a plain path), and type, symbol instances and
 images interpolate their transforms (type also its colours, stroke weight and size run by run; the words and the
 symbol switch halfway). New blends are knockout groups (`object.setProps {knockout}` changes it), drawn on the
 canvas as they export. `object.blend.expand` and `object.blend.release` keep the blend's name, transparency,
@@ -21103,6 +21200,19 @@ Swatch choice lists the document's global and spot swatches.
 {"name":"run_command","arguments":{"command":"addon.color.randomFill","params":{"scheme":"tint","swatch":"Ink","min":20,"max":80,"seed":7}}}
 ```
 
+### Smart Connectors
+
+Choose Smart Connector in the Dimension flyout and drag between shapes or symbol instances. Top, right, bottom,
+left, and center ports attach when the pointer comes close. The Control bar sets Straight, Curved, or Elbow routing
+and an optional arrowhead. A bound end follows its shape when it moves, scales, or rotates. Moving an end with
+Direct Selection detaches that end. Deleting a target leaves its endpoint where it was. Leaving Edit Contents
+on an envelope keeps existing attachments to its source artwork. Inserting an anchor along a flattened straight
+line keeps its attachments. Releasing an opacity mask keeps the connector's drawn route and links within the
+released artwork. The connector reroutes when a retained port moves.
+
+`connector.create` takes `start` and `end`, each either `{object, port}` or `[x, y]` in document points. `route` defaults
+to `straight`, and `arrow` defaults to `false`. `connector.get {id}` reports the bindings and current positions.
+
 ### Selection Tools
 
 Selection Tools is a built-in add-on: its commands are `addon.select.*`, and in the desktop app it lives in Object ›
@@ -21189,7 +21299,7 @@ dots from light to dark; the strips are not settings and change no parameter.
 
 | Parameter | Values (default) | Does |
 |---|---|---|
-| `shape` | `circle`, `ellipse`, `square`, `diamond`, `line`, `euclidean`, `elliptical`, `merging` (`circle`) | The dot shape; with AM screening from 1% up to full tone `circle`, `ellipse` and `diamond` dots stay inside their cell, sized to preserve the tone's coverage; below 1% these three shapes draw no dot; lines join along a row; `euclidean` dots are round, flatten into diamonds from 39%, meet corner to corner at 50% and turn into light holes past it, diamonds at first and round from 61%; `elliptical` dots are long, join into chains along their length at 40% and on every side at 60%, then turn into long holes; `merging` dots are round, touch their neighbors at the middle of each side at 78.5% and merge with them along the sides past it, leaving holes with curved sides on the cell corners that shrink to points at full tone, each hole sized by the tones of the four cells around it so neighbors of different tones meet along their shared side; a dot's dark runs along its sides only toward a corner whose tone (the mean of the surrounding cells, with `clip` only those that reach into the art, when any does) is past touching, a little over 78.5%, so a black cell in white art stays the circle that touches its sides; with AM at full tone every shape but `line` is the cell's own square, for `euclidean`, `elliptical` and `merging` once the surrounding cells are at full tone too |
+| `shape` | `circle`, `ellipse`, `square`, `diamond`, `line`, `euclidean`, `elliptical`, `merging` (`circle`) | The dot shape; with AM screening from 1% up to full tone `circle`, `ellipse` and `diamond` dots stay inside their cell, sized to preserve the tone's coverage; below 1% these three shapes draw no dot; lines join along a row; `euclidean` dots are round, become diamonds with rounded corners from 39%, meet corner to corner at 50% and turn into light holes past it, diamonds with rounded corners at first and round from 61%; `elliptical` dots are long, join into chains along their length at 40% and on every side at 60%, then turn into long holes; `merging` dots are round, touch their neighbors at the middle of each side at 78.5% and merge with them along the sides past it, leaving holes with curved sides on the cell corners that shrink to points at full tone, each hole sized by the tones of the four cells around it so neighbors of different tones meet along their shared side; a dot's dark runs along its sides only toward a corner whose tone (the mean of the surrounding cells, with `clip` only those that reach into the art, when any does) is past touching, a little over 78.5%, so a black cell in white art stays the circle that touches its sides; with AM at full tone every shape but `line` is the cell's own square, for `euclidean`, `elliptical` and `merging` once the surrounding cells are at full tone too |
 | `style` | `custom`, `grid`, `gridAngle`, `gridDots`, `gridDotsAngle`, `mergingDots`, `mergingDotsAngle`, `gridEllipses`, `gridEllipsesAngle`, `gridSquares`, `gridSquaresAngle`, `gridDiamonds`, `gridDiamondsAngle`, `gridLines`, `gridLinesAngle`, `gridChains`, `gridChainsAngle` (`custom`) | A named style sets the shape and angle in place of the stored ones: `grid` is `euclidean`, `gridDots` `circle`, `mergingDots` `merging`, `gridEllipses` `ellipse`, `gridSquares` `square`, `gridDiamonds` `diamond`, `gridLines` `line` and `gridChains` `elliptical`, each at 0°, and the same name ending in `Angle` (`gridAngle`, `gridDotsAngle`, `gridSquaresAngle` and so on) is that shape at 45°; the Style list shows every one of them, and the dialog hides Shape and Angle while one is chosen. Names match in any letter case, and `effect.apply` and `effect.setParams` refuse an unknown style |
 | `frequency` | lines per inch 1…300 (20) | Cells per inch of the screen |
 | `angle` | degrees (45) | The screen angle; CMYK: the black screen's, cyan −30°, magenta +30°, yellow −45° from it |
