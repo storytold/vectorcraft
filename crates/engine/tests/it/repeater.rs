@@ -60,6 +60,62 @@ fn repeat_commands_refuse_explicit_targets_on_locked_artboards() {
 }
 
 #[test]
+fn make_chooses_the_default_boundary_from_paths_even_with_larger_grouped_art() {
+    let mut s = session();
+    let large = rect(&mut s, 0.0, 0.0, 80.0, 80.0);
+    let boundary = rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+    select(&mut s, &[large]);
+    let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+    let id = id_of(&s.execute("object.repeater.make", &json!({"ids": [group.0, large.0, boundary.0]})).unwrap());
+    let node = s.doc().unwrap().doc.node(id).unwrap();
+    let NodeKind::Repeat(spec) = &node.kind else { panic!("a Repeat") };
+    assert_eq!(spec.source.iter().map(|node| node.id).collect::<Vec<_>>(), [group, boundary]);
+    assert_eq!(info(&mut s)["boundary"], json!(boundary.0));
+}
+
+#[test]
+fn make_chooses_the_backmost_compound_boundary_when_areas_tie() {
+    let mut s = session();
+    let outer = rect(&mut s, 0.0, 0.0, 40.0, 40.0);
+    let hole = rect(&mut s, 10.0, 10.0, 20.0, 20.0);
+    select(&mut s, &[outer, hole]);
+    let compound = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    let top = rect(&mut s, 50.0, 0.0, 40.0, 40.0);
+    s.execute("object.repeater.make", &json!({"ids": [top.0, compound.0]})).unwrap();
+    assert_eq!(info(&mut s)["boundary"], json!(compound.0));
+}
+
+#[test]
+fn make_refuses_a_default_boundary_when_only_groups_are_selected() {
+    let mut s = session();
+    for size in [40.0, 80.0] {
+        let path = rect(&mut s, 0.0, 0.0, size, size);
+        select(&mut s, &[path]);
+        s.execute("object.group", &json!({})).unwrap();
+    }
+    s.execute("select.all", &json!({})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let steps = undo_steps(&s);
+    let error = s.execute("object.repeater.make", &json!({})).unwrap_err().to_string();
+    assert!(error.contains("path or compound path"), "{error}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(undo_steps(&s), steps);
+}
+
+#[test]
+fn make_excludes_a_larger_guide_path_from_the_default_boundary() {
+    let mut s = session();
+    let guide = rect(&mut s, 0.0, 0.0, 90.0, 90.0);
+    select(&mut s, &[guide]);
+    assert_eq!(s.execute("view.guides.make", &json!({})).unwrap()["count"], json!(1));
+    let boundary = rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+    let art = rect(&mut s, 15.0, 15.0, 20.0, 20.0);
+
+    s.execute("object.repeater.make", &json!({"ids": [art.0, guide.0, boundary.0]})).unwrap();
+    assert_eq!(info(&mut s)["boundary"], json!(boundary.0));
+}
+
+#[test]
 fn repeater_review_duplicate_ids_change_one_repeater_once() {
     let mut s = session();
     shapes(&mut s);

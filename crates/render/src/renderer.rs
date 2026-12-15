@@ -123,6 +123,7 @@ impl Renderer {
             pixel_fx: PtrMap::default(),
             ink_pan_reuse: None,
             ink_retry: false,
+            bitmap_ink_pass: false,
             type_edges: FrameCache::new(lru::TYPE_EDGE_BUDGET, 0),
             doc_inputs: None,
             live: live::LiveCache::default(),
@@ -333,6 +334,7 @@ impl Renderer {
             editor_probe: None,
             blending_editor_marks: false,
             unseparated,
+            brush_plate: doc.brush_plate.as_ref().filter(|plate| !plate.is_postscript()),
             exact_pans: !display || exact_pans,
             patch,
             doc,
@@ -500,6 +502,7 @@ impl Renderer {
         self.measuring = false;
         self.inline_depth = 0;
         self.ink_retry = false;
+        self.bitmap_ink_pass = false;
         // Nothing is drawn offscreen yet (even if an earlier frame stopped part way).
         (self.offscreen_live, self.offscreen_budget) = (0, 0);
         self.symbol_nodes = 0;
@@ -879,6 +882,7 @@ impl Renderer {
             unseparated_art: None,
             editor_marks: None,
             unseparated: None,
+            brush_plate: doc.brush_plate.as_ref().filter(|plate| !plate.is_postscript()),
             blended_editor_marks: None,
             editor_probe: None,
             blending_editor_marks: false,

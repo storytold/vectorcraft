@@ -8,7 +8,7 @@ use vectorcraft_color::cms::{Cms, Intent, PROCESS_PLATES};
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Paint};
 
-use crate::{AppearanceItem, Document, Node, NodeKind};
+use crate::{Document, Node, NodeKind};
 
 /// Ink coverage of one paint colour.
 #[derive(Clone, Debug, PartialEq)]
@@ -176,41 +176,18 @@ fn visit_paint(p: &mut Paint, f: &mut ColorVisitor) {
 /// process plates. Freeform points have no link or plates and mesh points no plates: those `f`
 /// gives them are dropped.
 pub fn visit_node_colors(n: &mut Node, f: &mut ColorVisitor) {
-    for it in &mut n.appearance.items {
-        match it {
-            AppearanceItem::Fill(l) => visit_paint(&mut l.paint, f),
-            AppearanceItem::Stroke(l) => visit_paint(&mut l.paint, f),
-        }
+    for paint in crate::swatches::node_paints_mut(n) {
+        visit_paint(paint, f);
     }
     if let Some(e) = n.extras.0.as_deref_mut() {
-        for p in [e.colorize.as_deref_mut(), e.repeater_color.as_deref_mut()].into_iter().flatten() {
-            visit_paint(p, f);
-        }
         for p in e.symbol_overrides.iter_mut().flat_map(|o| [&mut o.fill, &mut o.stroke]).flatten() {
             visit_paint(p, f);
         }
     }
-    match &mut n.kind {
-        NodeKind::Text(t) => {
-            if let Some(frame) = &mut t.type_path_paint {
-                for item in &mut frame.items {
-                    match item {
-                        AppearanceItem::Fill(fill) => visit_paint(&mut fill.paint, f),
-                        AppearanceItem::Stroke(stroke) => visit_paint(&mut stroke.paint, f),
-                    }
-                }
-            }
-            for r in &mut t.runs {
-                visit_paint(&mut r.style.fill, f);
-                visit_paint(&mut r.style.stroke, f);
-            }
+    if let NodeKind::Mesh(m) = &mut n.kind {
+        for p in &mut m.points {
+            f(&mut p.color, &mut p.swatch, &mut p.tint, &mut None);
         }
-        NodeKind::Mesh(m) => {
-            for p in &mut m.points {
-                f(&mut p.color, &mut p.swatch, &mut p.tint, &mut None);
-            }
-        }
-        _ => {}
     }
     if let Some(ch) = n.children_mut() {
         for c in ch.iter_mut() {

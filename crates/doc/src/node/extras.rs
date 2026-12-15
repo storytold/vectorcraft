@@ -103,6 +103,17 @@ pub struct NodeExtras {
     /// Generated Repeater color, applied when symbol artwork is resolved. Kept separate from
     /// ordinary symbol staining so gradient paints follow direct copies too.
     pub repeater_color: Option<Box<vectorcraft_color::Paint>>,
+    /// The source stroke paints of this instance's overrides, in the same order, while drawing
+    /// a print plate. Brush evaluation needs these before it can separate the resulting colors.
+    pub plate_override_strokes: Option<Box<[Option<vectorcraft_color::Paint>]>>,
+    /// The source stain when this instance's colors have been separated for a print plate.
+    pub plate_stain: Option<Box<vectorcraft_color::Paint>>,
+    /// Source and rebased stroke geometry for brush seeds in mounted output.
+    pub mounted_stroke_path: Option<std::sync::Arc<(craft_geom::BezPath, craft_geom::BezPath)>>,
+    /// Original transform of text and symbol instances in mounted output.
+    pub mounted_source_xf: Option<craft_geom::Affine>,
+    /// Source artwork for live geometry evaluated before the writer rebases it.
+    pub mounted_live_source: Option<std::sync::Arc<Node>>,
     /// As an envelope with margins in Edit Contents, the margins its strokes gave when Edit Contents
     /// began ([`crate::live::EnvelopeOptions::bounds_margin`]).
     pub envelope_edit_margin: Option<[f32; 4]>,
@@ -182,6 +193,11 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     shape_mode: crate::ShapeMode::Add,
     symbol_overrides: Vec::new(),
     repeater_color: None,
+    plate_override_strokes: None,
+    plate_stain: None,
+    mounted_stroke_path: None,
+    mounted_source_xf: None,
+    mounted_live_source: None,
     envelope_edit_margin: None,
     pixel_aligned: false,
     color_mask: None,

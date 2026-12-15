@@ -661,7 +661,12 @@ pub(super) fn persp_draw(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let undo_before = s.doc()?.history.undo.len();
-    let r = s.execute(&command, &params)?;
+    // What the shape resolved from the preferences (`shape.arc`'s `easeEnds`) joins this step's
+    // `params`, so a replay draws the shape that was drawn.
+    let (r, noted) = s.execute_step(&command, &params)?;
+    if noted != params {
+        s.note_journal("params", noted);
+    }
     let id = r.get("id").and_then(Value::as_u64).map(NodeId).ok_or_else(|| EngineError::Other(format!("{command} didn't create an object")))?;
     let res = s.edit("Draw in Perspective", |d, _| {
         // A dragged shape keeps the two corners it was dragged between; with `snap`, a corner
