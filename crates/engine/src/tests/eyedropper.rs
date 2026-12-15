@@ -154,6 +154,7 @@ fn image_color_sample_sets_only_fill_default_and_clears_stroke() {
     let mut s = session();
     let dst = rect(&mut s, 10.0);
     s.execute("paint.setStroke", &json!({"color": "#0000ff"})).unwrap();
+    s.execute("appearance.setNewArtBasic", &json!({"on": false})).unwrap();
     let before = (node(&s, dst), s.doc().unwrap().selection.clone());
     s.execute("paint.sampleColor", &json!({"color": "#00ff00", "stroke": false, "ids": [], "clearStroke": true})).unwrap();
     assert_eq!(s.paint.fill.color(), Some(Color::rgb8(0, 255, 0)));
@@ -175,9 +176,6 @@ fn image_color_sample_sets_only_fill_default_and_clears_stroke() {
     }
 }
 
-/// A color sampled into a stop with `ids: []` recolors that stop of the default paint's gradient,
-/// which keeps its other stops, and leaves the selected object's gradient alone; with a solid
-/// default the sample is refused instead of taking the selection's stops.
 #[test]
 fn a_stop_sampled_with_empty_ids_recolors_the_default_gradient() {
     let three = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 0.5, "color": "#00ff00"}, {"offset": 1, "color": "#0000ff"}]);
@@ -191,18 +189,133 @@ fn a_stop_sampled_with_empty_ids_recolors_the_default_gradient() {
         s.execute("paint.editGradient", &json!({"stroke": stroke, "kind": "linear", "stops": two, "ids": []})).unwrap();
         s.execute("select.set", &json!({"ids": [art.0]})).unwrap();
         let (art_before, Paint::Gradient(before)) = (node(&s, art), default(&s)) else { panic!("{stroke}: a default gradient") };
+        let state = s.paint.clone();
+        let err = s.execute("paint.sampleColor", &json!({"color": "#00ffff", "stop": 2, "stroke": stroke, "ids": []})).unwrap_err();
+        assert!(err.to_string().contains("no stop 2"), "{stroke}: {err}");
+        assert_eq!((s.paint.clone(), node(&s, art)), (state, art_before.clone()), "{stroke}: an out-of-range stop changes nothing");
         s.execute("paint.sampleColor", &json!({"color": "#00ffff", "stop": 1, "stroke": stroke, "ids": []})).unwrap();
         let Paint::Gradient(after) = default(&s) else { panic!("{stroke}: the default is still a gradient") };
         assert_eq!(after.gradient.stops.len(), before.gradient.stops.len(), "{stroke}: the default keeps its stops");
         assert_eq!(after.gradient.stops[1].color, cyan, "{stroke}: the sampled stop");
         assert_eq!(after.gradient.stops[0], before.gradient.stops[0], "{stroke}: the other stop");
         assert_eq!(node(&s, art), art_before, "{stroke}: the selected object");
-        // A solid default has no stop to recolor, whatever the selection's paint.
+    }
+}
+
+#[test]
+fn a_stop_sampled_with_empty_ids_survives_selection_inheritance() {
+    for stroke in [false, true] {
+        let mut s = session();
+        let art = rect(&mut s, 10.0);
+        s.execute("appearance.setNewArtBasic", &json!({"on": false})).unwrap();
+        s.execute("paint.editGradient", &json!({"stroke": stroke, "kind": "linear", "defaultsOnly": true})).unwrap();
+        let original = node(&s, art);
+        s.execute("paint.sampleColor", &json!({"color": "#00ffff", "stop": 0, "stroke": stroke, "ids": []})).unwrap();
+        let paint = if stroke { &s.paint.stroke } else { &s.paint.fill };
+        let Paint::Gradient(gradient) = paint else { panic!("{stroke}: the default gradient survives appearance inheritance") };
+        assert_eq!(gradient.gradient.stops[0].color, Color::from_hex("#00ffff").unwrap());
+        assert_eq!(node(&s, art), original, "{stroke}: the selected paint stays the same");
+    }
+}
+
+#[test]
+fn a_default_stop_sample_preview_rejects_a_gradient_from_the_previous_preview() {
+    let mut s = session();
+    let art = rect(&mut s, 10.0);
+    let original = (s.paint.clone(), node(&s, art));
+    let sample = json!({"color": "#00ffff", "stop": 0, "stroke": false, "ids": []});
+
+    s.begin_interaction("Sample Color").unwrap();
+    s.preview("paint.editGradient", &json!({"stroke": false, "kind": "linear", "ids": []})).unwrap();
+    assert!(matches!(s.paint.fill, Paint::Gradient(_)));
+    for _ in 0..2 {
+        let err = s.preview("paint.sampleColor", &sample).unwrap_err();
+        assert!(err.to_string().contains("the default paint is not a gradient"), "{err}");
+        assert_eq!((s.paint.clone(), node(&s, art)), original);
+    }
+    s.cancel_interaction().unwrap();
+    assert_eq!((s.paint.clone(), node(&s, art)), original);
+}
+
+#[test]
+fn a_default_stop_sample_preview_keeps_the_baseline_gradient() {
+    let mut s = session();
+    let art = rect(&mut s, 10.0);
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
+    s.execute("paint.editGradient", &json!({"stroke": false, "kind": "linear", "stops": stops, "defaultsOnly": true})).unwrap();
+    let original = (s.paint.clone(), node(&s, art));
+    let Paint::Gradient(baseline) = &original.0.fill else { panic!("a default gradient") };
+    let sample = json!({"color": "#00ffff", "stop": 1, "stroke": false, "ids": []});
+
+    s.begin_interaction("Sample Color").unwrap();
+    s.preview("paint.setFill", &json!({"color": "#808080", "ids": []})).unwrap();
+    let solid = s.paint.fill.clone();
+    assert!(solid.color().is_some());
+    s.preview("paint.setStroke", &json!({"color": "#ff00ff", "ids": []})).unwrap();
+    assert_eq!(s.paint.fill, solid, "ordinary paint previews can build on each other");
+    assert_ne!(s.paint.stroke, original.0.stroke);
+    for _ in 0..2 {
+        s.preview("paint.sampleColor", &sample).unwrap();
+        let Paint::Gradient(gradient) = &s.paint.fill else { panic!("a previewed default gradient") };
+        assert_eq!(gradient.gradient.stops.len(), baseline.gradient.stops.len());
+        assert_eq!(gradient.gradient.stops[0], baseline.gradient.stops[0]);
+        assert_eq!(gradient.gradient.stops[1].color, Color::from_hex("#00ffff").unwrap());
+        assert_eq!(s.paint.stroke, original.0.stroke, "the sample starts from the original default paints");
+        assert_eq!(node(&s, art), original.1);
+    }
+    s.cancel_interaction().unwrap();
+    assert_eq!((s.paint.clone(), node(&s, art)), original);
+}
+
+#[test]
+fn a_rejected_stop_sample_names_the_paint_it_read() {
+    for stroke in [false, true] {
+        let mut s = session();
+        let art = rect(&mut s, 10.0);
+        s.execute("paint.editGradient", &json!({"stroke": stroke, "kind": "linear", "ids": [art.0]})).unwrap();
         let solid = if stroke { "paint.setStroke" } else { "paint.setFill" };
         s.execute(solid, &json!({"color": "#808080", "ids": []})).unwrap();
+        s.execute("select.set", &json!({"ids": [art.0]})).unwrap();
         let state = (s.paint.clone(), node(&s, art));
-        assert!(s.execute("paint.sampleColor", &json!({"color": "#00ffff", "stop": 0, "stroke": stroke, "ids": []})).is_err(), "{stroke}");
-        assert_eq!((s.paint.clone(), node(&s, art)), state, "{stroke}: nothing changes");
+        for mut params in [json!({"defaultsOnly": true}), json!({"ids": []})] {
+            params["color"] = json!("#00ffff");
+            params["stop"] = json!(0);
+            params["stroke"] = json!(stroke);
+            let err = s.execute("paint.sampleColor", &params).unwrap_err();
+            assert!(err.to_string().contains("the default paint is not a gradient"), "{params}: {err}");
+            assert_eq!((s.paint.clone(), node(&s, art)), state, "{params}: a solid default changes nothing");
+        }
+
+        s.execute(solid, &json!({"color": "#808080", "ids": [art.0]})).unwrap();
+        s.execute("paint.editGradient", &json!({"stroke": stroke, "kind": "linear", "ids": []})).unwrap();
+        let state = (s.paint.clone(), node(&s, art));
+        let err = s.execute("paint.sampleColor", &json!({"color": "#00ffff", "stop": 0, "stroke": stroke})).unwrap_err();
+        assert!(err.to_string().contains("the paint behind the proxy is not a gradient"), "{stroke}: {err}");
+        assert_eq!((s.paint.clone(), node(&s, art)), state, "{stroke}: a solid proxy paint changes nothing");
+        let err = s.execute("paint.sampleColor", &json!({"color": "#00ffff", "stop": 0, "stroke": stroke, "ids": [art.0]})).unwrap_err();
+        assert!(err.to_string().contains("the paint of the first object targeted by `ids` is not a gradient"), "{stroke}: {err}");
+        assert_eq!((s.paint.clone(), node(&s, art)), state, "{stroke}: a solid named paint changes nothing");
+    }
+}
+
+#[test]
+fn a_stop_sampled_with_named_ids_requires_a_paintable_object() {
+    for stroke in [false, true] {
+        let mut s = session();
+        let art = rect(&mut s, 10.0);
+        let layer = id_of(s.execute("layer.new", &json!({})).unwrap());
+        s.execute("paint.editGradient", &json!({"stroke": stroke, "kind": "linear", "ids": [art.0]})).unwrap();
+        s.execute("select.set", &json!({"ids": [art.0]})).unwrap();
+        let state = (s.paint.clone(), node(&s, art));
+        let err = s.execute("paint.sampleColor", &json!({"color": "#00ffff", "stop": 0, "stroke": stroke, "ids": [layer.0]})).unwrap_err();
+        assert!(err.to_string().contains("no paintable objects in `ids`"), "{stroke}: {err}");
+        assert_eq!((s.paint.clone(), node(&s, art)), state, "{stroke}: the empty layer supplies no paint");
+
+        s.execute("paint.sampleColor", &json!({"color": "#00ffff", "stop": 0, "stroke": stroke, "ids": [layer.0, art.0]})).unwrap();
+        let art = node(&s, art);
+        let paint = if stroke { art.appearance.stroke_paint() } else { art.appearance.fill_paint() };
+        let Paint::Gradient(gradient) = paint else { panic!("{stroke}: the object has a gradient") };
+        assert_eq!(gradient.gradient.stops[0].color, Color::from_hex("#00ffff").unwrap());
     }
 }
 

@@ -373,7 +373,7 @@ impl Session {
                 }
                 // Cancellation must preserve the baseline defaults even when the restored selection
                 // would otherwise replace them through appearance inheritance.
-                it.used_defaults_only |= ran_defaults_only || cmd::asks_defaults_only(&p);
+                it.used_defaults_only |= ran_defaults_only || cmd::asks_defaults_only(id, &p);
                 it.preview_commands.push((id.to_string(), p));
             } else {
                 self.note_shape_drawn(id, &p);
