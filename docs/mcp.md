@@ -3161,17 +3161,67 @@ message, as in `` `steps` must be a number, not "8" ``, and change nothing: `ste
 `object.envelope.makeWithWarp`, `resetWithWarp` and `options`; `rows`, `cols` and `columns` in
 `object.envelope.makeWithMesh`, `resetWithMesh` and `object.mesh.create`; `fidelity` in `object.envelope.options`;
 `highlight` in `object.mesh.create`; and `opacity` in `object.mesh.setPointColor`. An explicit null is refused; omit the key to keep its default.
-`object.mesh.create` refuses an `at` that is not two numbers with `` `at` must be [x, y] ``.
+`object.mesh.create` refuses an `at` that is not two numbers, `null` included, with `` `at` must be [x, y] ``.
+Saved steps retain the older behavior: an `at` of `null` means omitted.
 `object.mesh.create` leaves a path or compound path with more than one drawable subpath as it is
 ([help page](https://web.archive.org/web/20220302121432/https://helpx.adobe.com/illustrator/using/meshes.html), Create
-mesh objects). A compound path with a single drawable outline can still convert. A closed subpath with one anchor counts
-when a round or projecting stroke cap draws a dot there. If the path's last nonempty subpath is closed, an inside-aligned
-dot counts only when its anchor lies in the path's fill area. On success, `ids` lists the converted objects. `skipped` lists
-objects left as they are because they have multiple drawable subpaths or are distorted images. Each entry has an `id`
-and a `reason`. For paths and compound paths, `reason` contains
+mesh objects). A compound path with a single drawable outline can still convert. To convert a compound path, target the
+whole object. An explicit ID for one of its members is refused, including during Global Edit.
+Expand a Shaper group before converting its generated paths, including those wrapped in another group. To convert one
+of its original paths, remove that source from the group first. The command refuses artwork inside a live dimension
+at any nesting depth.
+
+A closed subpath with one anchor counts when a round or projecting stroke cap draws a visible dot.
+A dashed stroke draws a dot there only if its pattern places
+one there. An invalid or too-fine dash pattern draws the stroke solid. A solid stroke with a width profile draws no dot
+there. If the path's last nonempty subpath is closed, an inside-aligned dot counts only if it overlaps the fill area. An
+outside-aligned dot counts only if it extends past the fill area. This check uses the document's stroke width and ignores
+the canvas's zoom-dependent minimum. A path stays unchanged if the dot check reaches its overlap work limit or
+cannot determine which dots are visible. A gradient fill's colors are sampled over the bounds of the path's segments,
+excluding lone anchors.
+
+On success, `ids` lists the requested objects that converted. The command selects those meshes, including peers
+converted by Global Edit. With `at`, `index` identifies the point in the mesh for the last ID in that list.
+Global Edit builds each peer's mesh from its own outline and fill in the model's frame, maps `at` to the peer,
+and measures `tolerance` in document points on that peer. The conversion preserves object metadata such as notes,
+URLs, and compositing settings. Peers with multiple drawable subpaths or an inconclusive dot check stay as they are.
+After a partial conversion, paths and meshes keep their own geometry when the other type is edited. Shared changes
+such as opacity scrubs still reach both.
+The peer's bounding box follows the grid's rotation. A requested peer can convert at its mapped click even if the
+page click falls outside it. If a mapped click misses, the peer keeps its original outline and a requested peer
+appears in `skipped`. Later point edits reach peers with corresponding grids. A point
+or handle move uses the current grid frames and keeps the peer's colors and opacity. A singular or nonlinear transform
+ends that correspondence. Adding or removing a line makes that mesh's grid independent, even if later edits restore
+its dimensions. Whole-object transforms, including the move to the first cell in
+Step and Repeat Fill mode, and `object.mesh.expand` still use each peer's own grid and paint after independent point edits.
+Expand Gradient Mesh counts the selected meshes and their peers against the same expansion limits. If the combined
+expansion exceeds a limit or a mesh being expanded is damaged, the command returns an error and leaves the artwork unchanged.
+
+During the Global Edit session that expanded a mesh, its piece edits stay local. Group property changes still reach
+the corresponding expanded groups after their pieces are edited or deleted, or after a local opacity mask is added.
+Whole-group affine transforms act on each peer's own artwork, preserving hidden, locked, and directly placed descendants.
+In a group containing an expanded mesh, structural changes stay local. Later edits can still reach surviving children in
+matching slots, including inside a subgroup with a local deletion. Moving an ordinary nested subgroup with mismatched slots
+leaves the peer subgroup in place. Clipping paths and other outlines are compared in the group's placement before the edit.
+Point edits to live meshes inside groups still require grid correspondence.
+
+Make Pixel Perfect also passes on changes to the group stroke width. Live and expanded mesh peers keep their own appearance
+when Expand Appearance bakes the model into an image. Paths that could not convert keep their own geometry after
+the meshes expand. A new Global Edit session matches expanded groups by their contents, as it does other groups.
+
+`skipped` lists compound-path members, live Shaper artwork, artwork inside a live dimension including its label, and paths or compound paths with
+multiple drawable subpaths, an inconclusive dot check, or no outline a mesh can follow. It also lists distorted or linked
+images and images with unreadable pixels or unusable geometry. With `at`, it lists eligible paths, compound paths, and
+images beyond the point's tolerance.
+Other object kinds are ignored. Each skipped entry has an `id` and a `reason`. For multi-subpath refusals, the reason contains
 `` a path of several subpaths can't become a gradient mesh: release it first `` or
-`` a compound path can't become a gradient mesh: release it first ``. `warning` gives the skipped objects' reasons,
-each once, joined by `; `. If nothing converts, the command returns an error.
+`` a compound path can't become a gradient mesh: release it first ``. Other path reasons include
+`` the stroke dot overlap check reached its work limit ``, `` the stroke dot check couldn't determine which dots are visible ``,
+`` the path has no outline a gradient mesh can follow ``, and `` point is outside the object ``.
+`warning` gives the causes for requested skips and refused Global Edit peer conversions once each, joined by `; `.
+Distorted images share one cause with no object IDs. `skipped` lists only requested objects.
+If nothing converts, the command returns the first refusal in paint order as an error. If there was no refusal,
+it asks for a path, compound path, or embedded image.
 
 The graph commands refuse a value of the wrong type, naming the key, and leave the graph and the undo history as they
 were. `graph.setType` refuses `` `columnWidth` must be a number, not "50" `` for `columnWidth` and `clusterWidth`;
@@ -6373,8 +6423,10 @@ is given as it is, and resizing the outline in proportion never scales a match's
 matches are left as they are. A fill or stroke added or removed is added or removed on the matches whose fills and
 strokes lay in the same order; the others, and any other change to the list, take the whole list. In groups, an edit
 made to an object inside one of them (selected on its own) is given by the same rules to the object at its place in
-each of the others, whose hidden or locked objects are left as they are; when the group gains or loses objects, each
-other group takes its objects at that level, keeping its own ids in order. Whenever the document is put back (Undo,
+each of the others, whose hidden or locked objects are left as they are. When the group gains or loses objects, each
+other group takes its objects at that level, keeping its own ids in order, except that groups containing live meshes
+keep their own children and share deletions only when the current slots correspond. The notes for `object.mesh.create`
+describe how expanded meshes affect this behavior. Whenever the document is put back (Undo,
 Redo, a cancelled drag or scrub), the matches it no longer has leave the Global Edit, which ends when fewer than two
 are left. An edit that would take any match past the canvas fails with the coordinates-out-of-range error and changes
 nothing. Nothing of it is saved. Before Global Edit starts, while one object that `select.globalEdit` accepts is
@@ -11684,9 +11736,9 @@ refuse a clipping group that holds a distorted image of a DCS file's plates. Pla
 a raster image or a DCS file puts the new image's pixels between the old image's corners, in one undo step; the new
 image's transform is the old one scaled to the new pixel size, the clipping path a PSD, PSB or DCS file names is
 drawn through the corners, and each slice a PSD or PSB file brings in covers the box around its part of the pixels
-where the corners put it. Create Gradient Mesh (`object.mesh.create`) converts the other objects it is
-given and lists each distorted image it leaves as it is in `skipped`, with its `id` and the error as `reason`; with
-nothing else to convert, it returns that error. Update Links (`links.update`) and Relink
+where the corners put it. When Create Gradient Mesh (`object.mesh.create`) converts an eligible object, it lists
+each requested distorted image in `skipped` with its `id` and `reason`. If all requested objects are distorted images,
+it returns the first refusal as an error. Update Links (`links.update`) and Relink
 (`links.relink`) put the file's pixels between a distorted image's corners, without applying its Placement Options or
 Relink's `preserve`. When `preserve` is given, Relink adds a `warnings` entry naming those images; without it, Relink
 adds none for them. The clipping path a PSD, PSB or DCS
