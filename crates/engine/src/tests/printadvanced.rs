@@ -843,3 +843,110 @@ fn simulated_character_outlines_keep_nested_instance_row_effects() {
     assert!(plain.appearance.fill().unwrap().effects.is_empty());
     assert!(plain.appearance.stroke().unwrap().effects.is_empty());
 }
+
+#[test]
+fn simulated_character_outlines_keep_instance_effects_on_the_original_rows() {
+    use vectorcraft_doc::Effect;
+
+    let mut doc = Document::new(300.0, 100.0);
+    let style = CharStyle {
+        fill: Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0)),
+        stroke: Paint::solid(Color::BLACK),
+        stroke_width: 3.0,
+        overprint_fill: true,
+        ..Default::default()
+    };
+    let glyph = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 28.0), "H", style))));
+    define(&mut doc, "Glyph", glyph);
+    let mut placed = instance(&mut doc, "Uneven", "Glyph", Affine::scale_non_uniform(2.0, 1.0));
+    placed.appearance = Appearance::basic(Paint::None, Paint::None, 1.0).into();
+    let shadow = Effect { id: "stylize.dropShadow".into(), params: json!({"blur": 2, "x": 2, "y": 2}), visible: true };
+    let blur = Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true };
+    placed.appearance.items[0].effects_mut().push(shadow.clone());
+    placed.appearance.items[1].effects_mut().push(blur.clone());
+    insert(&mut doc, placed);
+
+    outline_simulated_characters("file.print", &mut doc, 100).unwrap();
+    let mut fills = Vec::new();
+    named(&doc.layers[0], "Uneven").unwrap().walk(&mut |node| {
+        if let Some(fill) = node.appearance.fill() {
+            fills.push((fill.paint.clone(), fill.effects.clone()));
+        }
+    });
+    assert!(fills.iter().any(|(paint, fx)| *paint == Paint::solid(Color::BLACK) && fx.as_slice() == std::slice::from_ref(&blur)), "{fills:?}");
+    let yellow = Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0));
+    assert!(fills.iter().any(|(paint, fx)| *paint == yellow && fx.as_slice() == std::slice::from_ref(&shadow)), "{fills:?}");
+}
+
+#[test]
+fn simulated_character_outlines_draw_hidden_definition_roots() {
+    let mut doc = Document::new(300.0, 100.0);
+    let mut glyph = text(&mut doc, true, &[]);
+    glyph.visible = false;
+    glyph.name = Some("Definition root".into());
+    define(&mut doc, "Glyph", glyph);
+    let placed = instance(&mut doc, "Placed", "Glyph", Affine::IDENTITY);
+    insert(&mut doc, placed);
+    let mut carrier = text(&mut doc, true, &["Glyph"]);
+    carrier.name = Some("Inline".into());
+    insert(&mut doc, carrier);
+
+    outline_simulated_characters("file.print", &mut doc, 100).unwrap();
+    for name in ["Placed", "Inline"] {
+        let parent = named(&doc.layers[0], name).unwrap();
+        let root = named(parent, "Definition root").unwrap();
+        assert!(root.visible, "the renderer draws the definition root placed by {name}");
+        assert!(matches!(root.kind, NodeKind::Group { .. }), "{name} preserves its outlined text");
+    }
+    assert!(!doc.symbols[0].art.visible, "the definition itself is preserved");
+}
+
+#[test]
+fn simulated_character_outlines_budget_a_nine_slice_placement() {
+    let mut doc = Document::new(300.0, 100.0);
+    let glyph = text(&mut doc, true, &[]);
+    define(&mut doc, "Glyph", glyph);
+    doc.set_symbol_nine_slice("Glyph", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    let xf = Affine::scale_non_uniform(2.0, 1.5);
+    let art = &doc.symbols[0].art;
+    let source_count = art.count_with_masks();
+    let growth = doc.symbol_slice_map("Glyph", xf).unwrap().most_placed(art, &doc);
+    assert!(growth > source_count as u64, "the frame spans multiple slice cells");
+    let placed = instance(&mut doc, "Sliced", "Glyph", xf);
+    insert(&mut doc, placed);
+    let original = doc.clone();
+
+    let error = outline_simulated_characters("file.print", &mut doc, source_count).unwrap_err();
+    assert!(error.to_string().contains("print artwork limit"), "{error}");
+    assert!(doc == original, "the refused placement leaves the source document intact");
+    outline_simulated_characters("file.print", &mut doc, 100).unwrap();
+    assert!(matches!(named(&doc.layers[0], "Sliced").unwrap().kind, NodeKind::Group { .. }));
+}
+
+#[test]
+fn bitmap_simulation_checks_white_after_an_inline_symbol_override() {
+    use vectorcraft_doc::symbol_overrides::SymbolOverride;
+
+    let mut doc = Document::new(200.0, 100.0);
+    let cyan = patch(&mut doc, "Cyan", Color::rgb(0.0, 1.0, 1.0), Rect::new(0.0, 0.0, 200.0, 100.0));
+    insert(&mut doc, cyan);
+    let glyph = text(&mut doc, true, &[]);
+    define(&mut doc, "Glyph", glyph);
+    doc.symbols[0].dynamic = true;
+    let mut painted = instance(&mut doc, "Ink override", "Glyph", Affine::IDENTITY);
+    painted.extras_mut().symbol_overrides.push(SymbolOverride { fill: Some(Paint::solid(Color::WHITE)), ..Default::default() });
+    define(&mut doc, "Inline", painted);
+    let carrier = text(&mut doc, false, &["Inline"]);
+    insert(&mut doc, carrier);
+
+    let set = settings(json!({"advanced": {"overprints": "simulate", "printAsBitmap": true}}));
+    let white_pixels = |doc: &Document| {
+        let bitmap = crate::cmd::printadvanced::prepare("file.print", doc, &set, &[], false).unwrap().unwrap();
+        pixels(&bitmap, RenderOptions::default()).as_chunks::<4>().0.iter().filter(|pixel| **pixel == [255; 4]).count()
+    };
+    doc.setup.discard_white_overprint = false;
+    let overprinted = white_pixels(&doc);
+    doc.setup.discard_white_overprint = true;
+    let knocked_out = white_pixels(&doc);
+    assert!(knocked_out > overprinted + 10, "the white glyph knocks out cyan: {knocked_out} white pixels vs {overprinted}");
+}

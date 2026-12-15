@@ -208,7 +208,7 @@ impl<'a> CharacterOutlines<'a> {
             return Ok(());
         }
         if matches!(node.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. }) && self.reaches_characters(node, depth, 0, CharacterScan::Ink)? {
-            self.outline(node, depth, 0)?;
+            self.outline(node, depth, 0, &effects::InstanceRowEffects::default())?;
             darken_overprints(node, &self.white, &placed.images);
             clear_overprints(node);
             *node = Arc::new(placed.reid(node));
@@ -223,8 +223,7 @@ impl<'a> CharacterOutlines<'a> {
     /// Reserve the nodes a placement will copy before transforming or painting the definition.
     fn charge_copy(&mut self, art: &Node) -> Result<()> {
         cancel::check()?;
-        self.remaining =
-            self.remaining.checked_sub(1).ok_or_else(|| bad(self.cmd, "Simulated character overprints exceed the print artwork limit"))?;
+        self.charge(1)?;
         if let Some(mask) = &art.extras().mask {
             self.charge_copy(&mask.art)?;
         }
@@ -234,27 +233,34 @@ impl<'a> CharacterOutlines<'a> {
         Ok(())
     }
 
-    fn outline(&mut self, node: &mut Arc<Node>, depth: usize, inline_depth: u32) -> Result<()> {
+    fn charge(&mut self, nodes: usize) -> Result<()> {
+        self.remaining =
+            self.remaining.checked_sub(nodes).ok_or_else(|| bad(self.cmd, "Simulated character overprints exceed the print artwork limit"))?;
+        Ok(())
+    }
+
+    fn outline(&mut self, node: &mut Arc<Node>, depth: usize, inline_depth: u32, rows: &effects::InstanceRowEffects) -> Result<()> {
         cancel::check()?;
         let Some(depth) = depth.checked_sub(1) else { return Ok(()) };
         let art = match &node.kind {
-            NodeKind::Text(_) => effects::outline_text_with_inlines(self.doc, node, |art, xf| {
+            NodeKind::Text(_) => effects::outline_text_with_inlines(self.doc, node, rows, |art, xf| {
                 cancel::check()?;
                 if inline_depth >= MAX_INLINE_DEPTH {
                     return Ok(None);
                 }
                 self.charge_copy(art)?;
                 let mut placed = art.clone();
+                placed.visible = true;
                 placed.transform(xf, true);
                 let mut placed = Arc::new(placed);
-                self.outline(&mut placed, depth, inline_depth + 1)?;
+                self.outline(&mut placed, depth, inline_depth + 1, &effects::InstanceRowEffects::default())?;
                 Ok::<_, EngineError>(Some(placed))
             })?,
             NodeKind::SymbolInstance { symbol, xf } => self.place_instance(node, symbol, *xf, depth, inline_depth)?,
             _ => {
                 if node.children().is_some() {
                     for child in Arc::make_mut(node).children_mut().into_iter().flatten().filter(|child| child.visible) {
-                        self.outline(child, depth, inline_depth)?;
+                        self.outline(child, depth, inline_depth, rows)?;
                     }
                 }
                 return Ok(());
@@ -277,15 +283,19 @@ impl<'a> CharacterOutlines<'a> {
         self.charge_copy(&symbol.art)?;
         let painted = vectorcraft_render::instance_art(&symbol.art, node);
         cancel::check()?;
+        if let Some(slice) = self.doc.symbol_slice_map(name, xf) {
+            let estimate = slice.most_placed(&painted, self.doc);
+            self.charge(usize::try_from(estimate).unwrap_or(usize::MAX))?;
+        }
         let Some(mut placed) = self.doc.place_symbol_art(name, &painted, xf) else { return Ok(None) };
+        placed.visible = true;
         let turn = vectorcraft_doc::orient::placed_turn(node.bbox_angle, xf);
         if turn != 0.0 {
             placed.turn_boxes(turn);
         }
+        let rows = effects::add_instance_row_effects(Some(self.doc), node, &mut placed);
         let mut placed = Arc::new(placed);
-        self.outline(&mut placed, depth, inline_depth)?;
-        // Apply the instance rows to the painted paths, including the outlined character rows.
-        effects::add_instance_row_effects(Some(self.doc), node, Arc::make_mut(&mut placed));
+        self.outline(&mut placed, depth, inline_depth, &rows)?;
         let mut group = Node::group(node.id, vec![placed]);
         group.bbox_angle = node.bbox_angle;
         Ok(Some(group))

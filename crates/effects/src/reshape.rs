@@ -380,6 +380,13 @@ fn row_effects_of(fx: &[Effect]) -> Vec<Effect> {
     fx.iter().filter(|e| e.visible && (is_geometry(&e.id) || crate::is_raster(&e.id))).cloned().collect()
 }
 
+/// Effects an instance passes on to its artwork's fills and strokes, including outlined type.
+#[derive(Default)]
+pub struct InstanceRowEffects {
+    fill: Vec<Effect>,
+    stroke: Vec<Effect>,
+}
+
 /// `art`, the art symbol instance `n` places, with the visible geometry and raster effects of
 /// `n`'s active fill added after the effects of every fill in it that paints, and those of its
 /// active stroke after the effects of every stroke in it that paints ([`active_fill`],
@@ -392,8 +399,8 @@ fn row_effects_of(fx: &[Effect]) -> Vec<Effect> {
 /// of a symbol whose art (in `doc`) holds an instance of `n`'s symbol, at any depth, keeps its
 /// appearance, so the effects never pass round a symbol that holds itself. Without `doc`, no
 /// instance in the art takes them.
-pub fn add_instance_row_effects(doc: Option<&Document>, n: &Node, art: &mut Node) {
-    add_instance_rows(doc, n, art, true);
+pub fn add_instance_row_effects(doc: Option<&Document>, n: &Node, art: &mut Node) -> InstanceRowEffects {
+    add_instance_rows(doc, n, art, true)
 }
 
 /// [`add_instance_row_effects`] for Direct Selection's parts of a symbol instance's art: live
@@ -404,13 +411,14 @@ pub fn add_instance_row_effects_to_parts(doc: Option<&Document>, n: &Node, art: 
 }
 
 /// [`add_instance_row_effects`], evaluating live objects in the art only with `live`.
-fn add_instance_rows(doc: Option<&Document>, n: &Node, art: &mut Node, live: bool) {
-    let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return };
+fn add_instance_rows(doc: Option<&Document>, n: &Node, art: &mut Node, live: bool) -> InstanceRowEffects {
+    let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return InstanceRowEffects::default() };
     let fill = active_fill(n).map_or(vec![], |f| row_effects_of(&f.effects));
     let stroke = active_stroke(n).map_or(vec![], |s| row_effects_of(&s.effects));
     if !fill.is_empty() || !stroke.is_empty() {
         add_row_effects(doc, symbol, art, &fill, &stroke, live);
     }
+    InstanceRowEffects { fill, stroke }
 }
 
 /// Does the art of the symbol named `from` in `doc` hold an instance of the symbol named `to`, at
@@ -837,7 +845,7 @@ pub fn outline_text(n: &Node) -> Option<Node> {
 
 /// Glyph artwork for clipping excludes the frame, even when the type has geometry effects.
 pub(crate) fn outline_text_with_frame(n: &Node, include_frame: bool) -> Option<Node> {
-    outline_text_art(None, n, include_frame, |_, _| Ok::<_, std::convert::Infallible>(None)).ok().flatten()
+    outline_text_art(None, n, include_frame, &InstanceRowEffects::default(), |_, _| Ok::<_, std::convert::Infallible>(None)).ok().flatten()
 }
 
 /// Outline type with its painted frame and give each inline graphic to `place_inline`,
@@ -846,15 +854,17 @@ pub(crate) fn outline_text_with_frame(n: &Node, include_frame: bool) -> Option<N
 pub fn outline_text_with_inlines<E>(
     doc: &Document,
     n: &Node,
+    rows: &InstanceRowEffects,
     place_inline: impl FnMut(&Node, Affine) -> Result<Option<Arc<Node>>, E>,
 ) -> Result<Option<Node>, E> {
-    outline_text_art(Some(doc), n, true, place_inline)
+    outline_text_art(Some(doc), n, true, rows, place_inline)
 }
 
 fn outline_text_art<E>(
     doc: Option<&Document>,
     n: &Node,
     include_frame: bool,
+    rows: &InstanceRowEffects,
     mut place_inline: impl FnMut(&Node, Affine) -> Result<Option<Arc<Node>>, E>,
 ) -> Result<Option<Node>, E> {
     let NodeKind::Text(t) = &n.kind else { return Ok(None) };
@@ -870,7 +880,18 @@ fn outline_text_art<E>(
             continue;
         }
         let mut piece = Node::path(n.id, PathData::from_bezpath(bp), Appearance::default());
-        let stroke = paint_type_piece(&mut piece, &run.style, bounds, t.xf);
+        let mut stroke = paint_type_piece(&mut piece, &run.style, bounds, t.xf);
+        for item in piece.appearance.items.iter_mut().filter(|item| crate::paints(item)) {
+            let row = if matches!(item, AppearanceItem::Fill(_)) { &rows.fill } else { &rows.stroke };
+            item.effects_mut().extend_from_slice(row);
+        }
+        // A stroke outlined for a nonuniform placement is now a filled path, but it still
+        // receives the effects of the original stroke row.
+        if let Some(stroke) = &mut stroke {
+            for item in stroke.appearance.items.iter_mut().filter(|item| crate::paints(item)) {
+                item.effects_mut().extend_from_slice(&rows.stroke);
+            }
+        }
         children.push(Arc::new(piece));
         children.extend(stroke.map(Arc::new));
     }

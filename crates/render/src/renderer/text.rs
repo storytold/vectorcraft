@@ -6,6 +6,7 @@ use super::{
 use super::{AntiAlias, Pixmap, single_threaded_context};
 use crate::paint;
 use crate::{MAX_RASTER_SIDE, TypeAntiAlias, TypeEdgeEntry};
+use vectorcraft_doc::overprint::{DiscardWhite, is_white};
 
 impl Renderer {
     /// The type path of type `n` with its own fills and strokes ([`Node::type_path_shape`]), which
@@ -254,6 +255,11 @@ impl Renderer {
         // Overprinting characters darken per draw, like overprinting fills and strokes
         // ([`proof`]); the object blend mode is Normal here or applied by an enclosing layer.
         let overprints = proof::overprints(f.opts);
+        // Composite symbol overrides can change the ink after proof preparation inspected the
+        // definition. Classify the final paint, keeping the proof's earlier separation decisions.
+        let check_white = overprints && f.doc.setup.discard_white_overprint && f.opts.proof.as_ref().is_none_or(|p| p.separations.is_none());
+        let white = std::cell::OnceCell::new();
+        let char_overprints = |on, paint| on && !(check_white && is_white(paint) && white.get_or_init(|| DiscardWhite::of(f.doc)).discards(paint));
         let overprint = |ctx: &mut RenderContext, on: bool| {
             if overprints {
                 ctx.set_blend_mode(if on { blend_mode(vectorcraft_color::BlendMode::Darken) } else { BlendMode::default() });
@@ -314,12 +320,12 @@ impl Renderer {
             ctx.set_fill_rule(peniko::Fill::NonZero);
             if paint::set_fill_paint(ctx, &run.style.fill, g.bounds, f) {
                 self.fold_alpha(ctx, f.ink, &run.style.fill);
-                overprint(ctx, run.style.overprint_fill);
+                overprint(ctx, char_overprints(run.style.overprint_fill, &run.style.fill));
                 ctx.fill_path(path);
             }
             if run.style.has_stroke() {
                 // Character strokes are drawn in text space, with their cap, join and dashes.
-                overprint(ctx, run.style.overprint_stroke);
+                overprint(ctx, char_overprints(run.style.overprint_stroke, &run.style.stroke));
                 let chars = kept.then_some((g, i));
                 let stroke = g.stroke(Some(i));
                 self.draw_stroke(ctx, f, t.xf, &stroke, FillRule::NonZero, &run.style.stroke_layer(), chars, g.bounds);
