@@ -29,15 +29,9 @@ impl WrapRefreshBudget {
     }
 
     pub(crate) fn refresh_layers(&mut self, before: &Document, doc: &mut Document) -> Result<()> {
-        let units = vectorcraft_doc::text::changed_wrap_copy_units(before, doc);
-        if let Some(remaining) = self.0.checked_sub(units) {
-            self.0 = remaining;
-            refresh(before, doc);
-        } else {
-            let changed = vectorcraft_doc::text::reuse_wrap_after_release(before, doc, &mut self.0)
-                .ok_or_else(|| EngineError::Other("Text Wrap: layer refresh exceeds the wrap work limit".into()))?;
-            refresh_layout_bounds(doc, changed);
-        }
+        let changed = vectorcraft_doc::text::resolve_wrap_bounded(before, doc, &mut self.0)
+            .ok_or_else(|| EngineError::Other("Text Wrap: layer refresh exceeds the wrap work limit".into()))?;
+        refresh_layout_bounds(doc, changed);
         Ok(())
     }
 
@@ -430,6 +424,40 @@ mod tests {
         assert_eq!(staged.node(text), rebuilt.node(text));
         let NodeKind::Text(text) = &staged.node(text).unwrap().kind else { panic!("expected area type") };
         assert_eq!(text.wrap.len(), 2);
+    }
+
+    #[test]
+    fn releasing_wraps_can_reuse_one_layer_and_rebuild_another() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+        let text = NodeId(area_type(&mut s));
+        let first = s.execute("shape.rectangle", &json!({"x": 10, "y": 50, "width": 80, "height": 80})).unwrap()["id"].as_u64().unwrap();
+        let middle = ellipse(&mut s);
+        let last = s.execute("shape.rectangle", &json!({"x": 240, "y": 150, "width": 30, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        s.execute("object.textWrap.make", &json!({"ids":[first,middle,last]})).unwrap();
+        let other = NodeId(area_type(&mut s));
+        s.edit("Create a separate wrap stack", |doc, _| {
+            let above = doc.add_layer(Some("Other"));
+            let mut area = std::sync::Arc::unwrap_or_clone(doc.remove(other)?);
+            area.extras_mut().wrap = Some(vectorcraft_doc::TextWrap { offset: 0.0, invert: false });
+            doc.insert(Some(above), 0, area)?;
+            Ok(())
+        })
+        .unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let mut staged = (*before).clone();
+        for id in [NodeId(middle), other] {
+            staged.node_mut(id).unwrap().extras_mut().wrap = None;
+        }
+        let mut expected = staged.clone();
+        super::refresh(&before, &mut expected);
+
+        let mut budget = super::WrapRefreshBudget(9);
+        assert!(vectorcraft_doc::text::changed_wrap_copy_units(&before, &staged) > budget.0);
+        budget.refresh_layers(&before, &mut staged).unwrap();
+        assert_eq!(staged.node(text), expected.node(text));
+        assert_eq!(staged.node(other), expected.node(other));
+        assert_eq!(budget.0, 0);
     }
 
     fn ellipse(s: &mut Session) -> u64 {

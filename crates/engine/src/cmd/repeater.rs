@@ -235,6 +235,76 @@ fn stored_patterns(doc: &Document) -> impl Iterator<Item = &PatternDef> {
     doc.patterns.iter().chain(doc.pattern_edit.iter().filter_map(|edit| edit.original.as_ref()))
 }
 
+/// Inline measurement updates placed text children without resolving the text that wraps
+/// around them. Rebuild each changed stored stack in its own coordinates before resampling.
+pub(crate) fn refresh_stored_inline_wrap(before: &Document, doc: &mut Document, wrap: &mut WrapRefreshBudget) -> Result<bool> {
+    let mut any = false;
+    let roots = doc
+        .symbols
+        .iter_mut()
+        .map(|symbol| &mut symbol.art)
+        .chain(doc.graph_designs.iter_mut().map(|graph| &mut graph.art))
+        .chain(doc.mounted_art.iter_mut().map(|(art, _)| art));
+    for (old, art) in definition_roots(before).zip(roots) {
+        if !Arc::ptr_eq(old, art) {
+            let masks = refresh_inline_mask_wrap(old, art, wrap)?.unwrap_or_else(|| art.clone());
+            *art = refresh_stored_wrap(masks, wrap)?;
+            any = true;
+        }
+    }
+    let patterns = doc.patterns.iter_mut().chain(doc.pattern_edit.iter_mut().filter_map(|edit| edit.original.as_mut()));
+    for (old, tile) in stored_patterns(before).zip(patterns) {
+        if old.art.iter().zip(&tile.art).any(|(a, b)| !Arc::ptr_eq(a, b)) {
+            for (old, art) in old.art.iter().zip(&mut tile.art) {
+                if let Some(updated) = refresh_inline_mask_wrap(old, art, wrap)? {
+                    *art = updated;
+                }
+            }
+            tile.art = resolve_tile_wrap(std::mem::take(&mut tile.art), wrap)?;
+            any = true;
+        }
+    }
+    for (old, layer) in before.layers.iter().zip(&mut doc.layers) {
+        if let Some(updated) = refresh_inline_mask_wrap(old, layer, wrap)? {
+            *layer = updated;
+            any = true;
+        }
+    }
+    Ok(any)
+}
+
+// The inline pass only updates and clones art. Positions and IDs of the stack members stay fixed.
+fn refresh_inline_mask_wrap(old: &Arc<Node>, art: &Arc<Node>, wrap: &mut WrapRefreshBudget) -> Result<Option<Arc<Node>>> {
+    if Arc::ptr_eq(old, art) {
+        return Ok(None);
+    }
+    let mut updated = None;
+    if let Some(old) = old.extras().mask.as_ref()
+        && let Some(mask) = art.extras().mask.as_ref()
+        && !Arc::ptr_eq(&old.art, &mask.art)
+    {
+        let masks = refresh_inline_mask_wrap(&old.art, &mask.art, wrap)?.unwrap_or_else(|| mask.art.clone());
+        let resolved = refresh_stored_wrap(masks, wrap)?;
+        if !Arc::ptr_eq(&resolved, &mask.art) {
+            let mut root = (**art).clone();
+            if let Some(mask) = root.extras_mut().mask.as_mut() {
+                mask.art = resolved;
+            }
+            updated = Some(root);
+        }
+    }
+    if let (Some(old), Some(children)) = (old.children(), art.children()) {
+        for (i, (old, child)) in old.iter().zip(children).enumerate() {
+            if let Some(child) = refresh_inline_mask_wrap(old, child, wrap)?
+                && let Some(children) = updated.get_or_insert_with(|| (**art).clone()).children_mut()
+            {
+                children[i] = child;
+            }
+        }
+    }
+    Ok(updated.map(Arc::new))
+}
+
 fn refresh_stored_backdrops(
     before: &Document,
     doc: &mut Arc<Document>,
@@ -302,11 +372,14 @@ fn refresh_tile_backdrops(
             changed.get_or_insert_with(|| tile.to_vec())[i] = art;
         }
     }
-    let Some(children) = changed else { return Ok(None) };
+    changed.map(|children| resolve_tile_wrap(children, wrap)).transpose()
+}
+
+fn resolve_tile_wrap(children: Vec<Arc<Node>>, wrap: &mut WrapRefreshBudget) -> Result<Vec<Arc<Node>>> {
     // Resolve against the whole tile in paint order, like the temporary pattern editing layer.
     let stack = Arc::new(Node::group(NodeId(0), children));
     let stack = wrap.resolve(&stack, true)?.unwrap_or(stack);
-    Ok(Arc::unwrap_or_clone(stack).children_mut().map(std::mem::take))
+    Ok(Arc::unwrap_or_clone(stack).children_mut().map(std::mem::take).unwrap_or_default())
 }
 
 fn refresh_stored_wrap(art: Arc<Node>, wrap: &mut WrapRefreshBudget) -> Result<Arc<Node>> {

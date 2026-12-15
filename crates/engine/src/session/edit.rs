@@ -41,9 +41,12 @@ fn refresh_repeater_dependents(
             None if previous.is_some() => st.doc.clone(),
             None => return Ok(()),
         };
-        let editing = (same_symbol_editor || st.doc.mask_edit.is_some()).then(|| st.doc.clone());
+        let before_inline = st.doc.clone();
+        let editing = same_symbol_editor || st.doc.mask_edit.is_some();
+        let mut stored_inline_changed = false;
         if let Some(m) = cmd::inline::refresh(st.inline_resolved.as_ref(), baseline, Arc::make_mut(&mut st.doc)) {
             st.inline_resolved = Some((st.doc.clone(), m));
+            stored_inline_changed = cmd::repeater::refresh_stored_inline_wrap(&before_inline, Arc::make_mut(&mut st.doc), wrap)?;
         }
         // Changing sampled scale or rotation can change the geometry of a placed
         // symbol. Refresh its dimension and connector dependents before the one
@@ -56,14 +59,13 @@ fn refresh_repeater_dependents(
         if !doc.text_threads.is_empty() {
             cmd::threads::reflow(&laid_out, doc);
         }
-        let Some(editing) = editing else { return Ok(()) };
-        let mask_changed = cmd::maskedit::sync(doc);
+        let mask_changed = editing && cmd::maskedit::sync(doc);
         // Opening the editor can resample the placed copy. Only edits within that session write back.
-        let symbol_changed = same_symbol_editor && cmd::symboledit::sync_text_layout(&editing, &laid_out, doc, wrap)?;
-        if !mask_changed && !symbol_changed {
+        let symbol_changed = same_symbol_editor && cmd::symboledit::sync_text_layout(&before_inline, &laid_out, doc, wrap)?;
+        if !mask_changed && !symbol_changed && !stored_inline_changed {
             return Ok(());
         }
-        previous = Some(editing);
+        previous = Some(before_inline);
     }
     Ok(())
 }

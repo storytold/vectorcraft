@@ -895,6 +895,25 @@ fn review_inline_bounds_follow_refreshed_backdrop() {
     .unwrap();
     let text = id_of(&s.execute("text.create", &json!({"x":0,"y":30,"text":"one two three","size":12,"area":{"width":100,"height":60}})).unwrap());
     s.execute("text.insertInline", &json!({"id":text.0,"at":0,"symbol":"Inline"})).unwrap();
+    let area = id_of(&s.execute("text.create", &json!({"x":0,"y":30,"text":"word ".repeat(12),"size":12,"area":{"width":100,"height":60}})).unwrap());
+    let source = id_of(&s.execute("text.create", &json!({"x":0,"y":38,"text":"X","size":12})).unwrap());
+    s.execute("text.insertInline", &json!({"id":source.0,"at":0,"symbol":"Inline"})).unwrap();
+    s.execute("object.textWrap.make", &json!({"ids":[source.0],"offset":0})).unwrap();
+    s.edit("Store the text wrap stack in a symbol", |d, _| {
+        let area = d.remove(area)?;
+        let source = d.remove(source)?;
+        let art = Arc::new(Node::group(d.alloc_id(), vec![area, source]));
+        d.symbols.push(Symbol { name: "Stored Wrap".into(), dynamic: false, art });
+        Ok(())
+    })
+    .unwrap();
+    let stored_wrap = |d: &vectorcraft_doc::Document| {
+        let stored = &d.symbols.iter().find(|symbol| symbol.name == "Stored Wrap").unwrap().art;
+        let NodeKind::Text(text) = &stored.children().unwrap()[0].kind else { panic!("stored area text") };
+        text.wrap.clone()
+    };
+    let before_wrap = stored_wrap(&s.doc().unwrap().doc);
+    assert!(!before_wrap.is_empty(), "the inline point text wraps the stored area text");
     let measure = |d: &vectorcraft_doc::Document| {
         let NodeKind::Text(t) = &d.node(text).unwrap().kind else { panic!("text") };
         (t.runs.iter().find_map(|r| r.inline.as_ref()).unwrap().bounds, t.cached_bounds)
@@ -908,6 +927,9 @@ fn review_inline_bounds_follow_refreshed_backdrop() {
     .unwrap();
     let d = &s.doc().unwrap().doc;
     let after = measure(d);
+    let after_wrap = stored_wrap(d);
+    assert_eq!(after_wrap.len(), before_wrap.len());
+    assert_ne!(after_wrap, before_wrap, "the stored wrap follows the changed inline outline");
     let mut resolved = (**d).clone();
     resolved.resolve_inline_art();
     assert_eq!(after.0, measure(&resolved).0);

@@ -1093,9 +1093,7 @@ fn repeat_release(s: &mut Session, p: &Value) -> Result<Value> {
 fn fix_ids(d: &mut Document, n: &mut Node, placed: &mut HashSet<NodeId>) {
     if n.id == NodeId(0) {
         n.id = d.alloc_id();
-        if matches!(&n.kind, NodeKind::Repeat(r) if matches!(&r.kind, RepeatKind::Repeater(g) if g.backdrop.sample.is_some())) {
-            placed.insert(n.id);
-        }
+        mark_placed_sample(n, placed);
     }
     if let Some(ch) = n.children_mut() {
         for c in ch.iter_mut() {
@@ -1105,6 +1103,16 @@ fn fix_ids(d: &mut Document, n: &mut Node, placed: &mut HashSet<NodeId>) {
     if let Some(mask) = n.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
         fix_ids(d, Arc::make_mut(&mut mask.art), placed);
     }
+}
+
+fn mark_placed_sample(node: &Node, placed: &mut HashSet<NodeId>) {
+    if matches!(&node.kind, NodeKind::Repeat(r) if matches!(&r.kind, RepeatKind::Repeater(g) if g.backdrop.sample.is_some())) {
+        placed.insert(node.id);
+    }
+}
+
+fn mark_materialized_samples(art: &Node, placed: &mut HashSet<NodeId>) {
+    walk_with_masks(art, &mut |node| mark_placed_sample(node, placed));
 }
 
 fn repeat_targets(s: &Session, p: &Value, command: &str) -> Result<Vec<NodeId>> {
@@ -1176,7 +1184,11 @@ impl<'a> RepeatExpansion<'a> {
         if depth >= vectorcraft_doc::depth::MAX_DEPTH {
             return Err(EngineError::Other(crate::TOO_DEEP.into()));
         }
-        let depth = super::brushsym::expand_colored_instance(d, art, &mut self.symbols_left, depth)?;
+        let placed_depth = super::brushsym::expand_colored_instance(d, art, &mut self.symbols_left, depth)?;
+        if placed_depth != depth {
+            // Materializing a sampled symbol assigns IDs to artwork that fix_ids could not see.
+            mark_materialized_samples(art, self.placed);
+        }
         if pattern::is_repeat(art) {
             if !nested {
                 return Ok(());
@@ -1184,7 +1196,7 @@ impl<'a> RepeatExpansion<'a> {
             *art = self.copies(d, art)?;
         }
         for child in art.children_mut().into_iter().flatten() {
-            self.finish_copies(d, Arc::make_mut(child), nested, depth + 1)?;
+            self.finish_copies(d, Arc::make_mut(child), nested, placed_depth + 1)?;
         }
         Ok(())
     }
@@ -1210,6 +1222,43 @@ pub(crate) fn expand_repeats(d: &mut Document, roots: &[NodeId], placed: &mut Ha
         work.replace(d, id, true)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod expansion_tests {
+    use super::*;
+    use craft_geom::{Affine, shapes};
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::node::OpacityMask;
+    use vectorcraft_doc::repeater::BackdropSample;
+    use vectorcraft_doc::{Appearance, Symbol};
+
+    #[test]
+    fn materialized_symbols_preserve_samples_in_their_art_and_masks() {
+        let mut doc = Document::new(200.0, 200.0);
+        let mut sampled = || {
+            let path = |id| Arc::new(Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
+            let mut spec = RepeatSpec::repeater(vec![path(doc.alloc_id())], path(doc.alloc_id()));
+            let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("repeater fixture") };
+            grid.backdrop.sample = BackdropSample::new(1, 1, Affine::scale(10.0), vec![[255, 0, 0]]).map(Arc::new);
+            Node::new(doc.alloc_id(), NodeKind::Repeat(spec))
+        };
+        let child = sampled();
+        let mask = sampled();
+        let original = [child.id, mask.id];
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(child)]);
+        group.extras_mut().mask = Some(OpacityMask::new(mask, true));
+        doc.symbols.push(Symbol { name: "With mask".into(), art: Arc::new(group), dynamic: false });
+        let mut instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "With mask".into(), xf: Affine::translate((20.0, 0.0)) });
+        instance.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+
+        let mut placed = HashSet::new();
+        RepeatExpansion::new(&mut placed).finish_copies(&mut doc, &mut instance, false, 0).unwrap();
+        let child = instance.children().unwrap()[0].id;
+        let mask = instance.extras().mask.as_ref().unwrap().art.id;
+        assert!(!original.contains(&child) && !original.contains(&mask));
+        assert_eq!(placed, HashSet::from([child, mask]), "both samples must survive the edit's refresh");
+    }
 }
 
 fn repeat_options(s: &mut Session, p: &Value) -> Result<Value> {

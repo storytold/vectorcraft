@@ -240,24 +240,31 @@ fn same_layer(before: &Document, index: usize, layer: &Arc<Node>) -> bool {
 /// are skipped; without it, every layer is resolved. Returns the area text objects whose shapes
 /// changed, whose cached bounds are then out of date.
 pub fn resolve_wrap(before: Option<&Document>, doc: &mut Document) -> Vec<NodeId> {
-    let mut updates: Vec<(NodeId, Vec<WrapShape>)> = vec![];
-    for (idx, layer) in doc.layers.iter().enumerate() {
-        if before.is_some_and(|before| same_layer(before, idx, layer)) {
-            continue;
+    let mut updates = Vec::new();
+    for (index, layer) in doc.layers.iter().enumerate() {
+        if !before.is_some_and(|before| same_layer(before, index, layer)) {
+            collect_layer_updates(layer, &mut updates);
         }
-        each_text([layer.as_ref()], |n, above| {
-            if let NodeKind::Text(t) = &n.kind {
-                let shapes = shapes_of(t, above);
-                if shapes != t.wrap {
-                    updates.push((n.id, shapes));
-                }
-            }
-        });
     }
+    apply_wrap_updates(doc, updates)
+}
+
+fn collect_layer_updates(layer: &Node, updates: &mut Vec<(NodeId, Vec<WrapShape>)>) {
+    each_text([layer], |node, above| {
+        if let NodeKind::Text(text) = &node.kind {
+            let shapes = shapes_of(text, above);
+            if shapes != text.wrap {
+                updates.push((node.id, shapes));
+            }
+        }
+    });
+}
+
+fn apply_wrap_updates(doc: &mut Document, updates: Vec<(NodeId, Vec<WrapShape>)>) -> Vec<NodeId> {
     let mut changed = Vec::with_capacity(updates.len());
     for (id, shapes) in updates {
-        if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
-            t.wrap = shapes;
+        if let Some(NodeKind::Text(text)) = doc.node_mut(id).map(|node| &mut node.kind) {
+            text.wrap = shapes;
             changed.push(id);
         }
     }
@@ -270,72 +277,108 @@ struct ReleasedWrap {
 }
 
 /// The cached shapes to remove when a full rebuild is too expensive.
-fn released_wrap_frames(before: &Document, doc: &Document, mut remaining: usize) -> Option<ReleasedWrap> {
+fn released_wrap_frames(old_layer: &Node, layer: &Node, mut remaining: usize) -> Option<ReleasedWrap> {
     let mut updates = Vec::new();
-    for (index, layer) in doc.layers.iter().enumerate() {
-        if same_layer(before, index, layer) {
-            continue;
-        }
-        let old_layer = before.layers.iter().find(|old| old.id == layer.id)?;
-        let mut old = Vec::new();
-        let mut current = Vec::new();
-        collect(old_layer, &mut old);
-        collect(layer, &mut current);
-        let mut current = current.into_iter().rev().peekable();
-        let mut slots = 0;
-        let mut removed = Vec::new();
-        for item in old.into_iter().rev() {
-            match item {
-                Item::Wrap(source) => {
-                    let kept = matches!(current.peek(), Some(Item::Wrap(node)) if std::ptr::eq(*node, source));
-                    if kept {
-                        current.next();
-                    }
-                    if outline_size(source).0 != 0 {
-                        if !kept {
-                            removed.push(slots);
-                        }
-                        slots += 1;
-                    }
+    let mut old = Vec::new();
+    let mut current = Vec::new();
+    collect(old_layer, &mut old);
+    collect(layer, &mut current);
+    let mut current = current.into_iter().rev().peekable();
+    let mut slots = 0;
+    let mut removed = Vec::new();
+    for item in old.into_iter().rev() {
+        match item {
+            Item::Wrap(source) => {
+                let kept = matches!(current.peek(), Some(Item::Wrap(node)) if std::ptr::eq(*node, source));
+                if kept {
+                    current.next();
                 }
-                Item::Text(frame) => {
-                    let Some(Item::Text(current)) = current.next() else { return None };
-                    if !std::ptr::eq(frame, current) {
+                if outline_size(source).0 != 0 {
+                    if !kept {
+                        removed.push(slots);
+                    }
+                    slots += 1;
+                }
+            }
+            Item::Text(frame) => {
+                let Some(Item::Text(current)) = current.next() else { return None };
+                if !std::ptr::eq(frame, current) {
+                    return None;
+                }
+                if !removed.is_empty() {
+                    let NodeKind::Text(text) = &frame.kind else { return None };
+                    if text.wrap.len() != slots {
                         return None;
                     }
-                    if !removed.is_empty() {
-                        let NodeKind::Text(text) = &frame.kind else { return None };
-                        if text.wrap.len() != slots {
-                            return None;
+                    remaining = remaining.checked_sub(slots)?;
+                    // Obtaining the shared text node mutably clones its cached shapes.
+                    // The anchors remain shared, but their chunk tables and the subpath lists are copied.
+                    for shape in &text.wrap {
+                        remaining = remaining.checked_sub(shape.path.subpaths.len())?;
+                        for subpath in &shape.path.subpaths {
+                            remaining = remaining.checked_sub(subpath.anchors.chunk_allocations().count())?;
                         }
-                        remaining = remaining.checked_sub(slots)?;
-                        // Obtaining the shared text node mutably clones its cached shapes.
-                        // The anchors remain shared, but their chunk tables and the subpath lists are copied.
-                        for shape in &text.wrap {
-                            remaining = remaining.checked_sub(shape.path.subpaths.len())?;
-                            for subpath in &shape.path.subpaths {
-                                remaining = remaining.checked_sub(subpath.anchors.chunk_allocations().count())?;
-                            }
-                        }
-                        updates.push((frame.id, removed.clone()));
                     }
+                    updates.push((frame.id, removed.clone()));
                 }
             }
         }
-        if current.next().is_some() {
-            return None;
-        }
+    }
+    if current.next().is_some() {
+        return None;
     }
     Some(ReleasedWrap { remaining, frames: updates })
 }
 
-/// Reuse the same text-space shapes after an edit that only removes wrap sources from the
-/// affected stacks. Return `None` without modifying the document if any other stack change
-/// needs a full reflow or even the cache scan exceeds the edit's work limit.
-pub fn reuse_wrap_after_release(before: &Document, doc: &mut Document, work: &mut usize) -> Option<Vec<NodeId>> {
-    let release = released_wrap_frames(before, doc, *work)?;
-    let mut changed = Vec::with_capacity(release.frames.len());
-    for (id, removed) in release.frames {
+/// Reflow changed layers within one edit's shared work limit. A layer that only lost wrap
+/// sources can keep its remaining cached shapes when that costs less than rebuilding them.
+/// The document and work balance are updated only after every affected layer fits.
+pub fn resolve_wrap_bounded(before: &Document, doc: &mut Document, work: &mut usize) -> Option<Vec<NodeId>> {
+    let costs: Vec<_> = doc
+        .layers
+        .iter()
+        .enumerate()
+        .filter(|(index, layer)| !same_layer(before, *index, layer))
+        .map(|(index, layer)| (index, stack_work([layer.as_ref()], true, true)))
+        .collect();
+    let full = costs.iter().map(|(_, units)| *units).fold(0, usize::saturating_add);
+    if let Some(remaining) = work.checked_sub(full) {
+        *work = remaining;
+        return Some(resolve_wrap(Some(before), doc));
+    }
+
+    let mut remaining = *work;
+    let mut rebuild = Vec::new();
+    let mut releases = Vec::new();
+    for (index, units) in costs {
+        let layer = &doc.layers[index];
+        let saved = units.checked_sub(1).and_then(|cheaper| {
+            let old = before.layers.iter().find(|old| old.id == layer.id)?;
+            let allowance = remaining.min(cheaper);
+            let release = released_wrap_frames(old, layer, allowance)?;
+            Some((allowance - release.remaining, release.frames))
+        });
+        if let Some((cost, frames)) = saved {
+            remaining -= cost;
+            releases.extend(frames);
+        } else {
+            remaining = remaining.checked_sub(units)?;
+            rebuild.push(index);
+        }
+    }
+    let mut updates = Vec::new();
+    for index in rebuild {
+        collect_layer_updates(&doc.layers[index], &mut updates);
+    }
+    *work = remaining;
+    let mut changed = apply_wrap_updates(doc, updates);
+    changed.extend(apply_cached_releases(doc, releases));
+    Some(changed)
+}
+
+fn apply_cached_releases(doc: &mut Document, frames: Vec<(NodeId, Vec<usize>)>) -> Vec<NodeId> {
+    let mut changed = Vec::with_capacity(frames.len());
+    for (id, removed) in frames {
         if let Some(NodeKind::Text(text)) = doc.node_mut(id).map(|n| &mut n.kind) {
             // Resolved shapes are stored bottom first; the old stack scan was top first.
             let mut old_slot = text.wrap.len();
@@ -347,8 +390,7 @@ pub fn reuse_wrap_after_release(before: &Document, doc: &mut Document, work: &mu
             changed.push(id);
         }
     }
-    *work = release.remaining;
-    Some(changed)
+    changed
 }
 
 fn symbol_wrap_roots(art: &Arc<Node>, group: bool) -> &[Arc<Node>] {
