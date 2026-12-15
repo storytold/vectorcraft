@@ -105,6 +105,9 @@ pub(crate) fn strips_follow(app: &mut VectorcraftApp, owner: &Owner, shown: bool
     let rail = owner.panel();
     if shown {
         for strip in app.ui.strips_hidden_with.remove(&rail).unwrap_or_default() {
+            if crate::panel_docking::layout_of(&app.ui).contains(&strip) {
+                continue;
+            }
             // A strip whose group has gone meanwhile stays closed.
             app.run("window.panel.dock", json!({ "panel": strip })).ok();
         }
@@ -135,15 +138,15 @@ pub const BASIC: &[(&str, &[&[&str]])] = &[
         "Shapes",
         &[
             &["rectangle", "roundedRectangle", "star", "lineSegment", "arc", "threePointArc", "spiral", "rectangularGrid", "polarGrid", "flare"],
-            &["ellipse", "circle", "curvatureCircle"],
+            &["ellipse"],
+            &["circle", "curvatureCircle"],
             &["polygon"],
-            &["shaper"],
         ],
     ),
     (
         "Draw",
         &[
-            &["pencil", "smooth", "pathEraser", "join"],
+            &["pencil", "shaper", "smooth", "pathEraser", "join"],
             &["eraser", "scissors", "knife", "trimAtCrossings", "mirrorCut", "lineCut", "rectCut"],
             &["paintbrush", "blobBrush"],
             &["pen", "addAnchor", "deleteAnchor", "anchorPoint", "quickPen", "smartPen"],
@@ -185,17 +188,32 @@ pub(crate) fn slots(app: &VectorcraftApp) -> Vec<(Option<&'static str>, Vec<&'st
 }
 
 /// The slot a group of tools is in the rail's last-used memory: the index of its first tool in the
-/// catalog, which stays put while the user edits the toolbar.
-pub(crate) fn slot_id(first: &str) -> SlotId {
+/// catalog, which stays put while the user edits the toolbar. The Circle tool's group counts as
+/// coming right after the Ellipse tool, where its tools were before they had a group of their own,
+/// so that saved slots keep their tools. `None` for an id that names no tool.
+pub(crate) fn saved_slot_id(first: &str) -> Option<SlotId> {
     static IDS: std::sync::OnceLock<std::collections::HashMap<&'static str, SlotId>> = std::sync::OnceLock::new();
     let ids = IDS.get_or_init(|| {
+        let circles = vectorcraft_tools::catalog::group_of(vectorcraft_tools::circle::ID).map_or(&[][..], |g| vectorcraft_tools::TOOL_GROUPS[g]);
+        let mut order = Vec::new();
+        for tool in vectorcraft_tools::catalog::all_tools().filter(|t| !circles.iter().any(|c| c.id == t.id)) {
+            order.push(tool.id);
+            if tool.id == "ellipse" {
+                order.extend(circles.iter().map(|t| t.id));
+            }
+        }
         let mut ids = std::collections::HashMap::new();
-        for (i, tool) in vectorcraft_tools::catalog::all_tools().enumerate() {
-            ids.entry(tool.id).or_insert_with(|| SlotId::try_from(i).unwrap_or(SlotId::MAX));
+        for (i, id) in order.into_iter().enumerate() {
+            ids.entry(id).or_insert_with(|| SlotId::try_from(i).unwrap_or(SlotId::MAX));
         }
         ids
     });
-    ids.get(first).copied().unwrap_or(SlotId::MAX)
+    ids.get(first).copied()
+}
+
+/// [`saved_slot_id`], or `SlotId::MAX` for an id that names no tool.
+pub(crate) fn slot_id(first: &str) -> SlotId {
+    saved_slot_id(first).unwrap_or(SlotId::MAX)
 }
 
 /// A rail tool that selects `id`: the tool's command in the catalog, which gives the button its name, its icon and
@@ -292,7 +310,8 @@ fn rail_glyph(ui: &Ui) -> u8 {
 
 /// Runs `body`, a rail's tools, with its icon buttons drawing [`rail_glyph`] glyphs. The side goes through a ribbon
 /// place's small icon side (`RibbonLook::small`), the one glyph side an icon button reads per scope, so `size.icon.lg`
-/// stays the side of the Fill and Stroke wells and of the icon column's glyphs.
+/// stays the side of the icon column's glyphs and the base side of the Fill and Stroke wells, which grow from it in a
+/// rail of two or more columns.
 fn with_rail_glyph<R>(ui: &mut Ui, body: impl FnOnce(&mut Ui) -> R) -> R {
     let glyph = rail_glyph(ui);
     with_env(
@@ -908,8 +927,8 @@ fn quad_bounds(quad: &[Point; 4]) -> craft_geom::Rect {
 }
 
 /// The Fill/Stroke proxy, Color/Gradient/None, the drawing modes and screen mode under the rail's
-/// tools: in two columns the three drawing modes show, in one only the current one, which cycles
-/// them. A row the rail is too narrow for goes on in the next line. The All Tools drawer's Show
+/// tools: in two columns the proxy's wells grow to the rail's width and the three drawing modes
+/// show, in one only the current mode, which cycles them. A row the rail is too narrow for goes on in the next line. The All Tools drawer's Show
 /// section hides any of them. The rail draws the rule that parts them from the tools, and they scroll with the tools
 /// in a short rail.
 fn bottom_controls(app: &mut VectorcraftApp, ui: &mut Ui, footer: RailFooter) {
@@ -919,7 +938,7 @@ fn bottom_controls(app: &mut VectorcraftApp, ui: &mut Ui, footer: RailFooter) {
     // none of it, such as the frames of a pointer move over the canvas, do not lay the controls out again. A part the
     // rail scrolled out of view still runs or replays, as the tool buttons do, so its accessibility nodes stay.
     if show.fill_stroke {
-        crate::panels::proxy_replayed(app, ui, "rail-proxy");
+        crate::panels::proxy_replayed(app, ui, "rail-proxy", footer.columns > 1);
     }
     // Color (the last solid colour), Gradient (the last gradient) and None, as commands, in small chips.
     if show.coloring {

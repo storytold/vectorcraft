@@ -777,7 +777,8 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   ([public source](https://helpx.adobe.com/vn_vi/illustrator/how-to/modern-logo-design.html); reflected copies are not
   taken, VectorCraft's own rule);
   with one such object or group selected with the Selection tool, the objects Start Global Edit would take are
-  highlighted on the canvas before it starts (`selecting_one_object_highlights_the_similar_objects_before_global_edit_starts`);
+  highlighted on the canvas before it starts (`selecting_one_object_highlights_the_similar_objects_before_global_edit_starts`),
+  unless Preferences › Selection & Anchor Display › Highlight Similar Objects is off;
   dynamic symbols (#4938): Symbol Options › Symbol Type (Dynamic Symbol / Static Symbol; `type` on
   `symbol.new` / `symbol.options` / `symbol.list`), an instance's own fill, stroke, opacity and blend for an
   object of a dynamic symbol's art (`symbol.instance.setAppearance`, by child-index path), drawn and exported

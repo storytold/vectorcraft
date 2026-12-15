@@ -1890,7 +1890,7 @@ fn the_place_cursors_files_ask_for_their_import_options_when_show_import_options
     assert_eq!(dialog_kind(&app), None);
 }
 
-/// A PDF the place cursor places embedded without asking takes the PDF Text preference.
+/// A PDF the place cursor places embedded without asking takes the Import PDF Text As preference.
 #[test]
 fn the_place_cursors_embedded_pdf_takes_the_pdf_text_preference() {
     use vectorcraft_testkit::pdf::{first_extra, pdf_with};

@@ -58,8 +58,9 @@ pub use envelope::{
     envelope_of, envelope_overlay, envelope_stroke_margin, set_type_ink, smooth_handles, warp_grid,
 };
 pub use expand::{
-    Hooks, MAX_GENERATED, Outliner, PatternTiles, affine_near, expand_deep, expand_deep_hooks, expand_live, expand_live_hooks, expand_live_with,
-    expanded_group, expanded_group_hooks, is_drawn_live, is_live, mesh_quad_nodes, mesh_warp_cost, mesh_warp_image, subtree_has_live,
+    Hooks, MAX_GENERATED, Outliner, PatternTiles, affine_near, charge_generated, expand_deep, expand_deep_hooks, expand_deep_mounted_hooks,
+    expand_live, expand_live_hooks, expand_live_with, expanded_group, expanded_group_hooks, is_drawn_live, is_live, mesh_quad_nodes, mesh_warp_cost,
+    mesh_warp_image, subtree_has_live, with_generation_budget,
 };
 pub(crate) use expand::{max_outset, mesh_warp_image_with};
 #[cfg(test)]

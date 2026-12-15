@@ -10,6 +10,19 @@ use vectorcraft_doc::NodeId;
 
 use super::{canvas, render_worker};
 
+/// What the active tool last heard of the pointer resting or moving over the canvas.
+#[derive(Clone, Copy, Default)]
+pub(crate) enum ToolHover {
+    /// The canvas does not have the pointer.
+    #[default]
+    None,
+    /// The canvas got the pointer back, or the view changed under it, since the tool's last hover: the tool gets one
+    /// once the view is still.
+    Pending,
+    /// The tool got a hover in this view frame.
+    Picked(Option<vectorcraft_tools::ScreenFrame>),
+}
+
 /// The outline of the object under the pointer in document units.
 #[derive(Clone)]
 pub(crate) struct Hovered {
@@ -70,9 +83,9 @@ pub struct CanvasCache {
     /// The shown web frame can still be patched outside this enclosure in its own raster pixels.
     /// Present only when all frame-size-dependent output has a known bound.
     pub view_sized_bounds: Option<craft_geom::Rect>,
-    /// Draws for a patch against a web frame with bounded view-sensitive art.
-    /// The renderer of the whole frame keeps its raster and derived-art caches across these patches.
-    pub web_patch_renderer: Option<Box<vectorcraft_render::Renderer>>,
+    /// Draws patches of a web frame and samples artwork for Color Picker. The whole-frame
+    /// renderer keeps its raster and derived-art state across both operations.
+    pub patch_renderer: Option<Box<vectorcraft_render::Renderer>>,
     /// The frame shown holds pixels the worker copied from its last frame, and when it was shown
     /// (seconds, egui's input time): it renders whole once it has been shown for
     /// [`canvas::STILL_SECS`] with the view unmoved.
@@ -167,6 +180,8 @@ pub struct CanvasCache {
     /// The view the canvas last drew and when it last changed (egui's input time): while it moves,
     /// the canvas doesn't hit-test the art under the pointer ([`canvas::hover_wait`], #2452).
     pub view_moved: Option<(canvas::ViewKey, f64)>,
+    /// Whether the active tool's last hover still fits the view under the pointer.
+    pub(crate) tool_hover: ToolHover,
     /// The cursor the active tool last gave over the canvas, with the tool and the modifier keys
     /// it was for: kept while the view moves.
     pub hover_cursor: Option<(&'static str, vectorcraft_tools::Mods, vectorcraft_tools::Cursor)>,

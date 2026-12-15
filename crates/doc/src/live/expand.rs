@@ -464,7 +464,7 @@ pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
         NodeKind::Envelope { content, kind, fidelity, options, frame, .. } => expand_envelope(content, kind, *fidelity, *options, **frame, hooks),
         NodeKind::Mesh(m) => mesh_quad_nodes(m, 8),
         NodeKind::Repeat(r) => r.expand(hooks.symbols),
-        NodeKind::PlacedDocument(p) => p.art(n),
+        NodeKind::PlacedDocument(p) => p.art_in(n, hooks.symbols),
         NodeKind::Intertwine { children } => crate::intertwine::expand(children),
         NodeKind::Image(_) => vec![crate::image_quad::distorted_art(n).unwrap_or_else(|| n.clone())],
         _ => vec![n.clone()],
@@ -516,7 +516,23 @@ pub fn expand_deep(n: &Node, outline: Outliner) -> Node {
 /// copy expanded on its own, so step counts capped one by one multiplied. Past it, live art
 /// expands to nothing.
 pub fn expand_deep_hooks(n: &Node, hooks: Hooks) -> Node {
+    expand_deep_drawing(n, hooks, false)
+}
+
+/// Evaluate live art while retaining mounted placements for a writer that draws them in local space.
+pub fn expand_deep_mounted_hooks(n: &Node, hooks: Hooks) -> Node {
+    expand_deep_drawing(n, hooks, true)
+}
+
+fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
     let _generating = Generating::enter();
+    if keep_mounted
+        && let NodeKind::PlacedDocument(p) = &n.kind
+        && hooks.symbols.and_then(|doc| doc.mounted_placement(p)).is_some()
+    {
+        // The writer charges the artwork when it draws this placement.
+        return n.clone();
+    }
     let mut out = if is_drawn_live(n) {
         let g = expanded_group_hooks(n, hooks);
         if !Generating::charge(g.count()) {
@@ -534,7 +550,7 @@ pub fn expand_deep_hooks(n: &Node, hooks: Hooks) -> Node {
                 continue;
             }
             if subtree_has_drawn_live(c) {
-                *c = Arc::new(expand_deep_hooks(c, hooks));
+                *c = Arc::new(expand_deep_drawing(c, hooks, keep_mounted));
             }
         }
     }
@@ -544,6 +560,17 @@ pub fn expand_deep_hooks(n: &Node, hooks: Hooks) -> Node {
 /// Most objects one evaluation of live art (an expansion, an envelope's mapping and everything
 /// inside them) may make.
 pub const MAX_GENERATED: usize = 4_000_000;
+
+/// Share one budget across a drawn expansion and the live objects it draws later.
+pub fn with_generation_budget<T>(limit: usize, run: impl FnOnce() -> T) -> T {
+    let _generating = Generating::with_limit(limit);
+    run()
+}
+
+/// Charge deferred artwork drawn inside a generation budget.
+pub fn charge_generated(n: usize) -> bool {
+    Generating::charge(n)
+}
 
 std::thread_local! {
     /// What is left of [`MAX_GENERATED`] for the evaluation running on this thread; `None` outside
@@ -556,9 +583,13 @@ struct Generating(bool);
 
 impl Generating {
     fn enter() -> Self {
+        Self::with_limit(MAX_GENERATED)
+    }
+
+    fn with_limit(limit: usize) -> Self {
         let outermost = GENERATED_LEFT.get().is_none();
         if outermost {
-            GENERATED_LEFT.set(Some(MAX_GENERATED));
+            GENERATED_LEFT.set(Some(limit.min(MAX_GENERATED)));
         }
         Self(outermost)
     }

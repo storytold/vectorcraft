@@ -7,7 +7,7 @@ use write_fonts::tables::glyf::Bbox;
 impl Letters {
     pub fn check_format(&self, format: &str) -> Result<(), String> {
         match format {
-            "otf" if !self.plan.masters.is_empty() => Err("Choose TTF, WOFF or WOFF2 for variable weights.".into()),
+            "otf" if self.plan.is_variable() => Err("Choose TTF, WOFF or WOFF2 for variable fonts.".into()),
             "svg" | "ufoz" if !self.plan.is_empty() => Err("Use a binary font format to preserve OpenType features.".into()),
             _ => Ok(()),
         }
@@ -182,9 +182,12 @@ pub(crate) fn cff_data(letters: &Letters, family: &str, bbox: [i16; 4]) -> Resul
     let strings = index(&names)?;
     let chars = index(&programs)?;
     let mut cff = vec![1, 0, 4, 4];
-    cff.extend(index(&[format!("{}-Regular", family.replace(' ', "")).into_bytes()])?);
+    cff.extend(index(&[format!("{}-{}", family.replace(' ', ""), letters.plan.style.label().replace(' ', "")).into_bytes()])?);
     let top = |offset: i32| {
         let mut dict = Vec::new();
+        if letters.plan.italic_angle != 0 {
+            dict.extend([(i16::from(letters.plan.italic_angle) + 139) as u8, 12, 2]);
+        }
         for n in bbox {
             dict.push(28);
             dict.extend(n.to_be_bytes());
@@ -244,10 +247,17 @@ fn source(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<
         kern.entry(a).or_default().push((b, n));
     }
     let slug = family.replace(' ', "");
+    let style = letters.plan.style.label();
+    let angle = letters.plan.italic_angle;
+    let weight = if letters.plan.style.bold() { 700 } else { 400 };
+    let style_map = style.to_ascii_lowercase();
     if format == "svg" {
         let descent = 1000 - ascent;
         let mut svg = format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg"><defs><font id="font-{slug}-Regular" horiz-adv-x="600"><font-face font-family="{family}" units-per-em="1000" ascent="{ascent}" descent="{descent}"/><missing-glyph/><glyph unicode=" " glyph-name="space" horiz-adv-x="300"/>"#
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><defs><font id="font-{slug}-{}" horiz-adv-x="600"><font-face font-family="{family}" font-weight="{}" font-style="{}" slope="{angle}" units-per-em="1000" ascent="{ascent}" descent="{descent}"/><missing-glyph/><glyph unicode=" " glyph-name="space" horiz-adv-x="300"/>"#,
+            style.replace(' ', ""),
+            if letters.plan.style.bold() { "bold" } else { "normal" },
+            if letters.plan.style.italic() { "italic" } else { "normal" },
         );
         for (&ch, (path, width)) in letters.iter() {
             let _ =
@@ -269,7 +279,7 @@ fn source(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<
     put(
         "fontinfo.plist",
         plist(&format!(
-            "<dict><key>familyName</key><string>{family}</string><key>styleName</key><string>Regular</string><key>unitsPerEm</key><integer>1000</integer><key>ascender</key><integer>{ascent}</integer><key>descender</key><integer>{descent}</integer></dict>"
+            "<dict><key>familyName</key><string>{family}</string><key>styleName</key><string>{style}</string><key>styleMapFamilyName</key><string>{family}</string><key>styleMapStyleName</key><string>{style_map}</string><key>openTypeOS2WeightClass</key><integer>{weight}</integer><key>italicAngle</key><integer>{angle}</integer><key>unitsPerEm</key><integer>1000</integer><key>ascender</key><integer>{ascent}</integer><key>descender</key><integer>{descent}</integer></dict>"
         )),
     );
     put("glyphs/space.glif", r#"<glyph name="space" format="2"><advance width="300"/><unicode hex="0020"/></glyph>"#.into());

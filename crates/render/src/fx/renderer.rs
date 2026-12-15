@@ -94,7 +94,7 @@ impl Renderer {
             _ => return None,
         };
         let linear = linear_key(f.view);
-        let key = (n as *const Node as usize, i, f.ink, f.raster_neutral_marks(n));
+        let key = self.raster_key(f, n, i, f.ink);
         let stamp = self.stamp;
         let interacting = f.opts.interacting;
         // What the silhouette reads: as the raster kept for `n` found it, else found now.
@@ -337,7 +337,7 @@ impl Renderer {
         };
         let (linear, stamp, size) = (linear_key(f.view), self.stamp, reach.size());
         let fits = |k: &crate::frame::RasterKey, e: &ShadowEntry| {
-            (k.1, k.2, k.3) == (key.1, key.2, key.3)
+            (k.1, k.2, k.3, k.4) == (key.1, key.2, key.3, key.4)
                 && e.stamp < stamp
                 && e.linear == linear
                 && e.view.is_none()
@@ -1382,6 +1382,7 @@ mod tests {
             unseparated_art: None,
             editor_marks: None,
             unseparated: None,
+            brush_plate: None,
             blended_editor_marks: None,
             editor_probe: None,
             blending_editor_marks: false,
