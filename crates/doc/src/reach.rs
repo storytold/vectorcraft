@@ -97,12 +97,18 @@ fn head_ends(st: &StrokeLayer, bp: &BezPath) -> Vec<(Point, Vec2, bool)> {
     out
 }
 
-fn shifted_profile_u(start: f64, closed: bool, u: f64) -> f64 {
-    if closed && start != 0.0 {
-        let wrapped = (u - start).rem_euclid(1.0);
-        if wrapped >= 1.0 - 1e-9 || wrapped <= 1e-9 { 0.0 } else { wrapped }
+fn signed_seam_u(start: f64, closed: bool, u: f64) -> (bool, f64) {
+    if !closed {
+        return (false, u);
+    }
+    let raw = u - start;
+    let signed = raw - raw.round();
+    if signed.abs() <= 1e-12 {
+        (true, 0.0)
+    } else if signed < 0.0 {
+        (false, (1.0 + signed).min(1.0 - 1e-12))
     } else {
-        u
+        (false, signed.max(1e-12))
     }
 }
 
@@ -114,13 +120,8 @@ fn seam_join_width(profile: &WidthProfile) -> (f64, f64) {
 
 fn profile_sample_at(profile: &WidthProfile, start: f64, closed: bool, u: f64) -> (f64, f64) {
     if closed && start != 0.0 {
-        let raw = u - start;
-        let signed = raw - raw.round();
-        if signed.abs() <= 1e-12 {
-            return seam_join_width(profile);
-        }
-        let s = if signed < 0.0 { (1.0 + signed).min(1.0 - 1e-12) } else { signed.max(1e-12) };
-        profile.at(s)
+        let (at_seam, s) = signed_seam_u(start, true, u);
+        if at_seam { seam_join_width(profile) } else { profile.at(s) }
     } else {
         profile.at(u)
     }
@@ -129,12 +130,18 @@ fn profile_sample_at(profile: &WidthProfile, start: f64, closed: bool, u: f64) -
 /// Width at a corner join: takes the maximum of incoming and outgoing limits so step discontinuities
 /// right at a vertex retain full painted join reach.
 fn join_sample_at(profile: &WidthProfile, start: f64, closed: bool, u: f64) -> (f64, f64) {
-    let s = shifted_profile_u(start, closed, u);
-    if closed && (s <= 1e-9 || s >= 1.0 - 1e-9) {
-        seam_join_width(profile)
-    } else {
+    let (at_seam, s) = signed_seam_u(start, closed, u);
+    if at_seam {
+        return seam_join_width(profile);
+    }
+    let pts = &profile.points;
+    let i = pts.partition_point(|q| q.0 < s - 1e-12);
+    let step_at_s = (i..pts.len().saturating_sub(1)).take_while(|&k| pts[k].0 <= s + 1e-12).any(|k| (pts[k + 1].0 - pts[k].0).abs() <= 1e-9);
+    if step_at_s {
         let ((bl, br), (al, ar)) = profile.around(s);
         (bl.max(al), br.max(ar))
+    } else {
+        profile.at(s)
     }
 }
 
@@ -2240,5 +2247,14 @@ mod tests {
             !seam_face.hits_segment(&sq, FillRule::NonZero, Point::new(50.0000002, -1.0), Point::new(51.0, -1.0)),
             "segment starting 2e-7 pt past shifted seam stays narrow"
         );
+
+        // Corner 2e-7 pt past shifted seam (0.2499999995 vs 0.25) uses narrow outgoing width, not 5 pt seam radius.
+        let near_corner = stroke(10.0, |s| {
+            s.join = LineJoin::Round;
+            s.cap = LineCap::Butt;
+            s.profile = Some(WidthProfile::taper_start());
+            s.profile_start = 0.2499999995;
+        });
+        assert!(!near_corner.hits(&sq, FillRule::NonZero, Point::new(103.0, -1.0), 0.0), "corner past shifted seam stays narrow");
     }
 }

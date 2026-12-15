@@ -22,23 +22,49 @@ pub fn fraction_at(sp: &SubPath, seg: usize, t: f64) -> f64 {
     ((before + part) / total).clamp(0.0, 1.0)
 }
 
-/// Point and unit tangent at fraction `f` of the subpath's length.
-pub fn eval_fraction(sp: &SubPath, f: f64) -> Option<(Point, Vec2)> {
+/// Point and unit tangent at fraction `f` of the subpath's length. For closed subpaths at a corner
+/// seam, `incoming = Some(false)` takes the outgoing segment tangent and `Some(true)` takes the
+/// incoming segment tangent.
+pub fn eval_fraction_side(sp: &SubPath, f: f64, incoming: Option<bool>) -> Option<(Point, Vec2)> {
     let l = seg_lengths(sp);
     let total: f64 = l.iter().sum();
     if l.is_empty() {
         return sp.anchors.first().map(|a| (a.p, Vec2::new(1.0, 0.0)));
     }
+    if total <= 1e-12 {
+        let c = sp.segment(0);
+        return Some((c.eval(0.0), tangent(&c, 0.0)));
+    }
+    let eps = 1e-9 * total;
     let mut target = f.clamp(0.0, 1.0) * total;
+    if sp.closed && incoming == Some(true) && target <= eps {
+        target = total;
+    } else if sp.closed && incoming == Some(false) && total - target <= eps {
+        target = 0.0;
+    }
     for (i, len) in l.iter().enumerate() {
-        if target <= *len || i == l.len() - 1 {
+        let pick = match incoming {
+            Some(false) => (target + eps < *len && *len > 1e-12) || i == l.len() - 1,
+            _ => (target <= *len + eps && (*len > 1e-12 || target <= eps)) || i == l.len() - 1,
+        };
+        if pick {
+            if sp.closed && incoming == Some(false) && i == l.len() - 1 && target + eps >= *len {
+                let first_live = l.iter().position(|&v| v > 1e-12).unwrap_or(0);
+                let c = sp.segment(first_live);
+                return Some((c.eval(0.0), tangent(&c, 0.0)));
+            }
             let c = sp.segment(i);
-            let t = if *len > 1e-12 { c.inv_arclen(target.min(*len), ACC) } else { 0.0 };
+            let t = if *len > 1e-12 { c.inv_arclen(target.clamp(0.0, *len), ACC) } else { 0.0 };
             return Some((c.eval(t), tangent(&c, t)));
         }
         target -= len;
     }
     None
+}
+
+/// Point and unit tangent at fraction `f` of the subpath's length.
+pub fn eval_fraction(sp: &SubPath, f: f64) -> Option<(Point, Vec2)> {
+    eval_fraction_side(sp, f, None)
 }
 
 /// Unit tangent of a cubic at `t` (falls back to the chord for degenerate derivatives).

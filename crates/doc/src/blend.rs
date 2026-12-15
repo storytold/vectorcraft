@@ -1017,7 +1017,7 @@ impl Orient {
     /// Where a closed subpath now starts, as a fraction of its length; 0 for an open one.
     fn seam(&self) -> f64 {
         let s = if self.closed { self.start.rem_euclid(1.0) } else { 0.0 };
-        if s > 1e-9 && s < 1.0 - 1e-9 { s } else { 0.0 }
+        if s > 1e-12 && s < 1.0 - 1e-12 { s } else { 0.0 }
     }
 
     fn is_identity(&self) -> bool {
@@ -1053,8 +1053,8 @@ fn reoriented<V: Copy>(points: &[(f64, V)], o: Orient, at: impl Fn(f64) -> V, wr
     if s > 0.0
         && let (Some(&(_, first)), Some(&(_, last))) = (points.first(), points.last())
     {
-        let i = points.partition_point(|q| q.0 < s - 1e-9);
-        let j = points.partition_point(|q| q.0 <= s + 1e-9).max(i);
+        let i = points.partition_point(|q| q.0 < s - 1e-12);
+        let j = points.partition_point(|q| q.0 <= s + 1e-12).max(i);
         let (before, after) = match points.get(i..j) {
             Some([p, .., q]) => (p.1, q.1),
             Some([p]) => (p.1, p.1),
@@ -1202,7 +1202,7 @@ fn reorient_profile_points(p: &WidthProfile, o: Orient) -> WidthProfile {
     const CUT_SAMPLES: usize = 32;
     let seam = o.seam();
     let other_spans = if seam > 0.0 {
-        p.points.windows(2).filter(|w| w[1].0 - w[0].0 > 1e-9 && !(w[0].0 < seam - 1e-9 && w[1].0 > seam + 1e-9)).count()
+        p.points.windows(2).filter(|w| w[1].0 - w[0].0 > 1e-9 && !(w[0].0 < seam - 1e-12 && w[1].0 > seam + 1e-12)).count()
     } else {
         0
     };
@@ -1215,7 +1215,7 @@ fn reorient_profile_points(p: &WidthProfile, o: Orient) -> WidthProfile {
             && let Some(&(next_t, _, _)) = p.points.get(idx + 1)
             && next_t - t > 1e-9
         {
-            let is_cut = t < seam - 1e-9 && next_t > seam + 1e-9;
+            let is_cut = t < seam - 1e-12 && next_t > seam + 1e-12;
             let samples = if is_cut { CUT_SAMPLES } else { other_samples };
             for k in 1..samples {
                 let f = t + (next_t - t) * k as f64 / samples as f64;
@@ -7045,5 +7045,21 @@ mod tests {
         let step64 = Lerp::new(&sq64_a, &sq64_b, (Some(1), Some(1))).at(0.5);
         let p64_len = step64.appearance.stroke().unwrap().profile.as_ref().unwrap().points.len();
         assert!(p64_len < 400, "turned 64-knot blend stays bounded: {p64_len}");
+
+        // Small accepted nonzero offsets (5e-10) preserve their seam dot width (~0.5 halfway vs start=0).
+        let mut ap_eps = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0);
+        {
+            let st = ap_eps.stroke_mut().unwrap();
+            st.profile = Some(WidthProfile::taper_start());
+            st.profile_start = 5e-10;
+        }
+        let mut ap_zero = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0);
+        ap_zero.stroke_mut().unwrap().profile = Some(WidthProfile::taper_start());
+        let n_eps = Arc::new(Node::path(NodeId(16), sq.clone(), ap_eps));
+        let n_zero = Arc::new(Node::path(NodeId(17), sq, ap_zero));
+        let half_eps = Lerp::new(&n_eps, &n_zero, (None, None)).at(0.5);
+        let st_eps = half_eps.appearance.stroke().unwrap();
+        let dot_w = st_eps.profile_width_at(st_eps.profile.as_ref().unwrap(), 0.0, true);
+        assert!((dot_w.0 - 0.5).abs() < 1e-4 && (dot_w.1 - 0.5).abs() < 1e-4, "5e-10 offset blends to ~0.5 dot factor: {dot_w:?}");
     }
 }

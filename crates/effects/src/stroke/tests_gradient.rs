@@ -611,4 +611,27 @@ fn dash_cap_across_gradient_uses_endpoint_width_across_shifted_seam() {
     wide_dots.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.0001, 0.0, 0.0), (0.5, 1.0, 1.0), (1.0, 1.0, 1.0)] });
     let wsl = slices(&long_line, &wide_dots);
     assert!(!wsl.is_empty() && wsl.len() < 10_000, "overlapping wide dot zones remain bounded: {}", wsl.len());
+
+    // Outside square cap extends by its full unclipped raw width (10 pt on 10 pt Outside stroke -> to x=60).
+    let mut outside_sq = stroke(10.0, StrokeGradientMode::Across);
+    outside_sq.align = StrokeAlign::Outside;
+    outside_sq.cap = LineCap::Square;
+    outside_sq.profile = Some(WidthProfile::taper_start());
+    outside_sq.profile_start = 0.125;
+    outside_sq.dash = Some(Dash { pattern: vec![50.0, 350.0], offset: 0.0, ..Default::default() });
+    let osl = slices(&sq, &outside_sq);
+    let cap_slice = osl.iter().rev().find(|s| s.shape.contains(Point::new(58.0, -2.0))).expect("outside square cap slice at (58, -2)");
+    assert!(cap_slice.from.distance(cap_slice.to) >= 9.9, "outside square cap keeps full 10 pt span at (58, -2): {:?}", cap_slice);
+
+    // Large dashed 100,000 pt open line with 256 gradient stops keeps total mesh points bounded below MAX_MESH_POINTS.
+    let huge_line = poly(&[(0.0, 0.0), (100_000.0, 0.0)], false);
+    let mut huge_st = stroke(4.0, StrokeGradientMode::Across);
+    huge_st.cap = LineCap::Round;
+    huge_st.profile = Some(WidthProfile::taper_end());
+    huge_st.dash = Some(Dash { pattern: vec![1.0, 10.0], offset: 0.0, ..Default::default() });
+    let stops: Vec<GradientStop> = (0..256).map(|i| GradientStop::new(i as f32 / 255.0, Color::gray(i as f32 / 255.0))).collect();
+    let g_256 = Gradient::new(vectorcraft_color::GradientKind::Linear, stops);
+    let huge_meshes = gradient_meshes(&huge_line, FillRule::NonZero, &huge_st, &g_256);
+    let total_mesh_pts: usize = huge_meshes.iter().map(|m| m.points.len()).sum();
+    assert!(!huge_meshes.is_empty() && total_mesh_pts < super::gradient::MAX_MESH_POINTS, "bounded total mesh points: {total_mesh_pts}");
 }

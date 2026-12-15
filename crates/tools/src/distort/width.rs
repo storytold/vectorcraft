@@ -43,7 +43,7 @@ use serde_json::json;
 use vectorcraft_brush::Brush;
 use vectorcraft_doc::{Document, NodeId, NodeKind, StrokeAlign, StrokeLayer};
 
-use super::pathutil::{eval_fraction, left_normal, nearest_fraction, seg_lengths, tangent};
+use super::pathutil::{eval_fraction, eval_fraction_side, left_normal, nearest_fraction, seg_lengths, tangent};
 use super::{BLUE, diamond};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
@@ -252,6 +252,18 @@ fn unit_vec(v: Vec2) -> Vec2 {
 fn norm_start(t: f64) -> f64 {
     let s = t.rem_euclid(1.0);
     if s >= 1.0 - 1e-12 || s <= 1e-12 { 0.0 } else { s }
+}
+
+fn endpoint_side(closed: bool, t: f64) -> Option<bool> {
+    if !closed {
+        None
+    } else if t <= 1e-9 {
+        Some(false)
+    } else if t >= 1.0 - 1e-9 {
+        Some(true)
+    } else {
+        None
+    }
 }
 
 fn seg_index_at_fraction(lens: &[f64], total: f64, frac: f64) -> usize {
@@ -711,7 +723,7 @@ impl WidthTool {
             .filter(|(index, _)| !hidden.contains(&Some(*index)))
             .filter_map(|(index, (t, l, r))| {
                 let path_t = st.path_t(*t, sp.closed);
-                let (p, tan) = eval_fraction(sp, path_t)?;
+                let (p, tan) = eval_fraction_side(sp, path_t, endpoint_side(sp.closed, *t))?;
                 Some(WPoint { index, t: *t, p, n: left_normal(tan), left: l * st.width / 2.0, right: r * st.width / 2.0 })
             })
             .collect()
@@ -1319,7 +1331,7 @@ impl Tool for WidthTool {
                             if !(0.0..=1.0).contains(&unclamped) {
                                 let clamped = unclamped.clamp(0.0, 1.0);
                                 let cp_t = stroke_of(cx.doc, d.spot.owner).map_or(clamped, |st| st.path_t(clamped, sp.closed));
-                                if let Some((cp, ctan)) = eval_fraction(sp, cp_t) {
+                                if let Some((cp, ctan)) = eval_fraction_side(sp, cp_t, endpoint_side(sp.closed, clamped)) {
                                     (next_t, nq, nn) = (clamped, cp, left_normal(ctan));
                                 }
                             }
@@ -2933,5 +2945,32 @@ mod tests {
                 && pts_tri.iter().any(|pt| (pt[0] - 0.565).abs() < 1e-3 && (pt[1] - 2.0).abs() < 1e-6),
             "opposite-edge jump after clamp keeps raw chord check: {pts_tri:?}"
         );
+
+        // Shifted corner seam (0.25 at (300, 100)) preserves outgoing tangent for t=0 and incoming tangent for t=1.
+        let mut d_corner = Document::new(500.0, 500.0);
+        let l_corner = d_corner.layers[0].id;
+        let id_corner = d_corner.alloc_id();
+        let mut ap_corner = Appearance::default_art();
+        {
+            let st = ap_corner.stroke_mut().unwrap();
+            st.width = 10.0;
+            st.profile_start = 0.25;
+            st.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 3.0, 3.0)] });
+        }
+        let sq_corner = PathData::single(SubPath::polyline(
+            &[Point::new(100.0, 100.0), Point::new(300.0, 100.0), Point::new(300.0, 300.0), Point::new(100.0, 300.0)],
+            true,
+        ));
+        d_corner.insert(Some(l_corner), 0, Node::path(id_corner, sq_corner, ap_corner)).unwrap();
+        let c_corner = cx(&d_corner, &s, &p);
+        let wpts = WidthTool::points_of(&c_corner, id_corner, id_corner, 0, [None, None]);
+        // t=0 outgoing handle along right edge sits at (305, 100); dragging right to (310, 100) doubles width factor 1 -> 2.
+        assert!((wpts[0].p + wpts[0].n * wpts[0].left).distance(Point::new(305.0, 100.0)) < 1e-6, "outgoing handle at (305, 100): {:?}", wpts[0]);
+        assert!((wpts[1].p + wpts[1].n * wpts[1].left).distance(Point::new(300.0, 85.0)) < 1e-6, "incoming handle at (300, 85): {:?}", wpts[1]);
+        let mut t_corner = WidthTool::default();
+        assert!(!t_corner.pointer(&c_corner, &ev(PointerKind::Down, 305.0, 100.0, Mods::default())).is_empty());
+        let drag_c = t_corner.pointer(&c_corner, &ev(PointerKind::Drag, 310.0, 100.0, Mods::default()));
+        let [Action::Preview(_, val_c)] = drag_c.as_slice() else { panic!("expected width preview: {drag_c:?}") };
+        assert!((val_c["left"].as_f64().unwrap() - 10.0).abs() < 1e-6, "horizontal drag updates outgoing corner width to 10 pt: {val_c}");
     }
 }

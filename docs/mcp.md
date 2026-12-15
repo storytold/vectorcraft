@@ -12982,7 +12982,8 @@ profile, which runs along every subpath (the Width tool shows each subpath's poi
 (`mods: {alt: true, shift: true}`) on a stroked path where no width point sits adds a width point there with the
 stroke's current width in one undo step without opening Width Point Edit. On a path whose subpaths are all closed and
 that has a variable width profile, dragging the starting-point triangle (hold `Shift` to snap to path anchors and eighths; or call
-`stroke.widthProfile.setStart {id, start}`) shifts where the profile starts along the path (`0..1`) in one undo step;
+`stroke.widthProfile.setStart {id, start}`) shifts where the profile starts along the path (`0..1`), adding an undo step only when
+the normalized `start` value changes (passing its existing value succeeds without adding an undo step);
 width-point `t` coordinates are measured relative to the shifted profile (`(pathFraction - start) mod 1`), so after
 `start: 0.25`, `stroke.widthPoint.set` with `t: 0.1` places the width point at path fraction `0.35` (and targeting path
 fraction `0.1` requires `t: 0.85`). A path with any open subpath disables the start control for all of its subpaths and
