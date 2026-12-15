@@ -123,7 +123,7 @@ enum StopTargets {
 /// What a stop edit reaches now: the Type tool's frame and range, the story after Select All, or
 /// the selected stories with the Selection tool ([`apply`]).
 fn stop_targets(app: &VectorcraftApp) -> StopTargets {
-    match super::character::text_editing(app) {
+    match super::character::text_editing_shown(app) {
         Some((id, start, end)) => super::character::text_story(app).map_or(StopTargets::Range(id, start, end), StopTargets::Frames),
         None => StopTargets::Frames(super::character::selected_stories(app)),
     }

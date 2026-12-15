@@ -1869,20 +1869,14 @@ fn clear_all_without_stops_leaves_a_size_scrub_open() {
     assert_eq!(app.session.active().unwrap().doc, before);
 }
 
-/// Delete Tab uses the paragraph at the caret after a size scrub reflows threaded text.
-/// The other paragraph keeps its stops, and the size and stop edits undo separately.
-#[test]
-fn delete_tab_keeps_a_size_scrub_and_edits_the_paragraph_at_the_caret() {
-    use super::super::character::{apply_text_event, format, text_editing};
-    use craft::behavior::Mixed;
-
+/// Two threaded frames with different stops in the first two paragraphs and the caret in the second paragraph.
+fn threaded_tabs_at_caret() -> (VectorcraftApp, u64, u64, usize) {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({})).unwrap();
-    let first = "First paragraph wraps over lines.\n";
-    let text = format!("{first}Second paragraph.");
+    let text = "First paragraph wraps over lines.\nSecond paragraph.";
     let area = json!({"x": 10, "y": 10, "text": text, "size": 12, "area": {"width": 150, "height": 60}});
     let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
-    let caret = first.len() + 1;
+    let caret = text.find("Second").unwrap() + 1;
     for (at, stops) in [(0, [36, 72]), (caret, [90, 110])] {
         let stops = json!([{"position": stops[0]}, {"position": stops[1]}]);
         app.run("text.tabs.set", json!({"id": a, "start": at, "end": at, "stops": stops})).unwrap();
@@ -1892,6 +1886,17 @@ fn delete_tab_keeps_a_size_scrub_and_edits_the_paragraph_at_the_caret() {
     app.select_tool("type");
     app.session.set_tool_option("textSelection", &json!({"editing": a, "anchor": caret, "caret": caret}));
     assert_eq!(stop_positions(&app), [90.0, 110.0]);
+    (app, a, b, caret)
+}
+
+/// Delete Tab uses the paragraph at the caret after a size scrub reflows threaded text.
+/// The other paragraph keeps its stops, and the size and stop edits undo separately.
+#[test]
+fn delete_tab_keeps_a_size_scrub_and_edits_the_paragraph_at_the_caret() {
+    use super::super::character::{apply_text_event, format, text_editing};
+    use craft::behavior::Mixed;
+
+    let (mut app, a, b, caret) = threaded_tabs_at_caret();
     let before = app.session.active().unwrap().doc.clone();
 
     let id = GestureId::new(1);
@@ -1899,7 +1904,7 @@ fn delete_tab_keeps_a_size_scrub_and_edits_the_paragraph_at_the_caret() {
     apply_text_event(&mut app, &EditEvent::begin(id, Mixed::Same(12.0), "Size".into(), None), size);
     apply_text_event(&mut app, &EditEvent::update(id, 30.0), size);
     assert_eq!(text_editing(&app), Some((NodeId(a), caret, caret)));
-    assert!(text_of(&app, a).plain_text().len() < first.len(), "the caret now shows in the first paragraph");
+    assert!(text_of(&app, a).plain_text().len() < caret - 1, "the caret now shows in the first paragraph");
     assert_eq!(stop_positions(&app), [36.0, 72.0]);
     let sized = app.session.active().unwrap().doc.clone();
     let other = paragraph_stops(&app, b).pop().unwrap();
@@ -1914,6 +1919,42 @@ fn delete_tab_keeps_a_size_scrub_and_edits_the_paragraph_at_the_caret() {
     assert_eq!(app.session.active().unwrap().doc, sized);
     app.run("edit.undo", json!({})).unwrap();
     assert_eq!(app.session.active().unwrap().doc, before);
+}
+
+/// Keeping a reflowing size preview during a ruler drag preserves the stop edit for the displayed paragraph.
+#[test]
+fn a_tab_stop_drag_survives_keeping_a_reflowing_size_preview() {
+    use super::super::character::{apply_text_event, format, text_editing, text_editing_shown};
+    use crate::tests::panel_harness::Panel;
+    use craft::{behavior::Mixed, ui::contract::Role};
+
+    let (mut app, _, _, _) = threaded_tabs_at_caret();
+    let id = GestureId::new(1);
+    let size = |app: &mut VectorcraftApp, value: &f64| format(app, json!({"size": value}));
+    apply_text_event(&mut app, &EditEvent::begin(id, Mixed::Same(12.0), "Size".into(), None), size);
+    apply_text_event(&mut app, &EditEvent::update(id, 30.0), size);
+    let shown = text_editing_shown(&app);
+    assert_ne!(text_editing(&app), shown);
+    assert_eq!(stop_positions(&app), [36.0, 72.0]);
+
+    let mut panel = Panel::new(app, show);
+    panel.drag_hold_role("Left Tab at 36.0 pt", Role::SLIDER, egui::vec2(-40.0, 0.0));
+    {
+        let mut app = panel.app();
+        assert!(app.ui.tabs_panel.drag.as_ref().unwrap().proposed.is_some());
+        assert!(app.session.in_interaction());
+        crate::edits::settle_open_preview(&mut app, id);
+        assert!(!app.session.in_interaction());
+        assert_eq!(text_editing(&app), shown);
+    }
+    panel.frame();
+    assert!(panel.app().ui.tabs_panel.drag.is_some());
+    panel.release();
+
+    let stops = stop_positions(&panel.app());
+    assert_eq!(stops.len(), 2);
+    assert!(stops[0] < 36.0);
+    assert_eq!(stops[1], 72.0);
 }
 
 /// A size scrub brings the caret's paragraph back into its frame, and Tabs shows its stops.

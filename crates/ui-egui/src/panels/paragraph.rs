@@ -721,10 +721,9 @@ fn more_options(app: &mut VectorcraftApp, tab: &str) {
 
 /// The Hyphenate checkbox for the paragraphs the panel acts on.
 pub(crate) fn hyphenate_check(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let hyphenate = shared_hyphenate(app);
-    let shown = hyphenate.map_or(Mixed::Mixed, Mixed::Same);
+    let shown = shared_hyphenate(app).map_or(Mixed::Mixed, Mixed::Same);
     if Checkbox::new(Bind::given(shown)).label(tl!("Hyphenate")).show(ui).events.landed().is_some() {
-        format(app, json!({"hyphenate": hyphenate != Some(true)}));
+        toggle_hyphenate(app).ok();
     }
 }
 
@@ -775,7 +774,9 @@ fn apply(app: &mut VectorcraftApp, change: &ParagraphChange) {
         ParagraphChange::FirstLineIndent(v) => format(app, length("firstLineIndent", v)),
         ParagraphChange::SpaceBefore(v) => format(app, length("spaceBefore", v)),
         ParagraphChange::SpaceAfter(v) => format(app, length("spaceAfter", v)),
-        ParagraphChange::Hyphenate(on) => format(app, json!({ "hyphenate": on })),
+        ParagraphChange::Hyphenate(_) => {
+            toggle_hyphenate(app).ok();
+        }
         _ => {}
     }
 }

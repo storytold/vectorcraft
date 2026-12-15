@@ -94,10 +94,8 @@ fn a_scrub_over_a_threaded_frames_end_sets_each_value_on_every_paragraph_of_the_
     }
 }
 
-/// When a size scrub moves the caret's paragraph into the next frame, Hyphenate reads and changes the
-/// paragraph at the clamped caret in the original frame.
-#[test]
-fn hyphenate_toggles_the_paragraph_at_the_caret_after_keeping_a_size_scrub() {
+/// A size preview moves the paragraph with hyphenation on into the next frame.
+fn hyphenate_size_preview() -> (VectorcraftApp, u64, u64) {
     use super::super::character::range_style;
 
     let (mut app, a, b) = two_frames("A\u{2028}A\nB\nC", 60);
@@ -114,13 +112,37 @@ fn hyphenate_toggles_the_paragraph_at_the_caret_after_keeping_a_size_scrub() {
     assert!(plain.starts_with('A') && !plain.contains('\n'), "the first frame ends within the first paragraph");
     assert!(!first.para_at(0).hyphenate);
     assert_eq!(shared_hyphenate(&app), Some(true), "the preview reads the paragraph that moves to the next frame");
+    (app, a, b)
+}
 
+/// When a size scrub moves the caret's paragraph into the next frame, Hyphenate reads and changes the
+/// paragraph at the clamped caret in the original frame.
+#[test]
+fn hyphenate_toggles_the_paragraph_at_the_caret_after_keeping_a_size_scrub() {
+    let (mut app, a, b) = hyphenate_size_preview();
     assert_eq!(app.run("type.hyphenate", json!({})).unwrap(), json!(true));
     assert!(!app.session.in_interaction());
     assert!(frame(&app, a).para_at(0).hyphenate);
     let next = frame(&app, b);
     let moved = next.plain_text().find('B').unwrap();
     assert!(next.para_at(next.paragraphs_in(moved, moved).start).hyphenate);
+}
+
+/// Both Hyphenate checkboxes turn on hyphenation at the caret after keeping the size preview.
+#[test]
+fn hyphenate_checkboxes_toggle_the_paragraph_at_the_caret_after_keeping_a_size_scrub() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    for draw in [show, crate::panels::properties::type_sections] {
+        let (app, a, _) = hyphenate_size_preview();
+        let mut panel = Panel::new(app, draw);
+        assert!(panel.app().session.in_interaction());
+        panel.click_role("Hyphenate", Role::CHECK_BOX);
+        let app = panel.app();
+        assert!(!app.session.in_interaction());
+        assert!(frame(&app, a).para_at(0).hyphenate);
+    }
 }
 
 /// A Space Before scrub at a frame-ending newline includes the next frame's first paragraph in the panel readout.
