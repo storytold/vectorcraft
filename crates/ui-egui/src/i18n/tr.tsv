@@ -414,6 +414,7 @@ font-technology	Variable	Değişken
 	Changes made since it was last saved will be lost.	Son kaydedilmesinden bu yana yapılan değişiklikler kaybolacak.
 	Changing these settings changes how raster effects look when exported, flattened or expanded.	Bu ayarların değiştirilmesi, dışa aktarıldığında, düzleştirildiğinde veya genişletildiğinde tarama efektlerinin nasıl görüneceğini değiştirir.
 	Channel	Kanal
+	Channels	Kanallar
 	Character	Karakter
 	Character Alignment	Karakter Hizalaması
 	Character / Paragraph	Karakter / Paragraf

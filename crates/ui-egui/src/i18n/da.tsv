@@ -7578,6 +7578,7 @@ font-technology	Variable	Variable
 	Couldn't copy to the system clipboard: {e}	Kunne ikke kopiere til systemets udklipsholder: {e}
 	Couldn't paste from the clipboard: {e}	Kunne ikke indsætte fra udklipsholderen: {e}
 	Channel	Kanal
+	Channels	Kanaler
 	Circle	Cirkel
 	Circle Tool	Cirkelværktøj
 	Curvature Circle Tool	Krumningscirkelværktøj

@@ -536,7 +536,7 @@ fn items(set: &Settings, srgb: bool, current: Option<Color>) -> Vec<Item> {
     for rule in harmony_rules() {
         out.push(item(
             rule_row_id(rule),
-            harmony::label(rule),
+            tl!(harmony::label(rule)),
             rule == set.harmony_rule,
             set.view == View::Wheel,
             json!({ "harmonyRule": rule.id() }),
