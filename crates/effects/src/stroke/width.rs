@@ -327,6 +327,10 @@ fn densify(
     // Where the profile's points fall along this piece (a span past 1 wraps round a closed path,
     // and a shifted start on a closed path wraps into [span.0, span.1] from both sides).
     let ts: Vec<f64> = if profile_start > 0.0 {
+        let is_seam = |t: f64| {
+            let r = t - profile_start;
+            (r - r.round()).abs() <= 1e-12
+        };
         let mut pts: Vec<f64> = profile
             .points
             .iter()
@@ -335,7 +339,17 @@ fn densify(
             .flat_map(|t| [t + profile_start - 1.0, t + profile_start, t + profile_start + 1.0])
             .collect();
         pts.sort_by(f64::total_cmp);
-        pts.dedup_by(|a, b| (*a - *b).abs() <= 1e-9);
+        // Never let a nearly coincident knot displace the exact seam mark.
+        pts.dedup_by(|later, kept| {
+            if (*later - *kept).abs() <= 1e-9 {
+                if is_seam(*later) {
+                    *kept = *later;
+                }
+                true
+            } else {
+                false
+            }
+        });
         pts
     } else {
         let mut pts: Vec<f64> = profile.points.iter().flat_map(|p| [p.0, p.0 + 1.0]).collect();
@@ -1619,5 +1633,13 @@ mod tests {
         after_seam.dash = Some(vectorcraft_doc::Dash { pattern: vec![50.0000002, 349.9999998], offset: 0.0, ..Default::default() });
         let out_after = super::super::line_outline(&sq, &after_seam, 10.0, 0.01);
         assert!(!out_after.contains(Point::new(52.0, 0.0)), "end cap 2e-7 pt after seam must use ~0 pt outgoing width: {out_after:?}");
+
+        // Valid knot 5e-10 before 1.0 does not erase the exact shifted seam step at (50, 0).
+        let mut near_knot = capped(LineCap::Butt);
+        near_knot.profile = Some(WidthProfile { points: vec![(0.0, 0.0, 0.0), (0.5, 0.0, 0.0), (0.9999999995, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+        near_knot.profile_start = 0.125;
+        let out_knot = super::super::line_outline(&sq, &near_knot, 10.0, 0.01);
+        assert!(out_knot.contains(Point::new(49.0, -4.0)), "incoming step face before (50, 0) preserved: {out_knot:?}");
+        assert!(!out_knot.contains(Point::new(51.0, -4.0)), "outgoing zero side after (50, 0) preserved: {out_knot:?}");
     }
 }

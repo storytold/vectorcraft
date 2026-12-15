@@ -324,36 +324,69 @@ struct PreparedProfile {
     samples: Vec<ProfileSample>,
 }
 
-/// Thin sorted profile sample positions `at` down to `max_len` smooth entries while keeping both
-/// endpoints and every position with a width step on either profile.
+/// Thin sorted profile sample positions `at` down to `max_len` entries using chord width error
+/// on both sides of both profiles, keeping endpoints, real width steps, and isolated peaks.
 fn thin_profile_positions(at: &mut Vec<f64>, x: &WidthProfile, y: &WidthProfile, max_len: usize) {
-    let last = at.len().saturating_sub(1);
-    let mut must = Vec::with_capacity(at.len());
-    let mut must_count = 0usize;
-    for (k, &p) in at.iter().enumerate() {
-        let keep = k == 0 || k == last || steps_at(x, p) || steps_at(y, p);
-        must.push(keep);
-        must_count += usize::from(keep);
-    }
-    let opt_total = at.len().saturating_sub(must_count);
-    let budget = max_len.saturating_sub(must_count);
-    if opt_total <= budget {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    let n = at.len();
+    if n <= max_len {
         return;
     }
-    let mut kept = Vec::with_capacity(must_count + budget);
-    let mut opt_idx = 0usize;
-    for (p, is_must) in at.iter().copied().zip(must) {
-        if is_must {
-            kept.push(p);
-        } else {
-            let take = budget > 0 && ((opt_idx + 1) * budget / opt_total > opt_idx * budget / opt_total);
-            opt_idx += 1;
-            if take {
-                kept.push(p);
+    let vals: Vec<((f64, f64), (f64, f64))> = at.iter().map(|&p| (x.at(p), y.at(p))).collect();
+    let must: Vec<bool> = (0..n).map(|k| k == 0 || k + 1 == n || steps_at(x, at[k]) || steps_at(y, at[k])).collect();
+    let must_count = must.iter().filter(|&&m| m).count();
+    let target = max_len.max(must_count);
+    let mut prev: Vec<usize> = (0..n).map(|i| i.saturating_sub(1)).collect();
+    let mut next: Vec<usize> = (0..n).map(|i| (i + 1).min(n - 1)).collect();
+    let mut alive = vec![true; n];
+    let mut err_bits = vec![0u64; n];
+    let mut heap = BinaryHeap::with_capacity(n);
+
+    let chord_err = |a: usize, k: usize, b: usize| -> u64 {
+        let span = at[b] - at[a];
+        let u = if span > 1e-12 { ((at[k] - at[a]) / span).clamp(0.0, 1.0) } else { 0.5 };
+        let ((xl_a, xr_a), (yl_a, yr_a)) = vals[a];
+        let ((xl_k, xr_k), (yl_k, yr_k)) = vals[k];
+        let ((xl_b, xr_b), (yl_b, yr_b)) = vals[b];
+        let err = (xl_k - lerp_f64(xl_a, xl_b, u))
+            .abs()
+            .max((xr_k - lerp_f64(xr_a, xr_b, u)).abs())
+            .max((yl_k - lerp_f64(yl_a, yl_b, u)).abs())
+            .max((yr_k - lerp_f64(yr_a, yr_b, u)).abs());
+        if err.is_finite() { err.max(0.0).to_bits() } else { f64::MAX.to_bits() }
+    };
+
+    for k in 1..n.saturating_sub(1) {
+        if !must[k] {
+            let eb = chord_err(prev[k], k, next[k]);
+            err_bits[k] = eb;
+            heap.push(Reverse((eb, k)));
+        }
+    }
+
+    let mut remaining = n;
+    while remaining > target {
+        let Some(Reverse((eb, k))) = heap.pop() else { break };
+        if !alive[k] || eb != err_bits[k] {
+            continue;
+        }
+        alive[k] = false;
+        remaining -= 1;
+        let (a, b) = (prev[k], next[k]);
+        next[a] = b;
+        prev[b] = a;
+        for nbr in [a, b] {
+            if !must[nbr] && alive[nbr] {
+                let neb = chord_err(prev[nbr], nbr, next[nbr]);
+                err_bits[nbr] = neb;
+                heap.push(Reverse((neb, nbr)));
             }
         }
     }
-    *at = kept;
+
+    *at = (0..n).filter(|&k| alive[k]).map(|k| at[k]).collect();
 }
 
 impl PreparedProfile {
@@ -6923,5 +6956,17 @@ mod tests {
         assert!(lerp_eq.profiles.iter().all(Option::is_none));
         let step_eq = lerp_eq.at(0.5);
         assert!((step_eq.appearance.stroke().unwrap().profile_start - 0.25).abs() < 1e-12);
+
+        // Open-path thinning retains isolated width peaks (e.g. knot 1 of 600 at width 1).
+        let open = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(600.0, 0.0)], false));
+        let mut spike_pts: Vec<(f64, f64, f64)> = (0..600).map(|k| (k as f64 / 599.0, 0.0, 0.0)).collect();
+        spike_pts[1] = (1.0 / 599.0, 1.0, 1.0);
+        let mut ap_spike = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+        ap_spike.stroke_mut().unwrap().profile = Some(WidthProfile { points: spike_pts });
+        let n_spike = Arc::new(Node::path(NodeId(10), open.clone(), ap_spike));
+        let n_uni = Arc::new(Node::path(NodeId(11), open, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0)));
+        let half = Lerp::new(&n_spike, &n_uni, (None, None)).at(0.5);
+        let half_prof = half.appearance.stroke().unwrap().profile.as_ref().unwrap();
+        assert!((half_prof.at(1.0 / 599.0).0 - 1.0).abs() < 1e-6, "isolated peak at knot 1 preserved");
     }
 }

@@ -519,10 +519,9 @@ impl StrokeLayer {
                 let d = nr.distance_sq.sqrt();
                 let local = self.profile.as_ref().map_or(1.0, |pr| {
                     let al = lengths.get_or_insert_with(|| SubpathArcLen::new(&segs));
-                    let corner_reach =
-                        half * dash_caps.unwrap_or(1.0) * if self.join == LineJoin::Miter { self.miter_limit.max(1.0) } else { 1.0 } + tol;
+                    let corner_scale = half * dash_caps.unwrap_or(1.0) * if self.join == LineJoin::Miter { self.miter_limit.max(1.0) } else { 1.0 };
                     side_factor(
-                        profile_at_prefix((pr, self.profile_start_norm()), &segs, al, (closed, i, nr.t), (p, corner_reach)),
+                        profile_at_prefix((pr, self.profile_start_norm()), &segs, al, (closed, i, nr.t), (p, corner_scale, tol)),
                         &segs[i],
                         nr.t,
                         p,
@@ -907,10 +906,13 @@ impl StrokeLayer {
         let side_clearance = |lam: f64, al: &SubpathArcLen| -> f64 {
             let p = ca.lerp(cb, lam);
             let n = seg.nearest(p, 1e-9);
-            let corner_reach = sub.half * sub.dash_caps.unwrap_or(1.0) * if self.join == LineJoin::Miter { self.miter_limit.max(1.0) } else { 1.0 };
-            let factor =
-                side_factor(profile_at_prefix((pr, self.profile_start_norm()), sub.segs, al, (sub.closed, i, n.t), (p, corner_reach)), &seg, n.t, p)
-                    * sub.dash_caps.unwrap_or(1.0);
+            let corner_scale = sub.half * sub.dash_caps.unwrap_or(1.0) * if self.join == LineJoin::Miter { self.miter_limit.max(1.0) } else { 1.0 };
+            let factor = side_factor(
+                profile_at_prefix((pr, self.profile_start_norm()), sub.segs, al, (sub.closed, i, n.t), (p, corner_scale, 0.0)),
+                &seg,
+                n.t,
+                p,
+            ) * sub.dash_caps.unwrap_or(1.0);
             n.distance_sq.sqrt() - half * factor.max(0.0)
         };
         let refine_interval = |mut a_l: f64, mut b_l: f64, al: &SubpathArcLen| -> bool {
@@ -1246,7 +1248,7 @@ fn profile_at_prefix(
     segs: &[PathSeg],
     al: &SubpathArcLen,
     (closed, i, t): (bool, usize, f64),
-    (p, corner_reach): (Point, f64),
+    (p, corner_scale, corner_tol): (Point, f64, f64),
 ) -> (f64, f64) {
     let n = segs.len();
     let before = al.prefix[i];
@@ -1258,7 +1260,7 @@ fn profile_at_prefix(
     for (is, at, pt) in [(starts, before, segs[i].start()), (ends, end, segs[i].end())] {
         if is {
             let (l, r) = join_sample_at(profile, start, closed, at / al.total);
-            if p.distance(pt) <= corner_reach * l.max(r).max(0.0) {
+            if p.distance(pt) <= corner_scale * l.max(r).max(0.0) + corner_tol {
                 w = (w.0.max(l), w.1.max(r));
             }
         }
@@ -1305,10 +1307,10 @@ impl SubpathCtx<'_> {
 
     fn hits_seg_nr(&self, stroke: &StrokeLayer, i: usize, p: Point, nr: craft_geom::kurbo::Nearest, d: f64, al: Option<&SubpathArcLen>) -> bool {
         let local = if let (Some(pr), Some(al)) = (&stroke.profile, al) {
-            let corner_reach =
+            let corner_scale =
                 self.half * self.dash_caps.unwrap_or(1.0) * if stroke.join == LineJoin::Miter { stroke.miter_limit.max(1.0) } else { 1.0 };
             side_factor(
-                profile_at_prefix((pr, stroke.profile_start_norm()), self.segs, al, (self.closed, i, nr.t), (p, corner_reach)),
+                profile_at_prefix((pr, stroke.profile_start_norm()), self.segs, al, (self.closed, i, nr.t), (p, corner_scale, 0.0)),
                 &self.segs[i],
                 nr.t,
                 p,
@@ -2153,5 +2155,17 @@ mod tests {
         });
         assert!(st.hits(&sq, FillRule::NonZero, Point::new(-1.0, -1.0), 0.1), "point inside beveled step corner hits");
         assert!(st.hits_segment(&sq, FillRule::NonZero, Point::new(-2.0, -1.0), Point::new(-1.0, -1.0)), "segment inside beveled step corner hits");
+
+        // Positive click tolerance extends a narrow step join rather than being scaled down by the profile.
+        let narrow_round = stroke(10.0, |s| {
+            s.join = LineJoin::Round;
+            s.cap = LineCap::Butt;
+            s.profile = Some(WidthProfile { points: vec![(0.0, 0.0, 0.0), (0.125, 0.0, 0.0), (0.125, 0.2, 0.2), (1.0, 0.2, 0.2)] });
+            s.profile_start = 0.125;
+        });
+        assert!(
+            narrow_round.hits(&sq, FillRule::NonZero, Point::new(100.85, -0.85), 0.4),
+            "tol 0.4 extends 1.0 pt round join at (100, 0) to 1.4 > 1.202"
+        );
     }
 }

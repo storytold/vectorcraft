@@ -123,6 +123,9 @@ struct Drag {
     /// Unwrapped cumulative displacement (`t` - `spot.t`) for `Mode::Move` on closed paths, so
     /// grouped moves crossing `profile_start` (or the seam) do not jump by `+-1.0`.
     move_dt: f64,
+    /// Last raw subpath fraction `0..1` along `sp`, so opposite-edge jumps do not masquerade as
+    /// seam crossings.
+    path_t: f64,
     group: Option<Group>,
     /// The other width points of the subpath when the drag began, which a slid point snaps onto.
     others: Vec<WPoint>,
@@ -248,6 +251,33 @@ fn unit_vec(v: Vec2) -> Vec2 {
 fn norm_start(t: f64) -> f64 {
     let s = t.rem_euclid(1.0);
     if s >= 1.0 - 1e-12 || s <= 1e-12 { 0.0 } else { s }
+}
+
+fn seg_index_at_fraction(lens: &[f64], total: f64, frac: f64) -> usize {
+    let mut target = frac.rem_euclid(1.0) * total;
+    for (i, &len) in lens.iter().enumerate() {
+        if target <= len || i + 1 == lens.len() {
+            return i;
+        }
+        target -= len;
+    }
+    0
+}
+
+/// True only when a `> 0.5` fraction step moves across the closed path's `0`/`1` seam (adjacent
+/// opening/closing segments whose wrapped arc matches the chord distance) rather than jumping
+/// straight across a thin shape to a nonadjacent opposite edge.
+fn crosses_closed_seam(sp: &SubPath, prev_t: f64, next_t: f64, chord: f64) -> bool {
+    let lens = seg_lengths(sp);
+    let total: f64 = lens.iter().sum();
+    if total <= 1e-12 || lens.is_empty() {
+        return false;
+    }
+    let seg_n = lens.len();
+    let (s0, s1) = (seg_index_at_fraction(&lens, total, prev_t), seg_index_at_fraction(&lens, total, next_t));
+    let adjacent = seg_n <= 2 || s0 == s1 || (s0 == 0 && s1 + 1 == seg_n) || (s1 == 0 && s0 + 1 == seg_n);
+    let wrap_arc = (1.0 - (next_t - prev_t).abs()) * total;
+    adjacent && wrap_arc <= 3.0 * chord + 1e-6
 }
 
 fn point_to_seg_dist(p: Point, a: Point, b: Point) -> f64 {
@@ -1161,6 +1191,9 @@ impl Tool for WidthTool {
                         let group = self.group(cx, spot.owner, mode);
                         let fixed = mode == Mode::Move && seam.is_some_and(|(a, _)| a == w.index);
                         let spot = Spot { t: w.t, p: w.p, n: w.n, left: w.left, right: w.right, ..spot };
+                        let closed =
+                            cx.doc.node(spot.id).and_then(|n| n.path_data()).and_then(|p| p.subpaths.get(spot.sub)).is_some_and(|sp| sp.closed);
+                        let path_t = stroke_of(cx.doc, spot.owner).map_or(w.t, |st| st.path_t(w.t, closed));
                         Drag {
                             spot,
                             index: Some(w.index),
@@ -1169,6 +1202,7 @@ impl Tool for WidthTool {
                             right: w.right,
                             t: w.t,
                             move_dt: 0.0,
+                            path_t,
                             group,
                             others,
                             press: p,
@@ -1192,6 +1226,7 @@ impl Tool for WidthTool {
                             right: spot.right,
                             t: spot.t,
                             move_dt: 0.0,
+                            path_t: 0.0,
                             group: None,
                             others: vec![],
                             press: p,
@@ -1243,8 +1278,8 @@ impl Tool for WidthTool {
                     Mode::Move | Mode::Copy => {
                         let Some(NodeKind::Path { path, .. }) = cx.doc.node(d.spot.id).map(|n| &n.kind) else { return vec![] };
                         let Some(sp) = path.subpaths.get(d.spot.sub) else { return vec![] };
-                        let Some((_, t, q, tan, _)) = nearest_fraction(&craft_geom::PathData::single(sp.clone()), p) else { return vec![] };
-                        let prof_t = stroke_of(cx.doc, d.spot.owner).map_or(t, |st| st.profile_t(t, sp.closed));
+                        let Some((_, mut raw_t, q, tan, _)) = nearest_fraction(&craft_geom::PathData::single(sp.clone()), p) else { return vec![] };
+                        let prof_t = stroke_of(cx.doc, d.spot.owner).map_or(raw_t, |st| st.profile_t(raw_t, sp.closed));
                         let mut next_t = prof_t;
                         let (mut nq, mut nn) = (q, left_normal(tan));
                         // Dropped onto another width point (a single point only): it lands exactly
@@ -1254,17 +1289,27 @@ impl Tool for WidthTool {
                             && let Some(o) = d.others.iter().find(|o| o.p.distance(q) <= tol)
                         {
                             (next_t, nq, nn) = (o.t, o.p, o.n);
+                            raw_t = stroke_of(cx.doc, d.spot.owner).map_or(o.t, |st| st.path_t(o.t, sp.closed));
                         }
                         if sp.closed {
-                            let mut step = next_t - d.t;
-                            if step > 0.5 {
-                                step -= 1.0;
-                            } else if step < -0.5 {
-                                step += 1.0;
+                            let mut step = raw_t - d.path_t;
+                            if step.abs() > 0.5 && crosses_closed_seam(sp, d.path_t, raw_t, d.spot.p.distance(nq)) {
+                                step -= step.signum();
                             }
                             d.move_dt += step;
+                            d.path_t = raw_t;
                         } else {
                             d.move_dt = next_t - d.spot.t;
+                        }
+                        if d.mode == Mode::Move && d.group.is_some() {
+                            let unclamped = d.spot.t + d.move_dt;
+                            if !(0.0..=1.0).contains(&unclamped) {
+                                let clamped = unclamped.clamp(0.0, 1.0);
+                                let cp_t = stroke_of(cx.doc, d.spot.owner).map_or(clamped, |st| st.path_t(clamped, sp.closed));
+                                if let Some((cp, ctan)) = eval_fraction(sp, cp_t) {
+                                    (next_t, nq, nn) = (clamped, cp, left_normal(ctan));
+                                }
+                            }
                         }
                         (d.t, d.spot.p, d.spot.n) = (next_t, nq, nn);
                     }
@@ -1367,8 +1412,22 @@ impl Tool for WidthTool {
             out.push(Overlay::Path { path: diamond(h.p, r), color: BLUE, width: 1.0, dashed: false });
         }
         if let Some((h, _)) = &self.start_drag {
-            for other in self.visible_start_handles(cx) {
+            let st_drag = stroke_of(cx.doc, h.owner);
+            let shape_drag = st_drag.filter(|s| s.align != StrokeAlign::Center).and_then(|_| OwnerFillIndex::new(cx.doc, h.owner));
+            let mut scratch = BezPath::new();
+            for mut other in self.visible_start_handles(cx) {
                 if other.id != h.id || other.sub != h.sub {
+                    if other.owner == h.owner
+                        && let Some(st) = st_drag
+                        && let Some(NodeKind::Path { path, .. }) = cx.doc.node(other.id).map(|n| &n.kind)
+                        && let Some(sp) = path.subpaths.get(other.sub)
+                        && let Some((qp, tan)) = eval_fraction(sp, h.start)
+                    {
+                        let u = unit_vec(tan);
+                        let left = start_left_reach(st, sp, h.start, shape_drag.as_ref(), &mut scratch);
+                        other =
+                            StartHandle { owner: other.owner, id: other.id, sub: other.sub, start: h.start, p: qp, tan: u, n: left_normal(u), left };
+                    }
                     other.push_overlays(cx, false, false, &mut out);
                 }
             }
@@ -2487,6 +2546,12 @@ mod tests {
         assert_eq!(gcmd, "stroke.widthProfile.set");
         let pts: Vec<Vec<f64>> = serde_json::from_value(gval["points"].clone()).unwrap();
         assert!(pts.iter().any(|pt| (pt[0] - 0.475).abs() < 1e-3 && (pt[1] - 2.0).abs() < 1e-6), "second point moves to 0.475: {pts:?}");
+        // Clamped active diamond snaps cleanly to the same (200, 100) seam coordinate as `group_points`.
+        assert!(
+            tg.drag.as_ref().unwrap().spot.p.distance(Point::new(200.0, 100.0)) < 1e-3,
+            "clamped diamond sits at (200, 100): {:?}",
+            tg.drag.as_ref().unwrap().spot.p
+        );
 
         // Exact half-circuit reversal (0.25 -> 0.75 -> 0.25) returns move_dt back to 0.0 instead of +1.0.
         let mut t_half = WidthTool { selected: Some((gid, vec![0.25, 0.375])), ..Default::default() };
@@ -2720,5 +2785,83 @@ mod tests {
         let hs_again = tool.start_handles_for(&c, id);
         assert_eq!(hs_again.len(), 402);
         assert!((hs_again[401].left - 20.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn group_jump_to_opposite_edge_does_not_unwrap_and_compound_drag_updates_sibling_triangles() {
+        let p = paint();
+        // 200 x 4 thin rectangle: jumping 4 pt from top edge (50/408) to bottom edge (354/408)
+        // must move forward by +304/408 (not unwrap -104/408 across the nonadjacent seam).
+        let mut d = Document::new(500.0, 500.0);
+        let l = d.layers[0].id;
+        let id = d.alloc_id();
+        let mut ap = Appearance::default_art();
+        {
+            let st = ap.stroke_mut().unwrap();
+            st.width = 2.0;
+            st.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (50.0 / 408.0, 1.5, 1.5), (0.25, 2.0, 2.0), (1.0, 1.0, 1.0)] });
+        }
+        let thin =
+            PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(200.0, 0.0), Point::new(200.0, 4.0), Point::new(0.0, 4.0)], true));
+        d.insert(Some(l), 0, Node::path(id, thin, ap)).unwrap();
+        let mut t = WidthTool { selected: Some((id, vec![50.0 / 408.0, 0.25])), ..Default::default() };
+        let s = Selection::default();
+        let c = cx(&d, &s, &p);
+        assert!(!t.pointer(&c, &ev(PointerKind::Down, 50.0, 0.0, Mods::default())).is_empty());
+        let drag = t.pointer(&c, &ev(PointerKind::Drag, 50.0, 4.0, Mods::default()));
+        let [Action::Preview(_, val)] = drag.as_slice() else { panic!("expected group preview: {drag:?}") };
+        let pts: Vec<Vec<f64>> = serde_json::from_value(val["points"].clone()).unwrap();
+        assert!(
+            pts.iter().any(|pt| (pt[0] - 354.0 / 408.0).abs() < 1e-3 && (pt[1] - 1.5).abs() < 1e-6),
+            "opposite-edge jump stays positive (+304/408): {pts:?}"
+        );
+
+        // Compound path with 2 members: dragging one member's start triangle previews both at new offset.
+        let mut dc = Document::new(500.0, 500.0);
+        let lc = dc.layers[0].id;
+        let m1 = dc.alloc_id();
+        let m2 = dc.alloc_id();
+        let cid = dc.alloc_id();
+        let s1 = PathData::single(SubPath::polyline(
+            &[Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(100.0, 100.0), Point::new(0.0, 100.0)],
+            true,
+        ));
+        let s2 = PathData::single(SubPath::polyline(
+            &[Point::new(200.0, 0.0), Point::new(300.0, 0.0), Point::new(300.0, 100.0), Point::new(200.0, 100.0)],
+            true,
+        ));
+        let mut cap = Appearance::default_art();
+        {
+            let st = cap.stroke_mut().unwrap();
+            st.profile = Some(WidthProfile::lens());
+            st.profile_start = 0.125;
+        }
+        let mut compound = Node::new(
+            cid,
+            NodeKind::Compound {
+                children: vec![Arc::new(Node::path(m1, s1, Appearance::default())), Arc::new(Node::path(m2, s2, Appearance::default()))],
+                rule: FillRule::NonZero,
+            },
+        );
+        compound.appearance = cap.into();
+        dc.insert(Some(lc), 0, compound).unwrap();
+        let sc = Selection { objects: vec![cid], ..Default::default() };
+        let cc = cx(&dc, &sc, &p);
+        let mut tc = WidthTool::default();
+        let hs0 = tc.visible_start_handles(&cc);
+        let center0 = hs0[0].center(&cc);
+        tc.pointer(&cc, &ev(PointerKind::Down, center0.x, center0.y, Mods::default()));
+        // Drag from x=50 (0.125) on member 1 to bottom-right side x=100, y=50 (0.375).
+        tc.pointer(&cc, &ev(PointerKind::Drag, 100.0, 50.0, Mods::default()));
+        let handles_after: Vec<Point> = tc
+            .overlays(&cc)
+            .into_iter()
+            .filter_map(|o| match o {
+                Overlay::Path { path, .. } => Some(path.bounding_box().center()),
+                _ => None,
+            })
+            .collect();
+        // Sibling triangle on member 2 (x = 200..300) at 0.375 sits on right edge (x > 300, y ~ 50), not top edge (x ~ 250, y < 0).
+        assert!(handles_after.iter().any(|q| q.x > 300.0 && (q.y - 50.0).abs() < 15.0), "sibling triangle moves to 0.375: {handles_after:?}");
     }
 }

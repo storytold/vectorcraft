@@ -12861,8 +12861,10 @@ profile, which runs along every subpath (the Width tool shows each subpath's poi
 stroke's current width in one undo step without opening Width Point Edit. On a path whose subpaths are all closed and
 that has a variable width profile, dragging the starting-point triangle (hold `Shift` to snap to path anchors and eighths; or call
 `stroke.widthProfile.setStart {id, start}`) shifts where the profile starts along the path (`0..1`) in one undo step;
-a path with any open subpath disables the start control for all of its subpaths and rejects
-`stroke.widthProfile.setStart`.
+width-point `t` coordinates are measured relative to the shifted profile (`(pathFraction - start) mod 1`), so after
+`start: 0.25`, `stroke.widthPoint.set` with `t: 0.1` places the width point at path fraction `0.35` (and targeting path
+fraction `0.1` requires `t: 0.85`). A path with any open subpath disables the start control for all of its subpaths and
+rejects `stroke.widthProfile.setStart`.
 
 `object.puppetWarp {ids?, pins, moved, angles?, expand?}` warps art as rigidly as possible so that each pin (a point
 on the art) lands on its `moved` point. `angles` (degrees, or null for a free pin; as long as `pins`) holds the turn

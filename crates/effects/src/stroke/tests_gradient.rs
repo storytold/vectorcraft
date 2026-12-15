@@ -549,4 +549,25 @@ fn dash_cap_across_gradient_uses_endpoint_width_across_shifted_seam() {
     let solid_sl = slices(&sq, &solid);
     let s_after = solid_sl.iter().rev().find(|s| s.shape.contains(Point::new(52.0, 0.05))).expect("slice past seam");
     assert!(s_after.from.distance(s_after.to) < 1.0, "uninterrupted stroke keeps narrow outgoing band past x=50");
+
+    // Dots on the same subpath as nonzero dashes keep their 10 pt Across band too.
+    let mut dot_and_dash = dashed.clone();
+    dot_and_dash.dash = Some(Dash { pattern: vec![0.0, 100.0, 20.0, 280.0], offset: 350.0, ..Default::default() });
+    let dsl = slices(&sq, &dot_and_dash);
+    let du = param(&dsl, Point::new(52.0, 2.5)).expect("dot right half in slices");
+    assert!((du - 0.25).abs() < 0.02 || (du - 0.75).abs() < 0.02, "dot+dash across param {du}");
+
+    // Tip-aligned start arrowhead dashes on the trimmed path: a dash body keeps the trimmed width.
+    let line = poly(&[(0.0, 0.0), (100.0, 0.0)], false);
+    let mut trimmed = stroke(10.0, StrokeGradientMode::Across);
+    trimmed.profile = Some(WidthProfile::taper_start());
+    trimmed.cap = LineCap::Round;
+    trimmed.dash = Some(Dash { pattern: vec![10.0, 10.0], offset: 0.0, ..Default::default() });
+    trimmed.start_arrow = Some(Arrowhead::Triangle);
+    trimmed.arrow_scale = (150.0, 100.0);
+    trimmed.arrow_align = ArrowAlign::Tip;
+    let tsl = slices(&line, &trimmed);
+    let body_slice = tsl.iter().rev().find(|s| s.shape.contains(Point::new(71.0, 0.5))).expect("dash body at x=71");
+    let body_span = body_slice.from.distance(body_slice.to);
+    assert!(body_span < 6.4, "trimmed dash body at x=71 uses ~5.86 pt span, not untrimmed end-cap 7.0: {body_span}");
 }
