@@ -1613,23 +1613,45 @@ fn select_child_before_group() -> (Session, NodeId, NodeId, NodeId) {
 }
 
 #[test]
-fn aligned_edits_reject_a_first_selected_child_dropped_from_the_targets() {
+fn aligned_edits_use_the_first_effective_group_when_its_child_was_selected_first() {
     let (mut s, child, group, other) = select_child_before_group();
     let before = s.doc().unwrap().doc.clone();
     let steps = history(&s);
-    for (command, params) in [
-        ("appearance.removeItem", json!({"index": 0, "aligned": true})),
-        ("appearance.setItem", json!({"index": 0, "opacity": 40, "aligned": true})),
-        ("effect.apply", json!({"effect": "distort.twist", "item": null, "aligned": true})),
-        ("effect.remove", json!({"index": 0, "item": null, "aligned": true})),
-        ("paint.setFill", json!({"item": 0, "color": "#ff0000", "aligned": true})),
-        ("transparency.set", json!({"item": 0, "opacity": 40, "aligned": true})),
+    for (command, params, message) in [
+        ("appearance.removeItem", json!({"index": 0, "aligned": true}), "no appearance item 0"),
+        ("appearance.setItem", json!({"index": 0, "opacity": 40, "aligned": true}), "no appearance item 0"),
+        ("effect.remove", json!({"index": 0, "item": null, "aligned": true}), "no effect at index 0"),
+        ("paint.setFill", json!({"item": 0, "color": "#ff0000", "aligned": true}), "no appearance item 0"),
+        ("transparency.set", json!({"item": 0, "opacity": 40, "aligned": true}), "no appearance item 0"),
     ] {
         let err = s.execute(command, &params).unwrap_err();
-        assert!(err.to_string().contains("first selected appearance object"), "{command}: {err}");
+        assert!(err.to_string().contains(message), "{command}: {err}");
         assert_eq!(s.doc().unwrap().doc, before, "{command} changed the document");
         assert_eq!(history(&s), steps, "{command} changed history");
     }
+
+    let effect = run(&mut s, "effect.apply", json!({"effect": "stylize.feather", "item": null, "aligned": true}));
+    assert_eq!(effect["ids"], json!([group.0, other.0]));
+    assert_eq!(effect["index"], json!(0));
+    run(&mut s, "effect.remove", json!({"index": 0, "item": null, "aligned": true}));
+    assert!(node(&s, group).appearance.effects.is_empty());
+    let other_node = node(&s, other);
+    let other_effects: Vec<_> = other_node.appearance.effects.iter().map(|effect| effect.id.as_str()).collect();
+    assert_eq!(other_effects, ["distort.twist"]);
+
+    run(&mut s, "appearance.addStroke", json!({"id": group.0}));
+    run(&mut s, "appearance.addFill", json!({"id": group.0}));
+    run(&mut s, "appearance.setItem", json!({"id": group.0, "index": 0, "color": "#008800", "weight": 7}));
+    run(&mut s, "appearance.setItem", json!({"id": group.0, "index": 1, "color": "#ffffff"}));
+    run(&mut s, "appearance.setItem", json!({"index": 1, "opacity": 60, "aligned": true}));
+    assert_eq!(node(&s, group).appearance.fill_at(Some(1)).unwrap().opacity, 0.6);
+    assert_eq!(node(&s, other).appearance.fill_at(Some(0)).unwrap().opacity, 0.6);
+
+    run(&mut s, "appearance.setActiveItem", json!({"index": 1}));
+    run(&mut s, "transparency.set", json!({"opacity": 40}));
+    assert_eq!(node(&s, group).appearance.fill_at(Some(1)).unwrap().opacity, 0.4);
+    assert_eq!(node(&s, other).appearance.fill_at(Some(0)).unwrap().opacity, 0.4);
+    assert_eq!(node(&s, child).appearance, before.node(child).unwrap().appearance);
 
     run(&mut s, "select.set", json!({"ids": [group.0, other.0]}));
     run(&mut s, "appearance.setItem", json!({"index": 0, "opacity": 60, "target": "contents", "aligned": true}));
