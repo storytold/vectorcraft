@@ -803,7 +803,7 @@ fn a_file_asked_for_again_while_it_is_read_opens_once() {
     assert_eq!(app.session.documents().len(), 1);
 }
 
-/// A PDF read off the UI thread takes the PDF Text preference: with Outlines its text opens as
+/// A PDF read off the UI thread takes the Import PDF Text As preference: with Outlines its text opens as
 /// outlines, with Editable as type.
 #[test]
 fn a_pdf_opened_off_the_ui_thread_takes_the_pdf_text_preference() {
