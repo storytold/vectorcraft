@@ -1000,8 +1000,8 @@ impl<'a> SymbolBoxes<'a> {
     }
 }
 
-/// The cost of copying and measuring authored art, including transforms that live repeats can
-/// allocate before their own placement limits are applied in quick queries. Nested symbol placements are charged
+/// The cost of copying and measuring authored art, including a conservative layout cost for
+/// live Repeats in quick queries. Nested symbol placements are charged
 /// separately on their cache misses. Exact Repeat measurement charges layout where its placements are made.
 pub(crate) fn geometric_measurement_cost(node: &Node, measure_copies: bool) -> u64 {
     placement_work(node, measure_copies, true, true)

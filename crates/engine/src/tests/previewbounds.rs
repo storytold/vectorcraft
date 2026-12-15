@@ -2139,3 +2139,183 @@ fn page_sizing_compares_snapped_candidates_after_linked_dimensions_rebuild() {
         assert!((bounds.x0 - 100.0).abs() < 1e-9 && (bounds.width() - 11.0).abs() < 1e-9, "mixed={mixed}: {bounds:?}");
     }
 }
+
+#[test]
+fn transform_review_preview_floor_preserves_the_free_dimension() {
+    for (short, long) in [("width", "height"), ("height", "width")] {
+        for (target, clamp, rectangle) in [(0.1, true, false), (0.1, false, false), (10.0, true, false), (0.1, true, true)] {
+            let mut s = session();
+            let end = if short == "width" { (100.0, 200.0) } else { (200.0, 100.0) };
+            let id = if rectangle {
+                preview(&mut s, true);
+                NodeId(run(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100}))["id"].as_u64().unwrap())
+            } else {
+                butt_line(&mut s, (100.0, 100.0), end)
+            };
+            run(&mut s, "stroke.set", json!({"weight": 100, "cap": "round"}));
+            let before = s.transform_bounds(&[id]).unwrap();
+            s.begin_interaction("Set Bounds").unwrap();
+            s.preview("object.setBounds", &json!({short: target, long: 200, "basis": "page", "strokes": true, "clampPreview": clamp})).unwrap();
+            let after = s.transform_bounds(&[id]).unwrap();
+            let (small, large) = if short == "width" { (after.width(), after.height()) } else { (after.height(), after.width()) };
+            assert!((large - 200.0).abs() < 1e-6, "{after:?}");
+            if target < 1.0 && clamp {
+                assert!(small > target, "{after:?}");
+            } else {
+                assert!((small - target).abs() < 1e-6, "{after:?}");
+            }
+            assert!(after.center().distance(before.center()) < 1e-6);
+        }
+    }
+}
+
+#[test]
+fn transform_review_mirrored_pixel_retry_keeps_the_reflection() {
+    for (basis, width, expected) in [("page", -11.2, 11.0), ("page", -11.8, 12.0), ("box", -11.2, 12.0)] {
+        let mut s = session();
+        let id = rect(&mut s, 100.0, 10.0, 0.0);
+        run(&mut s, "object.setPixelAligned", json!({"id": id.0}));
+        let anchor = |s: &Session| match &s.doc().unwrap().doc.node(id).unwrap().kind {
+            NodeKind::Path { path, .. } => path.subpaths[0].anchors[0].p.x,
+            _ => panic!("expected a path"),
+        };
+        let first = anchor(&s);
+        run(&mut s, "object.setBounds", json!({"basis": basis, "width": width, "origin": [105.5, 125]}));
+        let after = geometric(&s, id);
+        assert!((after.width() - expected).abs() < 1e-9, "{basis} {width}: {after:?}");
+        assert!(anchor(&s) > first, "the left anchor moved to the right");
+    }
+}
+
+#[test]
+fn transform_review_mirrored_pixel_retry_keeps_opposite_sign_sizes_independent() {
+    for (short, long) in [("width", "height"), ("height", "width")] {
+        for interaction in [false, true] {
+            let mut s = session();
+            let shape = run(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, short: 10, long: 100}));
+            run(&mut s, "paint.setStroke", json!({"none": true}));
+            run(&mut s, "object.setPixelAligned", json!({"id": shape["id"]}));
+
+            // The short side first snaps to 12 pt. Its 11 pt retry should keep the other side at 114 pt.
+            let position = if short == "width" { "x" } else { "y" };
+            let params = json!({"basis": "page", "reference": 0, position: 100.2, short: -11.4, long: 114, "proportional": false});
+            if interaction {
+                s.begin_interaction("Set Bounds").unwrap();
+                s.preview("object.setBounds", &params).unwrap();
+            } else {
+                run(&mut s, "object.setBounds", params);
+            }
+
+            let bounds = s.selection_page_bounds().unwrap();
+            let (mirrored, other) = if short == "width" { (bounds.width(), bounds.height()) } else { (bounds.height(), bounds.width()) };
+            assert!((mirrored - 11.4).abs() <= 0.5 && (other - 114.0).abs() < 1e-9, "{short}, interaction={interaction}: {bounds:?}");
+        }
+    }
+}
+
+#[test]
+fn transform_review_mirrored_pixel_retry_uses_the_fitted_visual_size() {
+    for axis in ["width", "height"] {
+        for proportional in [false, true] {
+            // At 105.8 the first visual fit is already closer. At 79.85 the first
+            // visual fit misses, and the rounded trial is the closer one.
+            for (use_preview, magnitude, origin) in [(true, 11.4, 105.8), (true, 11.17, 79.85), (false, 11.4, 105.8)] {
+                let mut s = session();
+                let shape = run(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 10, "height": 10}));
+                run(&mut s, "stroke.set", json!({"weight": 0.5}));
+                run(&mut s, "object.setPixelAligned", json!({"id": shape["id"]}));
+                preview(&mut s, use_preview);
+
+                let params = json!({
+                    "basis": "page", axis: -magnitude, "origin": [origin, origin], "strokes": false, "proportional": proportional
+                });
+                run(&mut s, "object.setBounds", params);
+
+                // The fixed stroke adds a point to the reflected visual target.
+                let target = if use_preview { magnitude + 1.0 } else { magnitude };
+                let bounds = s.selection_page_bounds().unwrap();
+                let side = if axis == "width" { bounds.width() } else { bounds.height() };
+                assert!((side - target).abs() <= 0.5, "{axis}, preview={use_preview}, proportional={proportional}: {side} vs {target}");
+            }
+        }
+    }
+}
+
+#[test]
+fn transform_review_mirrored_pixel_preview_uses_the_fitted_visual_size_with_or_without_anchors() {
+    for mixed in [false, true] {
+        let mut s = session();
+        let shape = rect(&mut s, 100.0, 10.0, 0.5);
+        run(&mut s, "object.setPixelAligned", json!({"id": shape.0}));
+        if mixed {
+            let line = run(&mut s, "path.create", json!({"d": "M105 125 L180 180"}))["id"].as_u64().unwrap();
+            run(&mut s, "select.set", json!({"ids": [shape.0]}));
+            run(&mut s, "select.anchors", json!({"id": line, "anchors": [[0, 0]], "mode": "add"}));
+        }
+        preview(&mut s, true);
+        s.begin_interaction("Set Bounds").unwrap();
+        s.preview("object.setBounds", &json!({"basis": "page", "width": -11.4, "x": 100.45, "reference": 0, "strokes": false})).unwrap();
+        let bounds = s.selection_page_bounds().unwrap();
+        assert!((bounds.width() - 12.4).abs() <= 0.5, "mixed={mixed}: {bounds:?}");
+    }
+}
+
+#[test]
+fn transform_review_page_pixel_retry_rounds_geometry_under_fractional_fixed_strokes() {
+    for axis in ["width", "height"] {
+        for (mirror, mixed, proportional, interaction) in
+            [(true, false, false, false), (true, true, false, true), (true, false, true, true), (false, false, false, true)]
+        {
+            let mut s = session();
+            let id = run(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 11, "height": 11}))["id"].clone();
+            run(&mut s, "stroke.set", json!({"weight": 0.25}));
+            run(&mut s, "object.setPixelAligned", json!({"id": id}));
+            if mixed {
+                let line = run(&mut s, "path.create", json!({"d": "M105.5 105.5 L180 180"}))["id"].clone();
+                run(&mut s, "select.set", json!({"ids": [id]}));
+                run(&mut s, "select.anchors", json!({"id": line, "anchors": [[0, 0]], "mode": "add"}));
+            }
+            preview(&mut s, true);
+            let request = if mirror { -11.5 } else { 12.0 };
+            let params = json!({"basis": "page", axis: request, "strokes": false, "proportional": proportional});
+            if interaction {
+                s.begin_interaction("Set Bounds").unwrap();
+                s.preview("object.setBounds", &params).unwrap();
+            } else {
+                run(&mut s, "object.setBounds", params);
+            }
+            let b = s.selection_page_bounds().unwrap();
+            let side = if axis == "width" { b.width() } else { b.height() };
+            // The first 11.75 pt geometry fit snaps inward. A 12 pt geometry trial
+            // leaves a quarter-point visual miss instead of three quarters.
+            assert!((side - 12.0).abs() <= 0.5, "{axis}, mirror={mirror}, mixed={mixed}, proportional={proportional}: {side}");
+        }
+    }
+}
+
+#[test]
+fn transform_review_unrelated_global_edit_skips_resize_trial_refreshes() {
+    for mixed in [false, true] {
+        let mut s = session();
+        let port = rect(&mut s, 91.0, 9.0, 0.0);
+        let aligned = rect(&mut s, 101.0, 9.0, 0.0);
+        run(&mut s, "object.setPixelAligned", json!({"id": aligned.0}));
+        let wire = run(&mut s, "connector.create", json!({"start": {"object": port.0, "port": "right"}, "end": [105, 165]}))["id"].clone();
+        let line = mixed.then(|| run(&mut s, "path.create", json!({"d": "M105 110 L180 180"}))["id"].clone());
+        run(&mut s, "select.set", json!({"ids": [aligned.0]}));
+        assert_eq!(run(&mut s, "select.globalEdit", json!({"appearance": false, "size": true}))["count"], 2);
+        for related in [false, true] {
+            let ids = if related { json!([wire, port.0]) } else { json!([wire]) };
+            run(&mut s, "select.set", json!({"ids": ids}));
+            if let Some(line) = &line {
+                run(&mut s, "select.anchors", json!({"id": line, "anchors": [[0, 0]], "mode": "add"}));
+            }
+            let before = crate::session::snap_candidate_refreshes();
+            s.begin_interaction("Resize").unwrap();
+            s.preview("object.setBounds", &json!({"basis": "page", "reference": 0, "x": 103.0, "width": 11.4})).unwrap();
+            let refreshed = crate::session::snap_candidate_refreshes() > before;
+            assert_eq!(refreshed, related, "mixed={mixed}, related={related}");
+            s.cancel_interaction().unwrap();
+        }
+    }
+}

@@ -11593,8 +11593,9 @@ turned 45° shows 106.066 × 106.066. The bounding box and its handles stay turn
 during a handle drag is the projection of the dragged box onto the page axes. A W or H typed in the panels or Control
 bar applies `object.setBounds` with `basis: "page"` to size the selection about its page-aligned reference point.
 Those numeric previews pass `clampPreview: false` so they can go below the handle drag minimum.
-With preview clamping enabled for whole-object sizing, page basis applies the minimum to the absolute size of a mirrored axis.
-Box basis applies it only to nonnegative scales.
+With preview clamping enabled for whole-object sizing, page basis applies the minimum to the magnitude of a mirrored scale.
+Box basis clamps nonnegative scales. In an unlinked Page preview, if one scale reaches the
+minimum, the other can still fit its requested dimension.
 The command accepts `basis: "box"` by default, which uses the bounding box's stored angle, or `basis: "page"`.
 Nonuniform resizes fit rebuilt Repeat layout and live corners in the requested frame. Repeat copies are laid out
 in document space, then measured along the requested axes. This includes flipped grid copies that rebuild nested
@@ -11604,9 +11605,12 @@ path geometry, Repeat copies, and symbol effects and nine-slice placements in Pr
 use the approximate readout, which can miss edges of rebuilt art.
 With directly selected anchors and no copy, either basis uses the page-aligned bounds of the selected anchors
 and any whole objects. Page sizing measures the resized objects together with the moved anchors before applying
-the fit. If pixel snapping leaves a requested size more than half a point off, the same selection is tried at
-the nearest whole-point size. The retry is kept only if it comes closer. The comparison uses rebuilt linked
-dimensions, connector routes at their bound ports, and Objects on Path members at their stops. Resized copies
+the fit. If pixel snapping leaves the fit more than half a point off its target, the same selection is tried at
+the nearest whole-point size. Page sizing retains the requested reflection. With Preview Bounds, Page sizing
+accounts for fixed visual margins when rounding the geometric size and compares the result with the fitted visual target.
+The retry is kept only if it comes closer. Pixel-aligned Global Edit partners qualify the fit for a retry only
+when they receive the resize. The comparison uses rebuilt linked dimensions, connector routes
+at their bound ports after Global Edit propagates, and Objects on Path members at their stops. Resized copies
 are measured at their own path stops when attached, with any connector bindings released. Box sizing measures whole
 objects along their resulting box axes after placement. Page sizing uses the page axes throughout.
 With either basis, a proportional edit fits the requested side when resizing recuts legacy rounded rectangles inside a symbol.
@@ -11615,8 +11619,7 @@ edit fits the requested side with a single scale on both axes (see Constrain pro
 an unlinked edit uses a scale of one on a zero-size axis. With Preview Bounds on, an unlinked edit can change
 a dimension that comes entirely from a scalable stroke.
 For example, a 100 pt vertical line with a 10 pt butt-cap stroke can reach 20 pt wide with scales of 4 along x
-and 1 along y. If a fixed stroke supplies the entire visible size of the requested axis, an edit that would change
-that size reports an error.
+and 1 along y. If a fixed stroke supplies the entire visible size of a linked edit's leading axis, the edit reports an error.
 With Use Registration Point for Symbol, typing W or H for a symbol instance uses its registration point.
 When that point differs from the nearest box reference, the edit passes it as `origin: [x, y]`. If `origin`
 is omitted or `null`, the edit uses the reference point. An `origin` must be two finite numbers
@@ -11816,13 +11819,15 @@ It returns `{ids}`, the objects whose property changed. While the property is on
   of an Objects on Path group snaps again after the group places it on its path.
 - When the snap would leave a width or height given to `object.setBounds` (the Transform fields) more than half a
   point off, `object.setBounds` tries the whole size nearest it and keeps that result only when its snapped size is
-  nearer the size given. Without `proportional`, the misses of the width and height given are added together. 2 mm
+  nearer the fitted size. Page sizing rounds the geometry under fixed preview margins, compares visual magnitudes
+  when Preview Bounds is on, and preserves reflections. Without `proportional`, the
+  misses of the width and height given are added together. 2 mm
   (5.67 pt) on a rectangle whose sides both snap gives 6 pt. A side not given is not rounded on its own and does not
   count toward how near a size is, though the snap can still change its size. With `proportional`, only the leading
   side counts toward how near a size is. The retry adjusts both requested dimensions by the same factor. For example,
   a 3 × 20 pt path given a width of 5.67 pt becomes 6 × 40 pt. The size measured includes the snap
-  of pixel-aligned symbols' instances left at their natural size. Without `proportional`, when the requested width and
-  height are in the objects' proportion, the retry keeps that proportion and uses only the side further off. The snap
+  of pixel-aligned symbols' instances left at their natural size. Without `proportional`, when the signed width and
+  height requests give both axes the same scale, the retry keeps that proportion and uses only the side further off. The snap
   after it can still change the proportion. A side without a horizontal or vertical segment at its edge is not
   snapped itself, but a curve there moves with an anchor it shares with a snapped segment, so its size can differ from
   the size given.

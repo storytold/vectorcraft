@@ -1,22 +1,31 @@
+use std::collections::HashSet;
+
 use crate::swatch_state::Delivery;
 
 use super::{
     Arc, Document, EngineError, Interaction, LastTransform, NamedStep, NodeKind, Result, Selection, Session, TOO_DEEP, Value, cmd, deselect_hidden,
     doc_sane, objects_in_range,
 };
-use crate::doc_state::{kept_from, objects_only};
+use crate::doc_state::{DocState, kept_from, objects_only};
 use vectorcraft_doc::{Node, NodeId};
 
 #[cfg(test)]
 thread_local! {
     /// How many times [`Session::preview`] ran on this thread.
     static PREVIEWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many resize trials ran the derived geometry passes on this thread.
+    static SNAP_CANDIDATE_REFRESHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// How many times [`Session::preview`] has run on this thread.
 #[cfg(test)]
 pub(crate) fn previews_run() -> usize {
     PREVIEWS.get()
+}
+
+#[cfg(test)]
+pub(crate) fn snap_candidate_refreshes() -> usize {
+    SNAP_CANDIDATE_REFRESHES.get()
 }
 
 /// Rebuild derived geometry and put changed path attachments back at their stops.
@@ -56,9 +65,27 @@ fn refresh_path_attachments(
     snapped
 }
 
-/// Refresh a resize trial's snapped and derived geometry before measuring its bounds.
-pub(crate) fn finish_snap_candidate(before: &Document, before_sel: &Selection, doc: &mut Arc<Document>, selection: &mut Selection) -> Result<()> {
-    cmd::refresh_pixel_aligned(before, Arc::make_mut(doc));
+/// Refresh a resize trial's snapped and derived geometry if it reached a required Global Edit partner.
+pub(crate) fn finish_snap_candidate(
+    st: &DocState,
+    doc: &mut Arc<Document>,
+    selection: &mut Selection,
+    required_partners: Option<&HashSet<NodeId>>,
+) -> Result<bool> {
+    let before = &st.doc;
+    let before_sel = &st.selection;
+    let current = Arc::make_mut(doc);
+    let spread = st
+        .global_edit
+        .as_ref()
+        .map_or_else(Vec::new, |ge| cmd::globaledit::propagate(before, current, ge, [&before_sel.objects, &selection.objects]));
+    if required_partners.is_some_and(|partners| !spread.iter().any(|id| partners.contains(id))) {
+        return Ok(false);
+    }
+    #[cfg(test)]
+    SNAP_CANDIDATE_REFRESHES.set(SNAP_CANDIDATE_REFRESHES.get() + 1);
+    cmd::refresh_positional_masks(before, current);
+    cmd::refresh_pixel_aligned(before, current);
     let mut bound_art = Vec::new();
     refresh_path_attachments(before, before_sel, doc, selection, Some(&mut bound_art));
     let bound_art = bound_art.into_iter().map(|id| (id, bound_node(doc, id))).collect::<Vec<_>>();
@@ -67,7 +94,7 @@ pub(crate) fn finish_snap_candidate(before: &Document, before_sel: &Selection, d
         refresh_connectors_after_art(doc, selection)?;
     }
     cmd::symboledit::sync(before, Arc::make_mut(doc))?;
-    Ok(())
+    Ok(true)
 }
 
 fn refresh_connectors_after_art(doc: &mut Arc<Document>, selection: &mut Selection) -> Result<bool> {

@@ -188,8 +188,7 @@ impl Node {
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
                 let clip = children.first()?;
                 if clip.clips_by_overlap() && !(visual && clip.extras().clip_pieces) {
-                    let mut placed = (**clip).clone();
-                    placed.transform(a, false);
+                    let placed = clip.in_measuring_frame(a, frame);
                     return placed.clip_box(Some(symbols));
                 }
                 let stroked = matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_)) || clip.extras().clip_pieces;
@@ -224,21 +223,35 @@ impl Node {
                 repeat.bounds_in_frame(symbols, frame, true).map(|b| b.inflate(outset, outset))
             }
             _ => {
-                let mut placed = self.clone();
-                placed.transform(frame, false);
+                let placed = self.in_measuring_frame(frame, true);
                 placed.painted_by_container(appearance, Some(symbols))
             }
         }
     }
 
     fn transformed_bounds(&self, symbols: &SymbolBoxes, a: Affine, visual: bool, frame: bool) -> Option<Rect> {
+        let n = self.in_measuring_frame(a, frame);
+        if visual { n.visual_bounds_with(symbols) } else { n.geometric_bounds_with(symbols) }
+    }
+
+    fn in_measuring_frame(&self, a: Affine, frame: bool) -> Self {
+        fn keep_stored_paths(n: &mut Node) {
+            if let NodeKind::Path { live, .. } = &mut n.kind {
+                // Changing axes measures the outline already stored in document space.
+                *live = None;
+            } else if let Some(children) = n.children_mut() {
+                for c in children {
+                    keep_stored_paths(Arc::make_mut(c));
+                }
+            }
+        }
+
         let mut n = self.clone();
-        if frame && let NodeKind::Path { live, .. } = &mut n.kind {
-            // The stored path already shows the live corners in document space.
-            *live = None;
+        if frame {
+            keep_stored_paths(&mut n);
         }
         n.transform(a, false);
-        if visual { n.visual_bounds_with(symbols) } else { n.geometric_bounds_with(symbols) }
+        n
     }
 }
 
@@ -398,6 +411,31 @@ mod tests {
         let wrapped = wrapped.bounds_in_frame(&symbols, frame, true).unwrap();
         assert!((wrapped.width() - direct.width()).abs() < 1e-9, "{wrapped:?} vs {direct:?}");
         assert!(hidden.bounds_in_frame(&symbols, frame, true).unwrap().width() < wrapped.width());
+    }
+
+    #[test]
+    fn transform_review_inherited_strokes_measure_the_stored_live_outline() {
+        use vectorcraft_color::{Color, Paint};
+
+        let mut d = Document::new(200.0, 200.0);
+        let shape = crate::LiveShape::Rectangle {
+            w: 100.0,
+            h: 60.0,
+            radii: [22.0; 4],
+            kinds: Default::default(),
+            radii_relative: false,
+            xf: Affine::rotate(0.2) * Affine::scale_non_uniform(1.5, 0.7),
+        };
+        let path = Node::path(d.alloc_id(), shape.to_path(), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let mut live_path = path.clone();
+        let NodeKind::Path { live, .. } = &mut live_path.kind else { panic!("expected a path") };
+        *live = Some(Box::new(shape));
+        let appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 8.0);
+        let frame = rot(45.0);
+        let symbols = d.symbol_boxes().with_exact_geometry();
+        let stroke = |node: &Node| node.container_strokes_in_frame(&appearance, &symbols, frame).unwrap();
+        assert_eq!(stroke(&live_path), stroke(&path));
+        assert_ne!(live_path.bounds_in(&symbols, frame, false), path.bounds_in(&symbols, frame, false), "placement still recuts corners");
     }
 
     #[test]

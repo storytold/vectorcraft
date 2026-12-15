@@ -359,6 +359,25 @@ fn unwarpable_error(id: vectorcraft_doc::NodeId, kind: Cornered, why: Unwarpable
     }
 }
 
+fn infer_distort_bounds<T>(mut roots: impl Iterator<Item = T>, mut measure: impl FnMut(T) -> Result<Option<Rect>>) -> Result<Option<Rect>> {
+    roots.try_fold(None, |acc, root| Ok(craft_geom::union_opt(acc, measure(root)?)))
+}
+
+#[cfg(test)]
+#[test]
+fn transform_review_distort_stops_measuring_at_the_first_failed_root() {
+    let b = Rect::new(5.0, 6.0, 8.0, 9.0);
+    assert_eq!(infer_distort_bounds([None].into_iter(), Ok).unwrap(), None);
+    assert_eq!(infer_distort_bounds([None, Some(b)].into_iter(), Ok).unwrap(), Some(b));
+    let mut visited = Vec::new();
+    let result = infer_distort_bounds(0..4, |id| {
+        visited.push(id);
+        if id == 1 { Err(bad("object.distort", "work limit")) } else { Ok(Some(b)) }
+    });
+    assert!(result.is_err());
+    assert_eq!(visited, [0, 1]);
+}
+
 fn distort(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.distort";
     // All four corners or nothing, each exactly [x, y]: nothing malformed is left out.
@@ -379,13 +398,14 @@ fn distort(s: &mut Session, p: &Value) -> Result<Value> {
             // The selection's bounds square to the turned frame.
             let doc = &s.doc()?.doc;
             let (symbols, to_local) = (doc.symbol_boxes().with_exact_geometry(), OrientedBox { angle, rect: Rect::ZERO }.to_doc().inverse());
-            let rect = ids
-                .iter()
-                .filter_map(|id| doc.node(*id))
-                .fold(None, |acc, n| craft_geom::union_opt(acc, n.bounds_in_frame(&symbols, to_local, false)));
-            if symbols.geometric_work_limit_hit() {
-                return Err(bad(C, "cannot infer the source box within the bounds work limit. Provide from"));
-            }
+            let rect = infer_distort_bounds(ids.iter().filter_map(|id| doc.node(*id)), |n| {
+                let b = n.bounds_in_frame(&symbols, to_local, false);
+                if symbols.geometric_work_limit_hit() {
+                    Err(bad(C, "cannot infer the source box within the bounds work limit. Provide from"))
+                } else {
+                    Ok(b)
+                }
+            })?;
             OrientedBox { angle, rect: rect.ok_or_else(|| bad(C, "nothing to distort"))? }
         }
         Some(v) => {

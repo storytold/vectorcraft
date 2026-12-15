@@ -96,7 +96,7 @@ pub fn by_glyphs(symbols: &SymbolBoxes, n: &Node, m: Measure) -> bool {
 
 /// [`bounds_of`] measured by `m`.
 pub fn bounds_of_with(doc: &Document, ids: &[NodeId], m: Measure) -> Option<Rect> {
-    bounds_using_symbols(&doc.symbol_boxes(), ids, m)
+    measure_selection(&doc.symbol_boxes(), ids, m, Affine::IDENTITY, false).ok().flatten()
 }
 
 /// Transformed geometry or preview effects exceeded the bounds measurement work limit.
@@ -106,13 +106,12 @@ pub struct BoundsWorkLimit;
 /// Measure page-aligned bounds for an exact size request. A fallback geometry box would give
 /// the wrong scale, so report a work limit separately from an empty selection.
 pub fn checked_bounds_of_with(doc: &Document, ids: &[NodeId], m: Measure) -> Result<Option<Rect>, BoundsWorkLimit> {
-    let (bounds, limited) = exact_page_bounds(doc, ids, m);
-    if limited { Err(BoundsWorkLimit) } else { Ok(bounds) }
+    measure_selection(&doc.symbol_boxes().with_exact_geometry(), ids, m, Affine::IDENTITY, true)
 }
 
 fn exact_page_bounds(doc: &Document, ids: &[NodeId], m: Measure) -> (Option<Rect>, bool) {
     let symbols = doc.symbol_boxes().with_exact_geometry();
-    let bounds = bounds_using_symbols(&symbols, ids, m);
+    let bounds = measure_selection(&symbols, ids, m, Affine::IDENTITY, false).ok().flatten();
     (bounds, symbols.bounds_work_limit_hit())
 }
 
@@ -130,52 +129,44 @@ pub fn page_bounds_readout_with(doc: &Document, ids: &[NodeId], m: Measure) -> O
     bounds.map(|rect| PageBoundsReadout { rect, approximate })
 }
 
-fn bounds_using_symbols(symbols: &SymbolBoxes, ids: &[NodeId], m: Measure) -> Option<Rect> {
+fn measure_selection(symbols: &SymbolBoxes, ids: &[NodeId], m: Measure, frame: Affine, exact: bool) -> Result<Option<Rect>, BoundsWorkLimit> {
     let doc = symbols.document();
     let drawn = Drawn::new(symbols);
-    let nodes = || ids.iter().filter_map(|id| doc.node(*id));
-    if m.glyphs && nodes().any(|n| m.by_glyphs(&drawn, n)) {
-        return nodes().fold(None, |acc, n| union_opt(acc, measured_in(&drawn, n, Affine::IDENTITY, m)));
-    }
-    if m.preview {
-        return nodes().fold(None, |acc, n| union_opt(acc, drawn.next().visual_bounds(n)));
-    }
-    doc.bounds_of_with(ids, false, symbols)
+    ids.iter().filter_map(|id| doc.node(*id)).try_fold(None, |acc, n| {
+        let bounds = measured_in(&drawn, n, frame, m);
+        if exact && symbols.bounds_work_limit_hit() { Err(BoundsWorkLimit) } else { Ok(union_opt(acc, bounds)) }
+    })
 }
 
 /// [`oriented_bounds`] measured by `m`, with cached art boxes as a fallback at the symbol work limit.
 pub fn oriented_bounds_with(doc: &Document, ids: &[NodeId], m: Measure) -> Option<OrientedBox> {
-    measured_oriented_bounds(doc, ids, m).0
+    measure_oriented_bounds(doc, ids, m, false).ok().flatten()
 }
 
 /// Measure the oriented bounds for an exact size request, reporting when transformed symbol art
 /// or effect expansion had to fall back to an estimate.
 pub fn checked_oriented_bounds_with(doc: &Document, ids: &[NodeId], m: Measure) -> Result<Option<OrientedBox>, BoundsWorkLimit> {
-    let (bounds, limited) = measured_oriented_bounds(doc, ids, m);
-    if limited { Err(BoundsWorkLimit) } else { Ok(bounds) }
+    measure_oriented_bounds(doc, ids, m, true)
 }
 
-fn measured_oriented_bounds(doc: &Document, ids: &[NodeId], m: Measure) -> (Option<OrientedBox>, bool) {
-    let symbols = doc.symbol_boxes().with_exact_geometry();
-    let bounds = oriented_using_symbols(&symbols, ids, m);
-    (bounds, symbols.bounds_work_limit_hit())
-}
-
-fn oriented_using_symbols(symbols: &SymbolBoxes, ids: &[NodeId], m: Measure) -> Option<OrientedBox> {
-    let doc = symbols.document();
+fn measure_oriented_bounds(doc: &Document, ids: &[NodeId], m: Measure, exact: bool) -> Result<Option<OrientedBox>, BoundsWorkLimit> {
     let angle = doc.bbox_angle(ids);
-    if angle == 0.0 {
-        return bounds_using_symbols(symbols, ids, m).map(OrientedBox::aligned);
-    }
     let to_local = OrientedBox { angle, rect: Rect::ZERO }.to_doc().inverse();
-    let drawn = Drawn::new(symbols);
-    let rect = ids.iter().filter_map(|id| doc.node(*id)).fold(None, |acc, n| union_opt(acc, measured_in(&drawn, n, to_local, m)))?;
-    Some(OrientedBox { angle, rect })
+    measure_selection(&doc.symbol_boxes().with_exact_geometry(), ids, m, to_local, exact).map(|bounds| bounds.map(|rect| OrientedBox { angle, rect }))
 }
 
 /// [`anchor_bounds`] with the objects selected whole measured by `m`.
 pub fn anchor_bounds_with(selection: &Selection, doc: &Document, m: Measure) -> Option<Rect> {
     anchor_page_readout_with(selection, doc, m).map(|readout| readout.rect)
+}
+
+/// Measure selected anchors and whole objects for a size edit with Direct Selection.
+pub fn checked_anchor_bounds_with(selection: &Selection, doc: &Document, m: Measure) -> Result<Option<Rect>, BoundsWorkLimit> {
+    if selection.anchors.is_empty() {
+        return Ok(None);
+    }
+    let objects = checked_bounds_of_with(doc, &selection.whole(), m)?;
+    Ok(union_opt(objects, selection.anchors_box(doc)))
 }
 
 /// The Page readout for mixed Direct Selection, including exact or approximate whole-object

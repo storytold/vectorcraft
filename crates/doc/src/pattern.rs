@@ -663,12 +663,17 @@ struct NestedCount<'a> {
     geometry_counts: Option<Box<NestedCount<'a>>>,
     /// Scalar layout measurements shared by bounds, frame measurement, and budget walks.
     layouts: RefCell<HashMap<usize, Arc<RepeatLayout>>>,
+    charge_layout: Option<&'a dyn Fn(u64)>,
 }
 
 impl<'a> NestedCount<'a> {
     fn new(doc: Option<&'a Document>) -> Self {
-        let geometry_counts = doc.map(|_| Box::new(Self::new(None)));
-        Self { doc, symbols: RefCell::default(), repeat_costs: RefCell::default(), geometry_counts, layouts: RefCell::default() }
+        Self::with_charge(doc, None)
+    }
+
+    fn with_charge(doc: Option<&'a Document>, charge_layout: Option<&'a dyn Fn(u64)>) -> Self {
+        let geometry_counts = doc.map(|_| Box::new(Self::with_charge(None, charge_layout)));
+        Self { doc, symbols: RefCell::default(), repeat_costs: RefCell::default(), geometry_counts, layouts: RefCell::default(), charge_layout }
     }
 
     fn geometry(&self) -> &Self {
@@ -723,6 +728,10 @@ pub(crate) const MIN_GRID_PITCH: f64 = 1e-3;
 /// Instance transforms of a repeat (source space → document), in paint order. Gives none for a
 /// Repeater, whose transforms come from [`RepeatSpec::transforms`].
 pub fn repeat_transforms(kind: &RepeatKind, source_bounds: Option<Rect>) -> Vec<Affine> {
+    repeat_transform_prefix(kind, source_bounds, kind.count())
+}
+
+fn repeat_transform_prefix(kind: &RepeatKind, source_bounds: Option<Rect>, kept: usize) -> Vec<Affine> {
     let b = source_bounds.unwrap_or(Rect::new(0.0, 0.0, 1.0, 1.0));
     match kind {
         RepeatKind::Radial { instances, radius, center, reverse_overlap, start_angle, end_angle } => {
@@ -736,24 +745,24 @@ pub fn repeat_transforms(kind: &RepeatKind, source_bounds: Option<Rect>) -> Vec<
             let sweep = end_angle - start_angle;
             let full = (sweep.abs() - 360.0).abs() < 1e-9;
             let step = if full || n == 1 { sweep / n as f64 } else { sweep / (n - 1) as f64 };
-            let mut v: Vec<Affine> = (0..n)
+            (0..n)
+                .take(kept)
                 .map(|k| {
-                    let a = (start_angle + step * k as f64).to_radians();
+                    let index = if *reverse_overlap { n - 1 - k } else { k };
+                    let a = (start_angle + step * index as f64).to_radians();
                     Affine::translate(center.to_vec2()) * Affine::rotate(a) * Affine::translate(-center.to_vec2()) * pre
                 })
-                .collect();
-            if *reverse_overlap {
-                v.reverse();
-            }
-            v
+                .collect()
         }
         RepeatKind::Grid { h_spacing, v_spacing, rows, cols, grid_type, flip_rows, flip_cols } => {
             let (w, h) = ((b.width() + h_spacing).max(MIN_GRID_PITCH), (b.height() + v_spacing).max(MIN_GRID_PITCH));
-            let mut v = vec![];
-            for j in 0..(*rows).clamp(1, 500) as i64 {
-                for i in 0..(*cols).clamp(1, 500) as i64 {
+            let cols = (*cols).clamp(1, 500) as usize;
+            let size = (*rows).clamp(1, 500) as usize * cols;
+            let c = b.center();
+            (0..size.min(kept))
+                .map(|index| {
+                    let (i, j) = ((index % cols) as i64, (index / cols) as i64);
                     let o = tile_offset(*grid_type, w, h, i, j);
-                    let c = b.center();
                     let mut flip = Affine::IDENTITY;
                     if *flip_cols && i % 2 == 1 {
                         flip = reflect_about(c, 90.0) * flip;
@@ -761,12 +770,11 @@ pub fn repeat_transforms(kind: &RepeatKind, source_bounds: Option<Rect>) -> Vec<
                     if *flip_rows && j % 2 == 1 {
                         flip = reflect_about(c, 0.0) * flip;
                     }
-                    v.push(Affine::translate(o) * flip);
-                }
-            }
-            v
+                    Affine::translate(o) * flip
+                })
+                .collect()
         }
-        RepeatKind::Mirror { angle, center } => vec![Affine::IDENTITY, reflect_about(*center, *angle)],
+        RepeatKind::Mirror { angle, center } => [Affine::IDENTITY, reflect_about(*center, *angle)].into_iter().take(kept).collect(),
         // A Repeater's copies depend on its boundary: [`RepeatSpec::transforms`] lays them out.
         RepeatKind::Repeater(_) => vec![],
     }
@@ -779,6 +787,11 @@ struct RepeatLayout {
     /// Bounds along this Repeat's grid axes, retained for an enclosing grid's frame.
     frame_bounds: Option<Rect>,
     frame_to_doc: Affine,
+}
+
+#[cfg(test)]
+thread_local! {
+    static GENERATED_PLACEMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl RepeatSpec {
@@ -799,17 +812,14 @@ impl RepeatSpec {
     /// Where the instances go, counting toward the budget the Repeats in the art of the symbols
     /// of `doc` that instances in the source show (none without a document).
     pub fn transforms(&self, doc: Option<&Document>) -> Vec<Affine> {
-        self.transforms_and_layout_count(doc).0
+        self.transforms_counting(&NestedCount::new(doc))
     }
 
-    fn transforms_and_layout_count(&self, doc: Option<&Document>) -> (Vec<Affine>, usize) {
-        let count = NestedCount::new(doc);
+    fn transforms_counting(&self, count: &NestedCount) -> Vec<Affine> {
         let source = self.budget_source_bounds(count.geometry());
-        let mut transforms = self.laid_out_in(source, count.geometry());
-        let layout_count = transforms.len();
-        transforms.truncate(self.kept(count.nodes(self.repeated())));
-        (transforms, layout_count)
+        self.laid_out_in(source, count.geometry(), self.kept(count.nodes(self.repeated()))).0
     }
+
     /// A Repeater's grid frame: grid coordinates, with the center cell at the origin, to the
     /// document ([`crate::repeater::grid_frame`]). None for the other kinds, and for a boundary
     /// that is not a path or compound path or has no area.
@@ -905,9 +915,16 @@ impl RepeatSpec {
     /// Repeater measures its shapes in its grid's frame instead.
     #[cfg(test)]
     fn laid_out(&self, bounds: Option<Rect>) -> Vec<Affine> {
-        self.laid_out_in(bounds, &NestedCount::new(None))
+        self.laid_out_in(bounds, &NestedCount::new(None), self.kind.count()).0
     }
-    fn laid_out_in(&self, bounds: Option<Rect>, count: &NestedCount) -> Vec<Affine> {
+
+    /// Retained placements and the layout count before the copy limit.
+    fn laid_out_in(&self, bounds: Option<Rect>, count: &NestedCount, kept: usize) -> (Vec<Affine>, usize) {
+        let charge = |work| {
+            if let Some(charge) = count.charge_layout {
+                charge(work as u64);
+            }
+        };
         match &self.kind {
             RepeatKind::Repeater(grid) => {
                 #[cfg(test)]
@@ -915,22 +932,30 @@ impl RepeatSpec {
                 let (Some(b), Some((path, rule, _))) =
                     (self.source_in_frame(grid, bounds, count), self.boundary().and_then(|n| crate::blend::node_path(n)))
                 else {
-                    return vec![];
+                    return (vec![], 0);
                 };
-                crate::repeater::repeater_transforms(grid, b, &path.to_bezpath(), rule)
+                let mut placements = crate::repeater::repeater_transforms(grid, b, &path.to_bezpath(), rule);
+                let generated = placements.len();
+                charge(generated);
+                placements.truncate(kept);
+                (placements, generated)
             }
-            kind => repeat_transforms(kind, bounds),
+            kind => {
+                let total = kind.count();
+                charge(total.min(kept));
+                let copies = repeat_transform_prefix(kind, bounds, kept);
+                #[cfg(test)]
+                GENERATED_PLACEMENTS.with(|n| n.set(n.get() + copies.len()));
+                (copies, total)
+            }
         }
     }
+
     /// [`Self::transforms`] with the source's bounds (as [`Self::source_bounds`] measures them)
     /// already at hand: measuring them again, at every level of nested Repeats, doubles the work.
     fn transforms_from(&self, doc: Option<&Document>, bounds: Option<Rect>) -> Vec<Affine> {
         let count = NestedCount::new(doc);
-        let mut v = self.laid_out_in(bounds, count.geometry());
-        // Each instance draws the Repeats in the source again, so nested ones multiply (a 500 × 500
-        // grid of one is 62.5 billion instances): keep the first that fit the budget.
-        v.truncate(self.kept(count.nodes(self.repeated())));
-        v
+        self.laid_out_in(bounds, count.geometry(), self.kept(count.nodes(self.repeated()))).0
     }
     /// How many instances the options budget. Repeater sources must have size; eligibility
     /// reuses nested costs collected in the same geometry budget walk.
@@ -1051,12 +1076,14 @@ impl RepeatSpec {
             let source = symbols.quickly(|| self.repeated().iter().filter_map(|n| n.geometric_bounds_with(symbols)).reduce(|a, b| a.union(b)))?;
             self.placed_boxes(source, transforms).map(|b| to_frame.transform_rect_bbox(b).inflate(outset, outset))
         };
-        let repeater = matches!(self.kind, RepeatKind::Repeater(_));
-        let can_measure = !symbols.geometric_work_limit_hit() && (repeater || symbols.charge_repeat_measurement(self.kind.count() as u64).is_some());
-        // The layout has its own cell and traversal limits. Even for an estimate, the
-        // retained cells determine whether the Repeater is empty.
-        let (transforms, layout_count) = self.transforms_and_layout_count(Some(symbols.document()));
-        if !can_measure || repeater && symbols.charge_repeat_measurement(layout_count as u64).is_none() {
+        // Charge nested source layouts as well as the root. The retained cells also
+        // determine whether there is anything to show in the approximate readout.
+        let charge = |work| {
+            let _ = symbols.charge_repeat_measurement(work);
+        };
+        let count = NestedCount::with_charge(Some(symbols.document()), Some(&charge));
+        let transforms = self.transforms_counting(&count);
+        if symbols.geometric_work_limit_hit() {
             return estimate(&transforms);
         }
         if transforms.is_empty() {
@@ -1103,8 +1130,7 @@ impl RepeatSpec {
             return layout.clone();
         }
         let source = self.budget_source_bounds(count);
-        let placements = self.laid_out_in(source, count);
-        let transforms = &placements[..placements.len().min(self.kept(count.nodes(self.repeated())))];
+        let (transforms, placement_count) = self.laid_out_in(source, count, self.kept(count.nodes(self.repeated())));
         let bounds = source.and_then(|source| {
             if transforms.is_empty() {
                 return None;
@@ -1128,7 +1154,7 @@ impl RepeatSpec {
             }
             _ => (bounds, Affine::IDENTITY),
         };
-        let layout = Arc::new(RepeatLayout { placement_count: placements.len(), bounds, frame_bounds, frame_to_doc });
+        let layout = Arc::new(RepeatLayout { placement_count, bounds, frame_bounds, frame_to_doc });
         count.layouts.borrow_mut().insert(key, layout.clone());
         layout
     }
@@ -1192,6 +1218,35 @@ pub fn is_repeat(n: &Node) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn transform_review_nested_grid_measurement_generates_only_retained_placements() {
+        let d = Document::new(200.0, 200.0);
+        let mut tile =
+            Arc::new(Node::path(crate::NodeId(99), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), crate::Appearance::default_art()));
+        for id in 1..=4 {
+            let mut repeat = RepeatSpec::grid(vec![tile], 5.0, 5.0);
+            let RepeatKind::Grid { rows, cols, .. } = &mut repeat.kind else { panic!("expected a grid") };
+            (*rows, *cols) = (500, 500);
+            tile = Arc::new(Node::new(crate::NodeId(id), NodeKind::Repeat(repeat)));
+        }
+        let frame = Affine::rotate(0.3);
+        let symbols = d.symbol_boxes().with_exact_geometry();
+        GENERATED_PLACEMENTS.with(|n| n.set(0));
+        let bounds = tile.bounds_in_frame(&symbols, frame, false).unwrap();
+        assert!(!symbols.geometric_work_limit_hit());
+        assert!(!bounds.is_zero_area());
+        let generated = GENERATED_PLACEMENTS.with(|n| n.get());
+        assert!(generated < 5 * MAX_REPEAT_INSTANCES, "generated {generated} placements");
+
+        let limited = d.symbol_boxes().with_exact_geometry();
+        // The outer grid retains one placement. The nested source still has to lay out its tiles.
+        limited.charge_repeat_measurement(crate::MAX_SYMBOL_NODES - 10).unwrap();
+        let estimate = tile.bounds_in_frame(&limited, frame, false).unwrap();
+        assert!(limited.geometric_work_limit_hit());
+        let padded = estimate.inflate(1e-6, 1e-6);
+        assert_eq!(padded.union(bounds), padded);
+    }
+
     use super::*;
     use crate::Appearance;
     use craft_geom::shapes;

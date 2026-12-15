@@ -67,6 +67,9 @@ impl Spans {
         }
         let mut out = Self { x: vec![], y: vec![], strokes };
         for part in parts {
+            if symbols.geometric_work_limit_hit() || without.geometric_work_limit_hit() {
+                return Err(BoundsWorkLimit);
+            }
             let (g, v, vs) = match part {
                 Part::Object(n, groups) => {
                     let Some(g) = measure(n, &symbols, false) else { continue };
