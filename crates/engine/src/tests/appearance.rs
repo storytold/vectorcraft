@@ -104,6 +104,56 @@ fn target_displayed_contents_replays_on_the_current_compound() {
     assert_eq!(s.doc().unwrap().selection.objects, [NodeId(second), NodeId(second_other)]);
 }
 
+#[test]
+fn target_displayed_contents_stays_inside_an_isolated_group() {
+    let mut s = session();
+    let (a, b, other) = (rect(&mut s, 10.0), rect(&mut s, 30.0), rect(&mut s, 55.0));
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    let group = run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "select.set", json!({"ids": [group, other.0]}));
+    run(&mut s, "object.compoundShape.make", json!({}));
+    run(&mut s, "object.isolate", json!({"id": group}));
+    run(&mut s, "select.set", json!({"ids": [a.0]}));
+
+    assert_eq!(run(&mut s, "appearance.targetContents", json!({"displayed": true}))["ids"], json!([a.0, b.0]));
+    assert_eq!(s.doc().unwrap().selection.objects, [a, b]);
+
+    let doc = s.doc().unwrap().doc.clone();
+    let layer = doc.layer_containing(NodeId(group)).unwrap();
+    for id in [NodeId(group), layer] {
+        for (visible, locked) in [(false, false), (true, true)] {
+            // Keep the selected members so the displayed stack still resolves through isolation.
+            let n = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap();
+            n.visible = visible;
+            n.locked = locked;
+            let err = s.execute("appearance.targetContents", &json!({"displayed": true})).unwrap_err();
+            assert!(matches!(err, EngineError::BadParams { msg, .. } if msg == "select a group or layer with visible, unlocked members"));
+            assert_eq!(s.doc().unwrap().selection.objects, [a, b]);
+            s.doc_mut().unwrap().doc = doc.clone();
+        }
+    }
+}
+
+#[test]
+fn target_displayed_contents_stays_inside_an_isolated_compound_path() {
+    const C: &str = "appearance.targetContents";
+    let mut s = session();
+    let (a, b, other) = (rect(&mut s, 10.0), rect(&mut s, 30.0), rect(&mut s, 55.0));
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    let path = run(&mut s, "object.compoundPath.make", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "object.isolate", json!({"id": path}));
+    run(&mut s, "select.set", json!({"ids": [a.0]}));
+    assert!(s.execute(C, &json!({"displayed": true})).is_err());
+    run(&mut s, "object.exitIsolation", json!({}));
+
+    run(&mut s, "select.set", json!({"ids": [path, other.0]}));
+    run(&mut s, "object.compoundShape.make", json!({}));
+    run(&mut s, "object.isolate", json!({"id": path}));
+    run(&mut s, "select.set", json!({"ids": [a.0]}));
+    assert_eq!(run(&mut s, C, json!({"displayed": true}))["ids"], json!([a.0, b.0]));
+    assert_eq!(s.doc().unwrap().selection.objects, [a, b]);
+}
+
 fn compound_with_color_rows(s: &mut Session) -> (NodeId, NodeId) {
     let (a, b) = (rect(s, 10.0), rect(s, 30.0));
     run(s, "select.set", json!({"ids": [a.0, b.0]}));

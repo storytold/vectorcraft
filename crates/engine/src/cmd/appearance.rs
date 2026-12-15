@@ -159,7 +159,7 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{ids?|id?, target?: \"object\"|\"contents\", displayed?: bool (default false; cannot accompany `ids`, `id` or `target: \"contents\"`)} \
              select the members of the selected groups and layers (or `ids`). With `displayed: true`, select the members of the objects whose \
-             stacks the Appearance panel shows, as double-clicking its Contents row does. Errors when none has members → {ids}",
+             stacks the Appearance panel shows, scoped to isolation, as when double-clicking its Contents row. Errors when none has members → {ids}",
             has_doc,
             target_contents
         ),
@@ -2092,18 +2092,26 @@ fn target_contents(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let roots = targets_from_roots(s, p, displayed)?;
-    let d = &s.doc()?.doc;
+    let st = s.doc()?;
+    let d = &st.doc;
+    let isolation = st.isolation.filter(|_| displayed);
+    let group_or_layer = |n: &Node| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
     let ids: Vec<NodeId> = roots
-        .iter()
-        .filter_map(|id| d.node(*id))
-        .filter(|n| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }))
+        .into_iter()
+        .filter_map(|id| match isolation {
+            Some(iso) if vectorcraft_tools::in_isolation(d, Some(id), iso) => {
+                d.node(iso).filter(|n| (group_or_layer(n) || (iso != id && matches!(n.kind, NodeKind::Compound { .. }))) && d.is_editable(iso))
+            }
+            _ if vectorcraft_tools::in_isolation(d, isolation, id) => d.node(id).filter(|n| group_or_layer(n)),
+            _ => None,
+        })
         .flat_map(|n| n.children().into_iter().flatten().filter(|c| c.visible && !c.locked && !c.is_ruler_guide()).map(|c| c.id))
         .collect();
     if ids.is_empty() {
         return Err(bad(C, "select a group or layer with visible, unlocked members"));
     }
-    s.select(|_, sel| sel.set(ids.iter().copied()))?;
-    Ok(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() }))
+    s.select(|_, sel| sel.set(ids))?;
+    Ok(json!({ "ids": s.doc()?.selection.objects.iter().map(|i| i.0).collect::<Vec<_>>() }))
 }
 
 /// Sample enabled attributes with transform-aware character dimensions and atomic validation.

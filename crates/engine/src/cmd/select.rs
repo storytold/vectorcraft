@@ -1511,9 +1511,7 @@ fn same_graphic_style(s: &mut Session, _: &Value) -> Result<Value> {
     let owner = if members { refn } else { super::appearance::selected_appearance_owner(st, refn) };
     let match_owner = candidates_share_appearance_owner(st, refn.id, owner.id);
     let id = super::style::linked_style(&st.doc, owner).map(|g| g.id).ok_or_else(|| bad(cmd, "the selection has no graphic style"))?;
-    select_where(s, cmd, &json!({}), |d, n, _| {
-        match_owner || (n.extras().graphic_style == Some(id) && super::style::linked_style(d, n).is_some())
-    })
+    select_where(s, cmd, &json!({}), |d, n, _| match_owner || (n.extras().graphic_style == Some(id) && super::style::linked_style(d, n).is_some()))
 }
 
 /// An appearance attribute Select > Same > Appearance Attribute matches.
