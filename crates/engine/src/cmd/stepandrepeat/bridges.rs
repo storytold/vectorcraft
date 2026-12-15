@@ -26,6 +26,9 @@ const SVG_COORDINATE_TOLERANCE: f64 = 0.002;
 /// How far rounding a matrix's coefficients to three decimals can move a point, as a fraction of
 /// its distance from the matrix's origin.
 const SVG_COEFFICIENT_TOLERANCE: f64 = 0.001;
+/// When a radial gradient's perpendicular radius is smaller than this fraction of its vector's
+/// length, SVG can round its matrix to a singular one that paints nothing.
+const SVG_MIN_ASPECT: f64 = 0.002;
 /// How far SVG export can move a stroke's edge at three decimals: up to 0.00071 pt for a point
 /// rounded on both axes and 0.00025 pt for half a rounded width, plus [`OUTLINE_TOL`].
 const SVG_EDGE_TOLERANCE: f64 = 0.0011;
@@ -62,7 +65,8 @@ enum CutPaint<'a> {
 }
 
 impl<'a> CutPaint<'a> {
-    fn new(doc: &Document, paint: &'a Paint, path_gradient: bool, follows_cut: bool) -> Self {
+    /// `across` is the painted width of a stroke whose gradient runs along or across it.
+    fn new(doc: &Document, paint: &'a Paint, across: Option<f64>, follows_cut: bool) -> Self {
         match paint {
             // Tile art can miss the stroke after placement. Keep checking the stroke for
             // gap coverage, but require independent evidence that the retained cut is painted.
@@ -75,18 +79,32 @@ impl<'a> CutPaint<'a> {
             }
             // SVG writes the slices across a stroke as linear gradients with every repeat's stops, so
             // the stroke paints each retained cut when those stops leave some offsets painted.
-            Paint::Gradient(g) if path_gradient => {
-                if g.gradient.stops.is_empty() || exported_stops_paint(&exported_stops(&g.gradient.unrolled()), false) {
+            Paint::Gradient(g) if let Some(width) = across => {
+                // SVG rounds a slice's gradient apart from the outline that clips it, so the
+                // offsets nearest the stroke's edges can fall outside the outline.
+                let lost = SVG_OUTLINE_WIDTH / width;
+                let exported = exported_stops(&g.gradient.unrolled());
+                if exported.iter().all(|&(_, opacity)| opacity > 0.0) || exported_stops_paint(&exported, lost, 1.0 - lost) {
                     Self::Present
                 } else {
                     Self::Absent
                 }
             }
             Paint::Gradient(g) => {
+                let (low, high) = if g.gradient.is_spread() {
+                    (0.0, 1.0)
+                } else if g.gradient.kind == GradientKind::Radial {
+                    (0.0, f64::INFINITY)
+                } else {
+                    (f64::NEG_INFINITY, f64::INFINITY)
+                };
                 let exported = exported_stops(&g.gradient);
                 if g.gradient.kind == GradientKind::Freeform {
                     Self::Unverified
-                } else if g.draws_as_pixels(false) || matches!(g.gradient.kind, GradientKind::Conic | GradientKind::Diamond) {
+                } else if exports_as_pixels(g) {
+                    if g.gradient.stops.is_empty() {
+                        return if stopless_conic_draws_as_wedges(g, false) { Self::Present } else { Self::Absent };
+                    }
                     // SVG can rasterize these even with Classic interpolation. Every sample
                     // must round to nonzero RGBA8 alpha for coverage to be independent of the grid.
                     let opaque = |opacity: f64| opacity > 0.5 / 255.0;
@@ -95,8 +113,10 @@ impl<'a> CutPaint<'a> {
                     } else {
                         Self::Unverified
                     }
-                } else if !exported_stops_paint(&exported, !g.gradient.is_spread()) {
+                } else if !exported_stops_paint(&exported, low, high) {
                     Self::Absent
+                } else if g.gradient.kind == GradientKind::Radial && g.geom.is_some_and(|geom| geom.aspect < SVG_MIN_ASPECT) {
+                    Self::Unverified
                 } else if gradient_has_transparency(g) || exported.iter().any(|&(_, opacity)| opacity <= 0.0) {
                     Self::Gradient { paint: g, follows_cut }
                 } else {
@@ -125,13 +145,25 @@ pub(super) fn exported_opacity(opacity: f32) -> f64 {
 /// Whether SVG export keeps both the opacity and the width of a stroke row above zero. A row that
 /// fails can still draw on the canvas.
 pub(super) fn stroke_exports(stroke: &StrokeLayer) -> bool {
-    let keeps_width = if is_plain(stroke) {
-        svg_number(stroke.width, 3) > 0.0
-    } else {
-        let (left, right) = stroke.profile.as_ref().map_or((1.0, 1.0), |profile| profile.at(0.0));
-        stroke.width * left.max(0.0).midpoint(right.max(0.0)) > SVG_OUTLINE_WIDTH
-    };
+    // SVG clips the image of a rasterized gradient to the stroke's outline.
+    let outlined = !is_plain(stroke) || matches!(&stroke.paint, Paint::Gradient(g) if exports_as_pixels(g));
+    let keeps_width = if outlined { painted_width(stroke) > SVG_OUTLINE_WIDTH } else { svg_number(stroke.width, 3) > 0.0 };
     exported_opacity(stroke.opacity) > 0.0 && keeps_width
+}
+
+/// The width of a stroke whose profile is constant.
+fn painted_width(stroke: &StrokeLayer) -> f64 {
+    let (left, right) = stroke.profile.as_ref().map_or((1.0, 1.0), |profile| profile.at(0.0));
+    stroke.width * left.max(0.0).midpoint(right.max(0.0))
+}
+
+/// Whether SVG export clips a stroke's gradient to its outline as an image or vector pieces.
+fn exports_as_pixels(g: &GradientPaint) -> bool {
+    g.draws_as_pixels(false) || matches!(g.gradient.kind, GradientKind::Conic | GradientKind::Diamond)
+}
+
+fn stopless_conic_draws_as_wedges(g: &GradientPaint, fill: bool) -> bool {
+    g.gradient.kind == GradientKind::Conic && !g.draws_as_pixels(fill)
 }
 
 fn svg_number(value: f64, decimals: u8) -> f64 {
@@ -151,14 +183,15 @@ fn exported_stops(g: &Gradient) -> Vec<(f64, f64)> {
         .collect()
 }
 
-/// Whether the exported stops paint a range of offsets wider than a point. Stops that SVG rounds
-/// to one offset leave an opaque stop between clear ones with nothing to paint. A padded gradient
-/// extends its first and last stops beyond the 0 to 1 range.
-fn exported_stops_paint(stops: &[(f64, f64)], pads: bool) -> bool {
+/// Whether the exported stops paint a range of offsets wider than a point between `low` and
+/// `high`, the offsets that the stroke shows. Stops that SVG rounds to one offset leave an opaque
+/// stop between clear ones with nothing to paint. The first and last stops extend outward.
+fn exported_stops_paint(stops: &[(f64, f64)], low: f64, high: f64) -> bool {
     let (Some(&(first, first_opacity)), Some(&(last, last_opacity))) = (stops.first(), stops.last()) else { return false };
-    (first_opacity > 0.0 && (pads || first > 0.0))
-        || (last_opacity > 0.0 && (pads || last < 1.0))
-        || stops.windows(2).any(|pair| matches!(pair, [(start, from), (end, to)] if end > start && (*from > 0.0 || *to > 0.0)))
+    let shows = |start: f64, end: f64| end.min(high) > start.max(low);
+    (first_opacity > 0.0 && shows(f64::NEG_INFINITY, first))
+        || (last_opacity > 0.0 && shows(last, f64::INFINITY))
+        || stops.windows(2).any(|pair| matches!(pair, [(start, from), (end, to)] if shows(*start, *end) && (*from > 0.0 || *to > 0.0)))
 }
 
 /// The opacity of exported stops at gradient parameter `t`, interpolated linearly as SVG does.
@@ -177,7 +210,7 @@ fn exported_opacity_at_param(stops: &[(f64, f64)], t: f64) -> Option<f64> {
 
 fn drawn_fills<'a>(doc: &Document, node: &'a Node) -> impl Iterator<Item = &'a Paint> {
     node.appearance.items.iter().rev().filter_map(move |item| match item {
-        AppearanceItem::Fill(fill) if fill.visible && fill.opacity > 0.0 && paint_can_draw(doc, &fill.paint, false) => Some(&fill.paint),
+        AppearanceItem::Fill(fill) if fill.visible && fill.opacity > 0.0 && fill_can_draw(doc, &fill.paint) => Some(&fill.paint),
         _ => None,
     })
 }
@@ -207,7 +240,8 @@ pub(super) fn collect_stroke_ends<'a>(
     for stroke in strokes {
         let path_gradient = stroke.path_gradient().is_some();
         let center = (paint_follows_cut && !path_gradient).then(|| center_gradient(&stroke.paint)).flatten();
-        let paint = if stroke_exports(stroke) { CutPaint::new(doc, &stroke.paint, path_gradient, paint_follows_cut) } else { CutPaint::Absent };
+        let across = path_gradient.then(|| painted_width(stroke));
+        let paint = if stroke_exports(stroke) { CutPaint::new(doc, &stroke.paint, across, paint_follows_cut) } else { CutPaint::Absent };
         let end = stroke_end(stroke, center, paint)?;
         if end.left > 0.0 || end.right > 0.0 {
             ends.push(end);
@@ -272,7 +306,7 @@ pub(super) fn verify_cut_paint(open: &PathData, ends: &[StrokeEnd<'_>], placemen
 /// Validate and add the replacement stroke after all surviving strokes have been checked.
 pub(super) fn add_fallback_stroke<'a>(doc: &Document, node: &'a Node, ends: &mut Vec<StrokeEnd<'a>>) -> Result<StrokeLayer, &'static str> {
     let fill = drawn_fills(doc, node)
-        .map(|paint| (paint, CutPaint::new(doc, paint, false, true)))
+        .map(|paint| (paint, CutPaint::new(doc, paint, None, true)))
         .find(|(_, cut_paint)| !matches!(cut_paint, CutPaint::Absent));
     let (top_fill, cut_paint) = fill.map_or((None, CutPaint::Present), |(paint, cut_paint)| (Some(paint), cut_paint));
     let paint = top_fill.cloned().unwrap_or_else(|| Paint::solid(Color::BLACK));
@@ -285,8 +319,8 @@ pub(super) fn stroke_can_draw(doc: &Document, owner: Option<&Node>, stroke: &Str
     PatternPaint::new(doc, true).stroke_can_draw(owner, stroke, 0)
 }
 
-fn paint_can_draw(doc: &Document, paint: &Paint, path_gradient: bool) -> bool {
-    PatternPaint::new(doc, true).paint_can_draw(paint, path_gradient, 0)
+fn fill_can_draw(doc: &Document, paint: &Paint) -> bool {
+    PatternPaint::new(doc, true).paint_can_draw(paint, true, false, 0)
 }
 
 struct PatternPaint<'a> {
@@ -309,23 +343,25 @@ impl<'a> PatternPaint<'a> {
                 !stroke.paint.is_none()
             } else {
                 stroke.reach() > 0.0
-                    && self.paint_can_draw(&stroke.paint, stroke.path_gradient().is_some(), depth)
+                    && self.paint_can_draw(&stroke.paint, false, stroke.path_gradient().is_some(), depth)
                     && freeform_stroke_can_draw(owner, stroke)
             }
     }
 
-    fn paint_can_draw(&mut self, paint: &Paint, path_gradient: bool, depth: usize) -> bool {
+    fn paint_can_draw(&mut self, paint: &Paint, fill: bool, path_gradient: bool, depth: usize) -> bool {
         match paint {
             Paint::None => false,
             Paint::Gradient(g) => {
                 let freeform = g.gradient.kind == GradientKind::Freeform;
+                let draws = |opacity| if self.canvas { opacity > 0.0 } else { exported_opacity(opacity) > 0.0 };
                 if freeform && let Some(f) = g.freeform.as_ref().filter(|f| !f.points.is_empty()) {
-                    return f.points.iter().any(|point| point.opacity > 0.0);
+                    return f.points.iter().any(|point| draws(point.opacity));
                 }
-                // Automatic freeform points and along/across slices sample opaque black without
-                // stops. A stop-based fill or within-stroke gradient draws nothing in that case.
+                // Automatic freeform points, conic wedges, and along/across slices sample opaque
+                // black without stops.
                 let stops = &g.gradient.stops;
-                (stops.is_empty() && (freeform || path_gradient)) || stops.iter().any(|stop| stop.opacity > 0.0)
+                (stops.is_empty() && (freeform || stopless_conic_draws_as_wedges(g, fill) || path_gradient))
+                    || stops.iter().any(|stop| draws(stop.opacity))
             }
             Paint::Pattern { pattern, .. } => self.can_draw(pattern, depth),
             Paint::Solid { .. } => true,
@@ -352,15 +388,18 @@ impl<'a> PatternPaint<'a> {
     }
 
     fn tile_art_can_draw(&mut self, node: &Node, depth: usize, inherited_paint: bool) -> bool {
-        if !node.visible || node.opacity <= 0.0 {
+        if !node.visible || node.opacity <= 0.0 || (!self.canvas && exported_opacity(node.opacity) <= 0.0) {
             return false;
         }
         let appearance_can_draw = |this: &mut Self| {
             node.appearance.effects.iter().any(|effect| effect.visible)
                 || node.appearance.items.iter().any(|item| {
+                    if !this.canvas && exported_opacity(item.opacity()) <= 0.0 {
+                        return false;
+                    }
                     draws_effects(node, item) && item.effects().iter().any(|effect| effect.visible)
                         || match item {
-                            AppearanceItem::Fill(fill) => fill.visible && fill.opacity > 0.0 && this.paint_can_draw(&fill.paint, false, depth),
+                            AppearanceItem::Fill(fill) => fill.visible && fill.opacity > 0.0 && this.paint_can_draw(&fill.paint, true, false, depth),
                             AppearanceItem::Stroke(stroke) => this.stroke_can_draw(Some(node), stroke, depth),
                         }
                 })
@@ -447,24 +486,60 @@ fn stroke_end<'a>(stroke: &StrokeLayer, center_gradient: Option<&'a GradientPain
 }
 
 impl StrokeEnd<'_> {
-    fn cap(&self, outward: Vec2, at_start: bool) -> Cap {
+    /// The cap where `segment` ends a span, or where it starts one.
+    fn cap(&self, segment: &PathSeg, at_start: bool) -> Cap {
         // In the cap frame the tangent points away from the span. Reversing it at a start
         // also reverses the normal, so the right width comes first there.
-        let (first, last) = if at_start { (self.right, self.left) } else { (self.left, self.right) };
-        Cap { style: self.cap, outward, side: Vec2::new(outward.y, -outward.x), first, last }
+        let (outward, first, last) =
+            if at_start { (-tangent(segment, 0.0), self.right, self.left) } else { (tangent(segment, 1.0), self.left, self.right) };
+        // A square cap's half-diagonal bounds the reach of all supported cap styles.
+        let radius = first.max(last).hypot(first.midpoint(last));
+        let turn = rounding_turn(handle_vector(segment, at_start));
+        Cap { style: self.cap, outward, side: Vec2::new(outward.y, -outward.x), first, last, radius, rounding: SVG_EDGE_TOLERANCE + radius * turn }
     }
 
-    /// The stroke body, widened to hold the edges and mitered joins that SVG's rounded numbers give.
-    fn body_style(&self) -> StrokeLayer {
-        let (left, right) = (self.left + SVG_EDGE_TOLERANCE, self.right + SVG_EDGE_TOLERANCE);
+    fn body_style(&self, join: LineJoin, miter_limit: f64, widening: f64) -> StrokeLayer {
+        let (left, right) = (self.left + widening, self.right + widening);
         let mut stroke = StrokeLayer::new(Paint::None, left * 2.0);
-        stroke.join = self.join;
-        stroke.miter_limit = self.miter_limit + SVG_EDGE_TOLERANCE;
+        stroke.join = join;
+        stroke.miter_limit = miter_limit;
         if self.profiled {
             stroke.width = 2.0;
             stroke.profile = Some(WidthProfile { points: vec![(0.0, left, right)] });
         }
         stroke
+    }
+
+    fn join_outline(&self, prev: PathSeg, next: PathSeg, limit: f64) -> Option<BezPath> {
+        let dot = tangent(&prev, 1.0).dot(tangent(&next, 0.0));
+        let ratio = (2.0 / (1.0 + dot).max(1e-6)).sqrt();
+        let slope = (ratio * ratio - 1.0).max(0.0).sqrt();
+        if slope <= ACCURACY {
+            return None;
+        }
+        let turn = rounding_turn(handle_vector(&prev, false)).max(rounding_turn(handle_vector(&next, true)));
+        let miter_slack = slope * turn;
+        let (join, miter_limit, reach_ratio, slack) = if self.join == LineJoin::Miter && ratio * (1.0 - miter_slack) <= limit {
+            (LineJoin::Miter, limit.max(ratio * (1.0 + ACCURACY)), ratio, miter_slack.min(limit))
+        } else {
+            (LineJoin::Bevel, limit, 1.0, ((slope / ratio) * turn).min(1.0))
+        };
+        let half_width = self.left.max(self.right);
+        let widening = half_width * slack;
+        if widening < OUTLINE_TOL {
+            return None;
+        }
+        // Limit the extra widening to the part of each segment that the join can reach.
+        let reach = half_width * reach_ratio + widening;
+        let start = 1.0 - prev.reverse().inv_arclen(reach, ACCURACY).min(1.0);
+        let end = next.inv_arclen(reach, ACCURACY).min(1.0);
+        let tail = prev.subsegment(start..1.0);
+        let mut path = BezPath::new();
+        path.move_to(tail.start());
+        path.push(tail.as_path_el());
+        path.push(next.subsegment(0.0..end).as_path_el());
+        let style = self.body_style(join, miter_limit, SVG_EDGE_TOLERANCE + widening);
+        Some(line_outline(&path, &style, style.width, OUTLINE_TOL))
     }
 }
 
@@ -474,12 +549,37 @@ struct Cap {
     side: Vec2,
     first: f64,
     last: f64,
+    radius: f64,
+    /// How far SVG's rounded numbers can move any point of the cap. Rounding a short segment also
+    /// turns the cap at its end.
+    rounding: f64,
+}
+
+/// The vector from a segment's end to the control point that sets its direction there.
+/// For a quadratic, use the cubic that the path stores.
+fn handle_vector(segment: &PathSeg, at_start: bool) -> Vec2 {
+    let segment = if at_start { *segment } else { segment.reverse() };
+    let cubic = segment.to_cubic();
+    let points = if matches!(segment, PathSeg::Line(_)) { [cubic.p3; 3] } else { [cubic.p1, cubic.p2, cubic.p3] };
+    points.into_iter().map(|p| p - cubic.p0).find(|handle| handle.hypot() > 1e-9).unwrap_or(Vec2::ZERO)
+}
+
+fn rounding_turn(handle: Vec2) -> f64 {
+    let length = handle.hypot();
+    if length <= 2.0 * SVG_EDGE_TOLERANCE {
+        // A handle that rounds away may leave the stroke pointing in any direction.
+        2.0
+    } else if handle.x == 0.0 || handle.y == 0.0 {
+        // Equal coordinates stay equal after rounding.
+        0.0
+    } else {
+        2.0 * SVG_EDGE_TOLERANCE / length
+    }
 }
 
 impl Cap {
     fn nearby_bounds(&self, endpoint: Point) -> Rect {
-        // A square cap's half-diagonal bounds the reach of all supported cap styles.
-        let radius = self.first.max(self.last).hypot(self.first.midpoint(self.last)) + SVG_EDGE_TOLERANCE + ACCURACY;
+        let radius = self.radius + self.rounding + ACCURACY;
         Rect::new(endpoint.x - radius, endpoint.y - radius, endpoint.x + radius, endpoint.y + radius)
     }
 
@@ -550,8 +650,8 @@ struct RetainedSpan {
     last: PathSeg,
 }
 
-struct StrokeBody<'a> {
-    style: StrokeLayer,
+struct StrokeBody<'s, 'a> {
+    stroke: &'s StrokeEnd<'a>,
     paint: CenterPaint<'a>,
 }
 
@@ -577,10 +677,10 @@ fn group_strokes<'s, 'a, K: Eq + Hash>(strokes: &'s [StrokeEnd<'a>], key: impl F
     groups
 }
 
-fn stroke_bodies<'a>(strokes: &[StrokeEnd<'a>]) -> Vec<StrokeBody<'a>> {
+fn stroke_bodies<'s, 'a>(strokes: &'s [StrokeEnd<'a>]) -> Vec<StrokeBody<'s, 'a>> {
     group_strokes(strokes, |s| (s.left.to_bits(), s.right.to_bits(), s.profiled, s.join, s.miter_limit.to_bits()))
         .into_iter()
-        .map(|(stroke, paint)| StrokeBody { style: stroke.body_style(), paint })
+        .map(|(stroke, paint)| StrokeBody { stroke, paint })
         .collect()
 }
 
@@ -640,7 +740,7 @@ fn gradient_band(g: &GradientPaint, point: Point) -> Option<Band> {
     // the start, including distance perpendicular to the axis.
     let mut displacement = SVG_COORDINATE_TOLERANCE * (1.0 + (point - geom.start).hypot() / period);
     if kind == GradientKind::Radial && geom.aspect != 1.0 {
-        // SVG writes an ellipse as a matrix, whose rounded coefficients multiply the distance
+        // SVG writes an ellipse as a matrix whose rounded coefficients multiply the distance
         // from the center.
         displacement += SVG_COEFFICIENT_TOLERANCE * raw.abs() * length;
     }
@@ -742,11 +842,10 @@ fn validate_painted_gaps(
     let mut covered = false;
     for (before, after) in spans.iter().zip(spans.iter().cycle().skip(1)) {
         let gap = after.first.start() - before.last.end();
-        let before_caps: Vec<_> = caps.iter().map(|(stroke, _)| stroke.cap(tangent(&before.last, 1.0), false)).collect();
-        let after_caps: Vec<_> = caps.iter().map(|(stroke, _)| stroke.cap(-tangent(&after.first, 0.0), true)).collect();
-        // SVG rounds the ends on both sides of the gap.
-        let clearance = 2.0 * SVG_EDGE_TOLERANCE;
-        if before_caps.iter().any(|a| after_caps.iter().any(|b| convex_shapes_touch(gap, clearance, |d| a.support(d) - b.support(-d)))) {
+        let before_caps: Vec<_> = caps.iter().map(|(stroke, _)| stroke.cap(&before.last, false)).collect();
+        let after_caps: Vec<_> = caps.iter().map(|(stroke, _)| stroke.cap(&after.first, true)).collect();
+        let caps_touch = |a: &Cap, b: &Cap| convex_shapes_touch(gap, a.rounding + b.rounding, |d| a.support(d) - b.support(-d));
+        if before_caps.iter().any(|a| after_caps.iter().any(|b| caps_touch(a, b))) {
             return Err(CAPS_CLOSE);
         }
         if !covered {
@@ -774,12 +873,12 @@ fn caps_cover_center(
     centers: &GapCenters,
     checks: &mut PaintChecks,
 ) -> Result<bool, &'static str> {
-    for (cap, (_, paint)) in caps.iter().zip(styles).filter(|(cap, _)| cap.style != LineCap::Butt) {
+    for (cap, (_, paint)) in caps.iter().zip(styles) {
         let bounds = cap.nearby_bounds(endpoint);
         let candidates = centers.candidates(bounds);
         checks.spend(candidates.len())?;
         for &center in candidates.iter().filter(|p| bounds.contains(**p)) {
-            if convex_shapes_touch(center - endpoint, SVG_EDGE_TOLERANCE, |d| cap.support(d)) && paint.paints_center(center, checks)? {
+            if convex_shapes_touch(center - endpoint, cap.rounding, |d| cap.support(d)) && paint.paints_center(center, checks)? {
                 return Ok(true);
             }
         }
@@ -789,7 +888,7 @@ fn caps_cover_center(
 
 fn check_body(
     path: &BezPath,
-    bodies: &[StrokeBody<'_>],
+    bodies: &[StrokeBody<'_, '_>],
     cap_check: Option<(Point, &[Cap])>,
     centers: Option<&GapCenters>,
     checks: &mut PaintChecks,
@@ -797,15 +896,30 @@ fn check_body(
     let mut covered = false;
     for body in bodies {
         checks.spend(path.elements().len())?;
+        let mut check_outline = |outline: &BezPath| -> Result<(), &'static str> {
+            checks.spend(outline.elements().len().max(1))?;
+            let bounds = kurbo::Shape::bounding_box(outline);
+            if let Some((endpoint, caps)) = cap_check {
+                check_caps_against_body(endpoint, caps, outline, bounds, checks)?;
+            }
+            if !covered && let Some(centers) = centers {
+                covered = outline_covers_center(outline, bounds, centers, body, checks)?;
+            }
+            Ok(())
+        };
         // Butt ends cover the retained body and joins. The actual caps are tested separately.
-        let outline = line_outline(path, &body.style, body.style.width, OUTLINE_TOL);
-        checks.spend(outline.elements().len())?;
-        let bounds = kurbo::Shape::bounding_box(&outline);
-        if let Some((endpoint, caps)) = cap_check {
-            check_caps_against_body(endpoint, caps, &outline, bounds, checks)?;
-        }
-        if !covered && let Some(centers) = centers {
-            covered = outline_covers_center(&outline, bounds, centers, body, checks)?;
+        let limit = body.stroke.miter_limit + SVG_EDGE_TOLERANCE;
+        let style = body.stroke.body_style(body.stroke.join, limit, SVG_EDGE_TOLERANCE);
+        check_outline(&line_outline(path, &style, style.width, OUTLINE_TOL))?;
+        if matches!(body.stroke.join, LineJoin::Miter | LineJoin::Bevel) {
+            let mut prev = None;
+            for next in path.segments().filter(has_length) {
+                if let Some(prev) = prev.replace(next)
+                    && let Some(outline) = body.stroke.join_outline(prev, next, limit)
+                {
+                    check_outline(&outline)?;
+                }
+            }
         }
     }
     Ok(covered)
@@ -815,7 +929,7 @@ fn outline_covers_center(
     outline: &BezPath,
     bounds: Rect,
     centers: &GapCenters,
-    body: &StrokeBody<'_>,
+    body: &StrokeBody<'_, '_>,
     checks: &mut PaintChecks,
 ) -> Result<bool, &'static str> {
     let candidates = centers.candidates(bounds);
@@ -860,7 +974,7 @@ fn cap_touches_curve(endpoint: Point, cap: &Cap, segment: PathSeg, checks: &mut 
     }
     .map(|p| p - start);
     // The body outline already holds its own rounding.
-    let touches = convex_shapes_touch(start - endpoint, SVG_EDGE_TOLERANCE, |d| {
+    let touches = convex_shapes_touch(start - endpoint, cap.rounding, |d| {
         let offset = controls.into_iter().min_by(|a, b| a.dot(d).total_cmp(&b.dot(d))).unwrap_or_default();
         cap.support(d) - offset
     });

@@ -13,6 +13,7 @@ use crate::EngineError;
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, ObjectAttributes, Scaling, StrokeLayer};
 use vectorcraft_render::effects;
+use vectorcraft_tools::builder::is_live_paint;
 
 mod bridges;
 mod contour;
@@ -229,6 +230,9 @@ fn cut_parent_ids(doc: &Document, cut: NodeId) -> Vec<NodeId> {
 }
 
 fn check_bridge_parent(parent: &Node) -> Result<()> {
+    if is_live_paint(parent) {
+        return Err(bad(CMD, "choose an independent cut path outside a Live Paint group for the bridges"));
+    }
     let extra = parent.extras();
     if !simple_cut_container(parent) || extra.compound_shape || extra.perspective.is_some() {
         return Err(bad(CMD, "choose an independent cut path outside a clipped or live object for the bridges"));
@@ -400,8 +404,10 @@ fn apply_bridged_cut(
     {
         let node = doc.node(output.cut).ok_or(EngineError::NoNode(output.cut))?;
         // Recoloring a row that SVG writes as invisible would lose the requested color, so add a stroke instead.
-        let row = CutOutput::stroke_to_recolor(doc, node)
-            .filter(|&row| matches!(node.appearance.items.get(row), Some(AppearanceItem::Stroke(stroke)) if bridges::stroke_exports(stroke)));
+        let row = CutOutput::stroke_to_recolor(doc, node).filter(|&row| {
+            let Some(AppearanceItem::Stroke(existing)) = node.appearance.items.get(row) else { return false };
+            bridges::stroke_exports(&StrokeLayer { paint: stroke.clone(), ..existing.clone() })
+        });
         let node = doc.node_mut(output.cut).ok_or(EngineError::NoNode(output.cut))?;
         CutOutput::apply_stroke(node, &stroke, row);
     }

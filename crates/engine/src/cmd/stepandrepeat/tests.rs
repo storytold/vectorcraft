@@ -464,6 +464,26 @@ fn cut_bridges_skip_clear_gradients_when_choosing_cut_paint() {
 }
 
 #[test]
+fn cut_bridges_refuse_an_inherited_stopless_conic_fill() {
+    use serde_json::json;
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, Paint};
+    use vectorcraft_doc::{AppearanceItem, FillLayer};
+
+    use super::CMD;
+
+    let (mut s, cut) = setup();
+    s.edit("Give the cut layer a conic fill without stops", |doc, _| {
+        let layer = doc.add_layer(Some("Die Cut"));
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Conic, vec![]))));
+        doc.node_mut(layer).unwrap().appearance.items = vec![AppearanceItem::Fill(FillLayer::new(paint))];
+        Ok(())
+    })
+    .unwrap();
+    let params = json!({"cutId": cut, "cutLayer": "Die Cut", "bridges": {"count": 4, "width": 2.25}});
+    assert!(s.execute(CMD, &params).unwrap_err().to_string().contains("inherited fill"));
+}
+
+#[test]
 fn cut_bridges_space_subdivisions_equally_between_extremes() {
     use craft_geom::kurbo::{ParamCurveArclen as _, Point};
 
@@ -1119,33 +1139,73 @@ fn cut_bridges_reject_stroke_bodies_covering_the_gap_center() {
 
 #[test]
 fn cut_bridges_stay_clear_after_svg_rounds_the_geometry() {
-    use craft_geom::kurbo::BezPath;
+    use craft_geom::kurbo::{BezPath, ParamCurve, ParamCurveArclen, Point, Shape};
     use vectorcraft_doc::{LineCap, LineJoin};
+    use vectorcraft_render::effects::stroke::line_outline;
 
     let butt = |width| StrokeLayer { cap: LineCap::Butt, join: LineJoin::Miter, ..StrokeLayer::new(Paint::solid(Color::BLACK), width) };
+    let bevel = |width| StrokeLayer { join: LineJoin::Bevel, ..butt(width) };
     let square = |width| StrokeLayer { cap: LineCap::Square, ..butt(width) };
     let mitered = |miter_limit| StrokeLayer { miter_limit, ..butt(3.0) };
+    let limit_four = |width| StrokeLayer { miter_limit: 4.0, ..butt(width) };
     let wide = "M0 0H50V30H0Z";
     let hairpin = "M8 30H0V0H1V20H10V30Z";
     let step = "M-10 8V0H-0.5V-2H0V10H-10Z";
+    let trapezoid = "M.0016 0H50V1H10.0019Z";
     // The inner tip's miter ratio is 2.04964. A limit of 2.0496 bevels it on the canvas, but SVG
     // writes the limit as 2.05, and the miter then covers the gap center at (25, 0).
     let tip = "M0 0H50V30H40.65L25 2L9.35 30H0Z";
-    let top = |width| json!({"count": 1, "width": width, "placement": "extremes"});
+    // Rounding the short segments at this tip lowers its miter ratio from 2.145 to 2.118.
+    let short_tip = "M0 0H50V30L38.353 27.347L25.04451 2.08449L25 2L24.95549 2.08449L11.647 27.347L0 30Z";
+    let rounded_tip = "M0 0H50V40H42.311951L25.11549 10.22L25 10.02L24.88451 10.22L7.688049 40H0Z";
+    let tiny_tip = "M0 0H50V30H35V6.72049L25.01 1.70551L25 1.70049L24.99 1.70551L15 6.72049V30H0Z";
+    let bevel_tip = "M0 0H200V100H149.755V64.355L100.09951 14.21049L100 14.11L99.90049 14.21049L50.245 64.355V100H0Z";
+    let distant_join = "M0 0H200V30H110V2.02H90V30H10V30.11H0Z";
+    // The short diagonals at the ends of the bridge round away, so the caps follow the vertical segments into the gap.
+    let turned = "M10 -.051V-10H-.0004V.00059L0 .00061L-1.4 1.50059L-1.3996 1.50061V10H10Z";
+    let extremes = |count, width| json!({"count": count, "width": width, "placement": "extremes"});
+    let top = |width| extremes(1, width);
     let even = |count, width| json!({"count": count, "width": width});
     for (case, contour, stroke, bridges, refusal) in [
         ("body at the gap center", "M0 .00051H50V1.50149H0Z", butt(3.0016), top(10.0), Some("covers the center")),
         ("body clear of the gap center", "M0 .00051H50V1.50449H0Z", butt(3.0016), top(10.0), None),
         ("miter at the gap center", tip, mitered(2.0496), top(10.0), Some("covers the center")),
-        ("bevel clear of the gap center", tip, mitered(2.04), top(10.0), None),
+        ("bevel clear of the gap center", tip, mitered(1.9), top(10.0), None),
+        ("short miter at the gap center", short_tip, mitered(2.13), top(10.0), Some("covers the center")),
+        ("short bevel clear of the gap center", short_tip, mitered(2.0), top(10.0), None),
+        ("rounded miter at the gap center", rounded_tip, limit_four(10.0), top(30.0), Some("covers the center")),
+        ("rounded miter clear of the gap center", rounded_tip, limit_four(9.0), top(30.0), None),
+        ("miter on tiny segments at the gap center", tiny_tip, limit_four(3.0), top(20.0), Some("covers the center")),
+        ("short bevel at the gap center", bevel_tip, bevel(40.0), top(100.0), Some("covers the center")),
+        ("narrower bevel clear of the gap center", bevel_tip, bevel(39.0), top(100.0), None),
+        ("distant join clear of the gap center", distant_join, butt(4.0), top(100.0), None),
         ("cap at the gap center", step, square(1.999), even(1, 10.0), Some("covers the center")),
         ("cap clear of the gap center", step, square(1.99), even(1, 10.0), None),
         ("cap at the neighboring body", hairpin, butt(0.999), even(1, 10.0), Some("neighboring stroke")),
         ("cap clear of the neighboring body", hairpin, butt(0.99), even(1, 10.0), None),
+        // The top center and the lower left butt end round to x = 25.001 at 10.0007 pt.
+        // At 10.01 pt the lower left end rounds to 24.996, leaving the top center clear.
+        (
+            "butt end at the opposite gap center",
+            trapezoid,
+            StrokeLayer { join: LineJoin::Bevel, ..butt(3.0) },
+            extremes(2, 10.0007),
+            Some("covers the center"),
+        ),
+        ("butt end clear of the opposite gap center", trapezoid, StrokeLayer { join: LineJoin::Bevel, ..butt(3.0) }, extremes(2, 10.01), None),
+        (
+            "caps that rounding turns into the gap",
+            turned,
+            StrokeLayer { join: LineJoin::Bevel, ..square(2.0) },
+            even(1, 2.052),
+            Some("caps can close"),
+        ),
         ("endpoints that round together", wide, butt(1.0), top(0.0002), Some("the stroke caps can close")),
-        ("endpoints that stay apart", wide, butt(1.0), top(0.003), None),
-        ("facing caps that round together", wide, square(2.249), top(2.25), Some("the stroke caps can close")),
+        ("endpoints that stay apart", wide, butt(1.0), top(0.004), None),
+        // SVG writes this width as 2.25, which closes the 2.25 pt gap.
+        ("facing caps that round together", wide, square(2.2496), top(2.25), Some("the stroke caps can close")),
         ("facing caps that stay apart", wide, square(2.247), top(2.25), None),
+        ("square caps on short horizontal segments stay apart", "M0 0H19.8H30.2H50V30H0Z", square(9.9), top(10.0), None),
         ("a cut that rounds to a point", wide, butt(1.0), even(4, 39.9995), Some("too short")),
         ("a short cut that stays open", wide, butt(1.0), even(4, 39.99), None),
     ] {
@@ -1160,6 +1220,7 @@ fn cut_bridges_stay_clear_after_svg_rounds_the_geometry() {
         .unwrap();
         let before = s.doc().unwrap().doc.clone();
         let steps = undo_steps(&s);
+        let extremes = bridges["placement"] == "extremes";
         let result = s.execute(CMD, &json!({"bridges": bridges}));
         if let Some(refusal) = refusal {
             let err = result.expect_err(case).to_string();
@@ -1168,7 +1229,61 @@ fn cut_bridges_stay_clear_after_svg_rounds_the_geometry() {
             assert_eq!(undo_steps(&s), steps, "{case}");
         } else {
             result.unwrap_or_else(|err| panic!("{case}: {err}"));
-            assert!(s.doc().unwrap().doc.node(cut).unwrap().path_data().unwrap().subpaths.iter().all(|span| !span.closed), "{case}");
+            let doc = &s.doc().unwrap().doc;
+            let cut_spans = &doc.node(cut).unwrap().path_data().unwrap().subpaths;
+            let count = bridges["count"].as_u64().unwrap();
+            assert_eq!(cut_spans.len() as u64, count, "{case}");
+            let centers: Vec<_> = if extremes {
+                cut_spans
+                    .iter()
+                    .zip(cut_spans.iter().cycle().skip(1))
+                    .flat_map(|(before, after)| {
+                        let center = before.anchors.last().unwrap().p.midpoint(after.anchors[0].p);
+                        [-0.001, 0.0, 0.001].map(|dx| Point::new(center.x + dx, center.y))
+                    })
+                    .collect()
+            } else {
+                let contour = before.node(cut).unwrap().path_data().unwrap().to_bezpath();
+                let segments: Vec<_> = contour.segments().map(|seg| (seg, seg.arclen(1e-6))).filter(|&(_, length)| length > 1e-6).collect();
+                let total: f64 = segments.iter().map(|&(_, length)| length).sum();
+                (0..count)
+                    .map(|k| {
+                        let mut distance = total * (k as f64 + 0.5) / count as f64;
+                        segments
+                            .iter()
+                            .find_map(|&(seg, length)| {
+                                if distance <= length {
+                                    return Some(seg.eval(seg.inv_arclen(distance, 1e-6)));
+                                }
+                                distance -= length;
+                                None
+                            })
+                            .unwrap()
+                    })
+                    .collect()
+            };
+            let svg = vectorcraft_svg::export(doc, &vectorcraft_svg::ExportOptions::default());
+            let (reopened, _) = vectorcraft_svg::import_with_report(&svg).unwrap();
+            let mut spans = Vec::new();
+            reopened.walk(|node| {
+                if let Some(path) = node.path_data() {
+                    spans.extend(&path.subpaths);
+                    let line = path.to_bezpath();
+                    let mut strokes = node.appearance.painted_strokes().peekable();
+                    assert!(strokes.peek().is_some(), "{case}: SVG keeps the stroke");
+                    for stroke in strokes {
+                        let outline = line_outline(&line, stroke, stroke.width, 0.0001);
+                        for &center in &centers {
+                            assert_eq!(outline.winding(center), 0, "{case}: SVG keeps the gap center clear at {center:?}");
+                        }
+                    }
+                }
+            });
+            assert_eq!(spans.len(), cut_spans.len(), "{case}");
+            for (before, after) in spans.iter().zip(spans.iter().cycle().skip(1)) {
+                assert!(!before.closed && before.anchors.iter().any(|a| a.p != before.anchors[0].p), "{case}: SVG keeps each cut");
+                assert!(before.anchors.last().unwrap().p != after.anchors[0].p, "{case}: SVG keeps each gap open");
+            }
         }
     }
 }
@@ -1200,6 +1315,26 @@ fn cut_bridges_refuse_protected_source_containers_before_grouping() {
             assert_eq!(undo_steps(&s), steps);
         }
     }
+}
+
+#[test]
+fn cut_bridges_refuse_a_live_paint_edge() {
+    use vectorcraft_tools::builder::edges;
+
+    let (mut s, _) = setup();
+    s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+    let group = NodeId(s.execute("livePaint.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let before = s.doc().unwrap().doc.clone();
+    let selection = s.doc().unwrap().selection.clone();
+    let steps = undo_steps(&s);
+    let cut = edges(before.node(group).unwrap())[0];
+    assert!(cut.path_data().unwrap().subpaths[0].closed);
+    let params = json!({"cutId": cut.id.0, "columns": 2, "bridges": {"count": 4, "width": 2.25}});
+    let error = s.execute(CMD, &params).expect_err("a Live Paint edge cannot be opened for bridges");
+    assert!(error.to_string().contains("outside a Live Paint group"), "{error}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.doc().unwrap().selection, selection);
+    assert_eq!(undo_steps(&s), steps);
 }
 
 #[test]
@@ -1627,7 +1762,8 @@ fn cut_bridges_verify_gradient_paint_on_each_retained_span() {
 
 #[test]
 fn cut_bridges_fall_back_when_svg_writes_the_cut_paint_as_clear() {
-    use vectorcraft_color::{Gradient, GradientPaint, GradientSpread, GradientStop};
+    use craft_geom::kurbo::Point;
+    use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop};
     use vectorcraft_doc::{StrokeGradientMode, WidthProfile};
 
     let faint = |opacity: f32| {
@@ -1654,6 +1790,32 @@ fn cut_bridges_fall_back_when_svg_writes_the_cut_paint_as_clear() {
     };
     let solid = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
     let across = |paint| StrokeLayer { gradient_mode: StrokeGradientMode::Across, ..StrokeLayer::new(paint, 1.0) };
+    // SVG writes an ellipse as a matrix with three decimals, so an aspect of 0.0004 becomes 0.
+    let radial = |aspect| {
+        let Paint::Gradient(mut gradient) = faint(1.0) else { panic!("expected a gradient") };
+        gradient.gradient.kind = GradientKind::Radial;
+        gradient.geom = Some(GradientGeom { start: Point::new(25.0, 15.0), end: Point::new(125.0, 15.0), aspect, focal: None });
+        Paint::Gradient(gradient)
+    };
+    let radial_center = || {
+        let Paint::Gradient(mut gradient) = radial(1.0) else { panic!("expected a gradient") };
+        let stops = [(0.0, 1.0), (0.00004, 0.0), (1.0, 0.0)];
+        gradient.gradient.stops = stops.map(|(offset, opacity)| GradientStop { opacity, ..GradientStop::new(offset, Color::BLACK) }).to_vec();
+        Paint::Gradient(gradient)
+    };
+    let rasterized = || {
+        let Paint::Gradient(mut gradient) = faint(1.0) else { panic!("expected a gradient") };
+        gradient.gradient.method = GradientMethod::Perceptual;
+        Paint::Gradient(gradient)
+    };
+    let mut stopless_conic = GradientPaint::new(Gradient { method: GradientMethod::Perceptual, ..Gradient::new(GradientKind::Conic, vec![]) });
+    stopless_conic.pin(Rect::new(0.0, 0.0, 50.0, 30.0));
+    let edge = || {
+        let Paint::Gradient(mut gradient) = faint(1.0) else { panic!("expected a gradient") };
+        let stops = [(0.0, 1.0), (0.1, 0.0), (1.0, 0.0)];
+        gradient.gradient.stops = stops.map(|(offset, opacity)| GradientStop { opacity, ..GradientStop::new(offset, Color::BLACK) }).to_vec();
+        Paint::Gradient(gradient)
+    };
     // A 1 pt row that paints 0.0005 pt on the left and half of `right` on the other side.
     let profiled = |right| StrokeLayer { profile: Some(WidthProfile { points: vec![(0.0, 0.001, right)] }), ..solid.clone() };
     // SVG keeps three decimals of opacity, so 0.00001 is written as 0 and 0.01 stays visible.
@@ -1673,6 +1835,16 @@ fn cut_bridges_fall_back_when_svg_writes_the_cut_paint_as_clear() {
         // edges can round together.
         ("thin row", StrokeLayer::new(Paint::solid(Color::BLACK), 0.0004), true),
         ("thin row", StrokeLayer::new(Paint::solid(Color::BLACK), 0.001), false),
+        ("thin gradient", StrokeLayer::new(faint(1.0), 0.001), false),
+        ("thin rasterized gradient", StrokeLayer::new(rasterized(), 0.001), true),
+        ("thin rasterized gradient", StrokeLayer::new(rasterized(), 0.002), false),
+        ("stopless Perceptual conic", StrokeLayer::new(Paint::Gradient(Box::new(stopless_conic)), 1.0), true),
+        // The rounded outline can miss the offsets at the edges of a thin stroke.
+        ("paint at one edge", StrokeLayer { width: 0.0024, ..across(edge()) }, true),
+        ("paint at one edge", across(edge()), false),
+        ("flat radial", StrokeLayer::new(radial(0.0004), 1.0), true),
+        ("flat radial", StrokeLayer::new(radial(0.01), 1.0), false),
+        ("radial center stripe", StrokeLayer::new(radial_center(), 1.0), true),
         ("thin across", StrokeLayer { width: 0.001, ..across(faint(1.0)) }, true),
         ("thin across", StrokeLayer { width: 0.002, ..across(faint(1.0)) }, false),
         ("thin profile", profiled(0.0), true),
@@ -1792,6 +1964,9 @@ fn cut_bridges_allow_for_svg_coordinate_rounding_at_the_gap_center() {
             aspect,
         )
     };
+    // SVG keeps the radial vector horizontal, leaving the gap center in the transparent band.
+    let tall_radial =
+        gradient(GradientKind::Radial, &[(0.48, 1.0), (0.49, 0.0), (0.51, 0.0), (0.52, 1.0)], Point::new(24.0, 0.0), Point::new(26.0, 0.0), 105.0);
     let repeat = |stops: &[(f32, f32)]| {
         let mut paint = gradient(GradientKind::Linear, stops, Point::new(25.0, 0.0), Point::new(45.0, 0.0), 1.0);
         paint.gradient.spread = GradientSpread::Repeat;
@@ -1814,6 +1989,7 @@ fn cut_bridges_allow_for_svg_coordinate_rounding_at_the_gap_center() {
         (padded, true),
         (radial(1000.0, 0.10049), false),
         (radial(50.75, 2.0), true),
+        (tall_radial, true),
         (mirrored, true),
         (clear_seam, true),
         (painted_before_seam, false),
@@ -1871,6 +2047,29 @@ fn cut_bridges_use_the_requested_cut_color_when_its_row_exports_clear() {
             assert_eq!((added.opacity, added.paint.color().unwrap().to_hex().as_str()), (1.0, "#ff00ff"));
         }
     }
+}
+
+#[test]
+fn cut_bridges_recolor_a_thin_perceptual_gradient_in_place() {
+    use vectorcraft_color::{Gradient, GradientMethod, GradientPaint};
+
+    let (mut s, cut) = setup();
+    let mut gradient = GradientPaint::new(Gradient { method: GradientMethod::Perceptual, ..Gradient::default() });
+    gradient.pin(Rect::new(0.0, 0.0, 50.0, 30.0));
+    s.edit("Set a thin gradient stroke", |doc, _| {
+        doc.add_layer(Some("Die Cut"));
+        let stroke = StrokeLayer::new(Paint::Gradient(Box::new(gradient)), 0.001);
+        doc.node_mut(NodeId(cut)).unwrap().appearance.items = vec![AppearanceItem::Stroke(stroke)];
+        Ok(())
+    })
+    .unwrap();
+    let params = json!({"cutId": cut, "cutLayer": "Die Cut", "cutStroke": {"color": "#ff00ff"}, "bridges": {"count": 4, "width": 2.25}});
+    let result = s.execute(CMD, &params).unwrap();
+    let id = NodeId(result["cutIds"][0].as_u64().unwrap());
+    let node = s.doc().unwrap().doc.node(id).unwrap();
+    let [AppearanceItem::Stroke(stroke)] = node.appearance.items.as_slice() else { panic!("expected one recolored stroke") };
+    assert_eq!(stroke.width, 0.001);
+    assert_eq!(stroke.paint.color().unwrap().to_hex(), "#ff00ff");
 }
 
 #[test]
@@ -2184,6 +2383,42 @@ fn cut_bridges_skip_empty_patterns_when_choosing_paint() {
         })
         .unwrap();
         assert!(s.execute(CMD, &params).unwrap_err().to_string().contains("without brushes or arrowheads"));
+    }
+}
+
+#[test]
+fn cut_bridges_skip_pattern_tiles_that_round_to_zero_opacity() {
+    use std::sync::Arc;
+
+    use craft_geom::kurbo::Affine;
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    use vectorcraft_doc::{AppearanceItem, FillLayer, NodeId, PatternDef};
+
+    use super::CMD;
+
+    let lower = Paint::solid(Color::gray(0.6));
+    let black = Paint::solid(Color::BLACK);
+    let stops = [0.0, 1.0].map(|offset| GradientStop { opacity: 0.0004, ..GradientStop::new(offset, Color::BLACK) });
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops.to_vec()))));
+    for (object_opacity, fill_opacity, paint) in [(0.0004, 1.0, black.clone()), (1.0, 0.0004, black), (1.0, 1.0, gradient)] {
+        let (mut s, cut) = setup();
+        let cut = NodeId(cut);
+        s.edit("Put a faint pattern above a solid fill", |doc, _| {
+            let node = doc.node_mut(cut).unwrap();
+            let mut tile = node.clone();
+            tile.opacity = object_opacity;
+            let mut fill = FillLayer::new(paint);
+            fill.opacity = fill_opacity;
+            tile.appearance.items = vec![AppearanceItem::Fill(fill)];
+            let pattern = Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY };
+            node.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(lower.clone())), AppearanceItem::Fill(FillLayer::new(pattern))];
+            let tile = doc.reid(&tile);
+            doc.patterns.push(PatternDef::new("Tile", vec![Arc::new(tile)]));
+            Ok(())
+        })
+        .unwrap();
+        s.execute(CMD, &json!({"bridges": {"count": 4, "width": 2.25}})).unwrap();
+        assert_eq!(s.doc().unwrap().doc.node(cut).unwrap().appearance.stroke_paint(), lower);
     }
 }
 
