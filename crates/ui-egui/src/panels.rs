@@ -1008,12 +1008,13 @@ pub(crate) fn stroke_mixed(app: &VectorcraftApp, ctx: &egui::Context) -> StrokeM
 }
 
 /// Opacity and blend mode as the Transparency panel and Control bar show them. The masked object
-/// takes precedence during mask editing. Type paths without
+/// takes precedence during mask editing, and a selected symbol part's values come next (`None` when they differ).
+/// Type paths without
 /// an active row have no object transparency to edit. Otherwise: the Appearance
 /// panel's active item's (including a selected type path's own row), else the first picked gradient mesh point's opacity (which
 /// `transparency.set` changes then) with its object's blend mode, else the first selected object's.
 pub(crate) fn current_transparency(app: &VectorcraftApp) -> Option<(f32, BlendMode)> {
-    if app.session.active().is_some_and(|st| st.doc.mask_edit.is_some()) {
+    if app.session.active().is_some_and(|st| st.doc.mask_edit.is_some() || st.selection.symbol_part.is_some()) {
         let info = app.session.transparency_info();
         return info.opacity.zip(info.blend).map(|(opacity, blend)| ((opacity / 100.0) as f32, blend));
     }
@@ -1034,6 +1035,27 @@ pub(crate) fn current_transparency(app: &VectorcraftApp) -> Option<(f32, BlendMo
         Some((m.points.get(*v.first()?)?.opacity, d.node(*id)?.blend))
     });
     Some(picked.unwrap_or((n.opacity, n.blend)))
+}
+
+/// [`current_transparency`] for the Control bar, which draws on every frame. A selected symbol part's values come from
+/// a copy of its symbol's art with the instance's appearance changes applied, so they are worked out again only when
+/// the document, its revision or the selected part changes.
+pub(crate) fn bar_transparency(app: &VectorcraftApp, ctx: &egui::Context) -> Option<(f32, BlendMode)> {
+    type Key = (std::sync::Weak<vectorcraft_doc::Document>, u64, NodeId, Vec<u32>);
+    let Some((st, part)) = app.session.active().filter(|st| st.doc.mask_edit.is_none()).and_then(|st| Some((st, st.selection.symbol_part.as_ref()?)))
+    else {
+        return current_transparency(app);
+    };
+    let doc = Arc::downgrade(&st.doc);
+    let fresh = |k: &Key| k.0.ptr_eq(&doc) && k.1 == st.revision && k.2 == part.instance && k.3 == part.path;
+    if let Some((key, values)) = pstate::<Option<(Key, Option<(f32, BlendMode)>)>>(ctx, "bar-part-transparency")
+        && fresh(&key)
+    {
+        return values;
+    }
+    let values = current_transparency(app);
+    set_pstate(ctx, "bar-part-transparency", Some(((doc.clone(), st.revision, part.instance, part.path.clone()), values)));
+    values
 }
 
 /// The objects a selection field edits, as a field's edit target: the document with how many times File › Revert,
