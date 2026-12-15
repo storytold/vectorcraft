@@ -698,6 +698,33 @@ fn curvature_circle_skips_its_unselected_circles_until_selection_changes() {
     assert_eq!(params["id"], json!(first.0));
 }
 
+/// With the preference off, selecting a circle the tool drew and then the objects selected while
+/// drawing lets the pointer reach the circle.
+#[test]
+fn curvature_circles_are_reachable_after_selecting_one_then_returning_to_the_prior_selection() {
+    use PointerKind::{Down, Move, Up};
+    let (mut s, _) = seeded(false);
+    let result = s.execute("shape.ellipse", &json!({"x": 100, "y": 100, "width": 200, "height": 200})).unwrap();
+    let source = NodeId(result["id"].as_u64().unwrap());
+    s.select_tool("curvatureCircle", view()).unwrap();
+    assert_eq!(selected(&s), [source]);
+
+    let shift = Mods { shift: true, ..NONE };
+    gesture(&mut s, shift, &[(Move, 301.0, 200.0), (Down, 301.0, 200.0), (Up, 301.0, 200.0)]);
+    assert_eq!(objects(&s), 3);
+    let first = newest(&s);
+    assert_eq!(selected(&s), [source]);
+    s.execute("select.set", &json!({"ids": [first.0]})).unwrap();
+    s.execute("select.set", &json!({"ids": [source.0]})).unwrap();
+
+    let click = [(Move, 301.0, 220.0), (Down, 301.0, 220.0), (Up, 301.0, 220.0)];
+    gesture(&mut s, NONE, &click);
+    assert_eq!(objects(&s), 4);
+    let (cmd, params) = s.journal.last().unwrap();
+    assert_eq!(cmd, "shape.curvatureCircle");
+    assert_eq!(params["id"], json!(first.0));
+}
+
 #[test]
 fn deselect_makes_curvature_circles_reachable_with_an_empty_selection() {
     use PointerKind::{Down, Move, Up};
@@ -724,6 +751,51 @@ fn deselect_makes_curvature_circles_reachable_with_an_empty_selection() {
     s.execute("select.none", &json!({})).unwrap();
     gesture(&mut s, NONE, &click);
     assert_eq!(objects(&s), 4);
+    let (cmd, params) = s.journal.last().unwrap();
+    assert_eq!(cmd, "shape.curvatureCircle");
+    assert_eq!(params["id"], json!(first.0));
+}
+
+/// A successful batch with Deselect lets the pointer reach the circles the tool drew.
+/// A failed batch or a canceled batch preview leaves those circles skipped.
+#[test]
+fn only_a_successful_batch_deselect_makes_curvature_circles_reachable() {
+    use PointerKind::{Down, Move, Up};
+    let mut s = new_doc();
+    s.execute("prefs.set", &json!({"key": "selectNewlyDrawnObjects", "value": false})).unwrap();
+    let result = s.execute("shape.ellipse", &json!({"x": 100, "y": 100, "width": 200, "height": 200, "select": false})).unwrap();
+    let source = NodeId(result["id"].as_u64().unwrap());
+    s.select_tool("curvatureCircle", view()).unwrap();
+    assert!(selected(&s).is_empty());
+
+    let shift = Mods { shift: true, ..NONE };
+    gesture(&mut s, shift, &[(Move, 301.0, 200.0), (Down, 301.0, 200.0), (Up, 301.0, 200.0)]);
+    assert_eq!(objects(&s), 2);
+    let first = newest(&s);
+    let click = [(Move, 301.0, 220.0), (Down, 301.0, 220.0), (Up, 301.0, 220.0)];
+    let deselect = json!({"command": "select.none"});
+    let failed = json!({"commands": [deselect, {"command": "shape.rectangle", "params": {}}]});
+    let error = s.execute("command.batch", &failed).unwrap_err();
+    assert!(error.to_string().contains("batch step 1"), "{error}");
+    gesture(&mut s, NONE, &click);
+    assert_eq!(objects(&s), 3);
+    let (cmd, params) = s.journal.last().unwrap();
+    assert_eq!(cmd, "shape.curvatureCircle");
+    assert_eq!(params["id"], json!(source.0));
+
+    let batch = json!({"commands": [deselect]});
+    s.begin_interaction("Batch Preview").unwrap();
+    s.preview("command.batch", &batch).unwrap();
+    s.cancel_interaction().unwrap();
+    gesture(&mut s, NONE, &click);
+    assert_eq!(objects(&s), 4);
+    let (cmd, params) = s.journal.last().unwrap();
+    assert_eq!(cmd, "shape.curvatureCircle");
+    assert_eq!(params["id"], json!(source.0));
+
+    s.execute("command.batch", &batch).unwrap();
+    gesture(&mut s, NONE, &click);
+    assert_eq!(objects(&s), 5);
     let (cmd, params) = s.journal.last().unwrap();
     assert_eq!(cmd, "shape.curvatureCircle");
     assert_eq!(params["id"], json!(first.0));
@@ -1249,6 +1321,30 @@ fn escape_during_a_curvature_drag_keeps_the_explicitly_targeted_path_selected() 
             assert_eq!(s.doc().unwrap().selection.target, targeted.then_some(path), "{what}");
         }
     }
+}
+
+/// Choosing another tool while a point is dragged keeps the drag, and a path targeted before it
+/// stays selected.
+#[test]
+fn switching_tools_during_a_curvature_drag_keeps_the_explicitly_targeted_path_selected() {
+    let (mut s, _) = seeded(false);
+    s.execute("prefs.set", &json!({"key": "realTimeDrawing", "value": true})).unwrap();
+    s.select_tool("curvature", view()).unwrap();
+    pen_clicks(&mut s, &[(100.0, 100.0), (200.0, 150.0), (300.0, 100.0)]);
+    let path = newest(&s);
+    let before = bounds(&s, path);
+    s.execute("layer.target", &json!({"id": path.0})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.target, Some(path));
+
+    gesture(&mut s, NONE, &[(PointerKind::Down, 200.0, 150.0), (PointerKind::Drag, 200.0, 250.0)]);
+    let moved = bounds(&s, path);
+    assert_ne!(moved, before);
+    assert_eq!(s.doc().unwrap().selection.target, None);
+    s.select_tool("selection", view()).unwrap();
+
+    assert!(!s.in_interaction());
+    assert_eq!(bounds(&s, path), moved);
+    assert_eq!(selected(&s), [path]);
 }
 
 /// A ruler guide selected with the path being drawn keeps the path selected when the path ends. One

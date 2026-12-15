@@ -123,11 +123,14 @@ impl CurvatureCircleTool {
     /// Let the pointer reach the drawn circles after the selection moves away.
     fn forget_unselected(&mut self, cx: &ToolContext) -> bool {
         let selected = cx.selection.objects.as_slice();
-        if self.drawn.is_empty() || self.selection_after_draw.as_deref() == Some(selected) || selected.iter().any(|id| self.drawn.contains(id)) {
+        if self.drawn.is_empty() || self.selection_after_draw.as_deref() == Some(selected) {
+            return false;
+        }
+        self.selection_after_draw = None;
+        if selected.iter().any(|id| self.drawn.contains(id)) {
             return false;
         }
         self.drawn.clear();
-        self.selection_after_draw = None;
         true
     }
 }

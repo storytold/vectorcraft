@@ -127,6 +127,9 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool) -> Result<
                 st.keep_interaction(it);
             }
         }
+        if cmds.iter().any(|step| step["command"] == "select.none") {
+            s.notify_deselection();
+        }
     }
     // The batch journals itself, whichever document it ends in.
     let mut entry = p.clone();

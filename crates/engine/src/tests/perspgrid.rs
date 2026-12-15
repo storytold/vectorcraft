@@ -662,14 +662,18 @@ fn a_malformed_drawing_request_leaves_deferred_typing_pending() {
     let params = json!({"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 20, "height": 10}, "plane": "sideways"});
     assert!(s.execute("perspective.draw", &params).is_err());
     assert!(s.execute("perspective.draw", &json!({"command": "text.create", "plane": "left"})).is_err());
-    // A malformed argument of the shape command itself is refused before the typing is kept.
-    for shape in [json!({"x": 0, "y": 0, "width": 20, "height": 10, "select": "no"}), json!({"x": 0, "y": 0, "width": 20, "height": 10, "sides": 3})]
-    {
-        let params = json!({"command": "shape.rectangle", "params": shape, "plane": "left"});
+    for (command, shape) in [
+        ("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 10, "select": "no"})),
+        ("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 10, "sides": 3})),
+        ("shape.rectangle", json!({"x": 0, "y": 0, "width": 20})),
+        ("shape.rectangle", json!({"x": 0, "y": 0, "width": "wide", "height": 10})),
+        ("shape.ellipse", json!({"x": 0, "y": 0, "width": 20, "height": 10, "anchors": 1})),
+    ] {
+        let params = json!({"command": command, "params": shape, "plane": "left"});
         assert!(s.execute("perspective.draw", &params).is_err(), "{params}");
+        assert!(s.unapplied_interaction_preview().is_some(), "{params}: the typing is still pending");
     }
 
-    assert!(s.unapplied_interaction_preview().is_some(), "the typing is still pending");
     assert_eq!(undo_len(&s), steps);
 }
 

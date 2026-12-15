@@ -623,6 +623,9 @@ impl CurvatureTool {
     /// Ends the path being drawn: with Select Newly Drawn Objects off, the action that selects again
     /// what was selected before it ([`crate::reselect_after_drawing`]).
     fn finish_path(&mut self, cx: &ToolContext) -> Option<Action> {
+        // During a drag the selection it began with decides, not the one its preview made.
+        let restored = cx.cancel_selection.filter(|_| self.drag.is_some_and(|d| d.2)).map(|restored| restored());
+        let cx = &ToolContext { selection: restored.as_ref().unwrap_or(cx.selection), ..*cx };
         let drawn = self.active(cx);
         let before = self.before.take();
         before.zip(drawn).and_then(|(before, id)| crate::reselect_after_drawing(cx, before, id))
@@ -830,9 +833,7 @@ impl Tool for CurvatureTool {
             ToolKey::Escape | ToolKey::Enter => {
                 let dragging = self.drag.is_some_and(|d| d.2);
                 let drawing = self.active(cx).is_some();
-                // A canceled drag leaves the selection it began with, not the one its preview made.
-                let restored = cx.cancel_selection.filter(|_| dragging).map(|restored| restored());
-                let reselect = self.finish_path(&ToolContext { selection: restored.as_ref().unwrap_or(cx.selection), ..*cx });
+                let reselect = self.finish_path(cx);
                 self.reset();
                 if dragging {
                     return std::iter::once(Action::Cancel).chain(reselect).collect();

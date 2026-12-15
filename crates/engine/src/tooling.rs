@@ -2061,13 +2061,20 @@ impl Session {
         }
         if let Some(cmd @ ("edit.undo" | "edit.redo")) = cmd {
             self.notify_text_tool(cmd);
-        } else if cmd == Some("select.none") && self.tool.id() == vectorcraft_tools::curvature_circle::ID {
-            self.with_tool_cx(self.last_view, |t, cx| t.notify(cx, "select.none"));
+        } else if cmd == Some("select.none") {
+            self.notify_deselection();
         }
         let acts = self.with_tool_cx(self.last_view, |t, cx| t.after_command(cx));
         // The command itself succeeded: a failure here only leaves the edit as it was.
         if let Err(e) = self.apply_actions(acts) {
             log::warn!("ending the text edit: {e}");
+        }
+    }
+
+    /// Let the Curvature Circle tool reach the circles it drew after Deselect.
+    pub(crate) fn notify_deselection(&mut self) {
+        if !self.in_tool_actions && self.tool.id() == vectorcraft_tools::curvature_circle::ID {
+            self.with_tool_cx(self.last_view, |t, cx| t.notify(cx, "select.none"));
         }
     }
 

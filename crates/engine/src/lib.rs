@@ -494,6 +494,8 @@ pub struct Session {
     held_interaction: Option<HeldInteraction>,
     /// While [`Session::preview`] runs its command: its edits are the interaction's own.
     previewing: bool,
+    /// While [`Session::check_before_edit`] runs a command: its first edit stops it.
+    checking_before_edit: bool,
     /// The images Remove Background decoded during the interaction's preview steps, emptied when
     /// it ends ([`cmd::DecodedImages`]).
     pub(crate) decoded_images: cmd::DecodedImages,

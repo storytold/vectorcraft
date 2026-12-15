@@ -185,6 +185,19 @@ impl Session {
         self.revealing(|s| s.edit_unwatched(label, None, false, check_ids, f, |_| None))
     }
 
+    /// Run the command `f` up to its first edit, which is not made: the error it is refused with
+    /// before it changes the document, or Ok.
+    pub(crate) fn check_before_edit(&mut self, f: impl FnOnce(&mut Self) -> Result<Value>) -> Result<()> {
+        let outer = std::mem::replace(&mut self.checking_before_edit, true);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
+        let reached_edit = !std::mem::replace(&mut self.checking_before_edit, outer);
+        match result {
+            Ok(Err(EngineError::Cancelled)) if reached_edit => Ok(()),
+            Ok(result) => result.map(drop),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+
     fn edit_unwatched<T>(
         &mut self,
         label: &str,
@@ -199,6 +212,9 @@ impl Session {
         }
         if self.plugin_calls_open() {
             return Err(EngineError::PluginBusy);
+        }
+        if std::mem::take(&mut self.checking_before_edit) {
+            return Err(EngineError::Cancelled);
         }
         // An edit made while typing (the Transform panel) is a step of its own: inside the typing
         // session, the next keystroke's preview would start again from before it (#1881).

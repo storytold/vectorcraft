@@ -692,18 +692,20 @@ struct DrawRequest {
 
 impl DrawRequest {
     /// Checks `p` without changing anything.
-    fn parse(s: &Session, p: &Value) -> Result<Self> {
+    fn parse(s: &mut Session, p: &Value) -> Result<Self> {
         const C: &str = "perspective.draw";
         let command =
             str_param(p, "command").filter(|c| c.starts_with("shape.")).ok_or_else(|| bad(C, "command must be a shape.* command"))?.to_string();
         let params = p.get("params").cloned().unwrap_or_else(|| json!({}));
-        // The shape command's own params are checked as running it checks them (unknown keys, its
-        // schema and `select`), so a malformed one is refused before pending typing is kept.
         let spec = crate::cmd::find_command(&command).ok_or_else(|| crate::cmd::params::unknown_command(&command))?;
+        // Projection needs a single object ID from the shape command.
+        if matches!(command.as_str(), "shape.drawTrail" | "shape.editFlare") {
+            return Err(EngineError::Other(format!("{command} didn't create an object")));
+        }
         if !s.replaying() {
             s.check_params(&command, &params)?;
         }
-        crate::schemas::check(spec, &params, s.replaying())?;
+        let checked = crate::schemas::check(spec, &params, s.replaying())?;
         switch_or(&params, "select", true, &command)?;
         let g = grid_of(&s.doc()?.doc);
         let plane = plane_param(&g, p, C)?;
@@ -716,6 +718,10 @@ impl DrawRequest {
                 Some(g.size_homography(plane, at, snap).ok_or_else(beyond_horizon)?)
             }
         };
+        // A shape the command itself refuses (a missing size) leaves pending typing as it is.
+        if !s.previewing && crate::cmd::typing_in_progress(s) {
+            s.check_before_edit(|s| crate::cmd::run_spec(s, spec, checked.as_ref().unwrap_or(&params)))?;
+        }
         Ok(DrawRequest { command, params, g, plane, snap, map })
     }
 }
