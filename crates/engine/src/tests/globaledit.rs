@@ -431,21 +431,47 @@ fn highlight_similar_objects_off_drops_what_every_open_document_kept() {
     assert_eq!(count(&mut s), kept, "off: a later frame keeps the count's forms");
 }
 
-/// A document put back as it was before Highlight Similar Objects was turned off, as a failed batch does, drops the
-/// outlines it had kept when the canvas is drawn.
+/// A failed batch restores the document and its cached outlines. The next frame clears the
+/// restored preview cache even when it draws the active Global Edit instead.
 #[test]
-fn highlight_similar_objects_off_drops_the_outlines_of_a_document_put_back() {
-    let mut s = session();
-    let [a, ..] = squares(&mut s);
-    s.select_tool("selection", ViewInfo::default()).unwrap();
-    sel(&mut s, &[a]);
-    s.overlays(ViewInfo::default());
-    let before = s.docs[0].clone();
-    s.execute("prefs.set", &json!({"key": "highlightSimilarObjects", "value": false})).unwrap();
-    s.docs[0] = before;
-    assert!(s.docs[0].similar_outlines.borrow().is_some(), "the document put back has its outlines");
-    s.overlays(ViewInfo::default());
-    assert!(s.docs[0].similar_outlines.borrow().is_none(), "off: the next frame drops them");
+fn highlight_similar_objects_off_drops_outlines_restored_by_a_failed_batch() {
+    use crate::cmd::globaledit::highlights;
+
+    for global_edit in [false, true] {
+        let mut s = session();
+        let [a, b, ..] = squares(&mut s);
+        s.select_tool("selection", ViewInfo::default()).unwrap();
+        sel(&mut s, &[a]);
+        assert!(!highlights(&s).is_empty());
+        if global_edit {
+            start(&mut s, a, json!({}));
+            s.select_tool("pen", ViewInfo::default()).unwrap();
+            assert!(!highlights(&s).is_empty());
+            assert!(s.docs[0].similar_outlines.borrow().is_some(), "on: Global Edit leaves the preview cached");
+        }
+
+        let err = s
+            .execute(
+                "command.batch",
+                &json!({"commands": [
+                    {"command": "prefs.set", "params": {"key": "highlightSimilarObjects", "value": false}},
+                    {"command": "prefs.set", "params": {"key": "highlightSimilarObjects", "value": "invalid"}}
+                ]}),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("batch step 1"), "the second step fails: {err}");
+        assert!(!s.prefs.highlight_similar_objects, "the preference change survives the failed batch");
+        assert!(s.docs[0].similar_outlines.borrow().is_some(), "rollback put the preview cache back");
+        assert_eq!(s.docs[0].global_edit.is_some(), global_edit);
+
+        let outline = node(&s, b).stroke_path().unwrap();
+        let shown = s
+            .overlays(ViewInfo::default())
+            .iter()
+            .any(|overlay| matches!(overlay, vectorcraft_tools::Overlay::Outlines { paths, .. } if paths.contains(&outline)));
+        assert_eq!(shown, global_edit, "the frame shows only active Global Edit outlines");
+        assert!(s.docs[0].similar_outlines.borrow().is_none(), "the frame drops the restored preview cache with Global Edit active: {global_edit}");
+    }
 }
 
 /// With Highlight Similar Objects off before anything was looked up, a selection does not walk the document for the

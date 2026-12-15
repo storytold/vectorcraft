@@ -1071,6 +1071,10 @@ fn keep_series_changes(before: &Document, d: &mut Document, edited: &[NodeId]) {
 pub fn highlights(s: &Session) -> std::sync::Arc<Highlights> {
     let Some(st) = s.active() else { return NO_HIGHLIGHTS.clone() };
     let Some(ge) = &st.global_edit else { return similar(s) };
+    // A rollback can restore the preview cache even while Global Edit supplies the outlines.
+    if !s.prefs.highlight_similar_objects {
+        forget_similar(st);
+    }
     if let Some((rev, out)) = &*ge.outlines.borrow()
         && *rev == st.revision
     {
@@ -1107,8 +1111,8 @@ pub(crate) fn forget_similar(st: &crate::DocState) {
 /// Before Global Edit starts: with one supported object selected, the outlines of the other
 /// objects Start Global Edit would take now with the session's Global Edit Options, so the canvas
 /// shows them as soon as the object is selected. None while Selection & Anchor Display ›
-/// Highlight Similar Objects is off (without a walk), while an interaction (a drag) is in
-/// progress, or when fewer than two objects would be taken. Kept per document revision and
+/// Highlight Similar Objects is off (without a walk), during a document-editing interaction,
+/// or when fewer than two objects would be taken. Kept per document revision and
 /// options, as finding them walks the whole document. After an edit that replaced only the
 /// selected object, and left what the others are compared with as it was (a move), the outlines
 /// found before are kept without a walk.
