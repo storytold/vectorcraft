@@ -8,6 +8,24 @@ use craft::ui::rails::ToolTips as _;
 
 use super::*;
 
+#[test]
+fn saved_slot_keys_keep_their_order_when_circle_moves() {
+    assert_eq!(
+        ["circle", "curvatureCircle", "polygon", "paintbrush"].map(slot_id),
+        ["ellipse", "circle", "curvatureCircle", "flare"].map(|tool| slot_id(tool) + 1)
+    );
+}
+
+#[test]
+fn a_custom_polygon_slot_keeps_its_saved_star_selection() {
+    let tools = ["polygon", "star"];
+    let mut bar: CustomToolbar = serde_json::from_value(json!({"id": 1, "name": "Shapes", "slots": [tools]})).unwrap();
+    // In the saved order, Polygon, Star and Flare came directly before Paintbrush.
+    let saved_polygon = slot_id("paintbrush") - SlotId::try_from(["polygon", "star", "flare"].len()).unwrap();
+    bar.last_used.set(saved_polygon, "star".into());
+    assert_eq!(crate::custom_toolbars::shown_tool(&bar, "selection", &tools), Some("star"));
+}
+
 /// A fresh app with a document `width` by `height` points.
 fn app_with(width: u32, height: u32) -> VectorcraftApp {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
@@ -86,7 +104,7 @@ fn cells(app: &VectorcraftApp, nodes: &[Node]) -> Vec<egui::Rect> {
     found
 }
 
-/// Whether a control is shown whole: one a scrolling body hides, wholly or in part, has bounds of no area.
+/// Whether a control still has a visible area after clipping.
 fn shown(r: &egui::Rect) -> bool {
     r.width() > 0.0 && r.height() > 0.0
 }
@@ -691,6 +709,23 @@ fn strip_rect(app: &VectorcraftApp, first: &str) -> Option<egui::Rect> {
 }
 
 #[test]
+fn showing_tools_keeps_an_already_open_strip_floating() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let owner = Owner::Tools;
+    let strip = strip_id(&owner, "circle");
+    app.run("window.floatTools", json!({"tool": "circle", "floating": true})).unwrap();
+    app.run("window.panel.dock", json!({"panel": strip, "side": "start"})).unwrap();
+    app.run("window.panel.float", json!({"panel": strip})).unwrap();
+    app.ui.strips_hidden_with.insert(owner.panel(), vec![strip]);
+    let rect = strip_rect(&app, "circle").expect("the Circle strip floats before Tools is shown");
+
+    strips_follow(&mut app, &owner, true);
+
+    assert_eq!(strip_rect(&app, "circle"), Some(rect));
+    assert!(!app.ui.strips_hidden_with.contains_key(&owner.panel()));
+}
+
+#[test]
 fn window_float_tools_floats_and_puts_back_a_group() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     let check = |app: &VectorcraftApp| crate::menus::checked(app, "window.floatTools", &json!({"tool": "star"}));
@@ -1181,8 +1216,8 @@ fn the_tools_panel_controls_scroll_with_the_tools_in_a_short_window() {
 }
 
 /// The tool rail's and the icon column's glyphs (`size.icon.lg`) are no larger than the framework's rail glyphs, cover
-/// whole pixels at 1x, 1.5x and 2x, and leave an inline gap on each side inside a tool button and an icon cell as the
-/// app draws them at UI scales 1 and 2.
+/// whole pixels at 1x, 1.5x and 2x, and leave a framework compact inline gap on each side inside a tool button and an
+/// icon cell at UI scales 1 and 2. The app's inline gap spaces the groups around the buttons.
 #[test]
 fn rail_and_icon_column_glyphs_leave_room_in_their_buttons() {
     use craft::theme::{AppSizes, Size};
@@ -1197,7 +1232,7 @@ fn rail_and_icon_column_glyphs_leave_room_in_their_buttons() {
         let mut fixture = Fixture::new(move |ui| {
             let env = Env::of(ui);
             let t = env.tokens.tokens();
-            seen_in.set(Some((t.size.icon.lg, t.space.gap.inline)));
+            seen_in.set(Some(t.size.icon.lg));
         });
         let mut root = RootEnv::new().density(density);
         root.sizes = sizes;
@@ -1206,15 +1241,16 @@ fn rail_and_icon_column_glyphs_leave_room_in_their_buttons() {
         seen.get().expect("the fixture drew a frame")
     };
     for density in [Size::Compact, Size::Comfortable] {
-        let (glyph, _) = tokens(crate::theme::app_sizes(), density);
-        let (framework, _) = tokens(Arc::new(AppSizes::default()), density);
+        let glyph = tokens(crate::theme::app_sizes(), density);
+        let framework = tokens(Arc::new(AppSizes::default()), density);
         assert!(glyph <= framework, "{density:?}: {glyph}-point rail glyphs, the framework's {framework}");
         for ppp in [1.0_f32, 1.5, 2.0] {
             let pixels = glyph * ppp;
             assert!((pixels - pixels.round()).abs() < 1e-3, "{density:?}: a {glyph}-point glyph covers {pixels} pixels at {ppp}x");
         }
     }
-    let (glyph, gap) = tokens(crate::theme::app_sizes(), Size::Compact);
+    let glyph = tokens(crate::theme::app_sizes(), Size::Compact);
+    let gap = craft::theme::sizes::builtin(Size::Compact).base.space.gap.inline;
     for scale in [1.0_f32, 2.0] {
         let mut app = app_with(200, 200);
         let ctx = reader();
@@ -1464,7 +1500,7 @@ fn flyout_row(nodes: &[Node], tool: &str) -> Option<egui::Rect> {
         .find_map(bounds)
 }
 
-/// Every slot of the toolbar layout has its rail button, and each one in view paints an icon: a textured shape with
+/// Every slot of the toolbar layout has its rail button, and each fully visible button paints an icon: a textured shape with
 /// a tint that is not fully transparent, over a texture that is live in `textures`.
 fn assert_slots_show_icons(app: &VectorcraftApp, nodes: &[Node], out: &egui::FullOutput, textures: &Textures, label: &str) {
     use egui::epaint::Shape;
@@ -1477,7 +1513,9 @@ fn assert_slots_show_icons(app: &VectorcraftApp, nodes: &[Node], out: &egui::Ful
             missing.push(format!("{tools:?}: no rail button"));
             continue;
         };
-        if !shown(&cell) {
+        // Accessibility clips a square slot to the scroller. A sliver can show the button's edge
+        // with the centered glyph entirely offscreen.
+        if !shown(&cell) || (cell.width() - cell.height()).abs() > 0.5 {
             continue;
         }
         in_view += 1;
@@ -1509,8 +1547,8 @@ fn assert_slots_show_icons(app: &VectorcraftApp, nodes: &[Node], out: &egui::Ful
 }
 
 /// Direct Selection picked from its flyout by a right click and by a press held on its slot, and by its key, in the
-/// Basic and Advanced toolbars, in one and two columns, at 1.5x and in a short scrolled rail, leaves every slot of the
-/// Tools rail that is in view with a visible icon (#10208).
+/// Basic and Advanced toolbars, in one and two columns, at 1.5x and in a short scrolled rail, leaves a visible icon
+/// in every fully visible Tools rail slot (#10208).
 #[test]
 fn selecting_direct_selection_keeps_tool_icons_visible() {
     let mut app = app_with(300, 300);

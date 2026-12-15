@@ -963,7 +963,7 @@ mod tests {
         });
         let st = app.session.active().unwrap();
         let token = (st.uid, st.revision);
-        assert!(load_preview(&mut app, &mut open, &settings, token, PpdInstant::now()));
+        assert!(load_preview(&mut app, &mut open, &settings, false, token, PpdInstant::now()));
         app.print_dialog.open = Some(open);
         let raw = |time| egui::RawInput { time: Some(time), ..Default::default() };
         crate::testing::app_frame(&mut app, &ctx, raw(0.0));

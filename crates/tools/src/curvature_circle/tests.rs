@@ -295,7 +295,7 @@ fn a_drag_draws_nothing() {
     assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, (300.0, 230.0), Mods::default())), vec![]);
 }
 
-/// The tool is in the Ellipse tool's group, after the Circle tool.
+/// The tool is in the Circle tool's group, after the Circle tool.
 #[test]
 fn the_curvature_circle_tool_follows_the_circle_tool() {
     let tool = crate::create(ID);

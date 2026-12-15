@@ -471,15 +471,8 @@ pub(crate) fn rows(ui: &mut Ui, fields: &mut Map<String, Value>, mut menu: Optio
     if open_settings {
         fields.insert("__settings".into(), json!(first));
     }
-    if let Some(id) = platform
-        && let Some(preset_rows) = fileio::screen_preset_rows(id)
-    {
-        rows = preset_rows;
-        fields.insert("subfolders".into(), json!(true));
-        fields.insert("subfolderBy".into(), json!("scale"));
-        fields.remove("__itemFolders");
-        fields.insert("formats".into(), json!(rows));
-        fields.insert("preset".into(), json!(id));
+    if let Some(rows_of) = platform.and_then(|id| apply_platform(fields, id)) {
+        rows = rows_of;
     }
     if let Some(i) = remove.filter(|i| *i < rows.len()) {
         rows.remove(i);
@@ -505,6 +498,20 @@ pub(crate) fn rows(ui: &mut Ui, fields: &mut Map<String, Value>, mut menu: Optio
     }
     shown.output
 }
+
+/// Sets `fields` to the rows of platform preset `id` (`mobile` or `density`), as the iOS and Android buttons do:
+/// those rows, sub-folders by scale, and `preset` set to `id` → the rows, or `None` (nothing changed) when `id` is not
+/// a platform preset.
+pub(crate) fn apply_platform(fields: &mut Map<String, Value>, id: &str) -> Option<Vec<Value>> {
+    let rows = fileio::screen_preset_rows(id)?;
+    fields.insert("subfolders".into(), json!(true));
+    fields.insert("subfolderBy".into(), json!("scale"));
+    fields.remove("__itemFolders");
+    fields.insert("formats".into(), json!(rows));
+    fields.insert("preset".into(), json!(id));
+    Some(rows)
+}
+
 /// The format Format Settings opens on for format rows `rows`: the first row's format when it has
 /// settings of its own, else PNG. Row spellings (`jpeg`, `tif`) give the canonical id.
 pub(crate) fn settings_format(rows: &[Value]) -> &'static str {

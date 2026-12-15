@@ -33,8 +33,8 @@ const fn section(title: &'static str, keys: &'static [&'static str]) -> Section 
 
 /// The window's preference pages in the order of the categories, each setting on exactly one of them. Rows that are
 /// not preferences: `__smartGuides`, `__snapToGrid` and `__taskBar` (the UI-only rows), `prefsFile`,
-/// `resetWarningDialogs`, `scriptAccess`, `editOriginal`, `transparencyGridPreview` and the rows that open an options
-/// dialog (`open…Options`).
+/// `resetWarningDialogs`, `scriptAccess`, `editOriginal`, `transparencyGridPreview`, `renderThreadsAutomatic` and the
+/// rows that open an options dialog (`open…Options`).
 pub(super) const PREF_PLACEMENT: &[Page] = &[
     Page {
         id: "General",
@@ -43,7 +43,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
             section("Increments", &["keyboardIncrement", "constrainAngle", "cornerRadius", "pasteOffset"]),
             section(
                 "Drawing and Editing Paths",
-                &["disableAutoAddDelete", "interpolateControlPoints", "deleteKeepsPathsJoined", "doubleClickAddsAnchorPoints"],
+                &["disableAutoAddDelete", "interpolateControlPoints", "deleteKeepsPathsJoined", "doubleClickAddsAnchorPoints", "easeArcEnds"],
             ),
             section(
                 "Objects and Transform",
@@ -104,6 +104,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "marqueeSelection",
                     "objectSelectionByPathOnly",
                     "selectInsideUnfilledShapes",
+                    "highlightSimilarObjects",
                     "snapToPointTolerance",
                     "ctrlClickSelectsBehind",
                     "keepDrawingToolDuringSelectionHold",
@@ -198,14 +199,14 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
         id: "Performance",
         sections: &[
             section("GPU Performance", &["gpuPerformance", "animatedZoom", "gpuPreference"]),
-            section("Drawing", &["lowLatencyDrawing", "realTimeDrawing", "renderThreads"]),
+            section("Drawing", &["lowLatencyDrawing", "realTimeDrawing", super::controls::AUTO_THREADS_KEY, "renderThreads"]),
             section("Memory", &["historyStates"]),
         ],
     },
     Page {
         id: "File Handling",
         sections: &[
-            section("Saving", &["backgroundSave", "backgroundExport", "useCompression"]),
+            section("Saving", &["backgroundSave", "backgroundExport", "exportForScreensExtended", "useCompression", "hostSaveInPlace"]),
             section("Data Recovery", &["autosaveRecovery", "autosaveInterval", "recoveryFolder", "recoveryOffForComplex"]),
             section("Opening Files", &["recentFilesCount", "appendConverted", "svgImportStandardSizing", "pdfImportEmbeddedFonts", "pdfTextAs"]),
             section("Links", &["lowResProxyEps", "updateLinks", "editOriginalSystemDefaults", "editOriginal"]),
@@ -222,6 +223,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
 
 /// Other words people search for a setting by, in English.
 const SYNONYMS: &[(&str, &str)] = &[
+    ("doubleClickToIsolate", "double click"),
     ("linuxDisplayServer", "Wayland X11 XWayland"),
     ("historyStates", "undo redo memory"),
     ("snapToPointTolerance", "snap snapping"),
@@ -238,6 +240,7 @@ const SYNONYMS: &[(&str, &str)] = &[
     ("uiBrightness", "theme dark light"),
     ("uiColorScheme", "theme"),
     ("renderThreads", "CPU cores"),
+    (super::controls::AUTO_THREADS_KEY, "CPU cores"),
     ("interfaceLanguage", "locale"),
 ];
 

@@ -198,6 +198,7 @@ pub fn printed_document<'a>(doc: &'a Document, set: &PrintSettings) -> Cow<'a, D
     // the art that prints; the layers kept are shown.
     let mut kept = doc.clone();
     keep_layers(&mut kept.layers, set.print_layers);
+    vectorcraft_brush::scope_placed_brushes(&mut kept);
     let layers = vectorcraft_effects::WrittenLayers { hidden: false, non_printing: true, hidden_objects: false };
     let mut d = vectorcraft_effects::bake_document_placing_symbols(&kept, true, layers).unwrap_or(kept);
     composite_overprints(&mut d, set);
@@ -477,8 +478,11 @@ impl<'a> Job<'a> {
 
     fn from_printed_document(doc: Cow<'a, Document>, set: &PrintSettings, postscript: bool) -> Result<Self, PdfError> {
         let (mut warnings, mut setting_notes) = (vec![], vec![]);
-        let (layouts, tiles) = layout::layout(&doc, set, &mut warnings, &mut setting_notes)?;
         let separations = set.output.mode == OutputMode::Separations;
+        if postscript && !separations && !set.color.profile.trim().is_empty() {
+            setting_notes.push("the printer profile converts the colours of PDF output: PostScript prints the document's colours".into());
+        }
+        let (layouts, tiles) = layout::layout(&doc, set, &mut warnings, &mut setting_notes)?;
         let (document_inks, more) = if separations { document_inks(&doc, set) } else { Default::default() };
         setting_notes.extend(more);
         let inks: Vec<PrintInk> = document_inks.iter().filter(|i| !i.convert_to_process).cloned().collect();
@@ -550,9 +554,14 @@ fn preview_sheets(sheets: &[(usize, Option<usize>)], reverse: bool) -> impl Exac
     })
 }
 
-/// What printing `doc` with `set` makes: pages, tiles, inks and warnings.
+/// What printing `doc` as a PDF with `set` makes: pages, tiles, inks and warnings.
 pub fn preview(doc: &Document, set: &PrintSettings) -> Result<PrintPreview, PdfError> {
-    let job = Job::new(doc, set, false)?;
+    preview_for_output(doc, set, false)
+}
+
+/// Print layout and setting notes for PDF or, when `postscript` is true, PostScript.
+pub fn preview_for_output(doc: &Document, set: &PrintSettings, postscript: bool) -> Result<PrintPreview, PdfError> {
+    let job = Job::new(doc, set, postscript)?;
     let sheets = preview_sheets(&job.sheets, set.reverse)
         .filter_map(|(l, plate)| {
             let l = job.layouts.get(*l)?;
