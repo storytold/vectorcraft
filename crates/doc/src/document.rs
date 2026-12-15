@@ -8,6 +8,11 @@ use super::{
     RasterEffectsSettings, Rect, Vec2,
 };
 
+/// Whether `n` holds the appearance that draws its members. Compound paths and compound shapes do.
+pub fn owns_members_appearance(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Compound { .. }) || n.is_compound_shape()
+}
+
 impl Document {
     /// Is everything but the layers the same in `other`, as the next version of the document after
     /// an edit of its art? The id counter and the caches are left out, and art outside the layers
@@ -566,6 +571,13 @@ impl Document {
             }
         }
         Some(out)
+    }
+
+    /// The outermost compound path or compound shape containing `n`, whose appearance draws it.
+    /// Returns `n` itself when it is outside any compound.
+    pub fn appearance_owner<'a>(&'a self, n: &'a Node) -> &'a Node {
+        let Some(up) = self.ancestry(n.id) else { return n };
+        up.iter().filter_map(|id| self.node(*id)).find(|p| p.id != n.id && owns_members_appearance(p)).unwrap_or(n)
     }
 
     pub fn parent_of(&self, id: NodeId) -> Option<NodeId> {

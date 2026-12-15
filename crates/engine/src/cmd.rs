@@ -137,6 +137,7 @@ use craft_geom::{Affine, Point};
 use serde::Serialize;
 use serde_json::Value;
 use vectorcraft_color::Color;
+pub(crate) use vectorcraft_doc::owns_members_appearance;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use crate::{EngineError, Result, Session};
@@ -895,11 +896,6 @@ pub(crate) fn ok() -> Result<Value> {
     Ok(Value::Null)
 }
 
-/// Does `n` hold the appearance its members are drawn with? A compound path and a compound shape do.
-pub(crate) fn owns_members_appearance(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Compound { .. }) || n.is_compound_shape()
-}
-
 /// A group or layer that a paint command gives to its contents: any but a compound shape.
 fn stands_for_contents(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !n.is_compound_shape()
@@ -910,8 +906,7 @@ fn stands_for_contents(n: &Node) -> bool {
 /// The compound draws everything in it, including a Live Paint group, which draws nothing of its own
 /// there. [`leaf_targets`] changes this object's paint, and the proxies and the Stroke panel show it.
 pub(crate) fn appearance_owner<'a>(d: &'a Document, n: &'a Node) -> &'a Node {
-    let Some(up) = d.ancestry(n.id) else { return n };
-    up.iter().filter_map(|id| d.node(*id)).find(|p| p.id != n.id && owns_members_appearance(p)).unwrap_or(n)
+    d.appearance_owner(n)
 }
 
 /// Leaves whose appearance a paint command changes: groups and layers expand to their contents,

@@ -1485,8 +1485,7 @@ fn activate(app: &mut VectorcraftApp, n: &Node, key: RowKey) {
                 vectorcraft_doc::NodeKind::Text(_) => open_row_popup(app, "color", key),
                 vectorcraft_doc::NodeKind::Image(_) => {}
                 _ => {
-                    let ids: Vec<_> = displayed_owners(app).map(|owner| owner.id.0).collect();
-                    app.run("appearance.targetContents", json!({"ids": ids})).ok();
+                    app.run("appearance.targetContents", json!({"displayed": true})).ok();
                 }
             }
         }

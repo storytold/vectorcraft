@@ -9091,7 +9091,11 @@ face and edge as on any other object in the contents. `graphicStyle.apply` gives
 each edge only its strokes, with or without `add`, and links neither to the style. `appearance.clear` leaves a face
 one empty fill and an edge one empty stroke, and `appearance.reduceToBasic` keeps only a face's fill and only an
 edge's stroke.
-`appearance.targetContents` selects a group's members (double-clicking the Contents row).
+`appearance.targetContents` selects the direct members of the selected groups and layers (or those named by
+`ids` or `id`). With `displayed: true`, it selects the members of the objects whose stacks the Appearance panel
+shows for the current selection. For example, selecting a member of a compound shape shows the compound's stack,
+and double-clicking its Contents row selects the compound's members. `displayed` defaults to `false`, must be a
+boolean, and cannot accompany `ids`, `id` or `target: "contents"`.
 SVG and PDF export bake a group's own fills, strokes and geometry effects into paths; its raster effects stay a
 filter on the whole group in SVG and become an image of the whole group in PDF.
 A geometry effect on one of type's own fills or strokes (`effect.apply` with `item`) reshapes the whole outline that

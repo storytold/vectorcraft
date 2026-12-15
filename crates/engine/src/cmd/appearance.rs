@@ -157,7 +157,9 @@ pub fn specs() -> Vec<CommandSpec> {
             "Target Contents",
             [],
             None,
-            "{ids?|id?, target?: \"object\"|\"contents\"} select the members of the selected groups and layers (or `ids`), as double-clicking the Appearance panel's Contents row does: the panel then lists, and appearance edits change, their own appearance; errors when none has members → {ids}",
+            "{ids?|id?, target?: \"object\"|\"contents\", displayed?: bool (default false; cannot accompany `ids`, `id` or `target: \"contents\"`)} \
+             select the members of the selected groups and layers (or `ids`). With `displayed: true`, select the members of the objects whose \
+             stacks the Appearance panel shows, as double-clicking its Contents row does. Errors when none has members → {ids}",
             has_doc,
             target_contents
         ),
@@ -2078,7 +2080,18 @@ fn move_contents(s: &mut Session, ids: &[NodeId], to: usize) -> Result<Value> {
 }
 
 fn target_contents(s: &mut Session, p: &Value) -> Result<Value> {
-    let roots = targets_from_roots(s, p, false)?;
+    const C: &str = "appearance.targetContents";
+    let displayed = match p.get("displayed") {
+        None => false,
+        Some(v) => {
+            let displayed = v.as_bool().ok_or_else(|| bad(C, "`displayed` must be true or false"))?;
+            if p.get("ids").is_some() || p.get("id").is_some() || targets_contents(p)? {
+                return Err(bad(C, "`displayed` cannot accompany `ids`, `id` or `target: \"contents\"`"));
+            }
+            displayed
+        }
+    };
+    let roots = targets_from_roots(s, p, displayed)?;
     let d = &s.doc()?.doc;
     let ids: Vec<NodeId> = roots
         .iter()
@@ -2087,7 +2100,7 @@ fn target_contents(s: &mut Session, p: &Value) -> Result<Value> {
         .flat_map(|n| n.children().into_iter().flatten().filter(|c| c.visible && !c.locked && !c.is_ruler_guide()).map(|c| c.id))
         .collect();
     if ids.is_empty() {
-        return Err(bad("appearance.targetContents", "select a group or layer with visible, unlocked members"));
+        return Err(bad(C, "select a group or layer with visible, unlocked members"));
     }
     s.select(|_, sel| sel.set(ids.iter().copied()))?;
     Ok(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() }))

@@ -65,6 +65,45 @@ fn compound_appearance_targets_the_selected_groups_direct_children() {
     assert_eq!(run(&mut s, "appearance.targetContents", json!({}))["ids"], json!([a.0, b.0]));
 }
 
+#[test]
+fn target_displayed_contents_replays_on_the_current_compound() {
+    const C: &str = "appearance.targetContents";
+    let mut s = session();
+    let compound = |s: &mut Session, x| {
+        let (a, b, other) = (rect(s, x), rect(s, x + 20.0), rect(s, x + 40.0));
+        run(s, "select.set", json!({"ids": [a.0, b.0]}));
+        let group = run(s, "object.group", json!({}))["id"].as_u64().unwrap();
+        run(s, "select.set", json!({"ids": [group, other.0]}));
+        run(s, "object.compoundShape.make", json!({}));
+        (group, other.0, [a.0, b.0])
+    };
+    let (first, first_other, children) = compound(&mut s, 10.0);
+    let (second, second_other, _) = compound(&mut s, 200.0);
+    run(&mut s, "select.set", json!({"ids": [first]}));
+    assert_eq!(run(&mut s, C, json!({}))["ids"], json!(children));
+    run(&mut s, "select.set", json!({"ids": [first]}));
+    assert_eq!(run(&mut s, C, json!({"displayed": true}))["ids"], json!([first, first_other]));
+    assert_eq!(s.doc().unwrap().selection.objects, [NodeId(first), NodeId(first_other)]);
+    let (cmd, params) = s.journal.last().unwrap().clone();
+    assert_eq!(cmd, C);
+    assert_eq!(params, json!({"displayed": true}));
+
+    run(&mut s, "select.set", json!({"ids": [second]}));
+    let selection = s.doc().unwrap().selection.clone();
+    for invalid in [
+        json!({"displayed": "true"}),
+        json!({"displayed": null}),
+        json!({"displayed": true, "ids": [first]}),
+        json!({"displayed": false, "id": first}),
+        json!({"displayed": true, "target": "contents"}),
+    ] {
+        assert!(s.execute(C, &invalid).is_err(), "{invalid}");
+        assert_eq!(s.doc().unwrap().selection, selection);
+    }
+    assert_eq!(s.replay(&cmd, &params).unwrap()["ids"], json!([second, second_other]));
+    assert_eq!(s.doc().unwrap().selection.objects, [NodeId(second), NodeId(second_other)]);
+}
+
 fn compound_with_color_rows(s: &mut Session) -> (NodeId, NodeId) {
     let (a, b) = (rect(s, 10.0), rect(s, 30.0));
     run(s, "select.set", json!({"ids": [a.0, b.0]}));
