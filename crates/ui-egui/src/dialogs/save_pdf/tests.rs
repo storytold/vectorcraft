@@ -973,15 +973,17 @@ fn a_summary_check_is_canceled_when_the_source_drawing_is_left() {
     assert_eq!(written.borrow().len(), 1);
 }
 
-/// Automation that activates another drawing and returns before the next frame cancels the check and a pending press, as
-/// a frame drawn in between does, in Save PDF and in the preset editor. Requests that stay on the drawing keep both.
+/// Automation that activates another drawing and returns before the next frame, in two requests, in one batch or through
+/// a batch that fails, cancels the check and a pending press, as a frame drawn in between does, in Save PDF and in the
+/// preset editor. Requests that stay on the drawing keep the press.
 #[test]
 fn a_round_trip_to_another_drawing_between_frames_drops_the_check_and_the_press() {
     if !crate::testing::in_own_process("dialogs::save_pdf::tests::a_round_trip_to_another_drawing_between_frames_drops_the_check_and_the_press") {
         return;
     }
     let cases = [("ui.savePdfDialog", 1, false), ("ui.savePdfDialog", 0, true), ("ui.pdfPresetDialog", 1, false), ("ui.pdfPresetDialog", 0, true)];
-    for (dialog, other, writes) in cases {
+    for ((dialog, other, writes), by) in cases.into_iter().flat_map(|case| ["requests", "batch", "failed batch"].map(|by| (case, by))) {
+        let case = format!("{dialog}, drawing {other}, by {by}");
         let (mut app, written) = app();
         app.run("file.new", json!({})).unwrap();
         app.run("document.activate", json!({"index": 0})).unwrap();
@@ -994,21 +996,59 @@ fn a_round_trip_to_another_drawing_between_frames_drops_the_check_and_the_press(
         let token = app.save_pdf.as_ref().unwrap().checking.as_ref().unwrap().cancel.clone();
 
         let ctx = app.ui_ctx.clone().expect("a UI context");
-        for index in [other, 0] {
-            let (req, _) =
-                craft::automation::ControlRequest::new("engine.execute", json!({"command": "document.activate", "params": {"index": index}}));
+        // No document has index 9: the failed batch puts drawing 0 back.
+        let failed = by == "failed batch";
+        let switches = [other, if failed { 9 } else { 0 }].map(|index| json!({"command": "document.activate", "params": {"index": index}}));
+        let requests = if by == "requests" { switches.to_vec() } else { vec![json!({"command": "command.batch", "params": {"commands": switches}})] };
+        for request in requests {
+            let (req, _) = craft::automation::ControlRequest::new("engine.execute", request);
             let craft::automation::Reply::Done(r) = crate::control::handle(&mut app, &ctx, &req) else { panic!("answered later") };
-            assert_eq!(r["ok"], true, "{r}");
+            assert_eq!(r["ok"], !failed, "{case}: {r}");
+        }
+        assert_eq!(app.session.active_index(), Some(0), "{case}");
+        observe(&mut app);
+        let drawing_left = app.save_pdf.as_ref().unwrap().checking.as_ref().unwrap().drawing_left;
+        assert_eq!(drawing_left, !writes, "{case}: ui.pdfSummary.save waits for the canceled check to end");
+        assert_eq!(token.is_cancelled(), !writes, "{case}");
+        pump(&mut app);
+        assert_eq!(token.is_cancelled(), !writes || failed, "{case}: a failed batch puts the document back under a new revision");
+        jobs.run_all();
+        pump(&mut app);
+        jobs.run_all();
+        pump(&mut app);
+        assert_eq!(written.borrow().len() == 1, writes, "{case}: {}", app.ui.status);
+        assert!(app.save_pdf.as_ref().unwrap().save_summary_for.is_none(), "{case}");
+        assert!(!summary(&app).contains(CHECKING), "{case}: the Summary shows a finished check");
+    }
+}
+
+/// With no drawing open, opening a drawing and closing it again cancels the preset editor's check and press.
+#[test]
+fn a_drawing_opened_and_closed_between_frames_drops_the_preset_editors_press() {
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::a_drawing_opened_and_closed_between_frames_drops_the_preset_editors_press") {
+        return;
+    }
+    for opens in [false, true] {
+        let (mut app, written) = app();
+        assert!(app.session.close_document(0));
+        let jobs = holding_jobs(&mut app);
+        save_panel(&mut app, |_| Some("/tmp/no-drawing-summary.txt".into()));
+        app.run("ui.pdfPresetDialog", json!({})).unwrap();
+        set_field(&app, "section", json!("summary"));
+        press(&mut app, "Save Summary…");
+        assert_eq!(jobs.count(), 1);
+
+        if opens {
+            app.run("file.new", json!({})).unwrap();
+            app.run("file.close", json!({})).unwrap();
+        }
+        assert!(app.session.active().is_none());
+        for _ in 0..2 {
+            pump(&mut app);
+            jobs.run_all();
         }
         pump(&mut app);
-        assert_eq!(token.is_cancelled(), !writes, "{dialog}, drawing {other}");
-        jobs.run_all();
-        pump(&mut app);
-        jobs.run_all();
-        pump(&mut app);
-        assert_eq!(written.borrow().len() == 1, writes, "{dialog}, drawing {other}: {}", app.ui.status);
-        assert!(app.save_pdf.as_ref().unwrap().save_summary_for.is_none());
-        assert!(!summary(&app).contains(CHECKING), "the Summary shows a finished check");
+        assert_eq!(written.borrow().len() == 1, !opens, "opens a drawing: {opens}: {}", app.ui.status);
     }
 }
 
@@ -1370,6 +1410,98 @@ fn save_summary_polls_fonts_without_a_frame() {
     assert_eq!(written.borrow().len(), 1);
 }
 
+/// Runs each job at once and registers a color profile after each of the first `stale` ones, so a profile arrives between
+/// the start of a check and its result. While `holding`, keeps the jobs in `held` instead.
+struct ArrivingProfiles {
+    stale: usize,
+    runs: std::sync::atomic::AtomicUsize,
+    holding: std::sync::atomic::AtomicBool,
+    held: HeldJobs,
+}
+
+impl craft::host::Jobs for ArrivingProfiles {
+    fn spawn(&self, name: &str, job: Box<dyn FnOnce() + Send>) {
+        use vectorcraft_color::cms;
+
+        if self.holding.load(std::sync::atomic::Ordering::SeqCst) {
+            return self.held.spawn(name, job);
+        }
+        job();
+        let run = self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if run < self.stale {
+            let name = format!("Arriving RGB {}-{run}", self.stale);
+            cms::register_icc(&cms::icc_bytes(cms::DISPLAY_P3).unwrap(), Some(name)).unwrap();
+        }
+    }
+}
+
+impl ArrivingProfiles {
+    fn install(app: &mut VectorcraftApp, stale: usize, holding: bool) -> std::sync::Arc<Self> {
+        // As in `holding_jobs`: the installed fonts scan must not make a check stale here.
+        let _ = vectorcraft_text::FontDb::global().catalog().families();
+        let jobs = std::sync::Arc::new(Self { stale, runs: Default::default(), holding: holding.into(), held: HeldJobs::default() });
+        app.host = std::sync::Arc::new(craft::host::Host::builder(app.host.app().clone()).i18n(crate::i18n::shared()).jobs(jobs.clone()).build());
+        jobs
+    }
+
+    fn runs(&self) -> usize {
+        self.runs.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// A color profile that arrives while a frame takes the check's result makes it stale: the Save Summary… press waits for
+/// a check with the profile, and the file holds that one's result.
+#[test]
+fn the_save_summary_button_checks_again_when_a_profile_arrives_with_the_result() {
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::the_save_summary_button_checks_again_when_a_profile_arrives_with_the_result") {
+        return;
+    }
+    use vectorcraft_color::cms;
+
+    for stale in [0, 1] {
+        let (mut app, written) = app();
+        let jobs = ArrivingProfiles::install(&mut app, stale, true);
+        save_panel(&mut app, |_| Some("/tmp/arriving-summary.txt".into()));
+        app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf"})).unwrap();
+        set_field(&app, "section", json!("summary"));
+        press(&mut app, "Save Summary…");
+        assert_eq!(jobs.held.count(), 1);
+        // With the Summary hidden, only the press asks for checks.
+        set_field(&app, "section", json!("general"));
+        // The pressed check goes stale, and the frame that replaces it runs the new one at once.
+        cms::register_icc(&cms::icc_bytes(cms::DISPLAY_P3).unwrap(), Some(format!("Before {stale} RGB"))).unwrap();
+        jobs.holding.store(false, std::sync::atomic::Ordering::SeqCst);
+        jobs.held.run_all();
+        pump(&mut app);
+        pump(&mut app);
+        assert_eq!((jobs.runs(), written.borrow().len()), (1 + stale, 1), "{stale} stale checks");
+    }
+}
+
+/// A color profile that arrives while `ui.pdfSummary.save` waits makes the check stale: the command checks again and
+/// writes the second result. It gives up with an error when every check goes stale.
+#[test]
+fn save_summary_checks_again_when_a_profile_arrives_during_the_wait() {
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::save_summary_checks_again_when_a_profile_arrives_during_the_wait") {
+        return;
+    }
+    for (stale, runs) in [(0, 1), (1, 2), (usize::MAX, MAX_CHECKS)] {
+        let (mut app, written) = app();
+        app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf"})).unwrap();
+        let jobs = ArrivingProfiles::install(&mut app, stale, false);
+        let saved = app.run(SAVE_SUMMARY, json!({"path": "/tmp/arriving-summary.txt"}));
+        assert_eq!(jobs.runs(), runs, "{stale} stale checks");
+        if stale == usize::MAX {
+            assert!(saved.unwrap_err().contains(CHECK_STOPPED));
+            assert!(written.borrow().is_empty(), "nothing stale is written");
+            assert!(summary(&app).contains(&worded(Err(CHECK_STOPPED))[0]), "the Summary says why: {}", summary(&app));
+        } else {
+            saved.unwrap();
+            assert_eq!(written.borrow().len(), 1);
+        }
+    }
+}
+
 /// A check canceled because a field changed, when the field is set back before the check ends: its result is
 /// dropped and the fields are checked again, so the Summary shows warnings, not the cancellation.
 #[test]
@@ -1597,6 +1729,9 @@ fn the_end_of_the_check_is_announced() {
         let ctx = app.ui_ctx.clone().expect("a test app has a window");
         let out = crate::testing::part_frame(app, &ctx, Default::default(), |app, ui| app.ui(ui));
         let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+        // The status node keeps an announcement for a fraction of a second: a frame later than that drops this one.
+        let later = egui::RawInput { time: Some(ctx.input(|i| i.time) + 1.0), ..Default::default() };
+        crate::testing::part_frame(app, &ctx, later, |app, ui| app.ui(ui));
         let announced =
             |message: &str| nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::Status && n.label().is_some_and(|l| l.contains(message)));
         (announced(start), announced(end), announced(WRONG_DOCUMENT) || announced(CHECK_STOPPED) || announced(missing_preset))
@@ -1621,6 +1756,38 @@ fn the_end_of_the_check_is_announced() {
             pump(&mut app);
         }
         assert!(status(&mut app).1, "the end of the check is announced (save: {save})");
+    }
+
+    // The outcome of a check that ends while another section shows is announced once, on the return to Summary.
+    for dropped in [false, true] {
+        let (mut app, _) = app();
+        let jobs = holding_jobs(&mut app);
+        app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf"})).unwrap();
+        set_field(&app, "section", json!("summary"));
+        pump(&mut app);
+        assert!(status(&mut app).0);
+        for section in ["general", "summary"] {
+            set_field(&app, "section", json!(section));
+            pump(&mut app);
+        }
+        assert_eq!(status(&mut app), (false, false, false), "the start of a running check is announced once");
+        set_field(&app, "section", json!("general"));
+        pump(&mut app);
+        if dropped {
+            jobs.drop_all();
+        } else {
+            jobs.run_all();
+        }
+        pump(&mut app);
+        assert_eq!(status(&mut app), (false, false, false), "nothing is announced while the Summary is hidden (dropped: {dropped})");
+        set_field(&app, "section", json!("summary"));
+        pump(&mut app);
+        assert_eq!(status(&mut app), (false, !dropped, dropped), "the outcome is announced on the return (dropped: {dropped})");
+        for section in ["general", "summary"] {
+            set_field(&app, "section", json!(section));
+            pump(&mut app);
+        }
+        assert_eq!(status(&mut app), (false, false, false), "the outcome is announced once (dropped: {dropped})");
     }
 
     // A check that another drawing cancels, or whose job is discarded, did not finish: the reason is announced instead.

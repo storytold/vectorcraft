@@ -72,11 +72,13 @@ pub(crate) struct SavePdfOpen {
     /// A Save Summary… press waiting for the check of its settings and document.
     save_summary_for: Option<PendingSummary>,
     shown_warnings: Vec<String>,
+    /// The start of a check was announced and its outcome was not, also while another section shows.
+    check_announced: bool,
     options: Value,
     /// Grows when the options or the active drawing change, so a value that comes back is still a change.
     option_generation: u64,
-    /// The drawing that was active when last looked at.
-    drawing: Option<u64>,
+    /// What [`active_drawing`] gave when last looked at.
+    drawing: (Option<u64>, u64),
     /// The flattener preset the dialog showed at the last pump: choosing another drops the Custom… options.
     flattener_preset: Option<String>,
 }
@@ -233,9 +235,10 @@ fn open_dialog(app: &mut VectorcraftApp, dialog: HostedPdfExport, job: Option<Sa
         stopped: None,
         save_summary_for: None,
         shown_warnings: Vec::new(),
+        check_announced: false,
         options: Value::Null,
         option_generation: 0,
-        drawing: app.session.active().map(|st| st.uid),
+        drawing: active_drawing(app),
         flattener_preset,
     });
     Ok(Value::Null)
@@ -326,9 +329,8 @@ fn drive(app: &mut VectorcraftApp, ctx: &egui::Context, open: &mut SavePdfOpen) 
     // Only Summary shows the document report, which generates a PDF in memory on a worker. Editing
     // options uses the widget's own settings and range checks; Export reports its actual write result.
     let settings = open.observe_dialog_options(filed.settings, filed.fields);
-    open.observe_drawing(app);
     if filed.ok.is_some() {
-        if !open.checking.as_ref().is_some_and(|checking| checking.source_lost) {
+        if !open.checking.as_ref().is_some_and(|checking| checking.drawing_left) {
             open.checking = None;
         }
         open.save_summary_for = None;
@@ -367,13 +369,13 @@ fn drive(app: &mut VectorcraftApp, ctx: &egui::Context, open: &mut SavePdfOpen) 
         (Vec::new(), None)
     };
     // A Save Summary… whose check has ended: a failed check refuses the write, as `ui.pdfSummary.save` does.
-    let finished = matches!(done, Some(Ok(())));
+    let outcome = done.as_ref().map(Result::is_ok);
     let save_summary = done.and_then(|done| open.save_summary_for.take().map(|pending| (pending, done)));
     let words = save_summary.is_some().then(|| app.host.words().set::<PdfExportWords>());
     let summary = dialogs.with(|host| {
         let d = host.get_mut_by_id::<HostedPdfExport>(id)?;
         show_presets(app, open, d);
-        show_warnings(open, d, warnings, finished, Some(ctx));
+        show_warnings(open, d, warnings, outcome, Some(ctx));
         words.as_ref().map(|words| d.summary_text(words))
     });
     if let Some((PendingSummary { scope, automated, .. }, done)) = save_summary {
@@ -405,6 +407,12 @@ fn drive(app: &mut VectorcraftApp, ctx: &egui::Context, open: &mut SavePdfOpen) 
     false
 }
 
+/// The active drawing, if any, with the session's count of switches, which changes when another drawing was active in
+/// between, even within one command.
+fn active_drawing(app: &VectorcraftApp) -> (Option<u64>, u64) {
+    (app.session.active().map(|st| st.uid), app.session.activations())
+}
+
 fn check_source(app: &VectorcraftApp, open: &SavePdfOpen) -> Result<(), String> {
     if let Some(job) = &open.job
         && app.session.active().map(|doc| doc.uid) != Some(job.document)
@@ -414,13 +422,10 @@ fn check_source(app: &VectorcraftApp, open: &SavePdfOpen) -> Result<(), String> 
     Ok(())
 }
 
+/// Record the active drawing, then say whether the Summary can be checked for it.
 fn summary_source(app: &VectorcraftApp, open: &mut SavePdfOpen) -> Result<(), String> {
-    check_source(app, open).inspect_err(|_| {
-        if let Some(checking) = &mut open.checking {
-            checking.source_lost = true;
-            checking.cancel.cancel();
-        }
-    })
+    open.observe_drawing(app);
+    check_source(app, open)
 }
 
 impl SavePdfOpen {
@@ -437,11 +442,16 @@ impl SavePdfOpen {
         }
     }
 
+    /// Another drawing was active since the last look: the running check is canceled, and the next one waits for it.
     fn observe_drawing(&mut self, app: &VectorcraftApp) {
-        let drawing = app.session.active().map(|st| st.uid);
+        let drawing = active_drawing(app);
         if self.drawing != drawing {
             self.drawing = drawing;
             self.option_generation = self.option_generation.wrapping_add(1);
+            if let Some(checking) = &mut self.checking {
+                checking.drawing_left = true;
+                checking.cancel.cancel();
+            }
         }
     }
 
@@ -463,8 +473,6 @@ pub(crate) fn observe(app: &mut VectorcraftApp) {
         open.observe_dialog_options(settings, fields);
     }
     open.observe_drawing(app);
-    // A refused source also cancels the running check.
-    let _ = summary_source(app, &mut open);
     app.save_pdf = Some(open);
 }
 
@@ -802,7 +810,8 @@ struct Checking {
     scope: ScopeHandle,
     result: mpsc::Receiver<Result<Vec<String>, String>>,
     cancel: CancelToken,
-    source_lost: bool,
+    /// Another drawing was active since the check started, which canceled it.
+    drawing_left: bool,
 }
 
 /// A Save Summary… press waiting for the check of its settings and document.
@@ -841,7 +850,8 @@ impl Drop for Checking {
 /// available fonts change, or the caller needs a scope with different read access. The export runs on a
 /// worker: `None` while it runs, unless `wait`, which waits for the current check. A stale check is canceled
 /// and its result dropped. The frame waits for it to end before starting another. A caller with `wait`
-/// can replace a stale worker at once, except after the Summary loses its source.
+/// can replace a stale worker at once, except after another drawing was active. `None` also when fonts or a
+/// color profile arrived before the result did: the next call checks again.
 fn check<'a>(
     app: &VectorcraftApp,
     open: &'a mut SavePdfOpen,
@@ -868,7 +878,7 @@ fn check<'a>(
                 if matches!(stale.result.try_recv(), Err(mpsc::TryRecvError::Empty)) {
                     return None;
                 }
-            } else if stale.source_lost {
+            } else if stale.drawing_left {
                 let _ = stale.result.recv();
             }
             // Dropping it cancels the worker and drops its receiver.
@@ -896,6 +906,13 @@ fn check<'a>(
                     return Some(Err(CHECK_STOPPED));
                 }
             }
+        }
+        if summary_key(app, open.option_generation, settings) != key {
+            open.checked = None;
+            if let Some(ctx) = &app.ui_ctx {
+                ctx.request_repaint();
+            }
+            return None;
         }
     }
     open.checked.as_ref().map(|(_, _, r)| r.as_ref().map(Vec::as_slice).map_err(String::as_str))
@@ -927,7 +944,7 @@ fn start_check(app: &VectorcraftApp, key: egui::Id, settings: &Value) -> Result<
         reply.send(warnings);
     };
     app.jobs().spawn("pdf-summary", Box::new(job));
-    Ok(Checking { key, scope, result, cancel: stop, source_lost: false })
+    Ok(Checking { key, scope, result, cancel: stop, drawing_left: false })
 }
 
 /// Wakes the dialog after the host runs or discards the queued job.
@@ -966,24 +983,28 @@ fn summary_key(app: &VectorcraftApp, option_generation: u64, settings: &Value) -
 }
 
 /// The pump runs after the dialog paints. Repaint when the next frame will show different warnings.
-/// Announce when the check starts, then announce its successful completion or the error shown in the Summary.
-fn show_warnings(open: &mut SavePdfOpen, dialog: &mut HostedPdfExport, warnings: Vec<String>, finished: bool, ctx: Option<&egui::Context>) {
-    if warnings != open.shown_warnings {
-        let checking = worded(Ok(&[CHECKING.to_string()]));
-        let announce_started = warnings == checking;
-        let announce_ended = open.shown_warnings == checking;
+/// Announce when the check starts, then once announce its `outcome`: its successful completion, or the error shown
+/// in the Summary. `None` while the check runs or the Summary is hidden.
+fn show_warnings(open: &mut SavePdfOpen, dialog: &mut HostedPdfExport, warnings: Vec<String>, outcome: Option<bool>, ctx: Option<&egui::Context>) {
+    let changed = warnings != open.shown_warnings;
+    if changed {
         dialog.set_host_warnings(warnings.clone());
         open.shown_warnings = warnings;
-        if let Some(ctx) = ctx {
-            if announce_started {
-                announce(ctx, tl!("Checking the document for the Summary."), Politeness::Polite);
-            } else if announce_ended && finished {
-                announce(ctx, tl!("The document check finished. The Summary lists its warnings."), Politeness::Polite);
-            } else if announce_ended && let Some(reason) = open.shown_warnings.first() {
-                announce(ctx, reason.as_str(), Politeness::Polite);
-            }
-            ctx.request_repaint();
+    }
+    let Some(ctx) = ctx else { return };
+    if changed && open.shown_warnings == worded(Ok(&[CHECKING.to_string()])) {
+        if !std::mem::replace(&mut open.check_announced, true) {
+            announce(ctx, tl!("Checking the document for the Summary."), Politeness::Polite);
         }
+    } else if let Some(succeeded) = outcome
+        && std::mem::take(&mut open.check_announced)
+    {
+        let error = open.shown_warnings.first().filter(|_| !succeeded);
+        let ended = error.map_or(tl!("The document check finished. The Summary lists its warnings."), String::as_str);
+        announce(ctx, ended, Politeness::Polite);
+    }
+    if changed {
+        ctx.request_repaint();
     }
 }
 
@@ -1028,6 +1049,21 @@ pub(crate) fn save_summary(app: &mut VectorcraftApp, p: &Value) -> Result<Value,
     write_summary(app, None, path, &text?)
 }
 
+/// How many checks [`check_now`] runs when the fonts or the color profiles keep changing during them.
+const MAX_CHECKS: usize = 4;
+
+/// The warnings of the document for `settings`, waiting for the check. A font scan or a color profile that arrives
+/// during the wait makes the result stale, so the document is laid out and checked again.
+fn check_now(app: &mut VectorcraftApp, open: &mut SavePdfOpen, settings: &Value) -> Result<Vec<String>, String> {
+    for _ in 0..MAX_CHECKS {
+        app.session.poll_fonts();
+        if let Some(checked) = check(app, open, settings, &ScopeHandle::capture(), true, false) {
+            return checked.map(<[String]>::to_vec).map_err(str::to_owned);
+        }
+    }
+    Err(CHECK_STOPPED.into())
+}
+
 /// The Summary text of the open dialog `open`, after the document check; the dialog shows the check's
 /// result, its error included.
 fn summary_of(app: &mut VectorcraftApp, open: &mut SavePdfOpen) -> Result<String, String> {
@@ -1037,18 +1073,16 @@ fn summary_of(app: &mut VectorcraftApp, open: &mut SavePdfOpen) -> Result<String
     let not_open = || NOT_OPEN.to_string();
     let (settings, fields) = dialogs.with(|host| host.get_by_id::<HostedPdfExport>(id).map(summary_dialog_fields)).ok_or_else(not_open)?;
     let settings = open.observe_dialog_options(settings, fields);
-    app.session.poll_fonts();
-    let checked = check(app, open, &settings, &ScopeHandle::capture(), true, false).ok_or(CHECK_STOPPED)?;
-    let warnings = worded(checked);
-    let checked = checked.map(|_| ()).map_err(str::to_owned);
-    let finished = checked.is_ok();
+    let checked = check_now(app, open, &settings);
+    let warnings = worded(checked.as_deref().map_err(String::as_str));
+    let outcome = Some(checked.is_ok());
     let words = app.host.words().set::<PdfExportWords>();
     dialogs
         .with(|host| {
             host.get_mut_by_id::<HostedPdfExport>(id).map(|d| {
                 show_presets(app, open, d);
-                show_warnings(open, d, warnings, finished, app.ui_ctx.as_ref());
-                checked.map(|()| d.summary_text(&words))
+                show_warnings(open, d, warnings, outcome, app.ui_ctx.as_ref());
+                checked.map(|_| d.summary_text(&words))
             })
         })
         .ok_or_else(not_open)?
