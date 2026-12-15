@@ -1155,6 +1155,49 @@ fn cut_bridges_refuse_protected_source_containers_before_grouping() {
 }
 
 #[test]
+fn cut_bridges_check_source_effects_before_regrouping() {
+    for (on_row, active) in [(false, true), (false, false), (true, true), (true, false)] {
+        let (mut s, cut) = setup();
+        let member = s.execute("shape.rectangle", &json!({"x": 10, "y": 5, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        let art = s.execute("shape.rectangle", &json!({"x": 100, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        let source = s
+            .edit("Add an effect to the cut's source group", |doc, selection| {
+                let source = group_nodes(doc, &[NodeId(cut), NodeId(member)])?;
+                let appearance = &mut doc.node_mut(source).unwrap().appearance;
+                let mut effect = effects::new_effect("path.offsetPath", &json!({"offset": 5.0})).unwrap();
+                if on_row {
+                    let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+                    stroke.opacity = if active { 1.0 } else { 0.0 };
+                    stroke.effects.push(effect);
+                    appearance.items.push(AppearanceItem::Stroke(stroke));
+                } else {
+                    effect.visible = active;
+                    appearance.effects.push(effect);
+                }
+                selection.set([NodeId(cut), NodeId(art)]);
+                Ok(source)
+            })
+            .unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let selection = s.doc().unwrap().selection.clone();
+        let steps = undo_steps(&s);
+        let params = json!({"cutId": cut, "columns": 2, "bridges": {"count": 4, "width": 2.25}});
+        let result = s.execute(CMD, &params);
+        if active {
+            assert!(result.expect_err("the source effect must protect the contour").to_string().contains("source container"));
+            assert_eq!(s.doc().unwrap().doc, before);
+            assert_eq!(s.doc().unwrap().selection, selection);
+            assert_eq!(undo_steps(&s), steps);
+        } else {
+            assert_eq!(result.unwrap()["count"], 2);
+            let doc = &s.doc().unwrap().doc;
+            assert!(!doc.ancestry(NodeId(cut)).unwrap().contains(&source));
+            assert_eq!(doc.parent_of(NodeId(member)), Some(source));
+        }
+    }
+}
+
+#[test]
 fn cut_bridges_check_the_parent_used_after_grouping() {
     use craft_geom::kurbo::BezPath;
 
@@ -1200,6 +1243,7 @@ fn cut_bridges_check_the_parent_used_after_grouping() {
         assert!(doc.ancestry(group).unwrap().contains(&destination));
         let children = doc.node(group).unwrap().children().unwrap();
         assert!(!children[0].path_data().unwrap().subpaths[0].closed);
+        assert!(children[0].appearance.has_drawn_stroke());
     }
     assert!(doc.node(source).unwrap().children().unwrap().is_empty());
 }
@@ -1254,6 +1298,59 @@ fn cut_bridges_sample_placed_gradient_opacity_at_the_gap_center() {
                 assert!(!span.closed);
             }
             assert_eq!(s.doc().unwrap().doc.node(cut).unwrap().appearance.stroke_paint(), paint);
+        }
+    }
+}
+
+#[test]
+fn cut_bridges_check_rasterized_gradient_coverage_at_the_gap_center() {
+    use craft_geom::kurbo::{BezPath, Point};
+    use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientMethod, GradientPaint, GradientStop};
+
+    for (kind, method, height) in [
+        (GradientKind::Diamond, GradientMethod::Classic, 1.0),
+        (GradientKind::Diamond, GradientMethod::Classic, 30.0),
+        (GradientKind::Conic, GradientMethod::Classic, 1.0),
+        (GradientKind::Linear, GradientMethod::Perceptual, 1.0),
+        (GradientKind::Linear, GradientMethod::Classic, 1.0),
+    ] {
+        let (mut s, cut) = setup();
+        let mut gradient = GradientPaint::new(Gradient {
+            kind,
+            method,
+            stops: [(0.0, 0.0), (0.001, 0.0), (0.002, 1.0), (1.0, 1.0)]
+                .map(|(offset, opacity)| GradientStop { opacity, ..GradientStop::new(offset, Color::BLACK) })
+                .to_vec(),
+            ..Gradient::default()
+        });
+        gradient.geom = Some(GradientGeom { start: Point::new(25.0, 0.0), end: Point::new(50.0, 0.0), aspect: 1.0, focal: None });
+        s.edit("Set a gradient stroke over a cut contour", |doc, _| {
+            let node = doc.node_mut(NodeId(cut)).unwrap();
+            *node.path_data_mut().unwrap() = PathData::from_bezpath(&BezPath::from_svg(&format!("M0 0H50V{height}H0Z")).unwrap());
+            node.appearance.items = vec![AppearanceItem::Stroke(StrokeLayer::new(Paint::Gradient(Box::new(gradient)), 3.0))];
+            Ok(())
+        })
+        .unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let result = s.execute(CMD, &json!({"bridges": {"count": 1, "width": 10.0, "placement": "extremes"}}));
+        if height == 1.0 && (kind != GradientKind::Linear || method != GradientMethod::Classic) {
+            assert!(result.expect_err("the retained gradient can paint the gap").to_string().contains("covers the center"));
+            assert_eq!(s.doc().unwrap().doc, before);
+        } else if kind == GradientKind::Diamond {
+            assert_eq!(result.unwrap()["count"], 1);
+            let node = s.doc().unwrap().doc.node(NodeId(cut)).unwrap();
+            assert!(node.appearance.painted_strokes().any(|stroke| stroke.paint == Paint::solid(Color::BLACK)));
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(s.doc().unwrap().doc, before);
+            s.edit("Add a solid cut stroke under the diamond", |doc, _| {
+                let items = &mut doc.node_mut(NodeId(cut)).unwrap().appearance.items;
+                items.insert(0, AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 1.0)));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(s.execute(CMD, &json!({"bridges": {"count": 1, "width": 10.0, "placement": "extremes"}})).unwrap()["count"], 1);
+        } else {
+            assert_eq!(result.unwrap()["count"], 1);
         }
     }
 }
@@ -1338,6 +1435,7 @@ fn cut_bridges_sample_inherited_gradients_in_a_copied_subtree() {
         let root = s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap();
         let owner = &root.children().unwrap()[0];
         let node = &owner.children().unwrap()[0];
+        assert!(node.appearance.items.is_empty(), "the inherited stroke is the only cut paint");
         let path = node.path_data().unwrap();
         let [span] = path.subpaths.as_slice() else { panic!("expected one retained span") };
         assert!(!span.closed);
@@ -1346,6 +1444,399 @@ fn cut_bridges_sample_inherited_gradients_in_a_copied_subtree() {
         let center = span.anchors.first().unwrap().p.midpoint(span.anchors.last().unwrap().p);
         let t = geom.param_at(gradient.gradient.kind, center) as f32;
         assert_eq!(gradient.gradient.sample_with(t, |a, _, _| *a).1, 0.0);
+    }
+}
+
+#[test]
+fn cut_bridges_use_the_destination_layers_stroke_before_falling_back() {
+    use vectorcraft_doc::Dash;
+
+    for (visible, dashed) in [(true, false), (false, false), (true, true)] {
+        let (mut s, cut) = setup();
+        let layer = s
+            .edit("Set the cut layer stroke", |doc, _| {
+                doc.node_mut(NodeId(cut)).unwrap().appearance.items.clear();
+                let layer = doc.add_layer(Some("Die Cut"));
+                let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 2.0);
+                stroke.visible = visible;
+                if dashed {
+                    stroke.dash = Some(Dash { pattern: vec![3.0, 2.0], ..Dash::default() });
+                }
+                doc.node_mut(layer).unwrap().appearance.items = vec![AppearanceItem::Stroke(stroke)];
+                Ok(layer)
+            })
+            .unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let result = s.execute(CMD, &json!({"cutId": cut, "cutLayer": "Die Cut", "columns": 2, "bridges": {"count": 4, "width": 2.25}}));
+        let doc = &s.doc().unwrap().doc;
+        if dashed {
+            assert!(result.expect_err("the destination stroke is dashed").to_string().contains("undashed strokes"));
+            assert_eq!(*doc, before);
+        } else {
+            let result = result.unwrap();
+            let [original, copy] = result["cutIds"].as_array().unwrap().as_slice() else { panic!("expected two cuts") };
+            assert_eq!(original.as_u64(), Some(cut));
+            assert_ne!(original, copy);
+            for id in [original, copy] {
+                let id = NodeId(id.as_u64().unwrap());
+                assert_eq!(doc.parent_of(id), Some(layer));
+                assert_eq!(doc.node(id).unwrap().appearance.has_drawn_stroke(), !visible);
+            }
+        }
+    }
+}
+
+#[test]
+fn cut_bridges_refuse_unverified_gradient_cut_paint() {
+    use vectorcraft_color::{Gradient, GradientPaint, GradientStop};
+    use vectorcraft_doc::FillLayer;
+
+    for (owner, left, expect_visible) in [
+        ("destination", -200.0, false),
+        ("destination", -55.0, false),
+        ("destination", 100.0, true),
+        ("local", -200.0, false),
+        ("fallback", -200.0, false),
+    ] {
+        let (mut s, cut) = setup();
+        s.edit("Place the visible part of the gradient away from the cuts", |doc, _| {
+            let mut gradient = GradientPaint::new(Gradient {
+                stops: vec![GradientStop::new(0.0, Color::BLACK), GradientStop { opacity: 0.0, ..GradientStop::new(1.0, Color::BLACK) }],
+                ..Gradient::default()
+            });
+            gradient.pin(Rect::new(left, 0.0, left + 100.0, 30.0));
+            let paint = Paint::Gradient(Box::new(gradient));
+            let layer = doc.add_layer(Some("Die Cut"));
+            let node = doc.node_mut(NodeId(cut)).unwrap();
+            node.appearance.items.clear();
+            node.appearance.items.push(AppearanceItem::Fill(FillLayer::new(if owner == "fallback" {
+                paint.clone()
+            } else {
+                Paint::solid(Color::BLACK)
+            })));
+            if owner != "fallback" {
+                let id = if owner == "destination" { layer } else { NodeId(cut) };
+                doc.node_mut(id).unwrap().appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(paint, 2.0)));
+            }
+            Ok(())
+        })
+        .unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let params = json!({"cutId": cut, "cutLayer": "Die Cut", "columns": 2, "bridges": {"count": 4, "width": 2.25}});
+        let result = s.execute(CMD, &params);
+        if expect_visible {
+            let result = result.unwrap();
+            for id in result["cutIds"].as_array().unwrap() {
+                let node = s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap();
+                assert!(node.appearance.items.is_empty(), "the inherited gradient supplies cut paint");
+            }
+        } else {
+            let err = result.expect_err("the only gradient cannot be confirmed to paint the retained cuts");
+            assert!(err.to_string().contains("cannot verify paint"), "{owner} at {left}: {err}");
+            assert_eq!(s.doc().unwrap().doc, before);
+        }
+    }
+}
+
+#[test]
+fn cut_bridges_fall_back_when_a_pattern_misses_its_cut() {
+    use vectorcraft_doc::{FillLayer, PatternDef};
+
+    for owner in ["destination", "local", "fallback"] {
+        let (mut s, cut) = setup();
+        let cut = NodeId(cut);
+        s.edit("Place pattern marks away from the contour", |doc, _| {
+            let mut mark = doc.node(cut).unwrap().clone();
+            mark.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)))];
+            let mut tile = PatternDef::new("Sparse", vec![Arc::new(doc.reid(&mark))]);
+            tile.tile = Rect::new(0.0, 0.0, 200.0, 100.0);
+            doc.patterns.push(tile);
+            let layer = doc.add_layer(Some("Die Cut"));
+            let paint = Paint::Pattern { pattern: "Sparse".into(), xf: Affine::translate((0.0, 50.0)) };
+            doc.node_mut(cut).unwrap().appearance.items.clear();
+            let target = if owner == "destination" { layer } else { cut };
+            doc.node_mut(target).unwrap().appearance.items = vec![if owner == "fallback" {
+                AppearanceItem::Fill(FillLayer::new(paint))
+            } else {
+                AppearanceItem::Stroke(StrokeLayer::new(paint, 2.0))
+            }];
+            Ok(())
+        })
+        .unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let params = json!({"cutId": cut, "cutLayer": "Die Cut", "columns": 2, "bridges": {"count": 4, "width": 2.25}});
+        let result = s.execute(CMD, &params);
+        if owner == "fallback" {
+            let err = result.expect_err("the replacement stroke uses the same sparse pattern");
+            assert!(err.to_string().contains("cannot verify paint"), "{owner}: {err}");
+            assert_eq!(s.doc().unwrap().doc, before);
+        } else {
+            assert_solid_bridge_fallback(&s, cut.0, result.unwrap());
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        let mut params = params;
+        params["cutStroke"] = json!({"color": "#ff00ff"});
+        assert_eq!(s.execute(CMD, &params).unwrap()["cutIds"].as_array().unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn cut_bridges_fall_back_when_rasterized_stroke_alpha_can_round_to_zero() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop};
+    use vectorcraft_doc::FillLayer;
+
+    for (owner, kind, method, [min_alpha, max_alpha], expect_visible) in [
+        ("destination", GradientKind::Linear, GradientMethod::Perceptual, [0.0, 0.001], false),
+        ("local", GradientKind::Linear, GradientMethod::Perceptual, [0.0005, 0.001], false),
+        ("fallback", GradientKind::Linear, GradientMethod::Perceptual, [0.0005, 0.001], false),
+        ("destination", GradientKind::Conic, GradientMethod::Classic, [0.0005, 0.001], false),
+        ("destination", GradientKind::Diamond, GradientMethod::Classic, [0.0005, 0.001], false),
+        ("local", GradientKind::Freeform, GradientMethod::Classic, [0.0005, 0.001], false),
+        ("destination", GradientKind::Linear, GradientMethod::Perceptual, [0.2, 0.5], true),
+    ] {
+        let (mut s, cut) = setup();
+        let cut = NodeId(cut);
+        s.edit("Set the cut gradient and its stop opacities", |doc, _| {
+            let mut gradient = GradientPaint::new(Gradient {
+                kind,
+                method,
+                stops: [(0.0, min_alpha), (1.0, max_alpha)]
+                    .map(|(offset, opacity)| GradientStop { opacity, ..GradientStop::new(offset, Color::BLACK) })
+                    .to_vec(),
+                ..Gradient::default()
+            });
+            gradient.pin(Rect::new(0.0, 0.0, 50.0, 30.0));
+            let paint = Paint::Gradient(Box::new(gradient));
+            let layer = doc.add_layer(Some("Die Cut"));
+            doc.node_mut(cut).unwrap().appearance.items.clear();
+            let target = if owner == "destination" { layer } else { cut };
+            doc.node_mut(target).unwrap().appearance.items = vec![if owner == "fallback" {
+                AppearanceItem::Fill(FillLayer::new(paint))
+            } else {
+                AppearanceItem::Stroke(StrokeLayer::new(paint, 2.0))
+            }];
+            Ok(())
+        })
+        .unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let params = json!({"cutId": cut, "cutLayer": "Die Cut", "columns": 2, "bridges": {"count": 4, "width": 2.25}});
+        let result = s.execute(CMD, &params);
+        let doc = &s.doc().unwrap().doc;
+        if expect_visible {
+            let result = result.unwrap();
+            let ids = result["cutIds"].as_array().unwrap();
+            assert_eq!(ids.len(), 2);
+            for id in ids {
+                assert!(doc.node(NodeId(id.as_u64().unwrap())).unwrap().appearance.items.is_empty());
+            }
+        } else if owner == "fallback" {
+            let err = result.expect_err("the replacement stroke uses the same near-transparent gradient");
+            assert!(err.to_string().contains("cannot verify paint"), "{owner} {kind:?}: {err}");
+            assert_eq!(*doc, before);
+        } else {
+            assert_solid_bridge_fallback(&s, cut.0, result.unwrap());
+        }
+    }
+}
+
+fn assert_solid_bridge_fallback(s: &Session, cut: u64, result: serde_json::Value) {
+    let [original, copy] = result["cutIds"].as_array().unwrap().as_slice() else { panic!("expected two cuts") };
+    assert_eq!(original.as_u64(), Some(cut));
+    assert_ne!(original, copy);
+    for id in [original, copy] {
+        let node = s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap();
+        assert!(node.appearance.painted_strokes().any(|stroke| stroke.paint == Paint::solid(Color::BLACK)));
+    }
+}
+
+thread_local! {
+    pub(super) static STROKE_ROW_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn cut_color_resolves_the_stroke_row_once_for_rotated_and_translated_cells() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+
+    let (mut s, cut) = setup();
+    let gradient = Gradient::new(
+        GradientKind::Freeform,
+        [(0.0, 0.0), (0.05, 1.0), (0.1, 0.0), (1.0, 0.0)]
+            .map(|(offset, opacity)| GradientStop { opacity, ..GradientStop::new(offset, Color::BLACK) })
+            .to_vec(),
+    );
+    let clear = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+    s.edit("Stack an automatic freeform stroke whose generated points are transparent", |doc, _| {
+        let node = doc.node_mut(NodeId(cut)).unwrap();
+        node.appearance.items = vec![
+            AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 1.0)),
+            AppearanceItem::Stroke(StrokeLayer::new(clear.clone(), 2.0)),
+        ];
+        Ok(())
+    })
+    .unwrap();
+    STROKE_ROW_LOOKUPS.set(0);
+    let result =
+        s.execute(CMD, &json!({"cutId": cut, "cutLayer": "Die Cut", "cutStroke": {"color": "#ff00ff"}, "columns": 5, "rotate": "columns"})).unwrap();
+    assert_eq!(result["cutIds"].as_array().unwrap().len(), 5);
+    assert_eq!(STROKE_ROW_LOOKUPS.get(), 1);
+    for id in result["cutIds"].as_array().unwrap() {
+        let cut = s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap();
+        let strokes: Vec<_> = cut.appearance.painted_strokes().collect();
+        let [solid, freeform] = strokes.as_slice() else { panic!("expected two strokes") };
+        assert_eq!(solid.paint.color().unwrap().to_hex(), "#ff00ff");
+        assert!(matches!(&freeform.paint, Paint::Gradient(_)));
+    }
+}
+
+#[test]
+fn cut_bridges_use_fallback_for_an_empty_destination_pattern() {
+    use vectorcraft_doc::{Dash, FillLayer, PatternDef};
+
+    let cases = [
+        ("empty", false),
+        ("visible", false),
+        ("visible", true),
+        ("hidden", false),
+        ("transparent", false),
+        ("unpainted", false),
+        ("nested empty", false),
+        ("missing", false),
+        ("missing", true),
+    ];
+    for (tile_kind, dashed) in cases {
+        let (mut s, cut) = setup();
+        let fallback = Paint::solid(Color::gray(0.6));
+        let layer = s
+            .edit("Set a patterned destination stroke", |doc, _| {
+                let node = doc.node_mut(NodeId(cut)).unwrap();
+                node.appearance = vectorcraft_doc::Appearance::basic(fallback.clone(), Paint::None, 0.0).into();
+                let mut tile = node.clone();
+                if tile_kind == "unpainted" {
+                    tile.appearance.items.clear();
+                }
+                if tile_kind == "nested empty" {
+                    doc.patterns.push(PatternDef::new("Inner", vec![]));
+                    tile.appearance.items =
+                        vec![AppearanceItem::Fill(FillLayer::new(Paint::Pattern { pattern: "Inner".into(), xf: Affine::IDENTITY }))];
+                }
+                tile.visible = tile_kind != "hidden";
+                tile.opacity = if tile_kind == "transparent" { 0.0 } else { 1.0 };
+                let art = match tile_kind {
+                    "empty" | "missing" => vec![],
+                    "hidden" | "transparent" | "unpainted" => {
+                        let group = Node::group(NodeId(0), vec![Arc::new(tile)]);
+                        vec![Arc::new(doc.reid(&group))]
+                    }
+                    _ => vec![Arc::new(doc.reid(&tile))],
+                };
+                if tile_kind != "missing" {
+                    doc.patterns.push(PatternDef::new("Tile", art));
+                }
+                let pattern = Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY };
+                let layer = doc.add_layer(Some("Die Cut"));
+                let mut stroke = StrokeLayer::new(pattern, 2.0);
+                if dashed {
+                    stroke.dash = Some(Dash { pattern: vec![3.0, 2.0], ..Dash::default() });
+                }
+                doc.node_mut(layer).unwrap().appearance.items = vec![AppearanceItem::Stroke(stroke)];
+                Ok(layer)
+            })
+            .unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let result = s.execute(CMD, &json!({"cutId": cut, "cutLayer": "Die Cut", "columns": 2, "bridges": {"count": 4, "width": 2.25}}));
+        let doc = &s.doc().unwrap().doc;
+        if dashed {
+            assert!(result.unwrap_err().to_string().contains("undashed strokes"));
+            assert_eq!(*doc, before);
+            continue;
+        }
+        let result = result.unwrap();
+        let [original, copy] = result["cutIds"].as_array().unwrap().as_slice() else { panic!("expected two cuts") };
+        assert_eq!(original.as_u64(), Some(cut));
+        assert_ne!(original, copy);
+        let exported = vectorcraft_svg::import(&vectorcraft_svg::export(doc, &Default::default())).unwrap();
+        for id in [original, copy] {
+            let id = NodeId(id.as_u64().unwrap());
+            assert_eq!(doc.parent_of(id), Some(layer));
+            let node = doc.node(id).unwrap();
+            assert!(node.path_data().unwrap().subpaths.iter().all(|span| !span.closed));
+            let b = node.geometric_bounds().unwrap();
+            let kept_edge = Rect::new(b.x0 + 10.0, b.y0, b.x0 + 16.0, b.y0 + 1.0);
+            let image = vectorcraft_render::Renderer::new().render_region(&exported, kept_edge, 4.0, false);
+            assert!(image.pixels.as_chunks::<4>().0.iter().any(|px| px[3] > 0), "{tile_kind}: exported cut {id:?} has no visible stroke");
+            assert_eq!(node.appearance.stroke_paint(), fallback, "{tile_kind}");
+        }
+    }
+}
+
+#[test]
+fn cut_bridges_skip_empty_patterns_when_choosing_paint() {
+    use vectorcraft_doc::{Dash, FillLayer, PatternDef};
+
+    let gray = Paint::solid(Color::gray(0.6));
+    for (lower, expected) in [(gray.clone(), gray), (Paint::None, Paint::solid(Color::BLACK))] {
+        let (mut s, cut) = setup();
+        s.edit("Use an unpainted tile in local and inherited appearance rows", |doc, _| {
+            doc.patterns.push(PatternDef::new("Tile", vec![]));
+            let pattern = Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY };
+            let mut stroke = StrokeLayer::new(pattern.clone(), 2.0);
+            stroke.dash = Some(Dash { pattern: vec![3.0, 2.0], ..Dash::default() });
+            let parent = doc.parent_of(NodeId(cut)).unwrap();
+            doc.node_mut(parent).unwrap().appearance.items.push(AppearanceItem::Fill(FillLayer::new(pattern.clone())));
+            doc.node_mut(NodeId(cut)).unwrap().appearance.items = vec![
+                AppearanceItem::Fill(FillLayer::new(lower.clone())),
+                AppearanceItem::Fill(FillLayer::new(pattern)),
+                AppearanceItem::Fill(FillLayer::new(Paint::Pattern { pattern: "Missing".into(), xf: Affine::IDENTITY })),
+                AppearanceItem::Stroke(stroke),
+            ];
+            Ok(())
+        })
+        .unwrap();
+        let params = json!({"bridges": {"count": 4, "width": 2.25}});
+        s.execute(CMD, &params).unwrap();
+        let node = s.doc().unwrap().doc.node(NodeId(cut)).unwrap();
+        assert_eq!(node.appearance.stroke_paint(), expected);
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.edit("Give the patterned stroke a brush with its own artwork", |doc, _| {
+            let stroke = doc.node_mut(NodeId(cut)).unwrap().appearance.stroke_mut().unwrap();
+            stroke.brush = Some("Leaves".into());
+            stroke.dash = None;
+            Ok(())
+        })
+        .unwrap();
+        assert!(s.execute(CMD, &params).unwrap_err().to_string().contains("without brushes or arrowheads"));
+    }
+}
+
+#[test]
+fn cut_color_skips_an_empty_pattern_stroke() {
+    use vectorcraft_doc::{Dash, PatternDef};
+
+    for bridges in [false, true] {
+        let (mut s, cut) = setup();
+        let pattern = Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY };
+        s.edit("Put an empty patterned stroke above the solid stroke", |doc, _| {
+            doc.patterns.push(PatternDef::new("Tile", vec![]));
+            let mut stroke = StrokeLayer::new(pattern.clone(), 2.0);
+            stroke.dash = Some(Dash { pattern: vec![3.0, 2.0], ..Dash::default() });
+            doc.node_mut(NodeId(cut)).unwrap().appearance.items =
+                vec![AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 1.0)), AppearanceItem::Stroke(stroke)];
+            Ok(())
+        })
+        .unwrap();
+        let mut params = json!({"cutId": cut, "cutLayer": "Die Cut", "cutStroke": {"color": "#ff00ff"}, "columns": 2, "rotate": "columns"});
+        if bridges {
+            params["bridges"] = json!({"count": 4, "width": 2.25});
+        }
+        let result = s.execute(CMD, &params).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        for id in result["cutIds"].as_array().unwrap() {
+            let node = doc.node(NodeId(id.as_u64().unwrap())).unwrap();
+            let strokes: Vec<_> = node.appearance.painted_strokes().collect();
+            let [solid, patterned] = strokes.as_slice() else { panic!("expected two stroke rows") };
+            assert_eq!(solid.paint.color().unwrap().to_hex(), "#ff00ff");
+            assert_eq!(patterned.paint, pattern);
+        }
     }
 }
 

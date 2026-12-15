@@ -11643,14 +11643,21 @@ To leave uncut bridges, pass `bridges` with `width` measured in points along the
 `placement: "even"` spaces bridges evenly around the contour. `placement: "extremes"` starts with up to four
 positions at the top, bottom, left, and right, then divides the intervals as needed.
 Specify a single closed cut path with `cutId`, or select it on its own. The command opens the path and removes its
-fills. If the path has no drawn stroke, it uses the topmost drawn fill's paint for a new stroke, or black if there
-is no drawn fill. The command skips strokes with no painted reach and fully transparent gradients when
-choosing bridge paint. A gradient used for the new stroke must already have a fixed placement. Drawn strokes
-must be centered and undashed, with constant width. The command rejects caps that touch each other or the
-neighboring stroke across a gap, as well as stroke bodies and projecting caps that paint a gap's center.
-The cut must start outside clipped, masked, and live containers. The command checks inherited paint from the
-cut's final ancestry after grouping or on the destination cut layer. The center check accounts for transparent
-areas in placed stop gradients on the cut and in inherited gradients whose placement stays aligned with the cut.
+fills. Without `cutStroke`, if neither the cut nor its final containers supply a stroke that paints in export, the
+command uses the topmost drawn fill's paint for a new stroke, or black if none is usable. It skips plain strokes with
+no painted reach, fully transparent gradients, missing patterns, and tiles that are empty or contain only hidden,
+transparent, or unpainted art. The gray canvas placeholder for a missing pattern still counts in gap coverage. A gradient
+used for the new stroke must already have a fixed placement. Drawn strokes must be centered and undashed, with
+constant width. Brushes can draw their own artwork and are refused. The command rejects caps that touch each
+other or the neighboring stroke across a gap, as well as stroke bodies and projecting caps that paint a gap's center.
+The cut must start outside clipped, masked, and live containers and containers with active geometry-changing
+effects. The command checks inherited paint from the cut's final ancestry after grouping or on the destination
+cut layer. For placed linear and radial gradients with Classic interpolation that stay aligned with the cut,
+the center check can account for transparent stops. The command checks stroke geometry for gradients that
+may be rasterized because raster sampling can paint across a transparent point. The command checks
+vector gradients with transparent stops on each retained contour when they supply the only candidate paint.
+If the only strokes use painted patterns, freeform gradients, or rasterized gradients whose alpha may round
+to zero, the command adds a fallback stroke. Use a solid `cutStroke` on a cut layer when the existing paint cannot establish coverage.
 Stroke coverage that is too complex to check is refused. Global Edit must be off.
 
 ```json

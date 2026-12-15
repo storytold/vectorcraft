@@ -7,13 +7,15 @@ use craft_geom::PathData;
 use craft_geom::bez::{has_length, subpaths, tangent};
 use craft_geom::kurbo::{self, Affine, BezPath, ParamCurve, ParamCurveArclen, ParamCurveExtrema, PathSeg, Point, Rect, Vec2};
 use vectorcraft_color::{Color, GradientKind, GradientPaint, Paint};
-use vectorcraft_doc::{AppearanceItem, Dash, LineCap, LineJoin, Node, StrokeAlign, StrokeGradientMode, StrokeLayer, WidthProfile};
+use vectorcraft_doc::{
+    AppearanceItem, Dash, Document, LineCap, LineJoin, Node, NodeKind, StrokeAlign, StrokeGradientMode, StrokeLayer, WidthProfile,
+};
 use vectorcraft_render::effects::{
     draws_effects,
     stroke::{line_outline, round_cap_support},
 };
 
-use super::{DEFAULT_CUT_STROKE_WIDTH, stroke_has_geometry};
+use super::DEFAULT_CUT_STROKE_WIDTH;
 
 const ACCURACY: f64 = 1e-6;
 const MAX_BRIDGES: usize = 512;
@@ -34,21 +36,72 @@ pub(super) struct StrokeEnd<'a> {
     miter_limit: f64,
     profiled: bool,
     center_gradient: Option<&'a GradientPaint>,
+    cut_paint: CutPaint<'a>,
 }
 
-/// Validate paint that survives opening the contour, including any stroke that replaces its fill.
+enum CutPaint<'a> {
+    Absent,
+    Present,
+    Gradient { paint: &'a GradientPaint, follows_cut: bool },
+    Unverified,
+}
+
+impl<'a> CutPaint<'a> {
+    fn new(doc: &Document, paint: &'a Paint, path_gradient: bool, follows_cut: bool) -> Self {
+        match paint {
+            // Tile art can miss the stroke after placement. Keep checking the stroke for
+            // gap coverage, but require independent evidence that the retained cut is painted.
+            Paint::Pattern { pattern, .. } => {
+                if PatternPaint::new(doc, false).can_draw(pattern, 0) {
+                    Self::Unverified
+                } else {
+                    Self::Absent
+                }
+            }
+            Paint::Gradient(g) if !path_gradient => {
+                if g.gradient.kind == GradientKind::Freeform {
+                    Self::Unverified
+                } else if g.draws_as_pixels(false) || matches!(g.gradient.kind, GradientKind::Conic | GradientKind::Diamond) {
+                    // SVG can rasterize these even with Classic interpolation. Every sample
+                    // must round to nonzero RGBA8 alpha for coverage to be independent of the grid.
+                    if g.gradient.stops.iter().all(|stop| stop.opacity > 0.5 / 255.0) { Self::Present } else { Self::Unverified }
+                } else if gradient_has_transparency(g) {
+                    Self::Gradient { paint: g, follows_cut }
+                } else {
+                    Self::Present
+                }
+            }
+            _ => Self::Present,
+        }
+    }
+}
+
+fn gradient_has_transparency(g: &GradientPaint) -> bool {
+    if g.gradient.kind == GradientKind::Freeform
+        && let Some(points) = g.freeform.as_ref().filter(|f| !f.points.is_empty())
+    {
+        return points.points.iter().any(|point| point.opacity <= 0.0);
+    }
+    g.gradient.stops.iter().any(|stop| stop.opacity <= 0.0)
+}
+
+fn drawn_fills<'a>(doc: &Document, node: &'a Node) -> impl Iterator<Item = &'a Paint> {
+    node.appearance.items.iter().rev().filter_map(move |item| match item {
+        AppearanceItem::Fill(fill) if fill.visible && fill.opacity > 0.0 && paint_can_draw(doc, &fill.paint, false) => Some(&fill.paint),
+        _ => None,
+    })
+}
+
+/// Validate paint that survives opening the contour, recording canvas and export coverage.
 pub(super) fn collect_stroke_ends<'a>(
+    doc: &Document,
     node: &'a Node,
     remove_fills: bool,
     paint_follows_cut: bool,
     ends: &mut Vec<StrokeEnd<'a>>,
-) -> Result<Option<StrokeLayer>, &'static str> {
+) -> Result<(), &'static str> {
     let appearance = &node.appearance;
-    let top_fill = appearance.items.iter().rev().find_map(|item| match item {
-        AppearanceItem::Fill(fill) if fill.visible && fill.opacity > 0.0 && paint_can_draw(&fill.paint, false) => Some(&fill.paint),
-        _ => None,
-    });
-    if !remove_fills && top_fill.is_some() {
+    if !remove_fills && drawn_fills(doc, node).next().is_some() {
         return Err("bridges cannot have an inherited fill");
     }
     // A surviving paint row can draw effects even when its source paint contributes no pixels.
@@ -60,51 +113,211 @@ pub(super) fn collect_stroke_ends<'a>(
     {
         return Err("bridges need a cut path without live effects");
     }
-    let strokes = appearance
-        .painted_strokes()
-        .filter(|stroke| stroke.opacity > 0.0 && stroke_has_geometry(stroke) && paint_can_draw(&stroke.paint, stroke.path_gradient().is_some()));
-    let previous_ends = ends.len();
+    let strokes = appearance.painted_strokes().filter(|stroke| stroke_can_draw(doc, remove_fills.then_some(node), stroke));
     for stroke in strokes {
-        let gradient = paint_follows_cut && stroke.path_gradient().is_none();
-        ends.push(stroke_end(stroke, gradient.then(|| center_gradient(&stroke.paint)).flatten())?);
+        let path_gradient = stroke.path_gradient().is_some();
+        let center = (paint_follows_cut && !path_gradient).then(|| center_gradient(&stroke.paint)).flatten();
+        let paint = CutPaint::new(doc, &stroke.paint, path_gradient, paint_follows_cut);
+        let end = stroke_end(stroke, center, paint)?;
+        if end.left > 0.0 || end.right > 0.0 {
+            ends.push(end);
+        }
     }
-    if remove_fills && ends.len() == previous_ends {
-        let paint = top_fill.cloned().unwrap_or_else(|| Paint::solid(Color::BLACK));
-        let stroke = StrokeLayer::new(paint, DEFAULT_CUT_STROKE_WIDTH);
-        ends.push(stroke_end(&stroke, top_fill.and_then(center_gradient))?);
-        return Ok(Some(stroke));
-    }
-    Ok(None)
+    Ok(())
 }
 
-fn paint_can_draw(paint: &Paint, path_gradient: bool) -> bool {
-    match paint {
-        Paint::None => false,
-        Paint::Gradient(g) => {
-            let freeform = g.gradient.kind == GradientKind::Freeform;
-            if freeform && let Some(f) = g.freeform.as_ref().filter(|f| !f.points.is_empty()) {
-                return f.points.iter().any(|point| point.opacity > 0.0);
-            }
-            // Automatic freeform points and along/across slices sample opaque black without
-            // stops. A stop-based fill or within-stroke gradient draws nothing in that case.
-            let stops = &g.gradient.stops;
-            (stops.is_empty() && (freeform || path_gradient)) || stops.iter().any(|stop| stop.opacity > 0.0)
-        }
-        Paint::Solid { .. } | Paint::Pattern { .. } => true,
+pub(super) fn has_candidate_paint(ends: &[StrokeEnd<'_>]) -> bool {
+    ends.iter().any(|end| matches!(end.cut_paint, CutPaint::Present | CutPaint::Gradient { .. }))
+}
+
+/// Verify coverage on each retained cut. Only vector gradients can use interior point
+/// probes here, since a raster grid may miss or quantize away those samples.
+pub(super) fn verify_cut_paint(open: &PathData, ends: &[StrokeEnd<'_>], placements: impl Iterator<Item = Affine>) -> Result<(), &'static str> {
+    if ends.iter().any(|end| matches!(end.cut_paint, CutPaint::Present)) {
+        return Ok(());
     }
+    let mut fixed = Vec::new();
+    let mut checks = PaintChecks(MAX_PAINT_CHECKS);
+    let path = open.to_bezpath();
+    let mut paints = |g: &GradientPaint, place: Affine| -> Result<bool, &'static str> {
+        for seg in path.segments() {
+            for t in [0.25, 0.5, 0.75] {
+                checks.spend(g.gradient.stops.len().max(1))?;
+                if gradient_opacity_at(g, place * seg.eval(t)).is_some_and(|opacity| opacity > 0.0) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    };
+    for end in ends {
+        if let CutPaint::Gradient { paint, follows_cut } = end.cut_paint {
+            if follows_cut {
+                if paints(paint, Affine::IDENTITY)? {
+                    return Ok(());
+                }
+            } else {
+                fixed.push(paint);
+            }
+        }
+    }
+    for place in placements {
+        let mut visible = false;
+        for gradient in &fixed {
+            if paints(gradient, place)? {
+                visible = true;
+                break;
+            }
+        }
+        if !visible {
+            return Err("cannot verify paint on every retained cut");
+        }
+    }
+    Ok(())
+}
+
+/// Validate and add the replacement stroke after all surviving strokes have been checked.
+pub(super) fn add_fallback_stroke<'a>(doc: &Document, node: &'a Node, ends: &mut Vec<StrokeEnd<'a>>) -> Result<StrokeLayer, &'static str> {
+    let fill = drawn_fills(doc, node)
+        .map(|paint| (paint, CutPaint::new(doc, paint, false, true)))
+        .find(|(_, cut_paint)| !matches!(cut_paint, CutPaint::Absent));
+    let (top_fill, cut_paint) = fill.map_or((None, CutPaint::Present), |(paint, cut_paint)| (Some(paint), cut_paint));
+    let paint = top_fill.cloned().unwrap_or_else(|| Paint::solid(Color::BLACK));
+    let stroke = StrokeLayer::new(paint, DEFAULT_CUT_STROKE_WIDTH);
+    ends.push(stroke_end(&stroke, top_fill.and_then(center_gradient), cut_paint)?);
+    Ok(stroke)
+}
+
+pub(super) fn stroke_can_draw(doc: &Document, owner: Option<&Node>, stroke: &StrokeLayer) -> bool {
+    PatternPaint::new(doc, true).stroke_can_draw(owner, stroke, 0)
+}
+
+fn paint_can_draw(doc: &Document, paint: &Paint, path_gradient: bool) -> bool {
+    PatternPaint::new(doc, true).paint_can_draw(paint, path_gradient, 0)
+}
+
+struct PatternPaint<'a> {
+    doc: &'a Document,
+    canvas: bool,
+    tiles: HashMap<(&'a str, usize), bool>,
+}
+
+impl<'a> PatternPaint<'a> {
+    fn new(doc: &'a Document, canvas: bool) -> Self {
+        Self { doc, canvas, tiles: HashMap::new() }
+    }
+
+    fn stroke_can_draw(&mut self, owner: Option<&Node>, stroke: &StrokeLayer, depth: usize) -> bool {
+        stroke.visible
+            && stroke.opacity > 0.0
+            && stroke.width > 0.0
+            && if stroke.brush.is_some() {
+                // A brush can draw its own artwork even when the stroke paint is transparent.
+                !stroke.paint.is_none()
+            } else {
+                stroke.reach() > 0.0
+                    && self.paint_can_draw(&stroke.paint, stroke.path_gradient().is_some(), depth)
+                    && freeform_stroke_can_draw(owner, stroke)
+            }
+    }
+
+    fn paint_can_draw(&mut self, paint: &Paint, path_gradient: bool, depth: usize) -> bool {
+        match paint {
+            Paint::None => false,
+            Paint::Gradient(g) => {
+                let freeform = g.gradient.kind == GradientKind::Freeform;
+                if freeform && let Some(f) = g.freeform.as_ref().filter(|f| !f.points.is_empty()) {
+                    return f.points.iter().any(|point| point.opacity > 0.0);
+                }
+                // Automatic freeform points and along/across slices sample opaque black without
+                // stops. A stop-based fill or within-stroke gradient draws nothing in that case.
+                let stops = &g.gradient.stops;
+                (stops.is_empty() && (freeform || path_gradient)) || stops.iter().any(|stop| stop.opacity > 0.0)
+            }
+            Paint::Pattern { pattern, .. } => self.can_draw(pattern, depth),
+            Paint::Solid { .. } => true,
+        }
+    }
+
+    fn can_draw(&mut self, name: &str, depth: usize) -> bool {
+        let Some(def) = self.doc.pattern(name) else { return self.canvas };
+        if def.art.is_empty() {
+            return false;
+        }
+        // The canvas uses a placeholder beyond its tile renderer's nesting limit. SVG
+        // omits paint beyond its own limit. Both also bound cyclic pattern references.
+        if depth >= if self.canvas { 3 } else { 5 } {
+            return self.canvas;
+        }
+        let key = (def.name.as_str(), depth);
+        if let Some(&draws) = self.tiles.get(&key) {
+            return draws;
+        }
+        let draws = def.art.iter().any(|node| self.tile_art_can_draw(node, depth + 1, false));
+        self.tiles.insert(key, draws);
+        draws
+    }
+
+    fn tile_art_can_draw(&mut self, node: &Node, depth: usize, inherited_paint: bool) -> bool {
+        if !node.visible || node.opacity <= 0.0 {
+            return false;
+        }
+        let appearance_can_draw = |this: &mut Self| {
+            node.appearance.effects.iter().any(|effect| effect.visible)
+                || node.appearance.items.iter().any(|item| {
+                    draws_effects(node, item) && item.effects().iter().any(|effect| effect.visible)
+                        || match item {
+                            AppearanceItem::Fill(fill) => fill.visible && fill.opacity > 0.0 && this.paint_can_draw(&fill.paint, false, depth),
+                            AppearanceItem::Stroke(stroke) => this.stroke_can_draw(Some(node), stroke, depth),
+                        }
+                })
+        };
+        match &node.kind {
+            NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } | NodeKind::Layer { template: true, .. } => false,
+            NodeKind::Path { path, .. } => !path.is_empty() && (inherited_paint || appearance_can_draw(self)),
+            NodeKind::Compound { children, .. } => {
+                children.iter().any(|child| child.visible && child.path_data().is_some_and(|path| !path.is_empty()))
+                    && (inherited_paint || appearance_can_draw(self))
+            }
+            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+                let painted = inherited_paint || appearance_can_draw(self);
+                children.iter().any(|child| self.tile_art_can_draw(child, depth, painted))
+            }
+            _ => true,
+        }
+    }
+}
+
+// A half-turn pins an automatic freeform gradient. Evaluate the same generated points
+// on the source instead of treating an opaque stop between those points as painted.
+fn freeform_stroke_can_draw(owner: Option<&Node>, stroke: &StrokeLayer) -> bool {
+    if let Paint::Gradient(g) = &stroke.paint
+        && g.gradient.kind == GradientKind::Freeform
+        && !g.has_freeform_points()
+        && gradient_has_transparency(g)
+        && let Some(bounds) = owner.and_then(Node::geometric_bounds)
+    {
+        return g.freeform_on(stroke.paint_bounds(bounds)).points.iter().any(|point| point.opacity > 0.0);
+    }
+    true
 }
 
 fn center_gradient(paint: &Paint) -> Option<&GradientPaint> {
-    // Across gradients, freeform fields and tiles need separate sampling.
+    // An exact point sample cannot establish transparency for gradients drawn as pixels.
+    // The canvas rasterizes diamonds, and SVG rasterizes conic gradients with transparent stops.
     match paint {
-        Paint::Gradient(g) if g.gradient.kind != GradientKind::Freeform && g.gradient.stops.iter().any(|stop| stop.opacity == 0.0) => {
+        Paint::Gradient(g)
+            if matches!(g.gradient.kind, GradientKind::Linear | GradientKind::Radial)
+                && !g.draws_as_pixels(false)
+                && g.gradient.stops.iter().any(|stop| stop.opacity == 0.0) =>
+        {
             Some(g.as_ref())
         }
         _ => None,
     }
 }
 
-fn stroke_end<'a>(stroke: &StrokeLayer, center_gradient: Option<&'a GradientPaint>) -> Result<StrokeEnd<'a>, &'static str> {
+fn stroke_end<'a>(stroke: &StrokeLayer, center_gradient: Option<&'a GradientPaint>, cut_paint: CutPaint<'a>) -> Result<StrokeEnd<'a>, &'static str> {
     if stroke.brush.is_some() || stroke.start_arrow.is_some() || stroke.end_arrow.is_some() {
         return Err("bridges need a cut path without brushes or arrowheads");
     }
@@ -136,6 +349,7 @@ fn stroke_end<'a>(stroke: &StrokeLayer, center_gradient: Option<&'a GradientPain
         miter_limit: if stroke.join == LineJoin::Miter { stroke.miter_limit } else { 0.0 },
         profiled: stroke.profile.is_some(),
         center_gradient,
+        cut_paint,
     })
 }
 
@@ -288,7 +502,11 @@ impl CenterPaint<'_> {
 }
 
 fn gradient_paints_center(g: &GradientPaint, center: Point) -> bool {
-    let Some(geom) = g.geom else { return true };
+    gradient_opacity_at(g, center).is_none_or(|opacity| opacity != 0.0)
+}
+
+fn gradient_opacity_at(g: &GradientPaint, point: Point) -> Option<f32> {
+    let geom = g.geom?;
     let kind = g.gradient.kind;
     let period = geom.length() / f64::from(g.gradient.painted_spread().1);
     // Leave degenerate vectors to the geometric check. The renderer substitutes a minimum
@@ -297,14 +515,10 @@ fn gradient_paints_center(g: &GradientPaint, center: Point) -> bool {
         || (kind == GradientKind::Linear && period < 1e-9)
         || (kind == GradientKind::Radial && (period < 1e-6 || geom.aspect < 1e-3))
     {
-        return true;
+        return None;
     }
-    let t = g.gradient.spread_param(geom.param_at(kind, center)) as f32;
-    if !t.is_finite() {
-        return true;
-    }
-    let (_, opacity) = g.gradient.sample_with(t, |a, _, _| *a);
-    opacity != 0.0
+    let t = g.gradient.spread_param(geom.param_at(kind, point)) as f32;
+    t.is_finite().then(|| g.gradient.sample_with(t, |a, _, _| *a).1)
 }
 
 struct GapCenters {

@@ -39,7 +39,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Step and Repeat…",
         ["Object", "Transform"],
         None,
-        "{rows?: n (default 1), columns?: n (default 1), fill?: bool (rows and columns are as many as fit the sheet, ignoring `rows` and `columns`; the first copy goes to the sheet's top-left corner plus `margin`), sheet?: {x, y, width, height} (pt; default the artboard that holds the selection's center, else the first), margin?: pt (fill only, default 0, not negative), gap?: pt (between neighbors, both axes), gapX?: pt, gapY?: pt (default `gap`, default 0; measured between the bounds of `cutId`, else of the selection, not between centers; a negative gap overlaps neighbors and must be smaller than the width or height it is between), cutId?: id (a selected object whose geometric bounds measure the spacing and the 180° turn; default the selection), cutLayer?: string (with cutId: move the original editable path or compound path and its copies to a unique, visible, unlocked top-level layer, creating it if needed; clipped or masked containers, live artwork containers and active container effects that change geometry are refused; extraction also refuses to remove an emptied group with an export asset, variable binding, saved selection membership, object slice, or custom metadata), cutStroke?: {color: hex or color object, or swatch: name, tint?: percent} (with cutLayer: recolor the top visible stroke that paints, or add a 1 pt stroke), bridges?: {width: pt, count: 1–512 or spacing: maximum pt, placement?: even|extremes (default even; extremes starts at the top, bottom and sides and subdivides the intervals)} (leave real uncut spans in one closed cutId, or in the sole selected path; the cut must start outside clipped, masked or live containers; the opened cut paths keep or gain a stroke and have no fills; drawn strokes must be centered, undashed and of constant width, with gradients that keep their placement; caps must stay clear of each other and the neighboring stroke, and retained strokes must leave each gap center clear; Global Edit must be off), rotate?: \"none\"|\"columns\"|\"rows\" (turn every other column or row by 180° about its cell's center, the same clockwise or counter-clockwise; default none), patterns?: bool} copy the selection into a grid of cells, left to right and top to bottom, the first cell being the selection itself (moved to the sheet's corner with fill); when the selection holds a pixel-aligned object, every cell moves by whole points (the pitch is rounded up, with fill the first cell's place is rounded toward the sheet's inside and only cells that still fit are counted, and a turned cell turns about a center up to half a point right of and below its own, with extra pitch only between alternating columns or rows and fill reserving the turn offset on both axes only where turned cells fit), so the copies stay on the pixel grid and the objects in each copy keep their places against each other; otherwise gaps are exact; when a cell has several artwork roots they are grouped before copying; a cut contour stays with its artwork in each copy unless cutLayer is given; a grid of more than 10,000 cells, or one whose new copies (every cell but the first) would hold more than 250,000 objects in all (including any separate cut, the art of opacity masks, and a group wrapping multiple remaining artwork roots), is refused; one undo step; a single cell that neither moves, groups nor bridges the artwork and has no cut layer output and leaves the selection unchanged adds no undo step; the artwork and cut copies are selected → {ids: [id…] (one per cell, the artwork when there is any, otherwise the cuts), cutIds?: [id…] (on cutLayer), rows, columns, count}",
+        "{rows?: n (default 1), columns?: n (default 1), fill?: bool (rows and columns are as many as fit the sheet, ignoring `rows` and `columns`; the first copy goes to the sheet's top-left corner plus `margin`), sheet?: {x, y, width, height} (pt; default the artboard that holds the selection's center, else the first), margin?: pt (fill only, default 0, not negative), gap?: pt (between neighbors, both axes), gapX?: pt, gapY?: pt (default `gap`, default 0; measured between the bounds of `cutId`, else of the selection, not between centers; a negative gap overlaps neighbors and must be smaller than the width or height it is between), cutId?: id (a selected object whose geometric bounds measure the spacing and the 180° turn; default the selection), cutLayer?: string (with cutId: move the original editable path or compound path and its copies to a unique, visible, unlocked top-level layer, creating it if needed; clipped or masked containers, live artwork containers and active container effects that change geometry are refused; extraction also refuses to remove an emptied group with an export asset, variable binding, saved selection membership, object slice, or custom metadata), cutStroke?: {color: hex or color object, or swatch: name, tint?: percent} (with cutLayer: recolor the top visible stroke that paints, or add a 1 pt stroke), bridges?: {width: pt, count: 1–512 or spacing: maximum pt, placement?: even|extremes (default even; extremes starts at the top, bottom and sides and subdivides the intervals)} (leave real uncut spans in one closed cutId, or in the sole selected path; the cut must start outside clipped, masked or live containers and containers with active geometry-changing effects; the opened cuts lose their fills; without cutStroke, a fallback stroke is added if no local or inherited stroke supplies paint for export; drawn strokes must be centered, undashed and of constant width, with gradients that keep their placement; caps must stay clear of each other and the neighboring stroke, and retained strokes must leave each gap center clear; painted patterns, freeform gradients and rasterized gradients whose alpha may round to zero alone trigger a fallback stroke; vector gradients with transparent stops must be checked on each cut when they supply the only candidate paint; Global Edit must be off), rotate?: \"none\"|\"columns\"|\"rows\" (turn every other column or row by 180° about its cell's center, the same clockwise or counter-clockwise; default none), patterns?: bool} copy the selection into a grid of cells, left to right and top to bottom, the first cell being the selection itself (moved to the sheet's corner with fill); when the selection holds a pixel-aligned object, every cell moves by whole points (the pitch is rounded up, with fill the first cell's place is rounded toward the sheet's inside and only cells that still fit are counted, and a turned cell turns about a center up to half a point right of and below its own, with extra pitch only between alternating columns or rows and fill reserving the turn offset on both axes only where turned cells fit), so the copies stay on the pixel grid and the objects in each copy keep their places against each other; otherwise gaps are exact; when a cell has several artwork roots they are grouped before copying; a cut contour stays with its artwork in each copy unless cutLayer is given; a grid of more than 10,000 cells, or one whose new copies (every cell but the first) would hold more than 250,000 objects in all (including any separate cut, the art of opacity masks, and a group wrapping multiple remaining artwork roots), is refused; one undo step; a single cell that neither moves, groups nor bridges the artwork and has no cut layer output and leaves the selection unchanged adds no undo step; the artwork and cut copies are selected → {ids: [id…] (one per cell, the artwork when there is any, otherwise the cuts), cutIds?: [id…] (on cutLayer), rows, columns, count}",
         has_selection,
         step_and_repeat
     )]
@@ -153,18 +153,13 @@ struct PreparedCut {
     fallback_stroke: Option<StrokeLayer>,
 }
 
-fn stroke_has_geometry(stroke: &StrokeLayer) -> bool {
-    stroke.width > 0.0 && (stroke.reach() > 0.0 || stroke.brush.is_some())
-}
-
 fn prepare_bridged_cut(
     doc: &Document,
     roots: &[NodeId],
     cut: NodeId,
-    cells: usize,
+    placements: impl ExactSizeIterator<Item = Affine> + Clone,
     bridges: bridges::Bridges,
     output: Option<&CutOutput<'_>>,
-    stationary: bool,
 ) -> Result<PreparedCut> {
     let node = doc
         .node(cut)
@@ -175,24 +170,30 @@ fn prepare_bridged_cut(
         return Err(bad(CMD, "bridges need a cut path without perspective or an opacity mask"));
     }
     let mut stroke_ends = Vec::new();
-    let fallback_stroke = bridges::collect_stroke_ends(node, true, true, &mut stroke_ends).map_err(|why| bad(CMD, why))?;
+    bridges::collect_stroke_ends(doc, node, true, true, &mut stroke_ends).map_err(|why| bad(CMD, why))?;
     // A cut sent to its own layer inherits that layer's appearance.
     let parents = match output {
         Some(output) => output.layer.into_iter().collect(),
         None => cut_parent_ids(doc, cut),
     };
-    let mut paint_follows_cut = stationary;
+    let mut paint_follows_cut = placements.len() == 1 && placements.clone().all(|place| place == Affine::IDENTITY);
     for parent in parents.into_iter().filter_map(|id| doc.node(id)) {
         check_bridge_parent(parent)?;
         // The ancestry runs from the layer down. Paint at and below a repeated root
         // shares the cut's transform, except when the cut is extracted to its own layer.
         paint_follows_cut |= output.is_none() && roots.contains(&parent.id);
-        bridges::collect_stroke_ends(parent, false, paint_follows_cut, &mut stroke_ends).map_err(|why| bad(CMD, why))?;
+        bridges::collect_stroke_ends(doc, parent, false, paint_follows_cut, &mut stroke_ends).map_err(|why| bad(CMD, why))?;
     }
+    let fallback_stroke = if bridges::has_candidate_paint(&stroke_ends) {
+        None
+    } else {
+        Some(bridges::add_fallback_stroke(doc, node, &mut stroke_ends).map_err(|why| bad(CMD, why))?)
+    };
     let open = bridges.cut(path, &stroke_ends).map_err(|why| bad(CMD, why))?;
-    if open.subpaths.len().saturating_mul(cells) > MAX_COPIED_OBJECTS {
+    if open.subpaths.len().saturating_mul(placements.len()) > MAX_COPIED_OBJECTS {
         return Err(bad(CMD, "the repeated bridges would create too many cut segments"));
     }
+    bridges::verify_cut_paint(&open, &stroke_ends, placements).map_err(|why| bad(CMD, why))?;
     Ok(PreparedCut { open, fallback_stroke })
 }
 
@@ -267,12 +268,8 @@ impl<'a> CutOutput<'a> {
         if !matches!(node.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }) || node.is_clipping_path() || !doc.is_editable(cut) {
             return Err(bad(CMD, "the cut path must be an editable path or compound path with no clipping mask"));
         }
-        if doc
-            .ancestry(cut)
+        if cut_parent_ids(doc, cut)
             .into_iter()
-            .flatten()
-            .rev()
-            .skip(1)
             .filter_map(|id| doc.node(id))
             .any(|parent| !simple_cut_container(parent) || reshapes_cut_members(parent))
         {
@@ -324,14 +321,18 @@ impl<'a> CutOutput<'a> {
         Ok(cut)
     }
 
-    fn apply_stroke(cut: &mut Node, stroke: &Paint) {
-        if let Some(drawn) = cut.appearance.items.iter_mut().rev().find_map(|item| match item {
-            AppearanceItem::Stroke(drawn) if drawn.visible && !drawn.paint.is_none() && drawn.opacity > 0.0 && stroke_has_geometry(drawn) => {
-                Some(drawn)
-            }
-            _ => None,
-        }) {
-            drawn.paint = stroke.clone();
+    fn stroke_to_recolor(doc: &Document, cut: &Node) -> Option<usize> {
+        #[cfg(test)]
+        tests::STROKE_ROW_LOOKUPS.with(|count| count.set(count.get() + 1));
+        cut.appearance
+            .items
+            .iter()
+            .rposition(|item| matches!(item, AppearanceItem::Stroke(stroke) if bridges::stroke_can_draw(doc, Some(cut), stroke)))
+    }
+
+    fn apply_stroke(cut: &mut Node, stroke: &Paint, row: Option<usize>) {
+        if let Some(existing) = row.and_then(|i| cut.appearance.stroke_at_mut(Some(i))) {
+            existing.paint = stroke.clone();
         } else {
             cut.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(stroke.clone(), DEFAULT_CUT_STROKE_WIDTH)));
             // An added centered stroke would snap an unstroked path onto half points and move it off the art.
@@ -342,6 +343,9 @@ impl<'a> CutOutput<'a> {
     }
 
     fn place(&self, doc: &mut Document, source: Arc<Node>, cells: &[Cell], place: impl Fn(&Cell) -> Affine, scaling: Scaling) -> Result<Vec<NodeId>> {
+        // Resolve paint against the source bounds before repeating the cut.
+        // Recolor each copy after its pixel alignment.
+        let stroke = self.stroke.as_ref().map(|paint| (paint, Self::stroke_to_recolor(doc, &source)));
         let mut cuts = Vec::with_capacity(cells.len());
         for (i, cell) in cells.iter().enumerate() {
             let mut cut = if i == 0 { (*source).clone() } else { doc.reid(&source) };
@@ -350,8 +354,8 @@ impl<'a> CutOutput<'a> {
                 cut.transform(position, scaling);
                 super::object::keep_pixel_aligned(&mut cut, scaling);
             }
-            if let Some(stroke) = &self.stroke {
-                Self::apply_stroke(&mut cut, stroke);
+            if let Some((stroke, row)) = stroke {
+                Self::apply_stroke(&mut cut, stroke, row);
             }
             cuts.push(Arc::new(cut));
         }
@@ -368,14 +372,18 @@ fn apply_bridged_cut(
     doc: &mut Document,
     roots: &mut Vec<NodeId>,
     cut: Option<NodeId>,
-    cells: usize,
+    placements: impl ExactSizeIterator<Item = Affine> + Clone,
     bridges: bridges::Bridges,
     output: &mut Option<CutOutput<'_>>,
-    stationary: bool,
 ) -> Result<()> {
     let cut = cut.or_else(|| (roots.len() == 1).then(|| roots[0])).ok_or_else(|| bad(CMD, "choose a cut path for the bridges"))?;
     // Regrouping or extraction can remove a source container from the cut's ancestry.
-    cut_parent_ids(doc, cut).into_iter().filter_map(|id| doc.node(id)).try_for_each(check_bridge_parent)?;
+    for parent in cut_parent_ids(doc, cut).into_iter().filter_map(|id| doc.node(id)) {
+        check_bridge_parent(parent)?;
+        if reshapes_cut_members(parent) {
+            return Err(bad(CMD, "a cut path's source container must have no geometry-changing effects"));
+        }
+    }
     // Check inherited paint where the cut will be repeated, inside the rollbackable edit.
     if output.is_none() && roots.len() > 1 {
         *roots = vec![group_nodes(doc, roots)?];
@@ -384,10 +392,12 @@ fn apply_bridged_cut(
     if let Some(output) = output
         && let Some(stroke) = output.stroke.take()
     {
+        let node = doc.node(output.cut).ok_or(EngineError::NoNode(output.cut))?;
+        let row = CutOutput::stroke_to_recolor(doc, node);
         let node = doc.node_mut(output.cut).ok_or(EngineError::NoNode(output.cut))?;
-        CutOutput::apply_stroke(node, &stroke);
+        CutOutput::apply_stroke(node, &stroke, row);
     }
-    let PreparedCut { open, fallback_stroke } = prepare_bridged_cut(doc, roots, cut, cells, bridges, output.as_ref(), stationary)?;
+    let PreparedCut { open, fallback_stroke } = prepare_bridged_cut(doc, roots, cut, placements, bridges, output.as_ref())?;
     let node = doc.node_mut(cut).ok_or(EngineError::NoNode(cut))?;
     if let NodeKind::Path { path, live, .. } = &mut node.kind {
         *path = open;
@@ -566,8 +576,7 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let (ids, cut_ids) = s.edit("Step and Repeat", |d, sel| {
         if let Some(bridges) = bridges {
-            let stationary = cells.len() == 1 && origin == Vec2::ZERO;
-            apply_bridged_cut(d, &mut roots, cut, cells.len(), bridges, &mut cut_output, stationary)?;
+            apply_bridged_cut(d, &mut roots, cut, cells.iter().map(place), bridges, &mut cut_output)?;
         }
         let cut = cut_output.as_ref().map(|output| output.extract(d, &mut roots).map(|cut| (output, cut))).transpose()?;
         // Count the artwork left after extraction, the cut placed separately, and any wrapper
