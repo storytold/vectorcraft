@@ -845,7 +845,7 @@ fn zero_opacity_group_skips_preview_warnings_but_preflight_still_reports_its_mis
     let dir = Folder::new("print-zero-opacity-link");
     let photo = dir.file("photo.png");
     let saved = dir.file("job.vectorcraft");
-    write(&photo, &png(100, 100, RED));
+    write(&photo, &png(600, 300, RED));
     let mut s = session();
     let image = place(&mut s, &photo);
     save(&mut s, &saved);
