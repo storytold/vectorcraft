@@ -1,7 +1,7 @@
 use super::output::{xml_attr_escape, xml_text};
 use super::{
     Affine, AppearanceItem, Arc, BTreeSet, BezPath, BlendMode, CharStyle, FillRule, FontDb, FontFace, GradientKind, HashMap, Justify, Node, NodeId,
-    NodeKind, Paint, PathData, Props, Rect, StrokeAlign, Styling, TextKind, TextObject, Writer, base64_encode, css, css_string, fmt_num,
+    NodeKind, Paint, PathData, Props, Rect, StrokeAlign, StrokeSpace, Styling, TextKind, TextObject, Writer, base64_encode, css, css_string, fmt_num,
     font_descriptor, xml_escape,
 };
 
@@ -249,9 +249,9 @@ impl Writer<'_> {
             let d = self.path_d(&pd, self.xf);
             let suppressed = std::mem::replace(&mut self.suppress_identity, true);
             // Character strokes are outlined in text space before the instance transforms them.
-            let saved_scale_strokes = std::mem::replace(&mut self.strokes_scale_with_art, true);
+            let saved_stroke_space = std::mem::replace(&mut self.stroke_space, StrokeSpace::Text);
             self.shape(&glyphs, &d, None, &[&pd], FillRule::NonZero, Some(lay.bounds));
-            self.strokes_scale_with_art = saved_scale_strokes;
+            self.stroke_space = saved_stroke_space;
             self.suppress_identity = suppressed;
         }
         self.xf = saved;
@@ -439,9 +439,9 @@ impl Writer<'_> {
             let ap = vectorcraft_doc::Appearance { items: vec![AppearanceItem::Stroke(run.style.stroke_layer())], ..Default::default() };
             let d = self.path_d(&pd, self.xf);
             let suppressed = std::mem::replace(&mut self.suppress_identity, true);
-            let saved_scale_strokes = std::mem::replace(&mut self.strokes_scale_with_art, true);
+            let saved_stroke_space = std::mem::replace(&mut self.stroke_space, StrokeSpace::Text);
             self.shape(&Node::path(NodeId(u64::MAX), pd.clone(), ap), &d, None, &[&pd], FillRule::NonZero, Some(lay.bounds));
-            self.strokes_scale_with_art = saved_scale_strokes;
+            self.stroke_space = saved_stroke_space;
             self.suppress_identity = suppressed;
         }
         self.xf = saved;

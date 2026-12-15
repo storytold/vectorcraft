@@ -5,7 +5,7 @@ use super::paint::{StrokePlan, has_raster, pixel_gradient};
 use super::text::OUTLINE_TOLERANCE;
 use super::{
     Affine, AppearanceItem, BezPath, BlendMode, Document, FillRule, HashMap, Node, NodeKind, Paint, PathData, Props, Rect, StrokeAlign, StrokeLayer,
-    Writer, Written, WrittenShape, blend_css, css, fmt_num, stroke, xml_escape,
+    StrokeSpace, Writer, Written, WrittenShape, blend_css, css, fmt_num, stroke, xml_escape,
 };
 
 #[cfg(test)]
@@ -20,8 +20,7 @@ pub(super) struct SymbolDef {
     /// The def's id, once written.
     id: Option<String>,
     reuse: Reuse,
-    /// Whether nested ordinary instances have strokes that depend on the placement.
-    nested_strokes: bool,
+    nested_strokes: NestedStrokes,
     /// The objects in the placed art of the 9-slice instances in the def (see
     /// [`Writer::symbol_nodes`]), charged again for each `<use>` of it.
     nodes: u64,
@@ -68,54 +67,62 @@ fn node_appearances(n: &Node) -> impl Iterator<Item = &vectorcraft_doc::Appearan
     std::iter::once(&*n.appearance).chain(type_path)
 }
 
-/// Whether a nested ordinary instance strokes its art at the full placement. Inline graphics
-/// scale their own strokes, but can contain ordinary instances, including through their text.
-/// Follow symbol references in depth order so one visit per placement mode suffices. An instance
-/// with appearance changes of its own counts as stroked.
-fn has_nested_strokes<'d>(find: &dyn Fn(&str) -> Option<&'d vectorcraft_doc::Symbol>, symbol: &'d vectorcraft_doc::Symbol) -> bool {
-    let mut visited = HashSet::from([(symbol.name.as_str(), false)]);
-    let mut pending = VecDeque::from([(&*symbol.art, false, 0)]);
-    while let Some((art, ordinary, depth)) = pending.pop_front() {
-        let mut enqueue = |name: &str, ordinary| {
+#[derive(Default)]
+struct NestedStrokes {
+    ordinary: bool,
+    inline: bool,
+}
+
+/// Find nested strokes that can depend on placement. Visit each symbol once per placement mode.
+fn nested_strokes<'d>(find: &dyn Fn(&str) -> Option<&'d vectorcraft_doc::Symbol>, symbol: &'d vectorcraft_doc::Symbol) -> NestedStrokes {
+    let mut found = NestedStrokes::default();
+    let mut visited = HashSet::from([(symbol.name.as_str(), None)]);
+    let mut pending = VecDeque::from([(&*symbol.art, None, 0)]);
+    while let Some((art, is_inline, depth)) = pending.pop_front() {
+        let mut enqueue = |name: &str, is_inline: bool| {
             if depth < MAX_SYMBOL_NEST
                 && let Some(s) = find(name)
-                && visited.insert((s.name.as_str(), ordinary))
+                && visited.insert((s.name.as_str(), Some(is_inline)))
             {
-                pending.push_back((&*s.art, ordinary, depth + 1));
+                pending.push_back((&*s.art, Some(is_inline), depth + 1));
             }
         };
-        if scan_nested_strokes(art, ordinary, &mut enqueue) {
-            return true;
+        scan_nested_strokes(art, is_inline, &mut enqueue, &mut found);
+        if found.ordinary && found.inline {
+            break;
         }
     }
-    false
+    found
 }
 
 /// Scan this art's own nodes and collect the symbol references to visit next.
-fn scan_nested_strokes(n: &Node, ordinary: bool, enqueue: &mut impl FnMut(&str, bool)) -> bool {
+fn scan_nested_strokes(n: &Node, is_inline: Option<bool>, enqueue: &mut impl FnMut(&str, bool), found: &mut NestedStrokes) {
     #[cfg(test)]
     NESTED_STROKE_VISITS.with(|count| count.set(count.get() + 1));
 
-    // A missing brush paints an ordinary stroke. Counting all brushes only limits reuse.
-    if ordinary
-        && node_appearances(n)
-            .flat_map(|ap| &ap.items)
-            .any(|item| matches!(item, AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() && s.width > 0.0))
-    {
-        return true;
+    if let Some(is_inline) = is_inline {
+        let has_stroke = if is_inline { &mut found.inline } else { &mut found.ordinary };
+        *has_stroke = *has_stroke
+            || node_appearances(n)
+                .flat_map(|ap| &ap.items)
+                .any(|item| matches!(item, AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() && s.width > 0.0));
     }
     match &n.kind {
-        NodeKind::SymbolInstance { .. } if !n.extras().symbol_overrides.is_empty() => return true,
-        NodeKind::SymbolInstance { symbol, .. } => enqueue(symbol, true),
+        NodeKind::SymbolInstance { .. } if !n.extras().symbol_overrides.is_empty() => found.ordinary = true,
+        NodeKind::SymbolInstance { symbol, .. } => enqueue(symbol, false),
         NodeKind::Text(t) => {
             for art in t.runs.iter().filter_map(|r| r.inline.as_ref()) {
-                enqueue(&art.symbol, false);
+                enqueue(&art.symbol, true);
             }
         }
         _ => {}
     }
-    n.extras().mask.as_ref().is_some_and(|m| scan_nested_strokes(&m.art, ordinary, enqueue))
-        || n.children().into_iter().flatten().any(|c| scan_nested_strokes(c, ordinary, enqueue))
+    if let Some(m) = &n.extras().mask {
+        scan_nested_strokes(&m.art, is_inline, enqueue, found);
+    }
+    for c in n.children().into_iter().flatten() {
+        scan_nested_strokes(c, is_inline, enqueue, found);
+    }
 }
 
 impl Reuse {
@@ -200,6 +207,14 @@ pub(super) fn preserves_stroke_width(xf: Affine) -> bool {
     const EPS: f64 = 1e-9;
     let [a, b, c, d, _, _] = xf.as_coeffs();
     (a * a + b * b - 1.0).abs() < EPS && (c * c + d * d - 1.0).abs() < EPS && (a * c + b * d).abs() < EPS
+}
+
+/// Whether the transform scales all directions equally, including under reflection.
+pub(super) fn is_similarity(xf: Affine) -> bool {
+    let [a, b, c, d, ..] = xf.as_coeffs();
+    let (x, y) = (a.hypot(b), c.hypot(d));
+    let tol = 1e-9 * x.max(y);
+    x.is_finite() && y.is_finite() && x > 0.0 && y > 0.0 && (x - y).abs() <= tol && (a * c + b * d).abs() <= tol * x.max(y)
 }
 
 /// Are `children` the pieces of a raster mesh warp ([`vectorcraft_doc::live::mesh_warp_image`]):
@@ -395,15 +410,18 @@ impl Writer<'_> {
                     let local_bounds = paint_bounds(s);
                     let mut paint_from_local = Affine::IDENTITY;
                     let mut paint_box = local_bounds;
-                    let mut paint_stroke = std::borrow::Cow::Borrowed(s);
-                    // Fit the gradient around the placed centerline at the stroke's unchanged
-                    // weight. The gradient and its image map back through the same placement as
-                    // the outlines. Match the canvas's pinning for transforms that change the fit.
+                    let plan_xf = self.stroke_plan_xf();
+                    let mut paint_stroke = if placed.is_some() && matches!(s.paint, Paint::Gradient(_)) {
+                        self.placed_stroke(s, plan_xf)
+                    } else {
+                        std::borrow::Cow::Borrowed(s)
+                    };
+                    // Fit the gradient to the placed stroke and map it back with the outlines.
                     if let (Some(line), Paint::Gradient(g)) = (&placed, &s.paint)
                         && s.path_gradient().is_none()
                     {
-                        paint_from_local = self.stroke_plan_xf();
-                        paint_box = Some(s.paint_bounds(craft_geom::kurbo::Shape::bounding_box(line)));
+                        paint_from_local = plan_xf;
+                        paint_box = Some(paint_stroke.paint_bounds(craft_geom::kurbo::Shape::bounding_box(line)));
                         let mut g = g.clone();
                         if !vectorcraft_doc::node::keeps_gradient_fit(paint_from_local)
                             && let Some(b) = local_bounds
@@ -424,7 +442,7 @@ impl Writer<'_> {
                         (WrittenShape::Stroke { width }, Some((g, b))) => {
                             // The stroke's outline clips the gradient's image.
                             let outline = if let Some(line) = &placed {
-                                self.stroke_plan_xf().inverse() * stroke::line_outline(line, s, *width, OUTLINE_TOLERANCE)
+                                plan_xf.inverse() * stroke::line_outline(line, s, *width, OUTLINE_TOLERANCE)
                             } else {
                                 let bp = bp.get_or_insert_with(|| doc_path(paths));
                                 stroke::line_outline(bp, s, *width, OUTLINE_TOLERANCE)
@@ -454,9 +472,8 @@ impl Writer<'_> {
                         (WrittenShape::Fill(outlines), _) if s.path_gradient().is_some() => {
                             // A gradient along or across the stroke: slices clipped to its outlines.
                             let (slices, slice_xf) = if let Some(line) = &placed {
-                                let plan_xf = self.stroke_plan_xf();
                                 let outlines: Vec<_> = outlines.iter().map(|o| plan_xf * o).collect();
-                                (stroke::written_slices(line, rule, s, &outlines), xf * plan_xf.inverse())
+                                (stroke::written_slices(line, rule, &paint_stroke, &outlines), xf * plan_xf.inverse())
                             } else {
                                 (bp.as_ref().and_then(|bp| stroke::written_slices(bp, rule, s, outlines)), xf)
                             };
@@ -1221,9 +1238,9 @@ impl Writer<'_> {
                         }) else {
                             break 'instance_art;
                         };
-                        let saved = (self.xf, self.instance_xf, self.stroke_instance_xf, self.strokes_scale_with_art);
-                        (self.xf, self.instance_xf, self.stroke_instance_xf, self.strokes_scale_with_art) =
-                            (Affine::IDENTITY, Affine::IDENTITY, Affine::IDENTITY, false);
+                        let saved = (self.xf, self.instance_xf, self.stroke_instance_xf, self.stroke_space);
+                        (self.xf, self.instance_xf, self.stroke_instance_xf, self.stroke_space) =
+                            (Affine::IDENTITY, Affine::IDENTITY, Affine::IDENTITY, StrokeSpace::Placed);
                         self.line(&format!("<g{id}{a}>"));
                         self.depth += 1;
                         let knockout = std::mem::take(&mut self.knockout);
@@ -1233,7 +1250,7 @@ impl Writer<'_> {
                         self.knockout = knockout;
                         self.depth -= 1;
                         self.line("</g>");
-                        (self.xf, self.instance_xf, self.stroke_instance_xf, self.strokes_scale_with_art) = saved;
+                        (self.xf, self.instance_xf, self.stroke_instance_xf, self.stroke_space) = saved;
                         break 'instance_art;
                     }
                     let m = self.xf * *xf;
@@ -1250,11 +1267,11 @@ impl Writer<'_> {
                     if moved.determinant().abs() > 1e-12 {
                         pin_to_page(&mut art, moved.inverse());
                     }
-                    let saved = (self.xf, self.instance_xf, self.stroke_instance_xf, self.strokes_scale_with_art);
+                    let saved = (self.xf, self.instance_xf, self.stroke_instance_xf, self.stroke_space);
                     self.xf = saved.0 * *xf;
                     self.instance_xf = moved;
                     self.stroke_instance_xf = stroke_xf;
-                    self.strokes_scale_with_art = inline;
+                    self.stroke_space = if inline { StrokeSpace::Inline } else { StrokeSpace::Placed };
                     self.line(&format!("<g{id}{a}>"));
                     self.depth += 1;
                     // The symbol's art is the instance's own picture, outside any knockout around it.
@@ -1265,7 +1282,7 @@ impl Writer<'_> {
                     self.knockout = knockout;
                     self.depth -= 1;
                     self.line("</g>");
-                    (self.xf, self.instance_xf, self.stroke_instance_xf, self.strokes_scale_with_art) = saved;
+                    (self.xf, self.instance_xf, self.stroke_instance_xf, self.stroke_space) = saved;
                 }
             }
             // Live blends/envelopes/meshes (and distorted images) export their evaluated
@@ -1300,7 +1317,7 @@ impl Writer<'_> {
     /// own: the instance's transform after those of the instances it sits in), written on first
     /// use. `None` when the instance needs its own copy of the art: stained by its fill, or moved
     /// by a transform under which the def would not look as the canvas paints it ([`Reuse`]).
-    /// When trimming, strokes that keep their weight must also allow reuse at `stroke_xf`.
+    /// When trimming, check stroke placement even when writing into a transformed definition.
     fn symbol_use(&mut self, sym: &vectorcraft_doc::Symbol, inst: &Node, xf: Affine, stroke_xf: Affine, inline: bool) -> Option<String> {
         // SVG Tiny has no `<symbol>`.
         if self.tiny() || vectorcraft_brush::stain(inst).is_some() || !inst.extras().symbol_overrides.is_empty() {
@@ -1311,14 +1328,20 @@ impl Writer<'_> {
             let lookup = &self.symbol_lookup;
             let find = |name: &str| lookup.symbol(name);
             let reuse = Reuse::of(self.doc, &find, &sym.art);
-            let nested_strokes = trim && has_nested_strokes(&find, sym);
+            let nested_strokes = if trim { nested_strokes(&find, sym) } else { NestedStrokes::default() };
             self.symbols.insert(sym.name.clone(), SymbolDef { id: None, reuse, nested_strokes, nodes: 0 });
         }
         let def = self.symbols.get(&sym.name)?;
-        let own_stroke_xf = if inline { Affine::IDENTITY } else { stroke_xf };
-        let nested_strokes_change = def.nested_strokes && !preserves_stroke_width(stroke_xf);
-        if !def.reuse.allows(xf) || (trim && (!def.reuse.allows(own_stroke_xf) || nested_strokes_change)) {
+        if !def.reuse.allows(xf) {
             return None;
+        }
+        if trim {
+            let uneven = !is_similarity(stroke_xf);
+            let own_strokes_change = if inline { !def.reuse.scales && uneven } else { !def.reuse.allows(stroke_xf) };
+            let nested = &def.nested_strokes;
+            if own_strokes_change || (nested.ordinary && !preserves_stroke_width(stroke_xf)) || (nested.inline && uneven) {
+                return None;
+            }
         }
         // A `<use>` that would take the placed 9-slice art past `MAX_SYMBOL_NODES` gives way to
         // the instance's own art, which leaves out the instances that don't fit.
@@ -1334,7 +1357,7 @@ impl Writer<'_> {
         let id = self.unique_id(&sanitize_id(&sym.name));
         let saved = (self.xf, self.instance_xf, std::mem::take(&mut self.knockout), std::mem::take(&mut self.names), self.anonymous);
         let saved_stroke_xf = std::mem::replace(&mut self.stroke_instance_xf, Affine::IDENTITY);
-        let saved_scale_strokes = std::mem::take(&mut self.strokes_scale_with_art);
+        let saved_stroke_space = std::mem::take(&mut self.stroke_space);
         (self.xf, self.instance_xf, self.anonymous) = (Affine::IDENTITY, Affine::IDENTITY, false);
         self.symbol_nest += 1;
         let before = self.symbol_nodes;
@@ -1343,7 +1366,7 @@ impl Writer<'_> {
         self.symbol_nest -= 1;
         (self.xf, self.instance_xf, self.knockout, self.names, self.anonymous) = saved;
         self.stroke_instance_xf = saved_stroke_xf;
-        self.strokes_scale_with_art = saved_scale_strokes;
+        self.stroke_space = saved_stroke_space;
         // The symbol's name, when the id had to differ from it, comes back on import.
         let name = if id == sym.name {
             String::new()
@@ -1469,7 +1492,8 @@ mod nested_stroke_tests {
         let find = |name: &str| symbols.iter().find(|s| s.name == name);
         stroke::with_trim_inner_lobes(true, || {
             NESTED_STROKE_VISITS.set(0);
-            assert!(!has_nested_strokes(&find, &symbols[0]));
+            let nested = nested_strokes(&find, &symbols[0]);
+            assert!(!nested.ordinary && !nested.inline);
             assert_eq!(NESTED_STROKE_VISITS.get(), symbols.len());
         });
     }

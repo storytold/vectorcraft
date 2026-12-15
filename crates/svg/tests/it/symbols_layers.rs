@@ -476,6 +476,59 @@ fn reduced_inline_graphics_trim_in_symbol_space() {
     }
 }
 
+/// A stretched inline graphic can gain a lobe in placed space.
+#[test]
+fn stretched_inline_graphic_trims_in_placed_space() {
+    use craft_geom::{BezPath, PathData, Point, kurbo};
+    use vectorcraft_doc::{AppearanceItem, CharStyle, InlineArt, StrokeLayer, TextObject, TextRun};
+    use vectorcraft_effects::stroke::{WrittenShape, for_writer, loses_inner_lobe, with_trim_inner_lobes};
+    use vectorcraft_text::{FontDb, layout};
+
+    let mut doc = Document::new(600.0, 400.0);
+    let mut arc = BezPath::new();
+    arc.move_to((120.0, 0.0));
+    kurbo::Arc::new(Point::ZERO, (120.0, 120.0), 0.0, 1.5 * std::f64::consts::PI, 0.0).to_cubic_beziers(0.01, |a, b, c| arc.curve_to(a, b, c));
+    let path = PathData::from_bezpath(&arc);
+    let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 150.0);
+    let ap = Appearance { items: vec![AppearanceItem::Stroke(stroke.clone())], ..Default::default() };
+    let art = Node::path(doc.alloc_id(), path.clone(), ap);
+    doc.symbols.push(Symbol { dynamic: false, name: "Arc".into(), art: Arc::new(art) });
+
+    let style = CharStyle { size: 120.0, ..Default::default() };
+    let mut t = TextObject::point(Point::ZERO, "", style.clone());
+    t.runs = vec![TextRun::inline(InlineArt::new("Arc"), style)];
+    let lay = layout(FontDb::global(), &doc.inline_resolved(&t));
+    let [inline] = lay.inlines.as_slice() else { panic!("the fixture has one inline graphic") };
+    let stretch = Affine::translate((100.0, 120.0)) * Affine::scale_non_uniform(1.0, 0.125);
+    let xf = stretch * (t.xf * inline.xf * doc.symbol_natural_xf("Arc"));
+    let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+    doc.symbols.push(Symbol { dynamic: false, name: "Type".into(), art: Arc::new(text) });
+    instance(&mut doc, "Type", stretch);
+
+    let opts = ExportOptions { outline_text: true, decimals: 2, ..Default::default() };
+    let off = with_trim_inner_lobes(false, || export(&doc, &opts));
+    assert!(off.contains("stroke-width=\"150\"") && off.contains("xlink:href=\"#Type\""), "{off}");
+
+    with_trim_inner_lobes(true, || {
+        let arc = path.to_bezpath();
+        assert!(!loses_inner_lobe(&arc, &stroke));
+        stroke.width *= xf.determinant().abs().sqrt();
+        let WrittenShape::Fill(outlines) = for_writer(&(xf * arc), &stroke).shape else { panic!("the placed arc trims") };
+        let [outline] = outlines.as_slice() else { panic!("the fixture has one stroke outline") };
+
+        let mut expected = Document::new(600.0, 400.0);
+        let ap = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let shape = Node::path(expected.alloc_id(), PathData::from_bezpath(outline), ap);
+        expected.insert(Some(expected.layers[0].id), usize::MAX, shape).unwrap();
+        let on = export(&doc, &opts);
+        assert!(!on.contains("stroke-width=") && !on.contains("<use "), "{on}");
+        let paths = |svg: &str| svg.split("<path d=\"").skip(1).filter_map(|p| p.split_once('"').map(|(d, _)| d.to_string())).collect::<Vec<_>>();
+        let trimmed = paths(&on);
+        assert_eq!(trimmed.len(), 1, "{on}");
+        assert_eq!(trimmed, paths(&export(&expected, &opts)));
+    });
+}
+
 /// A nested ordinary instance keeps its stroke weight and uses the full inline placement.
 #[test]
 fn inline_graphics_keep_nested_instance_stroke_placement() {
