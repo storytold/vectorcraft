@@ -558,6 +558,8 @@ pub struct Session {
     pub(crate) plate_scan: Option<link_watch::PlateScan>,
     /// The Links panel asks for plate content checks while it is being shown.
     pub(crate) plate_scan_requested: bool,
+    /// Recovered print artwork retained between desktop Preflight panel refreshes.
+    pub(crate) preflight_print_art: cmd::print::PreviewArtCache,
     /// The Global Edit Options Start Global Edit matches with (`select.globalEditOptions`); not
     /// saved.
     pub global_edit_options: cmd::globaledit::Options,

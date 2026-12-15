@@ -197,6 +197,7 @@ impl Session {
             link_scan: None,
             plate_scan: None,
             plate_scan_requested: false,
+            preflight_print_art: Default::default(),
             global_edit_options: Default::default(),
             select_similar: crate::cmd::SIMILAR[0].0,
             keyboard_text: false,

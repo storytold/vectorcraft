@@ -906,7 +906,10 @@ impl OutputArt {
 
 /// Candidate files consulted during output preparation, including missing files and plate sidecars.
 #[derive(Default)]
-pub(super) struct OutputFiles(BTreeMap<String, Option<OutputFileStamp>>);
+pub(super) struct OutputFiles {
+    stamps: BTreeMap<String, Option<OutputFileStamp>>,
+    plate_hashes: BTreeMap<String, (u64, String)>,
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(PartialEq, Eq)]
@@ -960,17 +963,21 @@ impl OutputFiles {
     }
 
     pub(super) fn include(&mut self, other: Self) {
-        for (path, stamp) in other.0 {
-            self.0.entry(path).or_insert(stamp);
+        for (path, stamp) in other.stamps {
+            self.stamps.entry(path).or_insert(stamp);
+        }
+        for (path, hash) in other.plate_hashes {
+            self.plate_hashes.entry(path).or_insert(hash);
         }
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.stamps.is_empty()
     }
 
-    pub(super) fn changed(&self) -> bool {
-        self.0.iter().any(|(path, before)| output_file_stamp(path) != *before)
+    pub(super) fn changed(&self, verify_plates: bool) -> bool {
+        self.stamps.iter().any(|(path, before)| output_file_stamp(path) != *before)
+            || (verify_plates && self.plate_hashes.iter().any(|(path, (size, hash))| fileio::hash_file(path, *size).as_ref() != Some(hash)))
     }
 }
 
@@ -978,9 +985,18 @@ impl OutputFiles {
 pub(super) fn watch_output_file(path: &str) {
     OUTPUT_FILES.with_borrow_mut(|files| {
         if let Some(files) = files
-            && !files.0.contains_key(path)
+            && !files.stamps.contains_key(path)
         {
-            files.0.insert(path.to_owned(), output_file_stamp(path));
+            files.stamps.insert(path.to_owned(), output_file_stamp(path));
+        }
+    });
+}
+
+/// A successful plate read already took a fingerprint. Save it for the forced preview check.
+pub(super) fn watch_output_plate(path: String, size: u64, hash: &str) {
+    OUTPUT_FILES.with_borrow_mut(|files| {
+        if let Some(files) = files {
+            files.plate_hashes.entry(path).or_insert_with(|| (size, hash.to_owned()));
         }
     });
 }
@@ -1013,6 +1029,7 @@ pub(super) fn output_linked_images<'a>(
     }
     let mut recovered = BTreeMap::new();
     let mut tried = BTreeMap::<_, BTreeSet<_>>::new();
+    let mut decoded = OutputImageCache::new();
     for (source, outside) in [(d, false), (sources, true)] {
         if keys.is_empty() || (outside && std::ptr::eq(d, sources)) {
             break;
@@ -1036,7 +1053,7 @@ pub(super) fn output_linked_images<'a>(
                     };
                     links.insert((g.link.path.clone(), relative.clone())).then(|| (LinkInfo { relative, ..g.link.clone() }, check))
                 })
-                .find_map(|(link, check)| output_image(&g.key, &link, (base, search), preview, check, &mut seen));
+                .find_map(|(link, check)| output_image(&g.key, &link, (base, search), preview, check, (&mut seen, &mut decoded)));
             if let Some(image) = image {
                 keys.remove(&g.key);
                 recovered.insert(g.key, image);
@@ -1146,7 +1163,7 @@ fn output_image(
     (base, search): (LinkBase, OutputSearch),
     proxy: Option<&Arc<Vec<u8>>>,
     check: OutputImageCheck,
-    seen: &mut BTreeSet<String>,
+    (seen, decoded): (&mut BTreeSet<String>, &mut OutputImageCache),
 ) -> Option<RecoveredImage> {
     let mut files =
         search.places(link, base).filter(|path| seen.insert(path.clone())).inspect(|path| watch_output_file(path)).filter_map(found_at).map(
@@ -1158,17 +1175,70 @@ fn output_image(
     let first = files.next()?;
     let primary = follow_from(&link.path, base.doc, base.doc, fileio::document_path);
     let check = if search != OutputSearch::Copies && primary.as_deref() == Some(first.path.as_str()) { check } else { OutputImageCheck::Alternate };
-    read_output_image(key, link, first, proxy, check)
-        .or_else(|| files.find_map(|file| read_output_image(key, link, file, proxy, OutputImageCheck::Alternate)))
+    read_output_image(key, link, first, proxy, check, decoded)
+        .or_else(|| files.find_map(|file| read_output_image(key, link, file, proxy, OutputImageCheck::Alternate, decoded)))
 }
 
-fn read_output_image(key: &str, link: &LinkInfo, mut file: Found, proxy: Option<&Arc<Vec<u8>>>, check: OutputImageCheck) -> Option<RecoveredImage> {
-    let bytes = file.read().ok()?;
-    let mut img = super::place::dcs::raster(&bytes, Some(&file.path)).ok()?;
-    let original = readable(img.blob, kept_unread(&bytes), false).ok()?;
-    let renamed = rename_image_plates(&original, &link.plate_names).ok()?;
-    let blob = renamed.as_ref().unwrap_or(&original);
-    let hash = hash_bytes(&bytes);
+struct DecodedOutputImage {
+    bytes: Arc<Vec<u8>>,
+    image: RasterImage,
+    hash: String,
+}
+
+/// Cache only this preparation pass. A candidate can be valid for a different link group,
+/// whose original identity and plate mapping must still be checked independently.
+struct OutputImageCache {
+    candidates: BTreeMap<String, Option<Arc<DecodedOutputImage>>>,
+    bytes_left: usize,
+}
+
+impl OutputImageCache {
+    fn new() -> Self {
+        Self { candidates: BTreeMap::new(), bytes_left: 64 << 20 }
+    }
+
+    fn cached(&mut self, file: &mut Found) -> Option<Arc<DecodedOutputImage>> {
+        if let Some(decoded) = self.candidates.get(&file.path) {
+            return decoded.clone();
+        }
+        let decoded = Self::decode(file).map(Arc::new);
+        let bytes = decoded.as_ref().map_or(0, |image| {
+            let blob = &image.image.blob.bytes;
+            image.bytes.len().saturating_add(if Arc::ptr_eq(&image.bytes, blob) { 0 } else { blob.len() })
+        });
+        if self.candidates.len() < 128
+            && let Some(left) = self.bytes_left.checked_sub(bytes)
+        {
+            self.bytes_left = left;
+            self.candidates.insert(file.path.clone(), decoded.clone());
+        }
+        decoded
+    }
+
+    fn decode(file: &mut Found) -> Option<DecodedOutputImage> {
+        let bytes = file.read().ok()?;
+        let mut image = super::place::dcs::raster(&bytes, Some(&file.path)).ok()?;
+        image.blob = readable(image.blob, kept_unread(&bytes), false).ok()?;
+        let hash = hash_bytes(&bytes);
+        let bytes = if bytes.as_slice() == image.blob.bytes.as_slice() { image.blob.bytes.clone() } else { Arc::new(bytes) };
+        Some(DecodedOutputImage { bytes, image, hash })
+    }
+}
+
+fn read_output_image(
+    key: &str,
+    link: &LinkInfo,
+    mut file: Found,
+    proxy: Option<&Arc<Vec<u8>>>,
+    check: OutputImageCheck,
+    decoded: &mut OutputImageCache,
+) -> Option<RecoveredImage> {
+    let decoded = decoded.cached(&mut file)?;
+    let mut img = decoded.image.clone();
+    let original = &decoded.image.blob;
+    let hash = &decoded.hash;
+    let renamed = rename_image_plates(original, &link.plate_names).ok()?;
+    let blob = renamed.as_ref().unwrap_or(original);
     let proxy_bytes = proxy.map(|p| p.as_slice());
     let sidecars = !original.plate_files().is_empty();
     let saved_dcs = proxy_bytes.is_some_and(fileio::has_dcs_identity);
@@ -1184,11 +1254,11 @@ fn read_output_image(key: &str, link: &LinkInfo, mut file: Found, proxy: Option<
         });
     if !unread_original
         && (check != OutputImageCheck::Original || sidecars || saved_dcs)
-        && !matches_output_image(key, link, &original, blob, proxy_bytes)
+        && !matches_output_image(key, link, original, blob, proxy_bytes)
     {
         // SVG imports key the stored pixels and the path separately. The stored link hash
         // identifies the source even when the importer converted the pixels before storing them.
-        let same_svg_source = !sidecars && !saved_dcs && svg_link_key(key) && link.hash.as_ref() == Some(&hash);
+        let same_svg_source = !sidecars && !saved_dcs && svg_link_key(key) && link.hash.as_ref() == Some(hash);
         // Legacy previews lack the timestamps needed to reproduce the TIFF key. Use readable
         // sidecars at the original absolute path when the main file still matches its saved hash.
         let legacy_original = check == OutputImageCheck::Original
@@ -1196,19 +1266,19 @@ fn read_output_image(key: &str, link: &LinkInfo, mut file: Found, proxy: Option<
             && sidecars
             && proxy_bytes.is_some_and(|p| p.starts_with(b"\x89PNG\r\n\x1a\n"))
             && !saved_dcs
-            && link.hash.as_ref() == Some(&hash);
+            && link.hash.as_ref() == Some(hash);
         if !same_svg_source && !legacy_original {
             return None;
         }
     }
     // A file read as it is keeps its own type; one turned upright keeps its converted type.
     let mime = match fileio::format_for_name(link.name()) {
-        Some(f) if blob.bytes.as_slice() == bytes.as_slice() => f.mime.to_string(),
+        Some(f) if blob.bytes.as_slice() == decoded.bytes.as_slice() => f.mime.to_string(),
         _ => blob.mime.clone(),
     };
     img.blob = ImageBlob { mime, bytes: blob.bytes.clone(), proxy: proxy.cloned(), file_font: Default::default() };
     img.key = key.to_string();
-    Some(RecoveredImage { image: img, link: file.link_hashed(hash, link), unread: unread_original })
+    Some(RecoveredImage { image: img, link: file.link_hashed(hash.clone(), link), unread: unread_original })
 }
 
 /// A paste can retain the source key after rewriting the TIFF. New previews record the
@@ -4324,6 +4394,43 @@ mod tests {
         assert_eq!(link_info(&path, &bytes[..bytes.len() - 1]).modified, None);
         std::fs::remove_file(&path).unwrap();
         assert_eq!(link_info(&path, &bytes).modified, None);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn output_checks_plate_contents_even_with_unchanged_metadata() {
+        let dir = Folder::new("output-plate-content");
+        let path = dir.file("black.eps");
+        write(&path, b"old artwork");
+        let ((), mut files) = OutputFiles::capture(|| {
+            watch_output_file(&path);
+            watch_output_plate(path.clone(), 11, &hash_bytes(b"old artwork"));
+        });
+        assert!(!files.changed(true));
+        write(&path, b"new artwork");
+        // Exercise the Windows case even on a filesystem that changes its inode timestamp.
+        files.stamps.insert(path.clone(), output_file_stamp(&path));
+        assert!(!files.changed(false));
+        assert!(files.changed(true), "forced verification sees the changed plate");
+        write(&path, b"old artwork");
+        files.stamps.insert(path.clone(), output_file_stamp(&path));
+        assert!(!files.changed(true), "restoring the old plate is not a content change");
+    }
+
+    #[test]
+    fn output_groups_reuse_a_decoded_candidate_but_verify_their_own_keys() {
+        let dir = Folder::new("shared-output-candidate");
+        let path = dir.file("photo.png");
+        write(&path, &png(40, 20, RED));
+        let mut cache = OutputImageCache::new();
+        let file = || found_at(path.clone()).unwrap();
+        let first = cache.cached(&mut file()).unwrap();
+        let link = LinkInfo::new(path.clone());
+        assert!(read_output_image("wrong-key", &link, file(), None, OutputImageCheck::Alternate, &mut cache).is_none());
+        let key = first.image.blob.content_key();
+        let found = read_output_image(&key, &link, file(), None, OutputImageCheck::Alternate, &mut cache).unwrap();
+        assert_eq!(found.image.blob.content_key(), key);
+        assert!(Arc::ptr_eq(&first, &cache.cached(&mut file()).unwrap()));
     }
 
     #[test]

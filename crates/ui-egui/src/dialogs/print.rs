@@ -1108,7 +1108,11 @@ fn check_preview_links(app: &VectorcraftApp, open: &mut Open, now: crate::print:
         return false;
     }
     open.links_checked = Some(now);
-    let changed = open.preview_art.invalidate_changed_links(app.session.active());
+    let changed = if force {
+        open.preview_art.verify_links_for_submission(app.session.active())
+    } else {
+        open.preview_art.invalidate_changed_links(app.session.active())
+    };
     if changed {
         open.preview = None;
         open.art = None;

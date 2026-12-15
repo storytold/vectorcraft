@@ -278,6 +278,9 @@ fn print_preview_refreshes_a_restored_raster_inside_a_held_placement() {
     let id = place(&mut s, &card);
     assert!(!s.doc().unwrap().doc.images[&placed(&s, id).key].is_proxy());
     let mut cache = cmd::print::PreviewArtCache::default();
+    let error = cmd::print::preview_with_art(&s, &json!({"includeArtboardFill":"invalid"}), &mut cache).unwrap_err();
+    assert!(error.to_string().contains("includeArtboardFill"));
+    assert!(cache.prepared_art().is_none(), "invalid parameters must not prepare linked art");
     let (preview, _) = cmd::print::preview_with_art(&s, &json!({}), &mut cache).unwrap();
     let warning = "linked image output as its preview";
     assert!(preview["warnings"].to_string().contains(warning), "{}", preview["warnings"]);
@@ -285,6 +288,65 @@ fn print_preview_refreshes_a_restored_raster_inside_a_held_placement() {
     assert!(cache.invalidate_changed_links(s.doc().ok()));
     let (preview, _) = cmd::print::preview_with_art(&s, &json!({}), &mut cache).unwrap();
     assert!(!preview["warnings"].to_string().contains(warning), "{}", preview["warnings"]);
+}
+
+#[test]
+fn print_recovers_a_preview_inside_two_held_placements() {
+    let dir = Folder::new("print-two-held-placements");
+    let photo = dir.file("photo.png");
+    let inner = dir.file("inner.vectorcraft");
+    let outer = dir.file("outer.vectorcraft");
+    let pixels = crate::tests_links::png(600, 300, RED);
+    write(&photo, &pixels);
+    let mut source = session();
+    crate::tests_links::place(&mut source, &photo);
+    save(&mut source, &inner);
+
+    let mut parent = session();
+    place(&mut parent, &inner);
+    let embedded = parent.execute("document.serialize", &json!({"format":"vectorcraft","includeLinked":true})).unwrap();
+    write(&outer, &decode(&embedded));
+    std::fs::remove_file(&photo).unwrap();
+    std::fs::remove_file(&inner).unwrap();
+
+    let mut job = session();
+    let id = place(&mut job, &outer);
+    assert!(!job.doc().unwrap().doc.images[&placed(&job, id).key].is_proxy());
+    let warning = "linked image output as its preview";
+    let preview = job.execute("print.preview", &json!({})).unwrap();
+    assert!(preview["warnings"].to_string().contains(warning), "{preview}");
+    write(&photo, &pixels);
+    let (full_size, warnings) = print_image_resolution(&mut job);
+    assert!(full_size, "the nested raster prints at full resolution: {warnings}");
+    assert!(!warnings.contains(warning), "{warnings}");
+}
+
+#[test]
+fn print_preflight_reuses_prepared_links_until_a_file_changes() {
+    let dir = Folder::new("print-preflight-recovered-cache");
+    let photo = dir.file("photo.png");
+    let saved = dir.file("job.vectorcraft");
+    let pixels = crate::tests_links::png(600, 300, RED);
+    write(&photo, &pixels);
+    let mut job = session();
+    crate::tests_links::place(&mut job, &photo);
+    save(&mut job, &saved);
+    std::fs::remove_file(&photo).unwrap();
+    open(&mut job, &saved);
+    write(&photo, &pixels);
+
+    let params = json!({"output":"print"});
+    let warning = "linked image output as its preview";
+    let first = job.preflight_panel_report(&params).unwrap();
+    let prepared = job.preflight_print_art.prepared_art().unwrap();
+    assert!(!first["outputWarnings"].to_string().contains(warning));
+    let again = job.preflight_panel_report(&params).unwrap();
+    assert_eq!(again, first);
+    assert!(std::sync::Arc::ptr_eq(&prepared, &job.preflight_print_art.prepared_art().unwrap()));
+    std::fs::remove_file(&photo).unwrap();
+    let missing = job.preflight_panel_report(&params).unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&prepared, &job.preflight_print_art.prepared_art().unwrap()));
+    assert!(missing["outputWarnings"].to_string().contains(warning));
 }
 
 #[test]
@@ -325,6 +387,47 @@ fn printing_recovers_raster_in_a_held_placement_without_a_cached_read() {
     let (full_size, warnings) = print_image_resolution(&mut job);
     assert!(full_size, "Print should recover the readable nested image: {warnings}");
     assert!(!warnings.contains("linked image output as its preview"), "{warnings}");
+}
+
+#[test]
+fn print_checks_sibling_primary_placements_before_a_grandchild_searches_copies() {
+    use std::sync::Arc;
+    use vectorcraft_doc::placed_document::MAX_PLACED_READS;
+
+    let dir = Folder::new("print-sibling-before-enclosing-copies");
+    let grandchild = dir.file("live/grandchild.vectorcraft");
+    let early = dir.file("live/early.vectorcraft");
+    let late = dir.file("live/late.vectorcraft");
+    let parent = dir.file("live/parent.vectorcraft");
+    star_source(&grandchild, "missing grandchild");
+    star_source(&late, "readable sibling");
+
+    let mut nested = session();
+    place(&mut nested, &grandchild);
+    save(&mut nested, &early);
+    let mut siblings = session();
+    place(&mut siblings, &early);
+    place(&mut siblings, &late);
+    save(&mut siblings, &parent);
+    std::fs::remove_file(&grandchild).unwrap();
+
+    let mut job = session();
+    let id = place(&mut job, &parent);
+    let original = placed(&job, id);
+    let hidden = job.execute("layer.new", &json!({"top":true})).unwrap()["id"].as_u64().unwrap();
+    job.execute("layer.setProps", &json!({"id":hidden,"visible":false})).unwrap();
+    let doc = Arc::make_mut(&mut job.doc_mut().unwrap().doc);
+    for i in 0..=MAX_PLACED_READS {
+        let mut copy = original.clone();
+        copy.link = vectorcraft_doc::LinkInfo::new(dir.file(&format!("missing-{i}/parent.vectorcraft")));
+        let id = doc.alloc_id();
+        doc.insert(Some(NodeId(hidden)), i, Node::new(id, NodeKind::PlacedDocument(Box::new(copy)))).unwrap();
+    }
+    let printed = job.execute("file.print", &json!({})).unwrap();
+    let warnings = printed["warnings"].to_string();
+    assert!(warnings.contains("1 placed document output as its preview: the source search reached its read limit"), "{warnings}");
+    let (_, paths) = pdf_contents(&decode(&printed));
+    assert!(paths > 0, "the later sibling still prints as vectors");
 }
 
 #[test]

@@ -24,7 +24,7 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 fn check(s: &mut Session, p: &Value) -> Result<Value> {
-    check_with_plates(s, p, None)
+    check_with_plates(s, p, None, None)
 }
 
 impl Session {
@@ -41,11 +41,19 @@ impl Session {
                 PlateChecks { pending: links.into_iter().flat_map(|link| link.ids).collect(), ..PlateChecks::default() }
             }
         };
-        check_with_plates(self, p, Some(checks))
+        if p.get("output").and_then(Value::as_str) == Some("print") {
+            let mut cache = std::mem::take(&mut self.preflight_print_art);
+            let report = check_with_plates(self, p, Some(checks), Some(&mut cache));
+            self.preflight_print_art = cache;
+            report
+        } else {
+            self.preflight_print_art = Default::default();
+            check_with_plates(self, p, Some(checks), None)
+        }
     }
 }
 
-fn check_with_plates(s: &mut Session, p: &Value, checks: Option<PlateChecks>) -> Result<Value> {
+fn check_with_plates(s: &mut Session, p: &Value, checks: Option<PlateChecks>, cache: Option<&mut super::print::PreviewArtCache>) -> Result<Value> {
     let output = text_param(p, "output", COMMAND)?.unwrap_or("pdf");
     if !matches!(output, "pdf" | "print" | "screen") {
         return Err(bad(COMMAND, "output must be pdf, print or screen"));
@@ -62,7 +70,7 @@ fn check_with_plates(s: &mut Session, p: &Value, checks: Option<PlateChecks>) ->
     let checks = checks.unwrap_or_else(|| check_plate_links(&plate_links(&st.doc), LinkBase::of(st), None));
     let mut statuses = super::links::statuses_with_plates(st, Some(&checks.changed));
     let context = if output == "print" {
-        let context = super::print::preflight_context(s, &indices)?;
+        let context = super::print::preflight_context(s, &indices, cache)?;
         // A placement reduced to its preview no longer carries a link in the prepared art.
         // Its original status still explains the fallback.
         statuses.extend(super::links::document_statuses(&context.art, LinkBase::of(st), Some(&checks.changed)));

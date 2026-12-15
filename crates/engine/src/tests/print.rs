@@ -838,6 +838,38 @@ fn print_warnings_include_art_visible_in_a_later_copy_on_the_sheet() {
     }
 }
 
+#[test]
+fn zero_opacity_group_skips_preview_warnings_but_preflight_still_reports_its_missing_link() {
+    use crate::tests_links::{Folder, RED, open, place, png, save, session, write};
+
+    let dir = Folder::new("print-zero-opacity-link");
+    let photo = dir.file("photo.png");
+    let saved = dir.file("job.vectorcraft");
+    write(&photo, &png(100, 100, RED));
+    let mut s = session();
+    let image = place(&mut s, &photo);
+    save(&mut s, &saved);
+    std::fs::remove_file(&photo).unwrap();
+    open(&mut s, &saved);
+    let warning = "linked image output as its preview";
+    let initial = s.execute("print.preview", &json!({})).unwrap();
+    assert!(initial["warnings"].to_string().contains(warning));
+
+    s.edit("Hide linked artwork under a zero-opacity group", |d, _| {
+        let art = d.remove(image)?;
+        let mut group = vectorcraft_doc::Node::group(d.alloc_id(), vec![art]);
+        group.opacity = 0.0;
+        d.insert(d.default_layer(), usize::MAX, group)?;
+        Ok(())
+    })
+    .unwrap();
+    let preview = s.execute("print.preview", &json!({})).unwrap();
+    assert!(!preview["warnings"].to_string().contains(warning));
+    let preflight = s.execute("document.preflight", &json!({"output":"print"})).unwrap();
+    assert!(!preflight["outputWarnings"].to_string().contains(warning));
+    assert!(preflight["findings"].to_string().contains("missingLink"));
+}
+
 /// The warnings of `file.print` (PDF and PostScript) and `print.preview` list what the job
 /// leaves out of the document or prints differently first, then the notes on the options.
 #[test]

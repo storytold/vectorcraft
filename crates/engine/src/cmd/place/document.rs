@@ -576,6 +576,7 @@ fn recover_placed(
         }
     });
     let mut recovered = BTreeMap::new();
+    let mut loaded = Vec::new();
     let mut limited = BTreeSet::new();
     let mut read_held = HashSet::new();
     let searches: &[_] = if base.alternate.is_some() { &[OutputSearch::Primary, OutputSearch::Copies] } else { &[OutputSearch::All] };
@@ -600,18 +601,25 @@ fn recover_placed(
                     }
                     let mut exhausted = false;
                     let copies = copies.get(p.key.as_str()).map_or(&[][..], Vec::as_slice);
-                    if let Some(file) = recover_file((p, copies), blob, (base, search), warnings, remaining, art, &mut exhausted) {
-                        let out = out.to_mut();
-                        out.keep_placed_read(p, file.blob.bytes.clone(), file.art);
-                        out.images.insert(p.key.clone(), file.blob);
-                        recovered.insert(p.key.clone(), file.link);
-                        previews.remove(&p.key);
+                    if let Some(file) = load_placed_file(p, blob, (base, search), remaining, art, &mut exhausted) {
                         recoverable.remove(&p.key);
+                        if remaining.is_some() {
+                            // Read siblings' direct paths before any child's nested copy search
+                            // can spend the enclosing document's shared allowance.
+                            loaded.push(((**p).clone(), copies, file));
+                        } else if let Some(file) = finish_placed_file(file, copies, base, warnings, remaining, art) {
+                            apply_placed_file(out, p, file, &mut recovered, &mut previews);
+                        }
                     } else if exhausted {
                         limited.insert(p.key.clone());
                     }
                 },
             );
+        }
+    }
+    for (p, copies, file) in loaded {
+        if let Some(file) = finish_placed_file(file, copies, base, warnings, remaining, art) {
+            apply_placed_file(out, &p, file, &mut recovered, &mut previews);
         }
     }
     if !recovered.is_empty() {
@@ -653,19 +661,37 @@ struct RecoveredFile {
     art: (Document, Node, Rect),
 }
 
+fn apply_placed_file(
+    out: &mut Cow<'_, Document>,
+    p: &PlacedDocument,
+    file: RecoveredFile,
+    recovered: &mut BTreeMap<String, LinkInfo>,
+    previews: &mut BTreeSet<String>,
+) {
+    let out = out.to_mut();
+    out.keep_placed_read(p, file.blob.bytes.clone(), file.art);
+    out.images.insert(p.key.clone(), file.blob);
+    recovered.insert(p.key.clone(), file.link);
+    previews.remove(&p.key);
+}
+
+struct LoadedPlacedFile {
+    link: LinkInfo,
+    blob: ImageBlob,
+    art: DocumentArt,
+    remaining: usize,
+}
+
 /// Read and validate the source together with its path. The general full-bytes cache can supply
 /// bytes from another path and therefore can't tell where the source's relative links belong.
-fn recover_file(
-    (p, copies): (&PlacedDocument, &[&LinkInfo]),
+fn load_placed_file(
+    p: &PlacedDocument,
     preview: &ImageBlob,
     (base, search): (LinkBase<'_>, OutputSearch),
-    warnings: &mut Vec<String>,
     remaining: Option<&Cell<usize>>,
     art: super::super::links::OutputArt,
     exhausted: &mut bool,
-) -> Option<RecoveredFile> {
-    use super::super::links::output_linked_images;
-
+) -> Option<LoadedPlacedFile> {
     let Some(_drawing) = Drawing::enter() else {
         *exhausted = true;
         return None;
@@ -681,20 +707,43 @@ fn recover_file(
         (p.link.clone(), preview.bytes.clone())
     };
     let name = link.name();
-    // The output readers verify the stored identities before any previews are replaced.
-    let a = opened_document_art(name, (&bytes, None, false), None, p.page(), p.bounding, p.page_box, "draw").ok()?;
-    // Canvas reads may already have resolved other files. Inspect the saved bytes directly.
-    if !preview.is_proxy() && !a.doc.images.values().any(ImageBlob::is_proxy) {
-        return None;
+    // Inspect the saved bytes directly. The canvas loader may have already followed other files.
+    let mut opened = opened_document_art(name, (&bytes, None, false), None, p.page(), p.bounding, p.page_box, "draw").ok()?;
+    opened.doc.layers.push(Arc::new(group(std::mem::take(&mut opened.nodes), opened.clip)));
+    if !preview.is_proxy() && !opened.doc.images.values().any(ImageBlob::is_proxy) {
+        let mut nested = false;
+        super::super::links::with_brush_art(&opened.doc).visit_stored_where(
+            |n, mask, symbol_root| art.includes(n, mask, symbol_root),
+            |n| nested |= matches!(n.kind, NodeKind::PlacedDocument(_)),
+        );
+        if !nested {
+            return None;
+        }
     }
-    let mut source = a.doc;
-    let mut sources = source.clone();
-    sources.layers = a.source_layers;
-    source.layers.push(Arc::new(group(a.nodes, a.clip)));
+    let blob = ImageBlob { mime: mime(name, &bytes).into(), bytes, proxy: preview.proxy.clone(), file_font: Default::default() };
+    Some(LoadedPlacedFile { link, blob, art: opened, remaining: remaining.get() })
+}
 
+fn finish_placed_file(
+    file: LoadedPlacedFile,
+    copies: &[&LinkInfo],
+    base: LinkBase<'_>,
+    warnings: &mut Vec<String>,
+    remaining: Option<&Cell<usize>>,
+    art: super::super::links::OutputArt,
+) -> Option<RecoveredFile> {
+    use super::super::links::output_linked_images;
+
+    let _drawing = Drawing::enter()?;
+    let LoadedPlacedFile { link, blob, art: opened, remaining: saved_remaining } = file;
+    let budget = Cell::new(saved_remaining);
+    let remaining = remaining.unwrap_or(&budget);
+    let mut source = opened.doc;
+    let mut sources = source.clone();
+    sources.layers = opened.source_layers;
     let prepared = {
         let limited = Cell::new(false);
-        let candidates = verified_copy_paths(copies, &link.path, &bytes, base, remaining, &limited);
+        let candidates = verified_copy_paths(copies, &link.path, &blob.bytes, base, remaining, &limited);
         let copies = RefCell::new((Vec::new(), candidates.fuse()));
         let alternate = |index| {
             let (verified, candidates) = &mut *copies.borrow_mut();
@@ -717,18 +766,12 @@ fn recover_file(
             Cow::Owned(output) => Cow::Owned(output),
         }
     };
-    let mut source = match prepared {
-        Cow::Borrowed(_) => source,
-        Cow::Owned(prepared) => prepared,
-    };
+    if let Cow::Owned(prepared) = prepared {
+        source = prepared;
+    }
     vectorcraft_brush::stored_art::StoredArt::read(&source).mount_as_stored(&mut source);
     let art = Arc::unwrap_or_clone(source.layers.pop()?);
-    let mime = mime(name, &bytes).into();
-    Some(RecoveredFile {
-        link,
-        blob: ImageBlob { mime, bytes, proxy: preview.proxy.clone(), file_font: Default::default() },
-        art: (source, art, a.frame),
-    })
+    Some(RecoveredFile { link, blob, art: (source, art, opened.frame) })
 }
 
 /// Search beside a copy only after a nested link has exhausted the parent's own paths. Both the

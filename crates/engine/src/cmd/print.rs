@@ -253,15 +253,27 @@ impl CachedPreviewArt {
 impl PreviewArtCache {
     /// Drop the prepared artwork if any file its recovery depended on changed.
     pub fn invalidate_changed_links(&mut self, state: Option<&crate::DocState>) -> bool {
-        let changed = self
-            .prepared
-            .as_ref()
-            .zip(state)
-            .is_some_and(|(art, state)| art.document == (state.uid, state.revision) && (!art.matches_document(state) || art.files.changed()));
+        self.invalidate_links(state, false)
+    }
+
+    /// Before accepting a print job, also check bytes of the plates used for the preview.
+    pub fn verify_links_for_submission(&mut self, state: Option<&crate::DocState>) -> bool {
+        self.invalidate_links(state, true)
+    }
+
+    fn invalidate_links(&mut self, state: Option<&crate::DocState>, verify_plates: bool) -> bool {
+        let changed = self.prepared.as_ref().zip(state).is_some_and(|(art, state)| {
+            art.document == (state.uid, state.revision) && (!art.matches_document(state) || art.files.changed(verify_plates))
+        });
         if changed {
             self.prepared = None;
         }
         changed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prepared_art(&self) -> Option<Arc<Document>> {
+        self.prepared.as_ref().map(|art| art.art.clone())
     }
 
     /// Whether an external file can change the prepared artwork.
@@ -305,14 +317,15 @@ fn preview_layout(s: &Session, p: &Value, cache: Option<&mut PreviewArtCache>) -
     let doc = &state.doc;
     let set = preset_or_saved(C, s, doc, p)?;
     super::printadvanced::flattener(C, &set, &s.prefs.flattener_presets)?;
+    let include_fill = super::fileio::include_artboard_fill(p).map_err(|e| bad(C, e))?;
     let (laid, ppd) = laid_out(C, set.clone())?;
     let full = match cache {
         Some(cache) => cache.art(state, laid.print_layers),
         None => Arc::new(full_print_art(state, laid.print_layers)),
     };
     let _reads = full.use_prepared_placed_reads();
-    let filled = super::fileio::with_artboard_fills(&full, p, 0..full.artboards.len()).map_err(|e| bad(C, e))?;
-    let doc = &*filled;
+    let filled = include_fill.then(|| full.with_artboard_fills(0..full.artboards.len())).flatten();
+    let doc = filled.as_ref().unwrap_or(&full);
     let mut pv = vectorcraft_pdf::preview(doc, &laid).map_err(|e| pdf_error(C, e))?;
     pv.setting_notes.extend(super::printadvanced::bitmap_notes(C, doc, &laid)?);
     let bitmap = laid.advanced.print_as_bitmap && laid.output.mode == vectorcraft_pdf::OutputMode::Composite;
@@ -342,13 +355,18 @@ pub(super) struct PreflightContext<'a> {
     pub warnings: Vec<String>,
 }
 
-pub(super) fn preflight_context<'a>(s: &'a Session, indices: &[usize]) -> Result<PreflightContext<'a>> {
+pub(super) fn preflight_context<'a>(s: &'a Session, indices: &[usize], cache: Option<&mut PreviewArtCache>) -> Result<PreflightContext<'a>> {
     let state = s.doc()?;
     let settings =
         json!({ "settings": { "artboards": "range", "range": indices.iter().map(|i| (i + 1).to_string()).collect::<Vec<_>>().join(",") } });
     let (set, _) = laid_out("document.preflight", preset_or_saved("document.preflight", s, &state.doc, &settings)?)?;
     super::printadvanced::flattener("document.preflight", &set, &s.prefs.flattener_presets)?;
-    let full = full_print_art(state, set.print_layers);
+    let full = if let Some(cache) = cache {
+        cache.invalidate_changed_links(Some(state));
+        (*cache.art(state, set.print_layers)).clone()
+    } else {
+        full_print_art(state, set.print_layers)
+    };
     let _reads = full.use_prepared_placed_reads();
     let filled = full.with_artboard_fills(0..full.artboards.len());
     let mut pv = vectorcraft_pdf::preview(filled.as_ref().unwrap_or(&full), &set).map_err(|e| pdf_error("document.preflight", e))?;

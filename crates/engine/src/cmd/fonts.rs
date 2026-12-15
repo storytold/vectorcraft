@@ -587,10 +587,11 @@ struct Printed<'a> {
     /// The objects of the document whose text doesn't fit.
     overflow: BTreeSet<NodeId>,
     /// The symbols and patterns whose art was walked.
-    symbols: BTreeSet<String>,
-    patterns: BTreeSet<String>,
+    symbols: BTreeSet<(String, bool)>,
+    patterns: BTreeSet<(String, bool)>,
     preflight: Option<PreflightType>,
     fallbacks: Option<PrintedFallbacks>,
+    painting: bool,
     owner: Option<NodeId>,
 }
 
@@ -608,6 +609,7 @@ impl<'a> Printed<'a> {
             patterns: BTreeSet::new(),
             preflight: None,
             fallbacks: None,
+            painting: true,
             owner: None,
         }
     }
@@ -629,6 +631,15 @@ impl<'a> Printed<'a> {
         if (!n.visible && !force_root) || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
             return;
         }
+        let painting = self.painting;
+        self.painting &= self.fallbacks.is_none() || n.opacity > 0.0;
+        if self.painting || self.preflight.is_some() {
+            self.visible_contents(n, areas);
+        }
+        self.painting = painting;
+    }
+
+    fn visible_contents(&mut self, n: &Node, areas: Option<&[Rect]>) {
         // A layer or group with effects, fills or strokes of its own prints where they paint (moved,
         // shadowed…), drawn from its members' shapes.
         let moved = vectorcraft_render::effects::has_container_appearance(n);
@@ -672,7 +683,7 @@ impl<'a> Printed<'a> {
             }
             let d = self.d;
             for name in patterns {
-                if self.patterns.insert(name.to_string())
+                if self.patterns.insert((name.to_string(), self.painting))
                     && let Some(p) = d.pattern(name)
                 {
                     for art in &p.art {
@@ -760,7 +771,9 @@ impl<'a> Printed<'a> {
     }
 
     fn record_image(&mut self, id: NodeId, im: &ImageObject) {
-        if let Some(fallbacks) = &mut self.fallbacks {
+        if self.painting
+            && let Some(fallbacks) = &mut self.fallbacks
+        {
             if self.d.placed_preview_hit_read_limit(&im.key) {
                 fallbacks.placed_read_limit.insert(im.key.clone());
             } else if self.d.is_placed_preview(&im.key) {
@@ -776,7 +789,7 @@ impl<'a> Printed<'a> {
 
     /// Adds the fonts of symbol `name`'s art, the first time it is shown.
     fn symbol(&mut self, name: &str) {
-        if self.symbols.insert(name.to_string())
+        if self.symbols.insert((name.to_string(), self.painting))
             && let Some(s) = self.boxes.symbol(name)
         {
             let own = std::mem::replace(&mut self.own, false);
