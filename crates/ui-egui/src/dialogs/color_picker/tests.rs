@@ -495,6 +495,31 @@ fn gradient_picker_edits_selected_stop_and_keeps_gradient() {
     }
 }
 
+#[test]
+fn a_gradient_picker_rejects_a_change_to_solid_character_paint() {
+    let (mut app, _ctx) = app();
+    let id = app.run("text.create", json!({"x": 20, "y": 100, "text": "AAAA BBBB"})).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setFill", json!({"ids": [id], "gradient": {"kind": "linear"}})).unwrap();
+    let pick = |app: &mut VectorcraftApp| {
+        app.select_tool("type");
+        app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 5, "caret": 9}));
+    };
+    pick(&mut app);
+    app.run("paint.setFill", json!({"color": "#8030c0"})).unwrap();
+    app.select_tool("selection");
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    let target = app.color_dialogs.pickers.last().unwrap().target.clone();
+    let owner = app.session.proxy_source_id(false);
+    assert!(matches!(target, Target::GradientStop { .. }));
+    assert!(target.paint_row_problem(&app).is_none());
+
+    pick(&mut app);
+    assert_eq!(app.session.proxy_source_id(false), owner, "the object and row stay the same");
+    assert_eq!(fill_hex(&app), "#8030c0");
+    assert!(target.paint_row_problem(&app).is_some());
+}
+
 /// The paint shown by the fill (or stroke) proxy.
 fn paint_of(app: &VectorcraftApp, stroke: bool) -> Paint {
     let (fill, line) = crate::panels::current_paints(app);

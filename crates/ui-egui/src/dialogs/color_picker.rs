@@ -97,7 +97,11 @@ impl Target {
             _ => return None,
         };
         let current_owner = app.session.proxy_source_id(stroke);
-        (current_owner != owner || defaults_only != gradient_defaults_only(app, stroke, current_owner))
+        let character_color = app.session.proxy_text_selection().is_some() && {
+            let (fill, line) = crate::panels::current_paints(app);
+            !matches!(if stroke { line } else { fill }, Paint::Gradient(_))
+        };
+        (character_color || current_owner != owner || defaults_only != gradient_defaults_only(app, stroke, current_owner))
             .then(|| tl!("The gradient changed while the Color Picker was open. Reopen this dialog to continue."))
     }
 }

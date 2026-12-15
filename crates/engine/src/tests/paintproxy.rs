@@ -417,6 +417,81 @@ fn proxies_show_the_first_selected_object_or_the_defaults() {
     let _ = id;
 }
 
+/// "Hello" with "He" white and "llo" purple (#800080), with the Type tool editing it and "llo"
+/// selected.
+fn white_and_purple_text(s: &mut Session) -> NodeId {
+    let r = s.execute("text.create", &json!({"x": 10, "y": 150, "text": "Hello"})).unwrap();
+    let t = NodeId(r["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [t.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ffffff"})).unwrap();
+    select_characters(s, t, 2, 5);
+    s.execute("paint.setFill", &json!({"color": "#800080"})).unwrap();
+    t
+}
+
+/// Select bytes `anchor..caret` of `t` with the Type tool.
+fn select_characters(s: &mut Session, t: NodeId, anchor: usize, caret: usize) {
+    if s.tool_id() != "type" {
+        s.select_tool("type", crate::tooling::ViewInfo::default()).unwrap();
+    }
+    s.set_tool_option("textSelection", &json!({"editing": t.0, "anchor": anchor, "caret": caret}));
+}
+
+/// The fills of `t`'s runs that hold text, as hex.
+fn run_fills(s: &Session, t: NodeId) -> Vec<(String, String)> {
+    let NodeKind::Text(text) = &node(s, t).kind else { panic!("not text") };
+    text.runs.iter().filter(|r| !r.text.is_empty()).map(|r| (r.text.clone(), r.style.fill.color().unwrap().to_hex())).collect()
+}
+
+/// While the Type tool has characters selected, the proxies show the first selected character's
+/// fill, the one `paint.setFill` changes, and "?" when the selected characters' fills differ.
+#[test]
+fn selected_characters_show_their_own_fill_in_the_proxies() {
+    let mut s = session();
+    let t = white_and_purple_text(&mut s);
+    let q = |s: &mut Session| s.execute("paint.proxies", &json!({})).unwrap();
+    let r = q(&mut s);
+    assert_eq!(r["fill"]["color"], json!(Color::from_hex("#800080").unwrap()), "the purple characters' fill");
+    assert_eq!((r["fillMixed"].as_bool(), r["strokeMixed"].as_bool()), (Some(false), Some(false)));
+    // A selection made backwards shows the same characters.
+    select_characters(&mut s, t, 5, 3);
+    assert_eq!(s.proxy_paints().0.color().unwrap().to_hex(), "#800080");
+    // Characters of both colors: the first one's fill, mixed.
+    select_characters(&mut s, t, 1, 4);
+    assert_eq!(s.proxy_paints().0.color().unwrap().to_hex(), "#ffffff");
+    assert_eq!(s.proxy_mixed(), (true, false));
+    // A caret selects no characters: the type object shows its first run's fill.
+    select_characters(&mut s, t, 3, 3);
+    assert_eq!(s.proxy_paints().0.color().unwrap().to_hex(), "#ffffff");
+}
+
+/// A hue change made from the proxy's color (as the Color panel's Hue slider makes it) recolors the
+/// selected purple characters and leaves the white ones alone.
+#[test]
+fn a_hue_change_from_the_proxy_recolors_only_the_selected_characters() {
+    let mut s = session();
+    let t = white_and_purple_text(&mut s);
+    let [_, sat, bright] = s.proxy_paints().0.color().unwrap().to_hsb();
+    let shifted = Color::from_hsb(120.0, sat, bright);
+    s.execute("paint.setFill", &json!({"color": shifted.to_hex()})).unwrap();
+    assert_eq!(run_fills(&s, t), vec![("He".to_string(), "#ffffff".to_string()), ("llo".to_string(), shifted.to_hex())]);
+    assert_ne!(shifted.to_hex(), "#ffffff", "the hue shows on a saturated color");
+}
+
+/// A type object selected as a whole shows "?" when its characters' fills differ, as two objects of
+/// different fills do, and no "?" when they match.
+#[test]
+fn type_with_characters_of_different_fills_shows_a_mixed_proxy() {
+    let mut s = session();
+    let t = white_and_purple_text(&mut s);
+    s.select_tool("selection", crate::tooling::ViewInfo::default()).unwrap();
+    s.execute("select.set", &json!({"ids": [t.0]})).unwrap();
+    assert_eq!(s.proxy_mixed(), (true, false));
+    assert_eq!(s.execute("paint.proxies", &json!({})).unwrap()["fillMixed"], true);
+    s.execute("paint.setFill", &json!({"color": "#800080"})).unwrap();
+    assert_eq!(s.proxy_mixed(), (false, false), "every character takes the one fill");
+}
+
 #[test]
 fn live_paint_and_appearance_items_feed_recent_colours() {
     let mut s = session();
