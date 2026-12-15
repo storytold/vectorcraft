@@ -632,13 +632,13 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "toolbar.addTool",
         "Toolbar: Add Tool",
         "",
-        "{tool: id, slot?: n, place?: \"before\"|\"after\"|\"group\", toolbar?: name} put `tool` in the current (Basic or Advanced) toolbar (with `toolbar`, in that toolbar made with New Toolbar), moving it if it is there already: before (default) or after slot `slot` (0 = the first; omitted: at the end) in its own slot, or into that slot's group (its flyout), as dropping a tool from the Edit Toolbar drawer does; saved with the preferences; returns the toolbar's slots (lists of tool ids)",
+        "{tool: id, slot?: n, place?: \"before\"|\"after\"|\"group\", toolbar?: name} put `tool` in the current (Basic or Advanced) toolbar (with `toolbar`, in that toolbar made with New Toolbar), moving it if it is there already: before (default) or after slot `slot` (0 = the first; omitted: at the end) in its own slot, or into that slot's group (its flyout), as dropping a tool from the Edit Toolbar drawer does; saved with the preferences; a change closes each open strip torn off the toolbar whose group has gone; returns the toolbar's slots (lists of tool ids)",
     ),
     (
         "toolbar.removeTool",
         "Toolbar: Remove Tool",
         "",
-        "{tool: id, group?: bool, toolbar?: name} take `tool` (with `group`, its whole group) out of the current toolbar (with `toolbar`, out of that toolbar made with New Toolbar; one not in it stays out), as dragging it into the Edit Toolbar drawer does; returns the toolbar's slots",
+        "{tool: id, group?: bool, toolbar?: name} take `tool` (with `group`, its whole group) out of the current toolbar (with `toolbar`, out of that toolbar made with New Toolbar; one not in it stays out), as dragging it into the Edit Toolbar drawer does; a change closes each open strip torn off the toolbar whose group has gone; returns the toolbar's slots",
     ),
     (
         "toolbar.addCommand",
@@ -662,7 +662,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "toolbar.reset",
         "Toolbar: Reset",
         "",
-        "{toolbar?: name} put the current (Basic or Advanced) toolbar back as it ships, undoing Edit Toolbar's changes (with `toolbar`, make that toolbar made with New Toolbar blank again); returns its slots",
+        "{toolbar?: name} put the current (Basic or Advanced) toolbar back as it ships, undoing Edit Toolbar's changes (with `toolbar`, make that toolbar made with New Toolbar blank again); a change closes each open strip torn off the toolbar whose group has gone; returns its slots",
     ),
     (
         "window.toolbar.new",
