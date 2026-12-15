@@ -1,11 +1,15 @@
-//! Live-effect plug-ins while a document opens: the plug-in effects drawn for its first view share
-//! a time budget of [`OPENING_BUDGET_MS`], and a stage that is not run for want of time, or that
-//! gives no result, is deferred: it draws its input art and is listed with the reason
-//! ([`Deferrals::list`]) until it runs again.
+//! Live-effect plug-ins while a document opens. A deferred stage draws its input art and is
+//! listed with the reason ([`Deferrals::list`]) until it gives a result.
+//!
+//! With a clock, the first view shares [`OPENING_BUDGET_MS`] across all live-effect runs.
+//! On `wasm32-unknown-unknown` without `web-clock`, the first view uses cached results and
+//! defers stages that would need to run. A refresh has no total or per-call time limit.
+//! Each call still has its instruction budget and other resource limits.
 //!
 //! One [`Deferrals`] belongs to each open document. Drawing that document on screen runs inside
 //! [`Deferrals::view`], which applies its budget and its deferred stages to the plug-in effects
-//! evaluated on that thread ([`crate::effect`]):
+//! evaluated on that thread ([`crate::effect`]). The following time limits apply when the
+//! host provides a clock.
 //!
 //! - until [`Deferrals::first_view_done`], every run takes the lesser of its per-call limit and
 //!   what is left of the budget, no run starts once the budget is spent, and a result that comes
@@ -14,8 +18,8 @@
 //!   stage whose input or parameters changed runs under the per-call limit;
 //! - [`Deferrals::refresh`] runs deferred stages again with a fresh budget.
 //!
-//! Work outside a view (exports, commands, drawing without a screen) runs every stage under the
-//! per-call limit. When such a run gives a result for a stage some document has deferred,
+//! Work outside a view (exports, commands, drawing without a screen) has no shared budget.
+//! The per-call deadline applies only with a clock. When a run gives a result for a deferred stage,
 //! [`revision`] changes, so that drawings made with the deferred stage are drawn again.
 
 use std::cell::RefCell;
@@ -280,7 +284,7 @@ impl std::fmt::Debug for Deferrals {
 
 /// What a budgeted run may take.
 pub(crate) enum Allowance {
-    /// No budget applies: the per-call limit.
+    /// No shared deadline. A clock, if available, still limits each call.
     Unlimited,
     /// At most this many milliseconds, which end the budget at `until`.
     Until { ms: u64, until: u64 },
@@ -360,8 +364,8 @@ impl Deferrals {
         self.state().report.take()
     }
 
-    /// Runs the deferred stages of the objects in `objects` (all of them when `None`) again with a
-    /// fresh budget: `run` is given those objects, draws them inside [`Deferrals::view`] on this
+    /// Retries the deferred stages of the objects in `objects` (all of them when `None`), with a
+    /// fresh time budget if a clock is available. `run` draws them inside [`Deferrals::view`] on this
     /// thread, and returns the objects it drew whole, every part of them reached. A stage the
     /// drawing does not reach (that of a hidden object, say) stays deferred as it was, and so does
     /// a stage input it does not reach, unless the object was drawn whole: the input is then one
@@ -482,8 +486,7 @@ impl Deferrals {
     }
 
     /// What a run starting now may take of the budget: the budget starts with the first run.
-    /// Without a clock, the first view runs nothing and a refresh runs every stage under its
-    /// per-call limit.
+    /// Without a clock, the first view starts no runs and a refresh has no shared deadline.
     pub(crate) fn allowance(&self) -> Allowance {
         let mut s = self.state();
         let Phase::Budgeted { started, first } = s.phase_here() else { return Allowance::Unlimited };
