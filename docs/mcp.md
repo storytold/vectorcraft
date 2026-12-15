@@ -3161,17 +3161,67 @@ message, as in `` `steps` must be a number, not "8" ``, and change nothing: `ste
 `object.envelope.makeWithWarp`, `resetWithWarp` and `options`; `rows`, `cols` and `columns` in
 `object.envelope.makeWithMesh`, `resetWithMesh` and `object.mesh.create`; `fidelity` in `object.envelope.options`;
 `highlight` in `object.mesh.create`; and `opacity` in `object.mesh.setPointColor`. An explicit null is refused; omit the key to keep its default.
-`object.mesh.create` refuses an `at` that is not two numbers with `` `at` must be [x, y] ``.
+`object.mesh.create` refuses an `at` that is not two numbers, `null` included, with `` `at` must be [x, y] ``.
+Saved steps retain the older behavior: an `at` of `null` means omitted.
 `object.mesh.create` leaves a path or compound path with more than one drawable subpath as it is
 ([help page](https://web.archive.org/web/20220302121432/https://helpx.adobe.com/illustrator/using/meshes.html), Create
-mesh objects). A compound path with a single drawable outline can still convert. A closed subpath with one anchor counts
-when a round or projecting stroke cap draws a dot there. If the path's last nonempty subpath is closed, an inside-aligned
-dot counts only when its anchor lies in the path's fill area. On success, `ids` lists the converted objects. `skipped` lists
-objects left as they are because they have multiple drawable subpaths or are distorted images. Each entry has an `id`
-and a `reason`. For paths and compound paths, `reason` contains
+mesh objects). A compound path with a single drawable outline can still convert. To convert a compound path, target the
+whole object. An explicit ID for one of its members is refused, including during Global Edit.
+Expand a Shaper group before converting its generated paths, including those wrapped in another group. To convert one
+of its original paths, remove that source from the group first. The command refuses artwork inside a live dimension
+at any nesting depth.
+
+A closed subpath with one anchor counts when a round or projecting stroke cap draws a visible dot.
+A dashed stroke draws a dot there only if its pattern places
+one there. An invalid or too-fine dash pattern draws the stroke solid. A solid stroke with a width profile draws no dot
+there. If the path's last nonempty subpath is closed, an inside-aligned dot counts only if it overlaps the fill area. An
+outside-aligned dot counts only if it extends past the fill area. This check uses the document's stroke width and ignores
+the canvas's zoom-dependent minimum. A path stays unchanged if the dot check reaches its overlap work limit or
+cannot determine which dots are visible. A gradient fill's colors are sampled over the bounds of the path's segments,
+excluding lone anchors.
+
+On success, `ids` lists the requested objects that converted. The command selects those meshes, including peers
+converted by Global Edit. With `at`, `index` identifies the point in the mesh for the last ID in that list.
+Global Edit builds each peer's mesh from its own outline and fill in the model's frame, maps `at` to the peer,
+and measures `tolerance` in document points on that peer. The conversion preserves object metadata such as notes,
+URLs, and compositing settings. Peers with multiple drawable subpaths or an inconclusive dot check stay as they are.
+After a partial conversion, paths and meshes keep their own geometry when the other type is edited. Shared changes
+such as opacity scrubs still reach both.
+The peer's bounding box follows the grid's rotation. A requested peer can convert at its mapped click even if the
+page click falls outside it. If a mapped click misses, the peer keeps its original outline and a requested peer
+appears in `skipped`. Later point edits reach peers with corresponding grids. A point
+or handle move uses the current grid frames and keeps the peer's colors and opacity. A singular or nonlinear transform
+ends that correspondence. Adding or removing a line makes that mesh's grid independent, even if later edits restore
+its dimensions. Whole-object transforms, including the move to the first cell in
+Step and Repeat Fill mode, and `object.mesh.expand` still use each peer's own grid and paint after independent point edits.
+Expand Gradient Mesh counts the selected meshes and their peers against the same expansion limits. If the combined
+expansion exceeds a limit or a mesh being expanded is damaged, the command returns an error and leaves the artwork unchanged.
+
+During the Global Edit session that expanded a mesh, its piece edits stay local. Group property changes still reach
+the corresponding expanded groups after their pieces are edited or deleted, or after a local opacity mask is added.
+Whole-group affine transforms act on each peer's own artwork, preserving hidden, locked, and directly placed descendants.
+In a group containing an expanded mesh, structural changes stay local. Later edits can still reach surviving children in
+matching slots, including inside a subgroup with a local deletion. Moving an ordinary nested subgroup with mismatched slots
+leaves the peer subgroup in place. Clipping paths and other outlines are compared in the group's placement before the edit.
+Point edits to live meshes inside groups still require grid correspondence.
+
+Make Pixel Perfect also passes on changes to the group stroke width. Live and expanded mesh peers keep their own appearance
+when Expand Appearance bakes the model into an image. Paths that could not convert keep their own geometry after
+the meshes expand. A new Global Edit session matches expanded groups by their contents, as it does other groups.
+
+`skipped` lists compound-path members, live Shaper artwork, artwork inside a live dimension including its label, and paths or compound paths with
+multiple drawable subpaths, an inconclusive dot check, or no outline a mesh can follow. It also lists distorted or linked
+images and images with unreadable pixels or unusable geometry. With `at`, it lists eligible paths, compound paths, and
+images beyond the point's tolerance.
+Other object kinds are ignored. Each skipped entry has an `id` and a `reason`. For multi-subpath refusals, the reason contains
 `` a path of several subpaths can't become a gradient mesh: release it first `` or
-`` a compound path can't become a gradient mesh: release it first ``. `warning` gives the skipped objects' reasons,
-each once, joined by `; `. If nothing converts, the command returns an error.
+`` a compound path can't become a gradient mesh: release it first ``. Other path reasons include
+`` the stroke dot overlap check reached its work limit ``, `` the stroke dot check couldn't determine which dots are visible ``,
+`` the path has no outline a gradient mesh can follow ``, and `` point is outside the object ``.
+`warning` gives the causes for requested skips and refused Global Edit peer conversions once each, joined by `; `.
+Distorted images share one cause with no object IDs. `skipped` lists only requested objects.
+If nothing converts, the command returns the first refusal in paint order as an error. If there was no refusal,
+it asks for a path, compound path, or embedded image.
 
 The graph commands refuse a value of the wrong type, naming the key, and leave the graph and the undo history as they
 were. `graph.setType` refuses `` `columnWidth` must be a number, not "50" `` for `columnWidth` and `clusterWidth`;
@@ -6373,8 +6423,10 @@ is given as it is, and resizing the outline in proportion never scales a match's
 matches are left as they are. A fill or stroke added or removed is added or removed on the matches whose fills and
 strokes lay in the same order; the others, and any other change to the list, take the whole list. In groups, an edit
 made to an object inside one of them (selected on its own) is given by the same rules to the object at its place in
-each of the others, whose hidden or locked objects are left as they are; when the group gains or loses objects, each
-other group takes its objects at that level, keeping its own ids in order. Whenever the document is put back (Undo,
+each of the others, whose hidden or locked objects are left as they are. When the group gains or loses objects, each
+other group takes its objects at that level, keeping its own ids in order, except that groups containing live meshes
+keep their own children and share deletions only when the current slots correspond. The notes for `object.mesh.create`
+describe how expanded meshes affect this behavior. Whenever the document is put back (Undo,
 Redo, a cancelled drag or scrub), the matches it no longer has leave the Global Edit, which ends when fewer than two
 are left. An edit that would take any match past the canvas fails with the coordinates-out-of-range error and changes
 nothing. Nothing of it is saved. Before Global Edit starts, while one object that `select.globalEdit` accepts is
@@ -6542,6 +6594,9 @@ the window's edge.
 {"name":"invoke_menu","arguments":{"command":"window.toolsBesideCanvas","params":{"on":true}}}
 ```
 
+`window.floatTools {tool, floating?}` (remote mode, `invoke_menu`) opens a strip for a group of several tools on the
+Tools panel. Set `floating` to `false` or omit it to put back a strip that Edit Toolbar leaves open with one tool.
+
 ## Tool icons
 
 Preferences › User Interface › Tool Icons (`prefs.set {key: "uiToolIcons", value}`) chooses the pictures the tools
@@ -6569,7 +6624,9 @@ Preferences saved without the key use `language`. Any other value is an error an
 
 ## Docking toolbars made with New Toolbar
 
-A toolbar made with New Toolbar floats when it is made. `window.toolbar.dock {name, side?, order?}` (remote mode,
+A toolbar made with New Toolbar floats when it is made. When the toolbar shows again, a strip hidden with it reopens
+if a current group of several tools starts with the strip's first tool, and an edit that removes a strip's group or
+leaves it one tool closes the open strip. `window.toolbar.dock {name, side?, order?}` (remote mode,
 `invoke_menu`) docks it as a column of the dock along the window's left or right edge, and a hidden toolbar shows.
 `side` is `left` or `right` (`start` and `end` also work); without it, the toolbar docks at the edge it docks at
 now, else at the edge of the docked panel it left when it floated or was hidden, else at the left. `order` is the
@@ -6749,7 +6806,8 @@ keyboard focus, runs `learn.locateTool {tool}`, which marks where the tool is in
 it: its toolbar button, or the tool's row in its group's flyout, which opens when the button shows another tool of the
 group. A group torn off into a strip comes to the front with the tool marked in it. A tool that no shown toolbar holds
 is marked in the All Tools drawer, which opens; the tool is not added to a toolbar. A Tools panel hidden with
-Window › Tools shows again. A target below the window's bottom scrolls into view. The mark lasts 3 seconds after it
+Window › Tools shows again, reopening a hidden strip if a current group starts with the strip's first tool. A target
+below the window's bottom scrolls into view. The mark lasts 3 seconds after it
 first shows; Escape or the next locate removes it. The reply is `{tool, location, toolbar}`: `location` is `toolbar`,
 `flyout`, `strip`, `allTools` or `unavailable`, and `toolbar` names the toolbar made with New Toolbar that holds the
 tool (null for the Tools panel's). While Presentation Mode or Tab hides the toolbars, the reply is `unavailable` with
@@ -8815,6 +8873,11 @@ scope, but their pixels are never recolored. `includeImages: false` leaves other
 For `edit.colors.*`, `fill: false` leaves colorized image fills unchanged. `recolor.apply` always includes fills.
 `edit.colors.toGrayscale` and `edit.colors.adjustBalance` with `mode: "gray"` and `convert: true` store an embedded image
 with one gray channel, so a PDF writes it in gray.
+A CMYK embedded image is recolored from its inks, and it stays a CMYK image (8 bits per ink, keeping its CMYK ICC
+profile) when every new color is CMYK, as with `edit.colors.invert`, `edit.colors.saturate` and
+`edit.colors.adjustBalance` without `convert`. `edit.colors.toCMYK` stores an opaque RGB image as a CMYK image, and
+leaves a CMYK image unchanged. An RGB image with transparent pixels stays RGB.
+`edit.colors.toRGB`, and any other pass that gives RGB colors, stores a CMYK image as an RGB image.
 `includePatterns: false` leaves patterns out. The Blend commands also grade gradient meshes, which keep their shading.
 The `edit.colors.*` commands, including the Blend commands, and `recolor.apply`, `paint.invert`, `paint.complement`,
 `addon.color.filter` and `addon.color.applyNearestSwatch` record no undo step when they change nothing, for example
@@ -9297,8 +9360,9 @@ Open still opens such a file with the default graphic styles and a note saying t
 
 ## Symbol libraries
 
-Symbol libraries are read-only sets of symbols: seven generated in code (Basic Shapes, UI Frames, Map Markers,
-Inventory Icons, Skill Icons, Weather Icons, Nature Icons with Leaf, Flower, Tree, Mountain and Wave, Media Controls), the `.vectorcraft` files in
+Symbol libraries are read-only sets of symbols: twenty-two generated in code (Basic Shapes, UI Frames, Map Markers,
+Inventory Icons, Skill Icons, Weather Icons, Nature Icons with Leaf, Flower, Tree, Mountain and Wave, Media Controls,
+Currency Tokens, World Props, Party Roles, Loot Chests, Resource Nodes, Quest Marks, Status Pips, Vehicle Icons, Dialogue UI, Crafting Stations, Arrow Marks, UI Badges, Hazard Signs and Tool Icons), the `.vectorcraft` files in
 the user library folder of the desktop app (User Defined) and the symbols of any document loaded with
 `symbol.loadLibrary`. `symbol.libraries` lists them (`id`, `name`, `category`: `builtIn`, `user` or `loaded`, `count`)
 and `symbol.library {library}` returns one's symbols (`name`, `size`, `registration`, `exportType`; `library` is an
@@ -9626,11 +9690,14 @@ Without a `name`, `object.pattern.edit` edits the pattern that fills or strokes 
 `object.repeat.mirror` return the error "no such object id N", and change nothing, when an `ids` entry names no object,
 even when the other entries name objects.
 
-`object.repeater.make` makes a Repeater from two or more objects (`ids`, else the selection): copies of the shapes on a
-grid that fills the boundary, a path or compound path. `boundary` names the boundary; without it, the object with the
-largest bounds is the boundary. The Repeater keeps the shapes, then the boundary, as its source. The grid is centered on
-the boundary's bounds and turned by `angle` (degrees, clockwise); the copies keep the shapes' own angle, and the flips
-and the fit to a cell follow the grid's axes. Each cell is `extentW` by `extentH` points (default:
+`object.repeater.make` makes a Repeater from two or more outermost objects (`ids`, else the selection).
+`boundary` names one of those objects, a path or compound path that the copies fill. When omitted, only the
+outermost objects given are candidates. The command chooses the path or compound path with the largest geometric
+bounds area, favoring the backmost object in a tie. Guide paths are never chosen as the default boundary.
+If `ids` names a group, its larger child path, and a smaller separate path, the separate path becomes the boundary.
+The Repeater keeps the shapes, then the boundary, as its source.
+The grid is centered on the boundary's bounds and turned by `angle` (degrees, clockwise). The copies keep the shapes'
+own angle, and the flips and the fit to a cell follow the grid's axes. Each cell is `extentW` by `extentH` points (default:
 the shapes' size, at least 1 pt wide and high), cells are `spaceX` and `spaceY` apart (default: a quarter of the cell),
 and the shapes are scaled to fill `content` percent of a cell (0 to 1000, default 100), keeping their proportions.
 `shiftX` moves every other row across and `shiftY` every other column down, in percent of a step (-1000 to 1000 inclusive,
@@ -9746,8 +9813,11 @@ with the final outline. Thin clipped pieces can supply the style or name when th
 including across selected objects.
 A group whose prepared union is empty supplies neither. If the overlap check cannot determine which
 clipped objects supply the style or name, Unite reports an error and leaves the art unchanged.
-The other Shape Modes use the selected precision for clipping and the group's union. A preliminary group union
-that exceeds the budget reports a complexity error without the "select fewer objects" suffix and leaves the art unchanged.
+The other Shape Modes use the selected precision for clipping and the group's union. An empty group union still
+counts as an operand for Intersect and for the base object in Minus Front and Minus Back. These cases report an
+empty result and leave the art unchanged. When a group of lines causes the empty result, the error names Outline Stroke.
+A preliminary group union that exceeds the budget reports a complexity error without the "select fewer objects"
+suffix and leaves the art unchanged.
 ```json
 {"name":"run_command","arguments":{"command":"object.pathfinder.options","params":{"precision":0.1,"removeUnpainted":true}}}
 ```
@@ -10296,7 +10366,17 @@ art, or the instance's own, paint onto it.
 `object.expand {object?, fill?, stroke?, gradient?, steps?}` (Object → Expand…) turns the selection into plain art in
 one undo step. `object` (on by default) turns the symbol instances in the selection without effects (on the instance
 or on its fills and strokes) and not in perspective, those in a placed document's art included, into their art as `symbol.breakLink` places it (the instances
-that art holds stay instances; a hidden or locked instance's art stays hidden or locked), outlines type, turns live shapes into paths and bakes effects; `stroke` (on)
+that art holds stay instances; a hidden or locked instance's art stays hidden or locked), outlines type, turns live shapes into paths, turns gradient meshes, those in blends, repeats and envelopes included,
+into groups of flat-colored pieces in their place in the stacking order (as `object.mesh.expand` does) and bakes effects.
+A mesh's perspective plane, Text Wrap and any effect that could not be baked stay on its group. The pieces are cut and
+colored as in SVG export. If the mesh has no see-through points, and neither it nor a group it is in has Text Wrap,
+each piece extends under later pieces, except across a fold, to keep the background from showing at their shared edges. Area type that wrapped
+around the mesh's bounding box wraps around the group's pieces after expansion, as it does around any group. A mesh in a
+blend that stays live (the steps of a blend of blends) stays a mesh. Mesh expansion makes at most 4,000,000 objects, and
+no more objects and anchor points than keep the document within the limits for opening a document (4,194,304
+objects and 33,554,432 anchor points, or 524,288 and 4,194,304 in the web build), counting its objects, the anchor
+points of its paths and the outlines area type wraps around. Past a limit, the whole Expand is an
+error that leaves the artwork unchanged. `stroke` (on)
 outlines strokes into filled paths, the stroked paths that baking effects leaves included (a group's own stroke among
 them, #3089); `fill` (on) expands gradient fills: with `gradient: "objects"` (the default) into
 `steps` (1–1000, default 255) solid objects (rectangles across a linear gradient, each from its band to the far end so
@@ -10446,6 +10526,9 @@ unit values instead of the physical save default. Pixel rulers write bare dimens
 `pt` when the document retains point-sized SVG provenance, otherwise bare dimensions.
 
 For SVG saves, Show Code and Show in Browser use the output units resolved by the save command.
+
+SVG and SVGZ export preserve the sides of an uneven width profile when a symbol instance is mirrored.
+An instance whose stroke needs this correction is written as its own art so SVG viewers draw it as on the canvas.
 
 ## SVG interactivity
 
@@ -11653,9 +11736,9 @@ refuse a clipping group that holds a distorted image of a DCS file's plates. Pla
 a raster image or a DCS file puts the new image's pixels between the old image's corners, in one undo step; the new
 image's transform is the old one scaled to the new pixel size, the clipping path a PSD, PSB or DCS file names is
 drawn through the corners, and each slice a PSD or PSB file brings in covers the box around its part of the pixels
-where the corners put it. Create Gradient Mesh (`object.mesh.create`) converts the other objects it is
-given and lists each distorted image it leaves as it is in `skipped`, with its `id` and the error as `reason`; with
-nothing else to convert, it returns that error. Update Links (`links.update`) and Relink
+where the corners put it. When Create Gradient Mesh (`object.mesh.create`) converts an eligible object, it lists
+each requested distorted image in `skipped` with its `id` and `reason`. If all requested objects are distorted images,
+it returns the first refusal as an error. Update Links (`links.update`) and Relink
 (`links.relink`) put the file's pixels between a distorted image's corners, without applying its Placement Options or
 Relink's `preserve`. When `preserve` is given, Relink adds a `warnings` entry naming those images; without it, Relink
 adds none for them. The clipping path a PSD, PSB or DCS
@@ -12915,6 +12998,22 @@ File Handling › `appendConverted` (on by default): an older native file (the f
 older format version) opens titled `<name> [Converted]`, and Save doesn't write over it: `document.save` without a
 `path` answers with a suggested `.vectorcraft` name (the app asks for one). Off, it opens under its own name and Save
 writes over it.
+
+The File Handling preference `hostSaveInPlace` is off by default and appears when a web host can open files.
+With it on, a document the hosting page opens
+(`vectorcraft:open`, `window.vectorcraft.openFile`) keeps the file's name as its file, so Save sends it back to the page
+under that name and in its format without asking, where a file of that format opened from disk would save back. A
+file whose name another open document already has as its file opens untitled, and on the web Save of a document whose
+file name another open document shares asks for a name and a format, suggesting a numbered name no open document
+uses. The app checks the suggestion again after any follow-up options or confirmation dialog. If another document
+took the name, Save asks again with the next available number. You can replace the suggestion with a name of your
+choice. An automatic save to the hosting page checks every filename it will write, including companion files.
+If a name is taken or too long, the app stops before writing any files.
+With the preference off, the document opens untitled and its first Save asks for a name and a format
+(see `docs/web-embed.md`). Keep the cleaned filename within 255 characters, including the extension.
+The `vectorcraft:open` bridge keeps the first 255 characters. With `window.vectorcraft.openFile`, a longer
+cleaned name opens the document untitled even with the preference on, so its first Save asks for a name
+and a format. `prefs.set` requires a boolean.
 
 ## Width points
 
@@ -14884,6 +14983,14 @@ Batch exports (#1935):
   `preset`, its format settings, its prefix (none when it has none), its `folders` (Create Sub-folders is on for `rows`
   only) and anti-aliasing. With Create Sub-folders off, `assets.export` writes every file into the folder itself,
   mobile and density rows included.
+- **Extended dialog options:** with the File Handling preference `exportForScreensExtended` on (`prefs.set`; off by
+  default), the Export for Screens dialog also shows Export Preset (Custom and every preset, with Save Preset… and
+  Delete Preset buttons; Delete applies to a saved preset only), Folders (the five `folders` modes, in place of
+  Create Sub-folders), Insert (adds a token to the end of the filename pattern), Start at (`counterStart`, a whole
+  number from 0 to 999999), an example of the first file's name, and a Preset list for the format rows (Custom, or the
+  mobile or density rows). With it off, the dialog shows its standard controls only. Whatever the preference, `ui.dialog.set` on the dialog takes `folders`
+  (one of the five modes) and `counterStart` (a whole number from 0 to 999999) and refuses other values, and
+  `ui.inspect` reports the folder mode in effect as `folders`.
 
 ```json
 {"name":"run_command","arguments":{"command":"document.exportForScreens","params":{"range":"1-3","name":"COMPANY-Logo-<filename>-####-YYYYMMDD","folders":"format","formats":[{"format":"svg"},{"format":"png"},{"format":"pdf"},{"format":"pdf","suffix":"-print","marks":{"trim":true,"registration":true,"colorBars":true,"pageInfo":true}}]}}}
@@ -15073,6 +15180,10 @@ each `%%Page` sets its paper size, separations name their ink (`%%PlateColor`) a
 (`frequency`, `angle`, a round dot), a fixed flatness is written
 (`setflat`), negatives invert the transfer, and the marks print in Registration. PostScript has no transparency: it
 is flattened first with `flattenerPreset` (`medium` by default; `high`, `low` or a saved one), with a warning.
+
+PostScript separations apply brush overprint to symbol paints and colorized images in brush stamps. They warn when
+the symbol expansion limit leaves artwork out of an overprinting stamp. Print separations preserve source pixels
+for colorized brush tips and brush opacity masks when the same image also prints as artwork.
 
 The Graphics section's Fonts setting (`settings.graphics.fonts`) sets how the PostScript file carries type in a solid
 fill, as [the help page](https://help.adobe.com/archive/en_US/illustrator/cs3/illustrator_cs3_help.pdf#page=418)
@@ -16911,19 +17022,43 @@ for near matches; when none passes, the shape stays an outline. Glyphs fused int
 or 65,536 path elements is matched whole only. One command groups at most 16,384 contours, in selection order; the shapes after them are
 matched whole only. Near matching compares a shape with the glyphs of at most the 256 outlines closest to it in
 proportion; glyphs drawn alike (copies of one font under other names, or one outline under several characters) are one
-outline and are fitted once. It takes at
-most 50 million point comparisons per shape and 2 billion per command, ranking a glyph by proportion counting as one
-comparison per contour and one more, and comparing its outline with one of at most 4 others that hash alike counting
-as one per element of its outline; past them, the glyphs not yet ranked or compared are left out. Those 256 outlines
-can all be glyphs of other fonts drawn alike (a period or a dot): a shape matched whole, whose matches are all near
-matches in other fonts than that of the line before it, is also compared with the glyphs of the 256 outlines of that
-line's font closest to it in proportion when it does not join the line, and joins the line when one of them fits. A
-shape with an exact match, a shape split into several glyphs, a shape that matches no glyph at all and a shape after an
-unmatched shape are not compared again. It looks glyphs up for at most 1,024 distinct shapes and runs per command: every selected shape first, in
-selection order, then the runs of groups of the compound paths. With letters of a selected image, the outlines and the
-letters each keep up to 512 of them when both have more, and either takes the room the other leaves. Glyphs close only to the shapes and runs past that
-limit are not looked up. At most 262,144 glyphs are drawn to check whether they could near match, and at most 32,768
-are indexed for it, each face taking an equal share of both; of a face's glyphs, those closest to the selected shapes
+outline and are fitted once. Each near-match lookup for a shape has a work budget of 50 million point comparisons. All
+near-match lookups in an index share a budget of 2 billion. Ranking a glyph by proportion counts as one comparison
+per contour plus one. Comparing its outline with one of up to four others that hash alike counts as one per outline
+element. The last check, of how far a fitted glyph's outline lies from the shape's, is not counted. The search leaves
+out glyphs it has yet to rank or compare when a budget runs out.
+
+The 256 outlines can all belong to other fonts. If a whole shape has near matches only in fonts other than the
+preceding line's font and cannot join that line, Retype searches the main indexes for up to 256 of the closest
+outlines in that font per index. The shape joins when one of those glyphs fits the line. An exact match, a split
+shape or an intervening unmatched shape prevents this lookup.
+
+After the font search, Retype retries unmatched shapes with a positive tolerance. It tries up to four of the
+highest-ranked fonts, using only matches found before the retry and the same ranking as for a line. In each font,
+it compares the whole shape with the glyphs of up to 256 outlines closest to it. It skips shapes that cannot
+be looked up for near matches, including those with more than 8 contours. Retype builds a separate index for these
+fonts using the first 1,024 distinct near keys from eligible unmatched shapes. A near key records the contour count
+and the sum of the absolute contour areas divided by the square of the total contour length. Once that limit is
+reached, the retry skips a later shape with a new key. A later shape with an already admitted key remains eligible.
+The retry index has its own budget of 2 billion point comparisons, and each lookup in one font has a budget of 50
+million, counted the same way. A recovered shape first tries any matches in the preceding line's font, then the candidates in its
+highest-ranked matched font. If it still cannot join, it can also use the preceding line's font lookup described
+above. If the shape starts a line, it uses the highest-ranked font in which it can start one.
+
+To retry a skipped shape, first undo the call if it made text. Then run Retype with a positive tolerance on smaller
+parts of the original selection that together cover it, with each shape in one part only and each skipped shape in the
+same part as nearby shapes that Retype recognized. For outlines, select the shapes of one part at a time. Retype reads a
+whole image, so for an image make a copy for each part and crop it (Crop Image or `object.cropImage` with a `rect`) so
+that the crops do not overlap and no letter is cut, then select one cropped copy at a time and delete the copies when
+done. If the image has a color mask that takes its colors from the edges or corners, leave background along the edges
+and corners of each crop, because the mask picks its colors again from the cropped pixels. Before cropping a linked image that shows its stored preview, update its link or relink it to a readable file.
+
+For the main near-match search, Retype indexes at most 1,024 distinct near keys per command. It collects keys from
+outlines and image letters separately, taking whole shapes in piece order before runs of compound path groups. If
+the outlines and image letters both supply more than 512 distinct keys, each initially gets room for 512. Either
+can use room the other leaves, and overlapping keys can leave room for more outline keys. A glyph must be close to
+an indexed key to be looked up for near matching. At most 262,144 glyphs are drawn to check whether they could near
+match, and at most 32,768 are indexed for it, each face taking an equal share of both; of a face's glyphs, those closest to the selected shapes
 in proportion are indexed. These limits apply to each set of up to 96 fonts compared and to each installed font read
 (see Retype installed fonts). When Retype finds fonts past the first 96, every shape is matched again with all the fonts
 found, and the limits start again for that match.

@@ -381,6 +381,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "On the desktop, exports to files and packages are written in the background while you keep editing, except 3D exports; off, you wait for them.",
     ),
     (
+        "exportForScreensExtended",
+        "Export for Screens also shows Export Preset with Save and Delete buttons, Folders in place of Create Sub-folders, Insert for filename tokens, Start at, an example file name and a Preset list for the format rows; off, it shows the standard controls only.",
+    ),
+    (
         "autosaveRecovery",
         "Every few minutes, keeps a recovery copy of each document with unsaved changes made since its last copy; off, no timed copies are made.",
     ),
@@ -436,6 +440,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "useCompression",
         "VectorCraft files and templates are saved compressed, so they are smaller, unless a save says otherwise; saves for versions that cannot open compressed files stay uncompressed.",
+    ),
+    (
+        "hostSaveInPlace",
+        "Save sends a document the hosting page opened back to the page under the file's name and in its format; a file VectorCraft can't save back still asks. Off, the first Save asks for a name and a format.",
     ),
     // Clipboard Handling
     (

@@ -253,10 +253,10 @@ impl Renderer {
         let tb = t.xf.transform_rect_bbox(g.bounds);
         // Overprinting characters darken per draw, like overprinting fills and strokes
         // ([`proof`]); the object blend mode is Normal here or applied by an enclosing layer.
-        let overprints = proof::overprints(f.opts);
+        let overprints = f.brush_plate.is_some() || proof::overprints(f.opts);
         let source_doc = f.unseparated.map(crate::SymbolBoxes::document).unwrap_or(f.doc);
         let white = self.proof_art.as_ref().and_then(|prepared| prepared.discard_white_for(source_doc));
-        let overprints_for_run = character_overprints(f, n.id, white);
+        let overprints_for_run = character_overprints(f, n.id, white, overprints);
         if t.anti_alias != TypeAntiAlias::Sharp
             && !(overprints && t.runs.iter().enumerate().map(&overprints_for_run).any(|(fill, stroke)| fill || stroke))
             && self.draw_type_edges(ctx, f, n, t, g, kept)
@@ -313,6 +313,7 @@ impl Renderer {
                 self.draw_glyph_image(ctx, f, image, t.xf * *to_text);
             }
             for (_, art) in colours.iter().filter(|(r, _)| *r == i) {
+                overprint(ctx, false);
                 self.draw_colour_glyph(ctx, f, art, t.xf);
             }
             let path = g.run(i);
@@ -692,8 +693,8 @@ fn character_overprints<'a>(
     f: &'a Frame,
     id: crate::NodeId,
     prepared_white: Option<Arc<DiscardWhite>>,
+    enabled: bool,
 ) -> impl Fn((usize, &vectorcraft_doc::TextRun)) -> (bool, bool) + 'a {
-    let enabled = proof::overprints(f.opts);
     let doc = f.unseparated.map(crate::SymbolBoxes::document).unwrap_or(f.doc);
     let original = std::cell::OnceCell::new();
     let composite = f.opts.proof.as_ref().is_none_or(|p| p.separations.is_none());

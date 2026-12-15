@@ -379,6 +379,8 @@ pub(crate) struct Inputs {
     /// A hash of the inputs as found when the raster was made: those every raster reads, those
     /// `reads` names, and what the effects read themselves ([`Inputs::with`]).
     pub(super) key: u64,
+    /// Print plate used by generated brush colors in the raster.
+    pub(super) brush_plate: Option<vectorcraft_doc::BrushPlate>,
     /// The document's resources and the color settings `key` was found with: holding them keeps
     /// the addresses they hashed for their values ([`DocInputs`]).
     pub(super) _doc: Arc<DocInputs>,
@@ -386,7 +388,7 @@ pub(crate) struct Inputs {
 
 impl PartialEq for Inputs {
     fn eq(&self, other: &Self) -> bool {
-        (self.reads, self.key) == (other.reads, other.key)
+        (self.reads, self.key) == (other.reads, other.key) && self.brush_plate == other.brush_plate
     }
 }
 

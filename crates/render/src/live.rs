@@ -177,8 +177,8 @@ struct Shown {
 /// Hash into `h` what the evaluation of `n` reads from the document and from placed files: the
 /// tilings ([`crate::pattern::hash_tiling`]) of the patterns in the fills and strokes of its
 /// objects and of type's characters, the address of each symbol instance's art, and the address of
-/// the read of each placed file that [`vectorcraft_doc::PlacedDocument::art`] shows (none before
-/// the file is read) with whether that art is the crossed box
+/// the read of each placed file that [`vectorcraft_doc::PlacedDocument::art_in`] shows (none before
+/// the file is read), its brush scope, and whether that art is the crossed box
 /// ([`vectorcraft_doc::placed_document::Crossed`]), and the address of the document's pixels for each image whose
 /// own fills or strokes follow them ([`crate::effects::follows_image_pixels`]). It walks `n` and
 /// then, one at a time from a list, the opacity-mask, pattern and symbol art it finds, each pattern
@@ -216,8 +216,8 @@ fn hash_resources<'a>(symbols: &SymbolBoxes<'a>, n: &'a Node, shown: &mut Shown,
                     }
                 }
                 NodeKind::PlacedDocument(p) => {
-                    let read = vectorcraft_doc::placed_document::read_cached(p);
-                    read.as_ref().map(|r| Arc::as_ptr(r) as usize).hash(h);
+                    let (read, scoped_brushes) = p.art_read(Some(doc));
+                    read.as_ref().map(|r| (Arc::as_ptr(r) as usize, scoped_brushes)).hash(h);
                     // The art is the crossed box instead in some Outline frames.
                     vectorcraft_doc::placed_document::crossed().hash(h);
                     shown.reads.extend(read.as_ref().map(Arc::downgrade));
@@ -733,6 +733,36 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placing_the_same_read_with_scoped_brushes_changes_the_live_cache_key() {
+        use vectorcraft_doc::placed_document::{PageBox, prime};
+        use vectorcraft_doc::{Appearance, ImageBlob, LinkInfo, NodeId, PlacedDocument};
+        let frame = Rect::new(0.0, 0.0, 20.0, 20.0);
+        let placement = PlacedDocument {
+            link: LinkInfo::new("brush-scope.vectorcraft"),
+            key: "live-cache-brush-scope".into(),
+            bounding: false,
+            page_box: PageBox::Crop,
+            width: frame.width(),
+            height: frame.height(),
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let mut stroke = vectorcraft_doc::StrokeLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), 2.0);
+        stroke.brush = Some("3 pt. Round".into());
+        let appearance = Appearance { items: vec![vectorcraft_doc::AppearanceItem::Stroke(stroke)], ..Default::default() };
+        let art = Node::path(NodeId(1), craft_geom::shapes::rectangle(frame), appearance);
+        let mut doc = Document::new(20.0, 20.0);
+        let blob = ImageBlob::new("application/json", vec![3, 2, 1]);
+        prime(&placement, blob.bytes.clone(), (doc.clone(), art, frame));
+        doc.images.insert(placement.key.clone(), blob);
+        doc.mount_placed_resources([placement.clone()]);
+        let mut scoped = doc.clone();
+        vectorcraft_brush::scope_placed_brushes(&mut scoped);
+        let n = Node::new(NodeId(2), NodeKind::PlacedDocument(Box::new(placement)));
+        assert_ne!(resources_key(&doc.symbol_boxes(), 0, 0, &n).0, resources_key(&scoped.symbol_boxes(), 0, 0, &n).0);
+    }
 
     #[test]
     fn a_mesh_patch_of_slivers_leaves_no_holes_with_hard_edges() {

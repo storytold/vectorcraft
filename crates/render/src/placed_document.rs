@@ -687,7 +687,12 @@ fn mean_scale(a: Affine) -> f64 {
 
 /// Whether frame `f` allows placed documents to draw from progressive bitmaps.
 pub(crate) fn progressive_bitmaps(f: &Frame) -> bool {
-    f.opts.progressive_placed && f.ink == Ink::Display && !f.opts.outline && f.opts.proof.is_none() && !f.opts.overprint_preview
+    f.brush_plate.is_none()
+        && f.opts.progressive_placed
+        && f.ink == Ink::Display
+        && !f.opts.outline
+        && f.opts.proof.is_none()
+        && !f.opts.overprint_preview
 }
 
 /// Whether frame `f` is a draft ([`crate::RenderOptions::three_d_draft`]) that can draw placed
@@ -758,7 +763,8 @@ impl Renderer {
         if !f.opts.three_d_draft && depth() == 0 {
             forget_unread(p);
         }
-        if progressive_bitmaps(f) && depth() == 0 && !draft_changes(f, p) && self.draw_placed_bitmap(ctx, f, p) {
+        let mounted = f.doc.mounted_placement(p);
+        if mounted.is_none() && progressive_bitmaps(f) && depth() == 0 && !draft_changes(f, p) && self.draw_placed_bitmap(ctx, f, p) {
             return;
         }
         let Some(blob) = f.doc.images.get(&p.key) else { return };
@@ -774,7 +780,7 @@ impl Renderer {
             }
             bytes.and_then(|b| vectorcraft_doc::placed_document::read(p, &b))
         };
-        let Some(e) = read_placed(p, blob).or_else(read_again) else {
+        let Some(e) = mounted.cloned().or_else(|| read_placed(p, blob)).or_else(read_again) else {
             // Only the preview: drawn scaled into the box.
             if blob.is_proxy()
                 && let Some(im) = p.preview_image(&blob.bytes)

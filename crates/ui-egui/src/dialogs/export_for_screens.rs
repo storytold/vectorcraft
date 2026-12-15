@@ -8,7 +8,8 @@
 //! It opens on the settings the document last exported with, except that while the Artboard tool
 //! is in use the artboards it has selected are the ones chosen. On the desktop with Background
 //! Export on, the files are encoded and written on the background thread ([`crate::background`])
-//! after the dialog closes.
+//! after the dialog closes. With the File Handling preference `exportForScreensExtended` on, the
+//! dialog also shows the extended options of [`screen_extended`].
 //!
 //! The dialog lives on the window's dialog host. Its `show` gets no app, so [`pump`] gives it what
 //! it shows from the app (the document, the artboard thumbnails, the presets) and runs what it asks
@@ -19,8 +20,10 @@
 //! Fields (`ui.dialog.set`): `tab` (artboards|assets), `select` (all|range|full), `range`,
 //! `boards` ([bool] per artboard), `assets` ([asset id] checked on the Assets tab), `includeBleed`,
 //! `includeArtboardFill`,
-//! `folder`, `openLocation`, `subfolders`, `subfolderBy` (scale|format), `pdfs` (single|multiple),
-//! `prefix`, `name` (filename pattern), `preset` (""|mobile|density: where the rows came from), `formats` (rows of
+//! `folder`, `openLocation`, `subfolders`, `subfolderBy` (scale|format), `folders` (none|rows|format|item|itemFormat),
+//! `pdfs` (single|multiple),
+//! `prefix`, `name` (filename pattern), `counterStart` (the counter's first value, a whole number from 0 to
+//! 999999; Start at in the extended options), `preset` (""|mobile|density: where the rows came from), `formats` (rows of
 //! `document.exportForScreens`, `scale` as text), `settings` ({png|png8|jpg|webp|gif|tiff|svg|pdf:
 //! {…}}), `view` (grid|list), `exportPreset` (the format preset applied last, "" for none);
 //! `__settings` names the format whose Format Settings show ("" when closed), `__savePreset` is the
@@ -45,6 +48,7 @@ use craft::ui::patterns::form_dialogs::{FormDialog, PathRow};
 use craft::ui::primitives::{ContentPainterCx, fit_rect};
 use craft::ui::runtime::env::Label;
 use craft::ui::runtime::focus::{FocusRequest, Initial};
+use craft::ui::runtime::measure;
 use craft::ui::style::SurfaceKind;
 use craft::ui::tabs::{Tab, TabKind, TabStrip};
 use craft::ui::text::TextField;
@@ -53,9 +57,12 @@ use egui::{Context, TextureHandle, Ui};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{Document, ExportAsset};
+use vectorcraft_engine::cmd::FlattenerPreset;
 use vectorcraft_engine::cmd::fileio::{self, ArtboardPick, pdf};
 use vectorcraft_engine::cmd::params::drop_unread_row_options;
+use vectorcraft_pdf::PdfPreset;
 
+use super::screen_extended;
 use super::screen_formats::{self, PresetPick, SETTINGS};
 use super::{png_options, svg_options};
 use crate::{VectorcraftApp, io};
@@ -67,7 +74,7 @@ pub const KIND: &str = "exportForScreens";
 const TABS: [&str; 2] = ["artboards", "assets"];
 
 /// The fields `ui.dialog.set` takes and `ui.inspect` lists; the other `__` keys are the dialog's own.
-const SETTABLE: [&str; 21] = [
+const SETTABLE: [&str; 23] = [
     "tab",
     "view",
     "boards",
@@ -77,9 +84,11 @@ const SETTABLE: [&str; 21] = [
     "openLocation",
     "subfolders",
     "subfolderBy",
+    "folders",
     "pdfs",
     "prefix",
     "name",
+    "counterStart",
     "preset",
     "formats",
     "settings",
@@ -232,7 +241,10 @@ pub fn open(app: &mut VectorcraftApp) {
         thumbs,
         presets: export_presets(app),
         pdf_presets: pdf::presets(&app.session),
+        files: None,
+        files_computed_at: None,
         pending: None,
+        focus_preset_name: false,
         renaming_in: None,
         tab_shown: None,
         items_view_rect: None,
@@ -240,6 +252,20 @@ pub fn open(app: &mut VectorcraftApp) {
         rename: None,
         leads: Default::default(),
         held: HeldAnswer::new(),
+        extended: app.session.prefs.export_for_screens_extended,
+        example: None,
+        example_fields: None,
+        example_settings: None,
+        example_path: None,
+        example_document: None,
+        example_export_inputs: None,
+        example_uses_clock: false,
+        example_uses_profiles: false,
+        example_time: None,
+        example_computed_at: None,
+        example_changed: false,
+        #[cfg(test)]
+        example_computations: 0,
     };
     if let Some(dialogs) = app.dialogs() {
         dialogs.with(|host| host.open(dialog));
@@ -346,8 +372,9 @@ pub(super) fn export_presets(app: &mut VectorcraftApp) -> Value {
 /// The `document.exportForScreens` params the dialog's `fields` describe (the web: no folder, one
 /// ZIP for several files).
 pub(super) fn params(app: &VectorcraftApp, fields: &Map<String, Value>) -> Result<Value, String> {
-    let (mut p, files) = settings_params(active_doc(app), fields)?;
+    let mut p = settings_params(active_doc(app), fields)?;
     if io::is_web(app) {
+        let files = file_count(&app.session, &p);
         p.insert("zip".into(), json!(files > 1));
     } else {
         let folder = text(fields, "folder").trim();
@@ -361,14 +388,20 @@ pub(super) fn params(app: &VectorcraftApp, fields: &Map<String, Value>) -> Resul
 }
 
 /// The params of [`params`] without the destination (what is exported, at which sizes, and how the
-/// files are named and sorted), and how many files that is.
-fn settings_params(doc: Option<&Document>, fields: &Map<String, Value>) -> Result<(Map<String, Value>, usize), String> {
-    let (p, files, _) = selection_params(doc, fields)?;
-    Ok((p, files))
+/// files are named and sorted).
+fn settings_params(doc: Option<&Document>, fields: &Map<String, Value>) -> Result<Map<String, Value>, String> {
+    let (p, _) = selection_params(doc, fields)?;
+    Ok(p)
+}
+
+/// How many files an export with the settings `p` ([`settings_params`]) writes: the files the
+/// export itself names, so rows that make the same file count once (0 when it would refuse them).
+fn file_count(session: &vectorcraft_engine::Session, p: &Map<String, Value>) -> usize {
+    fileio::screen_file_names(session, &Value::Object(p.clone())).map_or(0, |files| files.len())
 }
 
 /// [`settings_params`] and how many artboards or assets are chosen.
-fn selection_params(doc: Option<&Document>, fields: &Map<String, Value>) -> Result<(Map<String, Value>, usize, usize), String> {
+fn selection_params(doc: Option<&Document>, fields: &Map<String, Value>) -> Result<(Map<String, Value>, usize), String> {
     let n = doc.map_or(0, |doc| doc.artboards.len());
     let rows = fields.get("formats").and_then(Value::as_array).cloned().unwrap_or_default();
     if rows.is_empty() {
@@ -406,8 +439,6 @@ fn selection_params(doc: Option<&Document>, fields: &Map<String, Value>) -> Resu
     };
     // Export PDFs As › Single file: every chosen artboard in one PDF per PDF row.
     let single = artboards && pieces > 1 && text(fields, "select") != "full" && text(fields, "pdfs") == "single";
-    let pdf_rows = rows.iter().filter(|r| is_pdf_row(r)).count();
-    let files = if single { (rows.len() - pdf_rows) * pieces + pdf_rows } else { rows.len() * pieces };
     p.insert("includeBleed".into(), json!(flag(fields, "includeBleed")));
     p.insert("includeArtboardFill".into(), json!(flag(fields, "includeArtboardFill")));
     let folders = folders(fields);
@@ -423,7 +454,7 @@ fn selection_params(doc: Option<&Document>, fields: &Map<String, Value>) -> Resu
     }
     p.insert("formats".into(), Value::Array(rows));
     p.insert("settings".into(), fields.get("settings").cloned().unwrap_or(json!({})));
-    Ok((p, files, pieces))
+    Ok((p, pieces))
 }
 
 /// Whether format row `row` writes a PDF.
@@ -446,18 +477,22 @@ pub(super) fn folders(fields: &Map<String, Value>) -> &'static str {
     }
 }
 
-/// Export PDFs As applies to artboards (not Full Document) with a PDF row.
-fn pdfs_enabled(fields: &Map<String, Value>) -> bool {
-    let pdf = fields.get("formats").and_then(Value::as_array).is_some_and(|rows| rows.iter().any(is_pdf_row));
-    text(fields, "tab") != "assets" && pdf && text(fields, "select") != "full"
+/// Whether the export settings contain a PDF row.
+fn has_pdf_row(settings: &Map<String, Value>) -> bool {
+    settings.get("formats").and_then(Value::as_array).is_some_and(|rows| rows.iter().any(is_pdf_row))
 }
 
-/// How many artboards or assets are chosen and how many files the export writes (0 while the
-/// settings choose nothing to export).
-fn counts(doc: Option<&Document>, fields: &Map<String, Value>) -> (usize, usize) {
+/// Export PDFs As applies to artboards (not Full Document) with a PDF row.
+fn pdfs_enabled(fields: &Map<String, Value>) -> bool {
+    text(fields, "tab") != "assets" && has_pdf_row(fields) && text(fields, "select") != "full"
+}
+
+/// How many artboards or assets are chosen.
+fn picked(doc: Option<&Document>, fields: &Map<String, Value>) -> usize {
     match selection_params(doc, fields) {
-        Ok((_, files, pieces)) => (pieces, files),
-        Err(_) => (if text(fields, "tab") == "assets" { checked_assets(doc, fields).len() } else { 0 }, 0),
+        Ok((_, pieces)) => pieces,
+        Err(_) if text(fields, "tab") == "assets" => checked_assets(doc, fields).len(),
+        Err(_) => 0,
     }
 }
 
@@ -567,6 +602,48 @@ struct Shown {
     doc: Arc<Document>,
 }
 
+/// The saved presets, plug-in registry revision, and profile catalog generation that affect how
+/// `screen_first_file` and `screen_file_names` resolve rows.
+struct ExampleExportInputs {
+    pdf_presets: Vec<PdfPreset>,
+    flattener_presets: Vec<FlattenerPreset>,
+    screen_export_presets: Vec<fileio::ScreenExportPreset>,
+    plugin_revision: u64,
+    profiles_generation: u64,
+}
+
+impl ExampleExportInputs {
+    /// The inputs as `session` has them now.
+    fn of(session: &vectorcraft_engine::Session) -> Self {
+        let prefs = &session.prefs;
+        Self {
+            pdf_presets: prefs.pdf_presets.clone(),
+            flattener_presets: prefs.flattener_presets.clone(),
+            screen_export_presets: prefs.screen_export_presets.clone(),
+            plugin_revision: vectorcraft_plugins::registry::revision(),
+            profiles_generation: vectorcraft_color::cms::profiles_generation(),
+        }
+    }
+
+    /// Whether `session` has these inputs now (compared in place, without copying its presets).
+    fn current(&self, session: &vectorcraft_engine::Session) -> bool {
+        let prefs = &session.prefs;
+        self.plugin_revision == vectorcraft_plugins::registry::revision()
+            && self.profiles_generation == vectorcraft_color::cms::profiles_generation()
+            && self.pdf_presets == prefs.pdf_presets
+            && self.flattener_presets == prefs.flattener_presets
+            && self.screen_export_presets == prefs.screen_export_presets
+    }
+}
+
+/// The export settings ([`settings_params`], `None` while they choose nothing to export), the
+/// active document's uid and revision, and the export inputs a file count was made from.
+struct FileCountInputs {
+    settings: Option<Map<String, Value>>,
+    document: Option<(u64, u64)>,
+    exports: ExampleExportInputs,
+}
+
 /// Export for Screens on the window's dialog host. OK files the fields; [`pump`] runs the export
 /// and refuses OK with the reason when it fails, so the dialog stays open on the same fields.
 pub(crate) struct ExportForScreensDialog {
@@ -581,8 +658,15 @@ pub(crate) struct ExportForScreensDialog {
     presets: Value,
     /// The PDF preset names Format Settings offers, from the pump.
     pdf_presets: Vec<String>,
+    /// How many files the export writes ([`file_count`]), from the pump, with what it was counted from.
+    files: Option<(FileCountInputs, usize)>,
+    /// The egui input time of the last count. If counting fails for settings with a PDF row,
+    /// the pump waits at least a second before retrying the same inputs.
+    files_computed_at: Option<f64>,
     /// What the format presets menu asked for, for the pump to run.
     pending: Option<PresetPick>,
+    /// Whether the preset's Name field should take keyboard focus when it next appears.
+    focus_preset_name: bool,
     /// The document an artboard or asset rename began in, while it runs.
     renaming_in: Option<(u64, u64)>,
     /// The tab the last pass showed (its index in [`TABS`]); `None` before the first pass.
@@ -596,9 +680,169 @@ pub(crate) struct ExportForScreensDialog {
     /// The lead and anchor of the Artboards and the Assets view, by tab.
     leads: [Selection<u64>; 2],
     held: HeldAnswer<Map<String, Value>>,
+    /// The File Handling preference `exportForScreensExtended`, from the pump: the extended options show.
+    extended: bool,
+    /// The first file the export writes, for the extended options' example ("" while the settings
+    /// choose nothing to export), from the pump; `None` before the pump first made it.
+    example: Option<String>,
+    /// The dialog fields from which `example_settings` was made.
+    example_fields: Option<Map<String, Value>>,
+    /// The export settings and file count `example` was made from (`None` while they choose nothing to export).
+    example_settings: Option<(Map<String, Value>, usize)>,
+    /// The active document's saved path when the example was made.
+    example_path: Option<String>,
+    /// The active document's uid and revision when the example was made.
+    example_document: Option<(u64, u64)>,
+    /// The export inputs when the example was made.
+    example_export_inputs: Option<ExampleExportInputs>,
+    /// The settings name the date or time and leave it to the export clock.
+    example_uses_clock: bool,
+    /// A PDF row can resolve an ICC profile from the installed catalog.
+    example_uses_profiles: bool,
+    /// The export clock's reading when a pattern used it.
+    example_time: Option<i64>,
+    /// The egui input time of the last computation. After one second, the next pass checks for untracked changes.
+    example_computed_at: Option<f64>,
+    /// The example changed since the last pass, for the next pass to announce.
+    example_changed: bool,
+    #[cfg(test)]
+    pub(super) example_computations: usize,
 }
 
 impl ExportForScreensDialog {
+    /// Counts the files the export writes when the export settings, the document or the export
+    /// inputs changed since the last count, and shows the new count. If counting fails for settings
+    /// with a PDF row, requests a repaint after a second and retries when at least a second has passed.
+    fn update_file_count(&mut self, session: &vectorcraft_engine::Session, ctx: &Context) {
+        let active = session.active();
+        let settings = settings_params(active.map(|st| &*st.doc), &self.fields).ok();
+        let document = active.map(|st| (st.uid, st.revision));
+        let uses_profiles = settings.as_ref().is_some_and(has_pdf_row);
+        let now = ctx.input(|i| i.time);
+        let expired = uses_profiles && self.file_count() == 0 && self.files_computed_at.is_none_or(|last| now - last >= 1.0);
+        let counted = |c: &FileCountInputs| c.settings == settings && c.document == document && c.exports.current(session);
+        if expired || self.files.as_ref().is_none_or(|(c, _)| !counted(c)) {
+            let files = settings.as_ref().map_or(0, |p| file_count(session, p));
+            let inputs = FileCountInputs { settings, document, exports: ExampleExportInputs::of(session) };
+            if self.files.as_ref().is_none_or(|(_, before)| *before != files) {
+                ctx.request_repaint();
+            }
+            self.files = Some((inputs, files));
+            self.files_computed_at = Some(now);
+        }
+        if uses_profiles && self.file_count() == 0 {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
+    }
+
+    /// How many files the export writes, as the pump last counted them (0 before it first did).
+    fn file_count(&self) -> usize {
+        self.files.as_ref().map_or(0, |(_, files)| *files)
+    }
+
+    /// Refreshes the example when the settings, document, presets, plug-ins, profile catalog, or
+    /// filename clock change. Once a second has passed since the last computation, the next pass
+    /// also refreshes the example to pick up untracked changes such as installed ICC profiles.
+    fn update_example(&mut self, session: &vectorcraft_engine::Session, ctx: &Context) {
+        let active = session.active();
+        let document = active.map(|st| (st.uid, st.revision));
+        let path = active.and_then(|st| st.path.as_deref());
+        let document_changed = self.example_document != document;
+        let fields_changed = self.example_fields.as_ref() != Some(&self.fields);
+        let (settings_changed, previous_settings) = if document_changed || fields_changed {
+            let settings = settings_params(active.map(|st| &*st.doc), &self.fields).ok().map(|p| (p, self.file_count()));
+            let changed = self.example_settings != settings;
+            let previous = std::mem::replace(&mut self.example_settings, settings);
+            self.example_uses_clock = self
+                .example_settings
+                .as_ref()
+                .is_some_and(|(p, _)| p.get("date").is_none_or(Value::is_null) && fileio::screen_name_uses_clock(text(p, "name")));
+            self.example_uses_profiles = self.example_settings.as_ref().is_some_and(|(p, _)| has_pdf_row(p));
+            (changed, previous)
+        } else {
+            (false, None)
+        };
+        if fields_changed {
+            self.example_fields = Some(self.fields.clone());
+        }
+        if self.example_uses_clock || self.example_uses_profiles {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
+        let time = if self.example_uses_clock { fileio::screen_naming_time(session) } else { None };
+        let prefs = &session.prefs;
+        let plugin_revision = vectorcraft_plugins::registry::revision();
+        let profiles_generation = vectorcraft_color::cms::profiles_generation();
+        let export_inputs_changed = self.example_export_inputs.as_ref().is_none_or(|saved| {
+            saved.plugin_revision != plugin_revision
+                || saved.profiles_generation != profiles_generation
+                || saved.pdf_presets != prefs.pdf_presets
+                || saved.flattener_presets != prefs.flattener_presets
+                || saved.screen_export_presets != prefs.screen_export_presets
+        });
+        if export_inputs_changed {
+            self.example_export_inputs = Some(ExampleExportInputs {
+                pdf_presets: prefs.pdf_presets.clone(),
+                flattener_presets: prefs.flattener_presets.clone(),
+                screen_export_presets: prefs.screen_export_presets.clone(),
+                plugin_revision,
+                profiles_generation,
+            });
+        }
+        let inputs_changed = settings_changed || self.example_path.as_deref() != path || document_changed || export_inputs_changed;
+        let clock_changed = self.example_time != time;
+        let now = ctx.input(|i| i.time);
+        let expired = self.example_computed_at.is_none_or(|last| now - last >= 1.0);
+        if !inputs_changed && !clock_changed && !expired {
+            return;
+        }
+
+        #[cfg(test)]
+        {
+            self.example_computations += 1;
+        }
+        // The file count as it is now: an export input change can change it without the settings.
+        let settings = self.example_settings.clone().map(|(p, _)| (Value::Object(p), self.file_count()));
+        let first_file = |settings: Option<&(Value, usize)>, time| {
+            let Some((p, files)) = settings else { return String::new() };
+            let name = fileio::screen_first_file_at(session, p, time).unwrap_or_default();
+            if self.web && *files == 1 { name.rsplit('/').next().unwrap_or(&name).to_owned() } else { name }
+        };
+        let example = first_file(settings.as_ref(), time);
+        self.example_computed_at = Some(now);
+        // Announce a changed name after a tracked input change or when a refresh finds an untracked change.
+        // The first example and filename clock changes alone are silent.
+        if self.example.as_deref().unwrap_or_default() != example {
+            if let Some(previous) = self.example.as_deref().filter(|_| !example.is_empty()) {
+                self.example_changed |= if clock_changed
+                    && inputs_changed
+                    && let Some(previous_time) = self.example_time
+                {
+                    // Compare the new settings at the previous reading with the old name. If the settings changed,
+                    // also compare the old settings at the current reading with the new name.
+                    #[cfg(test)]
+                    {
+                        self.example_computations += 1;
+                    }
+                    if first_file(settings.as_ref(), Some(previous_time)) != previous {
+                        true
+                    } else if settings_changed {
+                        #[cfg(test)]
+                        {
+                            self.example_computations += 1;
+                        }
+                        first_file(previous_settings.map(|(p, files)| (Value::Object(p), files)).as_ref(), time) != example
+                    } else {
+                        false
+                    }
+                } else {
+                    inputs_changed || !clock_changed
+                };
+            }
+            ctx.request_repaint();
+        }
+        (self.example, self.example_path, self.example_document, self.example_time) = (Some(example), path.map(str::to_owned), document, time);
+    }
+
     /// The saved and built-in format presets.
     fn preset_rows(&self) -> &[Value] {
         self.presets.as_array().map_or(&[], Vec::as_slice)
@@ -666,6 +910,11 @@ impl ExportForScreensDialog {
                 fields.insert("name".into(), json!(pattern));
             }
         });
+        if self.extended {
+            // A measuring run announces nothing, so it leaves the change for the run that draws.
+            let changed = !measure::active(ui.ctx()) && std::mem::take(&mut self.example_changed);
+            screen_extended::naming_row(ui, fields, self.example.as_deref().unwrap_or_default(), changed);
+        }
     }
 
     /// The artboards, each with its checkbox, number and name; checking them picks them as the range
@@ -767,22 +1016,26 @@ impl ExportForScreensDialog {
             screen_formats::settings(ui, fields, &self.pdf_presets);
             return;
         }
+        let presets = self.presets.as_array().map_or(&[][..], Vec::as_slice);
+        let extended = self.extended;
+        let mut picked = if extended { screen_extended::export_preset_row(ui, fields, presets, &mut self.focus_preset_name) } else { None };
         if text(fields, "tab") != "assets" {
             let n = self.doc.as_ref().map_or(0, |s| s.doc.artboards.len());
             crate::panels::section(tl!("Select:")).show(ui, |ui, _| select_options(ui, fields, n));
         }
         let web = self.web;
-        crate::panels::section(tl!("Export to:")).show(ui, |ui, _| destination(ui, fields, web));
+        crate::panels::section(tl!("Export to:")).show(ui, |ui, _| destination(ui, fields, web, extended));
         pdf_mode(ui, fields);
-        let presets = self.presets.as_array().map_or(&[][..], Vec::as_slice);
-        let mut picked = None;
+        if extended {
+            screen_extended::platform_row(ui, fields);
+        }
         let mut menu = |ui: &mut Ui, fields: &mut Map<String, Value>| {
             if let Some(pick) = screen_formats::preset_menu_of(presets, ui, fields) {
                 picked = Some(pick);
             }
         };
         screen_formats::rows(ui, fields, Some(&mut menu));
-        let saved = screen_formats::save_preset_row(ui, fields, &mut false);
+        let saved = screen_formats::save_preset_row(ui, fields, &mut self.focus_preset_name);
         if let Some(pick) = picked.or(saved) {
             self.pending = Some(pick);
         }
@@ -967,8 +1220,9 @@ fn check(ui: &mut Ui, fields: &mut Map<String, Value>, key: &str, label: &'stati
 }
 
 /// Export to: the folder (typed or picked), Open Location after Export, and Create Sub-folders,
-/// a folder per scale or per format; the web downloads instead.
-fn destination(ui: &mut Ui, fields: &mut Map<String, Value>, web: bool) {
+/// a folder per scale or per format; the web downloads instead. With the `extended` options, the
+/// Folders list of every folder mode takes the place of Create Sub-folders.
+fn destination(ui: &mut Ui, fields: &mut Map<String, Value>, web: bool, extended: bool) {
     if web {
         Text::new(tl!("Your browser downloads the files (several as one .zip).")).shade(Shade::Muted).show(ui);
     } else {
@@ -981,6 +1235,10 @@ fn destination(ui: &mut Ui, fields: &mut Map<String, Value>, web: bool) {
             fields.insert("folder".into(), json!(folder));
         }
         check(ui, fields, "openLocation", tl!("Open Location after Export"));
+    }
+    if extended {
+        screen_extended::folders_row(ui, fields);
+        return;
     }
     let before = (flag(fields, "subfolders"), text(fields, "subfolderBy").to_string());
     check(ui, fields, "subfolders", tl!("Create Sub-folders"));
@@ -1046,7 +1304,9 @@ impl StackDialog for ExportForScreensDialog {
     }
 
     fn json_fields(&self) -> Option<Value> {
-        Some(Value::Object(self.fields.iter().filter(|(k, _)| SETTABLE.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect()))
+        let mut fields: Map<_, _> = self.fields.iter().filter(|(k, _)| SETTABLE.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+        fields.insert("folders".into(), json!(folders(&self.fields)));
+        Some(Value::Object(fields))
     }
 
     /// For `ui.dialog.set`: `exportPreset` applies the preset it names as the ☰ menu does, and an
@@ -1059,7 +1319,17 @@ impl StackDialog for ExportForScreensDialog {
         if field == "name" && !value.is_string() {
             return Err(FieldRefusal::Rejects(&value).message(field));
         }
-        if field == "exportPreset" {
+        if field == "counterStart" {
+            let max = screen_extended::MAX_COUNTER_START;
+            let Some(counter) = value.as_f64().map(super::form::typed_number).filter(|n| n.as_u64().is_some_and(|n| n <= max)) else {
+                return Err(FieldRefusal::Rejects(&value).message(field));
+            };
+            self.fields.insert(field.into(), counter);
+        } else if field == "folders" {
+            if !value.as_str().is_some_and(|mode| screen_extended::set_folders(&mut self.fields, mode)) {
+                return Err(FieldRefusal::Rejects(&value).message(field));
+            }
+        } else if field == "exportPreset" {
             let mut next = self.fields.clone();
             next.insert(field.into(), value);
             screen_formats::preset_set(self.preset_rows(), &mut next)?;
@@ -1100,7 +1370,8 @@ impl StackDialog for ExportForScreensDialog {
                 // count when the gaps between items and rows are wider.
                 Stack::new().least_width(LeastWidth::DockColumn).show(ui, |ui, _| self.options_pane(ui, fields));
             });
-            let (picked, files) = counts(doc.as_deref(), fields);
+            let picked = picked(doc.as_deref(), fields);
+            let files = self.file_count();
             let status = crate::i18n::fmt(
                 tl!("Selected: {n}, Total number of files to export: {m}"),
                 &[("n", &picked.to_string()), ("m", &files.to_string())],
@@ -1131,11 +1402,20 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
     let contents = app.session.active().map(|st| (st.uid, st.reverts));
     let pdf_presets = pdf::presets(&app.session);
     let saved = &app.session.prefs.screen_export_presets;
+    let extended = app.session.prefs.export_for_screens_extended;
     let Some((shown, shown_contents, pending, rename, filed)) = dialogs.with(|host| {
         let d = host.get_mut_by_id::<ExportForScreensDialog>(id)?;
         screen_formats::preset_list(&mut d.presets, saved);
         if d.pdf_presets != pdf_presets {
             d.pdf_presets = pdf_presets;
+        }
+        if d.extended != extended {
+            d.extended = extended;
+            ctx.request_repaint();
+        }
+        d.update_file_count(&app.session, ctx);
+        if extended {
+            d.update_example(&app.session, ctx);
         }
         Some((d.doc.as_ref().map(|s| s.key), d.doc.as_ref().map(|s| (s.key.0, s.reverts)), d.pending.take(), d.rename.take(), d.held.take()))
     }) else {
