@@ -875,6 +875,16 @@ fn accept_send(app: &VectorcraftApp, listener: &std::net::TcpListener) -> std::n
 }
 
 #[test]
+fn cancel_send_is_disabled_only_while_closing_the_connection() {
+    let mut fields = DialogFields::new();
+    assert!(send_button(&fields).is_enabled());
+    for stage in ["opening", "waiting", "findingMarks", "sending", CLOSING] {
+        fields.set(SENDING, FieldValue::Json(json!({"stage": stage, "sent": 0, "total": 20})));
+        assert_eq!(send_button(&fields).is_enabled(), stage != CLOSING, "{stage}");
+    }
+}
+
+#[test]
 fn send_writes_the_exported_program_to_a_network_cutter_and_reports_it() {
     use std::io::Read as _;
 
