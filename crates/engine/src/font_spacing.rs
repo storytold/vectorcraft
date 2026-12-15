@@ -1,18 +1,32 @@
-use craft_geom::{Affine, BezPath, PathEl, Point, Shape, kurbo};
-
-pub fn spacing(path: &BezPath, margin: u16) -> Result<(BezPath, u16), String> {
-    spacing_from_visible(path, path, margin)
-}
+use craft_geom::{Affine, BezPath, PathEl, Point, Rect, Shape, kurbo};
 
 pub(crate) fn spacing_from_visible(source: &BezPath, visible: &BezPath, margin: u16) -> Result<(BezPath, u16), String> {
-    let bounds = visible.bounding_box();
-    let width = bounds.width().ceil() + 2. * f64::from(margin);
-    if !visible.is_finite() || bounds.width() <= 0. || bounds.height() <= 0. || width > 16000. {
-        return Err("Use a nonempty outline and margins that fit a 16,000-unit advance.".into());
+    let bounds = spacing_bounds(visible)?;
+    let advance = bounds.width().ceil() + 2. * f64::from(margin);
+    if advance > 16000. {
+        return Err(SPACING_LIMIT.into());
     }
-    let fitted = Affine::translate((f64::from(margin) - bounds.x0, 0.)) * source.clone();
+    Ok((translate_to_margin(source, bounds, margin)?, advance as u16))
+}
+
+pub(crate) fn fit_origin(source: &BezPath, visible: &BezPath, margin: u16) -> Result<BezPath, String> {
+    translate_to_margin(source, spacing_bounds(visible)?, margin)
+}
+
+const SPACING_LIMIT: &str = "Use a nonempty outline and margins that fit a 16,000-unit advance.";
+
+fn spacing_bounds(visible: &BezPath) -> Result<Rect, String> {
+    let bounds = visible.bounding_box();
+    if !visible.is_finite() || bounds.width() <= 0. || bounds.height() <= 0. {
+        return Err(SPACING_LIMIT.into());
+    }
+    Ok(bounds)
+}
+
+fn translate_to_margin(source: &BezPath, bounds: Rect, margin: u16) -> Result<BezPath, String> {
+    let fitted = Affine::translate((f64::from(margin) - bounds.x0, 0.)) * source;
     crate::font_design::validate_coordinates(&fitted)?;
-    Ok((fitted, width as u16))
+    Ok(fitted)
 }
 
 const COMPLEX: &str = "Simplify the glyphs or use a shorter sample for kerning.";
@@ -129,7 +143,6 @@ pub fn suggest_pairs(glyphs: &std::collections::BTreeMap<char, (BezPath, u16)>, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use craft_geom::Rect;
     #[test]
     fn suggestions_never_reverse_the_advance() {
         let left = Rect::new(10., 0., 50., 200.).to_path(0.1);
@@ -171,15 +184,16 @@ mod tests {
     #[test]
     fn margins_translate_without_rescaling() -> Result<(), String> {
         let path = Rect::new(-12., -25., 388., 775.).to_path(0.1);
-        let (p, w) = spacing(&path, 40)?;
+        let (p, w) = spacing_from_visible(&path, &path, 40)?;
         assert_eq!(p.bounding_box(), Rect::new(40., -25., 440., 775.));
         assert_eq!(w, 480);
-        assert!(spacing(&BezPath::new(), 40).is_err());
+        let empty = BezPath::new();
+        assert!(spacing_from_visible(&empty, &empty, 40).is_err());
         let mut curve = BezPath::new();
         curve.move_to((0., 0.));
         curve.curve_to((16000., 100.), (200., 300.), (0., 500.));
         curve.close_path();
-        assert!(spacing(&curve, 50).is_err());
+        assert!(spacing_from_visible(&curve, &curve, 50).is_err());
         Ok(())
     }
     #[test]

@@ -224,6 +224,25 @@ impl Studio {
         Ok(())
     }
 
+    fn set_custom_metrics(&mut self, doc: &vectorcraft_doc::Document) -> Result<(), String> {
+        let mut chars = self.metric_character.chars();
+        let ch = chars.next().filter(|_| chars.next().is_none()).ok_or("Enter one mapped character.")?;
+        if self.features.glyph_metrics.contains_key(&ch) {
+            return Err("Metrics already set for this character. Edit or reset them below.".into());
+        }
+        let glyphs = collect_for_metric_defaults(doc, &self.sequence, self.baseline.unwrap_or(800), self.auto_space, self.margin, &self.features)?;
+        let (outline, advance) = glyphs.get(&ch).ok_or("Enter one mapped character.")?;
+        if outline.is_empty() {
+            return Err("Draw the glyph before setting custom metrics.".into());
+        }
+        let left_bearing = self.features.default_bearing(&glyphs, ch)?;
+        if !(-16000..=16000).contains(&left_bearing) {
+            return Err("Use a left bearing between -16,000 and 16,000 font units.".into());
+        }
+        self.features.glyph_metrics.insert(ch, GlyphMetrics { advance: *advance, left_bearing });
+        Ok(())
+    }
+
     fn build(&mut self, app: &mut VectorcraftApp, ext: &str) -> Result<(), String> {
         if app.session.tool_editing() {
             return Err("Finish the current tool edit before working with the font.".into());
@@ -273,7 +292,7 @@ impl Studio {
             return Ok(());
         }
         let doc = &app.session.active().ok_or("Open a document first.")?.doc;
-        let mut letters = collect_with_metrics(doc, &self.sequence, self.baseline.unwrap_or(800), self.auto_space, self.margin, &self.features)?;
+        let mut letters = collect_with_metrics(doc, &self.sequence, self.baseline.unwrap_or(800), self.auto_space, self.margin, &self.features, ext)?;
         self.features.apply(&mut letters)?;
         vectorcraft_engine::font_export::validate(&letters, &self.family, &self.pairs)?;
         self.mapped = letters.keys().take(80).collect();
@@ -470,27 +489,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 let label = ui.label(tr("Character for custom metrics"));
                 ui.text_edit_singleline(&mut s.metric_character).labelled_by(label.id);
                 if ui.button(tr("Set custom metrics")).clicked() {
-                    let result = (|| {
-                        let mut chars = s.metric_character.chars();
-                        let ch = chars.next().filter(|_| chars.next().is_none()).ok_or("Enter one mapped character.")?;
-                        let glyphs = collect_for_metric_defaults(&st.doc, &s.sequence, s.baseline.unwrap_or(800), s.auto_space, s.margin, &s.features)?;
-                        let (outline, advance) = glyphs.get(&ch).ok_or("Enter one mapped character.")?;
-                        if outline.is_empty() {
-                            return Err("Draw the glyph before setting custom metrics.".to_owned());
-                        }
-                        let left_bearing = s.features.default_bearing(&glyphs, ch)?;
-                        if !(-16000..=16000).contains(&left_bearing) {
-                            return Err("Use a left bearing between -16,000 and 16,000 font units.".into());
-                        }
-                        Ok((ch, GlyphMetrics { advance: *advance, left_bearing }))
-                    })();
-                    match result {
-                        Ok((ch, metrics)) => {
-                            if let std::collections::btree_map::Entry::Vacant(entry) = s.features.glyph_metrics.entry(ch) {
-                                entry.insert(metrics);
-                                changed = true;
-                            }
-                        }
+                    match s.set_custom_metrics(&st.doc) {
+                        Ok(()) => changed = true,
                         Err(error) => s.error = error,
                     }
                 }
@@ -502,7 +502,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                             let advance = ui.label(format!("{} {ch}", tr("Advance")));
                             changed |= ui.add(egui::DragValue::new(&mut metrics.advance).range(0..=16000)).labelled_by(advance.id).changed();
                             let bearing = ui.label(format!("{} {ch}", tr("Left bearing")));
-                            changed |= ui.add(egui::DragValue::new(&mut metrics.left_bearing).range(-16000..=16000)).labelled_by(bearing.id).changed();
+                            changed |=
+                                ui.add(egui::DragValue::new(&mut metrics.left_bearing).range(-16000..=16000)).labelled_by(bearing.id).changed();
                             if ui.button(format!("{} {ch}", tr("Reset metrics"))).clicked() {
                                 remove = Some(*ch);
                             }
@@ -685,6 +686,26 @@ mod tests {
         assert!(collect(&doc, "AB", 800).is_err());
         doc.artboards.push(doc.artboards[0].clone());
         assert!(collect(&doc, "", 800).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn setting_custom_metrics_reports_duplicates_and_preserves_edits() -> Result<(), String> {
+        let mut doc = Document::new(300., 500.);
+        doc.artboards[0].name = "A".into();
+        let layer = doc.layers[0].id;
+        let node = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(20., 50., 260., 420.)), Appearance::default_art());
+        doc.insert(Some(layer), 0, node).map_err(|e| e.to_string())?;
+        let mut studio = Studio { metric_character: "B".into(), ..Default::default() };
+        assert_eq!(studio.set_custom_metrics(&doc).err().as_deref(), Some("Enter one mapped character."));
+        assert!(studio.features.glyph_metrics.is_empty());
+        studio.metric_character = "A".into();
+        studio.set_custom_metrics(&doc)?;
+        let metric = studio.features.glyph_metrics.get_mut(&'A').ok_or("Missing metrics")?;
+        metric.advance += 20;
+        let edited_advance = metric.advance;
+        assert_eq!(studio.set_custom_metrics(&doc).err().as_deref(), Some("Metrics already set for this character. Edit or reset them below."));
+        assert_eq!(studio.features.glyph_metrics[&'A'].advance, edited_advance);
         Ok(())
     }
     /// Switching documents clears keyboard focus from Create Font controls.

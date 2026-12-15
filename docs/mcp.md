@@ -104,14 +104,15 @@ integers from 0 to 500 and defaults to 50. The original artwork stays in place.
 
 Use `document.suggestKerning` to read suggested adjustments without changing
 the document. It accepts optional `sequence`, `baseline`, `pairs`, `sample`,
-`autoSpace`, `margin` and `gap`. The target gap accepts integers from 0 to
-500 and defaults to 50. The result includes the existing and suggested
+`autoSpace`, `margin`, `features` and `gap`. The target gap accepts integers
+from 0 to 500 and defaults to 50. The result includes the existing and suggested
 pairs in `pairs` and lists skipped characters in `unmapped`. Review the pairs
 before passing them to `document.setFontSettings`. Wait for pending tool edits
 to finish before requesting suggestions. An explicit `features` object
 replaces the saved features for the suggestion. Copy the saved `glyphMetrics`
 and `trueTypeBearings` into the override to keep imported advances and the
-bearing convention. You can save spacing settings while
+bearing convention. With CFF bearings, suggestions measure both outlines
+after rounding to CFF coordinates. You can save spacing settings while
 glyphs are blank or paths are open. Saving rechecks the current artboard
 mapping even when the settings match the saved values. Suggestions check
 the advances of sampled glyphs
@@ -135,8 +136,9 @@ filled area after rounding to font units.
    For glyphs using artboard metrics, move artwork horizontally to adjust the
    side bearings, or select **Fit margins to visible outlines** and adjust
    **Margin on each side**. A saved custom or imported left bearing sets
-   the exported position. Change it in **Glyph metrics**, or reset that
-   glyph to use the artboard position or fitted margins again.
+   the exported position. Change or reset it in **Glyph metrics**.
+   A reset glyph uses its artboard placement unless **Fit margins to
+   visible outlines** is enabled.
    TrueType metrics include curve control points, so the reported side
    bearings can differ from the visible margins in TTF, WOFF and WOFF2.
 4. Enter optional kerning pairs such as `AV -60, To -30`. Enter sample text
@@ -177,11 +179,13 @@ remains open. Saving and reopening the drawing clears that source path.
 Font settings accept `features.glyphMetrics`, keyed by mapped character.
 An entry contains an integer `advance` from 0 to 16,000 and an integer
 `leftBearing` from -16,000 to 16,000. Both use font units. Custom metrics
-override fitted margins for those glyphs. Reset the metrics to use fitted
-margins again.
+override fitted margins for those glyphs. Set `autoSpace` to `true` to use
+fitted margins after removing a glyph's metrics entry. With Auto Space off,
+removing the entry restores artboard placement.
 An import stores `features.trueTypeBearings` so the other export formats
 can preserve the same horizontal placement. TrueType measures from the stored
-points of the glyph. CFF measures from the visible edge of its outline.
+points of the glyph. CFF measures from the left bound of the rounded outline,
+rounded outward to a whole font unit.
 
 ### Family styles and named weights
 

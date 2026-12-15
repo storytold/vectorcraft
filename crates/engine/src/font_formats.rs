@@ -164,7 +164,13 @@ fn rounded_cubic(path: &BezPath) -> Result<BezPath, String> {
 }
 
 pub(crate) fn cubic_bounds(path: &BezPath) -> Result<Bbox, String> {
-    measured_cubic_bounds(&rounded_cubic(path)?)
+    cubic_outline_and_bounds(path).map(|(_, bounds)| bounds)
+}
+
+pub(crate) fn cubic_outline_and_bounds(path: &BezPath) -> Result<(BezPath, Bbox), String> {
+    let outline = rounded_cubic(path)?;
+    let bounds = measured_cubic_bounds(&outline)?;
+    Ok((outline, bounds))
 }
 
 fn measured_cubic_bounds(path: &BezPath) -> Result<Bbox, String> {
@@ -191,7 +197,7 @@ pub(crate) fn cff_glyph(path: &BezPath, width: u16, offset: i32) -> Result<(Bbox
     Ok((measured_cubic_bounds(&positioned)?, charstring(&positioned, width)?))
 }
 
-pub(crate) fn cff_data(glyphs: Vec<(char, Vec<u8>)>, family: &str, bbox: [i16; 4]) -> Result<Vec<u8>, String> {
+pub(crate) fn cff_data(glyphs: Vec<(char, Vec<u8>)>, family: &str, bbox: [i16; 4], letters: &Letters) -> Result<Vec<u8>, String> {
     let mut missing = Rect::new(50., 0., 550., 700.).to_path(0.1);
     missing.extend(Rect::new(100., 50., 500., 650.).to_path(0.1).reverse_subpaths());
     let mut programs = vec![charstring(&missing, 600)?, charstring(&BezPath::new(), 300)?];

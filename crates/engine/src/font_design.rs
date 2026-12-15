@@ -117,6 +117,15 @@ pub(crate) fn bearing_translation(glyph: &SimpleGlyph, bearing: i16) -> i32 {
 }
 
 pub(crate) fn masters(sources: &[&BezPath]) -> Result<Vec<SimpleGlyph>, String> {
+    converted_masters(sources)?.into_iter().map(checked_glyph).collect()
+}
+
+pub(crate) fn master_outline(sources: &[&BezPath], index: usize) -> Result<SimpleGlyph, String> {
+    let glyph = converted_masters(sources)?.into_iter().nth(index).ok_or("Missing weight outline.")?;
+    checked_glyph(glyph)
+}
+
+fn converted_masters(sources: &[&BezPath]) -> Result<Vec<SimpleGlyph>, String> {
     let invalid = "Match contour counts, point order and curve types for all weight masters.";
     let first = sources.first().ok_or(invalid)?;
     for source in sources {
@@ -159,7 +168,7 @@ pub(crate) fn masters(sources: &[&BezPath]) -> Result<Vec<SimpleGlyph>, String> 
         }
     }
     let paths = paths.iter().map(quadratic).collect::<Result<Vec<_>, _>>()?;
-    SimpleGlyph::interpolatable_glyphs_from_bezpaths(&paths).map_err(|_| invalid)?.into_iter().map(checked_glyph).collect()
+    SimpleGlyph::interpolatable_glyphs_from_bezpaths(&paths).map_err(|_| invalid.into())
 }
 
 fn checked_glyph(glyph: SimpleGlyph) -> Result<SimpleGlyph, String> {

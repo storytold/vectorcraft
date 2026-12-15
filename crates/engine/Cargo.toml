@@ -161,7 +161,6 @@ wat = { workspace = true }
 ruzstd = { workspace = true }
 # The JavaScript parser's lexer, compared with the script checker's on the same scripts.
 vectorcraft-js = { workspace = true }
-# A bundled font's own glyph boxes, for the glyph bounds tests.
 
 # The files of other crates that this crate compiles or its tests read, for CI's test selection.
 [package.metadata.craft]
