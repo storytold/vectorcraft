@@ -1,8 +1,12 @@
 //! The PDF export warnings for raster effects whose images the 64 million pixel cap rendered below
 //! the document's raster effects resolution, one per object of the document.
 
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
 use craft_image_codecs::PngCompression;
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Document, ImageBlob, Node, NodeId, NodeKind};
 
 use super::{ShadowCache, Which};
 
@@ -14,6 +18,53 @@ pub(super) struct FlattenReport {
     reductions: Vec<Reduction>,
     /// Ids from here on are the flattening's own (split appearance items, groups under shadows).
     first_new_id: u64,
+    pub svg_previews: Option<SvgPreviews>,
+}
+
+#[derive(Default)]
+struct PreviewSources {
+    keys: BTreeSet<String>,
+    limited: BTreeSet<String>,
+}
+
+impl PreviewSources {
+    fn extend(&mut self, sources: &Self) {
+        self.keys.extend(sources.keys.iter().cloned());
+        self.limited.extend(sources.limited.iter().cloned());
+    }
+}
+
+struct GeneratedPreview {
+    bytes: Arc<Vec<u8>>,
+    sources: Arc<PreviewSources>,
+}
+
+#[derive(Default)]
+pub(in crate::cmd) struct SvgPreviews {
+    generated: BTreeMap<String, GeneratedPreview>,
+    written: RefCell<BTreeSet<String>>,
+}
+
+impl SvgPreviews {
+    pub(in crate::cmd) fn image_written(&self, key: &str, blob: &ImageBlob) {
+        // Placed documents can have keys of their own with the same spelling.
+        if let Some(generated) = self.generated.get(key)
+            && Arc::ptr_eq(&generated.bytes, &blob.bytes)
+        {
+            self.written.borrow_mut().insert(key.to_owned());
+        }
+    }
+
+    pub(in crate::cmd) fn warn(self, warnings: &mut Vec<String>) {
+        let mut sources = PreviewSources::default();
+        for key in self.written.into_inner() {
+            if let Some(generated) = self.generated.get(&key) {
+                sources.extend(&generated.sources);
+            }
+        }
+        super::super::links::warn_image_previews(sources.keys.len(), warnings);
+        super::super::links::warn_image_preview_limit(sources.limited.len(), warnings);
+    }
 }
 
 struct Reduction {
@@ -31,6 +82,39 @@ impl FlattenReport {
             requested_ppi: super::effects_scale(doc) * 72.0,
             reductions: vec![],
             first_new_id: doc.peek_next_id(),
+            svg_previews: None,
+        }
+    }
+
+    pub fn track_svg_previews(&mut self, doc: &Document) {
+        if doc.images.values().any(vectorcraft_doc::ImageBlob::is_proxy) || doc.has_placed() {
+            self.svg_previews = Some(Default::default());
+        }
+    }
+
+    pub fn record_svg_previews(&mut self, doc: &Document, source: &Node, images: &[Node]) {
+        let Some(report) = &mut self.svg_previews else { return };
+        let (fallbacks, inputs) = super::super::fonts::rasterized_fallbacks(doc, source);
+        let mut sources = PreviewSources { keys: fallbacks.images, limited: fallbacks.image_read_limit };
+        // A staged Rasterize image can itself be drawn into a subsequent effect image.
+        for input in inputs {
+            if let Some(generated) = report.generated.get(&input) {
+                sources.extend(&generated.sources);
+            }
+        }
+        if sources.keys.is_empty() && sources.limited.is_empty() {
+            return;
+        }
+        let sources = Arc::new(sources);
+        for image in images {
+            image.walk(&mut |n| {
+                if let NodeKind::Image(im) = &n.kind
+                    && let Some(blob) = doc.image_blob(im)
+                {
+                    let entry = GeneratedPreview { bytes: blob.bytes.clone(), sources: sources.clone() };
+                    report.generated.insert(im.key.clone(), entry);
+                }
+            });
         }
     }
 

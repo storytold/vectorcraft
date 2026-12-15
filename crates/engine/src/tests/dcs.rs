@@ -404,6 +404,96 @@ fn printing_verifies_changed_sidecar_plates_inside_a_recovered_document() {
 }
 
 #[test]
+fn svg_link_export_warns_for_missing_sidecars_of_a_legacy_dcs_preview() {
+    use crate::tests_links::{open, save};
+
+    let dir = temp_dir("svg-legacy-dcs-plates");
+    let main = b"%!PS-Adobe-2.0 EPSF-1.2\n%%BoundingBox: 0 0 20 10\n%%CyanPlate: pic.C\n%%EndComments\nshowpage\n";
+    let eps = write(&dir, "pic.eps", main);
+    let plate = write(&dir, "pic.C", plate_eps([0, 255, 255, 255]).as_bytes());
+    let mut card = session();
+    let placed = card.execute("file.place", &json!({"path": eps, "at": [200, 150]})).unwrap();
+    let NodeKind::Image(image) = image_of(&card, &placed["ids"][0]).kind else { not_an_image() };
+    let bytes = std::sync::Arc::new(crate::tests_links::png(1, 1, crate::tests_links::RED));
+    let doc = std::sync::Arc::make_mut(&mut card.doc_mut().unwrap().doc);
+    doc.images.insert(
+        image.key.clone(),
+        vectorcraft_doc::ImageBlob { mime: "image/png".into(), bytes: bytes.clone(), proxy: Some(bytes), file_font: Default::default() },
+    );
+    let saved = dir.join("card.vectorcraft").to_string_lossy().into_owned();
+    save(&mut card, &saved);
+    let backup = dir.join("saved-plate");
+    std::fs::rename(&plate, &backup).unwrap();
+    open(&mut card, &saved);
+    let blob = &card.doc().unwrap().doc.images[&image.key];
+    assert!(blob.is_proxy() && !crate::cmd::fileio::has_dcs_identity(&blob.bytes));
+    let mut parent = session();
+    parent.execute("file.place", &json!({"path": saved, "at": [200, 150]})).unwrap();
+    for (replacement, verified) in [(None, false), (Some(plate_eps([255, 0, 255, 255])), false), (None, true)] {
+        if let Some(bytes) = replacement {
+            write(&dir, "pic.C", bytes.as_bytes());
+        }
+        if verified {
+            std::fs::rename(&backup, &plate).unwrap();
+        }
+        for s in [&mut card, &mut parent] {
+            let svg = s.execute("document.serialize", &json!({"format": "svg", "images": "link"})).unwrap();
+            assert!(svg["text"].as_str().unwrap().contains(&vectorcraft_svg::xml_escape(&eps)));
+            let warnings = svg["warnings"].to_string();
+            assert_eq!(warnings.contains("changed or unverifiable linked image source"), !verified, "{warnings}");
+        }
+    }
+}
+
+#[test]
+fn svg_link_export_verifies_dcs_sidecars_at_every_placement_depth() {
+    use crate::tests_links::{open, save};
+
+    let dir = temp_dir("svg-linked-dcs-plates");
+    let main = b"%!PS-Adobe-2.0 EPSF-1.2\n%%BoundingBox: 0 0 20 10\n%%CyanPlate: pic.C\n%%EndComments\nshowpage\n";
+    let eps = write(&dir, "pic.eps", main);
+    let original = plate_eps([0, 255, 255, 255]);
+    let plate = write(&dir, "pic.C", original.as_bytes());
+    let mut card = session();
+    let placed = card.execute("file.place", &json!({"path": eps, "at": [200, 150]})).unwrap();
+    let NodeKind::Image(image) = image_of(&card, &placed["ids"][0]).kind else { not_an_image() };
+    let doc = std::sync::Arc::make_mut(&mut card.doc_mut().unwrap().doc);
+    let mut full = doc.images[&image.key].clone();
+    full.proxy = Some(std::sync::Arc::new(crate::tests_links::png(1, 1, crate::tests_links::RED)));
+    doc.images.insert(image.key.clone(), crate::cmd::fileio::preview_with_clip(full));
+    let child = dir.join("card.vectorcraft").to_string_lossy().into_owned();
+    save(&mut card, &child);
+    let mut parent = session();
+    parent.execute("file.place", &json!({"path": child, "at": [200, 150]})).unwrap();
+
+    let saved_parent = dir.join("parent.vectorcraft").to_string_lossy().into_owned();
+    save(&mut parent, &saved_parent);
+
+    std::fs::remove_file(&eps).unwrap();
+    std::fs::remove_file(&plate).unwrap();
+    open(&mut card, &child);
+    assert!(card.doc().unwrap().doc.images[&image.key].is_proxy());
+    let child_bytes = std::fs::read(&child).unwrap();
+    std::fs::remove_file(&child).unwrap();
+    open(&mut parent, &saved_parent);
+    write(&dir, "card.vectorcraft", &child_bytes);
+    write(&dir, "pic.eps", main);
+    let export = |s: &mut Session| s.execute("document.serialize", &json!({"format": "svg", "images": "link"})).unwrap();
+    for (sidecar, verified) in [(None, false), (Some(plate_eps([255, 0, 255, 255])), false), (Some(original), true)] {
+        if let Some(bytes) = sidecar {
+            write(&dir, "pic.C", bytes.as_bytes());
+        }
+        for s in [&mut card, &mut parent] {
+            let svg = export(s);
+            assert!(svg["text"].as_str().unwrap().contains(&vectorcraft_svg::xml_escape(&eps)));
+            let warnings = svg["warnings"].to_string();
+            assert_eq!(warnings.contains("changed or unverifiable linked image source"), !verified, "{warnings}");
+            assert!(!warnings.contains("output as its preview"), "{warnings}");
+        }
+    }
+}
+
+#[test]
 fn printing_recovers_alternate_dcs_plates_after_paste_renames() {
     let dir = temp_dir("print-pasted-ink");
     let eps = two_plates();

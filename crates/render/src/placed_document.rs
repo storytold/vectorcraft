@@ -673,7 +673,12 @@ pub(crate) fn failed_for(key: &str) -> bool {
 /// [`vectorcraft_doc::placed_document::read_cached`]: from its bytes stored, read again already,
 /// or (inside another placed document, while not too deep) read again now.
 fn read_placed(p: &PlacedDocument, blob: &ImageBlob) -> Option<Arc<vectorcraft_doc::placed_document::ReadDocument>> {
-    let full = match depth() {
+    read_placed_at_depth(p, blob, depth())
+}
+
+/// Resolve the full art for exact bitmap drawing at this placement depth.
+pub fn read_placed_at_depth(p: &PlacedDocument, blob: &ImageBlob, depth: usize) -> Option<Arc<vectorcraft_doc::placed_document::ReadDocument>> {
+    let full = match depth {
         0 => vectorcraft_doc::placed_document::full_bytes_cached(p, blob),
         d if d < MAX_DEPTH => vectorcraft_doc::placed_document::full_bytes(p, blob),
         _ => None,

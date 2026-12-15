@@ -1108,3 +1108,132 @@ fn a_spot_ink_converted_to_process_is_saved_and_listed_without_a_plate() {
     assert_eq!(pv["documentInks"][4]["convertToProcess"], json!(true));
     assert_eq!(pv["documentInks"][0].get("convertToProcess"), None, "written only when on");
 }
+
+#[test]
+fn print_knockout_warning_excludes_the_gap_between_lower_objects() {
+    use crate::tests_links::{Folder, RED, open, place, png, save, session, write};
+    use vectorcraft_doc::{Knockout, Node, NodeId, NodeKind};
+
+    let dir = Folder::new("print-disjoint-knockout");
+    let photo = dir.file("photo.png");
+    let saved = dir.file("job.vectorcraft");
+    write(&photo, &png(600, 300, RED));
+    let mut s = session();
+    let mut rectangle =
+        |x, width| NodeId(s.execute("shape.rectangle", &json!({"x": x, "y": 140, "width": width, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let left = rectangle(100, 30);
+    let right = rectangle(270, 30);
+    let silhouette = rectangle(100, 200);
+    let image = place(&mut s, &photo);
+    save(&mut s, &saved);
+    std::fs::remove_file(&photo).unwrap();
+    open(&mut s, &saved);
+    s.edit("Make a knockout with disjoint lower objects", |d, _| {
+        let (left, right, silhouette, mut image) = (d.remove(left)?, d.remove(right)?, d.remove(silhouette)?, d.remove(image)?);
+        let NodeKind::Image(im) = &mut std::sync::Arc::make_mut(&mut image).kind else { panic!("expected a linked image") };
+        im.xf = craft_geom::Affine::translate((180.0, 140.0))
+            * craft_geom::Affine::scale_non_uniform(40.0 / f64::from(im.width), 20.0 / f64::from(im.height));
+        let mut shape = Node::group(d.alloc_id(), vec![silhouette, image]);
+        shape.opacity = 0.0;
+        let mut group = Node::group(d.alloc_id(), vec![left, right, std::sync::Arc::new(shape)]);
+        group.knockout = Knockout::On;
+        d.insert(d.default_layer(), usize::MAX, group)?;
+        Ok(())
+    })
+    .unwrap();
+
+    let warns =
+        |s: &mut Session| s.execute("print.preview", &json!({})).unwrap()["warnings"].to_string().contains("linked image output as its preview");
+    let in_gap = warns(&mut s);
+    s.edit("Move lower art under the linked image", |d, _| {
+        let n = d.node_mut(right).unwrap();
+        n.transform(craft_geom::Affine::translate((-80.0, 0.0)), vectorcraft_doc::Scaling::default());
+        Ok(())
+    })
+    .unwrap();
+    assert!(!in_gap && warns(&mut s), "only the overlap with lower artwork should warn (gap warned: {in_gap})");
+}
+
+#[test]
+fn print_knockout_warning_includes_the_artboard_fill() {
+    use crate::tests_links::{Folder, RED, open, place, png, save, session, write};
+
+    let dir = Folder::new("print-artboard-fill-knockout");
+    let photo = dir.file("photo.png");
+    let saved = dir.file("job.vectorcraft");
+    write(&photo, &png(600, 300, RED));
+    let mut s = session();
+    let image = place(&mut s, &photo);
+    save(&mut s, &saved);
+    std::fs::remove_file(&photo).unwrap();
+    open(&mut s, &saved);
+    s.execute("artboard.setProps", &json!({"index": 0, "color": "#336699"})).unwrap();
+    s.edit("Knock out the artboard fill", |d, _| {
+        d.page_knockout = true;
+        d.node_mut(image).unwrap().opacity = 0.0;
+        Ok(())
+    })
+    .unwrap();
+
+    let warning = "linked image output as its preview";
+    let mut wrong = Vec::new();
+    for format in ["pdf", "postscript"] {
+        for command in ["print.preview", "file.print"] {
+            for include in [true, false] {
+                let reply = s.execute(command, &json!({"format": format, "includeArtboardFill": include})).unwrap();
+                if reply["warnings"].to_string().contains(warning) != include {
+                    wrong.push(format!("{command}/{format}/includeArtboardFill={include}: {}", reply["warnings"]));
+                }
+            }
+        }
+    }
+    let preflight = s.execute("document.preflight", &json!({"output": "print"})).unwrap();
+    if !preflight["outputWarnings"].to_string().contains(warning) {
+        wrong.push(format!("document.preflight: {}", preflight["outputWarnings"]));
+    }
+    write(&photo, &png(600, 300, RED));
+    let restored = s.execute("print.preview", &json!({})).unwrap();
+    assert!(!restored["warnings"].to_string().contains(warning));
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+#[test]
+fn print_keeps_a_hidden_symbol_root_visible_inside_its_recovered_file_clip() {
+    use crate::tests_links::{Folder, open, write};
+    use std::sync::Arc;
+    use vectorcraft_render::Renderer;
+
+    let dir = Folder::new("print-hidden-root-file-clip");
+    let source = dir.file("photo.eps");
+    let svg = dir.file("art.svg");
+    write(
+        &svg,
+        br#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><image id="photo" href="photo.eps" width="200" height="100"/></svg>"#,
+    );
+    let mut s = Session::new();
+    open(&mut s, &svg);
+    let mut image = None;
+    s.doc().unwrap().doc.visit_images(|n, _| image = Some(n.id));
+    let id = image.expect("the missing EPS has an SVG placeholder");
+    s.execute("symbol.new", &json!({"name": "Photo", "ids": [id.0]})).unwrap();
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let symbol = Arc::make_mut(&mut doc.symbols[0].art);
+    assert!(matches!(symbol.kind, vectorcraft_doc::NodeKind::Image(_)));
+    symbol.visible = false;
+
+    let render = || {
+        let (reply, art) = cmd::print::preview_with_art(&s, &json!({}), &mut cmd::print::PreviewArtCache::default()).unwrap();
+        let img = Renderer::new().render_region(&art, craft_geom::Rect::new(0.0, 0.0, 200.0, 100.0), 1.0, false);
+        (reply["warnings"].to_string().contains("linked image output as its preview"), img)
+    };
+    assert!(render().0, "the missing EPS uses its placeholder");
+    let clipped = crate::tests::dcs::two_plates();
+    let unclipped = String::from_utf8(clipped.clone()).unwrap().replacen("closepath clip newpath", "closepath newpath     ", 1);
+    write(&source, unclipped.as_bytes());
+    let (warns, img) = render();
+    assert!(!warns && img.pixel(25, 25)[3] > 0 && img.pixel(175, 25)[3] > 0, "the unclipped source paints both halves");
+
+    write(&source, &clipped);
+    let (warns, img) = render();
+    assert!(!warns && img.pixel(25, 25)[3] > 0 && img.pixel(175, 25)[3] == 0, "the restored file clip keeps the left half of the hidden symbol root");
+}

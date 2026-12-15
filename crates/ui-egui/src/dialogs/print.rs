@@ -1100,7 +1100,7 @@ fn normalize_ppd(fields: &mut DialogFields, ppd: Option<&Result<Value, String>>)
     }
 }
 
-/// Check file metadata periodically and again before accepting a print job.
+/// Poll linked-file metadata between submission checks of the prepared artwork's contents.
 const LINK_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
 
 fn check_preview_links(app: &VectorcraftApp, open: &mut Open, now: crate::print::PpdInstant, force: bool) -> bool {

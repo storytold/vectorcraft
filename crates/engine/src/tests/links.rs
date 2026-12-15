@@ -2036,11 +2036,15 @@ fn svg_export_keeps_restored_links_that_share_saved_pixels() {
     assert!(s.doc().unwrap().doc.images[&key].is_proxy());
 
     write(&a, &pixels);
-    for second_pixels in [&pixels, &png(600, 300, BLUE)] {
+    for (second_pixels, changed) in [(&pixels, false), (&png(600, 300, BLUE), true)] {
         write(&b, second_pixels);
-        let output = svg_text(&s.execute("document.serialize", &json!({ "format": "svg", "images": "link" })).unwrap());
+        let reply = s.execute("document.serialize", &json!({ "format": "svg", "images": "link" })).unwrap();
+        let output = svg_text(&reply);
         assert!(output.contains(&format!("xlink:href=\"{}\"", vectorcraft_svg::xml_escape(&a))), "{output}");
         assert!(output.contains(&format!("xlink:href=\"{}\"", vectorcraft_svg::xml_escape(&b))), "{output}");
+        let warnings = reply["warnings"].to_string();
+        assert_eq!(warnings.contains("changed or unverifiable linked image source"), changed, "{warnings}");
+        assert!(!warnings.contains("linked image output as its preview"), "{warnings}");
     }
 
     let moved = dir.file("moved/art.vectorcraft");
@@ -3252,4 +3256,268 @@ fn confined_svg_output_checks_the_images_drawn_for_pixel_effects() {
     assert!(s.doc().unwrap().doc.node(a).unwrap().appearance.effects.is_empty());
     let e = confine(roots.as_ref(), || s.execute("document.serialize", &json!({"format": "svg"}))).unwrap_err().to_string();
     assert!(e.contains("a linked image file is outside the read roots"), "{e}");
+}
+
+#[test]
+fn svg_link_export_finds_a_moved_source_without_recovering_its_pixels() {
+    let dir = Folder::new("svg-moved-single-proxy");
+    let (old, moved) = (dir.file("photo.png"), dir.file("moved/photo.png"));
+    let original = png(600, 300, RED);
+    write(&old, &original);
+    let mut s = session();
+    let id = place(&mut s, &old);
+    let saved = dir.file("art.vectorcraft");
+    save(&mut s, &saved);
+    let moved_doc = dir.file("moved/art.vectorcraft");
+    write(&moved_doc, &std::fs::read(&saved).unwrap());
+    std::fs::remove_file(&old).unwrap();
+    open(&mut s, &moved_doc);
+    assert!(s.doc().unwrap().doc.images[&image(&s, id).key].is_proxy());
+
+    let svg = |s: &mut Session| s.execute("document.serialize", &json!({"format": "svg", "images": "link"})).unwrap();
+    let href = |p: &str| format!("xlink:href=\"{}\"", vectorcraft_svg::xml_escape(p));
+    let missing = svg(&mut s);
+    assert!(svg_text(&missing).contains(&href(&old)), "a missing source keeps the saved link");
+    write(&moved, &png(600, 300, BLUE));
+    let changed = svg(&mut s);
+    let warnings = changed["warnings"].to_string();
+    assert!(warnings.contains("changed or unverifiable linked image source") && !warnings.contains("output as its preview"), "{warnings}");
+    assert!(missing["warnings"].to_string().contains("source that is missing or unreadable"), "{missing}");
+    let embedded = s.execute("document.serialize", &json!({"format": "svg", "images": "embed"})).unwrap();
+    assert!(svg_text(&embedded).contains("data:image") && embedded["warnings"].to_string().contains("output as its preview"));
+    let reply = s.execute("print.preview", &json!({})).unwrap();
+    assert!(reply["warnings"].to_string().contains("linked image output as its preview"), "{reply}");
+    write(&moved, &original);
+    let verified = svg(&mut s);
+    assert!(svg_text(&verified).contains(&href(&moved)), "a verified source also keeps its own href");
+    assert!(verified["warnings"].as_array().is_none_or(Vec::is_empty), "{verified}");
+    let changed = svg_text(&changed);
+    assert!(changed.contains(&href(&moved)) && !changed.contains(&href(&old)), "{changed}");
+}
+
+#[test]
+fn svg_link_export_warns_when_effects_rasterize_a_saved_image_preview() {
+    let dir = Folder::new("svg-rasterized-preview");
+    let photo = dir.file("photo.png");
+    let original = png(600, 300, RED);
+    write(&photo, &original);
+    let mut s = session();
+    let id = place(&mut s, &photo);
+    let saved = dir.file("art.vectorcraft");
+    save(&mut s, &saved);
+    std::fs::remove_file(&photo).unwrap();
+    open(&mut s, &saved);
+
+    let export = |s: &mut Session, format| s.execute("document.serialize", &json!({"format": format, "images": "link"})).unwrap();
+    let href = vectorcraft_svg::xml_escape(&photo);
+    let warning = "linked image output as its preview";
+    let direct = export(&mut s, "svg");
+    assert!(svg_text(&direct).contains(&href));
+    assert!(!direct["warnings"].to_string().contains(warning));
+
+    s.execute("effect.apply", &json!({"effect": "blur.radial", "ids": [id.0], "params": {"amount": 30, "quality": "draft"}})).unwrap();
+    for format in ["svg", "svgz"] {
+        let rasterized = export(&mut s, format);
+        assert!(!svg_text(&rasterized).contains(&href));
+        assert!(rasterized["linked"].as_array().is_some_and(|files| !files.is_empty()));
+        assert!(rasterized["warnings"].to_string().contains(warning), "{}", rasterized["warnings"]);
+    }
+    write(&photo, &original);
+    let recovered = export(&mut s, "svg");
+    assert!(!svg_text(&recovered).contains(&href));
+    assert!(!recovered["warnings"].to_string().contains(warning));
+}
+
+#[test]
+fn svg_link_export_warns_only_for_previews_inside_a_rasterized_clip() {
+    use craft_geom::Affine;
+    use vectorcraft_doc::Node;
+
+    let dir = Folder::new("svg-rasterized-clip-preview");
+    let photo = dir.file("photo.png");
+    write(&photo, &png(600, 300, RED));
+    let mut s = session();
+    let id = place(&mut s, &photo);
+    let saved = dir.file("art.vectorcraft");
+    save(&mut s, &saved);
+    std::fs::remove_file(&photo).unwrap();
+    open(&mut s, &saved);
+
+    let rectangle = |s: &mut Session, x, y, width, height| {
+        let reply = s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": width, "height": height})).unwrap();
+        NodeId(reply["id"].as_u64().unwrap())
+    };
+    let clip = rectangle(&mut s, 0, 0, 40, 40);
+    let mark = rectangle(&mut s, 10, 10, 10, 10);
+    let original = bounds(&s, id);
+    let mut group = NodeId(0);
+    s.edit("Clip a vector and linked image", |d, _| {
+        d.node_mut(id).unwrap().transform(Affine::translate((100.0 - original.x0, 20.0 - original.y0)), false);
+        let children = vec![d.remove(clip)?, d.remove(mark)?, d.remove(id)?];
+        group = d.alloc_id();
+        d.insert(d.default_layer(), usize::MAX, Node::new(group, NodeKind::Group { children, clip: true }))?;
+        Ok(())
+    })
+    .unwrap();
+    s.execute("effect.apply", &json!({"effect": "rasterize", "ids": [group.0], "params": {}})).unwrap();
+
+    for overlaps in [false, true] {
+        if overlaps {
+            s.edit("Move the linked image into the clip", |d, _| {
+                d.node_mut(id).unwrap().transform(Affine::translate((-80.0, 0.0)), false);
+                Ok(())
+            })
+            .unwrap();
+        }
+        let reply = s.execute("document.serialize", &json!({"format": "svg", "images": "link"})).unwrap();
+        assert!(reply["linked"].as_array().is_some_and(|files| !files.is_empty()));
+        assert_eq!(reply["warnings"].to_string().contains("linked image output as its preview"), overlaps, "{}", reply["warnings"]);
+    }
+}
+
+#[test]
+fn svg_link_export_warns_about_rasterized_previews_only_on_exported_artboards() {
+    use craft_geom::{Rect, Vec2};
+
+    let dir = Folder::new("svg-artboard-rasterized-preview");
+    let photo = dir.file("photo.png");
+    write(&photo, &png(600, 300, RED));
+    let mut s = session();
+    let id = place(&mut s, &photo);
+    let saved = dir.file("art.vectorcraft");
+    save(&mut s, &saved);
+    std::fs::remove_file(&photo).unwrap();
+    open(&mut s, &saved);
+    s.execute("effect.apply", &json!({"effect": "blur.radial", "ids": [id.0], "params": {"amount": 30, "quality": "draft"}})).unwrap();
+    s.edit("Add an artboard away from the effect", |doc, _| {
+        let mut away = doc.artboards[0].clone();
+        away.id = doc.next_artboard_id();
+        away.name = "Separate Artboard".into();
+        away.rect = Rect::new(0.0, 0.0, 100.0, 100.0) + Vec2::new(10_000.0, 0.0);
+        doc.artboards.push(away);
+        Ok(())
+    })
+    .unwrap();
+
+    for format in ["svg", "svgz"] {
+        for (board, expected) in [(0, true), (1, false)] {
+            let reply = s.execute("document.serialize", &json!({"format": format, "images": "link", "artboards": [board]})).unwrap();
+            assert_eq!(reply["linked"].as_array().is_some_and(|files| !files.is_empty()), expected);
+            assert_eq!(reply["warnings"].to_string().contains("linked image output as its preview"), expected, "{}", reply["warnings"]);
+        }
+    }
+}
+
+#[test]
+fn svg_link_export_warns_when_effects_rasterize_nested_image_previews() {
+    let dir = Folder::new("svg-nested-rasterized-preview");
+    let photo = dir.file("photo.png");
+    let original = png(600, 300, RED);
+    write(&photo, &original);
+    let mut child = session();
+    place(&mut child, &photo);
+    let source = dir.file("child.vectorcraft");
+    save(&mut child, &source);
+    let mut parent = session();
+    let placement = place(&mut parent, &source);
+    let nested = dir.file("nested.vectorcraft");
+    save(&mut parent, &nested);
+
+    std::fs::remove_file(&photo).unwrap();
+    let export = |s: &mut Session| s.execute("document.serialize", &json!({"format": "svg", "images": "link"})).unwrap();
+    let warning = "linked image output as its preview";
+    let mut outer = session();
+    let outer_placement = place(&mut outer, &nested);
+    for (s, id, stage) in [(&mut parent, placement, false), (&mut outer, outer_placement, true)] {
+        assert!(s.doc().unwrap().doc.images.values().all(|blob| !blob.is_proxy()));
+        let direct = export(s);
+        assert!(svg_text(&direct).contains(&vectorcraft_svg::xml_escape(&photo)));
+        assert!(!direct["warnings"].to_string().contains(warning));
+        if stage {
+            s.execute("effect.apply", &json!({"effect": "rasterize", "ids": [id.0]})).unwrap();
+            s.execute("effect.apply", &json!({"effect": "distort.transform", "ids": [id.0], "params": {"moveH": 10}})).unwrap();
+            let staged = export(s);
+            assert!(staged["warnings"].to_string().contains(warning), "{}", staged["warnings"]);
+            // The containing blur writes a new bitmap and consumes the staged one.
+            let group = s
+                .edit("Wrap staged image", |d, _| {
+                    let child = d.remove(id)?;
+                    let group = d.alloc_id();
+                    d.insert(d.default_layer(), usize::MAX, vectorcraft_doc::Node::group(group, vec![child]))?;
+                    Ok(group)
+                })
+                .unwrap();
+            s.execute("effect.apply", &json!({"effect": "blur.radial", "ids": [group.0], "params": {"amount": 30, "quality": "draft"}})).unwrap();
+        } else {
+            s.execute("effect.apply", &json!({"effect": "blur.radial", "ids": [id.0], "params": {"amount": 30, "quality": "draft"}})).unwrap();
+        }
+        let baked = export(s);
+        assert!(!svg_text(&baked).contains(&vectorcraft_svg::xml_escape(&photo)));
+        assert!(baked["linked"].as_array().is_some_and(|files| !files.is_empty()));
+        assert!(baked["warnings"].to_string().contains(warning), "{}", baked["warnings"]);
+        write(&photo, &original);
+        assert!(!export(s)["warnings"].to_string().contains(warning));
+        std::fs::remove_file(&photo).unwrap();
+    }
+}
+
+#[test]
+fn svg_link_export_warns_when_effects_rasterize_a_zero_opacity_knockout() {
+    use vectorcraft_doc::{Knockout, Node, NodeId};
+
+    let dir = Folder::new("svg-rasterized-knockout-preview");
+    let photo = dir.file("photo.png");
+    let original = png(600, 300, RED);
+    write(&photo, &original);
+    let mut s = session();
+    let below = s.execute("shape.rectangle", &json!({"x": 190, "y": 140, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap();
+    let id = place(&mut s, &photo);
+    let saved = dir.file("art.vectorcraft");
+    save(&mut s, &saved);
+    std::fs::remove_file(&photo).unwrap();
+    open(&mut s, &saved);
+    s.edit("Use the linked image as a knockout shape", |d, _| {
+        let below = d.remove(NodeId(below))?;
+        let mut upper = d.remove(id)?;
+        std::sync::Arc::make_mut(&mut upper).opacity = 0.0;
+        let mut group = Node::group(d.alloc_id(), vec![below, upper]);
+        group.knockout = Knockout::On;
+        d.insert(d.default_layer(), usize::MAX, group)?;
+        Ok(())
+    })
+    .unwrap();
+    let export = |s: &mut Session| s.execute("document.serialize", &json!({"format": "svg", "images": "link"})).unwrap();
+    let warning = "linked image output as its preview";
+    assert!(!export(&mut s)["warnings"].to_string().contains(warning));
+    s.execute("effect.apply", &json!({"effect": "blur.radial", "ids": [id.0], "params": {"amount": 30, "quality": "draft"}})).unwrap();
+    let baked = export(&mut s);
+    let svg = svg_text(&baked);
+    assert!(svg.contains("knockout-art") && !svg.contains(&vectorcraft_svg::xml_escape(&photo)), "{svg}");
+    assert!(baked["linked"].as_array().is_some_and(|files| !files.is_empty()));
+    assert!(baked["warnings"].to_string().contains(warning), "{}", baked["warnings"]);
+    write(&photo, &original);
+    assert!(!export(&mut s)["warnings"].to_string().contains(warning));
+}
+
+#[test]
+fn svg_link_export_warns_when_colorizing_a_saved_image_preview() {
+    let dir = Folder::new("svg-colorized-preview");
+    let photo = dir.file("gray.png");
+    let mut original = std::io::Cursor::new(Vec::new());
+    image::GrayImage::from_fn(600, 300, |x, _| image::Luma([(x % 256) as u8])).write_to(&mut original, image::ImageFormat::Png).unwrap();
+    write(&photo, original.get_ref());
+    let mut s = session();
+    let id = place(&mut s, &photo);
+    s.execute("paint.setFill", &json!({"ids": [id.0], "color": "#ff0000"})).unwrap();
+    let saved = dir.file("art.vectorcraft");
+    save(&mut s, &saved);
+    std::fs::remove_file(&photo).unwrap();
+    open(&mut s, &saved);
+    let export = |s: &mut Session| s.execute("document.serialize", &json!({"format": "svg", "images": "link"})).unwrap();
+    let missing = export(&mut s);
+    assert!(!svg_text(&missing).contains(&vectorcraft_svg::xml_escape(&photo)));
+    let warning = "colorizes a linked image using its saved preview";
+    assert!(missing["warnings"].to_string().contains(warning), "{}", missing["warnings"]);
+    write(&photo, original.get_ref());
+    assert!(!export(&mut s)["warnings"].to_string().contains(warning));
 }

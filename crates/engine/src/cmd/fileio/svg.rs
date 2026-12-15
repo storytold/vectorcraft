@@ -210,11 +210,9 @@ pub(super) fn encode(doc: &Document, p: &Value, compressed: bool, base: crate::c
     let native = opts.preserve_editing.then(|| native_attachment(doc));
     // Draw linked files as vectors when available, or their previews with a warning. Keep
     // that preparation out of the native attachment so missing links remain relinkable.
-    let (full, warnings) = if opts.images == vectorcraft_svg::ImageMode::Link {
-        crate::cmd::place::document::full_documents_for_svg_links(doc, base)
-    } else {
-        crate::cmd::place::document::full_documents(doc)
-    };
+    let links = opts.images == vectorcraft_svg::ImageMode::Link;
+    let (full, warnings) =
+        if links { crate::cmd::place::document::full_documents_for_svg_links(doc, base) } else { crate::cmd::place::document::full_documents(doc) };
     let _reads = full.use_prepared_placed_reads();
     // The artboards' background colors, behind the art (the editing data keeps them as colors).
     let filled = super::export::with_artboard_fills(&full, p, boards.iter().flatten().copied())?;
@@ -224,7 +222,12 @@ pub(super) fn encode(doc: &Document, p: &Value, compressed: bool, base: crate::c
         chosen.then(|| boards.iter().flatten().filter_map(|b| doc.artboards.get(*b)).map(|a| a.rect).collect());
     let overflow = crate::cmd::fonts::export_overflow_warning(doc, &doc.layers, regions.as_deref());
     // Render effects SVG cannot represent faithfully, including source-model Darkness shadows.
-    let flat = crate::cmd::rasterfx::flatten_pixel_effects_for(doc, opts.profile != vectorcraft_svg::Profile::Tiny12);
+    let filters = opts.profile != vectorcraft_svg::Profile::Tiny12;
+    let (flat, previews) = if links {
+        crate::cmd::rasterfx::flatten_svg_link_effects(doc, filters)
+    } else {
+        (crate::cmd::rasterfx::flatten_pixel_effects_for(doc, filters), None)
+    };
     let doc = flat.as_ref().unwrap_or(doc);
     let mut enc = Encoded { warnings, ..Encoded::default() };
     // One renderer measures the art over every artboard: each 3D solid is built once.
@@ -233,7 +236,12 @@ pub(super) fn encode(doc: &Document, p: &Value, compressed: bool, base: crate::c
         // A chosen artboard's file holds the art over it (#550) and is named after it (#3544).
         let over = artboard.filter(|_| chosen).and_then(|b| doc.artboards.get(b)).map(|a| super::export::art_over(doc, a.rect, &mut renderer));
         let file = ExportOptions { artboard, artboard_title: chosen, ..opts.clone() };
-        let mut out = vectorcraft_svg::export_full(over.as_ref().unwrap_or(doc), &file, native.as_deref());
+        let mut out = if let Some(previews) = &previews {
+            let observe = |key: &str, blob: &vectorcraft_doc::ImageBlob| previews.image_written(key, blob);
+            vectorcraft_svg::export_full_observing_images(over.as_ref().unwrap_or(doc), &file, native.as_deref(), Some(&observe))
+        } else {
+            vectorcraft_svg::export_full(over.as_ref().unwrap_or(doc), &file, native.as_deref())
+        };
         let bytes = out.take_bytes();
         for l in out.linked {
             if !enc.linked.iter().any(|e| e.name == l.name) {
@@ -247,6 +255,9 @@ pub(super) fn encode(doc: &Document, p: &Value, compressed: bool, base: crate::c
         }
         enc.add_setting_notes(out.setting_notes);
         enc.files.push((artboard, if compressed { vectorcraft_svg::compress_bytes(&bytes) } else { bytes }));
+    }
+    if let Some(previews) = previews {
+        previews.warn(&mut enc.warnings);
     }
     // Live type names its fonts; outlines and embedded fonts are the fallback font's.
     if (opts.outline_text || opts.embed_fonts)

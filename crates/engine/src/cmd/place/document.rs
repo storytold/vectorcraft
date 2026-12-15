@@ -303,7 +303,10 @@ pub(crate) fn read_file_again(p: &PlacedDocument) -> Option<Vec<u8>> {
     let path = fileio::document_path(&p.link.path, None).ok()?;
     super::super::links::watch_output_file(&path);
     let bytes = read_linked_file(&path)?;
-    p.link.hash.as_ref().is_none_or(|h| *h == hash_bytes(&bytes)).then_some(bytes)
+    let hash = std::cell::OnceCell::new();
+    let fingerprint = || hash.get_or_init(|| hash_bytes(&bytes));
+    super::super::links::watch_output_hash(&path, bytes.len() as u64, || fingerprint().clone());
+    p.link.hash.as_ref().is_none_or(|h| h == fingerprint()).then_some(bytes)
 }
 
 fn read_linked_file(path: &str) -> Option<Vec<u8>> {
@@ -519,12 +522,12 @@ pub(crate) fn full_documents(d: &Document) -> (Cow<'_, Document>, Vec<String>) {
     (out, warnings)
 }
 
-/// SVG link output keeps readable hrefs even if another link supplies the verified shared pixels.
+/// SVG link output resolves readable image paths independently of saved-pixel recovery.
 pub(crate) fn full_documents_for_svg_links<'a>(d: &'a Document, base: LinkBase<'_>) -> (Cow<'a, Document>, Vec<String>) {
     use super::super::links::{OutputArt, output_linked_images};
 
     let art = OutputArt::AllWithReadableLinks;
-    let (mut out, mut warnings) = output_linked_images(d, d, base, false, art, OutputSearch::All);
+    let (mut out, mut warnings) = output_linked_images(d, d, base, art);
     recover_placed(&mut out, d, d, base, &mut warnings, (None, PlacementPass::All), art);
     (out, warnings)
 }
@@ -534,7 +537,7 @@ pub(crate) fn full_documents_for_svg_links<'a>(d: &'a Document, base: LinkBase<'
 pub(crate) fn full_print_documents<'a>(d: &'a Document, sources: &Document, base: LinkBase<'_>) -> Cow<'a, Document> {
     use super::super::links::{OutputArt, output_linked_images};
 
-    let (mut out, mut warnings) = output_linked_images(d, sources, base, false, OutputArt::Visible, OutputSearch::All);
+    let (mut out, mut warnings) = output_linked_images(d, sources, base, OutputArt::Visible);
     recover_placed(&mut out, d, sources, base, &mut warnings, (None, PlacementPass::All), OutputArt::Visible);
     out
 }
@@ -781,7 +784,7 @@ fn finish_placed_file(
     remaining: Option<&Cell<usize>>,
     art: super::super::links::OutputArt,
 ) -> Option<RecoveredFile> {
-    use super::super::links::output_linked_images;
+    use super::super::links::{OutputImageCache, output_linked_images_with_cache};
 
     let _drawing = Drawing::enter()?;
     let LoadedPlacedFile { link, blob, art: opened, remaining: saved_remaining, primaries } = file;
@@ -807,9 +810,11 @@ fn finish_placed_file(
             verified.get(index).cloned()
         };
         let base = LinkBase { alternate: Some(AlternatePaths { get: &alternate, limited: &limited }), ..LinkBase::file(Some(&link.path)) };
-        let (mut prepared, _) = output_linked_images(&source, &sources, base, true, art, OutputSearch::Primary);
+        let mut images = OutputImageCache::for_art(art);
+        let (mut prepared, _) = output_linked_images_with_cache(&source, &sources, base, true, art, OutputSearch::Primary, &mut images);
+        images.finish_primary();
         recover_placed(&mut prepared, &source, &sources, base, warnings, (Some(remaining), PlacementPass::AfterPrimaries(primaries)), art);
-        let (with_copies, image_warnings) = output_linked_images(&prepared, &sources, base, true, art, OutputSearch::Copies);
+        let (with_copies, image_warnings) = output_linked_images_with_cache(&prepared, &sources, base, true, art, OutputSearch::Copies, &mut images);
         warnings.extend(image_warnings);
         match with_copies {
             Cow::Borrowed(_) => prepared,
@@ -834,9 +839,10 @@ fn verified_copy_paths<'a>(
     remaining: &'a Cell<usize>,
     limited: &'a Cell<bool>,
 ) -> impl Iterator<Item = String> + 'a {
-    use super::super::links::{places, watch_output_file};
+    use super::super::links::{places, watch_output_file, watch_output_hash};
 
     let mut tried = HashSet::from([path.to_owned()]);
+    let hash = std::cell::OnceCell::new();
     copies
         .iter()
         .flat_map(move |link| places(link, base))
@@ -848,7 +854,14 @@ fn verified_copy_paths<'a>(
             };
             remaining.set(next);
             watch_output_file(&candidate);
-            Some(read_linked_file(&candidate).filter(|copy| copy == bytes).map(|_| candidate))
+            let Some(copy) = read_linked_file(&candidate) else { return Some(None) };
+            let verified = copy == bytes;
+            // A rejected copy can become eligible while keeping the same file metadata.
+            // All verified copies share the fingerprint of the enclosing document.
+            watch_output_hash(&candidate, copy.len() as u64, || {
+                if verified { hash.get_or_init(|| hash_bytes(bytes)).clone() } else { hash_bytes(&copy) }
+            });
+            Some(verified.then_some(candidate))
         })
         .flatten()
 }
@@ -861,7 +874,7 @@ fn verified_placed_file(
     remaining: &Cell<usize>,
     exhausted: &mut bool,
 ) -> Option<(String, Vec<u8>)> {
-    use super::super::links::{follow_from, matches_image_key, unread_preview_key};
+    use super::super::links::{follow_from, matches_image_key, unread_preview_key, watch_output_hash};
 
     let original = follow_from(&p.link.path, base.doc, base.doc, fileio::document_path);
     let unread =
@@ -876,6 +889,7 @@ fn verified_placed_file(
         super::super::links::watch_output_file(&path);
         let Some(bytes) = read_linked_file(&path) else { continue };
         let hash = hash_bytes(&bytes);
+        watch_output_hash(&path, bytes.len() as u64, || hash.clone());
         if p.link.hash.as_ref().is_none_or(|h| h == &hash)
             && ((unread && original.as_deref() == Some(path.as_str()))
                 || matches_image_key(&p.key, &document_key(&fileio::file_name(&path), &bytes, hash, p.page(), p.bounding, p.page_box)))

@@ -815,20 +815,24 @@ fn keep_eps_preview(low_res_proxy_eps: bool, g: &Group, d: &Document) -> bool {
 /// header puts its PostScript further on; a DCS file read in full stays in `f`. A file that can't
 /// be read is not one.
 fn is_dcs_file(f: &mut Found) -> bool {
+    probe_dcs_file(f).unwrap_or(false)
+}
+
+fn probe_dcs_file(f: &mut Found) -> Option<bool> {
     use super::place::dcs;
     if let Some(b) = &f.bytes {
-        return dcs::is_dcs(b);
+        return Some(dcs::is_dcs(b));
     }
-    let Ok(head) = fileio::read_file_head(&f.path, dcs::HEAD_BYTES) else { return false };
+    let head = fileio::read_file_head(&f.path, dcs::HEAD_BYTES).ok()?;
     if let Some(is) = dcs::head_is_dcs(&head, f.size) {
-        return is;
+        return Some(is);
     }
-    let Ok(b) = f.read() else { return false };
+    let b = f.read().ok()?;
     let is = dcs::is_dcs(&b);
     if is {
         f.bytes = Some(b);
     }
-    is
+    Some(is)
 }
 
 /// Does group `g` of `d` show something other than its file: an image its preview, a placed
@@ -884,7 +888,7 @@ pub(crate) fn linked_files(d: &Document, base: LinkBase) -> Vec<LinkedFile> {
 /// If `sources` includes art left out of `d`, its links can supply the original pixels for a key
 /// whose included links could not be read.
 pub(crate) fn full_linked_images<'a>(d: &'a Document, sources: &Document, base: LinkBase) -> (Cow<'a, Document>, Vec<String>) {
-    output_linked_images(d, sources, base, false, OutputArt::All, OutputSearch::All)
+    output_linked_images(d, sources, base, OutputArt::All)
 }
 
 #[derive(Clone, Copy)]
@@ -908,7 +912,7 @@ impl OutputArt {
 #[derive(Default)]
 pub(super) struct OutputFiles {
     stamps: BTreeMap<String, Option<OutputFileStamp>>,
-    plate_hashes: BTreeMap<String, (u64, String)>,
+    hashes: BTreeMap<String, (u64, String)>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -966,8 +970,8 @@ impl OutputFiles {
         for (path, stamp) in other.stamps {
             self.stamps.entry(path).or_insert(stamp);
         }
-        for (path, hash) in other.plate_hashes {
-            self.plate_hashes.entry(path).or_insert(hash);
+        for (path, hash) in other.hashes {
+            self.hashes.entry(path).or_insert(hash);
         }
     }
 
@@ -975,9 +979,9 @@ impl OutputFiles {
         self.stamps.is_empty()
     }
 
-    pub(super) fn changed(&self, verify_plates: bool) -> bool {
+    pub(super) fn changed(&self, verify_contents: bool) -> bool {
         self.stamps.iter().any(|(path, before)| output_file_stamp(path) != *before)
-            || (verify_plates && self.plate_hashes.iter().any(|(path, (size, hash))| fileio::hash_file(path, *size).as_ref() != Some(hash)))
+            || (verify_contents && self.hashes.iter().any(|(path, (size, hash))| fileio::hash_file(path, *size).as_ref() != Some(hash)))
     }
 }
 
@@ -992,24 +996,30 @@ pub(super) fn watch_output_file(path: &str) {
     });
 }
 
-/// A successful plate read already took a fingerprint. Save it for the forced preview check.
-pub(super) fn watch_output_plate(path: String, size: u64, hash: &str) {
+/// Save the fingerprint from an output read for the forced preview check.
+pub(super) fn watch_output_hash(path: &str, size: u64, hash: impl FnOnce() -> String) {
     OUTPUT_FILES.with_borrow_mut(|files| {
         if let Some(files) = files {
-            files.plate_hashes.entry(path).or_insert_with(|| (size, hash.to_owned()));
+            files.hashes.entry(path.to_owned()).or_insert_with(|| (size, hash()));
         }
     });
 }
 
-/// Supply output pixels. For a recovered placed document, verify the primary link against the
-/// stored image as well as any alternates.
-pub(super) fn output_linked_images<'a>(
+/// Supply output pixels for the document being exported.
+pub(super) fn output_linked_images<'a>(d: &'a Document, sources: &Document, base: LinkBase, art: OutputArt) -> (Cow<'a, Document>, Vec<String>) {
+    output_linked_images_with_cache(d, sources, base, false, art, OutputSearch::All, &mut OutputImageCache::for_art(art))
+}
+
+/// For a recovered placed document, verify the primary link against the stored image as well as
+/// any alternates.
+pub(super) fn output_linked_images_with_cache<'a>(
     d: &'a Document,
     sources: &Document,
     base: LinkBase,
     verify_primary: bool,
     art: OutputArt,
     search: OutputSearch,
+    decoded: &mut OutputImageCache,
 ) -> (Cow<'a, Document>, Vec<String>) {
     let mut keys = BTreeSet::new();
     // The art of the stored brushes draws its images too.
@@ -1029,7 +1039,7 @@ pub(super) fn output_linked_images<'a>(
     }
     let mut recovered = BTreeMap::new();
     let mut tried = BTreeMap::<_, BTreeSet<_>>::new();
-    let mut decoded = OutputImageCache::new();
+    let svg_links = search != OutputSearch::Primary && matches!(art, OutputArt::AllWithReadableLinks);
     for (source, outside) in [(d, false), (sources, true)] {
         if keys.is_empty() || (outside && std::ptr::eq(d, sources)) {
             break;
@@ -1053,7 +1063,7 @@ pub(super) fn output_linked_images<'a>(
                     };
                     links.insert((g.link.path.clone(), relative.clone())).then(|| (LinkInfo { relative, ..g.link.clone() }, check))
                 })
-                .find_map(|(link, check)| output_image(&g.key, &link, (base, search), preview, check, (&mut seen, &mut decoded)));
+                .find_map(|(link, check)| output_image(&g.key, &link, (base, search), preview, check, (&mut seen, decoded)));
             if let Some(image) = image {
                 keys.remove(&g.key);
                 recovered.insert(g.key, image);
@@ -1061,28 +1071,32 @@ pub(super) fn output_linked_images<'a>(
         }
     }
     let mut out = Cow::Borrowed(d);
-    if !recovered.is_empty() {
+    let mut warnings = vec![];
+    if !recovered.is_empty() || svg_links {
         let doc = out.to_mut();
         editing_brush_art(doc, |doc| {
-            // A verified placed document may have moved with its assets. Preserve the local SVG
-            // href policy only for the document being exported, not for recovered placements.
-            use_raster_sources(doc, &recovered, base, !verify_primary && matches!(art, OutputArt::AllWithReadableLinks), &mut decoded);
+            // SVG hrefs for the exported document can follow a readable source independently
+            // of the verified pixels used for output.
+            let svg = use_raster_sources(doc, &recovered, base, svg_links.then_some(&keys), verify_primary, decoded);
+            svg.warn(&mut warnings);
+            let update_masks = !recovered.is_empty();
             for (key, recovered) in recovered {
                 if recovered.unread {
                     super::place::dcs::add_spot_swatches(doc, &recovered.image.blob.spot_plates());
                 }
                 doc.images.insert(key, recovered.image.blob);
             }
-            super::refresh_color_masks(None, doc);
+            if update_masks {
+                super::refresh_color_masks(None, doc);
+            }
         });
     }
-    let mut warnings = vec![];
     if search != OutputSearch::Primary && !keys.is_empty() {
         let limited = base.alternate.is_some_and(|alternate| alternate.limited.get());
         if limited {
             out.to_mut().mark_image_preview_read_limit(&keys);
         }
-        if art.includes_all() {
+        if art.includes_all() && !svg_links {
             if limited {
                 warn_image_preview_limit(keys.len(), &mut warnings);
             } else {
@@ -1126,43 +1140,77 @@ struct RecoveredImage {
     unread: bool,
 }
 
+#[derive(Default)]
+struct SvgLinkWarnings {
+    unverified: BTreeSet<String>,
+    unavailable: BTreeSet<String>,
+}
+
+impl SvgLinkWarnings {
+    fn warn(self, warnings: &mut Vec<String>) {
+        match self.unverified.len() {
+            0 => {}
+            1 => warnings.push("SVG export found a changed or unverifiable linked image source (relink or update it)".into()),
+            n => warnings.push(format!("SVG export found {n} changed or unverifiable linked image sources (relink or update them)")),
+        }
+        match self.unavailable.len() {
+            0 => {}
+            1 => warnings.push("SVG export found a linked image source that is missing or unreadable".into()),
+            n => warnings.push(format!("SVG export found {n} linked image sources that are missing or unreadable")),
+        }
+    }
+}
+
 fn use_raster_sources(
     d: &mut Document,
     sources: &BTreeMap<String, RecoveredImage>,
     base: LinkBase<'_>,
-    preserve_readable_links: bool,
+    svg_unrecovered: Option<&BTreeSet<String>>,
+    verify_primary: bool,
     decoded: &mut OutputImageCache,
-) {
-    let pick = |n: &Node| matches!(&n.kind, NodeKind::Image(im) if im.link.is_some() && sources.contains_key(&im.key));
-    let previews: BTreeMap<_, _> = sources.keys().filter_map(|key| d.images.get(key).map(|blob| (key, blob.bytes.clone()))).collect();
+) -> SvgLinkWarnings {
+    let pick = |n: &Node| {
+        matches!(&n.kind, NodeKind::Image(im) if im.link.is_some()
+            && (sources.contains_key(&im.key) || svg_unrecovered.is_some_and(|keys| keys.contains(&im.key))))
+    };
+    let previews: BTreeMap<_, _> = sources
+        .keys()
+        .chain(svg_unrecovered.into_iter().flatten())
+        .filter_map(|key| d.images.get(key).map(|blob| (key.as_str(), blob.bytes.clone())))
+        .collect();
     let mut readable = BTreeMap::new();
+    let mut svg = SvgLinkWarnings::default();
+    let mut hrefs = BTreeMap::new();
     let mut make = |n: &Node, held: Option<(&PathData, FillRule)>| {
         let mut out = n.clone();
         let NodeKind::Image(im) = &mut out.kind else { return (out, ClipTo::Keep) };
-        let Some((source, link)) = sources.get(&im.key).zip(im.link.as_mut()) else { return (out, ClipTo::Keep) };
-        let different_path = link.path != source.link.path;
-        let own_path = follow_from(&link.path, base.doc, base.doc, fileio::document_path);
-        let kept: &Option<String> = if different_path {
-            let key = (im.key.clone(), link.path.clone(), link.relative.clone(), link.hash.clone(), link.plate_names.clone());
-            readable.entry(key).or_insert_with(|| {
-                if preserve_readable_links {
-                    return primary_places(link, base).find(|path| {
-                        watch_output_file(path);
-                        found_at(path.clone()).is_some_and(|mut file| file.read().is_ok())
-                    });
-                }
-                let path = own_path?;
-                watch_output_file(&path);
-                let file = found_at(path.clone())?;
-                read_output_image(&im.key, link, file, previews.get(&im.key), OutputImageCheck::VerifyOriginal, decoded).map(|_| path)
-            })
+        let Some(link) = im.link.as_mut() else { return (out, ClipTo::Keep) };
+        let source = sources.get(&im.key);
+        // Inside a placement, give any verified recovery priority over an unverified href.
+        let resolve = svg_unrecovered.is_some() && (!verify_primary || source.is_none());
+        let keeps_href = if resolve {
+            let found = hrefs.entry((link.path.clone(), link.relative.clone())).or_insert_with(|| readable_svg_href(link, base, decoded)).as_ref();
+            let preview = previews.get(im.key.as_str());
+            let plates_verified = found.is_none_or(|(path, _)| decoded.verify_svg_plates(&im.key, link, path, preview));
+            resolve_svg_href(link, source, found, plates_verified, &mut svg)
         } else {
-            &None
+            false
         };
-        if preserve_readable_links && let Some(path) = kept {
-            link.path.clone_from(path);
-        }
-        if kept.is_none() && (source.unread || different_path) {
+        let Some(source) = source else { return (out, ClipTo::Keep) };
+        let different_path = link.path != source.link.path;
+        let keep_link = keeps_href
+            || (!resolve && different_path && {
+                let identity = (im.key.clone(), link.path.clone(), link.relative.clone(), link.hash.clone(), link.plate_names.clone());
+                *readable.entry(identity).or_insert_with(|| {
+                    let path = follow_from(&link.path, base.doc, base.doc, fileio::document_path);
+                    let file = path.inspect(|path| watch_output_file(path)).and_then(found_at);
+                    file.and_then(|file| {
+                        read_output_image(&im.key, link, file, previews.get(im.key.as_str()), OutputImageCheck::VerifyOriginal, decoded)
+                    })
+                    .is_some()
+                })
+            });
+        if !keep_link && (source.unread || different_path) {
             link.path.clone_from(&source.link.path);
             link.relative.clone_from(&source.link.relative);
             link.hash.clone_from(&source.link.hash);
@@ -1184,6 +1232,40 @@ fn use_raster_sources(
         (out, clip)
     };
     Nested { pick: &pick, make: &mut make, next: 0 }.run_in_layers(d);
+    svg
+}
+
+fn resolve_svg_href(
+    link: &mut LinkInfo,
+    recovered: Option<&RecoveredImage>,
+    found: Option<&(String, String)>,
+    plates_verified: bool,
+    warnings: &mut SvgLinkWarnings,
+) -> bool {
+    let selected = found.map(|(path, hash)| (path, Some(hash))).or_else(|| recovered.map(|r| (&r.link.path, r.link.hash.as_ref())));
+    let Some((path, hash)) = selected else {
+        warnings.unavailable.insert(link.path.clone());
+        return false;
+    };
+    let same_bytes = link.hash.as_ref().is_some_and(|saved| Some(saved) == hash);
+    let recovered_without_hash = link.hash.is_none() && recovered.is_some_and(|r| r.link.path == *path);
+    if !plates_verified || (!same_bytes && !recovered_without_hash) {
+        warnings.unverified.insert(path.clone());
+    }
+    let keeps_href = found.is_some() && recovered.is_none_or(|r| link.path != r.link.path);
+    if keeps_href {
+        link.path.clone_from(path);
+    }
+    keeps_href
+}
+
+fn readable_svg_href(link: &LinkInfo, base: LinkBase<'_>, reads: &mut OutputImageCache) -> Option<(String, String)> {
+    primary_places(link, base).find_map(|path| {
+        watch_output_file(&path);
+        let candidates = reads.svg_reads.as_mut()?;
+        let hash = candidates.entry(path.clone()).or_insert_with(|| fileio::hash_file(&path, file_stamp(&path)?.0));
+        hash.clone().map(|hash| (path, hash))
+    })
 }
 
 /// Read a linked raster for output. An alternate link must still draw the exact image the shared
@@ -1216,23 +1298,78 @@ struct DecodedOutputImage {
     hash: String,
 }
 
+type SvgPlateCheck = (String, String, BTreeMap<String, String>);
+
 /// Cache only this preparation pass. A candidate can be valid for a different link group,
 /// whose original identity and plate mapping must still be checked independently.
-struct OutputImageCache {
+pub(super) struct OutputImageCache {
     candidates: BTreeMap<String, Option<Arc<DecodedOutputImage>>>,
     bytes_left: usize,
+    /// The result of reading each main file for SVG, including files that failed to decode
+    /// or were too large to keep in the decoded cache.
+    svg_reads: Option<BTreeMap<String, Option<String>>>,
+    svg_dcs_sources: BTreeMap<String, Option<bool>>,
+    svg_plate_checks: BTreeMap<SvgPlateCheck, bool>,
 }
 
 impl OutputImageCache {
     fn new() -> Self {
-        Self { candidates: BTreeMap::new(), bytes_left: 64 << 20 }
+        Self {
+            candidates: BTreeMap::new(),
+            bytes_left: 64 << 20,
+            svg_reads: None,
+            svg_dcs_sources: BTreeMap::new(),
+            svg_plate_checks: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn for_art(art: OutputArt) -> Self {
+        Self { svg_reads: matches!(art, OutputArt::AllWithReadableLinks).then(BTreeMap::new), ..Self::new() }
+    }
+
+    /// Drop decoded pixels while nested placements run their own recovery.
+    /// Keep the SVG fingerprints and plate checks for subsequent href resolution.
+    pub(super) fn finish_primary(&mut self) {
+        *self = Self {
+            svg_reads: self.svg_reads.take(),
+            svg_dcs_sources: std::mem::take(&mut self.svg_dcs_sources),
+            svg_plate_checks: std::mem::take(&mut self.svg_plate_checks),
+            ..Self::new()
+        };
+    }
+
+    fn verify_svg_plates(&mut self, key: &str, link: &LinkInfo, path: &str, preview: Option<&Arc<Vec<u8>>>) -> bool {
+        let saved_dcs = preview.is_some_and(|bytes| fileio::has_dcs_identity(bytes));
+        let mut file = None;
+        if !saved_dcs {
+            // A legacy preview has no plate identity. Classify the main source even when its
+            // plate pixels could not be decoded, or only its href and hash have been read.
+            let source_dcs = self.svg_dcs_sources.get(path).copied().unwrap_or_else(|| {
+                file = found_at(path.to_owned());
+                let dcs = file.as_mut().and_then(probe_dcs_file);
+                self.svg_dcs_sources.insert(path.to_owned(), dcs);
+                dcs
+            });
+            match source_dcs {
+                Some(false) => return true,
+                None => return false,
+                Some(true) => {}
+            }
+        }
+        let identity = (key.to_owned(), path.to_owned(), link.plate_names.clone());
+        if let Some(&verified) = self.svg_plate_checks.get(&identity) {
+            return verified;
+        }
+        file.or_else(|| found_at(path.to_owned()))
+            .and_then(|file| read_output_image(key, link, file, preview, OutputImageCheck::VerifyOriginal, self))
+            .is_some()
     }
 
     fn cached(&mut self, file: &mut Found) -> Option<Arc<DecodedOutputImage>> {
         if let Some(decoded) = self.candidates.get(&file.path) {
             return decoded.clone();
         }
-        let decoded = Self::decode(file).map(Arc::new);
+        let decoded = self.decode(file).map(Arc::new);
         let bytes = decoded.as_ref().map_or(0, |image| {
             let blob = &image.image.blob.bytes;
             image.bytes.len().saturating_add(if Arc::ptr_eq(&image.bytes, blob) { 0 } else { blob.len() })
@@ -1246,11 +1383,21 @@ impl OutputImageCache {
         decoded
     }
 
-    fn decode(file: &mut Found) -> Option<DecodedOutputImage> {
-        let bytes = file.read().ok()?;
-        let mut image = super::place::dcs::raster(&bytes, Some(&file.path)).ok()?;
+    fn decode(&mut self, file: &mut Found) -> Option<DecodedOutputImage> {
+        let bytes = file.read().ok();
+        let hash = bytes.as_ref().map(|bytes| hash_bytes(bytes));
+        if let Some(reads) = &mut self.svg_reads {
+            reads.insert(file.path.clone(), hash.clone());
+        }
+        let (bytes, hash) = (bytes?, hash?);
+        watch_output_hash(&file.path, bytes.len() as u64, || hash.clone());
+        use super::place::dcs;
+        let is_dcs = dcs::is_dcs(&bytes);
+        if self.svg_reads.is_some() {
+            self.svg_dcs_sources.insert(file.path.clone(), Some(is_dcs));
+        }
+        let mut image = if is_dcs { dcs::read(&bytes, Some(&file.path)).map(|art| art.img) } else { fileio::raster_image(&bytes) }.ok()?;
         image.blob = readable(image.blob, kept_unread(&bytes), false).ok()?;
-        let hash = hash_bytes(&bytes);
         let bytes = if bytes.as_slice() == image.blob.bytes.as_slice() { image.blob.bytes.clone() } else { Arc::new(bytes) };
         Some(DecodedOutputImage { bytes, image, hash })
     }
@@ -1259,11 +1406,30 @@ impl OutputImageCache {
 fn read_output_image(
     key: &str,
     link: &LinkInfo,
+    file: Found,
+    proxy: Option<&Arc<Vec<u8>>>,
+    check: OutputImageCheck,
+    cache: &mut OutputImageCache,
+) -> Option<RecoveredImage> {
+    let path = cache.svg_reads.as_ref().map(|_| file.path.clone());
+    let recovered = recover_output_image(key, link, file, proxy, check, cache);
+    if let Some(path) = path
+        && (cache.svg_dcs_sources.get(&path) == Some(&Some(true)) || proxy.is_some_and(|bytes| fileio::has_dcs_identity(bytes)))
+    {
+        cache.svg_plate_checks.insert((key.to_owned(), path, link.plate_names.clone()), recovered.is_some());
+    }
+    recovered
+}
+
+fn recover_output_image(
+    key: &str,
+    link: &LinkInfo,
     mut file: Found,
     proxy: Option<&Arc<Vec<u8>>>,
     check: OutputImageCheck,
     decoded: &mut OutputImageCache,
 ) -> Option<RecoveredImage> {
+    let svg = decoded.svg_reads.is_some();
     let decoded = decoded.cached(&mut file)?;
     let mut img = decoded.image.clone();
     let original = &decoded.image.blob;
@@ -1290,9 +1456,10 @@ fn read_output_image(
         // SVG imports key the stored pixels and the path separately. The stored link hash
         // identifies the source even when the importer converted the pixels before storing them.
         let same_svg_source = !sidecars && !saved_dcs && svg_link_key(key) && link.hash.as_ref() == Some(hash);
-        // Legacy previews lack the timestamps needed to reproduce the TIFF key. Use readable
-        // sidecars at the original absolute path when the main file still matches its saved hash.
+        // Legacy previews lack the timestamps needed to reproduce the TIFF key. Print can use
+        // readable plates at the original path, but SVG must warn when it cannot verify the href.
         let legacy_original = check == OutputImageCheck::Original
+            && !svg
             && Path::new(&link.path).is_absolute()
             && sidecars
             && proxy_bytes.is_some_and(|p| p.starts_with(b"\x89PNG\r\n\x1a\n"))
@@ -1717,7 +1884,7 @@ impl Nested<'_> {
     fn root(&mut self, n: &mut Arc<Node>) {
         if !(self.pick)(n) {
             if let Some(placement) = self.update(n, true) {
-                *n = Arc::new(self.clip_group(Arc::clone(n), (placement, FillRule::NonZero)));
+                *n = self.wrap_root(Arc::clone(n), |this, root| Arc::new(this.clip_group(root, (placement, FillRule::NonZero))));
             }
             return;
         }
@@ -1725,12 +1892,22 @@ impl Nested<'_> {
         let mut new = Arc::new(new);
         let _ = self.update(&mut new, true);
         *n = match clip {
-            ClipTo::Path(path) => Arc::new(self.clip_group(new, (path, FillRule::NonZero))),
-            ClipTo::File(file) | ClipTo::Nest(file) => Arc::new(self.clip_group(new, file)),
-            ClipTo::Both { file, placement } => self.clip_both(new, file, placement),
-            ClipTo::BothInside { file, placement } => self.clip_both(new, Some(file), placement),
+            ClipTo::Path(path) => self.wrap_root(new, |this, root| Arc::new(this.clip_group(root, (path, FillRule::NonZero)))),
+            ClipTo::File(file) | ClipTo::Nest(file) => self.wrap_root(new, |this, root| Arc::new(this.clip_group(root, file))),
+            ClipTo::Both { file, placement } => self.wrap_root(new, |this, root| this.clip_both(root, file, placement)),
+            ClipTo::BothInside { file, placement } => self.wrap_root(new, |this, root| this.clip_both(root, Some(file), placement)),
             ClipTo::Keep | ClipTo::Off => new,
         };
+    }
+
+    /// The outermost group takes the root's visibility. A forced draw of that group can still
+    /// reach the original artwork through its new clip.
+    fn wrap_root(&mut self, mut root: Arc<Node>, wrap: impl FnOnce(&mut Self, Arc<Node>) -> Arc<Node>) -> Arc<Node> {
+        let visible = root.visible;
+        Arc::make_mut(&mut root).visible = true;
+        let mut group = wrap(self, root);
+        Arc::make_mut(&mut group).visible = visible;
+        group
     }
 
     /// `n` (outside the layer tree when `nested`) with the picked objects under it remade; it stays
@@ -4435,7 +4612,7 @@ mod tests {
         write(&path, b"old artwork");
         let ((), mut files) = OutputFiles::capture(|| {
             watch_output_file(&path);
-            watch_output_plate(path.clone(), 11, &hash_bytes(b"old artwork"));
+            watch_output_hash(&path, 11, || hash_bytes(b"old artwork"));
         });
         assert!(!files.changed(true));
         write(&path, b"new artwork");
@@ -4446,6 +4623,127 @@ mod tests {
         write(&path, b"old artwork");
         files.stamps.insert(path.clone(), output_file_stamp(&path));
         assert!(!files.changed(true), "restoring the old plate is not a content change");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn output_checks_recovered_main_files_even_with_unchanged_metadata() {
+        use crate::tests::links::{open, place, save, session};
+
+        let dir = Folder::new("output-recovered-file-content");
+        let card = dir.file("card.vectorcraft");
+        let photo = dir.file("photo.png");
+        let job = dir.file("job.vectorcraft");
+        let pixels = png(600, 300, RED);
+        write(&photo, &pixels);
+        let mut s = session();
+        place(&mut s, &photo);
+        save(&mut s, &card);
+        let card_bytes = std::fs::read(&card).unwrap();
+        let mut s = session();
+        place(&mut s, &card);
+        save(&mut s, &job);
+        std::fs::remove_file(&card).unwrap();
+        std::fs::remove_file(&photo).unwrap();
+        open(&mut s, &job);
+        write(&card, &card_bytes);
+        write(&photo, &pixels);
+
+        let st = s.doc().unwrap();
+        let (_, mut files) = OutputFiles::capture(|| super::super::place::document::full_print_documents(&st.doc, &st.doc, LinkBase::of(st)));
+        assert!(!files.changed(true), "the prepared artwork still matches its sources");
+        let mut missed = vec![];
+        for (path, bytes) in [(&photo, &pixels), (&card, &card_bytes)] {
+            let mut changed = bytes.clone();
+            changed[0] ^= 1;
+            write(path, &changed);
+            // Windows can keep the same timestamps after a same-size rewrite.
+            files.stamps.insert(path.clone(), output_file_stamp(path));
+            assert!(!files.changed(false), "polling only checks metadata");
+            if !files.changed(true) {
+                missed.push(path);
+            }
+            write(path, bytes);
+            files.stamps.insert(path.clone(), output_file_stamp(path));
+            assert!(!files.changed(true), "restoring the original bytes makes the preview valid");
+        }
+        std::fs::remove_file(&photo).unwrap();
+        files.stamps.insert(photo.clone(), None);
+        assert!(missed.is_empty() && files.changed(true), "missed rewrites: {missed:?}; a failed read must also invalidate the preview");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn output_checks_rejected_placement_copies_for_same_metadata_repairs() {
+        use crate::tests::links::{place, save, session};
+
+        let dir = Folder::new("output-rejected-placement-copy");
+        let card = dir.file("primary/card.vectorcraft");
+        let copy = dir.file("backup/card.vectorcraft");
+        let photo = dir.file("primary/photo.png");
+        let pixels = png(600, 300, RED);
+        write(&photo, &pixels);
+        let mut source = session();
+        place(&mut source, &photo);
+        save(&mut source, &card);
+        let original = std::fs::read(&card).unwrap();
+        write(&copy, &original);
+        std::fs::remove_file(&photo).unwrap();
+        write(&dir.file("backup/photo.png"), &pixels);
+
+        let mut job = session();
+        job.execute("file.place", &json!({"path": card, "at": [200, 150]})).unwrap();
+        let hidden = job.execute("layer.new", &json!({"top": true})).unwrap()["id"].clone();
+        job.execute("layer.setCurrent", &json!({"id": hidden})).unwrap();
+        let duplicate = job.execute("file.place", &json!({"path": copy, "at": [200, 150]})).unwrap();
+        let duplicate = NodeId(duplicate["ids"][0].as_u64().unwrap());
+        job.execute("layer.setProps", &json!({"id": hidden, "visible": false})).unwrap();
+        let mut rejected = original.clone();
+        rejected[0] ^= 1;
+        write(&copy, &rejected);
+
+        let warning = "linked image output as its preview";
+        let print = |job: &mut Session| job.execute("file.print", &json!({})).unwrap()["warnings"].to_string();
+        assert!(print(&mut job).contains(warning), "the rejected copy cannot supply the nested image");
+        let (_, mut files) = OutputFiles::capture(|| {
+            let st = job.doc().unwrap();
+            drop(super::super::place::document::full_print_documents(&st.doc, &st.doc, LinkBase::of(st)));
+        });
+        let node = job.doc().unwrap().doc.node(duplicate).unwrap();
+        let NodeKind::PlacedDocument(placement) = &node.kind else { panic!("expected the copied placement") };
+        let (rejected, mut callback_files) = OutputFiles::capture(|| super::super::place::document::read_file_again(placement));
+        assert!(rejected.is_none(), "the reader also rejects the changed main file");
+        assert!(!files.changed(true), "the rejected bytes still match the preview dependency");
+        write(&copy, &original);
+        files.stamps.insert(copy.clone(), output_file_stamp(&copy));
+        assert!(!files.changed(false), "the repaired copy kept the tracked metadata");
+        assert!(!print(&mut job).contains(warning), "the repaired copy supplies the nested image");
+        assert!(files.changed(true), "submission must see the same-metadata repair");
+        callback_files.stamps.insert(copy.clone(), output_file_stamp(&copy));
+        assert!(!callback_files.changed(false) && callback_files.changed(true), "the direct reader must also track a same-metadata repair");
+    }
+
+    #[test]
+    fn svg_href_reuses_read_results_even_when_decoding_fails() {
+        let dir = Folder::new("svg-href-read-result");
+        let path = dir.file("photo.png");
+        let link = LinkInfo::new(path.clone());
+        let bytes = b"not a readable image format";
+        write(&path, bytes);
+        let mut cache = OutputImageCache::new();
+        cache.svg_reads = Some(BTreeMap::new());
+        assert!(cache.cached(&mut found_at(path.clone()).unwrap()).is_none());
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(readable_svg_href(&link, LinkBase::default(), &mut cache), Some((path.clone(), hash_bytes(bytes))));
+
+        let mut fresh = OutputImageCache::new();
+        fresh.svg_reads = Some(BTreeMap::new());
+        assert_eq!(readable_svg_href(&link, LinkBase::default(), &mut fresh), None);
+        write(&path, bytes);
+        assert_eq!(readable_svg_href(&link, LinkBase::default(), &mut fresh), None, "a failed read is also reused during the pass");
+
+        let mut next_export = OutputImageCache::for_art(OutputArt::AllWithReadableLinks);
+        assert_eq!(readable_svg_href(&link, LinkBase::default(), &mut next_export), Some((path, hash_bytes(bytes))));
     }
 
     #[test]

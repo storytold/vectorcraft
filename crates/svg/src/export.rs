@@ -39,11 +39,14 @@ use text::FontUse;
 
 const UNIQUE_PLACEHOLDER: &str = "u_vc_unique_-";
 
-pub(crate) fn export(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>) -> Output {
-    vectorcraft_doc::symbol_overrides::with_source_inks(|| export_scoped(doc, opts, native))
+/// A callback receiving an emitted image's key and original pixel blob.
+pub type ImageObserver<'a> = dyn Fn(&str, &ImageBlob) + 'a;
+
+pub(crate) fn export(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, observe: Option<&ImageObserver<'_>>) -> Output {
+    vectorcraft_doc::symbol_overrides::with_source_inks(|| export_scoped(doc, opts, native, observe))
 }
 
-fn export_scoped(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>) -> Output {
+fn export_scoped(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, observe: Option<&ImageObserver<'_>>) -> Output {
     // Live geometry effects (Roughen, Warp, Offset Path, Effect → Pathfinder…) export as their result.
     // An instance of a symbol whose art has such effects is written as that art placed by the
     // instance and then baked, as the canvas draws it; other symbols keep one `<symbol>` def.
@@ -54,11 +57,11 @@ fn export_scoped(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>) ->
     let baked = vectorcraft_effects::bake_document_placing_symbols(doc, true, layers);
     let doc = baked.as_ref().unwrap_or(doc);
     if opts.object_ids != ObjectIds::Unique {
-        return write(doc, opts, native, "");
+        return write(doc, opts, native, "", observe);
     }
     // Unique ids: write the body once with a placeholder prefix ([`UNIQUE_PLACEHOLDER`]),
     // hash the result, and replace the placeholder with the computed prefix in a single pass.
-    let mut out = write(doc, opts, native, UNIQUE_PLACEHOLDER);
+    let mut out = write(doc, opts, native, UNIQUE_PLACEHOLDER, observe);
     let prefix = format!("u{:010x}-", fnv1a(out.svg.as_bytes()) & 0xff_ffff_ffff);
     out.svg = out.svg.replace(UNIQUE_PLACEHOLDER, &prefix);
     if opts.preserve_editing && native.is_some() {
@@ -106,7 +109,7 @@ fn physical_num(v: f64) -> String {
 
 /// `doc` as SVG with `opts`, the native file `native` embedded for Preserve Editing, its generated
 /// ids starting with `id_prefix`.
-fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix: &str) -> Output {
+fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix: &str, observe_image: Option<&ImageObserver<'_>>) -> Output {
     let rect = opts
         .artboard
         .and_then(|i| doc.artboards.get(i))
@@ -142,6 +145,7 @@ fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix:
         setting_notes: vec![],
         id_prefix,
         linked: Vec::new(),
+        observe_image,
         instance_xf: Affine::IDENTITY,
         symbols: HashMap::new(),
         symbol_lookup: doc.symbol_boxes(),
@@ -348,6 +352,7 @@ struct Writer<'a> {
     id_prefix: &'a str,
     /// Image files the SVG links to ([`ImageMode::Link`]).
     linked: Vec<LinkedImage>,
+    observe_image: Option<&'a ImageObserver<'a>>,
     /// The transform of the symbol instances written out as their own art around the object
     /// being written (document space; identity outside them and in symbol defs).
     instance_xf: Affine,

@@ -224,6 +224,12 @@ impl Writer<'_> {
             self.colorized_hrefs.insert(key.clone(), href.clone());
             href
         };
+        if let Some(observe) = self.observe_image {
+            observe(&im.key, blob);
+        }
+        if self.opts.images == ImageMode::Link && im.link.is_some() && blob.is_proxy() {
+            self.warn("SVG colorizes a linked image using its saved preview");
+        }
         let shared = if self.opts.images == ImageMode::Embed && self.colorized_counts.get(&key).is_some_and(|count| *count > 1) {
             if let Some(id) = self.shared_colorized.get(&key) {
                 Some(id.clone())
@@ -297,6 +303,9 @@ impl Writer<'_> {
             return Some(href.to_owned());
         }
         let blob = self.doc.image_blob(im).filter(|b| !b.bytes.is_empty())?;
+        if let Some(observe) = self.observe_image {
+            observe(&im.key, blob);
+        }
         Some(self.blob_href(&web_image(blob)))
     }
 

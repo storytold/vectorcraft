@@ -136,6 +136,11 @@ fn check_with_plates(s: &mut Session, p: &Value, checks: Option<PlateChecks>, ca
             resolution_unchecked += 1;
             continue;
         };
+        // The saved preview's pixels cannot establish the placed artwork's resolution.
+        if doc.is_placed_preview(&im.key) {
+            resolution_unchecked += 1;
+            continue;
+        }
         let bounds = doc.node(source).and_then(|n| vectorcraft_render::painted_bounds(&doc, n));
         // A distorted image is measured at its middle, as Link Info measures it.
         let xf = doc.node(source).and_then(vectorcraft_doc::image_quad::nearest_affine).unwrap_or(im.xf);

@@ -186,14 +186,15 @@ fn printing_recovers_relative_links_beside_the_alternate_placed_document() {
         assert!(!reply["warnings"].to_string().contains("placed document output as its preview"));
         let postscript = s.execute("file.print", &json!({"format": "postscript"})).unwrap();
         assert_eq!(postscript["warnings"].to_string().contains("linked image output as its preview"), !with_image);
-        if with_image {
-            let svg = s.execute("document.serialize", &json!({"format": "svg", "svg": {"images": "link"}})).unwrap();
-            let xml = svg["text"].as_str().unwrap();
-            let alternate = vectorcraft_svg::xml_escape(&alternate_image);
-            let original = vectorcraft_svg::xml_escape(&original_image);
-            assert!(xml.contains(&format!("xlink:href=\"{alternate}\"")), "{xml}");
-            assert!(!xml.contains(&format!("xlink:href=\"{original}\"")), "{xml}");
-        }
+        let svg = s.execute("document.serialize", &json!({"format": "svg", "svg": {"images": "link"}})).unwrap();
+        let xml = svg["text"].as_str().unwrap();
+        let alternate = vectorcraft_svg::xml_escape(&alternate_image);
+        let original = vectorcraft_svg::xml_escape(&original_image);
+        assert_eq!(xml.contains(&format!("xlink:href=\"{alternate}\"")), with_image, "{xml}");
+        assert_eq!(xml.contains(&format!("xlink:href=\"{original}\"")), !with_image, "{xml}");
+        let warnings = svg["warnings"].to_string();
+        assert_eq!(warnings.contains("changed or unverifiable linked image source"), !with_image, "{warnings}");
+        assert!(!warnings.contains("linked image output as its preview"), "{warnings}");
     }
     assert_eq!(placed(&s, printed), placement);
 }
@@ -5017,4 +5018,34 @@ fn flattening_regression_eligible_placed_gradients_stay_vector() {
         }
         assert!(changed(&before, &picture(&s)) < 0.005);
     }
+}
+
+#[test]
+fn print_preflight_leaves_saved_placed_preview_resolution_unchecked() {
+    let dir = Folder::new("print-preflight-placed-preview-resolution");
+    let card = dir.file("card.vectorcraft");
+    let photo = dir.file("photo.png");
+    let job = dir.file("job.vectorcraft");
+    star_source(&card, "resolution of a missing placement");
+    write(&photo, &crate::tests_links::png(600, 300, RED));
+
+    let mut s = session();
+    let id = place(&mut s, &card);
+    let raster = crate::tests_links::place(&mut s, &photo);
+    save(&mut s, &job);
+    std::fs::remove_file(&card).unwrap();
+    open(&mut s, &job);
+
+    let low = s.execute("document.preflight", &json!({"output": "print", "minPpi": 1})).unwrap();
+    let high = s.execute("document.preflight", &json!({"output": "print", "minPpi": 9600})).unwrap();
+    let resolution = |v: &Value| v["checks"].as_array().unwrap().iter().find(|c| c["kind"] == "resolution").unwrap().clone();
+    assert_eq!(resolution(&low)["status"], "notChecked", "{low}");
+    for v in [&low, &high] {
+        assert_eq!(resolution(v)["notChecked"], 1, "{v}");
+        assert!(v["outputWarnings"].to_string().contains("placed document output as its preview"));
+        assert!(v["findings"].as_array().unwrap().iter().any(|f| f["code"] == "missingLink" && f["ids"] == json!([id.0])));
+    }
+    let low_res = high["findings"].as_array().unwrap().iter().filter(|f| f["code"] == "lowResolution").collect::<Vec<_>>();
+    assert_eq!(low_res.len(), 1, "{high}");
+    assert_eq!(low_res[0]["ids"], json!([raster.0]));
 }

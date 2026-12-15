@@ -521,7 +521,7 @@ fn fonts_of(d: &Document, art: &[Node], drawn: bool) -> BTreeSet<UsedFont> {
 pub(super) fn printed_art(d: &Document, layers: &[Arc<Node>], areas: &[Rect]) -> PrintedArt {
     let mut walk = Printed::new(d);
     walk.fallbacks = Some(PrintedFallbacks::default());
-    walk.children(layers, Some(areas));
+    walk.children(layers, Some(&PrintAreas::Sheet(areas)));
     PrintedArt { fonts: walk.fonts, overflow: walk.overflow, fallbacks: walk.fallbacks.unwrap_or_default() }
 }
 
@@ -539,14 +539,26 @@ pub(super) struct PrintedFallbacks {
     pub placed_read_limit: BTreeSet<String>,
 }
 
+/// Preview pixels used by the source art of an SVG effect image.
+pub(super) fn rasterized_fallbacks(d: &Document, node: &Node) -> (PrintedFallbacks, BTreeSet<String>) {
+    let mut walk = Printed::new(d);
+    walk.fallbacks = Some(PrintedFallbacks::default());
+    walk.mask_only = true;
+    walk.raster_depth = Some(0);
+    walk.raster_inputs = Some(BTreeSet::new());
+    walk.node(node, None);
+    (walk.fallbacks.unwrap_or_default(), walk.raster_inputs.unwrap_or_default())
+}
+
 /// The warning of an export that draws `layers` of `d` over `areas` (document space; `None`: the
 /// whole of them) about the area type and type on a path that it draws and whose text doesn't fit,
 /// found as [`printed_art`] finds them for Print: visible objects of the document that aren't on
 /// a template layer.
 pub(super) fn export_overflow_warning(d: &Document, layers: &[Arc<Node>], areas: Option<&[Rect]>) -> Option<String> {
     let mut walk = Printed::new(d);
+    let areas = areas.map(PrintAreas::Sheet);
     for l in layers {
-        walk.node(l, areas);
+        walk.node(l, areas.as_ref());
     }
     let overflow: Vec<NodeId> = walk.overflow.into_iter().collect();
     super::typecmd::export_overflow_warning(&overflow)
@@ -566,7 +578,7 @@ pub(super) fn preflight_type(d: &Document, layers: &[Arc<Node>], areas: &[Rect],
     let mut walk = Printed::new(d);
     walk.preflight = Some(PreflightType::default());
     walk.fallbacks = check_fallbacks.then(PrintedFallbacks::default);
-    walk.children(layers, Some(areas));
+    walk.children(layers, Some(&PrintAreas::Sheet(areas)));
     let mut report = walk.preflight.unwrap_or_default();
     report.fallbacks = walk.fallbacks.unwrap_or_default();
     report
@@ -591,7 +603,123 @@ struct Printed<'a> {
     painting: bool,
     knockout: bool,
     mask_only: bool,
+    /// The current placement depth when checking artwork rendered as pixels for SVG.
+    raster_depth: Option<usize>,
+    raster_inputs: Option<BTreeSet<String>>,
     owner: Option<NodeId>,
+}
+
+/// Intersect a query with the sheet, clip bounds and lower knockout art only as needed. Each
+/// knockout adds a union of lower bounds; keeping those unions separate avoids fragmenting a
+/// grid of crossing strips, even when the knockout itself contains other knockout groups.
+/// Each query has a fixed budget for knockout intersection checks. If it needs more checks,
+/// it returns true so Print keeps the warning.
+enum PrintAreas<'a> {
+    Sheet(&'a [Rect]),
+    Clip(Rect, Option<&'a Self>),
+    Translated(Vec2, &'a Self),
+    Knockout(&'a KnockoutBounds, usize, &'a Self),
+}
+
+impl PrintAreas<'_> {
+    fn meets(&self, query: Rect) -> bool {
+        let mut remaining = KNOCKOUT_INTERSECTION_LIMIT;
+        self.meets_with_budget(query, &mut remaining)
+    }
+
+    fn meets_with_budget(&self, query: Rect, remaining: &mut usize) -> bool {
+        match *self {
+            Self::Sheet(rects) => rects.iter().any(|&rect| meets_rect(rect, query)),
+            Self::Clip(rect, parent) => meets_rect(rect, query) && parent.is_none_or(|p| p.meets_with_budget(rect.intersect(query), remaining)),
+            Self::Translated(offset, parent) => parent.meets_with_budget(query + offset, remaining),
+            Self::Knockout(lower, end, parent) => lower.index.meets(&lower.rects, end, query, parent, remaining, false),
+        }
+    }
+}
+
+fn meets_rect(rect: Rect, query: Rect) -> bool {
+    rect.intersect(query).area() > 0.0 || rect.contains_rect(query)
+}
+
+struct KnockoutBounds {
+    rects: Vec<(usize, Rect)>,
+    index: KnockoutIndex,
+}
+
+impl KnockoutBounds {
+    fn new(mut rects: Vec<(usize, Rect)>) -> Self {
+        let index = KnockoutIndex::build(&mut rects, 0);
+        Self { rects, index }
+    }
+}
+
+/// Spatially partitioned bounds with their earliest stacking position, shared by the knockout
+/// elements of a container. A query can skip whole branches above the element.
+struct KnockoutIndex {
+    bounds: Rect,
+    first: usize,
+    range: std::ops::Range<usize>,
+    children: Option<Box<[Self; 2]>>,
+}
+
+impl KnockoutIndex {
+    fn build(rects: &mut [(usize, Rect)], start: usize) -> Self {
+        let bounds = rects.iter().map(|&(_, rect)| rect).reduce(|a, b| a.union(b)).unwrap_or(Rect::ZERO);
+        let first = rects.iter().map(|&(order, _)| order).min().unwrap_or(usize::MAX);
+        let range = start..start + rects.len();
+        let children = if rects.len() > 8 {
+            let across = bounds.width() >= bounds.height();
+            let center = |r: &Rect| if across { r.x0 * 0.5 + r.x1 * 0.5 } else { r.y0 * 0.5 + r.y1 * 0.5 };
+            let mid = rects.len() / 2;
+            rects.select_nth_unstable_by(mid, |a, b| center(&a.1).total_cmp(&center(&b.1)));
+            let (left, right) = rects.split_at_mut(mid);
+            Some(Box::new([Self::build(left, start), Self::build(right, start + mid)]))
+        } else {
+            None
+        };
+        Self { bounds, first, range, children }
+    }
+
+    fn meets(&self, rects: &[(usize, Rect)], end: usize, query: Rect, parent: &PrintAreas<'_>, remaining: &mut usize, parent_checked: bool) -> bool {
+        if self.first >= end {
+            return false;
+        }
+        if !check_knockout_intersection(remaining) {
+            return true;
+        }
+        if !meets_rect(self.bounds, query) {
+            return false;
+        }
+        let clipped = self.bounds.intersect(query);
+        if (!parent_checked || clipped != query) && !parent.meets_with_budget(clipped, remaining) {
+            return false;
+        }
+        if let Some(children) = &self.children {
+            return children.iter().any(|child| child.meets(rects, end, clipped, parent, remaining, true));
+        }
+        rects[self.range.clone()].iter().any(|&(order, rect)| {
+            order < end
+                && (!check_knockout_intersection(remaining)
+                    || meets_rect(rect, clipped) && (rect.contains_rect(clipped) || parent.meets_with_budget(rect.intersect(clipped), remaining)))
+        })
+    }
+}
+
+const KNOCKOUT_INTERSECTION_LIMIT: usize = 4096;
+
+fn check_knockout_intersection(remaining: &mut usize) -> bool {
+    if *remaining == 0 {
+        return false;
+    }
+    *remaining -= 1;
+    #[cfg(test)]
+    KNOCKOUT_INTERSECTIONS.with(|count| count.set(count.get() + 1));
+    true
+}
+
+#[cfg(test)]
+thread_local! {
+    static KNOCKOUT_INTERSECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl<'a> Printed<'a> {
@@ -611,6 +739,8 @@ impl<'a> Printed<'a> {
             painting: true,
             knockout: d.page_knockout,
             mask_only: false,
+            raster_depth: None,
+            raster_inputs: None,
             owner: None,
         }
     }
@@ -619,7 +749,7 @@ impl<'a> Printed<'a> {
     /// while [`Printed::own`] is set: those whose bounds meet one of `areas`, or with `None` (in the
     /// art of a symbol, opacity mask, pattern or placed document, in brush pieces, or in a live
     /// object) all of them but those outside the clipping path of a clip group.
-    fn node(&mut self, n: &Node, areas: Option<&[Rect]>) {
+    fn node(&mut self, n: &Node, areas: Option<&PrintAreas<'_>>) {
         let previous = self.owner;
         if self.own {
             self.owner = Some(n.id);
@@ -628,7 +758,7 @@ impl<'a> Printed<'a> {
         self.owner = previous;
     }
 
-    fn node_contents(&mut self, n: &Node, areas: Option<&[Rect]>, force_root: bool) {
+    fn node_contents(&mut self, n: &Node, areas: Option<&PrintAreas<'_>>, force_root: bool) {
         if (!n.visible && !force_root) || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
             return;
         }
@@ -643,7 +773,7 @@ impl<'a> Printed<'a> {
         self.knockout = knockout;
     }
 
-    fn children(&mut self, children: &[Arc<Node>], areas: Option<&[Rect]>) {
+    fn children(&mut self, children: &[Arc<Node>], areas: Option<&PrintAreas<'_>>) {
         for child in children {
             self.node(child, areas);
         }
@@ -653,44 +783,40 @@ impl<'a> Printed<'a> {
         // Like the output renderer, use a zero-opacity element's artwork as the knockout
         // shape only when it can erase a lower element. Its own opacity mask is excluded.
         let elements = Node::knockout_elements(children);
-        if !elements.iter().skip(1).any(|n| n.opacity <= 0.0 && !n.knockout_shape) {
-            return;
-        }
-        let bounds = |n: &Node| vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), n);
-        let mut below: Vec<Rect> = Vec::new();
-        let mut shapes = Vec::new();
-        for n in elements {
-            if n.opacity <= 0.0 && !n.knockout_shape {
-                let mut shape = n.as_ref().clone().with_mask(None);
-                shape.opacity = 1.0;
-                if let Some(b) = bounds(&shape) {
-                    let overlap = below.iter().map(|lower| lower.intersect(b)).filter(|r| r.area() > 0.0).reduce(|a, b| a.union(b));
-                    if let Some(overlap) = overlap {
-                        shapes.push((shape, overlap));
-                    }
-                }
-            } else if n.opacity > 0.0
-                && let Some(b) = bounds(n)
-            {
-                below.push(b);
-            }
-        }
-        if shapes.is_empty() {
-            return;
-        }
+        let knockout = |n: &Node| n.opacity <= 0.0 && !n.knockout_shape;
+        let Some(last) = elements.iter().rposition(|n| knockout(n)).filter(|&i| i > 0) else { return };
+        let lower = KnockoutBounds::new(
+            elements[..last]
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| n.opacity > 0.0)
+                .filter_map(|(i, n)| vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), n).map(|b| (i, b)))
+                .filter(|(_, b)| b.area() > 0.0)
+                .collect(),
+        );
         let preflight = self.preflight.take();
         let old = std::mem::replace(&mut self.mask_only, true);
-        for (shape, lower) in shapes {
-            let regions = areas.map_or_else(|| vec![lower], |areas| areas.iter().map(|a| a.intersect(lower)).filter(|a| a.area() > 0.0).collect());
-            if !regions.is_empty() {
-                self.node(&shape, Some(&regions));
+        for (order, n) in elements[..=last].iter().enumerate().skip(1) {
+            if knockout(n) && lower.index.first < order {
+                self.knockout_shape(n, &lower, order, areas);
             }
         }
         self.mask_only = old;
         self.preflight = preflight;
     }
 
-    fn visible_contents(&mut self, n: &Node, areas: Option<&[Rect]>) {
+    fn knockout_shape(&mut self, n: &Node, lower: &KnockoutBounds, order: usize, areas: Option<&PrintAreas<'_>>) {
+        let mut shape = n.clone().with_mask(None);
+        shape.opacity = 1.0;
+        let Some(bounds) = vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), &shape).filter(|b| b.area() > 0.0) else { return };
+        let clipped = PrintAreas::Clip(bounds, areas);
+        let overlap = PrintAreas::Knockout(lower, order, &clipped);
+        if clipped.meets(bounds) && overlap.meets(bounds) {
+            self.node(&shape, Some(&overlap));
+        }
+    }
+
+    fn visible_contents(&mut self, n: &Node, areas: Option<&PrintAreas<'_>>) {
         // A layer or group with effects, fills or strokes of its own prints where they paint (moved,
         // shadowed…), drawn from its members' shapes.
         let moved = vectorcraft_render::effects::has_container_appearance(n);
@@ -702,7 +828,7 @@ impl<'a> Printed<'a> {
             // An entirely overset frame paints nothing, but is still a delivery problem. Keep
             // the export walk unchanged; only preflight checks the frame itself in this case.
             if let (Some(p), Some(owner), NodeKind::Text(t)) = (&mut self.preflight, self.owner, &n.kind)
-                && n.geometric_bounds().is_some_and(|b| a.iter().any(|r| r.intersect(b).area() > 0.0 || r.contains_rect(b)))
+                && n.geometric_bounds().is_some_and(|b| a.meets(b))
                 && vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).overflow
             {
                 p.overflow.insert(owner);
@@ -778,6 +904,10 @@ impl<'a> Printed<'a> {
             NodeKind::Image(im) => self.record_image(n.id, im),
             NodeKind::SymbolInstance { symbol, .. } => self.symbol(symbol),
             NodeKind::PlacedDocument(p) => {
+                if let Some(depth) = self.raster_depth {
+                    self.rasterized_placement(p, depth);
+                    return;
+                }
                 if let (Some(report), Some(owner)) = (&mut self.preflight, self.owner) {
                     report.images.entry(n.id).or_insert(owner);
                 }
@@ -791,11 +921,9 @@ impl<'a> Printed<'a> {
                     let (shift, copies) = vectorcraft_render::effects::transform_move(&effect.params)?;
                     (copies == 0).then_some(offset + shift)
                 });
-                let shifted = areas
-                    .zip(offset)
-                    .filter(|(_, offset)| *offset != Vec2::ZERO)
-                    .map(|(areas, offset)| areas.iter().map(|area| *area - offset).collect::<Vec<_>>());
-                let areas = offset.and(shifted.as_deref().or(areas));
+                let shifted =
+                    areas.zip(offset).filter(|(_, offset)| *offset != Vec2::ZERO).map(|(areas, offset)| PrintAreas::Translated(offset, areas));
+                let areas = offset.and(shifted.as_ref().or(areas));
                 let own = std::mem::replace(&mut self.own, false);
                 for art in p.art(n) {
                     self.node(&art, areas);
@@ -804,12 +932,12 @@ impl<'a> Printed<'a> {
             }
             NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } if !moved => {
                 // Each object prints where it lies, inside the clipping path of a clip group.
-                let clipped = match (clip, areas) {
-                    (false, _) => None,
-                    (true, Some(a)) => Some(self.clip(n, a)),
-                    (true, None) => vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), n).map(|c| vec![c]),
+                let clipped = if *clip {
+                    vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), n).map(|bounds| PrintAreas::Clip(bounds, areas))
+                } else {
+                    None
                 };
-                let areas = clipped.as_deref().or(areas);
+                let areas = clipped.as_ref().or(areas);
                 if *clip && let Some((mask, rest)) = children.split_first() {
                     self.node(mask, areas);
                     self.children(rest, areas);
@@ -823,7 +951,39 @@ impl<'a> Printed<'a> {
         }
     }
 
+    fn rasterized_placement(&mut self, p: &vectorcraft_doc::PlacedDocument, depth: usize) {
+        let Some(blob) = self.d.images.get(&p.key) else { return };
+        let Some(read) = vectorcraft_render::placed_document::read_placed_at_depth(p, blob, depth) else { return };
+        if p.art_xf(read.frame).is_none_or(|m| {
+            let scale = m.determinant().abs().sqrt();
+            !scale.is_finite() || scale <= 1e-12
+        }) {
+            return;
+        }
+        // Exact bitmap drawing enters the file with its own resources and prepared child reads.
+        let _reads = read.doc.use_prepared_placed_reads();
+        let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&read.doc.composite_fonts);
+        let mut inner = Printed::new(&read.doc);
+        inner.fallbacks = Some(PrintedFallbacks::default());
+        inner.mask_only = true;
+        inner.knockout = self.knockout;
+        inner.raster_depth = Some(depth + 1);
+        inner.node(&read.art, None);
+        if let (Some(out), Some(inside)) = (&mut self.fallbacks, inner.fallbacks) {
+            let prefix = vectorcraft_doc::placed_document::RESOURCE_PREFIX;
+            let qualified = |key: String| format!("{prefix}{}/{key}", p.key);
+            out.images.extend(inside.images.into_iter().map(qualified));
+            out.image_read_limit.extend(inside.image_read_limit.into_iter().map(qualified));
+        }
+    }
+
     fn record_image(&mut self, id: NodeId, im: &ImageObject) {
+        if self.painting
+            && im.link.is_none()
+            && let Some(inputs) = &mut self.raster_inputs
+        {
+            inputs.insert(im.key.clone());
+        }
         if self.painting
             && let Some(fallbacks) = &mut self.fallbacks
         {
@@ -865,15 +1025,8 @@ impl<'a> Printed<'a> {
     }
 
     /// Whether what `n` paints, its effects applied, meets one of `areas`.
-    fn meets(&self, n: &Node, areas: &[Rect]) -> bool {
-        vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), n)
-            .is_some_and(|b| areas.iter().any(|r| b.intersect(*r).area() > 0.0 || r.contains_rect(b)))
-    }
-
-    /// The parts of `areas` inside the bounds of clip group `n` (its clipping path's).
-    fn clip(&self, n: &Node, areas: &[Rect]) -> Vec<Rect> {
-        let Some(c) = vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), n) else { return areas.to_vec() };
-        areas.iter().filter(|r| c.intersect(**r).area() > 0.0 || r.contains_rect(c)).map(|r| r.intersect(c)).collect()
+    fn meets(&self, n: &Node, areas: &PrintAreas<'_>) -> bool {
+        vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), n).is_some_and(|b| areas.meets(b))
     }
 }
 
@@ -2695,5 +2848,96 @@ mod dirty_tests {
         printed_art(&d, &d.layers, &[Rect::new(0.0, 0.0, 100.0, 100.0)]);
         let read = vectorcraft_doc::symbols_read() - before;
         assert!(read <= d.symbols.len(), "{read} symbols read, {} in the document", d.symbols.len());
+    }
+
+    #[test]
+    fn sparse_knockout_regions_skip_unrelated_lower_objects() {
+        let grid: Vec<_> =
+            (0..100).flat_map(|x| (0..100).map(move |y| Rect::from_origin_size((2.0 * f64::from(x), 2.0 * f64::from(y)), (1.0, 1.0)))).collect();
+        let lower = super::KnockoutBounds::new(grid.iter().copied().enumerate().collect());
+        let sheet = super::PrintAreas::Clip(Rect::new(0.0, 0.0, 200.0, 200.0), None);
+        let root = super::PrintAreas::Knockout(&lower, grid.len(), &sheet);
+        let nested = super::PrintAreas::Knockout(&lower, grid.len(), &root);
+        super::KNOCKOUT_INTERSECTIONS.set(0);
+        for rect in grid.iter().step_by(100) {
+            assert!(nested.meets(*rect));
+            assert!(!nested.meets(*rect + craft_geom::Vec2::new(1.0, 0.0)));
+        }
+        assert!(super::KNOCKOUT_INTERSECTIONS.get() < grid.len());
+    }
+
+    #[test]
+    fn nested_knockout_regions_keep_overlap_once_and_preserve_gaps() {
+        let sheet = super::PrintAreas::Sheet(&[Rect::new(0.0, 0.0, 20.0, 20.0)]);
+        let left = Rect::new(1.0, 1.0, 8.0, 8.0);
+        let upper = Rect::new(3.0, 3.0, 10.0, 10.0);
+        let right = Rect::new(12.0, 1.0, 18.0, 8.0);
+        let lower = super::KnockoutBounds::new([left, upper, right].into_iter().enumerate().collect());
+        let outer = super::PrintAreas::Knockout(&lower, 3, &sheet);
+        let inner = super::PrintAreas::Knockout(&lower, 2, &outer);
+        assert!(inner.meets(left.intersect(upper)));
+        assert!(inner.meets(Rect::new(8.0, 3.0, 10.0, 4.0)));
+        assert!(!inner.meets(Rect::new(10.0, 3.0, 12.0, 4.0)));
+        assert!(!inner.meets(right), "a higher object cannot contribute lower paint");
+        let only_right = super::PrintAreas::Clip(right, Some(&inner));
+        assert!(!only_right.meets(left.union(right)), "the lower bounds and parent clips must meet in the same place");
+    }
+
+    #[test]
+    fn nested_knockout_regions_bound_checks_in_an_outer_gap() {
+        let bounds = Rect::new(0.0, 0.0, 20.0, 20.0);
+        let sheet_rects = [bounds];
+        let sheet = super::PrintAreas::Sheet(&sheet_rects);
+        let outer_lower = super::KnockoutBounds::new([(0, Rect::new(0.0, 0.0, 8.0, 20.0)), (1, Rect::new(12.0, 0.0, 20.0, 20.0))].into());
+        let inner_lower = super::KnockoutBounds::new((0..16).map(|order| (order, bounds)).collect());
+        let outer = super::PrintAreas::Knockout(&outer_lower, 2, &sheet);
+        let first = super::PrintAreas::Knockout(&inner_lower, 16, &outer);
+        let second = super::PrintAreas::Knockout(&inner_lower, 16, &first);
+        let third = super::PrintAreas::Knockout(&inner_lower, 16, &second);
+        let deepest = super::PrintAreas::Knockout(&inner_lower, 16, &third);
+        let gap = Rect::new(9.0, 2.0, 11.0, 4.0);
+        super::KNOCKOUT_INTERSECTIONS.set(0);
+        assert!(!deepest.meets(gap));
+        let checks = super::KNOCKOUT_INTERSECTIONS.get();
+        assert!(checks <= super::KNOCKOUT_INTERSECTION_LIMIT, "{checks} intersection checks");
+
+        // An inconclusive query keeps the warning.
+        let mut remaining = 1;
+        super::KNOCKOUT_INTERSECTIONS.set(0);
+        assert!(deepest.meets_with_budget(gap, &mut remaining));
+        assert_eq!(super::KNOCKOUT_INTERSECTIONS.get(), 1);
+    }
+
+    #[test]
+    fn crossing_knockout_bounds_do_not_fragment_into_grid_cells() {
+        let count = 128;
+        let side = f64::from(count * 2);
+        let sheet = super::PrintAreas::Clip(Rect::new(0.0, 0.0, side, side), None);
+        let strips: Vec<_> = (0..count)
+            .flat_map(|i| {
+                let start = f64::from(i * 2);
+                [Rect::new(start, 0.0, start + 1.0, side), Rect::new(0.0, start, side, start + 1.0)]
+            })
+            .collect();
+        let lower = super::KnockoutBounds::new(strips.iter().copied().enumerate().collect());
+        let region = super::PrintAreas::Knockout(&lower, strips.len(), &sheet);
+        assert!(lower.rects.len() <= strips.len());
+        super::KNOCKOUT_INTERSECTIONS.set(0);
+        assert!(region.meets(Rect::new(0.0, 0.0, side, side)));
+        assert!(region.meets(Rect::new(0.25, 1.25, 0.75, 1.75)));
+        assert!(!region.meets(Rect::new(1.25, 1.25, 1.75, 1.75)));
+        assert!(super::KNOCKOUT_INTERSECTIONS.get() <= 2 * strips.len());
+    }
+
+    #[test]
+    fn nested_knockout_regions_stop_at_full_lower_coverage() {
+        let sheet = Rect::new(0.0, 0.0, 512.0, 2.0);
+        let clips: Vec<_> = (0..256).map(|i| Rect::from_origin_size((2.0 * f64::from(i), 0.0), (1.0, 1.0))).collect();
+        let areas = super::PrintAreas::Sheet(&clips);
+        let lower = super::KnockoutBounds::new((0..clips.len()).map(|i| (i, sheet)).collect());
+        let nested = super::PrintAreas::Knockout(&lower, clips.len(), &areas);
+        super::KNOCKOUT_INTERSECTIONS.set(0);
+        assert!(nested.meets(sheet));
+        assert!(super::KNOCKOUT_INTERSECTIONS.get() < clips.len());
     }
 }

@@ -147,7 +147,7 @@ fn plate_file(main: Option<&str>, name: &str, files: &mut Vec<PlateFile>) -> std
                 return Err(format!("{base} changed while reading its plate"));
             }
             let hash = vectorcraft_doc::links::hash_bytes(&bytes);
-            super::super::links::watch_output_plate(path, size, &hash);
+            super::super::links::watch_output_hash(&path, size, || hash.clone());
             files.push(PlateFile { name: base, size, modified: modified.unwrap_or(0), hash: Some(hash) });
             Ok(bytes)
         }

@@ -263,14 +263,14 @@ impl PreviewArtCache {
         self.invalidate_links(state, false)
     }
 
-    /// Before accepting a print job, also check bytes of the plates used for the preview.
+    /// Before accepting a print job, check the contents read while preparing the preview.
     pub fn verify_links_for_submission(&mut self, state: Option<&crate::DocState>) -> bool {
         self.invalidate_links(state, true)
     }
 
-    fn invalidate_links(&mut self, state: Option<&crate::DocState>, verify_plates: bool) -> bool {
+    fn invalidate_links(&mut self, state: Option<&crate::DocState>, verify_contents: bool) -> bool {
         let changed = self.prepared.as_ref().zip(state).is_some_and(|(art, state)| {
-            art.document == (state.uid, state.revision) && (!art.matches_document(state) || art.files.changed(verify_plates))
+            art.document == (state.uid, state.revision) && (!art.matches_document(state) || art.files.changed(verify_contents))
         });
         if changed {
             self.prepared = None;
@@ -339,7 +339,7 @@ fn preview_layout(s: &Session, p: &Value, cache: Option<&mut PreviewArtCache>) -
     let mut pv = vectorcraft_pdf::preview_for_output(doc, &laid, postscript).map_err(|e| pdf_error(C, e))?;
     pv.setting_notes.extend(super::printadvanced::bitmap_notes(C, doc, &laid)?);
     let bitmap = laid.advanced.print_as_bitmap && laid.output.mode == vectorcraft_pdf::OutputMode::Composite;
-    let (mut warnings, typed) = art_warnings(&full, laid.print_layers, &areas(&pv), bitmap);
+    let (mut warnings, typed) = art_warnings(doc, laid.print_layers, &areas(&pv), bitmap);
     warnings.append(&mut pv.warnings);
     warnings.extend(typed);
     // What the job loses comes first, then the notes on the options.
@@ -388,7 +388,7 @@ pub(super) fn preflight_context<'a>(
     let pages = printed_areas_with_transforms(&pv);
     pv.warnings.append(&mut pv.setting_notes);
     let bitmap = set.advanced.print_as_bitmap && set.output.mode == vectorcraft_pdf::OutputMode::Composite;
-    Ok(PreflightContext { art: Cow::Owned(full), layers: set.print_layers, bitmap, pages, warnings: pv.warnings })
+    Ok(PreflightContext { art: Cow::Owned(filled.unwrap_or(full)), layers: set.print_layers, bitmap, pages, warnings: pv.warnings })
 }
 
 /// The parts of the document (document space) that the pages of `pv` print.
@@ -583,10 +583,10 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
     let _reads = full.use_prepared_placed_reads();
     // The artboards' background colors print behind the art.
     let filled = include_fill.then(|| full.with_artboard_fills(0..full.artboards.len())).flatten();
-    let doc = filled.as_ref().unwrap_or(&full);
+    let warning_art = filled.as_ref().unwrap_or(&full);
     // Raster effects print as images at the document's raster effects resolution.
-    let flat = super::rasterfx::flatten_raster_effects(doc);
-    let doc = flat.as_ref().unwrap_or(doc);
+    let flat = super::rasterfx::flatten_raster_effects(warning_art);
+    let doc = flat.as_ref().unwrap_or(warning_art);
     // The flattener expands pattern fills whose tile images need flattening, in the layers that print.
     let tile_images =
         postscript && !bitmap && flattener.is_some_and(|o| has_transparent_tile_images(&vectorcraft_pdf::printed_document(doc, &set), &o));
@@ -605,7 +605,7 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
             vectorcraft_doc::cancel::check()?;
             return Ok(json!({ "pages": laid_out.pages, "format": "pdf" }));
         }
-        let (mut warnings, typed) = art_warnings(&full, which, &areas(&laid_out), bitmap);
+        let (mut warnings, typed) = art_warnings(warning_art, which, &areas(&laid_out), bitmap);
         let copies = spooler_copies.then_some((set.copies.max(1), set.collate));
         if spooler_copies {
             // Copies per Sheet fills a geometric grid independently of the number of sheet repetitions.
@@ -682,7 +682,7 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
         collect_copy_areas(&mut areas, sheet.area, sheet.size, placements);
     }
     let areas: Vec<Rect> = areas.into_iter().map(|(area, _)| area).collect();
-    let (mut warnings, typed) = art_warnings(&full, which, &areas, bitmap);
+    let (mut warnings, typed) = art_warnings(warning_art, which, &areas, bitmap);
     warnings.extend(transparency_warning);
     for w in plan.warnings.iter().chain(&out.warnings) {
         if !warnings.contains(w) {
