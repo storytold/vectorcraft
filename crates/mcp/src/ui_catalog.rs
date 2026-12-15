@@ -1078,13 +1078,13 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.quickActions.add",
         "Add to Quick Actions",
         "",
-        "{command: id} add a button for `command` at the end of the Properties panel's Quick Actions for the kind of the selection (multiple, path, group, type, image, blend, symbol or other), as Add to Quick Actions in the panel's More Quick Actions menu does: a default Quick Action the user removed, or a menu bar item, by the id a toolbar made with New Toolbar holds it by (toolbar.addCommand); the button of an item in a submenu shows the submenu's name before the item's (Slice: Make); kept in the preferences; a menu path or a command with params finds its menu bar item, as for toolbar.addCommand; nothing selected, an unknown command, one the Quick Actions or the Image Trace button show already, a default Quick Action this selection does not offer, or more than 64 commands for the kind is an error and changes nothing → {kind, changed, actions: [{command, label}]}",
+        "{command: id} add a button for `command` at the end of the Properties panel's Quick Actions for the kind of the selection (multiple, path, group, type, image, blend, symbol or other), as Add to Quick Actions in the panel's More Quick Actions menu does: a default Quick Action the user removed, or any menu bar item, also one More Quick Actions leaves out, by the id a toolbar made with New Toolbar holds it by (toolbar.addCommand); the button of an item in a submenu shows the submenu's name before the item's (Slice: Make); kept in the preferences; a menu path or a command with params finds its menu bar item, as for toolbar.addCommand; nothing selected, an unknown command, one the Quick Actions or the Image Trace button show already, a default Quick Action this selection does not offer, or more than 64 commands for the kind is an error and changes nothing → {kind, changed, actions: [{command, label}]}",
     ),
     (
         "ui.quickActions.remove",
         "Remove from Quick Actions",
         "",
-        "{command: id} take the button for `command` out of the Properties panel's Quick Actions for the kind of the selection, as Remove from Quick Actions in the button's context menu does; a default Quick Action stays out until ui.quickActions.reset; kept in the preferences; nothing selected, or a command the Quick Actions do not show, is an error and changes nothing → {kind, changed, actions}",
+        "{command: id} take the button for `command` out of the Properties panel's Quick Actions for the kind of the selection, as Remove from Quick Actions in the button's context menu does; a default Quick Action stays out until ui.quickActions.add adds it again or ui.quickActions.reset; kept in the preferences; nothing selected, or a command the Quick Actions do not show, is an error and changes nothing → {kind, changed, actions}",
     ),
     (
         "ui.quickActions.move",

@@ -6609,9 +6609,11 @@ Actions. These are VectorCraft's own. The `ui.quickActions.*` commands run in th
 automation refuses them.
 
 - `ui.quickActions.add {command}` adds `command` at the end of the selection's Quick Actions. `command` is a default
-  Quick Action's command or a menu bar item, by the id `toolbar.addCommand` takes for it. A default Quick Action that
-  this selection does not offer, such as Expand Shape for a path that is not a live shape, is an error.
-- `ui.quickActions.remove {command}` takes a button out. A default Quick Action stays out until the kind is reset.
+  Quick Action's command or any menu bar item, also one More Quick Actions leaves out, by the id `toolbar.addCommand`
+  takes for it. A default Quick Action that this selection does not offer, such as Expand Shape for a path that is not
+  a live shape, is an error.
+- `ui.quickActions.remove {command}` takes a button out. A default Quick Action stays out until it is added
+  again or the kind is reset.
 - `ui.quickActions.move {command, by}` moves a button one place left (`by` -1) or right (1).
 - `ui.quickActions.reset {kind?}` shows the default Quick Actions again for `kind`, or for the selection's kind
   without it, and answers `{kind, reset}`.
@@ -6620,7 +6622,8 @@ automation refuses them.
   and the rows of the More Quick Actions menu. `actions[].label` is the button's label. `shown` is true for a command
   the Quick Actions show already, and `addable` is true for a command Add to Quick Actions can add. For one selected
   image, Object › Image Trace › Make counts as shown, since the Image Trace button before the Quick Actions runs it.
-  `addable` is false for every command while the kind holds 64 commands.
+  `addable` is false for every command while the kind holds 64 commands. The answer is the selection's also with the
+  Artboard tool, while the panel shows the artboard controls instead.
 
 `add`, `remove` and `move` answer `{kind, changed, actions}`. Each of them is an error and changes nothing with nothing
 selected, for an unknown command, a command already shown or run by the Image Trace button (`add`) or not shown

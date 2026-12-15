@@ -152,9 +152,12 @@ enum Without {
     Runs,
 }
 
+/// Whether the selection holds an object the command of a [`SELECTION_TARGETS`] row acts on.
+type HasTarget = fn(&VectorcraftApp) -> bool;
+
 /// The commands whose own check passes with nothing selected although they act on the selection: what each does
 /// without a target there, and whether the selection holds one.
-const SELECTION_TARGETS: &[(&str, Without, fn(&VectorcraftApp) -> bool)] = &[
+const SELECTION_TARGETS: &[(&str, Without, HasTarget)] = &[
     ("imageTrace.make", Without::Fails, has_trace_target),
     ("imageTrace.makeAndExpand", Without::Fails, has_trace_target),
     ("imageTrace.release", Without::Fails, crate::panels::image_trace::any_trace_selected),
@@ -720,7 +723,7 @@ fn list(app: &mut VectorcraftApp) -> Result<Value, String> {
 
 /// Reads the saved Quick Actions: for each kind of [`KINDS`], its commands as text, each once, at most
 /// [`MAX_ACTIONS`]. A kind, a list or a command that does not read is left out, so the rest of the preferences still
-/// read.
+/// read. A list with no command that reads is left out too, so its kind shows the default Quick Actions.
 pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, Vec<String>>, D::Error> {
     let v = <Value as serde::Deserialize>::deserialize(d)?;
     let mut out = BTreeMap::new();
@@ -729,7 +732,10 @@ pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTre
         let mut seen = HashSet::new();
         let ids: Vec<String> =
             list.iter().filter_map(Value::as_str).filter(|id| !id.is_empty() && seen.insert(*id)).take(MAX_ACTIONS).map(str::to_string).collect();
-        out.insert(kind.to_string(), ids);
+        // An empty list is one whose buttons the user all removed.
+        if list.is_empty() || !ids.is_empty() {
+            out.insert(kind.to_string(), ids);
+        }
     }
     Ok(out)
 }

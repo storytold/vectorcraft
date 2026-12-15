@@ -400,21 +400,18 @@ fn moves_swap_a_button_with_its_shown_neighbor() {
     assert!(app.ui.quick_actions.is_empty(), "the default order is not kept");
 }
 
-/// A move skips the default Quick Actions the selection does not offer: Group, kept between the buttons for several
-/// objects, is not shown for one, so Simplify moves past it.
+/// A move skips the default Quick Actions the selection does not offer: Group, kept between Lock and Simplify, is not
+/// shown for one object, so one move puts Simplify before Lock and the list still holds Group.
 #[test]
 fn a_move_skips_quick_actions_the_selection_does_not_offer() {
     let mut app = new_app();
     front_rect(&mut app);
-    let shown_before = ids(&mut app);
-    let at = shown_before.iter().position(|id| id == "object.path.simplify").unwrap();
-    let neighbor = shown_before[at - 1].clone();
-    app.run(MOVE, json!({"command": "object.path.simplify", "by": -1})).unwrap();
-    let after = ids(&mut app);
-    assert_eq!(after[at - 1], "object.path.simplify");
-    assert_eq!(after[at], neighbor);
-    // The kept list still holds Group, which shows again for several paths.
-    assert!(app.ui.quick_actions["path"].iter().any(|id| id == "object.group"));
+    let (lock, group, simplify) = ("object.lock", "object.group", "object.path.simplify");
+    app.ui.quick_actions.insert("path".to_string(), [lock, group, simplify].map(String::from).to_vec());
+    assert_eq!(ids(&mut app), [lock, simplify]);
+    app.run(MOVE, json!({"command": simplify, "by": -1})).unwrap();
+    assert_eq!(ids(&mut app), [simplify, lock]);
+    assert!(app.ui.quick_actions["path"].iter().any(|id| id == group));
 }
 
 /// Bad calls are errors and change nothing: nothing selected, an unknown or missing command, a command shown already,
@@ -448,17 +445,20 @@ fn bad_calls_change_nothing() {
 }
 
 /// Saved Quick Actions read leniently: an unknown kind, a list that is not one, commands that are not text, repeated
-/// commands and the rest of the preferences.
+/// commands and the rest of the preferences. A list with no command that reads is left out, and an empty one is kept.
 #[test]
 fn saved_quick_actions_read_what_they_can() {
     let saved = json!({"quick_actions": {
         "path": ["object.lock", 7, "object.lock", "", SEND_TO_BACK],
         "group": "object.group",
         "shape": ["object.lock"],
-    }, "recent_fonts": ["Inter"]});
+        "type": [7, null, ""],
+        "blend": [],
+    },"recent_fonts": ["Inter"]});
     let read = crate::state::UiState::read_preferences(&serde_json::to_vec(&saved).unwrap()).expect("the preferences read").ui;
     assert_eq!(read.recent_fonts, vec!["Inter".to_string()], "the rest still reads");
-    let expected: BTreeMap<String, Vec<String>> = [("path".to_string(), vec!["object.lock".to_string(), SEND_TO_BACK.to_string()])].into();
+    let expected: BTreeMap<String, Vec<String>> =
+        [("blend".to_string(), vec![]), ("path".to_string(), vec!["object.lock".to_string(), SEND_TO_BACK.to_string()])].into();
     assert_eq!(read.quick_actions, expected);
 }
 
