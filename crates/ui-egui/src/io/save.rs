@@ -380,6 +380,10 @@ pub(crate) fn checks_pending(app: &VectorcraftApp) -> bool {
 /// ([`VectorcraftApp::dialog_has_keys`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn held(app: &VectorcraftApp, uid: u64) -> bool {
+    // An automatic save never brings its document to the front: it waits until the user does.
+    if crate::autosave::started(app) == Some(uid) && app.session.active().map(|d| d.uid) != Some(uid) {
+        return true;
+    }
     if app.session.documents().iter().any(|d| d.uid == uid && d.interaction.as_ref().is_some_and(|it| it.label != "Typing")) {
         return true;
     }
@@ -1378,6 +1382,41 @@ pub(super) fn save_current_in(app: &mut VectorcraftApp, p: &Value, folder: Optio
         retrying: false,
     };
     start_flow(app, &first, start)
+}
+
+/// Save Changes to File Automatically's save of the active document to its own file
+/// ([`crate::autosave`]): File › Save's in-place flow, with its changed-on-disk question, but
+/// without the Save As offer a refused location makes (#6146): the write's failure is reported as
+/// any failed save is, and the next round tries again. A document File › Save would ask where or
+/// how to save is refused.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn save_in_place_unasked(app: &mut VectorcraftApp) -> Result<Value, String> {
+    remember_view(app);
+    let p = json!({});
+    let first = plan(app, SaveMode::Save, &acknowledged(&p))?;
+    let own = !is_web(app)
+        && first.path.is_some()
+        && app.session.active().is_some_and(|st| !st.converted && !st.recovered && st.path == first.path && st.format == first.format.id);
+    if !own {
+        return Err(NO_FILE_TO_SAVE.into());
+    }
+    let start = Start {
+        mode: SaveMode::Save,
+        params: &p,
+        ask_options: false,
+        target: SaveTarget::InPlace,
+        retry: None,
+        name: first.name.clone(),
+        directory: first.folder.clone().map(PathBuf::from),
+        retrying: false,
+    };
+    start_flow(app, &first, start)
+}
+
+/// The web saves by downloading: it makes no automatic saves.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn save_in_place_unasked(_: &mut VectorcraftApp) -> Result<Value, String> {
+    Err(NO_FILE_TO_SAVE.into())
 }
 
 /// The web has no save panel to fall back on: Save downloads as [`save`] does.

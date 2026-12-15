@@ -1,20 +1,22 @@
 //! Preferences → File Handling → Files → Save Changes to File Automatically: while it is on, the
 //! desktop app saves the document in front to its own file every
 //! `saveToFileInterval` minutes when it has unsaved changes, through the same path as File → Save
-//! ([`io::save::save_current`]), so the file's comparison with what is on disk, background save
-//! and the status bar all work as they do for a save the user asks for.
+//! ([`io::save::save_in_place_unasked`]), so the file's comparison with what is on disk,
+//! background save and the status bar all work as they do for a save the user asks for.
 //!
 //! Only a save that can't ask anything is made: the document has a file, is a native
 //! `.vectorcraft` document saved in the format it was read in (not converted from an older
 //! version, not restored by Data Recovery), and nothing is under way that the save would cut into
-//! (a drag, an undo group, a dialog, a Close or Quit, an action recording, a plug-in run, another
-//! save of the same document). A round that finds the app busy tries again a second later. The
-//! one question a save can still ask is the one File → Save asks too: whether to replace a file
-//! another app changed since VectorCraft read or wrote it. Data Recovery's copies are made as
+//! (a drag or another uncommitted preview, an undo group, a dialog, a Close or Quit, an action
+//! recording, a plug-in run, another save or file comparison of the same document); text being
+//! typed is saved, as by File → Save. A round that finds the app busy tries again a second later.
+//! The one question a save can still ask is the one File → Save asks too: whether to replace a file
+//! another app changed since VectorCraft read or wrote it. A location that refuses the write is
+//! reported as any failed save is, without File → Save's Save As offer. While the file of a save
+//! started here is compared, choosing another document holds the save until its own document is in
+//! front again, so an automatic save never changes the document in front. Data Recovery's copies are made as
 //! before, whatever this preference says. The web version saves by downloading, so it makes no
 //! automatic saves.
-
-use serde_json::json;
 
 use crate::VectorcraftApp;
 use crate::io;
@@ -24,6 +26,14 @@ use crate::io;
 pub struct Timer {
     /// When the interval last started (app time, s).
     last: Option<f64>,
+    /// The document (uid) whose save this timer started and whose file is still being compared.
+    started: Option<u64>,
+}
+
+/// The document (uid) whose automatic save waits for the comparison of its file: the save flow
+/// holds it while another document is in front ([`io::save`]).
+pub(crate) fn started(app: &VectorcraftApp) -> Option<u64> {
+    app.autosave.started.filter(|uid| io::save::checking(app, *uid))
 }
 
 /// The native format's id ([`vectorcraft_engine::cmd::fileio`]): the only one saved automatically,
@@ -37,6 +47,7 @@ const RETRY: f64 = 1.0;
 /// passed and it can be saved without asking → in how many seconds the timer wants the next frame
 /// (none while the preference is off).
 pub fn frame(app: &mut VectorcraftApp, now: f64) -> Option<f64> {
+    app.autosave.started = started(app);
     if !app.session.prefs.save_to_file_automatically || io::save::is_web(app) {
         app.autosave.last = None;
         return None;
@@ -62,27 +73,25 @@ pub fn frame(app: &mut VectorcraftApp, now: f64) -> Option<f64> {
     Some(interval)
 }
 
-/// Whether something under way would be cut into by a save now.
+/// Whether something under way would be cut into by a save now. Typing (the Type tool's open
+/// interaction) is not: File → Save saves it too.
 fn busy(app: &VectorcraftApp) -> bool {
     app.closing.is_some()
         || app.ui.recording.is_some()
         || app.session.plugin_calls_open()
         || app.dialog_has_keys()
-        || app.session.active().is_some_and(|st| st.interaction.is_some() || st.undo_group.is_some())
+        || app.session.active().is_some_and(|st| {
+            st.interaction.as_ref().is_some_and(|it| it.label != "Typing")
+                || st.undo_group.is_some()
+                || app.background.busy_with(st.uid)
+                || io::save::checking(app, st.uid)
+        })
 }
 
 /// Whether the document in front has unsaved changes and a file it can be saved to without
 /// asking where or how.
 fn saves_quietly(app: &VectorcraftApp) -> bool {
-    app.session.active().is_some_and(|st| {
-        st.is_dirty()
-            && st.path.is_some()
-            && st.format == NATIVE
-            && !st.converted
-            && !st.recovered
-            && !app.background.busy_with(st.uid)
-            && !io::save::checking(app, st.uid)
-    })
+    app.session.active().is_some_and(|st| st.is_dirty() && st.path.is_some() && st.format == NATIVE && !st.converted && !st.recovered)
 }
 
 /// Saves the document in front as File → Save does, when [`saves_quietly`] allows it → whether a
@@ -91,9 +100,12 @@ pub(crate) fn save_front(app: &mut VectorcraftApp) -> bool {
     if !saves_quietly(app) {
         return false;
     }
-    let title = app.session.active().map(|st| st.title()).unwrap_or_default();
-    match io::save::save_current(app, &json!({})) {
-        Ok(_) => true,
+    let (uid, title) = app.session.active().map(|st| (st.uid, st.title())).unwrap_or_default();
+    match io::save::save_in_place_unasked(app) {
+        Ok(_) => {
+            app.autosave.started = io::save::checking(app, uid).then_some(uid);
+            true
+        }
         Err(e) => {
             let line = format!("Couldn't save {title} automatically: {e}");
             log::warn!("vectorcraft: {line}");

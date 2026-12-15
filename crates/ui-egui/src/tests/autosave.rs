@@ -104,3 +104,47 @@ fn documents_a_save_would_ask_about_are_left_for_file_save() {
     assert_eq!(after, before, "the SVG file is not written");
     assert!(!svg.any_dialog_open() && !untitled.any_dialog_open(), "nothing was asked");
 }
+
+/// Puts `bytes` back at `path` as a new file with a later modification time, as a sync folder
+/// does, so the next save in place compares the file before it writes.
+fn put_back(path: &str, bytes: &[u8]) {
+    let later = std::fs::metadata(path).unwrap().modified().unwrap() + std::time::Duration::from_secs(1);
+    let next = format!("{path}.sync");
+    std::fs::write(&next, bytes).unwrap();
+    std::fs::File::options().write(true).open(&next).unwrap().set_modified(later).unwrap();
+    std::fs::rename(&next, path).unwrap();
+}
+
+#[test]
+fn an_automatic_save_never_brings_its_document_to_the_front() {
+    let d = dir("front");
+    let (path, mut app) = saved_then_changed(&d, "a.vectorcraft");
+    // The file's stamp changes with the same bytes: the save compares it on a thread first.
+    put_back(&path, &std::fs::read(&path).unwrap());
+    let before = std::fs::read(&path).unwrap();
+    app.session.prefs.save_to_file_automatically = true;
+    app.session.prefs.save_to_file_interval = 1;
+    app.saves.hold_answers = true;
+    app.saves.held_from_thread = true;
+    autosave::frame(&mut app, 0.0);
+    autosave::frame(&mut app, 60.0);
+    let comparing = io::save::checking(&app, app.session.active().unwrap().uid);
+    // Another document comes to the front while the file is compared.
+    app.run("file.new", json!({"width": 50, "height": 50})).unwrap();
+    let front = app.session.active().unwrap().uid;
+    io::save::wait_for_answers(&mut app);
+    let ctx = app.ui_ctx.clone().expect("a window context");
+    io::save::pump(&mut app, &ctx);
+    background::wait_all(&mut app);
+    let held = (app.session.active().unwrap().uid, std::fs::read(&path).unwrap() == before);
+    // Back in front, the save goes on.
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    io::save::pump(&mut app, &ctx);
+    background::wait_all(&mut app);
+    let after = std::fs::read(&path).unwrap();
+    let _ = std::fs::remove_dir_all(d);
+    assert!(comparing, "the save compares the file first");
+    assert_eq!(held, (front, true), "the new document stays in front and the file is not written yet");
+    assert_ne!(after, before, "the file is written once its document is in front again");
+    assert!(!dirty(&app), "the document has no unsaved changes once saved");
+}
