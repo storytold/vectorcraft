@@ -58,7 +58,8 @@ commands:
   ci archive      build every shard's tests once and write shard k's nextest archive to
                   $NEXTEST_ARCHIVE_DIR/<k>/$NEXTEST_ARCHIVE_NAME for k from 1 to $GATE_SHARDS; with
                   CRAFT_CACHE_UNITS set, appends Cargo's JSON messages for the build to that file
-  ci doctests     the doctests of the crates whose library tests the shards run, in one cargo command
+  ci doctests     the doctests of the crates ci archive builds, in one cargo command that selects the
+                  same packages and so reuses that build
   ci after-archive
                   ci doctests, then the tests built without the bundled fonts
                   (no-bundled-fonts-tests), for the gate's build job
@@ -501,7 +502,7 @@ fn cmd_ci_archive() -> Result<(), String> {
     cache_units::record_xtask()?;
     let checked = shards::run()?;
     let archived = archived_runs(&checked)?;
-    let all = selected(archived_crates(&archived), &selection_skip(), "ci archive");
+    let all = archive_selection(&archived, &selection_skip(), "ci archive");
     if all.len() < archived_crates(&archived).len() {
         let _ = WITHOUT_LIBRARY.set(members_without_library(&metadata()?));
     }
@@ -628,6 +629,12 @@ fn archived_crates(runs: &[&shards::Run]) -> Vec<shards::Member> {
     all
 }
 
+/// The crates `ci archive` builds and `ci doctests` selects: those of `runs` without the members in
+/// `skip` (see [`selected`]).
+fn archive_selection(runs: &[&shards::Run], skip: &[String], what: &str) -> Vec<shards::Member> {
+    selected(archived_crates(runs), skip, what)
+}
+
 /// The `cargo test --no-run` command that builds the library, binary and integration tests of
 /// `crates` (every shard's), with its compiles going through [`rustc_lock`] and the lock file
 /// `lock`, and its description.
@@ -649,22 +656,32 @@ fn archive_command(crates: &[shards::Member], filter: &str, file: &Path) -> (Com
     (c, format!("cargo nextest archive {} ({} crates) -E '{filter}' --archive-file {}", all_targets(crates).join(" "), crates.len(), file.display()))
 }
 
-/// `cargo xtask ci doctests`: the doctests of the crates whose library tests the shards run, with
-/// one cargo command after `ci archive`, whose build selected every one of them.
+/// `cargo xtask ci doctests`: the doctests of the crates `ci archive` built, with one cargo command
+/// that selects the same packages, so it finds their libraries already compiled.
 fn cmd_ci_doctests() -> Result<(), String> {
-    let shards = shards::assigned()?;
-    let runs: Vec<shards::Run> = shards.iter().filter(|s| s.part.is_none_or(|p| p.is_first())).flat_map(|s| s.runs.iter().cloned()).collect();
-    let crates = archived_crates(&runs.iter().filter(|r| r.targets != shards::Targets::Integration).collect::<Vec<_>>());
-    // The members the pull request's selection leaves out were not built (`ci archive`). `cargo test
-    // --doc` fails when no selected package has a library, so a narrowed selection drops those
-    // without one, which have no doctests.
-    let count = crates.len();
-    let mut kept = selected(crates, &selection_skip(), "ci doctests");
-    if kept.len() < count {
-        let without = members_without_library(&metadata()?);
-        kept.retain(|m| !without.contains(&m.id));
+    let crates = archive_selection(&archived_runs(&shards::assigned()?)?, &selection_skip(), "ci doctests");
+    match archive_doctests(&crates, &members_without_library(&metadata()?)) {
+        Some((c, what)) => run(c, &what),
+        None => {
+            eprintln!("ci doctests: none of the selected crates has a library, so there are no doctests");
+            Ok(())
+        }
     }
-    doctest_packages(&kept)
+}
+
+/// The `cargo test --doc` command over every crate of `crates`, as [`archive_build`] selects them,
+/// and its description. Cargo resolves features over the packages a command selects, so leaving
+/// out a crate that has no doctests can turn features off in the dependencies it shares with the
+/// others, and Cargo then compiles those and everything that uses them a second time. Cargo passes
+/// over a crate without a library beside one that has one (with a warning for a `cdylib`), but
+/// fails when none has: `None` when `without_library` ([`members_without_library`]) holds them all.
+fn archive_doctests(crates: &[shards::Member], without_library: &[String]) -> Option<(Command, String)> {
+    if crates.iter().all(|m| without_library.contains(&m.id)) {
+        return None;
+    }
+    let mut c = cargo();
+    c.arg("test").args(shards::select(crates)).arg("--doc");
+    Some((c, format!("cargo test --doc ({} crates: {})", crates.len(), shards::names(crates))))
 }
 
 /// The `ci` steps that `ci after-archive` runs in the gate's `build` job, whose cache entry keeps
@@ -1074,6 +1091,94 @@ mod tests {
         assert_eq!(targets_for(std::slice::from_ref(&xtask), Some(&without)), ["--bins", "--tests"]);
         assert_eq!(targets_for(&[xtask, engine.clone()], Some(&without)), ["--lib", "--bins", "--tests"]);
         assert_eq!(targets_for(&[engine], None), ["--lib", "--bins", "--tests"]);
+    }
+
+    /// Creates a workspace of path-only crates and returns it with its `cargo metadata`.
+    /// The binary-only `app` depends on `lib`, and both depend on `shared`. Only `app` enables
+    /// `shared`'s `extra` feature, as VectorCraft's apps do for the crates they share with the libraries.
+    /// Only the `cdylib` crate `plugin` enables `shared`'s `plug` feature. Omitting either `app` or
+    /// `plugin` from the doctest command changes `shared`'s features and forces a rebuild.
+    fn doctest_workspace() -> (tempfile::TempDir, serde_json::Value) {
+        let dir = tempfile::Builder::new().prefix("xtask-ci-doctests-").tempdir().unwrap();
+        let write = |path: &str, text: &str| {
+            let file = dir.path().join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        };
+        let package = |name: &str, rest: &str| {
+            let manifest = format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{rest}");
+            write(&format!("{name}/Cargo.toml"), &manifest);
+        };
+        write("Cargo.toml", "[workspace]\nresolver = \"3\"\nmembers = [\"shared\", \"lib\", \"app\", \"plugin\"]\n");
+        package("shared", "[features]\nextra = []\nplug = []\n");
+        package("lib", "[dependencies]\nshared = { path = \"../shared\" }\n");
+        package("app", "[dependencies]\nlib = { path = \"../lib\" }\nshared = { path = \"../shared\", features = [\"extra\"] }\n");
+        package("plugin", "[lib]\ncrate-type = [\"cdylib\"]\n[dependencies]\nshared = { path = \"../shared\", features = [\"plug\"] }\n");
+        write("shared/src/lib.rs", "");
+        write("lib/src/lib.rs", "/// ```\n/// assert_eq!(lib::two(), 2);\n/// ```\npub fn two() -> u8 {\n    2\n}\n");
+        write("app/src/main.rs", "fn main() {}\n");
+        write("plugin/src/lib.rs", "");
+        let args = ["metadata", "--no-deps", "--format-version", "1"].map(String::from);
+        let meta = serde_json::from_str(&cargo_stdout(dir.path(), &args)).unwrap();
+        (dir, meta)
+    }
+
+    /// What `cargo <args>`, which must succeed, prints on stdout in the workspace `dir`, with a
+    /// target directory of its own there.
+    fn cargo_stdout(dir: &Path, args: &[String]) -> String {
+        let target = dir.join("target");
+        let mut c = cargo();
+        c.current_dir(dir).env("CARGO_TARGET_DIR", &target).env("CARGO_BUILD_BUILD_DIR", &target);
+        let out = c.args(args).args(["--offline", "--color", "never"]).output().unwrap();
+        assert!(out.status.success(), "cargo {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// The target names in the Cargo messages of `stdout`: those the build compiled, then those it
+    /// found fresh.
+    fn compiled_and_fresh(stdout: &str) -> (Vec<String>, Vec<String>) {
+        let (fresh, compiled): (Vec<_>, Vec<_>) = stdout
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter(|m| m["reason"] == "compiler-artifact")
+            .partition(|m| m["fresh"] == true);
+        let names = |ms: Vec<serde_json::Value>| ms.iter().map(|m| m["target"]["name"].as_str().unwrap().to_owned()).collect();
+        (names(compiled), names(fresh))
+    }
+
+    #[test]
+    fn the_doctests_of_a_narrowed_selection_reuse_the_archive_build() {
+        let (dir, meta) = doctest_workspace();
+        // The arguments alone: the build's rustc wrapper is xtask itself, not this test binary.
+        let args = |c: &Command| {
+            c.get_args().map(|a| a.to_string_lossy().into_owned()).chain(["--message-format".into(), "json".into()]).collect::<Vec<_>>()
+        };
+        // Skip only `shared` so both commands select the Rust library, the binary, and the cdylib.
+        let run = shards::Run::all(shards::members(&meta).unwrap());
+        let narrowed = archive_selection(&[&run], &["shared".into()], "test");
+        assert_eq!(shards::names(&narrowed), "lib, app, plugin");
+        let (archive, _) = archive_build(&narrowed, Path::new("/tmp/rustc.lock")).unwrap();
+        let (compiled, _) = compiled_and_fresh(&cargo_stdout(dir.path(), &args(&archive)));
+        assert!(compiled.iter().any(|t| t == "shared"), "{compiled:?}");
+        let (doctests, _) = archive_doctests(&narrowed, &members_without_library(&meta)).unwrap();
+        let ran = cargo_stdout(dir.path(), &args(&doctests));
+        let (compiled, fresh) = compiled_and_fresh(&ran);
+        assert!(compiled.is_empty(), "the doctests compile what the archive built again: {compiled:?}");
+        assert!(["shared", "lib"].iter().all(|t| fresh.iter().any(|f| f == t)), "{fresh:?}");
+        assert!(ran.contains("test result: ok. 1 passed"), "{ran}");
+    }
+
+    #[test]
+    fn a_selection_without_a_library_has_no_doctest_command() {
+        let (_dir, meta) = doctest_workspace();
+        let (members, without) = (shards::members(&meta).unwrap(), members_without_library(&meta));
+        let pick = |names: &[&str]| members.iter().filter(|m| names.contains(&m.name.as_str())).cloned().collect::<Vec<_>>();
+        // `cargo test --doc` fails with "no library targets found" for these.
+        for names in [&["app"][..], &["plugin"], &["app", "plugin"]] {
+            assert!(archive_doctests(&pick(names), &without).is_none(), "{names:?}");
+        }
+        let (_, what) = archive_doctests(&pick(&["lib", "plugin"]), &without).unwrap();
+        assert_eq!(what, "cargo test --doc (2 crates: lib, plugin)");
     }
 
     #[test]
