@@ -537,6 +537,10 @@ impl Clipboard {
         // Sized in the source document's units, so SVG readers that treat unitless lengths as
         // CSS pixels (96 per inch) read a millimeter document's art at its size.
         d.units = self.units;
+        // A Points document has no SVG unit of its own, so it would be written as bare numbers,
+        // which every other reader takes as CSS pixels (75% of the size). Say `pt`. Pixel
+        // documents keep bare numbers: they are pixels to web consumers too.
+        d.svg_size_in_points = self.units == vectorcraft_doc::Unit::Points;
         // SVG has no filters for the Photoshop-style effects: their objects go in as images.
         let flat = super::rasterfx::flatten_pixel_effects(&d);
         Some(vectorcraft_svg::export(

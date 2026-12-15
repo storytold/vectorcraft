@@ -1836,11 +1836,31 @@ fn clipboard_svg_keeps_a_millimeter_documents_size() {
 }
 
 #[test]
-fn clipboard_svg_of_a_points_document_stays_one_pixel_per_point() {
+fn clipboard_svg_of_a_points_document_is_sized_in_points() {
     let mut s = session();
     let r = rect(&mut s, 20.0, 20.0, 100.0, 80.0);
     copy(&mut s, &[r]);
-    assert_eq!(svg_length(&s.clipboard_svg().unwrap(), "svg", "width").1, "");
+    let svg = s.clipboard_svg().unwrap();
+    // Bare numbers would read as CSS pixels, 75% of the size.
+    assert_eq!(svg_length(&svg, "svg", "width"), (100.0, "pt"));
+    assert_eq!(svg_length(&svg, "svg", "height"), (80.0, "pt"));
+
+    // VectorCraft reads it back at the same size.
+    let mut t = session();
+    t.execute("clipboard.importSvg", &json!({"svg": svg, "center": [200, 150]})).unwrap();
+    t.execute("edit.pasteInPlace", &json!({})).unwrap();
+    let st = t.doc().unwrap();
+    let b = st.doc.bounds_of(&st.selection.in_paint_order(&st.doc), false).unwrap();
+    assert!((b.width() - 100.0).abs() < 1e-3 && (b.height() - 80.0).abs() < 1e-3, "{b:?}");
+}
+
+#[test]
+fn clipboard_svg_of_a_pixel_document_stays_one_pixel_per_point() {
+    let mut s = session();
+    s.execute("document.setUnits", &json!({"units": "pixels"})).unwrap();
+    let r = rect(&mut s, 20.0, 20.0, 100.0, 80.0);
+    copy(&mut s, &[r]);
+    assert_eq!(svg_length(&s.clipboard_svg().unwrap(), "svg", "width"), (100.0, ""));
 }
 
 #[test]
