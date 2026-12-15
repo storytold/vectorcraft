@@ -392,7 +392,7 @@ fn row_effects_of(fx: &[Effect]) -> Vec<Effect> {
 /// of a symbol whose art (in `doc`) holds an instance of `n`'s symbol, at any depth, keeps its
 /// appearance, so the effects never pass round a symbol that holds itself. Without `doc`, no
 /// instance in the art takes them.
-pub(crate) fn add_instance_row_effects(doc: Option<&Document>, n: &Node, art: &mut Node) {
+pub fn add_instance_row_effects(doc: Option<&Document>, n: &Node, art: &mut Node) {
     add_instance_rows(doc, n, art, true);
 }
 

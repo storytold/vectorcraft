@@ -41,6 +41,7 @@ use serde::Serialize;
 use vectorcraft_color::cms::{self, ProfileKind};
 use vectorcraft_doc::marks::PrinterMarks;
 use vectorcraft_doc::overprint::{DiscardWhite, OverprintBlack, clear_appearance_overprints, clear_overprints, darken_overprints};
+use vectorcraft_doc::symbol_overrides::repaints;
 use vectorcraft_doc::{ColorMode, Document, Node, NodeKind};
 
 pub use layout::{MAX_COPIES_PER_SHEET, MAX_TILES, TileGrid};
@@ -305,14 +306,6 @@ fn inline_symbols(doc: &Document) -> HashSet<String> {
         visit(n, &mut out);
     }
     out
-}
-
-/// Does symbol instance `n` repaint its symbol's art: with its own fill or stroke changes, or with
-/// its fill's stain?
-fn repaints(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::SymbolInstance { .. })
-        && (n.extras().symbol_overrides.iter().any(|o| o.fill.is_some() || o.stroke.is_some())
-            || vectorcraft_doc::symbol_overrides::stain(n).is_some())
 }
 
 /// Does `n`'s subtree hold a repainting instance ([`repaints`]) or an instance of one of the

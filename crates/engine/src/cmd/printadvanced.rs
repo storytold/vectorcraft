@@ -13,6 +13,7 @@ use vectorcraft_doc::cancel;
 use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
 use vectorcraft_doc::marks::outset;
 use vectorcraft_doc::overprint::{DiscardWhite, clear_overprints, darken_overprints};
+use vectorcraft_doc::symbol_overrides::repaints;
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, Knockout, LayerColor, MAX_INLINE_DEPTH, Node, NodeKind, SymbolBoxes};
 use vectorcraft_pdf::{OutputMode, PrintOverprints, PrintSettings};
 use vectorcraft_render::{AntiAlias, RenderOptions, effects};
@@ -80,26 +81,21 @@ const MAX_CHARACTER_OUTLINE_WORK: usize = 100_000;
 /// printing can simulate them as live text. Mask text has no inks to overprint.
 pub(crate) fn outline_simulated_characters(cmd: &str, doc: &mut Document, remaining: usize) -> Result<()> {
     cancel::check()?;
-    let white = DiscardWhite::of(doc);
-    if !doc.any_node(|node| has_simulated_characters(node, &white)) {
+    // Overrides can supply paint or give a stroke weight, so only the flags are known here.
+    if !doc.any_node(has_character_overprint_flags) {
         return Ok(());
     }
-    let mut pass = CharacterOutlines { cmd, doc, white, symbols: doc.symbol_boxes(), remaining, reaches: HashMap::new() };
-    let mut placed = doc.clone();
-    // A definition can be drawn at several inline depths. Outline its actual placements and
-    // keep the shared original, including its geometry for inline layout.
-    let symbols = std::mem::take(&mut placed.symbols);
-    let mut roots: Vec<_> = placed.art_roots().cloned().collect();
-    for root in &mut roots {
-        pass.replace(root, &mut placed, MAX_DRAWN_DEPTH)?;
-    }
-    for (root, outlined) in placed.art_roots_mut().zip(roots) {
-        *root = outlined;
-    }
-    placed.symbols = symbols;
+    let mut pass = CharacterOutlines { cmd, doc, white: DiscardWhite::of(doc), symbols: doc.symbol_boxes(), remaining, reaches: HashMap::new() };
+    let placed = pass.run()?;
     cancel::check()?;
     *doc = placed;
     Ok(())
+}
+
+fn has_character_overprint_flags(node: &Node) -> bool {
+    matches!(&node.kind, NodeKind::Text(text) if text.runs.iter().any(|run| {
+        run.style.overprint_fill || run.style.overprint_stroke
+    }))
 }
 
 fn has_simulated_characters(node: &Node, white: &DiscardWhite) -> bool {
@@ -110,37 +106,67 @@ fn has_simulated_characters(node: &Node, white: &DiscardWhite) -> bool {
     }))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum CharacterScan {
+    Flags,
+    Ink,
+}
+
 struct CharacterOutlines<'a> {
     cmd: &'a str,
     doc: &'a Document,
     white: DiscardWhite,
     symbols: SymbolBoxes<'a>,
     remaining: usize,
-    reaches: HashMap<(&'a str, usize, u32), bool>,
+    reaches: HashMap<(&'a str, usize, u32, CharacterScan), bool>,
 }
 
 impl<'a> CharacterOutlines<'a> {
-    /// Keep ordinary text and symbol instances live unless this placement reaches simulated ink.
-    fn reaches_ink(&mut self, node: &Node, depth: usize, inline_depth: u32) -> Result<bool> {
+    fn run(&mut self) -> Result<Document> {
+        let mut placed = self.doc.clone();
+        // A definition can be drawn at several inline depths. Outline its actual placements and
+        // keep the shared original, including its geometry for inline layout.
+        let symbols = std::mem::take(&mut placed.symbols);
+        let mut roots: Vec<_> = placed.art_roots().cloned().collect();
+        for root in &mut roots {
+            self.replace(root, &mut placed, MAX_DRAWN_DEPTH)?;
+        }
+        for (root, outlined) in placed.art_roots_mut().zip(roots) {
+            *root = outlined;
+        }
+        placed.symbols = symbols;
+        Ok(placed)
+    }
+
+    /// Both scans follow the same symbol and inline depth limits.
+    fn reaches_characters(&mut self, node: &Node, depth: usize, inline_depth: u32, scan: CharacterScan) -> Result<bool> {
         cancel::check()?;
         if depth == 0 {
             return Ok(false);
         }
-        if has_simulated_characters(node, &self.white) {
+        let matches = match scan {
+            CharacterScan::Flags => has_character_overprint_flags(node),
+            CharacterScan::Ink => has_simulated_characters(node, &self.white),
+        };
+        if matches {
             return Ok(true);
         }
         match &node.kind {
             NodeKind::Text(text) if inline_depth < MAX_INLINE_DEPTH => {
                 for inline in text.runs.iter().filter_map(|run| run.inline.as_ref()) {
-                    if self.symbol_reaches_ink(&inline.symbol, depth - 1, inline_depth + 1)? {
+                    if self.symbol_reaches_characters(&inline.symbol, depth - 1, inline_depth + 1, scan)? {
                         return Ok(true);
                     }
                 }
             }
-            NodeKind::SymbolInstance { symbol, .. } => return self.symbol_reaches_ink(symbol, depth - 1, inline_depth),
+            NodeKind::SymbolInstance { symbol, .. } if scan == CharacterScan::Ink => {
+                return self.instance_reaches_ink(node, symbol, depth - 1, inline_depth);
+            }
+            NodeKind::SymbolInstance { symbol, .. } => return self.symbol_reaches_characters(symbol, depth - 1, inline_depth, scan),
             _ => {
-                for child in node.children().into_iter().flatten() {
-                    if self.reaches_ink(child, depth - 1, inline_depth)? {
+                // Symbol and inline roots draw as placed. Ordinary children obey visibility.
+                for child in node.children().into_iter().flatten().filter(|child| child.visible) {
+                    if self.reaches_characters(child, depth - 1, inline_depth, scan)? {
                         return Ok(true);
                     }
                 }
@@ -149,24 +175,39 @@ impl<'a> CharacterOutlines<'a> {
         Ok(false)
     }
 
-    fn symbol_reaches_ink(&mut self, name: &str, depth: usize, inline_depth: u32) -> Result<bool> {
+    fn instance_reaches_ink(&mut self, node: &Node, name: &str, depth: usize, inline_depth: u32) -> Result<bool> {
+        // Placements with unchanged paints share the definition's ink result.
+        if !repaints(node) {
+            return self.symbol_reaches_characters(name, depth, inline_depth, CharacterScan::Ink);
+        }
+        // Repainting preserves character flags and symbol references, so reuse the definition's flag result.
+        if !self.symbol_reaches_characters(name, depth, inline_depth, CharacterScan::Flags)? {
+            return Ok(false);
+        }
+        let Some(symbol) = self.symbols.symbol(name) else { return Ok(false) };
+        self.charge_copy(&symbol.art)?;
+        let painted = vectorcraft_render::instance_art(&symbol.art, node);
+        self.reaches_characters(&painted, depth, inline_depth, CharacterScan::Ink)
+    }
+
+    fn symbol_reaches_characters(&mut self, name: &str, depth: usize, inline_depth: u32, scan: CharacterScan) -> Result<bool> {
         cancel::check()?;
         let Some(symbol) = self.symbols.symbol(name) else { return Ok(false) };
-        let key = (symbol.name.as_str(), depth, inline_depth);
+        let key = (symbol.name.as_str(), depth, inline_depth, scan);
         if let Some(&reaches) = self.reaches.get(&key) {
             return Ok(reaches);
         }
-        let reaches = self.reaches_ink(&symbol.art, depth, inline_depth)?;
+        let reaches = self.reaches_characters(&symbol.art, depth, inline_depth, scan)?;
         self.reaches.insert(key, reaches);
         Ok(reaches)
     }
 
     fn replace(&mut self, node: &mut Arc<Node>, placed: &mut Document, depth: usize) -> Result<()> {
         cancel::check()?;
-        if depth == 0 {
+        if depth == 0 || !node.visible {
             return Ok(());
         }
-        if matches!(node.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. }) && self.reaches_ink(node, depth, 0)? {
+        if matches!(node.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. }) && self.reaches_characters(node, depth, 0, CharacterScan::Ink)? {
             self.outline(node, depth, 0)?;
             darken_overprints(node, &self.white, &placed.images);
             clear_overprints(node);
@@ -212,7 +253,7 @@ impl<'a> CharacterOutlines<'a> {
             NodeKind::SymbolInstance { symbol, xf } => self.place_instance(node, symbol, *xf, depth, inline_depth)?,
             _ => {
                 if node.children().is_some() {
-                    for child in Arc::make_mut(node).children_mut().into_iter().flatten() {
+                    for child in Arc::make_mut(node).children_mut().into_iter().flatten().filter(|child| child.visible) {
                         self.outline(child, depth, inline_depth)?;
                     }
                 }
@@ -243,6 +284,8 @@ impl<'a> CharacterOutlines<'a> {
         }
         let mut placed = Arc::new(placed);
         self.outline(&mut placed, depth, inline_depth)?;
+        // Apply the instance rows to the painted paths, including the outlined character rows.
+        effects::add_instance_row_effects(Some(self.doc), node, Arc::make_mut(&mut placed));
         let mut group = Node::group(node.id, vec![placed]);
         group.bbox_angle = node.bbox_angle;
         Ok(Some(group))

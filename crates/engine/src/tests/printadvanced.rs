@@ -651,3 +651,195 @@ fn simulated_character_outlines_keep_nested_instance_stains() {
         assert_eq!(chip.appearance.fill().unwrap().paint.color(), Some(ink), "{name} printed ink");
     }
 }
+
+#[test]
+fn simulated_character_outlines_use_each_instances_overridden_inks() {
+    use vectorcraft_color::BlendMode;
+    use vectorcraft_doc::symbol_overrides::SymbolOverride;
+
+    let mut doc = Document::new(300.0, 100.0);
+    doc.setup.discard_white_overprint = true;
+    let ink = Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0));
+    let style = CharStyle { fill: Paint::None, overprint_fill: true, overprint_stroke: true, ..Default::default() };
+    let run = TextObject::point(Point::new(10.0, 28.0), "H", style);
+    let glyph = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(run)));
+    define(&mut doc, "Glyph", glyph);
+    doc.symbols.last_mut().unwrap().dynamic = true;
+
+    let plain = instance(&mut doc, "Plain", "Glyph", Affine::IDENTITY);
+    insert(&mut doc, plain);
+    let mut fill = instance(&mut doc, "Fill", "Glyph", Affine::translate((50.0, 0.0)));
+    fill.extras_mut().symbol_overrides.push(SymbolOverride { fill: Some(ink.clone()), ..Default::default() });
+    insert(&mut doc, fill);
+    let mut white = instance(&mut doc, "White", "Glyph", Affine::translate((100.0, 0.0)));
+    white.extras_mut().symbol_overrides.push(SymbolOverride { fill: Some(Paint::solid(Color::WHITE)), ..Default::default() });
+    insert(&mut doc, white);
+    let mut missing = instance(&mut doc, "Missing", "Missing definition", Affine::IDENTITY);
+    missing.extras_mut().symbol_overrides.push(SymbolOverride { fill: Some(ink.clone()), ..Default::default() });
+    insert(&mut doc, missing);
+    let mut stroke = instance(&mut doc, "Stroke", "Glyph", Affine::IDENTITY);
+    stroke.extras_mut().symbol_overrides.push(SymbolOverride { stroke: Some(ink.clone()), ..Default::default() });
+    define(&mut doc, "Nested", stroke);
+    let carrier = text(&mut doc, false, &["Nested"]);
+    insert(&mut doc, carrier);
+    let white_style = CharStyle { fill: Paint::solid(Color::WHITE), overprint_fill: true, ..Default::default() };
+    let white_glyph = TextObject::point(Point::new(10.0, 28.0), "H", white_style);
+    let paper = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(white_glyph)));
+    define(&mut doc, "Paper", paper);
+    let mut stained = instance(&mut doc, "Stained", "Paper", Affine::translate((150.0, 0.0)));
+    stained.appearance.set_fill(ink);
+    insert(&mut doc, stained);
+
+    let mut limited = doc.clone();
+    Arc::make_mut(&mut limited.layers[0]).children_mut().unwrap().retain(|node| node.name.as_deref() == Some("White"));
+    let definitions = doc.symbols.clone();
+
+    outline_simulated_characters("file.print", &mut doc, 100).unwrap();
+    let layer = &doc.layers[0];
+    for name in ["Plain", "White", "Missing"] {
+        assert!(matches!(named(layer, name).unwrap().kind, NodeKind::SymbolInstance { .. }), "{name} has no overprinting ink");
+    }
+    for (name, is_fill) in [("Fill", true), ("Stroke", false), ("Stained", true)] {
+        let art = named(layer, name).unwrap_or_else(|| panic!("the outlines must reach {name}"));
+        let mut darkens = false;
+        art.walk(&mut |node| {
+            darkens |= node.appearance.items.iter().any(|item| match item {
+                vectorcraft_doc::AppearanceItem::Fill(row) => is_fill && row.blend == BlendMode::Darken,
+                vectorcraft_doc::AppearanceItem::Stroke(row) => !is_fill && row.blend == BlendMode::Darken && row.width > 0.0,
+            });
+        });
+        assert!(darkens, "{name} must simulate its own overprinting ink");
+    }
+    assert_eq!(doc.symbols, definitions);
+
+    let original = limited.clone();
+    let result = outline_simulated_characters("file.print", &mut limited, 0);
+    assert!(result.is_err_and(|error| error.to_string().contains("print artwork limit")), "the scan is bounded even when it finds no ink");
+    assert!(limited == original, "a failed scan leaves the source intact");
+}
+
+#[test]
+fn simulated_character_outlines_skip_repainting_symbols_without_flags() {
+    use vectorcraft_doc::symbol_overrides::SymbolOverride;
+
+    let mut doc = Document::new(300.0, 100.0);
+    let ink = Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0));
+    let mark = patch(&mut doc, "Mark", Color::BLACK, Rect::new(0.0, 0.0, 12.0, 12.0));
+    define(&mut doc, "Mark", mark);
+    let label = text(&mut doc, false, &["Mark"]);
+    let logo = Node::group(doc.alloc_id(), vec![Arc::new(label)]);
+    define(&mut doc, "Logo", logo);
+    doc.symbols.last_mut().unwrap().dynamic = true;
+    for _ in 0..4 {
+        let mut stained = instance(&mut doc, "Stained logo", "Logo", Affine::IDENTITY);
+        stained.appearance.set_fill(ink.clone());
+        insert(&mut doc, stained);
+        let mut overridden = instance(&mut doc, "Overridden logo", "Logo", Affine::IDENTITY);
+        overridden.extras_mut().symbol_overrides.push(SymbolOverride { path: vec![0], fill: Some(ink.clone()), ..Default::default() });
+        insert(&mut doc, overridden);
+    }
+    let flagged = text(&mut doc, true, &[]);
+    define(&mut doc, "Flagged", flagged);
+    let carrier = text(&mut doc, false, &["Flagged"]);
+    define(&mut doc, "Carrier", carrier);
+    let mut stained = instance(&mut doc, "Flagged placement", "Carrier", Affine::IDENTITY);
+    stained.appearance.set_fill(ink);
+    insert(&mut doc, stained);
+
+    // Only the flagged placement needs a scan copy, a placement copy and its inline art.
+    outline_simulated_characters("file.print", &mut doc, 3).unwrap();
+    let (flagged, logos) = doc.layers[0].children().unwrap().split_last().unwrap();
+    assert!(logos.iter().all(|logo| matches!(logo.kind, NodeKind::SymbolInstance { .. })));
+    assert!(matches!(flagged.kind, NodeKind::Group { .. }));
+}
+
+#[test]
+fn simulated_character_outlines_skip_nonpaint_overrides() {
+    use vectorcraft_color::BlendMode;
+    use vectorcraft_doc::symbol_overrides::SymbolOverride;
+
+    let mut doc = Document::new(300.0, 100.0);
+    let style = CharStyle { fill: Paint::None, overprint_fill: true, ..Default::default() };
+    let glyph = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 28.0), "H", style))));
+    define(&mut doc, "Glyph", glyph);
+    doc.symbols.last_mut().unwrap().dynamic = true;
+    let mut opacity = instance(&mut doc, "Opacity override", "Glyph", Affine::IDENTITY);
+    opacity.extras_mut().symbol_overrides.push(SymbolOverride { opacity: Some(0.5), ..Default::default() });
+    insert(&mut doc, opacity);
+    let mut blend = instance(&mut doc, "Blend override", "Glyph", Affine::IDENTITY);
+    blend.extras_mut().symbol_overrides.push(SymbolOverride { blend: Some(BlendMode::Multiply), ..Default::default() });
+    define(&mut doc, "Nested", blend);
+    let carrier = text(&mut doc, false, &["Nested"]);
+    insert(&mut doc, carrier);
+    let original = doc.clone();
+
+    outline_simulated_characters("file.print", &mut doc, 0).unwrap();
+    assert!(doc == original, "opacity and blend overrides leave inkless character placements live");
+}
+
+#[test]
+fn simulated_character_outlines_skip_hidden_repainting_placements() {
+    use vectorcraft_doc::symbol_overrides::SymbolOverride;
+
+    for in_symbol in [false, true] {
+        let mut doc = Document::new(300.0, 100.0);
+        let style = CharStyle { fill: Paint::None, overprint_fill: true, ..Default::default() };
+        let glyph = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 28.0), "H", style))));
+        define(&mut doc, "Glyph", glyph);
+        let mut placement = instance(&mut doc, "Inkless", "Glyph", Affine::IDENTITY);
+        placement.extras_mut().symbol_overrides.push(SymbolOverride { stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() });
+        let mut hidden = Node::group(doc.alloc_id(), vec![Arc::new(placement)]);
+        hidden.visible = false;
+        if in_symbol {
+            let art = Node::group(doc.alloc_id(), vec![Arc::new(hidden)]);
+            define(&mut doc, "Carrier", art);
+            let carrier = instance(&mut doc, "Carrier placement", "Carrier", Affine::IDENTITY);
+            insert(&mut doc, carrier);
+        } else {
+            insert(&mut doc, hidden);
+        }
+        let mut doc = vectorcraft_pdf::printed_document(&doc, &settings(json!({"advanced": {"overprints": "simulate"}}))).into_owned();
+        let original = doc.clone();
+        outline_simulated_characters("file.print", &mut doc, 0).unwrap();
+        assert!(doc == original, "the hidden group and its placement remain live");
+
+        if in_symbol {
+            Arc::make_mut(&mut Arc::make_mut(&mut doc.symbols[1].art).children_mut().unwrap()[0]).visible = true;
+        } else {
+            Arc::make_mut(&mut Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap()[0]).visible = true;
+        }
+        let result = outline_simulated_characters("file.print", &mut doc, 0);
+        assert!(result.is_err_and(|error| error.to_string().contains("print artwork limit")), "a visible repaint is charged");
+    }
+}
+
+#[test]
+fn simulated_character_outlines_keep_nested_instance_row_effects() {
+    use vectorcraft_doc::Effect;
+
+    let mut doc = Document::new(300.0, 100.0);
+    let mut chip = patch(&mut doc, "Chip", Color::BLACK, Rect::new(0.0, 0.0, 12.0, 12.0));
+    chip.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0).into();
+    define(&mut doc, "Chip", chip);
+    let mut decorated = instance(&mut doc, "Decorated", "Chip", Affine::IDENTITY);
+    decorated.appearance = Appearance::basic(Paint::None, Paint::None, 1.0).into();
+    let shadow = Effect { id: "stylize.dropShadow".into(), params: json!({"blur": 2, "x": 2, "y": 2}), visible: true };
+    let blur = Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true };
+    let hidden = Effect { visible: false, ..shadow.clone() };
+    decorated.appearance.items[0].effects_mut().push(shadow.clone());
+    decorated.appearance.items[1].effects_mut().extend([blur.clone(), hidden]);
+    let plain = instance(&mut doc, "Plain", "Chip", Affine::translate((15.0, 0.0)));
+    let art = Node::group(doc.alloc_id(), vec![Arc::new(decorated), Arc::new(plain)]);
+    define(&mut doc, "Chips", art);
+    let carrier = text(&mut doc, true, &["Chips"]);
+    insert(&mut doc, carrier);
+
+    outline_simulated_characters("file.print", &mut doc, 100).unwrap();
+    let chip_under = |name| named(named(&doc.layers[0], name).unwrap(), "Chip").unwrap();
+    let decorated = chip_under("Decorated");
+    assert_eq!(decorated.appearance.fill().unwrap().effects, [shadow]);
+    assert_eq!(decorated.appearance.stroke().unwrap().effects, [blur]);
+    let plain = chip_under("Plain");
+    assert!(plain.appearance.fill().unwrap().effects.is_empty());
+    assert!(plain.appearance.stroke().unwrap().effects.is_empty());
+}
