@@ -216,6 +216,22 @@ fn null_params_are_rejected_live_and_saved_steps_keep_defaults() {
 }
 
 #[test]
+fn checking_file_bytes_encodes_only_through_the_size_limit() {
+    use crate::cmd::scripts::check_bytes_params;
+    let limit = vectorcraft_scriptcheck::Limits::default().file_bytes;
+    let bytes = vec![0; limit + 512];
+    for (len, kind) in [(0, "script"), (limit, "notText"), (limit + 1, "tooLarge"), (bytes.len(), "tooLarge")] {
+        let params = check_bytes_params("input.js", &bytes[..len]);
+        let encoded = params["dataBase64"].as_str().unwrap();
+        let decoded = vectorcraft_format::base64_decode(encoded).unwrap();
+        assert_eq!(decoded.len(), len.min(limit + 1), "only the size-checking prefix is encoded");
+        let report = check(params);
+        assert_eq!(report["name"], "input.js");
+        assert_eq!(report["kind"], kind, "input length {len}");
+    }
+}
+
+#[test]
 fn kinds_limits_and_bad_params() {
     let kind = |p: Value| check(p)["kind"].as_str().unwrap().to_string();
     assert_eq!(kind(json!({"data": "@JSXBIN@ES@2.0@AcmeBody", "name": "a.jsx"})), "compiled");

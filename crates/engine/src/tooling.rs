@@ -1578,6 +1578,12 @@ impl Session {
         self.tool.busy()
     }
 
+    /// Whether the release of the held press can edit the document (`Tool::edits_on_release`). For a Type tool, a press
+    /// away from type can create new type on release. A plain click away during an edit only ends the edit.
+    pub fn tool_edits_on_release(&self) -> bool {
+        self.tool.edits_on_release()
+    }
+
     /// Whether a tool began or joined the active document's interaction.
     pub fn interaction_joined_by_tool(&self) -> bool {
         self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.tool_joined)

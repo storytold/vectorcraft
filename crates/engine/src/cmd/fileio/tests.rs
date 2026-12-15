@@ -481,6 +481,13 @@ fn open_exts_cover_every_readable_format() {
 }
 
 #[test]
+fn file_open_lists_javascript_and_module_files_in_the_scripts_filter() {
+    let (_, extensions) = open_filters().find(|(label, _)| *label == "Scripts").expect("File › Open offers a Scripts filter");
+    assert!(extensions.contains(&"js"), "the Scripts filter shows JavaScript files");
+    assert!(extensions.contains(&"mjs"), "the Scripts filter shows JavaScript module files");
+}
+
+#[test]
 fn library_open_filters_list_library_formats_first() {
     let filters: Vec<_> = library_open_filters("Swatch libraries", crate::cmd::swatchlib::LIBRARY_EXTS).collect();
     assert_eq!(filters[0], ("Swatch libraries", crate::cmd::swatchlib::LIBRARY_EXTS));

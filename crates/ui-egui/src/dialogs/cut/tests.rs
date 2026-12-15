@@ -681,6 +681,22 @@ fn question(app: &VectorcraftApp) -> craft::ui::dialog::DialogId {
 }
 
 #[test]
+fn cut_saves_summa_files_with_the_extension_the_cutter_lists() {
+    let mut app = opened();
+    let dir = vectorcraft_testkit::TempDir::new("cut-dialog-summa");
+    let picked = dir.join("job").to_string_lossy().to_string();
+    super::super::tests_export::save_panel(&mut app, move |_| Some(picked.clone()));
+    set(&mut app, "machine", json!("summa-s2-75"));
+    confirm(&mut app);
+    super::super::tests_export::answer_saves(&mut app);
+    frame(&mut app);
+
+    assert!(!dir.join("job.dmpl").exists(), "the Cut Save panel used the generic .dmpl extension");
+    let bytes = std::fs::read(dir.join("job.dmp")).unwrap();
+    assert!(bytes.starts_with(b";:\nEC1\nA\n"));
+}
+
+#[test]
 fn the_replace_question_s_ok_writes_the_program_made_before_the_selection_changed() {
     let mut app = opened();
     let dir = vectorcraft_testkit::TempDir::new("cut-dialog-lossy-selection");
