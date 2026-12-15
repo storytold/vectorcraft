@@ -1237,6 +1237,75 @@ fn a_size_preview_keeps_its_reference_only_for_its_own_interaction() {
 }
 
 #[test]
+fn page_readouts_agree_after_resizing_nested_rotated_symbol_art() {
+    use std::sync::Arc;
+
+    use craft_geom::{Affine, PathData, SubPath};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Document, Symbol};
+
+    let mut doc = Document::new(400.0, 400.0);
+    let points = [Point::ZERO, Point::new(100.0, 0.0), Point::new(0.0, 100.0)];
+    let triangle = Node::path(
+        doc.alloc_id(),
+        PathData::single(SubPath::polyline(&points, true)),
+        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    doc.symbols.push(Symbol { dynamic: false, name: "Triangle".into(), art: Arc::new(triangle) });
+    let turned = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Triangle".into(), xf: Affine::rotate(std::f64::consts::FRAC_PI_4) });
+    doc.symbols.push(Symbol { dynamic: false, name: "Turned".into(), art: Arc::new(turned) });
+    let aligned = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Turned".into(), xf: Affine::IDENTITY });
+    doc.symbols.push(Symbol { dynamic: false, name: "Wrapped".into(), art: Arc::new(aligned) });
+    let outer = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Wrapped".into(), xf: Affine::IDENTITY });
+    let id = outer.id;
+    doc.insert(Some(doc.layers[0].id), 0, outer).unwrap();
+
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.session.add_document(doc, None);
+    set_pref(&mut app, "usePreviewBounds", false);
+    set_pref(&mut app, "constrainProportions", false);
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    let mut p = panel(app);
+    let placement = |p: &Panel| {
+        let app = p.app();
+        let n = app.session.doc().unwrap().doc.node(id).unwrap();
+        let NodeKind::SymbolInstance { xf, .. } = &n.kind else { panic!("the resized object is a symbol instance") };
+        xf.as_coeffs()
+    };
+    let heights = |p: &mut Panel, expected: f64| {
+        let shown = p.value("Height").unwrap();
+        let shown = Unit::Points.parse_with_decimal_comma(&shown).unwrap();
+        let info = p.app().run("info.readout", json!({})).unwrap();
+        let units = p.app().run("addon.units.selectionSize", json!({})).unwrap();
+        assert!((shown - expected).abs() < 0.01, "Inspector {shown}; expected {expected}");
+        let exact = info["height"].as_f64().unwrap();
+        assert!((exact - expected).abs() < 1e-6, "{info}");
+        assert!((units["height"]["points"].as_f64().unwrap() - expected).abs() < 1e-6, "{units}");
+        assert!(info.get("boundsApproximate").is_none() && units.get("boundsApproximate").is_none());
+        exact
+    };
+    let original_height = heights(&mut p, 100.0 / 2.0_f64.sqrt());
+    let original_placement = placement(&p);
+    for basis in ["box", "page"] {
+        p.app().run("object.setBounds", json!({"height": original_height, "basis": basis})).unwrap();
+        assert_eq!(placement(&p), original_placement, "the exact {basis} measurement should round-trip");
+    }
+    p.type_into("Height", "100");
+    heights(&mut p, 100.0);
+    p.frame();
+    heights(&mut p, 100.0);
+
+    let before = placement(&p);
+    let shown = p.value("Height").unwrap();
+    p.type_into("Height", &shown);
+    let after = placement(&p);
+    let mut pairs = before.into_iter().zip(after);
+    assert_eq!(pairs.len(), 6);
+    assert!(pairs.all(|(a, b)| (a - b).abs() < 1e-9), "{before:?} changed to {after:?}");
+    heights(&mut p, 100.0);
+}
+
+#[test]
 fn page_bounds_cache_follows_measurement_and_selection_changes() {
     let mut app = new_app();
     let id = app.run("shape.rectangle", json!({"x": 30, "y": 30, "width": 80, "height": 40})).unwrap()["id"].clone();

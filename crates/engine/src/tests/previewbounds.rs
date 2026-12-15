@@ -1063,6 +1063,9 @@ fn default_box_sizing_refuses_a_conservative_symbol_box() {
     let err = s.execute("object.setBounds", &json!({"height": readout.rect.height() * 2.0})).unwrap_err();
     assert!(err.to_string().contains("exact bounds exceed the work limit"), "{err}");
     assert_eq!(s.transform_box(&[id]).unwrap(), readout, "the rejected resize changed the box");
+    let info = run(&mut s, "info.readout", json!({}));
+    assert_eq!(info["boundsApproximate"], true, "{info}");
+    assert!(info["height"].as_f64().is_some_and(|height| height >= 100.0 / 2.0_f64.sqrt()), "{info}");
 }
 
 #[test]
