@@ -7,7 +7,7 @@ use craft::theme::variant::Tone;
 use craft::ui::contract::{Bind, Entry, Politeness, Show as _};
 use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::pickers::Select;
-use vectorcraft_engine::font_export::{Features, KEY, Letters, collect_spaced, export};
+use vectorcraft_engine::font_export::{Features, KEY, Letters, Style, collect_spaced, export};
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -44,6 +44,10 @@ pub(crate) struct Studio {
     palette_notice: Option<(bool, String)>,
     #[serde(skip)]
     palette_focus: Option<(char, usize, bool)>,
+    #[serde(skip)]
+    instance_weight: Option<u16>,
+    #[serde(skip)]
+    instance_name: String,
     #[serde(skip)]
     editing_set: Option<u8>,
 }
@@ -249,7 +253,8 @@ impl Studio {
             return Ok(());
         }
         letters.check_format(ext)?;
-        let request = PickRequest::save("font").file_name(format!("{}-Regular.{ext}", self.family.trim())).filter("Font", &[ext]);
+        let style = self.features.style.label().replace(' ', "");
+        let request = PickRequest::save("font").file_name(format!("{}-{style}.{ext}", self.family.trim())).filter("Font", &[ext]);
         if app.files_host().files().browser_saves() {
             let bytes = export(&letters, &self.family, &self.pairs, ext)?;
             file_asks::save(app, request, bytes, Owner::Document, |_, _| Ok(serde_json::Value::Null));
@@ -303,140 +308,236 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
     }
     let lang = app.ui_language();
     let tr = |v: &'static str| crate::i18n::tr(lang, v);
+    let uid = s.uid;
     let mut open = true;
     let mut action = None;
     egui::Window::new(tr("Create Font")).open(&mut open).default_width(480.).vscroll(true).show(ctx, |ui| {
-        ui.label(tr("Use closed paths on one artboard per glyph. The artboard width sets the default advance."));
-        ui.label(tr("Name each artboard A, B, U+0043, etc. or enter the characters in order."));
-        let mut changed = false;
-        for (label, field) in
-            [("Family", &mut s.family), ("Characters", &mut s.sequence), ("Kerning (AV -60, To -30)", &mut s.pairs), ("Sample", &mut s.sample)]
-        {
-            ui.horizontal(|ui| {
-                let label = ui.label(tr(label));
-                changed |= ui.text_edit_singleline(field).labelled_by(label.id).changed();
-            });
-        }
-        changed |= ui.add(egui::Slider::new(s.baseline.get_or_insert(800), 0..=1000).text(tr("Baseline from top (1,000 units)"))).changed();
-        changed |= ui.checkbox(&mut s.auto_space, tr("Fit margins to visible outlines")).changed();
-        if s.auto_space {
-            changed |= ui.add(egui::Slider::new(&mut s.margin, 0..=500).text(tr("Margin on each side"))).changed();
-        }
-        ui.horizontal_wrapped(|ui| {
-            ui.add(egui::Slider::new(s.gap.get_or_insert(50), 0..=500).text(tr("Target gap")));
-            if ui.button(tr("Suggest Kerning")).clicked() {
-                action = Some("kern");
+        ui.push_id(uid, |ui| {
+            ui.label(tr("Use closed paths on one artboard per glyph. The artboard width sets the default advance."));
+            ui.label(tr("Name each artboard A, B, U+0043, etc. or enter the characters in order."));
+            let mut changed = false;
+            for (label, field) in
+                [("Family", &mut s.family), ("Characters", &mut s.sequence), ("Kerning (AV -60, To -30)", &mut s.pairs), ("Sample", &mut s.sample)]
+            {
+                ui.horizontal(|ui| {
+                    let label = ui.label(tr(label));
+                    changed |= ui.text_edit_singleline(field).labelled_by(label.id).changed();
+                });
             }
-        });
-        ui.label(tr("Suggestions use the first 80 characters before substitutions and keep existing pairs."));
-        ui.collapsing(tr("OpenType features"), |ui| {
-            ui.label(tr("Map each source and replacement to an artboard. Separate rules with commas."));
-            let f = &mut s.features;
-            for (title, field) in [
-                ("Ligatures (fi=ﬁ)", &mut f.ligatures),
-                ("Alternates (A=BC)", &mut f.alternates),
-                ("Color layers (A=B#FF0000+C#0066FF)", &mut f.layers),
-                ("Weight masters (A=B)", &mut f.weight_masters),
-            ] {
-                let label = ui.label(tr(title));
-                changed |= ui.text_edit_singleline(field).labelled_by(label.id).changed();
-            }
-            if !f.alternates.is_empty() {
-                changed |= ui.add(egui::Slider::new(&mut f.preview_alternate, 0..=32).text(tr("Preview alternate (0 for original)"))).changed();
-            }
-            if !f.weight_masters.is_empty() {
-                ui.label(tr("Match the regular and heavy outlines point for point. Export variable fonts as TTF, WOFF or WOFF2."));
-                changed |= ui.add(egui::Slider::new(&mut f.preview_weight, 400..=900).text(tr("Preview weight"))).changed();
-            }
-            ui.collapsing(tr("Small caps, fractions and contextual alternates"), |ui| {
-                for (caption, rules) in [
-                    ("Small caps (a=ᴀ)", &mut f.small_caps),
-                    ("Fractions (1/2=½)", &mut f.fractions),
-                    ("Contextual alternates (ABA=C)", &mut f.contextual),
-                ] {
-                    let label = ui.label(tr(caption));
-                    changed |= ui.text_edit_singleline(rules).labelled_by(label.id).changed();
-                }
-                let number = s.editing_set.get_or_insert(1);
-                let label = ui.label(tr("Stylistic set"));
-                ui.add(egui::DragValue::new(number).range(1..=20)).labelled_by(label.id);
-                let mut rules = f.stylistic_sets.get(number).cloned().unwrap_or_default();
-                let label = ui.label(tr("Replacements (A=B)"));
-                let editor = ui.push_id((s.uid, *number), |ui| ui.text_edit_singleline(&mut rules).labelled_by(label.id));
-                if editor.inner.changed() {
-                    if rules.trim().is_empty() {
-                        f.stylistic_sets.remove(number);
-                    } else {
-                        f.stylistic_sets.insert(*number, rules);
+            changed |= ui.add(egui::Slider::new(s.baseline.get_or_insert(800), 0..=1000).text(tr("Baseline from top (1,000 units)"))).changed();
+            ui.collapsing(tr("Family style"), |ui| {
+                let entries = [Style::Regular, Style::Italic, Style::Bold, Style::BoldItalic].map(|style| Entry::new(style, tr(style.label())));
+                let style = Select::new(tr("Style"), Bind::given(s.features.style), &entries)
+                    .show(ui)
+                    .events
+                    .committed()
+                    .copied()
+                    .unwrap_or(s.features.style);
+                if style != s.features.style {
+                    s.features.style = style;
+                    if matches!(style, Style::Regular | Style::Bold) {
+                        s.features.italic_angle = 0;
                     }
                     changed = true;
                 }
-                let mut tags =
-                    vec![("smcp".to_owned(), tr("Preview small caps").to_owned()), ("frac".to_owned(), tr("Preview fractions").to_owned())];
-                tags.push((format!("ss{number:02}"), tr("Preview this stylistic set").to_owned()));
-                for (tag, label) in tags {
-                    let mut active = f.preview_features.contains(&tag);
-                    if ui.checkbox(&mut active, label).changed() {
-                        if active {
-                            f.preview_features.push(tag);
+                if matches!(style, Style::Italic | Style::BoldItalic) {
+                    ui.horizontal(|ui| {
+                        let label = ui.label(tr("Italic angle in degrees"));
+                        changed |= ui.add(egui::DragValue::new(&mut s.features.italic_angle).range(-45..=45)).labelled_by(label.id).changed();
+                    });
+                }
+                if !s.features.weight_masters.is_empty() || !s.features.intermediate_masters.is_empty() {
+                    ui.label(tr("Named weight instances"));
+                    let weight = s.instance_weight.get_or_insert(700);
+                    ui.horizontal(|ui| {
+                        let weight_label = ui.label(tr("Weight"));
+                        ui.add(egui::DragValue::new(weight).range(401..=900)).labelled_by(weight_label.id);
+                        let name_label = ui.label(tr("Style name"));
+                        ui.push_id((s.uid, "instance-name"), |ui| {
+                            ui.text_edit_singleline(&mut s.instance_name).labelled_by(name_label.id);
+                        });
+                        if ui.add_enabled(!s.instance_name.trim().is_empty(), egui::Button::new(tr("Set instance"))).clicked() {
+                            s.features.weight_instances.insert(*weight, s.instance_name.trim().to_owned());
+                            changed = true;
+                        }
+                    });
+                    if (401..900).contains(weight) {
+                        let mut rules = s.features.intermediate_masters.get(weight).cloned().unwrap_or_default();
+                        let label = ui.label(tr("Intermediate master rules at this weight (A=B)"));
+                        let editor = ui.push_id((s.uid, *weight), |ui| ui.text_edit_singleline(&mut rules).labelled_by(label.id));
+                        if editor.inner.changed() {
+                            if rules.trim().is_empty() {
+                                s.features.intermediate_masters.remove(weight);
+                            } else {
+                                s.features.intermediate_masters.insert(*weight, rules);
+                            }
+                            changed = true;
+                        }
+                    }
+                }
+                let mut remove = None;
+                for (weight, name) in &s.features.weight_instances {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{weight} {name}"));
+                        if ui.button(format!("{} {weight} {name}", tr("Remove instance"))).clicked() {
+                            remove = Some(*weight);
+                        }
+                    });
+                }
+                if let Some(weight) = remove {
+                    s.features.weight_instances.remove(&weight);
+                    changed = true;
+                }
+                let mut remove_master = None;
+                for (weight, rules) in &s.features.intermediate_masters {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{weight} {rules}"));
+                        if ui.button(format!("{} {weight}", tr("Remove master"))).clicked() {
+                            remove_master = Some(*weight);
+                        }
+                    });
+                }
+                if let Some(weight) = remove_master {
+                    s.features.intermediate_masters.remove(&weight);
+                    changed = true;
+                }
+                changed |= ui.checkbox(&mut s.features.width_axis, tr("Width axis")).changed();
+                if s.features.width_axis {
+                    changed |= ui.add(egui::Slider::new(&mut s.features.preview_width, 75..=100).text(tr("Preview width (%)"))).changed();
+                }
+                let upright = matches!(s.features.style, Style::Regular | Style::Bold);
+                changed |=
+                    ui.add_enabled(upright || s.features.slant_axis, egui::Checkbox::new(&mut s.features.slant_axis, tr("Slant axis"))).changed();
+                if !upright {
+                    ui.label(tr("The slant axis requires upright base outlines."));
+                }
+                if s.features.slant_axis {
+                    changed |= ui.add(egui::Slider::new(&mut s.features.preview_slant, -12..=0).text(tr("Preview slant (degrees)"))).changed();
+                }
+            });
+            changed |= ui.checkbox(&mut s.auto_space, tr("Fit margins to visible outlines")).changed();
+            if s.auto_space {
+                changed |= ui.add(egui::Slider::new(&mut s.margin, 0..=500).text(tr("Margin on each side"))).changed();
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.add(egui::Slider::new(s.gap.get_or_insert(50), 0..=500).text(tr("Target gap")));
+                if ui.button(tr("Suggest Kerning")).clicked() {
+                    action = Some("kern");
+                }
+            });
+            ui.label(tr("Suggestions use the first 80 characters before substitutions and keep existing pairs."));
+            ui.collapsing(tr("OpenType features"), |ui| {
+                ui.label(tr("Map each source and replacement to an artboard. Separate rules with commas."));
+                let f = &mut s.features;
+                for (title, field) in [
+                    ("Ligatures (fi=ﬁ)", &mut f.ligatures),
+                    ("Alternates (A=BC)", &mut f.alternates),
+                    ("Color layers (A=B#FF0000+C#0066FF)", &mut f.layers),
+                    ("Weight masters (A=B)", &mut f.weight_masters),
+                ] {
+                    let label = ui.label(tr(title));
+                    changed |= ui.text_edit_singleline(field).labelled_by(label.id).changed();
+                }
+                if !f.alternates.is_empty() {
+                    changed |= ui.add(egui::Slider::new(&mut f.preview_alternate, 0..=32).text(tr("Preview alternate (0 for original)"))).changed();
+                }
+                if !f.weight_masters.is_empty() {
+                    ui.label(tr("Match the regular and heavy outlines point for point. Export variable fonts as TTF, WOFF or WOFF2."));
+                    changed |= ui.add(egui::Slider::new(&mut f.preview_weight, 400..=900).text(tr("Preview weight"))).changed();
+                }
+                ui.collapsing(tr("Small caps, fractions and contextual alternates"), |ui| {
+                    for (caption, rules) in [
+                        ("Small caps (a=ᴀ)", &mut f.small_caps),
+                        ("Fractions (1/2=½)", &mut f.fractions),
+                        ("Contextual alternates (ABA=C)", &mut f.contextual),
+                    ] {
+                        let label = ui.label(tr(caption));
+                        changed |= ui.text_edit_singleline(rules).labelled_by(label.id).changed();
+                    }
+                    let number = s.editing_set.get_or_insert(1);
+                    let label = ui.label(tr("Stylistic set"));
+                    ui.add(egui::DragValue::new(number).range(1..=20)).labelled_by(label.id);
+                    let mut rules = f.stylistic_sets.get(number).cloned().unwrap_or_default();
+                    let label = ui.label(tr("Replacements (A=B)"));
+                    let editor = ui.push_id((s.uid, *number), |ui| ui.text_edit_singleline(&mut rules).labelled_by(label.id));
+                    if editor.inner.changed() {
+                        if rules.trim().is_empty() {
+                            f.stylistic_sets.remove(number);
                         } else {
-                            f.preview_features.retain(|value| value != &tag);
+                            f.stylistic_sets.insert(*number, rules);
                         }
                         changed = true;
                     }
+                    let mut tags =
+                        vec![("smcp".to_owned(), tr("Preview small caps").to_owned()), ("frac".to_owned(), tr("Preview fractions").to_owned())];
+                    tags.push((format!("ss{number:02}"), tr("Preview this stylistic set").to_owned()));
+                    for (tag, label) in tags {
+                        let mut active = f.preview_features.contains(&tag);
+                        if ui.checkbox(&mut active, label).changed() {
+                            if active {
+                                f.preview_features.push(tag);
+                            } else {
+                                f.preview_features.retain(|value| value != &tag);
+                            }
+                            changed = true;
+                        }
+                    }
+                });
+                changed |= edit_palettes(ui, &mut s, lang);
+            });
+            if changed {
+                s.suggestion = None;
+                s.preview = None;
+                s.error.clear();
+                s.mapped.clear();
+            }
+            ui.horizontal(|ui| {
+                if ui.button(tr("Save Settings")).clicked() {
+                    action = Some("settings");
+                }
+                if ui.button(tr("Preview")).clicked() {
+                    action = Some("");
                 }
             });
-            changed |= edit_palettes(ui, &mut s, lang);
-        });
-        if changed {
-            s.suggestion = None;
-            s.preview = None;
-            s.error.clear();
-            s.mapped.clear();
-        }
-        ui.horizontal(|ui| {
-            if ui.button(tr("Save Settings")).clicked() {
-                action = Some("settings");
-            }
-            if ui.button(tr("Preview")).clicked() {
-                action = Some("");
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.label(tr("Export"));
-            for ext in ["ttf", "otf", "woff", "woff2", "svg", "ufoz"] {
-                if ui.button(ext.to_ascii_uppercase()).clicked() {
-                    action = Some(ext);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(tr("Export"));
+                for ext in ["ttf", "otf", "woff", "woff2", "svg", "ufoz"] {
+                    if ui.button(ext.to_ascii_uppercase()).clicked() {
+                        action = Some(ext);
+                    }
                 }
+            });
+            if !s.mapped.is_empty() {
+                ui.label(&s.mapped);
+            }
+            if let Some(image) = &s.preview {
+                ui.label(tr("The preview shows up to 80 characters and clips text at the right edge."));
+                let texture = ctx.load_texture_cached("font-proof", egui::Id::unique("font-proof"), image.clone(), egui::TextureOptions::LINEAR);
+                let sample = if s.sample.is_empty() { &s.mapped } else { &s.sample };
+                let alt = format!("{} {}", tr("Font preview"), sample.chars().take(80).collect::<String>());
+                ui.add(egui::Image::new((texture.id(), egui::vec2(420., 90.))).alt_text(alt));
+            }
+            if let Some((added, missing, full)) = &s.suggestion {
+                let status = if *full {
+                    tr("The list contains the maximum of 10,920 kerning pairs.")
+                } else if *added {
+                    tr("The editor added kerning pairs.")
+                } else {
+                    tr("The editor found no new kerning pairs.")
+                };
+                let message = if missing.is_empty() {
+                    status.to_string()
+                } else {
+                    format!("{status} {} {missing}", tr("The editor skipped unmapped characters."))
+                };
+                Notice::new(Tone::Good, message).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+            }
+            if !s.error.is_empty() {
+                let (key, detail) = s.error.split_once('\n').unwrap_or((&s.error, ""));
+                let message = format!("{} {detail}", crate::i18n::tr(lang, key));
+                Notice::new(Tone::Bad, message).layout(NoticeLayout::Inline).announce(Politeness::Assertive).show(ui);
             }
         });
-        if !s.mapped.is_empty() {
-            ui.label(&s.mapped);
-        }
-        if let Some(image) = &s.preview {
-            ui.label(tr("The preview shows up to 80 characters and clips text at the right edge."));
-            let texture = ctx.load_texture_cached("font-proof", egui::Id::unique("font-proof"), image.clone(), egui::TextureOptions::LINEAR);
-            let sample = if s.sample.is_empty() { &s.mapped } else { &s.sample };
-            let alt = format!("{} {}", tr("Font preview"), sample.chars().take(80).collect::<String>());
-            ui.add(egui::Image::new((texture.id(), egui::vec2(420., 90.))).alt_text(alt));
-        }
-        if let Some((added, missing, full)) = &s.suggestion {
-            let status = if *full {
-                tr("The list contains the maximum of 10,920 kerning pairs.")
-            } else if *added {
-                tr("The editor added kerning pairs.")
-            } else {
-                tr("The editor found no new kerning pairs.")
-            };
-            let message =
-                if missing.is_empty() { status.to_string() } else { format!("{status} {} {missing}", tr("The editor skipped unmapped characters.")) };
-            Notice::new(Tone::Good, message).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
-        }
-        if !s.error.is_empty() {
-            let (key, detail) = s.error.split_once('\n').unwrap_or((&s.error, ""));
-            let message = format!("{} {detail}", crate::i18n::tr(lang, key));
-            Notice::new(Tone::Bad, message).layout(NoticeLayout::Inline).announce(Politeness::Assertive).show(ui);
-        }
     });
     if let Some(ext) = action {
         s.error.clear();
@@ -497,5 +598,58 @@ mod tests {
         doc.artboards.push(doc.artboards[0].clone());
         assert!(collect(&doc, "", 800).is_err());
         Ok(())
+    }
+    /// Switching documents clears keyboard focus from Create Font controls.
+    #[test]
+    fn a_control_focused_in_one_document_is_not_focused_in_another() {
+        use crate::tests::panel_harness::Panel;
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        for name in ["One", "Two"] {
+            app.run("file.new", serde_json::json!({"width": 300, "height": 500, "name": name})).unwrap();
+        }
+        app.session.set_active(0);
+        let uid = app.session.active().map(|st| st.uid);
+        let features = Features { ligatures: "f=g".into(), small_caps: "a=b".into(), ..Default::default() };
+        app.ui.font_studio = Some(Studio { open: true, uid, family: "Proof".into(), features, ..Default::default() });
+        let mut panel = Panel::showing(app, |app, ui| show(app, ui.ctx()));
+        panel.room(egui::vec2(800., 1600.));
+        let edge = panel.rect("Resize window bottom edge");
+        panel.drag_to("Resize window bottom edge", egui::pos2(edge.center().x, 1500.), egui::Modifiers::NONE);
+        panel.focus("Fit margins to visible outlines");
+        assert!(panel.ctx().memory(|m| m.focused()).is_some(), "the fit margins checkbox takes the focus");
+        panel.app().session.set_active(1);
+        panel.frame();
+        panel.frame();
+        assert_eq!(panel.ctx().memory(|m| m.focused()), None, "the focus of the fit margins checkbox carries over to the other document");
+        // Open the sections in both documents, so each nested field is on screen in the other document too.
+        let sections = [("OpenType features", "Ligatures (fi=ﬁ)"), ("Small caps, fractions and contextual alternates", "Small caps (a=ᴀ)")];
+        let shown = |panel: &Panel, label: &str| panel.texts().iter().any(|(text, _)| text == label);
+        for doc in [1, 0] {
+            panel.app().session.set_active(doc);
+            panel.frame();
+            for (section, field) in sections {
+                if !shown(&panel, field) {
+                    panel.click(section);
+                    panel.advance(1.);
+                    panel.frame();
+                }
+                assert!(shown(&panel, field), "document {doc} shows the {field} field");
+            }
+        }
+        for value in ["Proof", "f=g", "a=b"] {
+            let field = panel.rect_role_with_value(craft::ui::contract::Role::TEXT_INPUT, value);
+            panel.click_at(field.center());
+            assert!(panel.ctx().memory(|m| m.focused()).is_some(), "the field showing {value} takes the focus");
+            panel.app().session.set_active(1);
+            panel.frame();
+            panel.frame();
+            for (_, field) in sections {
+                assert!(shown(&panel, field), "the other document shows the {field} field");
+            }
+            assert_eq!(panel.ctx().memory(|m| m.focused()), None, "the focus of the field showing {value} carries over to the other document");
+            panel.app().session.set_active(0);
+            panel.frame();
+        }
     }
 }
