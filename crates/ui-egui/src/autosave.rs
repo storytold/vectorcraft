@@ -80,6 +80,8 @@ fn busy(app: &VectorcraftApp) -> bool {
         || app.ui.recording.is_some()
         || app.session.plugin_calls_open()
         || app.dialog_has_keys()
+        // An earlier automatic save still compares its file: a new one would drop its hold.
+        || started(app).is_some()
         || app.session.active().is_some_and(|st| {
             st.interaction.as_ref().is_some_and(|it| it.label != "Typing")
                 || st.undo_group.is_some()

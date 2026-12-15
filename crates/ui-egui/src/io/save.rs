@@ -380,8 +380,9 @@ pub(crate) fn checks_pending(app: &VectorcraftApp) -> bool {
 /// ([`VectorcraftApp::dialog_has_keys`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn held(app: &VectorcraftApp, uid: u64) -> bool {
-    // An automatic save never brings its document to the front: it waits until the user does.
-    if crate::autosave::started(app) == Some(uid) && app.session.active().map(|d| d.uid) != Some(uid) {
+    // An automatic save never brings its document to the front: it waits until the user does. Nor
+    // does it become a step of an action recording started while its file was compared.
+    if crate::autosave::started(app) == Some(uid) && (app.session.active().map(|d| d.uid) != Some(uid) || app.ui.recording.is_some()) {
         return true;
     }
     if app.session.documents().iter().any(|d| d.uid == uid && d.interaction.as_ref().is_some_and(|it| it.label != "Typing")) {
