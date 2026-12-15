@@ -858,12 +858,14 @@ fn undo(s: &mut Session, _: &Value) -> Result<Value> {
     let paints = e.color_mode_paints.clone();
     turned.color_mode_paints = e.color_mode_paints;
     turned.gradient_marks = restored.map(|step| marks.undoing(step));
-    // Stamps at or above the restored allocation counter belong to the snapshot Redo keeps.
-    turned.svg_source_targets = st.svg_source_targets.split_off(&NodeId(st.doc.peek_next_id())).into_iter().collect();
+    // Move ordinary stamps for IDs the restored allocator can give to a new object.
+    let previous_next_id = turned.doc.peek_next_id();
+    let next_id = st.doc.peek_next_id();
+    turned.svg_source_targets = st.svg_source_targets.extract_if(NodeId(next_id).., |node, _| node.0 < previous_next_id).collect();
     turned.recost_paints();
     st.history.redo.push(turned);
     st.history.trim();
-    st.note_history_restore();
+    st.note_history_restore(previous_next_id);
     st.revision += 1;
     st.selection.prune(&st.doc);
     // Guides locked and slices locked or hidden since the step was made stay deselected.
@@ -924,10 +926,11 @@ fn redo(s: &mut Session, _: &Value) -> Result<Value> {
     turned.color_mode_paints = e.color_mode_paints;
     turned.gradient_marks = restored.map(|step| step.redoing(marks));
     st.svg_source_targets.extend(e.svg_source_targets);
+    let previous_next_id = turned.doc.peek_next_id();
     turned.recost_paints();
     st.history.undo.push(turned);
     st.history.trim();
-    st.note_history_restore();
+    st.note_history_restore(previous_next_id);
     st.revision += 1;
     st.selection.prune(&st.doc);
     crate::deselect_hidden(&menu, &st.doc, &mut st.selection);

@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use vectorcraft_doc::{NodeId, NodeKind};
+use vectorcraft_doc::{Document, NodeId, NodeKind};
 use vectorcraft_svg::source::{MAX_BYTES, Projection, SourceChanges, SourceEdit, SourcePatch, changes_with_ids, project, replay_draft, retain_ids};
 
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc};
@@ -45,7 +45,11 @@ fn encode(st: &crate::DocState, cmd: &str) -> Result<Projection> {
     let params = json!({"svg":{"images":"link"}});
     super::fileio::check_linked_scripts(cmd, "svg", st, &params)?;
     super::fileio::check_svg_source_images(cmd, st)?;
-    let projection = project(&st.doc);
+    checked_projection(&st.doc, cmd)
+}
+
+fn checked_projection(doc: &Document, cmd: &str) -> Result<Projection> {
+    let projection = project(doc);
     if projection.source.len() > MAX_BYTES {
         return Err(bad(cmd, "SVG Source is limited to 1 MiB"));
     }
@@ -147,30 +151,34 @@ fn apply_changes(s: &mut Session, old: &Projection, edits: Vec<SourceEdit>, ids:
     }
     let count = edits.len();
     drop(editable);
-    s.edit("Edit SVG Source", |doc, selection| {
-        for edit in edits {
-            let node = doc.node_mut(edit.node).ok_or_else(|| bad(EDIT, "An edited object disappeared"))?;
-            if let Some(path) = edit.path {
-                let slot = node.path_data_mut().ok_or_else(|| bad(EDIT, "The edited object is not a path"))?;
-                *slot = path.path;
-                selection.select_path_whole(edit.node);
-            }
-            if edit.id.is_some() || edit.class.is_some() {
-                let mut extras = node.extras_mut();
-                let attributes = extras.attrs.get_or_insert_with(Default::default);
-                if let Some(id) = edit.id {
-                    attributes.svg_id = Some(id);
+    s.edit_validated(
+        "Edit SVG Source",
+        |doc, selection| {
+            for edit in edits {
+                let node = doc.node_mut(edit.node).ok_or_else(|| bad(EDIT, "An edited object disappeared"))?;
+                if let Some(path) = edit.path {
+                    let slot = node.path_data_mut().ok_or_else(|| bad(EDIT, "The edited object is not a path"))?;
+                    *slot = path.path;
+                    selection.select_path_whole(edit.node);
                 }
-                if let Some(classes) = edit.class {
-                    attributes.classes = classes;
+                if edit.id.is_some() || edit.class.is_some() {
+                    let mut extras = node.extras_mut();
+                    let attributes = extras.attrs.get_or_insert_with(Default::default);
+                    if let Some(id) = edit.id {
+                        attributes.svg_id = Some(id);
+                    }
+                    if let Some(classes) = edit.class {
+                        attributes.classes = classes;
+                    }
                 }
             }
-        }
-        if let Some(ids) = &ids {
-            retain_ids(doc, ids, &old.assigned_ids).map_err(|error| bad(EDIT, error))?;
-        }
-        Ok(())
-    })?;
+            if let Some(ids) = &ids {
+                retain_ids(doc, ids, &old.assigned_ids).map_err(|error| bad(EDIT, error))?;
+            }
+            Ok(())
+        },
+        |doc| checked_projection(doc, EDIT).map(drop),
+    )?;
     Ok(json!({"changed":count}))
 }
 
@@ -276,6 +284,12 @@ mod tests {
         assert_eq!(session.execute(command, params).unwrap()["changed"], 0);
         session.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(session.execute(command, params).unwrap()["changed"], 1);
+
+        session.execute("edit.clear", &json!({"ids":[id.0]})).unwrap();
+        session.execute("path.create", &json!({"d":"M10 10 L50 10"})).unwrap();
+        session.execute("edit.undo", &json!({})).unwrap();
+        session.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(session.execute(command, params).unwrap()["changed"], 0, "undo restored the original object");
         assert_eq!(session.execute(QUERY, &json!({})).unwrap()["source"], committed["source"]);
     }
 
@@ -399,6 +413,38 @@ mod tests {
         assert_eq!(session.execute(command, params).unwrap()["changed"], 1);
         let after = session.execute(QUERY, &json!({})).unwrap();
         assert!(marked_element(after["source"].as_str().unwrap(), id).contains("M10 10 L70 10"));
+    }
+
+    #[test]
+    fn svg_source_action_preserves_a_reserved_node_id_through_history() {
+        let mut fixture = editing_session();
+        let path = add_named_path(&mut fixture, "Shape", None);
+        let mut doc = (*fixture.doc().unwrap().doc).clone();
+        let id = NodeId(u64::MAX);
+        doc.node_mut(path).unwrap().id = id;
+        doc.fix_next_id();
+        assert!(id.0 > doc.peek_next_id());
+        let mut session = Session::new();
+        session.add_document(doc, None);
+        let original = session.execute(QUERY, &json!({})).unwrap();
+        let source = original["source"].as_str().unwrap();
+        assert!(marked_element(source, id).contains("id=\"Shape\""));
+        let start = session.journal.len();
+        let draft = source.replace("id=\"Shape\"", "id=\"Edited\"");
+        assert_eq!(apply_source(&mut session, &original, draft)["changed"], 1);
+        let action = session.journal_for_action(start);
+        let [(command, params)] = action.as_slice() else { panic!("expected one recorded edit") };
+
+        session.execute("edit.undo", &json!({})).unwrap();
+        session.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(session.execute(command, params).unwrap()["changed"], 0);
+        session.execute("edit.undo", &json!({})).unwrap();
+        session.begin_undo_group();
+        session.execute("path.create", &json!({"d":"M10 20 L50 20"})).unwrap();
+        assert_eq!(session.execute(command, params).unwrap()["changed"], 1);
+        session.end_undo_group(true);
+        assert!(marked_element(session.execute(QUERY, &json!({})).unwrap()["source"].as_str().unwrap(), id).contains("id=\"Shape\""));
+        assert_eq!(session.execute(command, params).unwrap()["changed"], 1);
     }
 
     #[test]
@@ -601,12 +647,50 @@ mod tests {
         let [(command, params)] = action.as_slice() else { panic!("expected exactly one recorded SVG Source edit") };
         session.execute("edit.undo", &json!({})).unwrap();
         session.execute("edit.undo", &json!({})).unwrap();
+        session.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(session.execute(command, params).unwrap()["changed"], 1, "redo restored the original object");
+        session.execute("edit.undo", &json!({})).unwrap();
+        session.execute("edit.undo", &json!({})).unwrap();
         let replacement = session.execute("path.create", &path).unwrap();
         assert_eq!(replacement["id"], made["id"], "the replacement deliberately reuses the same numeric ID");
         let before = session.execute(QUERY, &json!({})).unwrap();
         let result = session.execute(command, params);
         assert!(result.is_err_and(|error| error.to_string().contains("A recorded SVG Source object is missing")));
         assert_eq!(session.execute(QUERY, &json!({})).unwrap(), before);
+    }
+
+    #[test]
+    fn recorded_svg_edit_rejects_an_oversized_global_edit_result() {
+        let mut session = editing_session();
+        session.execute("path.create", &json!({"d":"M10 30 L50 30"})).unwrap();
+        session.execute("path.create", &json!({"d":"M10 10 L50 10"})).unwrap();
+        let original = session.execute(QUERY, &json!({})).unwrap();
+        // One expanded path fits in SVG Source. Two copies from Global Edit exceed the limit.
+        let long_path = format!("M10 10 L50 10 L1000000.25 1000000.25 {}", "h1 v1 h-1 v-1 ".repeat(7_500));
+        let draft = original["source"].as_str().unwrap().replace("M10 10 L50 10", &long_path);
+        let start = session.journal.len();
+        assert_eq!(apply_source(&mut session, &original, draft)["changed"], 1);
+        let action = session.journal_for_action(start);
+        let [(command, params)] = action.as_slice() else { panic!("expected one recorded edit") };
+        session.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(session.execute("select.globalEdit", &json!({})).unwrap()["count"], 2);
+        let before = session.execute(QUERY, &json!({})).unwrap();
+        let st = session.doc().unwrap();
+        let history = (st.history.undo.len(), st.history.redo.len());
+        let selection = st.selection.clone();
+        let journal = session.journal.len();
+        let result = session.execute(command, params);
+        assert!(matches!(result, Err(error) if error.to_string().contains("1 MiB")));
+        assert_eq!(session.execute(QUERY, &json!({})).unwrap(), before);
+        let st = session.doc().unwrap();
+        assert_eq!((st.history.undo.len(), st.history.redo.len()), history);
+        assert_eq!(st.selection, selection);
+        assert_eq!(session.journal.len(), journal);
+
+        session.execute("select.globalEdit", &json!({})).unwrap();
+        assert_eq!(session.execute(command, params).unwrap()["changed"], 1);
+        let after = session.execute(QUERY, &json!({})).unwrap();
+        assert!(after["source"].as_str().unwrap().contains("M10 30 L50 30"));
     }
 
     #[test]

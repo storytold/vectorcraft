@@ -152,13 +152,23 @@ impl Session {
         to: &str,
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
     ) -> Result<T> {
-        self.revealing(|s| s.edit_unwatched(label, Some((from, to)), true, &[], f))
+        self.revealing(|s| s.edit_unwatched(label, Some((from, to)), true, &[], f, |_| Ok(())))
     }
 
     /// Run `f` on a mutable copy of the active document. Outside an interaction this records one
     /// undo step labelled `label`; inside one it just mutates (the interaction commits later).
     pub fn edit<T>(&mut self, label: &str, f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>) -> Result<T> {
-        self.revealing(|s| s.edit_unwatched(label, None, true, &[], f))
+        self.edit_validated(label, f, |_| Ok(()))
+    }
+
+    /// Like [`Self::edit`], with a check on the final document before it enters history.
+    pub(crate) fn edit_validated<T>(
+        &mut self,
+        label: &str,
+        f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
+        validate: impl FnOnce(&Document) -> Result<()>,
+    ) -> Result<T> {
+        self.revealing(|s| s.edit_unwatched(label, None, true, &[], f, validate))
     }
 
     /// [`Session::edit`], with Global Edit passing the change on from the selection `f` leaves only,
@@ -171,7 +181,7 @@ impl Session {
         check_ids: &[NodeId],
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
     ) -> Result<T> {
-        self.revealing(|s| s.edit_unwatched(label, None, false, check_ids, f))
+        self.revealing(|s| s.edit_unwatched(label, None, false, check_ids, f, |_| Ok(())))
     }
 
     fn edit_unwatched<T>(
@@ -181,6 +191,7 @@ impl Session {
         propagate_from_before: bool,
         check_ids: &[NodeId],
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
+        validate: impl FnOnce(&Document) -> Result<()>,
     ) -> Result<T> {
         if self.script_running() {
             return Err(EngineError::Busy);
@@ -321,14 +332,16 @@ impl Session {
                     if !st.doc.variables.bindings.is_empty() {
                         Arc::make_mut(&mut st.doc).prune_variable_bindings();
                     }
-                    st.inline_resolved = resolved;
                     if let Err(e) = synced_art {
                         Err(e)
                     } else if st.doc.too_deep(Some(&before)) {
                         // Deeper trees overflow the stack of what walks them.
                         Err(EngineError::Other(TOO_DEEP.into()))
                     } else if doc_sane(&st.doc, &st.selection) && objects_in_range(&st.doc, &spread) && objects_in_range(&st.doc, check_ids) {
-                        Ok(v)
+                        validate(&st.doc).map(|()| {
+                            st.inline_resolved = resolved;
+                            v
+                        })
                     } else {
                         Err(EngineError::Other("result would exceed the canvas (coordinates out of range)".into()))
                     }

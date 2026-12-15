@@ -277,6 +277,16 @@ fn options_at(cmd: &str, doc: &Document, p: &Value, now: Option<i64>) -> Result<
     })
 }
 
+pub(super) fn check_save_options(cmd: &str, doc: &Document, p: &Value) -> Result<()> {
+    if super::encode::use_artboards(cmd, p)? == Some(false) {
+        // The encoder derives its page from the art's bounds and ignores the artboard selection.
+        settings(cmd, p)?;
+        return Ok(());
+    }
+    let options = options_at(cmd, doc, p, None)?;
+    vectorcraft_pdf::check_page_sizes(doc, &options).map_err(|e| pdf_error(cmd, e))
+}
+
 /// Why a PDF of some artboards carries no editing data.
 pub const EDITING_NEEDS_EVERY_ARTBOARD: &str =
     "Preserve editing was left out: it needs a PDF of every artboard, in order (reopened, this one would show the others too)";

@@ -178,7 +178,7 @@ impl Session {
                 st.sync_new_art();
                 cmd::globaledit::follow_history(st);
                 st.drop_stale_variables_highlight();
-                st.note_history_restore();
+                st.note_history_restore(undone.peek_next_id());
                 swatches_restored.push((st.uid, e.swatch_edits));
                 st.revision += 1;
                 // The journal drops only the canceled groups' own entries and keeps the ones made in other documents meanwhile.
@@ -478,7 +478,7 @@ impl Session {
         deselect_hidden(&menu, &st.doc, &mut st.selection);
         st.history.recost_last(&st.doc);
         if !Arc::ptr_eq(&undone, &st.doc) {
-            st.note_history_restore();
+            st.note_history_restore(undone.peek_next_id());
         }
         st.revision += 1;
         if discarded_preview {

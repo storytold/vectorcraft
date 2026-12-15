@@ -35,22 +35,31 @@ impl Draft {
 }
 
 impl Editor {
+    pub(crate) fn retain_documents(&mut self, documents: &[vectorcraft_engine::DocState]) {
+        let open = |uid| documents.iter().any(|doc| doc.uid == uid);
+        self.parked.retain(|uid, _| open(*uid));
+        if self.current.key.is_some_and(|(owner, _)| !open(owner)) {
+            self.current = Draft::default();
+        }
+    }
+
     pub(crate) fn dirty_for(&self, uid: u64) -> bool {
         let draft = if self.current.key.is_some_and(|(owner, _)| owner == uid) { Some(&self.current) } else { self.parked.get(&uid) };
         draft.is_some_and(Draft::dirty)
     }
 
     fn show_document(&mut self, uid: u64, documents: &[vectorcraft_engine::DocState]) {
-        self.parked.retain(|uid, _| documents.iter().any(|doc| doc.uid == *uid));
-        if let Some((previous, _)) = self.current.key
-            && previous != uid
+        self.retain_documents(documents);
+        if self.current.key.is_some_and(|(owner, _)| owner == uid) {
+            return;
+        }
+        let restored = self.parked.remove(&uid).unwrap_or_default();
+        let leaving = std::mem::replace(&mut self.current, restored);
+        // A clean projection can be regenerated. Keep unsaved text for open documents.
+        if leaving.dirty()
+            && let Some((previous, _)) = leaving.key
         {
-            let restored = self.parked.remove(&uid).unwrap_or_default();
-            let leaving = std::mem::replace(&mut self.current, restored);
-            // A clean projection can be regenerated. Keep unsaved text only for open documents.
-            if leaving.dirty() && documents.iter().any(|doc| doc.uid == previous) {
-                self.parked.insert(previous, leaving);
-            }
+            self.parked.insert(previous, leaving);
         }
     }
 }
@@ -275,6 +284,20 @@ mod tests {
     }
 
     #[test]
+    fn svg_source_close_all_releases_a_clean_projection() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width":120,"height":100})).unwrap();
+        let key = app.session.active().map(|doc| (doc.uid, doc.revision)).unwrap();
+        let mut draft = Draft::default();
+        load(&mut app, &mut draft, key);
+        assert!(!draft.source.is_empty());
+        app.ui.svg_source_editor.current = draft;
+        app.run("file.closeAll", json!({})).unwrap();
+        assert!(app.session.documents().is_empty());
+        assert!(app.ui.svg_source_editor.current.source.is_empty());
+    }
+
+    #[test]
     fn svg_source_save_applies_pending_draft_without_drawing_the_panel() {
         let mut session = Session::new();
         session.execute("file.new", &json!({"width": 120, "height": 100})).unwrap();
@@ -358,7 +381,10 @@ mod tests {
             ("document.save", json!({"path":path,"precision":99})),
             ("file.saveAs", json!({"path":path,"options":{"precision":99}})),
         ] {
-            assert!(app.run(id, bad.clone()).is_err(), "{id} {bad}");
+            app.status("Previous status");
+            let error = app.run(id, bad.clone()).unwrap_err();
+            assert_ne!(app.ui.status, "Previous status", "{id} {error}");
+            assert!(app.ui.status.contains("precision") || app.ui.status == error, "{}", app.ui.status);
             assert!(!path.exists());
             assert_eq!(app.session.active().unwrap().revision, revision, "{bad} applied the draft");
             assert_eq!(app.session.journal.len(), journal);
@@ -368,6 +394,124 @@ mod tests {
         assert!(crate::io::notes_of(&reply).is_empty(), "{reply}");
         let saved = vectorcraft_format::load(&std::fs::read(path).unwrap()).unwrap();
         assert!(vectorcraft_svg::source::project(&saved).source.contains("L70 10"));
+    }
+
+    #[test]
+    fn svg_source_save_checks_svg_options_before_applying_a_draft() {
+        for command in ["document.save", "file.saveAs"] {
+            let mut app = VectorcraftApp::new(Session::new(), Default::default());
+            app.run("file.new", json!({"width":120,"height":100})).unwrap();
+            app.run("artboard.new", json!({"x":200,"y":0,"width":120,"height":100})).unwrap();
+            app.run("path.create", json!({"d":"M10 10 L50 10"})).unwrap();
+            app.session.prefs.background_save = false;
+            app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|error| error.to_string())));
+            stage_draft_for_test(&mut app, |source| source.replace("L50 10", "L70 10"));
+            let doc = app.session.active().unwrap();
+            let (uid, revision) = (doc.uid, doc.revision);
+            let dir = vectorcraft_testkit::TempDir::new("source-svg-options");
+            let path = dir.join("drawing.svg");
+            for (options, message) in [
+                (json!({"artboard":99}), "no artboard 99"),
+                (json!({"decimals":99}), "decimal"),
+                (json!({"artboards":[0,1]}), "Save writes one artboard"),
+            ] {
+                let error = app.run(command, json!({"path":path,"options":options})).unwrap_err();
+                assert!(error.contains(message), "{error}");
+                assert!(!path.exists());
+                assert_eq!(app.session.active().unwrap().revision, revision);
+                assert!(app.ui.svg_source_editor.dirty_for(uid));
+            }
+            app.run(command, json!({"path":path,"options":{"artboard":0}})).unwrap();
+            let svg = std::fs::read_to_string(path).unwrap();
+            let saved = vectorcraft_svg::import(&svg).unwrap();
+            assert!(vectorcraft_svg::source::project(&saved).source.contains("L70 10"), "{svg}");
+            assert!(!app.ui.svg_source_editor.dirty_for(uid));
+        }
+    }
+
+    #[test]
+    fn svg_source_save_checks_pdf_and_eps_options_before_applying_a_draft() {
+        for (suffix, good, bad, message) in [
+            ("pdf", json!({"useArtboards":false,"artboard":99}), json!({"useArtboards":true,"artboard":99}), "no artboard 99"),
+            ("eps", json!({"artboard":0,"previewFormat":"none"}), json!({"selectedOnly":true}), "EPS Save writes all artwork"),
+        ] {
+            let mut app = VectorcraftApp::new(Session::new(), Default::default());
+            app.run("file.new", json!({"width":120,"height":100})).unwrap();
+            app.run("path.create", json!({"d":"M10 10 L50 20"})).unwrap();
+            stage_draft_for_test(&mut app, |source| source.replace("L50 20", "L70 30"));
+            let doc = app.session.active().unwrap();
+            let (uid, revision) = (doc.uid, doc.revision);
+            let dir = vectorcraft_testkit::TempDir::new("source-save-options");
+            let path = dir.join(format!("drawing.{suffix}"));
+            for (options, expected) in [(json!({"artboard":99}), "no artboard 99"), (bad, message)] {
+                let error = app.run("document.save", json!({"path":path,"options":options})).unwrap_err();
+                assert!(error.contains(expected), "{error}");
+                assert!(!path.exists());
+                assert_eq!(app.session.active().unwrap().revision, revision);
+                assert!(app.ui.svg_source_editor.dirty_for(uid));
+            }
+            let reply = app.run("document.save", json!({"path":path,"options":good})).unwrap();
+            assert!(reply["bytes"].as_u64().is_some_and(|n| n > 0), "{reply}");
+            let source = app.run("document.svgSource", json!({})).unwrap();
+            assert!(source["source"].as_str().unwrap().contains("L70 30"));
+            assert!(!app.ui.svg_source_editor.dirty_for(uid));
+        }
+    }
+
+    #[test]
+    fn svg_source_direct_save_updates_status_after_a_corrected_draft() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width":120,"height":100})).unwrap();
+        app.run("path.create", json!({"d":"M10 10 L50 10"})).unwrap();
+        let dir = vectorcraft_testkit::TempDir::new("source-save-status");
+        let path = dir.join("drawing.vectorcraft");
+        stage_draft_for_test(&mut app, |source| format!("{source}<unfinished"));
+        app.run("document.save", json!({"path":path,"pdfCompatible":false})).unwrap();
+        assert!(app.ui.status.contains("SVG Source draft"));
+        assert!(app.ui.status_notes.is_some());
+
+        stage_draft_for_test(&mut app, |source| source.replace("L50 10", "L70 10"));
+        app.run("document.save", json!({"path":path,"pdfCompatible":false})).unwrap();
+        assert_eq!(app.ui.status, format!("Saved {}", path.display()));
+        assert!(app.ui.status_notes.is_none());
+        let saved = vectorcraft_format::load(&std::fs::read(path).unwrap()).unwrap();
+        assert!(vectorcraft_svg::source::project(&saved).source.contains("L70 10"));
+
+        let bad_path = dir.join("directory.vectorcraft");
+        std::fs::create_dir(&bad_path).unwrap();
+        assert!(app.run("document.save", json!({"path":bad_path,"pdfCompatible":false})).is_err());
+        assert!(!app.ui.status.starts_with("Saved "), "{}", app.ui.status);
+        app.status("Previous status");
+        let template = dir.join("copy.vctemplate");
+        app.run("document.save", json!({"path":template,"pdfCompatible":false})).unwrap();
+        assert!(template.exists());
+        assert_eq!(app.ui.status, "Previous status");
+    }
+
+    #[test]
+    fn svg_source_rejects_a_draft_whose_result_would_outgrow_the_editor() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width":120,"height":100})).unwrap();
+        app.run("path.create", json!({"d":"M10 10 L50 10"})).unwrap();
+        let long_path = format!("M1000000.25 1000000.25 {}", "h1 v1 h-1 v-1 ".repeat(12_500));
+        stage_draft_for_test(&mut app, |source| source.replace("M10 10 L50 10", &long_path));
+        let key = app.session.active().map(|st| (st.uid, st.revision)).unwrap();
+        let journal = app.session.journal.len();
+        let mut editor = std::mem::take(&mut app.ui.svg_source_editor.current);
+        let (source, draft) = (editor.source.clone(), editor.draft.clone());
+        assert!(draft.len() < vectorcraft_svg::source::MAX_BYTES);
+        apply_pending(&mut app, &mut editor, key);
+        assert_eq!(app.session.active().unwrap().revision, key.1);
+        assert_eq!(app.session.journal.len(), journal);
+        assert_eq!((editor.source.as_str(), editor.draft.as_str()), (source.as_str(), draft.as_str()));
+        assert!(editor.dirty());
+        assert!(editor.error.as_deref().unwrap().contains("1 MiB"));
+
+        editor.draft = source.replace("L50 10", "L70 10");
+        apply_pending(&mut app, &mut editor, key);
+        assert!(editor.source.contains("L70 10"));
+        assert!(!editor.dirty());
+        assert!(editor.error.is_none());
     }
 
     #[test]

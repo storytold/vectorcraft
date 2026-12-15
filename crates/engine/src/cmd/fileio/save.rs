@@ -991,6 +991,8 @@ fn job_for_stamped(s: &Session, st: &DocState, plan: SavePlan, stamped: Option<i
     let params = Value::Object(params);
     // Other formats are checked below, with the options the encoder reads.
     if is_svg(plan.format) {
+        let (_, boards, _) = super::svg::plan(&own, &params).map_err(|e| bad(cmd, e))?;
+        check_single_save_file(cmd, boards.len())?;
         super::check_linked_images(cmd, plan.format.id, st, &own, &params)?;
     }
     // The file the document is saved as (else its own) titles it if New's name is all it has.
@@ -1017,6 +1019,11 @@ fn job_for_stamped(s: &Session, st: &DocState, plan: SavePlan, stamped: Option<i
     }
     let boards = separate_boards(cmd, plan.format, &doc, &params)?;
     let mut params = super::pdf::expand_preset(s, cmd, &params)?.into_owned();
+    match plan.format.id {
+        "pdf" => super::pdf::check_save_options(cmd, &doc, &params)?,
+        "eps" => super::eps::check_save_options(&doc, &params).map_err(|e| named_for_save(cmd, e))?,
+        _ => {}
+    }
     let recording_options = params.clone();
     let legacy = super::legacy_ai::wanted(cmd, plan.format, &params)?;
     if matches!(plan.format.id, "ai" | "ait") {
@@ -1043,6 +1050,10 @@ fn job_for_stamped(s: &Session, st: &DocState, plan: SavePlan, stamped: Option<i
     super::access::check_native_images(cmd, plan.format.id, &st.doc, crate::cmd::links::LinkBase::of(st), &checked)?;
     let redact_paths = !plan.path_given;
     Ok(SaveJob { plan, doc, params, recording_options, snapshot, source: st.doc.clone(), stamped, boards, redact_paths })
+}
+
+fn check_single_save_file(cmd: &str, count: usize) -> Result<()> {
+    if count == 1 { Ok(()) } else { Err(bad(cmd, "Save writes one artboard: name one, or export several with document.export")) }
 }
 
 impl SavePlan {
@@ -1134,8 +1145,8 @@ impl SaveJob {
         // Artboards and two or more artboards the central file at the path and a file per
         // artboard beside it.
         let per_artboard = f.id == "eps" || (f.id == "ai" && super::legacy_ai::wanted(cmd, f, &self.params)?);
-        if enc.files.len() != 1 && !per_artboard {
-            return Err(bad(cmd, "Save writes one artboard: name one, or export several with document.export"));
+        if !per_artboard {
+            check_single_save_file(cmd, enc.files.len())?;
         }
         Ok(enc)
     }

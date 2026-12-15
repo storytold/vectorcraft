@@ -46,7 +46,7 @@ impl Then {
     }
 }
 
-/// A close operation that is asking: the guard over documents with unsaved edits (by `Document::uid`)
+/// A close operation that is asking: the guard over documents with unsaved edits (by [`DocState::uid`])
 /// and what the operation does once they are answered.
 pub(crate) struct Closing {
     guard: CloseGuard<u64>,
@@ -424,6 +424,42 @@ mod tests {
                 assert_eq!(docs(&app), 0);
             }
         }
+    }
+
+    #[test]
+    fn svg_source_close_releases_only_the_closed_documents_draft() {
+        let mut app = app();
+        new_doc(&mut app, false);
+        let ctx = ready_for_test(&mut app);
+        let first = front_uid(&app).unwrap();
+        stage_draft_for_test(&mut app, |source| format!("{source}<first"));
+        new_doc(&mut app, false);
+        let second = front_uid(&app).unwrap();
+        stage_draft_for_test(&mut app, |source| format!("{source}<second"));
+        new_doc(&mut app, false);
+        let third = front_uid(&app).unwrap();
+        stage_draft_for_test(&mut app, |source| format!("{source}<third"));
+        assert!(close_now(&mut app, 3, None).is_err());
+        assert!(app.ui.svg_source_editor.dirty_for(first));
+        assert!(app.ui.svg_source_editor.dirty_for(second));
+        assert!(app.ui.svg_source_editor.dirty_for(third));
+
+        app.run("file.close", json!({"index":0})).unwrap();
+        answer(&mut app, &ctx, CloseAnswer::DontSave);
+        assert_eq!(front_uid(&app), Some(third));
+        assert!(!app.ui.svg_source_editor.dirty_for(first));
+        assert!(app.ui.svg_source_editor.dirty_for(second));
+        app.run("file.close", json!({})).unwrap();
+        answer(&mut app, &ctx, CloseAnswer::DontSave);
+        assert!(!app.ui.svg_source_editor.dirty_for(third));
+        assert_eq!(front_uid(&app), Some(second));
+        let saved = app.run("document.save", json!({"pdfCompatible":false})).unwrap();
+        assert!(crate::io::notes_of(&saved).iter().any(|note| note.contains("SVG Source draft")));
+        assert!(app.ui.svg_source_editor.dirty_for(second));
+        app.run("file.close", json!({})).unwrap();
+        answer(&mut app, &ctx, CloseAnswer::DontSave);
+        assert_eq!(docs(&app), 0);
+        assert!(!app.ui.svg_source_editor.dirty_for(second));
     }
 
     #[test]

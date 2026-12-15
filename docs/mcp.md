@@ -21345,8 +21345,9 @@ Edit `d` on an ordinary path with no object-level effects that carries `data-vc-
 marked `data-vc-source-path="true"` when an appearance such as Multiply, stacked fills, or blended strokes needs
 a group. The marked path updates the geometry of the whole object. Use the canvas for paths with object-level
 effects such as Gaussian Blur, or when there is no marked path, such as artwork drawn only with conic-gradient
-wedges or images. The editor accepts up to 1 MiB of SVG source.
+wedges or images. The draft and the resulting SVG source can each be up to 1 MiB.
 Actions record the object edits and replay them on the original objects in their original open drawing.
+The same size limit applies during replay.
 
 ### Smart Connectors
 

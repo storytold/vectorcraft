@@ -555,10 +555,10 @@ impl SameContent {
 }
 
 impl DocState {
-    pub(crate) fn note_history_restore(&mut self) {
+    pub(crate) fn note_history_restore(&mut self, previous_next_id: u64) {
         self.history_restores += 1;
-        let next_id = self.doc.peek_next_id();
-        self.svg_source_targets.retain(|node, _| node.0 < next_id);
+        let reused = self.doc.peek_next_id()..previous_next_id;
+        self.svg_source_targets.retain(|node, _| !reused.contains(&node.0));
     }
 
     /// Cached missing links still present and visible in the current art. Geometry-only edits
