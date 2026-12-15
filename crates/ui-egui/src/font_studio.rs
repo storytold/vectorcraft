@@ -1143,6 +1143,38 @@ mod tests {
     }
 
     #[test]
+    fn desktop_csv_accepts_variable_and_color_fonts() -> Result<(), String> {
+        let mut app = app_with_artboards(&[Rect::new(300., 0., 575., 275.)]);
+        let state = app.session.active_mut().ok_or("Missing document")?;
+        let doc = std::sync::Arc::make_mut(&mut state.doc);
+        doc.artboards[1].name = "B".into();
+        let layer = doc.layers[0].id;
+        for (left, width) in [(20., 210.), (320., 230.)] {
+            let shape = shapes::rectangle(Rect::new(left, 50., left + width, 200.));
+            let node = Node::path(doc.alloc_id(), shape, Appearance::default_art());
+            doc.insert(Some(layer), 0, node).map_err(|e| e.to_string())?;
+        }
+        let folder = crate::tests_folder::Folder::new("desktop-spacing-csv");
+        let picker = crate::tests::picks::scripted(&mut app);
+        for (name, features) in [
+            ("variable.csv", Features { weight_masters: "A=B".into(), ..Default::default() }),
+            ("color.csv", Features { layers: "A=B#FF0000".into(), ..Default::default() }),
+        ] {
+            let mut studio = Studio { family: "Proof".into(), sample: "A".into(), features, ..Default::default() };
+            studio.build(&mut app, "spacing")?;
+            let expected = spacing_csv(studio.spacing.as_deref().ok_or("Missing spacing rows")?);
+            studio.build(&mut app, "csv")?;
+            let path = folder.join(name);
+            picker.answer_saved(path.to_str().ok_or("Missing Unicode path")?, None);
+            file_asks::poll(&mut app);
+            let actual = std::fs::read(path).map_err(|e| format!("{}: {e}", app.ui.status))?;
+            assert_eq!(actual, expected);
+        }
+        assert_eq!(picker.requests().len(), 2);
+        Ok(())
+    }
+
+    #[test]
     fn glyph_coverage_names_navigation_and_addition_in_the_tree() {
         use egui::accesskit::Role;
         use egui_kittest::{

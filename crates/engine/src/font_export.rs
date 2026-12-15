@@ -7,11 +7,12 @@ pub use crate::font_design::{Letters, MAX_MAPPED_GLYPHS};
 pub use crate::font_opentype::{Features, Style};
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Shape};
 use serde_json::{Value, json};
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use vectorcraft_doc::{ARTBOARD_GAP, ArtboardSide, Document, MAX_COORD, Node};
 
 pub const KEY: &str = "vectorcraftFontDesign";
 pub const MAX_KERNING_PAIRS: usize = crate::font_design::MAX_PAIRS;
+const GLYPH_ADVANCE_RANGE: RangeInclusive<f64> = 1.0..=16000.;
 pub const ARTBOARD_NAME_MAPPING_GUIDANCE: &str = "Rename each glyph artboard to match its character in the sequence, then clear the character sequence and save font settings before adding a glyph artboard.";
 
 pub fn validate(letters: &Letters, family: &str, pairs: &str) -> Result<(), String> {
@@ -163,8 +164,33 @@ pub(crate) fn add_glyph_artboard(session: &mut crate::Session, p: &Value) -> cra
     let index = mapped.first().map_or(0, |&(_, index)| index);
     let source = doc.artboards.get(index).map_or(Rect::new(0., 0., 612., 792.), |board| board.rect);
     let rect = glyph_artboard_room(doc, source)?;
+    let width = glyph_copy_width(doc, source, rect);
     let name = format!("U+{:04X}", u32::from(ch));
-    crate::cmd::layer::artboard_new(session, &json!({"name": name, "x": rect.x0, "y": rect.y0, "width": source.width(), "height": source.height()}))
+    crate::cmd::layer::artboard_new(session, &json!({"name": name, "x": rect.x0, "y": rect.y0, "width": width, "height": source.height()}))
+}
+
+fn glyph_copy_width(doc: &Document, source: Rect, rect: Rect) -> f64 {
+    let source_width = source.width();
+    let target = rounded_advance(source_width, source.height());
+    let stored = rounded_advance(rect.width(), rect.height());
+    if !GLYPH_ADVANCE_RANGE.contains(&target) || stored == target {
+        return source_width;
+    }
+    let edge = if stored < target { rect.x1.next_up() } else { rect.x1.next_down() };
+    let width = edge - rect.x0;
+    // Check the rectangle reconstructed by artboard.new from the supplied width.
+    let adjusted = Rect::new(rect.x0, rect.y0, rect.x0 + width, rect.y1);
+    let adjusted_advance = rounded_advance(adjusted.width(), adjusted.height());
+    if !side_in_range(width) || !side_in_range(adjusted.width()) || adjusted.x1 > MAX_COORD || adjusted_advance != target {
+        return source_width;
+    }
+    if adjusted.x1 > rect.x1
+        && (doc.artboards.iter().any(|board| adjusted.intersect(board.rect).size().min_side() > 0.)
+            || outline_sources(&doc.without_edit_modes()).any(|source| adjusted.contains(source.center)))
+    {
+        return source_width;
+    }
+    width
 }
 
 fn glyph_artboard_room(doc: &Document, source: Rect) -> crate::Result<Rect> {
@@ -935,6 +961,10 @@ pub fn collect_spaced(doc: &Document, sequence: &str, baseline: u16, auto_space:
 
 type GlyphBoard = (char, craft_geom::Rect, Affine);
 
+fn rounded_advance(width: f64, height: f64) -> f64 {
+    (width * (1000. / height)).round()
+}
+
 fn map_artboards(
     doc: &Document,
     sequence: &str,
@@ -952,11 +982,11 @@ fn map_artboards(
     for (ch, index) in mapped {
         let r = doc.artboards[index].rect;
         let scale = 1000. / r.height();
-        let width = (r.width() * scale).round();
         if !r.is_finite() || r.height() <= 0. || r.width() <= 0. || !scale.is_finite() {
             return Err(format!("The glyph artboard has an invalid size.\n{ch}"));
         }
-        letters.glyphs.insert(ch, (BezPath::new(), if auto_space { 1 } else { width as u16 }));
+        let advance = rounded_advance(r.width(), r.height());
+        letters.glyphs.insert(ch, (BezPath::new(), if auto_space { 1 } else { advance as u16 }));
         boards.push((ch, r, Affine::new([scale, 0., 0., -scale, -r.x0 * scale, r.y0 * scale + f64::from(baseline)])));
     }
     if boards.is_empty() {
@@ -973,7 +1003,7 @@ fn map_artboards(
     }
     if !auto_space {
         for (ch, r, _) in &boards {
-            if !(1.0..=16000.).contains(&(r.width() * (1000. / r.height())).round()) {
+            if !GLYPH_ADVANCE_RANGE.contains(&rounded_advance(r.width(), r.height())) {
                 return Err(format!("The glyph artboard has an invalid size.\n{ch}"));
             }
         }
@@ -1408,6 +1438,109 @@ mod tests {
         }
         let canvas = Rect::new(-MAX_COORD, -MAX_COORD, MAX_COORD, MAX_COORD);
         assert!(first_free_artboard_rect(&obstacles, canvas, 128., 1.).is_none());
+    }
+
+    #[test]
+    fn font_advance_keeps_the_upper_limit_after_adding_a_glyph() -> Result<(), String> {
+        let right = 100_000. - ARTBOARD_GAP;
+        check_added_glyph_advance(1600.0499999999997, Rect::new(right - 100., 0., right, 100.), Point::new(100_000., 0.), 16_000)
+    }
+
+    #[test]
+    fn font_advance_keeps_the_lower_limit_after_adding_a_glyph() -> Result<(), String> {
+        let right = 131_072. - ARTBOARD_GAP;
+        check_added_glyph_advance(0.05, Rect::new(right - 100., 0., right, 100.), Point::new(131_072., 0.), 1)
+    }
+
+    #[test]
+    fn font_advance_keeps_the_lower_limit_in_a_neighbor_slot() -> Result<(), String> {
+        check_added_glyph_advance(0.05, Rect::new(131_072., 0., MAX_COORD, 100.), Point::new(131_072., -100. - ARTBOARD_GAP), 1)
+    }
+
+    #[test]
+    fn glyph_artboard_copy_keeps_artwork_on_the_right_edge_outside() {
+        use craft_geom::shapes;
+        use vectorcraft_doc::Appearance;
+
+        let mut doc = Document::new(1.05, 100.);
+        doc.artboards[0].name = "A".into();
+        let copy_x = 131_072.;
+        let right = copy_x - ARTBOARD_GAP;
+        let mut reference = doc.artboards[0].clone();
+        reference.id = doc.next_artboard_id();
+        reference.name = "Reference".into();
+        reference.rect = Rect::new(right - 100., 0., right, 100.);
+        doc.artboards.push(reference);
+
+        // At this position the copied width rounds down across an advance boundary.
+        let edge = copy_x + doc.artboards[0].rect.width();
+        let artwork = shapes::rectangle(Rect::new(edge - 1., 20., edge + 1., 80.));
+        let node = Node::path(doc.alloc_id(), artwork, Appearance::default_art());
+        doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+
+        session.execute("document.addGlyphArtboard", &json!({"character": "B"})).unwrap();
+        let doc = &session.doc().unwrap().doc;
+        assert_eq!(doc.artboards[2].rect.origin(), Point::new(copy_x, 0.));
+        assert!(collect(doc, "", 0).unwrap().glyphs[&'B'].0.is_empty(), "The copy captured artwork centered on its right edge");
+    }
+
+    fn check_added_glyph_advance(width: f64, reference_rect: Rect, copy_origin: Point, expected: u16) -> Result<(), String> {
+        use craft_geom::shapes;
+        use vectorcraft_doc::Appearance;
+
+        let mut doc = Document::new(width, 100.);
+        doc.artboards[0].name = "A".into();
+        let mut reference = doc.artboards[0].clone();
+        reference.id = doc.next_artboard_id();
+        reference.name = "Reference".into();
+        reference.rect = reference_rect;
+        doc.artboards.insert(0, reference);
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+
+        let mut settings = json!({"family": "Draft", "autoSpace": false});
+        session.execute("document.setFontSettings", &settings).map_err(|e| e.to_string())?;
+        session.execute("document.addGlyphArtboard", &json!({"character": "B"})).map_err(|e| e.to_string())?;
+        let doc = &session.doc().map_err(|e| e.to_string())?.doc;
+        assert_eq!(doc.artboards[2].rect.origin(), copy_origin);
+        let centers = [doc.artboards[1].rect.center(), doc.artboards[2].rect.center()];
+
+        settings["sample"] = json!("AB");
+        let saved = session.execute("document.setFontSettings", &settings).map_err(|e| e.to_string())?;
+        assert_eq!(saved["changed"], true);
+        session
+            .edit("Draw glyphs", |doc, _| {
+                let layer = doc.layers[0].id;
+                for Point { x, y } in centers {
+                    // Assign by center so the outline can overhang a one-unit advance.
+                    let shape = shapes::rectangle(Rect::new(x - 1., y - 30., x + 1., y + 30.));
+                    let node = Node::path(doc.alloc_id(), shape, Appearance::default_art());
+                    doc.insert(Some(layer), 0, node)?;
+                }
+                Ok(())
+            })
+            .map_err(|e| e.to_string())?;
+        let exported = session.execute("document.exportFont", &json!({"format": "ttf"})).map_err(|e| e.to_string())?;
+        let bytes = vectorcraft_format::base64_decode(exported["dataBase64"].as_str().ok_or("Missing font data")?).ok_or("Invalid font data")?;
+        let face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
+        for ch in ['A', 'B'] {
+            assert_eq!(face.glyph_index(ch).and_then(|id| face.glyph_hor_advance(id)), Some(expected), "{ch}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn font_advance_rejects_artboard_widths_beyond_the_limits() {
+        for width in [1600.1, 1600.05, 0.049, 0.05_f64.next_down()] {
+            let mut doc = Document::new(width, 100.);
+            doc.artboards[0].name = "A".into();
+            let mut session = crate::Session::new();
+            session.add_document(doc, None);
+            let error = session.execute("document.setFontSettings", &json!({"family": "Draft", "autoSpace": false})).unwrap_err();
+            assert!(error.to_string().contains("The glyph artboard has an invalid size.\nA"), "{error}");
+        }
     }
 
     #[test]
