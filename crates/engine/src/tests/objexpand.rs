@@ -2383,3 +2383,204 @@ fn a_shadow_before_a_skipped_transform_expands_with_its_own_offset() {
     });
     assert_eq!(drawn, [(10.0, 5.0, 4.0)], "the stroke's shadow");
 }
+
+/// A selected `rows` × `cols` gradient mesh on the square `r`, its points shading from dark to light along both sides.
+fn mesh_square(s: &mut Session, r: Rect, rows: u32, cols: u32) -> NodeId {
+    let id = run(s, "shape.rectangle", json!({"x": r.x0, "y": r.y0, "width": r.width(), "height": r.height()}))["id"].as_u64().unwrap();
+    run(s, "paint.setStroke", json!({"none": true}));
+    run(s, "object.mesh.create", json!({"rows": rows, "cols": cols}));
+    for row in 0..=rows {
+        for col in 0..=cols {
+            let color = format!("#{:02x}{:02x}80", col * 255 / cols, row * 255 / rows);
+            run(s, "object.mesh.setPointColor", json!({"id": id, "index": row * (cols + 1) + col, "color": color}));
+        }
+    }
+    NodeId(id)
+}
+
+/// How many gradient meshes the document holds.
+fn meshes(s: &Session) -> usize {
+    let mut count = 0;
+    for layer in &s.doc().unwrap().doc.layers {
+        layer.walk(&mut |c| count += usize::from(matches!(c.kind, NodeKind::Mesh(_))));
+    }
+    count
+}
+
+#[test]
+fn object_expand_turns_a_mesh_into_flat_pieces_in_its_place() {
+    let mut s = session();
+    let below = run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 60, "height": 60}))["id"].as_u64().unwrap();
+    let mesh = mesh_square(&mut s, Rect::new(40.0, 40.0, 160.0, 160.0), 3, 3);
+    let above = run(&mut s, "shape.rectangle", json!({"x": 130, "y": 130, "width": 60, "height": 60}))["id"].as_u64().unwrap();
+    run(&mut s, "select.set", json!({"ids": [mesh.0]}));
+    assert_eq!(run(&mut s, "object.expand.info", json!({}))["object"], json!(true), "Object has the mesh to expand");
+    assert!(crate::cmd::expand::has_expandable(&s));
+    let place = s.doc().unwrap().doc.position(mesh).map(|(parent, index, _)| (parent, index));
+    let before = render(&s);
+    let undo = s.doc().unwrap().history.undo.len();
+    run(&mut s, "object.expand", json!({}));
+    let g = node(&s, mesh);
+    let NodeKind::Group { children, .. } = &g.kind else { panic!("a group of pieces: {:?}", g.kind) };
+    assert!(children.len() > 9, "the shaded patches are cut into pieces: {}", children.len());
+    for c in children {
+        assert!(matches!(c.kind, NodeKind::Path { .. }), "{:?}", c.kind);
+        assert!(matches!(c.appearance.fill_paint(), Paint::Solid { .. }), "a flat fill");
+    }
+    assert_eq!(meshes(&s), 0, "the mesh is gone");
+    assert_eq!(s.doc().unwrap().doc.position(mesh).map(|(parent, index, _)| (parent, index)), place, "the group takes the mesh's place");
+    for other in [below, above] {
+        assert!(matches!(node(&s, NodeId(other)).kind, NodeKind::Path { .. }), "the unselected objects stay as they are");
+    }
+    assert_eq!(s.doc().unwrap().selection.objects, vec![mesh]);
+    let after = render(&s);
+    // Inside the mesh's square the pieces paint what the mesh painted; the canvas draws a live mesh's
+    // edge pixels a little wider than its outline, so the band of pixels on the outline is left out.
+    let off = (42..158u32)
+        .flat_map(|y| (42..158u32).map(move |x| (x, y)))
+        .filter(|&(x, y)| before.pixel(x, y).iter().zip(after.pixel(x, y)).any(|(p, q)| p.abs_diff(q) > 24))
+        .count();
+    assert_eq!(off, 0, "the expanded pieces paint the mesh's colors");
+    assert!(mean_diff(&before, &after) < 1.5, "{}", mean_diff(&before, &after));
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "one undo step");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(matches!(node(&s, mesh).kind, NodeKind::Mesh(_)), "undo brings the mesh back");
+}
+
+#[test]
+fn object_expand_covers_the_seams_of_an_opaque_mesh() {
+    let mut s = session();
+    let bounds = Rect::from_origin_size((40.3, 40.7), (101.3, 101.3));
+    mesh_square(&mut s, bounds, 1, 1);
+    let before = render(&s);
+    run(&mut s, "object.expand", json!({}));
+    assert_eq!(meshes(&s), 0);
+    let after = render(&s);
+    let inside = bounds.inflate(-2.0, -2.0);
+    let columns = inside.x0.ceil() as u32..inside.x1.floor() as u32;
+    let rows = inside.y0.ceil() as u32..inside.y1.floor() as u32;
+    assert!(!columns.is_empty() && !rows.is_empty(), "sampled mesh interior contains pixels");
+    for y in rows {
+        for x in columns.clone() {
+            let (live, expanded) = (before.pixel(x, y), after.pixel(x, y));
+            let worst = live.into_iter().zip(expanded).map(|(a, b)| a.abs_diff(b)).max().expect("a pixel has four channels");
+            assert!(worst <= 24, "pixel ({x}, {y}): largest channel difference {worst}, {live:?} vs {expanded:?}");
+        }
+    }
+}
+
+fn assert_mesh_expands_without_new_knockout(command: &str) {
+    let render_mesh = |command, knockout| {
+        let mut s = session();
+        let mesh = mesh_square(&mut s, Rect::new(40.0, 40.0, 160.0, 160.0), 1, 2);
+        // The translucent second patch folds back over the first. Its pieces should composite
+        // over the first patch without erasing any of it.
+        for (index, y) in [(2, 40.0), (5, 160.0)] {
+            run(&mut s, "object.mesh.movePoint", json!({"id": mesh.0, "index": index, "x": 70.0, "y": y}));
+        }
+        run(&mut s, "object.mesh.setPointColor", json!({"id": mesh.0, "points": [0, 1, 2, 3, 4, 5], "opacity": 0.45}));
+        run(&mut s, "object.setProps", json!({"id": mesh.0, "knockout": knockout}));
+        assert!(!node(&s, mesh).knocks_out(false), "the live mesh is a leaf");
+        let before = render(&s);
+        run(&mut s, command, json!({}));
+        let expanded = node(&s, mesh);
+        assert!(matches!(expanded.kind, NodeKind::Group { .. }));
+        (before, render(&s), expanded.knocks_out(false))
+    };
+
+    let (mesh_neutral, expanded_neutral, _) = render_mesh(command, "neutral");
+    let (mesh_on, expanded_on, pieces_knock_out) = render_mesh(command, "on");
+    assert_eq!(differing(&mesh_neutral, &mesh_on, 0), 0, "knockout is inert on the live mesh");
+    assert_eq!(differing(&expanded_neutral, &expanded_on, 0), 0, "{command} should preserve compositing");
+    assert!(!pieces_knock_out, "{command} must not activate an inert knockout flag");
+}
+
+#[test]
+fn object_expand_does_not_enable_knockout_between_mesh_pieces() {
+    assert_mesh_expands_without_new_knockout("object.expand");
+}
+
+#[test]
+fn expand_gradient_mesh_does_not_enable_knockout_between_its_pieces() {
+    assert_mesh_expands_without_new_knockout("object.mesh.expand");
+}
+
+#[test]
+fn object_expand_keeps_the_middle_of_a_wrapping_mesh_covered() {
+    let mut s = session();
+    let text = NodeId(
+        run(&mut s, "text.create", json!({"x": 10, "y": 10, "text": "Area type", "area": {"width": 180, "height": 180}}))["id"].as_u64().unwrap(),
+    );
+    let bounds = Rect::new(40.0, 40.0, 160.0, 160.0);
+    let mesh = mesh_square(&mut s, bounds, 1, 1);
+    run(&mut s, "object.textWrap.make", json!({"offset": 0}));
+    run(&mut s, "select.set", json!({"ids": [mesh.0]}));
+    run(&mut s, "object.expand", json!({}));
+
+    let NodeKind::Text(t) = node(&s, text).kind else { panic!("expected area type") };
+    let [wrap] = t.wrap.as_slice() else { panic!("expected one wrap shape") };
+    assert!(wrap.path.subpaths.len() > 1, "the wrap shape follows the group's pieces");
+    // Sample inside a quad near the middle, where overlap from the left and above would cancel.
+    let p = bounds.center() + craft_geom::Vec2::new(bounds.width() / 16.0, bounds.height() / 16.0);
+    assert!(craft_geom::hit::fill_contains(&wrap.path.to_bezpath(), craft_geom::FillRule::EvenOdd, t.xf.inverse() * p));
+}
+
+#[test]
+fn object_expand_reaches_meshes_in_groups_and_blends() {
+    let mut s = session();
+    let a = mesh_square(&mut s, Rect::new(10.0, 10.0, 40.0, 40.0), 1, 1);
+    let b = mesh_square(&mut s, Rect::new(150.0, 10.0, 180.0, 40.0), 1, 1);
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    let blend = run(&mut s, "object.blend.make", json!({"steps": 2}))["id"].as_u64().unwrap();
+    let c = mesh_square(&mut s, Rect::new(60.0, 100.0, 140.0, 180.0), 2, 2);
+    let path = run(&mut s, "shape.rectangle", json!({"x": 10, "y": 120, "width": 30, "height": 30}))["id"].as_u64().unwrap();
+    run(&mut s, "select.set", json!({"ids": [c.0, path]}));
+    let group = run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "select.set", json!({"ids": [blend, group]}));
+    assert!(meshes(&s) >= 3);
+    let undo = s.doc().unwrap().history.undo.len();
+    run(&mut s, "object.expand", json!({}));
+    assert_eq!(meshes(&s), 0, "the blend's steps and the grouped mesh are expanded too");
+    assert!(matches!(node(&s, c).kind, NodeKind::Group { .. }), "the grouped mesh keeps its id");
+    let steps = node(&s, NodeId(blend));
+    let steps = steps.children().expect("the blend became a group");
+    assert_eq!(steps.len(), 4, "both keys and two steps");
+    assert!(steps.iter().all(|n| n.children().is_some_and(|c| !c.is_empty())), "each a group of pieces");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "one undo step");
+}
+
+#[test]
+fn object_expand_reaches_meshes_in_repeats_and_envelopes() {
+    for (command, params, copies) in
+        [("object.repeat.radial", json!({"instances": 3, "radius": 45}), 3), ("object.envelope.makeWithWarp", json!({"style": "arc", "bend": 25}), 1)]
+    {
+        let mut s = session();
+        mesh_square(&mut s, Rect::new(70.0, 70.0, 120.0, 120.0), 1, 1);
+        let root = NodeId(run(&mut s, command, params)["id"].as_u64().unwrap());
+        assert_eq!(meshes(&s), 1, "{command} keeps a live mesh as its source");
+        run(&mut s, "object.expand", json!({"fill": false, "stroke": false}));
+        let expanded = node(&s, root);
+        assert_eq!(expanded.children().unwrap().len(), copies, "{command}");
+        let mut filled_paths = 0;
+        expanded.walk(&mut |child| {
+            if matches!(child.kind, NodeKind::Path { .. }) && matches!(child.appearance.fill_paint(), Paint::Solid { .. }) {
+                filled_paths += 1;
+            }
+        });
+        assert!(filled_paths > copies, "{command} preserves the mesh artwork as flat pieces");
+        assert_eq!(meshes(&s), 0, "{command}");
+    }
+}
+
+#[test]
+fn object_expand_without_object_leaves_a_mesh() {
+    let mut s = session();
+    let path = run(&mut s, "shape.rectangle", json!({"x": 10, "y": 120, "width": 30, "height": 30}))["id"].as_u64().unwrap();
+    run(&mut s, "paint.setStroke", json!({"color": "#ff0000", "width": 4}));
+    let mesh = mesh_square(&mut s, Rect::new(60.0, 100.0, 140.0, 180.0), 1, 1);
+    run(&mut s, "select.set", json!({"ids": [path, mesh.0]}));
+    let undo = s.doc().unwrap().history.undo.len();
+    run(&mut s, "object.expand", json!({"object": false, "stroke": true}));
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "the path's stroke was expanded");
+    assert!(matches!(node(&s, mesh).kind, NodeKind::Mesh(_)));
+}

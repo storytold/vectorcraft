@@ -36,3 +36,4 @@ pub(crate) use blend::expand_blends;
 pub use commands::specs;
 pub(super) use common::fix_ids;
 pub(super) use envelope::expand_envelopes_under;
+pub(crate) use mesh::{check_mesh_document_budget, expand_meshes, mesh_budget, meshes_under};
