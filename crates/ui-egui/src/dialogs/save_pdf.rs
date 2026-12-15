@@ -1005,8 +1005,8 @@ fn summary_key(app: &VectorcraftApp, option_generation: u64, settings: &Value) -
 
 /// The pump runs after the dialog paints. Repaint when the next frame will show different warnings.
 /// Announce when the check starts, then once announce its `outcome`: its successful completion, or the error shown
-/// in the Summary. An error is announced also when no frame showed the check running. `None` while the check runs or
-/// the Summary is hidden.
+/// in the Summary, also when no frame showed the check running, as on the web. `None` while the check runs or the
+/// Summary is hidden.
 fn show_warnings(open: &mut SavePdfOpen, dialog: &mut HostedPdfExport, warnings: Vec<String>, outcome: Option<bool>, ctx: Option<&egui::Context>) {
     let changed = warnings != open.shown_warnings;
     if changed {
@@ -1021,12 +1021,10 @@ fn show_warnings(open: &mut SavePdfOpen, dialog: &mut HostedPdfExport, warnings:
     } else if let Some(succeeded) = outcome
         && std::mem::take(&mut open.outcome_due)
     {
-        let started = std::mem::take(&mut open.start_announced);
+        open.start_announced = false;
         let error = open.shown_warnings.first().filter(|_| !succeeded);
-        if started || error.is_some() {
-            let ended = error.map_or(tl!("The document check finished. The Summary lists its warnings."), String::as_str);
-            announce(ctx, ended, Politeness::Polite);
-        }
+        let ended = error.map_or(tl!("The document check finished. The Summary lists its warnings."), String::as_str);
+        announce(ctx, ended, Politeness::Polite);
     }
     if changed {
         ctx.request_repaint();
