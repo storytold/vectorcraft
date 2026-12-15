@@ -1264,7 +1264,7 @@ fn ops(d: &Document) -> String {
 /// filled then stroked, so that stays as it was.
 #[test]
 fn type_styled_by_a_fill_under_a_stroke_is_written_as_filled_and_stroked_text() {
-    let d = fill_under_stroke(vec![unpainted("Styled", 12.0)], 12.0, 2.0, 3.0);
+    let d = fill_under_stroke(vec![unpainted("Styled", 24.0)], 24.0, 2.0, 1.5);
     let written = ops(&d);
     assert!(written.contains("2 Tr") && !written.contains("3 Tr"), "filled and stroked text, no invisible copy");
     let back = import_as(&pdf(&d, false).bytes, TextAs::Text);
@@ -1276,7 +1276,7 @@ fn type_styled_by_a_fill_under_a_stroke_is_written_as_filled_and_stroked_text() 
             weights.extend(t.runs.iter().filter(|r| !r.style.fill.is_none() && r.style.has_stroke()).map(|r| r.style.stroke_width * scale));
         }
     });
-    assert!(!weights.is_empty() && weights.iter().all(|w| (w - 3.0).abs() < 0.05), "the stroke's weight on the page: {weights:?}");
+    assert!(!weights.is_empty() && weights.iter().all(|w| (w - 1.5).abs() < 0.05), "the stroke's weight on the page: {weights:?}");
     let mut under = d.clone();
     let id = under.layers[0].children().unwrap()[0].id;
     under.node_mut(id).unwrap().appearance.items.reverse();
@@ -1285,9 +1285,8 @@ fn type_styled_by_a_fill_under_a_stroke_is_written_as_filled_and_stroked_text() 
 }
 
 /// The style's stroke paints over every fill. A strikethrough bar is a path: it is filled before
-/// the text and stroked after it, so its fill doesn't cover the glyphs' stroke. Runs written
-/// apart whose glyphs overlap, stroke included, stay outlines, where one path takes the fill and
-/// then the stroke.
+/// the text and stroked after it, so its fill doesn't cover the glyphs' stroke. Type whose glyphs
+/// overlap, stroke included, stays outlines, where one path takes the fill and then the stroke.
 #[test]
 fn the_stroke_of_type_written_filled_and_stroked_stays_over_every_fill() {
     let struck = TextRun { style: CharStyle { strikethrough: true, ..unpainted("Struck", 48.0).style }, ..unpainted("Struck", 48.0) };
@@ -1299,9 +1298,11 @@ fn the_stroke_of_type_written_filled_and_stroked_stays_over_every_fill() {
     let (bt, et) = (content.find(" BT ").unwrap(), content.rfind(" ET ").unwrap());
     assert!(content[..bt].contains(" f ") && !content[..bt].contains(" S "), "the bar filled before the text: {content}");
     assert!(content[et..].contains(" S ") && !content[et..].contains(" f "), "the bar stroked after it: {content}");
-    let touching = fill_under_stroke(vec![unpainted("A", 48.0), unpainted("V", 48.0)], 48.0, 1.0, 12.0);
-    let written = ops(&touching);
-    assert!(!written.contains("2 Tr") && written.contains("3 Tr"), "overlapping runs stay outlines with invisible text");
+    // Glyphs tracked into each other stay outlines: filled and stroked text paints glyph by glyph,
+    // so the second H's fill would cover the first's stroke.
+    let tracked = TextRun { style: CharStyle { tracking: -300.0, ..unpainted("HH", 48.0).style }, ..unpainted("HH", 48.0) };
+    let written = ops(&fill_under_stroke(vec![tracked], 48.0, 1.0, 1.0));
+    assert!(!written.contains("2 Tr") && written.contains("3 Tr"), "overlapping glyphs stay outlines with invisible text");
     // So do the lines of one run set on 1 pt leading: the second line's stems reach the first's.
     let tight = TextRun { style: CharStyle { leading: Some(1.0), ..unpainted("H", 48.0).style }, ..unpainted("H\nH", 48.0) };
     let tight = fill_under_stroke(vec![tight], 48.0, 1.0, 1.0);

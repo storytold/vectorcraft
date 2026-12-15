@@ -579,9 +579,8 @@ fn marker_chars(layout: &TextLayout, m: &ListMarker) -> Vec<Option<std::ops::Ran
 /// stroke (center-aligned, undashed, no brush, arrowheads or width profile), opaque, normal,
 /// without effects or overprint, and its characters have no fill, stroke or inline graphic of
 /// their own and stand upright and unbent, each at an even scale (as does the type), so the
-/// stroke keeps its width and shape as text. Each run and line is written on its own, so their
-/// glyphs must stay apart, stroke included: else one's fill would cover another's stroke, which
-/// the style paints over every fill. → the fill, the stroke and its width in text space.
+/// stroke keeps its width and shape as text. Its glyphs must stay apart, stroke included
+/// ([`glyphs_overlap`]). → the fill, the stroke and its width in text space.
 fn fill_stroke_text<'n>(n: &'n Node, t: &TextObject, layout: &TextLayout) -> Option<(&'n FillLayer, &'n StrokeLayer, f64)> {
     let [AppearanceItem::Fill(fl), AppearanceItem::Stroke(st)] = n.appearance.items.as_slice() else { return None };
     let solid = |p: &Paint| matches!(p, Paint::Solid { .. });
@@ -606,28 +605,42 @@ fn fill_stroke_text<'n>(n: &'n Node, t: &TextObject, layout: &TextLayout) -> Opt
     let glyphs_ok = layout.inlines.is_empty()
         && layout.glyphs.iter().all(|g| g.bend.is_none() && g.image.is_none() && g.colour.is_none() && !g.off_path && even(g.xf));
     let eligible = fill_ok && stroke_ok && runs_ok && glyphs_ok && n.appearance.effects.is_empty() && even(t.xf) && width.is_finite();
-    (eligible && !runs_overlap(layout, width / 2.0)).then_some((fl, st, width))
+    (eligible && !glyphs_overlap(layout, width / 2.0)).then_some((fl, st, width))
 }
 
-/// Whether glyphs of `layout` written apart (of different runs or lines), their bounds grown by
-/// `reach`, overlap. Past [`OVERLAP_CHECKS`] comparisons it says they do.
-fn runs_overlap(layout: &TextLayout, reach: f64) -> bool {
-    let part = |g: &vectorcraft_text::PositionedGlyph| (g.run, g.line);
-    if layout.glyphs.iter().all(|g| layout.glyphs.first().is_none_or(|f| part(f) == part(g))) {
-        return false;
-    }
-    let mut boxes: Vec<((usize, usize), Rect)> = layout
+/// Whether two glyphs of `layout` come within `reach` of each other (one's stroke would reach the
+/// other's fill), or one lies inside the other. Filled and stroked text paints glyph by glyph, so
+/// a later glyph's fill would cover an earlier one's stroke, which the style paints over every
+/// fill. Their outlines are compared, flattened; past [`OVERLAP_CHECKS`] segment pairs it says
+/// they do.
+fn glyphs_overlap(layout: &TextLayout, reach: f64) -> bool {
+    let tolerance = (reach / 4.0).max(1e-3);
+    let glyphs: Vec<(Rect, Vec<kurbo::Line>, &BezPath)> = layout
         .glyphs
         .iter()
         .filter(|g| !g.outline.elements().is_empty())
-        .map(|g| (part(g), g.outline.bounding_box().inflate(reach, reach)))
+        .map(|g| (g.outline.bounding_box().inflate(reach, reach), segments(&g.outline, tolerance), &g.outline))
         .collect();
-    boxes.sort_by(|a, b| a.1.x0.total_cmp(&b.1.x0));
-    let mut checks = 0usize;
-    for (i, (p, r)) in boxes.iter().enumerate() {
-        for (q, o) in boxes.get(i + 1..).unwrap_or_default().iter().take_while(|(_, o)| o.x0 <= r.x1) {
-            checks += 1;
-            if checks > OVERLAP_CHECKS || (q != p && o.y0 <= r.y1 && r.y0 <= o.y1) {
+    let mut order: Vec<usize> = (0..glyphs.len()).collect();
+    order.sort_by(|&a, &b| glyphs.get(a).map_or(0.0, |g| g.0.x0).total_cmp(&glyphs.get(b).map_or(0.0, |g| g.0.x0)));
+    let mut budget = OVERLAP_CHECKS;
+    for (i, &a) in order.iter().enumerate() {
+        let Some((ra, sa, pa)) = glyphs.get(a) else { continue };
+        for &b in order.get(i + 1..).unwrap_or_default() {
+            let Some((rb, sb, pb)) = glyphs.get(b) else { continue };
+            if rb.x0 > ra.x1 {
+                break;
+            }
+            let cost = sa.len().saturating_mul(sb.len()).saturating_add(1);
+            if cost > budget {
+                return true;
+            }
+            budget -= cost;
+            if rb.y0 > ra.y1 || ra.y0 > rb.y1 {
+                continue;
+            }
+            let inside = |p: &BezPath, s: &[kurbo::Line]| s.first().is_some_and(|l| p.winding(l.p0) != 0);
+            if inside(pb, sa) || inside(pa, sb) || sa.iter().any(|x| sb.iter().any(|y| distance(x, y) <= reach + tolerance)) {
                 return true;
             }
         }
@@ -635,6 +648,37 @@ fn runs_overlap(layout: &TextLayout, reach: f64) -> bool {
     false
 }
 
-/// The most glyph pairs [`runs_overlap`] compares before it gives up (and the type goes out as
-/// outlines): a few milliseconds.
-const OVERLAP_CHECKS: usize = 1_000_000;
+/// The outline `bp` flattened to segments within `tolerance`.
+fn segments(bp: &BezPath, tolerance: f64) -> Vec<kurbo::Line> {
+    let mut out = vec![];
+    let (mut start, mut at) = (kurbo::Point::ZERO, kurbo::Point::ZERO);
+    kurbo::flatten(bp.iter(), tolerance, |el| match el {
+        kurbo::PathEl::MoveTo(p) => (start, at) = (p, p),
+        kurbo::PathEl::LineTo(p) => {
+            out.push(kurbo::Line::new(at, p));
+            at = p;
+        }
+        kurbo::PathEl::ClosePath => {
+            out.push(kurbo::Line::new(at, start));
+            at = start;
+        }
+        _ => {}
+    });
+    out
+}
+
+/// The distance between segments `a` and `b` (0 where they cross).
+fn distance(a: &kurbo::Line, b: &kurbo::Line) -> f64 {
+    let cross = |o: kurbo::Point, p: kurbo::Point, q: kurbo::Point| (p - o).cross(q - o);
+    let crosses = cross(a.p0, a.p1, b.p0).signum() * cross(a.p0, a.p1, b.p1).signum() < 0.0
+        && cross(b.p0, b.p1, a.p0).signum() * cross(b.p0, b.p1, a.p1).signum() < 0.0;
+    if crosses {
+        return 0.0;
+    }
+    let to = |p: kurbo::Point, l: &kurbo::Line| kurbo::ParamCurveNearest::nearest(l, p, 1e-9).distance_sq.sqrt();
+    to(a.p0, b).min(to(a.p1, b)).min(to(b.p0, a)).min(to(b.p1, a))
+}
+
+/// The most segment pairs [`glyphs_overlap`] compares before it gives up (and the type goes out
+/// as outlines): some tens of milliseconds.
+const OVERLAP_CHECKS: usize = 20_000_000;
