@@ -1,13 +1,13 @@
 //! The Properties panel's Tool Options section, shown with nothing selected: the active tool's main options and a
 //! button that opens its Tool Options dialog.
 
-use craft::behavior::{EditEvent, EditEvents};
+use craft::behavior::EditEvent;
 use craft::keymap::CommandRef;
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _, Sizing};
 use craft::ui::form::Field;
 use craft::ui::runtime::env::UnitKind;
-use craft::ui::text::NumberField;
+use craft::ui::text::{NumberField, NumberOutput};
 use egui::Ui;
 use serde_json::{Map, json};
 use vectorcraft_tools::distort::liquify::LiquifyKind;
@@ -118,13 +118,18 @@ fn liquify_fields(app: &mut VectorcraftApp, ui: &mut Ui, kind: LiquifyKind) {
     let lengths = crate::canvas::rulers::general_lengths(app);
     let mut set = Map::new();
     let mut draft = app.ui.properties_panel.tool_draft.take().filter(|draft| draft.target.holds(draft.key, &edit_target));
-    // Takes one field's events. `shown` is the number the field was given, and `to_option` turns the field's number
-    // into the option's value. A field back at the number it was given holds no draft.
-    let mut edited = |key: &'static str, shown: Option<f64>, events: &EditEvents<Option<f64>>, to_option: fn(f64) -> f64| {
+    // Takes one field's output. `shown` is the number the field was given, and `to_option` turns the field's number
+    // into the option's value. A field back at the number it was given, or whose typed text it refused, holds no draft.
+    let mut edited = |key: &'static str, shown: Option<f64>, out: &NumberOutput, to_option: fn(f64) -> f64| {
+        let events = &out.edit.events;
         if let Some(v) = events.committed().copied().flatten().map(to_option)
             && opts[key].as_f64() != Some(v)
         {
             set.insert(key.to_owned(), json!(v));
+        }
+        if out.rejected {
+            draft = draft.take().filter(|draft| draft.key != key);
+            return;
         }
         match events.last() {
             Some(EditEvent::Update { value, .. }) => {
@@ -138,7 +143,7 @@ fn liquify_fields(app: &mut VectorcraftApp, ui: &mut Ui, kind: LiquifyKind) {
         let now = opts[key].as_f64();
         Field::new(name).show(ui, |ui, _| {
             let out = NumberField::length(name, Bind::given(now), lengths).range(0.5..=10_000.0).scrub_by_label().edit_target(length_target).show(ui);
-            edited(key, now, &out.edit.events, |v| v);
+            edited(key, now, &out, |v| v);
         });
     }
     // The tool keeps Intensity as a fraction. The field shows a whole percentage, as the dialog does, and sets the one shown.
@@ -155,7 +160,7 @@ fn liquify_fields(app: &mut VectorcraftApp, ui: &mut Ui, kind: LiquifyKind) {
             // A value typed is also dropped when Use Pressure Pen dims the field.
             .edit_target((target, pressure))
             .show(ui);
-        edited("intensity", intensity, &out.edit.events, |v| v.round() / 100.0);
+        edited("intensity", intensity, &out, |v| v.round() / 100.0);
     });
     if kind == LiquifyKind::Twirl {
         let now = opts["rate"].as_f64();
@@ -166,14 +171,14 @@ fn liquify_fields(app: &mut VectorcraftApp, ui: &mut Ui, kind: LiquifyKind) {
                 .scrub_by_label()
                 .edit_target(target)
                 .show(ui);
-            edited("rate", now, &out.edit.events, |v| v);
+            edited("rate", now, &out, |v| v);
         });
     }
     if kind.has_affects() {
         let now = opts["complexity"].as_f64();
         Field::new(tl!("Complexity")).show(ui, |ui, _| {
             let out = NumberField::new(tl!("Complexity"), Bind::given(now)).range(0.0..=15.0).step(1.0).scrub_by_label().edit_target(target).show(ui);
-            edited("complexity", now, &out.edit.events, |v| v);
+            edited("complexity", now, &out, |v| v);
         });
     }
     app.ui.properties_panel.tool_draft = draft.map(|draft| ToolDraft { shown: true, ..draft });

@@ -3432,6 +3432,7 @@ fn a_liquify_value_typed_for_one_tool_is_dropped_when_another_becomes_active() {
     app.select_tool("scallop");
     let mut panel = Panel::new(app, show);
     let before = panel.app().session.tool_options_of("crystallize")["complexity"].clone();
+    let scallop_before = panel.app().session.tool_options_of("scallop")["complexity"].clone();
     panel.focus("Complexity");
     panel.key(Key::A, Modifiers::COMMAND);
     panel.type_text("9");
@@ -3439,6 +3440,7 @@ fn a_liquify_value_typed_for_one_tool_is_dropped_when_another_becomes_active() {
     panel.frame();
     panel.key(Key::Enter, Modifiers::NONE);
     assert_eq!(panel.app().session.tool_options_of("crystallize")["complexity"], before, "Scallop's draft is not set on Crystallize");
+    assert_eq!(panel.app().session.tool_options_of("scallop")["complexity"], scallop_before, "switching tools does not set the draft on Scallop");
 }
 
 #[test]
@@ -3579,6 +3581,14 @@ fn a_canvas_press_sets_a_liquify_draft_only_while_its_field_stands() {
     panel.frame();
     commit_tool_draft(&mut panel.app());
     assert_eq!(intensity(&panel), Some(0.304), "a cleared field leaves the stored value");
+
+    let mut panel = typed("Intensity");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("abc");
+    panel.key(Key::Enter, Modifiers::NONE);
+    panel.frame();
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(intensity(&panel), before, "text the field refuses leaves the stored value");
 
     let panel = typed("Intensity");
     // The pass that drew the section ends, then one that did not.
