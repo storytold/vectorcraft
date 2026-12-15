@@ -644,7 +644,9 @@ fn mesh_group(d: &mut Document, n: &Node, left: &mut MeshBudget) -> Result<Node>
     let pieces = if wraps { m.pieces(8) } else { m.overlapping_pieces(8) };
     left.take(&pieces)?;
     let mut g = live::expanded_group_with_children(n, live::mesh_piece_nodes(m, pieces));
-    if knocked_out {
+    // A mesh is one element. An explicit knockout setting on the leaf cannot become active
+    // between its pieces when it becomes a group.
+    if knocked_out || n.knockout == vectorcraft_doc::Knockout::On {
         g.knockout = vectorcraft_doc::Knockout::Off;
     }
     g.appearance.effects = n.appearance.effects.clone();

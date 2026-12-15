@@ -2465,6 +2465,42 @@ fn object_expand_covers_the_seams_of_an_opaque_mesh() {
     }
 }
 
+fn assert_mesh_expands_without_new_knockout(command: &str) {
+    let render_mesh = |command, knockout| {
+        let mut s = session();
+        let mesh = mesh_square(&mut s, Rect::new(40.0, 40.0, 160.0, 160.0), 1, 2);
+        // The translucent second patch folds back over the first. Its pieces should composite
+        // over the first patch without erasing any of it.
+        for (index, y) in [(2, 40.0), (5, 160.0)] {
+            run(&mut s, "object.mesh.movePoint", json!({"id": mesh.0, "index": index, "x": 70.0, "y": y}));
+        }
+        run(&mut s, "object.mesh.setPointColor", json!({"id": mesh.0, "points": [0, 1, 2, 3, 4, 5], "opacity": 0.45}));
+        run(&mut s, "object.setProps", json!({"id": mesh.0, "knockout": knockout}));
+        assert!(!node(&s, mesh).knocks_out(false), "the live mesh is a leaf");
+        let before = render(&s);
+        run(&mut s, command, json!({}));
+        let expanded = node(&s, mesh);
+        assert!(matches!(expanded.kind, NodeKind::Group { .. }));
+        (before, render(&s), expanded.knocks_out(false))
+    };
+
+    let (mesh_neutral, expanded_neutral, _) = render_mesh(command, "neutral");
+    let (mesh_on, expanded_on, pieces_knock_out) = render_mesh(command, "on");
+    assert_eq!(differing(&mesh_neutral, &mesh_on, 0), 0, "knockout is inert on the live mesh");
+    assert_eq!(differing(&expanded_neutral, &expanded_on, 0), 0, "{command} should preserve compositing");
+    assert!(!pieces_knock_out, "{command} must not activate an inert knockout flag");
+}
+
+#[test]
+fn object_expand_does_not_enable_knockout_between_mesh_pieces() {
+    assert_mesh_expands_without_new_knockout("object.expand");
+}
+
+#[test]
+fn expand_gradient_mesh_does_not_enable_knockout_between_its_pieces() {
+    assert_mesh_expands_without_new_knockout("object.mesh.expand");
+}
+
 #[test]
 fn object_expand_keeps_the_middle_of_a_wrapping_mesh_covered() {
     let mut s = session();
