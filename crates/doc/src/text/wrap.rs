@@ -235,6 +235,24 @@ fn same_layer(before: &Document, index: usize, layer: &Arc<Node>) -> bool {
     before.layers.get(index).is_some_and(|b| Arc::ptr_eq(b, layer)) || before.layers.iter().any(|b| b.id == layer.id && Arc::ptr_eq(b, layer))
 }
 
+/// Whether only artwork unrelated to a stored stack's wrap sources and area frames changed.
+pub fn same_wrap_inputs(before: &[Arc<Node>], after: &[Arc<Node>]) -> bool {
+    let inputs = |roots: &[Arc<Node>]| {
+        let mut items = Vec::new();
+        for root in roots {
+            collect(root, &mut items);
+        }
+        items
+            .into_iter()
+            .map(|item| match item {
+                Item::Wrap(node) => (true, std::ptr::from_ref(node)),
+                Item::Text(node) => (false, std::ptr::from_ref(node)),
+            })
+            .collect::<Vec<_>>()
+    };
+    inputs(before) == inputs(after)
+}
+
 /// Resolve the wrap shapes (`TextObject::wrap`, text space) of each area text object from the
 /// outlines of the wrap objects above it in its layer. With `before`, the layers it holds unchanged
 /// are skipped; without it, every layer is resolved. Returns the area text objects whose shapes

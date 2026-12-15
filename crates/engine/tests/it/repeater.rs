@@ -938,6 +938,25 @@ fn review_inline_bounds_follow_refreshed_backdrop() {
     let NodeKind::Text(t) = &d.node(text).unwrap().kind else { panic!("text") };
     let (layout, _) = vectorcraft_text::layout_and_ink(vectorcraft_text::FontDb::global(), t);
     assert_eq!(after.1, Some(layout.bounds));
+
+    let sample = |d: &vectorcraft_doc::Document| {
+        let NodeKind::Repeat(repeat) = &d.symbols[0].art.kind else { panic!("inline repeat") };
+        let RepeatKind::Repeater(grid) = &repeat.kind else { panic!("inline grid") };
+        grid.backdrop.sample.clone()
+    };
+    let before_scale = sample(d);
+    s.edit("Scale sampled copies without changing the boundary", |doc, _| {
+        let NodeKind::Repeat(repeat) = &mut Arc::make_mut(&mut doc.symbols[0].art).kind else { panic!("inline repeat") };
+        let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("inline grid") };
+        grid.backdrop.scale_min = 200.0;
+        grid.backdrop.scale_max = 200.0;
+        Ok(())
+    })
+    .unwrap();
+    let d = &s.doc().unwrap().doc;
+    assert_eq!(sample(d), before_scale, "the background sample never changes during a scale-only edit");
+    assert_ne!(measure(d).0, after.0, "the inline asset follows the repeated art's new size");
+    assert_ne!(stored_wrap(d), after_wrap, "the same stored wrap follows the new inline size");
 }
 
 fn text_under_a_pattern_scaled_repeater() -> (Session, NodeId, NodeId) {

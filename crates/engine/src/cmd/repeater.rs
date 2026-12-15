@@ -236,9 +236,11 @@ fn stored_patterns(doc: &Document) -> impl Iterator<Item = &PatternDef> {
 }
 
 /// Inline measurement updates placed text children without resolving the text that wraps
-/// around them. Rebuild each changed stored stack in its own coordinates before resampling.
-pub(crate) fn refresh_stored_inline_wrap(before: &Document, doc: &mut Document, wrap: &mut WrapRefreshBudget) -> Result<bool> {
-    let mut any = false;
+/// around them. Return whether stored art changed and whether resolving its wrap changed any
+/// more art, so another inline measurement is needed only after a layout actually changes.
+pub(crate) fn refresh_stored_inline_wrap(before: &Document, doc: &mut Document, wrap: &mut WrapRefreshBudget) -> Result<(bool, bool)> {
+    let mut stored_changed = false;
+    let mut layout_changed = false;
     let roots = doc
         .symbols
         .iter_mut()
@@ -248,8 +250,10 @@ pub(crate) fn refresh_stored_inline_wrap(before: &Document, doc: &mut Document, 
     for (old, art) in definition_roots(before).zip(roots) {
         if !Arc::ptr_eq(old, art) {
             let masks = refresh_inline_mask_wrap(old, art, wrap)?.unwrap_or_else(|| art.clone());
-            *art = refresh_stored_wrap(masks, wrap)?;
-            any = true;
+            let resolved = refresh_changed_stored_wrap(old, masks, wrap)?;
+            layout_changed |= !Arc::ptr_eq(art, &resolved);
+            *art = resolved;
+            stored_changed = true;
         }
     }
     let patterns = doc.patterns.iter_mut().chain(doc.pattern_edit.iter_mut().filter_map(|edit| edit.original.as_mut()));
@@ -258,19 +262,25 @@ pub(crate) fn refresh_stored_inline_wrap(before: &Document, doc: &mut Document, 
             for (old, art) in old.art.iter().zip(&mut tile.art) {
                 if let Some(updated) = refresh_inline_mask_wrap(old, art, wrap)? {
                     *art = updated;
+                    layout_changed = true;
                 }
             }
-            tile.art = resolve_tile_wrap(std::mem::take(&mut tile.art), wrap)?;
-            any = true;
+            if !vectorcraft_doc::text::same_wrap_inputs(&old.art, &tile.art) {
+                let resolved = resolve_tile_wrap(tile.art.clone(), wrap)?;
+                layout_changed |= tile.art.iter().zip(&resolved).any(|(a, b)| !Arc::ptr_eq(a, b));
+                tile.art = resolved;
+            }
+            stored_changed = true;
         }
     }
     for (old, layer) in before.layers.iter().zip(&mut doc.layers) {
         if let Some(updated) = refresh_inline_mask_wrap(old, layer, wrap)? {
             *layer = updated;
-            any = true;
+            stored_changed = true;
+            layout_changed = true;
         }
     }
-    Ok(any)
+    Ok((stored_changed, layout_changed))
 }
 
 // The inline pass only updates and clones art. Positions and IDs of the stack members stay fixed.
@@ -284,7 +294,7 @@ fn refresh_inline_mask_wrap(old: &Arc<Node>, art: &Arc<Node>, wrap: &mut WrapRef
         && !Arc::ptr_eq(&old.art, &mask.art)
     {
         let masks = refresh_inline_mask_wrap(&old.art, &mask.art, wrap)?.unwrap_or_else(|| mask.art.clone());
-        let resolved = refresh_stored_wrap(masks, wrap)?;
+        let resolved = refresh_changed_stored_wrap(&old.art, masks, wrap)?;
         if !Arc::ptr_eq(&resolved, &mask.art) {
             let mut root = (**art).clone();
             if let Some(mask) = root.extras_mut().mask.as_mut() {
@@ -303,6 +313,17 @@ fn refresh_inline_mask_wrap(old: &Arc<Node>, art: &Arc<Node>, wrap: &mut WrapRef
         }
     }
     Ok(updated.map(Arc::new))
+}
+
+fn refresh_changed_stored_wrap(before: &Arc<Node>, art: Arc<Node>, wrap: &mut WrapRefreshBudget) -> Result<Arc<Node>> {
+    fn roots(root: &Arc<Node>) -> &[Arc<Node>] {
+        if matches!(root.kind, NodeKind::Group { clip: false, .. }) {
+            root.children().map_or(&[][..], Vec::as_slice)
+        } else {
+            std::slice::from_ref(root)
+        }
+    }
+    if vectorcraft_doc::text::same_wrap_inputs(roots(before), roots(&art)) { Ok(art) } else { refresh_stored_wrap(art, wrap) }
 }
 
 fn refresh_stored_backdrops(

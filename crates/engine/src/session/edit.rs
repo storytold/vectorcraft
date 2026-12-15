@@ -21,6 +21,29 @@ pub(crate) fn previews_run() -> usize {
     PREVIEWS.get()
 }
 
+fn refresh_inline_layout(
+    doc: &mut Arc<Document>,
+    before: &Document,
+    last: Option<&cmd::inline::Resolved>,
+    wrap: &mut cmd::textwrap::WrapRefreshBudget,
+) -> Result<(Option<cmd::inline::Resolved>, bool)> {
+    let mut resolved = None;
+    let mut stored_changed = false;
+    for _ in 0..vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
+        let previous = doc.clone();
+        let Some(measured) = cmd::inline::refresh(resolved.as_ref().or(last), before, Arc::make_mut(doc)) else { break };
+        // Keep the snapshot actually measured. Resolving stored wraps can in turn change the
+        // bounds seen by another inline placement.
+        resolved = Some((doc.clone(), measured));
+        let (changed, layout_changed) = cmd::repeater::refresh_stored_inline_wrap(&previous, Arc::make_mut(doc), wrap)?;
+        stored_changed |= changed;
+        if !layout_changed {
+            break;
+        }
+    }
+    Ok((resolved, stored_changed))
+}
+
 /// Refresh sampled artwork before the inline and area-text layouts that depend on its bounds.
 fn refresh_repeater_dependents(
     st: &mut crate::DocState,
@@ -43,10 +66,9 @@ fn refresh_repeater_dependents(
         };
         let before_inline = st.doc.clone();
         let editing = same_symbol_editor || st.doc.mask_edit.is_some();
-        let mut stored_inline_changed = false;
-        if let Some(m) = cmd::inline::refresh(st.inline_resolved.as_ref(), baseline, Arc::make_mut(&mut st.doc)) {
-            st.inline_resolved = Some((st.doc.clone(), m));
-            stored_inline_changed = cmd::repeater::refresh_stored_inline_wrap(&before_inline, Arc::make_mut(&mut st.doc), wrap)?;
+        let (resolved, stored_inline_changed) = refresh_inline_layout(&mut st.doc, baseline, st.inline_resolved.as_ref(), wrap)?;
+        if resolved.is_some() {
+            st.inline_resolved = resolved;
         }
         // Changing sampled scale or rotation can change the geometry of a placed
         // symbol. Refresh its dimension and connector dependents before the one
@@ -132,8 +154,7 @@ fn refresh_edit_text_layout(st: &mut crate::DocState, before: &Document, wrap: &
         cmd::symboledit::sync(before, Arc::make_mut(&mut st.doc), wrap)?;
     }
     // Inline graphics in text follow their symbols.
-    let measured = cmd::inline::refresh(st.inline_resolved.as_ref(), before, Arc::make_mut(&mut st.doc));
-    let mut resolved = measured.map(|m| (st.doc.clone(), m));
+    let (mut resolved, _) = refresh_inline_layout(&mut st.doc, before, st.inline_resolved.as_ref(), wrap)?;
     // The document the passes below start from, for the symbol to follow what they
     // change on its editing layer.
     let synced = st.doc.symbol_edit.is_some().then(|| st.doc.clone());
@@ -159,8 +180,9 @@ fn refresh_edit_text_layout(st: &mut crate::DocState, before: &Document, wrap: &
     {
         let resynced = st.doc.clone();
         let last = resolved.as_ref().or(st.inline_resolved.as_ref());
-        if let Some(m) = cmd::inline::refresh(last, synced, Arc::make_mut(&mut st.doc)) {
-            resolved = Some((st.doc.clone(), m));
+        let (changed, _) = refresh_inline_layout(&mut st.doc, synced, last, wrap)?;
+        if changed.is_some() {
+            resolved = changed;
             wrap.refresh_layers(&resynced, Arc::make_mut(&mut st.doc))?;
         }
         if !st.doc.text_threads.is_empty() {
