@@ -86,7 +86,7 @@ pub use encode::{
 pub(crate) use encode::{anti_alias, background, with_single_artboard};
 pub(crate) use export::{EXPORT_PARAMS, export_crop, isolated};
 pub use export::{expand_export_presets, export_doc, export_source, selection_doc, unused_option_notes};
-pub(crate) use export::{include_artboard_fill, with_artboard_fills};
+pub(crate) use export::include_artboard_fill;
 pub(crate) use load::decode_native_file;
 use load::err;
 pub(crate) use load::import_svg;
