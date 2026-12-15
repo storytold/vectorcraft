@@ -357,6 +357,42 @@ fn scaled_symbols_trim_their_placed_curves() {
     });
 }
 
+/// Outlined character strokes trim in text space before the instance scales them.
+#[test]
+fn scaled_symbol_character_strokes_trim_in_text_space() {
+    use craft_geom::Point;
+    use vectorcraft_doc::{CharStyle, TextObject};
+    use vectorcraft_effects::stroke::with_trim_inner_lobes;
+    use vectorcraft_svg::Profile;
+
+    let mut d = Document::new(400.0, 400.0);
+    let xf = Affine::translate((100.0, 100.0)) * Affine::scale(2.0);
+    let style = CharStyle { fill: Paint::None, stroke: Paint::solid(Color::BLACK), stroke_width: 40.0, size: 12.0, ..Default::default() };
+    let mut t = TextObject::point(Point::ZERO, "O", style);
+    let art = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t.clone())));
+    let mut direct = d.clone();
+    t.xf = xf * t.xf;
+    let text = Node::new(art.id, NodeKind::Text(Box::new(t)));
+    direct.insert(Some(d.layers[0].id), usize::MAX, text).unwrap();
+    d.symbols.push(Symbol { dynamic: false, name: "Type".into(), art: Arc::new(art) });
+    instance(&mut d, "Type", xf);
+
+    // Tiny writes each instance's own art. Apply the same transform to the standalone text so
+    // the emitted path data can be compared directly.
+    let opts = ExportOptions { outline_text: true, profile: Profile::Tiny12, ..Default::default() };
+    let paths = |doc: &Document| {
+        let svg = export(doc, &opts);
+        svg.split("<path d=\"").skip(1).filter_map(|p| p.split_once('"').map(|(d, _)| d.to_string())).collect::<Vec<_>>()
+    };
+    let full = with_trim_inner_lobes(false, || paths(&direct));
+    with_trim_inner_lobes(true, || {
+        let trimmed = paths(&direct);
+        assert!(!trimmed.is_empty());
+        assert_ne!(trimmed, full);
+        assert_eq!(paths(&d), trimmed);
+    });
+}
+
 /// Area type with a stroked type path reuses its symbol when moved, but a scaled instance gets
 /// its own art so the type path's stroke weight stays unchanged.
 #[test]

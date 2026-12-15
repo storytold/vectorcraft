@@ -501,11 +501,7 @@ mod tests {
         kurbo::Arc::new(center, (30.0, 30.0), 0.0, 1.5 * std::f64::consts::PI, 0.0).to_cubic_beziers(0.01, |a, b, c| arc.curve_to(a, b, c));
         let mut doc = Document::new(300.0, 300.0);
         let mut art = Node::path(doc.alloc_id(), PathData::from_bezpath(&arc), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
-        art.appearance.effects.push(vectorcraft_doc::Effect {
-            id: "path.outlineStroke".into(),
-            params: json!({"width": 150.0}),
-            visible: true,
-        });
+        art.appearance.effects.push(vectorcraft_doc::Effect { id: "path.outlineStroke".into(), params: json!({"width": 150.0}), visible: true });
         doc.symbols.push(Symbol { name: "Arc".into(), art: Arc::new(art), dynamic: false });
 
         let off = with_trim_inner_lobes(false, || heads_of(&doc));

@@ -772,10 +772,15 @@ pub(super) fn with_trim_param(s: &mut Session, p: &Value, cmd: &str, run: impl F
     debug_assert!(TRIM_PARAM_COMMANDS.contains(&cmd), "{cmd} journals trimInnerStrokeLobes");
     let trim = switch_or(p, "trimInnerStrokeLobes", trims_inner_lobes(), cmd)?;
     s.note_journal("trimInnerStrokeLobes", json!(trim));
+    with_trim_warning(trim, || run(s))
+}
+
+/// Run with the requested trimming setting and add any outline fallback to the reply.
+pub(super) fn with_trim_warning(trim: bool, run: impl FnOnce() -> Result<Value>) -> Result<Value> {
     if !trim {
-        return with_trim_inner_lobes(false, || run(s));
+        return with_trim_inner_lobes(false, run);
     }
-    let (result, fallback) = with_lobe_fallback(|| with_trim_inner_lobes(true, || run(s)));
+    let (result, fallback) = with_lobe_fallback(|| with_trim_inner_lobes(true, run));
     let mut result = result?;
     if fallback && let Some(fields) = result.as_object_mut() {
         let warning = match fields.get("warning").and_then(Value::as_str) {

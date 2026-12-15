@@ -241,7 +241,7 @@ pub fn report(doc: &Document, roots: &[NodeId], o: &FlattenOptions) -> Result<Fl
 fn report_with_plan(doc: &Document, make_plan: impl FnOnce() -> Result<Plan>) -> Result<FlattenReport> {
     let (plan, fallback) = with_lobe_fallback(make_plan);
     let plan = plan?;
-    let mut r = FlattenReport { transparent: plan.transparent, warning: fallback.then_some(STROKE_OUTLINE_LOBES), ..Default::default() };
+    let mut r = FlattenReport { transparent: plan.transparent, ..Default::default() };
     // Every object under `id` (but a compound path's own pieces), visible ones only.
     fn visit(n: &Node, f: &mut dyn FnMut(&Node)) {
         if !n.visible {
@@ -283,6 +283,7 @@ fn report_with_plan(doc: &Document, make_plan: impl FnOnce() -> Result<Plan>) ->
         r.text.extend(&k.shown_text);
         r.strokes.extend(&k.shown_strokes);
     }
+    r.warning = (fallback && !r.affected.is_empty()).then_some(STROKE_OUTLINE_LOBES);
     r.affected.sort_by_key(|id| doc.index_path(*id));
     Ok(r)
 }
@@ -320,24 +321,33 @@ pub(super) fn preview(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
-/// A fallback during preview planning appears in both the shared report and its automation reply.
+/// A fallback appears in the preview only when flattening would change the document.
 #[cfg(test)]
 #[test]
 fn preview_reports_stroke_outline_fallbacks() {
     use vectorcraft_render::effects::stroke::{note_lobe_fallback, with_trim_inner_lobes};
 
-    let doc = Document::new(100.0, 100.0);
-    let options = FlattenOptions::default();
+    let mut doc = Document::new(100.0, 100.0);
+    let id = doc.alloc_id();
+    let shape = craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 50.0));
+    let n = Node::path(id, shape, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0));
+    doc.insert(Some(doc.layers[0].id), 0, n).unwrap();
     with_trim_inner_lobes(true, || {
-        let r = report_with_plan(&doc, || {
-            note_lobe_fallback();
-            plan(&doc, &[], &options, false)
-        })
-        .unwrap();
+        let preview = |strokes_to_outlines| {
+            report_with_plan(&doc, || {
+                note_lobe_fallback();
+                let options = FlattenOptions { strokes_to_outlines, ..Default::default() };
+                plan(&doc, &[id], &options, false)
+            })
+            .unwrap()
+        };
+        let r = preview(true);
         assert_eq!(r.warning, Some(STROKE_OUTLINE_LOBES));
         assert_eq!(r.to_json(&doc, Highlight::None)["warning"], STROKE_OUTLINE_LOBES);
 
-        let r = report(&doc, &[], &options).unwrap();
+        let r = preview(false);
+        assert!(r.to_json(&doc, Highlight::None).get("warning").is_none());
+        let r = report(&doc, &[id], &FlattenOptions { strokes_to_outlines: true, ..Default::default() }).unwrap();
         assert!(r.to_json(&doc, Highlight::None).get("warning").is_none());
     });
 }

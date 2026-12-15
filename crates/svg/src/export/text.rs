@@ -248,7 +248,10 @@ impl Writer<'_> {
             let glyphs = Node::path(NodeId(u64::MAX), pd.clone(), run.style.appearance());
             let d = self.path_d(&pd, self.xf);
             let suppressed = std::mem::replace(&mut self.suppress_identity, true);
+            // Character strokes are outlined in text space before the instance transforms them.
+            let saved_stroke_xf = std::mem::replace(&mut self.stroke_instance_xf, Affine::IDENTITY);
             self.shape(&glyphs, &d, None, &[&pd], FillRule::NonZero, Some(lay.bounds));
+            self.stroke_instance_xf = saved_stroke_xf;
             self.suppress_identity = suppressed;
         }
         self.xf = saved;
@@ -436,7 +439,9 @@ impl Writer<'_> {
             let ap = vectorcraft_doc::Appearance { items: vec![AppearanceItem::Stroke(run.style.stroke_layer())], ..Default::default() };
             let d = self.path_d(&pd, self.xf);
             let suppressed = std::mem::replace(&mut self.suppress_identity, true);
+            let saved_stroke_xf = std::mem::replace(&mut self.stroke_instance_xf, Affine::IDENTITY);
             self.shape(&Node::path(NodeId(u64::MAX), pd.clone(), ap), &d, None, &[&pd], FillRule::NonZero, Some(lay.bounds));
+            self.stroke_instance_xf = saved_stroke_xf;
             self.suppress_identity = suppressed;
         }
         self.xf = saved;

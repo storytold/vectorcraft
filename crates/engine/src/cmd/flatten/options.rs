@@ -190,7 +190,15 @@ pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     if roots.is_empty() {
         return Err(EngineError::Other("Flatten Transparency: select objects to flatten".into()));
     }
-    with_trim_param(s, p, C, |s| flatten_roots(s, roots, o))
+    let revision = s.doc()?.revision;
+    let mut out = with_trim_param(s, p, C, |s| flatten_roots(s, roots, o))?;
+    // Planning can encounter a fallback even when there is no edit to apply.
+    if s.doc()?.revision == revision
+        && let Some(fields) = out.as_object_mut()
+    {
+        fields.remove("warning");
+    }
+    Ok(out)
 }
 
 /// Plan and apply the flattening using the current trimming setting.

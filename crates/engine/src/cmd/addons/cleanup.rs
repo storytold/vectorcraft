@@ -13,10 +13,11 @@ use craft_geom::{PathData, SubPath};
 use craft_pathops::addons as po;
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{AnchorRef, Document, LockedArtboards, Node, NodeId, NodeKind};
-use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_trim_inner_lobes};
+use vectorcraft_render::effects::stroke::trims_inner_lobes;
 
 use self::checks::{Kind, MAX_OBJECTS, Outcome, Scope, set_path};
 use super::super::edit::selected_roots;
+use super::super::pathops::{with_trim_param, with_trim_warning};
 use super::super::{CommandSpec, bad, checked_ids_or_selection, cmd, has_doc, has_selection, number_or, switch_or, text_param};
 use crate::{EngineError, Result, Session};
 
@@ -48,7 +49,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Health Check",
             ["Object", "Plug-ins", "Artwork Cleanup"],
             None,
-            "{scope?: \"selection\"|\"document\" (default: the selection, or the document while nothing is selected), kinds?: [kind…] (default: all: emptyText, strayPoints (paths of one anchor), unpainted, zeroOpacity, duplicateObjects (a path stacked on an identical one, or type on the same type within 1 pt), offArtboard, duplicateAnchors (neighbours within 0.01 pt), tinyHandles (under 0.01 pt), collinearAnchors (corners on a straight run, turning less than sine 0.005), nearPoints (anchors within 0.01 pt of other paths' anchors), nearlyClosed (ends within 0.01 pt), filledOpenPaths (filled, unstroked open paths), needlessClipGroups (an unpainted clip that clips nothing, hides everything, or is a rectangle round all its art), needlessCompounds (one path or none), needlessGroups (one member or none, nothing of their own), emptyArtboards (the document only)), trimInnerStrokeLobes?: bool (default: the General preference)} find issues without changing anything; locked and hidden objects are left out → {scope, total, findings: [{kind, label, count, ids (the objects, at most 1000), artboards (indexes)}]} for the kinds found",
+            "{scope?: \"selection\"|\"document\" (default: the selection, or the document while nothing is selected), kinds?: [kind…] (default: all: emptyText, strayPoints (paths of one anchor), unpainted, zeroOpacity, duplicateObjects (a path stacked on an identical one, or type on the same type within 1 pt), offArtboard, duplicateAnchors (neighbours within 0.01 pt), tinyHandles (under 0.01 pt), collinearAnchors (corners on a straight run, turning less than sine 0.005), nearPoints (anchors within 0.01 pt of other paths' anchors), nearlyClosed (ends within 0.01 pt), filledOpenPaths (filled, unstroked open paths), needlessClipGroups (an unpainted clip that clips nothing, hides everything, or is a rectangle round all its art), needlessCompounds (one path or none), needlessGroups (one member or none, nothing of their own), emptyArtboards (the document only)), trimInnerStrokeLobes?: bool (default: the General preference)} find issues without changing anything; locked and hidden objects are left out → {scope, total, findings: [{kind, label, count, ids (the objects, at most 1000), artboards (indexes)}], warning?: a stroke outline was too complex to trim}",
             has_doc,
             check
         ),
@@ -57,7 +58,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Show Issue",
             ["Object", "Plug-ins", "Artwork Cleanup"],
             None,
-            "{kind: kind (see addon.cleanup.check), scope?: \"selection\"|\"document\", trimInnerStrokeLobes?: bool (default: the General preference)} select the objects with that issue → {kind, count, ids, artboards}",
+            "{kind: kind (see addon.cleanup.check), scope?: \"selection\"|\"document\", trimInnerStrokeLobes?: bool (default: the General preference)} select the objects with that issue → {kind, count, ids, artboards, warning?: a stroke outline was too complex to trim}",
             has_doc,
             show
         ),
@@ -225,16 +226,18 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "addon.cleanup.check";
     let trim = switch_or(p, "trimInnerStrokeLobes", trims_inner_lobes(), C)?;
     let (scope, name) = scope_of(s, p, C)?;
-    let mut findings = vec![];
-    let mut total = 0;
-    for kind in kinds_of(p, C)? {
-        let o = with_trim_inner_lobes(trim, || dry_run(s, kind, &scope))?;
-        if o.count > 0 {
-            total += o.count;
-            findings.push(finding(kind, &o));
+    with_trim_warning(trim, || {
+        let mut findings = vec![];
+        let mut total = 0;
+        for kind in kinds_of(p, C)? {
+            let o = dry_run(s, kind, &scope)?;
+            if o.count > 0 {
+                total += o.count;
+                findings.push(finding(kind, &o));
+            }
         }
-    }
-    Ok(json!({ "scope": name, "total": total, "findings": findings }))
+        Ok(json!({ "scope": name, "total": total, "findings": findings }))
+    })
 }
 
 fn show(s: &mut Session, p: &Value) -> Result<Value> {
@@ -243,21 +246,23 @@ fn show(s: &mut Session, p: &Value) -> Result<Value> {
     let id = text_param(p, "kind", C)?.ok_or_else(|| bad(C, "missing `kind`"))?;
     let kind = Kind::parse(id).ok_or_else(|| bad(C, format!("unknown issue kind {id:?}")))?;
     let (scope, _) = scope_of(s, p, C)?;
-    let o = with_trim_inner_lobes(trim, || dry_run(s, kind, &scope))?;
-    if o.count == 0 {
-        return Err(EngineError::Other("None of these issues are left: check again".into()));
-    }
-    // Artboards are no objects to select: the selection stays as it is for them.
-    let ids = o.ids.clone();
-    if !ids.is_empty() {
-        s.select(|_, sel| sel.set(ids))?;
-    }
-    Ok(finding(kind, &o))
+    with_trim_warning(trim, || {
+        let o = dry_run(s, kind, &scope)?;
+        if o.count == 0 {
+            return Err(EngineError::Other("None of these issues are left: check again".into()));
+        }
+        // Artboards are no objects to select: the selection stays as it is for them.
+        let ids = o.ids.clone();
+        if !ids.is_empty() {
+            s.select(|_, sel| sel.set(ids))?;
+        }
+        Ok(finding(kind, &o))
+    })
 }
 
 fn fix(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "addon.cleanup.fix";
-    super::super::pathops::with_trim_param(s, p, C, |s| fix_with_trim(s, p, C))
+    with_trim_param(s, p, C, |s| fix_with_trim(s, p, C))
 }
 
 /// Fix issues using the current trimming setting when evaluating clipping paths.

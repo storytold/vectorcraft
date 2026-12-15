@@ -202,6 +202,9 @@ fn check(app: &mut VectorcraftApp, scope: Option<&str>) {
             let row = |f: &Value| Some((f["kind"].as_str()?.to_string(), f["label"].as_str()?.to_string(), f["count"].as_u64()?));
             r.rows = v["findings"].as_array().into_iter().flatten().filter_map(row).collect();
             app.addon_panels.cleanup = Some(r);
+            if let Some(warning) = v["warning"].as_str() {
+                app.status(warning);
+            }
         }
         Err(e) => app.status(e.to_string()),
     }
