@@ -805,6 +805,7 @@ pub(crate) mod testutil {
             revision: (0, 0),
             deferred_text_preview: false,
             selection: s,
+            cancel_selection: None,
             zoom: 1.0,
             marquee_mode: MarqueeMode::Touching,
             isolation: None,

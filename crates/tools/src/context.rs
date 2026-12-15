@@ -217,6 +217,9 @@ pub struct ToolContext<'a> {
     /// pending runs are current text, rather than an edit from outside the tool.
     pub deferred_text_preview: bool,
     pub selection: &'a Selection,
+    /// Works out the selection [`crate::Action::Cancel`] brings back: the one the open interaction
+    /// began with, without the guides and slices locked or hidden since. None while none is open.
+    pub cancel_selection: Option<&'a dyn Fn() -> Selection>,
     /// Screen pixels per document point.
     pub zoom: f64,
     /// Selection-tool marquee rule; other selection tools keep their own rules.

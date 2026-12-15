@@ -664,6 +664,14 @@ impl Session {
         let (unit, stroke_unit) = (self.general_unit(), self.stroke_unit());
         let smart_guides = view.smart_guides && !view.pixel_preview;
         let (pick_stop, armed_for_tool) = self.pick_stop();
+        let menu = &self.menu;
+        let cancel_selection = st.interaction.as_ref().map(|it| {
+            move || {
+                let mut restored = Selection::clone(&it.selection);
+                crate::deselect_hidden(menu, &it.doc, &mut restored);
+                restored
+            }
+        });
         let cx = ToolContext {
             doc: &st.doc,
             ruler_origin: st.doc.ruler_origin_for(view.artboard),
@@ -674,6 +682,7 @@ impl Session {
                     && it.preview.as_ref().is_some_and(|(cmd, _)| cmd == "text.editRange")
             }),
             selection: &st.selection,
+            cancel_selection: cancel_selection.as_ref().map(|restored| restored as &dyn Fn() -> Selection),
             zoom: view.zoom,
             isolation: st.isolation,
             paint: &self.paint,

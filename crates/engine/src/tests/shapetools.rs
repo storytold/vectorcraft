@@ -3,7 +3,7 @@
 //! tool's do, through the whole engine (#5477).
 
 use craft_geom::{Point, Rect, Vec2};
-use serde_json::json;
+use serde_json::{Value, json};
 use vectorcraft_doc::{LiveShape, NodeKind};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
@@ -834,6 +834,58 @@ fn select_false_does_not_restore_a_blob_extended_onto_a_locked_artboard() {
     assert!(selected(&s).is_empty());
 }
 
+/// Draws `first` with `cmd`, near the right edge of the canvas, then a stroke that changes the object
+/// it made: `stroke` with the points `(from, 100)` to `(end, 100)`, all x relative to that edge. One
+/// that ends past the edge is refused whether or not the changed object stays selected, and the
+/// artwork, the selection and the undo steps stay as they were. One that ends inside it goes through.
+fn refuses_to_reach_past_the_canvas(first: (&str, Value), cmd: &str, from: f64, stroke: impl Fn(NodeId) -> Value) {
+    let edge = vectorcraft_doc::MAX_COORD;
+    for (keep, select) in [(true, true), (true, false), (false, true), (false, false)] {
+        let what = format!("keepSelected {keep}, select {select}");
+        let mut s = new_doc();
+        let id = NodeId(s.execute(first.0, &first.1).unwrap()["id"].as_u64().unwrap());
+        let before = bounds(&s, id);
+        let steps = undo_steps(&s);
+        let params = |end: f64| {
+            let mut p = stroke(id);
+            p["points"] = json!([[edge + from, 100], [edge + end, 100]]);
+            p["keepSelected"] = json!(keep);
+            p["select"] = json!(select);
+            p
+        };
+
+        let error = s.execute(cmd, &params(20.0)).expect_err(&what);
+        assert!(error.to_string().contains("coordinates out of range"), "{what}: {error}");
+        assert_eq!((bounds(&s, id), selected(&s), undo_steps(&s)), (before, vec![id], steps), "{what}");
+
+        assert_eq!(s.execute(cmd, &params(-20.0)).unwrap()["id"], json!(id.0), "{what}: the stroke changes the object");
+        assert!(bounds(&s, id).x1 > before.x1, "{what}");
+    }
+}
+
+/// The path [`refuses_to_reach_past_the_canvas`] continues or redraws, from 100 to 50 pt inside the edge.
+fn path_by_the_edge() -> (&'static str, Value) {
+    let edge = vectorcraft_doc::MAX_COORD;
+    ("path.create", json!({"anchors": [{"x": edge - 100.0, "y": 100}, {"x": edge - 50.0, "y": 100}]}))
+}
+
+#[test]
+fn a_blob_merge_past_the_canvas_is_refused_when_the_blob_leaves_the_selection() {
+    let edge = vectorcraft_doc::MAX_COORD;
+    let blob = json!({"points": [[edge - 100.0, 100], [edge - 50.0, 100]], "size": 10, "keepSelected": true});
+    refuses_to_reach_past_the_canvas(("path.blob", blob), "path.blob", -60.0, |_| json!({"size": 10}));
+}
+
+#[test]
+fn continuing_a_path_past_the_canvas_is_refused_when_the_path_leaves_the_selection() {
+    refuses_to_reach_past_the_canvas(path_by_the_edge(), "path.freehand", -50.0, |id| json!({"extend": {"id": id.0}}));
+}
+
+#[test]
+fn redrawing_a_path_past_the_canvas_is_refused_when_the_path_leaves_the_selection() {
+    refuses_to_reach_past_the_canvas(path_by_the_edge(), "path.freehand", -50.0, |id| json!({"redraw": {"id": id.0}}));
+}
+
 /// Pen clicks `points` from the Pen tool.
 fn pen_clicks(s: &mut Session, points: &[(f64, f64)]) {
     for &(x, y) in points {
@@ -1161,6 +1213,67 @@ fn the_curvature_tool_selects_the_prior_selection_again_when_a_new_path_is_finis
             assert_eq!(selected(&s), [if select_new { path } else { seed }], "select new {select_new}, close {close}");
         }
     }
+}
+
+/// Escape while a point of a new Curvature path is dragged puts the point back and ends the path. A
+/// path targeted in the Layers panel before the press, or after it and before the drag, stays
+/// selected and targeted; one that was not gives way to the selection from before it. (A target set
+/// during the drag goes with it: a tool drag keeps the selection it began with.)
+#[test]
+fn escape_during_a_curvature_drag_keeps_the_explicitly_targeted_path_selected() {
+    for real_time in [true, false] {
+        for when in ["before the press", "during the press", "never"] {
+            let (mut s, seed) = seeded(false);
+            s.execute("prefs.set", &json!({"key": "realTimeDrawing", "value": real_time})).unwrap();
+            s.select_tool("curvature", view()).unwrap();
+            pen_clicks(&mut s, &[(100.0, 100.0), (200.0, 150.0), (300.0, 100.0)]);
+            let path = newest(&s);
+            let before = bounds(&s, path);
+            let target = |s: &mut Session, now: &str| {
+                if when == now {
+                    s.execute("layer.target", &json!({"id": path.0})).unwrap();
+                }
+            };
+
+            target(&mut s, "before the press");
+            gesture(&mut s, NONE, &[(PointerKind::Down, 200.0, 150.0)]);
+            target(&mut s, "during the press");
+            gesture(&mut s, NONE, &[(PointerKind::Drag, 200.0, 250.0)]);
+            assert_eq!(bounds(&s, path) != before, real_time, "only a live preview moves the path");
+            s.tool_key(ToolKey::Escape, NONE, view()).unwrap();
+
+            let targeted = when != "never";
+            let what = format!("real time {real_time}, targeted {when}");
+            assert_eq!(bounds(&s, path), before, "{what}: the point goes back");
+            assert_eq!(selected(&s), [if targeted { path } else { seed }], "{what}");
+            assert_eq!(s.doc().unwrap().selection.target, targeted.then_some(path), "{what}");
+        }
+    }
+}
+
+/// A ruler guide selected with the path being drawn keeps the path selected when the path ends. One
+/// locked during the drag does not: Escape deselects it, and the selection from before the path
+/// comes back.
+#[test]
+fn escape_during_a_curvature_drag_restores_the_prior_selection_when_the_guide_is_locked() {
+    let (mut s, seed) = seeded(false);
+    s.execute("guide.add", &json!({"vertical": true, "pos": 350.0})).unwrap();
+    s.select_tool("curvature", view()).unwrap();
+    pen_clicks(&mut s, &[(100.0, 100.0), (200.0, 150.0), (300.0, 100.0)]);
+    let path = selected(&s)[0];
+    let point = |s: &Session| s.doc().unwrap().doc.node(path).unwrap().path_data().unwrap().subpaths[0].anchors[1].p;
+    let before = point(&s);
+    s.execute("guide.select", &json!({"indexes": [0], "toggle": true})).unwrap();
+    assert_eq!((selected(&s), super::selected_guides(&s)), (vec![path], vec![0]));
+
+    gesture(&mut s, NONE, &[(PointerKind::Down, 200.0, 150.0), (PointerKind::Drag, 200.0, 250.0)]);
+    assert_ne!(point(&s), before);
+    s.execute("view.guides.lock", &json!({"locked": true})).unwrap();
+    s.tool_key(ToolKey::Escape, NONE, view()).unwrap();
+
+    assert_eq!(selected(&s), [seed]);
+    assert!(s.doc().unwrap().selection.guides.is_empty());
+    assert_eq!(point(&s), before);
 }
 
 /// Finishing a new path preserves a ruler guide added to the selection while drawing.

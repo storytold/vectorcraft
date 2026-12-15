@@ -830,7 +830,9 @@ impl Tool for CurvatureTool {
             ToolKey::Escape | ToolKey::Enter => {
                 let dragging = self.drag.is_some_and(|d| d.2);
                 let drawing = self.active(cx).is_some();
-                let reselect = self.finish_path(cx);
+                // A canceled drag leaves the selection it began with, not the one its preview made.
+                let restored = cx.cancel_selection.filter(|_| dragging).map(|restored| restored());
+                let reselect = self.finish_path(&ToolContext { selection: restored.as_ref().unwrap_or(cx.selection), ..*cx });
                 self.reset();
                 if dragging {
                     return std::iter::once(Action::Cancel).chain(reselect).collect();
