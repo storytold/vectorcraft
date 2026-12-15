@@ -527,8 +527,8 @@ fn a_default_the_selection_does_not_offer_is_not_added() {
     assert!(err.contains("does not offer"), "{err}");
     assert_eq!(app.ui.quick_actions, kept, "nothing changed");
     let listed = app.run(LIST, json!({})).unwrap();
-    let addable = listed["more"].as_array().unwrap().iter().any(|m| m["command"] == "object.expandShape" && m["addable"] == true);
-    assert!(!addable, "{listed}");
+    let row = listed["more"].as_array().unwrap().iter().find(|m| m["command"] == "object.expandShape").expect("Expand Shape is listed");
+    assert_eq!((&row["shown"], &row["addable"]), (&json!(false), &json!(false)), "{row}");
 }
 
 /// A command given with params, as `toolbar.addCommand` takes it, is the same button as its plain id: Lock with empty
@@ -558,6 +558,35 @@ fn a_button_saved_with_params_moves_and_is_removed_by_its_id() {
     app.run(REMOVE, json!({"command": SEND_TO_BACK})).unwrap();
     assert!(!ids(&mut app).iter().any(|id| id == SEND_TO_BACK));
     assert!(!app.ui.quick_actions.get("path").is_some_and(|l| l.iter().any(|id| id.starts_with(SEND_TO_BACK))));
+}
+
+/// Moving a button away and back gives the default order, also where the saved list spells a default as a command with
+/// params, so the kind counts as unchanged again.
+#[test]
+fn the_default_order_is_not_kept_for_a_default_saved_with_params() {
+    let mut app = new_app();
+    front_rect(&mut app);
+    let kept = super::default_ids(&mut app).into_iter().map(|id| if id == "object.lock" { "object.lock {}".to_string() } else { id });
+    let kept: Vec<String> = kept.collect();
+    app.ui.quick_actions.insert("path".to_string(), kept);
+    let moved = app.run(MOVE, json!({"command": "object.lock", "by": -1})).unwrap();
+    assert_eq!(moved["changed"], true);
+    let back = app.run(MOVE, json!({"command": "object.lock", "by": 1})).unwrap();
+    assert_eq!(back["changed"], false);
+    assert!(app.ui.quick_actions.is_empty());
+}
+
+/// Params that are not an object are an error, and the arranged Quick Actions stay.
+#[test]
+fn params_that_are_not_an_object_change_nothing() {
+    let mut app = new_app();
+    front_rect(&mut app);
+    app.run(ADD, json!({"command": SEND_TO_BACK})).unwrap();
+    let kept = app.ui.quick_actions.clone();
+    for id in [RESET, LIST] {
+        assert!(app.run(id, json!([])).unwrap_err().contains("must be an object"), "{id}");
+        assert_eq!(app.ui.quick_actions, kept, "{id}");
+    }
 }
 
 /// Edit Quick Actions in the More menu holds each button's Move Left, Move Right and Remove from Quick Actions, which
@@ -642,4 +671,49 @@ fn image_trace_release_is_listed_for_a_trace() {
     let made = app.session.execute("imageTrace.make", &json!({"preset": "Default"})).unwrap();
     app.run("select.set", json!({"ids": [made["id"]]})).unwrap();
     assert_eq!(listed_of(&mut app, trace), trace);
+
+    // Release and Expand take the outermost selected objects, so a trace selected with the group around it is no target.
+    let outer = app.run("object.group", json!({})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [outer, made["id"]]})).unwrap();
+    assert_eq!(crate::panels::selection_len(&app), 2);
+    assert_eq!(listed_of(&mut app, trace), ["object.hide"]);
+    assert!(app.run("imageTrace.release", json!({})).is_err());
+}
+
+/// A Live Paint group selected with the group around it is no target for Release and Expand, and neither is a group
+/// with one of its own members for Blend › Make: the commands take the outermost selected objects.
+#[test]
+fn rows_follow_the_outermost_selected_objects() {
+    let mut app = new_app();
+    let (back, front) = front_rect(&mut app);
+    let commands = ["object.blend.make", "livePaint.release", "livePaint.merge"];
+    app.run("select.set", json!({"ids": [back, front]})).unwrap();
+    assert_eq!(listed_of(&mut app, commands), ["object.blend.make"]);
+    app.run("select.set", json!({"ids": [front]})).unwrap();
+    let live = app.run("livePaint.make", json!({})).unwrap()["id"].clone();
+    assert_eq!(listed_of(&mut app, commands), ["livePaint.release"]);
+    app.run("select.set", json!({"ids": [back, live]})).unwrap();
+    let outer = app.run("object.group", json!({})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [outer, live]})).unwrap();
+    assert_eq!(crate::panels::selection_len(&app), 2);
+    assert_eq!(listed_of(&mut app, commands), [""; 0]);
+    assert!(app.run("livePaint.release", json!({})).is_err());
+}
+
+/// Release with Perspective is listed only for a selected object that is attached to a plane.
+#[test]
+fn release_with_perspective_needs_an_attached_object() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 800, "height": 600})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 450, "y": 380, "width": 60, "height": 60})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    let release = ["perspective.release", "object.hide", "object.lock"];
+    assert_eq!(listed_of(&mut app, release), ["object.hide", "object.lock"]);
+    app.run("perspective.attach", json!({"ids": [id], "plane": "right"})).unwrap();
+    assert_eq!(listed_of(&mut app, release), release);
+    app.run(ADD, json!({"command": "perspective.release"})).unwrap();
+    assert!(shown(&mut app).iter().any(|action| action.id == "perspective.release" && action.enabled));
+    app.run("perspective.release", json!({})).unwrap();
+    assert_eq!(listed_of(&mut app, release), ["object.hide", "object.lock"]);
+    assert!(shown(&mut app).iter().any(|action| action.id == "perspective.release" && !action.enabled));
 }

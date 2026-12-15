@@ -217,9 +217,11 @@ impl Target {
     }
 }
 
-/// Whether any selected object is an Image Trace object.
+/// Whether the selection holds an Image Trace object that Release and Expand take: one inside another selected object
+/// does not count.
 pub(crate) fn any_trace_selected(app: &VectorcraftApp) -> bool {
-    app.session.active().is_some_and(|st| st.selection.objects.iter().any(|id| st.doc.node(*id).is_some_and(is_trace)))
+    let roots = vectorcraft_engine::cmd::selected_root_ids(&app.session);
+    app.session.active().is_some_and(|st| roots.iter().any(|id| st.doc.node(*id).is_some_and(is_trace)))
 }
 
 /// The image or Image Trace object `imageTrace.make` takes from the selected roots, else the

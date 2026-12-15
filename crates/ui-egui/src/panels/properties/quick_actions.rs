@@ -19,6 +19,7 @@ use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
+use vectorcraft_engine::cmd::selected_root_ids;
 use vectorcraft_tools::builder::{is_live_paint, live_paint_takes};
 use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
 
@@ -146,7 +147,7 @@ fn trace_button_run(app: &VectorcraftApp) -> Option<CommandRef> {
 /// What a command of [`SELECTION_TARGETS`] does without a target in the selection.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Without {
-    /// It is an error, so its button is off.
+    /// It is an error or has nothing to change, so its button is off.
     Fails,
     /// It acts on the whole document or sets defaults, so its button stays on.
     Runs,
@@ -163,7 +164,7 @@ const SELECTION_TARGETS: &[(&str, Without, HasTarget)] = &[
     ("imageTrace.release", Without::Fails, crate::panels::image_trace::any_trace_selected),
     ("imageTrace.expand", Without::Fails, crate::panels::image_trace::any_trace_selected),
     ("livePaint.make", Without::Fails, can_make_live_paint),
-    ("livePaint.merge", Without::Fails, |app| crate::panels::selection_len(app) > 1 && super::can_merge_live_paint(app)),
+    ("livePaint.merge", Without::Fails, super::can_merge_live_paint),
     ("livePaint.release", Without::Fails, has_live_paint),
     ("livePaint.expand", Without::Fails, has_live_paint),
     ("text.setStyle", Without::Fails, has_selected_text),
@@ -172,7 +173,7 @@ const SELECTION_TARGETS: &[(&str, Without, HasTarget)] = &[
         crate::panels::character::text_editing(app).is_some()
             && app.session.active().is_some_and(|st| vectorcraft_engine::cmd::current_symbol(&st.doc).is_some())
     }),
-    ("object.blend.make", Without::Fails, |app| crate::panels::selection_len(app) >= 2),
+    ("object.blend.make", Without::Fails, |app| selected_root_ids(&app.session).len() >= 2),
     ("object.blend.options", Without::Runs, |app| app.session.has_selected_blend()),
     ("object.envelope.options", Without::Runs, |app| crate::menus::enabled(app, "object.envelope.release")),
     ("object.pattern.edit", Without::Fails, |app| {
@@ -189,10 +190,15 @@ const SELECTION_TARGETS: &[(&str, Without, HasTarget)] = &[
     ("perspective.attach", Without::Fails, |app| {
         has_selected_objects(app) && app.session.active().is_some_and(|st| PerspectiveGrid::current(&st.doc).plane != Plane::None)
     }),
-    ("perspective.release", Without::Fails, has_selected_objects),
+    ("perspective.release", Without::Fails, |app| {
+        app.session.active().is_some_and(|st| {
+            let grid = PerspectiveGrid::current(&st.doc);
+            selected_root_ids(&app.session).into_iter().any(|id| grid.attachment_of(&st.doc, id).is_some())
+        })
+    }),
     ("perspective.plane.matchObject", Without::Fails, |app| {
         app.session.active().is_some_and(|st| {
-            st.selection.objects.first().is_some_and(|&id| PerspectiveGrid::effective(&st.doc).attachment_of(&st.doc, id).is_some())
+            st.selection.objects.first().is_some_and(|&id| PerspectiveGrid::current(&st.doc).attachment_of(&st.doc, id).is_some())
         })
     }),
     ("perspective.editText", Without::Fails, |app| {
@@ -230,15 +236,15 @@ fn has_trace_target(app: &VectorcraftApp) -> bool {
 /// is made already.
 fn can_make_live_paint(app: &VectorcraftApp) -> bool {
     app.session.active().is_some_and(|st| {
-        let nodes: Vec<_> = st.selection.objects.iter().filter_map(|id| st.doc.node(*id)).collect();
+        let nodes: Vec<_> = selected_root_ids(&app.session).into_iter().filter_map(|id| st.doc.node(id)).collect();
         let made_already = matches!(nodes.as_slice(), [only] if is_live_paint(only));
         !nodes.is_empty() && !made_already && nodes.into_iter().all(live_paint_takes)
     })
 }
 
-/// Whether a selected object is a Live Paint group.
+/// Whether Live Paint › Release and Expand find a Live Paint group: one inside another selected object does not count.
 fn has_live_paint(app: &VectorcraftApp) -> bool {
-    app.session.active().is_some_and(|st| st.selection.objects.iter().any(|id| st.doc.node(*id).is_some_and(is_live_paint)))
+    app.session.active().is_some_and(|st| selected_root_ids(&app.session).into_iter().any(|id| st.doc.node(id).is_some_and(is_live_paint)))
 }
 
 /// Whether the selection holds any objects.
@@ -573,6 +579,9 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
 
 /// Runs a `ui.quickActions.*` command; `None` for any other id.
 pub(crate) fn command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    if matches!(id, ADD | REMOVE | MOVE | RESET | LIST) && !p.is_object() && !p.is_null() {
+        return Some(Err(format!("params must be an object (got {p})")));
+    }
     Some(match id {
         ADD => command_param(p).and_then(|id| add(app, &id)),
         REMOVE => command_param(p).and_then(|id| remove(app, &id)),
@@ -619,7 +628,8 @@ fn arranged(app: &mut VectorcraftApp, kind: &str) -> Vec<String> {
 /// Keeps `list` for `kind`: a list that equals the default one is not kept, so the kind shows the default Quick
 /// Actions again. Returns the result of the `ui.quickActions.*` command that changed it.
 fn keep(app: &mut VectorcraftApp, kind: &'static str, list: Vec<String>) -> Value {
-    if list.iter().map(|id| action_id(id)).eq(default_ids(app).iter().map(String::as_str)) {
+    let defaults = default_ids(app);
+    if list.len() == defaults.len() && list.iter().zip(&defaults).all(|(kept, id)| same_button(kept, id)) {
         app.ui.quick_actions.remove(kind);
     } else {
         app.ui.quick_actions.insert(kind.to_string(), list);
@@ -723,7 +733,8 @@ fn list(app: &mut VectorcraftApp) -> Result<Value, String> {
 
 /// Reads the saved Quick Actions: for each kind of [`KINDS`], its commands as text, each once, at most
 /// [`MAX_ACTIONS`]. A kind, a list or a command that does not read is left out, so the rest of the preferences still
-/// read. A list with no command that reads is left out too, so its kind shows the default Quick Actions.
+/// read. A list whose entries all fail to read is left out too, so its kind shows the default Quick Actions. An empty
+/// list is kept: the user removed every button of its kind.
 pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, Vec<String>>, D::Error> {
     let v = <Value as serde::Deserialize>::deserialize(d)?;
     let mut out = BTreeMap::new();
@@ -732,7 +743,6 @@ pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTre
         let mut seen = HashSet::new();
         let ids: Vec<String> =
             list.iter().filter_map(Value::as_str).filter(|id| !id.is_empty() && seen.insert(*id)).take(MAX_ACTIONS).map(str::to_string).collect();
-        // An empty list is one whose buttons the user all removed.
         if list.is_empty() || !ids.is_empty() {
             out.insert(kind.to_string(), ids);
         }

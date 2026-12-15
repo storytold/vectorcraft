@@ -299,6 +299,12 @@ pub fn has_multi(s: &Session) -> std::result::Result<(), String> {
     let st = s.active().ok_or("no document open")?;
     if st.selection.len() < 2 { Err("select at least two objects".into()) } else { Ok(()) }
 }
+/// The selected objects a command that takes whole objects acts on ([`edit::selected_roots`]): in paint order, without
+/// an object inside another selected one. Empty with no document or nothing selected, and while an object of a dynamic
+/// symbol instance's art is selected, which those commands refuse.
+pub fn selected_root_ids(s: &Session) -> Vec<NodeId> {
+    edit::selected_roots(s).unwrap_or_default()
+}
 /// The isolated group, layer or object in isolation mode. Pattern editing mode, opacity mask
 /// editing and symbol editing mode isolate their own layer, which does not count here; an object
 /// isolated inside them counts.

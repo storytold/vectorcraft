@@ -375,7 +375,7 @@ pub(crate) fn default_actions(app: &mut VectorcraftApp) -> Vec<(QuickAction, boo
     // (<https://helpx.adobe.com/illustrator/desktop/get-started/learn-the-basics/properties-panel-overview.html>,
     // <https://helpx.adobe.com/illustrator/using/blending-objects.html>, #4817).
     let blend_options = n_sel == 1 && matches!(kind, Some(NodeKind::Blend { .. }));
-    let merge_live_paint = n_sel > 1 && can_merge_live_paint(app);
+    let merge_live_paint = can_merge_live_paint(app);
     // Repeat Options for one selected repeat, or one object of its source art in isolation mode (#5181).
     let repeat_options = n_sel == 1 && crate::menus::enabled(app, "object.repeat.options");
     let is_image = n_sel == 1 && matches!(kind, Some(NodeKind::Image(_)));
@@ -423,13 +423,14 @@ pub(crate) fn default_actions(app: &mut VectorcraftApp) -> Vec<(QuickAction, boo
     actions
 }
 
-/// Whether Merge Live Paint can take the selection: a Live Paint group among the selected objects
-/// and nothing Live Paint refuses (type, images and the rest; `livePaint.merge` refuses them too).
+/// Whether Merge Live Paint can take the selection: a Live Paint group and something more among the selected objects
+/// it acts on, and nothing Live Paint refuses (type, images and the rest; `livePaint.merge` refuses them too).
 fn can_merge_live_paint(app: &VectorcraftApp) -> bool {
     use vectorcraft_tools::builder::{is_live_paint, live_paint_takes};
+    let roots = vectorcraft_engine::cmd::selected_root_ids(&app.session);
     app.session.active().is_some_and(|st| {
-        let nodes = || st.selection.objects.iter().filter_map(|id| st.doc.node(*id));
-        nodes().any(is_live_paint) && nodes().all(live_paint_takes)
+        let nodes = || roots.iter().filter_map(|id| st.doc.node(*id));
+        roots.len() > 1 && nodes().any(is_live_paint) && nodes().all(live_paint_takes)
     })
 }
 
