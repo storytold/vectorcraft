@@ -3161,8 +3161,9 @@ such as `0.0`. Negative, fractional and null values are errors. An omitted `refe
 These rules apply to both whole objects and directly selected anchors.
 The Transform box for a selected group uses its visible members, including when it holds elements
 placed from SVG with `display:none`. Hidden members stay editable and move and scale with the group.
-A group with all art hidden can still be sized when selected through Layers. For placed SVG art,
-`file.place` returns the same geometric size. An explicit crop reports its frame.
+An unclipped group with all art hidden can still be sized when selected through Layers.
+For placed SVG art, `file.place` reports the geometric size of the visible art. A clip containing only hidden
+art adds no size unless its clipping path paints. An explicit crop reports its frame.
 An index or place given as a value that is not a whole number of 0 or more, such as `"3"`, `2.5`, `-1` or `true`, is
 refused with `` `anchor` must be a whole number ``, naming the key: `anchor` of `path.setHandle`, `path.moveAnchor` and
 `text.setPathHandle`, `segment` of `path.insertAnchor`, `to` of `artboard.reorder`, `library.moveGroup` and
