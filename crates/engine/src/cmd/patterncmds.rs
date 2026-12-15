@@ -1247,7 +1247,7 @@ mod expansion_tests {
         let mask = sampled();
         let original = [child.id, mask.id];
         let mut group = Node::group(doc.alloc_id(), vec![Arc::new(child)]);
-        group.extras_mut().mask = Some(OpacityMask::new(mask, true));
+        group.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
         doc.symbols.push(Symbol { name: "With mask".into(), art: Arc::new(group), dynamic: false });
         let mut instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "With mask".into(), xf: Affine::translate((20.0, 0.0)) });
         instance.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
