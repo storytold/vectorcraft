@@ -2213,7 +2213,7 @@ are compared with the first page only. An artboard, or the page of an EPS's edit
 a point of its page's is compared on an area of the page's size. A file whose editing data is for a page of another
 size opens the same way, and its warning gives both sizes in points, with the scale of the editing data's page to the
 file's page (1:10 for a tenth of its size) when their sides are in proportion.
-Type in a font a PDF embeds and this machine lacks is drawn in glyphs built from the file's own, kept with the document (#4568); `embeddedFonts: false` (default `true`) sets it in the fallback font with the missing-font warning instead, as before. Preferences › File Handling › Use fonts embedded in imported PDFs (`pdfImportEmbeddedFonts`, on by default) is the choice `document.open` and `file.place` take when they give none; a call's own `embeddedFonts` wins. With `textAs: "outlines"` a `.ai` file whose type shows opens from its PDF content, which has the type's outlines. A PDF
+Type in a font a PDF embeds and this machine lacks is drawn in glyphs built from the file's own, kept with the document (#4568); `embeddedFonts: false` (default `true`) sets it in the fallback font with the missing-font warning instead, as before. Preferences › File Handling › Use Fonts Embedded in Imported PDFs (`pdfImportEmbeddedFonts`, on by default) is the choice `document.open` and `file.place` take when they give none; a call's own `embeddedFonts` wins. With `textAs: "outlines"` a `.ai` file whose type shows opens from its PDF content, which has the type's outlines. A PDF
 With `textAs: "outlines"` a `.ai` file whose type shows opens from its PDF content, which has the type's outlines. A PDF
 saved with Illustrator's editing data holds it in `AIPDFPrivateData` streams and opens from it as a `.ai` file does.
 
@@ -2359,7 +2359,7 @@ links, and a linked place dims the choice: a linked page shows the file's own te
 text choice it was opened with (its `warnings` include the notes of reading the file, as `document.open` gives them),
 until the document is saved; a recovered document keeps that choice. When a PDF read from its PDF content with its
 text as type misses fonts, the app's Missing Fonts dialog says that it can open with its text as outlines, which keep
-the shapes of the fonts it embeds, and names the PDF Text preference (field `pdfOutlines`). A PDF that carries an
+the shapes of the fonts it embeds, and names the Import PDF Text As preference (field `pdfOutlines`). A PDF that carries an
 editor's copy of its art or a VectorCraft document, and a document opened with `linkPages`, do not show this line. Lines wrapped in a frame (each wrapped line ending in a space, sharing a left
 edge, font and leading) come back as one area type object, left aligned or justified, where laying it out breaks the
 lines where the file does; a stroke written as each glyph's outline stroked is the type object's stroke; glyphs set
@@ -2367,7 +2367,10 @@ apart by gaps wider than a space keep their places. Strokes stay live strokes (w
 an object written as a fill and then a stroke of the same outline is one path with both. Optional content groups (the
 layers of PDF and PDF-compatible `.ai` files) become layers with their name, visibility (the default configuration's,
 or a view state that is off), print state and lock, nested as sublayers the way the file's layer order nests them, stacked as the pages mark them
-(layers with no art come in empty); art that is off comes in as a hidden layer. Art outside them goes to a layer per page (except the opaque white page a `.ai`
+(layers with no art come in empty); art that is off comes in as a hidden layer. When the layers cannot keep that art
+hidden and the other art showing, for example when a visible layer's group draws inside art that is off or takes a clip
+around it, or a hidden layer takes a clip around art that shows, the art that is off is left out and the import warns
+that the art of hidden layers was left out. Art outside them goes to a layer per page (except the opaque white page a `.ai`
 paints under its layers, which isn't art). `layers: false` gives one layer per page of only what shows:
 
 ```json
@@ -12526,12 +12529,12 @@ Pixel Preview draws its own pixel raster, which requires a document pixel larger
 within the display's texture limit; off, placed and embedded bitmaps drawn larger than their pixels show each pixel
 as a hard-edged square. Both preferences also cover images inside pattern tiles and placed documents. An image marked
 pixelated is never softened.
-`pdfTextAs` (Preferences › File Handling › PDF Text, `text` by default; `text` or `outlines`): what the text of a PDF
+`pdfTextAs` (Preferences › File Handling › Import PDF Text As, `text` by default; `text` or `outlines`): what the text of a PDF
 the user opens or places embedded in the app, or that `file.place` run in the app places embedded, becomes when no
 `textAs` is given: the app sends it as `textAsDefault` (see `document.open`).
 `disableAutoAddDelete` (off by default): on, the Pen no longer adds or deletes an anchor when a click lands on a
 segment or an anchor of a selected path.
-`regularWidthTabTitles` (Preferences › User Interface › Document Tabs › Regular-width Tab Titles, off by default).
+`regularWidthTabTitles` (Preferences › User Interface › Document Tabs › Regular-Width Tab Titles, off by default).
 On builds that embed the condensed tab-title face from craft-fonts, turn on this setting to draw standard-size tab
 titles in the semibold label face and widen the tabs to fit. It applies when Large Tabs (`largeTabs`) is off.
 Web builds and desktop builds without the face already use the semibold label face and hide the Preferences row.
@@ -12824,7 +12827,7 @@ Guides off, this drag leaves a 70 × 50 and a 90 × 50 copy and the 110 × 70 re
   Type → Font menus label a family by its native-language name when the font has one. `text.fontList` and
   `text.setStyle {font}` always use the English (canonical) family name; a document may still name a font by any of
   its aliases (`ヒラギノ角ゴシック` resolves to Hiragino Sans).
-- `fontSamplesOnWhite` (off by default): Preferences › Type › Show samples on white. On, every font menu (the
+- `fontSamplesOnWhite` (off by default): Preferences › Type › Show Samples on White. On, every font menu (the
   Character panel, Control bar, Properties panel, Glyphs panel, the Composite Fonts and Dimension Tool Options dialogs, and Type → Font
   in the in-window menu bar) draws each family's sample in dark type on a white area in every interface brightness. In
   a menu row the white area leaves 2 pt above and below it, where a highlighted row's color shows; the names and the
@@ -13025,6 +13028,14 @@ first; no spaces), stored back as the object name.
 `typeSizeIncrement`, `baselineShiftIncrement`) with `measure: "general"|"type"`; they are kept in points and also take
 a string with a unit. Unit names: `Points`, `Picas`, `Inches`, `Millimeters`, `Centimeters`, `Pixels`, `Feet & Inches`,
 `Meters`, `Yards`, `Feet` (the preferences use `points`, `picas`, … `feetInches`, `meters`, `yards`, `feet`).
+`renderThreads` is -1 for automatic (one worker thread fewer than the cores VectorCraft may use, at most 8, or the count
+`VECTORCRAFT_RENDER_THREADS` gives when it is set), 0 for no worker threads, or 1 to 64 worker threads; the dialog
+shows -1 as Performance › Automatic Render Threads, a box over the field. Preferences reads the automatic count when
+the dialog opens and again when you clear the box to set a manual count. Clearing the box and checking it again before
+OK or Apply leaves Render Threads as it was, including any count set by a command while the dialog was open, unless you
+already changed the row in the dialog, for example with Reset Section. The box is not a dialog field of its own:
+`ui.dialog.set` sets `renderThreads` to -1 or a count.
+The web version always renders without worker threads, whatever `renderThreads` holds.
 `edit.preferences {category?}` opens the Preferences dialog (`preferences`) with its search field focused. Its
 `__search` field (`ui.dialog.set`) holds the search text. The category list shows pages whose title or keywords match
 or that have a matching visible row. A row matches on its label, keywords, key, help text, or tooltip. A row's keywords
@@ -14860,13 +14871,14 @@ See [Production Preflight](production-preflight.md) for the panel and coverage l
 
 File → Print lays the job out as a print-ready PDF, in which each page is a sheet of the chosen paper. The desktop app
 sends the PDF to the system's print service, and the web build opens the browser's print dialog on it. With PDF File
-picked as the printer, File → Print saves the PDF instead (see Printing). Headless, `file.print {settings?, path?}` →
-`{pages, path | dataBase64, bytes, warnings}`; `print.preview {settings?}`
-answers what it would print without writing it: `{pages (copies included), sheets: [{artboard, tile?, ink?, width,
+picked as the printer, File → Print saves the PDF instead (see Printing). Headless, `file.print {settings?, path?, format?}`
+returns `{pages, format, path | dataBase64, bytes, warnings}`. The reply from `print.preview {settings?, format?}`
+describes the layout without writing a file. It contains `{pages (copies included), sheets: [{artboard, tile?, ink?, width,
 height, orientation, scale}] (one copy, in order), tiles: [{artboard, columns, rows, printed, tiles}] (document
 space), inks: [{name, spot, print, frequency, angle}] (the plates), documentInks: [{name, spot, print, frequency,
 angle, convertToProcess?}] (every ink of the document, the spot inks printing as process included), warnings,
-settings, layout: {settings, imageable}}`. The preview's `layout.settings` records the resolved paper settings,
+settings, layout: {settings, imageable}}`. Set `format` to `postscript` for PostScript setting notes. The default is `pdf`.
+The preview's `layout.settings` records the resolved paper settings,
 and `layout.imageable` records the unprintable edges (`[left, top, right, bottom]` in points on the upright paper,
 or null when the margin applies). Preview artwork and marks use this same paper. `print.setup {settings?}` saves the
 settings with the document (one undo step, kept in the native file as `print_setup`) and keeps their paper (`media`,
@@ -14947,9 +14959,9 @@ prints. The warnings also give the ids of the area type and type on a path that 
 (objects of the document only, not type in the art of symbols, patterns, brushes, opacity masks or placed documents;
 see [Fitting area type](#fitting-area-type-auto-size-shrink-text-to-fit-overflow)). The warnings of `file.print`
 and `print.preview` list what the job leaves out of the document or prints differently first (art outside the
-imageable area, type in a fallback font, transparency flattened for PostScript). The notes on the options follow: an
-option not applied or applied another way, such as halftone screens, a fixed flatness or copies per sheet that don't
-fit. Each kind keeps the order it is given in.
+imageable area or type in a fallback font). Only the PostScript writer reports when it flattens transparency.
+Notes on settings follow. They describe an option not applied or applied another way, including halftone screens,
+fixed flatness, and copies per sheet that don't fit. Each kind keeps the order it is given in.
 
 ```json
 {"name":"run_command","arguments":{"command":"print.setup","params":{"settings":{"media":"a4","scaling":"fit","marks":{"trim":true}}}}}
@@ -16219,11 +16231,14 @@ current ones): the copies, artboards, paper, orientation, placement, scaling and
 bleed, composite or separations output, graphics and colour management options of File › Print. The paper it keeps
 (`media`, `width`, `height`) is also kept in the preferences: File › Print opens on it for a document with no print
 settings of its own, such as a new document or an opened PDF or SVG. `print.preview
-{settings?}` lays the job out without printing: `pages`, then one copy's `sheets`, each with its page size, scale, the
-`transform` from the document onto the page (pt, y down), the document `area` it prints, its `trim` box on the page
-and, with copies per sheet, each copy's artboard on the page (`copies`), plus `tiles`, the
-`inks` of a separation and `warnings`. `file.print {settings?, path?}` writes the job as a print-ready PDF (one page per
-sheet, tile, ink and copy); headless it answers `dataBase64`. With `maxPages`, the job is composed only when it
+{settings?, format?}` lays the job out without printing. It reports `pages` and one copy's `sheets`, each with its page size,
+scale, the `transform` from the document onto the page (pt, y down), the document `area` it prints, its `trim` box on the page
+and, with copies per sheet, each copy's artboard on the page (`copies`) and its offset from the first copy in page
+points (`copyOffsets`), plus `tiles`, the `inks` of a separation and `warnings`. The option notes use `format`, which
+defaults to `pdf` and also accepts `postscript`.
+`file.print {settings?, path?, format?}` writes the job as PDF or PostScript (one page per sheet, tile, ink and copy).
+An explicit format overrides the default, which is PostScript for a `.ps` path and PDF otherwise. Without a path,
+headless output returns `dataBase64`. With `maxPages`, the job is composed only when it
 prints at most that many pages, copies counted; with more, `file.print` composes and writes nothing and answers
 `{pages, format}`. A composite job without `skipBlank` that prints its artboards is counted on the artboards before
 its raster effects are rendered. With `spoolerCopies`, for a PDF that goes to a print queue, the PDF holds one copy and
