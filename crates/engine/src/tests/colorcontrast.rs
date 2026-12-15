@@ -870,6 +870,29 @@ fn ancestor_paint_follows_contents(symbol: bool, layer: bool, stroke: bool) {
     assert!(e.contains("art above the selection"), "ancestor paint alone covers the sample: {e}");
 }
 
+#[test]
+fn contrast_below_a_targeted_layer_row_follows_contents() {
+    let mut s = session();
+    s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    let layer = s.active().unwrap().doc.layers[0].id;
+    s.execute("layer.target", &json!({"id": layer.0})).unwrap();
+    s.execute("appearance.addFill", &json!({"id": layer.0})).unwrap();
+    let row = s.active().unwrap().doc.node(layer).unwrap().appearance.items.len() - 1;
+    s.execute("appearance.setItem", &json!({"id": layer.0, "index": row, "color": "#ffffff"})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": row})).unwrap();
+
+    Arc::make_mut(&mut s.active_mut().unwrap().doc).node_mut(layer).unwrap().appearance.set_contents_at(row);
+    let above_contents = s.execute("color.contrast", &json!({"against": "below"}));
+    let reading = above_contents.expect("the measured fill above Contents is not covering itself");
+    assert_eq!(reading["against"], "#000000", "Contents is the background of this row: {reading}");
+    assert!((ratio(&reading) - 21.0).abs() < 0.01, "white over black: {reading}");
+
+    Arc::make_mut(&mut s.active_mut().unwrap().doc).node_mut(layer).unwrap().appearance.set_contents_at(row + 1);
+    let covered = s.execute("color.contrast", &json!({"against": "below"})).unwrap_err().to_string();
+    assert!(covered.contains("art above the selection"), "Contents covers the measured row: {covered}");
+}
+
 /// A selected framed image is absent from coverage and background reads, while a visible image
 /// above another selected object still blocks the measurement.
 #[test]
