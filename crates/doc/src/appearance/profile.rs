@@ -219,9 +219,10 @@ impl WidthProfile {
         let o0 = if k0 > 0 { p[k0 - 1] } else { *first };
         ((p[i1].1, p[i1].2), (o0.1, o0.2))
     }
-    /// Whether this profile has a step pair (adjacent knots within `1e-9`) covering `u`
-    /// (within `1e-12`), in `O(log N)` using sorted knot positions.
-    pub fn has_step_at(&self, u: f64) -> bool {
+    /// If this profile has a step cluster (consecutive knots spaced within `1e-9`) covering `u`
+    /// (within `1e-12`), return the `(before, after)` width limits across that step directly so a
+    /// nearby singleton knot within `1e-7` cannot mask the step.
+    pub fn step_limits_at(&self, u: f64) -> Option<((f64, f64), (f64, f64))> {
         let pts = &self.points;
         let i = pts.partition_point(|q| q.0 < u - 1e-9 - 1e-12);
         for k in i..pts.len().saturating_sub(1) {
@@ -229,10 +230,19 @@ impl WidthProfile {
                 break;
             }
             if pts[k + 1].0 >= u - 1e-12 && (pts[k + 1].0 - pts[k].0).abs() <= 1e-9 {
-                return true;
+                let mut end = k + 1;
+                while end + 1 < pts.len() && (pts[end + 1].0 - pts[end].0).abs() <= 1e-9 {
+                    end += 1;
+                }
+                return Some(((pts[k].1, pts[k].2), (pts[end].1, pts[end].2)));
             }
         }
-        false
+        None
+    }
+    /// Whether this profile has a step pair (adjacent knots within `1e-9`) covering `u`
+    /// (within `1e-12`), in `O(log N)` using sorted knot positions.
+    pub fn has_step_at(&self, u: f64) -> bool {
+        self.step_limits_at(u).is_some()
     }
     /// The (left, right) factors just before and just after `t`: they differ only at a
     /// discontinuous point (two points at `t`, within `1e-7`).

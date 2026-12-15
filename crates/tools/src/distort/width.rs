@@ -287,13 +287,22 @@ fn crosses_closed_seam(sp: &SubPath, prev_t: f64, next_t: f64, chord: f64) -> bo
         return false;
     }
     let seg_n = lens.len();
+    let mut edge_of = vec![0usize; seg_n];
+    for k in 1..seg_n {
+        let prev_tan = unit_vec(tangent(&sp.segment(k - 1), 1.0));
+        let next_tan = unit_vec(tangent(&sp.segment(k), 0.0));
+        let collinear = lens[k - 1] > 1e-12 && lens[k] > 1e-12 && prev_tan.dot(next_tan) >= 1.0 - 1e-4;
+        edge_of[k] = edge_of[k - 1] + usize::from(!collinear);
+    }
     let (s0, s1) = (seg_index_at_fraction(&lens, total, prev_t), seg_index_at_fraction(&lens, total, next_t));
-    let between_len: f64 = if s0 == s1 || (s0 == 0 && s1 + 1 == seg_n) || (s1 == 0 && s0 + 1 == seg_n) {
+    let (e0, e1) = (edge_of[s0], edge_of[s1]);
+    let edge_sum = |range: std::ops::Range<usize>| range.filter(|&k| edge_of[k] != e0 && edge_of[k] != e1).map(|k| lens[k]).sum::<f64>();
+    let between_len: f64 = if s0 == s1 || e0 == e1 || (s0 == 0 && s1 + 1 == seg_n) || (s1 == 0 && s0 + 1 == seg_n) {
         0.0
     } else if prev_t > next_t {
-        lens[s0 + 1..].iter().sum::<f64>() + lens[..s1].iter().sum::<f64>()
+        edge_sum(s0 + 1..seg_n) + edge_sum(0..s1)
     } else {
-        lens[..s0].iter().sum::<f64>() + lens[s1 + 1..].iter().sum::<f64>()
+        edge_sum(0..s0) + edge_sum(s1 + 1..seg_n)
     };
     let adjacent = seg_n <= 2 || between_len <= 0.5 * chord + 1e-6;
     let wrap_arc = (1.0 - (next_t - prev_t).abs()) * total;
@@ -474,29 +483,63 @@ fn interior_left_probe(sp: &SubPath, start: f64) -> Option<(Point, Vec2, f64)> {
     })
 }
 
-/// Outer painted left-side reach at the seam (`t = 0`), respecting discontinuous seam steps and
-/// closed-path stroke alignment against the indexed owner shape.
-fn start_left_reach(st: &StrokeLayer, sp: &SubPath, start: f64, shape: Option<&OwnerFillIndex<'_>>, scratch: &mut BezPath) -> f64 {
+/// Outer painted left-side reach along the triangle guide at `(guide_p, guide_n)`, respecting
+/// discontinuous seam steps and closed-path stroke alignment against the complete owner fill.
+fn start_left_reach(
+    st: &StrokeLayer,
+    sp: &SubPath,
+    start: f64,
+    guide_p: Point,
+    guide_n: Vec2,
+    shape: Option<&OwnerFillIndex<'_>>,
+    scratch: &mut BezPath,
+) -> f64 {
     let seam_left = st.profile.as_ref().map_or(1.0, |pr| {
         let (b, a) = pr.seam_limits();
         b.0.max(a.0).max(0.0)
     });
-    if st.align == StrokeAlign::Center {
-        return seam_left * st.width / 2.0;
+    if st.align == StrokeAlign::Center || seam_left <= 0.0 || st.width <= 0.0 {
+        return seam_left * if st.align == StrokeAlign::Center { st.width / 2.0 } else { 0.0 };
     }
-    let outside_left = if let Some(idx) = shape
-        && let Some((probe_p, probe_n, eps)) = interior_left_probe(sp, start)
-    {
-        !idx.contains(probe_p + probe_n * eps, scratch)
-    } else {
-        craft_geom::PathData::single(sp.clone()).to_bezpath().area() >= 0.0
-    };
-    seam_left
-        * match st.align {
-            StrokeAlign::Outside if outside_left => st.width,
-            StrokeAlign::Inside if !outside_left => st.width,
-            _ => 0.0,
+    let max_reach = seam_left * st.width;
+    if let Some(idx) = shape {
+        let want_inside = st.align == StrokeAlign::Inside;
+        let painted_at = |r: f64, scratch: &mut BezPath| idx.contains(guide_p + guide_n * r, scratch) == want_inside;
+        const SAMPLES: usize = 16;
+        let eps = (max_reach * 1e-4).clamp(1e-5, 1e-3);
+        if painted_at((max_reach - eps).max(eps), scratch) {
+            return max_reach;
         }
+        for k in (1..SAMPLES).rev() {
+            let r = max_reach * k as f64 / SAMPLES as f64;
+            if painted_at(r, scratch) {
+                let (mut lo, mut hi) = (r, max_reach * (k + 1) as f64 / SAMPLES as f64);
+                for _ in 0..8 {
+                    let mid = 0.5 * (lo + hi);
+                    if painted_at(mid, scratch) {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                return lo;
+            }
+        }
+        if let Some((probe_p, probe_n, peps)) = interior_left_probe(sp, start)
+            && idx.contains(probe_p + probe_n * peps, scratch) == want_inside
+        {
+            return max_reach * (0.5 / SAMPLES as f64);
+        }
+        0.0
+    } else {
+        let outside_left = craft_geom::PathData::single(sp.clone()).to_bezpath().area() >= 0.0;
+        max_reach
+            * match st.align {
+                StrokeAlign::Outside if outside_left => 1.0,
+                StrokeAlign::Inside if !outside_left => 1.0,
+                _ => 0.0,
+            }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -714,8 +757,16 @@ impl WidthTool {
         [at_weight.then_some(a), Some(b)]
     }
 
-    /// Visible width points of `owner`'s stroke on subpath `sub` of path `id`.
-    fn points_of(cx: &ToolContext, owner: NodeId, id: NodeId, sub: usize, hidden: [Option<usize>; 2]) -> Vec<WPoint> {
+    /// Visible width points of `owner`'s stroke on subpath `sub` of path `id`, optionally
+    /// previewing an active start-handle offset `start_override`.
+    fn points_of_at_start(
+        cx: &ToolContext,
+        owner: NodeId,
+        id: NodeId,
+        sub: usize,
+        hidden: [Option<usize>; 2],
+        start_override: Option<f64>,
+    ) -> Vec<WPoint> {
         let Some(st) = stroke_of(cx.doc, owner) else { return vec![] };
         let Some(pr) = &st.profile else { return vec![] };
         let Some(NodeKind::Path { path, .. }) = cx.doc.node(id).map(|n| &n.kind) else { return vec![] };
@@ -725,15 +776,23 @@ impl WidthTool {
             .enumerate()
             .filter(|(index, _)| !hidden.contains(&Some(*index)))
             .filter_map(|(index, (t, l, r))| {
-                let path_t = st.path_t(*t, sp.closed);
+                let path_t = match start_override {
+                    Some(s) if sp.closed => StrokeLayer::shift_path_t(*t, s),
+                    _ => st.path_t(*t, sp.closed),
+                };
                 let (p, tan) = eval_fraction_side(sp, path_t, endpoint_side(sp.closed, *t))?;
                 Some(WPoint { index, t: *t, p, n: left_normal(tan), left: l * st.width / 2.0, right: r * st.width / 2.0 })
             })
             .collect()
     }
 
+    /// Visible width points of `owner`'s stroke on subpath `sub` of path `id`.
+    fn points_of(cx: &ToolContext, owner: NodeId, id: NodeId, sub: usize, hidden: [Option<usize>; 2]) -> Vec<WPoint> {
+        Self::points_of_at_start(cx, owner, id, sub, hidden, None)
+    }
+
     /// Width points of `owner`'s stroke on every subpath it draws.
-    fn all_points(cx: &ToolContext, owner: NodeId) -> Vec<WPoint> {
+    fn all_points_at_start(cx: &ToolContext, owner: NodeId, start_override: Option<f64>) -> Vec<WPoint> {
         let subpaths = |id: NodeId| match cx.doc.node(id).map(|n| &n.kind) {
             Some(NodeKind::Path { path, .. }) => path.subpaths.len(),
             _ => 0,
@@ -741,8 +800,12 @@ impl WidthTool {
         let hidden = Self::hidden_seam(cx, owner);
         paths_of(cx.doc, owner)
             .into_iter()
-            .flat_map(|id| (0..subpaths(id)).flat_map(move |sub| Self::points_of(cx, owner, id, sub, hidden)))
+            .flat_map(|id| (0..subpaths(id)).flat_map(move |sub| Self::points_of_at_start(cx, owner, id, sub, hidden, start_override)))
             .collect()
+    }
+
+    fn all_points(cx: &ToolContext, owner: NodeId) -> Vec<WPoint> {
+        Self::all_points_at_start(cx, owner, None)
     }
 
     fn build_start_handles(cx: &ToolContext, owner: NodeId, st: &StrokeLayer) -> Vec<StartHandle> {
@@ -762,7 +825,8 @@ impl WidthTool {
                 }
                 if let Some((p, tan)) = eval_fraction(sp, start) {
                     let u = unit_vec(tan);
-                    let left = start_left_reach(st, sp, start, shape.as_ref(), &mut scratch);
+                    let n = left_normal(u);
+                    let left = start_left_reach(st, sp, start, p, n, shape.as_ref(), &mut scratch);
                     out.push(StartHandle { owner, id, sub, start, p, tan: u, n: left_normal(u), left });
                 }
             }
@@ -1285,14 +1349,15 @@ impl Tool for WidthTool {
                     }
                     let start = norm_start(t);
                     let u = unit_vec(tan);
+                    let n = left_normal(u);
                     let left = stroke_of(cx.doc, h.owner)
                         .map(|st| {
                             let shape = (st.align != StrokeAlign::Center).then(|| OwnerFillIndex::new(cx.doc, h.owner)).flatten();
                             let mut scratch = BezPath::new();
-                            start_left_reach(st, sp, start, shape.as_ref(), &mut scratch)
+                            start_left_reach(st, sp, start, q, n, shape.as_ref(), &mut scratch)
                         })
                         .unwrap_or(h.left);
-                    (h.start, h.p, h.tan, h.n, h.left) = (start, q, u, left_normal(u), left);
+                    (h.start, h.p, h.tan, h.n, h.left) = (start, q, u, n, left);
                     return vec![Action::Preview("stroke.widthProfile.setStart".into(), json!({"id": h.owner.0, "start": start}))];
                 }
                 let Some(d) = &mut self.drag else { return vec![] };
@@ -1411,10 +1476,12 @@ impl Tool for WidthTool {
         let r = cx.tol(4.0);
         let hover = self.live_hover(cx);
         let focus = self.drag.as_ref().map(|d| d.spot).or(hover);
+        let drag_start = self.start_drag.as_ref().map(|(h, _)| (h.owner, h.start));
         // Every subpath's width points of the stroke under the pointer, and of the selected ones'.
         let show = |owner: NodeId, out: &mut Vec<Overlay>| {
             let seam = Self::merged_seam(cx, owner).is_some();
-            for w in Self::all_points(cx, owner) {
+            let start_override = drag_start.filter(|(o, _)| *o == owner).map(|(_, s)| s);
+            for w in Self::all_points_at_start(cx, owner, start_override) {
                 let sel = self.is_selected(owner, w.t, seam);
                 out.push(Overlay::Line { a: w.p + w.n * w.left, b: w.p - w.n * w.right, color: BLUE, dashed: false });
                 out.push(Overlay::Path { path: diamond(w.p, r), color: BLUE, width: if sel { 2.5 } else { 1.0 }, dashed: false });
@@ -1458,9 +1525,9 @@ impl Tool for WidthTool {
                         && let Some((qp, tan)) = eval_fraction(sp, h.start)
                     {
                         let u = unit_vec(tan);
-                        let left = start_left_reach(st, sp, h.start, shape_drag.as_ref(), &mut scratch);
-                        other =
-                            StartHandle { owner: other.owner, id: other.id, sub: other.sub, start: h.start, p: qp, tan: u, n: left_normal(u), left };
+                        let n = left_normal(u);
+                        let left = start_left_reach(st, sp, h.start, qp, n, shape_drag.as_ref(), &mut scratch);
+                        other = StartHandle { owner: other.owner, id: other.id, sub: other.sub, start: h.start, p: qp, tan: u, n, left };
                     }
                     other.push_overlays(cx, false, false, &mut out);
                 }
@@ -3028,5 +3095,87 @@ mod tests {
             WidthTool { start_drag: Some((h_dummy, Vec2::ZERO)), hover_start: Some((h_dummy, Point::new(300.0, 100.0))), ..Default::default() };
         let _ = t_drop.drop_press(&c_g);
         assert!(t_drop.hover_start.is_none());
+
+        // Subdivided straight edge with collinear anchor at (115, 100) still wraps across the seam (moves to .895, .535).
+        let mut d_sub2 = Document::new(500.0, 500.0);
+        let l_sub2 = d_sub2.layers[0].id;
+        let id_sub2 = d_sub2.alloc_id();
+        let mut ap_sub2 = Appearance::default_art();
+        {
+            let st = ap_sub2.stroke_mut().unwrap();
+            st.width = 10.0;
+            st.profile_start = 0.125;
+            st.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5, 2.0, 2.0), (0.86, 1.5, 1.5), (1.0, 1.0, 1.0)] });
+        }
+        let sub2_poly = PathData::single(SubPath::polyline(
+            &[Point::new(100.0, 100.0), Point::new(115.0, 100.0), Point::new(300.0, 100.0), Point::new(300.0, 300.0), Point::new(100.0, 300.0)],
+            true,
+        ));
+        d_sub2.insert(Some(l_sub2), 0, Node::path(id_sub2, sub2_poly, ap_sub2)).unwrap();
+        let c_sub2 = cx(&d_sub2, &s, &p);
+        let mut t_sub2 = WidthTool { selected: Some((id_sub2, vec![0.86, 0.5])), ..Default::default() };
+        assert!(!t_sub2.pointer(&c_sub2, &ev(PointerKind::Down, 100.0, 112.0, Mods::default())).is_empty());
+        let drag_sub2 = t_sub2.pointer(&c_sub2, &ev(PointerKind::Drag, 116.0, 100.0, Mods::default()));
+        let [Action::Preview(_, val_sub2)] = drag_sub2.as_slice() else { panic!("expected group preview: {drag_sub2:?}") };
+        let pts_sub2: Vec<Vec<f64>> = serde_json::from_value(val_sub2["points"].clone()).unwrap();
+        assert!(
+            pts_sub2.iter().any(|pt| (pt[0] - 0.895).abs() < 1e-3 && (pt[1] - 1.5).abs() < 1e-6)
+                && pts_sub2.iter().any(|pt| (pt[0] - 0.535).abs() < 1e-3 && (pt[1] - 2.0).abs() < 1e-6),
+            "collinear subdivision keeps grouped seam crossing (.895, .535): {pts_sub2:?}"
+        );
+
+        // Overlapping inner fill rect (y=99..110) on Outside stroke still places start triangle outside y=80.
+        let mut d_out = Document::new(500.0, 500.0);
+        let l_out = d_out.layers[0].id;
+        let id_out = d_out.alloc_id();
+        let mut ap_out = Appearance::default_art();
+        {
+            let st = ap_out.stroke_mut().unwrap();
+            st.width = 20.0;
+            st.align = StrokeAlign::Outside;
+            st.profile_start = 0.125;
+            st.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5, 2.0, 2.0), (1.0, 1.0, 1.0)] });
+        }
+        let sq_cw =
+            SubPath::polyline(&[Point::new(100.0, 100.0), Point::new(300.0, 100.0), Point::new(300.0, 300.0), Point::new(100.0, 300.0)], true);
+        let rect_cut =
+            SubPath::polyline(&[Point::new(150.0, 99.0), Point::new(250.0, 99.0), Point::new(250.0, 110.0), Point::new(150.0, 110.0)], true);
+        d_out.insert(Some(l_out), 0, Node::path(id_out, PathData::new(vec![sq_cw, rect_cut]), ap_out)).unwrap();
+        let mut c_out = cx(&d_out, &s, &p);
+        c_out.zoom = 1.0;
+        let t_out = WidthTool { hover_start_owner: Some(id_out), ..Default::default() };
+        let hs = t_out.visible_start_handles(&c_out);
+        assert!(hs[0].left >= 19.5, "Outside start handle clears outer painted edge past y=80: {:?}", hs[0]);
+
+        // Start drag previews width-point markers at h.start while document keeps old offset.
+        let mut d_ov = Document::new(500.0, 500.0);
+        let l_ov = d_ov.layers[0].id;
+        let id_ov = d_ov.alloc_id();
+        let mut ap_ov = Appearance::default_art();
+        {
+            let st = ap_ov.stroke_mut().unwrap();
+            st.width = 10.0;
+            st.profile_start = 0.125;
+            st.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5, 2.0, 2.0), (1.0, 1.0, 1.0)] });
+        }
+        let sq_ov =
+            SubPath::polyline(&[Point::new(100.0, 100.0), Point::new(300.0, 100.0), Point::new(300.0, 300.0), Point::new(100.0, 300.0)], true);
+        let p_mid = eval_fraction(&sq_ov, 0.875).unwrap().0; // 0.375 + 0.5 = 0.875
+        d_ov.insert(Some(l_ov), 0, Node::path(id_ov, PathData::single(sq_ov), ap_ov)).unwrap();
+        let c_ov = cx(&d_ov, &s, &p);
+        let h_ov = StartHandle {
+            owner: id_ov,
+            id: id_ov,
+            sub: 0,
+            start: 0.375,
+            p: Point::new(300.0, 200.0),
+            tan: Vec2::new(0.0, 1.0),
+            n: Vec2::new(1.0, 0.0),
+            left: 5.0,
+        };
+        let t_ov = WidthTool { selected: Some((id_ov, vec![0.5])), start_drag: Some((h_ov, Vec2::ZERO)), ..Default::default() };
+        let ovs = t_ov.overlays(&c_ov);
+        let has_preview_line = ovs.iter().any(|ov| matches!(ov, Overlay::Line { a, b, .. } if a.midpoint(*b).distance(p_mid) < 1e-6));
+        assert!(has_preview_line, "start drag overlays move width markers to h.start (0.875)");
     }
 }

@@ -34,10 +34,10 @@ pub use width::width_outline;
 /// Arc-length accuracy for dashing and trimming (document points).
 const ARCLEN_ACCURACY: f64 = 1e-6;
 
-/// Whether `profile` has an explicit step pair (two adjacent knots within `1e-9`) covering
-/// `u` (within `1e-12`), in `O(log N)` using the sorted knot positions.
-pub(super) fn has_exact_step_at(profile: &WidthProfile, u: f64) -> bool {
-    profile.has_step_at(u)
+/// If `profile` has an explicit step cluster (consecutive knots within `1e-9`) covering `u`
+/// (within `1e-12`), returns its `(before, after)` factors directly in `O(log N)`.
+pub(super) fn exact_step_at(profile: &WidthProfile, u: f64) -> Option<((f64, f64), (f64, f64))> {
+    profile.step_limits_at(u)
 }
 
 /// Does `bp` end with a `ClosePath`?

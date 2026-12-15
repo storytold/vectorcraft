@@ -133,12 +133,7 @@ fn join_sample_at(profile: &WidthProfile, start: f64, closed: bool, u: f64) -> (
     if at_seam {
         return seam_join_width(profile);
     }
-    if profile.has_step_at(s) {
-        let ((bl, br), (al, ar)) = profile.around(s);
-        (bl.max(al), br.max(ar))
-    } else {
-        profile.at(s)
-    }
+    if let Some(((bl, br), (al, ar))) = profile.step_limits_at(s) { (bl.max(al), br.max(ar)) } else { profile.at(s) }
 }
 
 /// Width factor on the struck side of `seg` at `t` (`l.max(rt)` at segment ends beside a join/cap).
@@ -548,7 +543,7 @@ impl StrokeLayer {
                     && let Some(al) = &lengths
                     && on_side(region, d)
                     && step_face_hits(
-                        (pr, self.profile_start_norm()),
+                        (self, pr, self.profile_start_norm()),
                         (segs[i], al.lens[i], al.prefix[i], al.total, closed),
                         (nr.t, p, full + tol),
                         (half, tol),
@@ -909,7 +904,8 @@ impl StrokeLayer {
                     }
                 }
             }
-            if profile_step_hits_line(sub, pr, ps, is_left, (fa, fb), (ya, yb), (qa, qb)) {
+            let total = arclen.as_ref().map_or(seg_len, |al| al.total);
+            if profile_step_hits_line(self, sub, (pr, ps, total), is_left, (fa, fb), (ya, yb), (qa, qb)) {
                 return true;
             }
         }
@@ -1429,10 +1425,52 @@ fn for_each_profile_step(
     false
 }
 
+/// Whether an exact dash pattern covers the wide side of a step at fraction `pf` along a subpath
+/// of length `total` (`before`: `true` when incoming side is wider than outgoing). Fitted/aligned
+/// dashes, solid strokes, or tip-arrow-trimmed subpaths conservatively return `true`.
+fn step_side_painted(st: &StrokeLayer, total: f64, closed: bool, pf: f64, before: bool) -> bool {
+    let Some(d) = &st.dash else { return true };
+    if !d.is_dashed()
+        || d.align_corners
+        || !d.offset.is_finite()
+        || (!closed && st.arrow_align == ArrowAlign::Tip && (st.start_arrow.is_some() || st.end_arrow.is_some()))
+    {
+        return true;
+    }
+    let pat_len = if d.pattern.len() % 2 == 1 { d.pattern.len() * 2 } else { d.pattern.len() };
+    let mut pat = Vec::with_capacity(pat_len);
+    pat.extend_from_slice(&d.pattern);
+    if d.pattern.len() % 2 == 1 {
+        pat.extend_from_slice(&d.pattern);
+    }
+    let period: f64 = pat.iter().sum();
+    if !period.is_finite() || period <= 0.0 || !pat.iter().any(|v| *v > 1e-6) || (total / period) * pat.len() as f64 > 200_000.0 {
+        return true;
+    }
+    let s = (pf * total).clamp(0.0, total);
+    let s_side = if closed {
+        (s + if before { -1e-9 } else { 1e-9 }).rem_euclid(total.max(1e-12))
+    } else if before {
+        (s - 1e-9).max(0.0)
+    } else {
+        (s + 1e-9).min(total)
+    };
+    let pos = (d.offset.rem_euclid(period) + s_side).rem_euclid(period);
+    let mut acc = 0.0;
+    for (idx, &len) in pat.iter().enumerate() {
+        let next = acc + len;
+        if pos <= next || idx + 1 == pat.len() {
+            return idx % 2 == 0 && len > 0.0;
+        }
+        acc = next;
+    }
+    false
+}
+
 /// Checks whether any discontinuous profile step face within `[s_nr - win, s_nr + win]` on `seg`
 /// lies within `tol` of `p`.
 fn step_face_hits(
-    (pr, ps): (&WidthProfile, f64),
+    (st, pr, ps): (&StrokeLayer, &WidthProfile, f64),
     (seg, seg_len, before, total, closed): (PathSeg, f64, f64, f64, bool),
     (nr_t, p, win): (f64, Point, f64),
     (half, tol): (f64, f64),
@@ -1452,21 +1490,22 @@ fn step_face_hits(
         let tn = tangent(&seg, u);
         let n_left = Vec2::new(tn.y, -tn.x);
         let eps = 1e-4_f64.min(seg_len * 0.25);
-        let hits_side = |dir: Vec2, w: f64| {
+        let hits_side = |dir: Vec2, w: f64, wide_before: bool| {
             w > 0.0
+                && step_side_painted(st, total, closed, pf, wide_before)
                 && side.is_none_or(|(bp, rule, inside)| fill_contains(bp, rule, q + dir * eps) == inside)
                 && Line::new(q, q + dir * (half * w)).nearest(p, 1e-9).distance_sq.sqrt() <= tol
         };
-        ((bl - al).abs() > 1e-12 && hits_side(n_left, bl.max(al))) || ((br - ar).abs() > 1e-12 && hits_side(-n_left, br.max(ar)))
+        ((bl - al).abs() > 1e-12 && hits_side(n_left, bl.max(al), bl > al)) || ((br - ar).abs() > 1e-12 && hits_side(-n_left, br.max(ar), br > ar))
     })
 }
 
 /// Check step discontinuities of `pr` in `[fa, fb]` (including constant-position drags resting
 /// directly on a step face), using the same `1e-9` step grouping as `WidthProfile::around`.
 fn profile_step_hits_line(
+    st: &StrokeLayer,
     sub: &SubpathCtx<'_>,
-    pr: &WidthProfile,
-    ps: f64,
+    (pr, ps, total): (&WidthProfile, f64, f64),
     is_left: bool,
     (fa, fb): (f64, f64),
     (ya, yb): (f64, f64),
@@ -1477,7 +1516,7 @@ fn profile_step_hits_line(
     let pick = |(l, r): (f64, f64)| if is_left { l } else { r };
     for_each_profile_step(pr, ps, sub.closed, (f_lo, f_hi), |pf, before, after| {
         let (bf, af) = (pick(before), pick(after));
-        if (bf - af).abs() <= 1e-12 {
+        if (bf - af).abs() <= 1e-12 || !step_side_painted(st, total, sub.closed, pf, bf > af) {
             return false;
         }
         let step_w = sub.half * bf.max(af).max(0.0);
@@ -2251,5 +2290,34 @@ mod tests {
             s.profile_start = 0.2499999995;
         });
         assert!(!near_corner.hits(&sq, FillRule::NonZero, Point::new(103.0, -1.0), 0.0), "corner past shifted seam stays narrow");
+
+        // Exact dash [20, 60] skips unpainted step face at x=50 inside the 20..80 gap while solid keeps it.
+        let open_line = line();
+        let drop_prof = WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5, 1.0, 1.0), (0.5, 0.0, 0.0), (1.0, 0.0, 0.0)] };
+        let solid_step = stroke(10.0, |s| {
+            s.join = LineJoin::Bevel;
+            s.cap = LineCap::Butt;
+            s.profile = Some(drop_prof.clone());
+        });
+        let mut dashed_step = solid_step.clone();
+        dashed_step.dash = Some(Dash { pattern: vec![20.0, 60.0], offset: 0.0, align_corners: false });
+        assert!(solid_step.hits(&open_line, FillRule::NonZero, Point::new(50.2, -4.0), 0.5), "solid step face hits at (50.2, -4)");
+        assert!(!dashed_step.hits(&open_line, FillRule::NonZero, Point::new(50.2, -4.0), 0.5), "unpainted gap step face must not hit");
+        let rise_prof = WidthProfile { points: vec![(0.0, 0.0, 0.0), (0.5, 0.0, 0.0), (0.5, 1.0, 1.0), (1.0, 1.0, 1.0)] };
+        let solid_rise = stroke(10.0, |s| {
+            s.join = LineJoin::Bevel;
+            s.cap = LineCap::Butt;
+            s.profile = Some(rise_prof);
+        });
+        let mut dashed_rise = solid_rise.clone();
+        dashed_rise.dash = Some(Dash { pattern: vec![20.0, 60.0], offset: 0.0, align_corners: false });
+        assert!(
+            solid_rise.hits_segment(&open_line, FillRule::NonZero, Point::new(49.9, -4.0), Point::new(50.0, -4.0)),
+            "solid rise step face hits segment ending at x=50"
+        );
+        assert!(
+            !dashed_rise.hits_segment(&open_line, FillRule::NonZero, Point::new(49.9, -4.0), Point::new(50.0, -4.0)),
+            "unpainted gap step face segment must not hit"
+        );
     }
 }

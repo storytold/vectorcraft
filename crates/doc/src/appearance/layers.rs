@@ -275,15 +275,20 @@ impl StrokeLayer {
         let u = (path_t - start).rem_euclid(1.0);
         if u >= 1.0 - 1e-12 { 0.0 } else { u }
     }
-    /// Map a width-profile coordinate `profile_t` (`0..=1`) to its arc-length fraction on the
-    /// subpath. Open subpaths ignore [`Self::profile_start`].
-    pub fn path_t(&self, profile_t: f64, closed: bool) -> f64 {
-        let start = if closed { self.profile_start_norm() } else { 0.0 };
+    /// Map a width-profile coordinate `profile_t` (`0..=1`) to its subpath arc-length fraction
+    /// using normalized offset `start` (`0..1`).
+    pub fn shift_path_t(profile_t: f64, start: f64) -> f64 {
         if start == 0.0 {
             return profile_t;
         }
         let p = (profile_t + start).rem_euclid(1.0);
         if p >= 1.0 - 1e-12 { 0.0 } else { p }
+    }
+    /// Map a width-profile coordinate `profile_t` (`0..=1`) to its arc-length fraction on the
+    /// subpath. Open subpaths ignore [`Self::profile_start`].
+    pub fn path_t(&self, profile_t: f64, closed: bool) -> f64 {
+        let start = if closed { self.profile_start_norm() } else { 0.0 };
+        Self::shift_path_t(profile_t, start)
     }
     /// (left, right) factors of `profile` at subpath fraction `path_t`. At a closed subpath's
     /// shifted seam that is the wider of the one-sided widths the outline draws either side of it

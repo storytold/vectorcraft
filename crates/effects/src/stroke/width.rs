@@ -311,7 +311,7 @@ fn densify(
     profile_start: f64,
     span: (f64, f64),
     bend: f64,
-) -> (Samples, Vec<bool>) {
+) -> (Samples, Vec<VertexMark>) {
     // Start at a midpoint per profile segment: the fit through those keeps a gentle taper smooth
     // with little path data. A stronger bend measures itself finer (see `adaptive_samples`): the
     // straight line between samples must stay within the outline tolerance, as a plain stroke's
@@ -324,7 +324,7 @@ fn densify(
     if total <= 1e-12 || range <= 1e-12 {
         let s = split_at(flat, closed, &[], segs);
         let n = s.0.len();
-        return (s, vec![false; n]);
+        return (s, vec![VertexMark::default(); n]);
     }
     // Where the profile's points fall along this piece (a span past 1 wraps round a closed path,
     // and a shifted start on a closed path wraps into [span.0, span.1] from both sides).
@@ -403,16 +403,29 @@ fn densify(
     if let Some(&last) = ts.last() {
         marks.push(last);
     }
-    let marks: Vec<(f64, bool)> = marks
+    let whole_closed = closed_source && closed && (span.0 - 0.0).abs() <= 1e-12 && (span.1 - 1.0).abs() <= 1e-12;
+    let marks: Vec<(f64, VertexMark)> = marks
         .into_iter()
-        .filter(|&t| t > span.0 && t < span.1)
+        .filter(|&t| whole_closed || (t > span.0 && t < span.1))
         .filter_map(|t| {
+            let raw = t - profile_start;
+            let seam = closed_source && (raw - raw.round()).abs() <= 1e-12;
             let d = (t - span.0) / range * total;
-            (d > 1e-9 && d < total - 1e-9).then(|| {
-                let raw = t - profile_start;
-                let seam = closed_source && (raw - raw.round()).abs() <= 1e-12;
-                (d, seam)
-            })
+            let interior = d > 1e-9 && d < total - 1e-9;
+            let keep = interior || (whole_closed && seam && d >= -1e-9 && d <= total + 1e-9);
+            if !keep {
+                return None;
+            }
+            let step_u = (!seam)
+                .then(|| {
+                    let mut u = if closed_source { raw.rem_euclid(1.0) } else { t };
+                    if closed_source && u >= 1.0 - 1e-12 {
+                        u = 0.0;
+                    }
+                    (!closed_source || (u > 1e-12 && u < 1.0 - 1e-12)).then(|| profile.step_limits_at(u).map(|_| u)).flatten()
+                })
+                .flatten();
+            Some((d, VertexMark { seam, step_u }))
         })
         .collect();
     split_at_marked(flat, closed, &marks, segs)
@@ -493,14 +506,20 @@ pub(super) fn length(pts: &[Point], closed: bool) -> f64 {
 /// leaves each in: the same one, except at a corner.
 type Samples = (Vec<Point>, Vec<bool>, Vec<(Vec2, Vec2)>);
 
+#[derive(Clone, Copy, Default)]
+struct VertexMark {
+    seam: bool,
+    step_u: Option<f64>,
+}
+
 /// A flattened subpath (see [`flatten`]) with points added `marks` along it (distances from its
 /// start; those on a point or off the subpath are ignored).
 pub(super) fn split_at(flat: &Flat, closed: bool, marks: &[f64], segs: &[PathSeg]) -> Samples {
-    let tagged: Vec<(f64, bool)> = marks.iter().copied().map(|d| (d, false)).collect();
+    let tagged: Vec<(f64, VertexMark)> = marks.iter().copied().map(|d| (d, VertexMark::default())).collect();
     split_at_marked(flat, closed, &tagged, segs).0
 }
 
-fn split_at_marked(flat: &Flat, closed: bool, marks: &[(f64, bool)], segs: &[PathSeg]) -> (Samples, Vec<bool>) {
+fn split_at_marked(flat: &Flat, closed: bool, marks: &[(f64, VertexMark)], segs: &[PathSeg]) -> (Samples, Vec<VertexMark>) {
     let Flat { pts, corner, seg_of, param } = flat;
     let n = pts.len();
     let seg_count = if closed { n } else { n.saturating_sub(1) };
@@ -542,36 +561,40 @@ fn split_at_marked(flat: &Flat, closed: bool, marks: &[(f64, bool)], segs: &[Pat
             (None, None) => (Vec2::new(1.0, 0.0), Vec2::new(1.0, 0.0)),
         }
     };
-    let mut sorted_marks: Vec<(f64, bool)> = marks.iter().copied().filter(|m| m.0.is_finite()).collect();
-    sorted_marks.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    let mut sorted_marks: Vec<(f64, VertexMark)> = marks.iter().copied().filter(|m| m.0.is_finite()).collect();
+    sorted_marks
+        .sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.1.seam.cmp(&a.1.seam)).then_with(|| b.1.step_u.is_some().cmp(&a.1.step_u.is_some())));
     let mut mark_ix = 0usize;
     let mut out =
         (Vec::with_capacity(n + sorted_marks.len()), Vec::with_capacity(n + sorted_marks.len()), Vec::with_capacity(n + sorted_marks.len()));
-    let mut seam = Vec::with_capacity(n + sorted_marks.len());
+    let mut out_marks = Vec::with_capacity(n + sorted_marks.len());
     let mut acc = 0.0;
     for i in 0..seg_count {
         let (a, b) = (pts[i], pts[(i + 1) % n]);
         let len = a.distance(b);
         let lo = acc + 1e-9;
-        let mut on_corner = false;
+        let mut on_corner = VertexMark::default();
         while mark_ix < sorted_marks.len() && sorted_marks[mark_ix].0 <= lo {
             if (sorted_marks[mark_ix].0 - acc).abs() <= 1e-9 {
-                on_corner |= sorted_marks[mark_ix].1;
+                let m = sorted_marks[mark_ix].1;
+                on_corner.seam |= m.seam;
+                on_corner.step_u = on_corner.step_u.or(m.step_u);
             }
             mark_ix += 1;
         }
         out.0.push(a);
         out.1.push(corner[i]);
         out.2.push(dir_at(i));
-        seam.push(on_corner);
+        out_marks.push(on_corner);
         let hi = acc + len - 1e-9;
         let mut prev_d: Option<f64> = None;
         while mark_ix < sorted_marks.len() && sorted_marks[mark_ix].0 < hi {
-            let (d, is_seam) = sorted_marks[mark_ix];
+            let (d, m) = sorted_marks[mark_ix];
             mark_ix += 1;
             if prev_d.is_some_and(|p| (d - p).abs() <= 1e-9) {
-                if is_seam && let Some(last) = seam.last_mut() {
-                    *last = true;
+                if let Some(last) = out_marks.last_mut() {
+                    last.seam |= m.seam;
+                    last.step_u = last.step_u.or(m.step_u);
                 }
                 continue;
             }
@@ -581,24 +604,31 @@ fn split_at_marked(flat: &Flat, closed: bool, marks: &[(f64, bool)], segs: &[Pat
             out.1.push(false);
             let dir = source_near(p, i);
             out.2.push((dir, dir));
-            seam.push(is_seam);
+            out_marks.push(m);
         }
         acc += len;
     }
-    if !closed && n > 0 {
-        let mut on_end = false;
+    if n > 0 {
+        let mut on_end = VertexMark::default();
         while mark_ix < sorted_marks.len() && sorted_marks[mark_ix].0 <= acc + 1e-9 {
             if (sorted_marks[mark_ix].0 - acc).abs() <= 1e-9 {
-                on_end |= sorted_marks[mark_ix].1;
+                let m = sorted_marks[mark_ix].1;
+                on_end.seam |= m.seam;
+                on_end.step_u = on_end.step_u.or(m.step_u);
             }
             mark_ix += 1;
         }
-        out.0.push(pts[n - 1]);
-        out.1.push(corner[n - 1]);
-        out.2.push(dir_at(n - 1));
-        seam.push(on_end);
+        if closed {
+            out_marks[0].seam |= on_end.seam;
+            out_marks[0].step_u = out_marks[0].step_u.or(on_end.step_u);
+        } else {
+            out.0.push(pts[n - 1]);
+            out.1.push(corner[n - 1]);
+            out.2.push(dir_at(n - 1));
+            out_marks.push(on_end);
+        }
     }
-    (out, seam)
+    (out, out_marks)
 }
 
 /// What outlines one variable-width stroke.
@@ -768,7 +798,7 @@ impl<'a> Ctx<'a> {
         // strays further would show as a dent or a bulge that the plain stroke does not have.
         let bend = self.tol.max(1e-9) / self.half.max(1e-12);
         let start = if closed_source { self.profile_start } else { 0.0 };
-        let ((pts, corner, dirs), seam) = densify(flat, segs, (closed, closed_source), self.profile, start, span, bend);
+        let ((pts, corner, dirs), marks) = densify(flat, segs, (closed, closed_source), self.profile, start, span, bend);
         let n = pts.len();
         let seg_count = if closed { n } else { n - 1 };
         let seg_dir: Vec<Vec2> = (0..seg_count)
@@ -794,7 +824,7 @@ impl<'a> Ctx<'a> {
             let (at_seam, u) = if closed_source {
                 let raw = t - start;
                 let signed = raw - raw.round();
-                let at_seam = (closed && start == 0.0 && idx == 0) || seam[idx] || (is_endpoint && signed.abs() <= 1e-12);
+                let at_seam = (closed && start == 0.0 && idx == 0) || marks[idx].seam || (is_endpoint && signed.abs() <= 1e-12);
                 let u = if at_seam {
                     0.0
                 } else if signed < 0.0 {
@@ -808,15 +838,16 @@ impl<'a> Ctx<'a> {
             };
             // A closed path joins its own start and end: a profile with different widths there
             // is a step, not a stretch across the seam. Non-coincident endpoints and shifted
-            // seams stay strictly on their own side rather than snapping into `around`'s band.
-            let interior_step = (!closed_source || (u > 1e-12 && u < 1.0 - 1e-12)) && self.profile.has_step_at(u);
+            // seams stay strictly on their own side, while merged interior step marks carry `step_u`.
+            let step_u = marks[idx].step_u.unwrap_or(u);
+            let interior_step = !closed_source || (step_u > 1e-12 && step_u < 1.0 - 1e-12);
             let (b, a) = if at_seam {
                 self.profile.seam_limits()
-            } else if !interior_step {
+            } else if let Some(pair) = interior_step.then(|| super::exact_step_at(self.profile, step_u)).flatten() {
+                pair
+            } else {
                 let v = self.profile.at(u);
                 (v, v)
-            } else {
-                self.profile.around(u)
             };
             let side = |(l, r): (f64, f64)| (self.half * l.max(0.0), self.half * r.max(0.0));
             (side(b), side(a))
@@ -1682,9 +1713,30 @@ mod tests {
         let out_near_corner = width_outline(&sq, 10.0, near_corner.profile.as_ref().unwrap(), &near_corner, 0.01);
         assert!(out_near_corner.contains(Point::new(98.0, -3.5)), "wide incoming face reaches up to seam: {out_near_corner:?}");
         assert!(!out_near_corner.contains(Point::new(103.5, 2.0)), "corner past seam stays on zero outgoing side: {out_near_corner:?}");
-        assert!(crate::stroke::has_exact_step_at(
-            &WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5 - 4e-10, 1.0, 1.0), (0.5 + 4e-10, 0.0, 0.0), (1.0, 0.0, 0.0)] },
-            0.5
-        ));
+        assert!(
+            crate::stroke::exact_step_at(
+                &WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5 - 4e-10, 1.0, 1.0), (0.5 + 4e-10, 0.0, 0.0), (1.0, 0.0, 0.0)] },
+                0.5
+            )
+            .is_some()
+        );
+
+        // Shifted seam 6e-10 pt past first vertex (profile_start = 1.5e-12) still steps at (0, 0).
+        let mut tiny_shift = capped(LineCap::Butt);
+        tiny_shift.profile = Some(WidthProfile::taper_start());
+        tiny_shift.profile_start = 1.5e-12;
+        let out_tiny_shift = width_outline(&sq, 10.0, tiny_shift.profile.as_ref().unwrap(), &tiny_shift, 0.01);
+        assert!(out_tiny_shift.contains(Point::new(-3.0, 5.0)), "incoming wide side before (0, 0) preserved: {out_tiny_shift:?}");
+        assert!(!out_tiny_shift.contains(Point::new(5.0, -3.0)), "outgoing zero side after (0, 0) preserved: {out_tiny_shift:?}");
+
+        // Interior step at 0.5 stays sharp when a collinear vertex sits at 0.5 - 5e-10 on a 1 pt line.
+        let mut col_line = BezPath::new();
+        col_line.move_to((0.0, 0.0));
+        col_line.line_to((0.5 - 5e-10, 0.0));
+        col_line.line_to((1.0, 0.0));
+        let step_open = capped(LineCap::Butt);
+        let step_prof = WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5, 1.0, 1.0), (0.5, 0.0, 0.0), (1.0, 0.0, 0.0)] };
+        let out_col = width_outline(&col_line, 10.0, &step_prof, &step_open, 0.01);
+        assert!(!out_col.contains(Point::new(0.75, -2.0)), "after step at 0.5 stays zero width despite collinear vertex at 0.5 - 5e-10: {out_col:?}");
     }
 }

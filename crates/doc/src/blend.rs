@@ -334,8 +334,8 @@ fn thin_profile_positions(at: &mut Vec<f64>, x: &WidthProfile, y: &WidthProfile,
     if n <= max_len {
         return;
     }
-    let vals: Vec<((f64, f64), (f64, f64))> = at.iter().map(|&p| (x.at(p), y.at(p))).collect();
-    let must: Vec<bool> = (0..n).map(|k| k == 0 || k + 1 == n || steps_at(x, at[k]) || steps_at(y, at[k])).collect();
+    let vals: Vec<((f64, f64), (f64, f64))> = at.iter().map(|&p| (eval_source_at(x, p).0, eval_source_at(y, p).0)).collect();
+    let must: Vec<bool> = (0..n).map(|k| k == 0 || k + 1 == n || must_keep_at(x, at[k]) || must_keep_at(y, at[k])).collect();
     let must_count = must.iter().filter(|&&m| m).count();
     let target = max_len.max(must_count);
     let mut prev: Vec<usize> = (0..n).map(|i| i.saturating_sub(1)).collect();
@@ -412,15 +412,16 @@ impl PreparedProfile {
         let per_span = if same_positions { 1 } else { (span_budget / at.len().max(1)).clamp(1, 8) };
         let mut samples = Vec::with_capacity(at.len() * per_span + 2);
         for (k, &p) in at.iter().enumerate() {
-            let xs = exact_step_around(x, p);
-            let ys = exact_step_around(y, p);
-            let (xb, yb) = (xs.map_or_else(|| x.at(p), |s| s.0), ys.map_or_else(|| y.at(p), |s| s.0));
+            let (xb, xa, x_step) = eval_source_at(x, p);
+            let (yb, ya, y_step) = eval_source_at(y, p);
             samples.push(ProfileSample { p, a: xb, b: yb });
             // A discontinuous point ends the curve on each side even where both widths match.
-            if xs.is_some() || ys.is_some() {
-                samples.push(ProfileSample { p, a: xs.map_or(xb, |s| s.1), b: ys.map_or(yb, |s| s.1) });
+            if x_step || y_step {
+                samples.push(ProfileSample { p, a: xa, b: ya });
             }
-            if let Some(&q) = at.get(k + 1) {
+            if let Some(&q) = at.get(k + 1)
+                && q - p > 1e-9
+            {
                 for j in 1..per_span {
                     let f = p + (q - p) * j as f64 / per_span as f64;
                     samples.push(ProfileSample { p: f, a: x.at(f), b: y.at(f) });
@@ -458,7 +459,34 @@ fn exact_step_around(w: &WidthProfile, p: f64) -> Option<((f64, f64), (f64, f64)
     })
 }
 
+/// Evaluate source profile `w` at `p`, reading exact knot values (`<= 1e-12`) without hitting
+/// `WidthProfile::at`'s `1e-9` denominator floor on close authored pairs, plus step limits.
+fn eval_source_at(w: &WidthProfile, p: f64) -> ((f64, f64), (f64, f64), bool) {
+    if let Some((b, a)) = exact_step_around(w, p) {
+        return (b, a, true);
+    }
+    let i = w.points.partition_point(|q| q.0 < p - 1e-12);
+    if let Some(q) = w.points.get(i).filter(|q| (q.0 - p).abs() <= 1e-12) {
+        let v = (q.1, q.2);
+        return (v, v, false);
+    }
+    let v = w.at(p);
+    (v, v, false)
+}
+
+/// Whether `p` is a coincident step or either knot of an authored close step pair (`<= 1e-9`) in `w`.
+fn must_keep_at(w: &WidthProfile, p: f64) -> bool {
+    let i = w.points.partition_point(|q| q.0 < p - 1e-12);
+    let end = i + w.points[i..].partition_point(|q| q.0 <= p + 1e-12);
+    (end.saturating_sub(i) > 1)
+        || (i..end).any(|k| {
+            k.checked_sub(1).and_then(|j| w.points.get(j)).is_some_and(|prev| (w.points[k].0 - prev.0).abs() <= 1e-9)
+                || w.points.get(k + 1).is_some_and(|next| (next.0 - w.points[k].0).abs() <= 1e-9)
+        })
+}
+
 /// Whether width profile `w` has a discontinuous step right at `p` (within `1e-12`).
+#[cfg(test)]
 fn steps_at(w: &WidthProfile, p: f64) -> bool {
     exact_step_around(w, p).is_some()
 }
@@ -3472,7 +3500,7 @@ impl StepCount {
             NodeKind::Repeat(r) => r.instances(None).saturating_mul(self.nodes(&r.source, copy)),
             _ => {
                 let inner = self.nodes(n.children().map_or(&[], Vec::as_slice), copy);
-                if copy && n.children().is_none() { inner.saturating_add(node_profile_weight(n)) } else { inner }
+                if copy { inner.saturating_add(node_profile_weight(n)) } else { inner }
             }
         };
         self.known.insert(at, count);
@@ -3486,6 +3514,7 @@ impl StepCount {
     /// What one step between keys `a` and `b` makes: itself and the steps of the blends in it.
     /// Groups pair their children as [`Lerp::new`] does; anything else is a copy of the nearer key.
     fn step(&mut self, a: &Node, b: &Node) -> usize {
+        let prof = appearance_profile_weight(&a.appearance, &b.appearance, (StrokeClosure::of(a), StrokeClosure::of(b)));
         let inner = match (&a.kind, &b.kind) {
             (NodeKind::Group { children: ca, clip: k1 }, NodeKind::Group { children: cb, clip: k2 })
                 if k1 == k2 && !(*k1 && ca.len() != cb.len()) =>
@@ -3497,15 +3526,9 @@ impl StepCount {
                         (None, None) => 0,
                     })
                     .fold(0, usize::saturating_add)
+                    .saturating_add(prof)
             }
-            _ => {
-                let prof = if a.children().is_none() && b.children().is_none() {
-                    appearance_profile_weight(&a.appearance, &b.appearance, (StrokeClosure::of(a), StrokeClosure::of(b)))
-                } else {
-                    0
-                };
-                self.node(a, true).max(self.node(b, true)).max(prof)
-            }
+            _ => self.node(a, true).max(self.node(b, true)).saturating_add(prof.saturating_sub(node_profile_weight(a).max(node_profile_weight(b)))),
         };
         inner.saturating_add(1)
     }
@@ -7205,5 +7228,31 @@ mod tests {
         assert_eq!(expanded_many.len(), steps_many[0] + 2);
         let first_step_pts = expanded_many[1].appearance.stroke().unwrap().profile.as_ref().unwrap().points.len();
         assert!(first_step_pts > 8192, "authored steps preserved on kept blend steps: {first_step_pts}");
+
+        // Close knot pair (0.5 - 4e-10, 0.5 + 4e-10) stays zero past the upper knot in ordinary blends.
+        let open_l = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(100.0, 0.0)], false));
+        let mut ap_close = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0);
+        ap_close.stroke_mut().unwrap().profile =
+            Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5 - 4e-10, 1.0, 1.0), (0.5 + 4e-10, 0.0, 0.0), (1.0, 0.0, 0.0)] });
+        let n_close_a = Arc::new(Node::path(NodeId(22), open_l.clone(), ap_close.clone()));
+        let n_close_b = Arc::new(Node::path(NodeId(23), open_l, ap_close));
+        let close_step = Lerp::new(&n_close_a, &n_close_b, (None, None)).at(0.5);
+        let close_prof = close_step.appearance.stroke().unwrap().profile.as_ref().unwrap();
+        assert!(close_prof.at(0.75).0.abs() < 1e-9, "close knot pair stays zero past upper knot: {:?}", close_prof.at(0.75));
+
+        // Compound paths with 4096 steps on the compound parent stroke also throttle blend step counts.
+        let compound = |id: u64, start: f64| {
+            let child = Arc::new(Node::path(NodeId(id + 100), sq2.clone(), Appearance::default()));
+            let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0);
+            let st = ap.stroke_mut().unwrap();
+            st.profile = Some(many_prof.clone());
+            st.profile_start = start;
+            let mut node = Node::new(NodeId(id), NodeKind::Compound { children: vec![child], rule: Default::default() });
+            node.appearance = ap.into();
+            Arc::new(node)
+        };
+        let cmp_keys = [compound(24, 0.0), compound(25, 0.25)];
+        let cmp_steps = blend_steps(&cmp_keys, &spec_many);
+        assert!(cmp_steps[0] < 1000 && cmp_steps[0] >= 10, "compound 4096-step blend throttles step count: {cmp_steps:?}");
     }
 }

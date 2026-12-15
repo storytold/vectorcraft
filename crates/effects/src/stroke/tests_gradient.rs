@@ -650,4 +650,55 @@ fn dash_cap_across_gradient_uses_endpoint_width_across_shifted_seam() {
         "touching [10, 0] closed dashes keep tapered width (~8.55) instead of wrapped cap band (9.0): {:?}",
         s145
     );
+
+    // Earlier singleton within 1e-7 before duplicate step does not override matched step outgoing factor.
+    let mut sing_st = stroke(10.0, StrokeGradientMode::Across);
+    sing_st.cap = LineCap::Round;
+    sing_st.profile =
+        Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.0625 - 5e-8, 1.0, 1.0), (0.0625, 1.0, 1.0), (0.0625, 0.0, 0.0), (1.0, 0.0, 0.0)] });
+    sing_st.profile_start = 0.0625;
+    sing_st.dash = Some(Dash { pattern: vec![50.0, 50.0], offset: 50.0, ..Default::default() });
+    let sing_out = super::line_outline(&sq, &sing_st, 10.0, 0.01);
+    assert!(!sing_out.contains(Point::new(50.5, -2.0)), "dash start at matched zero outgoing step must stay zero width: {sing_out:?}");
+
+    // Asymmetric round cap (20, 0) uses cap geometry's longitudinal extent (~11.58 pt) rather than (20+0)/2 = 10 pt.
+    let mut asym_st = stroke(40.0, StrokeGradientMode::Across);
+    asym_st.cap = LineCap::Round;
+    asym_st.profile = Some(WidthProfile { points: vec![(0.0, 0.0, 0.0), (1.0, 1.0, 0.0)] });
+    asym_st.profile_start = 0.125;
+    asym_st.dash = Some(Dash { pattern: vec![50.0, 350.0], offset: 0.0, ..Default::default() });
+    let asl = slices(&sq, &asym_st);
+    let cap_tip = asl.iter().rev().find(|s| s.shape.contains(Point::new(61.5, -1.0))).expect("asymmetric round cap slice at x=61.5");
+    assert!(cap_tip.from.distance(cap_tip.to) >= 19.5, "asymmetric (20, 0) round cap keeps full 20 pt band past x=60.5: {:?}", cap_tip);
+
+    // Closed [50, 50] offset 25 places merged dash first; sorted gap calculation still keeps 25..75 gap zone.
+    let mut wrap_st = stroke(10.0, StrokeGradientMode::Across);
+    wrap_st.cap = LineCap::Round;
+    wrap_st.profile = Some(WidthProfile::taper_start());
+    wrap_st.profile_start = 0.0625;
+    wrap_st.dash = Some(Dash { pattern: vec![50.0, 50.0], offset: 25.0, ..Default::default() });
+    let wsl2 = slices(&sq, &wrap_st);
+    let after_seam_cap = wsl2.iter().rev().find(|s| s.shape.contains(Point::new(26.5, -1.0))).expect("slice on cap past x=25");
+    assert!(after_seam_cap.from.distance(after_seam_cap.to) >= 9.9, "wrap-first merged dash keeps 25..75 gap cap zone: {:?}", after_seam_cap);
+
+    // Hard gradient stop at 0.53 on a 60,000-vertex polyline is reserved before uniform rows in Across meshes.
+    let mut poly60k = BezPath::new();
+    poly60k.move_to((0.0, 0.0));
+    for k in 1..60_000 {
+        poly60k.line_to((k as f64, 0.0));
+    }
+    let hard_stops = vec![
+        GradientStop::new(0.0, Color::BLACK),
+        GradientStop::new(0.53, Color::BLACK),
+        GradientStop::new(0.53, Color::WHITE),
+        GradientStop::new(1.0, Color::WHITE),
+    ];
+    let g_hard = Gradient::new(vectorcraft_color::GradientKind::Linear, hard_stops);
+    let hard_meshes = gradient_meshes(&poly60k, FillRule::NonZero, &stroke(10.0, StrokeGradientMode::Across), &g_hard);
+    assert!(!hard_meshes.is_empty());
+    let hard_m = &hard_meshes[0];
+    let stride = hard_m.cols as usize + 1;
+    let has_hard_step_rows = (0..hard_m.rows as usize)
+        .any(|r| hard_m.points[r * stride].color.to_hex() == "#000000" && hard_m.points[(r + 1) * stride].color.to_hex() == "#ffffff");
+    assert!(has_hard_step_rows, "hard color edge at 0.53 preserved across mesh rows");
 }

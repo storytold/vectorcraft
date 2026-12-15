@@ -162,8 +162,7 @@ impl Lay<'_> {
         if at_seam {
             let (b, a) = p.seam_limits();
             if outgoing { a } else { b }
-        } else if super::has_exact_step_at(p, u) {
-            let (b, a) = p.around(u);
+        } else if let Some((b, a)) = super::exact_step_at(p, u) {
             if outgoing { a } else { b }
         } else {
             p.at(u)
@@ -175,7 +174,11 @@ impl Lay<'_> {
         let f = self.endpoint_factors(t, outgoing, closed);
         let raw = self.clip_band(f, None);
         let band = self.clip_band(f, side);
-        (cap_extent(self.st.cap, raw.0 + raw.1), band)
+        let extent = match self.st.cap {
+            LineCap::Round => round_cap_extent(raw.0, raw.1),
+            cap => cap_extent(cap, raw.0 + raw.1),
+        };
+        (extent, band)
     }
 
     /// Incoming and outgoing across bands at fraction `t` of a subpath whose visible side is `side`
@@ -500,7 +503,7 @@ fn cap_zones_for_subpath(
     }
     let s0 = dashed.span_sub.partition_point(|&ix| ix < sub_ix);
     let s1 = s0 + dashed.span_sub[s0..].partition_point(|&ix| ix == sub_ix);
-    let spans: Vec<(f64, f64)> = dashed.spans[s0..s1]
+    let mut spans: Vec<(f64, f64)> = dashed.spans[s0..s1]
         .iter()
         .zip(&dashed.span_closed[s0..s1])
         .filter(|&(&(a0, a1), &sc)| !(closed && sc && (a1 - a0) >= 1.0 - 1e-12))
@@ -538,13 +541,15 @@ fn cap_zones_for_subpath(
             push_cap_zone(zones, total, closed, s_start - r_start, s_start, b_start);
         }
     };
-    if closed {
+    if closed && !spans.is_empty() {
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
         for (i, &(_a0, a1)) in spans.iter().enumerate() {
             let wrap = i + 1 == spans.len();
             let (b0, _) = spans[(i + 1) % spans.len()];
-            // Coincident consecutive dash boundaries (e.g. from rounding in `[d, 0]`) have zero gap
-            // rather than wrapping around `rem_euclid(1.0)` into a full-subpath gap.
-            let frac = if wrap { (1.0 - a1 + b0).max(0.0) } else { (b0 - a1).max(0.0) }.clamp(0.0, 1.0);
+            // Sort spans by start fraction and wrap only on the final pair so merged dashes crossing
+            // t=0 keep their true gaps while touching `[d, 0]` spans stay zero-length.
+            let next_start = if wrap { b0 + 1.0 } else { b0 };
+            let frac = (next_start - a1).clamp(0.0, 1.0);
             let gap = frac * span_len;
             let s_end = s_of(a1);
             split_gap(a1, b0, gap, &mut zones, s_end, s_end + gap);
@@ -1021,34 +1026,71 @@ fn mesh_marks(g: &Gradient) -> Vec<f64> {
     out
 }
 
-fn collect_across_us(g: &Gradient, mesh_rows: usize) -> Vec<f64> {
-    let mut us: Vec<f64> = (0..=mesh_rows).map(|i| i as f64 / mesh_rows as f64).chain(mesh_marks(g)).collect();
+/// Maximum longitudinal reach of a linearly interpolated round cap (`cap_points`) from widths `r0`, `r1`.
+fn round_cap_extent(r0: f64, r1: f64) -> f64 {
+    let (m, n) = (r0.max(r1).max(0.0), r0.min(r1).max(0.0));
+    if m <= 0.0 || (m - n).abs() <= 1e-12 {
+        return m;
+    }
+    let (mut lo, mut hi) = (0.0_f64, 0.5_f64);
+    for _ in 0..24 {
+        let mid = 0.5 * (lo + hi);
+        let a = std::f64::consts::PI * mid;
+        let deriv = (n - m) * a.sin() + std::f64::consts::PI * ((1.0 - mid) * m + mid * n) * a.cos();
+        if deriv >= 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let t = 0.5 * (lo + hi);
+    ((1.0 - t) * m + t * n) * (std::f64::consts::PI * t).sin()
+}
+
+fn dedup_us(mut us: Vec<f64>) -> Vec<f64> {
     us.sort_by(f64::total_cmp);
     us.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
     us
 }
 
-fn build_across_us(g: &Gradient, max_us: usize) -> Vec<f64> {
-    let fitted = g.fitted(MAX_MESH_STOPS);
-    let us = collect_across_us(&fitted, MESH_ROWS);
-    if us.len() <= max_us {
-        return us;
-    }
-    let mesh_rows = MESH_ROWS.min(max_us.saturating_sub(1).max(1));
-    let mut stop_budget = max_us.saturating_sub(mesh_rows + 1).clamp(2, MAX_MESH_STOPS);
+fn fitted_stop_us(g: &Gradient, max_us: usize) -> Vec<f64> {
+    let mut stop_budget = MAX_MESH_STOPS;
     loop {
         let fitted = g.fitted(stop_budget);
-        let us = collect_across_us(&fitted, mesh_rows);
+        let us = dedup_us([0.0, 1.0].into_iter().chain(mesh_marks(&fitted)).collect());
         if us.len() <= max_us {
             return us;
         }
         if stop_budget <= 2 {
-            break;
+            let mut kept = vec![0.0, 1.0];
+            for m in mesh_marks(&fitted) {
+                if kept.len() >= max_us {
+                    break;
+                }
+                if kept.iter().all(|&x| (x - m).abs() >= 1e-6) {
+                    kept.push(m);
+                }
+            }
+            return dedup_us(kept);
         }
         stop_budget = (stop_budget / 2).max(2);
     }
-    let mesh_rows = max_us.saturating_sub(1).max(1);
-    (0..=mesh_rows).map(|i| i as f64 / mesh_rows as f64).collect()
+}
+
+fn build_across_us(g: &Gradient, max_us: usize) -> Vec<f64> {
+    let stop_us = fitted_stop_us(g, max_us);
+    let full = dedup_us((0..=MESH_ROWS).map(|i| i as f64 / MESH_ROWS as f64).chain(stop_us.iter().copied()).collect());
+    if full.len() <= max_us {
+        return full;
+    }
+    let extra = max_us.saturating_sub(stop_us.len());
+    for rows in (1..=MESH_ROWS.min(extra + 1)).rev() {
+        let combined = dedup_us((0..=rows).map(|i| i as f64 / rows as f64).chain(stop_us.iter().copied()).collect());
+        if combined.len() <= max_us {
+            return combined;
+        }
+    }
+    stop_us
 }
 
 /// Outline Stroke of stroke `st` of `bp` (filled with `rule`) whose gradient `g` runs along or

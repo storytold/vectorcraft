@@ -12980,13 +12980,13 @@ and the width points selected before the press come back, and the release adds n
 A compound path's stroke is the compound's: width point commands given one of its members edit the compound's
 profile, which runs along every subpath (the Width tool shows each subpath's points). An Alt+Shift-click
 (`mods: {alt: true, shift: true}`) on a stroked path where no width point sits adds a width point there with the
-stroke's current width in one undo step without opening Width Point Edit. On a path whose subpaths are all closed and
+stroke's current width in one undo step without opening Width Point Edit. On a path or compound path whose members and subpaths are all closed and
 that has a variable width profile, dragging the starting-point triangle (hold `Shift` to snap to path anchors and eighths; or call
-`stroke.widthProfile.setStart {id, start}`) shifts where the profile starts along the path (`0..1`), adding an undo step only when
+`stroke.widthProfile.setStart {id, start}`) shifts where the profile starts along each subpath (`0..1`), adding an undo step only when
 the normalized `start` value changes (passing its existing value succeeds without adding an undo step);
 width-point `t` coordinates are measured relative to the shifted profile (`(pathFraction - start) mod 1`), so after
 `start: 0.25`, `stroke.widthPoint.set` with `t: 0.1` places the width point at path fraction `0.35` (and targeting path
-fraction `0.1` requires `t: 0.85`). A path with any open subpath disables the start control for all of its subpaths and
+fraction `0.1` requires `t: 0.85`). A path or compound path with any open member or subpath disables the start control for all of its subpaths and
 rejects `stroke.widthProfile.setStart`.
 
 `object.puppetWarp {ids?, pins, moved, angles?, expand?}` warps art as rigidly as possible so that each pin (a point
