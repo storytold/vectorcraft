@@ -493,6 +493,13 @@ impl Panel {
         self.fixture.by_label(name).is_some()
     }
 
+    /// The latest frame's status text. It joins the frame's announcements to those of the last quarter second.
+    pub(crate) fn statuses(&self) -> Vec<String> {
+        let tree = self.fixture.tree();
+        let status = |key| (tree.role_of(key) == Some(Role::STATUS)).then(|| tree.name_of(key).unwrap_or_default().to_string());
+        tree.keys().into_iter().filter_map(status).collect()
+    }
+
     /// Whether the latest frame has a status announcement with this text.
     pub(crate) fn announces(&self, text: &str) -> bool {
         let tree = self.fixture.tree();

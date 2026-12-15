@@ -66,6 +66,11 @@ fn example(panel: &Panel) -> Option<String> {
     panel.texts().into_iter().map(|(t, _)| t).find(|t| t.starts_with("Example: "))
 }
 
+/// Whether the latest frame's status text has `text`, alone or joined to the other announcements it still holds.
+fn announced(panel: &Panel, text: &str) -> bool {
+    panel.statuses().iter().any(|status| status.contains(text))
+}
+
 /// How many times the dialog computed its example.
 fn example_computations(panel: &Panel) -> usize {
     let dialogs = panel.app().dialogs().unwrap();
@@ -227,7 +232,7 @@ fn insert_and_start_at_name_the_files() {
     assert_eq!(fields(&panel)["counterStart"], 7);
     panel.frame();
     assert_eq!(example(&panel).as_deref(), Some("Example: Cover0007.png"));
-    assert!(panel.announces("Example: Cover0007.png"), "a changed example is announced");
+    assert!(announced(&panel, "Example: Cover0007.png"), "a changed example is announced");
     panel.click("Export Artboard");
     panel.frame();
     assert_eq!(files_under(&dir), ["Cover0007.png", "Inside0008.png"]);
@@ -250,7 +255,7 @@ fn the_example_follows_the_document_file_name() {
         panel.frame();
     }
     assert_eq!(example(&panel).as_deref(), Some("Example: Brochure.png"));
-    assert!(panel.announces("Example: Brochure.png"), "the new file name is announced");
+    assert!(announced(&panel, "Example: Brochure.png"), "the new file name is announced");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -340,13 +345,13 @@ fn the_example_refreshes_when_its_cache_expires() {
     panel.advance(0.75);
     panel.frame();
     assert_eq!(example_computations(&panel), computed + 1, "expiry refreshes the example with the same inputs");
-    assert!(!panel.announces(&before), "expiry alone is silent");
+    assert!(!announced(&panel, &before), "expiry alone is silent");
 
     panel.advance(0.5);
     panel.frame();
     assert_eq!(example_computations(&panel), computed + 1, "the refreshed example is reused");
     assert_eq!(example(&panel).as_deref(), Some(before.as_str()));
-    assert!(!panel.announces(&before), "an unchanged example is silent after a refresh");
+    assert!(!announced(&panel, &before), "an unchanged example is silent after a refresh");
 }
 
 #[test]
@@ -376,7 +381,7 @@ fn a_clock_tick_announces_only_when_the_edit_changes_the_example_name() {
     }
     let ticked = example(&panel).unwrap();
     assert_ne!(ticked, before, "the example shows the new time");
-    assert!(!panel.announces(&ticked), "an artwork edit and a clock tick are silent when only the time changes the name");
+    assert!(!announced(&panel, &ticked), "an artwork edit and a clock tick are silent when only the time changes the name");
 
     panel.app().run("artboard.rename", json!({"index": 0, "name": "Cover"})).unwrap();
     clock.set_now(time + 2);
@@ -386,7 +391,7 @@ fn a_clock_tick_announces_only_when_the_edit_changes_the_example_name() {
     }
     let renamed = example(&panel).unwrap();
     assert!(renamed.starts_with("Example: Cover-"));
-    assert!(panel.announces(&renamed), "a rename on a clock tick still announces the new example");
+    assert!(announced(&panel, &renamed), "a rename on a clock tick still announces the new example");
 
     let proof_time = 1_023_267_909; // 09:05:09 UTC
     clock.set_now(proof_time);
@@ -403,7 +408,7 @@ fn a_clock_tick_announces_only_when_the_edit_changes_the_example_name() {
         panel.frame();
     }
     assert_eq!(example(&panel).as_deref(), Some(seconds));
-    assert!(panel.announces(seconds), "the new pattern changes the name at the current reading");
+    assert!(announced(&panel, seconds), "the new pattern changes the name at the current reading");
 
     set(&panel, "includeBleed", json!(true));
     clock.set_now(proof_time + 2);
@@ -413,7 +418,7 @@ fn a_clock_tick_announces_only_when_the_edit_changes_the_example_name() {
         panel.frame();
     }
     assert_eq!(example(&panel).as_deref(), Some(ticked));
-    assert!(!panel.announces(ticked), "a bleed setting edit is silent when only the time changes the name");
+    assert!(!announced(&panel, ticked), "a bleed setting edit is silent when only the time changes the name");
 }
 
 #[test]
@@ -432,7 +437,7 @@ fn renaming_the_first_artboard_announces_the_new_example() {
         panel.frame();
     }
     assert_eq!(example(&panel).as_deref(), Some(renamed));
-    assert!(panel.announces(renamed), "the frame showing the renamed artboard's example announces it");
+    assert!(announced(&panel, renamed), "the frame showing the renamed artboard's example announces it");
 }
 
 /// A single-file PDF of both artboards is named after the document in the example, as the export names it.

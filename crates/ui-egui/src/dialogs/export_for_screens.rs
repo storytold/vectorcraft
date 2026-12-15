@@ -48,6 +48,7 @@ use craft::ui::patterns::form_dialogs::{FormDialog, PathRow};
 use craft::ui::primitives::{ContentPainterCx, fit_rect};
 use craft::ui::runtime::env::Label;
 use craft::ui::runtime::focus::{FocusRequest, Initial};
+use craft::ui::runtime::measure;
 use craft::ui::style::SurfaceKind;
 use craft::ui::tabs::{Tab, TabKind, TabStrip};
 use craft::ui::text::TextField;
@@ -832,7 +833,9 @@ impl ExportForScreensDialog {
             }
         });
         if self.extended {
-            screen_extended::naming_row(ui, fields, self.example.as_deref().unwrap_or_default(), std::mem::take(&mut self.example_changed));
+            // A measuring run announces nothing, so it leaves the change for the run that draws.
+            let changed = !measure::active(ui.ctx()) && std::mem::take(&mut self.example_changed);
+            screen_extended::naming_row(ui, fields, self.example.as_deref().unwrap_or_default(), changed);
         }
     }
 

@@ -334,7 +334,7 @@ pub struct Prefs {
     // File Handling
     pub background_save: bool,
     pub background_export: bool,
-    /// File Handling › Export for Screens: show extended options: the dialog also shows Export
+    /// File Handling › Export for Screens: Show Extended Options: the dialog also shows Export
     /// Preset with Save and Delete buttons, Folders (all five folder modes, in place of Create
     /// Sub-folders), Insert for the filename pattern's tokens, Start at, an Example of the first
     /// file's name and the Preset list of the format rows. Off by default; off, the dialog shows
