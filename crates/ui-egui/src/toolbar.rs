@@ -105,6 +105,9 @@ pub(crate) fn strips_follow(app: &mut VectorcraftApp, owner: &Owner, shown: bool
     let rail = owner.panel();
     if shown {
         for strip in app.ui.strips_hidden_with.remove(&rail).unwrap_or_default() {
+            if crate::panel_docking::layout_of(&app.ui).contains(&strip) {
+                continue;
+            }
             // A strip whose group has gone meanwhile stays closed.
             app.run("window.panel.dock", json!({ "panel": strip })).ok();
         }
@@ -135,15 +138,15 @@ pub const BASIC: &[(&str, &[&[&str]])] = &[
         "Shapes",
         &[
             &["rectangle", "roundedRectangle", "star", "lineSegment", "arc", "threePointArc", "spiral", "rectangularGrid", "polarGrid", "flare"],
-            &["ellipse", "circle", "curvatureCircle"],
+            &["ellipse"],
+            &["circle", "curvatureCircle"],
             &["polygon"],
-            &["shaper"],
         ],
     ),
     (
         "Draw",
         &[
-            &["pencil", "smooth", "pathEraser", "join"],
+            &["pencil", "shaper", "smooth", "pathEraser", "join"],
             &["eraser", "scissors", "knife", "trimAtCrossings", "mirrorCut", "lineCut", "rectCut"],
             &["paintbrush", "blobBrush"],
             &["pen", "addAnchor", "deleteAnchor", "anchorPoint", "quickPen", "smartPen"],
@@ -185,17 +188,32 @@ pub(crate) fn slots(app: &VectorcraftApp) -> Vec<(Option<&'static str>, Vec<&'st
 }
 
 /// The slot a group of tools is in the rail's last-used memory: the index of its first tool in the
-/// catalog, which stays put while the user edits the toolbar.
-pub(crate) fn slot_id(first: &str) -> SlotId {
+/// catalog, which stays put while the user edits the toolbar. The Circle tool's group counts as
+/// coming right after the Ellipse tool, where its tools were before they had a group of their own,
+/// so that saved slots keep their tools. `None` for an id that names no tool.
+pub(crate) fn saved_slot_id(first: &str) -> Option<SlotId> {
     static IDS: std::sync::OnceLock<std::collections::HashMap<&'static str, SlotId>> = std::sync::OnceLock::new();
     let ids = IDS.get_or_init(|| {
+        let circles = vectorcraft_tools::catalog::group_of(vectorcraft_tools::circle::ID).map_or(&[][..], |g| vectorcraft_tools::TOOL_GROUPS[g]);
+        let mut order = Vec::new();
+        for tool in vectorcraft_tools::catalog::all_tools().filter(|t| !circles.iter().any(|c| c.id == t.id)) {
+            order.push(tool.id);
+            if tool.id == "ellipse" {
+                order.extend(circles.iter().map(|t| t.id));
+            }
+        }
         let mut ids = std::collections::HashMap::new();
-        for (i, tool) in vectorcraft_tools::catalog::all_tools().enumerate() {
-            ids.entry(tool.id).or_insert_with(|| SlotId::try_from(i).unwrap_or(SlotId::MAX));
+        for (i, id) in order.into_iter().enumerate() {
+            ids.entry(id).or_insert_with(|| SlotId::try_from(i).unwrap_or(SlotId::MAX));
         }
         ids
     });
-    ids.get(first).copied().unwrap_or(SlotId::MAX)
+    ids.get(first).copied()
+}
+
+/// [`saved_slot_id`], or `SlotId::MAX` for an id that names no tool.
+pub(crate) fn slot_id(first: &str) -> SlotId {
+    saved_slot_id(first).unwrap_or(SlotId::MAX)
 }
 
 /// A rail tool that selects `id`: the tool's command in the catalog, which gives the button its name, its icon and
