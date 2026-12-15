@@ -34,7 +34,12 @@ impl Session {
         // Clicks and marquees find paths, compound paths, groups and layers where their geometry
         // effects draw them.
         vectorcraft_doc::hit::set_drawn_art(vectorcraft_render::effects::preview::drawn_art);
-        vectorcraft_doc::hit::set_trimmed_stroke_hit(stroke::trimmed_stroke_hit, stroke::trimmed_stroke_hit_segment, stroke::trims_inner_lobes);
+        vectorcraft_doc::hit::set_trimmed_stroke_hit(
+            stroke::trimmed_stroke_hit,
+            stroke::trimmed_stroke_hit_segment,
+            stroke::trims_inner_lobes,
+            stroke::curve_may_have_inner_lobe,
+        );
         // Clicks find a blend's steps and an envelope's distorted art where the canvas draws them,
         // evaluated again when the fonts, hyphenation exceptions, plug-ins or stroke trimming change.
         vectorcraft_doc::hit::set_live_art(vectorcraft_render::effects::expand_live, || {

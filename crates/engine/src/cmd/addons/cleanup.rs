@@ -13,6 +13,7 @@ use craft_geom::{PathData, SubPath};
 use craft_pathops::addons as po;
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{AnchorRef, Document, LockedArtboards, Node, NodeId, NodeKind};
+use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_trim_inner_lobes};
 
 use self::checks::{Kind, MAX_OBJECTS, Outcome, Scope, set_path};
 use super::super::edit::selected_roots;
@@ -47,7 +48,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Health Check",
             ["Object", "Plug-ins", "Artwork Cleanup"],
             None,
-            "{scope?: \"selection\"|\"document\" (default: the selection, or the document while nothing is selected), kinds?: [kind…] (default: all: emptyText, strayPoints (paths of one anchor), unpainted, zeroOpacity, duplicateObjects (a path stacked on an identical one, or type on the same type within 1 pt), offArtboard, duplicateAnchors (neighbours within 0.01 pt), tinyHandles (under 0.01 pt), collinearAnchors (corners on a straight run, turning less than sine 0.005), nearPoints (anchors within 0.01 pt of other paths' anchors), nearlyClosed (ends within 0.01 pt), filledOpenPaths (filled, unstroked open paths), needlessClipGroups (an unpainted clip that clips nothing, hides everything, or is a rectangle round all its art), needlessCompounds (one path or none), needlessGroups (one member or none, nothing of their own), emptyArtboards (the document only))} find issues without changing anything; locked and hidden objects are left out → {scope, total, findings: [{kind, label, count, ids (the objects, at most 1000), artboards (indexes)}]} for the kinds found",
+            "{scope?: \"selection\"|\"document\" (default: the selection, or the document while nothing is selected), kinds?: [kind…] (default: all: emptyText, strayPoints (paths of one anchor), unpainted, zeroOpacity, duplicateObjects (a path stacked on an identical one, or type on the same type within 1 pt), offArtboard, duplicateAnchors (neighbours within 0.01 pt), tinyHandles (under 0.01 pt), collinearAnchors (corners on a straight run, turning less than sine 0.005), nearPoints (anchors within 0.01 pt of other paths' anchors), nearlyClosed (ends within 0.01 pt), filledOpenPaths (filled, unstroked open paths), needlessClipGroups (an unpainted clip that clips nothing, hides everything, or is a rectangle round all its art), needlessCompounds (one path or none), needlessGroups (one member or none, nothing of their own), emptyArtboards (the document only)), trimInnerStrokeLobes?: bool (default: the General preference)} find issues without changing anything; locked and hidden objects are left out → {scope, total, findings: [{kind, label, count, ids (the objects, at most 1000), artboards (indexes)}]} for the kinds found",
             has_doc,
             check
         ),
@@ -56,7 +57,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Show Issue",
             ["Object", "Plug-ins", "Artwork Cleanup"],
             None,
-            "{kind: kind (see addon.cleanup.check), scope?: \"selection\"|\"document\"} select the objects with that issue → {kind, count, ids, artboards}",
+            "{kind: kind (see addon.cleanup.check), scope?: \"selection\"|\"document\", trimInnerStrokeLobes?: bool (default: the General preference)} select the objects with that issue → {kind, count, ids, artboards}",
             has_doc,
             show
         ),
@@ -222,11 +223,12 @@ fn finding(kind: Kind, o: &Outcome) -> Value {
 
 fn check(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "addon.cleanup.check";
+    let trim = switch_or(p, "trimInnerStrokeLobes", trims_inner_lobes(), C)?;
     let (scope, name) = scope_of(s, p, C)?;
     let mut findings = vec![];
     let mut total = 0;
     for kind in kinds_of(p, C)? {
-        let o = dry_run(s, kind, &scope)?;
+        let o = with_trim_inner_lobes(trim, || dry_run(s, kind, &scope))?;
         if o.count > 0 {
             total += o.count;
             findings.push(finding(kind, &o));
@@ -237,10 +239,11 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn show(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "addon.cleanup.show";
+    let trim = switch_or(p, "trimInnerStrokeLobes", trims_inner_lobes(), C)?;
     let id = text_param(p, "kind", C)?.ok_or_else(|| bad(C, "missing `kind`"))?;
     let kind = Kind::parse(id).ok_or_else(|| bad(C, format!("unknown issue kind {id:?}")))?;
     let (scope, _) = scope_of(s, p, C)?;
-    let o = dry_run(s, kind, &scope)?;
+    let o = with_trim_inner_lobes(trim, || dry_run(s, kind, &scope))?;
     if o.count == 0 {
         return Err(EngineError::Other("None of these issues are left: check again".into()));
     }

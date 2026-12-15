@@ -10,7 +10,7 @@
 //! - [`line_outline`]: the line part of a stroke as one filled outline (profile, dashes, dots,
 //!   caps and joins);
 //! - [`for_writer`] and [`outline_region`]: strokes for the SVG/PDF writers and Outline Stroke.
-//!   A constant-width Outline Stroke body that exceeds the union limit keeps its lobes, with a
+//!   An Outline Stroke body that exceeds the union limit retries with its lobes, with a
 //!   fallback report for commands that bake the outline;
 //! - [`gradient_slices`] and [`gradient_meshes`]: gradients laid along or across a stroke.
 
@@ -198,8 +198,13 @@ pub fn may_have_inner_lobe(line: &BezPath, st: &StrokeLayer, width: f64) -> bool
             PathSeg::Cubic(c) => c,
             PathSeg::Line(_) => return false,
         };
-        expand::may_turn_tightly(&c, &c.deriv(), width / 2.0)
+        curve_may_have_inner_lobe(c, width / 2.0)
     })
+}
+
+/// Whether a cubic could have an inner lobe at the given half width.
+pub fn curve_may_have_inner_lobe(curve: kurbo::CubicBez, half_width: f64) -> bool {
+    expand::may_turn_tightly(&curve, &curve.deriv(), half_width)
 }
 
 /// Whether the constant-width stroke along `line` has an inner lobe at `width` and `tol`.

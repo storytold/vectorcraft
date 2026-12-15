@@ -3227,9 +3227,9 @@ mod tests {
     fn a_trimmed_stroke_lobe_reveals_the_stroke_below() {
         use craft_geom::{BezPath, PathData};
         use vectorcraft_doc::{Appearance, AppearanceItem, LineCap, StrokeLayer};
-        use vectorcraft_effects::stroke::{trimmed_stroke_hit, trimmed_stroke_hit_segment};
+        use vectorcraft_effects::stroke::{curve_may_have_inner_lobe, trimmed_stroke_hit, trimmed_stroke_hit_segment};
 
-        vectorcraft_doc::hit::set_trimmed_stroke_hit(trimmed_stroke_hit, trimmed_stroke_hit_segment, trims_inner_lobes);
+        vectorcraft_doc::hit::set_trimmed_stroke_hit(trimmed_stroke_hit, trimmed_stroke_hit_segment, trims_inner_lobes, curve_may_have_inner_lobe);
         let center = Point::new(200.0, 150.0);
         let mut path = BezPath::new();
         path.move_to(center + (30.0, 0.0));

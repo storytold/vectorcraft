@@ -1090,6 +1090,10 @@ pub(crate) fn status_message(app: &VectorcraftApp) -> String {
     {
         return crate::i18n::msg_keeping(before, kept, after);
     }
+    let fallback = vectorcraft_engine::LOBE_FALLBACK_WARNING;
+    if let Some(warning) = status.strip_suffix(fallback).and_then(|base| base.strip_suffix("; ")) {
+        return format!("{}; {}", crate::i18n::msg(warning), crate::i18n::msg(fallback));
+    }
     crate::i18n::msg(status)
 }
 

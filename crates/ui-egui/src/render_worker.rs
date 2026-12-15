@@ -173,6 +173,15 @@ pub struct Worker {
 impl Worker {
     /// Spawn the worker thread (None on wasm, where rendering stays synchronous).
     pub fn spawn(ctx: egui::Context) -> Option<Self> {
+        Self::spawn_with_render(ctx, trim_generation, render)
+    }
+
+    /// Spawn with the generation reader and frame renderer used for each job.
+    pub(crate) fn spawn_with_render(
+        ctx: egui::Context,
+        generation: impl Fn() -> u64 + Send + 'static,
+        mut draw: impl FnMut(&mut Renderer, &mut Option<crate::canvas::KeptFrame>, Job) -> Done + Send + 'static,
+    ) -> Option<Self> {
         if cfg!(target_arch = "wasm32") {
             return None;
         }
@@ -184,10 +193,10 @@ impl Worker {
                 let mut r = Renderer::new();
                 let mut kept = None;
                 while let Ok(job) = jobs.recv() {
-                    let trim_before = trim_generation();
+                    let trim_before = generation();
                     // The frame draws strokes as the job's key asks, whatever the process-wide setting.
-                    let done = with_trim_inner_lobes(job.key.trim_inner_stroke_lobes, || render(&mut r, &mut kept, job));
-                    let trim_after = trim_generation();
+                    let done = with_trim_inner_lobes(job.key.trim_inner_stroke_lobes, || draw(&mut r, &mut kept, job));
+                    let trim_after = generation();
                     // Let the canvas retry when trimming changed during the render.
                     let completion = if trim_before == trim_after {
                         Completion::Rendered(Box::new(done))
@@ -233,6 +242,13 @@ impl Worker {
     pub fn wait(&mut self, timeout: std::time::Duration) -> Option<Done> {
         let first = self.rx.try_recv().ok().or_else(|| self.rx.recv_timeout(timeout).ok())?;
         self.newest(Some(first))
+    }
+
+    /// Wait for the next completion in a controlled render test.
+    #[cfg(test)]
+    pub(crate) fn wait_for_completion(&mut self) -> Option<Done> {
+        let completion = self.rx.recv().expect("the worker completes the job");
+        self.newest(Some(completion))
     }
 
     /// The newest completion, clearing the pending job even when its pixels were discarded.

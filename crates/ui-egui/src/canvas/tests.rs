@@ -9807,3 +9807,51 @@ fn a_ui_thread_frame_that_left_stacks_for_later_renders_again() {
     super::raster::TEST_STACK_BUDGET.with(|b| b.set(vectorcraft_render::STACK_WORK_BUDGET));
     assert_eq!(app.canvas.renderer.stats.stacks_deferred, 0, "still: the frame rendered whole made the stack");
 }
+
+/// A change during a render discards that frame, clears it from pending, and lets the next job finish.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_worker_discards_a_frame_when_stroke_trimming_changes() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, mpsc};
+
+    use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_trim_inner_lobes};
+
+    let (doc, key) = pan_doc();
+    let generation = Arc::new(AtomicU64::new(0));
+    let generation_at_render = Arc::clone(&generation);
+    let (started, rendering) = mpsc::sync_channel(0);
+    let (resume, paused) = mpsc::sync_channel(0);
+    let mut worker = crate::render_worker::Worker::spawn_with_render(
+        crate::testing::ui_context(),
+        move || generation_at_render.load(Ordering::Acquire),
+        move |renderer, kept, job| {
+            assert_eq!(trims_inner_lobes(), job.key.trim_inner_stroke_lobes);
+            if !trims_inner_lobes() {
+                started.send(()).unwrap();
+                paused.recv().unwrap();
+            }
+            crate::render_worker::render(renderer, kept, job)
+        },
+    )
+    .unwrap();
+
+    with_trim_inner_lobes(false, || {
+        let key = CacheKey { trim_inner_stroke_lobes: trims_inner_lobes(), ..key };
+        assert!(worker.submit(pan_job(&doc, &key, (0.0, 0.0))));
+        rendering.recv().unwrap();
+        with_trim_inner_lobes(true, || {
+            generation.store(u64::from(trims_inner_lobes()), Ordering::Release);
+            resume.send(()).unwrap();
+            assert!(worker.wait_for_completion().is_none(), "the stale pixels were discarded");
+            assert!(worker.pending.is_none());
+
+            let key = CacheKey { trim_inner_stroke_lobes: trims_inner_lobes(), ..key };
+            let job = pan_job(&doc, &key, (0.0, 0.0));
+            let expected = job.key.clone();
+            assert!(worker.submit(job));
+            assert_eq!(worker.wait_for_completion().unwrap().key, expected);
+            assert!(worker.pending.is_none());
+        });
+    });
+}

@@ -5,7 +5,7 @@
 //!   stroke where that is exact, else the canvas's filled outlines (arrowheads, width profiles,
 //!   dashes fitted to corners, dots);
 //! - [`outline_region`]: the area a stroke paints as one clean path (Outline Stroke and the live
-//!   Outline Stroke effect). A constant-width body that exceeds the union limit keeps its lobes.
+//!   Outline Stroke effect). A body that exceeds the union limit retries with its lobes.
 
 use std::cell::{OnceCell, RefCell};
 
@@ -17,8 +17,8 @@ use vectorcraft_doc::{LineCap, LineJoin, StrokeAlign, StrokeLayer};
 
 use super::expand::expand_lobes;
 use super::{
-    StrokePieces, aligned_width, is_closed, line_outline, line_outline_untrimmed, lobe_outline, note_lobe_fallback, note_trimmed_outline,
-    outline_by, plain_outline, profile_outline, stroke_pieces, trim_key, trims_inner_lobes,
+    StrokePieces, aligned_width, is_closed, line_outline, line_outline_untrimmed, lobe_outline, note_lobe_fallback, note_trimmed_outline, outline_by,
+    plain_outline, profile_outline, stroke_pieces, trim_key, trims_inner_lobes,
 };
 
 /// Flattening/fitting tolerance of written and outlined strokes (document points).
@@ -46,7 +46,7 @@ pub enum WrittenShape {
     Fill(Vec<BezPath>),
 }
 
-/// Does `st` draw as a plain centred stroke on every path (no alignment, arrowheads, width
+/// Does `st` draw as a plain centered stroke on every path (no alignment, arrowheads, width
 /// profile, brush, fitted dashes, dots or gradient along or across it)? Writers then need no
 /// geometry for it.
 pub fn is_plain(st: &StrokeLayer) -> bool {
@@ -59,7 +59,7 @@ pub fn is_plain(st: &StrokeLayer) -> bool {
         && st.path_gradient().is_none()
 }
 
-/// Does `st` draw as a plain centred stroke along `bp`: [`is_plain`], and the outline leaves out no
+/// Does `st` draw as a plain centered stroke along `bp`: [`is_plain`], and the outline leaves out no
 /// inner lobe of a turn tighter than half the stroke's width ([`super::set_trim_inner_lobes`]),
 /// which a plain stroke would paint?
 pub fn is_plain_along(bp: &BezPath, st: &StrokeLayer) -> bool {
@@ -79,8 +79,8 @@ fn needs_outline(pieces: &StrokePieces, st: &StrokeLayer) -> bool {
 }
 
 /// Does the trimmed stroke paint within `tol` of `p`, where `p` is in an inner lobe that trimming
-/// removes? There only an arrowhead can paint. `None` elsewhere, where the untrimmed tester
-/// decides, and while trimming is off. The caller checks whether the stroke names a brush.
+/// removes? `Some` reports whether the trimmed body or a kept arrowhead paints there.
+/// `None` leaves the decision to the untrimmed tester. The caller checks for brushes.
 pub fn trimmed_stroke_hit(st: &StrokeLayer, bp: &BezPath, rule: FillRule, p: Point, tol: f64) -> Option<bool> {
     if !trims_inner_lobes() || (st.profile.is_some() && !st.hits(bp, rule, p, tol)) {
         return None;
@@ -94,8 +94,8 @@ pub fn trimmed_stroke_hit(st: &StrokeLayer, bp: &BezPath, rule: FillRule, p: Poi
     hit_outline(st, bp, aligned_width(st, closed), |outline| outline.hit(|path| on_side && contains(path)))
 }
 
-/// [`trimmed_stroke_hit`] along a crossing segment: `Some` only when the segment meets the
-/// untrimmed stroke in a removed lobe and nowhere on the trimmed one.
+/// Along a crossing segment, `Some` reports whether the trimmed body or a kept arrowhead
+/// meets the probe. `None` leaves the decision to the untrimmed tester.
 pub fn trimmed_stroke_hit_segment(st: &StrokeLayer, bp: &BezPath, rule: FillRule, probe: Line) -> Option<bool> {
     if !trims_inner_lobes() {
         return None;
@@ -305,8 +305,8 @@ impl Written {
 
 /// The area stroke `st` paints along `path` (fill rule `rule`) as one clean path, with the line and
 /// arrowheads united and clipped for inside or outside alignment. Brushes are left out.
-/// A constant-width body that exceeds the union limit retries with the simpler outline that keeps
-/// its lobes. If the body region remains empty, only the arrowheads are united.
+/// If the trimmed body cannot be united, retry with the untrimmed stroke. A constant-width
+/// untrimmed body that exceeds the union limit retries with a simpler outline.
 pub fn outline_region(path: &PathData, rule: FillRule, st: &StrokeLayer) -> PathData {
     region_by(path, rule, st, trims_inner_lobes())
 }
@@ -342,14 +342,13 @@ fn region_by(path: &PathData, rule: FillRule, st: &StrokeLayer, trim: bool) -> P
     let has_body = !body[0].elements().is_empty();
     let mut region = craft_pathops::stroke_region(&body);
     let trimmed_body = trim && had_lobes && !region.is_empty();
-    let mut kept_lobes = false;
-    if region.is_empty() && st.profile.is_none() && has_body {
+    if region.is_empty() && st.profile.is_none() && has_body && !(trim && had_lobes) {
         // The simpler outline needs fewer points, keeps the lobes of tight turns and leaves out
         // a closed loop's inner contour when the stroke is wider than the loop.
         body[0] = outline_by(plain_outline, &pieces.line, st, width, OUTLINE_TOL, false);
         region = craft_pathops::stroke_region(&body);
-        kept_lobes = trim && had_lobes && !region.is_empty();
     }
+    let body_failed = region.is_empty();
     let heads: Vec<BezPath> = pieces.heads.into_iter().map(|h| h.outline).collect();
     if !heads.is_empty() {
         if region.is_empty() {
@@ -361,14 +360,19 @@ fn region_by(path: &PathData, rule: FillRule, st: &StrokeLayer, trim: bool) -> P
             region = craft_pathops::stroke_region(&parts);
         }
     }
+    if trim && had_lobes && (body_failed || region.is_empty()) {
+        let untrimmed = region_by(path, rule, st, false);
+        if !untrimmed.is_empty() {
+            note_lobe_fallback();
+            return untrimmed;
+        }
+    }
     let region = match st.align {
         StrokeAlign::Inside if closed => craft_pathops::boolean(&region, FillRule::NonZero, path, rule, BoolOp::Intersect),
         StrokeAlign::Outside if closed => craft_pathops::boolean(&region, FillRule::NonZero, path, rule, BoolOp::Difference),
         _ => region,
     };
-    if kept_lobes && !region.is_empty() {
-        note_lobe_fallback();
-    } else if trimmed_body && !region.is_empty() {
+    if trimmed_body && !region.is_empty() {
         note_trimmed_outline();
     }
     region

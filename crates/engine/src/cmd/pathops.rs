@@ -764,7 +764,7 @@ pub const TRIM_PARAM_COMMANDS: &[&str] = &[
 ];
 
 /// Warning when an outline that was too complex to unite fell back to keeping lobes.
-const LOBE_FALLBACK_WARNING: &str = "A stroke outline was too complex to trim, so it kept its inner lobes.";
+pub const LOBE_FALLBACK_WARNING: &str = "A stroke outline was too complex to trim, so it kept its inner lobes.";
 
 /// Journal the trimming override or effective preference, run the command with that setting,
 /// and report any outline fallback in its result.

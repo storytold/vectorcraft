@@ -1,4 +1,4 @@
-use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
+use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
 use super::apply::{Plan, opaque, plan, stroked};
 use super::options::FlattenOptions;
@@ -6,6 +6,7 @@ use super::{
     Appearance, Color, Deserialize, Document, Node, NodeId, NodeKind, Paint, PathData, Rect, Result, Serialize, Session, Value, bad, isolated_doc,
     json, roots_of, shape_node, str_param, targets,
 };
+use crate::cmd::switch_or;
 
 /// The top-level objects among `ids` (or the selection), in paint order: layers stand for their
 /// contents; hidden and locked objects and clipping paths are left alone.
@@ -291,6 +292,7 @@ impl Session {
     /// options and the report.
     pub fn flattener_report(&self, p: &Value) -> Result<(FlattenOptions, FlattenReport)> {
         const C: &str = "flattener.preview";
+        let trim = switch_or(p, "trimInnerStrokeLobes", trims_inner_lobes(), C)?;
         let mut o = self.flatten_options(p).map_err(|m| bad(C, m))?;
         if let Some(v) = str_param(p, "overprints") {
             let ov = Overprints::parse(v).ok_or_else(|| bad(C, format!("unknown overprints `{v}` (preserve, simulate or discard)")))?;
@@ -302,7 +304,7 @@ impl Session {
             let layers: Vec<u64> = self.doc()?.doc.layers.iter().map(|l| l.id.0).collect();
             target_roots(self, &json!({ "ids": layers }))?
         };
-        let r = report(&self.doc()?.doc, &roots, &o)?;
+        let r = with_trim_inner_lobes(trim, || report(&self.doc()?.doc, &roots, &o))?;
         Ok((o, r))
     }
 }

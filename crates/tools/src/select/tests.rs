@@ -3945,9 +3945,11 @@ fn hard_shadow_coverage_follows_trimmed_stroke_lobes() {
     use craft_geom::{BezPath, PathData};
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{Appearance, AppearanceItem, Effect, LineCap, StrokeLayer};
-    use vectorcraft_effects::stroke::{trimmed_stroke_hit, trimmed_stroke_hit_segment, trims_inner_lobes, with_trim_inner_lobes};
+    use vectorcraft_effects::stroke::{
+        curve_may_have_inner_lobe, trimmed_stroke_hit, trimmed_stroke_hit_segment, trims_inner_lobes, with_trim_inner_lobes,
+    };
 
-    vectorcraft_doc::hit::set_trimmed_stroke_hit(trimmed_stroke_hit, trimmed_stroke_hit_segment, trims_inner_lobes);
+    vectorcraft_doc::hit::set_trimmed_stroke_hit(trimmed_stroke_hit, trimmed_stroke_hit_segment, trims_inner_lobes, curve_may_have_inner_lobe);
     let center = Point::new(200.0, 150.0);
     let mut path = BezPath::new();
     path.move_to(center + (30.0, 0.0));

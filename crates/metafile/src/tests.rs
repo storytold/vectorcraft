@@ -509,6 +509,7 @@ fn hidden_and_offboard_art_is_left_out() {
     assert!(export(&d, Rect::new(0.0, 0.0, 0.0, 10.0), Kind::Emf).is_err(), "an empty region");
 }
 
+/// PICT outlines the pen at write time and keeps only the trimmed band.
 #[test]
 fn pict_keeps_the_pen_for_a_trimmed_stroke() {
     use crate::scene::Op;
@@ -526,6 +527,15 @@ fn pict_keeps_the_pen_for_a_trimmed_stroke() {
         assert!(matches!(pict.as_slice(), [Op::Stroke { .. }]), "{pict:?}");
         assert!(matches!(wmf.as_slice(), [Op::Fill { .. }]), "{wmf:?}");
     });
+
+    let lobe = (174.0, 126.0);
+    let band = (150.0, 210.0);
+    for trim in [false, true] {
+        let out = with_trim_inner_lobes(trim, || export(&d, region, Kind::Pict)).unwrap();
+        let pic = pict_export::read(&out);
+        assert_eq!(pict_export::painted(&pic, lobe), !trim);
+        assert!(pict_export::painted(&pic, band));
+    }
 }
 
 /// One metafile of `doc` over `region`, applying the live effects for this region alone: what

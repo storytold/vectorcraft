@@ -63,16 +63,20 @@ fn curvature_bound_keeps_the_tight_arc() {
     assert!(may_have_inner_lobe(&tight, &st, st.width));
 }
 
-/// A gentle curve has no inner lobe, even with a dense dash pattern.
+/// The lobe check on a gentle curve skips construction of its dense dashes.
 #[test]
-fn a_gentle_curve_with_dense_dashes_has_no_inner_lobe() {
+fn a_gentle_curve_skips_dense_dash_construction() {
     let mut path = BezPath::new();
     path.move_to((0.0, 0.0));
     path.quad_to((100.0, 10.0), (200.0, 0.0));
     let st = stroke(30.0, |st| {
         st.dash = Some(Dash { pattern: vec![0.05, 0.05], offset: 0.0, align_corners: false });
     });
-    assert!(!has_inner_lobe(&path, &st, st.width, OUTLINE_TOL));
+    with_trim_inner_lobes(true, || {
+        let before = dash::DASH_BUILDS.with(Cell::get);
+        assert!(!has_inner_lobe(&path, &st, st.width, OUTLINE_TOL));
+        assert_eq!(dash::DASH_BUILDS.with(Cell::get), before);
+    });
 }
 
 /// Consecutive crossing probes share one set of outlines, including for a width profile.

@@ -336,7 +336,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
                                     lobe_strokes(n).next().is_some()
                                 }
                             };
-                            trimmable(c) || c.type_path_shape().as_ref().is_some_and(trimmable)
+                            trimmable(c) || c.type_path_shape().as_ref().is_some_and(|frame| reshapes(frame) || trimmable(frame))
                         };
                         reshapes(c) || (trim && (self.live_strokes_can_trim(c) || has_curved_container_stroke(c) || trims_leaf()))
                     }
@@ -472,13 +472,22 @@ impl<'s, 'd> Drawn<'s, 'd> {
                 Some((placed, true))
             }
             _ if reshapes(n) => required(reshape(doc, n, None)),
-            NodeKind::Text(_) if self.trim => trimmed_type_path_art(n).map(|art| (art, true)),
+            NodeKind::Text(_) if self.trim => self.trimmed_type_path_art(n).map(|art| (art, true)),
             NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) => {
                 let needed = inner(false);
                 (needed || (self.trim && (self.live_strokes_can_trim(n) || inner(true)))).then(|| (expanded_live_group(doc, n), !needed))
             }
             _ => None,
         }
+    }
+
+    /// Text with its painted type path measured separately, applying the frame's geometry effects.
+    fn trimmed_type_path_art(&self, n: &Node) -> Option<Node> {
+        let frame = self.drawn_art(&n.type_path_shape()?)?;
+        let mut text = n.clone();
+        let NodeKind::Text(t) = &mut text.kind else { return None };
+        t.type_path_paint = None;
+        Some(Node::group(n.id, vec![Arc::new(frame), Arc::new(text)]))
     }
 
     /// `n`, a group, layer or intertwine without a clip, with each member that has a
@@ -595,15 +604,6 @@ fn trimmed_path_art(n: &Node) -> Option<Node> {
         pieces.push(Arc::new(plain));
     }
     Some(Node::group(n.id, pieces))
-}
-
-/// Text with its painted type path measured separately when the stroke loses a lobe.
-fn trimmed_type_path_art(n: &Node) -> Option<Node> {
-    let frame = trimmed_path_art(&n.type_path_shape()?)?;
-    let mut text = n.clone();
-    let NodeKind::Text(t) = &mut text.kind else { return None };
-    t.type_path_paint = None;
-    Some(Node::group(n.id, vec![Arc::new(frame), Arc::new(text)]))
 }
 
 /// Clipping path `clip` without its strokes or its characters' strokes.
@@ -857,6 +857,17 @@ mod tests {
             text.appearance.items.push(item.clone());
             painted.appearance.items.push(item);
             measure(&painted, &text, Affine::rotate(0.5));
+
+            let NodeKind::Text(t) = &mut painted.kind else { panic!("not text") };
+            let frame_paint = t.type_path_paint.as_deref_mut().unwrap();
+            frame_paint.stroke_mut().unwrap().effects.push(vectorcraft_doc::Effect {
+                id: "distort.transform".into(),
+                params: serde_json::json!({"moveH": 180.0}),
+                visible: true,
+            });
+            let moved_frame = painted.type_path_shape().unwrap();
+            assert!(visual_bounds(&symbols, &moved_frame).unwrap().x1 > visual_bounds(&symbols, &frame).unwrap().x1);
+            assert_eq!(visual_bounds(&symbols, &painted), union_opt(visual_bounds(&symbols, &moved_frame), visual_bounds(&symbols, &text)));
         });
     }
 
