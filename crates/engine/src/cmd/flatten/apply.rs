@@ -1101,9 +1101,7 @@ pub(super) fn opaque(n: &mut Node) {
             AppearanceItem::Stroke(s) => (s.opacity, s.blend) = (1.0, BlendMode::Normal),
         }
         if let Paint::Gradient(g) = i.paint_mut() {
-            let points = g.freeform.as_ref().filter(|f| g.gradient.kind == vectorcraft_color::GradientKind::Freeform && !f.points.is_empty());
-            let draws = points.map_or_else(|| g.gradient.stops.iter().any(|s| s.opacity > 0.0), |f| f.points.iter().any(|p| p.opacity > 0.0));
-            if !draws {
+            if !crate::cmd::paint::gradient_has_positive_opacity(g) {
                 continue;
             }
             for stop in &mut g.gradient.stops {
