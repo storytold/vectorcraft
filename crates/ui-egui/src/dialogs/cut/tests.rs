@@ -691,6 +691,7 @@ fn cut_saves_summa_files_with_the_extension_the_cutter_lists() {
     super::super::tests_export::answer_saves(&mut app);
     frame(&mut app);
 
+    assert!(!dir.join("job.dmpl").exists(), "the Cut Save panel used the generic .dmpl extension");
     let bytes = std::fs::read(dir.join("job.dmp")).unwrap();
     assert!(bytes.starts_with(b";:\nEC1\nA\n"));
 }
