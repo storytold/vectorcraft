@@ -190,6 +190,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     ),
     p!("objectSelectionByPathOnly", "Selection & Anchor Display", "Selection", "Object Selection by Path Only", bool),
     p!("selectInsideUnfilledShapes", "Selection & Anchor Display", "Selection", "Select Inside Unfilled Shapes", bool),
+    p!("highlightSimilarObjects", "Selection & Anchor Display", "Selection", "Highlight Similar Objects", bool),
     p!("snapToPointTolerance", "Selection & Anchor Display", "Selection", "Snap to Point", num(1.0, 8.0, "px")),
     p!("ctrlClickSelectsBehind", "Selection & Anchor Display", "Selection", "Cmd/Ctrl-Click to Select Objects Behind", bool),
     p!(
@@ -430,6 +431,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     // File Handling
     p!("backgroundSave", "File Handling", "", "Enable Background Save", bool),
     p!("backgroundExport", "File Handling", "", "Enable Background Export", bool),
+    p!("exportForScreensExtended", "File Handling", "", "Export for Screens: Show Extended Options", bool),
     p!("autosaveRecovery", "File Handling", "Data Recovery", "Automatically Save Recovery Data", bool),
     p!("autosaveInterval", "File Handling", "Data Recovery", "Save Every", int(1, 60)),
     p!("recoveryFolder", "File Handling", "Data Recovery", "Recovery Folder", text),
@@ -497,6 +499,8 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("appendConverted", "File Handling", "Files", "Mark Older Files as [Converted] When Opened", bool),
     // Native saves (`document.save {compress}`)
     p!("useCompression", "File Handling", "Files", "Use Compression", bool),
+    // Web: files the hosting page opens (`vectorcraft:open`, `window.vectorcraft.openFile`)
+    p!("hostSaveInPlace", "File Handling", "Files", "Save Files Opened by the Host Page Back Under Their Name", bool),
     // The W/H link of the Transform panel, the Properties panel and the Control bar
     p!("constrainProportions", "General", "Transform Panel", "Constrain Width and Height Proportions", bool),
     p!("singleCornerRadius", "General", "Transform Panel", "Single Corner Radius", bool),
@@ -796,6 +800,7 @@ impl Session {
         let hyphen_exceptions_changed = p.hyphenation_exceptions != self.prefs.hyphenation_exceptions;
         let corner_radius_changed = p.corner_radius != self.prefs.corner_radius;
         let lock_guides_changed = p.lock_guides_by_default != self.prefs.lock_guides_by_default;
+        let similar_turned_off = self.prefs.highlight_similar_objects && !p.highlight_similar_objects;
         if p.trace_presets != self.prefs.trace_presets {
             self.trace_preset_changes.replaced();
         }
@@ -847,6 +852,9 @@ impl Session {
             if history_changed {
                 st.history.limit = self.prefs.history_states as usize;
                 st.history.trim();
+            }
+            if similar_turned_off {
+                super::globaledit::forget_similar(st);
             }
             // Documents in pattern editing mode redraw their tile edge.
             if tile_edge_changed && st.doc.pattern_edit.is_some() {

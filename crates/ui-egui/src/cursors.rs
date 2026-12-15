@@ -18,8 +18,6 @@ pub static CURSOR_ICONS: AppIcons = AppIcons::new(
     None,
     &[
         ("cursor-anchor-point", include_bytes!("../../../assets/cursors/cursor-anchor-point.svg")),
-        ("cursor-direct-anchor", include_bytes!("../../../assets/cursors/cursor-direct-anchor.svg")),
-        ("cursor-direct-anchor-selected", include_bytes!("../../../assets/cursors/cursor-direct-anchor-selected.svg")),
         ("cursor-loaded-text", include_bytes!("../../../assets/cursors/cursor-loaded-text.svg")),
         ("cursor-loaded-text-link", include_bytes!("../../../assets/cursors/cursor-loaded-text-link.svg")),
         ("cursor-mark-bracket", include_bytes!("../../../assets/cursors/cursor-mark-bracket.svg")),
@@ -120,8 +118,8 @@ pub fn tool_cursor(c: Cursor) -> cb::Cursor {
     match c {
         Cursor::Arrow => PaintedCursor::arrow(false).into(),
         Cursor::ArrowHollow => PaintedCursor::arrow(true).into(),
-        Cursor::DirectAnchor => tool("cursor-direct-anchor", TIP, None),
-        Cursor::DirectAnchorSelected => tool("cursor-direct-anchor-selected", TIP, None),
+        Cursor::DirectAnchor => PaintedCursor::anchor_selection(false).into(),
+        Cursor::DirectAnchorSelected => PaintedCursor::anchor_selection(true).into(),
         Cursor::ReshapeSegment => tool("cursor-reshape-segment", TIP, None),
         Cursor::GroupSelection => badged(CursorBadge::Add),
         Cursor::SelectByPath => tool("cursor-select-by-path", TIP, None),

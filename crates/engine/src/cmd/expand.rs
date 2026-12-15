@@ -1,7 +1,8 @@
 //! Object → Expand: live shapes, type and effects (Object), strokes (Stroke) and gradient and pattern
 //! fills (Fill) into plain art in one undo step; blends, repeats and Intertwine groups become groups of their steps, of their instances and of what they draw. Placed documents (Object) become editable copies of the
 //! art they show, their resources joining the document. Symbol instances (Object) become their art,
-//! as Break Link to Symbol places it. A linear or radial gradient fill becomes a
+//! as Break Link to Symbol places it. Gradient meshes (Object) become groups of flat-colored pieces,
+//! cut and colored as in SVG export. A linear or radial gradient fill becomes a
 //! gradient mesh, or solid strips / concentric ellipses, inside a clip group shaped like the object; a freeform
 //! gradient becomes a mesh shaped like the object. A pattern fill becomes the tiles it paints inside a clip
 //! group shaped like the object. Create Gradient Mesh shares the sampling. A dimension whose art
@@ -46,7 +47,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand…",
             ["Object"],
             None,
-            "{object?: true (symbol instances without effects (their fills' and strokes' included) and not in perspective → their art, as Break Link to Symbol places it (the instances that art holds stay instances), type → outlines (its own fills and strokes on paths of its whole outline, which Fill and Stroke expand), live shapes → paths, effects baked, blends → groups of their steps, repeats → groups of their instances, Intertwine groups → groups of their objects and of the parts drawn over the others (clip groups), envelopes → their distorted content, placed documents → editable copies of their art, as placing the file without link gives, its symbols, patterns, swatches and images joining the document), fill?: true (gradient fills → `gradient` art, pattern fills → their tiles in a clip group shaped like the object), stroke?: true (strokes → filled outlines, the stroked paths that baking effects leaves included), gradient?: \"objects\" (default: `steps` solid strips, concentric ellipses for radial gradients, wedges around the center for conic ones, nested squares for diamond ones) | \"mesh\" (a gradient mesh); both in a clip group shaped like the object (freeform gradients always become a mesh shaped like it), steps?: 1..1000 (255; a gradient that repeats or reflects gets the same whole number of them in each run, at least one, so a run starts on an object's edge; one that needs more than 256 runs across the box stays a gradient)} one undo step; a dimension whose art an option changes becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines and label stay as they are, and if the new art no longer fits its link it stays where it was, no longer linked → {ids}",
+            "{object?: true (symbol instances without effects (their fills' and strokes' included) and not in perspective → their art, as Break Link to Symbol places it (the instances that art holds stay instances), type → outlines (its own fills and strokes on paths of its whole outline, which Fill and Stroke expand), live shapes → paths, effects baked, blends → groups of their steps, repeats → groups of their instances, Intertwine groups → groups of their objects and of the parts drawn over the others (clip groups), gradient meshes → groups of flat-colored pieces in their place (as object.mesh.expand), envelopes → their distorted content, placed documents → editable copies of their art, as placing the file without link gives, its symbols, patterns, swatches and images joining the document), fill?: true (gradient fills → `gradient` art, pattern fills → their tiles in a clip group shaped like the object), stroke?: true (strokes → filled outlines, the stroked paths that baking effects leaves included), gradient?: \"objects\" (default: `steps` solid strips, concentric ellipses for radial gradients, wedges around the center for conic ones, nested squares for diamond ones) | \"mesh\" (a gradient mesh); both in a clip group shaped like the object (freeform gradients always become a mesh shaped like it), steps?: 1..1000 (255; a gradient that repeats or reflects gets the same whole number of them in each run, at least one, so a run starts on an object's edge; one that needs more than 256 runs across the box stays a gradient)} one undo step; a dimension whose art an option changes becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines and label stay as they are, and if the new art no longer fits its link it stays where it was, no longer linked → {ids}",
             has_selection,
             expand
         ),
@@ -158,6 +159,8 @@ struct Expandable {
     repeats: bool,
     /// Intertwine groups (Object expands them into groups of what they draw).
     intertwines: bool,
+    /// Gradient meshes (Object expands them into groups of flat-colored pieces).
+    meshes: bool,
     /// Symbol instances (Object expands them into their art, as Break Link to Symbol does).
     symbols: bool,
     /// Fill, stroke and gradient that only the art of those symbol instances holds: Fill and Stroke
@@ -207,6 +210,7 @@ impl Expandable {
             e.placed |= matches!(c.kind, NodeKind::PlacedDocument(_));
             e.repeats |= matches!(c.kind, NodeKind::Repeat(_));
             e.intertwines |= matches!(c.kind, NodeKind::Intertwine { .. });
+            e.meshes |= matches!(c.kind, NodeKind::Mesh(_));
             // Type's outlines take its characters' stroke and fill, and a path of its whole outline
             // takes the type object's own fills and strokes (see `type.createOutlines`).
             // Any stroke Outline Stroke outlines, not only the topmost one.
@@ -243,7 +247,16 @@ impl Expandable {
     }
 
     fn object(&self) -> bool {
-        self.text || self.live || self.effects || self.envelope || self.blends || self.placed || self.repeats || self.intertwines || self.symbols
+        self.text
+            || self.live
+            || self.effects
+            || self.envelope
+            || self.blends
+            || self.placed
+            || self.repeats
+            || self.intertwines
+            || self.meshes
+            || self.symbols
     }
 }
 
@@ -475,6 +488,19 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
             Ok(())
         })?;
     }
+    // Gradient meshes, those in the art the steps above made included. The meshes Fill's Gradient
+    // Mesh choice makes below stay meshes. More pieces than `mesh_budget` allows fail Expand as a
+    // whole, so the artwork stays as it was.
+    let mut expanded_meshes = false;
+    if object {
+        let meshes = super::live::meshes_under(&s.doc()?.doc, &selected_roots(s)?);
+        if !meshes.is_empty() {
+            expanded_meshes = s.edit("Expand", |d, _| {
+                let limit = super::live::mesh_budget(d);
+                super::live::expand_meshes(d, &meshes, limit).map(|count| count != 0)
+            })?;
+        }
+    }
     if object && e.text {
         let _ = run_raw(s, "type.createOutlines", &json!({}));
     }
@@ -507,6 +533,9 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
         if !kept.is_empty() && s.doc()?.doc.layers == before.layers {
             return Err(EngineError::Other(NOTHING_TO_EXPAND.into()));
         }
+    }
+    if expanded_meshes {
+        super::live::check_mesh_document_budget(&s.doc()?.doc)?;
     }
     squash(s, from, "Expand");
     Ok(json!({ "ids": s.doc()?.selection.objects.iter().map(|i| i.0).collect::<Vec<_>>() }))
