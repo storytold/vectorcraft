@@ -20,6 +20,7 @@ use std::sync::{Arc, LazyLock, mpsc};
 
 use craft::behavior::{ColumnWidth, EditEvent, EditEvents, IconId, Mixed};
 use craft::host::PickRequest;
+use craft::i18n::{Measurement, Region};
 use craft::print::ui::{
     Destination, DriverControls, HostedPrint, PrintAnswer, PrintFinish, PrintLayout, PrintMode, PrintSection, PrintSheet, Printer, State,
 };
@@ -41,6 +42,7 @@ use craft::ui::text::{LinkMode, LinkedFields, NumberField, SelectableText};
 use craft_geom::{Affine, Rect as DRect, Vec2};
 use serde_json::{Map, Value, json};
 use vectorcraft_color::cms::Intent;
+use vectorcraft_doc::Unit;
 use vectorcraft_engine::cmd::print::PAPER;
 use vectorcraft_engine::cmd::printpresets::DEFAULT_PRESET;
 use vectorcraft_pdf::{
@@ -550,7 +552,7 @@ fn start(
     let lists = Lists::of(app, &papers, &media, ppd.as_ref());
     let media: Vec<String> = lists.media.iter().map(|(i, _)| i.clone()).collect();
     let companions = postscript_companions(mode, &state.settings.destination, lists.ppd_level2());
-    let mut hosted = HostedPrint::new(state, fields, sections(&lists, crate::canvas::rulers::general_lengths(app)))
+    let mut hosted = HostedPrint::new(state, fields, sections(&lists, crate::canvas::rulers::lengths(app, paper_unit(app))))
         .mode(mode)
         .layout(PrintLayout::Sections)
         .driver(driver)
@@ -903,7 +905,7 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
     if papers_changed || ppd_changed || (!media.is_empty() && !open.media.contains(&media)) {
         let lists = Lists::of(app, &open.papers.1, &media, open.ppd.1.as_ref());
         open.media = lists.media.iter().map(|(i, _)| i.clone()).collect();
-        let units = crate::canvas::rulers::general_lengths(app);
+        let units = crate::canvas::rulers::lengths(app, paper_unit(app));
         on(dialogs, |p| p.set_sections(sections(&lists, units)));
         ctx.request_repaint();
     }
@@ -1346,7 +1348,7 @@ fn print_sheet(app: &mut VectorcraftApp, open: &mut Open, pv: &Value, index: usi
         })
         .map(|marked| marked.sheet_image())
         .or_else(|| art_texture(app, open, area, plate, key).map(|texture| (image, texture)))?;
-    let unit = app.session.general_unit();
+    let unit = paper_unit(app);
     let scale = sheet["scale"].as_array().map(|s| s.iter().filter_map(Value::as_f64).collect::<Vec<_>>()).unwrap_or_default();
     let scale = match scale.as_slice() {
         [w, h] if (w - h).abs() < 1e-6 => format!("{}%", round2(*w)),
@@ -1489,7 +1491,22 @@ fn note(key: &str, text: &'static str) -> Param {
     Param::read_only_text(key, "", text)
 }
 
-/// A length stored in points and shown in `units` (the document's General unit).
+/// The unit the dialog's lengths show in: [`paper_unit_of`] the document's General unit in the system's region.
+fn paper_unit(app: &VectorcraftApp) -> Unit {
+    paper_unit_of(app.session.general_unit(), Region::system().measurement)
+}
+
+/// The document's `general` unit when it is one paper is measured in. Paper isn't sold in points or pixels, so a
+/// document in those shows millimeters, or inches where the region measures in inches.
+pub(super) fn paper_unit_of(general: Unit, measurement: Measurement) -> Unit {
+    match (general, measurement) {
+        (Unit::Points | Unit::Pixels, Measurement::Metric) => Unit::Millimeters,
+        (Unit::Points | Unit::Pixels, Measurement::Us) => Unit::Inches,
+        _ => general,
+    }
+}
+
+/// A length stored in points and shown in `units` ([`paper_unit`]).
 fn length(key: &str, label: &'static str, units: LengthUnits) -> Param {
     Param::number(key, label, 0.0, 1.0, 2).length(units)
 }

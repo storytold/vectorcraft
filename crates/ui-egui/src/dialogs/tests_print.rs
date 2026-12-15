@@ -207,6 +207,36 @@ fn print_lengths_show_and_take_the_documents_general_unit() {
 }
 
 #[test]
+fn paper_shows_and_takes_millimeters_or_inches_in_a_document_in_points_or_pixels() {
+    use craft::i18n::{Measurement, Region};
+    use vectorcraft_doc::Unit;
+
+    use super::print::paper_unit_of;
+
+    for general in [Unit::Points, Unit::Pixels] {
+        assert_eq!(paper_unit_of(general, Measurement::Metric), Unit::Millimeters);
+        assert_eq!(paper_unit_of(general, Measurement::Us), Unit::Inches);
+        // The dialog shows the unit of the system these tests run on.
+        let paper = paper_unit_of(general, Region::system().measurement);
+        let (mut app, _) = app();
+        app.run("document.setUnits", json!({"units": general.label()})).unwrap();
+        app.run("file.print", json!({})).unwrap();
+        pump(&mut app);
+        set(&mut app, "media", json!("custom"));
+        set(&mut app, "width", json!(10.0 * paper.points()));
+        let texts = window_texts(&mut app);
+        let shown = format!("10 {}", paper.suffix());
+        assert!(texts.iter().any(|(t, _)| *t == shown), "Width shows {shown} in a document in {}: {texts:?}", general.label());
+        // A number typed into Width is read in that unit too.
+        press_control(&mut app, json!({"name": "Width", "index": 0}));
+        call(&mut app, "ui.text", json!({"text": "20"}));
+        call(&mut app, "ui.key", json!({"key": "Tab"}));
+        let width = fields(&app)["width"].as_f64().unwrap();
+        assert!((width - 20.0 * paper.points()).abs() < 1e-6, "20 {} is stored as {width} pt", paper.suffix());
+    }
+}
+
+#[test]
 fn print_sends_every_page_to_the_chosen_printer_and_keeps_the_settings() {
     let (mut app, jobs) = app();
     app.run("file.print", json!({})).unwrap();
