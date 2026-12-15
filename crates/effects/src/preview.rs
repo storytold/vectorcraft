@@ -21,7 +21,8 @@
 //! blurs) are not measured. In one object, the art of at most 4,096 symbol instances is measured
 //! with its geometry and 3D effects, and the other instances in it are measured without them.
 //! [`bounds_of_with`], [`oriented_bounds_with`] and [`anchor_bounds_with`] measure as these do and,
-//! with [`Measure::glyphs`], take point type by the ink of its glyphs (Measure Type by Glyph Bounds).
+//! for selection controls. They omit hidden group members and, with [`Measure::glyphs`], take
+//! point type by the ink of its glyphs (Measure Type by Glyph Bounds).
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -105,31 +106,22 @@ pub fn by_glyphs(symbols: &SymbolBoxes, n: &Node, m: Measure) -> bool {
     m.by_glyphs(&Drawn::new(symbols), n)
 }
 
-/// [`bounds_of`] measured by `m`.
+/// [`bounds_of`] measured by `m` for selection controls, leaving out hidden members of groups.
 pub fn bounds_of_with(doc: &Document, ids: &[NodeId], m: Measure) -> Option<Rect> {
-    if !m.glyphs {
-        return bounds_of(doc, ids, m.preview);
-    }
     let symbols = doc.symbol_boxes();
     let drawn = Drawn::new(&symbols);
-    if !ids.iter().filter_map(|id| doc.node(*id)).any(|n| m.by_glyphs(&drawn, n)) {
-        return bounds_of(doc, ids, m.preview);
-    }
     ids.iter().filter_map(|id| doc.node(*id)).fold(None, |acc, n| union_opt(acc, measured_in(&drawn, n, Affine::IDENTITY, m)))
 }
 
-/// [`oriented_bounds`] measured by `m`.
+/// [`oriented_bounds`] measured by `m` for selection controls, leaving out hidden members of groups.
 pub fn oriented_bounds_with(doc: &Document, ids: &[NodeId], m: Measure) -> Option<OrientedBox> {
-    if !m.glyphs {
-        return oriented_bounds(doc, ids, m.preview);
+    let angle = doc.bbox_angle(ids);
+    if angle == 0.0 {
+        return bounds_of_with(doc, ids, m).map(OrientedBox::aligned);
     }
+    let to_local = OrientedBox { angle, rect: Rect::ZERO }.to_doc().inverse();
     let symbols = doc.symbol_boxes();
     let drawn = Drawn::new(&symbols);
-    if !ids.iter().filter_map(|id| doc.node(*id)).any(|n| m.by_glyphs(&drawn, n)) {
-        return oriented_bounds(doc, ids, m.preview);
-    }
-    let angle = doc.bbox_angle(ids);
-    let to_local = if angle == 0.0 { Affine::IDENTITY } else { OrientedBox { angle, rect: Rect::ZERO }.to_doc().inverse() };
     let rect = ids.iter().filter_map(|id| doc.node(*id)).fold(None, |acc, n| union_opt(acc, measured_in(&drawn, n, to_local, m)))?;
     Some(OrientedBox { angle, rect })
 }
@@ -142,9 +134,8 @@ pub fn anchor_bounds_with(selection: &Selection, doc: &Document, m: Measure) -> 
     union_opt(bounds_of_with(doc, &selection.whole(), m), selection.anchors_box(doc))
 }
 
-/// The box of `n` as `a` would place it, without changing it, measured by `m`: [`bounds_in`] with
-/// `preview`, else [`Node::bounds_in`] of its geometric bounds, and point type by its glyphs as
-/// [`Measure`] says.
+/// The selection box of `n` as `a` would place it, measured by `m` without changing it. Hidden
+/// members of groups do not contribute to this box.
 pub fn bounds_in_with(symbols: &SymbolBoxes, n: &Node, a: Affine, m: Measure) -> Option<Rect> {
     measured_in(&Drawn::new(symbols), n, a, m)
 }
@@ -159,11 +150,8 @@ fn measured_in(drawn: &Drawn, n: &Node, a: Affine, m: Measure) -> Option<Rect> {
         let o = if m.preview { n.appearance.outset().max(t.char_stroke_outset()) } else { 0.0 };
         return Some(r.inflate(o, o));
     }
-    match (m.preview, a == Affine::IDENTITY) {
-        (true, _) => drawn.next().bounds_in(n, a),
-        (false, true) => n.geometric_bounds_with(drawn.symbols),
-        (false, false) => n.bounds_in(drawn.symbols, a, false),
-    }
+    let art = if m.preview { drawn.next().drawn_art(n) } else { None };
+    art.as_ref().unwrap_or(n).transform_bounds_in(drawn.symbols, a, m.preview)
 }
 
 /// The box of the ink of type `t`'s glyphs with its text space mapped by `a * t.xf`: the cached
@@ -377,8 +365,10 @@ impl<'s, 'd> Drawn<'s, 'd> {
         }
         let mut m = n.clone();
         let children = m.children_mut()?;
-        for (i, c) in drawn {
+        for (i, mut c) in drawn {
             if let Some(slot) = children.get_mut(i) {
+                // Generating preview art cannot reveal a hidden member.
+                c.visible &= slot.visible;
                 *slot = Arc::new(c);
             }
         }

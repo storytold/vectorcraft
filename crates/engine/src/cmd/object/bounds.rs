@@ -413,9 +413,9 @@ fn reference_index(p: &Value) -> Result<usize> {
 /// ([`vectorcraft_doc::SymbolBoxes::without_art_strokes`]).
 fn scaling_box(d: &Document, ids: &[NodeId], frame: &OrientedBox) -> Option<Rect> {
     let symbols = d.symbol_boxes().without_art_strokes();
-    let to_local = frame.to_doc().inverse();
+    let to_local = if frame.angle == 0.0 { Affine::IDENTITY } else { frame.to_doc().inverse() };
     ids.iter().filter_map(|id| d.node(*id)).fold(None, |acc, n| {
-        let b = if frame.angle == 0.0 { n.visual_bounds_with(&symbols) } else { n.bounds_in(&symbols, to_local, true) };
+        let b = n.transform_bounds_in(&symbols, to_local, true);
         craft_geom::union_opt(acc, b)
     })
 }

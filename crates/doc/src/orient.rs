@@ -136,23 +136,56 @@ impl Node {
     /// without changing it, symbol instances measured by their art from `symbols`
     /// ([`Node::geometric_bounds_with`]).
     pub fn bounds_in(&self, symbols: &SymbolBoxes, a: Affine, visual: bool) -> Option<Rect> {
+        self.measure_in(symbols, a, visual, false)
+    }
+
+    /// Bounds for sizing or moving this object as a selection. Hidden group members remain in
+    /// the object and move with it. An unclipped group selected through Layers can still be moved
+    /// or sized while all its members are hidden.
+    pub fn transform_bounds_in(&self, symbols: &SymbolBoxes, a: Affine, visual: bool) -> Option<Rect> {
+        let bounds = self.measure_in(symbols, a, visual, true);
+        if bounds.is_none() && self.all_group_members_hidden() {
+            return self.bounds_in(symbols, a, visual);
+        }
+        bounds
+    }
+
+    /// Whether this is an unclipped container with no drawn members, including nested groups.
+    /// Such a selected root keeps its raw bounds, but contributes none inside another group.
+    pub fn all_group_members_hidden(&self) -> bool {
+        matches!(self.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. })
+            && self.drawn_children().all(|child| child.all_group_members_hidden())
+    }
+
+    fn measure_in(&self, symbols: &SymbolBoxes, a: Affine, visual: bool, selection: bool) -> Option<Rect> {
         match &self.kind {
-            NodeKind::Group { clip: false, .. } => {
+            NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } if selection || matches!(self.kind, NodeKind::Group { .. }) => {
                 // The group's own strokes paint along its members, placed by `a` (as in `visual_bounds`).
                 let stroked = visual && self.appearance.painted_strokes().next().is_some();
-                self.editing_children().iter().fold(None, |acc, c| {
+                let measure = |acc, c: &Arc<Node>| {
                     let own = stroked.then(|| {
+                        if a == Affine::IDENTITY {
+                            return c.painted_by_container(&self.appearance, Some(symbols));
+                        }
                         let mut placed = (**c).clone();
                         placed.transform(a, false);
                         placed.painted_by_container(&self.appearance, Some(symbols))
                     });
-                    union_opt(union_opt(acc, c.bounds_in(symbols, a, visual)), own.flatten())
-                })
+                    union_opt(union_opt(acc, c.measure_in(symbols, a, visual, selection)), own.flatten())
+                };
+                if selection { self.drawn_children().fold(None, measure) } else { self.editing_children().iter().fold(None, measure) }
             }
-            NodeKind::Group { children, clip: true } => {
+            NodeKind::Group { children, clip: true } if !selection || a != Affine::IDENTITY => {
                 let clip = children.first()?;
                 let stroked = matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_));
                 clip.bounds_in(symbols, a, visual && stroked)
+            }
+            _ if selection && a == Affine::IDENTITY => {
+                if visual {
+                    self.visual_bounds_with(symbols)
+                } else {
+                    self.geometric_bounds_with(symbols)
+                }
             }
             _ => {
                 let mut n = self.clone();

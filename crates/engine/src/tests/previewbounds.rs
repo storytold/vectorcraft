@@ -1005,8 +1005,8 @@ fn set_bounds_gives_a_group_whose_own_stroke_miters_a_slanted_corner_the_size_ou
 
 #[test]
 fn set_bounds_gives_a_stroked_group_with_a_hidden_subgroup_the_requested_width() {
-    // The hidden subgroup supplies the rightmost geometry, but the outer group's stroke paints
-    // only along the visible rectangle. Square corners keep the resize in the span solver.
+    // The outer group's stroke paints only along the visible rectangle. Its hidden subgroup
+    // stays out of the bounds while the square corners keep the resize in the span solver.
     let mut s = session();
     let shown = rect(&mut s, 100.0, 50.0, 0.0);
     rect(&mut s, 200.0, 50.0, 0.0);
@@ -1020,10 +1020,13 @@ fn set_bounds_gives_a_stroked_group_with_a_hidden_subgroup_the_requested_width()
     preview(&mut s, true);
     run(&mut s, "select.set", json!({"ids": [group.0]}));
     let before = s.transform_bounds(&[group]).unwrap();
-    assert!(close(before, Rect::new(95.0, 95.0, 250.0, 155.0)), "{before:?}");
+    assert!(close(before, Rect::new(95.0, 95.0, 155.0, 155.0)), "{before:?}");
     run(&mut s, "object.setBounds", json!({"width": 300, "reference": 0, "strokes": false}));
     let after = s.transform_bounds(&[group]).unwrap();
     assert!((after.width() - 300.0).abs() < 1e-6, "{after:?}");
+    let visible = geometric(&s, shown);
+    assert!((visible.width() - 290.0).abs() < 1e-6, "{visible:?}");
+    assert!(!s.doc().unwrap().doc.node(hidden).unwrap().visible);
 }
 
 #[test]

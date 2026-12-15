@@ -41,12 +41,8 @@ impl Spans {
     /// margin stays.
     pub(super) fn measure(d: &Document, ids: &[NodeId], frame: &OrientedBox, strokes: bool) -> Self {
         let (symbols, without, art) = (d.symbol_boxes(), d.symbol_boxes().without_art_strokes(), d.symbol_boxes().quick());
-        let to_local = frame.to_doc().inverse();
-        let measure = |n: &Node, s: &vectorcraft_doc::SymbolBoxes, visual: bool| match (frame.angle == 0.0, visual) {
-            (true, false) => n.geometric_bounds_with(s),
-            (true, true) => n.visual_bounds_with(s),
-            (false, _) => n.bounds_in(s, to_local, visual),
-        };
+        let to_local = if frame.angle == 0.0 { Affine::IDENTITY } else { frame.to_doc().inverse() };
+        let measure = |n: &Node, s: &vectorcraft_doc::SymbolBoxes, visual: bool| n.transform_bounds_in(s, to_local, visual);
         // The box the strokes of the plain groups around `n` paint along it, square to `frame`
         // (`Node::painted_by_container`).
         let painted = |n: &Node, groups: &[&Appearance], s: &vectorcraft_doc::SymbolBoxes| {
@@ -202,12 +198,13 @@ fn open<'a>(
     parts: &mut Vec<Part<'a>>,
 ) -> bool {
     let groups = if n.visible && !n.is_guide() { groups } else { &[] };
-    if opens(n) {
+    if opens(n) && !n.all_group_members_hidden() {
         match &n.kind {
-            NodeKind::Group { children, .. } => {
+            NodeKind::Group { .. } => {
                 let mut groups = groups.to_vec();
                 groups.push(&n.appearance);
-                return children.iter().all(|c| open(c, &groups, d, symbols, to_local, parts));
+                // Only a selected root keeps the raw fallback for an all-hidden group.
+                return n.drawn_children().filter(|c| !c.all_group_members_hidden()).all(|c| open(c, &groups, d, symbols, to_local, parts));
             }
             NodeKind::SymbolInstance { symbol, xf } => {
                 let xf = to_local * *xf;

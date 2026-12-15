@@ -27,6 +27,86 @@ fn bounds(s: &Session, id: NodeId) -> Rect {
     s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap()
 }
 
+fn hidden_svg_placement() -> serde_json::Value {
+    // A compact mark and an editable, hidden drawing aid outside its viewBox.
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="72" viewBox="0 0 48 72">
+        <g id="motif">
+            <rect width="48" height="72" fill="orange"/>
+            <rect x="180" y="200" width="96" height="144" style="display:none"/>
+        </g>
+        </svg>"#;
+    json!({"name": "hidden-guide.svg", "dataBase64": vectorcraft_format::base64_encode(svg)})
+}
+
+fn placed_svg_paths(s: &Session, id: NodeId) -> (NodeId, NodeId) {
+    let mut paths = Vec::new();
+    s.doc().unwrap().doc.node(id).unwrap().walk(&mut |node| {
+        if matches!(node.kind, NodeKind::Path { .. }) {
+            paths.push((node.id, node.visible));
+        }
+    });
+    assert_eq!(paths.len(), 2, "the hidden aid stays editable");
+    let mark = paths.iter().find(|(_, visible)| *visible).unwrap().0;
+    let aid = paths.iter().find(|(_, visible)| !visible).unwrap().0;
+    (mark, aid)
+}
+
+#[test]
+fn setting_bounds_of_placed_svg_measures_the_visible_mark() {
+    let params = hidden_svg_placement();
+    for (preview, angle) in [(false, 0), (true, 30)] {
+        let mut s = session();
+        s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": preview})).unwrap();
+        let placed = s.execute("file.place", &params).unwrap();
+        let id = NodeId(placed["ids"][0].as_u64().unwrap());
+        if angle != 0 {
+            s.execute("object.rotate", &json!({"angle": angle})).unwrap();
+        }
+        let (mark, aid) = placed_svg_paths(&s, id);
+        let measure_mark = |s: &Session| s.doc().unwrap().doc.oriented_bounds(&[mark], false).unwrap().rect;
+        let before = measure_mark(&s);
+        s.execute("object.setBounds", &json!({"width": before.width() * 2.0, "proportional": true})).unwrap();
+        let after = measure_mark(&s);
+        assert!((after.width() - 2.0 * before.width()).abs() < 1e-6, "{before:?} -> {after:?}");
+        assert!((after.height() - 2.0 * before.height()).abs() < 1e-6, "{before:?} -> {after:?}");
+
+        let box_after = s.transform_box(&[id]).unwrap().rect;
+        assert!((box_after.width() - after.width()).abs() < 1e-6, "{box_after:?} {after:?}");
+        assert!((box_after.height() - after.height()).abs() < 1e-6, "{box_after:?} {after:?}");
+        if preview {
+            s.execute("object.showAll", &json!({})).unwrap();
+            s.execute("effect.apply", &json!({"effect": "distort.roughen", "ids": [aid.0], "item": null})).unwrap();
+            s.execute("object.hide", &json!({"ids": [aid.0]})).unwrap();
+            let with_hidden_effect = s.transform_box(&[id]).unwrap().rect;
+            assert_eq!(with_hidden_effect, box_after, "preview art retains the hidden member's visibility");
+        }
+        s.execute("object.showAll", &json!({})).unwrap();
+        assert!(s.transform_box(&[id]).unwrap().rect.width() > box_after.width(), "the revealed aid widens the box");
+    }
+}
+
+#[test]
+fn placing_an_svg_reports_the_size_without_display_none() {
+    let mut s = session();
+    let params = hidden_svg_placement();
+    let info = s.execute("file.place.info", &params).unwrap();
+    let size = [info["width"].as_f64().unwrap(), info["height"].as_f64().unwrap()];
+    for factor in [1.0, 2.0] {
+        let mut params = params.clone();
+        if factor > 1.0 {
+            params["rect"] = json!([32.0, 64.0, size[0] * factor, size[1] * factor]);
+        }
+        let placed = s.execute("file.place", &params).unwrap();
+        let id = NodeId(placed["ids"][0].as_u64().unwrap());
+        let (mark, _) = placed_svg_paths(&s, id);
+        let visible = bounds(&s, mark);
+        assert!((visible.width() - size[0] * factor).abs() < 1e-6, "{placed}");
+        assert!((visible.height() - size[1] * factor).abs() < 1e-6, "{placed}");
+        assert!((placed["width"].as_f64().unwrap() - visible.width()).abs() < 1e-6, "{placed}");
+        assert!((placed["height"].as_f64().unwrap() - visible.height()).abs() < 1e-6, "{placed}");
+    }
+}
+
 fn gesture(s: &mut Session, tool: &str, pts: &[(f64, f64)], mods: Mods) -> Vec<UiRequest> {
     let v = ViewInfo::default();
     s.select_tool(tool, v).unwrap();
