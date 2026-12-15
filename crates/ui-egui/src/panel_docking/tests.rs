@@ -10,6 +10,7 @@ use craft::ui::runtime::frame::{ChromeToggle, request_chrome_toggle};
 use super::*;
 use crate::tests_synthetic::key_frame;
 
+mod appearance_flyout;
 mod color_flyout;
 
 const SCREEN: Rect = Rect::from_min_max(Pos2::ZERO, pos2(1600.0, 1000.0));
@@ -1396,21 +1397,22 @@ fn body_width(h: &Harness, title: &str) -> f32 {
         .unwrap_or_else(|| panic!("{title}'s body is drawn"))
 }
 
-/// A floating panel's side dragged in past `PANEL_MIN_WIDTH` stops at the minimum.
+/// A floating panel stops at its minimum width. Appearance reserves more width for its row controls.
 #[test]
 fn a_floating_panel_resized_past_the_panel_minimum_stops_at_it() {
-    let mut h = Harness::new();
-    h.app.run("window.panel.float", json!({"panel": "stroke", "x": 300, "y": 200, "width": 400, "height": 300})).unwrap();
-    h.frames(3);
-    let before = body_width(&h, "Stroke");
-    assert!((before - 400.0).abs() < 1.0, "a float wider than the minimum keeps its width: {before}");
-    let rect = floating_window(&h.layout(), "stroke").expect("Stroke floats").rect;
-    // The window's right side is its resize grip; the drag goes 300 pt in, well past the minimum.
-    let grip = pos2(rect.right() - 1.0, rect.center().y);
-    h.drag(grip, grip - vec2(300.0, 0.0));
-    let after = body_width(&h, "Stroke");
-    assert!(after < before - 1.0, "the drag narrowed the window: {before} to {after}");
-    assert!(after >= PANEL_MIN_WIDTH - 0.5, "dragged in past the minimum: {after}");
+    for (panel, title, minimum) in [("stroke", "Stroke", PANEL_MIN_WIDTH), ("appearance", "Appearance", APPEARANCE_MIN_WIDTH)] {
+        let mut h = Harness::new();
+        h.app.run("window.panel.float", json!({"panel": panel, "x": 300, "y": 200, "width": 400, "height": 300})).unwrap();
+        h.frames(3);
+        let before = body_width(&h, title);
+        assert!((before - 400.0).abs() < 1.0, "{title} keeps a width above its minimum: {before}");
+        let rect = floating_window(&h.layout(), panel).unwrap_or_else(|| panic!("{title} floats")).rect;
+        let grip = pos2(rect.right() - 1.0, rect.center().y);
+        h.drag(grip, grip - vec2(300.0, 0.0));
+        let after = body_width(&h, title);
+        assert!(after < before - 1.0, "the drag narrowed {title}: {before} to {after}");
+        assert!((after - minimum).abs() < 1.0, "{title} stops at {minimum} points: {after}");
+    }
 }
 
 /// A short docked Repeater form scrolls its last buttons into the visible panel body.
