@@ -11,19 +11,21 @@ use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
 use craft::ui::form::{SliderField, SliderFieldLayout};
 use craft::ui::layout_components::Row;
+use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, ParamResult};
 use craft::ui::patterns::preferences::{GroupSpec, PageSpec, PathSetting, PrefValue, PreferencesDraft, PreferencesModel, RowKind, RowSpec};
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{GridSize, Unit};
 use vectorcraft_engine::Prefs;
-use vectorcraft_engine::cmd::prefscmds::{PrefKind, PrefSpec, folder_check, spec};
+use vectorcraft_engine::cmd::prefscmds::{PREF_GROUPS, PrefKind, PrefSpec, folder_check, spec};
 use vectorcraft_engine::units::{Measure, named_type_unit};
 
-use super::{APP_TITLE_BAR_SHOWN, PrefsWindow, UI_FIELDS, descriptions, placement, script_access};
+use super::{APP_TITLE_BAR_SHOWN, PrefsWindow, UI_FIELDS, controls, descriptions, placement, script_access};
 use crate::VectorcraftApp;
+use crate::dialogs::{form, host::HeldOk};
 use crate::i18n::{Lang, LangExt as _};
 use craft::color_ui::ui::ColorPickerDialog;
-use craft::ui::dialog::{DialogResult, PromptChoice, StandardPrompt};
+use craft::ui::dialog::{DialogId, DialogResult, PromptChoice, StandardPrompt};
 
 /// Preserve an explicit selection while its font is unavailable, without labeling it Auto or
 /// offering its unreadable native name. The placeholder is not another selectable language.
@@ -51,6 +53,80 @@ pub(super) const WARNING_DIALOGS: &[&str] = &["showExternalScriptWarning"];
 /// The row key of the Reset All Warning Dialogs button.
 const RESET_WARNINGS_KEY: &str = "resetWarningDialogs";
 const TRANSPARENCY_GRID_PREVIEW: &str = "transparencyGridPreview";
+
+/// The rows whose button opens an options dialog over the window: (row key, the button's English label, other words
+/// people search for it by). The dialog's OK applies its options at once, as it does when the dialog opens elsewhere.
+/// Reset Section does not reset them, and Cancel in Preferences does not undo them.
+pub(super) const OPTION_DIALOGS: &[(&str, &str, &str)] = &[
+    ("openEyedropperOptions", "Eyedropper Options…", "sample picks up applies"),
+    ("openPathfinderOptions", "Pathfinder Options…", "precision redundant points unpainted"),
+    ("openPerspectiveGridOptions", "Perspective Grid Options…", "plane switching widget"),
+    ("openPixelSnapOptions", "Pixel Snapping Options…", "snap snapping pixel"),
+    ("openGlyphSnapOptions", "Snap to Glyph Options…", "snap snapping glyph baseline"),
+];
+
+/// The options dialog a row's button opened over the window.
+pub(super) struct OptionsAsked {
+    pub(super) id: DialogId,
+    group: &'static str,
+    /// The values it opened with: OK with the same values runs nothing.
+    opening: DialogFields,
+    /// What its OK runs.
+    pub(super) ok: HeldOk<ParamResult>,
+}
+
+/// Copies the leaves that differ from `before` into `target`. A boolean Eyedropper branch supplies the value for
+/// each of its flags until a leaf is replaced.
+fn overlay_group_changes(target: &mut Value, before: Option<&Value>, after: &Value) {
+    if before == Some(after) {
+        return;
+    }
+    let Value::Object(fields) = after else {
+        *target = after.clone();
+        return;
+    };
+    if target.is_null() {
+        *target = Value::Object(Map::new());
+    } else if target.is_boolean() {
+        *target = Value::Object(fields.keys().map(|key| (key.clone(), target.clone())).collect());
+    }
+    if let Value::Object(target) = target {
+        for (key, value) in fields {
+            let old = before.and_then(|before| before.get(key));
+            if old != Some(value) {
+                overlay_group_changes(target.entry(key.clone()).or_insert(Value::Null), old, value);
+            }
+        }
+    }
+}
+
+/// Compares submitted fields recursively where both values are objects.
+/// For any other difference, returns the submitted value unchanged.
+fn option_changes(opening: Option<&Value>, answer: &Value) -> Option<Value> {
+    if opening == Some(answer) {
+        return None;
+    }
+    let (Some(Value::Object(opening)), Value::Object(fields)) = (opening, answer) else {
+        return Some(answer.clone());
+    };
+    let changes: Map<_, _> =
+        fields.iter().filter_map(|(key, value)| option_changes(opening.get(key), value).map(|change| (key.clone(), change))).collect();
+    (!changes.is_empty()).then_some(Value::Object(changes))
+}
+
+/// Removes the fields named in `changes`. An object change names fields within the stored object.
+fn remove_option_changes(value: &mut Value, changes: &Value) {
+    if let Value::Object(fields) = value {
+        fields.retain(|key, value| match changes.get(key) {
+            Some(change) if change.is_object() && value.is_object() => {
+                remove_option_changes(value, change);
+                true
+            }
+            Some(_) => false,
+            None => true,
+        });
+    }
+}
 
 /// The draft key of the agent settings of Preferences › AI Integrations (`prefs.agents`).
 pub(super) const AGENTS_KEY: &str = "integrations";
@@ -130,6 +206,7 @@ fn counted(unit: &str) -> Option<UnitKind> {
         "px" => Some(UnitKind::Pixels),
         "%" => Some(UnitKind::Percent),
         "min" => Some(UnitKind::Minutes),
+        "s" => Some(UnitKind::Seconds),
         _ => None,
     }
 }
@@ -172,6 +249,18 @@ impl Live<'_> {
         self.w.strings.get(key).map_or("", String::as_str)
     }
 
+    /// Whether Render Threads is automatic (-1, or any value under 0 a settings file holds). A whole number written
+    /// as `8.0` is a count, as the engine reads it.
+    fn threads_automatic(&self) -> bool {
+        self.num_of("renderThreads").is_none_or(|n| n < 0.0)
+    }
+
+    /// Whether the panels are drawn dark at the window's Brightness.
+    fn dark(&self) -> bool {
+        use crate::theme::Brightness;
+        matches!(Brightness::parse(self.text_of("uiBrightness")).unwrap_or_default(), Brightness::Dark | Brightness::MediumDark)
+    }
+
     /// Can the draft or a workspace override supply picas to a length field?
     fn picas_in_use(&self) -> bool {
         let overrides = self.app.session.unit_overrides;
@@ -190,6 +279,9 @@ impl Live<'_> {
             // Draws the samples that Enable in-menu font previews shows.
             "fontSamplesOnWhite" => self.bool_of("fontPreview"),
             "keyHoldDelay" => self.bool_of("holdShortcuts"),
+            // Automatic Render Threads holds -1 while it is on. The web version always draws without worker threads.
+            "renderThreads" => !cfg!(target_arch = "wasm32") && !self.threads_automatic(),
+            controls::AUTO_THREADS_KEY => !cfg!(target_arch = "wasm32"),
             // VECTORCRAFT_TITLEBAR chooses the frame while it is set.
             "systemTitleBar" => !self.app.titlebar_from_env,
             // System Title Bar and VECTORCRAFT_TITLEBAR take precedence over it.
@@ -212,6 +304,9 @@ impl Live<'_> {
             // The macOS menu bar is the system's, and Alt (Option) does not reach it.
             "altSelectsMenuBar" => !cfg!(target_os = "macos"),
             "monitorProfileDisplay" | "lowLatencyDrawing" => !cfg!(target_arch = "wasm32"),
+            // Without the condensed tab-title face (web builds, builds without craft-fonts) tab titles already draw in
+            // the label's semibold face.
+            "regularWidthTabTitles" => vectorcraft_text::craft_fonts::has_tab_title_face(),
             // Only where the session keeps script grants: not without a settings folder, and not on the web.
             script_access::KEY => self.w.script_access.is_some(),
             "editOriginal" => self.app.services.check_application.is_some() && self.app.services.open_in_application.is_some(),
@@ -261,6 +356,7 @@ impl Live<'_> {
                 tl!("If a drawing tablet's pen doesn't draw, choose an X11 (XWayland) option.").to_string(),
             ],
             "monitorProfileDisplay" => vec![self.app.display_profile.note(self.bool_of(key))],
+            "hyphenationExceptions" => vec![tl!("Separate the words with commas.").to_string()],
             _ => Vec::new(),
         }
     }
@@ -284,18 +380,30 @@ impl Live<'_> {
     /// The row of the preference `sp`.
     fn spec_row(&self, sp: &'static PrefSpec) -> RowSpec<'_> {
         let key = sp.key;
-        let label = tl!(sp.label);
+        // A label that names a modifier key names the platform's.
+        let label = controls::modifier_label(key, crate::keymap::platform().is_mac()).unwrap_or_else(|| tl!(sp.label));
         let custom = |label: &'static str| self.row(key, label, sp.label, RowKind::Custom);
+        let (decimals, step) = controls::number(key);
+        let mut segments = false;
         let kind = match sp.kind {
             PrefKind::Bool => RowKind::Bool(self.bool_of(key)),
             PrefKind::Num { .. } | PrefKind::Int { .. } if matches!(key, "uiScaling" | "anchorSize") => return custom(label),
             PrefKind::Num { min, max, unit } => {
-                let field = RowKind::float(self.num_of(key).unwrap_or(min), min..=max, 3);
+                let field = RowKind::float(self.num_of(key).unwrap_or(min), min..=max, decimals);
                 match counted(unit) {
                     Some(kind) => field.counting(kind),
                     None if !unit.is_empty() => field.unit_text(tl!(unit)),
                     None => field,
                 }
+            }
+            // Under Automatic Render Threads: dimmed while it is on, showing the count it gives.
+            PrefKind::Int { max, .. } if key == "renderThreads" => {
+                let (threads, max) = match self.num_of(key) {
+                    Some(n) if n >= 0.0 => (n.round() as i64, max),
+                    // `VECTORCRAFT_RENDER_THREADS` can make the automatic count larger than a count the field takes.
+                    _ => (self.w.automatic_threads, max.max(self.w.automatic_threads)),
+                };
+                RowKind::int(threads, 0..=max)
             }
             PrefKind::Length { min, max, measure } => {
                 // In the window's own Units choice, so a change there shows right away.
@@ -306,24 +414,38 @@ impl Live<'_> {
                 let lengths = crate::fields::bare_points(lengths, self.bool_of("numbersWithoutUnitsArePoints"));
                 RowKind::length(self.num_of(key).unwrap_or(min), min..=max, lengths)
             }
-            PrefKind::Int { min, max } => RowKind::int(self.w.draft.get::<i64>(key).unwrap_or(min), min..=max),
+            PrefKind::Int { min, max } => {
+                let field = RowKind::int(self.w.draft.get::<i64>(key).unwrap_or(min), min..=max);
+                match controls::int_unit(key) {
+                    Some(unit) => field.counting(unit),
+                    None => field,
+                }
+            }
             PrefKind::Choice(opts) => {
                 let value = opts.iter().find(|o| o.0 == self.text_of(key)).map_or("", |o| o.0);
-                RowKind::choice(value, opts.iter().map(|o| Entry::new(o.0, tl!(o.1))).collect())
+                segments = controls::segmented(key, opts.iter().map(|o| tl!(o.1)));
+                let choice = RowKind::choice(value, opts.iter().map(|o| Entry::new(o.0, tl!(o.1))).collect());
+                // Each accent's swatch beside its name.
+                if key == "uiAccent" { choice.colors(controls::accent_colors(self.dark())) } else { choice }
             }
             PrefKind::Color => {
                 let hex = self.w.draft.get::<String>(key).unwrap_or_default();
                 RowKind::Color(Rgba::from_hex(&hex).unwrap_or(Rgba::BLACK))
             }
             PrefKind::Text if key == "interfaceLanguage" => language_choice(self.text_of(key), Lang::for_picker()),
-            // File Handling › Data Recovery › Folder and Plug-ins & Scratch Disks › Additional Plug-ins Folder:
+            // File Handling › Data Recovery › Recovery Folder and Plug-ins & Scratch Disks › Additional Plug-ins Folder:
             // typed, or picked where the host has a folder picker (not on the web).
             PrefKind::Text if folder_check(key).is_some() && crate::file_asks::can(self.app, PickKind::Folder) => {
                 return self.row(key, "", sp.label, RowKind::Custom);
             }
             PrefKind::Text => RowKind::Text(self.text_of(key)),
         };
-        self.row(key, label, sp.label, kind)
+        let row = self.row(key, label, sp.label, kind);
+        let row = if segments { row.pills(true) } else { row };
+        match step {
+            Some(step) => row.step(step),
+            None => row,
+        }
     }
 
     /// The row `key` as [`placement`] places it: a UI-only row, a preference, or one of the window's own rows.
@@ -334,12 +456,17 @@ impl Live<'_> {
         if let Some(sp) = spec(key) {
             return Some(self.spec_row(sp));
         }
+        if let Some(&(key, button, words)) = OPTION_DIALOGS.iter().find(|d| d.0 == key) {
+            // The button's label in the interface's language and in English.
+            return Some(self.row(key, "", intern(format!("{} {button} {words}", tl!(button))), RowKind::Custom));
+        }
         let (label, english, kind) = match key {
             placement::PREFS_FILE_KEY => ("", "export import reset preferences reset all preferences", RowKind::Custom),
             RESET_WARNINGS_KEY => ("", "Reset All Warning Dialogs don't show again", RowKind::Custom),
             script_access::KEY => (tl!("Script File Access"), "Script File Access revoke read write file folder", RowKind::CustomRows),
             "editOriginal" => ("", "Edit Original with PhotoCraft", RowKind::Custom),
             TRANSPARENCY_GRID_PREVIEW => ("", "Transparency Grid Preview", RowKind::Custom),
+            controls::AUTO_THREADS_KEY => (tl!("Automatic Render Threads"), controls::AUTO_THREADS_LABEL, RowKind::Bool(self.threads_automatic())),
             _ => return None,
         };
         Some(self.row(key, label, english, kind))
@@ -352,7 +479,17 @@ impl Live<'_> {
             .iter()
             .map(|section| {
                 let title = (!section.title.is_empty()).then(|| tl!(section.title));
-                GroupSpec::new(title, section.keys.iter().filter_map(|&key| self.placed_row(key)).collect())
+                let mut rows: Vec<_> = section.keys.iter().filter_map(|&key| self.placed_row(key)).collect();
+                let mut threads = rows.iter_mut().filter(|row| matches!(row.key, controls::AUTO_THREADS_KEY | "renderThreads"));
+                if let (Some(automatic), Some(manual)) = (threads.next(), threads.next()) {
+                    let keywords = intern(
+                        [automatic.label, automatic.keywords, automatic.help.unwrap_or(""), manual.label, manual.keywords, manual.help.unwrap_or("")]
+                            .join("\n"),
+                    );
+                    automatic.keywords = keywords;
+                    manual.keywords = keywords;
+                }
+                GroupSpec::new(title, rows)
             })
             .collect();
         // The id is the English category (the window's `selected`, `prefs_dialog::page`).
@@ -395,6 +532,71 @@ impl Live<'_> {
                 self.set_color(&done.key, done.picked.color);
             }
         }
+        let _ = self.take_options_answer();
+    }
+
+    /// Opens the options dialog for `key` over Preferences and records its preference group and opening fields.
+    pub(super) fn open_options(&mut self, key: &str) {
+        if self.w.options_asked.as_ref().is_some_and(|asked| self.w.nested.stack().contains(asked.id)) {
+            return;
+        }
+        let Some(ctx) = self.app.ui_ctx.clone() else { return };
+        use crate::dialogs::{eyedropper, glyph_snap_options, pathfinder_options, perspective_options, pixel_snap_options};
+        let (group, opened) = match key {
+            "openEyedropperOptions" => ("eyedropper", Some(eyedropper::dialog(self.app, &ctx))),
+            "openPathfinderOptions" => ("pathfinder", Some(pathfinder_options::dialog(self.app, &ctx))),
+            "openPerspectiveGridOptions" => ("perspectiveWidget", perspective_options::dialog(self.app, &ctx)),
+            "openPixelSnapOptions" => ("pixelSnap", Some(pixel_snap_options::dialog(self.app, &ctx))),
+            "openGlyphSnapOptions" => ("glyphSnap", Some(glyph_snap_options::dialog(self.app, &ctx))),
+            _ => return,
+        };
+        if let Some((dialog, ok)) = opened {
+            let opening = dialog.fields().clone();
+            let id = self.w.nested.open(dialog.instance("preferences").held_ok());
+            self.w.options_asked = Some(OptionsAsked { id, group, opening, ok });
+        }
+    }
+
+    /// Sends changed fields to the options command and copies the accepted values into the Preferences draft.
+    /// A command error keeps the dialog open with the reason. Returns the result, or `None` if there is no OK to process.
+    pub(super) fn take_options_answer(&mut self) -> Option<Result<(), String>> {
+        let mut asked = self.w.options_asked.take()?;
+        let id = asked.id;
+        let verdict = self.w.nested.get_mut_by_id::<HostedParamDialog>(id).and_then(HostedParamDialog::take_ok).map(|mut answer| {
+            let opening = Value::Object(form::json_of(&[], &asked.opening));
+            let accepted = Value::Object(form::json_of(&[], &answer.fields));
+            let verdict = if let Some(Value::Object(changes)) = option_changes(Some(&opening), &accepted) {
+                answer.fields = form::fields_of(&[], &changes);
+                (asked.ok)(self.app, &answer).map(|()| self.merge_options(asked.group, &Value::Object(changes)))
+            } else {
+                Ok(())
+            };
+            if let Some(dialog) = self.w.nested.get_mut_by_id::<HostedParamDialog>(id) {
+                dialog.answer_ok(verdict.clone().map_err(Into::into));
+            }
+            verdict
+        });
+        if self.w.nested.take_by_id::<HostedParamDialog>(id).is_none() {
+            self.w.options_asked = Some(asked);
+        }
+        verdict
+    }
+
+    /// Copies the stored values of edited fields and whole-branch assignments into the draft and its baselines.
+    /// Other staged fields, including defaults staged by Reset All Preferences, remain staged.
+    fn merge_options(&mut self, key: &str, changes: &Value) {
+        let prefs = self.app.session.prefs.to_json();
+        let (Some(current), Some(mut draft)) = (prefs.get(key), self.w.draft.get::<Value>(key)) else { return };
+        let mut unchanged = current.clone();
+        remove_option_changes(&mut unchanged, changes);
+
+        // A touched group stages every supplied leaf. An empty baseline keeps the other leaves staged.
+        let mut source = if self.w.touched.remove(key) { Value::Null } else { self.w.source.get::<Value>(key).unwrap_or_default() };
+        overlay_group_changes(&mut draft, Some(&unchanged), current);
+        overlay_group_changes(&mut source, Some(&unchanged), current);
+        self.w.draft.set(key, &draft);
+        self.w.source.set(key, &source);
+        self.w.opened.set(key, &source);
     }
 
     /// A slider over `range` for the number row `key`, which writes `to_value` of its result.
@@ -444,6 +646,36 @@ impl PreferencesModel for Live<'_> {
     }
 
     fn set(&mut self, key: &str, value: PrefValue) {
+        // Automatic Render Threads sets Render Threads: -1 when turned on, and the count it gives when turned off.
+        if key == controls::AUTO_THREADS_KEY {
+            if let PrefValue::Bool(on) = value
+                && on != self.threads_automatic()
+            {
+                if !on {
+                    self.w.automatic_threads = controls::automatic_threads();
+                    let threads = self.w.automatic_threads.min(controls::MAX_THREADS);
+                    let before = (!self.w.edited("renderThreads")).then(|| self.w.draft.get::<i64>("renderThreads")).flatten();
+                    let _ = self.w.put("renderThreads", &json!(threads));
+                    // Kept after the write, which clears it.
+                    self.w.render_threads_before_toggle = before;
+                } else if self.w.render_threads_before_toggle == Some(controls::AUTO_THREADS)
+                    && let Some(value) = self.w.source.get::<Value>("renderThreads")
+                {
+                    // Back at the value the window read before the toggle, the row shows the value it last read, which
+                    // a command may have changed since, and is unedited.
+                    self.w.read("renderThreads", &value);
+                    self.w.opened.set("renderThreads", &value);
+                } else {
+                    let _ = self.w.put("renderThreads", &json!(controls::AUTO_THREADS));
+                }
+            }
+            return;
+        }
+        // The field is dimmed while Automatic Render Threads is on: a count it commits in the pass that turned the box
+        // on comes after the box's edit, and leaves the box on.
+        if key == "renderThreads" && self.threads_automatic() {
+            return;
+        }
         let value = match value {
             PrefValue::Bool(b) => json!(b),
             PrefValue::Int(i) => json!(i),
@@ -459,6 +691,13 @@ impl PreferencesModel for Live<'_> {
     }
 
     fn custom_row(&mut self, ui: &mut egui::Ui, key: &str) -> bool {
+        if let Some(&(_, button, _)) = OPTION_DIALOGS.iter().find(|d| d.0 == key) {
+            if Button::new(tl!(button)).show(ui).clicked() {
+                self.open_options(key);
+            }
+            // Nothing of the draft changes: the dialog applies its own options.
+            return false;
+        }
         match key {
             "uiScaling" => self.slider(ui, key, 0.75..=2.0, 0.05, Some(UnitKind::Times), |v| json!(v)),
             "anchorSize" => self.slider(ui, key, 1.0..=7.0, 1.0, None, |v| json!(v.round() as i64)),
@@ -581,6 +820,15 @@ impl PreferencesDraft for Live<'_> {
                         || self.w.explicitly_edited(k)
                         || current.get(k).and_then(Value::as_f64) == self.w.source.get::<Value>(k).as_ref().and_then(Value::as_f64))
             })
+            .map(|(key, mut value)| {
+                if PREF_GROUPS.contains(&key.as_str()) && !self.w.touched.contains(&key) {
+                    let source = self.w.source.get::<Value>(&key);
+                    let mut staged = Value::Null;
+                    overlay_group_changes(&mut staged, source.as_ref(), &value);
+                    value = staged;
+                }
+                (key, value)
+            })
             .collect();
         let values: Map<String, Value> =
             edited.iter().filter(|(k, _)| !k.starts_with("__") && *k != AGENTS_KEY).map(|(k, v)| (k.clone(), v.clone())).collect();
@@ -667,6 +915,7 @@ impl PreferencesDraft for Live<'_> {
         self.w.opened = self.w.draft.clone();
         self.w.source = self.w.draft.clone();
         self.w.touched.clear();
+        self.w.render_threads_before_toggle = None;
         self.w.reset_units = None;
         self.w.sync_strings();
         Ok(())
