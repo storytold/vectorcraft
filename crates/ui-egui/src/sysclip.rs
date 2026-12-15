@@ -214,6 +214,31 @@ fn held_text(cb: &mut Clipboard) -> Held {
     cb.read(&[TEXT]).ok().flatten().map(|f| f.data)
 }
 
+/// What a paste that read a picture in place of the text beside it learns afterwards
+/// ([`VectorcraftApp::copy_check`]).
+enum CopyCheck {
+    /// The host's change counter did not move: nothing was copied.
+    Unchanged,
+    /// The counter moved before the picture was asked for: another app copied something.
+    Copied,
+    /// The counter moved during the picture read if the flag is `true`. If it is `false`, the
+    /// counter was unavailable. The outer `None` means the text read failed. `Some(None)` means
+    /// the read succeeded and found no text.
+    Text(bool, Option<Held>),
+}
+
+/// Checks whether another app copied something after Paste read the picture's stand-in `text`.
+/// A successful text read indicates a copy if it finds different text or no text. A failed
+/// text read indicates a copy if the counter moved during the picture read.
+fn copied_since(check: &CopyCheck, text: &[u8]) -> bool {
+    match check {
+        CopyCheck::Unchanged => false,
+        CopyCheck::Copied => true,
+        CopyCheck::Text(_, Some(now)) => now.as_deref() != Some(text),
+        CopyCheck::Text(moved, None) => *moved,
+    }
+}
+
 /// The platform clipboard's flavour for an engine one.
 fn platform_flavor(f: Flavour) -> Flavor {
     Flavor::new(f.mime, f.data)
@@ -1203,38 +1228,91 @@ impl VectorcraftApp {
 
     /// The first of the paste order the system clipboard holds, a picture in place of text that only
     /// names it ([`stands_in_for_a_picture`]). An error when what another app copied can't be read
-    /// ([`read_failed`]), or when the clipboard is busy for the picture ([`unless_busy`]).
+    /// ([`read_failed`]), when the clipboard is busy for the picture ([`unless_busy`]), or when
+    /// another app copied something between the read of that text and the read of the picture
+    /// ([`copied_since`]: [`ClipboardReadError::OfferChanged`]).
     fn read_system_flavour(&mut self) -> Result<Option<Flavour>, String> {
+        let before = self.clipboard_change_count();
         let Some(f) = self.clipboard.read(&PASTE_ORDER).map_err(read_failed)? else { return Ok(None) };
         let Some(f) = pasted_flavour(f)? else { return Ok(None) };
         if !is_picture_stand_in(&f) {
             return Ok(Some(f));
         }
+        let asking = self.clipboard_change_count();
+        let picture = unless_busy(self.clipboard.read(&[BITMAP]))?;
+        if copied_since(&self.copy_check(before, asking, None, true), &f.data) {
+            return Err(ClipboardReadError::OfferChanged.to_string());
+        }
         // The text, when the picture can't be read.
-        Ok(Some(unless_busy(self.clipboard.read(&[BITMAP]))?.and_then(engine_flavour).unwrap_or(f)))
+        Ok(Some(picture.and_then(engine_flavour).unwrap_or(f)))
+    }
+
+    /// The host's clipboard change counter ([`crate::Services::clipboard_changes`]); `None` without one.
+    fn clipboard_change_count(&self) -> Option<u64> {
+        self.services.clipboard_changes.as_ref().and_then(|count| count())
+    }
+
+    /// Checks the counter before the first read, before the picture request, and after it.
+    /// If the counter is unavailable or moved during the picture read, this method rereads the
+    /// text when `again` is true. It uses the earlier `read` when `again` is false or when the
+    /// counter is unavailable and the reread fails.
+    fn copy_check(&mut self, before: Option<u64>, asking: Option<u64>, read: Option<Held>, again: bool) -> CopyCheck {
+        let counts = (before, asking, self.clipboard_change_count());
+        if let (Some(before), Some(asking), Some(after)) = counts {
+            if before != asking {
+                return CopyCheck::Copied;
+            }
+            if asking == after {
+                return CopyCheck::Unchanged;
+            }
+        }
+        let has_counter = matches!(counts, (Some(_), Some(_), Some(_)));
+        let text = if again {
+            match self.clipboard.read(&[TEXT]) {
+                Ok(found) => Some(found.map(|f| f.data)),
+                Err(_) if !has_counter => read,
+                Err(_) => None,
+            }
+        } else {
+            read
+        };
+        CopyCheck::Text(has_counter, text)
     }
 
     /// Returns work that finishes [`Self::read_system_flavour`] off the UI thread. The UI thread asks
     /// for both the first flavor and any picture that replaces text standing in for it. A failed
     /// first request returns an error ([`read_failed`]) here or from the work. A busy picture
     /// request fails the paste only when the deferred first read yields a picture stand-in or no
-    /// usable flavor.
+    /// usable flavor. The work's error is [`ClipboardReadError::OfferChanged`] when the first read
+    /// yields a picture stand-in and another app copied something before the UI thread finished
+    /// asking ([`copied_since`]).
     fn read_system_flavour_later(&mut self) -> Result<Option<MakeFlavour>, String> {
+        let before = self.clipboard_change_count();
         let Some(first) = self.clipboard.try_read_later(&PASTE_ORDER).map_err(read_failed)? else { return Ok(None) };
         // The UI thread asks for the picture if the text read finds a picture stand-in or is busy.
         // The deferred work reports a busy picture request if the first read yields a picture stand-in or no usable flavor.
-        let (picture, picture_busy) = match self.clipboard.read_text().map(|text| text.filter(|t| stands_in_for_a_picture(t))) {
-            Ok(Some(_)) | Err(ClipboardError::Busy) => match self.clipboard.try_read_later(&[BITMAP]) {
-                Ok(picture) => (picture, false),
-                Err(ClipboardError::Busy) => (None, true),
-                Err(_) => (None, false),
-            },
-            _ => (None, false),
+        let text = self.clipboard.read_text();
+        let asked = matches!(&text, Ok(Some(t)) if stands_in_for_a_picture(t)) || matches!(text, Err(ClipboardError::Busy));
+        let text = text.ok().map(|t| t.map(String::into_bytes));
+        let asking = self.clipboard_change_count();
+        let (picture, picture_busy) = match asked.then(|| self.clipboard.try_read_later(&[BITMAP])) {
+            Some(Ok(picture)) => (picture, false),
+            Some(Err(ClipboardError::Busy)) => (None, true),
+            Some(Err(_)) | None => (None, false),
         };
+        // Without a picture request, the text just read is the text after it. On Linux a read while the picture's
+        // transfer waits fails at once, and the text read before the request stands in.
+        let check = self.copy_check(before, asking, text, asked);
         Ok(Some(Box::new(move || {
             let result = first().map_err(read_failed).and_then(|first| {
                 if picture_busy && first.is_none() {
                     return Err(ClipboardError::Busy.to_string());
+                }
+                if first
+                    .as_ref()
+                    .is_some_and(|f| f.mime == TEXT && stands_in_for_a_picture(&String::from_utf8_lossy(&f.data)) && copied_since(&check, &f.data))
+                {
+                    return Err(ClipboardReadError::OfferChanged.to_string());
                 }
                 choose_paste_flavour(first, || {
                     if picture_busy { Err(ClipboardError::Busy.to_string()) } else { Ok(picture.and_then(|read| read().ok().flatten())) }

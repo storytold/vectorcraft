@@ -59,6 +59,11 @@ pub struct Services {
     pub clipboard_read_later: Option<crate::sysclip::PrepareClipboardRead>,
     /// The clipboard sequence recorded by the last successful write on this host.
     pub clipboard_written_sequence: Option<fn() -> Option<u32>>,
+    /// The system clipboard's change counter (macOS), a number that goes up when an app copies and
+    /// can also go up when an app supplies a format only once it is asked for. A paste that reads a
+    /// picture in place of the text beside it reads the counter before and after, to tell whether
+    /// another app copied something in between. Without it, the paste reads the text again instead.
+    pub clipboard_changes: Option<Box<dyn Fn() -> Option<u64>>>,
     /// Makes a second clipboard connection on the paste probe's own thread (Linux), so an
     /// unresponsive clipboard owner never stalls a frame. Without it Paste checks the clipboard in
     /// line, a few times a second.

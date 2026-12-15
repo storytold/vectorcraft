@@ -14485,6 +14485,11 @@ nothing and records no undo step. The status-bar message depends on the failure 
 `Couldn't paste from the clipboard: what was copied could not be read` for an unreadable bitmap.
 When the picture's address is on the clipboard beside it, the address pastes as text if the picture read succeeds
 without a usable picture. A worker read or picture decode error is reported and does not paste the address as text.
+When another app copies something between the read of the address and the read of the picture, Paste inserts nothing
+and reports `Couldn't paste from the clipboard: the system clipboard changed. Try pasting again.` On macOS the
+pasteboard's change count shows the copy; elsewhere a change in the clipboard's text does. A change count that moves
+only while the picture is read, with the text unchanged (an app that supplies the picture only when it is asked for),
+still pastes the picture.
 On the web Copy publishes SVG text, and Paste takes SVG text and the pictures and files a paste carries (a screenshot pastes as an embedded image). A `.ai`
 or `.ait` file that holds a PDF, copied in a file manager or carried by a paste, is loaded with `clipboard.importPdf
 {editingData: true}`, and its objects go into the active layer.

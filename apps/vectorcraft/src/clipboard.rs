@@ -59,6 +59,9 @@ pub fn system_clipboard(window: Option<std::sync::Arc<winit::window::Window>>) -
     cb
 }
 
+/// The macOS general pasteboard's change count (`Services::clipboard_changes`).
+#[cfg(target_os = "macos")]
+pub(crate) use mac::change_count;
 #[cfg(windows)]
 pub(crate) use win::{
     capture_native_offer, capture_offer, prepare_shortcut_paste, publish_editor_clipboard, publish_editor_clipboard_owner, shortcut_text,
@@ -5156,6 +5159,11 @@ mod mac {
     use objc2_foundation::{NSArray, NSData, NSString};
 
     use super::{Flavour, MAX_BYTES, copy_within, pasteboard_types};
+
+    /// The general pasteboard's change count.
+    pub(crate) fn change_count() -> Option<u64> {
+        autoreleasepool(|_| u64::try_from(NSPasteboard::generalPasteboard().changeCount()).ok())
+    }
 
     /// Adds `types` ([`super::pasteboard_additions`]: each pasteboard type with its data) to the
     /// item arboard just wrote. A type that can't be added is logged, and what arboard wrote still
