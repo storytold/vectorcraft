@@ -1,8 +1,12 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use craft_geom::hit::fill_contains;
-use vectorcraft_doc::{LineCap, StrokeAlign};
-use vectorcraft_render::effects::stroke::is_closed;
+use craft_geom::kurbo::{ParamCurveExtrema, ParamCurveNearest, QuadBez};
+use craft_geom::{Affine, BezPath, FillRule, Line, ParamCurve, PathData, PathSeg, Rect, Vec2};
+use vectorcraft_doc::hit::exact_segment_winding;
+use vectorcraft_doc::{LineCap, StrokeAlign, StrokeLayer};
+use vectorcraft_render::effects::stroke::{Dot, aligned_width, dash, dash_kept, is_closed, stroke_pieces};
 
 use super::common::{fix_ids, ids_json, is_mesh, replace_with, roots_param, selected_of};
 use super::envelope::{outline_of, rows_cols};
@@ -23,131 +27,850 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
     check_numbers(p, &["highlight", "tolerance"], C)?;
     let highlight = f64_or(p, "highlight", 100.0).clamp(0.0, 100.0);
     let tol = f64_or(p, "tolerance", 0.0).max(0.0);
-    let at = match p.get("at") {
-        None | Some(Value::Null) => None,
+    let at = match super::super::given(p, "at") {
+        None => None,
         Some(v) => Some(finite_numbers(v).map(|[x, y]| Point::new(x, y)).ok_or_else(|| bad(C, "`at` must be [x, y]"))?),
     };
     let (rows, cols) = if at.is_some() { (1, 1) } else { (rows, cols) };
+    let settings = MeshCreate { rows, cols, app, highlight, at, tol };
     let roots = roots_param(s, p)?;
-    // The distorted images and compound paths left as they are, each with why.
-    let mut skipped = vec![];
-    let (ids, index) = s.edit("Create Gradient Mesh", |d, sel| {
+    let global_edit = s.doc()?.global_edit.is_some();
+    // Keep each object's refusal with its cause, which may be shared by other objects.
+    let mut skipped = BTreeMap::new();
+    let (direct_indices, propagation) = s.edit_with_mesh_creation("Create Gradient Mesh", settings, &roots, |d, sel| {
         let mut out = vec![];
-        let mut index = None;
+        let mut indices = BTreeMap::new();
         let mut refused = None;
-        skipped.clear();
         for id in &roots {
             let Some(n) = d.node(*id).cloned() else { continue };
-            let m = if let NodeKind::Image(im) = &n.kind {
+            let made = if let NodeKind::Image(im) = &n.kind {
                 if n.is_distorted_image() {
                     let e = super::super::xform::distorted_image_error(C, *id);
-                    skipped.push(json!({"id": id.0, "reason": e.to_string()}));
+                    let status = "an image changed by Perspective Distort or Free Distort can't become a gradient mesh";
+                    skipped.insert(*id, (e.to_string(), Some(status)));
                     refused.get_or_insert(e);
                     continue;
                 }
                 // An embedded image: the points take the picture's colours there.
-                match image_mesh(d, im, rows, cols) {
-                    Ok(mut m) => {
-                        m.highlight(app, highlight);
-                        Some(m)
-                    }
-                    Err(why) => {
-                        refused.get_or_insert_with(|| bad(C, why));
-                        continue;
-                    }
-                }
+                check_mesh_target(d, n.id).and_then(|()| image_mesh(d, im, rows, cols)).and_then(|mut m| {
+                    m.highlight(app, highlight);
+                    settings.place_lines(m)
+                })
             } else {
-                let Some(path) = outline_of(&n) else { continue };
-                let rule = match &n.kind {
-                    NodeKind::Path { rule, .. } | NodeKind::Compound { rule, .. } => *rule,
-                    _ => continue,
-                };
-                // A gradient mesh has one outline and no holes, so an object of more than one drawn
-                // subpath stays as it is. A round or projecting cap can draw a closed one-anchor
-                // subpath as a dot. With inside alignment on a closed path, the anchor must lie
-                // in the fill area.
-                let mut bp = None;
-                let drawable_subpaths = path.subpaths.iter().filter(|sp| match (sp.anchors.len(), sp.anchors.first()) {
-                    (0, _) => false,
-                    (1, Some(anchor)) => {
-                        sp.closed
-                            && n.appearance
-                                .painted_strokes()
-                                .filter(|st| st.width > 0.0 && st.opacity > 0.0 && matches!(st.cap, LineCap::Round | LineCap::Square))
-                                .any(|st| {
-                                    if st.align != StrokeAlign::Inside {
-                                        return true;
-                                    }
-                                    let bp = bp.get_or_insert_with(|| path.to_bezpath());
-                                    !is_closed(bp) || fill_contains(bp, rule, anchor.p)
-                                })
-                    }
-                    _ => true,
-                });
-                if drawable_subpaths.take(2).count() > 1 {
-                    let e = bad(
-                        C,
-                        if matches!(n.kind, NodeKind::Compound { .. }) {
-                            "a compound path can't become a gradient mesh: release it first"
-                        } else {
-                            "a path of several subpaths can't become a gradient mesh: release it first"
-                        },
-                    );
-                    skipped.push(json!({"id": id.0, "reason": e.to_string()}));
+                match mesh_outline(d, &n) {
+                    Ok(Some(path)) => settings.path_mesh(d, &n, path, Affine::IDENTITY),
+                    Ok(None) => continue,
+                    Err(reason) => Err(reason),
+                }
+            };
+            let (m, point) = match made {
+                Ok(m) => m,
+                Err(reason) => {
+                    let e = bad(C, reason);
+                    skipped.insert(*id, (e.to_string(), None));
                     refused.get_or_insert(e);
                     continue;
                 }
-                match n.appearance.fill_paint() {
-                    // The points take the colours the gradient paints there.
-                    Paint::Gradient(g) => {
-                        path.bounds().and_then(|b| GradientMesh::for_path_shaded(&path, rows, cols, &*gradient_sampler(&g, b, d), app, highlight))
-                    }
-                    p => GradientMesh::for_path_painted(&path, rows, cols, &p, app, highlight),
-                }
             };
-            let Some(mut m) = m else { continue };
-            if let Some(q) = at {
-                // A point the new mesh can't place its lines at leaves the object as it is.
-                match m.add_lines_at(q, tol) {
-                    Some(i) => index = Some(i),
-                    None => {
-                        refused.get_or_insert_with(|| bad(C, "point is outside the object"));
-                        continue;
-                    }
-                }
+            if let Some(point) = point {
+                indices.insert(*id, point);
             }
-            let mut mn = Node::new(n.id, NodeKind::Mesh(m));
-            mn.name = n.name.clone();
-            mn.opacity = n.opacity;
-            mn.blend = n.blend;
-            mn.locked = n.locked;
-            mn.visible = n.visible;
-            *d.node_mut(*id).ok_or(EngineError::NoNode(*id))? = mn;
+            let grid = global_edit.then(|| (NEXT_MESH_GRID.fetch_add(1, Ordering::Relaxed), Affine::IDENTITY));
+            set_mesh(d.node_mut(*id).ok_or(EngineError::NoNode(*id))?, m, grid);
             out.push(*id);
         }
         if out.is_empty() {
             return Err(refused.unwrap_or_else(|| bad(C, "select a path, a compound path or an embedded image")));
         }
         sel.set(out.iter().copied());
-        Ok((out, index))
+        Ok(indices)
     })?;
+    let ids = propagation.created_meshes;
+    for id in &ids {
+        skipped.remove(id);
+    }
+    let skipped: Vec<_> = roots
+        .iter()
+        .filter_map(|id| {
+            if let Some(&reason) = propagation.mesh_refusals.get(id) {
+                return Some((*id, bad(C, reason).to_string(), None));
+            }
+            skipped.remove(id).map(|(reason, status)| (*id, reason, status))
+        })
+        .collect();
+    let index = ids.last().and_then(|id| propagation.mesh_indices.get(id).or_else(|| direct_indices.get(id)));
     let mut r = ids_json(&ids);
-    if let Some(i) = index {
-        r["index"] = json!(i);
+    if let Some(index) = index {
+        r["index"] = json!(index);
+    }
+    let peer_warnings: Vec<_> = propagation.mesh_refusals.into_values().map(|reason| bad(C, reason).to_string()).collect();
+    // The status bar shows each cause once, including refusals of peers outside the request.
+    let mut seen = BTreeSet::new();
+    let reasons: Vec<_> = skipped
+        .iter()
+        .map(|(_, reason, status)| status.unwrap_or(reason))
+        .chain(peer_warnings.iter().map(String::as_str))
+        .filter(|reason| seen.insert(*reason))
+        .collect();
+    if !reasons.is_empty() {
+        r["warning"] = json!(reasons.join("; "));
     }
     if !skipped.is_empty() {
-        // The status bar shows `warning`, so it also carries why the skipped objects stayed as they
-        // are, each reason once: objects skipped for one reason give one message.
-        let mut reasons: Vec<&str> = vec![];
-        for reason in skipped.iter().filter_map(|k| k["reason"].as_str()) {
-            if !reasons.contains(&reason) {
-                reasons.push(reason);
-            }
-        }
-        r["warning"] = json!(reasons.join("; "));
-        r["skipped"] = json!(skipped);
+        r["skipped"] = json!(skipped.iter().map(|(id, reason, _)| json!({"id": id.0, "reason": reason})).collect::<Vec<_>>());
     }
     Ok(r)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct MeshCreate {
+    rows: u32,
+    cols: u32,
+    app: MeshAppearance,
+    highlight: f64,
+    at: Option<Point>,
+    tol: f64,
+}
+
+static NEXT_MESH_GRID: AtomicU64 = AtomicU64::new(1);
+
+const NO_MESH_OUTLINE: &str = "the path has no outline a gradient mesh can follow";
+
+impl MeshCreate {
+    /// Use the peer's outline and paint. Build in the model's frame so rotated peers
+    /// have corresponding rows and columns, then map the click into the peer's frame.
+    pub(crate) fn peer(self, d: &Document, n: &Node, placement: Affine) -> std::result::Result<(GradientMesh, Option<usize>), &'static str> {
+        let path = mesh_outline(d, n)?.ok_or(NO_MESH_OUTLINE)?;
+        self.path_mesh(d, n, path, placement)
+    }
+
+    fn path_mesh(
+        self,
+        d: &Document,
+        n: &Node,
+        mut path: PathData,
+        placement: Affine,
+    ) -> std::result::Result<(GradientMesh, Option<usize>), &'static str> {
+        check_mesh_path(n, &path)?;
+        let bounds = path.drawn_bounds(false);
+        // The mesh builder can fall back to the outline's bounds. Keep lone anchors
+        // out of that calculation as well as out of gradient sampling.
+        path.subpaths.retain(|sp| sp.anchors.len() > 1);
+        if placement != Affine::IDENTITY {
+            path.transform(placement.inverse());
+        }
+        let Self { rows, cols, app, highlight, .. } = self;
+        let mesh = match n.appearance.fill_paint() {
+            // Sample in the object's own coordinates, over the drawn bounds of its fill.
+            Paint::Gradient(g) => bounds.and_then(|b| {
+                let sample = gradient_sampler(&g, b, d);
+                GradientMesh::for_path_shaded(&path, rows, cols, &|p| sample(placement * p), app, highlight)
+            }),
+            p => GradientMesh::for_path_painted(&path, rows, cols, &p, app, highlight),
+        };
+        let mut mesh = mesh.ok_or(NO_MESH_OUTLINE)?;
+        let mut settings = self;
+        if placement != Affine::IDENTITY {
+            mesh.transform(placement);
+            settings.at = self.at.map(|at| placement * at);
+        }
+        settings.place_lines(mesh)
+    }
+
+    fn place_lines(self, mut mesh: GradientMesh) -> std::result::Result<(GradientMesh, Option<usize>), &'static str> {
+        let index = self.at.map(|p| mesh.add_lines_at(p, self.tol).ok_or("point is outside the object")).transpose()?;
+        Ok((mesh, index))
+    }
+}
+
+fn mesh_outline(d: &Document, n: &Node) -> std::result::Result<Option<PathData>, &'static str> {
+    // A protected descendant can be a kind that ordinarily has no mesh outline.
+    check_mesh_target(d, n.id)?;
+    Ok(outline_of(n))
+}
+
+fn check_mesh_target(d: &Document, id: NodeId) -> std::result::Result<(), &'static str> {
+    let Some(path) = d.index_path(id) else { return Ok(()) };
+    for depth in (1..path.len()).rev() {
+        let Some(ancestor) = d.node_at(&path[..depth]) else { continue };
+        // A compound draws its immediate members' outlines as one shape.
+        if depth + 1 == path.len() && matches!(ancestor.kind, NodeKind::Compound { .. }) {
+            return Err("a compound path member can't become a gradient mesh: select the compound path or release it first");
+        }
+        // Redraws replace the generated subtree, including artwork wrapped in another group.
+        if ancestor.extras().dimension.is_some() {
+            return Err("artwork inside a live dimension can't become a gradient mesh");
+        }
+        if ancestor.extras().shaper.is_some() {
+            // The source group is the first child. Shaper needs those paths' original outlines.
+            if path[depth] == 0 && super::super::shaper::source_group(ancestor).is_some() {
+                return Err("a Shaper source can't become a gradient mesh: remove the source from the Shaper group first");
+            }
+            return Err("generated Shaper artwork can't become a gradient mesh: expand the Shaper group first");
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn set_mesh(n: &mut Node, mesh: GradientMesh, grid: Option<(u64, Affine)>) {
+    let image = matches!(n.kind, NodeKind::Image(_));
+    n.kind = NodeKind::Mesh(mesh);
+    n.appearance = Default::default();
+    n.bbox_angle = 0.0;
+    if n.extras().graphic_style.is_some() || image || n.extras().mesh_grid != grid || n.extras().expanded_mesh_session.is_some() {
+        let mut e = n.extras_mut();
+        e.graphic_style = None;
+        e.mesh_grid = grid;
+        e.expanded_mesh_session = None;
+        if image {
+            e.pixelated = false;
+            e.color_mask = None;
+            e.colorize = None;
+            e.colorize_overprint = false;
+            e.colorize_opaque = false;
+        }
+    }
+    n.drop_marks_of_other_kinds();
+}
+
+fn check_mesh_path(n: &Node, path: &PathData) -> std::result::Result<(), &'static str> {
+    match has_multiple_drawable_subpaths(n, path) {
+        Ok(false) => Ok(()),
+        Ok(true) if matches!(n.kind, NodeKind::Compound { .. }) => Err("a compound path can't become a gradient mesh: release it first"),
+        Ok(true) => Err("a path of several subpaths can't become a gradient mesh: release it first"),
+        Err(DotCheckError::WorkLimit) => Err("the stroke dot overlap check reached its work limit"),
+        Err(DotCheckError::Geometry) => Err("the stroke dot check couldn't determine which dots are visible"),
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum DotCheckError {
+    WorkLimit,
+    Geometry,
+}
+
+fn has_multiple_drawable_subpaths(n: &Node, path: &PathData) -> std::result::Result<bool, DotCheckError> {
+    let rule = match &n.kind {
+        NodeKind::Path { rule, .. } | NodeKind::Compound { rule, .. } => *rule,
+        _ => return Ok(false),
+    };
+    let mut count = path.subpaths.iter().filter(|sp| sp.anchors.len() > 1).take(2).count();
+    if count == 2 {
+        return Ok(true);
+    }
+    let mut dots = path.subpaths.iter().filter(|sp| sp.closed && sp.anchors.len() == 1).filter_map(|sp| sp.anchors.first());
+    let Some(first) = dots.next() else { return Ok(false) };
+    let strokes: Vec<_> = n.appearance.painted_strokes().filter(|st| stroke_can_paint_dot(st)).collect();
+    if strokes.is_empty() {
+        return Ok(false);
+    }
+    let mut look = DotLook::new(path, rule);
+    for anchor in std::iter::once(first).chain(dots) {
+        for (i, st) in strokes.iter().enumerate() {
+            if look.shows_dot(i, st, anchor.p, path)? {
+                count += 1;
+                if count == 2 {
+                    return Ok(true);
+                }
+                break;
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn stroke_can_paint_dot(st: &StrokeLayer) -> bool {
+    // Missing gradient stops can fall back to an opaque color. Only rule out stored transparent paint.
+    st.width > 0.0
+        && st.opacity > 0.0
+        && matches!(st.cap, LineCap::Round | LineCap::Square)
+        && !matches!(&st.paint, Paint::Gradient(g)
+            if (!g.gradient.stops.is_empty() || g.has_freeform_points())
+                && !crate::cmd::paint::gradient_has_positive_opacity(g))
+}
+
+/// Stroke and fill geometry shared by all closed one-anchor subpaths of a path.
+struct DotLook {
+    bp: BezPath,
+    closed: bool,
+    rule: FillRule,
+    fill: Option<DotFill>,
+    work: DotWork,
+    /// The dash pattern's effect on a lone anchor is the same at every position.
+    patterns: Vec<Option<DotPattern>>,
+}
+
+enum DotPattern {
+    Solid,
+    Dashed(Vec<Dot>),
+    Uncertain,
+}
+
+impl DotLook {
+    fn new(path: &PathData, rule: FillRule) -> Self {
+        let bp = path.to_bezpath();
+        DotLook { closed: is_closed(&bp), bp, rule, fill: None, work: DotWork::new(), patterns: vec![] }
+    }
+
+    /// Check whether a round or projecting cap paints at this closed one-anchor subpath.
+    /// Invalid or too-fine dash patterns draw solid. A solid stroke with a width profile draws no dot.
+    fn shows_dot(&mut self, i: usize, st: &StrokeLayer, at: Point, path: &PathData) -> std::result::Result<bool, DotCheckError> {
+        let solid_dot = Dot { at: Point::ORIGIN, dir: Vec2::new(1.0, 0.0), t: 0.0 };
+        let pattern = if st.dash.is_some() {
+            self.patterns.resize_with(self.patterns.len().max(i + 1), || None);
+            self.patterns[i].get_or_insert_with(|| dot_pattern(&self.bp, st))
+        } else {
+            &DotPattern::Solid
+        };
+        let dots = match pattern {
+            DotPattern::Solid if st.profile.is_some() => return Ok(false),
+            DotPattern::Solid => std::slice::from_ref(&solid_dot),
+            DotPattern::Dashed(dots) => dots,
+            DotPattern::Uncertain => return Err(DotCheckError::Geometry),
+        };
+        // Use document stroke width so conversion is independent of the canvas zoom.
+        let width = aligned_width(st, self.closed);
+        for dot in dots {
+            let (left, right) = st.profile.as_ref().map_or((1.0, 1.0), |p| p.at(dot.t));
+            let (left, right) = (left.max(0.0), right.max(0.0));
+            let half = width * (left + right) / 4.0;
+            let at = at + dot.at.to_vec2() + Vec2::new(dot.dir.y, -dot.dir.x) * (width * (left - right) / 4.0);
+            if !half.is_finite() || !at.is_finite() {
+                return Err(DotCheckError::Geometry);
+            }
+            if half <= 0.0 {
+                continue;
+            }
+            if !self.closed || st.align == StrokeAlign::Center {
+                return Ok(true);
+            }
+            let fill = self.fill.get_or_insert_with(|| DotFill::new(path, self.rule));
+            let paint = (st.cap, st.align == StrokeAlign::Inside);
+            if fill.shows(at, dot.dir, half, paint, self.rule, &self.work)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn dot_pattern(bp: &BezPath, st: &StrokeLayer) -> DotPattern {
+    let Some(d) = &st.dash else { return DotPattern::Solid };
+    // Walk the entire trimmed stroke for the solid fallback without emitting dashes or dots.
+    if dash_kept(&stroke_pieces(bp, st).line, d, &|_| false).is_none() {
+        return DotPattern::Solid;
+    }
+    // The pattern restarts on every subpath, so only dashes on a lone anchor can
+    // contribute here. Store them relative to the origin for reuse at each anchor.
+    let mut lone = BezPath::new();
+    lone.move_to(Point::ORIGIN);
+    lone.close_path();
+    dash(&lone, d).map_or(DotPattern::Uncertain, |dashed| DotPattern::Dashed(dashed.dots))
+}
+
+enum DotFill {
+    Empty,
+    Edges(DotEdges),
+    Invalid,
+}
+
+impl DotFill {
+    fn new(path: &PathData, rule: FillRule) -> Self {
+        // Exact coincident edges cancel in pairs for EvenOdd, or in opposite directions for NonZero.
+        let mut counts = BTreeMap::new();
+        for sp in path.subpaths.iter().filter(|sp| sp.anchors.len() > 1) {
+            let mut fill = BezPath::new();
+            sp.to_bezpath_into(&mut fill);
+            if !sp.closed {
+                fill.close_path();
+            }
+            if !fill.is_finite() {
+                return Self::Invalid;
+            }
+            for seg in without_retraces(&fill) {
+                let (forward, reverse) = (edge_key(seg), edge_key(seg.reverse()));
+                let (key, seg, sign) = if forward <= reverse { (forward, seg, 1) } else { (reverse, seg.reverse(), -1) };
+                counts.entry(key).or_insert((seg, 0_i64)).1 += sign;
+            }
+        }
+        let mut edges: Vec<_> = counts
+            .into_values()
+            .filter(|&(_, count)| match rule {
+                FillRule::NonZero => count != 0,
+                FillRule::EvenOdd => count % 2 != 0,
+            })
+            .map(|(seg, count)| {
+                // Recover the curve after cancellation since the rounded control can depend on direction.
+                let seg = restore_quadratic(seg);
+                DotEdge { bounds: edge_bounds(seg), seg, count }
+            })
+            .collect();
+        if edges.is_empty() { Self::Empty } else { Self::Edges(DotEdges::build(&mut edges)) }
+    }
+
+    fn shows(
+        &self,
+        at: Point,
+        dir: Vec2,
+        half: f64,
+        paint: (LineCap, bool),
+        rule: FillRule,
+        work: &DotWork,
+    ) -> std::result::Result<bool, DotCheckError> {
+        let (cap, inside) = paint;
+        let edges = match self {
+            Self::Invalid => return Err(DotCheckError::Geometry),
+            Self::Empty => return Ok(!inside),
+            Self::Edges(edges) => edges,
+        };
+        let square = cap == LineCap::Square;
+        let reach = if square { half * (dir.x.abs() + dir.y.abs()) } else { half };
+        let bounds = Rect::new(at.x - reach, at.y - reach, at.x + reach, at.y + reach);
+        if !bounds.is_finite() || bounds.width() <= 0.0 || bounds.height() <= 0.0 {
+            return Err(DotCheckError::Geometry);
+        }
+        if !meets_cap(edges.bounds, bounds) {
+            return Ok(!inside);
+        }
+        let rotate = if square { Affine::new([dir.x, -dir.y, dir.y, dir.x, 0.0, 0.0]) } else { Affine::IDENTITY };
+        // Only painted regions count. An internal contour or a retraced edge can have the
+        // same fill on both sides, so reaching an edge alone is insufficient.
+        let translate = Affine::translate(-at.to_vec2());
+        let filled = |q| -> std::result::Result<bool, DotCheckError> {
+            let winding = edges.winding(q, translate, work);
+            work.check()?;
+            Ok(match rule {
+                FillRule::NonZero => winding != 0,
+                FillRule::EvenOdd => winding % 2 != 0,
+            })
+        };
+        let curves = edges.cap_curves(bounds, at, rotate, work)?;
+        // Extrema also separate the branches of a self-intersecting cubic.
+        let curves: Vec<_> = curves
+            .into_iter()
+            .flat_map(|curve| curve.extrema_ranges().into_iter().map(move |range| curve.subsegment(range)))
+            .take_while(|_| work.spend())
+            .filter(|&curve| cap_interior(curve, half, square).is_some())
+            .collect();
+        work.check()?;
+        let mut indexed: Vec<_> = curves.iter().map(|&seg| DotEdge { bounds: edge_bounds(seg), seg, count: 1 }).collect();
+        let local_edges = (!indexed.is_empty()).then(|| DotEdges::build(&mut indexed));
+        // Keep the cap's center at the origin for winding. Adding its document
+        // coordinates to a probe can round a narrow region back onto its boundary.
+        let back = rotate.inverse();
+        let mut inconclusive = false;
+        let mut probe = |curve: PathSeg| -> std::result::Result<bool, DotCheckError> {
+            work.spend_checked()?;
+            let Some(t) = cap_interior(curve, half, square) else { return Ok(false) };
+            let q = curve.eval(t);
+            // Partition axial chords at outline crossings so the probes sample the regions
+            // between nearby boundaries instead of relying on a fixed offset from an edge.
+            for (horizontal, sign) in [(true, 1.0), (true, -1.0), (false, 1.0), (false, -1.0)] {
+                let across = if horizontal { q.y } else { q.x };
+                let reach = if square { half } else { half * (1.0 - (across / half).powi(2)).max(0.0).sqrt() };
+                let chord = if horizontal { Line::new(q, Point::new(sign * reach, across)) } else { Line::new(q, Point::new(across, sign * reach)) };
+                let mut times = vec![0.0, 1.0];
+                if let Some(index) = &local_edges {
+                    let mut crossings = Ok(());
+                    index.any_edge(ParamCurveExtrema::bounding_box(&chord), work, &mut |other| {
+                        crossings = edge_crossings(PathSeg::Line(chord), other, half, square, &mut times, work);
+                        crossings.is_err()
+                    });
+                    work.check()?;
+                    crossings?;
+                }
+                times.retain(|t| t.is_finite() && (0.0..=1.0).contains(t));
+                times.sort_by(f64::total_cmp);
+                times.dedup();
+                for pair in times.windows(2) {
+                    work.spend_checked()?;
+                    let p = chord.eval(pair[0] * 0.5 + pair[1] * 0.5);
+                    let (start, end) = (chord.eval(pair[0]), chord.eval(pair[1]));
+                    // A sample rounded onto a boundary cannot classify the interval.
+                    if start != end && (p == start || p == end) {
+                        inconclusive = true;
+                        continue;
+                    }
+                    let norm = if square { p.x.abs().max(p.y.abs()) } else { p.x.hypot(p.y) };
+                    if norm < half && filled(back * p)? == inside {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        };
+        for &curve in &curves {
+            let mut times = vec![0.0, 1.0];
+            if let Some(index) = &local_edges {
+                let mut crossings = Ok(());
+                index.any_edge(edge_bounds(curve), work, &mut |other| {
+                    crossings = if curve == other { Ok(()) } else { edge_crossings(curve, other, half, square, &mut times, work) };
+                    crossings.is_err()
+                });
+                work.check()?;
+                crossings?;
+            }
+            times.retain(|t| t.is_finite() && (0.0..=1.0).contains(t));
+            times.sort_by(f64::total_cmp);
+            times.dedup();
+            for pair in times.windows(2) {
+                if probe(curve.subsegment(pair[0]..pair[1]))? {
+                    return Ok(true);
+                }
+            }
+        }
+        if inside == filled(Point::ORIGIN)? {
+            Ok(true)
+        } else if inconclusive {
+            Err(DotCheckError::Geometry)
+        } else {
+            Ok(false)
+        }
+    }
+}
+
+/// Anchor paths store quadratics as cubics. Recover a quadratic when it
+/// reproduces both stored cubic controls, before translating the outline.
+fn restore_quadratic(seg: PathSeg) -> PathSeg {
+    let PathSeg::Cubic(cubic) = seg else { return seg };
+    let from_start = cubic.p0 + (cubic.p1 - cubic.p0) * 1.5;
+    let from_end = cubic.p3 + (cubic.p2 - cubic.p3) * 1.5;
+    [from_start, from_end]
+        .into_iter()
+        .map(|control| QuadBez::new(cubic.p0, control, cubic.p3))
+        .find(|quad| quad.raise() == cubic)
+        .map_or(seg, PathSeg::Quad)
+}
+
+/// Shorten consecutive straight segments that double back, including across the closing seam.
+fn without_retraces(fill: &BezPath) -> VecDeque<PathSeg> {
+    let mut segments = VecDeque::new();
+    for seg in fill.segments().filter(craft_geom::bez::has_length) {
+        push_without_retrace(&mut segments, seg);
+    }
+    // A shortened seam edge may now double back at either end. Feed it through the
+    // same reduction at the back before checking the seam again.
+    while segments.len() > 1
+        && let Some(seg) = segments.back().zip(segments.front()).and_then(|(&last, &first)| shorten_retrace(last, first))
+    {
+        segments.pop_front();
+        segments.pop_back();
+        push_without_retrace(&mut segments, seg);
+    }
+    segments
+}
+
+fn push_without_retrace(segments: &mut VecDeque<PathSeg>, mut seg: PathSeg) {
+    while let Some(shorter) = segments.back().and_then(|&prev| shorten_retrace(prev, seg)) {
+        segments.pop_back();
+        seg = shorter;
+    }
+    if craft_geom::bez::has_length(&seg) {
+        segments.push_back(seg);
+    }
+}
+
+fn shorten_retrace(prev: PathSeg, next: PathSeg) -> Option<PathSeg> {
+    let (PathSeg::Line(prev), PathSeg::Line(next)) = (prev, next) else { return None };
+    let (a, b, c) = (prev.p0, prev.p1, next.p1);
+    let turns_back = b.x < a.x.min(c.x) || b.x > a.x.max(c.x) || b.y < a.y.min(c.y) || b.y > a.y.max(c.y);
+    (b == next.p0 && turns_back && exactly_collinear(a, b, c)).then(|| PathSeg::Line(Line::new(a, c)))
+}
+
+/// Split at crossings before testing fill: an edge can be internal on just part of its length.
+fn edge_crossings(
+    seg: PathSeg,
+    other: PathSeg,
+    half: f64,
+    square: bool,
+    times: &mut Vec<f64>,
+    work: &DotWork,
+) -> std::result::Result<(), DotCheckError> {
+    work.spend_checked()?;
+    if !meets_cap(edge_bounds(seg), edge_bounds(other)) {
+        return Ok(());
+    }
+    if let (PathSeg::Line(a), PathSeg::Line(b)) = (seg, other) {
+        let (u, v, delta) = (a.p1 - a.p0, b.p1 - b.p0, b.p0 - a.p0);
+        let scale = u.x.abs().max(u.y.abs()).max(v.x.abs()).max(v.y.abs()).max(delta.x.abs()).max(delta.y.abs());
+        if !scale.is_finite() || scale == 0.0 {
+            return Err(DotCheckError::Geometry);
+        }
+        let (u, v, delta) = (u / scale, v / scale, delta / scale);
+        let det = u.cross(v);
+        if det != 0.0 {
+            let (t, other_t) = (delta.cross(v) / det, delta.cross(u) / det);
+            if (0.0..=1.0).contains(&other_t) {
+                times.push(t);
+            }
+        } else if delta.cross(u) == 0.0 {
+            // Partial straight overlaps can also change winding at either endpoint.
+            let along = |p: Point| {
+                if u.x.abs() >= u.y.abs() { (p.x - a.p0.x) / (a.p1.x - a.p0.x) } else { (p.y - a.p0.y) / (a.p1.y - a.p0.y) }
+            };
+            times.extend([along(b.p0), along(b.p1)]);
+        }
+    } else if let PathSeg::Line(line) = other {
+        times.extend(seg.intersect_line(line).into_iter().map(|hit| hit.segment_t));
+    } else if let PathSeg::Line(line) = seg {
+        times.extend(other.intersect_line(line).into_iter().map(|hit| hit.line_t));
+    } else {
+        // Bound each curved crossing by parameter intervals. Keep both ends of the interval,
+        // so the probes cover both sides of the crossing as well as its numerical uncertainty.
+        let mut pending = vec![(seg, other, 0.0, 1.0, 0_u32)];
+        let mut pair_budget = 4096;
+        while let Some((a, b, lo, hi, depth)) = pending.pop() {
+            work.spend_checked()?;
+            if pair_budget == 0 {
+                return Err(DotCheckError::WorkLimit);
+            }
+            pair_budget -= 1;
+            let (ab, bb) = (ParamCurveExtrema::bounding_box(&a), ParamCurveExtrema::bounding_box(&b));
+            if !ab.is_finite() || !bb.is_finite() {
+                return Err(DotCheckError::Geometry);
+            }
+            if !meets_cap(ab, bb) {
+                continue;
+            }
+            let overlap = ab.intersect(bb);
+            let nearest = Point::new(0.0_f64.clamp(overlap.x0, overlap.x1), 0.0_f64.clamp(overlap.y0, overlap.y1));
+            let norm = if square { nearest.x.abs().max(nearest.y.abs()) } else { nearest.x.hypot(nearest.y) };
+            if norm >= half {
+                continue;
+            }
+            if depth == 104 {
+                times.extend([lo, lo * 0.5 + hi * 0.5, hi]);
+                continue;
+            }
+            if ab.width().max(ab.height()) >= bb.width().max(bb.height()) {
+                let mid = lo * 0.5 + hi * 0.5;
+                pending.push((a.subsegment(0.0..0.5), b, lo, mid, depth + 1));
+                pending.push((a.subsegment(0.5..1.0), b, mid, hi, depth + 1));
+            } else {
+                pending.push((a, b.subsegment(0.0..0.5), lo, hi, depth + 1));
+                pending.push((a, b.subsegment(0.5..1.0), lo, hi, depth + 1));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn edge_points(seg: PathSeg) -> ([Point; 4], usize) {
+    match seg {
+        PathSeg::Line(l) => ([l.p0, l.p1, l.p1, l.p1], 2),
+        PathSeg::Quad(q) => ([q.p0, q.p1, q.p2, q.p2], 3),
+        PathSeg::Cubic(c) => ([c.p0, c.p1, c.p2, c.p3], 4),
+    }
+}
+
+fn edge_key(seg: PathSeg) -> (usize, [[u64; 2]; 4]) {
+    let (points, len) = edge_points(seg);
+    (len, points.map(point_key))
+}
+
+fn coordinate_key(v: f64) -> u64 {
+    if v == 0.0 { 0 } else { v.to_bits() }
+}
+
+fn point_key(p: Point) -> [u64; 2] {
+    [p.x, p.y].map(coordinate_key)
+}
+
+fn edge_bounds(seg: PathSeg) -> Rect {
+    let ([a, b, c, d], _) = edge_points(seg);
+    Rect::from_points(a, b).union(Rect::from_points(c, d))
+}
+
+fn exactly_collinear(a: Point, b: Point, c: Point) -> bool {
+    if a == b || a == c || b == c || (a.x == b.x && b.x == c.x) || (a.y == b.y && b.y == c.y) {
+        return true;
+    }
+    let (u, v) = (b - a, c - a);
+    // Check the rounding error of each subtraction. The magnitude bounds keep both products
+    // and their fused-multiply-add residuals away from overflow and underflow.
+    let exact = |x: f64, y: f64, d: f64| {
+        let recovered = if x.abs() >= y.abs() { x - d == y } else { y + d == x };
+        recovered && (1e-130..=1e130).contains(&d.abs())
+    };
+    if !(exact(b.x, a.x, u.x) && exact(b.y, a.y, u.y) && exact(c.x, a.x, v.x) && exact(c.y, a.y, v.y)) {
+        return false;
+    }
+    let p = u.x * v.y;
+    p == u.y * v.x && u.x.mul_add(v.y, -p) == u.y.mul_add(v.x, -p)
+}
+
+/// Include touching boxes. The cap test uses local coordinates to decide whether the edge enters it.
+fn meets_cap(edge: Rect, cap: Rect) -> bool {
+    edge.x0 <= cap.x1 && edge.x1 >= cap.x0 && edge.y0 <= cap.y1 && edge.y1 >= cap.y0
+}
+
+/// Find a point strictly inside the cap. Square-side roots partition a curve into
+/// intervals whose midpoints distinguish a tangent from even a narrow crossing.
+fn cap_interior(seg: PathSeg, half: f64, square: bool) -> Option<f64> {
+    let norm = |p: Point| if square { p.x.abs().max(p.y.abs()) } else { p.x.hypot(p.y) };
+    if !square {
+        let t = seg.nearest(Point::ORIGIN, 1e-12).t;
+        let t = (norm(seg.eval(t)) < half).then_some(t)?;
+        // A nearest endpoint can be a corner whose filled wedge misses every axial probe.
+        // Move along the edge while staying strictly inside the cap before probing its sides.
+        if t == 0.0 || t == 1.0 {
+            let mut inner = 0.5;
+            while inner != t {
+                if norm(seg.eval(inner)) < half {
+                    return Some(inner);
+                }
+                inner = t * 0.5 + inner * 0.5;
+            }
+        }
+        return Some(t);
+    }
+    let mut extrema = vec![0.0];
+    extrema.extend(seg.extrema());
+    extrema.push(1.0);
+    let mut times = extrema.clone();
+    let coordinates: [fn(Point) -> f64; 2] = [|p| p.x, |p| p.y];
+    for pair in extrema.windows(2) {
+        for coordinate in coordinates {
+            for side in [-half, half] {
+                times.extend(cap_side_time(seg, [pair[0], pair[1]], coordinate, side));
+            }
+        }
+    }
+    times.sort_by(f64::total_cmp);
+    times.windows(2).map(|pair| pair[0] * 0.5 + pair[1] * 0.5).find(|&t| norm(seg.eval(t)) < half)
+}
+
+/// Find a square-side crossing on an interval monotonic in that coordinate.
+/// Nearly quadratic cubics can lose real roots when solved in polynomial form.
+fn cap_side_time(seg: PathSeg, [mut lo, mut hi]: [f64; 2], coordinate: fn(Point) -> f64, side: f64) -> Option<f64> {
+    let (a, b) = (coordinate(seg.eval(lo)), coordinate(seg.eval(hi)));
+    if !(a.min(b) < side && side < a.max(b)) {
+        return None;
+    }
+    if matches!(seg, PathSeg::Line(_)) {
+        return Some(lo + (hi - lo) * ((side - a) / (b - a)));
+    }
+    let increasing = b > a;
+    for _ in 0..54 {
+        let mid = 0.5 * (lo + hi);
+        if (coordinate(seg.eval(mid)) < side) == increasing {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Some(0.5 * (lo + hi))
+}
+
+#[derive(Clone, Copy)]
+struct DotEdge {
+    bounds: Rect,
+    seg: PathSeg,
+    count: i64,
+}
+
+/// One budget covers index traversal, winding queries, probes and crossing subdivision.
+struct DotWork(std::cell::Cell<usize>);
+
+impl DotWork {
+    fn new() -> Self {
+        Self(std::cell::Cell::new(65_536))
+    }
+
+    fn spend(&self) -> bool {
+        let left = self.0.get();
+        self.0.set(left.saturating_sub(1));
+        left != 0
+    }
+
+    fn spend_checked(&self) -> std::result::Result<(), DotCheckError> {
+        self.spend().then_some(()).ok_or(DotCheckError::WorkLimit)
+    }
+
+    fn check(&self) -> std::result::Result<(), DotCheckError> {
+        if self.0.get() == 0 { Err(DotCheckError::WorkLimit) } else { Ok(()) }
+    }
+}
+
+/// Index the outline once for both cap overlap and horizontal winding queries.
+struct DotEdges {
+    bounds: Rect,
+    children: Option<Box<[DotEdges; 2]>>,
+    edges: Vec<DotEdge>,
+}
+
+impl DotEdges {
+    fn build(edges: &mut [DotEdge]) -> Self {
+        let bounds = edges.iter().fold(edges[0].bounds, |acc, e| acc.union(e.bounds));
+        if edges.len() <= 8 {
+            return Self { bounds, children: None, edges: edges.to_vec() };
+        }
+        let across = bounds.width() > bounds.height();
+        let center = |e: &DotEdge| {
+            if across { e.bounds.x0 * 0.5 + e.bounds.x1 * 0.5 } else { e.bounds.y0 * 0.5 + e.bounds.y1 * 0.5 }
+        };
+        let mid = edges.len() / 2;
+        edges.select_nth_unstable_by(mid, |a, b| center(a).total_cmp(&center(b)));
+        let (left, right) = edges.split_at_mut(mid);
+        Self { bounds, children: Some(Box::new([Self::build(left), Self::build(right)])), edges: vec![] }
+    }
+
+    fn any_edge(&self, cap: Rect, work: &DotWork, test: &mut impl FnMut(PathSeg) -> bool) -> bool {
+        if !work.spend() {
+            return true;
+        }
+        meets_cap(self.bounds, cap)
+            && match &self.children {
+                Some(children) => children.iter().any(|child| child.any_edge(cap, work, test)),
+                None => self.edges.iter().any(|e| !work.spend() || (meets_cap(e.bounds, cap) && test(e.seg))),
+            }
+    }
+
+    fn cap_curves(&self, bounds: Rect, at: Point, rotate: Affine, work: &DotWork) -> std::result::Result<Vec<PathSeg>, DotCheckError> {
+        let mut curves = vec![];
+        let mut x = BTreeMap::new();
+        let mut y = BTreeMap::new();
+        let mut points = BTreeMap::new();
+        let translate = Affine::translate(-at.to_vec2());
+        // A collapsed coordinate can hide a whole region between two edges. Check
+        // translation by axis and rotation by point before probing the cap's interior.
+        let mut collapsed = false;
+        self.any_edge(bounds, work, &mut |seg| {
+            let (controls, len) = edge_points(seg);
+            collapsed = controls[..len].iter().any(|&p| {
+                let moved = translate * p;
+                let turned = rotate * moved;
+                !turned.is_finite()
+                    || x.insert(coordinate_key(moved.x), p.x).is_some_and(|old| old != p.x)
+                    || y.insert(coordinate_key(moved.y), p.y).is_some_and(|old| old != p.y)
+                    || points.insert(point_key(turned), p).is_some_and(|old| old != p)
+            });
+            curves.push(rotate * (translate * seg));
+            collapsed
+        });
+        work.check()?;
+        if collapsed { Err(DotCheckError::Geometry) } else { Ok(curves) }
+    }
+
+    fn winding(&self, at: Point, translate: Affine, work: &DotWork) -> i64 {
+        if !work.spend() {
+            return 0;
+        }
+        let [_, _, _, _, dx, dy] = translate.as_coeffs();
+        let crosses_ray = |b: Rect| b.x0 + dx <= at.x && b.y0 + dy <= at.y && at.y <= b.y1 + dy;
+        if !crosses_ray(self.bounds) {
+            return 0;
+        }
+        match &self.children {
+            Some(children) => children.iter().map(|child| child.winding(at, translate, work)).sum(),
+            None => self
+                .edges
+                .iter()
+                .take_while(|_| work.spend())
+                .filter(|e| crosses_ray(e.bounds))
+                .map(|e| i64::from(exact_segment_winding(translate * e.seg, at)) * e.count)
+                .sum(),
+        }
+    }
 }
 
 /// Create Gradient Mesh on an embedded image: a `rows` × `cols` mesh over the picture's rectangle
@@ -250,7 +973,12 @@ fn edit_grid<T>(d: &mut Document, id: NodeId, cmd: &str, envelopes: bool, f: imp
 /// envelope (editing fills in the handles, and makes a warp a mesh envelope).
 fn edit_node<T>(n: &mut Node, cmd: &str, envelopes: bool, f: impl FnOnce(&mut GradientMesh) -> Result<T>) -> Result<T> {
     if let NodeKind::Mesh(m) = &mut n.kind {
-        return f(m);
+        let dimensions = (m.rows, m.cols);
+        let result = f(m)?;
+        if (m.rows, m.cols) != dimensions && n.extras().mesh_grid.is_some() {
+            n.extras_mut().mesh_grid = None;
+        }
+        return Ok(result);
     }
     let start = envelope_grid_to_edit(n, cmd, envelopes)?;
     let mut m = start.clone();
@@ -471,6 +1199,9 @@ pub(super) fn mesh_add_line(s: &mut Session, p: &Value) -> Result<Value> {
         if n.kind != orig.kind {
             return edit_node(n, C, true, add);
         }
+        if orig.extras().mesh_grid != node.extras().mesh_grid && n.extras().mesh_grid.is_some() {
+            n.extras_mut().mesh_grid = None;
+        }
         n.kind = node.kind;
         Ok(i)
     })?;
@@ -509,7 +1240,7 @@ pub(crate) fn meshes_under(d: &Document, roots: &[NodeId]) -> Vec<NodeId> {
 const TOO_MANY_MESH_PIECES: &str = "Expand: the gradient meshes would make too many objects or anchor points; nothing was expanded";
 
 /// What expanding gradient meshes may still make.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct MeshBudget {
     objects: usize,
     anchors: usize,
@@ -675,19 +1406,277 @@ pub(crate) fn expand_meshes(d: &mut Document, meshes: &[NodeId], mut left: MeshB
 
 pub(super) fn mesh_expand(s: &mut Session, _: &Value) -> Result<Value> {
     let meshes = selected_of(s, is_mesh);
-    let ids = s.edit("Expand Gradient Mesh", |d, sel| {
+    let session_id = s.doc()?.global_edit.as_ref().map(|ge| ge.id);
+    let budget = Cell::default();
+    let ids = s.edit_with_mesh_effect("Expand Gradient Mesh", super::super::globaledit::MeshEffect::Expand(&budget), |d, sel| {
         let mut out = vec![];
-        let mut left = mesh_budget(d);
+        budget.set(mesh_budget(d));
         for m in &meshes {
             let Some(n) = d.node(*m).cloned() else { continue };
-            let g = mesh_group(d, &n, &mut left)?;
-            out.extend(replace_with(d, *m, vec![g])?);
+            let expanded = expand_mesh(d, &n, session_id.map(|session| (session, n.id)), &budget)?;
+            out.extend(replace_with(d, *m, vec![expanded])?);
         }
         check_mesh_document_budget(d)?;
         sel.set(out.iter().copied());
         Ok(out)
     })?;
     Ok(ids_json(&ids))
+}
+
+pub(crate) fn expand_mesh(d: &mut Document, n: &Node, expansion: Option<(u64, NodeId)>, budget: &Cell<MeshBudget>) -> Result<Node> {
+    let mut left = budget.get();
+    let mut expanded = mesh_group(d, n, &mut left)?;
+    budget.set(left);
+    // The group's baked pieces no longer have a live grid or the source mesh's styled appearance.
+    {
+        let mut e = expanded.extras_mut();
+        e.mesh_grid = None;
+        e.expanded_mesh_session = expansion.map(|(session, model)| (session, model, n.id));
+        e.graphic_style = None;
+    }
+    Ok(expanded)
+}
+
+#[cfg(test)]
+mod dot_tests {
+    use super::*;
+
+    // Each probe in these geometry cases represents its own path.
+    fn shows(fill: &DotFill, at: Point, dir: Vec2, half: f64, cap: LineCap, inside: bool, rule: FillRule) -> bool {
+        fill.shows(at, dir, half, (cap, inside), rule, &DotWork::new()).unwrap()
+    }
+
+    #[test]
+    fn mesh_dot_resolves_thin_regions() {
+        for thickness in [1e-20, 1e-24] {
+            let strip = craft_geom::SubPath::polyline(
+                &[Point::new(1e-10, 1e-10), Point::new(2e-10, 2e-10), Point::new(2e-10, 2e-10 + thickness), Point::new(1e-10, 1e-10 + thickness)],
+                true,
+            );
+            for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+                for cap in [LineCap::Round, LineCap::Square] {
+                    let mut path = PathData { subpaths: vec![strip.clone()] };
+                    let fill = DotFill::new(&path, rule);
+                    assert!(shows(&fill, Point::ORIGIN, Vec2::new(1.0, 0.0), 1.0, cap, true, rule), "{thickness}, {cap:?}, {rule:?}");
+                    assert!(!shows(&fill, Point::new(-2.0, -2.0), Vec2::new(1.0, 0.0), 1.0, cap, true, rule));
+                    // The same narrow strip is an unfilled sliver under an outside-aligned cap.
+                    let outer = craft_geom::SubPath::polyline(
+                        &[Point::new(-2.0, -2.0), Point::new(-2.0, 2.0), Point::new(2.0, 2.0), Point::new(2.0, -2.0)],
+                        true,
+                    );
+                    path.subpaths.push(outer);
+                    let fill = DotFill::new(&path, rule);
+                    assert!(shows(&fill, Point::ORIGIN, Vec2::new(1.0, 0.0), 1.0, cap, false, rule), "hole: {thickness}, {cap:?}, {rule:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mesh_dot_bounds_dense_outline_work() {
+        for curved in [false, true] {
+            let mut outline = BezPath::from_svg("M-10 -10H10V10H-10Z").unwrap();
+            for i in 0..48 {
+                let r = 0.2 + f64::from(i) * 0.01;
+                outline.move_to((-r, -r));
+                if curved {
+                    outline.curve_to((0.0, -r * 1.1), (r, -r), (r, r));
+                    outline.curve_to((0.0, r * 1.1), (-r, r), (-r, -r));
+                } else {
+                    outline.line_to((r, -r));
+                    outline.line_to((r, r));
+                    outline.line_to((-r, r));
+                }
+                outline.close_path();
+            }
+            let path = PathData::from_bezpath(&outline);
+            let fill = DotFill::new(&path, FillRule::NonZero);
+            // These internal loops cannot prove paint is absent within the bounded work.
+            // Retain the path rather than allowing expensive analysis to discard its dot.
+            let paint = (LineCap::Square, false);
+            let dir = Vec2::new(1.0, 0.0);
+            let rule = FillRule::NonZero;
+            assert_eq!(fill.shows(Point::ORIGIN, dir, 1.0, paint, rule, &DotWork::new()), Err(DotCheckError::WorkLimit), "curved: {curved}");
+            // Sparse queries still classify a cap clear of every edge without exhaustion.
+            assert!(!shows(&fill, Point::new(5.0, 5.0), Vec2::new(1.0, 0.0), 1.0, LineCap::Square, false, FillRule::NonZero));
+        }
+    }
+
+    #[test]
+    fn mesh_dot_reports_unresolvable_cap_geometry() {
+        let path = PathData::from_bezpath(&BezPath::from_svg("M0 0H10V10H0Z").unwrap());
+        let rule = FillRule::NonZero;
+        let fill = DotFill::new(&path, rule);
+        let dir = Vec2::new(1.0, 0.0);
+        let paint = (LineCap::Square, true);
+        // At this distance the cap is smaller than the spacing of its coordinates.
+        assert_eq!(fill.shows(Point::new(1e18, 1e18), dir, 1.0, paint, rule, &DotWork::new()), Err(DotCheckError::Geometry));
+        assert_eq!(fill.shows(Point::new(50.0, 50.0), dir, 1.0, paint, rule, &DotWork::new()), Ok(false));
+    }
+
+    #[test]
+    fn mesh_dot_reports_fill_edges_collapsed_by_translation() {
+        let corners = [Point::new(-1.0, 1e-20), Point::new(1.0, 1e-20), Point::new(1.0, 2e-20), Point::new(-1.0, 2e-20)];
+        let path = PathData::single(craft_geom::SubPath::polyline(&corners, true));
+        for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+            let fill = DotFill::new(&path, rule);
+            let dir = Vec2::new(1.0, 0.0);
+            let paint = (LineCap::Square, true);
+            assert_eq!(fill.shows(Point::new(0.0, 1.0), dir, 4.0, paint, rule, &DotWork::new()), Err(DotCheckError::Geometry));
+            assert_eq!(fill.shows(Point::new(0.0, 10.0), dir, 4.0, paint, rule, &DotWork::new()), Ok(false));
+            assert_eq!(fill.shows(Point::ORIGIN, dir, 4.0, paint, rule, &DotWork::new()), Ok(true));
+        }
+    }
+
+    #[test]
+    fn mesh_dot_keeps_a_thin_outside_overlap_at_large_coordinates() {
+        let path = PathData::from_bezpath(&BezPath::from_svg("M1048576 0h100v100h-100Z").unwrap());
+        let rule = FillRule::NonZero;
+        let fill = DotFill::new(&path, rule);
+        let at = Point::new(1_048_580.0, 50.0);
+        let dir = Vec2::new(1.0, 0.0);
+        for cap in [LineCap::Square, LineCap::Round] {
+            assert!(shows(&fill, at, dir, 4.00000000001, cap, false, rule));
+            assert!(!shows(&fill, at, dir, 4.0, cap, false, rule));
+            assert!(!shows(&fill, at, dir, 3.9, cap, false, rule));
+            assert_eq!(fill.shows(at, dir, 4.0_f64.next_up(), (cap, false), rule, &DotWork::new()), Err(DotCheckError::Geometry));
+        }
+    }
+
+    #[test]
+    fn mesh_dot_finds_square_crossing_on_a_nearly_quadratic_cubic() {
+        for (offset, crosses) in [(-0.001, true), (0.0, false), (0.001, false)] {
+            let seg = PathSeg::Cubic(craft_geom::kurbo::CubicBez::new(
+                (-3.0, 57.0 + offset - 50.0),
+                (-1.0, 51.0 + offset - 50.0),
+                (1.0, 54.0 + offset - 50.0),
+                (3.0, 66.0 + offset - 50.0),
+            ));
+            let approach = seg.subsegment(0.0..1.0 / 3.0);
+            assert_eq!(cap_interior(approach, 4.0, true).is_some(), crosses, "offset {offset}");
+        }
+    }
+
+    #[test]
+    fn mesh_dot_winding_resolves_a_shallow_cubic_crossing() {
+        let path = BezPath::from_svg("M47 56.999C49 50.999 51 53.999 53 65.999").unwrap();
+        let seg = path.segments().next().unwrap();
+        let edges = DotEdges::build(&mut [DotEdge { bounds: edge_bounds(seg), seg, count: 1 }]);
+        let translate = Affine::translate((-50.0, -50.0));
+        assert_ne!(edges.winding(Point::new(-1.0, 3.9995), translate, &DotWork::new()), 0);
+        assert_eq!(edges.winding(Point::new(-1.0, 3.9985), translate, &DotWork::new()), 0);
+    }
+
+    #[test]
+    fn mesh_dot_recovers_only_reproducible_quadratic_controls() {
+        let quad = QuadBez::new((47.0, 58.0), (50.0, 50.0), (53.0, 58.0));
+        let mut cubic = quad.raise();
+        assert_eq!(restore_quadratic(PathSeg::Cubic(cubic)), PathSeg::Quad(quad));
+        cubic.p1.y += 0.125;
+        let changed = PathSeg::Cubic(cubic);
+        assert_eq!(restore_quadratic(changed), changed);
+    }
+
+    #[test]
+    fn mesh_dot_ignores_exact_curved_retraces() {
+        // Both x controls recovered from the stored cubic round-trip, but they differ
+        // by one representable step when the cubic is reversed.
+        let path = BezPath::from_svg(concat!(
+            "M-1 0C-0.8666666666666667 0.6666666666666666 -0.7 0.6666666666666666 -0.5 0",
+            "C-0.7 0.6666666666666666 -0.8666666666666667 0.6666666666666666 -1 0Z"
+        ))
+        .unwrap();
+        let path = PathData::from_bezpath(&path);
+        for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+            let fill = DotFill::new(&path, rule);
+            for cap in [LineCap::Round, LineCap::Square] {
+                let result = fill.shows(Point::new(-0.75, 0.25), Vec2::new(1.0, 0.0), 0.5, (cap, true), rule, &DotWork::new());
+                assert_eq!(result, Ok(false), "{rule:?}, {cap:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn mesh_dot_reports_curved_crossing_work_limit() {
+        let path = BezPath::from_svg("M-1 0Q0 1 1 0").unwrap();
+        let curve = path.segments().next().unwrap();
+        let work = DotWork::new();
+        let mut times = Vec::new();
+        // The two curves coincide along an interval, so subdivision reaches the pair limit.
+        assert_eq!(edge_crossings(curve, curve.subsegment(0.0..0.75), 2.0, true, &mut times, &work), Err(DotCheckError::WorkLimit));
+        assert_eq!(work.check(), Ok(()));
+    }
+
+    #[test]
+    fn mesh_dot_crossing_fill_regions() {
+        let outline = BezPath::from_svg("M-100 -100H2V100H-100V-100H100V2H-100V-100Z").unwrap();
+        for scale in [1e-6, 1.0, 1e6] {
+            for angle in [0.0, 0.3] {
+                let xf = Affine::rotate(angle) * Affine::scale(scale);
+                let path = PathData::from_bezpath(&outline).transformed(xf);
+                let dir = (xf * Point::new(1.0, 0.0) - xf * Point::ORIGIN) / scale;
+                for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+                    let fill = DotFill::new(&path, rule);
+                    for cap in [LineCap::Round, LineCap::Square] {
+                        assert!(shows(&fill, Point::ORIGIN, dir, 4.0 * scale, cap, false, rule), "{scale}, {angle}, {cap:?}, {rule:?}");
+                        assert!(!shows(&fill, xf * Point::new(-20.0, 20.0), dir, 4.0 * scale, cap, false, rule));
+                        assert!(shows(&fill, xf * Point::new(-20.0, 20.0), dir, 4.0 * scale, cap, true, rule));
+                        assert!(!shows(&fill, xf * Point::new(200.0, 200.0), dir, 4.0 * scale, cap, true, rule));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mesh_dot_at_diagonal_hole_corner() {
+        let outer = craft_geom::SubPath::polyline(
+            &[Point::new(-40.0, -40.0), Point::new(-40.0, 40.0), Point::new(40.0, 40.0), Point::new(40.0, -40.0)],
+            true,
+        );
+        let wedge = craft_geom::SubPath::polyline(&[Point::new(2.0, 2.0), Point::new(20.0, 18.0), Point::new(18.0, 20.0)], true);
+        let path = PathData { subpaths: vec![outer, wedge] };
+        for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+            let fill = DotFill::new(&path, rule);
+            for cap in [LineCap::Round, LineCap::Square] {
+                assert!(shows(&fill, Point::ORIGIN, Vec2::new(1.0, 0.0), 4.0, cap, false, rule), "{cap:?}, {rule:?}");
+                assert!(!shows(&fill, Point::new(-3.0, -3.0), Vec2::new(1.0, 0.0), 4.0, cap, false, rule));
+            }
+        }
+    }
+
+    #[test]
+    fn mesh_dot_ignores_internal_contours() {
+        let mut path = PathData {
+            subpaths: [Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(25.0, 25.0, 75.0, 75.0)]
+                .into_iter()
+                .map(|r| {
+                    craft_geom::SubPath::polyline(
+                        &[Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)],
+                        true,
+                    )
+                })
+                .collect(),
+        };
+        for cap in [LineCap::Square, LineCap::Round] {
+            for dir in [Vec2::new(1.0, 0.0), Vec2::new(0.6, 0.8)] {
+                let fill = DotFill::new(&path, FillRule::NonZero);
+                assert!(!shows(&fill, Point::new(25.0, 50.0), dir, 4.0, cap, false, FillRule::NonZero));
+                assert!(shows(&fill, Point::new(0.0, 50.0), dir, 4.0, cap, false, FillRule::NonZero));
+                let hole = DotFill::new(&path, FillRule::EvenOdd);
+                assert!(shows(&hole, Point::new(25.0, 50.0), dir, 4.0, cap, false, FillRule::EvenOdd));
+            }
+        }
+        path.subpaths = vec![craft_geom::SubPath::polyline(
+            &[Point::new(-1e308, -1e308), Point::new(1e308, -1e308), Point::new(1e308, 1e308), Point::new(-1e308, 1e308)],
+            true,
+        )];
+        let large = DotFill::new(&path, FillRule::NonZero);
+        assert_eq!(
+            large.shows(Point::new(1e308, 1e308), Vec2::new(1.0, 0.0), 1e300, (LineCap::Square, true), FillRule::NonZero, &DotWork::new()),
+            Err(DotCheckError::Geometry)
+        );
+    }
 }
 
 #[cfg(test)]
@@ -869,6 +1858,51 @@ mod tests {
         assert_eq!(expand_meshes(&mut d, &[a, b], both).ok(), Some(2), "exactly enough");
         assert_eq!(saved_size(&d).0 - before_objects, both.objects, "only the new pieces use the budget");
         assert!(d.node(a).is_some_and(|n| matches!(n.kind, NodeKind::Group { .. })));
+    }
+
+    #[test]
+    fn mesh_global_edit_expansion_rolls_back_when_peers_exceed_the_budget() {
+        use std::sync::Arc;
+
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+        let a = run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40}))["id"].as_u64().unwrap();
+        let b = run(&mut s, "shape.rectangle", json!({"x": 100, "y": 10, "width": 40, "height": 40}))["id"].as_u64().unwrap();
+        run(&mut s, "select.set", json!({"ids": [a]}));
+        assert_eq!(run(&mut s, "select.globalEdit", json!({}))["count"], 2);
+        run(&mut s, "object.mesh.create", json!({"rows": 1, "cols": 1}));
+        let (a, b) = (NodeId(a), NodeId(b));
+
+        // Stored graph designs count toward the document's anchor limit. Reuse their art
+        // in memory so the test only allocates two paths to fill the unused budget.
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let model = need(d, &[a]);
+        let peer = need(d, &[b]);
+        assert!(model.anchors > 0 && peer.anchors > 0);
+        let fill = mesh_budget(d).anchors - model.anchors;
+        let block = 1 << 16;
+        for (anchors, copies) in [(block, fill / block), (fill % block, 1)] {
+            let path = PathData::single(craft_geom::SubPath::polyline(&vec![Point::ORIGIN; anchors], false));
+            let art = Arc::new(Node::path(d.alloc_id(), path, vectorcraft_doc::Appearance::default_art()));
+            for _ in 0..copies {
+                let name = format!("Marker {}", d.graph_designs.len());
+                d.graph_designs.push(vectorcraft_doc::GraphDesign { name, art: art.clone() });
+            }
+        }
+        let budget = mesh_budget(d);
+        assert_eq!(budget.anchors, model.anchors, "the selected mesh fits on its own");
+        assert!(budget.objects >= model.objects + peer.objects);
+
+        let before = s.doc().unwrap();
+        let doc = before.doc.clone();
+        let selection = before.selection.clone();
+        let (undo, redo) = (before.history.undo.len(), before.history.redo.len());
+        let error = s.execute("object.mesh.expand", &json!({})).unwrap_err();
+        assert!(error.to_string().contains(TOO_MANY_MESH_PIECES), "{error}");
+        let after = s.doc().unwrap();
+        assert!(Arc::ptr_eq(&after.doc, &doc), "the whole document is restored");
+        assert_eq!(after.selection, selection);
+        assert_eq!((after.history.undo.len(), after.history.redo.len()), (undo, redo));
     }
 
     #[test]

@@ -2,8 +2,8 @@ use super::attributes::ObjectAttributes;
 use super::kind::NodeKind;
 use super::live_shape::LiveShape;
 use super::opacity::OpacityMask;
-use super::{Node, PathData};
-use craft_geom::Point;
+use super::{Node, NodeId, PathData};
+use craft_geom::{Affine, Point};
 
 /// The parts of a [`Node`] that few objects have: kept out of line, so that the nodes without
 /// them stay small ([`Node::extras`]).
@@ -15,6 +15,12 @@ pub struct NodeExtras {
     /// Source inks of an expanded mesh piece that lost its swatch link. Export diagnostics
     /// retain these through geometry changes; documents do not save them.
     pub mesh_ink_sources: crate::PaintSources,
+    /// The shared Global Edit grid token and this mesh's current linear frame.
+    /// Undo snapshots keep them until the grid changes or loses its affine frame. Files omit them.
+    pub mesh_grid: Option<(u64, Affine)>,
+    /// The Global Edit session, its expansion model, and this expanded group's own ID.
+    /// Undo snapshots keep this identity through piece edits. Files omit it.
+    pub expanded_mesh_session: Option<(u64, NodeId, NodeId)>,
     /// Opacity mask (Transparency panel). Its art lives here, outside the layer tree.
     pub mask: Option<Box<OpacityMask>>,
     /// Image Trace object: `{preset, params, view?, split?}` it was traced with (the Image Trace
@@ -160,6 +166,8 @@ pub struct NodeExtras {
 pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     exclude_effect_paint: false,
     mesh_ink_sources: None,
+    mesh_grid: None,
+    expanded_mesh_session: None,
     mask: None,
     trace: None,
     wrap: None,

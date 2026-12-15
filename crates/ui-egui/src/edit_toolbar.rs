@@ -662,8 +662,15 @@ pub(crate) fn pick_layout(app: &mut VectorcraftApp, advanced: bool) -> Result<()
     if crate::custom_toolbars::drawer_target(&app.ui).is_some() {
         app.run("window.editToolbar", json!({ "open": true }))?;
     }
-    app.ui.toolbar_advanced = advanced;
+    set_layout(app, advanced);
     Ok(())
+}
+
+/// The Tools panel takes the Advanced (`advanced`) or Basic toolbar; an open strip torn off it whose group that
+/// toolbar does not have closes ([`crate::toolbar::close_gone_strips`]).
+pub(crate) fn set_layout(app: &mut VectorcraftApp, advanced: bool) {
+    app.ui.toolbar_advanced = advanced;
+    crate::toolbar::close_gone_strips(app, &crate::toolbar::Owner::Tools);
 }
 
 #[cfg(test)]

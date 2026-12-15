@@ -126,10 +126,16 @@ fn apply_moves(s: &mut Session, label: &str, p: &Value, ids: &[NodeId], moves: &
     if moves.iter().all(|(_, dv)| dv.x.abs() <= 1e-9 && dv.y.abs() <= 1e-9) && guides.is_empty() {
         return ok();
     }
-    s.edit(label, |d, _| {
+    s.edit_with_mesh_transforms(label, |d, _, record| {
+        // This includes a selected key object, whose position is already fixed.
+        for &id in ids {
+            record(id, Affine::IDENTITY, sc);
+        }
         for (id, dv) in moves {
             if let Some(n) = d.node_mut(*id) {
-                n.transform(Affine::translate(*dv), sc);
+                let xf = Affine::translate(*dv);
+                n.transform(xf, sc);
+                record(*id, xf, sc);
                 super::pixelgrid::keep_pixel_aligned(n, sc);
             }
             super::pixelgrid::keep_compound_aligned(d, *id, sc);

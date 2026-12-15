@@ -422,12 +422,13 @@ fn move_selected(s: &mut Session, p: &Value, bend: bool) -> Result<Value> {
         .chain(sel.anchors.iter().filter(|(id, set)| st.selection.anchors.get(id) != Some(*set)).map(|(id, _)| *id))
         .collect();
     // Segments that hold their anchors and don't bend, with nothing else to move, change nothing.
-    if held && bends.is_empty() && sel.whole().is_empty() && sel.guides.is_empty() && sel.anchors.values().all(BTreeSet::is_empty) {
+    let whole = sel.whole();
+    if held && bends.is_empty() && whole.is_empty() && sel.guides.is_empty() && sel.anchors.values().all(BTreeSet::is_empty) {
         return ok();
     }
     // Objects selected whole move as objects, and their pattern tiles move with them when
     // `patterns` (default: General › Transform Pattern Tiles) is on.
-    let sc = Scaling { patterns: super::object::transform_patterns(s, p, &sel.whole())?, ..Scaling::default() };
+    let sc = Scaling { patterns: super::object::transform_patterns(s, p, &whole)?, ..Scaling::default() };
     let interpolate = interpolates_handles(s, p, C)?;
     let apply = |doc: &mut Document, live: &mut Selection| -> Result<()> {
         transform_selected(doc, &sel, live, &plain, craft_geom::Affine::translate(d), sc, interpolate)?;
@@ -440,10 +441,15 @@ fn move_selected(s: &mut Session, p: &Value, bend: bool) -> Result<Value> {
     };
     // Anchors and objects selected whole that the pixel-grid snap puts back where they were change
     // nothing, and record no undo step.
-    if sel.guides.is_empty() && snap_undoes(s, sel.anchors.keys().copied().chain(sel.whole()), apply)? {
+    if sel.guides.is_empty() && snap_undoes(s, sel.anchors.keys().copied().chain(whole.iter().copied()), apply)? {
         return ok();
     }
-    s.edit(if bends.is_empty() { "Move" } else { "Reshape" }, apply)?;
+    let transform_mesh = |doc: &Document, id| {
+        let ancestors = doc.ancestry(id)?;
+        whole.iter().any(|id| ancestors.contains(id)).then_some((craft_geom::Affine::translate(d), sc))
+    };
+    let label = if bends.is_empty() { "Move" } else { "Reshape" };
+    s.edit_with_mesh_effect(label, super::globaledit::MeshEffect::Transform(&transform_mesh), apply)?;
     // Transform Again repeats a move that moved something; a drag records it when it commits. A
     // move that held segments' anchors is not one move of the selection.
     let st = s.doc_mut()?;
@@ -517,7 +523,13 @@ pub(crate) fn transform_anchors(
     // As [`transform_selected`] tells a move apart, which moves the guides itself.
     let c = xf.as_coeffs();
     let is_translation = (c[0] - 1.0).abs() < 1e-9 && c[1].abs() < 1e-9 && c[2].abs() < 1e-9 && (c[3] - 1.0).abs() < 1e-9;
-    let ((guides, snapped), refreshed) = s.edit_reporting_snap(label, |doc, live| {
+    let whole = sel.whole();
+    let transform_mesh = |doc: &Document, id| {
+        let ancestors = doc.ancestry(id)?;
+        whole.iter().any(|id| ancestors.contains(id)).then_some((xf, sc))
+    };
+    let mesh_effect = super::globaledit::MeshEffect::Transform(&transform_mesh);
+    let ((guides, snapped), refreshed) = s.edit_reporting_snap(label, mesh_effect, |doc, live| {
         let snapped = transform_selected(doc, &sel, live, &BTreeSet::new(), xf, sc, interpolate)?;
         let guides = if is_translation { vec![] } else { doc.transform_ruler_guides(live, xf, angled) };
         Ok((guides, snapped))
