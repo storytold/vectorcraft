@@ -186,3 +186,35 @@ fn a_replayed_arc_without_ease_ends_draws_as_before() {
     let id = NodeId(s.replay("shape.arc", &p).unwrap()["id"].as_u64().unwrap());
     assert_eq!(subpath(&s, id), plain);
 }
+
+/// The commands an `action.batch` call hands in run as new commands: an arc step without
+/// `easeEnds` follows the preference, one with it keeps it, and an invalid value fails the step.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_batched_arc_follows_the_preference_and_its_ease_ends() {
+    let p = json!({"x1": 100, "y1": 100, "x2": 105, "y2": 290, "slope": 50});
+    let mut s = session();
+    s.execute("dataset.new", &json!({"name": "One"})).unwrap();
+    let plain = arc(&mut s, &p);
+    ease(&mut s, true);
+    let eased = arc(&mut s, &p);
+    let batch = s
+        .execute(
+            "action.batch",
+            &json!({"source": "datasets", "commands": [
+                {"command": "shape.arc", "params": p},
+                {"command": "shape.arc", "params": with(&p, "easeEnds", json!(false))}
+            ]}),
+        )
+        .unwrap();
+    assert_eq!(batch["failed"], 0, "{batch}");
+    let results = &batch["processed"][0]["result"]["results"];
+    let batched = |i: usize| subpath(&s, NodeId(results[i]["id"].as_u64().unwrap()));
+    assert_eq!(batched(0), eased);
+    assert_eq!(batched(1), plain);
+
+    let invalid = s
+        .execute("action.batch", &json!({"source": "datasets", "commands": [{"command": "shape.arc", "params": with(&p, "easeEnds", Value::Null)}]}))
+        .unwrap();
+    assert!(invalid["processed"][0]["error"].as_str().unwrap_or_default().contains("`easeEnds` must be true or false"), "{invalid}");
+}
