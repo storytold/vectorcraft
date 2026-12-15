@@ -12,7 +12,7 @@ use vectorcraft_doc::{
 };
 use vectorcraft_render::effects::{
     draws_effects,
-    stroke::{line_outline, round_cap_support},
+    stroke::{is_plain, line_outline, round_cap_support},
 };
 
 use super::DEFAULT_CUT_STROKE_WIDTH;
@@ -26,12 +26,21 @@ const SVG_COORDINATE_TOLERANCE: f64 = 0.002;
 /// How far rounding a matrix's coefficients to three decimals can move a point, as a fraction of
 /// its distance from the matrix's origin.
 const SVG_COEFFICIENT_TOLERANCE: f64 = 0.001;
+/// How far SVG export can move a stroke's edge at three decimals: up to 0.00071 pt for a point
+/// rounded on both axes and 0.00025 pt for half a rounded width, plus [`OUTLINE_TOL`].
+const SVG_EDGE_TOLERANCE: f64 = 0.0011;
+/// Two points at most this far apart on both axes can share their rounded SVG coordinates.
+const SVG_POINT_SPACING: f64 = 0.001;
+/// SVG writes some strokes as outlines. The two edges of an outline wider than this stay apart
+/// at any angle, since it exceeds the diagonal of the rounding grid.
+const SVG_OUTLINE_WIDTH: f64 = 0.0015;
 // Bound geometry and paint checks per layout. The command tries at most two layouts.
 const MAX_PAINT_CHECKS: usize = 262_144;
 const COMPLEX_PAINT: &str = "the stroke coverage is too complex to check the bridges";
 const CAPS_CLOSE: &str = "the stroke caps can close a painted bridge";
 const CAP_TOUCHES_BODY: &str = "a stroke cap touches the neighboring stroke across a bridge";
 const STROKE_COVERS_GAP: &str = "a retained stroke covers the center of a painted bridge";
+const CUT_TOO_SHORT: &str = "a cut between bridges is too short for SVG export to keep";
 const BRIDGE_LIMIT: &str = "use between 1 and 512 bridges per contour";
 
 pub(super) struct StrokeEnd<'a> {
@@ -113,10 +122,16 @@ pub(super) fn exported_opacity(opacity: f32) -> f64 {
     svg_number(f64::from(opacity), 3)
 }
 
-/// Whether SVG export keeps the opacity of a stroke row above zero. A row that fails can still
-/// draw on the canvas.
+/// Whether SVG export keeps both the opacity and the width of a stroke row above zero. A row that
+/// fails can still draw on the canvas.
 pub(super) fn stroke_exports(stroke: &StrokeLayer) -> bool {
-    exported_opacity(stroke.opacity) > 0.0
+    let keeps_width = if is_plain(stroke) {
+        svg_number(stroke.width, 3) > 0.0
+    } else {
+        let (left, right) = stroke.profile.as_ref().map_or((1.0, 1.0), |profile| profile.at(0.0));
+        stroke.width * left.max(0.0).midpoint(right.max(0.0)) > SVG_OUTLINE_WIDTH
+    };
+    exported_opacity(stroke.opacity) > 0.0 && keeps_width
 }
 
 fn svg_number(value: f64, decimals: u8) -> f64 {
@@ -439,13 +454,15 @@ impl StrokeEnd<'_> {
         Cap { style: self.cap, outward, side: Vec2::new(outward.y, -outward.x), first, last }
     }
 
+    /// The stroke body, widened to hold the edges and mitered joins that SVG's rounded numbers give.
     fn body_style(&self) -> StrokeLayer {
-        let mut stroke = StrokeLayer::new(Paint::None, self.left * 2.0);
+        let (left, right) = (self.left + SVG_EDGE_TOLERANCE, self.right + SVG_EDGE_TOLERANCE);
+        let mut stroke = StrokeLayer::new(Paint::None, left * 2.0);
         stroke.join = self.join;
-        stroke.miter_limit = self.miter_limit;
+        stroke.miter_limit = self.miter_limit + SVG_EDGE_TOLERANCE;
         if self.profiled {
             stroke.width = 2.0;
-            stroke.profile = Some(WidthProfile { points: vec![(0.0, self.left, self.right)] });
+            stroke.profile = Some(WidthProfile { points: vec![(0.0, left, right)] });
         }
         stroke
     }
@@ -462,7 +479,7 @@ struct Cap {
 impl Cap {
     fn nearby_bounds(&self, endpoint: Point) -> Rect {
         // A square cap's half-diagonal bounds the reach of all supported cap styles.
-        let radius = self.first.max(self.last).hypot(self.first.midpoint(self.last)) + ACCURACY;
+        let radius = self.first.max(self.last).hypot(self.first.midpoint(self.last)) + SVG_EDGE_TOLERANCE + ACCURACY;
         Rect::new(endpoint.x - radius, endpoint.y - radius, endpoint.x + radius, endpoint.y + radius)
     }
 
@@ -480,19 +497,20 @@ impl Cap {
 /// Search for a separating axis with the Gilbert–Johnson–Keerthi algorithm. The difference of
 /// two convex shapes contains the origin exactly when they touch or overlap. Each shape's origin
 /// lies on or inside it, so the displacement between the origins gives the first simplex vertex.
-fn convex_shapes_touch(gap: Vec2, support_difference: impl Fn(Vec2) -> Vec2) -> bool {
+/// Shapes no farther apart than `clearance` count as touching.
+fn convex_shapes_touch(gap: Vec2, clearance: f64, support_difference: impl Fn(Vec2) -> Vec2) -> bool {
     let mut edge = [-gap; 2];
     let mut closest = -gap;
     // Try the direction between the two origins first. If it cannot separate the shapes,
     // the closest point on the current simplex gives the next direction to try.
     for _ in 0..64 {
         let distance = closest.hypot();
-        if distance <= ACCURACY {
+        if distance <= clearance {
             return true;
         }
         let toward = -closest / distance;
         let point = support_difference(toward) - gap;
-        if point.dot(toward) < -ACCURACY {
+        if point.dot(toward) < -clearance {
             return false;
         }
         let [a, b] = edge;
@@ -513,7 +531,7 @@ fn convex_shapes_touch(gap: Vec2, support_difference: impl Fn(Vec2) -> Vec2) -> 
             .min_by(|(_, a), (_, b)| a.hypot2().total_cmp(&b.hypot2()))
             .unwrap_or_default();
     }
-    // A near-tangent pair can converge slowly. Require a separation larger than the cut tolerance.
+    // A near-tangent pair can converge slowly. Require a separation larger than the clearance.
     true
 }
 
@@ -706,6 +724,13 @@ fn validate_painted_gaps(
             Some(RetainedSpan { path: BezPath::from_vec(elements.to_vec()), first, last })
         })
         .collect();
+    // SVG can write every point of a shorter span at one place, which paints nothing with butt caps.
+    if spans.iter().any(|span| {
+        let bounds = kurbo::Shape::bounding_box(&span.path);
+        bounds.width().max(bounds.height()) <= SVG_POINT_SPACING
+    }) {
+        return Err(CUT_TOO_SHORT);
+    }
     checks.spend(spans.len().saturating_mul(caps.len().saturating_pow(2)))?;
     let bodies = stroke_bodies(strokes);
     // Each body needs at least one check at both ends of every gap.
@@ -719,7 +744,9 @@ fn validate_painted_gaps(
         let gap = after.first.start() - before.last.end();
         let before_caps: Vec<_> = caps.iter().map(|(stroke, _)| stroke.cap(tangent(&before.last, 1.0), false)).collect();
         let after_caps: Vec<_> = caps.iter().map(|(stroke, _)| stroke.cap(-tangent(&after.first, 0.0), true)).collect();
-        if before_caps.iter().any(|a| after_caps.iter().any(|b| convex_shapes_touch(gap, |d| a.support(d) - b.support(-d)))) {
+        // SVG rounds the ends on both sides of the gap.
+        let clearance = 2.0 * SVG_EDGE_TOLERANCE;
+        if before_caps.iter().any(|a| after_caps.iter().any(|b| convex_shapes_touch(gap, clearance, |d| a.support(d) - b.support(-d)))) {
             return Err(CAPS_CLOSE);
         }
         if !covered {
@@ -752,7 +779,7 @@ fn caps_cover_center(
         let candidates = centers.candidates(bounds);
         checks.spend(candidates.len())?;
         for &center in candidates.iter().filter(|p| bounds.contains(**p)) {
-            if convex_shapes_touch(center - endpoint, |d| cap.support(d)) && paint.paints_center(center, checks)? {
+            if convex_shapes_touch(center - endpoint, SVG_EDGE_TOLERANCE, |d| cap.support(d)) && paint.paints_center(center, checks)? {
                 return Ok(true);
             }
         }
@@ -832,7 +859,8 @@ fn cap_touches_curve(endpoint: Point, cap: &Cap, segment: PathSeg, checks: &mut 
         PathSeg::Cubic(cubic) => [cubic.p0, cubic.p1, cubic.p2, cubic.p3],
     }
     .map(|p| p - start);
-    let touches = convex_shapes_touch(start - endpoint, |d| {
+    // The body outline already holds its own rounding.
+    let touches = convex_shapes_touch(start - endpoint, SVG_EDGE_TOLERANCE, |d| {
         let offset = controls.into_iter().min_by(|a, b| a.dot(d).total_cmp(&b.dot(d))).unwrap_or_default();
         cap.support(d) - offset
     });
@@ -918,7 +946,7 @@ impl Bridges {
         let extremes = extreme_centers(&segments, total, count);
         let centers = self.subdivide_extremes(&extremes, total, count, roundoff)?;
         match self.cut_at_centers(&segments, total, &centers, stroke_ends) {
-            Err(CAPS_CLOSE | CAP_TOUCHES_BODY | STROKE_COVERS_GAP | COMPLEX_PAINT) if centers.len() > extremes.len() => {
+            Err(CAPS_CLOSE | CAP_TOUCHES_BODY | STROKE_COVERS_GAP | CUT_TOO_SHORT | COMPLEX_PAINT) if centers.len() > extremes.len() => {
                 // Midpoints can move a bridge off a corner or cut away geometry that made the
                 // first layout too complex to validate. Each layout has its own paint budget.
                 let centers = self.midpoint_centers(extremes, total, count, roundoff)?;

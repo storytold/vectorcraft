@@ -540,20 +540,12 @@ fn cut_bridges_with_an_extreme_count_leave_room_for_the_cuts() {
 fn cut_bridges_respect_micropoint_spacing_maxima() {
     use craft_geom::kurbo::{BezPath, ParamCurveArclen as _};
 
+    let square = PathData::from_bezpath(&BezPath::from_svg("M0 0H0.00001V0.00001H0Z").unwrap());
     for (placement, expected_count) in [("even", 10), ("extremes", 12)] {
-        let (mut s, cut) = setup();
-        let cut = NodeId(cut);
-        s.edit("Use a tiny cut contour", |doc, _| {
-            let square = BezPath::from_svg("M0 0H0.00001V0.00001H0Z").unwrap();
-            let node = doc.node_mut(cut).unwrap();
-            *node.path_data_mut().unwrap() = PathData::from_bezpath(&square);
-            node.appearance.stroke_mut().unwrap().width = 0.1e-6;
-            Ok(())
-        })
-        .unwrap();
         let (spacing, width) = (4.1e-6, 1.9e-6);
-        s.execute(CMD, &json!({"bridges": {"spacing": spacing, "width": width, "placement": placement}})).unwrap();
-        let path = s.doc().unwrap().doc.node(cut).unwrap().path_data().unwrap();
+        // Stroke checks refuse gaps this small, so measure the spacing without a stroke.
+        let bridges = bridges::Bridges { width, frequency: bridges::Frequency::Spacing(spacing), at_extremes: placement == "extremes" };
+        let path = bridges.cut(&square, &[]).unwrap();
         assert_eq!(path.subpaths.len(), expected_count, "{placement}");
         for span in &path.subpaths {
             let length: f64 = PathData::single(span.clone()).to_bezpath().segments().map(|seg| seg.arclen(1e-12)).sum();
@@ -1126,6 +1118,62 @@ fn cut_bridges_reject_stroke_bodies_covering_the_gap_center() {
 }
 
 #[test]
+fn cut_bridges_stay_clear_after_svg_rounds_the_geometry() {
+    use craft_geom::kurbo::BezPath;
+    use vectorcraft_doc::{LineCap, LineJoin};
+
+    let butt = |width| StrokeLayer { cap: LineCap::Butt, join: LineJoin::Miter, ..StrokeLayer::new(Paint::solid(Color::BLACK), width) };
+    let square = |width| StrokeLayer { cap: LineCap::Square, ..butt(width) };
+    let mitered = |miter_limit| StrokeLayer { miter_limit, ..butt(3.0) };
+    let wide = "M0 0H50V30H0Z";
+    let hairpin = "M8 30H0V0H1V20H10V30Z";
+    let step = "M-10 8V0H-0.5V-2H0V10H-10Z";
+    // The inner tip's miter ratio is 2.04964. A limit of 2.0496 bevels it on the canvas, but SVG
+    // writes the limit as 2.05, and the miter then covers the gap center at (25, 0).
+    let tip = "M0 0H50V30H40.65L25 2L9.35 30H0Z";
+    let top = |width| json!({"count": 1, "width": width, "placement": "extremes"});
+    let even = |count, width| json!({"count": count, "width": width});
+    for (case, contour, stroke, bridges, refusal) in [
+        ("body at the gap center", "M0 .00051H50V1.50149H0Z", butt(3.0016), top(10.0), Some("covers the center")),
+        ("body clear of the gap center", "M0 .00051H50V1.50449H0Z", butt(3.0016), top(10.0), None),
+        ("miter at the gap center", tip, mitered(2.0496), top(10.0), Some("covers the center")),
+        ("bevel clear of the gap center", tip, mitered(2.04), top(10.0), None),
+        ("cap at the gap center", step, square(1.999), even(1, 10.0), Some("covers the center")),
+        ("cap clear of the gap center", step, square(1.99), even(1, 10.0), None),
+        ("cap at the neighboring body", hairpin, butt(0.999), even(1, 10.0), Some("neighboring stroke")),
+        ("cap clear of the neighboring body", hairpin, butt(0.99), even(1, 10.0), None),
+        ("endpoints that round together", wide, butt(1.0), top(0.0002), Some("the stroke caps can close")),
+        ("endpoints that stay apart", wide, butt(1.0), top(0.003), None),
+        ("facing caps that round together", wide, square(2.249), top(2.25), Some("the stroke caps can close")),
+        ("facing caps that stay apart", wide, square(2.247), top(2.25), None),
+        ("a cut that rounds to a point", wide, butt(1.0), even(4, 39.9995), Some("too short")),
+        ("a short cut that stays open", wide, butt(1.0), even(4, 39.99), None),
+    ] {
+        let (mut s, cut) = setup();
+        let cut = NodeId(cut);
+        s.edit("Set the cut contour and stroke", |doc, _| {
+            let node = doc.node_mut(cut).unwrap();
+            *node.path_data_mut().unwrap() = PathData::from_bezpath(&BezPath::from_svg(contour).unwrap());
+            node.appearance.items = vec![AppearanceItem::Stroke(stroke.clone())];
+            Ok(())
+        })
+        .unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let steps = undo_steps(&s);
+        let result = s.execute(CMD, &json!({"bridges": bridges}));
+        if let Some(refusal) = refusal {
+            let err = result.expect_err(case).to_string();
+            assert!(err.contains(refusal), "{case}: {err}");
+            assert_eq!(s.doc().unwrap().doc, before, "{case}");
+            assert_eq!(undo_steps(&s), steps, "{case}");
+        } else {
+            result.unwrap_or_else(|err| panic!("{case}: {err}"));
+            assert!(s.doc().unwrap().doc.node(cut).unwrap().path_data().unwrap().subpaths.iter().all(|span| !span.closed), "{case}");
+        }
+    }
+}
+
+#[test]
 fn cut_bridges_refuse_protected_source_containers_before_grouping() {
     for command in ["object.clippingMask.make", "object.compoundShape.make"] {
         let (mut s, cut) = setup();
@@ -1580,7 +1628,7 @@ fn cut_bridges_verify_gradient_paint_on_each_retained_span() {
 #[test]
 fn cut_bridges_fall_back_when_svg_writes_the_cut_paint_as_clear() {
     use vectorcraft_color::{Gradient, GradientPaint, GradientSpread, GradientStop};
-    use vectorcraft_doc::StrokeGradientMode;
+    use vectorcraft_doc::{StrokeGradientMode, WidthProfile};
 
     let faint = |opacity: f32| {
         let mut gradient = GradientPaint::new(Gradient {
@@ -1606,10 +1654,12 @@ fn cut_bridges_fall_back_when_svg_writes_the_cut_paint_as_clear() {
     };
     let solid = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
     let across = |paint| StrokeLayer { gradient_mode: StrokeGradientMode::Across, ..StrokeLayer::new(paint, 1.0) };
+    // A 1 pt row that paints 0.0005 pt on the left and half of `right` on the other side.
+    let profiled = |right| StrokeLayer { profile: Some(WidthProfile { points: vec![(0.0, 0.001, right)] }), ..solid.clone() };
     // SVG keeps three decimals of opacity, so 0.00001 is written as 0 and 0.01 stays visible.
     let cases = [
         ("solid row", StrokeLayer { opacity: 0.00001, ..solid.clone() }, true),
-        ("solid row", StrokeLayer { opacity: 0.01, ..solid }, false),
+        ("solid row", StrokeLayer { opacity: 0.01, ..solid.clone() }, false),
         ("gradient stops", StrokeLayer::new(faint(0.00001), 1.0), true),
         ("gradient stops", StrokeLayer::new(faint(0.01), 1.0), false),
         ("gradient stripe", StrokeLayer::new(stripe(0.50001, 0.00001, 1), 1.0), true),
@@ -1619,6 +1669,14 @@ fn cut_bridges_fall_back_when_svg_writes_the_cut_paint_as_clear() {
         ("stripe across", across(stripe(0.4, 0.1, 1)), false),
         ("repeated stripe across", across(stripe(0.496, 0.004, 100)), true),
         ("repeated stripe across", across(stripe(0.4, 0.1, 100)), false),
+        // SVG writes a plain stroke's width with three decimals, and the others as outlines whose
+        // edges can round together.
+        ("thin row", StrokeLayer::new(Paint::solid(Color::BLACK), 0.0004), true),
+        ("thin row", StrokeLayer::new(Paint::solid(Color::BLACK), 0.001), false),
+        ("thin across", StrokeLayer { width: 0.001, ..across(faint(1.0)) }, true),
+        ("thin across", StrokeLayer { width: 0.002, ..across(faint(1.0)) }, false),
+        ("thin profile", profiled(0.0), true),
+        ("thin profile", profiled(0.003), false),
     ];
     for (case, stroke, fallback) in cases {
         let (mut s, cut) = setup();
@@ -1790,8 +1848,9 @@ fn cut_bridges_allow_for_svg_coordinate_rounding_at_the_gap_center() {
 fn cut_bridges_use_the_requested_cut_color_when_its_row_exports_clear() {
     let opaque = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
     let faint = StrokeLayer { opacity: 0.0004, ..opaque.clone() };
-    // The topmost stroke is faint, alone or above one that SVG shows.
-    for strokes in [vec![faint.clone()], vec![opaque, faint]] {
+    let thin = StrokeLayer { width: 0.0004, ..opaque.clone() };
+    // The topmost stroke is faint or thin, alone or above one that SVG shows.
+    for strokes in [vec![faint.clone()], vec![opaque.clone(), faint], vec![thin.clone()], vec![opaque, thin]] {
         let (mut s, cut) = setup();
         s.edit("Set a topmost stroke that SVG writes as clear", |doc, _| {
             doc.add_layer(Some("Die Cut"));

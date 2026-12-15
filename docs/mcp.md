@@ -11694,8 +11694,8 @@ Specify a single closed cut path with `cutId`, or select it on its own. The comm
 fills. Without `cutStroke`, if neither the cut nor its final containers supply a stroke that paints in export, the
 command uses the topmost drawn fill's paint for a new stroke, or black if none is usable. It skips plain strokes with
 no painted reach, fully transparent gradients, missing patterns, and tiles that are empty or contain only hidden,
-transparent, or unpainted art. With `cutStroke`, the command adds a 1 pt stroke in that color when SVG writes the
-opacity of the stroke it would recolor as zero. The gray canvas placeholder for a missing pattern still counts in gap
+transparent, or unpainted art. With `cutStroke`, the command adds a 1 pt stroke in that color when the stroke it
+would recolor supplies no visible opacity or width in SVG. The gray canvas placeholder for a missing pattern still counts in gap
 coverage. A gradient used for the new stroke must already have a fixed placement. Drawn strokes must be centered and
 undashed, with constant width. Brushes can draw their own artwork and are refused. The command rejects caps that touch each
 other or the neighboring stroke across a gap, as well as stroke bodies and projecting caps that paint a gap's center.
@@ -11705,12 +11705,15 @@ cut layer. For placed linear and radial gradients with Classic interpolation tha
 the center check can account for transparent stops. The command checks stroke geometry for gradients that
 may be rasterized because raster sampling can paint across a transparent point. When vector gradients with
 transparent stops supply the only candidate paint, the command samples points along each retained contour.
-SVG export writes opacity with three decimals, stop offsets with four, and coordinates with three by default. A
-stroke row whose opacity rounds to zero supplies no cut paint, and neither does a gradient whose rounded stops
-leave no range of offsets painted. A gap center counts as clear only when the gradient is clear there both in the
-document and wherever the rounded SVG values can move it. The command refuses a cut that is hidden or fully
-transparent, or whose final containers are, after grouping or on the cut layer. The stroke width and gap clearance
-checks use the document's own values, so export with more `decimals` when a stroke, gap or clearance is below 0.002 pt.
+SVG export writes opacity with three decimals, stop offsets with four, and coordinates and stroke widths with three
+by default. A stroke row whose opacity or width rounds to zero supplies no cut paint, and neither does a gradient
+whose rounded stops leave no range of offsets painted. A stroke with a width profile or a gradient along or across
+it, which SVG writes as an outline, needs a painted width above 0.0015 pt. A gap center counts as clear only when the
+gradient is clear there both in the document and wherever the rounded SVG values can move it. The gap checks allow
+0.0011 pt of rounding for each stroke edge, so stroke ends that face each other need more than 0.0022 pt between them.
+A bridge layout that leaves a cut no longer than 0.001 pt on either axis is refused. An SVG export with fewer than
+three `decimals` can still close a narrow gap. The command refuses a cut that is hidden or fully
+transparent, or whose final containers are, after grouping or on the cut layer.
 If the only strokes use painted patterns, freeform gradients, or rasterized gradients whose alpha may round
 to zero, the command adds a fallback stroke. If the topmost drawn fill chosen for that stroke is a painted pattern,
 a freeform gradient, or a rasterized gradient whose alpha may round to zero, the command is refused because it
