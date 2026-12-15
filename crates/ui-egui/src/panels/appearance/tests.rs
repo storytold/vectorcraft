@@ -1268,6 +1268,34 @@ fn row_edits_follow_the_listed_object_when_it_paints_above_the_others() {
     }
 }
 
+#[test]
+fn deleting_the_displayed_fill_targets_the_selected_group_when_its_child_was_selected_first() {
+    let mut app = app_with_a_selected_rectangle();
+    let child = node(&app).id;
+    let group = NodeId(app.run("object.group", json!({})).unwrap()["id"].as_u64().unwrap());
+    app.run("appearance.addStroke", json!({"id": group.0})).unwrap();
+    app.run("appearance.addFill", json!({"id": group.0})).unwrap();
+    app.run("appearance.setItem", json!({"id": group.0, "index": 0, "color": "#008800", "weight": 7})).unwrap();
+    app.run("appearance.setItem", json!({"id": group.0, "index": 1, "color": "#aa0000"})).unwrap();
+    app.run("appearance.setItem", json!({"id": child.0, "index": 0, "color": "#aa0000"})).unwrap();
+    app.run("select.set", json!({"ids": [child.0]})).unwrap();
+    app.run("select.add", json!({"ids": [group.0]})).unwrap();
+    let st = app.session.active().unwrap();
+    assert_eq!(st.selection.subjects(), &[child, group]);
+    let child_appearance = st.doc.node(child).unwrap().appearance.clone();
+
+    let mut panel = Panel::new(app, show);
+    panel.click("Fill");
+    panel.click("Delete Selected Item");
+
+    let app = panel.app();
+    let st = app.session.active().unwrap();
+    let remaining: Vec<_> = st.doc.node(group).unwrap().appearance.items.iter().map(|item| item.is_fill()).collect();
+    assert_eq!(remaining, vec![false], "deleting the displayed Fill must leave only the group's Stroke");
+    assert_eq!(st.doc.node(child).unwrap().appearance, child_appearance);
+    assert!(panel.shows("Contents"), "the selected group's stack includes its Contents row");
+}
+
 /// The effects of the selected objects, by object.
 fn effects_of_selection(app: &VectorcraftApp) -> Vec<Vec<Effect>> {
     let st = app.session.active().unwrap();
