@@ -8,6 +8,24 @@ use craft::ui::rails::ToolTips as _;
 
 use super::*;
 
+#[test]
+fn saved_slot_keys_keep_their_order_when_circle_moves() {
+    assert_eq!(
+        ["circle", "curvatureCircle", "polygon", "paintbrush"].map(slot_id),
+        ["ellipse", "circle", "curvatureCircle", "flare"].map(|tool| slot_id(tool) + 1)
+    );
+}
+
+#[test]
+fn a_custom_polygon_slot_keeps_its_saved_star_selection() {
+    let tools = ["polygon", "star"];
+    let mut bar: CustomToolbar = serde_json::from_value(json!({"id": 1, "name": "Shapes", "slots": [tools]})).unwrap();
+    // In the saved order, Polygon, Star and Flare came directly before Paintbrush.
+    let saved_polygon = slot_id("paintbrush") - SlotId::try_from(["polygon", "star", "flare"].len()).unwrap();
+    bar.last_used.set(saved_polygon, "star".into());
+    assert_eq!(crate::custom_toolbars::shown_tool(&bar, "selection", &tools), Some("star"));
+}
+
 /// A fresh app with a document `width` by `height` points.
 fn app_with(width: u32, height: u32) -> VectorcraftApp {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
@@ -688,6 +706,23 @@ fn the_columns_command_toggles_or_sets_the_toolbar_columns() {
 /// The Tools group of `first`'s strip panel, with the rect of its floating window.
 fn strip_rect(app: &VectorcraftApp, first: &str) -> Option<egui::Rect> {
     crate::panel_docking::layout_of(&app.ui).location(&strip_id(&Owner::Tools, first)).ok()?.floating
+}
+
+#[test]
+fn showing_tools_keeps_an_already_open_strip_floating() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let owner = Owner::Tools;
+    let strip = strip_id(&owner, "circle");
+    app.run("window.floatTools", json!({"tool": "circle", "floating": true})).unwrap();
+    app.run("window.panel.dock", json!({"panel": strip, "side": "start"})).unwrap();
+    app.run("window.panel.float", json!({"panel": strip})).unwrap();
+    app.ui.strips_hidden_with.insert(owner.panel(), vec![strip]);
+    let rect = strip_rect(&app, "circle").expect("the Circle strip floats before Tools is shown");
+
+    strips_follow(&mut app, &owner, true);
+
+    assert_eq!(strip_rect(&app, "circle"), Some(rect));
+    assert!(!app.ui.strips_hidden_with.contains_key(&owner.panel()));
 }
 
 #[test]
