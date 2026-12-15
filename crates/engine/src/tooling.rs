@@ -135,6 +135,8 @@ pub enum UiRequest {
     /// A message for the status bar: the `warning` of a command the tool ran (Liquify skipping
     /// type under the brush).
     Status(String),
+    /// Clear the status bar when it still shows this message (the tool's [`Action::ClearStatus`]).
+    ClearStatus(String),
     /// Place a file with these `file.place` params: a click or drag of the place cursor, when
     /// [`Session::place_cursor_requests`] is set.
     Place(Value),
@@ -860,7 +862,7 @@ impl Session {
             }
             match result {
                 Ok(asks) => {
-                    let stop = asks.iter().any(|a| !matches!(a, UiRequest::Status(_)));
+                    let stop = asks.iter().any(|a| !matches!(a, UiRequest::Status(_) | UiRequest::ClearStatus(_)));
                     ui.extend(asks);
                     if stop || self.tool_edit_pending() {
                         break;
@@ -2263,6 +2265,7 @@ impl Session {
                 Action::Panel(panel) => ui.push(UiRequest::Panel(panel)),
                 Action::SwitchTool(t) => ui.push(UiRequest::SwitchTool(t)),
                 Action::Status(msg) => ui.push(UiRequest::Status(msg)),
+                Action::ClearStatus(msg) => ui.push(UiRequest::ClearStatus(msg)),
                 Action::Notify(what) => {
                     let view = self.last_view;
                     self.with_tool_cx(view, |t, cx| t.notify(cx, &what));
