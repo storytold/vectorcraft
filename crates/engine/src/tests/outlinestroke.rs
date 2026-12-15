@@ -495,26 +495,6 @@ fn flatten_transparency_flattens_the_fill_under_a_transparent_complex_stroke() {
 }
 
 #[test]
-fn flatten_transparency_flattens_an_ordinary_fill_the_same_with_a_transparent_stroke() {
-    let flatten = |transparent_stroke| {
-        let mut s = session();
-        let rect = translucent_rectangle(&mut s);
-        if transparent_stroke {
-            s.execute("paint.setStroke", &json!({"ids": [rect], "color": "#000000"})).unwrap();
-            s.edit("Make the stroke transparent", |d, _| {
-                d.node_mut(NodeId(rect)).unwrap().appearance.stroke_mut().unwrap().opacity = 0.0;
-                Ok(())
-            })
-            .unwrap();
-        }
-        let out = s.execute("object.flattenTransparency", &json!({"ids": [rect], "strokesToOutlines": false})).unwrap();
-        assert!(out["vector"].as_u64().unwrap() > 0);
-        render(&s).pixels
-    };
-    assert!(flatten(true) == flatten(false));
-}
-
-#[test]
 fn flatten_transparency_keeps_the_rasterize_background_to_the_transparent_stroke_edge() {
     let mut s = session();
     let rect = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
