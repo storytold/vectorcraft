@@ -1230,3 +1230,39 @@ fn mark_text_reader_round_trip_dots() {
     let Some(t) = mark_text("شنطة") else { return };
     assert_eq!(texts(&import_as(&pdf(&doc(vec![t]), false).bytes, TextAs::Text)), ["شنطة"]);
 }
+
+/// Type whose characters have no paint, styled by one solid fill under one solid stroke, is
+/// written as its own text, filled then stroked (rendering mode 2), not as outlines with invisible
+/// text: a PDF editor that changes the text changes what shows (#9311). The stroke keeps its
+/// weight through the type's scale. A stroke under the fill paints differently from text that is
+/// filled then stroked, so that stays as it was.
+#[test]
+fn type_styled_by_a_fill_under_a_stroke_is_written_as_filled_and_stroked_text() {
+    use vectorcraft_doc::{AppearanceItem, FillLayer, StrokeLayer};
+    let styled = |stroke_on_top: bool| {
+        let mut t = TextObject::point(Point::new(20.0, 60.0), "Styled", CharStyle { fill: Paint::None, ..style(12.0) });
+        t.xf *= Affine::scale(2.0);
+        let mut d = doc(vec![t]);
+        let id = d.layers[0].children().unwrap()[0].id;
+        let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(1.0, 0.7, 0.2))));
+        let stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::rgb(0.9, 0.3, 0.1)), 3.0));
+        d.node_mut(id).unwrap().appearance.items = if stroke_on_top { vec![fill, stroke] } else { vec![stroke, fill] };
+        d
+    };
+    let ops = |d: &Document| String::from_utf8_lossy(&pdf(d, false).bytes).split_whitespace().collect::<Vec<_>>().join(" ");
+    let d = styled(true);
+    let written = ops(&d);
+    assert!(written.contains("2 Tr") && !written.contains("3 Tr"), "filled and stroked text, no invisible copy");
+    let back = import_as(&pdf(&d, false).bytes, TextAs::Text);
+    assert_eq!(texts(&back), ["Styled"]);
+    let mut weights = vec![];
+    back.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            let scale = t.xf.determinant().abs().sqrt();
+            weights.extend(t.runs.iter().filter(|r| !r.style.fill.is_none() && r.style.has_stroke()).map(|r| r.style.stroke_width * scale));
+        }
+    });
+    assert!(!weights.is_empty() && weights.iter().all(|w| (w - 3.0).abs() < 0.05), "the stroke's weight on the page: {weights:?}");
+    let under = ops(&styled(false));
+    assert!(!under.contains("2 Tr") && under.contains("3 Tr"), "a stroke under the fill stays outlines with invisible text");
+}
