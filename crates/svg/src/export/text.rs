@@ -249,9 +249,9 @@ impl Writer<'_> {
             let d = self.path_d(&pd, self.xf);
             let suppressed = std::mem::replace(&mut self.suppress_identity, true);
             // Character strokes are outlined in text space before the instance transforms them.
-            let saved_stroke_xf = std::mem::replace(&mut self.stroke_instance_xf, Affine::IDENTITY);
+            let saved_scale_strokes = std::mem::replace(&mut self.strokes_scale_with_art, true);
             self.shape(&glyphs, &d, None, &[&pd], FillRule::NonZero, Some(lay.bounds));
-            self.stroke_instance_xf = saved_stroke_xf;
+            self.strokes_scale_with_art = saved_scale_strokes;
             self.suppress_identity = suppressed;
         }
         self.xf = saved;
@@ -439,9 +439,9 @@ impl Writer<'_> {
             let ap = vectorcraft_doc::Appearance { items: vec![AppearanceItem::Stroke(run.style.stroke_layer())], ..Default::default() };
             let d = self.path_d(&pd, self.xf);
             let suppressed = std::mem::replace(&mut self.suppress_identity, true);
-            let saved_stroke_xf = std::mem::replace(&mut self.stroke_instance_xf, Affine::IDENTITY);
+            let saved_scale_strokes = std::mem::replace(&mut self.strokes_scale_with_art, true);
             self.shape(&Node::path(NodeId(u64::MAX), pd.clone(), ap), &d, None, &[&pd], FillRule::NonZero, Some(lay.bounds));
-            self.stroke_instance_xf = saved_stroke_xf;
+            self.strokes_scale_with_art = saved_scale_strokes;
             self.suppress_identity = suppressed;
         }
         self.xf = saved;

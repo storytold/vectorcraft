@@ -117,31 +117,51 @@ pub fn check_regions_for(regions: &[Rect], kind: Kind) -> Result<(), String> {
 /// for all of them. When any region is empty (or, for PICT, over 32,767 points on a side),
 /// nothing is written and the result is an error.
 pub fn export_regions(doc: &Document, regions: &[Rect], kind: Kind) -> Result<Vec<Output>, String> {
+    export_regions_with(
+        doc,
+        regions,
+        kind,
+        |doc| {
+            // The scene writes layers that do not print and leaves hidden layers and objects out.
+            let layers = vectorcraft_effects::WrittenLayers { hidden: false, non_printing: true, hidden_objects: false };
+            vectorcraft_effects::bake_document_placing_symbols(doc, kind == Kind::Emf, layers)
+        },
+        write_region,
+    )
+}
+
+/// Write the regions with the given shared baking and per-region writing steps.
+fn export_regions_with(
+    doc: &Document,
+    regions: &[Rect],
+    kind: Kind,
+    bake: impl FnOnce(&Document) -> Option<Document>,
+    write: impl Fn(&Document, Rect, Kind) -> Result<Output, String>,
+) -> Result<Vec<Output>, String> {
     check_regions_for(regions, kind)?;
-    let regions: Vec<Rect> = regions.iter().map(|r| r.abs()).collect();
     if regions.is_empty() {
         return Ok(Vec::new());
     }
-    let (outputs, fallback) = with_lobe_fallback(|| {
-        // The scene writes layers that do not print and leaves hidden layers and objects out.
-        let layers = vectorcraft_effects::WrittenLayers { hidden: false, non_printing: true, hidden_objects: false };
-        let baked = vectorcraft_effects::bake_document_placing_symbols(doc, kind == Kind::Emf, layers);
-        let doc = baked.as_ref().unwrap_or(doc);
-        regions
-            .into_iter()
-            .map(|r| {
-                let (ops, mut warnings) = scene_for(doc, r, kind).run();
-                encode::write(ops, r, kind, doc.info_title(), &mut warnings).map(|bytes| Output { bytes, warnings })
-            })
-            .collect::<Result<Vec<_>, _>>()
-    });
-    let mut outputs = outputs?;
-    if fallback {
-        for out in &mut outputs {
-            out.warnings.push(STROKE_OUTLINE_LOBES.into());
-        }
-    }
-    Ok(outputs)
+    let (baked, bake_fallback) = with_lobe_fallback(|| bake(doc));
+    let doc = baked.as_ref().unwrap_or(doc);
+    regions
+        .iter()
+        .map(|r| {
+            let (out, fallback) = with_lobe_fallback(|| write(doc, r.abs(), kind));
+            let mut out = out?;
+            if bake_fallback || fallback {
+                out.warnings.push(STROKE_OUTLINE_LOBES.into());
+            }
+            Ok(out)
+        })
+        .collect()
+}
+
+/// Write one region after baking.
+fn write_region(doc: &Document, region: Rect, kind: Kind) -> Result<Output, String> {
+    let (ops, mut warnings) = scene_for(doc, region, kind).run();
+    let bytes = encode::write(ops, region, kind, doc.info_title(), &mut warnings)?;
+    Ok(Output { bytes, warnings })
 }
 
 /// The scene of `doc` over `region` as the writer of `kind` takes it.

@@ -612,6 +612,43 @@ fn export_regions_writes_what_each_region_writes_alone() {
     }
 }
 
+/// Baking reports reach every region once, while writing reports reach only that region.
+#[test]
+fn export_regions_report_lobe_fallbacks_per_file() {
+    use vectorcraft_effects::stroke::{note_lobe_fallback, with_trim_inner_lobes};
+
+    let regions = [Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(100.0, 0.0, 200.0, 100.0), Rect::new(200.0, 0.0, 300.0, 100.0)];
+    let d = doc_with(300.0, 100.0, vec![path(shapes::rectangle(Rect::new(10.0, 10.0, 290.0, 90.0)), red(), Paint::None, 0.0)]);
+    for bake_fallback in [false, true] {
+        let outputs = with_trim_inner_lobes(true, || {
+            export_regions_with(
+                &d,
+                &regions,
+                Kind::Emf,
+                |_| {
+                    if bake_fallback {
+                        note_lobe_fallback();
+                    }
+                    None
+                },
+                |doc, region, kind| {
+                    if region == regions[1] {
+                        note_lobe_fallback();
+                        note_lobe_fallback();
+                    }
+                    write_region(doc, region, kind)
+                },
+            )
+        })
+        .unwrap();
+        assert_eq!(outputs.len(), regions.len());
+        for (i, out) in outputs.iter().enumerate() {
+            let count = out.warnings.iter().filter(|w| w.as_str() == STROKE_OUTLINE_LOBES).count();
+            assert_eq!(count, usize::from(bake_fallback || i == 1), "region {i}, baking fallback {bake_fallback}");
+        }
+    }
+}
+
 /// An empty region among valid ones writes nothing and is the one error; no region writes no
 /// metafile.
 #[test]

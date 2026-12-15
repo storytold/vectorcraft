@@ -1803,24 +1803,42 @@ fn drawings_doc() -> Document {
     d
 }
 
-/// A fallback reported during baking reaches every drawing once.
+/// Baking reports reach every drawing once, while writing reports reach only that drawing.
 #[test]
-fn drawings_report_a_lobe_fallback_during_baking() {
+fn drawings_report_lobe_fallbacks_per_file() {
     use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, note_lobe_fallback, with_trim_inner_lobes};
 
     let d = drawings_doc();
     let o = opts(&d);
-    let drawings = [(o.region, true), (o.region, false)];
-    let outputs = with_trim_inner_lobes(true, || {
-        crate::export_drawings_with(&d, &o, &drawings, |doc| {
-            note_lobe_fallback();
-            note_lobe_fallback();
-            crate::bake_for_drawings(doc)
+    let drawings = [(o.region, false), (o.region, true), (o.region, false)];
+    for bake_fallback in [false, true] {
+        let outputs = with_trim_inner_lobes(true, || {
+            crate::export_drawings_with(
+                &d,
+                &o,
+                &drawings,
+                |doc| {
+                    if bake_fallback {
+                        note_lobe_fallback();
+                        note_lobe_fallback();
+                    }
+                    crate::bake_for_drawings(doc)
+                },
+                |doc, opts| {
+                    if opts.crop {
+                        note_lobe_fallback();
+                        note_lobe_fallback();
+                    }
+                    crate::write_drawing(doc, opts)
+                },
+            )
         })
-    })
-    .unwrap();
-    for out in outputs {
-        assert_eq!(out.warnings.iter().filter(|w| w.as_str() == STROKE_OUTLINE_LOBES).count(), 1);
+        .unwrap();
+        assert_eq!(outputs.len(), drawings.len());
+        for (i, out) in outputs.iter().enumerate() {
+            let count = out.warnings.iter().filter(|w| w.as_str() == STROKE_OUTLINE_LOBES).count();
+            assert_eq!(count, usize::from(bake_fallback || i == 1), "drawing {i}, baking fallback {bake_fallback}");
+        }
     }
 }
 
@@ -1839,11 +1857,11 @@ fn drawings_apply_the_live_effects_once_and_match_drawings_written_alone() {
     let all_in = opts(&d);
     for o in [all_in.clone(), DxfOptions { include_images: false, include_hatches: false, ..all_in }] {
         let bakes = std::cell::Cell::new(0);
-        let outs = crate::export_drawings_with(&d, &o, &drawings, |doc| {
+        let bake = |doc: &Document| {
             bakes.set(bakes.get() + 1);
             crate::bake_for_drawings(doc)
-        })
-        .unwrap();
+        };
+        let outs = crate::export_drawings_with(&d, &o, &drawings, bake, crate::write_drawing).unwrap();
         assert_eq!(bakes.get(), 1, "the live effects are applied once for every drawing");
         assert_eq!(outs.len(), drawings.len());
         for ((region, crop), out) in drawings.iter().zip(&outs) {
@@ -1878,10 +1896,10 @@ fn drawings_are_checked_before_the_live_effects_are_applied() {
     };
     let page = (d.artboards[0].rect, false);
     let off = (Rect::new(0.0, 0.0, f64::NAN, 100.0), false);
-    assert_eq!(crate::export_drawings_with(&d, &o, &[page, off], count).unwrap_err(), "the export region is not finite");
-    let e = crate::export_drawings_with(&d, &DxfOptions { scale: 0.0, ..o.clone() }, &[page], count).unwrap_err();
+    assert_eq!(crate::export_drawings_with(&d, &o, &[page, off], count, crate::write_drawing).unwrap_err(), "the export region is not finite");
+    let e = crate::export_drawings_with(&d, &DxfOptions { scale: 0.0, ..o.clone() }, &[page], count, crate::write_drawing).unwrap_err();
     assert!(e.starts_with("scale must be a number"), "{e}");
-    assert!(crate::export_drawings_with(&d, &o, &[], count).unwrap().is_empty());
+    assert!(crate::export_drawings_with(&d, &o, &[], count, crate::write_drawing).unwrap().is_empty());
     assert_eq!(bakes.get(), 0, "nothing is applied for drawings that are refused or for none");
 }
 

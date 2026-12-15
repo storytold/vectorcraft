@@ -148,6 +148,7 @@ fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix:
         linked: Vec::new(),
         instance_xf: Affine::IDENTITY,
         stroke_instance_xf: Affine::IDENTITY,
+        strokes_scale_with_art: false,
         symbols: HashMap::new(),
         symbol_lookup: doc.symbol_boxes(),
         symbol_nest: 0,
@@ -356,9 +357,10 @@ struct Writer<'a> {
     /// The transform of the symbol instances written out as their own art around the object
     /// being written (document space; identity outside them and in symbol defs).
     instance_xf: Affine,
-    /// The transform of ordinary instances for stroke placement, relative to the current
-    /// definition or inline graphic.
+    /// The full instance placement, including inline graphics, relative to the current definition.
     stroke_instance_xf: Affine,
+    /// Strokes of the current art scale with its geometry.
+    strokes_scale_with_art: bool,
     /// What each symbol's instances can share, by symbol name (see [`Writer::symbol_use`]).
     symbols: HashMap<String, SymbolDef>,
     /// The document's symbols, found by name ([`vectorcraft_doc::SymbolBoxes::symbol`]) in time

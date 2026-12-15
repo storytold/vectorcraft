@@ -424,32 +424,61 @@ fn reduced_inline_graphics_trim_in_symbol_space() {
     }
 }
 
-/// A nested ordinary instance plans its stroke in the inline graphic's space even when the two scales cancel.
+/// A nested ordinary instance keeps its stroke weight and uses the full inline placement.
 #[test]
 fn inline_graphics_keep_nested_instance_stroke_placement() {
     use craft_geom::{BezPath, PathData, Point};
-    use vectorcraft_doc::{CharStyle, InlineArt, TextObject, TextRun};
-    use vectorcraft_effects::stroke::with_trim_inner_lobes;
+    use vectorcraft_doc::{AppearanceItem, CharStyle, InlineArt, StrokeLayer, TextObject, TextRun};
+    use vectorcraft_effects::stroke::{WrittenShape, for_writer, with_trim_inner_lobes};
+    use vectorcraft_svg::Profile;
+    use vectorcraft_text::{FontDb, layout};
 
     let mut d = Document::new(400.0, 400.0);
     let arc = BezPath::from_svg("M30 0 C30 16.57 16.57 30 0 30 C-16.57 30 -30 16.57 -30 0 C-30 -16.57 -16.57 -30 0 -30").unwrap();
-    let ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 150.0);
-    let art = Node::path(d.alloc_id(), PathData::from_bezpath(&arc), ap);
+    let path = PathData::from_bezpath(&arc);
+    let stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 150.0);
+    let ap = Appearance { items: vec![AppearanceItem::Stroke(stroke.clone())], ..Default::default() };
+    let art = Node::path(d.alloc_id(), path.clone(), ap);
     d.symbols.push(Symbol { dynamic: false, name: "Arc".into(), art: Arc::new(art) });
-    let nested = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Arc".into(), xf: Affine::scale(4.0) });
+    let nested_xf = Affine::scale(4.0);
+    let nested = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Arc".into(), xf: nested_xf });
     d.symbols.push(Symbol { dynamic: false, name: "Inline".into(), art: Arc::new(nested) });
     let size = d.inline_art_bounds("Inline").unwrap().height() / 4.0;
     let style = CharStyle { size, ..Default::default() };
     let mut t = TextObject::point(Point::new(100.0, 100.0), "", style.clone());
     t.runs = vec![TextRun::inline(InlineArt::new("Inline"), style)];
+    let lay = layout(FontDb::global(), &d.inline_resolved(&t));
+    let [inline] = lay.inlines.as_slice() else { panic!("the fixture has one inline graphic") };
+    let placed = t.xf * inline.xf * nested_xf;
     let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
-    d.insert(Some(d.layers[0].id), usize::MAX, text).unwrap();
 
     let opts = ExportOptions { outline_text: true, ..Default::default() };
+    let mut scaled = d.clone();
+    scaled.symbols.push(Symbol { dynamic: false, name: "Type".into(), art: Arc::new(text.clone()) });
+    instance(&mut scaled, "Type", Affine::scale(4.0));
+    d.insert(Some(d.layers[0].id), usize::MAX, text).unwrap();
     let off = with_trim_inner_lobes(false, || export(&d, &opts));
     assert!(off.contains("<use "), "{off}");
-    let on = with_trim_inner_lobes(true, || export(&d, &opts));
-    assert!(on.contains("stroke-width=\"150\""), "{on}");
+
+    with_trim_inner_lobes(true, || {
+        let tiny = ExportOptions { profile: Profile::Tiny12, ..opts.clone() };
+        let paths = |svg: &str| svg.split("<path d=\"").skip(1).filter_map(|p| p.split_once('"').map(|(d, _)| d.to_string())).collect::<Vec<_>>();
+        let WrittenShape::Fill(outlines) = for_writer(&path.to_bezpath(), &stroke).shape else { panic!("the tight arc trims") };
+        let [outline] = outlines.as_slice() else { panic!("the fixture has one stroke outline") };
+        let mut expected = Document::new(400.0, 400.0);
+        let ap = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let shape = Node::path(expected.alloc_id(), PathData::from_bezpath(outline).transformed(placed), ap);
+        expected.insert(Some(expected.layers[0].id), usize::MAX, shape).unwrap();
+        let on = export(&d, &tiny);
+        let trimmed = paths(&on);
+        assert_eq!(trimmed.len(), 1, "{on}");
+        assert_eq!(trimmed, paths(&export(&expected, &tiny)));
+
+        // A larger placement opens the arc. A reusable Type def would plan the tighter arc.
+        let on = export(&scaled, &opts);
+        assert!(!on.contains("xlink:href=\"#Type\""), "{on}");
+        assert!(on.contains("stroke-width=\"150\""), "{on}");
+    });
 }
 
 /// Outlined character strokes trim in text space before the instance scales them.
