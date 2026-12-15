@@ -1,10 +1,17 @@
 use std::collections::HashMap;
 
+use vectorcraft_doc::cancel;
+
 use super::build::{
     PAGE_MOVE, Page, ReadText, alone_scale, build, build_from, build_on_page, build_weighing, build_without_page, reid_page_art, scale_symbol_art,
 };
 use super::slots::LAYERS_UNREAD;
 use super::{Affine, Arc, Cow, Document, Imported, Node, NodeKind, PathData, Rect, Vec2, ai};
+
+#[cfg(test)]
+thread_local! {
+    pub(in super::super) static PDF_PART_RECOVERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// The EPS `visible` (read as its page) read through its editing copy instead (its private data, or
 /// its program in the legacy format, see [`editing_copy`]): its layers (the
@@ -17,7 +24,7 @@ use super::{Affine, Arc, Cow, Document, Imported, Node, NodeKind, PathData, Rect
 /// legacy format without layers (`illustrator`, see [`program_alone`]) is read with its art on one
 /// layer; when that can't be used, the file is `visible` as it was. The program of a `.ai`
 /// (`ai_file`) in the legacy format keeps the artboard its header gives ([`Page::Program`]).
-/// `names`: the encoding of names that aren't UTF-8.
+/// `names`: the encoding of names that aren't UTF-8. Cancellation stops recovery of the editing copy.
 pub(in super::super) fn layered(
     ps: &[u8],
     visible: Imported,
@@ -26,17 +33,17 @@ pub(in super::super) fn layered(
     illustrator: bool,
     ai_file: bool,
     names: ai::NameEncoding,
-) -> Imported {
+) -> Result<Imported, String> {
     let program_page = if ai_file { Page::Program } else { Page::Art };
     let Some(data) = editing_copy(ps) else {
         let read = illustrator
             .then(|| one_layer(ps))
             .flatten()
             .and_then(|p| build(&p, Some(&visible.document), program_page, false, trust, 1.0, names).ok());
-        return match read {
+        return Ok(match read {
             Some((document, warnings)) => with_page_notes(document, warnings, &visible),
             None => visible,
-        };
+        });
     };
     // The layer tree is kept from the structure read, for the page to come in on when the layers
     // can't be used.
@@ -58,7 +65,8 @@ pub(in super::super) fn layered(
         Err(why) => (vec![], Err(why.clone())),
     };
     match result {
-        Ok((document, warnings)) => with_page_notes(document, warnings, &visible),
+        Ok((document, warnings)) => Ok(with_page_notes(document, warnings, &visible)),
+        Err(_) if vectorcraft_doc::cancel::is_cancelled() => Err(vectorcraft_doc::cancel::Cancelled.to_string()),
         Err(why) => {
             let mut v = visible;
             if let Ok(data) = &data {
@@ -74,7 +82,7 @@ pub(in super::super) fn layered(
             }
             if tree.is_empty() {
                 v.warnings.push(format!("{LAYERS_UNREAD} ({why}): it comes in as its page, in one layer"));
-                return v;
+                return Ok(v);
             }
             let doc = &mut v.document;
             let mut layers: Vec<Arc<Node>> = tree.iter().map(|l| Arc::new(doc.reid(l))).collect();
@@ -91,7 +99,7 @@ pub(in super::super) fn layered(
                 }
             }
             v.warnings.push(format!("{LAYERS_UNREAD} ({why}): it comes in as its page, on a layer above its layers, which come in empty"));
-            v
+            Ok(v)
         }
     }
 }
@@ -141,7 +149,15 @@ fn layer_tree(nodes: &[Arc<Node>]) -> Vec<Arc<Node>> {
 /// by which its art came in scaled. Editing data whose artboard matches the page only in those
 /// units comes in `unit` times as large, and so does the artboard layout `place_pages` takes from
 /// it. Names that aren't UTF-8 are read as Windows-1252 ([`layered_ai_from`]).
-pub fn layered_ai(private: &[u8], visible: Document, warnings: Vec<String>, outlined: bool, trust: bool, unit: f64) -> (Document, Vec<String>, bool) {
+/// Cancellation stops recovery of the editing copy.
+pub fn layered_ai(
+    private: &[u8],
+    visible: Document,
+    warnings: Vec<String>,
+    outlined: bool,
+    trust: bool,
+    unit: f64,
+) -> Result<(Document, Vec<String>, bool), String> {
     layered_ai_from(AiLayers::decode(private), visible, warnings, outlined, trust, unit, ai::NameEncoding::default())
 }
 
@@ -155,7 +171,8 @@ pub fn layered_ai_from(
     trust: bool,
     unit: f64,
     names: ai::NameEncoding,
-) -> (Document, Vec<String>, bool) {
+) -> Result<(Document, Vec<String>, bool), String> {
+    cancel::check().map_err(|e| e.to_string())?;
     let unread = |mut all: Vec<String>, why: &str| {
         all.push(format!("{LAYERS_UNREAD} from its editing data ({why}): they come from its PDF part"));
         all
@@ -168,7 +185,11 @@ pub fn layered_ai_from(
     };
     let data = match data {
         Ok(data) => data,
-        Err(why) => return (visible, unread(warnings, &why), false),
+        Err(why) => {
+            let warnings = unread(warnings, &why);
+            cancel::check().map_err(|e| e.to_string())?;
+            return Ok((visible, warnings, false));
+        }
     };
     if !has_layers(&data) {
         let (mut visible, mut warnings) = (visible, warnings);
@@ -185,11 +206,14 @@ pub fn layered_ai_from(
         use_symbols(&data, &mut visible, own_palette, page, &style_inks, &mut warnings, &mut read);
         use_variables(&data, &mut visible, &mut warnings, &mut read);
         add_notes(&mut warnings, read.notes());
-        return (visible, warnings, false);
+        cancel::check().map_err(|e| e.to_string())?;
+        return Ok((visible, warnings, false));
     }
     // The PDF part, its pages placed and named as the editing data's artboards are, when the
     // layers can't be used (`why`).
     let from_pdf_part = |mut visible: Document, mut warnings: Vec<String>, why: &str, layers_read: bool| {
+        #[cfg(test)]
+        PDF_PART_RECOVERIES.with(|count| count.set(count.get() + 1));
         let mut read = ai::Names::new(names);
         let mut board_names = ai::Names::new(names);
         let (boards, active) = ai::artboards(&data, &mut board_names);
@@ -198,9 +222,15 @@ pub fn layered_ai_from(
         }
         // The editing data's locks, read again only here (and only when its layers could be read):
         // the layers read below are spent on the editable document, which most files open as.
-        if let Some(layers) = layers_read.then(|| ai::read_over_page(&data, false, names).ok()).flatten() {
-            let private_layers: Vec<LockTree> = layers.doc.layers.iter().map(|l| LockTree::from_node(l)).collect();
-            apply_private_layer_locks(&mut visible.layers, &private_layers);
+        if layers_read {
+            match ai::read_over_page(&data, false, names) {
+                Ok(layers) => {
+                    let private_layers: Vec<LockTree> = layers.doc.layers.iter().map(|l| LockTree::from_node(l)).collect();
+                    apply_private_layer_locks(&mut visible.layers, &private_layers);
+                }
+                Err(_) if cancel::is_cancelled() => return Err(cancel::Cancelled.to_string()),
+                Err(_) => {}
+            }
         }
         let have = visible.patterns.len();
         let own_palette = use_palette(&data, &mut visible, &mut read);
@@ -211,7 +241,8 @@ pub fn layered_ai_from(
         use_symbols(&data, &mut visible, own_palette, page, &style_inks, &mut all, &mut read);
         use_variables(&data, &mut visible, &mut all, &mut read);
         add_notes(&mut all, read.notes());
-        (visible, all, false)
+        cancel::check().map_err(|e| e.to_string())?;
+        Ok((visible, all, false))
     };
     // The layers read, with the widths the PDF part gives the characters of its fonts.
     let read = || {
@@ -247,6 +278,7 @@ pub fn layered_ai_from(
         let visible_page = comparison.as_ref().map_or(&visible, |(uncropped, _)| uncropped);
         build_weighing(*structure, &data, Some(visible_page), page, outlined, trust, unit, &mut free, &mut text)
     });
+    cancel::check().map_err(|e| e.to_string())?;
     // Layers that waited on the page only for their envelopes of type open alone, as they would
     // have without them, unless one opened live with the layers drawing as the page. Alone, each
     // envelope keeps its drawn art but those the page didn't hold against the layers, which open
@@ -254,19 +286,21 @@ pub fn layered_ai_from(
     // any object of them came in as the page's art: those layers aren't used here, whatever came of
     // them.
     let live = free.is_none() && matches!(&built, Ok((done, _)) if holds_type_envelope(&done.layers));
-    if !live
-        && let Some((mut done, notes)) = alone.and_then(|alone| {
-            let AlonePageFrames { pages, unit } = *alone;
-            let mut structure = read().ok()?;
+    if !live && let Some(alone) = alone {
+        cancel::check().map_err(|e| e.to_string())?;
+        let AlonePageFrames { pages, unit } = *alone;
+        let retried = read().ok().and_then(|mut structure| {
             // With none free, nothing needs settling again: every envelope keeps its drawn art.
             if let Some(free) = free.as_deref().filter(|free| !free.is_empty()) {
                 structure.warped_type.open_alone(free, count);
             }
             build_without_page(structure, &data, &pages, unit, &mut text).ok()?.ok()
-        })
-    {
-        done.setup.bleed = visible.setup.bleed;
-        return (done, notes, true);
+        });
+        cancel::check().map_err(|e| e.to_string())?;
+        if let Some((mut done, notes)) = retried {
+            done.setup.bleed = visible.setup.bleed;
+            return Ok((done, notes, true));
+        }
     }
     match built {
         Ok((mut done, notes)) => {
@@ -278,7 +312,8 @@ pub fn layered_ai_from(
             }
             let mut all = warnings;
             all.extend(notes.into_iter().filter(|n| !all.contains(n)).collect::<Vec<_>>());
-            (done, all, true)
+            cancel::check().map_err(|e| e.to_string())?;
+            Ok((done, all, true))
         }
         Err(why) => from_pdf_part(visible, warnings, &why, layers_read),
     }

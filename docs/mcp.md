@@ -826,18 +826,21 @@ log records to reach your client.
 
 A call runs to the end before its reply, and the engine runs one call at a time, in the order the
 lines arrived. A thread of its own reads the stream meanwhile, so the server still hears the client
-while an export runs (#2165, #2171, #2172):
+while a long call runs (#2165, #2171, #2172):
 
 - **Cancellation.** `notifications/cancelled {requestId}`
   ([spec](https://modelcontextprotocol.io/specification/2025-06-18/basic/utilities/cancellation))
-  takes a request out of the queue, or stops the one that is running, and **that request gets no
-  reply**. A running export, flatten, bake or render notices at its next checkpoint (between pages
+  removes a queued request or asks a running call to stop. **The canceled request
+  gets no reply.** A running export, flatten, bake or render notices at its next checkpoint (between pages
   and artboards, between flattened groups, while drawing objects), returns, and writes nothing: the
   document is exactly as it was and the engine is free for the next call. An unknown, finished or
   malformed `requestId` is ignored, and so is a cancel of `initialize`. A call without checkpoints
   (every ordinary edit is over in milliseconds) runs to its end, but its reply is dropped all the
-  same. Against a running app (`--connect`) the server stops waiting and drops the connection, but
-  the app cannot be told to stop what it started.
+  same. A headless PDF import checks for cancellation between pages and before opening the
+  document. If a checkpoint observes cancellation, the document stays closed. Cancellation
+  after the document opens can suppress a pending reply while leaving the document open.
+  With `--connect`, the server stops waiting and drops the connection if it observes cancellation
+  while waiting for the app's reply. The command can continue in the app.
   Print jobs also check for cancellation while reading separated image plates and between output
   sheets. In headless mode, the existing output file stays intact if the job observes cancellation
   before replacing it. A cancel after replacement can still suppress the reply. With `--connect`,
@@ -846,8 +849,14 @@ while an export runs (#2165, #2171, #2172):
   ([spec](https://modelcontextprotocol.io/specification/2025-06-18/basic/utilities/progress)) before
   its reply: the PDF writer reports "Writing page 2 of 5" with `progress` 2 and `total` 5, raster
   export reports each artboard, `document.exportForScreens` and `assets.export` report each file
-  ("Exporting file 3 of 250", in place of their encoders' steps), and the PDF flattening stage reports a message without a total. `progress` only grows, updates come at most every 200 ms (the last page always),
-  and none follows the reply. A client that does not read fast enough misses updates, never the reply.
+  ("Exporting file 3 of 250", in place of their encoders' steps), and the PDF flattening stage
+  reports a message without a total. Each update increases `progress`, and updates stop before
+  the reply. The server sends updates at least 200 ms apart and can send a final step with a known
+  total sooner. A slow client can miss progress updates while the server waits to deliver the reply.
+  In headless mode, `document.open`, `file.open` and `open_file` imports of several PDF pages as
+  art or linked pages start at 0, report the number of pages read between pages, and finish at
+  the number selected. The progress notifications use `"pdf page"` as the message and the number
+  selected as `total`. A one-page import reports no page steps.
 - **A busy engine.** `ping`, `tools/list`, `resources/list`, `resources/templates/list`,
   `prompts/list` and `prompts/get` need no engine and are answered at once, whatever is running.
   Anything else that arrives while a call has already run for two seconds is not queued behind it:
@@ -6370,7 +6379,8 @@ Redo, a cancelled drag or scrub), the matches it no longer has leave the Global 
 are left. An edit that would take any match past the canvas fails with the coordinates-out-of-range error and changes
 nothing. Nothing of it is saved. Before Global Edit starts, while one object that `select.globalEdit` accepts is
 selected with the Selection tool, the canvas highlights the other objects a start would take with the current Global
-Edit Options (none while a drag is in progress, or when there are none).
+Edit Options (none while a drag edits the document, when there are none, or with the `highlightSimilarObjects`
+preference off).
 
 Rotated copies are edited together as in [Design a modern geometric
 logo](https://helpx.adobe.com/vn_vi/illustrator/how-to/modern-logo-design.html), where copies of a group rotated
@@ -11095,10 +11105,11 @@ and three points give four to six; with `center`, the one point gives an anchor 
 turn apart. Any other `anchors` value is an error (`` `anchors` must be one of standard, points ``), and nothing
 is drawn.
 
-The Circle tool, after the Ellipse tool in its toolbar group, draws with this command. A drag from one point to
-another, or a click on each, draws the circle with the two points as the ends of a diameter. A click on a first point,
-then a press on a second point dragged to a third, draws the circle through the three. Shift keeps the second point at
-45° steps from the first, measured from General › Constrain Angle. For a circle on two points, Alt rounds the diameter
+The Circle tool draws with this command. In the shipped toolbars, its button follows the Ellipse tool in Basic
+and the group that holds the Ellipse tool in Advanced. A drag from one point to another, or a click
+on each, draws the circle with the two points as the ends of a diameter. A click on a first point, then a press on a
+second point dragged to a third, draws the circle through the three. Shift keeps the second point at 45° steps from the
+first, measured from General › Constrain Angle. For a circle on two points, Alt rounds the diameter
 to the nearest tick of the rulers at the current zoom, in the General unit (every 5 pt at 100% in points); the three
 points of a circle through three are not rounded. Each point snaps to Smart Guides. Until
 the release, the tool shows the circle as a dashed outline (solid once it is more than 50,000 screen points around)
@@ -11212,7 +11223,7 @@ radius of 100 screen points draws 20-point teeth at any zoom. The comb draws abo
 the selected paths by their number of segments: a larger selection gets 2 teeth per segment, then teeth on every k-th
 segment. The setting belongs to the view: it is not saved in the document and makes no undo step.
 
-The Curvature Circle tool, after the Circle tool in the Ellipse tool's toolbar group, draws with this command. The
+The Curvature Circle tool, available in the Circle tool's flyout in the shipped toolbars, draws with this command. The
 pointer snaps to the nearest path that is not a guide within the tool's Snap Tolerance (`snapTolerance` below, 5
 screen points by default), or within Smart Guides › Snapping Tolerance when that is larger; with Snap with Smart
 Guides Off turned off, the reach while Smart Guides are off is no more than Selection & Anchor Display › Tolerance.
@@ -12417,6 +12428,9 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   there, by its fill, stroke, path or bounds (a symbol instance, for example,
   is hit anywhere in its bounds), the topmost such path first, except in Outline view and on a layer whose Preview is
   off; guides and clipping paths are still picked by their path only (#9175).
+- `highlightSimilarObjects` (on by default): while one object is selected with the Selection tool and Global Edit is
+  off, the canvas outlines the other objects `select.globalEdit` would take (see Global Edit). Off, those objects are
+  outlined only while Global Edit is on; `select.globalEditOptions` still counts them.
 - `ctrlClickSelectsBehind` (on by default): after a first Selection tool click with `mods: {cmd: true}` (Command on
   macOS, Ctrl elsewhere), which Direct Selection or Group Selection takes, each further such click with Cmd held
   selects the object under the selected one there, members of groups one by one, the next such click the one under
@@ -15103,8 +15117,12 @@ and an area being restored or discarded is held, so two apps launched together n
 `file.recovery.list` → `{copies: [{file, title, path, format, saved, open, running}], location}` (`open`: the copy of a
 document open here; `running`: kept by another VectorCraft that is running). `file.recovery.restore {file?}` opens
 copies left behind (default: all) as `"<name> [Recovered]"`: modified, and Save asks where to save them (suggesting
-their original file); the copy moves into this app's area. `file.recovery.discard {file?}` deletes them. Without a
-folder or browser storage the commands are disabled and say how to set one.
+their original file); the copy moves into this app's area. When cancellation stops a batch after at
+least one copy opens, the engine result lists those copies with `"cancelled": true`. An MCP request
+canceled by the client gets no reply. With `--connect`, cancellation while waiting for the app's
+reply drops the connection, and the restore can finish in the app. Check `file.recovery.list` and
+the open documents to see which copies were restored. `file.recovery.discard {file?}` deletes the
+copies. Without a folder or browser storage the commands are disabled and say how to set one.
 
 ```json
 {"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"recoveryFolder","value":"/tmp/vc-recovery"}}}
@@ -19981,8 +19999,13 @@ refuses a guide, a compound path, type, a path without length, a path already in
 clipping path, and a path inside a compound path, blend, envelope, repeat or Intertwine group. As objects, it skips
 layers and refuses graphs, objects already in an Objects on Path group, clipping paths, and objects inside a blend,
 envelope, repeat or Intertwine group; a member of a compound path attaches as its whole compound path. The tool
-does not highlight a clipping path or a path inside a blend, envelope, repeat or Intertwine group, and a click on one
-attaches nothing.
+does not highlight a clipping path, a path inside a blend, envelope, repeat or Intertwine group, or a path inside
+one of the selected objects, and a click on one attaches nothing. A click that misses an eligible path gives status
+bar guidance. It asks the user to select objects if the selection is empty or contains only the clicked path, and
+to click a path otherwise. A successful attachment clears the guidance if it is still visible. If the command
+refuses the attachment, the status bar shows the error. Dragging past the click threshold cancels the attachment
+for that press, even if the pointer returns to its starting point. Arrow keys stay with the gesture until release
+or cancellation.
 
 The group stays live: after every edit its objects go back on its path. Editing the path moves them, an object moved
 on its own goes back to its place, an object moved into the group (`layer.move` with `place: "inside"`) joins the end
