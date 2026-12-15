@@ -66,17 +66,34 @@ fn widgets_sit_inside_each_corner() {
     assert!(CornerWidgets::of(&d, &Selection::default(), 1.0, true).is_none());
 }
 
-/// A rectangle sheared flat shows no corner widgets while its sides leave no room for the inset on screen, even
-/// though each side is long enough on screen; zoomed in, its four widgets show apart.
+/// A sheared rectangle hides its widgets when either the mean scale leaves too little room for the inset or a
+/// transformed side is too short on screen. With enough room, all four widgets are at least one hit reach apart.
 #[test]
 fn a_sheared_rectangles_corner_widgets_hide_until_there_is_room_for_the_inset() {
     let (d, id) = live_rect(0.0, Affine::new([1.0, 0.0, 1.0, 0.1, 0.0, 0.0]));
     let s = selected(id);
     assert!(CornerWidgets::of(&d, &s, 0.35, true).is_none());
 
-    let points = pts(&CornerWidgets::of(&d, &s, 1.0, true).unwrap());
+    let zoom = 2.0;
+    let points = pts(&CornerWidgets::of(&d, &s, zoom, true).unwrap());
     assert_eq!(points.len(), 4);
-    assert!(points.iter().any(|p| p.distance(points[0]) > 1e-6));
+    let reach = HIT_REACH_PX / zoom;
+    for (i, at) in points.iter().enumerate() {
+        for other in &points[i + 1..] {
+            assert!(at.distance(*other) >= reach, "widgets at {at:?} and {other:?} are closer than the hit reach");
+        }
+    }
+
+    let (d, id) = live_rect(0.0, Affine::new([1.0, 0.0, 0.1, 0.1, 0.0, 0.0]));
+    assert!(CornerWidgets::of(&d, &selected(id), 1.0, true).is_none(), "a transformed side is too short despite passing the mean-scale check");
+}
+
+#[test]
+fn corner_widgets_hide_when_the_transform_determinant_overflows() {
+    // The shear keeps LiveCorners from folding the scale into the rectangle's dimensions.
+    let xf = Affine::new([1e200, 0.0, 1e110, 1e110, 0.0, 0.0]);
+    let (d, id) = live_rect(0.0, xf);
+    assert!(CornerWidgets::of(&d, &selected(id), 1.0, true).is_none());
 }
 
 #[test]
@@ -1053,13 +1070,24 @@ fn fully_rounded_polygon_corner_widgets_can_be_picked_and_dragged_individually()
     let partial_cx = cx(&d, &partial, &p);
     let widgets = CornerWidgets::for_tool(&partial_cx, true).unwrap();
     assert_eq!(widgets.picked(), [0]);
-    let (at, picked) = widgets.visible_on().zip(widgets.corners()).find_map(|((_, at, picked), k)| (k == 3).then_some((at, picked))).unwrap();
-    assert!(!picked);
-    let mut tool = crate::create("directSelection");
-    assert!(tool.pointer(&partial_cx, &PointerEvent::new(PointerKind::Down, at.x, at.y)).is_empty());
-    let actions = tool.pointer(&partial_cx, &PointerEvent::new(PointerKind::Up, at.x, at.y));
-    let anchors: Vec<_> = lc.anchors_of(&[3].into()).into_iter().collect();
-    assert_eq!(actions, vec![Action::Exec("select.anchors".into(), json!({"id": id.0, "anchors": anchors, "mode": "set"}))]);
+    for corner in [1, 3] {
+        let (at, picked) =
+            widgets.visible_on().zip(widgets.corners()).find_map(|((_, at, picked), k)| (k == corner).then_some((at, picked))).unwrap();
+        assert!(!picked);
+        let mut tool = crate::create("directSelection");
+        let down = PointerEvent::new(PointerKind::Down, at.x, at.y);
+        assert!(tool.pointer(&partial_cx, &down).is_empty());
+        let actions = tool.pointer(&partial_cx, &PointerEvent::new(PointerKind::Up, at.x, at.y));
+        let anchors: Vec<_> = lc.anchors_of(&[corner].into()).into_iter().collect();
+        assert_eq!(actions, vec![Action::Exec("select.anchors".into(), json!({"id": id.0, "anchors": anchors, "mode": "set"}))]);
+
+        assert!(tool.pointer(&partial_cx, &down).is_empty());
+        let end = at + (at - center).normalize() * (2.0 * reach);
+        let actions = tool.pointer(&partial_cx, &PointerEvent::new(PointerKind::Drag, end.x, end.y));
+        assert_eq!(actions.first(), Some(&Action::Begin("Corner Radius".into())));
+        assert!(radius(&actions[1]) < lc.drawn_radius(corner));
+        assert!(matches!(&actions[1], Action::Preview(_, v) if v["id"] == id.0 && v["corners"] == json!([corner])), "{actions:?}");
+    }
 }
 
 /// Rounding all six corners together moves each widget inward smoothly and leaves room to press it at the limit.

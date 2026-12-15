@@ -106,7 +106,7 @@ fn on_screen(xf: Affine, v: Vec2, zoom: f64) -> f64 {
 struct Widget {
     /// The corner, in the corners' own space.
     corner: Corner,
-    /// The radius it is set to (document units).
+    /// The authored radius in document units, or a fraction of this corner's maximum for relative radii.
     radius: f64,
     /// The corner and widget geometry in the corner's own space.
     geometry: CornerWidgetGeometry,
@@ -155,7 +155,7 @@ impl PathWidgets {
         let lc = if any_path { LiveCorners::for_widgets(node)? } else { LiveCorners::new(path, live.as_deref())? };
         let recovered = live.is_none() && lc.is_cut();
         let det = lc.xf.determinant().abs();
-        if det < 1e-12 {
+        if !det.is_finite() || det < 1e-12 {
             return None;
         }
         let scale = zoom * det.sqrt();

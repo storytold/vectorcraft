@@ -103,6 +103,35 @@ fn corner_widgets_hide_above_the_preference_angle() {
     assert!(corners(&app, app.session.tool_id(), app.view_info().zoom).is_none());
 }
 
+#[test]
+fn direct_selection_groups_corner_targets_by_transform_on_the_same_layer() {
+    let mut app = new_app(&[]);
+    let a = make(&mut app, "path.create", json!({"d": "M20 20 H100 V100 H20 Z"}));
+    let b = make(&mut app, "path.create", json!({"d": "M120 20 H200 V100 H120 Z"}));
+    let rect = make(&mut app, "shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100}));
+    let shear = [1.0, 0.0, 0.5, 1.0, 220.0, 35.0];
+    app.session.execute("object.transform", &json!({"ids": [rect], "matrix": shear})).unwrap();
+    app.select_tool("directSelection");
+    app.session.execute("select.set", &json!({"ids": [a, b, rect]})).unwrap();
+
+    let doc = &app.session.active().unwrap().doc;
+    let layer_id = doc.layer_of(NodeId(a)).unwrap();
+    assert_eq!(doc.layer_of(NodeId(b)), Some(layer_id));
+    assert_eq!(doc.layer_of(NodeId(rect)), Some(layer_id));
+    let color = layer(&app, a);
+    let groups = corners(&app, app.session.tool_id(), 1.0).unwrap();
+    assert_eq!(groups.len(), 2);
+    let keys = |xf| {
+        let (group_color, _, targets) = groups.iter().find(|(_, transform, _)| *transform == xf).unwrap();
+        assert_eq!(*group_color, color);
+        let mut keys: Vec<_> = targets.iter().map(|t| t.key).collect();
+        keys.sort_unstable();
+        keys
+    };
+    assert_eq!(keys(Affine::IDENTITY), [a.min(b), a.max(b)]);
+    assert_eq!(keys(Affine::new(shear)), [rect]);
+}
+
 /// The tools hit-test corner widgets at the inset the canvas draws them at.
 #[test]
 fn corner_widgets_are_hit_tested_at_the_inset_they_are_drawn_at() {
@@ -563,6 +592,7 @@ fn a_rounded_corners_widget_drags_where_the_canvas_draws_it() {
         ("polygon", "shape.polygon", json!({"cx": 200, "cy": 150, "radius": 100, "sides": 6}), 60.0, false, None),
         ("fully rounded polygon", "shape.polygon", json!({"cx": 200, "cy": 150, "radius": 100, "sides": 6}), 50.0 * 3.0_f64.sqrt(), false, None),
         ("expanded polygon", "shape.polygon", json!({"cx": 200, "cy": 150, "radius": 100, "sides": 6}), 60.0, true, None),
+        ("sheared polygon", "shape.polygon", json!({"cx": 200, "cy": 150, "radius": 100, "sides": 6}), 40.0, false, Some([1, 0, 1, 1, -150, 0])),
         ("star", "shape.star", json!({"cx": 200, "cy": 150, "radius1": 120, "radius2": 80, "points": 5}), 30.0, false, None),
         ("rectangle", "shape.rectangle", json!({"x": 100, "y": 60, "width": 200, "height": 160}), 60.0, false, None),
         (
@@ -615,8 +645,11 @@ fn a_rounded_corners_widget_drags_where_the_canvas_draws_it() {
         }
         app.select_tool("directSelection");
         if transform.is_some() {
-            // Pick the top-left corner alone, so its two neighbors stay square during the drag.
-            app.session.execute("select.anchors", &json!({"id": id, "anchors": [[0, 0]], "mode": "set"})).unwrap();
+            // Pick this corner alone, so its two neighbors stay square during the drag.
+            let doc = &app.session.active().unwrap().doc;
+            let live = LiveCorners::for_widgets(doc.node(NodeId(id)).unwrap()).unwrap();
+            let anchors: Vec<_> = live.anchors_of(&[k].into()).into_iter().collect();
+            app.session.execute("select.anchors", &json!({"id": id, "anchors": anchors, "mode": "set"})).unwrap();
         }
         app.canvas.worker_started = true;
         app.ui.task_bar = false;
@@ -652,7 +685,7 @@ fn a_rounded_corners_widget_drags_where_the_canvas_draws_it() {
         let screen = app.canvas_view().unwrap().to_screen(doc_point(hit));
         let painted = painted_points(&mut app, &ctx, vec![]);
         assert!(painted.iter().any(|p| p.distance(screen) < 0.5), "{what}: the canvas paints a widget at the press point {screen:?}");
-        // The widget center stays inside the sheared rectangle.
+        // The widget center stays inside the transformed shape.
         assert!(transform.is_none() || inside(&outline, hit), "{what}: the widget at {hit:?} is inside the shape");
         let toward = (vertex - at).normalize() * (10.0 / zoom);
         pointer(&mut app, PointerKind::Down, (at.x, at.y));

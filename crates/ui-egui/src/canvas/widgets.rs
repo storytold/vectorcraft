@@ -101,12 +101,14 @@ pub(super) fn bounding_box(app: &mut VectorcraftApp, tool: &str) -> Option<Shown
 }
 
 /// The path's painter target in the corners' own space and the transform that maps that space to the document, so
-/// the painter draws the widgets where the tool takes the press. Singular transforms are skipped.
+/// the painter draws the widgets where the tool takes the press. The determinant must be finite and have a
+/// magnitude of at least 1e-12.
 fn corner_target(doc: &Document, id: NodeId, mut geometry: impl Iterator<Item = CornerWidgetGeometry>) -> Option<(Affine, CornerTarget)> {
     let node = doc.node(id)?;
     let first = geometry.next()?;
     let xf = first.xf;
-    if xf.determinant().abs() < 1e-12 {
+    let det = xf.determinant().abs();
+    if !det.is_finite() || det < 1e-12 {
         return None;
     }
     let corners = std::iter::once(first)
@@ -133,8 +135,6 @@ fn shown_corners(app: &VectorcraftApp, tool: &str, zoom: f64) -> Option<vectorcr
 /// The picked Live Corners widgets grouped by layer color and object transform, in first-seen order. Each draws
 /// in its object's color with a dot at its center. Direct Selection can also show [`hollow_corners`] for unpicked
 /// corners. `tool` is the tool whose widgets the canvas shows ([`super::shown_tool`]).
-// PLAN: the decision's `(.., f64)` is dropped: the corners listed are already those within the angle, so no
-// angle is left to hand on.
 pub(super) fn corners(app: &VectorcraftApp, tool: &str, zoom: f64) -> Option<Vec<(DataColor, Affine, Vec<CornerTarget>)>> {
     let shown = shown_corners(app, tool, zoom)?;
     let st = app.session.active()?;
