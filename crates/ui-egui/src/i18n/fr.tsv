@@ -432,6 +432,7 @@ font-technology	Variable	Variables
 	Changes made since it was last saved will be lost.	Les modifications apportées depuis le dernier enregistrement seront perdues.
 	Changing these settings changes how raster effects look when exported, flattened or expanded.	Modifier ces paramètres change l’apparence des effets pixellisés lors de l’exportation, de l’aplatissement ou de la décomposition.
 	Channel	Couche
+	Channels	Canaux
 	Character	Caractère
 	Character Alignment	Alignement des caractères
 	Character / Paragraph	Caractère / Paragraphe
