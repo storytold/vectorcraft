@@ -1025,7 +1025,13 @@ impl Tool for WidthTool {
                     }
                     let start = norm_start(t);
                     let u = unit_vec(tan);
-                    (h.start, h.p, h.tan, h.n) = (start, q, u, left_normal(u));
+                    let left = stroke_of(cx.doc, h.owner)
+                        .map(|st| {
+                            let shape = (st.align != StrokeAlign::Center).then(|| owner_shape(cx.doc, h.owner)).flatten();
+                            start_left_reach(st, sp, start, shape.as_ref())
+                        })
+                        .unwrap_or(h.left);
+                    (h.start, h.p, h.tan, h.n, h.left) = (start, q, u, left_normal(u), left);
                     return vec![Action::Preview("stroke.widthProfile.setStart".into(), json!({"id": h.owner.0, "start": start}))];
                 }
                 let Some(d) = &mut self.drag else { return vec![] };
@@ -2370,5 +2376,34 @@ mod tests {
             0,
             "relocated start handle clears hover arrows/tooltip"
         );
+
+        // Dragging start_handle from an overlapped interior edge (.625) to an exposed outside edge (.125)
+        // updates h.left live during the drag for Outside alignment.
+        let mut d_ov = Document::new(500.0, 500.0);
+        let lo = d_ov.layers[0].id;
+        let ov_id = d_ov.alloc_id();
+        let mut oap = Appearance::default_art();
+        {
+            let st = oap.stroke_mut().unwrap();
+            st.width = 20.0;
+            st.align = StrokeAlign::Outside;
+            st.profile = Some(WidthProfile::taper_end());
+            st.profile_start = 0.625;
+        }
+        let r1 = SubPath::polyline(&[Point::new(100.0, 100.0), Point::new(300.0, 100.0), Point::new(300.0, 300.0), Point::new(100.0, 300.0)], true);
+        let r2 = SubPath::polyline(&[Point::new(0.0, 200.0), Point::new(250.0, 200.0), Point::new(250.0, 400.0), Point::new(0.0, 400.0)], true);
+        d_ov.insert(Some(lo), 0, Node::path(ov_id, PathData::new(vec![r1, r2]), oap)).unwrap();
+        let so = Selection { objects: vec![ov_id], ..Default::default() };
+        let co = cx(&d_ov, &so, &p);
+        let mut to = WidthTool::default();
+        let h0 = to.visible_start_handles(&co)[0];
+        assert_eq!(h0.left, 0.0, "overlapped bottom edge starts with 0 outer reach");
+        let hc0 = h0.tip(&co) + h0.n * co.tol(12.0);
+        to.pointer(&co, &ev(PointerKind::Down, hc0.x, hc0.y, Mods::default()));
+        // Drag from bottom edge (200, 300) to exposed top edge (200, 100).
+        to.pointer(&co, &ev(PointerKind::Drag, hc0.x, hc0.y - 200.0, Mods::default()));
+        let active_h = to.start_drag.as_ref().unwrap().0;
+        assert!((active_h.left - 20.0).abs() < 1e-6, "exposed top edge recomputes h.left to 20: {}", active_h.left);
+        to.pointer(&co, &ev(PointerKind::Up, hc0.x, hc0.y - 200.0, Mods::default()));
     }
 }

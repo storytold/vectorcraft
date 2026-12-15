@@ -1001,28 +1001,21 @@ fn reorient_dash(d: &mut Dash, o: Orient, lens: &[f64]) {
     }
 }
 
-/// Samples of width profile `p` reoriented along `o` (sampling spans at or split by `o.seam()`,
-/// and boundary spans bordering held regions, smoothly so endpoints retain the curve's slope).
+/// Samples of width profile `p` reoriented along `o`. When `o.seam() > 0.0`, every non-step
+/// span is sampled so baking a cut never distorts adjacent spans through altered knot tangents.
 fn reorient_profile_points(p: &WidthProfile, o: Orient) -> WidthProfile {
     let seam = o.seam();
-    let mut pts: Vec<(f64, (f64, f64))> = Vec::with_capacity(p.points.len() + if seam > 0.0 { 64 } else { 0 });
-    let last_idx = p.points.len().saturating_sub(1);
+    let mut pts: Vec<(f64, (f64, f64))> = Vec::with_capacity(p.points.len() + if seam > 0.0 { p.points.len() * 32 } else { 0 });
+    let samples = if p.points.len() <= 64 { 32 } else { 8 };
     for (idx, &(t, l, r)) in p.points.iter().enumerate() {
         pts.push((t, (l, r)));
         if seam > 0.0
             && let Some(&(next_t, _, _)) = p.points.get(idx + 1)
             && next_t - t > 1e-9
         {
-            let at_seam = t <= seam + 1e-9 && next_t >= seam - 1e-9;
-            // Held ends ([0, first] or [last, 1]) introduce slope-zero corners after rotation;
-            // sampling the bordering span keeps its interior slope.
-            let borders_hold = (idx == 0 && t > 1e-9) || (idx + 1 == last_idx && next_t < 1.0 - 1e-9);
-            if at_seam || borders_hold {
-                const SAMPLES: usize = 32;
-                for k in 1..SAMPLES {
-                    let f = t + (next_t - t) * k as f64 / SAMPLES as f64;
-                    pts.push((f, p.at(f)));
-                }
+            for k in 1..samples {
+                let f = t + (next_t - t) * k as f64 / samples as f64;
+                pts.push((f, p.at(f)));
             }
         }
     }
@@ -1063,10 +1056,16 @@ fn reorient_stroke(s: &mut StrokeLayer, o: Orient, lens: &[f64]) {
     let same = |v: f64| v;
     let ps = if o.closed { s.profile_start_norm() } else { 0.0 };
     if let Some(p) = &mut s.profile {
-        let op = if ps > 0.0 { Orient { start: o.start - ps, ..o } } else { o };
-        *p = reorient_profile_points(p, op);
-        if ps > 0.0 {
-            s.profile_start = 0.0;
+        if o.closed && o.fold.is_none() && ps > 0.0 {
+            let s_o = o.seam();
+            let raw = if o.reversed { s_o - ps } else { ps - s_o }.rem_euclid(1.0);
+            *p = reorient_profile_points(p, Orient { reversed: o.reversed, closed: true, ..Orient::default() });
+            s.profile_start = if raw >= 1.0 - 1e-12 || raw <= 1e-12 { 0.0 } else { raw };
+        } else {
+            *p = reorient_profile_points(p, o);
+            if ps > 0.0 {
+                s.profile_start = 0.0;
+            }
         }
     }
     for p in [&mut s.pressure, &mut s.tilt, &mut s.wheel].into_iter().flatten() {
@@ -5326,6 +5325,27 @@ mod tests {
         assert!((mix_shifted.profile_start - 0.75).abs() < 1e-9, "reversed closed offset moves to 0.75: {}", mix_shifted.profile_start);
         assert!(mix_shifted.profile.as_ref().unwrap().at(0.0).0 > 0.9, "open line keeps thin end at x=300");
         assert!((mix_shifted.profile.as_ref().unwrap().at(mix_shifted.profile_t(0.125, true)).0 - 0.625).abs() < 2e-3);
+
+        // Equal rotated closed offsets preserve original table + adjusted offset, and baking differing
+        // offsets preserves adjacent unsampled spans' exact curve shape.
+        let asymmetric = WidthProfile { points: vec![(0.0, 0.0, 0.0), (0.5, 1.0, 1.0), (1.0, 1.25, 1.25)] };
+        let want_at_75 = asymmetric.at(0.75).0;
+        let rot_a = keyed(square(0.0), &|s| {
+            s.profile = Some(asymmetric.clone());
+            s.profile_start = 0.25;
+        });
+        let rot_b = keyed(square(100.0), &|s| {
+            s.profile = Some(asymmetric.clone());
+            s.profile_start = 0.25;
+        });
+        let same_rot = stroke(&Lerp::new(&rot_a, &rot_b, (Some(2), Some(2))).at(0.5));
+        assert!((same_rot.profile_start - 0.75).abs() < 1e-9, "same rotated offset stays 0.75: {}", same_rot.profile_start);
+        assert_eq!(same_rot.profile.as_ref().unwrap().points, asymmetric.points, "unbaked table preserved");
+        assert!((same_rot.profile.as_ref().unwrap().at(same_rot.profile_t(0.5, true)).0 - want_at_75).abs() < 1e-12);
+
+        let unshifted_a = keyed(square(0.0), &|s| s.profile = Some(asymmetric.clone()));
+        let baked_rot = stroke(&Lerp::new(&unshifted_a, &rot_b, (Some(2), Some(2))).at(1.0));
+        assert!((baked_rot.profile.as_ref().unwrap().at(0.5).0 - want_at_75).abs() < 5e-4, "baked adjacent span preserves {want_at_75}");
 
         // Blending an unstroked open 1-anchor point to a closed key with shifted Lens preserves the active offset.
         let unstroked_pt = Node::path(NodeId(1), PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0)], false)), Appearance::default());
