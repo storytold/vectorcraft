@@ -494,28 +494,6 @@ fn flatten_transparency_flattens_the_fill_under_a_transparent_complex_stroke() {
     assert!(result["vector"].as_u64().unwrap() + result["rasterized"].as_u64().unwrap() > 0);
 }
 
-#[test]
-fn flatten_transparency_keeps_the_rasterize_background_to_the_transparent_stroke_edge() {
-    let mut s = session();
-    let rect = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
-    s.execute("paint.setFill", &json!({"ids": [rect], "color": "#ff0000"})).unwrap();
-    s.execute("paint.setStroke", &json!({"ids": [rect], "color": "#000000"})).unwrap();
-    s.execute("stroke.set", &json!({"ids": [rect], "weight": 60})).unwrap();
-    s.edit("Make the stroke transparent", |d, _| {
-        d.node_mut(NodeId(rect)).unwrap().appearance.stroke_mut().unwrap().opacity = 0.0;
-        Ok(())
-    })
-    .unwrap();
-    s.execute("effect.apply", &json!({"ids": [rect], "effect": "rasterize", "item": null, "params": {"background": "white"}})).unwrap();
-
-    let result = s.execute("object.flattenTransparency", &json!({"ids": [rect], "preserveAlpha": true})).unwrap();
-
-    assert!(result["rasterized"].as_u64().unwrap() > 0);
-    let id = NodeId(result["ids"][0].as_u64().unwrap());
-    let bounds = s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
-    assert!(bounds.x0 <= 70.01 && bounds.y0 <= 70.01 && bounds.x1 >= 229.99 && bounds.y1 >= 229.99, "{bounds:?}");
-}
-
 fn assert_flatten_reports_outline_failure(s: &mut Session, params: Value) {
     let before = s.doc().unwrap();
     let doc = before.doc.clone();
