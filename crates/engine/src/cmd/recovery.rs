@@ -587,6 +587,11 @@ impl Recovery {
         self.default_folder = folder;
     }
 
+    /// The folder copies go to while the `recoveryFolder` preference is empty, if the app set one.
+    pub fn default_folder(&self) -> Option<&str> {
+        self.default_folder.as_deref()
+    }
+
     /// This session's area, once it has written a copy.
     pub fn own_area(&self) -> Option<&str> {
         self.own.as_ref().map(|o| o.area.as_str())

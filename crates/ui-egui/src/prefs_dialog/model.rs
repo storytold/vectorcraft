@@ -17,7 +17,7 @@ use craft::ui::runtime::env::{LengthUnits, UnitKind};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{GridSize, Unit};
 use vectorcraft_engine::Prefs;
-use vectorcraft_engine::cmd::prefscmds::{PREF_GROUPS, PrefKind, PrefSpec, folder_check, spec};
+use vectorcraft_engine::cmd::prefscmds::{PREF_GROUPS, PrefKind, PrefSpec, spec};
 use vectorcraft_engine::units::{Measure, named_type_unit};
 
 use super::{APP_TITLE_BAR_SHOWN, PrefsWindow, UI_FIELDS, controls, descriptions, placement, script_access};
@@ -42,6 +42,9 @@ pub(super) fn language_choice(pref: &str, languages: Vec<Lang>) -> RowKind<'_> {
     }
     RowKind::choice(value, options)
 }
+
+/// The folder preferences, each shown as a path with Browse… where the host can pick a folder.
+const FOLDER_ROWS: [&str; 4] = ["fontsFolder", "pluginsFolder", "recoveryFolder", "templatesFolder"];
 
 /// The pixel size every point-stored length field of this port uses.
 const PIXELS_PER_INCH: f64 = 72.0;
@@ -433,10 +436,16 @@ impl Live<'_> {
                 RowKind::Color(Rgba::from_hex(&hex).unwrap_or(Rgba::BLACK))
             }
             PrefKind::Text if key == "interfaceLanguage" => language_choice(self.text_of(key), Lang::for_picker()),
-            // File Handling › Data Recovery › Recovery Folder and Plug-ins & Scratch Disks › Additional Plug-ins Folder:
-            // typed, or picked where the host has a folder picker (not on the web).
-            PrefKind::Text if folder_check(key).is_some() && crate::file_asks::can(self.app, PickKind::Folder) => {
-                return self.row(key, "", sp.label, RowKind::Custom);
+            // The folder rows: typed, or picked where the host has a folder picker (not on the web).
+            PrefKind::Text if FOLDER_ROWS.contains(&key) && crate::file_asks::can(self.app, PickKind::Folder) => {
+                let mut row = custom("");
+                if label != sp.label {
+                    row.keywords = intern(format!("{} {label}", row.keywords));
+                }
+                return row;
+            }
+            PrefKind::Text if FOLDER_ROWS.contains(&key) => {
+                return self.row(key, label, sp.label, RowKind::Text(self.text_of(key))).placeholder(self.folder_hint(key));
             }
             PrefKind::Text => RowKind::Text(self.text_of(key)),
         };
@@ -445,6 +454,18 @@ impl Live<'_> {
         match step {
             Some(step) => row.step(step),
             None => row,
+        }
+    }
+
+    /// What the empty field of the folder row `key` shows: the folder used while the setting is empty.
+    fn folder_hint(&self, key: &str) -> &'static str {
+        match key {
+            // The web keeps copies in the browser's storage; a desktop app without a default folder keeps none.
+            "recoveryFolder" if crate::io::is_web(self.app) => tl!("Browser storage"),
+            "recoveryFolder" => self.app.session.recovery.default_folder().map_or(tl!("None"), |f| intern(f.to_string())),
+            // No default where there is no home folder (the web).
+            "templatesFolder" => self.w.templates_default.as_deref().map_or(tl!("None"), |f| intern(f.to_string())),
+            _ => tl!("None"),
         }
     }
 
@@ -753,9 +774,15 @@ impl PreferencesModel for Live<'_> {
             _ => {
                 // The folder rows: typed, or picked with Browse….
                 let Some(sp) = spec(key) else { return false };
-                let changed = PathSetting::new(tl!(sp.label), key, &mut self.w.draft, PickRequest::folder(key)).show(ui).changed;
+                let hint = self.folder_hint(key);
+                let output = PathSetting::new(tl!(sp.label), key, &mut self.w.draft, PickRequest::folder(key)).placeholder(hint).show(ui);
+                let touched = output.changed || output.picked.is_some();
+                if touched {
+                    // OK saves the folder set in the window, even if Browse picks the folder the field already shows.
+                    self.w.touched.insert(key.to_string());
+                }
                 self.w.sync_strings();
-                changed
+                touched
             }
         }
     }
@@ -814,8 +841,9 @@ impl PreferencesDraft for Live<'_> {
             .to::<Map<String, Value>>()
             .unwrap_or_default()
             .into_iter()
-            .filter(|(k, _)| {
+            .filter(|(k, v)| {
                 self.w.edited(k)
+                    && (!FOLDER_ROWS.contains(&k.as_str()) || current.get(k) != Some(v))
                     && (k != "keyHoldDelay"
                         || self.w.explicitly_edited(k)
                         || current.get(k).and_then(Value::as_f64) == self.w.source.get::<Value>(k).as_ref().and_then(Value::as_f64))

@@ -632,7 +632,7 @@ fn the_shown_tool_follows_the_pointer_in_the_frame_it_moves() {
 
 /// One headless canvas frame with `events` → the points it paints: the centres of circles and rectangles and the
 /// points of lines and paths. The selection's anchor marks paint as the shapes their mesh is made of.
-fn painted_points(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<Pos2> {
+pub(super) fn painted_points(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<Pos2> {
     let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), events, ..Default::default() };
     super::selection::tests::RAW_MARKS.with(|on| on.set(true));
     let mut out = ctx.run_ui(raw, |ui| show(app, ui));
@@ -9321,6 +9321,86 @@ fn the_canvas_measures_a_linked_image_again_when_the_file_grows() {
     assert_eq!(app.content_bounds(), Some(original));
     app.session.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(app.content_bounds(), Some(expanded));
+}
+
+#[test]
+fn direct_selection_clears_the_anchor_highlight_when_the_pointer_leaves_the_canvas() {
+    use crate::dialogs::confirm::{ReplaceFilesPrompt, ask_replace_files};
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 50})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.session.prefs.highlight_anchors_on_hover = true;
+    app.select_tool("directSelection");
+    let ctx = crate::testing::ui_context();
+    for _ in 0..3 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    let anchor = Point::new(100.0, 100.0);
+    let at = app.canvas_view().unwrap().to_screen(anchor);
+    let marked = |app: &mut VectorcraftApp| {
+        let view = app.view_info();
+        app.session.overlays(view).iter().any(|o| matches!(o, Overlay::Path { path, .. } if path.bounding_box().center().distance(anchor) < 1e-6))
+    };
+
+    app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    assert!(app.hover_doc.is_some() && marked(&mut app), "hovering the anchor shows its ring");
+
+    let doc = app.session.active().unwrap().uid;
+    ask_replace_files(&mut app, doc, &["/tmp/a.svg".to_string()], &[], "file.export", json!({}));
+    for _ in 0..3 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    assert!(is_open::<ReplaceFilesPrompt>(&app));
+    assert!(app.hover_doc.is_none() && !marked(&mut app), "the modal clears the ring under a resting pointer");
+    assert!(app.dialogs().unwrap().with(|h| h.cancel::<ReplaceFilesPrompt>(&ctx)));
+    for _ in 0..20 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    assert!(app.hover_doc.is_some() && marked(&mut app), "closing the modal restores the ring without moving the pointer");
+
+    app_step(&mut app, &ctx, vec![egui::Event::PointerGone]);
+    assert!(app.hover_doc.is_none());
+    assert!(!marked(&mut app), "leaving the canvas clears the ring");
+}
+
+#[test]
+fn direct_selection_refreshes_the_anchor_highlight_after_a_pan_under_a_resting_pointer() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 50})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.session.prefs.highlight_anchors_on_hover = true;
+    app.select_tool("directSelection");
+    let ctx = crate::testing::ui_context();
+    for _ in 0..3 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    let anchor = Point::new(100.0, 100.0);
+    let canvas = app.canvas_view().unwrap();
+    let at = canvas.to_screen(anchor);
+    let marked = |app: &mut VectorcraftApp| {
+        let view = app.view_info();
+        app.session.overlays(view).iter().any(|o| matches!(o, Overlay::Path { path, .. } if path.bounding_box().center().distance(anchor) < 1e-6))
+    };
+    app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    assert!(marked(&mut app), "hovering the anchor shows its ring");
+
+    app.view_mut().unwrap().center = canvas.center + craft_geom::Vec2::new(50.0, 25.0);
+    // Empty frames advance the clock past HOVER_STILL_SECS while the pointer stays still.
+    for _ in 0..20 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    assert!(app.hover_doc.is_some() && !marked(&mut app), "the pan moves the anchor away from the resting pointer");
+
+    app.view_mut().unwrap().center = canvas.center;
+    app_step(&mut app, &ctx, vec![]);
+    assert!(!marked(&mut app), "returning to the same view does not revive the old ring during the pan");
+    for _ in 0..20 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    assert!(marked(&mut app), "the anchor under the resting pointer is marked once the view settles");
 }
 
 /// While the wheel pans the view under a resting pointer, the canvas keeps the tool's last cursor instead of asking the
