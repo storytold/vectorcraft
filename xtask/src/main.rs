@@ -963,11 +963,13 @@ mod tests {
     use super::*;
     use shards::{Group, Split, Targets};
 
-    /// Trunk builds the two binaries separately. Checking the whole workspace at once
-    /// would let one browser target borrow the other's random source.
+    /// Check the panels and each browser binary separately so Cargo feature unification
+    /// cannot hide a missing random source in one of them.
     #[test]
-    fn wasm_randomness_is_selected_by_each_binary() {
-        for (package, browser) in [("vectorcraft-engine", false), ("vectorcraft-web", true), ("vectorcraft-plugin-worker", true)] {
+    fn wasm_randomness_is_selected_per_target() {
+        for (package, browser) in
+            [("vectorcraft-engine", false), ("vectorcraft-ui-egui", true), ("vectorcraft-web", true), ("vectorcraft-plugin-worker", true)]
+        {
             let mut cmd = cargo();
             cmd.args([
                 "tree",
