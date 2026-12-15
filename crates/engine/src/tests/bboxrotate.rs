@@ -685,7 +685,7 @@ fn linked_page_sizes_fit_legacy_rounded_rectangles_with_scaling_corners() {
 
 #[test]
 fn linked_page_sizes_scale_strokes_that_supply_a_lines_short_dimension() {
-    for (to, key) in [([160, 60], "height"), ([60, 160], "width")] {
+    for (to, key, other) in [([160, 60], "height", "width"), ([60, 160], "width", "height")] {
         let mut s = session();
         let id = id_of(&s.execute("shape.line", &json!({"x1": 60, "y1": 60, "x2": to[0], "y2": to[1]})).unwrap());
         s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
@@ -695,16 +695,25 @@ fn linked_page_sizes_scale_strokes_that_supply_a_lines_short_dimension() {
         let short = |r: Rect| if key == "width" { r.width() } else { r.height() };
         let long = |r: Rect| if key == "width" { r.height() } else { r.width() };
 
-        for strokes in [true, false] {
-            let scale = 2.0;
-            s.execute("object.setBounds", &json!({key: scale * short(before), "basis": "page", "proportional": true, "strokes": strokes})).unwrap();
-            let after = page_bounds(&s);
-            let expected = if strokes { scale } else { 1.0 };
-            assert!(near(short(after), short(before) * expected), "{key}, strokes {strokes}: {before:?} to {after:?}");
-            assert!(near(long(after), long(before) * scale), "{key}, strokes {strokes}: {before:?} to {after:?}");
-            assert!(after.center().distance(before.center()) < 1e-6);
-            s.execute("edit.undo", &json!({})).unwrap();
-        }
+        let scale = 2.0;
+        s.execute("object.setBounds", &json!({key: scale * short(before), "basis": "page", "proportional": true, "strokes": true})).unwrap();
+        let after = page_bounds(&s);
+        assert!(near(short(after), short(before) * scale), "{key}: {before:?} to {after:?}");
+        assert!(near(long(after), long(before) * scale), "{key}: {before:?} to {after:?}");
+        assert!(after.center().distance(before.center()) < 1e-6);
+        s.execute("edit.undo", &json!({})).unwrap();
+
+        let fixed = json!({key: scale * short(before), "basis": "page", "proportional": true, "strokes": false});
+        let err = s.execute("object.setBounds", &fixed).unwrap_err().to_string();
+        assert!(err.contains(&format!("linked {key} cannot change")), "{err}");
+        assert_eq!(page_bounds(&s), before);
+
+        s.execute("object.setBounds", &json!({other: scale * long(before), "basis": "page", "proportional": true, "strokes": false})).unwrap();
+        let after = page_bounds(&s);
+        assert!(near(short(after), short(before)), "{key}: {before:?} to {after:?}");
+        assert!(near(long(after), long(before) * scale), "{key}: {before:?} to {after:?}");
+        assert!(after.center().distance(before.center()) < 1e-6);
+        s.execute("edit.undo", &json!({})).unwrap();
 
         s.begin_interaction("Transform").unwrap();
         s.preview("object.setBounds", &json!({key: 0, "basis": "page", "proportional": true, "strokes": true})).unwrap();
@@ -715,7 +724,9 @@ fn linked_page_sizes_scale_strokes_that_supply_a_lines_short_dimension() {
 
         s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": false})).unwrap();
         let points = anchors(&s, id);
-        s.execute("object.setBounds", &json!({key: 20, "basis": "page", "proportional": true, "strokes": true})).unwrap();
+        let no_stroke = json!({key: 20, "basis": "page", "proportional": true, "strokes": true});
+        let err = s.execute("object.setBounds", &no_stroke).unwrap_err().to_string();
+        assert!(err.contains(&format!("linked {key} cannot change")), "{err}");
         assert_eq!(anchors(&s, id), points, "a geometric zero has no stroke width to fit");
     }
 }
