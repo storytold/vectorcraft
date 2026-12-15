@@ -389,7 +389,8 @@ pub(super) fn selected_paint_at<'a>(cx: &ToolContext<'a>, p: Point) -> Option<Co
     let hit = hit_test(cx.doc, p, cx.hit_options())?;
     let objects = &cx.selection.objects;
     let n = cx.doc.node(hit.leaf)?;
-    let owner = if cx.selection.target == Some(n.id) { n } else { cx.doc.appearance_owner(n) };
+    // A selected type path has a paint of its own, also in a compound.
+    let owner = if cx.selection.target == Some(n.id) || cx.selection.is_type_paths() { n } else { cx.doc.appearance_owner(n) };
     let selected = objects.contains(&owner.id)
         || (vectorcraft_doc::owns_members_appearance(owner)
             && objects.iter().filter_map(|id| cx.doc.node(*id)).any(|o| cx.doc.appearance_owner(o).id == owner.id));

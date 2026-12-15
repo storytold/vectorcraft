@@ -44,6 +44,13 @@ fn activating_shared_contents_selects_members_of_both_groups() {
     let mut selected: Vec<_> = app.session.active().unwrap().selection.objects.iter().map(|id| id.0).collect();
     selected.sort_unstable();
     assert_eq!(selected, members);
+    // For a group in a compound shape the panel lists the shape, whose members the row selects.
+    app.run("select.set", json!({"ids": groups})).unwrap();
+    app.run("object.compoundShape.make", json!({})).unwrap();
+    app.run("select.set", json!({"ids": [groups[0]]})).unwrap();
+    let owner = node(&app);
+    activate(&mut app, &owner, RowKey::Contents);
+    assert_eq!(json!(app.session.active().unwrap().selection.objects.iter().map(|id| id.0).collect::<Vec<_>>()), json!(groups));
 }
 
 /// The panel's picked rows, lead and anchor.

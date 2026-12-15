@@ -164,11 +164,14 @@ fn compound_appearance_select_same_uses_the_active_fill() {
     for (id, color) in [(red, "#ff0000"), (blue, "#0000ff")] {
         run(&mut s, "appearance.setItem", json!({"ids": [id.0], "index": 0, "color": color}));
     }
-    run(&mut s, "select.set", json!({"ids": [member.0]}));
-    run(&mut s, "appearance.setActiveItem", json!({"index": 2}));
-    run(&mut s, "select.same.appearanceAttribute", json!({}));
-    let selected = &s.doc().unwrap().selection.objects;
-    assert!(selected.contains(&red) && !selected.contains(&blue), "{selected:?}");
+    // The active row and the same row given as `item` name the compound's fill.
+    for (active, params) in [(json!(2), json!({})), (json!(null), json!({"item": 2}))] {
+        run(&mut s, "select.set", json!({"ids": [member.0]}));
+        run(&mut s, "appearance.setActiveItem", json!({"index": active}));
+        run(&mut s, "select.same.appearanceAttribute", params.clone());
+        let selected = &s.doc().unwrap().selection.objects;
+        assert!(selected.contains(&red) && !selected.contains(&blue), "{params}: {selected:?}");
+    }
 }
 
 #[test]

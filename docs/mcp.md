@@ -1564,7 +1564,8 @@ design art is selected or given), `threeD.mapGraphic`,
 the paint and stroke weight for new art and the remembered colors as they are. When the first selected object is design art, the commands
 do not use the Appearance panel's active row. Rows and effects given with `aligned: true` are those of the first of
 `ids`, or without `ids` of the first selected object (for a member of a compound path or compound shape, the compound),
-which the Appearance panel lists, wherever that object paints. Without `ids` or `id`, an aligned edit is an error if
+which the Appearance panel lists, wherever that object paints. When the listed object only contains targets, as with
+`target: "contents"`, they are those of the first target in it. Without `ids` or `id`, an aligned edit is an error if
 the listed object neither is nor contains a target. An aligned effect index absent from the reference list is an error.
 When that object is design art, they are rows of its stack in `appearance.setItem`, `appearance.removeItem`, `appearance.duplicateItem`,
 `transparency.set` with an `item`, `effect.apply`, `appearance.addEffect` and the other `effect.*` commands that edit,
@@ -8248,7 +8249,8 @@ object's, type its characters'). `graphicStyle.apply {name, ids?}` gives the obj
 style's look: editing their appearance or transparency breaks the link, and `graphicStyle.redefine {name?, id?}`
 updates only the objects still linked. Without `id`, `graphicStyle.new` and the object form of `graphicStyle.redefine`
 require at least one selected object and read the object whose stack the Appearance panel shows. This is the
-targeted object or layer, or the first selected object (the compound when that object is a compound member).
+targeted object or layer, or the first selected object (the compound when that object is a compound member). When a
+group or layer that contains the first selected object is selected too, they read the outermost such group or layer.
 Art dragged off the canvas, or the Appearance panel's thumbnail, dropped on a
 style in the Graphic Styles panel with Alt held runs `graphicStyle.redefine` with that style's `name` and the object's
 `id` (the first object of the art); an object already linked to the style with its look changes nothing.

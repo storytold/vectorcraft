@@ -676,6 +676,26 @@ fn type_path_review_freeform_annotator_reads_the_selected_frame() {
     assert!(super::super::freeform::Annotator::of(&cx(&d, &selection, &paint)).is_none());
 }
 
+/// A type path in a compound shape keeps its own paint, so a click on its frame aims at the type.
+#[test]
+fn a_click_on_a_type_path_in_a_compound_shape_aims_at_the_type() {
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+
+    let (mut d, _, owner, sibling) = compound_with_gradient_member();
+    let mut text = TextObject::point(Point::ZERO, "", CharStyle::default());
+    text.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(220.0, 100.0, 320.0, 200.0)) };
+    text.type_path_paint = Some(Box::new(vectorcraft_doc::Appearance::default_art()));
+    d.node_mut(sibling).unwrap().kind = NodeKind::Text(Box::new(text));
+    let mut s = Selection::default();
+    s.set_type_paths([sibling]);
+    let p = paint();
+    let mut context = cx(&d, &s, &p);
+    context.outline = true;
+    let at = Point::new(320.0, 170.0);
+    assert_eq!(selected_paint_at(&context, at).map(|n| n.id), Some(sibling));
+    assert_eq!(d.appearance_owner(d.node(sibling).unwrap()).id, owner);
+}
+
 /// Annotators share the engine fallback when a selected frame lacks the active stroke index.
 #[test]
 fn review6_frame_annotator_resolves_selection_wide_rows() {

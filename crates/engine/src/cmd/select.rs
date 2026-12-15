@@ -1517,13 +1517,12 @@ enum Attribute {
 
 fn same_attribute(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "select.same.appearanceAttribute";
-    let explicit = index_opt(p, "item", cmd)?;
+    let item = index_opt(p, "item", cmd)?.or(s.appearance_item());
     let st = s.doc()?;
-    let (refn, _) = same_reference(st, cmd)?;
-    let (refn, item) = match (explicit, s.appearance_item()) {
-        (None, Some(index)) => (super::appearance::selected_appearance_owner(st, refn), Some(index)),
-        _ => (refn, explicit),
-    };
+    let (refn, members) = same_reference(st, cmd)?;
+    // A row, given or active, is one of the stack the Appearance panel lists, but for the member paths compared in an
+    // isolated compound path.
+    let refn = if item.is_some() && !members { super::appearance::selected_appearance_owner(st, refn) } else { refn };
     let ap = &refn.appearance;
     let attr = match (item.and_then(|i| ap.items.get(i)), ap.effects.first()) {
         (Some(it), _) => Attribute::Item(it.clone()),
