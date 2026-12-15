@@ -1066,7 +1066,7 @@ pub(super) fn output_linked_images<'a>(
         editing_brush_art(doc, |doc| {
             // A verified placed document may have moved with its assets. Preserve the local SVG
             // href policy only for the document being exported, not for recovered placements.
-            use_raster_sources(doc, &recovered, base, !verify_primary && matches!(art, OutputArt::AllWithReadableLinks));
+            use_raster_sources(doc, &recovered, base, !verify_primary && matches!(art, OutputArt::AllWithReadableLinks), &mut decoded);
             for (key, recovered) in recovered {
                 if recovered.unread {
                     super::place::dcs::add_spot_swatches(doc, &recovered.image.blob.spot_plates());
@@ -1108,7 +1108,13 @@ struct RecoveredImage {
     unread: bool,
 }
 
-fn use_raster_sources(d: &mut Document, sources: &BTreeMap<String, RecoveredImage>, base: LinkBase<'_>, preserve_readable_links: bool) {
+fn use_raster_sources(
+    d: &mut Document,
+    sources: &BTreeMap<String, RecoveredImage>,
+    base: LinkBase<'_>,
+    preserve_readable_links: bool,
+    decoded: &mut OutputImageCache,
+) {
     let pick = |n: &Node| matches!(&n.kind, NodeKind::Image(im) if im.link.is_some() && sources.contains_key(&im.key));
     let previews: BTreeMap<_, _> = sources.keys().filter_map(|key| d.images.get(key).map(|blob| (key, blob.bytes.clone()))).collect();
     let mut readable = BTreeMap::new();
@@ -1127,7 +1133,7 @@ fn use_raster_sources(d: &mut Document, sources: &BTreeMap<String, RecoveredImag
                     if preserve_readable_links {
                         file.read().is_ok()
                     } else {
-                        read_output_image(&im.key, link, file, previews.get(&im.key), OutputImageCheck::VerifyOriginal).is_some()
+                        read_output_image(&im.key, link, file, previews.get(&im.key), OutputImageCheck::VerifyOriginal, decoded).is_some()
                     }
                 })
             });
