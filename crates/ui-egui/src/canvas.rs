@@ -62,7 +62,7 @@ pub(crate) use raster::{TEST_STACK_BUDGET, assert_handed_over, clear_handed_over
 pub(crate) use rulers::{general_lengths, stroke_lengths};
 pub use selection::HoverObjectKey;
 pub(crate) use task_bar::{TASK_BAR_ACTIONS, TASK_BAR_CHIPS, has_colors, is_task_bar_action, read_hidden_task_bar_actions};
-pub(crate) use tool_adapter::{RotateViewCanvasTool, busy_tool, in_gesture, pose_on_page, tool_enter};
+pub(crate) use tool_adapter::{RotateViewCanvasTool, busy_tool, canvas_has_keys, in_gesture, pose_on_page, tool_enter, view_tool_held};
 pub use tool_adapter::{apply_requests, dispatch, mods};
 
 /// Which body a document's canvas runs: the current window's interactive one, or a display-only
@@ -551,7 +551,8 @@ fn show_body(
         if was_visible && !task_bar_visible && app.session.tool_id() == "place" {
             ui.ctx().request_discard("canvas task bar hidden");
         }
-        let editing = app.session.tool_wants_text();
+        let view = app.view_info();
+        let edited = app.session.tool_ime_target(view);
         let editor = crate::type_editing::show(app, ui);
         if let Some(BodyTool { pass, advanced }) = tool {
             let (reply, overlays_at) = advanced.unwrap_or_else(|| tool_adapter::run(app, ui, pass));
@@ -559,15 +560,14 @@ fn show_body(
                 tool_adapter::show_overlays(app, ui, space, view_info);
             }
             out.reply = Some(reply);
-            if let Some(editor) = editor
-                && matches!(pass.press.phase, PressPhase::Release { .. } | PressPhase::Cancel { .. })
-            {
-                crate::type_editing::keep_keys(app, ui.ctx(), editor);
+            if let Some(editor) = editor {
+                crate::type_editing::keep_keys(app, ui.ctx(), pass.id, editor, pass.press.phase);
             }
         }
-        // An edit the tool host started (a double-click on type) shows its editor in the same pass, so the keys of the
-        // next frame are the edit's.
-        if !editing {
+        // An edit the tool host started (a double-click on type, a press in other type during an edit) shows its editor in
+        // the same pass, so the keys of the next frame are the edit's.
+        let view = app.view_info();
+        if app.session.tool_ime_target(view) != edited {
             crate::type_editing::show(app, ui);
         }
     }
