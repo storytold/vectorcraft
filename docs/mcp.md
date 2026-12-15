@@ -12871,7 +12871,9 @@ file whose name another open document already has as its file opens untitled, an
 file name another open document shares asks for a name and a format, suggesting a numbered name no open document
 uses. The app checks the suggestion again after any follow-up options or confirmation dialog. If another document
 took the name, Save asks again with the next available number. You can replace the suggestion with a name of your
-choice. With the preference off, the document opens untitled and its first Save asks for a name and a format
+choice. An automatic save to the hosting page checks every filename it will write, including companion files.
+If a name is taken or too long, the app stops before writing any files.
+With the preference off, the document opens untitled and its first Save asks for a name and a format
 (see `docs/web-embed.md`). Keep the cleaned filename within 255 characters, including the extension.
 The `vectorcraft:open` bridge keeps the first 255 characters. With `window.vectorcraft.openFile`, a longer
 cleaned name opens the document untitled even with the preference on, so its first Save asks for a name

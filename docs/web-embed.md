@@ -65,6 +65,8 @@ Hosting is opt-in. Without either switch, nothing changes: saves and exports dow
   whose name another open document also saves under asks, suggesting a numbered name
   (`figure-2.svg`) that no open document uses. The app checks the suggestion again after any
   follow-up options or confirmation dialog and asks again if another document took the name.
+  An automatic save to the hosting page checks every filename it will write, including companion
+  files. If a name is taken or too long, the app stops before writing any files.
   The app compares names as received by the host. It takes the last path component, removes
   control characters, trims surrounding whitespace, and keeps up to 255 characters. Save As
   and Save a Copy still ask. A PDF's pages never open linked in the web build.

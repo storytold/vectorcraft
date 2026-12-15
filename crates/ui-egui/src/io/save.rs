@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -19,7 +20,7 @@ use sha2::{Digest as _, Sha256};
 use vectorcraft_engine::file_access::ScopeHandle;
 
 use super::export::file_url;
-use super::open::{HOST_FILE_NAME_LIMIT, cleaned_host_file_name, host_file_name, host_name_taken, note_recent};
+use super::open::{HOST_FILE_NAME_LIMIT, cleaned_host_file_name, host_file_name, host_name_taken, note_recent, other_host_names};
 use super::{
     EngineError, Format, Progress, SAVE_FORMATS, SaveMode, SavePlan, SavedView, Services, TEMPLATE_FORMATS, Value, VectorcraftApp, Writer,
     background, dialogs, fileio, json, progress, svg_options,
@@ -780,7 +781,7 @@ fn write_step(app: &mut VectorcraftApp, uid: u64, path: &str, target: SaveTarget
     };
     let own = target == SaveTarget::InPlace && app.session.active().is_some_and(|st| st.path.as_deref() == Some(path));
     if own {
-        return plan(app, mode, &params).and_then(|plan| write_plan(app, plan, (save_command(mode), params), retry));
+        return plan(app, mode, &params).and_then(|plan| write_plan(app, plan, (save_command(mode), params), retry, false));
     }
     let first = plan(app, mode, &acknowledged(&params))?;
     let answered = path.to_string();
@@ -792,7 +793,7 @@ fn write_step(app: &mut VectorcraftApp, uid: u64, path: &str, target: SaveTarget
         let folder = Path::new(&answered).parent().map(Path::to_path_buf);
         return ask_again(app, mode, &params, ask, target, retrying, (name, folder));
     }
-    replaces_unasked(app, &answered, &path, move |app, path| finish_picked(app, mode, &params, ask, &path, retrying))
+    replaces_unasked(app, &answered, &path, move |app, path| finish_picked(app, mode, &params, ask, &path, retrying, false))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1418,11 +1419,8 @@ pub(super) fn save_suggesting(
     let ask = ask_options && !has_options(p);
     // On the web, Save asks when another open document uses the destination's file name.
     let web = is_web(app);
-    if web
-        && mode == SaveMode::Save
-        && p.get("path").and_then(Value::as_str).is_none()
-        && let Some(name) = host_file_name(first.path.as_deref().unwrap_or(&first.name))
-    {
+    let automatic = web && mode == SaveMode::Save && p.get("path").and_then(Value::as_str).is_none();
+    if automatic && let Some(name) = host_file_name(first.path.as_deref().unwrap_or(&first.name)) {
         let uid = app.session.active().map(|st| st.uid);
         if host_name_taken(app, &name, uid) {
             return Ok(suggest_host_name(app, &name, first.format, uid));
@@ -1440,7 +1438,7 @@ pub(super) fn save_suggesting(
         }
         // Only `path` was asked about: the files written beside it are checked against the file
         // the document was read from when the save writes them.
-        return write_plan(app, plan(app, mode, p)?, (save_command(mode), with_path(p, &path)), None);
+        return write_plan(app, plan(app, mode, p)?, (save_command(mode), with_path(p, &path)), None, automatic);
     }
     let retrying = suggestion.is_some();
     let name = suggestion.as_ref().map_or_else(|| first.name.clone(), |(name, _)| (*name).to_string());
@@ -1460,7 +1458,7 @@ pub(super) fn save_suggesting(
         return start_flow(app, &first, Start { mode, params: p, ask_options, target, retry: None, name, directory, retrying });
     }
     let picked = with_picked_type(&name, &name, None, first.format, mode);
-    finish_picked(app, mode, p, ask_options, &picked, retrying)
+    finish_picked(app, mode, p, ask_options, &picked, retrying, automatic)
 }
 
 /// Opens the web's Save As dialog with the first numbered name after `base` that no other open
@@ -1495,6 +1493,10 @@ pub(crate) fn save_under_host_suggestion(app: &mut VectorcraftApp, mode: SaveMod
         }) {
             return Ok(asked);
         }
+        if app.services.host_bridge {
+            remember_view(app);
+            return write_plan(app, plan(app, mode, p)?, (save_command(mode), p.clone()), None, true);
+        }
     }
     app.run(save_command(mode), p.clone())
 }
@@ -1521,7 +1523,15 @@ fn available_host_name(app: &VectorcraftApp, name: &str, format: &Format, uid: O
 
 /// The rest of a save to the path the save panel's answer was made into: the options dialog of
 /// the picked format, or the write.
-fn finish_picked(app: &mut VectorcraftApp, mode: SaveMode, p: &Value, ask_options: bool, picked: &str, retrying: bool) -> Result<Value, String> {
+fn finish_picked(
+    app: &mut VectorcraftApp,
+    mode: SaveMode,
+    p: &Value,
+    ask_options: bool,
+    picked: &str,
+    retrying: bool,
+    automatic: bool,
+) -> Result<Value, String> {
     let first = plan(app, mode, &acknowledged(p))?;
     let ask = ask_options && !has_options(p);
     // Only the read-only retry carries options for the original format through Save As.
@@ -1537,15 +1547,29 @@ fn finish_picked(app: &mut VectorcraftApp, mode: SaveMode, p: &Value, ask_option
         o.insert("path".into(), json!(picked));
     }
     let chosen = plan(app, mode, &acknowledged(&q))?;
-    if let Some(r) = chosen.path.as_deref().and_then(|path| ask_before_losing(app, path, save_command(mode), &q)) {
-        return Ok(r);
+    if let Some(path) = chosen.path.as_deref() {
+        let asked = if automatic && app.services.host_bridge {
+            ask_before_losing_with(app, path, &q, |app, message, detail, params| {
+                dialogs::confirm::ask_in_document_then(
+                    app,
+                    message,
+                    detail,
+                    Box::new(move |app| write_plan(app, plan(app, mode, &params)?, (save_command(mode), params), None, true)),
+                );
+            })
+        } else {
+            ask_before_losing(app, path, save_command(mode), &q)
+        };
+        if let Some(r) = asked {
+            return Ok(r);
+        }
     }
     if (ask || changed_retry_format) && asks_options(mode, chosen.format) {
         let path = chosen.path.clone().unwrap_or_default();
         return ask_format_options(app, mode, chosen.format, &path);
     }
     let chosen = plan(app, mode, &q)?;
-    write_plan(app, chosen, (save_command(mode), q), None)
+    write_plan(app, chosen, (save_command(mode), q), None, automatic)
 }
 
 /// `p` (an object, else none) with `path`.
@@ -1829,6 +1853,23 @@ fn writer_error(e: String) -> EngineError {
     if stopped && cancel::is_cancelled() { EngineError::Cancelled } else { EngineError::Other(e) }
 }
 
+/// Check the names the hosting page would receive before sending any files.
+fn check_host_outputs(paths: &[&str], content_named: Range<usize>, occupied: &HashSet<String>) -> Option<String> {
+    let mut seen = HashSet::new();
+    for (i, path) in paths.iter().enumerate() {
+        let Some(name) = cleaned_host_file_name(path) else { continue };
+        let message = if name.chars().count() > HOST_FILE_NAME_LIMIT {
+            tl!("“{name}” is too long. Choose another name or change the save options.")
+        } else if !content_named.contains(&i) && (occupied.contains(&name) || !seen.insert(name.clone())) {
+            tl!("“{name}” is already in use. Choose another name or change the save options.")
+        } else {
+            continue;
+        };
+        return Some(crate::i18n::fmt(message, &[("name", &name)]));
+    }
+    None
+}
+
 /// Write a planned save through the services and report it in the status bar.
 /// With Background Save on, the file is encoded and written from a snapshot off the UI thread
 /// ([`background`]): this returns `{path, background: true, status, format, warnings}` at once
@@ -1842,6 +1883,7 @@ fn write_plan(
     plan: SavePlan,
     again: (&'static str, Value),
     retry: Option<super::read_only_save::Retry>,
+    automatic: bool,
 ) -> Result<Value, String> {
     let uid = app.session.active().ok_or("no document")?.uid;
     // Only the web writes a save that names no file, as a download; elsewhere such a save would
@@ -1854,6 +1896,7 @@ fn write_plan(
     if app.background.busy_with(uid) {
         background::wait_all(app);
     }
+    let occupied = (automatic && app.services.host_bridge).then(|| other_host_names(app, Some(uid)).collect::<HashSet<_>>());
     // The flow's write this save runs, if any: its result is reported by the write's id.
     #[cfg(not(target_arch = "wasm32"))]
     let write_id = app.saves.flows.get(&uid).and_then(SaveFlow::running_write);
@@ -1938,7 +1981,12 @@ fn write_plan(
             own_refused = own_path.as_deref() == Some(p) && matches!(&r, Err(EngineError::ReadOnlyLocation(_)));
             r
         };
-        let check = |paths: &[&str]| {
+        let mut name_error = None;
+        let check = |paths: &[&str], content_named| {
+            if let Some(error) = occupied.as_ref().and_then(|occupied| check_host_outputs(paths, content_named, occupied)) {
+                name_error = Some(error);
+                return Some(Value::Null);
+            }
             let path = job.plan().path.as_deref().unwrap_or_default();
             let replaced = replaced_files(exists.as_ref(), path, &known, paths.iter().copied());
             (!replaced.is_empty()).then(|| json!({ "replaces": replaced }))
@@ -1957,7 +2005,7 @@ fn write_plan(
                 note(p, hash.map(|h| h.finalize().into()));
                 observed(p, r)
             }),
-            (_, Some(write), _) => job.write_unless(check, |p, b| {
+            (_, Some(write), _) => job.write_unless_with_content_names(check, |p, b| {
                 note(p, Some(content_digest(b)));
                 observed(p, write(p, b))
             }),
@@ -1967,11 +2015,14 @@ fn write_plan(
                 note(p, hash.map(|h| h.finalize().into()));
                 r.map_err(writer_error)
             }),
-            _ => job.write_unless(check, |p, b| {
+            _ => job.write_unless_with_content_names(check, |p, b| {
                 note(p, Some(content_digest(b)));
                 write(p, b).map_err(writer_error)
             }),
         };
+        if let Some(error) = name_error {
+            return Err(error);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if let (Ok(v), Some(path)) = (&r, job.plan().path.as_deref())
             && v.get("replaces").is_none()
@@ -2129,7 +2180,7 @@ mod tests {
         st.converted = true;
         let pathless = plan(&app, SaveMode::Save, &json!({})).unwrap();
         assert_eq!(pathless.path, None);
-        assert_eq!(write_plan(&mut app, pathless, ("file.save", json!({})), None), Err(NO_FILE_TO_SAVE.to_string()));
+        assert_eq!(write_plan(&mut app, pathless, ("file.save", json!({})), None, false), Err(NO_FILE_TO_SAVE.to_string()));
         assert!(picker.written().is_empty());
         assert!(app.session.active().unwrap().is_dirty());
     }

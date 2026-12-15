@@ -382,6 +382,7 @@ fn hosted(save_in_place: bool) -> (VectorcraftApp, Written, crate::services::Inb
             Ok(())
         })),
         page_inbox: Some(page.clone()),
+        host_bridge: true,
         ..Default::default()
     };
     let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
@@ -590,6 +591,135 @@ fn a_suggested_name_a_longer_extension_pushes_past_the_limit_is_refitted() {
     let refitted = dialog(&mut app).text("path").unwrap().to_string();
     assert_eq!(refitted.chars().count(), 255);
     assert!(refitted.ends_with("-2.vectorcraft"), "{refitted}");
+}
+
+#[test]
+fn a_suggested_legacy_save_checks_the_artboard_filenames_before_writing() {
+    for (taken, long, typed) in [(true, false, false), (false, true, false), (false, false, false), (true, false, true)] {
+        let (mut app, written, page) = hosted(true);
+        suggesting_figure_2(&mut app, &page);
+        let board = if long { "é".repeat(245) } else { "Back".into() };
+        app.run("artboard.new", json!({"x": 200, "y": 0, "width": 100, "height": 80, "name": board})).unwrap();
+        if taken {
+            let owner = app.session.documents()[0].uid;
+            let name = if typed { "chosen-Back.ai" } else { "figure-2-Back.ai" };
+            app.session.document_mut(owner).unwrap().path = Some(format!("drafts/{name}"));
+        }
+        set(&mut app, "format", json!("ai"));
+        frame(&mut app);
+        set(&mut app, "aiVersion", json!("7"));
+        if typed {
+            set(&mut app, "path", json!("chosen.ai"));
+        }
+        ok(&mut app);
+        if (taken || long) && !typed {
+            assert!(written.borrow().is_empty(), "the entire save must stop before writing its first file");
+            assert!(app.session.active().unwrap().is_dirty());
+            let reason = if long { "is too long" } else { "figure-2-Back.ai” is already in use" };
+            assert!(app.ui.status.contains(reason), "{}", app.ui.status);
+        } else {
+            let names: Vec<_> = written.borrow().iter().map(|(name, _)| name.clone()).collect();
+            let stem = if typed { "chosen" } else { "figure-2" };
+            assert_eq!(names.len(), 2);
+            assert!(names.contains(&format!("{stem}-Back.ai")), "{names:?}");
+        }
+    }
+}
+
+#[test]
+fn an_in_place_web_save_checks_separate_native_artboard_filenames_before_writing() {
+    let (mut app, written, page) = hosted(true);
+    host_opens(&mut app, &page, "owner.svg", HOSTED_SVG);
+    host_opens(&mut app, &page, "figure.svg", HOSTED_SVG);
+    app.run("artboard.new", json!({"x": 200, "y": 0, "width": 100, "height": 80, "name": "Back"})).unwrap();
+    let owner = app.session.documents()[0].uid;
+    app.session.document_mut(owner).unwrap().path = Some("drafts/figure-Back.vectorcraft".into());
+    let st = app.session.doc_mut().unwrap();
+    st.path = Some("figure.vectorcraft".into());
+    st.format = "vectorcraft";
+    let params = json!({"options": {"separateArtboards": true}});
+    let result = app.run("file.save", params.clone());
+    assert!(written.borrow().is_empty(), "the master file must not be written before checking its siblings");
+    assert!(result.unwrap_err().contains("figure-Back.vectorcraft"));
+    assert!(app.session.active().unwrap().is_dirty());
+
+    app.session.document_mut(owner).unwrap().path = None;
+    app.run("file.save", params).unwrap();
+    let names: Vec<_> = written.borrow().iter().map(|(name, _)| name.clone()).collect();
+    assert!(names.iter().any(|name| name == "figure.vectorcraft"), "{names:?}");
+    assert!(names.iter().any(|name| name == "figure-Back.vectorcraft"), "{names:?}");
+}
+
+#[test]
+fn an_automatic_host_save_checks_companions_of_other_open_documents() {
+    let (mut app, written, page) = hosted(true);
+    let params = json!({"options": {"separateArtboards": true}});
+    let shared = "figure-Back-Detail.vectorcraft";
+    host_opens(&mut app, &page, "figure.svg", HOSTED_SVG);
+    let owner = app.session.active_index().unwrap();
+    let st = app.session.doc_mut().unwrap();
+    st.path = Some("figure.vectorcraft".into());
+    st.format = "vectorcraft";
+    app.run("artboard.new", json!({"x": 200, "y": 0, "width": 100, "height": 80, "name": "Back-Detail"})).unwrap();
+    for _ in 0..2 {
+        written.borrow_mut().clear();
+        app.run("file.save", params.clone()).unwrap();
+        assert!(written.borrow().iter().any(|(name, _)| name == shared), "a document can write its own companion again");
+    }
+
+    host_opens(&mut app, &page, "other.svg", HOSTED_SVG);
+    let st = app.session.doc_mut().unwrap();
+    st.path = Some("figure-Back.vectorcraft".into());
+    st.format = "vectorcraft";
+    app.run("artboard.new", json!({"x": 200, "y": 0, "width": 100, "height": 80, "name": "Detail"})).unwrap();
+    written.borrow_mut().clear();
+    let result = app.run("file.save", params.clone());
+    assert!(written.borrow().is_empty(), "the collision must stop the entire save");
+    assert!(result.unwrap_err().contains(shared));
+    assert!(app.session.active().unwrap().is_dirty());
+
+    app.run("file.close", json!({"index": owner})).unwrap();
+    app.run("file.save", params).unwrap();
+    assert!(written.borrow().iter().any(|(name, _)| name == shared), "only open documents reserve names");
+}
+
+#[test]
+fn automatic_host_saves_share_identical_linked_images() {
+    let (mut app, written, page) = hosted(true);
+    // Reuse the one-pixel PNG from the SVG import tests.
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="80">
+        <image width="20" height="20" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAwS2OUAAAAABJRU5ErkJggg=="/>
+    </svg>"#;
+    let params = json!({"options": {"images": "link"}});
+    host_opens(&mut app, &page, "first.svg", svg);
+    host_opens(&mut app, &page, "second.svg", svg);
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    let first = app.run("file.save", params.clone()).unwrap();
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    let second = app.run("file.save", params).unwrap();
+    assert_eq!(first["path"], "first.svg");
+    assert_eq!(second["path"], "second.svg");
+    assert_eq!(first["linked"], second["linked"]);
+    let linked = first["linked"][0].as_str().unwrap();
+    let written = written.borrow();
+    let mut images = written.iter().filter(|(name, _)| name == linked);
+    assert_eq!(images.next().unwrap(), images.next().unwrap());
+}
+
+#[test]
+fn a_browser_download_accepts_a_companion_name_longer_than_the_host_limit() {
+    let (mut app, written) = web();
+    // A standalone page can also open files through the scripting API.
+    app.services.page_inbox = Some(crate::services::Inbox::default());
+    let st = app.session.doc_mut().unwrap();
+    st.path = Some("figure.vectorcraft".into());
+    st.format = "vectorcraft";
+    let board = "é".repeat(245);
+    app.run("artboard.new", json!({"x": 200, "y": 0, "width": 100, "height": 80, "name": board})).unwrap();
+    let params = json!({"options": {"separateArtboards": true}});
+    let companion = format!("figure-{board}.vectorcraft");
+    app.run("file.save", params).unwrap();
+    assert!(written.borrow().iter().any(|(name, _)| name == &companion));
 }
 
 /// A file the page hands over with space around its name is read in the format of the name it

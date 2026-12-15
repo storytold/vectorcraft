@@ -713,7 +713,15 @@ pub(super) fn cleaned_host_file_name(raw: &str) -> Option<String> {
 /// Whether an open document other than the one with `uid` has a file the hosting page receives
 /// under `name` ([`host_file_name`]).
 pub(crate) fn host_name_taken(app: &VectorcraftApp, name: &str, uid: Option<u64>) -> bool {
-    app.session.documents().iter().any(|st| Some(st.uid) != uid && st.path.as_deref().and_then(host_file_name).as_deref() == Some(name))
+    other_host_names(app, uid).any(|other| other == name)
+}
+
+/// Host filenames belonging to other open documents, including files written beside them.
+pub(super) fn other_host_names(app: &VectorcraftApp, uid: Option<u64>) -> impl Iterator<Item = String> + '_ {
+    app.session.documents().iter().filter(move |st| Some(st.uid) != uid).flat_map(move |st| {
+        let beside = app.saves.written_beside.get(&st.uid).filter(|_| app.services.host_bridge);
+        st.path.iter().chain(beside.into_iter().flatten()).filter_map(|path| host_file_name(path))
+    })
 }
 
 /// [`open_bytes_reporting`] with the document's file `path`.
