@@ -32,8 +32,9 @@ impl std::hash::Hasher for PtrHasher {
 
 pub(crate) type PtrMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<PtrHasher>>;
 
-/// Source node, effect slot, ink plane and whether its editor marks paint neutrally.
-pub(crate) type RasterKey = (usize, usize, Ink, bool);
+/// Source node, effect slot, ink plane, whether its editor marks paint neutrally and whether a
+/// transparent Bitmap effect around it paints its ink passes ([`Renderer::raster_key`]).
+pub(crate) type RasterKey = (usize, usize, Ink, bool, bool);
 
 /// The key of a cached stroke outline: ([`Renderer::stroke_owner`] of what owns the stroke, the
 /// stroke's place in it, width bits, tolerance level).
