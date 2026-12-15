@@ -56,6 +56,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("deleteKeepsPathsJoined", "Delete removes the selected anchor points and refits the curve around each one, instead of opening the path there."),
     ("doubleClickAddsAnchorPoints", "Double-clicking a path segment with the Direct Selection tool adds an anchor point there."),
     (
+        "easeArcEnds",
+        "Open arcs with a slope between 0 and 100, or 0 and −100, leave their ends partly along the line between the ends, so they turn less sharply there and a thick stroke shows less of a hook. When off, each end leaves along its base axis.",
+    ),
+    (
         "holdToolKeys",
         "Tap a tool shortcut to choose the tool. Hold it to use the tool until release, then return to the previous tool. Timed Hold assignments in Edit › Keyboard Shortcuts take priority.",
     ),
@@ -162,6 +166,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "selectInsideUnfilledShapes",
         "A click inside a closed shape with no fill selects the shape when nothing else is there, unless Object Selection by Path Only is on or the view is Outline; off, a click that hits nothing else starts a selection box.",
+    ),
+    (
+        "highlightSimilarObjects",
+        "Before Global Edit starts, with the Selection tool active and one object selected, the other objects Start Global Edit would take are outlined, except while a drag edits the document; off, they are outlined only while Global Edit is on.",
     ),
     (
         "snapToPointTolerance",
@@ -432,6 +440,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "useCompression",
         "VectorCraft files and templates are saved compressed, so they are smaller, unless a save says otherwise; saves for versions that cannot open compressed files stay uncompressed.",
+    ),
+    (
+        "hostSaveInPlace",
+        "Save sends a document the hosting page opened back to the page under the file's name and in its format; a file VectorCraft can't save back still asks. Off, the first Save asks for a name and a format.",
     ),
     // Clipboard Handling
     (

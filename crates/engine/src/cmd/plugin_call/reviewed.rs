@@ -399,7 +399,6 @@ pub(super) const ALLOWED: &[&str] = &[
     "object.repeater.info",
     "object.repeater.make",
     "object.repeater.options",
-    "object.repeater.tool",
     "object.resetBoundingBox",
     "object.rotate",
     "object.rotateBoundingBox",
@@ -772,8 +771,8 @@ pub(super) const ALLOWED: &[&str] = &[
 ];
 
 /// Commands a plug-in may not call although no rule refuses them, in order: they change the
-/// preferences, a tool's options, a drag's state or the font names the whole app knows, list the
-/// fonts installed on the system as `text.fontList` does, run plug-ins again, read a file and
+/// preferences, the active tool, a tool's options, a drag's state or the font names the whole app
+/// knows, list the fonts installed on the system as `text.fontList` does, run plug-ins again, read a file and
 /// report where it is on disk, edit text once per match with no limit on the matches in one call,
 /// or hand an image to a Concept to Vector provider and its results.
 pub(super) const DENIED: &[&str] = &[
@@ -796,6 +795,7 @@ pub(super) const DENIED: &[&str] = &[
     "object.blend.options",
     "object.liquify",
     "object.pathfinder.options",
+    "object.repeater.tool",
     "shape.drawTrail",
     "stroke.arrowheads.edit",
     "stroke.arrowheads.list",

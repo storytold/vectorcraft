@@ -66,6 +66,12 @@ pub struct Prefs {
     /// General › Double-Click Adds Anchor Points: on, a plain double-click on a path segment with
     /// Direct Selection adds an anchor there. Off (the default), the double-click adds nothing.
     pub double_click_adds_anchor_points: bool,
+    /// General › Ease Arc Ends Toward the Chord: the default of the `easeEnds` param of
+    /// `shape.arc` (the Arc tool's drag and its dialog). On, an open arc with a slope between 0 and
+    /// 100 (either sign) is its quarter-ellipse arc blended with the straight chord between its ends,
+    /// in proportion to how far the slope is from 100, so each end leaves partly along the chord.
+    /// Off (the default), each end leaves along its base axis.
+    pub ease_arc_ends: bool,
     pub use_precise_cursors: bool,
     pub show_tool_tips: bool,
     /// General › Show Tool Cards: with tool tips on, a tool button's tool tip is a card with what the
@@ -157,6 +163,11 @@ pub struct Prefs {
     /// Select the objects the drawing and type tools and their click-to-size dialogs make (on by
     /// default); off, the selection from before stays.
     pub select_newly_drawn_objects: bool,
+    /// On (the default), while the Selection tool is active, one object is selected and Global Edit
+    /// is off, the canvas outlines the other objects Start Global Edit would take, except while a
+    /// drag edits the document (a marquee does not). Off, they are outlined only while Global Edit
+    /// is on.
+    pub highlight_similar_objects: bool,
     pub snap_to_point_tolerance: f64,
     pub ctrl_click_selects_behind: bool,
     pub keep_drawing_tool_during_selection_hold: bool,
@@ -461,6 +472,10 @@ pub struct Prefs {
     /// File Handling → Use Compression: native saves are gzip-compressed (`document.save
     /// {compress}` overrides it).
     pub use_compression: bool,
+    /// File Handling → Save Files Opened by the Host Page Back Under Their Name (web): a document
+    /// the hosting page opens keeps the file's name, so Save writes it back under that name in its
+    /// format when that format saves back; off, the document opens untitled and its first Save asks.
+    pub host_save_in_place: bool,
     /// Save for Web: the user's presets (the built-in ones aren't stored). A local library, not a
     /// Preferences dialog field: resetting the preferences keeps it; `webExport.presets.*` edit it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -657,6 +672,7 @@ impl Default for Prefs {
             interpolate_control_points: false,
             delete_keeps_paths_joined: false,
             double_click_adds_anchor_points: false,
+            ease_arc_ends: false,
             use_precise_cursors: false,
             show_tool_tips: true,
             show_tool_cards: false,
@@ -697,6 +713,7 @@ impl Default for Prefs {
             object_selection_by_path_only: false,
             select_inside_unfilled_shapes: false,
             select_newly_drawn_objects: true,
+            highlight_similar_objects: true,
             snap_to_point_tolerance: 2.0,
             ctrl_click_selects_behind: true,
             keep_drawing_tool_during_selection_hold: false,
@@ -843,6 +860,7 @@ impl Default for Prefs {
             edit_original_system_defaults: true,
             append_converted: true,
             use_compression: false,
+            host_save_in_place: false,
             web_export_presets: vec![],
             native_save_options: serde_json::Map::new(),
             web_export_settings: None,

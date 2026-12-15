@@ -177,6 +177,7 @@ impl VectorcraftApp {
                 font_keys: Default::default(),
                 placed_keys: Default::default(),
                 view_moved: None,
+                tool_hover: Default::default(),
                 hover_cursor: None,
                 hover_object: None,
                 hover_outline: Default::default(),

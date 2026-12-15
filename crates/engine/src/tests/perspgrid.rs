@@ -1,6 +1,7 @@
 //! Perspective Grid definition, presets and view options (`perspective.grid.get` / `define`,
 //! `perspective.presets.*`, View → Perspective Grid toggles, the grid widgets).
 
+use craft_geom::Shape as _;
 use serde_json::{Value, json};
 use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Rgb};
 
@@ -839,6 +840,44 @@ fn the_plane_widget_stays_on_screen_and_takes_clicks_with_any_tool() {
     assert_eq!(grid(&s).plane, Plane::Left, "a hidden widget takes no clicks");
     assert!(s.execute("perspective.widget.options", &json!({"position": "middle"})).is_err());
     assert!(s.execute("perspective.widget.options", &json!({"show": "yes"})).is_err());
+}
+
+#[test]
+fn direct_selection_leaves_a_mesh_point_under_the_plane_widget_unmarked() {
+    let mut s = session();
+    run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+    let view = windowed();
+    let panned = ViewInfo { screen: Some(ScreenFrame { origin: Point::new(0.0, 50.0), ..screen() }), ..view };
+    let p = face(&s, view, WidgetCorner::TopLeft, Plane::Right);
+    let rect = run(&mut s, "shape.rectangle", json!({"x": p.x, "y": p.y, "width": 100, "height": 80}));
+    run(&mut s, "object.mesh.create", json!({"ids": [rect["id"]], "rows": 1, "cols": 1}));
+    s.select_tool("directSelection", view).unwrap();
+    let marked = |s: &mut Session, view| {
+        s.overlays(view).iter().any(|o| {
+            let Overlay::Path { path, .. } = o else { return false };
+            // The widget's face outline shares this center, so look for the curved ring.
+            near(path.bounding_box().center().distance(p), 0.0) && path.elements().iter().any(|el| matches!(el, craft_geom::PathEl::CurveTo(..)))
+        })
+    };
+
+    s.pointer(&PointerEvent::new(PointerKind::Move, p.x, p.y), view).unwrap();
+    assert!(!marked(&mut s, view), "the visible widget takes priority over the mesh point");
+    assert!(!marked(&mut s, panned), "panning under the resting pointer keeps the point unmarked");
+    run(&mut s, "perspective.widget.options", json!({"show": false}));
+    assert!(marked(&mut s, view), "hiding the widget lets the resting pointer mark the mesh point");
+    assert!(!marked(&mut s, panned), "panning clears a visible mark");
+    s.pointer(&PointerEvent::new(PointerKind::Move, p.x, p.y), panned).unwrap();
+    assert!(marked(&mut s, panned), "a move over the point in the panned view marks it again");
+    s.pointer(&PointerEvent::new(PointerKind::Move, p.x, p.y), view).unwrap();
+    run(&mut s, "perspective.widget.options", json!({"show": true}));
+    assert!(!marked(&mut s, view), "showing the widget hides the mark under the resting pointer");
+    run(&mut s, "perspective.grid.show", json!({"visible": false}));
+    assert!(marked(&mut s, view), "hiding the grid also hides the widget and lets the point be marked");
+    run(&mut s, "perspective.grid.show", json!({"visible": true}));
+    assert!(!marked(&mut s, view), "showing the grid brings back the widget and hides the mark");
+
+    click(&mut s, p, view);
+    assert_eq!(grid(&s).plane, Plane::Right);
 }
 
 #[test]

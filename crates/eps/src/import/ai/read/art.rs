@@ -9,9 +9,9 @@ use super::{
     Affine, AnchorKind, Appearance, AppearanceItem, Arc, BezPath, CANVAS_CENTRE, FillLayer, ImageBlob, ImageObject, Inks, Instance, LinkInfo, Node,
     NodeId, NodeKind, Obj, OpacityMask, PageBox, Paint, PathData, PathEl, Point, Reader, Rect, StrokeLayer, V, ps,
 };
-use vectorcraft_doc::PlacedDocument;
 use vectorcraft_doc::links::{hash_bytes, missing_placeholder};
 use vectorcraft_doc::placed_document::key_for;
+use vectorcraft_doc::{PlacedDocument, cancel};
 use vectorcraft_pdf::is_postscript;
 
 /// Open-check results by content and nesting depth: the remaining depth changes their warnings.
@@ -76,12 +76,14 @@ fn readable_eps(bytes: &[u8]) -> Option<Vec<String>> {
 impl<'a> Reader<'a> {
     /// Do the bytes `eps` of an included EPS file read ([`readable_eps`])? When they do, what reading
     /// them warns of is a warning of this file's too.
-    fn read_included(&mut self, eps: &[u8]) -> bool {
-        let Some(warnings) = readable_eps(eps) else { return false };
+    fn read_included(&mut self, eps: &[u8]) -> Result<bool, String> {
+        let read = readable_eps(eps);
+        cancel::check().map_err(|e| e.to_string())?;
+        let Some(warnings) = read else { return Ok(false) };
         for w in warnings {
             self.warn(&format!("a placed EPS file: {w}"));
         }
-        true
+        Ok(true)
     }
 
     /// A text object (`/AI11Text`): an empty group standing for it, named after its story.
@@ -169,8 +171,9 @@ impl<'a> Reader<'a> {
         }
         let target = self.space().transform_rect_bbox(art_box);
         let opts = vectorcraft_pdf::ImportOptions { layers: false, ..Default::default() };
-        let read = match vectorcraft_pdf::import_with_report(&pdf, &opts) {
+        let read = match cancel::quiet(|| vectorcraft_pdf::import_with_report(&pdf, &opts)) {
             Ok(r) => r,
+            Err(e @ vectorcraft_pdf::PdfError::Cancelled) => return Err(e.to_string()),
             Err(e) => {
                 self.warn(&format!("{NON_NATIVE_ART_UNREAD} ({e})"));
                 return Ok(());
@@ -992,7 +995,7 @@ impl<'a> Reader<'a> {
                     && b.width() > 0.0
                     && b.height() > 0.0
                     && eps_box(&eps).is_some()
-                    && self.read_included(&eps) =>
+                    && self.read_included(&eps)? =>
             {
                 let Some((placed, blob)) = self.placed_eps(m, path.clone(), eps, folder.clone(), hidden) else { return Ok(()) };
                 if let Some((png, w, h)) = preview {

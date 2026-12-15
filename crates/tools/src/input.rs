@@ -285,4 +285,7 @@ pub enum Action {
     /// Restore a saved selection against the current document. Drop missing or uneditable
     /// objects and picks on paths whose subpaths changed. Records no undo step.
     Reselect(Box<DrawingSelection>),
+    /// Clear the status bar when it still shows this English message, which a [`Action::Status`]
+    /// put there; any other message stays.
+    ClearStatus(String),
 }
