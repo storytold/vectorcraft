@@ -2323,6 +2323,23 @@ fn tabs_with_views(app: &mut crate::VectorcraftApp, ui: &mut egui::Ui) {
     super::doc_tabs(app, ui);
 }
 
+#[test]
+fn the_document_title_leaves_room_beside_its_close_button() {
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100, "name": "Spacing proof"})).unwrap();
+    let mut bar = Shown::new(app, egui::vec2(800.0, 100.0), tabs_with_views);
+    bar.settle();
+    let tab = bar.fixture.by_role(Role::TAB).into_iter().next().expect("the document tab");
+    let title = bar.tree().name_of(tab.node).expect("the tab's accessible name");
+    let close = bar.find(&format!("Close {title}")).expect("the tab's close button").rect;
+    let title = bar.texts().into_iter().find(|text| text.text.contains("Spacing proof")).expect("the visible title").bounds;
+    let inline = craft::theme::sizes::builtin(craft::theme::Size::Comfortable).base.space.gap.inline;
+    let vertical = (title.top() - tab.rect.top()).min(tab.rect.bottom() - title.bottom());
+    assert!(vertical + 0.5 >= inline, "title {title:?} has {vertical} points above and below it inside {:?}", tab.rect);
+    let gap = (close.left() - title.right()).max(title.left() - close.right());
+    assert!(gap + 0.5 >= inline, "title {title:?} is {gap} points from the close button {close:?}, at least the comfortable inline gap {inline}");
+}
+
 /// The document tabs, in the strip's order.
 fn artboard_document_tabs(bar: &mut Shown) -> Vec<Target> {
     bar.draw(tabs_with_views);

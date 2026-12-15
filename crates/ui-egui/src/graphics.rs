@@ -164,7 +164,20 @@ pub(crate) fn region_image_overprints(doc: &vectorcraft_doc::Document, region: c
         overprint_preview: overprints,
         ..Default::default()
     };
-    let img = RENDERER.with(|r| r.borrow_mut().render_region_with_words(doc, region, scale, &opts));
+    render_region(doc, region, scale, &opts)
+}
+
+pub(crate) fn transparent_region(doc: &vectorcraft_doc::Document, region: craft_geom::Rect, scale: f64) -> egui::ColorImage {
+    render_region(doc, region, scale, &vectorcraft_render::RenderOptions { background: None, ..Default::default() })
+}
+
+fn render_region(
+    doc: &vectorcraft_doc::Document,
+    region: craft_geom::Rect,
+    scale: f64,
+    opts: &vectorcraft_render::RenderOptions,
+) -> egui::ColorImage {
+    let img = RENDERER.with(|r| r.borrow_mut().render_region_with_words(doc, region, scale, opts));
     crate::canvas::color_image_owned(img)
 }
 
