@@ -2722,7 +2722,7 @@ fn paint_leaf(
     if !budget.fits(made) {
         return None;
     }
-    if !vectorcraft_doc::live::reserve_placement_work(|| pieces.len().saturating_add(1)) {
+    if !vectorcraft_doc::live::reserve_placement_work(|| painted_piece_nodes(pieces.iter().map(|piece| &piece.path)).saturating_add(1)) {
         return None;
     }
     let mut children = Vec::with_capacity(pieces.len());
@@ -2831,6 +2831,11 @@ fn piece_cost(path: &PathData) -> Budget {
     Budget::of(path).plus(piece_share())
 }
 
+/// Reserve each piece's root and the members that [`set_geometry`] builds for a compound.
+fn painted_piece_nodes<'a>(paths: impl Iterator<Item = &'a PathData>) -> usize {
+    paths.map(|path| 1usize.saturating_add(compound_members(path))).fold(0, usize::saturating_add)
+}
+
 /// The share of the effects' budget each painted piece costs besides its path ([`piece_cost`]).
 fn piece_share() -> Budget {
     let max = vectorcraft_plugins::objects::MAX_OBJECTS;
@@ -2867,7 +2872,7 @@ fn paint_piece(
     if !budget.fits(made) {
         return None;
     }
-    if !vectorcraft_doc::live::reserve_placement_work(|| pieces.len().saturating_add(1)) {
+    if !vectorcraft_doc::live::reserve_placement_work(|| painted_piece_nodes(pieces.iter().map(|piece| &piece.path)).saturating_add(1)) {
         return None;
     }
     let mut children = vec![];
@@ -2996,6 +3001,7 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
     }) {
         return;
     }
+    let used_before = *used;
     *used = used.minus(cost);
     let later = |i: usize| (i + 1..transformed.len()).filter(|&j| transformed[j] || j == i + 1 || transformed[j - 1]).count();
     for (i, item) in original.appearance.items.iter().enumerate() {
@@ -3053,15 +3059,21 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
                 .map(|pieces| {
                     pieces.iter().map(|p| (p.path.clone(), p.rule, vectorcraft_plugins::painted::items(&it, p), p.look.clone())).collect::<Vec<_>>()
                 })
-                .filter(|pieces| room.fits(pieces.iter().map(|(p, ..)| piece_cost(p)).fold(Budget { anchors: 0, lines: 0 }, Budget::plus)));
+                .filter(|pieces| room.fits(pieces.iter().map(|(p, ..)| piece_cost(p)).fold(Budget { anchors: 0, lines: 0 }, Budget::plus)))
+                .map(|mut pieces| {
+                    pieces.retain(|(_, _, items, _)| !items.is_empty());
+                    pieces
+                });
+            // The one-piece estimate above already includes the first returned piece's root.
+            if !vectorcraft_doc::live::reserve_placement_work(|| {
+                painted.as_ref().map_or(0, |pieces| painted_piece_nodes(pieces.iter().map(|(path, ..)| path)).saturating_sub(1))
+            }) {
+                *used = used_before;
+                return;
+            }
             // The paths the pieces become, with their own geometry effects applied, and what they
             // cost; `None` as soon as a piece's own geometry effects would pass `room`.
             let build = |returned: Vec<(PathData, FillRule, Vec<AppearanceItem>, vectorcraft_plugins::painted::Look)>| {
-                let returned: Vec<_> = returned.into_iter().filter(|(_, _, items, _)| !items.is_empty()).collect();
-                // The one-piece estimate above already includes the first returned piece.
-                if !vectorcraft_doc::live::reserve_placement_work(|| returned.len().saturating_sub(1)) {
-                    return None;
-                }
                 let mut made = returned.iter().map(|(path, ..)| piece_cost(path)).fold(Budget { anchors: 0, lines: 0 }, Budget::plus);
                 let mut group: Vec<Arc<Node>> = vec![];
                 for (path, rule, items, look) in returned {
@@ -3074,11 +3086,17 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
             };
             // A failed run, or pieces whose own geometry effects would pass the budget, draws the
             // fill or stroke on the geometry it was given, at that geometry's own cost.
-            let (group, made) = painted.and_then(build).unwrap_or_else(|| {
+            let (group, made) = if let Some(built) = painted.and_then(build) {
+                built
+            } else {
+                if !vectorcraft_doc::live::reserve_placement_work(|| compound_members(&g)) {
+                    *used = used_before;
+                    return;
+                }
                 let mut p = piece(vec![it]);
                 set_geometry(&mut p, g.clone(), rule);
                 (vec![Arc::new(p)], piece_cost(&g))
-            });
+            };
             *used = used.plus(made);
             let mut p = Node::group(leaf.id, group);
             transform_piece(&mut p, (ctx.seed, i, &kept), crate::raster::held_back(before), true, limit, used, doc);
@@ -4247,10 +4265,15 @@ pub(crate) fn leaf_geometry(n: &Node) -> Option<(PathData, FillRule)> {
     }
 }
 
+fn compound_members(path: &PathData) -> usize {
+    let count = path.subpaths.len();
+    if count > 1 { count } else { 0 }
+}
+
 /// Replace the geometry of path or compound `n` (a compound when `path` has several subpaths).
 fn set_geometry(n: &mut Node, path: PathData, rule: FillRule) {
     let clipping = matches!(n.kind, NodeKind::Path { clipping: true, .. });
-    n.kind = if path.subpaths.len() > 1 {
+    n.kind = if compound_members(&path) > 0 {
         let id = n.id;
         let children = path.subpaths.into_iter().map(|sp| Arc::new(Node::path(id, PathData::single(sp), Appearance::default()))).collect();
         NodeKind::Compound { children, rule }
@@ -4262,6 +4285,26 @@ fn set_geometry(n: &mut Node, path: PathData, rule: FillRule) {
 #[cfg(test)]
 mod review11_marks {
     use super::*;
+
+    #[test]
+    fn painted_plugin_work_counts_all_compound_members() {
+        let single = shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0));
+        let mut compound = single.clone();
+        compound.subpaths.extend(shapes::rectangle(Rect::new(10.0, 0.0, 15.0, 5.0)).subpaths);
+        assert_eq!(painted_piece_nodes(std::iter::once(&single)), 1, "a single path still needs only its prepaid root");
+        let paths = [single, compound];
+        let reserved = painted_piece_nodes(paths.iter());
+        let made: usize = paths
+            .into_iter()
+            .map(|path| {
+                let mut piece = Node::group(NodeId(1), vec![]);
+                set_geometry(&mut piece, path, FillRule::NonZero);
+                piece.count()
+            })
+            .sum();
+        assert_eq!(reserved, 4);
+        assert_eq!(reserved, made, "each painted piece reserves its actual output");
+    }
 
     /// Wrapper and ancestor gradients measure the inner clip even when the frame comes first.
     #[test]

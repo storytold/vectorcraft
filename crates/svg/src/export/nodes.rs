@@ -21,6 +21,13 @@ pub(super) struct SymbolDef {
     nodes: u64,
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct SymbolKey {
+    name: String,
+    ink: Option<[u32; 3]>,
+    nesting: Option<u32>,
+}
+
 /// The exact Lab components used by a generated Repeater color. Other stored paints
 /// can require placement-specific work and stay in the existing per-instance path.
 fn sampled_symbol_ink(node: &Node) -> Option<[u32; 3]> {
@@ -45,6 +52,15 @@ pub(crate) struct Reuse {
 
 /// How deep symbols may sit in one another's art (deeper instances are left out).
 const MAX_SYMBOL_NEST: u32 = 8;
+
+/// Whether writing this art can try to place another symbol, whose output depends on depth.
+fn has_symbol_placements(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::SymbolInstance { .. })
+        || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()))
+        || vectorcraft_doc::live::is_live(n)
+        || n.extras().mask.as_ref().is_some_and(|m| has_symbol_placements(&m.art))
+        || n.children().into_iter().flatten().any(|child| has_symbol_placements(child))
+}
 
 /// Gradient placement and outside-aligned stroke masks need the shape's geometric box.
 /// Solid colours and patterns do not, so avoid walking their path geometry for a box.
@@ -503,12 +519,11 @@ impl Writer<'_> {
     /// are fills and strokes that [`Self::shape`] doesn't write (hidden, unpainted or zero-width).
     /// An instance with overrides is looked at in the art it is written as
     /// ([`vectorcraft_brush::instance_art`]). The walk keeps its own stack, and looks at each
-    /// symbol's art once, and at each instance's overridden art once.
+    /// unmodified or identically sampled symbol's art at its shallowest visited depth.
     fn holds_raster(&self, n: &Node) -> bool {
         #[derive(PartialEq, Eq, Hash)]
         enum AppearanceKey {
             Shared,
-            Authored(vectorcraft_doc::NodeId),
             Sampled([u32; 3]),
         }
         let mut stack: Vec<(std::sync::Arc<Node>, u32)> = vec![];
@@ -536,21 +551,20 @@ impl Writer<'_> {
             }
             if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
                 let extras = n.extras();
-                let custom = !extras.symbol_overrides.is_empty() || extras.repeater_color.is_some();
+                let overridden = !extras.symbol_overrides.is_empty() || vectorcraft_brush::stain(n).is_some();
+                let custom = overridden || extras.repeater_color.is_some();
                 if nesting <= MAX_SYMBOL_NEST
                     && let Some(s) = self.symbol_lookup.symbol(symbol)
                 {
                     let key = if !custom {
                         Some(AppearanceKey::Shared)
-                    } else if n.id.0 != 0 {
-                        Some(AppearanceKey::Authored(n.id))
-                    } else if extras.symbol_overrides.is_empty() && vectorcraft_brush::stain(n).is_none() {
+                    } else if !overridden {
                         sampled_symbol_ink(n).map(AppearanceKey::Sampled)
                     } else {
                         None
                     };
-                    // Generated overrides have no unique node ID. Use depth, rather than ID,
-                    // to bound their symbol traversal when their effective art cannot be shared.
+                    // Resolved copies of a nested definition can retain its authored IDs even
+                    // when they paint differently. Only share visits with the same effective art.
                     if key.is_none_or(|key| {
                         let shallowest = symbols.entry((symbol.clone(), key)).or_insert(u32::MAX);
                         if nesting >= *shallowest {
@@ -1232,7 +1246,9 @@ impl Writer<'_> {
             return None;
         }
         let ink = if inst.extras().repeater_color.is_some() { Some(sampled_symbol_ink(inst)?) } else { None };
-        let key = (sym.name.clone(), ink);
+        let nesting = (ink.is_some() && *self.symbol_has_placements.entry(sym.name.clone()).or_insert_with(|| has_symbol_placements(&sym.art)))
+            .then_some(self.symbol_nest);
+        let key = SymbolKey { name: sym.name.clone(), ink, nesting };
         let mut painted = None;
         if !self.symbols.contains_key(&key) {
             painted = ink.map(|_| vectorcraft_brush::instance_art(&sym.art, inst));

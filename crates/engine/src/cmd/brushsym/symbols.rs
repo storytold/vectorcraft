@@ -533,13 +533,18 @@ fn expanded_bound(d: &Document, inst: &Node) -> u64 {
     most.saturating_add(1).saturating_add(mask)
 }
 
+/// Estimating a colored placement can copy its source. Stop estimating as soon as the request
+/// cannot fit, before paying to resolve the paints of the remaining instances.
+fn expansion_fits(mut costs: impl Iterator<Item = u64>) -> bool {
+    costs.try_fold(MAX_EXPAND_NODES as u64, u64::checked_sub).is_some()
+}
+
 /// Replace instances `ids` with their art ([`expanded_instance`]). A hidden or
 /// locked instance's art stays hidden or locked. Returns each replaced instance's id with its art's
 /// id. Fails before any edit when the instances together would make more than
 /// [`MAX_EXPAND_NODES`] objects.
 fn break_links(d: &mut Document, ids: &[NodeId]) -> Result<Vec<(NodeId, NodeId)>> {
-    let total = ids.iter().filter_map(|id| d.node(*id)).fold(0u64, |sum, n| sum.saturating_add(expanded_bound(d, n)));
-    if total > MAX_EXPAND_NODES as u64 {
+    if !expansion_fits(ids.iter().filter_map(|id| d.node(*id)).map(|n| expanded_bound(d, n))) {
         return Err(EngineError::Other("Too many pieces to make at once".into()));
     }
     let mut out = vec![];
@@ -582,8 +587,7 @@ pub(crate) fn expand_colored_instance(d: &mut Document, art: &mut Node, left: &m
 /// instances. Returns whether any instance was expanded.
 pub(crate) fn expand_instances_under(d: &mut Document, roots: &[NodeId]) -> Result<bool> {
     let ids = expandable_instances(d, roots);
-    let total = ids.iter().filter_map(|id| d.node(*id)).fold(0u64, |sum, n| sum.saturating_add(expanded_bound(d, n)));
-    if total > MAX_EXPAND_NODES as u64 {
+    if !expansion_fits(ids.iter().filter_map(|id| d.node(*id)).map(|n| expanded_bound(d, n))) {
         return Ok(false);
     }
     let mut any = false;
@@ -1485,6 +1489,15 @@ fn restack(d: &mut Document, ids: &std::collections::HashSet<NodeId>, back: bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn over_budget_placement_skips_later_cost_estimates() {
+        let limit = MAX_EXPAND_NODES as u64;
+        let visited = std::cell::Cell::new(0);
+        assert!(!expansion_fits([limit - 1, 2, 1].into_iter().inspect(|_| visited.set(visited.get() + 1))));
+        assert_eq!(visited.get(), 2);
+        assert!(expansion_fits([limit - 1, 1, 0].into_iter()));
+    }
 
     fn instance(id: u64) -> Arc<Node> {
         Arc::new(Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY }))
