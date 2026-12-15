@@ -291,7 +291,7 @@ pub(crate) enum MoreRow {
 /// The rows of the More Quick Actions menu for the selection: the default Quick Actions it offers that the Quick
 /// Actions do not show (the user removed them), then the Object menu, and the Type menu for a selection that holds
 /// type, in their submenus as the menu bar has them, with each item whose command acts on the selection
-/// ([`acting_on_selection`]) and can run now. A submenu with no such item is left out. An item that runs what the
+/// ([`acting_on_selection`]) and is on in the menu bar. A submenu with no such item is left out. An item that runs what the
 /// Image Trace button runs counts as shown while the section shows that button.
 pub(crate) fn more_rows(app: &mut VectorcraftApp, shown: &[Shown]) -> Vec<MoreRow> {
     let has_type = has_selected_text(app);

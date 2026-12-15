@@ -6597,9 +6597,11 @@ The Properties panel keeps its Quick Actions for each kind of selection: `multip
 (a path or a compound path), `group`, `type`, `image` (an image or a placed document), `blend`, `symbol` and `other`.
 A kind the user has not changed shows the default Quick Actions. The More Quick Actions button (…) after them opens
 a menu. The menu lists the default Quick Actions the selection offers that were removed, then every Object menu item,
-and Type menu item for a selection that holds type, that acts on the selection and can run now. More Quick Actions
-leaves out the Type menu's font lists and the commands of installed plug-ins. A click on a row runs it, and its Add to
-Quick Actions submenu adds a row's command to the Quick Actions. An added command from a submenu shows the innermost
+and Type menu item for a selection that holds type, that acts on the selection and is on in the menu bar. The
+Image Trace button of one image, and the Embed and Unembed… buttons of several images, stand before the Quick Actions;
+they can't be moved or removed, and `ui.quickActions.list` leaves them out of `actions`. More Quick Actions leaves
+out the Type menu's font lists and the commands of installed plug-ins. A click on a row runs it, and its Add to Quick
+Actions submenu adds a row's command to the Quick Actions. An added command from a submenu shows the innermost
 submenu's translated name before its own, as in “Slice: Make”. A Quick Actions button's context menu has Move Left,
 Move Right and Remove from Quick Actions. The More Quick Actions menu's Edit Quick Actions submenu has the same items
 for each button, which the keyboard reaches also while a button is dimmed. The Properties panel menu has Reset Quick
