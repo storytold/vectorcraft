@@ -193,8 +193,8 @@ fn an_artboard_name_keeps_its_dots() {
 /// `first_file` names the file the export writes first, for the same params: the item's file name,
 /// a prefix and a suffix with characters Windows does not allow, a range, a Windows device name,
 /// every kind of folder, presets, size suffixes, a name pattern with its counter and date, an
-/// export preset, a ZIP, Full Document, a single-file PDF of several artboards, Include Bleed, assets, layers and the selection; and it
-/// refuses what the export refuses.
+/// export preset, a ZIP, Full Document, a single-file PDF of several artboards, Include Bleed,
+/// assets, layers and the selection. It also refuses what the export refuses.
 #[test]
 fn the_first_file_is_the_file_the_export_writes_first() {
     let mut s = session(3);
@@ -226,6 +226,7 @@ fn the_first_file_is_the_file_the_export_writes_first() {
         json!({"zip": true, "formats": [{"format": "svg"}, {"format": "png"}]}),
         json!({"fullDocument": true, "folders": "item", "formats": [{"format": "pdf"}]}),
         json!({"range": "1-2", "pdfs": "single", "formats": [{"format": "pdf"}, {"format": "png"}]}),
+        json!({"range": "1-2", "pdfs": "single", "formats": [{"format": "png"}, {"format": "pdf"}]}),
         json!({"range": "1-2", "pdfs": "single", "folders": "item", "formats": [{"format": "pdf"}]}),
         json!({"fullDocument": true, "formats": [{"format": "png"}]}),
         json!({"includeBleed": true}),

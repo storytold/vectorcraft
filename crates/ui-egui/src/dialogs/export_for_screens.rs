@@ -639,8 +639,8 @@ pub(crate) struct ExportForScreensDialog {
     example: Option<String>,
     /// The dialog fields from which `example_settings` was made.
     example_fields: Option<Map<String, Value>>,
-    /// The export settings `example` was made from (`None` while they choose nothing to export).
-    example_settings: Option<Map<String, Value>>,
+    /// The export settings and file count `example` was made from (`None` while they choose nothing to export).
+    example_settings: Option<(Map<String, Value>, usize)>,
     /// The active document's saved path when the example was made.
     example_path: Option<String>,
     /// The active document's uid and revision when the example was made.
@@ -672,14 +672,14 @@ impl ExportForScreensDialog {
         let document_changed = self.example_document != document;
         let fields_changed = self.example_fields.as_ref() != Some(&self.fields);
         let (settings_changed, previous_settings) = if document_changed || fields_changed {
-            let settings = settings_params(active.map(|st| &*st.doc), &self.fields).ok().map(|(p, _)| p);
+            let settings = settings_params(active.map(|st| &*st.doc), &self.fields).ok();
             let changed = self.example_settings != settings;
             let previous = std::mem::replace(&mut self.example_settings, settings);
             self.example_uses_clock = self
                 .example_settings
                 .as_ref()
-                .is_some_and(|p| p.get("date").is_none_or(Value::is_null) && fileio::screen_name_uses_clock(text(p, "name")));
-            self.example_uses_profiles = self.example_settings.as_ref().is_some_and(has_pdf_row);
+                .is_some_and(|(p, _)| p.get("date").is_none_or(Value::is_null) && fileio::screen_name_uses_clock(text(p, "name")));
+            self.example_uses_profiles = self.example_settings.as_ref().is_some_and(|(p, _)| has_pdf_row(p));
             (changed, previous)
         } else {
             (false, None)
@@ -722,9 +722,12 @@ impl ExportForScreensDialog {
         {
             self.example_computations += 1;
         }
-        let settings = self.example_settings.clone().map(Value::Object);
-        let first_file =
-            |settings: Option<&Value>, time| settings.and_then(|p| fileio::screen_first_file_at(session, p, time).ok()).unwrap_or_default();
+        let settings = self.example_settings.clone().map(|(p, files)| (Value::Object(p), files));
+        let first_file = |settings: Option<&(Value, usize)>, time| {
+            let Some((p, files)) = settings else { return String::new() };
+            let name = fileio::screen_first_file_at(session, p, time).unwrap_or_default();
+            if self.web && *files == 1 { name.rsplit('/').next().unwrap_or(&name).to_owned() } else { name }
+        };
         let example = first_file(settings.as_ref(), time);
         self.example_computed_at = Some(now);
         // Announce a changed name after a tracked input change or when a refresh finds an untracked change.
@@ -748,7 +751,7 @@ impl ExportForScreensDialog {
                         {
                             self.example_computations += 1;
                         }
-                        first_file(previous_settings.map(Value::Object).as_ref(), time) != example
+                        first_file(previous_settings.map(|(p, files)| (Value::Object(p), files)).as_ref(), time) != example
                     } else {
                         false
                     }

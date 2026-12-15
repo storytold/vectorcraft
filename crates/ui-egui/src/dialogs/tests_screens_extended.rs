@@ -20,8 +20,12 @@ const EXTENDED: [&str; 7] = ["Export Preset:", "Save Preset…", "Delete Preset"
 /// Export for Screens open on a desktop app with two 60×40 pt artboards, an ellipse on the first
 /// and the files written before OK returns, with the extended options on or off.
 fn panel(extended: bool) -> Panel {
-    let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
-    app.run("file.new", json!({"width": 60, "height": 40, "artboards": 2})).unwrap();
+    panel_with(extended, 2, crate::Services::default())
+}
+
+fn panel_with(extended: bool, artboards: usize, services: crate::Services) -> Panel {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), services));
+    app.run("file.new", json!({"width": 60, "height": 40, "artboards": artboards})).unwrap();
     app.run("shape.ellipse", json!({"x": 5, "y": 4, "width": 30, "height": 20})).unwrap();
     app.run("prefs.set", json!({"values": {"backgroundExport": false, "exportForScreensExtended": extended}})).unwrap();
     let mut panel = Panel::new(app, crate::tests::picks::dialogs);
@@ -251,8 +255,23 @@ fn the_example_follows_the_document_file_name() {
 }
 
 #[test]
+fn the_web_example_keeps_folders_only_with_a_zip() {
+    let services = crate::Services { download: Some(Box::new(|_, _| Ok(()))), ..Default::default() };
+    let mut panel = panel_with(true, 1, services);
+    assert_eq!(example(&panel).as_deref(), Some("Example: Artboard-1.png"));
+
+    set(&panel, "formats", json!([{"format": "png", "scale": "1x", "suffix": ""}, {"format": "png", "scale": "2x", "suffix": "@2x"}]));
+    panel.frame();
+    panel.frame();
+    assert_eq!(example(&panel).as_deref(), Some("Example: 1x/Artboard-1.png"));
+}
+
+#[test]
 fn the_example_reuses_its_result_until_the_settings_change() {
-    let _steady = vectorcraft_plugins::steady::steady_plugins();
+    // Keep other tests' plug-in and profile changes out of the computation count.
+    if !crate::testing::in_own_process("dialogs::tests_screens_extended::the_example_reuses_its_result_until_the_settings_change") {
+        return;
+    }
     let mut panel = panel(true);
     set(&panel, "name", json!("<filename>-####"));
     panel.frame();
@@ -272,7 +291,7 @@ fn the_example_reuses_its_result_until_the_settings_change() {
 }
 
 #[test]
-fn the_idle_example_checks_for_installed_profiles_with_a_pdf_row() {
+fn the_idle_example_wakes_for_installed_profiles_and_filename_time() {
     let panel = panel(true);
     set(&panel, "name", json!("<filename>-####"));
     let ctx = panel.ctx();
@@ -296,6 +315,11 @@ fn the_idle_example_checks_for_installed_profiles_with_a_pdf_row() {
     set(&panel, "formats", json!([{"format": "png", "scale": "1x", "suffix": ""}]));
     let _ = frame();
     assert_eq!(frame(), None, "the PNG example leaves the window idle");
+
+    set(&panel, "name", json!("<filename>-<time>"));
+    let _ = frame();
+    let delay = frame();
+    assert!(delay.is_some_and(|delay| delay <= Duration::from_secs(1)), "the time pattern wakes an idle window: {delay:?}");
 }
 
 #[test]
