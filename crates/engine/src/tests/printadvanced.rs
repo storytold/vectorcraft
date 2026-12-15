@@ -957,9 +957,10 @@ fn bitmap_simulation_checks_white_after_an_inline_symbol_override() {
         let image = pixels(&bitmap, RenderOptions::default());
         let rgba = image.as_chunks::<4>().0;
         // The 72-ppi bitmap can gain red over cyan at an antialiased glyph without producing a fully white pixel.
-        let rows = rgba.chunks_exact(400);
-        let white_knockout = rows.clone().flat_map(|row| &row[..200]).filter(|p| p[0] > 0 && p[1] >= 250 && p[2] >= 250).count();
-        let green = rows.flat_map(|row| &row[200..]).filter(|p| p[1].saturating_sub(p[0].max(p[2])) >= 64).count();
+        let (rows, remaining) = rgba.as_chunks::<400>();
+        assert!(remaining.is_empty());
+        let white_knockout = rows.iter().flat_map(|row| &row[..200]).filter(|p| p[0] > 0 && p[1] >= 250 && p[2] >= 250).count();
+        let green = rows.iter().flat_map(|row| &row[200..]).filter(|p| p[1].saturating_sub(p[0].max(p[2])) >= 64).count();
         (white_knockout, green)
     };
     doc.setup.discard_white_overprint = false;
