@@ -269,6 +269,8 @@ fn snapped(d: Vec2, unsnapped: Vec2, shift: bool, guides: &[Overlay]) -> bool {
 struct HoverPoint {
     /// The object that owns the point.
     owner: NodeId,
+    /// Whether the owner was selected when the point was picked.
+    owner_selected: bool,
     /// The position of the marked point.
     point: Point,
     /// The pointer position in document coordinates.
@@ -1392,7 +1394,13 @@ impl Tool for DirectSelectionTool {
                 self.hover = if self.group || !cx.highlight_anchors {
                     None
                 } else {
-                    self.hovered_point(cx, p, ev.mods).map(|(owner, point)| HoverPoint { owner, point, pointer: p, screen: cx.screen })
+                    self.hovered_point(cx, p, ev.mods).map(|(owner, point)| HoverPoint {
+                        owner,
+                        owner_selected: cx.selection.contains(owner),
+                        point,
+                        pointer: p,
+                        screen: cx.screen,
+                    })
                 };
                 self.segment_hover = self.segment_edit_at(cx, p, ev.mods);
                 vec![]
@@ -1857,6 +1865,9 @@ impl DirectSelectionTool {
     /// the cached pointer position, even if it appears after the pointer comes to rest.
     fn hover_mark(&self, cx: &ToolContext) -> Option<(NodeId, Point)> {
         let hover = self.hover.filter(|h| h.screen == cx.screen && cx.highlight_anchors && matches!(self.state, State::Idle))?;
+        if cx.selection.contains(hover.owner) != hover.owner_selected {
+            return None;
+        }
         if cx.plane_widget.is_some() {
             let grid = PerspectiveGrid::current(cx.doc);
             if grid.visible && grid.widget_hit_cx(cx, hover.pointer).is_some() {

@@ -260,6 +260,25 @@ fn the_mesh_point_hover_mark_clears_until_the_next_move() {
     assert_eq!(big(&t, &on), None, "after a double-click on empty canvas");
 }
 
+#[test]
+fn the_mesh_point_hover_mark_clears_on_deselection_until_the_next_move() {
+    let (d, id, _, inner) = doc_with_mesh();
+    let p = paint();
+    let mut selected = Selection::default();
+    selected.set([id]);
+    let empty = Selection::default();
+    let on = cx(&d, &selected, &p);
+    let off = cx(&d, &empty, &p);
+    let mut t = DirectSelectionTool::new(false);
+    let move_at_inner = PointerEvent::new(PointerKind::Move, inner.x, inner.y);
+
+    t.pointer(&on, &move_at_inner);
+    assert_eq!(hover_mark(&t, &on), Some(inner));
+    assert_eq!(hover_mark(&t, &off), None);
+    t.pointer(&off, &move_at_inner);
+    assert_eq!(hover_mark(&t, &off), Some(inner));
+}
+
 /// Highlight anchors on mouse over marks a gradient mesh's points, interior and boundary alike,
 /// whether the mesh is selected or not; not with the preference off or away from the points, and
 /// not where the point was before a drag moved it.
