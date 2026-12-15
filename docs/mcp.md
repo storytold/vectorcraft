@@ -16933,12 +16933,12 @@ million. A recovered shape first tries any matches in the preceding line's font,
 highest-ranked matched font. If it still cannot join, it can also use the preceding line's font lookup described
 above. If the shape starts a line, it uses the highest-ranked font in which it can start one.
 
-- For a skipped outline, undo the first Retype call if it created live text. Reselect the skipped outline and a few
-  nearby outlines that Retype recognized, then retry with a positive tolerance so those outlines can supply font votes.
-- For a skipped image letter, undo the first Retype call if it created live text. Retype traces the whole selected
-  image. If a linked image shows its stored preview, first update the link if its file is readable or relink it to
-  a readable file. Use Crop Image or `object.cropImage` with a `rect` to make a smaller image that includes the skipped
-  letter and nearby recognized letters, then select only that image and retry. Crop a copy to keep the original intact.
+To retry a skipped shape, first undo the call if it made text. Then run Retype with a positive tolerance on smaller
+parts of the original selection that together cover it, with each shape in one part only and each skipped shape in the
+same part as nearby shapes that Retype recognized. For outlines, select the shapes of one part at a time. Retype reads a
+whole image, so for an image make a copy for each part and crop it (Crop Image or `object.cropImage` with a `rect`) so
+that the crops do not overlap and no letter is cut, then select one cropped copy at a time and delete the copies when
+done. Before cropping a linked image that shows its stored preview, update its link or relink it to a readable file.
 
 For the main near-match search, Retype indexes at most 1,024 distinct near keys per command. It collects keys from
 outlines and image letters separately, taking whole shapes in piece order before runs of compound path groups. If
