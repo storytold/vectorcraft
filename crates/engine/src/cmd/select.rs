@@ -242,7 +242,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Graphic Style",
             ["Select", "Same"],
             None,
-            "{} the objects linked to the graphic style the first selected object is linked to (compound paths as select.same.fillColor)",
+            "{} the objects linked to the graphic style the first selected object is linked to, a compound shape for its member (compound paths as select.same.fillColor)",
             has_selection,
             same_graphic_style
         ),
@@ -1500,7 +1500,9 @@ fn matching(d: &Document, iso: Option<NodeId>, f: impl Fn(&Node, Option<&Node>) 
 fn same_graphic_style(s: &mut Session, _: &Value) -> Result<Value> {
     let cmd = "select.same.graphicStyle";
     let st = s.doc()?;
-    let (refn, _) = same_reference(st, cmd)?;
+    let (refn, members) = same_reference(st, cmd)?;
+    // A member of a compound shape shows the shape's style, as a member of a compound path shows its path's.
+    let refn = if members { refn } else { super::appearance::selected_appearance_owner(st, refn) };
     let id = super::style::linked_style(&st.doc, refn).map(|g| g.id).ok_or_else(|| bad(cmd, "the selection has no graphic style"))?;
     select_where(s, cmd, &json!({}), |d, n, _| n.extras().graphic_style == Some(id) && super::style::linked_style(d, n).is_some())
 }

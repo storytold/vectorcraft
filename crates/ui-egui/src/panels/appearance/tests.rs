@@ -970,6 +970,41 @@ fn the_displayed_compound_contents_row_targets_its_members() {
 }
 
 #[test]
+fn a_compound_members_panel_names_and_redefines_the_compounds_style() {
+    let mut app = app_with_a_selected_rectangle();
+    let first = node(&app).id.0;
+    let member = app.run("shape.rectangle", json!({"x": 10, "y": 5, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [first, member]})).unwrap();
+    let owner = app.run("object.compoundPath.make", json!({})).unwrap()["id"].as_u64().unwrap();
+    app.run("graphicStyle.new", json!({"name": "Fancy", "id": owner})).unwrap();
+    app.run("select.set", json!({"ids": [member]})).unwrap();
+    let label = format!("{} Fancy", crate::i18n::colon(tl!(node(&app).kind_label())));
+    let panel = Panel::new(app, show);
+    assert!(panel.shows(&label), "no {label:?}");
+
+    let mut app = panel.app();
+    app.run("paint.setFill", json!({"color": "#cc3300", "ids": [owner]})).unwrap();
+    assert!(app.session.graphic_style_of(NodeId(owner)).is_some_and(|(_, linked)| !linked));
+    let command = menu_rows(&app)
+        .into_iter()
+        .find_map(|row| match row {
+            PanelRow::Command(c) if c.id == "graphicStyle.redefine" => Some(c),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(command.params, CommandRef::new("graphicStyle.redefine").params);
+    let mut states = CommandStates::new();
+    menu_states(&app, &mut states);
+    assert!(states.get(&command).is_some_and(CommandState::is_enabled));
+    app.run(&command.id, command.params).unwrap();
+    let st = app.session.active().unwrap();
+    assert_eq!(st.doc.graphic_style("Fancy").unwrap().appearance.fill_paint(), node(&app).appearance.fill_paint());
+    assert!(app.session.graphic_style_of(NodeId(owner)).is_some_and(|(_, linked)| linked));
+    assert!(app.session.graphic_style_of(NodeId(member)).is_none());
+    assert_eq!(st.selection.objects, [NodeId(member)]);
+}
+
+#[test]
 fn a_compound_members_active_row_edits_the_stack_that_draws_it() {
     for command in ["object.compoundPath.make", "object.compoundShape.make"] {
         let mut app = app_with_a_selected_rectangle();

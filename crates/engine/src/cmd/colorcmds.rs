@@ -1847,9 +1847,9 @@ fn proxy_color(s: &Session, given_opacity: bool, below: bool) -> std::result::Re
     // active tool paints with the proxy's color, the selection does not draw it.
     if let Some(st) = s.active().filter(|st| st.selection.symbol_part.is_none() && !s.tool_paints(stroke)) {
         let active = active_paint_row(s, stroke);
-        // Every painted object inside a selected group counts, as the proxy's color comes from all,
-        // except hidden ones and those inside a hidden group, which draw nothing. The first shown
-        // one gives the opacity and blend modes the answer uses.
+        // Without an active row, every painted object inside a subject group or layer counts. Hidden
+        // objects and those inside hidden groups draw nothing. The first shown object gives the
+        // opacity and blend modes the answer uses.
         let shown = |id: NodeId| st.doc.ancestry(id).unwrap_or_default().iter().all(|a| st.doc.node(*a).is_some_and(|x| x.visible));
         let mut drawn = vec![];
         let mut adjusted = vec![];
@@ -1953,15 +1953,10 @@ fn picked_opacities(n: &Node, points: &[(NodeId, Vec<usize>)]) -> Vec<f32> {
 /// or when that object has no row of the kind, every painted object inside `n` counts, or the compound
 /// a selected member is in ([`Session::proxy_source`] shows the first).
 fn shown_sources<'a>(st: &'a crate::DocState, n: &'a Node, active: Option<(&Appearance, usize)>, stroke: bool) -> Vec<(&'a Node, Option<usize>)> {
-    use super::appearance::{aligned_row, selected_appearance_owner};
-
-    if let Some((first, index)) = active {
-        let owner = selected_appearance_owner(st, n);
-        // A group or layer without a row of the kind draws only its contents' paints.
-        if owner.appearance.items.iter().any(|it| it.is_fill() != stroke) {
-            let row = aligned_row(first, &owner.appearance, index);
-            return vec![(owner, owner.appearance.item_of_kind(Some(row), !stroke))];
-        }
+    if let Some((first, index)) = active
+        && let Some(source) = super::paint::active_paint_source(super::appearance::selected_appearance_owner(st, n), first, index, stroke)
+    {
+        return vec![source];
     }
     let mut nodes = vec![];
     super::paint::painted(super::appearance_owner(&st.doc, n), true, stroke, &mut nodes);

@@ -8216,7 +8216,10 @@ A graphic style holds an appearance (fills, strokes, effects) plus opacity, blen
 object's, type its characters'). `graphicStyle.apply {name, ids?}` gives the objects the style and links them;
 `add: true` adds the style on top of the existing appearance instead. Linked objects stay linked while they keep the
 style's look: editing their appearance or transparency breaks the link, and `graphicStyle.redefine {name?, id?}`
-updates only the objects still linked. Art dragged off the canvas, or the Appearance panel's thumbnail, dropped on a
+updates only the objects still linked. Without `id`, `graphicStyle.new` and the object form of `graphicStyle.redefine`
+require at least one selected object and read the object whose stack the Appearance panel shows. This is the
+targeted object or layer, or the first selected object (the compound when that object is a compound member).
+Art dragged off the canvas, or the Appearance panel's thumbnail, dropped on a
 style in the Graphic Styles panel with Alt held runs `graphicStyle.redefine` with that style's `name` and the object's
 `id` (the first object of the art); an object already linked to the style with its look changes nothing.
 `graphicStyle.redefine {name, from}` gives the style `name` the look of the style `from` instead (fills, strokes,
@@ -8228,7 +8231,7 @@ without Alt the style moves (`graphicStyle.move`). The art of a column or marker
 linked:
 `graphicStyle.new` can make a style from it, and `graphicStyle.redefine` leaves its look as it was and unlinks it,
 whether it is the source or a linked object. `graphicStyle.list` returns each style with the ids linked to it and the
-style of the first selected object; `select.same.graphicStyle` selects an object's fellow users.
+style the Appearance panel's object is linked to. `select.same.graphicStyle` selects an object's fellow users.
 Styles keep placed gradients relative to the bounds of the object they were made from, and each object a
 style is applied to gets them at the same place relative to its own bounds.
 

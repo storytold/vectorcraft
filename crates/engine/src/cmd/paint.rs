@@ -387,6 +387,15 @@ pub(crate) fn proxy_paint(n: &Node, stroke: bool, item: Option<usize>) -> Paint 
     }
 }
 
+/// The owner's matching row, or its topmost row of the kind when the matching row is missing.
+pub(super) fn active_paint_source<'a>(owner: &'a Node, first: &Appearance, index: usize, stroke: bool) -> Option<(&'a Node, Option<usize>)> {
+    if !owner.appearance.items.iter().any(|it| it.is_fill() != stroke) {
+        return None;
+    }
+    let row = aligned_row(first, &owner.appearance, index);
+    Some((owner, owner.appearance.item_of_kind(Some(row), !stroke)))
+}
+
 /// Do two paints look the same in a proxy? Solid colours compare without their swatch link and
 /// gradients without their per-object geometry.
 fn same_in_proxy(a: &Paint, b: &Paint) -> bool {
@@ -676,8 +685,10 @@ impl SelectionPaints {
 impl DocState {
     /// Whether the selected objects' fills and strokes differ as the proxies show them (a "?"
     /// proxy; a group whose contents differ counts). `item` (the Appearance panel's active item)
-    /// stands for the proxy of its kind, as in [`Session::proxy_paints`]: that fill or stroke of
-    /// each selected object's own stack is compared. The selected objects are found through the id
+    /// stands for the proxy of its kind, as in [`Session::proxy_paints`]. With an active row, the
+    /// targeted object contributes its own row, or each selected object contributes its matching
+    /// or topmost row of that kind. A group with no row of that kind contributes the paints of its
+    /// contents. The selected objects are found through the id
     /// cache ([`vectorcraft_doc::Document::nodes_in_order`]); a large selection takes one walk
     /// of the document, so callers that ask every frame cache it by revision.
     pub fn proxy_mixed(&self, item: Option<usize>) -> (bool, bool) {
@@ -685,8 +696,9 @@ impl DocState {
     }
 
     /// [`DocState::proxy_mixed`] with the gradient mesh points a solid fill color recolors
-    /// (`points`, see [`Session::fill_mesh_points`]): a mesh among them counts with the colors of
-    /// its picked points instead of its fill. Type paths compare their active row of each kind when every target has it.
+    /// (`points`, see [`Session::fill_mesh_points`]). When comparing fills without an active row or
+    /// falling back to painted contents beside one, a mesh counts with the colors of its picked
+    /// points instead of its fill. Type paths compare their active row of each kind when every target has it.
     fn proxy_mixed_with(&self, item: Option<usize>, points: &[(NodeId, Vec<usize>)]) -> (bool, bool) {
         if self.selection.is_empty() {
             return (false, false);
@@ -706,6 +718,9 @@ impl DocState {
         // Looking the first object up builds the id cache when there is none.
         let first =
             self.selection.subjects().first().and_then(|id| self.doc.node(*id)).map(|node| super::appearance::selected_appearance_owner(self, node));
+        let active = |stroke: bool| first.and_then(|f| f.appearance.item_of_kind(item, !stroke).map(|index| (&*f.appearance, index)));
+        let (active_fill, active_stroke) = (active(false), active(true));
+        let targeted = self.selection.target.is_some();
         let (mut selected, mut fills, mut strokes) = (vec![], vec![], vec![]);
         // The faces and edges of the selected Live Paint groups (or of those inside selected groups): selected as well,
         // they count with their group's.
@@ -715,31 +730,50 @@ impl DocState {
         for n in self.doc.nodes_in_order(self.selection.objects.iter().copied()) {
             #[cfg(test)]
             tests::note_gathered();
-            selected.push(if item.is_some() { super::appearance::selected_appearance_owner(self, n) } else { n });
+            if !targeted && (active_fill.is_some() || active_stroke.is_some()) {
+                selected.push(n);
+            }
             if covered.contains(&n.id) {
                 continue;
             }
             let n = appearance_owner(&self.doc, n);
-            painted(n, true, false, &mut fills);
-            painted(n, true, true, &mut strokes);
+            if active_fill.is_none() {
+                painted(n, true, false, &mut fills);
+            }
+            if active_stroke.is_none() {
+                painted(n, true, true, &mut strokes);
+            }
         }
         let differ = |stroke: bool| {
-            let active = first.and_then(|f| f.appearance.item_of_kind(item, !stroke).map(|index| (&*f.appearance, index)));
-            let set = if active.is_some() {
+            let active = if stroke { active_stroke } else { active_fill };
+            let set = if active.is_some() && targeted {
+                first.as_slice()
+            } else if active.is_some() {
                 &selected
             } else if stroke {
                 &strokes
             } else {
                 &fills
             };
-            let mut paints = set.iter().flat_map(|n| {
+            let top_paints = |n| match picked_paints(n, if stroke { &[] } else { points }) {
+                c if c.is_empty() => vec![proxy_paint(n, stroke, None)],
+                c => c,
+            };
+            let mut seen = std::collections::HashSet::new();
+            let mut paints = set.iter().flat_map(|&n| {
                 if let Some((first, index)) = active {
-                    return vec![proxy_paint(n, stroke, Some(aligned_row(first, &n.appearance, index)))];
+                    let owner = super::appearance::selected_appearance_owner(self, n);
+                    if !seen.insert(std::ptr::from_ref(owner)) {
+                        return vec![];
+                    }
+                    if let Some((source, row)) = active_paint_source(owner, first, index, stroke) {
+                        return vec![proxy_paint(source, stroke, row)];
+                    }
+                    let mut nodes = vec![];
+                    painted(appearance_owner(&self.doc, n), true, stroke, &mut nodes);
+                    return nodes.into_iter().flat_map(top_paints).collect();
                 }
-                match picked_paints(n, if stroke { &[] } else { points }) {
-                    c if c.is_empty() => vec![proxy_paint(n, stroke, None)],
-                    c => c,
-                }
+                top_paints(n)
             });
             let Some(p0) = paints.next() else { return false };
             paints.any(|p| !same_in_proxy(&p0, &p))

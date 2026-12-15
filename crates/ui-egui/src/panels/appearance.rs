@@ -562,11 +562,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// object names its graphic style ("Rectangle: Sunshine"), and so does new art with nothing
 /// selected.
 fn object_row_label(app: &VectorcraftApp, summary: Option<&Summary>, mixed: bool, node: Option<&Node>) -> String {
-    let shown = match (summary, node) {
-        (Some(s), Some(owner)) if matches!(s.subjects.as_slice(), [id] if *id != owner.id) => owner.kind_label(),
-        (Some(s), _) => s.label,
-        _ => "No Selection",
-    };
+    let shown = summary.map_or("No Selection", |s| s.label);
     let label = tl!(shown);
     let style = match app.session.selection_graphic_style() {
         Some((g, true)) if !mixed => Some(g.name.as_str()),
@@ -1346,7 +1342,7 @@ pub(crate) fn object_label(app: &VectorcraftApp) -> &'static str {
     if st.selection.is_type_paths() {
         return "Path";
     }
-    let mut kinds = st.selection.subjects().iter().map(|id| st.doc.node(*id).map_or("No Selection", Node::kind_label));
+    let mut kinds = st.selection.subjects().iter().map(|id| app.session.appearance_subject(*id).map_or("No Selection", Node::kind_label));
     let Some(first) = kinds.next() else { return "No Selection" };
     if kinds.all(|k| k == first) { first } else { "Mixed Objects" }
 }
@@ -2210,12 +2206,14 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     states.set(new_art_basic(app), enabled(true).checked(app.session.prefs.new_art_basic));
     let thumbnail = if app.ui.appearance_panel.hide_thumb { tl!("Show Thumbnail") } else { tl!("Hide Thumbnail") };
     states.set(THUMBNAIL, enabled(true).title(thumbnail));
-    let style = app.session.selection_graphic_style().map(|(g, _)| g.name.clone());
+    let style = app.session.selection_graphic_style().map(|(g, _)| g.name.as_str());
     // Translated around the style's name.
-    let redefine = style
-        .as_ref()
-        .map_or_else(|| tl!("Redefine Graphic Style").to_string(), |n| crate::i18n::fmt(tl!("Redefine Graphic Style “{name}”"), &[("name", n)]));
-    states.set("graphicStyle.redefine", enabled(style.is_some()).title(redefine));
+    let redefine = match style {
+        Some(name) => crate::i18n::fmt(tl!("Redefine Graphic Style “{name}”"), &[("name", name)]),
+        None => tl!("Redefine Graphic Style").to_string(),
+    };
+    let can_redefine = style.is_some() && app.session.active().is_some_and(|st| !st.selection.is_empty() && st.selection.symbol_part.is_none());
+    states.set("graphicStyle.redefine", enabled(can_redefine).title(redefine));
     states.set("appearance.showAllHidden", enabled(node.as_ref().is_some_and(|n| n.appearance.has_hidden())));
 }
 

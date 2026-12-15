@@ -29,7 +29,7 @@ fn gathered() -> u64 {
     GATHERED.get()
 }
 
-/// `proxy_mixed_with` as it was when it found the selected objects by walking the whole document.
+/// Compare the proxy paints by finding the selected objects in a walk of the whole document.
 fn walked(st: &DocState, item: Option<usize>, points: &[(NodeId, Vec<usize>)]) -> (bool, bool) {
     if st.selection.is_empty() {
         return (false, false);
@@ -38,30 +38,41 @@ fn walked(st: &DocState, item: Option<usize>, points: &[(NodeId, Vec<usize>)]) -
         return (false, false);
     }
     let ids: HashSet<NodeId> = st.selection.objects.iter().copied().collect();
-    let (mut selected, mut fills, mut strokes) = (vec![], vec![], vec![]);
+    let mut selected = vec![];
     let covered = live_paint_covered(&st.doc, &st.selection.objects);
     st.doc.walk(|n| {
         if ids.contains(&n.id) {
             selected.push(n);
-            if !covered.contains(&n.id) {
-                painted(n, true, false, &mut fills);
-                painted(n, true, true, &mut strokes);
-            }
         }
     });
-    let first = st.selection.objects.first().and_then(|id| st.doc.node(*id));
+    let owner = |n| super::super::appearance::selected_appearance_owner(st, n);
+    let first = st.selection.subjects().first().and_then(|id| st.doc.node(*id)).map(owner);
     let differ = |stroke: bool| {
-        let item = first.and_then(|f| f.appearance.item_of_kind(item, !stroke));
-        let set = if item.is_some() {
-            &selected
-        } else if stroke {
-            &strokes
-        } else {
-            &fills
-        };
-        let mut paints = set.iter().flat_map(|n| match picked_paints(n, if stroke || item.is_some() { &[] } else { points }) {
-            c if c.is_empty() => vec![proxy_paint(n, stroke, item)],
-            c => c,
+        let active = first.and_then(|f| f.appearance.item_of_kind(item, !stroke).map(|index| (&*f.appearance, index)));
+        let subjects = if active.is_some() && st.selection.target.is_some() { first.as_slice() } else { &selected };
+        let mut seen = HashSet::new();
+        let mut paints = subjects.iter().flat_map(|&n| {
+            if let Some((first, index)) = active {
+                let subject = owner(n);
+                if !seen.insert(std::ptr::from_ref(subject)) {
+                    return vec![];
+                }
+                if subject.appearance.items.iter().any(|row| row.is_fill() != stroke) {
+                    let row = super::aligned_row(first, &subject.appearance, index);
+                    return vec![proxy_paint(subject, stroke, Some(row))];
+                }
+            } else if covered.contains(&n.id) {
+                return vec![];
+            }
+            let mut contents = vec![];
+            painted(super::appearance_owner(&st.doc, n), true, stroke, &mut contents);
+            contents
+                .into_iter()
+                .flat_map(|child| match picked_paints(child, if stroke { &[] } else { points }) {
+                    c if c.is_empty() => vec![proxy_paint(child, stroke, None)],
+                    c => c,
+                })
+                .collect()
         });
         let Some(p0) = paints.next() else { return false };
         paints.any(|p| !same_in_proxy(&p0, &p))
