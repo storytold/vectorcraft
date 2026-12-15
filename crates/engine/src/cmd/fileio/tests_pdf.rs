@@ -544,6 +544,34 @@ fn document_check_refuses_unknown_pdf_options() {
     assert!(error.to_string().contains("`compatiblity`"), "{error}");
 }
 
+/// A canceled PDF draws no page thumbnail and does not write its editing data.
+#[test]
+fn a_canceled_pdf_stops_before_its_thumbnails_and_editing_data() {
+    use vectorcraft_doc::cancel;
+
+    let s = session(2);
+    let doc = &s.doc().unwrap().doc;
+    let token = cancel::CancelToken::new();
+    let opts = vectorcraft_pdf::PdfOptions::default();
+    let thumbnails = || cancel::scope(&token, None, || pdf::thumbnails(doc, &opts));
+    let wrote = std::cell::Cell::new(false);
+    let encode = || {
+        let native = || {
+            wrote.set(true);
+            Ok(vectorcraft_format::save(doc, false))
+        };
+        cancel::scope(&token, None, || pdf::encode_carrying("document.exportPdf", doc, &json!({}), native, || Ok(None)))
+    };
+    assert_eq!(thumbnails().unwrap().len(), 2);
+    encode().unwrap();
+    assert!(wrote.replace(false), "the default preset embeds the editing data");
+
+    token.cancel();
+    assert!(matches!(thumbnails(), Err(vectorcraft_pdf::PdfError::Cancelled)));
+    assert!(matches!(encode(), Err(EngineError::Cancelled)));
+    assert!(!wrote.get(), "the editing data is not written");
+}
+
 #[test]
 fn formats_list_the_pdf_options() {
     let mut s = Session::new();

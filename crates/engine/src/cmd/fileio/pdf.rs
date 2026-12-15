@@ -601,6 +601,7 @@ fn encode_carrying_at(
     notes.extend(short_of_bleed_warning(short).map(Note::loss));
     if opts.settings.preserve_editing {
         if opts.artboards.as_ref().is_none_or(|v| v.iter().copied().eq(0..doc.artboards.len())) {
+            vectorcraft_doc::cancel::check()?;
             opts.native = Some(native()?);
             if let Some((data, lost)) = private()? {
                 opts.private_data = Some(data);
@@ -686,8 +687,8 @@ fn flatten_for(
 
 /// The pages `opts` export of `doc` drawn on white, [`THUMBNAIL_SIZE`] pixels on their long side:
 /// the thumbnails Embed Page Thumbnails embeds. Layers the pages leave out (non-printing ones,
-/// unless asked for) are left out of them too.
-fn thumbnails(doc: &Document, opts: &PdfOptions) -> std::result::Result<Vec<Thumbnail>, PdfError> {
+/// unless asked for) are left out of them too. A canceled export stops before the next page.
+pub(super) fn thumbnails(doc: &Document, opts: &PdfOptions) -> std::result::Result<Vec<Thumbnail>, PdfError> {
     let areas = vectorcraft_pdf::page_areas(doc, opts)?;
     let set = &opts.settings;
     let printed = if set.include_non_printing || set.create_layers { None } else { without_non_printing(&doc.layers) };
@@ -698,15 +699,16 @@ fn thumbnails(doc: &Document, opts: &PdfOptions) -> std::result::Result<Vec<Thum
     });
     let doc = shown.as_ref().unwrap_or(doc);
     let mut r = vectorcraft_render::Renderer::new();
-    Ok(areas
+    areas
         .into_iter()
         .map(|a| {
+            vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
             let img = r.render_region(doc, a, f64::from(THUMBNAIL_SIZE) / a.width().max(a.height()).max(1.0), true);
             // Drawn on white: every pixel is opaque.
             let rgb = img.pixels.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
-            Thumbnail { width: img.width, height: img.height, rgb }
+            Ok(Thumbnail { width: img.width, height: img.height, rgb })
         })
-        .collect())
+        .collect()
 }
 
 /// `layers` with the non-printing layers among them (at any depth) hidden; `None` when there are
