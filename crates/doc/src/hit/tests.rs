@@ -485,6 +485,34 @@ fn grouped_mask_anchor_visibility_requires_every_member() {
 }
 
 #[test]
+fn source_anchor_visibility_reuses_mask_preparation_and_limits_repeated_checks() {
+    let mut doc = Document::new(200.0, 200.0);
+    let inside = Point::new(50.0, 50.0);
+    let boundary = Point::new(100.0, 50.0);
+    let outside = Point::new(101.0, 50.0);
+    let mask = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+    let owner = doc.alloc_id();
+    let path = PathData::single(craft_geom::SubPath::polyline(&[inside, boundary, outside], false));
+    let art = Node::path(owner, path, Appearance::default_art());
+    let mut group = Node::group(doc.alloc_id(), vec![Arc::new(mask), Arc::new(art)]);
+    group.set_clips(true);
+    doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+
+    let (prepared_before, checked_before) = CLIP_WORK.with(std::cell::Cell::get);
+    let mut hover = SourceAnchorVisibility::new(&doc, SELECTING, 128);
+    assert!(hover.shows(owner, inside));
+    assert!(hover.shows(owner, boundary));
+    assert!(!hover.shows(owner, outside));
+    let (prepared_after, checked_after) = CLIP_WORK.with(std::cell::Cell::get);
+    assert_eq!(prepared_after - prepared_before, 1, "the three candidates share a prepared clip");
+    assert_eq!(checked_after - checked_before, 3);
+
+    let mut limited = SourceAnchorVisibility::new(&doc, SELECTING, 1);
+    assert!(limited.shows(owner, inside));
+    assert!(!limited.shows(owner, boundary), "one complex check can consume the remaining budget");
+}
+
+#[test]
 fn blend_clip_boundaries_respect_curves_holes_and_canceled_contours() {
     let leaf = |path| Arc::new(Node::path(NodeId(0), path, Appearance::default_art()));
     let outer = leaf(shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)));

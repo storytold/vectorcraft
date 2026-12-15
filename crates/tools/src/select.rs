@@ -573,6 +573,7 @@ struct Measured {
     painted: [Option<Option<Rect>>; 2],
     /// [`selected_part_boxes`].
     part_boxes: Option<std::sync::Arc<[(NodeId, Rect)]>>,
+    anchor_boxes: Option<ScopedAnchorBoxes>,
     lone_anchors: Option<ScopedAnchors>,
     /// [`selects_behind_at`]'s last answer, with the point and settings it was for.
     behind: Option<(BehindKey, bool)>,
@@ -582,6 +583,7 @@ struct Measured {
 
 type HoverPoint = Option<(Point, &'static str)>;
 type ScopedAnchors = (Option<NodeId>, std::sync::Arc<[(NodeId, Point)]>);
+type ScopedAnchorBoxes = (Option<NodeId>, std::sync::Arc<[(NodeId, Rect)]>);
 
 struct MeasuredHoverPoint {
     key: HoverPointKey,
@@ -682,6 +684,7 @@ impl PreviewMemo {
             raster_art: HashMap::new(),
             painted: [None, None],
             part_boxes: None,
+            anchor_boxes: None,
             lone_anchors: None,
             behind: None,
             hover_point: None,
@@ -776,6 +779,60 @@ fn painted_bounds(cx: &ToolContext) -> Option<Rect> {
 /// ([`crate::direct::over_selected_part`]).
 pub(crate) fn selected_part_boxes(cx: &ToolContext, measure: impl FnOnce() -> std::sync::Arc<[(NodeId, Rect)]>) -> std::sync::Arc<[(NodeId, Rect)]> {
     remembered(cx, |m| &mut m.part_boxes, measure)
+}
+
+/// Source control boxes are enough to reject paths whose anchors cannot be near the pointer.
+/// Measuring them never evaluates geometry effects or clipping regions.
+fn source_anchor_boxes(cx: &ToolContext) -> std::sync::Arc<[(NodeId, Rect)]> {
+    use vectorcraft_doc::{Node, NodeKind};
+
+    fn collect(n: &Node, boxes: &mut Vec<(NodeId, Rect)>) {
+        if !n.visible || n.locked || n.is_template() {
+            return;
+        }
+        match &n.kind {
+            NodeKind::Path { guide: false, .. } | NodeKind::Text(_) => {
+                if let Some(bounds) = n.anchor_path().and_then(|path| path.control_bounds()) {
+                    boxes.push((n.id, bounds));
+                }
+            }
+            NodeKind::Layer { .. }
+            | NodeKind::Group { .. }
+            | NodeKind::Compound { .. }
+            | NodeKind::Intertwine { .. }
+            | NodeKind::Blend { .. }
+            | NodeKind::Envelope { editing: true, .. } => {
+                for child in n.children().into_iter().flatten().skip(usize::from(n.extras().shaper.is_some())) {
+                    collect(child, boxes);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    remembered(
+        cx,
+        |m| {
+            if m.anchor_boxes.as_ref().is_some_and(|(scope, _)| *scope != cx.isolation) {
+                m.anchor_boxes = None;
+            }
+            &mut m.anchor_boxes
+        },
+        || {
+            let mut boxes = Vec::new();
+            if let Some(scope) = cx.isolation {
+                if let Some(node) = cx.doc.node(scope) {
+                    collect(node, &mut boxes);
+                }
+            } else {
+                for layer in cx.doc.layers.iter().filter(|layer| cx.doc.pattern_edit.as_ref().is_none_or(|edit| edit.layer == layer.id)) {
+                    collect(layer, &mut boxes);
+                }
+            }
+            (cx.isolation, boxes.into())
+        },
+    )
+    .1
 }
 
 /// The positions of anchors on one-point subpaths, sorted by x for a small hover search.
@@ -1334,6 +1391,17 @@ const ANCHOR_BUDGET: usize = 20_000;
 /// already searched). Looks at no more than `budget` anchors, and takes each anchor it looks at
 /// off `budget`.
 fn anchor_near(n: &vectorcraft_doc::Node, p: Point, reach: f64, budget: &mut usize, skip: Option<NodeId>) -> Option<Point> {
+    anchor_near_where(n, p, reach, budget, skip, |_, _| true)
+}
+
+fn anchor_near_where(
+    n: &vectorcraft_doc::Node,
+    p: Point,
+    reach: f64,
+    budget: &mut usize,
+    skip: Option<NodeId>,
+    mut accepts: impl FnMut(NodeId, Point) -> bool,
+) -> Option<Point> {
     use vectorcraft_doc::NodeKind;
     let mut best: Option<(Point, f64)> = None;
     let mut nearest_squared = None;
@@ -1360,11 +1428,11 @@ fn anchor_near(n: &vectorcraft_doc::Node, p: Point, reach: f64, budget: &mut usi
                         if squared.is_nan() || nearest_squared.is_some_and(|nearest| squared >= nearest) {
                             continue;
                         }
-                        nearest_squared = Some(squared);
                         // Only closer squared distances need a square root. Compare the rounded
                         // distance to preserve the inclusive reach and keep the first anchor on a tie.
                         let distance = squared.sqrt();
-                        if distance <= reach && best.is_none_or(|(_, previous)| distance < previous) {
+                        if distance <= reach && best.is_none_or(|(_, previous)| distance < previous) && accepts(n.id, a.p) {
+                            nearest_squared = Some(squared);
                             best = Some((a.p, distance));
                         }
                     }
@@ -1500,6 +1568,37 @@ impl SelectionTool {
                 })
             })
         })
+    }
+
+    /// Labels also reach an anchor just outside its path, including a path with only one point.
+    fn nearby_guide_anchor(cx: &ToolContext, p: Point) -> HoverPoint {
+        if !cx.smart_guides || !cx.anchor_path_labels {
+            return None;
+        }
+        let reach = cx.tol(HOVER_REACH);
+        let opt = cx.selection_hit_options();
+        let boxes = source_anchor_boxes(cx);
+        let mut nearby =
+            boxes.iter().rev().filter(|(_, b)| p.x >= b.x0 - reach && p.x <= b.x1 + reach && p.y >= b.y0 - reach && p.y <= b.y1 + reach).peekable();
+        nearby.peek()?;
+        let editable = cx.doc.editable();
+        let mut budget = ANCHOR_BUDGET;
+        let mut visibility = vectorcraft_doc::hit::SourceAnchorVisibility::new(cx.doc, opt, ANCHOR_BUDGET);
+        for &(id, _) in nearby {
+            if budget == 0 {
+                break;
+            }
+            let Some(node) = cx.doc.node(id).filter(|_| editable(id)) else { continue };
+            let anchor = anchor_near_where(node, p, reach, &mut budget, None, |owner, anchor| {
+                visibility.shows(owner, anchor)
+                    && vectorcraft_doc::hit::hit_test_fill(cx.doc, anchor, vectorcraft_doc::hit::HitOptions { path_only: false, ..opt })
+                        .is_none_or(|h| !crate::direct::above(cx, anchor, h.leaf, owner))
+            });
+            if let Some(anchor) = anchor {
+                return Some((anchor, "anchor"));
+            }
+        }
+        None
     }
 
     /// The point a press `ev` grabs the selection by ([`Self::hover_point`]), and whether it is an
@@ -1827,7 +1926,7 @@ impl Tool for SelectionTool {
         let m = ev.mods;
         self.hover = None;
         if matches!(ev.kind, PointerKind::Move) && matches!(self.state, State::Idle) {
-            self.hover = Self::hover_point(cx, p);
+            self.hover = Self::hover_point(cx, p).or_else(|| Self::nearby_guide_anchor(cx, p));
         }
         match (ev.kind, self.state.clone()) {
             (PointerKind::DoubleClick, _) => self.double_click(cx, p, m),

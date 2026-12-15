@@ -662,6 +662,140 @@ pub fn hit_test(doc: &Document, p: Point, opt: HitOptions) -> Option<Hit> {
     hit_test_skipping(doc, p, opt, &|_| false, true)
 }
 
+/// Visibility of source anchors in the active view, sharing clip geometry and a work budget
+/// across the candidates for one hover.
+pub struct SourceAnchorVisibility<'d> {
+    symbols: crate::symbols::KeptBoxes<'d>,
+    opt: HitOptions,
+    budget: usize,
+    clips: HashMap<(*const Node, bool), PreparedAnchorClip>,
+}
+
+impl<'d> SourceAnchorVisibility<'d> {
+    pub fn new(doc: &'d Document, opt: HitOptions, budget: usize) -> Self {
+        Self { symbols: doc.kept_symbol_boxes(), opt, budget, clips: HashMap::new() }
+    }
+
+    /// Whether this anchor remains visible at its source position.
+    pub fn shows(&mut self, id: NodeId, anchor: Point) -> bool {
+        if self.budget == 0 {
+            return false;
+        }
+        let doc = self.symbols.document();
+        let Some(chain) = doc.ancestry(id) else { return false };
+        let first = self.opt.scope.and_then(|scope| chain.iter().position(|id| *id == scope)).unwrap_or(0);
+        let Some(source) = chain[first..].iter().map(|id| doc.node(*id)).collect::<Option<Vec<_>>>() else { return false };
+        SourceAnchor { symbols: &self.symbols, at: anchor, budget: &mut self.budget, clips: &mut self.clips }.in_source(&source, self.opt)
+    }
+}
+
+struct PreparedAnchorClip {
+    // Keep the key's address allocated even if the drawn-art cache evicts its mask.
+    _mask: Arc<Node>,
+    clip: PreparedClip,
+    elements: usize,
+}
+
+struct SourceAnchor<'s, 'd> {
+    symbols: &'s SymbolBoxes<'d>,
+    at: Point,
+    budget: &'s mut usize,
+    clips: &'s mut HashMap<(*const Node, bool), PreparedAnchorClip>,
+}
+
+impl SourceAnchor<'_, '_> {
+    fn inside_clip(&mut self, mask: &Arc<Node>, outline: bool) -> bool {
+        if *self.budget == 0 {
+            return false;
+        }
+        let prepared = self.clips.entry((Arc::as_ptr(mask), outline)).or_insert_with(|| {
+            let clip = PreparedClip::new(mask, outline);
+            let elements = clip.parts.iter().flat_map(|part| &part.regions).map(|(path, _)| path.elements().len()).sum::<usize>().max(1);
+            PreparedAnchorClip { _mask: Arc::clone(mask), clip, elements }
+        });
+        // Finish the current check even if this complex mask uses the remaining budget.
+        *self.budget = self.budget.saturating_sub(prepared.elements);
+        prepared.clip.contains_inclusive(self.at)
+    }
+
+    fn in_source(&mut self, source: &[&Node], mut opt: HitOptions) -> bool {
+        if *self.budget == 0 {
+            return false;
+        }
+        for (i, &n) in source.iter().enumerate() {
+            opt.outline |= !opt.ignore_layer_preview && opt.scope != Some(n.id) && previews_off(n);
+            if n.clips() && opt.clip_outlines && edits_inside(n, opt.scope) {
+                continue;
+            }
+            let rest = &source[i + 1..];
+            let art = if n.is_compound_shape() { compound_area(self.symbols, n, opt) } else { drawn_art(self.symbols, n, opt.outline) };
+            if let Some(art) = art {
+                // Boolean results and reshaped compound paths collect their operands' geometry.
+                let owns_art = rest.is_empty() || n.is_compound_shape() || matches!(n.kind, NodeKind::Compound { .. });
+                return art.iter().any(|part| self.in_drawn(part, rest, opt, owns_art));
+            }
+            if let Some(next) = rest.first()
+                && n.clips()
+                && let Some(mask) = n.children().and_then(|children| children.first())
+                && mask.id != next.id
+                && !self.inside_clip(mask, opt.outline)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn in_drawn(&mut self, n: &Node, mut source: &[&Node], mut opt: HitOptions, mut owns_art: bool) -> bool {
+        if *self.budget == 0 {
+            return false;
+        }
+        *self.budget -= 1;
+        if !n.visible {
+            return false;
+        }
+        if let Some(i) = source.iter().position(|original| original.id == n.id) {
+            source = &source[i..];
+            let original = source[0];
+            // A partly evaluated container can share a whole subtree with the source.
+            // Only resume effect checks on the candidate's original ancestry.
+            // The drawn cache can also reuse art from an equal source with different Arcs.
+            if std::ptr::eq(n, original) || n == original {
+                return self.in_source(source, opt);
+            }
+            owns_art |= source.len() == 1
+                || matches!(original.kind, NodeKind::Compound { .. })
+                || original.is_compound_shape() && !n.is_compound_shape() && !opt.outline && !edits_inside(original, opt.scope);
+        } else if self.symbols.document().node(n.id).is_some_and(|original| std::ptr::eq(n, original)) {
+            return false;
+        }
+        opt.outline |= !opt.ignore_layer_preview && opt.scope != Some(n.id) && previews_off(n);
+        if owns_art && let Some(path) = n.anchor_path() {
+            for (_, _, a) in path.anchors().take(*self.budget) {
+                *self.budget -= 1;
+                if a.p == self.at {
+                    return true;
+                }
+            }
+        }
+        let Some(children) = n.children() else { return false };
+        for (i, child) in children.iter().enumerate() {
+            if *self.budget == 0 {
+                break;
+            }
+            if self.in_drawn(child, source, opt, owns_art) {
+                // The mask itself is exempt. For clipped art, use this copy's region
+                // so effects on the clip group can move the boundary with its contents.
+                return i == 0
+                    || !n.clips()
+                    || opt.clip_outlines && edits_inside(n, opt.scope)
+                    || children.first().is_some_and(|mask| self.inside_clip(mask, opt.outline));
+            }
+        }
+        false
+    }
+}
+
 /// Topmost editable painted fill under `p`, even when a stroke is in front of it.
 pub fn hit_test_fill(doc: &Document, p: Point, opt: HitOptions) -> Option<Hit> {
     if opt.outline || opt.path_only {

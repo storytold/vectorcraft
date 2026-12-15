@@ -1,0 +1,1 @@
+With Smart Guides and Anchor/Path Labels on, the Selection tool labels a nearby path anchor even when the pointer is just outside the artwork. The same label appears beside an unselected one-point path.
