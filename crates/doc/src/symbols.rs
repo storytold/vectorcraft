@@ -924,6 +924,42 @@ mod tests {
         assert!(symbols.geometric_work_limit_hit(), "exact sizing can detect the fallback");
     }
 
+    #[test]
+    fn transform_review_charges_repeat_copies_before_measuring_a_new_placement() {
+        let mut d = Document::new(200.0, 200.0);
+        let tile = Arc::new(rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0));
+        let repeat = crate::RepeatSpec {
+            kind: crate::RepeatKind::Grid {
+                h_spacing: 5.0,
+                v_spacing: 5.0,
+                rows: 2,
+                cols: 3,
+                grid_type: crate::TileType::Grid,
+                flip_rows: false,
+                flip_cols: false,
+            },
+            source: vec![tile],
+        };
+        let art = Node::new(d.alloc_id(), NodeKind::Repeat(repeat));
+        symbol(&mut d, "Six copies", vec![art]);
+        let turn = Affine::rotate(std::f64::consts::FRAC_PI_4);
+        let placed = instance(&mut d, "Six copies", turn);
+
+        let limited = d.symbol_boxes().with_exact_geometry();
+        limited.geometric_work.set(Some(3));
+        assert!(placed.geometric_bounds_with(&limited).is_some(), "readouts keep the cached conservative art box");
+        assert!(limited.geometric_work_limit_hit(), "the group, repeat and tile do not account for six generated placements");
+
+        let exact = d.symbol_boxes().with_exact_geometry();
+        exact.geometric_work.set(Some(100));
+        let b = exact.placed_geometric("Six copies", turn).unwrap();
+        let remaining = exact.geometric_work.get().unwrap();
+        assert!(remaining <= 91, "repeat copies use the work allowance");
+        let move_by = Affine::translate((10.0, 20.0));
+        assert_eq!(exact.placed_geometric("Six copies", move_by * turn), Some(move_by.transform_rect_bbox(b)));
+        assert_eq!(exact.geometric_work.get(), Some(remaining), "a cached linear placement costs no new layout work");
+    }
+
     /// An effect on the type path of area type in a symbol's art counts as the art's effect, and
     /// not once the type is in perspective, where the type path doesn't draw.
     #[test]

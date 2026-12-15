@@ -979,6 +979,40 @@ fn mirrored_preview_clamps_only_in_page_basis_unless_numeric_sizing_opts_out() {
 }
 
 #[test]
+fn transform_review_rejects_a_preview_floor_that_would_put_area_type_out_of_range() {
+    let mut s = session();
+    let area = json!({"x": 0, "y": 0, "size": 12, "area": {"width": 100, "height": 100}, "text": "Area type"});
+    let id = NodeId(run(&mut s, "text.create", area)["id"].as_u64().unwrap());
+    preview(&mut s, false);
+    let before = s.doc().unwrap().doc.node(id).unwrap().clone();
+    let mut params = json!({"basis": "page", "width": -0.001, "typeAreas": true, "origin": [3_999_900, 0]});
+    s.begin_interaction("Set Bounds").unwrap();
+    let err = s.preview("object.setBounds", &params).unwrap_err();
+    assert!(err.to_string().contains("outside its allowed range"), "{err}");
+    s.commit_interaction().unwrap();
+    assert_eq!(s.doc().unwrap().doc.node(id).unwrap(), &before, "failed preview changed the frame");
+
+    params["clampPreview"] = json!(false);
+    s.begin_interaction("Set Bounds").unwrap();
+    s.preview("object.setBounds", &params).unwrap();
+    let result = s.transform_bounds(&[id]).unwrap();
+    assert!((result.width() - 0.001).abs() < 1e-7, "{result:?}");
+    s.cancel_interaction().unwrap();
+}
+
+#[test]
+fn transform_review_page_size_includes_the_rebuilt_repeat_gap() {
+    let mut s = session();
+    rect(&mut s, 0.0, 10.0, 0.0);
+    let id = NodeId(run(&mut s, "object.repeat.grid", json!({"rows": 1, "cols": 2, "hSpacing": 5}))["id"].as_u64().unwrap());
+    preview(&mut s, false);
+    assert!((s.transform_bounds(&[id]).unwrap().width() - 25.0).abs() < 1e-9);
+    run(&mut s, "object.setBounds", json!({"basis": "page", "width": 100, "proportional": false, "ids": [id.0]}));
+    let result = s.transform_bounds(&[id]).unwrap();
+    assert!((result.width() - 100.0).abs() < 1e-6 && (result.height() - 50.0).abs() < 1e-6, "{result:?}");
+}
+
+#[test]
 fn page_bounds_measure_the_transformed_triangle_inside_a_symbol() {
     let mut s = session();
     let anchors = json!([{"x": 0, "y": 0}, {"x": 100, "y": 0}, {"x": 0, "y": 100}]);
@@ -1001,8 +1035,7 @@ fn page_bounds_measure_the_transformed_triangle_inside_a_symbol() {
     assert!(close(measured, actual), "{measured:?} versus {actual:?}");
 }
 
-#[test]
-fn sizing_an_aligned_symbol_measures_its_nested_rotated_triangle() {
+fn nested_rotated_triangle() -> (Document, NodeId, [Point; 3], Affine) {
     let mut d = Document::new(400.0, 400.0);
     let vertices = [Point::ZERO, Point::new(100.0, 0.0), Point::new(0.0, 100.0)];
     let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&vertices, true));
@@ -1016,7 +1049,12 @@ fn sizing_an_aligned_symbol_measures_its_nested_rotated_triangle() {
     let outer = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Wrapped".into(), xf: Affine::IDENTITY });
     let id = outer.id;
     d.insert(Some(d.layers[0].id), 0, outer).unwrap();
+    (d, id, vertices, turn)
+}
 
+#[test]
+fn sizing_an_aligned_symbol_measures_its_nested_rotated_triangle() {
+    let (d, id, vertices, turn) = nested_rotated_triangle();
     for basis in ["page", "box"] {
         let mut s = Session::new();
         s.add_document(d.clone(), None);
@@ -1035,7 +1073,25 @@ fn sizing_an_aligned_symbol_measures_its_nested_rotated_triangle() {
 }
 
 #[test]
-fn default_box_sizing_refuses_a_conservative_symbol_box() {
+fn transform_review_mixed_page_sizing_agrees_with_the_nested_symbol_readout() {
+    let (d, id, _, _) = nested_rotated_triangle();
+    let mut s = Session::new();
+    s.add_document(d, None);
+    let anchor = NodeId(run(&mut s, "path.create", json!({"anchors": [{"x": 0, "y": 20}, {"x": 20, "y": 30}]}))["id"].as_u64().unwrap());
+    preview(&mut s, false);
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    run(&mut s, "select.anchors", json!({"id": anchor.0, "anchors": [[0, 0]], "mode": "add"}));
+    let before = s.selection_page_readout().unwrap();
+    assert!(!before.approximate && (before.rect.height() - 100.0 / 2.0_f64.sqrt()).abs() < 1e-6, "{before:?}");
+    run(&mut s, "object.setBounds", json!({"basis": "page", "height": before.rect.height()}));
+    let after = s.selection_page_readout().unwrap();
+    assert!(close(after.rect, before.rect), "{before:?} to {after:?}");
+    let NodeKind::SymbolInstance { xf, .. } = s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("expected the selected symbol") };
+    assert_eq!(xf, Affine::IDENTITY);
+}
+
+#[test]
+fn transform_review_requires_exact_symbol_sizing_but_allows_a_move() {
     let mut d = Document::new(400.0, 400.0);
     let triangle = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::ZERO, Point::new(100.0, 0.0), Point::new(0.0, 100.0)], true));
     // The clip limits how much geometry the fixture has to measure at each placement.
@@ -1066,6 +1122,11 @@ fn default_box_sizing_refuses_a_conservative_symbol_box() {
     let info = run(&mut s, "info.readout", json!({}));
     assert_eq!(info["boundsApproximate"], true, "{info}");
     assert!(info["height"].as_f64().is_some_and(|height| height >= 100.0 / 2.0_f64.sqrt()), "{info}");
+
+    let target = readout.center().x + 12.0;
+    run(&mut s, "object.setBounds", json!({"x": target}));
+    let moved = s.transform_box(&[id]).unwrap();
+    assert!((moved.center().x - target).abs() < 1e-6, "{moved:?}");
 }
 
 #[test]
