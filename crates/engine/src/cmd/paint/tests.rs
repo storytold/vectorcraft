@@ -46,7 +46,9 @@ fn walked(st: &DocState, item: Option<usize>, points: &[(NodeId, Vec<usize>)]) -
         }
     });
     let owner = |n| super::super::appearance::selected_appearance_owner(st, n);
-    let first = st.selection.subjects().first().and_then(|id| st.doc.node(*id)).map(owner);
+    let mut subjects = item.into_iter().flat_map(|_| st.appearance_selection());
+    let first = subjects.next();
+    let owners: HashSet<_> = first.into_iter().chain(subjects).map(|n| n.id).collect();
     let differ = |stroke: bool| {
         let active = first.and_then(|f| f.appearance.item_of_kind(item, !stroke).map(|index| (&*f.appearance, index)));
         let subjects = if active.is_some() && st.selection.target.is_some() { first.as_slice() } else { &selected };
@@ -54,7 +56,7 @@ fn walked(st: &DocState, item: Option<usize>, points: &[(NodeId, Vec<usize>)]) -
         let mut paints = subjects.iter().flat_map(|&n| {
             if let Some((first, index)) = active {
                 let subject = owner(n);
-                if !seen.insert(std::ptr::from_ref(subject)) {
+                if !owners.contains(&subject.id) || !seen.insert(std::ptr::from_ref(subject)) {
                     return vec![];
                 }
                 if subject.appearance.items.iter().any(|row| row.is_fill() != stroke) {
@@ -190,6 +192,7 @@ fn the_question_marks_match_a_walk_of_the_document() {
     let st = s.active_mut().unwrap();
     st.selection.objects = vec![a];
     assert_eq!(st.proxy_mixed_with(None, &[]), (true, false), "the two places of a's id differ in fill");
+    assert_eq!(st.proxy_mixed_with(Some(0), &[]), (true, false), "the two places of a's id differ on the active Fill");
 }
 
 /// A document of `layers` layers, each with `groups` groups of `per_group` rectangles; every other

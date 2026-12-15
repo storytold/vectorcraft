@@ -1128,12 +1128,13 @@ fn deleting_the_displayed_fill_targets_the_selected_group_when_its_child_was_sel
     drop(app);
 
     panel.app().run("edit.undo", json!({})).unwrap();
-    panel.app().run("appearance.setItem", json!({"id": group.0, "index": 1, "opacity": 35})).unwrap();
+    panel.app().run("appearance.setItem", json!({"id": group.0, "index": 1, "opacity": 35, "color": "#bb0000"})).unwrap();
     panel.frame();
     panel.click("Fill");
     let app = panel.app();
     assert_eq!(app.session.appearance_item(), Some(1));
     assert_eq!(app.session.proxy_opacity(false), Some(0.35), "the Fill opacity reads the group's active row");
+    assert!(!app.session.proxy_mixed().0, "the covered child's color does not make the group's active Fill mixed");
 }
 
 #[test]

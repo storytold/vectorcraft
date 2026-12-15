@@ -795,12 +795,12 @@ impl DocState {
             };
             return (differ(false), differ(true));
         }
-        // Looking the first object up builds the id cache when there is none.
-        let first =
-            self.selection.subjects().first().and_then(|id| self.doc.node(*id)).map(|node| super::appearance::selected_appearance_owner(self, node));
+        let mut subjects = item.into_iter().flat_map(|_| self.appearance_selection());
+        let first = subjects.next();
         let active = |stroke: bool| first.and_then(|f| f.appearance.item_of_kind(item, !stroke).map(|index| (&*f.appearance, index)));
         let (active_fill, active_stroke) = (active(false), active(true));
         let targeted = self.selection.target.is_some();
+        let owners: std::collections::HashSet<_> = first.into_iter().chain(subjects).map(|node| node.id).collect();
         let (mut selected, mut fills, mut strokes) = (vec![], vec![], vec![]);
         // The faces and edges of the selected Live Paint groups (or of those inside selected groups): selected as well,
         // they count with their group's.
@@ -811,7 +811,10 @@ impl DocState {
             #[cfg(test)]
             tests::note_gathered();
             if !targeted && (active_fill.is_some() || active_stroke.is_some()) {
-                selected.push(n);
+                let owner = super::appearance::selected_appearance_owner(self, n);
+                if owners.contains(&owner.id) {
+                    selected.push(owner);
+                }
             }
             if covered.contains(&n.id) {
                 continue;
