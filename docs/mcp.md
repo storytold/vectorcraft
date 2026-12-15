@@ -92,8 +92,10 @@ Set `acknowledgeLoss` to `true` only if you intend
 to overwrite a source file after a lossy import. The command accepts `ttf`, `otf`, `woff`, `woff2`,
 `svg` and `ufoz` as the format. It uses saved values for omitted `family`,
 `sequence`, `pairs`, `baseline`, `autoSpace` and `margin` settings. Supply a family if none is saved.
-Use `"format":"png"` with optional `sample` text for an 840 by 180 pixel
-proof. The proof shows up to 80 characters and clips text at the right edge.
+Use `"format":"png"` with optional `sample` text for a proof 840 pixels
+wide and 180 pixels tall per line. A multiline proof accepts up to 20
+lines of up to 80 characters. Single-line samples use the first 80
+characters. The proof clips text at the right edge.
 
 Use `document.setFontSettings` with `family` and optional `sequence`, `pairs`,
 `sample`, `baseline`, `autoSpace` and `margin` to replace the document settings.
@@ -145,6 +147,28 @@ filled area after rounding to font units.
    **OTF** for cubic CFF outlines, **WOFF** or **WOFF2** for web fonts,
    **SVG** for a legacy SVG font or **UFOZ** for an editable UFO 3 archive.
    The editor adds a space with a 300-unit advance.
+
+Open **Glyph coverage** to search by character or Unicode code point and
+go to its artboard. Enter a set of required characters or leave the field
+empty to check the sample text. When glyphs are mapped by artboard name,
+select a missing character to add and open its artboard. Coverage checks
+artboard mappings, including blank glyphs.
+
+`document.fontCoverage` accepts `characters` and an optional `sequence`.
+It returns mapped glyphs with their artboard indices and lists missing
+and unsupported characters separately.
+
+Open **Edit kerning pairs** to adjust a pair from the sample or from the
+existing kerning list. Use **Apply kerning to groups** to set an adjustment
+for every combination of up to 64 mapped characters on each side. The
+editor adds or replaces those pairs in the list. The headless
+`document.groupKerning` command accepts `left`, `right`,
+`adjustment`, and optional `pairs` and `sequence`. It returns the resulting
+pair list without changing the drawing. **Validate TTF** checks the current drawing and
+settings without writing a file. Use **PNG Proof** to save the same sample
+as the preview. Enter multiple lines to make a proof sheet with up to
+20 lines of up to 80 characters each. Text that runs past the right edge
+of a line is clipped.
 
 ### Family styles and named weights
 
