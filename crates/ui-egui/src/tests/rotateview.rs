@@ -479,6 +479,27 @@ fn escape_keeps_a_rotated_view_with_another_tool() {
     w.after(0.0, reset_keys.to_vec());
     w.after(0.0, vec![]);
     assert_eq!(w.rotation(), 0.0, "Shift+Cmd+1 with the Selection tool");
+
+    // A hover highlight that the Escape clears does not count as something it ends: with Escape
+    // Deselects on, the Escape deselects and leaves the view.
+    let mut w = Window::new();
+    w.app.run("prefs.set", json!({"key": "escapeDeselects", "value": true})).unwrap();
+    w.app.run("shape.rectangle", json!({"x": 150, "y": 100, "width": 120, "height": 80})).unwrap();
+    // The new object is the selection, to be put on the path under the pointer.
+    w.app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 40, "height": 40})).unwrap();
+    w.app.select_tool("objectsOnPath");
+    w.after(0.0, vec![]);
+    let over = {
+        let p = w.app.canvas_view().unwrap().affine() * craft_geom::Point::new(150.0, 140.0);
+        egui::pos2(p.x as f32, p.y as f32)
+    };
+    assert!(w.app.canvas_view().unwrap().rect.contains(over), "the path's left edge is on the canvas");
+    w.after(0.0, vec![egui::Event::PointerMoved(over)]);
+    w.after(0.0, vec![]);
+    assert!(!w.app.session.overlays(w.app.view_info()).is_empty(), "Objects on Path highlights the path under the pointer");
+    assert_eq!(selected(&w.app), 1);
+    w.escape(0.0);
+    assert_eq!((selected(&w.app), w.rotation()), (0, 30.0), "an Escape with Objects on Path hovering");
 }
 
 /// An Escape that ends something, such as isolation mode, leaves the view as it is. With the Rotate
