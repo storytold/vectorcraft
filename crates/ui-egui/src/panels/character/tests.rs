@@ -761,7 +761,7 @@ fn variable_fonts_get_a_slider_per_axis() {
     assert!(axes(&app).is_empty(), "one undo step");
     // Reset Panel leaves the settings, as it leaves the font and style.
     app.run("text.setFormat", json!({"fontAxes": {"wght": 650}})).unwrap();
-    reset_panel(&mut app);
+    reset_panel(&mut app).unwrap();
     assert_eq!(axes(&app).into_iter().collect::<Vec<_>>(), [("wght".to_string(), 650.0)]);
     // Weights differ across the selection, widths agree: a change of the width leaves the weights alone.
     let bold =
@@ -1174,7 +1174,7 @@ fn reset_panel_closes_only_its_own_undo_group() {
     // An undo group open in the same document (MCP `command_batch` with `atomic`).
     app.run("edit.undoGroup.begin", json!({"label": "Batch"})).unwrap();
     app.run("text.setFormat", json!({"id": a, "antiAlias": "crisp"})).unwrap();
-    reset_panel(&mut app);
+    reset_panel(&mut app).unwrap();
     assert!(app.session.active().unwrap().undo_group.is_some(), "the batch's undo group stays open");
     app.run("text.setFormat", json!({"id": a, "antiAlias": "strong"})).unwrap();
     app.run("edit.undoGroup.end", json!({})).unwrap();
@@ -1195,7 +1195,7 @@ fn reset_panel_closes_only_its_own_undo_group() {
     assert!(app.session.active().unwrap().undo_group.is_none());
     app.run("select.set", json!({"ids": [b]})).unwrap();
     let b_steps = steps(app.session.active().unwrap()).0;
-    reset_panel(&mut app);
+    reset_panel(&mut app).unwrap();
     assert_eq!(steps(app.session.active().unwrap()), (b_steps + 1, Some("Reset Panel".to_string())));
     assert!(app.session.active().unwrap().undo_group.is_none());
     assert!(app.session.documents()[0].undo_group.is_some(), "the other document's undo group stays open");
@@ -1390,7 +1390,7 @@ fn reset_panel_resets_every_attribute_but_the_font() {
     let styled = runs(&app)[0].1.clone();
     assert_eq!(differs(&styled, &CharStyle::default()), [true; 27]);
     app.run("select.set", json!({"ids": [id]})).unwrap();
-    reset_panel(&mut app);
+    reset_panel(&mut app).unwrap();
     assert_eq!(runs(&app), [("One 12".to_string(), plain.clone())]);
     // While the Type tool edits text, Reset Panel resets only its selection.
     custom(&mut app);
@@ -1398,7 +1398,7 @@ fn reset_panel_resets_every_attribute_but_the_font() {
     app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
     app.session.set_tool_option("select", &json!({"start": 4, "end": 6}));
     assert!(text_editing(&app).is_some());
-    reset_panel(&mut app);
+    reset_panel(&mut app).unwrap();
     assert_eq!(runs(&app), [("One ".to_string(), styled), ("12".to_string(), plain)]);
 }
 
@@ -1865,6 +1865,46 @@ fn cut_at_a_caret_leaves_a_size_scrub_open() {
     assert_eq!(undo_steps(&app), undo);
     scrub_to(&mut app, size(30.0));
     assert_eq!(story_sizes(&app, a)[0], 30.0);
+}
+
+#[test]
+fn reset_panels_keep_a_threaded_size_scrub_as_a_separate_undo_step() {
+    for panel in ["character", "paragraph"] {
+        let (mut app, a, b, c) = three_frame_story(60);
+        app.run("text.setFormat", json!({"id": a, "underline": true, "spaceBefore": 8})).unwrap();
+        let original_sizes = story_bytes(&app, &[a, b, c], |s| s.size);
+        let len = story_frame(&app, a).plain_text().len();
+        edit_range(&mut app, a, 0, len);
+        begin_scrub(&mut app, CharacterChange::Size(12.0));
+        scrub_to(&mut app, CharacterChange::Size(24.0));
+        let shown_sizes = story_bytes(&app, &[a, b, c], |s| s.size);
+        assert_ne!(shown_sizes, original_sizes);
+        assert!(story_frame(&app, a).plain_text().len() < len, "the size preview reflows the range");
+        let before_reset = app.session.active().unwrap().doc.clone();
+
+        app.run(&format!("ui.{panel}.reset"), json!({})).unwrap();
+        assert_ne!(app.session.active().unwrap().doc, before_reset, "{panel}: the reset ran");
+        assert!(!app.session.in_interaction(), "{panel}: the size preview was kept");
+        assert!(app.session.active().unwrap().undo_group.is_none());
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(story_bytes(&app, &[a, b, c], |s| s.size), shown_sizes, "{panel}: the first Undo leaves the preview's size");
+        assert_eq!(app.session.active().unwrap().doc, before_reset, "{panel}: the first Undo restores formatting");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(story_bytes(&app, &[a, b, c], |s| s.size), original_sizes, "{panel}: the second Undo restores the original size");
+    }
+}
+
+#[test]
+fn reset_panels_reject_missing_type_without_an_undo_step() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+    let steps = app.session.active().unwrap().history.undo.len();
+    for command in ["ui.character.reset", "ui.paragraph.reset"] {
+        assert!(app.run(command, json!({})).is_err(), "{command}: nothing to reset");
+        let state = app.session.active().unwrap();
+        assert!(state.undo_group.is_none(), "{command}: no group opened");
+        assert_eq!(state.history.undo.len(), steps, "{command}: no step recorded");
+    }
 }
 
 /// A character toggle keeps the size preview before applying to the selected characters.

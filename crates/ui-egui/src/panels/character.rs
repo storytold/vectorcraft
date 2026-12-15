@@ -2340,7 +2340,7 @@ fn run_action(app: &mut VectorcraftApp, action: &str, params: &Value) -> Result<
             Ok(json!(on))
         }
         "reset" => {
-            reset_panel(app);
+            reset_panel(app)?;
             Ok(Value::Null)
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -2374,11 +2374,10 @@ fn fractional_widths_on(app: &VectorcraftApp) -> bool {
 /// Kashidas on, the Default digits, Adjust Horizontal and Vertical Diacritic Position 0 and the Em Box
 /// font height reference, whether or not Show East Asian
 /// Options, Show Indic Options and Show Font Height Options are on. Area type with Dynamic Text
-/// (Block) on keeps its frame's Line Gap. Inside an undo group that is already open, the reset is
-/// part of that group's step.
-fn reset_panel(app: &mut VectorcraftApp) {
-    // Typing in progress stays an undo step of its own.
-    end_typing(app);
+/// (Block) on keeps its frame's Line Gap. Keep typing and any field preview before grouping the
+/// reset. Inside an undo group that is already open, the reset is part of that group's step.
+fn reset_panel(app: &mut VectorcraftApp) -> Result<(), String> {
+    text_editing_kept(app)?;
     let open = app.session.active().is_some_and(|st| st.undo_group.is_some());
     if !open {
         app.session.begin_named_undo_group(Some("Reset Panel".into()));
@@ -2406,6 +2405,7 @@ fn reset_panel(app: &mut VectorcraftApp) {
     if !open && let Some(st) = app.session.active_mut() {
         st.undo_group = None;
     }
+    Ok(())
 }
 
 #[cfg(test)]

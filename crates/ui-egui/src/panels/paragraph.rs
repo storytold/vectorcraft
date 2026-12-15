@@ -142,8 +142,8 @@ pub(crate) fn run_on_paragraphs(app: &mut VectorcraftApp, cmd: &str, mut p: Valu
     super::character::run_on_text(app, cmd, p)
 }
 
-/// Gives the command parameters `p` the paragraphs the Paragraph panel acts on ([`run_on_paragraphs`]). The Type tool's
-/// typing is kept as its own undo step first.
+/// Gives `p` the paragraphs the command acts on ([`run_on_paragraphs`]) after settling typing and
+/// other field previews.
 pub(crate) fn target_paragraphs(app: &mut VectorcraftApp, p: &mut Value) -> Result<(), String> {
     if let Some((id, a, b)) = super::character::text_editing_kept(app)? {
         match super::character::text_story(app) {
@@ -1082,7 +1082,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<
             app.ui.paragraph_hide_options = !app.ui.paragraph_hide_options;
             Ok(Value::Null)
         }
-        "reset" => text_style(app).ok_or_else(|| "select some type first".to_string()).map(|_| reset_panel(app)).map(|()| Value::Null),
+        "reset" => text_style(app).ok_or_else(|| "select some type first".to_string()).and_then(|_| reset_panel(app)).map(|()| Value::Null),
         "toggle" => toggle_row(app, key),
         "set" => text_style(app).ok_or_else(|| "select some type first".to_string()).and_then(|_| set_row(app, key, value)),
         _ => Err(format!("unknown paragraph command {id}")),
@@ -1189,15 +1189,15 @@ fn toggle_korean_line_break_anywhere(app: &mut VectorcraftApp) {
 /// options, Auto direction, Bottom-to-Bottom Leading, the Line-end Punctuation Half Width Mojikumi
 /// Set, Regular burasagari, the Hard kinsoku set, Push Out Only, the Every-line Composer, Bunri-Kinshi,
 /// Kurikaeshi Moji Shori, Roman Hanging Punctuation and Korean Line Break Anywhere off, no kashidas and no tab stops, as one undo
-/// step named Reset Panel (inside an undo group that is already open, as part of its step). With
+/// step named Reset Panel (inside an undo group that is already open, as part of its step). Keep
+/// typing and any field preview before grouping the reset. With
 /// Keep Point Type in Place When Changing Alignment on, the change to Auto alignment moves no point
 /// type; the other formatting that goes, such as the direction, indents, a list marker or tab
 /// stops, moves the text as it does with the preference off.
-fn reset_panel(app: &mut VectorcraftApp) {
+fn reset_panel(app: &mut VectorcraftApp) -> Result<(), String> {
+    super::character::text_editing_kept(app)?;
     let h = HyphenationOptions::default();
     let j = vectorcraft_doc::JustificationOptions::default();
-    // The Type tool's typing session stays an undo step of its own.
-    super::character::end_typing(app);
     let open = app.session.active().is_some_and(|st| st.undo_group.is_some());
     if !open {
         app.session.begin_named_undo_group(Some("Reset Panel".into()));
@@ -1224,6 +1224,7 @@ fn reset_panel(app: &mut VectorcraftApp) {
     if !open && let Some(st) = app.session.active_mut() {
         st.undo_group = None;
     }
+    Ok(())
 }
 
 #[cfg(test)]
