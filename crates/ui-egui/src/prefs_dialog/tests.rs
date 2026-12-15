@@ -1433,10 +1433,10 @@ fn every_category_renders_fields() {
 }
 
 /// Another page opens at the top: after General is scrolled down, a click on Selection & Anchor Display shows that page
-/// unscrolled, and so does General when `ui.dialog.set` sets the page back to it. A search typed in the field while
-/// General is scrolled down, whose results fill more than the dialog, shows them unscrolled, and clearing the search
-/// after the results were scrolled shows General unscrolled. Each check compares a reference row's position with
-/// where that row sits before anything is scrolled.
+/// unscrolled, and so does General when `ui.dialog.set` sets the page back to it. A search for "grid" typed while
+/// General is scrolled down shows the Guides & Grid page unscrolled, and clearing the search after that page was
+/// scrolled shows General unscrolled. Each check compares a reference row's position with where that row sits before
+/// anything is scrolled.
 #[test]
 fn another_page_opens_scrolled_to_the_top() {
     let mut a = app();
@@ -1450,6 +1450,9 @@ fn another_page_opens_scrolled_to_the_top() {
         let over = egui::pos2(row.left() + 4.0, row.center().y);
         for _ in 0..40 {
             panel.scroll_at(over, -400.0);
+            if !panel.in_view(first) {
+                break;
+            }
         }
         assert!(!panel.in_view(first), "the wheel scrolls the page away from {first}");
     };
@@ -1491,18 +1494,18 @@ fn another_page_opens_scrolled_to_the_top() {
     assert!(panel.in_view("Keyboard Increment"), "General shown again opens unscrolled");
     assert!(at_top(&panel, "Keyboard Increment", increment_top), "General shown again opens with no scroll");
 
-    // A search whose results fill more than the dialog shows them unscrolled.
+    // A search that matches the title of Guides & Grid shows that page unscrolled.
     scroll_down(&mut panel, "Keyboard Increment");
     search(&mut panel, "grid");
     assert_eq!(field(&panel.app(), "__search"), json!("grid"));
-    assert!(panel.in_view("Snap to Grid"), "the search shows its results");
-    assert!(at_top(&panel, "Snap to Grid", snap_top), "the search shows its results with no scroll");
+    assert!(panel.in_view("Snap to Grid"), "the search shows Guides & Grid");
+    assert!(at_top(&panel, "Snap to Grid", snap_top), "the search shows Guides & Grid with no scroll");
 
-    // Clearing the search after its results were scrolled shows General unscrolled.
+    // Clearing the search after that page was scrolled shows General unscrolled.
     scroll_down(&mut panel, "Snap to Grid");
     set_field(&mut panel.app(), "__search", json!("")).unwrap();
     panel.frame();
-    assert_eq!(page(&panel.app()), Some("General"));
+    assert_eq!(page(&panel.app()), Some("General"), "the search keeps the selected page");
     assert!(at_top(&panel, "Keyboard Increment", increment_top), "General shown after the search opens with no scroll");
 }
 
