@@ -1,5 +1,5 @@
 //! PDF and .ai files that reopen as they were: Preserve Editing embeds the native document, which
-//! `document.open` restores unless the pages changed elsewhere; `.ai` saves always carry it and
+//! `document.open` restores unless the pages changed elsewhere; `.ai` saves carry it by default and
 //! `.ait` templates open from it untitled.
 
 use serde_json::{Value, json};
@@ -219,7 +219,7 @@ fn a_page_too_long_for_pdf_1_3_fails_before_the_flattening() {
     let asked = std::cell::Cell::new(false);
     let native = || {
         asked.set(true);
-        Ok(vec![])
+        Ok(Some(vec![]))
     };
     let e = super::pdf::encode_carrying("document.exportPdf", &doc, &p, native, || Ok(None)).unwrap_err();
     assert!(
@@ -1111,5 +1111,91 @@ fn gradients_and_patterns_come_back_from_the_editing_copy() {
             let most = if *spot { 0.1 } else { 0.05 };
             assert!((0..3).all(|c| (back[c] - rgb[c]).abs() < most), "{key} stop {i}: {back:?} for {rgb:?}");
         }
+    }
+}
+
+/// Original command-built artwork exercises both editing representations without a foreign file.
+#[test]
+fn ai_native_copy_opt_out_keeps_the_other_editing_stream_and_printed_pages() {
+    let mut s = rich();
+    let export = |s: &mut Session, extra: Value| {
+        let mut p = json!({"format": "ai"});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        b64(&s.execute("document.export", &p).unwrap())
+    };
+    let full = export(&mut s, json!({}));
+    let compact = export(&mut s, json!({"nativeCopy": false}));
+    let (a, b) = (vectorcraft_pdf::open_pdf(&full, None).unwrap(), vectorcraft_pdf::open_pdf(&compact, None).unwrap());
+    assert!(a.has_editing_file() && a.editing().is_some_and(|e| e.intact));
+    assert!(!b.has_editing_file() && b.editing().is_none(), "the attachment is absent, not merely unreadable");
+    assert!(!compact.windows(vectorcraft_pdf::EDITING_FILE.len()).any(|w| w == vectorcraft_pdf::EDITING_FILE.as_bytes()));
+    assert_eq!(a.illustrator_data(), b.illustrator_data(), "nativeCopy must not change the other editing representation");
+    assert!(b.illustrator_data().is_some());
+    assert!(compact.len() < full.len());
+    let printed = |bytes: &[u8]| {
+        let doc = vectorcraft_pdf::import(bytes).unwrap();
+        vectorcraft_render::encode::first_artboard_png(&doc, 160).unwrap()
+    };
+    assert_eq!(printed(&full), printed(&compact), "the printable PDF stays the same");
+    let opened = open(&mut s, "compact.ai", &compact);
+    assert_eq!(opened["restored"], false, "the native copy cannot mask editing-stream losses");
+    assert!(s.doc().unwrap().doc.symbols.iter().any(|s| s.name == "Mark"));
+    assert!(s.doc().unwrap().doc.pattern("Dots").is_some());
+}
+
+#[test]
+fn ai_native_copy_is_remembered_by_save_save_as_and_copy() {
+    let scratch = vectorcraft_testkit::TempDir::new("native-copy-options");
+    let mut s = rich();
+    let path = tmp(&scratch, "compact.ai");
+    s.execute("file.saveAs", &json!({"path": path, "options": {"nativeCopy": false}})).unwrap();
+    assert!(vectorcraft_pdf::editing(&std::fs::read(&path).unwrap()).is_none());
+    assert_eq!(s.execute("file.formatOptions", &json!({"format": "ai"})).unwrap()["options"]["nativeCopy"]["value"], false);
+    s.execute("shape.rectangle", &json!({"x": 1, "y": 1, "width": 3, "height": 3})).unwrap();
+    s.execute("document.save", &json!({})).unwrap();
+    assert!(vectorcraft_pdf::editing(&std::fs::read(&path).unwrap()).is_none());
+    let copy = b64(&s.execute("file.saveCopy", &json!({"nativeCopy": true})).unwrap());
+    assert!(vectorcraft_pdf::editing(&copy).is_some());
+    s.execute("document.save", &json!({})).unwrap();
+    assert!(vectorcraft_pdf::editing(&std::fs::read(&path).unwrap()).is_none(), "a copy does not change the document's saved options");
+    s.execute("file.saveAs", &json!({"path": path, "nativeCopy": true})).unwrap();
+    assert!(vectorcraft_pdf::editing(&std::fs::read(&path).unwrap()).is_some());
+}
+
+#[test]
+fn ai_native_copy_combinations_keep_only_the_requested_representations() {
+    for pdf in [false, true] {
+        for native in [false, true] {
+            for other in [false, true] {
+                let mut s = rich();
+                let p = json!({"format": "ai", "pdfCompatible": pdf, "nativeCopy": native, "editingData": other});
+                let result = s.execute("file.saveCopy", &p);
+                if !pdf && !native && !other {
+                    let error = result.unwrap_err().to_string();
+                    assert!(error.contains("nativeCopy or editingData"), "{error}");
+                    continue;
+                }
+                let result = result.unwrap();
+                let bytes = b64(&result);
+                let file = vectorcraft_pdf::open_pdf(&bytes, None).unwrap();
+                assert_eq!(file.has_editing_file(), native, "{p}");
+                assert_eq!(file.has_illustrator_data(), other, "{p}");
+                let opened = open(&mut s, "choice.ai", &bytes);
+                assert_eq!(opened["restored"], native, "{p}: {opened}");
+                assert!(!s.doc().unwrap().doc.layers.is_empty(), "a retained representation reopens: {p}");
+            }
+        }
+    }
+    let mut s = rich();
+    let template = b64(&s.execute("file.saveAsTemplate", &json!({"format": "ait", "nativeCopy": false})).unwrap());
+    let opened = open(&mut s, "compact.ait", &template);
+    assert_eq!(opened["restored"], false);
+    assert!(s.doc().unwrap().path.is_none());
+    assert!(s.doc().unwrap().doc.symbols.iter().any(|s| s.name == "Mark"));
+    let legacy = s.execute("document.export", &json!({"format": "ai", "aiVersion": "7", "nativeCopy": false})).unwrap();
+    assert!(b64(&legacy).starts_with(b"%!PS-Adobe"));
+    assert!(legacy["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("nativeCopy") && w.contains("not used"))));
+    for bad in [json!("false"), json!(0), json!([])] {
+        assert!(s.execute("file.saveCopy", &json!({"format": "ai", "nativeCopy": bad})).is_err());
     }
 }

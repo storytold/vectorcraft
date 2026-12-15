@@ -442,10 +442,20 @@ fn confined_output_without_the_document_or_with_scripts_the_caller_may_read_is_w
         json!({"format": "ai", "artboards": [1]}),
         json!({"format": "ai", "useArtboards": false}),
         json!({"format": "ai", "aiVersion": "7"}),
+        json!({"format": "ai", "nativeCopy": false}),
         json!({"format": "png"}),
     ] {
         written(&mut s, "document.serialize", p);
     }
+    // The native-copy option does not make templates a document.serialize format.
+    let template_options = json!({"format": "ait", "nativeCopy": false});
+    let error = crate::file_access::confine(Some(&roots), || s.execute("document.serialize", &template_options)).unwrap_err().to_string();
+    assert!(error.contains("files are written by file.saveAsTemplate"), "{error}");
+    let template = written(&mut s, "file.saveAsTemplate", template_options);
+    let bytes = vectorcraft_format::base64_decode(template["dataBase64"].as_str().unwrap()).unwrap();
+    assert!(bytes.starts_with(b"%PDF"));
+    assert!(vectorcraft_pdf::editing(&bytes).is_none(), "a confined template may omit the native copy that carries the out-of-root script");
+    assert_eq!(s.doc().unwrap().doc.svg_scripts, [outside.as_str()], "saving the template does not remove the document's script link");
     written(&mut s, "document.exportPdf", json!({"preserveEditing": false}));
     written(&mut s, "document.exportForScreens", json!({"zip": true, "formats": [{"format": "pdf"}]}));
     // A PDF of each artboard leaves the editing data out: it holds one of the two.
