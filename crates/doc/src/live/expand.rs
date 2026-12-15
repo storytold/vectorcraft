@@ -487,7 +487,8 @@ pub fn expanded_group_hooks(n: &Node, hooks: Hooks) -> Node {
     expanded_group_with_children(n, expand_live_hooks(n, hooks))
 }
 
-/// Group the expanded children and carry over the original object's attributes.
+/// `n` evaluated into a group of `expanded`, with `n`'s id, name, visibility, lock, transparency
+/// and opacity mask. Its effects and other extras are left to the caller.
 pub fn expanded_group_with_children(n: &Node, mut expanded: Vec<Node>) -> Node {
     let mut g = if matches!(&n.kind, NodeKind::Repeat(r) if matches!(&r.kind, crate::RepeatKind::Repeater(grid) if grid.clipped))
         && expanded.len() == 1

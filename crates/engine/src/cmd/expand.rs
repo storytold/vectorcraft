@@ -491,12 +491,13 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
     // Gradient meshes, those in the art the steps above made included. The meshes Fill's Gradient
     // Mesh choice makes below stay meshes. More pieces than `mesh_budget` allows fail Expand as a
     // whole, so the artwork stays as it was.
+    let mut expanded_meshes = false;
     if object {
         let meshes = super::live::meshes_under(&s.doc()?.doc, &selected_roots(s)?);
         if !meshes.is_empty() {
-            s.edit("Expand", |d, _| {
+            expanded_meshes = s.edit("Expand", |d, _| {
                 let limit = super::live::mesh_budget(d);
-                super::live::expand_meshes(d, &meshes, limit).map(|_| ())
+                super::live::expand_meshes(d, &meshes, limit).map(|count| count != 0)
             })?;
         }
     }
@@ -532,6 +533,9 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
         if !kept.is_empty() && s.doc()?.doc.layers == before.layers {
             return Err(EngineError::Other(NOTHING_TO_EXPAND.into()));
         }
+    }
+    if expanded_meshes {
+        super::live::check_mesh_document_budget(&s.doc()?.doc)?;
     }
     squash(s, from, "Expand");
     Ok(json!({ "ids": s.doc()?.selection.objects.iter().map(|i| i.0).collect::<Vec<_>>() }))

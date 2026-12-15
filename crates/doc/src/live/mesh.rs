@@ -84,6 +84,12 @@ fn quad_turn(q: &MeshQuad) -> f64 {
     (b - a).cross(c - a) + (c - a).cross(d - a)
 }
 
+/// Does a quad turn the way of `turn`'s sign in both of its halves? One that crosses itself does not.
+fn quad_follows(q: &MeshQuad, turn: f64) -> bool {
+    let [a, b, c, d] = q.pts;
+    (b - a).cross(c - a) * turn > 0.0 && (c - a).cross(d - a) * turn > 0.0
+}
+
 /// Create Gradient Mesh → Appearance.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MeshAppearance {
@@ -1520,9 +1526,8 @@ impl GradientMesh {
                     // Across a fold the longer outline would not enclose the block and the quads
                     // it reaches over, so the block keeps its own.
                     let turn = quad_turn(quad(i0, j0));
-                    let mut added =
-                        (i1..right).flat_map(|i| (j0..j1).map(move |j| (i, j))).chain((j1..bottom).flat_map(|j| (i0..right).map(move |i| (i, j))));
-                    let (right, bottom) = if added.all(|(i, j)| quad_turn(quad(i, j)) * turn > 0.0) { (right, bottom) } else { (i1, j1) };
+                    let mut all = (i0..right).flat_map(|i| (j0..bottom).map(move |j| (i, j)));
+                    let (right, bottom) = if all.all(|(i, j)| quad_follows(quad(i, j), turn)) { (right, bottom) } else { (i1, j1) };
                     // Around the block, in the quads' order: along its top, down its right side,
                     // back along its bottom and up its left side.
                     let pts = (i0..right)

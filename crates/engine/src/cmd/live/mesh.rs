@@ -487,7 +487,7 @@ pub(super) fn mesh_delete_point(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The gradient meshes in the subtrees of `roots` of `d`, leaving out those that another live
-/// object there still draws from: a blend's keys, for example, whose meshes it blends as meshes.
+/// object there still draws from, such as the keys a live blend interpolates.
 pub(crate) fn meshes_under(d: &Document, roots: &[NodeId]) -> Vec<NodeId> {
     fn collect(n: &Node, out: &mut Vec<NodeId>) {
         if is_mesh(n) {
@@ -519,27 +519,104 @@ impl MeshBudget {
     /// Spends a group of `pieces`, or is refused with [`TOO_MANY_MESH_PIECES`] when not enough is left.
     fn take(&mut self, pieces: &[live::MeshPiece]) -> Result<()> {
         let anchors = pieces.iter().map(|p| p.pts.len()).sum();
-        let left = self.objects.checked_sub(pieces.len() + 1).zip(self.anchors.checked_sub(anchors));
+        // The group takes the place of the mesh, so only its children add objects.
+        let left = self.objects.checked_sub(pieces.len()).zip(self.anchors.checked_sub(anchors));
         let (objects, anchors) = left.ok_or_else(|| EngineError::Other(TOO_MANY_MESH_PIECES.into()))?;
         *self = Self { objects, anchors };
         Ok(())
     }
 }
 
-/// What expanding gradient meshes in `d` may make: at most [`live::MAX_GENERATED`] objects, and no
-/// more objects and anchor points than keep the layers of `d` within what a document is read back
-/// with ([`vectorcraft_doc::node::MAX_READ_NODES`], [`craft_geom::path::MAX_READ_ANCHORS`]).
-pub(crate) fn mesh_budget(d: &Document) -> MeshBudget {
-    let mut anchors = 0usize;
-    d.walk(|n| {
-        if let NodeKind::Path { path, .. } = &n.kind {
-            anchors += path.subpaths.iter().map(|sp| sp.anchors.len()).sum::<usize>();
+/// Counts the saved art and path anchors that mesh expansion can grow.
+fn saved_size(d: &Document) -> (usize, usize) {
+    fn anchors(path: &craft_geom::PathData) -> usize {
+        path.subpaths.iter().map(|sp| sp.anchors.len()).sum()
+    }
+
+    fn appearance_anchors(appearance: &vectorcraft_doc::Appearance) -> usize {
+        appearance
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                vectorcraft_doc::AppearanceItem::Stroke(stroke) => Some([&stroke.start_arrow, &stroke.end_arrow]),
+                _ => None,
+            })
+            .flatten()
+            .map(|arrow| match arrow {
+                Some(vectorcraft_doc::Arrowhead::Custom(head)) => anchors(&head.path),
+                _ => 0,
+            })
+            .sum()
+    }
+
+    let mut size = (0, d.graphic_styles.iter().map(|style| appearance_anchors(&style.appearance)).sum::<usize>());
+    let mut layer_wrap_anchors = 0;
+    d.visit_stored(|node, place| {
+        // Mounted art is stored in an untyped field and does not use the reader's typed budgets.
+        if matches!(place.root, vectorcraft_doc::StoredRoot::Mounted(_)) {
+            return;
         }
+        let extras = node.extras();
+        size.0 += 1 + extras.intertwine_tiers.len() + extras.symbol_overrides.len();
+        size.1 += appearance_anchors(&node.appearance);
+        size.1 += extras.intertwine.as_deref().map_or(0, anchors) + extras.intertwine_tiers.iter().map(anchors).sum::<usize>();
+        size.1 += match &node.kind {
+            NodeKind::Path { path, live, .. } => {
+                let base = match live.as_deref() {
+                    Some(vectorcraft_doc::LiveShape::Path { base, .. }) => anchors(base),
+                    _ => 0,
+                };
+                anchors(path) + base
+            }
+            NodeKind::Text(text) => {
+                let frame = match &text.kind {
+                    vectorcraft_doc::text::TextKind::Area { frame } => anchors(frame),
+                    vectorcraft_doc::text::TextKind::OnPath { path, .. } => anchors(path),
+                    vectorcraft_doc::text::TextKind::Point => 0,
+                };
+                let wrap = text.wrap.iter().map(|shape| anchors(&shape.path)).sum::<usize>();
+                let stored_wrap = if place.in_layers() {
+                    layer_wrap_anchors += wrap;
+                    0
+                } else {
+                    wrap
+                };
+                frame + stored_wrap + text.type_path_paint.as_deref().map_or(0, appearance_anchors)
+            }
+            NodeKind::Blend { spec, .. } => spec.spine.as_ref().map_or(0, anchors),
+            NodeKind::Envelope { kind, .. } => match kind.as_ref() {
+                EnvelopeKind::TopObject { path, .. } => anchors(path),
+                _ => 0,
+            },
+            _ => 0,
+        };
     });
+    let wrap_anchors = layer_wrap_anchors.max(vectorcraft_doc::text::wrap_work(d));
+    (size.0, size.1.saturating_add(wrap_anchors))
+}
+
+/// What expanding gradient meshes in `d` may make: at most [`live::MAX_GENERATED`] objects, and no
+/// more objects and anchor points than keep `d` ([`saved_size`]) within what a document is read
+/// back with ([`vectorcraft_doc::node::MAX_READ_NODES`], [`craft_geom::path::MAX_READ_ANCHORS`]).
+pub(crate) fn mesh_budget(d: &Document) -> MeshBudget {
+    let (objects, anchors) = saved_size(d);
     MeshBudget {
-        objects: live::MAX_GENERATED.min(vectorcraft_doc::node::MAX_READ_NODES.saturating_sub(d.node_count())),
+        objects: live::MAX_GENERATED.min(vectorcraft_doc::node::MAX_READ_NODES.saturating_sub(objects)),
         anchors: craft_geom::path::MAX_READ_ANCHORS.saturating_sub(anchors),
     }
+}
+
+/// Checks the result after expansion and any other edits in the same undo step.
+pub(crate) fn check_mesh_document_budget(d: &Document) -> Result<()> {
+    check_saved_size(d, vectorcraft_doc::node::MAX_READ_NODES, craft_geom::path::MAX_READ_ANCHORS)
+}
+
+fn check_saved_size(d: &Document, max_objects: usize, max_anchors: usize) -> Result<()> {
+    let (objects, anchors) = saved_size(d);
+    if objects > max_objects || anchors > max_anchors {
+        return Err(EngineError::Other(TOO_MANY_MESH_PIECES.into()));
+    }
+    Ok(())
 }
 
 /// The group of flat-colored pieces that the gradient mesh `n` of `d` expands into, with ids that
@@ -547,18 +624,32 @@ pub(crate) fn mesh_budget(d: &Document) -> MeshBudget {
 /// reach under the pieces painted after them ([`GradientMesh::overlapping_pieces`]). Text wraps
 /// around the outlines of a wrap object's members together by the even-odd rule, so in a mesh that
 /// wraps text, or is in a group that does, the pieces meet without overlapping. The mesh's effects
-/// and other object attributes, including its perspective plane and text wrap, stay on the group.
-/// The pieces are taken from `left` before any path is made.
+/// and other object attributes, including its perspective plane and text wrap, stay on the group,
+/// which is one element of a knockout group around it, as the mesh was. The pieces are taken from
+/// `left` before any path is made.
 fn mesh_group(d: &mut Document, n: &Node, left: &mut MeshBudget) -> Result<Node> {
     let NodeKind::Mesh(m) = &n.kind else {
         return Err(EngineError::NoNode(n.id));
     };
-    let wraps = d.ancestry(n.id).is_some_and(|a| a.iter().any(|i| d.node(*i).is_some_and(|p| p.extras().wrap.is_some())));
+    if !m.is_valid() {
+        return Err(EngineError::Other("Expand Gradient Mesh: the gradient mesh is damaged; nothing was expanded".into()));
+    }
+    let (mut wraps, mut knocked_out) = (false, d.page_knockout);
+    for p in d.ancestry(n.id).unwrap_or_default().iter().filter_map(|i| d.node(*i)) {
+        wraps |= p.extras().wrap.is_some();
+        if p.id != n.id {
+            knocked_out = p.knocks_out(knocked_out);
+        }
+    }
     let pieces = if wraps { m.pieces(8) } else { m.overlapping_pieces(8) };
     left.take(&pieces)?;
     let mut g = live::expanded_group_with_children(n, live::mesh_piece_nodes(m, pieces));
+    if knocked_out {
+        g.knockout = vectorcraft_doc::Knockout::Off;
+    }
     g.appearance.effects = n.appearance.effects.clone();
     g.extras = n.extras.clone();
+    g.bbox_angle = n.bbox_angle;
     fix_ids(d, &mut g);
     Ok(g)
 }
@@ -590,6 +681,7 @@ pub(super) fn mesh_expand(s: &mut Session, _: &Value) -> Result<Value> {
             let g = mesh_group(d, &n, &mut left)?;
             out.extend(replace_with(d, *m, vec![g])?);
         }
+        check_mesh_document_budget(d)?;
         sel.set(out.iter().copied());
         Ok(out)
     })?;
@@ -623,7 +715,7 @@ mod tests {
         for n in ids.iter().filter_map(|id| d.node(*id)) {
             let NodeKind::Mesh(m) = &n.kind else { continue };
             let pieces = m.overlapping_pieces(8);
-            need.objects += pieces.len() + 1;
+            need.objects += pieces.len();
             need.anchors += pieces.iter().map(|p| p.pts.len()).sum::<usize>();
         }
         need
@@ -641,6 +733,34 @@ mod tests {
         let d = s.doc().map(|st| (*st.doc).clone()).unwrap_or_else(|e| panic!("{e}"));
         assert!(d.node(blend).is_some_and(|n| matches!(n.kind, NodeKind::Blend { .. })));
         assert_eq!(meshes_under(&d, &[group]), vec![free]);
+    }
+
+    #[test]
+    fn both_expand_commands_leave_valid_and_damaged_meshes_unchanged_on_error() {
+        for command in ["object.expand", "object.mesh.expand"] {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+            let (good, damaged) = (mesh(&mut s, 10.0), mesh(&mut s, 100.0));
+            run(&mut s, "select.set", json!({"ids": [good.0, damaged.0]}));
+            s.edit("Damage the second mesh", |d, _| {
+                let node = d.node_mut(damaged).ok_or(EngineError::NoNode(damaged))?;
+                if let NodeKind::Mesh(m) = &mut node.kind {
+                    m.points.pop();
+                }
+                Ok(())
+            })
+            .unwrap();
+
+            let before = s.doc().unwrap().doc.clone();
+            let selection = s.doc().unwrap().selection.objects.clone();
+            let undo = s.doc().unwrap().history.undo.len();
+            let error = s.execute(command, &json!({})).unwrap_err();
+            assert!(error.to_string().contains("gradient mesh is damaged"), "{command}: {error}");
+            let after = s.doc().unwrap();
+            assert_eq!(after.doc.layers, before.layers, "{command} rolls back the first mesh");
+            assert_eq!(after.selection.objects, selection, "{command}");
+            assert_eq!(after.history.undo.len(), undo, "{command}");
+        }
     }
 
     #[test]
@@ -663,11 +783,78 @@ mod tests {
     }
 
     #[test]
+    fn the_saved_size_counts_masks_and_the_outlines_text_wraps_around() {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+        run(&mut s, "text.create", json!({"x": 10, "y": 10, "text": "Area type", "area": {"width": 180, "height": 180}}));
+        let a = run(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 40, "height": 40}))["id"].as_u64().map(NodeId).unwrap_or(NodeId(0));
+        let mut d = s.doc().map(|st| (*st.doc).clone()).unwrap_or_else(|e| panic!("{e}"));
+        let (objects, anchors) = saved_size(&d);
+        let copy = d.node(a).cloned().unwrap_or_else(|| panic!("the rectangle"));
+        if let Some(n) = d.node_mut(a) {
+            n.extras_mut().wrap = Some(vectorcraft_doc::TextWrap::default());
+        }
+        let wrapped = saved_size(&d);
+        assert_eq!(wrapped, (objects, anchors + vectorcraft_doc::text::wrap_work(&d)));
+        assert!(wrapped.1 > anchors, "the type copies the outline");
+        assert!(check_saved_size(&d, objects, wrapped.1).is_ok());
+        let err = check_saved_size(&d, objects, wrapped.1 - 1).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(err.contains(TOO_MANY_MESH_PIECES), "{err}");
+        if let Some(n) = d.node_mut(a) {
+            n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(copy, true)));
+        }
+        let masked = saved_size(&d);
+        assert_eq!(masked.0, wrapped.0 + 1, "the mask's art");
+        assert!(masked.1 > wrapped.1);
+    }
+
+    #[test]
+    fn the_saved_size_counts_graph_art_and_text_baselines() {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+        let id = run(&mut s, "text.create", json!({"x": 10, "y": 10, "text": "Curve"}))["id"].as_u64().map(NodeId).unwrap();
+        let mut d = (*s.doc().unwrap().doc).clone();
+        let (objects, points) = saved_size(&d);
+        let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 40.0, 30.0));
+        let NodeKind::Text(text) = &mut d.node_mut(id).unwrap().kind else { panic!("text fixture") };
+        text.kind = vectorcraft_doc::text::TextKind::OnPath { path: path.clone(), start: 0.0, end: None };
+        assert_eq!(saved_size(&d), (objects, points + 4));
+
+        let art = Node::path(d.alloc_id(), path, vectorcraft_doc::Appearance::default_art());
+        d.graph_designs.push(vectorcraft_doc::GraphDesign { name: "Marker".into(), art: std::sync::Arc::new(art) });
+        assert_eq!(saved_size(&d), (objects + 1, points + 8));
+        assert!(check_saved_size(&d, objects, points + 8).is_err());
+        assert!(check_saved_size(&d, objects + 1, points + 7).is_err());
+        assert!(check_saved_size(&d, objects + 1, points + 8).is_ok());
+    }
+
+    #[test]
+    fn a_mesh_in_a_knockout_group_expands_into_one_element_of_it() {
+        use vectorcraft_doc::Knockout;
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+        let a = mesh(&mut s, 10.0);
+        let group = run(&mut s, "object.group", json!({}))["id"].as_u64().map(NodeId).unwrap_or(a);
+        let base = s.doc().map(|st| (*st.doc).clone()).unwrap_or_else(|e| panic!("{e}"));
+        for (around, elements) in [(Knockout::On, 1), (Knockout::Neutral, need(&base, &[a]).objects)] {
+            let mut d = base.clone();
+            if let Some(n) = d.node_mut(group) {
+                n.knockout = around;
+            }
+            let budget = mesh_budget(&d);
+            expand_meshes(&mut d, &[a], budget).unwrap_or_else(|e| panic!("{e}"));
+            let members = d.node(group).and_then(|n| n.children()).unwrap_or_else(|| panic!("the group"));
+            assert_eq!(Node::knockout_elements(members).len(), elements, "{around:?}");
+        }
+    }
+
+    #[test]
     fn expanding_meshes_past_the_limit_expands_none_of_them() {
         let mut s = Session::new();
         run(&mut s, "file.new", json!({"width": 200, "height": 200}));
         let (a, b) = (mesh(&mut s, 10.0), mesh(&mut s, 100.0));
         let mut d = s.doc().map(|st| (*st.doc).clone()).unwrap_or_else(|e| panic!("{e}"));
+        let (before_objects, _) = saved_size(&d);
         let both = need(&d, &[a, b]);
         assert!(need(&d, &[a]).objects > 2, "the shaded mesh is cut into several pieces");
         for short in [MeshBudget { objects: both.objects - 1, ..both }, MeshBudget { anchors: both.anchors - 1, ..both }] {
@@ -678,35 +865,42 @@ mod tests {
             }
         }
         assert_eq!(expand_meshes(&mut d, &[a, b], both).ok(), Some(2), "exactly enough");
+        assert_eq!(saved_size(&d).0 - before_objects, both.objects, "only the new pieces use the budget");
         assert!(d.node(a).is_some_and(|n| matches!(n.kind, NodeKind::Group { .. })));
     }
 
     #[test]
-    fn an_expanded_mesh_keeps_its_effects_and_object_attributes() {
-        let mut s = Session::new();
-        run(&mut s, "file.new", json!({"width": 200, "height": 200}));
-        let a = mesh(&mut s, 10.0);
-        let shadow = json!({"x": 10, "y": 0, "blur": 0, "opacity": 100});
-        run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow}));
-        let effects = |s: &Session, id: NodeId| s.doc().ok().and_then(|st| st.doc.node(id)).map_or(0, |n| n.appearance.effects.len());
-        assert_eq!(effects(&s, a), 1);
-        let mut d = s.doc().map(|st| (*st.doc).clone()).unwrap_or_else(|e| panic!("{e}"));
+    fn both_expand_commands_keep_the_mesh_groups_object_attributes() {
         let plane = vectorcraft_doc::PerspectiveAttachment::new("right", 5.0);
         let wrap = vectorcraft_doc::TextWrap { offset: 12.0, invert: true };
-        if let Some(n) = d.node_mut(a) {
-            let mut extras = n.extras_mut();
-            extras.perspective = Some(Box::new(plane.clone()));
-            extras.wrap = Some(wrap);
+        for command in ["object.expand", "object.mesh.expand"] {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+            let id = mesh(&mut s, 10.0);
+            if command == "object.mesh.expand" {
+                let shadow = json!({"x": 10, "y": 0, "blur": 0, "opacity": 100});
+                run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow}));
+            }
+            s.edit("Set fixture attributes", |d, _| {
+                let node = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
+                node.bbox_angle = 0.5;
+                let mut extras = node.extras_mut();
+                extras.perspective = Some(Box::new(plane.clone()));
+                extras.wrap = Some(wrap);
+                Ok(())
+            })
+            .unwrap();
+
+            let result = run(&mut s, command, json!({}));
+            let group = NodeId(result["ids"][0].as_u64().unwrap());
+            let g = s.doc().unwrap().doc.node(group).unwrap();
+            assert!(matches!(g.kind, NodeKind::Group { .. }), "{command}");
+            assert_eq!(g.extras().perspective.as_deref(), Some(&plane), "{command}");
+            assert_eq!(g.extras().wrap, Some(wrap), "{command}");
+            assert_eq!(g.bbox_angle, 0.5, "{command}");
+            if command == "object.mesh.expand" {
+                assert_eq!(g.appearance.effects.len(), 1, "Expand Gradient Mesh keeps the shadow on the group");
+            }
         }
-        let budget = mesh_budget(&d);
-        expand_meshes(&mut d, &[a], budget).unwrap_or_else(|e| panic!("{e}"));
-        let g = d.node(a).unwrap_or_else(|| panic!("the group keeps the mesh's id"));
-        assert_eq!(g.appearance.effects.len(), 1, "Object › Expand keeps the shadow on the group");
-        assert_eq!(g.extras().perspective.as_deref(), Some(&plane), "and its perspective plane");
-        assert_eq!(g.extras().wrap, Some(wrap), "and its text wrap");
-        let ids = run(&mut s, "object.mesh.expand", json!({}));
-        let g = ids["ids"][0].as_u64().map(NodeId).unwrap_or(a);
-        assert!(s.doc().ok().and_then(|st| st.doc.node(g)).is_some_and(|n| matches!(n.kind, NodeKind::Group { .. })));
-        assert_eq!(effects(&s, g), 1, "Expand Gradient Mesh keeps the shadow on the group");
     }
 }

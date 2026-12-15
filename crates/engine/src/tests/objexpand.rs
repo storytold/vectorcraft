@@ -2454,6 +2454,7 @@ fn object_expand_covers_the_seams_of_an_opaque_mesh() {
     mesh_square(&mut s, bounds, 1, 1);
     let before = render(&s);
     run(&mut s, "object.expand", json!({}));
+    assert_eq!(meshes(&s), 0);
     let after = render(&s);
     let inside = bounds.inflate(-2.0, -2.0);
     for y in inside.y0.ceil() as u32..inside.y1.floor() as u32 {
@@ -2501,5 +2502,22 @@ fn object_expand_reaches_meshes_in_groups_and_blends() {
     run(&mut s, "object.expand", json!({}));
     assert_eq!(meshes(&s), 0, "the blend's steps and the grouped mesh are expanded too");
     assert!(matches!(node(&s, c).kind, NodeKind::Group { .. }), "the grouped mesh keeps its id");
+    let steps = node(&s, NodeId(blend));
+    let steps = steps.children().expect("the blend became a group");
+    assert_eq!(steps.len(), 4, "both keys and two steps");
+    assert!(steps.iter().all(|n| n.children().is_some_and(|c| !c.is_empty())), "each a group of pieces");
     assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "one undo step");
+}
+
+#[test]
+fn object_expand_without_object_leaves_a_mesh() {
+    let mut s = session();
+    let path = run(&mut s, "shape.rectangle", json!({"x": 10, "y": 120, "width": 30, "height": 30}))["id"].as_u64().unwrap();
+    run(&mut s, "paint.setStroke", json!({"color": "#ff0000", "width": 4}));
+    let mesh = mesh_square(&mut s, Rect::new(60.0, 100.0, 140.0, 180.0), 1, 1);
+    run(&mut s, "select.set", json!({"ids": [path, mesh.0]}));
+    let undo = s.doc().unwrap().history.undo.len();
+    run(&mut s, "object.expand", json!({"object": false, "stroke": true}));
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "the path's stroke was expanded");
+    assert!(matches!(node(&s, mesh).kind, NodeKind::Mesh(_)));
 }

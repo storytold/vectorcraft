@@ -1418,6 +1418,17 @@ mod tests {
         assert_eq!(plain[first].pts, reach[first].pts);
     }
 
+    /// One quad per patch, the second crossing itself with more area on the first one's side.
+    #[test]
+    fn an_opaque_mesh_piece_does_not_reach_over_a_quad_that_crosses_itself() {
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0));
+        let mut m = GradientMesh::for_path(&square, 1, 2, Color::rgb(1.0, 0.0, 0.0), MeshAppearance::Flat, 0.0).unwrap();
+        assert_ne!(m.pieces(1)[0].pts, m.overlapping_pieces(1)[0].pts);
+        let (middle, corner) = (m.points[m.idx(1, 1)].p, m.idx(1, 2));
+        m.points[corner].p.x = middle.x - 30.0;
+        assert_eq!(m.pieces(1)[0].pts, m.overlapping_pieces(1)[0].pts);
+    }
+
     #[test]
     fn a_see_through_mesh_point_keeps_the_plain_piece_outlines() {
         let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
