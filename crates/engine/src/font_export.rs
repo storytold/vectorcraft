@@ -733,7 +733,6 @@ fn resolve_fitted_master_fills(
     mut fitted_fill: BTreeSet<char>,
     features: &Features,
     use_for: OutlineUse<'_>,
-    sampled: Option<&str>,
     margin: u16,
 ) -> Result<(), String> {
     let families: Vec<Vec<char>> = features
@@ -741,8 +740,7 @@ fn resolve_fitted_master_fills(
         .into_iter()
         .filter(|(base, _)| match use_for {
             OutlineUse::MetricDefaults(character) => *base == character,
-            OutlineUse::Kerning(_) => features.glyph_metrics.contains_key(base) && sampled.is_some_and(|sample| sample.contains(*base)),
-            OutlineUse::Output(_) => true,
+            _ => true,
         })
         .map(|(base, masters)| std::iter::once(base).chain(masters).collect())
         .collect();
@@ -867,9 +865,9 @@ fn collect_outlines(
         let Some(glyph) = letters.glyphs.get_mut(&ch) else { continue };
         let in_sample = sampled.as_deref().is_none_or(|sample| sample.contains(ch));
         let metric = features.glyph_metrics.get(&ch);
-        let fit = auto_space && in_sample && metric.is_none();
+        let fit = auto_space && metric.is_none();
         let resolve_fill = || visible_fill(&paths, ch);
-        let (mut outline, visible_for_fit) = match paths.as_slice() {
+        let (mut outline, mut visible_for_fit) = match paths.as_slice() {
             // The reference used to initialize a bearing must match the source contour
             // reference used once the glyph has explicit metrics. Fit the visible fill
             // and move the source contours by the same amount, including for weight masters.
@@ -880,19 +878,32 @@ fn collect_outlines(
             _ => (resolve_fill()?, None),
         };
         if fit {
-            let visible = visible_for_fit.transpose()?;
-            let ink = visible.as_ref().unwrap_or(&outline);
-            if !ink.is_empty() {
-                *glyph = crate::font_spacing::spacing_from_visible(&outline, ink, margin)
+            let spacing = visible_for_fit.take().transpose().and_then(|visible| {
+                let ink = visible.as_ref().unwrap_or(&outline);
+                if ink.is_empty() {
+                    return Ok(None);
+                }
+                crate::font_spacing::spacing_from_visible(&outline, ink, margin)
                     .or_else(|error| {
                         let Some(visible) = &visible else { return Err(error) };
                         let spacing = crate::font_spacing::spacing_from_visible(visible, visible, margin)?;
                         fitted_fill.insert(ch);
                         Ok::<_, String>(spacing)
                     })
-                    .map_err(|error| format!("{error}\n{ch}"))?;
+                    .map_err(|error| format!("{error}\n{ch}"))
+                    .map(Some)
+            });
+            // An unsampled master can trigger the family's visible-fill fallback.
+            // Its advance does not participate in the suggestion.
+            match spacing {
+                Ok(Some((path, advance))) => {
+                    *glyph = (path, if in_sample { advance } else { glyph.1 });
+                    continue;
+                }
+                Ok(None) if in_sample => continue,
+                Err(error) if in_sample => return Err(error),
+                _ => {}
             }
-            continue;
         }
         if auto_space && !outline.is_empty() {
             // A failed optional fit keeps source contours when placement is valid.
@@ -921,7 +932,7 @@ fn collect_outlines(
         glyph.0 = outline;
     }
     if matches!(metric_outline, MetricOutline::TrueType) && !fitted_fill.is_empty() {
-        resolve_fitted_master_fills(&mut letters, &mut fitted_metrics, fitted_fill, features, use_for, sampled.as_deref(), margin)?;
+        resolve_fitted_master_fills(&mut letters, &mut fitted_metrics, fitted_fill, features, use_for, margin)?;
     }
     apply_fitted_metric_origins(&mut letters, fitted_metrics, features, metric_outline, sampled.as_deref())?;
     Ok(letters)
@@ -1089,6 +1100,57 @@ mod tests {
         }
         let suggestions = session.execute("document.suggestKerning", &json!({"sample":"AA","autoSpace":true,"margin":50,"features":features}))?;
         assert_eq!(suggestions["pairs"], "AA -50");
+        Ok(())
+    }
+
+    #[test]
+    fn kerning_uses_exported_weight_master_fill_regardless_of_sample() -> crate::Result<()> {
+        let command = "document.suggestKerning";
+        let mut doc = Document::new(16020., 1000.);
+        let layer = doc.layers[0].id;
+        let template = doc.artboards.pop().unwrap();
+        for (index, (ch, left, canceled)) in [('A', 100., Some(10.)), ('B', 10., Some(15950.)), ('V', 10., None)].into_iter().enumerate() {
+            let x = index as f64 * 16100.;
+            let mut board = template.clone();
+            board.id = (index + 1) as u32;
+            board.name = ch.to_string();
+            board.rect = Rect::new(x, 0., x + 16020., 1000.);
+            doc.artboards.push(board);
+            let mut outline = Rect::new(x + left, 500., x + left + 200., 700.).to_path(0.1);
+            if let Some(canceled) = canceled {
+                let canceled = Rect::new(x + canceled, 500., x + canceled + 50., 700.).to_path(0.1);
+                outline.extend(canceled.iter());
+                outline.extend(canceled.reverse_subpaths());
+            }
+            let node = Node::path(doc.alloc_id(), PathData::from_bezpath(&outline), Appearance::default_art());
+            doc.insert(Some(layer), index, node).map_err(|error| bad(command, error.to_string()))?;
+        }
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let features = json!({"weightMasters":"A=B","glyphMetrics":{"A":{"advance":600,"leftBearing":30}}});
+        let mut suggest_av = |sample| {
+            let result = session.execute(command, &json!({"sample":sample,"autoSpace":true,"margin":50,"gap":50,"features":features}))?;
+            let pairs = result["pairs"].as_str().ok_or_else(|| bad(command, "Missing suggestions."))?;
+            crate::font_design::parse_pairs(pairs)
+                .map_err(|error| bad(command, error))?
+                .into_iter()
+                .find_map(|(left, right, delta)| (left == 'A' && right == 'V').then_some(delta))
+                .ok_or_else(|| bad(command, "Missing AV suggestion."))
+        };
+        let av = suggest_av("AV")?;
+        assert_eq!(av, suggest_av("AVB")?, "adding B must preserve the AV suggestion");
+
+        let result = session
+            .execute("document.exportFont", &json!({"format":"ttf","family":"Master Fill","autoSpace":true,"margin":50,"features":features}))?;
+        let bytes = result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing export."))?;
+        let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+        let a = face.glyph_index('A').ok_or_else(|| bad(command, "Missing A."))?;
+        let v = face.glyph_index('V').ok_or_else(|| bad(command, "Missing V."))?;
+        let a_bounds = face.glyph_bounding_box(a).ok_or_else(|| bad(command, "Missing A outline."))?;
+        let v_bounds = face.glyph_bounding_box(v).ok_or_else(|| bad(command, "Missing V outline."))?;
+        let a_advance = face.glyph_hor_advance(a).ok_or_else(|| bad(command, "Missing A advance."))?;
+        let exported_gap = i32::from(a_advance) + i32::from(v_bounds.x_min) - i32::from(a_bounds.x_max);
+        assert_eq!(exported_gap + i32::from(av), 50, "the suggestion must reach the target gap in the exported font");
         Ok(())
     }
 
