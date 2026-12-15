@@ -142,6 +142,7 @@ impl Session {
             plugin_grants_from_requests: false,
             recent_urls: vec![],
             trace_preset_changes: Default::default(),
+            export_presets_revision: 0,
             ui_language: None,
             journal_note: Default::default(),
             note_depth: 1,

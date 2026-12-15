@@ -2091,13 +2091,15 @@ PDF/X-4, where an image in the output intent's profile is DeviceCMYK): a CMYK JP
 resampled and compressed again (CMYK JPEG or ZIP). `output.conversion` converts them like CMYK colours: `destination`
 to another CMYK profile or to RGB, `preserveNumbers` (and PDF/X-1a) keeps their numbers in a CMYK destination.
 `document.pdfSettings` lists the options that differ from the preset and the warnings without writing a file.
-On the desktop, the Save PDF dialog's Summary section checks the document in a background job and lists "Checking the
-document…" under Warnings until the check ends. Losing the source drawing cancels the check, and a replacement waits
+The Save PDF dialog's Summary section checks the artboards that OK would write: all of them, the range, or one page of the
+visible art's bounds with `useArtboards: false` (all the visible art when Export Selection opened the dialog). On the
+desktop the check runs in a background job, and Warnings lists "Checking the document…" until it ends. Losing the source drawing cancels the check, and a replacement waits
 for it to finish. The web checks the document in line without a background job and shows the result on the next frame.
 The Summary section's Save Summary… button writes what the section shows to a text file (UTF-8 without a byte order
 mark, LF line endings) once that check ends, and its save panel suggests `<document> PDF Summary.txt` in the document's folder; the web
-downloads the file under that name. The button writes nothing when an option changes before the check ends or when the
-check fails. `ui.pdfSummary.save {path}` writes the same text for the open Save PDF dialog or
+downloads the file under that name. The button writes nothing when an option or a saved PDF or
+flattener preset changes before the check ends (even when a later change restores it), when the document then has other
+content than at the press, or when the check fails. `ui.pdfSummary.save {path}` writes the same text for the open Save PDF dialog or
 PDF preset editor to `path` and returns `{path, bytes}`. It uses the Summary the section last drew when the fields,
 document, saved PDF and flattener presets, loaded color profiles, available fonts and file access (automation read roots)
 match. It waits for a matching check that is still running and computes the settings and runs its own check if there is no

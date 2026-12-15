@@ -795,6 +795,7 @@ impl Session {
         if p.trace_presets != self.prefs.trace_presets {
             self.trace_preset_changes.replaced();
         }
+        self.note_export_presets(&p);
         self.prefs = p;
         // Guides & Grid › Lock Guides by Default sets the lock when it changes, the saved value at
         // start included. Otherwise the lock stays as View › Guides › Lock Guides left it.

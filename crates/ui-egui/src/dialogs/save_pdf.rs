@@ -4,11 +4,12 @@
 //!
 //! The settings are the `document.exportPdf` options, so agents fill the dialog through the
 //! host's JSON fields (`ui.dialog.set`). OK runs `document.exportPdf` through [`io::export_pdf`];
-//! the Summary is `document.pdfSettings`, whose export in memory runs as a background job (in line on
-//! the web) while the Summary says the document is being checked, and its Save Summary… writes it to a
-//! text file once that check ends (`ui.pdfSummary.save`). Opened from Export As with Use Artboards off, the dialog has no Artboards
-//! group, and OK writes one page of the visible art's bounds through [`io::export`]; opened from
-//! Export Selection, the page is the selection's crop.
+//! the Summary is `document.pdfSettings` for the artboards OK writes, whose export in memory runs as a
+//! background job (in line on the web) while the Summary says the document is being checked, and its
+//! Save Summary… writes it to a text file once that check ends (`ui.pdfSummary.save`). Opened from
+//! Export As with Use Artboards off, the dialog has no Artboards group, and OK writes one page of the
+//! visible art's bounds through [`io::export`]; opened from Export Selection, OK's page is the
+//! selection's crop, and the Summary checks a page of all the visible art.
 //!
 //! The same dialog edits a preset (from Edit → PDF Presets): a name and description instead of the
 //! preset and artboards, and OK saves the preset.
@@ -330,7 +331,7 @@ fn drive(app: &mut VectorcraftApp, ctx: &egui::Context, open: &mut SavePdfOpen) 
         // The check and write may run on later frames, so keep the scope and origin of the press.
         open.save_summary_for = Some(PendingSummary {
             option_generation: open.option_generation,
-            saved_presets: summary_presets(app),
+            presets_revision: app.session.export_presets_revision(),
             document: app.session.active().map(|st| (st.uid, st.doc.clone())),
             scope: ScopeHandle::capture(),
             automated: app.automation_asked(),
@@ -434,6 +435,7 @@ impl SavePdfOpen {
     fn observe_dialog_options(&mut self, settings: Value, fields: Value) -> Value {
         follow_flattener_preset(self, &settings);
         let settings = with_custom(self, settings);
+        let settings = with_pages(settings, &fields);
         self.observe_options(fields, &settings);
         settings
     }
@@ -659,6 +661,38 @@ fn show_presets(app: &VectorcraftApp, open: &SavePdfOpen, d: &mut HostedPdfExpor
     d.set_custom_flattener(open.job.as_ref().is_some_and(|j| j.flattener.is_some()));
 }
 
+/// The artboards the dialog's `fields` (`artboards` and `range`) choose, as its OK names them.
+fn fields_artboards(fields: &Value) -> PdfArtboards {
+    let range = fields.get("range").and_then(Value::as_str).map(str::trim).unwrap_or_default();
+    match fields.get("artboards").and_then(Value::as_str) {
+        Some("artBounds") => PdfArtboards::ArtBounds,
+        Some("range") if !range.is_empty() => PdfArtboards::Range(range.to_owned()),
+        _ => PdfArtboards::All,
+    }
+}
+
+/// Add the page options of `artboards` to the export params `p`: `range`, or `useArtboards: false` for a page of the
+/// art's bounds. Save PDF's OK and the Summary's document check both call it.
+fn insert_pages(p: &mut Map<String, Value>, artboards: &PdfArtboards) {
+    match artboards {
+        PdfArtboards::Range(range) if !range.trim().is_empty() => {
+            p.insert("range".into(), json!(range.trim()));
+        }
+        PdfArtboards::ArtBounds => {
+            p.insert("useArtboards".into(), json!(false));
+        }
+        _ => {}
+    }
+}
+
+/// The check's `settings` with the pages the dialog's `fields` choose, so the Summary checks the pages OK writes.
+fn with_pages(mut settings: Value, fields: &Value) -> Value {
+    if let Some(p) = settings.as_object_mut() {
+        insert_pages(p, &fields_artboards(fields));
+    }
+    settings
+}
+
 /// The dialog's `settings` with the job's Custom… flattener options, as the export gets them.
 fn with_custom(open: &SavePdfOpen, mut settings: Value) -> Value {
     if let Some(options) = open.job.as_ref().and_then(|job| job.flattener.as_ref()).and_then(|f| serde_json::to_value(f).ok()) {
@@ -710,15 +744,7 @@ fn save_preset(app: &mut VectorcraftApp, editing: &str, answer: &PdfExportAnswer
 /// when that fails (bad range, cancelled save…).
 fn write(app: &mut VectorcraftApp, job: &SavePdfJob, answer: &PdfExportAnswer) -> Result<Value, String> {
     let mut p = settings_json(&answer.result.options);
-    match &answer.result.artboards {
-        PdfArtboards::Range(range) if !range.trim().is_empty() => {
-            p.insert("range".into(), json!(range.trim()));
-        }
-        PdfArtboards::ArtBounds => {
-            p.insert("useArtboards".into(), json!(false));
-        }
-        _ => {}
-    }
+    insert_pages(&mut p, &answer.result.artboards);
     if let Some(path) = &job.path {
         p.insert("path".into(), json!(path));
     }
@@ -764,7 +790,8 @@ struct Checking {
 /// A Save Summary… press waiting for the check of its settings and document.
 struct PendingSummary {
     option_generation: u64,
-    saved_presets: String,
+    /// The saved PDF and flattener presets' revision at the press: a change counts even when a later one undoes it.
+    presets_revision: u64,
     document: Option<(u64, Arc<Document>)>,
     /// The file-access scope for a new check and the write.
     scope: ScopeHandle,
@@ -776,7 +803,7 @@ impl PendingSummary {
     /// Whether the fields, presets and document content still match the press, allowing font relayout.
     fn matches(&self, app: &VectorcraftApp, option_generation: u64) -> bool {
         self.option_generation == option_generation
-            && self.saved_presets == summary_presets(app)
+            && self.presets_revision == app.session.export_presets_revision()
             && match (&self.document, app.session.active()) {
                 (Some((uid, doc)), Some(st)) => *uid == st.uid && st.same_content(doc),
                 (None, None) => true,

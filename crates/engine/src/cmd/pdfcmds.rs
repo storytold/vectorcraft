@@ -95,6 +95,26 @@ impl Session {
     fn pdf_preset_taken(&self, name: &str, except: Option<usize>) -> bool {
         builtin_preset(name, APP).is_some() || self.pdf_saved_index(name).is_some_and(|i| Some(i) != except)
     }
+
+    /// A number that grows each time the saved PDF or flattener presets change: saved, deleted or
+    /// imported by `pdf.preset.*` and `flattener.presets.*`, replaced with the preferences or read from
+    /// the preset store. A save that leaves the presets as they were keeps the number, and a change
+    /// that is later undone by another one still counts.
+    pub fn export_presets_revision(&self) -> u64 {
+        self.export_presets_revision
+    }
+
+    /// Count a change of the saved PDF or flattener presets.
+    pub(crate) fn export_presets_changed(&mut self) {
+        self.export_presets_revision = self.export_presets_revision.wrapping_add(1);
+    }
+
+    /// Count a change of the saved PDF or flattener presets that replacing the preferences with `next` makes.
+    pub(crate) fn note_export_presets(&mut self, next: &crate::Prefs) {
+        if next.pdf_presets != self.prefs.pdf_presets || next.flattener_presets != self.prefs.flattener_presets {
+            self.export_presets_changed();
+        }
+    }
 }
 
 fn row(p: PdfPreset, built_in: bool) -> Value {
@@ -135,9 +155,19 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     let description = str_param(p, "description").map(str::to_string).or_else(|| saved.map(|old| old.description)).unwrap_or_default();
     let preset = PdfPreset { name: name.clone(), description, settings: settings.clone() };
     s.store_pdf_preset(old_name.as_deref(), &preset);
-    match at.and_then(|i| s.prefs.pdf_presets.get_mut(i)) {
-        Some(slot) => *slot = preset,
-        None => s.prefs.pdf_presets.push(preset),
+    let changed = match at.and_then(|i| s.prefs.pdf_presets.get_mut(i)) {
+        Some(slot) if *slot == preset => false,
+        Some(slot) => {
+            *slot = preset;
+            true
+        }
+        None => {
+            s.prefs.pdf_presets.push(preset);
+            true
+        }
+    };
+    if changed {
+        s.export_presets_changed();
     }
     Ok(json!({ "name": name, "created": at.is_none(), "settings": settings }))
 }
@@ -150,6 +180,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let i = s.pdf_saved_index(name).ok_or_else(|| bad(C, format!("no saved PDF preset named `{name}`")))?;
     let deleted = s.prefs.pdf_presets.remove(i).name;
+    s.export_presets_changed();
     s.unstore_pdf_preset(&deleted);
     Ok(json!({ "deleted": deleted }))
 }
@@ -202,6 +233,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let replace = bool_or(p, "replace", false);
     let mut imported = vec![];
     let mut next = std::collections::HashMap::new();
+    let before = s.prefs.pdf_presets.clone();
     for mut preset in file.presets {
         preset.settings.clear_passwords();
         let base = Some(preset.name.trim()).filter(|n| !n.is_empty()).unwrap_or("PDF Preset").to_string();
@@ -221,6 +253,9 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
                 s.prefs.pdf_presets.push(preset);
             }
         }
+    }
+    if s.prefs.pdf_presets != before {
+        s.export_presets_changed();
     }
     Ok(json!({ "imported": imported }))
 }

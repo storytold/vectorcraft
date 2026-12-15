@@ -1170,6 +1170,110 @@ fn a_pending_save_summary_is_dropped_when_a_saved_preset_changes() {
     }
 }
 
+/// A saved preset changed and changed back before the next frame drops a pending press, as a changed one does.
+#[test]
+fn a_pending_save_summary_is_dropped_when_a_saved_preset_changes_and_changes_back() {
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::a_pending_save_summary_is_dropped_when_a_saved_preset_changes_and_changes_back") {
+        return;
+    }
+    for (command, edit, restore) in [
+        ("pdf.preset.save", json!({"name": "Mine", "thumbnails": true}), json!({"name": "Mine", "thumbnails": false})),
+        ("flattener.presets.save", json!({"name": "Mine", "lineArtPpi": 600}), json!({"name": "Mine", "lineArtPpi": 1200})),
+    ] {
+        let (mut app, written) = app();
+        app.run("pdf.preset.save", json!({"name": "Mine", "thumbnails": false})).unwrap();
+        app.run("flattener.presets.save", json!({"name": "Mine", "lineArtPpi": 1200})).unwrap();
+        let jobs = holding_jobs(&mut app);
+        save_panel(&mut app, |_| Some("/tmp/restored-preset-summary.txt".into()));
+        app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf", "preset": "Mine", "compatibility": "1.3", "flattenerPreset": "Mine"})).unwrap();
+        set_field(&app, "section", json!("summary"));
+        press(&mut app, "Save Summary…");
+        assert_eq!(jobs.count(), 1);
+        let saved = (app.session.prefs.pdf_presets.clone(), app.session.prefs.flattener_presets.clone());
+
+        app.run(command, edit).unwrap();
+        app.run(command, restore).unwrap();
+        assert_eq!((app.session.prefs.pdf_presets.clone(), app.session.prefs.flattener_presets.clone()), saved, "{command} restored the presets");
+        jobs.run_all();
+        pump(&mut app);
+        assert!(app.ui.status.contains("Save Summary was canceled"), "{command}: {}", app.ui.status);
+        assert!(app.save_pdf.as_ref().unwrap().save_summary_for.is_none());
+        jobs.run_all();
+        pump(&mut app);
+        assert!(written.borrow().is_empty(), "a preset changed and restored with {command} drops the press");
+    }
+}
+
+/// Saving a preset with the settings it already has keeps a pending press, which writes once its check ends.
+#[test]
+fn a_pending_save_summary_survives_a_preset_saved_unchanged() {
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::a_pending_save_summary_survives_a_preset_saved_unchanged") {
+        return;
+    }
+    for (command, same) in
+        [("pdf.preset.save", json!({"name": "Mine", "thumbnails": false})), ("flattener.presets.save", json!({"name": "Mine", "lineArtPpi": 1200}))]
+    {
+        let (mut app, written) = app();
+        app.run("pdf.preset.save", json!({"name": "Mine", "thumbnails": false})).unwrap();
+        app.run("flattener.presets.save", json!({"name": "Mine", "lineArtPpi": 1200})).unwrap();
+        let jobs = holding_jobs(&mut app);
+        save_panel(&mut app, |_| Some("/tmp/unchanged-preset-summary.txt".into()));
+        app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf", "preset": "Mine", "compatibility": "1.3", "flattenerPreset": "Mine"})).unwrap();
+        set_field(&app, "section", json!("summary"));
+        press(&mut app, "Save Summary…");
+        assert_eq!(jobs.count(), 1);
+
+        let revision = app.session.export_presets_revision();
+        app.run(command, same).unwrap();
+        assert_eq!(app.session.export_presets_revision(), revision, "{command} with the same settings is no change");
+        jobs.run_all();
+        pump(&mut app);
+        assert_eq!(written.borrow().len(), 1, "{command} with the same settings keeps the press: {}", app.ui.status);
+    }
+}
+
+/// The Summary checks the artboards in the range, not the others: a page outside it that the file can't hold does not
+/// keep Save Summary… from writing, and a range that names it does.
+#[test]
+fn the_summary_checks_the_artboards_in_the_range() {
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::the_summary_checks_the_artboards_in_the_range") {
+        return;
+    }
+    for (range, writes) in [("1", true), ("4", false)] {
+        let (mut app, written) = app();
+        app.run("artboard.new", json!({"x": 500, "y": 0, "width": 40_000.5, "height": 50})).unwrap();
+        save_panel(&mut app, |_| Some("/tmp/range-summary.txt".into()));
+        app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf", "compatibility": "1.3"})).unwrap();
+        // The dialog takes the artboard choice it opened with in its first frame.
+        pump(&mut app);
+        set_field(&app, "artboards", json!("range"));
+        set_field(&app, "range", json!(range));
+        set_field(&app, "section", json!("summary"));
+        press_save_summary(&mut app);
+        assert_eq!((fget(&app, "artboards"), fget(&app, "range")), (json!("range"), json!(range)));
+        assert_eq!(written.borrow().len() == 1, writes, "range {range}: {}", app.ui.status);
+        if !writes {
+            assert!(app.ui.status.contains("artboard 4"), "range {range}: {}", app.ui.status);
+        }
+    }
+}
+
+/// The artboards the Summary's check takes from the dialog's fields are the ones OK names.
+#[test]
+fn the_summary_check_takes_the_artboards_ok_writes() {
+    let cases = [
+        (json!({"artboards": "all", "range": "2"}), PdfArtboards::All, json!({"thumbnails": true})),
+        (json!({"artboards": "range", "range": " 2-3 "}), PdfArtboards::Range("2-3".into()), json!({"thumbnails": true, "range": "2-3"})),
+        (json!({"artboards": "range", "range": "  "}), PdfArtboards::All, json!({"thumbnails": true})),
+        (json!({"artboards": "artBounds", "range": "2"}), PdfArtboards::ArtBounds, json!({"thumbnails": true, "useArtboards": false})),
+        (json!({}), PdfArtboards::All, json!({"thumbnails": true})),
+    ];
+    for (fields, artboards, checked) in cases {
+        assert_eq!(fields_artboards(&fields), artboards, "{fields}");
+        assert_eq!(with_pages(json!({"thumbnails": true}), &fields), checked, "{fields}");
+    }
+}
+
 /// A profile refresh keeps a pending Save Summary… press waiting for the current check.
 #[test]
 fn a_pending_save_summary_survives_a_profile_refresh() {
