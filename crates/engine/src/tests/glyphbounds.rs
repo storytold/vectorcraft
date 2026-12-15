@@ -43,6 +43,70 @@ fn close(a: f64, b: f64) -> bool {
     (a - b).abs() < 1e-6
 }
 
+#[test]
+fn optical_center_aligns_the_enclosed_triangle_area_only_when_enabled() {
+    for optical in [false, true] {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+        assert!(!s.prefs.align_optical_centers);
+        let triangle = id(run(&mut s, "path.create", json!({"d": "M0 0 L60 0 L0 90 Z"})));
+        run(&mut s, "paint.setFill", json!({"none": true}));
+        if optical {
+            run(&mut s, "prefs.set", json!({"key": "alignOpticalCenters", "value": true}));
+        }
+        run(&mut s, "object.align", json!({"horizontal": "center", "vertical": "center", "to": "artboard"}));
+        let bounds = em(&s, triangle);
+        let center = bounds.center();
+        let (expected_x, expected_y) = if optical { (310.0, 315.0) } else { (300.0, 300.0) };
+        assert!(close(center.x, expected_x) && close(center.y, expected_y), "{optical}: {bounds:?}");
+        run(&mut s, "object.align", json!({"horizontal": "center", "vertical": "center", "to": "artboard"}));
+        assert_eq!(em(&s, triangle), bounds);
+
+        run(&mut s, "object.align", json!({"horizontal": "left", "to": "artboard"}));
+        assert!(close(em(&s, triangle).x0, 0.0));
+    }
+}
+
+#[test]
+fn optical_center_aligns_text_by_the_shape_of_its_ink() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+    let letter = id(run(&mut s, "text.create", json!({"x": 100, "y": 300, "size": 120, "text": "L"})));
+    run(&mut s, "prefs.set", json!({"key": "alignOpticalCenters", "value": true}));
+    run(&mut s, "object.align", json!({"horizontal": "center", "vertical": "center", "to": "artboard"}));
+    let ink_center = ink(&s, letter).center();
+    // The upright leg and foot place the ink's balance point left and below its box center.
+    assert!(ink_center.x > 301.0 && ink_center.y < 299.0, "{ink_center:?}");
+}
+
+#[test]
+fn optical_center_subtracts_a_hole_from_the_surrounding_area() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+    // The oppositely wound 30 × 30 cutout pulls the centroid away from (65, 35).
+    let shape = id(run(&mut s, "path.create", json!({"d": "M0 0 H90 V90 H0 Z M50 20 V50 H80 V20 Z"})));
+    run(&mut s, "prefs.set", json!({"key": "alignOpticalCenters", "value": true}));
+    run(&mut s, "object.align", json!({"horizontal": "center", "vertical": "center", "to": "artboard"}));
+    let bounds = em(&s, shape);
+    assert!(close(bounds.x0 + 42.5, 300.0) && close(bounds.y0 + 46.25, 300.0), "{bounds:?}");
+}
+
+#[test]
+fn optical_center_distribution_spaces_centroids_and_keeps_the_end_objects() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+    let first = id(run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})));
+    let triangle = id(run(&mut s, "path.create", json!({"d": "M100 0 L160 0 L100 90 Z"})));
+    let last = id(run(&mut s, "shape.rectangle", json!({"x": 300, "y": 0, "width": 20, "height": 20})));
+    let (left, right) = (em(&s, first), em(&s, last));
+    run(&mut s, "select.set", json!({"ids": [first.0, triangle.0, last.0]}));
+    run(&mut s, "prefs.set", json!({"key": "alignOpticalCenters", "value": true}));
+    run(&mut s, "object.distribute", json!({"horizontal": "center"}));
+    let mid = (left.center().x + right.center().x) / 2.0;
+    assert!(close(em(&s, triangle).x0 + 20.0, mid));
+    assert_eq!((em(&s, first), em(&s, last)), (left, right));
+}
+
 /// Aligns `ids` to the left and the top of the selection (the square is left and above them).
 fn align_top_left(s: &mut Session, ids: &[NodeId]) {
     run(s, "select.set", json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()}));

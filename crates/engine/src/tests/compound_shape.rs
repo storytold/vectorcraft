@@ -46,6 +46,17 @@ fn selected(s: &Session) -> Vec<NodeId> {
     s.doc().unwrap().selection.objects.clone()
 }
 
+#[test]
+fn optical_center_aligns_the_remaining_area_of_a_live_subtract_shape() {
+    let (mut s, _, _) = two_squares();
+    let shape = NodeId(run(&mut s, "object.compoundShape.make", json!({"mode": "subtract"}))["id"].as_u64().unwrap());
+    run(&mut s, "prefs.set", json!({"key": "alignOpticalCenters", "value": true}));
+    run(&mut s, "object.align", json!({"horizontal": "center", "vertical": "center", "to": "artboard"}));
+    let drawn = effects::compound_shape_area(None, &node(&s, shape), None).unwrap();
+    let center = drawn.bounds().unwrap().center();
+    assert!((center.x - 200.0).abs() < 1e-6 && (center.y - 150.0).abs() < 1e-6, "{center:?}");
+}
+
 /// Make Compound Shape (Alt-clicking a Shape Mode gives its mode) keeps both squares as members in
 /// the mode, takes the paint of the topmost member not subtracting, draws the area the modes make,
 /// and Expand turns it into that area as one path; Undo brings each step back.

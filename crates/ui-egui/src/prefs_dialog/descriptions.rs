@@ -32,6 +32,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "usePreviewBounds",
         "Measures objects with their strokes and shape-changing effects for size, position and alignment; shadows, glows and blurs are not measured.",
     ),
+    ("alignOpticalCenters", "Uses enclosed shapes and glyph outlines to find visual centers for Align and Distribute."),
     (
         "displayPrintSize",
         "At 100% zoom, one inch of the document fills an inch of the display, or 96 screen points where the system reports no usable display size.",

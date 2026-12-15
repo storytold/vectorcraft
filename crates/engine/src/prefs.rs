@@ -87,6 +87,8 @@ pub struct Prefs {
     pub select_same_tint_percent: bool,
     pub show_home_screen: bool,
     pub use_preview_bounds: bool,
+    /// Align and Distribute use enclosed outlines and glyph ink for object centers.
+    pub align_optical_centers: bool,
     /// Align panel menu › Align to Glyph Bounds › Point Text: Align and Distribute measure point
     /// type by the ink of its glyphs instead of its em box.
     pub align_glyph_bounds_point: bool,
@@ -670,6 +672,7 @@ impl Default for Prefs {
             select_same_tint_percent: false,
             show_home_screen: true,
             use_preview_bounds: false,
+            align_optical_centers: false,
             align_glyph_bounds_point: false,
             align_glyph_bounds_area: false,
             type_glyph_bounds: false,

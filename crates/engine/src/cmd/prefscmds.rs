@@ -162,6 +162,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("selectSameTintPercent", "General", "Options", "Select Same Tint %", bool),
     p!("showHomeScreen", "General", "Options", "Show the Home Screen When No Documents Are Open", bool),
     p!("usePreviewBounds", "General", "Options", "Use Preview Bounds", bool),
+    p!("alignOpticalCenters", "General", "Options", "Align by Optical Center", bool),
     p!("displayPrintSize", "General", "Options", "Display Print Size at 100% Zoom", bool),
     p!("doubleClickToIsolate", "General", "Options", "Double-Click to Isolate", bool),
     p!("transformPatternTiles", "General", "Options", "Transform Pattern Tiles", bool),

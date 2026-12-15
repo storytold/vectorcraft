@@ -12316,6 +12316,20 @@ the active artboard.
 {"name":"run_command","arguments":{"command":"select.allOnArtboard","params":{"artboard":1}}}
 ```
 
+## Align by Optical Center
+
+Enable `alignOpticalCenters` in General preferences or the Align panel menu to align or distribute object centers
+by area. Closed shapes use the centroid of their enclosed area, including outlined shapes and compound-path holes.
+Text uses its glyph outlines. Objects without a usable outline use their alignment bounds. The preference is off
+by default. Artboard centers, ruler guide positions, edge alignment, equal gaps and direct anchor alignment use
+their usual measurements. Aligning to the selection weights each object's center by its outline area or its
+fallback bounds area.
+
+```json
+{"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"alignOpticalCenters","value":true}}}
+{"name":"run_command","arguments":{"command":"object.align","params":{"horizontal":"center","vertical":"center","to":"artboard"}}}
+```
+
 ## Align to Glyph Bounds
 
 Align and Distribute normally measure type by its em box (point type) or its frame (area type). With the preference

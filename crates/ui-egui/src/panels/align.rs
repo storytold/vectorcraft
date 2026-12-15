@@ -607,6 +607,7 @@ pub(crate) fn menu_rows(_app: &VectorcraftApp) -> Vec<PanelRow> {
         PanelRow::Command(CommandRef::new("ui.align.usePreviewBounds")),
         // Cancel Key Object clears the key, and Align To shows its stored choice again.
         PanelRow::Command(CommandRef::new("ui.align.cancelKeyObject")),
+        PanelRow::Command(CommandRef::new("ui.align.opticalCenters")),
         PanelRow::Submenu(
             tl!("Align to Glyph Bounds").into(),
             vec![PanelRow::Command(CommandRef::new("ui.align.glyphBoundsPoint")), PanelRow::Command(CommandRef::new("ui.align.glyphBoundsArea"))],
@@ -629,6 +630,10 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     states.set(CommandRef::new("align.toKeyObject"), key.title(align_to_icon_name(AlignTo::Key, key_is_anchor(app)).1));
     states.set(CommandRef::new("ui.align.glyphBoundsPoint"), CommandState::new().checked(prefs.align_glyph_bounds_point).title(tl!("Point Text")));
     states.set(CommandRef::new("ui.align.glyphBoundsArea"), CommandState::new().checked(prefs.align_glyph_bounds_area).title(tl!("Area Text")));
+    states.set(
+        CommandRef::new("ui.align.opticalCenters"),
+        CommandState::new().checked(prefs.align_optical_centers).title(tl!("Align by Optical Center")),
+    );
 }
 
 /// Runs the Align panel menu command `id`; `None` when `id` is not one of them. The glyph-bounds
@@ -639,6 +644,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option
         "ui.align.usePreviewBounds" => Some(("usePreviewBounds", prefs.use_preview_bounds)),
         "ui.align.glyphBoundsPoint" => Some(("alignGlyphBoundsPoint", prefs.align_glyph_bounds_point)),
         "ui.align.glyphBoundsArea" => Some(("alignGlyphBoundsArea", prefs.align_glyph_bounds_area)),
+        "ui.align.opticalCenters" => Some(("alignOpticalCenters", prefs.align_optical_centers)),
         _ => None,
     };
     if let Some((key, on)) = pref {

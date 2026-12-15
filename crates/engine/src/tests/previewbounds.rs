@@ -196,6 +196,18 @@ fn preview_3d_align_and_spacing_measure_projected_edges() {
     }
 }
 
+#[test]
+fn optical_center_keeps_preview_bounds_for_projected_art() {
+    let mut s = session();
+    let id = projected_rect(&mut s, "threeD.extrude", false);
+    assert!(projected(&s, id).center().distance(geometric(&s, id).center()) > 1.0);
+    run(&mut s, "prefs.set", json!({"key": "alignOpticalCenters", "value": true}));
+    preview(&mut s, true);
+    run(&mut s, "object.align", json!({"horizontal": "center", "vertical": "center", "to": "artboard"}));
+    let center = projected(&s, id).center();
+    assert!(center.distance(Point::new(200.0, 200.0)) < 1e-6, "{center:?}");
+}
+
 /// A group's and a symbol's projected members are measured as art rather than flat source paths.
 #[test]
 fn preview_3d_measures_projected_group_and_symbol_members() {
