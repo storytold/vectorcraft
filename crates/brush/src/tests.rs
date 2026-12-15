@@ -3039,9 +3039,18 @@ fn materialized_brush_stamp_keeps_symbols_beyond_structural_depth() {
         stamp = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol, xf: Affine::IDENTITY });
     }
     let plate = vectorcraft_doc::BrushPlate::with_source_symbols(|_| {}, Some(vectorcraft_doc::overprint::DiscardWhite::of(&doc)), symbols);
+    let mut limited = stamp.clone();
     let mut used = 0;
-    let mut budget = BrushSymbolBudget { used: &mut used, limit: vectorcraft_doc::MAX_SYMBOL_NODES, left_out: false };
+    let mut budget = BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
+    budget.depth_limit = 1;
+    materialize_brush_symbols(&mut limited, &doc, &plate, &mut budget, 0);
+    assert!(limited.visible && !limited.children().unwrap()[0].visible);
+    assert!(budget.left_out);
+
+    let mut used = 0;
+    let mut budget = BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
     materialize_brush_symbols(&mut stamp, &doc, &plate, &mut budget, 0);
+    assert!(!budget.left_out);
 
     let mut art = &stamp;
     for _ in 0..=vectorcraft_doc::MAX_DEPTH {
@@ -3567,6 +3576,82 @@ fn brush_dependencies_follow_visible_strokes_on_paths_and_mask_text_frames() {
     let text = Node::new(NodeId(2), NodeKind::Text(Box::new(text)));
     path.extras_mut().mask = Some(Box::new(OpacityMask::new(text, true)));
     assert_eq!(brush_dependencies(&doc, &[&path]), dependencies);
+}
+
+#[test]
+fn nested_brushes_are_removed_from_stamp_text_frames() {
+    use vectorcraft_doc::{OpacityMask, Symbol, TextKind, TextObject};
+
+    let mut doc = Document::new(20.0, 20.0);
+    let mut text = TextObject::point(Point::ZERO, "", Default::default());
+    text.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)) };
+    let mut appearance = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 1.0);
+    appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    text.type_path_paint = Some(Box::new(appearance));
+    let frame = Node::new(NodeId(1), NodeKind::Text(Box::new(text)));
+    doc.symbols.push(Symbol { name: "Frame".into(), art: Arc::new(frame.clone()), dynamic: false });
+    assert!(draws_brushed(&doc, (false, "Frame"), &mut Known::new()));
+    assert!(!draws_brushed(&doc, (false, "Missing"), &mut Known::new()));
+
+    let mut tip = frame.clone();
+    colorize(&mut tip, Colorization::None, &Paint::None);
+    assert!(tip.type_path_shape().unwrap().appearance.stroke().unwrap().brush.is_none());
+    assert!(frame.type_path_shape().unwrap().appearance.stroke().unwrap().brush.is_some());
+
+    let mut masked = rect_art(10.0, 10.0);
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(frame, true)));
+    colorize(&mut masked, Colorization::None, &Paint::None);
+    let mask = masked.extras().mask.as_ref().unwrap();
+    assert!(mask.art.type_path_shape().unwrap().appearance.stroke().unwrap().brush.is_none());
+
+    for (visible, paint, opacity, width, expected) in [
+        (false, Paint::solid(Color::BLACK), 1.0, 1.0, false),
+        (true, Paint::None, 1.0, 1.0, false),
+        (true, Paint::solid(Color::BLACK), 0.0, 1.0, true),
+        (true, Paint::solid(Color::BLACK), 1.0, 0.0, true),
+    ] {
+        let art = Arc::make_mut(&mut doc.symbols[0].art);
+        let NodeKind::Text(text) = &mut art.kind else { panic!("expected text") };
+        let stroke = text.type_path_paint.as_mut().unwrap().stroke_mut().unwrap();
+        stroke.visible = visible;
+        stroke.paint = paint;
+        stroke.opacity = opacity;
+        stroke.width = width;
+        assert_eq!(draws_brushed(&doc, (false, "Frame"), &mut Known::new()), expected, "visible={visible}, opacity={opacity}, width={width}");
+    }
+}
+
+#[test]
+fn clipped_text_frame_paints_participate_in_brush_overprint() {
+    use vectorcraft_doc::{BrushPlate, TextKind, TextObject, overprint::DiscardWhite};
+    let bounds = Rect::new(0.0, 0.0, 20.0, 20.0);
+    let white = Paint::solid(Color::WHITE);
+    let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+    let plate = BrushPlate::new(|_| {}, Some(DiscardWhite::new(true)));
+    for (fill, stroke, visible, knocks_out) in [
+        (white.clone(), cyan.clone(), true, true),
+        (cyan, white, true, true),
+        (Paint::solid(Color::BLACK), Paint::None, true, false),
+        (Paint::solid(Color::WHITE), Paint::None, false, false),
+    ] {
+        let mut text = TextObject::point(Point::ZERO, "", Default::default());
+        text.kind = TextKind::Area { frame: shapes::rectangle(bounds) };
+        let mut appearance = Appearance::basic(fill.clone(), stroke.clone(), 1.0);
+        appearance.fill_mut().unwrap().visible = visible;
+        text.type_path_paint = Some(Box::new(appearance));
+        let mut clip = Node::new(NodeId(1), NodeKind::Text(Box::new(text)));
+        clip.set_clipping_path(true);
+        let mut art = Node::new(NodeId(2), NodeKind::Group { children: vec![Arc::new(clip)], clip: true });
+
+        assert_eq!(brush_has_knockout(&art, &plate), knocks_out);
+        if knocks_out {
+            darken_brush_paints(&mut art, &plate);
+            let frame = art.children().unwrap()[0].clip_paint().background.unwrap();
+            let blend = |paint: &Paint| if plate.discards_white(paint) { BlendMode::Normal } else { BlendMode::Darken };
+            assert_eq!(frame.appearance.fill().unwrap().blend, blend(&fill));
+            assert_eq!(frame.appearance.stroke().unwrap().blend, blend(&stroke));
+        }
+    }
 }
 
 #[test]

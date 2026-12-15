@@ -205,11 +205,18 @@ pub fn rebase_mounted_art(art: &mut Node, origin: craft_geom::Vec2) {
     if origin == craft_geom::Vec2::ZERO {
         return;
     }
+    fn brushed_path(n: &Node) -> Option<craft_geom::BezPath> {
+        let frame = n.type_path_shape();
+        let shape = frame.as_ref().unwrap_or(n);
+        if !shape.appearance.items.iter().any(|item| matches!(item, AppearanceItem::Stroke(stroke) if stroke.brush.is_some())) {
+            return None;
+        }
+        shape.stroke_path()
+    }
+
     each_mut(art, &mut |n| {
-        if n.appearance.items.iter().any(|item| matches!(item, AppearanceItem::Stroke(stroke) if stroke.brush.is_some()))
-            && let Some(path) = n.stroke_path()
-        {
-            n.extras_mut().mounted_stroke_path = Some(Arc::new(path));
+        if let Some(path) = brushed_path(n) {
+            n.extras_mut().mounted_stroke_path = Some(Arc::new((path, craft_geom::BezPath::new())));
         }
         let transform = match &n.kind {
             NodeKind::SymbolInstance { xf, .. } => Some(*xf),
@@ -225,6 +232,14 @@ pub fn rebase_mounted_art(art: &mut Node, origin: craft_geom::Vec2) {
         }
     });
     crate::pattern::place_art(art, Affine::translate(-origin), crate::Scaling { patterns: true, ..Default::default() });
+    each_mut(art, &mut |n| {
+        if n.extras().mounted_stroke_path.is_some() {
+            let rebased = brushed_path(n);
+            if let (Some(paths), Some(rebased)) = (&mut n.extras_mut().mounted_stroke_path, rebased) {
+                Arc::make_mut(paths).1 = rebased;
+            }
+        }
+    });
 }
 
 /// The original transform, when the writer still draws the geometry captured before rebasing.
@@ -1152,8 +1167,33 @@ mod tests {
         host.images.insert(p.key.clone(), blob);
         host.mount_placed_resources([p.clone()]);
         let (local, _, origin) = p.mounted_art(&host).unwrap();
-        assert_eq!(local.extras().mounted_stroke_path.as_deref(), Some(&source));
+        assert_eq!(local.extras().mounted_stroke_path.as_deref().map(|(path, _)| path), Some(&source));
         assert_ne!(Affine::translate(origin) * local.stroke_path().unwrap(), source);
+    }
+
+    #[test]
+    fn mounted_type_frame_preserves_source_brush_coordinates() {
+        use crate::{Appearance, TextKind, TextObject};
+        use craft_geom::{Point, Vec2};
+
+        let origin = Vec2::new(-100_000.0, 0.0);
+        let end = Point::new((1.0_f64 / 128.0).next_down(), 10.0);
+        let mut text = TextObject::point(Point::ZERO, "", Default::default());
+        text.kind = TextKind::Area { frame: craft_geom::shapes::line(end, (50.0, 10.0).into()) };
+        let mut appearance = Appearance::basic(Paint::None, Paint::solid(vectorcraft_color::Color::BLACK), 1.0);
+        appearance.stroke_mut().unwrap().brush = Some("Scatter".into());
+        text.type_path_paint = Some(Box::new(appearance));
+        let mut art = Node::new(NodeId(1), NodeKind::Text(Box::new(text)));
+        let source = art.type_path_shape().unwrap().stroke_path().unwrap();
+        rebase_mounted_art(&mut art, Vec2::ZERO);
+        assert!(art.type_path_shape().unwrap().extras().mounted_stroke_path.is_none());
+        rebase_mounted_art(&mut art, origin);
+        let frame = art.type_path_shape().unwrap();
+        let (stored_source, stored_rebased) = frame.extras().mounted_stroke_path.as_deref().unwrap();
+        let drawn = frame.stroke_path().unwrap();
+        assert_eq!(stored_source, &source);
+        assert_eq!(stored_rebased, &drawn);
+        assert_ne!(Affine::translate(origin) * drawn, source);
     }
 
     /// Nested open checks skip both new and cached art, and restore ordinary reads afterward.

@@ -157,6 +157,7 @@ impl Node {
     /// Whether any fill or stroke of this subtree overprints (characters' aside).
     pub fn has_overprint(&self) -> bool {
         self.appearance.items.iter().any(|i| i.overprint())
+            || matches!(&self.kind, NodeKind::Text(t) if t.type_path_appearance().is_some_and(|a| a.items.iter().any(|i| i.overprint())))
             || self.colorize_overprints()
             || self.children().is_some_and(|c| c.iter().any(|c| c.has_overprint()))
     }
@@ -293,7 +294,11 @@ pub fn darken_overprints_except(
     }
     let n = Arc::make_mut(a);
     let whole = image_overprints_whole(n, discard_white, images);
-    for it in &mut n.appearance.items {
+    let frame = match &mut n.kind {
+        NodeKind::Text(text) => text.type_path_paint.as_deref_mut(),
+        _ => None,
+    };
+    for it in n.appearance.items.iter_mut().chain(frame.into_iter().flat_map(|appearance| &mut appearance.items)) {
         match it {
             crate::AppearanceItem::Fill(l) if darkens(l.overprint, l.blend, &l.paint, discard_white) => l.blend = BlendMode::Darken,
             crate::AppearanceItem::Stroke(l) if darkens(l.overprint, l.blend, &l.paint, discard_white) && !defer_stroke(l) => {

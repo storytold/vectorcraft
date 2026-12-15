@@ -719,11 +719,7 @@ impl Exporter<'_> {
     pub(super) fn shape(&mut self, s: &mut Surface, n: &Node, bp: &BezPath, r: FillRule, page: Rect) {
         let Some(path) = to_path(s, bp) else { return };
         let bounds = bp.bounding_box();
-        let source = n
-            .extras()
-            .mounted_stroke_path
-            .as_deref()
-            .filter(|source| (Affine::translate(-self.mounted_origin) * (**source).clone()).elements() == bp.elements());
+        let source = n.extras().mounted_stroke_path.as_deref().filter(|(_, rebased)| rebased.elements() == bp.elements()).map(|(source, _)| source);
         for item in &n.appearance.items {
             match item {
                 AppearanceItem::Fill(fl) => {
@@ -1041,7 +1037,7 @@ impl Exporter<'_> {
     fn brush_art(&mut self, s: &mut Surface, bp: &BezPath, st: &StrokeLayer, page: Rect, source: Option<&BezPath>) -> bool {
         let doc = self.doc;
         let Some(b) = self.brushes.stroke(doc, st) else { return false };
-        let mut budget = vectorcraft_brush::BrushSymbolBudget { used: &mut self.symbol_nodes, limit: self.symbol_limit, left_out: false };
+        let mut budget = vectorcraft_brush::BrushSymbolBudget::new(&mut self.symbol_nodes, self.symbol_limit);
         let (art, blend_mode) =
             vectorcraft_brush::drawing_pieces_with_budget(doc, &b, bp, st, self.brush_plate, (self.mounted_origin, source), &mut budget);
         self.mask_art_left_out |= self.in_knockout_mask && budget.left_out;

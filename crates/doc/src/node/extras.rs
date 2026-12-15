@@ -105,8 +105,8 @@ pub struct NodeExtras {
     pub plate_override_strokes: Option<Box<[Option<vectorcraft_color::Paint>]>>,
     /// The source stain when this instance's colors have been separated for a print plate.
     pub plate_stain: Option<Box<vectorcraft_color::Paint>>,
-    /// Original stroke geometry for brush seeds when a mounted writer rebases the path.
-    pub mounted_stroke_path: Option<std::sync::Arc<craft_geom::BezPath>>,
+    /// Source and rebased stroke geometry for brush seeds in mounted output.
+    pub mounted_stroke_path: Option<std::sync::Arc<(craft_geom::BezPath, craft_geom::BezPath)>>,
     /// Original transform of text and symbol instances in mounted output.
     pub mounted_source_xf: Option<craft_geom::Affine>,
     /// Source artwork for live geometry evaluated before the writer rebases it.

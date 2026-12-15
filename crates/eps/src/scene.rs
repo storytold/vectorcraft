@@ -54,6 +54,7 @@ const CONIC_WEDGE_COUNT: usize = 360;
 /// The most colorants a DeviceN color space may have (PostScript's limit).
 const MAX_DEVICE_N: usize = 32;
 const MISSING_PATTERN: &str = "missing patterns are written as mid-grey";
+const BRUSH_ART_LEFT_OUT: &str = "some brush stamp artwork was left out because it exceeded the symbol expansion limit";
 const TOO_LARGE: &str = "the artwork is too large for EPS: what follows 256 MB of PostScript was left out";
 /// The most PostScript the page body may grow to: symbols and patterns that hold one another
 /// expand into every instance, so nesting depth alone doesn't bound the output. An image placed
@@ -646,7 +647,9 @@ impl<'a> Scene<'a> {
                     // Off a plate, a white process color knocks out with Discard White Overprint
                     // (a plate's colors come from the separator, which has applied it already); a
                     // spot ink with a white color still overprints, as it is written as that ink.
-                    Some(p @ Paint::Solid { .. }) if blob.is_none_or(|b| b.gray_source().is_some()) => {
+                    // Separated colorized artwork retains the original coverage samples,
+                    // which can be RGB. The encoder derives their darkness in the plate ink.
+                    Some(p @ Paint::Solid { .. }) if blob.is_none_or(|b| if self.plate { b.takes_colorize() } else { b.gray_source().is_some() }) => {
                         let discarded = !self.plate
                             && vectorcraft_doc::overprint::is_white(p)
                             && vectorcraft_doc::overprint::DiscardWhite::of(self.doc).discards(p);
@@ -971,7 +974,13 @@ impl<'a> Scene<'a> {
         let doc = self.doc;
         let Some(b) = self.brushes.stroke(doc, st) else { return false };
         let plate = doc.brush_plate.as_ref().filter(|plate| self.plate && plate.is_postscript());
-        let (art, _) = vectorcraft_brush::drawing_pieces(doc, &b, bp, st, plate);
+        let mut used = 0;
+        let mut budget = vectorcraft_brush::BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
+        budget.depth_limit = (MAX_NEST - self.nest - 1) as usize;
+        let (art, _) = vectorcraft_brush::drawing_pieces_with_budget(doc, &b, bp, st, plate, Default::default(), &mut budget);
+        if budget.left_out {
+            self.warn(BRUSH_ART_LEFT_OUT);
+        }
         self.note_item(st.opacity, st.blend);
         self.nest += 1;
         for piece in &art {

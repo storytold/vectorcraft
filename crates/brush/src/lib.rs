@@ -1399,7 +1399,7 @@ pub fn drawing_pieces_with_source(
     source_path: Option<&BezPath>,
 ) -> (Vec<Node>, BlendMode) {
     let mut used = 0;
-    let mut budget = BrushSymbolBudget { used: &mut used, limit: vectorcraft_doc::MAX_SYMBOL_NODES, left_out: false };
+    let mut budget = BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
     drawing_pieces_with_budget(doc, brush, path, stroke, plate, (origin, source_path), &mut budget)
 }
 
@@ -1407,7 +1407,14 @@ pub fn drawing_pieces_with_source(
 pub struct BrushSymbolBudget<'a> {
     pub used: &'a mut u64,
     pub limit: u64,
+    pub depth_limit: usize,
     pub left_out: bool,
+}
+
+impl<'a> BrushSymbolBudget<'a> {
+    pub fn new(used: &'a mut u64, limit: u64) -> Self {
+        Self { used, limit, depth_limit: vectorcraft_doc::depth::MAX_DRAWN_DEPTH, left_out: false }
+    }
 }
 
 /// Evaluate a brush stroke and charge the writer for any symbol art it expands.
@@ -1570,7 +1577,7 @@ fn materialize_brush_symbols(n: &mut Node, doc: &Document, plate: &vectorcraft_d
         let map = doc.symbol_slice_map(symbol, *xf);
         let generated = map.map_or_else(|| source.count_with_masks() as u64, |map| map.most_placed(source, doc));
         let most = if map.is_some() { generated } else { source.count() as u64 };
-        if depth >= vectorcraft_doc::depth::MAX_DRAWN_DEPTH
+        if depth >= budget.depth_limit
             || budget.used.saturating_add(most) > budget.limit
             || generated > vectorcraft_doc::MAX_SYMBOL_NODES
             || !vectorcraft_doc::live::charge_generated(generated as usize)
@@ -1592,6 +1599,9 @@ fn materialize_brush_symbols(n: &mut Node, doc: &Document, plate: &vectorcraft_d
             let count = if map.is_some() { art.count_with_masks() } else { art.count() } as u64;
             (art, count)
         }) {
+            // Ordinary symbol drawing forces the placed definition root. The new group
+            // must draw that root as a child while respecting its descendants' visibility.
+            art.visible = true;
             materialize_brush_symbols(&mut art, doc, plate, budget, depth + 1);
             n.kind = NodeKind::Group { children: vec![Arc::new(art)], clip: false };
         } else {
@@ -1605,11 +1615,30 @@ fn materialize_brush_symbols(n: &mut Node, doc: &Document, plate: &vectorcraft_d
     }
 }
 
+fn frame_paint_items(n: &Node) -> impl Iterator<Item = &AppearanceItem> {
+    let frame = match &n.kind {
+        NodeKind::Text(text) if n.extras().perspective.is_none() => text.type_path_appearance(),
+        _ => None,
+    };
+    frame.into_iter().flat_map(|appearance| &appearance.items)
+}
+
+fn brush_paint_items(n: &mut Node) -> impl Iterator<Item = &mut AppearanceItem> {
+    let frame = match &mut n.kind {
+        NodeKind::Text(text) => text.type_path_paint.as_deref_mut(),
+        _ => None,
+    };
+    n.appearance.items.iter_mut().chain(frame.into_iter().flat_map(|appearance| &mut appearance.items))
+}
+
 fn mark_brush_overprints(n: &mut Node) {
-    for item in &mut n.appearance.items {
+    for item in brush_paint_items(n) {
         if item.blend() == BlendMode::Normal {
             *item.overprint_mut() = true;
         }
+    }
+    if matches!(n.kind, NodeKind::Image(_)) && n.extras().colorize.as_deref().is_some_and(|paint| !paint.is_none()) {
+        n.extras_mut().colorize_overprint = true;
     }
     if let NodeKind::Text(text) = &mut n.kind {
         for run in &mut text.runs {
@@ -1631,7 +1660,13 @@ fn brush_has_knockout(n: &Node, plate: &vectorcraft_doc::BrushPlate) -> bool {
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
             return children.split_first().is_some_and(|(clip, rest)| {
                 let paint = clip.clip_paint();
-                paint.fill.iter().chain(&paint.stroke).chain(rest.iter().map(Arc::as_ref)).any(|n| brush_has_knockout(n, plate))
+                paint
+                    .background
+                    .iter()
+                    .chain(&paint.fill)
+                    .chain(&paint.stroke)
+                    .chain(rest.iter().map(Arc::as_ref))
+                    .any(|n| brush_has_knockout(n, plate))
             });
         }
         NodeKind::Group { children, clip: false } | NodeKind::Layer { children, clip: false, .. } => {
@@ -1640,7 +1675,7 @@ fn brush_has_knockout(n: &Node, plate: &vectorcraft_doc::BrushPlate) -> bool {
         NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => {}
         _ => return false,
     }
-    n.appearance.items.iter().any(|item| {
+    n.appearance.items.iter().chain(frame_paint_items(n)).any(|item| {
         item.visible()
             && item.opacity() > 0.0
             && item.blend() == BlendMode::Normal
@@ -1672,7 +1707,7 @@ fn darken_brush_paints(n: &mut Node, plate: &vectorcraft_doc::BrushPlate) {
             return;
         }
     }
-    for item in &mut n.appearance.items {
+    for item in brush_paint_items(n) {
         if item.paint().is_none() || plate.discards_white(item.paint()) || item.blend() != BlendMode::Normal {
             continue;
         }
@@ -1725,11 +1760,16 @@ fn draws_brushed(doc: &Document, def: Named<'_>, known: &mut Known) -> bool {
     let (mut seen, mut stack) = (std::collections::HashSet::from([key.clone()]), art(def));
     // A brush name the library lacks draws a plain stroke ([`node_pieces`]), which runs no brush.
     let brushes = BrushLookup::default();
-    let resolves =
-        |n: &Node| n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.visible && brushes.stroke(doc, s).is_some()));
+    let resolves = |n: &Node| {
+        n.appearance
+            .items
+            .iter()
+            .chain(frame_paint_items(n).filter(|i| !i.paint().is_none()))
+            .any(|i| matches!(i, AppearanceItem::Stroke(s) if s.visible && brushes.stroke(doc, s).is_some()))
+    };
     let mut answer = false;
     while let Some(n) = stack.pop() {
-        if has_brush(n) && resolves(n) {
+        if resolves(n) {
             answer = true;
             break;
         }

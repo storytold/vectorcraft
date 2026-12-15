@@ -215,6 +215,7 @@ impl<'a> Separator<'a> {
                     separator.node(&plate, piece);
                 },
                 discard_white,
+                symbols,
             )
         } else {
             vectorcraft_doc::BrushPlate::with_source_symbols(move |piece| colors.node(&swatches, &plate, piece), Some(discard_white), symbols)
@@ -311,7 +312,11 @@ impl<'a> Separator<'a> {
             n.extras_mut().colorize_overprint = false;
         }
         let image = whole && n.extras().colorize.as_deref().is_some_and(|p| self.no_ink(plate, p));
-        for it in &mut n.appearance.items {
+        let frame = match &mut n.kind {
+            NodeKind::Text(text) => text.type_path_paint.as_deref_mut(),
+            _ => None,
+        };
+        for it in n.appearance.items.iter_mut().chain(frame.into_iter().flat_map(|appearance| &mut appearance.items)) {
             // Symbol overrides and live blends can change the brush's source ink before it draws.
             if let AppearanceItem::Stroke(st) = it
                 && st.overprint
@@ -380,7 +385,7 @@ impl<'a> Separator<'a> {
         let mut masks = MaskArt::new(source, mask_brushes);
         let brushes = BrushLookup::default();
         let defer_stroke = |st: &StrokeLayer| brushes.stroke(source, st).is_some();
-        let keep_stamp_symbols = !self.postscript && source.setup.discard_white_overprint && mask_brushes.uses_symbols();
+        let keep_stamp_symbols = (self.postscript || source.setup.discard_white_overprint) && mask_brushes.uses_symbols();
         let mut brush_symbols = BTreeMap::new();
         let nodes = d
             .layers
@@ -402,15 +407,6 @@ impl<'a> Separator<'a> {
             darken_overprints_except(n, &discard_white, &d.images, &defer_stroke);
             self.node(plate, Arc::make_mut(n));
             keep_colorized_pixels(n, &d.images, &mut colorized, &mut masks.taken);
-        }
-        // A colorized image's pixels say where its color prints, on every plate, and a mask's say
-        // where its object shows: they are kept under their own key, and only the color is
-        // separated.
-        let mut kept = BTreeMap::new();
-        for (source, key) in colorized {
-            if let Some(blob) = d.images.get(&source) {
-                kept.insert(key, blob.clone());
-            }
         }
         // A DCS file's image prints its own plates: a spot plate on its ink when the job prints
         // that ink as a spot ink, else as its process equivalent.
@@ -450,8 +446,7 @@ impl<'a> Separator<'a> {
                 *blob = gray;
             }
         }
-        d.images.extend(kept);
-        masks.finish(&mut d);
+        masks.finish(&mut d, colorized);
         // The separated artwork uses RGB gray values. Masks retain their source colors.
         d.color_mode = ColorMode::Rgb;
         d.brush_plate = Some(self.brush_plate(plate, discard_white, brush_symbols));
@@ -462,14 +457,16 @@ impl<'a> Separator<'a> {
 /// Retain inputs to brush colorization before the plate converts them.
 fn keep_brush_paints(node: &mut Node, blend_key: bool) {
     // A plain key can supply its paint to a generated stroke that uses the other key's brush.
-    if blend_key || node.appearance.items.iter().any(|item| matches!(item, AppearanceItem::Stroke(st) if st.brush.is_some())) {
-        for item in &mut node.appearance.items {
-            if let AppearanceItem::Stroke(st) = item
-                && (blend_key || st.brush.is_some())
-                && matches!(st.paint, Paint::Solid { .. } | Paint::Gradient(_))
-            {
-                st.plate_source = Some(Box::new(st.paint.clone()));
-            }
+    let frame = match &mut node.kind {
+        NodeKind::Text(text) => text.type_path_paint.as_deref_mut(),
+        _ => None,
+    };
+    for item in node.appearance.items.iter_mut().chain(frame.into_iter().flat_map(|appearance| &mut appearance.items)) {
+        if let AppearanceItem::Stroke(st) = item
+            && (blend_key || st.brush.is_some())
+            && matches!(st.paint, Paint::Solid { .. } | Paint::Gradient(_))
+        {
+            st.plate_source = Some(Box::new(st.paint.clone()));
         }
     }
     if matches!(node.kind, NodeKind::SymbolInstance { .. }) {
@@ -560,7 +557,7 @@ struct MaskBrushes {
     definitions: Vec<vectorcraft_brush::Brush>,
     stored_slots: Vec<usize>,
     indices: BTreeMap<String, usize>,
-    masked: Vec<usize>,
+    prepared: Vec<usize>,
     mounted: BTreeMap<String, BTreeMap<String, vectorcraft_brush::Brush>>,
 }
 
@@ -569,19 +566,19 @@ impl MaskBrushes {
         let (definitions, stored_slots) =
             doc.unknown.get(vectorcraft_brush::DOC_KEY).map(vectorcraft_brush::parse_library_with_slots).unwrap_or_default();
         let mut indices = BTreeMap::new();
-        let mut masked = vec![];
+        let mut prepared = vec![];
         for (index, brush) in definitions.iter().enumerate() {
             indices.insert(brush.name.clone(), index);
-            let mut has_mask = false;
+            let mut needs_private_pixels = false;
             for root in brush.art() {
-                root.walk(&mut |node| has_mask |= node.extras().mask.is_some());
+                root.walk(&mut |node| needs_private_pixels |= node.extras().mask.is_some() || is_colorized_image(node));
             }
-            if has_mask {
-                masked.push(index);
+            if needs_private_pixels {
+                prepared.push(index);
             }
         }
         let mounted = vectorcraft_brush::mounted_libraries(doc).map(|(key, brushes)| (key.to_owned(), brushes)).collect();
-        Self { definitions, stored_slots, indices, masked, mounted }
+        Self { definitions, stored_slots, indices, prepared, mounted }
     }
 
     fn art(&self) -> impl Iterator<Item = &Node> {
@@ -748,14 +745,15 @@ impl<'a> MaskArt<'a> {
         placed.key.clone_from(&private.key);
     }
 
-    fn finish(mut self, d: &mut Document) {
+    fn finish(mut self, d: &mut Document, mut colorized: BTreeMap<String, String>) {
         let mut updated_brushes = vec![];
-        for &index in &self.brush_resources.masked {
+        for &index in &self.brush_resources.prepared {
             let original = &self.brush_resources.definitions[index];
             let mut brush = original.clone();
             for node in brush.art_mut() {
                 let mut art = Arc::new(node.clone());
                 keep_mask_pixels(&mut art, &mut self);
+                keep_colorized_pixels(&mut art, &self.doc.images, &mut colorized, &mut self.taken);
                 *node = Arc::unwrap_or_clone(art);
             }
             if brush != *original {
@@ -769,11 +767,13 @@ impl<'a> MaskArt<'a> {
                 for node in brush.art() {
                     let mut prepared = Arc::new(node.clone());
                     keep_mask_pixels(&mut prepared, &mut self);
+                    keep_colorized_pixels(&mut prepared, &self.doc.images, &mut colorized, &mut self.taken);
                     changed |= prepared.as_ref() != node;
                     art.push(Arc::unwrap_or_clone(prepared));
                 }
                 if changed {
-                    d.set_mounted_brush_art(key, name.clone(), name.clone(), art);
+                    let source = self.doc.mounted_brush_art(key, name).map_or(name.as_str(), |(source, _)| source);
+                    d.set_mounted_brush_art(key, name.clone(), source.to_owned(), art);
                 }
             }
         }
@@ -793,6 +793,8 @@ impl<'a> MaskArt<'a> {
             }
         }
         vectorcraft_brush::keep_stroke_seed_names(d, &self.brushes);
+        // Coverage for colorized images and opacity masks comes from the source samples.
+        d.images.extend(colorized.into_iter().filter_map(|(source, key)| Some((key, self.doc.images.get(&source)?.clone()))));
         d.images.extend(self.images);
         if let Some(ids) = self.copy_ids {
             ids.finish(d);
@@ -844,7 +846,7 @@ impl<'a> MaskArt<'a> {
     }
 }
 
-/// Apply only the changes made during mask preparation. Brush parsing normalizes known fields
+/// Apply only the changes made while preparing private image resources. Brush parsing normalizes known fields
 /// and discards unknown ones, so writing the parsed brush would change unrelated data.
 fn patch_brush(raw: &mut Value, original: &vectorcraft_brush::Brush, updated: &vectorcraft_brush::Brush) -> bool {
     let (Ok(before), Ok(after)) = (to_value(original), to_value(updated)) else {
@@ -2009,6 +2011,60 @@ mod mask_tests {
         let pixels = vectorcraft_testkit::raster::render_artboard(&printed);
         assert!((20..80).any(|x| pixels.over_white(x, 25)[0] > 240), "the white symbol paint knocks out Black");
         assert!((20..80).all(|x| pixels.over_white(x, 35)[0] < 32), "the cyan symbol paint preserves Black");
+    }
+
+    #[test]
+    fn colorized_brush_images_keep_coverage_for_local_and_mounted_stamps() {
+        use craft_geom::Affine;
+        use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter};
+
+        let mut source = separation_report("/DeviceGray", 2, 8, "", "0080", &[], "q 20 0 0 20 -10 -10 cm /Im1 Do Q").document;
+        let mut image = None;
+        source.walk(|node| {
+            if matches!(node.kind, NodeKind::Image(_)) {
+                image = Some(node.clone());
+            }
+        });
+        let plain = image.unwrap();
+        let NodeKind::Image(im) = &plain.kind else { panic!("expected image") };
+        let key = im.key.clone();
+        let blob = source.images.remove(&key).unwrap();
+        let mut colorized = plain.clone();
+        colorized.extras_mut().colorize = Some(Box::new(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0))));
+        let stamp = |name: &str, art| Brush {
+            name: name.into(),
+            kind: BrushKind::Scatter(Scatter { art, colorization: Colorization::None, ..Default::default() }),
+        };
+        let brush = stamp("Colored", colorized.clone());
+        let mut missing = colorized;
+        let NodeKind::Image(im) = &mut missing.kind else { panic!("expected image") };
+        im.key = "missing-image".into();
+        let mut doc = Document::new(100.0, 100.0);
+        doc.images.insert(key.clone(), blob.clone());
+        vectorcraft_brush::store(&mut doc, &[brush.clone(), stamp("Plain", plain), stamp("Missing", missing)]);
+        let (mut linked, art, frame) = linked_brush_art(brush, true);
+        linked.images.insert(key.clone(), blob.clone());
+        let owner = "colorized-brush-mount";
+        let placed = place_brush_file(&mut doc, owner, Affine::IDENTITY, (linked, art, frame));
+        doc.insert(doc.default_layer(), 0, placed).unwrap();
+
+        let plate = crate::print::plate_document(&doc, &process_plate("Cyan"), "Cyan");
+        let local = BrushLookup::default();
+        let get_key = |brush: &Brush| {
+            let NodeKind::Image(im) = &brush.art()[0].kind else { panic!("expected image tip") };
+            im.key.clone()
+        };
+        let local_key = |name| get_key(&local.get(&plate, name).unwrap());
+        let mounted = plate.symbols.iter().find(|s| s.name == format!("{RESOURCE_PREFIX}{owner}/Line")).unwrap();
+        let brush = local.stroke(&plate, mounted.art.appearance.stroke().unwrap()).unwrap();
+        for (coverage, ordinary) in [(local_key("Colored"), key.clone()), (get_key(&brush), format!("{RESOURCE_PREFIX}{owner}/{key}"))] {
+            assert_ne!(coverage, ordinary);
+            assert_eq!(plate.images[&coverage], blob);
+            assert_ne!(plate.images[&ordinary], blob);
+        }
+        assert_eq!(local_key("Plain"), key);
+        assert_eq!(local_key("Missing"), "missing-image");
+        assert!(!plate.images.contains_key("missing-image"));
     }
 
     #[test]

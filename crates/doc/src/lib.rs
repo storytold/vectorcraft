@@ -220,13 +220,12 @@ impl BrushPlate {
     }
 
     /// Keep a converter for brush artwork drawn on PostScript plates.
-    pub fn postscript(convert: impl Fn(&mut Node) + Send + Sync + 'static, discard_white: overprint::DiscardWhite) -> Self {
-        Self(Arc::new(BrushPlateData {
-            convert: Box::new(convert),
-            discard_white: Some(discard_white),
-            symbols: Default::default(),
-            postscript: true,
-        }))
+    pub fn postscript(
+        convert: impl Fn(&mut Node) + Send + Sync + 'static,
+        discard_white: overprint::DiscardWhite,
+        symbols: BTreeMap<String, Arc<Node>>,
+    ) -> Self {
+        Self(Arc::new(BrushPlateData { convert: Box::new(convert), discard_white: Some(discard_white), symbols, postscript: true }))
     }
 
     pub fn is_postscript(&self) -> bool {

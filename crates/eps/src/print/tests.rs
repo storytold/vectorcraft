@@ -157,6 +157,212 @@ fn a_mounted_art_brush_writes_only_the_selected_postscript_ink() {
 }
 
 #[test]
+fn postscript_symbol_stamp_overprint_matches_direct_paint() {
+    use std::sync::Arc;
+    use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter, store};
+    use vectorcraft_doc::Symbol;
+
+    let bounds = Rect::new(0.0, 0.0, 200.0, 100.0);
+    for discard in [false, true] {
+        let mut d = Document::new(200.0, 100.0);
+        d.setup.discard_white_overprint = discard;
+        let rectangle = |id, rect, color| Node::path(id, shapes::rectangle(rect), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
+        let black = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+        let backdrop = rectangle(d.alloc_id(), bounds, black);
+        d.insert(d.default_layer(), 0, backdrop).unwrap();
+        let cyan = rectangle(d.alloc_id(), Rect::new(-10.0, -10.0, 10.0, 0.0), Color::cmyk(1.0, 0.0, 0.0, 0.0));
+        let white = rectangle(d.alloc_id(), Rect::new(-10.0, 0.0, 10.0, 10.0), Color::WHITE);
+        let direct = Node::group(d.alloc_id(), vec![Arc::new(cyan), Arc::new(white)]);
+        d.symbols.push(Symbol { name: "Two inks".into(), art: Arc::new(direct.clone()), dynamic: false });
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Two inks".into(), xf: Affine::IDENTITY });
+        let brushes = [("Direct", direct), ("Symbol", instance)].map(|(name, art)| Brush {
+            name: name.into(),
+            kind: BrushKind::Scatter(Scatter { art, size: (25.0, 25.0), colorization: Colorization::None, ..Default::default() }),
+        });
+        store(&mut d, &brushes);
+        for (i, (brush, y)) in brushes.iter().zip([25.0, 65.0]).enumerate() {
+            let mut appearance = Appearance::basic(Paint::None, Paint::solid(black), 4.0);
+            let stroke = appearance.stroke_mut().unwrap();
+            stroke.brush = Some(brush.name.clone());
+            stroke.overprint = true;
+            let line = Node::path(d.alloc_id(), shapes::line((20.0, y).into(), (180.0, y).into()), appearance);
+            d.insert(d.default_layer(), i + 1, line).unwrap();
+        }
+
+        for ink in ["Cyan", "Black"] {
+            let (_, output) = separation(&d, ink, Level::Three);
+            let rendered = render_region(&crate::import(&output.bytes).unwrap().document, bounds, 1.0);
+            for (kind, y) in [("direct", 25), ("symbol", 65)] {
+                assert!((40..160).all(|x| rendered.over_white(x, y - 5)[0] < 32), "{kind} cyan paint at y={y}, {ink} plate");
+                let white = ink == "Cyan" || discard;
+                assert!(
+                    (40..160).all(|x| (rendered.over_white(x, y + 5)[0] > 240) == white),
+                    "{kind} white paint at y={y}, {ink} plate, discard={discard}",
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn colorized_rgb_brush_tips_use_the_selected_postscript_ink() {
+    use std::sync::Arc;
+
+    use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter, store};
+    use vectorcraft_doc::{ImageBlob, ImageObject, Symbol};
+
+    let mut doc = Document::new(200.0, 100.0);
+    let bounds = doc.artboards[0].rect;
+    let black = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let backdrop = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 100.0)), Appearance::basic(black, Paint::None, 0.0));
+    doc.insert(doc.default_layer(), 0, backdrop).unwrap();
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(20, 20, image::Rgb([255, 0, 0])))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    doc.images.insert("tip".into(), ImageBlob::png(png));
+    let mut art = Node::new(
+        doc.alloc_id(),
+        NodeKind::Image(Box::new(ImageObject {
+            key: "tip".into(),
+            width: 20,
+            height: 20,
+            xf: Affine::translate((-10.0, -10.0)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        })),
+    );
+    art.extras_mut().colorize = Some(Box::new(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0))));
+    doc.symbols.push(Symbol { name: "Image".into(), art: Arc::new(art.clone()), dynamic: false });
+    let symbol = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Image".into(), xf: Affine::IDENTITY });
+    let brushes = [("Direct", art), ("Symbol", symbol)].map(|(name, art)| Brush {
+        name: name.into(),
+        kind: BrushKind::Scatter(Scatter { art, size: (25.0, 25.0), colorization: Colorization::None, ..Default::default() }),
+    });
+    store(&mut doc, &brushes);
+    for (index, (brush, y)) in brushes.iter().zip([25.0, 65.0]).enumerate() {
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::gray(1.0)), 4.0);
+        let stroke = look.stroke_mut().unwrap();
+        stroke.brush = Some(brush.name.clone());
+        stroke.overprint = true;
+        let line = Node::path(doc.alloc_id(), shapes::line((20.0, y).into(), (180.0, y).into()), look);
+        doc.insert(doc.default_layer(), index + 1, line).unwrap();
+    }
+    for level in [Level::Two, Level::Three] {
+        for ink in ["Black", "Cyan"] {
+            let (_, output) = separation(&doc, ink, level);
+            let rendered = render_region(&crate::import(&output.bytes).unwrap().document, bounds, 1.0);
+            for y in [25, 65] {
+                let pixel = rendered.over_white(90, y);
+                let over_black = rendered.over_white(50, y);
+                if ink == "Cyan" {
+                    assert!((20..100).contains(&pixel[0]), "red luminance gives partial coverage: {level:?} at y={y}: {pixel:?}");
+                    assert_eq!(over_black, pixel, "the stamp gives the same coverage in the backdrop area: {level:?} at y={y}");
+                } else {
+                    assert_eq!(pixel[0], pixel[1], "{level:?} {ink} at y={y}: {pixel:?}");
+                    assert_eq!(pixel[1], pixel[2], "{level:?} {ink} at y={y}: {pixel:?}");
+                    assert!(pixel[0] > 240, "Cyan puts no ink on Black: {level:?} at y={y}: {pixel:?}");
+                    assert!(over_black[0] < 32, "Cyan leaves the Black backdrop intact: {level:?} at y={y}: {over_black:?}");
+                }
+            }
+            if ink == "Cyan" {
+                // The importer previews the plate's single ink through CMYK, which can tint RGB gray.
+                let space = if level == Level::Two { "[/Separation /Black /DeviceCMYK" } else { "[/DeviceN [/Black ] /DeviceCMYK" };
+                assert!(text(&output).contains(space), "{level:?}: the image uses only the plate's ink");
+            }
+        }
+    }
+}
+
+#[test]
+fn postscript_stamp_draws_a_hidden_symbol_root() {
+    use std::sync::Arc;
+    use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter, store};
+    use vectorcraft_doc::Symbol;
+
+    let mut doc = Document::new(200.0, 100.0);
+    let bounds = doc.artboards[0].rect;
+    let black = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let rectangle = |id, rect| Node::path(id, shapes::rectangle(rect), Appearance::basic(black.clone(), Paint::None, 0.0));
+    let shown = rectangle(doc.alloc_id(), Rect::new(-10.0, -10.0, 10.0, 0.0));
+    let mut hidden = rectangle(doc.alloc_id(), Rect::new(-10.0, 0.0, 10.0, 10.0));
+    hidden.visible = false;
+    let mut root = Node::group(doc.alloc_id(), vec![Arc::new(shown), Arc::new(hidden)]);
+    root.visible = false;
+    doc.symbols.push(Symbol { name: "Stamp".into(), art: Arc::new(root), dynamic: false });
+    let art = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Stamp".into(), xf: Affine::IDENTITY });
+    store(
+        &mut doc,
+        &[Brush {
+            name: "Stamp".into(),
+            kind: BrushKind::Scatter(Scatter { art, size: (25.0, 25.0), colorization: Colorization::None, ..Default::default() }),
+        }],
+    );
+    for (i, (y, overprint)) in [(25.0, false), (65.0, true)].into_iter().enumerate() {
+        let mut appearance = Appearance::basic(Paint::None, black.clone(), 4.0);
+        let stroke = appearance.stroke_mut().unwrap();
+        stroke.brush = Some("Stamp".into());
+        stroke.overprint = overprint;
+        let line = Node::path(doc.alloc_id(), shapes::line((20.0, y).into(), (180.0, y).into()), appearance);
+        doc.insert(doc.default_layer(), i, line).unwrap();
+    }
+    let (_, output) = separation(&doc, "Black", Level::Three);
+    let rendered = render_region(&crate::import(&output.bytes).unwrap().document, bounds, 1.0);
+    for y in [25, 65] {
+        assert!((40..160).any(|x| rendered.over_white(x, y - 5)[0] < 32), "the root draws at y={y}");
+        assert!((40..160).all(|x| rendered.over_white(x, y + 5)[0] > 240), "the hidden child stays hidden at y={y}");
+    }
+}
+
+#[test]
+fn expanded_postscript_stamps_match_ordinary_stamp_nesting() {
+    use std::sync::Arc;
+
+    use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter, store};
+    use vectorcraft_doc::Symbol;
+
+    let mut doc = Document::new(200.0, 100.0);
+    let bounds = doc.artboards[0].rect;
+    let black = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let mut art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(-8.0, -8.0, 8.0, 8.0)), Appearance::basic(black.clone(), Paint::None, 0.0));
+    let mut brushes = Vec::new();
+    for depth in 1..=8 {
+        let symbol = format!("Stamp {depth}");
+        doc.symbols.push(Symbol { name: symbol.clone(), art: Arc::new(art), dynamic: false });
+        art = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol, xf: Affine::IDENTITY });
+        // The brush itself occupies one of the eight levels.
+        if depth >= 7 {
+            let name = format!("Brush {depth}");
+            brushes.push(Brush {
+                name: name.clone(),
+                kind: BrushKind::Scatter(Scatter { art: art.clone(), size: (25.0, 25.0), colorization: Colorization::None, ..Default::default() }),
+            });
+            for (row, overprint) in [false, true].into_iter().enumerate() {
+                let y = (20 * (2 * (depth - 7) + row + 1)) as f64;
+                let mut appearance = Appearance::basic(Paint::None, black.clone(), 4.0);
+                let stroke = appearance.stroke_mut().unwrap();
+                stroke.brush = Some(name.clone());
+                stroke.overprint = overprint;
+                let line = Node::path(doc.alloc_id(), shapes::line((20.0, y).into(), (180.0, y).into()), appearance);
+                doc.insert(doc.default_layer(), 2 * (depth - 7) + row, line).unwrap();
+            }
+        }
+    }
+    store(&mut doc, &brushes);
+    let (_, output) = separation(&doc, "Black", Level::Three);
+    let rendered = render_region(&crate::import(&output.bytes).unwrap().document, bounds, 1.0);
+    for y in [20, 40] {
+        assert!((40..160).any(|x| rendered.over_white(x, y)[0] < 32), "a stamp within the limit draws at y={y}");
+    }
+    for y in [60, 80] {
+        assert!((40..160).all(|x| rendered.over_white(x, y)[0] > 240), "a stamp past the limit leaves paper at y={y}");
+    }
+    let warnings = output.warnings.iter().filter(|w| w.contains("brush stamp artwork was left out"));
+    assert_eq!(warnings.count(), 1, "{:?}", output.warnings);
+}
+
+#[test]
 fn pages_follow_dsc_and_repeat_for_copies() {
     let d = doc();
     let mark =
