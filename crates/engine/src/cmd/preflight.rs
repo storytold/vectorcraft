@@ -24,11 +24,22 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 fn check(s: &mut Session, p: &Value) -> Result<Value> {
-    check_with_plates(s, p, None)
+    check_with_plates(s, p, None, None)
 }
 
 impl Session {
-    /// Refresh the desktop Preflight panel using external plate fingerprints from the link worker.
+    /// Snapshot cached print sources for content verification on the panel's job runner.
+    pub fn preflight_print_link_check(&mut self) -> Option<impl FnOnce() + Send + use<>> {
+        self.preflight_print_art.start_link_check()
+    }
+
+    /// Invalidate the cached print report's artwork when its worker finds changed content.
+    pub fn poll_preflight_print_links(&mut self) -> bool {
+        self.preflight_print_art.poll_link_check()
+    }
+
+    /// Refresh the desktop panel using its cached print artwork and the link worker's plate checks.
+    /// Cached print sources are checked by metadata here and by fingerprint in the panel's job.
     pub fn preflight_panel_report(&mut self, p: &Value) -> Result<Value> {
         self.plate_scan_requested = true;
         let checks = if let Some(checks) = self.scanned_plate_links() {
@@ -41,11 +52,19 @@ impl Session {
                 PlateChecks { pending: links.into_iter().flat_map(|link| link.ids).collect(), ..PlateChecks::default() }
             }
         };
-        check_with_plates(self, p, Some(checks))
+        if p.get("output").and_then(Value::as_str) == Some("print") {
+            let mut cache = std::mem::take(&mut self.preflight_print_art);
+            let report = check_with_plates(self, p, Some(checks), Some(&mut cache));
+            self.preflight_print_art = cache;
+            report
+        } else {
+            self.preflight_print_art = Default::default();
+            check_with_plates(self, p, Some(checks), None)
+        }
     }
 }
 
-fn check_with_plates(s: &mut Session, p: &Value, checks: Option<PlateChecks>) -> Result<Value> {
+fn check_with_plates(s: &mut Session, p: &Value, checks: Option<PlateChecks>, cache: Option<&mut super::print::PreviewArtCache>) -> Result<Value> {
     let output = text_param(p, "output", COMMAND)?.unwrap_or("pdf");
     if !matches!(output, "pdf" | "print" | "screen") {
         return Err(bad(COMMAND, "output must be pdf, print or screen"));
@@ -60,21 +79,33 @@ fn check_with_plates(s: &mut Session, p: &Value, checks: Option<PlateChecks>) ->
     };
     let st = s.doc()?;
     let checks = checks.unwrap_or_else(|| check_plate_links(&plate_links(&st.doc), LinkBase::of(st), None));
-    let statuses = super::links::statuses_with_plates(st, Some(&checks.changed));
+    let mut statuses = super::links::statuses_with_plates(st, Some(&checks.changed));
     let context = if output == "print" {
-        super::print::preflight_context(s, &indices)?
+        let context = super::print::preflight_context(s, &indices, cache, &checks.changed)?;
+        // A placement reduced to its preview no longer carries a link in the prepared art.
+        // Its original status still explains the fallback.
+        statuses.extend(super::links::document_statuses(&context.art, LinkBase::of(st), Some(&checks.changed)));
+        context
     } else {
-        let st = s.doc()?;
         let pages = indices.iter().filter_map(|i| st.doc.artboards.get(*i).map(|a| (a.rect, craft_geom::Affine::IDENTITY))).collect();
         let warnings = if output == "pdf" { cmyk_document_warning(st, &indices, &statuses).into_iter().collect() } else { vec![] };
-        super::print::PreflightContext { layers: vectorcraft_pdf::PrintLayers::Visible, pages, warnings }
+        super::print::PreflightContext {
+            art: std::borrow::Cow::Borrowed(&st.doc),
+            layers: vectorcraft_pdf::PrintLayers::Visible,
+            bitmap: false,
+            pages,
+            warnings,
+        }
     };
     let areas = context.pages.iter().map(|(r, _)| *r).collect::<Vec<_>>();
-    let st = s.doc()?;
-    let doc = st.doc.with_placed_art();
+    let _reads = (output == "print").then(|| context.art.use_prepared_placed_reads());
+    let (doc, incomplete) = super::print::inspect_print_placements(&context.art, context.bitmap);
     let mut layers = doc.layers.clone();
     vectorcraft_pdf::keep_layers(&mut layers, context.layers);
-    let typed = super::fonts::preflight_type(&doc, &layers, &areas);
+    let typed = super::fonts::preflight_type(&doc, &layers, &areas, output == "print");
+    let mut output_warnings = super::print::fallback_warnings(&typed.fallbacks);
+    output_warnings.extend(incomplete.map(str::to_owned));
+    output_warnings.extend(context.warnings);
     let mut findings = vec![];
     let db = FontDb::global();
     for (font, ids) in typed.fonts {
@@ -116,6 +147,11 @@ fn check_with_plates(s: &mut Session, p: &Value, checks: Option<PlateChecks>) ->
             resolution_unchecked += 1;
             continue;
         };
+        // The saved preview's pixels cannot establish the placed artwork's resolution.
+        if doc.is_placed_preview(&im.key) {
+            resolution_unchecked += 1;
+            continue;
+        }
         let bounds = doc.node(source).and_then(|n| vectorcraft_render::painted_bounds(&doc, n));
         // A distorted image is measured at its middle, as Link Info measures it.
         let xf = doc.node(source).and_then(vectorcraft_doc::image_quad::nearest_affine).unwrap_or(im.xf);
@@ -157,7 +193,7 @@ fn check_with_plates(s: &mut Session, p: &Value, checks: Option<PlateChecks>) ->
     });
     Ok(json!({
         "output": output, "minPpi": min_ppi, "artboards": indices, "checks": checks,
-        "findings": findings, "outputWarnings": context.warnings,
+        "findings": findings, "outputWarnings": output_warnings,
         "limitations": ["These checks do not certify an exported file.", "Resolution inside symbols, patterns, brushes, opacity masks and placed documents is not checked."]
     }))
 }
