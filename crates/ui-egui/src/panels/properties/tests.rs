@@ -3545,6 +3545,17 @@ fn a_canvas_press_sets_a_liquify_draft_only_while_its_field_stands() {
     commit_tool_draft(&mut panel.app());
     assert_eq!(option(&panel, "width"), width_before, "a press after a tool switch, before the panel is redrawn, sets nothing");
 
+    let panel = typed("Width");
+    panel.app().run("document.setUnits", json!({"units": "Millimeters"})).unwrap();
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(option(&panel, "width"), width_before, "a press after a unit change, before the panel is redrawn, sets nothing");
+
+    let panel = typed("Width");
+    let bare_points = panel.app().session.prefs.numbers_without_units_are_points;
+    panel.app().session.prefs.numbers_without_units_are_points = !bare_points;
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(option(&panel, "width"), width_before, "a press after the unitless numbers preference changes sets nothing");
+
     let panel = typed("Intensity");
     panel.app().run("tool.setOption", json!({"key": "usePressure", "value": true})).unwrap();
     commit_tool_draft(&mut panel.app());
