@@ -3539,6 +3539,12 @@ fn a_canvas_press_sets_a_liquify_draft_only_while_its_field_stands() {
     commit_tool_draft(&mut panel.app());
     assert_eq!(intensity(&panel), before, "switching documents drops the draft");
 
+    let panel = typed("Width");
+    let width_before = option(&panel, "width");
+    panel.app().select_tool("crystallize");
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(option(&panel, "width"), width_before, "a press after a tool switch, before the panel is redrawn, sets nothing");
+
     let panel = typed("Intensity");
     panel.app().run("tool.setOption", json!({"key": "usePressure", "value": true})).unwrap();
     commit_tool_draft(&mut panel.app());

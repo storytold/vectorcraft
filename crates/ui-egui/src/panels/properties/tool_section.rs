@@ -69,8 +69,8 @@ impl EditTarget {
 }
 
 /// Sets the Tool Options draft before the tool handles the press. On the docked canvas, the field commits later in
-/// the pass and finds the value set. In a floating document window, the field has already committed.
-/// An error goes to the status bar.
+/// the pass and finds the value set. In a floating document window, the field may still be editing when the press
+/// arrives, and this sets the value the same way. An error goes to the status bar.
 pub(crate) fn commit_tool_draft(app: &mut VectorcraftApp) {
     if let Some(draft) = app.ui.properties_panel.tool_draft.take()
         && draft.target.holds(draft.key, &EditTarget::of(app))
