@@ -61,7 +61,7 @@ vectorcraft-effects = { workspace = true }
 vectorcraft-three-d = { workspace = true }
 vectorcraft-plugins = { workspace = true }
 vectorcraft-pdf = { workspace = true }
-vectorcraft-cad = { workspace = true, features = ["web-clock"] }
+vectorcraft-cad = { workspace = true }
 vectorcraft-eps = { workspace = true }
 vectorcraft-format = { workspace = true }
 # The Cut dialog's Send (src/dialogs/cut.rs): the send and its progress; the desktop adds the ports below.
@@ -83,6 +83,10 @@ brotli-decompressor = { version = "6", default-features = false, features = ["st
 # The digest of a document file's bytes as a save streams them (`src/io/save.rs`), the same SHA-256
 # the file watcher takes. Already in Cargo.lock.
 sha2 = { version = "0.10", default-features = false }
+
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
+# Expire failures in the DWG conversion cache with the page clock.
+vectorcraft-cad = { workspace = true, features = ["web-clock"] }
 
 # Floating panels open in OS windows of their own on the desktop; on the web they stay in the page.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
