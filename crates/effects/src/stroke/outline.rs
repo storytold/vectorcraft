@@ -11,7 +11,7 @@ use std::cell::{OnceCell, RefCell};
 
 use craft_geom::hit::{fill_contains, stroke_contains};
 use craft_geom::{FillRule, PathData, Point};
-use craft_pathops::BoolOp;
+use craft_pathops::{BoolOp, DEFAULT_PRECISION, PathOpsError};
 use kurbo::{BezPath, Line, ParamCurve, PathEl, Rect, Shape};
 use vectorcraft_doc::{LineCap, LineJoin, StrokeAlign, StrokeLayer};
 
@@ -305,21 +305,33 @@ impl Written {
 
 /// The area stroke `st` paints along `path` (fill rule `rule`) as one clean path, with the line and
 /// arrowheads united and clipped for inside or outside alignment. Brushes are left out.
-/// If the trimmed body cannot be united, retry with the untrimmed stroke. A constant-width
+/// If the trimmed body cannot be united or clipped, retry with the untrimmed stroke. A constant-width
 /// untrimmed body that exceeds the union limit retries with a simpler outline.
 pub fn outline_region(path: &PathData, rule: FillRule, st: &StrokeLayer) -> PathData {
-    region_by(path, rule, st, trims_inner_lobes(), &craft_pathops::stroke_region).0
+    region_by(path, rule, st, trims_inner_lobes(), &craft_pathops::stroke_region, &clip_region).0
 }
 
 /// [`outline_region`] with the inner lobes of tight turns kept, including for width profiles,
 /// regardless of [`super::trims_inner_lobes`]. Use for geometry a file defines, such as arrowhead art.
 pub fn outline_region_untrimmed(path: &PathData, rule: FillRule, st: &StrokeLayer) -> PathData {
-    region_by(path, rule, st, false, &craft_pathops::stroke_region).0
+    region_by(path, rule, st, false, &craft_pathops::stroke_region, &clip_region).0
+}
+
+/// Apply the alignment Boolean, preserving the distinction between failure and an empty region.
+fn clip_region(region: &PathData, path: &PathData, rule: FillRule, op: BoolOp) -> Result<PathData, PathOpsError> {
+    craft_pathops::try_boolean(region, FillRule::NonZero, path, rule, op, DEFAULT_PRECISION)
 }
 
 /// Build the stroke region with the requested trimming and return whether its body survived.
 /// Report a fallback when retrying without trimming preserves the body.
-fn region_by(path: &PathData, rule: FillRule, st: &StrokeLayer, trim: bool, union: &impl Fn(&[BezPath]) -> PathData) -> (PathData, bool) {
+fn region_by(
+    path: &PathData,
+    rule: FillRule,
+    st: &StrokeLayer,
+    trim: bool,
+    union: &impl Fn(&[BezPath]) -> PathData,
+    clip: &impl Fn(&PathData, &PathData, FillRule, BoolOp) -> Result<PathData, PathOpsError>,
+) -> (PathData, bool) {
     if !(st.width > 0.0 && st.width.is_finite()) || path.is_empty() {
         return (PathData::default(), false);
     }
@@ -361,8 +373,9 @@ fn region_by(path: &PathData, rule: FillRule, st: &StrokeLayer, trim: bool, unio
             region = union(&parts);
         }
     }
-    if trim && had_lobes && (body_failed || region.is_empty()) {
-        let (untrimmed, kept_body) = region_by(path, rule, st, false, union);
+    let retry_union = trim && had_lobes && (body_failed || region.is_empty());
+    if retry_union {
+        let (untrimmed, kept_body) = region_by(path, rule, st, false, union, clip);
         if !untrimmed.is_empty() {
             if kept_body {
                 note_lobe_fallback();
@@ -370,11 +383,19 @@ fn region_by(path: &PathData, rule: FillRule, st: &StrokeLayer, trim: bool, unio
             return (untrimmed, kept_body);
         }
     }
-    let region = match st.align {
-        StrokeAlign::Inside if closed => craft_pathops::boolean(&region, FillRule::NonZero, path, rule, BoolOp::Intersect),
-        StrokeAlign::Outside if closed => craft_pathops::boolean(&region, FillRule::NonZero, path, rule, BoolOp::Difference),
-        _ => region,
+    let clipped = match st.align {
+        StrokeAlign::Inside if closed => clip(&region, path, rule, BoolOp::Intersect),
+        StrokeAlign::Outside if closed => clip(&region, path, rule, BoolOp::Difference),
+        _ => Ok(region),
     };
+    if clipped.is_err() && trimmed_body && !retry_union {
+        let (untrimmed, kept_body) = region_by(path, rule, st, false, union, clip);
+        if kept_body {
+            note_lobe_fallback();
+        }
+        return (untrimmed, kept_body);
+    }
+    let region = clipped.unwrap_or_default();
     if trimmed_body && !region.is_empty() {
         note_trimmed_outline();
     }
@@ -408,10 +429,49 @@ fn arrowheads_alone_do_not_report_a_lobe_fallback() {
     };
     for trim in [false, true] {
         with_trim_inner_lobes(trim, || {
-            let ((region, kept_body), reported) = with_lobe_fallback(|| region_by(&path, FillRule::NonZero, &st, trims_inner_lobes(), &union));
+            let ((region, kept_body), reported) =
+                with_lobe_fallback(|| region_by(&path, FillRule::NonZero, &st, trims_inner_lobes(), &union, &clip_region));
             assert_eq!(region.to_bezpath().elements(), head_region.to_bezpath().elements());
             assert!(!kept_body);
             assert!(!reported);
+        });
+    }
+}
+
+/// A failed alignment clip retries the body with its lobes, while an empty clip is final.
+#[cfg(test)]
+#[test]
+fn alignment_clip_retries_only_on_failure() {
+    use std::cell::Cell;
+
+    use super::{loses_inner_lobe, with_lobe_fallback, with_trim_inner_lobes};
+    use vectorcraft_color::{Color, Paint};
+
+    let path = craft_geom::shapes::ellipse(Rect::new(-30.0, -30.0, 30.0, 30.0));
+    let union = |parts: &[BezPath]| PathData::from_bezpath(&parts[0]);
+    for align in [StrokeAlign::Inside, StrokeAlign::Outside] {
+        let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 75.0);
+        st.align = align;
+        with_trim_inner_lobes(true, || {
+            assert!(loses_inner_lobe(&path.to_bezpath(), &st));
+            for fail in [false, true] {
+                let calls = Cell::new(0);
+                let clip = |region: &PathData, _: &PathData, _: FillRule, _: BoolOp| {
+                    let call = calls.get();
+                    calls.set(call + 1);
+                    match (call, fail) {
+                        (0, true) => Err(PathOpsError::TooComplex),
+                        (0, false) => Ok(PathData::default()),
+                        _ => Ok(region.clone()),
+                    }
+                };
+                let ((region, kept_body), reported) =
+                    with_lobe_fallback(|| region_by(&path, FillRule::NonZero, &st, trims_inner_lobes(), &union, &clip));
+                assert_eq!(calls.get(), if fail { 2 } else { 1 });
+                assert_eq!(!region.is_empty(), fail);
+                assert_eq!(kept_body, fail);
+                assert_eq!(reported, fail);
+            }
         });
     }
 }

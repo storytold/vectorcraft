@@ -194,6 +194,7 @@ fn opens_on_the_active_artboard_with_the_selection_tool_and_exports_it() {
     }
 }
 
+/// The preview and saved pixels follow the chosen artboard, including an Original refresh after a trim toggle.
 #[test]
 fn explicit_artboard_changes_update_the_preview_and_saved_pixels() {
     let dir = vectorcraft_testkit::temp_dir("sfw-explicit-artboard");
@@ -220,6 +221,22 @@ fn explicit_artboard_changes_update_the_preview_and_saved_pixels() {
             app.run("file.saveForWeb", json!({})).unwrap();
         }
     }
+
+    with_trim_inner_lobes(false, || {
+        app.run("file.saveForWeb", json!({})).unwrap();
+        set(&mut app, "view", json!("twoUp"));
+        set(&mut app, "artboard", json!(0));
+        settle(&mut app);
+        assert!(!app.web_export.variants.is_empty());
+        set(&mut app, "view", json!("original"));
+        set(&mut app, "artboard", json!(1));
+        with_trim_inner_lobes(true, || settle(&mut app));
+        let (_, render) = app.web_export.render.as_ref().unwrap();
+        let render = render.as_ref().unwrap();
+        assert_eq!((render.width, render.height), (32, 24));
+        assert!(render.rgba.as_chunks::<4>().0.iter().all(|pixel| *pixel == [0, 0, 255, 255]));
+        assert_eq!(app.web_export.original.unwrap().size, egui::vec2(32.0, 24.0));
+    });
 }
 
 #[test]

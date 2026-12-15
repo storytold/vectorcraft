@@ -357,6 +357,37 @@ fn scaled_symbols_trim_their_placed_curves() {
     });
 }
 
+/// An unplaced gradient spans the trimmed outline of a reduced symbol at its unchanged stroke weight.
+#[test]
+fn scaled_symbol_gradient_covers_trimmed_stroke() {
+    use craft_geom::kurbo::Shape;
+    use craft_geom::{BezPath, PathData, Point, kurbo};
+    use vectorcraft_color::{Gradient, GradientPaint};
+    use vectorcraft_doc::{AppearanceItem, LineCap, StrokeLayer};
+    use vectorcraft_effects::stroke::with_trim_inner_lobes;
+
+    let mut doc = Document::new(300.0, 300.0);
+    let mut arc = BezPath::new();
+    arc.move_to((120.0, 0.0));
+    kurbo::Arc::new(Point::ZERO, (120.0, 120.0), 0.0, 1.5 * std::f64::consts::PI, 0.0).to_cubic_beziers(0.01, |a, b, c| arc.curve_to(a, b, c));
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    let mut stroke = StrokeLayer::new(paint, 150.0);
+    stroke.cap = LineCap::Butt;
+    let ap = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() };
+    let art = Node::path(doc.alloc_id(), PathData::from_bezpath(&arc), ap);
+    doc.symbols.push(Symbol { dynamic: false, name: "Arc".into(), art: Arc::new(art) });
+    instance(&mut doc, "Arc", Affine::translate((150.0, 150.0)) * Affine::scale(0.25));
+
+    let svg = with_trim_inner_lobes(true, || export(&doc, &ExportOptions::default()));
+    assert!(!svg.contains("stroke-width="), "{svg}");
+    let xml = resvg::usvg::roxmltree::Document::parse(&svg).unwrap();
+    let gradient = xml.descendants().find(|n| n.has_tag_name("linearGradient")).unwrap();
+    let edge = |name| gradient.attribute(name).unwrap().parse::<f64>().unwrap();
+    let path = xml.descendants().find(|n| n.has_tag_name("path")).unwrap();
+    let outline = BezPath::from_svg(path.attribute("d").unwrap()).unwrap().bounding_box();
+    assert!(edge("x1") <= outline.x0 + 0.05 && edge("x2") >= outline.x1 - 0.05, "{svg}");
+}
+
 /// Direct strokes in a reduced inline graphic trim in symbol space, even inside a scaled instance.
 #[test]
 fn reduced_inline_graphics_trim_in_symbol_space() {

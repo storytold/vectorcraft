@@ -71,9 +71,9 @@ fn has_nested_strokes<'d>(find: &dyn Fn(&str) -> Option<&'d vectorcraft_doc::Sym
         return false;
     }
     if ordinary
-        && node_appearances(n).flat_map(|ap| &ap.items).any(|item| {
-            matches!(item, AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() && s.width > 0.0 && s.brush.is_none())
-        })
+        && node_appearances(n)
+            .flat_map(|ap| &ap.items)
+            .any(|item| matches!(item, AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() && s.width > 0.0 && s.brush.is_none()))
     {
         return true;
     }
@@ -298,10 +298,13 @@ impl Writer<'_> {
             && !items.iter().any(|i| has_raster(i.effects()))
             && items.iter().all(|i| i.blend() == BlendMode::Normal)
             && !items.iter().any(|i| pixel_gradient(i.paint(), matches!(i, AppearanceItem::Fill(_))).is_some())
-            && plans
-                .iter()
-                .flatten()
-                .all(|p| matches!(p, StrokePlan::Written { stroke: Written { shape: WrittenShape::Stroke { .. }, side: None }, .. }));
+            && items.iter().zip(&plans).all(|(item, plan)| match plan {
+                None => true,
+                Some(StrokePlan::Written { stroke: Written { shape: WrittenShape::Stroke { .. }, side: None }, placed }) => {
+                    placed.is_none() || !matches!(item.paint(), Paint::Gradient(_))
+                }
+                _ => false,
+            });
         if simple {
             let mut p = Props::new();
             match items.iter().find_map(|i| if let AppearanceItem::Fill(f) = i { Some(f) } else { None }) {
@@ -368,65 +371,88 @@ impl Writer<'_> {
                     let side = self.side_attr(w.side, d, rule, w.reach(s, bounds.unwrap_or_default()));
                     let blend = (s.blend != BlendMode::Normal).then(|| ("mix-blend-mode", blend_css(s.blend).to_string()));
                     let opacity = (s.opacity < 1.0).then(|| ("opacity", fmt_num(s.opacity as f64, 3)));
-                    match (&w.shape, pixel_gradient(&s.paint, false).zip(paint_bounds(s))) {
+                    let xf = self.xf;
+                    let local_bounds = paint_bounds(s);
+                    let mut paint_from_local = Affine::IDENTITY;
+                    let mut paint_box = local_bounds;
+                    let mut paint_stroke = std::borrow::Cow::Borrowed(s);
+                    // Fit the gradient around the placed centerline at the stroke's unchanged
+                    // weight. The gradient and its image map back through the same placement as
+                    // the outlines. Match the canvas's pinning for transforms that change the fit.
+                    if let (Some(line), Paint::Gradient(g)) = (&placed, &s.paint)
+                        && s.path_gradient().is_none()
+                    {
+                        paint_from_local = self.stroke_plan_xf();
+                        paint_box = Some(s.paint_bounds(craft_geom::kurbo::Shape::bounding_box(line)));
+                        let mut g = g.clone();
+                        if !vectorcraft_doc::node::keeps_gradient_fit(paint_from_local)
+                            && let Some(b) = local_bounds
+                        {
+                            g.pin(b);
+                        }
+                        g.transform(paint_from_local);
+                        paint_stroke.to_mut().paint = Paint::Gradient(g);
+                        self.xf = xf * paint_from_local.inverse();
+                    }
+                    let paint_reach = |outline: &BezPath| {
+                        let b = craft_geom::kurbo::Shape::bounding_box(outline);
+                        if placed.is_some() { paint_from_local.transform_rect_bbox(b) } else { b }
+                    };
+                    match (&w.shape, pixel_gradient(&paint_stroke.paint, false).zip(paint_box)) {
                         // Empty outlines paint no ink, including gradients clipped to them.
                         (WrittenShape::Fill(outlines), _) if outlines.is_empty() => {}
                         (WrittenShape::Stroke { width }, Some((g, b))) => {
                             // The stroke's outline clips the gradient's image.
-                            let outline = if let Some(line) = placed {
-                                self.stroke_plan_xf().inverse() * stroke::line_outline(&line, s, *width, OUTLINE_TOLERANCE)
+                            let outline = if let Some(line) = &placed {
+                                self.stroke_plan_xf().inverse() * stroke::line_outline(line, s, *width, OUTLINE_TOLERANCE)
                             } else {
                                 let bp = bp.get_or_insert_with(|| doc_path(paths));
                                 stroke::line_outline(bp, s, *width, OUTLINE_TOLERANCE)
                             };
                             if !outline.elements().is_empty() {
-                                let clip = self.path_d(&PathData::from_bezpath(&outline), self.xf);
+                                let clip = self.path_d(&PathData::from_bezpath(&outline), xf);
                                 p.extend(opacity);
                                 p.extend(blend);
-                                let reach = b.union(craft_geom::kurbo::Shape::bounding_box(&outline));
+                                let reach = b.union(paint_reach(&outline));
                                 self.raster_paint(g, b, reach, &[clip], FillRule::NonZero, &p, &side, false);
                             }
                         }
                         (WrittenShape::Fill(outlines), Some((g, b))) if s.path_gradient().is_none() => {
-                            let clip: Vec<String> = outlines.iter().map(|o| self.path_d(&PathData::from_bezpath(o), self.xf)).collect();
+                            let clip: Vec<String> = outlines.iter().map(|o| self.path_d(&PathData::from_bezpath(o), xf)).collect();
                             p.extend(opacity);
                             p.extend(blend);
-                            let reach = outlines
-                                .iter()
-                                .filter(|o| !o.elements().is_empty())
-                                .fold(b, |r, o| r.union(craft_geom::kurbo::Shape::bounding_box(o)));
+                            let reach = outlines.iter().filter(|o| !o.elements().is_empty()).fold(b, |r, o| r.union(paint_reach(o)));
                             self.raster_paint(g, b, reach, &clip, FillRule::NonZero, &p, &side, false);
                         }
                         (WrittenShape::Stroke { width }, _) => {
                             p.push(("fill", "none".into()));
-                            self.stroke_props(s, *width, paint_bounds(s), &mut p);
+                            self.stroke_props(&paint_stroke, *width, paint_box, &mut p);
                             p.extend(blend);
                             let a = self.attrs(&p);
                             self.line(&format!("<{tag}{geom}{a}{side}/>"));
                         }
                         (WrittenShape::Fill(outlines), _) if s.path_gradient().is_some() => {
                             // A gradient along or across the stroke: slices clipped to its outlines.
-                            let (slices, xf) = if let Some(line) = placed {
-                                let xf = self.stroke_plan_xf();
-                                let outlines: Vec<_> = outlines.iter().map(|o| xf * o).collect();
-                                (stroke::written_slices(&line, rule, s, &outlines), self.xf * xf.inverse())
+                            let (slices, slice_xf) = if let Some(line) = &placed {
+                                let plan_xf = self.stroke_plan_xf();
+                                let outlines: Vec<_> = outlines.iter().map(|o| plan_xf * o).collect();
+                                (stroke::written_slices(line, rule, s, &outlines), xf * plan_xf.inverse())
                             } else {
-                                (bp.as_ref().and_then(|bp| stroke::written_slices(bp, rule, s, outlines)), self.xf)
+                                (bp.as_ref().and_then(|bp| stroke::written_slices(bp, rule, s, outlines)), xf)
                             };
                             if let Some(ws) = slices {
                                 // Note original stops as well as colors derived for the slices.
                                 self.note_paint(&s.paint);
                                 p.extend(opacity);
                                 p.extend(blend);
-                                let saved = std::mem::replace(&mut self.xf, xf);
+                                self.xf = slice_xf;
                                 self.sliced(&ws, &p, &side);
-                                self.xf = saved;
                             }
                         }
                         (WrittenShape::Fill(outlines), _) => {
                             self.note_sources(&s.paint, &s.source_inks);
-                            let paint = self.paint(&s.paint, paint_bounds(s));
-                            let ds: Vec<String> = outlines.iter().map(|o| self.path_d(&PathData::from_bezpath(o), self.xf)).collect();
+                            let paint = self.paint(&paint_stroke.paint, paint_box);
+                            let ds: Vec<String> = outlines.iter().map(|o| self.path_d(&PathData::from_bezpath(o), xf)).collect();
                             let opacity = (s.opacity < 1.0).then(|| fmt_num(s.opacity as f64, 3));
                             if let [one] = &ds[..] {
                                 p.push(("fill", paint));
@@ -450,6 +476,7 @@ impl Writer<'_> {
                             }
                         }
                     }
+                    self.xf = xf;
                 }
                 (AppearanceItem::Stroke(_), None) => {}
             }

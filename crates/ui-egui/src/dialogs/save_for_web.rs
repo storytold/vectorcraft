@@ -548,23 +548,32 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let wanted = on_dialog(&host, HostedSaveForWeb::wanted_variants).unwrap_or_default();
     let trim = trim_key();
     let trim_changed = std::mem::replace(&mut app.web_export.trim, trim) != trim;
-    if !wanted.is_empty() {
+    let has_requests = !wanted.is_empty();
+    if has_requests {
         answer_variants(app, ctx, &host, &wanted);
         app.web_export.variants = wanted;
     } else if trim_changed {
-        let variants = std::mem::take(&mut app.web_export.variants);
-        if variants.is_empty() {
-            let p = settings_of(&asked.options, &app.web_export.table, &app.web_export.kept, None);
-            if let Ok(s) = app.session.web_settings(&p) {
-                let _ = render_for(app, &s);
-            }
-        }
+        let visible = on_dialog(&host, |d| match d.json_fields().as_ref().and_then(|fields| fields["view"].as_str()) {
+            Some("fourUp") => 3,
+            Some("optimized" | "twoUp") => 1,
+            _ => 0,
+        })
+        .unwrap_or_default();
+        let variants: Vec<_> = app.web_export.variants.iter().filter(|w| w.index < visible).cloned().collect();
         answer_variants(app, ctx, &host, &variants);
-        app.web_export.variants = variants;
+    }
+    if trim_changed {
+        let p = settings_of(&asked.options, &app.web_export.table, &app.web_export.kept, None);
+        if let Ok(s) = app.session.web_settings(&p) {
+            let _ = render_for(app, &s);
+        }
+    }
+    if has_requests || trim_changed {
+        answer_original(app, ctx, &host);
     }
 }
 
-/// The encodes the dialog wants, as pictures, and the Original pane's picture when the rendering is new.
+/// The encodes the dialog wants, as pictures.
 fn answer_variants(app: &mut VectorcraftApp, ctx: &egui::Context, host: &craft::ui::shell::WindowDialogs, wanted: &[WantedVariant]) {
     let (table, kept) = (app.web_export.table.clone(), app.web_export.kept.clone());
     let mut answers = Vec::with_capacity(wanted.len());
@@ -578,6 +587,11 @@ fn answer_variants(app: &mut VectorcraftApp, ctx: &egui::Context, host: &craft::
             (Ok(_), None) => WebVariant::failed(index, revision, "no document"),
         });
     }
+    on_dialog(host, |d| answers.into_iter().for_each(|v| d.set_variant(v)));
+}
+
+/// Send the Original pane's picture when its rendering is new.
+fn answer_original(app: &mut VectorcraftApp, ctx: &egui::Context, host: &craft::ui::shell::WindowDialogs) {
     let fresh = match (&app.web_export.original, &app.web_export.render) {
         (None, Some((key, Ok(r)))) => Some(original_texture(ctx, key, r)),
         _ => None,
@@ -586,7 +600,6 @@ fn answer_variants(app: &mut VectorcraftApp, ctx: &egui::Context, host: &craft::
         app.web_export.original = Some(texture);
         on_dialog(host, |d| d.set_original(texture));
     }
-    on_dialog(host, |d| answers.into_iter().for_each(|v| d.set_variant(v)));
 }
 
 /// Applies the colour table edits the dialog filed. A Delete clears the dialog's colour selection.
