@@ -3455,6 +3455,8 @@ fn a_liquify_width_draft_is_dropped_when_document_units_change() {
     panel.app().run("document.setUnits", json!({"units": "Millimeters"})).unwrap();
     panel.frame();
     panel.frame();
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(panel.app().session.tool_options_of("scallop")["width"], before, "a canvas press uses the saved width after changing units");
     panel.key(Key::Enter, Modifiers::NONE);
     assert_eq!(panel.app().session.tool_options_of("scallop")["width"], before, "changing units preserves the saved width");
 }
@@ -3474,6 +3476,8 @@ fn a_liquify_width_draft_is_dropped_when_unitless_numbers_preference_changes() {
     panel.app().session.prefs.numbers_without_units_are_points = true;
     panel.frame();
     panel.frame();
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(panel.app().session.tool_options_of("scallop")["width"], before, "a canvas press uses the saved width after changing the preference");
     panel.key(Key::Enter, Modifiers::NONE);
     assert_eq!(panel.app().session.tool_options_of("scallop")["width"], before, "changing the preference preserves the saved width");
 }
@@ -3521,6 +3525,19 @@ fn a_canvas_press_sets_a_liquify_draft_only_while_its_field_stands() {
     assert_eq!(intensity(&panel), before, "typing alone sets nothing");
     commit_tool_draft(&mut panel.app());
     assert_eq!(intensity(&panel), Some(0.73));
+
+    let panel = typed("Intensity");
+    panel.app().run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(intensity(&panel), before, "a press before the panel is redrawn sets nothing in the new document");
+
+    let mut panel = typed("Intensity");
+    panel.app().run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    panel.frame();
+    panel.frame();
+    assert!(panel.enabled("Intensity"), "Intensity is still available in the new document");
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(intensity(&panel), before, "switching documents drops the draft");
 
     let panel = typed("Intensity");
     panel.app().run("tool.setOption", json!({"key": "usePressure", "value": true})).unwrap();

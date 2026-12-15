@@ -139,9 +139,14 @@ fn a_press_on_the_canvas_commits_to_the_object_being_edited() {
 /// ends the edit: a click's dab distorts the art as it does when the intensity was set beforehand.
 #[test]
 fn a_press_on_the_canvas_brushes_at_the_liquify_intensity_being_typed() {
-    // The rectangle's box after one Bloat click just inside its left edge, with `typed` typed just before the click,
-    // and `canceled` with Escape.
-    let dab = |stored: f64, typed: Option<&str>, canceled: bool| {
+    enum EndEdit {
+        CanvasPress,
+        Escape,
+        CloseProperties,
+    }
+
+    // The rectangle's width after one Bloat click just inside its left edge.
+    let dab = |stored: f64, typed: Option<&str>, end: EndEdit| {
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
         app.session.execute("file.new", &json!({"width": 400, "height": 300})).expect("a document");
         app.session.execute("shape.rectangle", &json!({"x": 150, "y": 50, "width": 200, "height": 200})).expect("the rectangle");
@@ -157,8 +162,18 @@ fn a_press_on_the_canvas_brushes_at_the_liquify_intensity_being_typed() {
         if let Some(text) = typed {
             let label = fixture.by_label("Intensity").expect("the Properties panel shows Intensity");
             fixture.click(&label).idle(2).key(Key::A, Modifiers::COMMAND).type_text(text).idle(1);
-            if canceled {
+        }
+        match end {
+            EndEdit::CanvasPress => {}
+            EndEdit::Escape => {
                 fixture.key(Key::Escape, Modifiers::NONE).idle(1);
+            }
+            EndEdit::CloseProperties => {
+                app.borrow_mut()
+                    .run("window.panel", json!({"panel": "properties", "open": false, "toggle": true}))
+                    .expect("the Properties panel closes");
+                fixture.idle(2);
+                assert!(fixture.by_label("Intensity").is_none(), "closing Properties hides Intensity");
             }
         }
         let inside = app.borrow().canvas_view().expect("the canvas is laid out").to_screen(craft_geom::Point::new(170.0, 150.0));
@@ -166,10 +181,14 @@ fn a_press_on_the_canvas_brushes_at_the_liquify_intensity_being_typed() {
         let app = app.borrow();
         app.session.transform_box(&ids).map(|b| b.rect.width()).expect("the rectangle is there")
     };
-    let (weak, strong) = (dab(0.1, None, false), dab(0.9, None, false));
+    let (weak, strong) = (dab(0.1, None, EndEdit::CanvasPress), dab(0.9, None, EndEdit::CanvasPress));
     assert!((weak - strong).abs() > SAME, "the click's dab depends on the intensity: {weak} and {strong}");
-    assert_eq!(dab(0.1, Some("90"), false), strong, "the typed intensity applies to the press that ends the edit");
-    assert_eq!(dab(0.1, Some("90"), true), weak, "an intensity canceled with Escape does not apply");
+    assert_eq!(dab(0.1, Some("90"), EndEdit::CanvasPress), strong, "the typed intensity applies to the press that ends the edit");
+    assert_eq!(dab(0.1, Some("90"), EndEdit::Escape), weak, "an intensity canceled with Escape does not apply");
+    let weak_after_close = dab(0.1, None, EndEdit::CloseProperties);
+    let strong_after_close = dab(0.9, None, EndEdit::CloseProperties);
+    assert!((weak_after_close - strong_after_close).abs() > SAME, "intensity still affects the dab with Properties closed");
+    assert_eq!(dab(0.1, Some("90"), EndEdit::CloseProperties), weak_after_close, "the dab uses the stored intensity after Properties closes");
 }
 
 /// The Transform panel's W field keeps the focus after Enter commits a typed width and after Up steps it. Cmd+Z then

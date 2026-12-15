@@ -14,8 +14,8 @@ use vectorcraft_tools::distort::liquify::LiquifyKind;
 
 use crate::VectorcraftApp;
 
-/// A value being typed or scrubbed in the Tool Options section, not committed yet. The canvas is drawn before the
-/// docked panels, so a press on it sets the value itself ([`commit_tool_draft`]) and the tool works with it.
+/// A value being typed or scrubbed in the Tool Options section, not committed yet. The docked canvas is drawn before
+/// the panels, so a press on it sets the value itself ([`commit_tool_draft`]).
 #[derive(Clone, Debug)]
 pub(super) struct ToolDraft {
     /// What the fields edited when the value was typed.
@@ -28,10 +28,12 @@ pub(super) struct ToolDraft {
     shown: bool,
 }
 
-/// What the section's fields edit and how they read a number. A draft is dropped when its field's part of it changes
-/// ([`EditTarget::holds`]).
+/// The document and tool the section edits, and the settings that affect its fields. A draft is dropped when its
+/// field's target changes ([`EditTarget::holds`]).
 #[derive(Clone, Copy, Debug)]
 struct EditTarget {
+    /// The active document's uid, used in the Properties field ids.
+    document: Option<u64>,
     /// The active tool.
     tool: &'static str,
     /// The General unit's label.
@@ -46,6 +48,7 @@ impl EditTarget {
     fn of(app: &VectorcraftApp) -> Self {
         let tool = app.session.tool_id();
         EditTarget {
+            document: super::target_key(app),
             tool,
             unit: app.session.general_unit().label(),
             bare_points: app.session.prefs.numbers_without_units_are_points,
@@ -53,10 +56,10 @@ impl EditTarget {
         }
     }
 
-    /// Whether the field of option `key` still edits the same thing in `now`: the same tool, read in the same unit for
-    /// a length, with the same Use Pressure Pen for Intensity. Each field's own edit target holds the same parts.
+    /// Whether option `key` still has the same document, tool, and field settings in `now`.
     fn holds(&self, key: &str, now: &Self) -> bool {
-        self.tool == now.tool
+        self.document == now.document
+            && self.tool == now.tool
             && match key {
                 "width" | "height" => self.unit == now.unit && self.bare_points == now.bare_points,
                 "intensity" => self.pressure == now.pressure,
@@ -65,8 +68,9 @@ impl EditTarget {
     }
 }
 
-/// Sets the active tool's option being edited in the Tool Options section, if one is. The field's own commit later in
-/// the pass finds the value set. An error goes to the status bar.
+/// Sets the Tool Options draft before the tool handles the press. On the docked canvas, the field commits later in
+/// the pass and finds the value set. In a floating document window, the field has already committed.
+/// An error goes to the status bar.
 pub(crate) fn commit_tool_draft(app: &mut VectorcraftApp) {
     if let Some(draft) = app.ui.properties_panel.tool_draft.take()
         && draft.target.holds(draft.key, &EditTarget::of(app))
@@ -108,10 +112,8 @@ pub(super) fn tool_section(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// a press elsewhere). Escape cancels a typed edit or scrub without setting a value. An error goes to the status bar.
 fn liquify_fields(app: &mut VectorcraftApp, ui: &mut Ui, kind: LiquifyKind) {
     let opts = app.session.tool_options_of(kind.id());
-    // Drafts are dropped when the active Liquify tool changes. Width and Height also drop drafts
-    // when the General unit or the Numbers Without Units Are Points preference changes.
     let edit_target = EditTarget::of(app);
-    let EditTarget { tool: target, unit, bare_points, pressure } = edit_target;
+    let EditTarget { tool: target, unit, bare_points, pressure, .. } = edit_target;
     let length_target = (target, unit, bare_points);
     let lengths = crate::canvas::rulers::general_lengths(app);
     let mut set = Map::new();
