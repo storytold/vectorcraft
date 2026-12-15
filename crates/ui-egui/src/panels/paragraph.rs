@@ -1190,7 +1190,7 @@ fn toggle_korean_line_break_anywhere(app: &mut VectorcraftApp) {
 /// Set, Regular burasagari, the Hard kinsoku set, Push Out Only, the Every-line Composer, Bunri-Kinshi,
 /// Kurikaeshi Moji Shori, Roman Hanging Punctuation and Korean Line Break Anywhere off, no kashidas and no tab stops, as one undo
 /// step named Reset Panel (inside an undo group that is already open, as part of its step). Keep
-/// typing and any field preview before grouping the reset. With
+/// typing and the active text-field edit before grouping the reset. With
 /// Keep Point Type in Place When Changing Alignment on, the change to Auto alignment moves no point
 /// type; the other formatting that goes, such as the direction, indents, a list marker or tab
 /// stops, moves the text as it does with the preference off.

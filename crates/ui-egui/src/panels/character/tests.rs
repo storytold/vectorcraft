@@ -1870,28 +1870,103 @@ fn cut_at_a_caret_leaves_a_size_scrub_open() {
 #[test]
 fn reset_panels_keep_a_threaded_size_scrub_as_a_separate_undo_step() {
     for panel in ["character", "paragraph"] {
-        let (mut app, a, b, c) = three_frame_story(60);
+        let (mut app, a, b, c) = three_frames_of("First\u{2028}line\nSecond\nThird", 70);
         app.run("text.setFormat", json!({"id": a, "underline": true, "spaceBefore": 8})).unwrap();
-        let original_sizes = story_bytes(&app, &[a, b, c], |s| s.size);
-        let len = story_frame(&app, a).plain_text().len();
+        let original = app.session.active().unwrap().doc.clone();
+        let original_text = story_frame(&app, a).plain_text();
+        let len = original_text.len();
+        assert!(original_text.contains("Second"), "both paragraphs start in the edited frame");
         edit_range(&mut app, a, 0, len);
         begin_scrub(&mut app, CharacterChange::Size(12.0));
-        scrub_to(&mut app, CharacterChange::Size(24.0));
-        let shown_sizes = story_bytes(&app, &[a, b, c], |s| s.size);
-        assert_ne!(shown_sizes, original_sizes);
-        assert!(story_frame(&app, a).plain_text().len() < len, "the size preview reflows the range");
+        scrub_to(&mut app, CharacterChange::Size(36.0));
+        let shown = story_frame(&app, a).plain_text();
+        let split = shown.len();
+        assert!(!shown.is_empty() && !shown.contains("Second"), "the second paragraph moves out of the edited frame");
+        let underlined = |app: &VectorcraftApp| story_bytes(app, &[a, b, c], |s| f64::from(u8::from(s.underline)));
+        let shown_underline = underlined(&app);
+        assert_eq!(shown_underline[split], 1.0, "the moved text is underlined before reset");
+        let second_spacing = |app: &VectorcraftApp| {
+            [a, b, c].into_iter().map(|id| story_frame(app, id)).find_map(|text| {
+                let at = text.plain_text().find("Second")?;
+                Some(text.para_at(text.paragraphs_in(at, at).start).space_before)
+            })
+        };
+        assert_eq!(second_spacing(&app), Some(8.0), "the moved paragraph has spacing before reset");
         let before_reset = app.session.active().unwrap().doc.clone();
 
         app.run(&format!("ui.{panel}.reset"), json!({})).unwrap();
-        assert_ne!(app.session.active().unwrap().doc, before_reset, "{panel}: the reset ran");
+        if panel == "character" {
+            let after = underlined(&app);
+            assert!(after[..split].iter().all(|&value| value == 0.0), "the edited frame's underline was reset");
+            assert_eq!(after[split..], shown_underline[split..], "the moved text keeps its underline");
+        } else {
+            assert_eq!(story_frame(&app, a).para_at(0).space_before, 0.0, "the edited paragraph's spacing was reset");
+            assert_eq!(second_spacing(&app), Some(8.0), "the moved paragraph keeps its spacing");
+        }
         assert!(!app.session.in_interaction(), "{panel}: the size preview was kept");
         assert!(app.session.active().unwrap().undo_group.is_none());
         app.run("edit.undo", json!({})).unwrap();
-        assert_eq!(story_bytes(&app, &[a, b, c], |s| s.size), shown_sizes, "{panel}: the first Undo leaves the preview's size");
-        assert_eq!(app.session.active().unwrap().doc, before_reset, "{panel}: the first Undo restores formatting");
+        assert_eq!(app.session.active().unwrap().doc, before_reset, "{panel}: the first Undo leaves the preview's size and restores formatting");
         app.run("edit.undo", json!({})).unwrap();
-        assert_eq!(story_bytes(&app, &[a, b, c], |s| s.size), original_sizes, "{panel}: the second Undo restores the original size");
+        assert_eq!(app.session.active().unwrap().doc, original, "{panel}: the second Undo restores the original size");
     }
+}
+
+#[test]
+fn reset_panels_keep_a_font_family_wheel_as_a_separate_undo_step() {
+    for panel in ["character", "paragraph"] {
+        let (mut app, a) = formatted_text_for_font_reset();
+        let original = app.session.active().unwrap().doc.clone();
+        let steps = undo_steps(&app);
+        let wheel = craft::behavior::GestureId::new(2);
+        font_menu::apply_family(&mut app, EditEvent::begin(wheel, Mixed::Same("Inter".into()), "Font".into(), None), None);
+        font_menu::apply_family(&mut app, EditEvent::update(wheel, "Source Serif 4".into()), None);
+        assert_eq!(story_frame(&app, a).first_style().font_family, "Source Serif 4");
+        assert_eq!(undo_steps(&app), steps, "{panel}: the wheel is still previewing");
+        let font = app.session.active().unwrap().doc.clone();
+
+        app.run(&format!("ui.{panel}.reset"), json!({})).unwrap();
+        assert_eq!(undo_steps(&app), steps + 2, "{panel}: the font and reset have separate undo steps");
+        assert!(!app.session.in_interaction());
+        let reset = app.session.active().unwrap().doc.clone();
+        font_menu::apply_family(&mut app, EditEvent::update(wheel, "Inter".into()), None);
+        font_menu::apply_family(&mut app, EditEvent::commit(wheel, Mixed::Same("Inter".into()), "Inter".into()), None);
+        assert_eq!(app.session.active().unwrap().doc, reset, "{panel}: later wheel events leave the reset in place");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(app.session.active().unwrap().doc, font, "{panel}: the first Undo restores pre-reset formatting");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(app.session.active().unwrap().doc, original, "{panel}: the second Undo restores the original font");
+    }
+}
+
+#[test]
+fn reset_panels_cancel_a_font_hover_preview() {
+    use craft::behavior::Preview;
+
+    for panel in ["character", "paragraph"] {
+        let (mut app, a) = formatted_text_for_font_reset();
+        let original = app.session.active().unwrap().doc.clone();
+        let steps = undo_steps(&app);
+        let owner = egui::Id::unique("font hover");
+        font_menu::apply_preview(&mut app, owner, Preview::Shows("Source Serif 4".into()), None);
+        assert_eq!(story_frame(&app, a).first_style().font_family, "Source Serif 4");
+
+        app.run(&format!("ui.{panel}.reset"), json!({})).unwrap();
+        assert_eq!(story_frame(&app, a).first_style().font_family, "Inter", "{panel}: the hover font was discarded");
+        assert_eq!(undo_steps(&app), steps + 1, "{panel}: only reset adds an undo step");
+        assert!(!app.session.in_interaction());
+        font_menu::apply_preview(&mut app, owner, Preview::Ended, None);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(app.session.active().unwrap().doc, original, "{panel}: Undo restores the document before the hover");
+    }
+}
+
+fn formatted_text_for_font_reset() -> (VectorcraftApp, u64) {
+    let (mut app, a, _, _) = three_frame_story(60);
+    app.run("text.setRangeStyle", json!({"id": a, "font": "Inter"})).unwrap();
+    app.run("text.setFormat", json!({"id": a, "underline": true, "spaceBefore": 8})).unwrap();
+    edit_range(&mut app, a, 0, 3);
+    (app, a)
 }
 
 #[test]
@@ -1905,6 +1980,75 @@ fn reset_panels_reject_missing_type_without_an_undo_step() {
         assert!(state.undo_group.is_none(), "{command}: no group opened");
         assert_eq!(state.history.undo.len(), steps, "{command}: no step recorded");
     }
+}
+
+#[test]
+fn a_text_edit_does_not_keep_a_font_wheel_preview_replaced_by_another_write() {
+    let (mut app, a, _, _) = three_frame_story(60);
+    edit_range(&mut app, a, 0, 3);
+    let before = app.session.active().unwrap().doc.clone();
+    let steps = undo_steps(&app);
+    let wheel = craft::behavior::GestureId::new(2);
+    let original_family = font_field_style(&app).unwrap().font_family;
+    font_menu::apply_family(&mut app, EditEvent::begin(wheel, Mixed::Same(original_family), "Font".into(), None), None);
+    font_menu::apply_family(&mut app, EditEvent::update(wheel, "Source Serif 4".into()), None);
+    app.session.preview("text.setRangeStyle", &json!({"id": a, "start": 0, "end": 3, "tracking": 100})).unwrap();
+
+    text_editing_kept(&mut app).unwrap();
+    assert!(app.session.in_interaction(), "the wheel no longer owns the last preview");
+    assert_eq!(undo_steps(&app), steps);
+    app.session.cancel_interaction().unwrap();
+    assert_eq!(app.session.active().unwrap().doc, before);
+}
+
+#[test]
+fn text_edit_preparation_leaves_a_preview_that_replaced_a_font_hover_open() {
+    let (mut app, a) = formatted_text_for_font_reset();
+    let original = app.session.active().unwrap().doc.clone();
+    let steps = undo_steps(&app);
+    let owner = egui::Id::unique("font hover");
+    font_menu::apply_preview(&mut app, owner, craft::behavior::Preview::Shows("Source Serif 4".into()), None);
+    assert_eq!(story_frame(&app, a).first_style().font_family, "Source Serif 4");
+    app.session.preview("text.setRangeStyle", &json!({"id": a, "start": 0, "end": 3, "tracking": 100})).unwrap();
+    let replacement = app.session.active().unwrap().doc.clone();
+    assert_ne!(replacement, original);
+
+    text_editing_kept(&mut app).unwrap();
+    assert!(app.session.in_interaction(), "text edit preparation leaves the replacement interaction open");
+    assert_eq!(app.session.active().unwrap().doc, replacement);
+    assert_eq!(undo_steps(&app), steps);
+    app.session.cancel_interaction().unwrap();
+    assert_eq!(app.session.active().unwrap().doc, original);
+}
+
+#[test]
+fn canceling_a_font_wheel_leaves_its_replacement_preview_open() {
+    use craft::behavior::Preview;
+
+    let (mut app, a) = formatted_text_for_font_reset();
+    let original = app.session.active().unwrap().doc.clone();
+    let wheel = craft::behavior::GestureId::new(2);
+    let steps = undo_steps(&app);
+    let picker = egui::Id::unique("font hover");
+    font_menu::apply_preview(&mut app, picker, Preview::Shows("Source Sans 3".into()), None);
+    font_menu::apply_family(&mut app, EditEvent::begin(wheel, Mixed::Same("Inter".into()), "Font".into(), None), None);
+    font_menu::apply_family(&mut app, EditEvent::update(wheel, "Source Serif 4".into()), None);
+    font_menu::apply_preview(&mut app, picker, Preview::Ended, None);
+    assert_eq!(story_frame(&app, a).first_style().font_family, "Source Serif 4");
+    font_menu::apply_family(&mut app, EditEvent::cancel(wheel, CancelReason::Escape, None), None);
+    assert!(!app.session.in_interaction(), "cancel rolls back the wheel's own preview");
+    assert_eq!(app.session.active().unwrap().doc, original);
+
+    let wheel = wheel.next();
+    font_menu::apply_family(&mut app, EditEvent::begin(wheel, Mixed::Same("Inter".into()), "Font".into(), None), None);
+    font_menu::apply_family(&mut app, EditEvent::update(wheel, "Source Serif 4".into()), None);
+    app.session.preview("text.setRangeStyle", &json!({"id": a, "start": 0, "end": 3, "tracking": 100})).unwrap();
+    let replacement = app.session.active().unwrap().doc.clone();
+
+    font_menu::apply_family(&mut app, EditEvent::cancel(wheel, CancelReason::Escape, None), None);
+    assert!(app.session.in_interaction(), "the wheel no longer owns the last preview");
+    assert_eq!(app.session.active().unwrap().doc, replacement);
+    assert_eq!(undo_steps(&app), steps);
 }
 
 /// A character toggle keeps the size preview before applying to the selected characters.

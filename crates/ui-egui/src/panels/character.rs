@@ -41,7 +41,7 @@ use vectorcraft_tools::{Mods, ToolKey};
 // PLAN: assumed crate::edits::{apply_event, EditPath} (wg.A16, widgets-w13).
 use super::Live;
 use crate::VectorcraftApp;
-use crate::edits::{EditPath, apply_event, end_preview, removed_preview_may_commit, settle_open_preview, settle_other_preview};
+use crate::edits::{EditPath, apply_event, commit_panel_preview, end_preview, removed_preview_may_commit, settle_open_preview, settle_other_preview};
 use crate::font_menu;
 
 /// The stored character style: the selected range's (or the caret's) while the Type
@@ -960,19 +960,34 @@ fn editing_in(app: &VectorcraftApp, doc: &vectorcraft_doc::Document) -> Option<(
     Some((id, g("start"), g("end")))
 }
 
-/// [`text_editing`] for an edit, after keeping typing and any other field's preview as separate undo steps.
-/// The selection and the edit use the same text. A failure appears in the status bar and stops the edit.
+/// [`text_editing`] for an edit, after keeping typing and an owned text-field preview as separate undo
+/// steps. A font hover is dismissed. A failure appears in the status bar and stops the edit.
 pub(crate) fn text_editing_kept(app: &mut VectorcraftApp) -> Result<Option<(NodeId, usize, usize)>, String> {
     try_end_typing(app)?;
-    if !app.text_preview && app.session.active().and_then(gesture_base).is_some() {
-        let kept = app.session.commit_interaction().map_err(|e| e.to_string());
+    if app.text_preview {
+        return Ok(text_editing(app));
+    }
+    font_menu::dismiss_preview(app);
+    let gesture = text_field_preview_gesture(app);
+    if gesture.is_some() || app.session.active().and_then(gesture_base).is_some() {
+        let kept = commit_panel_preview(app, gesture).map_err(|e| e.to_string());
         app.sync_views();
-        if let Err(e) = kept {
-            app.status(e.clone());
-            return Err(e);
+        match kept {
+            Ok(Some(pick)) => pick.apply(app),
+            Ok(None) => {}
+            Err(e) => {
+                app.status(e.clone());
+                return Err(e);
+            }
         }
     }
     Ok(text_editing(app))
+}
+
+/// The Font Family wheel or Tabs X gesture that owns the last write to the open interaction.
+fn text_field_preview_gesture(app: &VectorcraftApp) -> Option<craft::behavior::GestureId> {
+    let is_font = app.session.active()?.interaction.as_ref()?.label == font_menu::PREVIEW_LABEL;
+    if is_font { app.edit_previews.keys().copied().find(|&id| removed_preview_may_commit(app, id)) } else { super::tabs::owned_position_gesture(app) }
 }
 
 /// The frames of the threaded story whose whole text the Type tool has selected after Select All,
@@ -2374,7 +2389,7 @@ fn fractional_widths_on(app: &VectorcraftApp) -> bool {
 /// Kashidas on, the Default digits, Adjust Horizontal and Vertical Diacritic Position 0 and the Em Box
 /// font height reference, whether or not Show East Asian
 /// Options, Show Indic Options and Show Font Height Options are on. Area type with Dynamic Text
-/// (Block) on keeps its frame's Line Gap. Keep typing and any field preview before grouping the
+/// (Block) on keeps its frame's Line Gap. Keep typing and the active text-field edit before grouping the
 /// reset. Inside an undo group that is already open, the reset is part of that group's step.
 fn reset_panel(app: &mut VectorcraftApp) -> Result<(), String> {
     text_editing_kept(app)?;

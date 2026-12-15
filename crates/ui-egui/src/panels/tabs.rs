@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 
-use craft::behavior::{CancelReason, EditEvent, GestureId, PointerButton};
+use craft::behavior::{CancelReason, EditEvent, EditEvents, GestureId, PointerButton};
 use craft::keymap::CommandRef;
 use craft::text::ui::DocUnit;
 use craft::text::ui::ruler::{RulerItem, RulerValues, TabAlign as RulerAlign, TabLeader, TabStop as RulerStop, TextRuler};
@@ -15,7 +15,7 @@ use craft::theme::variant::Tone;
 use craft::ui::buttons::{Button, ToggleButton};
 use craft::ui::canvas::CanvasSpace;
 use craft::ui::canvas_controls::{SmartGuides, SmartLine};
-use craft::ui::contract::{Bind, EditResponse, Props as _, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
 use craft::ui::form::Field;
 use craft::ui::layout::RowAlign;
 use craft::ui::layout_components::Row;
@@ -32,7 +32,7 @@ use vectorcraft_doc::{Document, Node, NodeId, NodeKind, ParaStyle, TabAlign, Tab
 use super::Live;
 use crate::VectorcraftApp;
 use crate::canvas::rulers::{general_lengths, unit_kind};
-use crate::edits::apply_number_event;
+use crate::edits::{apply_number_event, removed_preview_may_commit};
 
 /// Each alignment button's symbol. The interface fonts have a glyph for every character of these.
 const ALIGNS: [(TabAlign, &str); 4] = [(TabAlign::Left, "⇥"), (TabAlign::Center, "↔"), (TabAlign::Right, "⇤"), (TabAlign::Decimal, ".⇥")];
@@ -857,7 +857,39 @@ struct PositionEdit {
     target: egui::IdSalt,
     /// The component target before this gesture rolled back its own preview.
     key: egui::IdSalt,
+    /// The visible paragraph after reflow, when the starting range is no longer available.
+    shown_target: egui::IdSalt,
     shown: ParaStyle,
+}
+
+/// The visible paragraph whose stop indices a pending pick can use.
+fn shown_stop_target(app: &VectorcraftApp, node: &Node) -> egui::IdSalt {
+    let document = app.session.active().map(|st| (st.uid, st.reverts, st.history_restores, st.rollbacks));
+    let paragraph = match &node.kind {
+        NodeKind::Text(text) => shown_paragraph(app, text),
+        _ => 0,
+    };
+    egui::IdSalt::new((document, node.id, paragraph))
+}
+
+/// A moved stop's index and the visible paragraph and stop list it belongs to.
+pub(crate) struct PositionPick {
+    at: usize,
+    target: egui::IdSalt,
+    stops: Vec<TabStop>,
+}
+
+impl PositionPick {
+    pub(crate) fn apply(self, app: &mut VectorcraftApp) {
+        app.ui.tabs_panel.stop = self.at;
+    }
+
+    /// A canvas press can select a different text or move the Type insertion point.
+    pub(crate) fn apply_if_shown(self, app: &mut VectorcraftApp) {
+        if current_para(app).is_some_and(|(node, para, _)| shown_stop_target(app, &node) == self.target && para.tabs == self.stops) {
+            self.apply(app);
+        }
+    }
 }
 
 /// What the X field's next value moves, with the Type tool's typing kept first. `None` with no text,
@@ -931,11 +963,21 @@ fn preview_position(app: &mut VectorcraftApp, start: &PositionStart, value: f64,
 
 /// Applies the X field's edits: the text shows each value of a scrub, a wheel run and typing as it
 /// comes, and the gesture is one undo step. The moved stop is picked when the edit ends.
-fn apply_position(app: &mut VectorcraftApp, edit: &EditResponse<Option<f64>>) {
-    for event in &edit.events {
-        let open = app.ui.tabs_panel.edit.take().filter(|open| event.id() == Some(open.id));
-        let cleared_own = matches!(event, EditEvent::Update { id, value: None, .. }
-            if app.edit_previews.get(id).is_some_and(|preview| crate::edits::is_open(preview, app)));
+fn apply_position(app: &mut VectorcraftApp, events: &EditEvents<Option<f64>>) {
+    settle_closed_position(app);
+    for event in events {
+        let open = match event.id() {
+            Some(id) if position_gesture(app) == Some(id) => app.ui.tabs_panel.edit.take(),
+            _ => None,
+        };
+        let owned = event.id().is_some_and(|id| removed_preview_may_commit(app, id));
+        let picked = match event {
+            EditEvent::Cancel { reason, .. } if owned && (reason.document_moved() || *reason == CancelReason::Removed) => {
+                open.as_ref().and_then(|edit| position_pick(app, edit, true))
+            }
+            _ => None,
+        };
+        let cleared_own = owned && matches!(event, EditEvent::Update { value: None, .. });
         let mut start = open.as_ref().map(|open| open.start.clone());
         let mut at = None;
         let mut applied = false;
@@ -951,7 +993,8 @@ fn apply_position(app: &mut VectorcraftApp, edit: &EditResponse<Option<f64>>) {
                 if let (Some(start), Some((node, shown, _))) = (start, current_para(app)) {
                     let target = position_paragraph(app, &node);
                     let key = open.as_ref().map_or(target, |open| open.key);
-                    app.ui.tabs_panel.edit = Some(PositionEdit { id: *id, start, value: Some(*value), at, target, key, shown });
+                    let shown_target = shown_stop_target(app, &node);
+                    app.ui.tabs_panel.edit = Some(PositionEdit { id: *id, start, value: Some(*value), at, target, key, shown_target, shown });
                 }
             }
             EditEvent::Update { value: None, .. } if cleared_own => {
@@ -964,32 +1007,69 @@ fn apply_position(app: &mut VectorcraftApp, edit: &EditResponse<Option<f64>>) {
                     app.ui.tabs_panel.edit = Some(open);
                 }
             }
-            EditEvent::Cancel { reason, .. } if reason.document_moved() || *reason == CancelReason::Removed => {
-                app.ui.tabs_panel.edit = open;
-                settle_position(app);
-            }
             _ => {}
+        }
+        if let Some(pick) = picked
+            && !app.session.in_interaction()
+        {
+            pick.apply(app);
         }
     }
 }
 
-/// Ends the X field's edit in progress where its preview stays: the moved stop is picked while the
-/// panel shows it in the paragraph of the edit.
-fn settle_position(app: &mut VectorcraftApp) {
-    let Some(PositionEdit { at: Some(at), target, shown, .. }) = app.ui.tabs_panel.edit.take() else { return };
-    let Some((node, para, _)) = current_para(app) else { return };
-    let position = |para: &ParaStyle| para.tabs.get(at).map(|s| s.position);
-    if position_paragraph(app, &node) == target && position(&para).is_some() && position(&para) == position(&shown) {
-        app.ui.tabs_panel.stop = at;
+/// Finds the moved stop in the list left by the preview. An open preview retains its starting
+/// range for the target check. After a commit, compare the visible paragraph after reflow.
+fn position_pick(app: &VectorcraftApp, edit: &PositionEdit, owned: bool) -> Option<PositionPick> {
+    let at = edit.at?;
+    let (node, para, _) = current_para(app)?;
+    let target = shown_stop_target(app, &node);
+    let same_target = if owned { position_paragraph(app, &node) == edit.target } else { target == edit.shown_target };
+    (same_target && para.tabs == edit.shown.tabs && at < para.tabs.len()).then_some(PositionPick { at, target, stops: para.tabs })
+}
+
+/// Reads the stop to pick before committing a gesture's interaction.
+pub(crate) fn owned_position_pick(app: &VectorcraftApp, id: GestureId) -> Option<PositionPick> {
+    let edit = app.ui.tabs_panel.edit.as_ref().filter(|edit| edit.id == id)?;
+    position_pick(app, edit, true)
+}
+
+/// Ends the gesture's X edit.
+pub(crate) fn finish_position(app: &mut VectorcraftApp, id: GestureId) {
+    if position_gesture(app) == Some(id) {
+        app.ui.tabs_panel.edit = None;
     }
 }
 
-/// Ends the X field's edit when its gesture is one of `removed`, the gestures whose component went
-/// away while they ran.
+/// Clears the removed X field's edit. The pick follows a preview that will commit or whose stop
+/// list is still shown after another command committed it.
 pub(crate) fn end_removed_position(app: &mut VectorcraftApp, removed: &[GestureId]) {
-    if app.ui.tabs_panel.edit.as_ref().is_some_and(|edit| removed.contains(&edit.id)) {
-        settle_position(app);
+    if let Some(edit) = app.ui.tabs_panel.edit.as_ref().filter(|edit| removed.contains(&edit.id)) {
+        let owned = removed_preview_may_commit(app, edit.id);
+        let committed = !app.session.in_interaction() && app.edit_previews.contains_key(&edit.id);
+        if (owned || committed)
+            && let Some(pick) = position_pick(app, edit, owned)
+        {
+            pick.apply(app);
+        }
+        app.ui.tabs_panel.edit = None;
     }
+}
+
+/// Settles a preview ended by another command before a late field event can apply again.
+fn settle_closed_position(app: &mut VectorcraftApp) {
+    if let Some(id) = position_gesture(app).filter(|id| app.edit_previews.get(id).is_some_and(|open| !crate::edits::is_open(open, app))) {
+        crate::edits::settle_open_preview(app, id);
+    }
+}
+
+/// The active X field gesture.
+fn position_gesture(app: &VectorcraftApp) -> Option<GestureId> {
+    app.ui.tabs_panel.edit.as_ref().map(|edit| edit.id)
+}
+
+/// The X field gesture that owns the interaction and its last preview write.
+pub(crate) fn owned_position_gesture(app: &VectorcraftApp) -> Option<GestureId> {
+    position_gesture(app).filter(|&id| removed_preview_may_commit(app, id))
 }
 
 /// The Tabs panel. Every edit's value comes from a component's events, and a component reports
@@ -1064,7 +1144,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .show(ui, |ui, _| NumberField::length(label, Bind::given(position), lengths).range(0.0..=MAX_STOP).edit_target(position_target).show(ui))
         .inner;
     if let Some(out) = field {
-        apply_position(app, &out.edit);
+        apply_position(app, &out.edit.events);
     }
 
     let on_stop = marker.is_none() && stop < stops.len();
