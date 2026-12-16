@@ -82,7 +82,7 @@ fn quadratic(path: &BezPath) -> Result<BezPath, String> {
         return Err(invalid.into());
     }
     validate_coordinates(&out)?;
-    if out.area() == 0. {
+    if out.area() == 0. && !has_fill(&out)? {
         return Err("Remove stray points and collapsed contours.".into());
     }
     Ok(out)
@@ -92,7 +92,53 @@ pub(crate) fn outline(path: &BezPath) -> Result<SimpleGlyph, String> {
     checked_glyph(SimpleGlyph::from_bezpath(&quadratic(path)?).map_err(|e| format!("Invalid outline: {e:?}"))?)
 }
 
+pub(crate) fn translate_glyph(mut glyph: SimpleGlyph, delta: i32) -> Result<SimpleGlyph, String> {
+    if delta != 0 {
+        let left = i32::from(glyph.bbox.x_min) + delta;
+        let right = i32::from(glyph.bbox.x_max) + delta;
+        if !(-16000..=16000).contains(&left) || !(-16000..=16000).contains(&right) {
+            return Err("Keep outlines within 16,000 units of the origin.".into());
+        }
+        for contour in &mut glyph.contours {
+            let mut points = Vec::from(std::mem::take(contour));
+            for point in &mut points {
+                point.x = (i32::from(point.x) + delta) as i16;
+            }
+            *contour = points.into();
+        }
+        glyph.bbox.x_min = left as i16;
+        glyph.bbox.x_max = right as i16;
+    }
+    Ok(glyph)
+}
+
+pub(crate) fn bearing_translation(glyph: &SimpleGlyph, bearing: i16) -> i32 {
+    i32::from(bearing) - i32::from(glyph.bbox.x_min)
+}
+
 pub(crate) fn masters(sources: &[&BezPath]) -> Result<Vec<SimpleGlyph>, String> {
+    converted_masters(sources)?.into_iter().map(checked_glyph).collect()
+}
+
+pub(crate) fn master_outline(sources: &[&BezPath], index: usize) -> Result<SimpleGlyph, String> {
+    let glyph = converted_masters(sources)?.into_iter().nth(index).ok_or("Missing weight outline.")?;
+    checked_glyph(glyph)
+}
+
+pub(crate) fn matching_master_winding(base: &BezPath, master: &BezPath) -> bool {
+    !base.subpaths().zip(master.subpaths()).any(|(a, b)| a.area() * b.area() <= 0.)
+}
+
+pub(crate) fn selected_master_outlines(sources: &[&BezPath], include: impl Fn(usize) -> bool) -> Result<Vec<(usize, SimpleGlyph)>, String> {
+    converted_masters(sources)?
+        .into_iter()
+        .enumerate()
+        .filter(|(index, _)| include(*index))
+        .map(|(index, glyph)| checked_glyph(glyph).map(|glyph| (index, glyph)))
+        .collect()
+}
+
+fn converted_masters(sources: &[&BezPath]) -> Result<Vec<SimpleGlyph>, String> {
     let invalid = "Match contour counts, point order and curve types for all weight masters.";
     let first = sources.first().ok_or(invalid)?;
     for source in sources {
@@ -135,7 +181,7 @@ pub(crate) fn masters(sources: &[&BezPath]) -> Result<Vec<SimpleGlyph>, String> 
         }
     }
     let paths = paths.iter().map(quadratic).collect::<Result<Vec<_>, _>>()?;
-    SimpleGlyph::interpolatable_glyphs_from_bezpaths(&paths).map_err(|_| invalid)?.into_iter().map(checked_glyph).collect()
+    SimpleGlyph::interpolatable_glyphs_from_bezpaths(&paths).map_err(|_| invalid.into())
 }
 
 fn checked_glyph(glyph: SimpleGlyph) -> Result<SimpleGlyph, String> {
@@ -152,11 +198,16 @@ fn checked_glyph(glyph: SimpleGlyph) -> Result<SimpleGlyph, String> {
 }
 
 fn has_rounded_fill(glyph: &SimpleGlyph) -> Result<bool, String> {
+    let Some(path) = glyph_path(glyph) else { return Ok(false) };
+    has_fill(&path)
+}
+
+pub(crate) fn glyph_path(glyph: &SimpleGlyph) -> Option<BezPath> {
     use craft_geom::Point;
     let mut path = BezPath::new();
     for contour in &glyph.contours {
         let points: Vec<_> = contour.iter().map(|p| (Point::new(f64::from(p.x), f64::from(p.y)), p.on_curve)).collect();
-        let Some(&(first, on)) = points.first() else { return Ok(false) };
+        let &(first, on) = points.first()?;
         let (last, end_on) = points[points.len() - 1];
         path.move_to(if on {
             first
@@ -177,7 +228,7 @@ fn has_rounded_fill(glyph: &SimpleGlyph) -> Result<bool, String> {
         }
         path.close_path();
     }
-    has_fill(&path)
+    Some(path)
 }
 
 pub(crate) fn has_fill(path: &BezPath) -> Result<bool, String> {
@@ -325,9 +376,13 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     let mut points = 8;
     let mut contours = 2;
     let mut right = 600 - bounds.x_max;
+    let mut cff_glyphs = Vec::new();
     for (&ch, (path, width)) in letters.iter() {
+        let offset = letters.plan.bearing_offset(ch);
         let bbox = if cff {
-            crate::font_formats::cubic_bounds(path).map_err(|e| format!("{e}\n{ch}"))?
+            let (bbox, program) = crate::font_formats::cff_glyph(path, *width, offset).map_err(|e| format!("{e}\n{ch}"))?;
+            cff_glyphs.push((ch, program));
+            bbox
         } else {
             let g = crate::font_opentype::base_outline(letters, ch).map_err(|e| format!("{e}\n{ch}"))?;
             points = points.max(g.contours.iter().map(|c| c.len()).sum::<usize>());
@@ -475,7 +530,8 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
         .map_err(|e| e.to_string())?;
     if cff {
         font.add_table(&Maxp::new(count)).map_err(|e| e.to_string())?;
-        font.add_raw(Tag::new(b"CFF "), crate::font_formats::cff_data(letters, family, [bounds.x_min, bounds.y_min, bounds.x_max, bounds.y_max])?);
+        let bbox = [bounds.x_min, bounds.y_min, bounds.x_max, bounds.y_max];
+        font.add_raw(Tag::new(b"CFF "), crate::font_formats::cff_data(cff_glyphs, family, bbox, letters)?);
     } else {
         font.add_table(&maxp).and_then(|f| f.add_table(&glyf)).and_then(|f| f.add_table(&loca)).map_err(|e| e.to_string())?;
     }

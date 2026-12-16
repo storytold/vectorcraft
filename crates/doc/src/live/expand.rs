@@ -140,7 +140,12 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Node {
                 *c = Arc::new(map_node(c, w));
             }
         }
-        NodeKind::Mesh(m) => m.map(w.f),
+        NodeKind::Mesh(m) => {
+            m.map(w.f);
+            if let Some(extras) = out.extras_if_any() {
+                extras.mesh_grid = None;
+            }
+        }
         NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {
             if let Some(d) = &deeper {
                 // The type's outlines in its art are type (an envelope inside the envelope, #6644).
