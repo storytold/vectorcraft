@@ -45,6 +45,10 @@ fn unread_text_with(name: &str, why: Unread, translate: impl FnOnce(&str) -> Str
 pub(crate) struct UnreadFiles(Vec<String>);
 
 impl UnreadFiles {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub(crate) fn push(&mut self, name: &str, why: Unread) {
         self.0.push(unread_text(name, why));
     }

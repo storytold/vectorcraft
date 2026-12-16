@@ -53,6 +53,12 @@ struct Pasted {
     ctx: Option<egui::Context>,
 }
 
+impl Pasted {
+    fn has_pending(&self) -> bool {
+        self.flavour.is_some() || !self.unread.is_empty()
+    }
+}
+
 const CANVAS_ID: &str = "vectorcraft_canvas";
 const LOADING_ID: &str = "vectorcraft_loading";
 
@@ -375,6 +381,30 @@ mod paste_tests {
         assert_eq!(flavour.data, [1, 2, 3]);
         assert!(pasted.flavour.is_none());
     }
+
+    #[test]
+    fn test_exit_wakes_one_normal_ui_pass_for_retained_host_paste() {
+        let mut pasted =
+            Pasted { flavour: Some((Flavour { mime: "image/svg+xml", data: vec![1, 2, 3] }, egui::Modifiers::NONE)), ..Default::default() };
+        pasted.unread.push("unread.pdf", crate::read_budget::Unread::NoSize);
+
+        let began_gated = true;
+        assert!(take_pending_paste(&mut pasted, !began_gated).0.is_none());
+        assert!(pasted.has_pending(), "the accepted paste remains queued during Test");
+
+        assert!(should_wake_pending_paste(began_gated, false, &pasted), "the exit frame must schedule normal delivery");
+        assert!(!should_wake_pending_paste(false, false, &pasted), "normal frames do not request redundant paints");
+
+        let (delivered, mut unread) = take_pending_paste(&mut pasted, true);
+        let Some((flavour, _)) = delivered else { panic!("the follow-up normal UI pass consumes the accepted paste") };
+        assert_eq!(flavour.data, [1, 2, 3]);
+        assert!(unread.take_text().is_some(), "retained unread-file feedback is delivered with the paste");
+        assert!(!should_wake_pending_paste(true, false, &pasted), "consumed work does not request another paint");
+    }
+}
+
+fn should_wake_pending_paste(gated_at_start: bool, gated_at_end: bool, pasted: &Pasted) -> bool {
+    gated_at_start && !gated_at_end && pasted.has_pending()
 }
 
 /// Report the loss of `canvas`'s WebGL context to `loss` (WebGPU devices report theirs through
@@ -569,6 +599,12 @@ impl eframe::App for WebShell {
                 app.status(text);
             }
             app.ui(ui);
+            if should_wake_pending_paste(!allow_paste, vectorcraft_ui_egui::shortcut_editor::hold_test_active(&ctx), &self.host.pasted.borrow()) {
+                // The pending paste was retained by the pre-app drain above. The shortcut dialog
+                // clears its host-input gate during app.ui; schedule one normal UI pass to deliver
+                // the accepted paste without waiting for unrelated browser input.
+                ctx.request_repaint();
+            }
             // The hosting page hears when unsaved changes appear or go away.
             if let Some(bridge) = &self.host.bridge {
                 bridge.report_dirty(app);
