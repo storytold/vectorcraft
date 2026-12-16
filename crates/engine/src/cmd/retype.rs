@@ -38,6 +38,7 @@ use vectorcraft_text::FontDb;
 use vectorcraft_text::retype::{GlyphMatch, MAX_NEAR_KEYS, NearKey, RetypeIndex, near_key};
 
 use super::edit::selected_roots;
+use super::textwrap::MAX_WRAP_WORK;
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_selected_path};
 
 /// At most this many shapes are compared.
@@ -996,11 +997,6 @@ fn rest_after_split(l: &Line, k: usize, system_layout: bool, budget: &mut usize,
     }
     Some(r)
 }
-
-/// Most units (anchors, subpaths and shapes) that Text Wrap objects may copy into the wrap shapes
-/// of the area type on the layers Retype changes
-/// ([`vectorcraft_doc::text::wrap_copy_units`]) when Retype checks how they flow new area type.
-const MAX_WRAP_WORK: usize = 2_000_000;
 
 #[cfg(not(test))]
 fn max_wrap_work() -> usize {
