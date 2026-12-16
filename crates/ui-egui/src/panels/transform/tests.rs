@@ -87,6 +87,8 @@ fn unfocused_artboard_and_guide_fields_take_the_wheel() {
         let at = p.rect(name).center();
         p.scroll_at(at, 40.0);
         assert_ne!(p.value(name), before, "wheel over artboard {name} changes it");
+        // Each wheel is its own gesture: let the one over X end before the next field takes the wheel.
+        p.end_wheel();
     }
     let settled = [p.value("X position"), p.value("Width")];
     p.scroll_at(egui::pos2(290.0, 1000.0), -40.0);
