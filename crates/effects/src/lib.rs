@@ -85,7 +85,10 @@ pub use group::{
     member_leaves, member_shapes, paints, pathfinder_children, pinned_container_appearance, shape_art, takes_pathfinder_options,
 };
 pub use lighting_presets::{LIGHTING_PRESETS, LightingPreset, lighting_preset_params, matching_lighting_preset};
-pub use live::{expand_live, expand_live_deep, expand_live_deep_mounted, expanded_live_group, outline_object, text_outliner};
+pub use live::{
+    expand_live, expand_live_deep, expand_live_deep_for_drawing, expand_live_deep_mounted, expand_live_for_drawing, expanded_live_group,
+    expanded_live_group_for_drawing, outline_object, text_outliner,
+};
 pub use marks::{CROP_MARKS, crop_marks_art, has_crop_marks};
 pub use params::{blend_mode_id, parse_blend_mode, takes_blend_mode};
 pub use pixel::{PIXEL_EFFECTS, PixelFx, PixelSpace};

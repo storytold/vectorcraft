@@ -511,6 +511,44 @@ fn expand_appearance_skips_a_hidden_envelope_in_a_blurred_group() {
     s.execute("effect.expandAppearance", &json!({"ids": [group]})).unwrap();
 }
 
+fn envelope_with_hidden_complex_stroke() -> (Session, u64) {
+    let (mut s, id) = filled_path_with_complex_stroke();
+    let sibling = translucent_rectangle(&mut s);
+    s.execute("select.set", &json!({"ids": [id.0, sibling]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    let envelope = s.execute("object.envelope.makeWithWarp", &json!({"style": "arch", "bend": 20})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.envelope.options", &json!({"distortAppearance": true})).unwrap();
+    s.edit("Hide the complex path", |d, _| {
+        d.node_mut(id).unwrap().visible = false;
+        Ok(())
+    })
+    .unwrap();
+    (s, envelope)
+}
+
+/// Expand Appearance makes an image of a blurred envelope with a hidden stroke that cannot be outlined.
+#[test]
+fn expand_appearance_skips_hidden_members_of_a_visible_envelope() {
+    let (mut s, envelope) = envelope_with_hidden_complex_stroke();
+    s.execute("effect.apply", &json!({"ids": [envelope], "effect": "blur.gaussian", "item": null, "params": {"radius": 3}})).unwrap();
+
+    s.execute("effect.expandAppearance", &json!({"ids": [envelope]})).unwrap();
+    assert!(matches!(s.doc().unwrap().doc.node(NodeId(envelope)).unwrap().kind, NodeKind::Image(_)));
+}
+
+/// Expand Appearance makes an image of a blurred group containing an envelope with a hidden stroke that cannot be outlined.
+#[test]
+fn expand_appearance_skips_hidden_members_of_an_envelope_in_a_blurred_group() {
+    let (mut s, envelope) = envelope_with_hidden_complex_stroke();
+    let sibling = translucent_rectangle(&mut s);
+    s.execute("select.set", &json!({"ids": [envelope, sibling]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("effect.apply", &json!({"ids": [group], "effect": "blur.gaussian", "item": null, "params": {"radius": 3}})).unwrap();
+
+    s.execute("effect.expandAppearance", &json!({"ids": [group]})).unwrap();
+    assert!(matches!(s.doc().unwrap().doc.node(NodeId(group)).unwrap().kind, NodeKind::Image(_)));
+}
+
 #[test]
 fn expand_appearance_refuses_incomplete_pattern_renders() {
     for (effect, params) in [("blur.gaussian", json!({"radius": 3})), ("addon.color.halftone", json!({"frequency": 6, "clip": false}))] {

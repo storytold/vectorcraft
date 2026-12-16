@@ -10356,6 +10356,8 @@ raster effects do not show it, and the result also carries the `warning` that Fl
 Expand Appearance skips an object for stroke complexity when a missing brush requires an outline that fails,
 or when a live Outline Stroke effect fails while baking geometry, converting an adjusted symbol instance to art,
 sampling Vector Halftone, or rendering a raster effect. An ordinary complex stroke stays live during vector expansion.
+When Expand Appearance renders a raster effect on or around a Distort Appearance envelope, it checks the strokes
+that the envelope draws. Visible blend steps can use strokes from hidden keys.
 If other objects expand, the result includes
 "Expand Appearance left some objects as they were because a stroke is too complex to outline"
 along with any other warnings. Otherwise the command fails with
