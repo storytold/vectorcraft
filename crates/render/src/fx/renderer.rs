@@ -1,3 +1,5 @@
+use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
+
 use super::bounds::{cull_bounds, dotted, drawn_bounds, drawn_box, effected_path_carrying, node_bezpath, rasterize_stage};
 use super::entries::{Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, Kept, KeptImage, Made, Reads, Shadow, ShadowEntry};
 use super::pixels::FilterReach;
@@ -117,6 +119,9 @@ impl Renderer {
                 self.stats.moved += usize::from(e.moved);
                 self.stats.contour_fallbacks += e.contour_fallbacks;
                 crate::paint::add_decode_failures(e.failed);
+                if e.lobe_fallback {
+                    note_lobe_fallback();
+                }
                 if e.image_left_out {
                     self.image_left_out = self.image_left_out.map(|_| true);
                 }
@@ -186,7 +191,7 @@ impl Renderer {
                 let stills = crate::pattern::stills_in_draft();
                 #[cfg(test)]
                 note_silhouette();
-                self.inside_layer(|r| paint(r, &mut off, &shifted(&crop, dx, dy)));
+                let ((), lobe_fallback) = with_lobe_fallback(|| self.inside_layer(|r| paint(r, &mut off, &shifted(&crop, dx, dy))));
                 // A draft silhouette around a pattern tile kept at stored quality, or grey, is not
                 // what later drafts draw: its shadow is not kept for later frames.
                 let showed_still = crate::pattern::stills_in_draft() != stills;
@@ -252,6 +257,7 @@ impl Renderer {
                     inputs,
                     moved,
                     failed,
+                    lobe_fallback,
                     image_left_out,
                     contour_fallbacks,
                     stamp,
@@ -411,11 +417,17 @@ impl Renderer {
             let key = Arc::as_ptr(&o) as usize;
             let stamp = self.stamp;
             let e = match self.fx_geom.remove(&key) {
-                Some(e) if Arc::ptr_eq(&e.node, &o) => e,
+                Some(e) if Arc::ptr_eq(&e.node, &o) => {
+                    if e.lobe_fallback {
+                        note_lobe_fallback();
+                    }
+                    e
+                }
                 _ => {
-                    let (g, carry) = effected_path_carrying(f.symbols.document(), n, bp);
+                    let ((g, carry), lobe_fallback) = with_lobe_fallback(|| effected_path_carrying(f.symbols.document(), n, bp));
                     FxGeom {
                         g: Arc::new(g),
+                        lobe_fallback,
                         carried: carried(n, &carry),
                         items: vec![None; n.appearance.items.len()],
                         painted_bounds: None,
@@ -454,11 +466,15 @@ impl Renderer {
             && Arc::ptr_eq(&e.0, &owner)
         {
             e.3 = stamp;
+            if e.4 {
+                note_lobe_fallback();
+            }
             return Some((e.1.clone(), e.2.clone(), true));
         }
-        let (stage, maps) = rasterize_stage(f.symbols.document(), n)?;
+        let (stage, fallback) = with_lobe_fallback(|| rasterize_stage(f.symbols.document(), n));
+        let (stage, maps) = stage?;
         let (stage, maps): (Arc<Node>, Arc<[Affine]>) = (Arc::new(stage), maps.into());
-        self.fx_stages.insert(key, (owner, stage.clone(), maps.clone(), stamp));
+        self.fx_stages.insert(key, (owner, stage.clone(), maps.clone(), stamp, fallback));
         Some((stage, maps, true))
     }
 
@@ -627,23 +643,23 @@ impl Renderer {
             let source = f.unseparated.and_then(|doc| {
                 matches!(a.kind, NodeKind::SymbolInstance { .. }).then(|| f.unseparated_node(a.id).map(|source| (doc, source))).flatten()
             });
-            let made = match source {
+            let (made, fallback) = with_lobe_fallback(|| match source {
                 Some((doc, source)) => {
                     let symbols = doc.symbol_boxes().quick();
                     let original = self.make_fx_art(&symbols, &Arc::new(source.clone()));
                     crate::proof::generated_colors(doc, f.opts, &original)
                 }
                 None => crate::proof::generated_black(f.doc, proof, &art),
-            };
+            });
             if !Arc::ptr_eq(&made, &art) {
                 if let Some((_, bounds)) = self.three_d_bounds.remove(&(Arc::as_ptr(&art) as usize)) {
                     self.three_d_bounds.insert(Arc::as_ptr(&made) as usize, (Arc::downgrade(&made), bounds));
                 }
                 if cache
-                    && let Some((node, _, found)) =
+                    && let Some((node, _, found, original_fallback)) =
                         self.fx_arts.get(&key, self.stamp).filter(|entry| Arc::ptr_eq(&entry.0, a) && Arc::ptr_eq(&entry.1, &art)).cloned()
                 {
-                    self.fx_arts.insert(key, (node, made.clone(), found), crate::lru::node_bytes(&made), self.stamp);
+                    self.fx_arts.insert(key, (node, made.clone(), found, original_fallback || fallback), crate::lru::node_bytes(&made), self.stamp);
                 }
                 art = made;
             }
@@ -760,42 +776,57 @@ impl Renderer {
         let key = Arc::as_ptr(a) as usize;
         let mut kept = None;
         if cache
-            && let Some((node, art, found)) = self.fx_arts.get(&key, self.stamp)
+            && let Some((node, art, found, fallback)) = self.fx_arts.get(&key, self.stamp)
             && Arc::ptr_eq(node, a)
         {
             match found {
-                None => return art.clone(),
-                Some(was) => kept = Some((art.clone(), was.0)),
+                None => {
+                    if *fallback {
+                        note_lobe_fallback();
+                    }
+                    return art.clone();
+                }
+                Some(was) => kept = Some((art.clone(), was.0, *fallback)),
             }
         }
         let found = (kept.is_some() || (cache && (evaluates_live(a) || reads_outside(a)))).then(|| self.live_found(symbols, a));
-        if let Some((art, was)) = kept
+        if let Some((art, was, fallback)) = kept
             && found.as_ref().is_some_and(|f| f.0 == was)
         {
+            if fallback {
+                note_lobe_fallback();
+            }
             return art;
         }
         // Made to measure it ([`Self::measured_fx_art`]): taken out, and kept in `fx_arts` from now
         // on if made from what it reads now, else made again.
         let measured = self.measured.remove(&key).filter(|m| Arc::ptr_eq(&m.0, a)).map(|m| {
             self.measured_bytes = self.measured_bytes.saturating_sub(crate::lru::node_bytes(&m.1));
-            (m.1, m.2)
+            (m.1, m.2, m.3)
         });
         let stills = crate::pattern::stills_in_draft();
-        let art = match measured {
-            Some((art, was)) => {
+        let (art, fallback) = match measured {
+            Some((art, was, fallback)) => {
                 let now = match &found {
                     Some(f) => Some(f.0),
                     None => self.outside_key(symbols, a),
                 };
-                if was == now { art } else { self.make_fx_art(symbols, a) }
+                if was == now {
+                    if fallback {
+                        note_lobe_fallback();
+                    }
+                    (art, fallback)
+                } else {
+                    with_lobe_fallback(|| self.make_fx_art(symbols, a))
+                }
             }
-            None => self.make_fx_art(symbols, a),
+            None => with_lobe_fallback(|| self.make_fx_art(symbols, a)),
         };
         // Art made around a pattern tile kept at stored quality, or grey, in a draft (Vector
         // Halftone's dots) is not what later drafts make: it is not kept.
         if cache && crate::pattern::stills_in_draft() == stills {
             let bytes = crate::lru::node_bytes(&art);
-            self.fx_arts.insert(key, (a.clone(), art.clone(), found), bytes, self.stamp);
+            self.fx_arts.insert(key, (a.clone(), art.clone(), found, fallback), bytes, self.stamp);
         }
         art
     }
@@ -806,23 +837,30 @@ impl Renderer {
     /// place of what is drawn.
     pub(crate) fn measured_fx_art(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> Arc<Node> {
         let key = Arc::as_ptr(a) as usize;
-        if let Some((node, art, found)) = self.fx_arts.get(&key, self.stamp)
+        if let Some((node, art, found, fallback)) = self.fx_arts.get(&key, self.stamp)
             && Arc::ptr_eq(node, a)
         {
             let (art, was) = (art.clone(), found.as_ref().map(|f| f.0));
+            let fallback = *fallback;
             if was.is_none_or(|was| self.live_found(symbols, a).0 == was) {
+                if fallback {
+                    note_lobe_fallback();
+                }
                 return art;
             }
         }
         let now = self.outside_key(symbols, a);
-        if let Some((node, art, was)) = self.measured.get(&key)
+        if let Some((node, art, was, fallback)) = self.measured.get(&key)
             && Arc::ptr_eq(node, a)
             && *was == now
         {
+            if *fallback {
+                note_lobe_fallback();
+            }
             return art.clone();
         }
         let stills = crate::pattern::stills_in_draft();
-        let art = self.make_fx_art(symbols, a);
+        let (art, fallback) = with_lobe_fallback(|| self.make_fx_art(symbols, a));
         // Art held for an object before (made from what it read then) gives way.
         if let Some(old) = self.measured.remove(&key) {
             self.measured_bytes = self.measured_bytes.saturating_sub(crate::lru::node_bytes(&old.1));
@@ -832,7 +870,7 @@ impl Renderer {
         // pattern tile kept at stored quality in a draft is made again too ([`Self::fx_art`]).
         if self.measured_bytes + bytes <= self.measured_budget && crate::pattern::stills_in_draft() == stills {
             self.measured_bytes += bytes;
-            self.measured.insert(key, (a.clone(), art.clone(), now));
+            self.measured.insert(key, (a.clone(), art.clone(), now, fallback));
         }
         art
     }

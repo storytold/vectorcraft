@@ -14,6 +14,7 @@ mod font_design;
 pub mod font_export;
 mod font_formats;
 mod font_import;
+mod font_metadata;
 mod font_opentype;
 mod font_spacing;
 pub mod guard;
@@ -45,7 +46,9 @@ pub use cmd::flare::flare_settings;
 pub use cmd::gradient::{GradientEditPaints, GradientSelections, StopOwner};
 pub use cmd::graph::{GraphTypeSubject, calculated_axes as graph_calculated_axes, graph_type_subject, has_graph_selection};
 pub use cmd::params::{check_keys, check_params};
-pub use cmd::pathops::{HAIRLINE_SLIVER_WIDTH, HAIRLINE_SLIVER_WIDTH_RANGE, auto_simplify_level, can_outline_stroke};
+pub use cmd::pathops::{
+    HAIRLINE_SLIVER_WIDTH, HAIRLINE_SLIVER_WIDTH_RANGE, LOBE_FALLBACK_WARNING, TRIM_PARAM_COMMANDS, auto_simplify_level, can_outline_stroke,
+};
 pub use cmd::rasterfx::{export_pdf, flatten_raster_effects};
 pub use cmd::select::{path_fingerprint, storable_selection, stored_path_params, stored_path_step};
 pub use cmd::textwrap::TEXT_WRAP_OFFSET_RANGE;

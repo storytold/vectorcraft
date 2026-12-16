@@ -435,6 +435,43 @@ impl TextObject {
     pub fn char_fill_paint_outset(&self) -> f64 {
         self.transformed_outset(self.char_fill_outset())
     }
+    /// Returns the margin for outlined character strokes: the weights stretch with the type, and
+    /// the contour distances stay in document units.
+    fn outlined_char_stroke_outset(&self) -> f64 {
+        let [a, b, c, d, ..] = self.xf.as_coeffs();
+        let stretch = a.hypot(c).max(b.hypot(d));
+        self.runs
+            .iter()
+            .filter(|r| r.style.has_stroke())
+            .map(|r| r.style.stroke_weight_outset() * stretch + r.style.stroke.contour_outset())
+            .fold(0.0, f64::max)
+    }
+    /// Returns the horizontal and vertical margins of the character strokes of type drawn through
+    /// `h`, around the projection of its flat bounds. Under a transform that is not a similarity,
+    /// the canvas outlines the strokes in flat space and projects them with the glyphs, so a
+    /// projection that enlarges them widens the margins past [`Self::outlined_char_stroke_outset`].
+    /// Under a similarity, the margins are that outset. Contour distances stay in document units.
+    pub(crate) fn projected_char_stroke_outsets(&self, h: &craft_geom::Homography) -> Vec2 {
+        let margin = self.outlined_char_stroke_outset();
+        let start = Vec2::new(margin, margin);
+        let Some(flat) = self.bounds().filter(|_| !is_similarity(self.xf)) else { return start };
+        let Some(drawn) = h.map_rect_bbox(flat) else { return start };
+        let [a, b, c, d, ..] = self.xf.as_coeffs();
+        let (sx, sy) = (a.hypot(c), b.hypot(d));
+        self.runs.iter().filter(|r| r.style.has_stroke()).fold(start, |acc, r| {
+            let w = r.style.stroke_weight_outset();
+            let Some(reach) = h.map_rect_bbox(flat.inflate(w * sx, w * sy)) else { return acc };
+            let contour = r.style.stroke.contour_outset();
+            Vec2::new(
+                acc.x.max((drawn.x0 - reach.x0).max(reach.x1 - drawn.x1) + contour),
+                acc.y.max((drawn.y0 - reach.y0).max(reach.y1 - drawn.y1) + contour),
+            )
+        })
+    }
+    /// Returns the larger of the outlined stroke margin and the unscaled fill contour margin.
+    pub fn outlined_char_paint_outset(&self) -> f64 {
+        self.outlined_char_stroke_outset().max(self.char_fill_outset())
+    }
     /// How far character paint grows the visual bounds, in document space.
     pub fn char_paint_outset(&self) -> f64 {
         self.char_stroke_outset().max(self.char_fill_paint_outset())
@@ -785,4 +822,14 @@ fn scale_contour(paint: &mut crate::color::Paint, sx: f64, sy: f64) -> Result<bo
     }
     g.contour = Some(contour);
     Ok(true)
+}
+
+/// Does `xf` keep angles and scale every direction alike, without flattening? The canvas paints
+/// character strokes as strokes only under such a transform, and outlines them otherwise
+/// (`paint_type_piece` in the effects crate).
+fn is_similarity(xf: Affine) -> bool {
+    let [a, b, c, d, ..] = xf.as_coeffs();
+    let (x, y) = (a.hypot(b), c.hypot(d));
+    let tol = 1e-9 * x.max(y);
+    x.is_finite() && y.is_finite() && x > 0.0 && y > 0.0 && (x - y).abs() <= tol && (a * c + b * d).abs() <= tol * x.max(y)
 }

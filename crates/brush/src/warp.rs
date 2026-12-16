@@ -198,6 +198,30 @@ const FIT_SHARE: f64 = 0.25;
 /// Tolerance paths are flattened to before art is laid along them.
 const TRACK_TOL: f64 = 0.05;
 
+/// Whether closed subpaths have outer and inner pattern brush turns, respectively.
+pub fn closed_pattern_corners(bp: &BezPath) -> (bool, bool) {
+    let mut outer = false;
+    let mut inner = false;
+    for track in tracks(bp, TRACK_TOL).into_iter().filter(|track| track.closed && track.len() > 1e-9) {
+        for (index, _) in track.corner_positions() {
+            let (a, b) = track.in_out(index);
+            if turns_inside(a, b) {
+                inner = true;
+            } else {
+                outer = true;
+            }
+            if outer && inner {
+                return (outer, inner);
+            }
+        }
+    }
+    (outer, inner)
+}
+
+fn turns_inside(incoming: Vec2, outgoing: Vec2) -> bool {
+    incoming.cross(outgoing) > 0.0
+}
+
 /// The distance (document space) fitted curves keep to the bent art, for flattening tolerance
 /// `doc_tol`: never below [`TRACK_TOL`], since following the flattened path more closely than it
 /// follows the real one only traces its chords.
@@ -320,6 +344,26 @@ fn oriented_tile(art: &Node, frame: Option<Rect>, flip_along: bool, flip_across:
     let y = if flip_across { (-frame.y1, -frame.y0) } else { (frame.y0, frame.y1) };
     let frame = Rect::new(x.0, y.0, x.1, y.1);
     (frame.width() > 1e-9 && frame.height() > 1e-9).then_some((node, frame))
+}
+
+fn oriented_pattern_corner(pb: &PatternBrush, outer: bool) -> Option<(Node, Rect)> {
+    let (art, frame) = if outer { (&pb.outer_corner, pb.outer_corner_frame) } else { (&pb.inner_corner, pb.inner_corner_frame) };
+    oriented_tile(art.as_ref()?, frame, pb.flip_along, pb.flip_across)
+}
+
+/// Returns whether the renderer can orient the artwork in the brush's direction.
+pub fn art_brush_placeable(a: &ArtBrush) -> bool {
+    oriented(&a.art, a.direction, a.flip_along, a.flip_across).is_some()
+}
+
+/// Returns whether the renderer can orient the pattern brush side tile.
+pub fn pattern_side_placeable(pb: &PatternBrush) -> bool {
+    oriented_tile(&pb.side, pb.side_frame, pb.flip_along, pb.flip_across).is_some()
+}
+
+/// Returns whether the renderer can orient the requested pattern brush corner tile.
+pub fn pattern_corner_placeable(pb: &PatternBrush, outer: bool) -> bool {
+    oriented_pattern_corner(pb, outer).is_some()
 }
 
 /// Piecewise-linear map from art x (offset from the art's left edge) to arc length.
@@ -1211,8 +1255,8 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
     let Some(side) = orient(&pb.side, pb.side_frame) else { return vec![] };
     let scale_at = |p: f64| pattern_scale_at(pb, weight, p);
     let (k, varies) = pattern_scale(pb, weight, stroke);
-    let outer = pb.outer_corner.as_ref().and_then(|n| orient(n, pb.outer_corner_frame));
-    let inner = pb.inner_corner.as_ref().and_then(|n| orient(n, pb.inner_corner_frame));
+    let outer = oriented_pattern_corner(pb, true);
+    let inner = oriented_pattern_corner(pb, false);
     let start = pb.start.as_ref().and_then(|n| orient(n, pb.start_frame));
     let end = pb.end.as_ref().and_then(|n| orient(n, pb.end_frame));
     let tw = side.1.width() * k;
@@ -1270,7 +1314,8 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
             let kc = ks(at);
             let (a, b) = t.in_out(i);
             // Turning towards the left normal puts the tile's +y side on the inside.
-            let tile = if a.cross(b) > 0.0 { inner_tile.or(outer.as_ref().map(Corner::Art)) } else { outer_tile.or(inner.as_ref().map(Corner::Art)) };
+            let tile =
+                if turns_inside(a, b) { inner_tile.or(outer.as_ref().map(Corner::Art)) } else { outer_tile.or(inner.as_ref().map(Corner::Art)) };
             let (art, bb) = match tile {
                 Some(Corner::Art(tile)) => tile,
                 Some(Corner::Source(source)) => {

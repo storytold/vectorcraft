@@ -435,11 +435,13 @@ fn fitted_size(
             })
             .is_break()
         });
+    // A scale can also tighten or open up a curve enough to change whether its stroke loses an
+    // inner lobe, so such art is measured as drawn after each scale tried.
     let drawn = || {
         by_glyphs
             || preview_rebuilds_symbol
             || roots().any(|n| {
-                effects::preview::draws_geometry(&symbols, n)
+                effects::preview::draws_geometry_for_resize(&symbols, n)
                     || symbols.draws_sliced_symbols(n)
                     || n.has_slanted_stroke_corners(&symbols, to_local)
                     || page && has_lone_anchors(n)

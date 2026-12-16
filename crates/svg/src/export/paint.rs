@@ -1,9 +1,11 @@
-use super::nodes::{MASK, UNDECODED, doc_path};
+use std::borrow::Cow;
+
+use super::nodes::{MASK, UNDECODED, doc_path, is_similarity, preserves_stroke_width};
 use super::output::sanitize_id;
 use super::{
     Affine, BezPath, BlendMode, Color, FillLayer, FillRule, GradientKind, GradientPaint, HashMap, ImageBlob, ImageMode, LineCap, LineJoin,
-    LinkedImage, Node, NodeKind, Paint, PathData, Point, Props, Rect, StrokeAlign, StrokeLayer, Writer, Written, base64_encode, blend_css, css,
-    fmt_num, stroke, xml_escape,
+    LinkedImage, Node, NodeKind, Paint, PathData, Point, Props, Rect, StrokeAlign, StrokeLayer, StrokeSpace, Writer, Written, WrittenShape,
+    base64_encode, blend_css, css, fmt_num, stroke, xml_escape,
 };
 
 /// Image `b` as SVG viewers show it: PNG, JPEG, GIF, WebP and SVG as they are, other formats (a
@@ -39,10 +41,13 @@ fn image_ext(mime: &str) -> &str {
 /// How one stroke is written.
 pub(super) enum StrokePlan {
     /// Its brush art in document space after applying the stroke's brush options.
-    Brush {
-        art: Vec<Node>,
+    Brush { art: Vec<Node> },
+    /// A plain stroke or filled outlines in the path's own space.
+    Written {
+        stroke: Written,
+        /// The placed centerline when a scaled symbol needs its own stroke geometry.
+        placed: Option<BezPath>,
     },
-    Written(Written),
 }
 
 /// Visit `n` and the descendants the writer draws ([`Writer::node_body`]): a hidden layer or object
@@ -224,6 +229,7 @@ impl Writer<'_> {
             self.colorized_hrefs.insert(key.clone(), href.clone());
             href
         };
+        vectorcraft_effects::stroke::note_raster_lobe_fallback(|| Some(&blob.bytes));
         if let Some(observe) = self.observe_image {
             observe(self.doc, &im.key, super::ImageSource::Pixels(blob));
         }
@@ -306,6 +312,7 @@ impl Writer<'_> {
             return Some(link.path.clone());
         }
         let blob = self.doc.image_blob(im).filter(|b| !b.bytes.is_empty())?;
+        vectorcraft_effects::stroke::note_raster_lobe_fallback(|| Some(&blob.bytes));
         if let Some(observe) = self.observe_image {
             observe(self.doc, &im.key, super::ImageSource::Pixels(blob));
         }
@@ -389,6 +396,8 @@ impl Writer<'_> {
         self.patterns.insert(key, id.clone());
         let (pw, ph) = def.period();
         let (saved_body, saved_xf, saved_depth) = (std::mem::take(&mut self.body), self.xf, self.depth);
+        let saved_stroke_xf = std::mem::replace(&mut self.stroke_instance_xf, Affine::IDENTITY);
+        let saved_stroke_space = std::mem::take(&mut self.stroke_space);
         let enclosing_filter = std::mem::take(&mut self.filter_context);
         self.depth = 3;
         let suppressed = std::mem::replace(&mut self.suppress_identity, false);
@@ -404,6 +413,8 @@ impl Writer<'_> {
         self.suppress_identity = suppressed;
         let content = std::mem::replace(&mut self.body, saved_body);
         self.xf = saved_xf;
+        self.stroke_instance_xf = saved_stroke_xf;
+        self.stroke_space = saved_stroke_space;
         self.depth = saved_depth;
         let head = format!(
             "<pattern id=\"{id}\" patternUnits=\"userSpaceOnUse\" width=\"{}\" height=\"{}\" patternTransform=\"{}\">",
@@ -552,19 +563,79 @@ impl Writer<'_> {
         }
     }
 
+    /// The placement used to outline a stroke before mapping it back to writer space.
+    pub(super) fn stroke_plan_xf(&self) -> Affine {
+        let xf = self.stroke_instance_xf;
+        match self.stroke_space {
+            StrokeSpace::Placed => xf,
+            StrokeSpace::Inline if stroke::trims_inner_lobes() && !is_similarity(xf) => xf,
+            StrokeSpace::Inline | StrokeSpace::Text => Affine::IDENTITY,
+        }
+    }
+
+    /// Scale inline strokes as node placement does. Arrowhead percentages stay relative to weight.
+    pub(super) fn placed_stroke<'s>(&self, st: &'s StrokeLayer, xf: Affine) -> Cow<'s, StrokeLayer> {
+        let mut placed = Cow::Borrowed(st);
+        if self.stroke_space == StrokeSpace::Inline
+            && let Some(scale) = vectorcraft_doc::Scaling::factor(xf)
+        {
+            let st = placed.to_mut();
+            st.width *= scale;
+            if let Some(dash) = &mut st.dash {
+                dash.scale(scale);
+            }
+        }
+        placed
+    }
+
     /// How stroke `st` is written (`bp`: the shape in document space, built on first use from
     /// `paths`): its brush art, or a plain stroke or filled outlines matching the canvas.
     pub(super) fn stroke_plan(&mut self, st: &StrokeLayer, bp: &mut Option<BezPath>, paths: &[&PathData]) -> StrokePlan {
-        if stroke::is_plain(st) {
-            return StrokePlan::Written(stroke::for_writer(&BezPath::new(), st));
+        // A plain stroke needs its shape only when the outlines leave out the inner lobes of tight
+        // turns, which a plain stroke would paint.
+        if stroke::is_plain(st) && !stroke::trims_inner_lobes() {
+            return StrokePlan::Written { stroke: stroke::for_writer(&BezPath::new(), st), placed: None };
         }
         let bp = bp.get_or_insert_with(|| doc_path(paths));
         let doc = self.doc;
         let brushes = self.brushes.get_or_insert_with(|| vectorcraft_brush::library(doc));
         match st.brush.as_deref().and_then(|name| brushes.iter().find(|b| b.name == name)) {
             Some(b) => StrokePlan::Brush { art: vectorcraft_brush::stroke_pieces(doc, b, bp, st) },
-            None => StrokePlan::Written(stroke::for_writer(bp, st)),
+            None => self.outline_plan(st, bp),
         }
+    }
+
+    fn outline_plan(&mut self, st: &StrokeLayer, bp: &BezPath) -> StrokePlan {
+        // Place the centerline before testing for lobes. Map outlines back for paint and clips.
+        let xf = self.stroke_plan_xf();
+        let inline = self.stroke_space == StrokeSpace::Inline;
+        if stroke::trims_inner_lobes() && !preserves_stroke_width(xf) {
+            if vectorcraft_doc::node::flattens(xf) || !xf.inverse().is_finite() {
+                if stroke::loses_inner_lobe(bp, st) || (xf.is_finite() && stroke::loses_inner_lobe(&(xf * bp), &self.placed_stroke(st, xf))) {
+                    self.warn("Stroke trimming was skipped under a nearly flat transform.");
+                }
+                let written = stroke::with_trim_inner_lobes(false, || stroke::for_writer(bp, st));
+                return StrokePlan::Written { stroke: written, placed: None };
+            }
+            let placed = xf * bp;
+            let placed_st = self.placed_stroke(st, xf);
+            if stroke::loses_inner_lobe(&placed, &placed_st) || stroke::loses_inner_lobe(bp, st) {
+                let mut stroke = stroke::for_writer(&placed, &placed_st);
+                if inline && let WrittenShape::Stroke { width } = stroke.shape {
+                    // A lobe can disappear after placement. Keep the placed outline.
+                    let outline = stroke::line_outline(&placed, &placed_st, width, stroke::OUTLINE_TOL);
+                    stroke.shape = WrittenShape::Fill(vec![outline]);
+                }
+                if let WrittenShape::Fill(outlines) = &mut stroke.shape {
+                    let local = xf.inverse();
+                    for outline in outlines {
+                        outline.apply_affine(local);
+                    }
+                }
+                return StrokePlan::Written { stroke, placed: Some(placed) };
+            }
+        }
+        StrokePlan::Written { stroke: stroke::for_writer(bp, st), placed: None }
     }
 
     /// The `clip-path` (inside) or `mask` (outside) attribute that keeps an aligned stroke on its

@@ -76,7 +76,8 @@ pub use bake::{
     fresh_ids, needs_bake,
 };
 pub use clip::{
-    PieceAlpha, WarpSeams, clip_outline, knockout_silhouette, reshaped_clip_outline, warp_pieces_translucent, warp_pieces_translucent_under,
+    PieceAlpha, WarpSeams, clip_outline, clip_outline_for_output, knockout_silhouette, reshaped_clip_outline, warp_pieces_translucent,
+    warp_pieces_translucent_under,
 };
 pub use distort::transform_move;
 pub use group::{

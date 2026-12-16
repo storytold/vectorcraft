@@ -100,6 +100,7 @@ impl Panel {
     /// One frame with `events`, its input taken from the app first.
     pub(crate) fn frame_with(&mut self, events: Vec<Event>) {
         self.take_input();
+        crate::panels::properties::note_routed_text_input(self.fixture.ctx(), egui::ViewportId::ROOT, &events);
         self.fixture.frame(events);
         self.take_input();
     }
