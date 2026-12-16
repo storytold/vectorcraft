@@ -35,6 +35,11 @@ craft-fonts checkout adds the fonts the site serves beside the wasm: Trunk's `po
 
 Any static file server works for `dist/web`, for example `python3 -m http.server 8766` inside that directory. The release `.wasm` is about 17.5 MB, or 7.1 MB gzipped, so serve it with compression.
 
+On `wasm32-unknown-unknown`, the binary selects the random source for PDF encryption and the
+script engine. The web app, its separately built plug-in worker and the web panels enable
+`getrandom/wasm_js`. An engine embedder can supply its own [getrandom backend](https://docs.rs/getrandom/0.4.3/getrandom/#custom-backend)
+instead. Encrypted export fails if secure randomness is unavailable.
+
 URL flag: `?webgl` forces the WebGL2 backend.
 
 How the web shell (`apps/vectorcraft-web/src/web.rs`) differs from desktop:
@@ -158,12 +163,41 @@ CRAFT_FONTS_DIR="$PWD/../craft-fonts" cargo run --release -p vectorcraft
 CRAFT_FONTS_DIR="$PWD/../craft-fonts" cargo xtask ci   # also runs the Japanese-glyph tests
 ```
 
-- `crates/text/build.rs` reads the checkout's `fonts/manifest.txt` and embeds every font it lists as
+- `crates/text/build.rs` reads the checkout's `fonts/manifest.txt` and lists every font in it as
   `vectorcraft_text::CRAFT_FONTS` (empty without `CRAFT_FONTS_DIR`). Give it an absolute path:
   build scripts run in the crate's directory (a relative path is taken from the workspace root
   as a convenience, but CI and the docs always use absolute paths). Nothing is downloaded, and
   craft-fonts is never a `Cargo.toml` dependency. A bad path is a build warning, or an error with
   `CRAFT_FONTS_REQUIRED=1` (release builds).
+- Desktop builds compile in only the tab-title face (below) and Source Sans 3 Regular. The program
+  reads the other craft-fonts faces and the other `assets/fonts` faces from a `fonts` folder at run
+  time. `build.rs` assembles the folder in its `OUT_DIR/font-folder`, and
+  `cargo xtask font-folder <dest> <program>...` writes the same folder for a package and fails when
+  a program was built for another folder. The build computes an id from the folder's file paths and
+  sizes, the SHA-256 hashes in the craft-fonts manifest, and an FNV-1a hash of the bytes of each
+  `assets/fonts` file and of each craft-fonts file whose manifest row has no valid SHA-256 hash. It
+  compiles the id into the program. The folder holds the same id in `id.txt`, and the program logs a
+  warning when the ids differ. The program uses `VECTORCRAFT_FONTS_DIR` when it is
+  set. Otherwise it uses the first of `fonts` beside the executable, `../Resources/fonts` (macOS
+  app bundle), `../share/vectorcraft/fonts` (Linux and FreeBSD) and the build's own folder that
+  holds the listed files, so `cargo run` finds the folder without a copy. `VECTORCRAFT_PACKAGED=1`,
+  or a nonempty `VECTORCRAFT_BUILD_SHA` when `VECTORCRAFT_PACKAGED` is unset, makes a packaged build
+  and omits the build's own folder from lookup. Any other explicit `VECTORCRAFT_PACKAGED` value,
+  including `0`, keeps the build's own folder in lookup. `cargo xtask font-folder --packaged`
+  requires a packaged build. On first use, files in the installed folders are memory-mapped, and files
+  in the build's own folder or the folder selected by `VECTORCRAFT_FONTS_DIR` are read into memory.
+  A missing file, or one whose size differs from the build's, is skipped with a warning in the log,
+  and text uses the other fonts. The desktop app shows each warning once in the status bar.
+  `vectorcraft-cli` prints these warnings to stderr
+  after each command (except `mcp`). The headless MCP server returns each warning once in its next
+  tool result, and `text.fontList` returns them in `warnings`.
+- `VECTORCRAFT_EMBED_FONTS=1` at build time compiles every face into a desktop build, which then
+  has no font folder. The nightly builds use it, and so should `cargo install`, whose program
+  otherwise reads the fonts from the checkout's build folder.
+- The test archives that CI's shards run are built with `VECTORCRAFT_EMBED_FONTS=1`. The
+  `font-folder-tests` step of `cargo xtask ci` runs without `VECTORCRAFT_EMBED_FONTS` in CI's build
+  job. The text library tests read the build's font folder, and the CLI test checks that a missing
+  folder is reported in JSON and on stderr.
 - Web (wasm32) builds embed only BIZ UDPGothic Regular (+4.7 MB of `.wasm`), to stay well under
   static hosts' per-file limits (Cloudflare Pages: 25 MiB). Shippori Mincho, which this repo used to
   embed everywhere, was 8.7 MB, so the web build is still smaller than before.
@@ -187,7 +221,7 @@ CRAFT_FONTS_DIR="$PWD/../craft-fonts" cargo xtask ci   # also runs the Japanese-
   By default, standard-size document tab titles use this face, scaled to the x-height of the
   semibold face. The document font list omits the condensed face. Without `CRAFT_FONTS_DIR`, on the web, or
   with a checkout that lacks the row (a build warning), these titles use the semibold face.
-  Preferences › User Interface › Document Tabs › Regular-width Tab Titles (`regularWidthTabTitles`, off by default)
+  Preferences › User Interface › Document Tabs › Regular-Width Tab Titles (`regularWidthTabTitles`, off by default)
   draws standard-size tab titles in the semibold face instead. Builds without the condensed face hide the row.
   `prefs.set` still stores the value without changing tab titles.
 - Tests that need Japanese or Georgian glyphs skip with a message when built without craft-fonts. The FreeBSD
@@ -196,8 +230,9 @@ CRAFT_FONTS_DIR="$PWD/../craft-fonts" cargo xtask ci   # also runs the Japanese-
 
 ### Leaving out the bundled fonts (embedders)
 
-The Latin fonts in `assets/fonts/` are compiled into `vectorcraft-text` by its `bundled-fonts`
-feature (3.4 MB of the binary). It is on by default, and `vectorcraft-engine`'s default
+The Latin fonts in `assets/fonts/` are loaded by `vectorcraft-text`'s `bundled-fonts` feature. Web
+builds compile them in (3.4 MB of the binary); desktop builds compile in Source Sans 3 Regular and
+read the others from the font folder. The feature is on by default, and `vectorcraft-engine`'s default
 `bundled-fonts` feature turns it on, so the apps and anything built on the engine with its default
 features have them. An
 embedder that brings every font itself at run time (`FontDb::add_font`, say a web app serving its
@@ -337,7 +372,7 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
   message literals the scan finds, and the phrases a parameter schema's error builds at run time
   (`SCHEMA_PHRASES`), that one of them has no row for. The scan covers the crates in `MESSAGE_CRATES`, the
   effects and the crates whose errors the engine passes on included. It reads `Err("…")`, `Other(…)`,
-  `#[error(…)]` and `status(…)` messages, messages given to an error enum's variant (`PsError::Limit(…)`, the reason
+  `#[error(…)]` and `status(…)` messages, the tools' `Action::Status(…)` messages, messages given to an error enum's variant (`PsError::Limit(…)`, the reason
   in `EngineError::Disabled(id, …)`), to the engine's `bad(cmd, …)`, `err(…)` or `error(…)`, and to the PDF writer's
   `bad(…)` or `failed(…)`, and the messages a `.map_err(|e| …)` closure returns (from each `if` branch,
   `match` arm and statement of a block) or the handler a `.map_err(name)` names returns (a closure bound with `let name = |e| …;` or a
@@ -402,7 +437,8 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   other tests would see, because `cargo test` runs a binary's tests as threads of one process (nextest
   runs each test in its own process). In `crates/engine/tests`: the Color Settings
   (`color_settings.rs`), the font database and Fonts folder (`removed_font.rs`, `font_folder.rs`,
-  `text_import_fuzz.rs`), installed plug-ins (`plugin_export.rs`, `plugin_fuzz.rs`), the working
+  `text_import_fuzz.rs`), installed plug-ins (`plugin_export.rs`, `plugin_fuzz.rs`), Trim Inner Stroke
+  Lobes on Tight Curves (`trim_inner_lobes.rs`, and the file of that name in `crates/effects/tests`), the working
   directory (`open_relative_path.rs`) and every command run with junk parameters
   (`command_sweep.rs`); the `system_fonts` tests of `vectorcraft-text` and `vectorcraft-pdf` too. The
   fuzz files under Robustness › Fuzzing keep their own binaries, so a deeper search runs alone, and so

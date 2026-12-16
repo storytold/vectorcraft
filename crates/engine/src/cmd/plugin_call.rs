@@ -752,6 +752,9 @@ impl Saved {
         s.copies = self.copies;
         s.untitled_counter = self.untitled_counter;
         s.explicit_undo_group = self.explicit_undo_group;
+        if self.prefs.trim_inner_stroke_lobes != s.prefs.trim_inner_stroke_lobes {
+            vectorcraft_render::effects::stroke::set_trim_inner_lobes(self.prefs.trim_inner_stroke_lobes);
+        }
         s.prefs = self.prefs;
         s.menu = self.menu;
         s.gradient_stop = self.gradient_stop;
@@ -798,6 +801,7 @@ mod tests {
             "edit.redo",
             "edit.copy",
             "edit.paste",
+            "object.repeater.tool",
             "prefs.set",
             "stroke.arrowheads.list",
         ] {

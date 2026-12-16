@@ -61,6 +61,7 @@ mod drag_tool_switch;
 mod draw2;
 mod dynamic_symbols;
 mod dynamic_text;
+mod ease_arc_ends;
 mod editcolors;
 mod effectedit;
 mod emptytype;

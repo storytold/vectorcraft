@@ -1688,6 +1688,33 @@ fn drawing_angle_guides_refresh_effect_masks_when_outline_changes() {
 }
 
 #[test]
+fn angle_guides_refresh_effect_masks_when_stroke_trimming_changes() {
+    use vectorcraft_effects::stroke::with_trim_inner_lobes;
+
+    let (mut doc, a, b) = doc_with_stroke_lobe_clip();
+    let offset = Vec2::new(-100.0, 0.0);
+    let mut path = BezPath::new();
+    path.move_to(a + offset);
+    path.line_to(b + offset);
+    let id = angle_guide_path(&mut doc, &path, false);
+    let selection = Selection { objects: vec![id], ..Default::default() };
+    let paint = paint();
+    let cx = cx(&doc, &selection, &paint);
+    let mut snap = DrawSnap::default();
+    let mut rotation = RotationEdges::begin(&cx).unwrap();
+    with_trim_inner_lobes(false, || {
+        snap.hover(&cx, a, &[id], None);
+        assert!(snap.parallel_edge(&cx, a, b).is_some());
+        assert!(rotation.overlays(&cx, Affine::IDENTITY, false).is_some());
+    });
+    with_trim_inner_lobes(true, || {
+        snap.hover(&cx, a, &[id], None);
+        assert!(snap.parallel_edge(&cx, a, b).is_none());
+        assert!(rotation.overlays(&cx, Affine::IDENTITY, false).is_none());
+    });
+}
+
+#[test]
 fn angle_guides_effect_masks_follow_isolation_scope() {
     let mut doc = effect_mask_angle_fixture();
     let layer = doc.layers[0].id;
