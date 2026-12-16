@@ -373,6 +373,22 @@ fn plain_text(n: &Node) -> String {
     if let NodeKind::Text(t) = &n.kind { t.plain_text() } else { String::new() }
 }
 
+/// The words of a text object of the page ([`object_words`]), each with where it is ([`At`]).
+fn placed_words(o: &[Arc<Node>]) -> Placed {
+    o.iter()
+        .flat_map(|n| {
+            let at = match &n.kind {
+                NodeKind::Text(t) => {
+                    let [.., e, f] = t.xf.as_coeffs();
+                    (e, f)
+                }
+                _ => (0.0, 0.0),
+            };
+            word_pieces(&plain_text(n)).map(spelling).filter(|w| !w.is_empty()).enumerate().map(|(k, w)| (w, (at.0, at.1, k))).collect::<Vec<_>>()
+        })
+        .collect()
+}
+
 /// The words of the page's text object `o` (see [`word_pieces`]), each as its [`spelling`], the
 /// empty ones left out.
 fn object_words(o: &[Arc<Node>]) -> Vec<String> {
@@ -402,8 +418,8 @@ fn made_content(infos: &[SlotInfo], made: Vec<Option<Made>>, laid: bool) -> Vec<
 /// it, as far as strokes round type reach) as type the page draws. How many of the page's text
 /// objects no made type takes, shown or not: none that holds a piece of the object has its words
 /// ([`spelling`]). Made type in a frame of a story threaded through several has the words that frame
-/// shows ([`threaded_shares`]), each for one of the page's text objects that draws it
-/// ([`take_word`]). Past `MAX_PAIRS` comparisons nothing is marked or counted (`None`).
+/// shows ([`threaded_shares`]), as many times as it spells them ([`Takes`]). Past `MAX_PAIRS`
+/// comparisons nothing is marked or counted (`None`).
 ///
 /// The page can draw two text objects as one word: a word and a letter set apart from it (a swash
 /// "h" after "Spirit") come out of the page as one piece, "Spirith", that neither spells. A word
@@ -412,9 +428,10 @@ fn made_content(infos: &[SlotInfo], made: Vec<Option<Made>>, laid: bool) -> Vec<
 /// ([`joined_by_two`]).
 fn see_page_type(infos: &[SlotInfo], content: &mut [Content], shown: &[Vec<Arc<Node>>]) -> Option<usize> {
     let texts = |o: &[Arc<Node>]| o.iter().filter_map(|n| if let NodeKind::Text(_) = &n.kind { Some(n.clone()) } else { None }).collect::<Vec<_>>();
-    // Each object's pieces of type, and the words of them that no made type holding it has yet.
-    let mut objects: Vec<(Vec<Rect>, Vec<String>, bool)> =
-        shown.iter().map(|o| (texts(o).iter().filter_map(|n| n.visual_bounds()).collect(), object_words(o), false)).collect();
+    // Each object's pieces of type, and the words of them that no made type holding it has yet,
+    // each with where it is.
+    let mut objects: Vec<(Vec<Rect>, Placed, bool)> =
+        shown.iter().map(|o| (texts(o).iter().filter_map(|n| n.visual_bounds()).collect(), placed_words(o), false)).collect();
     let pieces: usize = objects.iter().map(|o| o.0.len()).sum();
     let mut budget = MAX_PAIRS.checked_sub(content.len().checked_mul(pieces)?)?;
     let holds = |drawn: Rect, r: &Rect| drawn.inflate(OUTLINE_REACH, OUTLINE_REACH).intersect(*r).area() >= 0.5 * r.area().max(1e-9);
@@ -426,29 +443,26 @@ fn see_page_type(infos: &[SlotInfo], content: &mut [Content], shown: &[Vec<Arc<N
         let Content::Made(node, region, _) = c else { continue };
         // Hidden made type has no region: where it draws, shown, is its own box.
         let Some(drawn) = region.or_else(|| node.visual_bounds()) else { continue };
-        let (spelled, shown, holder) = match &node.kind {
+        let (spelled, holder) = match &node.kind {
             NodeKind::Text(t) => {
                 let text = shares.get(&slot).map_or_else(|| t.plain_text(), Clone::clone);
                 let [a, b, ..] = t.xf.as_coeffs();
-                let shown: Vec<String> = word_pieces(&text).map(spelling).filter(|w| !w.is_empty()).collect();
-                (spelling(&text), shown.clone(), Some(Arc::new((drawn.center(), (a, b), shown))))
+                (spelling(&text), Some(Arc::new((drawn.center(), (a, b), word_pieces(&text).map(spelling).filter(|w| !w.is_empty()).collect()))))
             }
-            _ => (String::new(), vec![], None),
+            _ => (String::new(), None),
         };
-        // A threaded frame's share uses up the page's words it takes ([`take_word`]): a word it
-        // shows once is one of the page's copies of it, not all of them.
-        let mut left = shares.contains_key(&slot).then(|| shown.clone());
+        // A threaded frame's share takes each of the page's words as many times as it spells it.
+        let mut takes = shares.contains_key(&slot).then(Takes::default);
         for ((rects, words, held), by) in objects.iter_mut().zip(&mut holders) {
             if rects.iter().any(|r| holds(drawn, r)) {
                 *held = true;
                 if region.is_some() && seen_slots.last() != Some(&slot) {
                     seen_slots.push(slot);
                 }
-                let mut taken = vec![];
-                words.retain(|w| match &mut left {
-                    Some(left) => !take_word(w, left, &shown, &spelled, &mut taken),
-                    None => !spelled.contains(w.as_str()),
-                });
+                match &mut takes {
+                    Some(takes) => takes.take(words, &spelled),
+                    None => words.retain(|(w, _)| !spelled.contains(w.as_str())),
+                }
                 by.extend(holder.clone());
             }
         }
@@ -457,7 +471,7 @@ fn see_page_type(infos: &[SlotInfo], content: &mut [Content], shown: &[Vec<Arc<N
         if !words.is_empty() && !by.is_empty() {
             // Each unmatched word can visit every ordered pair of holders, plus the first-holder scan.
             budget = budget.checked_sub(words.len().checked_mul(by.len())?.checked_mul(by.len().checked_add(1)?)?)?;
-            words.retain(|w| !joined_by_two(w, by));
+            words.retain(|(w, _)| !joined_by_two(w, by));
         }
     }
     for slot in seen_slots {
@@ -468,25 +482,69 @@ fn see_page_type(infos: &[SlotInfo], content: &mut [Content], shown: &[Vec<Arc<N
     Some(objects.iter().filter(|(_, words, held)| !held || !words.is_empty()).count())
 }
 
-/// Does a threaded frame's share have the page's word `w` ([`spelling`]), using it up? `left`: the
-/// share's words not used yet, of `shown`, all of them; `spelled`: the share's [`spelling`]. A word
-/// is taken whole where the share has it, else from inside a word of the share, whose rest stays for
-/// its other pieces: never across two of its words, so the order the page gives words in doesn't
-/// change what is found. The page's copies of a word in one text object (its text once for each fill
-/// and stroke it has) take it once (`taken`: the object's words taken so far). A word that runs
-/// across words of the share (the page joined them) is matched in `spelled`, not used up.
-fn take_word(w: &str, left: &mut [String], shown: &[String], spelled: &str, taken: &mut Vec<String>) -> bool {
-    if taken.iter().any(|t| t == w) {
-        return true;
+/// Where one of the page's words is: where its piece of type starts on the page, and which word of
+/// the piece it is.
+type At = (f64, f64, usize);
+
+/// Words of the page, each with where it is.
+type Placed = Vec<(String, At)>;
+
+/// About how far apart (points) two of the page's pieces of type may start for them to be at one
+/// place.
+const SAME_PLACE: f64 = 0.5;
+
+/// The page's words a threaded frame's share has taken. A word is taken as many times as the
+/// share spells it ([`spelling`], one time after another, never two overlapping), so a word the
+/// frame shows once is one of the page's text objects that draw it, and another one is left. It is
+/// found in the share's spelling, as made type outside threads finds it, so a piece of a word, or
+/// two words the page joined, is found too, and words don't take from each other: the order the
+/// page gives them in doesn't change what is found. The page's copies of a word at one place (it
+/// paints type once for its fill and again for its stroke, line by line or in two passes) take it
+/// once.
+#[derive(Default)]
+struct Takes(std::collections::HashMap<String, Taken>);
+
+/// One word a threaded frame's share has taken: where in the share's spelling the next time it
+/// spells it is looked for, and the places ([`SAME_PLACE`] apart) on the page that took it.
+#[derive(Default)]
+struct Taken {
+    next: usize,
+    places: std::collections::HashSet<(i64, i64, usize)>,
+}
+
+impl Takes {
+    /// Take the words of one of the page's text objects that the share, spelled `spelled`, has left,
+    /// leaving the others in `words`.
+    fn take(&mut self, words: &mut Placed, spelled: &str) {
+        words.retain(|(w, at)| !self.take_one(w, *at, spelled));
     }
-    if let Some(word) = left.iter().position(|x| x == w).or_else(|| left.iter().position(|x| x.contains(w))).and_then(|k| left.get_mut(k)) {
-        if let Some(at) = word.find(w) {
-            word.replace_range(at..at + w.len(), " ");
+
+    /// Take the page's word `w` at `at`, if a copy of it there took it already or the share spells
+    /// it once more.
+    fn take_one(&mut self, w: &str, (x, y, k): At, spelled: &str) -> bool {
+        let taken = match self.0.get_mut(w) {
+            Some(taken) => taken,
+            None => self.0.entry(w.to_owned()).or_default(),
+        };
+        // The place's cell, and those round it: copies a cell apart are at one place too.
+        let cell = |v: f64| (v / SAME_PLACE).round() as i64;
+        let (cx, cy) = (cell(x), cell(y));
+        if (-1..=1).any(|dx| (-1..=1).any(|dy| taken.places.contains(&(cx + dx, cy + dy, k)))) {
+            return true;
         }
-        taken.push(w.to_owned());
-        return true;
+        match spelled.get(taken.next..).and_then(|rest| rest.find(w)) {
+            Some(i) => {
+                taken.next += i + w.len();
+                taken.places.insert((cx, cy, k));
+                true
+            }
+            None => {
+                // Spelled no more times: don't look again.
+                taken.next = spelled.len();
+                false
+            }
+        }
     }
-    !shown.iter().any(|x| x.contains(w)) && spelled.contains(w)
 }
 
 /// The text each frame of a story threaded through several frames shows, by slot: the story is made
@@ -835,27 +893,68 @@ mod tests {
         assert!(one_word_everywhere - few.0 < one_word_everywhere / 2, "{} searches", one_word_everywhere - few.0);
     }
 
-    /// A threaded frame's words are taken at their boundaries: the page's "NET" is the share's word
-    /// "net", not the letters across "one" and "two" run together, so the page's "ONE" and "TWO"
-    /// after it are still found.
-    #[test]
-    fn a_threaded_frame_s_words_are_taken_whole_whatever_the_page_s_order() {
+    /// How many of the page's text objects no made type takes, where a story threaded through two
+    /// frames shows all of `share` in its first frame (400 by 100 points, at the top left) and the
+    /// page draws `objects` there, each as pieces of type `(text, x, y)`.
+    fn left_out_of_a_thread(share: &str, objects: &[&[(&str, f64, f64)]]) -> Option<usize> {
         let frame = |id: u64, s: &str, r: Rect| {
             let mut t = TextObject::point(Point::ZERO, s, CharStyle { size: 12.0, ..CharStyle::default() });
             t.xf = Affine::IDENTITY;
             t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(r) };
             Content::Made(Box::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t)))), Some(r), false)
         };
-        // One story in two frames: the first shows all of "ONE TWO NET".
         let (first, second) = (Rect::new(0.0, 0.0, 400.0, 100.0), Rect::new(0.0, 200.0, 400.0, 300.0));
-        let mut content = vec![frame(1, "ONE TWO NET", first), frame(2, "", second)];
+        let mut content = vec![frame(1, share, first), frame(2, "", second)];
         let infos: Vec<SlotInfo> =
             (0..2).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
-        // The page draws "NET ONE TWO" in the first frame.
-        let mut page = text(10, "NET ONE TWO");
-        let NodeKind::Text(t) = &mut page.kind else { panic!("type") };
-        t.xf = Affine::translate((20.0, 50.0));
-        assert_eq!(see_page_type(&infos, &mut content, &[vec![Arc::new(page)]]), Some(0));
+        let mut id = 10;
+        let shown: Vec<Vec<Arc<Node>>> = objects
+            .iter()
+            .map(|o| {
+                o.iter()
+                    .map(|(s, x, y)| {
+                        id += 1;
+                        let mut piece = text(id, s);
+                        let NodeKind::Text(t) = &mut piece.kind else { panic!("type") };
+                        t.xf = Affine::translate((*x, *y));
+                        Arc::new(piece)
+                    })
+                    .collect()
+            })
+            .collect();
+        see_page_type(&infos, &mut content, &shown)
+    }
+
+    /// A threaded frame takes a word of the page as many times as it shows it: the page's "TWO" in
+    /// two text objects, where the frame shows it once, leaves one of them out. The page's words
+    /// don't take from each other: "NET" doesn't take the letters across "ONE" and "TWO" run
+    /// together, so they are still found after it.
+    #[test]
+    fn a_threaded_frame_takes_a_word_as_many_times_as_it_shows_it() {
+        assert_eq!(left_out_of_a_thread("ONE TWO", &[&[("TWO", 20.0, 50.0)], &[("TWO", 20.0, 70.0)]]), Some(1));
+        assert_eq!(left_out_of_a_thread("ONE TWO TWO", &[&[("TWO", 20.0, 50.0)], &[("TWO", 20.0, 70.0)]]), Some(0));
+        assert_eq!(left_out_of_a_thread("ONE TWO NET", &[&[("NET ONE TWO", 20.0, 50.0)]]), Some(0));
+    }
+
+    /// The page painting a threaded frame's lines twice, every line for the fill and then every line
+    /// for the stroke, is one copy of each: copies of a word where one piece of type starts take it
+    /// once, whichever text objects they are in.
+    #[test]
+    fn a_threaded_frame_s_lines_painted_in_two_passes_take_its_words_once() {
+        let line = |s, y| [(s, 20.0, y)];
+        let (one, two) = (line("ONE", 30.0), line("TWO", 50.0));
+        assert_eq!(left_out_of_a_thread("ONE TWO", &[&one, &two, &one, &two]), Some(0));
+    }
+
+    /// Two words of a threaded frame the page joins ("INA" for "IN A"), or a word it draws in pieces,
+    /// are found in the frame's text run together, as made type outside threads finds them, in
+    /// whatever order the page gives them.
+    #[test]
+    fn a_threaded_frame_s_words_the_page_joins_or_breaks_are_found_in_any_order() {
+        assert_eq!(left_out_of_a_thread("IN A FINAL", &[&[("INA FINAL", 20.0, 50.0)]]), Some(0));
+        assert_eq!(left_out_of_a_thread("FINAL IN A", &[&[("FINAL INA", 20.0, 50.0)]]), Some(0));
+        assert_eq!(left_out_of_a_thread("ON NO", &[&[("N", 20.0, 50.0), ("O", 30.0, 50.0), ("ON", 40.0, 50.0)]]), Some(0));
+        assert_eq!(left_out_of_a_thread("THIS IS SO", &[&[("S", 20.0, 30.0), ("O", 30.0, 30.0)], &[("THIS IS", 20.0, 50.0)]]), Some(0));
     }
 
     /// The object's own path frames turned area type where the path is on the page: the frame is

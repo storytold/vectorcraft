@@ -5896,6 +5896,31 @@ fn a_word_a_later_frame_shows_once_is_its_type_with_its_fill_and_stroke() {
     assert!(!r.warnings.iter().any(|w| crate::is_loss(w)), "{:?}", r.warnings);
 }
 
+/// A later frame of a thread showing two lines that the page paints in two passes, every line for
+/// the fill and then every line for the stroke, is the page's type: each line's copies take its
+/// words once, and nothing is noted as left out.
+#[test]
+fn a_later_frame_s_lines_painted_in_two_passes_are_its_type() {
+    // The frames of `threaded_area_type_takes_the_pages_type_in_its_later_frames`, the second two
+    // lines tall: it shows "TWO" and "SIX".
+    let frame = |rect: (f64, f64, f64, f64)| {
+        format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {} ] >> /2 << /0 1 >> >> >>", canvas_rect(rect.0, rect.1, rect.2, rect.3))
+    };
+    let frames = [frame((10.0, 60.0, 45.0, 80.0)), frame((55.0, 40.0, 90.0, 80.0))];
+    let doc = document_of(&frames, &[story("ONE\\rTWO\\rSIX\\r", &[0, 1], "/0 0", "/0 0 /1 14.0")]).replacen(
+        "/0 (Helvetica)",
+        "/0 (SourceSans3-Regular)",
+        1,
+    );
+    let art = native_with_text(&layer("Art", true, &(frame_object(0, 0) + &frame_object(0, 1))), &doc);
+    let page = "0 0 0 1 setcmykcolor /SourceSans3-Regular findfont 14 scalefont setfont 10 66 moveto (ONE) show \
+                55 66 moveto (TWO) show 55 49 moveto (SIX) show 1 0 0 0 setcmykcolor 55 66 moveto (TWO) show 55 49 moveto (SIX) show";
+    let r = import(&eps(page, &art)).unwrap();
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    assert_eq!(threaded_frames_text(&r.document, 0), ["ONE\n", "TWO\nSIX"]);
+    assert!(!r.warnings.iter().any(|w| crate::is_loss(w)), "{:?}", r.warnings);
+}
+
 /// The text each frame of `doc`'s thread `k` shows, in thread order, once the story flows through
 /// them as the opened document flows it.
 fn threaded_frames_text(doc: &Document, k: usize) -> Vec<String> {
