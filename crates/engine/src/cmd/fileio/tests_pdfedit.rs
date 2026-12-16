@@ -92,6 +92,47 @@ fn an_editable_pdf_keeps_pasteboard_art_outside_its_page() {
 }
 
 #[test]
+fn an_editable_pdf_keeps_art_a_layer_effect_moves_to_the_pasteboard() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 28, "width": 40, "height": 32})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let frame = doc.artboards[0].rect;
+    let layer = doc.layers[0].id;
+    assert!(frame.contains_rect(doc.art_bounds().unwrap()));
+    s.execute("effect.apply", &json!({"ids": [layer.0], "effect": "distort.transform", "params": {"moveH": 220}})).unwrap();
+
+    let pdf = b64(&s.execute("document.exportPdf", &json!({"preserveEditing": true})).unwrap());
+    let editor = load::load_with("moved.pdf", &pdf, &LoadOptions { native: false, ..Default::default() }).unwrap();
+    assert!(editor.editing_data, "{:?}", editor.warnings);
+    assert!(editor.doc.art_bounds().unwrap().x0 > frame.x1);
+}
+
+#[test]
+fn an_unresolved_pdf_attachment_falls_back_to_the_pages_by_default() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 28, "width": 40, "height": 32})).unwrap();
+    let inside = s.doc().unwrap().doc.art_bounds().unwrap();
+    s.execute("shape.rectangle", &json!({"x": 220, "y": 28, "width": 25, "height": 32})).unwrap();
+    let artwork = s.doc().unwrap().doc.art_bounds().unwrap();
+    let pdf = b64(&s.execute("document.exportPdf", &json!({"preserveEditing": true})).unwrap());
+    // Leave the file specification and its name readable, but remove its embedded-file entry.
+    let damaged = patched(&pdf, b"/EF", b"/XX");
+    let opened = vectorcraft_pdf::open_pdf(&damaged, None).unwrap();
+    assert!(opened.has_editing_file() && opened.editing().is_none());
+
+    let default = load::load_with("damaged.pdf", &damaged, &LoadOptions::default()).unwrap();
+    assert_eq!(default.warnings.first().map(String::as_str), Some(load::EDITING_DAMAGED));
+    assert!(!default.restored && !default.editing_data);
+    assert_eq!(default.doc.art_bounds(), Some(inside));
+
+    let editor = load::load_with("damaged.pdf", &damaged, &LoadOptions { native: false, ..Default::default() }).unwrap();
+    assert!(editor.editing_data, "{:?}", editor.warnings);
+    assert_eq!(editor.doc.art_bounds(), Some(artwork));
+}
+
+#[test]
 fn opening_a_preserve_editing_pdf_without_editing_data_imports_its_pages() {
     let mut s = rich();
     assert!(!s.doc().unwrap().doc.symbols.is_empty());

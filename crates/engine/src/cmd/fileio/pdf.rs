@@ -548,16 +548,19 @@ pub(super) fn encode_at(cmd: &str, doc: &Document, p: &Value, modified: Option<i
     Ok((bytes, notes))
 }
 
-/// Check individual objects so a layer spanning several artboards does not count as pasteboard
-/// art. Tolerate rounding at the page edge, as in `Document::art_on_artboard`.
+/// Measure a layer's own appearance when it paints or transforms its children. Check the
+/// children of plain layers individually so artwork on separate artboards counts separately.
+/// Tolerate rounding at the page edge, as in `Document::art_on_artboard`.
 fn has_pasteboard_art(doc: &Document) -> bool {
     let artboards: Vec<_> = doc.artboards.iter().map(|a| a.rect.inflate(1e-6, 1e-6)).collect();
     let symbols = doc.symbol_boxes();
     let mut objects: Vec<&Node> = doc.layers.iter().map(AsRef::as_ref).collect();
     while let Some(node) = objects.pop() {
         match &node.kind {
-            NodeKind::Layer { children, template: false, .. } => objects.extend(children.iter().map(AsRef::as_ref)),
-            NodeKind::Layer { .. } => {}
+            NodeKind::Layer { template: true, .. } => {}
+            NodeKind::Layer { children, .. } if !vectorcraft_render::effects::has_container_appearance(node) => {
+                objects.extend(children.iter().map(AsRef::as_ref));
+            }
             _ if !node.is_guide() => {
                 let bounds = vectorcraft_render::drawn_bounds_with(&symbols, node).or_else(|| node.geometric_bounds_with(&symbols));
                 if bounds.is_some_and(|bounds| !artboards.iter().any(|artboard| artboard.contains_rect(bounds))) {
