@@ -43,13 +43,15 @@ impl Exporter<'_> {
         // line real text leaves out (beyond the coordinate limit), filled after the text.
         let mut fill_stroke_rest = BezPath::new();
         let mut fill_stroke_bars = BezPath::new();
+        let mut bars_source = None;
         if let Some((fl, ..)) = fill_stroke {
             for (_, bar) in vectorcraft_text::decorations(&layout, vectorcraft_text::FontDb::global(), t) {
                 fill_stroke_bars.extend(bar.iter());
             }
+            bars_source = source_xf.map(|xf| xf * fill_stroke_bars.clone());
             fill_stroke_bars.apply_affine(t.xf);
             if let Some(path) = to_path(s, &fill_stroke_bars) {
-                self.text_items(s, &[AppearanceItem::Fill(fl.clone())], &fill_stroke_bars, &path, page, tb);
+                self.text_items(s, &[AppearanceItem::Fill(fl.clone())], (&fill_stroke_bars, bars_source.as_ref()), &path, page, tb);
             }
         }
         // The object's own fills and strokes paint the whole outline: those below the Characters
@@ -167,13 +169,17 @@ impl Exporter<'_> {
             }
         }
         if let Some((fl, st, _)) = fill_stroke {
+            let mut rest_source = source_xf.map(|xf| xf * fill_stroke_rest.clone());
             fill_stroke_rest.apply_affine(t.xf);
             if let Some(path) = to_path(s, &fill_stroke_rest) {
-                self.text_items(s, &[AppearanceItem::Fill(fl.clone())], &fill_stroke_rest, &path, page, tb);
+                self.text_items(s, &[AppearanceItem::Fill(fl.clone())], (&fill_stroke_rest, rest_source.as_ref()), &path, page, tb);
             }
             fill_stroke_rest.extend(fill_stroke_bars.iter());
+            if let (Some(rest), Some(bars)) = (rest_source.as_mut(), bars_source.as_ref()) {
+                rest.extend(bars.iter());
+            }
             if let Some(path) = to_path(s, &fill_stroke_rest) {
-                self.text_items(s, &[AppearanceItem::Stroke(st.clone())], &fill_stroke_rest, &path, page, tb);
+                self.text_items(s, &[AppearanceItem::Stroke(st.clone())], (&fill_stroke_rest, rest_source.as_ref()), &path, page, tb);
             }
         }
         s.set_fill(None);
