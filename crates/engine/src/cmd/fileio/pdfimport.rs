@@ -259,7 +259,9 @@ impl LoadOptions {
         })
     }
 
-    fn page_crop(&self, opened: &vectorcraft_pdf::Opened, editor_document: bool) -> CropTo {
+    /// The page box used for these import options. `editor_document` identifies a PDF-compatible
+    /// AI document. The Import PDF dialog uses the default options to pick its initial box.
+    pub fn page_crop(&self, opened: &vectorcraft_pdf::Opened, editor_document: bool) -> CropTo {
         if !self.explicit_crop_box
             && self.crop == CropTo::Crop
             && opened.has_illustrator_data()

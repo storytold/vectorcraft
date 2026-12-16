@@ -109,6 +109,40 @@ fn an_editable_pdf_keeps_art_a_layer_effect_moves_to_the_pasteboard() {
 }
 
 #[test]
+fn an_editable_pdf_keeps_hidden_pasteboard_art_in_groups_and_layers() {
+    for (grouped, hide_group) in [(true, false), (false, false), (true, true)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        let inside = s.execute("shape.rectangle", &json!({"x": 20, "y": 28, "width": 40, "height": 32})).unwrap()["id"].clone();
+        let outside = s.execute("shape.rectangle", &json!({"x": 220, "y": 28, "width": 25, "height": 32})).unwrap()["id"].clone();
+        let layer = s.doc().unwrap().doc.layers[0].id;
+        let hidden = if grouped {
+            let group = s.execute("object.group", &json!({"ids": [inside, outside]})).unwrap()["id"].clone();
+            if hide_group { group } else { outside }
+        } else {
+            s.execute("effect.apply", &json!({"ids": [layer.0], "effect": "blur.gaussian", "params": {"radius": 1}})).unwrap();
+            outside
+        };
+        s.execute("object.setProps", &json!({"ids": [hidden], "visible": false})).unwrap();
+
+        let pdf = b64(&s.execute("document.exportPdf", &json!({"preserveEditing": true})).unwrap());
+        // The PDF page rasterizes the blur. Explicitly read the companion in that case
+        // so the page comparison does not hide whether the stored path survived.
+        let options = LoadOptions { native: false, trust_editing_data: !grouped, ..Default::default() };
+        let editor = load::load_with("hidden.pdf", &pdf, &options).unwrap();
+        assert!(editor.editing_data, "grouped={grouped}, hide_group={hide_group}: {:?}", editor.warnings);
+        let frame = editor.doc.artboards[0].rect;
+        let mut recovered = false;
+        editor.doc.walk(|node| {
+            if matches!(node.kind, vectorcraft_doc::NodeKind::Path { .. }) {
+                recovered |= node.geometric_bounds().is_some_and(|bounds| bounds.x0 > frame.x1);
+            }
+        });
+        assert!(recovered, "grouped={grouped}, hide_group={hide_group}");
+    }
+}
+
+#[test]
 fn an_unresolved_pdf_attachment_falls_back_to_the_pages_by_default() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
