@@ -303,6 +303,40 @@ fn preflight_panel_rechecks_missing_files_on_its_timer_and_on_request() {
     assert!(panel.shows(&missing), "Recheck notices a newly missing file before the timer");
 }
 
+#[test]
+fn preflight_panel_refreshes_print_art_after_the_background_check() {
+    let dir = vectorcraft_testkit::TempDir::new("ui-preflight-print-link-worker");
+    let image = dir.join("photo.png");
+    let saved = dir.join("print.vectorcraft");
+    image::RgbaImage::from_pixel(600, 300, image::Rgba([180, 20, 40, 255])).save(&image).unwrap();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+    app.session.execute("file.place", &json!({"path": image, "at": [200, 150]})).unwrap();
+    app.session.execute("document.save", &json!({"path": saved})).unwrap();
+    let bytes = std::fs::read(&image).unwrap();
+    std::fs::remove_file(&image).unwrap();
+    app.session.execute("document.open", &json!({"path": saved})).unwrap();
+    std::fs::write(&image, bytes).unwrap();
+    app.ui.preflight_panel.options.output = 1;
+
+    let jobs = Arc::new(craft::host::ManualJobs::new());
+    app.host = Arc::new(craft::host::Host::builder(app.host.app().clone()).i18n(crate::i18n::shared()).jobs(jobs.clone()).build());
+    let mut panel = Panel::new(app, show);
+    let warning = "linked image output as its preview";
+    let warns = |panel: &Panel| panel.app().ui.preflight_panel.cache.report["outputWarnings"].to_string().contains(warning);
+    assert!(!warns(&panel));
+    assert_eq!(jobs.waiting(), 1, "the panel queues a source check");
+    panel.advance(RECHECK);
+    panel.frame();
+    assert_eq!(jobs.waiting(), 1, "the timer leaves the running check in place");
+    std::fs::remove_file(&image).unwrap();
+    panel.frame();
+    assert!(!warns(&panel), "the cached report is still displayed until the worker answers");
+    assert!(jobs.run_next());
+    panel.frame();
+    assert!(warns(&panel), "the result refreshes the report before the next timer tick");
+}
+
 /// A missing file's finding offers Relink… under its row and in its menu where a file can be picked, and neither in
 /// the web build, whose picks give no path to relink to.
 #[test]

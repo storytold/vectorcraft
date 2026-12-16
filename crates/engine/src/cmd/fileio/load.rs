@@ -92,6 +92,9 @@ pub struct RasterImage {
     pub note: Option<String>,
 }
 
+/// The error of a `layerComp` that `document.open` can't apply.
+const LAYER_COMP_ONLY: &str = "layerComp applies to a PSD or PSB file opened with its layers";
+
 pub(super) fn err(e: impl std::fmt::Display) -> EngineError {
     EngineError::Other(e.to_string())
 }
@@ -507,6 +510,9 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
         None => err(format!("can't open `{name}`: not a format VectorCraft reads (see document.formats)")),
     })?;
     let title = file_name(name);
+    if opts.layer_comp.is_some() && !(matches!(format.id, "psd" | "psb") && opts.layers) {
+        return Err(bad("document.open", LAYER_COMP_ONLY));
+    }
     // The File Info a PDF, `.ai` or `.ait` gives.
     let mut file_info = None;
     let mut converted = false;
@@ -724,11 +730,19 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
         }
         // A PSD or PSB file's layers become layers (`layers`, default on); without layers, or with
         // `layers: false`, its merged image opens. Layers that can't be read leave the merged image.
-        "psd" | "psb" if opts.layers => match super::psdlayers::import_active(bytes, opts.hidden_layers) {
-            Ok(Some((doc, warnings))) => (doc, warnings, false),
-            Ok(None) => (raster_doc(&title, bytes)?, vec![], false),
-            Err(e) => (raster_doc(&title, bytes)?, vec![format!("the layers can't be read ({e}): the file opened as its merged image")], false),
-        },
+        // A `layerComp` the file doesn't list is an error.
+        "psd" | "psb" if opts.layers => {
+            let comp = super::psdcomps::chosen(bytes, opts.layer_comp.as_ref()).map_err(|e| bad("document.open", e))?;
+            match super::psdlayers::import_active(bytes, opts.hidden_layers, comp.as_ref()) {
+                Ok(Some((doc, warnings))) => (doc, warnings, false),
+                Ok(None) => (raster_doc(&title, bytes)?, vec![], false),
+                // The merged image shows the layers as the file stores them, not as the comp does.
+                Err(e) if comp.is_some() => {
+                    return Err(bad("document.open", format!("the layers can't be read ({e}), so the layer comp can't be applied")));
+                }
+                Err(e) => (raster_doc(&title, bytes)?, vec![format!("the layers can't be read ({e}): the file opened as its merged image")], false),
+            }
+        }
         // A `.pcraft` document opens as its full-size image, its layers combined, or its preview
         // with a note that says so.
         "pcraft" => {
@@ -966,10 +980,16 @@ pub fn read_for_open_asking(
 ) -> Result<ReadFile> {
     let opts = LoadOptions { path: path.clone(), ..LoadOptions::from_params("document.open", p)? };
     let choice = crate::cmd::colormgmt::ProfileChoice::param(p, "document.open")?;
+    // Linked pages, an importer plug-in and a text file don't read a PSD file's layers.
+    let psd = || detect(name, bytes).is_some_and(|f| matches!(f.id, "psd" | "psb")) && !crate::cmd::place::opens_as_text(name, bytes);
+    if opts.layer_comp.is_some() && (opts.link_pages || !psd()) {
+        return Err(bad("document.open", LAYER_COMP_ONLY));
+    }
     let (loaded, color_mode) = if opts.link_pages {
         (linked_pages(name, bytes, path.as_deref(), &opts)?, None)
     } else {
         match super::importer::pick(name, bytes, p)? {
+            Some(_) if opts.layer_comp.is_some() => return Err(bad("document.open", LAYER_COMP_ONLY)),
             Some(plugin) => (super::importer::load(name, bytes, &plugin, p)?, opts.color_mode),
             // The color mode `p` asks for converts the colors after the policies did, through the
             // profiles the document keeps.
@@ -1715,17 +1735,59 @@ pub(crate) fn preview_dcs_clip(blob: &ImageBlob) -> Option<craft_geom::PathData>
 
 /// The clipping path in PNG `png`'s text chunk of `keyword`, as [`png_clip`] reads it.
 fn png_text_clip(png: &[u8], keyword: &str) -> Option<craft_geom::PathData> {
+    let json = png_text(png, keyword).filter(|json| json.len() <= MAX_PNG_CLIP)?;
+    craft_geom::path::with_anchor_budget(craft_geom::path::MAX_READ_ANCHORS, || serde_json::from_slice(json).ok())
+}
+
+fn png_text<'a>(png: &'a [u8], keyword: &str) -> Option<&'a [u8]> {
     if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
         return None;
     }
     let keyword = [keyword.as_bytes(), &[0]].concat();
-    let json = super::ppi::png_chunks(png)
+    super::ppi::png_chunks(png)
         .take_while(|(ty, _)| *ty != b"IDAT")
-        .find_map(|(ty, data)| data.strip_prefix(keyword.as_slice()).filter(|_| ty == b"tEXt"))?;
-    if json.len() > MAX_PNG_CLIP {
+        .find_map(|(ty, data)| data.strip_prefix(keyword.as_slice()).filter(|_| ty == b"tEXt"))
+}
+
+/// The sidecar timestamps recorded in a DCS preview, in TIFF plate-file order. They allow a later
+/// copy to be checked against the original image key even when the filesystem timestamps differ.
+const DCS_STAMPS_KEYWORD: &str = "VectorCraft DCS plate timestamps";
+const DCS_KEY_KEYWORD: &str = "VectorCraft DCS image key";
+
+/// Distinguish a legacy preview from one with unreadable plate identity metadata.
+pub(crate) fn has_dcs_identity(png: &[u8]) -> bool {
+    png_text(png, DCS_KEY_KEYWORD).is_some() || png_text(png, DCS_STAMPS_KEYWORD).is_some()
+}
+
+/// A pasted DCS image's full TIFF key after plate renames, independent of its resource name.
+pub(crate) fn preview_dcs_key(png: &[u8]) -> Option<&str> {
+    let key = std::str::from_utf8(png_text(png, DCS_KEY_KEYWORD)?).ok()?;
+    (key.len() == 19 && key.strip_prefix("img")?.bytes().all(|b| b.is_ascii_hexdigit())).then_some(key)
+}
+
+pub(crate) fn preview_with_dcs_key(mut blob: ImageBlob) -> ImageBlob {
+    if let Some(proxy) = &blob.proxy {
+        let key = blob.content_key();
+        if preview_dcs_key(proxy) != Some(key.as_str()) {
+            let mut entries = vec![(DCS_KEY_KEYWORD, key.into())];
+            entries.extend(dcs_stamp_text(&blob));
+            blob.proxy = Some(std::sync::Arc::new(vectorcraft_render::encode::png::with_text(proxy.to_vec(), &entries)));
+        }
+    }
+    blob
+}
+
+fn dcs_stamp_text(blob: &ImageBlob) -> Option<(&'static str, std::borrow::Cow<'static, str>)> {
+    let stamps: Vec<_> = blob.plate_files().into_iter().map(|f| f.modified).collect();
+    if stamps.is_empty() {
         return None;
     }
-    craft_geom::path::with_anchor_budget(craft_geom::path::MAX_READ_ANCHORS, || serde_json::from_slice(json).ok())
+    Some((DCS_STAMPS_KEYWORD, serde_json::to_string(&stamps).ok()?.into()))
+}
+
+pub(crate) fn preview_dcs_stamps(png: &[u8]) -> Option<Vec<u64>> {
+    let text = png_text(png, DCS_STAMPS_KEYWORD).filter(|text| text.len() <= 8192)?;
+    serde_json::from_slice(text).ok()
 }
 
 /// The imported clipping-path marker in a stored PNG or CMYK TIFF, within the path budget.
@@ -1753,23 +1815,29 @@ pub(crate) fn image_clip(blob: &ImageBlob) -> Option<craft_geom::PathData> {
     craft_geom::path::with_anchor_budget(craft_geom::path::MAX_READ_ANCHORS, || serde_json::from_slice(json).ok())
 }
 
-/// `blob` with its preview keeping the clipping path its PNG or TIFF keeps ([`image_clip`]), in a
-/// text chunk of the preview PNG as [`png_with_clip`] writes it, or the clipping path of the DCS
-/// file it was read from ([`ImageBlob::separated_clip`]), in a text chunk of
-/// [`DCS_CLIP_KEYWORD`]: a document saved without its linked files holds the preview alone, and
-/// the Links commands then still know a clip group of that path as the file's. Unchanged without a
-/// preview or a clipping path, and for a preview that keeps the path already.
-pub(crate) fn preview_with_clip(mut blob: ImageBlob) -> ImageBlob {
-    let Some(proxy) = blob.proxy.clone().filter(|p| !std::sync::Arc::ptr_eq(p, &blob.bytes)) else { return blob };
-    let Some((keyword, clip)) = blob.separated_clip().map(|c| (DCS_CLIP_KEYWORD, c)).or_else(|| image_clip(&blob).map(|c| (CLIP_KEYWORD, c))) else {
-        return blob;
-    };
-    if png_text_clip(&proxy, keyword).is_some() {
-        return blob;
+/// Record the file clipping path and plate timestamps when creating a preview.
+pub(crate) fn preview_with_clip(blob: ImageBlob) -> ImageBlob {
+    preview_with_metadata(blob, false)
+}
+
+/// Keep a preview's file clipping path and, for multi-file DCS, the TIFF's plate timestamps.
+/// A save without linked files retains only the preview. A retained preview still belongs to
+/// its original resource key, even if the reopened TIFF's plate timestamps have changed.
+pub(crate) fn preview_with_metadata(mut blob: ImageBlob, kept_preview: bool) -> ImageBlob {
+    let Some(proxy) = blob.proxy.as_ref().filter(|p| !std::sync::Arc::ptr_eq(p, &blob.bytes)) else { return blob };
+    let mut entries = vec![];
+    if let Some((keyword, clip)) = blob.separated_clip().map(|c| (DCS_CLIP_KEYWORD, c)).or_else(|| image_clip(&blob).map(|c| (CLIP_KEYWORD, c)))
+        && png_text_clip(proxy, keyword).is_none()
+        && let Some(json) = serde_json::to_string(&clip).ok().filter(|j| j.len() <= MAX_PNG_CLIP)
+    {
+        entries.push((keyword, json.into()));
     }
-    let Some(json) = serde_json::to_string(&clip).ok().filter(|j| j.len() <= MAX_PNG_CLIP) else { return blob };
-    let png = vectorcraft_render::encode::png::with_text(proxy.to_vec(), &[(keyword, json.into())]);
-    blob.proxy = Some(std::sync::Arc::new(png));
+    if !kept_preview && png_text(proxy, DCS_STAMPS_KEYWORD).is_none() && preview_dcs_key(proxy).is_none_or(|key| key == blob.content_key()) {
+        entries.extend(dcs_stamp_text(&blob));
+    }
+    if !entries.is_empty() {
+        blob.proxy = Some(std::sync::Arc::new(vectorcraft_render::encode::png::with_text(proxy.to_vec(), &entries)));
+    }
     blob
 }
 

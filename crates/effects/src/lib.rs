@@ -39,6 +39,7 @@ pub mod addons;
 mod adjust;
 mod bake;
 mod clip;
+pub mod contour;
 mod distort;
 mod group;
 mod lighting;
@@ -75,8 +76,10 @@ pub use bake::{
     fresh_ids, needs_bake,
 };
 pub use clip::{
-    PieceAlpha, WarpSeams, clip_outline, knockout_silhouette, reshaped_clip_outline, warp_pieces_translucent, warp_pieces_translucent_under,
+    PieceAlpha, WarpSeams, clip_outline, clip_outline_for_output, knockout_silhouette, reshaped_clip_outline, warp_pieces_translucent,
+    warp_pieces_translucent_under,
 };
+pub use distort::transform_move;
 pub use group::{
     OutlineHook, PATHFINDER_EFFECT_PRECISION, PATHFINDER_EFFECTS, PATHFINDER_OPTION_KEYS, PATHFINDER_OPTIONS_DOC, PathfinderEffectOptions,
     compound_shape_area, compound_shape_art, draws_effects, evaluate_container, has_container_appearance, has_pathfinder, is_pathfinder,

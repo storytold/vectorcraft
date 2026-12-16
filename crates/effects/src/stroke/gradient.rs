@@ -1099,9 +1099,11 @@ fn fit_across_gradient(g: &Gradient, max_us: usize) -> (std::borrow::Cow<'_, Gra
     // color edges before adding ordinary rows, rather than fitting a smaller gradient.
     let required = shared_stop_marks(&full_fit);
     let stop_us = if required.len() <= max_us {
-        dedup_us([0.0, 1.0].into_iter().chain(required.iter().copied()).collect())
+        required
     } else {
-        dedup_us([0.0, 1.0].into_iter().chain(required.iter().take(max_us.saturating_sub(2)).copied()).collect())
+        dedup_us(
+            [0.0, 1.0].into_iter().chain(required.iter().copied().filter(|&t| t > 1e-6 && t < 1.0 - 1e-6).take(max_us.saturating_sub(2))).collect(),
+        )
     };
     let extra = max_us.saturating_sub(stop_us.len());
     for rows in (1..=MESH_ROWS.min(extra + 1)).rev() {

@@ -37,7 +37,7 @@ use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use craft_geom::hit::fill_contains;
-use craft_geom::kurbo::{ParamCurve, ParamCurveArclen, ParamCurveNearest, Shape};
+use craft_geom::kurbo::{Line, ParamCurve, ParamCurveArclen, ParamCurveNearest, PathSeg, Shape};
 use craft_geom::{BezPath, FillRule, Point, Rect, SubPath, Vec2};
 use serde_json::json;
 use vectorcraft_brush::Brush;
@@ -254,30 +254,68 @@ fn norm_start(t: f64) -> f64 {
     if s >= 1.0 - 1e-12 || s <= 1e-12 { 0.0 } else { s }
 }
 
-fn nearest_fraction_continued(sp: &SubPath, target: Point, prior_p: Point, prior_tan: Vec2) -> Option<(usize, f64, Point, Vec2, f64)> {
+fn nearest_fraction_continued(
+    sp: &SubPath,
+    target: Point,
+    prior_start: f64,
+    prior_p: Point,
+    branch_tol: f64,
+) -> Option<(usize, f64, Point, Vec2, f64)> {
     let global = nearest_fraction(&craft_geom::PathData::single(sp.clone()), target)?;
-    let movement = target - prior_p;
-    if movement.dot(unit_vec(prior_tan)) < -1e-6 {
+    let lens = seg_lengths(sp);
+    let total: f64 = lens.iter().sum();
+    if total <= 1e-12 {
         return Some(global);
     }
-    let mut prior_seg = 0usize;
-    let mut prior_d = f64::INFINITY;
-    for i in 0..sp.segment_count() {
+    let arc_dist = |a: f64, b: f64| {
+        let d = (a - b).abs();
+        (if sp.closed { d.min(1.0 - d) } else { d }) * total
+    };
+    let step = prior_p.distance(target);
+    let max_arc = (step * 2.0 + branch_tol).min(0.25 * total);
+    if arc_dist(prior_start, global.1) <= max_arc {
+        return Some(global);
+    }
+    let center = prior_start.rem_euclid(1.0) * total;
+    let mut best: Option<(f64, Point, Vec2, f64)> = None;
+    let mut walked = 0.0;
+    for (i, &len) in lens.iter().enumerate() {
+        if len <= 1e-12 {
+            continue;
+        }
+        let seg_start = walked;
+        let seg_end = walked + len;
+        walked = seg_end;
         let seg = sp.segment(i);
-        let nr = seg.nearest(prior_p, 1e-9);
-        let d = nr.distance_sq.sqrt();
-        if d < prior_d {
-            prior_d = d;
-            prior_seg = i;
+        let closed_shifts = [-total, 0.0, total];
+        let open_shifts = [0.0];
+        let shifts: &[f64] = if sp.closed { &closed_shifts } else { &open_shifts };
+        for &shift in shifts {
+            let win_lo = center - max_arc + shift;
+            let win_hi = center + max_arc + shift;
+            let lo = seg_start.max(win_lo);
+            let hi = seg_end.min(win_hi);
+            if hi <= lo + 1e-12 {
+                continue;
+            }
+            let t0 = seg.inv_arclen((lo - seg_start).clamp(0.0, len), 1e-4);
+            let t1 = seg.inv_arclen((hi - seg_start).clamp(0.0, len), 1e-4);
+            if t1 <= t0 + 1e-12 {
+                continue;
+            }
+            let sub = seg.subsegment(t0..t1);
+            let nr = sub.nearest(target, 1e-9);
+            let seg_t = (t0 + (t1 - t0) * nr.t).clamp(0.0, 1.0);
+            let q = seg.eval(seg_t);
+            let d = q.distance(target);
+            if d <= branch_tol && best.is_none_or(|b| d < b.3) {
+                let t = fraction_at(sp, i, seg_t);
+                best = Some((t, q, tangent(&seg, seg_t), d));
+            }
         }
     }
-    let seg = sp.segment(prior_seg);
-    let nr = seg.nearest(target, 1e-9);
-    let d = nr.distance_sq.sqrt();
-    if d <= global.4 + 1e-6 {
-        let q = seg.eval(nr.t);
-        let t = fraction_at(sp, prior_seg, nr.t);
-        return Some((0, t, q, tangent(&seg, nr.t), d));
+    if let Some((t, q, tan, d)) = best {
+        return Some((0, t, q, tan, d));
     }
     Some(global)
 }
@@ -335,8 +373,6 @@ fn crosses_closed_seam(sp: &SubPath, prev_t: f64, next_t: f64, chord: f64) -> bo
     }
     let (s0, s1) = (seg_index_at_fraction(&lens, total, prev_t), seg_index_at_fraction(&lens, total, next_t));
     let (e0, e1) = (edge_of[s0], edge_of[s1]);
-    let turn_at_seam =
-        (s0 == 0 && s1 + 1 == seg_n || s1 == 0 && s0 + 1 == seg_n) && tangent(&sp.segment(s0), 1.0).dot(tangent(&sp.segment(s1), 0.0)) < 1.0 - 1e-4;
     let edge_sum = |range: std::ops::Range<usize>| range.filter(|&k| edge_of[k] != e0 && edge_of[k] != e1).map(|k| lens[k]).sum::<f64>();
     let between_len: f64 = if s0 == s1 || e0 == e1 || (s0 == 0 && s1 + 1 == seg_n) || (s1 == 0 && s0 + 1 == seg_n) {
         0.0
@@ -345,9 +381,9 @@ fn crosses_closed_seam(sp: &SubPath, prev_t: f64, next_t: f64, chord: f64) -> bo
     } else {
         edge_sum(0..s0) + edge_sum(s1 + 1..seg_n)
     };
-    let adjacent = seg_n <= 2 || turn_at_seam || between_len <= 0.5 * chord + 1e-6;
+    let adjacent = seg_n <= 2 || between_len <= 0.5 * chord + 1e-6;
     let wrap_arc = (1.0 - (next_t - prev_t).abs()) * total;
-    adjacent && (turn_at_seam || wrap_arc <= 3.0 * chord + 1e-6)
+    adjacent && wrap_arc <= 4.5 * chord + 1e-6
 }
 
 fn point_to_seg_dist(p: Point, a: Point, b: Point) -> f64 {
@@ -494,48 +530,60 @@ impl<'a> OwnerFillIndex<'a> {
         !scratch.elements().is_empty() && fill_contains(scratch, self.rule, q)
     }
 
+    fn collect_ray_cuts(&self, node: &ShapeBvh, ray: Line, ray_box: Rect, (guide_p, guide_n, max_reach): (Point, Vec2, f64), cuts: &mut Vec<f64>) {
+        let overlaps = |b: Rect| b.x1 >= ray_box.x0 && b.x0 <= ray_box.x1 && b.y1 >= ray_box.y0 && b.y0 <= ray_box.y1;
+        match node {
+            ShapeBvh::Leaf(start, end) => {
+                let perp = Vec2::new(-guide_n.y, guide_n.x);
+                for (r, sp) in &self.items[*start..*end] {
+                    if !overlaps(*r) {
+                        continue;
+                    }
+                    for i in 0..sp.segment_count() {
+                        let seg = sp.segment(i);
+                        for hit in PathSeg::Cubic(seg).intersect_line(ray) {
+                            if (-1e-7..=1.0 + 1e-7).contains(&hit.line_t) {
+                                cuts.push((hit.line_t * max_reach).clamp(0.0, max_reach));
+                            }
+                        }
+                        for end_pt in [seg.p0, seg.p3] {
+                            let delta = end_pt - guide_p;
+                            if delta.dot(perp).abs() <= 1e-5 {
+                                let along = delta.dot(guide_n);
+                                if (-1e-7..=max_reach + 1e-7).contains(&along) {
+                                    cuts.push(along.clamp(0.0, max_reach));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ShapeBvh::Split { bounds, left, right } => {
+                if overlaps(*bounds) {
+                    self.collect_ray_cuts(left, ray, ray_box, (guide_p, guide_n, max_reach), cuts);
+                    self.collect_ray_cuts(right, ray, ray_box, (guide_p, guide_n, max_reach), cuts);
+                }
+            }
+        }
+    }
+
     fn outer_painted_reach(&self, guide_p: Point, guide_n: Vec2, max_reach: f64, want_inside: bool, scratch: &mut BezPath) -> f64 {
         if max_reach <= 0.0 {
             return 0.0;
         }
+        let ray = Line::new(guide_p, guide_p + guide_n * max_reach);
+        let ray_box = Rect::from_points(ray.p0, ray.p1).inflate(1e-5, 1e-5);
         let mut cuts = vec![0.0, max_reach];
-        for (_, sp) in &self.items {
-            let mut points = Vec::new();
-            for i in 0..sp.segment_count() {
-                let seg = sp.segment(i);
-                let len = seg.arclen(1e-3);
-                let steps = (len.ceil() as usize).clamp(1, 256);
-                for k in 0..=steps {
-                    let u = k as f64 / steps as f64;
-                    let dist = len * u;
-                    points.push(seg.eval(seg.inv_arclen(dist, 1e-4)));
-                }
-            }
-            for w in points.windows(2) {
-                let a = w[0];
-                let d = w[1] - a;
-                let v = a - guide_p;
-                let nd = guide_n.x * d.y - guide_n.y * d.x;
-                if nd.abs() <= 1e-12 {
-                    continue;
-                }
-                let t = (v.x * d.y - v.y * d.x) / nd;
-                let s = (v.x * guide_n.y - v.y * guide_n.x) / (d.x * guide_n.y - d.y * guide_n.x);
-                if (-1e-7..=max_reach + 1e-7).contains(&t) && (-1e-7..=1.0 + 1e-7).contains(&s) {
-                    cuts.push(t.clamp(0.0, max_reach));
-                }
-            }
-        }
+        self.collect_ray_cuts(&self.root, ray, ray_box, (guide_p, guide_n, max_reach), &mut cuts);
         cuts.sort_by(f64::total_cmp);
-        cuts.dedup_by(|a, b| (*a - *b).abs() <= 1e-7);
-        let mut outer: f64 = 0.0;
-        for w in cuts.windows(2) {
+        cuts.dedup_by(|a, b| (*a - *b).abs() <= 1e-9);
+        for w in cuts.windows(2).rev() {
             let mid = 0.5 * (w[0] + w[1]);
             if self.contains(guide_p + guide_n * mid, scratch) == want_inside {
-                outer = outer.max(w[1]);
+                return w[1];
             }
         }
-        outer
+        0.0
     }
 }
 
@@ -1368,7 +1416,7 @@ impl Tool for WidthTool {
                     let Some(NodeKind::Path { path, .. }) = cx.doc.node(h.id).map(|n| &n.kind) else { return vec![] };
                     let Some(sp) = path.subpaths.get(h.sub) else { return vec![] };
                     let target = p - *grab_offset;
-                    let Some((_, mut t, mut q, mut tan, _)) = nearest_fraction_continued(sp, target, h.p, h.tan) else {
+                    let Some((_, mut t, mut q, mut tan, _)) = nearest_fraction_continued(sp, target, h.start, h.p, cx.tol(12.0)) else {
                         return vec![];
                     };
                     if ev.mods.shift {
@@ -2726,29 +2774,40 @@ mod tests {
         let mut d = Document::new(500.0, 500.0);
         let l = d.layers[0].id;
         let id = d.alloc_id();
+        let bow_sp =
+            SubPath::polyline(&[Point::new(100.0, 100.0), Point::new(300.0, 300.0), Point::new(100.0, 300.0), Point::new(300.0, 100.0)], true);
+        // Place the start at (196, 196) on segment 0 (~14.06% of perimeter), just before the crossing at (200, 200).
+        let start_t0 = bow_sp.segment(0).nearest(Point::new(196.0, 196.0), 1e-12).t;
+        let start_at = fraction_at(&bow_sp, 0, start_t0);
         let mut ap = Appearance::default_art();
         ap.stroke_mut().unwrap().width = 10.0;
         ap.stroke_mut().unwrap().profile = Some(WidthProfile::lens());
-        ap.stroke_mut().unwrap().profile_start = 0.48;
-        let bow = PathData::single(SubPath::polyline(
-            &[Point::new(100.0, 100.0), Point::new(300.0, 300.0), Point::new(100.0, 300.0), Point::new(300.0, 100.0)],
-            true,
-        ));
-        d.insert(Some(l), 0, Node::path(id, bow, ap)).unwrap();
+        ap.stroke_mut().unwrap().profile_start = start_at;
+        d.insert(Some(l), 0, Node::path(id, PathData::single(bow_sp.clone()), ap)).unwrap();
         let mut sel = Selection::default();
         sel.objects.push(id);
         let p = paint();
         let c = cx(&d, &sel, &p);
         let mut t = WidthTool::default();
         let h = t.visible_start_handles(&c)[0];
-        let start = h.p;
-        let down = t.pointer(&c, &ev(PointerKind::Down, h.center(&c).x, h.center(&c).y, Mods::default()));
+        assert!(h.p.distance(Point::new(196.0, 196.0)) < 1e-3);
+        let center = h.center(&c);
+        let down = t.pointer(&c, &ev(PointerKind::Down, center.x, center.y, Mods::default()));
         assert_eq!(down, vec![Action::Begin("Width Profile Start".into())]);
-        let drag = t.pointer(&c, &ev(PointerKind::Drag, h.center(&c).x + 7.0, h.center(&c).y + 1.0, Mods::default()));
+        // Dragging by (7, 1) makes the target (203, 197), closer to the crossing diagonal (~65.1%),
+        // but must advance only to (200, 200) on the grabbed diagonal.
+        let drag = t.pointer(&c, &ev(PointerKind::Drag, center.x + 7.0, center.y + 1.0, Mods::default()));
         let [Action::Preview(cmd, val)] = drag.as_slice() else { panic!("expected preview: {drag:?}") };
         assert_eq!(cmd, "stroke.widthProfile.setStart");
-        let start_after = val["start"].as_f64().unwrap();
-        assert!((start_after - h.start).abs() < 0.2, "bow-tie drag stays on grabbed diagonal: start={start_after}, before={start:?}");
+        let start_mid = val["start"].as_f64().unwrap();
+        let expected_mid = fraction_at(&bow_sp, 0, 0.5);
+        assert!((start_mid - expected_mid).abs() < 1e-3, "stays on grabbed diagonal at crossing: got {start_mid}, want {expected_mid}");
+        assert!(t.start_drag.as_ref().unwrap().0.p.distance(Point::new(200.0, 200.0)) < 1e-2);
+        // Pulling far away onto the crossing diagonal ((196,196) + (44,-36) = (240,160)) falls back to ordinary projection.
+        let away = t.pointer(&c, &ev(PointerKind::Drag, center.x + 44.0, center.y - 36.0, Mods::default()));
+        let [Action::Preview(_, away_val)] = away.as_slice() else { panic!("expected preview: {away:?}") };
+        let start_away = away_val["start"].as_f64().unwrap();
+        assert!((start_away - 0.65).abs() < 0.08, "moving away switches to global projection: got {start_away}");
     }
 
     #[test]
@@ -3263,7 +3322,37 @@ mod tests {
         assert!(crosses_closed_seam(&dup_sp, 0.985, 0.02, 20.0), "zero-length segment does not split collinear top edge");
 
         let sharp_sp = SubPath::polyline(&[Point::new(100.0, 100.0), Point::new(300.0, 100.0), Point::new(300.0, 215.47)], true);
-        assert!(crosses_closed_seam(&sharp_sp, 0.95, 0.05, 5.18), "short drag across a sharp closed seam corner must retain wrap");
+        let sharp_chord = eval_fraction(&sharp_sp, 0.95).unwrap().0.distance(eval_fraction(&sharp_sp, 0.05).unwrap().0);
+        assert!(crosses_closed_seam(&sharp_sp, 0.95, 0.05, sharp_chord), "short drag across a sharp closed seam corner must retain wrap");
+
+        // NonZero three clockwise rectangles leaving an un-probed outside painted band y=281..289 clear it.
+        let mut d_band = Document::new(1200.0, 1400.0);
+        let lb = d_band.layers[0].id;
+        let ib = d_band.alloc_id();
+        let mut apb = Appearance::basic(
+            vectorcraft_color::Paint::solid(vectorcraft_color::Color::WHITE),
+            vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK),
+            160.0,
+        );
+        {
+            let st = apb.stroke_mut().unwrap();
+            st.align = StrokeAlign::Outside;
+            st.profile_start = 0.125;
+            st.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+        }
+        let main_cw =
+            SubPath::polyline(&[Point::new(100.0, 300.0), Point::new(1100.0, 300.0), Point::new(1100.0, 1300.0), Point::new(100.0, 1300.0)], true);
+        let band_top =
+            SubPath::polyline(&[Point::new(400.0, 130.0), Point::new(800.0, 130.0), Point::new(800.0, 281.0), Point::new(400.0, 281.0)], true);
+        let band_bot =
+            SubPath::polyline(&[Point::new(400.0, 289.0), Point::new(800.0, 289.0), Point::new(800.0, 301.0), Point::new(400.0, 301.0)], true);
+        d_band.insert(Some(lb), 0, Node::path(ib, PathData::new(vec![main_cw, band_top, band_bot]), apb)).unwrap();
+        let mut sb = Selection::default();
+        sb.objects.push(ib);
+        let cb = cx(&d_band, &sb, &p);
+        let tb = WidthTool::default();
+        let hb = tb.visible_start_handles(&cb).into_iter().find(|h| h.sub == 0).unwrap();
+        assert!((hb.left - 19.0).abs() < 1e-4, "outer painted band y=281..289 gives reach 19.0, got {}", hb.left);
 
         // Zero-length closed contour gets no start triangle while valid sibling contour keeps one.
         let mut d_zero = Document::new(500.0, 500.0);

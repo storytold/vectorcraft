@@ -52,6 +52,12 @@ pub struct Dashed {
     pub(crate) dot_sub: Vec<usize>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Dash constructions on this thread.
+    pub(super) static DASH_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Apply dash pattern `d` to `bp`. `None` when the pattern is invalid (a negative or non-finite
 /// entry, as in SVG and PDF) or has no positive length (the line is solid), or is too fine to draw
 /// (then the line is drawn solid too).
@@ -80,6 +86,8 @@ pub fn dash_kept(bp: &BezPath, d: &Dash, keep: &dyn Fn(&PathSeg) -> bool) -> Opt
     if !period.is_finite() {
         return None;
     }
+    #[cfg(test)]
+    DASH_BUILDS.with(|builds| builds.set(builds.get() + 1));
     let plans: Vec<Plan> = subpaths(bp)
         .into_iter()
         .map(|(r, closed)| {

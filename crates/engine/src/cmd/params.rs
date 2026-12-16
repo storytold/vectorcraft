@@ -818,7 +818,6 @@ pub const UNCHECKED: &[&str] = &[
     "object.puppetWarp",
     "object.rasterize",
     "object.repeat.options",
-    "object.setBounds",
     "object.setOverprint",
     "object.setProps",
     "object.slice.divide",

@@ -3,7 +3,9 @@
 use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
-use vectorcraft_doc::{ArrowAlign, Document, LineCap, LineJoin, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes, WidthProfile};
+use vectorcraft_doc::{
+    ArrowAlign, CharStyle, Document, LineCap, LineJoin, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes, TextObject, WidthProfile,
+};
 
 use crate::Session;
 
@@ -492,10 +494,19 @@ pub fn node_stroke(n: &Node) -> Option<StrokeLayer> {
 }
 
 /// Returns every text run's character stroke with weight and dash lengths in document space.
-pub(crate) fn text_strokes(t: &vectorcraft_doc::TextObject) -> impl Iterator<Item = StrokeLayer> + '_ {
+pub(crate) fn text_strokes(t: &TextObject) -> impl Iterator<Item = StrokeLayer> + '_ {
+    scaled_text_strokes(t, t.runs.iter().map(|run| &run.style))
+}
+
+/// The character strokes the whole-text paint proxy compares, with weights in document space.
+pub(crate) fn proxy_text_strokes(t: &TextObject) -> impl Iterator<Item = StrokeLayer> + '_ {
+    scaled_text_strokes(t, t.proxy_styles())
+}
+
+fn scaled_text_strokes<'a>(t: &TextObject, styles: impl Iterator<Item = &'a CharStyle>) -> impl Iterator<Item = StrokeLayer> {
     let scale = vectorcraft_doc::Scaling::factor(t.xf).filter(|k| k.is_finite());
-    t.runs.iter().map(move |r| {
-        let mut st = r.style.stroke_layer();
+    styles.map(move |style| {
+        let mut st = style.stroke_layer();
         if let Some(k) = scale {
             scale_layer(&mut st, k);
         }

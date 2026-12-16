@@ -49,15 +49,18 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                 "Objects and Transform",
                 &[
                     "usePreviewBounds",
+                    "alignOpticalCenters",
                     "transformPatternTiles",
                     "scaleCorners",
                     "scaleStrokes",
+                    "trimInnerStrokeLobes",
                     "doubleClickToIsolate",
                     "openEyedropperOptions",
                     "openPathfinderOptions",
                 ],
             ),
             section("Crop Marks", &["japaneseCropMarks"]),
+            section("Gradients", &["showContourGradient"]),
             section("Artboards", &["fadeRegionOutsideArtboard", "artboardUpdateWhileDragging", "moveLockedWithArtboard"]),
             section(
                 "Display",
@@ -206,7 +209,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
     Page {
         id: "File Handling",
         sections: &[
-            section("Saving", &["backgroundSave", "backgroundExport", "useCompression", "hostSaveInPlace"]),
+            section("Saving", &["backgroundSave", "backgroundExport", "exportForScreensExtended", "useCompression", "hostSaveInPlace"]),
             section("Data Recovery", &["autosaveRecovery", "autosaveInterval", "recoveryFolder", "recoveryOffForComplex"]),
             section("Opening Files", &["recentFilesCount", "appendConverted", "svgImportStandardSizing", "pdfImportEmbeddedFonts", "pdfTextAs"]),
             section("Links", &["lowResProxyEps", "updateLinks", "editOriginalSystemDefaults", "editOriginal"]),

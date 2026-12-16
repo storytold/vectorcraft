@@ -464,6 +464,31 @@ fn tiling_patterns_become_pattern_swatches() {
     assert_eq!(colors, vec![Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0)]);
 }
 
+#[test]
+fn tiling_patterns_keep_fill_and_stroke_opacity_set_after_selection() {
+    let p = first_extra(1);
+    let stencil = stream("/PatternType 1 /PaintType 2 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources << >>", "0 0 5 5 re f");
+    let d = open(&one_page(
+        "/CS0 cs 1 0 0 /P0 scn /CS0 CS 0 0 1 /P0 SCN /Alpha gs 2 w 10 10 80 30 re f 10 60 80 30 re S",
+        &format!("/Pattern << /P0 {p} 0 R >> /ColorSpace << /CS0 [/Pattern /DeviceRGB] >> /ExtGState << /Alpha << /ca 0.25 /CA 0.625 >> >>"),
+        &[&stencil],
+    ));
+    let paths = all(&d);
+    let fills: Vec<_> = paths.iter().filter_map(|n| n.appearance.fill()).collect();
+    let strokes: Vec<_> = paths.iter().filter_map(|n| n.appearance.stroke()).collect();
+    let ([fill], [stroke]) = (fills.as_slice(), strokes.as_slice()) else { panic!("expected one pattern fill and one pattern stroke: {paths:?}") };
+    assert_eq!((fill.opacity, stroke.opacity), (0.25, 0.625), "paint-time fill and stroke opacity");
+
+    for (paint, color) in [(&fill.paint, Color::rgb(1.0, 0.0, 0.0)), (&stroke.paint, Color::rgb(0.0, 0.0, 1.0))] {
+        let Paint::Pattern { pattern, .. } = paint else { panic!("expected pattern paint: {paint:?}") };
+        let cell = &d.patterns.iter().find(|p| p.name == *pattern).expect("the referenced pattern").art;
+        let [tile] = cell.as_slice() else { panic!("expected one painted tile: {cell:?}") };
+        let tile_fill = tile.appearance.fill().expect("the pattern's painted tile");
+        assert_eq!(tile_fill.paint.color(), Some(color));
+        assert_eq!(tile.opacity * tile_fill.opacity, 1.0, "alpha belongs to the pattern use, not its tile");
+    }
+}
+
 /// Links in the chains of nested patterns and soft masks below: more than are read.
 const CHAIN: usize = 12;
 
@@ -481,7 +506,10 @@ fn patterns_nested_too_deeply_stop_with_a_warning() {
     let cells: Vec<String> = (0..CHAIN)
         .map(|i| {
             let (resources, content) = if i + 1 < CHAIN {
-                (format!("/Pattern << /P0 {} 0 R >>", first + i + 1), "/Pattern cs /P0 scn 0 0 5 5 re f")
+                (
+                    format!("/Pattern << /P0 {} 0 R >> /ExtGState << /Alpha << /ca 0.375 >> >>", first + i + 1),
+                    "/Pattern cs /P0 scn /Alpha gs 0 0 5 5 re f",
+                )
             } else {
                 (String::new(), "1 0 0 rg 0 0 5 5 re f")
             };
@@ -489,8 +517,20 @@ fn patterns_nested_too_deeply_stop_with_a_warning() {
             stream(&format!("{cell} /Resources << {resources} >>"), content)
         })
         .collect();
-    let w = warnings_of(&cells, &format!("/Pattern << /P0 {first} 0 R >>"), "/Pattern cs /P0 scn 0 0 100 100 re f");
-    assert!(w.iter().any(|w| w.contains("tiling patterns nested too deeply")), "{w:?}");
+    let extra: Vec<&str> = cells.iter().map(String::as_str).collect();
+    let report = open_with(&one_page("/Pattern cs /P0 scn 0 0 100 100 re f", &format!("/Pattern << /P0 {first} 0 R >>"), &extra), |_| {});
+    assert!(report.warnings.iter().any(|w| w.contains("tiling patterns nested too deeply")), "{:?}", report.warnings);
+    let mut fallback_opacities = Vec::new();
+    for tile in report.document.patterns.iter().flat_map(|p| &p.art) {
+        tile.walk(&mut |n| {
+            if let Some(fill) = n.appearance.fill()
+                && fill.paint.color() == Some(Color::rgb(0.5, 0.5, 0.5))
+            {
+                fallback_opacities.push(fill.opacity);
+            }
+        });
+    }
+    assert_eq!(fallback_opacities, [0.375], "the flat grey fallback retains the opacity of the pattern it replaces");
 }
 
 /// Soft masks whose groups draw through the next mask are read only so many levels deep: a chain

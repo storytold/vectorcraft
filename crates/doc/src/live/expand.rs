@@ -1,5 +1,5 @@
 use super::envelope::{EnvelopeOptions, PreserveShape, expand_envelope};
-use super::mesh::GradientMesh;
+use super::mesh::{GradientMesh, MeshPiece};
 use super::warp::map_nonlinear;
 use super::{
     Affine, Appearance, AppearanceItem, Arc, Color, FillLayer, ImageObject, Node, NodeId, NodeKind, Paint, PathData, Point, Rect, SubPath, Vec2,
@@ -140,7 +140,12 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Node {
                 *c = Arc::new(map_node(c, w));
             }
         }
-        NodeKind::Mesh(m) => m.map(w.f),
+        NodeKind::Mesh(m) => {
+            m.map(w.f);
+            if let Some(extras) = out.extras_if_any() {
+                extras.mesh_grid = None;
+            }
+        }
         NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {
             if let Some(d) = &deeper {
                 // The type's outlines in its art are type (an envelope inside the envelope, #6644).
@@ -407,11 +412,16 @@ pub fn is_drawn_live(n: &Node) -> bool {
 }
 
 /// Mesh tessellation as flat-filled paths (no stroke): each patch cut `n`×`n`, its quads joined
-/// where the colour hardly changes ([`GradientMesh::pieces`]).
+/// where the color hardly changes ([`GradientMesh::pieces`]).
 pub fn mesh_quad_nodes(m: &GradientMesh, n: usize) -> Vec<Node> {
+    mesh_piece_nodes(m, m.pieces(n))
+}
+
+/// Turn the mesh pieces into filled paths and carry over their source inks.
+pub fn mesh_piece_nodes(m: &GradientMesh, pieces: Vec<MeshPiece>) -> Vec<Node> {
     let mut patch = None;
     let mut sources = None;
-    m.pieces(n)
+    pieces
         .into_iter()
         .map(|q| {
             // Pieces of one patch share attribution, including after envelopes move them.
@@ -479,7 +489,12 @@ pub fn expanded_group(n: &Node, outline: Outliner) -> Node {
 /// [`expanded_group`] with [`Hooks`].
 pub fn expanded_group_hooks(n: &Node, hooks: Hooks) -> Node {
     let _generating = Generating::enter();
-    let mut expanded = expand_live_hooks(n, hooks);
+    expanded_group_with_children(n, expand_live_hooks(n, hooks))
+}
+
+/// `n` evaluated into a group of `expanded`, with `n`'s id, name, visibility, lock, transparency
+/// and opacity mask. Its effects and other extras are left to the caller.
+pub fn expanded_group_with_children(n: &Node, mut expanded: Vec<Node>) -> Node {
     let mut g = if matches!(&n.kind, NodeKind::Repeat(r) if matches!(&r.kind, crate::RepeatKind::Repeater(grid) if grid.clipped))
         && expanded.len() == 1
         && expanded[0].clips()
@@ -628,10 +643,11 @@ fn subtree_has_drawn_live(n: &Node) -> bool {
     any
 }
 
-/// Largest stroke outset in a subtree (for visual bounds of envelopes, blends and repeats, and the
-/// reach of symbol art), type's character strokes included as type's own visual bounds measure them
-/// ([`crate::TextObject::char_stroke_outset`]): in an envelope they paint at their own weight
-/// around the bent glyphs, past its grid where the glyphs reach its edge (#6644). With
+/// Largest paint outset in a subtree (for visual bounds of envelopes, blends and repeats, and the
+/// reach of symbol art), character fills and strokes included as type's own visual bounds measure them
+/// ([`crate::TextObject::char_paint_outset`]): in an envelope they paint at their own weight
+/// around the bent glyphs, past its grid where the glyphs reach its edge (#6644). Strokes on
+/// type frames and baselines also count outside perspective, where the type path draws. With
 /// `symbols`, the outsets in the art of the symbols its instances show count too
 /// ([`crate::symbols::ArtBox::reach`]), grown by [`crate::SymbolBoxes::brush_pad`]. In boxes made
 /// by [`crate::SymbolBoxes::without_art_strokes`], the outsets in the art do not count, and the pad
@@ -642,7 +658,10 @@ pub(crate) fn max_outset(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxe
         n.walk_art(&mut |c| {
             o = o.max(c.appearance.outset());
             if let NodeKind::Text(t) = &c.kind {
-                o = o.max(t.char_stroke_outset());
+                o = o.max(t.char_paint_outset());
+                if c.extras().perspective.is_none() {
+                    o = o.max(t.type_path_outset());
+                }
             }
             if let (Some(s), NodeKind::SymbolInstance { symbol, .. }) = (symbols, &c.kind)
                 && let Some(art) = s.art(symbol)

@@ -618,7 +618,7 @@ pub(crate) mod testutil {
             let mut moves = false;
             clip.walk(&mut |n| moves |= n.appearance.effects.iter().any(|e| e.visible && e.id == "test.move"));
             if !moves {
-                return None;
+                return vectorcraft_effects::reshaped_clip_outline(clip);
             }
             Some(vectorcraft_doc::hit::clip_regions(clip).into_iter().next().map(|(mut bp, rule)| {
                 bp.apply_affine(craft_geom::Affine::translate((100.0, 0.0)));
@@ -636,6 +636,33 @@ pub(crate) mod testutil {
             Node::new(g, vectorcraft_doc::NodeKind::Group { children: vec![std::sync::Arc::new(path), std::sync::Arc::new(picture)], clip: true });
         d.insert(Some(l), 1, group).unwrap();
         (d, g, art)
+    }
+
+    /// A clip made from a wide outlined stroke, with a diagonal edge entirely inside its inner lobe.
+    pub fn doc_with_stroke_lobe_clip() -> (Document, Point, Point) {
+        use vectorcraft_effects::stroke::trim_key;
+
+        let (mut doc, group, art) = doc_with_moved_clip_region();
+        vectorcraft_doc::hit::set_live_art(|_, n| vectorcraft_doc::live::expand_live(n), trim_key);
+        let mask = doc.node(group).unwrap().children().unwrap()[0].id;
+        let center = Point::new(450.0, 450.0);
+        let mut arc = craft_geom::BezPath::new();
+        arc.move_to(center + (30.0, 0.0));
+        kurbo::Arc::new(center, (30.0, 30.0), 0.0, 1.5 * std::f64::consts::PI, 0.0).to_cubic_beziers(0.01, |a, b, c| arc.curve_to(a, b, c));
+        let mut clip = Node::path(mask, craft_geom::PathData::from_bezpath(&arc), Appearance::default());
+        clip.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "path.outlineStroke".into(),
+            params: serde_json::json!({"width": 150}),
+            visible: true,
+        });
+        *doc.node_mut(mask).unwrap() = clip;
+        let (a, b) = (center + (8.0, -21.0), center + (24.0, -13.0));
+        let mut edge = craft_geom::BezPath::new();
+        edge.move_to(a);
+        edge.line_to(b);
+        let paint = Appearance::basic(vectorcraft_color::Paint::None, vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), 1.0);
+        *doc.node_mut(art).unwrap() = Node::path(art, craft_geom::PathData::from_bezpath(&edge), paint);
+        (doc, a, b)
     }
 
     /// A new layer of `d`, above the others, with the unpainted rectangle `mask` as its clipping
@@ -760,6 +787,7 @@ pub(crate) mod testutil {
             smart_guides: true,
             guides: true,
             guides_visible: true,
+            hide_templates: false,
             snap_to_grid: false,
             force_snap_to_grid: true,
             show_bbox: true,

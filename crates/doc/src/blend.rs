@@ -1985,7 +1985,7 @@ fn supplies_point_paint(shape: &Node) -> bool {
 /// steps draw, or the pair contributes nothing when that reach is zero. Pairs with neither object
 /// a point contribute nothing.
 pub(crate) fn point_pair_reach(a: &Arc<Node>, b: &Arc<Node>, symbols: Option<&crate::SymbolBoxes>) -> Option<Rect> {
-    point_pair_reach_with(a, b, symbols, 0.0).0
+    point_pair_reach_with(a, b, symbols, 0.0, &Node::geometric_bounds).0
 }
 
 /// How far a stroke interpolated between `x` and `y` by [`lerp_stroke`] can paint from its path,
@@ -2068,18 +2068,41 @@ fn never_paints(x: &StrokeLayer, y: &StrokeLayer) -> bool {
 /// Content whose reach misses the clipping masks' bounds contributes no padding.
 /// 0 when no pair has a point key.
 pub(crate) fn point_pair_pad(a: &Arc<Node>, b: &Arc<Node>, symbols: Option<&crate::SymbolBoxes>) -> f64 {
-    point_pair_reach_with(a, b, symbols, 0.0).1
+    point_pair_reach_with(a, b, symbols, 0.0, &Node::geometric_bounds).1
 }
 
-/// [`point_pair_reach`] for a pair whose enclosing paired groups' strokes reach `extra`, and the
+/// Combine measured keys, interpolated point strokes, and a spine in the same measuring frame.
+pub(crate) fn visual_bounds(
+    keys: &[Arc<Node>],
+    spine: Option<Rect>,
+    bounds: Option<Rect>,
+    symbols: Option<&crate::SymbolBoxes>,
+    measure: impl Fn(&Node) -> Option<Rect>,
+) -> Option<Rect> {
+    let mut outset = crate::live::max_outset(keys, symbols);
+    let bounds = keys.windows(2).fold(bounds, |acc, pair| {
+        let (reach, pad) = point_pair_reach_with(&pair[0], &pair[1], symbols, 0.0, &measure);
+        outset = outset.max(pad);
+        craft_geom::union_opt(acc, reach)
+    });
+    craft_geom::union_opt(bounds, spine.map(|r| r.inflate(outset, outset)))
+}
+
+/// For a pair whose enclosing paired groups' strokes reach `extra`, return the step bounds and the
 /// largest amount it grows a box by ([`point_pair_pad`]).
-fn point_pair_reach_with(a: &Arc<Node>, b: &Arc<Node>, symbols: Option<&crate::SymbolBoxes>, extra: f64) -> (Option<Rect>, f64) {
+fn point_pair_reach_with(
+    a: &Arc<Node>,
+    b: &Arc<Node>,
+    symbols: Option<&crate::SymbolBoxes>,
+    extra: f64,
+    measure: &impl Fn(&Node) -> Option<Rect>,
+) -> (Option<Rect>, f64) {
     match (&a.kind, &b.kind) {
         (NodeKind::Group { children: ca, clip: k1 }, NodeKind::Group { children: cb, clip: k2 }) if k1 == k2 && !(*k1 && ca.len() != cb.len()) => {
             let extra = extra + step_stroke_reach(&a.appearance, &b.appearance);
             let reach = |pairs: usize| {
                 ca.iter().zip(cb).skip(pairs).fold((None, 0.0f64), |(acc, pad), (x, y)| {
-                    let (r, p) = point_pair_reach_with(x, y, symbols, extra);
+                    let (r, p) = point_pair_reach_with(x, y, symbols, extra, measure);
                     (craft_geom::union_opt(acc, r), pad.max(p))
                 })
             };
@@ -2087,11 +2110,11 @@ fn point_pair_reach_with(a: &Arc<Node>, b: &Arc<Node>, symbols: Option<&crate::S
                 return reach(0);
             }
             let (Some(ma), Some(mb)) = (ca.first(), cb.first()) else { return (None, 0.0) };
-            let masks = craft_geom::union_opt(ma.geometric_bounds(), mb.geometric_bounds());
+            let masks = craft_geom::union_opt(measure(ma), measure(mb));
             let (content, content_pad) = reach(1);
             let content = content.zip(masks).map(|(r, m)| Rect::new(r.x0.max(m.x0), r.y0.max(m.y0), r.x1.min(m.x1), r.y1.min(m.y1)));
             let content = content.filter(|r| r.x0 <= r.x1 && r.y0 <= r.y1);
-            let (mask, mask_pad) = point_pair_reach_with(ma, mb, symbols, extra);
+            let (mask, mask_pad) = point_pair_reach_with(ma, mb, symbols, extra, measure);
             (craft_geom::union_opt(mask, content), content.map_or(mask_pad, |_| mask_pad.max(content_pad)))
         }
         _ => {
@@ -2105,19 +2128,19 @@ fn point_pair_reach_with(a: &Arc<Node>, b: &Arc<Node>, symbols: Option<&crate::S
                     own + crate::live::max_outset(&[a.clone(), b.clone()], symbols)
                 }
             };
-            let both = craft_geom::union_opt(a.geometric_bounds(), b.geometric_bounds());
+            let both = || craft_geom::union_opt(measure(a), measure(b));
             match (is_point_key(a), is_point_key(b)) {
                 (true, false) => {
                     let o = extra + reach(a, b);
-                    (both.map(|r| r.inflate(o, o)), o)
+                    (both().map(|r| r.inflate(o, o)), o)
                 }
                 (false, true) => {
                     let o = extra + reach(b, a);
-                    (both.map(|r| r.inflate(o, o)), o)
+                    (both().map(|r| r.inflate(o, o)), o)
                 }
                 (true, true) => {
                     let o = extra + step_stroke_reach(&a.appearance, &b.appearance);
-                    (both.filter(|_| o > 0.0).map(|r| r.inflate(o, o)), o)
+                    (both().filter(|_| o > 0.0).map(|r| r.inflate(o, o)), o)
                 }
                 (false, false) => (None, 0.0),
             }

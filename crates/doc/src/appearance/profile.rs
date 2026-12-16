@@ -28,7 +28,15 @@ impl StepClusters {
     /// Return the outer `(before, after)` limits of the step cluster covering `u` (within `1e-12`).
     pub fn at(&self, u: f64) -> Option<((f64, f64), (f64, f64))> {
         let i = self.clusters.partition_point(|c| c.hi < u - 1e-12);
-        self.clusters.get(i).filter(|c| c.lo <= u + 1e-12 && c.hi >= u - 1e-12).map(|c| (c.before, c.after))
+        let c = self.clusters.get(i).filter(|c| c.lo <= u + 1e-12 && c.hi >= u - 1e-12)?;
+        if let Some(next) = self.clusters.get(i + 1).filter(|n| n.lo <= u + 1e-12 && n.hi >= u - 1e-12) {
+            let d_cur = (u - 0.5 * (c.lo + c.hi)).abs();
+            let d_next = (u - 0.5 * (next.lo + next.hi)).abs();
+            if d_next < d_cur {
+                return Some((next.before, next.after));
+            }
+        }
+        Some((c.before, c.after))
     }
 }
 
@@ -260,6 +268,7 @@ impl WidthProfile {
                 while end + 1 < pts.len() && (pts[end + 1].0 - pts[end].0).abs() <= 1e-9 {
                     end += 1;
                 }
+                let mut exact = false;
                 let mut g = start;
                 while g <= end {
                     let t = pts[g].0;
@@ -267,12 +276,15 @@ impl WidthProfile {
                     while h <= end && (pts[h].0 - t).abs() <= 1e-12 {
                         h += 1;
                     }
-                    if h - g > 1 && (t - u).abs() <= 1e-12 {
-                        return Some(((pts[g].1, pts[g].2), (pts[h - 1].1, pts[h - 1].2)));
+                    if h - g > 1 {
+                        exact = true;
+                        if (t - u).abs() <= 1e-12 {
+                            return Some(((pts[g].1, pts[g].2), (pts[h - 1].1, pts[h - 1].2)));
+                        }
                     }
                     g = h;
                 }
-                return Some(((pts[start].1, pts[start].2), (pts[end].1, pts[end].2)));
+                return (!exact).then_some(((pts[start].1, pts[start].2), (pts[end].1, pts[end].2)));
             }
         }
         None
@@ -771,5 +783,8 @@ mod tests {
         };
         assert_eq!(separate.step_clusters().at(0.125), Some(((1.0, 1.0), (0.5, 0.5))));
         assert_eq!(separate.step_clusters().at(0.125 + 5e-10), Some(((0.5, 0.5), (0.0, 0.0))));
+        assert_eq!(separate.step_limits_at(0.125), Some(((1.0, 1.0), (0.5, 0.5))));
+        assert_eq!(separate.step_limits_at(0.125 + 5e-10), Some(((0.5, 0.5), (0.0, 0.0))));
+        assert_eq!(separate.step_limits_at(0.125 + 2e-10), None);
     }
 }
