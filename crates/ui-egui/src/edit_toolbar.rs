@@ -281,14 +281,20 @@ pub(crate) fn sanitize(edits: &mut ToolbarEdits) -> [bool; 2] {
 }
 
 /// Change the current toolbar with `f`: an edit that gives back the toolbar as it ships forgets
-/// the edits. Returns the toolbar's slots.
+/// the edits. An edit that changes the toolbar closes the strips torn off the Tools panel whose
+/// group it took away ([`crate::toolbar::close_gone_strips`]). Returns the toolbar's slots.
 fn edit(app: &mut VectorcraftApp, f: impl FnOnce(&mut Vec<ToolbarCategory>) -> Result<(), String>) -> Result<Value, String> {
     let advanced = app.ui.toolbar_advanced;
     let slot = current(&mut app.ui.toolbar_edits, advanced);
-    let mut cats = slot.clone().unwrap_or_else(|| shipped(advanced));
+    let before = slot.clone().unwrap_or_else(|| shipped(advanced));
+    let mut cats = before.clone();
     f(&mut cats)?;
     prune(&mut cats);
+    let changed = cats != before;
     *slot = (cats != shipped(advanced)).then_some(cats);
+    if changed {
+        crate::toolbar::close_gone_strips(app, &crate::toolbar::Owner::Tools);
+    }
     Ok(slots_json(app))
 }
 
@@ -452,8 +458,11 @@ pub(crate) fn command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<R
                     Ok(())
                 });
             }
-            *current(&mut app.ui.toolbar_edits, app.ui.toolbar_advanced) = None;
-            Ok(slots_json(app))
+            let advanced = app.ui.toolbar_advanced;
+            edit(app, |cats| {
+                *cats = shipped(advanced);
+                Ok(())
+            })
         })(),
         _ => return None,
     })
@@ -662,8 +671,15 @@ pub(crate) fn pick_layout(app: &mut VectorcraftApp, advanced: bool) -> Result<()
     if crate::custom_toolbars::drawer_target(&app.ui).is_some() {
         app.run("window.editToolbar", json!({ "open": true }))?;
     }
-    app.ui.toolbar_advanced = advanced;
+    set_layout(app, advanced);
     Ok(())
+}
+
+/// The Tools panel takes the Advanced (`advanced`) or Basic toolbar; an open strip torn off it whose group that
+/// toolbar does not have closes ([`crate::toolbar::close_gone_strips`]).
+pub(crate) fn set_layout(app: &mut VectorcraftApp, advanced: bool) {
+    app.ui.toolbar_advanced = advanced;
+    crate::toolbar::close_gone_strips(app, &crate::toolbar::Owner::Tools);
 }
 
 #[cfg(test)]
