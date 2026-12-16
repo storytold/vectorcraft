@@ -400,6 +400,158 @@ fn a_large_transparent_bitmap_effect_is_cut_off_on_its_own_pixels_in_exports() {
     }
 }
 
+/// PDF 1.3 export flattens a large transparent Bitmap Rasterize on the image's own pixels: the
+/// 40% black art is white on the page and the opaque art stays black.
+#[test]
+fn pdf_1_3_flattening_cuts_a_large_bitmap_effect_off_on_its_own_pixels() {
+    let mut s = large_transparent_bitmap(false);
+    let pdf = s
+        .execute(
+            "document.export",
+            &json!({"format": "pdf", "compatibility": "1.3", "preserveEditing": false,
+                    "flattener": {"balance": 0, "lineArtPpi": 72, "gradientPpi": 72}}),
+        )
+        .unwrap();
+    s.execute("document.open", &json!({"name": "large.pdf", "dataBase64": pdf["dataBase64"]})).unwrap();
+    let png = rgba(&b64(&s.execute("document.export", &json!({"format": "png", "ppi": 72, "background": "transparent"})).unwrap()));
+    assert_eq!(png.get_pixel(50, 50).0, [255; 4], "PDF 1.3 fills the cleared art with opaque white inside the flattened region");
+    assert_eq!(png.get_pixel(10, 10).0, [0, 0, 0, 255], "PDF 1.3 keeps the opaque black art");
+}
+
+/// The EPS TIFF preview shows the cleared 40% black art as white and keeps the opaque corner dark.
+#[test]
+fn eps_preview_cuts_a_large_bitmap_effect_off_on_its_own_pixels() {
+    let mut s = large_transparent_bitmap(false);
+    let options = json!({"useArtboards": true, "previewFormat": "tiffColor", "transparentPreview": false, "thumbnails": false});
+    let out = s.execute("document.exportEps", &options).unwrap();
+    let preview = super::tests_eps::preview_tiff(&b64(&out));
+    let center = preview.get_pixel(preview.width() / 2, preview.height() / 2).0;
+    let corner = preview.get_pixel(preview.width() / 10, preview.height() / 10).0;
+    assert!(center[..3].iter().all(|&c| c >= 250), "EPS preview shows white where the 40% black art clears: {center:?}");
+    assert!(corner[..3].iter().all(|&c| c <= 5), "EPS preview keeps the opaque black art: {corner:?}");
+}
+
+/// The PDF page thumbnail shows the cleared 40% black art as white and keeps the opaque corner dark.
+#[test]
+fn pdf_thumbnail_cuts_a_large_bitmap_effect_off_on_its_own_pixels() {
+    let mut s = large_transparent_bitmap(false);
+    let out = s.execute("document.exportPdf", &json!({"thumbnails": true, "preserveEditing": false})).unwrap();
+    let mut thumbnails = super::tests_pdfwebview::thumbnails(&b64(&out));
+    assert_eq!(thumbnails.len(), 1);
+    let (width, height, rgb) = thumbnails.pop().unwrap();
+    let thumbnail = image::RgbImage::from_raw(width, height, rgb).unwrap();
+    let center = thumbnail.get_pixel(width / 2, height / 2).0;
+    let corner = thumbnail.get_pixel(width / 10, height / 10).0;
+    assert!(center.iter().all(|&c| c >= 250), "PDF thumbnail shows white where the 40% black art clears: {center:?}");
+    assert!(corner.iter().all(|&c| c <= 5), "PDF thumbnail keeps the opaque black art: {corner:?}");
+}
+
+/// PDF export reports a Rasterize fallback once when only the page thumbnail needs it.
+#[test]
+fn pdf_export_reports_a_thumbnail_rasterize_band_fallback_once() {
+    let mut s = session(f64::from(vectorcraft_pdf::THUMBNAIL_SIZE) * 100.0, 600.0, 1);
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 10, "width": 300, "height": 27})).unwrap();
+    // At 2400 ppi the page makes the 10,000 by 900 image directly, within the 64-million-pixel limit.
+    // A 100 pt thumbnail row covers the whole image, exceeding the 8.4-million-pixel band budget.
+    let params = json!({"background": "transparent", "antiAlias": "none", "useDocumentResolution": false, "resolution": 2400});
+    s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+
+    for (command, options, expected) in [
+        ("document.exportPdf", json!({"thumbnails": false, "preserveEditing": false}), 0),
+        ("document.exportPdf", json!({"thumbnails": true, "preserveEditing": false}), 1),
+        ("document.export", json!({"format": "pdf", "thumbnails": true, "preserveEditing": false}), 1),
+    ] {
+        let out = s.execute(command, &options).unwrap();
+        let warnings = out["warnings"].as_array().unwrap();
+        let fallbacks = warnings.iter().filter(|w| w.as_str().is_some_and(|w| w.contains("made at the resolution of the drawing around it"))).count();
+        assert_eq!(fallbacks, expected, "{command} with options {options} returned warnings {warnings:?}");
+    }
+}
+
+/// Flatten Transparency measures coverage on the same grid as color: a 0.3 pt black stripe that a
+/// large transparent Bitmap Rasterize keeps stays partly covered in the flattened image.
+#[test]
+fn flattening_uses_the_bitmap_effects_grid_for_coverage() {
+    let mut s = session(100.0, 100.0, 1);
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ffffff"})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100, "select": false})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10.3, "y": 0, "width": 0.3, "height": 100})).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    let params = json!({"colorModel": "bitmap", "background": "transparent", "useDocumentResolution": false, "resolution": 2400});
+    s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+
+    let flat = s.execute("object.flattenTransparency", &json!({"balance": 0, "lineArtPpi": 72})).unwrap();
+    assert_eq!(flat["rasterized"], 1);
+    let png = rgba(&b64(&s.execute("document.export", &json!({"format": "png", "ppi": 72, "background": "transparent"})).unwrap()));
+    // The 2400 ppi grid resolves the black stripe before the bitmap cutoff. At 72 ppi,
+    // the stripe covers only 30% of the pixel, so the cutoff clears the mostly white pixel.
+    let stripe = png.get_pixel(10, 10).0;
+    assert!(stripe[3] > 0 && stripe[3] < 255 && stripe[0] < 128, "the stripe keeps partial black coverage: {stripe:?}");
+    assert_eq!(png.get_pixel(50, 50)[3], 0, "the white background clears at the bitmap cutoff");
+}
+
+/// Save As and Export of an EPS whose flattened Rasterize image is past the band limits each warn
+/// once that the image was made at the resolution of the drawing around it.
+#[test]
+fn eps_save_and_export_report_a_rasterize_band_fallback_once() {
+    let mut s = session(256.0, 256.0, 1);
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    let art = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 256, "height": 256})).unwrap();
+    s.execute("transparency.set", &json!({"ids": [art["id"]], "opacity": 40})).unwrap();
+    // The transparent square needs flattening, and its 2400 ppi Rasterize image exceeds 64 million pixels.
+    let params = json!({"background": "transparent", "useDocumentResolution": false, "resolution": 2400});
+    s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+
+    let mut options = json!({"format": "eps", "previewFormat": "none", "thumbnails": false, "flattener": {"balance": 0, "lineArtPpi": 72}});
+    let exported = s.execute("document.export", &options).unwrap();
+    let dir = vectorcraft_testkit::TempDir::new("eps-rasterize-fallback");
+    options["path"] = json!(dir.join("large.eps").to_string_lossy());
+    let saved = s.execute("file.saveAs", &options).unwrap();
+    for (command, result) in [("document.export", exported), ("file.saveAs", saved)] {
+        let warnings = result["warnings"].as_array().unwrap();
+        let fallbacks = warnings.iter().filter(|w| w.as_str().is_some_and(|w| w.contains("made at the resolution of the drawing around it"))).count();
+        assert_eq!(fallbacks, 1, "{command} reports the Rasterize band fallback once: {warnings:?}");
+    }
+}
+
+/// A legacy `.ai` save flattens an image masked by a large transparent Bitmap Rasterize on the
+/// effect's own pixels: the 40% black art shows nothing and the opaque art stays black.
+#[test]
+fn legacy_ai_export_cuts_a_large_bitmap_effect_off_on_its_own_pixels() {
+    use std::sync::Arc;
+
+    use craft_geom::Affine;
+    use vectorcraft_doc::{ImageBlob, ImageObject, Node, NodeKind, OpacityMask};
+    use vectorcraft_render::Rendered;
+
+    let mut s = large_transparent_bitmap(false);
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let group = doc.layers[0].children().unwrap()[0].id;
+    // The inverted, unclipped mask reveals the image wherever its black art survives Rasterize.
+    // The effect stays live until the legacy image flattener draws the mask.
+    let mut mask = OpacityMask::new((*doc.remove(group).unwrap()).clone(), false);
+    mask.invert = true;
+    let black = Rendered { width: 100, height: 100, pixels: [0, 0, 0, 255].repeat(100 * 100) };
+    let key = "black".to_string();
+    doc.images.insert(key.clone(), ImageBlob::new("image/png", black.to_png().unwrap()));
+    let image = ImageObject { key, width: 100, height: 100, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+    let mut node = Node::new(doc.alloc_id(), NodeKind::Image(Box::new(image)));
+    node.extras_mut().mask = Some(Box::new(mask));
+    doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
+
+    let ai = s.execute("document.export", &json!({"format": "ai", "aiVersion": 7, "transparentImages": "flatten"})).unwrap();
+    s.execute("document.open", &json!({"name": "large.ai", "dataBase64": ai["dataBase64"]})).unwrap();
+    let png = rgba(&b64(&s.execute("document.export", &json!({"format": "png", "ppi": 72, "background": "transparent"})).unwrap()));
+    assert_eq!(png.get_pixel(50, 50)[3], 0, "legacy .ai leaves the cleared art outside the flattened image's clip");
+    assert_eq!(png.get_pixel(10, 10).0, [0, 0, 0, 255], "legacy .ai keeps the opaque black art");
+}
+
 /// An opaque black 20 pt square covers the top-left corner of a 100 pt square of 40% black.
 /// The group has a transparent Bitmap Rasterize at 2400 ppi (more than 8.4 million pixels),
 /// followed by a Gaussian Blur when `blur` is set.

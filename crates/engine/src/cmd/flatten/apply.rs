@@ -910,10 +910,15 @@ fn render_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, clip: Optio
     let tmp = isolated_doc(doc, art.to_vec());
     let mut r = vectorcraft_render::Renderer::new();
     let no_alpha = o.no_transparency.is_some() && clip.is_some() && !o.preserve_alpha;
+    let opts = vectorcraft_render::RenderOptions {
+        background: (!o.preserve_alpha).then_some([255; 4]),
+        skip_templates: true,
+        rasterize_bands: true,
+        ..Default::default()
+    };
     if no_alpha && doc.color_mode == ColorMode::Cmyk {
         // Drawn as inks over the paper: as screen colours, the file would separate them again,
         // and a CMYK colour comes back with other inks (K moves into C, M and Y).
-        let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), skip_templates: true, ..Default::default() };
         let inks = r.render_region_inks(&tmp, region, scale, &opts);
         vectorcraft_doc::cancel::check()?;
         let (width, height) = vectorcraft_render::region_pixels(region, scale);
@@ -922,7 +927,7 @@ fn render_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, clip: Optio
             return Ok(Raster { blob, width, height, xf, clip });
         }
     }
-    let mut img = r.render_region(&tmp, region, scale, !o.preserve_alpha);
+    let mut img = r.render_region_with(&tmp, region, scale, &opts);
     // The drawing stops early when cancelled: this image is not whole.
     vectorcraft_doc::cancel::check()?;
     if no_alpha {
@@ -968,7 +973,8 @@ fn render_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, clip: Optio
                 hook();
             }
         });
-        let cover = r.render_region(&isolated_doc(&coverage_doc, cover), region, scale, false);
+        let coverage_opts = vectorcraft_render::RenderOptions { background: None, ..opts };
+        let cover = r.render_region_with(&isolated_doc(&coverage_doc, cover), region, scale, &coverage_opts);
         vectorcraft_doc::cancel::check()?;
         for (px, c) in img.pixels.as_chunks_mut::<4>().0.iter_mut().zip(cover.pixels.as_chunks::<4>().0) {
             let k = c[3];

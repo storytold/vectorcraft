@@ -1,4 +1,5 @@
 use super::super::pathops::with_trim_param;
+use super::super::rasterfx;
 use super::analysis::draws_image;
 use super::apply::{apply, plan};
 use super::presets::{FlattenerPreset, saved_preset};
@@ -205,8 +206,9 @@ pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
 fn flatten_roots(s: &mut Session, roots: Vec<NodeId>, o: FlattenOptions) -> Result<Value> {
     let src = s.doc()?.doc.clone();
     let failed = vectorcraft_render::decode_failures();
+    let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let plan = plan(&src, &roots, &o, true)?;
-    let warning = crate::cmd::rasterfx::undecoded_warning(failed);
+    let warnings: Vec<_> = [rasterfx::undecoded_warning(failed), rasterfx::rasterize_band_warning(band_fallbacks)].into_iter().flatten().collect();
     let options = serde_json::to_value(&o).unwrap_or_default();
     if plan.flat.is_empty() && !plan.work.iter().any(|k| k.changes) {
         return Ok(json!({ "ids": roots.iter().map(|i| i.0).collect::<Vec<_>>(), "rasterized": 0, "vector": 0, "options": options }));
@@ -220,8 +222,8 @@ fn flatten_roots(s: &mut Session, roots: Vec<NodeId>, o: FlattenOptions) -> Resu
         Ok(out)
     })?;
     let mut out = json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "rasterized": rasterized, "vector": vector, "options": options });
-    if let Some(w) = warning {
-        out["warning"] = json!(w);
+    if !warnings.is_empty() {
+        out["warning"] = json!(warnings.join("; "));
     }
     Ok(out)
 }

@@ -325,8 +325,9 @@ fn flattened(src: &Document, at: usize, id: NodeId) -> Result<Option<Flat>> {
     let mut without = with.clone();
     without.remove(id)?;
     let mut r = vectorcraft_render::Renderer::new();
-    let shown = r.render_region(&with, region, scale, true);
-    let under = r.render_region(&without, region, scale, true);
+    let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), skip_templates: true, rasterize_bands: true, ..Default::default() };
+    let shown = r.render_region_with(&with, region, scale, &opts);
+    let under = r.render_region_with(&without, region, scale, &opts);
     let (w, h) = (shown.width as usize, shown.height as usize);
     if w == 0 || h == 0 || shown.pixels.len() != w * h * 4 || under.pixels.len() != shown.pixels.len() {
         return Ok(None);

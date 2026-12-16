@@ -1130,7 +1130,8 @@ impl Renderer {
     /// `paint` for a raster of size `(wu, hu)` lying in the document as `space` says: its image on its own
     /// grid ([`Self::rasterize_kept_image`]), or in a frame drawing for output ([`draws_in_bands`])
     /// a larger image drawn in bands and composed into the raster's pixels
-    /// ([`Self::rasterize_bands`]). `None` falls back to the frame's resolution. A frame skips
+    /// ([`Self::rasterize_bands`]). `None` falls back to the frame's resolution. Band planning
+    /// limits and skipped or discarded bands count toward the output warning. A frame skips
     /// further band draws once repeated and discarded band work reaches one extra symbol or image-stack allowance.
     fn first_rasterize(
         &mut self,
@@ -1150,7 +1151,10 @@ impl Renderer {
         }
         let (w, h) = (usize::from(wu), usize::from(hu));
         let cell = r.cell(space.line);
-        let bands = image_bands(rect, cell, space.to_doc, (w, h), rasterize_budget())?;
+        let Some(bands) = image_bands(rect, cell, space.to_doc, (w, h), rasterize_budget()) else {
+            add_rasterize_band_fallbacks(1);
+            return None;
+        };
         if !bands.is_empty()
             && (self.band_extra_symbol_nodes >= vectorcraft_doc::MAX_SYMBOL_NODES
                 || (self.band_extra_stack_work > 0 && self.band_extra_stack_work >= self.stack_budget))

@@ -2413,6 +2413,27 @@ fn a_rasterize_image_drawn_in_bands_leaves_out_an_object_with_an_incomplete_mask
     assert!(r.pixel_fx.values().any(|e| e.image_left_out), "the kept raster reports incomplete mask art");
 }
 
+/// A Rasterize image past the band limits is made at the frame's resolution and counts one band
+/// fallback in every draw, also when the draw reuses the cached raster.
+#[test]
+fn a_rasterize_image_over_the_band_limit_reports_one_fallback_per_draw() {
+    use super::raster::RASTERIZED_FROM_FRAME;
+    use crate::rasterize_band_fallbacks;
+
+    // At 2400 ppi this square has more than 64 million pixels on its own grid.
+    let params = json!({"background": "transparent", "useDocumentResolution": false, "resolution": 2400});
+    let d = doc_with(Rect::new(8.0, 8.0, 264.0, 264.0), Color::BLACK, vec![("rasterize", params)]);
+    let opts = RenderOptions { rasterize_bands: true, artboards: false, ..Default::default() };
+    let mut r = Renderer::new();
+    let from_frame = RASTERIZED_FROM_FRAME.get();
+    for _ in 0..2 {
+        let before = rasterize_band_fallbacks();
+        r.render(&d, 72, 72, Affine::scale(0.25), &opts);
+        assert_eq!(rasterize_band_fallbacks() - before, 1, "each draw reports one fallback, including a cache hit");
+    }
+    assert_eq!(RASTERIZED_FROM_FRAME.get() - from_frame, 1, "the second draw reuses the cached frame-resolution raster");
+}
+
 #[test]
 fn a_rasterize_image_drawn_in_bands_composes_into_the_effect_raster() {
     use super::pixels::BAND_DESTINATION;

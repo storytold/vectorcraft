@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
 use vectorcraft_eps::{EpsOptions, Level, Overprint, Preview, Raster};
-use vectorcraft_render::Rendered;
+use vectorcraft_render::{RenderOptions, Rendered};
 
 use super::super::flatten::{
     FlattenOptions, GRADIENTS_RASTERIZED, expand_transparent_tile_images, flatten_expanded_noting_in, placed_art_shows_transparency,
@@ -293,7 +293,8 @@ fn fit(rect: Rect, max: f64) -> f64 {
 fn render(r: &mut vectorcraft_render::Renderer, doc: &Document, rect: Rect, max: f64, transparent: bool) -> Result<Rendered> {
     let scale = fit(rect, max);
     vectorcraft_render::raster_size(rect, scale).map_err(|e| bad(C, e))?;
-    Ok(r.render_region(doc, rect, scale, !transparent))
+    let opts = RenderOptions { background: (!transparent).then_some([255; 4]), skip_templates: true, rasterize_bands: true, ..Default::default() };
+    Ok(r.render_region_with(doc, rect, scale, &opts))
 }
 
 /// `img` as the writer takes it: straight RGBA.
@@ -356,12 +357,14 @@ pub(super) fn encode_save(doc: &Document, p: &Value) -> Result<Encoded> {
 fn encode_document(doc: &Document, p: &Value, saving: bool) -> Result<Encoded> {
     use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
+    let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let (out, fallback) = with_lobe_fallback(|| encode_document_inner(doc, p, saving));
     let mut out = out?;
     if fallback {
         out.warnings.retain(|warning| warning != STROKE_OUTLINE_LOBES);
         out.warnings.push(STROKE_OUTLINE_LOBES.into());
     }
+    out.warnings.extend(crate::cmd::rasterfx::rasterize_band_warning(band_fallbacks).map(str::to_owned));
     Ok(out)
 }
 

@@ -13,6 +13,7 @@ use vectorcraft_pdf::{
     APP, ActiveProfiles, Overprint, PdfError, PdfOptions, PdfPreset, PdfSettings, Standard, THUMBNAIL_SIZE, Thumbnail, default_preset_name,
     leaves_out_bleed, page_bleed,
 };
+use vectorcraft_render::RenderOptions;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
 use super::super::flatten::{FlattenOptions, GRADIENTS_RASTERIZED, flatten_document_noting_in, see_through_images};
@@ -590,6 +591,7 @@ fn encode_carrying_at(
     let doc = &*filled;
     // A page the file can't hold fails the export before the thumbnails and the flattening.
     vectorcraft_pdf::check_page_sizes(doc, &opts).map_err(|e| pdf_error(cmd, e))?;
+    let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     if opts.settings.thumbnails {
         opts.thumbnails = thumbnails(doc, &opts).map_err(|e| pdf_error(cmd, e))?;
     }
@@ -626,7 +628,6 @@ fn encode_carrying_at(
         .filter(|(i, _)| opts.artboards.as_ref().is_none_or(|boards| boards.contains(i)))
         .map(|(_, a)| craft_geom::Rect::new(a.rect.x0 - left, a.rect.y0 - top, a.rect.x1 + right, a.rect.y1 + bottom))
         .collect();
-    let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     // The transparency flattener can extend an opaque image and its clip past the source art.
     // Select the artwork for raster effects after those edges have been generated.
     let (flat, fallback) = with_lobe_fallback(|| flatten_for(cmd, doc, set, p, &regions));
@@ -712,11 +713,12 @@ pub(super) fn thumbnails(doc: &Document, opts: &PdfOptions) -> std::result::Resu
     });
     let doc = shown.as_ref().unwrap_or(doc);
     let mut r = vectorcraft_render::Renderer::new();
+    let render_opts = RenderOptions { background: Some([255; 4]), skip_templates: true, rasterize_bands: true, ..Default::default() };
     areas
         .into_iter()
         .map(|a| {
             vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
-            let img = r.render_region(doc, a, f64::from(THUMBNAIL_SIZE) / a.width().max(a.height()).max(1.0), true);
+            let img = r.render_region_with(doc, a, f64::from(THUMBNAIL_SIZE) / a.width().max(a.height()).max(1.0), &render_opts);
             // Drawn on white: every pixel is opaque.
             let rgb = img.pixels.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
             Ok(Thumbnail { width: img.width, height: img.height, rgb })
