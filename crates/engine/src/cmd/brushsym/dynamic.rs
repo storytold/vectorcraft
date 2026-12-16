@@ -50,7 +50,7 @@ pub(super) fn fit_overrides(d: &mut Document, ids: &[NodeId]) {
 /// be dynamic.
 fn dynamic_instance(s: &Session, p: &Value, cmd: &str) -> Result<(NodeId, Arc<Node>)> {
     let d = &s.doc()?.doc;
-    let not_one = || EngineError::Other("select a symbol instance".into());
+    let not_one = || bad(cmd, "select a symbol instance");
     let [id] = roots(s, p)?[..] else { return Err(not_one()) };
     let Some(NodeKind::SymbolInstance { symbol, .. }) = d.node(id).map(|n| &n.kind) else { return Err(not_one()) };
     let sym = d.symbols.iter().find(|x| x.name == *symbol).ok_or_else(|| bad(cmd, format!("no symbol named `{n}`", n = symbol)))?;
@@ -111,7 +111,8 @@ pub(super) fn symbol_instance_select_part(s: &mut Session, p: &Value) -> Result<
         return Err(bad(C, "the object is hidden or locked"));
     }
     if !symbol_overrides::part(&art, &path).is_some_and(symbol_overrides::takes_part_paint) {
-        return Err(part_only());
+        // Playback skips a recorded part that no longer takes paint; a live pick gets the status message.
+        return Err(if s.restoring_selection { bad(C, part_only().to_string()) } else { part_only() });
     }
     let shown = json!(path);
     s.select(|_, sel| sel.set_symbol_part(id, path))?;

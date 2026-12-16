@@ -51,6 +51,7 @@ craft-ps = { git = "https://github.com/storytold/craft-libs", rev = "7d314b5f5c1
 craft-psd = { git = "https://github.com/storytold/craft-libs", rev = "7d314b5f5c19ce8ce28b4d8ca1ca29c65baecce4" }
 craft-stream-codecs = { git = "https://github.com/storytold/craft-libs", rev = "7d314b5f5c19ce8ce28b4d8ca1ca29c65baecce4" }
 craft-jxl = { git = "https://github.com/storytold/craft-libs", rev = "7d314b5f5c19ce8ce28b4d8ca1ca29c65baecce4" }
+craft-cfb = { git = "https://github.com/storytold/craft-libs", rev = "7d314b5f5c19ce8ce28b4d8ca1ca29c65baecce4" }
 craft-codepage = { git = "https://github.com/storytold/craft-libs", rev = "7d314b5f5c19ce8ce28b4d8ca1ca29c65baecce4" }
 # The metallic-roughness BRDF and environment light the 3D effects' Roughness and Metallic shade with.
 craft-pbr = { git = "https://github.com/storytold/craft-libs", rev = "7d314b5f5c19ce8ce28b4d8ca1ca29c65baecce4" }

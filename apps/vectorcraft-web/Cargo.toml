@@ -33,6 +33,8 @@ craft-web-api = { git = "https://github.com/storytold/craft-libs", rev = "7d314b
 # in, saves out, unsaved changes; `host`.
 craft-web-host = { git = "https://github.com/storytold/craft-libs", rev = "7d314b5f5c19ce8ce28b4d8ca1ca29c65baecce4", version = "0.1.0" }
 
+# The browser supplies randomness for PDF encryption and scripts.
+getrandom = { version = "0.4", features = ["wasm_js"] }
 wasm-bindgen = "0.2"
 serde_json = { workspace = true }
 wasm-bindgen-futures = "0.4"

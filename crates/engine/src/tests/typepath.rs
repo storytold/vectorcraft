@@ -2756,7 +2756,7 @@ fn review11_freeform_implicit_tool_colors_remain_uneditable() {
 /// Restoring frame selections filters targets that selection commands cannot replay.
 #[test]
 fn review13_restore_frame_selection_is_replayable() {
-    for state in ["visible", "hidden", "locked", "isolated", "allHidden"] {
+    for state in ["visible", "hidden", "locked", "isolated", "allHidden", "converted"] {
         let mut s = session();
         let a = area(&mut s);
         let b = area(&mut s);
@@ -2766,6 +2766,9 @@ fn review13_restore_frame_selection_is_replayable() {
         s.execute("select.none", &json!({})).unwrap();
         if state == "allHidden" {
             s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+        }
+        if state == "converted" {
+            s.execute("type.convertToPointType", &json!({"ids": [a.0]})).unwrap();
         }
         let st = s.active_mut().unwrap();
         match state {
@@ -2791,6 +2794,69 @@ fn review13_restore_frame_selection_is_replayable() {
         assert_eq!(s.doc().unwrap().selection.objects, selected.objects);
         assert_eq!(s.doc().unwrap().selection.is_type_paths(), state != "allHidden");
     }
+}
+
+/// An unavailable frame should not prevent playback from restoring the remaining frame targets.
+#[test]
+fn replaying_a_type_path_restoration_keeps_the_eligible_frames() {
+    for change in ["hide", "delete", "convert"] {
+        let mut s = session();
+        let unavailable = area(&mut s);
+        let visible = area(&mut s);
+        match change {
+            "hide" => s.execute("layer.setProps", &json!({"id": unavailable.0, "visible": false})).unwrap(),
+            "delete" => s.execute("edit.clear", &json!({"ids": [unavailable.0]})).unwrap(),
+            _ => s.execute("type.convertToPointType", &json!({"ids": [unavailable.0]})).unwrap(),
+        };
+        s.execute("select.none", &json!({})).unwrap();
+        let params = json!({"ids": [unavailable.0, visible.0]});
+        assert!(s.execute("select.typePath", &params).is_err());
+        s.replay("command.batch", &json!({"commands": [{"command": "select.typePath", "params": params, "restoredSelection": true}]})).unwrap();
+        let selection = &s.doc().unwrap().selection;
+        assert_eq!(selection.objects, [visible]);
+        assert!(selection.is_type_paths());
+    }
+}
+
+/// A departing tool's restoration whose only frame became point type leaves the current pick alone.
+#[test]
+fn replaying_a_type_path_restoration_with_no_eligible_frame_keeps_the_selection() {
+    let mut s = session();
+    let converted = area(&mut s);
+    let other = area(&mut s);
+    s.execute("type.convertToPointType", &json!({"ids": [converted.0]})).unwrap();
+    s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+    let params = json!({"ids": [converted.0]});
+    let result =
+        s.replay("command.batch", &json!({"commands": [{"command": "select.typePath", "params": params, "restoredSelection": true}]})).unwrap();
+    assert_eq!(result["results"][0]["skipped"], true);
+    assert_eq!(s.doc().unwrap().selection.objects, [other]);
+}
+
+#[test]
+fn replaying_a_type_path_restoration_with_new_art_keeps_the_selection_if_the_frame_became_point_type() {
+    let mut s = session();
+    let other = id_of(&s.execute("shape.rectangle", &json!({"x": 300, "y": 300, "width": 20, "height": 20})).unwrap());
+    s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
+    let frame = id_of(&s.execute("text.create", &json!({"x": 20, "y": 20, "area": {"width": 160, "height": 120}, "text": "Hi"})).unwrap());
+    s.execute("select.typePath", &json!({"ids": [frame.0]})).unwrap();
+    let st = s.doc().unwrap();
+    let uid = st.uid;
+    let saved = st.selection.clone();
+    assert!(saved.new_art.contains(&frame));
+    s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+    let start = s.journal.len();
+    s.restore_tool_selection(uid, saved).unwrap();
+    assert!(s.doc().unwrap().selection.new_art.contains(&frame));
+    let steps = s.journal.since(start).to_vec();
+
+    s.execute("type.convertToPointType", &json!({"ids": [frame.0]})).unwrap();
+    s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+    let before = s.doc().unwrap().selection.clone();
+    for (command, params) in steps {
+        s.replay(&command, &params).unwrap();
+    }
+    assert_eq!(s.doc().unwrap().selection, before);
 }
 
 /// Clearing a named mark validates the target and row, but needs no remaining gradient.

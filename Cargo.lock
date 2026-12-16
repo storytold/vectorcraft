@@ -1364,6 +1364,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-cfb"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=7d314b5f5c19ce8ce28b4d8ca1ca29c65baecce4#7d314b5f5c19ce8ce28b4d8ca1ca29c65baecce4"
+
+[[package]]
 name = "craft-cloud-ui"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=7d314b5f5c19ce8ce28b4d8ca1ca29c65baecce4#7d314b5f5c19ce8ce28b4d8ca1ca29c65baecce4"
@@ -8661,6 +8666,7 @@ dependencies = [
  "cfb",
  "chrono",
  "craft-cdr",
+ "craft-cfb",
  "craft-codepage",
  "craft-doc",
  "craft-docpath",
@@ -8879,6 +8885,7 @@ dependencies = [
 name = "vectorcraft-plugin-worker"
 version = "0.25.3"
 dependencies = [
+ "getrandom 0.4.3",
  "js-sys",
  "vectorcraft-plugins",
  "wasm-bindgen",
@@ -9038,6 +9045,7 @@ dependencies = [
  "craft-fonts-build",
  "craft-geom",
  "craft-proof",
+ "fontique",
  "harfrust 0.13.3",
  "icu_segmenter",
  "kurbo 0.13.1",
@@ -9122,6 +9130,7 @@ dependencies = [
  "egui",
  "egui_extras",
  "egui_kittest",
+ "getrandom 0.4.3",
  "image",
  "log",
  "rustix 1.1.6",
@@ -9161,6 +9170,7 @@ dependencies = [
  "eframe",
  "egui",
  "egui_extras",
+ "getrandom 0.4.3",
  "js-sys",
  "log",
  "serde_json",
