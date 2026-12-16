@@ -678,9 +678,20 @@ fn selection_canvas_anchor_label_respects_template_visibility() {
     app.run("paint.setFill", json!({"color": "#676767", "ids": [rect]})).unwrap();
     app.run("layer.template", json!({"ids": [layer], "on": true})).unwrap();
     app.run("select.none", json!({})).unwrap();
-    assert!(!selection_canvas_anchor_labels(&mut app, 1.0, 1.0)[1], "the visible template covers the anchor");
+    let mut draw = selection_canvas_anchor_frames(&mut app, 1.0, 1.0);
+    let anchor = app.canvas_view().unwrap().to_screen(Point::new(100.0, 100.0));
+    draw(&mut app, vec![egui::Event::PointerMoved(anchor + vec2(-4.0, -4.0))]);
+    assert!(!draw(&mut app, vec![]), "the visible template covers the anchor");
     app.run("view.template", json!({})).unwrap();
-    assert!(selection_canvas_anchor_labels(&mut app, 1.0, 1.0)[1], "Hide Template exposes the anchor");
+    assert!(draw(&mut app, vec![]), "Hide Template exposes the anchor under the stationary pointer");
+    assert!(draw(&mut app, vec![]), "the anchor remains visible");
+    app.run("view.template", json!({})).unwrap();
+    assert!(!draw(&mut app, vec![]), "Show Template covers the anchor under the stationary pointer");
+    app.session.prefs.anchor_path_labels = false;
+    app.run("view.template", json!({})).unwrap();
+    assert!(!draw(&mut app, vec![]), "labels are off with the anchor exposed");
+    app.session.prefs.anchor_path_labels = true;
+    assert!(draw(&mut app, vec![]), "enabling labels refreshes the stationary hover");
 }
 
 #[test]
@@ -700,6 +711,19 @@ fn selection_canvas_suppresses_nearby_anchor_label_only_under_image_frame() {
 }
 
 fn selection_canvas_anchor_labels(app: &mut VectorcraftApp, zoom: f64, scale: f32) -> [bool; 3] {
+    let mut draw = selection_canvas_anchor_frames(app, zoom, scale);
+    let anchor = app.canvas_view().unwrap().to_screen(Point::new(100.0, 100.0));
+    [vec2(0.0, 0.0), vec2(-4.0, -4.0), vec2(-12.0, -12.0)].map(|offset| {
+        draw(app, vec![egui::Event::PointerMoved(anchor + offset)]);
+        draw(app, vec![])
+    })
+}
+
+fn selection_canvas_anchor_frames(
+    app: &mut VectorcraftApp,
+    zoom: f64,
+    scale: f32,
+) -> impl FnMut(&mut VectorcraftApp, Vec<egui::Event>) -> bool + use<> {
     app.select_tool("selection");
     app.ui.task_bar = false;
     app.ui.view.rulers = false;
@@ -713,7 +737,7 @@ fn selection_canvas_anchor_labels(app: &mut VectorcraftApp, zoom: f64, scale: f3
     view.fitted = true;
     let ctx = crate::testing::ui_context();
     let mut time = 0.0;
-    let mut draw = |app: &mut VectorcraftApp, events| {
+    let mut draw = move |app: &mut VectorcraftApp, events| {
         time += 1.0;
         let mut raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
@@ -727,11 +751,7 @@ fn selection_canvas_anchor_labels(app: &mut VectorcraftApp, zoom: f64, scale: f3
         flat_shapes(output.shapes).iter().any(|shape| matches!(shape, Shape::Text(t) if t.galley.text() == "anchor"))
     };
     draw(app, vec![]);
-    let anchor = app.canvas_view().unwrap().to_screen(Point::new(100.0, 100.0));
-    [vec2(0.0, 0.0), vec2(-4.0, -4.0), vec2(-12.0, -12.0)].map(|offset| {
-        draw(app, vec![egui::Event::PointerMoved(anchor + offset)]);
-        draw(app, vec![])
-    })
+    draw
 }
 
 /// A press between a Live Paint Bucket triple-click's clicks that the view tools take (a

@@ -236,7 +236,7 @@ pub struct SelectionTool {
     /// The move snapped to a point or a guide at its last step: the arrow turns hollow.
     snapped: bool,
     guide: GuideEdit,
-    /// Smart Guides: the centre or anchor under the pointer, and its label ([`Self::hover_point`]).
+    /// Smart Guides: an object center or nearby anchor and its label.
     hover: Option<(Point, &'static str)>,
     /// Distance Guides: what Alt held over it measures the selection to ([`distance_target`]).
     distance: Option<DistanceTo>,

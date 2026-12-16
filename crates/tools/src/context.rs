@@ -558,7 +558,7 @@ impl ToolContext<'_> {
             outline: self.outline,
             path_only: self.path_only,
             fill_only: false,
-            image_frames: false,
+            painted_coverage: false,
             hide_templates: false,
             type_path_only: self.type_path_only,
             scope: self.isolation,
