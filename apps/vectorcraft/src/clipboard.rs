@@ -678,8 +678,8 @@ mod win {
 
     /// Keeps the lock held until the clipboard closes, with fields dropped in declaration order.
     struct OpenClipboard {
-        clipboard: clipboard_win::Clipboard,
-        rendered: MutexGuard<'static, Rendered>,
+        _clipboard: clipboard_win::Clipboard,
+        _rendered: MutexGuard<'static, Rendered>,
     }
 
     impl OpenClipboard {
@@ -690,7 +690,7 @@ mod win {
 
         fn with_owner(mode: OpenMode, owner: *mut std::ffi::c_void) -> Result<Self, ClipboardError> {
             let (rendered, clipboard) = lock_and(mode, |attempts| clipboard_win::Clipboard::new_attempts_for(owner, attempts).ok())?;
-            Ok(Self { clipboard, rendered })
+            Ok(Self { _clipboard: clipboard, _rendered: rendered })
         }
     }
 
