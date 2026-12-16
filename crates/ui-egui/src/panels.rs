@@ -1512,12 +1512,17 @@ pub(crate) enum Live {
     Released,
 }
 
-/// The reply's warning, or the first warning from its command steps, in the engine's English.
-pub(crate) fn command_warning(answer: &Value) -> Option<&str> {
-    answer
-        .get("warning")
-        .and_then(Value::as_str)
-        .or_else(|| answer.get("results")?.as_array()?.iter().find_map(|step| step.get("warning").and_then(Value::as_str)))
+/// The reply's main warning in the engine's English. When it is a summary of several warnings,
+/// take the individual messages from `warningDetails`.
+pub(crate) fn primary_warnings(answer: &Value) -> Vec<&str> {
+    let details: Vec<_> =
+        answer["warningDetails"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|note| !note.is_empty()).collect();
+    if details.is_empty() { answer["warning"].as_str().into_iter().collect() } else { details }
+}
+
+/// The reply's main warnings, or those from the first of its steps that warned.
+pub(crate) fn command_warnings(answer: &Value) -> Option<Vec<&str>> {
+    std::iter::once(answer).chain(answer["results"].as_array().into_iter().flatten()).map(primary_warnings).find(|warnings| !warnings.is_empty())
 }
 
 /// Run `cmd` live: while dragging, preview on top of an interaction snapshot; on release, commit
@@ -1548,11 +1553,11 @@ pub(crate) fn try_live_run(app: &mut VectorcraftApp, label: &str, cmd: &str, par
         let edit = app.session.preview(cmd, &params).map_err(|e| e.to_string());
         match &edit {
             Ok(answer) => {
-                let warning = command_warning(answer);
+                let warnings = command_warnings(answer);
                 let shown = app.ui.live_warning.take();
-                if let Some(warning) = warning {
-                    app.status(warning.to_string());
-                    app.ui.live_warning = Some((cmd.to_string(), app.ui.status_sets, warning.to_string()));
+                if let Some(warnings) = warnings {
+                    app.status_with_command_warnings(&warnings);
+                    app.ui.live_warning = Some((cmd.to_string(), app.ui.status_sets, app.ui.status.clone()));
                 } else if let Some((shown_cmd, sets, text)) = shown {
                     // Only a preview of the same command rechecks what warned, and only while
                     // nothing else has written the status line since.
