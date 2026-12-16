@@ -79,6 +79,7 @@ $Source = Get-NightlySourceState $Root
 Assert-NightlySource $Version $env:VECTORCRAFT_BUILD_SHA $env:VECTORCRAFT_BUILD_DATE $Source.Head $Source.Status
 $oldChannel = $env:VECTORCRAFT_BUILD_CHANNEL
 $oldVersionOverride = $env:VECTORCRAFT_OVERRIDE_VERSION
+$oldEmbedFonts = $env:VECTORCRAFT_EMBED_FONTS
 try {
   $env:VECTORCRAFT_BUILD_CHANNEL = 'nightly-v1'
   $env:VECTORCRAFT_OVERRIDE_VERSION = $Version
@@ -91,6 +92,7 @@ try {
 } finally {
   $env:VECTORCRAFT_BUILD_CHANNEL = $oldChannel
   $env:VECTORCRAFT_OVERRIDE_VERSION = $oldVersionOverride
+  $env:VECTORCRAFT_EMBED_FONTS = $oldEmbedFonts
 }
 $Source = Get-NightlySourceState $Root
 try { Assert-NightlySource $Version $env:VECTORCRAFT_BUILD_SHA $env:VECTORCRAFT_BUILD_DATE $Source.Head $Source.Status }

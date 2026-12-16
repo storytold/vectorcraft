@@ -331,9 +331,19 @@ From the repository root, with Rust 1.100+ and the platform's source-build prere
 VECTORCRAFT_EMBED_FONTS=1 cargo install --path apps/vectorcraft-cli --locked
 ```
 
+On Windows, in PowerShell:
+
+```powershell
+$env:VECTORCRAFT_EMBED_FONTS = '1'
+cargo install --path apps/vectorcraft-cli --locked
+Remove-Item Env:VECTORCRAFT_EMBED_FONTS
+```
+
+In Command Prompt, run `set VECTORCRAFT_EMBED_FONTS=1`, the same `cargo install` command, and then
+`set VECTORCRAFT_EMBED_FONTS=`. A release packaged in the same shell needs the variable unset.
+
 `VECTORCRAFT_EMBED_FONTS=1` compiles the fonts into the CLI. Without it, the installed CLI reads them
-from the checkout's build folder and loses them when that folder is cleaned (on Windows, set the
-variable with `set` or `$env:` first). The CLI's absolute path is then `$CARGO_HOME/bin/vectorcraft-cli` (`~/.cargo/bin/vectorcraft-cli` when
+from the checkout's build folder and loses them when that folder is cleaned. The CLI's absolute path is then `$CARGO_HOME/bin/vectorcraft-cli` (`~/.cargo/bin/vectorcraft-cli` when
 `CARGO_HOME` is unset, `%USERPROFILE%\.cargo\bin\vectorcraft-cli.exe` on Windows), or the `bin` directory of
 `--root`, `CARGO_INSTALL_ROOT` or Cargo's `install.root` when you set one. Write it out in full in the client's
 configuration, not as `~` or `$HOME`. Cargo installs a binary, not a symlink into `target/`, so it survives
@@ -19324,9 +19334,11 @@ family's styles (upright by weight, then italics) and fails when the family isn'
 problems in the error; `axes` lists a variable
 font's variation axes (`tag`, `name`, `min`, `default`, `max`, `hidden`, and `value`, the setting of `style`, else of the
 first style), empty for a static font. Either form adds `warnings`, one line per problem, when the `fonts` folder that
-desktop builds read most fonts from was not found, was written for another build, or lacks a font file or holds it at
-another size. In headless mode, the MCP server also reports each font folder warning once in the next tool result,
-in a separate text item headed `Font folder:` with one warning per line. `text.rescanFonts`
+desktop builds read most fonts from was not found, was written for another build, or lacks a font file, holds it at
+another size or holds a file that is not a readable font. In headless mode, the MCP server also reports each font folder warning once in the next tool result,
+in a separate text item headed `Font folder:` with one warning per line. A tool error (`isError: true`) carries the
+item too; a call answered with a JSON-RPC error (invalid arguments, or a script running) does not, and the warnings
+wait for the next tool result. `text.rescanFonts`
 (Character panel menu › Refresh Font List) scans the font folders again, for fonts installed, removed or saved again
 under the same file name since the app started: type set in a font that became available redraws in it, type set in a
 font whose file was saved again (another size or modification time, as when a font editor exports a new version into the

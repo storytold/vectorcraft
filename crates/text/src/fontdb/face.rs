@@ -86,7 +86,8 @@ fn outline_points(font: &skrifa::FontRef<'_>, gid: GlyphId, depth: usize, visits
 pub const FALLBACK_FAMILY: &str = "Source Sans 3";
 
 /// Inter Regular, one of the [`BUNDLED`] fonts, which the interface's font stack uses too. A
-/// desktop build reads it from the font folder, and it is `None` when the folder lacks it.
+/// desktop build reads it from the font folder, and it is `None` when the folder lacks it or its
+/// face can't be read.
 #[cfg(all(feature = "bundled-fonts", not(target_arch = "wasm32"), not(embedded_fonts)))]
 pub(crate) fn inter_regular() -> Option<&'static [u8]> {
     crate::font_folder::FOLDER.bundled("Inter-Regular.ttf")
@@ -113,7 +114,7 @@ pub(crate) fn inter_regular() -> Option<&'static [u8]> {
 static SOURCE_SANS_REGULAR: &[u8] = include_bytes!("../../../../assets/fonts/SourceSans3-Regular.ttf");
 
 /// The fonts every database starts with (feature `bundled-fonts`, on by default): Source Sans 3
-/// Regular, then the font folder's `assets/fonts` faces that it holds.
+/// Regular, then the font folder's `assets/fonts` faces that it holds and that can be read.
 #[cfg(all(feature = "bundled-fonts", not(target_arch = "wasm32"), not(embedded_fonts)))]
 pub(super) static BUNDLED: std::sync::LazyLock<Vec<&'static [u8]>> = std::sync::LazyLock::new(|| {
     let folder = &crate::font_folder::FOLDER;

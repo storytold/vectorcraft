@@ -171,6 +171,18 @@ impl Folder {
         cell.get_or_init(|| self.map(path, *size)).as_ref().map(Blob::data)
     }
 
+    /// The bytes of the listed file at `path` when its face `index` has the tables the interface's
+    /// font stack reads; a file whose face lacks them is skipped with a warning.
+    pub(crate) fn face(&'static self, path: &str, index: u32) -> Option<&'static [u8]> {
+        let bytes = self.file(path)?;
+        if face_is_readable(bytes, index) {
+            Some(bytes)
+        } else {
+            self.warn_unreadable(bytes);
+            None
+        }
+    }
+
     fn map(&self, path: &str, size: u64) -> Option<Blob<u8>> {
         let file = self.dir.as_ref()?.join(path);
         self.mapped.fetch_add(1, Ordering::Relaxed);
@@ -216,7 +228,7 @@ impl Folder {
         faces
             .iter()
             .filter_map(|f| {
-                let bytes = self.file(f.url)?;
+                let bytes = self.face(f.url, f.index)?;
                 let role = roles
                     .iter()
                     .find(|&&(family, style, index, _)| (family, style, index) == (f.family, f.style, f.index))
@@ -226,11 +238,22 @@ impl Folder {
             .collect()
     }
 
-    /// The bytes of the `assets/fonts` file `name` (one of [`list::BUNDLED_FONTS`]).
+    /// The bytes of the `assets/fonts` file `name` (one of [`list::BUNDLED_FONTS`]) when its face can
+    /// be read (see [`Folder::face`]).
     #[cfg_attr(any(not(feature = "bundled-fonts"), embedded_fonts), allow(dead_code))]
     pub(crate) fn bundled(&'static self, name: &str) -> Option<&'static [u8]> {
-        self.file(&list::bundled_path(name))
+        self.face(&list::bundled_path(name), 0)
     }
+}
+
+/// Whether face `index` of `bytes` parses, has the tables egui reads (`head`, `hhea`, `maxp`,
+/// `cmap`) and maps at least one character; egui panics on a face it can't parse.
+fn face_is_readable(bytes: &[u8], index: u32) -> bool {
+    use skrifa::MetadataProvider as _;
+    use skrifa::raw::TableProvider as _;
+    skrifa::FontRef::from_index(bytes, index).is_ok_and(|font| {
+        font.head().is_ok() && font.hhea().is_ok() && font.maxp().is_ok() && font.cmap().is_ok() && font.charmap().mappings().next().is_some()
+    })
 }
 
 /// The bytes of `input`, at most `size` + 1 of them: a longer input, or one that never ends, gives
@@ -279,6 +302,9 @@ fn find(candidates: &[PathBuf], files: &[(&str, u64)]) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    /// A font the interface's font stack can read.
+    const FONT: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
+
     fn leak(folder: Folder) -> &'static Folder {
         Box::leak(Box::new(folder))
     }
@@ -309,14 +335,72 @@ mod tests {
 
     #[test]
     fn folder_faces_keep_their_manifest_roles() {
-        let dir = temp_folder("roles", &[("a/A.ttf", b"a"), ("b/B.ttf", b"b")]);
-        let folder = leak(Folder::new(Some(dir.clone()), vec![("a/A.ttf", 1), ("b/B.ttf", 1)]).reading(true));
+        let dir = temp_folder("roles", &[("a/A.ttf", FONT), ("b/B.ttf", FONT)]);
+        let size = FONT.len() as u64;
+        let folder = leak(Folder::new(Some(dir.clone()), vec![("a/A.ttf", size), ("b/B.ttf", size)]).reading(true));
         let served = [
-            ServedFace { family: "A", style: "Regular", scripts: &["Latn"], index: 0, url: "a/A.ttf", size: 1, integrity: "", coverage: &[] },
-            ServedFace { family: "B", style: "Regular", scripts: &["Latn"], index: 0, url: "b/B.ttf", size: 1, integrity: "", coverage: &[] },
+            ServedFace { family: "A", style: "Regular", scripts: &["Latn"], index: 0, url: "a/A.ttf", size, integrity: "", coverage: &[] },
+            ServedFace { family: "B", style: "Regular", scripts: &["Latn"], index: 0, url: "b/B.ttf", size, integrity: "", coverage: &[] },
         ];
         let faces = folder.craft_faces_of(&served, &[("A", "Regular", 0, "mono")]);
         assert_eq!(faces.iter().map(|face| face.role).collect::<Vec<_>>(), [Some("mono"), None]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_face_of_the_listed_size_that_does_not_parse_is_skipped_with_a_warning() {
+        let zeros = vec![0; FONT.len()];
+        let dir = temp_folder("zeros", &[("a/A.ttf", zeros.as_slice()), ("b/B.ttf", FONT)]);
+        let size = FONT.len() as u64;
+        let folder = leak(Folder::new(Some(dir.clone()), vec![("a/A.ttf", size), ("b/B.ttf", size)]).reading(true));
+        let served = [
+            ServedFace { family: "A", style: "Regular", scripts: &["Latn"], index: 0, url: "a/A.ttf", size, integrity: "", coverage: &[] },
+            ServedFace { family: "B", style: "Regular", scripts: &["Latn"], index: 0, url: "b/B.ttf", size, integrity: "", coverage: &[] },
+        ];
+        let faces = folder.craft_faces_of(&served, &[]);
+        assert_eq!(faces.iter().map(|face| face.family).collect::<Vec<_>>(), ["B"]);
+        assert_eq!(folder.face("b/B.ttf", 1), None, "a face index the file lacks");
+        assert_eq!(folder.warnings().first(), Some(&format!("font folder: {} has unreadable font data", dir.join("a/A.ttf").display())));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// [`FONT`] with its `cmap` table replaced by `cmap`.
+    fn font_with_cmap(cmap: &[u8]) -> Vec<u8> {
+        use write_fonts::types::Tag;
+        let font = skrifa::FontRef::new(FONT).unwrap();
+        let mut builder = write_fonts::FontBuilder::new();
+        builder.add_raw(Tag::new(b"cmap"), cmap.to_vec());
+        for record in font.table_directory.table_records() {
+            let tag = Tag::new(&record.tag().to_be_bytes());
+            if !builder.contains(tag) {
+                builder.add_raw(tag, font.table_data(record.tag()).unwrap().as_bytes().to_vec());
+            }
+        }
+        builder.build()
+    }
+
+    #[test]
+    fn a_face_whose_character_map_does_not_parse_is_skipped_with_a_warning() {
+        // A `cmap` header with one Windows Unicode record whose format 4 subtable is cut short.
+        let cmap = [0, 0, 0, 1, 0, 3, 0, 1, 0, 0, 0, 12, 0, 4, 0, 0xff, 0, 0];
+        let broken = font_with_cmap(&cmap);
+        assert!(skrifa::FontRef::new(&broken).is_ok_and(|font| skrifa::raw::TableProvider::cmap(&font).is_ok()), "the table header parses");
+        let dir = temp_folder("cmap", &[("a/A.ttf", broken.as_slice())]);
+        let size = broken.len() as u64;
+        let folder = leak(Folder::new(Some(dir.clone()), vec![("a/A.ttf", size)]).reading(true));
+        assert!(folder.face("a/A.ttf", 0).is_none(), "a face that maps no character is skipped");
+        assert_eq!(folder.warnings(), [format!("font folder: {} has unreadable font data", dir.join("a/A.ttf").display())]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_bundled_face_that_does_not_parse_is_skipped_with_a_warning() {
+        let path = list::bundled_path("SourceSerif4-Regular.ttf");
+        let broken = font_with_cmap(&[0, 0, 0, 1, 0, 3, 0, 1, 0, 0, 0, 12, 0, 4, 0, 0xff, 0, 0]);
+        let dir = temp_folder("bundled-cmap", &[(path.as_str(), broken.as_slice())]);
+        let folder = leak(Folder::new(Some(dir.clone()), vec![(Box::leak(path.clone().into_boxed_str()), broken.len() as u64)]).reading(true));
+        assert!(folder.bundled("SourceSerif4-Regular.ttf").is_none(), "the document fonts leave out a face that can't be read");
+        assert_eq!(folder.warnings(), [format!("font folder: {} has unreadable font data", dir.join(&path).display())]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

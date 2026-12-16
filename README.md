@@ -215,7 +215,9 @@ Wayland). For a pen attached later, set the same preference to **X11 (XWayland)*
 
 The MCP client starts `vectorcraft-cli` itself; register it by its absolute path
 (`VECTORCRAFT_EMBED_FONTS=1 cargo install --path apps/vectorcraft-cli --locked` from the repository root puts it in
-Cargo's `bin` folder with its fonts compiled in, and release packages ship it beside the app).
+Cargo's `bin` folder with its fonts compiled in, and release packages ship it beside the app). In PowerShell, run
+`$env:VECTORCRAFT_EMBED_FONTS = '1'`, then `cargo install --path apps/vectorcraft-cli --locked`, then
+`Remove-Item Env:VECTORCRAFT_EMBED_FONTS` (see [`docs/mcp.md`](docs/mcp.md#from-a-checkout)).
 
 To let the agent work in the open VectorCraft window, turn on agents in *Edit › Preferences › AI Integrations*
 (*Let AI agents use this window* and Allow Agent Control on) and register plain `mcp`:
