@@ -40,6 +40,7 @@ pub use outline::{
     OUTLINE_TOL, TooComplex, Written, WrittenShape, contour_region, for_writer, is_plain, is_plain_along, outline_region, outline_region_untrimmed,
     trimmed_stroke_hit, trimmed_stroke_hit_segment, try_outline_region,
 };
+pub use width::round_cap_support;
 
 /// Export warning when a simpler filled outline keeps a stroke's inner lobes.
 pub const STROKE_OUTLINE_LOBES: &str = "a stroke's trimmed outline was too complex to fill, so its inner lobes may be visible";

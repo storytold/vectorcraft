@@ -652,13 +652,17 @@ impl Panel {
 
     /// Where the control of `role` reporting `value` is, for an unnamed part such as a color well.
     pub(crate) fn rect_role_with_value(&self, role: Role, value: &str) -> Rect {
+        self.find_role_with_value(role, value).unwrap_or_else(|| panic!("no {role:?} with value {value:?}")).rect
+    }
+
+    /// Whether the control of `role` reporting `value` has focus in the latest frame.
+    pub(crate) fn focused_role_with_value(&self, role: Role, value: &str) -> bool {
+        self.find_role_with_value(role, value).is_some_and(|target| self.fixture.tree().focused_key() == target.node)
+    }
+
+    fn find_role_with_value(&self, role: Role, value: &str) -> Option<Target> {
         let tree = self.fixture.tree();
-        self.fixture
-            .by_role(role)
-            .into_iter()
-            .find(|target| tree.value_of(target.node) == Some(value))
-            .unwrap_or_else(|| panic!("no {role:?} with value {value:?}"))
-            .rect
+        self.fixture.by_role(role).into_iter().find(|target| tree.value_of(target.node) == Some(value))
     }
 
     /// The value text of the control named `name`.

@@ -1,0 +1,3 @@
+Place reports the geometric size of the visible members of an SVG group. Transform sizes the group by the same members. Hidden members stay editable and transform with the group.
+Place counts an SVG clipping frame that contains only hidden objects if its clipping path paints or a containing group's own fill or stroke paints the frame. An explicit viewBox crop keeps its frame.
+Transform leaves unpainted clipping frames around hidden objects out of a selected group's box, with or without Use Preview Bounds. A containing group's own fill or stroke adds the frame to the box. A clip group selected on its own keeps its frame when its contents are hidden. A group holding only empty clips keeps its editing bounds when selected on its own.

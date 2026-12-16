@@ -192,8 +192,12 @@ fn proof_instance(
     };
     if !letters.plan.masters.is_empty() {
         let weight = f32::from(features.preview_weight);
-        let coordinate = ((weight - 400.) * 16384. / 500.).round();
-        let weight = if (400. ..900.).contains(&weight) && weight > 400. { 400. + (coordinate + 0.25) * 500. / 16384. } else { weight };
+        let weight = if (400. ..900.).contains(&weight) && weight > 400. {
+            let coordinate = f32::from(crate::font_opentype::normalized_weight(features.preview_weight).to_bits());
+            400. + (coordinate + 0.25) * 500. / 16384.
+        } else {
+            weight
+        };
         set_variation(b"wght", weight)?;
     }
     if features.width_axis {

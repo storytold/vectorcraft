@@ -922,7 +922,8 @@ fn contrast_below_a_targeted_clipping_layer_row_splits_clip_paint() {
     s.execute("paint.setFill", &json!({"id": child, "color": "#ff0000"})).unwrap();
     s.execute("layer.target", &json!({"id": layer})).unwrap();
     s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
-    assert!(s.proxy_mixed().0, "the selected children have different fills");
+    assert!(s.active().unwrap().proxy_mixed(None).0, "the selected children have different fills");
+    assert!(!s.proxy_mixed().0, "the fill proxy shows the targeted layer row");
     let mixed_children = s.execute("color.contrast", &json!({"against": "below"})).expect("the targeted layer row supplies its own fill");
     assert_eq!(mixed_children, reading, "a mixed selection does not replace the targeted layer row's paint: {mixed_children}");
 }

@@ -76,8 +76,8 @@ pub use bake::{
     fresh_ids, needs_bake, try_bake_appearance,
 };
 pub use clip::{
-    PieceAlpha, WarpSeams, clip_outline, clip_outline_for_output, knockout_silhouette, reshaped_clip_outline, warp_pieces_translucent,
-    warp_pieces_translucent_under,
+    PieceAlpha, WarpSeams, clip_outline, clip_outline_for_output, knockout_silhouette, outline_clip_glyphs, reshaped_clip_outline,
+    warp_pieces_translucent, warp_pieces_translucent_under,
 };
 pub use distort::transform_move;
 pub use group::{
@@ -99,10 +99,11 @@ pub use raster::{
     staged_effects, without_geometry,
 };
 pub use reshape::{
-    SYMBOL_ART_MAX_NODES, add_instance_row_effects_to_parts, expand_outlined, follows_image_pixels, geometry_makes_copies, gives_image_shape,
-    has_copied_row_raster, has_gradient_copies, has_instance_row_raster, has_item_geometry, has_painted_effects, has_transform_art,
-    has_transform_copies, has_transform_options, image_paint, instance_as_art, needs_outline, outer_effects, outline_art, outline_text,
-    paint_type_piece, reshape, separate_type_clip,
+    InstanceEffectTransfer, InstanceRowEffects, SYMBOL_ART_MAX_NODES, add_instance_row_effects, add_instance_row_effects_to_parts, expand_outlined,
+    follows_image_pixels, geometry_makes_copies, gives_image_shape, has_copied_row_raster, has_gradient_copies, has_instance_row_raster,
+    has_item_geometry, has_painted_effects, has_transform_art, has_transform_copies, has_transform_options, image_paint, instance_as_art,
+    needs_outline, outer_effects, outline_art, outline_text, outline_text_with_inlines, paint_type_piece, project_leaves, project_leaves_reserving,
+    reshape, separate_type_clip, try_separate_type_clip, try_separate_type_clip_reserving,
 };
 pub use revolve::{
     CLASSIC_REVOLVE, REVOLVE, has_revolve, is_revolve, revolve_art, revolve_art_draft_in, revolve_art_drawn_in, revolve_art_in, revolve_options,

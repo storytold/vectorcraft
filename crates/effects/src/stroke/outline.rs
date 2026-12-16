@@ -360,15 +360,9 @@ fn region_by(
     let width = aligned_width(st, closed);
     let pieces = stroke_pieces(&bez, st);
     let keep = |result: Result<PathData, TooComplex>| if allow_partial { Ok(result.unwrap_or_default()) } else { result };
-    // The whole region without trimming, returned when it is not empty, with a fallback reported
-    // when it kept the body.
+    // The whole region without trimming, when it is not empty, and whether it kept the body.
     let untrimmed = || match region_by(path, rule, st, false, allow_partial, clean, clip) {
-        Ok((region, kept_body)) if !region.is_empty() => {
-            if kept_body {
-                note_lobe_fallback();
-            }
-            Some((region, kept_body))
-        }
+        Ok((region, kept_body)) if !region.is_empty() => Some((region, kept_body)),
         _ => None,
     };
     let mut had_lobes = false;
@@ -377,12 +371,14 @@ fn region_by(
         had_lobes = lobes;
         outline
     };
-    let body = if let Some(profile) = &st.profile {
-        let (outline, lobes) = profile_outline(&pieces.line, profile, st, width, OUTLINE_TOL, trim);
-        had_lobes = lobes;
-        outline
-    } else {
-        outline_by(stroker, &pieces.line, st, width, OUTLINE_TOL, trim)
+    let body = match &st.profile {
+        Some(_) if st.profile_max() == 0.0 => BezPath::new(),
+        Some(profile) => {
+            let (outline, lobes) = profile_outline(&pieces.line, profile, st, width, OUTLINE_TOL, trim);
+            had_lobes = lobes;
+            outline
+        }
+        None => outline_by(stroker, &pieces.line, st, width, OUTLINE_TOL, trim),
     };
     let trimmed_lobes = trim && had_lobes;
     let mut region = clean(&body);
@@ -409,9 +405,12 @@ fn region_by(
     let trimmed_body = trimmed_lobes && !body_failed;
     if trimmed_lobes
         && body_failed
-        && let Some(untrimmed) = untrimmed()
+        && let Some((untrimmed, kept_body)) = untrimmed()
     {
-        return Ok(untrimmed);
+        if kept_body {
+            note_lobe_fallback();
+        }
+        return Ok((untrimmed, kept_body));
     }
     let region = keep(region)?;
     let mut parts = Vec::new();
@@ -435,9 +434,12 @@ fn region_by(
         };
         match whole {
             Err(TooComplex) if trimmed_body => match untrimmed() {
-                Some(untrimmed) => return Ok(untrimmed),
-                None if allow_partial => region,
-                None => return Err(TooComplex),
+                Some((untrimmed, true)) => {
+                    note_lobe_fallback();
+                    return Ok((untrimmed, true));
+                }
+                _ if allow_partial => region,
+                _ => return Err(TooComplex),
             },
             Err(TooComplex) if allow_partial => region,
             whole => whole?,
@@ -720,6 +722,48 @@ fn arrowheads_alone_do_not_report_a_lobe_fallback() {
             assert!(!reported);
         });
     }
+}
+
+#[cfg(test)]
+#[test]
+fn rejected_trimmed_union_keeps_the_body_after_an_arrowhead_only_retry() {
+    use super::{with_lobe_fallback, with_trim_inner_lobes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{ArrowAlign, Arrowhead};
+
+    let mut arc = BezPath::new();
+    arc.move_to((30.0, 0.0));
+    let curve = kurbo::Arc::new(Point::ZERO, (30.0, 30.0), 0.0, 1.5 * std::f64::consts::PI, 0.0);
+    curve.to_cubic_beziers(OUTLINE_TOL, |a, b, c| arc.curve_to(a, b, c));
+    let path = PathData::from_bezpath(&arc);
+    let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 150.0);
+    (st.cap, st.end_arrow, st.arrow_align) = (LineCap::Butt, Some(Arrowhead::Triangle), ArrowAlign::Extend);
+    let bez = path.to_bezpath();
+    let pieces = stroke_pieces(&bez, &st);
+    let [head] = pieces.heads.as_slice() else { panic!("the fixture has one arrowhead") };
+    let trimmed = lobe_outline(&pieces.line, &st, st.width, OUTLINE_TOL).expect("the fixture has an inner lobe");
+    let trimmed_region = PathData::from_bezpath(&trimmed);
+    let clean = |part: &BezPath| {
+        Ok(if part.elements() == trimmed.elements() {
+            trimmed_region.clone()
+        } else if part.elements() == head.outline.elements() {
+            PathData::from_bezpath(part)
+        } else {
+            PathData::default()
+        })
+    };
+
+    with_trim_inner_lobes(true, || {
+        let (outline, reported) = with_lobe_fallback(|| region_by(&path, FillRule::NonZero, &st, trims_inner_lobes(), true, &clean, &clip_region));
+        let (region, kept_body) = outline.expect("the outline completes");
+        assert_eq!(region.to_bezpath().elements(), trimmed_region.to_bezpath().elements());
+        assert!(kept_body);
+        assert!(!reported);
+
+        let (outline, reported) = with_lobe_fallback(|| region_by(&path, FillRule::NonZero, &st, trims_inner_lobes(), false, &clean, &clip_region));
+        assert!(matches!(outline, Err(TooComplex)));
+        assert!(!reported);
+    });
 }
 
 /// A failed alignment clip retries the body with its lobes, while an empty clip is final.

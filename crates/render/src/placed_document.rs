@@ -894,6 +894,7 @@ impl Renderer {
         let art = proof_doc.as_ref().map_or(&e.art, |d| &d.layers[0]);
         let symbols = doc.symbol_boxes().quick();
         let visible = m.inverse().transform_rect_bbox(f.visible);
+        let unseparated = source.as_deref().map(|doc| doc.symbol_boxes().quick());
         let inner = Frame {
             exact_pans: true,
             doc,
@@ -903,7 +904,7 @@ impl Renderer {
             px: f.px / k,
             output: f.output * m,
             plates: child_plates.as_deref().or(f.plates),
-            unseparated: source.as_deref(),
+            unseparated: unseparated.as_ref(),
             unseparated_art: None,
             ..*f
         };
