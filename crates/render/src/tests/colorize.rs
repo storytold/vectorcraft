@@ -2053,12 +2053,12 @@ fn a_black_and_white_colorized_image_keeps_hard_pixels() {
     for (what, blob) in [("1-bit", ImageBlob::new("image/tiff", bilevel_tiff())), ("black and white gray", ImageBlob::new("image/png", gray_png()))] {
         for image_mips in [false, true] {
             let opts = RenderOptions { image_mips, ..Default::default() };
-            let mut r = Renderer::new();
-            let out = r.render(&doc(blob.clone(), blue.clone()), 40, 20, Affine::IDENTITY, &opts);
+            let out = Renderer::new().render(&doc(blob.clone(), blue.clone()), 40, 20, Affine::IDENTITY, &opts);
             assert_eq!(blended(&out), 0, "{what}, mips {image_mips}: blue, then the band");
-            // The canvas's quick fill from the pixels kept by that frame draws them hard too.
+            // The canvas's quick fill, another renderer drawing only the pixels that frame kept,
+            // draws them hard too.
             let kept = RenderOptions { kept_images_only: true, ..opts };
-            let out = r.render(&doc(blob.clone(), blue.clone()), 40, 20, Affine::IDENTITY, &kept);
+            let out = Renderer::new().render(&doc(blob.clone(), blue.clone()), 40, 20, Affine::IDENTITY, &kept);
             assert_eq!(blended(&out), 0, "{what}, mips {image_mips}, kept pixels: blue, then the band");
         }
     }

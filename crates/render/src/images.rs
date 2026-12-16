@@ -262,6 +262,10 @@ pub(crate) struct ImageStore {
     ///
     /// [`Undecoded::Unreadable`]: crate::paint::Undecoded::Unreadable
     undecodable: HashMap<Arc<str>, bool>,
+    /// Whether the decoded pixels of a single colorized image, by their key, are black and white
+    /// once colorized ([`bilevel`]): found by the renderer that decoded them, read by every
+    /// renderer, the canvas's quick fill too, which only draws kept pixels.
+    bilevel: HashMap<ImageKey, bool>,
 }
 
 fn pixmap_bytes(pm: &Pixmap) -> usize {
@@ -270,7 +274,16 @@ fn pixmap_bytes(pm: &Pixmap) -> usize {
 
 impl ImageStore {
     pub(crate) fn new(budget: usize) -> Self {
-        Self { entries: HashMap::new(), bytes: 0, budget, tick: 0, added: 0, ids: HashMap::new(), undecodable: HashMap::new() }
+        Self {
+            entries: HashMap::new(),
+            bytes: 0,
+            budget,
+            tick: 0,
+            added: 0,
+            ids: HashMap::new(),
+            undecodable: HashMap::new(),
+            bilevel: HashMap::new(),
+        }
     }
 
     /// How many entries and undecodable notes have been added to the store.
@@ -293,6 +306,24 @@ impl ImageStore {
             self.added += 1;
             self.undecodable.insert(content, false);
         }
+    }
+
+    /// Whether the decoded pixels kept as `key` are black and white once colorized, when a
+    /// renderer has found it ([`Self::keep_bilevel`]).
+    pub(crate) fn kept_bilevel(&self, key: &ImageKey) -> Option<bool> {
+        self.bilevel.get(key).copied()
+    }
+
+    /// Keep whether the decoded pixels `key` are black and white once colorized. Past 1024
+    /// answers, those of images the store holds no pixels of go: a frame that only draws kept
+    /// pixels can still read the others.
+    pub(crate) fn keep_bilevel(&mut self, key: ImageKey, bilevel: bool) {
+        if self.bilevel.len() >= 1024 {
+            let Self { entries, bilevel, .. } = self;
+            let held: std::collections::HashSet<&Arc<str>> = entries.keys().map(|k| &k.content).collect();
+            bilevel.retain(|k, _| held.contains(&k.content));
+        }
+        self.bilevel.insert(key, bilevel);
     }
 
     /// The pixels of `key`, marked as just used.

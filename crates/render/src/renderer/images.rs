@@ -244,7 +244,7 @@ impl Renderer {
                 Some(Shown { pm: shown_pixmap(f, key, pm, outline, tint, blob), level, at: (0, 0) })
             })
         };
-        let bilevel = full.is_some_and(|(key, pm)| self.image_bilevel(key, pm.as_deref(), opaque));
+        let bilevel = full.is_some_and(|(key, pm)| Self::image_bilevel(key, pm.as_deref(), opaque));
         if let Some(Shown { pm, level, at: (ax, ay) }) = shown {
             crate::effects::stroke::note_raster_lobe_fallback(|| f.doc.image_blob(im).map(|blob| &blob.bytes));
             // The pixels drawn are `pm`, from (`ax`, `ay`) on the original averaging grid.
@@ -415,19 +415,17 @@ impl Renderer {
 
     /// Whether the full pixels kept as `key` (decoded, not colorized or shrunk) are black and white
     /// once colorized ([`images::bilevel`], with `opaque` their source alpha too), worked out once
-    /// from `pm` and kept with the stacked images' answers. Without `pm` (a frame that draws only
-    /// kept pixels) only a kept answer is given, else `false`.
-    fn image_bilevel(&mut self, mut key: images::ImageKey, pm: Option<&Pixmap>, opaque: bool) -> bool {
-        // Keyed as a stacked image's answer is (`stack_bilevel`).
+    /// from `pm` and kept in the image store, where every renderer reads it. Without `pm` (a frame
+    /// that draws only kept pixels, as the canvas's quick fill does on its own renderer) only a
+    /// kept answer is given, else `false`. The pixels are scanned outside the store's lock.
+    fn image_bilevel(mut key: images::ImageKey, pm: Option<&Pixmap>, opaque: bool) -> bool {
         key.tint = opaque.then_some(images::Tint::OPAQUE);
-        let stamp = self.stamp;
-        if let Some(entry) = self.bilevel.get_mut(&key) {
-            entry.1 = stamp;
-            return entry.0;
+        if let Some(b) = images::store().kept_bilevel(&key) {
+            return b;
         }
         let Some(pm) = pm else { return false };
         let b = images::bilevel(pm, opaque);
-        self.bilevel.insert(key, (b, stamp));
+        images::store().keep_bilevel(key, b);
         b
     }
 
