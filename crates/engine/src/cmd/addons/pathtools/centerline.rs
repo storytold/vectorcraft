@@ -76,7 +76,7 @@ fn centerline(s: &mut Session, p: &Value) -> Result<Value> {
             NodeKind::Compound { children, rule } => (children.iter().filter_map(|n| n.path_data()).collect(), *rule),
             _ => return Err(bad(COMMAND, "select closed filled paths")),
         };
-        if paths.is_empty() || paths.iter().any(|p| p.subpaths.is_empty() || p.subpaths.iter().any(|sp| !sp.closed)) {
+        if paths.is_empty() || paths.iter().any(|p| p.subpaths.is_empty() || p.subpaths.iter().any(|sp| !sp.closed || sp.anchors.is_empty())) {
             return Err(bad(COMMAND, "select closed filled paths"));
         }
         let bounds = paths.iter().filter_map(|p| p.bounds()).reduce(|a, b| a.union(b)).ok_or_else(|| bad(COMMAND, "shape has no area"))?;
