@@ -45,6 +45,9 @@ const OVAL_SAMPLES: usize = 720;
 /// How far (a fraction of its radius toward the point) each of those points may lie from the
 /// ellipse.
 const OVAL_TOL: f64 = 2e-3;
+/// How near (a fraction of the path's length) the other bracket a snap may not place a bracket:
+/// [`TextKind::path_span`] reads a start and an end less than 1e-9 apart as a full turn.
+const MIN_GAP: f64 = 1e-6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bracket {
@@ -382,21 +385,30 @@ impl BracketDrag {
         };
         let angle = |f: f64| oval.angle_toward(b.point_at(f));
         let here = angle(moved);
-        let others: Vec<f64> = match self.which {
-            Bracket::Start if b.end_set => vec![angle(e)],
-            Bracket::End => vec![angle(s)],
-            _ => vec![],
+        // The other bracket's fraction along the path.
+        let other: Option<f64> = match self.which {
+            Bracket::Start if b.end_set => Some(e),
+            Bracket::End => Some(s),
+            _ => None,
+        };
+        let others: Vec<f64> = other.map(angle).into_iter().collect();
+        // Whether fraction `f` lies within [`MIN_GAP`] of the path's length of the other bracket.
+        let touches = |f: f64| {
+            other.is_some_and(|o| {
+                let gap = (f - o).rem_euclid(1.0);
+                gap.min(1.0 - gap) < MIN_GAP
+            })
         };
         // Of the ticks either side, the one whose point on the path lies nearer the bracket's, when
-        // that is within Snapping Tolerance and neither the tick nor that point is on or past the
-        // other bracket.
+        // that is within Snapping Tolerance, neither the tick nor that point is on or past the
+        // other bracket, and that point is not next to it.
         let (tol, at) = (cx.snap_tol(), b.point_at(moved));
         let below = (here / f64::from(TICK_DEG)).floor() * f64::from(TICK_DEG);
         let snap = [below, below + f64::from(TICK_DEG)]
             .into_iter()
             .filter_map(|deg| fit.tick(deg).map(|&(tick, f, q)| (tick, f, q.distance(at))))
             .min_by(|a, b| a.2.total_cmp(&b.2))
-            .filter(|&(tick, f, dist)| tol > 0.0 && dist <= tol && !reaches(here, tick, &others) && !reaches(here, angle(f), &others));
+            .filter(|&(tick, f, dist)| tol > 0.0 && dist <= tol && !reaches(here, tick, &others) && !reaches(here, angle(f), &others) && !touches(f));
         let Some((tick, f, _)) = snap else {
             self.angle = Some((here, p));
             return u;
@@ -843,6 +855,27 @@ mod tests {
         assert!(near_angle(circle_angle(&on, v["end"].as_f64().unwrap()), 142.8), "{v}");
         let (_, v) = drag_on(&on, on_circle(70.0, 100.0), on_circle(138.8, 100.0));
         assert!(near_angle(circle_angle(&on, v["end"].as_f64().unwrap()), 140.0), "{v}");
+    }
+
+    /// With the end bracket less than 1e-9 of the path's length past the 70° tick, the start does
+    /// not snap to that tick: a start that close before the end makes the type run a full turn.
+    #[test]
+    fn a_snap_does_not_turn_the_span_into_a_full_turn() {
+        let p = paint();
+        let (d, id) = doc_with_circle_type(Some(0.3), false);
+        let s = selected(id);
+        let on = ToolContext { type_path_angle_ticks: true, ..cx(&d, &s, &p) };
+        let tick = Brackets::of(&on).pop().and_then(|b| b.fit()).and_then(|f| f.tick(70.0).copied()).expect("a circle");
+        let end = tick.1 + 5e-10;
+        let (d, id) = doc_with_circle_type(Some(end), false);
+        let s = selected(id);
+        let on = ToolContext { type_path_angle_ticks: true, ..cx(&d, &s, &p) };
+        let (_, v) = drag_on(&on, on_circle(144.0, 100.0), on_circle(71.2, 100.0));
+        let start = v["start"].as_f64().unwrap();
+        let path = craft_geom::shapes::ellipse(craft_geom::Rect::new(200.0, 200.0, 400.0, 400.0));
+        let (a, b) = TextKind::OnPath { path, start, end: Some(end) }.path_span().unwrap();
+        assert!(b - a < 0.5, "a full turn: {v}");
+        assert!(near_angle(circle_angle(&on, start), 71.2), "{v}");
     }
 
     /// A path that runs the other way round snaps the same, and the center bracket still flips the
