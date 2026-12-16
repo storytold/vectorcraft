@@ -2025,6 +2025,9 @@ mod portable {
         request: Request,
         answer: std::sync::mpsc::Receiver<Answer>,
         sent: Instant,
+        /// Time earlier pastes spent reading offered SVG or PDF while this read was kept, which
+        /// does not count toward its wait.
+        excluded: Duration,
         /// The read generation at send time.
         generation: u64,
         /// The worker, for the paste's other reads.
@@ -2092,24 +2095,50 @@ mod portable {
         /// On success or a verification error it returns the result and keeps the earlier read if
         /// its answer is still pending. The wait ends [`IMAGE_WAIT`](super::loads::IMAGE_WAIT) after
         /// the earlier read was sent. With a local Copy, it waits for the earlier answer and checks
-        /// the Copy before trying the offered formats. Time spent reading the offered formats does
-        /// not count toward the earlier answer or follow-up read deadlines.
+        /// the Copy before trying the offered formats. Time spent reading the offered formats, in
+        /// this paste and in earlier pastes that kept the read, does not count toward the earlier
+        /// answer or follow-up read deadlines.
         fn paste_with(
             self,
             ours: Option<&Ours>,
             mimes: &[&'static str],
             read: impl Fn() -> Option<ClipboardRead>,
         ) -> Result<Option<Flavour>, String> {
+            self.paste_timed(ours, mimes, read, Instant::now)
+        }
+
+        /// When the waits for this read's answer and a paste's follow-up reads start: the send time,
+        /// moved later by `spent` (this paste's SVG and PDF reads) and by the time earlier pastes
+        /// that kept the read spent on theirs.
+        fn counted_from(&self, spent: Duration) -> Instant {
+            self.sent.checked_add(self.excluded.saturating_add(spent)).unwrap_or(self.sent)
+        }
+
+        /// How long a paste that spent `spent` reading SVG or PDF waits at `now` for this read's
+        /// answer: until `waits.image` after [`Self::counted_from`].
+        fn answer_wait(&self, spent: Duration, now: Instant) -> Duration {
+            super::loads::left(self.counted_from(spent), self.waits.image, now)
+        }
+
+        /// [`Self::paste_with`], with `now` reading the clock.
+        fn paste_timed(
+            mut self,
+            ours: Option<&Ours>,
+            mimes: &[&'static str],
+            read: impl Fn() -> Option<ClipboardRead>,
+            now: impl Fn() -> Instant,
+        ) -> Result<Option<Flavour>, String> {
             let spent = std::cell::Cell::new(Duration::ZERO);
             let vector_error = if ours.is_none() {
-                let start = Instant::now();
+                let start = now();
                 let outcome = vector_outcome(read());
-                spent.set(start.elapsed());
+                spent.set(now().saturating_duration_since(start));
                 match outcome {
                     ControlFlow::Break(result) => {
                         if matches!(self.answer.try_recv(), Err(mpsc::TryRecvError::Empty))
                             && let Some(slot) = self.kept_in.upgrade()
                         {
+                            self.excluded = self.excluded.saturating_add(spent.get());
                             let (sent, generation) = (self.sent, self.generation);
                             lock(&slot).keep(self, sent, generation, |read| read.sent);
                         }
@@ -2120,22 +2149,21 @@ mod portable {
             } else {
                 None
             };
-            let sent = || self.sent.checked_add(spent.get()).unwrap_or(self.sent);
-            let wait = super::loads::left(sent(), self.waits.image, Instant::now());
-            super::loads::wait_for_answer(&self.answer, wait)?;
+            let sent = || self.counted_from(spent.get());
+            super::loads::wait_for_answer(&self.answer, self.answer_wait(spent.get(), now()))?;
             let vector = || {
                 if let Some(why) = vector_error {
                     return Some(ClipboardRead::Later(Box::new(move || Err(why))));
                 }
-                let start = Instant::now();
+                let start = now();
                 let made = read().map(|read| {
                     let result = read.flavour();
                     ClipboardRead::Later(Box::new(move || result))
                 });
-                spent.set(spent.get().saturating_add(start.elapsed()));
+                spent.set(spent.get().saturating_add(now().saturating_duration_since(start)));
                 made
             };
-            self.paste_answered(ours, mimes, vector, |request| follow_up_wait(self.waits, request, sent(), Instant::now()))
+            self.paste_answered(ours, mimes, vector, |request| follow_up_wait(self.waits, request, sent(), now()))
         }
 
         /// After the earlier answer arrives, the paste checks for a local Copy before trying the
@@ -2287,6 +2315,7 @@ mod portable {
                 request,
                 answer,
                 sent,
+                excluded: Duration::ZERO,
                 generation: self.generation,
                 reads: self.reads.clone(),
                 waits: self.waits,
@@ -2576,6 +2605,7 @@ mod portable {
                 request,
                 answer,
                 sent,
+                excluded: Duration::ZERO,
                 generation,
                 reads: self.reads.asker(),
                 waits: self.reads.waits(),
@@ -2613,7 +2643,7 @@ mod portable {
                 let request = Request::Text;
                 let (answer, sent, generation) = lock(&unanswered).ask(|| reads.ask(request))?;
                 let kept_in = Arc::downgrade(&unanswered);
-                let read = Unanswered { request, answer, sent, generation, reads, waits, offers, kept_in };
+                let read = Unanswered { request, answer, sent, excluded: Duration::ZERO, generation, reads, waits, offers, kept_in };
                 match read.wait(wait(waits.load), &unanswered)?.text() {
                     Ok(text) => Ok(text.into_bytes()),
                     Err(why) if not_held(&why, TEXT, offers) => Err(super::ClipboardReadError::OfferChanged),
@@ -3828,6 +3858,53 @@ mod portable {
                 drop(release);
                 assert_eq!(kept.answer.recv().unwrap().request(), request);
             }
+        }
+
+        /// A read kept by SVG pastes carries the time those pastes spent reading the SVG, so a later
+        /// paste whose SVG transfer fails waits for the earlier answer until the end of the whole
+        /// window: 10 s after the read was sent, plus every SVG read.
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
+        #[test]
+        fn a_kept_read_carries_the_svg_time_of_earlier_pastes() {
+            let (mut cb, release) = slow_owner(|_| Answer::Text(Ok("current text".into())));
+            let _ = cb.read_waiting(Request::Text, Duration::ZERO);
+            let mimes = &[SVG, TEXT];
+            let sent = Instant::now();
+            let clock = Cell::new(sent);
+            let now = || clock.get();
+            let at = |secs: u64| sent + Duration::from_secs(secs);
+            // The first paste starts when the read was sent and spends 8 s reading the SVG; the
+            // second starts at 9 s and spends 1 s.
+            for (start, took, excluded_before) in [(0, 8, 0), (9, 1, 8)] {
+                let mut kept = cb.unanswered(mimes).expect("the earlier read is kept");
+                if start == 0 {
+                    kept.sent = sent;
+                    kept.waits = Waits { load: Duration::MAX, image: Duration::from_secs(10) };
+                }
+                assert_eq!(kept.excluded, Duration::from_secs(excluded_before));
+                clock.set(at(start));
+                let svg = || {
+                    clock.set(clock.get() + Duration::from_secs(took));
+                    Some(ClipboardRead::Now(Flavour { mime: SVG, data: b"<svg/>".to_vec() }))
+                };
+                let pasted = kept.paste_timed(None, mimes, svg, now).unwrap().expect("the SVG is pasted");
+                assert_eq!((pasted.mime, pasted.data.as_slice()), (SVG, b"<svg/>".as_slice()));
+            }
+            let kept = cb.unanswered(mimes).expect("the earlier read is still kept");
+            assert_eq!(kept.excluded, Duration::from_secs(9));
+            // A third paste at 11 s spends 1 s on an SVG transfer that fails. 2 s of the window
+            // went by outside SVG reads, so at 12 s the paste waits 8 s more for the earlier
+            // answer, and the answer comes while it waits.
+            assert_eq!(kept.answer_wait(Duration::from_secs(1), at(12)), Duration::from_secs(8));
+            clock.set(at(11));
+            let release = Cell::new(Some(release));
+            let failed = || {
+                clock.set(clock.get() + Duration::from_secs(1));
+                drop(release.take());
+                Some(ClipboardRead::Later(Box::new(|| Err("the clipboard's image/svg+xml can't be read".to_string()))))
+            };
+            let pasted = kept.paste_timed(None, mimes, failed, now).unwrap().expect("arboard's fallback is pasted");
+            assert_eq!((pasted.mime, pasted.data.as_slice()), (TEXT, b"current text".as_slice()));
         }
 
         /// A late paste retries the offered formats after the earlier arboard read answers.
