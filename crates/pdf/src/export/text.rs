@@ -1,22 +1,31 @@
 use craft_geom::Point;
 
-use super::exporter::{GlyphLine, MAX_INLINE_DEPTH, blend, in_range, norm, to_path, writable, xf};
+use super::MAX_INLINE_DEPTH;
+use super::exporter::{GlyphLine, blend, in_range, norm, to_path, writable, xf};
 use super::images::embed;
+use super::nodes::PaintOverprint;
 use super::{
     Affine, AppearanceItem, BezPath, BlendMode, Color, Cow, Embedding, Exporter, Fill, FillRule, Glyph, GlyphId, KrillaGlyph, ListMarker, Mark, Node,
     NormalizedF32, Paint, Path, Rect, Shape, Size, Surface, TextLayout, TextObject, krilla, write,
 };
 
 impl Exporter<'_> {
-    ///
+    /// Paint the type path behind the characters, reporting unsupported stack effects.
     /// Inline graphics ([`vectorcraft_doc::TextRun::inline`]) are drawn as their symbols' art
     /// (vector paths, like symbol instances) where the layout placed them; their characters
     /// write no glyph.
     pub(super) fn text(&mut self, s: &mut Surface, n: &Node, t: &TextObject, page: Rect) {
+        // The type path's own fills and strokes paint behind the characters.
+        if let Some(shape) = n.type_path_shape()
+            && let vectorcraft_doc::NodeKind::Path { path, rule, .. } = &shape.kind
+        {
+            self.warn_raster(&shape.appearance.effects, || "path objects".into());
+            self.shape(s, &shape, &path.to_bezpath(), *rule, page);
+        }
         let doc = self.doc;
-        let resolved = doc.inline_resolved(t);
+        let (resolved, layout) = super::text_layout(doc, t);
         let t = &*resolved;
-        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        let source_xf = vectorcraft_doc::placed_document::mounted_source_xf(n, t.xf, self.mounted_origin);
         let tb = t.xf.transform_rect_bbox(layout.bounds);
         // The object's own fills and strokes paint the whole outline: those below the Characters
         // row under the characters, the others over them.
@@ -26,12 +35,13 @@ impl Exporter<'_> {
             for (_, bar) in vectorcraft_text::decorations(&layout, vectorcraft_text::FontDb::global(), t) {
                 all.extend(bar.iter());
             }
+            let source = source_xf.map(|xf| xf * all.clone());
             all.apply_affine(t.xf);
-            to_path(s, &all).map(|p| (all, p))
+            to_path(s, &all).map(|p| (all, source, p))
         });
         let all = all.flatten();
-        if let Some((bp, path)) = &all {
-            self.text_items(s, below, bp, path, page, tb);
+        if let Some((bp, source, path)) = &all {
+            self.text_items(s, below, (bp, source.as_ref()), path, page, tb);
         }
         // Real text: the characters' fills as text in embedded fonts. The type's transform is
         // pushed for each fill and stroke of the characters, inside its form when the fill or
@@ -56,7 +66,8 @@ impl Exporter<'_> {
             let fill = &run.style.fill;
             // Colour bitmap glyphs (emoji) real text doesn't write: all of them, or those it leaves.
             let mut images: Option<Vec<usize>> = None;
-            self.char_overprinting(s, run.style.overprint_fill, fill, |ex, s| {
+            let overprint = PaintOverprint::Character(run.style.overprint_fill);
+            overprint.draw_non_contour(self, s, fill, |ex, s| {
                 s.push_transform(&text_space);
                 // The outlines left to fill as paths: all of them, or those real text leaves.
                 let outlines = match plain.as_deref().filter(|_| !fill.is_none() && !ex.area_paint(fill, true)) {
@@ -68,9 +79,9 @@ impl Exporter<'_> {
                     }
                     None => Cow::Borrowed(&bp),
                 };
-                let opaque = (1.0, BlendMode::Normal);
+                let style = (1.0, BlendMode::Normal, overprint);
                 if let Some(path) = to_path(s, &outlines)
-                    && !ex.area(s, &path, krilla::paint::FillRule::NonZero, fill, opaque, layout.bounds, outlines.bounding_box(), true)
+                    && !ex.area(s, (&path, &outlines), krilla::paint::FillRule::NonZero, fill, style, layout.bounds, outlines.bounding_box(), true)
                     && let Some(paint) = ex.paint(s, fill, layout.bounds)
                 {
                     s.set_stroke(None);
@@ -121,11 +132,8 @@ impl Exporter<'_> {
             if let Some(path) = path {
                 // Character strokes are drawn in text space, with their cap, join and dashes.
                 let st = run.style.stroke_layer();
-                self.char_overprinting(s, st.overprint, &st.paint, |ex, s| {
-                    s.push_transform(&text_space);
-                    ex.stroke(s, &bp, &path, FillRule::NonZero, &st, page, layout.bounds);
-                    s.pop();
-                });
+                let overprint = PaintOverprint::Character(st.overprint);
+                self.stroke(s, (&bp, None), &path, FillRule::NonZero, &st, page, layout.bounds, overprint, Some(&text_space));
             }
         }
         s.set_fill(None);
@@ -137,40 +145,58 @@ impl Exporter<'_> {
                 let Some(sym) = self.symbols.symbol(&art.symbol) else { continue };
                 let mut node = (*sym.art).clone();
                 // Strokes scale with the art, as on the canvas.
-                node.transform(t.xf * ig.xf * doc.symbol_natural_xf(&art.symbol), true);
+                node.transform(source_xf.unwrap_or(t.xf) * ig.xf * doc.symbol_natural_xf(&art.symbol), true);
+                if source_xf.is_some() {
+                    vectorcraft_doc::placed_document::rebase_mounted_art(&mut node, self.mounted_origin);
+                } else {
+                    vectorcraft_doc::placed_document::rebase_materialized_art(&mut node, self.mounted_origin);
+                }
                 self.node(s, &node, page, true);
             }
             self.inline_depth -= 1;
         }
-        if let Some((bp, path)) = &all {
-            self.text_items(s, above, bp, path, page, tb);
+        if let Some((bp, source, path)) = &all {
+            self.text_items(s, above, (bp, source.as_ref()), path, page, tb);
         }
     }
 
     /// Some of a type object's own fills and strokes (`items`) on its glyph outlines `bp` (`path`;
     /// `tb`: their bounds). Strokes take every stroke option, as on paths.
     #[allow(clippy::too_many_arguments)]
-    fn text_items(&mut self, s: &mut Surface, items: &[AppearanceItem], bp: &BezPath, path: &Path, page: Rect, tb: Rect) {
+    fn text_items(
+        &mut self,
+        s: &mut Surface,
+        items: &[AppearanceItem],
+        (bp, source): (&BezPath, Option<&BezPath>),
+        path: &Path,
+        page: Rect,
+        tb: Rect,
+    ) {
         for item in items {
             match item {
-                AppearanceItem::Fill(fl) if fl.visible => self.overprinting(s, fl.overprint, &fl.paint, |ex, s| {
-                    if !ex.area(s, path, krilla::paint::FillRule::NonZero, &fl.paint, (fl.opacity, fl.blend), tb, bp.bounding_box(), true)
-                        && let Some(paint) = ex.paint(s, &fl.paint, tb)
-                    {
-                        let bl = fl.blend != BlendMode::Normal;
-                        if bl {
-                            s.push_blend_mode(blend(fl.blend));
+                AppearanceItem::Fill(fl) if fl.visible => {
+                    let overprint = PaintOverprint::Object(fl.overprint);
+                    overprint.draw_non_contour(self, s, &fl.paint, |ex, s| {
+                        let style = (fl.opacity, fl.blend, overprint);
+                        if !ex.area(s, (path, bp), krilla::paint::FillRule::NonZero, &fl.paint, style, tb, bp.bounding_box(), true)
+                            && let Some(paint) = ex.paint(s, &fl.paint, tb)
+                        {
+                            let bl = fl.blend != BlendMode::Normal;
+                            if bl {
+                                s.push_blend_mode(blend(fl.blend));
+                            }
+                            s.set_stroke(None);
+                            s.set_fill(Some(Fill { paint, opacity: norm(fl.opacity), rule: krilla::paint::FillRule::NonZero }));
+                            s.draw_path(path);
+                            if bl {
+                                s.pop();
+                            }
                         }
-                        s.set_stroke(None);
-                        s.set_fill(Some(Fill { paint, opacity: norm(fl.opacity), rule: krilla::paint::FillRule::NonZero }));
-                        s.draw_path(path);
-                        if bl {
-                            s.pop();
-                        }
-                    }
-                }),
+                    });
+                }
                 AppearanceItem::Stroke(st) if st.visible && st.width > 0.0 => {
-                    self.overprinting(s, st.overprint, &st.paint, |ex, s| ex.stroke(s, bp, path, FillRule::NonZero, st, page, tb))
+                    let overprint = PaintOverprint::Object(st.overprint);
+                    self.stroke(s, (bp, source), path, FillRule::NonZero, st, page, tb, overprint, None);
                 }
                 _ => {}
             }

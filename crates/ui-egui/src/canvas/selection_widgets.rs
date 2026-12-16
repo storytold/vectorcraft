@@ -133,7 +133,7 @@ impl Layout {
     }
 
     /// The widgets `show` allows, placed through `view`, with the parts the tool would let take a press.
-    pub(super) fn of(cx: &ToolContext, view: &CanvasView, show: Show) -> Self {
+    pub(super) fn of(cx: &ToolContext, view: &CanvasView, show: Show, repeater_drag: Option<&repeater::RepeaterDrag>) -> Self {
         let mut l = Layout::default();
         let at = |p: Point| view.to_screen(p);
         // Where a press on a bounding-box handle still counts: the circle around the handle that holds its square reach.
@@ -164,7 +164,7 @@ impl Layout {
             l.item(Widget::Shaper, HitShape::circle(c, shaperwidget::RADIUS_PX + 1.0), arrow, 0);
         }
         if show.selecting && cx.show_bbox {
-            l.repeat_widgets(cx, view, &boxes);
+            l.repeat_widgets(cx, view, &boxes, repeater_drag);
             if show.trace && !cx.outline {
                 l.trace_divider(cx, view, boxes.iter().copied().chain(centres).collect());
             }
@@ -172,7 +172,7 @@ impl Layout {
         l
     }
 
-    fn repeat_widgets(&mut self, cx: &ToolContext, view: &CanvasView, boxes: &[(Pos2, f32)]) {
+    fn repeat_widgets(&mut self, cx: &ToolContext, view: &CanvasView, boxes: &[(Pos2, f32)], repeater_drag: Option<&repeater::RepeaterDrag>) {
         let at = |p: Point| view.to_screen(p);
         if let Some(axis) = mirror::MirrorAxis::of(cx.doc, cx.selection, cx.zoom) {
             let (ends, centre) = (axis.ends.map(at), at(axis.center));
@@ -206,7 +206,7 @@ impl Layout {
                 }
             }
         }
-        if let Some(h) = repeater::RepeaterHandles::of(cx.doc, cx.selection) {
+        if let Some(h) = repeater::RepeaterHandles::with_drag(cx.doc, cx.selection, repeater_drag) {
             for (_, p) in h.parts() {
                 let c = at(p);
                 if !c.is_finite() {
@@ -577,7 +577,11 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
     .unwrap_or_else(|| super::shown_tool(app, ui.ctx()));
     let lent = tool != app.session.tool_id();
     let (visible, info) = (shown(app, tool), app.view_info());
-    let layout = app.session.with_tool_context(info, |cx| Layout::of(cx, &space.view, visible));
+    let repeater_drag = held.as_ref().and_then(|held| match &held.drag {
+        Drag::Repeater(drag) => Some(drag),
+        _ => None,
+    });
+    let layout = app.session.with_tool_context(info, |cx| Layout::of(cx, &space.view, visible, repeater_drag));
     end_hidden(app, &mut held, &layout);
     let out = SelectionWidgets::new(layout).show_at(ui, space.view.rect);
     for (widget, press) in out.presses {

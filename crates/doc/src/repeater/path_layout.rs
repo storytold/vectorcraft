@@ -4,6 +4,7 @@ use craft_geom::kurbo::{Ellipse, Shape};
 use craft_geom::{Affine, BezPath, Point, Rect, shapes};
 use serde::{Deserialize, Serialize};
 
+use super::LayoutWork;
 use crate::repeater_path::{PathPlacement, PathSpacing, checked_path_placements, offset_guide, wave_guide};
 
 /// The geometry that places a Repeater's copies.
@@ -101,14 +102,14 @@ impl RepeaterPath {
             && self.fixed_segments <= 1024
     }
 
-    pub(super) fn visit(
+    pub(super) fn visit<'w>(
         &self,
         geometry: RepeaterGeometry,
         local: &BezPath,
         size: Rect,
         source_height: f64,
-        work: &mut usize,
-        mut place: impl FnMut(PathPlacement, &mut usize) -> Option<bool>,
+        work: &mut LayoutWork<'w>,
+        mut place: impl FnMut(PathPlacement, &mut LayoutWork<'w>) -> Option<bool>,
     ) -> Option<()> {
         let spacing = match self.mode {
             PathMode::Nodes => PathSpacing::Nodes { segment_centers: false },
@@ -116,9 +117,9 @@ impl RepeaterPath {
             PathMode::Distance if self.fixed_count > 0 => PathSpacing::Count(self.fixed_count as usize),
             PathMode::Distance => PathSpacing::Distance(self.spacing),
         };
-        let mut visit_guide = |guide: &BezPath, work: &mut usize| {
-            *work = work.checked_sub(guide.elements().len())?;
-            let limit = *work;
+        let mut visit_guide = |guide: &BezPath, work: &mut LayoutWork<'w>| {
+            work.charge(guide.elements().len())?;
+            let limit = work.left;
             let placements = checked_path_placements(guide, spacing, self.shift, limit)?;
             let exhausted = placements.len() == limit;
             for at in placements {
@@ -215,11 +216,11 @@ mod tests {
     #[test]
     fn rejected_candidates_do_not_consume_the_drawing_budget() {
         let path = RepeaterPath { spacing: 0.001, fixed_stripes: 3, ..RepeaterPath::default() };
-        let mut work = 300_000;
+        let mut work = LayoutWork::new(300_000, None);
         let mut accepted = None;
         let area = Rect::new(0.0, 0.0, 100.0, 30.0);
         path.visit(RepeaterGeometry::OffsetPath, &BezPath::new(), area, 10.0, &mut work, |place, work| {
-            *work = work.checked_sub(1)?;
+            work.charge(1)?;
             if place.at.y > 20.0 {
                 accepted = Some(place.at);
                 return Some(false);
@@ -228,6 +229,6 @@ mod tests {
         })
         .unwrap();
         assert!((accepted.unwrap().y - 25.0).abs() < 1e-6);
-        assert!(work < 100_000, "the first two guides used more than the drawing cap");
+        assert!(work.left < 100_000, "the first two guides used more than the drawing cap");
     }
 }

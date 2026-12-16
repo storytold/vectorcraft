@@ -320,8 +320,23 @@ fn commands(app: &VectorcraftApp, st: &DocState, event: LayersEvent<RowId>) -> V
         }
         LayersEvent::Delete(rows) => delete_command(&rows).into_iter().collect(),
         LayersEvent::Menu { command, .. } => CommandRef::parse_key(&command).map(|c| (c.id, c.params)).into_iter().collect(),
+        LayersEvent::LabelColor { rows, color, .. } => label_color_command(&st.doc, &rows, color).into_iter().collect(),
         _ => vec![],
     }
+}
+
+/// A pick in the Label Color submenu or the eye menu: the layer and sublayer rows among `rows` take the layer color
+/// that `color` sets ([`label_layer_color`](super::model::label_layer_color)) in one `layer.setProps`, one undo step.
+/// Other rows have no layer color of their own and are left alone; with no layer row there is no command.
+pub(super) fn label_color_command(doc: &Document, rows: &[RowId], color: Option<craft::theme::LabelColor>) -> Option<(String, Value)> {
+    let ids: Vec<u64> = rows
+        .iter()
+        .filter_map(|row| match row {
+            RowId::Node(id) if doc.node(*id).is_some_and(Node::is_layer) => Some(id.0),
+            _ => None,
+        })
+        .collect();
+    (!ids.is_empty()).then(|| ("layer.setProps".into(), json!({ "ids": ids, "color": super::model::label_layer_color(color) })))
 }
 
 /// Whether isolation mode is on: the other layers are outside the isolated art, so the Alt and
@@ -535,11 +550,13 @@ fn place(position: LayerPosition) -> &'static str {
 }
 
 /// Rows dropped above, below or into a row (Alt copies): layers, groups and objects move there
-/// (`layer.move`); ruler guides go to the layer of the row, its own for a layer (`guide.setLayer`).
+/// (`layer.move`); ruler guides go to the layer the place is in: a layer dropped into, or the layer
+/// that holds the row they land beside, and beside a top-level layer that layer (`guide.setLayer`).
 /// A place beside a ruler guide's row is at the top of its layer's art; a place just above a
-/// spine's row is below the blend's last key object. Rows dropped in the empty space under the last
+/// spine's row is below the blend's last key object. Layers dropped in the empty space under the last
 /// row arrive as a place after the bottom layer (`layer_drop` in craft-layers' `panel/drag.rs`); the
-/// engine's `layer.move` takes the bottom layer there only as a copy (#8237).
+/// engine's `layer.move` takes the bottom layer there only as a copy (#8237). Objects dropped there
+/// arrive as a place in the bottom layer ([`LayerTree::top_level_takes`](craft::layers::ui::tree::LayerTree)).
 fn drop_command(tree: &DocLayers<'_>, mv: &LayerMove<RowId>) -> Option<(String, Value)> {
     // Only where the list takes the rows (in isolation mode, inside the isolated art): the group they
     // land in is the target, or the one holding it.
@@ -563,8 +580,10 @@ fn drop_command(tree: &DocLayers<'_>, mv: &LayerMove<RowId>) -> Option<(String, 
     };
     let guides: Vec<usize> = mv.layers.iter().filter_map(|r| if let RowId::Guide(i) = r { Some(*i) } else { None }).collect();
     if !guides.is_empty() {
-        let n = doc.node(target)?;
-        let layer = if n.is_layer() { target } else { doc.layer_containing(target)? };
+        // Into a row: that layer, or the layer holding the object. Beside a row: the layer holding the row, as the line
+        // shows, so beside a sublayer the guide goes to its parent layer; beside a top-level layer, to that layer.
+        let holder = if position == LayerPosition::Into { Some(target) } else { doc.parent_of(target) };
+        let layer = doc.layer_containing(holder.unwrap_or(target))?;
         return (guides.len() == mv.layers.len()).then(|| ("guide.setLayer".into(), json!({"indexes": guides, "layer": layer.0})));
     }
     let ids: Vec<u64> = mv.layers.iter().filter_map(|r| if let RowId::Node(id) = r { Some(id.0) } else { None }).collect();

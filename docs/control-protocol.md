@@ -112,10 +112,15 @@ Recovery's folder, the Templates folder) can only be pointed inside the roots by
 agent names a path there. A path is checked, then opened: another program that swaps in a link between
 the two can still win that race.
 
+For `engine.commands`, `filter` (or `query` when `filter` is absent or empty) matches a case-insensitive substring
+of the id, label or menu path. `menu` matches the menu path with levels joined by ` > `, also case-insensitively.
+`enabledOnly: true` excludes disabled entries, and `brief: true` omits `params`, `schema` and `inputSchema`.
+No matches return an empty array. The result retains catalogue order.
+
 | Method | Params | |
 |---|---|---|
 | `engine.execute` | `{command, params}` | run any engine or UI command (see `engine.commands`). A key of `params` that the command's params description doesn't name is an error naming it and the nearest key the command takes, before anything runs (`unknown parameter `widht`; did you mean `width`?`); see [Parameter keys](mcp.md#parameter-keys) |
-| `engine.commands` | | every command with label, shortcut, params doc, enablement |
+| `engine.commands` | `{filter?, query?, menu?, enabledOnly?, brief?}` | command catalogue with label, shortcut, params doc and enablement. Without options returns the full catalogue |
 | `document.inspect` | `{depth?, childLimit?, ids?, kind?, limit?, offset?}` | layer tree, selection, the key object (`key`, null without one; a key ruler guide as `keyGuide`), history, paint defaults; `depth` / `childLimit` slice the layer tree as `document.node {summary: true}` does; `ids`, `kind`, `limit` and `offset` list just some nodes as `nodes` (with `total`) instead of the whole tree, see [mcp.md](mcp.md). Each node reports `opacity` below 1 and `blend` when it isn't Normal; objects and compound paths report `fill`, `stroke` and `strokeWidth`, a compound path's members `compoundMember: true` instead |
 | `ui.inspect` | | tool, UI state, `screenMode` (0 normal, 1 full screen with menu bar, 2 full screen, 3 Presentation Mode), `taskBar` (`pinned`, and `rect` `[x, y, w, h]` while the Contextual Task Bar shows), `quickPenToolbar` (the same for the Quick Pen toolbar), `freeTransformWidget` (`[x, y, w, h]` while the Free Transform widget shows), view, canvas rect, window size, perf, background saves and exports still running, `nativeMenuBar` (true when the menus are in the macOS menu bar rather than the window; `ui.menu.list` lists the in-window menus either way), `fileDialog` (`"open"`, `"place"`, `"save"` or `"folder"` while a native file dialog is open, `null` otherwise; see below), `opening` (the paths of the documents still being read). Under `--automation-read-root` the reply leaves out the paths outside the read roots (see `docs/mcp.md`) |
 | `ui.menu.list` / `ui.menu.invoke` | `{command, params}` | the full menu tree / invoke an item. With an active document, `ui.menu.invoke` opens a plug-in command's own dialog (key `plugin`) when the command has parameters and the request supplies no params or only `ids`. Otherwise it runs the command as `engine.execute` does |
@@ -181,7 +186,7 @@ color group selected alone in the Swatches panel; its `ui.dialog.confirm` runs `
 the dialog open; when another document is active, or the color group at the group's place in the list no longer has the
 name and swatches it opened with, the confirm closes the dialog and renames nothing.
 
-`engine.execute {command: "ui.colorPicker", params: {stroke?, color?}}` opens the Color Picker for the fill (or stroke) proxy. After `ui.dialog.set {field: "hex", value: "00FF00"}` (or `color`, `channel`, `webOnly`, `swatches`), `ui.dialog.confirm` applies the color through `paint.setFill` / `paint.setStroke`. When the proxy shows a gradient, `ui.dialog.confirm` changes the active stop (or freeform point), updating only the default when the proxy shows the default for new art.
+`engine.execute {command: "ui.colorPicker", params: {stroke?, color?}}` opens the Color Picker for the fill (or stroke) proxy. After `ui.dialog.set {field: "color", value: "#00FF00"}`, `ui.dialog.confirm` applies the color through `paint.setFill` / `paint.setStroke`. The other picker fields are `mode`, `webColors`, `swatches`, and `library`; `ui.inspect` reports their current values. `hex`, `channel`, and `webOnly` are not picker field names. When the proxy shows a gradient, `ui.dialog.confirm` changes the active stop (or freeform point), updating only the default when the proxy shows the default for new art.
 
 Sample Color from Screen: `ui.sampleScreenColor {stroke?, picker?}` shows the system's color sampler (macOS; Linux through the XDG desktop portal's [PickColor](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Screenshot.html); Windows; browsers with an EyeDropper) and returns `null` at once. When the person at the computer clicks a color anywhere on the screen, it runs `paint.setFill` (or `paint.setStroke`) with that color as one undo step, or with `picker: true` sets the open Color Picker's `color`; a cancel (Escape on macOS, Windows and in browsers) leaves the colors as they were. The sampled display sRGB color is converted into the working RGB space. `ui.inspect` reports `screenSampler: true` until the sampler answers. On Windows, the sampler copies every monitor when it is shown and covers them with that still copy under a crosshair: a left click picks the copied pixel, read as sRGB (the colors of HDR and wide-gamut displays are not converted), and Escape, a click of another mouse button or switching to another window cancels. A screen that can't be copied puts a message in the status bar and ends the wait. On Linux, a session without a portal that has PickColor, a portal that does not return from the call within 25 seconds (VectorCraft's own limit) or leaves the bus before it answers, and a portal that ends the request in another way each put a message in the status bar and end the wait, so the sampler can be shown again. A portal that returns from the call and then neither answers nor leaves the bus keeps the sampler open. Without a sampler (FreeBSD, DragonFly BSD, NetBSD, OpenBSD, other browsers) the call returns an error. To read a color from VectorCraft's own window without a person, call `ui.screenshot`.
 
@@ -516,7 +521,12 @@ Layers | Libraries (`false`). A panel in a collapsed column opens as a flyout fr
 Floating tool groups: dragging or clicking the tear-off bar down a tool group's flyout (or releasing the long press
 that opened it over the bar) floats the group as a strip of tool buttons, moved by the same bar and put back in the
 toolbar by the × at its top; `window.floatTools {tool, floating?}` does the same for the group of the current
-layout holding `tool` (omitted toggles; a tool alone in its slot is an error). While a group floats, the presses
+layout holding `tool` (omitting `floating` toggles). A new strip requires several tools. You can put back a strip
+that Edit Toolbar leaves open with one tool. Window › Tools hides the strips with the Tools panel and
+reopens each strip hidden with it if a group in the current layout starts with the strip's first tool, even
+when that tool is alone. Switching between the Basic and Advanced toolbars closes an open strip whose group the new
+toolbar does not have, and so does an Edit Toolbar edit or reset that changes the toolbar and leaves no group
+starting with the strip's first tool. While a group floats, the presses
 that open its flyout raise the strip instead. The strips (`ui.floating_flyouts` in `ui.inspect`: the group's tools
 and the strip's top-left corner) are saved with the preferences and in user workspaces; the built-in workspaces
 float none.
@@ -568,7 +578,8 @@ the command's name and shortcut, and a screen reader says the label and then the
 when it is the command's label or name. A longer label, a
 label that is not text or a button the toolbar does not have is an error and changes nothing. `toolbar.removeCommand`
 and `toolbar.reset` drop a button's label with it.
-`window.floatTools {tool, toolbar}` floats one of its groups, and a group torn off it shows and hides with it.
+`window.floatTools {tool, toolbar}` floats one of its groups. A strip hides with its toolbar and reopens if a group
+of several tools in the current layout starts with the strip's first tool.
 `window.toolbar.list` returns the toolbars (`ui.custom_toolbars` in `ui.inspect`: name, slots, commands, labels,
 shown flag, two-column flag, top-left corner, the groups torn off it, and `dock` and `dock_right` while docked or once
 docked).
@@ -599,7 +610,7 @@ selection.
 
 The Quick Pen toolbar shows while the Quick Pen tool is active and Window › Quick Pen Toolbar
 (`window.quickPenToolbar`) is on. Its handle drags it as the Contextual Task Bar's does. Its buttons set the tool's
-action and flip the last sharp-corner arc (`tool.quickPen.flipArc`), and its More Options (…) menu has Hide Toolbar
+action and flip an aimed, held, or placed arc with a free starting direction (`tool.quickPen.flipArc`), and its More Options (…) menu has Hide Toolbar
 (`window.quickPenToolbar`), Pin Toolbar Position (`window.quickPenToolbar.pin {pinned?}`) and Reset Toolbar Position
 (`window.quickPenToolbar.reset`). `docs/mcp.md` (Drawing with the Quick Pen tool) says where it sits.
 
@@ -809,7 +820,9 @@ Swatch Conflict: through the app, when the pasted objects' global or spot swatch
 dialog instead and answers `{dialog: "swatchConflict"}`. Fields: `conflicts` (`[{name, document, clipboard,
 spot}]`, every conflict in the order they are asked about), `choice` (`merge` or `add`) and, with more than one
 conflict, `applyToAll`. `ui.dialog.confirm` records the answer and asks about the next conflict (with `applyToAll`, answers the rest
-the same); the last one runs the paste with `swatchConflict`. `ui.dialog.cancel` pastes nothing.
+the same); the last one runs the paste with `swatchConflict`. A confirm that asks about the next conflict replies `null`
+and the dialog stays open with nothing pasted, so keep answering until it closes. The app refuses the
+confirm while a dialog opened from Swatch Conflict is open over it. `ui.dialog.cancel` pastes nothing.
 
 Paste placement: through the app, `edit.paste` and `edit.pasteWithoutFormatting` without `center`, `dx` or `dy`
 paste at the centre of the view. The Paste menu items are enabled while the system clipboard holds something to
@@ -960,7 +973,9 @@ reverted, or after an Undo or Redo in it, the confirm is refused and the dialog 
 Relink: the Links panel's Relink… button and flyout item (or `ui.relinkDialog {ids?}` for agents) open the `relink`
 dialog for the selected images and placed documents (fields `ids`, `links`: `[{name, ids}]`, one row per linked file,
 `scope`: `each`/`selected`/`all`/`missingInFolder`, default `selected`, `path` and `paths`). With nothing selected and
-no `ids`, it fails with "select the images to relink, or pass ids". `ui.dialog.set {field: "path", value}` then `ui.dialog.confirm` runs
+no `ids`, it fails with "select the images to relink, or pass ids". The web build cannot pick a file to link to, so
+there Relink… is dimmed in the Links panel and menus, the Contextual Task Bar and Production Preflight leave it out,
+and `ui.relinkDialog` fails. `ui.dialog.set {field: "path", value}` then `ui.dialog.confirm` runs
 `links.relink {ids, path, scope}` as one undo step; without `path` a file is picked. With `scope: "each"`, each confirm
 takes `path` (or picks a file) for the next row of `links`, adds it to `paths` and keeps the dialog open, returning
 `{next}` (the next row's name); the last row's confirm runs `links.relink {scope: "each", paths}` for every row as one
@@ -1160,8 +1175,10 @@ Colour adjustment effects (Effect → Color Adjustments) open the `effect` dialo
 `ui.dialog.set` and `ui.dialog.confirm` to apply (Curves also has a graph: drag its points). Object → Vector
 Halftone… (`engine.execute {command: "ui.menuDialog", params: {command: "object.vectorHalftone"}}`) opens the
 `object.vectorHalftone` dialog (fields `style`, `shape`, `frequency`, `angle`, `mode`, `color`, `invert`, `clip`,
-`screening`, `minDot`, `keepOriginal`, `preview`): it previews live and `ui.dialog.confirm` keeps the halftone as one
-undo step. The `screening` field accepts `am` and `hybrid`; `minDot` (1 to 20 percent) shows only with `hybrid`.
+`screening`, `minDot`, `spread`, `seed`, `keepOriginal`, `preview`): it previews live and `ui.dialog.confirm` keeps the
+halftone as one undo step. The `screening` field accepts `am`, `hybrid` and `scattered`; `minDot` (1 to 20 percent) shows
+only with `hybrid`, and `spread` (0 to 100 percent) and `seed` (0 to 999999) only with `scattered`, which hides `style`,
+`shape` and `angle`.
 The `style` field accepts `custom`, `grid`, `gridAngle`, `gridDots`, `gridDotsAngle`, `mergingDots`,
 `mergingDotsAngle`, `gridEllipses`, `gridEllipsesAngle`, `gridSquares`, `gridSquaresAngle`, `gridDiamonds`,
 `gridDiamondsAngle`, `gridLines`, `gridLinesAngle`, `gridChains`, and `gridChainsAngle`. A named style hides
@@ -1237,7 +1254,7 @@ Blend Options (Object › Blend › Blend Options…, `ui.blendOptions`, the Ble
 toolbar button) opens the `blendOptions` dialog on the selected blend's options: `spacing` (`smooth` | `steps` |
 `distance`), `steps`, `distance` (pt), `orientation` (`page` | `path`) and `preview`; it previews live and
 `ui.dialog.confirm` keeps the change as one undo step. With no blend selected (`__target: "defaults"`) OK sets what
-new blends start with. Object › Blend › Make and its shortcut open the same dialog (`__target: "make"`) when two or
+new blends start with. Object › Blend › Make… and its shortcut open the same dialog (`__target: "make"`) when two or
 more objects are selected, on the options new blends start with (or those of a blend among the objects): with
 `preview` on, the blend of the selected objects shows live; OK makes it as one undo step and keeps its spacing and
 orientation for new blends, and Cancel makes nothing and records no undo step. `object.blend.make` run as a command
@@ -1307,7 +1324,7 @@ Commands (`panel` and every panel parameter take a panel id in any case or its d
 | `window.panel.activate`, `.close`, `.closeGroup`, `.closeOthers` | `{panel}` | shows and selects, or hides |
 | `window.panel.minimize` | `{panel, minimized?}` | minimizes a dock group to its tabs, or a floating window to its title bar; omitted toggles |
 | `window.panel.collapse` | `{panel, collapsed?}` | `window.panel.minimize`; returns `{panel, collapsed, layout}` |
-| `window.panel.cycleOptions` | `{panel}` | shows the panel at its next display size (its Show/Hide Options states, largest first), as the double triangle on its tab strip does; a panel without sizes is an error; returns `{panel, size, sizes}` |
+| `window.panel.cycleOptions` | `{panel}` | shows the panel at its next display size (its Show/Hide Options states, largest first), as the double triangle on its tab strip does. If the panel cannot change size in the current context, returns an error and keeps its saved size. Otherwise returns `{panel, size, sizes}` |
 | `window.panel.iconic` | `{panel, iconic?}` | collapses the panel's dock column to icons, or expands it |
 | `window.panel.layout`, `ui.dock` | `{action}` | one craft-ui `Action`, externally tagged, e.g. `{"MoveFloating":{"panel":"swatches","rect":[44,66,360,450]}}` or `{"ResizeSplit":{"path":[],"size":{"Ratio":0.35}}}`; `ui.dock` also takes craft-ui's `{operation, …}` |
 
@@ -1367,7 +1384,7 @@ app:
 |---|---|
 | `vectorcraft.request(method, params)` | any control method of this document → its `result` |
 | `vectorcraft.execute(command, params)` | `engine.execute` |
-| `vectorcraft.commands()` | `engine.commands` |
+| `vectorcraft.commands()` | `engine.commands` with no options. Use `vectorcraft.request("engine.commands", {filter: "align", brief: true})` for a smaller reply |
 | `vectorcraft.docInspect(params)` / `vectorcraft.uiInspect(params)` | `document.inspect` / `ui.inspect` |
 | `vectorcraft.inspect()` | `ui.inspect` (the name before `uiInspect`) |
 | `vectorcraft.screenshot(params)` | `ui.screenshot` (no `path`: the PNG comes back inline, as `data` and as `pngBase64`) |

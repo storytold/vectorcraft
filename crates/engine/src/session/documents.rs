@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use vectorcraft_doc::{Node, TextObject};
+use vectorcraft_render::effects::stroke;
 
 use super::{
     Arc, Clipboard, Color, CommandInfo, DocState, Document, DrawMode, EngineError, GradientPaint, Journal, NodeKind, PaintDefaults, Prefs, Result,
@@ -33,11 +34,17 @@ impl Session {
         // Clicks and marquees find paths, compound paths, groups and layers where their geometry
         // effects draw them.
         vectorcraft_doc::hit::set_drawn_art(vectorcraft_render::effects::preview::drawn_art);
+        vectorcraft_doc::hit::set_trimmed_stroke_hit(
+            stroke::trimmed_stroke_hit,
+            stroke::trimmed_stroke_hit_segment,
+            stroke::trims_inner_lobes,
+            stroke::curve_may_have_inner_lobe,
+        );
         // Clicks find a blend's steps and an envelope's distorted art where the canvas draws them,
-        // evaluated again when the fonts, the hyphenation exceptions or the plug-ins change.
+        // evaluated again when the fonts, hyphenation exceptions, plug-ins or stroke trimming change.
         vectorcraft_doc::hit::set_live_art(vectorcraft_render::effects::expand_live, || {
             let mut h = std::hash::DefaultHasher::new();
-            std::hash::Hash::hash(&(vectorcraft_text::layout_inputs(), vectorcraft_render::effects::plugin_revision()), &mut h);
+            std::hash::Hash::hash(&(vectorcraft_text::layout_inputs(), vectorcraft_render::effects::plugin_revision(), stroke::trim_key()), &mut h);
             std::hash::Hasher::finish(&h)
         });
         // Envelopes map type from the bounds of its glyph outlines, underlines and strikethroughs.
@@ -49,9 +56,11 @@ impl Session {
         Self {
             docs: vec![],
             active: None,
+            preview_count: 0,
             prefs: Prefs::default(),
             unit_overrides: crate::units::UnitOverrides::default(),
             caps_lock: false,
+            caps_lock_set: false,
             artboard_deletion_guard: None,
             paint: PaintDefaults::default(),
             fill_active: true,
@@ -77,6 +86,7 @@ impl Session {
             selection_at_lend: None,
             lent_selection: None,
             last_selection_tool: None,
+            lent_selection_override: None,
             last_part_selection_tool: None,
             press_lent: None,
             behind_armed: None,
@@ -95,7 +105,10 @@ impl Session {
             untitled_counter: 0,
             menu: Default::default(),
             gradient_stop: None,
+            gradient_stop_writes: 0,
+            gradient_selections: Vec::new(),
             gradient_mid: None,
+            gradient_midpoint_writes: 0,
             active_appearance_item: None,
             eyedropper_sample: None,
             last_solid: Color::WHITE,
@@ -136,6 +149,8 @@ impl Session {
             plugin_grants_from_requests: false,
             recent_urls: vec![],
             trace_preset_changes: Default::default(),
+            export_presets_revision: 0,
+            activations: 0,
             ui_language: None,
             journal_note: Default::default(),
             note_depth: 1,
@@ -143,9 +158,11 @@ impl Session {
             defaults_only_ran: None,
             explicit_undo_group: None,
             batch_stash: None,
+            batch_step_prefix: None,
+            restoring_selection: false,
             batch_steps: None,
             batch_paint_docs: Vec::new(),
-            swatch_renames: Vec::new(),
+            swatch_renames: Default::default(),
             composite_names: Vec::new(),
             composite_names_registered: HashSet::new(),
             reading: false,
@@ -163,11 +180,13 @@ impl Session {
             screens_hand_off: None,
             recovery: Default::default(),
             in_tool_actions: false,
+            pending_deselection: false,
             plugin_events: Default::default(),
             plugin_event_frames: false,
             settled_warnings: None,
             held_interaction: None,
             previewing: false,
+            checking_before_edit: false,
             decoded_images: Default::default(),
             envelope_defaults: None,
             liquify_stroke: None,
@@ -189,6 +208,9 @@ impl Session {
             search_threads: None,
             link_stamps: Default::default(),
             link_scan: None,
+            plate_scan: None,
+            plate_scan_requested: false,
+            preflight_print_art: Default::default(),
             global_edit_options: Default::default(),
             select_similar: crate::cmd::SIMILAR[0].0,
             keyboard_text: false,
@@ -267,11 +289,10 @@ impl Session {
         // the rest of the batch; one that keeps on a switch is kept; anything else in progress (a
         // drag) is cancelled.
         if self.batch_stash.is_none() {
-            let _ = if self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.keep_on_switch) {
-                self.commit_interaction()
-            } else {
-                self.cancel_interaction()
-            };
+            let interaction = self.active().and_then(|st| {
+                st.interaction.as_ref().or_else(|| self.held_interaction.as_ref().filter(|held| held.uid == st.uid).map(|held| &held.interaction))
+            });
+            let _ = if interaction.is_some_and(|it| it.keep_on_switch) { self.commit_interaction() } else { self.cancel_interaction() };
         }
         self.keep_tool_settings();
         self.tool = self.make_tool(self.tool.id());
@@ -294,8 +315,17 @@ impl Session {
         order
     }
 
-    /// Marks the document in tab `index` as the one current most recently ([`Session::front_order`]).
+    /// How many times another document became the current one: by a switch, by opening a document, or by closing
+    /// the current one. Switches inside a batch or a script count, also when a failed batch puts the documents back,
+    /// so a caller that compares two readings learns whether another document was current in between.
+    pub fn activations(&self) -> u64 {
+        self.activations
+    }
+
+    /// Marks the document in tab `index` as the one current most recently ([`Session::front_order`]), and counts
+    /// the switch to it ([`Session::activations`]).
     fn stamp_activated(&mut self, index: usize) {
+        self.activations = self.activations.wrapping_add(1);
         let next = self.docs.iter().map(|d| d.activated).max().unwrap_or(0) + 1;
         if let Some(st) = self.docs.get_mut(index) {
             st.activated = next;
@@ -364,7 +394,7 @@ impl Session {
     /// not only in the layers (#1738).
     pub(crate) fn refresh_text_bounds(doc: &mut Document) -> Vec<String> {
         // The fonts files carried for their type draw it ([`vectorcraft_doc::FileFonts`]).
-        let warnings = vectorcraft_text::FontDb::global().bind_document_file_fonts(doc);
+        let mut warnings = vectorcraft_text::FontDb::global().bind_document_file_fonts(doc);
         // Inline graphics in text take their size from their symbols' art (not saved either).
         doc.resolve_inline_art();
         let mut uncached = |t: &TextObject| t.cached_bounds.is_none();
@@ -374,6 +404,9 @@ impl Session {
         // The symbols' type is measured now: the inline graphics showing those symbols take their
         // art's measured size, a symbol's type before the type that shows that symbol inline.
         doc.resolve_inline_art_with(&mut cmd::typecmd::refresh_bounds_for_first_frame);
+        if let Some(warning) = cmd::textwrap::refresh_after_measurement(doc) {
+            warnings.push(warning.into());
+        }
         warnings
     }
 
@@ -395,6 +428,9 @@ impl Session {
             // been measured again: the text holding one whose size changed is measured again too,
             // a symbol's type before the type that shows that symbol inline.
             doc.resolve_inline_art_with(&mut cmd::typecmd::refresh_bounds_for_first_frame);
+            if let Some(warning) = cmd::textwrap::refresh_after_measurement(doc) {
+                log::warn!("{warning}");
+            }
         });
     }
 
@@ -402,26 +438,26 @@ impl Session {
     /// (Refresh Font List, in this session or another of the process) → whether some document
     /// still waits, so the app looks again. As [`Session::poll_language_packs`], it is a change
     /// that is not an edit: no undo step, and a saved document stays saved. Only what measuring
-    /// changes is replaced: a document whose type measures as it did stays the same document, and
-    /// only threads with a frame that changed flow again and only area type on a layer that
+    /// changes is replaced, and live Repeater backdrops that may draw text are sampled again.
+    /// Only threads with a frame that changed flow again and only area type on a layer that
     /// changed takes new wrap shapes, as after an edit. A document with an interaction open (a
     /// drag, a dialog's preview, typing) waits until it ends, and every document waits while a
     /// command, a script, a plug-in call or a tool's gesture is under way. A state that comes back
     /// later (Undo, Redo, a canceled preview, leaving symbol editing) is measured once it is
     /// current. The app calls it as its frames go by, and every command calls it before it runs
-    /// and once it has run ([`Session::execute`]). The active tool hears of type that changed
+    /// and once it has run ([`Session::execute`]). The active tool hears of type that changed in its document
     /// (the Type tool's caret follows the text that flowed).
     pub fn poll_fonts(&mut self) -> bool {
-        let (measured, waits) = self.poll_fonts_quietly();
-        if measured {
+        let (active_changed, waits) = self.poll_fonts_quietly();
+        if active_changed {
             self.notify_text_tool("text.relayout");
             self.after_command(None);
         }
         waits
     }
 
-    /// [`Session::poll_fonts`] without telling the active tool → (whether the type of some
-    /// document changed, whether some document still waits).
+    /// [`Session::poll_fonts`] without telling the active tool → (whether the type of the
+    /// active document changed, whether some document still waits).
     pub(crate) fn poll_fonts_quietly(&mut self) -> (bool, bool) {
         let now = cmd::fonts::generation();
         if self.docs.iter().all(|st| st.doc.type_measured.get() == now) {
@@ -435,12 +471,12 @@ impl Session {
 
     /// Measure the type of each open document measured before the fonts last changed, in the
     /// fonts now; with `wait_for_interactions`, not that of a document with an interaction open →
-    /// (whether the type of some document changed, whether some document waits). Refresh Font
+    /// (whether the type of the active document changed, whether some document waits). Refresh Font
     /// List measures every document at once, the one a command's interaction holds (a step of
     /// `command.batch`) included: only the document on show is measured, and the one the
     /// interaction goes back to is measured once it comes back.
     pub(crate) fn measure_type_in_fonts_now(&mut self, wait_for_interactions: bool) -> (bool, bool) {
-        let (mut measured, mut waits) = (false, false);
+        let (mut active_changed, mut waits) = (false, false);
         for index in 0..self.docs.len() {
             // Read before measuring: a change made meanwhile is measured by the next call.
             let now = cmd::fonts::generation();
@@ -461,7 +497,7 @@ impl Session {
             // A panic (a bug) leaves the document as it was, counted as measured so that it is not
             // tried again until the fonts next change.
             match crate::guard::catch_panic(|| measure_document(st, now)) {
-                Ok(changed) => measured |= changed,
+                Ok(changed) => active_changed |= changed && self.active == Some(index),
                 Err(_) => {
                     st.doc = kept;
                     st.doc.type_measured.set(now);
@@ -470,7 +506,7 @@ impl Session {
             }
             drop(lent);
         }
-        (measured, waits)
+        (active_changed, waits)
     }
 
     /// Register the composite fonts of open document `index`, which is in front, and measure its
@@ -649,6 +685,7 @@ impl Session {
         }
         // Closed (saved or discarded): nothing left to recover.
         let uid = self.docs[index].uid;
+        self.preflight_print_art.forget_document(uid);
         cmd::recovery::forget(self, uid);
         // In a batch, the jobs are dropped when the batch ends without an error.
         if self.batch_stash.is_none() {
@@ -726,12 +763,12 @@ fn measure_document(st: &mut DocState, now: u64) -> bool {
     // The canvas redraws type in the fonts now either way: a face may draw differently in the
     // same measurements.
     st.revision += 1;
-    if trees.is_empty() && original.is_empty() {
-        st.doc.type_measured.set(now);
-        return false;
-    }
+    let changed = !(trees.is_empty() && original.is_empty());
+    let before = st.doc.clone();
     st.change_unsaved(|doc| {
-        let before = doc.clone();
+        if !changed {
+            return;
+        }
         let d = Arc::make_mut(doc);
         let mut trees = trees.into_iter().peekable();
         for (i, tree) in text_trees_mut(d).enumerate() {
@@ -760,10 +797,12 @@ fn measure_document(st: &mut DocState, now: u64) -> bool {
         let edited = d.symbol_edit.as_ref().map(|e| e.changed);
         let symbol_art = |d: &Document| d.symbol_edit.as_ref().and_then(|e| d.symbols.iter().find(|x| x.name == e.symbol)).map(|x| x.art.clone());
         let old_art = symbol_art(d);
-        if d.symbol_edit.is_some()
-            && let Err(e) = cmd::symboledit::sync(&before, d)
-        {
-            log::warn!("the symbol being edited keeps its type as measured before: {e}");
+        if d.symbol_edit.is_some() {
+            let mut staged = d.clone();
+            match cmd::symboledit::sync(&before, &mut staged, &mut cmd::textwrap::WrapRefreshBudget::new()) {
+                Ok(_) => *d = staged,
+                Err(e) => log::warn!("the symbol being edited keeps its type as measured before: {e}"),
+            }
         }
         // When that changes the symbol (its area type took new wrap shapes), its inline graphics
         // follow it and the threads they are in flow again, as after an edit.
@@ -782,9 +821,39 @@ fn measure_document(st: &mut DocState, now: u64) -> bool {
         if d.mask_edit.is_some() {
             cmd::maskedit::sync(d);
         }
-        d.type_measured.set(now);
     });
-    true
+    let sampled_changed = refresh_font_backdrops(st).unwrap_or_else(|e| {
+        log::warn!("Repeater backdrops keep their previous samples after refreshing fonts: {e}");
+        false
+    });
+    st.doc.type_measured.set(now);
+    changed || sampled_changed
+}
+
+/// Stage sampling and everything it invalidates together, outside edit history.
+fn refresh_font_backdrops(st: &mut DocState) -> Result<bool> {
+    let mut sampled = st.doc.clone();
+    let mut selection = st.selection.clone();
+    let mut inline = st.inline_resolved.clone();
+    super::edit::refresh_repeater_dependents(
+        &mut sampled,
+        &mut selection,
+        &mut inline,
+        &st.doc,
+        &HashSet::new(),
+        &mut cmd::textwrap::WrapRefreshBudget::new(),
+        true,
+    )?;
+    if Arc::ptr_eq(&sampled, &st.doc) {
+        return Ok(false);
+    }
+    if let (Some(before), Some(after)) = (&st.doc.symbol_edit, &mut Arc::make_mut(&mut sampled).symbol_edit) {
+        after.changed = before.changed;
+    }
+    st.change_unsaved(|doc| *doc = sampled);
+    st.selection = selection;
+    st.inline_resolved = inline;
+    Ok(true)
 }
 
 /// Measure the type in tree `n` (opacity mask art included) in the fonts now → whether any of it

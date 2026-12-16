@@ -418,14 +418,14 @@ pub fn image_cache_bytes() -> usize {
     store().bytes()
 }
 
-/// Keep `img`, the decoded pixels of `blob`, in the store as a renderer keeps the pixels it
-/// decodes, so the first render that draws `blob` uses them instead of decoding it. Returns whether
-/// `img` was kept or the store already held `blob`'s pixels. It returns false, without looking at
-/// the store, for a CMYK image and for pixels a renderer would refuse to decode: more than the
-/// decode allowance as RGBA, or more than fits beside the pixels being drawn now. The store then
-/// drops the least recently used entries beyond its budget, as it does whenever a renderer adds
-/// pixels, and returns false when that leaves `img` out: pixels larger than the budget are never
-/// kept.
+/// Keep `img`, the decoded pixels of `blob` in sRGB (as [`ImageBlob::checked_with_pixels`] gives
+/// them), in the store as a renderer keeps the pixels it decodes, so the first render that draws
+/// `blob` uses them instead of decoding it. Returns whether `img` was kept or the store already held
+/// `blob`'s pixels. It returns false, without looking at the store, for a CMYK image and for pixels
+/// a renderer would refuse to decode: more than the decode allowance as RGBA, or more than fits
+/// beside the pixels being drawn now. The store then drops the least recently used entries beyond
+/// its budget, as it does whenever a renderer adds pixels, and returns false when that leaves `img`
+/// out: pixels larger than the budget are never kept.
 pub fn keep_decoded_image(blob: &ImageBlob, img: image::DynamicImage) -> bool {
     let (key, lut, _) = crate::blobs::blob_key(blob);
     if lut.is_some() || !crate::paint::within_allowance(img.width(), img.height()) {
@@ -519,6 +519,23 @@ pub(crate) fn half_inks(inks: &Inks) -> Option<Inks> {
 /// is short of), and that size.
 fn half_with<T: Copy>(src: &[T], w: usize, h: usize, blank: T, mean: impl Fn([T; 4]) -> T) -> (Vec<T>, usize, usize) {
     let (ow, oh) = (w.div_ceil(2).max(1), h.div_ceil(2).max(1));
+    if w != 0
+        && h != 0
+        && let Some(complete) = w.checked_mul(h).and_then(|size| src.get(..size))
+    {
+        let mut data = Vec::with_capacity(ow * oh);
+        let mut rows = complete.chunks_exact(w);
+        while let Some(top) = rows.next() {
+            let bottom = rows.next().unwrap_or(top);
+            let (top_pairs, top_edge) = top.as_chunks::<2>();
+            let (bottom_pairs, bottom_edge) = bottom.as_chunks::<2>();
+            data.extend(top_pairs.iter().zip(bottom_pairs).map(|(&[tl, tr], &[bl, br])| mean([tl, tr, bl, br])));
+            if let Some((&top, &bottom)) = top_edge.first().zip(bottom_edge.first()) {
+                data.push(mean([top, top, bottom, bottom]));
+            }
+        }
+        return (data, ow, oh);
+    }
     let at = |x: usize, y: usize| src.get(y.min(h.saturating_sub(1)) * w + x.min(w.saturating_sub(1))).copied().unwrap_or(blank);
     let data = (0..oh)
         .flat_map(|y| (0..ow).map(move |x| (x, y)))
@@ -1045,6 +1062,30 @@ mod tests {
         assert_eq!((h.width(), h.height()), (2, 1));
         assert_eq!(h.data()[0].r, 50);
         assert_eq!(h.data()[1].r, 140, "the last column repeats");
+    }
+
+    #[test]
+    fn half_keeps_row_order_and_repeats_both_edges_for_each_channel() {
+        for (w, h) in [(1usize, 1usize), (1, 7), (9, 1), (4, 6), (7, 11), (9, 12), (8, 9)] {
+            let values: Vec<[u8; 4]> = (0..w * h).map(|i| [i as u8, (3 * i + 21) as u8, (2 * i + 15) as u8, (6 * i + 55) as u8]).collect();
+            let inks = Inks::new(w as u32, h as u32, values.clone().into_flattened()).unwrap();
+            let inks = half_inks(&inks).unwrap();
+            assert_eq!((inks.width as usize, inks.height as usize), (w.div_ceil(2), h.div_ceil(2)));
+            for (y, row) in inks.data.as_chunks::<4>().0.chunks_exact(w.div_ceil(2)).enumerate() {
+                for (x, sample) in row.iter().enumerate() {
+                    let expected: [u8; 4] = std::array::from_fn(|channel| {
+                        let mut sum = 0u16;
+                        for sy in [2 * y, (2 * y + 1).min(h - 1)] {
+                            for sx in [2 * x, (2 * x + 1).min(w - 1)] {
+                                sum += u16::from(values[sy * w + sx][channel]);
+                            }
+                        }
+                        ((sum + 2) / 4) as u8
+                    });
+                    assert_eq!(*sample, expected, "image {w}x{h}, output {x},{y}");
+                }
+            }
+        }
     }
 
     /// Clear white and translucent paper need different filtering even with identical darkness.

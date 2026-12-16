@@ -13,6 +13,23 @@ fn single_object_aligns_to_artboard() {
     assert_eq!(align_params(json!({}), AlignTo::Key, 1)["to"], "key");
 }
 
+#[test]
+fn optical_center_menu_toggles_the_general_preference() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    let command = "ui.align.opticalCenters";
+    let checked = |app: &VectorcraftApp| {
+        let mut states = CommandStates::new();
+        menu_states(app, &mut states);
+        states.get(&CommandRef::new(command)).and_then(|state| state.is_checked())
+    };
+    assert_eq!(checked(&app), Some(false));
+    app.run(command, json!({})).unwrap();
+    assert!(app.session.prefs.align_optical_centers);
+    assert_eq!(checked(&app), Some(true));
+    app.run("prefs.set", json!({"key": "alignOpticalCenters", "value": false})).unwrap();
+    assert_eq!(checked(&app), Some(false));
+}
+
 /// #2143: with one object and a guide selected, Align to Key Object is on and makes the guide
 /// the key; Align then lines the object up on it rather than on the artboard.
 #[test]

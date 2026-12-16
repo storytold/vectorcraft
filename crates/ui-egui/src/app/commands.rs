@@ -15,42 +15,38 @@ fn completed_pathfinder_operation<'a>(id: &'a str, params: &'a Value) -> Option<
     }
 }
 
-/// The `warnings` list of the reply `v` of a command whose list the status bar shows, joined by "; ": `cut.export`
+/// The `warnings` list of the reply `v` of a command whose list the status bar shows. `cut.export`
 /// lists its encoding's warnings, which a cut file written once the replace question is answered reports here, and Use
-/// Profile Defaults lists the color profiles and fonts of the profile's file that can't be used. `None` for other
-/// commands and for an empty list.
-fn listed_warnings(id: &str, v: &Value) -> Option<String> {
-    if !matches!(id, "cut.export" | "file.newProfiles.applyDefaults") {
-        return None;
+/// Profile Defaults lists the color profiles and fonts of the profile's file that can't be used. Engine open,
+/// template and Revert replies list import and color-policy warnings. Link updates and paste commands list
+/// image and swatch warnings, and `prefs.import` warns when the build cannot show the imported Regular-Width
+/// Tab Titles setting.
+fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
+    let mut warnings = panels::primary_warnings(v);
+    if matches!(
+        id,
+        "cut.export" | "document.open" | "file.newFromTemplate" | "file.newProfiles.applyDefaults" | "file.revert" | "links.update" | "prefs.import"
+    ) || id.starts_with("edit.paste")
+    {
+        warnings.extend(v["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|note| !note.is_empty()));
     }
-    let listed = v["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("; ");
-    (!listed.is_empty()).then_some(listed)
+    (!warnings.is_empty()).then_some(warnings)
 }
 
-/// The reply's `warning` followed by its [`listed_warnings`].
-fn reply_warning(id: &str, v: &Value) -> Option<String> {
-    let warning = v.get("warning").and_then(Value::as_str);
-    match (warning, listed_warnings(id, v)) {
-        (Some(warning), Some(listed)) => Some(format!("{warning}; {listed}")),
-        (Some(warning), None) => Some(warning.to_string()),
-        (None, listed) => listed,
-    }
-}
-
-/// The status bar shows the first warning in a batch or panel event reply, looking at the reply before its steps.
-/// Batch results follow the order of the commands in `params`. The warning is returned with its command ID.
-fn command_status_warning<'a>(id: &'a str, params: &'a Value, v: &Value) -> Option<(String, &'a str)> {
+/// The status bar shows warnings from the reply itself or from the first step that has warnings.
+/// Batch results follow the order of the commands in `params`. Return the warnings with their command ID.
+fn command_status_warning<'a, 'b>(id: &'a str, params: &'a Value, v: &'b Value) -> Option<(Vec<&'b str>, &'a str)> {
     match id {
-        "command.batch" => reply_warning(id, v).map(|warning| (warning, id)).or_else(|| {
+        "command.batch" => reply_warnings(id, v).map(|warnings| (warnings, id)).or_else(|| {
             let results = v.get("results")?.as_array()?;
             let steps = params.get("commands")?.as_array()?;
             results.iter().zip(steps).find_map(|(result, step)| {
                 let source_id = step["command"].as_str().unwrap_or_default();
-                reply_warning(source_id, result).map(|warning| (warning, source_id))
+                reply_warnings(source_id, result).map(|warnings| (warnings, source_id))
             })
         }),
-        "plugin.panelEvent" => panels::command_warning(v).map(|warning| (warning.to_string(), id)),
-        _ => reply_warning(id, v).map(|warning| (warning, id)),
+        "plugin.panelEvent" => panels::command_warnings(v).map(|warnings| (warnings, id)),
+        _ => reply_warnings(id, v).map(|warnings| (warnings, id)),
     }
 }
 
@@ -59,12 +55,23 @@ fn command_status_warning<'a>(id: &'a str, params: &'a Value, v: &Value) -> Opti
 #[test]
 fn command_status_warning_keeps_preview_and_listed_warnings() {
     let reply = serde_json::json!({"warning": "Preview warning", "warnings": ["Profile warning", "Font warning"]});
-    for id in ["cut.export", "file.newProfiles.applyDefaults"] {
-        assert_eq!(command_status_warning(id, &Value::Null, &reply), Some(("Preview warning; Profile warning; Font warning".to_string(), id)));
+    for id in ["cut.export", "file.newProfiles.applyDefaults", "links.update", "edit.paste", "edit.pasteInPlace", "edit.pasteOnAllArtboards"] {
+        assert_eq!(command_status_warning(id, &Value::Null, &reply), Some((vec!["Preview warning", "Profile warning", "Font warning"], id)));
     }
 }
 
-/// A batch joins the warnings from Use Profile Defaults or `cut.export` and skips the list from `cut.preview`.
+#[cfg(test)]
+#[test]
+fn command_status_warning_reads_preferences_import_warnings() {
+    let id = "prefs.import";
+    let reply = serde_json::json!({"imported": 1, "warnings": ["W"]});
+    assert_eq!(command_status_warning(id, &Value::Null, &reply), Some((vec!["W"], id)));
+
+    let reply = serde_json::json!({"imported": 1});
+    assert_eq!(command_status_warning(id, &Value::Null, &reply), None);
+}
+
+/// A batch keeps the warnings from Use Profile Defaults or `cut.export` and skips the list from `cut.preview`.
 #[cfg(test)]
 #[test]
 fn command_status_warning_reads_listed_warnings_in_a_batch() {
@@ -77,20 +84,54 @@ fn command_status_warning_reads_listed_warnings_in_a_batch() {
             "file.newProfiles.applyDefaults",
             json!({"name": "Print"}),
             json!({"name": "Print", "changed": true, "warnings": ["Profile warning", "Font warning"]}),
-            "Profile warning; Font warning",
+            ["Profile warning", "Font warning"],
         ),
         (
             "cut.export",
             json!({}),
             json!({"language": "hpgl", "pathCount": 1, "warnings": ["Cut warning", "Encoding warning"]}),
-            "Cut warning; Encoding warning",
+            ["Cut warning", "Encoding warning"],
         ),
     ];
     for (id, step_params, result, expected) in cases {
         let params = json!({"commands": [preview, {"command": id, "params": step_params}]});
         let reply = json!({"results": [preview_result, result]});
-        assert_eq!(command_status_warning("command.batch", &params, &reply), Some((expected.to_string(), id)));
+        assert_eq!(command_status_warning("command.batch", &params, &reply), Some((expected.to_vec(), id)));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn command_status_warning_stays_english_until_drawn() {
+    use crate::i18n::{self, Lang, LangExt};
+
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let warning = "no document";
+    let german = Lang::from_code("de").unwrap();
+    i18n::set_current(german);
+    let translated = i18n::tr(german, warning);
+    assert_ne!(translated, warning);
+    app.set_command_warning("object.expand", "object.expand", &[warning]);
+    assert_eq!(app.ui.status, warning);
+    assert_eq!(i18n::msg(&app.ui.status), translated);
+    i18n::set_current(Lang::EN);
+    assert_eq!(i18n::msg(&app.ui.status), warning);
+}
+
+#[cfg(test)]
+#[test]
+fn command_status_warning_uses_mesh_details_in_direct_and_panel_replies() {
+    use serde_json::json;
+
+    let details = vec!["Profile warning; with a reason", "Skipped path"];
+    let mesh = json!({"warning": details.join("; "), "warningDetails": details});
+    assert_eq!(command_status_warning("object.mesh.create", &Value::Null, &mesh), Some((details.clone(), "object.mesh.create")));
+
+    let panel = json!({"results": [{"ids": [1]}, mesh]});
+    assert_eq!(command_status_warning("plugin.panelEvent", &Value::Null, &panel), Some((details, "plugin.panelEvent")));
+
+    let legacy = json!({"warning": "Legacy warning", "warningDetails": [null, ""]});
+    assert_eq!(command_status_warning("object.mesh.create", &Value::Null, &legacy), Some((vec!["Legacy warning"], "object.mesh.create")));
 }
 
 fn substitute_style_description(font: &Value) -> Option<String> {
@@ -220,6 +261,22 @@ impl VectorcraftApp {
     }
 
     fn run_command(&mut self, id: &str, params: Value, for_download: bool) -> Result<Value, String> {
+        if self.font_preview_owner.is_some() {
+            let dismiss = match id {
+                "document.find" => params.get("select").and_then(Value::as_bool) == Some(true),
+                // The font menu can resize its own sample rows while a preview is active.
+                "prefs.set" if params.get("key").and_then(Value::as_str) == Some("fontPreviewSize") => false,
+                _ => {
+                    vectorcraft_engine::waits_for_tool_edit(id)
+                        || matches!(id, "edit.undo" | "edit.redo" | "tool.select")
+                        || id.starts_with("select.")
+                        || id.starts_with("file.")
+                }
+            };
+            if dismiss {
+                crate::font_menu::dismiss_preview(self);
+            }
+        }
         // A plug-in run that holds the documents (the web's worker runs of a filter that calls
         // commands) lets only its Cancel through, and the `plugin.run` that applies its output.
         if crate::plugin_runs::holds_documents(self) && id != "plugin.cancelRuns" && !self.session.plugin_calls_end_with(id) {
@@ -239,7 +296,10 @@ impl VectorcraftApp {
         crate::prefs_dialog::apply_prefs_resets(self);
         let guard = crate::addons::dialogs::artboard_deletion_guard(self);
         let previous_guard = std::mem::replace(&mut self.session.artboard_deletion_guard, guard);
+        // A tool interaction can change the stops between commands, and this command may change them again.
+        panels::tabs::retire_replaced_pick(self);
         let result = self.run_now(id, params, for_download);
+        panels::tabs::retire_replaced_pick(self);
         panels::gradient::retire_selected_location_scrub(self);
         self.session.artboard_deletion_guard = previous_guard;
         crate::prefs_dialog::apply_prefs_resets(self);
@@ -254,9 +314,7 @@ impl VectorcraftApp {
             crate::panels::properties::cancel_inactive_focus(self);
         }
         placing::settle_swatch_paste(self);
-        for (uid, from, to) in self.session.take_swatch_renames() {
-            dialogs::gradient_stop::follow_swatch_rename(self, uid, &from, &to);
-        }
+        dialogs::color_picker::follow_swatch_renames(self);
         result
     }
 
@@ -273,7 +331,7 @@ impl VectorcraftApp {
     /// A command that waits for the edit the tool computes on another thread and the input held
     /// for it waits before the app adds the view's active artboard to its params: a held press
     /// may change it. The app's own commands (its dialogs, panels and view) wait too.
-    fn wait_for_tool_edit(&mut self, id: &str) {
+    pub(crate) fn wait_for_tool_edit(&mut self, id: &str) {
         let ui_command = vectorcraft_engine::find_command(id).is_none();
         if (ui_command || vectorcraft_engine::waits_for_tool_edit(id)) && self.session.tool_waiting() {
             let r = self.session.finish_tool_edit();
@@ -492,8 +550,8 @@ impl VectorcraftApp {
                 // A command's warning (Rasterize's when an image couldn't be decoded) shows in the
                 // status bar, as a tool preview's does. Batches and panel events return their
                 // commands' warnings in the step results; show the first when the reply has none.
-                if let Some((warning, source_id)) = command_status_warning(id, &params, v) {
-                    self.set_command_warning(id, source_id, &warning);
+                if let Some((warnings, source_id)) = command_status_warning(id, &params, v) {
+                    self.set_command_warning(id, source_id, &warnings);
                 }
             }
         }
@@ -559,16 +617,15 @@ impl VectorcraftApp {
         } else {
             self.ui.status = error.to_string();
             self.ui.profile_defaults_warning = None;
+            if id == "script.run" {
+                crate::script_runs::keep_failure_name(self);
+            }
         }
     }
 
-    fn set_command_warning(&mut self, id: &str, source_id: &str, warning: &str) {
-        if source_id == "file.newProfiles.applyDefaults" {
-            self.set_profile_defaults_status(warning);
-        } else {
-            self.ui.status = warning.to_string();
-            self.ui.profile_defaults_warning = None;
-        }
+    fn set_command_warning(&mut self, id: &str, source_id: &str, warnings: &[&str]) {
+        self.status_with_command_warnings(warnings);
+        self.ui.profile_defaults_warning = (source_id == "file.newProfiles.applyDefaults").then(|| (self.ui.status.clone(), self.ui.status_sets));
         if id != "text.replaceFont" {
             self.ui.replace_font_warning = None;
         }
@@ -733,7 +790,18 @@ impl VectorcraftApp {
     /// Show a transient status message.
     pub fn status(&mut self, s: impl Into<String>) {
         self.ui.status = s.into();
+        self.ui.status_command_warnings = None;
+        self.ui.status_print_parts = None;
+        self.ui.status_reveal_error = None;
         self.ui.status_sets = self.ui.status_sets.wrapping_add(1);
+    }
+
+    /// Keep the warning boundaries for localization when the status bar draws.
+    pub(crate) fn status_with_command_warnings(&mut self, warnings: &[&str]) {
+        self.status(warnings.join("; "));
+        if warnings.len() > 1 {
+            self.ui.status_command_warnings = Some((self.ui.status.clone(), warnings.iter().map(|note| (*note).to_owned()).collect()));
+        }
     }
 
     /// Begin the interaction a dialog or a panel previews on. Typing in progress is kept as its own

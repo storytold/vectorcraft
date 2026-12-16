@@ -26,6 +26,8 @@ pub struct RepeaterBackdrop {
     pub scale_max: f64,
     pub rotate_by_tone: bool,
     pub tone_rotation: f64,
+    /// Accumulated grid-axis stretch ratio for tone rotation.
+    pub tone_aspect: f64,
     pub colorizer: BackdropMode,
     /// A bounded RGB sampling of the boundary, saved for geometry and export consumers.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -40,6 +42,7 @@ impl Default for RepeaterBackdrop {
             scale_max: 100.0,
             rotate_by_tone: false,
             tone_rotation: 45.0,
+            tone_aspect: 1.0,
             colorizer: BackdropMode::None,
             sample: None,
         }
@@ -56,7 +59,10 @@ impl RepeaterBackdrop {
     }
 
     pub(super) fn valid(&self) -> bool {
-        (0.0..=1000.0).contains(&self.scale_min)
+        self.tone_aspect.is_finite()
+            && self.tone_aspect > 0.0
+            && self.tone_aspect.recip().is_finite()
+            && (0.0..=1000.0).contains(&self.scale_min)
             && (self.scale_min..=1000.0).contains(&self.scale_max)
             && (-360.0..=360.0).contains(&self.tone_rotation)
             && self.sample.as_deref().is_none_or(BackdropSample::valid)
@@ -75,7 +81,7 @@ impl RepeaterBackdrop {
 }
 
 /// An RGB sample and the mapping from its pixel coordinates to document points.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackdropSample {
     width: usize,
@@ -110,5 +116,75 @@ impl BackdropSample {
             return [255; 3];
         }
         self.pixels.get(pixel.y as usize * self.width + pixel.x as usize).copied().unwrap_or([255; 3])
+    }
+}
+
+impl<'de> Deserialize<'de> for BackdropSample {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Wire {
+            width: usize,
+            height: usize,
+            to_document: Affine,
+            #[serde(deserialize_with = "pixels")]
+            pixels: Vec<[u8; 3]>,
+        }
+        fn pixels<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<[u8; 3]>, D::Error> {
+            struct Pixels;
+            impl<'de> serde::de::Visitor<'de> for Pixels {
+                type Value = Vec<[u8; 3]>;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a bounded RGB sample")
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    let mut out = Vec::new();
+                    while let Some(pixel) = seq.next_element()? {
+                        if out.len() == BACKDROP_SIDE * BACKDROP_SIDE {
+                            return Err(serde::de::Error::custom("backdrop sample is too large"));
+                        }
+                        out.push(pixel);
+                    }
+                    Ok(out)
+                }
+            }
+            d.deserialize_seq(Pixels)
+        }
+        let w = Wire::deserialize(deserializer)?;
+        Self::new(w.width, w.height, w.to_document, w.pixels).ok_or_else(|| serde::de::Error::custom("invalid backdrop sample"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn backdrop_sample_read_validates_shape_and_mapping() {
+        let sample = BackdropSample::new(1, 1, Affine::IDENTITY, vec![[0; 3]]).unwrap();
+        let value = serde_json::to_value(&sample).unwrap();
+        assert_eq!(serde_json::from_value::<BackdropSample>(value.clone()).unwrap(), sample);
+        for (key, bad) in [
+            ("width", serde_json::json!(0)),
+            ("height", serde_json::json!(257)),
+            ("pixels", serde_json::json!([[0, 0, 0], [1, 1, 1]])),
+            ("toDocument", serde_json::json!([0, 0, 0, 0, 0, 0])),
+        ] {
+            let mut v = value.clone();
+            v[key] = bad;
+            assert!(serde_json::from_value::<BackdropSample>(v).is_err(), "{key}");
+        }
+        let mut large = value;
+        large["pixels"] = serde_json::json!(vec![[0u8; 3]; BACKDROP_SIDE * BACKDROP_SIDE + 1]);
+        let err = serde_json::from_value::<BackdropSample>(large).unwrap_err();
+        assert!(err.to_string().contains("backdrop sample is too large"));
+        assert!(serde_json::from_str::<RepeaterBackdrop>("{}").unwrap().sample.is_none());
+    }
+
+    #[test]
+    fn backdrop_limit_stops_reading_the_repeat_kind_immediately() {
+        let pixels = "[0,0,0],".repeat(BACKDROP_SIDE * BACKDROP_SIDE + 1);
+        let input = format!(r#"{{"type":"repeater","backdrop":{{"sample":{{"width":256,"height":256,"toDocument":[1,0,0,1,0,0],"pixels":[{pixels}?"#);
+        let err = serde_json::from_str::<crate::RepeatKind>(&input).unwrap_err();
+        assert!(err.to_string().contains("backdrop sample is too large"), "{err}");
     }
 }

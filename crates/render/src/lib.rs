@@ -10,6 +10,7 @@
 pub mod addons;
 mod brush_fx;
 mod changed;
+mod contour;
 mod dither;
 pub mod encode;
 mod freeform;
@@ -18,6 +19,8 @@ mod group;
 mod images;
 pub use images::{image_cached, keep_decoded_image, physical_memory};
 mod ink;
+pub use ink::display_inks;
+pub use renderer::RegionSample;
 mod live;
 mod lru;
 mod paint;
@@ -47,7 +50,7 @@ pub use effects::stroke::width_outline;
 pub use fx::{casts_alone, pinned_appearance_for_geometry_edit, plugin_effect_objects, plugin_overlays};
 pub use images::{IMAGE_CACHE_MAX, image_cache_bytes, installed_memory, newly_undecodable, set_image_cache_budget};
 pub use live::expand_live;
-pub use pattern::{render_pattern_swatch, render_pattern_swatch_words};
+pub use pattern::{render_pattern_swatch, render_pattern_swatch_words, strict_pattern_nesting_failures};
 pub use stacked::STACK_WORK_BUDGET;
 pub use vectorcraft_effects as effects;
 pub use vello_cpu;
@@ -65,8 +68,8 @@ pub fn color_settings_key(cms: &vectorcraft_color::cms::Cms) -> u64 {
 }
 
 /// Art made to measure an object ([`Renderer::measured`]): the object, its art, and the key of
-/// what the art read from outside the object (`None`: nothing).
-type MeasuredArt = (Arc<Node>, Arc<Node>, Option<u64>);
+/// what the art read from outside the object (`None`: nothing), with any stroke lobe fallback.
+type MeasuredArt = (Arc<Node>, Arc<Node>, Option<u64>, bool);
 
 /// A 3D effect's art ([`Renderer::three_d_bounds`]), held weakly, and its bounds once measured at a
 /// raster effects resolution (its bits) with a brush library (its key).
@@ -74,8 +77,8 @@ type ThreeDArt = (std::sync::Weak<Node>, Option<((u64, u64), Option<Rect>)>);
 
 /// A node whose Rasterize image the Transform effects after it place ([`fx::rasterize_stage`]):
 /// the node, the node it draws its image from, the maps that place the image, and the frame it
-/// was last drawn in.
-type FxStage = (Arc<Node>, Arc<Node>, Arc<[Affine]>, u64);
+/// was last drawn in, with any stroke lobe fallback.
+type FxStage = (Arc<Node>, Arc<Node>, Arc<[Affine]>, u64, bool);
 
 /// Sampling decisions for one cached content in [`Renderer::ink_pan_reuse`]: whether the CMY
 /// (index 0) and K (index 1) passes drew its kept raster resampled after a pan by part of a pixel
@@ -90,6 +93,13 @@ impl InkPanReuse {
     fn splits_planes(&self) -> bool {
         (self.fractional[0] && self.rebuilt[1]) || (self.fractional[1] && self.rebuilt[0])
     }
+}
+
+/// Exact child culling bounds for one flat layer, in drawing order. An entry without
+/// boxes remembers that the layer needs ordinary traversal.
+struct FlatLayerBounds {
+    layer: std::sync::Weak<Node>,
+    children: Option<Arc<[Rect]>>,
 }
 
 /// Reusable renderer (keeps the render context, geometry and glyph caches between frames; decoded
@@ -108,6 +118,7 @@ pub struct Renderer {
     /// Worker threads for the multithreaded rasterizer (0 = single-threaded).
     pub threads: u16,
     geom: PtrMap<usize, GeomEntry>,
+    flat_layer_bounds: Option<FlatLayerBounds>,
     /// The paths of long paths and compound paths, by object id (see [`Self::kept_path`]): after
     /// an edit, `geom` makes the new object's path and bounds from the path kept for its id.
     kept: PtrMap<NodeId, kept_paths::KeptPath>,
@@ -119,11 +130,21 @@ pub struct Renderer {
     /// The plug-in revision ([`effects::plugin_revision`]) that `geom`, `fx_geom` and `fx_arts` were
     /// last checked against (see [`Self::check_plugins`]).
     plugin_revision: u64,
+    /// The stroke trimming key ([`effects::stroke::trim_key`]) when the caches
+    /// were last checked (see [`Self::check_trim_lobes`]).
+    trim_key: u64,
     /// The key of the brush library ([`brush_fx::BrushCache::library_key`]) when `geom`'s bounds of
     /// 3D art were measured with it (see [`Self::check_symbols`]): set by the first such measure
     /// and kept, whether or not those bounds still are, until the library changes. `None` until
     /// then, and nothing is checked.
     brush_library: Option<u64>,
+    /// The placed documents' reads revision ([`vectorcraft_doc::placed_document::reads_revision`])
+    /// that `geom`'s bounds of objects holding a placed document were measured at (see
+    /// [`Self::check_symbols`]).
+    placed_reads: u64,
+    /// The font layout inputs ([`vectorcraft_text::layout_inputs`]) that `geom`'s bounds of objects
+    /// holding type, placed documents or symbol instances were measured at (see [`Self::check_symbols`]).
+    layout_fonts: u64,
     /// Is a live-effect plug-in that paints its pieces installed (found when `plugin_revision`
     /// changes)?
     painting_plugins: bool,
@@ -193,6 +214,8 @@ pub struct Renderer {
     /// Set while the CMY and K passes are drawn again: kept rasters draw only at the current
     /// sampling phase, as in an exact frame, and the rasters made are stored as the frame's own.
     ink_retry: bool,
+    /// Set while a transparent Bitmap effect paints its paired ink passes.
+    bitmap_ink_pass: bool,
     /// Type drawn with an anti-aliasing method other than Sharp, per object and ink (see
     /// [`Self::draw_type_edges`]).
     type_edges: FrameCache<(usize, Ink, bool), TypeEdgeEntry>,
@@ -225,6 +248,12 @@ pub struct Renderer {
     /// (`encode::drawn_bounds`), by the object they were made from: kept for a pass over artboards,
     /// let go when a frame ends.
     pub(crate) pass_bounds: PtrMap<usize, (Arc<Node>, Option<Rect>)>,
+    /// The painted objects' bounds in a layer's evaluated Pathfinder and geometry art, by the
+    /// layer held in its document: kept for a pass over artboards, let go when a frame ends.
+    pub(crate) pass_pieces: PtrMap<usize, (Arc<Node>, Arc<[Rect]>)>,
+    /// Filtered retained Pathfinder result trees by source identity, kept for one measurement
+    /// pass, with the same external-input invalidation as `pass_pieces`.
+    pub(crate) pass_result_art: PtrMap<usize, (Arc<Node>, Arc<Node>)>,
     /// The 3D effects' art among the art `fx_art` made, by its address, with the art (weakly: what
     /// keeps the art is `fx_arts` and `measured`) and its bounds once measured. An entry is added
     /// for every 3D art made, measured or not. Entries whose art is gone are swept when a frame
@@ -390,7 +419,7 @@ pub use node_checks::draws_placed_documents;
 pub use node_checks::draws_plugin_effects;
 #[cfg(test)]
 use node_checks::painted_items;
-use node_checks::{holds_placed_document, holds_plugin_effect};
+use node_checks::{holds_placed_document, holds_plugin_effect, holds_type};
 pub use options::{AntiAlias, ISOLATION_DIM, MAX_RASTER_PIXELS, MAX_RASTER_SIDE, RenderOptions, Rendered, raster_size, supersample_factor};
 pub(crate) use paint::blend_mode;
 use paint::fill_rule;
@@ -402,6 +431,6 @@ pub(crate) use text_geom::is_opentype_alternate;
 #[cfg(test)]
 use text_geom::text_geom;
 pub(crate) use threads::single_threaded_context;
-pub use threads::{default_threads, set_default_threads, set_usable_cores};
+pub use threads::{automatic_default_threads, default_threads, set_default_threads, set_usable_cores};
 #[cfg(test)]
 mod tests;

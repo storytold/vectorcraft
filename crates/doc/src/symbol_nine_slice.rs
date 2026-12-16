@@ -468,8 +468,17 @@ impl NineSliceMap {
 
     /// [`Self::place`] with the instances in `art` measured by `boxes`, quick boxes or boxes
     /// measuring symbol art.
-    pub(crate) fn place_with(&self, art: &Node, boxes: &SymbolBoxes) -> Node {
-        self.place_at(art, boxes, 0)
+    pub fn place_with(&self, art: &Node, boxes: &SymbolBoxes) -> Node {
+        self.place_at(art, boxes, 0, None)
+    }
+
+    /// Place the art and record child-index paths to the groups enclosing the generated
+    /// cells. Each such group and its cell groups add two levels around the copied art.
+    /// Paths describe the placed artwork's children. Opacity masks hang off that tree.
+    pub fn place_with_clip_groups(&self, art: &Node, boxes: &SymbolBoxes) -> (Node, Vec<Vec<usize>>) {
+        let mut groups = ClipGroupPaths::default();
+        let art = self.place_at(art, boxes, 0, Some(&mut groups));
+        (art, groups.enclosing)
     }
 
     /// [`Self::place`] without clip groups, for writers that do not apply clipping (DXF, WMF):
@@ -490,7 +499,7 @@ impl NineSliceMap {
 
     /// [`Self::most_placed`] with the instances in `art` measured by `boxes`, quick boxes or boxes
     /// measuring symbol art.
-    pub(crate) fn most_placed_with(&self, art: &Node, boxes: &SymbolBoxes) -> u64 {
+    pub fn most_placed_with(&self, art: &Node, boxes: &SymbolBoxes) -> u64 {
         self.most_at(art, boxes, 0)
     }
 
@@ -577,7 +586,7 @@ impl NineSliceMap {
         ((self.x.cells(v.x0, v.x1), self.y.cells(v.y0, v.y1)), v)
     }
 
-    fn place_at(&self, n: &Node, boxes: &SymbolBoxes, depth: u32) -> Node {
+    fn place_at(&self, n: &Node, boxes: &SymbolBoxes, depth: u32, groups: Option<&mut ClipGroupPaths>) -> Node {
         let Some(b) = n.geometric(Some(boxes)).map(|b| self.natural.transform_rect_bbox(b)).filter(|b| finite(*b)) else {
             return transformed(n, self.cell_at(Point::ZERO));
         };
@@ -587,11 +596,11 @@ impl NineSliceMap {
         }
         let center = self.cell_xf(self.x.cell(b.center().x), self.y.cell(b.center().y));
         if depth >= MAX_SLICE_DEPTH {
-            return self.clipped(n, boxes, b, center);
+            return self.clipped(n, boxes, b, center, groups);
         }
         match &n.kind {
-            NodeKind::Group { .. } | NodeKind::Layer { .. } => self.container(n, boxes, depth, center),
-            NodeKind::Compound { .. } if !self.clips || plain_paint(n) => self.container(n, boxes, depth, center),
+            NodeKind::Group { .. } | NodeKind::Layer { .. } => self.container(n, boxes, depth, center, groups),
+            NodeKind::Compound { .. } if !self.clips || plain_paint(n) => self.container(n, boxes, depth, center, groups),
             NodeKind::Path { path: src, .. } if !self.clips || plain_paint(n) => {
                 let mut out = n.clone();
                 out.transform(center, false);
@@ -602,19 +611,27 @@ impl NineSliceMap {
                 self.place_mask(n, &mut out, boxes, depth);
                 out
             }
-            _ => self.clipped(n, boxes, b, center),
+            _ => self.clipped(n, boxes, b, center, groups),
         }
     }
 
     /// Group, layer or compound path `n`: its members placed one by one, the container itself
     /// (its gradients and frames) by `center`.
-    fn container(&self, n: &Node, boxes: &SymbolBoxes, depth: u32, center: Affine) -> Node {
+    fn container(&self, n: &Node, boxes: &SymbolBoxes, depth: u32, center: Affine, mut groups: Option<&mut ClipGroupPaths>) -> Node {
         let mut out = n.clone();
         let kids = out.children_mut().map(std::mem::take).unwrap_or_default();
         out.transform(center, false);
         if let Some(children) = out.children_mut() {
             // A ruler guide of a layer is not art: it is not placed.
-            *children = kids.iter().filter(|c| !c.is_ruler_guide()).map(|c| Arc::new(self.place_at(c, boxes, depth + 1))).collect();
+            for (i, child) in kids.iter().filter(|c| !c.is_ruler_guide()).enumerate() {
+                if let Some(groups) = &mut groups {
+                    groups.path.push(i);
+                }
+                children.push(Arc::new(self.place_at(child, boxes, depth + 1, groups.as_deref_mut())));
+                if let Some(groups) = &mut groups {
+                    groups.path.pop();
+                }
+            }
         }
         self.place_mask(n, &mut out, boxes, depth);
         out
@@ -626,7 +643,7 @@ impl NineSliceMap {
         if let Some(m) = src.extras().mask.as_ref().filter(|m| m.linked)
             && let Some(dst) = out.extras_if_any().and_then(|e| e.mask.as_mut())
         {
-            dst.art = Arc::new(self.place_at(&m.art, boxes, depth + 1));
+            dst.art = Arc::new(self.place_at(&m.art, boxes, depth + 1, None));
         }
     }
 
@@ -642,7 +659,7 @@ impl NineSliceMap {
     /// outer cells instead of being clipped to them. Its other effects stay on each copy, in their
     /// order before the moved ones, so effects that reshape it do not reshape the cells' clip
     /// paths, and effects that follow its outline follow the copy's.
-    fn clipped(&self, n: &Node, boxes: &SymbolBoxes, b: Rect, center: Affine) -> Node {
+    fn clipped(&self, n: &Node, boxes: &SymbolBoxes, b: Rect, center: Affine, groups: Option<&mut ClipGroupPaths>) -> Node {
         if !self.clips || draws_symbol_art(n, boxes.document()) {
             return transformed(n, center);
         }
@@ -675,6 +692,11 @@ impl NineSliceMap {
                 cells.push(Arc::new(cell));
             }
         }
+        if let Some(groups) = groups
+            && !cells.is_empty()
+        {
+            groups.enclosing.push(groups.path.clone());
+        }
         let mut out = Node::group(n.id, cells);
         out.bbox_angle = crate::orient::transformed_angle(n.bbox_angle, center);
         out.visible = n.visible;
@@ -687,6 +709,12 @@ impl NineSliceMap {
         }
         out
     }
+}
+
+#[derive(Default)]
+struct ClipGroupPaths {
+    path: Vec<usize>,
+    enclosing: Vec<Vec<usize>>,
 }
 
 /// `n` moved by `a`, its strokes at their own weight.
@@ -798,11 +826,18 @@ impl Document {
     /// it has them ([`NineSliceMap::place`]), otherwise by `xf`. `None` when placing it through
     /// the guides could make more than [`MAX_SYMBOL_NODES`] objects ([`NineSliceMap::most_placed`]).
     pub fn place_symbol_art(&self, name: &str, art: &Node, xf: Affine) -> Option<Node> {
+        self.place_symbol_art_reserving(name, art, xf, |_| true)
+    }
+
+    /// Like [`Self::place_symbol_art`], checking the caller's capacity for sliced pieces before
+    /// placing them.
+    pub fn place_symbol_art_reserving(&self, name: &str, art: &Node, xf: Affine, reserve_slices: impl FnOnce(u64) -> bool) -> Option<Node> {
         let boxes = self.symbol_boxes().quick();
-        match boxes.slice_map(name, xf) {
-            Some(m) if m.most_placed_with(art, &boxes) > MAX_SYMBOL_NODES => None,
-            Some(m) => Some(m.place_with(art, &boxes)),
-            None => Some(transformed(art, xf)),
+        if let Some(map) = boxes.slice_map(name, xf) {
+            let most = map.most_placed_with(art, &boxes);
+            (most <= MAX_SYMBOL_NODES && reserve_slices(most)).then(|| map.place_with(art, &boxes))
+        } else {
+            Some(transformed(art, xf))
         }
     }
 

@@ -435,9 +435,11 @@ mod tests {
         panel.click_role("Width", Role::SPIN_BUTTON);
         assert!(panel.focused("Width"), "the click focuses Width");
 
-        // One notch at `at`, then the frame after the wheel gesture's gap, which ends the gesture.
+        // One whole notch at `at` (a value control counts point scroll in notches), then the frame after the wheel
+        // gesture's gap, which ends the gesture.
+        let notch_points = craft::behavior::wheel::WheelNotch::DEFAULT.points(0.0);
         let notch = |panel: &mut Panel, at: egui::Pos2| {
-            panel.scroll_at(at, -30.0);
+            panel.scroll_at(at, -notch_points);
             panel.advance(1.0);
             panel.frame();
         };

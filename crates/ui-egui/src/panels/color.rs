@@ -489,14 +489,23 @@ pub(crate) fn recolor_stop(
 ) -> Result<(), String> {
     let shown = app.session.previews_stop() && app.session.shown_stop() == Some(index);
     let moved = super::gradient::location_scrub_moves(app, index);
-    write(app)?;
-    if shown {
+    // The write can commit and synchronize views. Keep its Location record out of settlement
+    // until it names the recolored stop with its updated color and swatch link.
+    let scrub = moved.then(|| app.ui.gradient_panel.location_scrub.take()).flatten();
+    let result = write(app);
+    if let Some(scrub) = scrub {
+        app.ui.gradient_panel.location_scrub = Some(scrub);
+    }
+    if shown && result.is_ok() {
         app.session.preview_stop(Some(index));
     }
     if moved {
-        super::gradient::follow_recolored_location_stop(app, index);
+        if result.is_ok() {
+            super::gradient::follow_recolored_location_stop(app, index);
+        }
+        super::gradient::settle_ended_location_scrub(app);
     }
-    Ok(())
+    result
 }
 
 /// [`apply`] a color chosen in the panel; once the pick ends, it also becomes the Color Guide's
@@ -775,6 +784,7 @@ fn show_in(app: &mut VectorcraftApp, ui: &mut Ui, place: Place) {
         .recent(&chips)
         .recent_models(&recent_models)
         .recent_labels(&recent_labels)
+        .recent_room(vectorcraft_engine::Session::RECENT_MAX)
         // The drag keeps a recent colour's own model for the Swatches panel.
         .recent_payload(move |i| stored.get(i).copied())
         .gamut(printable)
