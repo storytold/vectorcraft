@@ -1055,6 +1055,30 @@ fn blob_brush_size_follows_the_pen_pressure() {
     assert!(inside(&s, drawn, 290.0, 707.0) && !inside(&s, drawn, 110.0, 703.0), "the tool's stroke follows the pen");
 }
 
+/// The pressure-sized Blob Brush keeps the swept tip of a tight gesture regardless of stroke trimming.
+#[test]
+fn blob_brush_pressure_fill_ignores_stroke_trimming() {
+    use vectorcraft_render::effects::stroke::with_trim_inner_lobes;
+
+    let points: Vec<_> = (0..=36)
+        .map(|i| {
+            let angle = f64::from(i) * std::f64::consts::PI / 24.0;
+            let pressure = 1.0 - ((f64::from(i) - 18.0) / 18.0).abs();
+            json!([200.0 + 30.0 * angle.cos(), 200.0 + 30.0 * angle.sin(), pressure])
+        })
+        .collect();
+    let params = json!({"points": points, "size": 75, "sizeMode": "pressure", "sizeVariation": 70, "fidelity": 0.05, "merge": false});
+    let mut s = session();
+    let mut draw = |trim| {
+        let result = with_trim_inner_lobes(trim, || s.execute("path.blob", &params)).unwrap();
+        path(&s, NodeId(result["id"].as_u64().unwrap()))
+    };
+    let swept = draw(false);
+    let lobe = Point::new(214.0, 186.0);
+    assert!(craft_geom::hit::fill_contains(&swept.to_bezpath(), FillRule::NonZero, lobe), "the swept tip paints past the center of the turn");
+    assert_eq!(draw(true), swept);
+}
+
 /// Blob Brush Tool Options' Size set to Stylus Wheel: the brush is Size − Variation wide where an
 /// airbrush pen's finger wheel was at 0 and Size + Variation where it was at 1, in a drag, a click
 /// and with a tip that is not round. A stroke without a wheel keeps the Size, pressure does not
@@ -7012,6 +7036,42 @@ fn the_marks_follow_this_frames_pointer_with_cmd_held() {
     assert_eq!(s.hover_tool_at(None, &cmd, v), "directSelection", "off the canvas");
     assert_eq!(s.hover_tool_id(&cmd), "directSelection", "kept while the view moves");
     assert_eq!(s.hover_tool_at(None, &Mods::default(), v), "selection", "without Cmd");
+}
+
+/// A saved hover lend decision expires when stroke trimming removes its selected hit.
+#[test]
+fn a_hovers_lend_decision_expires_when_stroke_trimming_changes() {
+    use vectorcraft_render::effects::stroke::with_trim_inner_lobes;
+
+    let mut s = session();
+    let v = ViewInfo { show_bbox: false, ..view() };
+    rect(&mut s, 175.0, 125.0, 70.0, 55.0);
+    let k = 30.0 * 0.552_284_749_8;
+    let arc = s
+        .execute(
+            "path.create",
+            &json!({"anchors": [
+                {"x": 230, "y": 150, "out": [230, 150.0 + k]},
+                {"x": 200, "y": 180, "in": [200.0 + k, 180], "out": [200.0 - k, 180]},
+                {"x": 170, "y": 150, "in": [170, 150.0 + k], "out": [170, 150.0 - k]},
+                {"x": 200, "y": 120, "in": [200.0 - k, 120]}
+            ]}),
+        )
+        .unwrap();
+    s.execute("paint.setFill", &json!({"none": true})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 150, "cap": "butt"})).unwrap();
+    arm_select_behind(&mut s, v);
+    s.execute("select.set", &json!({"ids": [arc["id"]]})).unwrap();
+    let cmd = Mods { cmd: true, ..Mods::default() };
+    let lobe = Point::new(214.0, 136.0);
+    with_trim_inner_lobes(false, || {
+        assert_eq!(s.hover_tool_at(Some(lobe), &cmd, v), "selection");
+        assert_eq!(s.hover_tool_id(&cmd), "selection");
+    });
+    with_trim_inner_lobes(true, || {
+        assert_eq!(s.hover_tool_id(&cmd), "directSelection");
+        assert_eq!(s.hover_tool_at(Some(lobe), &cmd, v), "directSelection");
+    });
 }
 
 #[test]

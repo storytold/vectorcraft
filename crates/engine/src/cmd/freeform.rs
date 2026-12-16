@@ -107,6 +107,11 @@ fn frame_freeform_source(doc: &Document, stroke: bool, mut rows: impl Iterator<I
 
 impl Session {
     fn frame_freeform_proxy(&self, stroke: bool) -> Option<(Node, Option<usize>)> {
+        if self.tool_id() == "gradient" {
+            let (frame, item) = self.proxy_source(stroke)?;
+            return matches!(frame.proxy_paint_only(stroke, item), Some(Paint::Gradient(g)) if g.gradient.kind == GradientKind::Freeform)
+                .then(|| (frame.into_owned(), item));
+        }
         let st = self.active()?;
         let params = json!({});
         let ids = super::typepath::gradient_targets(self, &params).ok()?;
@@ -168,11 +173,16 @@ fn point_owner(s: &Session, p: &Value, cmd: &str, fill: bool) -> Result<StopOwne
     }
     if !ids.is_empty() {
         let rows = super::typepath::row_items(s, p, &ids, fill, cmd)?;
-        let found = frame_freeform_source(&s.doc()?.doc, !fill, ids.iter().filter_map(|id| rows.get(id).map(|item| (*id, *item))))
-            .map(|(frame, item)| (frame.id, item));
+        let found = if s.tool_id() == "gradient" && p.get("item").is_none() {
+            s.frame_freeform_proxy(!fill)
+        } else {
+            frame_freeform_source(&s.doc()?.doc, !fill, ids.iter().filter_map(|id| rows.get(id).map(|item| (*id, *item))))
+        };
         // A cleared paint still has an owner, so deselecting its point remains possible.
-        let (id, item) =
-            found.or_else(|| ids.first().and_then(|id| rows.get(id).copied().map(|item| (*id, item)))).ok_or_else(|| bad(cmd, NOT_FREEFORM))?;
+        let (id, item) = found
+            .map(|(frame, item)| (frame.id, item))
+            .or_else(|| ids.first().and_then(|id| rows.get(id).copied().map(|item| (*id, item))))
+            .ok_or_else(|| bad(cmd, NOT_FREEFORM))?;
         return Ok(StopOwner::type_path(s, id, item, fill));
     }
     Ok(StopOwner::for_paint(s, fill, p.get("item").map(|v| v.as_u64().map(index))))
@@ -312,7 +322,7 @@ fn edit<R>(s: &mut Session, p: &Value, cmd: &str, mut f: impl FnMut(&mut Freefor
         }
         return Ok(result);
     }
-    let of = super::appearance::reference_of(s, p, item, cmd)?;
+    let of = super::appearance::reference_of(s, p, &ids, item, cmd)?;
     let shown_at = super::appearance::first_edited(s, item, of, &ids);
     edit_items(s, &ids, item, of, cmd, "Gradient", !stroke, |n, index| {
         if index.is_none()

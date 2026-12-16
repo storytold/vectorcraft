@@ -171,12 +171,32 @@ filled area after rounding to font units.
 Open **Glyph coverage** to search by character or Unicode code point and
 go to its artboard. Enter a set of required characters or leave the field
 empty to check the sample text. When glyphs are mapped by artboard name,
-select a missing character to add and open its artboard. Coverage checks
-artboard mappings, including blank glyphs.
+select a missing character to add and open its artboard. To switch from a
+character sequence, first rename each glyph artboard to its corresponding
+character or Unicode code, such as `U+0041`. Then clear the sequence and
+click **Save Settings**. Coverage checks artboard mappings, including blank glyphs.
 
 `document.fontCoverage` accepts `characters` and an optional `sequence`.
 It returns mapped glyphs with their artboard indices and lists missing
-and unsupported characters separately.
+and unsupported characters separately. Pass a single missing `character` to
+`document.addGlyphArtboard` when mapping by artboard name. To switch from a
+saved sequence, use `artboard.rename` to name each glyph artboard for its
+corresponding character, then call `document.setFontSettings` with an empty
+sequence and all other saved settings, since omitted settings are cleared.
+The reply from `document.addGlyphArtboard` contains
+the new artboard's zero-based `index`. The command reports an error if no
+placement fits or the document already maps 65,000 glyphs. The limit counts
+mapped glyphs only. The optional boolean `autoSpace` uses the saved font setting
+when omitted and defaults to `false` without one. When `autoSpace` is false,
+the copied size must give an advance from 1 to 16,000 units. Resize the source
+glyph artboard or turn on **Fit margins to visible outlines** to copy a size
+outside that range. Both Create Font and the command look around the existing
+layout before sweeping the full canvas.
+Placement avoids other artboards and the geometry, assignment centers, and
+visual bounds, including strokes, of artwork eligible for glyph assignment
+during font export, including sources that would cause an export error.
+Placement also avoids the painted bounds of visible groups and layers with
+effects that extend their bounds.
 
 Open **Edit kerning pairs** to adjust a pair from the sample or from the
 existing kerning list. Use **Apply kerning to groups** to set an adjustment
@@ -189,6 +209,23 @@ settings without writing a file. Use **PNG Proof** to save the same sample
 as the preview. Enter multiple lines to make a proof sheet with up to
 20 lines of up to 80 characters each. Text that runs past the right edge
 of a line is clipped.
+
+Open **Spacing proof** to see the shaped glyphs in visual order beside the
+sample preview. Each table row shows the glyph's draw origin, advance before
+and after shaping, and left and right bearings in font units. Monochrome
+glyphs use TrueType metrics, including off-curve points, so their bearings
+can differ from the fitted visible margins. Color glyphs use the combined
+visible layer bounds. **Before** shows an adjustment applied between
+shaping runs. For a ligature or mark,
+**Text** shows the part of the sample associated with that glyph.
+**Save spacing CSV** writes the table. Automation can set `format` to
+`csv` in `document.exportFont` and supply the same optional sample text.
+CSV proofs accept up to 20 lines and reject any line with more than 80 characters.
+An explicit empty CSV sample writes the column headers without glyph rows.
+The CSV uses UTF-8 and includes the original Unicode code points for each
+sample cluster. Text fields that resemble spreadsheet formulas have a
+leading apostrophe. When the fill of a color layer cannot be resolved,
+the table marks its estimated bearings with a tilde and the CSV marks the row.
 
 ### Import font outlines
 
@@ -250,11 +287,30 @@ sets C as the 650-weight drawing for A. A also needs a heavy master at
 
 Enable **Width axis** to condense the base outlines and advances from 100%
 to 75%. Enable **Slant axis** to shear upright base outlines from 0 to
--12 degrees. Both axes can accompany variable weight. They adjust the
-interpolated weight outlines. Kerning adjustments keep their font-unit
-values across all axis positions. Export these fonts as TTF, WOFF
+-12 degrees. The slant axis requires the Regular or Bold style. Italic and
+Bold Italic styles cannot use it. Both axes can accompany variable weight.
+They adjust the interpolated weight outlines. Kerning adjustments keep their
+font-unit values across all axis positions. Export these fonts as TTF, WOFF
 or WOFF2. The `features` object accepts `widthAxis`, `slantAxis`,
 `previewWidth` and `previewSlant`.
+
+### Font metadata
+
+Open **Font metadata** in **Create Font** to set the version, designer,
+manufacturer, description, copyright, trademark, and license text or URL.
+The drawing saves these fields with its font settings. Binary fonts store
+the supplied fields as OpenType names. UFOZ writes them to `fontinfo.plist`
+and SVG includes them in the font's metadata element.
+
+The `features.metadata` object accepts `version`, `designer`,
+`designerUrl`, `manufacturer`, `vendorUrl`, `description`, `copyright`,
+`trademark`, `license`, and `licenseUrl`. Omit a field or leave it empty
+to use the default. The default version is 1.000. Use an integer from
+0 to 32,767 followed by a period and one to three decimal digits. Each text
+field can use up to 2,048 UTF-8 bytes.
+Use absolute HTTP or HTTPS URLs without credentials for website fields.
+Percent-encode unsupported characters, such as literal brackets in query
+strings, and use two hexadecimal digits after each percent sign.
 
 ### OpenType features
 
@@ -1320,13 +1376,16 @@ weight with `paint.setStroke`, `paint.editGradient` or `paint.setGradientGeom`, 
 click does. It requires a type path selection and no `ids` or `id`; an invalid or unselected id is refused.
 The Gradient tool skips art regenerated from a graph design. Editable series paths can still show their gradients.
 When generated and editable artwork are selected together, the Gradient tool's proxies and mark selection follow
-the editable gradient shown on the canvas. The active Appearance row is matched against the editable artwork only.
+the editable gradient shown on the canvas. The Gradient tool looks for a gradient across the selection and matches
+the active Appearance row in each editable object's stack. When both a group and its child are selected, the active
+row edit uses the group's stack.
 When a targeted layer's own row is active, the proxies and annotator show that row, which the edits change.
-Without an active row, a selected compound path member shows its compound path's gradient, and a selected plain
+Without an active row, a selected compound member shows the gradient that draws it, and a selected plain
 group, layer or Live Paint group shows no handles of its own gradient.
 
-The vector and freeform annotators read the selected type path's gradient. Freeform point and line edits use that
-paint and refuse a type path without a freeform gradient, leaving the characters unchanged.
+The vector and freeform annotators read the selected type path's gradient. The Gradient tool's freeform point and
+line edits use the paint shown by the annotator. A frame edit requires a freeform gradient on the frame and leaves
+the characters unchanged.
 Point selection with `index: null` clears the mark even after the frame paint ceases to be freeform; the named
 frame and row must still be valid. Freeform edits and point selection accept `typePath: objectId` with an optional `item` to address the displayed
 frame independently of other selected frames. An unselected id is refused. An edit without `index` follows the
@@ -1654,13 +1713,30 @@ design art is selected or given), `threeD.mapGraphic`,
 `paint.setGradientGeom` and `object.setOverprint` leave the art out without an error. When all their objects are design art,
 `paint.editGradient`, `paint.swap`, `paint.default`, `paint.invert`, `paint.complement` and `stroke.set` also leave
 the paint and stroke weight for new art and the remembered colors as they are. When the first selected object is design art, the commands
-do not use the Appearance panel's active row. When the first object given is design art, rows and effects given with
-`aligned: true` are rows of its stack in `appearance.setItem`, `appearance.removeItem`, `appearance.duplicateItem`,
-`transparency.set` with an `item`, `effect.apply`, `appearance.addEffect` and the other `effect.*` commands that edit,
+do not use the Appearance panel's active row. Rows and effects given with `aligned: true` are those of the first of
+`ids`, the object named by `id`, or the first selected object (for a compound member, the compound),
+which the Appearance panel lists, wherever that object paints. With `target: "contents"`, a directly targeted first
+selected compound member supplies its own rows and effects. When the listed object only contains targets, they are
+those of the backmost target in it. Without `ids` or `id`, an aligned edit requires the listed object or one of its
+contents among the targets, with the graph design reference exception below. When an aligned `transparency.set` changes
+only `isolate`, `knockout` or `knockoutShape`, the listed object and its contents may be absent from the targets.
+An explicit item index still has to exist in the reference stack, including when it is a graph design reference.
+Explicit aligned rows apply only to matching rows on other targets.
+An aligned effect index selects the effect directly on the reference and matches it in stacking order in each
+other target's resolved effect list. An omitted item can use the active row and fall back to the same row index,
+but an aligned effect edit skips a target whose row is missing or whose list lacks the matching effect.
+For object-level parameter edits, a target can also use the same index when it holds the same effect ID
+and that position fits between the exact matches. Captured active rows use the dialog rule below. Graph design
+references require equal effects.
+An aligned effect index absent from the reference list is an error.
+The following commands can read aligned rows from a graph design's stack while leaving that design out of the edit.
+This applies to `appearance.setItem`, `appearance.removeItem`, `appearance.duplicateItem`,
+`transparency.set` with an `item` and an opacity or blend mode, `effect.apply`, `appearance.addEffect` and the other `effect.*` commands that edit,
 move or remove an effect, `paint.setFill`, `paint.setStroke`, `paint.invert`, `paint.complement`, `paint.lastColor` and
 `paint.lastGradient` with an `item`, `stroke.set`, `stroke.setAdvanced`, `paint.editGradient`, `paint.setGradientGeom` and the `paint.freeform.*` commands
-that edit points and lines: each other object edits the row or effect equal to it, and an object without one is left
-as it is. When no object has one, `appearance.setItem` and `appearance.removeItem` leave the document as it is, as they
+that edit points and lines. Each other object edits the row or effect equal to it, and an object without one is left
+as it is, except with `effect.lightingPreset`, which is an error that changes nothing when any target has no matching
+3D effect. When no object has one, `appearance.setItem` and `appearance.removeItem` leave the document as it is, as they
 do for a row no object has, and the other commands are an error. The paint, stroke and gradient commands are also an
 error when the art's row is not the kind of row they edit, and `paint.editGradient`, `paint.setGradientGeom` and the
 `paint.freeform.*` commands without `stroke` edit the kind of the art's row. `appearance.moveItem`, `effect.move` and
@@ -2287,7 +2363,8 @@ its `/Thumb` image. `fastWebView: true` writes a linearised file (the linearizat
 page with hint tables saying where every other page's objects are), which stays linearised when a password encrypts it.
 `compatibility: "1.3"` writes a PDF 1.3 file, which has no transparency: a copy of the document is flattened first
 with `flattenerPreset` (empty: High Resolution; `high`, `medium`, `low` or a saved preset, `flattener.presets.list`)
-and `flattener` options over it (as `object.flattenTransparency` takes them); images with see-through pixels count as
+and `flattener` options over it (the preset fields of `object.flattenTransparency`). Export trimming follows the
+General preference. Images with see-through pixels count as
 transparency and rasterized areas are clipped to their regions, with no alpha (`clipComplexRegions` and `preserveAlpha`
 given in `flattener` are not used). Layers the file leaves out (non-printing ones, unless
 `includeNonPrinting` or `createLayers` is set) are left out of the flattening. A file that would still have transparency fails the
@@ -2769,6 +2846,10 @@ EPS reports the omission if the fallback exceeds the remaining page budget.
 PDF omits artwork whose opacity mask cannot be fully written.
 `ui.inspect` sets `contourGradientFallback` when the canvas substitutes the first stop.
 Rasterize includes the outward band unless you enable Create Clipping Mask.
+The visual bounds of scaled type reach at least as far as an outward contour, with the distance
+scaled with the type. Type in perspective draws as outlines in document space, so its visual
+bounds reach the whole distance past its glyphs, and past its character strokes as the projection
+draws them.
 CSS palette export skips contour swatches.
 
 ### Freeform gradients
@@ -3297,6 +3378,16 @@ the item last. A text `start` or `end` is past the end of the text. `object.slic
 For `object.setBounds`, `reference` accepts whole numbers of 0 or more, including floating-point representations
 such as `0.0`. Negative, fractional and null values are errors. An omitted `reference` uses the center point, 4.
 These rules apply to both whole objects and directly selected anchors.
+The Transform box for a selected group uses its visible members, including when it holds elements
+placed from SVG with `display:none`. Hidden members stay editable and move and scale with the group.
+An unclipped group with all art hidden can still be sized when selected through Layers, and so can a clip group whose
+art is all hidden. A clip group inside a selected group adds its frame if the clip shows art or a
+containing group's own fill or stroke paints the frame.
+For placed SVG art, `file.place` reports the geometric size of the visible art. A clip containing only hidden
+art adds no size unless its clipping path paints or a containing group's own fill or stroke paints the frame.
+A clip holding shown art adds its whole clipping frame, so the
+reported size can be larger than the visible art. An explicit crop reports its frame. The Transform box of the
+placed art follows the same rule.
 An index or place given as a value that is not a whole number of 0 or more, such as `"3"`, `2.5`, `-1` or `true`, is
 refused with `` `anchor` must be a whole number ``, naming the key: `anchor` of `path.setHandle`, `path.moveAnchor` and
 `text.setPathHandle`, `segment` of `path.insertAnchor`, `to` of `artboard.reorder`, `library.moveGroup` and
@@ -6493,9 +6584,15 @@ leaves the selection empty. A selected object that is hidden or locked, inside a
 template layer, on a locked artboard while nothing is isolated, or outside the isolated group is passed over. New art,
 such as a symbol instance just placed, is not passed over for being on a locked artboard while it stays selected. When
 the selection holds no other object, they return the error "nothing selected". `appearanceAttribute {item?}` takes
-the fill or stroke at appearance item `item`, or the Appearance panel's active item when the call gives none or null; a
-value that is not a whole number of 0 or more fails with "`item` must be a whole number" and leaves the selection as it
-was. After Deselect, `select.reselect {}` repeats the last selection command using its saved reference, including any
+the fill or stroke at appearance item `item`. Omit `item` to use the Appearance panel's active item, or the object's
+first effect or topmost fill if no row is active. In a direct call, `item` must be a nonnegative whole number if given.
+An explicit null or another invalid value returns "`item` must be a whole number" and leaves the selection as it was.
+While type paths are selected, an item is one
+of the first type path's own fills and strokes. In isolation within a compound path, the active item is compared with
+the appearance that draws each member. An explicit `item` and the fallback effect or fill use the members' own stacks.
+In isolation within a compound shape, including a group inside it, both the active item and an explicit `item` use the
+compound shape's stack and match against the appearance that draws each member. A compound path isolated inside a
+compound shape follows the compound path rule for an explicit `item`. After Deselect, `select.reselect {}` repeats the last selection command using its saved reference, including any
 still valid type-path selection, Layers target and active Appearance row. The saved row becomes active again only
 while the object it came from is still the command's reference: the equal row wherever the reordered stack holds it,
 else the row at the saved place while it is still a fill or stroke as before (edited in place); otherwise no row
@@ -7956,7 +8053,8 @@ already walks Image Trace. Short agent entry points:
   object or with Align to Artboard, else `selection`), so a later Align To choice does not change it, and a step that
   aligns to the key object fails in playback when the selection has no key then. In an action with `automaticAlignTo`
   on (`ui.action.new`), playback sends `to: "auto"` for every `object.align` step instead. With anchor points selected the click
-  sends no `to`, and neither does the step. These are VectorCraft's own rules. A
+  sends no `to`, and neither does the step. A command such as Outline Stroke that journals
+  `trimInnerStrokeLobes` also keeps the value in force at insertion for playback. These are VectorCraft's own rules. A
   View menu step plays as `ui.action.play` describes. Object › Collect for Export's As Single Asset and As Multiple
   Assets insert `assets.add {multiple: false}` and `assets.add {multiple: true}` respectively. Playback collects the
   current selection; ordinary menu clicks also show Asset Export through `ui.collectForExport`. With `set` and `action`, the
@@ -8540,7 +8638,11 @@ A graphic style holds an appearance (fills, strokes, effects) plus opacity, blen
 object's, type its characters'). `graphicStyle.apply {name, ids?}` gives the objects the style and links them;
 `add: true` adds the style on top of the existing appearance instead. Linked objects stay linked while they keep the
 style's look: editing their appearance or transparency breaks the link, and `graphicStyle.redefine {name?, id?}`
-updates only the objects still linked. Art dragged off the canvas, or the Appearance panel's thumbnail, dropped on a
+updates only the objects still linked. Without `id`, `graphicStyle.new` and the object form of `graphicStyle.redefine`
+require at least one selected object and read the object whose stack the Appearance panel shows. This is the
+targeted object or layer, or the first selected object (the compound when that object is a compound member). When a
+group or layer that contains the first selected object is selected too, they read the outermost such group or layer.
+Art dragged off the canvas, or the Appearance panel's thumbnail, dropped on a
 style in the Graphic Styles panel with Alt held runs `graphicStyle.redefine` with that style's `name` and the object's
 `id` (the first object of the art); an object already linked to the style with its look changes nothing.
 `graphicStyle.redefine {name, from}` gives the style `name` the look of the style `from` instead (fills, strokes,
@@ -8551,10 +8653,11 @@ style dragged onto another in the Graphic Styles panel with Alt held runs it wit
 without Alt the style moves (`graphicStyle.move`). The art of a column or marker design in a graph series is never
 linked:
 `graphicStyle.new` can make a style from it, and `graphicStyle.redefine` leaves its look as it was and unlinks it,
-whether it is the source or a linked object. `graphicStyle.list` returns each style with the ids linked to it and reports
-the linked style of the appearance target or first selected object. `select.same.graphicStyle` selects the objects linked
-to the targeted layer's graphic style, or to the style of the first selected object that can be selected when no layer
-is targeted.
+whether it is the source or a linked object. `graphicStyle.list` returns each style with the ids linked to it and the
+linked style of the object shown in the Appearance panel. `select.same.graphicStyle` selects objects that share the
+targeted layer's linked style. Without a targeted layer, it uses the first eligible selected object. In that case,
+compound members match by the style that draws them, including in isolation within a compound shape. In isolation
+within a compound path, member paths match by their own graphic style links.
 Styles keep placed gradients relative to the bounds of the object they were made from, and each object a
 style is applied to gets them at the same place relative to its own bounds.
 
@@ -8588,7 +8691,15 @@ visible again. In remote mode, `effect.dialog {effect, index, item}` opens an ap
 value that is not a boolean. With `aligned: true`, objects with different appearances can reorder effects within an
 identical object effect list or within a shared fill or stroke. Copies and moves between lists require equal appearances.
 
-Effect dialogs use the targeted object, group, or layer shown in Appearance. Dialogs with Map Art require a
+Effect dialogs use the targeted object, group, or layer shown in Appearance. When `item` is omitted, the
+standard effect dialog keeps the active fill or stroke row from the opening. For another object, the dialog uses the equal row
+or falls back to the same row index. This captured edit uses `effect.setParams` with named targets, `aligned: true`,
+and `itemFallback: true`. For captured rows, the matching effect can also be the effect with the same ID
+at the original index if that position fits between exact matches. With `aligned: true`, `effect.lightingPreset`
+returns an error without changing any target if any target lacks a matching 3D effect. Other aligned row edits outside
+a captured dialog skip targets whose lists lack a matching effect. With `aligned: false`, `effect.setParams` uses the
+requested index on each target without matching effects.
+Dialogs with Map Art require a
 selected object to supply surfaces. The Transform dialog previews valid
 numbers as they are typed, including Copies, distances with units, and rotation. With Preview off, changes apply
 on OK. Cancel restores the original artwork.
@@ -8685,12 +8796,15 @@ representations. A changed option still saves in one step; invalid parameters ar
 
 ## 3D lighting presets
 
-`effect.lightingPreset {index: int, preset: "standard" | "diffuse" | "topLeft" | "right", item?, ids?, target?}`
+`effect.lightingPreset {index: int, preset: "standard" | "diffuse" | "topLeft" | "right", item?, ids?, target?, aligned?}`
 replaces the lighting rig and ambient of an existing Revolve, Extrude & Bevel, Inflate or Rotate
 effect. `item: null` addresses object-level effects; an item index addresses a fill/stroke's
-effects. All targets must have a 3D effect at `index`, otherwise nothing changes. Extrude & Bevel
-(Classic), Revolve (Classic) and Rotate (Classic) have no lighting presets: a target with any of them at `index` is an
-error, nothing changes, and `effect.setParams` sets its lights. The operation is one undo step and preserves Shading, geometry, source paint and the view.
+effects. All targets must resolve to a supported 3D effect, otherwise nothing changes. With `aligned: true`,
+the reference uses `index`, and each other target must hold a matching effect, which can be at another index.
+Extrude & Bevel (Classic), Revolve (Classic) and Rotate (Classic) have no lighting presets. If a target's
+resolved effect (the effect at `index` on the reference or the matching effect on another aligned target)
+is any of these Classic effects, the command returns an error and makes no changes. Use `effect.setParams`
+to set its lights. The operation is one undo step and preserves Shading, geometry, source paint and the view.
 
 The four original rigs use one white front light at 80% intensity. Standard keeps the existing
 default; Diffuse uses 100% Softness and 35% Ambient Light, Top Left uses Rotation 135 and Height
@@ -9382,7 +9496,8 @@ fills and strokes above it paint over the members (characters), those below unde
 `contents` to say where the row ends up in the same undo step; `document.node` shows the slot as
 `appearance.contents_index`. The `appearance.*`, `effect.*` and `graphicStyle.apply` commands edit the selected
 objects themselves (a group's own stack; layers through `ids`) or, with `target: "contents"`, the objects inside the
-groups and layers. In a Live Paint group those are its faces and edges, not its hidden source paths.
+groups and layers. A directly selected or named compound member keeps its own stack for a Contents edit.
+In a Live Paint group the Contents targets are its faces and edges. Hidden source paths are skipped.
 `appearance.addFill` adds a fill to the faces only, and `appearance.addStroke` adds a stroke to the edges only. On a
 selected group left with only its hidden source paths, either command changes nothing. A
 fill or stroke command with an `item` and `target: "contents"` (such as `paint.setFill`, `stroke.set`,
@@ -9392,7 +9507,13 @@ face and edge as on any other object in the contents. `graphicStyle.apply` gives
 each edge only its strokes, with or without `add`, and links neither to the style. `appearance.clear` leaves a face
 one empty fill and an edge one empty stroke, and `appearance.reduceToBasic` keeps only a face's fill and only an
 edge's stroke.
-`appearance.targetContents` selects a group's members (double-clicking the Contents row).
+`appearance.targetContents` selects the direct members of the selected groups and layers (or those named by
+`ids` or `id`). With `displayed: true`, it selects the members of the objects whose stacks the Appearance panel
+shows for the current selection. For example, selecting a member of a compound shape shows the compound's stack,
+and double-clicking its Contents row selects the compound's members. In isolation mode, if the displayed object
+contains the isolated object, `displayed: true` selects the isolated object's members instead.
+`displayed` defaults to `false`, must be a boolean, and cannot accompany `ids`, `id` or `target: "contents"`.
+If none of the members can be selected, the command returns an error and preserves the selection.
 SVG and PDF export bake a group's own fills, strokes and geometry effects into paths; its raster effects stay a
 filter on the whole group in SVG and become an image of the whole group in PDF.
 A geometry effect on one of type's own fills or strokes (`effect.apply` with `item`) reshapes the whole outline that
@@ -10472,11 +10593,13 @@ the preferences and work as `preset` in `object.flattenTransparency` (and anywhe
 
 ## Flattener Preview
 
-`flattener.preview {highlight?, overprints?, preset?, …options, ids?}` reports what flattening the document (or
+`flattener.preview {highlight?, overprints?, preset?, …options, ids?, trimInnerStrokeLobes?}` reports what flattening the document (or
 `ids`) would do without changing it: `counts` of transparent objects, all affected objects, patterns, outlined
 strokes and type, rasterized complex regions (areas the raster/vector balance rasterizes whole), all rasterized areas
 and flat-colour regions, plus `regions` (bounds, and `id` for objects) for the `highlight` asked for. `overprints:
 "discard"` or `"simulate"` flatten without preserving overprints.
+`trimInnerStrokeLobes` overrides the General preference for this preview. The result includes `warning` if an outline
+was too complex to trim and kept its inner stroke lobes.
 
 ```json
 {"name":"run_command","arguments":{"command":"flattener.preview","params":{"highlight":"allRasterized","preset":"low"}}}
@@ -12095,7 +12218,70 @@ has one unturned column or row. The copies then stay on the pixel grid and the o
 their places against each other. The grid is one undo step, at most 10,000 cells, and the copies are selected. A grid
 whose new copies (every cell but the first) would hold more than 250,000 objects in all is refused; the count includes
 the art of opacity masks and the group made for a selection of several objects.
-A single cell that neither moves nor groups the artwork and leaves the selection unchanged adds no undo step.
+For a single cell, the command adds no undo step if the artwork and selection stay the same and the command
+adds no bridges or cut layer output. `cutLayer` requires `cutId`.
+
+To leave uncut bridges, pass `bridges` with `width` measured in points along the original path and either `count`
+(1–512) or `spacing` (the maximum center-to-center distance along the path in points). The default
+`placement: "even"` spaces bridges evenly around the contour. `placement: "extremes"` starts with up to four
+positions at the top, bottom, left, and right, then divides the intervals as needed. When equal subdivision leaves
+a gap that is too narrow on the cutter's axes, fails a stroke clearance check, leaves a cut without verified paint,
+or exceeds the anchor limit, the command can retry by bisecting the longest intervals while keeping the extreme
+positions. The opened cuts may hold at most 1,000,000 anchors across all cells, including the first cell and cuts on
+a separate layer. The measurement includes every nonzero segment of the contour. At document size, each gap's
+endpoints must differ by more than one HP-GL step (0.025 mm, about 0.071 pt) on at least one axis. Each cut between
+bridges must also span more than one HP-GL step on at least one axis. The check allows for measurement rounding.
+A diagonal or curved gap can need a larger width. Recheck the gaps if the cutter layout scales or rotates the
+artwork, applies overcut, or uses a coarser coordinate grid.
+Specify a single closed cut path with `cutId`, or select it on its own. The command opens the path and removes its
+fills. Without `cutStroke`, if neither the cut nor its final containers supply a stroke that paints in export, the
+command uses the topmost drawn fill's paint for a new stroke, or black if none is usable. It skips plain strokes with
+no painted reach, fully transparent gradients, missing patterns, and tiles without visible export paint. This includes
+tiles painted only by plain strokes whose width rounds to zero. When only gradients with transparent stops can paint
+the cut, the command requires verified paint on every retained cut. With `cutStroke`, the command adds a 1 pt stroke
+in that color when the stroke it would recolor supplies no SVG paint because of its row opacity or width. The gray
+canvas placeholder for a missing pattern still counts in gap coverage. A gradient used for the new stroke must
+already have a fixed placement. Drawn strokes must be centered and undashed, with constant width. Brushes can draw
+their own artwork and are refused. The command rejects caps that touch each other or the neighboring stroke across
+a gap, as well as stroke bodies and caps that paint a gap's center.
+The cut must start outside clipped, masked, and live containers, including Live Paint groups, and outside
+containers with active geometry-changing effects. After grouping or on the destination cut layer, the cut's final
+containers must have no visible fill that paints. The cut and its final containers must have no visible live effects
+on the object or on any paint row that can draw effects and survives opening the cut.
+For placed linear and radial gradients with Classic interpolation that stay aligned with the cut,
+the center check can account for transparent stops. The command checks stroke geometry for gradients that
+may be rasterized because raster sampling can paint across a transparent point. When vector gradients with
+transparent stops supply the only candidate paint, the command samples points along each retained contour.
+SVG export writes opacity with three decimals, stop offsets with four, and coordinates and stroke widths with three
+by default. A stroke row whose opacity or width rounds to zero supplies no cut paint, and neither does a gradient
+whose rounded stops leave no range of offsets painted. A stroke with a width profile, a gradient across it, or a
+rasterized gradient needs a painted width above 0.0015 pt, because SVG writes its outline. A gradient across the
+stroke with transparent exported stops also has to paint farther than 0.0015 pt from the stroke's edges. A radial
+gradient that SVG writes as a vector does not count as cut paint when its aspect is below 0.002.
+Gradients that run along the stroke are refused. A gap center counts as clear only when the gradient is clear there
+both in the document and wherever the rounded SVG values can move it. The gap checks allow 0.0011 pt of rounding for
+each stroke edge, so stroke ends that face each other need more than 0.0022 pt between them, and more when short
+segments can round away and turn a cap. A straight horizontal or vertical run that survives rounding keeps the cap
+pointing along that run. The checks widen the stroke at mitered or beveled corners between short segments, where
+rounding moves the tip farther. When consecutive segments can round to a single point, the checks allow for
+movement of that point and bound where a miter can reach using the rounded directions of both surviving segments.
+This bound uses the stroke radius and possible miter tips directly,
+with clearance for movement of the shared point. Joins at the midpoint of a single retained span are checked
+against both neighboring caps, allowing for rounding on both edges and changes in the direction of SVG centerlines.
+The check preserves the direction of very short straight segments and includes asymmetric round reversals.
+For profiled strokes, the checks also cover the shallow miters the outline can use at bevel or round corners.
+Straight horizontal or vertical runs are checked as one segment when looking for collapsed joins.
+A bridge layout that leaves a cut within 0.001 pt on both axes is refused. An SVG export with fewer than
+three `decimals` can still close a narrow gap. The command refuses a cut that is hidden or fully
+transparent, or whose final containers are, after grouping or on the cut layer.
+If the only strokes use painted patterns, freeform gradients, or rasterized gradients whose alpha may round
+to zero, the command adds a fallback stroke. If the topmost drawn fill chosen for that stroke is a painted pattern,
+a freeform gradient, or a rasterized gradient whose alpha may round to zero, the command is refused because it
+cannot verify coverage of the new stroke. Use a solid `cutStroke` on a cut layer when the existing paint cannot
+establish coverage.
+Stroke coverage that is too complex to check is refused. The command does not check whether other artwork covers the
+cut or knocks it out of a knockout group. The gap checks cover each cut on its own. When neighboring
+contours touch or overlap, a neighbor's cut can cross a bridge, so leave a gap between them. Global Edit must be off.
 
 ```json
 {"name":"run_command","arguments":{"command":"object.stepAndRepeat","params":{"fill":true,"gap":3,"margin":9,"rotate":"columns"}}}
@@ -12706,6 +12892,35 @@ the active artboard.
 {"name":"run_command","arguments":{"command":"select.allOnArtboard","params":{"artboard":1}}}
 ```
 
+## Align by Optical Center
+
+Enable `alignOpticalCenters` in General preferences or the Align panel menu to use area centroids for center
+alignment and center distribution. Filled shapes and closed stroke-only shapes use their enclosed area, with
+compound-path holes subtracted. Paint on a group or layer can also contribute when an individual member
+is selected. Text uses the outlines of painted glyphs. Text with an inline graphic, image glyph, or color
+glyph in a painted run uses the center of its alignment bounds. Objects without a usable outline use the center of
+their alignment bounds. In preview mode (`bounds: "preview"`, or Use Preview Bounds with no override),
+objects with geometry-changing or projected 3D effects fall back to their preview bounds. For selected
+point or area text with ink and the corresponding Align to Glyph Bounds preference enabled, the fallback
+uses the original glyph ink bounds, including the character stroke outset in preview mode.
+Align by Optical Center is off by default.
+
+A closed stroke-only shape with a brush uses its enclosed area when the stroke draws and falls back to
+its bounds center when the stroke leaves no paint. Calligraphic and bristle brushes and unresolved
+brush names use the stroke paint, and art, scatter, and pattern brushes use their artwork's paint.
+A pattern whose tile draws nothing contributes no paint. Pattern brush corner tiles count only on paths
+where the brush places them.
+
+When aligning to the selection, if at least one object has a usable outline, the target is the average of the
+object centers weighted by their outline area or fallback bounds area. If every object falls back to its bounds,
+the target is the center of the collective bounds. A key object supplies its own center. An artboard or key guide
+supplies its usual reference. Edge alignment, equal gaps, and direct anchor alignment use their usual measurements.
+
+```json
+{"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"alignOpticalCenters","value":true}}}
+{"name":"run_command","arguments":{"command":"object.align","params":{"horizontal":"center","vertical":"center","to":"artboard"}}}
+```
+
 ## Align to Glyph Bounds
 
 Align and Distribute normally measure type by its em box (point type) or its frame (area type). With the preference
@@ -12715,7 +12930,8 @@ type by the ink of its glyphs instead: lowercase "ace" aligned to the top of a r
 letters, not the space above them that the em box keeps for capitals and ascenders. `alignGlyphBoundsArea` (Area Text)
 does the same for area type. The two are independent and off by default; type on a path, type that draws nothing and
 type inside a selected group are measured as before. With Use Preview Bounds on, the glyphs' ink takes in the
-characters' strokes. [Align text](https://helpx.adobe.com/illustrator/desktop/design-with-text/edit-format-text/align-text.html).
+characters' strokes. When these glyph bounds apply, they take precedence over the text's effect-adjusted
+preview bounds. [Align text](https://helpx.adobe.com/illustrator/desktop/design-with-text/edit-format-text/align-text.html).
 
 ```json
 {"name":"run_command","arguments":{"command":"prefs.set","params":{"values":{"alignGlyphBoundsPoint":true,"alignGlyphBoundsArea":true}}}}
@@ -12726,10 +12942,19 @@ characters' strokes. [Align text](https://helpx.adobe.com/illustrator/desktop/de
 
 With the preference `usePreviewBounds` on (`prefs.set {key: "usePreviewBounds", value: true}`; also the Align panel
 flyout's Use Preview Bounds), the Transform panel's and Control bar's X, Y, W and H, the bounding box, and
-`object.align`, `object.distribute` and `object.distributeSpacing` measure visual bounds, which take in the whole
-stroke (see Stroke bounds and clicks); off, they measure the paths. The three Align commands also take
+`object.align`, `object.distribute` and `object.distributeSpacing` measure visual bounds, which include the strokes
+(see Stroke bounds and clicks). With Trim Inner Stroke Lobes on Tight Curves enabled, a stroke without a brush
+that loses a lobe is measured by its outlined area, including painted type paths, clipping paths and strokes in
+groups or symbol instances. Preview Bounds uses the full stroke when the trimmed outline is empty. Character
+strokes and strokes in scaled symbols with nine-slice guides also keep their untrimmed measures. The preference is
+read each time a command measures, as Use
+Preview Bounds and Align to Glyph Bounds are, so an action's Align or Distribute step measures with the preferences
+in force when it plays.
+With Use Preview Bounds off, these commands measure the paths. The three Align commands also take
 `bounds: "preview"|"geometric"` for one call. `object.setBounds` then sets the visual box: with Scale Strokes &
 Effects off a 100 pt wide rectangle with a 10 pt stroke set to `width: 220` gets a 210 pt path.
+Fit to Artwork Bounds and the crop of Export Selection and exported assets measure the full swept stroke, including
+inner lobes, so a crop can have empty space where a lobe was left out.
 When Direct Selection includes both anchors and whole objects, the selection bounds combine the anchor positions
 with the bounds of the whole objects, measured according to this preference.
 
@@ -12949,7 +13174,22 @@ drawn; off, the box hides during both, except that a Selection tool move with `r
 box. `highlightAlternateGlyphs` (off by default: on, the canvas paints a pink cell behind glyphs OpenType features
 substituted — ligatures, contextual forms — on screen; Document Setup's Highlight Substituted Glyphs stays
 separate). `highlightSubstitutedFonts` (on by default: the canvas paints pink behind text drawn in a substitute for a
-missing font, in every document). `blackOnScreen`
+missing font, in every document). `trimInnerStrokeLobes` (General › Trim Inner Stroke Lobes on Tight Curves,
+VectorCraft's own, off by default): where half a stroke's width is more than the radius a curve turns with, the
+inner side of the stroke stops at the center of the turn, so the lobe the stroke would paint past that center is
+left out. The canvas, Outline Stroke and the PDF, EPS, SVG and metafile exports draw the same outline: a plain
+stroke with such a curve is written as its filled outline, and a stroke with a width profile leaves out the same
+lobes. Outline Stroke, Expand, Expand Appearance, Flatten Transparency, Create Outlines, Expand Envelope,
+Expand Compound Shape, Expand Brush Strokes, Rasterize, Arrange Intertwine Area, Fill Area, Weed Box and Lines,
+Fix All Issues and the Pathfinder operations from Unite through Minus Back accept a `trimInnerStrokeLobes` override, and the value used joins each command's journal entry.
+When a trimmed stroke outline is too complex to unite, it falls back to a simpler outline that keeps the lobes.
+These commands report the fallback in `warning` alongside any existing warning.
+A stroke that names a brush keeps its whole area for clicks and selection. Native `.ai` editing data keeps the
+stroke as a stroke, and opening a file reads the outlines it defines
+(PostScript `strokepath`, the art of `.ai` arrowheads) with their lobes. When SVG export keeps type as text,
+it writes ordinary character strokes with their lobes and warns. Outlining type preserves the trimmed appearance.
+Inside- and outside-aligned character strokes are written as outlines. With trimming off, a plain, solid, centered
+stroke paints up to half its width along the curve's normals. `blackOnScreen`
 (Appearance of Black › On Screen, `accurate` by default) sets how the canvas shows pure CMYK black, black ink alone
 at 100%: `accurate` shows it through the CMYK profile, a dark grey, and `rich` shows it as RGB black. Rich blacks,
 black tints and images show the same either way, and exports are unchanged. `blackOutput` (Appearance of Black ›
@@ -14853,6 +15093,11 @@ When another app's copy is on the clipboard but can't be read (a bitmap over the
 decoded, an app that never sends its data, a clipboard reader still busy with an earlier paste's read), Paste inserts
 nothing and records no undo step. The status-bar message depends on the failure reason, for example
 `Couldn't paste from the clipboard: what was copied could not be read` for an unreadable bitmap.
+On Linux and BSD, if recovery from an earlier unanswered read leaves a picture's text check pending, the next
+deferred Paste on the canvas waits for that read until 10 seconds after it was sent. If the read finishes in time,
+Paste reads the current clipboard. If the read is still pending at the deadline, Paste reports a read error and
+does not read the current clipboard.
+Synchronous `edit.paste*` commands over MCP and scripts can still report a busy clipboard reader.
 When the clipboard offers a picture's address, Paste can use the address as text if it finds no usable bitmap
 or cannot read or convert the optional bitmap.
 If decoding the chosen picture fails, Paste reports the error and inserts nothing.
@@ -14901,7 +15146,11 @@ opens it in inches (2000 and later) or millimeters (R12 to R14)); `scaleLineweig
 width profiles, arrowheads, dashes offset into their pattern) as filled outlines; `"editability"` keeps type as text
 and every stroke a line. `alterPaths` writes as filled outlines those strokes (with `"editability"` too), strokes
 wider than the widest lineweight (2.11 mm), and every stroke in R13 and R14, which have no lineweights; it keeps other
-strokes as lines. `outlineText` outlines type. `groupBlocks: true` (Always Export Group as Block Reference; default
+strokes as lines. With stroke trimming on, a stroke written as a line adds a note to `warnings` when the line paints an
+inner lobe that trimming leaves out. The check uses the stroke width for polylines before 2000 and the lineweight from
+2000 onward. Native circles, arcs, ellipses, and splines in R13 and R14 carry no width. If DXF writes a line because
+it could not fill a trimmed outline, it reports the fallback separately.
+`outlineText` outlines type. `groupBlocks: true` (Always Export Group as Block Reference; default
 `false`, and `dxfPreset` does not set it) writes each group as a block definition holding its contents, placed by one
 INSERT on its layer at the origin, unscaled; a group inside it becomes a block placed inside that block, and a group
 that writes nothing writes no block. Block names come from the group names (`Group` for an unnamed one), made unique
@@ -15333,8 +15582,8 @@ from the picture" once for all such images.
 Colorized grayscale and 1-bit images use their process or spot ink; the flattener leaves them alone unless they have opacity, a blending mode, an opacity mask or effects, or overlap other transparent art. Binary coverage leaves underlying art untouched. For a grayscale image, Level 3 leaves white (zero-coverage) pixels out, Level 2 writes them white, and gray midtones are written over white at both levels.
 
 PostScript has no transparency: it is flattened first with `flattenerPreset` (`high`, `medium` (default), `low` or a
-saved preset, see `flattener.presets.list`) and `flattener: {…}` options over it (those of
-`object.flattenTransparency`); a warning says so. EPS flattens over white and does not use `preserveAlpha`.
+saved preset, see `flattener.presets.list`) and `flattener: {…}` options over it (the preset fields of
+`object.flattenTransparency`). A warning reports the flattening. Export trimming follows the General preference. EPS flattens over white and does not use `preserveAlpha`.
 Kept linear and radial gradients are smooth shadings at PostScript Level 3 and bands with `compatibleGradients` or
 Level 2. Colors are checked at sample points along each span, and stops are added until the sampled colors are within
 1/255 of the art's, color weighted by alpha. Gradient regions stay in the image when visible art in the region contributes
@@ -16495,11 +16744,43 @@ flat image. The rest are VectorCraft's own rules:
   import's warnings. A file whose layers can't be read is embedded as its merged image with a warning.
 - `file.place.queue` and `file.place.info` take `layers` and `hiddenLayers` too.
 
+`layerComp` brings a PSD or PSB file's layers in as one of its layer comps, which the
+[PSD import options](https://helpx.adobe.com/illustrator/desktop/add-and-import-files/import-from-other-apps/photoshop-import-options.html)
+offer as Layer Comp. Give the comp's id (a whole number) or its name; the first comp with that name is taken. The
+comps are read from image resource 1065 as the
+[Photoshop File Formats Specification](https://www.adobe.com/devnet-apps/photoshop/fileformatashtml/) lists it,
+and each layer's settings for them from the `cmls` item of its `shmd` block, as the MIT-licensed
+[ag-psd](https://github.com/Agamnentzar/ag-psd) reads them. The rest are VectorCraft's own rules:
+
+- `document.open` takes `layerComp` with its layers (`layers`, default true); `file.place` takes it with
+  `layers: true`, and `file.place.info` takes it too. Without `layerComp`, the layers come in as the file stores
+  them.
+- A comp can record visibility, position and appearance for each layer. Visibility shows or hides the layer.
+  A layer's offset moves its pixels and mask from their stored positions. A group's offset moves only its mask.
+  Each child uses its own offset, if recorded. Appearance sets opacity, fill opacity, blend mode and knockout.
+  The importer counts knockouts it cannot apply in the warnings. Omitted settings keep their stored values.
+  A layer the comp hides is left out unless `hiddenLayers: true`.
+- A comp the file doesn't list is an error, and so are `layerComp` with `layers: false`, with a file that isn't a
+  PSD or PSB file or that an importer plug-in reads, and with `file.place.queue`, whose files each come in as they
+  store their layers. With a comp, a file without layers and layers that can't be read are an error instead of the
+  merged image, and so is placing a comp that shows no layer with art.
+- The importer reads only the visibility, position and appearance settings the selected comp records. If it
+  can't read those settings, the layer comes in as the file stores it, with a warning. This also happens when
+  no valid entry lists the comp and a list of comp IDs in the layer's settings can't be read, or when a move
+  would put a layer or mask edge outside VectorCraft's coordinate range after converting pixels to points
+  at the file's resolution. Layer effects a comp switches on aren't drawn, and the warnings count them with
+  the layer's own effects.
+- When a comp picks an internal layer comp for a placed layer, the importer keeps the layer's stored pixels
+  and counts the affected layer in the warnings.
+
 `document.psdInfo` reads a PSD or PSB file without opening it: its `format` (`psd` or `psb`), the canvas `width`
-and `height` in pixels, and the counts `layers` (group markers left out), `hiddenLayers`, `groups` and `slices`
-(the slices `importSlices` brings in). A file without layer records, or whose layer records can't be read, has
-`layers: 0`; a file without slices, or whose slices can't be read, has `slices: 0`. A file that is not a PSD or PSB
-file is an error.
+and `height` in pixels, the counts `layers` (group markers left out), `hiddenLayers`, `groups` and `slices`
+(the slices `importSlices` brings in), and `layerComps`, the comps it lists, each with its `id`, `name` and
+`comment`. A file without layer records, or whose layer records can't be read, has `layers: 0`; a file without
+slices, or whose slices can't be read, has `slices: 0`; a file without comps, or whose comps can't be read, has
+`layerComps: []`. When the comps can't be read, `layerCompsError` contains the error. This includes a comp
+resource with a missing or invalid list, a list item that isn't an object, or a comp without a numeric ID.
+A file that is not a PSD or PSB file is an error.
 
 `importSlices` brings a PSD or PSB file's slices in as user slices (Object › Slice), which Save for Web exports.
 The [PSD import options](https://helpx.adobe.com/illustrator/desktop/add-and-import-files/import-from-other-apps/photoshop-import-options.html)
@@ -16531,7 +16812,14 @@ show it. Several files placed together without Link load the place cursor withou
 on, each PSD or PSB file among them that would show the dialog shows it when it is clicked or dragged; with it off,
 each one comes in with the choices made last.
 
+For a file with layer comps, the dialog also shows Layer Comp, which lists Last Document State (the layers as the
+file stores them) and then the file's comps. The dialog displays the chosen comp's comments as read-only text.
+Layer Comp starts at Last Document State for each file and applies only to Convert Layers to Objects. A file with
+layer comps shows the dialog even with one layer. When the comps can't be read, the dialog shows a note and
+uses the stored layer settings for Convert Layers to Objects.
+
 ```json
+{"name":"run_command","arguments":{"command":"document.open","params":{"path":"/tmp/poster.psd","layerComp":"Summer"}}}
 {"name":"run_command","arguments":{"command":"file.place","params":{"path":"/tmp/poster.psd","layers":true,"hiddenLayers":true}}}
 {"name":"run_command","arguments":{"command":"document.psdInfo","params":{"path":"/tmp/poster.psd"}}}
 {"name":"run_command","arguments":{"command":"document.open","params":{"path":"/tmp/poster.psd","importSlices":false}}}
@@ -19950,8 +20238,10 @@ or group, directly above the object in it that holds that path. No area is found
 or compound path), is a Live Paint group, compound shape, Shaper group, graph, Image Trace result, dimension, flare or
 Objects on Path group, is a layer or group with a live effect or a clipping mask, or lies inside one of these or
 inside an envelope. A point in no enclosed area is the error "Fill Area: no enclosed area under the pointer" and records no undo
-step; a `gap` outside 0 to 72 is an error. It returns `{id, above}`. The command looks for the area among the paths
-near the point first. When the paths together have more than 65,536 segments and the paths near the point do not
+step; a `gap` outside 0 to 72 is an error. The command accepts `trimInnerStrokeLobes` for live clipping masks,
+defaults to the General preference and records the value used in the journal. It returns `{id, above, warning?}`.
+A stroke outline that was too complex to trim adds a warning. The command looks for the area among the paths near
+the point first. When the paths together have more than 65,536 segments and the paths near the point do not
 enclose it, the point counts as in no enclosed area. A path that this search leaves out to stay within that limit
 stops the command from finding the area only when it crosses the area or comes within the gap plus 0.05 pt of its
 outline.
@@ -20762,11 +21052,14 @@ The health check looks for issues in the selection, or in the whole document whi
 "selection"|"document"` picks one). Locked and hidden objects, and the insides of live or generated art (blends,
 envelopes, graphs, symbols), are left out.
 
-- `addon.cleanup.check {scope?, kinds?}` changes nothing and lists `findings`: for each kind found, its `count`, the
+- `addon.cleanup.check {scope?, kinds?, trimInnerStrokeLobes?}` changes nothing and lists `findings`: for each kind found, its `count`, the
   `ids` of the objects it is on (at most 1,000) and, for empty artboards, their indexes.
-- `addon.cleanup.show {kind, scope?}` selects the objects with that issue.
-- `addon.cleanup.fix {scope?, kinds?}` fixes the issues as one undo step and reports how many of each kind it fixed. When the fixes would delete the
-  artboard an open Create Font Sheet… dialog uses, it returns an error and fixes nothing; close the dialog or leave
+- `addon.cleanup.show {kind, scope?, trimInnerStrokeLobes?}` selects the objects with that issue. Both commands
+  accept a boolean `trimInnerStrokeLobes` override and default to the General preference. They include a `warning`
+  when a stroke outline was too complex to trim while evaluating a live clipping path.
+- `addon.cleanup.fix {scope?, kinds?, trimInnerStrokeLobes?}` fixes the issues as one undo step and reports how many of each kind it fixed.
+  For live clipping paths, trimming defaults to the General preference, the journal records the value used, and an outline
+  that was too complex to trim adds a `warning`. When the fixes would delete the artboard an open Create Font Sheet… dialog uses, it returns an error and fixes nothing; close the dialog or leave
   `emptyArtboards` out of `kinds`.
   The kinds run in a fixed order, so art removed by one kind can leave a group that a later kind unwraps, and they
   run again (three rounds at most) while a round still fixes something.
@@ -21548,7 +21841,7 @@ Crossing) and Keep Original.
 
 ### Weed Box and Lines
 
-`addon.cutting.weed {margin?, box?, direction?, count?, spacing?, gap?, weight?, swatch?}` adds a weed box around the
+`addon.cutting.weed {margin?, box?, direction?, count?, spacing?, gap?, weight?, swatch?, trimInnerStrokeLobes?}` adds a weed box around the
 selected art and weeding lines across the box, so the waste vinyl around the art lifts off in pieces
 ([what a weeding border is](https://help.arlon.com/what-is-a-weeding-border)). The ranges, defaults and rules below are
 VectorCraft's own. The weed box is a rectangle `margin` points (0 to 100000, default 9) outside the art's bounds;
@@ -21558,7 +21851,8 @@ or with `spacing` points instead (more than 0 and at most 100000), as few lines 
 `spacing` that needs more than 1000 lines each way is refused, and so is a request that gives both `count` and
 `spacing`. A line is left out over the art's area and within `gap` points of its outlines (0 to 100000, default 0: the
 lines stop at the outlines), so it ends in several pieces, each a straight path. The lines and the box are stroked `weight` points wide (0.01 to 1000, default 0.3) in the
-color swatch `swatch` (default `"[Registration]"`), with no fill.
+color swatch `swatch` (default `"[Registration]"`), with no fill. For live clipping paths, trimming defaults to the
+General preference, the journal records the value used, and an outline that was too complex to trim adds a `warning`.
 
 The art is measured by the outlines a cutter cuts. Closed paths enclose their area by their fill rule, so the hole of a
 compound path filled even-odd gets lines too, and open paths are lines with no area. Type is measured by its glyph

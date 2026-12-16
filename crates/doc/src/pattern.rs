@@ -1062,7 +1062,11 @@ impl RepeatSpec {
     /// as [`Self::transforms`] keeps for `doc`. A clipped Repeater gives one clip group instead:
     /// its boundary, unpainted, clipping the copies.
     pub fn expand(&self, doc: Option<&Document>) -> Vec<Node> {
-        let copies: Vec<Node> = self.transforms(doc).into_iter().map(|m| self.copy(m)).collect();
+        self.expand_transforms(self.transforms(doc))
+    }
+
+    pub(crate) fn expand_transforms(&self, transforms: Vec<Affine>) -> Vec<Node> {
+        let copies: Vec<Node> = transforms.into_iter().map(|m| self.copy(m)).collect();
         match (&self.kind, self.boundary()) {
             (RepeatKind::Repeater(g), Some(b)) if g.clipped && !copies.is_empty() => {
                 let mut clip = (**b).clone();
