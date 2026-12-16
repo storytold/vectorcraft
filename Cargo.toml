@@ -176,7 +176,6 @@ egui = "0.37"
 egui_extras = { version = "0.37", default-features = false, features = ["svg"] }
 eframe = { version = "0.37", default-features = false }
 egui_kittest = "0.37"
-arboard = { version = "3.6", default-features = false }
 clipboard-win = "5.4"
 
 [workspace.lints.rust]
