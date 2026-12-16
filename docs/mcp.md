@@ -17147,6 +17147,15 @@ the reply adds the `copies` and `collate` the queue is to make, while `pages` st
 with a `path` or PostScript. On macOS and Linux, the desktop app prints to an installed printer this way: the print
 queue receives one copy with the number of copies, so the printer counts them. A saved file, a `directPdf` job and
 the browser's print dialog get every copy in the PDF. On Windows, the desktop app puts every copy in the PDF and the print queue receives one copy.
+On Windows, `print.printerSetup {printer?}` shows the printer driver's own dialog, modal to the window, and waits until
+it closes; the jobs printed through the driver on that printer for the rest of the session carry the settings chosen
+there (print quality, media type and the driver's other options), and a `directPdf` job does not. The job's own copies, collation, paper, orientation and
+scaling win over the driver's standard ones, and the standard pages per sheet, binding and poster options are left out;
+a driver that also keeps such an option in its private settings can still apply it. A `printer` that is
+not an installed printer is an error. A driver without such a dialog opens the printer's preferences instead, and once they open the
+settings kept for that printer are dropped. When the printer's preferences do not start and the system's printer settings open
+instead, the settings kept for that printer stay. A job on the default printer takes the settings kept for the printer that is
+the default when it is sent.
 In the app, `file.print` with no params opens the Print dialog, and with params it prints through the system
 (`printer`: a name from `print.printers`, default the system's default printer) or, with `toFile`, a `path` or no printing available, saves the PDF. `paper` names the printer
 driver's keyword for the paper (`Letter`, `CR80`, `iso_a4_210x297mm`), which the job asks the print queue for as its

@@ -1119,7 +1119,9 @@ the browser's print dialog), else, with `PDF File` or no printing available, a s
 `ui.dialog.set {field: "choice", value: "done"}`, `ui.dialog.confirm` is Done: it only keeps the settings. Settings that can't print (a missing artboard, a
 range of no tiles) answer with an error and keep the dialog open. `file.print {settings?, printer?, toFile?, path?}`
 prints without the dialog; `print.printers` lists the printers and `print.printerSetup {printer?}` opens their system
-settings (Setup…). Desktop submission returns `{background: true, printed: false, printer, status}`
+settings (Setup…). On Windows it shows the printer driver's own dialog (print quality, media type and the driver's
+other options), and the jobs printed through the driver on that printer for the rest of the session use the settings
+chosen there (a `directPdf` job does not); a driver without such a dialog opens the printer's preferences instead. Desktop submission returns `{background: true, printed: false, printer, status}`
 while the spooler runs on a worker. `ui.inspect` lists it under `background`; completion or refusal
 appears in `ui.status`. Quit waits for submissions. PDF/PostScript export and the browser's print
 dialog retain their existing command results.
