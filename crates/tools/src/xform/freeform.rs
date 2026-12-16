@@ -251,8 +251,16 @@ fn on_object(cx: &ToolContext, id: NodeId, p: Point) -> bool {
     });
     keep.extend(ancestry);
     // The art as painted, whatever the view, the layers' Preview and the path-only selection
-    // preferences.
-    let opt = HitOptions { outline: false, path_only: false, type_path_only: false, ignore_layer_preview: true, ..cx.hit_options() };
+    // preferences. A compound shape is tested without the selection tolerance, so a point inside a
+    // cutout narrower than the tolerance stays off the object.
+    let opt = HitOptions {
+        outline: false,
+        path_only: false,
+        type_path_only: false,
+        ignore_layer_preview: true,
+        tol: if n.is_compound_shape() { 0.0 } else { cx.pick_tol() },
+        ..cx.hit_options()
+    };
     hit_test_visible_skipping(cx.doc, p, opt, &|n| !keep.contains(&n)).is_some_and(|h| h.leaf == id || h.ancestry.contains(&id))
 }
 
@@ -811,14 +819,14 @@ mod tests {
         assert_eq!(t.key(&cx, ToolKey::Escape, Default::default()), vec![Action::Cancel, select(Some(0))]);
     }
 
-    /// A 100 by 100 point compound shape with a 20 by 20 point hole at its center.
-    fn compound_shape_with_cutout(mode: FreeformMode) -> (Document, Selection) {
+    /// A 100 by 100 point compound shape with a `width` by 20 point hole at its center.
+    fn compound_shape_with_cutout(mode: FreeformMode, width: f64) -> (Document, Selection) {
         use std::sync::Arc;
         use vectorcraft_doc::{Appearance, Node, ShapeMode};
 
         let (mut doc, mut selection) = doc(mode);
         let outer = doc.remove(selection.objects[0]).unwrap();
-        let hole = craft_geom::shapes::rectangle(craft_geom::Rect::new(140.0, 140.0, 160.0, 160.0));
+        let hole = craft_geom::shapes::rectangle(craft_geom::Rect::new(150.0 - width / 2.0, 140.0, 150.0 + width / 2.0, 160.0));
         let mut cutout = Node::path(doc.alloc_id(), hole, Appearance::default_art());
         cutout.extras_mut().shape_mode = ShapeMode::Subtract;
         let id = doc.alloc_id();
@@ -833,7 +841,7 @@ mod tests {
 
     #[test]
     fn dragging_a_freeform_point_into_a_compound_shape_cutout_removes_it() {
-        let (doc, selection) = compound_shape_with_cutout(FreeformMode::Points);
+        let (doc, selection) = compound_shape_with_cutout(FreeformMode::Points, 20.0);
         let defaults = paint();
         let mut cx = cx(&doc, &selection, &defaults);
         cx.freeform_point = Some(0);
@@ -851,7 +859,7 @@ mod tests {
     #[test]
     fn moving_the_pointer_into_a_compound_shape_cutout_ends_the_freeform_line() {
         vectorcraft_doc::hit::set_drawn_art(vectorcraft_effects::preview::drawn_art);
-        let (doc, selection) = compound_shape_with_cutout(FreeformMode::Lines);
+        let (doc, selection) = compound_shape_with_cutout(FreeformMode::Lines, 20.0);
         let defaults = paint();
         let mut cx = cx(&doc, &selection, &defaults);
         cx.freeform_point = Some(0);
@@ -861,6 +869,24 @@ mod tests {
         assert!(tool.claims_key(&cx, ToolKey::Escape), "the painted area keeps the line open");
         tool.pointer(&cx, &ev(PointerKind::Move, 150.0, 150.0));
         assert!(!tool.claims_key(&cx, ToolKey::Escape), "the cutout ends the line");
+    }
+
+    #[test]
+    fn freeform_line_ends_inside_a_cutout_narrower_than_the_selection_tolerance() {
+        vectorcraft_doc::hit::set_drawn_art(vectorcraft_effects::preview::drawn_art);
+        for (width, x) in [(4.0, 150.0), (20.0, 141.0)] {
+            let (doc, selection) = compound_shape_with_cutout(FreeformMode::Lines, width);
+            let defaults = paint();
+            let mut cx = cx(&doc, &selection, &defaults);
+            cx.selection_tolerance = 5.0;
+            cx.freeform_point = Some(0);
+            let mut tool = GradientTool::default();
+            assert!(click(&mut tool, &cx, 120.0, 120.0).is_empty());
+            tool.pointer(&cx, &ev(PointerKind::Move, 149.0 - width / 2.0, 150.0));
+            assert!(tool.claims_key(&cx, ToolKey::Escape), "the filled side of the edge keeps the line open");
+            tool.pointer(&cx, &ev(PointerKind::Move, x, 150.0));
+            assert!(!tool.claims_key(&cx, ToolKey::Escape), "the cutout ends the line within the tolerance of its edges");
+        }
     }
 
     /// Frame points use the selected paint geometry for removal and restore selection on return.
