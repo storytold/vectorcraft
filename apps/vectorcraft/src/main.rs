@@ -1063,6 +1063,7 @@ fn main() -> std::process::ExitCode {
                 let fonts = vectorcraft_ui_egui::configure_ui_fonts(ctx, app.ui_language(), None);
                 #[cfg(windows)]
                 ctx.add_plugin(host_services::WindowsClipboardRouting::default());
+                vectorcraft_ui_egui::panels::properties::install_tool_draft_input(ctx);
                 embed::install(ctx, spec, &fonts).map_err(|e| e.to_string())?;
                 #[cfg(windows)]
                 host_services::install_clipboard_focus(ctx);

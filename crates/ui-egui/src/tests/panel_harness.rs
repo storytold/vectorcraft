@@ -100,6 +100,7 @@ impl Panel {
     /// One frame with `events`, its input taken from the app first.
     pub(crate) fn frame_with(&mut self, events: Vec<Event>) {
         self.take_input();
+        crate::panels::properties::note_routed_text_input(self.fixture.ctx(), egui::ViewportId::ROOT, &events);
         self.fixture.frame(events);
         self.take_input();
     }
@@ -520,6 +521,13 @@ impl Panel {
     pub(crate) fn shows_role(&self, name: &str, role: craft::ui::contract::Role) -> bool {
         let tree = self.fixture.tree();
         self.fixture.by_role(role).into_iter().any(|t| tree.name_of(t.node) == Some(name))
+    }
+
+    /// Whether a named alert is an assertive live region in the latest accessibility tree.
+    pub(crate) fn shows_assertive_alert(&self, name: &str) -> bool {
+        self.fixture.tree().update().nodes.iter().any(|(_, node)| {
+            node.role() == egui::accesskit::Role::Alert && node.label() == Some(name) && node.live() == Some(egui::accesskit::Live::Assertive)
+        })
     }
 
     /// Whether some of the control named `name` can be seen in the latest frame: inside its arena's clip and inside the

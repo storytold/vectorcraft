@@ -16,6 +16,33 @@ pub fn clip_outline(clip: &Node) -> Option<(BezPath, FillRule)> {
     reshaped_clip_outline(clip).unwrap_or_else(|| clip.clip_outline(Some(&outline_text), &unite, &intersect))
 }
 
+/// The clipping outline being drawn or written, with warnings from the baked geometry it uses.
+pub fn clip_outline_for_output(clip: &Node) -> Option<(BezPath, FillRule)> {
+    fn note(n: &Node) {
+        use crate::stroke::{note_baked_compound_lobe_fallback, note_baked_lobe_fallback};
+
+        match &n.kind {
+            NodeKind::Compound { .. } => note_baked_compound_lobe_fallback(n),
+            NodeKind::Group { children, clip: true } => children.first().into_iter().for_each(|child| note(child)),
+            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+                for child in children.iter().skip(usize::from(n.extras().shaper.is_some())).filter(|c| c.visible) {
+                    note(child);
+                }
+            }
+            NodeKind::Path { path, guide, .. } if *guide || path.is_empty() => return,
+            NodeKind::RulerGuide { .. } | NodeKind::SymbolInstance { .. } => return,
+            _ => {}
+        }
+        note_baked_lobe_fallback(n);
+    }
+
+    let outline = clip_outline(clip)?;
+    if !outline.0.elements().is_empty() {
+        note(clip);
+    }
+    Some(outline)
+}
+
 /// [`clip_outline`] of a clipping path that a live geometry effect reshapes, or that clips by its
 /// members' overlap ([`Node::clips_by_overlap`]), which needs booleans to measure; `None` when
 /// neither: nothing `clip` clips by has a geometry effect of its own or on a fill or stroke, and it

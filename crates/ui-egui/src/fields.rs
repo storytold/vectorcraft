@@ -94,7 +94,7 @@ fn step_to_multiple(v: f64, size: f64, n: f64) -> f64 {
 /// and 0.75, 0.52 goes down to 0.5 and up to 0.75, 1 goes down to 0.75, and 14 goes up to 15. A
 /// stop or multiple that `same` finds equal to the value counts as reached: a stop shown with the
 /// same text as the value (`0.167 p` for 2 pt) moves on to the next.
-fn step_through(v: f64, size: f64, n: f64, stops: &[f64], same: impl Fn(f64, f64) -> bool) -> f64 {
+pub(crate) fn step_through(v: f64, size: f64, n: f64, stops: &[f64], same: impl Fn(f64, f64) -> bool) -> f64 {
     let mut v = v;
     // One call takes at most 1,000 steps.
     for _ in 0..n.abs().min(1000.0) as u32 {

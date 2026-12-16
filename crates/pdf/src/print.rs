@@ -789,7 +789,15 @@ fn upright(mut s: PlannedSheet) -> PlannedSheet {
 
 /// Print `doc` to a PDF as `opts` say.
 pub fn print(doc: &Document, opts: &PrintOptions) -> Result<PrintReport, PdfError> {
-    craft::pdf::write::guard(|| leaving_out_undecodable(doc, |left_out| print_inner(doc, opts, left_out)))
+    use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
+
+    let (report, fallback) =
+        with_lobe_fallback(|| craft::pdf::write::guard(|| leaving_out_undecodable(doc, |left_out| print_inner(doc, opts, left_out))));
+    let mut report = report?;
+    if fallback {
+        report.warnings.push(STROKE_OUTLINE_LOBES.into());
+    }
+    Ok(report)
 }
 
 fn print_inner(doc: &Document, opts: &PrintOptions, left_out: &mut HashSet<String>) -> Result<PrintReport, PdfError> {

@@ -472,11 +472,14 @@ fn a_new_font_rebuilds_the_menus() {
 }
 
 #[test]
-fn create_font_is_enabled_only_with_an_active_drawing() {
+fn create_font_is_available_with_or_without_an_active_drawing() {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
     let type_menu = menu_nodes("Type");
     assert!(command_rows(&type_menu).iter().any(|(_, id, _)| *id == "type.createFont"));
-    assert!(!enabled(&app, "type.createFont"), "Create Font needs an open drawing");
+    assert!(enabled(&app, "type.createFont"), "Create Font can import into a new drawing");
+    assert!(app.run("type.createFont", json!({"unexpected":true})).is_err());
+    app.run("type.createFont", json!({})).unwrap();
+    assert!(app.ui.font_studio.as_ref().is_some_and(|studio| studio.open));
 
     app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
     assert!(enabled(&app, "type.createFont"));

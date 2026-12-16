@@ -15,6 +15,9 @@ pub struct NodeExtras {
     /// Source inks of an expanded mesh piece that lost its swatch link. Export diagnostics
     /// retain these through geometry changes; documents do not save them.
     pub mesh_ink_sources: crate::PaintSources,
+    /// Export preparation kept the lobes of a stroke baked into this artwork.
+    /// Documents do not save this flag.
+    pub baked_stroke_lobes: bool,
     /// The shared Global Edit grid token and this mesh's current linear frame.
     /// Undo snapshots keep them until the grid changes or loses its affine frame. Files omit them.
     pub mesh_grid: Option<(u64, Affine)>,
@@ -169,6 +172,7 @@ pub struct NodeExtras {
 pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     exclude_effect_paint: false,
     mesh_ink_sources: None,
+    baked_stroke_lobes: false,
     mesh_grid: None,
     expanded_mesh_session: None,
     mask: None,

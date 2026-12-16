@@ -1056,6 +1056,11 @@ pub(crate) fn status_message(app: &VectorcraftApp) -> String {
     if let Some(shown) = reveal_status(&app.ui, status) {
         return shown;
     }
+    if let Some((original, warnings)) = &app.ui.status_command_warnings
+        && original == status
+    {
+        return crate::i18n::msg_list(warnings);
+    }
     if let Some((original, notice)) = &app.ui.status_plugin_event
         && original == status
     {
@@ -1090,6 +1095,10 @@ pub(crate) fn status_message(app: &VectorcraftApp) -> String {
     {
         return crate::i18n::msg_keeping(before, kept, after);
     }
+    let fallback = vectorcraft_engine::LOBE_FALLBACK_WARNING;
+    if let Some(warning) = status.strip_suffix(fallback).and_then(|base| base.strip_suffix("; ")) {
+        return format!("{}; {}", crate::i18n::msg(warning), crate::i18n::msg(fallback));
+    }
     crate::i18n::msg(status)
 }
 
@@ -1110,15 +1119,22 @@ fn status_notes(ui: &crate::state::UiState) -> &[String] {
     notes.map(|(_, notes)| notes.as_slice()).unwrap_or_default()
 }
 
-/// `notes` in the interface language, one to a line, the first `most` of them (at most
-/// [`MAX_LISTED_NOTES`]) and how many more.
+/// `notes` in the interface language, one to a line, with a count of any omitted notes.
+/// When the limit would hide skipped black-point compensation, list that warning first.
 pub(super) fn listed_notes(ui: &crate::state::UiState, notes: &[String], most: usize) -> String {
+    use vectorcraft_engine::cmd::colormgmt::CMYK_BPC_WARNING;
+
     let lang = crate::i18n::current();
     let most = most.min(MAX_LISTED_NOTES);
-    let mut lines: Vec<String> = notes
-        .iter()
-        .take(most)
-        .enumerate()
+    let priority = if most > 0 && notes.len() > most {
+        notes.iter().enumerate().find(|(_, note)| note.as_str() == CMYK_BPC_WARNING).filter(|(index, _)| *index >= most)
+    } else {
+        None
+    };
+    let ordinary = notes.iter().take(most - usize::from(priority.is_some())).enumerate();
+    let mut lines: Vec<String> = priority
+        .into_iter()
+        .chain(ordinary)
         .map(|(index, note)| {
             let shown = reveal_status(ui, note).unwrap_or_else(|| match ui.status_startup_note_text.get(index).and_then(Option::as_ref) {
                 Some(text) => text.localized(lang, note),

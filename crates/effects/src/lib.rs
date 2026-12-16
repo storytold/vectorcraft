@@ -39,6 +39,7 @@ pub mod addons;
 mod adjust;
 mod bake;
 mod clip;
+pub mod contour;
 mod distort;
 mod group;
 mod lighting;
@@ -75,8 +76,8 @@ pub use bake::{
     fresh_ids, needs_bake,
 };
 pub use clip::{
-    PieceAlpha, WarpSeams, clip_outline, knockout_silhouette, outline_clip_glyphs, reshaped_clip_outline, warp_pieces_translucent,
-    warp_pieces_translucent_under,
+    PieceAlpha, WarpSeams, clip_outline, clip_outline_for_output, knockout_silhouette, outline_clip_glyphs, reshaped_clip_outline,
+    warp_pieces_translucent, warp_pieces_translucent_under,
 };
 pub use distort::transform_move;
 pub use group::{

@@ -49,15 +49,18 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                 "Objects and Transform",
                 &[
                     "usePreviewBounds",
+                    "alignOpticalCenters",
                     "transformPatternTiles",
                     "scaleCorners",
                     "scaleStrokes",
+                    "trimInnerStrokeLobes",
                     "doubleClickToIsolate",
                     "openEyedropperOptions",
                     "openPathfinderOptions",
                 ],
             ),
             section("Crop Marks", &["japaneseCropMarks"]),
+            section("Gradients", &["showContourGradient"]),
             section("Artboards", &["fadeRegionOutsideArtboard", "artboardUpdateWhileDragging", "moveLockedWithArtboard"]),
             section(
                 "Display",
