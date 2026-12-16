@@ -428,6 +428,28 @@ fn outline_stroke_reports_an_outline_failure_before_a_copying_transform() {
     assert_eq!(s.doc().unwrap().doc, before);
 }
 
+/// A Transform that makes no copies before the object's Outline Stroke does not end the check:
+/// an Outline Stroke that fails on the path it leaves is still reported.
+#[test]
+fn outline_stroke_reports_an_outline_failure_after_a_transform_without_copies() {
+    let (mut s, id) = filled_path_with_complex_stroke();
+    s.edit("Add Transform, Outline Stroke and copying Transform effects", |d, _| {
+        let effects = &mut d.node_mut(id).unwrap().appearance.effects;
+        effects.push(vectorcraft_render::effects::new_effect("distort.transform", &json!({"copies": 0})).unwrap());
+        effects.push(vectorcraft_render::effects::new_effect("path.outlineStroke", &json!({})).unwrap());
+        effects.push(vectorcraft_render::effects::new_effect("distort.transform", &json!({"moveH": 40, "copies": 1})).unwrap());
+        Ok(())
+    })
+    .unwrap();
+    assert!(vectorcraft_render::effects::has_transform_art(s.doc().unwrap().doc.node(id).unwrap()));
+    let before = s.doc().unwrap().doc.clone();
+
+    let error = s.execute("object.path.outlineStroke", &json!({})).unwrap_err();
+
+    assert_eq!(error.to_string(), crate::cmd::pathops::OUTLINE_TOO_COMPLEX);
+    assert_eq!(s.doc().unwrap().doc, before);
+}
+
 #[test]
 fn outline_stroke_checks_a_live_stroke_effect_after_its_rectangle_effect() {
     let (mut s, id) = filled_path_with_complex_stroke();

@@ -1941,17 +1941,20 @@ fn check_live_outline(effects: &[Effect], path: &PathData, ctx: &vectorcraft_ren
 /// Returns `Ok(None)` when `source` has no stroke to outline or when the strokes paint no area
 /// and nothing else is left to replace the path. Returns an error if outlining fails.
 pub(crate) fn try_outline_strokes(d: &mut Document, brushes: &[vectorcraft_brush::Brush], source: &Node) -> Result<Option<Node>> {
-    use vectorcraft_render::effects::{GeomContext, apply_geometry_carrying, has_geometry, has_transform_art, reshape, without_geometry};
+    use vectorcraft_render::effects::{
+        GeomContext, apply_geometry_carrying, geometry_makes_copies, has_geometry, has_transform_art, reshape, without_geometry,
+    };
     if !source.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if outlinable(st))) {
         return Ok(None);
     }
     // The object's live Outline Stroke effects are checked on the original path before reshaping
     // replaces a failed outline with what is left of it. Transform art reshapes each copy on its
-    // own, so there only the effects before the first Transform effect are checked on the path.
+    // own, so there only the effects before the first Transform effect that makes copies are
+    // checked on the path.
     let transform_art = has_transform_art(source);
     let effects = &source.appearance.effects;
     let checked = if transform_art {
-        &effects[..effects.iter().position(|e| e.visible && e.id == "distort.transform").unwrap_or(effects.len())]
+        &effects[..effects.iter().position(|e| geometry_makes_copies(std::slice::from_ref(e))).unwrap_or(effects.len())]
     } else {
         &effects[..]
     };
