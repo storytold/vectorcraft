@@ -1,6 +1,6 @@
 use super::{
-    CommandSpec, DRAWS_SHAPE, EngineError, JOURNALED_READS, NodeId, Result, SELECTS_GIVEN_IDS, Selection, Session, TAKES_GUIDE_IDS, Value, cmd,
-    find_command, given_ids, guard, strip_replay_only, waits_for_tool_edit,
+    CommandSpec, DRAWS_SHAPE, DocState, EngineError, JOURNALED_READS, NodeId, Result, SELECTS_GIVEN_IDS, Selection, Session, TAKES_GUIDE_IDS, Value,
+    cmd, find_command, given_ids, guard, strip_replay_only, waits_for_tool_edit,
 };
 
 /// A command's result `r` with the warnings of the previews that settling an interaction applied
@@ -53,19 +53,34 @@ impl Session {
     }
 
     /// Apply `select.set`'s selection filters to already validated object IDs.
-    fn selection_for_given_ids(&self, ids: Option<&[NodeId]>) -> Selection {
+    pub(crate) fn selection_for_given_ids(&self, ids: Option<&[NodeId]>) -> Selection {
         let mut selection = Selection::default();
         selection.set(ids.unwrap_or_default().iter().copied());
         if let Some(st) = self.active() {
-            crate::sanity::deselect_hidden(&self.menu, &st.doc, &mut selection);
-            let locks = st.doc.locked_artboards();
-            if !locks.is_empty() {
-                let new_art = st.new_art_on_locked_artboards(&locks, &selection.objects, &st.selection.objects, &st.selection.new_art, None);
-                selection.objects.retain(|id| st.doc.layer_object(*id).is_none_or(|n| new_art.contains(&n.id) || !locks.overlaps(n)));
-                selection.new_art = std::sync::Arc::new(new_art);
-            }
+            self.filter_given_selection(st, &st.doc.locked_artboards(), &mut selection);
         }
         selection
+    }
+
+    /// Checks whether any validated object ID survives the selection filters.
+    pub(crate) fn any_selectable_given_id(&self, mut ids: impl Iterator<Item = NodeId>) -> bool {
+        let Some(st) = self.active() else { return ids.next().is_some() };
+        let locks = st.doc.locked_artboards();
+        let mut selection = Selection::default();
+        ids.any(|id| {
+            selection.objects.push(id);
+            self.filter_given_selection(st, &locks, &mut selection);
+            !selection.objects.is_empty()
+        })
+    }
+
+    fn filter_given_selection(&self, st: &DocState, locks: &vectorcraft_doc::LockedArtboards<'_>, selection: &mut Selection) {
+        crate::sanity::deselect_hidden(&self.menu, &st.doc, selection);
+        if !locks.is_empty() && !selection.objects.is_empty() {
+            let new_art = st.new_art_on_locked_artboards(locks, &selection.objects, &st.selection.objects, &st.selection.new_art, None);
+            selection.objects.retain(|id| st.doc.layer_object(*id).is_none_or(|n| new_art.contains(&n.id) || !locks.overlaps(n)));
+            selection.new_art = std::sync::Arc::new(new_art);
+        }
     }
 
     /// Error, under the command's own id, at the first of `ids` that is malformed, else at the first

@@ -1,5 +1,3 @@
-use crate::DocState;
-
 use super::{
     Appearance, Arc, Document, EngineError, FillRule, Node, NodeId, NodeKind, Paint, PathData, Result, Session, Value, json, ok, selected_roots,
 };
@@ -437,37 +435,72 @@ fn stray_clipping_path(d: &Document, id: NodeId) -> bool {
     marked && !d.position(id).is_some_and(|(parent, i, _)| i == 0 && parent.and_then(|p| d.node(p)).is_some_and(Node::clips))
 }
 
-/// The children of the nearest clip group at or above `id`.
-fn clip_group_children(d: &Document, id: NodeId) -> Option<&[Arc<Node>]> {
+/// The nearest clip group and its children at or above `id`.
+fn clip_group_children(d: &Document, id: NodeId) -> Option<(NodeId, &[Arc<Node>])> {
     let mut ancestors = std::iter::successors(Some(id), |id| d.position(*id).and_then(|(parent, _, _)| parent));
     ancestors.find_map(|id| match &d.node(id)?.kind {
-        NodeKind::Group { children, clip: true } => Some(children.as_slice()),
+        NodeKind::Group { children, clip: true } => Some((id, children.as_slice())),
         _ => None,
     })
 }
 
-fn clip_edit_targets(st: &DocState, mask: bool) -> impl Iterator<Item = NodeId> + '_ {
-    st.selection
-        .objects
+/// Expand each nearest clip group once, in the order the selection first reaches it.
+fn clip_edit_candidates<'a>(d: &'a Document, objects: &'a [NodeId], mask: bool) -> impl Iterator<Item = NodeId> + 'a {
+    let mut groups = std::collections::HashSet::new();
+    objects
         .iter()
-        .filter_map(|id| clip_group_children(&st.doc, *id))
-        .filter_map(move |children| if mask { children.get(..1) } else { children.get(1..) })
+        .filter_map(move |id| clip_group_children(d, *id))
+        .filter(move |(group, _)| groups.insert(*group))
+        .filter_map(move |(_, children)| if mask { children.get(..1) } else { children.get(1..) })
         .flatten()
+        .filter(|n| !n.is_ruler_guide())
         .map(|n| n.id)
 }
 
-/// Whether a selected clip group or its selected member supplies a clipping path or clipped contents.
-pub fn selection_has_clipping_edit_target(s: &Session, mask: bool) -> bool {
-    s.active().is_some_and(|st| clip_edit_targets(st, mask).next().is_some())
+const NO_CLIP_EDIT_TARGETS: &str = "select a clip group with selectable targets";
+
+/// Checks whether the selection has a selectable clip target.
+pub(super) fn can_edit_clip(s: &Session, mask: bool) -> std::result::Result<(), String> {
+    let st = s.doc().map_err(|err| err.to_string())?;
+    if s.any_selectable_given_id(clip_edit_candidates(&st.doc, &st.selection.objects, mask)) { Ok(()) } else { Err(NO_CLIP_EDIT_TARGETS.into()) }
 }
 
 /// Selects the clipping path (`mask`) or clipped contents of the nearest clip group for each selected object.
 pub(super) fn clip_edit(s: &mut Session, mask: bool) -> Result<Value> {
-    let mut ids: Vec<_> = clip_edit_targets(s.doc()?, mask).collect();
-    ids.dedup();
+    let st = s.doc()?;
+    let candidates: Vec<_> = clip_edit_candidates(&st.doc, &st.selection.objects, mask).collect();
+    let ids = s.selection_for_given_ids(Some(&candidates)).objects;
     if ids.is_empty() {
-        return Err(EngineError::Other("select a clip group".into()));
+        return Err(EngineError::Other(NO_CLIP_EDIT_TARGETS.into()));
     }
     s.select(|_, sel| sel.set(ids.iter().copied()))?;
     Ok(json!({ "count": ids.len() }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipping_edit_expands_each_nearest_group_once() {
+        let mut doc = Document::new(100.0, 100.0);
+        let layer = doc.layers[0].id;
+        let mut shape = || Arc::new(Node::path(doc.alloc_id(), PathData::default(), Appearance::default()));
+        let (inner_mask, inner_art, outer_mask, outer_art, outside) = (shape(), shape(), shape(), shape(), shape());
+        let inner = doc.alloc_id();
+        let outer = doc.alloc_id();
+        let children = vec![
+            outer_mask.clone(),
+            Arc::new(Node::new(inner, NodeKind::Group { children: vec![inner_mask.clone(), inner_art.clone()], clip: true })),
+            outer_art.clone(),
+        ];
+        doc.insert(Some(layer), 0, Node::new(outer, NodeKind::Group { children, clip: true })).unwrap();
+        doc.insert(Some(layer), 1, (*outside).clone()).unwrap();
+
+        // Revisit the inner group through both its mask and its group ID, with another group in between.
+        let picked = [outside.id, inner_art.id, outer_art.id, inner_mask.id, outer, inner];
+        assert_eq!(clip_edit_candidates(&doc, &picked, false).collect::<Vec<_>>(), [inner_art.id, inner, outer_art.id]);
+        assert_eq!(clip_edit_candidates(&doc, &picked, true).collect::<Vec<_>>(), [inner_mask.id, outer_mask.id]);
+        assert!(clip_edit_candidates(&doc, &[outside.id], false).next().is_none());
+    }
 }

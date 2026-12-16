@@ -183,8 +183,6 @@ type HasTarget = fn(&VectorcraftApp) -> bool;
 /// without a target there, and whether the selection holds one.
 const SELECTION_TARGETS: &[(&str, Without, HasTarget)] = &[
     ("object.clippingMask.release", Without::Fails, |app| vectorcraft_engine::cmd::selection_has_clipping_release_target(&app.session)),
-    ("object.clippingMask.editContents", Without::Fails, |app| vectorcraft_engine::cmd::selection_has_clipping_edit_target(&app.session, false)),
-    ("object.clippingMask.editMask", Without::Fails, |app| vectorcraft_engine::cmd::selection_has_clipping_edit_target(&app.session, true)),
     ("imageTrace.make", Without::Fails, has_trace_target),
     ("imageTrace.makeAndExpand", Without::Fails, has_trace_target),
     ("imageTrace.release", Without::Fails, crate::panels::image_trace::any_trace_selected),

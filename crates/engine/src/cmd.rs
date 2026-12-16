@@ -1013,10 +1013,10 @@ pub(crate) use edit::{Unrecorded, artboard_tool_picks, settle_interaction, typin
 /// The Layers panel refuses the drops `layer.move` refuses: into a locked layer or group.
 pub use layer::locked_within;
 pub(crate) use object::bounds_rewrite;
+pub use object::selection_has_clipping_release_target;
 pub(crate) use object::{keep_aligned_in, refresh_pixel_aligned, refresh_positional_masks};
 /// The rules `object.scale`, `object.reflect` and `object.shear` check their params with.
 pub use object::{reflect_axis, scale_factors, shear_tangent};
-pub use object::{selection_has_clipping_edit_target, selection_has_clipping_release_target};
 pub(crate) use paint::{asks_defaults_only, painting_tool_of};
 pub use plugin_call::{Location, ParamsPlace, key_location, location_in, location_keys};
 pub use select::SIMILAR;

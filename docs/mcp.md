@@ -6158,6 +6158,12 @@ imported), or one that is hidden or has transparency settings (opacity, blend mo
 an appearance, an opacity mask or another setting of its own (a text wrap, for example), becomes a plain group
 instead, with the clipping path kept as its bottom member.
 
+`object.clippingMask.editContents` selects the clipped art of each selected clip group, or of the nearest clip group
+that holds a selected object. `object.clippingMask.editMask` selects the clipping path of the same groups. Each clip
+group is read once. Art that the selection filters leave out, such as a guide while Lock Guides is on, is skipped, and
+`count` gives the number of objects selected. When nothing is left to select, the command returns an error and keeps
+the selection.
+
 A path, compound path or text object used as the clipping path can be painted after Make (`paint.setFill`,
 `paint.setStroke`, `stroke.set` with its `ids`): its fill paints behind the clipped art and its stroke over it,
 not clipped, on screen and in SVG and PDF.
@@ -6715,17 +6721,17 @@ The Global Edit controls stand after the Quick Actions. These fixed controls can
 `ui.quickActions.list` leaves them out of `actions`. More Quick Actions leaves out the Type menu's font lists and
 the commands of installed plug-ins. A click on a row runs it, and its Add to Quick Actions submenu adds a row's
 command to the Quick Actions. An added command from a submenu shows the innermost submenu's translated name before
-its own, as in “Slice: Make”. A Quick Actions button's context menu has Move Left,
-Move Right and Remove from Quick Actions. The More Quick Actions menu's Edit Quick Actions submenu has the same items
-for each button, which the keyboard reaches also while a button is dimmed. The Properties panel menu has Reset Quick
-Actions. These are VectorCraft's own. The `ui.quickActions.*` commands run in the app's window, and headless
-automation refuses them.
+its own, as in “Slice: Make”. A Quick Actions button's context menu has Move Left, Move Right and Remove from Quick
+Actions. The More Quick Actions menu's Edit Quick Actions submenu has the same items for each button, including
+dimmed buttons. The Properties panel menu has Reset Quick Actions. These are VectorCraft's own. The
+`ui.quickActions.*` commands run in the app's window, and headless automation refuses them.
 
 - `ui.quickActions.add {command}` adds `command` at the end of the selection's Quick Actions. `command` is a default
   Quick Action's command or any built menu bar item a toolbar made with New Toolbar can hold, also one More Quick Actions
   leaves out, by the id `toolbar.addCommand` takes for it. A default Quick Action that this selection does not offer,
-  such as Make Clipping Mask with a raster image in front, is an error. Adding `select.globalEdit` is an error because
-  the Global Edit control already runs it. This applies even when the control is hidden.
+  such as Make Clipping Mask with a raster image in front or Create Outlines with perspective text that has stored
+  frame paint, is an error. Adding `select.globalEdit` is an error because the Global Edit control already runs it.
+  This applies even when the control is hidden.
 - `ui.quickActions.remove {command}` takes a button out. A default Quick Action stays out until it is added
   again or the kind is reset.
 - `ui.quickActions.move {command, by}` swaps a button with the previous (-1) or next (1) button shown for the

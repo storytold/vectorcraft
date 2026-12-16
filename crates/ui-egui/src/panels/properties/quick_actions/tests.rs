@@ -182,6 +182,75 @@ fn clipping_mask_edit_and_release_actions_require_targets() {
     assert!(error.contains("select a clip group"), "{error}");
 }
 
+#[test]
+fn clipping_mask_edit_contents_skips_locked_guides() {
+    let edit = "object.clippingMask.editContents";
+    let edit_mask = "object.clippingMask.editMask";
+    let mut app = new_app();
+    let (guide, mask) = front_rect(&mut app);
+    let clip = app.run("object.clippingMask.make", json!({"ids": [guide, mask]})).unwrap()["id"].clone();
+    app.run(edit, json!({})).unwrap();
+    app.run("view.guides.make", json!({})).unwrap();
+
+    app.run("view.guides.lock", json!({"locked": false})).unwrap();
+    app.run("select.set", json!({"ids": [clip]})).unwrap();
+    assert_eq!(listed_of(&mut app, [edit, edit_mask]), [edit, edit_mask]);
+    app.run(ADD, json!({"command": edit})).unwrap();
+    assert_eq!(app.run(edit, json!({})).unwrap()["count"], 1);
+    assert_eq!(crate::panels::first_selected(&app).unwrap().id.0, guide.as_u64().unwrap());
+
+    app.run("view.guides.lock", json!({"locked": true})).unwrap();
+    app.run("select.set", json!({"ids": [clip]})).unwrap();
+    assert_eq!(listed_of(&mut app, [edit, edit_mask]), [edit_mask]);
+    assert!(ids(&mut app).iter().any(|id| id == edit));
+    assert!(!crate::menus::enabled(&app, edit));
+    assert!(app.run(edit, json!({})).is_err());
+    assert_eq!(crate::panels::first_selected(&app).unwrap().id.0, clip.as_u64().unwrap());
+
+    let other = rect(&mut app, 100.0);
+    let other_mask = rect(&mut app, 120.0);
+    let other_clip = app.run("object.clippingMask.make", json!({"ids": [other, other_mask]})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [clip, other_clip]})).unwrap();
+    assert_eq!(listed_of(&mut app, [edit]), [edit]);
+    assert_eq!(app.run(edit, json!({})).unwrap()["count"], 1);
+    assert_eq!(crate::panels::first_selected(&app).unwrap().id.0, other.as_u64().unwrap());
+}
+
+#[test]
+fn create_outlines_quick_action_requires_compatible_text() {
+    let outlines = "type.createOutlines";
+    let mut app = new_app();
+    let frame = app.run("text.create", json!({"x": 30, "y": 100, "area": {"width": 120, "height": 40}, "text": "Frame"})).unwrap()["id"].clone();
+    let frame_id = vectorcraft_doc::NodeId(frame.as_u64().unwrap());
+    app.run("select.typePath", json!({"ids": [frame]})).unwrap();
+    app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+    app.run("select.set", json!({"ids": [frame]})).unwrap();
+    assert!(ids(&mut app).iter().any(|id| id == outlines));
+    app.run(REMOVE, json!({"command": outlines})).unwrap();
+    assert_eq!(listed_of(&mut app, [outlines]), [outlines]);
+    app.run(ADD, json!({"command": outlines})).unwrap();
+    app.run(REMOVE, json!({"command": outlines})).unwrap();
+
+    app.session
+        .edit("Attach painted frame", |doc, _| {
+            doc.node_mut(frame_id).unwrap().extras_mut().perspective = Some(Box::new(vectorcraft_doc::PerspectiveAttachment::new("left", 0.0)));
+            Ok(())
+        })
+        .unwrap();
+    let saved = app.ui.quick_actions.clone();
+    assert!(listed_of(&mut app, [outlines]).is_empty());
+    assert!(app.run(ADD, json!({"command": outlines})).is_err());
+    assert_eq!(app.ui.quick_actions, saved);
+    let plain = app.run("text.create", json!({"x": 40, "y": 180, "text": "Other"})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [frame, plain]})).unwrap();
+    assert!(listed_of(&mut app, [outlines]).is_empty(), "one incompatible frame blocks the whole selection");
+    assert!(app.run(outlines, json!({})).unwrap_err().contains("stored frame paint"));
+    app.run("select.set", json!({"ids": [plain]})).unwrap();
+    assert_eq!(listed_of(&mut app, [outlines]), [outlines]);
+    app.run(ADD, json!({"command": outlines})).unwrap();
+    app.run(outlines, json!({})).unwrap();
+}
+
 /// Path actions can be re-added for a group containing a path, but cannot be added for a raster image.
 #[test]
 fn path_quick_actions_need_a_path() {
@@ -695,7 +764,7 @@ fn move_left_swaps_the_first_two_buttons_in_a_right_to_left_interface() {
 }
 
 /// A move skips the default Quick Actions the selection does not offer: Group, kept between Lock and Simplify, is not
-/// shown for one object, so one move puts Simplify before Lock and the list still holds Group.
+/// shown for one object, so one move swaps Simplify and Lock and keeps Group in its saved slot.
 #[test]
 fn a_move_skips_quick_actions_the_selection_does_not_offer() {
     let mut app = new_app();
@@ -705,7 +774,7 @@ fn a_move_skips_quick_actions_the_selection_does_not_offer() {
     assert_eq!(ids(&mut app), [lock, simplify]);
     app.run(MOVE, json!({"command": simplify, "by": -1})).unwrap();
     assert_eq!(ids(&mut app), [simplify, lock]);
-    assert!(app.ui.quick_actions["path"].iter().any(|id| id == group));
+    assert_eq!(app.ui.quick_actions["path"], [simplify, group, lock]);
 }
 
 /// Calls with an empty selection, invalid input or a duplicate button leave the arrangement unchanged.
@@ -894,20 +963,24 @@ fn params_that_are_not_an_object_change_nothing() {
     }
 }
 
-/// Edit Quick Actions in the More menu holds each button's Move Left, Move Right and Remove from Quick Actions, which
-/// the keyboard reaches through the menu.
+/// A pointer can remove a dimmed button through Edit Quick Actions in the More menu.
 #[test]
 fn the_more_menus_edit_submenu_removes_a_button() {
     let mut app = new_app();
     front_rect(&mut app);
+    let command = "object.clippingMask.release";
+    let label = "Clipping Mask: Release";
+    app.run(ADD, json!({"command": command})).unwrap();
     let mut panel = Panel::new(app, super::super::quick_action_buttons);
+    assert!(!panel.enabled(label));
     panel.click("More Quick Actions");
-    for row in ["Edit Quick Actions", "Lock", "Remove from Quick Actions"] {
+    for row in ["Edit Quick Actions", label, "Remove from Quick Actions"] {
         panel.click_menu_item(row);
         panel.frame();
     }
-    assert!(!ids(&mut panel.app()).iter().any(|id| id == "object.lock"), "Lock removed");
-    assert_eq!(panel.app().ui.quick_actions.get("path").map(|l| l.contains(&"object.lock".to_string())), Some(false));
+    assert!(!panel.shows(label));
+    assert!(!ids(&mut panel.app()).iter().any(|id| id == command));
+    assert!(panel.app().ui.quick_actions.is_empty(), "the default arrangement was restored");
 }
 
 /// Reset Quick Actions in the panel menu is on only while the selection's kind shows changed Quick Actions.

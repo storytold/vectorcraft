@@ -36,8 +36,8 @@ pub(crate) use arrange::group_nodes;
 pub(crate) use bounds::{bounds_rewrite, object_bounds_transform, object_bounds_transform_keeping, refit_drawn};
 pub use commands::specs;
 pub(crate) use compound::refresh_positional_masks;
+pub use compound::selection_has_clipping_release_target;
 pub(super) use compound::{as_clipping_path, copy_transparency, make_clipping_path, release_clip};
-pub use compound::{selection_has_clipping_edit_target, selection_has_clipping_release_target};
 pub(crate) use pixelgrid::{
     align_new_object, aligned_symbol_transforms, aligned_symbols, can_align, keep_aligned_in, keep_aligned_in_with, keep_compound_aligned,
     keep_pixel_aligned, keep_symbol_instances_aligned, refresh as refresh_pixel_aligned, resnap, snap_if_aligned, snap_symbol_art, snaps_after_edit,

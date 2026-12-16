@@ -1,7 +1,7 @@
 use super::align::{align, can_distribute, distribute, distribute_spacing};
 use super::arrange::{Arrange, arrange, exit_isolation, group, hide, isolate, lock, new_group, send_to_current_layer, show_all, ungroup, unlock_all};
 use super::bounds::set_bounds;
-use super::compound::{can_make_clip, clip_edit, clip_make, clip_release, compound_make, compound_release};
+use super::compound::{can_edit_clip, can_make_clip, clip_edit, clip_make, clip_release, compound_make, compound_release};
 use super::pixelgrid::set_pixel_aligned;
 use super::props::set_props;
 use super::shape::{expand_shape, set_live_shape};
@@ -239,8 +239,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Contents",
             ["Object", "Clipping Mask"],
             None,
-            "{} select the clipped art of the selected clip groups → {count}",
-            has_selection,
+            "{} select the clipped art of each selected clip group, or of the nearest clip group holding a selected object; art the selection filters leave out, such as locked guides, is skipped, and an error is returned when nothing is left to select → {count}",
+            |s| can_edit_clip(s, false),
             |s, _| clip_edit(s, false)
         ),
         cmd!(
@@ -248,8 +248,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Clipping Path",
             ["Object", "Clipping Mask"],
             None,
-            "{} select the clipping paths of the selected clip groups → {count}",
-            has_selection,
+            "{} select the clipping path of each selected clip group, or of the nearest clip group holding a selected object; a path the selection filters leave out, such as a locked guide, is skipped, and an error is returned when nothing is left to select → {count}",
+            |s| can_edit_clip(s, true),
             |s, _| clip_edit(s, true)
         ),
         cmd!(
