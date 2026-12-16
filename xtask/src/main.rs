@@ -278,17 +278,26 @@ fn wasm_set() -> Result<Vec<(String, String)>, String> {
 /// reports every crate that fails rather than only the first. Cargo's `build.warnings` setting
 /// makes a lint warning in a workspace crate fail the check, as `-D warnings` does for clippy.
 /// It leaves the rustflags alone, so `RUSTFLAGS` and the wasm flags in `.cargo/config.toml` still
-/// apply.
+/// apply. The plug-in host is then checked on its own: in the shared build the web crates turn on
+/// its `web-clock` feature, so only this build compiles it without a clock. Both checks run.
 fn cmd_wasm() -> Result<(), String> {
     let set = wasm_set()?;
-    let mut c = cargo();
-    c.args(WASM_CHECK);
-    for (_, id) in &set {
-        c.args(["-p", id]);
+    let check = |set: &[(String, String)]| {
+        let mut c = cargo();
+        c.args(WASM_CHECK);
+        for (_, id) in set {
+            c.args(["-p", id]);
+        }
+        let names: Vec<&str> = set.iter().map(|(name, _)| name.as_str()).collect();
+        let [args @ .., config] = WASM_CHECK;
+        cache_units::run(c, &format!("cargo {} '{config}' ({} crates: {})", args.join(" "), set.len(), names.join(", ")))
+    };
+    let clockless: Vec<(String, String)> = set.iter().filter(|(name, _)| name == "vectorcraft-plugins").cloned().collect();
+    if clockless.is_empty() {
+        return Err("vectorcraft-plugins is not in the wasm set".to_owned());
     }
-    let names: Vec<&str> = set.iter().map(|(name, _)| name.as_str()).collect();
-    let [args @ .., config] = WASM_CHECK;
-    cache_units::run(c, &format!("cargo {} '{config}' ({} crates: {})", args.join(" "), set.len(), names.join(", ")))
+    let shared = check(&set);
+    shared.and(check(&clockless))
 }
 
 /// The arguments of [`cmd_wasm`]'s `cargo check`, before its `-p` list.
