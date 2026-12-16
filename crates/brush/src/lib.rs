@@ -17,7 +17,7 @@ mod defaults;
 pub mod stored_art;
 pub mod track;
 mod warp;
-pub use warp::closed_pattern_corners;
+pub use warp::{closed_pattern_corners, pattern_corner_placeable};
 
 use std::collections::HashMap;
 use std::sync::Arc;

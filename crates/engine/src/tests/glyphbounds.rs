@@ -448,6 +448,38 @@ fn optical_center_counts_only_placed_pattern_brush_corners() {
 }
 
 #[test]
+fn optical_center_uses_fallback_for_unplaceable_pattern_brush_corner() {
+    use craft_geom::{PathData, Point, SubPath};
+    use vectorcraft_brush::{Brush, BrushKind, PatternBrush};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::Appearance;
+
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+    run(&mut s, "prefs.set", json!({"key": "alignOpticalCenters", "value": true}));
+    let source = id(run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})));
+    let mut inner = node_mut(&mut s, source).clone();
+    inner.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    let mut side = inner.clone();
+    side.appearance.set_fill(Paint::None);
+    let vertical = PathData::new(vec![SubPath::polyline(&[Point::ZERO, Point::new(0.0, 10.0)], false)]);
+    let outer = Node::path(NodeId(0), vertical, Appearance::basic(Paint::None, Paint::None, 0.0));
+    let kind = BrushKind::Pattern(PatternBrush { side, outer_corner: Some(outer), inner_corner: Some(inner), ..Default::default() });
+    vectorcraft_brush::store(Arc::make_mut(&mut s.doc_mut().unwrap().doc), &[Brush { name: "Corner fallback".into(), kind }]);
+
+    // Every turn of this triangle uses the outer corner.
+    let triangle = id(run(&mut s, "path.create", json!({"d": "M0 0 V90 L60 0 Z"})));
+    let node = node_mut(&mut s, triangle);
+    node.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+    node.appearance.stroke_mut().unwrap().brush = Some("Corner fallback".into());
+    run(&mut s, "object.align", json!({"horizontal": "center", "vertical": "center", "to": "artboard"}));
+
+    let bounds = em(&s, triangle);
+    let centroid = Point::new(bounds.x0 + bounds.width() / 3.0, bounds.y0 + bounds.height() / 3.0);
+    assert!(centroid.distance(Point::new(300.0, 300.0)) < 1e-6, "{bounds:?}");
+}
+
+#[test]
 fn optical_center_counts_brush_text_frame_paint() {
     use craft_geom::{Point, shapes};
     use vectorcraft_brush::{ArtBrush, Brush, BrushKind, PatternBrush, Scatter};

@@ -346,6 +346,16 @@ fn oriented_tile(art: &Node, frame: Option<Rect>, flip_along: bool, flip_across:
     (frame.width() > 1e-9 && frame.height() > 1e-9).then_some((node, frame))
 }
 
+fn oriented_pattern_corner(pb: &PatternBrush, outer: bool) -> Option<(Node, Rect)> {
+    let (art, frame) = if outer { (&pb.outer_corner, pb.outer_corner_frame) } else { (&pb.inner_corner, pb.inner_corner_frame) };
+    oriented_tile(art.as_ref()?, frame, pb.flip_along, pb.flip_across)
+}
+
+/// Returns whether the renderer can orient the requested pattern brush corner tile.
+pub fn pattern_corner_placeable(pb: &PatternBrush, outer: bool) -> bool {
+    oriented_pattern_corner(pb, outer).is_some()
+}
+
 /// Piecewise-linear map from art x (offset from the art's left edge) to arc length.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct AlongMap {
@@ -1235,8 +1245,8 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
     let Some(side) = orient(&pb.side, pb.side_frame) else { return vec![] };
     let scale_at = |p: f64| pattern_scale_at(pb, weight, p);
     let (k, varies) = pattern_scale(pb, weight, stroke);
-    let outer = pb.outer_corner.as_ref().and_then(|n| orient(n, pb.outer_corner_frame));
-    let inner = pb.inner_corner.as_ref().and_then(|n| orient(n, pb.inner_corner_frame));
+    let outer = oriented_pattern_corner(pb, true);
+    let inner = oriented_pattern_corner(pb, false);
     let start = pb.start.as_ref().and_then(|n| orient(n, pb.start_frame));
     let end = pb.end.as_ref().and_then(|n| orient(n, pb.end_frame));
     let tw = side.1.width() * k;
