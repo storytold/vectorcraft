@@ -5849,6 +5849,26 @@ fn a_word_a_later_frame_doesnt_show_isnt_its_type() {
     }
 }
 
+/// A word a later frame of a thread shows once takes one of the page's copies of it there: the
+/// page's second "TWO" in the frame is type with no text object, and is noted as left out.
+#[test]
+fn a_word_a_later_frame_shows_once_takes_one_of_the_pages_copies() {
+    // The frames and story of `threaded_area_type_takes_the_pages_type_in_its_later_frames`: the
+    // second frame shows "TWO" once.
+    let frame = |rect: (f64, f64, f64, f64)| {
+        format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {} ] >> /2 << /0 1 >> >> >>", canvas_rect(rect.0, rect.1, rect.2, rect.3))
+    };
+    let frames = [frame((10.0, 60.0, 45.0, 80.0)), frame((55.0, 60.0, 90.0, 80.0))];
+    let doc =
+        document_of(&frames, &[story("ONE\\rTWO\\r", &[0, 1], "/0 0", "/0 0 /1 14.0")]).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
+    let art = native_with_text(&layer("Art", true, &(frame_object(0, 0) + &frame_object(0, 1))), &doc);
+    // The page draws "TWO" where the frame shows it, and again, small, under it in the frame.
+    let page = "0 0 0 1 setcmykcolor /SourceSans3-Regular findfont 14 scalefont setfont 10 66 moveto (ONE) show 55 66 moveto (TWO) show \
+                /SourceSans3-Regular findfont 4 scalefont setfont 60 61 moveto (TWO) show";
+    let r = import(&eps(page, &art)).unwrap();
+    assert!(r.warnings.iter().any(|w| crate::is_loss(w) && w.contains("no text object in the layers")), "{:?}", r.warnings);
+}
+
 /// The text each frame of `doc`'s thread `k` shows, in thread order, once the story flows through
 /// them as the opened document flows it.
 fn threaded_frames_text(doc: &Document, k: usize) -> Vec<String> {

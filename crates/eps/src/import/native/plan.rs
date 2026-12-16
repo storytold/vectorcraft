@@ -402,7 +402,8 @@ fn made_content(infos: &[SlotInfo], made: Vec<Option<Made>>, laid: bool) -> Vec<
 /// it, as far as strokes round type reach) as type the page draws. How many of the page's text
 /// objects no made type takes, shown or not: none that holds a piece of the object has its words
 /// ([`spelling`]). Made type in a frame of a story threaded through several has the words that frame
-/// shows ([`threaded_shares`]). Past `MAX_PAIRS` comparisons nothing is marked or counted (`None`).
+/// shows ([`threaded_shares`]), each for one of the page's copies of it. Past `MAX_PAIRS` comparisons
+/// nothing is marked or counted (`None`).
 ///
 /// The page can draw two text objects as one word: a word and a letter set apart from it (a swash
 /// "h" after "Spirit") come out of the page as one piece, "Spirith", that neither spells. A word
@@ -425,7 +426,10 @@ fn see_page_type(infos: &[SlotInfo], content: &mut [Content], shown: &[Vec<Arc<N
         let Content::Made(node, region, _) = c else { continue };
         // Hidden made type has no region: where it draws, shown, is its own box.
         let Some(drawn) = region.or_else(|| node.visual_bounds()) else { continue };
-        let (spelled, holder) = match &node.kind {
+        // A threaded frame's share takes each of the page's words once: a word it shows once is one
+        // of the page's copies of it, not all of them.
+        let once = shares.contains_key(&slot);
+        let (mut spelled, holder) = match &node.kind {
             NodeKind::Text(t) => {
                 let text = shares.get(&slot).map_or_else(|| t.plain_text(), Clone::clone);
                 let [a, b, ..] = t.xf.as_coeffs();
@@ -439,7 +443,13 @@ fn see_page_type(infos: &[SlotInfo], content: &mut [Content], shown: &[Vec<Arc<N
                 if region.is_some() && seen_slots.last() != Some(&slot) {
                     seen_slots.push(slot);
                 }
-                words.retain(|w| !spelled.contains(w.as_str()));
+                words.retain(|w| match spelled.find(w.as_str()) {
+                    Some(at) if once => {
+                        spelled.replace_range(at..at + w.len(), " ");
+                        false
+                    }
+                    found => found.is_none(),
+                });
                 by.extend(holder.clone());
             }
         }
