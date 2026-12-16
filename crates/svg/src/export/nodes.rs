@@ -486,6 +486,25 @@ impl Writer<'_> {
         (paint_stroke, paint_from_local, paint_box)
     }
 
+    /// The clean outline of plain stroke `s` whose gradient is an image, in local space and already
+    /// on its side of an aligned stroke's path. `None` when it can't be made: the line's own
+    /// outline is then clipped to its side.
+    fn image_stroke_region(
+        &self,
+        s: &StrokeLayer,
+        placed: Option<&BezPath>,
+        plan_xf: Affine,
+        bp: &mut Option<BezPath>,
+        paths: &[&PathData],
+        rule: FillRule,
+    ) -> Option<BezPath> {
+        let clean = |line: &BezPath, st: &StrokeLayer| stroke::written_region(&PathData::from_bezpath(line), rule, st);
+        match placed {
+            Some(line) => clean(line, &self.placed_stroke(s, plan_xf)).map(|region| plan_xf.inverse() * region.to_bezpath()),
+            None => clean(bp.get_or_insert_with(|| doc_path(paths)), s).map(|region| region.to_bezpath()),
+        }
+    }
+
     /// Basic SVG elements need full path data only when a mask, clip, or raster fill uses it.
     fn shape_with_path_data<'p>(
         &mut self,
@@ -519,8 +538,8 @@ impl Writer<'_> {
                 (AppearanceItem::Stroke(s), AppearanceItem::Stroke(original)) if !clear_contour(i) => match stroke_scale {
                     Some(scale) => paths
                         .first()
-                        .map(|path| glyph_stroke_plan(path, rule, s, scale).unwrap_or_else(|| self.stroke_plan(s, original, &mut bp, paths))),
-                    None => Some(self.stroke_plan(s, original, &mut bp, paths)),
+                        .map(|path| glyph_stroke_plan(path, rule, s, scale).unwrap_or_else(|| self.stroke_plan(s, original, &mut bp, paths, rule))),
+                    None => Some(self.stroke_plan(s, original, &mut bp, paths, rule)),
                 },
                 _ => None,
             })
@@ -616,12 +635,15 @@ impl Writer<'_> {
                     }
                 }
                 (AppearanceItem::Stroke(s), Some(StrokePlan::Written { stroke: w, placed })) => {
-                    let d = w.side.map_or("", |_| path_data(self));
-                    let side = self.side_attr(w.side, d, rule, w.reach(s, bounds.unwrap_or_default()));
-                    let blend = (s.blend != BlendMode::Normal).then(|| ("mix-blend-mode", blend_css(s.blend).to_string()));
-                    let opacity = (s.opacity < 1.0).then(|| ("opacity", fmt_num(s.opacity as f64, 3)));
                     let xf = self.xf;
                     let plan_xf = self.stroke_plan_xf();
+                    let image = matches!(w.shape, WrittenShape::Stroke { .. }) && pixel_gradient(&s.paint, false).is_some();
+                    let region = image.then(|| self.image_stroke_region(s, placed.as_ref(), plan_xf, &mut bp, paths, rule)).flatten();
+                    let sided = w.side.filter(|_| region.is_none());
+                    let d = sided.map_or("", |_| path_data(self));
+                    let side = self.side_attr(sided, d, rule, w.reach(s, bounds.unwrap_or_default()));
+                    let blend = (s.blend != BlendMode::Normal).then(|| ("mix-blend-mode", blend_css(s.blend).to_string()));
+                    let opacity = (s.opacity < 1.0).then(|| ("opacity", fmt_num(s.opacity as f64, 3)));
                     let (paint_stroke, paint_from_local, paint_box) = self.written_stroke_paint(s, placed.as_ref(), bounds, plan_xf);
                     let paint_reach = |outline: &BezPath| {
                         let b = craft_geom::kurbo::Shape::bounding_box(outline);
@@ -632,7 +654,9 @@ impl Writer<'_> {
                         (WrittenShape::Fill(outlines), _) if outlines.is_empty() => {}
                         (WrittenShape::Stroke { width }, Some((g, b))) => {
                             // The stroke's outline clips the gradient's image.
-                            let outline = if let Some(line) = &placed {
+                            let outline = if let Some(region) = region {
+                                region
+                            } else if let Some(line) = &placed {
                                 plan_xf.inverse() * stroke::line_outline(line, s, *width, OUTLINE_TOLERANCE)
                             } else {
                                 let bp = bp.get_or_insert_with(|| doc_path(paths));
