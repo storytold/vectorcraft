@@ -9923,14 +9923,16 @@ characters' painted fill or stroke for a kind it has no row of. Which row a copy
 ([copying a sampled color](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/apply-graphic-styles/copy-appearance-attributes-between-objects.html)
 goes to whichever of the two is active), and into the active Appearance row of that kind when there is one, so type
 keeps its characters' paint (in a CMYK document an RGB color is stored as CMYK, as `paint.setFill` stores it).
-`paint.sampleColor {color, stop}` recolors a stop. With `ids: []` or `defaultsOnly: true`, it uses the default
-paint's gradient and leaves the selection unchanged. When previewing either form, the command reads the paint
-from the start of the interaction. With objects in `ids`, it uses the topmost fill or stroke gradient of the
-first object `paint.editGradient` edits for them, whatever tool is active. A nonempty list must resolve to at
-least one paintable object. With neither explicit targets nor `defaultsOnly: true`, it uses the gradient behind
-the proxy. If the source paint has no gradient, the command reports which paint it read.
-Clicking an image samples its pixels. A CMYK image (a four-component JPEG, or an 8- or 16-bit chunky CMYK TIFF)
-gives its ink amounts as they are, and an RGB image's sRGB pixel is taken into the working RGB space.
+`paint.sampleColor {color, stop}` recolors a stop. With `ids: []` or `defaultsOnly: true`, it reads the default
+paint and edits only that default. When previewing either form, it reads the default from the start of the
+interaction. With a nonempty `ids` list, it reads the topmost fill or stroke of the first object that
+`paint.editGradient` targets, regardless of the active tool. For type, this can be the first run's paint.
+The list must resolve to at least one paintable object. With `ids` omitted and `defaultsOnly` omitted or false,
+it reads the paint behind the proxy. In each case the source paint must be a gradient, and the error identifies
+the source if it isn't.
+Clicking an image samples its pixels. For a CMYK image (a four-component JPEG or a supported CMYK TIFF), it
+samples the ink amounts. In a 16-bit CMYK TIFF, each ink value rounds to the nearest 8-bit value for sampling.
+The stored image retains its 16-bit values. An RGB image's sRGB pixel is converted into the working RGB space.
 
 ```json
 {"name":"run_command","arguments":{"command":"eyedropper.setOptions","params":{"pickUp":{"appearance":{"stroke":{"weight":false}}}}}}

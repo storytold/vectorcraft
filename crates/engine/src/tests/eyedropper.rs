@@ -215,6 +215,14 @@ fn a_stop_sampled_with_empty_ids_survives_selection_inheritance() {
         let Paint::Gradient(gradient) = paint else { panic!("{stroke}: the default gradient survives appearance inheritance") };
         assert_eq!(gradient.gradient.stops[0].color, Color::from_hex("#00ffff").unwrap());
         assert_eq!(node(&s, art), original, "{stroke}: the selected paint stays the same");
+
+        let baseline = s.paint.clone();
+        s.begin_interaction("Sample Color").unwrap();
+        s.execute("paint.sampleColor", &json!({"color": "#ff00ff", "stop": 0, "stroke": stroke, "ids": []})).unwrap();
+        assert_ne!(s.paint, baseline);
+        s.cancel_interaction().unwrap();
+        assert_eq!(s.paint, baseline, "{stroke}: cancel restores the default instead of inheriting the selection");
+        assert_eq!(node(&s, art), original);
     }
 }
 
@@ -268,6 +276,19 @@ fn a_default_stop_sample_preview_keeps_the_baseline_gradient() {
 }
 
 #[test]
+fn a_stop_sample_rejects_conflicting_default_targets() {
+    let mut s = session();
+    let art = rect(&mut s, 10.0);
+    let state = (s.paint.clone(), node(&s, art));
+    for ids in [json!([]), json!([art.0])] {
+        let params = json!({"color": "#00ffff", "stop": 0, "defaultsOnly": true, "ids": ids});
+        let err = s.execute("paint.sampleColor", &params).unwrap_err();
+        assert!(err.to_string().ends_with("`defaultsOnly` cannot be combined with `ids`"), "{err}");
+        assert_eq!((s.paint.clone(), node(&s, art)), state);
+    }
+}
+
+#[test]
 fn a_rejected_stop_sample_names_the_paint_it_read() {
     for stroke in [false, true] {
         let mut s = session();
@@ -286,7 +307,12 @@ fn a_rejected_stop_sample_names_the_paint_it_read() {
             assert_eq!((s.paint.clone(), node(&s, art)), state, "{params}: a solid default changes nothing");
         }
 
+        let add = if stroke { "appearance.addStroke" } else { "appearance.addFill" };
+        s.execute(add, &json!({"ids": [art.0]})).unwrap();
         s.execute(solid, &json!({"color": "#808080", "ids": [art.0]})).unwrap();
+        let stack = node(&s, art).appearance;
+        assert!(stack.items.iter().any(|row| row.is_fill() != stroke && matches!(row.paint(), Paint::Gradient(_))));
+        s.execute("appearance.setActiveItem", &json!({"index": null})).unwrap();
         s.execute("paint.editGradient", &json!({"stroke": stroke, "kind": "linear", "ids": []})).unwrap();
         let state = (s.paint.clone(), node(&s, art));
         let err = s.execute("paint.sampleColor", &json!({"color": "#00ffff", "stop": 0, "stroke": stroke})).unwrap_err();

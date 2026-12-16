@@ -666,7 +666,7 @@ fn sample_color(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let only = super::switch_or(p, "defaultsOnly", false, C)?;
     if only && ids.is_some_and(|v| !v.is_null()) {
-        return Err(bad(C, "`defaultsOnly` cannot be combined with `ids`, `id` or `item`"));
+        return Err(bad(C, "`defaultsOnly` cannot be combined with `ids`"));
     }
     let defaults = only || empty_ids;
     let c = p.get("color").ok_or_else(|| bad(C, "missing color"))?;
@@ -709,14 +709,12 @@ fn sample_color(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(result)
 }
 
-/// The paint whose gradient `paint.sampleColor` recolors a stop of when `p` gives `stop` and
-/// objects in `ids`: the fill (or stroke, `stroke`) of the first object `paint.editGradient` edits
-/// for those ids (a compound path for its member, a group's painted objects, not the art of a graph
-/// design in a series). Returns `None` without a stop or without objects named in `ids`, and an
-/// error when the named objects supply no paint.
+/// The topmost paint of the chosen kind on the first object that `paint.editGradient` targets
+/// for the given `ids`. For type without a row of that kind, read the first run's paint.
+/// Returns `None` without named IDs and an error if a nonempty list yields no paintable object.
 fn given_stop_paint(s: &Session, p: &Value, stroke: bool) -> Result<Option<Paint>> {
     const C: &str = "paint.sampleColor";
-    if p.get("stop").is_none_or(Value::is_null) || p.get("ids").and_then(Value::as_array).is_none_or(Vec::is_empty) {
+    if p.get("ids").and_then(Value::as_array).is_none_or(Vec::is_empty) {
         return Ok(None);
     }
     let q = json!({ "ids": p.get("ids"), "stroke": stroke });
