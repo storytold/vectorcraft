@@ -11545,8 +11545,8 @@ anchor, or where the circle would reach past the canvas, the pointer shows "Stra
 change to the selected objects that leaves none of those circles selected, a switch to another tool or document, or
 an edit, Undo or Redo outside the tool. With Select Newly Drawn Objects off, the pointer skips the circles while the
 same objects stay selected. Deselect makes them reachable even when the selection is already empty or the Curvature
-Circle tool has temporarily handed the gesture to Selection. In a preview, Deselect takes effect when the preview
-commits. Selecting a circle again leaves it reachable.
+Circle tool has temporarily handed the gesture to Selection. This includes a Cmd-click (Ctrl-click on Windows and Linux)
+on blank canvas. In a preview, Deselect takes effect when the preview commits. Selecting a circle again leaves it reachable.
 
 Curvature Circle Tool Options (`tool.options {tool: "curvatureCircle"}`, or a double-click on the tool, dialog
 `curvatureCircleOptions`) sets the tool's options, which `tool.setOption {tool: "curvatureCircle", values}` also sets
@@ -20385,7 +20385,8 @@ selection stay as they are. With the Pen active, `tool.select {tool: "pen"}` end
 and so do P and a click on the Pen's button. The path stays open, and the next click starts a new path. By default,
 a selected path stays selected, or its compound path becomes selected. With Select Newly Drawn Objects off,
 finishing a new path restores the prior selection if the selection has stayed with the path as the Pen placed its
-points. An explicitly selected endpoint keeps the new path selected.
+points. An explicitly selected endpoint keeps the new path selected. When a selection change is present on the live
+close preview, releasing the pointer or switching tools keeps that selection.
 
 A blend's spine is the straight lines between its key centres until it is edited. `object.blend.info` lists it
 (`spine.anchors`, `keyAnchors`: the point each key sits on). `object.blend.spine.addAnchor {x, y}` adds a point where

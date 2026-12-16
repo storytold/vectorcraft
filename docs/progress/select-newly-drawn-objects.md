@@ -3,3 +3,5 @@ Preferences > Selection & Anchor Display has Select Newly Drawn Objects, on by d
 An explicit pick keeps a drawing preview selected on release, and an explicit endpoint pick keeps a new Pen path selected when drawing ends. Playback restores anchor picks on targeted objects and skips a departing tool's restoration when all saved objects are ineligible. Batch parameter preflight includes the shapes in a trail. Deselect clears Curvature Circle exclusions during a temporary Selection gesture.
 
 Finishing type editing keeps an explicitly selected type path. Playback deselects a path if a restored segment has different endpoint indices or its subpath has a different anchor count.
+
+Undo and Redo preserve whether the Pen selected an endpoint automatically. Finishing a Pen close keeps picks made on the live close preview. A blank Cmd-click (Ctrl-click on Windows and Linux) makes earlier Curvature Circles reachable again.

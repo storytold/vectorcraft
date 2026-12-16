@@ -173,6 +173,7 @@ impl Session {
             screens_hand_off: None,
             recovery: Default::default(),
             in_tool_actions: false,
+            pending_deselection: false,
             plugin_events: Default::default(),
             plugin_event_frames: false,
             settled_warnings: None,

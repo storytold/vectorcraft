@@ -2115,13 +2115,17 @@ impl Session {
 
     /// Let the Curvature Circle tool reach the circles it drew after Deselect.
     pub(crate) fn notify_deselection(&mut self) {
-        if self.in_tool_actions || self.previewing || self.in_interaction() {
+        if self.previewing || self.in_interaction() {
             return;
         }
-        if self.tool.id() == vectorcraft_tools::curvature_circle::ID {
-            self.with_tool_cx(self.last_view, |t, cx| t.notify(cx, "select.none"));
-        } else if self.lender.as_ref().is_some_and(|tool| tool.id() == vectorcraft_tools::curvature_circle::ID) {
-            self.with_tool_cx_for(self.last_view, true, |t, cx| t.notify(cx, "select.none"));
+        let circle = self.tool.id() == vectorcraft_tools::curvature_circle::ID;
+        let lending = self.lender.as_ref().is_some_and(|tool| tool.id() == vectorcraft_tools::curvature_circle::ID);
+        if circle || lending {
+            if self.in_tool_actions {
+                self.pending_deselection = true;
+            } else {
+                self.with_tool_cx_for(self.last_view, lending, |t, cx| t.notify(cx, "select.none"));
+            }
         }
     }
 
@@ -2190,6 +2194,9 @@ impl Session {
         };
         self.in_tool_actions = outer;
         self.back_to_painter = outer_painter;
+        if !outer && std::mem::take(&mut self.pending_deselection) {
+            self.notify_deselection();
+        }
         if !outer && self.depth == 0 {
             self.trim_histories();
             self.plugin_events_after_command();

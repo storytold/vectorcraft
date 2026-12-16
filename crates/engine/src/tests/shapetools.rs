@@ -1371,6 +1371,29 @@ fn deselect_reaches_curvature_circle_while_selection_is_lent() {
 }
 
 #[test]
+fn a_blank_cmd_click_makes_curvature_circles_reachable() {
+    use PointerKind::{Down, Move, Up};
+    let mut s = new_doc();
+    s.execute("prefs.set", &json!({"key": "selectNewlyDrawnObjects", "value": false})).unwrap();
+    s.execute("shape.ellipse", &json!({"x": 100, "y": 100, "width": 200, "height": 200, "select": false})).unwrap();
+    s.select_tool("curvatureCircle", view()).unwrap();
+    gesture(&mut s, Mods { shift: true, ..NONE }, &[(Move, 301.0, 200.0), (Down, 301.0, 200.0), (Up, 301.0, 200.0)]);
+    assert_eq!(objects(&s), 2);
+    let circle = newest(&s);
+    assert!(selected(&s).is_empty());
+
+    gesture(&mut s, Mods { cmd: true, ..NONE }, &[(Down, 395.0, 395.0), (Up, 395.0, 395.0)]);
+    assert_eq!(s.tool_id(), "curvatureCircle");
+    assert!(selected(&s).is_empty());
+
+    gesture(&mut s, NONE, &[(Move, 301.0, 220.0), (Down, 301.0, 220.0), (Up, 301.0, 220.0)]);
+    assert_eq!(objects(&s), 3);
+    let (command, params) = s.journal.last().unwrap();
+    assert_eq!(command, "shape.curvatureCircle");
+    assert_eq!(params["id"], json!(circle.0));
+}
+
+#[test]
 fn only_a_kept_deselect_preview_makes_curvature_circles_reachable() {
     use PointerKind::{Down, Move, Up};
     let mut s = new_doc();
@@ -1773,6 +1796,41 @@ fn finishing_a_new_pen_path_keeps_an_explicit_pick_of_its_endpoint() {
     }
 }
 
+#[test]
+fn pen_history_preserves_endpoint_provenance_for_identical_picks() {
+    let (mut s, seed) = seeded(false);
+    s.select_tool("pen", view()).unwrap();
+    pen_clicks(&mut s, &[(100.0, 100.0), (200.0, 100.0)]);
+    let path = newest(&s);
+    let automatic = s.doc().unwrap().selection.clone();
+    assert_eq!(automatic.pen_endpoint.0, Some((path, (0, 1))));
+    for name in ["First name", "Second name"] {
+        s.execute("object.setProps", &json!({"id": seed.0, "name": name})).unwrap();
+    }
+    let pick = json!({"id": path.0, "anchors": [[0, 1]], "mode": "set"});
+    s.execute("select.anchors", &pick).unwrap();
+    let explicit = s.doc().unwrap().selection.clone();
+    assert_eq!(explicit, automatic);
+    assert_eq!(explicit.pen_endpoint.0, None);
+
+    for _ in 0..2 {
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.pen_endpoint.0, automatic.pen_endpoint.0);
+
+    s.execute("select.anchors", &pick).unwrap();
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.pen_endpoint.0, explicit.pen_endpoint.0);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.pen_endpoint.0, explicit.pen_endpoint.0);
+
+    pen_clicks(&mut s, &[(200.0, 200.0)]);
+    assert_eq!(s.doc().unwrap().selection.pen_endpoint.0, Some((path, (0, 2))));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.pen_endpoint.0, explicit.pen_endpoint.0);
+}
+
 /// Closing a targeted Pen path keeps it selected in both drawing modes.
 #[test]
 fn closing_a_new_pen_path_keeps_it_selected_when_explicitly_targeted() {
@@ -1811,6 +1869,35 @@ fn switching_tools_during_a_pen_close_keeps_the_explicitly_targeted_path_selecte
     let st = s.doc().unwrap();
     assert!(st.doc.node(path).and_then(|n| n.path_data()).is_some_and(|p| p.subpaths[0].closed));
     assert_eq!(st.selection.objects, [path]);
+}
+
+#[test]
+fn finishing_a_pen_close_keeps_an_anchor_picked_after_the_press() {
+    for switch_tool in [false, true] {
+        let (mut s, _) = seeded(false);
+        s.execute("prefs.set", &json!({"key": "realTimeDrawing", "value": true})).unwrap();
+        s.select_tool("pen", view()).unwrap();
+        pen_clicks(&mut s, &[(100.0, 100.0), (200.0, 100.0), (200.0, 200.0)]);
+        let path = newest(&s);
+
+        // The Pen joins the open interaction, so the anchor pick applies to the live preview.
+        s.begin_interaction("Close Path").unwrap();
+        gesture(&mut s, NONE, &[(PointerKind::Down, 100.0, 100.0)]);
+        s.execute("select.anchors", &json!({"id": path.0, "anchors": [[0, 0]], "mode": "set"})).unwrap();
+        let picked = s.doc().unwrap().selection.clone();
+        assert_eq!(picked.objects, [path]);
+        assert!(picked.anchors[&path].contains(&(0, 0)));
+
+        if switch_tool {
+            s.select_tool("selection", view()).unwrap();
+        } else {
+            gesture(&mut s, NONE, &[(PointerKind::Up, 100.0, 100.0)]);
+        }
+
+        let st = s.doc().unwrap();
+        assert!(st.doc.node(path).and_then(|n| n.path_data()).is_some_and(|p| p.subpaths[0].closed));
+        assert_eq!(st.selection, picked, "switch tool: {switch_tool}");
+    }
 }
 
 /// Finishing a new Pen path restores only the prior picks that are still editable.

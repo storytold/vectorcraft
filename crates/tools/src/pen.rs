@@ -213,6 +213,22 @@ fn appended_anchor(cx: &ToolContext, id: NodeId, subpath: Option<usize>) -> Opti
     (path == id && Some(anchor) == last_anchor(cx, id, subpath)).then_some(anchor)
 }
 
+fn reselect_after_close(cx: &ToolContext, before: DrawingSelection, id: NodeId, subpath: Option<usize>, at_press: &Selection) -> Option<Action> {
+    let path = cx.doc.node(id)?.path_data()?;
+    let closing = subpath.and_then(|si| path.subpaths.get(si)).or_else(|| path.subpaths.last())?;
+    let mut expected = at_press.clone();
+    if closing.closed {
+        // The live close preview selects the path or its compound path whole.
+        let top = cx.doc.parent_of(id).filter(|p| matches!(cx.doc.node(*p).map(|n| &n.kind), Some(NodeKind::Compound { .. }))).unwrap_or(id);
+        expected.set([top]);
+    }
+    if *cx.selection != expected || cx.selection.pen_endpoint.0 != expected.pen_endpoint.0 {
+        return None;
+    }
+    let at_press = ToolContext { selection: at_press, ..*cx };
+    crate::reselect_after_drawing(&at_press, before, id, appended_anchor(&at_press, id, subpath))
+}
+
 /// Alt held over a handle end, an anchor or a segment of a selected path (or of one inside a
 /// selected group or compound path, whose anchors show too): the Anchor Point tool's gesture,
 /// within its tolerance.
@@ -494,8 +510,7 @@ impl Tool for PenTool {
                     self.stop();
                     // Closing finishes the path.
                     if let (Some(before), Some(id), Some(selection)) = (self.before.take(), place.path, selection.as_ref()) {
-                        let at_press = ToolContext { selection, ..*cx };
-                        out.extend(crate::reselect_after_drawing(&at_press, before, id, appended_anchor(&at_press, id, place.subpath)));
+                        out.extend(reselect_after_close(cx, before, id, place.subpath, selection));
                     }
                 }
                 out
@@ -560,8 +575,13 @@ impl Tool for PenTool {
                 // The first press still shows the prior selection. Restore it after the commit.
                 Some(Action::Reselect(Box::new(before)))
             } else {
-                let at_press = ToolContext { selection: closing_selection.as_ref().unwrap_or(cx.selection), ..*cx };
-                path.and_then(|id| crate::reselect_after_drawing(&at_press, before, id, appended_anchor(&at_press, id, subpath)))
+                path.and_then(|id| {
+                    if let Some(selection) = &closing_selection {
+                        reselect_after_close(cx, before, id, subpath, selection)
+                    } else {
+                        crate::reselect_after_drawing(cx, before, id, appended_anchor(cx, id, subpath))
+                    }
+                })
             }
         });
         if let Some(reselect) = reselect {

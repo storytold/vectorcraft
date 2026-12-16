@@ -494,6 +494,8 @@ pub struct Session {
     /// While the active tool's actions run: their commands aren't "a command from outside the
     /// tool" ([`Session::after_command`]).
     pub(crate) in_tool_actions: bool,
+    /// A Deselect notification to deliver after the active tool's actions finish.
+    pub(crate) pending_deselection: bool,
     /// The events plug-ins react to that wait for delivery, and how the documents were at the last
     /// check ([`plugin_events`]).
     pub(crate) plugin_events: plugin_events::PluginEvents,
