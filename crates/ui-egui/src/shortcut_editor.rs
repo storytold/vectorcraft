@@ -1255,6 +1255,25 @@ struct HeldTestKey {
     physical: Option<egui::Key>,
 }
 
+const HOLD_TEST_ACTIVE_ID: &str = "vectorcraft.hold-shortcuts-test.active";
+
+/// Whether the Hold Shortcuts tester currently owns app input. Host adapters use this for paths
+/// that do not pass through egui's raw event list.
+pub fn hold_test_active(ctx: &egui::Context) -> bool {
+    ctx.data(|data| data.get_temp::<bool>(egui::Id::new(HOLD_TEST_ACTIVE_ID)).unwrap_or(false))
+}
+
+fn set_hold_test_active(ctx: &egui::Context, active: bool) {
+    ctx.data_mut(|data| {
+        let id = egui::Id::new(HOLD_TEST_ACTIVE_ID);
+        if active {
+            data.insert_temp(id, true);
+        } else {
+            data.remove::<bool>(id);
+        }
+    });
+}
+
 #[derive(Default)]
 struct HoldShortcutTest {
     active: bool,
@@ -1377,6 +1396,7 @@ impl HoldShortcutTest {
 /// framework dialog's modal registration gates app commands and native menu equivalents.
 pub(crate) fn capture_hold_test_input(app: &mut VectorcraftApp, ctx: &egui::Context, raw: &mut egui::RawInput, removed: &mut impl FnMut(usize)) {
     let Some(dialog) = app.shortcuts_dialog.as_mut().filter(|dialog| dialog.hold_test.active || !dialog.hold_test.quarantined.is_empty()) else {
+        set_hold_test_active(ctx, false);
         return;
     };
     let delay = f64::from(dialog.hold.delay);
@@ -1395,8 +1415,8 @@ pub(crate) fn capture_hold_test_input(app: &mut VectorcraftApp, ctx: &egui::Cont
     for (index, event) in raw.events.iter().enumerate() {
         if focus_lost {
             match event {
-                egui::Event::Key { .. } => consumed.push((index, true)),
-                egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_) => consumed.push((index, false)),
+                egui::Event::Key { .. } => consumed.push(index),
+                egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_) => consumed.push(index),
                 _ => {}
             }
             continue;
@@ -1411,12 +1431,13 @@ pub(crate) fn capture_hold_test_input(app: &mut VectorcraftApp, ctx: &egui::Cont
                     test.quarantine_captured();
                     test.clear_press();
                     quarantined_key_preceded_text = true;
-                    consumed.push((index, true));
+                    consumed.push(index);
                 } else if test.active {
                     if *pressed {
                         test.capture_down(current);
                     } else {
                         test.release_captured(current);
+                        test.release_quarantined(current);
                     }
                     if *pressed && (modifiers.command || modifiers.ctrl || modifiers.mac_cmd) {
                         test.settle_wait(now, delay);
@@ -1424,21 +1445,21 @@ pub(crate) fn capture_hold_test_input(app: &mut VectorcraftApp, ctx: &egui::Cont
                     } else {
                         test.key_event(current, *pressed, *repeat, now, delay);
                     }
-                    consumed.push((index, true));
+                    consumed.push(index);
                 } else if !*pressed && test.release_quarantined(current) {
                     quarantined_key_preceded_text = true;
-                    consumed.push((index, true));
+                    consumed.push(index);
                 } else if test.quarantined.iter().any(|held| HoldShortcutTest::same_key(*held, current)) {
                     quarantined_key_preceded_text = true;
-                    consumed.push((index, true));
+                    consumed.push(index);
                 } else {
                     // New keys after exit belong to the ordinary shortcut path.
                 }
             }
             egui::Event::Text(_) if test.active || quarantined_key_preceded_text => {
-                consumed.push((index, false));
+                consumed.push(index);
             }
-            egui::Event::Paste(_) | egui::Event::Ime(_) if test.active => consumed.push((index, false)),
+            egui::Event::Paste(_) | egui::Event::Ime(_) if test.active => consumed.push(index),
             egui::Event::ModifiersChanged(modifiers) if test.active => {
                 test.modifiers_changed(*modifiers, now, delay);
             }
@@ -1457,6 +1478,11 @@ pub(crate) fn capture_hold_test_input(app: &mut VectorcraftApp, ctx: &egui::Cont
         let remaining = (delay - (now - began_at)).max(0.0);
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining));
     }
+    // Keep host adapters gated through the exit frame; `show` clears the marker after the modal
+    // stops owning UI input, so deferred host work cannot run before the normal UI resumes.
+    if test.active {
+        set_hold_test_active(ctx, true);
+    }
 
     if !consumed.is_empty() {
         let mut indices = consumed.into_iter().peekable();
@@ -1464,11 +1490,9 @@ pub(crate) fn capture_hold_test_input(app: &mut VectorcraftApp, ctx: &egui::Cont
             .into_iter()
             .enumerate()
             .filter_map(|(index, event)| match indices.peek().copied() {
-                Some((next, is_key)) if next == index => {
+                Some(next) if next == index => {
                     indices.next();
-                    if is_key {
-                        removed(index);
-                    }
+                    removed(index);
                     None
                 }
                 _ => Some(event),
@@ -1664,6 +1688,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     if hold_test.active {
         show_hold_test(ui.ctx(), hold_test, f64::from(hold.delay));
     }
+    set_hold_test_active(ui.ctx(), hold_test.active && state.is_open());
     let restore_focus = (!hold_test.active).then(|| hold_test.restore_focus.take()).flatten();
     // An edit, and the OK after it, hand the dialog's keymap to the key stage.
     let edited = matches!(outcome, Some(Outcome::Ok | Outcome::Changed)).then(|| Arc::new(keymap.overrides().clone()));
@@ -2243,6 +2268,32 @@ mod tests {
     }
 
     #[test]
+    fn host_input_gate_tracks_test_entry_and_exit() {
+        let ctx = crate::testing::ui_context();
+        assert!(!hold_test_active(&ctx));
+        set_hold_test_active(&ctx, true);
+        assert!(hold_test_active(&ctx), "host adapters see the active tester");
+        set_hold_test_active(&ctx, false);
+        assert!(!hold_test_active(&ctx), "host adapters resume normal input after exit");
+    }
+
+    #[test]
+    fn host_input_gate_stays_closed_until_the_exit_frame_releases_the_modal() {
+        let (mut app, ctx) = app();
+        open(&mut app);
+        app.shortcuts_dialog.as_mut().unwrap().hold_test.begin(None, egui::Modifiers::NONE);
+        set_hold_test_active(&ctx, true);
+
+        let mut raw = egui::RawInput { events: vec![raw_key(egui::Key::Escape, true, false)], ..Default::default() };
+        app.raw_input_with_removed_events(&ctx, &mut raw, |_| {});
+        assert!(!app.shortcuts_dialog.as_ref().unwrap().hold_test.active);
+        assert!(hold_test_active(&ctx), "host work stays deferred until the modal is rendered away");
+
+        crate::testing::part_frame(&mut app, &ctx, egui::RawInput::default(), |app, ui| show(app, ui));
+        assert!(!hold_test_active(&ctx), "the host gate opens after the exit frame renders normal UI");
+    }
+
+    #[test]
     fn hold_test_uses_the_original_keydown_across_repeats_and_marks_early_release() {
         let key = HeldTestKey { logical: egui::Key::A, physical: Some(egui::Key::A) };
         let mut test = HoldShortcutTest::default();
@@ -2379,15 +2430,31 @@ mod tests {
         assert!(!app.shortcuts_dialog.as_ref().unwrap().hold_test.quarantined.iter().any(|held| held.logical == egui::Key::B));
 
         let mut raw = egui::RawInput::default();
-        raw.events = vec![raw_key(egui::Key::A, false, false), raw_key(egui::Key::Escape, false, false)];
+        raw.events = vec![raw_key(egui::Key::C, false, false)];
         app.raw_input_with_removed_keys(&ctx, &mut raw, |_| {});
-        assert!(raw.events.is_empty(), "matching up events stay quarantined");
+        assert_eq!(raw.events.len(), 1, "ordinary C release remains paired with its delivered press");
+
+        app.shortcuts_dialog.as_mut().unwrap().hold_test.begin(None, egui::Modifiers::NONE);
+        let mut raw = egui::RawInput::default();
+        raw.events = vec![raw_key(egui::Key::A, false, false)];
+        app.raw_input_with_removed_keys(&ctx, &mut raw, |_| {});
+        assert!(raw.events.is_empty(), "a release from the previous run remains suppressed during the next run");
+        assert!(!app.shortcuts_dialog.as_ref().unwrap().hold_test.quarantined.iter().any(|held| held.logical == egui::Key::A));
+
+        let mut raw = egui::RawInput::default();
+        raw.events = vec![raw_key(egui::Key::Escape, true, false)];
+        app.raw_input_with_removed_keys(&ctx, &mut raw, |_| {});
+        assert!(raw.events.is_empty(), "Escape still exits the active test and is quarantined");
+        let mut raw = egui::RawInput::default();
+        raw.events = vec![raw_key(egui::Key::Escape, false, false)];
+        app.raw_input_with_removed_keys(&ctx, &mut raw, |_| {});
+        assert!(raw.events.is_empty(), "the matching Escape release is drained after exit");
         assert!(app.shortcuts_dialog.as_ref().unwrap().hold_test.quarantined.is_empty());
 
         let mut raw = egui::RawInput::default();
-        raw.events = vec![raw_key(egui::Key::C, false, false)];
+        raw.events = vec![raw_key(egui::Key::A, true, false)];
         app.raw_input_with_removed_keys(&ctx, &mut raw, |_| {});
-        assert_eq!(raw.events.len(), 1, "ordinary following input is no longer filtered");
+        assert_eq!(raw.events.len(), 1, "a fresh press after the old key release follows ordinary shortcut dispatch");
 
         app.shortcuts_dialog.as_mut().unwrap().hold_test.begin(None, egui::Modifiers::NONE);
         let mut raw = egui::RawInput { focused: false, events: vec![raw_key(egui::Key::D, true, false)], ..Default::default() };

@@ -72,6 +72,22 @@ std::thread_local! {
     static TAKEN_EVENT_NOTICES: std::cell::RefCell<Vec<vectorcraft_engine::plugin_events::Notice>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Map indices removed by one raw-input filter back to the input's original event slots, then
+/// update the slot map for the next filter.
+fn remap_removed_event_indices(original_slots: &mut Vec<usize>, removed: &[usize]) -> Vec<usize> {
+    let mut removed = removed.to_vec();
+    removed.sort_unstable();
+    removed.dedup();
+    let mut original = Vec::with_capacity(removed.len());
+    for index in removed.into_iter().rev() {
+        if index < original_slots.len() {
+            original.push(original_slots.remove(index));
+        }
+    }
+    original.sort_unstable();
+    original
+}
+
 impl VectorcraftApp {
     /// The app around `session`, reaching the platform through `services` (the clipboard, files
     /// and the like). It registers the app's icon sets, starts cataloguing the installed fonts at
@@ -519,18 +535,40 @@ impl VectorcraftApp {
 
     /// A window's raw input, before egui and the keys read it (the host's `raw_input_hook`).
     pub fn raw_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        self.raw_input_with_removed_keys(ctx, raw, |_| {});
+        self.raw_input_with_removed_events(ctx, raw, |_| {});
     }
 
-    /// Reports the original indices of key events removed from this input.
+    /// Reports original indices of key events removed from this input, for legacy callers.
     pub fn raw_input_with_removed_keys(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, mut removed: impl FnMut(usize)) {
+        let key_slots: Vec<_> =
+            raw.events.iter().enumerate().filter_map(|(index, event)| matches!(event, egui::Event::Key { .. }).then_some(index)).collect();
+        self.raw_input_with_removed_events(ctx, raw, |index| {
+            if key_slots.binary_search(&index).is_ok() {
+                removed(index);
+            }
+        });
+    }
+
+    /// Reports original indices of every event removed from this input. The host keeps one
+    /// clipboard receipt per event, so indices from successive filters must share this frame's
+    /// original coordinate space.
+    pub fn raw_input_with_removed_events(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, mut removed: impl FnMut(usize)) {
         // AppKit consumes the key-down and winit can already have queued its key-up.
         // Poll before the runtime orders the press and release in this frame's input.
         if let Some(menu) = self.services.native_menu.as_mut() {
             menu.poll(ctx);
         }
-        crate::shortcut_editor::capture_hold_test_input(self, ctx, raw, &mut removed);
-        crate::type_editing::keep_layout_text(self, ctx, raw, removed);
+        let mut original_slots: Vec<_> = (0..raw.events.len()).collect();
+        let mut captured = Vec::new();
+        crate::shortcut_editor::capture_hold_test_input(self, ctx, raw, &mut |index| captured.push(index));
+        let mut removed_original = remap_removed_event_indices(&mut original_slots, &captured);
+        let mut layout_text = Vec::new();
+        crate::type_editing::keep_layout_text(self, ctx, raw, &mut |index| layout_text.push(index));
+        removed_original.extend(remap_removed_event_indices(&mut original_slots, &layout_text));
+        removed_original.sort_unstable();
+        for index in removed_original {
+            removed(index);
+        }
         crate::canvas::value_box::note_keys(self, ctx, raw);
     }
 

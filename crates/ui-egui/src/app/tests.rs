@@ -9,6 +9,29 @@ use vectorcraft_engine::Session;
 
 use crate::{Services, VectorcraftApp};
 
+#[test]
+fn successive_input_filters_report_receipt_slots_in_original_order() {
+    let mut original_slots = vec![0, 1, 2, 3];
+    let mut receipts = vec![Some(10), Some(11), Some(12), Some(13)];
+
+    // The capture filter removes a non-key event at slot 1.
+    let removed_by_capture = super::remap_removed_event_indices(&mut original_slots, &[1]);
+    assert_eq!(removed_by_capture, [1]);
+
+    // The next filter sees compacted slot 1, which is original slot 2.
+    let removed_by_layout_text = super::remap_removed_event_indices(&mut original_slots, &[1]);
+    assert_eq!(removed_by_layout_text, [2]);
+    let mut removed = removed_by_capture;
+    removed.extend(removed_by_layout_text);
+    removed.sort_unstable();
+    for index in removed.into_iter().rev() {
+        receipts.remove(index);
+    }
+
+    assert_eq!(receipts, [Some(10), Some(13)], "later surviving events retain their own receipts");
+    assert_eq!(original_slots, [0, 3], "remaining event order is unchanged");
+}
+
 /// An app with one Letter document open.
 fn app_with_a_document() -> VectorcraftApp {
     let mut app = VectorcraftApp::new(Session::new(), Services::default());

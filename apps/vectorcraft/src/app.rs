@@ -67,7 +67,7 @@ impl eframe::App for App {
             remove_key_receipts(&mut receipts, &removed);
             rewrite_text_with_key_receipts(raw, &mut receipts, super::windows_symbol_chars::raw_input_hook);
             removed.clear();
-            self.app.raw_input_with_removed_keys(ctx, raw, |index| removed.push(index));
+            self.app.raw_input_with_removed_events(ctx, raw, |index| removed.push(index));
             remove_key_receipts(&mut receipts, &removed);
             CLIPBOARD_KEYS.with_borrow_mut(|keys| keys.set_native(raw.viewport_id, receipts));
         }

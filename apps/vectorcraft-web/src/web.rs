@@ -305,6 +305,10 @@ fn track_paste(pasted: &Rc<RefCell<Pasted>>, reads: &ReadBudget) {
         if data.get_data("text").is_ok_and(|t| !t.trim().is_empty() && !is_address(&t)) {
             return;
         }
+        if pasted.borrow().ctx.as_ref().is_some_and(vectorcraft_ui_egui::shortcut_editor::hold_test_active) {
+            e.prevent_default();
+            return;
+        }
         e.prevent_default();
         let held = pasted.borrow().ctx.as_ref().map(|c| c.input(|i| i.modifiers)).unwrap_or_default();
         let files: Vec<web_sys::File> = (0..files.length()).filter_map(|i| files.get(i)).collect();
@@ -346,6 +350,31 @@ fn track_paste(pasted: &Rc<RefCell<Pasted>>, reads: &ReadBudget) {
     }
     // The listener lives as long as the page.
     on_paste.forget();
+}
+
+fn take_pending_paste(pasted: &mut Pasted, allow_delivery: bool) -> (Option<(Flavour, egui::Modifiers)>, UnreadFiles) {
+    if allow_delivery { (pasted.flavour.take(), std::mem::take(&mut pasted.unread)) } else { (None, UnreadFiles::default()) }
+}
+
+#[cfg(test)]
+mod paste_tests {
+    use super::*;
+
+    #[test]
+    fn a_rich_paste_completed_before_test_waits_until_normal_ui_resumes() {
+        let mut pasted =
+            Pasted { flavour: Some((Flavour { mime: "image/svg+xml", data: vec![1, 2, 3] }, egui::Modifiers::NONE)), ..Default::default() };
+
+        let (during_test, _) = take_pending_paste(&mut pasted, false);
+        assert!(during_test.is_none(), "the tester does not dispatch a host paste");
+        assert!(pasted.flavour.is_some(), "a paste initiated before Test is retained");
+
+        let (after_test, _) = take_pending_paste(&mut pasted, true);
+        let Some((flavour, _)) = after_test else { panic!("the normal UI resumes the pending paste") };
+        assert_eq!(flavour.mime, "image/svg+xml");
+        assert_eq!(flavour.data, [1, 2, 3]);
+        assert!(pasted.flavour.is_none());
+    }
 }
 
 /// Report the loss of `canvas`'s WebGL context to `loss` (WebGPU devices report theirs through
@@ -495,9 +524,10 @@ impl eframe::App for WebShell {
         let ctx = ui.ctx().clone();
         if let Some(app) = &mut self.app {
             // Deliver host input in a visible UI pass. Hidden tabs only run `logic`.
+            let allow_paste = !vectorcraft_ui_egui::shortcut_editor::hold_test_active(&ctx);
             let (pasted, mut unread) = {
                 let mut p = self.host.pasted.borrow_mut();
-                (p.flavour.take(), std::mem::take(&mut p.unread))
+                take_pending_paste(&mut p, allow_paste)
             };
             if let Some((f, held)) = pasted {
                 app.paste_from_host(&ctx, f, held);
