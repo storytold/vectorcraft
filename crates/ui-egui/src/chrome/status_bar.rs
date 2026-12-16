@@ -554,7 +554,7 @@ mod tests {
         assert!(panel.texts().iter().any(|(text, _)| text == "No artwork selected"));
 
         let rect = panel.app().run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 10})).unwrap();
-        panel.app().run("select.set", &json!({"ids": [rect["id"].clone()]})).unwrap();
+        panel.app().run("select.set", json!({"ids": [rect["id"].clone()]})).unwrap();
         panel.frame();
         let texts = panel.texts();
         let metrics = texts.iter().find(|(text, _)| text.contains("Path Length:") && text.contains("Path Area:")).map(|(text, _)| text);
@@ -565,7 +565,7 @@ mod tests {
         assert!(std::sync::Arc::ptr_eq(&cached, &repeated), "an unchanged document and selection reuse the metrics");
 
         let line = panel.app().run("shape.line", json!({"x1": 0, "y1": 0, "x2": 30, "y2": 0})).unwrap();
-        panel.app().run("select.set", &json!({"ids": [line["id"].clone()]})).unwrap();
+        panel.app().run("select.set", json!({"ids": [line["id"].clone()]})).unwrap();
         panel.frame();
         let texts = panel.texts();
         assert!(
@@ -574,7 +574,7 @@ mod tests {
         );
 
         let text = panel.app().run("text.create", json!({"x": 0, "y": 20, "text": "Label"})).unwrap();
-        panel.app().run("select.set", &json!({"ids": [text["id"].clone()]})).unwrap();
+        panel.app().run("select.set", json!({"ids": [text["id"].clone()]})).unwrap();
         panel.frame();
         assert!(panel.texts().iter().any(|(text, _)| text == "No selected paths"));
     }
