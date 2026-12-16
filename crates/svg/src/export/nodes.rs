@@ -317,6 +317,11 @@ fn contour_art(n: &Node) -> bool {
     used
 }
 
+/// The editable path marker for the first element that `allowed` lets carry it.
+fn editable_marker(slot: &mut bool, allowed: bool) -> String {
+    if allowed && std::mem::take(slot) { format!(" {}=\"true\"", crate::source::PATH_KEY) } else { String::new() }
+}
+
 /// Are `children` the pieces of a raster mesh warp ([`vectorcraft_doc::live::mesh_warp_image`]):
 /// more than one, each a clip group of a triangle and one and the same image, or that image masked
 /// by a triangle (Preserve Shape Using Transparency)?
@@ -430,6 +435,23 @@ impl Writer<'_> {
     pub(super) fn glyph_shape(&mut self, n: &Node, path: &PathData, bounds: Rect, stroke_scale: Option<f64>) {
         let d = self.path_d(path, self.xf);
         self.shape_with_path_data(n, |_| d.as_str(), None, &[path], ShapePaint { rule: FillRule::NonZero, bounds: Some(bounds), stroke_scale });
+    }
+
+    /// Whether a group of appearance items can carry the object's editable path, and whether a
+    /// native fill carries it.
+    fn editable_geometry(&self, n: &Node, tag: &str, items: &[(&AppearanceItem, &AppearanceItem)], bounds: Option<Rect>) -> (bool, bool) {
+        let editable = self.opts.editor_markers
+            && !self.anonymous
+            && !self.suppress_identity
+            && tag == "path"
+            && n.appearance.effects.is_empty()
+            && matches!(&n.kind, NodeKind::Path { live: None, guide: false, clipping: false, .. });
+        let native_fill = editable
+            && items.iter().any(|(item, _)| match item {
+                AppearanceItem::Fill(fill) => pixel_gradient(&fill.paint, true).zip(bounds).is_none(),
+                AppearanceItem::Stroke(_) => false,
+            });
+        (editable, native_fill)
     }
 
     /// Returns the fill, stroke, and paint order properties for a single SVG element.
@@ -568,6 +590,9 @@ impl Writer<'_> {
         let a = self.attrs(&css::transparency(n));
         self.line(&format!("<g{id}{a}>"));
         self.depth += 1;
+        // The group keeps the object's ID and classes. A native fill, or a native stroke when
+        // there is no native fill, carries its single editable path.
+        let (mut editable_geometry, native_fill) = self.editable_geometry(n, tag, &items, bounds);
         for ((local, original), plan) in items.into_iter().zip(plans) {
             let it = if matches!(&plan, Some(StrokePlan::Written { placed: Some(_), .. })) { original } else { local };
             // The item's own raster effects filter that item alone.
@@ -596,7 +621,8 @@ impl Writer<'_> {
                         self.fill_props(f, rule, bounds, &mut p);
                         p.extend(blend);
                         let a = self.attrs(&p);
-                        self.line(&format!("<{tag}{geom}{a}/>"));
+                        let editable = editable_marker(&mut editable_geometry, true);
+                        self.line(&format!("<{tag}{geom}{editable}{a}/>"));
                     }
                 }
                 (AppearanceItem::Stroke(s), Some(StrokePlan::Brush { art })) => {
@@ -682,7 +708,8 @@ impl Writer<'_> {
                             self.stroke_props(&paint_stroke, *width, paint_box, &mut p);
                             p.extend(blend);
                             let a = self.attrs(&p);
-                            self.line(&format!("<{tag}{geom}{a}{side}/>"));
+                            let editable = editable_marker(&mut editable_geometry, !native_fill);
+                            self.line(&format!("<{tag}{geom}{editable}{a}{side}/>"));
                         }
                         (WrittenShape::Fill(outlines), _) if s.path_gradient().is_some() => {
                             // A gradient along or across the stroke: slices clipped to its outlines.
@@ -1375,7 +1402,7 @@ impl Writer<'_> {
                 }
             }
             NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } => {}
-            NodeKind::Path { path, rule, .. } => {
+            NodeKind::Path { path, rule, live, clipping, .. } => {
                 if path.is_empty() {
                     return;
                 }
@@ -1389,7 +1416,9 @@ impl Writer<'_> {
                 let path_data = |writer: &Self| data.get_or_init(|| format_path(writer)).as_str();
                 let dashed =
                     n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.dash.as_ref().is_some_and(|d| d.is_dashed())));
-                let basic = self.basic_shape(path, xf, dashed);
+                let editable = self.opts.editor_markers && live.is_none() && !clipping && n.appearance.effects.is_empty();
+                // A native path shown in SVG Source must keep an editable d attribute.
+                let basic = (!editable).then(|| self.basic_shape(path, xf, dashed)).flatten();
                 let paint = ShapePaint { rule: *rule, bounds: export_shape_bounds(n), stroke_scale: None };
                 self.shape_with_path_data(n, path_data, basic, &[path], paint);
             }
