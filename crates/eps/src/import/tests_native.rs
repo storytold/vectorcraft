@@ -6338,11 +6338,10 @@ fn right_aligned_point_type_that_differs_from_the_page_differs_as_type() {
 }
 
 /// A ligature the page shows by a glyph its font's encoding names `uniE028` (a private-use
-/// character, without the letters it stands for) is the letters of its text object: the page's type
-/// has one, and nothing is noted as left out.
+/// character, without the letters it stands for) matches a text object with the same literal character.
 #[test]
 fn a_ligature_glyph_without_letters_is_matched_to_its_text_object() {
-    let doc = text_document(&[("Quality here\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]);
+    let doc = text_document(&[("Qual\u{E028}y here\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]);
     let art = native_with_text(&layer("Art", true, &text_object(0)), &doc);
     let page = "0 0 0 1 setcmykcolor /Helvetica findfont dup length dict copy \
         dup /Encoding StandardEncoding 256 array copy dup 127 /uniE028 put put /Lig exch definefont \
@@ -6350,7 +6349,7 @@ fn a_ligature_glyph_without_letters_is_matched_to_its_text_object() {
     let r = import(&eps(page, &art)).unwrap();
     assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
     assert!(!r.warnings.iter().any(|w| w.contains("so it is left out")), "{:?}", r.warnings);
-    assert_eq!(text_of(&r.document.layers[0]).iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Quality here"], "{:?}", r.warnings);
+    assert_eq!(text_of(&r.document.layers[0]).iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Qual\u{E028}y here"], "{:?}", r.warnings);
 }
 
 /// A line break inside a paragraph (`\x03` in the text document) stays a line break in it.
@@ -9883,4 +9882,18 @@ fn a_word_the_page_draws_from_two_text_objects_in_a_row_is_their_type() {
 fn two_text_objects_the_other_way_round_arent_the_word_the_page_draws() {
     let r = word_of_two_text_objects(8161.5, 8161.5 + 13.916);
     assert!(r.warnings.iter().any(|w| w.contains("some of the page's type has no text object in the layers")), "{:?}", r.warnings);
+}
+
+/// An unknown private-use glyph does not account for letters inferred from the text object's word.
+#[test]
+fn an_unknown_private_use_ligature_does_not_match_other_letters() {
+    let page = "0 0 0 1 setcmykcolor /Helvetica findfont dup length dict copy \
+        dup /Encoding StandardEncoding 256 array copy dup 127 /uniE028 put put /Lig exch definefont \
+        14 scalefont setfont 58.5 61.5 moveto (Qual\\177y here) show";
+    for text in ["Quality here", "Qualify here"] {
+        let doc = text_document(&[(text, 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]);
+        let art = native_with_text(&layer("Art", true, &text_object(0)), &doc);
+        let r = import(&eps(page, &art)).unwrap();
+        assert!(r.warnings.iter().any(|w| w.contains("some of the page's type has no text object in the layers")), "{text}: {:?}", r.warnings);
+    }
 }

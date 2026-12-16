@@ -379,6 +379,68 @@ fn object_words(o: &[Arc<Node>]) -> Vec<String> {
     o.iter().flat_map(|n| word_pieces(&plain_text(n)).map(spelling).collect::<Vec<_>>()).filter(|w| !w.is_empty()).collect()
 }
 
+/// The first pass may compare its historic partial spellings for ordinary words, but a private-use
+/// glyph makes the surrounding pieces one unknown word. Keep that word intact so only the same
+/// glyph, or a future explicit mapping, can account for it.
+enum PageWord {
+    Existing(String),
+    UnknownPrivateUse(String),
+}
+
+fn page_words(o: &[Arc<Node>]) -> Vec<PageWord> {
+    let mut words = Vec::new();
+    for n in o {
+        let text = plain_text(n);
+        for token in text.split_whitespace() {
+            if token.chars().any(is_private_use) {
+                words.push(PageWord::UnknownPrivateUse(word_spelling(token)));
+            } else {
+                let word = spelling(token);
+                if !word.is_empty() {
+                    words.push(PageWord::Existing(word));
+                }
+            }
+        }
+    }
+    words
+}
+
+/// Normalize one whole word while retaining private-use glyphs and expanding only the standard
+/// Unicode presentation ligatures whose letters are defined by Unicode.
+fn word_spelling(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if is_private_use(c) {
+            out.push(c);
+        } else if let Some(letters) = unicode_ligature_letters(c) {
+            out.push_str(letters);
+        } else if c.is_alphanumeric() {
+            out.extend(c.to_lowercase());
+        }
+    }
+    out
+}
+
+fn word_spellings(s: &str) -> Vec<String> {
+    s.split_whitespace().map(word_spelling).filter(|w| !w.is_empty()).collect()
+}
+
+fn is_private_use(c: char) -> bool {
+    matches!(u32::from(c), 0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD)
+}
+
+fn unicode_ligature_letters(c: char) -> Option<&'static str> {
+    Some(match c {
+        '\u{FB00}' => "ff",
+        '\u{FB01}' => "fi",
+        '\u{FB02}' => "fl",
+        '\u{FB03}' => "ffi",
+        '\u{FB04}' => "ffl",
+        '\u{FB06}' => "st",
+        _ => return None,
+    })
+}
+
 /// Each slot's made type as its content, else nothing yet. Made type that shows has where it draws,
 /// or where its story lies when it draws nothing. `laid`: point type is laid out for its box
 /// ([`drawn_box`]); without it the box is that of type without a layout, as it always was.
@@ -411,8 +473,8 @@ fn made_content(infos: &[SlotInfo], made: Vec<Option<Made>>, laid: bool) -> Vec<
 fn see_page_type(content: &mut [Content], shown: &[Vec<Arc<Node>>]) -> Option<usize> {
     let texts = |o: &[Arc<Node>]| o.iter().filter_map(|n| if let NodeKind::Text(_) = &n.kind { Some(n.clone()) } else { None }).collect::<Vec<_>>();
     // Each object's pieces of type, and the words of them that no made type holding it has yet.
-    let mut objects: Vec<(Vec<Rect>, Vec<String>, bool)> =
-        shown.iter().map(|o| (texts(o).iter().filter_map(|n| n.visual_bounds()).collect(), object_words(o), false)).collect();
+    let mut objects: Vec<(Vec<Rect>, Vec<PageWord>, bool)> =
+        shown.iter().map(|o| (texts(o).iter().filter_map(|n| n.visual_bounds()).collect(), page_words(o), false)).collect();
     let pieces: usize = objects.iter().map(|o| o.0.len()).sum();
     let mut budget = MAX_PAIRS.checked_sub(content.len().checked_mul(pieces)?)?;
     let holds = |drawn: Rect, r: &Rect| drawn.inflate(OUTLINE_REACH, OUTLINE_REACH).intersect(*r).area() >= 0.5 * r.area().max(1e-9);
@@ -423,13 +485,17 @@ fn see_page_type(content: &mut [Content], shown: &[Vec<Arc<Node>>]) -> Option<us
         let Content::Made(node, region, _) = c else { continue };
         // Hidden made type has no region: where it draws, shown, is its own box.
         let Some(drawn) = region.or_else(|| node.visual_bounds()) else { continue };
-        let (spelled, holder) = match &node.kind {
+        let (spelled, exact_words, holder) = match &node.kind {
             NodeKind::Text(t) => {
                 let text = t.plain_text();
                 let [a, b, ..] = t.xf.as_coeffs();
-                (spelling(&text), Some(Arc::new((drawn.center(), (a, b), word_pieces(&text).map(spelling).filter(|w| !w.is_empty()).collect()))))
+                (
+                    spelling(&text),
+                    word_spellings(&text),
+                    Some(Arc::new((drawn.center(), (a, b), word_pieces(&text).map(spelling).filter(|w| !w.is_empty()).collect()))),
+                )
             }
-            _ => (String::new(), None),
+            _ => (String::new(), Vec::new(), None),
         };
         for ((rects, words, held), by) in objects.iter_mut().zip(&mut holders) {
             if rects.iter().any(|r| holds(drawn, r)) {
@@ -437,16 +503,23 @@ fn see_page_type(content: &mut [Content], shown: &[Vec<Arc<Node>>]) -> Option<us
                 if region.is_some() && seen_slots.last() != Some(&slot) {
                     seen_slots.push(slot);
                 }
-                words.retain(|w| !spelled.contains(w.as_str()));
+                words.retain(|word| match word {
+                    PageWord::Existing(w) => !spelled.contains(w.as_str()),
+                    PageWord::UnknownPrivateUse(w) => !exact_words.contains(w),
+                });
                 by.extend(holder.clone());
             }
         }
     }
     for ((_, words, _), by) in objects.iter_mut().zip(&holders) {
-        if !words.is_empty() && !by.is_empty() {
+        let joined_words = words.iter().filter(|word| matches!(word, PageWord::Existing(_))).count();
+        if joined_words > 0 && !by.is_empty() {
             // Each unmatched word can visit every ordered pair of holders, plus the first-holder scan.
-            budget = budget.checked_sub(words.len().checked_mul(by.len())?.checked_mul(by.len().checked_add(1)?)?)?;
-            words.retain(|w| !joined_by_two(w, by));
+            budget = budget.checked_sub(joined_words.checked_mul(by.len())?.checked_mul(by.len().checked_add(1)?)?)?;
+            words.retain(|word| match word {
+                PageWord::Existing(w) => !joined_by_two(w, by),
+                PageWord::UnknownPrivateUse(_) => true,
+            });
         }
     }
     for slot in seen_slots {
@@ -743,6 +816,14 @@ mod tests {
         let mut few = WordChecks(one_word_everywhere);
         assert_eq!(has_made_words(&present, &content, &spelled, &mut few), Some(true));
         assert!(one_word_everywhere - few.0 < one_word_everywhere / 2, "{} searches", one_word_everywhere - few.0);
+    }
+
+    #[test]
+    fn known_unicode_ligatures_expand_but_private_use_words_stay_literal() {
+        assert_eq!(word_spellings("of\u{FB01}ce"), ["office"]);
+        assert_eq!(word_spellings("Qual\u{E028}y here"), ["qual\u{E028}y", "here"]);
+        assert_ne!(word_spellings("Qual\u{E028}y"), word_spellings("Qualify"));
+        assert_eq!(word_spellings("Qual\u{E028}y"), word_spellings("Qual\u{E028}y"));
     }
 
     /// The object's own path frames turned area type where the path is on the page: the frame is
