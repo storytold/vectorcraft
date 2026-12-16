@@ -523,12 +523,13 @@ impl VectorcraftApp {
     }
 
     /// Reports the original indices of key events removed from this input.
-    pub fn raw_input_with_removed_keys(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, removed: impl FnMut(usize)) {
+    pub fn raw_input_with_removed_keys(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, mut removed: impl FnMut(usize)) {
         // AppKit consumes the key-down and winit can already have queued its key-up.
         // Poll before the runtime orders the press and release in this frame's input.
         if let Some(menu) = self.services.native_menu.as_mut() {
             menu.poll(ctx);
         }
+        crate::shortcut_editor::capture_hold_test_input(self, ctx, raw, &mut removed);
         crate::type_editing::keep_layout_text(self, ctx, raw, removed);
         crate::canvas::value_box::note_keys(self, ctx, raw);
     }
