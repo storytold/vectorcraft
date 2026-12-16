@@ -53,6 +53,42 @@ impl Default for PaintDefaults {
     }
 }
 
+/// The font, style and size last set on type of a document (the font menus, the Character panel),
+/// which the Type tools give the type they make next in it (#1655). `None`: the type command's
+/// default.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TypeDefaults {
+    pub font: Option<String>,
+    pub style: Option<String>,
+    /// Points.
+    pub size: Option<f64>,
+}
+
+impl TypeDefaults {
+    /// Nothing set yet.
+    pub const NONE: TypeDefaults = TypeDefaults { font: None, style: None, size: None };
+
+    /// Take what `newer` sets.
+    pub fn merge(&mut self, newer: TypeDefaults) {
+        self.font = newer.font.or_else(|| self.font.take());
+        self.style = newer.style.or_else(|| self.style.take());
+        self.size = newer.size.or(self.size);
+    }
+
+    /// Give them to `params` of a command that makes type (`text.create`, `text.createInPath`).
+    pub fn add_to(&self, params: &mut serde_json::Value) {
+        if let Some(f) = &self.font {
+            params["font"] = f.as_str().into();
+        }
+        if let Some(st) = &self.style {
+            params["style"] = st.as_str().into();
+        }
+        if let Some(size) = self.size {
+            params["size"] = size.into();
+        }
+    }
+}
+
 /// The document window on screen, in document coordinates: widgets that stay put on screen (the
 /// Plane Switching Widget) are placed with it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -412,6 +448,8 @@ pub struct ToolContext<'a> {
     /// Type → Fill New Type Objects With Placeholder Text: type the Type tools place starts with
     /// placeholder text, selected.
     pub placeholder_text: bool,
+    /// The font, style and size the Type tools give new type.
+    pub type_defaults: &'a TypeDefaults,
     /// Type → Start Lists From Typed Markers: a list marker and a space typed at the start of a
     /// paragraph start a list ([`crate::text::TypeTool`]).
     pub typed_lists: bool,

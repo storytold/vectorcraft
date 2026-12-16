@@ -1159,6 +1159,7 @@ impl TypeTool {
             if on_path {
                 params["flip"] = json!(Self::side_of(cx, pid, start).is_some_and(|s| s.flip));
             }
+            cx.type_defaults.add_to(&mut params);
             out.push(Action::Exec("text.createInPath".into(), params));
             out.push(Action::Notify("text.editNew".into()));
             return out;
@@ -1175,6 +1176,7 @@ impl TypeTool {
         }
         params["vertical"] = json!(vertical);
         params["placeholder"] = json!(cx.placeholder_text);
+        cx.type_defaults.add_to(&mut params);
         out.push(Action::Exec("text.create".into(), params));
         out.push(Action::Notify("text.editNew".into()));
         out

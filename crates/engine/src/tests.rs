@@ -134,6 +134,7 @@ mod moved;
 mod nativefile;
 mod newart;
 mod newdoc;
+mod newtypefont;
 mod objects_on_path;
 mod objexpand;
 mod opacitymask;

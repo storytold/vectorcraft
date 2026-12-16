@@ -1092,6 +1092,35 @@ pub(crate) fn local_type_value(t: &TextObject, value: f64, limits: (f64, f64), h
     Ok(local)
 }
 
+impl Session {
+    /// Remember for the type the Type tools make next ([`vectorcraft_tools::TypeDefaults`]) the
+    /// font and style a command set on bytes `range` of type `id` (`face`: its change, applied to
+    /// the style at the range's start, so an empty range that styled nothing still gives what was
+    /// asked for) and the `size` it set (points, as given). A live preview's count once it is
+    /// accepted ([`Session::commit_interaction`]).
+    pub(crate) fn remember_type(
+        &mut self,
+        id: NodeId,
+        range: (usize, usize),
+        face: Option<&dyn Fn(&mut vectorcraft_doc::CharStyle)>,
+        size: Option<f64>,
+    ) {
+        let Some(st) = self.active_mut() else { return };
+        let mut set = vectorcraft_tools::TypeDefaults { size, ..Default::default() };
+        if let Some(face) = face
+            && let Some(NodeKind::Text(t)) = st.doc.node(id).map(|n| &n.kind)
+        {
+            let mut style = vectorcraft_text::edit::insertion_style(&t.runs, range.0, range.1);
+            face(&mut style);
+            (set.font, set.style) = (Some(style.font_family), Some(style.font_style));
+        }
+        match &mut st.interaction {
+            Some(it) => it.preview_type.merge(set),
+            None => st.type_defaults.merge(set),
+        }
+    }
+}
+
 /// Optional `start`/`end` byte offsets of a text command: the character range it styles and the
 /// paragraphs it touches. Without either, the command applies to all the text.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1384,6 +1413,22 @@ fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Ok(((), labels_changed))
     })?;
+    if let Some(first) = ids.first() {
+        let at = range.map_or((0, usize::MAX), |r| (r.start.unwrap_or(0), r.end.unwrap_or(usize::MAX)));
+        let face = |st: &mut vectorcraft_doc::CharStyle| {
+            if let Some(f) = &font {
+                st.font_family.clone_from(f);
+                if style.is_none() {
+                    super::textedit::fit_font_style(st);
+                }
+            }
+            if let Some(f) = &style {
+                st.font_style.clone_from(f);
+            }
+        };
+        let sets_face = font.is_some() || style.is_some();
+        s.remember_type(*first, at, sets_face.then_some(&face as &dyn Fn(&mut vectorcraft_doc::CharStyle)), size);
+    }
     let mut out = with_overflow(s, &ids, json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() }));
     if let Some(w) = super::fonts::set_font_warning(set) {
         out["warning"] = json!(w);

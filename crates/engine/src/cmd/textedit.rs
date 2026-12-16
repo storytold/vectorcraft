@@ -1304,7 +1304,8 @@ fn set_range_style(s: &mut Session, p: &Value) -> Result<Value> {
         all if story && !all.is_empty() => all,
         _ => vec![id],
     };
-    // Each frame's change (sizes are in its own text space) and range.
+    // The size as given, and each frame's change (sizes are in its own text space) and range.
+    let mut size = None;
     let mut parts = Vec::with_capacity(frames.len());
     for f in frames {
         let mut change = CharChange::parse(p, C, &s.doc()?.doc.setup)?;
@@ -1314,6 +1315,7 @@ fn set_range_style(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(C, "nothing to change"));
         }
         let t = text_ref(s, f)?;
+        size = change.size;
         change.localize(&t, C)?;
         let (a, b) = if story { (0, edit::runs_len(&t.runs)) } else { range_of(p, edit::runs_len(&t.runs), C)? };
         parts.push((f, change, a, b));
@@ -1351,6 +1353,10 @@ fn set_range_style(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Ok((n, false))
     })?;
+    if let Some((first, change, a, b)) = parts.first() {
+        let face = |st: &mut CharStyle| change.apply_font(st);
+        s.remember_type(*first, (*a, *b), sets_font.then_some(&face as &dyn Fn(&mut CharStyle)), size);
+    }
     let mut out = json!({"id": id.0, "runs": n});
     if let Some(w) = super::fonts::set_font_warning(set) {
         out["warning"] = json!(w);

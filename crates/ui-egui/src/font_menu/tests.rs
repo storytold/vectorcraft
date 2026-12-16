@@ -364,6 +364,24 @@ fn hovering_a_font_style_previews_and_only_a_pick_enters_history() {
     assert_eq!(undo, before.1 + 1, "the choice is one undo step");
 }
 
+/// A font picked in the Character panel commits a live preview; the Type tool gives it to new type.
+#[test]
+fn a_picked_font_is_the_font_of_the_next_type() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+
+    let mut app = app_with_type(&["Inter"]);
+    super::apply_font(&mut app, "Source Serif 4", None, crate::panels::Live::Released);
+    app.run("select.none", serde_json::json!({})).unwrap();
+    let view = app.view_info();
+    app.session.select_tool("type", view).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        app.session.pointer(&PointerEvent::new(kind, 200.0, 250.0), view).unwrap();
+    }
+    let state = app.session.active().unwrap();
+    let vectorcraft_doc::NodeKind::Text(text) = &state.doc.node(state.selection.objects[0]).unwrap().kind else { panic!("not type") };
+    assert_eq!(text.first_style().font_family, "Source Serif 4");
+}
+
 #[test]
 fn changing_selection_cancels_the_hover_preview_before_selecting() {
     let mut app = app_with_type(&[]);

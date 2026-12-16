@@ -1734,6 +1734,7 @@ impl Session {
             inherited_preview_paint_used: false,
             last_preview_paint: None,
             preview_paint: None,
+            preview_type: Default::default(),
             color_mode_paints: None,
             tool_paints: false,
             deferred_color_mode: None,
@@ -1820,6 +1821,7 @@ impl Session {
             it.swatch_edits.clear();
             it.delivered_swatch_edits.clear();
             it.preview_paint = None;
+            it.preview_type = Default::default();
             it.color_mode_paints = None;
             it.deferred_color_mode = None;
             it.plane_placed = None;
