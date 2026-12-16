@@ -1664,7 +1664,8 @@ pub(super) fn art_image(
         doc = vectorcraft_engine::flatten_raster_effects(&doc).unwrap_or(doc);
         doc = vectorcraft_pdf::printed_document(&doc, &set).into_owned();
     }
-    graphics::region_image_overprints(&doc, area, ART_PX as u32, plate.is_some())
+    // The simulated composite keeps character flags for the renderer to darken, as printing does.
+    graphics::region_image_overprints(&doc, area, ART_PX as u32, plate.is_some() || simulate)
 }
 
 /// The ink of the plate the open dialog's preview picture shows; none for composite art.
