@@ -38,11 +38,10 @@ impl Spans {
     /// that [`open`] opens object by object in its art. Past [`MAX_SPANS`] parts, each object of
     /// `ids` is measured as one. The margins of the visual box without the strokes in symbols' art
     /// ([`scaling_box`]) scale with the strokes, and the rest stay. With `strokes` false, every
-    /// margin stays.
+    /// margin stays. A member is measured with the clip frames that the groups around it paint.
     pub(super) fn measure(d: &Document, ids: &[NodeId], frame: &OrientedBox, strokes: bool) -> Self {
         let (symbols, without, art) = (d.symbol_boxes(), d.symbol_boxes().without_art_strokes(), d.symbol_boxes().quick());
         let to_local = if frame.angle == 0.0 { Affine::IDENTITY } else { frame.to_doc().inverse() };
-        let measure = |n: &Node, s: &vectorcraft_doc::SymbolBoxes, visual: bool| n.transform_bounds_in(s, to_local, visual);
         // The box the strokes of the plain groups around `n` paint along it, square to `frame`
         // (`Node::painted_by_container`).
         let painted = |n: &Node, groups: &[&Appearance], s: &vectorcraft_doc::SymbolBoxes| {
@@ -69,9 +68,12 @@ impl Spans {
         for part in parts {
             let (g, v, vs) = match part {
                 Part::Object(n, groups) => {
-                    let Some(g) = measure(n, &symbols, false) else { continue };
-                    let v = craft_geom::union_opt(measure(n, &symbols, true), painted(n, &groups, &symbols)).unwrap_or(g);
-                    let vs = if strokes { craft_geom::union_opt(measure(n, &without, true), painted(n, &groups, &without)).unwrap_or(g) } else { g };
+                    let member_paint = groups.iter().any(|a| a.paints_members());
+                    let measure =
+                        |s: &vectorcraft_doc::SymbolBoxes, visual| n.transform_bounds_with_member_paint_in(s, to_local, visual, member_paint);
+                    let Some(g) = measure(&symbols, false) else { continue };
+                    let v = craft_geom::union_opt(measure(&symbols, true), painted(n, &groups, &symbols)).unwrap_or(g);
+                    let vs = if strokes { craft_geom::union_opt(measure(&without, true), painted(n, &groups, &without)).unwrap_or(g) } else { g };
                     (g, v, vs)
                 }
                 // Measured as the instance's own box measures its art (`Node::visual_bounds_with`):
@@ -183,7 +185,8 @@ enum Part<'a> {
 
 /// Adds the parts that [`Spans::measure`] measures `n` by to `parts`, `groups` being the
 /// appearances of the plain groups around it ([`Part::Object`]); hidden members and guides stop
-/// those groups' strokes. A plain group ([`opens`]) adds the parts of each member. A symbol
+/// those groups' strokes. A plain group ([`opens`]) adds the parts of each member, a clip frame
+/// that those groups paint included. A symbol
 /// instance without effects or an opacity mask of its own adds the objects of its art, with plain
 /// groups there opened too ([`Part::Art`]), when its symbol's art
 /// measures it, it is not in perspective, and its transform keeps the art square to the frame (a
@@ -198,13 +201,15 @@ fn open<'a>(
     parts: &mut Vec<Part<'a>>,
 ) -> bool {
     let groups = if n.visible && !n.is_guide() { groups } else { &[] };
-    if opens(n) && !n.all_group_members_hidden() {
+    let painted = groups.iter().any(|a| a.paints_members());
+    if opens(n) && !n.all_group_members_hidden(painted) {
         match &n.kind {
             NodeKind::Group { .. } => {
                 let mut groups = groups.to_vec();
                 groups.push(&n.appearance);
+                let painted = painted || n.appearance.paints_members();
                 // Only a selected root keeps the raw fallback for an all-hidden group.
-                return n.drawn_children().filter(|c| !c.all_group_members_hidden()).all(|c| open(c, &groups, d, symbols, to_local, parts));
+                return n.drawn_children().filter(|c| !c.adds_no_selection_bounds(painted)).all(|c| open(c, &groups, d, symbols, to_local, parts));
             }
             NodeKind::SymbolInstance { symbol, xf } => {
                 let xf = to_local * *xf;

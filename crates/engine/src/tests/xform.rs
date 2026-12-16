@@ -107,6 +107,116 @@ fn placing_an_svg_reports_the_size_without_display_none() {
     }
 }
 
+#[test]
+fn placed_svg_transform_box_leaves_out_a_clip_around_hidden_art() {
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300" viewBox="0 0 400 300">
+        <defs>
+            <clipPath id="window"><rect x="225" y="155" width="100" height="80"/></clipPath>
+            <clipPath id="inner"><rect x="230" y="160" width="60" height="50"/></clipPath>
+        </defs>
+        <rect x="10" y="10" width="10" height="20"/>
+        <g clip-path="url(#window)">
+            <g clip-path="url(#inner)"><rect x="240" y="170" width="30" height="40" style="display:none"/></g>
+        </g>
+    </svg>"#;
+    let params = json!({"name": "empty-clip.svg", "dataBase64": vectorcraft_format::base64_encode(svg)});
+    for preview in [false, true] {
+        let mut s = session();
+        s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": preview})).unwrap();
+        let placed = s.execute("file.place", &params).unwrap();
+        assert_eq!((placed["width"].as_f64(), placed["height"].as_f64()), (Some(10.0), Some(20.0)), "{placed}");
+        let id = NodeId(placed["ids"][0].as_u64().unwrap());
+        let (mut mark, mut clip) = (None, None);
+        s.doc().unwrap().doc.node(id).unwrap().walk(&mut |node| match node.kind {
+            NodeKind::Path { .. } if node.visible && mark.is_none() => mark = Some(node.id),
+            NodeKind::Group { clip: true, .. } if clip.is_none() => clip = Some(node.id),
+            _ => {}
+        });
+        let (mark, clip) = (mark.unwrap(), clip.unwrap());
+        let placed_box = s.transform_box(&[id]).unwrap().rect;
+        assert_eq!((placed_box.width(), placed_box.height()), (10.0, 20.0), "preview {preview}: the Transform box matches the placed size");
+        assert_eq!(placed_box, bounds(&s, mark), "preview {preview}");
+
+        s.execute("object.setBounds", &json!({"width": 20.0, "proportional": true})).unwrap();
+        let scaled = bounds(&s, mark);
+        assert!((scaled.width() - 20.0).abs() < 1e-6 && (scaled.height() - 40.0).abs() < 1e-6, "preview {preview}: {scaled:?}");
+
+        let frame = s.transform_box(&[clip]).unwrap().rect;
+        let near_frame = |r: Rect| (r.width() - 200.0).abs() < 1e-6 && (r.height() - 160.0).abs() < 1e-6;
+        assert!(near_frame(frame), "preview {preview}: a selected empty clip keeps its frame: {frame:?}");
+        let group = NodeId(s.execute("object.group", &json!({"ids": [clip.0]})).unwrap()["id"].as_u64().unwrap());
+        let group_box = s.transform_box(&[group]).unwrap().rect;
+        assert!(near_frame(group_box), "preview {preview}: a group holding only an empty clip keeps its frame: {group_box:?}");
+    }
+}
+
+#[test]
+fn preview_bounds_include_an_empty_clip_painted_by_its_group() {
+    let mut s = session();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+    let mark = rect(&mut s, 10.0, 10.0, 20.0, 30.0);
+    let art = rect(&mut s, 210.0, 40.0, 30.0, 30.0);
+    let mask = rect(&mut s, 200.0, 30.0, 60.0, 50.0);
+    let clip = NodeId(s.execute("object.clippingMask.make", &json!({"ids": [art.0, mask.0]})).unwrap()["id"].as_u64().unwrap());
+    let group = NodeId(s.execute("object.group", &json!({"ids": [mark.0, clip.0]})).unwrap()["id"].as_u64().unwrap());
+    s.execute("appearance.addStroke", &json!({"ids": [group.0]})).unwrap();
+    s.execute("appearance.setItem", &json!({"ids": [group.0], "index": 0, "color": "#000000", "weight": 4})).unwrap();
+    s.execute("stroke.set", &json!({"ids": [group.0], "join": "round"})).unwrap();
+    let shown = s.transform_box(&[group]).unwrap().rect;
+    assert!(shown.x1 > bounds(&s, clip).x1, "the group strokes the clipping frame: {shown:?}");
+
+    s.execute("object.hide", &json!({"ids": [art.0]})).unwrap();
+    assert_eq!(s.transform_box(&[group]).unwrap().rect, shown);
+    let width = shown.width() * 2.0;
+    s.execute("select.set", &json!({"ids": [group.0]})).unwrap();
+    s.execute("object.setBounds", &json!({"width": width, "proportional": true, "strokes": false})).unwrap();
+    let resized = s.transform_box(&[group]).unwrap().rect;
+    assert!((resized.width() - width).abs() < 1e-6, "the resized preview box is {resized:?}");
+}
+
+#[test]
+fn preview_bounds_include_a_clip_with_art_from_a_nested_group_stroke() {
+    let mut s = session();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+    let mark = rect(&mut s, 10.0, 10.0, 20.0, 30.0);
+    let art = rect(&mut s, 225.0, 55.0, 15.0, 15.0);
+    let inner_mask = rect(&mut s, 220.0, 50.0, 30.0, 30.0);
+    let inner = NodeId(s.execute("object.clippingMask.make", &json!({"ids": [art.0, inner_mask.0]})).unwrap()["id"].as_u64().unwrap());
+    let painted = NodeId(s.execute("object.group", &json!({"ids": [inner.0]})).unwrap()["id"].as_u64().unwrap());
+    s.execute("appearance.addStroke", &json!({"ids": [painted.0]})).unwrap();
+    s.execute("appearance.setItem", &json!({"ids": [painted.0], "index": 0, "color": "#000000", "weight": 4})).unwrap();
+    let outer_mask = rect(&mut s, 200.0, 30.0, 60.0, 70.0);
+    let outer = NodeId(s.execute("object.clippingMask.make", &json!({"ids": [painted.0, outer_mask.0]})).unwrap()["id"].as_u64().unwrap());
+    let group = NodeId(s.execute("object.group", &json!({"ids": [mark.0, outer.0]})).unwrap()["id"].as_u64().unwrap());
+    let expected = s.transform_box(&[group]).unwrap().rect;
+    let frame = bounds(&s, outer);
+    assert_eq!((expected.x1, expected.y1), (frame.x1, frame.y1), "the outer clip's frame sets the far edges: {expected:?}");
+
+    s.execute("object.hide", &json!({"ids": [art.0]})).unwrap();
+    assert_eq!(s.transform_box(&[group]).unwrap().rect, expected);
+}
+
+#[test]
+fn selecting_a_group_mask_keeps_its_overlap_bounds_after_hiding_its_art() {
+    let mut s = session();
+    let art = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let a = rect(&mut s, 10.0, 40.0, 50.0, 20.0);
+    let b = rect(&mut s, 40.0, 40.0, 50.0, 20.0);
+    let mask = NodeId(s.execute("object.group", &json!({"ids": [a.0, b.0]})).unwrap()["id"].as_u64().unwrap());
+    let clip = NodeId(s.execute("object.clippingMask.make", &json!({"ids": [art.0, mask.0]})).unwrap()["id"].as_u64().unwrap());
+    let wrapper = NodeId(s.execute("object.group", &json!({"ids": [clip.0]})).unwrap()["id"].as_u64().unwrap());
+    for preview in [false, true] {
+        s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": preview})).unwrap();
+        let shown = s.transform_box(&[clip]).unwrap().rect;
+        assert!(shown.width() < bounds(&s, mask).width(), "the mask clips to the overlap: {shown:?}");
+        assert_eq!(s.transform_box(&[wrapper]).unwrap().rect, shown, "preview {preview}: wrapper with visible art");
+        s.execute("object.hide", &json!({"ids": [art.0]})).unwrap();
+        assert_eq!(s.transform_box(&[clip]).unwrap().rect, shown, "preview {preview}");
+        assert_eq!(s.transform_box(&[wrapper]).unwrap().rect, shown, "preview {preview}: wrapper with hidden art");
+        s.execute("object.showAll", &json!({})).unwrap();
+    }
+}
+
 fn gesture(s: &mut Session, tool: &str, pts: &[(f64, f64)], mods: Mods) -> Vec<UiRequest> {
     let v = ViewInfo::default();
     s.select_tool(tool, v).unwrap();

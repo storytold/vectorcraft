@@ -290,6 +290,11 @@ impl Appearance {
     pub fn has_drawn_stroke(&self) -> bool {
         self.painted_strokes().any(|s| s.width > 0.0 && s.opacity > 0.0)
     }
+    /// Returns whether a container uses this appearance to paint its members' shapes.
+    pub fn paints_members(&self) -> bool {
+        self.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if f.visible && !f.paint.is_none()))
+            || self.painted_strokes().any(|s| s.width > 0.0)
+    }
     /// Largest distance the painted area can extend beyond any geometry (see
     /// [`StrokeLayer::reach`]); paths measure their own with [`Self::stroked_bounds`].
     pub fn outset(&self) -> f64 {
