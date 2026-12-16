@@ -665,6 +665,13 @@ impl Session {
     where
         R: Default,
     {
+        self.with_tool_cx_for(view, false, f)
+    }
+
+    fn with_tool_cx_for<R>(&mut self, view: ViewInfo, lender: bool, f: impl FnOnce(&mut dyn Tool, &ToolContext) -> R) -> R
+    where
+        R: Default,
+    {
         let Some(st) = self.active.and_then(|i| self.docs.get(i)) else { return R::default() };
         let (unit, stroke_unit) = (self.general_unit(), self.stroke_unit());
         let smart_guides = view.smart_guides && !view.pixel_preview;
@@ -776,13 +783,23 @@ impl Session {
             global_edit: st.global_edit.as_ref().map_or(&[], |g| g.members.as_slice()),
             interaction_doc: st.interaction.as_ref().map(|it| &*it.doc),
         };
-        let tool = &mut self.tool;
+        let tool = if lender {
+            let Some(tool) = &mut self.lender else { return R::default() };
+            tool
+        } else {
+            &mut self.tool
+        };
         match crate::guard::catch_panic(|| f(tool.as_mut(), &cx)) {
             Ok(r) => r,
             Err(msg) => {
                 // A bug in the tool: start it afresh and drop its half-done drag.
-                let id = self.tool.id();
-                self.tool = self.make_tool(id);
+                let id = tool.id();
+                let tool = self.make_tool(id);
+                if lender {
+                    self.lender = Some(tool);
+                } else {
+                    self.tool = tool;
+                }
                 let _ = self.cancel_interaction();
                 self.tool_panic = Some(EngineError::Internal { cmd: format!("tool `{id}`"), msg });
                 R::default()
@@ -2072,6 +2089,9 @@ impl Session {
     /// After `edit.undo` or `edit.redo` (`cmd`), the tool is told first, so the Type tool puts the
     /// caret where the step changed the text.
     pub(crate) fn after_command(&mut self, cmd: Option<&str>) {
+        if cmd == Some("select.none") {
+            self.notify_deselection();
+        }
         // A panel field's tentative text stays out of the Type tool's undo tracking while the selection stays the same.
         if self.field_preview_open() && self.active().is_some_and(|st| st.interaction.as_ref().is_some_and(|it| *it.selection == st.selection)) {
             return;
@@ -2085,8 +2105,6 @@ impl Session {
         }
         if let Some(cmd @ ("edit.undo" | "edit.redo")) = cmd {
             self.notify_text_tool(cmd);
-        } else if cmd == Some("select.none") {
-            self.notify_deselection();
         }
         let acts = self.with_tool_cx(self.last_view, |t, cx| t.after_command(cx));
         // The command itself succeeded: a failure here only leaves the edit as it was.
@@ -2097,8 +2115,13 @@ impl Session {
 
     /// Let the Curvature Circle tool reach the circles it drew after Deselect.
     pub(crate) fn notify_deselection(&mut self) {
-        if !self.in_tool_actions && self.tool.id() == vectorcraft_tools::curvature_circle::ID {
+        if self.in_tool_actions || self.previewing || self.in_interaction() {
+            return;
+        }
+        if self.tool.id() == vectorcraft_tools::curvature_circle::ID {
             self.with_tool_cx(self.last_view, |t, cx| t.notify(cx, "select.none"));
+        } else if self.lender.as_ref().is_some_and(|tool| tool.id() == vectorcraft_tools::curvature_circle::ID) {
+            self.with_tool_cx_for(self.last_view, true, |t, cx| t.notify(cx, "select.none"));
         }
     }
 

@@ -529,7 +529,7 @@ impl Session {
                 swatch_edits = crate::swatch_state::changes(&before, &st.doc, rename);
                 if st.interaction.is_none() {
                     let selection = match st.history.undo.last() {
-                        Some(l) if *l.selection == before_sel => l.selection.clone(),
+                        Some(l) if *l.selection == before_sel && l.selection.pen_endpoint.0 == before_sel.pen_endpoint.0 => l.selection.clone(),
                         _ => Arc::new(before_sel),
                     };
                     let baseline = Arc::as_ptr(&before);
@@ -705,14 +705,38 @@ impl Session {
     }
 
     /// Replay object picks through the live restoration filters, with any recorded new-art exemptions.
-    pub(crate) fn select_recorded_objects(&mut self, ids: Vec<NodeId>, new_art: std::collections::HashSet<NodeId>, type_paths: bool) -> Result<()> {
+    pub(crate) fn select_recorded_objects(
+        &mut self,
+        ids: Vec<NodeId>,
+        new_art: std::collections::HashSet<NodeId>,
+        type_paths: bool,
+        clear_missing: bool,
+    ) -> Result<()> {
         let st = self.doc()?;
         let (uid, before) = (st.uid, (!self.restoring_selection).then(|| st.selection.objects.clone()));
+        let requested = !ids.is_empty();
         let mut selection = Selection { new_art: Arc::new(new_art), ..Selection::default() };
         if type_paths {
             selection.set_type_paths(ids);
         } else {
             selection.set(ids);
+        }
+        if self.restoring_selection && !clear_missing && requested {
+            // Check the saved selection with its own locked-artboard exemptions.
+            let doc = if *st.doc.new_art.get() == *selection.new_art {
+                std::borrow::Cow::Borrowed(st.doc.as_ref())
+            } else {
+                let doc = Document::clone(&st.doc);
+                doc.new_art.set(selection.new_art.clone());
+                std::borrow::Cow::Owned(doc)
+            };
+            selection.deselect_uneditable(&doc);
+            selection.prune(&doc);
+            deselect_hidden(&self.menu, &doc, &mut selection);
+            if selection.objects.is_empty() {
+                let command = if type_paths { "select.typePath" } else { "select.set" };
+                return Err(cmd::bad(command, "none of the saved objects can be selected"));
+            }
         }
         self.restore_selection(uid, selection)?;
         if let Some(before) = before {
@@ -739,6 +763,9 @@ impl Session {
         let new_art = st.selection.new_art.clone();
         let record = if st.selection_record().is_some() { st.selection_record.take() } else { None };
         f(&st.doc, &mut st.selection);
+        if follow_layer {
+            st.selection.pen_endpoint.0 = None;
+        }
         // Objects this checked in the same document, kept in their order, with Lock Guides as it
         // was then and no art on a locked artboard to protect, need no check again: only the
         // objects after them are checked, by the rules `prune` and `deselect_hidden` apply to an
@@ -1427,8 +1454,7 @@ impl Session {
         r
     }
 
-    /// Keep the drawing and the commands applied to it. Restore the opening selection only when
-    /// those commands left the preview's selection alone.
+    /// Restore the opening selection unless a command changed or explicitly replaced the preview selection.
     fn restore_drawing_preview_selection(&mut self) -> Result<()> {
         if self.prefs.select_newly_drawn_objects {
             return Ok(());
@@ -1437,6 +1463,18 @@ impl Session {
         let Some(it) = st.interaction.as_ref().filter(|it| it.tool_joined && !it.preview_commands.is_empty() && !it.preview_selection_changed) else {
             return Ok(());
         };
+        if it.preview_commands.iter().any(|(id, params)| match id.as_str() {
+            "select.set" | "select.storedPath" | "select.none" | "select.all" | "select.allOnArtboard" => true,
+            "select.typePath" | "select.anchors" | "select.segments" => params["mode"].is_null() || params["mode"] == "set",
+            "select.anchorsMany" => {
+                params["mode"] == "set"
+                    || (params["mode"].is_null() && params["add"] != true)
+                    || (params["mode"] == "replace" && params["items"].as_array().is_some_and(|items| !items.is_empty()))
+            }
+            _ => false,
+        }) {
+            return Ok(());
+        }
         let Some((command, params)) = &it.preview else { return Ok(()) };
         if !crate::tooling::is_drawing_preview(command, params) {
             return Ok(());
@@ -1611,9 +1649,10 @@ impl Session {
         if self.depth == 0 {
             self.trim_histories();
         }
-        if self.tool.id() == vectorcraft_tools::curvature_circle::ID {
-            self.after_command(deselected.then_some("select.none"));
-        } else if changed && field_preview {
+        if deselected {
+            self.notify_deselection();
+        }
+        if self.tool.id() == vectorcraft_tools::curvature_circle::ID || (changed && field_preview) {
             self.after_command(None);
         }
         Ok(())
@@ -1878,11 +1917,12 @@ fn selection_steps(
 fn object_steps(selection: &Selection, doc: &Document) -> Vec<(String, Value)> {
     use serde_json::json;
     let layer_target = selection.target.filter(|&id| doc.node(id).is_some_and(|n| n.is_layer()));
+    let object_target = selection.target.filter(|&id| layer_target.is_none() && selection.objects == [id]);
     let json_refs = |refs: &mut dyn Iterator<Item = &(usize, usize)>| Value::Array(refs.map(|&(a, b)| json!([a, b])).collect());
     let mut steps = if !selection.slices.is_empty() {
         let slices: Vec<u64> = selection.slices.iter().map(|id| id.0).collect();
         vec![("object.slice.select".into(), json!({ "slices": slices }))]
-    } else if let Some(t) = selection.target.filter(|&id| layer_target.is_none() && selection.objects == [id]) {
+    } else if let Some(t) = object_target {
         vec![("layer.target".to_string(), json!({ "id": t.0 }))]
     } else if let Some(part) = &selection.symbol_part {
         vec![("symbol.instance.selectPart".into(), json!({ "id": part.instance.0, "path": part.path }))]
@@ -1891,7 +1931,10 @@ fn object_steps(selection: &Selection, doc: &Document) -> Vec<(String, Value)> {
     } else {
         let ids: Vec<u64> = selection.objects.iter().map(|id| id.0).collect();
         let command = if selection.is_type_paths() { "select.typePath" } else { "select.set" };
-        let mut steps = vec![(command.to_string(), json!({ "ids": ids }))];
+        vec![(command.to_string(), json!({ "ids": ids }))]
+    };
+    let selects_objects = steps.first().is_some_and(|(id, _)| matches!(id.as_str(), "select.set" | "select.typePath"));
+    if object_target.is_some() || selects_objects {
         let anchors: Vec<Value> = selection
             .objects
             .iter()
@@ -1903,6 +1946,8 @@ fn object_steps(selection: &Selection, doc: &Document) -> Vec<(String, Value)> {
         if !anchors.is_empty() {
             steps.push(("select.anchorsMany".into(), json!({ "items": anchors, "mode": "replace" })));
         }
+    }
+    if selects_objects {
         for (id, refs) in &selection.segments {
             let mut params = json!({ "id": id.0, "segments": json_refs(&mut refs.iter()), "mode": "add" });
             if let Some(endpoints) = cmd::select::recorded_segment_endpoints(doc, *id, refs) {
@@ -1910,8 +1955,7 @@ fn object_steps(selection: &Selection, doc: &Document) -> Vec<(String, Value)> {
             }
             steps.push(("select.segments".into(), params));
         }
-        steps
-    };
+    }
     if !selection.new_art.is_empty() {
         let mut new_art: Vec<_> = selection.new_art.iter().map(|id| id.0).collect();
         new_art.sort_unstable();

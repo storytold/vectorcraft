@@ -48,7 +48,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Objects",
             [],
             None,
-            "{ids: [id…]} all ids must be non-negative integers naming existing objects → {count, ids} (resulting selection)",
+            "{ids: [id…]} all ids must be non-negative integers naming existing objects. An explicit pick of a live drawing preview stays selected on release → {count, ids} (resulting selection)",
             has_doc,
             set
         ),
@@ -646,7 +646,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = selection_ids(s, p, "select.set")?;
     let new_art = if s.replaying() || s.batch_stash.is_some() { super::ids_param(p, RESTORED_NEW_ART, "select.set")? } else { None };
     if new_art.is_some() || s.restoring_selection {
-        s.select_recorded_objects(ids, new_art.unwrap_or_default().into_iter().collect(), false)?;
+        s.select_recorded_objects(ids, new_art.unwrap_or_default().into_iter().collect(), false, p[CLEAR_MISSING_SELECTION] == true)?;
     } else {
         s.select(|_, sel| sel.set(ids.iter().copied()))?;
     }
@@ -729,7 +729,7 @@ fn type_path(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(error);
     }
     if let Some(new_art) = new_art {
-        s.select_recorded_objects(ids, new_art, true)?;
+        s.select_recorded_objects(ids, new_art, true, p[CLEAR_MISSING_SELECTION] == true)?;
         return selection_result(s);
     }
     s.select(|_, sel| {

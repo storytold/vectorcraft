@@ -11544,8 +11544,9 @@ anchor, or where the circle would reach past the canvas, the pointer shows "Stra
 "Circle too large", and a click draws nothing. The pointer passes over the circles the tool drew until Deselect, a
 change to the selected objects that leaves none of those circles selected, a switch to another tool or document, or
 an edit, Undo or Redo outside the tool. With Select Newly Drawn Objects off, the pointer skips the circles while the
-same objects stay selected. Deselect makes them reachable even when the selection is already empty. In a preview,
-Deselect takes effect when the preview commits. Selecting a circle again leaves it reachable.
+same objects stay selected. Deselect makes them reachable even when the selection is already empty or the Curvature
+Circle tool has temporarily handed the gesture to Selection. In a preview, Deselect takes effect when the preview
+commits. Selecting a circle again leaves it reachable.
 
 Curvature Circle Tool Options (`tool.options {tool: "curvatureCircle"}`, or a double-click on the tool, dialog
 `curvatureCircleOptions`) sets the tool's options, which `tool.setOption {tool: "curvatureCircle", values}` also sets
@@ -12812,19 +12813,21 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   Pass `select: false` to restore the prior selection in the same undo step, with the current layer as the
   command left it. Objects the command removed (blobs it merged) leave that selection, and a path whose anchors the
   command changed comes back selected whole. An invalid `select` value returns an error and leaves the artwork
-  unchanged. `shape.drawTrail` restores the opening selection after the whole trail is drawn.
-  If a command edits a live drawing preview without changing its selection, releasing the drag keeps that edit
+  unchanged. `shape.drawTrail` restores the opening selection after the whole trail is drawn. For a new batch call,
+  parameter preflight checks the trail's shape steps before the first batch step runs.
+  If a paint or transform command leaves the preview selection alone, releasing the drag keeps that edit
   and restores eligible prior picks in the same undo step. Hidden or locked art stays out of the selection.
   Playback restores surviving picks using the document's current visibility and locks, including the exemption
   for newly drawn art still selected on a locked artboard. If none of the opening picks survive, the drawing
-  stays unselected. Playback restores recorded anchor picks by index and leaves additional anchors unselected.
+  stays unselected. Playback restores recorded anchor picks by index, including picks on an object targeted in the
+  Layers panel, and leaves additional anchors unselected.
   If a recorded segment has different endpoint indices or its subpath has a different anchor count, playback
   deselects that path, including its other anchor picks. A recorded point pick on an object that is no longer
   a path leaves that object unselected.
   A text frame that no longer has an eligible type path does not block restoration of the other frames.
-  When no recorded frame is eligible, the restoration before a document switch leaves the selection unchanged.
-  Automatic reselection keeps the current layer and
-  Layers row highlights. If the command changes the selection, its picks stay. An explicit change to the
+  When no recorded object or frame is eligible, the restoration before a document switch leaves the selection unchanged.
+  Automatic reselection keeps the current layer and Layers row highlights. An explicit replacement selection on the
+  preview stays selected when the drag ends, even if the command picked the same artwork. An explicit change to the
   new-art paints made during the preview survives automatic reselection on release and in Actions panel and
   script playback.
   When a document switch finishes a drawing or text edit, the recording saves the restored selection before
@@ -20382,7 +20385,7 @@ selection stay as they are. With the Pen active, `tool.select {tool: "pen"}` end
 and so do P and a click on the Pen's button. The path stays open, and the next click starts a new path. By default,
 a selected path stays selected, or its compound path becomes selected. With Select Newly Drawn Objects off,
 finishing a new path restores the prior selection if the selection has stayed with the path as the Pen placed its
-points.
+points. An explicitly selected endpoint keeps the new path selected.
 
 A blend's spine is the straight lines between its key centres until it is edited. `object.blend.info` lists it
 (`spine.anchors`, `keyAnchors`: the point each key sits on). `object.blend.spine.addAnchor {x, y}` adds a point where

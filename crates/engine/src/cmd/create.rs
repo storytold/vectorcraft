@@ -132,7 +132,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Draw Shape Trail",
             [],
             None,
-            "{label?, commands: [{command, params}]} draw a trail of basic shapes as one edit, retaining the opening selection (Rectangle, Ellipse, Polygon, Star or Line Segment commands; at most 129 steps). Draw Behind uses the normal stacking order while drawing each shape → {results: [each shape command's result]}",
+            "{label?, commands: [{command, params}]} draw a trail of basic shapes as one edit, retaining the opening selection (Rectangle, Ellipse, Polygon, Star or Line Segment commands; at most 129 steps). Parameter preflight checks each shape, including when the trail is a batch step. Draw Behind uses the normal stacking order while drawing each shape → {results: [each shape command's result]}",
             has_doc,
             super::fileio::draw_shape_trail
         ),

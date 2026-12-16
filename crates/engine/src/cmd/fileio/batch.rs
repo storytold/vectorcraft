@@ -50,22 +50,28 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// A trail is only the basic shape steps the Backtick gesture sends (copies plus the last shape).
 pub(crate) fn is_shape_trail(p: &Value) -> bool {
-    p["commands"].as_array().is_some_and(|commands| {
-        (1..=vectorcraft_tools::shape::MAX_COPIES + 1).contains(&commands.len())
-            && commands.iter().all(|step| step["command"].as_str().is_some_and(|id| crate::DRAWS_SHAPE.contains(&id)))
-    })
+    shape_trail_steps(p).is_some()
+}
+
+fn shape_trail_steps(p: &Value) -> Option<&[Value]> {
+    let commands = p["commands"].as_array()?;
+    ((1..=vectorcraft_tools::shape::MAX_COPIES + 1).contains(&commands.len())
+        && commands.iter().all(|step| step["command"].as_str().is_some_and(|id| crate::DRAWS_SHAPE.contains(&id))))
+    .then_some(commands.as_slice())
+}
+
+pub(crate) fn checked_shape_trail_steps(p: &Value) -> Result<&[Value]> {
+    shape_trail_steps(p).ok_or_else(|| bad("shape.drawTrail", "commands must be a nonempty trail of basic shape commands within the copy limit"))
 }
 
 /// Keep a trail as one recorded action, rather than flattening it into individually selected shapes.
 pub(crate) fn draw_shape_trail(s: &mut Session, p: &Value) -> Result<Value> {
-    if !is_shape_trail(p) {
-        return Err(bad("shape.drawTrail", "commands must be a nonempty trail of basic shape commands within the copy limit"));
-    }
+    let steps = checked_shape_trail_steps(p)?;
     if s.batch_stash.is_none() {
         return batch_impl(s, p, true);
     }
     // Playback can already be in a batch. Its rollback and undo step cover the trail as well.
-    let mut commands = p["commands"].as_array().cloned().unwrap_or_default();
+    let mut commands = steps.to_vec();
     let label = str_param(p, "label").unwrap_or("Draw Shape Trail");
     let results = run_steps(s, label, None, false, &mut commands, &mut vec![], true)?;
     Ok(json!({ "results": results }))
@@ -81,6 +87,11 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool) -> Result<
     let (no_files, require_save_path) = execution_options(p)?;
     for step in &cmds {
         execution_options(step)?;
+        if step["command"] == "shape.drawTrail" {
+            for child in checked_shape_trail_steps(&step["params"])? {
+                execution_options(child)?;
+            }
+        }
     }
     // What an error rolls back besides the documents: session-level state a step may change
     // (paint defaults, drawing mode, clipboard, the Untitled-N count, a begun undo group, the

@@ -208,6 +208,27 @@ fn a_shape_trail_rolls_back_if_a_step_is_not_a_valid_shape() {
 }
 
 #[test]
+fn batch_preflights_shape_trail_children_before_saving() {
+    let dir = vectorcraft_testkit::TempDir::new("batch-trail-preflight");
+    let path = dir.join("trail.vectorcraft");
+    let rectangle = json!({"command": "shape.rectangle", "params": {"x": 20, "y": 20, "width": 40, "height": 40}});
+    let mut unknown_param = rectangle.clone();
+    unknown_param["params"]["bogus"] = json!(true);
+    let mut invalid_option = rectangle;
+    invalid_option["standalonePaints"] = json!("invalid");
+    for (child, invalid_key) in [(unknown_param, "bogus"), (invalid_option, "standalonePaints")] {
+        let mut s = new_doc();
+        let batch = json!({"commands": [
+            {"command": "file.saveAs", "params": {"path": path, "modified": 2_000_000_100}},
+            {"command": "shape.drawTrail", "params": {"commands": [child]}}
+        ]});
+        let error = s.execute("command.batch", &batch).unwrap_err().to_string();
+        assert!(error.contains(invalid_key), "{error}");
+        assert!(!path.exists());
+    }
+}
+
+#[test]
 fn a_failed_shape_trail_rolls_back_the_enclosing_batch() {
     let (mut s, seed) = seeded(true);
     s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
@@ -582,6 +603,25 @@ fn releasing_a_rectangle_drag_keeps_a_command_run_on_its_preview() {
 }
 
 #[test]
+fn releasing_a_rectangle_drag_keeps_an_explicit_pick_of_its_preview() {
+    let (mut s, _) = seeded(false);
+    let start = s.journal.len();
+    let drawn = rectangle_drag_in_a_panel_preview(&mut s);
+    let before = s.doc().unwrap().selection.clone();
+    assert_eq!(before.objects, [drawn]);
+    s.execute("select.set", &json!({"ids": [drawn.0]})).unwrap();
+    assert_eq!(s.doc().unwrap().selection, before);
+    gesture(&mut s, NONE, &[(PointerKind::Up, 200.0, 180.0)]);
+    assert_eq!(selected(&s), [drawn]);
+
+    let (mut replay, _) = seeded(false);
+    for (cmd, params) in s.journal_for_action(start) {
+        replay.replay(&cmd, &params).unwrap();
+    }
+    assert_eq!(selected(&replay), [drawn]);
+}
+
+#[test]
 fn releasing_a_rectangle_drag_leaves_hidden_or_locked_opening_art_unselected() {
     for (ancestor, locked) in [(false, false), (false, true), (true, false), (true, true)] {
         let (mut s, seed) = seeded(false);
@@ -598,6 +638,28 @@ fn releasing_a_rectangle_drag_leaves_hidden_or_locked_opening_art_unselected() {
         assert!(selected(&s).is_empty(), "{props}");
         assert_eq!(s.doc().unwrap().selection.target, Some(layer));
     }
+}
+
+#[test]
+fn replay_of_a_rectangle_drag_keeps_anchor_picks_on_an_object_target() {
+    let (mut s, seed) = seeded(false);
+    s.execute("layer.target", &json!({"id": seed.0})).unwrap();
+    s.execute("select.anchorsMany", &json!({"items": [{"id": seed.0, "anchors": [[0, 0]]}], "mode": "replace"})).unwrap();
+    let opening = s.doc().unwrap().selection.clone();
+    assert_eq!(opening.target, Some(seed));
+    assert_eq!(opening.anchors[&seed], std::collections::BTreeSet::from([(0, 0)]));
+
+    let start = s.journal.len();
+    rectangle_drag_in_a_panel_preview(&mut s);
+    s.execute("paint.setFill", &json!({"color": "#c03020"})).unwrap();
+    gesture(&mut s, NONE, &[(PointerKind::Up, 200.0, 180.0)]);
+    assert_eq!(s.doc().unwrap().selection, opening);
+
+    let (mut replay, _) = seeded(false);
+    for (cmd, params) in s.journal_for_action(start) {
+        replay.replay(&cmd, &params).unwrap();
+    }
+    assert_eq!(replay.doc().unwrap().selection, opening);
 }
 
 #[test]
@@ -1270,6 +1332,33 @@ fn deselect_makes_curvature_circles_reachable_with_an_empty_selection() {
 }
 
 #[test]
+fn deselect_reaches_curvature_circle_while_selection_is_lent() {
+    use PointerKind::{Down, Move, Up};
+    let mut s = new_doc();
+    s.execute("prefs.set", &json!({"key": "selectNewlyDrawnObjects", "value": false})).unwrap();
+    s.execute("shape.ellipse", &json!({"x": 100, "y": 100, "width": 200, "height": 200, "select": false})).unwrap();
+    s.select_tool("curvatureCircle", view()).unwrap();
+    gesture(&mut s, Mods { shift: true, ..NONE }, &[(Move, 301.0, 200.0), (Down, 301.0, 200.0), (Up, 301.0, 200.0)]);
+    assert_eq!(objects(&s), 2);
+    let circle = newest(&s);
+    assert!(selected(&s).is_empty());
+
+    let cmd = Mods { cmd: true, ..NONE };
+    gesture(&mut s, cmd, &[(Down, 395.0, 395.0)]);
+    assert_eq!(s.tool_id(), "selection");
+    s.execute("select.none", &json!({})).unwrap();
+    gesture(&mut s, cmd, &[(Up, 395.0, 395.0)]);
+    assert_eq!(s.tool_id(), "curvatureCircle");
+    assert!(selected(&s).is_empty());
+
+    gesture(&mut s, NONE, &[(Move, 301.0, 220.0), (Down, 301.0, 220.0), (Up, 301.0, 220.0)]);
+    assert_eq!(objects(&s), 3);
+    let (command, params) = s.journal.last().unwrap();
+    assert_eq!(command, "shape.curvatureCircle");
+    assert_eq!(params["id"], json!(circle.0));
+}
+
+#[test]
 fn only_a_kept_deselect_preview_makes_curvature_circles_reachable() {
     use PointerKind::{Down, Move, Up};
     let mut s = new_doc();
@@ -1647,6 +1736,28 @@ fn finishing_a_new_pen_path_keeps_explicit_anchor_and_segment_picks() {
         s.tool_key(ToolKey::Escape, NONE, view()).unwrap();
 
         assert_eq!(s.doc().unwrap().selection, selection);
+    }
+}
+
+#[test]
+fn finishing_a_new_pen_path_keeps_an_explicit_pick_of_its_endpoint() {
+    for (command, deselect) in [("select.anchors", true), ("select.anchorsMany", false)] {
+        let (mut s, _) = seeded(false);
+        s.select_tool("pen", view()).unwrap();
+        pen_clicks(&mut s, &[(100.0, 100.0), (200.0, 100.0)]);
+        let path = newest(&s);
+        if deselect {
+            s.execute("select.none", &json!({})).unwrap();
+        }
+        let item = json!({"id": path.0, "anchors": [[0, 1]]});
+        let params = if command == "select.anchors" { item } else { json!({"items": [item]}) };
+        s.execute(command, &params).unwrap();
+        let explicit = s.doc().unwrap().selection.clone();
+        assert_eq!(explicit.objects, [path]);
+        assert_eq!(explicit.anchors[&path], std::collections::BTreeSet::from([(0, 1)]));
+
+        s.tool_key(ToolKey::Escape, NONE, view()).unwrap();
+        assert_eq!(s.doc().unwrap().selection, explicit);
     }
 }
 
@@ -2065,6 +2176,37 @@ fn a_recorded_batch_switch_skips_missing_restoration_targets() {
             if cmd == "command.batch" {
                 assert_eq!(result["results"][0]["skipped"], true);
                 assert_eq!(result["results"].as_array().unwrap().len(), 2);
+            }
+        }
+        assert_eq!(replay.active_index(), Some(1));
+        assert_eq!(replay.documents()[0].selection.objects, [other]);
+    }
+}
+
+#[test]
+fn a_recorded_switch_skips_a_locked_restoration_target() {
+    for batch in [false, true] {
+        let (mut recorded, seed) = seeded_two_documents(false);
+        recorded.select_tool("pen", view()).unwrap();
+        pen_clicks(&mut recorded, &[(100.0, 100.0), (200.0, 150.0)]);
+        let start = recorded.journal.len();
+        let activate = json!({"command": "document.activate", "params": {"index": 1}});
+        if batch {
+            recorded.execute("command.batch", &json!({"commands": [activate]})).unwrap();
+        } else {
+            recorded.execute("document.activate", &activate["params"]).unwrap();
+        }
+        assert_eq!(recorded.documents()[0].selection.objects, [seed]);
+
+        let (mut replay, _) = seeded_two_documents(true);
+        replay.execute("layer.setProps", &json!({"id": seed.0, "locked": true})).unwrap();
+        replay.execute("shape.rectangle", &json!({"x": 60, "y": 20, "width": 30, "height": 25})).unwrap();
+        let other = newest(&replay);
+        assert_eq!(selected(&replay), [other]);
+        for (cmd, params) in recorded.journal_for_action(start) {
+            let result = replay.replay(&cmd, &params).unwrap();
+            if cmd == "command.batch" {
+                assert_eq!(result["results"][0]["skipped"], true);
             }
         }
         assert_eq!(replay.active_index(), Some(1));

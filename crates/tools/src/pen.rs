@@ -207,9 +207,10 @@ fn last_anchor(cx: &ToolContext, id: NodeId, subpath: Option<usize>) -> Option<(
     Some((si, ai))
 }
 
-/// Appending selects the last anchor. Creating the path selects it whole.
+/// Return the endpoint if the Pen selected it when appending an anchor.
 fn appended_anchor(cx: &ToolContext, id: NodeId, subpath: Option<usize>) -> Option<AnchorRef> {
-    last_anchor(cx, id, subpath).filter(|&(_, ai)| ai > 0)
+    let (path, anchor) = cx.selection.pen_endpoint.0?;
+    (path == id && Some(anchor) == last_anchor(cx, id, subpath)).then_some(anchor)
 }
 
 /// Alt held over a handle end, an anchor or a segment of a selected path (or of one inside a
@@ -494,7 +495,7 @@ impl Tool for PenTool {
                     // Closing finishes the path.
                     if let (Some(before), Some(id), Some(selection)) = (self.before.take(), place.path, selection.as_ref()) {
                         let at_press = ToolContext { selection, ..*cx };
-                        out.extend(crate::reselect_after_drawing(&at_press, before, id, appended_anchor(cx, id, place.subpath)));
+                        out.extend(crate::reselect_after_drawing(&at_press, before, id, appended_anchor(&at_press, id, place.subpath)));
                     }
                 }
                 out
@@ -560,7 +561,7 @@ impl Tool for PenTool {
                 Some(Action::Reselect(Box::new(before)))
             } else {
                 let at_press = ToolContext { selection: closing_selection.as_ref().unwrap_or(cx.selection), ..*cx };
-                path.and_then(|id| crate::reselect_after_drawing(&at_press, before, id, appended_anchor(cx, id, subpath)))
+                path.and_then(|id| crate::reselect_after_drawing(&at_press, before, id, appended_anchor(&at_press, id, subpath)))
             }
         });
         if let Some(reselect) = reselect {
