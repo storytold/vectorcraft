@@ -20,9 +20,10 @@ use vectorcraft_engine::WindowView;
 /// the background-work progress and last the message, so a narrow bar elides the message before anything else.
 pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     let held = crate::canvas::held_mods(ui.ctx());
-    let path_metrics = (app.ui.status_bar_show == StatusBarShow::SelectionPathMetrics).then(|| crate::panels::doc_info::status_bar_path_metrics(app));
-    let path_metrics = path_metrics.flatten();
-    let (info, next) = info_text(app, &held, path_metrics.as_deref());
+    if app.ui.status_bar_show == StatusBarShow::SelectionPathMetrics {
+        let _ = crate::panels::doc_info::status_bar_path_metrics(app);
+    }
+    let (info, next) = info_text(app, &held);
     if let Some(secs) = next {
         ui.ctx().request_repaint_after(std::time::Duration::from_secs(secs));
     }
@@ -556,10 +557,26 @@ mod tests {
         panel.app().run("select.set", &json!({"ids": [rect["id"].clone()]})).unwrap();
         panel.frame();
         let texts = panel.texts();
-        assert!(texts.iter().any(|(text, _)| text.contains("Path Length:") && text.contains("Path Area:")), "{texts:?}");
-        let cached = crate::panels::doc_info::status_bar_path_metrics(panel.app_mut()).unwrap();
-        let repeated = crate::panels::doc_info::status_bar_path_metrics(panel.app_mut()).unwrap();
+        let metrics = texts.iter().find(|(text, _)| text.contains("Path Length:") && text.contains("Path Area:")).map(|(text, _)| text);
+        assert!(metrics.is_some_and(|text| !text.contains("Path Area: –")), "a closed path has a measurable area: {texts:?}");
+        let cached = panel.app().canvas.status_bar_path_info.as_ref().unwrap().1.clone();
+        panel.frame();
+        let repeated = panel.app().canvas.status_bar_path_info.as_ref().unwrap().1.clone();
         assert!(std::sync::Arc::ptr_eq(&cached, &repeated), "an unchanged document and selection reuse the metrics");
+
+        let line = panel.app().run("shape.line", json!({"x1": 0, "y1": 0, "x2": 30, "y2": 0})).unwrap();
+        panel.app().run("select.set", &json!({"ids": [line["id"].clone()]})).unwrap();
+        panel.frame();
+        let texts = panel.texts();
+        assert!(
+            texts.iter().any(|(text, _)| text.contains("Path Length:") && text.contains("Path Area: –")),
+            "open path has no enclosed area: {texts:?}"
+        );
+
+        let text = panel.app().run("text.create", json!({"x": 0, "y": 20, "text": "Label"})).unwrap();
+        panel.app().run("select.set", &json!({"ids": [text["id"].clone()]})).unwrap();
+        panel.frame();
+        assert!(panel.texts().iter().any(|(text, _)| text == "No selected paths"));
     }
 
     /// Frames that change nothing the trailing readouts show replay the pointer readout, the timings and the snapping
@@ -1003,7 +1020,7 @@ pub fn set_status_bar_show(app: &mut VectorcraftApp, p: &serde_json::Value) -> R
 /// The info field's text for the choice in the Show menu, and for Date and Time the seconds until
 /// the minute it shows ends (when the bar draws again). Current Tool names the selection tool Cmd
 /// lends while it is held (`held`).
-pub(super) fn info_text(app: &VectorcraftApp, held: &vectorcraft_tools::Mods, path_metrics: Option<&serde_json::Value>) -> (String, Option<u64>) {
+pub(super) fn info_text(app: &VectorcraftApp, held: &vectorcraft_tools::Mods) -> (String, Option<u64>) {
     let st = app.session.active();
     match app.ui.status_bar_show {
         StatusBarShow::CurrentTool => {
@@ -1040,15 +1057,30 @@ pub(super) fn info_text(app: &VectorcraftApp, held: &vectorcraft_tools::Mods, pa
             if st.selection.objects.is_empty() {
                 return (tl!("No artwork selected").to_string(), None);
             }
-            let Some(metrics) = path_metrics else {
+            let Some(metrics) = cached_selection_path_metrics(app) else {
                 return (tl!("Path metrics unavailable").to_string(), None);
             };
+            let paths = metrics["objects"]["paths"].as_u64().unwrap_or(0).saturating_add(metrics["objects"]["compoundPaths"].as_u64().unwrap_or(0));
+            if paths == 0 {
+                return (tl!("No selected paths").to_string(), None);
+            }
             let unit = app.session.general_unit();
             let length = unit.format(metrics["pathLength"].as_f64().unwrap_or(0.0));
-            let area = unit.format_area(metrics["pathArea"].as_f64().unwrap_or(0.0));
+            let area = metrics["pathArea"].as_f64().filter(|area| *area > 0.0).map(|area| unit.format_area(area)).unwrap_or_else(|| "–".into());
             (format!("{}: {length}  {}: {area}", tl!("Path Length"), tl!("Path Area")), None)
         }
     }
+}
+
+/// Reads only the opt-in cache for the active document and exact selection. The status bar fills
+/// it before drawing; direct callers never trigger document traversal from this read-only helper.
+fn cached_selection_path_metrics(app: &VectorcraftApp) -> Option<&serde_json::Value> {
+    let st = app.session.active()?;
+    if st.selection.objects.is_empty() {
+        return None;
+    }
+    let ((uid, revision, selection), info) = app.canvas.status_bar_path_info.as_ref()?;
+    (*uid == st.uid && *revision == st.revision && selection.iter().copied().eq(st.selection.objects.iter().copied())).then_some(info.as_ref())
 }
 
 /// The profile `doc`'s colors use for its color mode, as the context it draws through has it

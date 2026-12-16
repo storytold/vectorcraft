@@ -161,14 +161,19 @@ pub(crate) fn info(app: &mut VectorcraftApp) -> Option<Arc<Value>> {
 /// the Document Info panel: its category and scope choices must not evict or trigger this value.
 pub(crate) fn status_bar_path_metrics(app: &mut VectorcraftApp) -> Option<Arc<Value>> {
     let st = app.session.active()?;
-    let selection = format!("{:?}", st.selection.objects);
-    let key = (st.uid, st.revision, selection);
+    if st.selection.objects.is_empty() {
+        return None;
+    }
     if let Some((cached, info)) = &app.canvas.status_bar_path_info
-        && *cached == key
+        && cached.0 == st.uid
+        && cached.1 == st.revision
+        && cached.2.iter().copied().eq(st.selection.objects.iter().copied())
     {
         return Some(Arc::clone(info));
     }
-    let info = Arc::new(app.session.execute("document.info", &json!({ "selectionOnly": true, "pathArea": true })).ok()?);
+    let selection = st.selection.objects.iter().copied().collect();
+    let key = (st.uid, st.revision, selection);
+    let info = Arc::new(app.session.execute("document.info", &json!({ "selectionOnly": true, "category": "objects", "pathArea": true })).ok()?);
     app.canvas.status_bar_path_info = Some((key, Arc::clone(&info)));
     Some(info)
 }

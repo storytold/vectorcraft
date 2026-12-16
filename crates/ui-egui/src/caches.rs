@@ -313,7 +313,7 @@ pub struct CanvasCache {
     /// The Document Info panel's values, for (document uid, revision, selection only, options).
     pub doc_info: Option<DocInfoCache>,
     /// The selection's path metrics shown in the status bar, for (document uid, revision, selection).
-    pub(crate) status_bar_path_info: Option<((u64, u64, String), Arc<Value>)>,
+    pub(crate) status_bar_path_info: Option<((u64, u64, Vec<NodeId>), Arc<Value>)>,
     /// The Variables panel's rows, for the panel's key.
     pub(crate) variable_rows: Option<(crate::panels::variables::RowsKey, Rc<crate::panels::variables::Rows>)>,
     /// The Map Art surfaces of the 3D dialog's object.
