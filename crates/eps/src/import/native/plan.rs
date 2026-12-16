@@ -187,7 +187,8 @@ pub(super) fn made_only(
         rest = shown.iter().filter(|o| !o.iter().any(|n| taken.contains(&n.id))).cloned().collect();
         &rest
     };
-    match see_page_type(infos, &mut content, untaken) {
+    let shares = threaded_shares(infos, &content);
+    match see_page_type(&mut content, untaken, Some(&shares)) {
         Some(0) => {}
         Some(_) => warn.push(PAGE_TYPE_LEFT_OUT.into()),
         None => note_unchecked(warn),
@@ -415,24 +416,29 @@ fn made_content(infos: &[SlotInfo], made: Vec<Option<Made>>, laid: bool) -> Vec<
 /// it, as far as strokes round type reach) as type the page draws. How many of the page's text
 /// objects no made type takes, shown or not: none that holds a piece of the object has its words
 /// ([`spelling`]). Made type in a frame of a story threaded through several has the words that frame
-/// shows ([`threaded_shares`]), as many times as it spells them ([`Takes`]). Past `MAX_PAIRS`
-/// comparisons nothing is marked or counted (`None`).
+/// shows (`shares`, from [`threaded_shares`]), as many times as it spells them ([`Takes`]). Past
+/// `MAX_PAIRS` comparisons nothing is marked or counted (`None`). Without `shares` no words are
+/// matched: the made type is marked all the same, and the count is only of the objects no made type
+/// holds.
 ///
 /// The page can draw two text objects as one word: a word and a letter set apart from it (a swash
 /// "h" after "Spirit") come out of the page as one piece, "Spirith", that neither spells. A word
 /// left that is the last word of one text object holding the piece joined to the first word of
 /// another that holds it and draws after it, along the first one's lines, is theirs
 /// ([`joined_by_two`]).
-fn see_page_type(infos: &[SlotInfo], content: &mut [Content], shown: &[Vec<Arc<Node>>]) -> Option<usize> {
+fn see_page_type(content: &mut [Content], shown: &[Vec<Arc<Node>>], shares: Option<&std::collections::HashMap<usize, String>>) -> Option<usize> {
     let texts = |o: &[Arc<Node>]| o.iter().filter_map(|n| if let NodeKind::Text(_) = &n.kind { Some(n.clone()) } else { None }).collect::<Vec<_>>();
     // Each object's pieces of type, and the words of them that no made type holding it has yet,
     // each with where it is.
-    let mut objects: Vec<(Vec<Rect>, Placed, bool)> =
-        shown.iter().map(|o| (texts(o).iter().filter_map(|n| n.visual_bounds()).collect(), placed_words(o), false)).collect();
+    let mut objects: Vec<(Vec<Rect>, Placed, bool)> = shown
+        .iter()
+        .map(|o| (texts(o).iter().filter_map(|n| n.visual_bounds()).collect(), if shares.is_some() { placed_words(o) } else { vec![] }, false))
+        .collect();
     let pieces: usize = objects.iter().map(|o| o.0.len()).sum();
     let mut budget = MAX_PAIRS.checked_sub(content.len().checked_mul(pieces)?)?;
     let holds = |drawn: Rect, r: &Rect| drawn.inflate(OUTLINE_REACH, OUTLINE_REACH).intersect(*r).area() >= 0.5 * r.area().max(1e-9);
-    let shares = threaded_shares(infos, content);
+    let no_shares = std::collections::HashMap::new();
+    let shares = shares.unwrap_or(&no_shares);
     // The made type holding each object, in order: where it draws and its words.
     let mut holders: Vec<Vec<Arc<Holder>>> = vec![vec![]; objects.len()];
     let mut seen_slots = Vec::new();
@@ -559,6 +565,8 @@ impl Takes {
 /// whose type isn't made, or that a look draws, or two slots of one frame, isn't flowed: each of its
 /// frames has its own text.
 fn threaded_shares(infos: &[SlotInfo], content: &[Content]) -> std::collections::HashMap<usize, String> {
+    #[cfg(test)]
+    tests::FLOWS.with(|n| n.set(n.get() + 1));
     // Each story's frames and slots, in frame order.
     let mut stories: std::collections::BTreeMap<u32, Vec<(usize, usize)>> = Default::default();
     for (slot, info) in infos.iter().enumerate() {
@@ -748,7 +756,8 @@ pub(super) fn plan(
         note_unchecked(warn);
     }
     // The page's type that no made type takes is the spare type below.
-    let _ = see_page_type(infos, &mut content, shown);
+    // Only the marking is used: the words aren't matched, nor threaded stories flowed for them.
+    let _ = see_page_type(&mut content, shown, None);
     for (k, c) in content.iter_mut().enumerate() {
         if let (Content::Page(parts), Some(Some(l))) = (c, lines.get(k)) {
             join_pieces(parts, l);
@@ -865,6 +874,11 @@ fn fill_hidden(infos: &[SlotInfo], stories: &[Option<Arc<Story>>], content: &mut
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// How many times [`threaded_shares`] ran on this test's thread.
+        pub(super) static FLOWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
     use vectorcraft_doc::{CharStyle, TextObject};
 
     fn text(id: u64, s: &str) -> Node {
@@ -933,7 +947,38 @@ mod tests {
                     .collect()
             })
             .collect();
-        see_page_type(&infos, &mut content, &shown)
+        let shares = threaded_shares(&infos, &content);
+        see_page_type(&mut content, &shown, Some(&shares))
+    }
+
+    /// `plan` marks the made type the page draws without flowing threaded stories, whose words it
+    /// doesn't match: a story in two frames, each holding the page's type, is marked in both, and
+    /// [`threaded_shares`] doesn't run. `made_only`, which counts the page's type, does run it.
+    #[test]
+    fn plan_marks_threaded_type_without_flowing_its_stories() {
+        let frame = |id: u64, s: &str, r: Rect| {
+            let mut t = TextObject::point(Point::ZERO, s, CharStyle { size: 12.0, ..CharStyle::default() });
+            t.xf = Affine::IDENTITY;
+            t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(r) };
+            Some((Box::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t)))), Some(r)))
+        };
+        let (first, second) = (Rect::new(0.0, 0.0, 400.0, 100.0), Rect::new(0.0, 200.0, 400.0, 300.0));
+        let infos: Vec<SlotInfo> =
+            (0..2).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
+        let page = |id: u64, s: &str, y: f64| {
+            let mut piece = text(id, s);
+            let NodeKind::Text(t) = &mut piece.kind else { panic!("type") };
+            t.xf = Affine::translate((20.0, y));
+            vec![Arc::new(piece)]
+        };
+        let shown = [page(10, "ONE", 50.0), page(11, "TWO", 250.0)];
+        let seen = |content: &[Content]| content.iter().map(|c| matches!(c, Content::Made(_, _, true))).collect::<Vec<_>>();
+        FLOWS.with(|n| n.set(0));
+        let content =
+            plan(&infos, &[None], vec![frame(1, "ONE TWO", first), frame(2, "", second)], None, Affine::IDENTITY, [&shown, &[]], &mut vec![]);
+        assert_eq!((seen(&content), FLOWS.with(std::cell::Cell::get)), (vec![true, true], 0));
+        let content = made_only(&infos, &[None], vec![frame(1, "ONE TWO", first), frame(2, "", second)], [&shown, &[]], &mut vec![]);
+        assert_eq!((seen(&content), FLOWS.with(std::cell::Cell::get)), (vec![true, true], 1));
     }
 
     /// A threaded frame takes a word of the page as many times as it shows it: the page's "TWO" in
