@@ -446,7 +446,8 @@ fn made_content(infos: &[SlotInfo], made: Vec<Option<Made>>, laid: bool) -> Vec<
 /// objects no made type takes, shown or not: none that holds a piece of the object has its words
 /// ([`spelling`]). Made type in a frame of a story threaded through several (`count`: the slots)
 /// has the words that frame shows ([`threaded_shares`]), as many times as it spells them
-/// ([`Takes`]). Past `MAX_PAIRS` comparisons nothing is marked or counted (`None`). Without `count`
+/// ([`Takes`]). Past `MAX_PAIRS` comparisons, the characters of the page's type laid out for that
+/// ([`lay_out_words`]) among them, nothing is marked or counted (`None`). Without `count`
 /// no words are matched and no story is flowed: the made type is marked all the same, and the count
 /// is only of the objects no made type holds.
 ///
@@ -495,6 +496,9 @@ fn see_page_type(content: &mut [Content], shown: &[Vec<Arc<Node>>], count: Optio
                 match &mut takes {
                     Some(takes) => {
                         if !*laid {
+                            // Laying out the object's type costs a search per character.
+                            let text: usize = o.iter().map(|n| if let NodeKind::Text(t) = &n.kind { t.plain_text().len() } else { 0 }).sum();
+                            budget = budget.checked_sub(text)?;
                             lay_out_words(o, words);
                             *laid = true;
                         }
@@ -581,7 +585,9 @@ impl Takes {
         };
         // Whole steps of `v`, kept far from where adding one would overflow (NaN is 0).
         let steps = |v: f64, step: f64| (v / step).round().clamp(-1e15, 1e15) as i64;
-        let place = at.start.map(|p| (steps(p.x, SAME_PLACE), steps(p.y, SAME_PLACE), at.look.map(|v| steps(v, 0.01))));
+        // A start that isn't a point on the page isn't known.
+        let start = at.start.filter(|p| p.x.is_finite() && p.y.is_finite());
+        let place = start.map(|p| (steps(p.x, SAME_PLACE), steps(p.y, SAME_PLACE), at.look.map(|v| steps(v, 0.01))));
         // The place's cell, and those round it: copies a cell apart are at one place too.
         if let Some((cx, cy, look)) = place
             && (-1..=1).any(|dx| (-1..=1).any(|dy| taken.places.contains(&(cx + dx, cy + dy, look))))
@@ -925,7 +931,7 @@ mod tests {
         /// How many times [`threaded_shares`] ran on this test's thread.
         pub(super) static FLOWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
-    use vectorcraft_doc::{CharStyle, TextObject};
+    use vectorcraft_doc::{CharStyle, TextObject, TextRun};
 
     fn text(id: u64, s: &str) -> Node {
         let style = CharStyle { size: 12.0, ..CharStyle::default() };
@@ -968,16 +974,6 @@ mod tests {
 
     /// [`left_out_of_a_thread`] with each piece of type drawn by its matrix.
     fn left_out_of_a_thread_drawn(share: &str, objects: &[&[(&str, Affine)]]) -> Option<usize> {
-        let frame = |id: u64, s: &str, r: Rect| {
-            let mut t = TextObject::point(Point::ZERO, s, CharStyle { size: 12.0, ..CharStyle::default() });
-            t.xf = Affine::IDENTITY;
-            t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(r) };
-            Content::Made(Box::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t)))), Some(r), false)
-        };
-        let (first, second) = (Rect::new(0.0, 0.0, 400.0, 100.0), Rect::new(0.0, 200.0, 400.0, 300.0));
-        let mut content = vec![frame(1, share, first), frame(2, "", second)];
-        let infos: Vec<SlotInfo> =
-            (0..2).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
         let mut id = 10;
         let shown: Vec<Vec<Arc<Node>>> = objects
             .iter()
@@ -993,7 +989,46 @@ mod tests {
                     .collect()
             })
             .collect();
-        see_page_type(&mut content, &shown, Some(&infos))
+        left_out_of_a_thread_nodes(share, &shown)
+    }
+
+    /// [`left_out_of_a_thread`] with the page's text objects as they are.
+    fn left_out_of_a_thread_nodes(share: &str, shown: &[Vec<Arc<Node>>]) -> Option<usize> {
+        let frame = |id: u64, s: &str, r: Rect| {
+            let mut t = TextObject::point(Point::ZERO, s, CharStyle { size: 12.0, ..CharStyle::default() });
+            t.xf = Affine::IDENTITY;
+            t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(r) };
+            Content::Made(Box::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t)))), Some(r), false)
+        };
+        let (first, second) = (Rect::new(0.0, 0.0, 400.0, 100.0), Rect::new(0.0, 200.0, 400.0, 300.0));
+        let mut content = vec![frame(1, share, first), frame(2, "", second)];
+        let infos: Vec<SlotInfo> =
+            (0..2).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
+        see_page_type(&mut content, shown, Some(&infos))
+    }
+
+    /// A word in a later run of a piece of type starts where that run's glyphs put it: "ONE " then
+    /// "TWO" spaced wide, as one piece, and the stroke's "TWO" on its own where the wide "TWO" starts,
+    /// are one copy; where "TWO" would start without the spacing, another.
+    #[test]
+    fn a_word_in_a_later_run_starts_where_that_run_puts_it() {
+        let style = CharStyle { size: 12.0, ..CharStyle::default() };
+        let piece = |id: u64, runs: Vec<TextRun>, x: f64| {
+            let mut t = TextObject::point(Point::ZERO, "", style.clone());
+            t.runs = runs;
+            t.xf = Affine::translate((20.0 + x, 50.0));
+            Arc::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t))))
+        };
+        let wide = CharStyle { tracking: 400.0, ..style.clone() };
+        let whole = piece(11, vec![TextRun::new("ONE ", wide.clone()), TextRun::new("TWO", wide)], 0.0);
+        let NodeKind::Text(t) = &whole.kind else { panic!("type") };
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        let at = |b: usize| layout.glyphs.iter().find(|g| g.byte == b).map(|g| g.origin.x).expect("a glyph");
+        let (two, plain) = (at(4) - at(0), drawn_at("ONE TWO", 4));
+        assert!(two - plain > 2.0, "{two} {plain}");
+        let alone = |id, x| piece(id, vec![TextRun::new("TWO", style.clone())], x);
+        assert_eq!(left_out_of_a_thread_nodes("ONE TWO", &[vec![whole.clone()], vec![alone(12, two)]]), Some(0));
+        assert_eq!(left_out_of_a_thread_nodes("ONE TWO", &[vec![whole], vec![alone(12, plain)]]), Some(1));
     }
 
     /// `plan` marks the made type the page draws without flowing threaded stories, whose words it
@@ -1056,17 +1091,21 @@ mod tests {
     /// overflowing where its place is worked out.
     #[test]
     fn a_word_far_out_on_the_page_is_taken_as_any_other() {
-        for x in [1e19, -1e19, f64::MAX, f64::INFINITY, f64::NAN] {
-            let at = At { piece: 0, byte: 0, look: [1.0, 0.0, 0.0, 1.0, 12.0], start: Some(Point::new(x, x)) };
+        let left = |start: Option<Point>| {
+            let at = At { piece: 0, byte: 0, look: [1.0, 0.0, 0.0, 1.0, 12.0], start };
             let mut words = vec![("two".to_owned(), at), ("two".to_owned(), at), ("six".to_owned(), at)];
             Takes::default().take(&mut words, "onetwo");
-            assert_eq!(words.iter().map(|(w, _)| w.as_str()).collect::<Vec<_>>(), ["six"], "{x}");
+            words.into_iter().map(|(w, _)| w).collect::<Vec<_>>()
+        };
+        for x in [1e19, -1e19, f64::MAX] {
+            assert_eq!(left(Some(Point::new(x, x))), ["six"], "{x}");
         }
-        // Copies whose start isn't known are never at one place: the second is left.
-        let at = At { piece: 0, byte: 0, look: [1.0, 0.0, 0.0, 1.0, 12.0], start: None };
-        let mut words = vec![("two".to_owned(), at), ("two".to_owned(), at)];
-        Takes::default().take(&mut words, "onetwo");
-        assert_eq!(words.len(), 1);
+        // Copies whose start isn't known, or isn't a point on the page, are never at one place: the
+        // second is left.
+        for x in [f64::INFINITY, f64::NAN] {
+            assert_eq!(left(Some(Point::new(x, x))), ["two", "six"], "{x}");
+        }
+        assert_eq!(left(None), ["two", "six"]);
     }
 
     /// How far along its line from its first glyph the glyph at byte `byte` of `s`, a piece of type,
