@@ -255,7 +255,9 @@ impl Node {
         match &self.kind {
             NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } if frame || !self.is_layer() => {
                 // The group's own strokes paint along its members, placed by `a` (as in `visual_bounds`).
-                let stroked = visual && self.appearance.painted_strokes().next().is_some();
+                // A selection box also takes in the reach of the group's own contour fills.
+                let fills = selection && self.appearance.fill_outset() > 0.0;
+                let stroked = visual && (fills || self.appearance.painted_strokes().next().is_some());
                 let painted = painted || (selection && self.appearance.paints_members());
                 let measure = |acc, c: &Arc<Node>| {
                     if selection && c.adds_no_selection_bounds(painted) {
@@ -268,7 +270,7 @@ impl Node {
                                 let outset = self.appearance.outset();
                                 bounds.map(|b| b.inflate(outset, outset))
                             }
-                            _ => c.container_strokes_in_frame(&self.appearance, symbols, a),
+                            _ => c.container_paint_in_frame(&self.appearance, symbols, a, fills),
                         }
                     } else if stroked {
                         let mut placed = (**c).clone();
@@ -331,12 +333,19 @@ impl Node {
 
     /// Measure a container's inherited strokes along members in the requested frame.
     pub fn container_strokes_in_frame(&self, appearance: &crate::Appearance, symbols: &SymbolBoxes, frame: Affine) -> Option<Rect> {
-        if !self.visible || self.is_guide() || appearance.painted_strokes().next().is_none() {
+        self.container_paint_in_frame(appearance, symbols, frame, false)
+    }
+
+    /// [`Node::container_strokes_in_frame`], also measuring the container's contour fills when
+    /// `fills` is set.
+    fn container_paint_in_frame(&self, appearance: &crate::Appearance, symbols: &SymbolBoxes, frame: Affine, fills: bool) -> Option<Rect> {
+        let paints = appearance.painted_strokes().next().is_some() || (fills && appearance.fill_outset() > 0.0);
+        if !self.visible || self.is_guide() || !paints {
             return None;
         }
         match &self.kind {
             NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } if !self.is_compound_shape() => {
-                self.editing_children().iter().filter_map(|c| c.container_strokes_in_frame(appearance, symbols, frame)).reduce(|a, b| a.union(b))
+                self.editing_children().iter().filter_map(|c| c.container_paint_in_frame(appearance, symbols, frame, fills)).reduce(|a, b| a.union(b))
             }
             NodeKind::Repeat(repeat) => {
                 let outset = appearance.outset();

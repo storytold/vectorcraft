@@ -202,13 +202,17 @@ fn open<'a>(
 ) -> bool {
     let groups = if n.visible && !n.is_guide() { groups } else { &[] };
     let painted = groups.iter().any(|a| a.paints_members());
-    if opens(n) && !n.all_group_members_hidden(painted) {
+    if opens(n) {
         match &n.kind {
-            NodeKind::Group { .. } => {
+            NodeKind::Group { children, .. } => {
+                let all_hidden = n.all_group_members_hidden(painted);
                 let mut groups = groups.to_vec();
                 groups.push(&n.appearance);
+                if all_hidden {
+                    // A group measured by its editing bounds is fitted member by member.
+                    return children.iter().all(|c| open(c, &groups, d, symbols, to_local, parts));
+                }
                 let painted = painted || n.appearance.paints_members();
-                // Only a selected root keeps the raw fallback for an all-hidden group.
                 return n.drawn_children().filter(|c| !c.adds_no_selection_bounds(painted)).all(|c| open(c, &groups, d, symbols, to_local, parts));
             }
             NodeKind::SymbolInstance { symbol, xf } => {

@@ -450,6 +450,24 @@ fn a_groups_own_fill_is_measured_on_its_members_where_they_are() {
 }
 
 #[test]
+fn a_groups_own_contour_fill_is_measured_where_it_paints() {
+    // A group of an unstroked 100 pt square, with no stroke and an outward contour fill of its own
+    // 14 pt wide: the fill paints 14 pt past the square on every side.
+    let mut s = session();
+    run(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100}));
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    let g = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "prefs.set", json!({"key": "showContourGradient", "value": true}));
+    run(&mut s, "appearance.addFill", json!({"ids": [g.0]}));
+    let gradient = json!({"kind": "contour", "contour": {"direction": "outward", "distance": 14.0}});
+    run(&mut s, "paint.setFill", json!({"ids": [g.0], "item": 0, "gradient": gradient}));
+    preview(&mut s, true);
+    let painted = Rect::new(86.0, 86.0, 214.0, 214.0);
+    assert!(near(s.transform_bounds(&[g]).unwrap(), painted, 1e-6), "{:?}", s.transform_bounds(&[g]));
+    assert!(near(s.transform_box(&[g]).unwrap().rect, painted, 1e-6), "{:?}", s.transform_box(&[g]));
+}
+
+#[test]
 fn a_clip_group_is_measured_where_its_clipping_paths_stroke_paints() {
     // A 200 pt square clipped by a 100 pt square at (100, 100) with Offset Path 20. The clipped art
     // is clipped by the square without the offset, so the group is measured by that square.
@@ -753,6 +771,25 @@ fn the_w_field_sets_the_visual_width() {
     run(&mut s, "object.setBounds", json!({"x": 0, "reference": 0}));
     assert!((s.transform_bounds(&[id]).unwrap().x0).abs() < 1e-9);
     assert!((geometric(&s, id).x0 - 5.0).abs() < 1e-9);
+}
+
+#[test]
+fn the_w_field_fits_a_group_whose_members_are_all_hidden_member_by_member() {
+    // A 10 pt square with a 40 pt stroke paints from 80 to 130; a 20 pt unstroked square paints from
+    // 100 to 120. Both are hidden, so the group is measured by its members' editing bounds. With
+    // strokes kept, the wider square sets the right edge once the group is scaled up.
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 10.0, 40.0);
+    let b = rect(&mut s, 100.0, 20.0, 0.0);
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    let g = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "object.hide", json!({"ids": [a.0, b.0]}));
+    run(&mut s, "select.set", json!({"ids": [g.0]}));
+    preview(&mut s, true);
+    assert_eq!(s.transform_bounds(&[g]).unwrap().width(), 50.0);
+    run(&mut s, "object.setBounds", json!({"width": 200, "reference": 0, "strokes": false}));
+    let v = s.transform_bounds(&[g]).unwrap();
+    assert!((v.width() - 200.0).abs() < 1e-6 && (v.x0 - 80.0).abs() < 1e-6, "{v:?}");
 }
 
 #[test]
