@@ -395,6 +395,60 @@ impl Writer<'_> {
         self.shape_with_path_data(n, |_| d.as_str(), None, &[path], ShapePaint { rule: FillRule::NonZero, bounds: Some(bounds), stroke_scale });
     }
 
+    /// Returns the fill, stroke, and paint order properties for a single SVG element.
+    fn simple_shape_props(&mut self, items: &[&AppearanceItem], fills: usize, rule: FillRule, bounds: Option<Rect>) -> Props {
+        let mut p = Props::new();
+        match items.iter().find_map(|i| if let AppearanceItem::Fill(f) = i { Some(f) } else { None }) {
+            Some(f) => self.fill_props(f, rule, bounds, &mut p),
+            None => {
+                p.push(("fill", "none".into()));
+                if rule == FillRule::EvenOdd {
+                    p.push(("fill-rule", "evenodd".into()));
+                }
+            }
+        }
+        if let Some(s) = items.iter().find_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s) } else { None }) {
+            self.stroke_props(s, s.width, bounds.map(|b| s.paint_bounds(b)), &mut p);
+            if matches!(items.first(), Some(AppearanceItem::Stroke(_))) && fills == 1 {
+                p.push(("paint-order", "stroke".into()));
+            }
+        }
+        p
+    }
+
+    /// Returns the stroke layer for painting, the transform from local to paint space, and the paint box.
+    fn written_stroke_paint<'s>(
+        &mut self,
+        s: &'s StrokeLayer,
+        placed: Option<&BezPath>,
+        bounds: Option<Rect>,
+        plan_xf: Affine,
+    ) -> (std::borrow::Cow<'s, StrokeLayer>, Affine, Option<Rect>) {
+        // A stroke's paint box is the bounds grown by half its weight, as on the canvas.
+        let local_bounds = bounds.map(|b| s.paint_bounds(b));
+        let mut paint_from_local = Affine::IDENTITY;
+        let mut paint_box = local_bounds;
+        let mut paint_stroke =
+            if placed.is_some() && matches!(s.paint, Paint::Gradient(_)) { self.placed_stroke(s, plan_xf) } else { std::borrow::Cow::Borrowed(s) };
+        // Fit the gradient to the placed stroke and map it back with the outlines.
+        if let (Some(line), Paint::Gradient(g)) = (placed, &s.paint)
+            && s.path_gradient().is_none()
+        {
+            paint_from_local = plan_xf;
+            paint_box = Some(paint_stroke.paint_bounds(craft_geom::kurbo::Shape::bounding_box(line)));
+            let mut g = g.clone();
+            if !vectorcraft_doc::node::keeps_gradient_fit(paint_from_local)
+                && let Some(b) = local_bounds
+            {
+                g.pin(b);
+            }
+            g.transform(paint_from_local);
+            paint_stroke.to_mut().paint = Paint::Gradient(g);
+            self.xf *= paint_from_local.inverse();
+        }
+        (paint_stroke, paint_from_local, paint_box)
+    }
+
     /// Basic SVG elements need full path data only when a mask, clip, or raster fill uses it.
     fn shape_with_path_data<'p>(
         &mut self,
@@ -435,8 +489,6 @@ impl Writer<'_> {
             .collect();
         let fills = items.iter().filter(|i| matches!(i, AppearanceItem::Fill(_))).count();
         let strokes = items.len() - fills;
-        // A stroke's paint box is the bounds grown by half its weight, as on the canvas.
-        let paint_bounds = |s: &StrokeLayer| bounds.map(|b| s.paint_bounds(b));
         let simple = fills <= 1
             && strokes <= 1
             && !items.iter().any(|i| has_raster(i.effects()))
@@ -450,22 +502,7 @@ impl Writer<'_> {
                 _ => false,
             });
         if simple {
-            let mut p = Props::new();
-            match items.iter().find_map(|i| if let AppearanceItem::Fill(f) = i { Some(f) } else { None }) {
-                Some(f) => self.fill_props(f, rule, bounds, &mut p),
-                None => {
-                    p.push(("fill", "none".into()));
-                    if rule == FillRule::EvenOdd {
-                        p.push(("fill-rule", "evenodd".into()));
-                    }
-                }
-            }
-            if let Some(s) = items.iter().find_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s) } else { None }) {
-                self.stroke_props(s, s.width, paint_bounds(s), &mut p);
-                if matches!(items.first(), Some(AppearanceItem::Stroke(_))) && fills == 1 {
-                    p.push(("paint-order", "stroke".into()));
-                }
-            }
+            let mut p = self.simple_shape_props(&items, fills, rule, bounds);
             p.extend(css::transparency(n));
             let a = self.attrs(&p);
             self.line(&format!("<{tag}{id}{geom}{a}/>"));
@@ -545,31 +582,8 @@ impl Writer<'_> {
                     let blend = (s.blend != BlendMode::Normal).then(|| ("mix-blend-mode", blend_css(s.blend).to_string()));
                     let opacity = (s.opacity < 1.0).then(|| ("opacity", fmt_num(s.opacity as f64, 3)));
                     let xf = self.xf;
-                    let local_bounds = paint_bounds(s);
-                    let mut paint_from_local = Affine::IDENTITY;
-                    let mut paint_box = local_bounds;
                     let plan_xf = self.stroke_plan_xf();
-                    let mut paint_stroke = if placed.is_some() && matches!(s.paint, Paint::Gradient(_)) {
-                        self.placed_stroke(s, plan_xf)
-                    } else {
-                        std::borrow::Cow::Borrowed(s)
-                    };
-                    // Fit the gradient to the placed stroke and map it back with the outlines.
-                    if let (Some(line), Paint::Gradient(g)) = (&placed, &s.paint)
-                        && s.path_gradient().is_none()
-                    {
-                        paint_from_local = plan_xf;
-                        paint_box = Some(paint_stroke.paint_bounds(craft_geom::kurbo::Shape::bounding_box(line)));
-                        let mut g = g.clone();
-                        if !vectorcraft_doc::node::keeps_gradient_fit(paint_from_local)
-                            && let Some(b) = local_bounds
-                        {
-                            g.pin(b);
-                        }
-                        g.transform(paint_from_local);
-                        paint_stroke.to_mut().paint = Paint::Gradient(g);
-                        self.xf = xf * paint_from_local.inverse();
-                    }
+                    let (paint_stroke, paint_from_local, paint_box) = self.written_stroke_paint(s, placed.as_ref(), bounds, plan_xf);
                     let paint_reach = |outline: &BezPath| {
                         let b = craft_geom::kurbo::Shape::bounding_box(outline);
                         if placed.is_some() { paint_from_local.transform_rect_bbox(b) } else { b }

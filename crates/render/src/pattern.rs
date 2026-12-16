@@ -40,6 +40,11 @@ const MAX_TILE_PX: f64 = 2048.0;
 /// ([`RenderOptions::three_d_draft`]) settings, plate tables, neutral mark reference and visibility probe.
 type TileKey = (String, u64, Ink, std::mem::Discriminant<ColorMode>, (bool, bool, bool), Option<u64>, (bool, u8), Option<(u8, bool)>);
 
+/// A tile hit includes the pixmap and its x and y scales and the decode failure and contour fallback counts.
+/// Its flags indicate whether an image was left out, whether Low-quality 3D can change the tile, whether it holds editor marks,
+/// and whether it fell back from the round lobe inside tight curves.
+type TileHit = (Arc<Pixmap>, f64, f64, (u64, usize), bool, bool, bool, bool);
+
 /// What a tile was drawn from besides its pattern's own art, for art that shows more than itself:
 /// the art of every pattern and symbol and the pixels of every image in the document, the
 /// document's other data (which holds its brushes), and the fonts and hyphenation exceptions
@@ -495,16 +500,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             marks.set(true);
         }
     };
-    let mut kept = |(pm, sx, sy, (failed, fallbacks), image_left_out, _, editor_marks, lobe_fallback): (
-        Arc<Pixmap>,
-        f64,
-        f64,
-        (u64, usize),
-        bool,
-        bool,
-        bool,
-        bool,
-    )| {
+    let mut kept = |(pm, sx, sy, (failed, fallbacks), image_left_out, _, editor_marks, lobe_fallback): TileHit| {
         *contour_fallbacks += fallbacks;
         keep_marks(editor_marks);
         crate::paint::add_decode_failures(failed);
