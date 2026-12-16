@@ -826,6 +826,21 @@ mod tests {
         assert_eq!(word_spellings("Qual\u{E028}y"), word_spellings("Qual\u{E028}y"));
     }
 
+    #[test]
+    fn page_type_accounting_requires_the_same_private_use_word() {
+        let everywhere = Rect::new(-1e4, -1e4, 1e4, 1e4);
+        for (made, accounted) in [("Qual\u{E028}y", true), ("Quality", false), ("Qualify", false)] {
+            let mut content = vec![Content::Made(Box::new(text(1, made)), Some(everywhere), false)];
+            let mut shown_text = text(2, "Qual\u{E028}y");
+            let NodeKind::Text(t) = &mut shown_text.kind else { panic!("text") };
+            t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)) };
+            let shown = vec![vec![Arc::new(shown_text)]];
+            assert_eq!(see_page_type(&mut content, &shown), if accounted { Some(0) } else { Some(1) }, "{made}");
+            let Content::Made(_, _, seen) = &content[0] else { panic!("made type") };
+            assert!(seen, "{made}");
+        }
+    }
+
     /// The object's own path frames turned area type where the path is on the page: the frame is
     /// kept in the type's turned space.
     #[test]
