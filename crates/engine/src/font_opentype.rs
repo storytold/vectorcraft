@@ -1,4 +1,5 @@
 use crate::font_design::Letters;
+use crate::font_metadata::FontMetadata;
 use std::collections::BTreeMap;
 use unicode_script::{Script as WritingSystem, UnicodeScript};
 use write_fonts::{
@@ -24,6 +25,8 @@ pub struct Features {
     pub palettes: Vec<BTreeMap<String, [u8; 3]>>,
     #[serde(skip_serializing_if = "is_zero")]
     pub preview_palette: usize,
+    #[serde(skip_serializing_if = "FontMetadata::is_empty", deserialize_with = "FontMetadata::deserialize_object")]
+    pub metadata: FontMetadata,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub small_caps: String,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -50,6 +53,10 @@ pub struct Features {
     pub preview_width: u8,
     #[serde(skip_serializing_if = "is_default_slant")]
     pub preview_slant: i8,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 fn is_default_width(value: &u8) -> bool {
@@ -112,10 +119,6 @@ pub struct GlyphMetrics {
     pub left_bearing: i16,
 }
 
-fn is_zero(value: &usize) -> bool {
-    *value == 0
-}
-
 impl Default for Features {
     fn default() -> Self {
         Self {
@@ -129,6 +132,7 @@ impl Default for Features {
             true_type_bearings: None,
             palettes: Vec::new(),
             preview_palette: 0,
+            metadata: FontMetadata::default(),
             small_caps: String::new(),
             stylistic_sets: BTreeMap::new(),
             fractions: String::new(),
@@ -148,6 +152,7 @@ impl Default for Features {
 
 #[derive(Default)]
 pub(crate) struct Plan {
+    pub metadata: FontMetadata,
     pub ligatures: BTreeMap<Vec<char>, char>,
     pub alternates: BTreeMap<char, Vec<char>>,
     pub layers: BTreeMap<char, Vec<(char, [u8; 3])>>,
@@ -227,6 +232,10 @@ fn parse_color(code: &str) -> Option<[u8; 3]> {
 }
 
 fn rules(text: &str) -> Result<Vec<(&str, &str)>, String> {
+    parse_rules(text, false)
+}
+
+fn parse_rules(text: &str, allow_incomplete: bool) -> Result<Vec<(&str, &str)>, String> {
     if text.len() > 4096 {
         return Err("Use at most 4,096 bytes per feature field.".into());
     }
@@ -240,6 +249,7 @@ fn rules(text: &str) -> Result<Vec<(&str, &str)>, String> {
                 .filter(|(a, b)| !a.is_empty() && !b.is_empty() && !b.contains('='))
                 .ok_or_else(|| "Enter each rule as input=output and separate rules with commas.".into())
         })
+        .filter(|rule| !allow_incomplete || rule.is_ok())
         .collect()
 }
 
@@ -308,6 +318,8 @@ impl Features {
             one_char(s).filter(|c| letters.contains_key(c)).ok_or_else(|| format!("Use one mapped character.\n{s}"))
         };
         let mut plan = Plan::default();
+        self.metadata.validate()?;
+        plan.metadata.clone_from(&self.metadata);
         for (seq, dst) in rules(&self.ligatures)? {
             let chars: Vec<_> = seq.chars().collect();
             if !(2..=32).contains(&chars.len()) {
@@ -520,14 +532,18 @@ impl Features {
     }
 
     pub(crate) fn metric_masters(&self) -> Result<BTreeMap<char, Vec<char>>, String> {
+        self.parse_metric_masters(false)
+    }
+
+    fn parse_metric_masters(&self, allow_incomplete: bool) -> Result<BTreeMap<char, Vec<char>>, String> {
         let mut masters = BTreeMap::new();
-        for (base, heavy) in rules(&self.weight_masters)? {
+        for (base, heavy) in parse_rules(&self.weight_masters, allow_incomplete)? {
             if let (Some(base), Some(heavy)) = (one_char(base), one_char(heavy)) {
                 masters.insert(base, vec![heavy]);
             }
         }
         for text in self.intermediate_masters.values() {
-            for (base, intermediate) in rules(text)? {
+            for (base, intermediate) in parse_rules(text, allow_incomplete)? {
                 if let (Some(base), Some(intermediate)) = (one_char(base), one_char(intermediate))
                     && let Some(sources) = masters.get_mut(&base)
                 {
@@ -539,7 +555,8 @@ impl Features {
     }
 
     pub fn default_bearing(&self, letters: &Letters, ch: char) -> Result<i16, String> {
-        self.bearing_reference(letters, ch, self.metric_masters()?.remove(&ch).into_iter().flatten())
+        let masters = if self.true_type_bearings == Some(false) { None } else { self.metric_masters()?.remove(&ch) };
+        self.bearing_reference(letters, ch, masters.into_iter().flatten())
     }
 
     fn bearing_reference(&self, letters: &Letters, ch: char, masters: impl Iterator<Item = char>) -> Result<i16, String> {
@@ -559,9 +576,9 @@ impl Features {
         crate::font_design::outline(path)
     }
 
-    pub(crate) fn metric_contour_glyphs(&self) -> Result<std::collections::BTreeSet<char>, String> {
+    pub(crate) fn metric_contour_glyphs(&self, allow_incomplete: bool) -> Result<std::collections::BTreeSet<char>, String> {
         let mut preserved: std::collections::BTreeSet<_> = self.glyph_metrics.keys().copied().collect();
-        for (base, masters) in self.metric_masters()? {
+        for (base, masters) in self.parse_metric_masters(allow_incomplete)? {
             if self.glyph_metrics.contains_key(&base) || masters.iter().any(|master| self.glyph_metrics.contains_key(master)) {
                 preserved.insert(base);
                 preserved.extend(masters);
@@ -579,14 +596,20 @@ impl Features {
         }
     }
 
+    pub(crate) fn kerning_uses_true_type_outlines(&self, letters: &Letters) -> bool {
+        // Use the mapped font settings so changing the sample cannot change the measurement basis.
+        self.true_type_bearings != Some(false) && self.glyph_metrics.keys().any(|ch| letters.contains_key(ch))
+    }
+
     pub(crate) fn apply_kerning_metrics(&self, letters: &mut Letters, sample: &str) -> Result<(), String> {
         self.validate_metrics(letters)?;
         self.apply_advances(letters);
         let cff = self.true_type_bearings == Some(false);
-        if self.glyph_metrics.is_empty() && !cff {
+        if !cff && !self.kerning_uses_true_type_outlines(letters) {
             return Ok(());
         }
         let masters = if cff { BTreeMap::new() } else { self.metric_masters()? };
+        let weight_sources: std::collections::BTreeSet<_> = masters.values().flatten().copied().collect();
         let sampled: std::collections::BTreeSet<_> = sample.chars().collect();
         let mut positioned = Vec::new();
         for &ch in &sampled {
@@ -594,14 +617,16 @@ impl Features {
             let metric = self.glyph_metrics.get(&ch);
             let path = if cff {
                 Self::cff_kerning_outline(source, metric).map_err(|error| format!("{error}\n{ch}"))?
-            } else if let Some(metric) = metric {
+            } else {
                 let sources = masters.get(&ch).into_iter().flatten().copied();
-                let glyph = Self::true_type_metric_outline(letters, ch, sources)?;
-                let offset = crate::font_design::bearing_translation(&glyph, metric.left_bearing);
+                let glyph = match Self::true_type_metric_outline(letters, ch, sources) {
+                    // A master with no custom bearing can still be measured from its source path.
+                    Err(_) if metric.is_none() && !masters.contains_key(&ch) && weight_sources.contains(&ch) => continue,
+                    result => result?,
+                };
+                let offset = metric.map_or(0, |metric| crate::font_design::bearing_translation(&glyph, metric.left_bearing));
                 let glyph = crate::font_design::translate_glyph(glyph, offset)?;
                 crate::font_design::glyph_path(&glyph).ok_or("Remove stray points and collapsed contours.")?
-            } else {
-                continue;
             };
             positioned.push((ch, path));
         }
@@ -611,9 +636,8 @@ impl Features {
         }
         // Use the visible fill of the positioned outlines. For CFF, resolving before
         // rounding could snap intersections that the exported outline leaves fractional.
-        let preserved = if cff || self.glyph_metrics.is_empty() { Default::default() } else { self.metric_contour_glyphs()? };
-        for ch in sampled.iter().filter(|ch| cff || preserved.contains(*ch)) {
-            let Some((path, _)) = letters.glyphs.get_mut(ch) else { continue };
+        for ch in sampled {
+            let Some((path, _)) = letters.glyphs.get_mut(&ch) else { continue };
             let outline = craft_geom::PathData::from_bezpath(path);
             *path = craft_pathops::try_boolean_n(&[(&outline, craft_geom::FillRule::NonZero)], |inside| !inside.is_empty())
                 .map_err(|error| format!("The glyph paths could not be combined.\n{ch} {error:?}"))?
@@ -863,124 +887,136 @@ pub(crate) fn add_tables(font: &mut FontBuilder<'_>, name: &mut Name, letters: &
         font.add_table(&Colr::new(bases.len() as u16, Some(bases), Some(records), layers)).map_err(|e| e.to_string())?;
     }
     if plan.is_variable() {
-        if cff {
-            return Err("Choose TTF, WOFF or WOFF2 for variable fonts.".into());
-        }
-        let definitions = [
-            (!plan.masters.is_empty(), b"wght", "Weight", 400, 400, 900),
-            (plan.width_axis, b"wdth", "Width", 75, 100, 100),
-            (plan.slant_axis, b"slnt", "Slant", -12, 0, 0),
-        ];
-        let mut axes = Vec::new();
-        let mut stat = Vec::new();
-        let mut defaults = Vec::new();
-        for (enabled, tag, label, min, default, max) in definitions {
-            if enabled {
-                let tag = Tag::new(tag);
-                let ordering = axes.len() as u16;
-                let axis_name = NameId::new(256 + ordering);
-                name.name_record.push(NameRecord::new(3, 1, 0x409, axis_name, label.to_owned().into()));
-                axes.push(VariationAxisRecord::new(tag, Fixed::from_i32(min), Fixed::from_i32(default), Fixed::from_i32(max), 0, axis_name));
-                stat.push(AxisRecord::new(tag, axis_name, ordering));
-                defaults.push(Fixed::from_i32(default));
-            }
-        }
-        let mut instances = vec![InstanceRecord { subfamily_name_id: NameId::new(2), coordinates: defaults.clone(), ..Default::default() }];
-        for (index, (&value, label)) in plan.weight_instances.iter().enumerate() {
-            let label_id = NameId::new(259 + index as u16);
-            let label = plan.style.instance_name(label);
-            name.name_record.push(NameRecord::new(3, 1, 0x409, label_id, label.into()));
-            let mut coordinates = defaults.clone();
-            coordinates[0] = Fixed::from_i32(i32::from(value));
-            instances.push(InstanceRecord { subfamily_name_id: label_id, coordinates, ..Default::default() });
-        }
-        let mut values: Vec<_> = plan
-            .weight_instances
-            .keys()
-            .enumerate()
-            .map(|(index, &weight)| {
-                AxisValueFormat1::new(0, AxisValueTableFlags::empty(), NameId::new(259 + index as u16), Fixed::from_i32(i32::from(weight))).into()
-            })
-            .collect();
-        if !plan.masters.is_empty() {
-            values.insert(0, AxisValueFormat1::new(0, AxisValueTableFlags::empty(), NameId::new(2), Fixed::from_i32(400)).into());
-        }
-        for (index, axis) in axes.iter().enumerate() {
-            let (tag, value_name, value) = match axis.axis_tag.to_be_bytes() {
-                [b'w', b'd', b't', b'h'] => (279, "Normal", 100),
-                [b's', b'l', b'n', b't'] => (280, "Upright", 0),
-                _ => continue,
-            };
-            let name_id = NameId::new(tag);
-            name.name_record.push(NameRecord::new(3, 1, 0x409, name_id, value_name.to_owned().into()));
-            values.push(AxisValueFormat1::new(index as u16, AxisValueTableFlags::ELIDABLE_AXIS_VALUE_NAME, name_id, Fixed::from_i32(value)).into());
-        }
-        let count = axes.len();
-        let tents =
-            |axis: usize, edge: f32| (0..count).map(|i| Tent::new(F2Dot14::from_f32(if i == axis { edge } else { 0. }), None)).collect::<Vec<_>>();
-        font.add_table(&Fvar::new(AxisInstanceArrays::new(axes, instances))).map_err(|e| e.to_string())?;
-        font.add_table(&Stat::new(stat, values, NameId::new(2))).map_err(|e| e.to_string())?;
-        let has_weight = !plan.masters.is_empty();
-        let space = if plan.width_axis {
-            vec![GlyphDeltas::new(tents(usize::from(has_weight), -1.), axis_deltas(std::iter::empty(), -75))]
-        } else {
-            Vec::new()
-        };
-        let mut vars = vec![GlyphVariations::new(GlyphId::new(0), vec![]), GlyphVariations::new(GlyphId::new(1), space)];
-        for ch in letters.keys() {
-            let id = u32::from(ids[ch]).into();
-            if !plan.width_axis && !plan.slant_axis && !plan.masters.contains_key(ch) {
-                vars.push(GlyphVariations::new(id, vec![]));
-                continue;
-            }
-            let mut tuples = Vec::new();
-            let (regular, compiled) = converted_masters(letters, *ch)?;
-            let advance = letters[ch].1;
-            if let (Some(master), Some(heavy)) = (plan.masters.get(ch), compiled.first()) {
-                let delta = weight_deltas(&regular, heavy, advance, letters[master].1)?;
-                if let Some(middle) = plan.intermediate_masters.get(ch) {
-                    let weights: Vec<_> = std::iter::once(400).chain(middle.keys().copied()).chain([900]).collect();
-                    let normalized = |weight: u16| f32::from(weight - 400) / 500.;
-                    for ((range, (&weight, &master)), outline) in weights.windows(3).zip(middle.iter()).zip(compiled.iter().skip(1)) {
-                        let (start, end) = (normalized(range[0]), normalized(range[2]));
-                        let peak = F2Dot14::from_f32(normalized(weight)).to_fixed().to_f32();
-                        let middle_delta = weight_deltas(&regular, outline, advance, letters[&master].1)?;
-                        let mut correction = Vec::with_capacity(delta.len());
-                        for (heavy, middle) in delta.iter().zip(middle_delta) {
-                            let limit = "The intermediate weight change exceeds the font coordinate limit.";
-                            let x = i32::from(middle.x) - (f32::from(heavy.x) * peak).round() as i32;
-                            let y = i32::from(middle.y) - (f32::from(heavy.y) * peak).round() as i32;
-                            correction.push(GlyphDelta::required(i16::try_from(x).map_err(|_| limit)?, i16::try_from(y).map_err(|_| limit)?));
-                        }
-                        let mut region = tents(0, peak);
-                        region[0] = Tent::new(F2Dot14::from_f32(peak), Some((F2Dot14::from_f32(start), F2Dot14::from_f32(end))));
-                        tuples.extend(combined_axes(region, correction, plan));
-                    }
-                }
-                tuples.extend(combined_axes(tents(0, 1.), delta, plan));
-            }
-            if plan.width_axis || plan.slant_axis {
-                let points: Vec<_> = regular.contours.iter().flat_map(|c| c.iter()).collect();
-                if points.len() > 12000 {
-                    return Err("Simplify the variable glyph to at most 12,000 points.".into());
-                }
-                if plan.width_axis {
-                    let deltas = points.iter().map(|p| GlyphDelta::required((f64::from(p.x) * -0.25).round() as i16, 0));
-                    let advance = (f64::from(advance) * -0.25).round() as i16;
-                    tuples.push(GlyphDeltas::new(tents(usize::from(has_weight), -1.), axis_deltas(deltas, advance)));
-                }
-                if plan.slant_axis {
-                    let shear = 12_f64.to_radians().tan();
-                    let deltas = points.iter().map(|p| GlyphDelta::required((f64::from(p.y) * shear).round() as i16, 0));
-                    let axis = usize::from(has_weight) + usize::from(plan.width_axis);
-                    tuples.push(GlyphDeltas::new(tents(axis, -1.), axis_deltas(deltas, 0)));
-                }
-            }
-            vars.push(GlyphVariations::new(id, tuples));
-        }
-        let gvar = Gvar::new(vars, count as u16).map_err(|e| format!("Invalid font variations.\n{e:?}"))?;
-        font.add_table(&gvar).map_err(|e| e.to_string())?;
+        add_variations(font, name, letters, ids, cff)?;
     }
+    Ok(())
+}
+
+fn add_variations(font: &mut FontBuilder<'_>, name: &mut Name, letters: &Letters, ids: &BTreeMap<char, u16>, cff: bool) -> Result<(), String> {
+    let plan = &letters.plan;
+    if cff {
+        return Err("Choose TTF, WOFF or WOFF2 for variable fonts.".into());
+    }
+    let definitions = [
+        (!plan.masters.is_empty(), b"wght", "Weight", 400, 400, 900),
+        (plan.width_axis, b"wdth", "Width", 75, 100, 100),
+        (plan.slant_axis, b"slnt", "Slant", -12, 0, 0),
+    ];
+    let mut axes = Vec::new();
+    let mut stat = Vec::new();
+    let mut defaults = Vec::new();
+    for (enabled, tag, label, min, default, max) in definitions {
+        if enabled {
+            let tag = Tag::new(tag);
+            let ordering = axes.len() as u16;
+            let axis_name = NameId::new(256 + ordering);
+            name.name_record.push(NameRecord::new(3, 1, 0x409, axis_name, label.to_owned().into()));
+            axes.push(VariationAxisRecord::new(tag, Fixed::from_i32(min), Fixed::from_i32(default), Fixed::from_i32(max), 0, axis_name));
+            stat.push(AxisRecord::new(tag, axis_name, ordering));
+            defaults.push(Fixed::from_i32(default));
+        }
+    }
+    let mut instances = vec![InstanceRecord { subfamily_name_id: NameId::new(2), coordinates: defaults.clone(), ..Default::default() }];
+    for (index, (&value, label)) in plan.weight_instances.iter().enumerate() {
+        let label_id = NameId::new(259 + index as u16);
+        let label = plan.style.instance_name(label);
+        name.name_record.push(NameRecord::new(3, 1, 0x409, label_id, label.into()));
+        let mut coordinates = defaults.clone();
+        coordinates[0] = Fixed::from_i32(i32::from(value));
+        instances.push(InstanceRecord { subfamily_name_id: label_id, coordinates, ..Default::default() });
+    }
+    let mut values: Vec<_> = plan
+        .weight_instances
+        .keys()
+        .enumerate()
+        .map(|(index, &weight)| {
+            AxisValueFormat1::new(0, AxisValueTableFlags::empty(), NameId::new(259 + index as u16), Fixed::from_i32(i32::from(weight))).into()
+        })
+        .collect();
+    if !plan.masters.is_empty() {
+        values.insert(0, AxisValueFormat1::new(0, AxisValueTableFlags::empty(), NameId::new(2), Fixed::from_i32(400)).into());
+    }
+    for (index, axis) in axes.iter().enumerate() {
+        let (tag, value_name, value) = match axis.axis_tag.to_be_bytes() {
+            [b'w', b'd', b't', b'h'] => (279, "Normal", 100),
+            [b's', b'l', b'n', b't'] => (280, "Upright", 0),
+            _ => continue,
+        };
+        let name_id = NameId::new(tag);
+        name.name_record.push(NameRecord::new(3, 1, 0x409, name_id, value_name.to_owned().into()));
+        values.push(AxisValueFormat1::new(index as u16, AxisValueTableFlags::ELIDABLE_AXIS_VALUE_NAME, name_id, Fixed::from_i32(value)).into());
+    }
+    let count = axes.len();
+    let tents =
+        |axis: usize, edge: f32| (0..count).map(|i| Tent::new(F2Dot14::from_f32(if i == axis { edge } else { 0. }), None)).collect::<Vec<_>>();
+    font.add_table(&Fvar::new(AxisInstanceArrays::new(axes, instances))).map_err(|e| e.to_string())?;
+    font.add_table(&Stat::new(stat, values, NameId::new(2))).map_err(|e| e.to_string())?;
+    let has_weight = !plan.masters.is_empty();
+    let space =
+        if plan.width_axis { vec![GlyphDeltas::new(tents(usize::from(has_weight), -1.), axis_deltas(std::iter::empty(), -75))] } else { Vec::new() };
+    let mut vars = vec![GlyphVariations::new(GlyphId::new(0), vec![]), GlyphVariations::new(GlyphId::new(1), space)];
+    for ch in letters.keys() {
+        let id = u32::from(ids[ch]).into();
+        if !plan.width_axis && !plan.slant_axis && !plan.masters.contains_key(ch) {
+            vars.push(GlyphVariations::new(id, vec![]));
+            continue;
+        }
+        let mut tuples = Vec::new();
+        let (regular, compiled) = converted_masters(letters, *ch)?;
+        let advance = letters[ch].1;
+        if let (Some(master), Some(heavy)) = (plan.masters.get(ch), compiled.first()) {
+            let delta = weight_deltas(&regular, heavy, advance, letters[master].1)?;
+            let base = if plan.width_axis || plan.slant_axis {
+                let points = regular.contours.iter().flat_map(|c| c.iter()).map(|p| GlyphDelta::required(p.x, p.y));
+                axis_deltas(points, advance as i16)
+            } else {
+                Vec::new()
+            };
+            if let Some(middle) = plan.intermediate_masters.get(ch) {
+                let weights: Vec<_> = std::iter::once(400).chain(middle.keys().copied()).chain([900]).collect();
+                let normalized = |weight: u16| f32::from(weight - 400) / 500.;
+                for ((range, (&weight, &master)), outline) in weights.windows(3).zip(middle.iter()).zip(compiled.iter().skip(1)) {
+                    let (start, end) = (normalized(range[0]), normalized(range[2]));
+                    let peak = F2Dot14::from_f32(normalized(weight)).to_fixed().to_f32();
+                    let middle_delta = weight_deltas(&regular, outline, advance, letters[&master].1)?;
+                    let mut correction = Vec::with_capacity(delta.len());
+                    for (heavy, middle) in delta.iter().zip(&middle_delta) {
+                        let limit = "The intermediate weight change exceeds the font coordinate limit.";
+                        let x = i32::from(middle.x) - (f32::from(heavy.x) * peak + 0.5).floor() as i32;
+                        let y = i32::from(middle.y) - (f32::from(heavy.y) * peak + 0.5).floor() as i32;
+                        correction.push(GlyphDelta::required(i16::try_from(x).map_err(|_| limit)?, i16::try_from(y).map_err(|_| limit)?));
+                    }
+                    let mut region = tents(0, peak);
+                    region[0] = Tent::new(F2Dot14::from_f32(peak), Some((F2Dot14::from_f32(start), F2Dot14::from_f32(end))));
+                    tuples.extend(combined_axes(&region, &base, &middle_delta, Some((&delta, peak)), plan));
+                    tuples.push(GlyphDeltas::new(region, correction));
+                }
+            }
+            let region = tents(0, 1.);
+            tuples.extend(combined_axes(&region, &base, &delta, None, plan));
+            tuples.push(GlyphDeltas::new(region, delta));
+        }
+        if plan.width_axis || plan.slant_axis {
+            let points: Vec<_> = regular.contours.iter().flat_map(|c| c.iter()).collect();
+            if points.len() > 12000 {
+                return Err("Simplify the variable glyph to at most 12,000 points.".into());
+            }
+            if plan.width_axis {
+                let deltas = points.iter().map(|p| GlyphDelta::required((f64::from(p.x) * -0.25).round() as i16, 0));
+                let advance = (f64::from(advance) * -0.25).round() as i16;
+                tuples.push(GlyphDeltas::new(tents(usize::from(has_weight), -1.), axis_deltas(deltas, advance)));
+            }
+            if plan.slant_axis {
+                let shear = 12_f64.to_radians().tan();
+                let deltas = points.iter().map(|p| GlyphDelta::required((f64::from(p.y) * shear).round() as i16, 0));
+                let axis = usize::from(has_weight) + usize::from(plan.width_axis);
+                tuples.push(GlyphDeltas::new(tents(axis, -1.), axis_deltas(deltas, 0)));
+            }
+        }
+        vars.push(GlyphVariations::new(id, tuples));
+    }
+    let gvar = Gvar::new(vars, count as u16).map_err(|e| format!("Invalid font variations.\n{e:?}"))?;
+    font.add_table(&gvar).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -988,22 +1024,38 @@ fn axis_deltas(deltas: impl Iterator<Item = GlyphDelta>, advance: i16) -> Vec<Gl
     deltas.chain([GlyphDelta::required(0, 0), GlyphDelta::required(advance, 0), GlyphDelta::required(0, 0), GlyphDelta::required(0, 0)]).collect()
 }
 
-fn combined_axes(region: Vec<Tent>, weight_deltas: Vec<GlyphDelta>, plan: &Plan) -> Vec<GlyphDeltas> {
+fn combined_axes(region: &[Tent], base: &[GlyphDelta], master: &[GlyphDelta], heavy: Option<(&[GlyphDelta], f32)>, plan: &Plan) -> Vec<GlyphDeltas> {
+    let cross_deltas = |coordinate: fn(&GlyphDelta) -> i16, factor: f64| {
+        let cross = |point: &GlyphDelta, delta: &GlyphDelta| {
+            let base = f64::from(coordinate(point));
+            ((base + f64::from(coordinate(delta))) * factor).round() - (base * factor).round()
+        };
+        base.iter()
+            .zip(master)
+            .enumerate()
+            .map(|(i, (point, delta))| {
+                let mut x = cross(point, delta);
+                if let Some((heavy, peak)) = heavy {
+                    let heavy = &heavy[i];
+                    let weight = f32::from(heavy.x);
+                    let combined = weight + cross(point, heavy) as f32;
+                    x -= f64::from((combined * peak + 0.5).floor() - (weight * peak + 0.5).floor());
+                }
+                GlyphDelta::required(x as i16, 0)
+            })
+            .collect()
+    };
     let mut result = Vec::new();
     if plan.width_axis {
-        let mut support = region.clone();
+        let mut support = region.to_vec();
         support[1] = Tent::new(F2Dot14::from_f32(-1.), None);
-        let deltas = weight_deltas.iter().map(|delta| GlyphDelta::required((f64::from(delta.x) * -0.25).round() as i16, 0)).collect();
-        result.push(GlyphDeltas::new(support, deltas));
+        result.push(GlyphDeltas::new(support, cross_deltas(|point| point.x, -0.25)));
     }
     if plan.slant_axis {
-        let mut support = region.clone();
+        let mut support = region.to_vec();
         support[1 + usize::from(plan.width_axis)] = Tent::new(F2Dot14::from_f32(-1.), None);
-        let shear = 12_f64.to_radians().tan();
-        let deltas = weight_deltas.iter().map(|delta| GlyphDelta::required((f64::from(delta.y) * shear).round() as i16, 0)).collect();
-        result.push(GlyphDeltas::new(support, deltas));
+        result.push(GlyphDeltas::new(support, cross_deltas(|point| point.y, 12_f64.to_radians().tan())));
     }
-    result.push(GlyphDeltas::new(region, weight_deltas));
     result
 }
 
@@ -1056,6 +1108,58 @@ mod tests {
         let rect = |w| (Rect::new(20., 0., w, 650.).to_path(0.1), 600);
         Letters::from([('f', rect(180.)), ('i', rect(90.)), ('ﬁ', rect(340.)), ('A', rect(300.)), ('B', rect(500.)), ('C', rect(450.))])
     }
+
+    #[test]
+    fn combined_axes_preserve_rounded_weight_master_values() -> Result<(), String> {
+        let rect = |w, h, advance| (Rect::new(20., 0., w, h).to_path(0.1), advance);
+        let mut glyphs = Letters::from([('A', rect(302., 650., 602)), ('B', rect(304., 652., 604)), ('C', rect(305., 653., 605))]);
+        Features {
+            width_axis: true,
+            slant_axis: true,
+            weight_masters: "A=B".into(),
+            intermediate_masters: BTreeMap::from([(650, "A=C".into())]),
+            ..Default::default()
+        }
+        .apply(&mut glyphs)?;
+        let bytes = export(&glyphs, "Sample", "", "ttf")?;
+        let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
+        let id = face.glyph_index('A').ok_or("Missing A")?;
+        face.set_variation(ttf_parser::Tag::from_bytes(b"wdth"), 75.).ok_or("Missing width axis")?;
+        for (weight, advance, right) in [(650., 454, 229), (900., 453, 228)] {
+            face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), weight).ok_or("Missing weight axis")?;
+            assert_eq!(face.glyph_hor_advance(id), Some(advance));
+            assert_eq!(face.glyph_bounding_box(id).map(|r| r.x_max), Some(right));
+        }
+        face.set_variation(ttf_parser::Tag::from_bytes(b"wdth"), 100.).ok_or("Missing width axis")?;
+        face.set_variation(ttf_parser::Tag::from_bytes(b"slnt"), -12.).ok_or("Missing slant axis")?;
+        assert_eq!(face.glyph_bounding_box(id).map(|r| r.x_max), Some(443));
+        Ok(())
+    }
+
+    #[test]
+    fn slant_preserves_intermediate_weight_master_advance() -> Result<(), String> {
+        let rect = |advance| (Rect::new(20., 0., 302., 650.).to_path(0.1), advance);
+        let middle_advance = 605;
+        let mut glyphs = Letters::from([('A', rect(602)), ('B', rect(601)), ('C', rect(middle_advance))]);
+        Features {
+            slant_axis: true,
+            weight_masters: "A=B".into(),
+            intermediate_masters: BTreeMap::from([(650, "A=C".into())]),
+            ..Default::default()
+        }
+        .apply(&mut glyphs)?;
+        let bytes = export(&glyphs, "Sample", "", "ttf")?;
+        let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
+        let id = face.glyph_index('A').ok_or("Missing A")?;
+        face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), 650.).ok_or("Missing weight axis")?;
+        face.set_variation(ttf_parser::Tag::from_bytes(b"slnt"), 0.).ok_or("Missing slant axis")?;
+        let upright_advance = face.glyph_hor_advance(id);
+        face.set_variation(ttf_parser::Tag::from_bytes(b"slnt"), -12.).ok_or("Missing slant axis")?;
+        assert_eq!(face.glyph_hor_advance(id), upright_advance);
+        assert_eq!(upright_advance, Some(middle_advance));
+        Ok(())
+    }
+
     #[test]
     fn advanced_tables_preserve_shapes_and_weight_endpoints() -> Result<(), String> {
         let mut glyphs = sample();

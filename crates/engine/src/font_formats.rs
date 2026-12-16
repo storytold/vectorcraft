@@ -25,7 +25,7 @@ pub(crate) fn export(letters: &Letters, family: &str, pairs: &str, format: &str)
     match format {
         "ttf" => compile(letters, family, pairs),
         "woff2" => crate::font_design::compile_woff2(letters, family, pairs),
-        "woff" => woff(&compile(letters, family, pairs)?),
+        "woff" => woff(&compile(letters, family, pairs)?, letters.plan.metadata.version_parts()?),
         "otf" if letters.len() > 64609 => Err("Use at most 64,609 mapped glyphs for OTF export.".into()),
         "otf" => crate::font_design::compile_otf(letters, family, pairs),
         "svg" | "ufoz" => {
@@ -36,14 +36,15 @@ pub(crate) fn export(letters: &Letters, family: &str, pairs: &str, format: &str)
     }
 }
 
-fn woff(ttf: &[u8]) -> Result<Vec<u8>, String> {
+fn woff(ttf: &[u8], (major, minor): (u16, u16)) -> Result<Vec<u8>, String> {
     let face = ttf_parser::RawFace::parse(ttf, 0).map_err(|e| e.to_string())?;
     let mut out = vec![0; 44 + 20 * usize::from(face.table_records.len())];
     out[..4].copy_from_slice(b"wOFF");
     out[4..8].copy_from_slice(&ttf[..4]);
     out[12..14].copy_from_slice(&face.table_records.len().to_be_bytes());
     out[16..20].copy_from_slice(&(ttf.len() as u32).to_be_bytes());
-    out[21] = 1;
+    out[20..22].copy_from_slice(&major.to_be_bytes());
+    out[22..24].copy_from_slice(&minor.to_be_bytes());
     let mut tables: Vec<_> = face.table_records.into_iter().enumerate().collect();
     tables.sort_unstable_by_key(|(_, row)| row.offset);
     for (i, row) in tables {
@@ -280,10 +281,20 @@ fn source(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<
     let angle = letters.plan.italic_angle;
     let weight = if letters.plan.style.bold() { 700 } else { 400 };
     let style_map = style.to_ascii_lowercase();
+    let metadata = &letters.plan.metadata;
+    let (major, minor) = metadata.version_parts()?;
     if format == "svg" {
         let descent = 1000 - ascent;
+        let metadata = if metadata.is_empty() {
+            String::new()
+        } else {
+            let mut resolved = metadata.clone();
+            resolved.version = format!("{major}.{minor:03}");
+            let json = serde_json::to_string(&resolved).map_err(|e| e.to_string())?;
+            format!("<metadata id=\"font-metadata\">{}</metadata>", vectorcraft_svg::xml_escape(&json))
+        };
         let mut svg = format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg"><defs><font id="font-{slug}-{}" horiz-adv-x="600"><font-face font-family="{family}" font-weight="{}" font-style="{}" slope="{angle}" units-per-em="1000" ascent="{ascent}" descent="{descent}"/><missing-glyph/><glyph unicode=" " glyph-name="space" horiz-adv-x="300"/>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg">{metadata}<defs><font id="font-{slug}-{}" horiz-adv-x="600"><font-face font-family="{family}" font-weight="{}" font-style="{}" slope="{angle}" units-per-em="1000" ascent="{ascent}" descent="{descent}"/><missing-glyph/><glyph unicode=" " glyph-name="space" horiz-adv-x="300"/>"#,
             style.replace(' ', ""),
             if letters.plan.style.bold() { "bold" } else { "normal" },
             if letters.plan.style.italic() { "italic" } else { "normal" },
@@ -306,10 +317,15 @@ fn source(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<
     let plist = |body: &str| format!(r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0">{body}</plist>"#);
     put("metainfo.plist", plist("<dict><key>formatVersion</key><integer>3</integer></dict>"));
     put("layercontents.plist", plist("<array><array><string>public.default</string><string>glyphs</string></array></array>"));
+    let mut properties = format!("<key>versionMajor</key><integer>{major}</integer><key>versionMinor</key><integer>{minor}</integer>");
+    for (_, key, value) in metadata.fields().filter(|(_, _, value)| !value.is_empty()) {
+        let value = vectorcraft_svg::xml_escape(value).replace('\r', "&#13;");
+        let _ = write!(properties, "<key>{key}</key><string>{value}</string>");
+    }
     put(
         "fontinfo.plist",
         plist(&format!(
-            "<dict><key>familyName</key><string>{family}</string><key>styleName</key><string>{style}</string><key>styleMapFamilyName</key><string>{family}</string><key>styleMapStyleName</key><string>{style_map}</string><key>openTypeOS2WeightClass</key><integer>{weight}</integer><key>italicAngle</key><integer>{angle}</integer><key>unitsPerEm</key><integer>1000</integer><key>ascender</key><integer>{ascent}</integer><key>descender</key><integer>{descent}</integer></dict>"
+            "<dict><key>familyName</key><string>{family}</string><key>styleName</key><string>{style}</string><key>styleMapFamilyName</key><string>{family}</string><key>styleMapStyleName</key><string>{style_map}</string><key>openTypeOS2WeightClass</key><integer>{weight}</integer><key>italicAngle</key><integer>{angle}</integer><key>unitsPerEm</key><integer>1000</integer><key>ascender</key><integer>{ascent}</integer><key>descender</key><integer>{descent}</integer>{properties}</dict>"
         )),
     );
     put("glyphs/space.glif", r#"<glyph name="space" format="2"><advance width="300"/><unicode hex="0020"/></glyph>"#.into());
@@ -352,6 +368,55 @@ mod tests {
         p.curve_to((0., 900.), (550., 900.), (550., 0.));
         p.close_path();
         Letters::from([('A', (p, 600))])
+    }
+
+    #[test]
+    fn authored_metadata_is_written_to_binary_and_source_fonts() -> Result<(), String> {
+        use crate::font_export::{Features, FontMetadata};
+        let mut letters = sample();
+        let metadata = FontMetadata {
+            version: "2.125".into(),
+            designer: "A & Б".into(),
+            license: "Use <conditionally>\r\nWith permission. 🖋".into(),
+            ..Default::default()
+        };
+        Features { metadata, ..Default::default() }.apply(&mut letters)?;
+        for format in ["ttf", "otf"] {
+            let bytes = export(&letters, "Proof", "", format)?;
+            let face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
+            let name = |id| face.names().into_iter().find(|record| record.name_id == id).and_then(|record| record.to_string());
+            assert_eq!(name(5).as_deref(), Some("Version 2.125"));
+            assert_eq!(name(9).as_deref(), Some("A & Б"));
+            assert_eq!(name(13).as_deref(), Some("Use <conditionally>\r\nWith permission. 🖋"));
+            let head = face.raw_face().table(ttf_parser::Tag::from_bytes(b"head")).ok_or("Missing head table")?;
+            assert_eq!(head.get(4..8), Some(&[0, 2, 32, 0][..]));
+        }
+        for (format, offset) in [("woff", 20), ("woff2", 24)] {
+            let bytes = export(&letters, "Proof", "", format)?;
+            assert_eq!(&bytes[offset..offset + 4], &[0, 2, 0, 125]);
+        }
+        let svg = String::from_utf8(export(&letters, "Proof", "", "svg")?).map_err(|e| e.to_string())?;
+        assert!(svg.contains("Use &lt;conditionally&gt;"));
+        let ufoz = export(&letters, "Proof", "", "ufoz")?;
+        let files = crate::cmd::fileio::zip::Archive::open(&ufoz, 20).map_err(|e| format!("{e:?}"))?;
+        let info = files.read("Proof.ufo/fontinfo.plist", 8192).map_err(|e| format!("{e:?}"))?.ok_or("Missing font information")?;
+        let info = String::from_utf8(info).map_err(|e| e.to_string())?;
+        assert!(info.contains("<key>versionMinor</key><integer>125</integer>"));
+        assert!(info.contains("<key>openTypeNameDesigner</key><string>A &amp; Б</string>"));
+        let plist = craft_xml::Options::default().strict().parse(info.as_bytes()).map_err(|e| e.to_string())?;
+        assert!(
+            plist.descendants().any(|item| item.is(craft_xml::Local("string")) && item.deep_text() == "Use <conditionally>\r\nWith permission. 🖋")
+        );
+        assert!(FontMetadata { version: "1.0001".into(), ..Default::default() }.validate().is_err());
+        assert!(serde_json::from_value::<Features>(serde_json::json!({"metadata": ["2.125"]})).is_err());
+        assert!(FontMetadata { vendor_url: "example.com".into(), ..Default::default() }.validate().is_err());
+        assert!(FontMetadata { vendor_url: "https://example.com:abc".into(), ..Default::default() }.validate().is_err());
+        assert!(FontMetadata { vendor_url: "https:example.com/path://item".into(), ..Default::default() }.validate().is_err());
+        assert!(FontMetadata { vendor_url: "https://example.com/license%ZZ".into(), ..Default::default() }.validate().is_err());
+        assert!(FontMetadata { vendor_url: "https://example.com/<license>".into(), ..Default::default() }.validate().is_err());
+        assert!(FontMetadata { vendor_url: "https://256.256.256.256/".into(), ..Default::default() }.validate().is_err());
+        assert!(FontMetadata { designer_url: "https://example.com:8443/@designer".into(), ..Default::default() }.validate().is_ok());
+        Ok(())
     }
 
     #[test]

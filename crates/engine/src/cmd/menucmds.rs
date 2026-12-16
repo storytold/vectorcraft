@@ -686,7 +686,7 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
                 k_mv = mv * (r_mv * 2.0 - 1.0);
                 k_rot = rot * (r_rot * 2.0 - 1.0);
             }
-            // The object's own box, turned with it, as the Transform panel and the dialog show it:
+            // The object's own box, turned with it, as the dialog shows it:
             // the scales act along its axes, about that box's reference point, so a turned square
             // keeps its shape and the size the dialog shows is the one it takes.
             let frame = vectorcraft_doc::OrientedBox { angle: d.bbox_angle(&[*id]), rect: own };

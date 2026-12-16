@@ -143,6 +143,7 @@ pub(crate) struct TypeEdgeEntry {
     /// The output pixel at the image's top-left corner.
     pub(crate) origin: (f64, f64),
     pub(crate) image: Arc<Pixmap>,
+    pub(crate) contour_fallbacks: usize,
 }
 
 /// How deep inline graphics nest (text in a symbol shown inline in text…) before they draw nothing.
@@ -155,6 +156,9 @@ pub(crate) static MISSING_INLINE_LOGGED: std::sync::atomic::AtomicBool = std::sy
 pub struct FrameStats {
     pub drawn: usize,
     pub culled: usize,
+    /// Contour gradients drawn with their first stop when rasterization could not proceed.
+    /// A raster drawn at reduced resolution does not add to this count.
+    pub contour_fallbacks: usize,
     /// How many times the frame's symbol boxes measured symbol art ([`SymbolBoxes::art_measured`]):
     /// the art boxes of symbols and how far the effects in their art paint past it. Pattern tiles
     /// and placed documents measure with symbol boxes of their own, which are not counted.

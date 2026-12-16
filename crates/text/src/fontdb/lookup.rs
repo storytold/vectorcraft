@@ -409,7 +409,9 @@ impl FontDb {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let key = family.to_ascii_lowercase();
-            if self.version_scanned.write().unwrap_or_else(|e| e.into_inner()).insert(key) {
+            // The guard goes before the files load: a file written again meanwhile clears the set.
+            let first = self.version_scanned.write().unwrap_or_else(|e| e.into_inner()).insert(key);
+            if first {
                 self.load_cataloged(family);
             }
         }
