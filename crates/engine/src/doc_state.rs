@@ -14,6 +14,20 @@ pub(crate) struct IsolationChanges {
     edit_choice: u64,
 }
 
+/// A repeatable Select command and the selection it used as its reference.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LastSelectionCommand {
+    pub command: String,
+    pub params: Value,
+    pub objects: Vec<NodeId>,
+    pub target: Option<NodeId>,
+    pub type_paths: bool,
+    /// The object a Select Same command took its reference from, when it had one.
+    pub reference: Option<NodeId>,
+    /// The active Appearance row's index and the row itself.
+    pub appearance_item: Option<(usize, vectorcraft_doc::AppearanceItem)>,
+}
+
 /// A document's window as the desktop app shows it ([`crate::Session::window_views`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WindowView {
@@ -54,14 +68,6 @@ impl WindowView {
 
 /// How many canceled interactions [`DocState::was_canceled`] remembers.
 const CANCELED_INTERACTIONS_KEPT: usize = 32;
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct SelectionQuery {
-    pub command: String,
-    pub params: Value,
-    pub objects: Vec<NodeId>,
-    pub layer: Option<NodeId>,
-}
 
 /// Per-document editing state.
 #[derive(Clone, Debug)]
@@ -129,8 +135,8 @@ pub struct DocState {
     /// `corners` when it scales; a drag keeps the params of its last preview with the values that
     /// preview noted ([`Session::note_journal`]).
     pub last_transform: Option<LastTransform>,
-    /// The query Select → Reselect repeats and the references it used.
-    pub(crate) last_selection_cmd: Option<SelectionQuery>,
+    /// What Select → Reselect repeats, including the selection modes used by the reference.
+    pub last_selection_cmd: Option<LastSelectionCommand>,
     /// The saved selection last recalled (`select.recall`), which Select → Update Selection
     /// changes. It is not saved with the file, and a recall is not an undo step.
     pub recalled_selection: RecalledSelection,

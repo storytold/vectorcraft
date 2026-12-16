@@ -343,11 +343,8 @@ fn candidates(s: &Session, f: impl Fn(&Node) -> bool) -> Result<Vec<NodeId>> {
 }
 
 fn finish_same(s: &mut Session, cmd: &str, ids: Vec<NodeId>) -> Result<Value> {
-    let from = s.doc()?.selection.objects.clone();
-    s.select(|_, sel| sel.set(ids))?;
-    let st = s.doc_mut()?;
-    st.last_selection_cmd = Some(crate::doc_state::SelectionQuery { command: cmd.to_string(), params: json!({}), objects: from, layer: None });
-    Ok(json!({ "count": st.selection.objects.len() }))
+    super::select::select_and_remember(s, cmd, &json!({}), ids)?;
+    Ok(json!({ "count": s.doc()?.selection.objects.len() }))
 }
 
 /// The objects `eq` matches with the [`first_selectable`] selected object.

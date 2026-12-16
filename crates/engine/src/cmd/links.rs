@@ -5033,8 +5033,9 @@ mod tests {
         ] {
             assert_eq!(unembed_stem(name), stem, "{name:?}");
         }
-        let long = unembed_stem(&"é".repeat(200));
-        assert!(long.len() <= 150 && long.chars().all(|c| c == 'é'), "{}", long.len());
+        let accents = "é".repeat(200);
+        assert_eq!(unembed_stem(&accents), "é".repeat(75));
+        assert_eq!(unembed_stem(&format!("a{accents}")), format!("a{}", "é".repeat(74)));
     }
 
     /// A clipping path mapped through a distorted image's corners keeps the points that lie on or

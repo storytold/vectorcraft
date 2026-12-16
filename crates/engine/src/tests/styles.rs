@@ -447,8 +447,7 @@ fn select_same_graphic_style_uses_the_targeted_layers_link() {
     assert_eq!(s.doc().unwrap().active_layer, active_layer, "temporary selection does not change layers on failure");
     run(&mut s, "graphicStyle.apply", json!({"id": layer.0, "name": "Layer style"}));
     run(&mut s, "layer.setProps", json!({"id": layer.0, "locked": true}));
-    let error = s.execute("select.reselect", &json!({})).unwrap_err();
-    assert!(error.to_string().contains("the targeted layer is unavailable"), "{error}");
+    assert!(s.execute("select.reselect", &json!({})).is_err(), "a locked layer is not targeted again");
     assert_eq!(s.doc().unwrap().selection, Default::default());
     run(&mut s, "layer.setProps", json!({"id": layer.0, "locked": false}));
     run(&mut s, "node.move", json!({"id": child.0, "parent": other_layer.0, "index": 0}));

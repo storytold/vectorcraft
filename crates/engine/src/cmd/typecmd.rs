@@ -393,7 +393,7 @@ pub(crate) fn refresh_bounds_for_first_frame(t: &mut TextObject) {
 
 /// The text-space bounds of area type's frame, when Auto Size can fit it: a rectangle (one
 /// subpath, as large as its bounds) of horizontal type in one row, with some height.
-fn auto_height_frame(t: &TextObject) -> Option<craft_geom::Rect> {
+pub(super) fn auto_height_frame(t: &TextObject) -> Option<craft_geom::Rect> {
     use craft_geom::Shape;
     let vectorcraft_doc::TextKind::Area { frame } = &t.kind else { return None };
     if t.area.fit != vectorcraft_doc::AreaFit::AutoHeight || t.vertical || t.area.rows > 1 || frame.subpaths.len() != 1 {

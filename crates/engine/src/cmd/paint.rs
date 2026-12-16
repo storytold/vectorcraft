@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Color, GradientPaint, Paint};
 use vectorcraft_doc::appearance::{FillLayer, StrokeLayer};
-use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, GraySource, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, GraySource, Node, NodeId, NodeKind, TextRun};
 use vectorcraft_tools::builder::{edges, faces, is_live_paint};
 
 use super::appearance::{ItemTarget, edit_items, edit_items_then, item_target, row_targets};
@@ -14,7 +14,7 @@ use super::{
     Affine, CommandSpec, Result, Session, always, appearance_owner, bad, bool_or, check_numbers, check_switches, cmd, color_value, has_doc,
     leaf_targets, ok, owns_members_appearance, paint_targets, str_param, switch_or,
 };
-use crate::inspect::text_strokes;
+use crate::inspect::proxy_text_strokes;
 use crate::{DocState, EngineError};
 
 /// The Live Paint Bucket's tool id. While it is active, a fill or stroke color chosen for no
@@ -183,7 +183,7 @@ pub fn proxy_specs() -> Vec<CommandSpec> {
             "Fill and Stroke",
             [],
             None,
-            "{} → {fill, stroke: the paints the Fill/Stroke proxies show (the Appearance panel's active item for the proxy of its kind, else the first selected object's, a group's first painted object's, a Live Paint group's first face's fill and first edge's stroke, for an object in a compound path or compound shape the outermost compound's, type: its first run's; else the defaults for new art; when that object is a gradient mesh with points picked by the Mesh tool, Direct Selection or the Lasso and no fill item is active, the fill is its first picked point's color), fillActive, fillMixed, strokeMixed: the selected objects' (or a selected group's contents') fills (strokes) differ, a Live Paint group counting with its faces' fills and its edges' strokes, shown as a \"?\" proxy (a gradient mesh with points picked counts with their colors), fillOpacity, strokeOpacity: 0..100, the opacity of the fill item that paint.setFill {opacity} sets (the stroke item that paint.setStroke {opacity} sets), from the first selected object (or painted object in a selected group; a selected path of a compound path stands for its compound, and a Live Paint group for its faces' fills and its edges' strokes) that has one (a gradient mesh's first picked point's), or null with nothing selected (the defaults for new art), for an object selected in a symbol instance, while the Live Paint Bucket is the active tool (for fillOpacity, also the Shape Builder), while the Type tool has characters selected, and when only type characters or objects without that item are selected}",
+            "{} → {fill, stroke: the paints the Fill/Stroke proxies show (the first selected character's paint when the range has only solid or no paint for that proxy; otherwise the Appearance panel's active item for the proxy of its kind, else the first selected object's, a group's first painted object's, a Live Paint group's first face's fill and first edge's stroke, for an object in a compound path or compound shape the outermost compound's, for whole text its first nonempty run's or its insertion paint when empty; else the defaults for new art; when that object is a gradient mesh with points picked by the Mesh tool, Direct Selection or the Lasso and no fill item is active, the fill is its first picked point's color), fillActive, fillMixed, strokeMixed: the selected objects' (or a selected group's contents') fills (strokes) differ, counting the selected characters for solid or no paint and nonempty runs for a whole type object whose characters supply the paint, a Live Paint group counting with its faces' fills and its edges' strokes, shown as a \"?\" proxy (a gradient mesh with points picked counts with their colors), fillOpacity, strokeOpacity: 0..100, the opacity of the fill item that paint.setFill {opacity} sets (the stroke item that paint.setStroke {opacity} sets), from the first selected object (or painted object in a selected group; a selected path of a compound path stands for its compound, and a Live Paint group for its faces' fills and its edges' strokes) that has one (a gradient mesh's first picked point's), or null with nothing selected (the defaults for new art), for an object selected in a symbol instance, while the Live Paint Bucket is the active tool (for fillOpacity, also the Shape Builder), while the Type tool has characters selected, and when only type characters or objects without that item are selected}",
             always,
             proxies
         ),
@@ -208,20 +208,67 @@ impl Session {
     /// The fill and stroke the Fill/Stroke proxies show: the Appearance panel's active item (in the
     /// first selected object's own stack) for the proxy of its kind, else the first selected
     /// object's (a group's first painted object's; a Live Paint group's first face's fill and first
-    /// edge's stroke, or the next selected object's when it has no face or edge; type: its first
-    /// run's), else the defaults for new art. When the object whose fill the proxy shows is a
-    /// gradient mesh with points picked ([`Session::fill_mesh_points`]), the fill is its first
-    /// picked point's paint, including its swatch link and tint. The Gradient tool uses the same
-    /// editable gradient for the proxy and the annotator.
+    /// edge's stroke, or the next selected object's when it has no face or edge; whole text: its
+    /// first nonempty run, or its insertion paint when empty), else the defaults for new art.
+    /// Selected characters take precedence when each has a solid color or None for that proxy.
+    /// When the object whose fill the proxy shows is a gradient mesh with points picked
+    /// ([`Session::fill_mesh_points`]), the fill is its first picked point's paint, including its
+    /// swatch link and tint. The Gradient tool uses the same editable gradient for the proxy and
+    /// the annotator.
     pub fn proxy_paints(&self) -> (Paint, Paint) {
+        let characters = self.selected_character_colors();
         let points = self.fill_mesh_points();
-        let show = |stroke: bool| match self.proxy_source(stroke) {
-            Some((n, None)) if !stroke && let Some(p) = picked_paints(&n, &points).first() => p.clone(),
-            Some((n, item)) => proxy_paint(&n, stroke, item),
-            None if stroke => self.paint.stroke.clone(),
-            None => self.paint.fill.clone(),
+        let show = |stroke: bool| {
+            if !self.tool_paints(stroke)
+                && let Some((paint, _)) = characters[usize::from(stroke)]
+            {
+                return paint.clone();
+            }
+            match self.proxy_source(stroke) {
+                Some((n, None)) if !stroke && let Some(p) = picked_paints(&n, &points).first() => p.clone(),
+                Some((n, item)) => proxy_paint(&n, stroke, item),
+                None if stroke => self.paint.stroke.clone(),
+                None => self.paint.fill.clone(),
+            }
         };
         (show(false), show(true))
+    }
+
+    /// The text, ordered byte range, and threaded-story flag for a character paint selection.
+    /// Moving this selection leaves the document revision unchanged.
+    pub fn proxy_text_selection(&self) -> Option<(NodeId, usize, usize, bool)> {
+        let (id, a, b, story) = super::textedit::selection_scope(self)?;
+        (a != b).then_some((id, a.min(b), a.max(b), story))
+    }
+
+    /// First paint and mixed state per proxy for the selected characters' solid colors or None.
+    /// Gradients and patterns use the existing object and appearance-row targets.
+    fn selected_character_colors(&self) -> [Option<(&Paint, bool)>; 2] {
+        let Some((id, start, end, story)) = self.proxy_text_selection() else { return [None, None] };
+        let Some(st) = self.active() else { return [None, None] };
+        let story = if story { super::threads::story_of(&st.doc, id) } else { vec![] };
+        let (frames, start, end) = if story.is_empty() { (std::slice::from_ref(&id), start, end) } else { (story.as_slice(), 0, usize::MAX) };
+        let styles: Vec<_> = frames
+            .iter()
+            .filter_map(|&frame| match &st.doc.node(frame)?.kind {
+                NodeKind::Text(text) => Some(text),
+                _ => None,
+            })
+            .flat_map(|text| character_styles(&text.runs, start, end))
+            .collect();
+        let compare = |paint: fn(&CharStyle) -> &Paint| {
+            let first = paint(styles.first().copied()?);
+            let mut mixed = false;
+            for &style in &styles {
+                let value = paint(style);
+                if !matches!(value, Paint::Solid { .. } | Paint::None) {
+                    return None;
+                }
+                mixed |= !same_in_proxy(first, value);
+            }
+            Some((first, mixed))
+        };
+        [compare(|style| &style.fill), compare(|style| &style.stroke)]
     }
 
     /// The object whose fill (or stroke) the proxy shows, with the Appearance panel's active item
@@ -303,8 +350,9 @@ impl Session {
         None
     }
 
-    /// The document node and optional appearance item whose paint the proxy for `stroke` shows
-    /// (`None` for the defaults, tool paint, or a symbol instance part).
+    /// The proxy's object-level paint source for `stroke`, with its optional Appearance item.
+    /// Selected characters can supply their own paint through [`Session::proxy_paints`].
+    /// Returns `None` for defaults, tool paint, or a symbol instance part.
     pub fn proxy_source_id(&self, stroke: bool) -> Option<(NodeId, Option<usize>)> {
         let st = self.active()?;
         if st.selection.symbol_part.is_some() {
@@ -412,8 +460,19 @@ impl Session {
     }
 }
 
-/// The fill or stroke a proxy shows for `n` ([`Node::proxy_paint_only`]: fill or stroke `item` when
-/// it is of that kind, type's first run, else the topmost one).
+/// The character styles in a byte range, with both ends rounded down as in a paint edit.
+fn character_styles(runs: &[TextRun], start: usize, end: usize) -> impl Iterator<Item = &CharStyle> {
+    let mut offset = 0;
+    runs.iter().filter_map(move |run| {
+        let at = |byte: usize| vectorcraft_text::edit::floor_char(&run.text, byte.saturating_sub(offset));
+        let selected = at(start) < at(end);
+        offset += run.text.len();
+        selected.then_some(&run.style)
+    })
+}
+
+/// The fill or stroke a proxy shows for `n`. Whole text uses its first nonempty run when its
+/// characters supply the paint. Empty text uses its insertion paint.
 pub(crate) fn proxy_paint(n: &Node, stroke: bool, item: Option<usize>) -> Paint {
     match n.proxy_paint_only(stroke, item) {
         Some(p) => p.clone(),
@@ -426,6 +485,18 @@ pub(crate) fn proxy_paint(n: &Node, stroke: bool, item: Option<usize>) -> Paint 
     }
 }
 
+/// Each paint that counts toward a mixed proxy without an active Appearance row.
+fn compared_paints(n: &Node, stroke: bool) -> impl Iterator<Item = Paint> + '_ {
+    let text = match &n.kind {
+        NodeKind::Text(text) if stroke || n.extras().colorize.is_none() => Some(text),
+        _ => None,
+    };
+    let mut paints =
+        text.into_iter().flat_map(|text| text.proxy_styles()).map(move |style| if stroke { &style.stroke } else { &style.fill }).peekable();
+    let fallback = paints.peek().is_none().then(|| proxy_paint(n, stroke, None));
+    paints.cloned().chain(fallback)
+}
+
 /// Do two paints look the same in a proxy? Solid colours compare without their swatch link and
 /// gradients without their per-object geometry.
 fn same_in_proxy(a: &Paint, b: &Paint) -> bool {
@@ -434,6 +505,10 @@ fn same_in_proxy(a: &Paint, b: &Paint) -> bool {
         (Paint::Gradient(x), Paint::Gradient(y)) => x.gradient == y.gradient,
         _ => a == b,
     }
+}
+
+fn paints_differ(mut paints: impl Iterator<Item = Paint>) -> bool {
+    paints.next().is_some_and(|first| paints.any(|paint| !same_in_proxy(&first, &paint)))
 }
 
 /// Does `n` stand for its contents in the proxies? Groups and layers do, and so do blends and other
@@ -674,10 +749,10 @@ impl SelectionPaints {
         #[cfg(test)]
         PAINTS_READ.with(|c| c.set(c.get() + fills.len()));
         for n in fills {
-            meet(&mut self.fill, proxy_paint(n, false, None));
+            compared_paints(n, false).for_each(|paint| meet(&mut self.fill, paint));
         }
         for n in strokes {
-            meet(&mut self.stroke, proxy_paint(n, true, None));
+            compared_paints(n, true).for_each(|paint| meet(&mut self.stroke, paint));
         }
         // As in `proxy_weight_mixed`: the node each id names.
         let step = |count: &mut usize, yes: bool| {
@@ -694,7 +769,7 @@ impl SelectionPaints {
             painted(appearance_owner(doc, n), true, true, &mut nodes);
             for n in nodes {
                 let widths: Vec<f64> = match &n.kind {
-                    NodeKind::Text(t) => text_strokes(t).map(|s| s.width).collect(),
+                    NodeKind::Text(t) => proxy_text_strokes(t).map(|s| s.width).collect(),
                     _ => n.appearance.stroke().map(|s| s.width).into_iter().collect(),
                 };
                 #[cfg(test)]
@@ -762,20 +837,15 @@ impl DocState {
             painted(n, true, true, &mut strokes);
         }
         let differ = |stroke: bool| {
-            let item = first.and_then(|f| f.appearance.item_of_kind(item, !stroke));
-            let set = if item.is_some() {
-                &selected
-            } else if stroke {
-                &strokes
-            } else {
-                &fills
-            };
-            let mut paints = set.iter().flat_map(|n| match picked_paints(n, if stroke || item.is_some() { &[] } else { points }) {
-                c if c.is_empty() => vec![proxy_paint(n, stroke, item)],
-                c => c,
-            });
-            let Some(p0) = paints.next() else { return false };
-            paints.any(|p| !same_in_proxy(&p0, &p))
+            if let Some(item) = first.and_then(|f| f.appearance.item_of_kind(item, !stroke)) {
+                return paints_differ(selected.iter().map(|n| proxy_paint(n, stroke, Some(item))));
+            }
+            let (set, points) = if stroke { (&strokes, &[][..]) } else { (&fills, points) };
+            paints_differ(set.iter().flat_map(|&n| {
+                let picked = picked_paints(n, points);
+                let compared = picked.is_empty().then(|| compared_paints(n, stroke));
+                picked.into_iter().chain(compared.into_iter().flatten())
+            }))
         };
         (differ(false), differ(true))
     }
@@ -838,12 +908,27 @@ impl Session {
     /// [`DocState::proxy_mixed`] of the active document for the Appearance panel's active item.
     /// A gradient mesh with points picked ([`Session::fill_mesh_points`]) counts with their colors.
     /// A proxy that stands for the color the active tool paints with ([`Session::tool_paints`]) is
-    /// not mixed ([`Session::proxy_source`]).
+    /// not mixed ([`Session::proxy_source`]). For selected characters with solid or no paint,
+    /// only the selected characters count.
     pub fn proxy_mixed(&self) -> (bool, bool) {
+        self.proxy_mixed_with_tally(None)
+    }
+
+    /// Use a whole-object tally when available, with selected characters overriding each applicable paint.
+    pub(crate) fn proxy_mixed_with_tally(&self, paints: Option<&SelectionPaints>) -> (bool, bool) {
         if self.tool_paints(false) && self.tool_paints(true) {
             return (false, false);
         }
-        let (fill, stroke) = self.active().map_or((false, false), |st| st.proxy_mixed_with(self.appearance_item(), &self.fill_mesh_points()));
+        let [characters_fill, characters_stroke] = self.selected_character_colors();
+        let (fill, stroke) = if characters_fill.is_some() && characters_stroke.is_some() {
+            (false, false)
+        } else if let Some(paints) = paints {
+            (paints.fill_mixed(), paints.stroke_mixed())
+        } else {
+            self.active().map_or((false, false), |st| st.proxy_mixed_with(self.appearance_item(), &self.fill_mesh_points()))
+        };
+        let fill = characters_fill.map_or(fill, |(_, mixed)| mixed);
+        let stroke = characters_stroke.map_or(stroke, |(_, mixed)| mixed);
         (fill && !self.tool_paints(false), stroke && !self.tool_paints(true))
     }
 
