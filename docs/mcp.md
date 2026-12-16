@@ -12383,6 +12383,8 @@ waits when it goes down: held for the delay, it runs its hold shortcut once and 
 go; let go sooner, it runs what the key runs without a hold shortcut, at the release. Another key pressed while one
 waits, or Cmd, Ctrl or Alt pressed then, ends the wait first, so keys act in the order they went down. The window losing
 the keyboard, a dialog, a text field, Presentation Mode or an input method composition ends the wait and runs nothing.
+The Keyboard Shortcuts dialog's Test Hold Shortcuts mode measures key presses and releases delivered to the window while
+keeping ordinary shortcuts gated. Native menu equivalents and system shortcuts cannot be timed there.
 Keys without a hold shortcut run on their press as before, and so does a letter with Shift when only the letter alone
 has a hold shortcut, or a key the active tool uses itself (E with the Extend Path tool). When one entry holds a key with
 Shift (Shift+1) and another the character it types (`!`), that key runs the hold shortcut of the first.
