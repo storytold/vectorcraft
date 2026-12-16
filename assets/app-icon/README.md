@@ -24,7 +24,7 @@ artwork. Licence: see `LICENSE.txt`.
 | File | What | Used by |
 |---|---|---|
 | `vectorcraft.svg` | master vector (traced at 2048 px, about 700 KB) | source for everything below |
-| `vectorcraft-small.svg` | lighter vector (traced at 1024 px, about 370 KB) | source trace |
+| `vectorcraft-small.svg` | lighter vector (traced at 1024 px, about 370 KB) | `packaging/macos/dmg/background.svg` |
 | `vectorcraft-1024.png` | full tile, 1024 px | docs, store listings |
 | `vectorcraft-macos-512.png` | tile with Apple margin, 512 px | runtime Dock icon (`apps/vectorcraft/src/main.rs`) |
 | `vectorcraft.icns` | macOS icon set, 16 to 1024 px | `cargo xtask bundle` (`CFBundleIconFile`) |
@@ -48,7 +48,7 @@ artwork. Licence: see `LICENSE.txt`.
 
 ## Regenerate
 
-Edit or replace `vectorcraft.svg`, then run `packaging/icons.sh`
+Edit or replace `vectorcraft.svg` and `vectorcraft-small.svg` (the DMG background links the small trace), then run `packaging/icons.sh`
 (needs `resvg`; `iconutil` on macOS for the `.icns`). It writes every PNG, the `.ico` (via
 `cargo xtask ico`) and the `.icns`.
 
