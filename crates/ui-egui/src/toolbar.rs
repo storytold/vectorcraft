@@ -151,8 +151,25 @@ pub(crate) fn open_strips(app: &VectorcraftApp, owner: &Owner) -> Vec<String> {
 pub(crate) fn close_gone_strips(app: &mut VectorcraftApp, owner: &Owner) {
     let held = held_strips(app, owner);
     let ctx = app.ui_ctx.clone();
+    let mut count = 0;
     for strip in open_strips(app, owner).into_iter().filter(|strip| !held.contains(strip)) {
-        crate::panel_docking::apply(app, ctx.as_ref(), vec![Action::close(strip)]).ok();
+        if let Ok(closed) = crate::panel_docking::apply(app, ctx.as_ref(), vec![Action::close(strip.clone())]) {
+            if closed.is_empty() {
+                app.dock_rt.pending_strip_closures.push(strip);
+            }
+            count += closed.len();
+        }
+    }
+    announce_closed_strips(app, count);
+}
+
+/// Report in the status bar, a live region, that `count` strips closed because their group has gone; with none it
+/// reports nothing. The status keeps the English text, which the status bar translates when it shows it.
+pub(crate) fn announce_closed_strips(app: &mut VectorcraftApp, count: usize) {
+    match count {
+        0 => {}
+        1 => app.status("Closed a tool strip whose group is no longer in the toolbar."),
+        _ => app.status("Closed tool strips whose groups are no longer in the toolbar."),
     }
 }
 

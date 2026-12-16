@@ -60,7 +60,7 @@ pub fn wrap(lock: &Path, argv: &[OsString]) -> ExitCode {
         eprintln!("xtask: {LOCK_ENV} is set, and cargo passed no rustc to wrap");
         return ExitCode::from(2);
     };
-    // The lock is released when `_held` closes, after rustc exits.
+    // The lock is released when `_held` drops, after rustc exits.
     let _held = match crate_name(args).map(|_| take(lock, alone(args))) {
         Some(Err(e)) => {
             eprintln!("xtask: rustc lock {}: {e}", lock.display());
@@ -87,15 +87,29 @@ pub fn wrap(lock: &Path, argv: &[OsString]) -> ExitCode {
     }
 }
 
+/// A lock that [`take`] holds; dropping it unlocks the file.
+///
+/// On Unix, closing the file alone releases the lock only when no other copy of its descriptor is
+/// open: a process forked by another thread holds a copy until it runs its program. Unlocking
+/// releases the lock for every copy.
+struct Held(File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // When unlocking fails, the lock is released when the last copy of the descriptor closes.
+        let _ = self.0.unlock();
+    }
+}
+
 /// Opens `lock` and locks it, exclusively when `exclusive`, shared otherwise.
-fn take(lock: &Path, exclusive: bool) -> std::io::Result<File> {
+fn take(lock: &Path, exclusive: bool) -> std::io::Result<Held> {
     let file = File::options().read(true).write(true).create(true).truncate(false).open(lock)?;
     if exclusive {
         file.lock()?;
     } else {
         file.lock_shared()?;
     }
-    Ok(file)
+    Ok(Held(file))
 }
 
 #[cfg(test)]
@@ -133,5 +147,19 @@ mod tests {
         assert!(matches!(shared.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock)), "the exclusive holder keeps shared compiles out");
         drop(alone);
         shared.try_lock_shared().unwrap();
+    }
+
+    #[test]
+    fn a_released_lock_is_free_while_a_copy_of_its_descriptor_is_still_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("rustc.lock");
+        let alone = take(&lock, true).unwrap();
+        // A process that another test thread forks holds a copy like this until it runs its program.
+        let copy = alone.0.try_clone().unwrap();
+        let shared = File::options().read(true).open(&lock).unwrap();
+        assert!(matches!(shared.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock)), "the exclusive holder keeps shared compiles out");
+        drop(alone);
+        assert!(shared.try_lock_shared().is_ok(), "dropping the holder frees the lock while the copy is still open");
+        drop(copy);
     }
 }

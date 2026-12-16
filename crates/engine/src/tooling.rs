@@ -48,6 +48,8 @@ pub struct ViewInfo {
     pub smart_guides: bool,
     /// View → Show Guides: the ruler guides show (and, unlocked, can be picked).
     pub guides: bool,
+    /// View → Hide Template.
+    pub hide_templates: bool,
     pub snap_to_grid: bool,
     /// View → Pixel Preview: while it is on, the tools use no Smart Guides.
     pub pixel_preview: bool,
@@ -85,6 +87,7 @@ impl Default for ViewInfo {
             outline: false,
             smart_guides: true,
             guides: true,
+            hide_templates: false,
             snap_to_grid: false,
             pixel_preview: false,
             show_bbox: true,
@@ -679,6 +682,7 @@ impl Session {
             smart_guides,
             guides: view.guides && !self.menu.guides_locked,
             guides_visible: view.guides,
+            hide_templates: view.hide_templates,
             snap_to_grid: view.snap_to_grid,
             show_bbox: view.show_bbox,
             // Snap to Grid and Snap to Pixel are exclusive, as in Illustrator; left both on, the grid
@@ -1445,6 +1449,10 @@ impl Session {
     }
 
     fn tool_key_now(&mut self, key: ToolKey, mods: Mods, view: ViewInfo) -> Result<Vec<UiRequest>> {
+        // A key acts on the text on show: a panel field's preview is kept first as its own undo step.
+        if self.field_preview_open() {
+            self.commit_interaction()?;
+        }
         self.tell_tool_history_moved();
         self.note_cmd_held(&mods);
         // 1–4 pick the active perspective plane while the grid is shown.
@@ -1576,6 +1584,12 @@ impl Session {
 
     pub fn tool_busy(&self) -> bool {
         self.tool.busy()
+    }
+
+    /// Whether the release of the held press can edit the document (`Tool::edits_on_release`). For a Type tool, a press
+    /// away from type can create new type on release. A plain click away during an edit only ends the edit.
+    pub fn tool_edits_on_release(&self) -> bool {
+        self.tool.edits_on_release()
     }
 
     /// Whether a tool began or joined the active document's interaction.
@@ -2044,6 +2058,10 @@ impl Session {
     /// After `edit.undo` or `edit.redo` (`cmd`), the tool is told first, so the Type tool puts the
     /// caret where the step changed the text.
     pub(crate) fn after_command(&mut self, cmd: Option<&str>) {
+        // A panel field's tentative text stays out of the Type tool's undo tracking while the selection stays the same.
+        if self.field_preview_open() && self.active().is_some_and(|st| st.interaction.as_ref().is_some_and(|it| *it.selection == st.selection)) {
+            return;
+        }
         if self.in_tool_actions || (!self.tool.wants_text() && !matches!(self.tool.id(), "eyedropper" | vectorcraft_tools::curvature_circle::ID)) {
             return;
         }
@@ -2138,6 +2156,12 @@ impl Session {
         r
     }
 
+    /// Whether the open interaction is a panel field's preview ([`crate::Interaction::field_preview`]) that no tool
+    /// drag joined.
+    pub(crate) fn field_preview_open(&self) -> bool {
+        self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.dialog && it.field_preview && !it.tool && !it.tool_joined)
+    }
+
     /// Runs the tool's actions in order. With `holds`, a preview is kept in [`Self::sampled_preview`]
     /// in place of the one kept before it, and the kept preview is applied before any other action.
     fn run_tool_actions(&mut self, acts: Vec<Action>, holds: bool) -> Result<Vec<UiRequest>> {
@@ -2148,6 +2172,10 @@ impl Session {
             }
             match a {
                 Action::Begin(label) => {
+                    // Typing edits the text on show: a panel field's preview is kept first as its own undo step.
+                    if label == "Typing" && self.field_preview_open() {
+                        self.commit_interaction()?;
+                    }
                     // The snapshot of the interaction open before, which the tool's drag then joins.
                     let open = self.active().and_then(|st| st.interaction.as_ref()).map(|it| std::sync::Arc::as_ptr(&it.doc));
                     // Beginning settles typing in progress and opens a new interaction, even when the
@@ -2186,6 +2214,7 @@ impl Session {
                             let isolation = it.isolation;
                             let isolation_changes = it.isolation_changes;
                             it.preview = Some((cmd, p));
+                            it.preview_warn_on_snap = false;
                             it.preview_queued = true;
                             it.preview_commands.clear();
                             crate::deselect_hidden(&menu, &st.doc, &mut st.selection);
@@ -2338,6 +2367,7 @@ impl Session {
                 it.plane_placed,
                 it.preview_commands.clone(),
                 it.preview_queued,
+                it.preview_warn_on_snap,
             );
             (st.doc.clone(), st.selection.clone(), st.isolation, st.revision, self.pending_paint.clone(), interaction_fields)
         };
@@ -2366,6 +2396,7 @@ impl Session {
                 it.plane_placed = interaction_fields.3;
                 it.preview_commands = interaction_fields.4;
                 it.preview_queued = interaction_fields.5;
+                it.preview_warn_on_snap = interaction_fields.6;
             }
         }
         self.pending_paint = paint;

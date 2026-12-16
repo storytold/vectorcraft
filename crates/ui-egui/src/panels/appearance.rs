@@ -978,11 +978,36 @@ fn paint_swatch(label: impl Into<Label>, paint: &Paint) -> Swatch {
     Swatch::new(label, color).face(paint_preview::rect_face(paint)).size(ControlSize::Sm)
 }
 
-/// The weight field of a stroke row, or the room it takes in a fill row: the Stroke panel's field as a small control,
-/// as the row's swatch is, without the presets list (a step still stops at each preset), so the row's label shows
-/// whole in the narrowest group.
+/// The small weight field of a stroke row, or the room it takes in a fill row. It uses the Stroke panel's step arrows
+/// without the presets list so the row's label fits in the narrowest group. [`row_weight_decimals`] limits the displayed
+/// decimals to leave room for the whole unit, as in "0.35 mm".
 fn row_weight(app: &VectorcraftApp, weight: Option<f64>, target: &impl egui::AsIdSalt) -> NumberField<'static> {
-    stroke::steps_weight(app, weight, target).size(ControlSize::Sm)
+    let field = stroke::steps_weight(app, weight, target, Some(row_weight_decimals)).size(ControlSize::Sm);
+    if app.session.stroke_unit() == vectorcraft_doc::Unit::Picas { field.sizing(craft::ui::contract::Sizing::Content) } else { field }
+}
+
+/// The most decimals a stroke row's weight field shows for `shown`, the weight in the unit the field shows, where
+/// `one_point` is 1 pt in that unit: one from 10 on, so the widest weight ("352.8 mm") fits the field with its unit,
+/// and two below 10. It shows more where fewer would hide a change or a stroke: enough that a 1 pt step changes the
+/// shown value ("10.01 in" after "10 in"), and enough that a thin stroke does not read as zero ("0.0003 in" for
+/// 0.02 pt), up to [`ROW_WEIGHT_MOST_DECIMALS`]. Fine steps follow the tenth-point grid even when the text stays the same.
+fn row_weight_decimals(shown: f64, one_point: f64) -> usize {
+    let base = if shown.abs() >= 10.0 { 1 } else { 2 };
+    base.max(decimals_to_show(one_point)).max(decimals_to_show(shown)).min(ROW_WEIGHT_MOST_DECIMALS)
+}
+
+/// The decimals a stroke row's weight field shows at most: those of the Stroke panel's field in inches.
+const ROW_WEIGHT_MOST_DECIMALS: usize = 4;
+
+/// The decimals that show `value`'s first significant digit: none from 1 on, 1 for 0.35, 4 for 0.0003; none for 0.
+fn decimals_to_show(value: f64) -> usize {
+    let value = value.abs();
+    if value == 0.0 || value >= 1.0 || !value.is_finite() {
+        return 0;
+    }
+    // `value` is in (0, 1), so the logarithm is negative and its ceiling is at least 1.
+    let places = (-value.log10()).ceil();
+    if places >= ROW_WEIGHT_MOST_DECIMALS as f64 { ROW_WEIGHT_MOST_DECIMALS } else { places as usize }
 }
 
 /// A stroke row's notes after the weight: its brush and "Dashed".

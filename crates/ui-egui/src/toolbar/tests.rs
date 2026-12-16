@@ -884,6 +884,96 @@ fn an_open_toolbar_strip_closes_when_its_group_has_gone() {
     }
 }
 
+/// An open strip torn off the Tools panel closes when an Edit Toolbar edit leaves no group led by its first tool: the
+/// tool removed, its group removed, or the tool moved into another group. An edit that keeps the group's first tool
+/// keeps the strip.
+#[test]
+fn an_open_tools_strip_closes_when_an_edit_takes_its_group_away() {
+    let cases = [
+        ("Pen removed", json!({"tool": "pen"}), "toolbar.removeTool"),
+        ("group removed", json!({"tool": "pen", "group": true}), "toolbar.removeTool"),
+        ("Pen moved into the Selection group", json!({"tool": "pen", "slot": 0, "place": "group"}), "toolbar.addTool"),
+    ];
+    for (case, params, id) in cases {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let strip = strip_id(&Owner::Tools, "pen");
+        let open = |app: &VectorcraftApp| crate::panel_docking::layout_of(&app.ui).contains(&strip);
+        assert_eq!(app.run("window.floatTools", json!({"tool": "pen", "floating": true})).unwrap(), json!(true));
+        app.run("toolbar.removeTool", json!({"tool": "addAnchor"})).unwrap();
+        assert!(open(&app), "{case}: Pen still leads its group, so its strip stays");
+
+        app.run(id, params).unwrap();
+
+        assert!(!open(&app), "{case}: no group of the toolbar starts with Pen, so its strip closes");
+        assert!(!is_floating(&app, None, "pen"), "{case}");
+    }
+}
+
+/// The status bar reports a strip that an Edit Toolbar edit closes, and an edit that closes none leaves the status as
+/// it was.
+#[test]
+fn a_toolbar_edit_announces_an_automatic_strip_closure() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("toolbar.addTool", json!({"tool": "star", "slot": 0, "place": "after"})).unwrap();
+    app.run("toolbar.addTool", json!({"tool": "spiral", "slot": 1, "place": "group"})).unwrap();
+    app.run("window.floatTools", json!({"tool": "star", "floating": true})).unwrap();
+    app.status("Previous status");
+
+    app.run("toolbar.removeTool", json!({"tool": "addAnchor"})).unwrap();
+    assert_eq!(app.ui.status, "Previous status");
+
+    app.run("toolbar.reset", json!({})).unwrap();
+    assert_eq!(app.ui.status, "Closed a tool strip whose group is no longer in the toolbar.");
+}
+
+/// `toolbar.reset` on the Tools panel closes an open strip whose group the toolbar as it ships does not have, and keeps
+/// one whose group it has.
+#[test]
+fn resetting_the_tools_panel_closes_a_strip_whose_group_has_gone() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let (star, pen) = (strip_id(&Owner::Tools, "star"), strip_id(&Owner::Tools, "pen"));
+    let open = |app: &VectorcraftApp, strip: &String| crate::panel_docking::layout_of(&app.ui).contains(strip);
+    app.run("toolbar.addTool", json!({"tool": "star", "slot": 0, "place": "after"})).unwrap();
+    app.run("toolbar.addTool", json!({"tool": "spiral", "slot": 1, "place": "group"})).unwrap();
+    app.run("window.floatTools", json!({"tool": "star", "floating": true})).unwrap();
+    app.run("window.floatTools", json!({"tool": "pen", "floating": true})).unwrap();
+    assert!(open(&app, &star) && open(&app, &pen));
+
+    app.run("toolbar.reset", json!({})).unwrap();
+
+    assert!(!open(&app, &star), "the Basic toolbar as it ships has no group led by Star");
+    assert!(open(&app, &pen), "the Basic toolbar as it ships keeps the Pen group");
+}
+
+/// An Edit Toolbar command that leaves the Tools panel's toolbar as it was (a tool that isn't in it removed, a reset
+/// of the toolbar as it ships) keeps an open strip, even one whose group the toolbar does not have, as a restored
+/// workspace can leave.
+#[test]
+fn an_edit_that_changes_nothing_keeps_the_open_tools_strips() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let star = strip_id(&Owner::Tools, "star");
+    let open = |app: &VectorcraftApp| crate::panel_docking::layout_of(&app.ui).contains(&star);
+    let toolbar = |slots: serde_json::Value| serde_json::from_value(json!([{"name": "Shapes", "slots": slots}])).unwrap();
+    app.ui.toolbar_edits.basic = Some(toolbar(json!([["star", "spiral"], ["ellipse"]])));
+    app.run("window.floatTools", json!({"tool": "star", "floating": true})).unwrap();
+    assert!(open(&app));
+    // The toolbar changes without a command, as switching to a workspace that floats the strip leaves it.
+    app.ui.toolbar_edits.basic = None;
+
+    app.run("toolbar.reset", json!({})).unwrap();
+
+    assert!(open(&app), "the toolbar already ships as it is, so the reset keeps the Star strip");
+    app.ui.toolbar_edits.basic = Some(toolbar(json!([["ellipse"]])));
+
+    app.run("toolbar.removeTool", json!({"tool": "star"})).unwrap();
+
+    assert!(open(&app), "Star isn't in the toolbar, so removing it keeps the Star strip");
+
+    app.run("toolbar.removeTool", json!({"tool": "ellipse"})).unwrap();
+
+    assert!(!open(&app), "removing Ellipse changes the toolbar, so the Star strip closes");
+}
+
 /// Switching the Tools panel to the Advanced toolbar, by its value or by a toggle, closes an open strip whose group
 /// that toolbar does not have (Area Type), and keeps one whose group it has (Pen).
 #[test]
