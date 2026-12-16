@@ -3326,6 +3326,16 @@ the item last. A text `start` or `end` is past the end of the text. `object.slic
 For `object.setBounds`, `reference` accepts whole numbers of 0 or more, including floating-point representations
 such as `0.0`. Negative, fractional and null values are errors. An omitted `reference` uses the center point, 4.
 These rules apply to both whole objects and directly selected anchors.
+The Transform box for a selected group uses its visible members, including when it holds elements
+placed from SVG with `display:none`. Hidden members stay editable and move and scale with the group.
+An unclipped group with all art hidden can still be sized when selected through Layers, and so can a clip group whose
+art is all hidden. A clip group inside a selected group adds its frame if the clip shows art or a
+containing group's own fill or stroke paints the frame.
+For placed SVG art, `file.place` reports the geometric size of the visible art. A clip containing only hidden
+art adds no size unless its clipping path paints or a containing group's own fill or stroke paints the frame.
+A clip holding shown art adds its whole clipping frame, so the
+reported size can be larger than the visible art. An explicit crop reports its frame. The Transform box of the
+placed art follows the same rule.
 An index or place given as a value that is not a whole number of 0 or more, such as `"3"`, `2.5`, `-1` or `true`, is
 refused with `` `anchor` must be a whole number ``, naming the key: `anchor` of `path.setHandle`, `path.moveAnchor` and
 `text.setPathHandle`, `segment` of `path.insertAnchor`, `to` of `artboard.reorder`, `library.moveGroup` and
