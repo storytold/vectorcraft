@@ -54,6 +54,34 @@ fn vector_annotator_skips_a_contour_fill_before_a_linear_fill() {
 }
 
 #[test]
+fn freeform_annotator_follows_a_linear_fill_selected_before_a_freeform_fill() {
+    use vectorcraft_color::{Color, Freeform, FreeformPoint};
+
+    let (mut d, mut s) = graded(two());
+    let linear = s.objects[0];
+    let freeform = d.alloc_id();
+    let mut appearance = vectorcraft_doc::Appearance::default_art();
+    let mut gradient = GradientPaint::new(Gradient::new(GradientKind::Freeform, two()));
+    gradient.freeform = Some(Freeform {
+        points: vec![FreeformPoint::new(Point::new(250.0, 130.0), Color::BLACK), FreeformPoint::new(Point::new(290.0, 170.0), Color::BLACK)],
+        ..Default::default()
+    });
+    appearance.set_fill(Paint::Gradient(Box::new(gradient)));
+    let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(220.0, 100.0, 320.0, 200.0));
+    d.insert(Some(d.layers[0].id), 1, Node::path(freeform, shape, appearance)).unwrap();
+    s.set([linear, freeform]);
+
+    let paint = paint();
+    let context = cx(&d, &s, &paint);
+    assert!(FreeformAnnotator::of(&context).is_none());
+    let (_, geom) = d.node(linear).unwrap().proxy_gradient(false, None).unwrap();
+    assert_eq!(Annotator::of(&context).unwrap().geom, geom);
+
+    s.set([freeform, linear]);
+    assert_eq!(FreeformAnnotator::of(&cx(&d, &s, &paint)).unwrap().id, freeform);
+}
+
+#[test]
 fn gradient_tool_hides_handles_on_generated_graph_design_art() {
     let (mut d, mut s) = graded(two());
     let layer = d.layers[0].id;

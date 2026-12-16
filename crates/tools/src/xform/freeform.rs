@@ -33,8 +33,8 @@ const RING_MIN: f64 = 16.0;
 /// A press becomes a drag after this much movement, screen pixels.
 const DRAG_START: f64 = 3.0;
 
-/// The freeform gradient behind the active proxy of the first selected object that has one: its
-/// points in document coordinates and the length spreads are fractions of there.
+/// The freeform annotator uses the first editable gradient in selection order if it is freeform.
+/// It stores points in document coordinates and a scale for converting spreads to document units.
 pub(super) struct Annotator {
     /// The object it paints.
     pub id: NodeId,
@@ -46,7 +46,7 @@ pub(super) struct Annotator {
 impl Annotator {
     pub fn of(cx: &ToolContext) -> Option<Self> {
         let stroke = !cx.fill_active;
-        let (n, item) = super::gradient::gradient_source(cx.doc, cx.selection, stroke, super::gradient::paint_item(cx), true)?;
+        let (n, item) = super::gradient::annotatable_gradient_source(cx.doc, cx.selection, stroke, super::gradient::paint_item(cx))?;
         let (freeform, scale) = n.proxy_freeform(stroke, item)?;
         Some(Self { id: n.id, item, freeform, scale })
     }
