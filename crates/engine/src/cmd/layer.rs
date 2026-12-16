@@ -1171,7 +1171,7 @@ fn video_pixel_aspect(p: &Value, cmd: &str) -> Result<Option<f64>> {
     }
 }
 
-fn artboard_new(s: &mut Session, p: &Value) -> Result<Value> {
+pub(crate) fn artboard_new(s: &mut Session, p: &Value) -> Result<Value> {
     let d0 = &s.doc()?.doc;
     let def = d0.default_new_artboard_rect();
     let color = artboard_color(p, "artboard.new")?.flatten();

@@ -56,6 +56,7 @@ enum PickReply {
     Open,
     OpenWithPickerFailures,
     Save,
+    SaveWithFailures,
 }
 
 /// A replace question on the dialog host, and what proceeding runs.
@@ -173,6 +174,18 @@ pub(crate) fn save(
     then: impl FnOnce(&mut VectorcraftApp, Picked) -> Result<Value, String> + 'static,
 ) -> Value {
     start(app, owner, |files| files.save(request, bytes), PickReply::Save, None, then)
+}
+
+/// Like [`save`], but delivers a failed save to `then` as `Picked::Failed`, for a requester that shows
+/// the error where the status bar may be hidden.
+pub(crate) fn save_with_failures(
+    app: &mut VectorcraftApp,
+    request: PickRequest,
+    bytes: Vec<u8>,
+    owner: Owner,
+    then: impl FnOnce(&mut VectorcraftApp, Picked) -> Result<Value, String> + 'static,
+) -> Value {
+    start(app, owner, |files| files.save(request, bytes), PickReply::SaveWithFailures, None, then)
 }
 
 /// Asks the file service with `ask` and files `then` for its answer.
