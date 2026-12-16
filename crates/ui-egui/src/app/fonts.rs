@@ -39,13 +39,13 @@ impl VectorcraftApp {
         let _ = ctx;
     }
 
-    /// Once per frame: when the watch ([`Self::watch_fonts`]) found fonts installed or removed since the last look,
+    /// Once per frame, and before each document check that `ui.pdfSummary.save` runs: when the watch ([`Self::watch_fonts`]) found fonts installed or removed since the last look,
     /// runs `text.rescanFonts`, so documents and lists take up the fonts it found. It reads no input, so a second pass
     /// of a frame changes nothing.
     // PLAN: contract row ty.S2 keys this on the catalog's generation; that also moves when a document's own fonts are
     // added or removed and when another app in the process rescans, which production's look at the installed fonts
     // never rescanned for, so it is keyed on what the watch found.
-    pub(super) fn follow_fonts(&mut self) {
+    pub(crate) fn follow_fonts(&mut self) {
         if self.fonts_changed.swap(false, std::sync::atomic::Ordering::AcqRel) {
             // A failure shows in the status bar, as the menu item's does.
             let _ = self.run("text.rescanFonts", json!({}));

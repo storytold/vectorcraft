@@ -127,7 +127,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "type.createFont",
         "Create Font…",
         "",
-        "{} opens the font editor for character artboards. The editor previews text and exports TTF, OTF, WOFF, WOFF2, SVG and UFOZ files.",
+        "{} opens Create Font. Import outlines from TTF or OTF into a new drawing. With a drawing open, preview text or export character artboards as TTF, OTF, WOFF, WOFF2, SVG or UFOZ.",
     ),
     ("type.findFont", "Find Font…", "", "{} open the Find Font dialog (engine: text.fonts / text.replaceFont / select.font)"),
     (
@@ -632,13 +632,13 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "toolbar.addTool",
         "Toolbar: Add Tool",
         "",
-        "{tool: id, slot?: n, place?: \"before\"|\"after\"|\"group\", toolbar?: name} put `tool` in the current (Basic or Advanced) toolbar (with `toolbar`, in that toolbar made with New Toolbar), moving it if it is there already: before (default) or after slot `slot` (0 = the first; omitted: at the end) in its own slot, or into that slot's group (its flyout), as dropping a tool from the Edit Toolbar drawer does; saved with the preferences; returns the toolbar's slots (lists of tool ids)",
+        "{tool: id, slot?: n, place?: \"before\"|\"after\"|\"group\", toolbar?: name} put `tool` in the current (Basic or Advanced) toolbar (with `toolbar`, in that toolbar made with New Toolbar), moving it if it is there already: before (default) or after slot `slot` (0 = the first; omitted: at the end) in its own slot, or into that slot's group (its flyout), as dropping a tool from the Edit Toolbar drawer does; saved with the preferences; a change closes each open strip torn off the toolbar whose group has gone; returns the toolbar's slots (lists of tool ids)",
     ),
     (
         "toolbar.removeTool",
         "Toolbar: Remove Tool",
         "",
-        "{tool: id, group?: bool, toolbar?: name} take `tool` (with `group`, its whole group) out of the current toolbar (with `toolbar`, out of that toolbar made with New Toolbar; one not in it stays out), as dragging it into the Edit Toolbar drawer does; returns the toolbar's slots",
+        "{tool: id, group?: bool, toolbar?: name} take `tool` (with `group`, its whole group) out of the current toolbar (with `toolbar`, out of that toolbar made with New Toolbar; one not in it stays out), as dragging it into the Edit Toolbar drawer does; a change closes each open strip torn off the toolbar whose group has gone; returns the toolbar's slots",
     ),
     (
         "toolbar.addCommand",
@@ -662,7 +662,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "toolbar.reset",
         "Toolbar: Reset",
         "",
-        "{toolbar?: name} put the current (Basic or Advanced) toolbar back as it ships, undoing Edit Toolbar's changes (with `toolbar`, make that toolbar made with New Toolbar blank again); returns its slots",
+        "{toolbar?: name} put the current (Basic or Advanced) toolbar back as it ships, undoing Edit Toolbar's changes (with `toolbar`, make that toolbar made with New Toolbar blank again); a change closes each open strip torn off the toolbar whose group has gone; returns its slots",
     ),
     (
         "window.toolbar.new",
@@ -1722,7 +1722,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.pdfSummary.save",
         "Save Summary…",
         "",
-        "{path} write the Summary of the open Save PDF dialog (or PDF preset editor) to path as UTF-8 text without a byte order mark, with LF line endings, line for line as the Summary section shows it: Options and each option that differs from the preset (or the line saying none does), a blank line, then Warnings and each warning (or None.). The Summary the section last drew for the same fields, document, saved PDF and flattener presets, loaded color profiles and available fonts is used without computing the settings again. The web downloads the file under path's file name. The Summary section's Save Summary… button writes the same text to a file picked in a save panel that suggests `<document> PDF Summary.txt` in the document's folder. The dialog stays open and the document does not change. No such dialog open, a path that is missing, empty or not a string, a path outside the automation write roots and a failed document.pdfSettings are errors that write nothing; a failed write is an error → {path, bytes}",
+        "{path} write the Summary of the open Save PDF dialog (or PDF preset editor) to path as UTF-8 text without a byte order mark, with LF line endings, line for line as the Summary section shows it: Options and each option that differs from the preset (or the line saying none does), a blank line, then Warnings and each warning (or None.). The command reuses the last finished check when the fields, document, saved PDF and flattener presets, loaded color profiles, available fonts and file access (automation read roots) have not changed since. The command waits for a matching check still running in the background and runs its own check if there is no match. It checks again when fonts or color profiles arrive during the check, up to four checks in all, and then fails. Activating another drawing cancels the check. The dialog waits for the canceled check to end before starting another. A check canceled while it is writing pages, by this command, a changed option or a closed dialog, ends before the next one starts, so two checks never run at once. The web downloads the file under path's file name. The Summary section checks the artboards that OK would write: all of them, the range, or one page of the visible art's bounds with useArtboards: false (all the visible art when Export Selection opened the dialog). On the desktop the check runs in a background job, and Warnings lists \"Checking the document…\" until it ends. The web checks the document in line without a background job and shows the result on the next frame. Its Save Summary… button writes the same text, once the check ends, to a file picked in a save panel that suggests `<document> PDF Summary.txt` in the document's folder; the button writes nothing when a frame or an automation request leaves an option changed before the check ends (even when a later one restores it), when a command changes a saved PDF or flattener preset or activates another drawing before then, when the document then has other content than at the press, or when the check fails. The dialog stays open and the document does not change. No such dialog open, a path that is missing, empty or not a string, a path outside the automation write roots and a failed document.pdfSettings are errors that write nothing; a failed write is an error → {path, bytes}",
     ),
     (
         "file.exportAs",

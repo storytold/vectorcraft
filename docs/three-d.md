@@ -777,8 +777,11 @@ Rotate (Classic) and the other 3D effects take no map. The command is `threeD.ma
   on, the surface is outlined in red on the artboard.
 - **Symbol**: None or one of the document's symbols. Each surface keeps one symbol.
 - The surface is shown laid out flat with the box of the mapped art on it. A drag inside the box moves the art, a
-  drag of a side or corner handle scales it about its center, and a drag just outside the box turns it. X, Y,
-  Horizontal Scale, Vertical Scale and Rotation give the same values as numbers.
+  drag of a side or corner handle scales it about its center, and a drag just outside the box turns it. The box
+  follows the pointer until the button is released. Escape while the button is held ends the drag and puts the map
+  back as it was before the press, and the dialog stays open. A drag released with the box back where the press found
+  it also leaves the map as it was. X, Y, Horizontal Scale, Vertical Scale and Rotation give the same values as
+  numbers.
 - **Scale to Fit** centers the art and scales it to fill the surface. **Clear** removes the surface's map, as None
   does, and **Clear All** removes every map.
 - **Shade Artwork** gives the mapped art the tone and highlight of the face it lies on. **Invisible Geometry**
