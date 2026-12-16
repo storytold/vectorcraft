@@ -5,12 +5,18 @@
 //! ([`vectorcraft_render::effects::addons::halftone`]), which draws the same dots live; the art is
 //! sampled as [`vectorcraft_render::addons::halftone::sample`] draws it.
 
+use std::ops::RangeInclusive;
+
 use serde_json::{Value, json};
 use vectorcraft_color::Color;
 use vectorcraft_doc::Node;
-use vectorcraft_render::effects::addons::halftone::{DotShape, Halftone, art_outline, dot_nodes, style};
+use vectorcraft_render::effects::addons::halftone::{
+    DotShape, Halftone, MAX_SEED, MIN_DOT_DEFAULT, MIN_DOT_RANGE, SPREAD_DEFAULT, SPREAD_RANGE, Screening, ScreeningSettings, art_outline, dot_nodes,
+    style, style_ids,
+};
 
 use super::edit::selected_roots;
+use super::menucmds::whole_or;
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, color_value, has_selection, number_or, switch_or, text_param};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -19,10 +25,40 @@ pub fn specs() -> Vec<CommandSpec> {
         "Vector Halftone…",
         ["Object"],
         None,
-        "{shape?: \"circle\"|\"ellipse\"|\"square\"|\"diamond\"|\"line\"|\"euclidean\"|\"elliptical\" (circle; at partial tones circle, ellipse and diamond dots stay inside their cell, sized to preserve the tone's coverage; euclidean: round dots that meet corner to corner at 50%, then round holes; elliptical: long dots that join into chains at 40% and on all sides at 60%, then long holes; at full tone every shape but line is the cell's square), style?: \"custom\"|\"grid\"|\"gridAngle\"|\"gridDots\"|\"gridDotsAngle\" (custom; sets shape and angle unless they are given: grid euclidean at 0°, gridAngle euclidean at 45°, gridDots circle at 0°, gridDotsAngle circle at 45°), frequency?: lines per inch 1–300 (20), angle?: deg clockwise (45; 0: level rows of dots; CMYK: the black screen's, cyan −30°, magenta +30°, yellow −45° from it), mode?: \"mono\"|\"cmyk\" (mono), color?: mono dot colour (\"#000000\"; #rrggbbaa and #rgba are refused), invert?: bool (dots for light tones), clip?: true (clip the dots to the art's outline), keepOriginal?: false} the selection as vector halftone dots sized by its tone, a group of one path per screen (CMYK screens multiply), as one undo step → {id, dots, warning? (an image in the art couldn't be decoded, as object.rasterize says)}",
+        "{shape?: \"circle\"|\"ellipse\"|\"square\"|\"diamond\"|\"line\"|\"euclidean\"|\"elliptical\"|\"merging\" (circle; with AM screening from 1% up to full tone circle, ellipse and diamond dots stay inside their cell, sized to preserve the tone's coverage; below 1% these three shapes draw no dot; euclidean: round dots that become diamonds with rounded corners from 39% and meet corner to corner at 50%, then light holes, diamonds with rounded corners at first and round from 61%; elliptical: long dots that join into chains at 40% and on all sides at 60%, then long holes; merging: round dots that touch at the middle of each side at 78.5%, then merge along the sides toward each corner past touching (a little over 78.5%; a corner's tone is the mean of the surrounding cells, with clip only those that reach into the art, when any does), leaving curved holes on the corners that shrink to points; with AM at full tone every shape but line is the cell's square, for euclidean, elliptical and merging once the surrounding cells are at full tone too; euclidean, elliptical and merging dots of one color that share a cell side join into one outline without that side, and separate color paths stay separate), style?: \"custom\"|\"grid\"|\"gridAngle\"|\"gridDots\"|\"gridDotsAngle\"|\"mergingDots\"|\"mergingDotsAngle\"|\"gridEllipses\"|\"gridEllipsesAngle\"|\"gridSquares\"|\"gridSquaresAngle\"|\"gridDiamonds\"|\"gridDiamondsAngle\"|\"gridLines\"|\"gridLinesAngle\"|\"gridChains\"|\"gridChainsAngle\" (custom; sets shape and angle unless they are given: grid euclidean, gridDots circle, mergingDots merging, gridEllipses ellipse, gridSquares square, gridDiamonds diamond, gridLines line and gridChains elliptical, each at 0°, and the same name ending in Angle at 45°), frequency?: lines per inch 1–300 (20), angle?: deg clockwise (45; 0: level rows of dots; CMYK: the black screen's, cyan −30°, magenta +30°, yellow −45° from it), mode?: \"mono\"|\"cmyk\" (mono), color?: mono dot colour (\"#000000\"; #rrggbbaa and #rgba are refused), invert?: bool (dots for light tones), clip?: true (clip the dots to the art's outline), screening?: \"am\"|\"hybrid\"|\"scattered\" (am; hybrid: below minDot dots keep that size and fewer cells get one, and above 100 − minDot the light holes keep that size and fewer corners get one, so the coverage still follows the tone; circle, ellipse, diamond, euclidean, elliptical and merging only, square and line screen as am; scattered: round dots at irregular positions, about one per cell, that run together into blobs with round necks as the tone rises, the coverage over an area following the tone; shape, style and angle are not used, and each CMYK screen has its own positions), minDot?: percent of the cell 1–20 (10; the smallest dot or hole hybrid screening draws), spread?: percent 0–100 (50; how readily scattered dots run together, from dots that join only where they touch to heavy blobs), seed?: whole number 0–999999 (0; picks the positions of scattered dots), keepOriginal?: false} the selection as vector halftone dots sized by its tone, a group of one path per screen (CMYK screens multiply), as one undo step → {id, dots (scattered dots that have run together count as one), warning? (an image in the art couldn't be decoded, as object.rasterize says)}",
         has_selection,
         halftone
     )]
+}
+
+/// The `screening`, `minDot`, `spread` and `seed` in `p`, as command or effect `id` was given them:
+/// an error for a screening other than [`Screening::NAMES`] (in any letter case), for a `minDot` that
+/// is not a number in [`MIN_DOT_RANGE`], for a `spread` that is not one in [`SPREAD_RANGE`] and for a
+/// `seed` that is not a whole number up to [`MAX_SEED`], each given with any screening. Null stands
+/// for an omitted value.
+pub(crate) fn screening_param(id: &str, p: &Value) -> Result<Screening> {
+    let unknown = || bad(id, format!("`screening` must be one of {}", Screening::NAMES.join(", ")));
+    let name = match p.get("screening") {
+        None | Some(Value::Null) => "am",
+        Some(v) => v.as_str().ok_or_else(unknown)?,
+    };
+    let number = |key: &str, default: f64, range: RangeInclusive<f64>, what: &str| match p.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => v
+            .as_f64()
+            .filter(|m| range.contains(m))
+            .ok_or_else(|| bad(id, format!("`{key}` must be a {what} from {} to {}", range.start(), range.end()))),
+    };
+    let min_dot = number("minDot", MIN_DOT_DEFAULT, MIN_DOT_RANGE, "percent of the cell")?;
+    let spread = number("spread", SPREAD_DEFAULT, SPREAD_RANGE, "percent")?;
+    let seed = match p.get("seed") {
+        None | Some(Value::Null) => 0,
+        Some(_) => whole_or(p, "seed", 0, id)?,
+    };
+    if seed > MAX_SEED {
+        return Err(bad(id, format!("`seed` must be a whole number from 0 to {MAX_SEED}")));
+    }
+    Screening::parse(name, ScreeningSettings { min_dot, spread, seed }).ok_or_else(unknown)
 }
 
 fn halftone(s: &mut Session, p: &Value) -> Result<Value> {
@@ -30,14 +66,13 @@ fn halftone(s: &mut Session, p: &Value) -> Result<Value> {
     let styled = match p.get("style") {
         Some(v) => {
             let v = v.as_str().ok_or_else(|| bad(C, "style must be a string"))?;
-            style(v).ok_or_else(|| bad(C, format!("unknown style `{v}` (custom|grid|gridAngle|gridDots|gridDotsAngle)")))?
+            style(v).ok_or_else(|| bad(C, format!("unknown style `{v}` ({})", style_ids("|"))))?
         }
         None => None,
     };
     let shape = match text_param(p, "shape", C)? {
-        Some(v) => {
-            DotShape::parse(v).ok_or_else(|| bad(C, format!("unknown shape `{v}` (circle|ellipse|square|diamond|line|euclidean|elliptical)")))?
-        }
+        Some(v) => DotShape::parse(v)
+            .ok_or_else(|| bad(C, format!("unknown shape `{v}` (circle|ellipse|square|diamond|line|euclidean|elliptical|merging)")))?,
         None => styled.map_or(DotShape::Circle, |s| s.0),
     };
     let frequency = number_or(p, "frequency", 20.0, C)?;
@@ -53,18 +88,22 @@ fn halftone(s: &mut Session, p: &Value) -> Result<Value> {
         "cmyk" => false,
         other => return Err(bad(C, format!("unknown mode `{other}` (mono|cmyk)"))),
     };
-    let color = match p.get("color") {
-        None | Some(Value::Null) => Color::BLACK,
+    let color = match super::given(p, "color") {
+        None => Color::BLACK,
         Some(v) => color_value(v).ok_or_else(|| bad(C, "invalid color"))?,
     };
     let (invert, clip, keep) = (switch_or(p, "invert", false, C)?, switch_or(p, "clip", true, C)?, switch_or(p, "keepOriginal", false, C)?);
-    let ht = Halftone { shape, frequency, angle, mono, color, from_art: false, invert, clip };
+    let screening = screening_param(C, p)?;
+    let ht = Halftone { shape, frequency, angle, mono, color, from_art: false, invert, clip, screening };
 
     let roots = selected_roots(s)?;
     let st = s.doc()?;
     let b = st.doc.bounds_of(&roots, true).ok_or_else(|| bad(C, "the selection has no bounds"))?;
     if b.width() <= 0.0 || b.height() <= 0.0 || !b.area().is_finite() {
         return Err(bad(C, "the selection has no area"));
+    }
+    if ht.too_far(b) {
+        return Err(bad(C, "the selection is too far from the ruler origin for scattered dots"));
     }
     let (region, scale) = ht.plan(b).ok_or_else(|| bad(C, "too many dots for this size: lower the frequency"))?;
     let nodes: Vec<Node> = roots

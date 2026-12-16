@@ -305,6 +305,49 @@ fn nine_slice_instances_share_one_object_limit_in_an_export() {
 }
 
 #[test]
+fn mirrored_symbol_width_profile_matches_the_canvas() {
+    use craft_geom::Point;
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    use vectorcraft_doc::{StrokeGradientMode, WidthProfile};
+    use vectorcraft_svg::Profile;
+
+    let mut d = Document::new(200.0, 120.0);
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 20.0);
+    appearance.stroke_mut().unwrap().profile = Some(WidthProfile { points: vec![(0.0, 1.0, 0.2), (1.0, 1.0, 0.2)] });
+    let path = shapes::line(Point::new(-25.0, 0.0), Point::new(25.0, 0.0));
+    let art = Node::path(d.alloc_id(), path, appearance);
+    d.symbols.push(Symbol { dynamic: false, name: "Uneven".into(), art: Arc::new(art) });
+    instance(&mut d, "Uneven", Affine::translate((45.0, 60.0)) * Affine::scale_non_uniform(-1.0, 1.0));
+    instance(&mut d, "Uneven", Affine::translate((145.0, 60.0)) * Affine::rotate(0.25));
+
+    let canvas = render_artboard(&d);
+    let upper = canvas.over_white(45, 53);
+    let lower = canvas.over_white(45, 67);
+    assert!(upper[0].abs_diff(lower[0]) > 200, "the canvas paints only one side at the sample points: {upper:?}, {lower:?}");
+    for (profile, uses) in [(Profile::Svg11, 1), (Profile::Tiny12, 0)] {
+        let svg = export(&d, &ExportOptions { profile, ..Default::default() });
+        let written = resvg_render(&svg, 200, 120);
+        assert_eq!(written.over_white(45, 53), upper, "{profile:?}: the mirrored instance keeps the canvas's upper width");
+        assert_eq!(written.over_white(45, 67), lower, "{profile:?}: the mirrored instance keeps the canvas's lower width");
+        assert_eq!(svg.matches("<use ").count(), uses, "{svg}");
+    }
+
+    let gradient = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]);
+    let stroke = Arc::make_mut(&mut d.symbols[0].art).appearance.stroke_mut().unwrap();
+    stroke.paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+    stroke.gradient_mode = StrokeGradientMode::Across;
+    let svg = export(&d, &ExportOptions::default());
+    assert_similar(&render_artboard(&d), &resvg_render(&svg, 200, 120), 24.0, 0.003);
+
+    let stroke = Arc::make_mut(&mut d.symbols[0].art).appearance.stroke_mut().unwrap();
+    stroke.paint = Paint::solid(Color::BLACK);
+    stroke.gradient_mode = StrokeGradientMode::Within;
+    stroke.profile = Some(WidthProfile::lens());
+    let svg = export(&d, &ExportOptions::default());
+    assert_eq!(svg.matches("<use ").count(), 2, "a symmetric profile still reuses the symbol: {svg}");
+}
+
+#[test]
 fn instances_the_def_cant_stand_for_get_their_own_art() {
     // Rotated: shared (a stroke turns with its path). Scaled: stroke weights don't scale on the
     // canvas, so that instance is its own art.
@@ -329,6 +372,58 @@ fn instances_the_def_cant_stand_for_get_their_own_art() {
     let svg = export(&d, &ExportOptions::default());
     assert_eq!(svg.matches("<use ").count(), 2, "{svg}");
     assert_similar(&render_artboard(&d), &resvg_render(&svg, 200, 120), 24.0, 0.002);
+}
+
+/// Area type with a stroked type path reuses its symbol when moved, but a scaled instance gets
+/// its own art so the type path's stroke weight stays unchanged.
+#[test]
+fn scaled_area_type_with_a_type_path_stroke_gets_its_own_art() {
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+    let mut d = Document::new(200.0, 120.0);
+    let mut t = TextObject::point(craft_geom::Point::ZERO, "Hi", CharStyle::default());
+    t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 30.0)) };
+    t.type_path_paint = Some(Box::new(Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 6.0)));
+    let art = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    assert!(art.appearance.items.is_empty());
+    d.symbols.push(Symbol { dynamic: false, name: "Framed Type".into(), art: Arc::new(art) });
+    instance(&mut d, "Framed Type", Affine::translate((20.0, 20.0)));
+    instance(&mut d, "Framed Type", Affine::translate((100.0, 20.0)) * Affine::scale(1.5));
+    let svg = export(&d, &ExportOptions::default());
+    assert_eq!((svg.matches("<symbol ").count(), svg.matches("<use ").count()), (1, 1), "{svg}");
+}
+
+/// Visible stack and fill-row effects on a filled type path allow translated symbol reuse, but
+/// scaled and rotated instances get their own art. Hidden effects allow all three to reuse it.
+#[test]
+fn transformed_area_type_with_type_path_effects_gets_its_own_art() {
+    use vectorcraft_doc::{CharStyle, Effect, TextKind, TextObject};
+    for id in ["stylize.dropShadow", "blur.gaussian"] {
+        for row in [false, true] {
+            for visible in [false, true] {
+                let mut d = Document::new(200.0, 120.0);
+                let mut t = TextObject::point(craft_geom::Point::ZERO, "Hi", CharStyle::default());
+                t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 30.0)) };
+                let mut ap = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+                let fx = Effect { id: id.into(), params: serde_json::json!({"x": 5, "y": 10, "blur": 3, "radius": 3}), visible };
+                if row {
+                    ap.items[0].effects_mut().push(fx);
+                } else {
+                    ap.effects.push(fx);
+                }
+                t.type_path_paint = Some(Box::new(ap));
+                let art = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+                assert!(art.appearance.items.is_empty() && art.appearance.effects.is_empty());
+                d.symbols.push(Symbol { dynamic: false, name: "Filtered Type".into(), art: Arc::new(art) });
+                instance(&mut d, "Filtered Type", Affine::translate((20.0, 20.0)));
+                instance(&mut d, "Filtered Type", Affine::translate((100.0, 20.0)) * Affine::scale(1.5));
+                instance(&mut d, "Filtered Type", Affine::translate((100.0, 70.0)) * Affine::rotate(0.5));
+                let svg = export(&d, &ExportOptions::default());
+                let want = if visible { 1 } else { 3 };
+                assert_eq!(svg.matches("<use ").count(), want, "{id}, row {row}, visible {visible}:\n{svg}");
+                assert_eq!(svg.contains("<filter "), visible, "{id}, row {row}, visible {visible}:\n{svg}");
+            }
+        }
+    }
 }
 
 /// An instance half stained red whose Transform effect moves it 60 pt right is written in its
@@ -952,4 +1047,20 @@ fn editing_data_notices_edits_made_elsewhere() {
     // Unique ids hash the final output.
     let unique = export_full(&d, &ExportOptions { object_ids: vectorcraft_svg::ObjectIds::Unique, ..opts }, Some(b"native bytes")).svg;
     assert!(editing(&unique).unwrap().intact);
+}
+
+#[test]
+fn editing_data_reads_physical_root_size_independently_of_native_units() {
+    for size in ["1pt", "1pc", "1in", "1mm", "1cm", "96", "96px", "100%", "invalid"] {
+        for dimension in ["width", "height"] {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" {dimension}="{size}">
+                <metadata><vc:document xmlns:vc="urn:vectorcraft:editing">bmF0aXZl</vc:document></metadata></svg>"#
+            );
+            let read = editing(&svg).unwrap();
+            assert_eq!(read.physical_size, matches!(size, "1pt" | "1pc" | "1in" | "1mm" | "1cm"), "{svg}");
+        }
+    }
+    assert!(editing("<svg").is_none());
+    assert!(editing("<svg xmlns=\"http://www.w3.org/2000/svg\"/>").is_none());
 }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, Homography, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{Node, NodeKind, OrientedBox, Scaling, SymbolBoxes};
+use vectorcraft_doc::{Document, Node, NodeKind, OrientedBox, Scaling, SymbolBoxes};
 use vectorcraft_tools::distort::project_node;
 
 use super::edit::{outermost, selected_roots};
@@ -49,7 +49,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Artboard",
             [],
             None,
-            "{index | indices: [index…], dx, dy, moveArt?: bool, copy?: bool, patterns?: bool (Transform Patterns: pattern fills and strokes transform with the art; default: prefs transformPatternTiles), lockedAndHidden?: bool (default: prefs moveLockedWithArtboard)} move artboards (and the art on them: fully inside, within the bleed, or partly on an artboard that holds its center or, its center on none, overlaps it most, the art Alt-drag copies; locked and hidden art, and art also on another locked artboard, only with lockedAndHidden), several in one step (an error when one is locked); `copy` (Alt-drag) leaves them and moves copies, which start unlocked. With moveArt, screen print marks go with their recorded owner artboard even outside its bounds, subject to lockedAndHidden → {index (the first), indices: the artboards moved or the copies, moved: the art moved or the copies}",
+            "{index | indices: [index…], dx, dy, moveArt?: bool, matchedArt?: id (additional artwork carried by the first artboard when moveArt is true and copy is false, subject to the same lock protections), copy?: bool, patterns?: bool (Transform Patterns: pattern fills and strokes transform with the art; default: prefs transformPatternTiles), lockedAndHidden?: bool (default: prefs moveLockedWithArtboard)} move artboards (and the art on them: fully inside, within the bleed, or partly on an artboard that holds its center or, its center on none, overlaps it most, the art Alt-drag copies; locked and hidden art, and art also on another locked artboard, only with lockedAndHidden), several in one step (an error when one is locked); `copy` (Alt-drag) leaves them and moves copies, which start unlocked. With moveArt, screen print marks go with their recorded owner artboard even outside its bounds, subject to lockedAndHidden → {index (the first), indices: the artboards moved or the copies, moved: the art moved or the copies}",
             has_doc,
             artboard_move
         ),
@@ -139,7 +139,7 @@ impl Projective {
 /// with no editable points); an object with no bounds keeps its angle, and a layer has none.
 /// Returns `n`'s geometric bounds before the warp ([`Node::geometric_bounds`]; none for a layer),
 /// gathered from its children's so that each subtree is measured once.
-fn warp_node(n: &mut Node, pr: &Projective) -> Option<Rect> {
+fn warp_node(n: &mut Node, pr: &Projective, warp_child: &dyn Fn(&Node) -> bool) -> Result<Option<Rect>> {
     n.pin_gradients();
     // The children before these are left out of a group's or compound path's bounds.
     let skip = n.children().map_or(0, Vec::len) - n.editing_children().len();
@@ -159,18 +159,18 @@ fn warp_node(n: &mut Node, pr: &Projective) -> Option<Rect> {
             b
         }
         NodeKind::Layer { children, .. } => {
-            warp_children(children, pr, |_| false);
+            warp_children(children, pr, warp_child, |_| false)?;
             None
         }
         // A clip group is bounded by its clip path.
-        NodeKind::Group { children, clip: true } => warp_children(children, pr, |i| i == 0),
-        NodeKind::Group { children, .. } | NodeKind::Compound { children, .. } => warp_children(children, pr, |i| i >= skip),
-        // An image's corners follow the warp exactly ([`Node::set_image_corners`]); [`distort`]
-        // has checked that they stay convex.
+        NodeKind::Group { children, clip: true } => warp_children(children, pr, warp_child, |i| i == 0)?,
+        NodeKind::Group { children, .. } | NodeKind::Compound { children, .. } => warp_children(children, pr, warp_child, |i| i >= skip)?,
+        // A replayed image can have a different frame from any of the selected objects.
+        // Check the actual corners so a refusal rolls back the whole edit.
         NodeKind::Image(_) => {
             let b = n.geometric_bounds();
             if let Some(q) = n.image_corners() {
-                let _ = n.set_image_corners(q.map(|p| pr.apply(p)));
+                n.set_image_corners(q.map(|p| pr.apply(p))).map_err(|e| unwarpable_error(n.id, Cornered::Image, image_warp_error(e)))?;
             }
             b
         }
@@ -187,21 +187,51 @@ fn warp_node(n: &mut Node, pr: &Projective) -> Option<Rect> {
             // No editable points: the affine approximation (which maps the gradients too).
             let b = n.geometric_bounds();
             if let Some(b) = b {
-                n.transform(pr.affine_near(b.center()), false);
+                transform_for_distort(n, pr.affine_near(b.center()), warp_child)?;
             }
-            return b;
+            return Ok(b);
         }
     };
     if let Some(b) = before {
         n.bbox_angle = vectorcraft_doc::orient::transformed_angle(n.bbox_angle, pr.affine_near(b.center()));
     }
     if let Some(m) = n.extras_if_any().and_then(|x| x.mask.as_mut()).filter(|m| m.linked) {
-        warp_node(Arc::make_mut(&mut m.art), pr);
+        warp_node(Arc::make_mut(&mut m.art), pr, &|_| true)?;
     }
     if !projected {
         n.appearance.warp_gradients(&|p| pr.affine_near(p));
     }
-    before
+    Ok(before)
+}
+
+/// Replay an affine Free Distort on the peer's own anchors, meshes, and linked mask art.
+pub(super) fn warp_affine_node(n: &mut Node, xf: Affine, warp_child: &dyn Fn(&Node) -> bool) -> Result<()> {
+    let [a, d, b, e, c, f] = xf.as_coeffs();
+    let pr = Projective { m: [a, b, c, d, e, f, 0.0, 0.0], src: Rect::new(0.0, 0.0, 1.0, 1.0), pre: Affine::IDENTITY };
+    warp_node(n, &pr, warp_child)?;
+    Ok(())
+}
+
+/// Apply the affine approximation to a whole object. Ordinary transforms can flatten images
+/// or discard their perspective corners, so check the corners before transforming.
+pub(super) fn transform_for_distort(n: &mut Node, xf: Affine, warp_child: &dyn Fn(&Node) -> bool) -> Result<()> {
+    check_affine_images(n, xf, warp_child)?;
+    n.transform(xf, false);
+    Ok(())
+}
+
+fn check_affine_images(n: &Node, xf: Affine, warp_child: &dyn Fn(&Node) -> bool) -> Result<()> {
+    if let (NodeKind::Image(im), Some(q)) = (&n.kind, n.image_corners()) {
+        vectorcraft_doc::image_quad::check_for(im, &q.map(|p| xf * p)).map_err(|e| unwarpable_error(n.id, Cornered::Image, image_warp_error(e)))?;
+    }
+    // The replay restores protected children. A linked mask moves all of its own art.
+    for child in n.children().into_iter().flatten().filter(|child| warp_child(child)) {
+        check_affine_images(child, xf, warp_child)?;
+    }
+    if let Some(mask) = n.extras().mask.as_deref().filter(|mask| mask.linked) {
+        check_affine_images(&mask.art, xf, &|_| true)?;
+    }
+    Ok(())
 }
 
 /// Whether the warp from `src` to `q` ([`Projective::from_box`]) takes the corners of `src` to `q`,
@@ -221,11 +251,24 @@ fn reaches_corners(src: OrientedBox, q: [Point; 4]) -> bool {
 
 /// Warps each of `children` and returns the union of the pre-warp bounds of those `counts` picks
 /// by index.
-fn warp_children(children: &mut [Arc<Node>], pr: &Projective, counts: impl Fn(usize) -> bool) -> Option<Rect> {
-    children.iter_mut().enumerate().fold(None, |acc, (i, c)| {
-        let b = warp_node(Arc::make_mut(c), pr);
-        if counts(i) { craft_geom::union_opt(acc, b) } else { acc }
+fn warp_children(
+    children: &mut [Arc<Node>],
+    pr: &Projective,
+    warp_child: &dyn Fn(&Node) -> bool,
+    counts: impl Fn(usize) -> bool,
+) -> Result<Option<Rect>> {
+    children.iter_mut().enumerate().try_fold(None, |acc, (i, c)| {
+        let b = if warp_child(c) { warp_node(Arc::make_mut(c), pr, warp_child)? } else { c.geometric_bounds() };
+        Ok(if counts(i) { craft_geom::union_opt(acc, b) } else { acc })
     })
+}
+
+fn image_warp_error(e: vectorcraft_doc::image_quad::QuadError) -> Unwarpable {
+    use vectorcraft_doc::image_quad::QuadError;
+    match e {
+        QuadError::NotFinite | QuadError::NotConvex => Unwarpable::NotConvex,
+        QuadError::TooNarrow => Unwarpable::TooNarrow,
+    }
 }
 
 /// The first image, type object or symbol instance in `n` (its children and the art of linked
@@ -238,14 +281,7 @@ fn unwarpable(n: &Node, pr: &Projective, symbols: &SymbolBoxes) -> Option<(vecto
             return Some((n.id, Cornered::Image, Unwarpable::Horizon));
         }
         if let Err(e) = vectorcraft_doc::image_quad::check_for(im, &q.map(|p| pr.apply(p))) {
-            return Some((
-                n.id,
-                Cornered::Image,
-                match e {
-                    vectorcraft_doc::image_quad::QuadError::NotFinite | vectorcraft_doc::image_quad::QuadError::NotConvex => Unwarpable::NotConvex,
-                    vectorcraft_doc::image_quad::QuadError::TooNarrow => Unwarpable::TooNarrow,
-                },
-            ));
+            return Some((n.id, Cornered::Image, image_warp_error(e)));
         }
     }
     // Type and symbol instances are drawn through the warp ([`warp_node`]): their box's corners
@@ -317,7 +353,7 @@ impl Cornered {
 /// The objects inside `n` that [`warp_node`] warps point by point: the children of layers, groups
 /// and compound paths, and the art of a linked opacity mask on those, paths, images, type and
 /// symbol instances. Other objects (blends, envelopes, repeats and the rest) take the warp's affine
-/// approximation whole.
+/// approximation whole, with their images checked against that approximation when it is applied.
 fn warped_parts(n: &Node) -> Vec<&Node> {
     let inside = matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Compound { .. });
     let mask_too = inside || matches!(n.kind, NodeKind::Path { .. } | NodeKind::Image(_) | NodeKind::Text(_) | NodeKind::SymbolInstance { .. });
@@ -420,10 +456,20 @@ fn distort(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some((id, kind, why)) = ids.iter().filter_map(|id| doc.node(*id)).find_map(|n| unwarpable(n, &pr, &symbols)) {
         return Err(unwarpable_error(id, kind, why));
     }
-    s.edit("Free Distort", |d, _| {
+    let transform_mesh = |doc: &Document, id| {
+        let n = doc.node(id)?;
+        // Whole mesh-bearing groups can replay an affine warp. A projective warp acts on
+        // each piece, and a warp of a single piece must not move its whole group.
+        let affine_group = !pr.is_projective() && matches!(n.kind, NodeKind::Group { .. }) && doc.ancestry(id)?.iter().any(|id| ids.contains(id));
+        if !matches!(n.kind, NodeKind::Mesh(_)) && !affine_group {
+            return None;
+        }
+        n.geometric_bounds().map(|b| (pr.affine_near(b.center()), Scaling::default()))
+    };
+    s.edit_with_mesh_effect("Free Distort", super::globaledit::MeshEffect::Distort(&transform_mesh), |d, _| {
         for id in &ids {
             if let Some(n) = d.node_mut(*id) {
-                warp_node(n, &pr);
+                warp_node(n, &pr, &|_| true)?;
             }
         }
         Ok(())
@@ -684,10 +730,38 @@ fn artboard_move(s: &mut Session, p: &Value) -> Result<Value> {
         super::panelcmds::refuse_locked(&s.doc()?.doc, &indices)?;
     }
     // Each artboard takes its art once and its own eligible screen print marks group.
-    let arts = super::panelcmds::artboards_art(s, &indices, move_art, locked_art, !copy)?;
+    let mut arts = super::panelcmds::artboards_art(s, &indices, move_art, locked_art, !copy)?;
+    if move_art
+        && !copy
+        && let Some(value) = p.get("matchedArt")
+    {
+        let id = NodeId(value.as_u64().ok_or_else(|| bad("artboard.move", "matchedArt must be an object id"))?);
+        let d = &s.doc()?.doc;
+        let n = d.node(id).ok_or_else(|| bad("artboard.move", "matchedArt must name existing artwork"))?;
+        if n.is_layer() || n.is_ruler_guide() {
+            return Err(bad("artboard.move", "matchedArt must name artwork"));
+        }
+        let locks = d.locked_artboards_except(indices[0]);
+        // A group member shares its containing layer object's locked-artboard protection.
+        let eligible = d.ancestry(id).is_some_and(|a| a.iter().all(|id| d.node(*id).is_some_and(|n| n.rides_with_artboard(locked_art))))
+            && (locked_art || !locks.holds_id(id))
+            // Managed members travel only through the group collected for its owner above.
+            && d.screen_print_marks_owner(id).is_none();
+        if eligible && !arts.iter().any(|(_, art)| art.iter().any(|other| d.ancestry(id).is_some_and(|a| a.contains(other)))) {
+            // An object already carried directly or through an ancestor must move only once.
+            if let Some((_, art)) = arts.first_mut() {
+                art.push(id);
+            }
+        }
+    }
     let ids: Vec<NodeId> = arts.iter().flat_map(|(_, a)| a.iter().copied()).collect();
     let sc = Scaling { patterns: super::object::transform_patterns(s, p, &ids)?, ..Scaling::default() };
-    let (index, moved) = s.edit(if copy { "Duplicate Artboard" } else { "Move Artboard" }, |d, _| {
+    let label = if copy { "Duplicate Artboard" } else { "Move Artboard" };
+    let transform_mesh = |doc: &Document, id| {
+        let ancestors = doc.ancestry(id)?;
+        (!copy && ids.iter().any(|id| ancestors.contains(id))).then_some((Affine::translate(dv), sc))
+    };
+    let (index, moved) = s.edit_with_mesh_effect(label, super::globaledit::MeshEffect::Transform(&transform_mesh), |d, _| {
         let (mut index, mut moved) = (vec![], vec![]);
         for (i, art) in &arts {
             // A copy keeps the artboard (and its art) where they are and moves duplicates instead.

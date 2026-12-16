@@ -204,7 +204,7 @@ fn a_plain_object_shaped_like_a_file_is_not_one() {
 #[test]
 fn a_forged_or_altered_file_does_not_change_the_path() {
     let base = folder("forged-proto");
-    let (a, b, c) = (base.join("main/a.png"), base.join("main/b.png"), base.join("outside/c.png"));
+    let (a, b, c) = (base.join("main").join("a.png"), base.join("main/b.png"), base.join("outside/c.png"));
     std::fs::write(&a, gray_png(10, 10)).unwrap();
     std::fs::write(&b, gray_png(20, 10)).unwrap();
     std::fs::write(&c, gray_png(30, 10)).unwrap();
@@ -287,11 +287,10 @@ fn a_file_that_is_not_an_image_is_refused_before_placing() {
     let _ = std::fs::remove_dir_all(base);
 }
 
-/// How many times the engine read the file at `path` on this thread since the last call. The
-/// paths are compared by their components, so `\` and `/` match on Windows.
+/// How many times the engine read the file at `path` on this thread since the last call.
 #[cfg(not(target_arch = "wasm32"))]
 fn reads_of(path: &Path) -> usize {
-    crate::cmd::fileio::FILES_READ.with(|r| r.take().iter().filter(|p| Path::new(&plain_path(p)) == path).count())
+    crate::cmd::fileio::FILES_READ.with(|r| r.take().iter().filter(|p| crate::cmd::findfiles::same_path(Path::new(p), path)).count())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -313,7 +312,7 @@ fn placing_or_relinking_from_a_script_reads_the_file_once() {
 #[test]
 fn relinking_to_a_file_that_is_not_an_image_keeps_the_link() {
     let base = folder("relink-text");
-    let (a, notes) = (base.join("main/a.png"), base.join("main/notes.txt"));
+    let (a, notes) = (base.join("main").join("a.png"), base.join("main/notes.txt"));
     std::fs::write(&a, gray_png(10, 10)).unwrap();
     std::fs::write(&notes, "hello").unwrap();
     let mut s = session();
@@ -400,7 +399,7 @@ fn embed_gives_raster_item_a_new_object() {
 #[test]
 fn missing_link_embed_reports_error() {
     let base = folder("missing");
-    let a = base.join("main/a.png");
+    let a = base.join("main").join("a.png");
     std::fs::write(&a, gray_png(10, 10)).unwrap();
     let mut s = session();
     let id = place(&mut s, &a, true);

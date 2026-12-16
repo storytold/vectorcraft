@@ -12,8 +12,8 @@ use crate::DocState;
 use super::super::{Result, Session, bad, check_switches, edit, number_or, switch_or, text_param};
 use super::encode::single_artboard;
 use super::{
-    ARTBOARD_PARAMS, Format, check_images_in, check_linked_scripts, default_name, encode_all, encode_with_warnings, merge, with_black_output,
-    writable, write_encoded, write_or_return,
+    ARTBOARD_PARAMS, Format, check_images_in, check_linked_scripts, default_name, encode_with_warnings, merge, with_black_output, writable,
+    write_encoded, write_or_return,
 };
 
 /// The keys the export commands take for every format, beside the path, the format and the
@@ -65,7 +65,7 @@ pub(super) fn serialize(s: &mut Session, p: &Value) -> Result<Value> {
     {
         o.insert("_displayDocTitle".into(), json!(display_doc_title));
     }
-    let mut enc = encode_all(doc, f.id, &q)?;
+    let mut enc = super::encode::encode_all_with_base(doc, f.id, &q, crate::cmd::links::LinkBase::of(s.doc()?))?;
     enc.add_setting_notes(unused);
     let files = enc.named(doc, &default_name(doc, f.extensions[0]));
     let (main, linked) = files.split_at(enc.files.len());
@@ -109,7 +109,7 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     {
         o.insert("_displayDocTitle".into(), json!(display_doc_title));
     }
-    let mut enc = encode_all(doc, f.id, &q)?;
+    let mut enc = super::encode::encode_all_with_base(doc, f.id, &q, crate::cmd::links::LinkBase::of(s.doc()?))?;
     enc.add_setting_notes(unused);
     write_encoded(path, &default_name(doc, f.extensions[0]), doc, &enc, json!({ "format": f.id, "warnings": enc.notes() }))
 }
@@ -119,6 +119,9 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
 /// active artboard ([`DocState::active_artboard`]), as a save does. The open document is unchanged.
 pub fn export_doc<'a>(st: &'a DocState, f: &Format, p: &Value, cmd: &str) -> Result<Cow<'a, Document>> {
     check_switches(p, &["selectedOnly"], cmd)?;
+    if f.id == "eps" && switch_or(p, "selectedOnly", false, cmd)? {
+        super::eps::check_scoped_export(p, cmd)?;
+    }
     if switch_or(p, "selectionOnly", false, cmd)? && f.id == "txt" {
         return selection_doc(st, cmd, true).map(|(doc, _)| Cow::Owned(doc));
     }
@@ -254,11 +257,15 @@ pub(crate) fn with_artboard_fills<'a>(
     p: &Value,
     artboards: impl IntoIterator<Item = usize>,
 ) -> std::result::Result<Cow<'a, Document>, String> {
-    let include = match p.get("includeArtboardFill") {
-        None | Some(Value::Null) => true,
-        Some(v) => v.as_bool().ok_or("`includeArtboardFill` must be true or false")?,
-    };
+    let include = include_artboard_fill(p)?;
     Ok(include.then(|| doc.with_artboard_fills(artboards)).flatten().map_or(Cow::Borrowed(doc), Cow::Owned))
+}
+
+pub(crate) fn include_artboard_fill(p: &Value) -> std::result::Result<bool, String> {
+    match p.get("includeArtboardFill") {
+        None | Some(Value::Null) => Ok(true),
+        Some(v) => v.as_bool().ok_or_else(|| "`includeArtboardFill` must be true or false".into()),
+    }
 }
 
 /// `p` without its artboard choice, also inside its SVG options (for documents made of one
@@ -288,7 +295,7 @@ pub fn expand_export_presets<'a>(s: &Session, cmd: &str, f: &Format, p: &'a Valu
 }
 
 /// Prepares the export document and its PDF title setting.
-fn source<'a>(s: &'a mut Session, f: &Format, p: &Value, cmd: &str) -> Result<(Cow<'a, Document>, bool)> {
+fn source<'a>(s: &'a Session, f: &Format, p: &Value, cmd: &str) -> Result<(Cow<'a, Document>, bool)> {
     let st = s.doc()?;
     let doc = export_doc(st, f, p, cmd)?;
     // The objects written (all, or with selectedOnly the selected ones) are checked.
@@ -368,6 +375,9 @@ pub(super) fn export_selection(s: &mut Session, p: &Value) -> Result<Value> {
         super::check_not_lossy_overwrite(s.doc()?, path, p, C)?;
     }
     let f = writable(C, text_param(p, "format", C)?, path)?;
+    if f.id == "eps" {
+        super::eps::check_scoped_export(p, C)?;
+    }
     let unused = unused_option_notes(C, f, p);
     let expanded = expand_export_presets(s, C, f, p)?;
     let p = with_black_output(s, C, &expanded)?;

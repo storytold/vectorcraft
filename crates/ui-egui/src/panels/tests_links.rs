@@ -914,7 +914,7 @@ fn is_placed_document(app: &VectorcraftApp, id: u64) -> bool {
 
 /// With one placed PDF page selected, both surfaces show its file name with Embed and Edit
 /// Original; Embed turns it into editable art in one undo step, and the status names a linked
-/// file.
+/// file and says how to edit the clip group it is in.
 #[test]
 fn a_placed_document_offers_embed_and_edit_original() {
     let dir = Folder::new("placed-document");
@@ -931,7 +931,7 @@ fn a_placed_document_offers_embed_and_edit_original() {
         h.click("Embed");
         let mut app = h.app();
         assert!(!is_placed_document(&app, id), "{surface}: the page is editable art");
-        assert_eq!(app.ui.status, "Embedded 1 linked file", "{surface}");
+        assert!(app.ui.status.starts_with("Embedded 1 linked file; placed art is in a clip group"), "{surface}: {}", app.ui.status);
         assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1, "{surface}: in one undo step");
         app.run("edit.undo", json!({})).unwrap();
         assert!(is_placed_document(&app, id), "{surface}: one undo places it linked again");
@@ -1260,4 +1260,30 @@ fn right_click_context_menu_in_links_panel() {
     assert!(h.menu_item_enabled("Unembed…"));
     assert!(!h.menu_item_enabled("Edit Original"));
     assert!(!h.menu_item_enabled("Show in Folder"));
+}
+
+/// In the web build a pick gives no path to relink to, so the row menu's Relink… is dimmed for a linked or an embedded
+/// image, while the desktop with the same file service enables it.
+#[test]
+fn relink_is_dimmed_in_the_web_build() {
+    let dir = Folder::new("web-relink");
+    let (mut app, _, _) = app(&dir);
+    crate::tests::picks::install_files(&mut app, std::sync::Arc::new(craft::host::ScriptedFiles::held()));
+    let mut h = Panel::new(app, super::links::show);
+    let rows = [("linked.png", "Embed Image"), ("embedded.png", "Unembed…")];
+    for (row, own) in rows {
+        h.secondary_click(row);
+        assert!(h.menu_item_enabled(own), "{row}: its own menu is open");
+        assert!(h.menu_item_enabled("Relink…"), "{row}: the desktop offers Relink…");
+        h.key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(!h.shows(own), "{row}: Escape closes its menu");
+    }
+    h.app().services.download = Some(Box::new(|_, _| Ok(())));
+    for (row, own) in rows {
+        h.secondary_click(row);
+        assert!(h.menu_item_enabled(own), "{row}: its own menu is open");
+        assert!(!h.menu_item_enabled("Relink…"), "{row}: Relink… is dimmed in the web build");
+        h.key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(!h.shows(own), "{row}: Escape closes its menu");
+    }
 }

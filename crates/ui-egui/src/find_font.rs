@@ -524,12 +524,12 @@ impl StackDialog for FindFontDialog {
         };
         let row_text = |at: usize| shown.get(at).and_then(|&i| rows.get(i)).map_or_else(String::new, |r| row_label(&r.family, &r.style));
         let out = Dialog::new(tl!("Find Font").to_string()).buttons(buttons).close_on_enter(true).show(ui, |ui, _| {
-            Stack::new().show(ui, |ui, _| {
+            Stack::new().fill_width().show(ui, |ui, _| {
                 crate::panels::section(heading.clone()).show(ui, |ui, _| {
                     let docs = Lines { len: count, text: &doc_text };
                     List::<usize>::new(tl!("Fonts in Document").to_string())
                         .select(SelectMode::Single)
-                        .sizing(Sizing::Content)
+                        .sizing(Sizing::FillWidth)
                         .max_rows(8)
                         .selection(Bind::bound(&mut doc_selection))
                         .show_items(ui, &docs, &mut |key, _| used.get(*key).map_or_else(|| ListRow::new(String::new()), document_row));
@@ -548,7 +548,7 @@ impl StackDialog for FindFontDialog {
                     let lines = Lines { len: shown.len(), text: &row_text };
                     let list = List::<usize>::new(tl!("Replace With Font").to_string())
                         .select(SelectMode::Single)
-                        .sizing(Sizing::Content)
+                        .sizing(Sizing::FillWidth)
                         .max_rows(10)
                         .selection(Bind::bound(&mut row_selection))
                         .show_items(ui, &lines, &mut |key, _| ListRow::new(row_text(*key)));
@@ -1030,7 +1030,7 @@ mod tests {
 
     #[test]
     fn find_in_folder_puts_the_missing_fonts_dialog_in_find_fonts_place() {
-        let dir = std::fs::canonicalize(vectorcraft_testkit::temp_dir("find-font-folder")).unwrap();
+        let dir = vectorcraft_engine::cmd::findfiles::real_path(vectorcraft_testkit::temp_dir("find-font-folder")).unwrap();
         let mut app = new_app();
         app.session.search_rules = Some(vectorcraft_engine::cmd::findfiles::Rules { user_content: vec![dir.clone()], ..Default::default() });
         app.session.search_threads = Some(1);
@@ -1095,6 +1095,29 @@ mod tests {
             panel.frame();
             assert!(panel.app().dialogs().unwrap().with(|host| host.is_open::<FindFontDialog>()), "Enter in the {name} list keeps the dialog open");
             assert_ne!(state(&panel), before, "Enter applies the {name} entry");
+        }
+    }
+
+    /// Fonts in Document and Replace With Font run from one side of the dialog to the other, however short their rows.
+    #[test]
+    fn both_font_lists_fill_the_dialog_s_width() {
+        use craft::ui::contract::Role;
+
+        use crate::tests::panel_harness::Panel;
+
+        let mut panel = Panel::new(two_font_document(), crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1280.0, 1100.0));
+        open(&mut panel.app());
+        panel.frame();
+        edit(&panel.app(), |d| d.pending = Some(Action::Source(0)));
+        for _ in 0..4 {
+            panel.frame();
+        }
+        let dialog = panel.rect_role("Find Font", Role::DIALOG);
+        for name in ["Fonts in Document", "Replace With Font"] {
+            let list = panel.rect_role(name, Role::LIST);
+            let (left, right) = (list.left() - dialog.left(), dialog.right() - list.right());
+            assert!((left - right).abs() < 1.0, "{name} at {list:?} is inset {left} on the left and {right} on the right of {dialog:?}");
         }
     }
 

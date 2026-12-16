@@ -7,13 +7,14 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
+use vectorcraft_color::cms;
 use vectorcraft_doc::{Document, Node, NodeKind};
 use vectorcraft_pdf::{
     APP, ActiveProfiles, Overprint, PdfError, PdfOptions, PdfPreset, PdfSettings, Standard, THUMBNAIL_SIZE, Thumbnail, default_preset_name,
     leaves_out_bleed, page_bleed,
 };
 
-use super::super::flatten::{FlattenOptions, flatten_document, see_through_images};
+use super::super::flatten::{FlattenOptions, GRADIENTS_RASTERIZED, flatten_document_noting_in, see_through_images};
 use super::super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, str_param, text_param};
 use super::{ArtboardPick, FormatOption, Note, note_texts, write_or_return};
 use crate::EngineError;
@@ -459,7 +460,7 @@ fn clip_region(children: &[Arc<Node>], symbols: &vectorcraft_doc::SymbolBoxes) -
 fn clip_paint_drawn(clip: &Node, region: craft_geom::Rect, symbols: &vectorcraft_doc::SymbolBoxes) -> Drawn {
     let paint = clip.clip_paint();
     let mut out = None;
-    for (part, clipped) in [(paint.fill, true), (paint.stroke, false)] {
+    for (part, clipped) in [(paint.background, false), (paint.fill, true), (paint.stroke, false)] {
         let Some(part) = part else { continue };
         match drawn_bounds(&part, symbols) {
             Drawn::Unknown => return Drawn::Unknown,
@@ -525,6 +526,7 @@ pub fn encode(cmd: &str, doc: &Document, p: &Value) -> Result<(Vec<u8>, Vec<Note
 pub(super) fn encode_at(cmd: &str, doc: &Document, p: &Value, modified: Option<i64>) -> Result<(Vec<u8>, Vec<Note>)> {
     // Keep the editable object tree independent of preview fallbacks used by the drawn pages.
     let (full, placed) = crate::cmd::place::document::full_documents(doc);
+    let _reads = full.use_prepared_placed_reads();
     let mut notes: Vec<Note> = placed.into_iter().map(Note::loss).collect();
     // The editing data leaves out an Export for Screens folder outside the read roots.
     let native = || Ok(vectorcraft_format::save(&super::access::with_readable_settings_folder(doc), false));
@@ -600,6 +602,7 @@ fn encode_carrying_at(
     notes.extend(short_of_bleed_warning(short).map(Note::loss));
     if opts.settings.preserve_editing {
         if opts.artboards.as_ref().is_none_or(|v| v.iter().copied().eq(0..doc.artboards.len())) {
+            vectorcraft_doc::cancel::check()?;
             opts.native = Some(native()?);
             if let Some((data, lost)) = private()? {
                 opts.private_data = Some(data);
@@ -614,7 +617,15 @@ fn encode_carrying_at(
     if set.pdf13() {
         vectorcraft_doc::cancel::progress(0, 0, "Flattening transparency");
     }
-    let (flat, flattened) = flatten_for(cmd, doc, set, p)?;
+    let [top, bottom, left, right] = page_bleed(&set.bleed, doc);
+    let regions: Vec<_> = doc
+        .artboards
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| opts.artboards.as_ref().is_none_or(|boards| boards.contains(i)))
+        .map(|(_, a)| craft_geom::Rect::new(a.rect.x0 - left, a.rect.y0 - top, a.rect.x1 + right, a.rect.y1 + bottom))
+        .collect();
+    let (flat, flattened, gradients) = flatten_for(cmd, doc, set, p, &regions)?;
     vectorcraft_doc::cancel::check()?;
     if let Some(o) = flattened {
         let kind = if set.standard.flattens() { set.standard.label() } else { set.compatibility.label() };
@@ -623,6 +634,9 @@ fn encode_carrying_at(
         notes.push(Note::loss(format!(
             "transparency is flattened into opaque art and images ({kind} files have none) at {line_ppi} ppi line art and text, {grad_ppi} ppi gradients and meshes: see the flattener preset"
         )));
+        if gradients {
+            notes.push(Note::loss(GRADIENTS_RASTERIZED));
+        }
     }
     let r = super::super::rasterfx::export_pdf_with_report(flat.as_ref().unwrap_or(doc), &opts).map_err(|e| pdf_error(cmd, e))?;
     notes.extend(r.warnings.into_iter().map(Note::loss));
@@ -640,10 +654,16 @@ pub const DEFAULT_FLATTENER: &str = "High Resolution";
 /// pattern tiles, count as transparency. Rasterized areas are clipped to their regions and keep no
 /// alpha, and discarded overprints are dropped. Layers the pages leave out (non-printing ones, unless asked
 /// for) are left out of the flattening, hidden. → the document to write (`None`: `doc` as it is)
-/// and whether its transparency was flattened.
-fn flatten_for(cmd: &str, doc: &Document, set: &PdfSettings, p: &Value) -> Result<(Option<Document>, Option<FlattenOptions>)> {
+/// and whether its transparency was flattened and a gradient or mesh went into an image.
+fn flatten_for(
+    cmd: &str,
+    doc: &Document,
+    set: &PdfSettings,
+    p: &Value,
+    regions: &[craft_geom::Rect],
+) -> Result<(Option<Document>, Option<FlattenOptions>, bool)> {
     if !set.pdf13() {
-        return Ok((None, None));
+        return Ok((None, None, false));
     }
     let printed = if set.include_non_printing || set.create_layers { None } else { without_non_printing(&doc.layers) };
     let shown = printed.map(|layers| {
@@ -659,16 +679,17 @@ fn flatten_for(cmd: &str, doc: &Document, set: &PdfSettings, p: &Value) -> Resul
     // its art: it is clipped to its regions (opaque inside them). Rasters keep no alpha either.
     o.clip_complex_regions = true;
     o.preserve_alpha = false;
-    Ok(match flatten_document(shown.as_ref().unwrap_or(doc), &o)? {
-        Some(flat) => (Some(flat), Some(o)),
-        None => (shown, None),
+    let (flat, gradients) = flatten_document_noting_in(shown.as_ref().unwrap_or(doc), &o, regions)?;
+    Ok(match flat {
+        Some(flat) => (Some(flat), Some(o), gradients),
+        None => (shown, None, false),
     })
 }
 
 /// The pages `opts` export of `doc` drawn on white, [`THUMBNAIL_SIZE`] pixels on their long side:
 /// the thumbnails Embed Page Thumbnails embeds. Layers the pages leave out (non-printing ones,
-/// unless asked for) are left out of them too.
-fn thumbnails(doc: &Document, opts: &PdfOptions) -> std::result::Result<Vec<Thumbnail>, PdfError> {
+/// unless asked for) are left out of them too. A canceled export stops before the next page.
+pub(super) fn thumbnails(doc: &Document, opts: &PdfOptions) -> std::result::Result<Vec<Thumbnail>, PdfError> {
     let areas = vectorcraft_pdf::page_areas(doc, opts)?;
     let set = &opts.settings;
     let printed = if set.include_non_printing || set.create_layers { None } else { without_non_printing(&doc.layers) };
@@ -679,15 +700,16 @@ fn thumbnails(doc: &Document, opts: &PdfOptions) -> std::result::Result<Vec<Thum
     });
     let doc = shown.as_ref().unwrap_or(doc);
     let mut r = vectorcraft_render::Renderer::new();
-    Ok(areas
+    areas
         .into_iter()
         .map(|a| {
+            vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
             let img = r.render_region(doc, a, f64::from(THUMBNAIL_SIZE) / a.width().max(a.height()).max(1.0), true);
             // Drawn on white: every pixel is opaque.
             let rgb = img.pixels.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
-            Thumbnail { width: img.width, height: img.height, rgb }
+            Ok(Thumbnail { width: img.width, height: img.height, rgb })
         })
-        .collect())
+        .collect()
 }
 
 /// `layers` with the non-printing layers among them (at any depth) hidden; `None` when there are
@@ -751,20 +773,66 @@ fn pdf_settings(s: &mut Session, p: &Value) -> Result<Value> {
     let set = settings_with(Q, p, saved)?;
     super::encode::use_artboards(Q, p)?;
     let diff = changes(&set, &preset_settings(Q, p, saved)?);
-    let warnings = match s.active() {
-        Some(st) if bool_or(p, "includeDocument", false) => {
-            let q = expand_preset(s, Q, p)?;
-            let doc = st.doc.without_edit_modes();
-            let (_, notes) = match encode_art_page(Q, &doc, &q)? {
-                Some(encoded) => encoded,
-                None => encode(Q, &doc, &q)?,
-            };
-            note_texts(&notes)
-        }
-        _ => set.warnings(&ActiveProfiles::default()).into_iter().map(|w| w.message).collect(),
+    let warnings = if bool_or(p, "includeDocument", false) {
+        snapshot_document_check(s, Q, p)?.warnings()?
+    } else {
+        set.warnings(&ActiveProfiles::default()).into_iter().map(|w| w.message).collect()
     };
     let v = serde_json::to_value(&set).map_err(|e| EngineError::Other(e.to_string()))?;
     Ok(json!({ "settings": v, "presets": presets(s), "changed": diff, "warnings": warnings }))
+}
+
+/// The warnings of `document.pdfSettings {includeDocument: true}`, ready to compute away from the session: the
+/// active document's snapshot, the options with the saved presets written out and the color context in force.
+/// The PDF settings command and [`document_check`] both capture this snapshot.
+pub struct DocumentCheck {
+    cmd: &'static str,
+    /// The active document, if any.
+    doc: Option<Arc<Document>>,
+    /// The options as the encoders take them ([`expand_preset`]).
+    q: Value,
+    /// The settings whose warnings are used when there is no document.
+    set: PdfSettings,
+    /// The color context in force when the check was made; the encoders read it on the worker.
+    cms: Arc<cms::Cms>,
+}
+
+impl DocumentCheck {
+    /// The warnings of a PDF of the document written in memory in the captured color context (one page
+    /// of the art's bounds with `useArtboards: false`), or the settings' own warnings when no document is open.
+    pub fn warnings(&self) -> Result<Vec<String>> {
+        cms::with_active(self.cms.clone(), || {
+            let Some(doc) = &self.doc else {
+                return Ok(self.set.warnings(&ActiveProfiles::default()).into_iter().map(|w| w.message).collect());
+            };
+            let doc = doc.without_edit_modes();
+            let (_, notes) = match encode_art_page(self.cmd, &doc, &self.q)? {
+                Some(encoded) => encoded,
+                None => encode(self.cmd, &doc, &self.q)?,
+            };
+            Ok(note_texts(&notes))
+        })
+    }
+}
+
+/// Validate `p` against the `document.pdfSettings` parameters before capturing the active document and
+/// color context. Direct callers such as the Save PDF dialog can run [`DocumentCheck::warnings`] on
+/// another thread. Errors from interpreting the PDF options use `cmd`.
+pub fn document_check(s: &Session, cmd: &'static str, p: &Value) -> Result<DocumentCheck> {
+    super::super::params::check_params("document.pdfSettings", p)?;
+    snapshot_document_check(s, cmd, p)
+}
+
+/// Capture the document check after the caller applies its parameter policy. During replay, the
+/// dispatcher permits keys the current command no longer reads.
+fn snapshot_document_check(s: &Session, cmd: &'static str, p: &Value) -> Result<DocumentCheck> {
+    let set = settings_with(cmd, p, &s.prefs.pdf_presets)?;
+    super::encode::use_artboards(cmd, p)?;
+    let (doc, q) = match s.active() {
+        Some(st) => (Some(st.doc.clone()), expand_preset(s, cmd, p)?.into_owned()),
+        None => (None, p.clone()),
+    };
+    Ok(DocumentCheck { cmd, doc, q, set, cms: cms::active() })
 }
 
 /// Is `key` a top-level PDF setting (a [`PdfSettings`] field as `document.exportPdf` names it)?

@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
 
-use serde_json::json;
+use serde_json::{Value, json};
 use vectorcraft_engine::Session;
 use vectorcraft_engine::script::printing::PreparedPrint;
 
@@ -63,6 +63,30 @@ fn postscript_is_saved_not_printed() {
     app.run("file.print", json!({"settings": {"copies": 1}})).unwrap();
     assert_eq!(*sent.borrow(), 1);
     assert!(app.run("file.print", json!({"format": "ps2"})).is_err());
+}
+
+#[test]
+fn desktop_print_checks_explicit_formats_before_using_the_path_suffix() {
+    let written: Written = Rc::default();
+    let capture = written.clone();
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+    app.services.write = Some(Box::new(move |path, bytes| {
+        capture.borrow_mut().push((path.to_string(), bytes.to_vec()));
+        Ok(())
+    }));
+    app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+    let path = "/tmp/explicit-format.ps";
+
+    for format in [json!("svg"), json!(42)] {
+        let error = app.run("file.print", json!({"path": path, "format": format})).expect_err("an invalid format must be refused");
+        assert!(error.contains("pdf or postscript"), "{error}");
+        assert!(written.borrow().is_empty());
+    }
+    for (format, expected, header) in [(json!("pdf"), "pdf", &b"%PDF-"[..]), (Value::Null, "postscript", &b"%!PS-"[..])] {
+        let reply = app.run("file.print", json!({"path": path, "format": format})).unwrap();
+        assert_eq!(reply["format"], expected);
+        assert!(written.borrow().last().unwrap().1.starts_with(header));
+    }
 }
 
 /// Submission stays off the frame and the eventual queue receipt/refusal reaches the status bar.
@@ -184,7 +208,7 @@ fn desktop_print_refusal_after_another_status_line_still_reaches_the_status_bar(
 #[test]
 fn desktop_print_refusal_keeps_an_earlier_script_print_failure() {
     let (mut app, release) = late_refusal_app();
-    let job = PreparedPrint { printer: "Engraver".into(), title: "Script batch".into(), pdf: Vec::new(), sheets: 1 };
+    let job = PreparedPrint { printer: "Engraver".into(), title: "Script batch".into(), pdf: Vec::new(), copies: 1, collate: true, sheets: 1 };
     crate::print::send_script_prints(&mut app, vec![job]).unwrap();
     crate::background::wait_all(&mut app);
     let script_failure = app.ui.status.clone();

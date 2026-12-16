@@ -486,8 +486,9 @@ pub fn insert_stop(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String>
 
 /// `ui.action.insertMenuItem {set?, action?, step?, command, params?}`: inserts the command of a
 /// menu item as a step, without running it. `command` and `params` (default: `{}`) are those of a
-/// menu item that can be a step ([`crate::menus::insertable_items`]); the step plays as the item
-/// runs. An Object › Align item's step holds the params that clicking the item sends now
+/// menu item that can be a step ([`crate::menus::insertable_items`]); Collect for Export inserts
+/// `assets.add` with the item's params, without the click's panel reveal. An Object › Align item's
+/// step holds the params that clicking the item sends now
 /// ([`crate::panels::align::menu_align_params`]), and an Effect › Pathfinder item's step holds the
 /// Pathfinder Options in force now ([`crate::dialogs::pathfinder_options::menu_effect_params`]), so
 /// a later change of either does not change the step. A View menu item that the app runs itself

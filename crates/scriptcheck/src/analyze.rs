@@ -28,8 +28,8 @@ use crate::directives;
 use crate::lex::{Lexer, T, Token, expr_after};
 use crate::report::{self, Acc, OutsideId};
 use sig::{
-    COMPOUND, LineBreaks, NEWER, Read, Sig, ends_value, exact_unquote, for_in, goes_on_after, goes_on_with, is, member_mark, newer_number, unquote,
-    word,
+    COMPOUND, LineBreaks, NEWER, Read, Sig, ends_bare_declaration, ends_value, exact_unquote, for_in, goes_on_after, goes_on_with, is, member_mark,
+    newer_number, unquote, word,
 };
 
 mod declared;
@@ -735,6 +735,8 @@ struct Analyzer<'s, 'a, 'l> {
     global_indexes: Vec<usize>,
     /// The last token was the `]` that closes an index of the global object.
     global_index_closed: bool,
+    /// This token ends a declaration of the name before it without a value ([`ends_bare_declaration`]).
+    bare_var: bool,
     /// The offset of the last `]` that closes an index of the global object by a string literal
     /// alone, with the variable name it reads (`$.global['local']`, `this['local']`), or `None` when
     /// the literal does not decode to one exact name.
@@ -846,6 +848,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             index_stable: false,
             global_indexes: vec![],
             global_index_closed: false,
+            bare_var: false,
             global_bracket: None,
             global_member: None,
             with_head: None,
@@ -940,6 +943,8 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         // closes a function body.
         self.settle_groups(&t);
         self.settle_literal(&t);
+        // Read before `t` closes a bracket or ends the `var` statement.
+        self.bare_var = ends_bare_declaration(&t, self.h[0], self.h[1], self.h[2], self.var_depth == Some(self.depth()));
         // A line break ends a `var` statement when it is outside the statement's brackets, and the
         // tokens on either side of it don't go on with the expression.
         if t.nl && self.var_depth == Some(self.depth()) && !goes_on_after(self.h[0]) && !goes_on_with(&t) {
@@ -1547,10 +1552,14 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             }
             return;
         }
-        if t.word("var") {
+        if t.word("var") && !member_mark(self.h[0]) && !is(self.h[0], "@") {
             self.var_depth = Some(self.depth());
         }
         if (t.is(";") || for_in(t, self.h[0], self.h[1])) && self.var_depth == Some(self.depth()) {
+            self.var_depth = None;
+        }
+        // A `var` followed by `:` is an object key.
+        if t.is(":") && word(self.h[0], "var") && !member_mark(self.h[1]) && !is(self.h[1], "@") {
             self.var_depth = None;
         }
         if t.is("=")

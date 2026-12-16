@@ -18,6 +18,8 @@ mod group;
 mod images;
 pub use images::{image_cached, keep_decoded_image, physical_memory};
 mod ink;
+pub use ink::display_inks;
+pub use renderer::RegionSample;
 mod live;
 mod lru;
 mod paint;
@@ -44,13 +46,25 @@ use lru::FrameCache;
 pub use brush_fx::instance_art;
 pub use changed::{Changed, changed, placed_area, view_pixels};
 pub use effects::stroke::width_outline;
-pub use fx::{pinned_appearance_for_geometry_edit, plugin_effect_objects, plugin_overlays};
+pub use fx::{casts_alone, pinned_appearance_for_geometry_edit, plugin_effect_objects, plugin_overlays};
 pub use images::{IMAGE_CACHE_MAX, image_cache_bytes, installed_memory, newly_undecodable, set_image_cache_budget};
 pub use live::expand_live;
 pub use pattern::{render_pattern_swatch, render_pattern_swatch_words};
 pub use stacked::STACK_WORK_BUDGET;
 pub use vectorcraft_effects as effects;
 pub use vello_cpu;
+
+/// Identity of resolved rendering spaces, conversion options and registered profile contents, for
+/// picture caches in this process. Equal resolved profiles and options share a key across allocations.
+pub fn color_settings_key(cms: &vectorcraft_color::cms::Cms) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let s = cms.settings();
+    let profiles = cms.resolved_profile_ids();
+    let generation = vectorcraft_color::cms::profiles_generation();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (&s.rgb, &s.cmyk, s.intent, s.bpc, profiles, generation).hash(&mut h);
+    h.finish()
+}
 
 /// Art made to measure an object ([`Renderer::measured`]): the object, its art, and the key of
 /// what the art read from outside the object (`None`: nothing).
@@ -80,6 +94,13 @@ impl InkPanReuse {
     }
 }
 
+/// Exact child culling bounds for one flat layer, in drawing order. An entry without
+/// boxes remembers that the layer needs ordinary traversal.
+struct FlatLayerBounds {
+    layer: std::sync::Weak<Node>,
+    children: Option<Arc<[Rect]>>,
+}
+
 /// Reusable renderer (keeps the render context, geometry and glyph caches between frames; decoded
 /// images are shared by all renderers, see [`set_image_cache_budget`]).
 pub struct Renderer {
@@ -96,6 +117,7 @@ pub struct Renderer {
     /// Worker threads for the multithreaded rasterizer (0 = single-threaded).
     pub threads: u16,
     geom: PtrMap<usize, GeomEntry>,
+    flat_layer_bounds: Option<FlatLayerBounds>,
     /// The paths of long paths and compound paths, by object id (see [`Self::kept_path`]): after
     /// an edit, `geom` makes the new object's path and bounds from the path kept for its id.
     kept: PtrMap<NodeId, kept_paths::KeptPath>,
@@ -112,6 +134,13 @@ pub struct Renderer {
     /// and kept, whether or not those bounds still are, until the library changes. `None` until
     /// then, and nothing is checked.
     brush_library: Option<u64>,
+    /// The placed documents' reads revision ([`vectorcraft_doc::placed_document::reads_revision`])
+    /// that `geom`'s bounds of objects holding a placed document were measured at (see
+    /// [`Self::check_symbols`]).
+    placed_reads: u64,
+    /// The font layout inputs ([`vectorcraft_text::layout_inputs`]) that `geom`'s bounds of objects
+    /// holding type, placed documents or symbol instances were measured at (see [`Self::check_symbols`]).
+    layout_fonts: u64,
     /// Is a live-effect plug-in that paints its pieces installed (found when `plugin_revision`
     /// changes)?
     painting_plugins: bool,
@@ -169,10 +198,10 @@ pub struct Renderer {
     /// Evaluated blends/envelopes and tessellated meshes.
     live: live::LiveCache,
     /// Blurred, tinted drop shadow / outer glow rasters per object and effect (see `fx`).
-    shadows: PtrMap<(usize, usize, Ink), fx::ShadowEntry>,
+    shadows: PtrMap<crate::frame::RasterKey, fx::ShadowEntry>,
     /// Objects' content run through Photoshop-style effects, per object and content slot (see
     /// `fx`): kept only while drawn.
-    pixel_fx: PtrMap<(usize, usize, Ink), fx::PixelEntry>,
+    pixel_fx: PtrMap<crate::frame::RasterKey, fx::PixelEntry>,
     /// During paired CMY and K passes of a frame that allows fractional reuse (`image_mips` on,
     /// `precise`, `skip_templates` and `exact_pans` off), sampling decisions keyed by node address
     /// and content slot. Otherwise `None`. If one plane reuses a raster at a fractional offset and
@@ -181,16 +210,14 @@ pub struct Renderer {
     /// Set while the CMY and K passes are drawn again: kept rasters draw only at the current
     /// sampling phase, as in an exact frame, and the rasters made are stored as the frame's own.
     ink_retry: bool,
+    /// Set while a transparent Bitmap effect paints its paired ink passes.
+    bitmap_ink_pass: bool,
     /// Type drawn with an anti-aliasing method other than Sharp, per object and ink (see
     /// [`Self::draw_type_edges`]).
-    type_edges: FrameCache<(usize, Ink), TypeEdgeEntry>,
+    type_edges: FrameCache<(usize, Ink, bool), TypeEdgeEntry>,
     /// What the contents of those rasters read from the document, and the color settings, as last
     /// found for a frame (`stamp`) and document (address) (see [`Self::doc_inputs`]).
     doc_inputs: Option<((u64, usize), Arc<fx::DocInputs>)>,
-    /// Whether a document's layers, symbol art and pattern art show transparency, as last found
-    /// (see [`Self::blends_in_cmyk`]), with that art in order, held weakly: a weak reference keeps
-    /// the allocation, so no other art gets one of those addresses while the answer is kept.
-    transparency: Option<(Vec<std::sync::Weak<Node>>, bool)>,
     /// Whether the group being drawn is a knockout group (what its neutral children inherit).
     knockout: bool,
     /// Address of the knockout-group element being drawn as its knockout shape: at full object
@@ -217,6 +244,12 @@ pub struct Renderer {
     /// (`encode::drawn_bounds`), by the object they were made from: kept for a pass over artboards,
     /// let go when a frame ends.
     pub(crate) pass_bounds: PtrMap<usize, (Arc<Node>, Option<Rect>)>,
+    /// The painted objects' bounds in a layer's evaluated Pathfinder and geometry art, by the
+    /// layer held in its document: kept for a pass over artboards, let go when a frame ends.
+    pub(crate) pass_pieces: PtrMap<usize, (Arc<Node>, Arc<[Rect]>)>,
+    /// Filtered retained Pathfinder result trees by source identity, kept for one measurement
+    /// pass, with the same external-input invalidation as `pass_pieces`.
+    pub(crate) pass_result_art: PtrMap<usize, (Arc<Node>, Arc<Node>)>,
     /// The 3D effects' art among the art `fx_art` made, by its address, with the art (weakly: what
     /// keeps the art is `fx_arts` and `measured`) and its bounds once measured. An entry is added
     /// for every 3D art made, measured or not. Entries whose art is gone are swept when a frame
@@ -306,6 +339,10 @@ pub struct Renderer {
     /// The art the last frame drew with Overprint Preview or Separations Preview: the next frame
     /// draws it again for the objects that have not changed ([`proof::prepare`]).
     proof_art: Option<proof::Prepared>,
+    /// Plate lookups for the current canvas, retained through other documents' redraws.
+    proof_plates: Option<Arc<proof::PlateLut>>,
+    /// Plate-prepared art and its last use, kept for the placed documents the frame shows.
+    placed_proof_art: HashMap<String, placed_document::PlacedProof>,
     /// Width of [`Self::hairline`] in the pixels being drawn: 1, or the supersampling factor while
     /// a supersampled render draws its larger frame, so outlines stay one output pixel wide. Type
     /// outlines and dotted guides scale by it too.
@@ -378,7 +415,7 @@ pub use node_checks::draws_placed_documents;
 pub use node_checks::draws_plugin_effects;
 #[cfg(test)]
 use node_checks::painted_items;
-use node_checks::{holds_placed_document, holds_plugin_effect};
+use node_checks::{holds_placed_document, holds_plugin_effect, holds_type};
 pub use options::{AntiAlias, ISOLATION_DIM, MAX_RASTER_PIXELS, MAX_RASTER_SIDE, RenderOptions, Rendered, raster_size, supersample_factor};
 pub(crate) use paint::blend_mode;
 use paint::fill_rule;
@@ -390,6 +427,6 @@ pub(crate) use text_geom::is_opentype_alternate;
 #[cfg(test)]
 use text_geom::text_geom;
 pub(crate) use threads::single_threaded_context;
-pub use threads::{default_threads, set_default_threads, set_usable_cores};
+pub use threads::{automatic_default_threads, default_threads, set_default_threads, set_usable_cores};
 #[cfg(test)]
 mod tests;

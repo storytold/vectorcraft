@@ -1,9 +1,10 @@
 use super::save::{
-    ask_before_losing_with, checks_replaced, export_path, is_web, notes_of, remember_active_artboard, replaced_files, report_saved,
-    report_write_error, saved_status, show_with_notes, target_path, target_path_keeping, view_file, with_path, write_encoded, write_named,
+    WriteContext, ask_before_losing_with, checks_replaced, export_path, is_web, notes_of, remember_active_artboard, replaced_files, report_saved,
+    report_write_error, saved_status, show_with_notes, target_path, target_path_keeping, view_file, with_path, write_encoded, write_named_for,
     write_reporting,
 };
 use super::{EngineError, Progress, Value, VectorcraftApp, Writer, background, cancel, fileio, json, progress};
+use crate::file_asks::Owner;
 use crate::panels::actions::{WriteSnapshot, WrittenStep};
 
 /// The status once an export was cancelled.
@@ -71,12 +72,18 @@ pub fn export(app: &mut VectorcraftApp, format: Option<&str>, path: Option<Strin
     // before the format is looked up and the document drawn.
     app.session.finish_plugin_loads();
     let f = fileio::writable_format(format, path.as_deref())?;
+    if selection && f.id == "eps" {
+        fileio::eps::check_scoped_export(&params, "document.exportSelection").map_err(|e| e.to_string())?;
+    }
     // A Shape Builder merge still being computed for a click is exported with the document.
     let r = app.session.finish_tool_edit();
     crate::canvas::apply_requests(app, r);
     // A `.ai` file names the view's active artboard.
     remember_active_artboard(app);
     let st = app.session.active().ok_or("no document")?;
+    if f.id == "eps" {
+        fileio::eps::check_editable_scope(&st.doc, &params).map_err(|e| e.to_string())?;
+    }
     let checked = fileio::expand_export_presets(&app.session, "file.exportAs", f, &params).map_err(|e| e.to_string())?;
     fileio::check_linked_scripts("file.exportAs", f.id, st, &checked).map_err(|e| e.to_string())?;
     let doc = if selection {
@@ -327,9 +334,21 @@ pub(crate) fn save_command_output_named(
     params: Value,
     then: impl FnOnce(&mut VectorcraftApp, String) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
+    save_command_output_named_for(app, WriteContext { owner: Owner::Document, over: None }, id, name, params, then)
+}
+
+/// [`save_command_output_named`] with an explicit picker lifetime and error parent.
+pub(crate) fn save_command_output_named_for(
+    app: &mut VectorcraftApp,
+    context: WriteContext,
+    id: &str,
+    name: &str,
+    params: Value,
+    then: impl FnOnce(&mut VectorcraftApp, String) -> Result<Value, String> + 'static,
+) -> Result<Value, String> {
     let mut v = app.session.execute(id, &params).map_err(|e| e.to_string())?;
     let bytes = take_output(&mut v)?;
-    write_named(app, None, name, bytes, move |app, path| {
+    write_named_for(app, context, None, name, bytes, move |app, path| {
         app.status(format!("Saved {path}"));
         then(app, path)
     })
@@ -441,19 +460,20 @@ pub(crate) fn run_to_file(
         return guarded_selection_path(app, path, ext, move |app, picked| {
             let e = Some(fileio::extension(&picked)).filter(|e| !e.is_empty()).unwrap_or_else(|| own_ext.clone());
             params["format"] = serde_json::json!(e);
-            write_output(app, &id, &own_ext, params, Some(picked), then)
+            write_output(app, &id, &own_ext, params, Some(picked), None, then)
         });
     }
-    write_output(app, id, ext, params, path, then)
+    write_output(app, id, ext, params, path, None, then)
 }
 
 /// Runs `id` with `params` and writes its bytes to `path`, else to a picked or suggested file.
-fn write_output(
+pub(crate) fn write_output(
     app: &mut VectorcraftApp,
     id: &str,
     ext: &str,
     params: Value,
     path: Option<String>,
+    preview: Option<&vectorcraft_engine::cmd::print::PreviewArtwork>,
     then: impl FnOnce(&mut VectorcraftApp, String, Value) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
     let params = if matches!(id, "document.export" | "document.exportSelection" | "document.exportForOffice") {
@@ -464,7 +484,11 @@ fn write_output(
     // The document the bytes are made from: the save panel can answer after another one is active.
     let uid = app.session.active().map(|st| st.uid);
     let at = app.session.journal.len();
-    let mut v = app.session.execute(id, &params).map_err(|e| e.to_string())?;
+    let mut v = match preview {
+        Some(preview) => app.session.execute_print_preview(&params, preview),
+        None => app.session.execute(id, &params),
+    }
+    .map_err(|e| e.to_string())?;
     // `file.print` past its `maxPages` composes nothing: its `{pages, format}` is the answer and no
     // file is written.
     if params.get("maxPages").is_some() && v.get("dataBase64").is_none() {
@@ -697,14 +721,17 @@ fn report_exported(app: &mut VectorcraftApp, r: Value, folder: &str, hidden: Opt
         if warned {
             status = saved_status(r["path"].as_str().unwrap_or(shown), &r);
         }
+        let notes = notes_of(&r);
         if open_location
             && let Some(first) = first
             && let Err(e) = reveal_path(app, &first)
         {
-            let e = if hidden.is_some() { e.replace(folder, shown) } else { e };
-            status = format!("{status} ({e})");
+            let error = if hidden.is_some() { e.replace(folder, shown) } else { e };
+            show_with_notes(app, format!("{status} ({error})"), notes);
+            app.ui.status_reveal_error = Some((status, error));
+        } else {
+            show_with_notes(app, status, notes);
         }
-        show_with_notes(app, status, notes_of(&r));
     } else if let Some(download) = app.services.download.as_mut() {
         // A browser download has no folders: a file from a sub-folder (`2x/Logo@2x.png`) is named alone.
         let returned: Vec<(&str, &str)> = returned.iter().map(|(name, data)| (name.rsplit('/').next().unwrap_or(name), *data)).collect();

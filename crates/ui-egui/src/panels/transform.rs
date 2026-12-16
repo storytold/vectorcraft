@@ -2,10 +2,12 @@
 //! live-shape properties and the Scale Corners / Scale Strokes & Effects / Align to Pixel Grid
 //! options. While the Artboard tool is in use it shows and edits the active artboard's X/Y/W/H
 //! instead (a new W or H resizes every selected artboard), and with only ruler guides selected
-//! their X (vertical guides) and Y (horizontal ones).
+//! their X (vertical guides) and Y (horizontal ones), and a Rotate field that turns them.
 
 use std::ops::RangeInclusive;
 
+use craft::behavior::CancelReason;
+use craft::behavior::EditEvent;
 use craft::behavior::IconId;
 use craft::behavior::Mixed;
 use craft::behavior::geometry::BoxState;
@@ -23,10 +25,11 @@ use craft::ui::menu::PanelRow;
 use craft::ui::pickers::{Anchor9, ReferencePointLook};
 use craft::ui::popover::Popover;
 use craft::ui::runtime::commands::{CommandState, CommandStates};
+use craft::ui::runtime::focus;
 use craft::ui::runtime::overlay::CloseReason;
 use craft::ui::text::{NumberField, NumberOutput, NumberPick, StepArrows};
 use craft_geom::{Point, Rect, Vec2};
-use egui::Ui;
+use egui::{IdSalt, Ui};
 use serde_json::{Value, json};
 use vectorcraft_doc::{LiveShape, Node, NodeKind, OrientedBox};
 
@@ -34,10 +37,10 @@ use super::first_selected;
 use crate::VectorcraftApp;
 use crate::caches::PixelAligned;
 use crate::canvas::rulers::{general_lengths, general_rulers};
-use crate::edits::{EditPath, apply_edits, apply_event};
+use crate::edits::{EditPath, apply_edits, apply_event, apply_number, apply_number_event, discard_unowned_cancel, end_preview};
 use crate::fields::stops_stepper;
 use crate::panel_docking::visible;
-use crate::panels::{Live, part_hidden, set_part_hidden};
+use crate::panels::{Live, part_hidden, popup_view, set_part_hidden};
 
 mod shape;
 pub(crate) use shape::live_shape_rows;
@@ -52,11 +55,23 @@ const HIDE_OPTIONS_KEY: &str = "xf-hide-options";
 const HIDE_OPTIONS: &str = "ui.transform.hideOptions";
 const SHOW_ON_SHAPE_CREATION: &str = "ui.transform.showOnShapeCreation";
 const FLIP_HORIZONTAL: &str = "ui.transform.flipHorizontal";
+pub const SCALE_PERCENTAGE: &str = "ui.transform.scalePercentage";
 const FLIP_VERTICAL: &str = "ui.transform.flipVertical";
 const SCALE_STROKES: &str = "ui.transform.scaleStrokes";
 const TYPE_GLYPH_BOUNDS: &str = "ui.transform.typeGlyphBounds";
 const ALIGN_NEW_OBJECTS: &str = "ui.transform.alignNewObjects";
 const REGISTRATION_POINT: &str = "ui.transform.registrationPoint";
+
+/// The object Rotate field's running edit: the document uid and revision its edit target was taken at (`key`), the uid
+/// and revision its latest preview left (`revision`), the field's widget id, and the stable identity of the interaction that
+/// preview runs in.
+#[derive(Clone, Copy, Debug)]
+struct RotateFieldTarget {
+    key: (u64, u64),
+    revision: (u64, u64),
+    field: egui::Id,
+    interaction_id: Option<u64>,
+}
 
 /// What the Transform panel's reference point and popover remember while the app runs.
 #[derive(Clone, Debug)]
@@ -73,8 +88,12 @@ pub struct TransformUi {
     gesture_origin: Value,
     /// The artboards' rectangles when a field's running gesture began ([`live_artboard`]).
     gesture_boards: Vec<Rect>,
-    /// The document's uid and revision the Rotate field's latest preview left.
+    /// The document uid and revision after the Rotate field's last preview.
     rotate_preview_left: Option<(u64, u64)>,
+    /// The object Rotate field's running edit ([`RotateFieldTarget`]).
+    rotate_edit_target: Option<RotateFieldTarget>,
+    /// The document uid and revision [`selection_target`] last worked out its target at, with that target.
+    selection_edit_target: Option<((u64, u64), IdSalt)>,
 }
 
 impl Default for TransformUi {
@@ -86,6 +105,8 @@ impl Default for TransformUi {
             gesture_origin: Value::Null,
             gesture_boards: Vec::new(),
             rotate_preview_left: None,
+            rotate_edit_target: None,
+            selection_edit_target: None,
         }
     }
 }
@@ -183,7 +204,7 @@ pub fn panel_reference(app: &VectorcraftApp, bx: &OrientedBox) -> PanelReference
     PanelReference { index, point: q, shift: q - bx.reference_point(index) }
 }
 
-/// The page point the selection's reference is at, as the `origin` param of the rotations, shears and
+/// The page point the selection's reference is at, as the `origin` param of scaling, rotations, shears and
 /// reflections; `Null` with nothing selected.
 pub(crate) fn reference_origin(app: &mut VectorcraftApp) -> Value {
     app.selection_box().map_or(Value::Null, |b| panel_reference(app, &b).origin())
@@ -316,7 +337,7 @@ struct Intent {
 }
 
 /// The groups of the panel's form: the reference point, X and Y, W and H with the link.
-fn panel_groups() -> TransformGroups {
+pub(crate) fn panel_groups() -> TransformGroups {
     let mut groups = TransformGroups::NONE;
     groups.reference = true;
     groups.position = true;
@@ -330,7 +351,15 @@ fn box_state(app: &VectorcraftApp, bx: &OrientedBox) -> BoxState {
 }
 
 /// The transform fields over `state` (none: every field blank and disabled) measured in the document's general unit.
-fn fields<'a>(app: &VectorcraftApp, state: Option<BoxState>, start: Rect, groups: TransformGroups, bar: bool) -> TransformFields<'a> {
+/// A change of `target` drops a value typed into a field and not yet committed.
+fn fields<'a>(
+    app: &VectorcraftApp,
+    state: Option<BoxState>,
+    start: Rect,
+    groups: TransformGroups,
+    bar: bool,
+    target: impl egui::AsIdSalt,
+) -> TransformFields<'a> {
     let rulers = general_rulers(app);
     let size = SizeUnit::length(rulers.x, rulers.y);
     let has = state.is_some();
@@ -341,8 +370,41 @@ fn fields<'a>(app: &VectorcraftApp, state: Option<BoxState>, start: Rect, groups
         .length_decimals(crate::canvas::rulers::length_decimals)
         .reference_look(ReferencePointLook::Squares)
         .groups(groups)
-        .enabled(has);
+        .enabled(has)
+        .edit_target(target);
     if bar { fields.bar() } else { fields.arrangement(FieldArrangement::PositionFirst) }
+}
+
+/// The active document's identity across content replacements: its id and its revert, history restore and rollback
+/// counters, after any of which the same node id can name another object.
+fn document_target(app: &VectorcraftApp) -> Option<(u64, u64, u64, u64)> {
+    app.session.active().map(|st| (st.uid, st.reverts, st.history_restores, st.rollbacks))
+}
+
+/// The target of X, Y, W and H includes the document, selected objects, anchors, ruler guides,
+/// the selected symbol part or Objects on Path member, and selected type paths.
+/// The cache uses the active document's ID and revision.
+fn selection_target(app: &mut VectorcraftApp) -> IdSalt {
+    let Some(st) = app.session.active() else { return IdSalt::new(None::<()>) };
+    let key = (st.uid, st.revision);
+    if let Some((k, target)) = app.ui.transform_panel.selection_edit_target
+        && k == key
+    {
+        return target;
+    }
+    let document = (st.uid, st.reverts, st.history_restores, st.rollbacks);
+    let selection = &st.selection;
+    let target = IdSalt::new(Some((
+        document,
+        selection.objects.as_slice(),
+        &selection.anchors,
+        selection.guides.as_slice(),
+        &selection.symbol_part,
+        selection.on_path_member,
+        &selection.type_paths,
+    )));
+    app.ui.transform_panel.selection_edit_target = Some((key, target));
+    target
 }
 
 /// The width and height of the box a row reports, along its own sides.
@@ -359,7 +421,8 @@ fn pick_reference(app: &mut VectorcraftApp, row: &TransformRow) {
 }
 
 /// Applies what the fields reported along `path`, one undo step per gesture: `run` gets each edit with the field it came
-/// from, how it was made and its phase. A changed link is saved first.
+/// from, how it was made and its phase. A changed link is saved first. On [`EditPath::Preview`] a cancel leaves running
+/// a preview its gesture no longer owns ([`discard_unowned_cancel`]).
 fn apply_fields(
     app: &mut VectorcraftApp,
     out: &TransformFieldsOutput,
@@ -372,6 +435,9 @@ fn apply_fields(
     let linked = app.session.prefs.constrain_proportions;
     let no_anchors = app.session.active().is_some_and(|st| st.selection.anchors.is_empty());
     for (event, source) in out.events.iter().zip(&out.sources) {
+        if path == EditPath::Preview && discard_unowned_cancel(app, event) {
+            continue;
+        }
         let source = *source;
         let entered = out.submitted.filter(|(field, _)| TransformSource::Field(*field) == source);
         let intent = Intent {
@@ -413,16 +479,18 @@ pub(crate) fn object_fields(app: &mut VectorcraftApp, ui: &mut Ui, groups: Trans
     let bx = app.selection_box();
     let state = bx.as_ref().map(|b| box_state(app, b));
     let start = bx.map_or(Rect::ZERO, |b| b.rect);
-    let out = fields(app, state, start, groups, false).show(ui);
+    let target = selection_target(app);
+    let out = fields(app, state, start, groups, false, target).show(ui);
     apply_fields(app, &out, EditPath::Preview, set_object_bounds);
 }
 
-/// The Control bar's form of the selection's fields; `None` with nothing selected. The output's `submitted` carries
-/// the modifiers of the Enter that applied a value.
-pub(crate) fn object_bar_fields(app: &mut VectorcraftApp, ui: &mut Ui) -> Option<TransformFieldsOutput> {
+/// One set of the selection's Control bar fields. The output is absent with nothing selected and records the
+/// modifiers held when Enter applied a value.
+pub(crate) fn object_bar_fields(app: &mut VectorcraftApp, ui: &mut Ui, groups: TransformGroups) -> Option<TransformFieldsOutput> {
     let bx = app.selection_box()?;
     let state = box_state(app, &bx);
-    let out = fields(app, Some(state), bx.rect, panel_groups(), true).caption_press(LabelPress::Link).show(ui);
+    let target = selection_target(app);
+    let out = fields(app, Some(state), bx.rect, groups, true, target).caption_press(LabelPress::Link).show(ui);
     apply_fields(app, &out, EditPath::Preview, set_object_bounds);
     // A click on a caption opens the Transform popover as the Transform link does, or closes it.
     if out.link.is_some() {
@@ -437,10 +505,10 @@ fn angle_field(
     ui: &mut Ui,
     label: &'static str,
     icon: Option<&'static str>,
-    shown: f64,
+    shown: Option<f64>,
     range: RangeInclusive<f64>,
     presets: &[f64],
-    enabled: bool,
+    target: Option<(u64, u64)>,
 ) -> Option<NumberOutput> {
     let entries: Vec<Entry<NumberPick>> = presets.iter().map(|v| Entry::new(NumberPick::Number(*v), format!("{v}°"))).collect();
     let side = SideLabel::new().tooltip(label).scrub(true);
@@ -451,9 +519,10 @@ fn angle_field(
     Field::new(label)
         .sizing(Sizing::Content)
         .side(side)
-        .enabled(enabled)
+        .enabled(shown.is_some())
         .show(ui, |ui, _| {
-            let field = NumberField::new(label, Bind::given(Some(shown))).unit("°").commit_decimals(2).range(range.clone());
+            let field = NumberField::new(label, Bind::given(Some(shown.unwrap_or(0.0)))).unit("°").commit_decimals(2).range(range.clone());
+            let field = if let Some(target) = target { field.edit_target(target) } else { field };
             // No presets: the plain field production's Properties panel shows.
             if presets.is_empty() {
                 field.show(ui)
@@ -466,9 +535,7 @@ fn angle_field(
 
 /// The angle of the active document's running preview when it turns the selected objects to an absolute angle, as the
 /// Rotate field's previews do, in the document and at the revision the field's latest preview left; none when it turns
-/// pattern tiles alone. The revision moves on every change to the document or its selection. A preview that turns a
-/// selected ruler guide into a path adds that path to the selection, and the selection's box then measures another
-/// angle.
+/// pattern tiles alone. The revision moves on every change to the document or its selection.
 fn previewed_angle(app: &VectorcraftApp) -> Option<f64> {
     let st = app.session.active()?;
     let it = st.interaction.as_ref()?;
@@ -480,26 +547,90 @@ fn previewed_angle(app: &VectorcraftApp) -> Option<f64> {
     params["angle"].as_f64()
 }
 
+/// Ends the object Rotate field's preview when an edit made elsewhere (automation, another selection) moved the
+/// document on from the revision that preview left: the field lets go of the keyboard focus, so further typing does
+/// not apply its unfinished value, and the interaction the preview runs in ends, keeping what it shows. The Transform
+/// panel and the Properties panel call it before they draw.
+pub(super) fn end_interrupted_rotate_preview(app: &mut VectorcraftApp, ui: &Ui) {
+    let panel = &mut app.ui.transform_panel;
+    let (Some((uid, revision)), Some(target)) = (panel.rotate_preview_left, panel.rotate_edit_target) else { return };
+    let current = app.session.active().map(|st| (st.uid, st.revision));
+    if current == Some((uid, revision)) || ui.is_sizing_pass() {
+        return;
+    }
+    panel.rotate_preview_left = None;
+    let ctx = ui.ctx();
+    if focus::is_focused(ctx, target.field) {
+        ctx.memory_mut(|memory| {
+            if let Some(id) = memory.focused() {
+                memory.surrender_focus(id);
+            }
+        });
+    }
+    if let Some(st) = app.session.active()
+        && st.uid == uid
+        && st.interaction.as_ref().is_some_and(|interaction| Some(interaction.id) == target.interaction_id)
+    {
+        end_preview(app, CancelReason::HostChanged);
+    }
+}
+
 /// Rotate: the bounding box's angle, and a new value turns the selection to it about the reference point
 /// (Alt+Enter turns a copy). While the field's preview runs it shows the previewed angle. With no `presets` the field
-/// is plain: no step arrows and no preset list.
-pub(crate) fn rotate_field(app: &mut VectorcraftApp, ui: &mut Ui, presets: &[f64]) {
+/// is plain: no step arrows and no preset list. Returns whether a focus request was accepted.
+pub(crate) fn rotate_field(app: &mut VectorcraftApp, ui: &mut Ui, presets: &[f64], focus: bool) -> bool {
     let bx = app.selection_box();
     let angle = previewed_angle(app).or(bx.as_ref().map(|b| b.angle)).unwrap_or(0.0);
-    let Some(out) = angle_field(ui, tl!("Rotate"), Some("rotate-ccw"), angle, -360.0..=f64::INFINITY, presets, bx.is_some()) else { return };
+    let revision = app.session.active().map(|st| (st.uid, st.revision));
+    let target = app.ui.transform_panel.rotate_edit_target.filter(|target| Some(target.revision) == revision).map(|target| target.key).or(revision);
+    let shown = bx.is_some().then_some(angle);
+    let Some(out) = angle_field(ui, tl!("Rotate"), Some("rotate-ccw"), shown, -360.0..=f64::INFINITY, presets, target) else {
+        return false;
+    };
+    use craft::ui::runtime::focus::{self, FocusTarget};
+    let focused = focus && focus::request(ui.ctx(), FocusTarget::Id(out.edit.response.id));
     let copy = out.edit.submit_mods.alt && app.session.active().is_some_and(|st| st.selection.anchors.is_empty());
-    apply_edits(app, &out.edit, EditPath::Preview, |app, v, live| {
+    let mut apply = |app: &mut VectorcraftApp, a: f64, live| {
         // The angle shown is the preview's while the gesture runs: its release keeps it.
-        if let Some(a) = *v
-            && (a != angle || app.session.in_interaction())
-        {
+        if a != angle || app.session.in_interaction() {
             let origin = gesture_origin(app);
             live_transform(app, "object.rotate", json!({"angle": a, "absolute": true, "origin": origin, "copy": copy}), live);
-            if live == Live::Dragging {
-                app.ui.transform_panel.rotate_preview_left = app.session.active().map(|st| (st.uid, st.revision));
+            if let Some(st) = app.session.active()
+                && let Some(key) = target
+            {
+                let revision = (st.uid, st.revision);
+                let interaction_id = st.interaction.as_ref().map(|interaction| interaction.id);
+                let panel = &mut app.ui.transform_panel;
+                panel.rotate_preview_left = (live == Live::Dragging && interaction_id.is_some()).then_some(revision);
+                panel.rotate_edit_target = Some(RotateFieldTarget { key, revision, field: out.edit.response.id, interaction_id });
             }
         }
-    });
+    };
+    for event in out.edit.events.iter() {
+        let panel = &mut app.ui.transform_panel;
+        if matches!(event, EditEvent::Cancel { .. })
+            && (panel.rotate_edit_target.is_none_or(|target| target.field != out.edit.response.id) || panel.rotate_preview_left.take().is_none())
+        {
+            continue;
+        }
+        let cleared_own = matches!(event, EditEvent::Update { id, value: None, .. }
+            if app.edit_previews.get(id).is_some_and(|preview| crate::edits::is_open(preview, app)));
+        apply_number_event(app, event, &mut apply);
+        if cleared_own
+            && let Some(st) = app.session.active()
+            && let Some(target) = app.ui.transform_panel.rotate_edit_target.as_mut()
+            && target.field == out.edit.response.id
+        {
+            // Keep this draft across its own rollback, while outside edits still change its target.
+            target.revision = (st.uid, st.revision);
+            target.interaction_id = None;
+            app.ui.transform_panel.rotate_preview_left = None;
+        }
+    }
+    if !app.session.in_interaction() {
+        app.ui.transform_panel.rotate_preview_left = None;
+    }
+    focused
 }
 
 enum ShearAxis {
@@ -513,16 +644,14 @@ fn shear_field(app: &mut VectorcraftApp, ui: &mut Ui, axis: ShearAxis) {
         ShearAxis::Horizontal => (tl!("Shear"), Some("dc-shear"), "horizontal"),
         ShearAxis::Vertical => (tl!("Vertical Shear"), None, "vertical"),
     };
-    let has = app.selection_box().is_some();
-    let Some(out) = angle_field(ui, label, icon, 0.0, f64::NEG_INFINITY..=f64::INFINITY, &SHEAR_PRESETS, has) else { return };
+    let shown = app.selection_box().map(|_| 0.0);
+    let Some(mut out) = angle_field(ui, label, icon, shown, f64::NEG_INFINITY..=f64::INFINITY, &SHEAR_PRESETS, None) else { return };
     let copy = out.edit.submit_mods.alt && app.session.active().is_some_and(|st| st.selection.anchors.is_empty());
-    apply_edits(app, &out.edit, EditPath::Preview, |app, v, live| {
-        if let Some(a) = *v
-            && a != 0.0
-        {
-            let origin = gesture_origin(app);
-            live_transform(app, "object.shear", json!({"angle": a, "axis": axis, "origin": origin, "copy": copy}), live);
-        }
+    // Zero clears the field's own preview just as a blank value does. Other gestures keep their previews.
+    out.edit.events = out.edit.events.map(|value| value.filter(|angle| *angle != 0.0));
+    apply_number(app, &out.edit, |app, a, live| {
+        let origin = gesture_origin(app);
+        live_transform(app, "object.shear", json!({"angle": a, "axis": axis, "origin": origin, "copy": copy}), live);
     });
 }
 
@@ -531,7 +660,14 @@ fn artboard_form(app: &mut VectorcraftApp, ui: &mut Ui, index: usize, r: Rect, b
     let refi = app.ui.transform_panel.reference_point;
     let mut state = BoxState::from_rect(r);
     state.pivot = craft_geom::reference_point(r, refi);
-    let out = fields(app, Some(state), r, panel_groups(), bar).show(ui);
+    let target = document_target(app).zip(app.session.active()).and_then(|(document, st)| {
+        let active = st.doc.artboards.get(index)?.id;
+        let mut recipients: Vec<u32> =
+            crate::panels::artboards::resized_with(app, index).into_iter().filter_map(|i| st.doc.artboards.get(i).map(|a| a.id)).collect();
+        recipients.sort_unstable();
+        Some((document, active, recipients))
+    });
+    let out = fields(app, Some(state), r, panel_groups(), bar, target).show(ui);
     apply_fields(app, &out, EditPath::Preview, |app, source, row, intent, live| {
         let (w, h) = sides(row);
         let p = row.state.pivot;
@@ -561,24 +697,31 @@ pub(crate) fn artboard_bar_fields(app: &mut VectorcraftApp, ui: &mut Ui, index: 
 }
 
 /// With ruler guides selected and no art: the X of the vertical ones and the Y of the horizontal
-/// ones (the least of each; none where no such guide is selected).
+/// ones (the least of each; none where no such guide is selected). Angled guides give neither.
 pub(crate) fn selected_guides(app: &VectorcraftApp) -> Option<(Option<f64>, Option<f64>)> {
     let st = app.session.active()?;
     if !st.selection.objects.is_empty() || st.selection.guides.is_empty() {
         return None;
     }
     let least = |vertical: bool| {
-        st.selection.guides.iter().filter_map(|i| st.doc.ruler_guide(*i)).filter(|g| g.vertical == vertical).map(|g| g.pos).min_by(f64::total_cmp)
+        st.selection
+            .guides
+            .iter()
+            .filter_map(|i| st.doc.ruler_guide(*i))
+            .filter(|g| g.vertical == vertical && g.slant().is_none())
+            .map(|g| g.pos)
+            .min_by(f64::total_cmp)
     };
     Some((least(true), least(false)))
 }
 
 /// The selected ruler guides' view of the panel (#1597), also the Properties panel's Transform
-/// section for them: X moves the vertical ones and Y the horizontal ones, together.
+/// section for them: X moves the vertical ones and Y the horizontal ones, together, and Rotate
+/// turns them ([`guide_rotate_field`]).
 pub(crate) fn guide_fields(app: &mut VectorcraftApp, ui: &mut Ui, (x, y): (Option<f64>, Option<f64>)) {
     let lengths = general_lengths(app);
     let origin = app.ruler_origin();
-    for (label, pos, zero, by, vertical) in [("X", x, origin.x, "dx", true), ("Y", y, origin.y, "dy", false)] {
+    for (label, pos, zero, vertical) in [("X", x, origin.x, true), ("Y", y, origin.y, false)] {
         let edit = Field::new(tl!(label))
             .enabled(pos.is_some())
             .show(ui, |ui, _| NumberField::length(tl!(label), Bind::given(pos.map(|p| p - zero)), lengths).show(ui).edit)
@@ -587,12 +730,78 @@ pub(crate) fn guide_fields(app: &mut VectorcraftApp, ui: &mut Ui, (x, y): (Optio
         apply_edits(app, &edit, EditPath::Scope, |app, v, _| {
             // The guide's place now: every step of a gesture moves it from where the document has it.
             let now = selected_guides(app).and_then(|(x, y)| if vertical { x } else { y });
-            if let (Some(v), Some(now)) = (*v, now)
-                && let Err(e) = app.run("guide.move", json!({ by: v + zero - now }))
-            {
-                app.status(e);
+            if let (Some(v), Some(now)) = (*v, now) {
+                let targets: Vec<_> = app.session.active().map_or_else(Vec::new, |st| {
+                    st.doc
+                        .ruler_guides()
+                        .into_iter()
+                        .enumerate()
+                        .filter(|(_, g)| g.vertical == vertical && g.slant().is_none() && g.id.is_some_and(|id| st.selection.guides.contains(&id)))
+                        .map(|(index, g)| (index, g.pos + v + zero - now))
+                        .collect()
+                });
+                // A field value moves its targets together, including when a later guide refuses the move.
+                let scope = app.session.begin_undo_scope();
+                let error = targets.into_iter().find_map(|(index, pos)| app.run("guide.move", json!({"index": index, "pos": pos})).err());
+                if let Some(scope) = scope {
+                    app.session.end_undo_scope(scope, error.is_some());
+                }
+                if let Some(error) = error {
+                    app.status(error);
+                }
             }
         });
+    }
+    guide_rotate_field(app, ui);
+}
+
+/// The selected ruler guides' Rotate field. It shows 0°. A new value turns the selected guides by that angle about the
+/// center of their lines together, as `object.rotate` does, in one undo step: each stays a ruler guide, at its new
+/// angle, running edge to edge. The field drops an unfinished value when its document, content
+/// restore counters or selected guide ids change. Only the last committed value in each input frame applies, with
+/// no preview while it is typed or dragged. A whole turn, like 0°, changes nothing. A nonzero commit is refused in
+/// the status bar while another interaction is open, leaving that interaction's preview running. Cancel leaves any
+/// engine interaction running.
+/// With Transform Pattern Only chosen in the panel menu the field is off, as guides have no pattern tiles and the
+/// guides themselves stay.
+fn guide_rotate_field(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let objects = with_pattern_switches(app, json!({}))["objects"] != false;
+    let target = app.session.active().map(|st| {
+        let mut guides = st.selection.guides.clone();
+        guides.sort_unstable();
+        ((st.uid, st.reverts, st.history_restores, st.rollbacks), guides)
+    });
+    let out = Field::new(tl!("Rotate"))
+        .sizing(Sizing::Content)
+        .side(SideLabel::new().tooltip(tl!("Rotate")).scrub(true).kind(LabelKind::Glyph(GlyphLabel::icon(IconId::new("rotate-ccw")))))
+        .enabled(objects)
+        .show(ui, |ui, _| {
+            NumberField::new(tl!("Rotate"), Bind::given(Some(0.0)))
+                .unit("°")
+                .commit_decimals(2)
+                .range(-360.0..=f64::INFINITY)
+                .edit_target(target.clone())
+                .show(ui)
+        })
+        .inner;
+    let Some(out) = out else { return };
+    let mut committed = None;
+    for event in out.edit.events.iter() {
+        match event {
+            EditEvent::Commit { after, .. } | EditEvent::Set { after, .. } => {
+                committed = Some(*after);
+            }
+            _ => {}
+        }
+    }
+    if let Some(a) = committed.flatten().map(craft_geom::normalize_deg)
+        && a != 0.0
+    {
+        if app.session.in_interaction() {
+            app.status(tl!("Finish the active edit first."));
+        } else if let Err(e) = app.run("object.rotate", with_pattern_switches(app, json!({"angle": a}))) {
+            app.status(e);
+        }
     }
 }
 
@@ -608,7 +817,13 @@ pub fn flip_icons(app: &mut VectorcraftApp) -> [IconId; 2] {
     if angle.sin().abs() > angle.cos().abs() { [top_bottom, left_right] } else { [left_right, top_bottom] }
 }
 
+/// Whether the panel shows the object controls, whose options have two display sizes.
+pub(crate) fn has_object_options(app: &VectorcraftApp) -> bool {
+    app.session.active().is_some() && tool_artboard(app).is_none() && selected_guides(app).is_none()
+}
+
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
+    end_interrupted_rotate_preview(app, ui);
     if app.session.active().is_none() {
         Text::new(tl!("No document")).shade(Shade::Muted).show(ui);
         return;
@@ -623,7 +838,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     object_fields(app, ui, panel_groups());
     Row::new().show(ui, |ui, _| {
-        rotate_field(app, ui, &ANGLE_PRESETS);
+        rotate_field(app, ui, &ANGLE_PRESETS, false);
         shear_field(app, ui, ShearAxis::Horizontal);
     });
     shear_field(app, ui, ShearAxis::Vertical);
@@ -719,7 +934,8 @@ pub(crate) fn link(app: &mut VectorcraftApp, ui: &mut Ui) {
 
 /// The Transform panel in a popover under `opener`, which a click on it toggles: the Control bar's Transform [`link`],
 /// and its X:, Y:, W: and H: labels. Its body fills a column at least a dock column wide, so the fields fill that width
-/// with their labels beside them when nothing below them sets the width, as with the Artboard tool (#11163).
+/// with their labels beside them when nothing below them sets the width, as with the Artboard tool (#11163). It shows
+/// its options whatever the panel's Hide Options says ([`popup_view`]).
 pub(crate) fn popover(app: &mut VectorcraftApp, ui: &mut Ui, opener: &egui::Response) {
     // The popover's body edits the app, so the open flag is held apart from it for the pass.
     let mut open = app.ui.transform_panel.popover;
@@ -727,7 +943,7 @@ pub(crate) fn popover(app: &mut VectorcraftApp, ui: &mut Ui, opener: &egui::Resp
         open = !open;
     }
     let shown = Popover::new(tl!("Transform"), Bind::bound(&mut open)).opened_by(opener).show(ui, |ui, _| {
-        Stack::new().fill_width().least_width(LeastWidth::DockColumn).show(ui, |ui, _| show(app, ui));
+        Stack::new().fill_width().least_width(LeastWidth::DockColumn).show(ui, |ui, _| popup_view::show(app, ui, show));
     });
     let clicking = ui.input(|i| i.pointer.any_down() || i.pointer.any_released());
     let panel = &mut app.ui.transform_panel;
@@ -763,14 +979,14 @@ pub fn show_on_shape_creation(app: &mut VectorcraftApp, ctx: &egui::Context) {
     }
 }
 
-/// The panel menu's rows: Hide Options, Show on Shape Creation, the flips, what the panel scales and measures, what it
-/// transforms, and Use Registration Point for Symbol.
+/// The panel menu's rows, including percentage scaling, flips, and the panel's transform preferences.
 pub(crate) fn menu_rows(_app: &VectorcraftApp) -> Vec<PanelRow> {
     let row = |id: &str| PanelRow::Command(CommandRef::new(id));
     let mut rows = vec![
         row(HIDE_OPTIONS),
         row(SHOW_ON_SHAPE_CREATION),
         PanelRow::Separator,
+        row(SCALE_PERCENTAGE),
         row(FLIP_HORIZONTAL),
         row(FLIP_VERTICAL),
         PanelRow::Separator,
@@ -793,6 +1009,7 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let title = if part_hidden(app, HIDE_OPTIONS_KEY) { tl!("Show Options") } else { tl!("Hide Options") };
     set(HIDE_OPTIONS, CommandState::new().title(title));
     set(SHOW_ON_SHAPE_CREATION, CommandState::new().title(tl!("Show on Shape Creation")).checked(prefs.show_on_shape_creation));
+    set(SCALE_PERCENTAGE, CommandState::new().title(tl!("Scale by Percentage…")).enabled(has));
     set(FLIP_HORIZONTAL, CommandState::new().title(tl!("Flip Horizontal")).enabled(has));
     set(FLIP_VERTICAL, CommandState::new().title(tl!("Flip Vertical")).enabled(has));
     set(SCALE_STROKES, CommandState::new().title(tl!("Scale Strokes & Effects")).checked(prefs.scale_strokes));
@@ -839,6 +1056,16 @@ fn menu_command(app: &mut VectorcraftApp, id: &str) -> Option<Result<Value, Stri
             let hidden = part_hidden(app, HIDE_OPTIONS_KEY);
             set_part_hidden(app, HIDE_OPTIONS_KEY, !hidden);
             Ok(Value::Null)
+        }
+        SCALE_PERCENTAGE => {
+            if app.ui_ctx.is_none() {
+                return Some(Err(tl!("No window").to_string()));
+            }
+            if app.selection_box().is_none() {
+                return Some(Err(tl!("Nothing selected").to_string()));
+            }
+            crate::dialogs::transform::open_with_origin(app, crate::dialogs::transform::Kind::Scale, |app| Some(reference_origin(app)));
+            Ok(json!({"dialog": "object.scale"}))
         }
         // The flips mirror across the panel's reference point, as its flip buttons do.
         FLIP_HORIZONTAL | FLIP_VERTICAL => {

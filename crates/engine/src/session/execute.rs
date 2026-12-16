@@ -75,6 +75,16 @@ impl Session {
 
     /// Execute a command by id. This is THE entry point for every frontend.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
+        self.execute_with_preview(id, params, None)
+    }
+
+    /// Execute `file.print` with the artwork and layout from a confirmed Print dialog preview.
+    /// The params still describe the job in the command journal and control its output format and delivery.
+    pub fn execute_print_preview(&mut self, params: &Value, preview: &cmd::print::PreviewArtwork) -> Result<Value> {
+        self.execute_with_preview("file.print", params, Some(preview))
+    }
+
+    fn execute_with_preview(&mut self, id: &str, params: &Value, preview: Option<&cmd::print::PreviewArtwork>) -> Result<Value> {
         // Plug-ins still loading on other threads ([`Session::load_plugins_in_background`]) are
         // installed before a plug-in command, its own commands included, and before a command that
         // may edit, as they would have been before the window showed; a step of a batch waits for
@@ -89,7 +99,12 @@ impl Session {
         // A document measured before the fonts changed (in another session, or brought back by a
         // canceled preview) is laid out in the fonts now before the command reads it.
         self.poll_fonts();
-        let r = self.revealing(|s| s.execute_unwatched(id, params));
+        // A saved step reads an explicit null as an omitted value, as it did when it was recorded;
+        // anything else that gives null where a value is optional is refused.
+        let r = self.revealing(|s| {
+            let saved = s.replaying;
+            cmd::reading_saved_step(saved, || s.execute_unwatched(id, params, preview))
+        });
         if let Some((uid, selections, summary)) = before
             && let Some(st) = self.document_mut(uid)
             && st.selections == selections
@@ -120,7 +135,7 @@ impl Session {
         }
     }
 
-    fn execute_unwatched(&mut self, id: &str, params: &Value) -> Result<Value> {
+    fn execute_unwatched(&mut self, id: &str, params: &Value, preview: Option<&cmd::print::PreviewArtwork>) -> Result<Value> {
         let spec = find_command(id).ok_or_else(|| cmd::params::unknown_command(id))?;
         // A clipboard import is a query that replaces the clipboard, which the end of a run sets too.
         if self.depth == 0 && self.script_running() && (waits_for_tool_edit(id) || id.starts_with("clipboard.import")) {
@@ -144,6 +159,7 @@ impl Session {
         if self.depth == 0 && waits_for_tool_edit(id) {
             self.finish_tool_edit_later()?;
         }
+        let gesture = if self.depth == 0 { self.unrecorded_gesture() } else { None };
         let outer = std::mem::replace(&mut self.reading, !spec.journal || JOURNALED_READS.contains(&id));
         // A command from outside the tool, while the tool's drag is in progress, is a step of its
         // own before the drag's ([`Session::outside_interaction`]). Find Objects with `select` is
@@ -151,16 +167,20 @@ impl Session {
         let outside = (spec.journal || find_selects) && !self.previewing && !self.in_tool_actions;
         // A preview that a top-level command applied first (a drag with Real-time Drawing off, kept
         // before Undo) reports its warning in the command's result.
+        let execute = |s: &mut Session| s.execute_spec(spec, id, params, preview);
         let r = if self.depth == 0 {
-            self.command_with_settled_warnings(|s| {
-                if outside { s.outside_interaction(id, params, |s| s.execute_spec(spec, id, params)) } else { s.execute_spec(spec, id, params) }
-            })
+            self.command_with_settled_warnings(|s| if outside { s.outside_interaction(id, params, execute) } else { execute(s) })
         } else {
-            self.execute_spec(spec, id, params)
+            execute(self)
         };
         self.reading = outer;
         if self.script_in_run && self.depth > 0 && r.is_ok() {
             crate::script::note_style_lists(self);
+        }
+        if r.is_ok()
+            && let Some(gesture) = gesture
+        {
+            self.drop_gesture_after_history(gesture);
         }
         if self.depth == 0 {
             self.plugin_events_after_command();
@@ -168,7 +188,7 @@ impl Session {
         r
     }
 
-    fn execute_spec(&mut self, spec: &'static CommandSpec, id: &str, params: &Value) -> Result<Value> {
+    fn execute_spec(&mut self, spec: &'static CommandSpec, id: &str, params: &Value, preview: Option<&cmd::print::PreviewArtwork>) -> Result<Value> {
         // A key the command's params description doesn't name is a parameter error (#1442), before
         // anything runs, for the commands other commands run too. A `command.batch` or an
         // `action.batch` checks its steps before the first one runs, and each step is checked again
@@ -263,7 +283,7 @@ impl Session {
             if let Some(ids) = &select_first {
                 s.execute("select.set", &serde_json::json!({ "ids": ids }))?;
             }
-            let r = cmd::run_spec(s, spec, run_params);
+            let r = if preview.is_some() { cmd::print::print_with_art(s, run_params, preview) } else { cmd::run_spec(s, spec, run_params) };
             if r.is_err()
                 && let Some((uid, selection, layer, selections)) = selected_before
                 && let Some(st) = s.docs.iter_mut().find(|d| d.uid == uid)
@@ -335,10 +355,39 @@ impl Session {
             }
         }
         let journaled = spec.journal || (self.depth == 0 && std::mem::take(&mut self.journal_query));
-        if journaled && self.depth == 0 && self.active().is_none_or(|d| d.interaction.is_none()) {
+        let typing = cmd::typing_in_progress(self);
+        let unchanged_settings = id == "document.setFontSettings" && r.get("changed").and_then(Value::as_bool) == Some(false);
+        // Selecting the typed text must leave its pending preview intact. Every other journaled
+        // command is recorded, including commands that only change defaults or preferences.
+        if journaled
+            && !unchanged_settings
+            && self.depth == 0
+            && !(id == "select.all" && self.tool_wants_text() && typing)
+            && (!self.previewing || self.active().is_none_or(|d| d.interaction.is_none()))
+        {
+            // Session::preview takes the notes for previews itself, after execute returns.
             let p = self.noted(params);
-            self.note_shape_drawn(id, &p);
-            self.journal.push((id.to_string(), p));
+            let ran_defaults_only = self.defaults_only_ran.is_some();
+            // Refreshing fonts changes shared font state and measured bounds, not artwork. It
+            // survives preview cancellation and must not turn layout cache changes into an undo step.
+            // Commands that leave typing active are already accepted independently of its
+            // replaceable text preview. Journal them now without consuming that preview.
+            if let Some(it) = self.active_mut().and_then(|d| d.interaction.as_mut()).filter(|_| id != "text.rescanFonts" && !typing) {
+                // Commands run directly in a panel's preview change its shown document. Keep them
+                // with the preview for replay; replacing or canceling the preview discards them too.
+                // An unapplied tool preview is replaced by the direct edit, not journaled as art.
+                if it.preview_queued {
+                    it.preview = None;
+                    it.preview_queued = false;
+                }
+                // Cancellation must preserve the baseline defaults even when the restored selection
+                // would otherwise replace them through appearance inheritance.
+                it.used_defaults_only |= ran_defaults_only || cmd::asks_defaults_only(&p);
+                it.preview_commands.push((id.to_string(), p));
+            } else {
+                self.note_shape_drawn(id, &p);
+                self.journal.push((id.to_string(), p));
+            }
         }
         if self.depth == 0 {
             self.journal_in_undo_groups(doc, &grouped, journal);
@@ -390,7 +439,10 @@ impl Session {
     /// [`Session::execute`] for saved steps: a journal entry or an action's steps, recorded by this
     /// version or an older one. Keys a command's params description doesn't name (a key it no longer
     /// reads, an effect parameter it no longer takes) are taken, by the commands it runs too, so what
-    /// was recorded still plays (#1442). Everything else is checked as `execute` checks it.
+    /// was recorded still plays (#1442). An explicit null for an optional value that the shared
+    /// param readers read (a switch, a number, a string, an index, a color or the objects) reads as
+    /// omitted, as it did before those readers refused it. Everything else is checked as `execute`
+    /// checks it.
     pub fn replay(&mut self, id: &str, params: &Value) -> Result<Value> {
         let outer = self.set_replaying(true);
         let r = self.execute(id, params);
@@ -533,9 +585,11 @@ impl Session {
             .map(|d| (d.uid, d.doc.clone(), d.selection.clone(), d.interaction.clone(), (!in_run).then(|| d.history.clone())))
             .collect();
         let active = self.active().map(|d| d.uid);
+        let swatch_renames = self.swatch_renames.clone();
         let r = match guard::catch_panic(|| self.run_nested(f)) {
             Ok(r) => r,
             Err(msg) => {
+                self.swatch_renames = swatch_renames;
                 self.depth = 0;
                 self.journal_note.clear();
                 for (uid, doc, selection, interaction, history) in snapshot {

@@ -154,8 +154,8 @@ fn the_active_stroke_row_decides_whether_the_dropdown_is_dimmed() {
     assert!(!dimmed(&panel));
 }
 
-/// A selected group with a brushed stroke of its own dims the select, though the panel shows its
-/// first member's plain stroke: the list edits the group's stroke.
+/// A selected group with a brushed stroke of its own dims the select: the panel shows the group's
+/// stroke, which the list edits, not its members' plain strokes.
 #[test]
 fn a_groups_own_brushed_stroke_dims_the_dropdown() {
     let mut panel = panel();
@@ -173,7 +173,7 @@ fn a_groups_own_brushed_stroke_dims_the_dropdown() {
         })
         .unwrap();
     run(&mut panel.app(), "select.set", json!({"ids": [g]}));
-    assert!(current_stroke(&panel.app()).is_some_and(|s| s.brush.is_none()), "the panel shows a member's plain stroke");
+    assert!(current_stroke(&panel.app()).is_some_and(|s| s.brush.is_some()), "the panel shows the group's own stroke");
     assert!(dimmed(&panel));
     assert_eq!(listed(&mut panel), Vec::<&str>::new());
 }

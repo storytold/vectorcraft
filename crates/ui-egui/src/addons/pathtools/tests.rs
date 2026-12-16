@@ -7,7 +7,8 @@ use vectorcraft_tools::addons::parametric_shape::ShapeKind;
 
 use super::{ID, KIND, readout};
 use crate::addons::dialogs::tests as host;
-use crate::tests::panel_harness::Panel;
+use crate::panel_docking::PANEL_MIN_WIDTH;
+use crate::tests::panel_harness::{Panel, Place, floated};
 use crate::{VectorcraftApp, menus};
 
 fn app() -> VectorcraftApp {
@@ -145,6 +146,31 @@ fn canceling_points_per_segment_restores_its_value_and_enter_keeps_it() {
         assert_eq!(panel.app().addon_panels.inspector.points_per_segment, kept, "canceled: {cancel}");
         assert_eq!(undo_len(&panel.app()), undo, "the field adds no undo step");
     }
+}
+
+/// The In and Out rows label their Angle fields with a word, and every run of text the panel paints uses characters the
+/// interface fonts draw without craft-fonts, so no label shows a missing-glyph box.
+#[test]
+fn the_anchor_inspector_paints_only_characters_the_interface_fonts_draw() {
+    use craft::ui::fonts::{FontRef, Sample, missing_glyphs};
+    let panel = Panel::new(app_with_smooth_anchor(), super::show);
+    let stack = crate::ui_fonts::stack_without_craft_fonts();
+    let texts = panel.texts();
+    assert_eq!(panel.painted("Angle").len(), 2, "the In and Out rows each label their angle field: {texts:?}");
+    for (text, _) in &texts {
+        let missing = missing_glyphs(&stack, &FontRef::proportional(), [Sample::new("en", "Anchor Inspector", text)], false);
+        assert!(missing.is_empty(), "{text:?}: {missing:?}");
+    }
+}
+
+/// In German at the narrowest panel width, each Close Path button shows its whole label: a button the line has no
+/// room for goes to the next line instead of being cut short.
+#[test]
+fn the_close_path_buttons_keep_their_labels_in_a_narrow_panel_in_german() {
+    let names = ["Keep Handles", "Straight", "Smooth"];
+    let wide = floated(app_with_smooth_anchor(), ID, "de", Place::Floating(600.0), &names);
+    let cut = floated(app_with_smooth_anchor(), ID, "de", Place::Floating(PANEL_MIN_WIDTH), &names).cut_off(&wide, &names);
+    assert!(cut.is_empty(), "cut off: {cut:?}");
 }
 
 /// Runs `f` on the held options dialog, `None` when none is open.
