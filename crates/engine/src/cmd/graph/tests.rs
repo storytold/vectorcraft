@@ -1103,6 +1103,22 @@ fn aligned_isolation_accepts_a_design_art_row_beyond_the_marks_stack() {
     assert!(s.doc().unwrap().doc.node(mark).unwrap().isolate);
 }
 
+#[test]
+fn aligned_isolation_checks_the_design_art_index_without_matching_mark_rows() {
+    let (mut s, _, art, mark) = aligned_design_art();
+    let ids = [art.0, mark.0];
+    let rows = s.doc().unwrap().doc.node(mark).unwrap().appearance.clone();
+    s.execute("transparency.set", &json!({"ids": ids, "item": 0, "aligned": true, "isolate": true})).unwrap();
+    assert!(s.doc().unwrap().doc.node(mark).unwrap().isolate);
+    assert_eq!(s.doc().unwrap().doc.node(mark).unwrap().appearance, rows);
+    assert!(!s.doc().unwrap().doc.node(art).unwrap().isolate);
+
+    let index = s.doc().unwrap().doc.node(art).unwrap().appearance.items.len();
+    let err = s.execute("transparency.set", &json!({"ids": ids, "item": index, "aligned": true, "isolate": false})).unwrap_err();
+    assert!(err.to_string().contains(&format!("no appearance item {index}")), "{err}");
+    assert!(s.doc().unwrap().doc.node(mark).unwrap().isolate);
+}
+
 /// Aligned effects given with the art of a graph design in a series first go on, and come off, the rows equal to the art's
 /// row in the other objects; an object without an equal row is left as it is.
 #[test]

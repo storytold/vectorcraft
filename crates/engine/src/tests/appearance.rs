@@ -1680,8 +1680,27 @@ fn aligned_active_transparency_requires_the_listed_anchor() {
 }
 
 #[test]
+fn aligned_active_transparency_treats_null_opacity_and_blend_as_omitted() {
+    for params in [
+        json!({"aligned": true, "isolate": true}),
+        json!({"opacity": null, "aligned": true, "isolate": true}),
+        json!({"blend": null, "aligned": true, "isolate": true}),
+    ] {
+        let (mut s, _, group, other) = select_child_before_group();
+        run(&mut s, "appearance.setActiveItem", json!({"index": 0}));
+        let rows = [group, other].map(|id| node(&s, id).appearance);
+        let steps = history(&s).0;
+        run(&mut s, "transparency.set", params);
+        assert!(node(&s, group).isolate);
+        assert!(node(&s, other).isolate);
+        assert_eq!([group, other].map(|id| node(&s, id).appearance), rows);
+        assert_eq!(history(&s).0, steps + 1);
+    }
+}
+
+#[test]
 fn aligned_explicit_transparency_flags_do_not_require_the_listed_anchor() {
-    let (mut s, _, _, other) = select_child_before_group();
+    let (mut s, child, _, other) = select_child_before_group();
     let before = s.doc().unwrap().doc.clone();
     let err = s.execute("transparency.set", &json!({"item": 0, "opacity": 40, "aligned": true})).unwrap_err();
     assert!(err.to_string().contains("first selected appearance object"), "{err}");
@@ -1691,6 +1710,14 @@ fn aligned_explicit_transparency_flags_do_not_require_the_listed_anchor() {
     assert!(node(&s, other).isolate);
     run(&mut s, "transparency.set", json!({"item": 0, "knockout": "on", "aligned": true}));
     assert_eq!(node(&s, other).knockout, vectorcraft_doc::Knockout::On);
+
+    let index = node(&s, child).appearance.items.len();
+    run(&mut s, "appearance.addFill", json!({"id": child.0}));
+    run(&mut s, "transparency.set", json!({"item": index, "knockoutShape": true, "aligned": true}));
+    assert!(node(&s, other).knockout_shape);
+    let err = s.execute("transparency.set", &json!({"item": index + 1, "knockoutShape": false, "aligned": true})).unwrap_err();
+    assert!(err.to_string().contains(&format!("no appearance item {}", index + 1)), "{err}");
+    assert!(node(&s, other).knockout_shape);
 }
 
 #[test]
@@ -1870,6 +1897,22 @@ fn aligned_rows_of_compound_members_are_rows_of_the_first_members_compound() {
     // Row 2 is the blue fill of the compound above and the red fill of the one below, whose blue fill is row 3.
     run(&mut s, "appearance.removeItem", json!({"index": 2, "aligned": true}));
     assert_eq!((colors(&s, below_owner), colors(&s, above_owner)), (vec!["#ff0000".to_string()], vec![]));
+}
+
+#[test]
+fn aligned_contents_rows_use_the_first_selected_compound_members_stack() {
+    let mut s = session();
+    let (back, front) = (rect(&mut s, 10.0), rect(&mut s, 30.0));
+    run(&mut s, "select.set", json!({"ids": [back.0, front.0]}));
+    run(&mut s, "object.compoundShape.make", json!({}));
+    for (id, color) in [(back, "#ff0000"), (front, "#0000ff")] {
+        run(&mut s, "appearance.setItem", json!({"id": id.0, "target": "contents", "index": 0, "color": color}));
+    }
+    run(&mut s, "select.set", json!({"ids": [front.0, back.0]}));
+    assert_eq!(s.doc().unwrap().selection.subjects(), &[front, back]);
+    run(&mut s, "appearance.setItem", json!({"target": "contents", "aligned": true, "index": 0, "visible": false}));
+    assert!(!node(&s, front).appearance.items[0].visible());
+    assert!(node(&s, back).appearance.items[0].visible());
 }
 
 /// `effect.apply`'s reply names the new effect by its index in the object whose row `item` is,

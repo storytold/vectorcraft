@@ -1649,10 +1649,13 @@ design art is selected or given), `threeD.mapGraphic`,
 the paint and stroke weight for new art and the remembered colors as they are. When the first selected object is design art, the commands
 do not use the Appearance panel's active row. Rows and effects given with `aligned: true` are those of the first of
 `ids`, the object named by `id`, or the first selected object (for a compound member, the compound),
-which the Appearance panel lists, wherever that object paints. When the listed object only contains targets, as with
-`target: "contents"`, they are those of the first target in it. Without `ids` or `id`, an aligned edit requires the
-listed object or one of its contents among the targets, with the graph design reference exception below. Explicit aligned
-rows apply only to matching rows on other targets.
+which the Appearance panel lists, wherever that object paints. With `target: "contents"`, a directly targeted first
+selected compound member supplies its own rows and effects. When the listed object only contains targets, they are
+those of the backmost target in it. Without `ids` or `id`, an aligned edit requires the listed object or one of its
+contents among the targets, with the graph design reference exception below. When an aligned `transparency.set` changes
+only `isolate`, `knockout` or `knockoutShape`, the listed object and its contents may be absent from the targets.
+An explicit item index still has to exist in the reference stack, including when it is a graph design reference.
+Explicit aligned rows apply only to matching rows on other targets.
 An aligned effect index selects the effect directly on the reference and matches it in stacking order in each
 other target's resolved effect list. An omitted item can use the active row and fall back to the same row index,
 but an aligned effect edit skips a target whose row is missing or whose list lacks the matching effect.
@@ -1662,7 +1665,7 @@ references require equal effects.
 An aligned effect index absent from the reference list is an error.
 The following commands can read aligned rows from a graph design's stack while leaving that design out of the edit.
 This applies to `appearance.setItem`, `appearance.removeItem`, `appearance.duplicateItem`,
-`transparency.set` with an `item`, `effect.apply`, `appearance.addEffect` and the other `effect.*` commands that edit,
+`transparency.set` with an `item` and an opacity or blend mode, `effect.apply`, `appearance.addEffect` and the other `effect.*` commands that edit,
 move or remove an effect, `paint.setFill`, `paint.setStroke`, `paint.invert`, `paint.complement`, `paint.lastColor` and
 `paint.lastGradient` with an `item`, `stroke.set`, `stroke.setAdvanced`, `paint.editGradient`, `paint.setGradientGeom` and the `paint.freeform.*` commands
 that edit points and lines. Each other object edits the row or effect equal to it, and an object without one is left

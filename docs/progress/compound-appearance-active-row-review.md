@@ -11,3 +11,5 @@ Contents edits from a layer's target circle follow its editable selection and sk
 Effect dialogs keep the active row's fallback when opening without an explicit item. Multi-index effect removal and duplication reuse each object's row and effect alignment.
 
 Aligned row edits with graph design art as the reference reject a row past the end of the art's stack. Selecting the displayed Contents of a selected layer selects its editable members. Explicit aligned isolation and knockout edits do not need the listed row owner. A targeted compound member takes clicks on its own artwork from the Gradient tool.
+
+Aligned Contents edits use a directly selected first compound member's own stack as the reference. Isolation and knockout edits with a graph design reference check the index against the design art's stack. A null opacity or blend mode in a row-scoped `transparency.set` counts as omitted.
