@@ -94,11 +94,19 @@ enum Coverage {
     Fill,
 }
 
-fn paint_can_draw(doc: &Document, paint: &Paint) -> bool {
+fn paint_can_draw(doc: &Document, paint: &Paint, pattern_depth: u32) -> bool {
+    const MAX_PATTERN_DEPTH: u32 = 3;
     match paint {
         Paint::None => false,
         Paint::Solid { .. } => true,
-        Paint::Pattern { pattern, .. } => doc.pattern(pattern).is_none_or(|tile| !tile.art.is_empty()),
+        Paint::Pattern { pattern, .. } => doc.pattern(pattern).is_none_or(|tile| {
+            pattern_depth < MAX_PATTERN_DEPTH
+                && tile
+                    .art
+                    .iter()
+                    .filter(|node| node.visible)
+                    .any(|node| brush_art_can_draw(doc, node, BrushPlacement::Stamped, 0, pattern_depth + 1))
+        }),
         Paint::Gradient(g) => {
             if g.gradient.kind == GradientKind::Freeform {
                 if let Some(f) = g.freeform.as_ref().filter(|f| !f.points.is_empty()) {
@@ -123,7 +131,7 @@ fn coverage(doc: &Document, node: &Node, brushes: &BrushCoverage, inherited: Cov
         return inherited;
     }
     let mut coverage = inherited;
-    for item in visible_paints(&node.appearance).filter(|item| paint_can_draw(doc, item.paint())) {
+    for item in visible_paints(&node.appearance).filter(|item| paint_can_draw(doc, item.paint(), 0)) {
         match item {
             AppearanceItem::Fill(_) => return Coverage::Fill,
             AppearanceItem::Stroke(stroke) if stroke.brush.is_none() => coverage = Coverage::Stroke,
@@ -133,7 +141,7 @@ fn coverage(doc: &Document, node: &Node, brushes: &BrushCoverage, inherited: Cov
     // Defer loading the brush library until the outline needs coverage from a brushed stroke.
     if coverage == Coverage::None
         && visible_paints(&node.appearance)
-            .any(|item| matches!(item, AppearanceItem::Stroke(stroke) if stroke.brush.is_some() && brush_draws(doc, stroke, brushes)))
+            .any(|item| matches!(item, AppearanceItem::Stroke(stroke) if stroke.brush.is_some() && brush_draws(doc, node, stroke, brushes)))
     {
         return Coverage::Stroke;
     }
@@ -145,30 +153,59 @@ fn coverage(doc: &Document, node: &Node, brushes: &BrushCoverage, inherited: Cov
 pub(super) struct BrushCoverage {
     lookup: BrushLookup,
     // The lookup retains each resolved allocation for the life of the cache, including mounted brushes.
-    art: RefCell<HashMap<*const Brush, bool>>,
+    art: RefCell<HashMap<*const Brush, BrushArtCoverage>>,
 }
 
-fn brush_draws(doc: &Document, stroke: &StrokeLayer, brushes: &BrushCoverage) -> bool {
+#[derive(Clone, Copy, Default)]
+struct BrushArtCoverage {
+    body: bool,
+    outer_corner: bool,
+    inner_corner: bool,
+}
+
+fn brush_draws(doc: &Document, node: &Node, stroke: &StrokeLayer, brushes: &BrushCoverage) -> bool {
     let brush = brushes.lookup.stroke(doc, stroke);
     #[cfg(test)]
     tests::record_brush(brush.as_ref());
     match brush.as_ref() {
         // An unresolved name renders as a plain stroke. These two brush kinds copy its paint.
-        None => paint_can_draw(doc, &stroke.paint),
-        Some(brush) if matches!(brush.kind, BrushKind::Calligraphic(_) | BrushKind::Bristle(_)) => paint_can_draw(doc, &stroke.paint),
-        Some(brush) => *brushes.art.borrow_mut().entry(Arc::as_ptr(brush)).or_insert_with(|| brush_definition_can_draw(doc, &brush.kind)),
+        None => paint_can_draw(doc, &stroke.paint, 0),
+        Some(brush) if matches!(brush.kind, BrushKind::Calligraphic(_) | BrushKind::Bristle(_)) => paint_can_draw(doc, &stroke.paint, 0),
+        Some(brush) => {
+            let art = *brushes.art.borrow_mut().entry(Arc::as_ptr(brush)).or_insert_with(|| brush_definition_coverage(doc, &brush.kind));
+            art.body || ((art.outer_corner || art.inner_corner) && pattern_corners_draw(doc, node, art))
+        }
     }
 }
 
-fn brush_definition_can_draw(doc: &Document, kind: &BrushKind) -> bool {
-    let bent = |art: &Node| brush_art_can_draw(doc, art, BrushPlacement::Bent, 0);
-    let stamped = |art: &Node| brush_art_can_draw(doc, art, BrushPlacement::Stamped, 0);
+fn pattern_corners_draw(doc: &Document, node: &Node, art: BrushArtCoverage) -> bool {
+    let draws = |path: &PathData| {
+        let (outer, inner) = vectorcraft_brush::closed_pattern_corners(&path.to_bezpath());
+        (outer && art.outer_corner) || (inner && art.inner_corner)
+    };
+    match &node.kind {
+        NodeKind::Path { path, .. } => draws(path),
+        NodeKind::Group { .. } | NodeKind::Layer { .. } => effects::member_shapes(Some(doc), node).iter().any(|(path, _)| draws(path)),
+        _ => crate::cmd::pathops::node_path(node).is_some_and(|(path, _)| draws(&path)),
+    }
+}
+
+fn brush_definition_coverage(doc: &Document, kind: &BrushKind) -> BrushArtCoverage {
+    let bent = |art: &Node| brush_art_can_draw(doc, art, BrushPlacement::Bent, 0, 0);
+    let stamped = |art: &Node| brush_art_can_draw(doc, art, BrushPlacement::Stamped, 0, 0);
     match kind {
-        BrushKind::Art(brush) => bent(&brush.art),
-        BrushKind::Scatter(brush) => stamped(&brush.art),
-        // Stroke-only optical centers use closed outlines, which have no end tiles.
-        BrushKind::Pattern(brush) => bent(&brush.side) || [&brush.outer_corner, &brush.inner_corner].into_iter().flatten().any(stamped),
-        BrushKind::Calligraphic(_) | BrushKind::Bristle(_) => false,
+        BrushKind::Art(brush) => BrushArtCoverage { body: bent(&brush.art), ..Default::default() },
+        BrushKind::Scatter(brush) => BrushArtCoverage { body: stamped(&brush.art), ..Default::default() },
+        BrushKind::Pattern(brush) => {
+            let outer = brush.outer_corner.as_ref().map(stamped);
+            let inner = brush.inner_corner.as_ref().map(stamped);
+            BrushArtCoverage {
+                body: bent(&brush.side),
+                outer_corner: outer.unwrap_or(brush.outer_source.is_none() && inner == Some(true)),
+                inner_corner: inner.unwrap_or(brush.inner_source.is_none() && outer == Some(true)),
+            }
+        }
+        BrushKind::Calligraphic(_) | BrushKind::Bristle(_) => BrushArtCoverage::default(),
     }
 }
 
@@ -183,7 +220,7 @@ enum BrushPlacement {
 
 /// Check for visible artwork without placing copies or bending paths. The renderer forces each
 /// brush piece's root to draw and respects visibility when it draws the piece's children.
-fn brush_art_can_draw(doc: &Document, node: &Node, placement: BrushPlacement, inline_depth: u32) -> bool {
+fn brush_art_can_draw(doc: &Document, node: &Node, placement: BrushPlacement, inline_depth: u32, pattern_depth: u32) -> bool {
     #[cfg(test)]
     tests::record_art_visit();
     if node.opacity <= 0.0 || node.is_guide() {
@@ -195,7 +232,7 @@ fn brush_art_can_draw(doc: &Document, node: &Node, placement: BrushPlacement, in
     {
         return false;
     }
-    if visible_paints(&node.appearance).any(|item| paint_can_draw(doc, item.paint())) {
+    if visible_paints(&node.appearance).any(|item| paint_can_draw(doc, item.paint(), pattern_depth)) {
         return true;
     }
     // These effects can paint the bounds of otherwise blank art.
@@ -204,19 +241,24 @@ fn brush_art_can_draw(doc: &Document, node: &Node, placement: BrushPlacement, in
         return true;
     }
     if !matches!(placement, BrushPlacement::Evaluated)
-        && generated_brush_art(doc, node).is_some_and(|art| brush_art_can_draw(doc, &art, BrushPlacement::Evaluated, inline_depth))
+        && generated_brush_art(doc, node).is_some_and(|art| brush_art_can_draw(doc, &art, BrushPlacement::Evaluated, inline_depth, pattern_depth))
     {
         return true;
     }
     match &node.kind {
         NodeKind::Text(text) => {
-            node.type_path_shape().is_some_and(|frame| brush_art_can_draw(doc, &frame, placement, inline_depth))
-                || text.runs.iter().any(|run| character_can_draw(doc, &run.style))
-                || brush_text_has_graphics(doc, text, inline_depth)
+            node.type_path_shape().is_some_and(|frame| brush_art_can_draw(doc, &frame, placement, inline_depth, pattern_depth))
+                || text.runs.iter().any(|run| character_can_draw(doc, &run.style, pattern_depth))
+                || brush_text_has_graphics(doc, text, inline_depth, pattern_depth)
         }
         NodeKind::Image(_) | NodeKind::PlacedDocument(_) | NodeKind::SymbolInstance { .. } | NodeKind::Mesh(_) => true,
         NodeKind::Compound { .. } => false,
-        _ => node.children().into_iter().flatten().filter(|child| child.visible).any(|child| brush_art_can_draw(doc, child, placement, inline_depth)),
+        _ => node
+            .children()
+            .into_iter()
+            .flatten()
+            .filter(|child| child.visible)
+            .any(|child| brush_art_can_draw(doc, child, placement, inline_depth, pattern_depth)),
     }
 }
 
@@ -248,13 +290,13 @@ fn generated_brush_art(doc: &Document, node: &Node) -> Option<Node> {
 }
 
 /// A stamp's text may draw art independently of the character runs' fill and stroke.
-fn brush_text_has_graphics(doc: &Document, text: &TextObject, inline_depth: u32) -> bool {
+fn brush_text_has_graphics(doc: &Document, text: &TextObject, inline_depth: u32, pattern_depth: u32) -> bool {
     // Match the renderer's inline nesting limit. Resolving layout also drops missing, cyclic
     // and overflowed inline graphics before the symbol artwork is visited.
     const MAX_INLINE_DEPTH: u32 = 4;
     let text = doc.inline_resolved(text);
     let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text);
-    let stamped = |art: &Node| brush_art_can_draw(doc, art, BrushPlacement::Stamped, inline_depth + 1);
+    let stamped = |art: &Node| brush_art_can_draw(doc, art, BrushPlacement::Stamped, inline_depth + 1, pattern_depth);
     let color =
         layout.glyphs.iter().filter(|glyph| !glyph.off_path).any(|glyph| glyph.image.is_some() || glyph.colour.as_deref().is_some_and(stamped));
     if color || inline_depth >= MAX_INLINE_DEPTH || layout.inlines.is_empty() {
@@ -270,8 +312,8 @@ fn brush_text_has_graphics(doc: &Document, text: &TextObject, inline_depth: u32)
     })
 }
 
-fn character_can_draw(doc: &Document, style: &vectorcraft_doc::CharStyle) -> bool {
-    paint_can_draw(doc, &style.fill) || (style.has_stroke() && paint_can_draw(doc, &style.stroke))
+fn character_can_draw(doc: &Document, style: &vectorcraft_doc::CharStyle, pattern_depth: u32) -> bool {
+    paint_can_draw(doc, &style.fill, pattern_depth) || (style.has_stroke() && paint_can_draw(doc, &style.stroke, pattern_depth))
 }
 
 fn has_unsupported_silhouette(node: &Node) -> bool {
@@ -331,7 +373,7 @@ fn collect(doc: &Document, node: &Node, inherited: Coverage, contents_visible: b
         NodeKind::Group { children, clip: false } | NodeKind::Layer { children, clip: false, .. } => {
             return children.iter().try_for_each(|child| collect(doc, child, paint, draws_contents, outlines));
         }
-        NodeKind::Text(text) => (painted_glyphs(doc, text, paint), FillRule::NonZero),
+        NodeKind::Text(text) => (painted_glyphs(doc, text, paint)?, FillRule::NonZero),
         NodeKind::Path { .. } | NodeKind::Compound { .. } => {
             if paint == Coverage::None {
                 return Some(());
@@ -362,16 +404,25 @@ fn keep_enclosed(path: &mut PathData, paint: Coverage) {
 }
 
 /// Object or ancestor paint covers the entire outline. Character paint is local to its run.
-fn painted_glyphs(doc: &Document, text: &TextObject, paint: Coverage) -> PathData {
-    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), text);
-    let runs: Vec<_> = if paint == Coverage::None { text.runs.iter().map(|run| character_can_draw(doc, &run.style)).collect() } else { Vec::new() };
+fn painted_glyphs(doc: &Document, text: &TextObject, paint: Coverage) -> Option<PathData> {
+    let text = doc.inline_resolved(text);
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text);
+    let runs: Vec<_> =
+        if paint == Coverage::None { text.runs.iter().map(|run| character_can_draw(doc, &run.style, 0)).collect() } else { Vec::new() };
+    let painted = |run| paint != Coverage::None || runs.get(run) == Some(&true);
+    if layout.inlines.iter().any(|inline| painted(inline.run) && layout.glyphs.get(inline.glyph).is_some_and(|glyph| !glyph.off_path)) {
+        return None;
+    }
     let mut outline = BezPath::new();
     for glyph in layout.glyphs.iter().chain(&layout.ruby) {
-        if paint != Coverage::None || runs.get(glyph.run) == Some(&true) {
+        if !glyph.off_path && painted(glyph.run) {
+            if glyph.image.is_some() || glyph.colour.is_some() {
+                return None;
+            }
             outline.extend(glyph.outline.iter());
         }
     }
-    PathData::from_bezpath(&outline).transformed(text.xf)
+    Some(PathData::from_bezpath(&outline).transformed(text.xf))
 }
 
 /// Green's theorem gives the signed area and its first moments from the boundary. Five-point
@@ -487,6 +538,11 @@ mod tests {
         let mut empty = vectorcraft_brush::ArtBrush::default();
         empty.art.appearance = Appearance::default().into();
         brushes.push(Brush { name: "Unpainted art".into(), kind: BrushKind::Art(empty) });
+        let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        let tile = Node::path(NodeId(0), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let pattern =
+            vectorcraft_brush::PatternBrush { side: tile.clone(), outer_corner: Some(tile.clone()), inner_corner: Some(tile), ..Default::default() };
+        brushes.push(Brush { name: "Pattern tiles".into(), kind: BrushKind::Pattern(pattern) });
         vectorcraft_brush::store(Arc::make_mut(&mut s.doc_mut().unwrap().doc), &brushes);
         let transparent = transparent_paint();
         let mut ids = Vec::new();
@@ -496,6 +552,8 @@ mod tests {
             ("Tapered Stroke", transparent.clone()),
             ("Missing brush", transparent.clone()),
             ("Unpainted art", Paint::solid(Color::BLACK)),
+            ("Pattern tiles", transparent.clone()),
+            ("Pattern tiles", transparent.clone()),
             ("Unpainted art", transparent),
             ("Tapered Stroke", Paint::solid(Color::BLACK)),
         ]
@@ -525,12 +583,13 @@ mod tests {
             result.unwrap();
             assert_eq!(looked_up.iter().filter(|brush| brush.is_none()).count(), 1, "{command}: the unresolved brush falls back");
             let resolved: Vec<_> = looked_up.into_iter().flatten().collect();
-            for (name, count) in [("Tapered Stroke", 4), ("Unpainted art", 2)] {
+            for (name, count) in [("Tapered Stroke", 4), ("Unpainted art", 2), ("Pattern tiles", 2)] {
                 let mut matching = resolved.iter().filter(|brush| brush.name == name);
                 let first = matching.next().unwrap();
                 assert_eq!(matching.filter(|brush| Arc::ptr_eq(brush, first)).count() + 1, count, "{command}: reuses {name}");
             }
-            assert_eq!(ART_VISITS.get(), 2, "{command}: visits each brush's art once, including unpainted art");
+            // The pattern brush visits its side, outer corner, and inner corner roots once each.
+            assert_eq!(ART_VISITS.get(), 5, "{command}: visits each brush's art once, including unpainted art");
             s.execute("edit.undo", &json!({})).unwrap();
         }
     }

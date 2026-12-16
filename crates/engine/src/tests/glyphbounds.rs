@@ -404,6 +404,50 @@ fn optical_center_skips_unpainted_brush_art() {
 }
 
 #[test]
+fn optical_center_counts_only_placed_pattern_brush_corners() {
+    use std::f64::consts::TAU;
+    use std::fmt::Write as _;
+    use vectorcraft_brush::{Brush, BrushKind, PatternBrush};
+    use vectorcraft_color::{Color, Paint};
+
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+    run(&mut s, "prefs.set", json!({"key": "alignOpticalCenters", "value": true}));
+    let source = id(run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})));
+    let mut corner = node_mut(&mut s, source).clone();
+    corner.appearance.set_fill(Paint::solid(Color::BLACK));
+    corner.appearance.set_stroke(Paint::None);
+    let mut side = corner.clone();
+    side.appearance.set_fill(Paint::None);
+    let kind = BrushKind::Pattern(PatternBrush { side, outer_corner: Some(corner.clone()), inner_corner: Some(corner), ..Default::default() });
+    vectorcraft_brush::store(Arc::make_mut(&mut s.doc_mut().unwrap().doc), &[Brush { name: "Corners".into(), kind }]);
+
+    let mut polygon = String::new();
+    for i in 0..13 {
+        let angle = TAU * f64::from(i) / 13.0;
+        let (sin, cos) = angle.sin_cos();
+        let command = if i == 0 { 'M' } else { 'L' };
+        write!(polygon, "{command}{} {} ", 100.0 * cos, 100.0 * sin).unwrap();
+    }
+    polygon.push('Z');
+    let target = craft_geom::Point::new(300.0, 300.0);
+    // The open segment extends the bounds past the square's centroid.
+    for (d, square) in [(polygon.as_str(), false), ("M0 0 H100 V100 H0 Z M150 40 L200 60", true)] {
+        let path = id(run(&mut s, "path.create", json!({"d": d})));
+        let node = node_mut(&mut s, path);
+        node.appearance.set_fill(Paint::None);
+        node.appearance.set_stroke(Paint::solid(Color::BLACK));
+        let stroke = node.appearance.stroke_mut().unwrap();
+        stroke.width = 1.0;
+        stroke.brush = Some("Corners".into());
+        run(&mut s, "object.align", json!({"horizontal": "center", "vertical": "center", "to": "artboard"}));
+        let bounds = em(&s, path);
+        let center = if square { craft_geom::Point::new(bounds.x0 + 50.0, bounds.y0 + 50.0) } else { bounds.center() };
+        assert!(center.distance(target) < 1e-6, "square={square}: {bounds:?}");
+    }
+}
+
+#[test]
 fn optical_center_counts_brush_text_frame_paint() {
     use craft_geom::{Point, shapes};
     use vectorcraft_brush::{ArtBrush, Brush, BrushKind, PatternBrush, Scatter};
@@ -703,6 +747,16 @@ fn optical_center_counts_pattern_paint() {
     run(&mut s, "object.align", align.clone());
     assert!(em(&s, member).center().distance(target) < 1e-6, "a defined pattern with no artwork draws nothing");
 
+    for (fill, case) in [(vectorcraft_color::Paint::None, "unpainted"), (pattern_paint("Test tile"), "self-referencing")] {
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let path = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+        let tile = Node::path(doc.alloc_id(), path, vectorcraft_doc::Appearance::basic(fill, vectorcraft_color::Paint::None, 0.0));
+        doc.patterns[0] = PatternDef::new("Test tile", vec![Arc::new(tile)]);
+        run(&mut s, "object.align", align.clone());
+        let center = em(&s, member).center();
+        assert!(close(center.x, 300.0) && close(center.y, 300.0), "{case} tile: {center:?}");
+    }
+
     let mut tile = node_mut(&mut s, member).clone();
     tile.appearance.set_fill(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK));
     let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
@@ -807,6 +861,45 @@ fn optical_center_skips_glyphs_without_paint() {
     node_mut(&mut s, text).appearance.set_fill(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK));
     run(&mut s, "object.align", json!({"horizontal": "center", "to": "artboard"}));
     assert!(close(em(&s, text).x0, em(&s, whole).x0));
+}
+
+#[test]
+fn optical_center_uses_alignment_bounds_for_text_with_inline_graphics() {
+    use craft_geom::shapes;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::text::{InlineArt, TextRun};
+    use vectorcraft_doc::{Appearance, Symbol};
+
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let rect = shapes::rectangle(Rect::new(0.0, 0.0, 120.0, 60.0));
+    let art = Node::path(doc.alloc_id(), rect, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    doc.symbols.push(Symbol { name: "Inline block".into(), art: Arc::new(art), dynamic: false });
+    let align = json!({"horizontal": "center", "vertical": "center", "to": "artboard"});
+    for inline_only in [true, false] {
+        let text = id(run(&mut s, "text.create", json!({"x": 100, "y": 300, "size": 120, "text": "A", "color": "#000000"})));
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let NodeKind::Text(t) = &doc.node(text).unwrap().kind else { panic!("expected text") };
+        let mut t = t.as_ref().clone();
+        let inline = TextRun::inline(InlineArt::new("Inline block"), t.runs[0].style.clone());
+        if inline_only {
+            t.runs.clear();
+        }
+        t.runs.push(inline);
+        let mut t = doc.inline_resolved(&t).into_owned();
+        crate::cmd::typecmd::refresh_bounds(&mut t);
+        doc.node_mut(text).unwrap().kind = NodeKind::Text(Box::new(t));
+
+        s.prefs.align_optical_centers = false;
+        run(&mut s, "object.align", align.clone());
+        let expected = em(&s, text).center();
+        run(&mut s, "edit.undo", json!({}));
+        s.prefs.align_optical_centers = true;
+        run(&mut s, "object.align", align.clone());
+        let center = em(&s, text).center();
+        assert!(center.distance(expected) < 1e-6, "inline_only={inline_only}: {center:?} vs {expected:?}");
+    }
 }
 
 #[test]

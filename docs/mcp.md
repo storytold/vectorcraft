@@ -12429,7 +12429,8 @@ the active artboard.
 Enable `alignOpticalCenters` in General preferences or the Align panel menu to use area centroids for center
 alignment and center distribution. Filled shapes and closed stroke-only shapes use their enclosed area, with
 compound-path holes subtracted. Paint on a group or layer can also contribute when an individual member
-is selected. Text uses the outlines of painted glyphs. Objects without a usable outline use the center of
+is selected. Text uses the outlines of painted glyphs. Text with an inline graphic, image glyph, or color
+glyph in a painted run uses the center of its alignment bounds. Objects without a usable outline use the center of
 their alignment bounds. In preview mode (`bounds: "preview"`, or Use Preview Bounds with no override),
 objects with geometry-changing or projected 3D effects fall back to their preview bounds. For selected
 point or area text with ink and the corresponding Align to Glyph Bounds preference enabled, the fallback
@@ -12439,6 +12440,8 @@ Align by Optical Center is off by default.
 A closed stroke-only shape with a brush uses its enclosed area when the stroke draws and falls back to
 its bounds center when the stroke leaves no paint. Calligraphic and bristle brushes and unresolved
 brush names use the stroke paint, and art, scatter, and pattern brushes use their artwork's paint.
+A pattern whose tile draws nothing contributes no paint. Pattern brush corner tiles count only on paths
+where the brush places them.
 
 When aligning to the selection, if at least one object has a usable outline, the target is the average of the
 object centers weighted by their outline area or fallback bounds area. If every object falls back to its bounds,

@@ -198,6 +198,30 @@ const FIT_SHARE: f64 = 0.25;
 /// Tolerance paths are flattened to before art is laid along them.
 const TRACK_TOL: f64 = 0.05;
 
+/// Whether closed subpaths have outer and inner pattern brush turns, respectively.
+pub fn closed_pattern_corners(bp: &BezPath) -> (bool, bool) {
+    let mut outer = false;
+    let mut inner = false;
+    for track in tracks(bp, TRACK_TOL).into_iter().filter(|track| track.closed && track.len() > 1e-9) {
+        for (index, _) in track.corner_positions() {
+            let (a, b) = track.in_out(index);
+            if turns_inside(a, b) {
+                inner = true;
+            } else {
+                outer = true;
+            }
+            if outer && inner {
+                return (outer, inner);
+            }
+        }
+    }
+    (outer, inner)
+}
+
+fn turns_inside(incoming: Vec2, outgoing: Vec2) -> bool {
+    incoming.cross(outgoing) > 0.0
+}
+
 /// The distance (document space) fitted curves keep to the bent art, for flattening tolerance
 /// `doc_tol`: never below [`TRACK_TOL`], since following the flattened path more closely than it
 /// follows the real one only traces its chords.
@@ -1270,7 +1294,8 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
             let kc = ks(at);
             let (a, b) = t.in_out(i);
             // Turning towards the left normal puts the tile's +y side on the inside.
-            let tile = if a.cross(b) > 0.0 { inner_tile.or(outer.as_ref().map(Corner::Art)) } else { outer_tile.or(inner.as_ref().map(Corner::Art)) };
+            let tile =
+                if turns_inside(a, b) { inner_tile.or(outer.as_ref().map(Corner::Art)) } else { outer_tile.or(inner.as_ref().map(Corner::Art)) };
             let (art, bb) = match tile {
                 Some(Corner::Art(tile)) => tile,
                 Some(Corner::Source(source)) => {
