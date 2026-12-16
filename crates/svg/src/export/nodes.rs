@@ -1482,7 +1482,7 @@ impl Writer<'_> {
                         if !Reuse::RIGID.allows(moved) && contour_art(&art) {
                             // Work in placed coordinates, as on the canvas. Scaling an image
                             // baked in the definition's coordinates would also scale its falloff.
-                            art.transform(moved, false);
+                            art.transform(moved, inline);
                             self.xf *= moved.inverse();
                             self.instance_xf = Affine::IDENTITY;
                             self.stroke_instance_xf = stroke_xf * moved.inverse();

@@ -78,10 +78,10 @@ pub(super) fn width_outline_near(
             let start = end + skip;
             end = start + kept[start..].iter().position(|v| !*v).unwrap_or(count - start);
             let part = flat.open_slice(start..end);
-            let mut decided = ctx.decided(&segs, false, span);
-            if let Some(decided) = &mut decided {
-                decided.near = Some((&coarse, (flat.source_at(start, 0.0), flat.source_at(end - 1, 1.0))));
-            }
+            let decided = ctx.trim.then(|| Decided {
+                near: Some((&coarse, (flat.source_at(start, 0.0), flat.source_at(end - 1, 1.0)))),
+                ..Decided::new(ctx, &segs, false, span)
+            });
             let fractions = (distances[start] / total, distances[end] / total);
             ctx.subpath(&mut out, &part, &segs, false, fractions, decided.as_ref().map_or(Lobes::Cutoff, Lobes::Spans));
         }
@@ -608,7 +608,11 @@ struct Decided<'a> {
     near: Option<(&'a OnceCell<Coarse>, (f64, f64))>,
 }
 
-impl Decided<'_> {
+impl<'a> Decided<'a> {
+    fn new(ctx: Ctx<'a>, segs: &'a [PathSeg], closed: bool, span: (f64, f64)) -> Self {
+        Self { ctx: Ctx { tol: OUTLINE_TOL, ..ctx }, segs, closed, span, spans: OnceCell::new(), near: None }
+    }
+
     fn spans(&self) -> &LobeSpans {
         self.spans.get_or_init(|| {
             if let Some((coarse, visible)) = self.near {
@@ -880,14 +884,7 @@ impl<'a> Ctx<'a> {
     where
         'a: 's,
     {
-        (self.trim && self.tol < OUTLINE_TOL).then(|| Decided {
-            ctx: Ctx { tol: OUTLINE_TOL, ..*self },
-            segs,
-            closed,
-            span,
-            spans: OnceCell::new(),
-            near: None,
-        })
+        (self.trim && self.tol < OUTLINE_TOL).then(|| Decided::new(*self, segs, closed, span))
     }
 
     fn bend(&self) -> f64 {
@@ -1503,6 +1500,25 @@ mod tests {
         let mut cropped = ctx.decided(&segs, false, span).unwrap();
         cropped.near = Some((&coarse, visible));
         assert_eq!(cropped.spans(), &expected);
+    }
+
+    #[test]
+    fn cropped_outline_trims_a_short_piece_of_a_long_lobe_at_each_tolerance() {
+        let arc = BezPath::from_svg("M.1 0 C.1 .05523 .05523 .1 0 .1 C-.05523 .1 -.1 .05523 -.1 0 C-.1 -.05523 -.05523 -.1 0 -.1").unwrap();
+        let profile = WidthProfile::default();
+        let st = capped(LineCap::Butt);
+        let width = 0.22;
+        let near = Rect::new(0.08, 0.0, 0.11, 0.02);
+        let lobe = Point::new(-0.005, -0.0005);
+        assert!(super::width_outline(&arc, width, &profile, &st, OUTLINE_TOL, true).1);
+
+        for tol in [0.0001, OUTLINE_TOL, 1.0] {
+            let untrimmed = width_outline_near(&arc, width, &profile, &st, tol, near, false).unwrap();
+            let trimmed = width_outline_near(&arc, width, &profile, &st, tol, near, true).unwrap();
+            assert_ne!(untrimmed.winding(lobe), 0, "tolerance {tol}");
+            assert_eq!(trimmed.winding(lobe), 0, "tolerance {tol}");
+            assert_ne!(trimmed.winding(Point::new(0.12, 0.012)), 0, "tolerance {tol}");
+        }
     }
 
     #[test]

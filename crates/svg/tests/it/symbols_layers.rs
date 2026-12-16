@@ -939,6 +939,35 @@ fn scaled_inline_graphics_decide_lobes_as_placed() {
 }
 
 #[test]
+fn scaled_inline_graphics_with_contours_trim_as_placed() {
+    use vectorcraft_effects::stroke::{loses_inner_lobe, with_trim_inner_lobes};
+    use vectorcraft_text::{FontDb, layout};
+
+    let (mut d, text, arc, stroke, _) = inline_arc(1.0, 3.0, true);
+    let mut appearance = clear_contour_appearance(false, false);
+    *appearance.stroke_mut().unwrap() = stroke.clone();
+    *Arc::make_mut(&mut d.symbols[0].art).appearance = appearance;
+    let NodeKind::Text(t) = &text.kind else { panic!("the fixture has inline text") };
+    let lay = layout(FontDb::global(), &d.inline_resolved(t));
+    let [inline] = lay.inlines.as_slice() else { panic!("the fixture has one inline graphic") };
+    let outer = Affine::scale(4.0);
+    let xf = outer * t.xf * inline.xf;
+    let doc = inline_arc_doc(&d, &text, Some(outer));
+    let opts = ExportOptions { outline_text: true, ..Default::default() };
+
+    with_trim_inner_lobes(true, || {
+        let mut placed = stroke.clone();
+        placed.width *= xf.determinant().abs().sqrt();
+        let centerline = xf * arc.clone();
+        assert!(!loses_inner_lobe(&centerline, &stroke));
+        assert!(loses_inner_lobe(&centerline, &placed));
+        let svg = export(&doc, &opts);
+        assert!(!svg.contains("<use"), "{svg}");
+        assert_eq!(path_data(&svg), placed_stroke_paths(&arc, &stroke, xf, &opts));
+    });
+}
+
+#[test]
 fn scaled_inline_graphics_without_lobes_share_the_definition() {
     use craft_geom::Point;
     use vectorcraft_doc::WidthProfile;
