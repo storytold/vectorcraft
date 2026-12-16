@@ -627,9 +627,10 @@ pub(super) fn covered(object: &[Arc<Node>], content: &[Content], boxes: &[Option
 }
 
 /// Where the made type in slot `k` that draws in `region` holds the page's type: the slot's two
-/// boxes in `boxes` (see [`matched_box`]) when `region` is the box round them, else `region` twice.
+/// boxes in `boxes` (see [`matched_box`], or its path's box twice) when they lie in `region`, else
+/// `region` twice.
 pub(super) fn region_boxes(boxes: &[Option<[Rect; 2]>], k: usize, region: Rect) -> [Rect; 2] {
-    boxes.get(k).copied().flatten().filter(|[a, b]| a.union(*b) == region).unwrap_or([region, region])
+    boxes.get(k).copied().flatten().filter(|[a, b]| a.union(*b).union(region) == region).unwrap_or([region, region])
 }
 
 /// The box round `parts`.

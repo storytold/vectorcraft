@@ -160,11 +160,15 @@ pub(super) fn made_only(
     if looks && infos.len().saturating_mul(shown.len()) <= MAX_PAIRS {
         let spelled: Vec<String> =
             content.iter().map(|c| if let Content::Made(node, ..) = c { spelling(&plain_text(node)) } else { String::new() }).collect();
-        // Past the word searches, type where made type draws is taken to be that type.
+        // Past the word searches, type where made type draws is taken to be that type. Type on a path
+        // keeps the page's type from the copies by its path's box alone, as before its glyphs had a
+        // box: a piece that the glyphs and a copy both hold is the copy's (the page's type no copy
+        // takes is still held by the glyphs, below).
+        let paths: Vec<Option<[Rect; 2]>> = boxes.iter().map(|b| b.map(|[path, _]| [path, path])).collect();
         let (mut checks, mut unchecked) = (WordChecks::new(), false);
         let mut made_type = |o: &[Arc<Node>]| {
-            covered(o, &content, &boxes, |_| true)
-                && has_made_words(o, &content, &boxes, &spelled, &mut checks).unwrap_or_else(|| {
+            covered(o, &content, &paths, |_| true)
+                && has_made_words(o, &content, &paths, &spelled, &mut checks).unwrap_or_else(|| {
                     unchecked = true;
                     true
                 })
@@ -765,7 +769,7 @@ mod tests {
     /// Made type on a path holds the page's type where its glyphs draw and along its path, not in
     /// the box round both: the same word the page draws beside the glyphs, above a path that runs on
     /// past them, is noted as type with no text object, and in the copy a look draws there it is the
-    /// copy's type.
+    /// copy's type. Where the glyphs draw, the word is the copy's too when a copy holds it.
     #[test]
     fn type_on_a_path_doesnt_hold_the_page_s_type_beside_its_glyphs() {
         // GUARDS: the box round the path's and the glyphs' boxes held the word there, and it was
@@ -799,13 +803,26 @@ mod tests {
         assert!(left_out(beside));
         // GUARDS: the box round both counted it as the type on the path's, so the copy a look draws
         // there had no type, and the word was left out with a note.
-        let look = SlotInfo { story: Some(1), frame: 0, shown: true, art_path: None, look: Some(piece.inflate(2.0, 2.0)), group: Some(NodeId(9)) };
-        let page = TextObject::point(beside, "TOP", CharStyle { size: 8.0, ..CharStyle::default() });
-        let page = vec![Arc::new(Node::new(NodeId(2), NodeKind::Text(Box::new(page))))];
-        let mut warn = vec![];
-        let content = made_only(&[info(), look], &[None, None], vec![Some((Box::new(made.clone()), None)), None], [&[page], &[]], &mut warn);
-        assert!(matches!(content.get(1), Some(Content::Page(parts)) if parts.iter().any(|n| n.id == NodeId(2))), "{warn:?}");
-        assert!(!warn.iter().any(|w| w == PAGE_TYPE_LEFT_OUT), "{warn:?}");
+        let in_copy = |at: Point| {
+            let page = TextObject::point(at, "TOP", CharStyle { size: 8.0, ..CharStyle::default() });
+            let page = Arc::new(Node::new(NodeId(2), NodeKind::Text(Box::new(page))));
+            let copy = page.visual_bounds().unwrap().inflate(2.0, 2.0);
+            let look = SlotInfo { story: Some(1), frame: 0, shown: true, art_path: None, look: Some(copy), group: Some(NodeId(9)) };
+            let mut warn = vec![];
+            let content =
+                made_only(&[info(), look], &[None, None], vec![Some((Box::new(made.clone()), None)), None], [&[vec![page]], &[]], &mut warn);
+            assert!(!warn.iter().any(|w| w == PAGE_TYPE_LEFT_OUT), "{warn:?}");
+            matches!(content.get(1), Some(Content::Page(parts)) if parts.iter().any(|n| n.id == NodeId(2)))
+        };
+        assert!(in_copy(beside));
+        // GUARDS: where the glyphs draw, outside the path's box, the glyphs' box kept the word from a
+        // copy that holds it too, and the copy was dropped without a note.
+        let on_glyphs = Point::new(glyphs.x0 + 5.0, glyphs.center().y);
+        let piece =
+            Node::new(NodeId(3), NodeKind::Text(Box::new(TextObject::point(on_glyphs, "TOP", CharStyle { size: 8.0, ..CharStyle::default() }))));
+        let piece = piece.visual_bounds().unwrap();
+        assert!(path.intersect(piece).is_zero_area() && glyphs.contains(piece.center()), "{piece:?} {path:?} {glyphs:?}");
+        assert!(in_copy(on_glyphs));
     }
 
     /// The object's own path frames turned area type where the path is on the page: the frame is
