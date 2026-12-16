@@ -826,15 +826,12 @@ fn keep_unrecorded(now: &Document, step: &Unrecorded, d: &mut Arc<Document>) {
     m.export_settings = want.export_settings;
 }
 
-fn prune_reselect_target(st: &mut crate::DocState, redo: bool) {
+fn prune_reselect_target(st: &mut crate::DocState) {
     let Some(last) = &mut st.last_selection_cmd else { return };
     if last.target.is_some_and(|id| st.doc.node(id).is_none()) {
-        let target = last.target.take();
-        if !redo {
-            last.undone_target = target;
-        }
+        last.undone_target = last.target.take();
     }
-    if redo && last.undone_target.is_some_and(|id| st.doc.node(id).is_some()) {
+    if last.undone_target.is_some_and(|id| st.doc.node(id).is_some()) {
         last.target = last.undone_target.take();
     }
 }
@@ -886,7 +883,7 @@ fn undo(s: &mut Session, _: &Value) -> Result<Value> {
     st.history_restores += 1;
     st.revision += 1;
     st.selection.prune(&st.doc);
-    prune_reselect_target(st, false);
+    prune_reselect_target(st);
     // Guides locked and slices locked or hidden since the step was made stay deselected.
     crate::deselect_hidden(&menu, &st.doc, &mut st.selection);
     st.sync_new_art();
@@ -955,7 +952,7 @@ fn redo(s: &mut Session, _: &Value) -> Result<Value> {
     st.history_restores += 1;
     st.revision += 1;
     st.selection.prune(&st.doc);
-    prune_reselect_target(st, true);
+    prune_reselect_target(st);
     crate::deselect_hidden(&menu, &st.doc, &mut st.selection);
     st.sync_new_art();
     super::maskedit::follow_history(st, editing);
@@ -994,6 +991,7 @@ fn clear_history(s: &mut Session, _: &Value) -> Result<Value> {
     if let Some(group) = &mut st.undo_group {
         group.redo.clear();
         group.earlier_redo.clear();
+        group.undone_target = None;
     }
     st.revision += 1;
     Ok(json!({ "cleared": cleared }))

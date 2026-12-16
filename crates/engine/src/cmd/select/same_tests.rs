@@ -325,8 +325,7 @@ fn reselect_graphic_style_ignores_a_layer_id_reused_after_undo() {
     assert_eq!(s.doc().unwrap().selection, Default::default());
 }
 
-#[test]
-fn reselect_graphic_style_restores_the_targeted_layer_after_redo() {
+fn graphic_style_with_targeted_layer() -> (Session, NodeId, NodeId) {
     let mut s = Session::new();
     run(&mut s, "file.new", json!({"width": 800, "height": 600}));
     let first = rect(&mut s, 20.0, 20.0, "#ff0000");
@@ -338,7 +337,12 @@ fn reselect_graphic_style_restores_the_targeted_layer_after_redo() {
     assert!(s.doc().unwrap().selection.objects.is_empty());
     run(&mut s, "select.same.graphicStyle", json!({}));
     assert_eq!(s.doc().unwrap().selection.objects, [first]);
+    (s, first, layer)
+}
 
+#[test]
+fn reselect_graphic_style_restores_the_targeted_layer_after_redo() {
+    let (mut s, first, layer) = graphic_style_with_targeted_layer();
     for command in ["edit.undo", "edit.undo"] {
         run(&mut s, command, json!({}));
     }
@@ -349,6 +353,66 @@ fn reselect_graphic_style_restores_the_targeted_layer_after_redo() {
     run(&mut s, "select.none", json!({}));
     run(&mut s, "select.reselect", json!({}));
     assert_eq!(s.doc().unwrap().selection.objects, [first]);
+}
+
+#[test]
+fn reselect_graphic_style_restores_a_layer_deleted_again_by_redo() {
+    let (mut s, first, layer) = graphic_style_with_targeted_layer();
+    run(&mut s, "layer.delete", json!({"id": layer.0}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
+    assert!(s.doc().unwrap().doc.node(layer).is_none());
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "select.reselect", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, [first]);
+}
+
+#[test]
+fn canceled_undo_group_preserves_the_reselect_layer_for_redo() {
+    let (mut s, first, layer) = graphic_style_with_targeted_layer();
+    for command in ["edit.undo", "edit.undo"] {
+        run(&mut s, command, json!({}));
+    }
+
+    s.begin_undo_group();
+    let replacement = id(&run(&mut s, "layer.new", json!({"top": true})));
+    assert_eq!(replacement, layer);
+    s.end_undo_group(true);
+    assert!(s.doc().unwrap().doc.node(layer).is_none());
+
+    for command in ["edit.redo", "edit.redo"] {
+        run(&mut s, command, json!({}));
+    }
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "select.reselect", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, [first]);
+}
+
+#[test]
+fn canceled_undo_group_does_not_rebind_a_new_reselect_layer() {
+    let (mut s, first, layer) = graphic_style_with_targeted_layer();
+    for command in ["edit.undo", "edit.undo"] {
+        run(&mut s, command, json!({}));
+    }
+
+    s.begin_undo_group();
+    let replacement = id(&run(&mut s, "layer.new", json!({"top": true, "name": "Replacement"})));
+    assert_eq!(replacement, layer);
+    run(&mut s, "graphicStyle.apply", json!({"id": replacement.0, "name": "Red"}));
+    run(&mut s, "layer.target", json!({"id": replacement.0}));
+    run(&mut s, "select.same.graphicStyle", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc().unwrap().doc.node(replacement).is_none());
+    rect(&mut s, 40.0, 20.0, "#0000ff");
+    s.end_undo_group(true);
+
+    for command in ["edit.redo", "edit.redo"] {
+        run(&mut s, command, json!({}));
+    }
+    run(&mut s, "select.none", json!({}));
+    let _ = s.execute("select.reselect", &json!({}));
+    assert_ne!(s.doc().unwrap().selection.objects, [first]);
 }
 
 /// The walk visits the objects it visited before, in the same order and with the same objects left

@@ -34,6 +34,26 @@ fn three() -> Vec<GradientStop> {
 }
 
 #[test]
+fn vector_annotator_skips_a_contour_fill_before_a_linear_fill() {
+    let (mut d, mut s) = graded(two());
+    let linear = s.objects[0];
+    let contour = d.alloc_id();
+    let mut appearance = vectorcraft_doc::Appearance::default_art();
+    let mut gradient = GradientPaint::new(Gradient::new(GradientKind::Contour, two()));
+    gradient.contour = Some(Default::default());
+    appearance.set_fill(Paint::Gradient(Box::new(gradient)));
+    let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(220.0, 100.0, 320.0, 200.0));
+    d.insert(Some(d.layers[0].id), 1, Node::path(contour, shape, appearance)).unwrap();
+    s.set([contour, linear]);
+
+    let paint = paint();
+    let annotator = Annotator::of(&cx(&d, &s, &paint)).unwrap();
+    let (_, geom) = d.node(linear).unwrap().proxy_gradient(false, None).unwrap();
+    assert_eq!(annotator.geom, geom);
+    assert_eq!(gradient_source(&d, &s, false, None, false).unwrap().0.id, contour);
+}
+
+#[test]
 fn gradient_tool_hides_handles_on_generated_graph_design_art() {
     let (mut d, mut s) = graded(two());
     let layer = d.layers[0].id;

@@ -42,6 +42,8 @@ impl Session {
                 first: None,
                 redo: vec![],
                 earlier_redo: vec![],
+                undone_target: None,
+                reselect_changed: false,
                 journal: vec![],
                 steps: vec![],
                 label,
@@ -70,6 +72,8 @@ impl Session {
                     first: None,
                     redo: vec![],
                     earlier_redo: vec![],
+                    undone_target: None,
+                    reselect_changed: false,
                     journal: vec![],
                     steps: vec![],
                     label: label.clone(),
@@ -230,6 +234,9 @@ impl Session {
                 st.history_restores += 1;
                 swatches_restored.push((st.uid, e.swatch_edits));
                 st.revision += 1;
+            }
+            if cancel {
+                restore_reselect_target(st, g.undone_target, g.reselect_changed);
             }
         }
         for (uid, edits) in swatches_restored {
@@ -555,5 +562,21 @@ impl Session {
         }
         // A canceled scope's Assign Profile is undone with it.
         self.sync_front_profiles();
+    }
+}
+
+/// Restores the prior Reselect target if it still exists in the document or its history.
+fn restore_reselect_target(st: &mut crate::DocState, target: Option<crate::NodeId>, reselect_changed: bool) {
+    if !reselect_changed
+        && let Some(target) = target
+        && let Some(last) = &mut st.last_selection_cmd
+        && last.target.is_none()
+        && last.undone_target.is_none()
+    {
+        if st.doc.node(target).is_some() {
+            last.target = Some(target);
+        } else if st.history.undo.iter().chain(&st.history.redo).any(|entry| entry.doc.node(target).is_some()) {
+            last.undone_target = Some(target);
+        }
     }
 }

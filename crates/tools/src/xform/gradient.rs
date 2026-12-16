@@ -113,12 +113,14 @@ pub enum Part {
 }
 
 impl Annotator {
-    /// The first selected gradient, reading the frame paint when only type paths are selected.
+    /// The first selected vector gradient, reading the frame paint when only type paths are selected.
     pub fn of(cx: &ToolContext) -> Option<Self> {
         let stroke = !cx.fill_active;
-        let (n, item) = gradient_source(cx.doc, cx.selection, stroke, paint_item(cx), false)?;
+        let (n, item) = gradient_source_matching(cx.doc, cx.selection, stroke, paint_item(cx), |kind| {
+            !matches!(kind, GradientKind::Freeform | GradientKind::Contour)
+        })?;
         let (g, geom) = n.proxy_gradient(stroke, item)?;
-        (!matches!(g.gradient.kind, GradientKind::Freeform | GradientKind::Contour)).then(|| Self { geom, gradient: g.gradient.clone() })
+        Some(Self { geom, gradient: g.gradient.clone() })
     }
     /// An annotator showing `stops` on `geom` (the state a drag started from).
     fn with(geom: GradientGeom, stops: &[GradientStop]) -> Self {
@@ -372,9 +374,18 @@ pub fn gradient_source<'a>(
     item: Option<usize>,
     freeform: bool,
 ) -> Option<(Cow<'a, Node>, Option<usize>)> {
+    gradient_source_matching(doc, sel, stroke, item, |kind| (kind == GradientKind::Freeform) == freeform)
+}
+
+fn gradient_source_matching<'a>(
+    doc: &'a Document,
+    sel: &Selection,
+    stroke: bool,
+    item: Option<usize>,
+    matches_kind: impl Fn(GradientKind) -> bool,
+) -> Option<(Cow<'a, Node>, Option<usize>)> {
     let fits = |owner: &Node, id: NodeId, item: Option<usize>| {
-        matches!(owner.proxy_paint_only(stroke, item), Some(Paint::Gradient(g)) if (g.gradient.kind == GradientKind::Freeform) == freeform)
-            && !doc.is_graph_design_art(id)
+        matches!(owner.proxy_paint_only(stroke, item), Some(Paint::Gradient(g)) if matches_kind(g.gradient.kind)) && !doc.is_graph_design_art(id)
     };
     if sel.is_type_paths() {
         return sel.objects.iter().filter_map(|id| doc.node(*id)).find_map(|n| {

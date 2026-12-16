@@ -1550,7 +1550,12 @@ pub(super) fn select_and_remember(s: &mut Session, cmd: &str, p: &Value, ids: Ve
         appearance_item: s.appearance_item().and_then(|i| Some((i, refn?.appearance.items.get(i)?.clone()))),
     };
     s.select(|_, sel| sel.set(ids))?;
-    s.doc_mut()?.last_selection_cmd = Some(last);
+    let st = s.doc_mut()?;
+    if let Some(group) = &mut st.undo_group {
+        group.undone_target = None;
+        group.reselect_changed = true;
+    }
+    st.last_selection_cmd = Some(last);
     Ok(())
 }
 
