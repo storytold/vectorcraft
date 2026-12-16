@@ -460,10 +460,14 @@ them with the reason (`budget`, `timeout`, `missing`, `failed`, `safeMode`). Eac
 Exports, Expand Appearance and commands run every stage under the 5 s limit. The web build has the same budget,
 measured with the page's `performance.now()`.
 
-On `wasm32-unknown-unknown` without `web-clock`, the first view reuses cached results and starts no
-live-effect plug-ins. A stage that would need to run draws its input art instead and is listed as
-`budget`. Effect › Refresh Deferred Effects retries these stages without a time limit for the refresh
-or for individual calls. Exports and commands also have no per-call deadline. Each call still has
+On `wasm32-unknown-unknown` without `web-clock`, the first view starts no live-effect plug-ins.
+In Safe Mode, the host reports `safeMode` and skips the cache. Otherwise, it reports `missing` if
+the plug-in is unavailable and `failed` if its parameters are invalid. For stages that pass these
+checks, the host reuses a cached result or keeps the reason for a cached failure.
+
+Without a cached entry, a stage that passes those checks draws its input art and is listed as
+`budget`. Effect › Refresh Deferred Effects retries these stages without a time limit for the refresh or
+for individual calls. Exports and commands also have no per-call deadline. Each call still has
 its own instruction budget and the other [sandbox limits](#the-sandbox).
 
 ### Heavy filters
