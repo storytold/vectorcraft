@@ -9931,8 +9931,10 @@ the command retries failed outlines without 0% opacity stroke rows that have no 
 the object has no visible effect of its own. If that leaves no stroke to outline, the flattened art uses
 the remaining rows and the kept object retains its original rows. If outlining still fails, the command fails
 without changes for art it flattens or visible art it keeps. A hidden object it keeps stays with its strokes.
-With `strokesToOutlines` off, compositing ignores an outline failure when the object has 0% effective
-opacity, including opacity from its ancestors, unless its parent is a knockout group.
+With `strokesToOutlines` off, compositing ignores an outline failure when the object has 0% opacity and its
+parent is not a knockout group, or when an enclosing group or layer has 0% opacity and its own parent is not
+a knockout group. Failures inside a group or layer at 0% opacity directly inside a knockout group are
+reported. The rule is the same when only an object inside a group is selected.
 The result reports `{ids, vector, rasterized, options}`. When an image in the art
 can't be decoded, the image that replaces the art does not show it, and the result also carries `warning`: "an image
 couldn't be decoded and is missing from the picture", the note raster exports give.

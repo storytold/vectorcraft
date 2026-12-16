@@ -786,6 +786,34 @@ fn flatten_transparency_reports_outline_failure_for_a_zero_opacity_knockout_memb
     assert_flatten_reports_outline_failure(&mut s, json!({"ids": [outer]}));
 }
 
+/// Selected alone, a 0% opacity member of a knockout group reports the failure as when its group is selected.
+#[test]
+fn flatten_transparency_reports_outline_failure_for_a_selected_zero_opacity_knockout_member() {
+    let (mut s, _) = filled_path_with_complex_stroke();
+    let inner = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("transparency.set", &json!({"ids": [inner], "opacity": 0, "knockout": "off"})).unwrap();
+    let backdrop = s.execute("shape.rectangle", &json!({"x": -5, "y": -5, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [backdrop], "color": "#000000"})).unwrap();
+    s.execute("object.arrange.sendToBack", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [backdrop, inner]})).unwrap();
+    let outer = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("transparency.set", &json!({"ids": [outer], "knockout": "on"})).unwrap();
+
+    assert_flatten_reports_outline_failure(&mut s, json!({"ids": [inner]}));
+}
+
+/// A 0% opacity group hides a knockout group inside it, so the failure inside is ignored.
+#[test]
+fn flatten_transparency_skips_outline_failure_in_a_knockout_group_inside_a_zero_opacity_group() {
+    let (mut s, _) = filled_path_with_complex_stroke();
+    let knockout = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("transparency.set", &json!({"ids": [knockout], "knockout": "on"})).unwrap();
+    let outer = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("transparency.set", &json!({"ids": [outer], "opacity": 0, "knockout": "off"})).unwrap();
+
+    s.execute("object.flattenTransparency", &json!({"ids": [outer]})).unwrap();
+}
+
 #[test]
 fn flatten_transparency_flattens_the_fill_under_a_transparent_complex_stroke() {
     let (mut s, id) = filled_path_with_complex_stroke();

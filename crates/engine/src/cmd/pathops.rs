@@ -787,13 +787,38 @@ pub(super) fn with_trim_warning(trim: bool, run: impl FnOnce() -> Result<Value>)
     let (result, fallback) = with_lobe_fallback(|| with_trim_inner_lobes(true, run));
     let mut result = result?;
     if fallback && let Some(fields) = result.as_object_mut() {
+        // A nested command's reply that the enclosing one passes on can already carry it.
         let warning = match fields.get("warning").and_then(Value::as_str) {
-            Some(warning) if !warning.is_empty() => format!("{warning}; {LOBE_FALLBACK_WARNING}"),
-            _ => LOBE_FALLBACK_WARNING.to_string(),
+            Some(warning) if warning.contains(LOBE_FALLBACK_WARNING) => None,
+            Some(warning) if !warning.is_empty() => Some(format!("{warning}; {LOBE_FALLBACK_WARNING}")),
+            _ => Some(LOBE_FALLBACK_WARNING.to_string()),
         };
-        fields.insert("warning".into(), json!(warning));
+        if let Some(warning) = warning {
+            fields.insert("warning".into(), json!(warning));
+        }
     }
     Ok(result)
+}
+
+/// An enclosing command that passes on a nested command's warning reports the fallback once.
+#[cfg(test)]
+#[test]
+fn trim_param_reports_a_passed_on_lobe_fallback_once() {
+    use vectorcraft_render::effects::stroke::note_lobe_fallback;
+
+    let mut s = Session::new();
+    let params = json!({"trimInnerStrokeLobes": true});
+    let result = with_trim_inner_lobes(false, || {
+        with_trim_param(&mut s, &params, "object.expand", |s| {
+            let expanded = with_trim_param(s, &json!({}), "effect.expandAppearance", |_| {
+                note_lobe_fallback();
+                Ok(json!({"ids": [1], "warning": "Existing warning"}))
+            })?;
+            Ok(json!({"ids": [1], "warning": expanded["warning"]}))
+        })
+    })
+    .unwrap();
+    assert_eq!(result, json!({"ids": [1], "warning": format!("Existing warning; {LOBE_FALLBACK_WARNING}")}));
 }
 
 /// A nested outline fallback reaches the enclosing command and joins its existing warning.

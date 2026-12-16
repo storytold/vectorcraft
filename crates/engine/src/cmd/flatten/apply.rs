@@ -129,7 +129,7 @@ pub(super) fn plan(src: &Document, roots: &[NodeId], o: &FlattenOptions, render:
         .iter()
         .zip(roots)
         .map(|(n, &id)| {
-            let plain = sc.plain_in(n, regions.map(|rs| OutlineOutput::new(rs, src, id)));
+            let plain = sc.plain_root(n, src, id, regions.map(|rs| OutlineOutput::new(rs, src, id)));
             (plain, sc.outline_error.take())
         })
         .unzip();

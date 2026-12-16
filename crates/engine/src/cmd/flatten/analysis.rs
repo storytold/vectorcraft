@@ -228,6 +228,24 @@ impl Scratch {
         self.plain_in(n, None)
     }
 
+    /// [`Self::plain_in`] for `root` of `source`, with the opacity and knockout of the groups and
+    /// layers around it that isolation leaves out.
+    pub(super) fn plain_root(&mut self, n: &Node, source: &Document, root: NodeId, output: Option<OutlineOutput<'_>>) -> Node {
+        let (mut ancestor_opacity, mut parent_knockout) = (1.0, false);
+        let ancestry = source.ancestry(root).unwrap_or_default();
+        for a in ancestry.iter().take(ancestry.len().saturating_sub(1)).filter_map(|id| source.node(*id)) {
+            if !parent_knockout {
+                ancestor_opacity *= a.opacity;
+            }
+            parent_knockout = a.knocks_out(parent_knockout);
+        }
+        let previous = (self.ancestor_opacity, self.parent_knockout);
+        (self.ancestor_opacity, self.parent_knockout) = (ancestor_opacity, parent_knockout);
+        let plain = self.plain_in(n, output);
+        (self.ancestor_opacity, self.parent_knockout) = previous;
+        plain
+    }
+
     pub(super) fn plain_in(&mut self, n: &Node, output: Option<OutlineOutput<'_>>) -> Node {
         if !n.visible || self.depth >= vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
             return n.clone();
@@ -288,7 +306,8 @@ impl Scratch {
                     match try_outline_strokes_with_retry(&mut self.doc, &self.brushes, n) {
                         Ok((outlined, filtered)) => outlined.or(filtered),
                         Err(error) => {
-                            let transparent = self.ancestor_opacity * n.opacity <= 0.0 && !self.parent_knockout;
+                            // An enclosing group at 0% opacity hides the whole subtree, knockout groups inside it included.
+                            let transparent = self.ancestor_opacity <= 0.0 || (n.opacity <= 0.0 && !self.parent_knockout);
                             if (self.o.strokes_to_outlines || !transparent)
                                 && self.outline_error.is_none()
                                 && !output.is_some_and(|o| o.misses(&self.doc, n))
