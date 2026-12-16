@@ -152,33 +152,51 @@ fn translated_multi_shape_outputs_remain_in_document_coordinates() {
 
 #[test]
 fn clipping_boundary_refusal_preserves_mask_and_content() {
-    let mut s=session();let a=rectangle(&mut s,20.0);let mask=rectangle(&mut s,40.0);
-    s.execute("select.set",&json!({"ids":[a,mask]})).unwrap();
-    s.execute("object.clippingMask.make",&json!({})).unwrap();
-    let before=s.doc().unwrap().doc.layers.clone();
-    let history=s.doc().unwrap().history.undo.len();
-    let error=s.execute(COMMAND,&json!({"ids":[mask]})).unwrap_err().to_string();
-    assert!(error.contains("clipping"),"{error}");
-    assert_eq!(s.doc().unwrap().doc.layers,before);
-    assert_eq!(s.doc().unwrap().history.undo.len(),history);
+    let mut s = session();
+    let a = rectangle(&mut s, 20.0);
+    let mask = rectangle(&mut s, 40.0);
+    s.execute("select.set", &json!({"ids":[a,mask]})).unwrap();
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    let before = s.doc().unwrap().doc.layers.clone();
+    let history = s.doc().unwrap().history.undo.len();
+    let error = s.execute(COMMAND, &json!({"ids":[mask]})).unwrap_err().to_string();
+    assert!(error.contains("clipping"), "{error}");
+    assert_eq!(s.doc().unwrap().doc.layers, before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), history);
 }
 
 #[test]
 fn stadium_round_caps_recover_the_painted_end_extents() {
-    let mut s=session();
-    let rect=s.execute("shape.rectangle",&json!({"x":50,"y":50,"width":100,"height":20})).unwrap()["id"].as_u64().unwrap();
-    let left=s.execute("shape.ellipse",&json!({"x":40,"y":50,"width":20,"height":20})).unwrap()["id"].as_u64().unwrap();
-    let right=s.execute("shape.ellipse",&json!({"x":140,"y":50,"width":20,"height":20})).unwrap()["id"].as_u64().unwrap();
-    s.execute("select.set",&json!({"ids":[rect,left,right]})).unwrap();
-    s.execute("object.pathfinder.unite",&json!({})).unwrap();
-    let result=s.execute(COMMAND,&json!({})).unwrap();
-    let mut matches_extent=false;
+    let mut s = session();
+    let rect = s.execute("shape.rectangle", &json!({"x":50,"y":50,"width":100,"height":20})).unwrap()["id"].as_u64().unwrap();
+    let left = s.execute("shape.ellipse", &json!({"x":40,"y":50,"width":20,"height":20})).unwrap()["id"].as_u64().unwrap();
+    let right = s.execute("shape.ellipse", &json!({"x":140,"y":50,"width":20,"height":20})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids":[rect,left,right]})).unwrap();
+    s.execute("object.pathfinder.unite", &json!({})).unwrap();
+    let result = s.execute(COMMAND, &json!({})).unwrap();
+    let mut matches_extent = false;
     for id in result["ids"].as_array().unwrap() {
-        let n=s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap();
-        let stroke=n.appearance.stroke().unwrap();
-        assert_eq!(stroke.cap,vectorcraft_doc::LineCap::Round);
-        let b=n.visual_bounds().unwrap();
-        matches_extent|=(b.x0-40.0).abs()<1.0 && (b.x1-160.0).abs()<1.0;
+        let n = s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap();
+        let stroke = n.appearance.stroke().unwrap();
+        assert_eq!(stroke.cap, vectorcraft_doc::LineCap::Round);
+        let b = n.visual_bounds().unwrap();
+        matches_extent |= (b.x0 - 40.0).abs() < 1.0 && (b.x1 - 160.0).abs() < 1.0;
     }
-    assert!(matches_extent,"round caps must retain both stadium ends within sampling tolerance");
+    assert!(matches_extent, "round caps must retain both stadium ends within sampling tolerance");
+}
+
+#[test]
+fn subpixel_disconnected_contour_is_not_deleted_by_replacement() {
+    let mut s = session();
+    let rect = rectangle(&mut s, 20.0);
+    let tiny = s.execute("shape.ellipse", &json!({"x":140.11,"y":45.11,"width":0.01,"height":0.01})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids":[rect,tiny]})).unwrap();
+    let source = s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let before = s.doc().unwrap().doc.layers.clone();
+    let history = s.doc().unwrap().history.undo.len();
+    let error = s.execute(COMMAND, &json!({})).unwrap_err().to_string();
+    assert!(error.contains("interior samples"), "{error}");
+    assert!(s.doc().unwrap().doc.node(NodeId(source)).is_some());
+    assert_eq!(s.doc().unwrap().doc.layers, before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), history);
 }

@@ -174,7 +174,7 @@ fn add_node_branches(
             let (mut previous, mut current) = (pixel, neighbour);
             let mut guard = n;
             while *node_of.get(current)? == usize::MAX && guard > 0 {
-                if guard % 256 == 0 && cancelled() {
+                if guard.is_multiple_of(256) && cancelled() {
                     return None;
                 }
                 guard -= 1;
@@ -230,7 +230,7 @@ fn add_ring_branches(
         let mut closed = false;
         let mut guard = n;
         while guard > 0 {
-            if guard % 256 == 0 && cancelled() {
+            if guard.is_multiple_of(256) && cancelled() {
                 return None;
             }
             guard -= 1;

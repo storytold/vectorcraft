@@ -91,18 +91,38 @@ fn centerline(s: &mut Session, p: &Value) -> Result<Value> {
         work = work.checked_add(cost).filter(|&n| n <= 200_000_000).ok_or_else(|| bad(COMMAND, "centerline work limit exceeded; raise tolerance"))?;
         let origin = Point::new(bounds.x0 - step, bounds.y0 - step);
         let path = PathData::new(paths.iter().flat_map(|p| p.subpaths.iter().cloned()).collect());
-        let bez = path.to_bezpath();
+        let contours: Vec<_> = path
+            .subpaths
+            .iter()
+            .map(|sub| {
+                let mut bez = craft_geom::kurbo::BezPath::new();
+                sub.to_bezpath_into(&mut bez);
+                bez
+            })
+            .collect();
+        let mut sampled = vec![false; contours.len()];
         let mut mask = Vec::with_capacity(w * h);
         for i in 0..w * h {
-            if i % w == 0 {
+            if i.is_multiple_of(w) {
                 vectorcraft_doc::cancel::check()?;
             }
             let q = origin + craft_geom::kurbo::Vec2::new((i % w) as f64 + 0.5, (i / w) as f64 + 0.5) * step;
-            let winding = bez.winding(q);
+            let winding: i32 = contours
+                .iter()
+                .zip(&mut sampled)
+                .map(|(contour, seen)| {
+                    let winding = contour.winding(q);
+                    *seen |= winding != 0;
+                    winding
+                })
+                .sum();
             mask.push(match rule {
                 FillRule::NonZero => winding != 0,
                 FillRule::EvenOdd => winding % 2 != 0,
             });
+        }
+        if sampled.iter().any(|seen| !seen) {
+            return Err(bad(COMMAND, "a contour has no interior samples at this tolerance; lower tolerance"));
         }
         let mut lines =
             vectorcraft_trace::mask_centerlines_watched(&mask, w, h, tolerance / step, minimum / step, vectorcraft_doc::cancel::is_cancelled)
@@ -133,7 +153,10 @@ fn centerline(s: &mut Session, p: &Value) -> Result<Value> {
                 let mut node =
                     Node::new(id, NodeKind::Path { path: line.path.clone(), rule: FillRule::NonZero, live: None, clipping: false, guide: false });
                 let mut appearance = Appearance::basic(Paint::None, paint.clone(), line.width);
-                if let Some(stroke)=appearance.stroke_mut() {stroke.cap=LineCap::Round;stroke.join=LineJoin::Round;}
+                if let Some(stroke) = appearance.stroke_mut() {
+                    stroke.cap = LineCap::Round;
+                    stroke.join = LineJoin::Round;
+                }
                 if variable && let Some(stroke) = appearance.stroke_mut() {
                     stroke.profile = Some(WidthProfile { points: line.widths.iter().map(|&(t, f)| (t, f, f)).collect() });
                 }
