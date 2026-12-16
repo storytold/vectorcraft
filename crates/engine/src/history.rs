@@ -9,6 +9,8 @@ thread_local! {
 /// One undo step.
 #[derive(Debug)]
 pub struct HistoryEntry {
+    /// Whether this redo step reapplies an edit from the open undo group.
+    pub(crate) group_redo: bool,
     pub label: String,
     /// Forward identity edits committed by this step, shared by Undo and Redo.
     pub(crate) swatch_edits: Vec<crate::swatch_state::SwatchEdit>,
@@ -57,6 +59,7 @@ impl Clone for HistoryEntry {
         #[cfg(test)]
         ENTRY_CLONES.with(|n| n.set(n.get() + 1));
         HistoryEntry {
+            group_redo: self.group_redo,
             label: self.label.clone(),
             swatch_edits: self.swatch_edits.clone(),
             doc: self.doc.clone(),
@@ -125,6 +128,7 @@ impl HistoryEntry {
             named: None,
             effect: None,
             serial: next_serial(),
+            group_redo: false,
             color_mode_paints: None,
             metadata_bytes: 0,
             unrecorded: Arc::new(crate::cmd::Unrecorded::of(next)),
@@ -177,6 +181,7 @@ impl HistoryEntry {
             named: None,
             effect: None,
             serial: next_serial(),
+            group_redo: false,
             color_mode_paints: None,
             metadata_bytes: 0,
             unrecorded: Arc::new(crate::cmd::Unrecorded::of(now)),

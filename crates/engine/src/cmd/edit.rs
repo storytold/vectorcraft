@@ -837,6 +837,13 @@ fn undo(s: &mut Session, _: &Value) -> Result<Value> {
     let st = s.doc_mut()?;
     let (uid, restored) = (st.uid, e.gradient_marks);
     let marks = if let Some((_, after)) = &e.color_mode_paints { marks.matching_defaults(&paint, after) } else { marks };
+    let group_step = st.undo_group.as_mut().is_some_and(|group| {
+        let recorded = group.first.as_ref().is_some_and(|first| Arc::ptr_eq(first, &e.doc));
+        if recorded {
+            group.first = None;
+        }
+        recorded
+    });
     let label = e.label.clone();
     let costs = e.costs();
     let swatch_edits = e.swatch_edits.clone();
@@ -848,6 +855,7 @@ fn undo(s: &mut Session, _: &Value) -> Result<Value> {
     st.selections = st.selections.wrapping_add(1);
     let selection = shared_selection(selection, st.history.redo.last());
     let mut turned = crate::HistoryEntry::turned(e.label, doc, selection, &st.doc, costs);
+    turned.group_redo = group_step;
     turned.swatch_edits = e.swatch_edits;
     turned.named = e.named;
     turned.effect = e.effect;
@@ -911,6 +919,11 @@ fn redo(s: &mut Session, _: &Value) -> Result<Value> {
     st.selections = st.selections.wrapping_add(1);
     let selection = shared_selection(selection, st.history.undo.last());
     let mut turned = crate::HistoryEntry::turned(e.label, doc, selection, &st.doc, costs);
+    if e.group_redo
+        && let Some(group) = &mut st.undo_group
+    {
+        group.first = Some(turned.doc.clone());
+    }
     turned.swatch_edits = e.swatch_edits;
     turned.named = e.named;
     turned.effect = e.effect;
@@ -959,6 +972,10 @@ fn clear_history(s: &mut Session, _: &Value) -> Result<Value> {
     let cleared = st.history.undo.len() + st.history.redo.len();
     st.history.undo.clear();
     st.history.redo.clear();
+    if let Some(group) = &mut st.undo_group {
+        group.redo.clear();
+        group.earlier_redo.clear();
+    }
     st.revision += 1;
     Ok(json!({ "cleared": cleared }))
 }
