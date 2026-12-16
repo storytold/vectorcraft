@@ -755,6 +755,42 @@ mod tests {
         assert!(one_word_everywhere - few.0 < one_word_everywhere / 2, "{} searches", one_word_everywhere - few.0);
     }
 
+    /// Made type on a path holds the page's type where its glyphs draw and along its path, not in
+    /// the box round both: the same word the page draws beside the glyphs, above a path that runs on
+    /// past them, is noted as type with no text object.
+    #[test]
+    fn type_on_a_path_doesnt_hold_the_page_s_type_beside_its_glyphs() {
+        // GUARDS: the box round the path's and the glyphs' boxes held the word there, and it was
+        // left out of the layers without a note.
+        let style = CharStyle { font_family: "Source Sans 3".into(), font_style: "Regular".into(), size: 30.0, ..CharStyle::default() };
+        let mut t = TextObject::point(Point::ZERO, "TOP", style);
+        t.xf = Affine::IDENTITY;
+        // Level from (5, 100) to (195, 100), then down to (198, 110): "TOP" stands on its start.
+        let points = [Point::new(5.0, 100.0), Point::new(195.0, 100.0), Point::new(198.0, 110.0)];
+        t.kind = TextKind::OnPath { path: craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, false)), start: 0.0, end: None };
+        let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+        assert!(!laid.glyphs.is_empty(), "the glyphs are laid out");
+        let made = Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
+        let (path, glyphs) = (made.visual_bounds().unwrap(), laid.bounds);
+        let info = || SlotInfo { story: Some(0), frame: 0, shown: true, art_path: None, look: None, group: None };
+        let left_out = |at: Point| {
+            let page = TextObject::point(at, "TOP", CharStyle { size: 8.0, ..CharStyle::default() });
+            let page = vec![Arc::new(Node::new(NodeId(2), NodeKind::Text(Box::new(page))))];
+            let mut warn = vec![];
+            let _ = made_only(&[info()], &[None], vec![Some((Box::new(made.clone()), None))], [&[page], &[]], &mut warn);
+            warn.iter().any(|w| w == PAGE_TYPE_LEFT_OUT)
+        };
+        // Where the glyphs draw the word is the type on the path's.
+        assert!(!left_out(Point::new(glyphs.x0 + 5.0, glyphs.center().y)));
+        // Beside them, above the path, it lies in the box round both and in neither box.
+        let beside = Point::new(glyphs.x1 + 40.0, glyphs.center().y);
+        let piece = Node::new(NodeId(3), NodeKind::Text(Box::new(TextObject::point(beside, "TOP", CharStyle { size: 8.0, ..CharStyle::default() }))));
+        let piece = piece.visual_bounds().unwrap();
+        let near = |b: Rect| b.inflate(OUTLINE_REACH, OUTLINE_REACH).intersect(piece).area();
+        assert!(path.union(glyphs).contains(piece.center()) && near(path) == 0.0 && near(glyphs) == 0.0, "{piece:?} {path:?} {glyphs:?}");
+        assert!(left_out(beside));
+    }
+
     /// The object's own path frames turned area type where the path is on the page: the frame is
     /// kept in the type's turned space.
     #[test]
