@@ -11834,9 +11834,10 @@ a gap that is too narrow on the cutter's axes, fails a stroke clearance check, l
 or exceeds the anchor limit, the command can retry by bisecting the longest intervals while keeping the extreme
 positions. The opened cuts may hold at most 1,000,000 anchors across all cells, including the first cell and cuts on
 a separate layer. The measurement includes every nonzero segment of the contour. At document size, each gap's
-endpoints must differ by more than one HP-GL step (0.025 mm, about 0.071 pt) on at least one axis. The check allows
-for measurement rounding. A diagonal or curved gap can need a larger width. Recheck the gaps if the cutter layout
-scales or rotates the artwork, applies overcut, or uses a coarser coordinate grid.
+endpoints must differ by more than one HP-GL step (0.025 mm, about 0.071 pt) on at least one axis. Each cut between
+bridges must also span more than one HP-GL step on at least one axis. The check allows for measurement rounding.
+A diagonal or curved gap can need a larger width. Recheck the gaps if the cutter layout scales or rotates the
+artwork, applies overcut, or uses a coarser coordinate grid.
 Specify a single closed cut path with `cutId`, or select it on its own. The command opens the path and removes its
 fills. Without `cutStroke`, if neither the cut nor its final containers supply a stroke that paints in export, the
 command uses the topmost drawn fill's paint for a new stroke, or black if none is usable. It skips plain strokes with

@@ -1235,7 +1235,8 @@ fn cut_bridges_stay_clear_after_svg_rounds_the_geometry() {
         ("facing caps that stay apart", wide, square(2.247), top(2.25), None),
         ("square caps on short horizontal segments stay apart", "M0 0H19.8H30.2H50V30H0Z", square(9.9), top(10.0), None),
         ("a cut that rounds to a point", wide, butt(1.0), even(4, 39.9995), Some("too short")),
-        ("a short cut that stays open", wide, butt(1.0), even(4, 39.99), None),
+        ("a cut within one HP-GL step", wide, butt(1.0), even(4, 39.99), Some("more than one HP-GL step")),
+        ("a short cut that stays open", wide, butt(1.0), even(4, 39.8), None),
     ] {
         let (mut s, cut) = setup();
         let cut = NodeId(cut);
@@ -1444,7 +1445,9 @@ fn cut_bridges_bound_the_anchors_across_cells() {
 
         let report = s.execute(CMD, &params).expect("a small repeat keeps the detailed cut");
         let ids = if separate_layer { &report["cutIds"] } else { &report["ids"] };
-        for id in ids.as_array().unwrap() {
+        let [first, second] = ids.as_array().unwrap().as_slice() else { panic!("expected the original and one copy") };
+        assert_ne!(first, second);
+        for id in [first, second] {
             let path = s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().path_data().unwrap();
             assert!(path.anchor_count() > divisions as usize);
         }
@@ -2053,7 +2056,9 @@ fn cut_bridges_refuse_unverified_gradient_cut_paint() {
         let result = s.execute(CMD, &params);
         if expect_visible {
             let result = result.unwrap();
-            for id in result["cutIds"].as_array().unwrap() {
+            let [first, second] = result["cutIds"].as_array().unwrap().as_slice() else { panic!("expected the original and one copy") };
+            assert_ne!(first, second);
+            for id in [first, second] {
                 let node = s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap();
                 assert!(node.appearance.items.is_empty(), "the inherited gradient supplies cut paint");
             }
@@ -2860,7 +2865,9 @@ fn cut_color_skips_an_empty_pattern_stroke() {
         }
         let result = s.execute(CMD, &params).unwrap();
         let doc = &s.doc().unwrap().doc;
-        for id in result["cutIds"].as_array().unwrap() {
+        let [first, second] = result["cutIds"].as_array().unwrap().as_slice() else { panic!("expected the original and one copy") };
+        assert_ne!(first, second);
+        for id in [first, second] {
             let node = doc.node(NodeId(id.as_u64().unwrap())).unwrap();
             let strokes: Vec<_> = node.appearance.painted_strokes().collect();
             let [solid, patterned] = strokes.as_slice() else { panic!("expected two stroke rows") };

@@ -34,6 +34,8 @@ const SVG_MIN_ASPECT: f64 = 0.002;
 /// How far SVG export can move a stroke's edge at three decimals: up to 0.00071 pt for a point
 /// rounded on both axes and 0.00025 pt for half a rounded width, plus [`OUTLINE_TOL`].
 const SVG_EDGE_TOLERANCE: f64 = 0.0011;
+/// How far SVG rounding can move a gap's center, half the diagonal of the rounding grid.
+const SVG_CENTER_TOLERANCE: f64 = SQRT_2 * SVG_POINT_SPACING / 2.0;
 /// Two points at most this far apart on both axes can share their rounded SVG coordinates.
 const SVG_POINT_SPACING: f64 = 0.001;
 /// Maximum displacement of a rounded vertex, plus stroke outline tolerance.
@@ -49,6 +51,7 @@ const CAP_TOUCHES_BODY: &str = "a stroke cap touches the neighboring stroke acro
 const STROKE_COVERS_GAP: &str = "a retained stroke covers the center of a painted bridge";
 const CUT_TOO_SHORT: &str = "a cut between bridges is too short for SVG export to keep";
 const BRIDGE_BELOW_HPGL_STEP: &str = "a bridge needs more than one HP-GL step (0.025 mm) of separation on at least one axis";
+const CUT_BELOW_HPGL_STEP: &str = "a cut between bridges needs more than one HP-GL step (0.025 mm) of length on at least one axis";
 const CUT_WITHOUT_PAINT: &str = "cannot verify paint on every retained cut";
 pub(super) const TOO_MANY_CUT_ANCHORS: &str = "the repeated bridges would create too many cut anchors (limit 1,000,000)";
 const BRIDGE_LIMIT: &str = "use between 1 and 512 bridges per contour";
@@ -1079,6 +1082,7 @@ fn caps_cover_center(
     checks: &mut PaintChecks,
 ) -> Result<bool, &'static str> {
     for (cap, (_, paint)) in caps.iter().zip(styles) {
+        // A cap moves with its own endpoint, so its rounding already covers the center's movement.
         let bounds = cap.nearby_bounds(endpoint);
         let candidates = centers.candidates(bounds);
         checks.spend(candidates.len())?;
@@ -1174,10 +1178,12 @@ fn check_rounded_join(
         }
     }
     if let Some(centers) = centers {
+        let clearance = ROUNDED_JOIN_CLEARANCE + SVG_CENTER_TOLERANCE;
+        let bounds = bounds.inflate(clearance, clearance);
         let candidates = centers.candidates(bounds);
         checks.spend(candidates.len())?;
         for &center in candidates.iter().filter(|p| bounds.contains(**p)) {
-            if convex_shapes_touch(center - join.vertex, ROUNDED_JOIN_CLEARANCE, |d| join.support(d)) && body.paint.paints_center(center, checks)? {
+            if convex_shapes_touch(center - join.vertex, clearance, |d| join.support(d)) && body.paint.paints_center(center, checks)? {
                 return Ok(true);
             }
         }
@@ -1319,13 +1325,15 @@ fn outline_covers_center(
     body: &StrokeBody<'_, '_>,
     checks: &mut PaintChecks,
 ) -> Result<bool, &'static str> {
+    // The outline allows for its own edge moving in SVG. The gap's center can move toward it too.
+    let clearance = clearance + SVG_CENTER_TOLERANCE;
     let bounds = bounds.inflate(clearance, clearance);
     let candidates = centers.candidates(bounds);
     checks.spend(candidates.len())?;
     for &center in candidates.iter().filter(|p| bounds.contains(**p)) {
         checks.spend(outline.elements().len())?;
         let mut inside = kurbo::Shape::winding(outline, center) != 0;
-        if !inside && clearance > 0.0 {
+        if !inside {
             checks.spend(outline.elements().len())?;
             inside = outline.segments().any(|segment| segment.nearest(center, ACCURACY).distance_sq <= clearance * clearance);
         }
@@ -1486,6 +1494,7 @@ impl Bridges {
                 | CUT_TOO_SHORT
                 | COMPLEX_PAINT
                 | BRIDGE_BELOW_HPGL_STEP
+                | CUT_BELOW_HPGL_STEP
                 | CUT_WITHOUT_PAINT
                 | TOO_MANY_CUT_ANCHORS,
             ) if centers.len() > extremes.len() => {
@@ -1584,13 +1593,18 @@ impl Bridges {
 
 pub(super) fn check_hpgl_bridges(open: &PathData) -> Result<(), &'static str> {
     let step_pt = Language::Hpgl.step_mm() / MM_PER_PT;
+    let exceeds_step = |delta: Vec2| delta.x.abs().max(delta.y.abs()) > step_pt + ACCURACY;
     for (before, after) in open.subpaths.iter().zip(open.subpaths.iter().cycle().skip(1)) {
         let (Some(end), Some(start)) = (before.anchors.last(), after.anchors.first()) else { return Err(CUT_TOO_SHORT) };
-        let delta = start.p - end.p;
         // A whole step on either axis keeps the rounded endpoints distinct at any origin.
         // Allow for arc-length calculations and exclude exact ties at half-step boundaries.
-        if delta.x.abs().max(delta.y.abs()) <= step_pt + ACCURACY {
+        if !exceeds_step(start.p - end.p) {
             return Err(BRIDGE_BELOW_HPGL_STEP);
+        }
+        // The same rule keeps each retained cut from rounding to a single plotter point.
+        let bounds = after.anchors.iter().skip(1).fold(Rect::from_points(start.p, start.p), |bounds, anchor| bounds.union_pt(anchor.p));
+        if !exceeds_step(Vec2::new(bounds.width(), bounds.height())) {
+            return Err(CUT_BELOW_HPGL_STEP);
         }
     }
     Ok(())
@@ -1711,6 +1725,43 @@ mod tests {
         let [span] = open.subpaths.as_slice() else { panic!("one bridge leaves one open cut") };
         assert_ne!(svg_number(span.anchors[0].p.x, 3), svg_number(span.anchors.last().unwrap().p.x, 3));
         assert_eq!(check_hpgl_bridges(&open), Err(BRIDGE_BELOW_HPGL_STEP));
+    }
+
+    #[test]
+    fn hpgl_requires_retained_cuts_to_span_more_than_one_step() {
+        let contour = PathData::from_bezpath(&BezPath::from_svg("M0 0H50V30H0Z").unwrap());
+        let stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        let ends = [stroke_end(&stroke, None, CutPaint::Present).unwrap()];
+        let bridges = Bridges { width: 39.99, frequency: Frequency::Count(4), at_extremes: true };
+        let open = bridges.cut(&contour, &ends, |_| Ok(())).unwrap();
+        assert_eq!(check_hpgl_bridges(&open), Err(CUT_BELOW_HPGL_STEP));
+
+        let bridges = Bridges { width: 39.8, ..bridges };
+        let open = bridges.cut(&contour, &ends, |_| Ok(())).unwrap();
+        assert_eq!(check_hpgl_bridges(&open), Ok(()));
+    }
+
+    #[test]
+    fn hpgl_measures_the_full_extent_of_retained_cuts() {
+        let open = PathData::from_bezpath(&BezPath::from_svg("M10 0L9.94 0L10.06 0M30 0L30 0.5").unwrap());
+        assert_eq!(check_hpgl_bridges(&open), Ok(()));
+
+        let open = PathData::from_bezpath(&BezPath::from_svg("M10 0L9.98 0L10.02 0M30 0L30 0.5").unwrap());
+        assert_eq!(check_hpgl_bridges(&open), Err(CUT_BELOW_HPGL_STEP));
+    }
+
+    #[test]
+    fn body_clearance_includes_svg_gap_center_rounding() {
+        let path = BezPath::from_svg("M-100 0H100").unwrap();
+        let stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 10.0);
+        let ends = [stroke_end(&stroke, None, CutPaint::Present).unwrap()];
+        let bodies = stroke_bodies(&ends);
+        let check = |distance| {
+            let centers = GapCenters::new(&[Point::new(0.0, distance)]);
+            check_body(&path, &bodies, &[], None, Some(&centers), &mut PaintChecks(MAX_PAINT_CHECKS))
+        };
+        assert_eq!(check(5.0 + SVG_EDGE_TOLERANCE + SVG_CENTER_TOLERANCE / 2.0), Ok(true));
+        assert_eq!(check(5.0 + SVG_EDGE_TOLERANCE + SVG_CENTER_TOLERANCE + 0.0002), Ok(false));
     }
 
     #[test]
