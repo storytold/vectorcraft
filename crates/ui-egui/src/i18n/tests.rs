@@ -8,6 +8,19 @@ fn lang(code: &str) -> Lang {
 }
 
 #[test]
+fn compensation_warning_translates_alone_and_in_an_open_summary() {
+    let warning = vectorcraft_engine::cmd::colormgmt::CMYK_BPC_WARNING;
+    let translated = "CMYK compensation warning in the test locale.";
+    let catalog_text = format!("@msg\t{warning}\t{translated}\n@msg\tOpened with 1 note: {{first}}\tOpened: {{first}}");
+    let (catalog, problems) = I18n::from_owned([("de".to_string(), String::new(), catalog_text)], &["de"]);
+    assert!(problems.is_empty(), "{problems:?}");
+    let de = catalog.from_code("de").unwrap();
+    assert_eq!(message_in(&catalog, de, warning), translated);
+    assert_eq!(message_in(&catalog, de, &format!("Opened with 1 note: {warning}")), format!("Opened: {translated}"));
+    assert_eq!(message_in(&catalog, Lang::EN, warning), warning);
+}
+
+#[test]
 fn counted_import_warnings_translate_the_forms_the_importers_report() {
     let cases = [
         (b"IN;SP1;PD1016,0;PU;ZZ;".as_slice(), "1 instruction", "1 instruction", "ignorée"),
@@ -262,6 +275,41 @@ fn messages_translate_in_every_complete_language() {
     let saved = |n: usize| crate::io::saved_status("/out/art with notes.pdf", &serde_json::json!({ "warnings": vec!["a note"; n] }));
     assert_eq!(message(lang("de"), &saved(1)), "/out/art with notes.pdf mit 1 Hinweis gespeichert: a note");
     assert_eq!(message(lang("de"), &saved(2)), "/out/art with notes.pdf mit 2 Hinweisen gespeichert: a note");
+}
+
+#[test]
+fn a_missing_glyph_warning_uses_the_catalogs_count_only_plural_forms() {
+    let load = |rows| {
+        let (catalog, problems) = I18n::from_owned([("de".into(), String::new(), rows)], &["de"]);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert!(catalog.check_all().is_empty());
+        let de = catalog.from_code("de").expect("German offered in the fixture");
+        (catalog, de)
+    };
+    let obsolete = concat!(
+        "@msg\ttextFont: the font has no glyph for {kept} {noun} font because Missing Glyph Protection is on\t",
+        "textFont: In der gewählten Schrift fehlen Glyphen für {kept} {noun}."
+    );
+    let one = "textFont: the font has no glyph for {n} character, which keeps its font because Missing Glyph Protection is enabled";
+    let other = "textFont: the font has no glyph for {n} characters, which keep their font because Missing Glyph Protection is enabled";
+    let translated_one = concat!(
+        "textFont: {n} Zeichen behält seine bisherige Schrift, da in der gewählten Schrift eine Glyphe fehlt ",
+        "und der Schutz vor fehlenden Glyphen aktiv ist."
+    );
+    let translated_other = concat!(
+        "textFont: {n} Zeichen behalten ihre bisherige Schrift, da in der gewählten Schrift Glyphen fehlen ",
+        "und der Schutz vor fehlenden Glyphen aktiv ist."
+    );
+    let (legacy, legacy_de) = load(obsolete.to_owned());
+    let previously = "textFont: the font has no glyph for 1 character, which keeps its font because Missing Glyph Protection is on";
+    assert_eq!(legacy.message(legacy_de, previously), "textFont: In der gewählten Schrift fehlen Glyphen für 1 character, which keeps its.");
+    let (updated, de) = load(format!("{obsolete}\n@msgplural\t{one}|{other}\t{translated_one}|{translated_other}"));
+    for (source, translation, count) in [(one, translated_one, "1"), (other, translated_other, "2")] {
+        let english = source.replace("{n}", count);
+        assert_eq!(legacy.message(legacy_de, &english), english, "the obsolete capture no longer matches");
+        assert_eq!(updated.message(Lang::EN, &english), english);
+        assert_eq!(updated.message(de, &english), translation.replace("{n}", count));
+    }
 }
 
 /// On the web a language is offered only when a face draws each of its scripts: Latin, Cyrillic
@@ -1485,12 +1533,13 @@ fn untranslated_report() {
 
 /// The status and error messages [`untranslated_report`] checks: the message literals of
 /// [`MESSAGE_CRATES`], the phrases a parameter schema's error builds at run time
-/// ([`SCHEMA_PHRASES`]), which no literal holds, and the path operation errors the engine and the
-/// effects pass on ([`path_op_messages`]).
+/// ([`SCHEMA_PHRASES`]), path operation errors ([`path_op_messages`]), and the compensation
+/// warning that arrives in command replies.
 fn reported_messages() -> std::collections::BTreeSet<String> {
     let mut messages = message_literals();
     messages.extend(SCHEMA_PHRASES.iter().map(|p| p.to_string()));
     messages.extend(path_op_messages());
+    messages.insert(vectorcraft_engine::cmd::colormgmt::CMYK_BPC_WARNING.to_string());
     messages
 }
 
@@ -1531,8 +1580,8 @@ fn untranslated_report_checks_the_profile_question_words() {
     assert!(!framework_word_gaps(&catalog, cs).contains("Missing Profile"), "a translated word is not listed");
 }
 
-/// The untranslated report checks the messages of the effects and of the crates whose errors the
-/// engine and the effects pass on.
+/// The untranslated report checks the messages of the effects, of the crates whose errors the
+/// engine and the effects pass on, and of the tools.
 #[test]
 fn untranslated_report_checks_every_message_crate() {
     let reported = reported_messages();
@@ -1542,6 +1591,7 @@ fn untranslated_report_checks_every_message_crate() {
         ("render", "invalid scale {scale}"),
         ("three-d", "3D effects require one to ten lights"),
     ];
+    assert!(reported.contains(vectorcraft_tools::objects_on_path::CLICK_PATH), "the report skips the tools' statuses");
     for m in ["the shapes are too degenerate to combine", "the shapes cross themselves and each other too often to combine"] {
         assert!(reported.contains(m), "the report skips the path operation error {m}");
     }
@@ -1549,6 +1599,22 @@ fn untranslated_report_checks_every_message_crate() {
         assert!(message_literals_in(&[krate]).contains(m), "{krate}: {m}");
         assert!(reported.contains(m), "the report skips {krate}: {m}");
     }
+}
+
+#[test]
+fn untranslated_report_includes_mesh_conversion_refusals() {
+    let reported = reported_messages();
+    let missing: Vec<_> = [
+        "a compound path can't become a gradient mesh: release it first",
+        "a path of several subpaths can't become a gradient mesh: release it first",
+        "the stroke dot overlap check reached its work limit",
+        "the stroke dot check couldn't determine which dots are visible",
+        "an image changed by Perspective Distort or Free Distort can't become a gradient mesh",
+    ]
+    .into_iter()
+    .filter(|reason| !reported.contains(*reason))
+    .collect();
+    assert!(missing.is_empty(), "the report skips mesh conversion reasons {missing:?}");
 }
 
 /// Banner Hems and Grommets' errors and the status of a recovery copy that failed without a folder
@@ -2045,6 +2111,22 @@ fn f(text: &str, n: usize) -> Result<u32, String> {
     assert!(message_literals_in(&["effects"]).contains("the SVG filter isn't valid XML: {e}"));
 }
 
+/// The scan reads the status messages a tool gives with `Action::Status`, by name or as a literal,
+/// and leaves out the errors of a pointer event a client sends, of a tool option check and of the
+/// tools' test support.
+#[test]
+fn message_scan_reads_tool_statuses() {
+    use vectorcraft_tools::builder::{NO_REGION, SELECT_ALL_PATHS};
+    use vectorcraft_tools::objects_on_path::{CLICK_PATH, SELECT_OBJECTS};
+    let messages = tool_statuses();
+    for status in [CLICK_PATH, SELECT_OBJECTS, NO_REGION, SELECT_ALL_PATHS, "Click a path or compound path to fill with the selected shapes"] {
+        assert!(messages.contains(status), "{status}");
+    }
+    for other in ["`space` must be doc or screen", "tool `{_1}`: {e}", "a Shape Builder merge gate is already waiting on this thread"] {
+        assert!(!messages.contains(other), "{other}");
+    }
+}
+
 /// The scan reads the message a `.map_err` closure gives with `return`, also from inside an `if`
 /// branch or a `let` statement but not from a closure inside it, the last expression after a block
 /// statement with no `;`, and the values a `let` statement gives a local that the closure returns,
@@ -2371,7 +2453,8 @@ const COMPLETE_MESSAGES: &[&str] = &[
 
 /// Crates whose error and status messages reach the status bar, the crates whose errors the
 /// engine and the effects pass on included (effects, swatch libraries, raster sizes and encoders,
-/// 3D solids). Path operation errors come from craft-libs ([`path_op_messages`]).
+/// 3D solids). Path operation errors come from craft-libs ([`path_op_messages`]), and the tools'
+/// statuses have a scan of their own ([`tool_statuses`]).
 const MESSAGE_CRATES: &[&str] = &[
     "ui-egui", "engine", "doc", "format", "svg", "pdf", "eps", "text", "plugins", "metafile", "cad", "trace", "js", "effects", "color", "render",
     "three-d",
@@ -2432,15 +2515,30 @@ const LATER_MESSAGE_VARIANTS: &[(&str, usize)] = &[("Disabled", 1)];
 /// result's part that an error message holds (`vc.run: the result{place} is too large for a script`).
 const NOT_MESSAGES: &[&str] = &["quit", "cancelled", "vc_manifest", "[{i}]{place}", ".{k}{place}"];
 
-/// Every status and error message literal in [`MESSAGE_CRATES`] (test modules aside), as catalog
-/// templates: `{}` becomes `{_1}`, `{_2}` … and format specs are dropped (`{n:?}` → `{n}`), and
-/// the braces of a message that is not a format string are doubled.
+/// Every status and error message literal in [`MESSAGE_CRATES`] and every tool's status
+/// ([`tool_statuses`]), test modules aside, as catalog templates: `{}` becomes `{_1}`, `{_2}` …
+/// and format specs are dropped (`{n:?}` → `{n}`), and the braces of a message that is not a
+/// format string are doubled.
 pub fn message_literals() -> std::collections::BTreeSet<String> {
-    message_literals_in(MESSAGE_CRATES)
+    let mut out = message_literals_in(MESSAGE_CRATES);
+    out.extend(tool_statuses());
+    out
 }
 
 /// The message literals of [`message_literals`] in the crates `names` alone.
 fn message_literals_in(names: &[&str]) -> std::collections::BTreeSet<String> {
+    marked_literals_in(names, MESSAGE_MARKERS)
+}
+
+/// The messages the tools put in the status bar with `Action::Status(…)`. The tools' error values
+/// answer the control channel, so they are left out.
+fn tool_statuses() -> std::collections::BTreeSet<String> {
+    marked_literals_in(&["tools"], &["Action::Status("])
+}
+
+/// The message literals after `markers`, and the others [`source_messages`] finds, in the crates
+/// `names`.
+fn marked_literals_in(names: &[&str], markers: &[&'static str]) -> std::collections::BTreeSet<String> {
     let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut out = std::collections::BTreeSet::new();
     let mut files = vec![];
@@ -2483,7 +2581,7 @@ fn message_literals_in(names: &[&str]) -> std::collections::BTreeSet<String> {
         let helpers: Vec<_> =
             ERROR_HELPERS.iter().filter(|(c, _, _)| path.starts_with(crates.join(c))).map(|&(_, call, before)| (call, before)).collect();
         let consts = scoped_consts(own, crate_consts.get(krate).unwrap_or(&none), &none);
-        out.extend(source_messages(without_test_module(text), &helpers, &consts));
+        out.extend(marked_source_messages(without_test_module(text), markers, &helpers, &consts));
     }
     out
 }
@@ -2563,6 +2661,17 @@ fn named_const<'a>(rest: &str, consts: &'a std::collections::BTreeMap<String, Ve
 /// [`as_literal_key`]). A marker, variant, `.map_err` or helper call inside a string or character
 /// literal is text and gives no message (see [`literal_spans`]).
 fn source_messages(code: &str, helpers: &[(&str, usize)], consts: &std::collections::BTreeMap<String, Vec<String>>) -> Vec<String> {
+    marked_source_messages(code, MESSAGE_MARKERS, helpers, consts)
+}
+
+/// [`source_messages`] with `markers` in place of [`MESSAGE_MARKERS`]. Without `Err(` among them,
+/// the messages of error variants and of `.map_err` are left out as well.
+fn marked_source_messages(
+    code: &str,
+    markers: &[&'static str],
+    helpers: &[(&str, usize)],
+    consts: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Vec<String> {
     let code = &without_comments(code);
     let spans = &literal_spans(code);
     // Whether `code[at]` is inside a string or character literal, where a call is text, not code.
@@ -2571,8 +2680,7 @@ fn source_messages(code: &str, helpers: &[(&str, usize)], consts: &std::collecti
         k > 0 && at < spans[k - 1].1
     };
     let code_matches = move |pat: &'static str| code.match_indices(pat).filter(move |&(at, _)| !in_literal(at));
-    let after_markers =
-        MESSAGE_MARKERS.iter().flat_map(|marker| code_matches(marker).map(|(at, _)| (&code[at + marker.len()..], *marker == "#[error(")));
+    let after_markers = markers.iter().flat_map(|marker| code_matches(marker).map(|(at, _)| (&code[at + marker.len()..], *marker == "#[error(")));
     let in_variants = ["Error::", "Fail::"].into_iter().flat_map(code_matches).filter_map(|(at, m)| {
         let rest = &code[at + m.len()..];
         let (variant, args) = rest.split_at(rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(rest.len()));
@@ -2611,7 +2719,8 @@ fn source_messages(code: &str, helpers: &[(&str, usize)], consts: &std::collecti
     let mut out = vec![];
     let in_map_err = in_map_err.map(|rest| (rest, false));
     let in_handlers = in_handlers.map(|rest| (rest, false));
-    for (rest, takes_format) in after_markers.chain(in_variants).chain(in_map_err).chain(in_handlers).chain(in_status_locals).chain(in_helpers) {
+    let in_errors = in_variants.chain(in_map_err).chain(in_handlers).filter(|_| markers.contains(&"Err("));
+    for (rest, takes_format) in after_markers.chain(in_errors).chain(in_status_locals).chain(in_helpers) {
         let rest = rest.trim_start();
         let rest = rest.strip_prefix('&').map_or(rest, str::trim_start);
         let formatted = rest.strip_prefix("format!(").map(str::trim_start);

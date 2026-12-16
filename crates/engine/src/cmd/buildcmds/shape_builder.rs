@@ -185,14 +185,19 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn sb_copy_region(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "shapeBuilder.copyRegion";
-    let pt = point_param(p, "point").filter(|q| finite(*q)).ok_or_else(|| bad(C, "missing point [x,y]"))?;
-    let open_filled_as_closed = switch_or(p, "openFilledAsClosed", true, C)?;
-    let gap = number_or(p, "gap", 0.0, C)?;
+    super::super::pathops::with_trim_param(s, p, C, |s| copy_region(s, p, C))
+}
+
+/// Copy the area under the point with the current trimming setting.
+fn copy_region(s: &mut Session, p: &Value, c: &str) -> Result<Value> {
+    let pt = point_param(p, "point").filter(|q| finite(*q)).ok_or_else(|| bad(c, "missing point [x,y]"))?;
+    let open_filled_as_closed = switch_or(p, "openFilledAsClosed", true, c)?;
+    let gap = number_or(p, "gap", 0.0, c)?;
     if !(0.0..=po::SHAPE_BUILDER_MAX_GAP).contains(&gap) {
-        return Err(bad(C, format!("gap must be 0 to {} pt, not {gap}", po::SHAPE_BUILDER_MAX_GAP)));
+        return Err(bad(c, format!("gap must be 0 to {} pt, not {gap}", po::SHAPE_BUILDER_MAX_GAP)));
     }
-    let fill = paint_param(s, p, "fill", C)?.unwrap_or_else(|| s.paint.fill.clone());
-    let stroke = paint_param(s, p, "stroke", C)?.unwrap_or_else(|| s.paint.stroke.clone());
+    let fill = paint_param(s, p, "fill", c)?.unwrap_or_else(|| s.paint.fill.clone());
+    let stroke = paint_param(s, p, "stroke", c)?.unwrap_or_else(|| s.paint.stroke.clone());
     let look = s.new_art_look(fill, stroke, s.paint.stroke_width);
     let area = {
         let st = s.doc()?;

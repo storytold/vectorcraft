@@ -128,7 +128,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "type.createFont",
         "Create Font…",
         "",
-        "{} opens the font editor for character artboards. The editor previews text and exports TTF, OTF, WOFF, WOFF2, SVG and UFOZ files.",
+        "{} opens Create Font. Import outlines from TTF or OTF into a new drawing. With a drawing open, preview text or export character artboards as TTF, OTF, WOFF, WOFF2, SVG or UFOZ.",
     ),
     ("type.findFont", "Find Font…", "", "{} open the Find Font dialog (engine: text.fonts / text.replaceFont / select.font)"),
     (
@@ -587,7 +587,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "",
         "{group: \"snapping\"|\"anchors\"|\"toolOptions\"|\"objectOptions\"|\"imageOptions\"|\"fillStroke\"|\"opacity\"|\"graphicStyle\"|\"character\"|\"paragraph\"|\"verticalAlignment\"|\"alignDistribute\"|\"transform\"|\"artboardOptions\"|\"documentOptions\", visible?: bool} turn a group of the Control bar's options on (true), off (false) or toggle it (omitted), as the bar's panel menu does; a group that is off stays out of the bar even while its tool or object is selected, and one that is on shows only while the selection or the tool calls for it; every group starts on; kept with the workspace; another group or a `visible` that is not true or false is an error and changes nothing; returns {group, visible}",
     ),
-    ("window.toolbar", "Tools", "", "{}"),
+    (
+        "window.toolbar",
+        "Tools",
+        "",
+        "{} toggle the Tools panel; a strip hidden with it reopens if a current group starts with the strip's first tool",
+    ),
     (
         "window.toolbarColumns",
         "Toolbar: Single/Double Column",
@@ -598,7 +603,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "window.toolbarAdvanced",
         "Toolbar: Advanced / Basic",
         "",
-        "{advanced?: bool} give the Tools panel the Advanced toolbar (true) or the Basic one (false), as the All Tools drawer's menu does, which then edits the Tools panel's toolbar also when it was editing one made with New Toolbar; omitted, toggle between them; returns the new state",
+        "{advanced?: bool} give the Tools panel the Advanced toolbar (true) or the Basic one (false), as the All Tools drawer's menu does, which then edits the Tools panel's toolbar also when it was editing one made with New Toolbar; omitted, toggle between them; an open strip torn off the Tools panel whose group the new toolbar lacks closes; returns the new state",
     ),
     (
         "window.toolbarCompact",
@@ -610,7 +615,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "window.floatTools",
         "Float Tool Group",
         "",
-        "{tool: id, floating?: bool, toolbar?: name} float the toolbar group holding `tool` (in the current Basic or Advanced layout; with `toolbar`, in that toolbar made with New Toolbar) as its own strip of tool buttons (true), put it back in the toolbar (false) or toggle (omitted), as dragging or clicking a flyout's tear-off bar and the strip's × do; returns the new state",
+        "{tool: id, floating?: bool, toolbar?: name} float the toolbar group holding `tool` (in the current Basic or Advanced layout; with `toolbar`, in that toolbar made with New Toolbar) as its own strip of tool buttons (true), put it back in the toolbar (false) or toggle (omitted), as dragging or clicking a flyout's tear-off bar and the strip's × do; a new strip needs a group of several tools, and a strip that Edit Toolbar left open with one tool can still be put back; returns the new state",
     ),
     (
         "toolbar.show",
@@ -628,13 +633,13 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "toolbar.addTool",
         "Toolbar: Add Tool",
         "",
-        "{tool: id, slot?: n, place?: \"before\"|\"after\"|\"group\", toolbar?: name} put `tool` in the current (Basic or Advanced) toolbar (with `toolbar`, in that toolbar made with New Toolbar), moving it if it is there already: before (default) or after slot `slot` (0 = the first; omitted: at the end) in its own slot, or into that slot's group (its flyout), as dropping a tool from the Edit Toolbar drawer does; saved with the preferences; returns the toolbar's slots (lists of tool ids)",
+        "{tool: id, slot?: n, place?: \"before\"|\"after\"|\"group\", toolbar?: name} put `tool` in the current (Basic or Advanced) toolbar (with `toolbar`, in that toolbar made with New Toolbar), moving it if it is there already: before (default) or after slot `slot` (0 = the first; omitted: at the end) in its own slot, or into that slot's group (its flyout), as dropping a tool from the Edit Toolbar drawer does; saved with the preferences; a change closes each open strip torn off the toolbar whose group has gone; returns the toolbar's slots (lists of tool ids)",
     ),
     (
         "toolbar.removeTool",
         "Toolbar: Remove Tool",
         "",
-        "{tool: id, group?: bool, toolbar?: name} take `tool` (with `group`, its whole group) out of the current toolbar (with `toolbar`, out of that toolbar made with New Toolbar; one not in it stays out), as dragging it into the Edit Toolbar drawer does; returns the toolbar's slots",
+        "{tool: id, group?: bool, toolbar?: name} take `tool` (with `group`, its whole group) out of the current toolbar (with `toolbar`, out of that toolbar made with New Toolbar; one not in it stays out), as dragging it into the Edit Toolbar drawer does; a change closes each open strip torn off the toolbar whose group has gone; returns the toolbar's slots",
     ),
     (
         "toolbar.addCommand",
@@ -658,7 +663,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "toolbar.reset",
         "Toolbar: Reset",
         "",
-        "{toolbar?: name} put the current (Basic or Advanced) toolbar back as it ships, undoing Edit Toolbar's changes (with `toolbar`, make that toolbar made with New Toolbar blank again); returns its slots",
+        "{toolbar?: name} put the current (Basic or Advanced) toolbar back as it ships, undoing Edit Toolbar's changes (with `toolbar`, make that toolbar made with New Toolbar blank again); a change closes each open strip torn off the toolbar whose group has gone; returns its slots",
     ),
     (
         "window.toolbar.new",
@@ -670,7 +675,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "window.toolbar.custom",
         "Show Toolbar",
         "",
-        "{name: string, show?: bool} show (true), hide (false) or toggle (omitted) the toolbar made with New Toolbar called `name`, as its item under Window › Toolbars does (its title bar's × hides it); shown after Tab hid the toolbars, it shows alone and the others are turned off; returns the new state",
+        "{name: string, show?: bool} show (true), hide (false) or toggle (omitted) the toolbar made with New Toolbar called `name`, as its item under Window › Toolbars does (its title bar's × hides it); a strip hidden with it reopens if a current group of several tools starts with the strip's first tool; shown after Tab hid the toolbars, it shows alone and the others are turned off; returns the new state",
     ),
     (
         "window.toolbar.manage",
@@ -1076,6 +1081,36 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{command, label?, params?} open a parameter dialog for any command. A missing, empty, non-string or unknown command, a label that is neither a string nor null, or params that are neither an object nor null is an error, and no dialog opens. A null label or params is treated as omitted. A plug-in command that is not installed yet waits for the plug-ins still loading. With an active document, a plug-in command with parameters opens its own dialog (key plugin) when given no params or only ids. The dialog shows the manifest's fields at their defaults and the command's label. Without an active document, the request opens the generic parameter dialog for that plug-in command. Preview is available only for light commands that do not run in workers. Control confirmation waits for the plug-in command to finish and leaves the dialog open on an execution error. For commands other than edit.findReplace, params.__doc may be an unsigned document uid: the dialog previews and confirms only while that document is active, and OK after a document switch closes it without running the command. An invalid __doc is an error; omitting it keeps the existing behavior. For edit.findReplace it opens Find and Replace (listed last in ui.inspect's `dialogs`, with key null), which stays open: fields find, replace, matchCase, wholeWord, backwards, hiddenLayers, lockedLayers, and action (it also lists tab, more, goToKind, goToTarget and the read-only message), which ui.dialog.confirm runs: find (the next match, edit.findNext, shown in the dialog with its place among the matches), replace (the match found, edit.replaceMatch), replaceFind (both), replaceAll (edit.findReplace) or done (close). An action whose button the open tab does not show is refused: find runs on the Find and Replace tabs, replace, replaceFind and replaceAll on the Replace tab, done on every tab. After each one action is find again. Replace and Replace & Find change a match that find reached with the find text and options as they are now, and find one otherwise. The dialog opens on the last search, with the fields params gives in its place (a null field gives none; a field of the wrong type is an error, and ui.dialog.confirm then runs no action), and Edit › Find Next goes on from it in the same document while the dialog is closed",
     ),
     (
+        crate::panels::properties::quick_actions::ADD,
+        "Add to Quick Actions",
+        "",
+        "{command: id} add a button for `command` at the end of the Properties panel's Quick Actions for the kind of the selection (multiple, path, group, type, image, blend, symbol or other), as Add to Quick Actions in the panel's More Quick Actions menu does: a default Quick Action the user removed, or any built menu bar item a toolbar made with New Toolbar can hold, also one More Quick Actions leaves out, by the id toolbar.addCommand takes for it; the button of an item in a submenu shows the submenu's name before the item's (Slice: Make); kept in the preferences; a menu path or a command with params finds its menu bar item, as for toolbar.addCommand; nothing selected, an unknown command, one the Quick Actions or the Image Trace button show already, `select.globalEdit` (even when the Global Edit control is hidden), a default Quick Action this selection does not offer, or more than 64 commands for the kind is an error and leaves the Quick Actions arrangement unchanged → {kind, changed, actions: [{command, label}]}",
+    ),
+    (
+        crate::panels::properties::quick_actions::REMOVE,
+        "Remove from Quick Actions",
+        "",
+        "{command: id} take the button for `command` out of the Properties panel's Quick Actions for the kind of the selection, as Remove from Quick Actions in the button's context menu does; a default Quick Action stays out until ui.quickActions.add adds it again or ui.quickActions.reset; kept in the preferences; nothing selected, or a command the Quick Actions do not show, is an error and leaves the Quick Actions arrangement unchanged → {kind, changed, actions}",
+    ),
+    (
+        crate::panels::properties::quick_actions::MOVE,
+        "Move Quick Action",
+        "",
+        "{command: id, by: -1|1} swap the button for `command` with the previous (-1) or next (1) Quick Action shown for the selection, skipping hidden entries in the saved order. The order is saved in preferences. An empty selection, hidden or unknown button, invalid `by`, or move past either end is an error → {kind, changed, actions}",
+    ),
+    (
+        crate::panels::properties::quick_actions::RESET,
+        "Reset Quick Actions",
+        "",
+        "{kind?: multiple|path|group|type|image|blend|symbol|other} show the default Quick Actions again for `kind` (omitted or null: the kind of the selection), as Reset Quick Actions in the Properties panel menu does; an unknown kind, or no kind with nothing selected, is an error → {kind, reset} (`reset` is true if a saved arrangement for that kind was removed)",
+    ),
+    (
+        crate::panels::properties::quick_actions::LIST,
+        "List Quick Actions",
+        "",
+        "{} the Properties panel's Quick Actions for the selection and what its More Quick Actions menu lists: the default Quick Actions the selection offers that were removed, then every Object menu item, and Type menu item for a selection that holds type, that acts on the selection and is on in the menu bar, each command once (the Type menu's font lists and installed plug-ins' commands are left out); the Image Trace button of one image and the Embed and Unembed… buttons of several images stand before the Quick Actions, and the Global Edit controls stand after them. These fixed controls are left out of actions; nothing selected is an error → {kind, changed, actions: [{command, label}], more: [{command, label, shown, addable}]} (`addable` false for a command shown already or run by the Image Trace button a selected image shows, a default Quick Action this selection does not offer, or any command while the kind holds 64)",
+    ),
+    (
         "ui.recolorDialog",
         "Recolor Artwork…",
         "",
@@ -1199,7 +1234,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.colorPicker",
         "Color Picker…",
         "",
-        "{stroke?: bool (default: the active proxy), artboard?: index (the picker is for that artboard's background color instead), color?: \"#rrggbb\"|[r,g,b]|{c,m,y,k}|{gray} (default: the proxy's color, or the artboard's color, white when it has none)} open the Color Picker (fields: hex or color, channel, webOnly, swatches); RGB, HSB and hex values use the working RGB space; OK runs paint.setFill / paint.setStroke, or artboard.setProps {index, color} for an artboard; with no `color` given and the color left as it opened, OK keeps the paint with its swatch link, tint and color model. When the proxy shows a gradient, OK changes the active stop (or freeform point), updating only the default when the proxy shows the default for new art. Artboard preview and OK require the opening document to be active",
+        "{stroke?: bool (default: the active proxy), artboard?: index (the picker is for that artboard's background color instead), color?: \"#rrggbb\"|[r,g,b]|{c,m,y,k}|{gray} (default: the proxy's color, or the artboard's color, white when it has none)} open the Color Picker (fields: color, mode, webColors, swatches, library); RGB, HSB and hex values use the working RGB space; OK runs paint.setFill / paint.setStroke, or artboard.setProps {index, color} for an artboard; with no `color` given and the color left as it opened, OK keeps the paint with its swatch link, tint and color model. When the proxy shows a gradient, OK changes the active stop (or freeform point), updating only the default when the proxy shows the default for new art. Artboard preview and OK require the opening document to be active",
     ),
     (
         "ui.sampleScreenColor",
@@ -1718,7 +1753,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.pdfSummary.save",
         "Save Summary…",
         "",
-        "{path} write the Summary of the open Save PDF dialog (or PDF preset editor) to path as UTF-8 text without a byte order mark, with LF line endings, line for line as the Summary section shows it: Options and each option that differs from the preset (or the line saying none does), a blank line, then Warnings and each warning (or None.). The Summary the section last drew for the same fields, document, saved PDF and flattener presets, loaded color profiles and available fonts is used without computing the settings again. The web downloads the file under path's file name. The Summary section's Save Summary… button writes the same text to a file picked in a save panel that suggests `<document> PDF Summary.txt` in the document's folder. The dialog stays open and the document does not change. No such dialog open, a path that is missing, empty or not a string, a path outside the automation write roots and a failed document.pdfSettings are errors that write nothing; a failed write is an error → {path, bytes}",
+        "{path} write the Summary of the open Save PDF dialog (or PDF preset editor) to path as UTF-8 text without a byte order mark, with LF line endings, line for line as the Summary section shows it: Options and each option that differs from the preset (or the line saying none does), a blank line, then Warnings and each warning (or None.). The command reuses the last finished check when the fields, document, saved PDF and flattener presets, loaded color profiles, available fonts and file access (automation read roots) have not changed since. The command waits for a matching check still running in the background and runs its own check if there is no match. It checks again when fonts or color profiles arrive during the check, up to four checks in all, and then fails. Activating another drawing cancels the check. The dialog waits for the canceled check to end before starting another. A check canceled while it is writing pages, by this command, a changed option or a closed dialog, ends before the next one starts, so two checks never run at once. The web downloads the file under path's file name. The Summary section checks the artboards that OK would write: all of them, the range, or one page of the visible art's bounds with useArtboards: false (all the visible art when Export Selection opened the dialog). On the desktop the check runs in a background job, and Warnings lists \"Checking the document…\" until it ends. The web checks the document in line without a background job and shows the result on the next frame. Its Save Summary… button writes the same text, once the check ends, to a file picked in a save panel that suggests `<document> PDF Summary.txt` in the document's folder; the button writes nothing when a frame or an automation request leaves an option changed before the check ends (even when a later one restores it), when a command changes a saved PDF or flattener preset or activates another drawing before then, when the document then has other content than at the press, or when the check fails. The dialog stays open and the document does not change. No such dialog open, a path that is missing, empty or not a string, a path outside the automation write roots and a failed document.pdfSettings are errors that write nothing; a failed write is an error → {path, bytes}",
     ),
     (
         "file.exportAs",
@@ -2089,7 +2124,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "file.print",
         "Print…",
         "Cmd+P",
-        "{} open the Print dialog (listed last in ui.inspect's `dialogs`, with key null; fields: the print.setup settings, `preset` (setting it loads that print preset; Save Preset… saves them as one), `printer` (a print.printers name, PDF File, with which Print saves the job as a PDF, or PostScript File, with which it saves a PostScript file at the Graphics language level and data format), `section` and `sheet`; on desktop, installed printers appear once the background lookup has returned and the dialog has applied the list; ui.dialog.set accepts a named printer once it appears in the list; PDF File and PostScript File are available at once; `ppd.path` (a .ppd file; Browse picks one) makes General › Media list the PPD's page sizes (`ppd.pageSize`); Print keeps the settings with the document and prints, Done (`choice`: done, then ui.dialog.confirm) only keeps them); with params {preset? (a print preset's name: its settings instead of the document's), settings? (over the document's or the preset's), printer? (print.printers name; \"\" the default), paper? (the printer driver's paper keyword, such as Letter or CR80: the queue is asked for that paper as the job's media on macOS and Linux; on Windows, with file output, with directPdf, or anything but a keyword it is an error; the Print dialog sends the driver's keyword for the Size chosen), toFile?, path?, format?: pdf|postscript, level?, dataFormat?, flattenerPreset?, maxPages? (as engine file.print)} print without it: the print-ready PDF (engine file.print) goes to the printer, on macOS and Linux as one copy with the number of copies for the print queue to make (Windows and directPdf embed every copy) → {pages (every copy counted), printer, printed: true, copies?, collate? (given when the queue makes the copies), warnings}; with toFile, a path or no printing here (no print service) it is saved as a PDF at path (else a picked file, the web downloads it) → {path, pages, printed: false, warnings}; a PostScript file (format postscript, or a .ps path) is always saved that way; a job of more than maxPages pages is neither printed nor saved → {pages, format}",
+        "{} open the Print dialog (listed last in ui.inspect's `dialogs`, with key null; fields: the print.setup settings, `preset` (setting it loads that print preset; Save Preset… saves them as one), `printer` (a print.printers name, PDF File, with which Print saves the job as a PDF, or PostScript File, with which it saves a PostScript file at the Graphics language level and data format), `section` and `sheet`; on desktop, installed printers appear once the background lookup has returned and the dialog has applied the list; ui.dialog.set accepts a named printer once it appears in the list; PDF File and PostScript File are available at once; `ppd.path` (a .ppd file; Browse picks one) makes General › Media list the PPD's page sizes (`ppd.pageSize`); Print keeps the settings with the document and prints, Done (`choice`: done, then ui.dialog.confirm) only keeps them); with params {preset? (a print preset's name: its settings instead of the document's), settings? (over the document's or the preset's), printer? (print.printers name; \"\" the default), paper? (the printer driver's paper keyword, such as Letter or CR80: the queue is asked for that paper as the job's media on macOS and Linux; on Windows, with file output, with directPdf, or anything but a keyword it is an error; the Print dialog sends the driver's keyword for the Size chosen), toFile?, path?, format?: pdf|postscript, level?, dataFormat?, flattenerPreset?, maxPages? (as engine file.print)} print without it: the print-ready PDF (engine file.print) goes to the printer, on macOS and Linux as one copy with the number of copies for the print queue to make (Windows and directPdf embed every copy) → {pages (every copy counted), printer, printed: true, copies?, collate? (given when the queue makes the copies), warnings}; with toFile, a path or no printing here (no print service) it is saved as a PDF at path (else a picked file, the web downloads it) → {path, pages, printed: false, warnings}; PostScript output is saved to a file, and .ps paths default to PostScript when no format is given; a job of more than maxPages pages is neither printed nor saved → {pages, format}",
     ),
     (
         "print.printers",
@@ -2192,7 +2227,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.checkScript",
         "Check Script…",
         "",
-        "{path? | data? | dataBase64?, name?, includes?: true with a path} check a script written for the reference app without running it (script.check; with a path, the files its #include lines name are checked too) and show the report (listed last in ui.inspect's `dialogs`, with key null; fields `lines`, `notes` and `groups`); with a file the reply is script.check's result, and the report's Copy button copies the report as text; without a file pick one (the web opens the browser's file picker; File › Open of a .jsx, .jsxinc or .jsxbin file shows the report too)",
+        "{path? | data? | dataBase64?, name?, includes?: true with a path} check a script written for the reference app without running it (script.check; with a path, the files its #include lines name are checked too) and show the report (listed last in ui.inspect's `dialogs`, with key null; fields `lines`, `notes` and `groups`); with a file the reply is script.check's result, and the report's Copy button copies the report as text; without a file pick one (the web opens the browser's file picker; File › Open of a .js, .mjs, .jsx, .jsxinc or .jsxbin file shows the report too)",
     ),
     (
         "ui.perspectiveGridDialog",

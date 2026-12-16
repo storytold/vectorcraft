@@ -1943,7 +1943,7 @@ fn art_measured_again_takes_the_place_of_the_held() {
     let art = r.measured_fx_art(&d.symbol_boxes(), &n);
     let bytes = r.measured_bytes;
     // As if it had read something else then.
-    r.measured.insert(key, (n.clone(), art, Some(7)));
+    r.measured.insert(key, (n.clone(), art, Some(7), false));
     r.measured_fx_art(&d.symbol_boxes(), &n);
     assert_eq!((r.measured_bytes, r.measured.len()), (bytes, 1));
 }
@@ -2991,7 +2991,7 @@ fn cmyk_pans_keep_planes_in_phase_after_one_whole_raster_is_trimmed() {
         for image in &images {
             assert!(r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, image)), "a stationary frame keeps both source rasters");
         }
-        let e = r.pixel_fx.iter_mut().find(|((_, _, ink, _), _)| *ink == plane).unwrap().1;
+        let e = r.pixel_fx.iter_mut().find(|((_, _, ink, ..), _)| *ink == plane).unwrap().1;
         let (crop, copy, rel) = e.shown.take().unwrap();
         e.image = copy;
         e.k = 1.0;
@@ -5148,7 +5148,7 @@ fn rich_black_retry_keeps_source_coverage_and_symbol_budgets() {
     let view = Affine::translate((320.0, 200.0)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
     let mut r = Renderer::new();
     r.render(&d, 640, 400, view, &opts);
-    let e = r.pixel_fx.iter_mut().find(|((_, _, ink, _), _)| *ink == Ink::K).unwrap().1;
+    let e = r.pixel_fx.iter_mut().find(|((_, _, ink, ..), _)| *ink == Ink::K).unwrap().1;
     let (crop, copy, rel) = e.shown.take().unwrap();
     e.image = copy;
     e.k = 1.0;

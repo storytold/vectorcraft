@@ -186,7 +186,7 @@ color group selected alone in the Swatches panel; its `ui.dialog.confirm` runs `
 the dialog open; when another document is active, or the color group at the group's place in the list no longer has the
 name and swatches it opened with, the confirm closes the dialog and renames nothing.
 
-`engine.execute {command: "ui.colorPicker", params: {stroke?, color?}}` opens the Color Picker for the fill (or stroke) proxy. After `ui.dialog.set {field: "hex", value: "00FF00"}` (or `color`, `channel`, `webOnly`, `swatches`), `ui.dialog.confirm` applies the color through `paint.setFill` / `paint.setStroke`. When the proxy shows a gradient, `ui.dialog.confirm` changes the active stop (or freeform point), updating only the default when the proxy shows the default for new art.
+`engine.execute {command: "ui.colorPicker", params: {stroke?, color?}}` opens the Color Picker for the fill (or stroke) proxy. After `ui.dialog.set {field: "color", value: "#00FF00"}`, `ui.dialog.confirm` applies the color through `paint.setFill` / `paint.setStroke`. The other picker fields are `mode`, `webColors`, `swatches`, and `library`; `ui.inspect` reports their current values. `hex`, `channel`, and `webOnly` are not picker field names. When the proxy shows a gradient, `ui.dialog.confirm` changes the active stop (or freeform point), updating only the default when the proxy shows the default for new art.
 
 Sample Color from Screen: `ui.sampleScreenColor {stroke?, picker?}` shows the system's color sampler (macOS; Linux through the XDG desktop portal's [PickColor](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Screenshot.html); Windows; browsers with an EyeDropper) and returns `null` at once. When the person at the computer clicks a color anywhere on the screen, it runs `paint.setFill` (or `paint.setStroke`) with that color as one undo step, or with `picker: true` sets the open Color Picker's `color`; a cancel (Escape on macOS, Windows and in browsers) leaves the colors as they were. The sampled display sRGB color is converted into the working RGB space. `ui.inspect` reports `screenSampler: true` until the sampler answers. On Windows, the sampler copies every monitor when it is shown and covers them with that still copy under a crosshair: a left click picks the copied pixel, read as sRGB (the colors of HDR and wide-gamut displays are not converted), and Escape, a click of another mouse button or switching to another window cancels. A screen that can't be copied puts a message in the status bar and ends the wait. On Linux, a session without a portal that has PickColor, a portal that does not return from the call within 25 seconds (VectorCraft's own limit) or leaves the bus before it answers, and a portal that ends the request in another way each put a message in the status bar and end the wait, so the sampler can be shown again. A portal that returns from the call and then neither answers nor leaves the bus keeps the sampler open. Without a sampler (FreeBSD, DragonFly BSD, NetBSD, OpenBSD, other browsers) the call returns an error. To read a color from VectorCraft's own window without a person, call `ui.screenshot`.
 
@@ -521,7 +521,12 @@ Layers | Libraries (`false`). A panel in a collapsed column opens as a flyout fr
 Floating tool groups: dragging or clicking the tear-off bar down a tool group's flyout (or releasing the long press
 that opened it over the bar) floats the group as a strip of tool buttons, moved by the same bar and put back in the
 toolbar by the × at its top; `window.floatTools {tool, floating?}` does the same for the group of the current
-layout holding `tool` (omitted toggles; a tool alone in its slot is an error). While a group floats, the presses
+layout holding `tool` (omitting `floating` toggles). A new strip requires several tools. You can put back a strip
+that Edit Toolbar leaves open with one tool. Window › Tools hides the strips with the Tools panel and
+reopens each strip hidden with it if a group in the current layout starts with the strip's first tool, even
+when that tool is alone. Switching between the Basic and Advanced toolbars closes an open strip whose group the new
+toolbar does not have, and so does an Edit Toolbar edit or reset that changes the toolbar and leaves no group
+starting with the strip's first tool. While a group floats, the presses
 that open its flyout raise the strip instead. The strips (`ui.floating_flyouts` in `ui.inspect`: the group's tools
 and the strip's top-left corner) are saved with the preferences and in user workspaces; the built-in workspaces
 float none.
@@ -573,7 +578,8 @@ the command's name and shortcut, and a screen reader says the label and then the
 when it is the command's label or name. A longer label, a
 label that is not text or a button the toolbar does not have is an error and changes nothing. `toolbar.removeCommand`
 and `toolbar.reset` drop a button's label with it.
-`window.floatTools {tool, toolbar}` floats one of its groups, and a group torn off it shows and hides with it.
+`window.floatTools {tool, toolbar}` floats one of its groups. A strip hides with its toolbar and reopens if a group
+of several tools in the current layout starts with the strip's first tool.
 `window.toolbar.list` returns the toolbars (`ui.custom_toolbars` in `ui.inspect`: name, slots, commands, labels,
 shown flag, two-column flag, top-left corner, the groups torn off it, and `dock` and `dock_right` while docked or once
 docked).

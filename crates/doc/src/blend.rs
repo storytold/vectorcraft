@@ -450,6 +450,13 @@ fn lerp_angle(x: Option<&AngleProfile>, y: Option<&AngleProfile>, t: f64) -> Opt
 fn lerp_stroke(o: &mut StrokeLayer, x: &StrokeLayer, y: &StrokeLayer, t: f64) {
     let tf = t as f32;
     o.paint = lerp_paint(&x.paint, &y.paint, tf);
+    o.plate_source = if x.plate_source.is_some() || y.plate_source.is_some() {
+        let a = x.plate_source.as_deref().unwrap_or(&x.paint);
+        let b = y.plate_source.as_deref().unwrap_or(&y.paint);
+        Some(Box::new(lerp_paint(a, b, tf)))
+    } else {
+        None
+    };
     o.width = lerp_f64(x.width, y.width, t);
     o.opacity = lerp_f32(x.opacity, y.opacity, tf);
     o.miter_limit = lerp_f64(x.miter_limit, y.miter_limit, t);
@@ -502,6 +509,31 @@ pub fn lerp_appearance(a: &Appearance, b: &Appearance, t: f64) -> Appearance {
         }
     }
     out
+}
+
+#[cfg(test)]
+#[test]
+fn blend_retains_interpolated_brush_plate_paint() {
+    let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+    let magenta = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
+    let make = |paint, source: Option<Paint>| {
+        let mut style = StrokeLayer::new(paint, 1.0);
+        style.brush = Some("Pen".into());
+        style.plate_source = source.map(Box::new);
+        Appearance { items: vec![AppearanceItem::Stroke(style)], ..Default::default() }
+    };
+    let a = make(Paint::solid(Color::BLACK), Some(cyan.clone()));
+    let mut b = make(magenta.clone(), None);
+    let source_at = |a: &Appearance, b: &Appearance| lerp_appearance(a, b, 0.25).stroke().unwrap().plate_source.as_deref().cloned();
+    let expected = Some(lerp_paint(&cyan, &magenta, 0.25));
+    assert_eq!(source_at(&a, &b), expected, "an unretained endpoint supplies its paint");
+    b.stroke_mut().unwrap().plate_source = Some(Box::new(magenta.clone()));
+    b.set_fill(Paint::solid(Color::BLACK));
+    assert_eq!(source_at(&a, &b), expected, "the top stroke blends even when the stacks differ");
+    let ordinary = make(magenta, None);
+    assert!(source_at(&ordinary, &ordinary).is_none());
+    let unpaired = Appearance::default();
+    assert_eq!(source_at(&a, &unpaired).as_ref(), Some(&cyan));
 }
 
 // =====================================================================================
@@ -1596,7 +1628,7 @@ fn supplies_point_paint(shape: &Node) -> bool {
 /// steps draw, or the pair contributes nothing when that reach is zero. Pairs with neither object
 /// a point contribute nothing.
 pub(crate) fn point_pair_reach(a: &Arc<Node>, b: &Arc<Node>, symbols: Option<&crate::SymbolBoxes>) -> Option<Rect> {
-    point_pair_reach_with(a, b, symbols, 0.0).0
+    point_pair_reach_with(a, b, symbols, 0.0, &Node::geometric_bounds).0
 }
 
 /// How far a stroke interpolated between `x` and `y` by [`lerp_stroke`] can paint from its path,
@@ -1679,18 +1711,41 @@ fn never_paints(x: &StrokeLayer, y: &StrokeLayer) -> bool {
 /// Content whose reach misses the clipping masks' bounds contributes no padding.
 /// 0 when no pair has a point key.
 pub(crate) fn point_pair_pad(a: &Arc<Node>, b: &Arc<Node>, symbols: Option<&crate::SymbolBoxes>) -> f64 {
-    point_pair_reach_with(a, b, symbols, 0.0).1
+    point_pair_reach_with(a, b, symbols, 0.0, &Node::geometric_bounds).1
 }
 
-/// [`point_pair_reach`] for a pair whose enclosing paired groups' strokes reach `extra`, and the
+/// Combine measured keys, interpolated point strokes, and a spine in the same measuring frame.
+pub(crate) fn visual_bounds(
+    keys: &[Arc<Node>],
+    spine: Option<Rect>,
+    bounds: Option<Rect>,
+    symbols: Option<&crate::SymbolBoxes>,
+    measure: impl Fn(&Node) -> Option<Rect>,
+) -> Option<Rect> {
+    let mut outset = crate::live::max_outset(keys, symbols);
+    let bounds = keys.windows(2).fold(bounds, |acc, pair| {
+        let (reach, pad) = point_pair_reach_with(&pair[0], &pair[1], symbols, 0.0, &measure);
+        outset = outset.max(pad);
+        craft_geom::union_opt(acc, reach)
+    });
+    craft_geom::union_opt(bounds, spine.map(|r| r.inflate(outset, outset)))
+}
+
+/// For a pair whose enclosing paired groups' strokes reach `extra`, return the step bounds and the
 /// largest amount it grows a box by ([`point_pair_pad`]).
-fn point_pair_reach_with(a: &Arc<Node>, b: &Arc<Node>, symbols: Option<&crate::SymbolBoxes>, extra: f64) -> (Option<Rect>, f64) {
+fn point_pair_reach_with(
+    a: &Arc<Node>,
+    b: &Arc<Node>,
+    symbols: Option<&crate::SymbolBoxes>,
+    extra: f64,
+    measure: &impl Fn(&Node) -> Option<Rect>,
+) -> (Option<Rect>, f64) {
     match (&a.kind, &b.kind) {
         (NodeKind::Group { children: ca, clip: k1 }, NodeKind::Group { children: cb, clip: k2 }) if k1 == k2 && !(*k1 && ca.len() != cb.len()) => {
             let extra = extra + step_stroke_reach(&a.appearance, &b.appearance);
             let reach = |pairs: usize| {
                 ca.iter().zip(cb).skip(pairs).fold((None, 0.0f64), |(acc, pad), (x, y)| {
-                    let (r, p) = point_pair_reach_with(x, y, symbols, extra);
+                    let (r, p) = point_pair_reach_with(x, y, symbols, extra, measure);
                     (craft_geom::union_opt(acc, r), pad.max(p))
                 })
             };
@@ -1698,11 +1753,11 @@ fn point_pair_reach_with(a: &Arc<Node>, b: &Arc<Node>, symbols: Option<&crate::S
                 return reach(0);
             }
             let (Some(ma), Some(mb)) = (ca.first(), cb.first()) else { return (None, 0.0) };
-            let masks = craft_geom::union_opt(ma.geometric_bounds(), mb.geometric_bounds());
+            let masks = craft_geom::union_opt(measure(ma), measure(mb));
             let (content, content_pad) = reach(1);
             let content = content.zip(masks).map(|(r, m)| Rect::new(r.x0.max(m.x0), r.y0.max(m.y0), r.x1.min(m.x1), r.y1.min(m.y1)));
             let content = content.filter(|r| r.x0 <= r.x1 && r.y0 <= r.y1);
-            let (mask, mask_pad) = point_pair_reach_with(ma, mb, symbols, extra);
+            let (mask, mask_pad) = point_pair_reach_with(ma, mb, symbols, extra, measure);
             (craft_geom::union_opt(mask, content), content.map_or(mask_pad, |_| mask_pad.max(content_pad)))
         }
         _ => {
@@ -1716,19 +1771,19 @@ fn point_pair_reach_with(a: &Arc<Node>, b: &Arc<Node>, symbols: Option<&crate::S
                     own + crate::live::max_outset(&[a.clone(), b.clone()], symbols)
                 }
             };
-            let both = craft_geom::union_opt(a.geometric_bounds(), b.geometric_bounds());
+            let both = || craft_geom::union_opt(measure(a), measure(b));
             match (is_point_key(a), is_point_key(b)) {
                 (true, false) => {
                     let o = extra + reach(a, b);
-                    (both.map(|r| r.inflate(o, o)), o)
+                    (both().map(|r| r.inflate(o, o)), o)
                 }
                 (false, true) => {
                     let o = extra + reach(b, a);
-                    (both.map(|r| r.inflate(o, o)), o)
+                    (both().map(|r| r.inflate(o, o)), o)
                 }
                 (true, true) => {
                     let o = extra + step_stroke_reach(&a.appearance, &b.appearance);
-                    (both.filter(|_| o > 0.0).map(|r| r.inflate(o, o)), o)
+                    (both().filter(|_| o > 0.0).map(|r| r.inflate(o, o)), o)
                 }
                 (false, false) => (None, 0.0),
             }
@@ -1861,6 +1916,11 @@ impl Lerp {
             },
         };
         let (mut a, mut b) = (a.clone(), b.clone());
+        if matches!(shape, Shape::Other) {
+            // Fallback steps transform a key copy and draw it without its root mask.
+            a.extras_mut().mask = None;
+            b.extras_mut().mask = None;
+        }
         let mut heads_from = None;
         if let Shape::Path { pair, rules, members } = &mut shape {
             reorient_strokes(&mut a, pair.orient.0);
@@ -2021,7 +2081,6 @@ impl Lerp {
                 for c in n.children_mut().into_iter().flatten() {
                     zero_ids(Arc::make_mut(c));
                 }
-                n.extras_mut().mask = None;
                 n
             }
         };
@@ -3205,6 +3264,18 @@ pub fn blend_expand(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<Node> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fallback_blend_skips_transforms_of_discarded_root_masks() {
+        let path = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let mut a = Node::group(NodeId(1), vec![Arc::new(path(2))]);
+        let mut b = path(3);
+        for key in [&mut a, &mut b] {
+            key.extras_mut().mask = Some(Box::new(crate::OpacityMask::new(path(4), true)));
+        }
+        let lerp = Lerp::new(&a, &b, (None, None));
+        assert!([&lerp.a, &lerp.b].iter().all(|key| key.extras().mask.is_none()));
+    }
+
     #[test]
     fn blend_start_eligibility_keeps_indices_through_skipped_paths() {
         let path = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 10.0), Point::new(20.0, 0.0)], false));

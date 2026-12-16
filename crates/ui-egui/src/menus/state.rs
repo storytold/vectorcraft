@@ -376,7 +376,7 @@ fn ui_enabled(app: &VectorcraftApp, id: &str) -> bool {
         // Presentation Mode shows no panel.
         "window.panel" | "ui.threeDMaterials" => app.ui.screen_mode < 3,
         // Save is off for a clean document that already has its own file.
-        "file.save" => app.session.active().is_some_and(|d| d.path.is_none() || d.converted || d.is_dirty()),
+        "file.save" => app.session.active().is_some_and(|d| d.path.is_none() || d.converted || crate::unsaved::has_unsaved_changes(app, d)),
         "type.bold"
         | "type.italic"
         | "type.underline"
@@ -441,7 +441,7 @@ fn ui_enabled(app: &VectorcraftApp, id: &str) -> bool {
         "ui.importSvgFilter" => app.session.active().is_some(),
         crate::dialogs::save_pdf::SAVE_SUMMARY => crate::dialogs::save_pdf::summary_open(app),
         "ui.missingFontsDialog" => !cfg!(target_arch = "wasm32") && app.session.active().is_some(),
-        "ui.findFontsInFolder" | "type.createFont" => app.session.active().is_some(),
+        "ui.findFontsInFolder" => app.session.active().is_some(),
         "ui.swatchOptions" | "ui.newSwatch" | "ui.newColorGroup" | "ui.colorGroupOptions" => app.session.active().is_some(),
         "ui.graphicStyleOptions" | "ui.charStyleOptions" | "ui.paraStyleOptions" | "ui.newCharStyle" | "ui.newParaStyle" => {
             app.session.active().is_some()

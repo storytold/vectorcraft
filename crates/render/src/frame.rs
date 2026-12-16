@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use super::options::{AntiAlias, RenderOptions};
@@ -31,8 +32,9 @@ impl std::hash::Hasher for PtrHasher {
 
 pub(crate) type PtrMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<PtrHasher>>;
 
-/// Source node, effect slot, ink plane and whether its editor marks paint neutrally.
-pub(crate) type RasterKey = (usize, usize, Ink, bool);
+/// Source node, effect slot, ink plane, whether its editor marks paint neutrally and whether a
+/// transparent Bitmap effect around it paints its ink passes ([`Renderer::raster_key`]).
+pub(crate) type RasterKey = (usize, usize, Ink, bool, bool);
 
 /// The key of a cached stroke outline: ([`Renderer::stroke_owner`] of what owns the stroke, the
 /// stroke's place in it, width bits, tolerance level).
@@ -91,8 +93,9 @@ pub(crate) struct GeomEntry {
     pub(crate) stamp: u64,
 }
 
-/// A clipping path (kept alive so its address can't be reused) and the region it clips to.
-pub(crate) type ClipEntry = (Arc<Node>, Option<Arc<(BezPath, FillRule)>>);
+/// A clipping path (kept alive so its address can't be reused), the region it clips to, and whether
+/// a trimmed stroke fell back to keeping its lobes.
+pub(crate) type ClipEntry = (Arc<Node>, Option<Arc<(BezPath, FillRule)>>, bool);
 
 /// A clipping path (kept alive) and what it paints: its background, fills and strokes ([`Node::clip_paint`]).
 pub(crate) type ClipPaintEntry = (Arc<Node>, Option<Arc<Node>>, Option<Arc<Node>>, Option<Arc<Node>>);
@@ -100,8 +103,8 @@ pub(crate) type ClipPaintEntry = (Arc<Node>, Option<Arc<Node>>, Option<Arc<Node>
 /// An object with effects (kept alive), the art drawn for it ([`Renderer::fx_art`]), and, when that
 /// art can be made from evaluated live objects (`fx::evaluates_live`) or from type, symbol art or
 /// colors shaded through the color settings (`fx::reads_outside`), the inputs it was made with
-/// ([`live::Found`]).
-pub(crate) type FxArtEntry = (Arc<Node>, Arc<Node>, Option<live::Found>);
+/// ([`live::Found`]). The last field records a stroke lobe fallback.
+pub(crate) type FxArtEntry = (Arc<Node>, Arc<Node>, Option<live::Found>, bool);
 
 /// What symbol art placed by [`Renderer::placed_art`] or [`Renderer::sliced_art`] is kept under:
 /// the art's address, the bits of the transform's coefficients, whether strokes scale with it, and
@@ -141,11 +144,13 @@ pub(crate) struct TypeEdgeEntry {
     pub(crate) shift: kurbo::Vec2,
     /// The output pixel at the image's top-left corner.
     pub(crate) origin: (f64, f64),
+    /// Whether a trimmed stroke fell back to keeping its lobes while drawing these pixels.
+    pub(crate) lobe_fallback: bool,
     pub(crate) image: Arc<Pixmap>,
+    pub(crate) contour_fallbacks: usize,
 }
 
-/// How deep inline graphics nest (text in a symbol shown inline in text…) before they draw nothing.
-pub(crate) const MAX_INLINE_DEPTH: u32 = 4;
+pub(crate) use vectorcraft_doc::MAX_INLINE_DEPTH;
 
 /// Set once a missing inline symbol has been logged (it would log every frame otherwise).
 pub(crate) static MISSING_INLINE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -154,6 +159,9 @@ pub(crate) static MISSING_INLINE_LOGGED: std::sync::atomic::AtomicBool = std::sy
 pub struct FrameStats {
     pub drawn: usize,
     pub culled: usize,
+    /// Contour gradients drawn with their first stop when rasterization could not proceed.
+    /// A raster drawn at reduced resolution does not add to this count.
+    pub contour_fallbacks: usize,
     /// How many times the frame's symbol boxes measured symbol art ([`SymbolBoxes::art_measured`]):
     /// the art boxes of symbols and how far the effects in their art paint past it. Pattern tiles
     /// and placed documents measure with symbol boxes of their own, which are not counted.
@@ -218,6 +226,84 @@ impl super::Renderer {
     }
 }
 
+pub(crate) trait SourceNodes {
+    fn node(&self, id: crate::NodeId) -> Option<&Node>;
+}
+
+/// Source art of one placement, indexed in drawing order as far as its ink lookups reach.
+pub(crate) struct SourceArt<'a> {
+    root: Option<&'a Node>,
+    members: &'a [Arc<Node>],
+    preferred: Option<&'a dyn SourceNodes>,
+    cursor: RefCell<Option<SourceCursor<'a>>>,
+}
+
+struct SourceCursor<'a> {
+    nodes: HashMap<crate::NodeId, &'a Node>,
+    children: Vec<std::slice::Iter<'a, Arc<Node>>>,
+}
+
+impl<'a> SourceArt<'a> {
+    pub(crate) fn new(root: &'a Node) -> Self {
+        Self { root: Some(root), members: &[], preferred: None, cursor: RefCell::new(None) }
+    }
+
+    pub(crate) fn members(members: &'a [Arc<Node>]) -> Self {
+        Self { root: None, members, preferred: None, cursor: RefCell::new(None) }
+    }
+
+    /// An inline graphic uses its definition's paints after checking its containing placement.
+    pub(crate) fn inline(root: &'a Node, preferred: Option<&'a dyn SourceNodes>) -> Self {
+        Self { preferred, ..Self::new(root) }
+    }
+}
+
+impl SourceNodes for SourceArt<'_> {
+    fn node(&self, id: crate::NodeId) -> Option<&Node> {
+        if let Some(node) = self.preferred.and_then(|source| source.node(id)) {
+            return Some(node);
+        }
+        if let Some(root) = self.root.filter(|root| root.id == id) {
+            return Some(root);
+        }
+        let mut cursor = self.cursor.borrow_mut();
+        let cursor = cursor.get_or_insert_with(|| SourceCursor {
+            nodes: HashMap::new(),
+            children: vec![self.root.map_or(self.members, |root| root.children().map_or(&[], Vec::as_slice)).iter()],
+        });
+        if let Some(&node) = cursor.nodes.get(&id) {
+            return Some(node);
+        }
+        while let Some(siblings) = cursor.children.last_mut() {
+            let Some(child) = siblings.next() else {
+                cursor.children.pop();
+                continue;
+            };
+            #[cfg(test)]
+            SOURCE_NODES_READ.with(|reads| reads.set(reads.get() + 1));
+            cursor.nodes.entry(child.id).or_insert(child);
+            if let Some(children) = child.children() {
+                cursor.children.push(children.iter());
+            }
+            if child.id == id {
+                return Some(child);
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn source_nodes_read() -> usize {
+    SOURCE_NODES_READ.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static SOURCE_SYMBOLS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SOURCE_NODES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Frame<'a> {
     /// Drawing into a multithreaded context: vello filter layers must be rendered offscreen.
@@ -230,8 +316,9 @@ pub(crate) struct Frame<'a> {
     /// Set the flag if the incomplete paint would need a full render.
     pub(crate) patch: Option<&'a std::cell::Cell<bool>>,
     pub(crate) doc: &'a Document,
-    /// Original resources while drawing separated art. Opacity masks read these colors.
-    pub(crate) unseparated: Option<&'a Document>,
+    pub(crate) brush_plate: Option<&'a vectorcraft_doc::BrushPlate>,
+    /// Original resources and their shared symbol index while drawing separated art.
+    pub(crate) unseparated: Option<&'a SymbolBoxes<'a>>,
     /// `doc`'s symbol art boxes, which culling measures symbol instances by ([`SymbolBoxes::quick`]).
     pub(crate) symbols: &'a SymbolBoxes<'a>,
     pub(crate) view: Affine,
@@ -256,7 +343,7 @@ pub(crate) struct Frame<'a> {
     /// Reference paint, retaining an outer no-op boundary through nested groups.
     pub(crate) editor_reference: u8,
     /// Source paints after instance overrides, stain, and active color adjustments.
-    pub(crate) unseparated_art: Option<&'a Node>,
+    pub(crate) unseparated_art: Option<&'a dyn SourceNodes>,
     /// Set when an editor mark draws while tinting a solo plate.
     pub(crate) editor_marks: Option<&'a std::cell::Cell<bool>>,
     /// Track marks whose contribution depends on group blending.
@@ -266,7 +353,22 @@ pub(crate) struct Frame<'a> {
     pub(crate) editor_probe: Option<u8>,
 }
 
+#[cfg(test)]
+pub(crate) fn source_symbols_read() -> usize {
+    SOURCE_SYMBOLS_READ.with(std::cell::Cell::get)
+}
+
 impl Frame<'_> {
+    pub(crate) fn source_symbol(&self, name: &str) -> Option<&vectorcraft_doc::Symbol> {
+        let symbols = self.unseparated?;
+        #[cfg(test)]
+        let start = vectorcraft_doc::symbols_read();
+        let symbol = symbols.symbol(name);
+        #[cfg(test)]
+        SOURCE_SYMBOLS_READ.with(|reads| reads.set(reads.get() + 1 + vectorcraft_doc::symbols_read() - start));
+        symbol
+    }
+
     /// A cached raster can carry editor marks without calling their paint routines again.
     pub(crate) fn raster_neutral_marks(&self, node: &Node) -> bool {
         let missing_editor_marks = self.editor_marks.is_some_and(|marks| !marks.get());
@@ -315,16 +417,18 @@ impl Frame<'_> {
         use std::ops::ControlFlow;
         fn find(root: &Node, id: crate::NodeId) -> Option<&Node> {
             match root.try_walk(&mut |node| {
+                #[cfg(test)]
+                SOURCE_NODES_READ.with(|reads| reads.set(reads.get() + 1));
                 if node.id == id { ControlFlow::Break(node) } else { ControlFlow::Continue(()) }
             }) {
                 ControlFlow::Break(node) => Some(node),
                 ControlFlow::Continue(()) => None,
             }
         }
-        if let Some(node) = self.unseparated_art.and_then(|root| find(root, id)) {
+        if let Some(node) = self.unseparated_art.and_then(|art| art.node(id)) {
             return Some(node);
         }
-        let doc = self.unseparated?;
+        let doc = self.unseparated?.document();
         if let Some(node) = doc.node(id) {
             return Some(node);
         }

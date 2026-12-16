@@ -214,12 +214,11 @@ fn the_selection_size_is_the_transform_panels() {
     assert!(near(r["height"]["points"].as_f64().unwrap(), 36.0));
     assert_eq!(row(&r["width"], "inches")["text"], "1 in");
     assert_eq!(row(&r["height"], "picas")["text"], "3 p");
-    // A turned object keeps its own sides, as the Transform panel's W and H show them.
+    // A turned object is measured square to the page, as the Transform panel's W and H show it.
     s.execute("object.rotate", &json!({"angle": 30})).unwrap();
     let r = s.execute("addon.units.selectionSize", &json!({})).unwrap();
-    let b = s.transform_box(&s.doc().unwrap().selection.objects).unwrap();
-    assert!(near(r["width"]["points"].as_f64().unwrap(), b.rect.width()));
-    assert!(near(r["width"]["points"].as_f64().unwrap(), 72.0));
-    assert!(near(r["height"]["points"].as_f64().unwrap(), 36.0));
+    let (sin, cos) = 30f64.to_radians().sin_cos();
+    assert!(near(r["width"]["points"].as_f64().unwrap(), 72.0 * cos + 36.0 * sin));
+    assert!(near(r["height"]["points"].as_f64().unwrap(), 72.0 * sin + 36.0 * cos));
     assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "only the rotation is a step");
 }
