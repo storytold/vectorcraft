@@ -261,22 +261,28 @@ impl Writer<'_> {
         };
         let id = self.id_attr(n);
         let transform = self.matrix(self.xf * im.xf);
-        let outer = self.attrs(&css::transparency(n));
-        // A black-and-white one (a 1-bit image mask) keeps hard pixels too, as the renderer and
-        // PDF export draw it.
-        let sampling = if n.extras().pixelated || bilevel { " image-rendering=\"pixelated\"" } else { "" };
+        // The node's own Pixelated setting is written as it is. A black-and-white one (a 1-bit
+        // image mask) keeps hard pixels too, as the renderer and PDF export draw it
+        // ([`css::hard_pixels`]).
+        let pixelated = if n.extras().pixelated { " image-rendering=\"pixelated\"" } else { "" };
+        let hard = if bilevel && pixelated.is_empty() { css::hard_pixels(self.tiny()) } else { vec![] };
         self.note_color(&color, swatch);
         if self.tiny() || opaque {
+            let mut props = css::transparency(n);
+            props.extend(hard);
+            let outer = self.attrs(&props);
             if let Some(shared) = shared {
-                self.line(&format!("<use{id} transform=\"{transform}\"{outer}{sampling} xlink:href=\"#{shared}\"/>"));
+                self.line(&format!("<use{id} transform=\"{transform}\"{outer}{pixelated} xlink:href=\"#{shared}\"/>"));
             } else {
                 self.line(&format!(
-                    "<image{id} width=\"{}\" height=\"{}\" transform=\"{transform}\" preserveAspectRatio=\"none\"{outer}{sampling} xlink:href=\"{}\"/>",
+                    "<image{id} width=\"{}\" height=\"{}\" transform=\"{transform}\" preserveAspectRatio=\"none\"{outer}{pixelated} xlink:href=\"{}\"/>",
                     im.width, im.height, xml_escape(&href)
                 ));
             }
             return;
         }
+        let outer = self.attrs(&css::transparency(n));
+        let sampling = format!("{}{pixelated}", self.attrs(&hard));
         let mask = self.fresh_id("colorize-mask");
         let size = Rect::new(0.0, 0.0, f64::from(im.width), f64::from(im.height));
         let b = (self.xf * im.xf).transform_rect_bbox(size).inflate(1.0, 1.0);

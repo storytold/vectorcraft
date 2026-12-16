@@ -50,6 +50,19 @@ pub(crate) fn blend_css(b: BlendMode) -> &'static str {
     }
 }
 
+/// `image-rendering` for an image whose pixels stay hard at any scale: `crisp-edges` (CSS Images
+/// 3), after `optimizeSpeed` for viewers without it (SVG 1.1's own value, drawn with nearest
+/// sampling by resvg and read as `pixelated` by CSS Images). Not `pixelated`: at a scale that isn't
+/// a whole number, a viewer may smooth a `pixelated` image after scaling it up by a whole number,
+/// which adds partly covered pixels. SVG Tiny 1.2 has `optimizeSpeed` alone.
+pub(crate) fn hard_pixels(tiny: bool) -> Props {
+    let mut p = vec![("image-rendering", "optimizeSpeed".to_string())];
+    if !tiny {
+        p.push(("image-rendering", "crisp-edges".to_string()));
+    }
+    p
+}
+
 /// An object's opacity, blend mode and isolation, and `display: none` when it is hidden (written
 /// only when hidden objects are kept).
 pub(crate) fn transparency(n: &Node) -> Props {
