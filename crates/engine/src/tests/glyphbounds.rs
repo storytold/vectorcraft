@@ -533,6 +533,65 @@ fn optical_center_uses_bounds_for_unplaceable_art_brush() {
 }
 
 #[test]
+fn optical_center_uses_bounds_for_scatter_brush_art_without_bounds() {
+    use craft_geom::{PathData, Point};
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::Appearance;
+
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+    run(&mut s, "prefs.set", json!({"key": "alignOpticalCenters", "value": true}));
+    let art = Node::path(NodeId(0), PathData::new(vec![]), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let kind = BrushKind::Scatter(Scatter { art, ..Default::default() });
+    vectorcraft_brush::store(Arc::make_mut(&mut s.doc_mut().unwrap().doc), &[Brush { name: "Empty scatter".into(), kind }]);
+
+    let triangle = id(run(&mut s, "path.create", json!({"d": "M0 0 V90 L60 0 Z"})));
+    let node = node_mut(&mut s, triangle);
+    node.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+    node.appearance.stroke_mut().unwrap().brush = Some("Empty scatter".into());
+    run(&mut s, "object.align", json!({"horizontal": "center", "vertical": "center", "to": "artboard"}));
+
+    let bounds = em(&s, triangle);
+    assert!(bounds.center().distance(Point::new(300.0, 300.0)) < 1e-6, "{bounds:?}");
+}
+
+#[test]
+fn optical_center_uses_bounds_when_scatter_spacing_places_no_copy() {
+    use craft_geom::{Point, Rect, shapes};
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::Appearance;
+
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+    run(&mut s, "prefs.set", json!({"key": "alignOpticalCenters", "value": true}));
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let art = Node::path(NodeId(0), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let brush = |name: &str, spacing: f64| Brush {
+        name: name.into(),
+        kind: BrushKind::Scatter(Scatter { art: art.clone(), spacing: (spacing, spacing), ..Default::default() }),
+    };
+    // The first copy sits half a step along the path: 500 pt with a 10,000% spacing, past the end of
+    // the 258 pt outline, and 5 pt with 100%.
+    vectorcraft_brush::store(Arc::make_mut(&mut s.doc_mut().unwrap().doc), &[brush("Sparse", 10000.0), brush("Dense", 100.0)]);
+
+    let triangle = |s: &mut Session, brush: &str| {
+        let triangle = id(run(s, "path.create", json!({"d": "M0 0 V90 L60 0 Z"})));
+        let node = node_mut(s, triangle);
+        node.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+        node.appearance.stroke_mut().unwrap().brush = Some(brush.into());
+        run(s, "object.align", json!({"horizontal": "center", "vertical": "center", "to": "artboard"}));
+        em(s, triangle)
+    };
+
+    let sparse = triangle(&mut s, "Sparse");
+    assert!(sparse.center().distance(Point::new(300.0, 300.0)) < 1e-6, "{sparse:?}");
+    let dense = triangle(&mut s, "Dense");
+    assert!(dense.center().distance(Point::new(300.0, 300.0)) > 1.0, "{dense:?}");
+}
+
+#[test]
 fn optical_center_counts_brush_text_frame_paint() {
     use craft_geom::{Point, shapes};
     use vectorcraft_brush::{ArtBrush, Brush, BrushKind, PatternBrush, Scatter};

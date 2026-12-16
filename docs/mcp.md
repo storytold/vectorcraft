@@ -12884,7 +12884,8 @@ A closed stroke-only shape with a brush uses its enclosed area when the stroke d
 its bounds center when the stroke leaves no paint. Calligraphic and bristle brushes and unresolved
 brush names use the stroke paint, and art, scatter, and pattern brushes use their artwork's paint.
 A pattern whose tile draws nothing contributes no paint. Pattern brush corner tiles count only on paths
-where the brush places them.
+where the brush places them. A scatter brush contributes no paint when its artwork has no geometric
+bounds, or when its spacing puts the first copy past the end of a path without visible effects.
 
 When aligning to the selection, if at least one object has a usable outline, the target is the average of the
 object centers weighted by their outline area or fallback bounds area. If every object falls back to its bounds,

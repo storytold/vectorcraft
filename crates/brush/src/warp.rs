@@ -732,11 +732,30 @@ fn vary(rng: &mut Rng, (a, b): (f64, f64), mode: Variation, pen: PenAt) -> f64 {
     }
 }
 
+/// The width the renderer spaces scatter copies by: the artwork's width with its strokes, so at
+/// 100% spacing stroked copies touch instead of overlapping by the stroke.
+fn spacing_width(art: &Node, bounds: Rect) -> f64 {
+    art.visual_bounds().unwrap_or(bounds).width().max(1e-3)
+}
+
+/// The width the renderer spaces copies of the scatter brush's artwork by, or None when the
+/// artwork has no geometric bounds and the renderer places no copy.
+pub fn scatter_art_width(sc: &Scatter) -> Option<f64> {
+    sc.art.geometric_bounds().map(|b| spacing_width(&sc.art, b))
+}
+
+/// Returns whether [`scatter`] can place a copy on a track of `bp`, whatever its random values and
+/// pen input. The first copy sits half a step along a track, and no step is shorter than the one
+/// from the smallest size and spacing in the brush's ranges.
+pub(crate) fn scatter_can_place(sc: &Scatter, art_width: f64, bp: &BezPath, weight: f64) -> bool {
+    let low = |(a, b): (f64, f64)| a.min(b).max(1.0) / 100.0;
+    let step = art_width * (low(sc.size) * weight) * low(sc.spacing);
+    tracks(bp, TRACK_TOL).iter().any(|t| step / 2.0 <= t.len() + 1e-9)
+}
+
 pub(crate) fn scatter(sc: &Scatter, bp: &BezPath, weight: f64, stroke: &StrokeLayer, seed: u64) -> Vec<Node> {
     let Some(b) = sc.art.geometric_bounds() else { return vec![] };
-    // Copies are spaced by the width of the art with its strokes, so at 100% spacing stroked
-    // copies touch instead of overlapping by the stroke.
-    let aw = sc.art.visual_bounds().unwrap_or(b).width().max(1e-3);
+    let aw = spacing_width(&sc.art, b);
     let ah = b.height().max(1e-3);
     let mut rng = Rng::new(seed);
     let [size_mode, spacing_mode, scatter_mode, rotation_mode] = sc.modes();

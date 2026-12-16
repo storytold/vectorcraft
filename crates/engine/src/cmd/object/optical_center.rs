@@ -161,6 +161,8 @@ struct BrushArtCoverage {
     body: bool,
     outer_corner: bool,
     inner_corner: bool,
+    // The width a scatter brush spaces its copies by.
+    scatter_width: f64,
 }
 
 fn brush_draws(doc: &Document, node: &Node, stroke: &StrokeLayer, brushes: &BrushCoverage) -> bool {
@@ -173,9 +175,21 @@ fn brush_draws(doc: &Document, node: &Node, stroke: &StrokeLayer, brushes: &Brus
         Some(brush) if matches!(brush.kind, BrushKind::Calligraphic(_) | BrushKind::Bristle(_)) => paint_can_draw(doc, &stroke.paint, 0),
         Some(brush) => {
             let art = *brushes.art.borrow_mut().entry(Arc::as_ptr(brush)).or_insert_with(|| brush_definition_coverage(doc, &brush.kind));
+            if matches!(brush.kind, BrushKind::Scatter(_)) {
+                return art.body && scatter_places_copy(node, brush, art.scatter_width, stroke);
+            }
             art.body || ((art.outer_corner || art.inner_corner) && pattern_corners_draw(doc, node, art))
         }
     }
+}
+
+/// Returns false when a scatter brush's spacing places no copy along a path, whatever the
+/// brush's random values. Only a path without visible effects is checked: the renderer brushes the
+/// evaluated outline of other objects, and those count as placing a copy.
+fn scatter_places_copy(node: &Node, brush: &Brush, art_width: f64, stroke: &StrokeLayer) -> bool {
+    let NodeKind::Path { path, .. } = &node.kind else { return true };
+    let mut effects = node.appearance.effects.iter().chain(node.appearance.items.iter().flat_map(|item| item.effects()));
+    effects.any(|effect| effect.visible) || vectorcraft_brush::scatter_places_copy(brush, art_width, &path.to_bezpath(), stroke)
 }
 
 fn pattern_corners_draw(doc: &Document, node: &Node, art: BrushArtCoverage) -> bool {
@@ -195,7 +209,10 @@ fn brush_definition_coverage(doc: &Document, kind: &BrushKind) -> BrushArtCovera
     let stamped = |art: &Node| brush_art_can_draw(doc, art, BrushPlacement::Stamped, 0, 0);
     match kind {
         BrushKind::Art(brush) => BrushArtCoverage { body: vectorcraft_brush::art_brush_placeable(brush) && bent(&brush.art), ..Default::default() },
-        BrushKind::Scatter(brush) => BrushArtCoverage { body: stamped(&brush.art), ..Default::default() },
+        BrushKind::Scatter(brush) => {
+            let width = vectorcraft_brush::scatter_art_width(brush);
+            BrushArtCoverage { body: width.is_some() && stamped(&brush.art), scatter_width: width.unwrap_or_default(), ..Default::default() }
+        }
         BrushKind::Pattern(brush) => {
             if !vectorcraft_brush::pattern_side_placeable(brush) {
                 return BrushArtCoverage::default();
@@ -207,6 +224,7 @@ fn brush_definition_coverage(doc: &Document, kind: &BrushKind) -> BrushArtCovera
                 body: bent(&brush.side),
                 outer_corner: outer.unwrap_or(brush.outer_source.is_none() && inner == Some(true)),
                 inner_corner: inner.unwrap_or(brush.inner_source.is_none() && outer == Some(true)),
+                ..Default::default()
             }
         }
         BrushKind::Calligraphic(_) | BrushKind::Bristle(_) => BrushArtCoverage::default(),
