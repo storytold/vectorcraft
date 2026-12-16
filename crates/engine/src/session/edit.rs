@@ -25,6 +25,12 @@ pub(crate) enum EditValidation<'a> {
     },
 }
 
+/// One callback identifies an unselected object to check, and the other validates the edit.
+struct EditChecks<U, V> {
+    unselected: U,
+    validate: V,
+}
+
 #[cfg(test)]
 thread_local! {
     /// How many times [`Session::preview`] ran on this thread.
@@ -344,7 +350,17 @@ impl Session {
         to: &str,
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
     ) -> Result<T> {
-        self.revealing(|s| s.edit_unwatched(label, Some((from, to)), None, MeshEffect::None, f, |_| None, |_| Ok(()))).map(|(value, _, _)| value)
+        self.revealing(|s| {
+            s.edit_unwatched(
+                label,
+                Some((from, to)),
+                None,
+                MeshEffect::None,
+                f,
+                EditChecks { unselected: |_: &T| None, validate: |_: EditValidation<'_>| Ok(()) },
+            )
+        })
+        .map(|(value, _, _)| value)
     }
 
     /// Run `f` on a mutable copy of the active document. Outside an interaction this records one
@@ -360,7 +376,8 @@ impl Session {
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
         validate: impl Fn(EditValidation<'_>) -> Result<()>,
     ) -> Result<T> {
-        self.revealing(|s| s.edit_unwatched(label, None, None, MeshEffect::None, f, |_| None, validate)).map(|(value, _, _)| value)
+        self.revealing(|s| s.edit_unwatched(label, None, None, MeshEffect::None, f, EditChecks { unselected: |_: &T| None, validate }))
+            .map(|(value, _, _)| value)
     }
 
     /// Like an ordinary edit, also validating an edited but unselected object, identified by
@@ -371,7 +388,10 @@ impl Session {
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
         unselected: impl FnOnce(&T) -> Option<crate::NodeId>,
     ) -> Result<T> {
-        self.revealing(|s| s.edit_unwatched(label, None, None, MeshEffect::None, f, unselected, |_| Ok(()))).map(|(value, _, _)| value)
+        self.revealing(|s| {
+            s.edit_unwatched(label, None, None, MeshEffect::None, f, EditChecks { unselected, validate: |_: EditValidation<'_>| Ok(()) })
+        })
+        .map(|(value, _, _)| value)
     }
 
     /// Also report whether the passes after `f` ran snapped geometry or rounded a painted stroke.
@@ -381,7 +401,10 @@ impl Session {
         effect: MeshEffect<'_>,
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
     ) -> Result<(T, bool)> {
-        self.revealing(|s| s.edit_unwatched(label, None, None, effect, f, |_| None, |_| Ok(()))).map(|(value, _, snapped)| (value, snapped))
+        self.revealing(|s| {
+            s.edit_unwatched(label, None, None, effect, f, EditChecks { unselected: |_: &T| None, validate: |_: EditValidation<'_>| Ok(()) })
+        })
+        .map(|(value, _, snapped)| (value, snapped))
     }
 
     /// Create meshes and use the same conversion settings for Global Edit peers.
@@ -392,8 +415,17 @@ impl Session {
         requested: &[NodeId],
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
     ) -> Result<(T, Propagation)> {
-        self.revealing(|s| s.edit_unwatched(label, None, None, MeshEffect::Create { settings, requested }, f, |_| None, |_| Ok(())))
-            .map(|(value, spread, _)| (value, spread))
+        self.revealing(|s| {
+            s.edit_unwatched(
+                label,
+                None,
+                None,
+                MeshEffect::Create { settings, requested },
+                f,
+                EditChecks { unselected: |_: &T| None, validate: |_: EditValidation<'_>| Ok(()) },
+            )
+        })
+        .map(|(value, spread, _)| (value, spread))
     }
 
     /// Run an edit that expands a mesh or transforms the entire mesh or its expanded pieces.
@@ -441,7 +473,17 @@ impl Session {
         check_ids: &[NodeId],
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
     ) -> Result<T> {
-        self.revealing(|s| s.edit_unwatched(label, None, Some(check_ids), MeshEffect::None, f, |_| None, |_| Ok(()))).map(|(value, _, _)| value)
+        self.revealing(|s| {
+            s.edit_unwatched(
+                label,
+                None,
+                Some(check_ids),
+                MeshEffect::None,
+                f,
+                EditChecks { unselected: |_: &T| None, validate: |_: EditValidation<'_>| Ok(()) },
+            )
+        })
+        .map(|(value, _, _)| value)
     }
 
     /// Run the command `f` up to its first edit, which is not made: the error it is refused with
@@ -461,7 +503,6 @@ impl Session {
 
     /// `trimmed` is `Some` for an edit that trims the selection: Global Edit passes the change on
     /// from the selection `f` leaves only, and the listed objects are checked for in-range geometry.
-    #[allow(clippy::too_many_arguments)]
     fn edit_unwatched<T>(
         &mut self,
         label: &str,
@@ -469,8 +510,7 @@ impl Session {
         trimmed: Option<&[NodeId]>,
         mesh_effect: MeshEffect<'_>,
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
-        unselected: impl FnOnce(&T) -> Option<NodeId>,
-        validate: impl Fn(EditValidation<'_>) -> Result<()>,
+        EditChecks { unselected, validate }: EditChecks<impl FnOnce(&T) -> Option<NodeId>, impl Fn(EditValidation<'_>) -> Result<()>>,
     ) -> Result<(T, Propagation, bool)> {
         if self.script_running() {
             return Err(EngineError::Busy);
