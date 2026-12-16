@@ -5849,8 +5849,9 @@ fn a_word_a_later_frame_doesnt_show_isnt_its_type() {
     }
 }
 
-/// A word a later frame of a thread shows once takes one of the page's copies of it there: the
-/// page's second "TWO" in the frame is type with no text object, and is noted as left out.
+/// A word a later frame of a thread shows once takes one of the page's text objects that draw it
+/// there, not both: the page's second "TWO" in the frame, a text object of its own, is type with no
+/// text object in the layers, and is noted as left out, a loss.
 #[test]
 fn a_word_a_later_frame_shows_once_takes_one_of_the_pages_copies() {
     // The frames and story of `threaded_area_type_takes_the_pages_type_in_its_later_frames`: the
@@ -5862,10 +5863,13 @@ fn a_word_a_later_frame_shows_once_takes_one_of_the_pages_copies() {
     let doc =
         document_of(&frames, &[story("ONE\\rTWO\\r", &[0, 1], "/0 0", "/0 0 /1 14.0")]).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
     let art = native_with_text(&layer("Art", true, &(frame_object(0, 0) + &frame_object(0, 1))), &doc);
-    // The page draws "TWO" where the frame shows it, and again, small, under it in the frame.
+    // The page draws "TWO" where the frame shows it, and again, small, under it in the frame: two
+    // text objects, on lines apart.
     let page = "0 0 0 1 setcmykcolor /SourceSans3-Regular findfont 14 scalefont setfont 10 66 moveto (ONE) show 55 66 moveto (TWO) show \
                 /SourceSans3-Regular findfont 4 scalefont setfont 60 61 moveto (TWO) show";
     let r = import(&eps(page, &art)).unwrap();
+    // The layers are read: the note is from matching the page's type, not from coming in as the page.
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
     assert!(r.warnings.iter().any(|w| crate::is_loss(w) && w.contains("no text object in the layers")), "{:?}", r.warnings);
 }
 
