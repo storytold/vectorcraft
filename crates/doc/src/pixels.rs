@@ -55,6 +55,13 @@ fn rgba_within(bytes: &[u8], max: u64) -> Option<image::RgbaImage> {
     Some(crate::decode::decode_within(bytes, max).ok()??.0.into_rgba8())
 }
 
+/// [`rgba_within`] converted to sRGB from the gray or RGB ICC profile the file embeds
+/// ([`crate::source_icc::in_srgb`]): the colors the renderer draws.
+fn srgb_rgba_within(bytes: &[u8], max: u64) -> Option<image::RgbaImage> {
+    let (img, icc) = crate::decode::decode_within(bytes, max).ok()??;
+    Some(crate::source_icc::in_srgb(img, icc.as_deref()).into_rgba8())
+}
+
 /// An image file's stored size in pixels, read from its header by craft-image-codecs without
 /// decoding any pixels: PNG's IHDR, a JPEG's frame, a TIFF's first full-resolution page, a
 /// still or animated WebP's canvas, BMP's header ([`craft_image_codecs::probe_allocation_size`],
@@ -101,10 +108,11 @@ impl ImageBlob {
     }
 
     /// The image with `f` applied to each pixel's (straight) RGB, alpha kept and fully transparent
-    /// pixels left alone, re-encoded as PNG. `f` runs once per distinct colour. `None` when the
-    /// image can't be decoded or no pixel changed.
+    /// pixels left alone, re-encoded as PNG. `f` runs once per distinct colour. The colors are read
+    /// in sRGB, converted from the gray or RGB profile the file embeds ([`srgb_rgba_within`]), since
+    /// the new image carries no profile. `None` when the image can't be decoded or no pixel changed.
     pub fn map_rgb(&self, mut f: impl FnMut([u8; 3]) -> [u8; 3]) -> Option<ImageBlob> {
-        let mut img = rgba_within(&self.bytes, MAX_RASTER_ALLOC)?;
+        let mut img = srgb_rgba_within(&self.bytes, MAX_RASTER_ALLOC)?;
         let mut memo: HashMap<[u8; 3], [u8; 3]> = HashMap::new();
         let mut changed = false;
         for px in img.pixels_mut().filter(|p| p.0[3] > 0) {
@@ -147,7 +155,8 @@ impl ImageBlob {
                 None => recolor(),
             };
         }
-        let mut img = rgba_within(&self.bytes, MAX_RASTER_ALLOC)?;
+        // The new image carries no profile, so the colors are read as they are drawn.
+        let mut img = srgb_rgba_within(&self.bytes, MAX_RASTER_ALLOC)?;
         let mut memo = HashMap::new();
         let mut map = |px: &image::Rgba<u8>| {
             let rgb = [px.0[0], px.0[1], px.0[2]];
@@ -399,15 +408,19 @@ impl ImageBlob {
     /// image, where every pixel is transparent, or when the image can't be decoded. The last image
     /// decoded is kept for the next sample (the Eyedropper samples one image click after click).
     pub fn sample(&self, x: f64, y: f64, size: u32) -> Option<[u8; 4]> {
-        sample_pixels(&*self.decoded()?, x, y, size)
+        sample_pixels(&*self.decoded(false)?, x, y, size)
     }
 
     /// [`Self::sample`] at (`x`, `y`) in the pixel space of an image object of `object` (width,
     /// height) pixels, which the decoded pixels may not match (a linked image showing its preview).
     pub fn sample_object(&self, x: f64, y: f64, object: (u32, u32), size: u32) -> Option<[u8; 4]> {
-        let img = self.decoded()?;
-        let k = |n: u32, of: u32| n as f64 / of.max(1) as f64;
-        sample_pixels(&img, x * k(img.width(), object.0), y * k(img.height(), object.1), size)
+        sample_object_pixels(&*self.decoded(false)?, x, y, object, size)
+    }
+
+    /// Samples like [`Self::sample_object`], converting gray or RGB pixels to sRGB from their
+    /// embedded ICC profile before averaging.
+    pub fn sample_object_srgb(&self, x: f64, y: f64, object: (u32, u32), size: u32) -> Option<[u8; 4]> {
+        sample_object_pixels(&*self.decoded(true)?, x, y, object, size)
     }
 
     /// The colours of a `rows` × `cols` mesh laid over the image: `(rows + 1) * (cols + 1)` straight
@@ -420,7 +433,7 @@ impl ImageBlob {
         if rows == 0 || cols == 0 {
             return None;
         }
-        let img = self.decoded()?;
+        let img = self.decoded(false)?;
         let (w, h) = (img.width() as usize, img.height() as usize);
         if w == 0 || h == 0 {
             return None;
@@ -466,32 +479,39 @@ impl ImageBlob {
     /// Whether any pixel of the image is less than fully opaque. `false` when the image can't be
     /// decoded. The last image decoded is kept, as for [`Self::sample`].
     pub fn has_transparency(&self) -> bool {
-        self.decoded().is_some_and(|img| img.pixels().any(|p| p.0[3] < 255))
+        self.decoded(false).is_some_and(|img| img.pixels().any(|p| p.0[3] < 255))
     }
 
     /// The alpha of each pixel, row by row from the top: the width, the height and one byte a
     /// pixel. `None` when the image can't be decoded. The last image decoded is kept, as for
     /// [`Self::sample`].
     pub fn alpha(&self) -> Option<(u32, u32, Vec<u8>)> {
-        let img = self.decoded()?;
+        let img = self.decoded(false)?;
         Some((img.width(), img.height(), img.pixels().map(|p| p.0[3]).collect()))
     }
 
     /// The decoded pixels (the last image decoded is kept for the next sample).
-    fn decoded(&self) -> Option<Arc<image::RgbaImage>> {
+    fn decoded(&self, srgb: bool) -> Option<Arc<image::RgbaImage>> {
+        type CachedPixels = ((String, bool), Arc<image::RgbaImage>);
         thread_local! {
-            static LAST: std::cell::RefCell<Option<(String, Arc<image::RgbaImage>)>> = const { std::cell::RefCell::new(None) };
+            static LAST: std::cell::RefCell<Option<CachedPixels>> = const { std::cell::RefCell::new(None) };
         }
-        let key = self.content_key();
+        let key = (self.content_key(), srgb);
         LAST.with_borrow_mut(|last| match last {
             Some((k, img)) if *k == key => Some(img.clone()),
             _ => {
-                let img = Arc::new(rgba_within(&self.bytes, MAX_RASTER_ALLOC)?);
+                let read = if srgb { srgb_rgba_within } else { rgba_within };
+                let img = Arc::new(read(&self.bytes, MAX_RASTER_ALLOC)?);
                 *last = Some((key, img.clone()));
                 Some(img)
             }
         })
     }
+}
+
+fn sample_object_pixels(img: &image::RgbaImage, x: f64, y: f64, object: (u32, u32), size: u32) -> Option<[u8; 4]> {
+    let scale = |n: u32, of: u32| f64::from(n) / f64::from(of.max(1));
+    sample_pixels(img, x * scale(img.width(), object.0), y * scale(img.height(), object.1), size)
 }
 
 /// [`ImageBlob::sample`] of decoded pixels `img`.
@@ -742,6 +762,38 @@ mod tests {
         assert_ne!(tagged_rgb, working_rgb, "the embedded profile changes how its inks display");
         let changed = tagged.map_colors(true, |c| c.invert_keep_model()).unwrap();
         assert_eq!(changed.cmyk_icc_profile().as_deref(), Some(profile.as_ref()));
+    }
+
+    /// Recoloring an RGB image that embeds an RGB profile (Edit Colors, and baked color
+    /// adjustments) reads its colors in sRGB, converted from that profile, so the pixels the map
+    /// leaves alone keep the color they are drawn in when the new image, which carries no profile,
+    /// replaces it.
+    #[test]
+    fn recoloring_reads_a_tagged_rgb_image_in_srgb() {
+        let wide = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap().to_vec();
+        let px = [200u8, 60, 40, 10, 200, 30].to_vec();
+        let img = craft_image_codecs::Image::from_u8(2, 1, craft_image_codecs::ChannelLayout::Rgb, px).unwrap().with_icc(Some(wide.clone()));
+        let opts = craft_image_codecs::EncodeOptions { embed_icc: true, ..Default::default() };
+        let blob = ImageBlob::png(craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &opts).unwrap());
+        let p = cms::IccProfile::from_bytes(None, &wide).unwrap();
+        let shown = |rgb: [u8; 3]| {
+            let v = p.to_srgb(&rgb.map(|c| f32::from(c) / 255.0), cms::Intent::RelativeColorimetric).unwrap();
+            v.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8)
+        };
+        let (kept, green) = (shown([200, 60, 40]), shown([10, 200, 30]));
+        assert!(kept.iter().zip([200u8, 60, 40]).any(|(a, b)| a.abs_diff(b) > 8), "the profile moves the color");
+        // Only the green pixel turns black.
+        let mapped = blob.map_colors(false, |c| if c.to_rgba8(1.0)[1] > 150 { Color::rgb8(0, 0, 0) } else { c }).expect("a pixel changed");
+        let got = pixels(&mapped);
+        assert_eq!(got.len(), 2);
+        assert!(got[0][..3].iter().zip(kept).all(|(a, b)| a.abs_diff(b) <= 1), "untouched pixel {:?}, shown as {kept:?}", got[0]);
+        assert_eq!(got[1][..3], [0, 0, 0], "the mapped pixel (shown as {green:?})");
+        // Baked color adjustments (map_rgb) read the image the same way.
+        let mapped = blob.map_rgb(|rgb| if rgb[1] > 150 { [0, 0, 0] } else { rgb }).expect("a pixel changed");
+        let got = pixels(&mapped);
+        assert_eq!(got.len(), 2);
+        assert!(got[0][..3].iter().zip(kept).all(|(a, b)| a.abs_diff(b) <= 1), "map_rgb untouched pixel {:?}, shown as {kept:?}", got[0]);
+        assert_eq!(got[1][..3], [0, 0, 0], "map_rgb mapped pixel");
     }
 
     /// An uncompressed 1-bit TIFF, BlackIsZero, of `w` × `h` pixels: `rows` holds each row's bits,

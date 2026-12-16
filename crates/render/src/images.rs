@@ -418,14 +418,14 @@ pub fn image_cache_bytes() -> usize {
     store().bytes()
 }
 
-/// Keep `img`, the decoded pixels of `blob`, in the store as a renderer keeps the pixels it
-/// decodes, so the first render that draws `blob` uses them instead of decoding it. Returns whether
-/// `img` was kept or the store already held `blob`'s pixels. It returns false, without looking at
-/// the store, for a CMYK image and for pixels a renderer would refuse to decode: more than the
-/// decode allowance as RGBA, or more than fits beside the pixels being drawn now. The store then
-/// drops the least recently used entries beyond its budget, as it does whenever a renderer adds
-/// pixels, and returns false when that leaves `img` out: pixels larger than the budget are never
-/// kept.
+/// Keep `img`, the decoded pixels of `blob` in sRGB (as [`ImageBlob::checked_with_pixels`] gives
+/// them), in the store as a renderer keeps the pixels it decodes, so the first render that draws
+/// `blob` uses them instead of decoding it. Returns whether `img` was kept or the store already held
+/// `blob`'s pixels. It returns false, without looking at the store, for a CMYK image and for pixels
+/// a renderer would refuse to decode: more than the decode allowance as RGBA, or more than fits
+/// beside the pixels being drawn now. The store then drops the least recently used entries beyond
+/// its budget, as it does whenever a renderer adds pixels, and returns false when that leaves `img`
+/// out: pixels larger than the budget are never kept.
 pub fn keep_decoded_image(blob: &ImageBlob, img: image::DynamicImage) -> bool {
     let (key, lut, _) = crate::blobs::blob_key(blob);
     if lut.is_some() || !crate::paint::within_allowance(img.width(), img.height()) {
