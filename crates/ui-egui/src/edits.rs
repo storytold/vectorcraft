@@ -179,14 +179,10 @@ pub(crate) fn apply_number(app: &mut VectorcraftApp, edit: &EditResponse<Option<
 /// Applies one event of a number field's edit, as [`apply_number`] does. A cancel clears its settled preview record
 /// even when the gesture no longer owns a preview.
 pub(crate) fn apply_number_event(app: &mut VectorcraftApp, event: &EditEvent<Option<f64>>, apply: &mut impl FnMut(&mut VectorcraftApp, f64, Live)) {
-    let owned = owns_preview(app, event);
-    if let EditEvent::Cancel { id, .. } = event
-        && !owned
-    {
-        app.edit_previews.remove(id);
-        app.settled_previews.remove(id);
+    if discard_unowned_cancel(app, event) {
         return;
     }
+    let owned = owns_preview(app, event);
     apply_event(app, event, &EditPath::Preview, &mut |app, value: &Option<f64>, phase| match *value {
         Some(value) => apply(app, value, phase),
         None if owned => {
@@ -197,6 +193,18 @@ pub(crate) fn apply_number_event(app: &mut VectorcraftApp, event: &EditEvent<Opt
         }
         None => {}
     });
+}
+
+/// Whether `event` is a cancel whose gesture no longer owns the preview in progress. For one, it clears the gesture's
+/// preview records, and the caller leaves that preview running.
+pub(crate) fn discard_unowned_cancel<V>(app: &mut VectorcraftApp, event: &EditEvent<V>) -> bool {
+    let EditEvent::Cancel { id, .. } = event else { return false };
+    if owns_preview(app, event) {
+        return false;
+    }
+    app.edit_previews.remove(id);
+    app.settled_previews.remove(id);
+    true
 }
 
 /// Whether the gesture of `event` opened the preview in progress and still owns it.

@@ -84,8 +84,15 @@ impl Document {
             guide_cache: _,
             inline_cycles: _,
             mounted_art: _,
+            prepared_placed: _,
+            placed_preview_keys: _,
+            placed_preview_read_limit: _,
+            image_preview_read_limit: _,
+            placed_reads: _,
+            brush_plate,
         } = self;
-        *version == other.version
+        *brush_plate == other.brush_plate
+            && *version == other.version
             && *title == other.title
             && *template == other.template
             && *units == other.units
@@ -277,6 +284,12 @@ impl Document {
             guide_cache: Default::default(),
             inline_cycles: Default::default(),
             mounted_art: vec![],
+            prepared_placed: Default::default(),
+            placed_preview_keys: Default::default(),
+            placed_preview_read_limit: Default::default(),
+            image_preview_read_limit: Default::default(),
+            placed_reads: Default::default(),
+            brush_plate: None,
         };
         let id = d.alloc_id();
         d.layers.push(Arc::new(Node::layer(id, "Layer 1", LayerColor::Preset(0))));

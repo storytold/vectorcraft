@@ -466,6 +466,7 @@ fn render_inside_marked(
     (mark_undecoded_images, smooth_images): Images,
 ) -> Option<crate::Rendered> {
     let _inside = Inside::enter();
+    let _reads = doc.use_prepared_placed_reads();
     // The file's own composite fonts, and none of a document drawn on this thread meanwhile.
     let _lent = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&doc.composite_fonts);
     let opts = crate::RenderOptions { mark_undecoded_images, smooth_images, ..Default::default() };
@@ -672,12 +673,43 @@ pub(crate) fn failed_for(key: &str) -> bool {
 /// [`vectorcraft_doc::placed_document::read_cached`]: from its bytes stored, read again already,
 /// or (inside another placed document, while not too deep) read again now.
 fn read_placed(p: &PlacedDocument, blob: &ImageBlob) -> Option<Arc<vectorcraft_doc::placed_document::ReadDocument>> {
-    let full = match depth() {
+    read_placed_at_depth(p, blob, depth())
+}
+
+fn read_placed_at_depth(p: &PlacedDocument, blob: &ImageBlob, depth: usize) -> Option<Arc<vectorcraft_doc::placed_document::ReadDocument>> {
+    let full = match depth {
         0 => vectorcraft_doc::placed_document::full_bytes_cached(p, blob),
         d if d < MAX_DEPTH => vectorcraft_doc::placed_document::full_bytes(p, blob),
         _ => None,
     };
     full.and_then(|bytes| vectorcraft_doc::placed_document::read(p, &bytes))
+}
+
+/// The art selected for exact bitmap drawing of a placement.
+pub enum ExactPlacedArt {
+    Document { read: Arc<vectorcraft_doc::placed_document::ReadDocument>, saved_preview: bool },
+    Preview(Box<vectorcraft_doc::ImageObject>),
+}
+
+/// Resolve the art that exact bitmap drawing uses, including saved previews.
+pub fn exact_placed_art(p: &PlacedDocument, blob: &ImageBlob, depth: usize) -> Option<ExactPlacedArt> {
+    placed_art(p, blob, depth, || None)
+}
+
+fn placed_art(
+    p: &PlacedDocument,
+    blob: &ImageBlob,
+    depth: usize,
+    read_again: impl FnOnce() -> Option<Arc<vectorcraft_doc::placed_document::ReadDocument>>,
+) -> Option<ExactPlacedArt> {
+    if let Some(read) = read_placed_at_depth(p, blob, depth).or_else(read_again) {
+        return Some(ExactPlacedArt::Document { read, saved_preview: false });
+    }
+    if blob.is_proxy() {
+        p.preview_image(&blob.bytes).map(|im| ExactPlacedArt::Preview(Box::new(im)))
+    } else {
+        vectorcraft_doc::placed_document::read_saved_preview(p, blob).map(|read| ExactPlacedArt::Document { read, saved_preview: true })
+    }
 }
 
 /// The mean scale of `a`.
@@ -687,7 +719,12 @@ fn mean_scale(a: Affine) -> f64 {
 
 /// Whether frame `f` allows placed documents to draw from progressive bitmaps.
 pub(crate) fn progressive_bitmaps(f: &Frame) -> bool {
-    f.opts.progressive_placed && f.ink == Ink::Display && !f.opts.outline && f.opts.proof.is_none() && !f.opts.overprint_preview
+    f.brush_plate.is_none()
+        && f.opts.progressive_placed
+        && f.ink == Ink::Display
+        && !f.opts.outline
+        && f.opts.proof.is_none()
+        && !f.opts.overprint_preview
 }
 
 /// Whether frame `f` is a draft ([`crate::RenderOptions::three_d_draft`]) that can draw placed
@@ -758,7 +795,8 @@ impl Renderer {
         if !f.opts.three_d_draft && depth() == 0 {
             forget_unread(p);
         }
-        if progressive_bitmaps(f) && depth() == 0 && !draft_changes(f, p) && self.draw_placed_bitmap(ctx, f, p) {
+        let mounted = f.doc.mounted_placement(p);
+        if mounted.is_none() && progressive_bitmaps(f) && depth() == 0 && !draft_changes(f, p) && self.draw_placed_bitmap(ctx, f, p) {
             return;
         }
         let Some(blob) = f.doc.images.get(&p.key) else { return };
@@ -774,14 +812,14 @@ impl Renderer {
             }
             bytes.and_then(|b| vectorcraft_doc::placed_document::read(p, &b))
         };
-        let Some(e) = read_placed(p, blob).or_else(read_again) else {
-            // Only the preview: drawn scaled into the box.
-            if blob.is_proxy()
-                && let Some(im) = p.preview_image(&blob.bytes)
-            {
-                self.draw_image(ctx, f, &im, None);
+        let e = if let Some(read) = mounted {
+            read.clone()
+        } else {
+            match placed_art(p, blob, depth(), read_again) {
+                Some(ExactPlacedArt::Document { read, .. }) => read,
+                Some(ExactPlacedArt::Preview(im)) => return self.draw_image(ctx, f, &im, None),
+                None => return,
             }
-            return;
         };
         let Some(m) = p.art_xf(e.frame) else { return };
         let k = mean_scale(m);
@@ -790,6 +828,7 @@ impl Renderer {
         }
         // The art in its own coordinates, with its own resources (its composite fonts included, and
         // none of the host document's).
+        let _reads = e.doc.use_prepared_placed_reads();
         let _lent = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&e.doc.composite_fonts);
         let mut proof_doc = None;
         let mut source = None;

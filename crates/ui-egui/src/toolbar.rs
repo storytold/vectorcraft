@@ -100,12 +100,16 @@ pub(crate) fn set_shown(app: &mut VectorcraftApp, on: bool) {
     }
 }
 
-/// The strips torn off the rail `owner` hide with it, and those come back when it shows again.
+/// The strips torn off the rail `owner` hide with it and reopen if their groups still qualify.
 pub(crate) fn strips_follow(app: &mut VectorcraftApp, owner: &Owner, shown: bool) {
     let rail = owner.panel();
     if shown {
-        for strip in app.ui.strips_hidden_with.remove(&rail).unwrap_or_default() {
-            // A strip whose group has gone meanwhile stays closed.
+        let hidden = app.ui.strips_hidden_with.remove(&rail).unwrap_or_default();
+        let held = held_strips(app, owner);
+        for strip in hidden.into_iter().filter(|strip| held.contains(strip)) {
+            if crate::panel_docking::layout_of(&app.ui).contains(&strip) {
+                continue;
+            }
             app.run("window.panel.dock", json!({ "panel": strip })).ok();
         }
         return;
@@ -125,6 +129,50 @@ pub(crate) fn strips_follow(app: &mut VectorcraftApp, owner: &Owner, shown: bool
     }
 }
 
+/// Whether a strip torn off `owner` can show `group`: any group of the Tools panel, since Edit Toolbar leaves a strip
+/// cut to one tool open, and a group of several tools of a toolbar made with New Toolbar.
+fn holds_strip(owner: &Owner, group: &[&'static str]) -> bool {
+    !matches!(owner, Owner::Toolbar(_)) || group.len() > 1
+}
+
+/// The strips of `owner` whose groups are in its toolbar now ([`holds_strip`]), open or not.
+fn held_strips(app: &VectorcraftApp, owner: &Owner) -> Vec<String> {
+    groups_of(app, owner).iter().filter(|g| holds_strip(owner, g)).filter_map(|g| g.first()).map(|first| strip_id(owner, first)).collect()
+}
+
+/// The strips torn off `owner` that are open in the layout, including those whose group has gone.
+pub(crate) fn open_strips(app: &VectorcraftApp, owner: &Owner) -> Vec<String> {
+    let prefix = strip_id(owner, "");
+    crate::panel_docking::layout_of(&app.ui).panels().into_iter().filter(|p| p.starts_with(&prefix)).cloned().collect()
+}
+
+/// Close the open strips torn off `owner` whose group its toolbar no longer has ([`held_strips`]): such a strip would
+/// draw no tools.
+pub(crate) fn close_gone_strips(app: &mut VectorcraftApp, owner: &Owner) {
+    let held = held_strips(app, owner);
+    let ctx = app.ui_ctx.clone();
+    let mut count = 0;
+    for strip in open_strips(app, owner).into_iter().filter(|strip| !held.contains(strip)) {
+        if let Ok(closed) = crate::panel_docking::apply(app, ctx.as_ref(), vec![Action::close(strip.clone())]) {
+            if closed.is_empty() {
+                app.dock_rt.pending_strip_closures.push(strip);
+            }
+            count += closed.len();
+        }
+    }
+    announce_closed_strips(app, count);
+}
+
+/// Report in the status bar, a live region, that `count` strips closed because their group has gone; with none it
+/// reports nothing. The status keeps the English text, which the status bar translates when it shows it.
+pub(crate) fn announce_closed_strips(app: &mut VectorcraftApp, count: usize) {
+    match count {
+        0 => {}
+        1 => app.status("Closed a tool strip whose group is no longer in the toolbar."),
+        _ => app.status("Closed tool strips whose groups are no longer in the toolbar."),
+    }
+}
+
 /// The Basic toolbar: (category, slots); each slot is a flyout group (first = default).
 pub const BASIC: &[(&str, &[&[&str]])] = &[
     (
@@ -135,15 +183,15 @@ pub const BASIC: &[(&str, &[&[&str]])] = &[
         "Shapes",
         &[
             &["rectangle", "roundedRectangle", "star", "lineSegment", "arc", "threePointArc", "spiral", "rectangularGrid", "polarGrid", "flare"],
-            &["ellipse", "circle", "curvatureCircle"],
+            &["ellipse"],
+            &["circle", "curvatureCircle"],
             &["polygon"],
-            &["shaper"],
         ],
     ),
     (
         "Draw",
         &[
-            &["pencil", "smooth", "pathEraser", "join"],
+            &["pencil", "shaper", "smooth", "pathEraser", "join"],
             &["eraser", "scissors", "knife", "trimAtCrossings", "mirrorCut", "lineCut", "rectCut"],
             &["paintbrush", "blobBrush"],
             &["pen", "addAnchor", "deleteAnchor", "anchorPoint", "quickPen", "smartPen"],
@@ -185,17 +233,32 @@ pub(crate) fn slots(app: &VectorcraftApp) -> Vec<(Option<&'static str>, Vec<&'st
 }
 
 /// The slot a group of tools is in the rail's last-used memory: the index of its first tool in the
-/// catalog, which stays put while the user edits the toolbar.
-pub(crate) fn slot_id(first: &str) -> SlotId {
+/// catalog, which stays put while the user edits the toolbar. The Circle tool's group counts as
+/// coming right after the Ellipse tool, where its tools were before they had a group of their own,
+/// so that saved slots keep their tools. `None` for an id that names no tool.
+pub(crate) fn saved_slot_id(first: &str) -> Option<SlotId> {
     static IDS: std::sync::OnceLock<std::collections::HashMap<&'static str, SlotId>> = std::sync::OnceLock::new();
     let ids = IDS.get_or_init(|| {
+        let circles = vectorcraft_tools::catalog::group_of(vectorcraft_tools::circle::ID).map_or(&[][..], |g| vectorcraft_tools::TOOL_GROUPS[g]);
+        let mut order = Vec::new();
+        for tool in vectorcraft_tools::catalog::all_tools().filter(|t| !circles.iter().any(|c| c.id == t.id)) {
+            order.push(tool.id);
+            if tool.id == "ellipse" {
+                order.extend(circles.iter().map(|t| t.id));
+            }
+        }
         let mut ids = std::collections::HashMap::new();
-        for (i, tool) in vectorcraft_tools::catalog::all_tools().enumerate() {
-            ids.entry(tool.id).or_insert_with(|| SlotId::try_from(i).unwrap_or(SlotId::MAX));
+        for (i, id) in order.into_iter().enumerate() {
+            ids.entry(id).or_insert_with(|| SlotId::try_from(i).unwrap_or(SlotId::MAX));
         }
         ids
     });
-    ids.get(first).copied().unwrap_or(SlotId::MAX)
+    ids.get(first).copied()
+}
+
+/// [`saved_slot_id`], or `SlotId::MAX` for an id that names no tool.
+pub(crate) fn slot_id(first: &str) -> SlotId {
+    saved_slot_id(first).unwrap_or(SlotId::MAX)
 }
 
 /// A rail tool that selects `id`: the tool's command in the catalog, which gives the button its name, its icon and
@@ -318,12 +381,16 @@ fn with_standard_place<R>(ui: &mut Ui, body: impl FnOnce(&mut Ui) -> R) -> R {
     )
 }
 
-/// The groups of several tools of the Tools panel's toolbar (`toolbar` none) or of the toolbar made
-/// with New Toolbar called `toolbar` that float as their own panel.
+/// The groups of the Tools panel's toolbar (`toolbar` none) or of the toolbar made with New Toolbar
+/// called `toolbar` that float as their own panel: on the Tools panel a group of one tool too
+/// ([`holds_strip`]).
 pub(crate) fn strips(app: &VectorcraftApp, toolbar: Option<&str>) -> Vec<Vec<&'static str>> {
     let Some(owner) = owner_of(&app.ui, toolbar) else { return vec![] };
     let layout = crate::panel_docking::layout_of(&app.ui);
-    groups_of(app, &owner).into_iter().filter(|g| g.len() > 1 && g.first().is_some_and(|first| layout.contains(&strip_id(&owner, first)))).collect()
+    groups_of(app, &owner)
+        .into_iter()
+        .filter(|g| holds_strip(&owner, g) && g.first().is_some_and(|first| layout.contains(&strip_id(&owner, first))))
+        .collect()
 }
 
 /// Whether the group whose first tool is `key`, of the Tools panel's toolbar (`toolbar` none) or of
@@ -348,10 +415,11 @@ fn place_strip(app: &mut VectorcraftApp, owner: &Owner, first: &str, at: Option<
 /// Float the toolbar group (of the current layout) holding `tool` as a strip of tool buttons, put
 /// it back in the toolbar, or toggle (`floating` omitted), as a flyout's tear-off bar and the
 /// strip's × do (`window.floatTools`; `toolbar`: the group of the toolbar made with New Toolbar
-/// called that). Returns the new state.
+/// called that). A new strip needs a group of several tools; an open strip that Edit Toolbar left
+/// with one tool can still be put back. Returns the new state.
 pub fn float_group(app: &mut VectorcraftApp, tool: &str, floating: Option<bool>, toolbar: Option<&str>) -> Result<bool, String> {
     let owner = owner_of(&app.ui, toolbar).ok_or_else(|| format!("no toolbar named `{}`", toolbar.unwrap_or_default()))?;
-    let Some(group) = groups_of(app, &owner).into_iter().find(|s| s.len() > 1 && s.contains(&tool)) else {
+    let Some(group) = groups_of(app, &owner).into_iter().find(|s| s.contains(&tool) && (s.len() > 1 || is_floating(app, toolbar, tool))) else {
         return Err(format!("{tool} isn't in a toolbar group of several tools"));
     };
     let first = group.first().copied().unwrap_or_default();
