@@ -1,11 +1,14 @@
 //! Vector Halftone's live art: drawn as dots, following its settings, kept while the art doesn't
 //! change, and refused past the caps.
 
-use craft_geom::{Affine, Rect, shapes};
+use craft_geom::{Affine, BezPath, PathData, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, Document, Effect, Node};
-use vectorcraft_effects::addons::halftone::HALFTONE;
+use vectorcraft_doc::{Appearance, ArrowAlign, Arrowhead, Document, Effect, Node, PatternDef, WidthProfile};
+use vectorcraft_effects::{
+    addons::halftone::{HALFTONE, Halftone},
+    try_live_outlines,
+};
 
 use super::{SAMPLED, art, drafted_art};
 use crate::{RenderOptions, Renderer};
@@ -89,6 +92,56 @@ fn unchanged_art_is_not_sampled_again() {
     let (moved, m) = doc(31.0, 50.0, json!({"frequency": 12}));
     art(&moved, &m).unwrap();
     assert_eq!(sampled(), before + 3);
+}
+
+/// The profiled body fails to outline, but the ordinary renderer can still use the arrowhead.
+fn partially_drawable_outline(d: &mut Document) -> Node {
+    let mut line = BezPath::new();
+    for _ in 0..2048 {
+        line.move_to((65.0, 20.0));
+        line.line_to((66.0, 20.0));
+        line.line_to((66.0, 21.0));
+    }
+    let mut failed = Node::path(d.alloc_id(), PathData::from_bezpath(&line), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 20.0));
+    let stroke = failed.appearance.stroke_mut().unwrap();
+    stroke.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+    (stroke.end_arrow, stroke.arrow_align) = (Some(Arrowhead::Triangle), ArrowAlign::Extend);
+    stroke.effects.push(vectorcraft_effects::new_effect("path.outlineStroke", &json!({})).unwrap());
+    failed
+}
+
+#[test]
+fn a_failed_strict_outline_neither_reads_nor_replaces_cached_halftone_art() {
+    let (mut d, mut n) = doc(95.0, 20.0, json!({"frequency": 13, "clip": false}));
+    let failed = partially_drawable_outline(&mut d);
+    let halftone = std::mem::take(&mut n.appearance.effects);
+    let mut group = Node::group(d.alloc_id(), vec![std::sync::Arc::new(n), std::sync::Arc::new(failed)]);
+    group.appearance.effects = halftone;
+
+    let expected = super::make(&d, &group, &Halftone::of(&group).unwrap(), false).unwrap();
+    assert!(try_live_outlines(|| art(&d, &group)).is_err(), "cold strict sampling reports the failed outline");
+    assert!(art(&d, &group).as_ref() == Some(&expected), "normal sampling keeps the drawable stroke after the rejected edit");
+    assert!(try_live_outlines(|| art(&d, &group)).is_err(), "warm strict sampling still checks the outline");
+    assert!(art(&d, &group).as_ref() == Some(&expected), "the cached normal art survives strict sampling");
+}
+
+#[test]
+fn a_failed_strict_outline_neither_reads_nor_replaces_cached_pattern_tiles() {
+    let (mut d, n) = doc(90.0, 90.0, json!({}));
+    let tile = std::sync::Arc::new(partially_drawable_outline(&mut d));
+    let mut pattern = PatternDef::new("Partial outline", vec![tile]);
+    pattern.tile = Rect::new(0.0, 0.0, 90.0, 90.0);
+    d.patterns.push(pattern);
+    let host = d.node_mut(n.id).unwrap();
+    host.appearance = Appearance::basic(Paint::Pattern { pattern: "Partial outline".into(), xf: Affine::IDENTITY }, Paint::None, 0.0).into();
+    let pixels = || square_pixels(&d, 90.0, 90.0);
+
+    // Verify that the usual tile can paint the arrow after a failed strict render with a cold cache.
+    assert!(try_live_outlines(pixels).is_err());
+    let normal = pixels();
+    assert!(normal.iter().any(|p| p[0] < 80), "the partial outline still paints in the pattern");
+    assert!(try_live_outlines(pixels).is_err(), "a cached tile still needs its outlines checked");
+    assert!(pixels() == normal, "the ordinary pattern tile survives strict rendering");
 }
 
 #[test]
