@@ -521,7 +521,12 @@ Layers | Libraries (`false`). A panel in a collapsed column opens as a flyout fr
 Floating tool groups: dragging or clicking the tear-off bar down a tool group's flyout (or releasing the long press
 that opened it over the bar) floats the group as a strip of tool buttons, moved by the same bar and put back in the
 toolbar by the × at its top; `window.floatTools {tool, floating?}` does the same for the group of the current
-layout holding `tool` (omitted toggles; a tool alone in its slot is an error). While a group floats, the presses
+layout holding `tool` (omitting `floating` toggles). A new strip requires several tools. You can put back a strip
+that Edit Toolbar leaves open with one tool. Window › Tools hides the strips with the Tools panel and
+reopens each strip hidden with it if a group in the current layout starts with the strip's first tool, even
+when that tool is alone. Switching between the Basic and Advanced toolbars closes an open strip whose group the new
+toolbar does not have, and so does an Edit Toolbar edit or reset that changes the toolbar and leaves no group
+starting with the strip's first tool. While a group floats, the presses
 that open its flyout raise the strip instead. The strips (`ui.floating_flyouts` in `ui.inspect`: the group's tools
 and the strip's top-left corner) are saved with the preferences and in user workspaces; the built-in workspaces
 float none.
@@ -573,7 +578,8 @@ the command's name and shortcut, and a screen reader says the label and then the
 when it is the command's label or name. A longer label, a
 label that is not text or a button the toolbar does not have is an error and changes nothing. `toolbar.removeCommand`
 and `toolbar.reset` drop a button's label with it.
-`window.floatTools {tool, toolbar}` floats one of its groups, and a group torn off it shows and hides with it.
+`window.floatTools {tool, toolbar}` floats one of its groups. A strip hides with its toolbar and reopens if a group
+of several tools in the current layout starts with the strip's first tool.
 `window.toolbar.list` returns the toolbars (`ui.custom_toolbars` in `ui.inspect`: name, slots, commands, labels,
 shown flag, two-column flag, top-left corner, the groups torn off it, and `dock` and `dock_right` while docked or once
 docked).

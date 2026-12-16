@@ -18,7 +18,7 @@ const TEMPLATE_EXTS: &[&str] = &["vctemplate", "ait", "vectorcraft", "drawcraft"
 /// graphic style library files open in the library panel, Libraries panel files are added to it,
 /// flattener, PDF, print, perspective grid and export presets files are imported, a shortcut set another
 /// app saved (`.kys`) opens Import Shortcut Set, and a script written for the reference app
-/// (`.jsx`, `.jsxinc`, `.jsxbin`) shows its check (Check Script…). → `document.open`'s result for
+/// (`.js`, `.mjs`, `.jsx`, `.jsxinc`, `.jsxbin`) shows its check (Check Script…). → `document.open`'s result for
 /// a document opened now (its `warnings` say what didn't come in as it was), else null.
 pub fn open_bytes(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>) -> Result<Value, String> {
     open_bytes_with(app, name, bytes, path, &Value::Null)
@@ -42,11 +42,11 @@ fn open_bytes_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Opt
         return dialogs::shortcut_import::open(app, name, bytes).map(|_| Value::Null);
     }
     if opens == Some(OpensAs::Script) {
-        let p = match path {
+        let params = match path {
             Some(path) => json!({ "path": path }),
-            None => json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(bytes)}),
+            None => vectorcraft_engine::cmd::scripts::check_bytes_params(name, bytes),
         };
-        return dialogs::script_check::command(app, &p).map(|_| Value::Null);
+        return dialogs::script_check::check(app, params).map(|_| Value::Null);
     }
     if let Some(OpensAs::Presets { import: "imageTrace.presets.import", .. }) = opens {
         return dialogs::tracing_presets::open_file(app, bytes).map(|_| Value::Null);
@@ -834,7 +834,7 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     }
     // A script is read by `script.check`, up to its limit.
     if opens_as(path) == Some(OpensAs::Script) {
-        dialogs::script_check::command(app, &json!({ "path": path }))?;
+        dialogs::script_check::check(app, json!({ "path": path }))?;
         note_recent(app, path);
         return Ok(Value::Null);
     }

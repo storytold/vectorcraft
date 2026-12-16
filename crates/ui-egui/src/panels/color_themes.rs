@@ -515,7 +515,7 @@ fn create(app: &mut VectorcraftApp, ui: &mut Ui) {
 fn create_controls(app: &mut VectorcraftApp, ui: &mut Ui, d: &mut Draft) {
     let before = d.clone();
     let (mut mode, mut held) = (app.ui.color_themes_panel.mode, app.ui.color_themes_panel.held.clone());
-    let labels: Vec<&str> = std::iter::once("Custom").chain(Harmony::ALL.into_iter().map(harmony::label)).collect();
+    let labels: Vec<&str> = std::iter::once(tl!("Custom")).chain(Harmony::ALL.into_iter().map(harmony::label).map(crate::i18n::t)).collect();
     let at = d.rule.and_then(|r| Harmony::ALL.iter().position(|h| *h == r)).map_or(0, |i| i + 1);
     // A rule makes the theme from the selected colour; Custom frees the colours.
     if let Some(i) = select(ui, tl!("Rule:"), at, &labels) {
@@ -1192,6 +1192,77 @@ mod tests {
         add_draft_to_swatches(&mut app);
         let g = app.session.doc().unwrap().doc.swatch_groups.last().expect("the group");
         assert_eq!(g.swatches.iter().filter_map(|w| w.paint.color()).collect::<Vec<_>>(), colors);
+    }
+
+    #[test]
+    fn color_themes_rule_captions_follow_interface_language() {
+        use crate::i18n::{Lang, LangExt, set_current, tr};
+        use crate::tests::panel_harness::Panel;
+        use egui::{Key, Modifiers};
+
+        let harmony = Harmony::Complementary;
+        let english_harmony = harmony::label(harmony);
+        for language in ["en", "fr", "de", "el"] {
+            let lang = <Lang as LangExt>::from_code(language).expect("supported interface language");
+            let caption = tr(lang, "Rule:");
+            let custom = tr(lang, "Custom");
+            let localized_harmony = tr(lang, english_harmony);
+            for width in [300.0, 340.0] {
+                let mut app = app();
+                app.session.prefs.interface_language = language.into();
+                let starting = five_colors(&mut app);
+                set_current(lang);
+                let mut panel = Panel::new(app, show);
+                panel.room(vec2(width, 700.0)).frame();
+                let displayed_custom = panel.value_role(caption, Role::COMBO_BOX);
+                panel.click_role(caption, Role::COMBO_BOX);
+                let shows_translated_option = panel.shows(localized_harmony);
+                panel.key(Key::ArrowDown, Modifiers::NONE);
+                panel.key(Key::Enter, Modifiers::NONE);
+                let displayed_harmony = panel.value_role(caption, Role::COMBO_BOX);
+                let chosen = draft(&mut panel.app());
+                set_current(Lang::EN);
+
+                assert_eq!(displayed_custom.as_deref(), Some(custom), "{language} at {width}: the Rule field translates Custom");
+                assert!(shows_translated_option, "{language} at {width}: the Rule menu shows {localized_harmony}");
+                assert_eq!(displayed_harmony.as_deref(), Some(localized_harmony), "{language} at {width}: the Rule field translates the selection");
+                assert_eq!(chosen.rule, Some(harmony));
+                assert_eq!(chosen.colors, harmony::theme(harmony, starting.colors[starting.sel]));
+            }
+        }
+    }
+
+    /// The German catalog names the harmony rules of the Rule menu.
+    #[test]
+    fn german_names_the_harmony_rules() {
+        use crate::i18n::{Lang, LangExt, tr};
+
+        let de = <Lang as LangExt>::from_code("de").expect("supported interface language");
+        let rules = [
+            Harmony::Complementary,
+            Harmony::Complementary2,
+            Harmony::SplitComplementary,
+            Harmony::LeftComplement,
+            Harmony::RightComplement,
+            Harmony::Analogous,
+            Harmony::Analogous2,
+            Harmony::Monochromatic,
+            Harmony::Shades,
+            Harmony::Triad,
+            Harmony::Triad2,
+            Harmony::Triad3,
+            Harmony::Tetrad,
+            Harmony::Tetrad2,
+            Harmony::Tetrad3,
+            Harmony::Compound,
+            Harmony::Compound2,
+            Harmony::HighContrast,
+            Harmony::HighContrast2,
+            Harmony::HighContrast3,
+            Harmony::Pentagram,
+        ];
+        let untranslated: Vec<&str> = rules.into_iter().map(harmony::label).filter(|english| tr(de, english) == *english).collect();
+        assert!(untranslated.is_empty(), "de has no row for {untranslated:?}");
     }
 
     /// A CMYK percent typed with two decimals keeps them, as the Color panel's does; the RGB numbers stay whole.

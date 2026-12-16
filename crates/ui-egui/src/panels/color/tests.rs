@@ -38,6 +38,37 @@ fn paints_hex(app: &VectorcraftApp) -> (String, String) {
     (f.color().map(|c| c.to_hex()).unwrap_or_default(), s.color().map(|c| c.to_hex()).unwrap_or_default())
 }
 
+#[test]
+fn color_panel_changes_hue_from_the_selected_characters_fill() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let ctx = crate::testing::ui_context();
+    app.adopt_context(&ctx);
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "AAAA BBBB"})).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setFill", json!({"ids": [id], "color": "#ffffff"})).unwrap();
+    app.select_tool("type");
+    let select = |app: &mut VectorcraftApp, anchor, caret| {
+        app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": anchor, "caret": caret}));
+    };
+    select(&mut app, 5, 9);
+    app.run("paint.setFill", json!({"color": "#8030c0"})).unwrap();
+    select(&mut app, 0, 4);
+    assert_eq!(target_now(&app).color(), Color::from_hex("#ffffff"));
+    select(&mut app, 5, 9);
+
+    let target = target_now(&app);
+    let purple = Color::from_hex("#8030c0").unwrap();
+    assert_eq!(target.color(), Some(purple));
+    let [_, saturation, brightness] = purple.to_hsb();
+    let new_color = Color::from_hsb(120.0, saturation, brightness);
+    apply(&mut app, &target, new_color, Live::Released, false);
+
+    let doc = &app.session.active().unwrap().doc;
+    let vectorcraft_doc::NodeKind::Text(text) = &doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind else { panic!("expected text") };
+    let fills: Vec<_> = text.runs.iter().map(|run| (run.text.as_str(), run.style.fill.color())).collect();
+    assert_eq!(fills, [("AAAA ", Color::from_hex("#ffffff")), ("BBBB", Some(new_color))]);
+}
+
 /// The fill's R, G and B from 0 to 1.
 fn fill_rgb(app: &VectorcraftApp) -> [f32; 3] {
     working_rgb(&crate::panels::current_paints(app).0.color().expect("a solid fill"))

@@ -844,9 +844,9 @@ pub(crate) fn current_paints(app: &VectorcraftApp) -> (Paint, Paint) {
 
 /// What the proxies' fill and stroke and the mixed marks are read from: the document and its
 /// revision, the selection, the Appearance panel's active item, whether the active tool paints with
-/// the proxies' colors, the picked gradient mesh points (picking points changes no revision) and the
-/// defaults for new art. Every proxy, panel and menu reads them several times a frame, so the walks
-/// of the selection are kept while these stay the same.
+/// the proxies' colors, and the defaults for new art. The picked mesh points and selected
+/// characters can change without a document revision. Proxies, panels and menus
+/// read these several times a frame, so they reuse the paints while the inputs match.
 pub(crate) struct PaintInputs {
     uid: u64,
     revision: u64,
@@ -859,6 +859,7 @@ pub(crate) struct PaintInputs {
     /// and the selection settle.
     may_hold_mesh: bool,
     mesh_points: Option<PaintMeshPoints>,
+    characters: Option<(NodeId, usize, usize, bool)>,
     defaults: (Paint, Paint),
 }
 
@@ -877,6 +878,7 @@ impl PaintInputs {
             tool: (s.tool_paints(false), s.tool_paints(true)),
             may_hold_mesh,
             mesh_points: mesh_picks(app, may_hold_mesh),
+            characters: s.proxy_text_selection(),
             defaults: (s.paint.fill.clone(), s.paint.stroke.clone()),
         })
     }
@@ -897,6 +899,7 @@ impl PaintInputs {
             && (!defaults || (self.defaults.0 == s.paint.fill && self.defaults.1 == s.paint.stroke))
             // The revision and selection match, so `may_hold_mesh` still holds.
             && self.mesh_points == mesh_picks(app, self.may_hold_mesh)
+            && self.characters == s.proxy_text_selection()
     }
 }
 
@@ -1008,12 +1011,13 @@ pub(crate) fn stroke_mixed(app: &VectorcraftApp, ctx: &egui::Context) -> StrokeM
 }
 
 /// Opacity and blend mode as the Transparency panel and Control bar show them. The masked object
-/// takes precedence during mask editing. Type paths without
+/// takes precedence during mask editing, and a selected symbol part's values come next (`None` when they differ).
+/// Type paths without
 /// an active row have no object transparency to edit. Otherwise: the Appearance
 /// panel's active item's (including a selected type path's own row), else the first picked gradient mesh point's opacity (which
 /// `transparency.set` changes then) with its object's blend mode, else the first selected object's.
 pub(crate) fn current_transparency(app: &VectorcraftApp) -> Option<(f32, BlendMode)> {
-    if app.session.active().is_some_and(|st| st.doc.mask_edit.is_some()) {
+    if app.session.active().is_some_and(|st| st.doc.mask_edit.is_some() || st.selection.symbol_part.is_some()) {
         let info = app.session.transparency_info();
         return info.opacity.zip(info.blend).map(|(opacity, blend)| ((opacity / 100.0) as f32, blend));
     }
@@ -1034,6 +1038,27 @@ pub(crate) fn current_transparency(app: &VectorcraftApp) -> Option<(f32, BlendMo
         Some((m.points.get(*v.first()?)?.opacity, d.node(*id)?.blend))
     });
     Some(picked.unwrap_or((n.opacity, n.blend)))
+}
+
+/// [`current_transparency`] for the Control bar, which draws on every frame. A selected symbol part's values come from
+/// a copy of its symbol's art with the instance's appearance changes applied, so they are worked out again only when
+/// the document, its revision or the selected part changes.
+pub(crate) fn bar_transparency(app: &VectorcraftApp, ctx: &egui::Context) -> Option<(f32, BlendMode)> {
+    type Key = (std::sync::Weak<vectorcraft_doc::Document>, u64, NodeId, Vec<u32>);
+    let Some((st, part)) = app.session.active().filter(|st| st.doc.mask_edit.is_none()).and_then(|st| Some((st, st.selection.symbol_part.as_ref()?)))
+    else {
+        return current_transparency(app);
+    };
+    let doc = Arc::downgrade(&st.doc);
+    let fresh = |k: &Key| k.0.ptr_eq(&doc) && k.1 == st.revision && k.2 == part.instance && k.3 == part.path;
+    if let Some((key, values)) = pstate::<Option<(Key, Option<(f32, BlendMode)>)>>(ctx, "bar-part-transparency")
+        && fresh(&key)
+    {
+        return values;
+    }
+    let values = current_transparency(app);
+    set_pstate(ctx, "bar-part-transparency", Some(((doc.clone(), st.revision, part.instance, part.path.clone()), values)));
+    values
 }
 
 /// The objects a selection field edits, as a field's edit target: the document with how many times File › Revert,
@@ -1866,6 +1891,37 @@ mod tests {
         app.session.select_tool("selection", view).unwrap();
         assert_eq!(current_paints(&app), whole);
         assert_eq!(mixed_paints(&app, &ctx), (false, false));
+    }
+
+    /// Selecting other characters with the Type tool changes no revision, and the proxies and their
+    /// "?" mark show the newly selected characters at once.
+    #[test]
+    fn proxy_paints_follow_the_selected_characters() {
+        let mut app = crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let ctx = crate::testing::ui_context();
+        app.adopt_context(&ctx);
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        let id = app.run("text.create", json!({"x": 10, "y": 100, "text": "Hello"})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        app.run("paint.setFill", json!({"color": "#ffffff"})).unwrap();
+        app.session.select_tool("type", Default::default()).unwrap();
+        let pick = |app: &mut crate::VectorcraftApp, anchor: usize, caret: usize| {
+            app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": anchor, "caret": caret}));
+        };
+        pick(&mut app, 2, 5);
+        app.run("paint.setFill", json!({"color": "#800080"})).unwrap();
+        pick(&mut app, 0, 2);
+        let hex = |app: &crate::VectorcraftApp| current_paints(app).0.color().map(|c| c.to_hex());
+        assert_eq!(hex(&app), Some("#ffffff".into()));
+        assert_eq!(mixed_paints(&app, &ctx), (false, false));
+        pick(&mut app, 2, 5);
+        assert_eq!(hex(&app), Some("#800080".into()), "the purple characters' fill");
+        assert_eq!(mixed_paints(&app, &ctx), (false, false));
+        pick(&mut app, 1, 4);
+        assert_eq!(mixed_paints(&app, &ctx), (true, false), "white and purple characters");
+        pick(&mut app, 3, 3);
+        assert_eq!(hex(&app), Some("#ffffff".into()), "a caret returns to the whole object's first color");
+        assert_eq!(mixed_paints(&app, &ctx), (true, false), "a caret returns to whole-object comparison");
     }
 
     #[test]
