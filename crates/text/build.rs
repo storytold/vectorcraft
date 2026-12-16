@@ -118,7 +118,6 @@ fn main() {
             Ok(id) => {
                 if !embed_all {
                     let path = folder.join(font_folder::ID_FILE);
-                    println!("cargo::rerun-if-changed={}", path.display());
                     write_if_changed(&path, &format!("{id}\n"));
                 }
                 let mut marked_id = format!("{}{id}", font_folder::ID_MARKER);
@@ -190,7 +189,6 @@ fn bundled_files(folder: &Path) -> String {
         println!("cargo::rerun-if-changed={}", from.display());
         let rel = font_folder::bundled_path(file);
         let to = folder.join(&rel);
-        println!("cargo::rerun-if-changed={}", to.display());
         let bytes = match std::fs::read(&from) {
             Ok(bytes) => bytes,
             Err(e) => {
