@@ -903,8 +903,20 @@ pub(crate) fn save_settings(session: &mut crate::Session, p: &Value) -> crate::R
     Ok(json!({"changed":true}))
 }
 
+/// Export without a session. OpenType dates use `SOURCE_DATE_EPOCH` when valid, otherwise the
+/// system clock. Without a usable system time (including on Wasm or a system clock before 1970),
+/// both dates fall back to the Unix epoch. Use [`export_for_session`] for browser downloads.
 pub fn export(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<Vec<u8>, String> {
     crate::font_formats::export(letters, family, pairs, format)
+}
+
+/// Export using the same host clock as Export for Screens. A valid `SOURCE_DATE_EPOCH` takes
+/// precedence. If the host supplies no time, the same system and epoch fallbacks as [`export`] apply.
+pub fn export_for_session(session: &crate::Session, letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<Vec<u8>, String> {
+    use vectorcraft_doc::metadata::{now_unix, output_time_with_clock};
+
+    let timestamp = output_time_with_clock(|| session.recovery.host_time().or_else(now_unix));
+    crate::font_formats::export_at(letters, family, pairs, format, timestamp)
 }
 
 pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<Value> {
@@ -1005,7 +1017,7 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
     let family = text("family")?.ok_or_else(|| bad(cmd, "Specify a font family."))?;
     features.apply(&mut letters).map_err(|e| bad(cmd, e))?;
     let bytes = if matches!(format, "png" | "csv") {
-        let ttf = export(&letters, family, pairs, "ttf").map_err(|e| bad(cmd, e))?;
+        let ttf = export_for_session(session, &letters, family, pairs, "ttf").map_err(|e| bad(cmd, e))?;
         let default: String = letters.keys().take(80).collect();
         let requested_sample = text("sample")?;
         let sample = if format == "csv" && p.get("sample").is_some() {
@@ -1022,7 +1034,7 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
         if p.get("sample").is_some() {
             return Err(bad(cmd, "Only PNG and CSV proofs accept sample text."));
         }
-        export(&letters, family, pairs, format).map_err(|e| bad(cmd, e))?
+        export_for_session(session, &letters, family, pairs, format).map_err(|e| bad(cmd, e))?
     };
     fileio::write_or_return(path, &bytes, json!({"format":format,"glyphs":letters.len()}))
 }
@@ -4355,6 +4367,35 @@ mod tests {
         session.add_document(Document::new(300., 500.), None);
         assert!(session.execute("document.suggestKerning", &json!({"sequence":"A","sample":"AA"})).is_err());
     }
+    #[test]
+    fn font_dates_use_the_host_clock_or_the_unix_epoch() -> Result<(), String> {
+        // A reproducible build would otherwise bypass the host clock entirely.
+        if !crate::tests::in_own_process_with("font_export::tests::font_dates_use_the_host_clock_or_the_unix_epoch", |child| {
+            child.env_remove("SOURCE_DATE_EPOCH");
+        }) {
+            return Ok(());
+        }
+
+        let path = shapes::rectangle(Rect::new(0., 0., 500., 700.)).to_bezpath();
+        let letters = Letters::from([('A', (path, 550))]);
+        let mut session = crate::Session::new();
+        let store = std::sync::Arc::new(crate::cmd::recovery::MemoryStore::without_locks());
+        let time = 1_023_235_200;
+        store.set_now(time);
+        session.recovery.set_store(store);
+        let hosted = export_for_session(&session, &letters, "Example", "", "ttf")?;
+        let standalone = crate::font_formats::export_at(&letters, "Example", "", "ttf", None)?;
+        // The OpenType head table counts seconds from 1904.
+        let unix_epoch = 2_082_844_800_i64;
+        for (bytes, expected) in [(hosted, time + unix_epoch), (standalone, unix_epoch)] {
+            let font = ttf_parser::RawFace::parse(&bytes, 0).map_err(|e| e.to_string())?;
+            let head = font.table(ttf_parser::Tag::from_bytes(b"head")).ok_or("Missing head")?;
+            assert_eq!(&head[20..28], &expected.to_be_bytes(), "created");
+            assert_eq!(&head[28..36], &expected.to_be_bytes(), "modified");
+        }
+        Ok(())
+    }
+
     #[test]
     fn font_command_unites_opposite_windings_and_rejects_clips() -> Result<(), String> {
         let mut doc = Document::new(600., 1000.);
