@@ -47,6 +47,33 @@ fn plain_documents_are_not_copied() {
 }
 
 #[test]
+fn baked_stroke_fallback_stays_with_its_baked_member() {
+    use crate::stroke::{note_lobe_fallback, with_lobe_fallback, with_raster_lobe_fallbacks};
+
+    let mut d = Document::new(100.0, 100.0);
+    let mut path = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    path.appearance.effects.push(fx("path.outlineStroke", json!({"width": 2})));
+    let parent = d.alloc_id();
+    let (baked, unscoped) = with_lobe_fallback(|| {
+        with_raster_lobe_fallbacks(|| {
+            baked_with_lobes(|| {
+                let baked = baked_with_lobes(|| {
+                    note_lobe_fallback();
+                    bake_node_inner(&mut d, &path)
+                })?;
+                Some(Node::group(parent, vec![Arc::new(baked)]))
+            })
+        })
+    });
+    let baked = baked.unwrap();
+    assert!(!unscoped);
+    assert!(!baked.extras().baked_stroke_lobes);
+    assert!(baked.children().unwrap()[0].extras().baked_stroke_lobes);
+    let reopened: Node = serde_json::from_value(serde_json::to_value(&baked).unwrap()).unwrap();
+    assert!(!reopened.children().unwrap()[0].extras().baked_stroke_lobes);
+}
+
+#[test]
 fn object_effects_become_geometry_and_raster_effects_stay() {
     let mut n = Node::path(NodeId(50), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
     n.appearance.effects.push(fx("path.offsetPath", json!({"offset": 10.0})));

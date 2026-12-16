@@ -10,6 +10,7 @@
 pub mod addons;
 mod brush_fx;
 mod changed;
+mod contour;
 mod dither;
 pub mod encode;
 mod freeform;
@@ -67,8 +68,8 @@ pub fn color_settings_key(cms: &vectorcraft_color::cms::Cms) -> u64 {
 }
 
 /// Art made to measure an object ([`Renderer::measured`]): the object, its art, and the key of
-/// what the art read from outside the object (`None`: nothing).
-type MeasuredArt = (Arc<Node>, Arc<Node>, Option<u64>);
+/// what the art read from outside the object (`None`: nothing), with any stroke lobe fallback.
+type MeasuredArt = (Arc<Node>, Arc<Node>, Option<u64>, bool);
 
 /// A 3D effect's art ([`Renderer::three_d_bounds`]), held weakly, and its bounds once measured at a
 /// raster effects resolution (its bits) with a brush library (its key).
@@ -76,8 +77,8 @@ type ThreeDArt = (std::sync::Weak<Node>, Option<((u64, u64), Option<Rect>)>);
 
 /// A node whose Rasterize image the Transform effects after it place ([`fx::rasterize_stage`]):
 /// the node, the node it draws its image from, the maps that place the image, and the frame it
-/// was last drawn in.
-type FxStage = (Arc<Node>, Arc<Node>, Arc<[Affine]>, u64);
+/// was last drawn in, with any stroke lobe fallback.
+type FxStage = (Arc<Node>, Arc<Node>, Arc<[Affine]>, u64, bool);
 
 /// Sampling decisions for one cached content in [`Renderer::ink_pan_reuse`]: whether the CMY
 /// (index 0) and K (index 1) passes drew its kept raster resampled after a pan by part of a pixel
@@ -129,6 +130,9 @@ pub struct Renderer {
     /// The plug-in revision ([`effects::plugin_revision`]) that `geom`, `fx_geom` and `fx_arts` were
     /// last checked against (see [`Self::check_plugins`]).
     plugin_revision: u64,
+    /// The stroke trimming key ([`effects::stroke::trim_key`]) when the caches
+    /// were last checked (see [`Self::check_trim_lobes`]).
+    trim_key: u64,
     /// The key of the brush library ([`brush_fx::BrushCache::library_key`]) when `geom`'s bounds of
     /// 3D art were measured with it (see [`Self::check_symbols`]): set by the first such measure
     /// and kept, whether or not those bounds still are, until the library changes. `None` until

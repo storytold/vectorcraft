@@ -667,9 +667,9 @@ fn replace_thread_frames(art: &Arc<Node>, updates: &mut HashMap<NodeId, TextObje
 /// Write the editing layer's art back into the symbol (called after every edit, with the document
 /// as it was before); each instance of a dynamic symbol keeps its appearance changes to the objects
 /// the art still has. Leaves the mode when the symbol or the layer is gone. Refuses art that holds
-/// an instance of the symbol itself.
-pub(crate) fn sync(before: &Document, d: &mut Document, wrap: &mut super::textwrap::WrapRefreshBudget) -> Result<()> {
-    let Some(se) = d.symbol_edit.clone() else { return Ok(()) };
+/// an instance of the symbol itself. Reports whether pixel alignment moved geometry or rounded a painted stroke.
+pub(crate) fn sync(before: &Document, d: &mut Document, wrap: &mut super::textwrap::WrapRefreshBudget) -> Result<bool> {
+    let Some(se) = d.symbol_edit.clone() else { return Ok(false) };
     // The layer's art: ruler guides on it are not part of the symbol.
     let art_of = |d: &Document| -> Option<Vec<Arc<Node>>> {
         d.node(se.layer).and_then(|l| l.children()).map(|ch| ch.iter().filter(|c| !c.is_ruler_guide()).cloned().collect())
@@ -678,15 +678,15 @@ pub(crate) fn sync(before: &Document, d: &mut Document, wrap: &mut super::textwr
     let (Some(art), Some(index)) = (art, d.symbols.iter().position(|x| x.name == se.symbol)) else {
         d.symbol_edit = None;
         let _ = d.remove_edit_layer(se.layer);
-        return Ok(());
+        return Ok(false);
     };
     // Entering, and edits that left the layer's art alone, write nothing.
     let same = |b: &[Arc<Node>]| b.len() == art.len() && b.iter().zip(&art).all(|(a, b)| Arc::ptr_eq(a, b));
     let (old, old_group) = match before.symbol_edit.as_ref().filter(|b| b.layer == se.layer) {
-        None => return Ok(()),
+        None => return Ok(false),
         Some(b) => match art_of(before) {
             // Turning on Align to Pixel Grid writes the art back too, so the layer shows it snapped.
-            Some(old) if same(&old) && (before.symbol_pixel_aligned(&se.symbol) || !d.symbol_pixel_aligned(&se.symbol)) => return Ok(()),
+            Some(old) if same(&old) && (before.symbol_pixel_aligned(&se.symbol) || !d.symbol_pixel_aligned(&se.symbol)) => return Ok(false),
             old => (old.unwrap_or_default(), b.group),
         },
     };
@@ -722,7 +722,8 @@ pub(crate) fn sync(before: &Document, d: &mut Document, wrap: &mut super::textwr
     follow_objects(d, &se.symbol, (&old, old_group), (&art, group));
     // A pixel-aligned symbol stores its art on the pixel grid while it is edited too, and the
     // editing layer shows the snapped art.
-    if d.symbol_pixel_aligned(&se.symbol) && super::object::snap_symbol_art(d, &se.symbol) {
+    let (stored_changed, snapped) = if d.symbol_pixel_aligned(&se.symbol) { super::object::snap_symbol_art(d, &se.symbol) } else { (false, false) };
+    if stored_changed {
         let stored = &d.symbols[index].art;
         let snapped: Vec<Arc<Node>> = if group { stored.children().map(|c| c.to_vec()).unwrap_or_default() } else { vec![stored.clone()] };
         let mut snapped = snapped.into_iter().map(|n| {
@@ -746,7 +747,7 @@ pub(crate) fn sync(before: &Document, d: &mut Document, wrap: &mut super::textwr
         e.changed = true;
         e.group = group;
     }
-    Ok(())
+    Ok(snapped)
 }
 
 #[cfg(test)]

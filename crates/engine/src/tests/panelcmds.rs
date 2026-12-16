@@ -2274,6 +2274,28 @@ fn art_to_fit_is_measured_once_for_a_version_of_the_document() {
     assert_eq!(art_to_fit_counted(&s, &[1], (1, 1, 0)), (false, 0));
 }
 
+#[test]
+fn art_to_fit_is_measured_again_when_stroke_trimming_changes() {
+    use craft_geom::{BezPath, PathData, Point, Rect};
+    use vectorcraft_doc::{Appearance, Effect, Node};
+    use vectorcraft_render::effects::stroke::with_trim_inner_lobes;
+
+    let mut s = row_of_artboards(1);
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.artboards[0].rect = Rect::new(180.0, 180.0, 190.0, 190.0);
+    let center = Point::new(200.0, 200.0);
+    let mut path = BezPath::new();
+    path.move_to(center + (30.0, 0.0));
+    let arc = kurbo::Arc::new(center, (30.0, 30.0), 0.0, std::f64::consts::FRAC_PI_2, 0.0);
+    arc.to_cubic_beziers(0.01, |a, b, c| path.curve_to(a, b, c));
+    let mut node = Node::path(doc.alloc_id(), PathData::from_bezpath(&path), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    node.appearance.effects.push(Effect { id: "path.outlineStroke".into(), params: json!({"width": 150}), visible: true });
+    doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
+    let st = s.doc().unwrap();
+    assert!(with_trim_inner_lobes(false, || st.any_art_to_fit(&[0])));
+    assert!(!with_trim_inner_lobes(true, || st.any_art_to_fit(&[0])));
+}
+
 /// Fit to Artwork Bounds finds a transformed layer's placed file art once the file is read.
 #[test]
 fn art_to_fit_is_measured_again_when_its_placed_file_is_read() {

@@ -8,6 +8,19 @@ fn lang(code: &str) -> Lang {
 }
 
 #[test]
+fn compensation_warning_translates_alone_and_in_an_open_summary() {
+    let warning = vectorcraft_engine::cmd::colormgmt::CMYK_BPC_WARNING;
+    let translated = "CMYK compensation warning in the test locale.";
+    let catalog_text = format!("@msg\t{warning}\t{translated}\n@msg\tOpened with 1 note: {{first}}\tOpened: {{first}}");
+    let (catalog, problems) = I18n::from_owned([("de".to_string(), String::new(), catalog_text)], &["de"]);
+    assert!(problems.is_empty(), "{problems:?}");
+    let de = catalog.from_code("de").unwrap();
+    assert_eq!(message_in(&catalog, de, warning), translated);
+    assert_eq!(message_in(&catalog, de, &format!("Opened with 1 note: {warning}")), format!("Opened: {translated}"));
+    assert_eq!(message_in(&catalog, Lang::EN, warning), warning);
+}
+
+#[test]
 fn counted_import_warnings_translate_the_forms_the_importers_report() {
     let cases = [
         (b"IN;SP1;PD1016,0;PU;ZZ;".as_slice(), "1 instruction", "1 instruction", "ignorée"),
@@ -262,6 +275,41 @@ fn messages_translate_in_every_complete_language() {
     let saved = |n: usize| crate::io::saved_status("/out/art with notes.pdf", &serde_json::json!({ "warnings": vec!["a note"; n] }));
     assert_eq!(message(lang("de"), &saved(1)), "/out/art with notes.pdf mit 1 Hinweis gespeichert: a note");
     assert_eq!(message(lang("de"), &saved(2)), "/out/art with notes.pdf mit 2 Hinweisen gespeichert: a note");
+}
+
+#[test]
+fn a_missing_glyph_warning_uses_the_catalogs_count_only_plural_forms() {
+    let load = |rows| {
+        let (catalog, problems) = I18n::from_owned([("de".into(), String::new(), rows)], &["de"]);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert!(catalog.check_all().is_empty());
+        let de = catalog.from_code("de").expect("German offered in the fixture");
+        (catalog, de)
+    };
+    let obsolete = concat!(
+        "@msg\ttextFont: the font has no glyph for {kept} {noun} font because Missing Glyph Protection is on\t",
+        "textFont: In der gewählten Schrift fehlen Glyphen für {kept} {noun}."
+    );
+    let one = "textFont: the font has no glyph for {n} character, which keeps its font because Missing Glyph Protection is enabled";
+    let other = "textFont: the font has no glyph for {n} characters, which keep their font because Missing Glyph Protection is enabled";
+    let translated_one = concat!(
+        "textFont: {n} Zeichen behält seine bisherige Schrift, da in der gewählten Schrift eine Glyphe fehlt ",
+        "und der Schutz vor fehlenden Glyphen aktiv ist."
+    );
+    let translated_other = concat!(
+        "textFont: {n} Zeichen behalten ihre bisherige Schrift, da in der gewählten Schrift Glyphen fehlen ",
+        "und der Schutz vor fehlenden Glyphen aktiv ist."
+    );
+    let (legacy, legacy_de) = load(obsolete.to_owned());
+    let previously = "textFont: the font has no glyph for 1 character, which keeps its font because Missing Glyph Protection is on";
+    assert_eq!(legacy.message(legacy_de, previously), "textFont: In der gewählten Schrift fehlen Glyphen für 1 character, which keeps its.");
+    let (updated, de) = load(format!("{obsolete}\n@msgplural\t{one}|{other}\t{translated_one}|{translated_other}"));
+    for (source, translation, count) in [(one, translated_one, "1"), (other, translated_other, "2")] {
+        let english = source.replace("{n}", count);
+        assert_eq!(legacy.message(legacy_de, &english), english, "the obsolete capture no longer matches");
+        assert_eq!(updated.message(Lang::EN, &english), english);
+        assert_eq!(updated.message(de, &english), translation.replace("{n}", count));
+    }
 }
 
 /// On the web a language is offered only when a face draws each of its scripts: Latin, Cyrillic
@@ -1485,12 +1533,13 @@ fn untranslated_report() {
 
 /// The status and error messages [`untranslated_report`] checks: the message literals of
 /// [`MESSAGE_CRATES`], the phrases a parameter schema's error builds at run time
-/// ([`SCHEMA_PHRASES`]), which no literal holds, and the path operation errors the engine and the
-/// effects pass on ([`path_op_messages`]).
+/// ([`SCHEMA_PHRASES`]), path operation errors ([`path_op_messages`]), and the compensation
+/// warning that arrives in command replies.
 fn reported_messages() -> std::collections::BTreeSet<String> {
     let mut messages = message_literals();
     messages.extend(SCHEMA_PHRASES.iter().map(|p| p.to_string()));
     messages.extend(path_op_messages());
+    messages.insert(vectorcraft_engine::cmd::colormgmt::CMYK_BPC_WARNING.to_string());
     messages
 }
 

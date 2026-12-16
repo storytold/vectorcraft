@@ -151,8 +151,25 @@ pub(crate) fn open_strips(app: &VectorcraftApp, owner: &Owner) -> Vec<String> {
 pub(crate) fn close_gone_strips(app: &mut VectorcraftApp, owner: &Owner) {
     let held = held_strips(app, owner);
     let ctx = app.ui_ctx.clone();
+    let mut count = 0;
     for strip in open_strips(app, owner).into_iter().filter(|strip| !held.contains(strip)) {
-        crate::panel_docking::apply(app, ctx.as_ref(), vec![Action::close(strip)]).ok();
+        if let Ok(closed) = crate::panel_docking::apply(app, ctx.as_ref(), vec![Action::close(strip.clone())]) {
+            if closed.is_empty() {
+                app.dock_rt.pending_strip_closures.push(strip);
+            }
+            count += closed.len();
+        }
+    }
+    announce_closed_strips(app, count);
+}
+
+/// Report in the status bar, a live region, that `count` strips closed because their group has gone; with none it
+/// reports nothing. The status keeps the English text, which the status bar translates when it shows it.
+pub(crate) fn announce_closed_strips(app: &mut VectorcraftApp, count: usize) {
+    match count {
+        0 => {}
+        1 => app.status("Closed a tool strip whose group is no longer in the toolbar."),
+        _ => app.status("Closed tool strips whose groups are no longer in the toolbar."),
     }
 }
 
@@ -735,6 +752,37 @@ pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::
         _ if vectorcraft_tools::tool_info(tool).is_none() => Err(format!("unknown tool `{tool}`")),
         _ => Err(format!("the {tool} tool has no options")),
     }
+}
+
+/// Whether [`open_options`] opens a dialog of `tool`'s own options that needs no selection: the Liquify, freehand,
+/// Symbolism, Line Segment, Arc and grid tools' Tool Options, and those of the Circle, Curvature Circle, Three-Point
+/// Arc, Flare, Eyedropper, Blend, Perspective Grid, Dimension, Select by Path, Live Paint, Shape Builder, Fill Area and
+/// Objects on Path tools and of the add-on tools that have them. The tools whose options are a panel, a view command,
+/// an Object › Transform dialog or a dialog of the selection are left out, as is the Artboard tool, whose Artboard
+/// Options button is in the Properties panel's own Artboards section.
+pub fn has_options_dialog(tool: &str) -> bool {
+    vectorcraft_tools::settings::LIQUIFY.contains(&tool)
+        || vectorcraft_tools::settings::SYMBOLISM.contains(&tool)
+        || crate::dialogs::freehand::TOOLS.contains(&tool)
+        || crate::dialogs::shapes::OPTION_TOOLS.contains(&tool)
+        || crate::addons::pathtools::has_options(tool)
+        || [
+            vectorcraft_tools::circle::ID,
+            vectorcraft_tools::curvature_circle::ID,
+            vectorcraft_tools::three_point_arc::ID,
+            vectorcraft_tools::select_by_path::ID,
+            "flare",
+            "eyedropper",
+            "blend",
+            "perspectiveGrid",
+            "dimension",
+            "livePaintSelection",
+            "livePaintBucket",
+            "shapeBuilder",
+            "fillArea",
+            "objectsOnPath",
+        ]
+        .contains(&tool)
 }
 
 /// The active tool's options in the Control bar: Mirror & Cut's axis and the side it keeps, Puppet

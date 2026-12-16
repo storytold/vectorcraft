@@ -887,6 +887,95 @@ fn the_message_of_an_open_with_several_notes_lists_them_on_hover() {
     assert!(!described.as_deref().is_some_and(|d| d.contains("• ")) && shown.is_empty(), "one note lists nothing: {described:?} {shown:?}");
 }
 
+#[test]
+fn crowded_open_notes_keep_the_skipped_compensation_warning_visible() {
+    let mut bar = status_readout_app();
+    bar.room(egui::vec2(1400.0, 850.0));
+    let warning = vectorcraft_engine::cmd::colormgmt::CMYK_BPC_WARNING;
+    let mut notes = vec!["the file's layers weren't read".to_string()];
+    notes.extend((1..32).map(|i| format!("Import diagnostic {i}")));
+    notes.push(warning.to_string());
+    crate::io::show_opened(&mut bar.app(), None, notes);
+
+    let summary = "Opened with 33 notes: the file's layers weren't read";
+    let (described, shown) = listed_on_hover(&mut bar, summary);
+    let described = described.expect("open notes are available to assistive technology");
+    assert!(described.contains(warning), "{described}");
+    let hover = shown.join("\n");
+    assert!(hover.contains(warning), "{hover}");
+    assert_eq!(hover.lines().filter(|line| line.starts_with("• ")).count(), 30, "{hover}");
+    assert!(hover.contains("… (+3)"), "{hover}");
+}
+
+#[test]
+fn document_command_status_translates_each_import_warning() {
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.services.read = Some(Box::new(|path: &str| std::fs::read(path).map_err(|e| e.to_string())));
+    let folder = vectorcraft_testkit::TempDir::new("localized-import-warnings");
+    let path = folder.join("damaged.pdf");
+    let pdf = vectorcraft_testkit::ai::pdf(b"%AI12_CompressedData not zlib", "0 g 150 20 100 60 re f");
+    std::fs::write(&path, &pdf).unwrap();
+    let bytes = json!({"name": "damaged.pdf", "dataBase64": vectorcraft_format::base64_encode(&pdf)});
+    let de = crate::i18n::Lang::from_code("de").unwrap();
+    for (command, params) in [("document.open", bytes.clone()), ("file.newFromTemplate", bytes), ("file.revert", json!({"confirmed": true}))] {
+        if command == "file.revert" {
+            crate::io::open_path(&mut app, path.to_str().unwrap()).unwrap();
+            app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
+        }
+        let reply = app.run(command, params).unwrap();
+        let notes = crate::io::notes_of(&reply);
+        assert_eq!(notes.len(), 2, "{command}: {reply}");
+        let english = notes.join("; ");
+        let german = notes.iter().map(|note| crate::i18n::message(de, note)).collect::<Vec<_>>().join("; ");
+        assert_ne!(german, english, "fixture must have a translated warning");
+        crate::i18n::set_current(de);
+        assert_eq!(super::status_bar::status_message(&app), german, "{command}");
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        assert_eq!(super::status_bar::status_message(&app), english, "{command}");
+    }
+    // Another producer can use the same text as an ordinary message.
+    let summary = app.ui.status.clone();
+    app.status(&summary);
+    crate::i18n::set_current(de);
+    assert_eq!(super::status_bar::status_message(&app), crate::i18n::message(de, &summary));
+}
+
+/// A print receipt and the warnings after it are translated one by one: the receipt's own
+/// placeholder does not take in the warnings.
+#[test]
+fn print_receipt_status_translates_the_receipt_apart_from_its_warnings() {
+    use vectorcraft_render::effects::stroke::STROKE_OUTLINE_LOBES;
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    let de = crate::i18n::Lang::from_code("de").unwrap();
+    let receipt = "Sent to Office";
+    let fonts = "fonts not copied: Example Sans";
+    let linked = "1 linked image output as its preview: its source is missing, unreadable, or has changed (relink or update it)";
+    assert_eq!(crate::i18n::message(de, receipt), "An Office gesendet");
+    assert_ne!(crate::i18n::message(de, fonts), fonts, "fixture must have a translated warning");
+    // The warnings each status shows after the receipt, in order.
+    let cases = [
+        (vec![fonts], vec![fonts]),
+        (vec![linked, STROKE_OUTLINE_LOBES], vec![linked, STROKE_OUTLINE_LOBES]),
+        (vec![STROKE_OUTLINE_LOBES, fonts], vec![STROKE_OUTLINE_LOBES]),
+        (vec![fonts, STROKE_OUTLINE_LOBES], vec![fonts, STROKE_OUTLINE_LOBES]),
+    ];
+    for (warnings, shown) in cases {
+        let german = std::iter::once(receipt).chain(shown).map(|part| crate::i18n::message(de, part)).collect::<Vec<_>>().join(" — ");
+        crate::print::show_printed(&mut app, receipt.into(), warnings.iter().map(|w| (*w).to_string()).collect());
+        let english = app.ui.status.clone();
+        crate::i18n::set_current(de);
+        assert_eq!(super::status_bar::status_message(&app), german, "{warnings:?}");
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        assert_eq!(super::status_bar::status_message(&app), english, "{warnings:?}");
+    }
+    // Another message with the same text is translated whole.
+    let english = app.ui.status.clone();
+    app.status(&english);
+    crate::i18n::set_current(de);
+    assert_eq!(super::status_bar::status_message(&app), crate::i18n::message(de, &english));
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+}
+
 /// The status message of a failed script run shows text the script threw as it is, even when it
 /// reads like one of the app's own errors, and translates the words around it; the app's own error
 /// is translated. Both a run that ends in one call and a run the frames take to its end show it.
@@ -3626,6 +3715,41 @@ fn the_control_bar_opacity_drops_an_unfinished_value_when_the_selection_changes(
     assert_eq!((opacity(&bar, &a), opacity(&bar, &b)), (0.5, 0.01), "the typing gives the other object 1%, not 20+1");
 }
 
+/// With a part of a dynamic symbol instance selected, the Control bar's Opacity shows and edits the part's opacity, as
+/// the Transparency panel does, and the instance's own opacity shows again once the whole instance is selected.
+#[test]
+fn the_control_bar_opacity_shows_and_edits_a_selected_symbol_part() {
+    use egui::{Key, Modifiers};
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let rect = |app: &mut crate::VectorcraftApp, x: f64| {
+        app.run("shape.rectangle", json!({"x": x, "y": 50, "width": 40, "height": 40})).unwrap()["id"].clone()
+    };
+    let (left, right) = (rect(&mut app, 20.0), rect(&mut app, 200.0));
+    let instance = app.run("symbol.new", json!({"name": "Pair", "ids": [left, right], "type": "dynamic"})).unwrap()["id"].clone();
+    app.run("transparency.set", json!({"id": instance, "opacity": 75})).unwrap();
+    app.run("symbol.instance.setAppearance", json!({"id": instance, "path": [0], "opacity": 50})).unwrap();
+    app.run("symbol.instance.selectPart", json!({"id": instance, "path": [0]})).unwrap();
+    let mut bar = crate::tests::panel_harness::Panel::new(app, crate::chrome::control_bar);
+    bar.room(egui::vec2(2400.0, 300.0)).frame();
+    assert_eq!(bar.value_role("Opacity:", Role::SPIN_BUTTON).as_deref(), Some("50%"), "the field shows the part's opacity");
+
+    bar.click_role("Opacity:", Role::SPIN_BUTTON);
+    bar.key(Key::A, Modifiers::COMMAND);
+    bar.type_text("30");
+    bar.key(Key::Enter, Modifiers::NONE);
+    bar.frame();
+    assert_eq!(bar.app().session.transparency_info().opacity.map(f64::round), Some(30.0), "the part takes the typed value");
+    let node = vectorcraft_doc::NodeId(instance.as_u64().unwrap());
+    assert_eq!(bar.app().session.active().unwrap().doc.node(node).unwrap().opacity, 0.75, "the instance keeps its opacity");
+    assert_eq!(bar.value_role("Opacity:", Role::SPIN_BUTTON).as_deref(), Some("30%"));
+
+    bar.app().run("select.set", json!({"ids": [instance]})).unwrap();
+    bar.frame();
+    assert_eq!(bar.value_role("Opacity:", Role::SPIN_BUTTON).as_deref(), Some("75%"), "the whole instance shows its own opacity");
+}
+
 /// The arrow keys step the Control bar's Opacity by one percent at every press: 51% reads back from its f32 as
 /// 50.999999%, and the next Up still goes to 52%, as 99% going Down goes to 98%.
 #[test]
@@ -4842,7 +4966,7 @@ fn regular_width_tab_titles_widens_the_document_tabs() {
     let mut bar = Shown::new(app, egui::vec2(1600.0, 200.0), tabs_with_views);
     let fonts = |faces: &[EmbeddedFace]| {
         let semibold = Family::named(SEMIBOLD).weight(600);
-        UiFonts::new(&I18nScripts).craft_faces(vectorcraft_text::INTERFACE_FACES).craft_faces(faces).family(semibold)
+        UiFonts::new(&I18nScripts).craft_faces(&vectorcraft_text::INTERFACE_FACES).craft_faces(faces).family(semibold)
     };
     fonts(&[TAB]).install(bar.fixture.ctx());
     let read = |bar: &mut Shown| -> Vec<f32> {

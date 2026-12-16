@@ -38,7 +38,7 @@ mod symbol_nine_slice;
 pub mod symbol_overrides;
 mod symbol_pixel_aligned;
 mod symbol_registration;
-pub use inline::{InlineMeasured, InlinePass, SYMBOL_HALF, SYMBOL_SIZES};
+pub use inline::{InlineBounds, InlineMeasured, InlinePass, MAX_INLINE_DEPTH, SYMBOL_HALF, SYMBOL_SIZES};
 pub use shared::Shared;
 pub use symbol_export_type::{SYMBOL_EXPORT_TYPE, SymbolExportType};
 pub use symbol_nine_slice::{
@@ -81,6 +81,7 @@ pub mod separated;
 pub mod setup;
 pub mod shaper;
 pub mod slices;
+pub mod source_icc;
 pub mod style_libs;
 pub mod swatches;
 mod symbols;
@@ -94,7 +95,7 @@ pub mod twist;
 pub mod variables;
 pub mod xml_id;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// `skip_serializing_if` predicates: fields equal to their serde default are not written.
@@ -110,6 +111,7 @@ pub use compound_shape::ShapeMode;
 pub use corners::{LiveCorners, edit_corner_anchors, insert_corner_anchor, rebase_relative_radii, remove_corner_anchors};
 pub use craft_geom as geom;
 pub use depth::{MAX_DEPTH, MAX_SYMBOL_NODES};
+pub use document::owns_members_appearance;
 pub use graph::{
     ColumnDesign, ColumnType, DEFAULT_FILLED_LINE_WIDTH, FILLED_LINE_OUTLINE_WIDTH, Fractions, GraphDesign, GraphKind, GraphSpec, LabelRows,
     LabelStyles, MAX_FILLED_LINE_WIDTH, MAX_GRAPH_CATEGORIES, MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, PiePosition, PieSort, SeriesPaint, TickLength,
@@ -484,6 +486,18 @@ pub struct Document {
     /// find its objects too. Empty otherwise; never saved.
     #[serde(skip)]
     pub mounted_art: Vec<(Arc<Node>, serde_json::Value)>,
+    /// Verified placed art kept alive by an output document and its copies, never saved.
+    #[serde(skip)]
+    prepared_placed: Arc<BTreeMap<String, Arc<placed_document::ReadDocument>>>,
+    /// Image keys of placements replaced by their saved previews for output, never saved.
+    #[serde(skip)]
+    placed_preview_keys: BTreeSet<String>,
+    /// Output previews whose source search hit the read limit, never saved.
+    #[serde(skip)]
+    placed_preview_read_limit: BTreeSet<String>,
+    /// Linked raster previews whose output search did not reach every enclosing copy.
+    #[serde(skip)]
+    image_preview_read_limit: BTreeSet<String>,
     /// Placement reads retained by a prepared document while its mounted resources are in use.
     #[serde(skip)]
     placed_reads: placed_document::PlacedReads,

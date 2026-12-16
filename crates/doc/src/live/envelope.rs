@@ -837,11 +837,16 @@ pub(super) fn expand_envelope(
     frame: Affine,
     hooks: Hooks,
 ) -> Vec<Node> {
+    // Keep the source bounds and each group's geometry intact. Only skip hidden direct content.
+    let members = content.iter().filter(|c| hooks.reserve.is_none() || c.visible);
     let Some(map) = EnvelopeMap::new(content, kind, frame, options) else {
-        if !reserve_placement_work(|| content.iter().map(|n| n.count_with_masks()).fold(0, usize::saturating_add)) {
+        if !reserve_placement_work(|| members.clone().map(|n| n.count_with_masks()).fold(0, usize::saturating_add)) {
             return vec![];
         }
-        return content.iter().map(|c| (**c).clone()).collect();
+        return members
+            .map(|c| hooks.reserve.is_none_or(|reserve| reserve(c.count_with_masks())).then(|| (**c).clone()))
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default();
     };
     let src = map.src();
     let fid = if fidelity.is_finite() { fidelity.clamp(0.0, 100.0) / 100.0 } else { 0.5 };
@@ -851,13 +856,14 @@ pub(super) fn expand_envelope(
         piece: src.width().hypot(src.height()).max(1e-6) / (8.0 + fid * 56.0),
         eps: (src.width().max(src.height()) * 0.05).max(0.5),
         cells: (4.0 + fid * 12.0).round() as usize,
-        hooks,
+        hooks: hooks.child(),
         options,
         depth: 0,
         type_outlines: false,
         prepaid: None,
+        hidden: false,
     };
-    content.iter().map_while(|c| map_node(c, &w)).collect()
+    members.map(|c| map_node(c, &w)).collect::<Option<Vec<_>>>().unwrap_or_default()
 }
 
 /// Geometric content measurement with the envelope's glyph and blank-type rules.

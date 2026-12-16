@@ -272,6 +272,12 @@ pub fn stain(inst: &Node) -> Option<(Color, f32)> {
     Some((f.paint.color()?, f.opacity))
 }
 
+/// Whether an instance can change any of its definition's paints.
+pub fn repaints(inst: &Node) -> bool {
+    matches!(inst.kind, NodeKind::SymbolInstance { .. })
+        && (inst.extras().symbol_overrides.iter().any(|o| o.fill.is_some() || o.stroke.is_some()) || stain(inst).is_some())
+}
+
 /// A symbol's art for instance `inst`, as the canvas draws it: with the instance's own appearance
 /// changes to it ([`dynamic_art`]), stained by the instance's fill ([`stain`]). Generated
 /// Repeater colors then replace visible paints, including gradients, as direct copies do.

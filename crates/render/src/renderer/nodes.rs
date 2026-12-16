@@ -335,6 +335,36 @@ impl Renderer {
         self.layer_mode(f).enter()
     }
 
+    /// When the stroke trimming key changed since the last check
+    /// ([`effects::stroke::trim_key`]), drop every cached outline and piece of
+    /// geometry or art that can hold one: stroke outlines and gradient slices, effect geometry and
+    /// art, bounds, clipping regions, measured art, placed document art, live object evaluations,
+    /// cached type pixels, and the rasters of raster effects.
+    pub(crate) fn check_trim_lobes(&mut self) {
+        let key = effects::stroke::trim_key();
+        if key == self.trim_key {
+            return;
+        }
+        self.trim_key = key;
+        self.strokes.clear();
+        self.moved_strokes.clear();
+        self.char_strokes.clear();
+        self.type_edges.clear();
+        self.stroke_slices.clear();
+        self.moved_slices.clear();
+        self.geom.clear();
+        self.fx_geom.clear();
+        self.fx_stages.clear();
+        self.fx_arts.clear();
+        self.clips.clear();
+        self.clip_paints.clear();
+        self.shadows.clear();
+        self.pixel_fx.clear();
+        self.placed_arts.clear();
+        self.live.clear();
+        self.let_go_of_measured();
+    }
+
     /// When a plug-in has been installed or removed since the last check
     /// ([`effects::plugin_revision`]), drop what the caches keep from plug-in effects: the effect
     /// geometry of paths with a plug-in effect, the cull bounds of objects that have one or hold one,
@@ -347,8 +377,9 @@ impl Renderer {
     ///
     /// The same caches are dropped when a live-effect plug-in that paints its pieces is installed
     /// and the names of `doc`'s swatches or patterns have changed since the last check: whether its
-    /// pieces are used depends on those names.
+    /// pieces are used depends on those names. Before that, [`Self::check_trim_lobes`] runs.
     pub(crate) fn check_plugins(&mut self, doc: &Document) {
+        self.check_trim_lobes();
         let revision = effects::plugin_revision();
         let mut stale = false;
         if revision != self.plugin_revision {
@@ -371,7 +402,7 @@ impl Renderer {
             // The art of a group holds what its members' plug-in effects draw.
             self.fx_arts.retain(|(node, ..)| !holds_plugin_effect(node));
             // A clipping path's plug-in effects shape the region it clips to.
-            self.clips.retain(|(node, _)| !holds_plugin_effect(node));
+            self.clips.retain(|(node, ..)| !holds_plugin_effect(node));
         }
     }
 
@@ -379,14 +410,17 @@ impl Renderer {
     /// outlining text and uniting shapes is too slow to repeat every frame.
     pub(crate) fn clip_of(&mut self, a: &Arc<Node>) -> Option<Arc<(BezPath, FillRule)>> {
         let key = Arc::as_ptr(a) as usize;
-        if let Some((node, region)) = self.clips.get(&key, self.stamp)
+        if let Some((node, region, fallback)) = self.clips.get(&key, self.stamp)
             && Arc::ptr_eq(node, a)
         {
+            if *fallback {
+                effects::stroke::note_lobe_fallback();
+            }
             return region.clone();
         }
-        let region = effects::clip_outline(a).map(Arc::new);
+        let (region, fallback) = effects::stroke::with_lobe_fallback(|| effects::clip_outline_for_output(a).map(Arc::new));
         let bytes = size_of::<ClipEntry>() + region.as_ref().map_or(0, |r| lru::path_bytes(&r.0));
-        self.clips.insert(key, (a.clone(), region.clone()), bytes, self.stamp);
+        self.clips.insert(key, (a.clone(), region.clone(), fallback), bytes, self.stamp);
         region
     }
 
@@ -483,6 +517,7 @@ impl Renderer {
             && let Some(region) = self.clip_of(&m.art)
             && shape_masked_image(a, im, &region.0)
         {
+            effects::stroke::note_baked_lobe_fallback(a);
             self.draw_image_in(
                 ctx,
                 f,
@@ -555,8 +590,8 @@ impl Renderer {
         let separating = f.opts.proof.as_ref().is_some_and(|p| p.separations.is_some());
         // Separation settings describe the object's inks, never the mask's luminance. This
         // applies to colorized images, ordinary images and generated art inside the mask.
-        let original = f.unseparated;
-        let symbols = original.map(|doc| doc.symbol_boxes().quick());
+        let symbols = f.unseparated;
+        let original = symbols.map(crate::SymbolBoxes::document);
         let opts = if original.is_some() {
             RenderOptions { proof: None, overprint_preview: false, ..f.opts.clone() }
         } else {
@@ -568,7 +603,7 @@ impl Renderer {
             ink: Ink::Display,
             plates: if preserving || separating || original.is_some() { None } else { f.plates },
             doc: original.unwrap_or(f.doc),
-            symbols: symbols.as_ref().unwrap_or(f.symbols),
+            symbols: symbols.unwrap_or(f.symbols),
             opts: &opts,
             unseparated: None,
             brush_plate: None,
@@ -594,6 +629,7 @@ impl Renderer {
 
     /// Everything [`Self::draw_arc`] does after culling.
     fn draw_arc_body(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>) {
+        effects::stroke::note_baked_lobe_fallback(a);
         // A layer with effects of its own draws them in the mode its Layer Options give it, as
         // `draw_node` draws any other layer.
         if let Some(mode) = self.layer_mode(f).inside(a) {
@@ -762,6 +798,7 @@ impl Renderer {
 
     /// [`Self::draw_layer_node`] past isolation mode's dimming.
     fn draw_layer_node_now(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node) {
+        effects::stroke::note_baked_lobe_fallback(n);
         if fx::has_object_fx(n) {
             return self.draw_object_fx(ctx, f, &Arc::new(n.clone()), false);
         }
@@ -921,6 +958,7 @@ impl Renderer {
                 // (`path_of`): a compound path of thousands of members is not assembled again in
                 // every frame.
                 if let Some(bp) = self.owner_path(f, n).or_else(|| n.stroke_path().map(Arc::new)) {
+                    effects::stroke::note_baked_compound_lobe_fallback(n);
                     self.draw_shape(ctx, f, n, &bp, *rule);
                 }
             }
@@ -946,10 +984,10 @@ impl Renderer {
                     self.symbol_nodes = used;
                     if let Some((art, kept)) = placed {
                         let original = f
-                            .unseparated
-                            .and_then(|doc| doc.symbols.iter().find(|s| s.name == *symbol))
+                            .source_symbol(symbol)
                             .map(|sym| vectorcraft_doc::symbol_overrides::instance_art(&sym.art, f.unseparated_node(n.id).unwrap_or(n)));
-                        let frame = Frame { unseparated_art: original.as_ref(), ..*f };
+                        let source = original.as_ref().map(crate::frame::SourceArt::new);
+                        let frame = Frame { unseparated_art: source.as_ref().map(|art| art as &dyn crate::frame::SourceNodes), ..*f };
                         self.draw_placed_art(ctx, &frame, &art, kept);
                     }
                 }

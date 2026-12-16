@@ -155,7 +155,8 @@ pub(crate) fn region_image(doc: &vectorcraft_doc::Document, region: craft_geom::
     region_image_overprints(doc, region, px, false)
 }
 
-/// A region thumbnail with character overprints darkened when drawing a separated plate.
+/// A region thumbnail with character overprints darkened when drawing a separated plate or a
+/// simulated composite.
 pub(crate) fn region_image_overprints(doc: &vectorcraft_doc::Document, region: craft_geom::Rect, px: u32, overprints: bool) -> egui::ColorImage {
     let scale = f64::from(px) / region.width().max(region.height()).max(1.0);
     let opts = vectorcraft_render::RenderOptions {

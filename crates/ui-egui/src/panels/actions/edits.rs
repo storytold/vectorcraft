@@ -490,8 +490,9 @@ pub fn insert_stop(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String>
 /// `assets.add` with the item's params, without the click's panel reveal. An Object › Align item's
 /// step holds the params that clicking the item sends now
 /// ([`crate::panels::align::menu_align_params`]), and an Effect › Pathfinder item's step holds the
-/// Pathfinder Options in force now ([`crate::dialogs::pathfinder_options::menu_effect_params`]), so
-/// a later change of either does not change the step. A View menu item that the app runs itself
+/// Pathfinder Options in force now ([`crate::dialogs::pathfinder_options::menu_effect_params`]).
+/// A command that journals `trimInnerStrokeLobes` holds the setting in force at insertion too.
+/// The step keeps these values for playback. A View menu item that the app runs itself
 /// ([`crate::menus::plays_in_app`]) plays on its own, with no undo step. The place is as
 /// [`insert_stop`] takes it, and the step is selected as a stop is. A command and params that no such
 /// item has, a param of another type, params that are not an object, or a place [`insert_stop`]
@@ -511,11 +512,16 @@ pub fn insert_menu_item(app: &mut VectorcraftApp, p: &Value) -> Result<Value, St
     if !items.iter().any(|item| item.command == command && item.params == params) {
         return Err("no menu item that can be inserted runs this command".into());
     }
-    let params = match command {
+    let mut params = match command {
         "object.align" => crate::panels::align::menu_align_params(app, params),
         "effect.apply" => crate::dialogs::pathfinder_options::menu_effect_params(app, params),
         _ => params,
     };
+    if vectorcraft_engine::TRIM_PARAM_COMMANDS.contains(&command)
+        && let Some(fields) = params.as_object_mut()
+    {
+        fields.entry("trimInnerStrokeLobes").or_insert_with(|| json!(vectorcraft_render::effects::stroke::trims_inner_lobes()));
+    }
     insert(app, p, ActionStep::new(command, params))
 }
 

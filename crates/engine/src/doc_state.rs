@@ -14,6 +14,20 @@ pub(crate) struct IsolationChanges {
     edit_choice: u64,
 }
 
+/// A repeatable Select command and the selection it used as its reference.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LastSelectionCommand {
+    pub command: String,
+    pub params: Value,
+    pub objects: Vec<NodeId>,
+    pub target: Option<NodeId>,
+    pub type_paths: bool,
+    /// The object a Select Same command took its reference from, when it had one.
+    pub reference: Option<NodeId>,
+    /// The active Appearance row's index and the row itself.
+    pub appearance_item: Option<(usize, vectorcraft_doc::AppearanceItem)>,
+}
+
 /// A document's window as the desktop app shows it ([`crate::Session::window_views`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WindowView {
@@ -121,9 +135,8 @@ pub struct DocState {
     /// `corners` when it scales; a drag keeps the params of its last preview with the values that
     /// preview noted ([`Session::note_journal`]).
     pub last_transform: Option<LastTransform>,
-    /// What Select → Reselect repeats: the last selection command, its params and the objects
-    /// selected when it ran (a Same command's reference objects).
-    pub last_selection_cmd: Option<(String, Value, Vec<NodeId>)>,
+    /// What Select → Reselect repeats, including the selection modes used by the reference.
+    pub last_selection_cmd: Option<LastSelectionCommand>,
     /// The saved selection last recalled (`select.recall`), which Select → Update Selection
     /// changes. It is not saved with the file, and a recall is not an undo step.
     pub recalled_selection: RecalledSelection,
@@ -375,6 +388,7 @@ struct ArtToFit {
     doc: std::sync::Weak<Document>,
     indices: Vec<usize>,
     outside: (u64, u64, u64),
+    trim: u64,
     any: bool,
 }
 
@@ -771,9 +785,8 @@ impl DocState {
     /// menu asks on every frame it is open, and measuring builds the solids of 3D effects, so the
     /// answer is kept for this version of the document and those artboards, and a change of the
     /// selection or the view keeps it. It is measured again when what the measure reads outside the
-    /// document changes: the installed plug-ins, whose effects draw art; the installed fonts and the
-    /// hyphenation exceptions, which set the bounds of all type; and the placed files read or let
-    /// go, whose art a Pathfinder effect draws.
+    /// document changes. Those inputs include the installed plug-ins, the fonts and hyphenation
+    /// exceptions, the placed files read or let go, and stroke trimming.
     pub fn any_art_to_fit(&self, indices: &[usize]) -> bool {
         self.any_art_to_fit_with(
             indices,
@@ -784,6 +797,7 @@ impl DocState {
     /// ([`vectorcraft_text::layout_inputs`]) and the placed files' reads
     /// ([`vectorcraft_doc::placed_document::reads_revision`]).
     pub(crate) fn any_art_to_fit_with(&self, indices: &[usize], outside: (u64, u64, u64)) -> bool {
+        let trim = vectorcraft_render::effects::stroke::trim_key();
         // Measuring runs renderer and plug-in code; should it ever ask again while measuring, it
         // is measured without being kept rather than borrowed twice.
         let Ok(mut last) = self.art_to_fit.try_borrow_mut() else {
@@ -794,6 +808,7 @@ impl DocState {
             && std::ptr::eq(k.doc.as_ptr(), Arc::as_ptr(&self.doc))
             && k.indices == indices
             && k.outside == outside
+            && k.trim == trim
         {
             return k.any;
         }
@@ -802,7 +817,7 @@ impl DocState {
         // One renderer measures every artboard: each object once.
         let mut r = vectorcraft_render::Renderer::new();
         let any = indices.iter().filter_map(|i| self.doc.artboards.get(*i)).any(|a| !a.locked && r.art_bounds_on(&self.doc, a.rect).is_some());
-        *last = Some(ArtToFit { doc: Arc::downgrade(&self.doc), indices: indices.to_vec(), outside, any });
+        *last = Some(ArtToFit { doc: Arc::downgrade(&self.doc), indices: indices.to_vec(), outside, trim, any });
         any
     }
     /// Unsaved changes: the document differs from the saved one (selection changes and changes that
@@ -868,7 +883,7 @@ impl DocState {
             let rows = |d: &Document, id| d.node_uncached(id).map(|n| n.appearance.items.len());
             let changed = it.appearance_rows_changed || it.selection.subjects().first().is_some_and(|id| rows(&it.doc, *id) != rows(&self.doc, *id));
             let selection = match self.history.undo.last() {
-                Some(l) if l.selection == it.selection => l.selection.clone(),
+                Some(l) if l.selection == it.selection && l.selection.pen_endpoint.0 == it.selection.pen_endpoint.0 => l.selection.clone(),
                 _ => it.selection,
             };
             let effect = std::mem::replace(&mut self.effect_step, it.effect);
@@ -944,7 +959,11 @@ impl DocState {
         e.effect = effect.filter(|id| crate::history::effect_step_label(id) == Some(e.label.as_str()));
         e.gradient_marks = gradient_marks;
         self.history.undo.push(e);
-        self.history.clear_redo();
+        let group_redo = self.undo_group.as_mut().map(|group| {
+            group.earlier_redo.extend(group.redo.drain(..).filter(|e| !e.group_redo));
+            &mut group.redo
+        });
+        self.history.clear_redo(group_redo);
         self.history.trim();
     }
     /// Whether the interaction whose selection snapshot `selection` points to was canceled. Only an interaction
@@ -1093,34 +1112,42 @@ impl DocState {
     /// on. The selection and the document get the new art; the document's changes in place, so a
     /// selection change doesn't replace the document.
     pub(crate) fn protect_locked_artboards(&mut self, was: &[NodeId], old: &std::collections::HashSet<NodeId>, before: Option<&Document>) {
-        let new_art: std::collections::HashSet<NodeId> = {
-            let (doc, locks) = (&self.doc, self.doc.locked_artboards());
-            if locks.is_empty() {
-                Default::default()
-            } else {
-                // `was` and `old` name the objects of the document they were selected in.
-                let then = before.unwrap_or(doc);
-                let was: std::collections::HashSet<NodeId> =
-                    was.iter().filter_map(|o| then.layer_object(*o)).map(|n| n.id).filter(|o| old.contains(o)).collect();
-                let selected: Vec<(NodeId, &vectorcraft_doc::Node)> =
-                    self.selection.objects.iter().filter_map(|o| doc.layer_object(*o).map(|n| (*o, n))).collect();
-                // One walk of the document before the edit finds where the selected objects were;
-                // the objects the edit made aren't in it.
-                let paths = before.filter(|_| !selected.is_empty()).map(|b| b.index_paths(selected.iter().flat_map(|(o, n)| [*o, n.id])));
-                let new = |o: NodeId, object: NodeId| {
-                    was.contains(&object)
-                        || before.zip(paths.as_ref()).is_some_and(|(b, p)| {
-                            !p.contains_key(&object) || p.get(&o).and_then(|p| b.layer_object_at(p)).is_some_and(|n| was.contains(&n.id))
-                        })
-                };
-                selected.into_iter().filter(|(o, n)| new(*o, n.id) && locks.overlaps(n)).map(|(_, n)| n.id).collect()
-            }
-        };
+        let new_art = self.new_art_on_locked_artboards(&self.doc.locked_artboards(), &self.selection.objects, was, old, before);
         if new_art != *self.selection.new_art {
             self.selection.new_art = Arc::new(new_art);
         }
         self.sync_new_art();
         self.selection.deselect_on_locked_artboards(&self.doc);
+    }
+
+    /// The layer objects that stay editable as new art in `selected`, without changing the
+    /// selection or the document. The caller can reuse `locks` to filter the other objects.
+    pub(crate) fn new_art_on_locked_artboards(
+        &self,
+        locks: &vectorcraft_doc::LockedArtboards<'_>,
+        selected: &[NodeId],
+        was: &[NodeId],
+        old: &std::collections::HashSet<NodeId>,
+        before: Option<&Document>,
+    ) -> std::collections::HashSet<NodeId> {
+        if locks.is_empty() || (before.is_none() && old.is_empty()) {
+            return Default::default();
+        }
+        // `was` and `old` name the objects of the document they were selected in.
+        let then = before.unwrap_or(&self.doc);
+        let was: std::collections::HashSet<NodeId> =
+            was.iter().filter_map(|o| then.layer_object(*o)).map(|n| n.id).filter(|o| old.contains(o)).collect();
+        let selected: Vec<(NodeId, &vectorcraft_doc::Node)> = selected.iter().filter_map(|o| self.doc.layer_object(*o).map(|n| (*o, n))).collect();
+        // One walk of the document before the edit finds where the selected objects were;
+        // the objects the edit made aren't in it.
+        let paths = before.filter(|_| !selected.is_empty()).map(|b| b.index_paths(selected.iter().flat_map(|(o, n)| [*o, n.id])));
+        let new = |o: NodeId, object: NodeId| {
+            was.contains(&object)
+                || before.zip(paths.as_ref()).is_some_and(|(b, p)| {
+                    !p.contains_key(&object) || p.get(&o).and_then(|p| b.layer_object_at(p)).is_some_and(|n| was.contains(&n.id))
+                })
+        };
+        selected.into_iter().filter(|(o, n)| new(*o, n.id) && locks.overlaps(n)).map(|(_, n)| n.id).collect()
     }
     /// Give the document the selection's new art ([`Selection::new_art`]), less the objects the
     /// selection no longer holds: after Undo, Redo or a failed batch brings back a document and
@@ -1138,6 +1165,28 @@ impl DocState {
             self.doc.new_art.set(self.selection.new_art.clone());
         }
     }
+
+    /// A saved selection can hold new art on a locked artboard. Apply that exemption before
+    /// checking editability. A layer target survives the loss of its selected art.
+    pub(crate) fn filter_restored_selection(&mut self) {
+        self.sync_new_art();
+        let target = self.selection.target.filter(|&id| self.doc.is_editable(id));
+        self.selection.deselect_uneditable(&self.doc);
+        self.selection.target = target.filter(|&id| self.selection.target == Some(id) || self.doc.node(id).is_some_and(|n| n.is_layer()));
+        self.sync_new_art();
+    }
+
+    /// A change in object picks makes the last object's layer current.
+    pub(crate) fn follow_selection_layer(&mut self, before: &[NodeId]) {
+        if self.selection.objects != before
+            && let Some(layer) = self.selection.objects.last().and_then(|id| self.doc.layer_containing(*id)).filter(|l| self.doc.is_editable(*l))
+            && self.active_layer != Some(layer)
+        {
+            self.active_layer = Some(layer);
+            self.layer_rows.clear();
+        }
+    }
+
     pub fn title(&self) -> String {
         let name = self
             .path

@@ -58,8 +58,7 @@ pub(crate) fn text_layout<'a>(doc: &Document, text: &'a TextObject) -> (Cow<'a, 
     (text, layout)
 }
 
-/// How deep inline graphics nest before they are left out.
-pub(crate) const MAX_INLINE_DEPTH: u32 = 4;
+pub(crate) use vectorcraft_doc::MAX_INLINE_DEPTH;
 
 pub(crate) struct Exporter<'a> {
     doc: &'a Document,
@@ -94,6 +93,9 @@ pub(crate) struct Exporter<'a> {
     lab_spots: Vec<(String, vectorcraft_color::cms::Lab)>,
     /// Images may ask viewers to smooth them (not in PDF/A).
     interpolate: bool,
+    /// PDF 1.3 page images must be opaque. Raster edge coverage uses a clipping path.
+    pdf13: bool,
+    translucent_contour: bool,
     /// Conic gradients may be written as sweep shadings, whose PostScript calculator functions
     /// PDF/A forbids; otherwise they are drawn as images ([`Self::area_paint`]).
     sweeps: bool,

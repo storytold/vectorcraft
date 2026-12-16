@@ -1077,3 +1077,99 @@ fn fragment_scaling_keeps_tiny_effective_list_indent() {
         }
     }
 }
+
+#[test]
+fn baking_text_scale_preserves_character_contour_paint() {
+    use crate::color::{Color, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(
+        GradientKind::Contour,
+        vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)],
+    ))));
+    let mut text = TextObject::point(Point::ZERO, "Type", CharStyle { fill: paint.clone(), stroke: paint, stroke_width: 2.0, ..Default::default() });
+    text.xf = Affine::scale(2.0);
+    assert!(text.scale_text_attributes());
+    for paint in [&text.runs[0].style.fill, &text.runs[0].style.stroke] {
+        let Paint::Gradient(g) = paint else { panic!("expected a contour gradient") };
+        assert_eq!(g.contour().unwrap().distance, 2.0 * ContourGradient::default().distance);
+    }
+    assert_eq!(text.runs[0].style.stroke_width, 4.0);
+    assert_eq!(text.xf, Affine::IDENTITY);
+    text.xf = Affine::scale_non_uniform(2.0, 3.0);
+    assert!(!text.scale_text_attributes());
+    assert_eq!(text.xf, Affine::scale_non_uniform(2.0, 3.0));
+
+    text.xf = Affine::scale(ContourGradient::MAX_DISTANCE);
+    let size = text.runs[0].style.size;
+    assert!(!text.scale_text_attributes());
+    assert_eq!(text.runs[0].style.size, size, "a refused bake leaves character attributes intact");
+}
+
+#[test]
+fn baking_non_uniform_text_scale_keeps_disabled_contour_stroke() {
+    use crate::color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let stroke = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(
+        GradientKind::Contour,
+        vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)],
+    ))));
+    let mut text = TextObject::point(Point::ZERO, "Type", CharStyle { stroke: stroke.clone(), stroke_width: 0.0, ..Default::default() });
+    text.xf = Affine::scale_non_uniform(2.0, 3.0);
+    let expected = text.effective_char_style(&text.runs[0].style).unwrap();
+    assert!(text.scale_text_attributes());
+    assert_eq!(text.xf, Affine::IDENTITY);
+    let style = &text.runs[0].style;
+    assert_eq!(style.size, expected.size);
+    assert_eq!(style.h_scale, expected.h_scale);
+    assert_eq!(style.stroke, stroke);
+    assert!(!style.has_stroke());
+}
+
+#[test]
+fn baking_non_uniform_text_scale_keeps_clear_character_contour_paint() {
+    use crate::color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let mut stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    for stop in &mut stops {
+        stop.opacity = 0.0;
+    }
+    let contour = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Contour, stops))));
+    for style in
+        [CharStyle { stroke: contour.clone(), stroke_width: 2.0, ..Default::default() }, CharStyle { fill: contour.clone(), ..Default::default() }]
+    {
+        let mut text = TextObject::point(Point::ZERO, "Type", style.clone());
+        text.xf = Affine::scale_non_uniform(2.0, 3.0);
+        let expected = text.effective_char_style(&style).unwrap();
+        assert_eq!(text.try_scale_text_attributes(), Ok(true));
+        assert_eq!(text.xf, Affine::IDENTITY);
+        let baked = &text.runs[0].style;
+        assert_eq!((baked.size, baked.h_scale), (expected.size, expected.h_scale));
+        assert_eq!((&baked.fill, &baked.stroke), (&style.fill, &style.stroke));
+    }
+}
+
+#[test]
+fn live_art_outset_includes_character_fill_contours() {
+    use crate::color::{Color, ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+    use crate::{Node, NodeId, NodeKind, RepeatSpec};
+    use std::sync::Arc;
+
+    let mut style = CharStyle::default();
+    let plain = TextObject::point(Point::ZERO, "Type", style.clone());
+    let repeat = |text| {
+        let art = Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(text))));
+        Node::new(NodeId(2), NodeKind::Repeat(RepeatSpec::grid(vec![art], 10.0, 10.0)))
+    };
+    let plain = repeat(plain);
+    assert_eq!(plain.visual_bounds(), plain.geometric_bounds());
+    let gradient = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]);
+    style.fill = Paint::Gradient(Box::new(GradientPaint {
+        contour: Some(ContourGradient { distance: 8.0, direction: ContourDirection::Outward }),
+        ..GradientPaint::new(gradient)
+    }));
+    let contour = repeat(TextObject::point(Point::ZERO, "Type", style));
+    assert_eq!(contour.geometric_bounds(), plain.geometric_bounds());
+    let (visual, geometric) = (contour.visual_bounds().unwrap(), contour.geometric_bounds().unwrap());
+    assert!(visual.x0 < geometric.x0 && visual.x1 > geometric.x1);
+    assert!(visual.y0 < geometric.y0 && visual.y1 > geometric.y1);
+}

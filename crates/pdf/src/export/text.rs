@@ -3,6 +3,7 @@ use craft_geom::Point;
 use super::MAX_INLINE_DEPTH;
 use super::exporter::{GlyphLine, blend, in_range, norm, to_path, writable, xf};
 use super::images::embed;
+use super::nodes::PaintOverprint;
 use super::{
     Affine, AppearanceItem, BezPath, BlendMode, Color, Cow, Embedding, Exporter, Fill, FillRule, Glyph, GlyphId, KrillaGlyph, ListMarker, Mark, Node,
     NormalizedF32, Paint, Path, Rect, Shape, Size, Surface, TextLayout, TextObject, krilla, write,
@@ -65,7 +66,8 @@ impl Exporter<'_> {
             let fill = &run.style.fill;
             // Colour bitmap glyphs (emoji) real text doesn't write: all of them, or those it leaves.
             let mut images: Option<Vec<usize>> = None;
-            self.char_overprinting(s, run.style.overprint_fill, fill, |ex, s| {
+            let overprint = PaintOverprint::Character(run.style.overprint_fill);
+            overprint.draw_non_contour(self, s, fill, |ex, s| {
                 s.push_transform(&text_space);
                 // The outlines left to fill as paths: all of them, or those real text leaves.
                 let outlines = match plain.as_deref().filter(|_| !fill.is_none() && !ex.area_paint(fill, true)) {
@@ -77,9 +79,9 @@ impl Exporter<'_> {
                     }
                     None => Cow::Borrowed(&bp),
                 };
-                let opaque = (1.0, BlendMode::Normal);
+                let style = (1.0, BlendMode::Normal, overprint);
                 if let Some(path) = to_path(s, &outlines)
-                    && !ex.area(s, &path, krilla::paint::FillRule::NonZero, fill, opaque, layout.bounds, outlines.bounding_box(), true)
+                    && !ex.area(s, (&path, &outlines), krilla::paint::FillRule::NonZero, fill, style, layout.bounds, outlines.bounding_box(), true)
                     && let Some(paint) = ex.paint(s, fill, layout.bounds)
                 {
                     s.set_stroke(None);
@@ -130,11 +132,8 @@ impl Exporter<'_> {
             if let Some(path) = path {
                 // Character strokes are drawn in text space, with their cap, join and dashes.
                 let st = run.style.stroke_layer();
-                self.char_overprinting(s, st.overprint, &st.paint, |ex, s| {
-                    s.push_transform(&text_space);
-                    ex.stroke(s, (&bp, None), &path, FillRule::NonZero, &st, page, layout.bounds);
-                    s.pop();
-                });
+                let overprint = PaintOverprint::Character(st.overprint);
+                self.stroke(s, (&bp, None), &path, FillRule::NonZero, &st, page, layout.bounds, overprint, Some(&text_space));
             }
         }
         s.set_fill(None);
@@ -175,24 +174,29 @@ impl Exporter<'_> {
     ) {
         for item in items {
             match item {
-                AppearanceItem::Fill(fl) if fl.visible => self.overprinting(s, fl.overprint, &fl.paint, |ex, s| {
-                    if !ex.area(s, path, krilla::paint::FillRule::NonZero, &fl.paint, (fl.opacity, fl.blend), tb, bp.bounding_box(), true)
-                        && let Some(paint) = ex.paint(s, &fl.paint, tb)
-                    {
-                        let bl = fl.blend != BlendMode::Normal;
-                        if bl {
-                            s.push_blend_mode(blend(fl.blend));
+                AppearanceItem::Fill(fl) if fl.visible => {
+                    let overprint = PaintOverprint::Object(fl.overprint);
+                    overprint.draw_non_contour(self, s, &fl.paint, |ex, s| {
+                        let style = (fl.opacity, fl.blend, overprint);
+                        if !ex.area(s, (path, bp), krilla::paint::FillRule::NonZero, &fl.paint, style, tb, bp.bounding_box(), true)
+                            && let Some(paint) = ex.paint(s, &fl.paint, tb)
+                        {
+                            let bl = fl.blend != BlendMode::Normal;
+                            if bl {
+                                s.push_blend_mode(blend(fl.blend));
+                            }
+                            s.set_stroke(None);
+                            s.set_fill(Some(Fill { paint, opacity: norm(fl.opacity), rule: krilla::paint::FillRule::NonZero }));
+                            s.draw_path(path);
+                            if bl {
+                                s.pop();
+                            }
                         }
-                        s.set_stroke(None);
-                        s.set_fill(Some(Fill { paint, opacity: norm(fl.opacity), rule: krilla::paint::FillRule::NonZero }));
-                        s.draw_path(path);
-                        if bl {
-                            s.pop();
-                        }
-                    }
-                }),
+                    });
+                }
                 AppearanceItem::Stroke(st) if st.visible && st.width > 0.0 => {
-                    self.overprinting(s, st.overprint, &st.paint, |ex, s| ex.stroke(s, (bp, source), path, FillRule::NonZero, st, page, tb))
+                    let overprint = PaintOverprint::Object(st.overprint);
+                    self.stroke(s, (bp, source), path, FillRule::NonZero, st, page, tb, overprint, None);
                 }
                 _ => {}
             }

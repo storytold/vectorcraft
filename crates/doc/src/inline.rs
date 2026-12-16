@@ -2,7 +2,7 @@
 //! from the document's symbols, which the text layout needs to size and place it.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock, Weak};
 
@@ -16,6 +16,8 @@ use crate::{Document, Node, NodeId, NodeKind, Symbol, SymbolBoxes, TextObject};
 pub const SYMBOL_SIZES: &str = "symbolSizes";
 /// Half the side of the square symbol art is normalised to.
 pub const SYMBOL_HALF: f64 = 10.0;
+/// How many nested inline graphics can draw inside one another.
+pub const MAX_INLINE_DEPTH: u32 = 4;
 
 /// The box symbol art `art` is measured by in [`Document::symbol_art_bounds`]: its visual bounds,
 /// or its geometric bounds when it has no visual bounds.
@@ -93,27 +95,24 @@ impl Document {
         found
     }
 
-    /// Does `t` have inline graphics whose resolved bounds differ from the document's symbols?
-    fn inline_stale(&self, t: &TextObject) -> bool {
-        stale_by(t, &|n| self.inline_art_bounds(n))
+    /// Resolve inline bounds repeatedly against this immutable document, sharing symbol validation
+    /// and measurements across text objects.
+    pub fn inline_bounds(&self) -> InlineBounds<'_> {
+        InlineBounds { doc: self, cycles: OnceCell::new(), measured: Measured::default() }
     }
 
     /// `t` with its inline graphics' art bounds resolved from this document's symbols (borrowed
     /// when nothing changes). Renderers and exporters lay text out through this, so they never
     /// depend on the cached bounds being current.
     pub fn inline_resolved<'a>(&self, t: &'a TextObject) -> Cow<'a, TextObject> {
-        if !self.inline_stale(t) {
-            return Cow::Borrowed(t);
-        }
-        let mut t = t.clone();
-        self.resolve_text_inline(&mut t);
-        Cow::Owned(t)
+        self.inline_bounds().resolve(t)
     }
 
     /// Fill in the art bounds of `t`'s inline graphics ([`Self::inline_art_bounds`]); returns
     /// whether any changed (the text's cached layout is then cleared).
     pub fn resolve_text_inline(&self, t: &mut TextObject) -> bool {
-        resolve_runs(t, &|n| self.inline_art_bounds(n))
+        let bounds = self.inline_bounds();
+        resolve_runs(t, &|name| bounds.bounds(name))
     }
 
     /// Resolve the inline graphics of every text object in the document (after opening a document
@@ -203,6 +202,38 @@ impl Document {
                 .all(|(a, b)| a.name == b.name && a.art.len() == b.art.len() && a.art.iter().zip(&b.art).all(|(x, y)| Arc::ptr_eq(x, y)))
             && crate::Shared::ptr_eq(&self.unknown, &last.unknown)
             && kept.0.iter().all(|(name, b)| self.inline_art_bounds(name) == *b)
+    }
+}
+
+/// Inline symbol bounds for a read-only pass. The document borrow keeps the validated symbol graph
+/// and each name's measurement current for the lifetime of the pass.
+pub struct InlineBounds<'a> {
+    doc: &'a Document,
+    cycles: OnceCell<Cycles>,
+    measured: Measured,
+}
+
+impl InlineBounds<'_> {
+    fn bounds(&self, name: &str) -> Option<Rect> {
+        self.measured.get(name, || {
+            let (cyclic, names) = self.cycles.get_or_init(|| self.doc.inline_cycles());
+            if cyclic.contains(name) {
+                return None;
+            }
+            // Give each name the same placement budget as a standalone bounds query.
+            self.doc.symbol_art_bounds_in(name, &self.doc.symbol_boxes().with_names(names))
+        })
+    }
+
+    /// Borrow `t` if its inline bounds are current. Otherwise return a resolved copy.
+    pub fn resolve<'t>(&self, t: &'t TextObject) -> Cow<'t, TextObject> {
+        let bounds = |name: &str| self.bounds(name);
+        if !stale_by(t, &bounds) {
+            return Cow::Borrowed(t);
+        }
+        let mut t = t.clone();
+        resolve_runs(&mut t, &bounds);
+        Cow::Owned(t)
     }
 }
 
@@ -333,9 +364,8 @@ fn resolve_kids(
     out
 }
 
-/// The art bounds of each symbol, measured once in a pass of [`Document::resolve_inline_art_with`].
-/// A symbol is first asked for after its own type is resolved (the pass goes in
-/// [`InlineGraph::order`]), so its measurement stays current for the rest of the pass.
+/// Art bounds measured once per name. A pass that updates the document visits each symbol's
+/// dependencies first ([`InlineGraph::order`]) to keep these measurements current.
 #[derive(Default)]
 struct Measured(RefCell<HashMap<String, Option<Rect>>>);
 
@@ -449,7 +479,11 @@ impl InlineCycles {
         let g = self.0.read().ok()?;
         let (from, found) = &**g.as_ref()?;
         let same = from.len() == symbols.len()
-            && from.iter().zip(symbols).all(|((name, art), s)| *name == s.name && std::ptr::eq(art.as_ptr(), Arc::as_ptr(&s.art)));
+            && from.iter().zip(symbols).all(|((name, art), s)| {
+                #[cfg(any(test, feature = "symbol-read-count"))]
+                crate::symbols::SYMBOLS_READ.with(|c| c.set(c.get() + 1));
+                *name == s.name && std::ptr::eq(art.as_ptr(), Arc::as_ptr(&s.art))
+            });
         same.then(|| found.clone())
     }
 
