@@ -7,15 +7,17 @@
 //! makes the file the document's own (path, format, options, saved state) for Save and Save As.
 
 use std::io::Write as _;
+use std::ops::Range;
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::Document;
+use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
 use super::super::{CommandSpec, Result, Session, always, bad, bool_or, clock_date, cmd, date_param, has_doc, str_param};
 use super::{
-    ARTBOARD_PARAMS, ArtboardPick, Encoded, Format, Loaded, encode_all, file_stem, format, format_for_name, read_file, with_compression_pref,
-    write_encoded,
+    ARTBOARD_PARAMS, ArtboardPick, Encoded, Format, LoadOptions, Loaded, file_stem, format, format_for_name, load_with, read_file,
+    with_compression_pref, write_encoded,
 };
 use crate::{DocState, Prefs};
 
@@ -124,7 +126,7 @@ impl SavePlan {
 /// File Info's dates for a save to a file: the modified date (and the created date, when it has
 /// none) become `at`. Not an undo step.
 pub fn stamp_save_dates(st: &mut DocState, at: i64) {
-    stamp_doc_dates(std::sync::Arc::make_mut(&mut st.doc), at);
+    st.stamp_dates(|doc| stamp_doc_dates(std::sync::Arc::make_mut(doc), at));
 }
 
 fn stamp_doc_dates(d: &mut Document, at: i64) {
@@ -162,11 +164,28 @@ fn documents_folder() -> Option<std::path::PathBuf> {
     if cfg!(all(unix, not(target_os = "macos"))) {
         let config =
             std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".config"));
-        if let Some(dir) = std::fs::read_to_string(config.join("user-dirs.dirs")).ok().and_then(|t| xdg_documents(&t, &home)) {
+        if let Some(dir) = read_small(&config.join("user-dirs.dirs")).and_then(|t| xdg_documents(&t, &home)) {
             return Some(dir);
         }
     }
     Some(home.join("Documents"))
+}
+
+/// Reads up to 64 KiB of text from a regular file and replaces invalid UTF-8 with replacement characters.
+/// If the file exceeds 64 KiB, only lines ending within the limit are returned.
+fn read_small(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    const LIMIT: usize = 64 * 1024;
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    (&mut file).take(LIMIT as u64).read_to_end(&mut bytes).ok()?;
+    if bytes.len() == LIMIT && file.metadata().ok()?.len() > LIMIT as u64 {
+        bytes.truncate(bytes.iter().rposition(|&byte| byte == b'\n').map_or(0, |last| last + 1));
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// A Save As after a refused Save starts in Documents, else home, never the refused folder.
@@ -300,6 +319,28 @@ pub fn save_plan(s: &Session, mode: SaveMode, p: &Value) -> Result<SavePlan> {
     // With no options given, use the ones the document was last saved with in this format if requested.
     let from_memory = use_remembered && given.is_empty() && format.id == st.format;
     let mut options = if from_memory { remembered_save_options(st) } else { given };
+    if is_svg(format)
+        && st.svg_open_sizing == vectorcraft_svg::ImportSizing::Standard
+        && use_remembered
+        && matches!(st.format, "svg" | "svgz")
+        && options.get("preserveEditing").and_then(Value::as_bool) == Some(true)
+        && !options.contains_key("units")
+        && let Some(units) = st.save_options.get("units")
+    {
+        options.insert("units".into(), units.clone());
+    }
+    // Plain Standard imports and restored physical roots default to physical sizing even
+    // when remembered presentation options are reset. Explicit sizing choices override it.
+    if is_svg(format)
+        && (st.svg_open_physical
+            || (st.svg_open_sizing == vectorcraft_svg::ImportSizing::Standard
+                && st.doc.units.svg_unit().is_none()
+                && !(st.svg_open_restored && options.get("preserveEditing").and_then(Value::as_bool) == Some(true))))
+        && !options.contains_key("units")
+        && options.get("responsive").and_then(Value::as_bool) != Some(true)
+    {
+        options.insert("units".into(), json!("pt"));
+    }
     // Remember the effective choice, including the encoder's default, so another document's
     // later save cannot change what this one writes. Invalid non-null values still reach validation.
     if matches!(format.id, "vectorcraft" | "template") {
@@ -627,9 +668,13 @@ pub struct SaveJob {
     recording_options: Value,
     /// The document when the job was made: what counts as saved once the file is written.
     snapshot: Arc<Document>,
+    /// The stroke trimming setting when the job's document was captured.
+    trim_inner_lobes: bool,
     /// The live document `snapshot` was made from, and the date stamped on `snapshot` (not on the
     /// live document until the file is written).
     source: Arc<Document>,
+    /// The original document's link bases, retained when the save runs in the background.
+    link_paths: (Option<String>, Option<String>),
     stamped: Option<i64>,
     /// The artboards also saved to files of their own (`separateArtboards`).
     boards: Vec<usize>,
@@ -885,6 +930,7 @@ fn encode_ai_pages(cmd: &str, f: &Format, doc: &Document, p: &Value, editing: bo
     } else {
         (std::borrow::Cow::Owned(blank_pages(&edited)), Vec::new())
     };
+    let _reads = pages.use_prepared_placed_reads();
     let native = || super::native::ai_native(cmd, doc, &native_options);
     let other_apps: AiEditingData = super::encode::options(f, &params)?;
     let carries_editing = std::cell::Cell::new(false);
@@ -901,6 +947,7 @@ fn encode_ai_pages(cmd: &str, f: &Format, doc: &Document, p: &Value, editing: bo
             resolved = d;
             (&resolved, w)
         };
+        let _reads = art.use_prepared_placed_reads();
         // With the artboards' background colors, as the pages draw them.
         let art = super::export::with_artboard_fills(art, &params, 0..art.artboards.len()).map_err(|e| bad(cmd, e))?;
         let o = vectorcraft_eps::AiEditingOptions {
@@ -959,6 +1006,7 @@ fn job_for_stamped(s: &Session, st: &DocState, plan: SavePlan, stamped: Option<i
         own = Arc::new(d);
     }
     let mut snapshot = st.doc.clone();
+    let trim_inner_lobes = trims_inner_lobes();
     if let Some(at) = stamped {
         stamp_doc_dates(Arc::make_mut(&mut own), at);
         stamp_doc_dates(Arc::make_mut(&mut snapshot), at);
@@ -1002,7 +1050,20 @@ fn job_for_stamped(s: &Session, st: &DocState, plan: SavePlan, stamped: Option<i
     super::check_linked_scripts(cmd, plan.format.id, st, &checked)?;
     super::access::check_native_images(cmd, plan.format.id, &st.doc, crate::cmd::links::LinkBase::of(st), &checked)?;
     let redact_paths = !plan.path_given;
-    Ok(SaveJob { plan, doc, params, recording_options, snapshot, source: st.doc.clone(), stamped, boards, redact_paths })
+    let link_paths = (st.path.clone(), st.links_from.clone());
+    Ok(SaveJob {
+        plan,
+        doc,
+        params,
+        recording_options,
+        snapshot,
+        trim_inner_lobes,
+        source: st.doc.clone(),
+        link_paths,
+        stamped,
+        boards,
+        redact_paths,
+    })
 }
 
 impl SaveJob {
@@ -1049,10 +1110,17 @@ impl SaveJob {
     /// the notes (what the format loses first, then the encoder's own notes: PDF options not
     /// applied yet…, then the plan's notes on its params, which are notes on the options).
     pub fn encode(&self) -> Result<Encoded> {
-        let mut enc = self.encode_one(&self.doc)?;
-        for &b in &self.boards {
-            let one = self.encode_one(&artboard_doc(&self.doc, b))?;
-            enc.files.extend(one.files.into_iter().map(|(_, bytes)| (Some(b), bytes)));
+        let (encoded, fallback) = with_lobe_fallback(|| -> Result<Encoded> {
+            let mut enc = self.encode_one(&self.doc)?;
+            for &b in &self.boards {
+                let one = self.encode_one(&artboard_doc(&self.doc, b))?;
+                enc.files.extend(one.files.into_iter().map(|(_, bytes)| (Some(b), bytes)));
+            }
+            Ok(enc)
+        });
+        let mut enc = encoded?;
+        if fallback && !enc.warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES) {
+            enc.warnings.push(STROKE_OUTLINE_LOBES.into());
         }
         enc.warnings.splice(0..0, self.format_losses());
         enc.setting_notes.extend(self.plan.notes.iter().cloned());
@@ -1077,11 +1145,16 @@ impl SaveJob {
     /// Encode one file of `doc` in the job's format.
     fn encode_one(&self, doc: &Document) -> Result<Encoded> {
         let (cmd, f) = (self.plan.mode.command(), self.plan.format);
-        let enc = match f.id {
+        let enc = with_trim_inner_lobes(self.trim_inner_lobes, || match f.id {
             "ai" | "ait" => encode_ai(cmd, f, doc, &self.params),
             "eps" => super::eps::encode_save(doc, &self.params),
-            _ => encode_all(doc, f.id, &self.params),
-        }
+            _ => super::encode::encode_all_with_base(
+                doc,
+                f.id,
+                &self.params,
+                crate::cmd::links::LinkBase::of_files(self.link_paths.0.as_deref(), self.link_paths.1.as_deref()),
+            ),
+        })
         .map_err(|e| named_for_save(cmd, e))?;
         // A legacy .ai file per artboard, or the files the EPS encoder writes: one, or with Use
         // Artboards and two or more artboards the central file at the path and a file per
@@ -1108,7 +1181,16 @@ impl SaveJob {
     /// canceled ([`crate::cancel`]) before the first file is written returns
     /// [`crate::EngineError::Cancelled`] and writes nothing; once the first file is written, the
     /// others are written too.
-    pub fn write_unless(&self, stop: impl FnOnce(&[&str]) -> Option<Value>, mut write: impl FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
+    pub fn write_unless(&self, stop: impl FnOnce(&[&str]) -> Option<Value>, write: impl FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
+        self.write_unless_with_content_names(|paths, _| stop(paths), write)
+    }
+
+    /// [`Self::write_unless`] with the range of paths whose names come from their content.
+    pub fn write_unless_with_content_names(
+        &self,
+        stop: impl FnOnce(&[&str], Range<usize>) -> Option<Value>,
+        mut write: impl FnMut(&str, &[u8]) -> Result<()>,
+    ) -> Result<Value> {
         let (plan, doc) = (&self.plan, &*self.doc);
         crate::cancel::check()?;
         let enc = self.encode()?;
@@ -1126,7 +1208,11 @@ impl SaveJob {
         if let Some(source) = &plan.lossy_source {
             super::check_files_not_lossy_overwrite(source, files.iter().map(|(p, _)| p.as_str()), plan.mode.command())?;
         }
-        if let Some(stopped) = stop(&files.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>()) {
+        // The SVG encoder lists generated images after the main files. Placed links are
+        // references to existing paths.
+        let generated = if is_svg(plan.format) { enc.linked.len() } else { 0 };
+        let content_named = enc.files.len()..enc.files.len() + generated;
+        if let Some(stopped) = stop(&files.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(), content_named) {
             return Ok(stopped);
         }
         // Every path is checked against the file access in force, and as a write target, before
@@ -1207,9 +1293,13 @@ impl SaveJob {
         // The encoder's failure, kept apart from the writer's (which `stream` reports).
         let mut failed = None;
         let mut written = 0u64;
+        let mut fallback = false;
         let mut fill = |w: &mut dyn std::io::Write| {
             let mut out = Counted { inner: std::io::BufWriter::with_capacity(STREAM_BUFFER, StopsWhenCancelled(w)), n: 0 };
-            let r = super::native::encode_to(cmd, f, &doc, &self.params, &mut out);
+            let (r, kept_lobes) = with_lobe_fallback(|| {
+                with_trim_inner_lobes(self.trim_inner_lobes, || super::native::encode_to(cmd, f, &doc, &self.params, &mut out))
+            });
+            fallback = kept_lobes;
             written = out.n;
             let r = match r {
                 Ok(()) => out.inner.flush(),
@@ -1227,7 +1317,8 @@ impl SaveJob {
         };
         let r = stream(path, &mut fill);
         r.map_err(|e| failed.take().unwrap_or(e))?;
-        Ok(json!({ "path": path, "bytes": written, "format": f.id, "warnings": self.known_warnings() }))
+        let warnings: Vec<_> = fallback.then(|| STROKE_OUTLINE_LOBES.to_string()).into_iter().chain(self.known_warnings()).collect();
+        Ok(json!({ "path": path, "bytes": written, "format": f.id, "warnings": warnings }))
     }
 
     /// Once written: Save and Save As (except to a template) make the file `st`'s own: path,
@@ -1259,7 +1350,7 @@ impl SaveJob {
             st.opened_from_pdf_content = false;
             if let Some(at) = self.stamped {
                 if Arc::ptr_eq(&st.doc, &self.source) {
-                    st.doc = self.snapshot.clone();
+                    st.stamp_dates(|doc| doc.clone_from(&self.snapshot));
                 } else if st.same_content(&self.source) {
                     // Changed while the save ran only by changes that are not edits to save
                     // (Puppet Warp pins dropped, Edit Text ended, type laid out again after a font
@@ -1279,7 +1370,7 @@ impl SaveJob {
     }
 
     /// [`SaveJob::finish`] for document `uid` of `s`, if it is still open; a file that became
-    /// its own also ends its Data Recovery copy.
+    /// its own also ends its Data Recovery copy if no unsaved edits remain.
     pub fn complete(self, s: &mut Session, uid: u64) {
         let saved = self.plan.retargets() && self.plan.path.is_some();
         if saved && self.plan.format.id == "vectorcraft" {
@@ -1296,7 +1387,11 @@ impl SaveJob {
             self.finish(st);
         }
         if saved {
-            crate::cmd::recovery::forget(s, uid);
+            // A background save may have written an older snapshot. Keep the recovery copy
+            // while newer edits are still unsaved, including if the next save fails.
+            if s.document_mut(uid).is_none_or(|st| !st.is_dirty()) {
+                crate::cmd::recovery::forget(s, uid);
+            }
             // Also when the document closed while its file was being written.
             s.note_plugin_event(vectorcraft_plugins::Event::DocumentSaved, uid);
         }
@@ -1386,12 +1481,14 @@ fn can_revert(s: &Session) -> std::result::Result<(), String> {
 /// opened (`textAs`).
 fn revert(s: &mut Session, _: &Value) -> Result<Value> {
     let index = s.active_index().ok_or(crate::EngineError::NoDocument)?;
-    let path = s.doc()?.path.clone().ok_or_else(|| bad("file.revert", "the document has never been saved"))?;
-    let text_as = s.doc()?.opened_text_as;
+    let st = s.doc()?;
+    let path = st.path.clone().ok_or_else(|| bad("file.revert", "the document has never been saved"))?;
+    let svg_open_sizing = st.svg_open_sizing;
+    let text_as = st.opened_text_as;
     let bytes = read_file(&path).map_err(|e| super::access::naming_in_error(e, &path))?;
-    let opts = super::LoadOptions { text_as, ..Default::default() };
-    let Loaded { mut doc, native_pdf_compatible, format, restored, editing_data, editor_copy, warnings, .. } =
-        super::load_with(&path, &bytes, &opts)?.with_grid_prefs(&s.prefs).with_unit_prefs(&s.prefs);
+    let opts = LoadOptions { svg_sizing: svg_open_sizing, text_as, ..Default::default() };
+    let Loaded { mut doc, native_pdf_compatible, format, restored, svg_physical_size, editing_data, editor_copy, warnings, .. } =
+        load_with(&path, &bytes, &opts)?.with_grid_prefs(&s.prefs).with_unit_prefs(&s.prefs);
     doc.template = false;
     // The color management policies apply as when the file is opened, after the notes of reading it.
     let (policy_notes, policy_changed) = crate::cmd::colormgmt::apply_open_policies(&mut doc);
@@ -1401,13 +1498,16 @@ fn revert(s: &mut Session, _: &Value) -> Result<Value> {
     crate::cmd::recovery::forget(s, uid);
     s.replace_document(index, doc);
     let st = s.doc_mut()?;
+    st.svg_open_sizing = svg_open_sizing;
+    st.svg_open_restored = matches!(format.id, "svg" | "svgz") && restored;
+    st.svg_open_physical = st.svg_open_restored && svg_physical_size;
     st.opened_text_as = text_as;
     st.opened_from_pdf_content = format.id == "pdf" && !restored && !editing_data && !editor_copy;
     if policy_changed {
-        s.doc_mut()?.mark_unsaved();
+        st.mark_unsaved();
     }
     if let Some(pdf) = native_pdf_compatible {
-        s.doc_mut()?.save_options.insert("pdfCompatible".into(), json!(pdf));
+        st.save_options.insert("pdfCompatible".into(), json!(pdf));
     }
     let mut reply = json!({ "path": path });
     if !notes.is_empty() {
@@ -1560,6 +1660,25 @@ mod tests_folders {
         assert_eq!(super::xdg_documents("XDG_DOCUMENTS_DIR=\"$HOME/\"", home), None);
         assert_eq!(super::xdg_documents("XDG_DOCUMENTS_DIR=\"docs\"", home), None);
         assert_eq!(super::xdg_documents("XDG_MUSIC_DIR=\"$HOME/Musica\"", home), None);
+    }
+
+    /// A `user-dirs.dirs` over 64 KiB is read up to the last complete line within 64 KiB, so a documents folder set
+    /// near its top is still used.
+    #[test]
+    fn an_oversized_user_dirs_file_keeps_complete_lines_within_the_limit() {
+        let base = std::env::temp_dir().join(format!("vc-user-dirs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        assert_eq!(super::read_small(&base), None);
+        let file = base.join("user-dirs.dirs");
+        let line = "XDG_DOCUMENTS_DIR=\"$HOME/Documenti\"\n";
+        std::fs::write(&file, line).unwrap();
+        assert_eq!(super::read_small(&file).as_deref(), Some(line));
+        std::fs::write(&file, format!("{line}{}", "#".repeat(64 * 1024))).unwrap();
+        let text = super::read_small(&file).unwrap();
+        assert_eq!(text, line);
+        assert_eq!(super::xdg_documents(&text, Path::new("/home/david")), Some(PathBuf::from("/home/david/Documenti")));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// #4122: File → Open starts in the folder of the last opened file.

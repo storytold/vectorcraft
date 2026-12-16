@@ -1475,6 +1475,38 @@ fn files_read_for_the_place_cursor_apart_from_the_session_load_it_as_file_place_
     assert_eq!(c.tool_id(), "selection");
 }
 
+#[test]
+fn canceling_the_place_queue_keeps_the_existing_cursor() {
+    use vectorcraft_doc::cancel::{self, CancelToken};
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+
+    let mut s = session();
+    let png = png(40, 20, [9, 9, 9, 255], None);
+    let previous = json!({"files": [file("previous.png", &png)]});
+    s.execute("file.place.queue", &previous).unwrap();
+    let previous_options = s.tool_options();
+
+    let pdf = pdf(&[PdfPage::new(100.0, 50.0, "0 g 0 0 10 10 re f")], None);
+    let params = json!({"files": [file("photo.png", &png), file("page.pdf", &pdf), file("notes.xyz", b"hello")]});
+    let token = CancelToken::new();
+    token.cancel();
+
+    let result = cancel::scope(&token, None, || s.execute("file.place.queue", &params));
+    assert!(matches!(result, Err(EngineError::Cancelled)), "{result:?}");
+    assert_eq!(s.tool_options(), previous_options);
+
+    let job = s.prepare_place_queue(&params).unwrap();
+    assert!(matches!(cancel::scope(&token, None, || job.read()), Err(EngineError::Cancelled)));
+    let read = s.prepare_place_queue(&params).unwrap().read().unwrap();
+    let result = cancel::scope(&token, None, || s.place_queue_read(read));
+    assert!(matches!(result, Err(EngineError::Cancelled)), "{result:?}");
+    assert_eq!(s.tool_options(), previous_options);
+
+    let result = s.execute("file.place.queue", &params).unwrap();
+    assert_eq!(s.tool_options()["names"], json!(["photo.png", "page.pdf"]));
+    assert_eq!(result["skipped"][0]["name"], "notes.xyz");
+}
+
 /// A file whose pixels `file.place` can't read (a PNG cut short) is skipped by the place cursor's
 /// queue, read with the session or apart from it.
 #[test]
@@ -1591,7 +1623,7 @@ fn bad_place_params_are_errors() {
 }
 
 #[test]
-fn place_params_of_the_wrong_type_are_refused_and_null_keeps_the_default() {
+fn place_params_of_the_wrong_type_are_refused_and_one_left_out_keeps_the_default() {
     let mut s = session();
     let ok = png(2, 2, [0; 4], None);
     let with = |extra: Value| {
@@ -1626,12 +1658,16 @@ fn place_params_of_the_wrong_type_are_refused_and_null_keeps_the_default() {
         assert_eq!(s.tool_id(), "selection", "{cmd}: the tool stays");
         assert!(top_children(&s).is_empty(), "{cmd}: nothing placed");
     }
-    let placed = s.execute("file.place", &with(json!({"link": null, "replace": null, "template": null}))).unwrap();
+    for (cmd, p) in [("file.place", with(json!({"replace": null}))), ("file.place.info", with(json!({"thumbnail": null})))] {
+        assert!(s.execute(cmd, &p).is_err(), "{cmd}: a null is refused");
+        assert!(top_children(&s).is_empty(), "{cmd}: nothing placed");
+    }
+    let placed = s.execute("file.place", &with(json!({}))).unwrap();
     assert_eq!(placed["ids"].as_array().unwrap().len(), 1);
     assert_eq!(top_children(&s).len(), 1, "placed on the current layer, not a template layer");
-    let info = s.execute("file.place.info", &with(json!({"link": null, "thumbnail": null}))).unwrap();
+    let info = s.execute("file.place.info", &with(json!({}))).unwrap();
     assert!(info.get("thumbnailBase64").is_none(), "{info}");
-    let r = s.execute("file.place.queue", &queue(json!({"link": null, "template": null, "thumbnail": null}))).unwrap();
+    let r = s.execute("file.place.queue", &queue(json!({}))).unwrap();
     assert_eq!(r["count"], 1, "{r}");
 }
 

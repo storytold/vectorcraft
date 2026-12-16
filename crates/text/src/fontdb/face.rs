@@ -85,6 +85,10 @@ fn outline_points(font: &skrifa::FontRef<'_>, gid: GlyphId, depth: usize, visits
 /// The family used when a requested family is unknown (Illustrator's Myriad Pro analogue).
 pub const FALLBACK_FAMILY: &str = "Source Sans 3";
 
+/// Inter Regular, one of the [`BUNDLED`] fonts, which the interface's font stack uses too.
+#[cfg(feature = "bundled-fonts")]
+pub(crate) static INTER_REGULAR: &[u8] = include_bytes!("../../../../assets/fonts/Inter-Regular.ttf");
+
 /// The fonts every database starts with (feature `bundled-fonts`, on by default).
 #[cfg(feature = "bundled-fonts")]
 pub(super) static BUNDLED: &[&[u8]] = &[
@@ -93,7 +97,7 @@ pub(super) static BUNDLED: &[&[u8]] = &[
     include_bytes!("../../../../assets/fonts/SourceSans3-Bold.ttf"),
     include_bytes!("../../../../assets/fonts/SourceSans3-It.ttf"),
     include_bytes!("../../../../assets/fonts/SourceSerif4-Regular.ttf"),
-    include_bytes!("../../../../assets/fonts/Inter-Regular.ttf"),
+    INTER_REGULAR,
     include_bytes!("../../../../assets/fonts/Inter-Medium.ttf"),
     include_bytes!("../../../../assets/fonts/Inter-SemiBold.ttf"),
     include_bytes!("../../../../assets/fonts/JetBrainsMono-Regular.ttf"),
@@ -162,6 +166,26 @@ pub(super) fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
     // A suitcase font has nothing in its data fork: its fonts are in the resource fork.
     let len = if meta.len() == 0 { crate::suitcase::fork_len(path) } else { meta.len() };
     Some((len, meta.modified().ok()))
+}
+
+/// Whether a face read from `path` when it had `stamp` may join the loaded faces: true without a
+/// path or a stamp (a rescan checks a face without a stamp, [`FontDb::load_system_fonts`]), else
+/// whether the file's [`FileStamp`] is still `stamp`. Called with the faces' write lock held, so a
+/// rescan ([`FontDb::load_system_fonts`]) runs either before the check or after the face joins.
+/// Always true on wasm.
+pub(super) fn stamp_current(path: Option<&std::path::Path>, stamp: Option<FileStamp>) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        match (path, stamp) {
+            (Some(p), Some(s)) => file_stamp(p) == Some(s),
+            _ => true,
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (path, stamp);
+        true
+    }
 }
 
 #[derive(Clone)]
@@ -767,6 +791,12 @@ impl FontFace {
     /// The file the face was read from (cataloged system fonts).
     pub fn path(&self) -> Option<&std::path::Path> {
         self.path.as_deref()
+    }
+    /// Is the face's file unchanged since the face was read from it: the same size and
+    /// modification time, as [`FontDb::load_read_face`] requires? True for a face without a file or
+    /// without a stamp.
+    pub fn file_unchanged(&self) -> bool {
+        stamp_current(self.path.as_deref(), self.file_stamp)
     }
     /// The bytes of the face's font file (a collection holds several faces).
     pub fn file_data(&self) -> &[u8] {

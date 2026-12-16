@@ -100,7 +100,7 @@ use vectorcraft_color::oklab::{self, CHROMA_FULL};
 use vectorcraft_color::wcag::{self, Category};
 use vectorcraft_color::{Color, Paint, hsb_to_rgb, hsl_to_rgb, rgb_to_hsb, rgb_to_hsl};
 use vectorcraft_doc::{ColorMode, NodeId};
-use vectorcraft_engine::cmd::{Backdrop, contrast_measure, contrast_pick_backdrop};
+use vectorcraft_engine::cmd::{Backdrop, contrast_measure, contrast_pick_backdrop, contrast_shown};
 
 // PLAN: assumed `crate::edits::{apply_edits, EditPath}` (wg.A16, widgets-w13) and `crate::panels::Live` (co.A2, hub-w2).
 use super::color::{Target, apply, gamut, target_now, wheel_target};
@@ -333,16 +333,18 @@ fn deserialize_category<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Catego
     Ok(v.as_str().and_then(Category::parse).unwrap_or_default())
 }
 
-/// A pinned background as saved (`{model, …}`) or as `ui.colorWheel` takes it (any color the
-/// paint commands take); anything else, a color with a component too large to store included,
-/// reads as no pin.
+/// A pinned background as `ui.colorWheel` takes it (any color the paint commands take, read as
+/// they read it, so `{model: "cmyk", c: 100, …}` is in percent);
+/// anything else, a color with a component too large to store included, reads as no pin.
 fn background_value(v: &Value) -> Option<Color> {
-    let saved = serde_json::from_value(v.clone()).ok().filter(vectorcraft_engine::cmd::color_is_finite);
-    saved.or_else(|| vectorcraft_engine::cmd::color_value(v))
+    vectorcraft_engine::cmd::color_value(v)
 }
 
 fn deserialize_background<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Color>, D::Error> {
-    Ok(background_value(&<Value as Deserialize>::deserialize(d)?))
+    let v = <Value as Deserialize>::deserialize(d)?;
+    // Tagged colors are saved components, already scaled by the command reader. Older untagged
+    // pins use the command format; malformed tagged colors must not fall back to that format.
+    Ok(if v.get("model").is_some() { serde_json::from_value(v).ok().filter(vectorcraft_engine::cmd::color_is_finite) } else { background_value(&v) })
 }
 
 /// Serde reader for the saved settings ([`crate::UiState::color_wheel`]): a value that is not an
@@ -534,7 +536,7 @@ fn items(set: &Settings, srgb: bool, current: Option<Color>) -> Vec<Item> {
     for rule in harmony_rules() {
         out.push(item(
             rule_row_id(rule),
-            harmony::label(rule),
+            tl!(harmony::label(rule)),
             rule == set.harmony_rule,
             set.view == View::Wheel,
             json!({ "harmonyRule": rule.id() }),
@@ -711,11 +713,11 @@ struct UsedCache {
 /// A color of the row: the color, its hex value, how many times the art uses it, and the global
 /// swatch it is linked to with the tint (0..1) of that swatch it is.
 #[derive(Clone, Debug, PartialEq)]
-struct Used {
-    color: Color,
-    hex: String,
-    count: u64,
-    link: Option<(String, f32)>,
+pub(crate) struct Used {
+    pub(crate) color: Color,
+    pub(crate) hex: String,
+    pub(crate) count: u64,
+    pub(crate) link: Option<(String, f32)>,
 }
 
 impl Used {
@@ -833,7 +835,7 @@ fn document_colors_row(app: &mut VectorcraftApp, panel: &mut WheelUi, ui: &mut U
 /// Apply a color of the Show Document Colors row as a pick does, to the inactive proxy when
 /// `behind`. A color linked to a swatch stays linked at its tint, except at a freeform gradient's
 /// point, which takes the color alone.
-fn apply_used(app: &mut VectorcraftApp, tgt: &Target, u: &Used, behind: bool) {
+pub(crate) fn apply_used(app: &mut VectorcraftApp, tgt: &Target, u: &Used, behind: bool) {
     let Some((name, tint)) = &u.link else { return apply(app, tgt, u.color, Live::Released, behind) };
     match tgt {
         Target::Stop { paint: Paint::Gradient(g), index, .. } if !behind => {
@@ -841,7 +843,7 @@ fn apply_used(app: &mut VectorcraftApp, tgt: &Target, u: &Used, behind: bool) {
             if let Some(s) = stops.get_mut(*index) {
                 s.set_color(u.color, Some((name.clone(), *tint)));
             }
-            super::gradient::set_stops(app, &stops, None, Live::Released);
+            let _ = super::color::recolor_stop(app, *index, |app| super::gradient::try_set_stops(app, &stops, false, Live::Released));
         }
         Target::Point { .. } if !behind => apply(app, tgt, u.color, Live::Released, behind),
         _ => {
@@ -962,8 +964,8 @@ fn vision_row(ui: &mut Ui, cms: &Cms, color: Option<&Color>) {
 
 /// What the color behind the selection depends on: the document and its revision, the selected
 /// objects, the picked object of a dynamic symbol instance, the on-screen Appearance of Black and
-/// the color settings ([`under`]).
-pub(super) type BehindKey = (u64, u64, Vec<NodeId>, Option<Vec<u32>>, String, Under);
+/// the color settings ([`under`]) and stroke trimming.
+pub(super) type BehindKey = (u64, u64, Vec<NodeId>, Option<Vec<u32>>, String, Under, u64);
 
 /// What the contrast row's answer depends on.
 #[derive(Clone, Debug, PartialEq)]
@@ -973,9 +975,14 @@ pub(super) struct RatioKey {
     /// The active proxy's paint; with nothing selected it is the default for new art, which no
     /// revision counts.
     pub(super) paint: String,
+    /// With nothing selected, how new art draws the paint (its appearance, opacity and blend mode,
+    /// and the layer or group it goes into), which no revision counts either.
+    pub(super) new_art: Option<String>,
     /// The document and its revision.
     pub(super) doc: Option<(u64, u64)>,
     pub(super) selection: Vec<NodeId>,
+    /// The target can be a layer's appearance while the same children stay selected.
+    pub(super) target: Option<NodeId>,
     /// The picked object of a dynamic symbol instance.
     pub(super) symbol_part: Option<Vec<u32>>,
     /// Whether the Fill proxy is active.
@@ -986,6 +993,8 @@ pub(super) struct RatioKey {
     /// The on-screen Appearance of Black.
     pub(super) black_on_screen: String,
     pub(super) under: Under,
+    /// The stroke trimming setting used to sample the art behind the selection.
+    pub(super) trim: Option<u64>,
     /// The picked gradient mesh points, which the active tool keeps without a revision.
     pub(super) mesh_points: Vec<(NodeId, Vec<usize>)>,
     /// Whether the Live Paint Bucket paints, which gives the proxies its paints without a revision.
@@ -1263,7 +1272,15 @@ fn background(app: &mut VectorcraftApp, panel: &mut WheelUi) -> Option<Color> {
         return Some(c);
     }
     let st = app.session.active()?;
-    let key: BehindKey = (st.uid, st.revision, st.selection.objects.clone(), picked_part(st), app.session.prefs.black_on_screen.clone(), under());
+    let key: BehindKey = (
+        st.uid,
+        st.revision,
+        st.selection.objects.clone(),
+        picked_part(st),
+        app.session.prefs.black_on_screen.clone(),
+        under(),
+        vectorcraft_render::effects::stroke::trim_key(),
+    );
     let hex = match &panel.behind {
         Some((k, hex)) if *k == key => hex.clone(),
         _ => {
@@ -1295,8 +1312,12 @@ fn measure(app: &VectorcraftApp, panel: &mut WheelUi) -> Measured {
     let key = RatioKey {
         background: pinned.map_or_else(|| "below".to_string(), |bg| format!("{bg:?}")),
         paint: format!("{:?}", super::active_paint(app)),
+        new_art: st
+            .filter(|d| d.selection.objects.is_empty())
+            .map(|_| format!("{:?}", (app.session.new_art(), app.session.new_art_transparency(), app.session.new_art_parent()))),
         doc: st.map(|d| (d.uid, d.revision)),
         selection: st.map(|d| d.selection.objects.clone()).unwrap_or_default(),
+        target: st.and_then(|d| d.selection.target),
         symbol_part: st.and_then(picked_part),
         fill_active: app.session.fill_active,
         appearance_item: app.session.appearance_item(),
@@ -1304,6 +1325,7 @@ fn measure(app: &VectorcraftApp, panel: &mut WheelUi) -> Measured {
         freeform_point: app.session.selected_freeform_point(),
         black_on_screen: app.session.prefs.black_on_screen.clone(),
         under: under(),
+        trim: pinned.is_none().then(vectorcraft_render::effects::stroke::trim_key),
         mesh_points: app.session.fill_mesh_points(),
         bucket: app.session.tool_paints(!app.session.fill_active),
         category,
@@ -1342,9 +1364,12 @@ fn contrast_row(app: &mut VectorcraftApp, panel: &mut WheelUi, ui: &mut Ui, cms:
     let answer = m.answer.as_ref();
     let against = answer.and_then(|r| r["against"].as_str().map(str::to_string)).or_else(|| m.backdrop.as_ref().map(Backdrop::against_hex));
     let measured = against.as_deref().and_then(Color::from_hex);
-    let chip = match measured.or(pinned) {
-        Some(c) => Some(c),
-        None => background(app, panel),
+    // A pin with no measurement shows as `color.contrast` measures it (a pinned 100 % K as black
+    // with a rich black Appearance of Black).
+    let chip = match (measured, pinned) {
+        (Some(c), _) => Some(cms.display_rgb(&c)),
+        (None, Some(c)) => Some(contrast_shown(&app.session, cms, &c)),
+        (None, None) => background(app, panel).map(|c| cms.display_rgb(&c)),
     };
     let mut tip = tl!(
         "WCAG 2.2 contrast minimums: normal text AA 4.5:1 (1.4.3) and AAA 7:1 (1.4.6), large text AA 3:1 and AAA 4.5:1, graphics and controls AA 3:1 (1.4.11)."
@@ -1354,7 +1379,7 @@ fn contrast_row(app: &mut VectorcraftApp, panel: &mut WheelUi, ui: &mut Ui, cms:
         tip.push(' ');
         tip.push_str(tl!("The background is read at the center of the selection."));
     }
-    let entries = [(Label::from(tl!("Background").to_string()), chip.map_or(Srgba::new(0.0, 0.0, 0.0, 0.0), |c| srgb(cms.display_rgb(&c))))];
+    let entries = [(Label::from(tl!("Background").to_string()), chip.map_or(Srgba::new(0.0, 0.0, 0.0, 0.0), srgb))];
     ui.horizontal(|ui| {
         // The chip holds no selection: a click reports one the row ignores.
         let _ = SwatchTable::new(tl!("Contrast Background").to_string(), &entries)
@@ -1855,7 +1880,7 @@ fn shown_opacity(app: &VectorcraftApp, tgt: &Target) -> (f32, bool) {
 /// Set the opacity (0 to 1) of what the row edits for `tgt`: a stop through the Gradient panel's
 /// edit, a freeform point through `paint.freeform.setPoint`, else the fill or stroke item through
 /// `paint.setFill` or `paint.setStroke`. A drag previews and commits as one undo step.
-fn apply_opacity(app: &mut VectorcraftApp, tgt: &Target, o: f32, phase: Live) {
+pub(crate) fn apply_opacity(app: &mut VectorcraftApp, tgt: &Target, o: f32, phase: Live) {
     let o = o.clamp(0.0, 1.0);
     match tgt {
         Target::Stop { paint: Paint::Gradient(g), index, .. } => {
@@ -1863,7 +1888,7 @@ fn apply_opacity(app: &mut VectorcraftApp, tgt: &Target, o: f32, phase: Live) {
             if let Some(s) = stops.get_mut(*index) {
                 s.opacity = o;
             }
-            super::gradient::set_stops_keeping_models(app, &stops, None, phase);
+            let _ = super::color::recolor_stop(app, *index, |app| super::gradient::try_set_stops(app, &stops, true, phase));
         }
         Target::Point { index, .. } => {
             let p = json!({"index": index, "opacity": o, "stroke": !app.session.fill_active});
@@ -1947,7 +1972,7 @@ pub(crate) fn hex_text(color: Option<&Color>, o: Option<f32>) -> String {
 /// Apply `c`, typed into the hex field, to `tgt` in one undo step, as a pick applies a color; the
 /// alpha `alpha` (0 to 1) also sets the opacity of what the row of Show Opacity edits, when it has
 /// something to edit.
-fn apply_typed(app: &mut VectorcraftApp, tgt: &Target, c: Color, alpha: Option<f32>) {
+pub(crate) fn apply_typed(app: &mut VectorcraftApp, tgt: &Target, c: Color, alpha: Option<f32>) {
     let alpha = alpha.filter(|_| shown_opacity(app, tgt).1).map(|a| a.clamp(0.0, 1.0));
     match tgt {
         Target::Stop { paint: Paint::Gradient(g), index, .. } => {
@@ -1958,7 +1983,7 @@ fn apply_typed(app: &mut VectorcraftApp, tgt: &Target, c: Color, alpha: Option<f
                     s.opacity = a;
                 }
             }
-            super::gradient::set_stops_keeping_models(app, &stops, None, Live::Released);
+            let _ = super::color::recolor_stop(app, *index, |app| super::gradient::try_set_stops(app, &stops, true, Live::Released));
         }
         Target::Point { index, .. } => {
             let mut p = json!({"index": index, "color": super::color_json(&c), "stroke": !app.session.fill_active, "keepModel": true});

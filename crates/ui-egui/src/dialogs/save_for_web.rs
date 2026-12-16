@@ -15,6 +15,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
 use vectorcraft_engine::cmd::webexport::{self, Optimized, WebOutput, WebRender, WebSettings};
+use vectorcraft_render::effects::stroke::{trim_key, with_trim_inner_lobes};
 use vectorcraft_render::encode::quantize::Reduction;
 
 use craft::behavior::PixelSize;
@@ -46,6 +47,10 @@ pub(crate) struct WebExport {
     opening: Arc<()>,
     /// The rendering of the art before optimisation, by [`render_key`].
     render: Option<(String, Result<Arc<WebRender>, String>)>,
+    /// The stroke trimming key last used to refresh the dialog's panes.
+    trim: u64,
+    /// The last pane requests, used to refresh the pictures when stroke trimming changes.
+    variants: Vec<WantedVariant>,
     /// The Original pane's picture, `None` while the dialog has not been given the current rendering's.
     original: Option<SizedTexture>,
     /// The last Optimize to File Size result with the art it measured ([`art_key`]).
@@ -58,7 +63,7 @@ pub(crate) struct WebExport {
     kept: Value,
 }
 
-/// The engine's settings keys the dialog does not show; they pass through it unchanged.
+/// Engine settings to keep when the dialog has no matching field.
 const KEPT: [&str; 2] = ["transparencyDither", "transparencyDitherAmount"];
 
 /// The [`KEPT`] keys of the engine's settings `s`.
@@ -152,7 +157,9 @@ fn settings_of(options: &SaveForWebOptions, table: &Value, kept: &Value, path: O
     let mut v = serde_json::to_value(options).unwrap_or(Value::Null);
     if let Some(o) = v.as_object_mut() {
         if let Some(kept) = kept.as_object() {
-            o.extend(kept.clone());
+            for (key, value) in kept {
+                o.entry(key.clone()).or_insert_with(|| value.clone());
+            }
         }
         let [r, g, b] = options.matte;
         o.insert("matte".into(), json!(format!("#{r:02x}{g:02x}{b:02x}")));
@@ -197,6 +204,7 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let s = remembered(app);
     app.web_export = WebExport {
         document: Some(document),
+        trim: trim_key(),
         table: serde_json::to_value(&s.color_table).unwrap_or_default(),
         kept: kept_of(&s),
         ..WebExport::default()
@@ -352,10 +360,10 @@ fn temp_folder() -> Result<String, String> {
 
 /// What the rendering for `s` depends on: the active document, its revision and the settings that
 /// change the image's pixels.
-fn render_key(app: &VectorcraftApp, s: &WebSettings) -> Option<String> {
+fn render_key(app: &VectorcraftApp, s: &WebSettings, trim: u64) -> Option<String> {
     let st = app.session.active()?;
     Some(format!(
-        "{}:{}:{:?}:{:?}:{:?}:{}:{}:{:?}:{:?}",
+        "{}:{}:{trim}:{:?}:{:?}:{:?}:{}:{}:{:?}:{:?}",
         st.uid,
         st.revision,
         s.width,
@@ -374,21 +382,25 @@ pub(super) fn optimized_result<'a>(optimized: &'a Option<Value>, art: &str) -> O
     optimized.as_ref().filter(|r| r["art"] == json!(art))
 }
 
-/// The active document, its revision and its selected objects and slices, which an Optimize to File
-/// Size result was measured on. The selection decides the slices Save writes with `slices: selected`
+/// The active document, its revision, selected objects, slices and stroke trimming key for
+/// an Optimize to File Size result. The selection decides the slices Save writes with `slices: selected`
 /// and the slice Current Slice measures, and a selection made on the canvas or with the Slice
 /// Selection tool leaves the revision as it is.
 pub(super) fn art_key(app: &VectorcraftApp) -> String {
-    app.session.active().map_or_else(String::new, |st| format!("{}:{}:{:?}:{:?}", st.uid, st.revision, st.selection.objects, st.selection.slices))
+    app.session
+        .active()
+        .map_or_else(String::new, |st| format!("{}:{}:{}:{:?}:{:?}", st.uid, st.revision, trim_key(), st.selection.objects, st.selection.slices))
 }
 
 /// The rendering for `s`, made again only when [`render_key`] differs from the kept one. A new
 /// rendering makes the Original pane's picture stale ([`WebExport::original`]).
 fn render_for(app: &mut VectorcraftApp, s: &WebSettings) -> Result<(String, Arc<WebRender>), String> {
-    let key = render_key(app, s).ok_or("no document")?;
+    let trim = trim_key();
+    let key = render_key(app, s, trim).ok_or("no document")?;
     if app.web_export.render.as_ref().is_none_or(|(k, _)| *k != key) {
         let st = app.session.active().ok_or("no document")?;
-        app.web_export.render = Some((key.clone(), webexport::render(&st.doc, s).map(Arc::new)));
+        let render = with_trim_inner_lobes(trim & 1 != 0, || webexport::render(&st.doc, s));
+        app.web_export.render = Some((key.clone(), render.map(Arc::new)));
         app.web_export.original = None;
     }
     match &app.web_export.render {
@@ -534,12 +546,34 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         ask_path(app, &host, asked.id, req, &asked.options);
     }
     let wanted = on_dialog(&host, HostedSaveForWeb::wanted_variants).unwrap_or_default();
-    if !wanted.is_empty() {
+    let trim = trim_key();
+    let trim_changed = std::mem::replace(&mut app.web_export.trim, trim) != trim;
+    let has_requests = !wanted.is_empty();
+    if has_requests {
         answer_variants(app, ctx, &host, &wanted);
+        app.web_export.variants = wanted;
+    } else if trim_changed {
+        let visible = on_dialog(&host, |d| match d.json_fields().as_ref().and_then(|fields| fields["view"].as_str()) {
+            Some("fourUp") => 3,
+            Some("optimized" | "twoUp") => 1,
+            _ => 0,
+        })
+        .unwrap_or_default();
+        let variants: Vec<_> = app.web_export.variants.iter().filter(|w| w.index < visible).cloned().collect();
+        answer_variants(app, ctx, &host, &variants);
+    }
+    if trim_changed {
+        let p = settings_of(&asked.options, &app.web_export.table, &app.web_export.kept, None);
+        if let Ok(s) = app.session.web_settings(&p) {
+            let _ = render_for(app, &s);
+        }
+    }
+    if has_requests || trim_changed {
+        answer_original(app, ctx, &host);
     }
 }
 
-/// The encodes the dialog wants, as pictures, and the Original pane's picture when the rendering is new.
+/// The encodes the dialog wants, as pictures.
 fn answer_variants(app: &mut VectorcraftApp, ctx: &egui::Context, host: &craft::ui::shell::WindowDialogs, wanted: &[WantedVariant]) {
     let (table, kept) = (app.web_export.table.clone(), app.web_export.kept.clone());
     let mut answers = Vec::with_capacity(wanted.len());
@@ -553,6 +587,11 @@ fn answer_variants(app: &mut VectorcraftApp, ctx: &egui::Context, host: &craft::
             (Ok(_), None) => WebVariant::failed(index, revision, "no document"),
         });
     }
+    on_dialog(host, |d| answers.into_iter().for_each(|v| d.set_variant(v)));
+}
+
+/// Send the Original pane's picture when its rendering is new.
+fn answer_original(app: &mut VectorcraftApp, ctx: &egui::Context, host: &craft::ui::shell::WindowDialogs) {
     let fresh = match (&app.web_export.original, &app.web_export.render) {
         (None, Some((key, Ok(r)))) => Some(original_texture(ctx, key, r)),
         _ => None,
@@ -561,7 +600,6 @@ fn answer_variants(app: &mut VectorcraftApp, ctx: &egui::Context, host: &craft::
         app.web_export.original = Some(texture);
         on_dialog(host, |d| d.set_original(texture));
     }
-    on_dialog(host, |d| answers.into_iter().for_each(|v| d.set_variant(v)));
 }
 
 /// Applies the colour table edits the dialog filed. A Delete clears the dialog's colour selection.
@@ -705,6 +743,10 @@ fn run_optimize(app: &mut VectorcraftApp, req: &OptimizeRequest) -> Result<Optim
     );
     let natural = WebSettings { width: None, height: None, percent: None, ..found.clone() };
     let natural = render_for(app, &natural).ok().map(|(_, r)| PixelSize::new(r.width, r.height));
+    let notes = io::notes_of(&r);
+    if let Some(first) = notes.first() {
+        io::show_with_notes(app, first.clone(), notes);
+    }
     Ok(OptimizeAnswer::new(
         Some(options_of(&found, natural)),
         r["bytes"].as_u64().unwrap_or(0),

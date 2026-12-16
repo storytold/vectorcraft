@@ -685,6 +685,7 @@ impl Transaction {
 /// options a command keeps for its next run. [`transaction`] puts it back when a run fails, and so
 /// does `plugin.panelEvent` when the commands a panel answered with fail.
 pub(crate) struct Saved {
+    swatch_renames: crate::swatch_state::Notifications,
     paint: crate::PaintDefaults,
     fill_active: bool,
     draw_mode: crate::DrawMode,
@@ -713,6 +714,7 @@ pub(crate) struct Saved {
 impl Saved {
     pub(crate) fn of(s: &Session) -> Saved {
         Saved {
+            swatch_renames: s.swatch_renames.clone(),
             paint: s.paint.clone(),
             fill_active: s.fill_active,
             draw_mode: s.draw_mode,
@@ -740,6 +742,7 @@ impl Saved {
     }
 
     pub(crate) fn restore(self, s: &mut Session) {
+        s.swatch_renames = self.swatch_renames;
         s.paint = self.paint;
         s.fill_active = self.fill_active;
         s.draw_mode = self.draw_mode;
@@ -749,6 +752,9 @@ impl Saved {
         s.copies = self.copies;
         s.untitled_counter = self.untitled_counter;
         s.explicit_undo_group = self.explicit_undo_group;
+        if self.prefs.trim_inner_stroke_lobes != s.prefs.trim_inner_stroke_lobes {
+            vectorcraft_render::effects::stroke::set_trim_inner_lobes(self.prefs.trim_inner_stroke_lobes);
+        }
         s.prefs = self.prefs;
         s.menu = self.menu;
         s.gradient_stop = self.gradient_stop;
@@ -795,6 +801,7 @@ mod tests {
             "edit.redo",
             "edit.copy",
             "edit.paste",
+            "object.repeater.tool",
             "prefs.set",
             "stroke.arrowheads.list",
         ] {

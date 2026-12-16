@@ -8,7 +8,18 @@ use crate::paint;
 use crate::{MAX_RASTER_SIDE, TypeAntiAlias, TypeEdgeEntry};
 
 impl Renderer {
+    /// The type path of type `n` with its own fills and strokes ([`Node::type_path_shape`]), which
+    /// paint behind the characters.
+    pub(super) fn draw_type_path(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node) {
+        if let Some(shape) = n.type_path_shape()
+            && let NodeKind::Path { path, rule, .. } = &shape.kind
+        {
+            self.draw_shape(ctx, f, &shape, &path.to_bezpath(), *rule);
+        }
+    }
+
     pub(super) fn draw_text(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, t: &TextObject) {
+        self.draw_type_path(ctx, f, n);
         let t = &*f.doc.inline_resolved(t);
         // Type drawn as `fx_owner` (the node `draw_arc` is drawing, or type art that `fx_arts`
         // keeps, see `draw_fx_art`) takes its glyph geometry from `texts`, as on the fast path,
@@ -214,7 +225,11 @@ impl Renderer {
             let mut p = g.all.clone();
             p.apply_affine(xf);
             ctx.set_transform(Affine::IDENTITY);
-            ctx.set_paint(peniko::Color::BLACK);
+            ctx.set_paint(if f.editor_marks.is_some() || f.neutral_editor_marks || f.editor_probe.is_some() {
+                f.editor_paint([0, 0, 0, 255])
+            } else {
+                peniko::Color::BLACK
+            });
             ctx.set_fill_rule(peniko::Fill::NonZero);
             ctx.fill_path(&p);
             ctx.set_stroke(kurbo::Stroke::new(self.hairline));
@@ -238,7 +253,7 @@ impl Renderer {
         let tb = t.xf.transform_rect_bbox(g.bounds);
         // Overprinting characters darken per draw, like overprinting fills and strokes
         // ([`proof`]); the object blend mode is Normal here or applied by an enclosing layer.
-        let overprints = proof::overprints(f.opts);
+        let overprints = f.brush_plate.is_some() || proof::overprints(f.opts);
         let overprint = |ctx: &mut RenderContext, on: bool| {
             if overprints {
                 ctx.set_blend_mode(if on { blend_mode(vectorcraft_color::BlendMode::Darken) } else { BlendMode::default() });
@@ -274,18 +289,21 @@ impl Renderer {
                 if on && !path.elements().is_empty() {
                     ctx.set_transform(xf);
                     ctx.set_fill_rule(peniko::Fill::NonZero);
-                    ctx.set_paint(SUBSTITUTED);
+                    ctx.set_paint(f.editor_paint(SUBSTITUTED));
                     ctx.fill_path(path);
                 }
             }
         }
+        let original_colours = separation_glyph_colours(f, n, t, g);
+        let colours = original_colours.as_ref().unwrap_or(&g.colours);
         for (i, run) in t.runs.iter().enumerate() {
             // Colour bitmap glyphs paint themselves: the run's fill and stroke don't.
             for (_, image, to_text) in g.images.iter().filter(|(r, ..)| *r == i) {
                 overprint(ctx, false);
                 self.draw_glyph_image(ctx, f, image, t.xf * *to_text);
             }
-            for (_, art) in g.colours.iter().filter(|(r, _)| *r == i) {
+            for (_, art) in colours.iter().filter(|(r, _)| *r == i) {
+                overprint(ctx, false);
                 self.draw_colour_glyph(ctx, f, art, t.xf);
             }
             let path = g.run(i);
@@ -295,7 +313,12 @@ impl Renderer {
             }
             ctx.set_transform(xf);
             ctx.set_fill_rule(peniko::Fill::NonZero);
-            if paint::set_fill_paint(ctx, &run.style.fill, g.bounds, f) {
+            if let vectorcraft_color::Paint::Gradient(gradient) = &run.style.fill
+                && gradient.contour().is_some()
+            {
+                overprint(ctx, run.style.overprint_fill);
+                self.draw_contour(ctx, f, gradient, path, FillRule::NonZero, true);
+            } else if paint::set_fill_paint(ctx, &run.style.fill, g.bounds, f, &mut self.stats.contour_fallbacks) {
                 self.fold_alpha(ctx, f.ink, &run.style.fill);
                 overprint(ctx, run.style.overprint_fill);
                 ctx.fill_path(path);
@@ -348,7 +371,7 @@ impl Renderer {
         if f.reject_patch() {
             return true;
         }
-        if proof::overprints(f.opts) && t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke) {
+        if (f.brush_plate.is_some() || proof::overprints(f.opts)) && t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke) {
             return false;
         }
         let normal = vectorcraft_color::BlendMode::Normal;
@@ -412,7 +435,7 @@ impl Renderer {
         // Pixels kept from an earlier frame, for the type of the node itself (not a copy of its
         // text): drawn on output pixels of the same size, rotation and phase, holding those needed.
         let own = matches!(&n.kind, NodeKind::Text(o) if std::ptr::eq(&**o, t));
-        let key = (std::ptr::from_ref(n) as usize, f.ink);
+        let key = (std::ptr::from_ref(n) as usize, f.ink, f.raster_neutral_marks(n));
         let linear = fx::linear_key(output);
         let shift = output.translation();
         let settings = (t.anti_alias, threshold, f.opts.anti_alias, f.opts.precise, self.alpha.to_bits());
@@ -425,17 +448,38 @@ impl Renderer {
             let (iw, ih) = (f64::from(e.image.width()), f64::from(e.image.height()));
             let holds = ox <= x0 && oy <= y0 && ox + iw >= x0 + f64::from(w) && oy + ih >= y0 + f64::from(h);
             let fits = e.linear == linear && e.settings == settings && whole(d.x) && whole(d.y) && holds && e.inputs == *inputs && e.node == *n;
-            fits.then(|| (e.image.clone(), ox, oy))
+            fits.then(|| {
+                if e.lobe_fallback {
+                    crate::effects::stroke::note_lobe_fallback();
+                }
+                (e.image.clone(), ox, oy, e.contour_fallbacks)
+            })
         });
         let (image, ox, oy) = match kept {
-            Some(kept) => kept,
+            Some((image, x, y, fallbacks)) => {
+                self.stats.contour_fallbacks += fallbacks;
+                (image, x, y)
+            }
             None => {
-                let pm = self.draw_type_pixels(&frame, n, t, g, geom_kept, (w, h), threshold);
+                let before = self.stats.contour_fallbacks;
+                let (pm, lobe_fallback) =
+                    crate::effects::stroke::with_lobe_fallback(|| self.draw_type_pixels(&frame, n, t, g, geom_kept, (w, h), threshold));
                 self.stats.type_edges += 1;
                 let image = Arc::new(pm);
                 if let Some(inputs) = inputs {
                     let bytes = usize::from(w) * usize::from(h) * 4 + lru::node_bytes(n);
-                    let e = TypeEdgeEntry { node: n.clone(), linear, settings, inputs, shift, origin: (x0, y0), image: image.clone() };
+                    let contour_fallbacks = self.stats.contour_fallbacks - before;
+                    let e = TypeEdgeEntry {
+                        node: n.clone(),
+                        linear,
+                        settings,
+                        inputs,
+                        shift,
+                        origin: (x0, y0),
+                        lobe_fallback,
+                        image: image.clone(),
+                        contour_fallbacks,
+                    };
                     self.type_edges.insert(key, e, bytes, self.stamp);
                 }
                 (image, x0, y0)
@@ -467,6 +511,13 @@ impl Renderer {
         (w, h): (u16, u16),
         threshold: Option<u8>,
     ) -> Pixmap {
+        let anti_alias = match (threshold, frame.opts.anti_alias) {
+            (Some(_), _) => AntiAlias::None,
+            (None, AntiAlias::None) => AntiAlias::Art,
+            (None, mode) => mode,
+        };
+        let opts = crate::RenderOptions { anti_alias, ..frame.opts.clone() };
+        let frame = &Frame { opts: &opts, ..*frame };
         let draw = |r: &mut Self, frame: &Frame, n: &Node, t: &TextObject| {
             let mut off = single_threaded_context(w, h);
             off.set_aliasing_threshold(threshold);
@@ -480,10 +531,17 @@ impl Renderer {
         if t.anti_alias == TypeAntiAlias::None {
             return draw(self, frame, n, &sharp);
         }
-        let black = |p: &mut vectorcraft_color::Paint| {
-            if !p.is_none() {
-                *p = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+        let black = |p: &mut vectorcraft_color::Paint| match p {
+            vectorcraft_color::Paint::Gradient(g) if g.contour().is_some() => {
+                g.gradient.dither = false;
+                for stop in &mut g.gradient.stops {
+                    stop.opacity = 1.0;
+                    stop.color = vectorcraft_color::Color::BLACK;
+                    stop.swatch = None;
+                }
             }
+            p if !p.is_none() => *p = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK),
+            _ => {}
         };
         // A group of paints drawn on its own, its pixels taking the method from its own coverage,
         // and that coverage.
@@ -508,7 +566,9 @@ impl Renderer {
             // The coverage leaves out the opacity folded in from the object the type is drawn in
             // (a translucent brushed path), which the pixels already take.
             let folded = std::mem::replace(&mut r.alpha, 1.0);
+            let fallbacks = r.stats.contour_fallbacks;
             let covered = draw(r, frame, &inked, &ink);
+            r.stats.contour_fallbacks = fallbacks;
             r.alpha = folded;
             for (p, c) in pm.data_mut().iter_mut().zip(covered.data()) {
                 *p = edge_pixel(*p, c.a, t.anti_alias);
@@ -561,13 +621,20 @@ impl Renderer {
         for item in items.iter().filter(|i| i.visible() && !i.paint().is_none()) {
             match item {
                 AppearanceItem::Fill(fl) => {
+                    if fl.opacity <= 0.0 {
+                        continue;
+                    }
                     let layered = fl.opacity < 1.0 || fl.blend != vectorcraft_color::BlendMode::Normal;
                     if layered {
                         ctx.set_transform(Affine::IDENTITY);
                         ctx.push_layer(None, Some(blend_mode(fl.blend)), Some(fl.opacity), None, None);
                     }
                     ctx.set_transform(f.view);
-                    if paint::set_fill_paint(ctx, &fl.paint, tb, f) {
+                    if let vectorcraft_color::Paint::Gradient(g) = &fl.paint
+                        && g.contour().is_some()
+                    {
+                        self.draw_contour(ctx, f, g, all, FillRule::NonZero, true);
+                    } else if paint::set_fill_paint(ctx, &fl.paint, tb, f, &mut self.stats.contour_fallbacks) {
                         ctx.set_fill_rule(peniko::Fill::NonZero);
                         ctx.fill_path(all);
                     }
@@ -589,6 +656,7 @@ impl Renderer {
     /// art: kept between frames as symbol art is ([`Self::placed_art`]).
     fn draw_colour_glyph(&mut self, ctx: &mut RenderContext, f: &Frame, art: &Arc<Node>, xf: Affine) {
         let (node, kept) = self.placed_art(art, xf, true, None);
+        let node = if f.opts.outline { node } else { proof::generated_colors(f.doc, f.opts, &node) };
         let outer = std::mem::replace(&mut self.made_again, !kept);
         let type_outer = self.outline_type;
         self.outline_type |= f.opts.outline;
@@ -652,7 +720,7 @@ fn has_object_stroke(n: &Node) -> bool {
 /// the farthest the object's own strokes reach in document space. A stroke's reach takes in its
 /// miter spikes and square caps ([`StrokeLayer::reach`]).
 pub(crate) fn type_reach(n: &Node, t: &TextObject, g: &TextGeom) -> Rect {
-    let chars = t.runs.iter().filter(|r| r.style.has_stroke()).map(|r| r.style.stroke_layer().reach()).fold(0.0, f64::max);
+    let chars = t.char_paint_reach_local();
     let own = n.appearance.outset();
     t.xf.transform_rect_bbox(g.bounds.inflate(chars, chars)).inflate(own, own)
 }
@@ -747,4 +815,26 @@ fn edge_pixel(p: vello_cpu::color::PremulRgba8, c: u8, m: TypeAntiAlias) -> vell
     let scale = |v: u8| ((u32::from(v) * to + c / 2) / c).min(255) as u8;
     let a = scale(p.a);
     vello_cpu::color::PremulRgba8 { r: scale(p.r).min(a), g: scale(p.g).min(a), b: scale(p.b).min(a), a }
+}
+
+/// The foreground of a COLR glyph comes from the original run. Its ink is
+/// separated once along with the glyph's font palette.
+fn separation_glyph_colours(f: &Frame, node: &Node, t: &TextObject, g: &TextGeom) -> Option<Vec<(usize, Arc<Node>)>> {
+    if g.colours.is_empty() {
+        return None;
+    }
+    let NodeKind::Text(original) = &f.unseparated_node(node.id)?.kind else { return None };
+    if original.runs.len() != t.runs.len() {
+        return None;
+    }
+    let mut source = t.clone();
+    for (run, raw) in source.runs.iter_mut().zip(&original.runs) {
+        run.style.fill.clone_from(&raw.style.fill);
+        run.style.stroke.clone_from(&raw.style.stroke);
+    }
+    let mut layout = vectorcraft_text::layout_for_proof(vectorcraft_text::FontDb::global(), &source);
+    if let Some(xf) = f.text_snap(t) {
+        layout.snap_to_pixels(xf);
+    }
+    Some(layout.glyphs.iter().filter(|g| !g.off_path).filter_map(|g| Some((g.run, Arc::new(g.placed_colour(Affine::IDENTITY)?)))).collect())
 }

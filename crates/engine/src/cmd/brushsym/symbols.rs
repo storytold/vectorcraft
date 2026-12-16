@@ -258,7 +258,7 @@ pub(super) fn symbol_list(s: &mut Session, _: &Value) -> Result<Value> {
 /// Store `art` ([`normalize`]d, of natural size `size`) as symbol `name`, which becomes the
 /// current symbol.
 pub(crate) fn store_symbol(d: &mut Document, art: &Node, name: &str, size: (f64, f64)) {
-    let art = d.reid(art);
+    let art = d.reid_with_connectors(art);
     d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
     set_natural_size(d, name, Some(size));
     d.unknown.insert(CURRENT_SYMBOL.into(), json!(name));
@@ -495,7 +495,7 @@ fn expanded_instance(d: &mut Document, inst: &Node, own: bool) -> Option<Node> {
     if turn != 0.0 {
         art.turn_boxes(turn);
     }
-    let mut art = d.reid(&art);
+    let mut art = d.reid_with_connectors(&art);
     if inst.opacity < 1.0 || inst.blend != vectorcraft_color::BlendMode::Normal {
         if !matches!(art.kind, NodeKind::Group { .. }) {
             let id = d.alloc_id();
@@ -700,7 +700,7 @@ pub(super) fn symbol_update(s: &mut Session, p: &Value) -> Result<Value> {
         if editing {
             crate::cmd::symboledit::finish(d, sel);
         }
-        let art = d.reid(&art);
+        let art = d.reid_with_connectors(&art);
         if let Some(sym) = d.symbols.iter_mut().find(|x| x.name == name) {
             sym.art = Arc::new(art);
         }
@@ -833,7 +833,7 @@ pub(super) fn symbol_duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     let nine = d.symbol_nine_slice(&name);
     let pixel = d.symbol_pixel_aligned(&name);
     s.edit("Duplicate Symbol", |d, _| {
-        let art = d.reid(&sym.art);
+        let art = d.reid_with_connectors(&sym.art);
         d.symbols.push(Symbol { dynamic: sym.dynamic, name: new.clone(), art: Arc::new(art) });
         set_natural_size(d, &new, Some(size));
         d.set_symbol_registration(&new, reg);
@@ -1032,7 +1032,8 @@ pub(super) fn symbol_spray(s: &mut Session, p: &Value) -> Result<Value> {
     // Only a new Symbol Set needs a layer that takes new art.
     let parent = if alt || set.is_some() { st.insertion_parent() } else { st.target_parent()? };
     if alt {
-        // Remove instances of this symbol under the brush (within the set, or anywhere).
+        // Remove instances of this symbol under the brush (within the set, or anywhere; in isolation
+        // mode, within the isolated object).
         let d = &st.doc;
         let scope: Vec<NodeId> = match set {
             Some(g) => d.node(g).and_then(|n| n.children()).map(|c| c.iter().map(|c| c.id).collect()).unwrap_or_default(),
@@ -1044,7 +1045,7 @@ pub(super) fn symbol_spray(s: &mut Session, p: &Value) -> Result<Value> {
                 d.node(*id).is_some_and(|n| {
                     matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if *symbol == name)
                         && n.geometric_bounds().is_some_and(|b| pts.iter().any(|q| q.distance(b.center()) <= radius))
-                })
+                }) && vectorcraft_tools::in_isolation(d, st.isolation, *id)
             })
             .collect();
         let n = doomed.len();
@@ -1192,7 +1193,7 @@ pub(super) fn symbol_adjust(s: &mut Session, p: &Value) -> Result<Value> {
         let d = &st.doc;
         let mut v =
             if st.selection.is_empty() { instances_of(d, None) } else { instances_in(st.selection.objects.iter().filter_map(|id| d.node(*id))) };
-        let editable = d.editable();
+        let editable = st.editable_in_isolation();
         v.retain(|id| editable(*id));
         v
     };
@@ -1212,10 +1213,12 @@ pub(super) fn symbol_adjust(s: &mut Session, p: &Value) -> Result<Value> {
     // Shift with the Symbol Shifter: the instances under the brush come one place forward among
     // their siblings (with `alt`, go one place backward), once for the whole stroke.
     if tool == "shift" && shift {
+        let isolated = st.isolation;
         let count = crate::cmd::colorcmds::edit_if_changed(s, label, |_, d| {
             let under: std::collections::HashSet<NodeId> = candidates
                 .iter()
                 .copied()
+                .filter(|id| Some(*id) != isolated)
                 .filter(|id| {
                     d.node(*id).and_then(instance_center).is_some_and(|c| {
                         pts.iter().any(|(q, pressure)| (if use_pressure { *pressure } else { intensity }) > 0.0 && c.distance(*q) < radius)

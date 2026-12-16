@@ -118,6 +118,326 @@ fn escape_after_a_command_during_a_drag_keeps_the_command() {
     }
 }
 
+/// A command run while a panel field previews as a dialog does is a step of its own: the field's preview shows again on
+/// top of it at once, without counting as another caller's preview, and a dialog's preview waits for its next pass. A
+/// dialog's preview that a panel's live drag joined (which keeps it on a document switch) is still a dialog's preview.
+#[test]
+fn a_panel_fields_preview_shows_again_after_a_command_from_outside_it() {
+    for field in [true, false] {
+        let (mut s, target, other) = two_squares(true);
+        let steps = s.doc().unwrap().history.undo.len();
+        let x = |s: &Session| s.doc().unwrap().doc.bounds_of(&[target], false).unwrap().x0;
+        s.begin_interaction("Move").unwrap();
+        let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+        it.dialog = true;
+        it.keep_on_switch = true;
+        it.field_preview = field;
+        s.preview("object.move", &json!({"ids": [target.0], "dx": 5, "dy": 0})).unwrap();
+        assert_eq!(s.field_preview_open(), field, "field {field}: only a field's gesture is a field preview");
+        let count = s.preview_count();
+        s.execute("object.hide", &json!({"ids": [other.0]})).unwrap();
+        assert!(!visible(&s, other), "field {field}: the command hides the object");
+        assert!((x(&s) - if field { 105.0 } else { 100.0 }).abs() < 1e-9, "field {field}: the square is at {}", x(&s));
+        assert_eq!(s.preview_count(), count, "field {field}");
+        s.cancel_interaction().unwrap();
+        assert!((x(&s) - 100.0).abs() < 1e-9, "field {field}: the cancel takes the move back");
+        assert!(!visible(&s, other), "field {field}: and leaves the command's edit");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "field {field}");
+    }
+}
+
+/// A field's preview that left the text unchanged is applied again after a command from outside it changes what the
+/// preview sets, so the field's value is kept and the journal replays to the same document.
+#[test]
+fn a_panel_fields_no_op_preview_reapplies_after_an_outside_style_change() {
+    for real_time in [true, false] {
+        let mut s = Session::new();
+        s.prefs.real_time_drawing = real_time;
+        s.execute("file.new", &json!({})).unwrap();
+        let id = s.execute("text.create", &json!({"x": 100, "y": 200, "text": "Hello", "size": 12})).unwrap()["id"].as_u64().unwrap();
+        s.begin_interaction("Character").unwrap();
+        let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+        it.dialog = true;
+        it.keep_on_switch = true;
+        it.field_preview = true;
+        let before = it.doc.clone();
+        s.preview("text.setStyle", &json!({"ids": [id], "size": 12})).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&before, &s.doc().unwrap().doc), "real time {real_time}: the preview is a no-op");
+
+        s.execute("text.setRangeStyle", &json!({"id": id, "start": 0, "end": 5, "size": 24})).unwrap();
+        s.commit_interaction().unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let vectorcraft_doc::NodeKind::Text(text) = &doc.node(NodeId(id)).unwrap().kind else { panic!("not text") };
+        assert_eq!(text.runs[0].style.size, 12.0, "real time {real_time}: the field's value is kept");
+
+        let mut replayed = Session::new();
+        replay_from(&s, 0, &mut replayed);
+        assert_eq!(&replayed.doc().unwrap().doc, doc, "real time {real_time}: replay matches the document");
+    }
+}
+
+/// A command that switches documents keeps a panel field's preview as one undo step, as the document tabs do.
+#[test]
+fn activating_another_document_keeps_a_panel_fields_text_preview() {
+    let mut s = Session::new();
+    s.prefs.real_time_drawing = true;
+    let page = json!({"width": 400, "height": 400});
+    s.execute("file.new", &page).unwrap();
+    let id = s.execute("text.create", &json!({"x": 100, "y": 200, "text": "Hello", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    s.execute("file.new", &page).unwrap();
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    let size = |s: &Session| match &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind {
+        vectorcraft_doc::NodeKind::Text(t) => t.runs[0].style.size,
+        _ => panic!("not text"),
+    };
+    let steps = s.doc().unwrap().history.undo.len();
+    s.begin_interaction("Character").unwrap();
+    let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+    it.dialog = true;
+    it.keep_on_switch = true;
+    s.preview("text.setRangeStyle", &json!({"id": id, "start": 0, "end": 5, "size": 24})).unwrap();
+    assert_eq!(size(&s), 24.0);
+
+    s.execute("document.activate", &json!({"index": 1})).unwrap();
+    assert_eq!(s.active_index(), Some(1));
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    assert!(!s.in_interaction());
+    assert_eq!(size(&s), 24.0);
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(size(&s), 12.0);
+}
+
+/// A field interaction ends when an outside command changes the text in its target frame.
+#[test]
+fn a_panel_fields_text_interaction_ends_when_its_frame_reflows() {
+    let frame = |s: &Session, id| match &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind {
+        vectorcraft_doc::NodeKind::Text(t) => (**t).clone(),
+        _ => panic!("not text"),
+    };
+    for paragraph in [false, true] {
+        let mut s = Session::new();
+        s.prefs.real_time_drawing = true;
+        s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+        let story = "The quick brown fox jumps over the lazy dog. ".repeat(4);
+        let area = json!({"x": 10, "y": 10, "text": story, "size": 12, "area": {"width": 150, "height": 30}});
+        let a = s.execute("text.create", &area).unwrap()["id"].as_u64().unwrap();
+        let b = s.execute("text.thread.add", &json!({"from": a, "rect": [200, 10, 200, 200]})).unwrap()["id"].as_u64().unwrap();
+        let (cmd, params) = if paragraph {
+            ("text.setFormat", json!({"ids": [b], "start": 0, "end": 1, "spaceBefore": 4}))
+        } else {
+            ("text.setRangeStyle", json!({"id": b, "start": 0, "end": 1, "tracking": 100}))
+        };
+        let has_preview_style = |s: &Session, id| {
+            let t = frame(s, id);
+            if paragraph { t.para_at(0).space_before != 0.0 } else { t.runs.iter().any(|r| r.style.tracking != 0.0) }
+        };
+        let before = frame(&s, b).plain_text();
+        assert!(!before.is_empty());
+        let steps = s.doc().unwrap().history.undo.len();
+        s.begin_interaction("Character").unwrap();
+        let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+        it.dialog = true;
+        it.keep_on_switch = true;
+        it.field_preview = true;
+        s.preview(cmd, &params).unwrap();
+        assert!(has_preview_style(&s, b), "{cmd}: the second frame shows the preview");
+        s.execute("text.reshapeArea", &json!({"id": a, "anchors": [[0, 1], [0, 2]], "dx": -110, "dy": 0})).unwrap();
+        assert_ne!(frame(&s, b).plain_text(), before, "{cmd}: the narrower first frame changes the second frame's text");
+        assert!(!s.in_interaction(), "{cmd}: the field interaction ends");
+        for id in [a, b] {
+            assert!(!has_preview_style(&s, id), "{cmd}: frame {id} has no preview styling");
+        }
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "{cmd}: only the reshape adds an undo step");
+    }
+}
+
+/// Inserting text at the Type tool's caret ends a field interaction that has yet to preview a value.
+#[test]
+fn a_panel_fields_text_interaction_ends_before_its_first_preview() {
+    let (mut s, _) = session(true);
+    let id = s.execute("text.create", &json!({"x": 100, "y": 200, "text": "Hello\n\nWorld", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    s.select_tool("type", view()).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": id, "anchor": 6, "caret": 6}));
+    assert_eq!(s.tool_options()["editing"], json!(id));
+    let steps = s.doc().unwrap().history.undo.len();
+    s.begin_interaction("Character").unwrap();
+    let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+    it.dialog = true;
+    it.keep_on_switch = true;
+    it.field_preview = true;
+
+    s.execute("text.editRange", &json!({"id": id, "start": 6, "end": 6, "insert": "A"})).unwrap();
+    assert!(!s.in_interaction(), "the field interaction ends");
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "only the text edit adds an undo step");
+}
+
+/// Before its first preview, a field interaction on the Type tool's text stays open when another selected text object
+/// changes.
+#[test]
+fn a_panel_fields_text_interaction_stays_open_when_other_selected_text_changes_before_preview() {
+    let (mut s, _) = session(true);
+    let id = s.execute("text.create", &json!({"x": 100, "y": 200, "text": "Hello", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    let other = s.execute("text.create", &json!({"x": 100, "y": 300, "text": "World", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    s.select_tool("type", view()).unwrap();
+    s.execute("select.set", &json!({"ids": [id, other]})).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": id, "anchor": 5, "caret": 5}));
+    assert_eq!(s.tool_options()["editing"], json!(id));
+    assert_eq!(s.doc().unwrap().selection.objects.to_vec(), [NodeId(id), NodeId(other)]);
+
+    s.begin_interaction("Character").unwrap();
+    let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+    it.dialog = true;
+    it.keep_on_switch = true;
+    it.field_preview = true;
+
+    s.execute("text.editRange", &json!({"id": other, "start": 5, "end": 5, "insert": "!"})).unwrap();
+    assert!(s.in_interaction(), "the field interaction stays open");
+}
+
+/// A range that ends at a frame's last newline formats the next frame's first paragraph too, so a change to that
+/// frame's text ends the interaction.
+#[test]
+fn a_panel_fields_paragraph_interaction_ends_when_the_next_frame_changes() {
+    let mut s = Session::new();
+    s.prefs.real_time_drawing = true;
+    s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+    let area = json!({"x": 10, "y": 10, "text": "a\nExisting", "size": 12, "area": {"width": 150, "height": 20}});
+    let a = s.execute("text.create", &area).unwrap()["id"].as_u64().unwrap();
+    let b = s.execute("text.thread.add", &json!({"from": a, "rect": [200, 10, 150, 60]})).unwrap()["id"].as_u64().unwrap();
+    let frame = |s: &Session, id| match &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind {
+        vectorcraft_doc::NodeKind::Text(t) => (t.plain_text(), t.para_at(0).left_indent),
+        _ => panic!("not text"),
+    };
+    assert_eq!(frame(&s, a).0, "a\n");
+    assert_eq!(frame(&s, b).0, "Existing");
+    s.begin_interaction("Paragraph").unwrap();
+    let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+    it.dialog = true;
+    it.keep_on_switch = true;
+    it.field_preview = true;
+    s.preview("text.setFormat", &json!({"ids": [a], "start": 1, "end": 2, "leftIndent": 30})).unwrap();
+    assert_eq!(frame(&s, b).1, 30.0);
+
+    s.execute("text.editRange", &json!({"id": b, "start": 0, "end": 0, "insert": "New\n"})).unwrap();
+    assert_eq!(frame(&s, a).0, "a\n");
+    assert_eq!(frame(&s, b), ("New\nExisting".to_string(), 0.0));
+    assert!(!s.in_interaction());
+}
+
+/// Deleting or locking a field's text frame ends the interaction without replaying the preview.
+#[test]
+fn a_panel_fields_text_interaction_ends_when_its_frame_is_deleted_or_locked() {
+    for command in ["edit.clear", "object.lock"] {
+        let (mut s, _) = session(true);
+        let area = json!({"x": 100, "y": 200, "text": "Hello", "size": 12, "area": {"width": 150, "height": 30}});
+        let id = s.execute("text.create", &area).unwrap()["id"].as_u64().unwrap();
+        let size = |s: &Session| match &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind {
+            vectorcraft_doc::NodeKind::Text(t) => t.runs[0].style.size,
+            _ => panic!("not text"),
+        };
+        s.begin_interaction("Character").unwrap();
+        let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+        it.dialog = true;
+        it.keep_on_switch = true;
+        it.field_preview = true;
+        s.preview("text.setRangeStyle", &json!({"id": id, "start": 0, "end": 5, "size": 24})).unwrap();
+        assert_eq!(size(&s), 24.0);
+        let result = s.execute(command, &json!({"ids": [id]})).unwrap();
+        assert!(!s.in_interaction(), "{command}: the field interaction ends");
+        assert!(result.get("warning").is_none(), "{command}: {result}");
+        let node = s.doc().unwrap().doc.node(NodeId(id));
+        if command == "object.lock" {
+            assert!(node.unwrap().locked);
+            assert_eq!(size(&s), 12.0);
+        } else {
+            assert!(node.is_none());
+        }
+    }
+}
+
+/// Typing that starts while a panel field's preview is open edits the text the preview shows: the preview is kept first,
+/// as its own undo step.
+#[test]
+fn typing_during_a_panel_fields_preview_keeps_the_preview_first() {
+    for real_time in [true, false] {
+        let (mut s, _) = session(real_time);
+        let id = s.execute("text.create", &json!({"x": 100, "y": 200, "text": "Hello", "size": 12})).unwrap()["id"].as_u64().unwrap();
+        s.select_tool("type", view()).unwrap();
+        s.set_tool_option("textSelection", &json!({"editing": id, "anchor": 5, "caret": 5}));
+        s.begin_interaction("Character").unwrap();
+        let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+        it.dialog = true;
+        it.keep_on_switch = true;
+        it.field_preview = true;
+        s.preview("text.setRangeStyle", &json!({"id": id, "size": 20})).unwrap();
+        s.tool_text("!", view()).unwrap();
+        s.keep_typing().unwrap();
+        let text = |s: &Session| match &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind {
+            vectorcraft_doc::NodeKind::Text(t) => (t.plain_text(), t.runs[0].style.size),
+            _ => panic!("not text"),
+        };
+        assert_eq!(text(&s), ("Hello!".to_string(), 20.0), "real time {real_time}: the typing and the preview stay");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(text(&s), ("Hello".to_string(), 20.0), "real time {real_time}: one undo takes the typing back");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(text(&s), ("Hello".to_string(), 12.0), "real time {real_time}: the next one takes the preview back");
+    }
+}
+
+/// A key for the active tool while a panel field previews (the Type tool's Alt+Right tracking step) keeps the preview
+/// first, as its own undo step.
+#[test]
+fn a_tool_key_during_a_panel_fields_preview_keeps_the_preview_first() {
+    let (mut s, _) = session(true);
+    let id = s.execute("text.create", &json!({"x": 100, "y": 200, "text": "Hello", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    s.select_tool("type", view()).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 2}));
+    let steps = s.doc().unwrap().history.undo.len();
+    s.begin_interaction("Character").unwrap();
+    let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+    it.dialog = true;
+    it.keep_on_switch = true;
+    it.field_preview = true;
+    s.preview("text.setRangeStyle", &json!({"id": id, "start": 0, "end": 2, "size": 20})).unwrap();
+
+    s.tool_key(ToolKey::Right, Mods { alt: true, ..Mods::default() }, view()).unwrap();
+    let style = |s: &Session| match &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind {
+        vectorcraft_doc::NodeKind::Text(t) => (t.runs[0].style.size, t.runs[0].style.tracking),
+        _ => panic!("not text"),
+    };
+    assert!(!s.in_interaction());
+    assert_eq!(style(&s), (20.0, s.prefs.tracking_increment));
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 2);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(style(&s), (20.0, 0.0), "one undo takes the tracking step back");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(style(&s), (12.0, 0.0), "the next one takes the preview back");
+}
+
+/// Selecting symbol instances during a Character field preview ends the Type edit when its frame is deselected.
+#[test]
+fn selecting_symbol_instances_during_a_panel_fields_preview_ends_the_type_edit() {
+    let (mut s, rect) = session(true);
+    let instance = s.execute("symbol.new", &json!({"name": "Dot", "ids": [rect.0]})).unwrap()["id"].as_u64().unwrap();
+    let id = s.execute("text.create", &json!({"x": 100, "y": 200, "text": "Hello", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    s.select_tool("type", view()).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 2}));
+    s.begin_interaction("Character").unwrap();
+    let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+    it.dialog = true;
+    it.keep_on_switch = true;
+    it.field_preview = true;
+    s.preview("text.setRangeStyle", &json!({"id": id, "start": 0, "end": 2, "size": 20})).unwrap();
+    assert_eq!(s.tool_options()["editing"], json!(id));
+
+    s.execute("symbol.selectInstances", &json!({"name": "Dot"})).unwrap();
+    assert!(s.field_preview_open());
+    assert_eq!(s.doc().unwrap().selection.objects.to_vec(), [NodeId(instance)]);
+    assert_eq!(s.tool_options()["editing"], serde_json::Value::Null);
+}
+
 /// Every object of the first layer but `other`, as the document has it.
 fn others(s: &Session, other: NodeId) -> Vec<vectorcraft_doc::Node> {
     let d = &s.doc().unwrap().doc;
@@ -621,6 +941,38 @@ fn a_move_drag_of_every_anchor_of_a_path_after_a_selection_command_replays_its_a
     }
 }
 
+/// The journal of a move drag of a group selected with some anchors of one of its squares, with a
+/// command during it that selects the other square, replays with the group and those anchors
+/// selected.
+#[test]
+fn a_move_drag_of_a_group_and_a_members_anchors_after_a_selection_command_replays_both() {
+    for real_time in [true, false] {
+        let at = format!("real time {real_time}");
+        let setup = || {
+            let (mut s, target, other) = two_squares(real_time);
+            s.execute("select.set", &json!({"ids": [target.0, other.0]})).unwrap();
+            let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+            s.execute("select.set", &json!({"ids": [group.0]})).unwrap();
+            s.execute("select.anchors", &json!({"id": target.0, "anchors": [[0, 0]], "mode": "add"})).unwrap();
+            s.select_tool("selection", view()).unwrap();
+            (s, target, other, group)
+        };
+        let (mut s, target, other, group) = setup();
+        let start = s.journal.len();
+        drag_with(&mut s, &[(120.0, 120.0), (140.0, 130.0), (170.0, 150.0)], |s| {
+            s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+        });
+        let state = |s: &Session| {
+            let d = s.doc().unwrap();
+            (d.selection.objects.clone(), d.selection.anchors.clone(), d.doc.bounds_of(&[group], false))
+        };
+        assert_eq!(state(&s).0, [group, target], "{at}");
+        let (mut replayed, ..) = setup();
+        replay_from(&s, start, &mut replayed);
+        assert_eq!(state(&replayed), state(&s), "{at}: {:?}", journaled(&s, start));
+    }
+}
+
 /// The journal of a move drag of a targeted layer's art, with a duplicate made on that layer
 /// during it, replays with the drag moving its own objects, not the duplicates.
 #[test]
@@ -871,6 +1223,29 @@ fn a_command_during_a_quick_pen_press_runs_inside_it() {
         s.execute("object.hide", &json!({"ids": [other.0]})).unwrap();
         assert!(s.in_interaction(), "{at}");
         assert_eq!(s.doc().unwrap().history.undo.len(), steps, "{at}: no step of its own during the press");
+    }
+}
+
+#[test]
+fn reapplied_page_bounds_preview_reports_only_actual_pixel_snapping() {
+    for offset in [1.0, 1.3] {
+        let (mut s, target, other) = two_squares(true);
+        s.execute("object.setPixelAligned", &json!({"ids": [target.0]})).unwrap();
+        s.select_tool("selection", view()).unwrap();
+        pointer(&mut s, PointerKind::Down, 120.0, 120.0);
+        pointer(&mut s, PointerKind::Drag, 140.0, 130.0);
+        let x = s.doc().unwrap().interaction.as_ref().unwrap().doc.node(target).unwrap().geometric_bounds().unwrap().x0;
+        let preview = s.preview("object.setBounds", &json!({"basis": "page", "x": x + offset, "reference": 0})).unwrap();
+        let snaps = offset.fract() != 0.0;
+        assert_eq!(preview.get("warning").is_some(), snaps, "{preview}");
+        let edit = s.execute("appearance.setItem", &json!({"ids": [other.0], "index": 1, "weight": 3})).unwrap();
+        assert_eq!(edit.get("previewWarning"), preview.get("warning"), "{edit}");
+
+        let matrix = json!({"matrix": [1, 0, 0, 1, 1.3, 0]});
+        s.preview("object.transform", &matrix).unwrap();
+        let edit = s.execute("appearance.setItem", &json!({"ids": [other.0], "index": 1, "weight": 5})).unwrap();
+        assert!(edit.get("previewWarning").is_none(), "{edit}");
+        s.cancel_interaction().unwrap();
     }
 }
 

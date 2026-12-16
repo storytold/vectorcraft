@@ -192,8 +192,8 @@ pub(crate) fn is_trace(n: &Node) -> bool {
         && n.children().is_some_and(|c| c.first().is_some_and(|i| matches!(i.kind, NodeKind::Image(_))))
 }
 
-/// What Trace acts on in the active document, and whether any selected object is an Image Trace
-/// object (wherever it is in the selection).
+/// What Trace acts on in the active document, and whether any outermost selected object is an
+/// Image Trace object.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Target {
     /// Present even with nothing selected, so Revert can retire that document's old drafts.
@@ -217,9 +217,11 @@ impl Target {
     }
 }
 
-/// Whether any selected object is an Image Trace object.
-fn any_trace_selected(app: &VectorcraftApp) -> bool {
-    app.session.active().is_some_and(|st| st.selection.objects.iter().any(|id| st.doc.node(*id).is_some_and(is_trace)))
+/// Whether the selection holds an Image Trace object that Release and Expand take: one inside another selected object
+/// does not count.
+pub(crate) fn any_trace_selected(app: &VectorcraftApp) -> bool {
+    let roots = vectorcraft_engine::cmd::selected_root_ids(&app.session);
+    app.session.active().is_some_and(|st| roots.iter().any(|id| st.doc.node(*id).is_some_and(is_trace)))
 }
 
 /// The image or Image Trace object `imageTrace.make` takes from the selected roots, else the
@@ -464,7 +466,7 @@ fn start_ignore_sampler(app: &mut VectorcraftApp) {
     }
 }
 
-/// Match Image Trace's input bytes, not the current canvas result or the working-space colour.
+/// Sample the source in the color space Image Trace uses for its raster.
 fn sampled_ignore_color(app: &VectorcraftApp, s: &crate::state::TraceIgnoreSampler, p: &Value) -> Option<String> {
     let point = craft_geom::Point::new(p["point"][0].as_f64()?, p["point"][1].as_f64()?);
     if !point.x.is_finite() || !point.y.is_finite() {
@@ -485,8 +487,8 @@ fn sampled_ignore_color(app: &VectorcraftApp, s: &crate::state::TraceIgnoreSampl
     {
         return None;
     }
-    let [r, g, b, alpha] = doc.images.get(&image.key)?.sample_object(pixel.x, pixel.y, (image.width, image.height), 1)?;
-    (alpha != 0).then(|| format!("#{r:02x}{g:02x}{b:02x}"))
+    let [r, g, b] = app.session.trace_ignore_sample(s.target, pixel)?;
+    Some(format!("#{r:02x}{g:02x}{b:02x}"))
 }
 
 /// A miss keeps the pick armed; only a valid source color, Escape or invalid binding ends it.
@@ -582,12 +584,17 @@ fn preset_buttons() -> [(&'static str, &'static str); 6] {
     ]
 }
 
+/// What the main part of [`trace_button`] runs: `imageTrace.make` with the Default preset, as Object › Image Trace ›
+/// Make does.
+pub(crate) fn trace_run() -> CommandRef {
+    CommandRef::with_params("imageTrace.make", json!({ "preset": "Default" }))
+}
+
 /// The Image Trace button for a selected image (Control bar, Properties): its main part traces it
 /// with the Default preset, its arrow lists the presets to trace it with.
 pub(crate) fn trace_button(app: &mut VectorcraftApp, ui: &mut Ui) {
     let list = presets(app);
-    let trace = CommandRef::with_params("imageTrace.make", json!({ "preset": "Default" }));
-    let chosen = SplitButton::command(trace, SplitMenu::Entries(&list.entries))
+    let chosen = SplitButton::command(trace_run(), SplitMenu::Entries(&list.entries))
         .label(tl!("Image Trace"))
         .arrow_label(tl!("Tracing Presets"))
         .tooltip(tl!("Trace the image with the Default preset"))

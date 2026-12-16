@@ -409,7 +409,9 @@ impl FontDb {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let key = family.to_ascii_lowercase();
-            if self.version_scanned.write().unwrap_or_else(|e| e.into_inner()).insert(key) {
+            // The guard goes before the files load: a file written again meanwhile clears the set.
+            let first = self.version_scanned.write().unwrap_or_else(|e| e.into_inner()).insert(key);
+            if first {
                 self.load_cataloged(family);
             }
         }
@@ -784,7 +786,13 @@ impl FontDb {
     /// Glyph `gid`'s colour content in `face`, from its COLR layers or else its SVG document, in
     /// the text's `foreground` (fill) and `stroke` colours where it uses them; cached per (face,
     /// glyph), and per text colours for the glyphs that paint with them.
-    pub(crate) fn glyph_colour(&self, face: &FontFace, gid: u32, foreground: Color, stroke: Option<Color>) -> Option<ColourContent> {
+    pub(crate) fn glyph_colour(
+        &self,
+        face: &FontFace,
+        gid: u32,
+        foreground: crate::colr::Foreground<'_>,
+        stroke: Option<Color>,
+    ) -> Option<ColourContent> {
         if !face.colour_layers && !face.svg_glyphs {
             return None;
         }
@@ -794,15 +802,16 @@ impl FontDb {
         let svg = svg_drawn(face, &f, gid);
         // Kept without colours, or by the text's colours it uses: the fill, and for SVG art the
         // stroke too.
-        let coloured = Some((foreground.key(), stroke.filter(|_| svg).map(|c| c.key())));
+        let link = if svg { None } else { foreground.link.map(|(name, tint)| (name.to_owned(), tint.to_bits())) };
+        let coloured = Some((foreground.color.key(), stroke.filter(|_| svg).map(|c| c.key()), link));
         {
             let cache = self.colours.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(c) = [None, coloured].iter().find_map(|k| cache.kept.get(&(face.id, gid, *k))) {
+            if let Some(c) = [None, coloured.clone()].iter().find_map(|k| cache.kept.get(&(face.id, gid, k.clone()))) {
                 return c.clone();
             }
         }
         let (content, used) = if svg {
-            let (art, used) = crate::svg_glyph::svg_glyph(&f, gid, face.upem, foreground, stroke);
+            let (art, used) = crate::svg_glyph::svg_glyph(&f, gid, face.upem, foreground.color, stroke);
             (art.map(ColourContent::Art), used)
         } else {
             crate::colr::colour_glyph(&f, face.location(), face.upem, gid, foreground)

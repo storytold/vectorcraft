@@ -9,7 +9,7 @@ use super::dirs::system_catalog;
 use super::dirs::with_platform_lister;
 #[cfg(not(target_arch = "wasm32"))]
 use super::face::file_stamp;
-use super::face::{BUNDLED, FileStamp, FontBytes, FontFace, Instances};
+use super::face::{BUNDLED, FileStamp, FontBytes, FontFace, Instances, stamp_current};
 #[cfg(not(target_arch = "wasm32"))]
 use super::names::SysFallback;
 use super::names::{name, pick_native_label};
@@ -62,21 +62,9 @@ impl FontDb {
     fn new(catalog: Catalog) -> Self {
         #[cfg(not(target_arch = "wasm32"))]
         catalog.set_confined_dirs(confined_font_dirs());
-        let mut faces = Vec::new();
-        for data in bundled_fonts() {
-            for (i, spec) in enumerate_faces(data) {
-                if let Some(f) = make_face(FontBytes::Static(data), i, spec, None) {
-                    faces.push(Arc::new(f));
-                }
-            }
-            // The catalog reads the bytes in place, so font pickers list the bundled faces without a
-            // second copy of them in memory.
-            if let Err(e) = catalog.add_static(data, Source::Bundled) {
-                log::warn!("a bundled font is not in the font catalog: {e}");
-            }
-        }
         Self {
-            faces: RwLock::new(faces),
+            faces: RwLock::new(Vec::new()),
+            bundled: std::sync::OnceLock::new(),
             outlines: Mutex::new(HashMap::new()),
             images: Mutex::new(GlyphCache::default()),
             colours: Mutex::new(GlyphCache::default()),
@@ -141,11 +129,37 @@ impl FontDb {
     /// It holds the bundled fonts as [`Source::Bundled`] faces, read from the binary in place, so
     /// font pickers list them.
     pub fn catalog(&self) -> &Arc<Catalog> {
+        self.load_bundled();
         &self.catalog
     }
 
     pub(super) fn read_faces(&self) -> std::sync::RwLockReadGuard<'_, Vec<Arc<FontFace>>> {
+        self.load_bundled();
         self.faces.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn write_faces(&self) -> std::sync::RwLockWriteGuard<'_, Vec<Arc<FontFace>>> {
+        self.load_bundled();
+        self.faces.write().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Set up the bundled faces only when something reads or changes the font lists.
+    fn load_bundled(&self) {
+        self.bundled.get_or_init(|| {
+            let mut faces = Vec::new();
+            for data in bundled_fonts() {
+                for (i, spec) in enumerate_faces(data) {
+                    if let Some(f) = make_face(FontBytes::Static(data), i, spec, None) {
+                        faces.push(Arc::new(f));
+                    }
+                }
+                // The catalog reads the same bytes from the binary for its font pickers.
+                if let Err(e) = self.catalog.add_static(data, Source::Bundled) {
+                    log::warn!("a bundled font is not in the font catalog: {e}");
+                }
+            }
+            *self.faces.write().unwrap_or_else(std::sync::PoisonError::into_inner) = faces;
+        });
     }
 
     /// Fonts were added or the catalog changed: cached family lists and [`FontDb::canonical`]'s
@@ -336,7 +350,9 @@ impl FontDb {
     /// modification time from just before the bytes were read) all at once: a lookup
     /// on another thread finds all of them or none, never a family with only some of its styles
     /// loaded, whose nearest style it would take instead (Arial Bold Italic, the first of Arial's
-    /// files, for upright Regular text). Returns the number of faces added.
+    /// files, for upright Regular text). None of them are added when one of the files now has
+    /// another size or modification time than its stamp, or its metadata can no longer be read.
+    /// Returns the number of faces added.
     pub(super) fn add_fonts(&self, files: impl IntoIterator<Item = (Vec<u8>, Option<PathBuf>, Option<FileStamp>)>) -> usize {
         // Another version of a family and style is kept: a document may name it (the first one
         // loaded stays the one the family and style alone resolve to).
@@ -344,6 +360,7 @@ impl FontDb {
             f.family.eq_ignore_ascii_case(family) && f.style.eq_ignore_ascii_case(style) && f.version == version
         };
         let mut made: Vec<FontFace> = Vec::new();
+        let mut stamps = std::collections::HashSet::new();
         for (bytes, path, stamp) in files {
             let data = Arc::new(bytes);
             for (i, spec) in enumerate_faces(&data) {
@@ -357,10 +374,20 @@ impl FontDb {
                     made.push(f);
                 }
             }
+            stamps.insert((path, stamp));
         }
         #[cfg(any(test, feature = "test-fonts"))]
         let _change = (!made.is_empty()).then(crate::test_fonts::font_change);
-        let mut faces = self.faces.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut faces = self.write_faces();
+        // A file written again since its stamp was taken: none of the faces join, and the next
+        // lookup reads the files as they are now.
+        let mut stale = false;
+        for (path, stamp) in stamps {
+            stale |= !stamp_current(path.as_deref(), stamp);
+        }
+        if stale {
+            made.clear();
+        }
         let before = faces.len();
         for f in made {
             // Another thread may have added the same face meanwhile.
@@ -372,10 +399,32 @@ impl FontDb {
         drop(faces);
         #[cfg(test)]
         faces_published();
+        if stale {
+            // The generation changes: a change guard as for faces added, when none is held yet.
+            #[cfg(any(test, feature = "test-fonts"))]
+            let _change = crate::test_fonts::font_change();
+            self.files_written_again();
+        }
         if added > 0 {
             self.changed();
         }
         added
+    }
+
+    /// A font file was written again while a lookup read it: the families whose other versions were
+    /// looked for, and the characters no font covered, are looked for again at the next lookup, as
+    /// after a rescan ([`FontDb::load_system_fonts`]), and [`FontDb::generation`] changes, so type
+    /// laid out without the file's faces is laid out again. The count of searches of every
+    /// installed file for a character is kept; the next rescan resets it.
+    fn files_written_again(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.version_scanned.write().unwrap_or_else(|e| e.into_inner()).clear();
+            let mut sys = self.sys.lock().unwrap_or_else(|e| e.into_inner());
+            sys.scans = sys.scans.wrapping_add(1);
+            sys.misses.clear();
+        }
+        self.changed();
     }
 
     /// Catalog the installed fonts unless that has been done: the first caller scans the font
@@ -391,7 +440,7 @@ impl FontDb {
     pub fn scan_in_background(&'static self) {
         // A failed spawn leaves the scan to the first lookup that needs it.
         #[cfg(not(target_arch = "wasm32"))]
-        self.catalog.scan_in_background();
+        self.catalog().scan_in_background();
     }
 
     /// Scan the font folders again (fonts installed or removed since), cataloging the faces
@@ -424,7 +473,7 @@ impl FontDb {
         // be read, once it can: loaded again, they carry the file's stamp.
         let mut stamps: HashMap<PathBuf, Option<FileStamp>> = HashMap::new();
         let mut dropped = std::collections::HashSet::new();
-        self.faces.write().unwrap_or_else(|e| e.into_inner()).retain(|f| {
+        self.write_faces().retain(|f| {
             let keep =
                 f.path.as_ref().is_none_or(|p| installed.contains(p) && *stamps.entry(p.clone()).or_insert_with(|| file_stamp(p)) == f.file_stamp);
             if !keep {

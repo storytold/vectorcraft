@@ -27,8 +27,8 @@ use craft::ui::buttons::{Button, ButtonOutput};
 use craft::ui::choice::{Swatch, SwatchOutput};
 use craft::ui::contract::overlay::{Anchor, Place};
 use craft::ui::contract::{
-    Bind, CollectionEvent, CollectionResponse, ColumnSpec, FieldLabelRole, ItemCx, ListDrag, MemoProps, PopupKind, Props as _, ReorderMove,
-    ReorderRule, Show as _, ShowCollection as _, ShowContainer as _, SideLabel, ToggleColumn, Trigger, clicked,
+    Bind, CollectionEvent, CollectionResponse, ColumnSpec, FieldLabelRole, ItemCx, LeastWidth, ListDrag, MemoProps, PopupKind, Props as _,
+    ReorderMove, ReorderRule, Show as _, ShowCollection as _, ShowContainer as _, SideLabel, ToggleColumn, Trigger, clicked,
 };
 use craft::ui::display::{Elide, Picture, Shade, Text};
 use craft::ui::form::Field;
@@ -45,7 +45,7 @@ use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
 use craft::ui::runtime::env::Label;
 use craft::ui::sections::{FooterAction, FooterBar};
 use craft::ui::text::{NumberField, NumberOutput};
-use egui::{Rect, Ui, vec2};
+use egui::{Rect, Ui};
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId};
@@ -198,6 +198,8 @@ pub(crate) struct AppearancePanel {
     pub(crate) popup_row: Option<RowKey>,
     /// The fill/stroke row whose swatch shows the document's swatches.
     pub(crate) swatches_for: Option<RowKey>,
+    /// Reveal the current swatch on the next opening, without pinning subsequent scrolling.
+    reveal_swatch: bool,
     /// The row whose context menu the list last asked for.
     pub(crate) menu: Option<RowKey>,
     /// The Rasterize effect whose inline editor has Other picked as its Resolution.
@@ -418,10 +420,6 @@ pub fn opacity_text(opacity: f32, blend: BlendMode) -> String {
     }
 }
 
-/// A row popover's width, a floating panel's.
-const POPUP_W: f32 = 260.0;
-/// The least height of a row popover; it otherwise takes 60% of the window.
-const POPUP_MIN_TALL: f32 = 200.0;
 /// The columns of the swatch popover's chips.
 const SWATCH_COLUMNS: u16 = 12;
 /// The rows of chips the swatch popover shows before its grid scrolls inside the popover's own scroll.
@@ -451,22 +449,33 @@ const DUPLICATE_ITEM: &str = "ui.appearance.duplicateItem";
 const REMOVE_ITEM: &str = "ui.appearance.removeItem";
 const THUMBNAIL: &str = "ui.appearance.thumbnail";
 
+/// Whether the selection supports adding, duplicating, deleting and reordering appearance rows.
+/// Type paths allow row edits but do not support changing the stack's structure.
+fn can_edit_stack(app: &VectorcraftApp) -> bool {
+    !app.session.active().is_some_and(|st| st.selection.is_type_paths())
+}
+
 /// The Appearance panel: the object row, the stack of the selected object (or of new art with
-/// nothing selected) and the footer; Delete in the list removes the picked rows.
+/// nothing selected) and the footer; Delete removes picked rows when the selection supports stack edits.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let node = first_subject(app);
     let summary = summary(app);
     let mix = summary.as_ref().and_then(|s| s.mixed(app));
     let new_art = app.session.new_art();
     let label = object_row_label(app, summary.as_deref(), mix.is_some(), node.is_some());
-    let rows = StackRows::new(node.as_deref(), &new_art, mix, &app.ui.appearance_panel.open);
+    let mut rows = StackRows::new(node.as_deref(), &new_art, mix, &app.ui.appearance_panel.open);
+    if type_paths_selected(app) {
+        rows.restrict_type_path();
+    }
     let order = rows.keys();
     let sel = current_sel(app, node.as_deref());
     let mut selection = node.as_deref().map_or_else(Selection::default, |n| list_selection(app, n, sel));
     // The list is keyed by the document's contents: rows held across File › Revert name items of contents that are gone.
     let document = app.session.active().map(|st| (st.uid, st.reverts));
     let list_id = ui.scope_id().with(("appearance-rows", document));
-    let has = node.is_some();
+    // A selected type path takes only a fill and a stroke: the rows edit them, and the footer's
+    // buttons, which add, remove and reorder rows, stay off.
+    let has = node.is_some() && can_edit_stack(app);
     // A dragged fill/stroke or effect row lights Duplicate and Delete up, also with nothing picked.
     let dragged = craft::ui::runtime::drag::active::<ListDrag<RowKey>>(ui.ctx())
         .is_some_and(|drag| drag.list == list_id && button_drop_command(&drag.keys, true).is_some());
@@ -565,7 +574,8 @@ fn object_row_label(app: &VectorcraftApp, summary: Option<&Summary>, mixed: bool
     }
 }
 
-/// The list over `rows` (`order` their keys), bound to `selection`.
+/// The list over `rows` (`order` their keys), bound to `selection`, with dragging and reordering
+/// off when the selection does not support stack edits.
 fn show_list(
     ui: &mut Ui,
     cx: &RowCx<'_>,
@@ -575,6 +585,7 @@ fn show_list(
     list_id: egui::Id,
     copy: bool,
 ) -> CollectionResponse<RowKey, RowEvent> {
+    let can_edit = can_edit_stack(cx.app);
     let columns = vec![
         ColumnSpec::toggle(EYE, Label::Empty, ToggleColumn::default()).icon(IconId::new("eye")),
         ColumnSpec::new(NAME, Label::Empty, ColumnWidth::fill(1.0)),
@@ -586,10 +597,14 @@ fn show_list(
         // start where the Stroke and Fill labels do.
         .tree_leaves(TreeLeaves::Aligned)
         .columns(columns)
+        // The list takes Delete even for rows it can't delete, so the key doesn't reach the
+        // canvas and delete the selected objects; [`apply_list`] ignores it then.
         .deletable(true)
         .selection(Bind::bound(selection))
-        .can_drag(|key: &RowKey| key.drags());
-    if let Some(n) = cx.node {
+        .can_drag(move |key: &RowKey| can_edit && key.drags());
+    if let Some(n) = cx.node
+        && can_edit
+    {
         let mix = cx.mix;
         list = list
             .reorder(ReorderRule::new().copy_with(CopyKeys::Alt).into_groups())
@@ -599,7 +614,7 @@ fn show_list(
 }
 
 /// Applies what the list reported: the picks (the one-list rule, then the active row), opened
-/// rows, eyes, activations, Delete and a reorder.
+/// rows, eyes and activations; deletion and reordering run only for selections that support stack edits.
 fn apply_list(
     app: &mut VectorcraftApp,
     node: Option<&Node>,
@@ -608,6 +623,7 @@ fn apply_list(
     selection: Selection<RowKey>,
     list: CollectionResponse<RowKey, RowEvent>,
 ) {
+    let can_edit = can_edit_stack(app);
     let (mut picked, mut deleted) = (false, false);
     let (mut eyes, mut activated, mut moved) = (vec![], vec![], None);
     for event in list.events {
@@ -624,8 +640,8 @@ fn apply_list(
             }
             CollectionEvent::Activate(key) => activated.push(key),
             CollectionEvent::ContextMenu(request) => app.ui.appearance_panel.menu = Some(request.key),
-            CollectionEvent::Delete(_) => deleted = true,
-            CollectionEvent::Reorder(EditEvent::Set { after, .. } | EditEvent::Commit { after, .. }) => moved = Some(after),
+            CollectionEvent::Delete(_) if can_edit => deleted = true,
+            CollectionEvent::Reorder(EditEvent::Set { after, .. } | EditEvent::Commit { after, .. }) if can_edit => moved = Some(after),
             _ => {}
         }
     }
@@ -662,16 +678,23 @@ enum RowAct {
     Eye(bool),
 }
 
+/// Whether the selection edits frame paint independently of characters.
+fn type_paths_selected(app: &VectorcraftApp) -> bool {
+    app.session.active().is_some_and(|st| st.selection.is_type_paths())
+}
+
 /// The context menu of row `key` of `n`, hanging from the list, which picked the row unless it was picked already:
 /// Clear Appearance and Reduce to Basic Appearance on the object row; Duplicate, Delete and Hide or Show on a
 /// fill/stroke row, and Edit Effect…, Duplicate, Delete and Hide or Show on an effect row, Duplicate and Delete for
-/// every picked row of its kind. The other rows have none.
+/// every picked row of its kind. Duplicate and Delete are disabled when the selection does not support
+/// stack edits. Type paths also disable object actions and effect controls. The other rows have none.
 fn row_menu(app: &mut VectorcraftApp, ui: &mut Ui, opener: &egui::Response, n: &Node, key: RowKey) {
     let sel = current_sel(app, Some(n));
+    let can_edit = can_edit_stack(app);
     let rows: Vec<(RowAct, &str, bool)> = match key {
         RowKey::Object => vec![
-            (RowAct::Clear, tl!("Clear Appearance"), true),
-            (RowAct::Reduce, tl!("Reduce to Basic Appearance"), any_subject_needs_reduction(app)),
+            (RowAct::Clear, tl!("Clear Appearance"), !type_paths_selected(app)),
+            (RowAct::Reduce, tl!("Reduce to Basic Appearance"), !type_paths_selected(app) && any_subject_needs_reduction(app)),
         ],
         RowKey::Item(i) => {
             let Some(it) = n.appearance.items.get(i) else { return };
@@ -687,7 +710,7 @@ fn row_menu(app: &mut VectorcraftApp, ui: &mut Ui, opener: &egui::Response, n: &
                 (true, false) => tl!("Hide Fill"),
                 (false, false) => tl!("Show Fill"),
             };
-            vec![(RowAct::Duplicate, duplicate, true), (RowAct::Delete, delete, true), (RowAct::Eye(!it.visible()), eye, true)]
+            vec![(RowAct::Duplicate, duplicate, can_edit), (RowAct::Delete, delete, can_edit), (RowAct::Eye(!it.visible()), eye, true)]
         }
         RowKey::Effect(_) | RowKey::ItemEffect(..) => {
             let Some((item, k)) = key.effect() else { return };
@@ -697,10 +720,10 @@ fn row_menu(app: &mut VectorcraftApp, ui: &mut Ui, opener: &egui::Response, n: &
                 if many { (tl!("Duplicate Effects"), tl!("Delete Effects")) } else { (tl!("Duplicate Effect"), tl!("Delete Effect")) };
             let eye = if e.visible { tl!("Hide Effect") } else { tl!("Show Effect") };
             vec![
-                (RowAct::EditEffect, tl!("Edit Effect…"), true),
-                (RowAct::Duplicate, duplicate, true),
-                (RowAct::Delete, delete, true),
-                (RowAct::Eye(!e.visible), eye, true),
+                (RowAct::EditEffect, tl!("Edit Effect…"), !type_paths_selected(app)),
+                (RowAct::Duplicate, duplicate, can_edit),
+                (RowAct::Delete, delete, can_edit),
+                (RowAct::Eye(!e.visible), eye, !type_paths_selected(app)),
             ]
         }
         _ => return,
@@ -795,8 +818,9 @@ struct Pass {
     acts: Vec<Act>,
     /// The name links shown, by row: a row's popover hangs from its link.
     links: Vec<(RowKey, egui::Response)>,
-    /// The swatches shown, by row, with what they paint: the swatch popover hangs from its swatch.
-    swatches: Vec<(RowKey, Painted, egui::Response)>,
+    /// The swatches shown, by row, with what they paint and the swatch their paint comes from: the swatch popover
+    /// hangs from its swatch and shows that swatch chosen.
+    swatches: Vec<(RowKey, Painted, Option<String>, egui::Response)>,
     /// The list built the editor [`AppearancePanel::other_resolution`] names, with Other.
     other_shown: bool,
 }
@@ -857,7 +881,8 @@ fn link_output(pass: &RefCell<Pass>, key: RowKey) -> impl FnOnce(ButtonOutput) +
 }
 
 /// The object row: the selection's name and, unless Hide Thumbnail is on or the objects' fills
-/// differ, a thumbnail of the fill that drags this object's appearance onto art.
+/// differ, a thumbnail of the fill. Ordinary object thumbnails drag their appearance onto art;
+/// a type path thumbnail has no appearance drag.
 fn object_row<'r>(cx: &'r RowCx<'_>) -> ListRow<'r> {
     let row = ListRow::new(cx.label.to_string()).strong(true);
     if cx.hide_thumb || cx.mix.is_some_and(|m| m.fills_differ) {
@@ -869,10 +894,10 @@ fn object_row<'r>(cx: &'r RowCx<'_>) -> ListRow<'r> {
     };
     let row = row.thumb(ThumbSize::Small, move |painter, rect| paint_preview::paint_rect(painter, rect, &fill));
     match cx.node.filter(|_| cx.mix.is_none()).zip(cx.app.session.active()) {
-        Some((n, st)) => {
+        Some((n, st)) if !type_paths_selected(cx.app) => {
             row.part_drag(RowDragSpot::Thumb(ThumbTarget::First), PanelDrag::Appearance { document: st.uid, reverts: st.reverts, source: n.id })
         }
-        None => row,
+        _ => row,
     }
 }
 
@@ -924,16 +949,23 @@ fn item_row<'r>(cx: &'r RowCx<'_>, key: RowKey, i: usize) -> ListRow<'r> {
     let painted = if new_art { Painted::NewArt { fill } } else { Painted::Item(i) };
     let well = paint_swatch(crate::i18n::fmt(tl!("{row} swatch"), &[("row", name)]), it.paint())
         .tooltip(tl!("Click to choose a swatch, Shift-click to mix a colour"));
-    row.trailing_field(well, swatch_output(cx.pass, key, painted))
+    let current = current_swatch(cx.app, it.paint());
+    row.trailing_field(well, swatch_output(cx.pass, key, painted, current))
 }
 
-fn swatch_output(pass: &RefCell<Pass>, key: RowKey, painted: Painted) -> impl FnOnce(SwatchOutput) + '_ {
+/// The swatch of the active document that `paint` comes from. Every row looks it up, since a click opens the row's
+/// swatches only after the rows of that pass are built.
+fn current_swatch(app: &VectorcraftApp, paint: &Paint) -> Option<String> {
+    super::swatches::swatch_of(&app.session.active()?.doc, paint)
+}
+
+fn swatch_output(pass: &RefCell<Pass>, key: RowKey, painted: Painted, current: Option<String>) -> impl FnOnce(SwatchOutput) + '_ {
     move |out| {
         let mut pass = pass.borrow_mut();
         if let Some(activation) = out.activation {
             pass.acts.push(Act::Swatch(key, painted, activation.mods.shift));
         }
-        pass.swatches.push((key, painted, out.response));
+        pass.swatches.push((key, painted, current, out.response));
     }
 }
 
@@ -946,11 +978,36 @@ fn paint_swatch(label: impl Into<Label>, paint: &Paint) -> Swatch {
     Swatch::new(label, color).face(paint_preview::rect_face(paint)).size(ControlSize::Sm)
 }
 
-/// The weight field of a stroke row, or the room it takes in a fill row: the Stroke panel's field as a small control,
-/// as the row's swatch is, without the presets list (a step still stops at each preset), so the row's label shows
-/// whole in the narrowest group.
+/// The small weight field of a stroke row, or the room it takes in a fill row. It uses the Stroke panel's step arrows
+/// without the presets list so the row's label fits in the narrowest group. [`row_weight_decimals`] limits the displayed
+/// decimals to leave room for the whole unit, as in "0.35 mm".
 fn row_weight(app: &VectorcraftApp, weight: Option<f64>, target: &impl egui::AsIdSalt) -> NumberField<'static> {
-    stroke::steps_weight(app, weight, target).size(ControlSize::Sm)
+    let field = stroke::steps_weight(app, weight, target, Some(row_weight_decimals)).size(ControlSize::Sm);
+    if app.session.stroke_unit() == vectorcraft_doc::Unit::Picas { field.sizing(craft::ui::contract::Sizing::Content) } else { field }
+}
+
+/// The most decimals a stroke row's weight field shows for `shown`, the weight in the unit the field shows, where
+/// `one_point` is 1 pt in that unit: one from 10 on, so the widest weight ("352.8 mm") fits the field with its unit,
+/// and two below 10. It shows more where fewer would hide a change or a stroke: enough that a 1 pt step changes the
+/// shown value ("10.01 in" after "10 in"), and enough that a thin stroke does not read as zero ("0.0003 in" for
+/// 0.02 pt), up to [`ROW_WEIGHT_MOST_DECIMALS`]. Fine steps follow the tenth-point grid even when the text stays the same.
+fn row_weight_decimals(shown: f64, one_point: f64) -> usize {
+    let base = if shown.abs() >= 10.0 { 1 } else { 2 };
+    base.max(decimals_to_show(one_point)).max(decimals_to_show(shown)).min(ROW_WEIGHT_MOST_DECIMALS)
+}
+
+/// The decimals a stroke row's weight field shows at most: those of the Stroke panel's field in inches.
+const ROW_WEIGHT_MOST_DECIMALS: usize = 4;
+
+/// The decimals that show `value`'s first significant digit: none from 1 on, 1 for 0.35, 4 for 0.0003; none for 0.
+fn decimals_to_show(value: f64) -> usize {
+    let value = value.abs();
+    if value == 0.0 || value >= 1.0 || !value.is_finite() {
+        return 0;
+    }
+    // `value` is in (0, 1), so the logarithm is negative and its ceiling is at least 1.
+    let places = (-value.log10()).ceil();
+    if places >= ROW_WEIGHT_MOST_DECIMALS as f64 { ROW_WEIGHT_MOST_DECIMALS } else { places as usize }
 }
 
 /// A stroke row's notes after the weight: its brush and "Dashed".
@@ -1022,7 +1079,8 @@ fn contents_row<'r>(cx: &'r RowCx<'_>) -> ListRow<'r> {
             let fill = n.proxy_paint_only(false, None).unwrap_or(&Paint::None);
             let target = Painted::CharactersFill { document: (st.uid, st.reverts), node: n.id };
             let well = paint_swatch(tl!("Characters fill swatch"), fill).tooltip(tl!("Click to choose a swatch"));
-            row = row.trailing_field(well, swatch_output(cx.pass, RowKey::Contents, target));
+            let current = current_swatch(cx.app, fill);
+            row = row.trailing_field(well, swatch_output(cx.pass, RowKey::Contents, target, current));
         }
     }
     match n.kind {
@@ -1040,6 +1098,9 @@ fn effect_row<'r>(cx: &'r RowCx<'_>, key: RowKey, item: &mut ItemCx<'_, 'r, RowK
     let Some((list, k)) = key.effect() else { return ListRow::new(Label::Empty) };
     let Some(e) = cx.node.and_then(|n| n.appearance.effects_at(list)).and_then(|fx| fx.get(k)) else { return ListRow::new(Label::Empty) };
     let label = effect_row_label(&e.id);
+    if type_paths_selected(cx.app) {
+        return ListRow::new(label);
+    }
     let tip = skipped_effect_tip(&e.id).unwrap_or_else(|| tl!("Click to edit").to_string());
     let row = ListRow::new(label.clone())
         .toggle(ToggleCell::eye(EYE, e.visible))
@@ -1168,6 +1229,16 @@ struct StackRow {
 }
 
 impl StackRows {
+    /// Type paths expose item opacity but have no editable object opacity or effect controls.
+    fn restrict_type_path(&mut self) {
+        self.rows.retain(|row| row.key != RowKey::Opacity);
+        for row in &mut self.rows {
+            if row.key.effect().is_some() {
+                row.eye = row.eye.map(|(on, _)| (on, false));
+            }
+        }
+    }
+
     /// The rows of `node`, or of `new_art` with nothing selected; `mix`: a mixed selection (`node`
     /// its first object), which lists only the rows its objects share and no Contents row (each
     /// object's differs).
@@ -1253,9 +1324,10 @@ impl DisplayOrder<RowKey> for StackRows {
 
     /// The note and new art's rows are never picked: they only show what is there.
     fn enabled(&self, at: usize) -> bool {
-        self.rows
-            .get(at)
-            .is_some_and(|row| !matches!(row.key, RowKey::Mixed | RowKey::NewArtItem(_) | RowKey::NewArtEffect(..) | RowKey::NewArtOpacity))
+        self.rows.get(at).is_some_and(|row| {
+            !matches!(row.key, RowKey::Mixed | RowKey::NewArtItem(_) | RowKey::NewArtEffect(..) | RowKey::NewArtOpacity)
+                && !(row.key.effect().is_some() && row.eye.is_some_and(|(_, enabled)| !enabled))
+        })
     }
 }
 
@@ -1273,7 +1345,19 @@ impl ItemSource<RowKey> for StackRows {
 /// first selected one, as the `Arc` the document holds.
 fn first_subject(app: &VectorcraftApp) -> Option<std::sync::Arc<Node>> {
     let st = app.session.active()?;
+    // A selected type path lists as a path with its own fill and stroke.
+    if st.selection.is_type_paths() {
+        let n = st.doc.node(*st.selection.objects.first()?)?;
+        return type_path_node(n).map(std::sync::Arc::new);
+    }
     st.selection.subjects().first().and_then(|id| super::layers::node_arc(&st.doc, *id))
+}
+
+/// Type `n`'s type path as the path the panel lists while it is selected: its frame or path with
+/// its own fills and strokes, `n`'s id. `None` for point type and anything else.
+fn type_path_node(n: &Node) -> Option<Node> {
+    let vectorcraft_doc::NodeKind::Text(t) = &n.kind else { return None };
+    Some(Node::path(n.id, t.type_path_outline()?, t.type_path_paint.as_deref().cloned().unwrap_or_default()))
 }
 
 /// The selection as the Control bar and the object row name it: "No Selection", the kind ("Path",
@@ -1281,6 +1365,10 @@ fn first_subject(app: &VectorcraftApp) -> Option<std::sync::Arc<Node>> {
 /// object when they are all of one kind, else "Mixed Objects".
 pub(crate) fn object_label(app: &VectorcraftApp) -> &'static str {
     let Some(st) = app.session.active() else { return "No Selection" };
+    // A selected type path reads as a path.
+    if st.selection.is_type_paths() {
+        return "Path";
+    }
     let mut kinds = st.selection.subjects().iter().map(|id| st.doc.node(*id).map_or("No Selection", Node::kind_label));
     let Some(first) = kinds.next() else { return "No Selection" };
     if kinds.all(|k| k == first) { first } else { "Mixed Objects" }
@@ -1291,6 +1379,10 @@ pub(crate) fn object_label(app: &VectorcraftApp) -> &'static str {
 /// mode differ. `None` for one object, or several alike.
 fn mixed(app: &VectorcraftApp) -> Option<Mixed> {
     let st = app.session.active()?;
+    // Selected type paths list the first one's fill and stroke.
+    if st.selection.is_type_paths() {
+        return None;
+    }
     let nodes: Vec<&Node> = st.selection.subjects().iter().filter_map(|id| st.doc.node(*id)).collect();
     let (first, rest) = nodes.split_first()?;
     let transparency = rest.iter().any(|n| n.opacity != first.opacity || n.blend != first.blend);
@@ -1330,6 +1422,8 @@ pub(crate) struct Summary {
     uid: u64,
     revision: u64,
     subjects: Vec<NodeId>,
+    /// The subjects are selected as type paths ([`vectorcraft_doc::Selection::is_type_paths`]).
+    type_paths: bool,
     /// [`object_label`] of these subjects.
     pub(crate) label: &'static str,
     /// [`mixed`] of these subjects, worked out the first time the Appearance panel asks for it.
@@ -1349,14 +1443,23 @@ impl Summary {
 pub(crate) fn summary(app: &mut VectorcraftApp) -> Option<Arc<Summary>> {
     let st = app.session.active()?;
     let subjects = st.selection.subjects();
+    let type_paths = st.selection.is_type_paths();
     if let Some(s) = &app.canvas.appearance_summary
         && s.uid == st.uid
         && s.revision == st.revision
         && s.subjects == subjects
+        && s.type_paths == type_paths
     {
         return Some(s.clone());
     }
-    let s = Arc::new(Summary { uid: st.uid, revision: st.revision, subjects: subjects.to_vec(), label: object_label(app), mixed: OnceLock::new() });
+    let s = Arc::new(Summary {
+        uid: st.uid,
+        revision: st.revision,
+        subjects: subjects.to_vec(),
+        type_paths,
+        label: object_label(app),
+        mixed: OnceLock::new(),
+    });
     app.canvas.appearance_summary = Some(s.clone());
     Some(s)
 }
@@ -1377,6 +1480,9 @@ pub(super) fn aligned(app: &VectorcraftApp, mut params: Value) -> Value {
 
 /// Shows or hides a fill/stroke or effect: its eye was clicked.
 fn toggle_eye(app: &mut VectorcraftApp, key: RowKey, on: bool) {
+    if type_paths_selected(app) && key.effect().is_some() {
+        return;
+    }
     let (cmd, params) = match key {
         RowKey::Item(i) => ("appearance.setItem", json!({"index": i, "visible": on})),
         RowKey::Effect(k) => ("effect.setParams", json!({"item": null, "index": k, "visible": on})),
@@ -1408,6 +1514,9 @@ fn activate(app: &mut VectorcraftApp, n: &Node, key: RowKey) {
 /// Edits effect row `key` of `n`: its settings dialog, or the inline editor of an effect without
 /// settings.
 fn edit_effect(app: &mut VectorcraftApp, n: &Node, key: RowKey) {
+    if type_paths_selected(app) {
+        return;
+    }
     let Some((item, k)) = key.effect() else { return };
     let Some(id) = n.appearance.effects_at(item).and_then(|fx| fx.get(k)).map(|e| e.id.clone()) else { return };
     select_row(app, key.sel());
@@ -1469,6 +1578,7 @@ fn swatch_pressed(app: &mut VectorcraftApp, key: RowKey, painted: Painted, shift
             select_row(app, Sel::Contents);
             // A second click still opens the same swatches, including when used as a double-click.
             let panel = &mut app.ui.appearance_panel;
+            panel.reveal_swatch = panel.swatches_for != Some(key) || panel.characters_swatch_target != Some(painted);
             panel.swatches_for = Some(key);
             panel.characters_swatch_target = Some(painted);
             return;
@@ -1476,6 +1586,7 @@ fn swatch_pressed(app: &mut VectorcraftApp, key: RowKey, painted: Painted, shift
         _ if !shift => {
             let panel = &mut app.ui.appearance_panel;
             panel.swatches_for = (panel.swatches_for != Some(key)).then_some(key);
+            panel.reveal_swatch = panel.swatches_for.is_some();
             return;
         }
         Painted::Item(i) => select_row(app, Sel::Item(i)),
@@ -1510,32 +1621,36 @@ fn show_row_popup(app: &mut VectorcraftApp, ui: &mut Ui, links: &[(RowKey, egui:
     let Some(opener) = opener.filter(|_| !crate::panel_docking::showing(&app.ui, &id)) else { return close_row_popup(app) };
     let band = Rect::from_x_y_ranges(body.x_range(), opener.rect.y_range());
     let label = crate::state::all_panels().find(|(p, _)| *p == id).map_or(id.as_str(), |(_, l)| l).to_string();
-    let tall = (ui.ctx().content_rect().height() * 0.6).max(POPUP_MIN_TALL);
     let mut open = true;
     Popover::new(tl!(&label).to_string(), Bind::bound(&mut open))
         .opened_by(opener)
         .overlay(|o| o.place(Place::anchored(Anchor::Rect(band), Side::Start, Align::Start).flipping_across()))
         .show(ui, |ui, _| {
-            ui.allocate_ui(vec2(POPUP_W, tall), |ui| crate::dock::panel_body(app, ui, &id));
+            // The popover already measures and scrolls its body. Give the form its dock width.
+            Stack::new().width(LeastWidth::DockColumn).show(ui, |ui, _| super::show_icon_panel(app, ui, &id));
         });
     if !open {
         close_row_popup(app);
     }
 }
 
-/// The swatches a row's swatch shows (`swatches`: the swatches shown, with what they paint); a pick
-/// or a press outside puts them away, as does the row leaving the view.
-fn show_swatch_popup(app: &mut VectorcraftApp, ui: &mut Ui, swatches: &[(RowKey, Painted, egui::Response)]) {
+/// The swatches a row's swatch shows (`swatches`: the swatches shown, with what they paint and the swatch their paint
+/// comes from), with that swatch chosen; a pick or a press outside puts them away, as does the row leaving the view.
+fn show_swatch_popup(app: &mut VectorcraftApp, ui: &mut Ui, swatches: &[(RowKey, Painted, Option<String>, egui::Response)]) {
     let panel = &mut app.ui.appearance_panel;
     let Some(row) = panel.swatches_for else { return };
-    let Some((_, target, opener)) = swatches.iter().find(|(key, target, _)| {
+    let Some((_, target, current, opener)) = swatches.iter().find(|(key, target, _, _)| {
         *key == row && (!matches!(target, Painted::CharactersFill { .. }) || panel.characters_swatch_target == Some(*target))
     }) else {
         app.ui.appearance_panel.swatches_for = None;
         return;
     };
+    let reveal = std::mem::take(&mut panel.reveal_swatch);
     let mut open = true;
-    let picked = Popover::new(tl!("Swatches"), Bind::bound(&mut open)).opened_by(opener).show(ui, |ui, _| swatch_picker(app, ui, *target)).inner;
+    let picked = Popover::new(tl!("Swatches"), Bind::bound(&mut open))
+        .opened_by(opener)
+        .show(ui, |ui, _| swatch_picker(app, ui, *target, current.as_deref(), reveal))
+        .inner;
     if !open || picked == Some(true) {
         app.ui.appearance_panel.swatches_for = None;
     }
@@ -1556,7 +1671,7 @@ fn editor_params(e: &Effect) -> serde_json::Map<String, Value> {
         _ => serde_json::Map::new(),
     };
     if e.id == vectorcraft_effects::addons::halftone::HALFTONE {
-        crate::dialogs::halftone::canonical_style(&mut values);
+        crate::dialogs::halftone::canonical_choices(&mut values);
     } else if e.id == vectorcraft_effects::RASTERIZE {
         raster_effects::preset_of(&mut values);
     }
@@ -1585,9 +1700,9 @@ fn doc_swatches(doc: &Document) -> impl Iterator<Item = (&String, &Paint)> {
     doc.swatches.iter().chain(doc.swatch_groups.iter().flat_map(|g| &g.swatches)).map(|s| (&s.name, &s.paint))
 }
 
-/// The document's swatches (its own, then its groups') as chips; a pick paints `target`. Whether a
-/// swatch was picked.
-fn swatch_picker(app: &mut VectorcraftApp, ui: &mut Ui, target: Painted) -> bool {
+/// The document's swatches (its own, then its groups') as chips, with `current` (the swatch the target's paint comes
+/// from) chosen and revealed when `reveal` requests it; a pick paints `target`. Whether a swatch was picked.
+fn swatch_picker(app: &mut VectorcraftApp, ui: &mut Ui, target: Painted, current: Option<&str>, reveal: bool) -> bool {
     // The source borrows the document until it drops, before the pick runs its command.
     let (name, none) = {
         let Some(st) = app.session.active() else { return false };
@@ -1599,13 +1714,18 @@ fn swatch_picker(app: &mut VectorcraftApp, ui: &mut Ui, target: Painted) -> bool
                 .collect()
         });
         let source = PresetSource::new(DocSwatches { uid: st.uid, revision: st.revision, doc: &st.doc }, fns);
-        let out = PresetBrowser::new(tl!("Swatches"), Bind::given(PresetState::default()), &source)
+        let chosen = current.map(str::to_owned).map_or_else(Selection::default, Selection::single);
+        let mut browser = PresetBrowser::new(tl!("Swatches"), Bind::given(PresetState::default()), &source)
+            .selection(Bind::given(chosen))
             .tiles(PresetTiles::Chips)
             .view_lock(PresetView::Grid)
             .row_menu(PresetRowMenu::Off)
             .columns(SWATCH_COLUMNS)
-            .max_rows(SWATCH_ROWS)
-            .show(ui);
+            .max_rows(SWATCH_ROWS);
+        if let Some(name) = current.filter(|_| reveal) {
+            browser = browser.reveal(name.to_owned());
+        }
+        let out = browser.show(ui);
         let picked = out.events.into_iter().find_map(|event| match event {
             PresetEvent::Select { key, .. } | PresetEvent::Activate { key, .. } => Some(key),
             _ => None,

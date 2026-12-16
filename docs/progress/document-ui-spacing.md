@@ -1,0 +1,1 @@
+Document tab titles have more room beside their close buttons. New Document separates its field groups and the two Bleed rows in narrow windows. Compact Home keeps its page gaps, and the Appearance panel gives its row labels more room. The 3D effect dialogs wrap their controls within the dialog line width to leave more room for the canvas.

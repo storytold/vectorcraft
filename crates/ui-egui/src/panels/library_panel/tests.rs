@@ -947,3 +947,35 @@ fn library_panel_builds_its_rows_once_per_library_and_language() {
     let painted = crate::tests_labels::shapes_text(&out);
     assert!(painted.lines().any(|l| l == "Argile 1"), "the rebuilt rows are in the new language: {painted}");
 }
+
+#[test]
+fn a_stable_swatch_library_does_not_prepare_flat_rows_again() {
+    use vectorcraft_color::{Color, Swatch, SwatchGroup};
+
+    let groups: Vec<_> = (0..20)
+        .map(|group| SwatchGroup {
+            name: format!("Group {group}"),
+            swatches: (0..500)
+                .map(|index| Swatch { name: format!("Swatch {group}-{index}"), paint: Paint::solid(Color::BLACK), global: false, spot: false })
+                .collect(),
+        })
+        .collect();
+    let data = json!({"format": "vcswatches", "version": 1, "name": "Many swatches", "groups": groups}).to_string();
+    let mut app = app();
+    let loaded = app.run("swatch.library.load", json!({"name": "Many swatches.vcswatches", "data": data})).unwrap();
+    assert_eq!(loaded["count"], 10_000);
+    app.run("window.swatchLibrary", json!({"library": loaded["library"]})).unwrap();
+    let panel = shown(&app);
+    app.run("ui.libraryPanel", json!({"panel": panel, "view": "smallList"})).unwrap();
+    let ctx = context();
+    let draw = |app: &mut VectorcraftApp, ui: &mut Ui| show(app, ui, &panel);
+    draw_frame(&mut app, &ctx, &draw, vec![]);
+    let prepared = SwatchLibraries::prepared_rows();
+    assert!(prepared >= 10_020);
+
+    for _ in 0..3 {
+        draw_frame(&mut app, &ctx, &draw, vec![]);
+    }
+
+    assert_eq!(SwatchLibraries::prepared_rows() - prepared, 0);
+}

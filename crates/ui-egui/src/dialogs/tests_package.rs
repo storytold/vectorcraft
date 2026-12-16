@@ -561,6 +561,23 @@ fn a_background_package_behind_another_dialog_names_every_font_in_the_status() {
     assert!(!status.contains('…'), "{status}");
 }
 
+/// A package written in the background while a panel shows in its icon column's flyout offers to show its folder: the
+/// flyout is not a dialog, and the question asks over it.
+#[test]
+fn a_background_package_asks_while_a_panel_shows_in_its_flyout() {
+    let dir = Folder::new("flyout");
+    let gate = Gate::default();
+    let (mut app, _files) = saved_with_worker(&dir, &gate);
+    package_dialog(&mut app, &dir.path("out"));
+    assert!(press_ok(&mut app));
+    let (mut app, _frame) = crate::opening::tests::panel_in_flyout(app);
+    gate.open();
+    background::wait_all(&mut app);
+    let (_, _, command) = confirm::open_question(&app).expect("the package asks");
+    assert_eq!(command, "file.showPackage");
+    assert_eq!(app.ui.open_panel.as_deref(), Some("imageTrace"), "the flyout stays open");
+}
+
 /// A package status written in English, for one file or several, with or without a folder and a
 /// note, is translated by every catalog when the status bar shows it after a language switch, in
 /// the form the language's plural rule picks for the count, and a folder whose name has a space or
@@ -592,6 +609,33 @@ fn an_english_package_status_is_translated_after_a_language_switch() {
             // The notes are translated too.
             assert!(!shown.contains("linked file") && !shown.contains("not copied"), "{}: {shown}", lang.code());
         }
+    }
+}
+
+#[test]
+fn swedish_package_status_keeps_a_folder_name_ending_in_an_error_phrase() {
+    let lang = crate::i18n::Lang::from_code("sv").expect("Swedish is bundled");
+    let font = "Cannot edit page item Regular";
+    let status = package::package_status(1, None, &format!("(fonts not copied: {font})"));
+    let shown = crate::i18n::message(lang, &status);
+    let expected = crate::i18n::message(lang, "fonts not copied: Mono").replace("Mono", font);
+    assert!(shown.contains(&format!("({expected})")), "{shown}");
+
+    for folder in ["/out/card not found", "/out/card is not available", "/out/sample file(s) in draft"] {
+        let status = package::package_status(1, Some(folder), "");
+        let shown = crate::i18n::message(lang, &status);
+        assert_ne!(shown, status);
+        assert!(shown.contains(folder), "{shown}");
+
+        let export_status = format!("Exported 1 file to {folder}");
+        let shown = crate::i18n::message(lang, &export_status);
+        assert_ne!(shown, export_status);
+        assert!(shown.contains(folder), "{shown}");
+
+        let export_status = format!("Exported {folder}");
+        let shown = crate::i18n::message(lang, &export_status);
+        assert_ne!(shown, export_status);
+        assert!(shown.contains(folder), "{shown}");
     }
 }
 
