@@ -258,7 +258,8 @@ impl Studio {
         if self.features.glyph_metrics.contains_key(&ch) {
             return Err("Metrics already set for this character. Edit or reset them below.".into());
         }
-        let glyphs = collect_for_metric_defaults(doc, &self.sequence, self.baseline.unwrap_or(800), self.auto_space, self.margin, &self.features)?;
+        let glyphs =
+            collect_for_metric_defaults(doc, &self.sequence, self.baseline.unwrap_or(800), self.auto_space, self.margin, &self.features, ch)?;
         let (outline, advance) = glyphs.get(&ch).ok_or("Enter one mapped character.")?;
         if outline.is_empty() {
             return Err("Draw the glyph before setting custom metrics.".into());
@@ -283,7 +284,7 @@ impl Studio {
             if !file_asks::can(app, PickKind::Open) {
                 return Err("No file picker is available.".into());
             }
-            let request = PickRequest::open("font outlines").filter("Font", &["ttf", "otf"]);
+            let request = PickRequest::open("font outlines").filter("Font", &["ttf", "otf", "woff"]);
             let pending = file_asks::ask_with_picker_failures(app, request, Owner::Free, move |app, picked| {
                 let result = import_picked_font(app, &characters, picked);
                 if let Err(error) = &result
@@ -744,7 +745,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 let label = tr("Characters to import");
                 ui.label(label);
                 TextField::new(label, Bind::bound(&mut s.import_characters)).show(ui);
-                if Button::new(tr("Choose TTF or OTF")).show(ui).clicked() {
+                if Button::new(tr("Choose TTF, OTF, or WOFF")).show(ui).clicked() {
                     action = Some("import");
                 }
             });
@@ -891,7 +892,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
             ui.label(tr("Suggestions use the first 80 characters before substitutions and keep existing pairs."));
             ui.collapsing(tr("Glyph metrics"), |ui| {
                 let label = ui.label(tr("Character for custom metrics"));
-                ui.text_edit_singleline(&mut s.metric_character).labelled_by(label.id);
+                let character = ui.text_edit_singleline(&mut s.metric_character).labelled_by(label.id);
                 if ui.button(tr("Set custom metrics")).clicked() {
                     match s.set_custom_metrics(&st.doc) {
                         Ok(()) => changed = true,
@@ -901,21 +902,40 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 let mut remove = None;
                 egui::ScrollArea::vertical().id_salt("imported-glyph-metrics").max_height(170.).show(ui, |ui| {
                     for (ch, metrics) in &mut s.features.glyph_metrics {
-                        ui.horizontal(|ui| {
-                            ui.label(ch.to_string());
-                            let advance = ui.label(format!("{} {ch}", tr("Advance")));
-                            changed |= ui.add(egui::DragValue::new(&mut metrics.advance).range(0..=16000)).labelled_by(advance.id).changed();
-                            let bearing = ui.label(format!("{} {ch}", tr("Left bearing")));
-                            changed |=
-                                ui.add(egui::DragValue::new(&mut metrics.left_bearing).range(-16000..=16000)).labelled_by(bearing.id).changed();
-                            if ui.button(format!("{} {ch}", tr("Reset metrics"))).clicked() {
-                                remove = Some(*ch);
-                            }
+                        ui.push_id(*ch, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(ch.to_string());
+                                let advance = ui.label(format!("{} {ch}", tr("Advance")));
+                                let advance = ui.add(egui::DragValue::new(&mut metrics.advance).range(0..=16000)).labelled_by(advance.id);
+                                if advance.gained_focus() {
+                                    advance.scroll_to_me(None);
+                                }
+                                changed |= advance.changed();
+
+                                let bearing = ui.label(format!("{} {ch}", tr("Left bearing")));
+                                let bearing = ui.add(egui::DragValue::new(&mut metrics.left_bearing).range(-16000..=16000)).labelled_by(bearing.id);
+                                if bearing.gained_focus() {
+                                    bearing.scroll_to_me(None);
+                                }
+                                changed |= bearing.changed();
+
+                                let reset = ui.button(format!("{} {ch}", tr("Reset metrics")));
+                                if reset.gained_focus() {
+                                    reset.scroll_to_me(None);
+                                }
+                                if reset.clicked() {
+                                    remove = Some((*ch, reset.has_focus()));
+                                }
+                            });
                         });
                     }
                 });
-                if let Some(ch) = remove {
+                if let Some((ch, had_focus)) = remove {
                     s.features.glyph_metrics.remove(&ch);
+                    if had_focus {
+                        character.request_focus();
+                        character.scroll_to_me(None);
+                    }
                     changed = true;
                 }
             });
@@ -1261,6 +1281,75 @@ mod tests {
         }
     }
 
+    fn metrics_document(width: f64) -> Result<Document, String> {
+        let mut doc = Document::new(width, 1000.);
+        doc.artboards[0].name = "A".into();
+        let layer = doc.layers[0].id;
+        let outline = shapes::rectangle(Rect::new(20., 50., 260., 420.));
+        let node = Node::path(doc.alloc_id(), outline, Appearance::default_art());
+        doc.insert(Some(layer), 0, node).map_err(|error| error.to_string())?;
+        Ok(doc)
+    }
+
+    #[test]
+    fn custom_metrics_can_replace_an_out_of_range_default_advance() -> Result<(), String> {
+        let doc = metrics_document(16_001.)?;
+        let mut studio = Studio { family: "Metric Proof".into(), metric_character: "A".into(), ..Default::default() };
+        studio.set_custom_metrics(&doc)?;
+        assert_eq!(studio.features.glyph_metrics[&'A'], GlyphMetrics { advance: 16_000, left_bearing: 20 });
+        studio.features.glyph_metrics.get_mut(&'A').ok_or("Missing A")?.advance = 600;
+        let mut session = vectorcraft_engine::Session::new();
+        session.add_document(doc, None);
+        studio.store(&mut session)?;
+        Ok(())
+    }
+
+    #[test]
+    fn custom_metrics_only_collect_the_target_and_its_bearing_master() -> Result<(), String> {
+        let mut doc = metrics_document(600.)?;
+        let layer = doc.layers[0].id;
+        let mut other = doc.artboards[0].clone();
+        other.id += 1;
+        other.name = "B".into();
+        other.rect = Rect::new(650., 0., 1250., 1000.);
+        doc.artboards.push(other);
+        let mut open = craft_geom::BezPath::new();
+        open.move_to((700., 50.));
+        open.line_to((820., 50.));
+        open.line_to((820., 330.));
+        let node = Node::path(doc.alloc_id(), craft_geom::PathData::from_bezpath(&open), Appearance::default_art());
+        doc.insert(Some(layer), 0, node).map_err(|error| error.to_string())?;
+
+        let mut studio = Studio { metric_character: "A".into(), ..Default::default() };
+        studio.set_custom_metrics(&doc)?;
+        assert_eq!(studio.features.glyph_metrics[&'A'].advance, 600);
+        studio.features.glyph_metrics.clear();
+
+        studio.features.weight_masters = "A=B".into();
+        let error = studio.set_custom_metrics(&doc).expect_err("The glyph needs a closed outline");
+        assert!(error.contains("Close all paths"), "{error}");
+        studio.metric_character = "B".into();
+        let error = studio.set_custom_metrics(&doc).expect_err("The glyph needs a closed outline");
+        assert!(error.contains("Close all paths"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn selecting_existing_custom_metrics_preserves_both_edited_values() -> Result<(), String> {
+        let doc = metrics_document(600.)?;
+        let mut studio = Studio { metric_character: "A".into(), ..Default::default() };
+        studio.set_custom_metrics(&doc)?;
+        assert_eq!(studio.features.glyph_metrics[&'A'], GlyphMetrics { advance: 600, left_bearing: 20 });
+        let custom = GlyphMetrics { advance: 480, left_bearing: -20 };
+        studio.features.glyph_metrics.insert('A', custom);
+        studio.metric_character = "Z".into();
+        assert_eq!(studio.set_custom_metrics(&doc).err().as_deref(), Some("Enter one mapped character."));
+        studio.metric_character = "A".into();
+        assert_eq!(studio.set_custom_metrics(&doc).err().as_deref(), Some("Metrics already set for this character. Edit or reset them below."));
+        assert_eq!(studio.features.glyph_metrics[&'A'], custom);
+        Ok(())
+    }
+
     #[test]
     fn settings_survive_native_save_and_skip_unchanged_edits() -> Result<(), String> {
         let older: Studio = serde_json::from_value(serde_json::json!({"family":"Proof"})).map_err(|e| e.to_string())?;
@@ -1341,7 +1430,7 @@ mod tests {
         let mut panel = Panel::showing(app, |app, ui| show(app, ui.ctx()));
         panel.room(egui::vec2(800., 800.));
         panel.type_into("Characters to import", "A");
-        let choose = "Choose TTF or OTF";
+        let choose = "Choose TTF, OTF, or WOFF";
         panel.focus(choose);
         for picked in [
             Picked::Failed("Test font read failed.".into()),
@@ -1390,24 +1479,24 @@ mod tests {
         panel.room(egui::vec2(800., 800.));
         assert!(!panel.shows("Save Settings"));
         assert!(panel.shows_role("Characters to import", Role::TEXT_INPUT));
-        panel.focus("Choose TTF or OTF");
-        assert!(panel.focused("Choose TTF or OTF"));
+        panel.focus("Choose TTF, OTF, or WOFF");
+        assert!(panel.focused("Choose TTF, OTF, or WOFF"));
         panel.key(egui::Key::Enter, egui::Modifiers::NONE);
         assert!(picker.requests().is_empty());
         assert!(panel.shows_role("Enter 1 to 256 characters to import.", Role::ALERT));
 
         panel.type_into("Characters to import", "A");
-        panel.click("Choose TTF or OTF");
+        panel.click("Choose TTF, OTF, or WOFF");
         picker.cancel();
         file_asks::poll(&mut panel.app());
         assert!(panel.app().session.documents().is_empty());
-        panel.click("Choose TTF or OTF");
+        panel.click("Choose TTF, OTF, or WOFF");
         picker.fail("Test font read failed.");
         file_asks::poll(&mut panel.app());
         assert!(panel.app().ui.status.contains("Test font read failed."));
         assert!(panel.app().session.documents().is_empty());
 
-        panel.click("Choose TTF or OTF");
+        panel.click("Choose TTF, OTF, or WOFF");
         picker.answer_contents(&[("proof.ttf", &font)]);
         file_asks::poll(&mut panel.app());
         panel.frame();
@@ -1417,7 +1506,7 @@ mod tests {
         panel.click("Import font outlines");
         panel.advance(1.);
         panel.type_into("Characters to import", "A");
-        panel.click("Choose TTF or OTF");
+        panel.click("Choose TTF, OTF, or WOFF");
         assert!(panel.app().session.close_document(0));
         panel.frame();
         assert!(panel.shows("Import font outlines"));

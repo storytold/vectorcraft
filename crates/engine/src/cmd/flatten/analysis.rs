@@ -424,13 +424,25 @@ pub(super) fn masked(n: &Node) -> bool {
     n.extras().mask.as_ref().is_some_and(|m| !m.disabled)
 }
 
+pub(super) fn has_outward_contour(n: &Node) -> bool {
+    n.appearance.items.iter().any(|i| effects::paints(i) && i.opacity() > 0.0 && i.paint().contour_outset() > 0.0)
+}
+
 /// Where `n` paints: its visual bounds grown by its effects.
 pub(super) fn painted(n: &Node) -> Option<Rect> {
-    if !n.visible {
+    if !n.visible || n.is_guide() {
         return None;
     }
     let b = match n.children() {
-        Some(ch) if !n.clips() && !matches!(n.kind, NodeKind::Compound { .. }) => ch.iter().filter_map(|c| painted(c)).reduce(|a, b| a.union(b))?,
+        Some(ch) if !n.clips() && !matches!(n.kind, NodeKind::Compound { .. }) => {
+            let own = has_outward_contour(n);
+            ch.iter()
+                .filter_map(|c| {
+                    let from_container = if own { c.painted_by_container(&n.appearance, None) } else { None };
+                    craft_geom::union_opt(painted(c), from_container)
+                })
+                .reduce(|a, b| a.union(b))?
+        }
         _ => n.visual_bounds()?,
     };
     let rows = n.appearance.items.iter().filter(|i| effects::draws_effects(n, i));

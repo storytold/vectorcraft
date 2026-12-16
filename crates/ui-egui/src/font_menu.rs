@@ -41,13 +41,17 @@ pub(crate) struct FontPreviewOwner {
     pub(crate) widget: egui::Id,
     document: u64,
     interaction: u64,
+    preview_count: u64,
 }
 
 impl FontPreviewOwner {
     fn owns(self, app: &VectorcraftApp) -> bool {
-        app.session
-            .active()
-            .is_some_and(|state| state.uid == self.document && state.interaction.as_ref().is_some_and(|edit| edit.id == self.interaction))
+        // Another preview or a tool drag can take over without opening a new interaction.
+        self.preview_count == app.session.preview_count()
+            && app
+                .session
+                .active()
+                .is_some_and(|state| state.uid == self.document && state.interaction.as_ref().is_some_and(|edit| edit.id == self.interaction))
     }
 }
 
@@ -242,10 +246,13 @@ pub(crate) fn font_fields(app: &mut VectorcraftApp, ui: &mut Ui) {
 
 /// Sets `family` (and `style`, else the closest the family has) on the text the font fields act on, in
 /// the phase of the gesture.
-fn apply_font(app: &mut VectorcraftApp, family: &str, style: Option<&str>, phase: Live) {
+pub(crate) fn apply_font(app: &mut VectorcraftApp, family: &str, style: Option<&str>, phase: Live) {
     if phase == Live::Released {
-        crate::panels::character::end_typing(app);
+        if crate::panels::character::text_editing_kept(app).is_err() {
+            return;
+        }
     } else {
+        cancel_preview(app);
         // The interaction `live_run` previews on begins before the range is read, so the range is clamped
         // to the text the preview edits, with the typing that beginning it keeps. On an error `live_run`
         // runs no preview either.
@@ -258,6 +265,13 @@ fn apply_font(app: &mut VectorcraftApp, family: &str, style: Option<&str>, phase
 /// Applies a step of a family edit: a pick or an arrow step is one undo step, a wheel run previews per
 /// notch and commits one step.
 pub(crate) fn apply_family(app: &mut VectorcraftApp, event: EditEvent<String>, style: Option<String>) {
+    if let EditEvent::Cancel { id, .. } = &event
+        && !edits::removed_preview_may_commit(app, *id)
+    {
+        app.edit_previews.remove(id);
+        app.settled_previews.remove(id);
+        return;
+    }
     edits::apply_event(app, &event, &EditPath::Preview, &mut |app, family, phase| apply_font(app, family, style.as_deref(), phase));
 }
 
@@ -276,25 +290,24 @@ pub(crate) fn apply_style_preview(app: &mut VectorcraftApp, owner: egui::Id, pre
                 cancel_preview(app);
             }
             if app.font_preview_owner.is_none() {
-                crate::panels::character::end_typing(app);
-                if app.session.in_interaction() {
+                if crate::panels::character::text_editing_kept(app).is_err() || app.session.in_interaction() {
                     return;
                 }
                 if let Err(e) = app.begin_interaction(PREVIEW_LABEL) {
                     app.status(e);
                     return;
                 }
-                let Some((document, interaction)) =
-                    app.session.active().and_then(|state| state.interaction.as_ref().map(|edit| (state.uid, edit.id)))
-                else {
-                    return;
-                };
-                app.font_preview_owner = Some(FontPreviewOwner { widget: owner, document, interaction });
             }
+            let Some((document, interaction)) = app.session.active().and_then(|state| state.interaction.as_ref().map(|edit| (state.uid, edit.id)))
+            else {
+                return;
+            };
             let (cmd, params) = style_command(app, params);
             if let Err(e) = app.session.preview(cmd, &params) {
                 app.ui.status = e.to_string();
             }
+            // A failed write also replaces the previous preview. The picker still owns the interaction it opened.
+            app.font_preview_owner = Some(FontPreviewOwner { widget: owner, document, interaction, preview_count: app.session.preview_count() });
             app.sync_views();
         }
         Preview::Ended if app.font_preview_owner.is_some_and(|previous| previous.widget == owner) => cancel_preview(app),
@@ -309,8 +322,8 @@ pub(crate) fn end_previews(app: &mut VectorcraftApp, ended: &[egui::Id]) {
     }
 }
 
-/// Takes the preview back.
-fn cancel_preview(app: &mut VectorcraftApp) {
+/// Puts back the preview while the picker owns the last write, and clears the picker record.
+pub(crate) fn cancel_preview(app: &mut VectorcraftApp) {
     if app.font_preview_owner.take().is_some_and(|owner| owner.owns(app)) {
         // No interaction left to cancel is the state this wants.
         app.session.cancel_interaction().ok();

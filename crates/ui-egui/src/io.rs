@@ -173,6 +173,20 @@ mod tests {
         assert_eq!(app.ui.status_notes, Some((app.ui.status.clone(), vec![layers.clone(), page.clone()])));
     }
 
+    #[test]
+    fn new_from_template_bytes_show_open_warnings() {
+        let (mut app, _) = app();
+        let pdf = vectorcraft_testkit::ai::pdf(b"%AI12_CompressedData not zlib", "0 g 150 20 100 60 re f");
+        let params = json!({"name": "damaged.pdf", "dataBase64": vectorcraft_format::base64_encode(&pdf)});
+        for command in ["file.newFromTemplate", "document.open"] {
+            app.status("Before Open");
+            let reply = app.run(command, params.clone()).unwrap();
+            let warnings = notes_of(&reply);
+            assert!(warnings.iter().any(|note| note.contains("layers weren't read")), "{reply}");
+            assert!(warnings.iter().all(|note| app.ui.status.contains(note)), "{}", app.ui.status);
+        }
+    }
+
     /// A save and an export with several notes: the status bar names the first, counts them, and
     /// keeps every one of them, in the reply's order, for its hover. A save without notes keeps
     /// none.

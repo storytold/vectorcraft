@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 // PLAN: crates/ui-egui/Cargo.toml needs craft-platform with its `clipboard` feature (hub-w1).
-use craft::platform::clipboard::{ClipboardBackend, ClipboardError, ClipboardImage, Flavor, TryLaterRead};
+use craft::platform::clipboard::{ClipboardBackend, ClipboardError, ClipboardImage, Flavor, TryLaterRead, TryLaterReadWithText};
 
 /// How many different command ids [`Beacon::recent_commands`] keeps.
 pub const RECENT_COMMANDS: usize = 8;
@@ -410,6 +410,11 @@ impl ClipboardBackend for Marked {
     fn try_read_later(&mut self, mimes: &[&str], limit: u64) -> Result<Option<TryLaterRead>, ClipboardError> {
         let _mark = BEACON.activity(Activity::ClipboardRead);
         self.0.try_read_later(mimes, limit)
+    }
+
+    fn try_read_later_with_text(&mut self, mimes: &[&str], limit: u64, text_limit: u64) -> Result<Option<TryLaterReadWithText>, ClipboardError> {
+        let _mark = BEACON.activity(Activity::ClipboardRead);
+        self.0.try_read_later_with_text(mimes, limit, text_limit)
     }
 
     fn readable_any_time(&self) -> bool {
