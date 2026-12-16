@@ -2010,6 +2010,30 @@ fn simulated_character_outlines_skip_contents_of_empty_glyph_clips() {
 }
 
 #[test]
+fn simulated_character_outlines_skip_contents_of_empty_glyph_clips_in_envelopes() {
+    let mut doc = Document::new(300.0, 100.0);
+    let chips = (0..100).map(|_| Arc::new(patch(&mut doc, "Inline chip", Color::BLACK, Rect::new(0.0, 0.0, 2.0, 2.0)))).collect();
+    let art = Node::group(doc.alloc_id(), chips);
+    define(&mut doc, "Chips", art);
+    let blank = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 28.0), "   ", CharStyle::default()))));
+    let hidden = text(&mut doc, true, &["Chips", "Chips", "Chips"]);
+    let mut clip = Node::group(doc.alloc_id(), vec![Arc::new(blank), Arc::new(hidden)]);
+    clip.set_clips(true);
+    let frame = patch(&mut doc, "Frame", Color::BLACK, Rect::new(10.0, 10.0, 190.0, 70.0));
+    let envelope = print_envelope(&mut doc, vec![Arc::new(frame), Arc::new(clip)], 55.0);
+    let companion = text(&mut doc, true, &[]);
+    let art = Node::group(doc.alloc_id(), vec![Arc::new(companion), Arc::new(envelope)]);
+    define(&mut doc, "Artwork", art);
+    let placed = effected_print_instance(&mut doc, Affine::IDENTITY);
+    insert(&mut doc, placed);
+
+    // The 300 inline chips behind the blank clip would take more than this allows.
+    let result = outline_simulated_characters("file.print", &mut doc, 250);
+    assert!(result.is_ok(), "{result:?}");
+    assert!(named(&doc.layers[0], "Inline chip").is_none(), "nothing shows through an empty glyph clip");
+}
+
+#[test]
 fn simulated_character_outlines_charge_glyph_clip_wrappers() {
     use std::cell::Cell;
 
@@ -2037,6 +2061,35 @@ fn simulated_character_outlines_charge_glyph_clip_wrappers() {
 
     let refused = effects::try_separate_type_clip_reserving(&group, |_| Err(()), |_| Ok(()));
     assert!(refused.is_err(), "a refused charge stops the split");
+}
+
+#[test]
+fn simulated_character_outlines_keep_the_stroke_of_empty_glyph_clips() {
+    use vectorcraft_render::effects;
+
+    let mut doc = Document::new(300.0, 100.0);
+    let magenta = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
+    let mut group = stroked_type_clip(&mut doc, &magenta);
+    let Some(NodeKind::Text(t)) = group.children_mut().and_then(|c| c.first_mut()).map(|c| &mut Arc::make_mut(c).kind) else {
+        panic!("expected clipping text")
+    };
+    for run in &mut t.runs {
+        run.text = "   ".into();
+    }
+    let mut visited = Vec::new();
+    let separated = effects::try_separate_type_clip_reserving(
+        &group,
+        |_| Ok::<_, ()>(()),
+        |piece| {
+            visited.push(piece.name.clone());
+            Ok(())
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert!(named(&separated, "Clipped art").is_none(), "nothing shows through an empty glyph clip");
+    assert_eq!(visited.len(), 1, "only the stroke is visited");
+    assert_eq!(separated.children().map(Vec::len), Some(1), "the stroke stays outside the clip");
 }
 
 #[test]

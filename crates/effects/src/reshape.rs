@@ -553,7 +553,10 @@ fn evaluate_row_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
     // envelope charges each baked or separated node before it maps it.
     let appearance = |node: &Node| charge(0).then(|| crate::bake::bake_appearance(transfer.doc, node)).flatten();
     let type_appearance = |node: &Node| charge(0).then(|| crate::bake::bake_type_appearance(transfer.doc, node)).flatten();
-    let separate_clip = |node: &Node| charge(0).then(|| separate_type_clip(node)).flatten();
+    // The envelope charges what the split returns, so the split itself charges nothing; it only
+    // stops at a refusal and leaves out the contents of a glyph clip that reveals nothing.
+    let unless_refused = |_| if charge(0) { Ok(()) } else { Err(()) };
+    let separate_clip = |node: &Node| try_separate_type_clip_reserving(node, unless_refused, |_| Ok(())).ok().flatten();
     let hooks = Hooks {
         outline_at_depth: Some(DepthOutliner::new(&outline)),
         appearance: Some(&appearance),
@@ -1348,14 +1351,14 @@ pub fn separate_type_clip(n: &Node) -> Option<Node> {
 
 /// Separate clipping type as in [`separate_type_clip`]. Visit the painted pieces and original
 /// contents at their source depth before assembling any wrapper groups. When there is no glyph
-/// region, only the frame paint and trailing guides survive.
+/// region, only the frame paint, the stroke and trailing guides survive.
 pub fn try_separate_type_clip<E>(n: &Node, visit: impl FnMut(&mut Arc<Node>) -> Result<(), E>) -> Result<Option<Node>, E> {
     separate_type_clip_with(n, None, visit)
 }
 
 /// [`try_separate_type_clip`] for print artwork, with `reserve` charged for the frame paint, the
 /// glyph clip path and the inner clip group before they are made. A glyph region without contours
-/// reveals nothing, so the original contents are not visited.
+/// reveals nothing, so the original contents and the fill are not visited; the stroke still is.
 pub fn try_separate_type_clip_reserving<E>(
     n: &Node,
     reserve: impl Fn(usize) -> Result<(), E>,
@@ -1384,9 +1387,14 @@ fn separate_type_clip_with<E>(
     reserve(1)?;
     let empty = |clip: &Node| charge.is_some() && clip.path_data().is_some_and(|path| path.subpaths.is_empty());
     let Some(clip) = clip_region_path(first).filter(|clip| !empty(clip)) else {
+        // The stroke is drawn outside the clip, so it stays.
+        let mut stroke = paint.stroke.map(Arc::new);
+        if let Some(stroke) = &mut stroke {
+            visit(stroke)?;
+        }
         let guides = &rest[Node::guide_run_start(rest)..];
         if let Some(children) = m.children_mut() {
-            *children = background.into_iter().chain(guides.iter().cloned()).collect();
+            *children = background.into_iter().chain(stroke).chain(guides.iter().cloned()).collect();
         }
         m.set_clips(false);
         return Ok(Some(m));
@@ -1993,17 +2001,35 @@ fn outlined_mask_art(doc: Option<&Document>, art: &Node, reserve: Option<Reserve
         };
     };
     let before = art.count_with_masks();
-    let mut out = match art.kind {
-        NodeKind::Text(_) => as_art(doc, art, None).unwrap_or_else(|| art.clone()),
+    // What the live-art hooks reserve while they generate it, so the growth charge leaves it out.
+    let reserved = Cell::new(0_usize);
+    let hook_charge = |nodes: usize| {
+        let accepted = charge(nodes);
+        if accepted {
+            reserved.set(reserved.get().saturating_add(nodes));
+        }
+        accepted
+    };
+    // Growth that expanding the live art makes beyond what its hooks reserved, and the growth from
+    // outlining the type left in the expanded art, measured on its own.
+    let (mut out, growth) = match art.kind {
+        NodeKind::Text(_) => {
+            let out = as_art(doc, art, None).unwrap_or_else(|| art.clone());
+            let growth = out.count_with_masks().saturating_sub(before);
+            (out, growth)
+        }
         _ => {
             // As `evaluated` evaluates it: type outlined and symbol instances left in place.
-            let hooks = Hooks { outline: Some(&outline_text), symbols: doc, reserve: Some(charge), ..Default::default() };
+            let hooks = Hooks { outline: Some(&outline_text), symbols: doc, reserve: Some(&hook_charge), ..Default::default() };
             let mut out = vectorcraft_doc::live::expand_deep_hooks(art, hooks);
+            let expanded = out.count_with_masks();
             outline_nested_text(doc, &mut out, false);
-            out
+            let outlined = out.count_with_masks().saturating_sub(expanded);
+            (out, expanded.saturating_sub(before).saturating_sub(reserved.get()).saturating_add(outlined))
         }
     };
-    if !charge(out.count_with_masks().saturating_sub(before)) {
+    // Each new node is charged once: the hooks charged what they reserved.
+    if !charge(growth) {
         out = art.clone();
     }
     out
