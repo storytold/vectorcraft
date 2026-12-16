@@ -28,6 +28,7 @@ mod images;
 pub(crate) use images::image_tint;
 mod nodes;
 mod paint;
+pub(crate) use paint::{min_display_width, uncached_outline};
 mod text;
 
 #[cfg(test)]
@@ -98,6 +99,7 @@ impl Renderer {
             kept: PtrMap::default(),
             symbols: vec![],
             plugin_revision: 0,
+            trim_key: 0,
             brush_library: None,
             placed_reads: vectorcraft_doc::placed_document::reads_revision(),
             layout_fonts: vectorcraft_text::layout_inputs(),
@@ -295,7 +297,7 @@ impl Renderer {
         self.check_plugins(doc);
         // The document's own symbols: proofing rewrites the colors and blend modes of their art.
         self.check_symbols(doc);
-        let unseparated = opts.proof.as_ref().is_some_and(|proof| proof.separations.is_some()).then_some(doc);
+        let unseparated = opts.proof.as_ref().is_some_and(|proof| proof.separations.is_some()).then(|| doc.symbol_boxes().quick());
         let prepared = proof::prepare(doc, opts, &mut self.proof_art);
         let doc: &Document = &prepared;
         let w = width.clamp(1, MAX_CONTEXT_SIDE) as u16;
@@ -333,7 +335,8 @@ impl Renderer {
             blended_editor_marks: (display && proof::colored_plate(opts).is_some()).then_some(&blended_editor_marks),
             editor_probe: None,
             blending_editor_marks: false,
-            unseparated,
+            unseparated: unseparated.as_ref(),
+            brush_plate: doc.brush_plate.as_ref().filter(|plate| !plate.is_postscript()),
             exact_pans: !display || exact_pans,
             patch,
             doc,
@@ -881,6 +884,7 @@ impl Renderer {
             unseparated_art: None,
             editor_marks: None,
             unseparated: None,
+            brush_plate: doc.brush_plate.as_ref().filter(|plate| !plate.is_postscript()),
             blended_editor_marks: None,
             editor_probe: None,
             blending_editor_marks: false,

@@ -1471,6 +1471,7 @@ fn another_page_opens_scrolled_to_the_top() {
     panel.click("Selection & Anchor Display");
     let tolerance_top = panel.rect("Tolerance").top();
     search(&mut panel, "grid");
+    assert!(panel.in_view("Snap to Grid"), "the search opens Guides & Grid");
     let snap_top = panel.rect("Snap to Grid").top();
     set_field(&mut panel.app(), "__search", json!("")).unwrap();
     panel.frame();
@@ -1958,6 +1959,20 @@ fn script_file_access_draws_only_the_rows_in_view() {
     let revokes = painted("Revoke");
     assert!(revokes > 0 && revokes < 200, "{revokes} Revoke buttons drawn");
     let _ = std::fs::remove_dir_all(store.parent().unwrap());
+}
+
+/// Save Files Opened by the Host Page Back Under Their Name shows where a hosting page can hand
+/// files over (the web), and nowhere else.
+#[test]
+fn the_host_save_in_place_row_shows_only_where_a_page_hands_files_over() {
+    let mut desktop = app();
+    open(&mut desktop, Some("File Handling"));
+    assert_eq!(row_state(&mut desktop, "hostSaveInPlace"), None);
+    let services = Services { page_inbox: Some(Default::default()), ..Default::default() };
+    let mut hosted = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    open(&mut hosted, Some("File Handling"));
+    assert_eq!(row_state(&mut hosted, "hostSaveInPlace").map(|r| r.0), Some(true));
+    assert_eq!(field(&hosted, "hostSaveInPlace"), json!(false), "off by default");
 }
 
 /// Revoke on a row whose grants were removed elsewhere removes nothing and says so; with no kept
@@ -2683,6 +2698,307 @@ fn search_finds_settings_by_section_title_and_other_words() {
     assert_ne!(grid, "Grid", "German translates Grid");
     let words = model::keywords_in(de, "gridColor", "Color");
     assert!(craft::ui::patterns::preferences::matches(&Matcher::new(&Folder::new("de"), grid), "", words, ""), "{words}");
+}
+
+/// The folder rows drawn with Browse… are found by their translated field label, which their own control draws.
+#[test]
+fn search_finds_folder_picker_rows_by_translated_field_label() {
+    use crate::i18n::{self, Lang};
+    use craft::i18n::Folder;
+    use craft::i18n::matcher::Matcher;
+    use craft::ui::patterns::preferences::{RowKind, matches};
+
+    let de = Lang::from_code("de").unwrap();
+    let folder = Folder::new("de");
+    let (mut a, _picker) = with_picker("General");
+    let previous = i18n::current();
+    i18n::set_current(de);
+    with_pages(&mut a, |pages| {
+        for (key, _, english) in FOLDER_ROWS {
+            let label = i18n::tr(de, english);
+            let row = pages.iter().flat_map(|p| &p.groups).flat_map(|g| &g.rows).find(|r| r.key == key).unwrap();
+            assert!(matches!(row.kind, RowKind::Custom), "{key}");
+            assert!(matches(&Matcher::new(&folder, label), "", row.keywords, ""), "{key}: {}", row.keywords);
+        }
+    });
+    i18n::set_current(previous);
+    assert!(
+        FOLDER_ROWS.iter().any(|&(_, _, english)| i18n::has(de, english) && i18n::tr(de, english) != english),
+        "German translates at least one folder label"
+    );
+}
+
+/// One frame of the whole app with `events`, as the hosts run it → its accessibility tree.
+fn app_tree(a: &mut VectorcraftApp, events: Vec<egui::Event>) -> egui::accesskit::TreeUpdate {
+    let ctx = a.ui_ctx.clone().expect("a window context");
+    let raw = egui::RawInput {
+        events,
+        time: Some(ctx.input(|i| i.time) + 0.1),
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))),
+        focused: true,
+        ..Default::default()
+    };
+    crate::testing::app_frame(a, &ctx, raw).platform_output.accesskit_update.expect("an accessibility tree")
+}
+
+/// Frames until the layout holds still → the last one's tree.
+fn settled_tree(a: &mut VectorcraftApp) -> egui::accesskit::TreeUpdate {
+    for _ in 0..5 {
+        app_tree(a, vec![]);
+    }
+    app_tree(a, vec![])
+}
+
+/// The shown controls of `tree` with the role `role` whose name contains `name`, each with its node and box.
+fn named(tree: &egui::accesskit::TreeUpdate, name: &str, role: egui::accesskit::Role) -> Vec<(egui::accesskit::NodeId, egui::Rect)> {
+    tree.nodes
+        .iter()
+        .filter(|(_, n)| n.role() == role && n.label().is_some_and(|l| l.contains(name)))
+        .filter_map(|(id, n)| n.bounds().map(|b| (*id, b)))
+        .map(|(id, b)| (id, egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32))))
+        // A control scrolled out of the page has an empty box.
+        .filter(|(_, r)| r.area() > 0.0)
+        .collect()
+}
+
+/// A screen reader's `action` on the control `node`, in one frame of the whole app.
+fn act(a: &mut VectorcraftApp, node: egui::accesskit::NodeId, action: egui::accesskit::Action) {
+    use egui::accesskit::{ActionRequest, TreeId};
+    app_tree(a, vec![egui::Event::AccessKitActionRequest(ActionRequest { action, target_tree: TreeId::ROOT, target_node: node, data: None })]);
+}
+
+/// The texts one frame of the whole app paints.
+fn painted_texts(a: &mut VectorcraftApp) -> Vec<String> {
+    fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => out.push(text.galley.text().to_string()),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, out)),
+            _ => {}
+        }
+    }
+    let ctx = a.ui_ctx.clone().expect("a window context");
+    let raw = egui::RawInput {
+        time: Some(ctx.input(|i| i.time) + 0.1),
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))),
+        focused: true,
+        ..Default::default()
+    };
+    let out = crate::testing::app_frame(a, &ctx, raw);
+    let mut texts = Vec::new();
+    out.shapes.iter().for_each(|s| collect(&s.shape, &mut texts));
+    texts
+}
+
+/// Every name in `tree`, for a failure's message.
+fn names(tree: &egui::accesskit::TreeUpdate) -> Vec<String> {
+    tree.nodes.iter().filter_map(|(_, n)| n.label().map(str::to_string)).collect()
+}
+
+/// The person's click at `at`.
+fn click_at(a: &mut VectorcraftApp, at: egui::Pos2) {
+    app_tree(a, vec![egui::Event::PointerMoved(at)]);
+    for pressed in [true, false] {
+        app_tree(a, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]);
+    }
+}
+
+/// The one shown control with the role `role` named `name`: its node and the center of its box.
+fn the_control(a: &mut VectorcraftApp, name: &str, role: egui::accesskit::Role) -> (egui::accesskit::NodeId, egui::Pos2) {
+    let tree = settled_tree(a);
+    match named(&tree, name, role)[..] {
+        [(id, rect)] => (id, rect.center()),
+        ref found => panic!("{} shown {name} controls in {:?}", found.len(), names(&tree)),
+    }
+}
+
+/// Searches Preferences for the folder row `key`, which leaves that row alone on the page, → the nodes of its Browse…
+/// button and of its field, labeled `label`.
+fn folder_row(a: &mut VectorcraftApp, key: &str, label: &str) -> (egui::accesskit::NodeId, egui::accesskit::NodeId) {
+    use egui::accesskit::Role;
+    let (_, search) = the_control(a, "Search", Role::TextInput);
+    click_at(a, search);
+    app_tree(a, vec![egui::Event::Text(key.to_string())]);
+    (the_control(a, "Browse…", Role::Button).0, the_control(a, label, Role::TextInput).0)
+}
+
+/// The four folder rows, each with its page and its label.
+const FOLDER_ROWS: [(&str, &str, &str); 4] = [
+    ("fontsFolder", "Type", "Additional Fonts Folder"),
+    ("pluginsFolder", "Plug-ins & Scratch Disks", "Additional Plug-ins Folder"),
+    ("recoveryFolder", "File Handling", "Recovery Folder"),
+    ("templatesFolder", "File Handling", "Templates Folder"),
+];
+
+/// Preferences open on `page` in an app with a scripted file service.
+fn with_picker(page: &str) -> (VectorcraftApp, crate::tests::picks::Picker) {
+    let mut a = app();
+    let picker = crate::tests::picks::scripted(&mut a);
+    a.session.recovery.set_default_folder(Some("/app/Recovery".into()));
+    open(&mut a, Some(page));
+    (a, picker)
+}
+
+/// Every folder row offers Browse… and shows the folder used while it is empty, where the host can pick a folder.
+#[test]
+fn every_folder_row_has_browse_and_names_its_default() {
+    let templates = vectorcraft_engine::cmd::fileio::templates_folder(&vectorcraft_engine::Prefs::default());
+    for (key, page, label) in FOLDER_ROWS {
+        let (mut a, _picker) = with_picker(page);
+        let custom = with_pages(&mut a, |pages| {
+            pages
+                .iter()
+                .flat_map(|p| &p.groups)
+                .flat_map(|g| &g.rows)
+                .any(|r| r.key == key && matches!(r.kind, craft::ui::patterns::preferences::RowKind::Custom))
+        });
+        assert!(custom, "{key} is drawn as a folder row");
+        folder_row(&mut a, key, label);
+        let hint = match key {
+            "recoveryFolder" => "/app/Recovery".to_string(),
+            "templatesFolder" => templates.clone().unwrap_or_else(|| "None".into()),
+            _ => "None".to_string(),
+        };
+        let shown = painted_texts(&mut a);
+        assert!(shown.contains(&hint), "{key}: the empty field shows {hint:?}, not in {shown:?}");
+    }
+}
+
+/// Browse… writes the picked folder into the draft and OK saves it; Cancel in the picker changes nothing.
+#[test]
+fn browse_picks_a_folder_and_cancel_keeps_the_field() {
+    for (key, page, label) in FOLDER_ROWS {
+        let (mut a, picker) = with_picker(page);
+        let dir = temp_folder(&format!("browse-{key}"));
+        let picked = dir.to_string_lossy().into_owned();
+        let (browse, _) = folder_row(&mut a, key, label);
+        act(&mut a, browse, egui::accesskit::Action::Click);
+        settled_tree(&mut a);
+        let asked = picker.requests().last().map(|r| (r.kind == craft::host::PickKind::Folder, r.purpose.clone()));
+        assert_eq!(asked, Some((true, key.to_string())), "{key}: Browse asks for a folder");
+        picker.cancel();
+        settled_tree(&mut a);
+        assert_eq!(field(&a, key), json!(""), "{key}: a canceled pick keeps the field");
+        act(&mut a, browse, egui::accesskit::Action::Click);
+        picker.answer(&[&picked]);
+        settled_tree(&mut a);
+        assert_eq!(field(&a, key), json!(picked), "{key}: the picked folder is in the field");
+        assert!(a.prefs.as_ref().unwrap().touched.contains(key), "{key}: the pick counts as set in the window");
+        confirm(&mut a).unwrap();
+        assert_eq!(a.session.prefs.to_json()[key], json!(picked), "{key}: OK saves it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Picking the folder already shown overrides a later `prefs.set` when OK saves. Canceling the picker keeps the `prefs.set` value.
+#[test]
+fn browsing_for_the_draft_folder_overrides_a_later_prefs_set() {
+    let key = "fontsFolder";
+    let original = temp_folder("browse-draft-fonts");
+    let other = temp_folder("browse-external-fonts");
+    let original_path = original.to_str().unwrap();
+    let other_path = other.to_str().unwrap();
+    for canceled in [true, false] {
+        let mut a = app();
+        let picker = crate::tests::picks::scripted(&mut a);
+        a.run("prefs.set", json!({"key": key, "value": original_path})).unwrap();
+        open(&mut a, Some("Type"));
+        a.run("prefs.set", json!({"key": key, "value": other_path})).unwrap();
+        let (browse, _) = folder_row(&mut a, key, "Additional Fonts Folder");
+        assert_eq!(field(&a, key), json!(original_path));
+        act(&mut a, browse, egui::accesskit::Action::Click);
+        let expected = if canceled {
+            picker.cancel();
+            other_path
+        } else {
+            picker.answer(&[original_path]);
+            original_path
+        };
+        settled_tree(&mut a);
+        confirm(&mut a).unwrap();
+        assert_eq!(a.session.prefs.to_json()[key], json!(expected), "canceled: {canceled}");
+    }
+    let _ = std::fs::remove_dir_all(&original);
+    let _ = std::fs::remove_dir_all(&other);
+}
+
+/// A folder typed into the field is in the draft once the field is left, and OK saves it.
+#[test]
+fn a_typed_folder_is_saved() {
+    for (key, page, label) in FOLDER_ROWS {
+        let (mut a, _picker) = with_picker(page);
+        let dir = temp_folder(&format!("typed-{key}"));
+        let typed = dir.to_string_lossy().into_owned();
+        let (_, input) = folder_row(&mut a, key, label);
+        act(&mut a, input, egui::accesskit::Action::Focus);
+        app_tree(&mut a, vec![egui::Event::Text(typed.clone())]);
+        // Tab leaves the field, which commits what was typed (Enter would also press OK).
+        app_tree(
+            &mut a,
+            vec![egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
+        );
+        settled_tree(&mut a);
+        assert!(is_open(&a), "{key}: the window stays open");
+        assert_eq!(field(&a, key), json!(typed), "{key}: the typed folder is in the field");
+        assert!(a.prefs.as_ref().unwrap().touched.contains(key), "{key}: the typed folder counts as set in the window");
+        confirm(&mut a).unwrap();
+        assert_eq!(a.session.prefs.to_json()[key], json!(typed), "{key}: OK saves it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A folder row picked away from the saved folder and back to it is not written on OK: nothing changed.
+#[test]
+fn restoring_the_saved_folder_skips_prefs_set() {
+    let mut a = app();
+    let picker = crate::tests::picks::scripted(&mut a);
+    let key = "pluginsFolder";
+    let saved = temp_folder("browse-saved-plugins");
+    let other = temp_folder("browse-other-plugins");
+    let saved_path = saved.to_str().unwrap();
+    let other_path = other.to_str().unwrap();
+    a.run("prefs.set", json!({"key": key, "value": saved_path})).unwrap();
+    open(&mut a, Some("Plug-ins & Scratch Disks"));
+    let (browse, _) = folder_row(&mut a, key, "Additional Plug-ins Folder");
+    for path in [other_path, saved_path] {
+        act(&mut a, browse, egui::accesskit::Action::Click);
+        picker.answer(&[path]);
+        settled_tree(&mut a);
+        assert_eq!(field(&a, key), json!(path));
+    }
+    assert!(a.prefs.as_ref().unwrap().touched.contains(key));
+    a.take_prefs_changed();
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.prefs.to_json()[key], json!(saved_path));
+    assert!(!a.take_prefs_changed());
+    let _ = std::fs::remove_dir_all(&saved);
+    let _ = std::fs::remove_dir_all(&other);
+}
+
+/// A folder picked after Reset Section, from a Browse… clicked before it, is in the field: the person's later choice.
+/// The page's other rows keep their reset values.
+#[test]
+fn a_folder_picked_after_reset_section_is_kept() {
+    let (mut a, picker) = with_picker("File Handling");
+    let dir = temp_folder("browse-after-reset");
+    let picked = dir.to_string_lossy().into_owned();
+    set_field(&mut a, "templatesFolder", json!("/old/templates")).unwrap();
+    set_field(&mut a, "recentFilesCount", json!(3)).unwrap();
+    let (browse, _) = folder_row(&mut a, "templatesFolder", "Templates Folder");
+    act(&mut a, browse, egui::accesskit::Action::Click);
+    assert_eq!(picker.requests().len(), 1, "Browse asks for a folder");
+    {
+        let mut w = a.prefs.take().expect("Preferences is open");
+        model::Live { app: &mut a, w: &mut w }.reset_page("File Handling");
+        a.prefs = Some(w);
+    }
+    assert_eq!(field(&a, "templatesFolder"), json!(""), "Reset Section empties the field");
+    picker.answer(&[&picked]);
+    settled_tree(&mut a);
+    assert_eq!(field(&a, "templatesFolder"), json!(picked), "the folder picked afterwards is in the field");
+    assert!(same(&field(&a, "recentFilesCount"), &json!(Prefs::default().recent_files_count)), "the other rows stay reset");
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.prefs.templates_folder, picked);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A row that opens an options dialog.

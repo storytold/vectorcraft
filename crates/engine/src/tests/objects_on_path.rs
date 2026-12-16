@@ -74,6 +74,55 @@ fn attach_spreads_the_objects_evenly_along_an_open_path_from_left_to_right() {
 }
 
 #[test]
+fn page_bounds_warn_when_placing_attached_art_snaps_it() {
+    let mut s = session();
+    rect(&mut s, 20.0, 20.0, 20.0, 20.0);
+    let symbol = id_of(&s.execute("symbol.new", &json!({"name": "Marker", "alignToPixelGrid": true})).unwrap());
+    let path = line(&mut s, (50.0, 100.0), (150.0, 100.0));
+    attach(&mut s, path, &[symbol], json!({"pivot": 4}));
+    let position = |s: &Session| {
+        let NodeKind::SymbolInstance { xf, .. } = &s.doc().unwrap().doc.node(symbol).unwrap().kind else {
+            panic!("expected an attached symbol instance");
+        };
+        xf.as_coeffs()[5]
+    };
+    let initial = position(&s);
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": false})).unwrap();
+    select(&mut s, &[path]);
+    let move_to = json!({"basis": "page", "reference": 0, "y": 110.25});
+
+    let check = |s: &Session, reply: Value| {
+        assert!((bounds(s, path).y0 - 110.25).abs() < 1e-9);
+        assert!((position(s) - initial - 10.0).abs() < 1e-9);
+        assert!(reply["warning"].is_string(), "{reply}");
+    };
+    s.begin_interaction("Transform").unwrap();
+    let preview = s.preview("object.setBounds", &move_to).unwrap();
+    check(&s, preview);
+    s.cancel_interaction().unwrap();
+
+    let moved = s.execute("object.setBounds", &move_to).unwrap();
+    check(&s, moved);
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    // Both anchors keep the spine horizontal, so direct selection also re-places the symbol.
+    s.execute("select.anchors", &json!({"id": path.0, "anchors": [[0, 0], [0, 1]], "mode": "set"})).unwrap();
+    let moved = s.execute("object.setBounds", &move_to).unwrap();
+    check(&s, moved);
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    // With alignment disabled, the symbol's artwork stays centered on the fractional spine.
+    s.execute("symbol.options", &json!({"name": "Marker", "alignToPixelGrid": false})).unwrap();
+    select(&mut s, &[path]);
+    let moved = s.execute("object.setBounds", &move_to).unwrap();
+    assert!(moved.get("warning").is_none(), "{moved}");
+    let d = &s.doc().unwrap().doc;
+    let art = d.node(symbol).unwrap().geometric_bounds_with(&d.symbol_boxes()).unwrap();
+    let spine = bounds(&s, path);
+    assert!((art.center().y - spine.y0).abs() < 1e-9, "{art:?} on {spine:?}");
+}
+
+#[test]
 fn objects_in_a_column_go_top_to_bottom() {
     let mut s = session();
     // Its left edge is the leftmost, but it is below the other one in their column.

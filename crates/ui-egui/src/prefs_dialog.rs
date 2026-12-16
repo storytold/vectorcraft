@@ -79,6 +79,9 @@ pub struct PrefsWindow {
     /// Automation drove the window: a pass that carried injected input showed it. OK then saves no agent setting
     /// changed in it until the window closes ([`model::Live`]'s `apply`).
     automated: bool,
+    /// The folder New from Template… and Save as Template… use while `templatesFolder` is empty, read when the window
+    /// opens; `None` where there is no home folder (the web).
+    templates_default: Option<String>,
 }
 
 impl PrefsWindow {
@@ -249,6 +252,7 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
     // One key per preference or group (the flattener presets have commands of their own).
     let mut fields: Map<String, Value> = app.session.prefs.to_json().as_object().cloned().unwrap_or_default();
     fields.retain(|k, _| is_known(k));
+    fields.insert("trimInnerStrokeLobes".into(), json!(vectorcraft_render::effects::stroke::trims_inner_lobes_globally()));
     // A restored settings file can hold a Hold Shortcut Delay outside its range: the window shows,
     // and OK sets, the delay in use.
     let saved_delay = fields.get("keyHoldDelay").cloned();
@@ -291,6 +295,7 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
         strings: Default::default(),
         script_access,
         automated: false,
+        templates_default: vectorcraft_engine::cmd::fileio::templates_folder(&vectorcraft_engine::Prefs::default()),
     };
     w.state.selected = selected.to_string();
     w.sync_strings();

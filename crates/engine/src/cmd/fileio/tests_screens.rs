@@ -193,8 +193,8 @@ fn an_artboard_name_keeps_its_dots() {
 /// `first_file` names the file the export writes first, for the same params: the item's file name,
 /// a prefix and a suffix with characters Windows does not allow, a range, a Windows device name,
 /// every kind of folder, presets, size suffixes, a name pattern with its counter and date, an
-/// export preset, a ZIP, Full Document, Include Bleed, assets, layers and the selection; and it
-/// refuses what the export refuses.
+/// export preset, a ZIP, Full Document, a single-file PDF of several artboards, Include Bleed,
+/// assets, layers and the selection. It also refuses what the export refuses.
 #[test]
 fn the_first_file_is_the_file_the_export_writes_first() {
     let mut s = session(3);
@@ -225,6 +225,9 @@ fn the_first_file_is_the_file_the_export_writes_first() {
         json!({"exportPreset": "Logo Package"}),
         json!({"zip": true, "formats": [{"format": "svg"}, {"format": "png"}]}),
         json!({"fullDocument": true, "folders": "item", "formats": [{"format": "pdf"}]}),
+        json!({"range": "1-2", "pdfs": "single", "formats": [{"format": "pdf"}, {"format": "png"}]}),
+        json!({"range": "1-2", "pdfs": "single", "formats": [{"format": "png"}, {"format": "pdf"}]}),
+        json!({"range": "1-2", "pdfs": "single", "folders": "item", "formats": [{"format": "pdf"}]}),
         json!({"fullDocument": true, "formats": [{"format": "png"}]}),
         json!({"includeBleed": true}),
         json!({"assets": [asset], "formats": [{"format": "svg"}]}),
@@ -344,6 +347,34 @@ fn write_prepared(export: super::ScreenExport) -> (Value, BTreeMap<String, Vec<u
     };
     let r = export.write(&mut write).unwrap_or_else(|e| panic!("{e}"));
     (r, files)
+}
+
+/// A prepared export uses the trimming preference captured before encoding.
+#[test]
+fn a_prepared_export_keeps_its_stroke_trimming_setting() {
+    use craft_geom::{BezPath, PathData, Point, kurbo};
+    use vectorcraft_doc::color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, LineCap, Node};
+    use vectorcraft_render::effects::stroke::with_trim_inner_lobes;
+
+    let mut s = session(1);
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let center = Point::new(20.0, 15.0);
+    let mut arc = BezPath::new();
+    arc.move_to(center + (3.0, 0.0));
+    kurbo::Arc::new(center, (3.0, 3.0), 0.0, 1.5 * std::f64::consts::PI, 0.0).to_cubic_beziers(0.01, |a, b, c| arc.curve_to(a, b, c));
+    let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 15.0);
+    ap.stroke_mut().unwrap().cap = LineCap::Butt;
+    let art = Node::path(d.alloc_id(), PathData::from_bezpath(&arc), ap);
+    d.insert(Some(d.layers[0].id), usize::MAX, art).unwrap();
+
+    let p = json!({"formats": [{"format": "svg"}]});
+    let full = with_trim_inner_lobes(false, || export(&mut s, p.clone()));
+    let trimmed = with_trim_inner_lobes(true, || export(&mut s, p.clone()));
+    let prepared = with_trim_inner_lobes(true, || s.prepare_screen_export("document.exportForScreens", &p)).unwrap();
+    let (written, _) = with_trim_inner_lobes(false, || write_prepared(prepared));
+    assert_ne!(files(&full), files(&trimmed));
+    assert_eq!(files(&written), files(&trimmed));
 }
 
 /// The files reply `r` names (its `files`, else the zip at its `path`) as they are on disk, by path.
