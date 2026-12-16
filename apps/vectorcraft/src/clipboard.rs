@@ -576,9 +576,9 @@ mod win {
     }
 
     /// The first of `mimes` the offer `copied` captured holds: a copied file that is art, else the
-    /// first format that reads ([`first_read`]), each at most [`MAX_BYTES`] (a bitmap's pixels
-    /// [`MAX_BITMAP_BYTES`]). A PNG over its limit is not read again as the bitmap, whose read takes
-    /// the PNG first. The file list and the formats are each read in one opening of the clipboard
+    /// first format that reads ([`first_read`]), each at most [`MAX_BYTES`]; a PNG or a bitmap's
+    /// pixels at most [`MAX_BITMAP_BYTES`], so any image whose pixels fit also pastes from its PNG.
+    /// A PNG over its limit is not read again as the bitmap, whose read takes the PNG first. The file list and the formats are each read in one opening of the clipboard
     /// checked against `copied` ([`with_unchanged`]); the copied files are read from disk between
     /// them, with the clipboard closed.
     fn read_offer(
@@ -592,7 +592,7 @@ mod win {
         if let Some(f) = copied_file(paths, mimes) {
             return Ok(Some(bounded(f, MAX_BYTES as u64)?));
         }
-        let limit = |mime: &str| if mime == BITMAP { MAX_BITMAP_BYTES } else { MAX_BYTES as u64 };
+        let limit = |mime: &str| if mime == BITMAP || mime == PNG { MAX_BITMAP_BYTES } else { MAX_BYTES as u64 };
         let formats = with_unchanged(copied, mode, || {
             let mut png_too_large = false;
             first_read(asked(mimes), |mime| {
