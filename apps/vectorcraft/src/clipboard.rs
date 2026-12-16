@@ -44,6 +44,9 @@ use vectorcraft_ui_egui::sysclip::ClipboardReadError;
 #[cfg(any(windows, test))]
 use vectorcraft_ui_egui::sysclip::DeferredClipboardRead;
 
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
+const TEXT_VERIFICATION_FAILED: &str = "the clipboard's text could not be verified";
+
 /// Does this platform's system clipboard carry enhanced metafiles, so Copy offers one
 /// ([`Session::clipboard_metafile`](vectorcraft_engine::Session::clipboard_metafile))? Windows only.
 pub const CARRIES_METAFILES: bool = cfg!(windows);
@@ -2079,8 +2082,11 @@ mod portable {
             self.paste_with(ours, mimes, || None)
         }
 
-        /// Wait for the late answer, then check the current clipboard for the Copy made here before
-        /// trying the vector read ([`Self::paste_answered`]).
+        /// The paste waits for the late answer until [`IMAGE_WAIT`](super::loads::IMAGE_WAIT) after
+        /// the read was sent. If the answer is still pending at the deadline, the paste reports a
+        /// read error without reading the current clipboard. Otherwise, it checks for a local Copy
+        /// and tries the vector read. It uses arboard after a vector transfer error and stops after
+        /// a vector verification error ([`Self::paste_answered`]).
         fn paste_with(
             self,
             ours: Option<&Ours>,
@@ -2092,9 +2098,11 @@ mod portable {
             self.paste_answered(ours, mimes, read, |request| follow_up_wait(self.waits, request, self.sent, Instant::now()))
         }
 
-        /// Check for the Copy made here before trying the vector read. If the vector reader returns
-        /// no work, continue through arboard. If nothing is pasted, report the first failed arboard
-        /// read. A clipboard with no requested content pastes nothing.
+        /// The paste checks for a local Copy before trying the vector read. It returns the vector
+        /// result if the read succeeds or reports a verification error. If the vector reader has no
+        /// work or reports a transfer error, the paste uses arboard. If arboard reports an error,
+        /// the paste returns that error. If arboard finds nothing to paste, the paste reports any
+        /// vector error.
         fn paste_answered(
             &self,
             ours: Option<&Ours>,
@@ -2165,9 +2173,11 @@ mod portable {
                 }
                 return Ok(None);
             }
-            if let Some(read) = vector() {
-                return read.flavour();
-            }
+            let vector_error = match vector().map(ClipboardRead::flavour) {
+                Some(Err(why)) if why != super::ClipboardReadError::OfferChanged.to_string() && why != super::TEXT_VERIFICATION_FAILED => Some(why),
+                Some(result) => return result,
+                None => None,
+            };
             let mut read = |request: Request| match answer
                 .take_if(|a| a.request() == request)
                 .or_else(|| check.take_if(|a| a.request() == request))
@@ -2209,7 +2219,7 @@ mod portable {
                 None if mimes.contains(&BITMAP) => bitmap(false),
                 None => None,
             };
-            match (pasted, failed) {
+            match (pasted, failed.or(vector_error)) {
                 (Some(f), _) => Ok(Some(f)),
                 (None, Some(why)) => Err(why),
                 (None, None) => Ok(None),
@@ -2268,12 +2278,15 @@ mod portable {
 
     #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
     impl Late {
-        /// What a paste of one of `mimes` takes once the answer comes ([`Unanswered::paste_with`]).
-        /// On Linux, an arboard paste that asks for SVG or PDF tries [`read_together`] after
-        /// checking for the Copy made here. The paste also waits for the core protocol's answer until
-        /// [`IMAGE_WAIT`](super::loads::IMAGE_WAIT) after its read was sent; then the clipboard is
-        /// read again and pasted as at once, unless it holds the Copy made here
-        /// ([`super::wayland::Unanswered::paste`]).
+        /// The paste waits for the pending answer until [`IMAGE_WAIT`](super::loads::IMAGE_WAIT)
+        /// after the read was sent. If the answer is still pending at the deadline, the paste
+        /// reports a read error without reading the current clipboard. On Linux, an arboard paste
+        /// that asks for SVG or PDF tries [`read_together`] after checking for a local Copy. It uses
+        /// arboard if the vector transfer fails. It reports any arboard error or the vector error
+        /// if arboard finds nothing to paste. A vector verification error stops the paste
+        /// ([`Unanswered::paste_with`]).
+        /// A core Wayland paste reads the current clipboard when the answer arrives, unless the
+        /// clipboard holds a local Copy ([`super::wayland::Unanswered::paste`]).
         fn paste(self, ours: Option<&Ours>, mimes: &[&'static str]) -> Result<Option<Flavour>, String> {
             match self {
                 #[cfg(target_os = "linux")]
@@ -3649,6 +3662,44 @@ mod portable {
             }
         }
 
+        /// A late paste whose vector read fails to transfer pastes arboard's text, and reports the
+        /// vector error when arboard has nothing to paste. A vector read that fails verification
+        /// stops the paste.
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
+        #[test]
+        fn a_late_paste_falls_back_to_arboard_after_a_vector_transfer_error() {
+            let transfer_error = "the clipboard's image/svg+xml can't be read";
+            let offer_changed = super::super::ClipboardReadError::OfferChanged.to_string();
+            let verification_failed = super::super::TEXT_VERIFICATION_FAILED;
+            let arboard_error = "arboard couldn't read the text";
+            for (vector_error, text, expected) in [
+                (transfer_error, Ok("current text"), Ok("current text")),
+                (offer_changed.as_str(), Ok("current text"), Err(offer_changed.as_str())),
+                (verification_failed, Ok("current text"), Err(verification_failed)),
+                (transfer_error, Ok(""), Err(transfer_error)),
+                (transfer_error, Err(arboard_error), Err(arboard_error)),
+            ] {
+                let (mut cb, release) = slow_owner(move |request| match request {
+                    Request::Text => Answer::Text(text.map(str::to_owned).map_err(str::to_owned)),
+                    Request::Image => Answer::Image(Err(arboard::Error::ContentNotAvailable.to_string())),
+                    Request::Files => Answer::Files(Ok(vec![])),
+                });
+                assert!(cb.read_waiting(Request::Text, Duration::ZERO).text().is_err());
+                let mimes = &[SVG, TEXT];
+                let late = cb.unanswered(mimes).expect("a retained text read");
+                drop(release);
+                let vector_error = vector_error.to_owned();
+                let pasted = late.paste_with(None, mimes, || Some(ClipboardRead::Later(Box::new(move || Err(vector_error)))));
+                match expected {
+                    Ok(text) => {
+                        let pasted = pasted.unwrap().expect("the arboard text is pasted");
+                        assert_eq!((pasted.mime, pasted.data.as_slice()), (TEXT, text.as_bytes()));
+                    }
+                    Err(why) => assert_eq!(pasted.err().as_deref(), Some(why)),
+                }
+            }
+        }
+
         /// A verification that times out after a copy cannot be kept for the next paste.
         #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
         #[test]
@@ -4378,7 +4429,7 @@ mod wayland {
             if (text.trim().is_empty() || names_a_picture(&text))
                 && let Some(picture) = take(BITMAP)
             {
-                let now = take(TEXT).ok_or("the clipboard's text could not be verified")?;
+                let now = take(TEXT).ok_or(super::TEXT_VERIFICATION_FAILED)?;
                 if now.data != first.data {
                     return Err(super::ClipboardReadError::OfferChanged.to_string());
                 }
