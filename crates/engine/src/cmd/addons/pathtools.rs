@@ -11,6 +11,7 @@
 
 mod bounding;
 mod bridge;
+mod circle;
 mod corners;
 #[cfg(test)]
 mod effect_tests;
@@ -194,6 +195,7 @@ pub fn specs() -> Vec<CommandSpec> {
     v.extend(tangents::specs());
     v.extend(bounding::specs());
     v.extend(inscribed::specs());
+    v.extend(circle::specs());
     v
 }
 

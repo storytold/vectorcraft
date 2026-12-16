@@ -65,7 +65,7 @@ fn bounding_rectangle(s: &mut Session, p: &Value) -> Result<Value> {
     add(s, p, Kind::Rectangle)
 }
 
-fn bounding_circle(s: &mut Session, p: &Value) -> Result<Value> {
+pub(super) fn bounding_circle(s: &mut Session, p: &Value) -> Result<Value> {
     add(s, p, Kind::Circle)
 }
 
