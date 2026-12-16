@@ -331,6 +331,38 @@ fn tiles_smooth_their_images_when_the_frame_does() {
     assert_eq!(greys(false), 0, "not smoothed again: the smoothed tile is not shown");
 }
 
+/// A black-and-white colorized image (a 1-bit image mask) in a pattern's tile is drawn as the
+/// frame draws such images ([`RenderOptions::hard_image_masks`]): magnified, hard with the option
+/// on, smoothed with it off, as the import's page check draws it. Tiles drawn each way are kept
+/// apart.
+#[test]
+fn tiles_draw_image_masks_as_the_frame_does() {
+    use vectorcraft_doc::{ImageBlob, ImageObject};
+    let img = image::GrayImage::from_fn(2, 2, |x, y| image::Luma([if (x + y) % 2 == 0 { 0 } else { 255 }]));
+    let mut png = vec![];
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let mut d = doc_with_pattern(TileType::Grid);
+    d.images.insert("mask".into(), ImageBlob::new("image/png", png));
+    // The 2×2 image fills the 20×20 tile, colorized blue: blue where it's black, clear where white.
+    let im =
+        ImageObject { key: "mask".into(), width: 2, height: 2, xf: Affine::scale(10.0), link: None, placement: Default::default(), pixels: None };
+    let mut n = Node::new(NodeId(901), NodeKind::Image(Box::new(im)));
+    n.extras_mut().colorize = Some(Box::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0))));
+    d.patterns[0].art = vec![Arc::new(n)];
+    let draw = |r: &mut Renderer, hard_image_masks: bool| {
+        let opts = RenderOptions { background: Some([255, 255, 255, 255]), hard_image_masks, ..Default::default() };
+        r.render(&d, 80, 80, Affine::scale(4.0), &opts)
+    };
+    // Across the first tile, 80 pixels wide at this zoom: neither the blue nor the white.
+    let blended = |out: &Rendered| (2..78).filter(|x| (16..240).contains(&out.pixel(*x, 20)[0])).count();
+    let mut r = Renderer::new();
+    assert_eq!(blended(&draw(&mut r, true)), 0, "hard: blue, then white");
+    let soft = draw(&mut r, false);
+    assert!(blended(&soft) >= 4, "hard image masks off: smoothed");
+    assert!(soft.pixels == draw(&mut Renderer::new(), false).pixels, "off: as a new renderer draws it");
+    assert_eq!(blended(&draw(&mut r, true)), 0, "hard again: the smoothed tile is not shown");
+}
+
 /// The 3D effects in a pattern's tile draw at Low quality in a frame drawn with
 /// [`RenderOptions::three_d_draft`], and at their own quality in the frames before and after it.
 /// Tiles drawn each way are kept apart.
