@@ -233,7 +233,9 @@ fn set_new_art(s: &mut Session, p: &Value) -> Result<Value> {
         st.overprint = on;
     }
     let changed = look(s) != was;
-    if !changed {
+    if changed {
+        s.note_defaults_only();
+    } else {
         s.paint = before;
     }
     Ok(json!({ "changed": changed }))
@@ -556,7 +558,7 @@ impl Session {
             return;
         }
         let read = self.read_selection_paints();
-        let (fill_mixed, stroke_mixed) = read.as_ref().map_or_else(|| self.proxy_mixed(), |p| (p.fill_mixed(), p.stroke_mixed()));
+        let (fill_mixed, stroke_mixed) = self.proxy_mixed_with_tally(read.as_ref());
         let (fill, stroke) = self.proxy_paints();
         let weight_mixed = read.as_ref().map_or_else(|| self.active().is_some_and(crate::DocState::proxy_weight_mixed), |p| p.weight_mixed());
         let weight = self.proxy_stroke().filter(|st| st.paint != Paint::None && !weight_mixed).map(|st| st.width);
@@ -572,12 +574,11 @@ impl Session {
         }
     }
 
-    /// The [`SelectionPaints`] of the active document's selection, read now and kept in its
-    /// [`SelectionRecord`] when the record holds none. `None` when anything besides whole objects
-    /// is selected ([`objects_only`]), with an active Appearance item, when a selected object is in
-    /// a Live Paint group, and with gradient mesh points picked: the proxies then read the
-    /// selection with [`Session::proxy_mixed`] and [`crate::DocState::proxy_weight_mixed`]. While the
-    /// Live Paint Bucket paints, [`Session::load_selection_paints`] returns before reading them.
+    /// The [`SelectionPaints`] of a whole-object selection ([`objects_only`]), read now and kept
+    /// in its [`SelectionRecord`] when the record holds none. A character range can override
+    /// either paint comparison while the tally still supplies the weight comparison.
+    /// Returns `None` with an active Appearance item, a selected object in a Live Paint group,
+    /// or picked gradient mesh points.
     fn read_selection_paints(&mut self) -> Option<SelectionPaints> {
         if self.appearance_item().is_some() {
             return None;

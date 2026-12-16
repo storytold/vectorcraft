@@ -45,6 +45,47 @@ impl Guide {
         Self { vertical, pos, angle: 0.0, artboard: None, layer: None, id: None, name: None, locked: false, hidden: false }
     }
 
+    /// Applies `xf` to the line and returns a canvas guide. A line close to an axis becomes a vertical or horizontal
+    /// guide through the transformed line's closest point to the origin. Other lines keep their transformed angle.
+    /// Returns `None` if the direction collapses within rounding error or the mapped direction or position is nonfinite.
+    pub fn mapped(&self, xf: craft_geom::Affine) -> Option<Self> {
+        let [xx, xy, yx, yy, tx, ty] = xf.as_coeffs();
+        let d = self.direction();
+        let (x, y) = ((xx * d.x, yx * d.y), (xy * d.x, yy * d.y));
+        let rounding = |(a, b): (f64, f64)| f64::EPSILON * a.abs() + f64::EPSILON * b.abs();
+        let (round_x, round_y) = (rounding(x), rounding(y));
+        let mut d = Vec2::new(x.0 + x.1, y.0 + y.1);
+        let length = d.hypot();
+        if length == 0.0 || !length.is_finite() {
+            return None;
+        }
+        let (a, b) = (xx * yy, xy * yx);
+        let singular = if a == 0.0 && b == 0.0 {
+            (xx == 0.0 || yy == 0.0) && (xy == 0.0 || yx == 0.0)
+        } else {
+            (a - b).abs() <= rounding((a, b)) && a.is_finite() && b.is_finite()
+        };
+        if singular {
+            if length <= round_x.hypot(round_y) {
+                return None;
+            }
+            // The larger column gives the direction of the line through the translation.
+            d = if xx.abs().max(xy.abs()) >= yx.abs().max(yy.abs()) { Vec2::new(xx, xy) } else { Vec2::new(yx, yy) };
+        } else if d.x.abs() <= 16.0 * round_x && d.y.abs() > 16.0 * round_y {
+            d.x = 0.0;
+        } else if d.y.abs() <= 16.0 * round_y && d.x.abs() > 16.0 * round_x {
+            d.y = 0.0;
+        }
+        let n = Vec2::new(-d.y, d.x) / d.hypot();
+        let mut offset = n.dot(Vec2::new(tx, ty));
+        if !singular {
+            let linear = craft_geom::Affine::new([xx, xy, yx, yy, 0.0, 0.0]);
+            offset += n.dot((linear * self.point_at(0.0)).to_vec2());
+        }
+        let (vertical, pos, angle) = line_along((n * offset).to_point(), d)?;
+        Some(Self { angle, ..Self::new(vertical, pos) })
+    }
+
     /// Moved by `d` (a vertical guide across, a horizontal one down, an angled one square to its
     /// line).
     pub fn moved(&self, d: Vec2) -> Self {
@@ -120,8 +161,17 @@ pub(crate) fn direction(vertical: bool, angle: f64) -> Vec2 {
     if vertical {
         return Vec2::new(0.0, 1.0);
     }
-    let a = slant(vertical, angle).unwrap_or(0.0).to_radians();
-    if a == 0.0 { Vec2::new(1.0, 0.0) } else { Vec2::new(a.cos(), -a.sin()) }
+    let angle = slant(vertical, angle).unwrap_or(0.0);
+    match angle % 360.0 {
+        0.0 => Vec2::new(1.0, 0.0),
+        90.0 | -270.0 => Vec2::new(0.0, -1.0),
+        180.0 | -180.0 => Vec2::new(-1.0, 0.0),
+        270.0 | -90.0 => Vec2::new(0.0, 1.0),
+        _ => {
+            let a = angle.to_radians();
+            Vec2::new(a.cos(), -a.sin())
+        }
+    }
 }
 
 /// The unit normal of a guide with these fields ([`Guide::normal`]).
@@ -140,24 +190,30 @@ pub(crate) fn line_through(a: Point, b: Point) -> Option<(bool, f64, f64)> {
     if !(a.is_finite() && b.is_finite()) {
         return None;
     }
-    let distance = a.distance(b);
-    if distance == 0.0 || !distance.is_finite() {
+    line_along(a.midpoint(b), b - a)
+}
+
+/// The ruler guide line through `p` that runs in direction `d`, as [`line_through`] gives it for two points `d` apart
+/// with `p` halfway between them. A zero or nonfinite direction, or a nonfinite `p`, gives None.
+fn line_along(p: Point, d: Vec2) -> Option<(bool, f64, f64)> {
+    let length = d.hypot();
+    if !p.is_finite() || length == 0.0 || !length.is_finite() {
         return None;
     }
-    let tol = 1e-9 * distance;
-    if (a.x - b.x).abs() <= tol {
-        return Some((true, (a.x + b.x) / 2.0, 0.0));
+    let tol = 1e-9 * length;
+    if d.x.abs() <= tol {
+        return Some((true, p.x, 0.0));
     }
-    if (a.y - b.y).abs() <= tol {
-        return Some((false, (a.y + b.y) / 2.0, 0.0));
+    if d.y.abs() <= tol {
+        return Some((false, p.y, 0.0));
     }
-    let mut angle = (a.y - b.y).atan2(b.x - a.x).to_degrees();
+    let mut angle = (-d.y).atan2(d.x).to_degrees();
     if angle > 90.0 {
         angle -= 180.0;
     } else if angle <= -90.0 {
         angle += 180.0;
     }
-    let pos = normal(false, angle).dot(a.midpoint(b).to_vec2());
+    let pos = normal(false, angle).dot(p.to_vec2());
     pos.is_finite().then_some((false, pos, angle))
 }
 

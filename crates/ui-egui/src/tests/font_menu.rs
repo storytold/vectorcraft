@@ -266,12 +266,53 @@ fn a_preview_left_open_by_a_menu_that_is_gone_is_undone() {
     let steps = app.session.active().unwrap().history.undo.len();
     apply_preview(&mut app, owner(), Preview::Shows("Source Serif 4".into()), None);
     assert!(app.session.in_interaction());
-    let previewer = app.font_preview_owner.expect("the app records who previews");
+    let previewer = app.font_preview_owner.expect("the app records who previews").widget;
     end_previews(&mut app, &[previewer]);
     assert!(!app.session.in_interaction(), "the picker is gone: the preview is undone");
     assert_eq!((font_of(&app, id).as_str(), app.session.active().unwrap().history.undo.len()), ("Inter", steps));
     // With nothing previewed it does nothing.
     end_previews(&mut app, &[previewer]);
+    assert_eq!(app.session.active().unwrap().history.undo.len(), steps);
+}
+
+#[test]
+fn picker_events_leave_a_preview_that_replaced_a_font_hover_open() {
+    for event in ["leave row", "remove picker", "hover another row"] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let id = selected_inter(&mut app);
+        let picker = owner();
+        apply_preview(&mut app, picker, Preview::Shows("Source Serif 4".into()), None);
+        assert_eq!(font_of(&app, id), "Source Serif 4");
+        app.session.preview("text.setRangeStyle", &json!({"id": id, "font": "Source Sans 3"})).unwrap();
+        assert_eq!(font_of(&app, id), "Source Sans 3");
+
+        match event {
+            "leave row" => apply_preview(&mut app, picker, Preview::Ended, None),
+            "remove picker" => end_previews(&mut app, &[picker]),
+            _ => apply_preview(&mut app, picker, Preview::Shows("Source Serif 4".into()), None),
+        }
+        assert!(app.session.in_interaction(), "{event}: the replacement interaction is still open");
+        assert_eq!(font_of(&app, id), "Source Sans 3", "{event}: the replacement is still visible");
+        assert!(app.font_preview_owner.is_none(), "{event}: the stale picker is released");
+        app.session.cancel_interaction().unwrap();
+        assert_eq!(font_of(&app, id), "Inter");
+    }
+}
+
+#[test]
+fn leaving_a_row_closes_the_interaction_after_a_failed_font_hover() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let id = selected_inter(&mut app);
+    let picker = owner();
+    let steps = app.session.active().unwrap().history.undo.len();
+    apply_preview(&mut app, picker, Preview::Shows("Source Serif 4".into()), None);
+    assert_eq!(font_of(&app, id), "Source Serif 4");
+
+    crate::font_menu::apply_style_preview(&mut app, picker, Preview::Shows(json!({})));
+    assert!(app.ui.status.contains("nothing to change"));
+    assert_eq!(font_of(&app, id), "Inter", "the failed row restores the starting font");
+    apply_preview(&mut app, picker, Preview::Ended, None);
+    assert!(!app.session.in_interaction(), "the picker still owns the empty interaction");
     assert_eq!(app.session.active().unwrap().history.undo.len(), steps);
 }
 

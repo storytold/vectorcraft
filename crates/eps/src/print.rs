@@ -217,6 +217,18 @@ fn sheet(p: &PrintPage, job: &PrintJob, fonts: Option<&RefCell<FontJob>>) -> Res
 /// Write the sheets `pages` in `order` (indices into `pages`; copies repeat them) as one
 /// PostScript file of `order.len()` pages. Each sheet is drawn once and repeated for its copies.
 pub fn print(pages: &[PrintPage], order: &[usize], job: &PrintJob) -> Result<EpsOutput, String> {
+    use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
+
+    let (out, fallback) = with_lobe_fallback(|| print_inner(pages, order, job));
+    let mut out = out?;
+    if fallback {
+        out.warnings.push(STROKE_OUTLINE_LOBES.into());
+    }
+    Ok(out)
+}
+
+/// Write the PostScript print job and collect its warnings.
+fn print_inner(pages: &[PrintPage], order: &[usize], job: &PrintJob) -> Result<EpsOutput, String> {
     if order.is_empty() {
         return Err("nothing to print".into());
     }
@@ -239,6 +251,7 @@ pub fn print(pages: &[PrintPage], order: &[usize], job: &PrintJob) -> Result<Eps
             drawn.push(String::new());
             continue;
         }
+        vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
         let (s, found) = sheet(p, job, fonts.as_ref())?;
         for (face, gids) in used_glyphs(&found) {
             used.entry(face).or_default().extend(gids);
@@ -257,7 +270,9 @@ pub fn print(pages: &[PrintPage], order: &[usize], job: &PrintJob) -> Result<Eps
             }
         }
         drawn.push(s);
+        vectorcraft_doc::cancel::progress_step("Drawing PostScript sheets");
     }
+    vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
     // A Complete job defines every glyph of each face it shows once, before the first page.
     let (mut setup, mut setting_notes, mut resources) = (String::new(), vec![], vec![]);
     if let Some(f) = &fonts {
@@ -312,11 +327,13 @@ pub fn print(pages: &[PrintPage], order: &[usize], job: &PrintJob) -> Result<Eps
     let mut out = Vec::with_capacity(size + s.len() + 64 * order.len());
     out.extend_from_slice(s.as_bytes());
     for (n, i) in order.iter().enumerate() {
+        vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
         let page = drawn.get(*i).ok_or("a page out of range")?;
         out.extend_from_slice(format!("%%Page: {0} {0}\n", n + 1).as_bytes());
         out.extend_from_slice(page);
     }
     out.extend_from_slice(b"%%Trailer\n%%EOF\n");
+    vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
     Ok(EpsOutput { bytes: out, warnings, setting_notes })
 }
 

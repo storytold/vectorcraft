@@ -10,15 +10,16 @@ use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData};
 use serde_json::{Value, json};
-use vectorcraft_doc::appearance::SharedStack;
+use vectorcraft_doc::appearance::{MAX_ALIGNED, SharedStack, align};
 use vectorcraft_doc::{Document, Effect, Node, NodeKind, StrokeLayer};
 use vectorcraft_render::effects;
 
 use super::appearance::{
-    ItemTarget, aligned, appearance_targets, design_reference, edit_targets, index_param, item_indices, item_target, item_target_at, reference_of,
-    with_reference,
+    ItemTarget, aligned, aligned_effect_reference, appearance_targets, design_reference, edit_targets, index_param, item_indices, item_target,
+    item_target_at, reference_of, with_reference,
 };
 use super::expand::has_seeded;
+use super::pathops::with_trim_param;
 use super::rasterfx;
 use super::{CommandSpec, EngineError, NodeId, Result, Session, always, bad, check_switches, cmd, fileio, has_doc, str_param, switch_or};
 
@@ -53,7 +54,7 @@ fn effect_specs() -> Vec<CommandSpec> {
             "Apply Effect",
             [],
             None,
-            "{effect: id (see effect.list, e.g. \"stylize.dropShadow\", \"distort.roughen\", \"warp.arc\", or \"plugin.<id>\" for an installed effect plug-in), params?: {…} (missing keys take the dialog defaults), item?: appearance item index|null (apply to that fill/stroke only; omitted: the Appearance panel's active item, else the whole object), ids?|id?: [..] (layers too), target?: \"object\"|\"contents\" (contents: the objects inside groups and layers), aligned?: bool (item is a row of the first target's stack: each other target gets the effect on its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, a row of the art's stack: docs/mcp.md), savedBevel?: [[x, y]…] (with params bevel {custom: name}: the custom bevel's points, used in place of the bevels file's; the journal records them so a replay draws the same bevel after the file changes)} append a live effect to each selected object's appearance (a group's or layer's apply to its members as one piece: one combined shadow; a Pathfinder effect, which combines a group's contents, groups several loose selected objects first, in the same undo step); the art of a graph design in a graph series is left out, and objects that are all such art are an error (docs/mcp.md) → {ids, index, item, grouped?}",
+            "{effect: id (see effect.list, e.g. \"stylize.dropShadow\", \"distort.roughen\", \"warp.arc\", or \"plugin.<id>\" for an installed effect plug-in), params?: {…} (missing keys take the dialog defaults), item?: appearance item index|null (apply to that fill/stroke only; omitted: the Appearance panel's active item, else the whole object), ids?|id?: [..] (layers too), target?: \"object\"|\"contents\" (contents: the objects inside groups and layers), aligned?: bool (item is a row of the stack of the first of ids, else of the first selected object's reference stack (see docs/mcp.md for compound members and Contents edits): each other target gets the effect on its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, a row of the art's stack: docs/mcp.md), savedBevel?: [[x, y]…] (with params bevel {custom: name}: the custom bevel's points, used in place of the bevels file's; the journal records them so a replay draws the same bevel after the file changes)} append a live effect to each selected object's appearance (a group's or layer's apply to its members as one piece: one combined shadow; a Pathfinder effect, which combines a group's contents, groups several loose selected objects first, in the same undo step); the art of a graph design in a graph series is left out, and objects that are all such art are an error (docs/mcp.md) → {ids (the object that item and index describe comes first), index, item, grouped?}",
             has_doc,
             apply
         ),
@@ -71,7 +72,7 @@ fn effect_specs() -> Vec<CommandSpec> {
             "Remove Effect",
             [],
             None,
-            "{index: int (position in the effect list), indices?: [int] (several positions in the same list instead of index, removed in one undo step; every one must exist), item?: appearance item index|null (that fill/stroke's effects; omitted: the active item, else the object's), ids?|id?: [..], target?: \"object\"|\"contents\", aligned?: bool (index and item are rows of the first target's stack: each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} → {ids}",
+            "{index: int (position in the effect list), indices?: [int] (several positions in the same list instead of index, removed in one undo step; every one must exist), item?: appearance item index|null (that fill/stroke's effects; omitted: the active item, else the object's), ids?|id?: [..], target?: \"object\"|\"contents\", aligned?: bool (index and item are rows of the stack of the first of ids, else of the first selected object's reference stack (see docs/mcp.md for compound members and Contents edits): each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} → {ids}",
             has_doc,
             remove
         ),
@@ -80,7 +81,7 @@ fn effect_specs() -> Vec<CommandSpec> {
             "Effect Options",
             [],
             None,
-            "{index: int, params?: {…} (merged into the current parameters; without a type, style or visibility setting, validated 3D values equal to their current values including defaults change nothing and add no undo step), warpStyle?: string (an existing Warp style suffix, e.g. arc or flag; changes only an applied Warp in place; params are checked against the new style), threeDType?: plane|extrude|revolve|inflate (the 3D and Materials panel's object type: changes only an applied 3D effect in place into Rotate, Extrude & Bevel, Revolve or Inflate; the settings the new effect also takes keep their values, rotation angles wrapped into -180..180 outside Revolve, and the others start at its defaults; params then merge into the new effect's; the type the effect already has, with nothing else given, changes nothing and records no undo step), visible?: bool (any other value but null is refused, when a step plays too), item?: appearance item index|null (as effect.remove), ids?|id?: [..], target?: \"object\"|\"contents\", aligned?: bool (index and item are rows of the first target's stack: each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md), savedBevel?: [[x, y]…] (as effect.apply)} → {ids}",
+            "{index: int, params?: {…} (merged into the current parameters; without a type, style or visibility setting, validated 3D values equal to their current values including defaults change nothing and add no undo step), warpStyle?: string (an existing Warp style suffix, e.g. arc or flag; changes only an applied Warp in place; params are checked against the new style), threeDType?: plane|extrude|revolve|inflate (the 3D and Materials panel's object type: changes only an applied 3D effect in place into Rotate, Extrude & Bevel, Revolve or Inflate; the settings the new effect also takes keep their values, rotation angles wrapped into -180..180 outside Revolve, and the others start at its defaults; params then merge into the new effect's; the type the effect already has, with nothing else given, changes nothing and records no undo step), visible?: bool (any other value but null is refused, when a step plays too), item?: appearance item index|null (as effect.remove), itemFallback?: bool (for a captured active row with aligned and named targets: use the same row index when no equal row exists), ids?|id?: [..], target?: \"object\"|\"contents\", aligned?: bool (index and item are rows of the stack of the first of ids, else of the first selected object's reference stack (see docs/mcp.md for compound members and Contents edits): each other target edits its equal effect or, for ordinary object effects, the same effect ID at the same index if it fits the stacking order; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md), savedBevel?: [[x, y]…] (as effect.apply)} → {ids}",
             has_doc,
             set_params
         ),
@@ -89,7 +90,7 @@ fn effect_specs() -> Vec<CommandSpec> {
             "3D Lighting Preset",
             [],
             None,
-            "{index: int, preset: standard|diffuse|topLeft|right, item?: appearance item index|null (omitted: the active item, else the object's), ids?|id?: [..], target?: object|contents, aligned?: bool (index and item are rows of the first target's stack: each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} replace an applied 3D effect's light rig and ambient with an original lighting preset; preserve shading, geometry and view; all targets must have a 3D effect at index other than Extrude & Bevel (Classic), Revolve (Classic) or Rotate (Classic), which have no lighting presets; one undo step → {ids}",
+            "{index: int, preset: standard|diffuse|topLeft|right, item?: appearance item index|null (omitted: the active item, else the object's), ids?|id?: [..], target?: object|contents, aligned?: bool (index and item are rows of the stack of the first of ids, else of the first selected object's reference stack (see docs/mcp.md for compound members and Contents edits): each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} replace an applied 3D effect's light rig and ambient with an original lighting preset; preserve shading, geometry and view; every target must resolve to a 3D effect (the one at index, or with aligned the one matching the reference's), otherwise nothing changes; that effect must be one other than Extrude & Bevel (Classic), Revolve (Classic) or Rotate (Classic), which have no lighting presets; one undo step → {ids}",
             has_doc,
             lighting_preset
         ),
@@ -98,7 +99,7 @@ fn effect_specs() -> Vec<CommandSpec> {
             "Expand Appearance",
             ["Object"],
             None,
-            "{ids?|id?: [..], target?} turn each object's appearance into objects: every fill and stroke becomes an object of its own (a stroke stays a stroke, with its weight, dashes, arrowheads and width profile, on its own copy of the path, which object.expand or object.path.outlineStroke outline; brushed strokes become their brush art) grouped in paint order under the object's id and transparency, geometry effects are baked, raster effects become an embedded image (shadows and outer glows below the art, those of a path's, group's or layer's upper fill or stroke over the art it paints on; blur, feather and inner glow replace it; an object whose only raster effect is its own Rasterize becomes the image object.rasterize makes with the effect's options), type with effects or fills of its own is outlined; Crop Marks become a group of the object and its marks; Vector Halftone (addon.color.halftone) becomes a group of its dot paths, one per ink; a group's or layer's own fills and strokes become objects among its members, which are expanded too; a symbol instance whose topmost fill or stroke is visible, has an opacity above 0 and has a geometry or raster effect becomes a group of its art, that fill's effects reshaping the art's filled shapes and that stroke's effects reshaping its stroked shapes, as the canvas draws them, its raster effects an image as for other objects; a symbol instance in that art whose topmost fill or stroke has such an effect (its own or one the outer instance passes on) becomes its art and image in turn. An outlined frame of threaded text leaves its thread with the text it shows, and a frame kept as type in a group stays in its thread. A dimension whose art it changes becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines and label stay as they are, and if the new art no longer fits its link it stays where it was, no longer linked. Hidden fills, strokes and effects are dropped. One expansion makes at most 1,024 images of raster effects, 256 megapixels in all (VectorCraft's own limits): an object or symbol instance whose image would go past them stays as it is, with its effects, and when nothing else expands that is an error. In Safe Mode, an object with a visible plug-in effect (in it, or in a symbol it places, a visible plain instance outside template layers in a group or layer whose raster effect makes an image of it included) is an error and nothing changes. Enabled when a selected or targeted object's appearance isn't basic (`ids` then pick which objects) → {ids, warning? (an image in the art couldn't be decoded, as object.rasterize says; or raster effects were left past the limits), rasterLeft? (how many objects were left so)}",
+            "{ids?|id?: [..], target?, trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} turn each object's appearance into objects: every fill and stroke becomes an object of its own (a stroke stays a stroke, with its weight, dashes, arrowheads and width profile, on its own copy of the path, which object.expand or object.path.outlineStroke outline; brushed strokes become their brush art) grouped in paint order under the object's id and transparency, geometry effects are baked, raster effects become an embedded image (shadows and outer glows below the art, those of a path's, group's or layer's upper fill or stroke over the art it paints on; blur, feather and inner glow replace it; an object whose only raster effect is its own Rasterize becomes the image object.rasterize makes with the effect's options), type with effects or fills of its own is outlined; Crop Marks become a group of the object and its marks; Vector Halftone (addon.color.halftone) becomes a group of its dot paths, one per ink; a group's or layer's own fills and strokes become objects among its members, which are expanded too; a symbol instance whose topmost fill or stroke is visible, has an opacity above 0 and has a geometry or raster effect becomes a group of its art, that fill's effects reshaping the art's filled shapes and that stroke's effects reshaping its stroked shapes, as the canvas draws them, its raster effects an image as for other objects; a symbol instance in that art whose topmost fill or stroke has such an effect (its own or one the outer instance passes on) becomes its art and image in turn. An outlined frame of threaded text leaves its thread with the text it shows, and a frame kept as type in a group stays in its thread. A dimension whose art it changes becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines and label stay as they are, and if the new art no longer fits its link it stays where it was, no longer linked. Hidden fills, strokes and effects are dropped. One expansion makes at most 1,024 images of raster effects, 256 megapixels in all (VectorCraft's own limits): an object or symbol instance whose image would go past them stays as it is, with its effects, and when nothing else expands that is an error. In Safe Mode, an object with a visible plug-in effect (in it, or in a symbol it places, a visible plain instance outside template layers in a group or layer whose raster effect makes an image of it included) is an error and nothing changes. Enabled when a selected or targeted object's appearance isn't basic (`ids` then pick which objects) → {ids, warning?: a stroke outline was too complex to trim or an image in the art couldn't be decoded, as object.rasterize says, or raster effects were left past the limits, rasterLeft? (how many objects were left so)}",
             can_expand,
             expand_appearance
         ),
@@ -107,7 +108,7 @@ fn effect_specs() -> Vec<CommandSpec> {
             "Duplicate Effect",
             [],
             None,
-            "{index: int, indices?: [int] (several positions in the same list instead of index; every one must exist), item?: appearance item index|null (as effect.remove), ids?|id?: [..], target?: \"object\"|\"contents\", aligned?: bool (index and item are rows of the first target's stack: each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} insert a copy of each effect right after it, in one undo step → {ids}",
+            "{index: int, indices?: [int] (several positions in the same list instead of index; every one must exist), item?: appearance item index|null (as effect.remove), ids?|id?: [..], target?: \"object\"|\"contents\", aligned?: bool (index and item are rows of the stack of the first of ids, else of the first selected object's reference stack (see docs/mcp.md for compound members and Contents edits): each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} insert a copy of each effect right after it, in one undo step → {ids}",
             has_doc,
             duplicate
         ),
@@ -116,7 +117,7 @@ fn effect_specs() -> Vec<CommandSpec> {
             "Move Effect",
             [],
             None,
-            "{from: int|[int] (position in the source list; a list moves several effects of that list, which keep their order and land together), to: int (the position of the (first) moved effect in the destination list afterwards), fromItem?: appearance item index|null (the source list: that fill/stroke's effects, null the object's; omitted: the active item, else the object's), toItem?: item index|null (the destination list; default: the source list), copy?: bool (copy instead of move, as Alt-dragging the row), ids?|id?: [..], target?: \"object\"|\"contents\", aligned?: bool (different appearances allow only a reorder within the same shared fill or stroke, or within identical object effect lists; a graph design's art given first still requires equal appearances)} reorder an effect or move it between the object and its fills/strokes, as one undo step → {ids, index, item}",
+            "{from: int|[int] (position in the source list; a list moves several effects of that list, which keep their order and land together), to: int (the position of the (first) moved effect in the destination list afterwards), fromItem?: appearance item index|null (the source list: that fill/stroke's effects, null the object's; omitted: the active item, else the object's), toItem?: item index|null (the destination list; default: the source list), copy?: bool (copy instead of move, as Alt-dragging the row), ids?|id?: [..], target?: \"object\"|\"contents\", aligned?: bool (different appearances allow only a reorder within the same shared fill or stroke, or within identical object effect lists; a graph design's art given first still requires equal appearances)} reorder an effect or move it between the object and its fills/strokes, as one undo step → {ids (the object that item and index describe comes first), index, item}",
             has_doc,
             move_effect
         ),
@@ -302,51 +303,151 @@ fn ids_json(ids: &[NodeId]) -> Value {
     json!(ids.iter().map(|i| i.0).collect::<Vec<_>>())
 }
 
-/// One undo step (`label`) running `f` on the effect list `item` addresses on each target (an
-/// appearance item's own effects, or the object's). Errors with `none` when `f` changed no object;
-/// returns the changed ids.
-/// Each target of an effect edit aimed at `item` and effect `index`: the object, the item whose
-/// effects it edits (`None`: the object's own) and the effect's index there. With `aligned` (see
-/// [`ItemTarget::per_target`]) `item` and `index` are the first target's, and each other target
-/// edits its equal item, or its equal object-level effect, each target matched on its own whatever
-/// the other targets have; in a target without them, `item` and `index` stand for themselves. When the first object
-/// given is the art of a graph design in a series ([`design_reference`]), which is left out, they are rows of its stack,
-/// and a target without them is left out.
-pub(crate) fn effect_targets(s: &Session, p: &Value, item: ItemTarget, index: usize, cmd: &str) -> Result<Vec<(NodeId, Option<usize>, usize)>> {
-    let roots = edit_targets(s, p, cmd)?;
-    let of = reference_of(s, p, item, cmd)?;
-    let d = &s.doc()?.doc;
-    let per = item.per_target_of(s, of, &roots);
-    let first = of.or_else(|| roots.first().copied()).and_then(|f| d.node(f));
-    // Whether `item` names an item in the stack it is a row of (else the edit is object-level there).
-    let anchor = match of {
-        Some(of) => d.node(of),
-        None => roots.get(item.anchor(s, &roots)).and_then(|a| d.node(*a)),
-    };
-    let anchor_level = anchor.map(|a| item.effects_item(&a.appearance, cmd)).transpose()?.flatten();
-    let aligned = aligned(p, cmd)?;
-    let mut out = Vec::with_capacity(roots.len());
-    for (id, item) in roots.iter().zip(per) {
-        let (Some(item), Some(n)) = (item, d.node(*id)) else { continue };
-        let at = item.effects_item(&n.appearance, cmd)?;
-        // An object-level effect this target shares with the first is where it is in this target.
-        let index = match (first.filter(|_| aligned), at, anchor_level) {
-            (Some(f), None, None) => match SharedStack::of(&[&*f.appearance, &*n.appearance]).effect_in(index, 1) {
-                Some(i) => i,
-                None if of.is_some() && index != APPENDED => continue,
-                None => index,
-            },
-            _ => index,
-        };
-        out.push((*id, at, index));
-    }
-    Ok(out)
+/// Put the object whose effect list the reply indexes first in its `ids`.
+fn effect_reply(ids: &[NodeId], anchor: usize, item: Option<usize>, index: Option<usize>) -> Value {
+    let mut ids: Vec<_> = ids.iter().map(|id| id.0).collect();
+    ids.swap(0, anchor);
+    json!({ "ids": ids, "index": index, "item": item })
 }
 
-/// The effect index `effect.apply` gives [`effect_targets`] for the effect it appends, which names no effect the targets
-/// have.
-const APPENDED: usize = usize::MAX;
+/// An object's resolved effect position: the object, the appearance row (None for object
+/// effects), and the position in that list.
+type EffectTarget = (NodeId, Option<usize>, usize);
 
+pub(crate) fn effect_targets(s: &Session, p: &Value, item: ItemTarget, index: Option<usize>, cmd: &str) -> Result<Vec<EffectTarget>> {
+    Ok(resolve_effect_targets(s, p, item, index.as_slice(), cmd, None)?
+        .into_iter()
+        .filter_map(|t| Some((t.id, t.item, *t.indices.first()?)))
+        .collect())
+}
+
+struct EffectTargetList {
+    id: NodeId,
+    item: Option<usize>,
+    indices: Vec<usize>,
+}
+
+/// Resolve each object's row and its effect alignment once. An empty request resolves the list
+/// for appending. An explicit aligned row must match, while an active row may use the same index.
+/// A multi-index edit passes the error to use if any index has no target.
+fn resolve_effect_targets(
+    s: &Session,
+    p: &Value,
+    item: ItemTarget,
+    indices: &[usize],
+    cmd: &str,
+    missing: Option<&str>,
+) -> Result<Vec<EffectTargetList>> {
+    let mut roots = edit_targets(s, p, cmd)?;
+    if missing.is_some() {
+        let mut seen = HashSet::new();
+        roots.retain(|id| seen.insert(*id));
+    }
+    let append = indices.is_empty();
+    let of = if append { reference_of(s, p, &roots, item, cmd)? } else { aligned_effect_reference(s, p, &roots, item, cmd)? };
+    let d = &s.doc()?.doc;
+    let anchor = of.or_else(|| roots.get(item.effect_anchor(s, p, &roots)).copied()).and_then(|id| d.node(id));
+    let anchor_level = anchor.map(|a| item.effect_anchor_item(&a.appearance, cmd)).transpose()?.flatten();
+    let aligned = aligned(p, cmd)?;
+    if aligned {
+        for &index in indices {
+            check_effect_index(anchor, anchor_level, index, cmd)?;
+        }
+    }
+    let requested = if append { &[0][..] } else { indices };
+    let mut covered = vec![false; requested.len()];
+    let mut out = Vec::with_capacity(roots.len());
+    let parameter_edit = matches!(cmd, "effect.setParams" | "effect.lightingPreset");
+    let positional =
+        if of.is_none() && parameter_edit && (anchor_level.is_none() || item.captured_active()) { indices.first().copied() } else { None };
+    for (id, item) in roots.iter().zip(item.each_target_of(s, of, &roots)) {
+        let (Some(item), Some(n)) = (item, d.node(*id)) else { continue };
+        let at = item.effects_item(&n.appearance, cmd)?;
+        let matches =
+            anchor.filter(|f| aligned && !append && f.id != *id).and_then(|first| effect_index_mapping(first, anchor_level, n, at, positional));
+        let mut first_match = None;
+        let mut positions = Vec::new();
+        for (pos, (&index, covered)) in requested.iter().zip(&mut covered).enumerate() {
+            let mapped = matches.as_ref().map_or(Some(index), |map| map.get(index).copied().flatten());
+            if let Some(index) = mapped {
+                first_match.get_or_insert(pos);
+                *covered = true;
+                positions.push(index);
+            }
+        }
+        if let Some(first) = first_match {
+            out.push((first, EffectTargetList { id: *id, item: at, indices: positions }));
+        }
+    }
+    if let Some(none) = missing
+        && covered.contains(&false)
+    {
+        return Err(EngineError::Other(none.into()));
+    }
+    if cmd == "effect.lightingPreset" && out.len() != roots.len() {
+        return Err(bad(cmd, "every target needs a matching 3D effect"));
+    }
+    // Preserve reply order: first by the requested effect each object matches, then by root order.
+    out.sort_by_key(|(first, _)| *first);
+    Ok(out.into_iter().map(|(_, target)| target).collect())
+}
+
+#[cfg(test)]
+thread_local! {
+    static EFFECT_LISTS_MATCHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn effect_lists_matched() -> u64 {
+    EFFECT_LISTS_MATCHED.get()
+}
+
+/// Match effects in stacking order within the resolved lists. None means the lists use the
+/// same indices because the rows already match. An empty mapping shares no effects.
+fn effect_index_mapping(
+    first: &Node,
+    first_at: Option<usize>,
+    other: &Node,
+    other_at: Option<usize>,
+    positional: Option<usize>,
+) -> Option<Vec<Option<usize>>> {
+    match (first_at, other_at) {
+        (Some(a), Some(b)) if first.appearance.items.get(a) == other.appearance.items.get(b) => return None,
+        (Some(_), None) | (None, Some(_)) => return Some(vec![]),
+        _ => {}
+    }
+    let (Some(first), Some(other)) = (first.appearance.effects_at(first_at), other.appearance.effects_at(other_at)) else {
+        return Some(vec![]);
+    };
+    if first.len() > MAX_ALIGNED || other.len() > MAX_ALIGNED {
+        return Some(vec![]);
+    }
+    #[cfg(test)]
+    EFFECT_LISTS_MATCHED.set(EFFECT_LISTS_MATCHED.get() + 1);
+    let mut matches = align(first, other, PartialEq::eq);
+    // A same-index ID match for a parameter edit must fit between the exact matches.
+    if let Some(index) = positional
+        && first.get(index).zip(other.get(index)).is_some_and(|(a, b)| a.id == b.id)
+        && let Some((before, [at, after @ ..])) = matches.split_at_mut_checked(index)
+        && at.is_none()
+        && before.iter().flatten().next_back().is_none_or(|&at| at < index)
+        && after.iter().flatten().next().is_none_or(|&at| index < at)
+    {
+        *at = Some(index);
+    }
+    Some(matches)
+}
+
+fn check_effect_index(anchor: Option<&Node>, at: Option<usize>, index: usize, cmd: &str) -> Result<()> {
+    if anchor.and_then(|n| n.appearance.effects_at(at)).is_none_or(|fx| index >= fx.len()) {
+        return Err(bad(cmd, format!("no effect at index {index}")));
+    }
+    Ok(())
+}
+
+/// One undo step (`label`) running `f` on the effect list `item` addresses on each target (an
+/// appearance item's own effects, or the object's). Errors with `none` when `f` changed no object.
+/// Returns the changed ids.
 #[allow(clippy::too_many_arguments)]
 fn edit_effects(
     s: &mut Session,
@@ -355,13 +456,24 @@ fn edit_effects(
     cmd: &str,
     label: &str,
     none: &str,
-    index: usize,
-    mut f: impl FnMut(&mut Vec<Effect>, usize) -> bool,
+    index: Option<usize>,
+    f: impl FnMut(&mut Vec<Effect>, usize) -> bool,
 ) -> Result<Vec<NodeId>> {
     let targets = effect_targets(s, p, item, index, cmd)?;
+    edit_effects_on(s, &targets, cmd, label, none, f)
+}
+
+fn edit_effects_on(
+    s: &mut Session,
+    targets: &[EffectTarget],
+    cmd: &str,
+    label: &str,
+    none: &str,
+    mut f: impl FnMut(&mut Vec<Effect>, usize) -> bool,
+) -> Result<Vec<NodeId>> {
     s.edit(label, |d, _| {
         let mut done = vec![];
-        for &(id, at, index) in &targets {
+        for &(id, at, index) in targets {
             let Some(n) = d.node_mut(id) else { continue };
             if n.appearance.effects_mut(at).is_some_and(|fx| f(fx, index)) {
                 check_revolve_count(n, cmd)?;
@@ -392,7 +504,8 @@ fn edit_effects_at(
 ) -> Result<Vec<NodeId>> {
     // With a graph design's art given first, the indices are effects of its list: one it doesn't have names no effect,
     // and the edit is refused as a whole, as it is in a list that lacks one of them.
-    if let Some(of) = reference_of(s, p, item, cmd)?
+    let roots = appearance_targets(s, p)?;
+    if let Some(of) = aligned_effect_reference(s, p, &roots, item, cmd)?
         && let Some(n) = s.doc()?.doc.node(of)
     {
         let ap = &n.appearance;
@@ -404,32 +517,14 @@ fn edit_effects_at(
             return Err(EngineError::Other(none.into()));
         }
     }
-    // Each target's list and the positions in it, in the order the targets first come up.
-    let mut targets: Vec<(NodeId, Option<usize>, Vec<usize>)> = vec![];
-    for &index in indices {
-        let found = effect_targets(s, p, item, index, cmd)?;
-        // An aligned effect of a design's art that no other object has is refused, as it is given alone.
-        if found.is_empty() {
-            return Err(EngineError::Other(none.into()));
-        }
-        for (id, at, i) in found {
-            match targets.iter_mut().find(|t| t.0 == id && t.1 == at) {
-                Some(t) => t.2.push(i),
-                None => targets.push((id, at, vec![i])),
-            }
-        }
-    }
-    for t in &mut targets {
-        t.2.sort_unstable();
-        t.2.dedup();
-    }
+    let targets = resolve_effect_targets(s, p, item, indices, cmd, Some(none))?;
     s.edit(label, |d, _| {
         let mut done = vec![];
-        for (id, at, idx) in &targets {
-            let Some(n) = d.node_mut(*id) else { continue };
-            if n.appearance.effects_mut(*at).is_some_and(|fx| f(fx, idx)) {
+        for target in &targets {
+            let Some(n) = d.node_mut(target.id) else { continue };
+            if n.appearance.effects_mut(target.item).is_some_and(|fx| f(fx, &target.indices)) {
                 check_revolve_count(n, cmd)?;
-                done.push(*id);
+                done.push(target.id);
             }
         }
         if done.is_empty() {
@@ -547,7 +642,7 @@ pub(crate) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     // The item as each target has it, read before the effect changes their rows: a row of a graph design's art, which is
     // left out of the targets, is the row equal to it there, and a target without one is left out.
     let targets = edit_targets(s, p, C)?;
-    let of = reference_of(s, p, item, C)?;
+    let of = aligned_effect_reference(s, p, &targets, item, C)?;
     let per: Vec<(NodeId, Option<ItemTarget>)> = targets.iter().copied().zip(item.per_target_of(s, of, &targets)).collect();
     if effects::is_three_d(id) {
         for &(target, at) in &per {
@@ -571,14 +666,15 @@ pub(crate) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let ids = s.edit_effect(id, |s| {
-        edit_effects(s, p, item, C, &label, "Apply Effect: select objects", APPENDED, |fx, _| {
+        edit_effects(s, p, item, C, &label, "Apply Effect: select objects", None, |fx, _| {
             fx.push(effect.clone());
             true
         })
     })?;
     // The item the effect landed on in the object whose row the item is (the first selected object
-    // for the active item, which applies where it fits), and the effect's index in that object.
-    let k = item.anchor(s, &ids);
+    // for the active item, which applies where it fits), and the effect's index in that object, as a
+    // later aligned command reads it.
+    let k = item.effect_anchor(s, p, &ids);
     let first = ids.get(k).and_then(|id| s.doc().ok()?.doc.node(*id));
     let at = match of {
         Some(_) => ids.get(k).and_then(|id| per.iter().find(|(t, _)| t == id)).and_then(|(_, at)| *at).unwrap_or(item),
@@ -586,7 +682,7 @@ pub(crate) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let landed = first.and_then(|n| at.effects_item(&n.appearance, C).ok().flatten());
     let index = first.and_then(|n| n.appearance.effects_at(landed)).map_or(0, |fx| fx.len().saturating_sub(1));
-    with_render_warning(s, &ids, json!({ "ids": ids_json(&ids), "index": index, "item": landed }))
+    with_render_warning(s, &ids, effect_reply(&ids, k, landed, Some(index)))
 }
 
 /// The selected objects a Pathfinder effect should group before it applies: it combines the
@@ -702,7 +798,7 @@ impl Session {
     pub fn can_reorder_selected_effects(&self) -> bool {
         let Ok(st) = self.doc() else { return false };
         let Ok(roots) = edit_targets(self, &Value::Null, "effect.move") else { return false };
-        let selected: HashSet<_> = st.selection.subjects().iter().copied().collect();
+        let selected: HashSet<_> = st.selection.subjects().iter().filter_map(|id| self.appearance_subject(*id).map(|node| node.id)).collect();
         roots.len() == selected.len() && roots.iter().all(|id| selected.contains(id) && st.doc.is_editable(*id))
     }
 }
@@ -741,10 +837,18 @@ fn move_effect(s: &mut Session, p: &Value) -> Result<Value> {
     let dst = if p.get("toItem").is_some() { item_target_at(s, p, "toItem", C)? } else { src };
     let copy = switch_or(p, "copy", false, C)?;
     let roots = edit_targets(s, p, C)?;
-    let reference = design_reference(s, p, C)?;
+    let reference = design_reference(s, p, &roots, C)?;
     let d = &s.doc()?.doc;
-    let slots = if aligned(p, C)? && super::appearance::appearances_differ(d, &with_reference(reference, &roots)) {
-        // An omitted item and a numbered item can use different anchors and still name the same row.
+    let aligned = aligned(p, C)?;
+    if aligned {
+        let anchor = reference.or_else(|| roots.get(src.effect_anchor(s, p, &roots)).copied()).and_then(|id| d.node(id));
+        let at = anchor.map(|n| src.effects_item(&n.appearance, C)).transpose()?.flatten();
+        for &index in &from {
+            check_effect_index(anchor, at, index, C)?;
+        }
+    }
+    let slots = if aligned && super::appearance::appearances_differ(d, &with_reference(reference, &roots)) {
+        // The source and the destination must name the same row in every object, whether given or the active one.
         let shared = (!copy && reference.is_none())
             .then(|| {
                 shared_reorder_slots(d, &roots, src, src.anchor(s, &roots))
@@ -782,11 +886,12 @@ fn move_effect(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Ok(done)
     })?;
-    // The reply names the object whose row the destination is: the first selected object for the
-    // active item (which need not paint first), as `effect.apply` does; the first target for an
-    // explicit `toItem` or the object's effects.
-    let (index, item) = landed.get(dst.anchor(s, &ids)).copied().unzip();
-    Ok(json!({ "ids": ids_json(&ids), "index": index, "item": item.flatten() }))
+    // The reply names the object whose row the destination is, as `effect.apply` does: the first
+    // selected object for the active item and for an aligned edit of the selection (which need not
+    // paint first), else the first target.
+    let anchor = dst.effect_anchor(s, p, &ids);
+    let (index, item) = landed.get(anchor).copied().unzip();
+    Ok(effect_reply(&ids, anchor, item.flatten(), index))
 }
 
 /// The ids of the effects `effect.setParams` with `p` edits, for the check of their parameters
@@ -796,13 +901,17 @@ pub(crate) fn set_params_effects(s: &Session, p: &Value) -> Vec<String> {
     let (Ok(index), Ok(item), Ok(st)) = (index_param(p, "index", C), item_target(s, p, C), s.doc()) else {
         return vec![];
     };
-    let Ok(targets) = effect_targets(s, p, item, index, C) else { return vec![] };
+    let Ok(targets) = effect_targets(s, p, item, Some(index), C) else { return vec![] };
     // A 3D effect whose type `threeDType` changes, and a Warp whose style `warpStyle` changes, take
     // the new effect's parameters.
     let kind = three_d_type(p, C).ok().flatten();
     let warp = p.get("warpStyle").and_then(Value::as_str).filter(|style| effects::WarpStyle::from_id(style).is_some());
+    edited_effect_ids(&st.doc, &targets, kind, warp)
+}
+
+fn edited_effect_ids(d: &vectorcraft_doc::Document, targets: &[EffectTarget], kind: Option<&str>, warp: Option<&str>) -> Vec<String> {
     let effect = |&(id, at, index): &(NodeId, Option<usize>, usize)| {
-        let id = &st.doc.node(id)?.appearance.effects_at(at)?.get(index)?.id;
+        let id = &d.node(id)?.appearance.effects_at(at)?.get(index)?.id;
         Some(edited_effect_id(id, kind, warp))
     };
     targets.iter().filter_map(effect).collect()
@@ -839,9 +948,9 @@ fn lighting_preset(s: &mut Session, p: &Value) -> Result<Value> {
         .ok_or_else(|| bad(C, "preset must be standard, diffuse, topLeft or right"))?;
     let index = index_param(p, "index", C)?;
     let item = item_target(s, p, C)?;
-    // Validate the whole selection before changing any object. An unrelated effect or
-    // a missing index must not leave just some objects with a new lighting rig.
-    for (id, slot, index) in effect_targets(s, p, item, index, C)? {
+    // Validate every resolved target before changing any object's lighting rig.
+    let targets = effect_targets(s, p, item, Some(index), C)?;
+    for &(id, slot, index) in &targets {
         let n = s.doc()?.doc.node(id).ok_or(EngineError::NoNode(id))?;
         let effect = n.appearance.effects_at(slot).and_then(|fx| fx.get(index));
         if !effect.is_some_and(|e| effects::is_three_d(&e.id)) {
@@ -857,7 +966,7 @@ fn lighting_preset(s: &mut Session, p: &Value) -> Result<Value> {
     let map = options.as_object_mut().ok_or_else(|| bad(C, "parameters must be an object"))?;
     map.remove("preset");
     map.insert("params".into(), patch);
-    set_params(s, &options)
+    set_params_on(s, &options, index, &targets)
 }
 
 /// `effect.setParams`: merges `params` into the effect at `index` of the targets' active item, and
@@ -867,6 +976,13 @@ fn lighting_preset(s: &mut Session, p: &Value) -> Result<Value> {
 pub(crate) fn set_params(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "effect.setParams";
     let index = index_param(p, "index", C)?;
+    let item = item_target(s, p, C)?;
+    let targets = effect_targets(s, p, item, Some(index), C)?;
+    set_params_on(s, p, index, &targets)
+}
+
+fn set_params_on(s: &mut Session, p: &Value, index: usize, targets: &[EffectTarget]) -> Result<Value> {
+    const C: &str = "effect.setParams";
     let mut params = p.get("params").cloned().unwrap_or(Value::Null);
     if !params.is_null() && !params.is_object() {
         return Err(bad(C, "`params` must be an object"));
@@ -881,8 +997,8 @@ pub(crate) fn set_params(s: &mut Session, p: &Value) -> Result<Value> {
         .transpose()?;
     check_switches(p, &["visible"], C)?;
     let visible = p.get("visible").and_then(Value::as_bool);
-    let item = item_target(s, p, C)?;
-    let edited = set_params_effects(s, p);
+    let warp_style = p.get("warpStyle").and_then(Value::as_str);
+    let edited = edited_effect_ids(&s.doc()?.doc, targets, kind, warp_style);
     for effect in &edited {
         super::params::check_effect_color(C, effect, &params)?;
         super::params::check_effect_channel(C, effect, &params)?;
@@ -897,7 +1013,6 @@ pub(crate) fn set_params(s: &mut Session, p: &Value) -> Result<Value> {
     if edited.iter().any(|e| bevel_effect(e)) || kind == Some(effects::EXTRUDE) {
         super::bevels::resolve_custom(s, p, &mut params, C)?;
     }
-    let targets = effect_targets(s, p, item, index, C)?;
     // The type each 3D effect already has, with nothing else to change, is no edit (and is not
     // checked again).
     let nothing_else = params.as_object().is_none_or(serde_json::Map::is_empty) && visible.is_none() && warp_id.is_none();
@@ -927,7 +1042,7 @@ pub(crate) fn set_params(s: &mut Session, p: &Value) -> Result<Value> {
     {
         params["name"] = json!(svg_filter_name(s, xml, C)?);
     }
-    for &(id, target, index) in &targets {
+    for &(id, target, index) in targets {
         let d = &s.doc()?.doc;
         let n = d.node(id).ok_or(EngineError::NoNode(id))?;
         let effect = n.appearance.effects_at(target).and_then(|fx| fx.get(index));
@@ -972,7 +1087,7 @@ pub(crate) fn set_params(s: &mut Session, p: &Value) -> Result<Value> {
     // preview names its step after it.
     let one = edited.first().filter(|e| edited.len() == targets.len() && edited.iter().all(|other| other == *e)).cloned().unwrap_or_default();
     let ids = s.edit_effect(&one, |s| {
-        edit_effects(s, p, item, C, "Effect Options", &format!("{C}: no effect at index {index}"), index, |fx, index| {
+        edit_effects_on(s, targets, C, "Effect Options", &format!("{C}: no effect at index {index}"), |fx, index| {
             let Some(e) = fx.get_mut(index) else { return false };
             if let Some(id) = &warp_id {
                 e.id.clone_from(id);
@@ -1119,7 +1234,11 @@ pub(crate) fn expandable_except(n: &Node, skip: &[NodeId]) -> bool {
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
             !n.appearance.items.is_empty() || !n.appearance.effects.is_empty() || children.iter().any(|c| expandable_except(c, skip))
         }
-        NodeKind::Text(_) => !n.appearance.items.is_empty() || !n.appearance.effects.is_empty(),
+        NodeKind::Text(_) => {
+            !n.appearance.items.is_empty()
+                || !n.appearance.effects.is_empty()
+                || n.type_path_shape().is_some_and(|frame| expandable_except(&frame, skip))
+        }
         NodeKind::Image(_) | NodeKind::SymbolInstance { .. } => {
             effects::has_item_geometry(n) || effects::has_instance_row_raster(n) || !n.appearance.effects.is_empty()
         }
@@ -1547,7 +1666,7 @@ fn holds_seeded(d: &Document, n: &Node) -> bool {
 /// of the expanded `n`, `n`'s first when its own does. The objects `skip` lists are not expanded.
 fn expanded_node(
     d: &mut Document,
-    mut n: Node,
+    n: Node,
     brushes: &[vectorcraft_brush::Brush],
     skip: &[NodeId],
     out: &mut Vec<Listed>,
@@ -1557,6 +1676,58 @@ fn expanded_node(
     if skip.contains(&id) || !expandable(&n) {
         return None;
     }
+    if let Some(group) = separate_expandable_type(&n) {
+        let before = out.len();
+        let images = has_seeded_frame(&group).then(|| d.images.keys().cloned().collect::<std::collections::HashSet<_>>());
+        let budget = (raster.images, raster.pixels);
+        let left = raster.left;
+        let mut group = expanded_node(d, group, brushes, skip, out, raster)?;
+        // A partially expanded frame cannot take a new id while it keeps an id-seeded effect.
+        if raster.left > left && has_seeded_frame(&group) {
+            out.truncate(before);
+            if let Some(keys) = images {
+                d.images.retain(|key, _| keys.contains(key));
+            }
+            (raster.images, raster.pixels) = budget;
+            return None;
+        }
+        // Export preparation shares the source id between the group, frame and text. Editable
+        // art needs distinct ids, after evaluation so random effects keep their original seeds.
+        fresh_ids_listed(d, &mut group, &mut std::collections::HashSet::new(), &mut out[before..]);
+        return Some(group);
+    }
+    expanded_art(d, n, brushes, skip, out, raster)
+}
+
+/// Include live frame effects when deciding whether partial expansion can renumber its owners.
+fn has_seeded_frame(n: &Node) -> bool {
+    let mut frame = false;
+    n.walk(&mut |n| {
+        frame |= n.type_path_shape().is_some_and(|shape| has_seeded(&shape)) || n.extras().mask.as_ref().is_some_and(|m| has_seeded_frame(&m.art));
+    });
+    has_seeded(n) || frame
+}
+
+/// Preserve clipping geometry before expanding a painted type frame into ordinary artwork.
+fn separate_expandable_type(n: &Node) -> Option<Node> {
+    if n.type_path_shape().is_some_and(|frame| expandable(&frame)) {
+        return n.separate_type_path();
+    }
+    let first = n.children()?.first()?;
+    first.type_path_shape().filter(expandable)?;
+    effects::separate_type_clip(n)
+}
+
+/// Expand an ordinary node after separating any expandable type-path appearance.
+fn expanded_art(
+    d: &mut Document,
+    mut n: Node,
+    brushes: &[vectorcraft_brush::Brush],
+    skip: &[NodeId],
+    out: &mut Vec<Listed>,
+    raster: &mut RasterBudget,
+) -> Option<Node> {
+    let id = n.id;
     // What `out` held before `n`: an object left by the raster budget lists nothing.
     let listed_before = out.len();
     // Colour adjustments: the colours inside become the adjusted ones (an embedded image a
@@ -1805,10 +1976,12 @@ fn holds_plugin_effect(d: &Document, n: &Node, in_art: bool, seen: &mut std::col
         })
 }
 
-/// Does `n` have a visible plug-in effect of its own, or on a visible fill or stroke?
+/// Does `n` or its drawable type path have a visible plug-in effect of its own, or on a visible fill or stroke?
 fn has_own_plugin_effect(n: &Node) -> bool {
     let plugin = |e: &Effect| e.visible && vectorcraft_plugins::effect::plugin_id(&e.id).is_some();
-    n.appearance.effects.iter().any(plugin) || n.appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(plugin))
+    n.appearance.effects.iter().any(plugin)
+        || n.appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(plugin))
+        || n.type_path_shape().is_some_and(|shape| has_own_plugin_effect(&shape))
 }
 
 /// Does a group or layer in `n` with a raster effect make an image of a visible plug-in effect
@@ -1850,7 +2023,15 @@ fn draws_plugin_effect(d: &Document, n: &Node, seen: &mut std::collections::Hash
 }
 
 fn expand_appearance(s: &mut Session, p: &Value) -> Result<Value> {
-    let roots = edit_targets(s, p, "effect.expandAppearance")?;
+    const C: &str = "effect.expandAppearance";
+    with_trim_param(s, p, C, |s| {
+        let roots = edit_targets(s, p, C)?;
+        expand_appearance_of(s, roots)
+    })
+}
+
+/// Bake the appearance of the target objects using the current trimming setting.
+fn expand_appearance_of(s: &mut Session, roots: Vec<NodeId>) -> Result<Value> {
     // In Safe Mode a plug-in effect draws nothing: expanding it would drop the effect and keep the
     // geometry it hasn't changed.
     if vectorcraft_plugins::safe_mode::active() {

@@ -19,8 +19,8 @@ use super::edit::{outermost, selected_roots};
 use super::pathops::{remove_each, separate};
 use super::swatch::{anchor, names_param};
 use super::{
-    CommandSpec, Result, Session, bad, check_numbers, cmd, color_param, find_command, has_doc, has_selection, named_ids, number_or, ok, str_param,
-    switch_or,
+    CommandSpec, Result, Session, appearance_owner, bad, check_numbers, cmd, color_param, find_command, has_doc, has_selection, named_ids, number_or,
+    ok, owns_members_appearance, str_param, switch_or,
 };
 use crate::EngineError;
 
@@ -38,11 +38,12 @@ mod dynamic;
 mod symbolism;
 mod symbols;
 
-pub(crate) use brushes::{apply_brush, brush_targets, frame_marker, stroke_paint};
+pub(crate) use brushes::{apply_brush, frame_marker, stroke_paint};
 use brushes::{
     brush_apply, brush_delete, brush_duplicate, brush_freehand, brush_get, brush_list, brush_move, brush_new, brush_object_options, brush_options,
     brush_place_art, brush_remove, brush_replace_art, brush_selection_art, brush_set_current, brush_unused, expand_brush,
 };
+pub use brushes::{brush_targets, drawn_brush};
 pub(crate) use dynamic::{edit_part, fit_parts, part_only, selected_part};
 use dynamic::{symbol_instance_reset, symbol_instance_select_part, symbol_instance_set_appearance};
 use symbolism::symbol_set_density;
@@ -98,7 +99,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Apply Brush",
             [],
             None,
-            "{name, ids?|id?} apply a brush to the strokes of the selected paths (adds a stroke if missing) and make it current; the brush settings of each path's top stroke (brush.objectOptions) are cleared, and clearing them is one undo step; when the brush is already current and applying it leaves every path as it was (its top stroke already has the brush, paint, a width above 0 and no settings of its own), nothing changes and no undo step is recorded → {ids}",
+            "{name, ids?|id?} apply a brush to the strokes of the selected paths, compound paths and compound shapes (adds a stroke if missing) and make it current; an object in a compound path or compound shape stands for the outermost compound it is in, which draws the stroke; the brush settings of each path's top stroke (brush.objectOptions) are cleared, and clearing them is one undo step; when the brush is already current and applying it leaves every path as it was (its top stroke already has the brush, paint, a width above 0 and no settings of its own), nothing changes and no undo step is recorded → {ids}",
             has_doc,
             brush_apply
         ),
@@ -107,7 +108,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove Brush Stroke",
             [],
             None,
-            "{ids?|id?} remove brushes from the selected strokes → {ids}",
+            "{ids?|id?} remove brushes from the selected strokes, of the objects brush.apply gives a brush → {ids}",
             has_selection,
             brush_remove
         ),
@@ -188,7 +189,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand Brush Strokes",
             [],
             None,
-            "{ids?|id?} replace brushed paths (in the selection) with groups of the brush art → {ids}",
+            "{ids?|id?, trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace brushed paths, compound paths and compound shapes (in the selection; an object in a compound stands for it, as in brush.apply) with groups of the brush art; a compound shape's art follows the outline of the area its members make, and the shape stays editable in the group when it has a fill or a stroke without a brush; visible Appearance effects on a visible, painted brushed stroke of a compound shape must be turned off or expanded with Expand Appearance first; visible painted brush rows must all be above or all below the other painting rows, preserving that order around one editable compound; interleaved paint is refused before any edit because it would require splitting that compound (hidden and unpainted rows do not affect order); a target naming a missing brush is refused before editing; replacements keep object visibility and composite each stroke row once → {ids, warning?: a stroke outline was too complex to trim}",
             has_selection,
             expand_brush
         ),

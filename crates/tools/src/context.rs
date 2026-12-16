@@ -217,6 +217,9 @@ pub struct ToolContext<'a> {
     /// pending runs are current text, rather than an edit from outside the tool.
     pub deferred_text_preview: bool,
     pub selection: &'a Selection,
+    /// Works out the selection [`crate::Action::Cancel`] brings back: the one the open interaction
+    /// began with, without the guides and slices locked or hidden since. None while none is open.
+    pub cancel_selection: Option<&'a dyn Fn() -> Selection>,
     /// Screen pixels per document point.
     pub zoom: f64,
     /// Selection-tool marquee rule; other selection tools keep their own rules.
@@ -229,6 +232,8 @@ pub struct ToolContext<'a> {
     pub guides: bool,
     /// Whether guide paths are drawn, including locked guides.
     pub guides_visible: bool,
+    /// View → Hide Template: omit template layers when checking what covers an anchor.
+    pub hide_templates: bool,
     pub snap_to_grid: bool,
     /// Always land on a gridline when Snap to Grid is on, regardless of its distance.
     pub force_snap_to_grid: bool,
@@ -308,6 +313,9 @@ pub struct ToolContext<'a> {
     /// commit), not inserted from the Glyphs panel or a paste: a lone typed `”` may then take the
     /// document's opening quote ([`vectorcraft_doc::Quotes::typed_as_straight`]).
     pub typed_from_keyboard: bool,
+    /// Units ▸ Numbers Without Units Are Points: a bare number typed for a length in picas counts
+    /// points ([`Self::bare_unit`]).
+    pub bare_numbers_are_points: bool,
     /// View → Hide Slices: the Slice Selection tool can't pick hidden slices.
     pub slices_hidden: bool,
     /// View → Lock Slices: the Slice Selection tool leaves locked slices alone.
@@ -315,6 +323,10 @@ pub struct ToolContext<'a> {
     /// General → Disable Auto Add/Delete is off: the Pen adds an anchor on a selected path's
     /// segment and deletes one of its anchors.
     pub auto_add_delete: bool,
+    /// Selection & Anchor Display → Select Newly Drawn Objects: off, the Pen, the Curvature tool
+    /// and the type tools select again what was selected before a new path or type object once it
+    /// is finished.
+    pub select_new_art: bool,
     /// Selection & Anchor Display → Tolerance: how near (screen pixels) a click must be to a path
     /// or an anchor to pick it.
     pub selection_tolerance: f64,
@@ -444,6 +456,17 @@ impl ToolContext<'_> {
     pub fn snap_tol(&self) -> f64 {
         self.tol(self.snapping_tolerance)
     }
+    /// The unit a length typed without one is in, as in the General length fields: the General unit,
+    /// or points for picas with [`Self::bare_numbers_are_points`].
+    pub fn bare_unit(&self) -> Unit {
+        if self.bare_numbers_are_points && self.unit == Unit::Picas { Unit::Points } else { self.unit }
+    }
+    /// A position as measurement labels show it: `p` from the rulers' zero point, x then y, in the
+    /// General unit (`4.00 mm, -3.20 mm`).
+    pub fn position_label(&self, p: Point) -> String {
+        let d = p - self.ruler_origin;
+        format!("{}, {}", self.len(d.x), self.len(d.y))
+    }
     /// A length as measurement labels show it, in the General unit (`12.50 mm`).
     pub fn len(&self, v: f64) -> String {
         self.unit.readout(v)
@@ -541,6 +564,9 @@ impl ToolContext<'_> {
             tol: self.pick_tol(),
             outline: self.outline,
             path_only: self.path_only,
+            fill_only: false,
+            painted_coverage: false,
+            hide_templates: false,
             type_path_only: self.type_path_only,
             scope: self.isolation,
             skip_guides: !self.guides,

@@ -59,7 +59,7 @@ pub use import::blend_work;
 pub use import::{
     AiLayers, Imported, NameEncoding, POSTSCRIPT_ERRORS, STYLES_UNREAD, ai_alone, ai_alone_decoded, ai_alone_on_page, ai_alone_on_page_decoded,
     ai_alone_with, ai_layers_alone, ai_layers_alone_decoded, ai_opened_artboard, ai_opened_artboard_decoded, decode_ai_private, family_style, import,
-    import_ai, import_names, import_trusting, import_with, is_loss, layered_ai, layered_ai_from, page,
+    import_ai, import_names, import_trusting, import_with, is_graphic_style_tile_loss, is_loss, layered_ai, layered_ai_from, page,
 };
 pub use legacy_ai::{HiddenObjects, LegacyAiOptions, LegacyAiOutput, export_legacy_ai, writes_image_mask};
 pub use ppd::{MAX_PPD_BYTES, Ppd, PpdPageSize, parse_ppd};
@@ -251,6 +251,18 @@ pub fn preview_rect(region: Rect, origin: Point) -> Rect {
 /// [`EpsOptions::preview`] asks for one, and `thumbnail` a small image of it to embed. Live
 /// geometry effects are applied first; template layers, guides and hidden objects are left out.
 pub fn export(doc: &Document, opts: &EpsOptions, preview: Option<&Raster>, thumbnail: Option<&Raster>) -> Result<EpsOutput, String> {
+    use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
+
+    let (out, fallback) = with_lobe_fallback(|| export_inner(doc, opts, preview, thumbnail));
+    let mut out = out?;
+    if fallback {
+        out.warnings.push(STROKE_OUTLINE_LOBES.into());
+    }
+    Ok(out)
+}
+
+/// Bake the live effects and write the EPS and its previews.
+fn export_inner(doc: &Document, opts: &EpsOptions, preview: Option<&Raster>, thumbnail: Option<&Raster>) -> Result<EpsOutput, String> {
     let r = opts.region;
     if ![r.x0, r.y0, r.x1, r.y1, opts.origin.x, opts.origin.y].iter().all(|v| v.is_finite()) {
         return Err("the export region is not finite".into());

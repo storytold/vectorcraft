@@ -102,6 +102,12 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             (" to add a point  |  ", false),
             ("Alt", true),
             (" pressed and let go on its own switches between lines and arcs  |  ", false),
+            ("C", true),
+            (" flips the arc  |  ", false),
+            ("Up/Down", true),
+            (" choose its side  |  ", false),
+            ("Shift+Arrow", true),
+            (" nudges  |  ", false),
             ("Click the first point", true),
             (" to close  |  ", false),
             ("Enter", true),
@@ -193,6 +199,9 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             ("Click", true),
             (" for exact size", false),
         ],
+        vectorcraft_tools::connector::ID => {
+            &[("Drag", true), (" between objects to snap the connector to their anchors  |  ", false), ("Esc", true), (" cancels", false)]
+        }
         "arc" => &[
             ("Drag", true),
             (" to draw  |  ", false),
@@ -258,6 +267,10 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             (" to draw  |  ", false),
             ("Click", true),
             (" two points to draw a circle, or press the second and drag to a third  |  ", false),
+            ("Type", true),
+            (" a size after the first point  |  ", false),
+            ("Tab", true),
+            (" for the angle  |  ", false),
             ("Shift+Drag", true),
             (" in 45° steps  |  ", false),
             ("Double-click the tool", true),
@@ -456,9 +469,14 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             ("Point at a path", true),
             (" to read its lengths and area", false),
         ],
-        "objectsOnPath" => {
-            &[("Click", true), (" a path to attach the selected objects to it  |  ", false), ("Double-click the tool", true), (" for options", false)]
-        }
+        "objectsOnPath" => &[
+            ("Click", true),
+            (" a path to attach the selected objects to it  |  ", false),
+            ("Drag", true),
+            (" a selected group's handles to rotate, space or move its objects  |  ", false),
+            ("Double-click the tool", true),
+            (" for options", false),
+        ],
         "symbolSprayer" => &[
             ("Click or drag", true),
             (" to spray symbols  |  ", false),

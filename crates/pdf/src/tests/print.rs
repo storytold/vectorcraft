@@ -45,6 +45,23 @@ fn settings(v: serde_json::Value) -> PrintSettings {
     serde_json::from_value(v).unwrap()
 }
 
+#[test]
+fn canceled_print_returns_no_pdf_and_the_next_print_succeeds() {
+    let d = doc(100.0, 100.0, &[(Rect::new(10.0, 10.0, 90.0, 90.0), rgb(1.0, 0.0, 0.0))]);
+    let token = vectorcraft_doc::cancel::CancelToken::new();
+    token.cancel();
+    let result = vectorcraft_doc::cancel::scope(&token, None, || print(&d, &PrintOptions::default()));
+    assert!(matches!(result, Err(PdfError::Cancelled)));
+    let plans = [false, true].map(|postscript| {
+        let opts = PrintOptions { postscript, ..Default::default() };
+        let result = vectorcraft_doc::cancel::scope(&token, None, || plan(&d, &opts));
+        matches!(result, Err(PdfError::Cancelled))
+    });
+    assert_eq!(plans, [true, true]);
+    let report = print(&d, &PrintOptions::default()).unwrap();
+    assert!(!report.bytes.is_empty());
+}
+
 fn job(d: &Document, v: serde_json::Value) -> PrintReport {
     let opts = PrintOptions { settings: settings(v), created: Some(1_791_200_000), uncompressed: true, ..Default::default() };
     print(d, &opts).unwrap()
@@ -99,7 +116,7 @@ fn defaults_and_json() {
     // Every field is optional.
     let s = settings(json!({"scaling": "tileFull", "placement": {"origin": "topLeft"}, "color": {"intent": "perceptual"}}));
     assert_eq!((s.scaling, s.placement.origin, s.copies), (PrintScaling::TileFull, Origin::TopLeft, 1));
-    for bad in [json!({"copies": 0}), json!({"scale": {"width": 0}}), json!({"media": "custom", "width": 10}), json!({"marks": {"weight": 9}})] {
+    for bad in [json!({"copies": 0}), json!({"scale": {"width": 0}}), json!({"media": "custom", "width": 2}), json!({"marks": {"weight": 9}})] {
         assert!(matches!(settings(bad.clone()).check(), Err(PdfError::BadSetting(_))), "{bad}");
     }
     assert_eq!(Media::A4.size().map(|(w, h)| (w.round(), h.round())), Some((595.0, 842.0)));
@@ -197,6 +214,40 @@ fn japanese_paper_sizes() {
 }
 
 #[test]
+fn a_custom_paper_smaller_than_an_inch_prints() {
+    // 25 mm label stock: about 70.9 pt a side.
+    let label = 25.0 * 72.0 / 25.4;
+    let custom = |w: f64, h: f64| json!({"media": "custom", "width": w, "height": h});
+    assert!(settings(custom(label, label)).check().is_ok());
+    assert!(settings(custom(MIN_PAPER_SIDE, MAX_PAPER_SIDE)).check().is_ok(), "both ends of the range");
+    for (w, h) in [(MIN_PAPER_SIDE - 0.1, label), (label, MIN_PAPER_SIDE - 0.1), (0.0, label), (label, MAX_PAPER_SIDE + 1.0)] {
+        assert!(matches!(settings(custom(w, h)).check(), Err(PdfError::BadSetting(_))), "{w} × {h}");
+    }
+    // A 20 mm artboard prints at full size on one label, and the printed page is the label.
+    let side = 20.0 * 72.0 / 25.4;
+    let d = doc(side, side, &[(Rect::new(0.0, 0.0, side, side), rgb(1.0, 0.0, 0.0))]);
+    let pv = preview(&d, &settings(custom(label, label))).unwrap();
+    assert_eq!(pv.sheets.len(), 1);
+    let sheet = &pv.sheets[0];
+    assert!((sheet.width - label).abs() < 1e-9 && (sheet.height - label).abs() < 1e-9, "{} × {}", sheet.width, sheet.height);
+    assert_eq!(sheet.scale, [100.0, 100.0]);
+    let p = pages(&job(&d, custom(label, label)).bytes);
+    assert_eq!(p.len(), 1);
+    assert!((p[0].0.0 - label).abs() < 0.01 && (p[0].0.1 - label).abs() < 0.01, "{:?}", p[0].0);
+    assert_eq!(p[0].1.len(), 1, "the artboard's square: {:?}", p[0].1);
+    // Copies per sheet fit 30 pt art two across and two down on the label.
+    let small = doc(30.0, 30.0, &[(Rect::new(0.0, 0.0, 30.0, 30.0), rgb(0.0, 0.0, 1.0))]);
+    let mut set = custom(label, label);
+    set["copiesPerSheet"] = json!(true);
+    let pv = preview(&small, &settings(set)).unwrap();
+    assert_eq!(pv.sheets[0].copies.len(), 4, "{:?}", pv.sheets[0].copies);
+    // A margin wider than half the label leaves no room to print, as on larger paper.
+    let mut set = custom(label, label);
+    set["margin"] = json!(36);
+    assert!(matches!(preview(&d, &settings(set)), Err(PdfError::BadSetting(_))));
+}
+
+#[test]
 fn fit_to_letter_scales_the_artboard_into_the_paper() {
     // Twice Letter, landscape, a red square in its top-left quarter.
     let d = doc(1584.0, 1224.0, &[(Rect::new(0.0, 0.0, 792.0, 612.0), rgb(1.0, 0.0, 0.0))]);
@@ -217,6 +268,57 @@ fn fit_to_letter_scales_the_artboard_into_the_paper() {
     // With marks the artboard shrinks to leave them room on the paper.
     let pv = preview(&d, &settings(json!({"scaling": "fit", "marks": {"trim": true}}))).unwrap();
     assert!(pv.sheets[0].scale[0] < 50.0 && pv.warnings.is_empty(), "{pv:?}");
+}
+
+#[test]
+fn fit_to_page_finds_the_largest_scale_that_fits_bleed_and_marks() {
+    let mut doc = doc(200.0, 100.0, &[(Rect::new(0.0, 0.0, 200.0, 100.0), rgb(1.0, 0.0, 0.0))]);
+    let asymmetric_bleed = [49.0, 10.0, 60.0, 55.0];
+    let roman_trim = json!({"trim": true, "offset": 6, "kind": "roman"});
+    let japanese_trim = json!({"trim": true, "kind": "japanese"});
+    let cases = [
+        (asymmetric_bleed, json!({}), (100.0, 140.0), true, false),
+        (asymmetric_bleed, roman_trim, (100.0, 140.0), true, false),
+        (asymmetric_bleed, japanese_trim.clone(), (100.0, 140.0), true, false),
+        // A narrow sheet can still fit when the scaled bleed is smaller than the zero-bleed gap.
+        (asymmetric_bleed, japanese_trim.clone(), (50.0, 140.0), true, false),
+        (asymmetric_bleed, json!({"pageInfo": true}), (650.0, 350.0), false, true),
+        ([0.0; 4], japanese_trim, (100.0, 140.0), true, false),
+    ];
+    let margin = 5.0;
+    for (bleed, marks, (width, height), width_limits_scale, enlarges) in cases {
+        doc.setup.bleed = bleed;
+        let opts = json!({
+            "media": "custom", "width": width, "height": height, "autoRotate": false,
+            "scaling": "fit", "margin": margin, "marks": marks
+        });
+        let set = settings(opts.clone());
+        let pv = preview(&doc, &set).expect("the art and scaled bleed fit onto the sheet");
+        let sheet = &pv.sheets[0];
+        let s = sheet.scale[0] / 100.0;
+        assert_eq!(sheet.scale[0], sheet.scale[1]);
+        assert!(s > 0.0 && (s > 1.0) == enlarges, "{opts}: {s}");
+        let trim = Rect::from_points((sheet.trim[0], sheet.trim[1]), (sheet.trim[2], sheet.trim[3]));
+        let bleed = doc.setup.bleed.map(|side| side * s);
+        let reach = printer_marks(&set.marks).reach(bleed);
+        let room = Rect::new(margin, margin, set.width - margin, set.height - margin);
+        let extent = vectorcraft_doc::marks::outset(trim, std::array::from_fn(|i| bleed[i].max(reach[i])));
+        assert!(room.inflate(0.000001, 0.000001).contains_rect(extent), "{opts}: {extent:?} fits {room:?}");
+        let remaining = if width_limits_scale { room.width() - extent.width() } else { room.height() - extent.height() };
+        assert!(remaining.abs() < 0.000001, "{opts}: {extent:?} fills {room:?}");
+        assert!(pv.warnings.is_empty(), "{opts}: {:?}", pv.warnings);
+        assert_eq!(job(&doc, opts).pages, 1);
+    }
+
+    doc.setup.bleed = asymmetric_bleed;
+    let too_small = settings(json!({
+        "media": "custom", "width": 100, "height": 100, "autoRotate": false,
+        "scaling": "fit", "margin": 35, "marks": {"trim": true}
+    }));
+    let preview_error = preview(&doc, &too_small).expect_err("fixed marks alone cannot fit");
+    assert!(matches!(preview_error, PdfError::BadSetting(message) if message.contains("doesn't fit the paper with its bleed and marks")));
+    let opts = PrintOptions { settings: too_small, ..Default::default() };
+    assert!(matches!(print(&doc, &opts), Err(PdfError::BadSetting(_))));
 }
 
 #[test]
@@ -275,6 +377,28 @@ fn copies_per_sheet_fill_the_page_in_a_grid() {
 }
 
 #[test]
+fn turned_copy_offsets_follow_page_axes_and_ignore_placement() {
+    let d = doc(144.0, 252.0, &[]);
+    let mut set =
+        settings(json!({"copiesPerSheet": true, "autoRotate": false, "transverse": true, "orientation": "portraitFlipped", "gutter": 1.49}));
+    let first = preview(&d, &set).unwrap();
+    set.placement.x = 200.01;
+    set.placement.y = -400.03;
+    let moved = preview(&d, &set).unwrap();
+    let (first, moved) = (&first.sheets[0], &moved.sheets[0]);
+    assert_ne!(first.copies, moved.copies, "placement moves every outline, including copies past the paper");
+    assert_eq!(first.copy_offsets, moved.copy_offsets);
+    assert_eq!(moved.copy_offsets.len(), moved.copies.len());
+    assert!(moved.copy_offsets.iter().any(|offset| offset[0] > 0.0));
+    assert!(moved.copy_offsets.iter().any(|offset| offset[1] < 0.0));
+    let origin = moved.copies[0];
+    for (offset, trim) in moved.copy_offsets.iter().zip(&moved.copies) {
+        assert!((offset[0] - (trim[0] - origin[0])).abs() < 1e-9);
+        assert!((offset[1] - (trim[1] - origin[1])).abs() < 1e-9);
+    }
+}
+
+#[test]
 fn copies_per_sheet_is_off_by_default_and_off_prints_as_before() {
     let s = PrintSettings::default();
     assert_eq!((s.copies_per_sheet, s.gutter), (false, 0.0));
@@ -285,10 +409,10 @@ fn copies_per_sheet_is_off_by_default_and_off_prints_as_before() {
     let d = doc(144.0, 252.0, &[(Rect::new(0.0, 0.0, 144.0, 252.0), rgb(1.0, 0.0, 0.0))]);
     assert_eq!(job(&d, json!({})).bytes, job(&d, json!({"copiesPerSheet": false, "gutter": 36})).bytes);
     let pv = serde_json::to_value(preview(&d, &settings(json!({}))).unwrap()).unwrap();
-    assert!(pv["sheets"][0].get("copies").is_none(), "{pv}");
+    assert!(pv["sheets"][0].get("copies").is_none() && pv["sheets"][0].get("copyOffsets").is_none(), "{pv}");
     // Tiles print one artboard across pages: copies per sheet is left out.
     let pv = preview(&d, &settings(json!({"copiesPerSheet": true, "scaling": "tileFull"}))).unwrap();
-    assert!(pv.sheets[0].copies.is_empty() && pv.sheets[0].tile.is_some());
+    assert!(pv.sheets[0].copies.is_empty() && pv.sheets[0].copy_offsets.is_empty() && pv.sheets[0].tile.is_some());
 }
 
 #[test]
@@ -1094,6 +1218,33 @@ fn overprinting_type_leaves_the_inks_below_on_separations() {
 }
 
 #[test]
+fn composite_simulation_darkens_overprinting_character_fills_and_strokes() {
+    let yellow = Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0));
+    for (fill, stroke) in [(true, false), (false, true)] {
+        let style = vectorcraft_doc::CharStyle {
+            size: 48.0,
+            fill: if fill { yellow.clone() } else { Paint::None },
+            stroke: if stroke { yellow.clone() } else { Paint::None },
+            stroke_width: 4.0,
+            overprint_fill: fill,
+            overprint_stroke: stroke,
+            ..Default::default()
+        };
+        let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 60.0), "Hi", style);
+        let d = over_cyan(vec![Node::new(vectorcraft_doc::NodeId(0), NodeKind::Text(Box::new(text)))]);
+        let discard = job(&d, json!({"advanced": {"overprints": "discard"}}));
+        assert!(!String::from_utf8_lossy(&discard.bytes).contains("/Darken"));
+        let simulate = job(&d, json!({"advanced": {"overprints": "simulate"}}));
+        let pdf = String::from_utf8_lossy(&simulate.bytes);
+        assert!(pdf.contains("/Darken"), "the composite simulates its overprinting character fill={fill} stroke={stroke}");
+        if fill {
+            // The PDF exporter embeds filled characters and draws their strokes as paths.
+            assert!(pdf.contains("/ToUnicode"), "the simulated character fill still carries live text");
+        }
+    }
+}
+
+#[test]
 fn a_type_objects_own_black_fill_overprints_on_separations() {
     // No character fill: the type object's own fill paints the characters.
     let style = vectorcraft_doc::CharStyle { fill: Paint::None, ..Default::default() };
@@ -1321,6 +1472,24 @@ fn a_freeform_gradients_points_separate_into_plates() {
     let drawn: Vec<u8> = plan.plates.iter().map(|p| render_region(p, Rect::new(0.0, 0.0, 50.0, 50.0), 1.0).over_white(25, 25)[0]).collect();
     for (plate, (v, ink)) in drawn.iter().zip([0.0, 0.6, 0.0, 0.0, 0.0]).enumerate() {
         assert!((f32::from(*v) - 255.0 * (1.0 - ink)).abs() <= 3.0, "plate {plate}: {drawn:?}");
+    }
+}
+
+#[test]
+fn preview_marks_follow_the_listed_sheet_when_printing_in_reverse() {
+    let mut d = Document::new(300.0, 100.0);
+    let mut second = artboard(2, 400.0);
+    second.rect = Rect::new(400.0, 0.0, 500.0, 300.0);
+    d.artboards.push(second);
+    for reverse in [false, true] {
+        let set = settings(json!({"media": "letter", "reverse": reverse, "marks": {"trim": true}}));
+        let preview = crate::print::preview(&d, &set).unwrap();
+        let [first, second] = &preview.sheets[..] else { panic!("expected two sheets") };
+        assert_ne!(first.orientation, second.orientation);
+        for (index, sheet) in [first, second].into_iter().enumerate() {
+            let marks = crate::print::preview_marks(&d, &set, index).unwrap().expect("trim marks for the listed sheet");
+            assert_eq!((marks.paper.width(), marks.paper.height()), (sheet.width, sheet.height), "sheet {index}, reverse={reverse}");
+        }
     }
 }
 

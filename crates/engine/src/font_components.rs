@@ -192,14 +192,15 @@ fn component_depth(
     Ok(depth)
 }
 
-fn resolve(
-    ch: char,
-    inputs: &BTreeMap<char, Glyph>,
-    composites: &BTreeMap<char, Vec<(char, Coordinate)>>,
-    cache: &mut BTreeMap<char, Glyph>,
-    work: &mut usize,
-    anchors: &Anchors,
-) -> Result<(), String> {
+struct Sources<'a> {
+    inputs: &'a BTreeMap<char, Glyph>,
+    composites: &'a BTreeMap<char, Vec<(char, Coordinate)>>,
+    anchors: &'a Anchors,
+    placement: &'a dyn Fn(char) -> i32,
+}
+
+fn resolve(ch: char, sources: &Sources<'_>, cache: &mut BTreeMap<char, Glyph>, work: &mut usize) -> Result<(), String> {
+    let Sources { inputs, composites, anchors, placement } = *sources;
     if !composites.contains_key(&ch) || cache.contains_key(&ch) {
         return Ok(());
     }
@@ -208,7 +209,7 @@ fn resolve(
     }
     let parts = &composites[&ch];
     for (part, _) in parts {
-        resolve(*part, inputs, composites, cache, work, anchors)?;
+        resolve(*part, sources, cache, work)?;
     }
     let get = |part: &char| cache.get(part).unwrap_or(&inputs[part]);
     let base = parts[0].0;
@@ -220,7 +221,9 @@ fn resolve(
             return Err(format!("Draw a closed outline for this component source.\n{part}"));
         }
         *work = work.checked_sub(path.elements().len()).ok_or("Use fewer or simpler glyph components.")?;
-        let moved = Affine::translate((f64::from(*x), f64::from(*y))) * path;
+        // A source with custom metrics is placed at its exported bearing. Composed sources are already placed.
+        let dx = if cache.contains_key(part) { 0 } else { placement(*part) };
+        let moved = Affine::translate((f64::from(*x) + f64::from(dx), f64::from(*y))) * path;
         paths.push(PathData::from_bezpath(&moved));
     }
     let paths: Vec<_> = paths.iter().map(|path| (path, FillRule::NonZero)).collect();
@@ -250,6 +253,7 @@ pub(crate) fn apply(
     marks: &str,
     sample: Option<&str>,
     build_outlines: bool,
+    placement: &dyn Fn(char) -> i32,
 ) -> Result<Anchors, String> {
     let glyph =
         |text: &str| glyph_character(text).filter(|ch| letters.contains_key(ch)).ok_or_else(|| format!("Use one mapped glyph character.\n{text}"));
@@ -274,7 +278,8 @@ pub(crate) fn apply(
             let Some(&base) = origins.get(&ch) else { break };
             ch = base;
         }
-        if let Some(dx) = letters.fitted_offsets.get(&ch) {
+        let dx = letters.fitted_offsets.get(&ch).copied().unwrap_or_default() + f64::from(placement(ch));
+        if dx != 0. {
             let x = (f64::from(point[0]) + dx).round();
             if !(f64::from(i16::MIN)..=f64::from(i16::MAX)).contains(&x) {
                 return Err("Keep anchors within the font coordinate range after fitting margins.".into());
@@ -335,8 +340,9 @@ pub(crate) fn apply(
         component_depth(ch, &composites, &mut depths, 0)?;
     }
     if build_outlines {
+        let sources = Sources { inputs: &letters.glyphs, composites: &composites, anchors: &anchors, placement };
         for &ch in composites.keys().filter(|&&ch| sample.is_none_or(|sample| sample.contains(ch))) {
-            resolve(ch, &letters.glyphs, &composites, &mut cache, &mut work, &anchors)?;
+            resolve(ch, &sources, &mut cache, &mut work)?;
         }
     }
     letters.glyphs.extend(cache);
@@ -348,6 +354,11 @@ pub(crate) fn apply(
         }
     }
     Ok(anchors)
+}
+
+/// Characters whose glyphs a component recipe builds.
+pub(crate) fn targets(components: &str) -> Result<std::collections::BTreeSet<char>, String> {
+    Ok(rules(components)?.into_iter().filter_map(|(target, _)| glyph_character(target)).collect())
 }
 
 pub(crate) fn include_sources(used: &mut std::collections::BTreeSet<char>, components: &str) -> Result<(), String> {
@@ -458,12 +469,12 @@ mod tests {
         for ch in ['A', '\u{300}'] {
             let glyph = fitted.glyphs.get_mut(&ch).unwrap();
             fitted.fitted_offsets.insert(ch, 50. - glyph.0.bounding_box().x0);
-            *glyph = crate::font_spacing::spacing(&glyph.0, 50)?;
+            *glyph = crate::font_spacing::spacing_from_visible(&glyph.0, &glyph.0, 50)?;
         }
-        let anchors = apply(&mut fitted, "Á=A+\u{300}@anchor", "A=top:300:650,Á=top:300:650", "\u{300}=top:10:0", None, true)?;
+        let anchors = apply(&mut fitted, "Á=A+\u{300}@anchor", "A=top:300:650,Á=top:300:650", "\u{300}=top:10:0", None, true, &|_| 0)?;
         assert_eq!(anchors.attachment('A', '\u{300}'), Some(([340, 650], [60, 0])));
         assert_eq!(anchors.attachment('Á', '\u{300}'), Some(([340, 650], [60, 0])));
-        assert!(apply(&mut fitted, "Á=Á", "", "", Some("A"), true).is_err());
+        assert!(apply(&mut fitted, "Á=Á", "", "", Some("A"), true, &|_| 0).is_err());
         Ok(())
     }
 }

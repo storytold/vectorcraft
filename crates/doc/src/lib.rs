@@ -15,8 +15,10 @@ pub mod clipnest;
 pub mod cmyk;
 pub mod color_mask;
 pub mod compound_shape;
+pub mod connector;
 pub mod corners;
 pub mod decode;
+pub mod dependencies;
 pub mod depth;
 pub mod dimension;
 pub mod flare;
@@ -36,7 +38,7 @@ mod symbol_nine_slice;
 pub mod symbol_overrides;
 mod symbol_pixel_aligned;
 mod symbol_registration;
-pub use inline::{InlineMeasured, InlinePass, SYMBOL_HALF, SYMBOL_SIZES};
+pub use inline::{InlineBounds, InlineMeasured, InlinePass, MAX_INLINE_DEPTH, SYMBOL_HALF, SYMBOL_SIZES};
 pub use shared::Shared;
 pub use symbol_export_type::{SYMBOL_EXPORT_TYPE, SymbolExportType};
 pub use symbol_nine_slice::{
@@ -72,12 +74,14 @@ pub mod range;
 pub mod rastersettings;
 mod reach;
 pub mod recolor;
+pub mod repeater;
 pub mod resample;
 pub mod selection;
 pub mod separated;
 pub mod setup;
 pub mod shaper;
 pub mod slices;
+pub mod source_icc;
 pub mod style_libs;
 pub mod swatches;
 mod symbols;
@@ -91,7 +95,7 @@ pub mod twist;
 pub mod variables;
 pub mod xml_id;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// `skip_serializing_if` predicates: fields equal to their serde default are not written.
@@ -107,6 +111,7 @@ pub use compound_shape::ShapeMode;
 pub use corners::{LiveCorners, edit_corner_anchors, insert_corner_anchor, rebase_relative_radii, remove_corner_anchors};
 pub use craft_geom as geom;
 pub use depth::{MAX_DEPTH, MAX_SYMBOL_NODES};
+pub use document::owns_members_appearance;
 pub use graph::{
     ColumnDesign, ColumnType, DEFAULT_FILLED_LINE_WIDTH, FILLED_LINE_OUTLINE_WIDTH, Fractions, GraphDesign, GraphKind, GraphSpec, LabelRows,
     LabelStyles, MAX_FILLED_LINE_WIDTH, MAX_GRAPH_CATEGORIES, MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, PiePosition, PieSort, SeriesPaint, TickLength,
@@ -179,8 +184,76 @@ pub use guides::{GridPrefs, Guide, RulerMode};
 use limits::MAX_NEXT_ID;
 pub use limits::{DocError, FORMAT_VERSION, MAX_COORD};
 pub use records::{ImageBlob, MaskEdit, NewArtIds, SavedSelection, SavedView, SvgFilter, Symbol, SymbolEdit, TypeMeasured};
-pub use stored_art::{StoredPlace, StoredRoot};
+pub use stored_art::{CopiedArtIds, StoredPlace, StoredRoot};
 pub use units::{ColorMode, Unit, arithmetic_signs, ascii_digits, ascii_digits_one_number, decimal_point, finite_in_every_unit, parse_number};
+
+/// The ink conversion applied to generated brush art in a prepared print plate.
+#[derive(Clone)]
+pub struct BrushPlate(Arc<BrushPlateData>);
+
+struct BrushPlateData {
+    convert: Box<dyn Fn(&mut Node) + Send + Sync>,
+    discard_white: Option<overprint::DiscardWhite>,
+    symbols: BTreeMap<String, Arc<Node>>,
+    postscript: bool,
+}
+
+impl BrushPlate {
+    /// Keep the ink conversion and source-ink overprint policy for deferred strokes.
+    pub fn new(convert: impl Fn(&mut Node) + Send + Sync + 'static, discard_white: Option<overprint::DiscardWhite>) -> Self {
+        Self::with_source_symbols(convert, discard_white, Default::default())
+    }
+
+    /// Keep source symbol paints for classifying the instances stamped by overprinting brushes.
+    pub fn with_source_symbols(
+        convert: impl Fn(&mut Node) + Send + Sync + 'static,
+        discard_white: Option<overprint::DiscardWhite>,
+        symbols: BTreeMap<String, Arc<Node>>,
+    ) -> Self {
+        Self(Arc::new(BrushPlateData { convert: Box::new(convert), discard_white, symbols, postscript: false }))
+    }
+
+    pub fn source_symbol_art(&self, name: &str) -> Option<&Node> {
+        self.0.symbols.get(name).map(Arc::as_ref)
+    }
+
+    pub fn has_source_symbols(&self) -> bool {
+        !self.0.symbols.is_empty()
+    }
+
+    /// Keep a converter for brush artwork drawn on PostScript plates.
+    pub fn postscript(
+        convert: impl Fn(&mut Node) + Send + Sync + 'static,
+        discard_white: overprint::DiscardWhite,
+        symbols: BTreeMap<String, Arc<Node>>,
+    ) -> Self {
+        Self(Arc::new(BrushPlateData { convert: Box::new(convert), discard_white: Some(discard_white), symbols, postscript: true }))
+    }
+
+    pub fn is_postscript(&self) -> bool {
+        self.0.postscript
+    }
+
+    pub fn discards_white(&self, paint: &vectorcraft_color::Paint) -> bool {
+        self.0.discard_white.as_ref().is_some_and(|policy| policy.discards(paint))
+    }
+
+    pub fn convert(&self, piece: &mut Node) {
+        (self.0.convert)(piece);
+    }
+}
+
+impl std::fmt::Debug for BrushPlate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BrushPlate")
+    }
+}
+
+impl PartialEq for BrushPlate {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Document {
@@ -394,6 +467,9 @@ pub struct Document {
     /// bare numbers a browser reads as pixels (#11605). Native files keep it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub svg_size_in_points: bool,
+    /// Some object is a connector. Ordinary edits skip connector refresh while this is false.
+    #[serde(skip)]
+    pub connectors: bool,
     /// Where each node is in the tree, for lookups by id ([`id_index`]): a cache, never saved.
     #[serde(skip)]
     index: id_index::IdIndex,
@@ -410,6 +486,24 @@ pub struct Document {
     /// find its objects too. Empty otherwise; never saved.
     #[serde(skip)]
     pub mounted_art: Vec<(Arc<Node>, serde_json::Value)>,
+    /// Verified placed art kept alive by an output document and its copies, never saved.
+    #[serde(skip)]
+    prepared_placed: Arc<BTreeMap<String, Arc<placed_document::ReadDocument>>>,
+    /// Image keys of placements replaced by their saved previews for output, never saved.
+    #[serde(skip)]
+    placed_preview_keys: BTreeSet<String>,
+    /// Output previews whose source search hit the read limit, never saved.
+    #[serde(skip)]
+    placed_preview_read_limit: BTreeSet<String>,
+    /// Linked raster previews whose output search did not reach every enclosing copy.
+    #[serde(skip)]
+    image_preview_read_limit: BTreeSet<String>,
+    /// Placement reads retained by a prepared document while its mounted resources are in use.
+    #[serde(skip)]
+    placed_reads: placed_document::PlacedReads,
+    /// Ink conversion for brushes evaluated when drawing this print plate. Never saved.
+    #[serde(skip)]
+    pub brush_plate: Option<BrushPlate>,
 }
 
 fn ppi72() -> f64 {
