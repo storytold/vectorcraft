@@ -24,8 +24,8 @@ pub struct LastSelectionCommand {
     pub type_paths: bool,
     /// The object a Select Same command took its reference from, when it had one.
     pub reference: Option<NodeId>,
-    /// The active Appearance row's index and the row itself.
-    pub appearance_item: Option<(usize, vectorcraft_doc::AppearanceItem)>,
+    /// The active Appearance row's index and the reference object's whole stack of rows.
+    pub appearance_item: Option<(usize, Vec<vectorcraft_doc::AppearanceItem>)>,
 }
 
 /// A document's window as the desktop app shows it ([`crate::Session::window_views`]).

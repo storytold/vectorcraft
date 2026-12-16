@@ -547,25 +547,23 @@ fn restore_reselect_source(s: &mut Session, last: &LastSelectionCommand) -> Resu
     let d = &st.doc;
     let locks = d.locked_artboards();
     let target = last.target.filter(|id| d.is_editable_with(&locks, *id) && super::layer::in_isolation(d, st.isolation, *id));
-    let ids: Vec<_> = last
+    // Saved type paths that are hidden, locked or outside the isolated group are left out.
+    let kept: Vec<&Node> = last
         .objects
         .iter()
-        .copied()
-        .filter(|id| {
-            d.node(*id).is_some_and(|n| {
-                !last.type_paths
-                    || (n.extras().perspective.is_none()
-                        && matches!(&n.kind, NodeKind::Text(t) if t.type_path_outline().is_some())
-                        && d.is_editable_with(&locks, *id)
-                        && is_selectable(d, st.isolation, &locks, *id))
-            })
-        })
+        .filter_map(|id| d.node(*id))
+        .filter(|n| !last.type_paths || (d.is_editable_with(&locks, n.id) && is_selectable(d, st.isolation, &locks, n.id)))
         .collect();
+    // Type that can no longer have a type path (attached to a perspective plane, or no longer area
+    // or path type) comes back as the type object itself, with the rest of the saved objects.
+    let type_paths = last.type_paths
+        && kept.iter().all(|n| n.extras().perspective.is_none() && matches!(&n.kind, NodeKind::Text(t) if t.type_path_outline().is_some()));
+    let ids: Vec<_> = kept.iter().map(|n| n.id).collect();
     if ids.is_empty() && target.is_none() {
         return Ok(false);
     }
     s.select(|_, sel| {
-        if last.type_paths {
+        if type_paths {
             sel.set_type_paths(ids);
         } else {
             sel.set(ids);
@@ -575,19 +573,22 @@ fn restore_reselect_source(s: &mut Session, last: &LastSelectionCommand) -> Resu
     let st = s.doc()?;
     let sel = &st.selection;
     // The saved row goes back only on the object the command takes its reference from again: the
-    // equal row wherever the stack holds it now, else the row at the saved place while it is still
-    // of the same kind (a fill or stroke edited in place).
+    // equal row wherever the stack holds it now, else the row at the saved place while the stack
+    // still holds the same fills and strokes in the same order (rows edited in place). A row that
+    // moved into the place of a deleted one is not the saved row.
     let refn = same_reference(st, &last.command).ok().map(|(n, _)| n);
-    if let Some((index, row)) = &last.appearance_item
+    if let Some((index, saved)) = &last.appearance_item
+        && let Some(row) = saved.get(*index)
         && let Some(refn) = refn.filter(|n| Some(n.id) == last.reference)
         && sel.target == last.target
         && sel.is_type_paths() == last.type_paths
         && last.target.as_ref().or(last.objects.first()) == sel.subjects().first()
     {
         let rows = &refn.appearance.items;
+        let edited_in_place = || rows.len() == saved.len() && rows.iter().zip(saved).all(|(now, was)| now.is_fill() == was.is_fill());
         let at = match rows.get(*index) {
             Some(r) if r == row => Some(*index),
-            r => rows.iter().position(|x| x == row).or(r.filter(|r| r.is_fill() == row.is_fill()).map(|_| *index)),
+            _ => rows.iter().position(|x| x == row).or_else(|| edited_in_place().then_some(*index)),
         };
         if let Some(index) = at {
             s.reactivate_appearance_item(index);
@@ -1531,7 +1532,6 @@ pub(crate) fn select_where(s: &mut Session, cmd: &str, p: &Value, f: impl Fn(&Do
 pub(super) fn select_and_remember(s: &mut Session, cmd: &str, p: &Value, ids: Vec<NodeId>) -> Result<()> {
     let st = s.doc()?;
     let sel = &st.selection;
-    // The active row as Select Same reads it: at its index in the reference object's own stack.
     let refn = same_reference(st, cmd).ok().map(|(n, _)| n);
     let last = LastSelectionCommand {
         command: cmd.to_string(),
@@ -1540,7 +1540,9 @@ pub(super) fn select_and_remember(s: &mut Session, cmd: &str, p: &Value, ids: Ve
         target: sel.target,
         type_paths: sel.is_type_paths(),
         reference: refn.map(|n| n.id),
-        appearance_item: s.appearance_item().and_then(|i| Some((i, refn?.appearance.items.get(i)?.clone()))),
+        // Select Same reads the active row as an index into the reference object's stack.
+        // Save that index with the whole stack.
+        appearance_item: s.appearance_item().and_then(|i| refn.filter(|n| i < n.appearance.items.len()).map(|n| (i, n.appearance.items.clone()))),
     };
     s.select(|_, sel| sel.set(ids))?;
     s.doc_mut()?.last_selection_cmd = Some(last);
