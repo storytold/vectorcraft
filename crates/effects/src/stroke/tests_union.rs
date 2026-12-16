@@ -524,7 +524,7 @@ fn outline_pieces_unite_to_the_whole_outline() {
             }
             Some(_) => {}
         }
-        let united = super::outline::united(pieces, &craft_pathops::stroke_region).expect("the pieces unite");
+        let united = super::outline::united(pieces).expect("the pieces unite");
         let difference = outline_difference_area(&whole, &united);
         assert!(!whole.is_empty() && difference < 0.5, "closed {closed}, {join:?}, {cap:?}, dash {intervals:?}: difference {difference}");
     }
@@ -551,7 +551,7 @@ fn outline_pieces_unite_to_the_whole_outline() {
         st.cap = cap;
         let whole = craft_pathops::stroke_region(&[line_outline(&path, &st, 8.0, TOL)]);
         let Some(pieces) = line_outline_pieces(&path, &st, 8.0, TOL, 2) else { panic!("a stroke without a profile has pieces") };
-        let united = super::outline::united(pieces, &craft_pathops::stroke_region).expect("the pieces unite");
+        let united = super::outline::united(pieces).expect("the pieces unite");
         let difference = outline_difference_area(&whole, &united);
         assert!(whole.to_bezpath().area().abs() > 1.0 && difference < 0.5, "{cap:?}: difference {difference}");
     }
@@ -573,7 +573,7 @@ fn dotted_outline_pieces_unite_to_the_whole_outline() {
     let whole = craft_pathops::stroke_region(&[line_outline(&path, &st, st.width, TOL)]);
     let pieces = line_outline_pieces(&path, &st, st.width, TOL, 3).expect("a dotted stroke has pieces");
     assert!(pieces.len() > 1);
-    let united = super::outline::united(pieces, &craft_pathops::stroke_region).expect("the pieces unite");
+    let united = super::outline::united(pieces).expect("the pieces unite");
 
     let difference = outline_difference_area(&whole, &united);
     assert!(difference < 0.5, "difference {difference}");
@@ -601,7 +601,7 @@ fn a_run_of_tight_turns_is_cut_within_one_stroke_width() {
     // Each line adds two sides, up to three join segments, and one shared line at a cut.
     let max_outline_segments = 5 * (MAX_RUN_SEGMENTS + 1) + 2;
     assert!(pieces.iter().all(|p| p.segments().count() <= max_outline_segments));
-    assert!(!super::outline::united(pieces, &craft_pathops::stroke_region).expect("the pieces unite").is_empty());
+    assert!(!super::outline::united(pieces).expect("the pieces unite").is_empty());
 }
 
 /// A stroke with a width profile is not cut into pieces, so one past the budget is an error.
@@ -692,7 +692,7 @@ fn thin_outline_pieces_keep_the_whole_strokes_area() {
     st.cap = LineCap::Butt;
     let whole = craft_pathops::stroke_region(&[line_outline(&path, &st, st.width, OUTLINE_TOL)]).to_bezpath().area().abs();
     let pieces = line_outline_pieces(&path, &st, st.width, OUTLINE_TOL, 2).expect("a stroke without a profile has pieces");
-    let united = super::outline::united(pieces, &craft_pathops::stroke_region).expect("the pieces unite").to_bezpath().area().abs();
+    let united = super::outline::united(pieces).expect("the pieces unite").to_bezpath().area().abs();
     assert!(whole > 0.0 && (united - whole).abs() < whole * 0.01, "whole {whole}, pieces {united}");
 }
 
@@ -719,16 +719,16 @@ fn a_piece_too_complex_to_clean_fails_the_union() {
     let dense = line_outline(&scallops(600, 50.0, false), &st, 20.0, OUTLINE_TOL);
     assert!(craft_pathops::stroke_region(std::slice::from_ref(&dense)).is_empty(), "the dense piece is past one sweep's budget");
     let square = line_outline(&BezPath::from_vec(Rect::new(200.0, 0.0, 240.0, 40.0).path_elements(0.1).collect()), &st, 20.0, OUTLINE_TOL);
-    assert!(!super::outline::united(vec![square.clone()], &craft_pathops::stroke_region).expect("the square cleans").is_empty());
-    assert_eq!(super::outline::united(vec![square, dense], &craft_pathops::stroke_region), Err(TooComplex));
+    assert!(!super::outline::united(vec![square.clone()]).expect("the square cleans").is_empty());
+    assert_eq!(super::outline::united(vec![square, dense]), Err(TooComplex));
 }
 
 #[test]
 fn a_piece_that_cleans_to_nothing_fails_the_union() {
     let square = Rect::new(0.0, 0.0, 40.0, 40.0).to_path(OUTLINE_TOL);
     let sliver = Rect::new(100.0, 0.0, 140.0, craft_pathops::DEFAULT_PRECISION / 10.0).to_path(OUTLINE_TOL);
-    assert!(!super::outline::united(vec![square.clone()], &craft_pathops::stroke_region).expect("the square cleans").is_empty());
-    assert_eq!(super::outline::united(vec![square, sliver], &craft_pathops::stroke_region), Err(TooComplex));
+    assert!(!super::outline::united(vec![square.clone()]).expect("the square cleans").is_empty());
+    assert_eq!(super::outline::united(vec![square, sliver]), Err(TooComplex));
 }
 
 /// A pairwise union whose operand is too complex to clean fails instead of returning only the

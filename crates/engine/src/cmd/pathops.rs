@@ -787,14 +787,38 @@ pub(super) fn with_trim_warning(trim: bool, run: impl FnOnce() -> Result<Value>)
     let (result, fallback) = with_lobe_fallback(|| with_trim_inner_lobes(true, run));
     let mut result = result?;
     if fallback && let Some(fields) = result.as_object_mut() {
+        // A nested command's reply that the enclosing one passes on can already carry it.
         let warning = match fields.get("warning").and_then(Value::as_str) {
-            Some(warning) if warning.split("; ").any(|part| part == LOBE_FALLBACK_WARNING) => return Ok(result),
-            Some(warning) if !warning.is_empty() => format!("{warning}; {LOBE_FALLBACK_WARNING}"),
-            _ => LOBE_FALLBACK_WARNING.to_string(),
+            Some(warning) if warning.contains(LOBE_FALLBACK_WARNING) => None,
+            Some(warning) if !warning.is_empty() => Some(format!("{warning}; {LOBE_FALLBACK_WARNING}")),
+            _ => Some(LOBE_FALLBACK_WARNING.to_string()),
         };
-        fields.insert("warning".into(), json!(warning));
+        if let Some(warning) = warning {
+            fields.insert("warning".into(), json!(warning));
+        }
     }
     Ok(result)
+}
+
+/// An enclosing command that passes on a nested command's warning reports the fallback once.
+#[cfg(test)]
+#[test]
+fn trim_param_reports_a_passed_on_lobe_fallback_once() {
+    use vectorcraft_render::effects::stroke::note_lobe_fallback;
+
+    let mut s = Session::new();
+    let params = json!({"trimInnerStrokeLobes": true});
+    let result = with_trim_inner_lobes(false, || {
+        with_trim_param(&mut s, &params, "object.expand", |s| {
+            let expanded = with_trim_param(s, &json!({}), "effect.expandAppearance", |_| {
+                note_lobe_fallback();
+                Ok(json!({"ids": [1], "warning": "Existing warning"}))
+            })?;
+            Ok(json!({"ids": [1], "warning": expanded["warning"]}))
+        })
+    })
+    .unwrap();
+    assert_eq!(result, json!({"ids": [1], "warning": format!("Existing warning; {LOBE_FALLBACK_WARNING}")}));
 }
 
 /// A nested outline fallback reaches the enclosing command and joins its existing warning.
@@ -1903,29 +1927,6 @@ fn is_live_outline(e: &Effect) -> bool {
     e.visible && e.id == "path.outlineStroke"
 }
 
-/// Check whether any visible live Outline Stroke failed on its input, even if part of it survived.
-fn check_live_outline(effects: &[Effect], path: &PathData, ctx: &vectorcraft_render::effects::GeomContext<'_>) -> Result<()> {
-    use vectorcraft_render::effects::{apply_geometry_with, merged_params, stroke::try_outline_region};
-
-    let mut outlines = effects.iter().enumerate().filter(|(_, e)| is_live_outline(e)).peekable();
-    if outlines.peek().is_none() {
-        return Ok(());
-    }
-    let Some(bounds) = path.bounds() else { return Ok(()) };
-    for (i, effect) in outlines {
-        let input = if i == 0 { path.clone() } else { apply_geometry_with(&effects[..i], path, bounds, ctx) };
-        if input.is_empty() {
-            break;
-        }
-        let mut stroke = ctx.stroke.cloned().unwrap_or_else(|| StrokeLayer::new(vectorcraft_color::Paint::None, 1.0));
-        if let Some(width) = merged_params(&effect.id, &effect.params).get("width").and_then(Value::as_f64) {
-            stroke.width = width;
-        }
-        try_outline_region(&input, ctx.rule, &stroke).map_err(|_| EngineError::Other(OUTLINE_TOO_COMPLEX.into()))?;
-    }
-    Ok(())
-}
-
 /// Path `source` with its visible strokes that have paint and positive width outlined in
 /// appearance order. Runs of fills stay on copies of the path, and each outlined stroke becomes
 /// its outline (or brush art), grouped when there are several.
@@ -1941,30 +1942,16 @@ fn check_live_outline(effects: &[Effect], path: &PathData, ctx: &vectorcraft_ren
 /// Returns `Ok(None)` when `source` has no stroke to outline or when the strokes paint no area
 /// and nothing else is left to replace the path. Returns an error if outlining fails.
 pub(crate) fn try_outline_strokes(d: &mut Document, brushes: &[vectorcraft_brush::Brush], source: &Node) -> Result<Option<Node>> {
-    use vectorcraft_render::effects::{
-        GeomContext, apply_geometry_carrying, geometry_makes_copies, has_geometry, has_transform_art, reshape, without_geometry,
-    };
+    vectorcraft_render::effects::try_live_outlines(|| outline_strokes(d, brushes, source))
+        .map_err(|_| EngineError::Other(OUTLINE_TOO_COMPLEX.into()))?
+}
+
+fn outline_strokes(d: &mut Document, brushes: &[vectorcraft_brush::Brush], source: &Node) -> Result<Option<Node>> {
+    use vectorcraft_render::effects::{GeomContext, apply_geometry_carrying, has_geometry, has_transform_art, reshape, without_geometry};
     if !source.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if outlinable(st))) {
         return Ok(None);
     }
-    // The object's live Outline Stroke effects are checked on the original path before reshaping
-    // replaces a failed outline with what is left of it. Transform art reshapes each copy on its
-    // own, so there only the effects before the first Transform effect that makes copies are
-    // checked on the path.
-    let transform_art = has_transform_art(source);
-    let effects = &source.appearance.effects;
-    let checked = if transform_art {
-        &effects[..effects.iter().position(|e| geometry_makes_copies(std::slice::from_ref(e))).unwrap_or(effects.len())]
-    } else {
-        &effects[..]
-    };
-    if checked.iter().any(is_live_outline)
-        && let Some((original, _)) = node_path(source)
-    {
-        let ctx = GeomContext { doc: Some(d), ..GeomContext::of(source) };
-        check_live_outline(checked, &original, &ctx)?;
-    }
-    if transform_art {
+    if has_transform_art(source) {
         let Some(mut art) = reshape(Some(&*d), source, None) else { return Ok(None) };
         outline_member_strokes(d, brushes, &mut art)?;
         return Ok(Some(d.reid(&art)));
@@ -2001,7 +1988,6 @@ pub(crate) fn try_outline_strokes(d: &mut Document, brushes: &[vectorcraft_brush
                     Some(b) if has_geometry(&st.effects) => {
                         let ctx = ctx.item(item);
                         let (stroked, carry) = apply_geometry_carrying(&st.effects, &path, b, &ctx);
-                        check_live_outline(&st.effects, &path, &ctx)?;
                         // Its raster effects follow only the Transform effects that moved it.
                         carry.hide_skipped(&mut plain.effects);
                         stroked

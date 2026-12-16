@@ -57,7 +57,7 @@ use vectorcraft_effects::stroke::{trims_inner_lobes, with_trim_inner_lobes};
 
 use super::paint_owner;
 use crate::params::color_json;
-use crate::{Action, Cursor, HoverTarget, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
+use crate::{Action, Cursor, DrawingSelection, HoverTarget, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 #[derive(Default)]
 pub struct EyedropperTool {
@@ -987,6 +987,10 @@ impl Tool for EyedropperTool {
         "eyedropper"
     }
 
+    fn deactivate(&mut self, cx: &ToolContext) -> Vec<Action> {
+        self.text_selection.deactivate(cx)
+    }
+
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         if ev.kind != PointerKind::Down {
             return vec![];
@@ -1080,6 +1084,9 @@ impl Tool for EyedropperTool {
             }
         }
         options
+    }
+    fn replace_text_reselection(&mut self, before: Option<DrawingSelection>) -> Option<DrawingSelection> {
+        self.text_selection.replace_text_reselection(before)
     }
 
     /// Accept a stop target, or the selection or the mesh points picked, transferred from the

@@ -128,6 +128,7 @@ pub(crate) mod typecmd;
 mod typemenu;
 pub(crate) mod typepath;
 mod variablecmds;
+pub(crate) use variablecmds::csv_escape;
 pub(crate) mod views;
 pub mod wand;
 pub mod webexport;
@@ -517,6 +518,9 @@ pub(crate) fn index_by_id(specs: &[CommandSpec]) -> std::collections::HashMap<&'
 pub(crate) fn run_spec(s: &mut Session, spec: &CommandSpec, p: &Value) -> Result<Value> {
     if matches!(spec.id, "shape.rectangle" | "shape.ellipse" | "shape.polygon" | "shape.star" | "path.create") {
         return create::on_layer(s, p, spec.id, |s| (spec.run)(s, p));
+    }
+    if crate::DRAWS_NEW_ART.contains(&spec.id) {
+        return create::unselected_if_asked(s, p, spec.id, |s| (spec.run)(s, p));
     }
     if matches!(spec.id, "paint.setFill" | "paint.setStroke" | "stroke.set") {
         return paint::object_only(s, p, spec.id, |s| (spec.run)(s, p));
