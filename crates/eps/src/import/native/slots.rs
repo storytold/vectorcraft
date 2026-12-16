@@ -206,10 +206,13 @@ pub(super) fn text_objects(nodes: &[Arc<Node>], on: bool, shown: &mut Vec<Vec<Ar
     }
 }
 
-/// `n` and what it holds with ids of `doc`.
+/// `n` and what it holds, its opacity mask's art included, with ids of `doc`.
 fn reid(doc: &mut Document, n: &Arc<Node>) -> Arc<Node> {
     let mut n = n.as_ref().clone();
     n.id = doc.alloc_id();
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        mask.art = reid(doc, &mask.art);
+    }
     if let Some(children) = n.children_mut() {
         for c in children.iter_mut() {
             *c = reid(doc, c);
@@ -856,5 +859,58 @@ mod tests {
         let shown_children = shown.children().unwrap();
         assert!(shown_children[0].visible, "intrinsically visible child is visible when parent group is shown");
         assert!(!shown_children[1].visible, "intrinsically hidden child remains hidden when parent group is shown");
+    }
+
+    /// The page's type that fills a slot takes ids of the layers' document throughout: the art of a
+    /// part's opacity mask, a mask in that art and a mask on a part's child included. The page's
+    /// document gives out the same ids as the layers', so an id kept from it is used twice.
+    #[test]
+    fn page_parts_mask_art_takes_ids_of_the_layers_document() {
+        let (mut doc, mut page) = (Document::new(100.0, 100.0), Document::new(100.0, 100.0));
+        let square = |doc: &mut Document| Node::path(doc.alloc_id(), PathData::default(), Default::default());
+        let text = |doc: &mut Document| {
+            let t = vectorcraft_doc::TextObject::point(Point::new(10.0, 50.0), "Part", Default::default());
+            Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)))
+        };
+        let masked = |mut n: Node, art: Node| {
+            n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+            n
+        };
+        // A text object whose mask's art has a mask of its own, and a group whose text object has a mask.
+        let inner = square(&mut page);
+        let art = masked(square(&mut page), inner);
+        let first = Arc::new(masked(text(&mut page), art));
+        let child_art = square(&mut page);
+        let child = Arc::new(masked(text(&mut page), child_art));
+        let group = Arc::new(Node::group(page.alloc_id(), vec![child]));
+        // The layers' own art beside the slot.
+        let mut nodes: Vec<Arc<Node>> = (0..8).map(|_| Arc::new(square(&mut doc))).collect();
+        let mut slot = Node::group(doc.alloc_id(), vec![]);
+        slot.name = Some("\u{0}text0:0".into());
+        nodes.push(Arc::new(slot));
+        let ids = |nodes: &[Arc<Node>]| {
+            let mut ids = vec![];
+            for n in nodes {
+                vectorcraft_doc::swatches::walk_with_masks(n, &mut |d| ids.push(d.id));
+            }
+            ids
+        };
+        let masks = |nodes: &[Arc<Node>]| {
+            let mut masks = 0;
+            for n in nodes {
+                vectorcraft_doc::swatches::walk_with_masks(n, &mut |d| masks += usize::from(d.extras().mask.is_some()));
+            }
+            masks
+        };
+        let parts = vec![first, group];
+        let (page_ids, layer_ids) = (ids(&parts), ids(&nodes));
+        assert!(!page_ids.is_empty() && page_ids.iter().all(|i| layer_ids.contains(i)), "the page's ids are the layers' too");
+        let mut content = vec![Content::Page(parts.clone())].into_iter();
+        let (mut empty, mut made, mut filled) = (0, vec![], std::collections::HashMap::new());
+        fill_slots(&mut doc, &mut nodes, &mut content, &Default::default(), &mut empty, &mut made, &mut vec![], &mut filled);
+        assert_eq!(masks(&nodes), masks(&parts), "the parts keep their masks");
+        let all = ids(&nodes);
+        let unique: std::collections::HashSet<_> = all.iter().collect();
+        assert_eq!(unique.len(), all.len(), "an id is used twice: {all:?}");
     }
 }
