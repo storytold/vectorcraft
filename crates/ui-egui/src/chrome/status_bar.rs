@@ -1065,9 +1065,10 @@ pub(super) fn info_text(app: &VectorcraftApp, held: &vectorcraft_tools::Mods) ->
                 return (tl!("No selected paths").to_string(), None);
             }
             let unit = app.session.general_unit();
-            let length = unit.format(metrics["pathLength"].as_f64().unwrap_or(0.0));
-            let area = metrics["pathArea"].as_f64().filter(|area| *area > 0.0).map(|area| unit.format_area(area)).unwrap_or_else(|| "–".into());
-            (format!("{}: {length}  {}: {area}", tl!("Path Length"), tl!("Path Area")), None)
+            let length_value = unit.format(metrics["pathLength"].as_f64().unwrap_or(0.0));
+            let area_value = metrics["pathArea"].as_f64().filter(|area| *area > 0.0).map(|area| unit.format_area(area)).unwrap_or_else(|| "–".into());
+            let (length_label, area_label) = (crate::i18n::colon(tl!("Path Length")), crate::i18n::colon(tl!("Path Area")));
+            (format!("{length_label} {length_value}  {area_label} {area_value}"), None)
         }
     }
 }
