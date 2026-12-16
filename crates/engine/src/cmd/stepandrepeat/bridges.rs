@@ -845,6 +845,7 @@ impl PaintChecks {
 }
 
 struct RetainedSpan {
+    start_gap: usize,
     path: BezPath,
     first: PathSeg,
     last: PathSeg,
@@ -987,24 +988,30 @@ fn gradient_band(g: &GradientPaint, point: Point) -> Option<Band> {
     Some(Band { clear: opacities.iter().all(|&opacity| opacity == 0.0), painted: opacities.iter().all(|&opacity| opacity > 0.0) })
 }
 
+#[derive(Clone, Copy)]
+struct GapCenter {
+    index: usize,
+    point: Point,
+}
+
 struct GapCenters {
-    by_x: Vec<Point>,
-    by_y: Vec<Point>,
+    by_x: Vec<GapCenter>,
+    by_y: Vec<GapCenter>,
 }
 
 impl GapCenters {
     fn new(centers: &[Point]) -> Self {
-        let mut by_x = centers.to_vec();
-        let mut by_y = centers.to_vec();
-        by_x.sort_unstable_by(|a, b| a.x.total_cmp(&b.x));
-        by_y.sort_unstable_by(|a, b| a.y.total_cmp(&b.y));
+        let mut by_x: Vec<_> = centers.iter().copied().enumerate().map(|(index, point)| GapCenter { index, point }).collect();
+        let mut by_y = by_x.clone();
+        by_x.sort_unstable_by(|a, b| a.point.x.total_cmp(&b.point.x));
+        by_y.sort_unstable_by(|a, b| a.point.y.total_cmp(&b.point.y));
         Self { by_x, by_y }
     }
 
-    fn candidates(&self, bounds: Rect) -> &[Point] {
-        fn in_range(points: &[Point], min: f64, max: f64, coord: impl Fn(&Point) -> f64) -> &[Point] {
-            let points = &points[points.partition_point(|p| coord(p) < min)..];
-            &points[..points.partition_point(|p| coord(p) <= max)]
+    fn candidates(&self, bounds: Rect) -> &[GapCenter] {
+        fn in_range(centers: &[GapCenter], min: f64, max: f64, coord: impl Fn(Point) -> f64) -> &[GapCenter] {
+            let centers = &centers[centers.partition_point(|c| coord(c.point) < min)..];
+            &centers[..centers.partition_point(|c| coord(c.point) <= max)]
         }
         // On a long straight edge many centers share one coordinate. Use the axis
         // that yields fewer candidates so the work budget follows the local geometry.
@@ -1025,15 +1032,17 @@ fn validate_painted_gaps(
         return Ok(());
     }
     let caps = group_strokes(strokes, |s| (s.cap, s.left.to_bits(), s.right.to_bits()));
+    // Each retained span starts just after the gap at the same index.
     let spans: Vec<_> = subpaths(path)
         .into_iter()
-        .filter_map(|(range, _)| {
+        .enumerate()
+        .filter_map(|(start_gap, (range, _))| {
             let elements = &path.elements()[range];
             let segments: Vec<_> = kurbo::segments(elements.iter().copied()).filter(has_length).collect();
             let (&first, &last) = (segments.first()?, segments.last()?);
             let start_turn = cap_rounding_turn(segments.iter().copied().skip(1), first);
             let end_turn = cap_rounding_turn(segments.iter().rev().skip(1).map(PathSeg::reverse), last.reverse());
-            Some(RetainedSpan { path: BezPath::from_vec(elements.to_vec()), first, last, start_turn, end_turn })
+            Some(RetainedSpan { start_gap, path: BezPath::from_vec(elements.to_vec()), first, last, start_turn, end_turn })
         })
         .collect();
     // SVG can write every point of a shorter span at one place, which paints nothing with butt caps.
@@ -1060,8 +1069,9 @@ fn validate_painted_gaps(
             return Err(CAPS_CLOSE);
         }
         if !covered {
-            covered = caps_cover_center(before.last.end(), &before_caps, &caps, &centers, checks)?
-                || caps_cover_center(after.first.start(), &after_caps, &caps, &centers, checks)?;
+            let end_gap = (before.start_gap + 1) % gap_centers.len();
+            covered = caps_cover_center(before.last.end(), end_gap, &before_caps, &caps, &centers, checks)?
+                || caps_cover_center(after.first.start(), after.start_gap, &after_caps, &caps, &centers, checks)?;
         }
         let cap_checks = [(before.last.end(), before_caps.as_slice()), (after.first.start(), after_caps.as_slice())];
         if let Some(halves) = single_span_bodies {
@@ -1076,18 +1086,20 @@ fn validate_painted_gaps(
 
 fn caps_cover_center(
     endpoint: Point,
+    own_gap: usize,
     caps: &[Cap],
     styles: &[(&StrokeEnd<'_>, CenterPaint<'_>)],
     centers: &GapCenters,
     checks: &mut PaintChecks,
 ) -> Result<bool, &'static str> {
     for (cap, (_, paint)) in caps.iter().zip(styles) {
-        // A cap moves with its own endpoint, so its rounding already covers the center's movement.
-        let bounds = cap.nearby_bounds(endpoint);
+        let bounds = cap.nearby_bounds(endpoint).inflate(SVG_CENTER_TOLERANCE, SVG_CENTER_TOLERANCE);
         let candidates = centers.candidates(bounds);
         checks.spend(candidates.len())?;
-        for &center in candidates.iter().filter(|p| bounds.contains(**p)) {
-            if convex_shapes_touch(center - endpoint, cap.rounding, |d| cap.support(d)) && paint.paints_center(center, checks)? {
+        for &GapCenter { index, point } in candidates.iter().filter(|c| bounds.contains(c.point)) {
+            // Other gap centers can round independently of the cap's endpoint.
+            let clearance = if index == own_gap { cap.rounding } else { cap.rounding + SVG_CENTER_TOLERANCE };
+            if convex_shapes_touch(point - endpoint, clearance, |d| cap.support(d)) && paint.paints_center(point, checks)? {
                 return Ok(true);
             }
         }
@@ -1182,7 +1194,7 @@ fn check_rounded_join(
         let bounds = bounds.inflate(clearance, clearance);
         let candidates = centers.candidates(bounds);
         checks.spend(candidates.len())?;
-        for &center in candidates.iter().filter(|p| bounds.contains(**p)) {
+        for &GapCenter { point: center, .. } in candidates.iter().filter(|c| bounds.contains(c.point)) {
             if convex_shapes_touch(center - join.vertex, clearance, |d| join.support(d)) && body.paint.paints_center(center, checks)? {
                 return Ok(true);
             }
@@ -1330,7 +1342,7 @@ fn outline_covers_center(
     let bounds = bounds.inflate(clearance, clearance);
     let candidates = centers.candidates(bounds);
     checks.spend(candidates.len())?;
-    for &center in candidates.iter().filter(|p| bounds.contains(**p)) {
+    for &GapCenter { point: center, .. } in candidates.iter().filter(|c| bounds.contains(c.point)) {
         checks.spend(outline.elements().len())?;
         let mut inside = kurbo::Shape::winding(outline, center) != 0;
         if !inside {
@@ -2019,11 +2031,32 @@ mod tests {
             let caps = [stroke.cap(&segment, at_start, cap_rounding_turn(std::iter::empty(), facing_in))];
             let check = |distance| {
                 let centers = GapCenters::new(&[Point::ORIGIN + outward * distance]);
-                caps_cover_center(Point::ORIGIN, &caps, &styles, &centers, &mut PaintChecks(MAX_PAINT_CHECKS)).unwrap()
+                caps_cover_center(Point::ORIGIN, 0, &caps, &styles, &centers, &mut PaintChecks(MAX_PAINT_CHECKS)).unwrap()
             };
             assert!(check(0.45), "{svg}");
             assert!(!check(0.75), "{svg}");
         }
+    }
+
+    #[test]
+    fn caps_allow_for_svg_rounding_of_other_gap_centers() {
+        let stroke = StrokeLayer { cap: LineCap::Round, ..StrokeLayer::new(Paint::solid(Color::BLACK), 1.0) };
+        let stroke = stroke_end(&stroke, None, CutPaint::Present).unwrap();
+        let styles = [(&stroke, CenterPaint(None))];
+        let caps = [Cap {
+            style: LineCap::Round,
+            outward: Vec2::new(1.0, 0.0),
+            side: Vec2::new(0.0, -1.0),
+            first: 0.5,
+            last: 0.5,
+            radius: 0.5,
+            rounding: SVG_EDGE_TOLERANCE,
+        }];
+        let near = Point::new(caps[0].radius + caps[0].rounding + SVG_CENTER_TOLERANCE / 2.0, 0.0);
+        let centers = GapCenters::new(&[Point::new(10.0, 0.0), near]);
+        let check = |own_gap| caps_cover_center(Point::ORIGIN, own_gap, &caps, &styles, &centers, &mut PaintChecks(MAX_PAINT_CHECKS));
+        assert_eq!(check(0), Ok(true));
+        assert_eq!(check(1), Ok(false));
     }
 
     #[test]
