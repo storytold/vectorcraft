@@ -1,8 +1,8 @@
 //! Shape Builder (Shift+M), Live Paint Bucket (K), Fill Area and Live Paint Selection (Shift+L).
 //!
 //! The tools only emit commands (`shapeBuilder.merge`, `shapeBuilder.copyRegion`, `livePaint.fill`,
-//! `livePaint.strokeEdge`, `select.*`); the planar arrangement comes from `vectorcraft_pathops::shape_builder` (Shape
-//! Builder) and `vectorcraft_pathops::live_paint` (Live Paint).
+//! `livePaint.strokeEdge`, `select.*`); the planar arrangement comes from `craft_pathops::shape_builder` (Shape
+//! Builder) and `craft_pathops::live_paint` (Live Paint).
 //!
 //! **Live Paint groups** are ordinary groups (no special node kind): the group's name starts with
 //! [`LIVE_PAINT_PREFIX`]; its first child is a hidden group named [`SOURCES_NAME`] holding the
@@ -15,11 +15,11 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
+use craft_geom::{BezPath, FillRule, PathData, Point, Rect, Shape as _, SubPath};
+use craft_pathops as po;
 use serde_json::{Value, json};
 use vectorcraft_color::{Paint, Swatch};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
-use vectorcraft_geom::{BezPath, FillRule, PathData, Point, Rect, Shape as _, SubPath};
-use vectorcraft_pathops as po;
 
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, json_ids};
 
@@ -47,9 +47,9 @@ pub use live_paint::{
 use live_paint::{check_live_paint_options, lp_color, lp_rgb_color};
 pub use lookup::{
     EDGE_NAME, FACE_NAME, Face, LIVE_PAINT_NAME, LIVE_PAINT_PREFIX, LP_JOIN_TOL, SOURCES_NAME, builder_members, connected_edges,
-    connected_edges_through, drawn_outlines, edge_near, edges, face_at, faces, flood_faces, is_live_paint, leaf_shapes, live_paint_at,
-    live_paint_takes, lp_stroke_paint, node_outline, outline_snap, path_contains, shape_builder_shapes, shapes_for, sources, visible_edge_near,
-    visible_edges_along, visible_face_at,
+    connected_edges_through, drawn_outlines, edge_near, edges, face_at, faces, flood_faces, has_live_paint_outline, is_live_paint, leaf_shapes,
+    live_paint_at, live_paint_takes, lp_stroke_paint, node_outline, outline_snap, path_contains, shape_builder_shapes, shapes_for, sources,
+    visible_edge_near, visible_edge_near_where, visible_edges_along, visible_face_at,
 };
 pub use map::{
     BuilderMap, HATCH, HIGHLIGHT_RED, Hit, MergeGeometry, MergeInput, PreparedMerge, Rest, Touched, hatch, maps_built, merge_geometry, merge_inputs,
@@ -266,7 +266,12 @@ fn spawn_merge(map: Arc<BuilderMap>, touched: Touched, gap: f64, inputs: Vec<Mer
     let (tx, done) = std::sync::mpsc::channel();
     #[cfg(feature = "testing")]
     let gate = testing::take();
+    #[cfg(test)]
+    let tell = background_finished().tell();
     let spawned = std::thread::Builder::new().name("vectorcraft-shape-builder-merge".into()).spawn(move || {
+        // The sender goes first, so the count comes after the result or the merge's failure.
+        #[cfg(test)]
+        let (_tell, tx) = (tell, tx);
         #[cfg(feature = "testing")]
         if let Some(gate) = gate {
             gate.wait();
@@ -281,6 +286,58 @@ fn spawn_merge(map: Arc<BuilderMap>, touched: Touched, gap: f64, inputs: Vec<Mer
 #[cfg(target_arch = "wasm32")]
 fn spawn_merge(_map: Arc<BuilderMap>, _touched: Touched, _gap: f64, _inputs: Vec<MergeInput>) -> Option<Receiver<MergeGeometry>> {
     None
+}
+
+/// How many of the map builds and merges a thread started on other threads have finished: sent
+/// their result, or failed without one.
+#[cfg(test)]
+#[derive(Clone, Default)]
+struct Finished(std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>);
+
+#[cfg(test)]
+impl Finished {
+    /// Counts one more finished when the returned value is dropped, by the thread doing the work.
+    fn tell(self) -> Tell {
+        Tell(self)
+    }
+
+    /// How many have finished so far.
+    fn seen(&self) -> usize {
+        *self.0.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether more than `seen` have finished, waiting up to `wait` for the next one.
+    fn more_than(&self, seen: usize, wait: std::time::Duration) -> bool {
+        let (n, changed) = &*self.0;
+        let n = n.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (n, _) = changed.wait_timeout_while(n, wait, |n| *n <= seen).unwrap_or_else(std::sync::PoisonError::into_inner);
+        *n > seen
+    }
+}
+
+/// Counts one more [`Finished`] when dropped.
+#[cfg(test)]
+struct Tell(Finished);
+
+#[cfg(test)]
+impl Drop for Tell {
+    fn drop(&mut self) {
+        let (n, changed) = &*self.0.0;
+        *n.lock().unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+        changed.notify_all();
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The map builds and merges this thread started on other threads that have finished.
+    static FINISHED: Finished = Finished::default();
+}
+
+/// The count of map builds and merges started on this thread that have finished.
+#[cfg(test)]
+fn background_finished() -> Finished {
+    FINISHED.with(Finished::clone)
 }
 
 /// How close (screen px) the pointer must come to a line piece or an edge to delete it.
@@ -502,7 +559,7 @@ impl ShapeBuilderTool {
                 .any(|n| matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. }));
             path && !chain.iter().any(|id| cx.selection.contains(*id))
         });
-        Action::Status(if unselected { SELECT_ALL_PATHS } else { NO_REGION }.into())
+        if unselected { Action::Status(SELECT_ALL_PATHS.into()) } else { Action::Status(NO_REGION.into()) }
     }
 
     /// The cursor swatch preview: the swatch before the current fill, the current fill (ringed)

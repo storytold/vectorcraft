@@ -8,24 +8,36 @@
 //! <https://ai-scripting.docsforadobe.dev/jsobjref/PDFSaveOptions/>,
 //! <https://ai-scripting.docsforadobe.dev/jsobjref/ExportOptionsPNG24/>,
 //! <https://ai-scripting.docsforadobe.dev/jsobjref/ExportOptionsJPEG/>,
-//! <https://ai-scripting.docsforadobe.dev/jsobjref/ExportOptionsSVG/> and
+//! <https://ai-scripting.docsforadobe.dev/jsobjref/ExportOptionsSVG/>,
+//! <https://ai-scripting.docsforadobe.dev/jsobjref/ExportOptionsAutoCAD/> and
 //! <https://ai-scripting.docsforadobe.dev/jsobjref/PDFFileOptions/> describe.
 //!
 //! Each method runs a command (`file.saveAs`, `document.export`, `document.open`) inside the run's
-//! transaction. The file is a `File` object, and the method reads and writes only where that
+//! transaction and writes command warnings to the run's console.
+//! The file is a `File` object, and the method reads and writes only where that
 //! `File` may ([`super::super::files`]): the path is checked before the command runs, and the
 //! command's own reads and writes leave out the files of the open documents that `vc.run`'s
 //! commands may use.
 //!
 //! VectorCraft's own rules, which the help pages do not state:
-//! - `saveAs` without options saves in the format the path's extension names; it writes the file
-//!   at the path as given. Without options, `saveAs` to a `.ai`, `.eps` or `.pdf` path and
+//! - `saveAs` without options selects the format from the script's file name before resolving
+//!   symbolic links. A name without a recognized extension uses the document's current format.
+//!   Without options, `saveAs` to a `.ai`, `.eps` or `.pdf` path and
 //!   `exportFile` as PNG24, JPEG or SVG use the defaults a new options object of that class holds.
 //!   `exportFile` adds the format's extension unless the name already ends
 //!   with it (`.png`, `.jpg` or `.jpeg`, `.gif`, `.tif` or `.tiff`, `.svg`, `.svgz`), and writes
 //!   one file: the active artboard with `artBoardClipping`, otherwise the bounds of the visible art.
+//!   An SVG export writes a compressed file when `compressed` is true, which adds `.svgz`, and
+//!   when the name ends with `.svgz`.
 //!   An SVG with `embedRasterImages` false also writes the document's embedded images beside it,
 //!   and when one of those files may not be written, none of them is.
+//! - `ExportType.AUTOCAD` is the same value as `ExportType.AutoCAD`. An AutoCAD export writes DWG
+//!   (`.dwg`) with `AutoCADExportFileFormat.DWG`, the default, and DXF (`.dxf`) with
+//!   `AutoCADExportFileFormat.DXF`. A DWG is written as version 2000 or later: `AutoCADRelease13`
+//!   and `AutoCADRelease14` with DWG throw an error that names `AutoCADRelease15`. An option an `ExportOptionsAutoCAD` object leaves out takes the default its help page
+//!   gives; `colors`, `rasterFormat`, `unit` and `unitScaleRatio`, which have none there, default to
+//!   true colors, PNG, millimeters and 100. `unitScaleRatio` is a percentage: at 100 one `unit` is
+//!   one drawing unit. It is at least 0.0001 and at most 1000.
 //! - An option the classes here map is applied; a listed option that is not mapped is accepted at
 //!   the default its help page gives and throws an error that says it is not available yet at any
 //!   other value; a property the help pages do not list throws an error that names it, unless it is
@@ -40,8 +52,8 @@
 //!   save of one artboard writes only the file at the path, holding that artboard. Without
 //!   `saveMultipleArtboards` the range is not used, but a value that is not written as a range of
 //!   artboard numbers throws.
-//! - `Document.path` is a `Folder` for the folder of the document's file. A document that has no
-//!   file has a `fullName` of a `File` for its name in `Folder.current` and a `path` of `""`.
+//! - `Document.path` is a `Folder` for the folder of the document's file. A file saved or opened
+//!   under a relative path is in the process's working folder. A document that has no file has a `fullName` of a `File` for its name in `Folder.current` and a `path` of `""`.
 //!   `fullName` and `path` of a document whose file the automation read roots do not allow throw
 //!   `Script file access denied`. Changing `Document.saved` runs `document.setSaved`.
 //!   Assigning its current value runs no command.
@@ -56,6 +68,7 @@
 //!   Page and crop options require PDF content, including PDF-compatible `.ai` and `.ait` files.
 //!   Built-in file reads by script commands reject files over 8 MiB and cap the read at 8 MiB plus one byte.
 //! - Optional arguments use defaults when omitted or `undefined`; explicit `null` throws a type error.
+//! - Each method sends command warnings to the Script Console with its name as the prefix.
 //! - `app.userInteractionLevel` starts at `UserInteractionLevel.DISPLAYALERTS` in each run. The
 //!   commands a script runs never show a dialog, so the level does not change what they do, and it
 //!   never allows a file the script's grants do not.
@@ -64,7 +77,10 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use serde_json::{Map, Value, json};
+use vectorcraft_doc::Unit;
 use vectorcraft_js::{Data, HostClass, HostError, HostFunction};
+
+pub(super) mod screens;
 
 use super::{
     Answer, Described, Host, Link, MAX_TEXT_BYTES, NO_ACTIVE_DOCUMENT, arg, boolean, class, command, current, doc_ref, get, given, method, named,
@@ -86,6 +102,15 @@ pub(in crate::script) struct State {
 /// The enumerations these members use, as `dom`'s are made.
 pub(super) const ENUMS: &[(&str, &[&str])] = &[
     ("ExportType", &["AutoCAD", "FLASH", "GIF", "JPEG", "PNG24", "PNG8", "SVG", "TIFF"]),
+    ("AutoCADColors", &["Max8Colors", "Max16Colors", "Max256Colors", "TrueColors"]),
+    (
+        "AutoCADCompatibility",
+        &["AutoCADRelease13", "AutoCADRelease18", "AutoCADRelease14", "AutoCADRelease21", "AutoCADRelease15", "AutoCADRelease24"],
+    ),
+    ("AutoCADExportFileFormat", &["DXF", "DWG"]),
+    ("AutoCADExportOption", &["PreserveAppearance", "MaximizeEditability"]),
+    ("AutoCADRasterFormat", &["PNG", "JPEG"]),
+    ("AutoCADUnit", &["Points", "Picas", "Inches", "Millimeters", "Centimeters", "Pixels"]),
     (
         "Compatibility",
         &[
@@ -182,6 +207,10 @@ pub(super) const ENUMS: &[(&str, &[&str])] = &[
     ("SVGFontType", &["CEFFONT", "OUTLINEFONT", "SVGFONT"]),
 ];
 
+/// Other names of enumeration members: `(enumeration, name, member)` makes `enumeration.name` the
+/// same value as `enumeration.member`.
+pub(super) const ALIASES: &[(&str, &str, &str)] = &[("ExportType", "AUTOCAD", "AutoCAD")];
+
 const DISPLAY: &str = "UserInteractionLevel.DISPLAYALERTS";
 const QUIET: &str = "UserInteractionLevel.DONTDISPLAYALERTS";
 
@@ -196,6 +225,9 @@ enum Default {
     Member(&'static str, &'static str),
     /// The help page gives no default: any value throws.
     Unset,
+    /// White as an `RGBColor`: red, green and blue each 255 (its `typename`, when it has one,
+    /// `RGBColor`).
+    White,
 }
 
 impl Default {
@@ -205,6 +237,11 @@ impl Default {
             (Default::Num(a), Data::Number(b)) => (a - b).abs() < 1e-9,
             (Default::Text(a), Data::String(b)) => a == b,
             (Default::Member(e, m), Data::String(b)) => b.split_once('.').is_some_and(|(be, bm)| be == e && bm == m),
+            (Default::White, Data::Object(items)) => {
+                let get = |k: &str| items.iter().find(|(name, _)| name == k).map(|(_, v)| v);
+                get("typename").is_none_or(|t| matches!(t, Data::String(t) if t == "RGBColor"))
+                    && ["red", "green", "blue"].iter().all(|k| matches!(get(k), Some(Data::Number(n)) if *n == 255.0))
+            }
             _ => false,
         }
     }
@@ -366,7 +403,12 @@ const AI_KEPT: &[(&str, Default)] = &[
 ];
 
 fn ai_starts() -> Vec<(&'static str, Data)> {
-    vec![("compressed", Data::Bool(true)), ("pdfCompatible", Data::Bool(true)), ("embedICCProfile", Data::Bool(false))]
+    vec![
+        ("compatibility", text("Compatibility.ILLUSTRATOR19")),
+        ("compressed", Data::Bool(true)),
+        ("pdfCompatible", Data::Bool(true)),
+        ("embedICCProfile", Data::Bool(false)),
+    ]
 }
 
 fn eps_map(name: &str, d: &Data, p: &mut Map<String, Value>) -> std::result::Result<bool, HostError> {
@@ -555,7 +597,7 @@ fn png24_map(name: &str, d: &Data, p: &mut Map<String, Value>) -> std::result::R
     raster_map("ExportOptionsPNG24", name, d, p)
 }
 
-const PNG24_KEPT: &[(&str, Default)] = &[("matte", Default::Bool(true)), ("matteColor", Default::Unset), ("saveAsHTML", Default::Bool(false))];
+const PNG24_KEPT: &[(&str, Default)] = &[("matte", Default::Bool(true)), ("matteColor", Default::White), ("saveAsHTML", Default::Bool(false))];
 
 fn png24_starts() -> Vec<(&'static str, Data)> {
     vec![
@@ -583,7 +625,7 @@ fn jpeg_map(name: &str, d: &Data, p: &mut Map<String, Value>) -> std::result::Re
 }
 
 const JPEG_KEPT: &[(&str, Default)] =
-    &[("blurAmount", Default::Num(0.0)), ("matte", Default::Bool(true)), ("matteColor", Default::Unset), ("saveAsHTML", Default::Bool(false))];
+    &[("blurAmount", Default::Num(0.0)), ("matte", Default::Bool(true)), ("matteColor", Default::White), ("saveAsHTML", Default::Bool(false))];
 
 fn jpeg_starts() -> Vec<(&'static str, Data)> {
     vec![
@@ -607,6 +649,16 @@ fn svg_map(name: &str, d: &Data, p: &mut Map<String, Value>) -> std::result::Res
         "compressed" => {
             p.insert("_svgz".into(), json!(boolean(d, &what)?));
         }
+        "cssProperties" => {
+            let locations = ["ENTITIES", "PRESENTATIONATTRIBUTES", "STYLEATTRIBUTES", "STYLEELEMENTS"];
+            let styling = match member(d, "SVGCSSPropertyLocation", &locations, &what)? {
+                "ENTITIES" => "entities",
+                "PRESENTATIONATTRIBUTES" => "presentation",
+                "STYLEELEMENTS" => "css",
+                _ => "style",
+            };
+            p.insert("styling".into(), json!(styling));
+        }
         "preserveEditability" => {
             p.insert("preserveEditing".into(), json!(boolean(d, &what)?));
         }
@@ -620,7 +672,6 @@ fn svg_map(name: &str, d: &Data, p: &mut Map<String, Value>) -> std::result::Res
 
 const SVG_KEPT: &[(&str, Default)] = &[
     ("artboardRange", Default::Text("")),
-    ("cssProperties", Default::Member("SVGCSSPropertyLocation", "STYLEATTRIBUTES")),
     ("documentEncoding", Default::Member("SVGDocumentEncoding", "ASCII")),
     ("DTD", Default::Member("SVGDTDVersion", "SVG1_1")),
     ("fontSubsetting", Default::Member("SVGFontSubsetting", "ALLGLYPHS")),
@@ -638,15 +689,123 @@ fn svg_starts() -> Vec<(&'static str, Data)> {
     vec![
         ("compressed", Data::Bool(false)),
         ("coordinatePrecision", num(3.0)),
+        ("cssProperties", text("SVGCSSPropertyLocation.STYLEATTRIBUTES")),
         ("embedRasterImages", Data::Bool(false)),
         ("includeVariablesAndDatasets", Data::Bool(false)),
         ("preserveEditability", Data::Bool(false)),
     ]
 }
 
+/// The members of the enumeration `name` in [`ENUMS`].
+fn members_of(name: &str) -> &'static [&'static str] {
+    ENUMS.iter().find(|(n, _)| *n == name).map_or(&[][..], |(_, m)| *m)
+}
+
+fn autocad_map(name: &str, d: &Data, p: &mut Map<String, Value>) -> std::result::Result<bool, HostError> {
+    let what = format!("ExportOptionsAutoCAD.{name}");
+    let pick = |enumeration: &str| member(d, enumeration, members_of(enumeration), &what);
+    match name {
+        "alterPathsForAppearance" => {
+            p.insert("alterPaths".into(), json!(boolean(d, &what)?));
+        }
+        "colors" => {
+            let colors = match pick("AutoCADColors")? {
+                "Max8Colors" => json!(8),
+                "Max16Colors" => json!(16),
+                "Max256Colors" => json!(256),
+                _ => json!("true"),
+            };
+            p.insert("colors".into(), colors);
+        }
+        "convertTextToOutlines" => {
+            p.insert("outlineText".into(), json!(boolean(d, &what)?));
+        }
+        "exportFileFormat" => {
+            p.insert("_dwg".into(), json!(pick("AutoCADExportFileFormat")? == "DWG"));
+        }
+        "exportOption" => {
+            let preserve = if pick("AutoCADExportOption")? == "PreserveAppearance" { "appearance" } else { "editability" };
+            p.insert("preserve".into(), json!(preserve));
+        }
+        "exportSelectedArtOnly" => {
+            p.insert("selectedOnly".into(), json!(boolean(d, &what)?));
+        }
+        "rasterFormat" => {
+            p.insert("rasterFormat".into(), json!(if pick("AutoCADRasterFormat")? == "JPEG" { "jpeg" } else { "png" }));
+        }
+        "scaleLineweights" => {
+            p.insert("scaleLineweights".into(), json!(boolean(d, &what)?));
+        }
+        "unit" => {
+            let unit = match pick("AutoCADUnit")? {
+                "Points" => Unit::Points,
+                "Picas" => Unit::Picas,
+                "Inches" => Unit::Inches,
+                "Millimeters" => Unit::Millimeters,
+                "Centimeters" => Unit::Centimeters,
+                _ => Unit::Pixels,
+            };
+            p.insert("unit".into(), json!(unit.key()));
+        }
+        "unitScaleRatio" => {
+            let n = match d {
+                Data::Number(n) if n.is_finite() => *n,
+                _ => return Err(HostError::Type(format!("{what} must be a finite number"))),
+            };
+            // A percentage: the DXF writer's `scale` is `n / 100`, and its smallest scale (1e-6) is
+            // 0.0001%.
+            if !(0.0001..=1000.0).contains(&n) {
+                return Err(HostError::Range(format!("{what} must be at least 0.0001 and at most 1000")));
+            }
+            p.insert("scale".into(), json!((n / 100.0).max(*vectorcraft_cad::SCALE_RANGE.start())));
+        }
+        "version" => {
+            let version = match pick("AutoCADCompatibility")? {
+                "AutoCADRelease13" => "R13",
+                "AutoCADRelease14" => "R14",
+                "AutoCADRelease15" => "2000",
+                "AutoCADRelease18" => "2004",
+                "AutoCADRelease21" => "2007",
+                _ => "2010",
+            };
+            p.insert("version".into(), json!(version));
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn autocad_starts() -> Vec<(&'static str, Data)> {
+    vec![
+        ("alterPathsForAppearance", Data::Bool(false)),
+        ("convertTextToOutlines", Data::Bool(false)),
+        ("exportFileFormat", text("AutoCADExportFileFormat.DWG")),
+        ("exportOption", text("AutoCADExportOption.MaximizeEditability")),
+        ("exportSelectedArtOnly", Data::Bool(false)),
+        ("scaleLineweights", Data::Bool(false)),
+        ("version", text("AutoCADCompatibility.AutoCADRelease24")),
+    ]
+}
+
+/// The options object `d` with the options of a new `class` object it leaves out, or holds as
+/// `undefined`, added.
+fn with_starts(class: &OptionClass, d: &Data) -> Data {
+    let Data::Object(items) = d else { return d.clone() };
+    let mut items = items.clone();
+    for (k, v) in (class.starts)() {
+        match items.iter_mut().find(|(n, _)| n == k) {
+            Some((_, held)) if matches!(held, Data::Undefined) => *held = v,
+            Some(_) => {}
+            None => items.push((k.to_string(), v)),
+        }
+    }
+    Data::Object(items)
+}
+
 const PNG24: OptionClass = OptionClass { name: "ExportOptionsPNG24", map: png24_map, kept: PNG24_KEPT, starts: png24_starts };
 const JPEG: OptionClass = OptionClass { name: "ExportOptionsJPEG", map: jpeg_map, kept: JPEG_KEPT, starts: jpeg_starts };
 const SVG: OptionClass = OptionClass { name: "ExportOptionsSVG", map: svg_map, kept: SVG_KEPT, starts: svg_starts };
+const AUTOCAD: OptionClass = OptionClass { name: "ExportOptionsAutoCAD", map: autocad_map, kept: &[], starts: autocad_starts };
 
 /// An `ExportType`: the format `document.export` writes, the extensions a file name may already
 /// end with (the first is added), and its option class (`None`: no options are taken).
@@ -657,9 +816,9 @@ struct ExportKind {
 }
 
 fn export_kind(d: &Data) -> std::result::Result<ExportKind, HostError> {
-    let all = ENUMS.iter().find(|(n, _)| *n == "ExportType").map_or(&[][..], |(_, m)| *m);
     let raster = |format, extensions| ExportKind { format, extensions, options: None };
-    Ok(match member(d, "ExportType", all, "exportType")? {
+    Ok(match member(d, "ExportType", members_of("ExportType"), "exportType")? {
+        "AutoCAD" => ExportKind { format: "dxf", extensions: &["dxf"], options: Some(&AUTOCAD) },
         "PNG24" => ExportKind { format: "png", extensions: &["png"], options: Some(&PNG24) },
         "JPEG" => ExportKind { format: "jpg", extensions: &["jpg", "jpeg"], options: Some(&JPEG) },
         "SVG" => ExportKind { format: "svg", extensions: &["svg"], options: Some(&SVG) },
@@ -717,22 +876,40 @@ fn typename(d: &Data) -> Option<&str> {
 // ---- Files ----
 
 /// The path of the `File` argument `d`, or a `TypeError` naming the method.
-fn file_path<'a>(d: &'a Data, method: &str) -> std::result::Result<&'a str, HostError> {
+pub(super) fn file_path<'a>(d: &'a Data, method: &str) -> std::result::Result<&'a str, HostError> {
     vectorcraft_js::file_ref_path(d).ok_or_else(|| HostError::Type(format!("{method} needs a File")))
 }
 
 /// The error a refused path throws: the `File` error and the path.
-fn refused(message: &str, path: &str) -> HostError {
+pub(super) fn refused(message: &str, path: &str) -> HostError {
     HostError::Error(format!("{message}: {path}"))
 }
 
 /// Runs `f` with the commands' reads and writes held to the script's own grants
 /// ([`super::super::files::Disk::exact`]).
-fn exactly(h: &Host, f: impl FnOnce() -> Answer) -> Answer {
+pub(super) fn exactly<T>(h: &Host, f: impl FnOnce() -> Result<T, HostError>) -> Result<T, HostError> {
     h.disk.borrow_mut().exact = true;
     let r = f();
     h.disk.borrow_mut().exact = false;
     r
+}
+
+/// Writes each warning in a command's answer `result` to the console after `method`'s name.
+pub(super) fn command_warnings(h: &Host, method: &str, result: &Data) {
+    if let Data::Object(items) = result {
+        for (key, value) in items {
+            let warnings: &[Data] = match (key.as_str(), value) {
+                ("warning", Data::String(_)) => std::slice::from_ref(value),
+                ("warnings", Data::Array(warnings)) => warnings,
+                _ => continue,
+            };
+            for warning in warnings {
+                if let Data::String(warning) = warning {
+                    super::super::each_line(&format!("{method}: {warning}"), |line, cut| h.line(super::super::console::Entry::Log(line), cut));
+                }
+            }
+        }
+    }
 }
 
 /// Runs command `id` with `p` and writes each warning it gives to the console after `method`'s
@@ -740,14 +917,14 @@ fn exactly(h: &Host, f: impl FnOnce() -> Answer) -> Answer {
 /// a linked image an open could not read. → the command's answer.
 fn warned(h: &Host, method: &str, id: &str, p: &Value) -> Answer {
     let (answer, value) = super::super::command_value(h, id, p)?;
-    for w in value.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+    for w in value.get("warnings").and_then(Value::as_array).into_iter().flatten().take(super::MAX_LISTED).filter_map(Value::as_str) {
         super::super::each_line(&format!("{method}: {w}"), |line, cut| h.line(super::super::console::Entry::Log(line), cut));
     }
     Ok(answer)
 }
 
 /// The path to give a command for the real path `real`, or an error when it is not valid UTF-8.
-fn plain(real: std::path::PathBuf) -> std::result::Result<String, HostError> {
+pub(super) fn plain(real: std::path::PathBuf) -> std::result::Result<String, HostError> {
     crate::cmd::findfiles::plain(real).into_os_string().into_string().map_err(|_| HostError::Error("Script file path is not valid UTF-8".into()))
 }
 
@@ -784,8 +961,8 @@ fn doc_save_as(h: &Host, a: &[Data]) -> Answer {
     let given_options = given(arg(a, 2));
     // Without options, a path ending in `.ai`, `.eps` or `.pdf` takes the defaults a new options
     // object of that format's class holds.
-    let extension = path.rsplit(['/', '\\']).next().and_then(|n| n.rsplit_once('.')).map(|(_, e)| e.to_ascii_lowercase());
-    let by_extension = SAVE_CLASSES.iter().find(|(_, f)| Some(*f) == extension.as_deref()).map(|(c, _)| fresh(c));
+    let named_format = save_format_for_name(path, cfg!(windows)).map(|f| f.id);
+    let by_extension = SAVE_CLASSES.iter().find(|(_, f)| Some(*f) == named_format).map(|(c, _)| fresh(c));
     if let Some(o) = given_options.or(by_extension.as_ref()) {
         let name = typename(o);
         let Some((class, format)) = SAVE_CLASSES.iter().find(|(c, _)| Some(c.name) == name) else {
@@ -803,20 +980,38 @@ fn doc_save_as(h: &Host, a: &[Data]) -> Answer {
         } else if !q.is_empty() {
             p.insert("options".into(), Value::Object(q));
         }
-    } else {
-        let format = crate::cmd::fileio::format_for_name(path).map_or_else(|| super::with_doc(h, doc, |_, st| st.format), |f| f.id);
+    }
+    // Without options, the format of the file name as the platform reads it (on Windows, without
+    // trailing dots and spaces), else the document's own.
+    if !p.contains_key("format") {
+        let format = named_format.unwrap_or_else(|| super::with_doc(h, doc, |_, st| st.format));
         p.insert("format".into(), json!(format));
     }
     let real = h.disk.borrow().save_target(path).map_err(|m| refused(m, path))?;
     p.insert("path".into(), json!(plain(real)?));
-    exactly(h, || on_doc(h, doc.uid, false, |h| warned(h, "saveAs", "file.saveAs", &Value::Object(p))))?;
+    exactly(h, || on_doc(h, doc.uid, false, |h| warned(h, "Document.saveAs", "file.saveAs", &Value::Object(p))))?;
     Ok(Data::Undefined)
 }
 
-/// `path` with the extension of `kind` added, unless its name already ends with one of them.
-fn with_extension(path: &str, kind: &ExportKind, svgz: bool) -> String {
-    let extensions: &[&str] = if svgz { &["svgz"] } else { kind.extensions };
-    let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_lowercase();
+fn save_format_for_name(path: &str, windows: bool) -> Option<&'static crate::cmd::fileio::Format> {
+    let name = filename_for_suffix(path, windows);
+    // A name that is only a dot and an extension, such as `.pdf`, picks its format only for the
+    // `.ai`, `.eps` and `.pdf` options classes; any other name takes the usual extension rule.
+    match name.rsplit_once('.') {
+        Some(("", extension)) if SAVE_CLASSES.iter().any(|(_, f)| extension.eq_ignore_ascii_case(f)) => {
+            crate::cmd::fileio::format_for_name(&format!("x.{extension}"))
+        }
+        _ => crate::cmd::fileio::format_for_name(name),
+    }
+}
+
+pub(crate) fn filename_for_suffix(path: &str, windows: bool) -> &str {
+    let name = if windows { path.rsplit(['/', '\\']).next() } else { path.rsplit('/').next() }.unwrap_or(path);
+    if windows { name.trim_end_matches(['.', ' ']) } else { name }
+}
+
+pub(crate) fn with_extension(path: &str, extensions: &[&str], windows: bool) -> String {
+    let name = filename_for_suffix(path, windows).to_lowercase();
     match extensions.first() {
         Some(first) if !extensions.iter().any(|e| name.ends_with(&format!(".{e}"))) => format!("{path}.{first}"),
         _ => path.to_string(),
@@ -836,19 +1031,45 @@ fn doc_export_file(h: &Host, a: &[Data]) -> Answer {
             None => Map::new(),
         },
         Some(o) => match kind.options {
+            // An AutoCAD option left out takes its help page's default, not the DXF writer's.
+            Some(class) if class.name == AUTOCAD.name => options_params(class, &with_starts(class, o))?,
             Some(class) => options_params(class, o)?,
             None if matches!(o, Data::Null) => return Err(HostError::Type("the options must be an object".into())),
             None => return Err(HostError::Error(format!("options for {} are not available yet", kind.format))),
         },
     };
-    let svgz = p.remove("_svgz").and_then(|v| v.as_bool()).unwrap_or(false);
+    // `AutoCADExportFileFormat.DWG` writes the same drawing as a DWG file.
+    let kind = match p.remove("_dwg") {
+        Some(Value::Bool(true)) => ExportKind { format: "dwg", extensions: &["dwg"], options: kind.options },
+        _ => kind,
+    };
+    if kind.format == "dwg" && matches!(p.get("version").and_then(Value::as_str), Some("R13" | "R14")) {
+        return Err(HostError::Error("AutoCADExportFileFormat.DWG needs AutoCADRelease15 or a later version".into()));
+    }
+    // A DXF or DWG version before 2004 holds no true color: with `colors` left out it takes 256
+    // indexed colors, and `AutoCADColors.TrueColors` with it throws.
+    if matches!(kind.format, "dxf" | "dwg") && matches!(p.get("version").and_then(Value::as_str), Some("R13" | "R14" | "2000")) {
+        match p.get("colors") {
+            None => {
+                p.insert("colors".into(), json!(256));
+            }
+            Some(c) if c.as_str() == Some("true") => {
+                return Err(HostError::Error("AutoCADColors.TrueColors needs AutoCADRelease18 or a later version".into()));
+            }
+            Some(_) => {}
+        }
+    }
+    // An SVG export to a name that ends with `.svgz` writes a compressed file, whatever `compressed` holds.
+    let svgz_name = path.rsplit(['/', '\\']).next().is_some_and(|n| n.to_lowercase().ends_with(".svgz"));
+    let svgz = p.remove("_svgz").and_then(|v| v.as_bool()).unwrap_or(false) || (kind.format == "svg" && svgz_name);
     let clip = p.remove("_clip").and_then(|v| v.as_bool()).unwrap_or(false);
     let (hs, vs) = (p.remove("_h").and_then(|v| v.as_f64()).unwrap_or(100.0), p.remove("_v").and_then(|v| v.as_f64()).unwrap_or(100.0));
     if (hs - vs).abs() > 1e-9 {
         return Err(HostError::Error("different horizontalScale and verticalScale are not available yet".into()));
     }
     // A raster file has one pixel per point at 100%, whatever the document's raster effects resolution.
-    if kind.format != "svg" {
+    // A DXF's or DWG's `scale` is its drawing units per unit, from `unitScaleRatio` divided by 100.
+    if !matches!(kind.format, "svg" | "dxf" | "dwg") {
         p.insert("scale".into(), json!(hs / 100.0));
     }
     let format = if svgz { "svgz" } else { kind.format };
@@ -861,10 +1082,10 @@ fn doc_export_file(h: &Host, a: &[Data]) -> Answer {
     } else {
         p.insert("useArtboards".into(), json!(false));
     }
-    let named = with_extension(path, &kind, svgz);
+    let named = with_extension(path, if svgz { &["svgz"] } else { kind.extensions }, cfg!(windows));
     let real = h.disk.borrow().save_target(&named).map_err(|m| refused(m, &named))?;
     p.insert("path".into(), json!(plain(real)?));
-    exactly(h, || on_doc(h, doc.uid, false, |h| warned(h, "exportFile", "document.export", &Value::Object(p))))?;
+    exactly(h, || on_doc(h, doc.uid, false, |h| warned(h, "Document.exportFile", "document.export", &Value::Object(p))))?;
     Ok(Data::Undefined)
 }
 
@@ -913,9 +1134,19 @@ fn app_open(h: &Host, a: &[Data]) -> Answer {
     }
     // The command opens the given path; a real path that is not valid UTF-8 is still refused.
     let real = h.disk.borrow().open_target(path).map_err(|m| refused(m, path))?;
+    // The document's size is read before any of it is; a placed image keeps its own limit and message.
+    if std::fs::metadata(&real).is_ok_and(|m| m.len() > super::super::files::MAX_OPEN_BYTES) {
+        return Err(refused(super::super::files::OPEN_TOO_LARGE, path));
+    }
     plain(real)?;
     p.insert("path".into(), json!(plain(std::path::PathBuf::from(path))?));
-    let r = exactly(h, || warned(h, "open", "document.open", &Value::Object(p)))?;
+    let r = crate::cmd::fileio::with_read_limit(super::super::files::MAX_OPEN_BYTES as usize, || {
+        exactly(h, || warned(h, "app.open", "document.open", &Value::Object(p)))
+    })
+    .map_err(|e| match e {
+        HostError::Error(message) if message == crate::cmd::fileio::READ_TOO_LARGE => refused(super::super::files::OPEN_TOO_LARGE, path),
+        e => e,
+    })?;
     let index = match &r {
         Data::Object(items) => items.iter().find_map(|(k, v)| match (k.as_str(), v) {
             ("index", Data::Number(n)) => whole(*n).and_then(|i| usize::try_from(i).ok()),
@@ -1010,12 +1241,13 @@ const SAVES_SOME_ARTBOARDS: &str =
     "the save would keep only some of its artboards: save it with saveAs first, or close with SaveOptions.DONOTSAVECHANGES";
 
 /// Whether the file that saving `st` with its remembered options writes would omit artboards. A
-/// PDF with `useArtboards: false` holds one page of the art's bounds. A native file, or a `.ai`
-/// file other than a legacy version 7 one, with `separateArtboards` holds every artboard, and its
-/// `range` names only the separate files. An EPS file embeds the whole document in its main file,
-/// so its `artboardRange` never omits an artboard from what reopens.
+/// PDF with `useArtboards: false` holds one page of the art's bounds. A native file holds every
+/// artboard, and its `range` names only the separate files of `separateArtboards`. A `.ai` file
+/// other than a legacy version 7 one with `separateArtboards` holds every artboard too. An EPS
+/// file embeds the whole document in its main file, so its `artboardRange` never omits an artboard
+/// from what reopens.
 fn picks_artboards(st: &crate::doc_state::DocState) -> bool {
-    if st.format == "eps" {
+    if matches!(st.format, "eps" | "vectorcraft" | "template") {
         return false;
     }
     let options = Value::Object(crate::cmd::fileio::remembered_save_options(st));
@@ -1027,7 +1259,7 @@ fn picks_artboards(st: &crate::doc_state::DocState) -> bool {
         return true;
     }
     let legacy = crate::cmd::fileio::saves_legacy_ai(st.format, &options);
-    if matches!(st.format, "vectorcraft" | "template" | "ai" | "ait") && options.get("separateArtboards") == Some(&Value::Bool(true)) && !legacy {
+    if matches!(st.format, "ai" | "ait") && options.get("separateArtboards") == Some(&Value::Bool(true)) && !legacy {
         return false;
     }
     let count = st.doc.artboards.len();
@@ -1085,7 +1317,7 @@ fn doc_close(h: &Host, a: &[Data]) -> Answer {
                 let name = super::with_doc(h, doc, |_, st| st.title());
                 let real = h.disk.borrow().save_target(&path).map_err(|m| refused(m, &name))?;
                 let p = json!({"path": plain(real)?, "format": format});
-                exactly(h, || on_doc(h, doc.uid, false, |h| warned(h, "close", "file.saveAs", &p)))?;
+                exactly(h, || on_doc(h, doc.uid, false, |h| warned(h, "Document.close", "file.saveAs", &p)))?;
             }
             _ => return Err(HostError::Error(UNSAVED_CHANGES.into())),
         }
@@ -1122,12 +1354,15 @@ pub(super) fn document_members(l: &Link) -> Vec<Described> {
         ("saved", property(l, doc_saved, doc_set_saved), typed("boolean")),
         ("close", method(l, doc_close), returns("undefined", &[("saveOptions", "SaveOptions")])),
     ])
+    .into_iter()
+    .chain(screens::document_members(l))
+    .collect()
 }
 
 /// The option classes: each `new Name()` gives a record with its `typename` and the defaults its
 /// help page gives for the options mapped here.
 pub(super) fn classes(link: &Link) -> Vec<HostClass> {
-    let all = SAVE_CLASSES.iter().map(|(c, _)| c).chain([&PNG24, &JPEG, &SVG]);
+    let all = SAVE_CLASSES.iter().map(|(c, _)| c).chain([&PNG24, &JPEG, &SVG, &AUTOCAD]);
     all.map(|c| {
         let l = link.clone();
         let f: HostFunction = Rc::new(move |_: Vec<Data>| {
@@ -1136,5 +1371,40 @@ pub(super) fn classes(link: &Link) -> Vec<HostClass> {
         });
         HostClass { construct: Some(f), ..class(c.name, None, Vec::new(), None) }
     })
+    .chain(screens::classes(link))
     .collect()
+}
+
+#[cfg(test)]
+mod save_format_tests {
+    use super::save_format_for_name;
+
+    #[test]
+    fn save_as_selects_the_format_from_windows_filename_aliases() {
+        for extension in ["svg", "svgz", "ai", "eps", "pdf"] {
+            for suffix in [".", " ", ". .  ", "..."] {
+                for prefix in ["", "/exports/", "C:\\exports\\"] {
+                    let name = format!("{prefix}drawing.{}{suffix}", extension.to_ascii_uppercase());
+                    assert_eq!(save_format_for_name(&name, true).map(|f| f.id), Some(extension), "{name}");
+                    assert!(save_format_for_name(&name, false).is_none(), "{name}");
+                }
+            }
+        }
+        for name in ["drawing", "drawing. . ", "drawing.svg\t", "drawing.svg\u{a0}", "folder.svg/drawing", "folder.svg\\drawing"] {
+            assert!(save_format_for_name(name, true).is_none(), "{name}");
+        }
+        // Production passes `cfg!(windows)`; a Windows host still splits this name at the backslash.
+        #[cfg(unix)]
+        assert_eq!(save_format_for_name("proof\\.svg", false).map(|f| f.id), Some("svg"));
+        #[cfg(windows)]
+        assert!(save_format_for_name("proof\\.svg", false).is_none());
+        for windows in [false, true] {
+            assert_eq!(save_format_for_name(".pdf", windows).map(|f| f.id), Some("pdf"));
+            assert!(save_format_for_name(".svg", windows).is_none());
+            assert!(save_format_for_name("/exports/.png", windows).is_none());
+            assert_eq!(save_format_for_name("/exports/.eps", windows).map(|f| f.id), Some("eps"));
+            assert_eq!(save_format_for_name("drawing.svg", windows).map(|f| f.id), Some("svg"));
+            assert_eq!(save_format_for_name("drawing.svgz", windows).map(|f| f.id), Some("svgz"));
+        }
+    }
 }

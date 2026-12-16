@@ -1,13 +1,14 @@
 //! Windows metafiles another app copied paste as vector art (M4.95, through the system clipboard
-//! service of M4.57).
+//! service of M4.57), and so do copied EPS, `.ai` and CAD drawing files.
 
+use craft::platform::clipboard::Flavor;
 use serde_json::json;
 use vectorcraft_doc::NodeKind;
 use vectorcraft_engine::Session;
-use vectorcraft_engine::cmd::clipboard::{AI, EMF, EPS, Flavour, PASTE_ORDER, PDF, PNG, TEXT, file_flavour};
+use vectorcraft_engine::cmd::clipboard::{AI, DWG, DXF, EMF, EPS, Flavour, HPGL, PASTE_ORDER, PDF, PNG, TEXT, file_flavour};
 use vectorcraft_testkit::ai;
 
-use crate::sysclip::import_command;
+use crate::sysclip::{engine_flavour, import_command, imports_as_image};
 use crate::tests_sysclip::{app, blue_png, copy_elsewhere, pasted, run};
 
 #[test]
@@ -72,4 +73,23 @@ fn a_copied_ai_file_pastes_from_its_editing_data() {
     app.paste_from_host(&crate::testing::ui_context(), Flavour { mime: AI, data: file }, egui::Modifiers::COMMAND);
     let names: Vec<String> = pasted(&app).iter().map(|n| n.name.clone().unwrap_or_default()).collect();
     assert_eq!(names, ["Pair", "Ring", "Window", "Shaded", "", "Sub", ""]);
+}
+
+/// A DXF or DWG drawing or an HP-GL plot file copied in a file manager keeps its type through the
+/// platform clipboard and pastes through `clipboard.importCad` as vector art.
+#[test]
+fn a_copied_cad_file_pastes_as_its_drawing() {
+    for (mime, format) in [(DXF, "dxf"), (DWG, "dwg"), (HPGL, "hpgl")] {
+        let (cmd, params) = import_command(&Flavour { mime, data: vec![1] }, None);
+        assert_eq!((cmd, &params["format"]), ("clipboard.importCad", &json!(format)));
+        assert!(!imports_as_image(mime), "{mime}");
+        assert_eq!(engine_flavour(Flavor::new(mime.to_string(), vec![1])).map(|f| f.mime), Some(mime));
+    }
+    let plot = b"IN;SP1;PA0,0;PD1016,0,1016,1016,0,1016,0,0;PU;".to_vec();
+    let (mut app, _) = app();
+    app.paste_from_host(&crate::testing::ui_context(), Flavour { mime: HPGL, data: plot }, egui::Modifiers::COMMAND);
+    let p = pasted(&app);
+    assert!(!p.is_empty() && p.iter().all(|n| matches!(n.kind, NodeKind::Path { .. } | NodeKind::Group { .. })), "{p:?}");
+    let b = p[0].geometric_bounds().unwrap();
+    assert!((b.width() - 72.0).abs() < 0.5, "an inch wide: {b:?}");
 }

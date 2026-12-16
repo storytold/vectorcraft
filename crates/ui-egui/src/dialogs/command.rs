@@ -10,7 +10,7 @@ use craft::ui::runtime::env::{Label, LengthUnits, UnitKind};
 use serde_json::{Map, Value};
 
 use super::form;
-use super::host::{HeldOptions, open_held_with};
+use super::host::{HeldOptions, PreviewsOn as _, open_held_with, preview_canvas};
 use super::preview::LivePreview;
 use crate::VectorcraftApp;
 
@@ -119,11 +119,12 @@ pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, mut par
     let setting = Setting::of(app);
     let fields = form::fields_of(&command_params(command, &params, setting), &params);
     let token = Arc::new(());
+    let canvas = preview_canvas(app);
     let dialog = {
         let (key, heading, opening) = (command.to_string(), heading_label(label), params.clone());
         HostedParamDialog::command(&ctx, command, fields, move |fields| {
             ParamDialog::command(key.clone(), heading.clone(), command_params(&key, &opening, setting))
-                .previews(previews)
+                .previews_on(previews, canvas)
                 .values(craft::ui::contract::Bind::bound(fields))
         })
         // The Preview box starts off, as production's dialogs did (#5360).
@@ -224,7 +225,7 @@ fn confirm(app: &mut VectorcraftApp, token: &Arc<()>, fields: &DialogFields) -> 
         open.preview.clone().commit(app, &open.command, value)
     } else {
         // A tool's click-to-size shape (Flare) goes on the active perspective plane while the grid shows.
-        let at = |x: &str, y: &str| Some(vectorcraft_geom::Point::new(value.get(x)?.as_f64()?, value.get(y)?.as_f64()?));
+        let at = |x: &str, y: &str| Some(craft_geom::Point::new(value.get(x)?.as_f64()?, value.get(y)?.as_f64()?));
         match at("cx", "cy").or_else(|| at("x", "y")).and_then(|pt| vectorcraft_engine::perspective_click(&app.session, &open.command, &value, pt)) {
             Some((c, p)) => app.run(&c, p),
             None => app.run(&open.command, value),
@@ -349,8 +350,7 @@ fn heading_in(lang: crate::i18n::Lang, label: &str) -> String {
 /// too (#5360), as public tutorials of the dialog show, and Type Tools › Release Type on a Path
 /// works the same way (#5532), and so do Image Tools › Remove Background and Color Mask and
 /// Cutting Tools › Weed Box and Lines, Banner Hems and Grommets and Nest Shapes, and Path
-/// Precision Tools › Common Tangents and the bounding shapes (Add Bounding Rectangle… and Add
-/// Bounding Circle…). (Cancel rolls a preview back whichever dialog started it.)
+/// Precision Tools' bounding shapes (Add Bounding Rectangle… and Add Bounding Circle…). (Cancel rolls a preview back whichever dialog started it.)
 fn previews(command: &str, opening: &Map<String, Value>) -> bool {
     match command {
         "object.repeat.options" => opening.contains_key("gridType"),
@@ -361,7 +361,6 @@ fn previews(command: &str, opening: &Map<String, Value>) -> bool {
         | crate::addons::cutting::WEED
         | crate::addons::cutting::BANNER
         | crate::addons::cutting::NEST
-        | crate::addons::pathtools::COMMON_TANGENTS
         | crate::addons::pathtools::BOUNDING_RECTANGLE
         | crate::addons::pathtools::BOUNDING_CIRCLE => true,
         _ => false,
@@ -465,7 +464,6 @@ fn order(command: &str) -> &'static [&'static str] {
         }
         crate::addons::cutting::BRIDGES => &["width", "count", "direction", "keepOriginal"],
         crate::addons::packaging::SET_ROLE_SWATCH => &["role", "swatch"],
-        crate::addons::pathtools::COMMON_TANGENTS => &["tangents", "centerline"],
         crate::addons::pathtools::BOUNDING_RECTANGLE | crate::addons::pathtools::BOUNDING_CIRCLE => &["offset", "each"],
         "object.path.cleanUp" => &["strayPoints", "unpaintedObjects", "emptyTextPaths", "hairlineSlivers", "sliverWidth"],
         _ => &[],
@@ -484,7 +482,6 @@ fn choices(command: &str, key: &str) -> Option<form::Choices> {
         ("text.areaOptions", "firstBaseline") => Some(FIRST_BASELINE),
         ("text.areaOptions", "verticalAlign") => Some(VERTICAL_ALIGN),
         (crate::addons::cutting::WEED, "direction") => Some(crate::addons::cutting::WEED_DIRECTIONS),
-        (crate::addons::pathtools::COMMON_TANGENTS, "tangents") => Some(crate::addons::pathtools::TANGENT_KINDS),
         (crate::addons::image::REMOVE_BACKGROUND | crate::addons::image::COLOR_MASK, "background") => Some(crate::addons::image::BACKGROUNDS),
         (crate::addons::image::REMOVE_BACKGROUND | crate::addons::image::COLOR_MASK, "match") => Some(crate::addons::image::MATCHES),
         ("object.rasterize", "antiAlias") => Some(RASTERIZE_ANTI_ALIAS),
@@ -1191,5 +1188,90 @@ mod tests {
         assert!(lengths("object.path.cleanUp").contains(&"sliverWidth"));
         assert!(lengths("select.object.hairlineSlivers").contains(&"width"));
         assert_eq!(length_range("object.path.cleanUp", "sliverWidth"), Some(vectorcraft_engine::HAIRLINE_SLIVER_WIDTH_RANGE));
+    }
+
+    /// The dialogs `ui.inspect` lists, by id and key.
+    fn inspected_kinds(app: &VectorcraftApp) -> Vec<Value> {
+        let dialogs = app.dialogs().unwrap().with(|host| craft::automation::dialogs::inspect(host));
+        dialogs.as_array().unwrap().iter().map(|d| json!([d["id"], d["key"]])).collect()
+    }
+
+    /// `ui.paramDialog` without a command it can open, or with a label or params of the wrong type, is an error that
+    /// opens no dialog and leaves the dialog already open in place.
+    #[test]
+    fn param_dialog_refuses_a_missing_empty_or_unknown_command() {
+        let mut app = windowed();
+        let refused = [
+            (json!({}), "missing `command`"),
+            (json!({"command": null, "params": {}}), "missing `command`"),
+            (json!({"command": "", "params": {}}), "`command` must name a command"),
+            (json!({"command": 5, "params": {}}), "`command` must be a string"),
+            (json!({"command": "no.such", "params": {}}), "unknown command `no.such`"),
+            (json!({"command": "gradient.presets.save", "label": 7, "params": {"name": "a"}}), "`label` must be a string"),
+            (json!({"command": "gradient.presets.save", "params": ["a"]}), "`params` must be an object"),
+            (json!({"command": "edit.findReplace", "params": "a"}), "`params` must be an object"),
+        ];
+        for (params, want) in &refused {
+            let e = app.run("ui.paramDialog", params.clone()).unwrap_err();
+            assert!(e.contains(want), "{params}: {e}");
+            assert!(app.command_dialog.open.is_none(), "{params}: no dialog opens");
+            assert_eq!(inspected_kinds(&app), Vec::<Value>::new(), "{params}: ui.inspect lists no dialog");
+        }
+        app.run("ui.paramDialog", json!({"command": "gradient.presets.save", "label": "Gradient Preset", "params": {"name": "a"}})).unwrap();
+        pump(&mut app);
+        let (id, kinds) = (id_of(&app), inspected_kinds(&app));
+        // Which opening of the dialog shows: the host numbers every open, so a dialog opened again has a new number.
+        let shown_serial = |app: &VectorcraftApp, id: DialogId| app.dialogs().unwrap().with(|host| host.open_serial(id));
+        let serial = shown_serial(&app, id);
+        assert_eq!(kinds.len(), 1, "{kinds:?}");
+        assert!(serial.is_some());
+        for (params, want) in &refused {
+            let e = app.run("ui.paramDialog", params.clone()).unwrap_err();
+            assert!(e.contains(want), "{params}: {e}");
+            assert_eq!(id_of(&app), id, "{params}: the open dialog stays");
+            assert_eq!(shown_serial(&app, id), serial, "{params}: the same opening of the dialog stays");
+            assert_eq!(inspected_kinds(&app), kinds, "{params}: ui.inspect lists the same dialog");
+        }
+    }
+
+    /// `ui.paramDialog` on the command of a plug-in still loading in the background waits for the plug-in to install and
+    /// opens its dialog, as running the command waits for it.
+    #[test]
+    fn param_dialog_waits_for_a_plug_in_still_loading() {
+        use vectorcraft_plugins::wat as tpl;
+        let id = "test.ui.paramdialogloading";
+        let dir = std::env::temp_dir().join(format!("vectorcraft-ui-param-dialog-loading-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = format!(r#"{{"id":"{id}","name":"Test {id}","version":"1","kind":"filter","commands":[{{"id":"look","label":"Look"}}]}}"#);
+        std::fs::write(dir.join(format!("{id}.wasm")), wat::parse_str(tpl::returning(&manifest, r#"{"objects":[]}"#)).unwrap()).unwrap();
+        let mut app = windowed();
+        app.session.load_plugins_in_background(true);
+        app.session.attach_plugin_store(dir.clone());
+        let command = format!("plugin.{id}.look");
+        let loading = app.session.plugins_loading();
+        let before = vectorcraft_engine::find_command(&command).is_some();
+        let opened = app.run("ui.paramDialog", json!({"command": command, "params": {}}));
+        let (after, shown) = (vectorcraft_engine::find_command(&command).is_some(), app.command_dialog.open.is_some());
+        vectorcraft_plugins::registry::remove(id);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(loading, "the store loads in the background");
+        assert!(!before, "the plug-in's command is not registered while it loads");
+        opened.unwrap();
+        assert!(after, "the plug-in installed before the dialog opened");
+        assert!(shown, "the plug-in's dialog opens");
+    }
+
+    /// `tool.options` without a tool, or with one that is not a string, is an error that names the parameter.
+    #[test]
+    fn tool_options_refuses_a_missing_or_wrongly_typed_tool() {
+        let mut app = windowed();
+        for (params, want) in
+            [(json!({}), "missing `tool`"), (json!({"tool": null}), "missing `tool`"), (json!({"tool": 3}), "`tool` must be a string")]
+        {
+            let e = app.run("tool.options", params.clone()).unwrap_err();
+            assert!(e.contains(want), "{params}: {e}");
+            assert_eq!(inspected_kinds(&app), Vec::<Value>::new(), "{params}: ui.inspect lists no dialog");
+        }
     }
 }

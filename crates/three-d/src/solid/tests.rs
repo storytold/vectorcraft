@@ -1,4 +1,4 @@
-use vectorcraft_geom::{BezPath, FillRule, PathData, Point, Rect};
+use craft_geom::{BezPath, FillRule, PathData, Point, Rect};
 
 use super::*;
 
@@ -303,7 +303,7 @@ fn a_bevel_cuts_sharp_corners_square() {
 /// points together there: the cap's outline draws no straight segment of no length at that corner.
 #[test]
 fn a_cap_draws_no_empty_segment_at_a_corner_cut_square() {
-    use vectorcraft_geom::kurbo::PathEl;
+    use craft_geom::kurbo::PathEl;
     let mut art = BezPath::new();
     art.move_to((50.0, 0.0));
     art.line_to((56.0, 100.0));
@@ -429,7 +429,7 @@ fn a_plane_turns_about_the_given_centre() {
 #[test]
 fn inflate_covers_the_shape_and_puffs_by_the_volume() {
     let mut c = BezPath::new();
-    c.extend(vectorcraft_geom::kurbo::Shape::path_elements(&vectorcraft_geom::kurbo::Circle::new((100.0, 100.0), 50.0), 0.01));
+    c.extend(craft_geom::kurbo::Shape::path_elements(&craft_geom::kurbo::Circle::new((100.0, 100.0), 50.0), 0.01));
     let (p, b) = shape(&c);
     let f = inflate(&p, FillRule::EvenOdd, b, Inflate::default(), front()).unwrap();
     // Straight on, the cushion covers the circle (sampled as a polygon) and nothing else.
@@ -689,7 +689,7 @@ fn anatomy(p: &PathData) -> [usize; 4] {
         let count = if sp.closed { sp.anchors.len() } else { sp.anchors.len().saturating_sub(1) };
         n[0] += (0..count).filter(|i| !sp.segment_is_line(*i)).count();
         n[1] += count;
-        n[2] += sp.anchors.iter().filter(|a| a.kind == vectorcraft_geom::AnchorKind::Smooth).count();
+        n[2] += sp.anchors.iter().filter(|a| a.kind == craft_geom::AnchorKind::Smooth).count();
         n[3] += sp.anchors.len();
     }
     n
@@ -698,9 +698,9 @@ fn anatomy(p: &PathData) -> [usize; 4] {
 /// `b` flattened to within 1e-6 pt, each point moved by `map`.
 fn fine(b: &BezPath, map: impl Fn(Point) -> Point) -> Vec<Vec<Point>> {
     let mut out: Vec<Vec<Point>> = vec![];
-    vectorcraft_geom::kurbo::flatten(b, 1e-6, |el| match el {
-        vectorcraft_geom::kurbo::PathEl::MoveTo(p) => out.push(vec![map(p)]),
-        vectorcraft_geom::kurbo::PathEl::LineTo(p) => out.last_mut().into_iter().for_each(|r| r.push(map(p))),
+    craft_geom::kurbo::flatten(b, 1e-6, |el| match el {
+        craft_geom::kurbo::PathEl::MoveTo(p) => out.push(vec![map(p)]),
+        craft_geom::kurbo::PathEl::LineTo(p) => out.last_mut().into_iter().for_each(|r| r.push(map(p))),
         _ => {}
     });
     out
@@ -846,7 +846,7 @@ fn the_inflate_membrane_matches_known_solutions() {
     // ∇²φ = −1, zero on the outline: a disc of radius r peaks at r²/4, a square of side l at
     // about 0.07367 l².
     let mut c = BezPath::new();
-    c.extend(vectorcraft_geom::kurbo::Shape::path_elements(&vectorcraft_geom::kurbo::Circle::new((100.0, 100.0), 50.0), 0.01));
+    c.extend(craft_geom::kurbo::Shape::path_elements(&craft_geom::kurbo::Circle::new((100.0, 100.0), 50.0), 0.01));
     let (p, b) = shape(&c);
     let r = rings(&p, FillRule::EvenOdd, 100.0, MAX_SOLID_POINTS).unwrap();
     let disc = Membrane::solve(&r, &Edges::new(&r).unwrap(), b.origin(), b.width() / 48.0, 49, 49);
@@ -862,6 +862,8 @@ fn the_inflate_membrane_matches_known_solutions() {
     // not a crease. A crease would be one bend far larger than its neighbours.)
     let bends: Vec<f64> = along.windows(3).map(|w| w[0] - 2.0 * w[1] + w[2]).collect();
     let largest = bends.iter().fold(0.0f64, |m, b| m.max(b.abs()));
+    // 17 heights from 10 to 90 in steps of 5 give 15 bends.
+    assert_eq!(bends.len(), 15, "{bends:?}");
     assert!(bends.windows(2).all(|w| (w[1] - w[0]).abs() < 0.4 * largest), "no kink: {bends:?}");
     // Zero (or just below, extrapolated) on the outline.
     assert!(sq.at(Point::new(0.0, 50.0)).abs() < 1.0 && sq.at(Point::new(50.0, 0.0)).abs() < 1.0);
@@ -880,7 +882,7 @@ fn inflate_cells_across_a_hole_edge_are_cut_to_the_shape() {
     let (p, r) = shape(&b);
     let v = View { rotation_x: -21.88, rotation_y: -23.4, rotation_z: 9.06, ..front() };
     let f = inflate(&p, FillRule::EvenOdd, r, Inflate::default(), v).unwrap();
-    assert!(f.iter().all(|f| f.contours.len() == 1), "every facet is one piece of the surface");
+    assert!(!f.is_empty() && f.iter().all(|f| f.contours.len() == 1), "every facet is one piece of the surface");
     // Straight on, the facets still cover exactly the shape.
     let flat = inflate(&p, FillRule::EvenOdd, r, Inflate::default(), front()).unwrap();
     assert!(close(area(&flat), 220.0 * 220.0 - 100.0 * 90.0, 1e-3), "{}", area(&flat));
@@ -920,7 +922,7 @@ fn small_curves_take_few_points_and_rotate_takes_large_outlines() {
     // Each piece stays within the tolerance of the curve: a circle's chords sag at most 0.05 pt
     // here (1/2000 of its 100 pt size is less).
     let mut c = BezPath::new();
-    c.extend(vectorcraft_geom::kurbo::Shape::path_elements(&vectorcraft_geom::kurbo::Circle::new((50.0, 50.0), 50.0), 0.01));
+    c.extend(craft_geom::kurbo::Shape::path_elements(&craft_geom::kurbo::Circle::new((50.0, 50.0), 50.0), 0.01));
     let (p, r) = shape(&c);
     let ring = &rings(&p, FillRule::EvenOdd, 100.0, MAX_SOLID_POINTS).unwrap()[0];
     for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
@@ -1285,8 +1287,8 @@ fn a_flat_inflate_solved_as_taken_matches_one_solved_first() {
     let mut frame = square(-10.0, -10.0, 260.0);
     frame.extend(square(-8.0, -8.0, 256.0));
     let mut circle = BezPath::new();
-    circle.extend(vectorcraft_geom::kurbo::Shape::path_elements(&vectorcraft_geom::kurbo::Circle::new((180.0, 60.0), 50.0), 0.01));
-    let mut bad = vectorcraft_geom::SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0), Point::new(10.0, 10.0)], true);
+    circle.extend(craft_geom::kurbo::Shape::path_elements(&craft_geom::kurbo::Circle::new((180.0, 60.0), 50.0), 0.01));
+    let mut bad = craft_geom::SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0), Point::new(10.0, 10.0)], true);
     bad.anchors[1].h_out = Point::new(f64::NAN, 0.0);
     let paths = [shape(&square(0.0, 0.0, 100.0)).0, shape(&frame).0, PathData::new(vec![]), PathData::new(vec![bad]), shape(&circle).0];
     let shapes: Vec<(&PathData, FillRule)> = paths.iter().map(|p| (p, FillRule::EvenOdd)).collect();
@@ -1329,13 +1331,13 @@ fn a_flat_inflate_refuses_a_shape_past_the_point_limit_as_one_solved_first() {
     use super::inflate::might_fit;
     let many = MAX_SOLID_POINTS * 3 + 10;
     let anchors: Vec<Point> = (0..many).map(|i| Point::new((i % 200) as f64, (i / 200) as f64 / 10.0)).collect();
-    let long = PathData::new(vec![vectorcraft_geom::SubPath::polyline(&anchors, true)]);
+    let long = PathData::new(vec![craft_geom::SubPath::polyline(&anchors, true)]);
     let mut nan = anchors.clone();
     if let Some(last) = nan.last_mut() {
         *last = Point::new(f64::NAN, 0.0);
     }
-    let invalid = PathData::new(vec![vectorcraft_geom::SubPath::polyline(&nan, true)]);
-    let dots = PathData::new((0..=MAX_SOLID_POINTS).map(|i| vectorcraft_geom::SubPath::polyline(&[Point::new(i as f64, 0.0)], false)).collect());
+    let invalid = PathData::new(vec![craft_geom::SubPath::polyline(&nan, true)]);
+    let dots = PathData::new((0..=MAX_SOLID_POINTS).map(|i| craft_geom::SubPath::polyline(&[Point::new(i as f64, 0.0)], false)).collect());
     let square = shape(&square(0.0, 0.0, 100.0)).0;
     assert!(might_fit(&square) && !might_fit(&long) && !might_fit(&invalid) && !might_fit(&dots));
     let paths = [square, long, invalid, dots];
@@ -1364,7 +1366,7 @@ fn nonzero_shapes_keep_the_middle_a_same_way_contour_encloses() {
         if clockwise {
             pts.reverse();
         }
-        vectorcraft_geom::SubPath::polyline(&pts, true)
+        craft_geom::SubPath::polyline(&pts, true)
     };
     let (outer, inner) = (Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(25.0, 25.0, 75.0, 75.0));
     let nested = |inner_clockwise: bool| PathData::new(vec![rect(outer, false), rect(inner, inner_clockwise)]);
@@ -1414,7 +1416,7 @@ fn many_small_rings_far_apart_are_too_complex() {
 #[test]
 fn crossing_contours_make_one_outline() {
     let rect = |r: Rect| {
-        vectorcraft_geom::SubPath::polyline(&[Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)], true)
+        craft_geom::SubPath::polyline(&[Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)], true)
     };
     // The stem, an arm starting inside it, and a leg starting inside the arm.
     let k = PathData::new(vec![
@@ -1424,7 +1426,7 @@ fn crossing_contours_make_one_outline() {
     ]);
     let b = k.bounds().unwrap();
     for rule in [FillRule::NonZero, FillRule::EvenOdd] {
-        let filled = vectorcraft_pathops::area(&k, rule);
+        let filled = craft_pathops::area(&k, rule);
         assert!(close(area(&plane(&k, rule, b, front()).unwrap()), filled, 1e-6), "{rule:?}: Rotate");
         let f = extrude(&k, rule, b, Extrude::default(), front()).unwrap();
         assert_eq!(f.len(), 1, "{rule:?}: straight on, only the front cap shows");
@@ -1434,7 +1436,7 @@ fn crossing_contours_make_one_outline() {
         assert!(close(area(&puffed), filled, filled * 1e-3), "{rule:?}: Inflate's front, {} against {filled}", area(&puffed));
     }
     // The filled area is the union's: the stem, the arm past it and the leg past the arm.
-    assert!(close(vectorcraft_pathops::area(&k, FillRule::NonZero), 20.0 * 100.0 + 40.0 * 20.0 + 20.0 * 50.0 - 10.0 * 10.0, 1e-6));
+    assert!(close(craft_pathops::area(&k, FillRule::NonZero), 20.0 * 100.0 + 40.0 * 20.0 + 20.0 * 50.0 - 10.0 * 10.0, 1e-6));
 }
 
 /// Resolving overlaps keeps every contour that fills area, however narrow: a hairline beside a
@@ -1442,7 +1444,7 @@ fn crossing_contours_make_one_outline() {
 #[test]
 fn resolving_overlaps_keeps_narrow_contours() {
     let rect = |r: Rect| {
-        vectorcraft_geom::SubPath::polyline(&[Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)], true)
+        craft_geom::SubPath::polyline(&[Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)], true)
     };
     // A hairline beside a square, and two bars crossing elsewhere so the profile is resolved.
     let hairline = Rect::new(120.0, 0.0, 120.005, 50.0);
@@ -1505,10 +1507,7 @@ fn contours_meet_when_they_cross_touch_or_fold_back() {
         [Rect::new(0.0, 0.0, 50.0, 50.0), Rect::new(50.0, 0.0, 100.0, 50.0)]
             .iter()
             .map(|r| {
-                vectorcraft_geom::SubPath::polyline(
-                    &[Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)],
-                    true,
-                )
+                craft_geom::SubPath::polyline(&[Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)], true)
             })
             .collect(),
     );
@@ -1530,11 +1529,10 @@ fn contours_meet_when_they_cross_touch_or_fold_back() {
 /// as it was; and a profile the boolean refuses is built from its contours as drawn.
 #[test]
 fn flat_invalid_and_refused_profiles() {
-    let flat =
-        PathData::new(vec![vectorcraft_geom::SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 10.0), Point::new(20.0, 20.0)], true)]);
+    let flat = PathData::new(vec![craft_geom::SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 10.0), Point::new(20.0, 20.0)], true)]);
     let crossing_flat = PathData::new(vec![
-        vectorcraft_geom::SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 10.0), Point::new(20.0, 20.0)], true),
-        vectorcraft_geom::SubPath::polyline(&[Point::new(0.0, 20.0), Point::new(10.0, 10.0), Point::new(20.0, 0.0)], true),
+        craft_geom::SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 10.0), Point::new(20.0, 20.0)], true),
+        craft_geom::SubPath::polyline(&[Point::new(0.0, 20.0), Point::new(10.0, 10.0), Point::new(20.0, 0.0)], true),
     ]);
     let b = Rect::new(0.0, 0.0, 20.0, 20.0);
     for p in [&flat, &crossing_flat] {
@@ -1554,11 +1552,8 @@ fn flat_invalid_and_refused_profiles() {
             Point::new(100.0 + 100.0 * a.cos(), 100.0 + 100.0 * a.sin())
         })
         .collect();
-    let star = PathData::new(vec![vectorcraft_geom::SubPath::polyline(&star, true)]);
-    assert_eq!(
-        vectorcraft_pathops::try_unite_all_with(&[(&star, FillRule::NonZero)], rings::DEBRIS),
-        Err(vectorcraft_pathops::PathOpsError::TooComplex)
-    );
+    let star = PathData::new(vec![craft_geom::SubPath::polyline(&star, true)]);
+    assert_eq!(craft_pathops::try_unite_all_with(&[(&star, FillRule::NonZero)], rings::DEBRIS), Err(craft_pathops::PathOpsError::TooComplex));
     let b = star.bounds().unwrap();
     let drawn: f64 =
         rings::rings(&star, FillRule::NonZero, b.width().max(b.height()), usize::MAX).unwrap().iter().map(|r| rings::signed_area(r)).sum();
@@ -1570,7 +1565,7 @@ fn flat_invalid_and_refused_profiles() {
 /// lobes; contours that cancel each other fill nothing. Both go through the boolean.
 #[test]
 fn self_crossing_and_cancelling_profiles_are_resolved() {
-    let poly = |pts: &[(f64, f64)]| vectorcraft_geom::SubPath::polyline(&pts.iter().map(|&(x, y)| Point::new(x, y)).collect::<Vec<_>>(), true);
+    let poly = |pts: &[(f64, f64)]| craft_geom::SubPath::polyline(&pts.iter().map(|&(x, y)| Point::new(x, y)).collect::<Vec<_>>(), true);
     let bowtie = PathData::new(vec![poly(&[(0.0, 0.0), (10.0, 10.0), (10.0, 0.0), (0.0, 10.0)])]);
     let b = bowtie.bounds().unwrap();
     for rule in [FillRule::NonZero, FillRule::EvenOdd] {
@@ -1590,7 +1585,7 @@ fn self_crossing_and_cancelling_profiles_are_resolved() {
 /// a whole, never judged from one point each, so touching parts are kept and holes stay open.
 #[test]
 fn touching_contours_keep_their_parts_and_holes() {
-    let poly = |pts: &[(f64, f64)]| vectorcraft_geom::SubPath::polyline(&pts.iter().map(|&(x, y)| Point::new(x, y)).collect::<Vec<_>>(), true);
+    let poly = |pts: &[(f64, f64)]| craft_geom::SubPath::polyline(&pts.iter().map(|&(x, y)| Point::new(x, y)).collect::<Vec<_>>(), true);
     // A triangle whose tip rests on a square's edge.
     let tip = PathData::new(vec![poly(&[(0.0, 10.0), (10.0, 10.0), (10.0, 20.0), (0.0, 20.0)]), poly(&[(0.0, 0.0), (10.0, 0.0), (5.0, 10.0)])]);
     let b = tip.bounds().unwrap();
@@ -1609,26 +1604,26 @@ fn touching_contours_keep_their_parts_and_holes() {
 /// renderer's fill, whether or not other contours meet.
 #[test]
 fn an_open_subpath_closes_straight_whether_or_not_contours_meet() {
-    let open = vectorcraft_geom::SubPath {
-        anchors: vectorcraft_geom::anchors![
-            vectorcraft_geom::Anchor {
+    let open = craft_geom::SubPath {
+        anchors: craft_geom::anchors![
+            craft_geom::Anchor {
                 p: Point::new(0.0, 0.0),
                 h_in: Point::new(0.0, -50.0),
                 h_out: Point::new(0.0, 0.0),
-                kind: vectorcraft_geom::AnchorKind::Corner,
+                kind: craft_geom::AnchorKind::Corner,
             },
-            vectorcraft_geom::Anchor::corner(Point::new(50.0, 100.0)),
-            vectorcraft_geom::Anchor {
+            craft_geom::Anchor::corner(Point::new(50.0, 100.0)),
+            craft_geom::Anchor {
                 p: Point::new(100.0, 0.0),
                 h_in: Point::new(100.0, 0.0),
                 h_out: Point::new(100.0, -50.0),
-                kind: vectorcraft_geom::AnchorKind::Corner,
+                kind: craft_geom::AnchorKind::Corner,
             },
         ],
         closed: false,
     };
     let rect = |x0: f64, y0: f64, x1: f64, y1: f64| {
-        vectorcraft_geom::SubPath::polyline(&[Point::new(x0, y0), Point::new(x1, y0), Point::new(x1, y1), Point::new(x0, y1)], true)
+        craft_geom::SubPath::polyline(&[Point::new(x0, y0), Point::new(x1, y0), Point::new(x1, y1), Point::new(x0, y1)], true)
     };
     let alone = PathData::new(vec![open.clone()]);
     let with_bars = PathData::new(vec![open, rect(200.0, 40.0, 260.0, 60.0), rect(220.0, 20.0, 240.0, 80.0)]);
@@ -1643,10 +1638,10 @@ fn an_open_subpath_closes_straight_whether_or_not_contours_meet() {
 #[test]
 fn flat_far_and_too_large_merges() {
     let rect = |x0: f64, y0: f64, x1: f64, y1: f64| {
-        vectorcraft_geom::SubPath::polyline(&[Point::new(x0, y0), Point::new(x1, y0), Point::new(x1, y1), Point::new(x0, y1)], true)
+        craft_geom::SubPath::polyline(&[Point::new(x0, y0), Point::new(x1, y0), Point::new(x1, y1), Point::new(x0, y1)], true)
     };
     let squares: Vec<_> = (0..12).map(|i| rect(i as f64 * 20.0, 0.0, i as f64 * 20.0 + 10.0, 10.0)).collect();
-    let line = vectorcraft_geom::SubPath::polyline(&[Point::new(0.0, 300.0), Point::new(50.0, 300.0), Point::new(100.0, 300.0)], false);
+    let line = craft_geom::SubPath::polyline(&[Point::new(0.0, 300.0), Point::new(50.0, 300.0), Point::new(100.0, 300.0)], false);
     let with_line = PathData::new(squares.iter().cloned().chain([line]).collect());
     assert!(!rings::meets(&rings::sample(&with_line, 300.0, usize::MAX, rings::CURVE_PIECES).unwrap(), &rings::closed_straight(&with_line)));
     assert!(close(area(&plane(&with_line, FillRule::NonZero, with_line.bounds().unwrap(), front()).unwrap()), 1200.0, 1e-6));
@@ -1657,19 +1652,19 @@ fn flat_far_and_too_large_merges() {
     assert_eq!(cap.iter().map(|f| f.contours.len()).sum::<usize>(), 1, "joined into one outline");
     assert!(close(area(&cap), 200.0, 1e-3), "joined, not lost");
     // Handles count too: a lobe whose handles reach 1.3e8 widens the boolean's snapping to 1.85e-6.
-    let lobe = vectorcraft_geom::SubPath {
-        anchors: vectorcraft_geom::anchors![
-            vectorcraft_geom::Anchor {
+    let lobe = craft_geom::SubPath {
+        anchors: craft_geom::anchors![
+            craft_geom::Anchor {
                 p: Point::new(0.0, 1000.0),
                 h_in: Point::new(0.0, 1000.0),
                 h_out: Point::new(1.3e8, 1000.0),
-                kind: vectorcraft_geom::AnchorKind::Corner,
+                kind: craft_geom::AnchorKind::Corner,
             },
-            vectorcraft_geom::Anchor {
+            craft_geom::Anchor {
                 p: Point::new(0.0, 1100.0),
                 h_in: Point::new(1.3e8, 1100.0),
                 h_out: Point::new(0.0, 1100.0),
-                kind: vectorcraft_geom::AnchorKind::Corner,
+                kind: craft_geom::AnchorKind::Corner,
             },
         ],
         closed: true,
@@ -1697,7 +1692,7 @@ fn flat_far_and_too_large_merges() {
             Err("The shape is too complex for a 3D effect".into()),
             "{rule:?}"
         );
-        let expected = vectorcraft_pathops::area(&grid, rule);
+        let expected = craft_pathops::area(&grid, rule);
         assert!(close(area(&extrude(&grid, rule, b, Extrude::default(), front()).unwrap()), expected, 1e-6), "{rule:?}: Extrude & Bevel");
         assert!(!inflate(&grid, rule, b, Inflate::default(), front()).unwrap().is_empty(), "{rule:?}: Inflate");
         assert!(close(area(&plane(&grid, rule, b, front()).unwrap()), expected, 1e-6), "{rule:?}: Rotate");
@@ -1711,15 +1706,15 @@ fn flat_far_and_too_large_merges() {
 #[test]
 fn meets_within_twice_the_boolean_tolerance() {
     let rect = |x0: f64, y0: f64, x1: f64, y1: f64| {
-        vectorcraft_geom::SubPath::polyline(&[Point::new(x0, y0), Point::new(x1, y0), Point::new(x1, y1), Point::new(x0, y1)], true)
+        craft_geom::SubPath::polyline(&[Point::new(x0, y0), Point::new(x1, y0), Point::new(x1, y1), Point::new(x0, y1)], true)
     };
     let meets = |p: &PathData| rings::meets(&rings::sample(p, 300.0, usize::MAX, rings::CURVE_PIECES).unwrap(), &rings::closed_straight(p));
     // Two triangles whose facing 45° edges are 1.4e-6 apart, the second's corners 0.99e-6 lower on
     // the page (greater y) than the first's: snapped onto the first's heights, they are joined.
     let d = 0.99e-6;
     let snapped = PathData::new(vec![
-        vectorcraft_geom::SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0), Point::new(0.0, 10.0)], true),
-        vectorcraft_geom::SubPath::polyline(&[Point::new(10.0 + d, d), Point::new(10.0 + d, 10.0 + d), Point::new(d, 10.0 + d)], true),
+        craft_geom::SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0), Point::new(0.0, 10.0)], true),
+        craft_geom::SubPath::polyline(&[Point::new(10.0 + d, d), Point::new(10.0 + d, 10.0 + d), Point::new(d, 10.0 + d)], true),
     ]);
     assert!(meets(&snapped));
     let cap = plane(&snapped, FillRule::NonZero, snapped.bounds().unwrap(), front()).unwrap();
@@ -1729,13 +1724,13 @@ fn meets_within_twice_the_boolean_tolerance() {
     // one drawn: both triangles, two outlines.
     let tri = |g: f64| {
         PathData::new(vec![
-            vectorcraft_geom::SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0), Point::new(0.0, 10.0)], true),
-            vectorcraft_geom::SubPath::polyline(&[Point::new(10.0 + g, 0.0), Point::new(10.0 + g, 10.0), Point::new(g, 10.0)], true),
+            craft_geom::SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0), Point::new(0.0, 10.0)], true),
+            craft_geom::SubPath::polyline(&[Point::new(10.0 + g, 0.0), Point::new(10.0 + g, 10.0), Point::new(g, 10.0)], true),
         ])
     };
     let apart = tri(1.4e-6 * std::f64::consts::SQRT_2);
     assert!(meets(&apart));
-    assert_eq!(vectorcraft_pathops::try_unite_all_with(&[(&apart, FillRule::NonZero)], rings::DEBRIS).map(|p| p.subpaths.len()), Ok(2));
+    assert_eq!(craft_pathops::try_unite_all_with(&[(&apart, FillRule::NonZero)], rings::DEBRIS).map(|p| p.subpaths.len()), Ok(2));
     let cap = plane(&apart, FillRule::NonZero, apart.bounds().unwrap(), front()).unwrap();
     assert_eq!(cap.iter().map(|f| f.contours.len()).sum::<usize>(), 2);
     assert!(close(area(&cap), 100.0, 1e-3), "both kept");
@@ -1747,34 +1742,33 @@ fn meets_within_twice_the_boolean_tolerance() {
     let lift = 0.999e-6;
     let g = 2.05e-6 * std::f64::consts::SQRT_2 - lift;
     let past = PathData::new(vec![
-        vectorcraft_geom::SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0), Point::new(0.0, 10.0)], true),
-        vectorcraft_geom::SubPath::polyline(&[Point::new(10.0 + g, lift), Point::new(10.0 + g, 10.0 + lift), Point::new(g, 10.0 + lift)], true),
+        craft_geom::SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0), Point::new(0.0, 10.0)], true),
+        craft_geom::SubPath::polyline(&[Point::new(10.0 + g, lift), Point::new(10.0 + g, 10.0 + lift), Point::new(g, 10.0 + lift)], true),
     ]);
     assert!(!meets(&past));
-    assert_eq!(vectorcraft_pathops::try_unite_all_with(&[(&past, FillRule::NonZero)], rings::DEBRIS).map(|p| p.subpaths.len()), Ok(2));
+    assert_eq!(craft_pathops::try_unite_all_with(&[(&past, FillRule::NonZero)], rings::DEBRIS).map(|p| p.subpaths.len()), Ok(2));
     // Near the origin, contours a few millionths apart stay apart and skip the boolean.
     assert!(!meets(&PathData::new(vec![rect(0.0, 0.0, 10.0, 10.0), rect(10.0 + 2.2e-6, 0.0, 20.0, 10.0)])));
     // What the boolean is given decides the tolerance: an open subpath's end handles (closed
     // straight) and a one-anchor subpath (skipped) don't widen it.
-    let ends = vectorcraft_geom::SubPath {
-        anchors: vectorcraft_geom::anchors![
-            vectorcraft_geom::Anchor {
+    let ends = craft_geom::SubPath {
+        anchors: craft_geom::anchors![
+            craft_geom::Anchor {
                 p: Point::new(0.0, 0.0),
                 h_in: Point::new(1e9, 0.0),
                 h_out: Point::new(0.0, 0.0),
-                kind: vectorcraft_geom::AnchorKind::Corner,
+                kind: craft_geom::AnchorKind::Corner,
             },
-            vectorcraft_geom::Anchor {
+            craft_geom::Anchor {
                 p: Point::new(10.0, 0.0),
                 h_in: Point::new(10.0, 0.0),
                 h_out: Point::new(1e9, 0.0),
-                kind: vectorcraft_geom::AnchorKind::Corner,
+                kind: craft_geom::AnchorKind::Corner,
             },
         ],
         closed: false,
     };
-    let speck =
-        vectorcraft_geom::SubPath { anchors: vectorcraft_geom::anchors![vectorcraft_geom::Anchor::corner(Point::new(1e9, 1e9))], closed: true };
+    let speck = craft_geom::SubPath { anchors: craft_geom::anchors![craft_geom::Anchor::corner(Point::new(1e9, 1e9))], closed: true };
     let quiet = PathData::new(vec![ends, speck]);
     assert_eq!(rings::touch(&rings::closed_straight(&quiet)), 1e-6);
     // A closing-side handle at either end alone is enough to close the subpath straight.
@@ -1806,12 +1800,12 @@ fn the_merged_rings_are_turned_as_a_whole() {
 /// A subpath of one anchor draws nothing, so it builds nothing, beside other art or not.
 #[test]
 fn a_one_anchor_subpath_builds_nothing() {
-    let loop_ = vectorcraft_geom::SubPath {
-        anchors: vectorcraft_geom::anchors![vectorcraft_geom::Anchor {
+    let loop_ = craft_geom::SubPath {
+        anchors: craft_geom::anchors![craft_geom::Anchor {
             p: Point::new(0.0, 0.0),
             h_in: Point::new(-20.0, 30.0),
             h_out: Point::new(20.0, 30.0),
-            kind: vectorcraft_geom::AnchorKind::Corner,
+            kind: craft_geom::AnchorKind::Corner,
         }],
         closed: true,
     };

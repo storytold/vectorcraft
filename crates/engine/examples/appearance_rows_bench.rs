@@ -16,11 +16,11 @@ use std::collections::HashSet;
 use std::hint::black_box;
 use std::time::Instant;
 
+use craft_geom::{Anchor, PathData, Point, SubPath};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId};
 use vectorcraft_engine::Session;
-use vectorcraft_geom::{Anchor, PathData, Point, SubPath};
 
 fn iters() -> usize {
     std::env::var("ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(7).max(1)

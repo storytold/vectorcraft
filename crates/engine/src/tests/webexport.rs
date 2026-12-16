@@ -197,6 +197,10 @@ fn transparency_dither_keeps_a_share_of_partly_transparent_pixels() {
             let dithered = file(&mut s, p.clone());
             let [left, right] = opaque_halves(&pixels(&dithered));
             assert!((left - 0.25).abs() < 0.1 && (right - 0.75).abs() < 0.1, "{format} {method}: {left} {right}");
+            if method == "pattern" {
+                // The ordered pattern keeps exactly one pixel of each 2x2 cell at 25% and three at 75%.
+                assert_eq!([left, right], [0.25, 0.75], "{format}");
+            }
             if format == "gif" {
                 assert_eq!(gif_transparent_index(&dithered), Some(0), "{method}");
             }
@@ -352,6 +356,13 @@ fn slices_give_one_image_each_and_a_page() {
     assert_eq!(f.len(), n);
     let html = String::from_utf8(f[0].1.clone()).unwrap();
     assert!(html.contains("<b>Hi</b>") && html.contains("background: #ffffff;") && html.contains("justify-content: center"));
+    // Over the matte, at the bottom right.
+    run(&mut s, "object.slice.options", json!({"background": "matte", "hAlign": "right", "vAlign": "bottom"}));
+    let f = files(&run(&mut s, "document.exportForWeb", json!({"output": "html", "matte": "#ffff00"})));
+    let html = String::from_utf8(f[0].1.clone()).unwrap();
+    let cell = html.lines().find(|l| l.contains("<b>Hi</b>")).unwrap_or_else(|| panic!("the No Image cell in {html}"));
+    assert!(cell.contains("background: #ffff00;"), "{cell}");
+    assert!(cell.contains("justify-content: flex-end;") && cell.contains("align-items: flex-end;"), "{cell}");
     // Selected slices only.
     run(&mut s, "object.slice.select", json!({"slices": [a]}));
     let f = files(&run(&mut s, "document.exportForWeb", json!({"slices": "selected"})));
@@ -363,6 +374,14 @@ fn slices_give_one_image_each_and_a_page() {
     assert_eq!(run(&mut s, "document.exportForWeb.preview", json!({}))["slices"], n - 1);
     let one_slice = run(&mut s, "document.exportForWeb.preview", json!({"slice": layout[0]["number"]}));
     assert_eq!((one_slice["width"].as_f64(), one_slice["height"].as_f64()), (layout[0]["width"].as_f64(), layout[0]["height"].as_f64()));
+    // An HTML Text slice: the type's text, escaped, with its lines joined by <br>.
+    let t = run(&mut s, "text.create", json!({"x": 20, "y": 150, "text": "A&B\nC"}))["id"].as_u64().unwrap();
+    run(&mut s, "object.slice.make", json!({"ids": [t]}));
+    run(&mut s, "select.set", json!({"ids": [t]}));
+    run(&mut s, "object.slice.options", json!({"kind": "htmlText"}));
+    let f = files(&run(&mut s, "document.exportForWeb", json!({"output": "html"})));
+    let html = String::from_utf8(f[0].1.clone()).unwrap();
+    assert!(html.contains(">A&amp;B<br>C</div>"), "{html}");
 }
 
 /// Save for Web writes the image of a slice named after a Windows device (`aux`, `NUL`, `COM1`…)
@@ -409,6 +428,16 @@ fn files_are_written_beside_the_path() {
     assert!(std::fs::read_to_string(&page).unwrap().contains("src=\"images/page.png\""));
     assert!(dir.join("images").join("page.png").exists());
     assert_eq!(r["bytes"].as_u64().unwrap(), std::fs::metadata(&page).unwrap().len() + std::fs::metadata(dir.join("images/page.png")).unwrap().len());
+}
+
+/// A Flatpak file chooser's answer in the document portal keeps only that one name: a page whose
+/// images go beside it is refused before anything is written.
+#[test]
+fn a_page_with_images_into_a_document_portal_folder_is_refused() {
+    let mut s = two_colours();
+    let page = "/run/user/1000/doc/a1b2c3d4/page.html";
+    let error = s.execute("document.exportForWeb", &json!({"path": page, "output": "html", "format": "png24"})).unwrap_err().to_string();
+    assert!(error.contains("only “page.html”") && error.contains("1 other file "), "{error}");
 }
 
 #[test]
@@ -684,6 +713,42 @@ fn colour_table_fixed_palette_keeps_an_opaque_color() {
     assert_eq!(v["colors"].as_array().unwrap().len(), 2, "{v}");
     let img = pixels(&one(&mut t, p));
     assert_eq!((img.get_pixel(5, 5).0[3], img.get_pixel(15, 5).0[3], img.get_pixel(25, 5).0), (0, 0, [0, 0, 255, 255]));
+}
+
+/// With diffusion, the pixels of a color mapped to transparent pass no dither error on, so the
+/// opaque pixels beside them keep their own color, with a fixed palette that leaves that color out
+/// and with the reduction's own palette.
+#[test]
+fn pixels_mapped_to_transparent_pass_no_dither_error_on() {
+    // 30×10: light gray, a dark red, and 10 px with nothing (transparent). The fixed palette leaves
+    // the gray out, and without the fix its error turned the dark red beside it black.
+    let mut s = session(30.0, 10.0);
+    rect(&mut s, [0.0, 0.0, 10.0, 10.0], "#c8c8c8");
+    rect(&mut s, [10.0, 0.0, 10.0, 10.0], "#0a0000");
+    let p = json!({"format": "png8", "dither": "diffusion", "colors": 5, "colorTable": {
+        "customPalette": ["#000000", "#0a0000", "#ffffff", "#c8c8c8"], "transparent": ["#c8c8c8"],
+    }});
+    let img = pixels(&one(&mut s, p.clone()));
+    for y in 0..10 {
+        for x in 0..10 {
+            assert_eq!((img.get_pixel(x, y).0[3], img.get_pixel(x + 10, y).0), (0, [10, 0, 0, 255]), "({x}, {y}) {p}");
+        }
+    }
+    // Grays 0, 85, 170 and 255 with 170 mapped to transparent: the 200 gray becomes transparent, and
+    // the 120 gray beside it stays opaque in 85 and 255. Without the fix the dither took some of its
+    // pixels to 170, which then became transparent.
+    let mut g = session(20.0, 10.0);
+    rect(&mut g, [0.0, 0.0, 10.0, 10.0], "#c8c8c8");
+    rect(&mut g, [10.0, 0.0, 10.0, 10.0], "#787878");
+    let p = json!({"format": "png8", "reduction": "gray", "dither": "diffusion", "colors": 4, "colorTable": {"transparent": ["#aaaaaa"]}});
+    let img = pixels(&one(&mut g, p.clone()));
+    for y in 0..10 {
+        for x in 0..10 {
+            let gray = img.get_pixel(x + 10, y).0;
+            assert_eq!(img.get_pixel(x, y).0[3], 0, "({x}, {y}) {p}");
+            assert!([[85, 85, 85, 255], [255; 4]].contains(&gray), "({}, {y}) is {gray:?}: {p}", x + 10);
+        }
+    }
 }
 
 /// With transparent pixels, the colors of a fixed palette mapped to transparent share the

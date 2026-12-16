@@ -1,4 +1,4 @@
-use vectorcraft_geom::kurbo::ParamCurveDeriv;
+use craft_geom::kurbo::ParamCurveDeriv;
 
 use super::outline::{self, Along, Budget, CURVE_TOLERANCE};
 use super::rings::{
@@ -201,6 +201,8 @@ pub(super) struct Builder<'a> {
     /// A closed solid keeps the faces turned away from the viewer too, with their outward normals,
     /// drawn behind the others.
     pub(super) hidden: bool,
+    /// Whether doubling every band face fits within the solid's face limit.
+    pub(super) split_bands: bool,
     pub(super) facets: Vec<Facet>,
     /// With `Some`, every face goes here as it is, none hidden or projected, for a mesh.
     pub(super) mesh: Option<Vec<Face3>>,
@@ -244,6 +246,7 @@ impl<'a> Builder<'a> {
             camera,
             closed,
             hidden,
+            split_bands: false,
             facets: vec![],
             mesh: (keep != Keep::Facets).then(Vec::new),
             draw: keep != Keep::Faces,
@@ -342,13 +345,21 @@ impl<'a> Builder<'a> {
         } else {
             centre.2
         };
+        let (brightness, illumination, highlight) = if crate::material::shades(&self.camera.view) {
+            let flat = crate::material::lit(&self.camera.view, n, crate::material::to_eye(self.camera.eye, centre), self.camera.light);
+            let shading = crate::Shading::of(&[], &[], flat);
+            (shading.brightness, shading.illumination, Some(shading.highlight))
+        } else {
+            (self.camera.brightness(n), crate::illumination(&self.camera.view, n, self.camera.light), None)
+        };
         self.facets.push(Facet {
             contours,
             depth,
-            brightness: self.camera.brightness(n),
-            illumination: crate::illumination(&self.camera.view, n, self.camera.light),
+            brightness,
+            illumination,
             normal: [n.0, n.1, n.2],
             rgb_gradient: None,
+            highlight,
             outline: None,
             side: false,
             away: behind,
@@ -387,6 +398,29 @@ impl<'a> Builder<'a> {
         if self.facets.len() == before || !self.camera.view.shade {
             return Ok(());
         }
+        if crate::material::shades(&self.camera.view) {
+            let view = &self.camera.view;
+            let corners: Vec<crate::material::Lit> = normals
+                .into_iter()
+                .zip(vertices)
+                .map(|(n, v)| {
+                    crate::material::lit(
+                        view,
+                        if flip { V3(-n.0, -n.1, -n.2) } else { n },
+                        crate::material::to_eye(self.camera.eye, v),
+                        self.camera.light,
+                    )
+                })
+                .collect();
+            if let Some(face) = self.facets.last_mut() {
+                let points = face.contours.first().map(Vec::as_slice).unwrap_or_default();
+                let flat = crate::material::Lit { paint: face.illumination, over: face.highlight.map_or([0.0; 3], |h| h.flat) };
+                let shading = crate::Shading::of(points, &corners, flat);
+                face.rgb_gradient = shading.rgb_gradient;
+                face.highlight = Some(shading.highlight);
+            }
+            return Ok(());
+        }
         let values: Vec<_> = normals
             .into_iter()
             .map(|n| crate::unclipped_illumination(&self.camera.view, if flip { V3(-n.0, -n.1, -n.2) } else { n }, self.camera.light))
@@ -405,7 +439,10 @@ impl<'a> Builder<'a> {
     /// `curves`, the pieces of curve the rings' edges follow and the outlines at `a` and `b`, each
     /// quad keeps its edges along the profile curved. An edge cut into pieces is cut at points of
     /// its curve, each piece taking an equal share of the edge's piece of curve. With `side`, each
-    /// quad carries where its corners lie on the side unrolled flat ([`Facet::surface`]).
+    /// quad carries where its corners lie on the side unrolled flat ([`Facet::surface`]). Smoothed
+    /// bands shaded with a non-default material draw as two triangles when doubling every band
+    /// face fits within the solid's face limit; otherwise each band keeps one facet. Each triangle
+    /// has its own corner lighting and side coordinates. The mesh keeps the quad and its corner normals.
     pub(super) fn curved_band(
         &mut self,
         [a, b]: [&[V3]; 2],
@@ -440,13 +477,15 @@ impl<'a> Builder<'a> {
                     normal = V3(-normal.0, -normal.1, -normal.2);
                 }
                 let before = self.facets.len();
+                let vertices = [quad[0], quad[1], quad[2], quad[3]];
+                let na = mesh.normals.and_then(|(na, _)| na.get(i)?.get(k).copied().flatten());
+                let nb = mesh.normals.and_then(|(_, nb)| nb.get(i)?.get(k).copied().flatten());
+                let smooth = crate::material::shades(&self.camera.view) && (na.is_some() || nb.is_some());
                 let attrs = |_: &[Vec<V3>]| {
                     let (u0, u1) = (mesh.u.get(i).copied().unwrap_or(0.5), mesh.u.get(i + 1).copied().unwrap_or(0.5));
                     let (ua, ub) = (u0 + (u1 - u0) * s0, u0 + (u1 - u0) * s1);
                     let [va, vb] = mesh.v;
                     // Each piece of a cut edge takes the normals smoothed for that piece.
-                    let na = mesh.normals.and_then(|(na, _)| na.get(i)?.get(k).copied().flatten());
-                    let nb = mesh.normals.and_then(|(_, nb)| nb.get(i)?.get(k).copied().flatten());
                     Attrs::Corners(vec![vec![([ua, va], na), ([ub, va], na), ([ub, vb], nb), ([ua, vb], nb)]])
                 };
                 self.face(vec![quad], normal, order, mesh.part, attrs)?;
@@ -476,14 +515,72 @@ impl<'a> Builder<'a> {
                         });
                     }
                 }
-                if let Some(w) = curves.as_mut()
+                // A band is split only when it is one facet with four corners on the page and on its surfaces.
+                let four = |page: &[Point], uv: &[Point]| page.len() == 4 && uv.len() == 4;
+                let split = self.split_bands
+                    && smooth
+                    && self.facets.len() == before + 1
+                    && self.facets.last().is_some_and(|b| {
+                        b.contours.len() == 1
+                            && b.contours[0].len() == 4
+                            && b.cell.as_ref().is_none_or(|c| four(&c.page, &c.uv))
+                            && b.surface.as_ref().is_none_or(|c| four(&c.page, &c.uv))
+                    });
+                if split && let Some(band) = self.facets.pop() {
+                    // Both triangles keep the band's culling, normal, plane and paint order.
+                    let normal = V3(band.normal[0], band.normal[1], band.normal[2]);
+                    let points = vertices.map(|v| self.camera.project(v));
+                    let corners = [na, na, nb, nb].map(|n| n.unwrap_or(normal));
+                    let corners = std::array::from_fn::<_, 4, _>(|j| {
+                        let n = corners[j];
+                        let n = if n.dot(normal) < 0.0 { V3(-n.0, -n.1, -n.2) } else { n };
+                        crate::material::lit(&self.camera.view, n, crate::material::to_eye(self.camera.eye, vertices[j]), self.camera.light)
+                    });
+                    let flat = crate::material::Lit { paint: band.illumination, over: band.highlight.map_or([0.0; 3], |h| h.flat) };
+                    for (mut f, indices) in [band.clone(), band].into_iter().zip([[0, 1, 2], [0, 2, 3]]) {
+                        let select = |points: &[Point]| indices.map(|j| points[j]).to_vec();
+                        f.contours = vec![select(&f.contours[0])];
+                        if let Some(cell) = f.cell.as_mut() {
+                            cell.page = select(&cell.page);
+                            cell.uv = select(&cell.uv);
+                        }
+                        if let Some(cell) = f.surface.as_mut() {
+                            cell.page = select(&cell.page);
+                            cell.uv = select(&cell.uv);
+                        }
+                        #[cfg(test)]
+                        {
+                            f.view = vec![indices.map(|j| vertices[j]).to_vec()];
+                        }
+                        let shading = crate::Shading::of(&indices.map(|j| points[j]), &indices.map(|j| corners[j]), flat);
+                        f.brightness = shading.brightness;
+                        f.illumination = shading.illumination;
+                        f.rgb_gradient = shading.rgb_gradient;
+                        f.highlight = Some(shading.highlight);
+                        self.facets.push(f);
+                    }
+                    if self.facets.len() > MAX_SOLID_FACES {
+                        return Err(TOO_COMPLEX_SURFACE.into());
+                    }
+                }
+                if self.draw
+                    && let Some(w) = curves.as_mut()
                     && let Some(span) = span
                 {
                     // An edge cut on its chord, with no place on the curve for its cut corners,
                     // stays straight.
                     let near = w.near.filter(|_| pieces == 1 || w.places[0].is_some());
                     let far = w.far.filter(|_| pieces == 1 || w.places[1].is_some());
-                    self.outline(before, |c| c.first().and_then(|quad| outline::wall(&span, (t(s0), t(s1)), ends, quad, near, far, w.budget)));
+                    if split {
+                        let quad = vertices.map(|v| self.camera.project(v));
+                        for (half, f) in self.facets[before..].iter_mut().enumerate() {
+                            f.outline = outline::wall(&span, (t(s0), t(s1)), ends, &quad, near, far, Some(half), w.budget);
+                        }
+                    } else {
+                        self.outline(before, |c| {
+                            c.first().and_then(|quad| outline::wall(&span, (t(s0), t(s1)), ends, quad, near, far, None, w.budget))
+                        });
+                    }
                 }
             }
         }
@@ -859,10 +956,10 @@ fn step_coordinates(steps: &[Step], depth: f64) -> Vec<f64> {
 }
 
 /// The largest angle, in degrees, between two neighboring bands of one bevel whose shared corners
-/// are smoothed for a mesh. A sharper turn (a Step profile's) stays a hard edge.
+/// are smoothed. A sharper turn (a Step profile's) stays a hard edge.
 pub(crate) const BEVEL_CREASE: f64 = 60.0;
 
-/// For a mesh, the normal of each corner of each piece of each edge of `ring` at each step (one
+/// The normal of each corner of each piece of each edge of `ring` at each step for meshes and material ramps (one
 /// list per step, one list per edge, one entry per piece: `cuts[i]` pieces along edge `i`, as
 /// [`Builder::curved_band`] cuts it, or one) where the bands on either side are smoothed: two
 /// bands of the same bevel, front or back, that turn by less than [`BEVEL_CREASE`], neither of
@@ -996,6 +1093,7 @@ pub(crate) fn extrude_faces(path: &PathData, rule: FillRule, bounds: Rect, optio
     }
     let camera = Camera::new(view, bounds, o.depth);
     let mut b = Builder::new(&camera, o.cap, o.hidden, keep);
+    b.split_bands = edges.saturating_mul(bands).saturating_mul(2).saturating_add(caps) <= MAX_SOLID_FACES;
     let z = |t: f64| o.depth / 2.0 - o.depth * t;
     let ring_at =
         |ring: &[Point], s: &Step| -> Vec<V3> { section(&inset(ring, s.inset), bounds, &o, s.t).iter().map(|p| camera.place(*p, z(s.t))).collect() };
@@ -1065,7 +1163,7 @@ pub(crate) fn extrude_faces(path: &PathData, rule: FillRule, bounds: Rect, optio
         let unrolled = unrolled.as_ref().filter(|(k, ..)| *k == r);
         let placed: Vec<Vec<V3>> = steps.iter().map(|s| ring_at(ring, s)).collect();
         let u = along_ring(ring);
-        let rows = if b.keeps_mesh() {
+        let rows = if b.keeps_mesh() || crate::material::shades(&camera.view) {
             let at: Vec<&Place> = places.iter().map(|p| p as &Place).collect();
             smoothed_rows(&camera, ring, &steps, &placed, pieces, &traced.spans, &at)
         } else {

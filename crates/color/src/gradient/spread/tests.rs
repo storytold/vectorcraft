@@ -36,6 +36,10 @@ fn spread_maps_the_parameter_to_a_place_along_the_stops() {
     let free = spread(GradientKind::Freeform, GradientSpread::Repeat, 3);
     assert_eq!(free.spread_param(0.7), 0.7);
     assert!(!free.is_spread() && !pad.is_spread() && repeat.is_spread());
+    // Without stops it paints as one that pads.
+    let empty = Gradient { stops: vec![], ..repeat.clone() };
+    assert!(!empty.is_spread());
+    assert_eq!(empty.painted_spread(), (GradientSpread::Pad, 1));
     assert!(repeat.spread_param(f64::NAN).is_nan());
     // A count out of range (set in code) counts as the nearest one in range.
     assert_eq!(spread(GradientKind::Linear, GradientSpread::Repeat, 0).repeat_count(), 1);

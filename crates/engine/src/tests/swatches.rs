@@ -990,6 +990,64 @@ fn linked(hex: &str, name: &str) -> Paint {
 }
 
 #[test]
+fn swatch_edits_record_only_renames_and_taking_empties_the_record() {
+    let mut s = session();
+    let uid = s.active().unwrap().uid;
+    run(&mut s, "swatch.new", json!({"name": "Teal", "color": "#008080"}));
+    run(&mut s, "swatch.edit", json!({"name": "Teal", "color": "#009090"}));
+    assert!(s.take_swatch_renames().is_empty());
+    run(&mut s, "swatch.edit", json!({"name": "Teal", "newName": "Renamed teal"}));
+    assert_eq!(s.take_swatch_renames(), vec![(uid, "Teal".to_owned(), "Renamed teal".to_owned())]);
+    assert!(s.take_swatch_renames().is_empty());
+}
+
+#[test]
+fn failed_batches_restore_pending_swatch_renames_after_eviction() {
+    let mut s = session();
+    let uid = s.active().unwrap().uid;
+    run(&mut s, "swatch.new", json!({"name": "Teal", "color": "#008080"}));
+    run(&mut s, "swatch.edit", json!({"name": "Teal", "newName": "Ink 0 letter"}));
+    let mut commands = Vec::new();
+    for i in 0..=MAX_SWATCH_RENAMES {
+        commands.push(json!({"command": "swatch.edit", "params": {"name": format!("Ink {i} letter"), "newName": format!("Ink {} letter", i + 1)}}));
+    }
+    commands.push(json!({"command": "command.batch", "params": {"commands": []}}));
+    assert!(s.execute("command.batch", &json!({"commands": commands})).is_err());
+    assert!(doc(&s).swatch("Ink 0 letter").is_some());
+    assert_eq!(s.take_swatch_renames(), vec![(uid, "Teal".to_owned(), "Ink 0 letter".to_owned())]);
+    commands.pop();
+    run(&mut s, "command.batch", json!({"commands": commands}));
+    let renames = s.take_swatch_renames();
+    let expected: Vec<_> = (1..=MAX_SWATCH_RENAMES).map(|i| (uid, format!("Ink {i} letter"), format!("Ink {} letter", i + 1))).collect();
+    assert_eq!(renames, expected, "only the newest renames remain, in order");
+}
+
+#[test]
+fn swatch_rename_previews_leave_no_record_and_confirmation_records_once() {
+    let mut s = session();
+    let uid = s.active().unwrap().uid;
+    run(&mut s, "swatch.new", json!({"name": "Teal", "color": "#008080"}));
+    s.begin_interaction("Swatch Options").unwrap();
+    for name in ["Preview teal", "Replacement teal"] {
+        s.preview("swatch.edit", &json!({"name": "Teal", "newName": name})).unwrap();
+        assert!(doc(&s).swatch(name).is_some());
+        assert!(s.take_swatch_renames().is_empty());
+    }
+    s.cancel_interaction().unwrap();
+    assert!(doc(&s).swatch("Teal").is_some());
+    assert!(s.take_swatch_renames().is_empty());
+
+    // Swatch Options cancels its preview and runs the confirmed edit again.
+    s.begin_interaction("Swatch Options").unwrap();
+    s.preview("swatch.edit", &json!({"name": "Teal", "newName": "Renamed teal"})).unwrap();
+    assert!(s.take_swatch_renames().is_empty());
+    s.cancel_interaction().unwrap();
+    run(&mut s, "swatch.edit", json!({"name": "Teal", "newName": "Renamed teal"}));
+    assert_eq!(s.take_swatch_renames(), vec![(uid, "Teal".to_owned(), "Renamed teal".to_owned())]);
+    assert!(s.take_swatch_renames().is_empty());
+}
+
+#[test]
 fn editing_a_global_swatch_recolours_linked_art_in_one_step() {
     let mut s = session();
     run(&mut s, "swatch.new", json!({"name": "Brand", "color": "#2a6fb0", "global": true}));
@@ -1055,6 +1113,132 @@ fn grouped_swatches_edit_and_convert_modes() {
     assert!(s.execute("swatch.edit", &json!({"name": "[None]", "newName": "x"})).is_err());
     assert!(s.execute("swatch.edit", &json!({"name": "Bright Red", "mode": "xyz"})).is_err());
     assert_eq!(run(&mut s, "swatch.edit", json!({"name": "Sunset", "newName": "Dusk"}))["name"], "Dusk");
+}
+
+fn separated_test_image(s: &mut Session, name: &str) -> (NodeId, String) {
+    use vectorcraft_doc::ImageBlob;
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+
+    let plate = InkPlate { name: name.into(), cmyk: [0.0, 1.0, 0.0, 0.0], data: vec![128] };
+    let blob = ImageBlob::separated_tiff(&Separated::new(1, 1, vec![plate]).unwrap(), None, &[]).unwrap();
+    let placed = run(s, "file.place", json!({"name": "plate.tiff", "dataBase64": vectorcraft_format::base64_encode(&blob.bytes), "link": false}));
+    (NodeId(placed["ids"][0].as_u64().unwrap()), blob.content_key())
+}
+
+#[test]
+fn embedded_plate_rename_ignores_an_unreferenced_tiff() {
+    let mut s = session();
+    let (dead, key) = separated_test_image(&mut s, "Print Ink");
+    let (live, _) = separated_test_image(&mut s, "Ink");
+    run(&mut s, "swatch.new", json!({"name": "Ink", "color": "#ff00ff", "spot": true}));
+    let rename = json!({"name": "Ink", "newName": "Print Ink"});
+    let err = s.execute("swatch.edit", &rename).unwrap_err();
+    assert!(err.to_string().contains("an image plate already uses"), "{err}");
+    assert!(doc(&s).swatch("Ink").is_some());
+
+    run(&mut s, "edit.clear", json!({"ids": [dead.0]}));
+    assert!(doc(&s).node(dead).is_none());
+    assert!(doc(&s).images.contains_key(&key));
+    assert_eq!(run(&mut s, "swatch.edit", rename)["name"], "Print Ink");
+    let NodeKind::Image(image) = &doc(&s).node(live).unwrap().kind else { panic!("embedded image") };
+    assert_eq!(doc(&s).images[&image.key].spot_plates()[0].0, "Print Ink");
+}
+
+#[test]
+fn embedded_plate_rename_respects_link_mappings_without_a_tiff() {
+    for (saved_original, absent) in [(false, false), (true, false), (false, true)] {
+        let mut s = session();
+        separated_test_image(&mut s, "Ink");
+        let linked = separated_test_image(&mut s, "Raw").0;
+        s.edit("Set up a missing linked image", |d, _| {
+            let mut proxy = d.node(linked).unwrap().clone();
+            let NodeKind::Image(image) = &mut proxy.kind else { panic!("linked image") };
+            let placeholder = vectorcraft_doc::links::missing_placeholder().unwrap();
+            let mut preview = vectorcraft_doc::ImageBlob::new("image/png", placeholder);
+            preview.proxy = Some(preview.bytes.clone());
+            d.images.insert(image.key.clone(), preview);
+            let mut link = vectorcraft_doc::links::LinkInfo::new("/missing/plate.tiff");
+            link.plate_names.insert("Raw".into(), "Print Ink".into());
+            if absent {
+                link.absent_plates.insert("Raw".into());
+            }
+            image.link = Some(link);
+            if saved_original {
+                d.remove(linked).unwrap();
+                let original = vectorcraft_doc::PatternDef::new("Editing", vec![std::sync::Arc::new(proxy)]);
+                d.pattern_edit =
+                    Some(vectorcraft_doc::pattern::PatternEdit { pattern: "Editing".into(), layer: NodeId(0), original: Some(original) });
+            } else {
+                let NodeKind::Image(proxy) = proxy.kind else { panic!("linked image") };
+                d.update_images(|image| image.key == proxy.key, |image| image.link.clone_from(&proxy.link));
+            }
+            Ok(())
+        })
+        .unwrap();
+        run(&mut s, "swatch.new", json!({"name": "Ink", "color": "#ff00ff", "spot": true}));
+        let rename = json!({"name": "Ink", "newName": "Print Ink"});
+        if absent {
+            assert_eq!(run(&mut s, "swatch.edit", rename)["name"], "Print Ink");
+        } else {
+            let err = s.execute("swatch.edit", &rename).unwrap_err();
+            assert!(err.to_string().contains("an image plate already uses"), "{err}");
+            assert!(doc(&s).swatch("Ink").is_some());
+            assert!(doc(&s).swatch("Print Ink").is_none());
+        }
+    }
+}
+
+#[test]
+fn embedded_plate_rename_reaches_the_pattern_original_and_stored_brush() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind};
+    use vectorcraft_doc::{PatternDef, PatternEdit};
+
+    let mut s = session();
+    let ink = separated_test_image(&mut s, "Ink").0;
+    let print = separated_test_image(&mut s, "Print Ink").0;
+    s.edit("Store raster artwork", |d, _| {
+        let art = d.remove(print).unwrap().as_ref().clone();
+        let brush = Brush { name: "Test Brush".into(), kind: BrushKind::Art(ArtBrush { art, ..Default::default() }) };
+        vectorcraft_brush::store(d, &[brush]);
+        let original = PatternDef::new("Editing", vec![d.remove(ink).unwrap()]);
+        d.pattern_edit = Some(PatternEdit { pattern: "Editing".into(), layer: NodeId(0), original: Some(original) });
+        Ok(())
+    })
+    .unwrap();
+    run(&mut s, "swatch.new", json!({"name": "Ink", "color": "#ff00ff", "spot": true}));
+    let result = s.execute("swatch.edit", &json!({"name": "Ink", "newName": "Print Ink"}));
+    assert!(result.unwrap_err().to_string().contains("an image plate already uses"));
+    run(&mut s, "swatch.edit", json!({"name": "Ink", "newName": "Other Ink"}));
+    let d = doc(&s);
+    let original = d.pattern_edit.as_ref().unwrap().original.as_ref().unwrap();
+    let NodeKind::Image(image) = &original.art[0].kind else { panic!("pattern image") };
+    assert_eq!(d.images[&image.key].spot_plates()[0].0, "Other Ink");
+}
+
+#[test]
+fn placing_an_original_tiff_again_keeps_its_original_ink() {
+    use vectorcraft_doc::ImageBlob;
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+
+    let separated = Separated::new(1, 1, vec![InkPlate { name: "Ink".into(), cmyk: [0.0, 1.0, 0.0, 0.0], data: vec![128] }]).unwrap();
+    let blob = ImageBlob::separated_tiff(&separated, None, &[]).unwrap();
+    let params = json!({"name": "plate.tiff", "dataBase64": vectorcraft_format::base64_encode(&blob.bytes), "link": false});
+    let mut s = session();
+    let place = |s: &mut Session| NodeId(run(s, "file.place", params.clone())["ids"][0].as_u64().unwrap());
+    let first = place(&mut s);
+    run(&mut s, "swatch.new", json!({"name": "Ink", "color": "#ff00ff", "spot": true}));
+    run(&mut s, "swatch.edit", json!({"name": "Ink", "newName": "Print Ink"}));
+    let second = place(&mut s);
+
+    let d = doc(&s);
+    let keys = [first, second].map(|id| {
+        let NodeKind::Image(image) = &d.node(id).unwrap().kind else { panic!("expected a TIFF image") };
+        image.key.as_str()
+    });
+    assert_ne!(keys[0], keys[1]);
+    assert_eq!(keys[0], d.images[keys[0]].content_key());
+    assert_eq!(keys[1], blob.content_key());
+    assert_eq!(keys.map(|key| d.images[key].spot_plates()[0].0.clone()), ["Print Ink", "Ink"]);
 }
 
 #[test]
@@ -1697,4 +1881,149 @@ fn global_swatch_edits_reach_the_tile_that_pattern_cancel_puts_back() {
         n.walk(&mut |m| fills.push(m.appearance.fill_paint()));
     }
     assert_eq!(fills, [Paint::Solid { color: Color::rgb(0.0, 0.0, 1.0), swatch: Some("Tone".into()), tint: 1.0 }]);
+}
+
+/// Repeated real commands exercise retention beyond the frontend delivery window.
+#[test]
+fn headless_swatch_creation_and_deletion_keep_no_notifications() {
+    let mut s = session();
+    for _ in 0..300 {
+        run(&mut s, "swatch.new", json!({"name": "Temporary", "color": "#008080"}));
+        run(&mut s, "swatch.delete", json!({"name": "Temporary"}));
+    }
+    assert!(s.take_swatch_changes().is_empty());
+}
+
+/// Squashing commands must keep the same ordered identity delivery as an undo group.
+#[test]
+fn swatch_history_squash_keeps_ordered_identity_edits() {
+    for delete in [false, true] {
+        let mut s = session();
+        s.execute("swatch.new", &json!({"name": "Ink", "color": "#0066cc", "spot": true})).unwrap();
+        s.subscribe_swatch_changes();
+        let from = s.doc().unwrap().history.undo.len();
+        s.execute("swatch.edit", &json!({"name": "Ink", "newName": "Middle"})).unwrap();
+        s.execute("swatch.edit", &json!({"name": "Middle", "newName": "Final"})).unwrap();
+        if delete {
+            s.execute("swatch.delete", &json!({"name": "Final"})).unwrap();
+            s.execute("swatch.new", &json!({"name": "Ink", "color": "#cc2200", "spot": true})).unwrap();
+        }
+        let expected: Vec<_> = s.doc().unwrap().history.undo[from..].iter().flat_map(|e| e.swatch_edits.clone()).collect();
+        crate::cmd::menucmds::squash(&mut s, from, "Palette");
+        s.take_swatch_notifications();
+        for undo in [true, false] {
+            s.execute(if undo { "edit.undo" } else { "edit.redo" }, &json!({})).unwrap();
+            let (changes, lost) = s.take_swatch_notifications();
+            let edits: Vec<_> = changes.into_iter().map(|c| c.edit).collect();
+            let want = if undo { expected.iter().rev().map(|e| e.reversed()).collect() } else { expected.clone() };
+            assert_eq!(edits, want, "delete {delete}, undo {undo}");
+            assert!(!lost);
+        }
+    }
+}
+
+/// Removing empty type must not erase intervening palette history even when its colors match.
+#[test]
+fn swatch_history_survives_empty_type_discard() {
+    let mut s = session();
+    s.execute("swatch.new", &json!({"name": "Ink", "color": "#0066cc", "spot": true})).unwrap();
+    let text = s.execute("text.create", &json!({"x": 10, "y": 40, "text": ""})).unwrap();
+    s.execute("swatch.edit", &json!({"name": "Ink", "newName": "Middle"})).unwrap();
+    s.execute("swatch.edit", &json!({"name": "Middle", "newName": "Ink"})).unwrap();
+    s.execute("text.discardEmpty", &json!({"id": text["id"]})).unwrap();
+    s.subscribe_swatch_changes();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.swatch("Middle").is_some());
+    let changes = s.take_swatch_changes();
+    assert!(!changes.is_empty());
+    assert_eq!(
+        changes.into_iter().map(|c| c.edit).collect::<Vec<_>>(),
+        vec![crate::swatch_state::SwatchEdit::Rename { from: "Ink".into(), to: "Middle".into() }]
+    );
+}
+
+/// Leaving an unchanged symbol must keep palette edits joined to its entering step.
+#[test]
+fn swatch_history_survives_unchanged_symbol_exit() {
+    let mut s = session();
+    s.execute("swatch.new", &json!({"name": "Ink", "color": "#0066cc", "spot": true})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Box"})).unwrap();
+    s.begin_undo_group();
+    s.execute("symbol.edit", &json!({"name": "Box"})).unwrap();
+    s.execute("swatch.edit", &json!({"name": "Ink", "newName": "Middle"})).unwrap();
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+    s.end_undo_group(false);
+    assert!(s.doc().unwrap().doc.swatch("Middle").is_some());
+    s.subscribe_swatch_changes();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.swatch("Ink").is_some());
+    let changes = s.take_swatch_changes();
+    assert!(!changes.is_empty());
+    assert_eq!(
+        changes.into_iter().map(|c| c.edit).collect::<Vec<_>>(),
+        vec![crate::swatch_state::SwatchEdit::Rename { from: "Middle".into(), to: "Ink".into() }]
+    );
+}
+
+/// Preview identities precede commands that use them; rollback reverses only delivered edits.
+#[test]
+fn swatch_delivery_tracks_commands_during_previews() {
+    use crate::swatch_state::SwatchEdit;
+    for renamed in [false, true] {
+        for command in ["none", "delete", "rename"] {
+            for ending in ["cancel", "replace", "failed replacement", "commit"] {
+                let mut s = session();
+                run(&mut s, "swatch.new", json!({"name": "Ink", "color": "#0066cc"}));
+                s.subscribe_swatch_changes();
+                s.begin_interaction("Palette").unwrap();
+                let name = if renamed { "Preview" } else { "Ink" };
+                s.preview("swatch.edit", &json!({"name": "Ink", "newName": name, "color": "#00ff00"})).unwrap();
+                // A command with no identity edits must not expose a tentative rename.
+                run(&mut s, "swatch.edit", json!({"name": name, "color": "#112233"}));
+                assert!(s.take_swatch_changes().is_empty());
+                match command {
+                    "delete" => {
+                        run(&mut s, "swatch.delete", json!({"name": name}));
+                    }
+                    "rename" => {
+                        run(&mut s, "swatch.edit", json!({"name": name, "newName": "Final"}));
+                    }
+                    _ => {}
+                }
+                let forward: Vec<_> = s.take_swatch_changes().into_iter().map(|c| c.edit).collect();
+                let delivered = command != "none";
+                assert_eq!(forward.len(), if delivered { 1 + usize::from(renamed) } else { 0 });
+                if delivered && renamed {
+                    assert_eq!(forward[0], SwatchEdit::Rename { from: "Ink".into(), to: "Preview".into() });
+                }
+                if command == "rename" {
+                    assert_eq!(forward.last(), Some(&SwatchEdit::Rename { from: name.into(), to: "Final".into() }));
+                }
+                match ending {
+                    "cancel" => s.cancel_interaction().unwrap(),
+                    "replace" => {
+                        s.preview("swatch.edit", &json!({"name": "Ink", "color": "#ff0000"})).unwrap();
+                    }
+                    "failed replacement" => {
+                        assert!(s.preview("swatch.edit", &json!({"name": "Missing", "color": "#ff0000"})).is_err());
+                    }
+                    _ => s.commit_interaction().unwrap(),
+                }
+                let changes: Vec<_> = s.take_swatch_changes().into_iter().map(|c| c.edit).collect();
+                if ending == "commit" {
+                    let expected = if renamed && !delivered { vec![SwatchEdit::Rename { from: "Ink".into(), to: "Preview".into() }] } else { vec![] };
+                    assert_eq!(changes, expected);
+                    let final_name = if command == "rename" { "Final" } else { name };
+                    assert_eq!(doc(&s).swatch(final_name).is_none(), command == "delete");
+                } else {
+                    assert!(doc(&s).swatch("Ink").is_some());
+                    assert_eq!(changes, forward.iter().rev().map(|e| e.reversed()).collect::<Vec<_>>(), "{ending}, {command}, renamed {renamed}");
+                    s.cancel_interaction().unwrap();
+                    assert!(s.take_swatch_changes().is_empty());
+                }
+            }
+        }
+    }
 }

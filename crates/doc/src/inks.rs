@@ -8,7 +8,7 @@ use vectorcraft_color::cms::{Cms, Intent, PROCESS_PLATES};
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Paint};
 
-use crate::{AppearanceItem, Document, Node, NodeKind};
+use crate::{Document, Node, NodeKind};
 
 /// Ink coverage of one paint colour.
 #[derive(Clone, Debug, PartialEq)]
@@ -173,36 +173,21 @@ fn visit_paint(p: &mut Paint, f: &mut ColorVisitor) {
 /// Visit every colour of a node tree (fills, strokes, gradient stops, a freeform gradient's
 /// points, text runs, mesh points, an image's colorize color, the fills and strokes a dynamic
 /// symbol instance keeps for objects of its art, not opacity masks) with its swatch link, tint and
-/// process plates. Freeform and mesh points have no link or plates: a link or plates `f` gives
-/// them are dropped.
+/// process plates. Freeform points have no link or plates and mesh points no plates: those `f`
+/// gives them are dropped.
 pub fn visit_node_colors(n: &mut Node, f: &mut ColorVisitor) {
-    for it in &mut n.appearance.items {
-        match it {
-            AppearanceItem::Fill(l) => visit_paint(&mut l.paint, f),
-            AppearanceItem::Stroke(l) => visit_paint(&mut l.paint, f),
-        }
+    for paint in crate::swatches::node_paints_mut(n) {
+        visit_paint(paint, f);
     }
     if let Some(e) = n.extras.0.as_deref_mut() {
-        if let Some(p) = e.colorize.as_deref_mut() {
-            visit_paint(p, f);
-        }
         for p in e.symbol_overrides.iter_mut().flat_map(|o| [&mut o.fill, &mut o.stroke]).flatten() {
             visit_paint(p, f);
         }
     }
-    match &mut n.kind {
-        NodeKind::Text(t) => {
-            for r in &mut t.runs {
-                visit_paint(&mut r.style.fill, f);
-                visit_paint(&mut r.style.stroke, f);
-            }
+    if let NodeKind::Mesh(m) = &mut n.kind {
+        for p in &mut m.points {
+            f(&mut p.color, &mut p.swatch, &mut p.tint, &mut None);
         }
-        NodeKind::Mesh(m) => {
-            for p in &mut m.points {
-                f(&mut p.color, &mut None, &mut 1.0, &mut None);
-            }
-        }
-        _ => {}
     }
     if let Some(ch) = n.children_mut() {
         for c in ch.iter_mut() {
@@ -237,8 +222,8 @@ pub fn map_document_colors(doc: &mut Document, f: &mut dyn FnMut(&Color, Link) -
 mod tests {
     use super::*;
     use crate::{NodeId, SymbolOverride};
+    use craft_geom::Affine;
     use vectorcraft_color::{Freeform, FreeformPoint, Gradient, GradientKind, GradientPaint, GradientStop, Swatch, SwatchGroup};
-    use vectorcraft_geom::Affine;
 
     /// A document with spot swatch `Gold` and process swatch `Teal`.
     fn gold_doc() -> Document {
@@ -357,7 +342,7 @@ mod tests {
         g.freeform = Some(Freeform { points: vec![point], ..Default::default() });
         let mut n = Node::path(
             NodeId(1),
-            vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)),
+            craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)),
             crate::Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0),
         );
         let mut seen = vec![];

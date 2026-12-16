@@ -6,7 +6,7 @@
 //! thread order. After every edit, threads whose frames changed are re-flowed ([`reflow`]).
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, TextKind, TextObject, TextRun};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, TextKind, TextObject, TextRun, TypeFragment};
 
 use super::edit::selected_roots;
 use super::typecmd::refresh_bounds;
@@ -233,18 +233,21 @@ pub(crate) fn reflow(before: &Document, doc: &mut Document) {
             })
             .collect();
         let refs: Vec<&TextObject> = frames.iter().collect();
-        let parts = vectorcraft_text::thread::distribute(vectorcraft_text::FontDb::global(), &refs, &story, &paras);
+        let fragment = TypeFragment { runs: story, paras, ruby: vectorcraft_text::thread::story_ruby(&source_refs) };
+        let parts = vectorcraft_text::thread::distribute_fragment(vectorcraft_text::FontDb::global(), &refs, &fragment, false, Default::default());
         let texts: Vec<String> = parts.iter().map(|p| p.runs.iter().map(|r| r.text.as_str()).collect()).collect();
         let leads = first_para_leads(&texts, &parts.iter().map(|p| p.continues).collect::<Vec<_>>());
         for ((id, part), lead) in live.iter().zip(parts).zip(leads) {
             if let Some(NodeKind::Text(t)) = doc.node_mut(*id).map(|n| &mut n.kind) {
                 let mut next = (**t).clone();
                 next.runs = part.runs;
+                next.ruby = part.ruby;
                 next.set_paragraph_styles(part.paras);
                 let optical = optical.unwrap_or(t.optical_margin);
                 let vertical = vertical.unwrap_or(t.vertical);
                 let continues = part.continues;
                 if next.runs != t.runs
+                    || next.ruby != t.ruby
                     || next.para != t.para
                     || next.paras != t.paras
                     || optical != t.optical_margin
@@ -255,6 +258,7 @@ pub(crate) fn reflow(before: &Document, doc: &mut Document) {
                     || lead != t.first_para_lead
                 {
                     t.runs = next.runs;
+                    t.ruby = next.ruby;
                     t.para = next.para;
                     t.paras = next.paras;
                     t.optical_margin = optical;
@@ -509,6 +513,17 @@ impl<'a> ThreadIndex<'a> {
     pub(crate) fn threaded(&self, id: NodeId) -> bool {
         self.first.get(&id).and_then(|i| self.live.get(*i)).is_some_and(|n| *n >= 2) && text_of(self.doc, id).is_some()
     }
+
+    /// The index in the document's threads of the first thread that lists `id`.
+    pub(crate) fn first_thread_index(&self, id: NodeId) -> Option<usize> {
+        self.first.get(&id).copied()
+    }
+
+    /// [`story_of`] for `id`, its thread found through the index.
+    pub(crate) fn story(&self, id: NodeId) -> Vec<NodeId> {
+        let Some(thread) = self.first.get(&id).and_then(|i| self.doc.text_threads.get(*i)) else { return vec![] };
+        story_in(self.doc, thread, id)
+    }
 }
 
 /// `ids` followed by the other frames of the threads they are in, each once, in thread order.
@@ -621,19 +636,20 @@ fn cut_to_shown(n: &mut Node, ids: &Ids) {
         && let NodeKind::Text(t) = &mut n.kind
         && !matches!(t.kind, TextKind::Point)
     {
-        // Split as `take_overflow` splits it: the first part is what the frame shows.
-        let from: &TextObject = t;
-        let parts = vectorcraft_text::thread::distribute_continuing_levels(
-            vectorcraft_text::FontDb::global(),
-            &[from, from],
-            &from.runs,
-            &from.paragraph_styles(),
-            from.first_para_continues,
-            from.list_counts(),
-        );
-        if let (Some(head), Some(_)) = (parts.first(), parts.get(1).filter(|p| p.runs.iter().any(|r| !r.text.is_empty()))) {
-            t.runs = head.runs.clone();
-            t.set_paragraph_styles(head.paras.clone());
+        let end = vectorcraft_text::thread::shown_bytes(vectorcraft_text::FontDb::global(), t);
+        if end < vectorcraft_text::edit::runs_len(&t.runs) {
+            let mut head = vectorcraft_text::edit::copy_range(t, 0, end);
+            if head.runs.is_empty() {
+                head.runs.push(vectorcraft_doc::TextRun::new("", t.first_style()));
+            }
+            t.runs = head.runs;
+            // Shown art keeps readings over visible base glyphs, including a base that
+            // continues into overflow. Selection copies still require the whole base.
+            t.ruby.retain(|r| r.start < end && r.start < r.end);
+            for r in &mut t.ruby {
+                r.end = r.end.min(end);
+            }
+            t.set_paragraph_styles(head.paras);
             refresh_bounds(t);
         }
     }
@@ -660,25 +676,21 @@ fn kept_type(d: &Document, id: NodeId) -> Option<NodeId> {
 
 /// Put the text that frame `from` holds beyond what it shows after the text of frame `to`.
 fn take_overflow(d: &mut Document, to: NodeId, from: &TextObject) {
-    let db = vectorcraft_text::FontDb::global();
-    // `from`'s text split as if it flowed on into a second frame: the second part is what `from`
-    // has no room for. Its share is measured as it is laid out, continuing a paragraph or not and
-    // with its numbered list paragraphs counted on from the frames before it.
-    let parts = vectorcraft_text::thread::distribute_continuing_levels(
-        db,
-        &[from, from],
-        &from.runs,
-        &from.paragraph_styles(),
-        from.first_para_continues,
-        from.list_counts(),
-    );
-    let Some(rest) = parts.get(1).filter(|p| p.runs.iter().any(|r| !r.text.is_empty())) else { return };
+    // Recover only text beyond the rendered boundary. Reflow may move an entire ruby base,
+    // but its visible characters have already been converted along with this frame.
+    let end = vectorcraft_text::thread::shown_bytes(vectorcraft_text::FontDb::global(), from);
+    if end >= vectorcraft_text::edit::runs_len(&from.runs) {
+        return;
+    }
+    let rest = vectorcraft_text::edit::copy_range(from, end, usize::MAX);
     let mut tail = from.clone();
-    tail.runs = rest.runs.clone();
-    tail.set_paragraph_styles(rest.paras.clone());
+    tail.runs = rest.runs;
+    tail.ruby = rest.ruby;
+    tail.set_paragraph_styles(rest.paras);
     if let Some(NodeKind::Text(t)) = d.node_mut(to).map(|n| &mut n.kind) {
         let head = (**t).clone();
         t.runs = vectorcraft_text::thread::story(&[&head, &tail]);
+        t.ruby = vectorcraft_text::thread::story_ruby(&[&head, &tail]);
         t.set_paragraph_styles(vectorcraft_text::thread::story_paras(&[&head, &tail], &[]));
         refresh_bounds(t);
     }
@@ -690,9 +702,9 @@ fn frame_from_path(n: &Node, style: vectorcraft_doc::CharStyle, system_layout: b
     if !path.subpaths.first().is_some_and(|s| s.closed) {
         return None;
     }
-    let mut t = TextObject::point(vectorcraft_geom::Point::ZERO, "", style);
+    let mut t = TextObject::point(craft_geom::Point::ZERO, "", style);
     t.kind = TextKind::Area { frame: path.clone() };
-    t.xf = vectorcraft_geom::Affine::IDENTITY;
+    t.xf = craft_geom::Affine::IDENTITY;
     t.system_layout = system_layout;
     refresh_bounds(&mut t);
     Some(Node::new(n.id, NodeKind::Text(Box::new(t))))
@@ -789,8 +801,8 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
             let [x, y, w, h] = finite_numbers(v)
                 .filter(|[_, _, w, h]| *w > 0.0 && *h > 0.0)
                 .ok_or_else(|| bad(C, "`rect` must be [x, y, width, height] with a positive size"))?;
-            let frame = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, w, h));
-            (NodeId(0), Some(empty_frame(src, style.clone(), TextKind::Area { frame }, vectorcraft_geom::Affine::translate((x, y)))))
+            let frame = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, w, h));
+            (NodeId(0), Some(empty_frame(src, style.clone(), TextKind::Area { frame }, craft_geom::Affine::translate((x, y)))))
         }
         (None, None, Some(v)) => {
             let [x, y] = finite_numbers(v).ok_or_else(|| bad(C, "`at` must be [x, y]"))?;
@@ -800,7 +812,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
                 TextKind::Point => return Err(bad(C, "`from` must be area type or type on a path")),
             };
             let b = shape.bounds().map(|b| src.xf.transform_rect_bbox(b)).ok_or_else(|| bad(C, "`from` has an empty frame"))?;
-            let xf = vectorcraft_geom::Affine::translate((x - b.x0, y - b.y0)) * src.xf;
+            let xf = craft_geom::Affine::translate((x - b.x0, y - b.y0)) * src.xf;
             (NodeId(0), Some(empty_frame(src, style.clone(), src.kind.clone(), xf)))
         }
         _ => return Err(bad(C, "give one of `to`, `rect` or `at`")),
@@ -852,11 +864,22 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// An empty frame of `kind` (area type or type on a path) placed by `xf`, with the type options of
 /// `src`.
-fn empty_frame(src: &TextObject, style: vectorcraft_doc::CharStyle, kind: TextKind, xf: vectorcraft_geom::Affine) -> TextObject {
+fn empty_frame(src: &TextObject, style: vectorcraft_doc::CharStyle, kind: TextKind, xf: craft_geom::Affine) -> TextObject {
     let mut t = src.clone();
     t.runs = vec![TextRun { text: String::new(), style, inline: None }];
+    t.ruby.clear();
     t.set_all_paras(src.para_at(0).clone());
     t.dynamic_text = false;
+    // Paint is stored in document coordinates even though the frame is in text space.
+    let placement = craft_geom::Affine::translate(xf.translation() - src.xf.translation());
+    t.transform_type_path_paint(placement, &vectorcraft_doc::Scaling::default());
+    if let Some(ap) = t.type_path_paint.as_deref_mut() {
+        for item in &mut ap.items {
+            if let vectorcraft_color::Paint::Pattern { xf, .. } = item.paint_mut() {
+                *xf = placement * *xf;
+            }
+        }
+    }
     t.kind = kind;
     t.xf = xf;
     refresh_bounds(&mut t);

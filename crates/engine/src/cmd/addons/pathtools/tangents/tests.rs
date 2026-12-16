@@ -1,10 +1,10 @@
 //! Common Tangents: the lines for circles, turned ellipses and convex paths, the centerline,
 //! the paint, one undo step, the cases with no tangent, and refused selections and params.
 
+use craft_geom::{Point, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{AppearanceItem, NodeId, NodeKind};
-use vectorcraft_geom::{Point, Vec2};
 
 use crate::Session;
 
@@ -105,7 +105,7 @@ fn turned_ellipses_are_measured_exactly() {
     // Each end lies on its ellipse, where the ellipse runs along the line: turned back about the
     // center, (x/rx)² + (y/ry)² = 1 and the gradient is square to the line.
     let on = |p: Point, center: Point, rx: f64, ry: f64, deg: f64, dir: Vec2| {
-        let turn = vectorcraft_geom::kurbo::Affine::rotate(-deg.to_radians());
+        let turn = craft_geom::kurbo::Affine::rotate(-deg.to_radians());
         // `object.rotate` turns counter-clockwise on the page (y down): undo it in page terms.
         let page = |v: Vec2| Vec2::new(v.x, -v.y);
         let q = page((turn * page(p - center).to_point()).to_vec2());
@@ -147,7 +147,7 @@ fn a_convex_bezier_path_and_the_centerline() {
     let points = |id: NodeId| {
         let sp = d.node(id).unwrap().path_data().unwrap().subpaths[0].clone();
         let segments: Vec<_> = (0..sp.segment_count()).map(|k| sp.segment(k)).collect();
-        segments.iter().flat_map(|seg| (0..200).map(|j| vectorcraft_geom::kurbo::ParamCurve::eval(seg, j as f64 / 200.0))).collect::<Vec<_>>()
+        segments.iter().flat_map(|seg| (0..200).map(|j| craft_geom::kurbo::ParamCurve::eval(seg, j as f64 / 200.0))).collect::<Vec<_>>()
     };
     let (pa, pb) = (points(blob), points(round));
     for (p, q) in &found[..4] {
@@ -353,4 +353,114 @@ fn bad_selections_and_params_are_refused() {
     assert!(err(&mut s, json!({"ids": [a.0, copy.0]})).contains("same outline"));
     let g = group_of(&mut s, &[b]);
     assert!(err(&mut s, json!({"ids": [a.0, g.0]})).contains("select two closed paths"));
+}
+
+/// The one closed outline of path `id`.
+fn outline(s: &Session, id: NodeId) -> craft_geom::SubPath {
+    let n = s.doc().unwrap().doc.node(id).unwrap();
+    let NodeKind::Path { path, .. } = &n.kind else { panic!("not a path") };
+    let [sp] = path.subpaths.as_slice() else { panic!("{} subpaths", path.subpaths.len()) };
+    assert!(sp.closed);
+    sp.clone()
+}
+
+/// The anchors of path `id`'s one closed outline.
+fn corners(s: &Session, id: NodeId) -> Vec<Point> {
+    outline(s, id).anchors.iter().map(|a| a.p).collect()
+}
+
+#[test]
+fn connect_joins_the_external_tangents_and_the_chords_into_one_closed_shape_in_one_step() {
+    let mut s = session();
+    let (a, b) = (circle(&mut s, 100.0, 100.0, 20.0), circle(&mut s, 200.0, 100.0, 20.0));
+    let (before, count) = (steps(&s), s.doc().unwrap().doc.node_count());
+    let r = s.execute(C, &json!({"tangents": "external", "connect": true, "ids": [a.0, b.0]})).unwrap();
+    assert_eq!(steps(&s), before + 1, "one undo step");
+    let ids = r["ids"].as_array().unwrap();
+    assert_eq!(ids.len(), 1, "one shape in place of two lines");
+    assert_eq!(s.doc().unwrap().doc.node_count(), count + 1, "the circles stay");
+    let found = corners(&s, NodeId(ids[0].as_u64().unwrap()));
+    assert_eq!(found.len(), 4);
+    // The tangents above and below both circles, joined by each circle's vertical diameter.
+    for p in [Point::new(100.0, 80.0), Point::new(200.0, 80.0), Point::new(200.0, 120.0), Point::new(100.0, 120.0)] {
+        assert!(found.iter().any(|&q| near(p, q)), "{p:?} in {found:?}");
+    }
+    // In order around the band, not crossing itself: the area is the 100 by 40 rectangle's.
+    let area = found.iter().zip(found.iter().cycle().skip(1)).map(|(p, q)| p.x * q.y - q.x * p.y).sum::<f64>() / 2.0;
+    assert!((area.abs() - 4000.0).abs() < 1e-6, "area {area} of {found:?}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.node_count(), count);
+}
+
+#[test]
+fn connect_with_all_makes_one_shape_of_each_kind_and_a_point_makes_a_triangle() {
+    let mut s = session();
+    let (ca, cb) = ((Point::new(100.0, 100.0), 20.0), (Point::new(220.0, 140.0), 40.0));
+    let (a, b) = (circle(&mut s, ca.0.x, ca.0.y, ca.1), circle(&mut s, cb.0.x, cb.0.y, cb.1));
+    let r = s.execute(C, &json!({"connect": true, "centerline": true, "ids": [a.0, b.0]})).unwrap();
+    let ids: Vec<NodeId> = r["ids"].as_array().unwrap().iter().map(|v| NodeId(v.as_u64().unwrap())).collect();
+    assert_eq!(ids.len(), 3, "an external shape, an internal shape and the centerline");
+    for &id in &ids[..2] {
+        let found = corners(&s, id);
+        assert_eq!(found.len(), 4);
+        let on = |(c, r): (Point, f64)| found.iter().filter(|p| ((**p - c).hypot() - r).abs() < 1e-6).count();
+        assert_eq!((on(ca), on(cb)), (2, 2), "two corners where the tangents touch each circle: {found:?}");
+    }
+    assert_ne!(corners(&s, ids[0]), corners(&s, ids[1]));
+    assert_eq!(r["centerline"], json!(ids[2].0));
+
+    let mut s = session();
+    let (p, c) = (point(&mut s, 0.0, 100.0), circle(&mut s, 100.0, 100.0, 20.0));
+    let r = s.execute(C, &json!({"connect": true, "ids": [p.0, c.0]})).unwrap();
+    let ids = r["ids"].as_array().unwrap();
+    assert_eq!(ids.len(), 1);
+    let found = corners(&s, NodeId(ids[0].as_u64().unwrap()));
+    assert_eq!(found.len(), 3, "the point and where its two lines touch the circle: {found:?}");
+    assert!(found.iter().any(|&q| near(q, Point::new(0.0, 100.0))));
+}
+
+#[test]
+fn curved_makes_the_bridge_the_smooth_bridge_command_makes() {
+    let build = || {
+        let mut s = session();
+        let ids = [circle(&mut s, 100.0, 100.0, 20.0), circle(&mut s, 150.0, 100.0, 20.0), circle(&mut s, 125.0, 140.0, 20.0)];
+        select(&mut s, &ids);
+        s
+    };
+    for (merged, old) in [
+        (json!({"curved": true}), json!({})),
+        (
+            json!({"tangents": "external", "connect": true, "curved": true, "gap": 5, "reach": 30, "keepOriginals": true}),
+            json!({"gap": 5, "reach": 30, "keepOriginals": true}),
+        ),
+    ] {
+        let (mut s, mut t) = (build(), build());
+        let r = s.execute(C, &merged).unwrap();
+        let q = t.execute("addon.pathtools.bridge", &old).unwrap();
+        assert_eq!(r, q, "{merged}");
+        let kinds = |s: &Session| s.doc().unwrap().doc.layers[0].children().unwrap().iter().map(|n| n.kind.clone()).collect::<Vec<_>>();
+        assert_eq!(kinds(&s), kinds(&t), "{merged}");
+    }
+}
+
+#[test]
+fn options_of_the_other_mode_are_refused() {
+    let mut s = session();
+    let (a, b) = (circle(&mut s, 100.0, 100.0, 20.0), circle(&mut s, 200.0, 100.0, 20.0));
+    select(&mut s, &[a, b]);
+    let before = (steps(&s), s.doc().unwrap().doc.node_count());
+    let err = |s: &mut Session, p: Value| s.execute(C, &p).unwrap_err().to_string();
+    for (p, says) in [
+        (json!({"connect": "yes"}), "connect"),
+        (json!({"curved": true, "tangents": "all"}), "external"),
+        (json!({"curved": true, "centerline": true}), "centerline"),
+        (json!({"curved": true, "connect": false}), "connected"),
+        (json!({"radius": 50}), "curved"),
+        (json!({"connect": true, "keepOriginals": true}), "curved"),
+        (json!({"curved": true, "radius": 50, "gap": 2}), "not both"),
+        (json!({"curved": true, "radius": 0}), "radius"),
+    ] {
+        assert!(err(&mut s, p.clone()).contains(says), "{p}: {}", err(&mut s, p.clone()));
+    }
+    assert_eq!((steps(&s), s.doc().unwrap().doc.node_count()), before, "nothing changes");
 }

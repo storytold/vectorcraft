@@ -3,10 +3,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use craft_geom::{Affine, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{ColorMode, Document, Node, NodeId, NodeKind, RepeatKind, RepeatSpec};
-use vectorcraft_geom::{Affine, Rect};
 use vectorcraft_text::embed::Embedding;
 
 use super::{CommandSpec, Result, Session, bad, bool_or, cmd, has_doc, has_selection, str_param, targets};
@@ -321,6 +321,10 @@ fn repeat_entry(d: &Document, n: &Node, spec: &RepeatSpec) -> (Value, (String, S
         RepeatKind::Mirror { .. } => {
             entry["type"] = json!("mirror");
             count(instances, "instance", "instances")
+        }
+        RepeatKind::Repeater(_) => {
+            entry["type"] = json!("repeater");
+            count(instances, "copy", "copies")
         }
         RepeatKind::Grid { rows, cols, .. } => {
             // `repeat_transforms` clamps the rows and columns the same way.
@@ -690,7 +694,7 @@ fn applied_brushes(d: &Document, n: &Node, members: &HashSet<*const Node>) -> Ve
     }
     // A path or compound path with no segment gives its strokes nothing to follow, and neither does
     // type whose layout draws nothing (spaces and line breaks without an underline or strikethrough).
-    let segments = |pd: &vectorcraft_geom::PathData| pd.subpaths.iter().any(|sp| sp.segment_count() > 0);
+    let segments = |pd: &craft_geom::PathData| pd.subpaths.iter().any(|sp| sp.segment_count() > 0);
     let follows = match &n.kind {
         NodeKind::Path { .. } => n.path_data().is_some_and(segments),
         NodeKind::Compound { children, .. } => children.iter().filter_map(|c| c.path_data()).any(segments),
@@ -762,17 +766,17 @@ fn object_paints(d: &Document, spots: &HashSet<&str>, members: &HashSet<*const N
 }
 
 /// Filled area of a path's closed subpaths under its fill rule (holes subtracted; open subpaths left out).
-fn closed_path_area(path: &vectorcraft_geom::PathData, rule: vectorcraft_geom::FillRule) -> f64 {
-    let closed = vectorcraft_geom::PathData { subpaths: path.subpaths.iter().filter(|s| s.closed).cloned().collect() };
+fn closed_path_area(path: &craft_geom::PathData, rule: craft_geom::FillRule) -> f64 {
+    let closed = craft_geom::PathData { subpaths: path.subpaths.iter().filter(|s| s.closed).cloned().collect() };
     if closed.subpaths.is_empty() {
         return 0.0;
     }
-    let a = vectorcraft_pathops::area(&closed, rule);
+    let a = craft_pathops::area(&closed, rule);
     if a.is_finite() && a > 0.0 { a } else { 0.0 }
 }
 
 /// Recursively collects non-guide subpaths from a node and its descendants for compound path area calculation.
-fn collect_compound_subpaths(n: &Node, subs: &mut Vec<vectorcraft_geom::SubPath>) {
+fn collect_compound_subpaths(n: &Node, subs: &mut Vec<craft_geom::SubPath>) {
     if n.is_guide() {
         return;
     }
@@ -920,7 +924,7 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
                         for c in children {
                             collect_compound_subpaths(c, &mut subs);
                         }
-                        path_area += closed_path_area(&vectorcraft_geom::PathData::new(subs), *rule);
+                        path_area += closed_path_area(&craft_geom::PathData::new(subs), *rule);
                     }
                     Some("compoundPaths")
                 }
@@ -1121,13 +1125,15 @@ fn snap_xf(b: Rect, half: bool) -> Affine {
 }
 
 fn pixel_perfect(s: &mut Session, p: &Value) -> Result<Value> {
-    let ids: Vec<NodeId> = if p.get("ids").is_some() || p.get("id").is_some() {
+    let mut ids: Vec<NodeId> = if p.get("ids").is_some() || p.get("id").is_some() {
         super::edit::outermost(&s.doc()?.doc, targets(s, p)?)
     } else {
         super::edit::selected_roots(s)?
     };
+    let mut seen = HashSet::new();
+    ids.retain(|id| seen.insert(*id));
     let n = ids.len();
-    s.edit("Make Pixel Perfect", |d, _| {
+    s.edit_with_mesh_transforms("Make Pixel Perfect", |d, _, record| {
         for id in &ids {
             let Some(node) = d.node_mut(*id) else { continue };
             // Whole-pixel stroke weights; odd ones centre on half pixels.
@@ -1141,7 +1147,9 @@ fn pixel_perfect(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
             if let Some(b) = node.geometric_bounds() {
-                node.transform(snap_xf(b, odd), false);
+                let xf = snap_xf(b, odd);
+                node.transform(xf, false);
+                record(*id, xf, Default::default());
             }
         }
         Ok(())
@@ -1605,7 +1613,7 @@ mod tests {
         }
         // A path with no segment: its stroke follows nothing.
         if let NodeKind::Path { path, .. } = &mut d.node_mut(NodeId(empty)).unwrap().kind {
-            *path = vectorcraft_geom::PathData::default();
+            *path = craft_geom::PathData::default();
         }
         d.node_mut(NodeId(missing)).unwrap().appearance.stroke_mut().unwrap().brush = Some("Gone".into());
         let i = s.execute("document.info", &json!({"category": "brushes"})).unwrap();

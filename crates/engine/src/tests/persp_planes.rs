@@ -1,15 +1,15 @@
 //! Perspective planes: offsets, plane widgets (alone, Shift with the objects, Alt with copies),
 //! Move Plane to Match Object, and grid edits with attached art.
 
+use craft_geom::{Point, Vec2};
 use serde_json::json;
-use vectorcraft_geom::{Point, Vec2};
 use vectorcraft_tools::Mods;
 use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
 
 use crate::tests_persp_select::{attached, drag, grid, persp_session, plane_pts, undo_len};
 use crate::*;
 
-fn path(s: &Session, id: NodeId) -> vectorcraft_geom::PathData {
+fn path(s: &Session, id: NodeId) -> craft_geom::PathData {
     s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().clone()
 }
 

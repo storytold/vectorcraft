@@ -11,9 +11,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use vectorcraft_geom::kurbo::{Line, ParamCurveArclen, ParamCurveNearest, PathSeg};
-use vectorcraft_geom::{Affine, BezPath, FillRule, ParamCurve, PathData, Point, Rect, Shape as _, SubPath};
-use vectorcraft_pathops::{Adjacency, DEFAULT_PRECISION, SHAPE_BUILDER_MAX_SEGMENTS, Shape, adjacency, find_gaps, interior_point, unite_all};
+use craft_geom::kurbo::{Line, ParamCurveArclen, ParamCurveNearest, PathSeg};
+use craft_geom::{Affine, BezPath, FillRule, ParamCurve, PathData, Point, Rect, Shape as _, SubPath};
+use craft_pathops::{Adjacency, DEFAULT_PRECISION, SHAPE_BUILDER_MAX_SEGMENTS, Shape, adjacency, find_gaps, interior_point, unite_all};
 
 /// Most panels one blank may have. Its hinges are the edges of a planar graph on its panels, so there
 /// are at most 3 × 256 - 6 = 762 of them.
@@ -1027,7 +1027,7 @@ impl Material {
         };
         // Whether `edge` lies on the piece's outer boundary `outline` (its middle within 1e-6 of
         // it): its side with no face is then the outside, not a sliver.
-        let on_outline = |edge: &vectorcraft_pathops::MapEdge| {
+        let on_outline = |edge: &craft_pathops::MapEdge| {
             let Some(outline) = outline else { return false };
             let segs: Vec<PathSeg> = edge.path.to_bezpath().segments().collect();
             let Some(mid) = segs.get(segs.len() / 2).map(|s| s.eval(0.5)) else { return false };

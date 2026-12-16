@@ -2,12 +2,12 @@
 //! of the canvas.
 
 use craft::behavior::DropOperation;
+use craft_geom::Point;
 use egui::{Event, PointerButton, Pos2};
 use serde_json::json;
 use vectorcraft_color::{Color, GradientGeom, GradientPaint, Paint};
 use vectorcraft_doc::{NodeId, NodeKind};
 use vectorcraft_engine::Session;
-use vectorcraft_geom::Point;
 
 use super::{CarriedArt, Dropped, Payload, apply_drop};
 use crate::panel_drag::{PanelDrag, SwatchRows};
@@ -126,7 +126,7 @@ fn a_drop_runs_the_effect_of_its_payload() {
     let on_b = Point::new(250.0, 70.0);
     let off = Point::new(350.0, 250.0);
     let red = Paint::solid(Color::from_hex("#ed1c24").unwrap());
-    let swatch = PanelDrag::Paint { paint: red.clone(), params: json!({"swatch": "Red"}), rows: None, library: None };
+    let swatch = PanelDrag::Paint { paint: red.clone(), params: json!({"swatch": "Red"}), rows: None, library: None, source: None };
     let n = undo_len(&app);
     drop_at(&mut app, Payload::Panel(swatch.clone()), off, Move).unwrap();
     assert_eq!(undo_len(&app), n, "off art nothing happens");
@@ -247,7 +247,7 @@ fn a_pattern_swatch_dropped_off_the_art_places_a_copy_of_its_tile_art_there() {
             unlinked_process_color: false,
             held: Default::default(),
         };
-        Payload::Panel(PanelDrag::Paint { paint, params: json!({"swatch": name}), rows: Some(rows), library: None })
+        Payload::Panel(PanelDrag::Paint { paint, params: json!({"swatch": name}), rows: Some(rows), library: None, source: None })
     };
     let pattern = swatch("Checks", vectorcraft_doc::pattern::pattern_paint("Checks"));
     let off = Point::new(250.0, 220.0);
@@ -351,7 +351,7 @@ fn a_process_swatch_canvas_drop_keeps_its_color_in_another_document() {
         unlinked_process_color: true,
         held: Default::default(),
     };
-    let payload = PanelDrag::Paint { paint: paint.clone(), params: json!({"swatch": name}), rows: Some(rows), library: None };
+    let payload = PanelDrag::Paint { paint: paint.clone(), params: json!({"swatch": name}), rows: Some(rows), library: None, source: None };
 
     let local_target = add_target(&mut app);
     app.run("swatch.edit", json!({"name": name, "color": "#ff8800"})).unwrap();
@@ -370,6 +370,47 @@ fn a_process_swatch_canvas_drop_keeps_its_color_in_another_document() {
     drop_at(&mut app, Payload::Panel(payload), at, DropOperation::Move).unwrap();
     assert_eq!(fill(&app, target), paint);
     assert_eq!(app.session.active().unwrap().doc.swatch(name).unwrap().paint, destination);
+}
+
+/// A gradient with a stop linked to a swatch, or a linked solid, dragged from the Gradient Fill thumbnail or the
+/// Fill/Stroke proxy into another document keeps the colors it showed there, and does not take a same-name swatch of
+/// that document.
+#[test]
+fn a_linked_paint_drag_keeps_its_colors_in_another_document() {
+    let (mut app, ctx) = app_with_canvas();
+    let at = Point::new(250.0, 70.0);
+    let add_target = |app: &mut VectorcraftApp| {
+        NodeId(app.run("shape.rectangle", json!({"x": 200, "y": 20, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap())
+    };
+    let fill = |app: &VectorcraftApp, target| app.session.active().unwrap().doc.node(target).unwrap().appearance.fill_paint();
+    app.run("swatch.new", json!({"name": "Ink", "color": "#ff0000", "global": true})).unwrap();
+    let stops = json!([{"offset": 0, "color": "#ff0000", "swatch": "Ink"}, {"offset": 1, "color": "#ffffff"}]);
+    add_target(&mut app);
+    app.run("paint.setFill", json!({"gradient": {"stops": stops}})).unwrap();
+    let Paint::Gradient(g) = crate::panels::current_paints(&app).0 else { panic!("a gradient fill") };
+    assert_eq!(g.gradient.stops[0].swatch.as_deref(), Some("Ink"), "the stop is linked");
+    let red = g.gradient.stops[0].color;
+    let source = Some(app.session.active().unwrap().uid);
+    let gradient = PanelDrag::paint_from(Paint::Gradient(g), source);
+    let solid = PanelDrag::paint_from(Paint::Solid { color: red, swatch: Some("Ink".into()), tint: 1.0 }, source);
+
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("swatch.new", json!({"name": "Ink", "color": "#0000ff", "global": true})).unwrap();
+    let target = add_target(&mut app);
+    frame(&mut app, &ctx, vec![]);
+
+    drop_at(&mut app, Payload::Panel(gradient), at, DropOperation::Move).unwrap();
+    let Paint::Gradient(dropped) = fill(&app, target) else { panic!("a gradient fill") };
+    assert_eq!(dropped.gradient.stops[0].color.to_hex(), red.to_hex(), "the stop keeps the color it showed");
+    assert!(dropped.gradient.stops.iter().all(|s| s.swatch.is_none()), "no stop links to this document's Ink");
+
+    drop_at(&mut app, Payload::Panel(solid), at, DropOperation::Move).unwrap();
+    assert_eq!(fill(&app, target).color().map(|c| c.to_hex()), Some(red.to_hex()), "the solid keeps its color");
+    assert!(matches!(fill(&app, target), Paint::Solid { swatch: None, .. }), "the solid takes no swatch of this document");
+
+    // Registration is in every document, so it stays linked.
+    drop_at(&mut app, Payload::Panel(PanelDrag::paint_from(Paint::registration(), source)), at, DropOperation::Move).unwrap();
+    assert!(fill(&app, target).is_registration(), "Registration stays linked");
 }
 
 #[test]
@@ -498,6 +539,94 @@ fn a_color_dropped_on_a_selected_mesh_recolors_the_point_or_patch_under_it() {
     let n = undo_len(&app);
     drop(&mut app, blue, patch);
     assert_eq!(undo_len(&app), n, "the same color records no step");
+    // A spot color stays linked to its swatch.
+    app.run("swatch.new", json!({"name": "Gold", "color": "#c8a028", "spot": true})).unwrap();
+    let gold = app.session.active().unwrap().doc.tint_paint("Gold", 0.4).unwrap();
+    drop_at(&mut app, Payload::Panel(PanelDrag::paint(gold.clone())), m.points[4].p, DropOperation::Move).unwrap();
+    assert_eq!(mesh(&app).unwrap().points[4].paint(), gold);
+    let foreign = app.session.active().unwrap().uid + 1;
+    drop_at(&mut app, Payload::Panel(PanelDrag::paint_from(gold.clone(), Some(foreign))), m.points[4].p, DropOperation::Move).unwrap();
+    assert_eq!(mesh(&app).unwrap().points[4].paint(), Paint::solid(gold.color().unwrap()), "foreign proxy links are removed");
+}
+
+/// Mesh drops resolve row identity locally and discard proxy links from another document.
+#[test]
+fn mesh_drops_keep_only_the_destination_documents_links() {
+    use vectorcraft_doc::GradientMesh;
+    for (global, spot) in [(true, true), (true, false), (false, false)] {
+        let (mut app, _ctx) = app_with_canvas();
+        app.run("swatch.new", json!({"name": "Ink", "color": "#c8a028", "global": global, "spot": spot})).unwrap();
+        let id = NodeId(app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap());
+        app.run("object.mesh.create", json!({"ids": [id.0], "rows": 2, "columns": 2})).unwrap();
+        app.run("select.set", json!({"ids": [id.0]})).unwrap();
+        let mesh = |app: &VectorcraftApp| -> GradientMesh {
+            let NodeKind::Mesh(m) = &app.session.active().unwrap().doc.node(id).unwrap().kind else { panic!("a mesh") };
+            m.clone()
+        };
+        let at = mesh(&app).points[4].p;
+        let st = app.session.active().unwrap();
+        let paint = st.doc.swatch("Ink").unwrap().paint.clone();
+        let rows = SwatchRows {
+            document: st.uid,
+            reverts: st.reverts,
+            grabbed: "Ink".into(),
+            names: vec!["Ink".into()],
+            groups: false,
+            unlinked_process_color: !global && !spot,
+            held: Default::default(),
+        };
+        let row = PanelDrag::Paint { paint, params: json!({"swatch": "Ink"}), rows: Some(rows.clone()), library: None, source: None };
+        drop_at(&mut app, Payload::Panel(row.clone()), at, DropOperation::Move).unwrap();
+        assert_eq!(mesh(&app).points[4].swatch.is_some(), global || spot);
+        if global || spot {
+            app.run("swatch.new", json!({"name": "Ink half", "swatch": "Ink", "tint": 50})).unwrap();
+            let mut tint_row = row.clone();
+            if let PanelDrag::Paint { paint, params, .. } = &mut tint_row {
+                *paint = app.session.active().unwrap().doc.swatch("Ink half").unwrap().paint.clone();
+                *params = json!({"swatch": "Ink half"});
+            }
+            drop_at(&mut app, Payload::Panel(tint_row.clone()), at, DropOperation::Move).unwrap();
+            assert_eq!(mesh(&app).points[4].paint(), app.session.active().unwrap().doc.tint_paint("Ink", 0.5).unwrap());
+            let stored = app.session.active().unwrap().doc.swatch("Ink half").unwrap().paint.color().unwrap();
+            app.run("swatch.delete", json!({"name": "Ink", "unlink": false})).unwrap();
+            drop_at(&mut app, Payload::Panel(tint_row.clone()), at, DropOperation::Move).unwrap();
+            assert_eq!(mesh(&app).points[4].paint(), Paint::solid(stored), "an orphan tint keeps its stored color without a dangling link");
+            app.run("swatch.delete", json!({"name": "Ink half"})).unwrap();
+            let before = mesh(&app);
+            assert!(drop_at(&mut app, Payload::Panel(tint_row), at, DropOperation::Move).is_err());
+            assert_eq!(mesh(&app), before, "a deleted tint row changes nothing");
+            // Restore the local swatch so the foreign proxy below has a matching destination.
+            app.run("swatch.new", json!({"name": "Ink", "color": "#c8a028", "global": global, "spot": spot})).unwrap();
+            drop_at(&mut app, Payload::Panel(row.clone()), at, DropOperation::Move).unwrap();
+            assert!(mesh(&app).points[4].swatch.is_some());
+        }
+        let linked = mesh(&app).points[4].paint();
+        let source = app.session.active().unwrap().uid;
+        // A proxy from another drawing must not attach to a same-name, same-color swatch.
+        drop_at(&mut app, Payload::Panel(PanelDrag::paint_from(linked, Some(source + 1))), at, DropOperation::Move).unwrap();
+        assert!(mesh(&app).points[4].swatch.is_none());
+        let before = mesh(&app);
+        let mut stale = row.clone();
+        if let PanelDrag::Paint { rows: Some(r), .. } = &mut stale {
+            r.reverts += 1;
+        }
+        drop_at(&mut app, Payload::Panel(stale), at, DropOperation::Move).unwrap();
+        assert_eq!(mesh(&app), before, "stale rows apply nothing");
+        let mut missing = row.clone();
+        if let PanelDrag::Paint { params, .. } = &mut missing {
+            *params = json!({"swatch": "Missing"});
+        }
+        assert!(drop_at(&mut app, Payload::Panel(missing), at, DropOperation::Move).is_err());
+        assert_eq!(mesh(&app), before, "a missing swatch changes nothing");
+        if global || spot {
+            let mut foreign = row;
+            if let PanelDrag::Paint { rows: Some(r), .. } = &mut foreign {
+                r.document += 1;
+            }
+            assert!(drop_at(&mut app, Payload::Panel(foreign), at, DropOperation::Move).is_err());
+            assert_eq!(mesh(&app), before, "foreign linked rows are refused");
+        }
+    }
 }
 
 /// Carried artwork dropped in another document is copied there and the source stays; a source edited since the carry

@@ -17,7 +17,7 @@ use crate::menus::c;
 /// Edit Points Only: the dialog's key and the command its OK runs.
 pub const COMMAND: &str = "addon.select.editPointsOnly";
 
-static SPEC: Spec = Spec { command: COMMAND, params, found: None };
+static SPEC: Spec = Spec { command: COMMAND, params, found: None, pin_opening_artboard: false };
 
 /// The menu item.
 pub fn menu() -> Vec<Node> {

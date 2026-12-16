@@ -27,7 +27,7 @@ class SmokeLifecycleTests(unittest.TestCase):
         self.channel = MagicMock()
         self.stream = self.channel.makefile.return_value.__enter__.return_value
         self.stream.readline.side_effect = [
-            b'{"id":0,"ok":true}\n', b'{"id":1,"ok":true,"result":{"window":"fixture"}}\n',
+            b'{"id":0,"ok":true}\n', self.inspection(1, ["original-smoke.svg"]),
         ]
         self.runtime = None
 
@@ -40,6 +40,11 @@ class SmokeLifecycleTests(unittest.TestCase):
         self.start_patch(smoke.subprocess, "check_output", return_value="vectorcraft-cli 0.25.0\n")
         self.connect = self.start_patch(smoke.socket, "create_connection", return_value=self.channel)
         self.start_patch(smoke.time, "sleep")
+
+    @staticmethod
+    def inspection(request_id, titles, opening=()):
+        result = {"documents": [{"title": title, "dirty": False} for title in titles], "opening": list(opening)}
+        return (json.dumps({"id": request_id, "ok": True, "result": result}) + "\n").encode()
 
     def start_patch(self, owner, name, **kwargs):
         patcher = patch.object(owner, name, **kwargs)
@@ -54,7 +59,7 @@ class SmokeLifecycleTests(unittest.TestCase):
     def test_success_records_inspection_and_removes_private_runtime(self):
         smoke.run_smoke(self.results)
         report = json.loads((self.results / "ui.inspect.json").read_text())
-        self.assertEqual(report["result"], {"window": "fixture"})
+        self.assertEqual(report["result"]["documents"][0]["title"], "original-smoke.svg")
         requests = [json.loads(call.args[0]) for call in self.stream.write.call_args_list]
         self.assertEqual(requests[0]["method"], "auth")
         self.assertEqual(requests[0]["params"]["token"], self.launch.call_args.kwargs["env"]["VECTORCRAFT_CONTROL_TOKEN"])
@@ -96,6 +101,25 @@ class SmokeLifecycleTests(unittest.TestCase):
     def test_response_for_another_request_is_rejected(self):
         self.stream.readline.side_effect = [b'{"id":0,"ok":true}\n', b'{"id":99,"ok":true}\n']
         with self.assertRaisesRegex(RuntimeError, "request failed: ui.inspect"):
+            smoke.run_smoke(self.results)
+        self.assert_cleaned_up()
+
+    def test_inspection_is_repeated_while_the_fixture_is_opening(self):
+        self.stream.readline.side_effect = [
+            b'{"id":0,"ok":true}\n',
+            self.inspection(1, [], opening=["/results/original-smoke.svg"]),
+            self.inspection(2, ["original-smoke.svg"]),
+        ]
+        smoke.run_smoke(self.results)
+        requests = [json.loads(call.args[0]) for call in self.stream.write.call_args_list]
+        self.assertEqual([r["method"] for r in requests], ["auth", "ui.inspect", "ui.inspect"])
+        self.assertEqual([r["id"] for r in requests], [0, 1, 2])
+        self.assert_cleaned_up()
+
+    def test_fixture_that_never_opens_is_a_failure(self):
+        self.stream.readline.side_effect = [b'{"id":0,"ok":true}\n', self.inspection(1, ["Untitled-1"])]
+        self.start_patch(smoke.time, "monotonic", side_effect=[0, 0, 91])
+        with self.assertRaisesRegex(RuntimeError, "did not open the fixture"):
             smoke.run_smoke(self.results)
         self.assert_cleaned_up()
 

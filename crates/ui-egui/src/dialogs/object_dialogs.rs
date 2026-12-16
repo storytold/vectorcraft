@@ -30,6 +30,8 @@ pub(crate) struct ObjectDialogs {
     pub shape_link: bool,
     /// The open Blend Options dialog's drawing and live preview.
     pub blend: Option<blend_options::Open>,
+    /// The open Blend Options dialog of Make's drawing and live preview.
+    pub blend_make: Option<blend_options::Making>,
     /// The open Indexed Color dialog's live preview.
     pub indexed: Option<indexed_color::Open>,
     /// The open Gap Options dialog's live preview.

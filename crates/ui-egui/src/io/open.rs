@@ -3,7 +3,7 @@ use vectorcraft_plugins::permissions;
 
 use std::path::Path;
 
-use craft::host::{PickRequest, Picked};
+use craft::host::{PickKind, PickRequest, Picked};
 use craft::platform::open::same_file;
 
 use super::save::{notes_of, show_with_notes, suggested};
@@ -18,7 +18,7 @@ const TEMPLATE_EXTS: &[&str] = &["vctemplate", "ait", "vectorcraft", "drawcraft"
 /// graphic style library files open in the library panel, Libraries panel files are added to it,
 /// flattener, PDF, print, perspective grid and export presets files are imported, a shortcut set another
 /// app saved (`.kys`) opens Import Shortcut Set, and a script written for the reference app
-/// (`.jsx`, `.jsxinc`, `.jsxbin`) shows its check (Check Script…). → `document.open`'s result for
+/// (`.js`, `.mjs`, `.jsx`, `.jsxinc`, `.jsxbin`) shows its check (Check Script…). → `document.open`'s result for
 /// a document opened now (its `warnings` say what didn't come in as it was), else null.
 pub fn open_bytes(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>) -> Result<Value, String> {
     open_bytes_with(app, name, bytes, path, &Value::Null)
@@ -42,11 +42,11 @@ fn open_bytes_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Opt
         return dialogs::shortcut_import::open(app, name, bytes).map(|_| Value::Null);
     }
     if opens == Some(OpensAs::Script) {
-        let p = match path {
+        let params = match path {
             Some(path) => json!({ "path": path }),
-            None => json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(bytes)}),
+            None => vectorcraft_engine::cmd::scripts::check_bytes_params(name, bytes),
         };
-        return dialogs::script_check::command(app, &p).map(|_| Value::Null);
+        return dialogs::script_check::check(app, params).map(|_| Value::Null);
     }
     if let Some(OpensAs::Presets { import: "imageTrace.presets.import", .. }) = opens {
         return dialogs::tracing_presets::open_file(app, bytes).map(|_| Value::Null);
@@ -69,10 +69,12 @@ fn open_bytes_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Opt
         return load(app, p).map(|_| Value::Null);
     }
     // A PDF with several pages or a password asks first (the Import PDF dialog), and so do a DXF
-    // drawing (DXF Import Options) and a PSD file with several layers or with slices (PSD Import
-    // Options), unless `p` says how its layers come in.
+    // drawing (DXF Import Options), a text file (Text Import Options, unless `p` gives `text`) and
+    // a PSD file with several layers or with slices (PSD Import Options), unless `p` says how its
+    // layers come in.
     if crate::dialogs::import_pdf::offer(app, name, bytes, path.clone(), None)
         || crate::dialogs::dxf_import::offer(app, name, bytes, path.clone(), None)
+        || crate::dialogs::text_import::offer_open(app, name, bytes, path.clone(), p)
         || (p.get("layers").is_none() && crate::dialogs::psd_import::offer(app, name, bytes, path.clone(), None))
     {
         return Ok(Value::Null);
@@ -149,15 +151,28 @@ pub fn opens_as(name: &str) -> Option<OpensAs> {
 
 /// Open a document through the engine loader with the `document.open` options in `p` →
 /// `document.open`'s result, or `{dialog}` when Edit › Color Settings asks about its profile first
-/// ([`dialogs::profile_mismatch::open_or_ask`]): the document then opens, and goes on the recent
-/// files, once the question is answered. A PDF opens with the `pdfTextAs` preference unless `p`
-/// gives `textAs` ([`dialogs::import_pdf::with_preferred_text_as`]).
+/// ([`dialogs::profile_mismatch::open_or_ask_then`]): the document then opens, and goes on the recent
+/// files, once the question is answered. SVG sizing, PDF font and Text As preferences supply
+/// missing options; explicit command options keep their precedence.
 pub fn open_document(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>, p: &Value) -> Result<Value, String> {
-    let p = &dialogs::import_pdf::with_preferred_text_as(app, name, bytes, p);
+    open_document_then(app, name, bytes, path, p, None)
+}
+
+/// [`open_document`] with a completion that runs only after the document opens successfully.
+pub(crate) fn open_document_then(
+    app: &mut VectorcraftApp,
+    name: &str,
+    bytes: &[u8],
+    path: Option<String>,
+    p: &Value,
+    then: Option<crate::opening::Then>,
+) -> Result<Value, String> {
+    let p = app.session.prefs.with_open_import_choices(p);
+    let p = &dialogs::import_pdf::with_preferred_text_as(app, p);
     let update_links = app.session.prefs.update_links == "automatically";
     let low_res_proxy_eps = app.session.prefs.low_res_proxy_eps;
     let file = fileio::read_for_open_asking(name, bytes, path.clone(), p, update_links, low_res_proxy_eps, true).map_err(|e| e.to_string())?;
-    dialogs::profile_mismatch::open_or_ask(app, file, path, false)
+    dialogs::profile_mismatch::open_or_ask_then(app, file, path, dialogs::profile_mismatch::OpenRead::Immediate, then)
 }
 
 /// Did an open answer that it asks a question first (`{dialog}`), so the file isn't open yet?
@@ -172,12 +187,22 @@ pub(crate) fn asks_first(r: &Value) -> bool {
 /// A line about the document's linked files comes before the notes ([`show_opened`]).
 pub(crate) fn opened(app: &mut VectorcraftApp, r: &Value) {
     app.sync_views();
-    // The file the document came from: a change another app makes to it is told when Save writes.
     let index = r["index"].as_u64().and_then(|i| usize::try_from(i).ok());
     if let Some(st) = index.and_then(|i| app.session.documents().get(i))
         && let Some(path) = &st.path
     {
-        app.saves.watch.known_now(st.uid, Path::new(path));
+        // Another document may have taken this name while the open waited for an answer.
+        if crate::io::is_web(app)
+            && let Some(name) = host_file_name(path)
+            && host_name_taken(app, &name, Some(st.uid))
+        {
+            if let Some(st) = app.session.document_mut(st.uid) {
+                st.path = None;
+            }
+        } else {
+            // A change another app makes to this file is reported when Save writes.
+            app.saves.known_now(st.uid, Path::new(path));
+        }
     }
     let notes = open_notes(app, r);
     crate::dialogs::missing_links::after_open(app, r, notes);
@@ -243,21 +268,55 @@ fn ask_open(
     owner: Owner,
     then: impl FnOnce(&mut VectorcraftApp, String) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
+    ask_open_many(app, request, owner, move |app, mut paths| then(app, paths.swap_remove(0)))
+}
+
+/// [`ask_open`] for a picker that may answer several files: `then` gets every picked path, at
+/// least one, in the order the picker gave them.
+fn ask_open_many(
+    app: &mut VectorcraftApp,
+    request: PickRequest,
+    owner: Owner,
+    then: impl FnOnce(&mut VectorcraftApp, Vec<String>) -> Result<Value, String> + 'static,
+) -> Result<Value, String> {
+    ask_open_many_or_contents(app, request, owner, then, |app, files| {
+        match files.as_slice() {
+            [(name, bytes)] => open_bytes_reporting(app, name, bytes),
+            _ => crate::opening::queue(app, files.into_iter().map(|(name, bytes)| (name, Some(bytes)))),
+        }
+        Ok(Value::Null)
+    })
+}
+
+/// [`ask_open`], where `contents` gets the names and bytes of the files the web's picker answers.
+fn ask_open_or_contents(
+    app: &mut VectorcraftApp,
+    request: PickRequest,
+    owner: Owner,
+    then: impl FnOnce(&mut VectorcraftApp, String) -> Result<Value, String> + 'static,
+    contents: impl FnOnce(&mut VectorcraftApp, Vec<(String, Vec<u8>)>) -> Result<Value, String> + 'static,
+) -> Result<Value, String> {
+    ask_open_many_or_contents(app, request, owner, move |app, mut paths| then(app, paths.swap_remove(0)), contents)
+}
+
+/// [`ask_open_many`] with a custom handler for the web picker's file contents.
+fn ask_open_many_or_contents(
+    app: &mut VectorcraftApp,
+    request: PickRequest,
+    owner: Owner,
+    then: impl FnOnce(&mut VectorcraftApp, Vec<String>) -> Result<Value, String> + 'static,
+    contents: impl FnOnce(&mut VectorcraftApp, Vec<(String, Vec<u8>)>) -> Result<Value, String> + 'static,
+) -> Result<Value, String> {
     if app.file_dialog_open() {
         return Err(file_asks::busy().into());
     }
     Ok(file_asks::ask(app, request, owner, move |app, picked| match picked {
-        Picked::Contents(files) => {
-            for (name, bytes) in &files {
-                open_bytes_reporting(app, name, bytes);
-            }
-            Ok(Value::Null)
-        }
+        Picked::Contents(files) => contents(app, files),
         Picked::Failed(error) => Err(error),
-        picked => match picked.first_path() {
-            Some(path) => then(app, path.to_string_lossy().into_owned()),
-            None => Err("cancelled".into()),
-        },
+        picked => {
+            let paths: Vec<String> = picked.paths().iter().map(|p| p.to_string_lossy().into_owned()).collect();
+            if paths.is_empty() { Err("cancelled".into()) } else { then(app, paths) }
+        }
     }))
 }
 
@@ -294,6 +353,8 @@ fn permission_words(name: &str, commands: &[String], context: bool) -> String {
         Some(permissions::Permission::Progress) => tl!("Show its progress, see Cancel and write log lines"),
         Some(permissions::Permission::Settings) => tl!("Keep settings of its own"),
         Some(permissions::Permission::Cache) => tl!("Keep a cache of its own, which you can clear"),
+        Some(permissions::Permission::Events) => tl!("Run on its own when the selection, a document or a layer changes"),
+        Some(permissions::Permission::UiPanel) => tl!("Show a panel of its own in Window › Plug-ins"),
         None => return permissions::display_text(name, permissions::MAX_SHOWN_FIELD),
     };
     words.to_string()
@@ -434,21 +495,34 @@ fn open_dialog_folder(app: &VectorcraftApp) -> Option<String> {
     app.ui.recent_files.iter().find_map(|p| fileio::dialog_folder(p)).or_else(|| suggested(app, "").1)
 }
 
-/// File → Open…: `{pending: "fileDialog"}` while its picker is open.
+/// File → Open…: `{pending: "fileDialog"}` while its picker is open. The picker takes several
+/// files at once (#11373). Documents open in separate tabs in the order picked; other supported
+/// files keep their usual behavior. A file that can't
+/// be opened is reported and the others still open.
 pub fn open_dialog(app: &mut VectorcraftApp) -> Result<Value, String> {
     // The picker lists the extensions of the importer plug-ins the launch is still loading too.
     app.session.finish_plugin_loads();
-    let request = open_request("document", open_dialog_folder(app), fileio::open_filters());
-    ask_open(app, request, Owner::Free, |app, path| open_reporting(app, &path))
+    let request = PickRequest { kind: PickKind::OpenMany, ..open_request("document", open_dialog_folder(app), fileio::open_filters()) };
+    ask_open_many(app, request, Owner::Free, open_each_reporting)
+}
+
+/// [`open_reporting`] for the one file of `paths` → its result; several are queued to open in
+/// turn ([`crate::opening::queue`]) → null, each failure reported for its own file.
+fn open_each_reporting(app: &mut VectorcraftApp, paths: Vec<String>) -> Result<Value, String> {
+    if let [path] = paths.as_slice() {
+        return open_reporting(app, path);
+    }
+    crate::opening::queue(app, paths.into_iter().map(|path| (path, None)));
+    Ok(Value::Null)
 }
 
 /// File › Open With: opens the file `p` names (`path`), else one picked among the files with the
 /// extensions the importer plug-in `importer` lists, with that importer, also when a built-in
 /// format reads the extension (`document.open {importer, params}`), and adds it to Open Recent; a
 /// failure is reported as File › Open reports it. An importer with parameters, given no `params`,
-/// asks for them first in dialog `pluginImport`, at their defaults. The web's file picker can't
-/// carry the importer: there the file opens as File › Open opens it. A file the user picked is
-/// read off the UI thread where that is available
+/// asks for them first in dialog `pluginImport`, at their defaults. The web's file picker answers
+/// the file's name and bytes, which open with the importer too ([`import_bytes`]). A file the user
+/// picked is read off the UI thread where that is available
 /// ([`crate::opening`]), and the result is then `{background: true, status}`; with `path` the file
 /// opens before the reply, as automation needs.
 pub fn open_with(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
@@ -472,7 +546,47 @@ pub(crate) fn open_with_on(app: &mut VectorcraftApp, p: &Value, background: bool
     let format = fileio::format(&vectorcraft_plugins::export::format_id(plugin.id())).filter(|f| f.read);
     let request = open_request("importer", open_dialog_folder(app), format.map(|f| (f.label, f.extensions)));
     let p = p.clone();
-    ask_open(app, request, Owner::Free, move |app, path| import_from(app, &p, &path, background))
+    let named = p.clone();
+    ask_open_or_contents(
+        app,
+        request,
+        Owner::Free,
+        move |app, path| import_from(app, &p, &path, background),
+        move |app, files| {
+            // The importer's picker takes one file.
+            let (name, bytes) = files.into_iter().next().ok_or("cancelled")?;
+            import_bytes(app, &named, &name, bytes.into())
+        },
+    )
+}
+
+/// [`open_with_on`] for the file named `name` that the web's picker answered with its `bytes`: an
+/// importer with parameters, given no `params`, asks for them first in dialog `pluginImport`, and
+/// its Open comes back here. → `document.open`'s result, or null while the dialog asks; a failure
+/// is reported as File › Open reports it.
+pub(crate) fn import_bytes(app: &mut VectorcraftApp, p: &Value, name: &str, bytes: std::sync::Arc<[u8]>) -> Result<Value, String> {
+    let opened = (|| {
+        let importer = p.get("importer").and_then(Value::as_str).ok_or("missing `importer` (see document.formats)")?;
+        let plugin = vectorcraft_plugins::import::named(importer).map_err(|e| e.to_string())?;
+        if bytes.len() > vectorcraft_plugins::import::MAX_INPUT_BYTES {
+            return Err(format!("can't open `{name}`: {}", vectorcraft_plugins::import::too_large()));
+        }
+        let importer = vectorcraft_plugins::export::format_id(plugin.id());
+        let given = p.get("params").filter(|v| !v.is_null());
+        if given.is_none() && !plugin.manifest().params.is_empty() {
+            dialogs::plugin::open_import_bytes(app, &plugin, json!({ "name": name, "importer": importer }), bytes);
+            return Ok(Value::Null);
+        }
+        let mut o = json!({ "importer": importer });
+        if let Some(params) = given {
+            o["params"] = params.clone();
+        }
+        open_document(app, name, &bytes, None, &o)
+    })();
+    if let Err(e) = &opened {
+        report_open_error(app, name, e);
+    }
+    opened
 }
 
 /// [`open_with_on`] for the file at `path`.
@@ -511,7 +625,9 @@ fn check_import_size(path: &str, explicit: bool) -> Result<(), String> {
     use std::io::Read as _;
     use vectorcraft_plugins::import;
     let ext = fileio::extension(path);
-    if !explicit && (fileio::readable_format(&ext).is_some() || import::for_extension(&ext).is_empty()) {
+    if !explicit
+        && (fileio::readable_format(&ext).is_some() || fileio::TEXT_DOCUMENT_EXTS.contains(&ext.as_str()) || import::for_extension(&ext).is_empty())
+    {
         return Ok(());
     }
     if std::fs::metadata(path).map_or(true, |m| m.len() <= import::MAX_INPUT_BYTES as u64) {
@@ -546,8 +662,72 @@ pub fn report_open_error(app: &mut VectorcraftApp, name: &str, e: &str) {
 /// also one that a worker's check of a plug-in module finds after it returned
 /// ([`crate::plugin_runs::report_checks_as_opened`]).
 pub fn open_bytes_reporting(app: &mut VectorcraftApp, name: &str, bytes: &[u8]) {
+    open_bytes_reporting_at(app, name, bytes, None);
+}
+
+/// [`open_bytes_reporting`] for a file the hosting page handed over (web: `vectorcraft:open`,
+/// `window.vectorcraft.openFile`). With File Handling › `hostSaveInPlace` on, a document opens
+/// with the file's name as the page receives it (`host_file_name`) as its file, read in the format
+/// that name gives, so Save writes it back under that name in its format where a document opened
+/// from a file of that format saves back; off, or for a file that is not a document (a plug-in, a
+/// library, presets), it opens as any other bytes do. While another open document already saves
+/// under that name, or when the cleaned name is longer than [`HOST_FILE_NAME_LIMIT`] characters
+/// (the page would cut its extension), the new one opens untitled, so its first Save asks.
+pub fn open_page_file_reporting(app: &mut VectorcraftApp, name: &str, bytes: &[u8]) {
+    let cleaned = cleaned_host_file_name(name);
+    let file = cleaned
+        .as_ref()
+        .filter(|file| {
+            app.session.prefs.host_save_in_place
+                && file.chars().count() <= HOST_FILE_NAME_LIMIT
+                && opens_as(file).is_none()
+                && !host_name_taken(app, file, None)
+        })
+        .cloned();
+    // A file that saves back opens under that name, so the format read is the one written.
+    let read_as = file.clone().unwrap_or_else(|| name.to_string());
+    open_bytes_reporting_at(app, &read_as, bytes, file);
+}
+
+/// The most characters of a file name the hosting page receives (craft-web-host's `MAX_NAME_CHARS`).
+pub(super) const HOST_FILE_NAME_LIMIT: usize = 255;
+
+/// A file name as the hosting page receives it with `vectorcraft:save`: [`cleaned_host_file_name`]
+/// cut to at most [`HOST_FILE_NAME_LIMIT`] characters.
+pub(crate) fn host_file_name(raw: &str) -> Option<String> {
+    cleaned_host_file_name(raw).map(|name| name.chars().take(HOST_FILE_NAME_LIMIT).collect())
+}
+
+/// A file name cleaned as the hosting page cleans it, before its length limit: the writer's
+/// `fileio::file_name`, then craft-web-host's `cleaned_name` (the last `/` or `\` component,
+/// control characters dropped, surrounding space trimmed). `None` when nothing is left, or only
+/// `.` or `..`.
+pub(super) fn cleaned_host_file_name(raw: &str) -> Option<String> {
+    let name = fileio::file_name(raw);
+    let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let cleaned: String = base.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    (!matches!(trimmed, "" | "." | "..")).then(|| trimmed.to_owned())
+}
+
+/// Whether an open document other than the one with `uid` has a file the hosting page receives
+/// under `name` ([`host_file_name`]).
+pub(crate) fn host_name_taken(app: &VectorcraftApp, name: &str, uid: Option<u64>) -> bool {
+    other_host_names(app, uid).any(|other| other == name)
+}
+
+/// Host filenames belonging to other open documents, including files written beside them.
+pub(super) fn other_host_names(app: &VectorcraftApp, uid: Option<u64>) -> impl Iterator<Item = String> + '_ {
+    app.session.documents().iter().filter(move |st| Some(st.uid) != uid).flat_map(move |st| {
+        let beside = app.saves.written_beside.get(&st.uid).filter(|_| app.services.host_bridge);
+        st.path.iter().chain(beside.into_iter().flatten()).filter_map(|path| host_file_name(path))
+    })
+}
+
+/// [`open_bytes_reporting`] with the document's file `path`.
+fn open_bytes_reporting_at(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>) {
     let from = crate::plugin_runs::checks_started(app);
-    match open_bytes(app, name, bytes, None) {
+    match open_bytes(app, name, bytes, path) {
         Ok(_) => crate::plugin_runs::report_checks_as_opened(app, from, name),
         Err(e) => report_open_error(app, name, &e),
     }
@@ -639,7 +819,11 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     if let Some(r) = try_activate_open_document(app, path, canonical.as_deref())? {
         return Ok(r);
     }
-    if app.opening.pending.iter().any(|p| same(&p.path)) {
+    // A file that waits for its profile question, asked or queued, is being read too.
+    if app.opening.pending.iter().any(|p| same(&p.path))
+        || app.opening.converting.iter().any(|c| c.opens() && c.path.as_deref().is_some_and(&same))
+        || dialogs::profile_mismatch::waits_for(app, same)
+    {
         return Ok(Value::Null);
     }
     // A shortcut set is read by Import Shortcut Set, up to its reader's cap.
@@ -650,7 +834,7 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     }
     // A script is read by `script.check`, up to its limit.
     if opens_as(path) == Some(OpensAs::Script) {
-        dialogs::script_check::command(app, &json!({ "path": path }))?;
+        dialogs::script_check::check(app, json!({ "path": path }))?;
         note_recent(app, path);
         return Ok(Value::Null);
     }
@@ -670,16 +854,21 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     check_import_size(path, false)?;
     let bytes = read(app, path)?;
     if background && opens_as(path).is_none() {
-        // A PDF with several pages or a password, a DXF drawing, or a PSD file with several layers
-        // or with slices asks first, as at once.
+        // A DWG drawing is converted off the UI thread too, before its import options open.
+        if crate::dialogs::dxf_import::convert_in_background(app, path, &bytes, Some(path.to_string()), None) {
+            return Ok(Value::Null);
+        }
+        // A PDF with several pages or a password, a DXF drawing, a text file, or a PSD file with
+        // several layers or with slices asks first, as at once.
         if crate::dialogs::import_pdf::offer(app, path, &bytes, Some(path.to_string()), None)
             || crate::dialogs::dxf_import::offer(app, path, &bytes, Some(path.to_string()), None)
+            || crate::dialogs::text_import::offer_open(app, path, &bytes, Some(path.to_string()), p)
             || (p.get("layers").is_none() && crate::dialogs::psd_import::offer(app, path, &bytes, Some(path.to_string()), None))
         {
             note_recent(app, path);
             return Ok(Value::Null);
         }
-        let params = crate::dialogs::import_pdf::with_preferred_text_as(app, path, &bytes, &Value::Null);
+        let params = crate::dialogs::import_pdf::with_preferred_text_as(app, Value::Null);
         return Ok(crate::opening::start_with(app, path, bytes, params));
     }
     let r = open_bytes_with(app, path, &bytes, Some(path.to_string()), p)?;

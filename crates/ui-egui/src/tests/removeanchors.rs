@@ -2,11 +2,11 @@
 //! Properties panel and the context menu run it on direct-selected anchors. The Control bar's and
 //! the Properties panel's other anchor buttons: convert to corner or smooth, connect, cut.
 
+use craft_geom::Point;
 use egui::{Event, PointerButton, Pos2, Rect, Shape, vec2};
 use serde_json::json;
 use vectorcraft_doc::NodeId;
 use vectorcraft_engine::Session;
-use vectorcraft_geom::Point;
 
 use craft::menu::Node;
 

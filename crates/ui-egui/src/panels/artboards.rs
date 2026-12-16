@@ -23,11 +23,11 @@ use craft::ui::layout_components::Row;
 use craft::ui::menu::{Menu, PanelRow};
 use craft::ui::runtime::commands::{CommandState, CommandStates};
 use craft::ui::text::TextField;
+use craft_geom::Rect;
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_color::Color;
 use vectorcraft_doc::ColorMode;
-use vectorcraft_geom::Rect;
 
 use crate::VectorcraftApp;
 use crate::chrome::rank;
@@ -65,12 +65,20 @@ fn icon_button(ui: &mut Ui, icon: &'static str, label: &'static str, enabled: bo
     IconButton::new(IconId::new(icon)).label(label).enabled(enabled).show(ui).response().clicked()
 }
 
-/// The Control bar's Name field showing `name` → the name typed, trimmed, when it is new. An empty field
-/// keeps the old name, as in the Properties panel; names are never translated.
-fn name_field(ui: &mut Ui, name: &str) -> Option<String> {
+/// The edit target of the Name field of artboard `i` with id `id`, in the Control bar and Properties: the active
+/// document and its reverts, and the artboard. A name typed and not yet entered is dropped when this changes, so
+/// it does not rename another artboard, even one with the same name.
+pub(crate) fn name_target(app: &VectorcraftApp, i: usize, id: u32) -> egui::IdSalt {
+    egui::IdSalt::new((app.session.active().map(|st| (st.uid, st.reverts)), i, id))
+}
+
+/// The Control bar's Name field showing `name`, for edit target `target` ([`name_target`]) → the name typed,
+/// trimmed, when it is new. An empty field keeps the old name, as in the Properties panel; names are never
+/// translated.
+fn name_field(ui: &mut Ui, name: &str, target: egui::IdSalt) -> Option<String> {
     let mut typed = None;
     Field::new(tl!("Name:")).id_salt("ab-name").show(ui, |ui, _| {
-        typed = TextField::new(tl!("Name:"), Bind::given(name.to_owned())).show(ui).events.committed().cloned();
+        typed = TextField::new(tl!("Name:"), Bind::given(name.to_owned())).edit_target(target).show(ui).events.committed().cloned();
     });
     typed.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty() && n != name)
 }
@@ -100,7 +108,7 @@ pub(crate) fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui, options: bool, 
             if icon_button(ui, "trash-2", tl!("Delete Artboard"), n > 1) {
                 delete_selected(app);
             }
-            if let Some(name) = name_field(ui, &ab.name) {
+            if let Some(name) = name_field(ui, &ab.name, name_target(app, i, ab.id)) {
                 app.run("artboard.setProps", json!({"index": i, "name": name})).ok();
             }
         });
@@ -306,7 +314,7 @@ pub struct MenuFacts {
     revision: u64,
     picked: Vec<usize>,
     /// The right-click's point, in document coordinates: where the menu's Paste puts artboards.
-    pub(crate) at: vectorcraft_geom::Point,
+    pub(crate) at: craft_geom::Point,
     /// Whether Delete Empty Artboards has an artboard to delete.
     pub(crate) any_empty: bool,
     /// Whether Fit to Artwork Bounds has art to fit a selected artboard to.
@@ -322,7 +330,7 @@ pub(crate) fn fit_has_art(app: &VectorcraftApp, indices: &[usize]) -> bool {
 
 /// A right-click on the canvas at `p` with the Artboard tool: an artboard under the pointer that
 /// isn't selected becomes the only selected one, and the menu's facts are measured.
-pub(crate) fn right_click(app: &mut VectorcraftApp, p: vectorcraft_geom::Point) {
+pub(crate) fn right_click(app: &mut VectorcraftApp, p: craft_geom::Point) {
     let Some(st) = app.session.active() else { return };
     let (n, hit) = (st.doc.artboards.len(), st.doc.artboard_at(p));
     if let Some(i) = hit.filter(|i| !picked(app, n).contains(i)) {
@@ -333,7 +341,7 @@ pub(crate) fn right_click(app: &mut VectorcraftApp, p: vectorcraft_geom::Point) 
 
 /// The canvas menu's facts for the selected artboards, with the menu opened at `p` (a right-click, or the Menu key or
 /// Shift+F10, which select nothing).
-pub(crate) fn measure_menu(app: &mut VectorcraftApp, p: vectorcraft_geom::Point) {
+pub(crate) fn measure_menu(app: &mut VectorcraftApp, p: craft_geom::Point) {
     let Some(st) = app.session.active() else { return };
     let (uid, n) = (st.uid, st.doc.artboards.len());
     let all = picked(app, n);

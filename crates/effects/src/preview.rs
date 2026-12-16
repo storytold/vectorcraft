@@ -27,9 +27,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use craft_geom::{Affine, PathData, Rect, Shape, union_opt};
 use vectorcraft_doc::color::Paint;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, OrientedBox, Selection, SymbolBoxes};
-use vectorcraft_geom::{Affine, PathData, Rect, Shape, union_opt};
 
 use crate::group::has_own_paint;
 use crate::reshape::{geometry_effects, leaf_geometry};
@@ -56,18 +56,7 @@ pub fn bounds_of(doc: &Document, ids: &[NodeId], preview: bool) -> Option<Rect> 
 /// The bounding box of `ids` square to their shared angle ([`Document::bbox_angle`]), measured as
 /// [`bounds_of`] measures them: [`Document::oriented_bounds`] with `preview` false.
 pub fn oriented_bounds(doc: &Document, ids: &[NodeId], preview: bool) -> Option<OrientedBox> {
-    if !preview {
-        return doc.oriented_bounds(ids, false);
-    }
-    let angle = doc.bbox_angle(ids);
-    if angle == 0.0 {
-        return bounds_of(doc, ids, true).map(OrientedBox::aligned);
-    }
-    let to_local = OrientedBox { angle, rect: Rect::ZERO }.to_doc().inverse();
-    let symbols = doc.symbol_boxes();
-    let drawn = Drawn::new(&symbols);
-    let rect = ids.iter().filter_map(|id| doc.node(*id)).fold(None, |acc, n| union_opt(acc, drawn.next().bounds_in(n, to_local)))?;
-    Some(OrientedBox { angle, rect })
+    oriented_bounds_with(doc, ids, Measure { preview, glyphs: false })
 }
 
 /// With anchors selected with Direct Selection, the box around those anchors and the objects
@@ -107,44 +96,92 @@ pub fn by_glyphs(symbols: &SymbolBoxes, n: &Node, m: Measure) -> bool {
 
 /// [`bounds_of`] measured by `m`.
 pub fn bounds_of_with(doc: &Document, ids: &[NodeId], m: Measure) -> Option<Rect> {
-    if !m.glyphs {
-        return bounds_of(doc, ids, m.preview);
-    }
-    let symbols = doc.symbol_boxes();
-    let drawn = Drawn::new(&symbols);
-    if !ids.iter().filter_map(|id| doc.node(*id)).any(|n| m.by_glyphs(&drawn, n)) {
-        return bounds_of(doc, ids, m.preview);
-    }
-    ids.iter().filter_map(|id| doc.node(*id)).fold(None, |acc, n| union_opt(acc, measured_in(&drawn, n, Affine::IDENTITY, m)))
+    measure_selection(&doc.symbol_boxes(), ids, m, Affine::IDENTITY, false).ok().flatten()
 }
 
-/// [`oriented_bounds`] measured by `m`.
+/// Transformed geometry or preview effects exceeded the bounds measurement work limit.
+#[derive(Clone, Copy, Debug)]
+pub struct BoundsWorkLimit;
+
+/// Measure page-aligned bounds for an exact size request. A fallback geometry box would give
+/// the wrong scale, so report a work limit separately from an empty selection.
+pub fn checked_bounds_of_with(doc: &Document, ids: &[NodeId], m: Measure) -> Result<Option<Rect>, BoundsWorkLimit> {
+    measure_selection(&doc.symbol_boxes().with_exact_geometry(), ids, m, Affine::IDENTITY, true)
+}
+
+fn exact_page_bounds(doc: &Document, ids: &[NodeId], m: Measure) -> (Option<Rect>, bool) {
+    let symbols = doc.symbol_boxes().with_exact_geometry();
+    let bounds = measure_selection(&symbols, ids, m, Affine::IDENTITY, false).ok().flatten();
+    (bounds, symbols.bounds_work_limit_hit())
+}
+
+/// A page-aligned readout and whether its bounds include a work-limit fallback.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PageBoundsReadout {
+    pub rect: Rect,
+    pub approximate: bool,
+}
+
+/// Measure the page readout using the sizing policy. At the work limit, return a marked
+/// estimate that can miss edges of rebuilt geometry or effects.
+pub fn page_bounds_readout_with(doc: &Document, ids: &[NodeId], m: Measure) -> Option<PageBoundsReadout> {
+    let (bounds, approximate) = exact_page_bounds(doc, ids, m);
+    bounds.map(|rect| PageBoundsReadout { rect, approximate })
+}
+
+fn measure_selection(symbols: &SymbolBoxes, ids: &[NodeId], m: Measure, frame: Affine, exact: bool) -> Result<Option<Rect>, BoundsWorkLimit> {
+    let doc = symbols.document();
+    let drawn = Drawn::new(symbols);
+    ids.iter().filter_map(|id| doc.node(*id)).try_fold(None, |acc, n| {
+        let bounds = measured_in(&drawn, n, frame, m);
+        if exact && symbols.bounds_work_limit_hit() { Err(BoundsWorkLimit) } else { Ok(union_opt(acc, bounds)) }
+    })
+}
+
+/// [`oriented_bounds`] measured by `m`, with cached art boxes as a fallback at the symbol work limit.
 pub fn oriented_bounds_with(doc: &Document, ids: &[NodeId], m: Measure) -> Option<OrientedBox> {
-    if !m.glyphs {
-        return oriented_bounds(doc, ids, m.preview);
-    }
-    let symbols = doc.symbol_boxes();
-    let drawn = Drawn::new(&symbols);
-    if !ids.iter().filter_map(|id| doc.node(*id)).any(|n| m.by_glyphs(&drawn, n)) {
-        return oriented_bounds(doc, ids, m.preview);
-    }
+    measure_oriented_bounds(doc, ids, m, false).ok().flatten()
+}
+
+/// Measure the oriented bounds for an exact size request, reporting when transformed symbol art
+/// or effect expansion had to fall back to an estimate.
+pub fn checked_oriented_bounds_with(doc: &Document, ids: &[NodeId], m: Measure) -> Result<Option<OrientedBox>, BoundsWorkLimit> {
+    measure_oriented_bounds(doc, ids, m, true)
+}
+
+fn measure_oriented_bounds(doc: &Document, ids: &[NodeId], m: Measure, exact: bool) -> Result<Option<OrientedBox>, BoundsWorkLimit> {
     let angle = doc.bbox_angle(ids);
-    let to_local = if angle == 0.0 { Affine::IDENTITY } else { OrientedBox { angle, rect: Rect::ZERO }.to_doc().inverse() };
-    let rect = ids.iter().filter_map(|id| doc.node(*id)).fold(None, |acc, n| union_opt(acc, measured_in(&drawn, n, to_local, m)))?;
-    Some(OrientedBox { angle, rect })
+    let to_local = OrientedBox { angle, rect: Rect::ZERO }.to_doc().inverse();
+    measure_selection(&doc.symbol_boxes().with_exact_geometry(), ids, m, to_local, exact).map(|bounds| bounds.map(|rect| OrientedBox { angle, rect }))
 }
 
 /// [`anchor_bounds`] with the objects selected whole measured by `m`.
 pub fn anchor_bounds_with(selection: &Selection, doc: &Document, m: Measure) -> Option<Rect> {
+    anchor_page_readout_with(selection, doc, m).map(|readout| readout.rect)
+}
+
+/// Measure selected anchors and whole objects for a size edit with Direct Selection.
+pub fn checked_anchor_bounds_with(selection: &Selection, doc: &Document, m: Measure) -> Result<Option<Rect>, BoundsWorkLimit> {
+    if selection.anchors.is_empty() {
+        return Ok(None);
+    }
+    let objects = checked_bounds_of_with(doc, &selection.whole(), m)?;
+    Ok(union_opt(objects, selection.anchors_box(doc)))
+}
+
+/// The Page readout for mixed Direct Selection, including exact or approximate whole-object
+/// bounds and the selected anchors in page coordinates.
+pub fn anchor_page_readout_with(selection: &Selection, doc: &Document, m: Measure) -> Option<PageBoundsReadout> {
     if selection.anchors.is_empty() {
         return None;
     }
-    union_opt(bounds_of_with(doc, &selection.whole(), m), selection.anchors_box(doc))
+    let (objects, approximate) = exact_page_bounds(doc, &selection.whole(), m);
+    let rect = union_opt(objects, selection.anchors_box(doc))?;
+    Some(PageBoundsReadout { rect, approximate })
 }
 
-/// The box of `n` as `a` would place it, without changing it, measured by `m`: [`bounds_in`] with
-/// `preview`, else [`Node::bounds_in`] of its geometric bounds, and point type by its glyphs as
-/// [`Measure`] says.
+/// Measure `n` in the frame `a` maps document coordinates to, with live layouts placed in
+/// document space. Use Preview Bounds and point-type glyph bounds as [`Measure`] says.
 pub fn bounds_in_with(symbols: &SymbolBoxes, n: &Node, a: Affine, m: Measure) -> Option<Rect> {
     measured_in(&Drawn::new(symbols), n, a, m)
 }
@@ -156,13 +193,13 @@ fn measured_in(drawn: &Drawn, n: &Node, a: Affine, m: Measure) -> Option<Rect> {
         && let Some(r) = text_ink_in(t, a)
     {
         // The fills' and characters' strokes paint around the glyphs, as in `Node::visual_bounds`.
-        let o = if m.preview { n.appearance.outset().max(t.char_stroke_outset()) } else { 0.0 };
+        let o = if m.preview { n.appearance.outset().max(t.char_paint_outset()) } else { 0.0 };
         return Some(r.inflate(o, o));
     }
     match (m.preview, a == Affine::IDENTITY) {
         (true, _) => drawn.next().bounds_in(n, a),
         (false, true) => n.geometric_bounds_with(drawn.symbols),
-        (false, false) => n.bounds_in(drawn.symbols, a, false),
+        (false, false) => n.bounds_in_frame(drawn.symbols, a, false),
     }
 }
 
@@ -200,8 +237,7 @@ pub fn visual_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     Drawn::new(symbols).visual_bounds(n)
 }
 
-/// [`visual_bounds`] of `n` as `a` would place it, without changing it ([`Node::bounds_in`]):
-/// the art is drawn where `n` is and then placed by `a`.
+/// [`visual_bounds`] of `n` in the frame `a` maps document coordinates to.
 pub fn bounds_in(symbols: &SymbolBoxes, n: &Node, a: Affine) -> Option<Rect> {
     Drawn::new(symbols).bounds_in(n, a)
 }
@@ -254,6 +290,15 @@ impl<'s, 'd> Drawn<'s, 'd> {
         self
     }
 
+    fn charge_instance(&self) -> Option<()> {
+        let Some(left) = self.left.get().checked_sub(1) else {
+            self.symbols.mark_preview_work_limit();
+            return None;
+        };
+        self.left.set(left);
+        Some(())
+    }
+
     /// See [`visual_bounds`].
     fn visual_bounds(&self, n: &Node) -> Option<Rect> {
         match self.drawn_art(n) {
@@ -268,8 +313,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
             return self.visual_bounds(n);
         }
         match self.drawn_art(n) {
-            Some(art) => art.bounds_in(self.symbols, a, true),
-            None => n.bounds_in(self.symbols, a, true),
+            Some(art) => art.bounds_in_frame(self.symbols, a, true),
+            None => n.bounds_in_frame(self.symbols, a, true),
         }
     }
 
@@ -323,8 +368,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         // A symbol instance with a 3D effect of its own counts toward MAX_INSTANCES before its art is built.
         let counted = matches!(n.kind, NodeKind::SymbolInstance { .. }) && self.projects(n);
         if counted {
-            let left = self.left.get().checked_sub(1)?;
-            self.left.set(left);
+            self.charge_instance()?;
         }
         if self.three_d
             && let Some(art) = revolve_art_in(doc, n).or_else(|| solid_art_in(doc, n))
@@ -346,8 +390,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
                     return None;
                 }
                 if !counted {
-                    let left = self.left.get().checked_sub(1)?;
-                    self.left.set(left);
+                    self.charge_instance()?;
                 }
                 let art = self.symbols.measure_art(symbol, Arc::clone)?;
                 // Paint overrides can remove a projected surface or change its stroke outline.
@@ -389,15 +432,23 @@ impl<'s, 'd> Drawn<'s, 'd> {
     /// without its strokes, measured as the region it clips to, and its strokes ([`Node::clip_paint`])
     /// as their [`Self::drawn_art`]. The renderer clips by the clipping path's geometry before its
     /// geometry effects ([`crate::clip_outline`]) and paints the path's fills inside that region and
-    /// its strokes over the clipped art, unclipped. `None` for any other object, when the clipping
-    /// path is hidden and when its strokes have no drawn art.
+    /// its strokes over the clipped art, unclipped. Frame paint stays behind the clip. Unchanged
+    /// paint parts remain alongside reshaped parts. `None` for any other object, when the clipping
+    /// path is hidden or when neither its frame nor its strokes has drawn art.
     fn clip_art(&self, n: &Node) -> Option<Node> {
         if !n.clips() {
             return None;
         }
         let clip = n.children()?.first().filter(|c| c.visible)?;
-        let strokes = self.drawn_art(&clip.clip_paint().stroke?)?;
-        Some(Node::group(n.id, vec![Arc::new(unstroked(clip)), Arc::new(strokes)]))
+        let paint = clip.clip_paint();
+        let background = paint.background.as_ref().and_then(|part| self.drawn_art(part));
+        let strokes = paint.stroke.as_ref().and_then(|part| self.drawn_art(part));
+        if background.is_none() && strokes.is_none() {
+            return None;
+        }
+        let background = background.or(paint.background).map(Arc::new);
+        let strokes = strokes.or(paint.stroke).map(Arc::new);
+        Some(Node::group(n.id, background.into_iter().chain(std::iter::once(Arc::new(unstroked(clip)))).chain(strokes).collect()))
     }
 }
 
@@ -406,6 +457,7 @@ fn unstroked(clip: &Node) -> Node {
     let mut n = clip.clone();
     n.appearance.items.retain(AppearanceItem::is_fill);
     if let NodeKind::Text(t) = &mut n.kind {
+        t.type_path_paint = None;
         for r in &mut t.runs {
             r.style.stroke = Paint::None;
         }

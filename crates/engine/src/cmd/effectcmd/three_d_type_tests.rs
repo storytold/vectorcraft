@@ -91,6 +91,16 @@ fn three_d_type_carries_depth_between_extrude_and_inflate_and_merges_params_afte
 }
 
 #[test]
+fn the_material_survives_a_type_change() {
+    let material = json!({"roughness": 0.3, "metallic": 0.6});
+    let (mut s, id) = setup("threeD.extrude", json!({"material": material}));
+    for kind in ["inflate", "revolve", "plane"] {
+        s.execute("effect.setParams", &json!({"index": 0, "item": null, "threeDType": kind})).unwrap();
+        assert_eq!(effect(&s, id).1["material"], material, "{kind}");
+    }
+}
+
+#[test]
 fn revolve_angles_outside_half_a_turn_wrap_when_the_type_leaves_revolve() {
     let (mut s, id) = setup("threeD.revolve", json!({"rotationX": 270.0, "rotationY": -200.0}));
     s.execute("effect.setParams", &json!({"index": 0, "threeDType": "plane"})).unwrap();

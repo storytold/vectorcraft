@@ -2,7 +2,7 @@
 //! recursively) opens as editable art, and each artboard is compared with the thumbnail Affinity
 //! stored in the file. Reports the mean difference per artboard (0–255, both on white); with
 //! `AFFINITY_SAMPLES_OUT` set, writes each board's thumbnail crop and render side by side there.
-//! Skipped when `AFFINITY_SAMPLES` is unset (as in CI).
+//! Ignored by default; run it with `--ignored` and `AFFINITY_SAMPLES` set.
 
 use std::path::{Path, PathBuf};
 
@@ -28,8 +28,9 @@ fn on_white(p: &[u8]) -> [f64; 3] {
 }
 
 #[test]
+#[ignore = "local samples: set AFFINITY_SAMPLES to a folder of Affinity documents"]
 fn local_affinity_documents_render_like_their_thumbnails() {
-    let Some(root) = std::env::var_os("AFFINITY_SAMPLES").map(PathBuf::from) else { return };
+    let root = PathBuf::from(std::env::var_os("AFFINITY_SAMPLES").expect("AFFINITY_SAMPLES names the folder of documents to check"));
     let out = std::env::var_os("AFFINITY_SAMPLES_OUT").map(PathBuf::from);
     let mut paths = Vec::new();
     files(&root, &mut paths);

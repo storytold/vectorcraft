@@ -151,14 +151,14 @@ fn drawn() -> Session {
 }
 
 /// Every path of a document with its bounds relative to the artboard it is on.
-fn placed(s: &Session) -> Vec<(Node, vectorcraft_geom::Rect)> {
+fn placed(s: &Session) -> Vec<(Node, craft_geom::Rect)> {
     let doc = &s.doc().unwrap().doc;
     let mut all = Vec::new();
     paths(&doc.layers, &mut all);
     all.into_iter()
         .map(|n| {
             let b = doc.bounds_of(&[n.id], false).unwrap();
-            let board = doc.artboards.iter().find(|a| a.rect.contains(b.center())).map_or(vectorcraft_geom::Rect::ZERO, |a| a.rect);
+            let board = doc.artboards.iter().find(|a| a.rect.contains(b.center())).map_or(craft_geom::Rect::ZERO, |a| a.rect);
             (n, b - board.origin().to_vec2())
         })
         .collect()

@@ -47,7 +47,7 @@ pub fn port_centre(t: &TextObject, port: Port, px: f64) -> Option<Point> {
             Some(if len > 1e-9 && len.is_finite() { corner + side * (rise.min(len / 2.0) / len) } else { corner })
         }
         TextKind::OnPath { path, .. } => {
-            let arc = vectorcraft_geom::ArcPath::new(path);
+            let arc = craft_geom::ArcPath::new(path);
             let (start, end) = t.kind.path_span()?;
             if arc.is_empty() {
                 return None;

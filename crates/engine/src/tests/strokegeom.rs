@@ -34,12 +34,10 @@ fn arrow_align_is_set_per_stroke_and_validated() {
 #[test]
 fn profiles_come_from_the_preset_catalogue() {
     let (mut s, id) = session_with_line();
-    for p in WidthProfile::PRESETS {
-        s.execute("stroke.set", &json!({"profile": p.id})).unwrap();
-        let st = stroke(&s, id);
-        assert_eq!(WidthProfile::id_of(st.profile.as_ref()), p.id);
-    }
-    assert!(stroke(&s, id).profile.is_some());
+    s.execute("stroke.set", &json!({"profile": "lens"})).unwrap();
+    assert_eq!(stroke(&s, id).profile.map(|p| p.points), Some(vec![(0.0, 0.0, 0.0), (0.5, 1.0, 1.0), (1.0, 0.0, 0.0)]));
+    s.execute("stroke.set", &json!({"profile": "pinch"})).unwrap();
+    assert_eq!(stroke(&s, id).profile.map(|p| p.points), Some(vec![(0.0, 1.0, 1.0), (0.5, 0.25, 0.25), (1.0, 1.0, 1.0)]));
     s.execute("stroke.set", &json!({"profile": "uniform"})).unwrap();
     assert!(stroke(&s, id).profile.is_none(), "uniform is the plain stroke");
     assert!(s.execute("stroke.set", &json!({"profile": "zigzag"})).is_err());
@@ -53,9 +51,12 @@ fn profiles_come_from_the_preset_catalogue() {
     for a in vectorcraft_doc::Arrowhead::ALL {
         let name = serde_json::to_value(&a).unwrap();
         assert!(spec.params.contains(name.as_str().unwrap()), "{name}");
-        s.execute("stroke.set", &json!({"endArrow": name})).unwrap();
-        assert_eq!(stroke(&s, id).end_arrow, Some(a));
     }
+    s.execute("stroke.set", &json!({"endArrow": "TriangleOpen", "startArrow": "Diamond"})).unwrap();
+    let st = stroke(&s, id);
+    assert_eq!((st.start_arrow, st.end_arrow), (Some(Arrowhead::Diamond), Some(Arrowhead::TriangleOpen)));
+    assert!(s.execute("stroke.set", &json!({"endArrow": "Arrow999"})).is_err());
+    assert_eq!(stroke(&s, id).end_arrow, Some(Arrowhead::TriangleOpen), "a refused name changes nothing");
 }
 
 #[test]

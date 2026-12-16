@@ -342,6 +342,11 @@ pub(crate) fn set_element(interp: &mut Interp, id: ObjId, n: f64, v: &Value) -> 
     Ok(())
 }
 
+/// Does the numeric name `n` name an element of the typed array `id` (IsValidIntegerIndex)?
+pub(crate) fn is_element(interp: &Interp, id: ObjId, n: f64) -> bool {
+    view_of(interp, id).is_some_and(|view| valid_index(n, view.length).is_some())
+}
+
 /// `[[DefineOwnProperty]]` of a numeric name of a typed array (section 9.4.5.3, with the
 /// configurable elements of later editions).
 pub(crate) fn define_element(interp: &mut Interp, id: ObjId, k: &[u16], desc: &Desc, throw: bool) -> JsResult<bool> {
@@ -424,8 +429,48 @@ fn array_buffer_ctor(interp: &mut Interp, _: Value, args: &[Value], constructing
     if !constructing {
         return Err(interp.type_error("ArrayBuffer must be called with new"));
     }
+    array_buffer_with_target(interp, args, None)
+}
+
+fn array_buffer_with_target(interp: &mut Interp, args: &[Value], new_target: Option<ObjId>) -> JsResult<Value> {
     let len = to_index(interp, &arg(args, 0), "the length")?;
-    new_buffer(interp, len, 0).map(Value::Object)
+    let fallback = interp.intrinsics.es2015.array_buffer_proto;
+    let proto = match new_target {
+        Some(nt) => interp.prototype_from(nt, fallback)?,
+        None => fallback,
+    };
+    interp.rooted(&[Value::Object(proto)], |i| {
+        let buffer = new_buffer(i, len, 0)?;
+        i.object_mut(buffer)?.proto = Some(proto);
+        Ok(Value::Object(buffer))
+    })
+}
+
+pub(crate) fn defers_prototype(interp: &Interp, intrinsic: Option<ObjId>, args: &[Value]) -> bool {
+    let i = &interp.intrinsics.es2015;
+    intrinsic.is_some_and(|p| {
+        p == i.array_buffer_proto || p == i.data_view_proto || (i.typed_protos.contains(&p) && !matches!(arg(args, 0), Value::Object(_)))
+    })
+}
+
+pub(crate) fn construct_with_target(interp: &mut Interp, intrinsic: Option<ObjId>, args: &[Value], new_target: ObjId) -> JsResult<Value> {
+    let i = &interp.intrinsics.es2015;
+    if intrinsic == Some(i.array_buffer_proto) {
+        return array_buffer_with_target(interp, args, Some(new_target));
+    }
+    if intrinsic == Some(i.data_view_proto) {
+        return data_view_with_target(interp, args, Some(new_target));
+    }
+    let elem = Elem::ALL.into_iter().find(|e| intrinsic == Some(typed_proto(interp, *e)));
+    let Some(elem) = elem else { return Err(Abrupt::Internal("not a binary constructor".into())) };
+    let len = to_index(interp, &arg(args, 0), "the length")?;
+    let fallback = typed_proto(interp, elem);
+    let proto = interp.prototype_from(new_target, fallback)?;
+    interp.rooted(&[Value::Object(proto)], |i| {
+        let view = new_typed(i, elem, len)?;
+        i.object_mut(view)?.proto = Some(proto);
+        Ok(Value::Object(view))
+    })
 }
 
 /// `ArrayBuffer.isView` (section 24.1.3.1).
@@ -511,6 +556,10 @@ fn data_view_ctor(interp: &mut Interp, _: Value, args: &[Value], constructing: b
     if !constructing {
         return Err(interp.type_error("DataView must be called with new"));
     }
+    data_view_with_target(interp, args, None)
+}
+
+fn data_view_with_target(interp: &mut Interp, args: &[Value], new_target: Option<ObjId>) -> JsResult<Value> {
     let buffer = match arg(args, 0).as_object() {
         Some(o) if bytes(interp, o).is_some() => o,
         _ => return Err(interp.type_error("the first argument of DataView must be an ArrayBuffer")),
@@ -527,8 +576,12 @@ fn data_view_ctor(interp: &mut Interp, _: Value, args: &[Value], constructing: b
     if offset.saturating_add(view_len) > len {
         return Err(interp.throw(ErrorType::Range, "the view does not fit in the buffer"));
     }
-    interp.rooted(&[Value::Object(buffer)], |i| i.reserve_heap(OBJECT_BYTES + VIEW_BYTES))?;
-    let proto = interp.intrinsics.es2015.data_view_proto;
+    let fallback = interp.intrinsics.es2015.data_view_proto;
+    let proto = match new_target {
+        Some(nt) => interp.prototype_from(nt, fallback)?,
+        None => fallback,
+    };
+    interp.rooted(&[Value::Object(buffer), Value::Object(proto)], |i| i.reserve_heap(OBJECT_BYTES + VIEW_BYTES))?;
     let view = View { buffer, offset: usize::try_from(offset).unwrap_or(0), length: usize::try_from(view_len).unwrap_or(0), elem: Elem::Uint8 };
     Ok(Value::Object(new_view(interp, Class::DataView(Box::new(view)), proto)))
 }
@@ -771,6 +824,23 @@ fn ctor_elem(interp: &mut Interp, this: &Value, name: &str) -> JsResult<Elem> {
     Err(interp.type_error(&format!("TypedArray.{name} must be called on a typed array constructor")))
 }
 
+fn typed_create(interp: &mut Interp, this: &Value, len: u64, name: &str) -> JsResult<ObjId> {
+    if !this.as_object().is_some_and(|o| interp.is_proxy(o)) {
+        let elem = ctor_elem(interp, this, name)?;
+        return new_typed(interp, elem, len);
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let result = interp.construct_value(this, &[Value::Number(len as f64)], this)?;
+    interp.rooted(std::slice::from_ref(&result), |interp| {
+        let Some(o) = result.as_object() else { return Err(interp.type_error("the constructor did not return a typed array")) };
+        let Some(view) = view_of(interp, o) else { return Err(interp.type_error("the constructor did not return a typed array")) };
+        if (view.length as u64) < len {
+            return Err(interp.type_error(&format!("TypedArray.{name} constructor returned a typed array that is too short")));
+        }
+        Ok(o)
+    })
+}
+
 /// `%TypedArray%.from(source, mapFn, thisArg)` (section 22.2.2.1).
 fn typed_from(interp: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
     if !interp.is_constructor(&this) {
@@ -783,16 +853,15 @@ fn typed_from(interp: &mut Interp, this: Value, args: &[Value], _: bool) -> JsRe
     }
     let this_arg = arg(args, 2);
     let map = mapping.then_some((&map_fn, &this_arg));
-    typed_array_from(interp, &arg(args, 0), map, |interp, len| {
-        let elem = ctor_elem(interp, &this, "from")?;
-        new_typed(interp, elem, len)
-    })
+    typed_array_from(interp, &arg(args, 0), map, |interp, len| typed_create(interp, &this, len, "from"))
 }
 
 /// `%TypedArray%.of(...items)` (section 22.2.2.2).
 fn typed_of(interp: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
-    let elem = ctor_elem(interp, &this, "of")?;
-    let ta = new_typed(interp, elem, args.len() as u64)?;
+    if !interp.is_constructor(&this) {
+        return Err(interp.type_error("TypedArray.of must be called on a typed array constructor"));
+    }
+    let ta = typed_create(interp, &this, args.len() as u64, "of")?;
     let view = view_of(interp, ta).ok_or_else(|| Abrupt::Internal("not a typed array".into()))?;
     interp.rooted(&[Value::Object(ta)], |interp| {
         for (i, v) in args.iter().enumerate() {
