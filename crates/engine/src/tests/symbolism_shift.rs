@@ -2,9 +2,9 @@
 //! order, the Symbol Sizer keeping the set's density, and the Symbol Stainer and Symbol Styler
 //! keeping their amount while the color or style changes.
 
+use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeKind};
-use vectorcraft_geom::Point;
 
 use crate::*;
 

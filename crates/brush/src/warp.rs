@@ -7,11 +7,11 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, BezPath, CubicBez, ParamCurve, PathData, PathEl, Point, Rect, SubPath, Vec2};
 use kurbo::ParamCurveNearest;
 use vectorcraft_doc::{Appearance, Node, NodeId, NodeKind, StrokeLayer};
-use vectorcraft_geom::{Affine, BezPath, CubicBez, ParamCurve, PathData, PathEl, Point, Rect, SubPath, Vec2};
 
-use crate::track::{Rng, Track, normal, seed_of, tracks};
+use crate::track::{Rng, Track, normal, tracks, tracks_at};
 use crate::{ArtBrush, ArtScale, CornerSource, Direction, PatternBrush, PatternFit, PenAt, Scatter, Variation, tolerance};
 
 /// Longest mapped segment (points in document space).
@@ -36,6 +36,16 @@ const MAX_WALK: usize = 10_000;
 /// Points on each side of the box an Auto-Sliced pattern brush corner masks its tiles with.
 const MASK_STEPS: usize = 32;
 
+#[derive(Clone, Copy)]
+struct Warp<'a> {
+    flat_tol: f64,
+    max_du: f64,
+    doc_tol: f64,
+    width_scale: f64,
+    breaks: &'a [f64],
+    source_origin: Vec2,
+}
+
 /// Bend every path under `n` through `f`. Each art segment comes out as cubics that follow it
 /// through the bend to within [`fit_tol`] of `doc_tol`, the flattening tolerance in document
 /// space, so the art keeps its curves (#3926). Where that cannot be done in no more anchors than
@@ -44,28 +54,24 @@ const MASK_STEPS: usize = 32;
 /// crosses each of `breaks` (art x, in order), so a turn of the map there is not stepped over.
 /// Stroke widths scale by `width_scale`. Text, images and symbol instances can't bend and are
 /// dropped. The art of a linked opacity mask bends with the object it masks.
-pub(crate) fn warp_node(
-    n: &Node,
-    f: &dyn Fn(Point) -> Point,
-    flat_tol: f64,
-    max_du: f64,
-    doc_tol: f64,
-    width_scale: f64,
-    breaks: &[f64],
-) -> Option<Node> {
+fn warp_node(n: &Node, f: &dyn Fn(Point) -> Point, warp: Warp<'_>) -> Option<Node> {
     let mut out = n.clone();
-    out.appearance.scale_strokes(width_scale);
+    out.appearance.scale_strokes(warp.width_scale);
+    // Non-affine warps leave positioned gradients in source space. Move them into the
+    // writer's coordinates. Affine placement already moves its gradients with the geometry.
+    if warp.source_origin != Vec2::ZERO {
+        out.appearance.transform_gradients(Affine::translate(-warp.source_origin));
+    }
     match &mut out.kind {
         NodeKind::Path { path, live, .. } => {
             *live = None;
-            *path = warp_path(path, f, flat_tol, max_du, fit_tol(doc_tol), breaks);
+            *path = warp_path(path, f, warp.flat_tol, warp.max_du, fit_tol(warp.doc_tol), warp.breaks);
             if path.is_empty() {
                 return None;
             }
         }
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } | NodeKind::Compound { children, .. } => {
-            let kids: Vec<Arc<Node>> =
-                children.iter().filter_map(|c| warp_node(c, f, flat_tol, max_du, doc_tol, width_scale, breaks)).map(Arc::new).collect();
+            let kids: Vec<Arc<Node>> = children.iter().filter_map(|c| warp_node(c, f, warp)).map(Arc::new).collect();
             if kids.is_empty() {
                 return None;
             }
@@ -73,7 +79,7 @@ pub(crate) fn warp_node(
         }
         _ => return None,
     }
-    map_mask(&mut out, |art| warp_node(art, f, flat_tol, max_du, doc_tol, width_scale, breaks));
+    map_mask(&mut out, |art| warp_node(art, f, warp));
     Some(out)
 }
 
@@ -114,7 +120,7 @@ fn densified(sp: &SubPath, flat_tol: f64, max_du: f64, breaks: &[f64]) -> Option
     let mut bp = BezPath::new();
     sp.to_bezpath_into(&mut bp);
     let mut pts = vec![];
-    vectorcraft_geom::flatten(bp.iter(), flat_tol.max(1e-4), |e| {
+    craft_geom::flatten(bp.iter(), flat_tol.max(1e-4), |e| {
         if let PathEl::MoveTo(q) | PathEl::LineTo(q) = e {
             pts.push(q);
         }
@@ -483,7 +489,18 @@ fn bend(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64) -> Option<N
     {
         return affine_node(art, a, cross.abs());
     }
-    warp_node(art, &f, flat_tol, MAX_SEG / along.max_scale(), flat_tol * scale, cross.abs(), &[])
+    warp_node(
+        art,
+        &f,
+        Warp {
+            flat_tol,
+            max_du: MAX_SEG / along.max_scale(),
+            doc_tol: flat_tol * scale,
+            width_scale: cross.abs(),
+            breaks: &[],
+            source_origin: t.source_origin,
+        },
+    )
 }
 
 /// [`bend`], with the cross scale at arc length `s` multiplied by `widen(s)` (0..=1). The strokes
@@ -507,7 +524,18 @@ fn bend_widened(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64, wid
         pen_breaks(marks, along.span(), widen, fit_tol(flat_tol * scale) / reach).into_iter().filter_map(|s| along.x_at(s)).map(|x| x + x0).collect();
     breaks.sort_by(f64::total_cmp);
     breaks.dedup();
-    warp_node(&art, &f, flat_tol, MAX_SEG / along.max_scale(), flat_tol * scale, cross.abs(), &breaks)
+    warp_node(
+        &art,
+        &f,
+        Warp {
+            flat_tol,
+            max_du: MAX_SEG / along.max_scale(),
+            doc_tol: flat_tol * scale,
+            width_scale: cross.abs(),
+            breaks: &breaks,
+            source_origin: t.source_origin,
+        },
+    )
 }
 
 /// The arc lengths among `marks` (in order) strictly within `(s0, s1)` at which the art is split:
@@ -613,13 +641,13 @@ fn art_on_run(
 /// An art brush's art along `bp`. With a width that follows the pen (its pressure, tilt, bearing
 /// or rotation), the art is as wide as what `stroke` recorded at each point gives (half way
 /// without a recording).
-pub(crate) fn art(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer) -> Vec<Node> {
+pub(crate) fn art(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer, origin: Vec2) -> Vec<Node> {
     let Some((art, b)) = oriented(&a.art, a.direction, a.flip_along, a.flip_across) else { return vec![] };
     let (light, heavy) = a.width_range();
     let width = light.max(heavy);
     let cross = weight * width / 100.0;
     let mut out = vec![];
-    for t in tracks(bp, TRACK_TOL) {
+    for t in tracks_at(bp, TRACK_TOL, origin) {
         let l = t.len();
         if l <= 1e-9 {
             continue;
@@ -660,13 +688,13 @@ fn vary(rng: &mut Rng, (a, b): (f64, f64), mode: Variation, pen: PenAt) -> f64 {
     }
 }
 
-pub(crate) fn scatter(sc: &Scatter, bp: &BezPath, weight: f64, stroke: &StrokeLayer, name: &str) -> Vec<Node> {
+pub(crate) fn scatter(sc: &Scatter, bp: &BezPath, weight: f64, stroke: &StrokeLayer, seed: u64) -> Vec<Node> {
     let Some(b) = sc.art.geometric_bounds() else { return vec![] };
     // Copies are spaced by the width of the art with its strokes, so at 100% spacing stroked
     // copies touch instead of overlapping by the stroke.
     let aw = sc.art.visual_bounds().unwrap_or(b).width().max(1e-3);
     let ah = b.height().max(1e-3);
-    let mut rng = Rng::new(seed_of(bp, name));
+    let mut rng = Rng::new(seed);
     let [size_mode, spacing_mode, scatter_mode, rotation_mode] = sc.modes();
     let mut out = Budget::default();
     for t in tracks(bp, TRACK_TOL) {
@@ -1088,7 +1116,9 @@ fn auto_corner(t: &Track, i: usize, source: CornerSource, side: &(Node, Rect), k
     }
     let s = if tw > 1e-9 { len / tw } else { 1.0 };
     let max_du = MAX_SEG / (2.0 * k * s.max(1.0));
-    let warp = |f: &dyn Fn(Point) -> Point| warp_node(art, f, flat_tol, max_du, flat_tol * k, k, &[]);
+    let warp = |f: &dyn Fn(Point) -> Point| {
+        warp_node(art, f, Warp { flat_tol, max_du, doc_tol: flat_tol * k, width_scale: k, breaks: &[], source_origin: t.source_origin })
+    };
     // Art point → (distance along from the left edge, stretched to `len`, and offset across).
     let along = move |q: Point| {
         let (x, y) = local(q);
@@ -1176,7 +1206,7 @@ fn masked(n: Node, quad: &[Point], p: Point, towards: Vec2) -> Option<Node> {
 /// bearing, rotation or wheel), the tiles are as tall as what `stroke` recorded at each point gives
 /// (half way without a recording), each tile and the gap after it as long as the scale at its
 /// middle, and each corner tile at the scale at its corner.
-pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer) -> Vec<Node> {
+pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer, origin: Vec2) -> Vec<Node> {
     let orient = |n: &Node, frame| oriented_tile(n, frame, pb.flip_along, pb.flip_across);
     let Some(side) = orient(&pb.side, pb.side_frame) else { return vec![] };
     let scale_at = |p: f64| pattern_scale_at(pb, weight, p);
@@ -1191,7 +1221,7 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
     let outer_tile = outer.as_ref().map(Corner::Art).or(pb.outer_source.map(Corner::Source));
     let inner_tile = inner.as_ref().map(Corner::Art).or(pb.inner_source.map(Corner::Source));
     let mut out = Budget::default();
-    for t in tracks(bp, TRACK_TOL) {
+    for t in tracks_at(bp, TRACK_TOL, origin) {
         if out.full() {
             break;
         }
@@ -1442,7 +1472,7 @@ mod tests {
         };
         let circle = Node::path(
             vectorcraft_doc::NodeId(0),
-            vectorcraft_geom::shapes::ellipse(b),
+            craft_geom::shapes::ellipse(b),
             vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0),
         );
         assert_eq!(anchors(&circle), 4, "the art is a 4-anchor circle to begin with");
@@ -1456,7 +1486,7 @@ mod tests {
     fn circle_tile(b: Rect) -> Node {
         Node::path(
             NodeId(0),
-            vectorcraft_geom::shapes::ellipse(b),
+            craft_geom::shapes::ellipse(b),
             Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0),
         )
     }
@@ -1492,7 +1522,7 @@ mod tests {
     /// chords were, in a small fraction of their anchors.
     #[test]
     fn a_circle_tile_bent_round_a_circle_stays_a_few_curves() {
-        let round = vectorcraft_geom::shapes::ellipse(Rect::new(0.0, 0.0, 400.0, 400.0)).to_bezpath();
+        let round = craft_geom::shapes::ellipse(Rect::new(0.0, 0.0, 400.0, 400.0)).to_bezpath();
         let t = tracks(&round, 0.05).remove(0);
         let b = Rect::new(0.0, -20.0, 40.0, 20.0);
         let along = AlongMap::linear(b.width(), 100.0, 140.0);
@@ -1563,7 +1593,11 @@ mod tests {
                 calls.set(calls.get() + 1);
                 if calls.get() > allowed { Point::new(f64::NAN, f64::NAN) } else { f(p) }
             };
-            let out = warp_node(&tile, &counted, 0.25, 1.5, 0.25, 1.0, &[]);
+            let out = warp_node(
+                &tile,
+                &counted,
+                Warp { flat_tol: 0.25, max_du: 1.5, doc_tol: 0.25, width_scale: 1.0, breaks: &[], source_origin: Vec2::ZERO },
+            );
             assert!(calls.get() <= allowed, "map {i} was called {} times, {allowed} allowed", calls.get());
             match (i, &out) {
                 (3, out) => assert!(out.is_none(), "a map that places nothing draws nothing"),
@@ -1581,7 +1615,7 @@ mod tests {
         let stroked = |id: u64| {
             Node::path(
                 NodeId(id),
-                vectorcraft_geom::shapes::ellipse(b),
+                craft_geom::shapes::ellipse(b),
                 Appearance::basic(
                     vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK),
                     vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK),
@@ -1596,7 +1630,7 @@ mod tests {
             n.extras_mut().mask = Some(Box::new(mask));
             n
         };
-        let round = vectorcraft_geom::shapes::ellipse(Rect::new(0.0, 0.0, 400.0, 400.0)).to_bezpath();
+        let round = craft_geom::shapes::ellipse(Rect::new(0.0, 0.0, 400.0, 400.0)).to_bezpath();
         let bent_track = tracks(&round, 0.05).remove(0);
         let mut line = BezPath::new();
         line.move_to((0.0, 0.0));

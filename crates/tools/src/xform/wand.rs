@@ -8,10 +8,12 @@
 
 use std::collections::BTreeSet;
 
+use craft_geom::Point;
+#[cfg(test)]
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::hit_test;
 use vectorcraft_doc::{AnchorRef, NodeId, NodeKind};
-use vectorcraft_geom::Point;
 
 use super::paint_owner;
 use crate::meshedit::{MeshEdit, grid_of};
@@ -77,11 +79,41 @@ fn anchors_json(v: &BTreeSet<AnchorRef>) -> Value {
     Value::Array(v.iter().map(|(s, a)| json!([s, a])).collect())
 }
 
+/// The status bar message the Lasso, the Polygonal Lasso and Direct Selection's marquee show when
+/// they reach only linked PDF pages, whose paths they cannot pick.
+pub const LINKED_PAGE: &str = "This PDF page is linked. Embed it or open the PDF with Import PDF pages as links off to edit its paths.";
+
+/// Whether `id` in `cx` is an editable linked page: a placed document showing one page of a PDF
+/// or of a PDF-compatible `.ai` file. The file's stored bytes tell, by the `%PDF-` header in their
+/// first kilobyte; when only a saved preview is stored, the file's name does (`.pdf`, `.ai`, `.ait`).
+pub(crate) fn is_linked_page(cx: &ToolContext, id: NodeId) -> bool {
+    let pdf = |p: &vectorcraft_doc::PlacedDocument| match cx.doc.images.get(&p.key).filter(|b| !b.is_proxy()) {
+        Some(blob) => blob.bytes[..blob.bytes.len().min(1024)].windows(5).any(|w| w == b"%PDF-"),
+        None => {
+            let name = p.link.name().to_ascii_lowercase();
+            [".pdf", ".ai", ".ait"].iter().any(|ext| name.ends_with(ext))
+        }
+    };
+    cx.doc.node(id).is_some_and(|n| matches!(&n.kind, NodeKind::PlacedDocument(p) if p.link.page.is_some() && pdf(p))) && cx.doc.editable()(id)
+}
+
+/// Whether the filled loop reaches an editable linked page within its visible clipping region.
+fn reaches_linked_page(cx: &ToolContext, poly: &[Point]) -> bool {
+    vectorcraft_doc::hit::touched_by_loop(
+        cx.doc,
+        poly,
+        vectorcraft_doc::hit::PathTouchOptions { scope: cx.isolation, outline: cx.outline, skip_guides: !cx.guides, ..Default::default() },
+    )
+    .into_iter()
+    .any(|id| is_linked_page(cx, id))
+}
+
 /// The selection a closed loop `poly` (even-odd) makes, for the Lasso and the Polygonal Lasso:
 /// the anchor points inside it on every editable path a click can pick, and the gradient mesh
 /// points inside it, which `mesh` keeps picked, with their meshes. `add` (Shift) adds to the
-/// selection and `sub` (Alt) subtracts from it.
-pub(crate) fn lasso_select(cx: &ToolContext, mesh: &mut MeshEdit, poly: &[Point], add: bool, sub: bool) -> Action {
+/// selection and `sub` (Alt) subtracts from it. A loop that picks nothing and reaches a linked
+/// page also shows [`LINKED_PAGE`] in the status bar.
+pub(crate) fn lasso_select(cx: &ToolContext, mesh: &mut MeshEdit, poly: &[Point], add: bool, sub: bool) -> Vec<Action> {
     // Anchors inside the loop for every editable path the Lasso may pick.
     let mut hits: Vec<(NodeId, BTreeSet<AnchorRef>)> = vec![];
     let mut inside: Vec<(NodeId, usize)> = vec![];
@@ -89,7 +121,9 @@ pub(crate) fn lasso_select(cx: &ToolContext, mesh: &mut MeshEdit, poly: &[Point]
         if let Some(grid) = grid_of(n) {
             inside.extend(grid.points.iter().enumerate().filter(|(_, q)| point_in_polygon(poly, q.p)).map(|(i, _)| (n.id, i)));
         }
-        if let NodeKind::Path { path, .. } = &n.kind {
+        if let NodeKind::Path { path, guide, .. } = &n.kind
+            && (cx.guides || !*guide)
+        {
             let v: BTreeSet<AnchorRef> = path.anchors().filter(|(_, _, a)| point_in_polygon(poly, a.p)).map(|(s, i, _)| (s, i)).collect();
             if !v.is_empty() {
                 hits.push((n.id, v));
@@ -101,8 +135,11 @@ pub(crate) fn lasso_select(cx: &ToolContext, mesh: &mut MeshEdit, poly: &[Point]
     // The mesh points inside the loop are picked, and their meshes selected whole;
     // Alt deselects a mesh only when it loses its last picked point.
     inside.retain(|(id, _)| editable(*id) && cx.doc.is_visible(*id));
+    // A mesh selected only through a group around it stays selected when none of its points was
+    // picked: the loop takes nothing of it away.
+    let kept: BTreeSet<NodeId> = inside.iter().map(|(id, _)| *id).filter(|id| sub && !cx.selection.contains(*id) && !mesh.picks(*id)).collect();
     for (id, any) in mesh.lasso(&inside, add, sub) {
-        if any != sub {
+        if any != sub && !kept.contains(&id) {
             hits.push((id, BTreeSet::new()));
         }
     }
@@ -114,7 +151,8 @@ pub(crate) fn lasso_select(cx: &ToolContext, mesh: &mut MeshEdit, poly: &[Point]
     } else {
         "set"
     };
-    Action::Exec("select.anchorsMany".into(), json!({ "items": items, "mode": mode }))
+    let notice = (items.is_empty() && inside.is_empty() && reaches_linked_page(cx, poly)).then(|| Action::Status(LINKED_PAGE.into()));
+    std::iter::once(Action::Exec("select.anchorsMany".into(), json!({ "items": items, "mode": mode }))).chain(notice).collect()
 }
 
 impl Tool for LassoTool {
@@ -124,6 +162,10 @@ impl Tool for LassoTool {
 
     fn busy(&self) -> bool {
         self.active
+    }
+
+    fn edits_on_release(&self) -> bool {
+        false
     }
 
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
@@ -152,7 +194,7 @@ impl Tool for LassoTool {
                     self.mesh.unfocus();
                     return vec![Action::Exec("select.none".into(), json!({}))];
                 }
-                vec![lasso_select(cx, &mut self.mesh, &poly, add, sub)]
+                lasso_select(cx, &mut self.mesh, &poly, add, sub)
             }
             _ => vec![],
         }
@@ -168,6 +210,9 @@ impl Tool for LassoTool {
 
     fn options(&self) -> Value {
         self.mesh.options()
+    }
+    fn mesh_point_selection(&self) -> Option<&crate::meshedit::MeshPointSelection> {
+        Some(self.mesh.selection())
     }
 
     /// Pick the gradient mesh points the tool chosen before held (`meshPoints`).
@@ -195,6 +240,72 @@ mod tests {
     use super::*;
     use crate::testutil::*;
     use vectorcraft_doc::Selection;
+
+    #[test]
+    fn linked_page_notice_skips_mesh_hits_that_change_no_selection() {
+        use vectorcraft_doc::{Document, Node};
+        let mut d = Document::new(200.0, 200.0);
+        add_linked_page(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), "/art/page.pdf");
+        let mesh = vectorcraft_doc::live::GradientMesh::from_surface(1, 1, &|u, v| Point::new(20.0 + u * 20.0, 20.0 + v * 20.0), &|_, _| {
+            vectorcraft_color::Color::WHITE
+        });
+        let id = d.alloc_id();
+        d.insert(Some(d.layers[0].id), usize::MAX, Node::new(id, NodeKind::Mesh(mesh))).unwrap();
+        let (selection, paint) = (Selection::default(), paint());
+        let cx = cx(&d, &selection, &paint);
+        let poly = [Point::new(10.0, 10.0), Point::new(80.0, 10.0), Point::new(10.0, 80.0)];
+        for (add, sub) in [(false, true), (true, false), (false, false)] {
+            let actions = lasso_select(&cx, &mut MeshEdit::default(), &poly, add, sub);
+            assert!(!actions.iter().any(|a| matches!(a, Action::Status(_))), "{actions:?}");
+        }
+    }
+
+    #[test]
+    fn linked_page_loop_preserves_clipping() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Appearance, Document, Node};
+        let mut d = Document::new(200.0, 200.0);
+        let page = add_linked_page(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), "/art/page.pdf");
+        let page = d.remove(page).unwrap();
+        let mask = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 100.0)), Appearance::default());
+        let group = d.alloc_id();
+        d.insert(Some(d.layers[0].id), 0, Node::new(group, NodeKind::Group { children: vec![Arc::new(mask), page], clip: true })).unwrap();
+        let (selection, paint) = (Selection::default(), paint());
+        let cx = cx(&d, &selection, &paint);
+        let poly = |pts: [(f64, f64); 3]| pts.map(|(x, y)| Point::new(x, y));
+        assert!(!reaches_linked_page(&cx, &poly([(5.0, 110.0), (90.0, 90.0), (90.0, 110.0)])));
+        assert!(reaches_linked_page(&cx, &poly([(5.0, 110.0), (5.0, 90.0), (90.0, 110.0)])));
+        assert!(reaches_linked_page(&cx, &poly([(-20.0, -20.0), (200.0, -20.0), (-20.0, 200.0)])));
+        assert!(!reaches_linked_page(&cx, &[]));
+    }
+
+    #[test]
+    fn linked_page_loop_preserves_transformed_geometry() {
+        use craft_geom::Affine;
+        use std::sync::Arc;
+        use vectorcraft_doc::{Appearance, Document, Node};
+        let poly = |pts: [(f64, f64); 3]| pts.map(|(x, y)| Point::new(x, y));
+        for xf in [Affine::new([1.0, 1.0, -1.0, 1.0, 100.0, 0.0]), Affine::new([1.0, 0.0, 1.0, 1.0, 0.0, 0.0])] {
+            let mut d = Document::new(300.0, 300.0);
+            let id = add_linked_page(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), "/art/page.pdf");
+            let NodeKind::PlacedDocument(page) = &mut d.node_mut(id).unwrap().kind else { panic!("the linked page is a placed document") };
+            page.xf = xf;
+            let (selection, paint) = (Selection::default(), paint());
+            let outside = poly([(5.0, 90.0), (9.0, 90.0), (5.0, 94.0)]);
+            let inside = poly([(95.0, 50.0), (105.0, 50.0), (100.0, 60.0)]);
+            let enclosing = poly([(-300.0, -300.0), (700.0, -300.0), (-300.0, 700.0)]);
+            assert!(!reaches_linked_page(&cx(&d, &selection, &paint), &outside), "outside the transformed page: {xf:?}");
+            assert!(reaches_linked_page(&cx(&d, &selection, &paint), &inside));
+            assert!(reaches_linked_page(&cx(&d, &selection, &paint), &enclosing));
+            // The loop and mask each meet the page, but their common area misses it.
+            let page = d.remove(id).unwrap();
+            let mask = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 200.0)), Appearance::default());
+            let group = d.alloc_id();
+            d.insert(Some(d.layers[0].id), 0, Node::new(group, NodeKind::Group { children: vec![Arc::new(mask), page], clip: true })).unwrap();
+            assert!(!reaches_linked_page(&cx(&d, &selection, &paint), &poly([(5.0, 50.0), (105.0, 50.0), (5.0, 60.0)])));
+            assert!(reaches_linked_page(&cx(&d, &selection, &paint), &enclosing));
+        }
+    }
 
     #[test]
     fn magic_wand_emits_the_engine_command() {
@@ -263,14 +374,35 @@ mod tests {
         assert!(point_in_polygon(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0), Point::new(0.0, 10.0)], Point::new(2.0, 2.0)));
     }
 
+    #[test]
+    fn lasso_picks_guide_anchors_only_when_guides_are_pickable() {
+        let (mut d, id) = doc_with_rect();
+        let NodeKind::Path { guide, .. } = &mut d.node_mut(id).unwrap().kind else { panic!() };
+        *guide = true;
+        let (s, p) = (Selection::default(), paint());
+        let mut cx = cx(&d, &s, &p);
+        let poly = [Point::new(80.0, 80.0), Point::new(140.0, 80.0), Point::new(80.0, 140.0)];
+
+        for guides in [false, true] {
+            cx.guides = guides;
+            let [Action::Exec(_, params)] = &lasso_select(&cx, &mut MeshEdit::default(), &poly, false, true)[..] else { panic!() };
+            let items = params["items"].as_array().unwrap();
+            assert_eq!(items.len(), usize::from(guides));
+            if guides {
+                assert_eq!(items[0]["id"], id.0);
+                assert_eq!(items[0]["anchors"].as_array().unwrap().len(), 1);
+            }
+        }
+    }
+
     /// A Lasso loop round a corner of a path warped by a mesh envelope still selects the path's
     /// anchor there, besides picking the envelope's grid point (#5351).
     #[test]
     fn lasso_keeps_picking_the_anchors_of_an_envelopes_path() {
+        use craft_geom::{Affine, Rect};
         use std::sync::Arc;
         use vectorcraft_doc::Node;
         use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions, grid_points};
-        use vectorcraft_geom::{Affine, Rect};
         let (mut d, a) = doc_with_rect();
         let rect = d.node(a).cloned().unwrap();
         let kind = EnvelopeKind::Mesh { rows: 1, cols: 1, points: grid_points(Rect::new(100.0, 100.0, 200.0, 200.0), 1, 1), handles: vec![] };
@@ -301,5 +433,54 @@ mod tests {
         assert_eq!(path["anchors"].as_array().unwrap().len(), 1);
         assert!(items.iter().any(|it| it["id"] == e.0), "the envelope is selected with its grid point");
         assert_eq!(t.options()["meshPoints"].as_array().unwrap().len(), 1);
+    }
+
+    /// A Lasso loop that reaches only a linked PDF page picks nothing and says why once, in the
+    /// status bar; a loop over the path beside the page picks its anchor and says nothing.
+    #[test]
+    fn a_lasso_over_only_a_linked_page_says_why_it_picks_nothing() {
+        let (mut d, id) = doc_with_rect();
+        let mut other = d.clone();
+        let mut renamed = d.clone();
+        add_linked_page(&mut d, Rect::new(300.0, 100.0, 400.0, 200.0), "/art/Reference.PDF");
+        add_linked_page(&mut other, Rect::new(300.0, 100.0, 400.0, 200.0), "/art/card.vectorcraft");
+        let (s, p) = (Selection::default(), paint());
+        let in_doc = |d: &vectorcraft_doc::Document, t: &mut LassoTool, pts: [(f64, f64); 3]| {
+            let cx = cx(d, &s, &p);
+            let mut out = t.pointer(&cx, &PointerEvent::new(PointerKind::Down, pts[0].0, pts[0].1));
+            for (x, y) in &pts[1..] {
+                out.extend(t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, *x, *y)));
+            }
+            out.extend(t.pointer(&cx, &PointerEvent::new(PointerKind::Up, pts[2].0, pts[2].1)));
+            out
+        };
+        let drag = |t: &mut LassoTool, pts: [(f64, f64); 3]| in_doc(&d, t, pts);
+        let mut t = LassoTool::default();
+        // Inside the page only.
+        let on_page = drag(&mut t, [(320.0, 120.0), (380.0, 120.0), (320.0, 180.0)]);
+        let said: Vec<&Action> = on_page.iter().filter(|a| matches!(a, Action::Status(_))).collect();
+        assert_eq!(said, [&Action::Status(LINKED_PAGE.into())], "{on_page:?}");
+        let Some(Action::Exec(c, v)) = on_page.first() else { panic!("{on_page:?}") };
+        assert_eq!((c.as_str(), v["items"].as_array().map(Vec::len)), ("select.anchorsMany", Some(0)));
+        // Round the path's top-left corner, beside the page.
+        let beside = drag(&mut t, [(80.0, 80.0), (140.0, 80.0), (80.0, 140.0)]);
+        assert!(!beside.iter().any(|a| matches!(a, Action::Status(_))), "{beside:?}");
+        let Some(Action::Exec(_, v)) = beside.first() else { panic!("{beside:?}") };
+        assert_eq!(v["items"][0]["id"], id.0);
+        // A loop that picks the path's corner and reaches the page says nothing either.
+        let both = drag(&mut t, [(80.0, 80.0), (360.0, 80.0), (80.0, 160.0)]);
+        assert!(!both.iter().any(|a| matches!(a, Action::Status(_))), "{both:?}");
+        // A narrow loop across the page, none of its points on the page and no corner of the page
+        // inside it.
+        let across = drag(&mut t, [(310.0, 50.0), (320.0, 50.0), (315.0, 250.0)]);
+        assert_eq!(across.iter().filter(|a| matches!(a, Action::Status(_))).count(), 1, "{across:?}");
+        // A placed VectorCraft document is not a PDF page: the loop says nothing.
+        let a = in_doc(&other, &mut LassoTool::default(), [(320.0, 120.0), (380.0, 120.0), (320.0, 180.0)]);
+        assert!(matches!(&a[..], [Action::Exec(c, _)] if c == "select.anchorsMany"), "{a:?}");
+        // A PDF whose name doesn't say so is told by its bytes.
+        add_linked_page(&mut renamed, Rect::new(300.0, 100.0, 400.0, 200.0), "/art/drawing.bin");
+        renamed.images.insert("linked-page".into(), vectorcraft_doc::ImageBlob::new("application/pdf", b"%PDF-1.7\n".to_vec()));
+        let a = in_doc(&renamed, &mut LassoTool::default(), [(320.0, 120.0), (380.0, 120.0), (320.0, 180.0)]);
+        assert_eq!(a.iter().filter(|a| matches!(a, Action::Status(_))).count(), 1, "{a:?}");
     }
 }

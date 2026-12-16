@@ -21,12 +21,12 @@ use std::sync::Arc;
 use craft::ui::contract::Bind;
 use craft::ui::patterns::form_dialogs::{HostedParamDialog, Param, ParamDialog, ParamResult};
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
+use craft_geom::Point;
 use serde_json::{Map, Value, json};
-use vectorcraft_geom::Point;
 use vectorcraft_tools::extra::{FLARE_OPTIONS, flare_params};
 
 use super::form;
-use super::host::{HeldOptions, open_held_with};
+use super::host::{HeldOptions, PreviewsOn as _, open_held_with, preview_canvas};
 use super::preview::LivePreview;
 use super::tool_options;
 use crate::VectorcraftApp;
@@ -129,8 +129,12 @@ pub fn open(app: &mut VectorcraftApp, at: Option<Point>) -> Value {
         }
     });
     let held = HeldOptions { parent: None, cancel: Some(cancel) };
+    let canvas = preview_canvas(app);
     let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |fields| {
-        ParamDialog::new(KIND, tl!("Flare Tool Options"), params(lengths)).values(Bind::bound(fields)).previews(previews).reset_to(defaults.clone())
+        ParamDialog::new(KIND, tl!("Flare Tool Options"), params(lengths))
+            .values(Bind::bound(fields))
+            .previews_on(previews, canvas)
+            .reset_to(defaults.clone())
     });
     let document = app.session.active().map(|st| (st.uid, st.reverts));
     match open_held_with(app, dialog, ok, held) {

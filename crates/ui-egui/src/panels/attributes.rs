@@ -17,14 +17,14 @@ use craft::ui::menu::PanelRow;
 use craft::ui::pickers::{ComboBox, Select};
 use craft::ui::runtime::commands::{CommandState, CommandStates};
 use craft::ui::text::TextField;
+use craft_geom::FillRule;
 use egui::Ui;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_doc::{ImageMap, NodeId, NodeKind};
 use vectorcraft_engine::cmd::{AttributesInfo, RECENT_URLS};
-use vectorcraft_geom::FillRule;
 
-use super::{part_hidden, selection_len, set_part_hidden};
+use super::{part_hidden, selection_len, selection_target, set_part_hidden};
 use crate::VectorcraftApp;
 
 /// The part store's key for the options (centre, direction, fill rule, image map, URL).
@@ -139,6 +139,12 @@ fn pair<T: Valued>(ui: &mut Ui, name: &'static str, enabled: bool, current: Opti
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let (info, paths) = info(app);
     let has = !info.ids.is_empty();
+    // With an object of a symbol instance's art selected, the image map, URL and note are the instance's; overprint
+    // and Show Center belong to the object itself and are dimmed. The instance holds no paths, so the path direction
+    // and the fill rule are dimmed too.
+    let own = has && !info.symbol_part;
+    // The URL and Note fields drop an unfinished value when the selection target changes.
+    let target = selection_target(app);
     // (command, params) for each edit of this pass; errors show in the status bar through `run`.
     let mut acts: Vec<(&'static str, Value)> = Vec::new();
     Row::new().show(ui, |ui, _| {
@@ -146,7 +152,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             [(tl!("Overprint Fill"), "overprintFill", info.overprint_fill), (tl!("Overprint Stroke"), "overprintStroke", info.overprint_stroke)]
         {
             // A click on a mixed or unchecked box turns it on; on a checked box, off.
-            let edit = Checkbox::new(Bind::given(or_mixed(value))).label(label).enabled(has).show(ui);
+            let edit = Checkbox::new(Bind::given(or_mixed(value))).label(label).enabled(own).show(ui);
             if let Some(on) = edit.events.committed() {
                 acts.push(("attributes.set", json!({ key: *on })));
             }
@@ -156,7 +162,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         Divider::horizontal().show(ui);
         Row::new().wrap(true).show(ui, |ui, _| {
             let center = [("dc-center-hide", tl!("Don't Show Center"), false), ("dc-center-show", tl!("Show Center"), true)];
-            acts.extend(pair(ui, tl!("Show Center"), has, info.show_center, center).map(|v| ("attributes.set", json!({ "showCenter": v }))));
+            acts.extend(pair(ui, tl!("Show Center"), own, info.show_center, center).map(|v| ("attributes.set", json!({ "showCenter": v }))));
             let dir = [("dc-dir-off", tl!("Reverse Path Direction Off"), false), ("dc-dir-on", tl!("Reverse Path Direction On"), true)];
             acts.extend(pair(ui, tl!("Reverse Path Direction"), paths, info.reversed, dir).map(|v| ("path.reverse", json!({ "reversed": v }))));
             let rules = [
@@ -183,7 +189,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         let recent: Vec<Entry<String>> = menu_urls(app).iter().map(|u| Entry::new(u.clone(), u.clone())).collect();
         let name = side_name(tl!("URL:"));
         Field::new(name.clone()).show(ui, |ui, _| {
-            let edit = ComboBox::new(name.clone(), Bind::given(or_mixed(info.url.clone())), &recent).enabled(has).show(ui);
+            let edit = ComboBox::new(name.clone(), Bind::given(or_mixed(info.url.clone())), &recent).enabled(has).edit_target(&target).show(ui);
             acts.extend(edit.edit.events.committed().map(|u| ("attributes.set", json!({ "url": u }))));
         });
     }
@@ -191,7 +197,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         Divider::horizontal().show(ui);
         let name = side_name(tl!("Note:"));
         Field::new(name.clone()).layout(FieldLayout::Above).show(ui, |ui, _| {
-            let edit = TextField::new(name.clone(), Bind::given(or_mixed(info.note.clone()))).lines(3).enabled(has).show(ui);
+            let edit = TextField::new(name.clone(), Bind::given(or_mixed(info.note.clone()))).lines(3).enabled(has).edit_target(&target).show(ui);
             acts.extend(edit.events.committed().map(|n| ("attributes.set", json!({ "note": n }))));
         });
     }
@@ -247,6 +253,7 @@ pub(crate) fn open_url(app: &mut VectorcraftApp, p: &Value) -> Result<Value, Str
 mod tests {
     use super::*;
     use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
     use vectorcraft_engine::Session;
 
     fn run(app: &mut VectorcraftApp, id: &str, p: Value) -> Value {
@@ -300,6 +307,250 @@ mod tests {
         assert_ne!(panel.value("Note").as_deref(), Some("first note"));
         assert!(!panel.enabled("Browser"));
         assert!(open_url(&mut panel.app(), &json!({})).is_err());
+    }
+
+    /// With an object of a dynamic symbol instance's art selected, the Note, URL and Image Map fields show the
+    /// instance's values and a note typed there changes the instance's note in one undo step. Overprint, Show Center,
+    /// the path direction and the fill rule belong to the selected object and are dimmed.
+    #[test]
+    fn a_selected_object_of_a_symbol_instance_shows_and_edits_the_instances_note() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({"width": 100, "height": 100}));
+        let left = run(&mut app, "shape.rectangle", json!({"x": 0, "y": 0, "width": 30, "height": 30}))["id"].clone();
+        let right = run(&mut app, "shape.rectangle", json!({"x": 50, "y": 0, "width": 30, "height": 30}))["id"].clone();
+        let instance = run(&mut app, "symbol.new", json!({"name": "Pair", "ids": [left, right], "type": "dynamic"}))["id"].as_u64().unwrap();
+        let attrs = json!({"ids": [instance], "note": "instance note", "url": "https://example.com/instance", "imageMap": "rectangle"});
+        run(&mut app, "attributes.set", attrs);
+        run(&mut app, "select.set", json!({"ids": [instance]}));
+        let mut panel = Panel::new(app, show);
+        panel.room(egui::vec2(320.0, 480.0));
+        panel.frame();
+        assert!(panel.enabled_role("Overprint Fill", Role::CHECK_BOX), "the instance selected whole takes overprinting");
+        run(&mut panel.app(), "symbol.instance.selectPart", json!({"id": instance, "path": [0]}));
+        settle(&mut panel);
+        let fields = [("Note", Role::MULTILINE_TEXT_INPUT), ("URL", Role::COMBO_BOX), ("Image Map", Role::COMBO_BOX)];
+        assert_eq!(
+            fields.map(|(f, r)| panel.value_role(f, r)).each_ref().map(Option::as_deref),
+            [Some("instance note"), Some("https://example.com/instance"), Some("Rectangle")],
+            "the fields show the instance's note, URL and image map"
+        );
+        assert!(fields.iter().all(|(f, r)| panel.enabled_role(f, *r)), "the instance's note, URL and image map can change");
+        let dimmed = [
+            ("Overprint Fill", Role::CHECK_BOX),
+            ("Overprint Stroke", Role::CHECK_BOX),
+            ("Show Center", Role::RADIO_BUTTON),
+            ("Don't Show Center", Role::RADIO_BUTTON),
+            ("Reverse Path Direction On", Role::RADIO_BUTTON),
+            ("Use Even-Odd Fill Rule", Role::RADIO_BUTTON),
+        ];
+        let enabled: Vec<&str> = dimmed.iter().filter(|(f, r)| panel.enabled_role(f, *r)).map(|(f, _)| *f).collect();
+        assert_eq!(enabled, Vec::<&str>::new(), "the selected object's own attributes are dimmed");
+
+        unfinished(&mut panel, "Note", "typed note");
+        let at = below(&panel);
+        panel.click_at(at);
+        assert_eq!(url_and_note(&panel, instance).1.as_deref(), Some("typed note"), "the note changes on the instance");
+        assert!(panel.app().session.active().unwrap().selection.symbol_part.is_some(), "the object stays selected");
+        run(&mut panel.app(), "edit.undo", json!({}));
+        assert_eq!(url_and_note(&panel, instance).1.as_deref(), Some("instance note"), "one undo brings the note back");
+    }
+
+    /// Two rectangles with the same URL and note, the first selected: the app and both ids.
+    fn twins() -> (VectorcraftApp, u64, u64) {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({"width": 100, "height": 100}));
+        let a = run(&mut app, "shape.rectangle", json!({"x": 0, "y": 0, "width": 30, "height": 30}))["id"].as_u64().unwrap();
+        let b = run(&mut app, "shape.rectangle", json!({"x": 50, "y": 0, "width": 30, "height": 30}))["id"].as_u64().unwrap();
+        run(&mut app, "attributes.set", json!({"ids": [a, b], "url": "https://example.com/same", "note": "same note"}));
+        run(&mut app, "select.set", json!({"ids": [a]}));
+        (app, a, b)
+    }
+
+    /// The URL and note of the object `id`.
+    fn url_and_note(panel: &Panel, id: u64) -> (Option<String>, Option<String>) {
+        let info = panel.app().session.execute("attributes.info", &json!({"ids": [id]})).unwrap();
+        (info["url"].as_str().map(str::to_owned), info["note"].as_str().map(str::to_owned))
+    }
+
+    /// Selects `field` and types `text` over its value, leaving it unfinished.
+    fn unfinished(panel: &mut Panel, field: &str, text: &str) {
+        panel.focus(field);
+        panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+        panel.type_text(text);
+        assert_eq!(panel.value(field).as_deref(), Some(text), "the {field} field shows the unfinished text");
+    }
+
+    /// Two frames: the fields' nodes read the values of a new edit target from the second frame after it changes.
+    fn settle(panel: &mut Panel) {
+        panel.frame();
+        panel.frame();
+    }
+
+    /// A point of the panel below its fields, where a click only takes the focus away.
+    fn below(panel: &Panel) -> egui::Pos2 {
+        panel.rect("Note").center_bottom() + egui::vec2(0.0, 40.0)
+    }
+
+    const SAME: (Option<&str>, Option<&str>) = (Some("https://example.com/same"), Some("same note"));
+
+    fn same(v: &(Option<String>, Option<String>)) -> (Option<&str>, Option<&str>) {
+        (v.0.as_deref(), v.1.as_deref())
+    }
+
+    /// An unfinished URL or note belongs to the object it was typed for: after the selection moves to an object with
+    /// the same URL and note, the field shows that object's value, and Enter or a click elsewhere changes neither
+    /// object. Typed for the object still selected, the text applies and the field keeps the focus until it is left.
+    #[test]
+    fn unfinished_url_and_note_stay_with_the_objects_they_were_typed_for() {
+        let (app, a, b) = twins();
+        let mut panel = Panel::new(app, show);
+        panel.room(egui::vec2(320.0, 480.0));
+        panel.frame();
+
+        unfinished(&mut panel, "URL", "https://example.com/typed");
+        run(&mut panel.app(), "select.set", json!({"ids": [b]}));
+        settle(&mut panel);
+        assert_eq!(panel.value("URL").as_deref(), Some("https://example.com/same"), "the URL field shows the new object's URL");
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!((same(&url_and_note(&panel, a)), same(&url_and_note(&panel, b))), (SAME, SAME), "Enter commits the old URL to neither object");
+
+        unfinished(&mut panel, "Note", "typed note");
+        run(&mut panel.app(), "select.set", json!({"ids": [a]}));
+        settle(&mut panel);
+        assert_eq!(panel.value("Note").as_deref(), Some("same note"), "the Note field shows the new object's note");
+        let at = below(&panel);
+        panel.click_at(at);
+        assert_eq!(
+            (same(&url_and_note(&panel, a)), same(&url_and_note(&panel, b))),
+            (SAME, SAME),
+            "a click elsewhere commits the old note to neither object"
+        );
+
+        // Typed for the object that stays selected, the text applies.
+        unfinished(&mut panel, "Note", "kept note");
+        panel.frame();
+        assert!(panel.focused("Note"), "the field keeps the focus while the selection stays");
+        let at = below(&panel);
+        panel.click_at(at);
+        assert_eq!(url_and_note(&panel, a).1.as_deref(), Some("kept note"));
+        unfinished(&mut panel, "URL", "https://example.com/kept");
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(url_and_note(&panel, a).0.as_deref(), Some("https://example.com/kept"));
+        assert_eq!(same(&url_and_note(&panel, b)), SAME);
+    }
+
+    /// File › Revert drops an unfinished note: the restored object keeps its id, URL and note, and a click elsewhere
+    /// leaves the note as the file has it.
+    #[test]
+    fn file_revert_drops_an_unfinished_note() {
+        let (mut app, a, _) = twins();
+        let dir = vectorcraft_testkit::TempDir::new("attributes-revert");
+        app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+        app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+        app.run("file.saveAs", json!({"path": dir.join("Art.vectorcraft")})).unwrap();
+        run(&mut app, "shape.ellipse", json!({"x": 0, "y": 50, "width": 30, "height": 30}));
+        run(&mut app, "select.set", json!({"ids": [a]}));
+        let mut panel = Panel::new(app, show);
+        panel.room(egui::vec2(320.0, 480.0));
+        panel.frame();
+        unfinished(&mut panel, "Note", "typed note");
+        panel.app().run("file.revert", json!({"confirmed": true})).unwrap();
+        run(&mut panel.app(), "select.set", json!({"ids": [a]}));
+        settle(&mut panel);
+        assert_eq!(panel.value("Note").as_deref(), Some("same note"), "the Note field shows the restored note");
+        let at = below(&panel);
+        panel.click_at(at);
+        assert_eq!(same(&url_and_note(&panel, a)), SAME, "the reverted object keeps the file's note");
+    }
+
+    /// Undo drops an unfinished URL, though the object it takes away and the object made and selected after it have
+    /// the same id and no URL: Enter leaves the new object without one.
+    #[test]
+    fn undo_drops_an_unfinished_url() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({"width": 100, "height": 100}));
+        let a = run(&mut app, "shape.rectangle", json!({"x": 0, "y": 0, "width": 30, "height": 30}))["id"].as_u64().unwrap();
+        run(&mut app, "select.set", json!({"ids": [a]}));
+        let mut panel = Panel::new(app, show);
+        panel.room(egui::vec2(320.0, 480.0));
+        panel.frame();
+        unfinished(&mut panel, "URL", "https://example.com/typed");
+        run(&mut panel.app(), "edit.undo", json!({}));
+        let b = run(&mut panel.app(), "shape.rectangle", json!({"x": 50, "y": 0, "width": 30, "height": 30}))["id"].as_u64().unwrap();
+        assert_eq!(b, a, "the new rectangle has the undone rectangle's id");
+        run(&mut panel.app(), "select.set", json!({"ids": [b]}));
+        settle(&mut panel);
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(url_and_note(&panel, b).0.as_deref(), Some(""), "Enter leaves the new rectangle without a URL");
+    }
+
+    /// Redo drops an unfinished note, though the object keeps its id and the step Redo restores leaves its note as it
+    /// was: a click elsewhere leaves that note.
+    #[test]
+    fn redo_drops_an_unfinished_note() {
+        let (mut app, a, _) = twins();
+        run(&mut app, "attributes.set", json!({"ids": [a], "url": "https://example.com/redone"}));
+        run(&mut app, "edit.undo", json!({}));
+        run(&mut app, "select.set", json!({"ids": [a]}));
+        let mut panel = Panel::new(app, show);
+        panel.room(egui::vec2(320.0, 480.0));
+        panel.frame();
+        unfinished(&mut panel, "Note", "typed note");
+        run(&mut panel.app(), "edit.redo", json!({}));
+        run(&mut panel.app(), "select.set", json!({"ids": [a]}));
+        settle(&mut panel);
+        assert_eq!(panel.value("Note").as_deref(), Some("same note"), "the Note field shows the object's note");
+        let at = below(&panel);
+        panel.click_at(at);
+        let (url, note) = url_and_note(&panel, a);
+        assert_eq!(
+            (url.as_deref(), note.as_deref()),
+            (Some("https://example.com/redone"), Some("same note")),
+            "Redo restores the URL and a click elsewhere keeps the note"
+        );
+    }
+
+    /// The same objects selected in another order keep an unfinished note, and a click elsewhere gives it to both.
+    #[test]
+    fn an_unfinished_note_stays_when_the_same_objects_are_selected_in_another_order() {
+        let (mut app, a, b) = twins();
+        run(&mut app, "select.set", json!({"ids": [a, b]}));
+        let mut panel = Panel::new(app, show);
+        panel.room(egui::vec2(320.0, 480.0));
+        panel.frame();
+        unfinished(&mut panel, "Note", "typed note");
+        run(&mut panel.app(), "select.set", json!({"ids": [b, a]}));
+        settle(&mut panel);
+        assert_eq!(panel.value("Note").as_deref(), Some("typed note"), "the Note field keeps the unfinished note");
+        let at = below(&panel);
+        panel.click_at(at);
+        let notes = (url_and_note(&panel, a).1, url_and_note(&panel, b).1);
+        assert_eq!((notes.0.as_deref(), notes.1.as_deref()), (Some("typed note"), Some("typed note")), "both objects take the note");
+    }
+
+    /// Selecting a part of a symbol instance drops an unfinished note: a selected part takes no note, so selecting the
+    /// instance again and clicking elsewhere leaves the instance's note.
+    #[test]
+    fn selecting_a_part_of_the_instance_drops_an_unfinished_note() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({"width": 100, "height": 100}));
+        let left = run(&mut app, "shape.rectangle", json!({"x": 0, "y": 0, "width": 30, "height": 30}))["id"].clone();
+        let right = run(&mut app, "shape.rectangle", json!({"x": 50, "y": 0, "width": 30, "height": 30}))["id"].clone();
+        let instance = run(&mut app, "symbol.new", json!({"name": "Pair", "ids": [left, right], "type": "dynamic"}))["id"].as_u64().unwrap();
+        run(&mut app, "attributes.set", json!({"ids": [instance], "note": "instance note"}));
+        run(&mut app, "select.set", json!({"ids": [instance]}));
+        let mut panel = Panel::new(app, show);
+        panel.room(egui::vec2(320.0, 480.0));
+        panel.frame();
+        unfinished(&mut panel, "Note", "typed note");
+        run(&mut panel.app(), "symbol.instance.selectPart", json!({"id": instance, "path": [0]}));
+        settle(&mut panel);
+        assert_ne!(panel.value("Note").as_deref(), Some("typed note"), "the Note field drops the unfinished note");
+        run(&mut panel.app(), "select.set", json!({"ids": [instance]}));
+        settle(&mut panel);
+        let at = below(&panel);
+        panel.click_at(at);
+        assert_eq!(url_and_note(&panel, instance).1.as_deref(), Some("instance note"), "the instance keeps its note");
     }
 
     /// Only web and mail URLs reach the browser.

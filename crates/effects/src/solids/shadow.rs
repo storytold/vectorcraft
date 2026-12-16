@@ -25,12 +25,24 @@ pub(crate) fn options(p: &Value) -> Option<Shadow> {
     let first = crate::lighting::lights(p).and_then(|l| l.iter().next().copied());
     let intensity = first.map_or_else(|| num(p, "lightIntensity", 80.0), |l| l.intensity);
     let lit = flag(p, "shade", true) && intensity > 0.0;
-    (lit && flag(p, "shadow", false)).then(|| Shadow {
+    (lit && flag(p, "shadow", false)).then(|| settings(p, first))
+}
+
+/// The shadow a rendered image of `p` draws, in which every light casts one: as [`options`], but on
+/// when any light lights the art (`lit`), not only the first.
+pub(crate) fn rendered_options(p: &Value, lit: bool) -> Option<Shadow> {
+    let first = crate::lighting::lights(p).and_then(|l| l.iter().next().copied());
+    (lit && flag(p, "shade", true) && flag(p, "shadow", false)).then(|| settings(p, first))
+}
+
+/// The plane settings of `p`, with the softness of light `first` (the single light's without one).
+fn settings(p: &Value, first: Option<vectorcraft_three_d::Light>) -> Shadow {
+    Shadow {
         position: ShadowPosition::parse(text(p, "shadowPosition", "behind")).unwrap_or_default(),
         distance: num(p, "shadowDistance", 0.0) / 100.0,
         bounds: num(p, "shadowBounds", 100.0) / 100.0,
         softness: first.map_or_else(|| num(p, "lightSoftness", 0.0) / 100.0, |l| l.softness),
-    })
+    }
 }
 
 /// Check the shadow settings in `p`: an error for a value out of its range or of the wrong kind.

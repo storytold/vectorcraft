@@ -1029,6 +1029,7 @@ fn code(ops: Vec<Op>) -> Code {
         params: Vec::new(),
         vars: Vec::new(),
         fun_decls: Vec::new(),
+        annex_vars: Vec::new(),
         uses_arguments: false,
         source,
         span: (0, 0),
@@ -1048,6 +1049,7 @@ fn code(ops: Vec<Op>) -> Code {
         own_name: None,
         method: false,
         generator: false,
+        is_async: false,
         supers: crate::parser::SuperRules::default(),
     }
 }

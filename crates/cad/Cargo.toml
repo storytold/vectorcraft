@@ -3,27 +3,34 @@ name = "vectorcraft-cad"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "VectorCraft CAD interchange: DXF export through craft-dxf and an HP-GL/2 plot file reader and writer"
+description = "VectorCraft CAD interchange: DXF export through craft-dxf, DXF and DWG import, and an HP-GL/2 plot file reader and writer"
 
 [lints]
 workspace = true
 
 [dependencies]
+craft-docpath = { workspace = true }
 craft-dxf = { workspace = true }
+craft-dwg = { workspace = true }
 craft-plotter = { workspace = true }
-vectorcraft-geom = { workspace = true }
+craft-geom = { workspace = true }
 vectorcraft-color = { workspace = true }
 vectorcraft-doc = { workspace = true }
 vectorcraft-effects = { workspace = true }
 vectorcraft-brush = { workspace = true }
-vectorcraft-pathops = { workspace = true }
+craft-pathops = { workspace = true }
 vectorcraft-text = { workspace = true }
 kurbo = { workspace = true }
 image = { workspace = true }
 craft-image-codecs = { workspace = true }
+web-time = "1"
 
 [dev-dependencies]
 serde_json = { workspace = true }
 # The tests lay type out in the bundled fonts (the workspace leaves turning them on to the engine)
 # and in fonts built in code (`vectorcraft_text::test_fonts`).
 vectorcraft-text = { workspace = true, features = ["bundled-fonts", "test-fonts"] }
+
+# Writes the R12, R13 and R14 DWG files the import tests read. Left out where craft-dwg leaves it out.
+[target.'cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))'.dev-dependencies]
+acadrust = { workspace = true }

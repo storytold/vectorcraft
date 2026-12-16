@@ -1,7 +1,7 @@
+use craft_geom::{BezPath, shapes};
 use serde_json::json;
 use vectorcraft_doc::Symbol;
 use vectorcraft_doc::color::Color;
-use vectorcraft_geom::{BezPath, shapes};
 
 use super::*;
 use crate::solids::three_d_params_as;
@@ -592,4 +592,67 @@ fn a_gradient_with_transparent_stops_takes_no_stroke_over_its_seams() {
     assert!(!opaque.is_empty() && opaque.iter().all(|s| *s), "{opaque:?}");
     let clear = seams("Clear");
     assert!(!clear.is_empty() && clear.iter().all(|s| !*s), "{clear:?}");
+}
+
+/// Does node `n` screen its fills, as a material's highlight does?
+fn screens(n: &Node) -> bool {
+    n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if f.blend == vectorcraft_doc::color::BlendMode::Screen))
+}
+
+/// A material's highlight on a face lies over the parts of the graphics drawn on that face: each
+/// blue part is drawn before the last child of a group whose last child is a highlight.
+#[test]
+fn a_material_highlight_lies_over_the_graphics_on_its_face() {
+    let d = document();
+    let n = revolved(&CYLINDER, json!({"shade": true, "graphics": [{"symbol": "Blue"}], "material": {"roughness": 0.5}}));
+    let art = revolve_art_in(Some(&d), &n).unwrap();
+    let blue = |n: &Node| {
+        let mut count = 0;
+        n.walk(&mut |c| {
+            count += c
+                .appearance
+                .items
+                .iter()
+                .filter(|i| matches!(i, AppearanceItem::Fill(f) if !screens(c) && shade_of(&f.paint, true).is_some()))
+                .count();
+        });
+        count
+    };
+    let mut under = 0;
+    art.walk(&mut |g| {
+        if let NodeKind::Group { children, clip: false } = &g.kind
+            && let [before @ .., over] = children.as_slice()
+            && screens(over)
+        {
+            under += before.iter().map(|c| blue(c)).sum::<usize>();
+        }
+    });
+    assert!(blue(&art) > 0 && under > 0, "{} blue parts, {under} under a highlight", blue(&art));
+}
+
+/// A face painted with a gradient with transparent stops screens its highlight only as far as the
+/// paint covers the face, and takes that coverage once: every highlight lies under an opacity
+/// mask, and no face is drawn with the transparent stops themselves.
+#[test]
+fn a_material_highlight_on_a_transparent_gradient_is_masked() {
+    fn unmasked(n: &Node, masked: bool, out: &mut usize) {
+        let masked = masked || n.extras().mask.is_some();
+        if screens(n) && !masked {
+            *out += 1;
+        }
+        n.children().into_iter().flatten().for_each(|c| unmasked(c, masked, out));
+    }
+    // Open by a quarter turn and held off the axis, the solid has flat caps at both ends.
+    let mut n = revolved(&CYLINDER, json!({"shade": true, "angle": 270.0, "offset": 20.0, "rotationY": 30.0, "material": {"roughness": 0.5}}));
+    n.appearance.items = vec![AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(ramp(2, 0.5)))];
+    let art = revolve_art_in(None, &n).unwrap();
+    let (mut highlights, mut bare, mut clear) = (0, 0, 0);
+    art.walk(&mut |c| {
+        highlights += usize::from(screens(c));
+        clear +=
+            c.appearance.items.iter().filter(|i| matches!(i, AppearanceItem::Fill(f) if crate::lighting::opaque_paint(&f.paint).1.is_some())).count();
+    });
+    unmasked(&art, false, &mut bare);
+    assert!(highlights > 0 && bare == 0, "{bare} of {highlights} highlights unmasked");
+    assert_eq!(clear, 0, "faces drawn with transparent stops under their highlights");
 }

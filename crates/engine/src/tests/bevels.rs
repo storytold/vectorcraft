@@ -4,10 +4,10 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Anchor, PathData, Point, SubPath};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, Symbol};
-use vectorcraft_geom::{Anchor, PathData, Point, SubPath};
 use vectorcraft_render::effects;
 
 use crate::cmd::bevels::{self, bevels_of};
@@ -254,9 +254,8 @@ fn a_document_keeps_its_custom_bevels_without_the_bevels_file() {
     let notch = json!([[0, 0], [0.2, 0.6], [0.7, 0.4], [1, 1]]);
     let custom = json!({"bevel": "custom", "bevelName": "Notch", "bevelProfile": notch, "bevelWidth": 12, "bevelHeight": 12});
     s.execute("effect.apply", &json!({"effect": effects::EXTRUDE, "ids": [id.0], "item": null, "params": custom})).unwrap();
-    let ink = |s: &Session| {
-        vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 300, 300, vectorcraft_geom::Affine::IDENTITY, &Default::default())
-    };
+    let ink =
+        |s: &Session| vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 300, 300, craft_geom::Affine::IDENTITY, &Default::default());
     let with_bevel = ink(&s);
     // Saved and opened in a session that has no bevels file: the bevel is drawn the same.
     let saved = s.execute("document.export", &json!({"format": "vectorcraft"})).unwrap()["dataBase64"].clone();

@@ -2,9 +2,9 @@
 //! neighbors: a partly transparent image keeps its own alpha where they do.
 
 use crate::*;
+use craft_geom::Point;
 use vectorcraft_doc::live::mesh_warp_image;
 use vectorcraft_doc::{ImageBlob, ImageObject, Node, NodeKind};
-use vectorcraft_geom::Point;
 
 /// A 4 × 4 px red PNG, every pixel `alpha` opaque.
 fn png(alpha: u8) -> Vec<u8> {

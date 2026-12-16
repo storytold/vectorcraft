@@ -7,11 +7,11 @@
 
 use std::sync::{Mutex, MutexGuard};
 
+use craft_geom::{Affine, Point};
 use serde_json::{Value, json};
 use vectorcraft_doc::{CharStyle, Document, Node, NodeKind, TextObject, TextRun};
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::fileio;
-use vectorcraft_geom::{Affine, Point};
 use vectorcraft_render::{RenderOptions, Renderer};
 use vectorcraft_text::test_fonts::{drop_kept_layouts, layouts_on_this_thread};
 use vectorcraft_text::{FontDb, KeptLayoutsFrame};
@@ -271,7 +271,7 @@ fn an_ink_frame_lets_go_of_what_it_did_not_draw() {
     fonts_loaded(&bytes);
     let s = open(&bytes);
     let doc = &s.doc().unwrap().doc;
-    let region = vectorcraft_geom::Rect::new(0.0, 0.0, 300.0, 100.0);
+    let region = craft_geom::Rect::new(0.0, 0.0, 300.0, 100.0);
     assert!(!Renderer::new().render_region_inks(doc, region, 1.0, &RenderOptions::default()).is_empty());
     let out = type_objects(doc).into_iter().find(|t| t.plain_text() == "Out of view 2").unwrap();
     let _frame = KeptLayoutsFrame::begin();

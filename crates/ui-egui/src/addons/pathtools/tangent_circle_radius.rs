@@ -16,7 +16,7 @@ use vectorcraft_tools::addons::tangent_circle;
 
 use crate::VectorcraftApp;
 use crate::canvas::rulers::general_lengths;
-use crate::dialogs::host::{HeldOptions, open_held_with};
+use crate::dialogs::host::{HeldOptions, PreviewsOn as _, open_held_with, preview_canvas};
 use crate::dialogs::preview::LivePreview;
 
 /// The dialog's kind.
@@ -64,9 +64,10 @@ pub(crate) fn open(app: &mut VectorcraftApp, p: &Value) {
     let lengths = general_lengths(app);
     let fields = DialogFields::from_pairs([("radius", FieldValue::Number(radius))]);
     // The field has no bounds: a radius typed outside the tool's range is kept as typed and shows [`RADIUS_RANGE`].
+    let canvas = preview_canvas(app);
     let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |fields| {
         let rows = vec![Param::number("radius", tl!("Radius:"), radius, 1.0, 2).length(lengths)];
-        ParamDialog::new(KIND, tl!("Tangent Circle"), rows).values(Bind::bound(fields)).previews(true)
+        ParamDialog::new(KIND, tl!("Tangent Circle"), rows).values(Bind::bound(fields)).previews_on(true, canvas)
     });
     let cancel: Box<dyn FnOnce(&mut VectorcraftApp)> = Box::new(|app| {
         if let Some(mut open) = app.addon_dialogs.tangent_radius.take() {

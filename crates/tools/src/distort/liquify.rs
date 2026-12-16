@@ -15,9 +15,10 @@
 //! displacement field weighted by a smooth falloff `(1 − r²)²` inside the (elliptical, rotated)
 //! brush. Noise for Scallop/Crystallize/Wrinkle is a hash of the dab and anchor indices.
 
+use craft_geom::kurbo::{CubicBez, ParamCurve, ParamCurveArclen};
+use craft_geom::{Affine, Anchor, AnchorKind, PathData, Point, Rect, SubPath, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_geom::kurbo::ParamCurveArclen;
-use vectorcraft_geom::{Anchor, AnchorKind, PathData, Point, Rect, SubPath, Vec2};
+use vectorcraft_doc::NodeId;
 
 use super::ellipse_path;
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
@@ -372,44 +373,147 @@ fn noise(a: u64, b: u64, c: u64) -> f64 {
 
 const MAX_ANCHORS: usize = 20_000;
 
-/// Split the segments of `sp` that the brush at `c` touches until they are at most `spacing` long.
-/// Straight segments become curves first so the deformation stays smooth.
-fn subdivide(sp: &mut SubPath, prm: &LiquifyParams, c: Point, spacing: f64) {
+/// The line interval inside the unit brush circle, measured in line parameter.
+fn line_interval(a: Point, b: Point) -> Option<(f64, f64)> {
+    let direction = b - a;
+    let length_sq = direction.hypot2();
+    if !length_sq.is_finite() {
+        return None;
+    }
+    if length_sq == 0.0 {
+        return (a.to_vec2().hypot2() < 1.0).then_some((0.0, 1.0));
+    }
+    let center = -a.to_vec2().dot(direction) / length_sq;
+    let reach_sq = (1.0 - (a + direction * center).to_vec2().hypot2()) / length_sq;
+    if reach_sq <= 0.0 {
+        return None;
+    }
+    let reach = reach_sq.sqrt();
+    let (start, end) = ((center - reach).max(0.0), (center + reach).min(1.0));
+    (start < end).then_some((start, end))
+}
+
+/// The Bernstein coefficients of the cubic's squared distance from the brush center minus one.
+/// Multiplying Bernstein bases of degree three gives bases of degree six.
+fn brush_distance(cub: CubicBez) -> [f64; 7] {
+    const CUBIC: [f64; 4] = [1.0, 3.0, 3.0, 1.0];
+    const SQUARED: [f64; 7] = [1.0, 6.0, 15.0, 20.0, 15.0, 6.0, 1.0];
+    let control = [cub.p0.to_vec2(), cub.p1.to_vec2(), cub.p2.to_vec2(), cub.p3.to_vec2()];
+    let mut distance = [0.0; 7];
+    for (i, a) in control.iter().enumerate() {
+        for (j, b) in control.iter().enumerate() {
+            distance[i + j] += CUBIC[i] * CUBIC[j] * (a.dot(*b) - 1.0) / SQUARED[i + j];
+        }
+    }
+    distance
+}
+
+/// Clip in parameter space. A uniformly signed coefficient row is entirely inside or outside.
+/// Mixed rows use up sign changes at crossings, so an earlier grazing interval cannot starve a
+/// later crossing. Limit the refinement depth for roots near floating-point precision.
+fn curve_intervals(mut distance: [f64; 7], start: f64, end: f64, depth: u8, out: &mut Vec<(f64, f64)>) {
+    if distance.iter().all(|d| *d >= 0.0) {
+        return;
+    }
+    if distance.iter().all(|d| *d <= 0.0) {
+        if let Some((_, last)) = out.last_mut().filter(|(_, last)| *last == start) {
+            *last = end;
+        } else {
+            out.push((start, end));
+        }
+        return;
+    }
+    if depth == 24 {
+        return;
+    }
+    let mut left = [0.0; 7];
+    let mut right = [0.0; 7];
+    left[0] = distance[0];
+    right[6] = distance[6];
+    for row in 1..=6 {
+        for col in 0..=6 - row {
+            distance[col] = distance[col] * 0.5 + distance[col + 1] * 0.5;
+        }
+        left[row] = distance[0];
+        right[6 - row] = distance[6 - row];
+    }
+    let mid = (start + end) * 0.5;
+    curve_intervals(left, start, mid, depth + 1, out);
+    curve_intervals(right, mid, end, depth + 1, out);
+}
+
+/// Split the portions of the path inside the brush and return the segments to leave in place.
+/// A segment's handles may enter the brush even when its curve does not.
+fn subdivide(sp: &mut SubPath, from: &mut Vec<Option<usize>>, prm: &LiquifyParams, c: Point, spacing: f64) -> Vec<usize> {
     let bb = prm.brush_bounds(c);
+    let (rx, ry) = prm.radii();
+    let normalize = Affine::scale_non_uniform(rx.recip(), ry.recip()) * Affine::rotate(-prm.angle.to_radians());
+    let mut intervals = Vec::new();
+    let mut outside = Vec::new();
     let mut seg = 0;
     while seg < sp.segment_count() {
-        if sp.anchors.len() >= MAX_ANCHORS {
-            return;
-        }
-        let cub = sp.segment(seg);
-        let sb = vectorcraft_geom::kurbo::ParamCurveExtrema::bounding_box(&cub);
-        let touched = sb.intersect(bb).area() > 0.0 || (sb.width() == 0.0 || sb.height() == 0.0) && sb.inflate(1e-6, 1e-6).intersect(bb).area() > 0.0;
-        if !touched || !(0..=8).any(|i| prm.falloff(c, vectorcraft_geom::kurbo::ParamCurve::eval(&cub, i as f64 / 8.0)) > 0.0) {
+        let mut cub = sp.segment(seg);
+        let straight = sp.segment_is_line(seg);
+        let hull = [cub.p1, cub.p2, cub.p3].iter().fold(Rect::from_points(cub.p0, cub.p0), |b, p| b.union_pt(*p));
+        let length_bound = cub.p0.distance(cub.p1) + cub.p1.distance(cub.p2) + cub.p2.distance(cub.p3);
+        if !length_bound.is_finite() || hull.x0 > bb.x1 || hull.x1 < bb.x0 || hull.y0 > bb.y1 || hull.y1 < bb.y0 {
             seg += 1;
             continue;
         }
-        let len = cub.arclen(1e-3);
-        // (No more pieces than the anchors left under the ceiling.)
-        let k = ((len / spacing).ceil() as usize).min(MAX_ANCHORS.saturating_sub(sp.anchors.len()) + 1);
-        if k <= 1 {
+        let local = |p: Point| normalize * (Point::ZERO + (p - c));
+        if length_bound <= spacing && [cub.p0, cub.p1, cub.p2, cub.p3].iter().all(|p| local(*p).to_vec2().hypot2() <= 1.0) {
             seg += 1;
             continue;
         }
-        let n = sp.anchors.len();
-        if sp.segment_is_line(seg) {
-            let (i0, i1) = (seg % n, (seg + 1) % n);
-            let (a, b) = (sp.anchors[i0].p, sp.anchors[i1].p);
-            sp.anchors[i0].h_out = a.lerp(b, 1.0 / 3.0);
-            sp.anchors[i1].h_in = a.lerp(b, 2.0 / 3.0);
+        intervals.clear();
+        if straight {
+            intervals.extend(line_interval(local(cub.p0), local(cub.p3)));
+            cub.p1 = cub.p0.lerp(cub.p3, 1.0 / 3.0);
+            cub.p2 = cub.p0.lerp(cub.p3, 2.0 / 3.0);
+        } else {
+            let local = CubicBez::new(local(cub.p0), local(cub.p1), local(cub.p2), local(cub.p3));
+            let distance = brush_distance(local);
+            if distance.iter().all(|d| d.is_finite()) {
+                curve_intervals(distance, 0.0, 1.0, 0, &mut intervals);
+            }
         }
-        // Split into k equal-parameter pieces: split at 1/k, then 1/(k-1) of the rest, ...
+        let mut last = 0.0;
+        let mut covered_to = 0.0;
         let mut cur = seg;
-        for j in 0..k - 1 {
-            let t = 1.0 / (k - j) as f64;
-            cur = sp.insert_anchor(cur, t);
+        for &(start, end) in &intervals {
+            let boundaries = usize::from(start > last) + usize::from(end < 1.0);
+            let available = MAX_ANCHORS.saturating_sub(sp.anchors.len());
+            let Some(interior) = available.checked_sub(boundaries) else { continue };
+            covered_to = end;
+            let partial = start > 0.0 || end < 1.0;
+            let length = cub.subsegment(start..end).arclen(1e-3);
+            // Reserve the brush entry and exit first, so the last displaced interior
+            // anchor never becomes the endpoint of a segment extending away from the dab.
+            let pieces = ((length / spacing).ceil() as usize).max(if partial { 2 } else { 1 }).min(interior + 1);
+            for j in 0..=pieces {
+                let t = if j == pieces { end } else { start + (end - start) * (j as f64 / pieces as f64) };
+                if t <= last || t >= 1.0 {
+                    continue;
+                }
+                if j == 0 {
+                    outside.push(cur);
+                }
+                if straight && last == 0.0 {
+                    let n = sp.anchors.len();
+                    sp.anchors[seg % n].h_out = cub.p1;
+                    sp.anchors[(seg + 1) % n].h_in = cub.p2;
+                }
+                cur = sp.insert_anchor(cur, (t - last) / (1.0 - last));
+                from.insert(cur.min(from.len()), None);
+                last = t;
+            }
+        }
+        if covered_to < 1.0 {
+            outside.push(cur);
         }
         seg = cur + 1;
     }
+    outside
 }
 
 /// Displace one point (`which`: 0 anchor, 1 in-handle, 2 out-handle).
@@ -454,8 +558,10 @@ fn displace(prm: &LiquifyParams, c: Point, prev: Point, dab: u64, key: u64, q: P
 }
 
 /// Apply one dab to a subpath (after subdivision).
-fn apply_dab(sp: &mut SubPath, prm: &LiquifyParams, c: Point, prev: Point, dab: u64, salt: u64) -> bool {
+fn apply_dab(sp: &mut SubPath, outside: &[usize], prm: &LiquifyParams, c: Point, prev: Point, dab: u64, salt: u64) -> bool {
     let bb = prm.brush_bounds(c);
+    let segments = sp.segment_count();
+    let closed = sp.closed;
     let mut changed = false;
     for (ai, a) in sp.anchors.iter_mut().enumerate() {
         if !bb.contains(a.p) && !bb.contains(a.h_in) && !bb.contains(a.h_out) {
@@ -463,9 +569,15 @@ fn apply_dab(sp: &mut SubPath, prm: &LiquifyParams, c: Point, prev: Point, dab: 
         }
         let key = hash(salt ^ (ai as u64).wrapping_mul(0x9e37_79b9));
         let old = *a;
-        let np = if prm.affect_anchors { displace(prm, c, prev, dab, key, old.p, None, old.p) } else { old.p };
+        let keep_in =
+            ai.checked_sub(1).or_else(|| closed.then(|| segments.saturating_sub(1))).is_some_and(|previous| outside.binary_search(&previous).is_ok());
+        let keep_out = outside.binary_search(&ai).is_ok();
+        let np = if prm.affect_anchors && !keep_in && !keep_out { displace(prm, c, prev, dab, key, old.p, None, old.p) } else { old.p };
         let moved = np - old.p;
-        let handle = |h: Point, affect: bool, k: u64| -> Point {
+        let handle = |h: Point, keep: bool, affect: bool, k: u64| -> Point {
+            if keep {
+                return h;
+            }
             if h.distance(old.p) < 1e-12 {
                 return np;
             }
@@ -477,8 +589,8 @@ fn apply_dab(sp: &mut SubPath, prm: &LiquifyParams, c: Point, prev: Point, dab: 
                 _ => displace(prm, c, prev, dab, key ^ k, h, None, old.p),
             }
         };
-        let hi = handle(old.h_in, prm.affect_in, 1);
-        let ho = handle(old.h_out, prm.affect_out, 2);
+        let hi = handle(old.h_in, keep_in, prm.affect_in, 1);
+        let ho = handle(old.h_out, keep_out, prm.affect_out, 2);
         if np != old.p || hi != old.h_in || ho != old.h_out {
             changed = true;
             *a = Anchor {
@@ -512,8 +624,9 @@ thread_local! {
     static ANCHOR_MOVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Remove anchors lying flat between their neighbours (all control points within `tol` of the chord).
-fn simplify(sp: &mut SubPath, tol: f64, region: Rect) {
+/// Remove anchors lying flat between their neighbours (all control points within `tol` of the
+/// chord), and the entries `from` has for them (one for each anchor of `sp`).
+fn simplify(sp: &mut SubPath, from: &mut Vec<Option<usize>>, tol: f64, region: Rect) {
     if tol <= 0.0 {
         return;
     }
@@ -525,6 +638,8 @@ fn simplify(sp: &mut SubPath, tol: f64, region: Rect) {
     let mut out: Vec<Anchor> = Vec::with_capacity(n);
     let mut src = src.into_iter().peekable();
     out.extend(src.next());
+    let mut origins = std::mem::take(from).into_iter();
+    from.extend(origins.next());
     #[cfg(test)]
     ANCHOR_MOVES.with(|m| m.set(m.get() + out.len()));
     let last = if sp.closed { n } else { n.saturating_sub(1) };
@@ -547,10 +662,12 @@ fn simplify(sp: &mut SubPath, tol: f64, region: Rect) {
             })
             && (k.p - pa.p).dot(pb.p - k.p) > 0.0;
         i += 1;
+        let origin = origins.next();
         if !flat {
             #[cfg(test)]
             ANCHOR_MOVES.with(|m| m.set(m.get() + 1));
             out.push(k);
+            from.extend(origin);
             continue;
         }
         let lab = pa.p.distance(pb.p);
@@ -575,7 +692,7 @@ pub fn apply_stroke(path: &mut PathData, dab_pts: &[Point], prm: &LiquifyParams,
     ps.advance(&dabs, prm);
     match ps.finish(&dabs, None, prm) {
         Some(done) => {
-            *path = done;
+            *path = done.path;
             true
         }
         None => {
@@ -590,17 +707,21 @@ fn touches(sp: &SubPath, bb: Rect) -> bool {
     sp_bounds(sp).is_some_and(|spb| spb.intersect(bb).area() > 0.0 || spb.width() == 0.0 || spb.height() == 0.0)
 }
 
+/// Where each anchor of each subpath of a path under a stroke comes from: its index in that subpath
+/// before the stroke, or `None` for one the stroke added.
+type Origins = Vec<Vec<Option<usize>>>;
+
 /// Apply dab `d` (number `di`, after the dab at `prev`) to every subpath of `path` it reaches.
-fn dab_on(path: &mut PathData, di: usize, d: Dab, prev: Point, prm: &LiquifyParams, salt: u64) -> bool {
+fn dab_on(path: &mut PathData, from: &mut Origins, di: usize, d: Dab, prev: Point, prm: &LiquifyParams, salt: u64) -> bool {
     let prm = LiquifyParams { intensity: d.intensity, ..*prm };
     let (bb, spacing) = (prm.brush_bounds(d.c), prm.detail_spacing());
     let mut changed = false;
-    for (si, sp) in path.subpaths.iter_mut().enumerate() {
+    for (si, (sp, from)) in path.subpaths.iter_mut().zip(from).enumerate() {
         if !touches(sp, bb) {
             continue;
         }
-        subdivide(sp, &prm, d.c, spacing);
-        changed |= apply_dab(sp, &prm, d.c, prev, di as u64, hash(salt ^ (si as u64 + 1).wrapping_mul(0x1234_5678_9abc_def1)));
+        let outside = subdivide(sp, from, &prm, d.c, spacing);
+        changed |= apply_dab(sp, &outside, &prm, d.c, prev, di as u64, hash(salt ^ (si as u64 + 1).wrapping_mul(0x1234_5678_9abc_def1)));
     }
     changed
 }
@@ -610,6 +731,9 @@ fn dab_on(path: &mut PathData, di: usize, d: Dab, prev: Point, prm: &LiquifyPara
 #[derive(Clone, Debug)]
 pub struct PathStroke {
     path: PathData,
+    from: Origins,
+    /// How many anchors each subpath had before the stroke.
+    counts: Vec<usize>,
     /// Decorrelates noise between paths.
     salt: u64,
     /// Dabs applied.
@@ -618,9 +742,20 @@ pub struct PathStroke {
     region: Option<Rect>,
 }
 
+/// What a stroke makes of a path.
+#[derive(Clone, Debug)]
+pub struct Reshaped {
+    pub path: PathData,
+    /// For each anchor of each subpath before the stroke, its index in that subpath after it, or
+    /// `None` for one that Simplify removed.
+    pub to: Vec<Vec<Option<usize>>>,
+}
+
 impl PathStroke {
     pub fn new(path: PathData, salt: u64) -> Self {
-        Self { path, salt, applied: 0, region: None }
+        let counts: Vec<usize> = path.subpaths.iter().map(|sp| sp.anchors.len()).collect();
+        let from = counts.iter().map(|n| (0..*n).map(Some).collect()).collect();
+        Self { path, from, counts, salt, applied: 0, region: None }
     }
 
     /// Apply the stroke's dabs not applied yet.
@@ -628,7 +763,7 @@ impl PathStroke {
         for di in self.applied..dabs.len() {
             let Some(&d) = dabs.get(di) else { break };
             let prev = di.checked_sub(1).and_then(|i| dabs.get(i)).map_or(d.c, |p| p.c);
-            if dab_on(&mut self.path, di, d, prev, prm, self.salt) {
+            if dab_on(&mut self.path, &mut self.from, di, d, prev, prm, self.salt) {
                 let bb = prm.brush_bounds(d.c);
                 self.region = Some(self.region.map_or(bb, |r| r.union(bb)));
             }
@@ -638,26 +773,34 @@ impl PathStroke {
 
     /// The path after the stroke (`dabs`, all applied, then `tail`), simplified; None when
     /// nothing moved.
-    pub fn finish(&self, dabs: &[Dab], tail: Option<Dab>, prm: &LiquifyParams) -> Option<PathData> {
+    pub fn finish(&self, dabs: &[Dab], tail: Option<Dab>, prm: &LiquifyParams) -> Option<Reshaped> {
         let mut region = self.region;
         let mut out = None;
         if let Some(t) = tail.filter(|t| self.path.subpaths.iter().any(|sp| touches(sp, prm.brush_bounds(t.c)))) {
-            let mut p = self.path.clone();
-            if dab_on(&mut p, dabs.len(), t, dabs.last().map_or(t.c, |d| d.c), prm, self.salt) {
+            let (mut p, mut from) = (self.path.clone(), self.from.clone());
+            if dab_on(&mut p, &mut from, dabs.len(), t, dabs.last().map_or(t.c, |d| d.c), prm, self.salt) {
                 let bb = prm.brush_bounds(t.c);
                 region = Some(region.map_or(bb, |r| r.union(bb)));
             }
-            out = Some(p);
+            out = Some((p, from));
         }
         let region = region?;
-        let mut path = out.unwrap_or_else(|| self.path.clone());
+        let (mut path, mut from) = out.unwrap_or_else(|| (self.path.clone(), self.from.clone()));
         let tol = prm.simplify_tolerance();
         if tol > 0.0 {
-            for sp in &mut path.subpaths {
-                simplify(sp, tol, region);
+            for (sp, from) in path.subpaths.iter_mut().zip(&mut from) {
+                simplify(sp, from, tol, region);
             }
         }
-        Some(path)
+        let mut to: Vec<Vec<Option<usize>>> = self.counts.iter().map(|n| vec![None; *n]).collect();
+        for (to, from) in to.iter_mut().zip(&from) {
+            for (now, was) in from.iter().enumerate() {
+                if let Some(slot) = was.and_then(|was| to.get_mut(was)) {
+                    *slot = Some(now);
+                }
+            }
+        }
+        Some(Reshaped { path, to })
     }
 }
 
@@ -711,13 +854,15 @@ impl LiquifyTool {
     }
 
     /// The command + params for the stroke so far (with each sample's pressure while Use Pressure
-    /// Pen is on).
+    /// Pen is on). Only the selected objects inside the isolated object are named; with none of
+    /// them, the command takes its own targets.
     pub fn command(&self, cx: &ToolContext) -> (String, Value) {
         let mut v = self.params.to_json();
         let pressure = self.params.use_pressure;
         v["points"] = Value::Array(self.points.iter().map(|(p, f)| if pressure { json!([p.x, p.y, f]) } else { json!([p.x, p.y]) }).collect());
-        if !cx.selection.is_empty() {
-            v["ids"] = crate::json_ids(&cx.selection.objects);
+        let ids: Vec<NodeId> = cx.selection.objects.iter().copied().filter(|id| crate::in_isolation(cx.doc, cx.isolation, *id)).collect();
+        if !ids.is_empty() {
+            v["ids"] = crate::json_ids(&ids);
         }
         ("object.liquify".into(), v)
     }
@@ -929,7 +1074,7 @@ impl Tool for LiquifyTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vectorcraft_geom::shapes;
+    use craft_geom::shapes;
 
     fn square() -> PathData {
         shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0))
@@ -945,7 +1090,9 @@ mod tests {
         let mut open = SubPath::polyline(&pts, false);
         FLAT_CHECKS.with(|n| n.set(0));
         ANCHOR_MOVES.with(|m| m.set(0));
-        simplify(&mut open, 0.5, Rect::new(-1.0, -1.0, 1e6, 1.0));
+        let mut from: Vec<Option<usize>> = (0..pts.len()).map(Some).collect();
+        simplify(&mut open, &mut from, 0.5, Rect::new(-1.0, -1.0, 1e6, 1.0));
+        assert_eq!(from, [Some(0), Some(19_999)]);
         // Each anchor is measured once against the chord between its kept neighbors (its point,
         // its handles and theirs), and moved at most once.
         let (checks, moves) = (FLAT_CHECKS.with(|n| n.get()), ANCHOR_MOVES.with(|m| m.get()));
@@ -955,7 +1102,9 @@ mod tests {
         // A closed square with a flat midpoint on each side keeps its four corners.
         let ring = [(0.0, 0.0), (5.0, 0.0), (10.0, 0.0), (10.0, 5.0), (10.0, 10.0), (5.0, 10.0), (0.0, 10.0), (0.0, 5.0)];
         let mut closed = SubPath::polyline(&ring.map(|(x, y)| Point::new(x, y)), true);
-        simplify(&mut closed, 0.5, Rect::new(-1.0, -1.0, 11.0, 11.0));
+        let mut from: Vec<Option<usize>> = (0..ring.len()).map(Some).collect();
+        simplify(&mut closed, &mut from, 0.5, Rect::new(-1.0, -1.0, 11.0, 11.0));
+        assert_eq!(from, [Some(0), Some(2), Some(4), Some(6)]);
         assert_eq!(closed.anchors.iter().map(|a| (a.p.x, a.p.y)).collect::<Vec<_>>(), [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]);
     }
 
@@ -978,6 +1127,72 @@ mod tests {
         assert!(d.len() <= MAX_DABS + 1, "{} dabs", d.len());
         let d = dabs(&[Point::new(0.0, 0.0), Point::new(f64::MAX, f64::MAX)], 1.0);
         assert!(d.len() <= MAX_DABS + 1, "{} dabs", d.len());
+    }
+
+    #[test]
+    fn crystallize_preserves_the_brush_exit_with_three_anchor_slots_left() {
+        let points: Vec<_> =
+            std::iter::once(Point::new(-1000.0, 2.0)).chain((0..MAX_ANCHORS - 4).map(|i| Point::new(1000.0 + i as f64, 2.0))).collect();
+        let mut path = PathData { subpaths: vec![SubPath::polyline(&points, false)] };
+        let brush = LiquifyParams { width: 20.0, height: 20.0, ..prm(LiquifyKind::Crystallize) };
+        assert!(apply_stroke(&mut path, &[Point::ZERO], &brush, 41));
+        let line = &path.subpaths[0];
+        assert_eq!(line.anchors.len(), MAX_ANCHORS);
+        assert!(line.anchors[2].p.y > 2.0, "the available interior anchor moves");
+        let outside = line.segment(3);
+        assert!((9.0..10.0).contains(&outside.p0.x), "{outside:?}");
+        assert_eq!(outside.p3, Point::new(1000.0, 2.0));
+        let control_offset = (outside.p0.y - 2.0).abs().max((outside.p1.y - 2.0).abs()).max((outside.p2.y - 2.0).abs());
+        assert!(control_offset < 1e-9, "{outside:?}");
+    }
+
+    #[test]
+    fn crystallize_preserves_an_outside_curve_whose_handle_reaches_into_the_brush() {
+        let curve = CubicBez::new(Point::new(-180.0, -20.0), Point::new(100.0, 20.0), Point::new(-20.0, -20.0), Point::new(20.0, 20.0));
+        let mut sp = SubPath::polyline(&[curve.p0, curve.p3], false);
+        sp.anchors[0].h_out = curve.p1;
+        sp.anchors[1].h_in = curve.p2;
+        let mut path = PathData::single(sp);
+        let brush = LiquifyParams { width: 20.0, height: 20.0, ..prm(LiquifyKind::Crystallize) };
+        assert!(apply_stroke(&mut path, &[Point::ZERO], &brush, 41));
+        let sp = &path.subpaths[0];
+        let tail = sp.segment(sp.segment_count() - 1);
+        let expected = curve.subsegment(0.5..1.0);
+        let close = |a: Point, b: Point| a.distance(b) < 1e-4;
+        assert!(close(tail.p0, expected.p0) && close(tail.p1, expected.p1) && close(tail.p2, expected.p2) && close(tail.p3, expected.p3), "{tail:?}");
+    }
+
+    #[test]
+    fn a_graze_does_not_hide_a_later_brush_crossing() {
+        let rotate = Affine::rotate(std::f64::consts::FRAC_PI_4);
+        let brush_curve = CubicBez::new(
+            rotate * Point::new(1.0, 0.0),
+            rotate * Point::new(1.0, 1.0 / 3.0),
+            rotate * Point::new(11.0 / 12.0, 2.0 / 3.0),
+            rotate * Point::new(-0.25, 1.0),
+        );
+        let mut intervals = Vec::new();
+        curve_intervals(brush_distance(brush_curve), 0.0, 1.0, 0, &mut intervals);
+        assert_eq!(intervals.len(), 1, "{intervals:?}");
+        let (start, end) = intervals[0];
+        assert!((0.25..0.27).contains(&start) && (0.98..0.99).contains(&end), "{start}..{end}");
+    }
+
+    #[test]
+    fn crystallize_subdivides_each_brush_crossing_without_splitting_the_gaps() {
+        let mut path = SubPath::polyline(&[Point::new(-120.0, 0.0), Point::new(120.0, 0.0)], false);
+        path.anchors[0].h_out = Point::new(250.0, 0.0);
+        path.anchors[1].h_in = Point::new(-250.0, 0.0);
+        let prm = LiquifyParams { width: 20.0, height: 20.0, ..prm(LiquifyKind::Crystallize) };
+        let mut origins = vec![Some(0), Some(1)];
+        subdivide(&mut path, &mut origins, &prm, Point::ZERO, prm.detail_spacing());
+        assert_eq!(origins.len(), path.anchors.len());
+        assert_eq!((origins.first(), origins.last()), (Some(&Some(0)), Some(&Some(1))));
+        let added: Vec<_> = path.anchors.iter().skip(1).take(path.anchors.len() - 2).collect();
+        assert!(added.len() >= 9, "{} new anchors across three crossings", added.len());
+        assert!(added.iter().all(|anchor| anchor.p.x.abs() <= 10.0 + 1e-6), "{added:?}");
+        let turns = added.windows(2).filter(|pair| pair[0].p.x > 9.0 && pair[1].p.x > 9.0 || pair[0].p.x < -9.0 && pair[1].p.x < -9.0).count();
+        assert_eq!(turns, 2, "the cubic leaves the brush between crossings");
     }
 
     #[test]

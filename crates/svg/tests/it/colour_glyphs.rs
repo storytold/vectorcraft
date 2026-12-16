@@ -1,9 +1,10 @@
 //! Colour bitmap glyphs (emoji): outlined text writes their images; live text leaves them to the
 //! viewer, and embedded fonts don't carry them.
 
+use craft_geom::{Affine, Point};
 use skrifa::raw::TableProvider;
+use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{CharStyle, Document, Node, NodeKind, TextObject};
-use vectorcraft_geom::Point;
 use vectorcraft_svg::{ExportOptions, export_full};
 use vectorcraft_testkit::format::base64_decode;
 use vectorcraft_text::test_fonts::{COLOUR_CHAR, colour_bitmap_family, colour_bitmap_font};
@@ -27,6 +28,27 @@ fn outlined_text_writes_bitmap_glyphs_as_images() {
     assert_eq!(svg.matches("<image ").count(), 1, "{svg}");
     assert!(svg.contains("width=\"16\" height=\"16\"") && svg.contains("xlink:href=\"data:image/png;base64,"), "{svg}");
     assert!(svg.contains("<path"), "the other glyph is an outline");
+}
+
+#[test]
+fn scaled_stroked_type_keeps_its_bitmap_glyph_transform() {
+    for (size, scale) in [(19.37, 0.0001), (0.014, 1000.0)] {
+        let mut d = doc();
+        let id = d.layers[0].editing_children()[0].id;
+        let NodeKind::Text(type_object) = &mut d.node_mut(id).unwrap().kind else { panic!("expected text") };
+        type_object.xf *= Affine::scale(scale);
+        type_object.runs[0].style.size = size;
+        type_object.runs[0].style.stroke = Paint::solid(Color::BLACK);
+        type_object.runs[0].style.stroke_width = size * 0.1;
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), type_object);
+        let (_, image_xf) = layout.glyphs.iter().find_map(|glyph| glyph.placed_image()).expect("a bitmap glyph");
+        let expected = (type_object.xf * image_xf).as_coeffs();
+        let svg = export_full(&d, &ExportOptions { outline_text: true, ..Default::default() }, None).svg;
+        let image = svg.split("<image ").nth(1).unwrap().split('>').next().unwrap();
+        let xf = image.split("transform=\"matrix(").nth(1).unwrap().split(')').next().unwrap();
+        let actual: Vec<_> = xf.split_whitespace().map(|value| value.parse::<f64>().unwrap()).collect();
+        assert_eq!(actual.as_slice(), expected.as_slice(), "{scale}: {image}");
+    }
 }
 
 #[test]
@@ -88,7 +110,20 @@ fn outlined_colour_glyphs_stay_under_their_runs_paint() {
     let outlined = ExportOptions { outline_text: true, ..Default::default() };
     let svg = export_full(&doc(), &outlined, None).svg;
     assert!(svg.find("<image ").unwrap() < svg.find("<path").unwrap(), "the emoji, then the run: {svg}");
-    let svg = export_full(&colr_doc(false, format!("{COLOUR_CHAR}F")), &outlined, None).svg;
+    let mut d = colr_doc(false, format!("{COLOUR_CHAR}F"));
+    let id = d.layers[0].editing_children()[0].id;
+    let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("expected text") };
+    t.xf *= Affine::scale_non_uniform(2.0, 1.0);
+    let svg = export_full(&d, &outlined, None).svg;
     let first = &svg[svg.find("<path").unwrap()..];
-    assert!(first[..first.find('>').unwrap()].contains("f00"), "the red layer first: {svg}");
+    let first = &first[..=first.find('>').unwrap()];
+    assert!(first.contains("f00"), "the red layer first: {svg}");
+
+    let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("expected text") };
+    t.runs[0].style.stroke = Paint::solid(Color::BLACK);
+    t.runs[0].style.stroke_width = 1.0;
+    let stroked = export_full(&d, &outlined, None).svg;
+    let art = stroked.find("<path").unwrap();
+    assert!(stroked[art..].starts_with(first), "{stroked}");
+    assert!(art < stroked.find("<g transform=\"matrix(").unwrap(), "{stroked}");
 }

@@ -113,7 +113,7 @@ impl Document {
 mod tests {
     use std::sync::Arc;
 
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
 
     use super::*;
     use crate::{ImageBlob, NodeId};

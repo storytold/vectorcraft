@@ -3,11 +3,11 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Gradient, GradientPaint, Paint};
 use vectorcraft_doc::live::EnvelopeOptions;
 use vectorcraft_doc::{AppearanceItem, Node, NodeKind, PatternDef, Symbol};
-use vectorcraft_geom::{Affine, Point, Rect, shapes};
 use vectorcraft_render::effects;
 
 use crate::*;

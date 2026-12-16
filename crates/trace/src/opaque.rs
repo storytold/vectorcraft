@@ -1,7 +1,7 @@
 //! The outline of an image's opaque area: what Outline Object on an image's own fill or stroke
 //! follows.
 
-use vectorcraft_geom::{Affine, PathData};
+use craft_geom::{Affine, PathData};
 
 use crate::raster::{MAX_PIXELS, fit_size, gif_first_frame_pixels, trace_header};
 use crate::{Mode, Raster, TraceError, TraceParams, trace_within};

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use vectorcraft_geom::{PathData, shapes};
+use craft_geom::{PathData, shapes};
 
 use super::{TextKind, TextObject, WrapShape};
 use crate::{Document, Node, NodeId, NodeKind};
@@ -11,6 +11,8 @@ use crate::{Document, Node, NodeId, NodeKind};
 thread_local! {
     /// How many wrap outlines [`each_text`] has made on this thread (for tests).
     pub(super) static OUTLINES_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many wrap shapes [`shapes_of`] has copied into text space on this thread (for tests).
+    pub(super) static SHAPES_COPIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Outline of a wrap object in document coordinates: its paths, or its bounds for other art.
@@ -167,6 +169,8 @@ fn shapes_of(t: &TextObject, above: &[(&Node, WrapShape)]) -> Vec<WrapShape> {
         .iter()
         .rev()
         .map(|(_, s)| {
+            #[cfg(test)]
+            SHAPES_COPIED.with(|c| c.set(c.get() + 1));
             let mut path = s.path.clone();
             path.transform(inv);
             WrapShape { path, wrap: s.wrap }
@@ -184,6 +188,18 @@ pub fn wrap_sources<'a>(doc: &'a Document, mut f: impl FnMut(&'a Node, Vec<&'a N
                 && !above.is_empty()
             {
                 f(n, above.iter().rev().map(|(s, _)| *s).collect(), shapes_of(t, above));
+            }
+        });
+    }
+}
+
+/// [`wrap_sources`] without the shapes: each area text object that gets wrap shapes, with the wrap
+/// objects whose outlines make them, bottom first. No shape is copied into text space.
+pub fn wrap_source_objects<'a>(doc: &'a Document, mut f: impl FnMut(&'a Node, Vec<&'a Node>)) {
+    for layer in &doc.layers {
+        each_text(layer, |n, above| {
+            if matches!(n.kind, NodeKind::Text(_)) && !above.is_empty() {
+                f(n, above.iter().rev().map(|(s, _)| *s).collect());
             }
         });
     }

@@ -31,7 +31,7 @@ impl FontDb {
     /// is dated by the file the link leads to. Fonts loaded from bytes and the bundled fonts are
     /// never listed. Empty on wasm, which has no installed fonts.
     pub fn recently_added(&self, now: SystemTime) -> RecentlyAdded {
-        let faces = self.catalog.faces();
+        let faces = self.catalog().faces();
         // Each file's creation time once for all its faces (a collection or a variable font's
         // named instances share one).
         let mut created: HashMap<&Path, Option<SystemTime>> = HashMap::new();

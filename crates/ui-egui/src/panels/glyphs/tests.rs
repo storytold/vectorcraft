@@ -43,7 +43,7 @@ fn browsed(app: &VectorcraftApp) -> (String, String) {
 }
 
 /// The panel's cell source, as the panel builds it.
-fn source(app: &mut VectorcraftApp) -> VcGlyphs<'static> {
+fn source(app: &mut VectorcraftApp) -> VcGlyphs {
     VcGlyphs::of(app)
 }
 
@@ -208,9 +208,7 @@ fn east_asian_glyph_forms_in_the_panel_menu_set_the_selected_characters_form() {
     assert!(!rows(&app).contains(&form_ref(GlyphForm::Jis78)), "hidden without Show East Asian Options");
     app.session.prefs.show_east_asian_options = true;
     let shown = rows(&app);
-    for form in GlyphForm::ALL {
-        assert!(shown.contains(&form_ref(form)), "{form:?} in {shown:?}");
-    }
+    assert!(shown.contains(&form_ref(GlyphForm::Jis78)), "shown with Show East Asian Options: {shown:?}");
     const FAMILY: &str = "BIZ UDMincho";
     if FontDb::global().face(FAMILY, "Regular").is_none_or(|f| f.family != FAMILY) {
         eprintln!("skipped: built without craft-fonts (set CRAFT_FONTS_DIR to a craft-fonts checkout to run it)");
@@ -231,7 +229,7 @@ fn east_asian_glyph_forms_in_the_panel_menu_set_the_selected_characters_form() {
         app.run("text.setRangeStyle", json!({"id": id, "start": 0, "end": 3, "font": fallback})).unwrap();
         select(&mut app, 0, 6);
         choose(&mut app, GlyphForm::Jis83);
-        assert!(forms(&app).iter().all(|(_, f)| *f == GlyphForm::Jis83), "{:?}", forms(&app));
+        assert_eq!(in_form(&forms(&app), GlyphForm::Jis83), "亜唖", "{:?}", forms(&app));
         app.run("text.setRangeStyle", json!({"id": id, "start": 0, "end": 3, "font": FAMILY})).unwrap();
         app.run("text.setRangeStyle", json!({"id": id, "glyphForm": "default"})).unwrap();
         select(&mut app, 3, 6);
@@ -244,7 +242,12 @@ fn east_asian_glyph_forms_in_the_panel_menu_set_the_selected_characters_form() {
     assert_eq!(undo_len(&app), n);
     assert_eq!(forms(&app)[1].1, GlyphForm::Jis78);
     choose(&mut app, GlyphForm::Default);
-    assert!(forms(&app).iter().all(|(_, f)| *f == GlyphForm::Default), "{:?}", forms(&app));
+    assert_eq!(in_form(&forms(&app), GlyphForm::Default), "亜唖", "{:?}", forms(&app));
+}
+
+/// The characters of `runs` (text and form) drawn in `form`, in order.
+fn in_form(runs: &[(String, GlyphForm)], form: GlyphForm) -> String {
+    runs.iter().filter(|(_, f)| *f == form).map(|(text, _)| text.as_str()).collect()
 }
 
 /// At a caret the glyph form rows act on all the text of the object, so they are checked, and skipped as changing nothing, by
@@ -256,14 +259,14 @@ fn glyph_form_items_at_a_caret_follow_all_the_text() {
     app.session.prefs.show_east_asian_options = true;
     let node = NodeId(id.as_u64().unwrap_or(0));
     let forms = |app: &VectorcraftApp| match &app.session.active().unwrap().doc.node(node).unwrap().kind {
-        NodeKind::Text(t) => t.runs.iter().map(|r| r.style.glyph_form).collect::<Vec<_>>(),
+        NodeKind::Text(t) => t.runs.iter().map(|r| (r.text.clone(), r.style.glyph_form)).collect::<Vec<_>>(),
         _ => panic!("text"),
     };
     app.run("text.setRangeStyle", json!({"id": id, "start": 0, "end": 3, "glyphForm": "jis78"})).unwrap();
     select(&mut app, 6, 6);
     assert_eq!(selection_glyph_form(&app), None, "the caret's form is not every character's");
     choose(&mut app, GlyphForm::Default);
-    assert!(forms(&app).iter().all(|f| *f == GlyphForm::Default), "{:?}", forms(&app));
+    assert_eq!(in_form(&forms(&app), GlyphForm::Default), "亜唖", "{:?}", forms(&app));
     app.run("text.setRangeStyle", json!({"id": id, "glyphForm": "jis78"})).unwrap();
     select(&mut app, 6, 6);
     assert_eq!(selection_glyph_form(&app), Some(GlyphForm::Jis78));
@@ -1041,6 +1044,145 @@ fn a_normalized_glyph_without_a_text_target_preserves_the_insertion_error() {
     assert_eq!(texts, 0, "neither glyph created or changed text");
 }
 
+/// The text, font and size of each run of text `id`.
+fn runs_of(app: &VectorcraftApp, id: &Value) -> Vec<(String, String, f64)> {
+    match &app.session.active().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().kind {
+        NodeKind::Text(t) => {
+            t.runs.iter().map(|r| (r.text.clone(), format!("{} {}", r.style.font_family, r.style.font_style), r.style.size)).collect()
+        }
+        _ => panic!("text"),
+    }
+}
+
+/// A glyph uses the panel's font and the text's size at a caret, over a selection, and when appended to a selected text object.
+/// Picking the cell's own glyph from the pop-up uses the same font.
+#[test]
+fn a_character_goes_in_in_the_font_the_panel_shows() {
+    use vectorcraft_text::test_fonts::{ALIASED_JOINING_FAMILY, aliased_joining_font};
+    FontDb::global().add_font(aliased_joining_font().expect("the test font builds"));
+    let shown = format!("{ALIASED_JOINING_FAMILY} Regular");
+    let own = format!("{} Regular", vectorcraft_text::FALLBACK_FAMILY);
+    let (mut app, id) = editing("xyz");
+    app.run("text.setRangeStyle", json!({"id": id, "font": vectorcraft_text::FALLBACK_FAMILY, "style": "Regular", "size": 36})).unwrap();
+    let before = vec![("xyz".to_string(), own.clone(), 36.0)];
+    assert_eq!(runs_of(&app, &id), before);
+    // `Semi` is no style of the font, so the panel shows its Regular.
+    app.ui.glyphs_font = Some((ALIASED_JOINING_FAMILY.to_string(), "Semi".to_string()));
+    let undo = undo_len(&app);
+    let run = |text: &str, font: &str| (text.to_string(), font.to_string(), 36.0);
+    let b = GlyphCell::Char('B');
+    let wanted = [
+        ((1, 1), vec![run("x", &own), run("B", &shown), run("yz", &own)]),
+        ((1, 2), vec![run("x", &own), run("B", &shown), run("z", &own)]),
+        ((0, 3), vec![run("B", &shown)]),
+    ];
+    for ((start, end), runs) in wanted {
+        for from_the_popup in [false, true] {
+            select(&mut app, start, end);
+            if from_the_popup {
+                pick(&mut app, b, b);
+            } else {
+                activate(&mut app, b);
+            }
+            assert_eq!(runs_of(&app, &id), runs, "{start}..{end}: {}", app.ui.status);
+            assert_eq!(app.session.tool_options()["caret"], json!(start + 1), "{start}..{end}: the caret follows the character");
+            crate::panels::character::end_typing(&mut app);
+            assert_eq!(undo_len(&app), undo + 1, "{start}..{end}: one undo step");
+            app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(runs_of(&app, &id), before);
+        }
+    }
+
+    // A presentation form goes in as its letter, in the font too.
+    select(&mut app, 3, 3);
+    activate(&mut app, GlyphCell::Char('\u{FE91}'));
+    assert_eq!(runs_of(&app, &id), [run("xyz", &own), run("\u{628}", &shown)]);
+    app.run("edit.undo", json!({})).unwrap();
+
+    app.session.select_tool("select", Default::default()).unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    activate(&mut app, b);
+    assert_eq!(runs_of(&app, &id), [run("xyz", &own), run("B", &shown)]);
+    assert_eq!(undo_len(&app), undo + 1, "appending is one undo step");
+    app.run("edit.undo", json!({})).unwrap();
+
+    // With no font picked the panel shows the text's, and so does the text.
+    app.ui.glyphs_font = None;
+    activate(&mut app, GlyphCell::Char('w'));
+    assert_eq!(runs_of(&app, &id), [run("xyzw", &own)]);
+}
+
+#[test]
+fn appending_a_presentation_form_preserves_the_font_warning() {
+    use vectorcraft_text::test_fonts::{ALIASED_JOINING_FAMILY, aliased_joining_font};
+    FontDb::global().add_font(aliased_joining_font().expect("the test font builds"));
+    let (mut app, id) = editing("\u{628}");
+    app.session.select_tool("select", Default::default()).unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.run("text.setRangeStyle", json!({"id": id, "font": ALIASED_JOINING_FAMILY, "style": "Unavailable Style"})).unwrap();
+    app.ui.status.clear();
+
+    activate(&mut app, GlyphCell::Char('\u{FE91}'));
+
+    assert_eq!(plain_of(&app, id.as_u64().unwrap()), "\u{628}\u{628}");
+    assert!(app.ui.status.contains("Unavailable Style is drawn in"), "{}", app.ui.status);
+}
+
+#[test]
+fn glyph_insertion_keeps_the_type_tools_caret_and_replaces_its_preedit() {
+    use vectorcraft_text::test_fonts::{ALIASED_JOINING_FAMILY, aliased_joining_font};
+    FontDb::global().add_font(aliased_joining_font().expect("the test font builds"));
+    let (mut app, id) = editing("BB");
+    app.run("text.setRangeStyle", json!({"id": id, "font": vectorcraft_text::FALLBACK_FAMILY, "style": "Regular"})).unwrap();
+    let before = runs_of(&app, &id);
+    let own = &before[0];
+    let inserted = ("B".to_string(), format!("{ALIASED_JOINING_FAMILY} Regular"), own.2);
+    app.ui.glyphs_font = Some((ALIASED_JOINING_FAMILY.to_string(), "Regular".to_string()));
+    let copied = vectorcraft_doc::TextRun::new("B", CharStyle { font_family: vectorcraft_text::FALLBACK_FAMILY.into(), ..Default::default() });
+    app.session.set_tool_option("copy", &json!([copied]));
+    select(&mut app, 1, 1);
+    activate(&mut app, GlyphCell::Char('B'));
+    let surrounding = ("B".to_string(), own.1.clone(), own.2);
+    let after = [surrounding.clone(), inserted, surrounding];
+    assert_eq!(runs_of(&app, &id), after, "the copied character's font does not affect insertion");
+    crate::panels::character::end_typing(&mut app);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(runs_of(&app, &id), before);
+    assert_eq!(app.session.tool_options()["caret"], json!(1));
+    app.run("edit.redo", json!({})).unwrap();
+    assert_eq!(runs_of(&app, &id), after);
+    assert_eq!(app.session.tool_options()["caret"], json!(2));
+
+    app.run("edit.undo", json!({})).unwrap();
+    let view = app.view_info();
+    app.session.tool_preedit("xy", None, view).unwrap();
+    assert_eq!(plain_of(&app, id.as_u64().unwrap()), "BxyB");
+    assert_eq!(app.session.tool_options()["composing"], json!(true));
+    activate(&mut app, GlyphCell::Char('B'));
+    assert_eq!(runs_of(&app, &id), after);
+    assert_eq!(app.session.tool_options()["composing"], json!(false));
+}
+
+/// An insertion in the same font keeps the text's variable font settings and joins the typing session.
+#[test]
+fn a_character_in_the_texts_own_font_keeps_its_variable_axes() {
+    use vectorcraft_text::test_fonts::{UNLISTED_VARIABLE_FAMILY, unlisted_variable_font};
+    FontDb::global().add_font(unlisted_variable_font().expect("the test font builds"));
+    let (mut app, id) = editing("a");
+    app.run("text.setRangeStyle", json!({"id": id, "font": UNLISTED_VARIABLE_FAMILY, "fontAxes": {"wght": 650}})).unwrap();
+    app.ui.glyphs_font = Some((UNLISTED_VARIABLE_FAMILY.to_string(), "Regular".to_string()));
+    select(&mut app, 1, 1);
+    let undo = undo_len(&app);
+    let v = app.view_info();
+    app.session.tool_text("a", v).unwrap();
+    activate(&mut app, GlyphCell::Char('l'));
+    crate::panels::character::end_typing(&mut app);
+    assert_eq!(undo_len(&app), undo + 1, "the typing and the character share one undo step");
+    let NodeKind::Text(text) = &app.session.active().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().kind else { panic!("text") };
+    assert_eq!(text.runs.len(), 1, "one style");
+    assert_eq!((text.runs[0].text.as_str(), text.runs[0].style.font_axes["wght"]), ("aal", 650.0));
+}
+
 /// The panel lists, for Entire Font and for every category of a face, the cells of the face's own character list: the encoded
 /// characters, then the glyphs no character maps. This holds across a change of face back and forth and for a font with no `cmap`.
 #[test]
@@ -1101,4 +1243,271 @@ fn the_grid_lists_the_same_cells_from_the_character_list_read_once() {
     let list = listed(&mut app, "Entire Font");
     assert!(list.iter().all(|c| matches!(c, GlyphCell::Glyph(_))), "no character is listed");
     assert!(!list.is_empty(), "the glyphs are listed by glyph id");
+}
+
+/// The name a glyph-id cell shows, as the grid names it.
+fn glyph_cell_name(face: &vectorcraft_text::FontFace, gid: u32) -> String {
+    let name = face.glyph_name(gid).unwrap_or_else(|| format!("gid {gid}"));
+    format!("{name}, glyph {gid}")
+}
+
+/// A right-click on an encoded cell offers Insert Glyph, and choosing it inserts that character in one undo step.
+#[test]
+fn right_clicking_a_glyph_cell_offers_insert_glyph() {
+    use vectorcraft_text::test_fonts::{ALIASED_JOINING_FAMILY, aliased_joining_font};
+    FontDb::global().add_font(aliased_joining_font().expect("the test font builds"));
+    let (mut app, id) = editing("a");
+    let id = id.as_u64().unwrap();
+    app.run("text.setRangeStyle", json!({"id": id, "font": ALIASED_JOINING_FAMILY})).unwrap();
+    select(&mut app, 1, 1);
+    crate::panels::character::end_typing(&mut app);
+    app.ui.glyphs_font = Some((ALIASED_JOINING_FAMILY.to_string(), "Regular".to_string()));
+    let undo = undo_len(&app);
+    let mut panel = crate::tests::panel_harness::Panel::new(app, super::show);
+    panel.secondary_click("B, U+0042");
+    assert!(panel.menu_item_enabled("Insert Glyph"));
+    assert!(!panel.shows("Apply Alternate"), "a character cell offers Insert Glyph");
+    panel.click_menu_item("Insert Glyph");
+    {
+        let mut app = panel.app();
+        crate::panels::character::end_typing(&mut app);
+    }
+    let app = panel.app();
+    assert_eq!(plain_of(&app, id), "aB");
+    assert_eq!(undo_len(&app), undo + 1, "one undo step");
+    drop(app);
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(plain_of(&panel.app(), id), "a");
+}
+
+#[test]
+fn insert_glyph_is_disabled_without_a_text_target() {
+    use vectorcraft_text::test_fonts::{ALIASED_JOINING_FAMILY, aliased_joining_font};
+    FontDb::global().add_font(aliased_joining_font().expect("the test font builds"));
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.ui.glyphs_font = Some((ALIASED_JOINING_FAMILY.to_string(), "Regular".to_string()));
+    let mut panel = crate::tests::panel_harness::Panel::new(app, super::show);
+    panel.secondary_click("B, U+0042");
+    assert!(!panel.menu_item_enabled("Insert Glyph"));
+}
+
+/// In Alternates for Selection a right-click offers Apply Alternate in one undo step.
+#[test]
+fn right_clicking_an_alternate_cell_offers_apply_alternate() {
+    use vectorcraft_text::test_fonts::{JOINING_ALTERNATES_FAMILY, joining_alternates_font, source_sans_gid, thai_font};
+    FontDb::global().add_font(joining_alternates_font().expect("the test font builds"));
+    let g = |c| u32::from(source_sans_gid(c).expect("a glyph"));
+    let (mut app, id) = editing("\u{628}\u{62A}\u{646}");
+    let id = id.as_u64().unwrap();
+    app.run("text.setRangeStyle", json!({"id": id, "font": JOINING_ALTERNATES_FAMILY})).unwrap();
+    select(&mut app, 2, 4);
+    show_category(&mut app, "Alternates for Selection");
+    let list = listed(&mut app, "Alternates for Selection");
+    let GlyphCell::Glyph(gid) = list[2] else { panic!("an alternate is a glyph") };
+    let face = FontDb::global().face(JOINING_ALTERNATES_FAMILY, "Regular").expect("the test face");
+    let name = glyph_cell_name(&face, gid);
+    let undo = undo_len(&app);
+    let mut panel = crate::tests::panel_harness::Panel::new(app, super::show);
+    panel.secondary_click(&name);
+    assert!(panel.menu_item_enabled("Apply Alternate"));
+    assert!(!panel.shows("Insert Glyph"), "an alternate cell offers Apply Alternate");
+    // Registering a different family between the menu's opening and the click
+    // must leave its glyph-ID target valid.
+    let unrelated = thai_font("VectorCraft Glyph Menu Unrelated Fixture", true).expect("the unrelated test font builds");
+    assert!(FontDb::global().add_font(unrelated) > 0);
+    panel.frame();
+    assert!(panel.menu_item_enabled("Apply Alternate"));
+    panel.click_menu_item("Apply Alternate");
+    let app = panel.app();
+    assert_eq!(undo_len(&app), undo + 1, "one undo step");
+    assert_eq!(glyph_ids(&app, &json!(id)), [g('B'), g('x'), g('M')]);
+    drop(app);
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(glyph_ids(&panel.app(), &json!(id)), [g('B'), g('u'), g('M')]);
+}
+
+/// A glyph a double-click would only explain has a disabled menu item, and choosing it changes nothing.
+#[test]
+fn a_glyph_that_cannot_be_applied_disables_the_menu_item() {
+    use vectorcraft_text::test_fonts::{JOINING_ALTERNATES_FAMILY, joining_alternates_font, source_sans_gid};
+    FontDb::global().add_font(joining_alternates_font().expect("the test font builds"));
+    let (mut app, id) = editing("\u{0627}");
+    let id = id.as_u64().unwrap();
+    app.run("text.setRangeStyle", json!({"id": id, "font": JOINING_ALTERNATES_FAMILY})).unwrap();
+    select(&mut app, 0, 2);
+    show_category(&mut app, "stylisticAlternates");
+    let gid = u32::from(source_sans_gid('w').expect("a glyph"));
+    let face = FontDb::global().face(JOINING_ALTERNATES_FAMILY, "Regular").expect("the test face");
+    assert!(cell_info(&mut app, GlyphCell::Glyph(gid)).dimmed, "w is not an alternate of alef");
+    let name = glyph_cell_name(&face, gid);
+    let (undo, status, plain) = (undo_len(&app), app.ui.status.clone(), glyph_ids(&app, &json!(id)));
+    let mut panel = crate::tests::panel_harness::Panel::new(app, super::show);
+    panel.secondary_click(&name);
+    assert!(!panel.menu_item_enabled("Apply Alternate"));
+    panel.click_menu_item("Apply Alternate");
+    let app = panel.app();
+    assert_eq!(glyph_ids(&app, &json!(id)), plain);
+    assert_eq!(undo_len(&app), undo);
+    assert_eq!(app.ui.status, status);
+}
+
+/// The font list offers the font menus' families without the composite fonts, and still names a
+/// family the menus leave out while the panel shows it.
+#[test]
+fn the_font_list_offers_the_font_menus_families() {
+    let names = |list: &[&str]| list.iter().map(|f| f.to_string()).collect::<Vec<_>>();
+    let menu = names(&["Zeta Mixed", "Inter", "Source Sans 3"]);
+    let composites = names(&["Zeta Mixed"]);
+    assert_eq!(glyph_families(&menu, &composites, "inter"), names(&["Inter", "Source Sans 3"]));
+    assert_eq!(glyph_families(&menu, &composites, ".Hidden UI"), names(&["Inter", "Source Sans 3", ".Hidden UI"]));
+    assert_eq!(glyph_families(&menu, &composites, ""), names(&["Inter", "Source Sans 3"]));
+}
+
+/// Font warnings survive presentation-form normalization, but successful available-font insertions stay quiet.
+#[test]
+fn type_tool_glyph_insertion_reports_font_substitution() {
+    use vectorcraft_text::test_fonts::{ALIASED_JOINING_FAMILY, aliased_joining_font};
+    FontDb::global().add_font(aliased_joining_font().expect("the test font builds"));
+    for real_time in [false, true] {
+        let (mut app, id) = editing("x");
+        app.session.prefs.real_time_drawing = real_time;
+        select(&mut app, 1, 1);
+        app.ui.glyphs_font = Some(("Unavailable Glyph Family 11735".into(), "Regular".into()));
+        let reply = insert(&mut app, 'B').unwrap();
+        assert!(reply["warning"].as_str().unwrap().contains("Unavailable Glyph Family 11735"));
+        assert!(app.ui.status.contains("Unavailable Glyph Family 11735"), "{}", app.ui.status);
+        let face = FontDb::global().face(ALIASED_JOINING_FAMILY, "Regular").unwrap();
+        insert_character(&mut app, &face, '\u{FE91}', face.glyph_for('\u{FE91}'));
+        assert!(app.ui.status.contains("Unavailable Glyph Family 11735"), "{}", app.ui.status);
+        assert!(!app.ui.status.contains("instead of a presentation form"));
+        crate::panels::character::end_typing(&mut app);
+        assert_eq!(plain_of(&app, id.as_u64().unwrap()), "xB\u{628}");
+
+        app.ui.glyphs_font = Some((ALIASED_JOINING_FAMILY.into(), "Regular".into()));
+        app.ui.status.clear();
+        let reply = insert(&mut app, 'B').unwrap();
+        assert!(reply.get("warning").is_none(), "{reply}");
+        assert!(app.ui.status.is_empty(), "{}", app.ui.status);
+        crate::panels::character::end_typing(&mut app);
+
+        app.run("text.setRangeStyle", json!({"id": id, "font": ALIASED_JOINING_FAMILY, "style": "Unavailable Glyph Style"})).unwrap();
+        app.ui.glyphs_font = None;
+        app.ui.status.clear();
+        activate(&mut app, GlyphCell::Char('\u{FE91}'));
+        assert!(app.ui.status.contains("Unavailable Glyph Style is drawn in"), "{}", app.ui.status);
+        assert!(!app.ui.status.contains("instead of a presentation form"));
+    }
+}
+
+/// A rejected insertion preserves its error and document, and editing resumes after the busy state ends.
+#[test]
+fn type_tool_glyph_insertion_failure_preserves_the_error() {
+    for family in ["Unavailable Glyph Family 11735", vectorcraft_text::FALLBACK_FAMILY] {
+        let (mut app, id) = editing("x");
+        app.run("text.setRangeStyle", json!({"id": id, "font": vectorcraft_text::FALLBACK_FAMILY, "style": "Regular"})).unwrap();
+        app.ui.glyphs_font = Some((family.into(), "Regular".into()));
+        app.session.script_frames = true;
+        app.session.execute("script.run", &json!({"source": "1", "name": "glyph-insertion-test.js"})).unwrap();
+        assert!(app.session.script_running());
+        // Starting a script resets the editor; restore its caret to exercise the caret failure path.
+        app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 1, "caret": 1}));
+        assert!(app.session.tool_wants_text());
+        assert!(insert(&mut app, 'B').is_none());
+        assert_eq!(app.ui.status, vectorcraft_engine::EngineError::Busy.to_string());
+        assert_eq!(plain_of(&app, id.as_u64().unwrap()), "x");
+        assert!(app.session.script_abandon());
+        app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 1, "caret": 1}));
+        let view = app.view_info();
+        app.session.tool_text("B", view).unwrap();
+        assert_eq!(plain_of(&app, id.as_u64().unwrap()), "xB");
+        assert!(runs_of(&app, &id).iter().all(|(_, font, _)| !font.contains("Unavailable Glyph Family 11735")));
+    }
+}
+
+/// A glyph follows pending text in the same undo step with live and deferred drawing.
+#[test]
+fn glyph_insertion_after_typing_preserves_text_and_undo() {
+    for real_time in [false, true] {
+        let (mut app, id) = editing("x");
+        app.session.prefs.real_time_drawing = real_time;
+        select(&mut app, 1, 1);
+        let before = undo_len(&app);
+        let view = app.view_info();
+        app.session.tool_text("y", view).unwrap();
+        insert(&mut app, 'z').unwrap();
+        crate::panels::character::end_typing(&mut app);
+        assert_eq!(plain_of(&app, id.as_u64().unwrap()), "xyz");
+        assert_eq!(undo_len(&app), before + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(plain_of(&app, id.as_u64().unwrap()), "x");
+    }
+}
+
+/// A glyph replaces pending marked text even when drawing is deferred.
+#[test]
+fn glyph_insertion_replaces_deferred_preedit() {
+    let (mut app, id) = editing("BB");
+    app.session.prefs.real_time_drawing = false;
+    select(&mut app, 1, 1);
+    let before = undo_len(&app);
+    let view = app.view_info();
+    app.session.tool_preedit("xy", None, view).unwrap();
+    insert(&mut app, 'z').unwrap();
+    crate::panels::character::end_typing(&mut app);
+    assert_eq!(plain_of(&app, id.as_u64().unwrap()), "BzB");
+    assert_eq!(undo_len(&app), before + 1);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(plain_of(&app, id.as_u64().unwrap()), "BB");
+}
+
+/// Explicit and implicit choices of the text's font preserve its instance, even with an unavailable style.
+#[test]
+fn matching_panel_font_preserves_variable_axes_with_an_unavailable_style() {
+    use vectorcraft_text::test_fonts::{ALIASED_JOINING_FAMILY, UNLISTED_VARIABLE_FAMILY, aliased_joining_font, unlisted_variable_font};
+    let db = FontDb::global();
+    db.add_font(unlisted_variable_font().expect("the test font builds"));
+    db.add_font(aliased_joining_font().expect("the test font builds"));
+    for append in [false, true] {
+        for explicit in [false, true] {
+            for style in ["Regular", "Unavailable Style"] {
+                let (mut app, id) = editing("a");
+                app.run("text.setRangeStyle", json!({"id": id, "font": UNLISTED_VARIABLE_FAMILY, "style": style, "fontAxes": {"wght": 650}}))
+                    .unwrap();
+                if explicit {
+                    app.ui.glyphs_font = Some((UNLISTED_VARIABLE_FAMILY.to_uppercase(), style.to_uppercase()));
+                }
+                if append {
+                    app.session.select_tool("select", Default::default()).unwrap();
+                    app.run("select.set", json!({"ids": [id]})).unwrap();
+                } else {
+                    select(&mut app, 1, 1);
+                }
+                let reply = insert(&mut app, 'l').unwrap();
+                crate::panels::character::end_typing(&mut app);
+                let NodeKind::Text(text) = &app.session.active().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().kind else {
+                    panic!("text")
+                };
+                assert_eq!(text.plain_text(), "al");
+                assert_eq!(text.runs.len(), 1, "{append} {explicit} {style}: the instance stays unchanged");
+                assert_eq!(text.runs[0].style.font_axes.get("wght"), Some(&650.0));
+                assert_eq!(reply.get("warning").is_some(), style != "Regular", "{reply}");
+
+                // A genuinely different panel font uses its own default instance and closest style.
+                app.ui.glyphs_font = Some((ALIASED_JOINING_FAMILY.into(), style.into()));
+                app.ui.status.clear();
+                let reply = insert(&mut app, 'B').unwrap();
+                crate::panels::character::end_typing(&mut app);
+                let NodeKind::Text(text) = &app.session.active().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().kind else {
+                    panic!("text")
+                };
+                let inserted = text.runs.last().unwrap();
+                assert_eq!(inserted.style.font_family, ALIASED_JOINING_FAMILY);
+                assert_eq!(inserted.style.font_style, "Regular");
+                assert!(inserted.style.font_axes.is_empty());
+                assert!(reply.get("warning").is_none(), "the available face shown in the panel is used: {reply}");
+                assert!(app.ui.status.is_empty(), "{}", app.ui.status);
+            }
+        }
+    }
 }

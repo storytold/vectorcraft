@@ -84,13 +84,14 @@ fn remove_strokes_runs_the_delete_and_cancel_changes_nothing() {
         let name = "10 pt. Oval";
         app.run("brush.apply", json!({"name": name})).unwrap();
         let before = app.session.active().unwrap().history.undo.len();
+        let width = app.session.active().unwrap().doc.node(path).and_then(|n| n.appearance.stroke()).unwrap().width;
         ask(&mut app, json!({"name": name}), true);
         answer::<BrushDeleteQuestion>(&mut app, choice, pump);
         assert_eq!(open_question(&app), None);
         assert_eq!(app.session.active().unwrap().history.undo.len(), before + usize::from(choice.is_some()));
         let stroke = app.session.active().unwrap().doc.node(path).and_then(|n| n.appearance.stroke()).unwrap();
         assert_eq!(stroke.brush.as_deref(), choice.is_none().then_some(name));
-        assert!(stroke.width > 0.0);
+        assert_eq!(stroke.width, width, "the stroke keeps its width");
     }
 }
 

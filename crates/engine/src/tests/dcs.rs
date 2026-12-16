@@ -178,6 +178,469 @@ fn plate_files_of_their_own_are_read_from_the_dcs_files_folder() {
 }
 
 #[test]
+fn printing_recovers_shared_dcs_plates_after_their_timestamps_change() {
+    use std::fs::{File, FileTimes};
+
+    let primary = temp_dir("print-primary");
+    let backup = temp_dir("print-backup");
+    let main = b"%!PS-Adobe-2.0 EPSF-1.2\n%%BoundingBox: 0 0 20 10\n%%CyanPlate: pic.C\n%%EndComments\nshowpage\n";
+    let source = write(&primary, "pic.eps", main);
+    let alternate = write(&backup, "pic.eps", main);
+    let original = plate_eps([0, 255, 255, 255]);
+    write(&primary, "pic.C", original.as_bytes());
+    write(&backup, "pic.C", original.as_bytes());
+    let stamp = |dir: &vectorcraft_testkit::TempDir, seconds| {
+        File::options()
+            .write(true)
+            .open(dir.join("pic.C"))
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds)))
+            .unwrap();
+    };
+    stamp(&primary, 1000);
+    stamp(&backup, 1000);
+
+    let mut s = session();
+    let placed = s.execute("file.place", &json!({"path": source})).unwrap();
+    let NodeKind::Image(image) = &image_of(&s, &placed["ids"][0]).kind else { not_an_image() };
+    let key = image.key.clone();
+    let hidden = s.execute("layer.new", &json!({"top": true})).unwrap()["id"].as_u64().unwrap();
+    s.execute("layer.setCurrent", &json!({"id": hidden})).unwrap();
+    let placed = s.execute("file.place", &json!({"path": alternate})).unwrap();
+    let NodeKind::Image(image) = &image_of(&s, &placed["ids"][0]).kind else { not_an_image() };
+    assert_eq!(image.key, key);
+    s.execute("layer.setProps", &json!({"id": hidden, "visible": false})).unwrap();
+
+    // Use a proxy here even though the synthetic plate is small.
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let mut full = doc.images[&key].clone();
+    full.proxy = Some(std::sync::Arc::new(crate::tests_links::png(1, 1, crate::tests_links::RED)));
+    let bytes = crate::cmd::fileio::preview_with_clip(full).proxy.unwrap();
+    doc.images.insert(
+        key.clone(),
+        vectorcraft_doc::ImageBlob { mime: "image/png".into(), bytes: bytes.clone(), proxy: Some(bytes), file_font: Default::default() },
+    );
+    let saved = primary.join("parent.vectorcraft").to_string_lossy().into_owned();
+    crate::tests_links::save(&mut s, &saved);
+    std::fs::remove_file(&source).unwrap();
+    std::fs::remove_file(&alternate).unwrap();
+    crate::tests_links::open(&mut s, &saved);
+    assert!(s.doc().unwrap().doc.images[&key].is_proxy());
+    write(&backup, "pic.eps", main);
+
+    let print = |s: &mut Session| s.execute("file.print", &json!({"format": "postscript"})).unwrap()["warnings"].to_string();
+    assert!(!print(&mut s).contains("linked image output as its preview"), "an exact match also works");
+    write(&backup, "pic.C", plate_eps([255, 0, 255, 255]).as_bytes());
+    stamp(&backup, 20000);
+    assert!(print(&mut s).contains("linked image output as its preview"));
+    write(&backup, "pic.C", original.as_bytes());
+    stamp(&backup, 20000);
+    assert!(!print(&mut s).contains("linked image output as its preview"));
+}
+
+#[test]
+fn printing_recovers_dcs_after_reopening_and_saving_with_restamped_plates() {
+    use std::fs::{File, FileTimes};
+
+    let dir = temp_dir("print-dcs-resave");
+    let main = b"%!PS-Adobe-2.0 EPSF-1.2\n%%BoundingBox: 0 0 20 10\n%%CyanPlate: pic.C\n%%EndComments\nshowpage\n";
+    let eps = write(&dir, "pic.eps", main);
+    let plate = plate_eps([0, 255, 255, 255]);
+    write(&dir, "pic.C", plate.as_bytes());
+    let stamp = |seconds| {
+        File::options()
+            .write(true)
+            .open(dir.join("pic.C"))
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds)))
+            .unwrap();
+    };
+    stamp(1000);
+
+    let mut s = session();
+    let placed = s.execute("file.place", &json!({"path": eps})).unwrap();
+    let NodeKind::Image(image) = image_of(&s, &placed["ids"][0]).kind else { not_an_image() };
+    let key = image.key;
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let mut full = doc.images[&key].clone();
+    full.proxy = Some(std::sync::Arc::new(crate::tests_links::png(1, 1, crate::tests_links::RED)));
+    doc.images.insert(key.clone(), crate::cmd::fileio::preview_with_clip(full));
+    let saved = dir.join("parent.vectorcraft").to_string_lossy().into_owned();
+    crate::tests_links::save(&mut s, &saved);
+
+    stamp(20000);
+    crate::tests_links::open(&mut s, &saved);
+    assert!(s.doc().unwrap().doc.images[&key].separated().is_some(), "opening reloads the plates");
+    crate::tests_links::save(&mut s, &saved);
+    std::fs::remove_file(&eps).unwrap();
+    crate::tests_links::open(&mut s, &saved);
+    assert!(s.doc().unwrap().doc.images[&key].is_proxy());
+    write(&dir, "pic.eps", main);
+
+    let print = |s: &mut Session| s.execute("file.print", &json!({"format": "postscript"})).unwrap()["warnings"].to_string();
+    let fallback = "linked image output as its preview";
+    assert!(!print(&mut s).contains(fallback), "the resaved preview can still verify the original plates");
+    write(&dir, "pic.C", plate_eps([255, 0, 255, 255]).as_bytes());
+    stamp(20000);
+    assert!(print(&mut s).contains(fallback), "changed plates still require the preview");
+}
+
+#[test]
+fn printing_recovers_legacy_dcs_only_at_its_original_path_when_plate_timestamps_change() {
+    use std::fs::{File, FileTimes};
+
+    let primary = temp_dir("print-legacy-primary");
+    let backup = temp_dir("print-legacy-backup");
+    let main = b"%!PS-Adobe-2.0 EPSF-1.2\n%%BoundingBox: 0 0 20 10\n%%CyanPlate: pic.C\n%%EndComments\nshowpage\n";
+    let path = write(&primary, "pic.eps", main);
+    let plate = plate_eps([0, 255, 255, 255]);
+    write(&primary, "pic.C", plate.as_bytes());
+    let stamp = |dir: &vectorcraft_testkit::TempDir, seconds| {
+        File::options()
+            .write(true)
+            .open(dir.join("pic.C"))
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds)))
+            .unwrap();
+    };
+    stamp(&primary, 1000);
+
+    let mut s = session();
+    let placed = s.execute("file.place", &json!({"path": path})).unwrap();
+    let NodeKind::Image(image) = &image_of(&s, &placed["ids"][0]).kind else { not_an_image() };
+    let key = image.key.clone();
+    let bytes = std::sync::Arc::new(crate::tests_links::png(1, 1, crate::tests_links::RED));
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.images.insert(
+        key.clone(),
+        vectorcraft_doc::ImageBlob { mime: "image/png".into(), bytes: bytes.clone(), proxy: Some(bytes), file_font: Default::default() },
+    );
+    let saved = backup.join("parent.vectorcraft").to_string_lossy().into_owned();
+    crate::tests_links::save(&mut s, &saved);
+    std::fs::remove_file(&path).unwrap();
+    crate::tests_links::open(&mut s, &saved);
+    assert!(s.doc().unwrap().doc.images[&key].is_proxy());
+
+    let print = |s: &mut Session| s.execute("file.print", &json!({"format": "postscript"})).unwrap()["warnings"].to_string();
+    write(&backup, "pic.C", plate.as_bytes());
+    stamp(&backup, 20000);
+    write(&backup, "pic.eps", main);
+    assert!(print(&mut s).contains("linked image output as its preview"), "the alternate must still match the stored key");
+
+    stamp(&primary, 20000);
+    write(&primary, "pic.eps", &[&main[..], b"% changed\n"].concat());
+    assert!(print(&mut s).contains("linked image output as its preview"), "the original main file must still match its saved hash");
+    write(&primary, "pic.eps", main);
+    assert!(!print(&mut s).contains("linked image output as its preview"), "the legacy link recovers at its original path");
+
+    std::fs::remove_file(backup.join("pic.eps")).unwrap();
+    crate::tests_links::open(&mut s, &saved);
+    crate::tests_links::save(&mut s, &saved);
+    std::fs::remove_file(&path).unwrap();
+    crate::tests_links::open(&mut s, &saved);
+    write(&primary, "pic.eps", main);
+    assert!(!print(&mut s).contains("linked image output as its preview"), "resaving still allows the legacy link to recover");
+}
+
+#[test]
+fn printing_verifies_changed_sidecar_plates_inside_a_recovered_document() {
+    use crate::tests_links::{open, save};
+
+    let dir = temp_dir("print-nested-plates");
+    let main = b"%!PS-Adobe-2.0 EPSF-1.2\n%%BoundingBox: 0 0 20 10\n%%CyanPlate: pic.C\n%%EndComments\nshowpage\n";
+    let eps = write(&dir, "pic.eps", main);
+    let original = plate_eps([0, 255, 255, 255]);
+    write(&dir, "pic.C", original.as_bytes());
+
+    let mut card = session();
+    let placed = card.execute("file.place", &json!({"path": eps, "at": [200, 150]})).unwrap();
+    let NodeKind::Image(image) = image_of(&card, &placed["ids"][0]).kind else { not_an_image() };
+    let doc = std::sync::Arc::make_mut(&mut card.doc_mut().unwrap().doc);
+    let mut full = doc.images[&image.key].clone();
+    // Save a preview even for the small synthetic plates.
+    full.proxy = Some(std::sync::Arc::new(crate::tests_links::png(1, 1, crate::tests_links::RED)));
+    let full = crate::cmd::fileio::preview_with_clip(full);
+    doc.images.insert(image.key, full);
+    let child = dir.join("card.vectorcraft").to_string_lossy().into_owned();
+    save(&mut card, &child);
+    let child_bytes = std::fs::read(&child).unwrap();
+
+    let mut s = session();
+    let placement = s.execute("file.place", &json!({"path": child, "at": [200, 150]})).unwrap();
+    let id = NodeId(placement["ids"][0].as_u64().unwrap());
+    let parent = dir.join("parent.vectorcraft").to_string_lossy().into_owned();
+    save(&mut s, &parent);
+    std::fs::remove_file(&child).unwrap();
+    open(&mut s, &parent);
+    let doc = &s.doc().unwrap().doc;
+    let NodeKind::PlacedDocument(placed) = &doc.node(id).unwrap().kind else { panic!("expected a placed document") };
+    assert!(doc.images[&placed.key].is_proxy());
+
+    write(&dir, "card.vectorcraft", &child_bytes);
+    write(&dir, "pic.C", plate_eps([255, 0, 255, 255]).as_bytes());
+    let print = |s: &mut Session| s.execute("file.print", &json!({"format": "postscript"})).unwrap();
+    let reply = print(&mut s);
+    assert!(
+        reply["warnings"].to_string().contains("linked image output as its preview: its source is missing, unreadable, or has changed"),
+        "{}",
+        reply["warnings"]
+    );
+    // The same changed sidecar must also be rejected when the recovered DCS link is top-level.
+    std::fs::remove_file(&eps).unwrap();
+    open(&mut card, &child);
+    write(&dir, "pic.eps", main);
+    let reply = print(&mut card);
+    assert!(
+        reply["warnings"].to_string().contains("linked image output as its preview: its source is missing, unreadable, or has changed"),
+        "{}",
+        reply["warnings"]
+    );
+
+    write(&dir, "pic.C", original.as_bytes());
+    for session in [&mut s, &mut card] {
+        let reply = print(session);
+        assert!(!reply["warnings"].to_string().contains("output as its preview"), "{}", reply["warnings"]);
+    }
+}
+
+#[test]
+fn svg_link_export_warns_for_missing_sidecars_of_a_legacy_dcs_preview() {
+    use crate::tests_links::{open, save};
+
+    let dir = temp_dir("svg-legacy-dcs-plates");
+    let main = b"%!PS-Adobe-2.0 EPSF-1.2\n%%BoundingBox: 0 0 20 10\n%%CyanPlate: pic.C\n%%EndComments\nshowpage\n";
+    let eps = write(&dir, "pic.eps", main);
+    let plate = write(&dir, "pic.C", plate_eps([0, 255, 255, 255]).as_bytes());
+    let mut card = session();
+    let placed = card.execute("file.place", &json!({"path": eps, "at": [200, 150]})).unwrap();
+    let NodeKind::Image(image) = image_of(&card, &placed["ids"][0]).kind else { not_an_image() };
+    let bytes = std::sync::Arc::new(crate::tests_links::png(1, 1, crate::tests_links::RED));
+    let doc = std::sync::Arc::make_mut(&mut card.doc_mut().unwrap().doc);
+    doc.images.insert(
+        image.key.clone(),
+        vectorcraft_doc::ImageBlob { mime: "image/png".into(), bytes: bytes.clone(), proxy: Some(bytes), file_font: Default::default() },
+    );
+    let saved = dir.join("card.vectorcraft").to_string_lossy().into_owned();
+    save(&mut card, &saved);
+    let backup = dir.join("saved-plate");
+    std::fs::rename(&plate, &backup).unwrap();
+    open(&mut card, &saved);
+    let blob = &card.doc().unwrap().doc.images[&image.key];
+    assert!(blob.is_proxy() && !crate::cmd::fileio::has_dcs_identity(&blob.bytes));
+    let mut parent = session();
+    parent.execute("file.place", &json!({"path": saved, "at": [200, 150]})).unwrap();
+    for (replacement, verified) in [(None, false), (Some(plate_eps([255, 0, 255, 255])), false), (None, true)] {
+        if let Some(bytes) = replacement {
+            write(&dir, "pic.C", bytes.as_bytes());
+        }
+        if verified {
+            std::fs::rename(&backup, &plate).unwrap();
+        }
+        for s in [&mut card, &mut parent] {
+            let svg = s.execute("document.serialize", &json!({"format": "svg", "images": "link"})).unwrap();
+            assert!(svg["text"].as_str().unwrap().contains(&vectorcraft_svg::xml_escape(&eps)));
+            let warnings = svg["warnings"].to_string();
+            assert_eq!(warnings.contains("changed or unverifiable linked image source"), !verified, "{warnings}");
+        }
+    }
+}
+
+#[test]
+fn svg_link_export_verifies_dcs_sidecars_at_every_placement_depth() {
+    use crate::tests_links::{open, save};
+
+    let dir = temp_dir("svg-linked-dcs-plates");
+    let main = b"%!PS-Adobe-2.0 EPSF-1.2\n%%BoundingBox: 0 0 20 10\n%%CyanPlate: pic.C\n%%EndComments\nshowpage\n";
+    let eps = write(&dir, "pic.eps", main);
+    let original = plate_eps([0, 255, 255, 255]);
+    let plate = write(&dir, "pic.C", original.as_bytes());
+    let mut card = session();
+    let placed = card.execute("file.place", &json!({"path": eps, "at": [200, 150]})).unwrap();
+    let NodeKind::Image(image) = image_of(&card, &placed["ids"][0]).kind else { not_an_image() };
+    let doc = std::sync::Arc::make_mut(&mut card.doc_mut().unwrap().doc);
+    let mut full = doc.images[&image.key].clone();
+    full.proxy = Some(std::sync::Arc::new(crate::tests_links::png(1, 1, crate::tests_links::RED)));
+    doc.images.insert(image.key.clone(), crate::cmd::fileio::preview_with_clip(full));
+    let child = dir.join("card.vectorcraft").to_string_lossy().into_owned();
+    save(&mut card, &child);
+    let mut parent = session();
+    parent.execute("file.place", &json!({"path": child, "at": [200, 150]})).unwrap();
+
+    let saved_parent = dir.join("parent.vectorcraft").to_string_lossy().into_owned();
+    save(&mut parent, &saved_parent);
+
+    std::fs::remove_file(&eps).unwrap();
+    std::fs::remove_file(&plate).unwrap();
+    open(&mut card, &child);
+    assert!(card.doc().unwrap().doc.images[&image.key].is_proxy());
+    let child_bytes = std::fs::read(&child).unwrap();
+    std::fs::remove_file(&child).unwrap();
+    open(&mut parent, &saved_parent);
+    write(&dir, "card.vectorcraft", &child_bytes);
+    write(&dir, "pic.eps", main);
+    let export = |s: &mut Session| s.execute("document.serialize", &json!({"format": "svg", "images": "link"})).unwrap();
+    for (sidecar, verified) in [(None, false), (Some(plate_eps([255, 0, 255, 255])), false), (Some(original), true)] {
+        if let Some(bytes) = sidecar {
+            write(&dir, "pic.C", bytes.as_bytes());
+        }
+        for s in [&mut card, &mut parent] {
+            let svg = export(s);
+            assert!(svg["text"].as_str().unwrap().contains(&vectorcraft_svg::xml_escape(&eps)));
+            let warnings = svg["warnings"].to_string();
+            assert_eq!(warnings.contains("changed or unverifiable linked image source"), !verified, "{warnings}");
+            assert!(!warnings.contains("output as its preview"), "{warnings}");
+        }
+    }
+}
+
+#[test]
+fn svg_link_export_verifies_sidecars_of_full_dcs_images() {
+    let dir = temp_dir("svg-full-dcs-plates");
+    let main = b"%!PS-Adobe-2.0 EPSF-1.2\n%%BoundingBox: 0 0 20 10\n%%CyanPlate: pic.C\n%%EndComments\nshowpage\n";
+    let eps = write(&dir, "pic.eps", main);
+    let original = plate_eps([0, 255, 255, 255]);
+    let plate = write(&dir, "pic.C", original.as_bytes());
+    let mut s = session();
+    let placed = s.execute("file.place", &json!({"path": eps, "at": [200, 150]})).unwrap();
+    let NodeKind::Image(image) = image_of(&s, &placed["ids"][0]).kind else { not_an_image() };
+    let blob = &s.doc().unwrap().doc.images[&image.key];
+    assert!(!blob.is_proxy() && !blob.plate_files().is_empty());
+    let saved = dir.join("card.vectorcraft");
+    let contents =
+        vectorcraft_format::save_with(&s.doc().unwrap().doc, &vectorcraft_format::SaveOptions { include_linked: true, ..Default::default() })
+            .unwrap();
+    std::fs::write(&saved, contents).unwrap();
+    let mut parent = session();
+    parent.execute("file.place", &json!({"path": saved, "at": [200, 150]})).unwrap();
+    let export = |s: &mut Session| {
+        let svg = s.execute("document.serialize", &json!({"format": "svg", "images": "link"})).unwrap();
+        assert!(svg["text"].as_str().unwrap().contains(&vectorcraft_svg::xml_escape(&eps)));
+        svg["warnings"].to_string().contains("changed or unverifiable linked image source")
+    };
+    for (sidecar, verified) in [(Some(original.clone()), true), (None, false), (Some(plate_eps([255, 0, 255, 255])), false), (Some(original), true)] {
+        if let Some(bytes) = sidecar {
+            write(&dir, "pic.C", bytes.as_bytes());
+        } else {
+            std::fs::remove_file(&plate).unwrap();
+        }
+        assert_eq!(!export(&mut s), verified);
+        assert_eq!(!export(&mut parent), verified);
+    }
+}
+
+#[test]
+fn svg_link_export_checks_the_saved_source_of_each_written_dcs_image() {
+    let dir = temp_dir("svg-dcs-source-identity");
+    let main = b"%!PS-Adobe-2.0 EPSF-1.2\n%%BoundingBox: 0 0 20 10\n%%CyanPlate: pic.C\n%%EndComments\nshowpage\n";
+    let eps = write(&dir, "pic.eps", main);
+    write(&dir, "pic.C", plate_eps([0, 255, 255, 255]).as_bytes());
+    let mut s = session();
+    let visible = s.doc().unwrap().doc.layers[0].id.0;
+    let hidden = s.execute("layer.new", &json!({"top": true})).unwrap()["id"].as_u64().unwrap();
+    s.execute("layer.setCurrent", &json!({"id": hidden})).unwrap();
+    let stale = s.execute("file.place", &json!({"path": eps, "at": [200, 150]})).unwrap();
+    s.execute("layer.setProps", &json!({"id": hidden, "visible": false})).unwrap();
+
+    write(&dir, "pic.eps", &[main.as_slice(), b"% Changed comment\n"].concat());
+    s.execute("layer.setCurrent", &json!({"id": visible})).unwrap();
+    let verified = s.execute("file.place", &json!({"path": eps, "at": [200, 150]})).unwrap();
+    let old = image_of(&s, &stale["ids"][0]);
+    let new = image_of(&s, &verified["ids"][0]);
+    let (NodeKind::Image(old), NodeKind::Image(new)) = (&old.kind, &new.kind) else { not_an_image() };
+    assert_eq!(old.key, new.key, "both placements share their stored TIFF");
+    assert_ne!(old.link.as_ref().unwrap().hash, new.link.as_ref().unwrap().hash);
+
+    let export = |s: &mut Session, hidden| {
+        let svg = s.execute("document.serialize", &json!({"format": "svg", "images": "link", "hiddenLayers": hidden})).unwrap();
+        assert!(svg["text"].as_str().unwrap().contains(&vectorcraft_svg::xml_escape(&eps)));
+        svg["warnings"].to_string()
+    };
+    let warning = "changed or unverifiable linked image source";
+    let warnings = export(&mut s, false);
+    assert!(!warnings.contains(warning), "{warnings}");
+    assert!(export(&mut s, true).contains(warning), "including the stale image reports its failed check");
+}
+
+#[test]
+fn svg_link_export_skips_sidecar_warnings_for_rasterized_full_dcs_images() {
+    let dir = temp_dir("svg-rasterized-full-dcs");
+    let main = b"%!PS-Adobe-2.0 EPSF-1.2\n%%BoundingBox: 0 0 20 10\n%%CyanPlate: pic.C\n%%EndComments\nshowpage\n";
+    let eps = write(&dir, "pic.eps", main);
+    let plate = write(&dir, "pic.C", plate_eps([0, 255, 255, 255]).as_bytes());
+    let mut s = session();
+    let placed = s.execute("file.place", &json!({"path": eps, "at": [200, 150]})).unwrap();
+    let group = s.execute("object.group", &json!({"ids": placed["ids"]})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "rasterize", "ids": [group["id"]]})).unwrap();
+    std::fs::remove_file(&plate).unwrap();
+
+    let svg = s.execute("document.serialize", &json!({"format": "svg", "images": "link"})).unwrap();
+    assert!(!svg["text"].as_str().unwrap().contains(&vectorcraft_svg::xml_escape(&eps)));
+    assert!(svg["linked"].as_array().is_some_and(|files| !files.is_empty()));
+    assert!(!svg["warnings"].to_string().contains("changed or unverifiable linked image source"), "{}", svg["warnings"]);
+}
+
+#[test]
+fn printing_recovers_alternate_dcs_plates_after_paste_renames() {
+    let dir = temp_dir("print-pasted-ink");
+    let eps = two_plates();
+    let primary = write(&dir, "primary.eps", &eps);
+    let alternate = write(&dir, "alternate.eps", &eps);
+    let saved = dir.join("parent.vectorcraft").to_string_lossy().into_owned();
+    let mut s = session();
+    let a = s.execute("file.place", &json!({"path": primary})).unwrap();
+    let b = s.execute("file.place", &json!({"path": alternate})).unwrap();
+    s.execute("select.set", &json!({"ids": [a["ids"][0], b["ids"][0]]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    s.execute("swatch.new", &json!({"name": "PANTONE 185 C", "color": "#0000ff", "global": true, "spot": true})).unwrap();
+    // An existing image of the source TIFF forces a copy number on the pasted key.
+    let hidden = s.execute("layer.new", &json!({"top": true})).unwrap()["id"].as_u64().unwrap();
+    let visible = s.doc().unwrap().doc.layers.iter().find(|l| l.id.0 != hidden).unwrap().id.0;
+    s.execute("layer.setCurrent", &json!({"id": hidden})).unwrap();
+    let existing = s.execute("file.place", &json!({"path": primary})).unwrap();
+    let NodeKind::Image(image) = &image_of(&s, &existing["ids"][0]).kind else { not_an_image() };
+    let original_key = image.key.clone();
+    s.execute("layer.setCurrent", &json!({"id": visible})).unwrap();
+    let pasted = s.execute("edit.paste", &json!({"center": [50, 50], "swatchConflict": "add"})).unwrap();
+    let NodeKind::Image(image) = &image_of(&s, &pasted["ids"][0]).kind else { not_an_image() };
+    let key = image.key.clone();
+    let renamed = &image.link.as_ref().unwrap().plate_names["PANTONE 185 C"];
+    assert_ne!(renamed, "PANTONE 185 C");
+    assert!(key.starts_with(&format!("{original_key} ")));
+    let alternate_id = pasted["ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|id| matches!(image_of(&s, id).kind, NodeKind::Image(im) if im.link.as_ref().is_some_and(|link| link.path == alternate)))
+        .unwrap();
+    s.execute("layer.move", &json!({"id": alternate_id, "target": hidden})).unwrap();
+    s.execute("layer.setProps", &json!({"id": hidden, "visible": false})).unwrap();
+
+    // The synthetic plates are small enough that Place does not generate a proxy.
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let full = doc.images.get_mut(&key).unwrap();
+    full.proxy = Some(std::sync::Arc::new(crate::tests_links::png(1, 1, crate::tests_links::RED)));
+    crate::tests_links::save(&mut s, &saved);
+    std::fs::remove_file(&primary).unwrap();
+    std::fs::remove_file(&alternate).unwrap();
+    crate::tests_links::open(&mut s, &saved);
+    assert!(s.doc().unwrap().doc.images[&key].is_proxy());
+
+    let print = |s: &mut Session| s.execute("file.print", &json!({"format": "postscript", "settings": {"output": {"mode": "separations"}}})).unwrap();
+    let fallback = "linked image output as its preview";
+    assert!(print(&mut s)["warnings"].to_string().contains(fallback));
+    let changed =
+        single_file(&[("Cyan", plate_eps([255; 4])), ("PANTONE 185 C", plate_eps([0; 4]))], "%%CMYKCustomColor: 0 .91 .76 0 (PANTONE 185 C)\n");
+    std::fs::write(&alternate, changed).unwrap();
+    assert!(print(&mut s)["warnings"].to_string().contains(fallback));
+    std::fs::write(&alternate, eps).unwrap();
+    let reply = print(&mut s);
+    assert!(!reply["warnings"].to_string().contains(fallback), "{}", reply["warnings"]);
+    let ps = vectorcraft_format::base64_decode(reply["dataBase64"].as_str().unwrap()).unwrap();
+    assert!(String::from_utf8_lossy(&ps).contains(&format!("%%PlateColor: {renamed}\n")), "the renamed spot must get its own output plate");
+}
+
+#[test]
 fn update_link_reads_the_plates_again() {
     let dir = temp_dir("update");
     let path = write(&dir, "pic.eps", &two_plates());
@@ -195,6 +658,56 @@ fn update_link_reads_the_plates_again() {
     let sw = s.doc().unwrap().doc.swatch("Varnish").expect("a spot swatch for the plate the file gained");
     assert!(sw.spot);
     assert_eq!(sw.paint, Paint::solid(Color::cmyk(0.0, 0.0, 0.2, 0.0)));
+}
+
+#[test]
+fn pasted_dcs_link_keeps_its_spot_rename_after_reopening_and_updating() {
+    let dir = temp_dir("pasted-ink");
+    let source = write(&dir, "pic.eps", &two_plates());
+    let saved = dir.join("doc.vectorcraft").to_string_lossy().into_owned();
+    let mut s = session();
+    let placed = s.execute("file.place", &json!({ "path": source })).unwrap();
+    s.execute("select.set", &json!({ "ids": placed["ids"] })).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("file.new", &json!({ "width": 100, "height": 100 })).unwrap();
+    s.execute("swatch.new", &json!({ "name": "PANTONE 185 C", "color": "#0000ff", "global": true, "spot": true })).unwrap();
+    let pasted = s.execute("edit.paste", &json!({ "swatchConflict": "add" })).unwrap();
+    let id = image_of(&s, &pasted["ids"][0]).id;
+    let check = |s: &Session, samples: [u8; 4]| {
+        let d = &s.doc().unwrap().doc;
+        let NodeKind::Image(im) = &d.node(id).unwrap().kind else { not_an_image() };
+        let separated = d.images[&im.key].separated().unwrap();
+        assert_eq!(separated.plates[1].name, "PANTONE 185 C 2");
+        assert_eq!(separated.plates[1].data, samples);
+    };
+    check(&s, [128, 0, 128, 0]);
+    s.execute("document.save", &json!({ "path": saved })).unwrap();
+    let mut s = Session::new();
+    s.execute("document.open", &json!({ "path": saved })).unwrap();
+    check(&s, [128, 0, 128, 0]);
+    let changed = single_file(
+        &[("Cyan", plate_eps([0; 4])), ("PANTONE 185 C", plate_eps([255, 0, 255, 0]))],
+        "%%CMYKCustomColor: 0 .91 .76 0 (PANTONE 185 C)\n",
+    );
+    std::fs::write(&source, changed).unwrap();
+    let updated = s.execute("links.update", &json!({ "ids": [id.0] })).unwrap();
+    assert_eq!(updated["updated"], json!([id.0]));
+    check(&s, [0, 255, 0, 255]);
+    let moved = dir.join("moved.eps");
+    std::fs::rename(&source, &moved).unwrap();
+    s.execute("links.relink", &json!({ "ids": [id.0], "path": moved })).unwrap();
+    check(&s, [0, 255, 0, 255]);
+
+    let collision = single_file(
+        &[("PANTONE 185 C", plate_eps([127; 4])), ("PANTONE 185 C 2", plate_eps([255; 4]))],
+        "%%CMYKCustomColor: 0 .91 .76 0 (PANTONE 185 C)\n%%+ 0 .5 .5 0 (PANTONE 185 C 2)\n",
+    );
+    std::fs::write(&moved, collision).unwrap();
+    let update = s.execute("links.update", &json!({ "ids": [id.0] })).unwrap();
+    assert_eq!(update["updated"], json!([]));
+    assert_eq!(update["missing"], json!([]));
+    assert!(update["warnings"][0].as_str().unwrap().contains("image plate names cannot be stored"), "{update}");
+    check(&s, [0, 255, 0, 255]);
 }
 
 #[test]
@@ -244,9 +757,9 @@ fn update_and_relink_draw_the_files_clipping_path_through_a_distorted_images_cor
     };
     let on_page = |s: &Session, x: f64| {
         let map = node(s).image_map().unwrap();
-        [(0.0, 0.0), (x, 0.0), (x, 2.0), (0.0, 2.0)].map(|(px, py)| map.apply(vectorcraft_geom::Point::new(px, py)).unwrap())
+        [(0.0, 0.0), (x, 0.0), (x, 2.0), (0.0, 2.0)].map(|(px, py)| map.apply(craft_geom::Point::new(px, py)).unwrap())
     };
-    let matches = |found: &[vectorcraft_geom::Point], want: &[vectorcraft_geom::Point]| {
+    let matches = |found: &[craft_geom::Point], want: &[craft_geom::Point]| {
         found.len() == want.len() && want.iter().all(|w| found.iter().any(|f| f.distance(*w) < 1e-6))
     };
     assert!(matches(&anchors(&s), &on_page(&s, 1.0)), "the left half: {:?} vs {:?}", anchors(&s), on_page(&s, 1.0));
@@ -290,7 +803,7 @@ fn place_with_replace_draws_the_files_clipping_path_through_a_distorted_images_c
     let anchors: Vec<_> = path.anchors().map(|(_, _, a)| a.p).collect();
     // The left half of the 2 × 2 pixels, where the corners put it.
     let map = node.image_map().unwrap();
-    let want = [(0.0, 0.0), (1.0, 0.0), (1.0, 2.0), (0.0, 2.0)].map(|(x, y)| map.apply(vectorcraft_geom::Point::new(x, y)).unwrap());
+    let want = [(0.0, 0.0), (1.0, 0.0), (1.0, 2.0), (0.0, 2.0)].map(|(x, y)| map.apply(craft_geom::Point::new(x, y)).unwrap());
     assert!(anchors.len() == want.len() && want.iter().all(|w| anchors.iter().any(|a| a.distance(*w) < 1e-6)), "{anchors:?} vs {want:?}");
 }
 
@@ -322,16 +835,159 @@ fn a_changed_plate_file_marks_the_link_modified() {
     let r = s.execute("file.place", &json!({ "path": path })).unwrap();
     let id = image_of(&s, &r["ids"][0]).id;
     assert_eq!(s.execute("links.list", &json!({})).unwrap()["links"][0]["status"], "ok");
-    // Only the plate file changes (a size of its own, so the change shows whatever the clock).
-    write(&dir, "pic.C", format!("{}% more\n", plate_eps([255, 255, 255, 0])).as_bytes());
+    // Only the plate's contents change. Both its byte count and file time stay identical.
+    let plate = dir.join("pic.C");
+    let before = std::fs::metadata(&plate).unwrap();
+    std::fs::write(&plate, plate_eps([255, 255, 255, 0])).unwrap();
+    std::fs::File::options().write(true).open(&plate).unwrap().set_modified(before.modified().unwrap()).unwrap();
+    let after = std::fs::metadata(&plate).unwrap();
+    assert_eq!(before.len(), after.len());
+    assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+    assert_eq!(s.links_view_list(&json!({})).unwrap()["links"][0]["status"], "ok", "the panel does not hash the plate on the caller thread");
+    let modified_links = |report: Value| report["findings"].as_array().unwrap().iter().filter(|finding| finding["code"] == "modifiedLink").count();
+    let link_check =
+        |report: Value| report["checks"].as_array().unwrap().iter().find(|check| check["kind"] == "links").expect("linked file check").clone();
+    let pending = json!({ "kind": "links", "status": "notChecked", "count": 0, "notChecked": 1 });
+    assert_eq!(link_check(s.preflight_panel_report(&json!({"output": "screen"})).unwrap()), pending, "the plate check has not run");
+    s.start_link_scan();
+    s.wait_link_scan();
+    s.poll_link_scan().expect("the background scan completed").unwrap();
+    assert_eq!(s.links_view_list(&json!({})).unwrap()["links"][0]["status"], "modified", "the panel uses the completed scan");
+    assert_eq!(modified_links(s.preflight_panel_report(&json!({"output": "screen"})).unwrap()), 1);
+    assert_eq!(s.links_view_info(&json!({ "id": id.0 })).unwrap()["status"], "modified");
+    s.execute("shape.ellipse", &json!({"x": 40, "y": 20, "width": 10, "height": 10})).unwrap();
+    assert_eq!(modified_links(s.preflight_panel_report(&json!({"output": "screen"})).unwrap()), 1, "a drawing edit keeps the warning");
+    let view_statuses = |s: &mut Session| {
+        [s.links_view_list(&json!({})).unwrap()["links"][0]["status"].clone(), s.links_view_info(&json!({ "id": id.0 })).unwrap()["status"].clone()]
+    };
+    assert_eq!(view_statuses(&mut s), [json!("modified"), json!("modified")], "both views keep the warning across an unrelated edit");
     assert_eq!(s.execute("links.list", &json!({})).unwrap()["links"][0]["status"], "modified");
+    assert_eq!(s.execute("addon.select.byLinkStatus", &json!({"status": "modified"})).unwrap()["selected"], json!([id.0]));
     let u = s.execute("links.update", &json!({})).unwrap();
     assert_eq!(u["updated"], json!([id.0]));
+    assert_eq!(view_statuses(&mut s), [json!("ok"), json!("ok")], "updating the link clears the old warning before the next scan");
+    assert_eq!(link_check(s.preflight_panel_report(&json!({"output": "screen"})).unwrap()), pending, "an updated link has a new fingerprint");
+    s.start_link_scan();
+    s.wait_link_scan();
+    s.poll_link_scan().expect("the background scan completed").unwrap();
+    assert_eq!(
+        link_check(s.preflight_panel_report(&json!({"output": "screen"})).unwrap()),
+        json!({ "kind": "links", "status": "passed", "count": 0, "notChecked": 0 }),
+        "the new fingerprint has been checked"
+    );
     let NodeKind::Image(im) = &s.doc().unwrap().doc.node(id).unwrap().kind else { not_an_image() };
     assert_eq!(s.doc().unwrap().doc.images[&im.key].separated().unwrap().plates[0].data, [0, 0, 0, 255]);
     assert_eq!(s.execute("links.list", &json!({})).unwrap()["links"][0]["status"], "ok");
     std::fs::remove_file(dir.join("pic.C")).unwrap();
     assert_eq!(s.execute("links.list", &json!({})).unwrap()["links"][0]["status"], "modified", "a plate file that is gone");
+}
+
+#[test]
+fn an_unreadable_plate_stays_unchecked_until_a_scan_can_read_it() {
+    use crate::cmd::place::dcs::FingerprintFailure;
+
+    let dir = temp_dir("plate-unreadable");
+    // A failed check for a large plate must bypass the successful-scan cooldown.
+    let mut bytes = plate_eps([0, 255, 255, 255]).into_bytes();
+    bytes.resize(8 * 1024 * 1024, b' ');
+    let plate = write(&dir, "pic.C", &bytes);
+    let main = "%!PS-Adobe-2.0 EPSF-1.2\n%%BoundingBox: 0 0 20 10\n%%CyanPlate: pic.C\n%%EndComments\nshowpage\n";
+    let path = write(&dir, "pic.eps", main.as_bytes());
+    let mut s = session();
+    let placed = s.execute("file.place", &json!({"path": path})).unwrap();
+    let id = image_of(&s, &placed["ids"][0]).id;
+    let params = json!({"output": "screen"});
+    let link_check =
+        |report: Value| report["checks"].as_array().unwrap().iter().find(|check| check["kind"] == "links").expect("linked file check").clone();
+    let scan = |s: &mut Session| {
+        s.start_link_scan();
+        s.wait_link_scan();
+        s.poll_link_scan().expect("the background scan completed").unwrap();
+    };
+    let pending = json!({ "kind": "links", "status": "notChecked", "count": 0, "notChecked": 1 });
+    assert_eq!(link_check(s.execute("document.preflight", &params).unwrap())["status"], "passed");
+    assert_eq!(link_check(s.preflight_panel_report(&params).unwrap()), pending);
+
+    let fault = FingerprintFailure::for_path(&plate);
+    scan(&mut s);
+    assert_eq!(link_check(s.preflight_panel_report(&params).unwrap()), pending, "the worker could not verify the fingerprint");
+    assert_eq!(link_check(s.execute("document.preflight", &params).unwrap()), pending, "explicit Preflight also leaves the plate unchecked");
+
+    let before = std::fs::metadata(&plate).unwrap();
+    let mut rewritten = plate_eps([255, 255, 255, 0]).into_bytes();
+    rewritten.resize(bytes.len(), b' ');
+    std::fs::write(&plate, rewritten).unwrap();
+    std::fs::File::options().write(true).open(&plate).unwrap().set_modified(before.modified().unwrap()).unwrap();
+    let after = std::fs::metadata(&plate).unwrap();
+    assert_eq!((before.len(), before.modified().unwrap()), (after.len(), after.modified().unwrap()));
+    drop(fault);
+    scan(&mut s);
+    assert_eq!(s.links_view_info(&json!({"id": id.0})).unwrap()["status"], "modified", "the next scan retried the pending plate");
+    let report = s.preflight_panel_report(&params).unwrap();
+    assert_eq!(link_check(report.clone())["status"], "failed");
+    assert_eq!(report["findings"][0]["code"], "modifiedLink");
+}
+
+#[test]
+fn a_plate_check_stays_pending_if_its_main_file_returns_after_the_scan() {
+    let dir = temp_dir("plate-main-returns");
+    let plate = write(&dir, "pic.C", plate_eps([0, 255, 255, 255]).as_bytes());
+    let main = "%!PS-Adobe-2.0 EPSF-1.2\n%%BoundingBox: 0 0 20 10\n%%CyanPlate: pic.C\n%%EndComments\nshowpage\n";
+    let path = write(&dir, "pic.eps", main.as_bytes());
+    let mut s = session();
+    s.execute("file.place", &json!({"path": path})).unwrap();
+    let away = dir.join("offline.eps");
+    std::fs::rename(&path, &away).unwrap();
+    let params = json!({"output": "screen"});
+    s.preflight_panel_report(&params).unwrap();
+    s.start_link_scan();
+    s.wait_link_scan();
+    s.poll_link_scan().expect("completed plate scan").unwrap();
+    let before = std::fs::metadata(&plate).unwrap().modified().unwrap();
+    std::fs::write(&plate, plate_eps([255, 255, 255, 0])).unwrap();
+    std::fs::File::options().write(true).open(&plate).unwrap().set_modified(before).unwrap();
+    std::fs::rename(&away, &path).unwrap();
+
+    // The status lookup can see the restored main file; the worker could not check its plate.
+    let report = s.preflight_panel_report(&params).unwrap();
+    let link_check = report["checks"].as_array().unwrap().iter().find(|check| check["kind"] == "links").unwrap();
+    assert_eq!(*link_check, json!({"kind": "links", "status": "notChecked", "count": 0, "notChecked": 1}));
+}
+
+#[test]
+fn retrying_one_unreadable_plate_keeps_the_successful_large_plate_fingerprint() {
+    use crate::cmd::place::dcs::FingerprintFailure;
+
+    let dir = temp_dir("plate-selective-retry");
+    let mut bytes = plate_eps([0, 255, 255, 255]).into_bytes();
+    bytes.resize(8 * 1024 * 1024, b' ');
+    let large = write(&dir, "pic.C", &bytes);
+    let retry = write(&dir, "pic.M", plate_eps([255, 0, 255, 255]).as_bytes());
+    let main = "%!PS-Adobe-2.0 EPSF-1.2\n%%BoundingBox: 0 0 20 10\n%%CyanPlate: pic.C\n%%MagentaPlate: pic.M\n%%EndComments\nshowpage\n";
+    let path = write(&dir, "pic.eps", main.as_bytes());
+    let mut s = session();
+    s.execute("file.place", &json!({"path": path})).unwrap();
+    let params = json!({"output": "screen"});
+    let scan = |s: &mut Session| {
+        s.start_link_scan();
+        s.wait_link_scan();
+        s.poll_link_scan().expect("completed plate scan").unwrap();
+    };
+    let status = |s: &mut Session| {
+        let report = s.preflight_panel_report(&params).unwrap();
+        report["checks"].as_array().unwrap().iter().find(|check| check["kind"] == "links").unwrap()["status"].clone()
+    };
+
+    assert_eq!(status(&mut s), "notChecked");
+    let blocked = FingerprintFailure::for_path(&retry);
+    scan(&mut s);
+    assert_eq!(status(&mut s), "notChecked");
+
+    // A readable plate from the first pass must not be hashed again within the retry cooldown.
+    drop(blocked);
+    let _blocked_large = FingerprintFailure::for_path(&large);
+    scan(&mut s);
+    assert_eq!(status(&mut s), "passed");
 }
 
 #[test]
@@ -449,6 +1105,72 @@ fn a_file_that_lost_its_clipping_path_unclips_the_image() {
         !matches!(doc.node(doc.parent_of(id).unwrap()).unwrap().kind, NodeKind::Group { clip: true, .. }),
         "a plain image isn't clipped by the DCS file's path"
     );
+}
+
+/// [`single_file`] of a Cyan and a spot plate wider than a preview, so a document saved without
+/// its linked files keeps a preview of the image; its composite is drawn through the left
+/// `clip_width` points of the page (`10` or `15`, so the plates stay where the header says).
+fn wide_plates(clip_width: u8) -> Vec<u8> {
+    let wide = |gray: u8| {
+        let hex = format!("{gray:02x}").repeat(300);
+        format!(
+            "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 20 10\n%%EndComments\n20 10 scale\n300 1 8 [300 0 0 -1 0 1] <{hex}> image\nshowpage\n%%Trailer\n%%EOF\n"
+        )
+    };
+    let file = single_file(&[("Cyan", wide(0)), ("PANTONE 185 C", wide(128))], "%%CMYKCustomColor: 0 .91 .76 0 (PANTONE 185 C)\n");
+    let text = String::from_utf8(file).unwrap();
+    text.replacen("10 0 lineto 10 10 lineto", &format!("{clip_width} 0 lineto {clip_width} 10 lineto"), 1).into_bytes()
+}
+
+/// A document saved without its linked files keeps a DCS image's preview. Reopened while that
+/// preview shows (the file changed or missing), Update Links and Relink still know the clip group
+/// of the file's clipping path as the file's: it takes the changed file's new clipping path, and
+/// it goes when the image is relinked to a plain image. A preview saved without the path gets it
+/// when the file is read again.
+#[test]
+fn a_dcs_image_shown_by_its_preview_keeps_the_files_clipping_path_for_the_links_commands() {
+    let dir = temp_dir("preview-clip");
+    let path = write(&dir, "pic.eps", &wide_plates(10));
+    let png = dir.join("plain.png");
+    image::RgbImage::from_pixel(2, 2, image::Rgb([9, 9, 9])).save(&png).unwrap();
+    let saved = dir.join("doc.vectorcraft").to_string_lossy().into_owned();
+    let mut s = session();
+    let r = s.execute("file.place", &json!({ "path": path })).unwrap();
+    let (placed, id) = (NodeId(r["ids"][0].as_u64().unwrap()), image_of(&s, &r["ids"][0]).id);
+    let (width, _) = clip_size(&s.doc().unwrap().doc, placed);
+    let shows_preview = |s: &Session| {
+        let doc = &s.doc().unwrap().doc;
+        let NodeKind::Image(im) = &doc.node(id).unwrap().kind else { not_an_image() };
+        doc.images[&im.key].is_proxy()
+    };
+    // A preview without the path, as a document saved before previews kept it holds.
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let NodeKind::Image(im) = &doc.node(id).unwrap().kind else { not_an_image() };
+    let key = im.key.clone();
+    let blob = doc.images.get_mut(&key).unwrap();
+    *blob = vectorcraft_doc::ImageBlob { proxy: None, ..blob.clone() }.with_proxy();
+    s.execute("document.save", &json!({ "path": saved })).unwrap();
+    // Opened with the file there, then saved again.
+    s.execute("document.open", &json!({ "path": saved })).unwrap();
+    assert!(!shows_preview(&s), "the file is read");
+    s.execute("document.save", &json!({ "path": saved })).unwrap();
+    // Changed: the clip group of the old path takes the new one, and holds the image itself.
+    std::fs::write(&path, wide_plates(15)).unwrap();
+    s.execute("document.open", &json!({ "path": saved })).unwrap();
+    assert!(shows_preview(&s), "the saved preview shows");
+    s.execute("links.update", &json!({ "ids": [id.0] })).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.parent_of(id), Some(placed), "the placed group holds the image itself");
+    let (new_width, _) = clip_size(doc, placed);
+    assert!((new_width - width * 1.5).abs() < 1e-6, "the new clipping path: {new_width} after {width}");
+    // Missing: relinked to a plain image, the placed group stays without the clip.
+    std::fs::remove_file(&path).unwrap();
+    let r = s.execute("document.open", &json!({ "path": saved })).unwrap();
+    assert_eq!(r["missingLinks"][0]["ids"], json!([id.0]), "{r}");
+    assert!(shows_preview(&s), "the saved preview shows");
+    s.execute("links.relink", &json!({ "ids": [id.0], "path": png.to_string_lossy() })).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.node(placed).and_then(plain_group_of_image), Some((false, true)), "the placed group stays, without the clip");
 }
 
 #[test]
@@ -778,7 +1500,7 @@ fn a_clipping_path_given_another_fill_rule_is_not_the_files_and_stays() {
     s.edit("rule", |d, _| {
         let clip = d.node(group).and_then(|g| g.children()).map(|ch| ch[0].id).unwrap();
         if let Some(Node { kind: NodeKind::Path { rule, .. }, .. }) = d.node_mut(clip) {
-            *rule = vectorcraft_geom::FillRule::EvenOdd;
+            *rule = craft_geom::FillRule::EvenOdd;
         }
         Ok(())
     })
@@ -803,7 +1525,7 @@ fn an_even_odd_clipping_path_is_placed_and_matched_under_the_nonzero_rule() {
     let id = image_of(&s, &r["ids"][0]).id;
     let doc = &s.doc().unwrap().doc;
     let clip = &doc.node(group).and_then(|g| g.children()).expect("the file's clip group")[0];
-    assert!(matches!(clip.kind, NodeKind::Path { rule: vectorcraft_geom::FillRule::NonZero, clipping: true, .. }), "{:?}", clip.kind);
+    assert!(matches!(clip.kind, NodeKind::Path { rule: craft_geom::FillRule::NonZero, clipping: true, .. }), "{:?}", clip.kind);
     // The file without its clipping path: the group's clipping path is the file's, and goes.
     let unclipped = String::from_utf8(two_plates()).unwrap().replacen("closepath clip newpath", "closepath newpath     ", 1);
     std::fs::write(&path, unclipped.as_bytes()).unwrap();

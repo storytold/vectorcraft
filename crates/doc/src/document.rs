@@ -74,15 +74,25 @@ impl Document {
             puppet,
             new_art,
             dimensions,
+            svg_size_in_points,
+            connectors,
             retired_artboard_id: _,
+            type_measured: _,
             opened_artboard: _,
             units_from_file: _,
             index: _,
             guide_cache: _,
             inline_cycles: _,
             mounted_art: _,
+            prepared_placed: _,
+            placed_preview_keys: _,
+            placed_preview_read_limit: _,
+            image_preview_read_limit: _,
+            placed_reads: _,
+            brush_plate,
         } = self;
-        *version == other.version
+        *brush_plate == other.brush_plate
+            && *version == other.version
             && *title == other.title
             && *template == other.template
             && *units == other.units
@@ -151,6 +161,8 @@ impl Document {
             }
             && *new_art == other.new_art
             && *dimensions == other.dimensions
+            && *svg_size_in_points == other.svg_size_in_points
+            && *connectors == other.connectors
     }
 
     /// Document Raster Effects Settings › Resolution in ppi, 1 to 2400 (72 when the stored value
@@ -262,13 +274,22 @@ impl Document {
             puppet: None,
             new_art: Default::default(),
             dimensions: false,
+            svg_size_in_points: false,
+            connectors: false,
             retired_artboard_id: Default::default(),
+            type_measured: Default::default(),
             opened_artboard: None,
             units_from_file: false,
             index: Default::default(),
             guide_cache: Default::default(),
             inline_cycles: Default::default(),
             mounted_art: vec![],
+            prepared_placed: Default::default(),
+            placed_preview_keys: Default::default(),
+            placed_preview_read_limit: Default::default(),
+            image_preview_read_limit: Default::default(),
+            placed_reads: Default::default(),
+            brush_plate: None,
         };
         let id = d.alloc_id();
         d.layers.push(Arc::new(Node::layer(id, "Layer 1", LayerColor::Preset(0))));
@@ -318,7 +339,7 @@ impl Document {
     /// it, read once and without copying its index path; otherwise, and when that place no longer holds it, as
     /// [`Document::index_path`] finds it.
     pub fn node(&self, id: NodeId) -> Option<&Node> {
-        if let Some(n) = self.index.get().and_then(|cached| cached.node_in(&self.layers, id)) {
+        if let Some(n) = self.index.get().and_then(|cached| cached.node_in(&self.layers, id).or_else(|| cached.added_node_in(&self.layers, id))) {
             crate::id_index::note_path_lookup();
             return Some(n);
         }
@@ -365,10 +386,21 @@ impl Document {
             Some(None) => return self.walk_index_path(id),
             _ => {}
         }
+        let stale = cached.contains_key(&id);
+        // An id the table doesn't have, at the path an earlier walk found for it, while the node
+        // there still has the id.
+        if !stale
+            && let Some(p) = cached.added(&id)
+            && self.node_at(&p).is_some_and(|n| n.id == id)
+        {
+            return Some(p);
+        }
         // A stale path (the tree changed) or an id the cache doesn't have (deleted or added
         // since): walk, and rebuild now and then.
         let found = self.walk_index_path(id);
-        let stale = cached.contains_key(&id);
+        if !stale && let Some(p) = &found {
+            cached.note_added(id, p);
+        }
         if (stale || found.is_some()) && self.index.missed() {
             self.index.rebuild(&self.layers);
         }
@@ -425,21 +457,35 @@ impl Document {
         // Cached paths that still check out ([`id_index`]); the rest take one walk. For a good
         // share of the document, one walk is quicker than checking each cached path.
         if let Some(cache) = self.index.get().filter(|c| want.len().saturating_mul(8) < c.len()) {
-            want.retain(|id| match cache.get(id) {
-                Some(Some(p)) if self.node_at(&p).is_some_and(|n| n.id == *id) => {
+            want.retain(|id| match self.cached_path(&cache, *id) {
+                Some(p) => {
                     out.insert(*id, p);
                     false
                 }
-                _ => true,
+                None => true,
             });
         }
         if !want.is_empty() {
             crate::id_index::note_tree_walk();
             let mut rest = HashMap::with_capacity(want.len());
             walk(&self.layers, &want, &mut Vec::new(), &mut rest);
+            // The cache keeps the paths of found ids it doesn't have, for the next lookup.
+            if let Some(cache) = self.index.get().filter(|_| rest.len() <= crate::id_index::ADDED_PATHS) {
+                rest.iter().for_each(|(id, p)| cache.note_added(*id, p));
+            }
             out.extend(rest);
         }
         out
+    }
+
+    /// The path the lookup cache `cache` has for `id`, while the node there has the id: the table's
+    /// path, or for an id the table doesn't have, the path an earlier walk found ([`id_index`]).
+    fn cached_path(&self, cache: &crate::id_index::Paths, id: NodeId) -> Option<Vec<usize>> {
+        let p = match cache.get(&id) {
+            Some(p) => p?,
+            None => cache.added(&id)?,
+        };
+        self.node_at(&p).is_some_and(|n| n.id == id).then_some(p)
     }
 
     /// Every node whose id is in `ids`, in tree order (the order of [`Document::walk`]): unlike
@@ -452,7 +498,8 @@ impl Document {
         let want: std::collections::HashSet<NodeId, std::hash::BuildHasherDefault<crate::id_index::IdHasher>> = ids.into_iter().collect();
         // As in `index_paths`, one walk is quicker than checking the cached paths of a good share
         // of the document.
-        if let Some(cache) = self.index.get().filter(|c| want.len().saturating_mul(8) < c.len()) {
+        let cache = self.index.get().filter(|c| want.len().saturating_mul(8) < c.len());
+        if let Some(cache) = &cache {
             let mut paths = Vec::with_capacity(want.len());
             let cached = want.iter().all(|id| match cache.get(id) {
                 Some(Some(p)) if self.node_at(&p).is_some_and(|n| n.id == *id) => {
@@ -476,6 +523,10 @@ impl Document {
                     out.push(n);
                 }
             });
+            // Found ids the table doesn't have count toward a rebuild for later ordered lookups.
+            if cache.is_some_and(|cache| out.iter().any(|n| !cache.contains_key(&n.id))) && self.index.missed() {
+                self.index.rebuild(&self.layers);
+            }
         }
         out
     }
@@ -572,22 +623,41 @@ impl Document {
         fn holds_dimension(n: &Node) -> bool {
             n.extras().dimension.is_some() || n.children().into_iter().flatten().any(|c| holds_dimension(c))
         }
+        fn holds_connector(n: &Node) -> bool {
+            n.extras().connector.is_some() || n.children().into_iter().flatten().any(|c| holds_connector(c))
+        }
         let id = node.id;
         self.check_ruler_guide_place(&node, parent)?;
         let dimension = !self.dimensions && holds_dimension(&node);
+        let connector = !self.connectors && holds_connector(&node);
+        let index = if parent.and_then(|p| self.node(p)).is_some_and(|n| matches!(&n.kind, NodeKind::Repeat(r) if r.boundary().is_some())) {
+            index.min(self.children(parent).map_or(0, |c| c.len().saturating_sub(1)))
+        } else {
+            index
+        };
         let ch = self.children_mut(parent)?;
         let i = Node::insert_index(ch, index, &node);
         ch.insert(i, Arc::new(node));
         self.dimensions |= dimension;
+        self.connectors |= connector;
         Ok(id)
     }
 
     /// Remove a node and return it.
     pub fn remove(&mut self, id: NodeId) -> Result<Arc<Node>, DocError> {
-        let parent = self.parent_of(id);
         let path = self.index_path(id).ok_or(DocError::NoNode(id))?;
-        let idx = *path.last().ok_or(DocError::NoNode(id))?;
-        let ch = self.children_mut(parent)?;
+        self.remove_at(id, &path)
+    }
+
+    /// Remove the node at `path`, the index path [`Document::index_path`] gave for `id`, and return it.
+    fn remove_at(&mut self, id: NodeId, path: &[usize]) -> Result<Arc<Node>, DocError> {
+        let (&idx, up) = path.split_last().ok_or(DocError::NoNode(id))?;
+        if let Some(Node { kind: NodeKind::Repeat(r), .. }) = self.node_at(up)
+            && r.boundary().is_some_and(|b| b.id == id)
+        {
+            return Err(DocError::Invalid("release the Repeater before removing its boundary".into()));
+        }
+        let ch = self.children_at(up).ok_or(DocError::NoNode(id))?;
         if idx >= ch.len() {
             return Err(DocError::NoNode(id));
         }
@@ -602,10 +672,16 @@ impl Document {
         {
             return Err(DocError::Invalid("cannot move an object into itself".into()));
         }
-        if let Some(n) = self.node(id) {
+        let path = self.index_path(id).ok_or(DocError::NoNode(id))?;
+        if let Some(n) = self.node_at(&path) {
             self.check_ruler_guide_place(n, parent)?;
         }
-        let n = self.remove(id)?;
+        let n = self.remove_at(id, &path)?;
+        let index = if parent.and_then(|p| self.node(p)).is_some_and(|n| matches!(&n.kind, NodeKind::Repeat(r) if r.boundary().is_some())) {
+            index.min(self.children(parent).map_or(0, |c| c.len().saturating_sub(1)))
+        } else {
+            index
+        };
         let ch = self.children_mut(parent)?;
         let i = Node::insert_index(ch, index, &n);
         ch.insert(i, n);
@@ -623,9 +699,15 @@ impl Document {
 
     /// Position of `id` within its parent: (parent, index, sibling count).
     pub fn position(&self, id: NodeId) -> Option<(Option<NodeId>, usize, usize)> {
-        let parent = self.parent_of(id);
-        let idx = *self.index_path(id)?.last()?;
-        let n = self.children(parent)?.len();
+        let path = self.index_path(id)?;
+        let (&idx, up) = path.split_last()?;
+        let (parent, n) = match up {
+            [] => (None, self.layers.len()),
+            _ => {
+                let parent = self.node_at(up)?;
+                (Some(parent.id), parent.children()?.len())
+            }
+        };
         Some((parent, idx, n))
     }
 
@@ -638,7 +720,7 @@ impl Document {
     /// each listed node where it is, until the nodes removed since it was built are half its
     /// entries; otherwise it is cleared.
     pub fn remove_many(&mut self, ids: &[NodeId]) -> Result<Vec<Arc<Node>>, DocError> {
-        let places = self.places(ids)?;
+        let places = self.places(ids, true)?;
         // Each listed node's place in the cache's table, while the cache has it where it is.
         let gone = self.index.get().and_then(|cache| {
             let listed = places.iter().flat_map(|(up, kids)| kids.iter().map(move |&(i, k)| (up, i, k)));
@@ -672,7 +754,7 @@ impl Document {
     /// builds from them (in the order of `ids`) in the parent of the last of them, at that node's
     /// index less the number of listed nodes below it there. Returns the new node's id.
     pub fn wrap(&mut self, ids: &[NodeId], make: impl FnOnce(Vec<Arc<Node>>) -> Node) -> Result<NodeId, DocError> {
-        let places = self.places(ids)?;
+        let places = self.places(ids, true)?;
         let last = ids.len().checked_sub(1);
         let found = places.iter().find_map(|(up, kids)| kids.iter().find(|(_, k)| Some(*k) == last).map(|(i, _)| (up.clone(), *i)));
         let Some((up, i)) = found else { return Err(DocError::Invalid("nothing to wrap".into())) };
@@ -695,7 +777,7 @@ impl Document {
     /// another listed anchor, it fails with `NoNode` and leaves the document as it was.
     pub fn insert_beside(&mut self, items: Vec<(NodeId, Vec<Node>)>, replace: bool) -> Result<(), DocError> {
         let anchors: Vec<NodeId> = items.iter().map(|(id, _)| *id).collect();
-        let places = self.places(&anchors)?;
+        let places = self.places(&anchors, true)?;
         let mut lists: Vec<Vec<Node>> = items.into_iter().map(|(_, nodes)| nodes).collect();
         self.edit_children(places, |k, anchor, children| {
             if !replace {
@@ -709,10 +791,11 @@ impl Document {
     }
 
     /// Put each list of nodes in `items` directly below its anchor, in list order, in one pass over
-    /// the children of each parent. It fails as [`Document::insert_beside`] does.
+    /// the children of each parent. It fails as [`Document::insert_beside`] does, except that
+    /// a Repeater boundary is allowed: insertion below keeps that boundary last.
     pub fn insert_below(&mut self, items: Vec<(NodeId, Vec<Node>)>) -> Result<(), DocError> {
         let anchors: Vec<NodeId> = items.iter().map(|(id, _)| *id).collect();
-        let places = self.places(&anchors)?;
+        let places = self.places(&anchors, false)?;
         let mut lists: Vec<Vec<Node>> = items.into_iter().map(|(_, nodes)| nodes).collect();
         self.edit_children(places, |k, anchor, children| {
             let nodes = lists.get_mut(k).map(std::mem::take).unwrap_or_default();
@@ -724,8 +807,9 @@ impl Document {
     }
 
     /// Where each of `ids` is ([`Places`]). Fails with `NoNode` for an id that is not in the tree,
-    /// is listed twice or lies inside another listed node.
-    fn places(&self, ids: &[NodeId]) -> Result<Places, DocError> {
+    /// is listed twice or lies inside another listed node. With `protect_boundary`, also
+    /// refuse anchors whose removal or replacement would change a Repeater boundary.
+    fn places(&self, ids: &[NodeId], protect_boundary: bool) -> Result<Places, DocError> {
         let paths = self.index_paths(ids.iter().copied());
         let mut places = Places::new();
         for (k, id) in ids.iter().enumerate() {
@@ -751,6 +835,14 @@ impl Document {
         let inner = nested.and_then(|(_, kids)| kids.first()).map(|(_, k)| *k);
         if let Some(id) = twice.or(inner).and_then(|k| ids.get(k)) {
             return Err(DocError::NoNode(*id));
+        }
+        for id in ids {
+            if protect_boundary
+                && let Some(Node { kind: NodeKind::Repeat(r), .. }) = self.parent_of(*id).and_then(|p| self.node(p))
+                && r.boundary().is_some_and(|b| b.id == *id)
+            {
+                return Err(DocError::Invalid("release the Repeater before removing its boundary".into()));
+            }
         }
         Ok(places)
     }

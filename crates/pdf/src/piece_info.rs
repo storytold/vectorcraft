@@ -123,7 +123,7 @@ mod tests {
     fn every_page_refers_to_the_one_data_dictionary() {
         let mut doc = Document::new(200.0, 100.0);
         let mut second = doc.artboards[0].clone();
-        (second.id, second.name, second.rect) = (2, "Back".into(), vectorcraft_geom::Rect::new(240.0, 0.0, 440.0, 100.0));
+        (second.id, second.name, second.rect) = (2, "Back".into(), craft_geom::Rect::new(240.0, 0.0, 440.0, 100.0));
         doc.artboards.push(second);
         let opts = PdfOptions { private_data: Some(data(10)), ..PdfOptions::uncompressed() };
         let pdf = export(&doc, &opts).unwrap();

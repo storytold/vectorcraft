@@ -49,6 +49,10 @@ impl Picker {
     pub(crate) fn cancel(&self) {
         self.files.answer(Picked::Cancelled);
     }
+    /// The newest open pick fails with `why`, as the browser's picker does when it cannot read the file.
+    pub(crate) fn fail(&self, why: &str) {
+        self.files.answer(Picked::Failed(why.into()));
+    }
     /// The bytes a save through the service (`Files::save`) wrote to `path`.
     pub(crate) fn file(&self, path: &str) -> Option<Vec<u8>> {
         self.files.file(std::path::Path::new(path))
@@ -70,11 +74,36 @@ pub(crate) fn scripted_sheets(app: &mut VectorcraftApp, on: bool) -> Picker {
     scripted_files(app, ScriptedFiles::held().sheets(on))
 }
 
+/// [`scripted`] with a browser's file service: picks answer names and contents, not paths.
+pub(crate) fn scripted_browser(app: &mut VectorcraftApp) -> Picker {
+    scripted_files(app, ScriptedFiles::held().in_browser())
+}
+
 /// [`scripted`] with `files` as the app's file service: the app's host carries it, and so does the
 /// window's context, as a frame installs the app's host there.
 fn scripted_files(app: &mut VectorcraftApp, files: ScriptedFiles) -> Picker {
     let files = Arc::new(files);
     install_files(app, files.clone());
+    picker(app, files)
+}
+
+/// [`scripted_browser`] installed as the web shell installs its file service: in the window's context only, while
+/// the app's own host keeps its default service, which has no picker.
+pub(crate) fn scripted_web(app: &mut VectorcraftApp) -> Picker {
+    let files = Arc::new(ScriptedFiles::held().in_browser());
+    install_window_files(app, files.clone());
+    picker(app, files)
+}
+
+/// Makes `files` the file service of `app`'s window's context only, as the web shell installs its browser service;
+/// the app's own host keeps its service. An app without a window gets one.
+pub(crate) fn install_window_files(app: &mut VectorcraftApp, files: Arc<ScriptedFiles>) {
+    let ctx = app.ui_ctx.get_or_insert_with(crate::testing::ui_context).clone();
+    app.host.with_files(files).install(&ctx);
+}
+
+/// The [`Picker`] of `files`, with the reader and writer [`scripted`] describes.
+fn picker(app: &mut VectorcraftApp, files: Arc<ScriptedFiles>) -> Picker {
     let written = Rc::new(RefCell::new(Vec::new()));
     let w = written.clone();
     app.services.read.get_or_insert_with(|| Box::new(|_: &str| Ok(SVG.to_vec())));
@@ -197,6 +226,27 @@ fn app() -> VectorcraftApp {
     VectorcraftApp::new(Session::new(), Services::default())
 }
 
+/// File › Open and Install Plug-in ask for no second picker while a file dialog is still open, and
+/// say so; an open picker that fails says why, and opens nothing (#6160).
+#[test]
+fn an_open_picker_is_refused_while_a_dialog_is_open_and_a_failed_one_says_why() {
+    for command in ["file.open", "ui.installPlugin"] {
+        let mut app = app();
+        let picker = scripted(&mut app);
+        asks(&mut app, command);
+        for again in ["file.open", "ui.installPlugin"] {
+            assert_eq!(app.run(again, json!({})), Err(file_asks::busy().to_string()), "{again} after {command}");
+        }
+        assert_eq!(picker.requests().len(), 1, "no second picker waits behind the first after {command}");
+        picker.fail("the file could not be read");
+        settle(&mut app);
+        assert_eq!(app.ui.status, "the file could not be read", "{command}");
+        assert!(app.session.documents().is_empty(), "{command}");
+        asks(&mut app, command);
+        assert_eq!(picker.requests().len(), 2, "{command} asks again once the first answered");
+    }
+}
+
 /// The picks' answers, then the rest of a frame's pumps (Save Changes goes on once its save is written).
 fn settle(app: &mut VectorcraftApp) {
     let ctx = app.ui_ctx.clone().unwrap_or_default();
@@ -313,7 +363,7 @@ fn a_command_asks_for_a_file_and_goes_on_with_the_answer() {
     let rows: [(&str, PickKind, Answer, Then); 3] = [
         (
             "file.open",
-            PickKind::Open,
+            PickKind::OpenMany,
             |p| p.answer(&["/art/a.svg"]),
             |app, _| {
                 assert_eq!(app.session.documents().len(), 2);
@@ -547,6 +597,37 @@ fn keyboard_shortcuts_export_text_writes_the_format_picked_in_its_save_dialog() 
     }
 }
 
+/// In the document portal, which takes only the name its save panel answered, Export Text writes
+/// nothing under a name it had to change (`list` with the sheet picked): the panel opens again in the
+/// answer's folder, suggesting `list.pdf` and offering only the sheet, and its answer is written.
+#[test]
+fn keyboard_shortcuts_export_text_asks_again_for_a_name_the_document_portal_did_not_grant() {
+    let portal = "/run/user/1000/doc/a1b2c3d4";
+    let mut app = app();
+    let picker = scripted(&mut app);
+    let files: Rc<RefCell<Vec<String>>> = Default::default();
+    let f = files.clone();
+    app.services.write = Some(Box::new(move |path: &str, _: &[u8]| {
+        f.borrow_mut().push(path.to_string());
+        Ok(())
+    }));
+    app_frame(&app.ui_ctx.clone().unwrap(), &mut app, false);
+    let _ = app.run("shortcuts.exportText", json!({}));
+    picker.answer_saved(&format!("{portal}/list"), Some(1));
+    settle(&mut app);
+    assert!(files.borrow().is_empty(), "nothing is written under a name the portal did not grant: {:?}", files.borrow());
+    let requests = picker.requests();
+    let [_, again] = requests.as_slice() else { panic!("the save panel opens again: {requests:?}") };
+    assert_eq!(again.file_name.as_deref(), Some("list.pdf"));
+    assert_eq!(again.directory.as_deref(), Some(std::path::Path::new(portal)));
+    assert_eq!(again.filters.iter().map(|f| f.extensions.join(",")).collect::<Vec<_>>(), ["pdf"]);
+    assert!(app.ui.status.contains("list.pdf"), "{}", app.ui.status);
+    picker.answer_saved(&format!("{portal}/list.pdf"), Some(0));
+    settle(&mut app);
+    assert_eq!(files.borrow().as_slice(), [format!("{portal}/list.pdf")]);
+    assert_eq!(picker.requests().len(), 2, "a granted name is written without asking again");
+}
+
 /// Keyboard Shortcuts' Import opens a shortcut set another app saved as text (`.kys`) in a review
 /// over the dialog when its file dialog answers; Cancel shows Keyboard Shortcuts again.
 #[test]
@@ -749,6 +830,102 @@ fn an_open_answer_goes_on_after_the_active_document_closes() {
     assert_ne!(app.ui.status, file_asks::closed());
 }
 
+/// The paths of the open documents, in tab order.
+fn document_paths(app: &VectorcraftApp) -> Vec<Option<String>> {
+    app.session.documents().iter().map(|d| d.path.clone()).collect()
+}
+
+/// File › Open's picker takes several files, and each opens in its own tab in the order picked (#11373).
+#[test]
+fn file_open_opens_each_picked_file_in_its_own_tab() {
+    let mut app = app();
+    let picker = scripted_sheets(&mut app, false);
+    asks(&mut app, "file.open");
+    assert_eq!(picker.requests().last().map(|r| r.kind), Some(PickKind::OpenMany), "the picker takes several files");
+    picker.answer(&["/art/b.svg", "/art/a.svg"]);
+    settle(&mut app);
+    assert_eq!(document_paths(&app), [Some("/art/b.svg".to_string()), Some("/art/a.svg".to_string())]);
+}
+
+/// A picked file that can't be read is reported for that file, and the files picked after it open
+/// once the message is closed.
+#[test]
+fn file_open_reports_an_unreadable_file_and_opens_the_others() {
+    let mut app = app();
+    app.services.read = Some(Box::new(|path: &str| if path.ends_with("gone.svg") { Err("no such file".into()) } else { Ok(SVG.to_vec()) }));
+    let picker = scripted_sheets(&mut app, false);
+    asks(&mut app, "file.open");
+    picker.answer(&["/art/a.svg", "/art/gone.svg", "/art/c.svg"]);
+    settle(&mut app);
+    assert_eq!(
+        crate::dialogs::confirm::open_message(&app),
+        Some(("Can't open “gone.svg”.".to_string(), "no such file".to_string())),
+        "a dialog names the file that failed"
+    );
+    assert_eq!(document_paths(&app), [Some("/art/a.svg".to_string())], "the next file waits for the message to close");
+    let message = top(&app);
+    answer_dialog(&mut app, message, &[], true);
+    crate::opening::poll(&mut app);
+    assert_eq!(document_paths(&app), [Some("/art/a.svg".to_string()), Some("/art/c.svg".to_string())]);
+}
+
+/// Two PDFs picked together in File › Open each get their own Import PDF prompt, showing that
+/// file with fresh page options, and the pages chosen in each prompt open from that file (#11373).
+#[test]
+fn file_open_keeps_each_pdf_import_question_with_its_file() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+
+    let mut app = app();
+    let a = "/art/a.pdf";
+    let b = "/art/b.pdf";
+    let make = |width| pdf(&[PdfPage::new(width, 100.0, "0 0 10 10 re f"), PdfPage::new(width + 20.0, 100.0, "0 0 10 10 re f")], None);
+    let first = make(100.0);
+    let second = make(200.0);
+    app.services.read = Some(Box::new(move |path: &str| match path {
+        path if path == a => Ok(first.clone()),
+        path if path == b => Ok(second.clone()),
+        _ => Err("unexpected test path".into()),
+    }));
+    let picker = scripted_sheets(&mut app, false);
+    asks(&mut app, "file.open");
+    picker.answer(&[a, b]);
+    settle(&mut app);
+    crate::opening::poll(&mut app);
+
+    let first_dialog = find(&app, "importPdf").expect("the first PDF asks");
+    assert_eq!(open_dialogs(&app).len(), 1);
+    let fields = fields_of(&app, first_dialog).expect("the first prompt shows its file and pages");
+    assert_eq!(fields["path"], json!(a));
+    assert_eq!(fields["pageCount"], json!(2));
+    assert!(app.session.documents().is_empty());
+    answer_dialog(&mut app, first_dialog, &[("allPages", json!(false)), ("range", json!("1"))], true);
+    let doc = app.session.active().expect("the first PDF opened");
+    assert!(doc.path.is_none());
+    assert_eq!(doc.links_from.as_deref(), Some(a));
+    assert_eq!(doc.doc.artboards.len(), 1);
+    assert_eq!(doc.doc.artboards[0].rect.width(), 100.0);
+    assert!(open_dialogs(&app).is_empty(), "the first prompt closes before the next file is polled");
+
+    crate::opening::poll(&mut app);
+    let second_dialog = find(&app, "importPdf").expect("the second PDF asks after the first");
+    assert_eq!(open_dialogs(&app).len(), 1);
+    let fields = fields_of(&app, second_dialog).expect("the second prompt shows its file and pages");
+    assert_eq!(fields["path"], json!(b));
+    assert_eq!(fields["pageCount"], json!(2));
+    assert_eq!(fields["allPages"], json!(true), "the second prompt starts with fresh page options");
+    assert_eq!(fields["range"], json!(""), "the second prompt does not keep the first file's range");
+    assert_eq!(app.session.documents().len(), 1, "the second document waits for its own answer");
+    answer_dialog(&mut app, second_dialog, &[("allPages", json!(false)), ("range", json!("2"))], true);
+    let doc = app.session.active().expect("the second PDF opened");
+    assert!(doc.path.is_none());
+    assert_eq!(doc.links_from.as_deref(), Some(b));
+    assert_eq!(doc.doc.artboards.len(), 1);
+    assert_eq!(doc.doc.artboards[0].rect.width(), 220.0);
+    assert!(open_dialogs(&app).is_empty(), "the second prompt also closes after its answer");
+    let sources: Vec<_> = app.session.documents().iter().map(|doc| doc.links_from.as_deref()).collect();
+    assert_eq!(sources, [Some(a), Some(b)]);
+}
+
 /// Save Changes' Save, answered by its Save panel, saves and closes the document it asked about,
 /// even when an earlier document closed meanwhile, then asks about the next one.
 #[test]
@@ -799,6 +976,57 @@ fn save_changes_answered_by_a_save_dialog_keeps_the_front_document() {
     assert_eq!(picker.written(), ["/art/b.vectorcraft"], "{}", app.ui.status);
     assert_eq!(app.session.documents().iter().map(|d| d.uid).collect::<Vec<_>>(), [uids[0], uids[2]]);
     assert_eq!(app.session.active().map(|d| d.uid), Some(uids[0]), "A is in front again");
+}
+
+/// A modified document read from `path`, marked converted (an older native file) or recovered.
+fn converted_or_recovered(app: &mut VectorcraftApp, path: &str, recovered: bool) {
+    app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    let st = app.session.active_mut().unwrap();
+    st.path = Some(path.into());
+    st.format = "vectorcraft";
+    st.converted = !recovered;
+    st.recovered = recovered;
+}
+
+/// File › Save on a converted or recovered document asks where to save, suggesting its name in its
+/// folder, writes the answer and leaves the document saved there; the file it was read from is
+/// not written (#11305).
+#[test]
+fn save_of_a_converted_or_recovered_document_asks_where_to_save() {
+    for recovered in [false, true] {
+        let mut app = app();
+        let picker = scripted(&mut app);
+        converted_or_recovered(&mut app, "/art/poster.vectorcraft", recovered);
+        asks(&mut app, "file.save");
+        let request = picker.requests().pop().expect("a Save panel");
+        assert_eq!(request.kind, PickKind::Save);
+        assert_eq!(request.file_name.as_deref(), Some("poster.vectorcraft"), "recovered: {recovered}");
+        assert_eq!(request.directory, Some(PathBuf::from("/art")), "recovered: {recovered}");
+        picker.answer_saved("/art/poster 2.vectorcraft", None);
+        settle(&mut app);
+        assert_eq!(picker.written(), ["/art/poster 2.vectorcraft"], "recovered: {recovered}: {}", app.ui.status);
+        let st = app.session.active().unwrap();
+        assert_eq!(st.path.as_deref(), Some("/art/poster 2.vectorcraft"));
+        assert!(!st.is_dirty() && !st.converted && !st.recovered, "recovered: {recovered}");
+    }
+}
+
+/// Closing a modified converted document: Save Changes' Save asks where to save, and the document
+/// closes once the answer is written (#11305).
+#[test]
+fn save_changes_on_a_converted_document_asks_where_to_save() {
+    let mut app = app();
+    let picker = scripted_sheets(&mut app, false);
+    converted_or_recovered(&mut app, "/art/poster.vectorcraft", false);
+    app.run("file.close", json!({"index": 0})).unwrap();
+    let id = top(&app);
+    answer_dialog(&mut app, id, &[], true);
+    assert_eq!(picker.requests().iter().map(|r| r.kind).collect::<Vec<_>>(), [PickKind::Save], "{}", app.ui.status);
+    picker.answer_saved("/art/poster 2.vectorcraft", None);
+    settle(&mut app);
+    assert_eq!(picker.written(), ["/art/poster 2.vectorcraft"], "{}", app.ui.status);
+    assert!(app.session.documents().is_empty(), "the document closed once it was saved");
 }
 
 /// One whole frame of the app (its logic and its window, then the close path the desktop host runs); `close` presses
@@ -879,7 +1107,7 @@ fn missing_fonts_says_why_the_folder_picked_wasnt_searched() {
     let picker = scripted(&mut app);
     app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
     app.services.write = None;
-    let root = std::fs::canonicalize(vectorcraft_testkit::temp_dir("missing-fonts-refused")).unwrap();
+    let root = vectorcraft_engine::cmd::findfiles::real_path(vectorcraft_testkit::temp_dir("missing-fonts-refused")).unwrap();
     app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
     app.run("text.create", json!({"x": 10, "y": 40, "text": "Type", "font": "Findme Sans 3"})).unwrap();
     let doc = root.join("doc.vectorcraft");

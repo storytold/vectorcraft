@@ -633,7 +633,7 @@ fn heads(h: &Host, st: &DocState) -> std::result::Result<Rc<Vec<NodeId>>, HostEr
     {
         return Ok(ids.clone());
     }
-    let ids = frame_ids(h, st);
+    let ids = frame_ids(h, st)?;
     h.charge_call(ids.len() as u64 + st.doc.text_threads.iter().map(|t| t.len() as u64).sum::<u64>())?;
     // A frame listed by an earlier thread belongs to that one, as `story_of` finds it.
     let (mut threaded, mut first) = (HashSet::new(), HashSet::new());

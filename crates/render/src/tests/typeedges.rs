@@ -1,13 +1,13 @@
 //! Character panel › Anti-aliasing Method: type drawn as pixels with None, Sharp, Crisp or Strong
 //! edges.
 
+use craft_geom::Point;
+use craft_geom::shapes::rectangle;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::pattern::{PatternDef, PatternEdit};
 use vectorcraft_doc::text::{CharStyle, InlineArt, TextObject, TextRun, TypeAntiAlias};
 use vectorcraft_doc::{Appearance, AppearanceItem, Effect, FillLayer, Node, NodeKind, TextKind};
-use vectorcraft_geom::Point;
-use vectorcraft_geom::shapes::rectangle;
 
 use crate::options::MAX_CONTEXT_SIDE;
 use crate::*;
@@ -671,7 +671,7 @@ fn type_in_a_translucent_scatter_brush_stroke_keeps_its_opacity() {
         if let Some(st) = ap.stroke_mut() {
             st.brush = Some("Letters".into());
         }
-        let line = vectorcraft_geom::shapes::line(Point::new(20.0, 45.0), Point::new(240.0, 45.0));
+        let line = craft_geom::shapes::line(Point::new(20.0, 45.0), Point::new(240.0, 45.0));
         let mut n = Node::path(d.alloc_id(), line, ap);
         n.opacity = opacity;
         let l = d.layers[0].id;

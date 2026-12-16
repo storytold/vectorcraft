@@ -62,6 +62,108 @@ fn open(app: &mut VectorcraftApp) {
 }
 
 #[test]
+fn filename_pattern_numbers_the_artboards_and_reopens_with_the_exported_value() {
+    let (mut app, log) = app(2, true);
+    for (index, name) in ["Cover", "Inside"].into_iter().enumerate() {
+        app.run("artboard.rename", json!({"index": index, "name": name})).unwrap();
+    }
+    open(&mut app);
+    assert_eq!(field(&app, "name"), "");
+    set(&mut app, "prefix", json!("proof-"));
+    set(&mut app, "name", json!("<name>-####"));
+    set(&mut app, "subfolders", json!(false));
+    try_confirm(&mut app).unwrap();
+    {
+        let log = log.borrow();
+        let [(_, bytes)] = log.as_slice() else { panic!("one download with both artboards") };
+        assert_eq!(zip_names(bytes), ["proof-Cover-0001.png", "proof-Inside-0002.png"]);
+    }
+    open(&mut app);
+    assert_eq!(field(&app, "name"), "<name>-####");
+    set(&mut app, "name", json!(""));
+    try_confirm(&mut app).unwrap();
+    let log = log.borrow();
+    assert_eq!(zip_names(&log.last().unwrap().1), ["proof-Cover.png", "proof-Inside.png"]);
+}
+
+#[test]
+fn filename_pattern_reuses_the_documents_saved_date() {
+    let (mut app, log) = app(1, true);
+    let active = app.session.active_mut().unwrap();
+    Arc::make_mut(&mut active.doc).export_settings =
+        Map::from_iter([("name".into(), json!("<date>-<name>")), ("date".into(), json!("2022-04-09")), ("folders".into(), json!("none"))]);
+    open(&mut app);
+    try_confirm(&mut app).unwrap();
+    assert_eq!(log.borrow().iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["20220409-Artboard 1.png"]);
+    assert_eq!(app.run("document.exportSettings", json!({})).unwrap()["settings"]["date"], "2022-04-09");
+}
+
+#[test]
+fn export_presets_keep_explicit_dates_and_ignore_an_old_invalid_document_counter() {
+    let (mut app, log) = app(1, true);
+    let saved = app
+        .run(
+            "document.exportPresets.save",
+            json!({
+                "name": "Dated",
+                "settings": {"name": "<date>-<name>-#", "date": "2022-04-09", "counterStart": 50, "counterPer": "file"},
+            }),
+        )
+        .unwrap();
+    assert_eq!(saved["settings"]["date"], "2022-04-09");
+    let active = app.session.active_mut().unwrap();
+    Arc::make_mut(&mut active.doc).export_settings =
+        Map::from_iter([("name".into(), json!("<name>-#")), ("counterPer".into(), json!("future")), ("folders".into(), json!("none"))]);
+    open(&mut app);
+    assert_eq!(field(&app, "name"), "<name>-#");
+    try_confirm(&mut app).unwrap();
+    assert_eq!(log.borrow().last().unwrap().0, "Artboard 1-1.png");
+
+    open(&mut app);
+    let mut dialog = values(&app);
+    let saved = preset(&mut app, "Dated");
+    screen_formats::preset_pick(&mut app, &mut dialog, PresetPick::Apply(saved));
+    assert_eq!(dialog["date"], "2022-04-09");
+    assert_eq!(dialog["counterStart"], 50);
+
+    let defaults = json!({"name": "Default numbering", "settings": {"name": "<date>-<name>-#"}});
+    screen_formats::preset_pick(&mut app, &mut dialog, PresetPick::Apply(defaults));
+    assert_eq!(dialog["name"], "<date>-<name>-#");
+    for field in ["date", "counterStart", "counterPer"] {
+        assert!(!dialog.contains_key(field), "{field} should use the new preset's default");
+    }
+
+    let clears_pattern = json!({"name": "Original filenames", "settings": {"name": null}});
+    screen_formats::preset_pick(&mut app, &mut dialog, PresetPick::Apply(clears_pattern));
+    assert_eq!(dialog["name"], "");
+}
+
+#[test]
+fn invalid_preset_counter_is_rejected_by_the_menu_and_dialog_set() {
+    use craft::automation::{ControlRequest, Reply};
+    let (mut app, _) = app(1, false);
+    let invalid = json!({"name": "Old counter", "settings": {"counterPer": "row", "name": "<name>-#"}});
+    assert!(app.run("document.exportPresets.save", invalid.clone()).unwrap_err().contains("counterPer"));
+    // An older copy may still exist in preferences.
+    app.session
+        .prefs
+        .screen_export_presets
+        .push(fileio::ScreenExportPreset { name: "Old counter".into(), settings: invalid["settings"].as_object().unwrap().clone() });
+    open(&mut app);
+    let initial = values(&app);
+    let mut menu_fields = initial.clone();
+    screen_formats::preset_pick(&mut app, &mut menu_fields, PresetPick::Apply(invalid));
+    assert_eq!(menu_fields, initial);
+    assert!(app.ui.status.contains("counterPer"));
+
+    let ctx = crate::testing::ui_context();
+    let (req, _rx) = ControlRequest::new("ui.dialog.set", json!({"field": "exportPreset", "value": "Old counter"}));
+    let Reply::Done(reply) = crate::control::handle(&mut app, &ctx, &req) else { panic!("not done") };
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(values(&app), initial);
+}
+
+#[test]
 fn the_first_artboard_is_clickable_on_open_in_a_short_web_viewport() {
     use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
 
@@ -653,14 +755,10 @@ fn an_export_made_at_once_waits_for_one_in_the_background() {
     let p = json!({"folder": folder, "formats": [{"format": "svg"}]});
     assert_eq!(app.run("file.exportForScreens", p.clone()).unwrap()["background"], true);
     background_export(&mut app, false);
-    let opener = gate.clone();
-    let release = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        opener.open();
-    });
+    let waited = gate.open_on_wait();
     let r = app.run("file.exportForScreens", p).unwrap();
+    assert!(waited.get(), "the export made at once waited for the one in the background");
     assert!(app.background.jobs.is_empty(), "the export in the background was written first");
-    release.join().unwrap();
     let file = format!("{folder}/Artboard-1.svg");
     assert_eq!((written(&files), r["files"].clone()), (vec![file.clone()], json!([file])));
     assert_eq!(app.ui.status, format!("Exported 1 file to {folder}"));
@@ -745,6 +843,22 @@ fn the_web_downloads_one_zip_or_the_file() {
         [0, 0, 0, 255],
         "the PNG settings' background"
     );
+}
+
+/// Two identical format rows write one file: the status line counts it once, and the web
+/// downloads that file as itself rather than as a ZIP of one file.
+#[test]
+fn identical_format_rows_count_and_download_as_one_file() {
+    let (mut app, log) = app(1, true);
+    open(&mut app);
+    let row = json!({"format": "png", "scale": "1x", "suffix": ""});
+    set(&mut app, "formats", json!([row.clone(), row]));
+    let names = Window::default().names(&mut app);
+    assert!(names.iter().any(|n| n.contains("Selected: 1, Total number of files to export: 1")), "{names:?}");
+    try_confirm(&mut app).unwrap();
+    let log = log.borrow();
+    let downloads: Vec<&str> = log.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(downloads, ["Artboard-1.png"]);
 }
 
 /// Include Artboard Fill: checked, the file shows the artboard's background color behind the art
@@ -1020,10 +1134,23 @@ impl Window {
 
     /// Presses and releases `key`.
     fn key(&mut self, app: &mut VectorcraftApp, key: egui::Key) {
+        self.key_with(app, key, egui::Modifiers::NONE);
+    }
+
+    /// Presses and releases `key` with `modifiers` held.
+    fn key_with(&mut self, app: &mut VectorcraftApp, key: egui::Key, modifiers: egui::Modifiers) {
         for pressed in [true, false] {
-            self.run(app, vec![egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE }]);
+            self.run(app, vec![egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }]);
         }
         self.run(app, vec![]);
+    }
+
+    /// The name the accessibility tree gives the control with the keyboard focus, after the frame that lays the dialogs
+    /// out; `None` when the focused node has no name.
+    fn focused(&mut self, app: &mut VectorcraftApp) -> Option<String> {
+        self.run(app, vec![]);
+        let update = self.run(app, vec![]).platform_output.accesskit_update?;
+        update.nodes.iter().find(|(id, _)| *id == update.focus).and_then(|(_, n)| n.label().map(str::to_string))
     }
 
     /// Types `text` where the focus is.
@@ -1237,7 +1364,7 @@ fn sub_folders_and_single_file_pdfs() {
     // A format preset sets the rows, their settings and the sub-folders, not a prefix it lacks.
     let mut f = values(&app);
     f.insert("prefix".into(), json!("x-"));
-    screen_formats::apply_preset(&mut f, &preset(&mut app, "Logo Package"));
+    screen_formats::apply_preset(&mut f, &preset(&mut app, "Logo Package")).unwrap();
     assert_eq!(f["formats"].as_array().unwrap().len(), 5);
     assert_eq!(
         (&f["subfolders"], &f["subfolderBy"], &f["exportPreset"], &f["prefix"]),
@@ -1246,8 +1373,7 @@ fn sub_folders_and_single_file_pdfs() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Save Preset… on an applied preset saves the dialog's rows, settings, prefix and sub-folders and
-/// keeps the preset's keys the dialog does not show (a file name pattern, other export settings).
+/// Save Preset… updates the visible naming pattern and keeps the preset's script-only settings.
 #[test]
 fn saving_an_applied_preset_keeps_the_keys_the_dialog_does_not_show() {
     let (mut app, _) = app(2, false);
@@ -1261,6 +1387,8 @@ fn saving_an_applied_preset_keeps_the_keys_the_dialog_does_not_show() {
     .unwrap();
     open(&mut app);
     set(&mut app, "exportPreset", json!("Repeat"));
+    assert_eq!(field(&app, "name"), "<name>-###");
+    set(&mut app, "name", json!("<name>-####"));
     set(&mut app, "prefix", json!("b-"));
     set(&mut app, "subfolders", json!(true));
     set(&mut app, "subfolderBy", json!("format"));
@@ -1268,7 +1396,7 @@ fn saving_an_applied_preset_keeps_the_keys_the_dialog_does_not_show() {
     screen_formats::preset_pick(&mut app, &mut f, PresetPick::Save("Repeat".into()));
     let saved = app.session.prefs.screen_export_presets.iter().find(|p| p.name == "Repeat").unwrap_or_else(|| panic!("{}", app.ui.status));
     let s = &saved.settings;
-    assert_eq!((s.get("counterPer"), s.get("antiAlias"), s.get("name")), (Some(&json!("file")), Some(&json!("none")), Some(&json!("<name>-###"))));
+    assert_eq!((s.get("counterPer"), s.get("antiAlias"), s.get("name")), (Some(&json!("file")), Some(&json!("none")), Some(&json!("<name>-####"))));
     assert_eq!((s.get("prefix"), s.get("folders")), (Some(&json!("b-")), Some(&json!("format"))));
     assert_eq!(f["exportPreset"], "Repeat");
 }
@@ -1312,7 +1440,7 @@ fn saved_keys_no_longer_read_are_left_out_of_the_dialog_s_export() {
     let p = check(&app, &f);
     assert_eq!(p["formats"][0]["scale"], json!("2x"));
     assert_eq!(p["formats"][1]["marks"]["trim"], json!(true));
-    screen_formats::apply_preset(&mut f, &json!({"name": "Old", "settings": stale}));
+    screen_formats::apply_preset(&mut f, &json!({"name": "Old", "settings": stale})).unwrap();
     check(&app, &f);
     let _ = std::fs::remove_dir_all(&folder);
 }
@@ -1328,7 +1456,7 @@ fn an_applied_preset_keeps_its_item_folders() {
         app.run("document.exportPresets.save", json!({"name": "Items", "settings": {"formats": [{"format": "png"}], "folders": mode}})).unwrap();
         open(&mut app);
         let mut f = values(&app);
-        screen_formats::apply_preset(&mut f, &preset(&mut app, "Items"));
+        screen_formats::apply_preset(&mut f, &preset(&mut app, "Items")).unwrap();
         f.insert("folder".into(), json!("out"));
         let p = export_for_screens::params(&app, &f).unwrap();
         assert_eq!(p["folders"], json!(mode), "exported");
@@ -1362,7 +1490,8 @@ fn a_preset_with_empty_folders_exports_into_the_folder() {
     let (mut app, _) = app(2, false);
     open(&mut app);
     let mut f = values(&app);
-    let apply = |f: &mut Map<String, Value>, settings: Value| screen_formats::apply_preset(f, &json!({"name": "Empty", "settings": settings}));
+    let apply =
+        |f: &mut Map<String, Value>, settings: Value| screen_formats::apply_preset(f, &json!({"name": "Empty", "settings": settings})).unwrap();
     for settings in [json!({"folders": ""}), json!({"folders": "", "subfolders": true})] {
         f.insert("subfolders".into(), json!(true));
         apply(&mut f, settings.clone());
@@ -1543,6 +1672,35 @@ fn renaming_an_artboard_in_export_for_screens_renames_it() {
     }
 }
 
+/// File > Export Selection opens the Assets tab on the asset it made, scrolled to it: a name committed in that asset's
+/// tile or row renames the asset (`assets.rename`, undoable), and the dialog stays open on the same checks.
+#[test]
+fn renaming_an_asset_after_export_selection_renames_it() {
+    for view in ["grid", "list"] {
+        let (mut app, log) = app(2, true);
+        let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        app.run("file.exportSelection", json!({})).unwrap();
+        let asset = |app: &VectorcraftApp| app.session.active().unwrap().doc.assets.last().map(|a| a.name.clone()).unwrap();
+        let old = asset(&app);
+        let mut w = Window::default();
+        w.names(&mut app);
+        set(&mut app, "view", json!(view));
+        w.names(&mut app);
+        let before = field(&app, "assets");
+        w.press(&mut app, &old, Role::ListItem);
+        w.key(&mut app, egui::Key::F2);
+        w.type_text(&mut app, "Logo");
+        w.key(&mut app, egui::Key::Enter);
+        assert_eq!(asset(&app), "Logo", "{view}: the typed name renames the asset");
+        assert_eq!(kind(&app).as_deref(), Some(export_for_screens::KIND), "{view}");
+        assert_eq!(field(&app, "assets"), before, "{view}: renaming must not change the checked assets");
+        assert!(log.borrow().is_empty(), "{view}: renaming must not export");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(asset(&app), old, "{view}: Undo restores the name");
+    }
+}
+
 /// A rename begun before File Revert cannot rename an artboard restored from the saved file.
 #[test]
 fn an_artboard_name_cannot_reach_the_contents_loaded_by_file_revert() {
@@ -1584,6 +1742,147 @@ fn an_artboard_name_stays_with_its_document() {
     assert_eq!(names(&app, 0), ["Artboard 1", "Artboard 2"]);
     assert_eq!(names(&app, 1), ["Artboard 1", "Artboard 2"]);
     assert!(log.borrow().is_empty(), "renaming must not export");
+}
+
+/// A rename begun on the Artboards tab stays on that tab: after the Assets tab opens (a field set from the control
+/// channel or MCP), Enter renames no asset, even one whose id is the artboard's, and with an asset checked it neither
+/// downloads it nor closes the dialog. The same holds after Shift+Enter commits the name.
+#[test]
+fn an_artboard_rename_does_not_carry_over_to_the_assets_tab() {
+    for (view, shift) in [("grid", false), ("list", false), ("grid", true), ("list", true)] {
+        let (mut app, log) = app(12, true);
+        let id = app.run("assets.add", json!({"name": "Badge"})).unwrap()["assets"][0].as_u64().unwrap();
+        let doc = &app.session.active().unwrap().doc;
+        let at = doc.artboards.iter().position(|a| u64::from(a.id) == id).expect("an artboard whose id is the asset's");
+        let board = doc.artboards[at].name.clone();
+        let mut w = Window::default();
+        w.names(&mut app);
+        open(&mut app);
+        set(&mut app, "view", json!(view));
+        type_artboard_name(&mut w, &mut app, &format!("{}  {board}", at + 1), "Carried");
+        if shift {
+            w.key_with(&mut app, egui::Key::Enter, egui::Modifiers::SHIFT);
+        }
+        set(&mut app, "tab", json!("assets"));
+        set(&mut app, "assets", json!([id]));
+        w.names(&mut app);
+        w.key(&mut app, egui::Key::Enter);
+        let doc = &app.session.active().unwrap().doc;
+        assert_eq!(doc.assets.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Badge"], "{view}: the artboard's name renames no asset");
+        assert_eq!(doc.artboards[at].name, if shift { "Carried" } else { board.as_str() }, "{view}, Shift+Enter {shift}");
+        assert!(log.borrow().is_empty(), "{view}, Shift+Enter {shift}: Enter after the tab switch downloads nothing");
+        assert_eq!(kind(&app).as_deref(), Some(export_for_screens::KIND), "{view}, Shift+Enter {shift}: the dialog stays open");
+    }
+}
+
+/// A tab set from the fields after a rename was canceled leaves the keyboard focus where it is (here the Prefix field).
+#[test]
+fn a_tab_switch_after_a_canceled_rename_keeps_the_focus() {
+    for view in ["grid", "list"] {
+        let (mut app, _) = app(2, true);
+        let mut w = Window::default();
+        w.names(&mut app);
+        open(&mut app);
+        set(&mut app, "view", json!(view));
+        type_artboard_name(&mut w, &mut app, "1  Artboard 1", "Dropped");
+        w.key(&mut app, egui::Key::Escape);
+        w.press(&mut app, "Prefix:", Role::TextInput);
+        assert_eq!(w.focused(&mut app).as_deref(), Some("Prefix:"), "{view}");
+        set(&mut app, "tab", json!("assets"));
+        assert_eq!(w.focused(&mut app).as_deref(), Some("Prefix:"), "{view}: the tab switch leaves the focus in the Prefix field");
+        assert_eq!(app.session.active().unwrap().doc.artboards[0].name, "Artboard 1", "{view}");
+    }
+}
+
+/// A tab set from the fields in the frame where Tab moves the keyboard focus from an artboard tile to the next control
+/// leaves the focus on that control.
+#[test]
+fn a_tab_switch_as_the_focus_leaves_the_items_keeps_the_focus() {
+    for view in ["grid", "list"] {
+        let mut seen = Vec::new();
+        for switch in [false, true] {
+            let (mut app, _) = app(2, true);
+            let mut w = Window::default();
+            w.names(&mut app);
+            open(&mut app);
+            set(&mut app, "view", json!(view));
+            w.press(&mut app, "1  Artboard 1", Role::ListItem);
+            if switch {
+                set(&mut app, "tab", json!("assets"));
+            }
+            let tab =
+                |pressed| egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+            w.run(&mut app, vec![tab(true), tab(false)]);
+            seen.push(w.focused(&mut app));
+        }
+        assert!(seen[0].as_deref().is_some_and(|name| !name.starts_with("1  ")), "{view}: Tab leaves the items: {seen:?}");
+        assert_eq!(seen[1], seen[0], "{view}: the tab switch leaves the focus where Tab put it");
+    }
+}
+
+/// A tab set from the fields immediately after an item click moves the live keyboard focus to the tab strip.
+#[test]
+fn a_tab_switch_immediately_after_an_item_click_focuses_the_strip() {
+    for view in ["grid", "list"] {
+        let (mut app, _) = app(2, true);
+        let mut w = Window::default();
+        w.names(&mut app);
+        open(&mut app);
+        set(&mut app, "view", json!(view));
+        let at = w.at(&mut app, "1  Artboard 1", Role::ListItem);
+        let button =
+            |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        w.run(&mut app, vec![egui::Event::PointerMoved(at), button(true), button(false)]);
+        set(&mut app, "tab", json!("assets"));
+        assert_eq!(w.focused(&mut app).as_deref(), Some("Assets"), "{view}");
+    }
+}
+
+/// A tab switch after scrolling an active artboard rename out of view leaves Enter on the tab strip.
+#[test]
+fn a_tab_switch_after_scrolling_a_rename_out_of_view_focuses_the_strip() {
+    for view in ["grid", "list"] {
+        let (mut app, log) = app(12, true);
+        let id = app.run("assets.add", json!({"name": "Badge"})).unwrap()["assets"][0].as_u64().unwrap();
+        let mut w = Window::default();
+        w.names(&mut app);
+        open(&mut app);
+        set(&mut app, "view", json!(view));
+        type_artboard_name(&mut w, &mut app, "1  Artboard 1", "Carried");
+        let out = w.run(&mut app, vec![]);
+        let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+        let bounds = nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Export for Screens") && matches!(n.role(), Role::ListBox | Role::List))
+            .and_then(|(_, n)| n.bounds())
+            .expect("the items view has bounds");
+        let pane = egui::Rect::from_min_max(egui::pos2(bounds.x0 as f32, bounds.y0 as f32), egui::pos2(bounds.x1 as f32, bounds.y1 as f32));
+        let ctx = app.ui_ctx.clone().unwrap();
+        let editor = ctx.memory(|m| m.focused()).expect("the rename editor has focus");
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -400.0),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+        };
+        for _ in 0..10 {
+            w.run(&mut app, vec![egui::Event::PointerMoved(pane.center()), wheel.clone()]);
+        }
+        w.run(&mut app, vec![]);
+        let editor_rect = ctx.read_response(editor).expect("the scrolled rename editor is still drawn").rect;
+        assert!(!pane.contains(editor_rect.center()), "{view}: the editor at {editor_rect:?} is outside {pane:?}");
+        assert_eq!(ctx.memory(|m| m.focused()), Some(editor), "{view}: scrolling keeps the editor focused");
+        set(&mut app, "tab", json!("assets"));
+        set(&mut app, "assets", json!([id]));
+        assert_eq!(w.focused(&mut app).as_deref(), Some("Assets"), "{view}");
+        w.key(&mut app, egui::Key::Enter);
+        let doc = &app.session.active().unwrap().doc;
+        assert_eq!(doc.assets.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Badge"], "{view}: the artboard's name renames no asset");
+        assert_eq!(doc.artboards[0].name, "Artboard 1", "{view}");
+        assert!(log.borrow().is_empty(), "{view}: Enter after the tab switch downloads nothing");
+        assert_eq!(kind(&app).as_deref(), Some(export_for_screens::KIND), "{view}: the dialog stays open");
+    }
 }
 
 /// In a window of the default size and in one of the app's least size, every control of the dialog stays between its
@@ -1665,6 +1964,51 @@ fn the_format_rows_fit_the_right_column_at_the_default_and_least_window_sizes() 
     }
 }
 
+/// Check painted triangles, since intersecting a hollow frame's bounds with its clip can leave no paint.
+fn frame_paint_is_visible(r: &egui::epaint::RectShape, clip: egui::Rect, pane: egui::Rect) -> bool {
+    let visible = clip.intersect(pane);
+    let mut mesh = egui::Mesh::default();
+    let options = egui::epaint::TessellationOptions { feathering: false, ..Default::default() };
+    let mut tessellator = egui::epaint::Tessellator::new(1.0, options, [1, 1], Vec::new());
+    tessellator.tessellate_shape(egui::Shape::Rect(r.clone()), &mut mesh);
+    mesh.indices.as_chunks::<3>().0.iter().any(|tri| {
+        let points = tri.map(|i| mesh.vertices[i as usize].pos);
+        let bounds = egui::Rect::from_points(&points).intersect(visible);
+        if !bounds.is_positive() {
+            return false;
+        }
+        let corners = [bounds.left_top(), bounds.right_top(), bounds.right_bottom(), bounds.left_bottom()];
+        // Separating axes of the rectangle were checked above; now check each triangle edge.
+        (0..3).all(|i| {
+            let a = points[i];
+            let edge = points[(i + 1) % 3] - a;
+            let cross = |p: egui::Pos2| edge.x * (p.y - a.y) - edge.y * (p.x - a.x);
+            let inside = cross(points[(i + 2) % 3]);
+            corners.iter().any(|p| cross(*p) * inside >= 0.0)
+        })
+    })
+}
+
+#[test]
+fn a_clipped_frame_needs_visible_paint() {
+    let pane = egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(100.0, 80.0));
+    for kind in [egui::StrokeKind::Inside, egui::StrokeKind::Middle, egui::StrokeKind::Outside] {
+        let frame = |rect, fill, stroke| egui::epaint::RectShape::new(rect, 0.0, fill, stroke, kind);
+        let outline = frame(pane.expand(10.0), egui::Color32::TRANSPARENT, egui::Stroke::new(1.0, egui::Color32::BLACK));
+        assert!(!frame_paint_is_visible(&outline, pane, pane), "all edges are clipped: {kind:?}");
+        let outline = frame(pane.shrink(2.0), egui::Color32::TRANSPARENT, egui::Stroke::new(1.0, egui::Color32::BLACK));
+        assert!(frame_paint_is_visible(&outline, pane, pane), "an outline inside the clip: {kind:?}");
+        let filled = frame(pane.expand(10.0), egui::Color32::WHITE, egui::Stroke::NONE);
+        assert!(frame_paint_is_visible(&filled, pane, pane), "a clipped fill remains visible");
+        let empty = frame(pane, egui::Color32::TRANSPARENT, egui::Stroke::NONE);
+        assert!(!frame_paint_is_visible(&empty, pane, pane), "no paint");
+        assert!(!frame_paint_is_visible(&filled, pane.translate(egui::vec2(200.0, 0.0)), pane), "disjoint clip");
+    }
+    let rounded = egui::epaint::RectShape::new(pane, 20.0, egui::Color32::WHITE, egui::Stroke::NONE, egui::StrokeKind::Inside);
+    let corner = egui::Rect::from_min_size(pane.min, egui::vec2(2.0, 2.0));
+    assert!(!frame_paint_is_visible(&rounded, corner, pane), "bounds at a rounded corner do not prove visible fill");
+}
+
 /// The items pane, in the grid and in the list, with one artboard and with many: the artboards sit in a sunken frame
 /// at least one and a half tiles or five rows tall, the view buttons and the prefix sit under the frame, and the checked
 /// artboards are the selected ones.
@@ -1700,18 +2044,25 @@ fn the_artboards_sit_in_a_framed_view_as_tall_as_the_pane_and_the_checked_ones_a
             .unwrap_or_else(|| panic!("{boards} {view}: no items view"));
         let clear = find("Clear Selection", Role::Button);
         let tile = find("1  Artboard 1", Role::ListItem);
-        // The frame: a filled or outlined rectangle that holds the items view.
-        fn rects(shape: &egui::Shape, out: &mut Vec<egui::epaint::RectShape>) {
+        // The frame: a filled or outlined rectangle that holds the items view, where it shows inside its clip. With many
+        // artboards the dialog's body scrolls, and the items view's bounds end where the body's viewport cuts it.
+        fn rects(shape: &egui::Shape, clip: egui::Rect, out: &mut Vec<(egui::epaint::RectShape, egui::Rect)>) {
             match shape {
-                egui::Shape::Rect(r) => out.push(r.clone()),
-                egui::Shape::Vec(v) => v.iter().for_each(|s| rects(s, out)),
+                egui::Shape::Rect(r) => out.push((r.clone(), clip)),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| rects(s, clip, out)),
                 _ => {}
             }
         }
         let mut painted = Vec::new();
-        shapes.iter().for_each(|c| rects(&c.shape, &mut painted));
-        let near: Vec<_> = painted.iter().filter(|r| r.rect.expand(4.0).contains_rect(pane) && pane.expand(4.0).contains_rect(r.rect)).collect();
-        let framed = near.iter().any(|r| r.stroke.width > 0.0 || r.fill.a() > 0);
+        shapes.iter().for_each(|c| rects(&c.shape, c.clip_rect, &mut painted));
+        let near: Vec<_> = painted
+            .iter()
+            .filter(|(r, clip)| {
+                let shown = r.rect.intersect(*clip);
+                shown.expand(4.0).contains_rect(pane) && pane.expand(4.0).contains_rect(shown)
+            })
+            .collect();
+        let framed = near.iter().any(|(r, clip)| frame_paint_is_visible(r, *clip, pane));
         assert!(framed, "{boards} {view}: the items view at {pane:?} has a frame: {near:?}");
         assert!(clear.top() >= pane.bottom(), "{boards} {view}: Clear Selection {clear:?} is under the items {pane:?}");
         // One and a half tiles tall in the grid, five rows in the list, whatever the count of artboards.

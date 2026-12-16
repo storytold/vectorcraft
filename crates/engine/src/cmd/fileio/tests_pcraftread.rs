@@ -215,6 +215,14 @@ fn layers_that_cant_be_combined_leave_the_preview_with_a_note() {
         assert!(pixels.width() == 30 && w.len() == 1 && w[0].contains(said), "{said}: {w:?}");
     }
 
+    // A canvas whose combined pixels would take more memory than one image may use leaves the
+    // preview, saying so before any layer is read.
+    let mut b = Bundle::new(vec![layer(true, "Multiply", 1.0, &raster(&rgba8([0; 4])), "")]);
+    b.size = (12_000, 12_000);
+    let (r, _, pixels) = place(&b.bytes());
+    let w = warnings(&r);
+    assert!(pixels.width() == 30 && w.len() == 1 && w[0].contains("too large to combine"), "{w:?}");
+
     // A preview of the canvas's own size is not reduced, so nothing is said.
     let mut b = Bundle::new(vec![layer(true, "Multiply", 1.0, &raster(&rgba8([0; 4])), "")]);
     b.size = (30, 20);

@@ -22,14 +22,24 @@ heif = ["dep:heic-rs", "dep:rayon"]
 craft-codepage = { workspace = true }
 # Which paths stored in documents may be opened.
 craft-docpath = { workspace = true }
+craft-font-store = { workspace = true }
 craft-proof = { workspace = true }
-vectorcraft-geom = { workspace = true }
+craft-geom = { workspace = true }
+write-fonts = "0.48.1"
+brotli = { version = "9.1", default-features = false, features = ["std"] }
+ttf-parser = "0.25.1"
+harfrust = { workspace = true }
+skrifa = { workspace = true }
+unicode-bidi = "0.3.18"
+unicode-script = "0.5"
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "png-format"] }
+web-time = "1"
 vectorcraft-color = { workspace = true }
 vectorcraft-doc = { workspace = true }
 vectorcraft-tools = { workspace = true }
 vectorcraft-text = { workspace = true }
 vectorcraft-render = { workspace = true }
-vectorcraft-pathops = { workspace = true }
+craft-pathops = { workspace = true }
 # The panels and hinges of a packaging blank (Packaging Tools' Check Fold Lines).
 vectorcraft-three-d = { workspace = true }
 vectorcraft-brush = { workspace = true }
@@ -38,6 +48,7 @@ vectorcraft-svg = { workspace = true }
 vectorcraft-format = { workspace = true }
 vectorcraft-pdf = { workspace = true }
 vectorcraft-cad = { workspace = true }
+vectorcraft-cut = { workspace = true }
 vectorcraft-eps = { workspace = true }
 vectorcraft-metafile = { workspace = true }
 vectorcraft-plugins = { workspace = true }
@@ -51,6 +62,7 @@ vectorcraft-js = { workspace = true }
 vectorcraft-apischema = { workspace = true }
 image = { workspace = true }
 craft-image-codecs = { workspace = true }
+craft-psd = { workspace = true }
 tiff = { workspace = true }
 jxl-oxide = { workspace = true }
 jxl-color = { workspace = true }
@@ -71,11 +83,17 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }
+# Content fingerprints for user libraries on every target.
+sha2 = { version = "0.10", default-features = false }
+# Whether two file names differ only in their Unicode normalization form, in a folder that ignores
+# it (`script::dom::raster_capture`). Already in Cargo.lock, so this adds no new crate.
+unicode-normalization = "0.1.26"
 
-# Whether a recovery area folder is this account's own (`FolderStore::own_area`). Already in
-# Cargo.lock (tempfile, ui-egui), so this adds no new crate.
+# Whether a recovery area folder is this account's own (`FolderStore::own_area`), and opening a
+# file without following a link (`store::read_capped_plain`). Already in Cargo.lock (tempfile,
+# ui-egui), so this adds no new crate.
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["std", "process"] }
+rustix = { workspace = true, features = ["std", "process", "fs"] }
 
 # Whether a recovery area's lock file is still the one that was opened (`FolderStore::still_named`),
 # and whether two paths a script names are one file (`script::files`). Already in Cargo.lock
@@ -89,15 +107,11 @@ windows-native-keyring-store = "1.1"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 heic-rs = { version = "=0.1.4", default-features = false, features = ["std", "parallel"], optional = true }
 rayon = { version = "1.12", optional = true }
-# Language packs (packs.rs): the shared font store installs them and finds its folder. Already in
-# Cargo.lock (craft-font-manager), so this adds no new crate.
-craft-font-store = { workspace = true }
 craft-font-catalog = { workspace = true }
 # The MAC that `grants.json` carries (grant_keys.rs) and the random key it is made with, which the
 # user's key store keeps: Keychain on macOS, Credential Manager on Windows, the Secret Service on
 # Linux. All MIT OR Apache-2.0.
 hmac = "0.12.1"
-sha2 = { version = "0.10", default-features = false }
 getrandom = "0.4"
 keyring-core = "1.1"
 
@@ -110,16 +124,20 @@ apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
 zbus-secret-service-keyring-store = { version = "1.0.1", features = ["crypto-rust"] }
 
 [dev-dependencies]
+# DWG files for the `.dwg` open and place tests, written from DXF by craft-dwg.
+craft-dwg = { workspace = true }
 # JPEG XL files for the `.jxl` open and place tests.
 zune-jpegxl = { workspace = true }
 zune-core = { workspace = true }
 # JPEG XL files for the import fuzz tests (tests/import_fuzz.rs).
 craft-jxl = { workspace = true }
 # vectorcraft-doc's Group 3 TIFF reader before craft-stream-codecs, the reference
-# tests/group3_reference.rs compares it with.
+# tests/it/group3_reference.rs compares it with.
 hayro-ccitt = { workspace = true }
 craft-stream-codecs = { workspace = true }
 vectorcraft-affinity = { workspace = true, features = ["synth"] }
+# The embedded preview's bounded reader, fuzzed with the native files (tests/import_fuzz.rs).
+vectorcraft-quicklook = { workspace = true }
 craft-cdr = { workspace = true, features = ["synth"] }
 crc32fast = { workspace = true }
 vectorcraft-testkit = { workspace = true }
@@ -141,5 +159,14 @@ wat = { workspace = true }
 ruzstd = { workspace = true }
 # The JavaScript parser's lexer, compared with the script checker's on the same scripts.
 vectorcraft-js = { workspace = true }
-# A bundled font's own glyph boxes, for the glyph bounds tests.
-skrifa = { workspace = true }
+
+# The files of other crates that this crate compiles or its tests read, for CI's test selection.
+[package.metadata.craft]
+reads = [
+    "crates/affinity/tests/support/corpus.rs",
+    "crates/affinity/tests/support/text_fixture.rs",
+    "crates/apischema/src/conformance.rs",
+    "crates/plugins/tests/fixtures/desaturate.wasm",
+    "xtask/affinity-corpus.sha256",
+    "xtask/src/sha256.rs",
+]

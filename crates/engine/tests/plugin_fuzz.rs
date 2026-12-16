@@ -13,7 +13,7 @@
 
 use proptest::prelude::*;
 use serde_json::{Map, Value, json};
-use vectorcraft_engine::Session;
+use vectorcraft_engine::{EngineError, Session};
 use vectorcraft_plugins::wat as tpl;
 use vectorcraft_plugins::{BYTES_COPIED_PER_FUEL, Error, FUEL_SLICE, Kind, Limits, Plugin};
 use vectorcraft_testkit::catch_quiet;
@@ -538,8 +538,84 @@ fn output(objects: &[(Option<usize>, Value)], inputs: &[u64], junk: Option<Value
     json!({ "objects": list }).to_string()
 }
 
+/// The commands the fuzzed panel's `commandAllowlist` names: the first of [`PANEL_COMMANDS`].
+const PANEL_ALLOWLIST: &str = r#"["shape.rectangle","shape.ellipse","object.group","object.ungroup","object.move",
+"object.arrange.bringToFront","select.all","select.none","path.join","paint.setFill","stroke.set","text.create","text.setText",
+"variable.define","variable.bind"]"#;
+
+/// Command ids a panel may return: ones its allowlist names, ones it doesn't, and ones that don't
+/// exist.
+const PANEL_COMMANDS: &[&str] = &[
+    "shape.rectangle",
+    "shape.ellipse",
+    "object.group",
+    "object.ungroup",
+    "object.move",
+    "object.arrange.bringToFront",
+    "select.all",
+    "select.none",
+    "path.join",
+    "paint.setFill",
+    "stroke.set",
+    "text.create",
+    "text.setText",
+    "variable.define",
+    "variable.bind",
+    "dataset.import",
+    "dataset.export",
+    "dataset.next",
+    "text.addFontFiles",
+    "file.save",
+    "plugin.remove",
+    "command.batch",
+    "nope.nothing",
+];
+
+/// A panel's output: its panel, state and commands with junk parameters, or junk.
+fn arb_panel_output() -> impl Strategy<Value = String> {
+    let command = (prop::sample::select(PANEL_COMMANDS), prop::option::of(arb_junk()))
+        .prop_map(|(c, p)| if let Some(p) = p { json!({"command": c, "params": p}) } else { json!({"command": c}) });
+    let answer =
+        (arb_junk(), prop::option::of(arb_junk()), prop::option::of(prop::collection::vec(command, 0..6))).prop_map(|(panel, state, commands)| {
+            let mut o = json!({"panel": if panel.is_object() { panel } else { json!({"items": [panel]}) }});
+            if let Some(st) = state {
+                o["state"] = st;
+            }
+            if let Some(c) = commands {
+                o["commands"] = Value::Array(c);
+            }
+            o.to_string()
+        });
+    prop_oneof![4 => answer, 1 => arb_junk().prop_map(|j| j.to_string())]
+}
+
 proptest! {
     #![proptest_config(config())]
+
+    #[test]
+    fn hostile_panel_output_never_crashes(out in arb_panel_output(), values in arb_junk()) {
+        let mut s = rich_session();
+        s.allow_plugin_grants_from_requests();
+        s.execute("select.all", &json!({})).unwrap();
+        let src = tpl::returning(&tpl::panel("fuzz.panel", PANEL_ALLOWLIST, "[]"), &out);
+        let grant: Value = serde_json::from_str(tpl::PANEL_PERMISSIONS).unwrap();
+        let data = vectorcraft_format::base64_encode(&wat::parse_str(src).unwrap());
+        s.execute("plugin.install", &json!({"dataBase64": data, "grant": grant, "replace": true})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let r = catch_quiet(|| {
+            s.execute("plugin.panelEvent", &json!({"id": "fuzz.panel", "event": {"type": "click", "target": "go"}, "values": values}))
+                .map(|_| ())
+        });
+        match r {
+            Err(msg) => return Err(TestCaseError::fail(format!("panicked on {out}: {msg}"))),
+            // The session catches a host panic and reports it as `Internal`, with the document
+            // restored: that is a crash too.
+            Ok(Err(e @ EngineError::Internal { .. })) => return Err(TestCaseError::fail(format!("the host panicked on {out}: {e}"))),
+            Ok(Err(_)) => prop_assert!(s.doc().unwrap().doc == before, "a failed event changed the document: {}", out),
+            Ok(Ok(())) => {}
+        }
+        renders(&s, &out)?;
+    }
 
     #[test]
     fn hostile_filter_and_effect_output_never_crashes(
@@ -565,6 +641,7 @@ proptest! {
         });
         match r {
             Err(msg) => return Err(TestCaseError::fail(format!("panicked on {out}: {msg}"))),
+            Ok(Err(e @ EngineError::Internal { .. })) => return Err(TestCaseError::fail(format!("the host panicked on {out}: {e}"))),
             Ok(Err(_)) => prop_assert!(s.doc().unwrap().doc == before, "a failed run changed the document: {}", out),
             Ok(Ok(())) => {}
         }
@@ -654,6 +731,7 @@ proptest! {
         let r = catch_quiet(|| s.execute("document.open", &json!({"name": "x.fzi", "dataBase64": ""})).map(|_| ()));
         match r {
             Err(msg) => return Err(TestCaseError::fail(format!("panicked on {out}: {msg}"))),
+            Ok(Err(e @ EngineError::Internal { .. })) => return Err(TestCaseError::fail(format!("the host panicked on {out}: {e}"))),
             Ok(Err(_)) => prop_assert!(s.documents().is_empty(), "a failed open opened a document: {}", out),
             Ok(Ok(())) => renders(&s, &out)?,
         }
@@ -680,6 +758,7 @@ proptest! {
         let before = s.doc().unwrap().doc.clone();
         match catch_quiet(|| s.execute("plugin.run", &json!({"id": "fuzz.bulk"})).map(|_| ())) {
             Err(msg) => return Err(TestCaseError::fail(format!("panicked on {case:?}: {msg}"))),
+            Ok(Err(e @ EngineError::Internal { .. })) => return Err(TestCaseError::fail(format!("the host panicked on {case:?}: {e}"))),
             Ok(Err(_)) => prop_assert!(s.doc().unwrap().doc == before, "a failed run changed the document: {:?}", case),
             Ok(Ok(())) => {}
         }

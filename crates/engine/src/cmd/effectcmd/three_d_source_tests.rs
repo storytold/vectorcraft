@@ -74,7 +74,7 @@ fn a_group_holding_an_image_refuses_every_three_d_type_and_names_image_trace() {
                 key: "k".into(),
                 width: 4,
                 height: 4,
-                xf: vectorcraft_geom::Affine::translate((100.0, 100.0)),
+                xf: craft_geom::Affine::translate((100.0, 100.0)),
                 link: None,
                 placement: Default::default(),
                 pixels: None,

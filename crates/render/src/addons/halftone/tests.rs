@@ -1,13 +1,13 @@
 //! Vector Halftone's live art: drawn as dots, following its settings, kept while the art doesn't
 //! change, and refused past the caps.
 
+use craft_geom::{Affine, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Effect, Node};
 use vectorcraft_effects::addons::halftone::HALFTONE;
-use vectorcraft_geom::{Affine, Rect, shapes};
 
-use super::{SAMPLED, art};
+use super::{SAMPLED, art, drafted_art};
 use crate::{RenderOptions, Renderer};
 
 /// A document with a mid-grey square of side `side` at (`x`, 10) carrying Vector Halftone with
@@ -101,6 +101,32 @@ fn too_many_cells_draw_the_object_as_it_is() {
     assert!(art(&d, &n).is_none(), "no area");
 }
 
+/// The art drawn while a 3D and Materials panel control is dragged samples the 3D effect under the
+/// halftone at Low quality, and is kept apart from the art sampled at the effect's own quality.
+#[test]
+fn a_draft_samples_the_3d_effect_at_low_quality() {
+    let with = |quality: &str| {
+        let (mut d, n) = doc(20.0, 60.0, json!({"frequency": 18}));
+        let extrude = json!({"render": {"mode": "rendered", "quality": quality}});
+        let effects = &mut d.node_mut(n.id).unwrap().appearance.effects;
+        effects.insert(0, Effect { id: vectorcraft_effects::EXTRUDE.into(), params: extrude, visible: true });
+        let n = (*d.layers[0].children().unwrap()[0]).clone();
+        (d, n)
+    };
+    let dots = |art: Option<Node>| art.and_then(|g| g.children().cloned());
+    let ((low_doc, low), (high_doc, high)) = (with("low"), with("high"));
+    let low_dots = dots(art(&low_doc, &low));
+    assert!(low_dots.as_ref().is_some_and(|d| !d.is_empty()), "Low draws dots");
+    let start = sampled();
+    let draft = drafted_art(&high_doc, &high, true);
+    assert_eq!(sampled(), start + 1, "a draft samples the object");
+    assert_eq!(dots(draft.clone()), low_dots, "a draft of High makes the dots Low makes");
+    art(&high_doc, &high);
+    assert_eq!(sampled(), start + 2, "the effect's own quality is sampled apart from the draft");
+    assert_eq!(drafted_art(&high_doc, &high, true), draft);
+    assert_eq!(sampled(), start + 2, "the draft art is kept");
+}
+
 #[test]
 fn unclipped_dots_reach_past_the_object() {
     let (d, n) = doc(50.0, 40.0, json!({"frequency": 9, "invert": true, "clip": false}));
@@ -108,4 +134,25 @@ fn unclipped_dots_reach_past_the_object() {
     let dots = art(&d, &n).unwrap().visual_bounds().unwrap();
     assert!(b.x0 <= dots.x0 && b.y0 <= dots.y0 && b.x1 >= dots.x1 && b.y1 >= dots.y1, "{b:?} holds {dots:?}");
     assert!(dots.x0 < 50.0, "the inverted white around the object gets dots: {dots:?}");
+}
+
+#[test]
+fn thin_scattered_art_can_be_sampled_within_render_limits() {
+    use vectorcraft_effects::addons::halftone::Halftone;
+    for bounds in
+        [Rect::new(0.0, 0.0, 10000.0, 1.0), Rect::new(-1.0, -10000.0, 0.0, 0.0), Rect::new(0.0, 0.0, 8191.0, 1.0), Rect::new(20.0, 20.0, 30.0, 30.0)]
+    {
+        for mono in [true, false] {
+            let (d, n) = doc(0.0, 10.0, json!({"screening": "scattered", "frequency": 72, "mode": if mono { "mono" } else { "cmyk" }}));
+            let h = Halftone::of(&n).unwrap();
+            let (region, scale) = h.plan(bounds).unwrap();
+            let plain = Node::path(n.id, shapes::rectangle(bounds), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            assert!(super::sample(&d, vec![plain], region, scale, mono, false).is_some(), "{bounds:?}, mono={mono}");
+            let (w, h) = crate::raster_size(region, scale).unwrap();
+            assert!(w <= 32768 && h <= 32768, "{w} by {h} exceeds the renderer's side limit");
+            assert!((f64::from(w) - region.width() * scale).abs() <= 1.0);
+            assert!((f64::from(h) - region.height() * scale).abs() <= 1.0);
+            assert!(region.x0 < bounds.x0 && region.y0 < bounds.y0 && region.x1 > bounds.x1 && region.y1 > bounds.y1);
+        }
+    }
 }
