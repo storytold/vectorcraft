@@ -295,6 +295,7 @@ impl Studio {
         }
         if ext == "csv" && app.files_host().files().browser_saves() {
             let rows = self.spacing.as_deref().ok_or("Generate the spacing proof before saving it.")?;
+            app.ui.font_import_error = None;
             // A failed browser save also shows in the panel, which stays readable when the status bar is hidden.
             file_asks::save_with_failures(app, spacing_csv_request(), spacing_csv(rows), Owner::Document, |app, picked| {
                 let Picked::Failed(error) = picked else { return Ok(serde_json::Value::Null) };
@@ -1303,9 +1304,15 @@ mod tests {
         assert_eq!(app.ui.font_import_error.as_deref(), Some("Could not save spacing.csv"));
         assert!(studio.spacing.is_some());
 
+        studio.build(&mut app, "csv")?;
+        assert!(app.ui.font_import_error.is_none());
+        picker.answer_saved("spacing.csv", None);
+        file_asks::poll(&mut app);
+        assert!(app.ui.font_import_error.is_none());
+
         studio.spacing = None;
         assert!(studio.build(&mut app, "csv").is_err());
-        assert_eq!(picker.requests().len(), 2);
+        assert_eq!(picker.requests().len(), 3);
         Ok(())
     }
 
