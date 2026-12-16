@@ -86,7 +86,12 @@ write_font_folder() {
       *) set -- "$@" "$PWD/$path" ;;
     esac
   done
-  (cd "$ROOT" && env -u CARGO_BUILD_TARGET cargo run -q --locked -p xtask -- font-folder --packaged "$@")
+  # xtask runs on the host, so it is built for the host target whatever CARGO_BUILD_TARGET or a
+  # Cargo configuration selects.
+  local host
+  host=$(cd "$ROOT" && rustc -vV | sed -n 's/^host: //p')
+  [ -n "$host" ] || { echo "rustc -vV did not report the host target" >&2; return 1; }
+  (cd "$ROOT" && cargo run -q --locked -p xtask --target "$host" -- font-folder --packaged "$@")
 }
 
 # Portable SHA-256 of a file (prints just the hash).

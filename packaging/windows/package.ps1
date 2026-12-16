@@ -149,15 +149,13 @@ $FontStage = [System.IO.Path]::GetFullPath($Stage, (Get-Location).Path)
 $Fonts = Join-Path $FontStage 'fonts'
 $FontPrograms = (Join-Path $FontStage 'vectorcraft.exe'), (Join-Path $FontStage 'vectorcraft-cli.exe')
 Push-Location $Root
-# xtask runs on the host, so an inherited CARGO_BUILD_TARGET is cleared for this step.
-$previousBuildTarget = $env:CARGO_BUILD_TARGET
+# xtask runs on the host, so it is built for the host target whatever CARGO_BUILD_TARGET or a Cargo
+# configuration selects.
 try {
-  $env:CARGO_BUILD_TARGET = $null
-  Invoke-Native 'cargo xtask font-folder --packaged' { cargo run -q --locked -p xtask -- font-folder --packaged $Fonts @FontPrograms }
-} finally {
-  $env:CARGO_BUILD_TARGET = $previousBuildTarget
-  Pop-Location
-}
+  $HostTarget = ((& rustc -vV) | Where-Object { $_ -like 'host: *' } | Select-Object -First 1) -replace '^host: ', ''
+  if (-not $HostTarget) { throw 'rustc -vV did not report the host target' }
+  Invoke-Native 'cargo xtask font-folder --packaged' { cargo run -q --locked -p xtask --target $HostTarget -- font-folder --packaged $Fonts @FontPrograms }
+} finally { Pop-Location }
 
 & (Join-Path $PSScriptRoot 'sign.ps1') (Join-Path $Stage 'vectorcraft.exe') (Join-Path $Stage 'vectorcraft-cli.exe') (Join-Path $Stage $HandlerDll)
 
