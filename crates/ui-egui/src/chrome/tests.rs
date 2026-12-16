@@ -940,6 +940,42 @@ fn document_command_status_translates_each_import_warning() {
     assert_eq!(super::status_bar::status_message(&app), crate::i18n::message(de, &summary));
 }
 
+/// A print receipt and the warnings after it are translated one by one: the receipt's own
+/// placeholder does not take in the warnings.
+#[test]
+fn print_receipt_status_translates_the_receipt_apart_from_its_warnings() {
+    use vectorcraft_render::effects::stroke::STROKE_OUTLINE_LOBES;
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    let de = crate::i18n::Lang::from_code("de").unwrap();
+    let receipt = "Sent to Office";
+    let fonts = "fonts not copied: Example Sans";
+    let linked = "1 linked image output as its preview: its source is missing, unreadable, or has changed (relink or update it)";
+    assert_eq!(crate::i18n::message(de, receipt), "An Office gesendet");
+    assert_ne!(crate::i18n::message(de, fonts), fonts, "fixture must have a translated warning");
+    // The warnings each status shows after the receipt, in order.
+    let cases = [
+        (vec![fonts], vec![fonts]),
+        (vec![linked, STROKE_OUTLINE_LOBES], vec![linked, STROKE_OUTLINE_LOBES]),
+        (vec![STROKE_OUTLINE_LOBES, fonts], vec![STROKE_OUTLINE_LOBES]),
+        (vec![fonts, STROKE_OUTLINE_LOBES], vec![fonts, STROKE_OUTLINE_LOBES]),
+    ];
+    for (warnings, shown) in cases {
+        let german = std::iter::once(receipt).chain(shown).map(|part| crate::i18n::message(de, part)).collect::<Vec<_>>().join(" — ");
+        crate::print::show_printed(&mut app, receipt.into(), warnings.iter().map(|w| (*w).to_string()).collect());
+        let english = app.ui.status.clone();
+        crate::i18n::set_current(de);
+        assert_eq!(super::status_bar::status_message(&app), german, "{warnings:?}");
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        assert_eq!(super::status_bar::status_message(&app), english, "{warnings:?}");
+    }
+    // Another message with the same text is translated whole.
+    let english = app.ui.status.clone();
+    app.status(&english);
+    crate::i18n::set_current(de);
+    assert_eq!(super::status_bar::status_message(&app), crate::i18n::message(de, &english));
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+}
+
 /// The status message of a failed script run shows text the script threw as it is, even when it
 /// reads like one of the app's own errors, and translates the words around it; the app's own error
 /// is translated. Both a run that ends in one call and a run the frames take to its end show it.
