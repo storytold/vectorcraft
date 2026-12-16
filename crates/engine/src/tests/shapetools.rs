@@ -155,16 +155,21 @@ fn a_backtick_shape_drag_keeps_draw_behind_order_and_the_old_selection() {
                 s.select_tool("rectangle", view()).unwrap();
                 s
             };
+            let mut expected_order = vec![(110.0, 70.0), (90.0, 50.0), (70.0, 50.0)];
+            if with_selection {
+                expected_order.push((30.0, 25.0));
+            }
+
             let mut default = init();
             trail(&mut default, 0.0, true);
-            let expected_order = sizes(&default);
+            assert_eq!(sizes(&default), expected_order, "the default path stacks each rectangle below the previous one");
 
             let mut s = init();
             let prior = s.doc().unwrap().selection.objects.clone();
             let steps = undo_steps(&s);
             s.execute("prefs.set", &json!({"key": "selectNewlyDrawnObjects", "value": false})).unwrap();
             trail(&mut s, 0.0, true);
-            assert_eq!(sizes(&s), expected_order, "Draw Behind stacks the same shapes in the same order");
+            assert_eq!(sizes(&s), expected_order, "Draw Behind stacks each rectangle below the previous one");
             assert_eq!(s.doc().unwrap().selection.objects, prior);
             assert_eq!(undo_steps(&s), steps + 1);
             let (cmd, params) = s.journal.last().unwrap().clone();
@@ -681,16 +686,19 @@ fn replay_of_a_rectangle_drag_drops_ineligible_opening_objects_and_points() {
             params["id"] = json!(seed.0);
             s.execute(cmd, &params).unwrap();
         }
+        let opening = s.doc().unwrap().selection.clone();
         let start = s.journal.len();
         rectangle_drag_in_a_panel_preview(&mut s);
         s.execute("paint.setFill", &json!({"color": "#c03020"})).unwrap();
         gesture(&mut s, NONE, &[(PointerKind::Up, 200.0, 180.0)]);
-        let expected = &s.doc().unwrap().selection;
-        assert_eq!(expected.objects, [seed]);
+        let released = &s.doc().unwrap().selection;
+        assert_eq!(released.objects, [seed]);
+        assert_eq!(released.anchors, opening.anchors);
+        assert_eq!(released.segments, opening.segments);
         let (cmd, params) = s.journal.get(start).unwrap();
         let (mut replay, _, _) = setup();
         replay.replay(cmd, params).unwrap();
-        assert_eq!(&replay.doc().unwrap().selection, expected);
+        assert_eq!(&replay.doc().unwrap().selection, released);
 
         for lock_ancestor in [false, true] {
             let (mut replay, seed, group) = setup();
@@ -805,11 +813,15 @@ fn replay_of_a_rectangle_drag_only_restores_recorded_polygon_anchors() {
         let mut picks = refs.clone();
         picks["id"] = json!(polygon.0);
         s.execute(command, &picks).unwrap();
+        let opening = s.doc().unwrap().selection.clone();
         let start = s.journal.len();
         rectangle_drag_in_a_panel_preview(&mut s);
         s.execute("paint.setFill", &json!({"color": "#c03020"})).unwrap();
         gesture(&mut s, NONE, &[(PointerKind::Up, 200.0, 180.0)]);
-        let expected = &s.doc().unwrap().selection;
+        let released = &s.doc().unwrap().selection;
+        assert_eq!(released.objects, [polygon]);
+        assert_eq!(released.anchors, opening.anchors);
+        assert_eq!(released.segments, opening.segments);
         let (cmd, params) = s.journal.get(start).unwrap();
 
         for sides in [3, 4] {
@@ -821,8 +833,8 @@ fn replay_of_a_rectangle_drag_only_restores_recorded_polygon_anchors() {
                 assert!(selection.anchors.is_empty() && selection.segments.is_empty());
             } else {
                 assert_eq!(selection.objects, [polygon]);
-                assert_eq!(selection.anchors, expected.anchors, "{sides} sides, recorded {refs}");
-                assert_eq!(selection.segments, expected.segments);
+                assert_eq!(selection.anchors, opening.anchors, "{sides} sides, recorded {refs}");
+                assert_eq!(selection.segments, opening.segments);
             }
         }
     }
