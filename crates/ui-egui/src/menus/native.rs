@@ -38,11 +38,12 @@ pub(crate) fn run(app: &mut VectorcraftApp, ctx: &egui::Context) {
     }
 }
 
-/// What the native menu may run this frame. File dialogs and app dialogs that take the keyboard block menu commands.
+/// What the native menu may run this frame. File dialogs, app dialogs that take the keyboard, and the Hold Shortcuts
+/// tester block menu commands.
 /// A text field or the Type tool can take the keyboard. A focused document tab or button leaves it to the window.
 pub(crate) fn gate(app: &VectorcraftApp, ctx: &egui::Context) -> Gate {
     Gate::default()
-        .modal(app.file_dialog_open() || app.dialog_has_keys())
+        .modal(app.file_dialog_open() || app.dialog_has_keys() || crate::shortcut_editor::hold_test_active(ctx))
         .recording_shortcut(recording_shortcut(app))
         .text_editing(crate::shortcuts::text_has_keys(app, ctx))
 }

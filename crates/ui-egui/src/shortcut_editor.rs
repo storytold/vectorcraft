@@ -2520,6 +2520,18 @@ mod tests {
             assert_eq!(ui.ctx().input(|input| input.modifiers), command, "the unfiltered modifier event keeps egui's snapshot current");
             assert_eq!(app.shortcuts_dialog.as_ref().unwrap().hold_test.feedback, HoldTestFeedback::SystemShortcut);
         });
+
+        crate::testing::part_frame(
+            &mut app,
+            &ctx,
+            egui::RawInput { events: vec![raw_key(egui::Key::Escape, true, false)], ..Default::default() },
+            |app, ui| {
+                show(app, ui);
+                let gate = crate::menus::native::gate(app, ui.ctx());
+                assert!(!gate.modal, "closing Hold Test restores ordinary native menu dispatch");
+                assert!(!gate.recording_shortcut, "Hold Test gating remains separate from shortcut recording");
+            },
+        );
     }
 
     #[test]
