@@ -584,6 +584,25 @@ fn open_cut_lines_far_from_the_origin_are_checked_without_overflow() {
 }
 
 #[test]
+fn closed_cuts_closer_than_the_tolerance_stay_separate_blanks() {
+    // Two squares 0.05 pt apart, inside the 0.1 pt tolerance, and two circles of four curves that
+    // come within about 0.03 pt of each other.
+    let circle = |cx: f64, key| {
+        let c = craft_geom::shapes::ellipse(Rect::new(cx - 10.0, 200.0, cx + 10.0, 220.0));
+        FoldLine { path: c, kind: LineKind::Cut, key, angle: None }
+    };
+    let lines = vec![
+        cut(&[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)], 1),
+        cut(&[(100.05, 0.0), (200.0, 0.0), (200.0, 100.0), (100.05, 100.0)], 2),
+        circle(10.0, 3),
+        circle(30.03, 4),
+    ];
+    let (b, issues) = check(&lines);
+    assert_eq!(b.len(), 4, "{issues:?}");
+    assert!(issues.is_empty(), "{issues:?}");
+}
+
+#[test]
 fn a_blank_in_the_hole_of_a_narrow_ring_is_a_blank_of_its_own() {
     // The ring's own area (1,900) is less than the hole's (8,100), but the square lies in the hole.
     let lines = vec![

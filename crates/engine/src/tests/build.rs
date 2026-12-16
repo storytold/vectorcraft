@@ -1514,6 +1514,124 @@ fn shape_builder_tool_gap_detection_option() {
     );
 }
 
+/// The center of [`ring_of_circles`].
+const RING_CENTER: (f64, f64) = (400.0, 300.0);
+/// The radius of [`ring_of_circles`]' small circles: 5 mm.
+const RING_R: f64 = 14.173228346456693;
+
+/// Unfilled circles of radius 6 and 8 × [`RING_R`] about [`RING_CENTER`], and six of radius
+/// [`RING_R`] between them: the first on the center's right and each next one turned 60° about the
+/// center, as Rotate with copies places them. The first and fourth touch the big circles at
+/// anchors; the turned ones miss them by about 0.02 pt where the curves bulge between anchors.
+/// The circles are selected, the small ones last.
+pub(crate) fn ring_of_circles(s: &mut Session) -> Vec<NodeId> {
+    let (cx, cy) = RING_CENTER;
+    s.execute("paint.setFill", &json!({"none": true})).unwrap();
+    let circle = |s: &mut Session, x: f64, r: f64| {
+        let made = s.execute("shape.ellipse", &json!({"x": x - r, "y": cy - r, "width": 2.0 * r, "height": 2.0 * r})).unwrap();
+        NodeId(made["id"].as_u64().unwrap())
+    };
+    let mut ids = vec![circle(s, cx, 6.0 * RING_R), circle(s, cx, 8.0 * RING_R)];
+    for k in 0..6 {
+        let small = circle(s, cx + 7.0 * RING_R, RING_R);
+        s.execute("select.set", &json!({"ids": [small.0]})).unwrap();
+        s.execute("object.rotate", &json!({"angle": 60 * k, "origin": [cx, cy]})).unwrap();
+        ids.push(small);
+    }
+    s.execute("select.set", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})).unwrap();
+    ids
+}
+
+/// The point in the middle of [`ring_of_circles`]' ring at `degrees`: 30, 90, 150, ... are in the
+/// pockets between the small circles.
+pub(crate) fn ring_point(degrees: f64) -> Point {
+    let a = degrees.to_radians();
+    Point::new(RING_CENTER.0 + 7.0 * RING_R * a.cos(), RING_CENTER.1 + 7.0 * RING_R * a.sin())
+}
+
+/// The area of one pocket of [`ring_of_circles`]: a sixth of the ring less one small circle.
+pub(crate) fn ring_pocket_area() -> f64 {
+    std::f64::consts::PI * RING_R * RING_R * (64.0 - 36.0 - 6.0) / 6.0
+}
+
+/// Shape Builder over the ring of circles: with Gap Detection off, or a Gap Length below the
+/// hairlines left where the turned circles miss the ring's circles, the pockets between the small
+/// circles are one region; a Gap Length of 0.05 pt bridges the hairlines, so the hover outlines one
+/// pocket and a click merges only it, as one undo step.
+#[test]
+fn shape_builder_gap_detection_closes_hairlines_between_circles() {
+    let mut s = session();
+    ring_of_circles(&mut s);
+    let v = ViewInfo::default();
+    s.select_tool("shapeBuilder", v).unwrap();
+    let (at, beside) = (ring_point(30.0), ring_point(90.0));
+    let inside = |bp: &kurbo::BezPath, p: Point| kurbo::Shape::winding(bp, kurbo::Point::new(p.x, p.y)) != 0;
+    // The outline the hover draws round the region under the pointer.
+    let hovered = |s: &mut Session| {
+        s.pointer(&PointerEvent::new(PointerKind::Move, at.x, at.y), v).unwrap();
+        let outlines: Vec<kurbo::BezPath> = s
+            .overlays(v)
+            .into_iter()
+            .filter_map(|o| match o {
+                vectorcraft_tools::Overlay::Path { path, width: 1.0, .. } => Some(path),
+                _ => None,
+            })
+            .collect();
+        assert!(outlines.iter().any(|bp| inside(bp, at)), "the hover outlines the region under the pointer");
+        outlines.iter().any(|bp| inside(bp, beside))
+    };
+    let kids = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        d.children(d.default_layer()).map(|c| c.iter().map(|n| n.id).collect::<Vec<_>>()).unwrap_or_default()
+    };
+    let click = |s: &mut Session| {
+        let before = s.doc().unwrap().doc.clone();
+        let old = kids(s);
+        s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, at.x, at.y), v).unwrap();
+        assert_eq!(s.journal.last().unwrap().0, "shapeBuilder.merge");
+        let merged = kids(s).into_iter().find(|i| !old.contains(i) && inside(&outline(&node(s, *i)).0.to_bezpath(), at)).expect("the merged pocket");
+        let a = area(s, merged);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc, before, "one undo step takes the merge back");
+        a
+    };
+    let pocket = ring_pocket_area();
+    for (detect, length) in [(false, 3.0), (true, 0.01)] {
+        s.set_tool_option_cmd(&json!({"values": {"gapDetection": detect, "gapLength": length}})).unwrap();
+        assert!(hovered(&mut s), "{detect} {length}: the pockets are one region");
+        let a = click(&mut s);
+        assert!(a > 2.0 * pocket, "{detect} {length}: the click merges more than one pocket: {a}");
+    }
+    s.set_tool_option_cmd(&json!({"values": {"gapDetection": true, "gapLength": 0.05}})).unwrap();
+    assert!(!hovered(&mut s), "the hairlines are bridged: one pocket is outlined");
+    let a = click(&mut s);
+    assert!((a - pocket).abs() < 0.01 * pocket, "the click merges one pocket: {a} for {pocket}");
+}
+
+/// Live Paint over the ring of circles: paint leaks between the pockets through the hairlines
+/// until Gap Detection is on with a size above them.
+#[test]
+fn live_paint_gap_detection_closes_hairlines_between_circles() {
+    let mut s = session();
+    ring_of_circles(&mut s);
+    let g = live_group_only(&mut s);
+    let face = |s: &Session, p: Point| vectorcraft_tools::builder::face_at(&node(s, g), p).map(|f| f.id);
+    let (a, b) = (ring_point(30.0), ring_point(90.0));
+    assert!(face(&s, a).is_some());
+    assert_eq!(face(&s, a), face(&s, b), "Gap Detection off: one face");
+    s.execute("livePaint.gapOptions", &json!({"detect": true, "size": 0.01})).unwrap();
+    assert_eq!(face(&s, a), face(&s, b), "the hairlines are wider than 0.01 pt");
+    let r = s.execute("livePaint.gapOptions", &json!({"size": 0.05})).unwrap();
+    assert!(!gaps_of(&r).is_empty(), "the hairlines are gaps");
+    assert!(face(&s, a).is_some() && face(&s, b).is_some());
+    assert_ne!(face(&s, a), face(&s, b), "a face for each pocket");
+    let f = s.execute("livePaint.fill", &json!({"group": g.0, "point": [a.x, a.y], "color": "#00ff00"})).unwrap();
+    let filled = node(&s, NodeId(f["face"].as_u64().unwrap()));
+    let filled_area = craft_pathops::area(filled.path_data().unwrap(), FillRule::NonZero).abs();
+    assert!((filled_area - ring_pocket_area()).abs() < 0.01 * ring_pocket_area(), "one pocket is filled: {filled_area}");
+}
+
 #[test]
 fn shape_builder_closes_filled_open_paths() {
     let mut s = session();

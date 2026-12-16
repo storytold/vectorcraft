@@ -980,6 +980,56 @@ fn fill_area_tool_drives_the_command() {
     assert_eq!((opts["gapLength"].clone(), opts["openFilledAsClosed"].clone()), (json!(5.0), json!(false)));
 }
 
+/// Fill Area over a ring of circles whose turned copies miss the ring's circles by hairlines: the
+/// Shape Builder's Gap Length of 0.05 pt bridges them, so the outlined area and the path a click
+/// adds are one pocket between the small circles; at 0.01 pt the pockets are still one area.
+#[test]
+fn fill_area_tool_bridges_hairlines_between_circles() {
+    use super::build::{ring_of_circles, ring_pocket_area, ring_point};
+    let mut s = session();
+    ring_of_circles(&mut s);
+    deselect(&mut s);
+    let v = ViewInfo::default();
+    s.select_tool("fillArea", v).unwrap();
+    let (at, beside) = (ring_point(30.0), ring_point(90.0));
+    let inside = |bp: &kurbo::BezPath, p: Point| kurbo::Shape::winding(bp, kurbo::Point::new(p.x, p.y)) != 0;
+    let outlined = |s: &mut Session| {
+        s.pointer(&PointerEvent::new(PointerKind::Move, at.x, at.y), v).unwrap();
+        let red: Vec<kurbo::BezPath> = s
+            .overlays(v)
+            .into_iter()
+            .filter_map(|o| match o {
+                Overlay::Path { path, color: [0xff, 0x2a, 0x2a], .. } => Some(path),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(red.len(), 1, "the area under the pointer is outlined");
+        inside(&red[0], beside)
+    };
+    let fill = |s: &mut Session| {
+        let (undo, kids) = (undo_len(s), stack(s));
+        s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, at.x, at.y), v).unwrap();
+        assert_eq!(s.journal.last().unwrap().0, "shapeBuilder.copyRegion");
+        assert_eq!(undo_len(s), undo + 1);
+        let added = *stack(s).last().unwrap();
+        let a = area(s, added);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(stack(s), kids, "one undo step removes the path");
+        a
+    };
+    let pocket = ring_pocket_area();
+    assert!(outlined(&mut s), "Gap Detection off: the pockets are one area");
+    s.set_tool_option_cmd(&json!({"tool": "shapeBuilder", "values": {"gapDetection": true, "gapLength": 0.01}})).unwrap();
+    assert!(outlined(&mut s), "the hairlines are wider than 0.01 pt");
+    let a = fill(&mut s);
+    assert!(a > 2.0 * pocket, "the added path covers more than one pocket: {a}");
+    s.set_tool_option_cmd(&json!({"tool": "shapeBuilder", "values": {"gapLength": 0.05}})).unwrap();
+    assert!(!outlined(&mut s), "the hairlines are bridged");
+    let a = fill(&mut s);
+    assert!((a - pocket).abs() < 0.01 * pocket, "the added path is one pocket: {a} for {pocket}");
+}
+
 /// The hover search for a document of more than 128 segments runs on another thread: nothing is
 /// outlined until the tool is polled, and a click finds the area at once.
 #[test]
