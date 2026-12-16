@@ -17144,7 +17144,8 @@ there (print quality, media type and the driver's other options), and a `directP
 scaling win over the driver's standard ones, and the standard pages per sheet, binding and poster options are left out;
 a driver that also keeps such an option in its private settings can still apply it. A `printer` that is
 not an installed printer is an error. A driver without such a dialog opens the printer's preferences instead, and once they open the
-settings kept for that printer are dropped. A job on the default printer takes the settings kept for the printer that is
+settings kept for that printer are dropped. When the printer's preferences do not start and the system's printer settings open
+instead, the settings kept for that printer stay. A job on the default printer takes the settings kept for the printer that is
 the default when it is sent.
 In the app, `file.print` with no params opens the Print dialog, and with params it prints through the system
 (`printer`: a name from `print.printers`, default the system's default printer) or, with `toFile`, a `path` or no printing available, saves the PDF. `paper` names the printer

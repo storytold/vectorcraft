@@ -70,6 +70,26 @@ fn forget(kept: &mut Vec<craft::print::DriverSettings>, printer: &str) {
     kept.retain(|d| d.printer() != printer);
 }
 
+/// What Setup… opened in place of the driver's dialog (Windows).
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Opened {
+    /// The printer's own preferences.
+    Printer,
+    /// The system's printer settings.
+    Settings,
+}
+
+/// After Setup… `opened` preferences for `printer` in place of the driver's dialog: once the printer's own
+/// preferences open, the settings `kept` for it are dropped, so later jobs use the preferences chosen there. They stay
+/// when only the system's printer settings open, or nothing opens.
+#[cfg(any(windows, test))]
+fn after_preferences(kept: &mut Vec<craft::print::DriverSettings>, printer: &str, opened: &Result<Opened, String>) {
+    if matches!(opened, Ok(Opened::Printer)) {
+        forget(kept, printer);
+    }
+}
+
 impl SystemPrint {
     /// The print service for the app's main `window`.
     pub(crate) fn new(window: &crate::host_services::Parent) -> Self {
@@ -92,8 +112,8 @@ impl SystemPrint {
     /// Setup… on Windows: the driver's own dialog for `printer` (`None` or blank: the default printer), whose
     /// settings this session's jobs on that printer use. A name that is not an installed printer is an error. A driver
     /// without a dialog of its own opens the printer's preferences, and once they open the settings kept for it are
-    /// dropped, so later jobs use the preferences chosen there. With no printer installed, the system's printer
-    /// settings open.
+    /// dropped, so later jobs use the preferences chosen there. When only the system's printer settings open, the kept
+    /// settings stay. With no printer installed, the system's printer settings open.
     #[cfg(windows)]
     fn driver_setup(&mut self, printer: Option<&str>) -> Result<(), String> {
         use vectorcraft_ui_egui::hang_beacon::{Activity, BEACON};
@@ -106,7 +126,7 @@ impl SystemPrint {
         }
         let default = || list.iter().find(|p| p.default).or_else(|| list.first()).map(|p| p.name.clone());
         let Some(target) = named.map(str::to_string).or_else(default) else {
-            return system::preferences(None);
+            return system::preferences(None).map(drop);
         };
         let parent = self.parent;
         let earlier = kept(&self.driver);
@@ -126,12 +146,8 @@ impl SystemPrint {
             Err(e) => {
                 log::debug!("printing: the driver's settings dialog did not open: {e}");
                 let opened = system::preferences(Some(target.as_str()));
-                // Later jobs on the printer use the preferences chosen there: the settings kept for it are dropped, unless
-                // the preferences did not open either.
-                if opened.is_ok() {
-                    forget(&mut self.driver.lock().unwrap_or_else(std::sync::PoisonError::into_inner), &target);
-                }
-                opened
+                after_preferences(&mut self.driver.lock().unwrap_or_else(std::sync::PoisonError::into_inner), &target, &opened);
+                opened.map(drop)
             }
         }
     }
@@ -626,13 +642,16 @@ mod system {
         }
     }
     /// The preferences of `printer`, an installed printer's own name (`None`: the system's printer settings). Only
-    /// such a name reaches the command line: PrintUIEntry reads options from its arguments.
+    /// such a name reaches the command line: PrintUIEntry reads options from its arguments. When the printer's
+    /// preferences do not start, the system's printer settings open instead.
     #[cfg(windows)]
-    pub fn preferences(printer: Option<&str>) -> Result<(), String> {
+    pub(crate) fn preferences(printer: Option<&str>) -> Result<super::Opened, String> {
+        use super::Opened;
         let mut cmd = setup_command(printer, None);
+        let opened = if cmd.get_program() == "rundll32.exe" { Opened::Printer } else { Opened::Settings };
         match cmd.spawn() {
-            Ok(_) => Ok(()),
-            Err(_) => Command::new("explorer").arg("ms-settings:printers").spawn().map(|_| ()).map_err(|e| e.to_string()),
+            Ok(_) => Ok(opened),
+            Err(_) => Command::new("explorer").arg("ms-settings:printers").spawn().map(|_| Opened::Settings).map_err(|e| e.to_string()),
         }
     }
     #[cfg(not(windows))]
@@ -1219,6 +1238,22 @@ mod job_settings_tests {
         assert!(kept_for(&kept, "Card") == Some(&driver("Card", 3)));
         // Dropping one printer's settings leaves the others'.
         super::forget(&mut kept, "Card");
+        assert!(kept_for(&kept, "Card").is_none());
+        assert!(kept_for(&kept, "Office Laser") == Some(&driver("Office Laser", 2)));
+    }
+
+    #[test]
+    fn only_the_printers_own_preferences_drop_its_kept_settings() {
+        use super::{Opened, after_preferences, kept_for};
+        let mut kept = vec![driver("Card", 1), driver("Office Laser", 2)];
+        // The system's printer settings opened in place of the printer's preferences: the settings stay.
+        after_preferences(&mut kept, "Card", &Ok(Opened::Settings));
+        assert!(kept_for(&kept, "Card") == Some(&driver("Card", 1)), "the system's printer settings keep the settings");
+        // Nothing opened: the settings stay.
+        after_preferences(&mut kept, "Card", &Err("no program".into()));
+        assert!(kept_for(&kept, "Card") == Some(&driver("Card", 1)), "a failed launch keeps the settings");
+        // The printer's own preferences opened: its settings are dropped, and the other printer's stay.
+        after_preferences(&mut kept, "Card", &Ok(Opened::Printer));
         assert!(kept_for(&kept, "Card").is_none());
         assert!(kept_for(&kept, "Office Laser") == Some(&driver("Office Laser", 2)));
     }
