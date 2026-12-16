@@ -207,6 +207,36 @@ fn options(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "offset": w.offset, "invert": w.invert }))
 }
 
+/// Limit the anchors, subpaths and shapes copied into area type from a file's wrap objects.
+pub(super) const MAX_WRAP_WORK: usize = 2_000_000;
+
+/// A wrap object can contain type. Its saved outline may have been measured in a different
+/// font. Resolve it after the text and its inline graphics have their bounds for the first
+/// frame. Only a thread whose wrap changed should lose its saved split.
+pub(crate) fn refresh_after_measurement(doc: &mut Document) -> Option<&'static str> {
+    let units = vectorcraft_doc::text::wrap_copy_units(doc);
+    if units == 0 {
+        return None;
+    }
+    if units > MAX_WRAP_WORK {
+        return Some("Text Wrap kept its saved shapes because rebuilding them would copy too many outlines.");
+    }
+    let before = (!doc.text_threads.is_empty()).then(|| doc.clone());
+    let changed = vectorcraft_doc::text::resolve_wrap(None, doc);
+    if changed.is_empty() {
+        return None;
+    }
+    for id in changed {
+        if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
+            super::typecmd::refresh_bounds_for_first_frame(t);
+        }
+    }
+    if let Some(before) = before {
+        super::threads::reflow(&before, doc);
+    }
+    None
+}
+
 /// Re-resolve the wrap shapes of every area text object (called after each edit).
 pub(crate) fn refresh(before: &Document, doc: &mut Document) {
     let changed = vectorcraft_doc::text::resolve_wrap(Some(before), doc);
