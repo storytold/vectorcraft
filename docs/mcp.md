@@ -11382,7 +11382,8 @@ side) to 100 (maximum smoothing); `auto: true` (Auto-Smooth) uses level 50, the 
 its length, more the higher the level (none at level 0), so jags go first and then bumps and waves, and at level 100
 the waves along a path flatten towards one bend. It is then refitted with curves, keeping a corner only where it turns
 back on itself; with anchor points or segments of a path direct-selected (and no `ids`), only the sections between
-them are smoothed, at the same level, as Simplify does. Above level 0 a refit can have more anchor points than the
+them are smoothed, at the same level, as Simplify does, and a path with no segment selected and no segment between two
+of its direct-selected anchors is smoothed whole. Above level 0 a refit can have more anchor points than the
 path had, so a rectangle's corners round from the lowest levels up; at level 0 it never has more. Closed paths stay closed and keep their start as Simplify keeps it, and open paths keep their end points. The reply has the anchor counts `before` and `after` and the `level` used:
 
 ```json
