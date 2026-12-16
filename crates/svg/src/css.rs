@@ -50,17 +50,28 @@ pub(crate) fn blend_css(b: BlendMode) -> &'static str {
     }
 }
 
-/// `image-rendering` for an image whose pixels stay hard at any scale: `crisp-edges` (CSS Images
-/// 3), after `optimizeSpeed` for viewers without it (SVG 1.1's own value, drawn with nearest
-/// sampling by resvg and read as `pixelated` by CSS Images). Not `pixelated`: at a scale that isn't
-/// a whole number, a viewer may smooth a `pixelated` image after scaling it up by a whole number,
-/// which adds partly covered pixels. SVG Tiny 1.2 has `optimizeSpeed` alone.
+/// `image-rendering` for an image whose pixels stay hard at any scale, each value for the viewers
+/// that know it, the last one a viewer supports winning: `optimizeSpeed` (SVG 1.1's own value,
+/// which resvg draws with nearest sampling), `pixelated` (CSS Images 3, which Chromium had before
+/// `crisp-edges`), then `crisp-edges`. `crisp-edges` last: at a scale that isn't a whole number, a
+/// viewer may smooth a `pixelated` image after scaling it up by a whole number, which adds partly
+/// covered pixels. The CSS values go in a style ([`hard_pixels_in_style`]). SVG Tiny 1.2 has
+/// `optimizeSpeed` alone.
 pub(crate) fn hard_pixels(tiny: bool) -> Props {
     let mut p = vec![("image-rendering", "optimizeSpeed".to_string())];
     if !tiny {
+        p.push(("image-rendering", "pixelated".to_string()));
         p.push(("image-rendering", "crisp-edges".to_string()));
     }
     p
+}
+
+/// Whether `(k, v)` of `props` is one of [`hard_pixels`]' CSS values, which viewers ignore as an
+/// attribute: `crisp-edges`, and `pixelated` before it. A `pixelated` alone (the node's Pixelated
+/// setting) stays an attribute.
+pub(crate) fn hard_pixels_in_style(props: &[(&'static str, String)], (k, v): &(&'static str, String)) -> bool {
+    let hard = props.iter().any(|(k, v)| *k == "image-rendering" && v == "crisp-edges");
+    *k == "image-rendering" && (v == "crisp-edges" || (hard && v == "pixelated"))
 }
 
 /// An object's opacity, blend mode and isolation, and `display: none` when it is hidden (written

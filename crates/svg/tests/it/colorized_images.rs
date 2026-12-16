@@ -319,10 +319,10 @@ fn opaque_images_in_colors_of_one_rgb_keep_their_own_midtones() {
 
 /// A black-and-white colorized image (a 1-bit image mask) keeps hard pixels, as the renderer and
 /// PDF export draw it, without the Pixelated setting of its own: it asks for `crisp-edges`, which
-/// keeps them hard at any scale, in a style attribute (as an attribute, viewers ignore that CSS
-/// value), after `optimizeSpeed`, which SVG Tiny has alone. One with grey pixels asks for nothing.
-/// The node's own setting stays `pixelated` (see
-/// `bilevel_process_and_spot_use_coverage_in_embed_link_and_tiny`).
+/// keeps them hard at any scale, after `pixelated` for viewers without it, both in a style (as
+/// attributes, viewers ignore those CSS values), and an `optimizeSpeed` attribute, which SVG Tiny
+/// has alone. One with grey pixels asks for nothing. The node's own setting stays a `pixelated`
+/// attribute (see `bilevel_process_and_spot_use_coverage_in_embed_link_and_tiny`).
 #[test]
 fn a_black_and_white_colorized_image_asks_for_hard_pixels() {
     let gray = png(image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(2, 1, vec![128, 255]).unwrap()));
@@ -332,12 +332,17 @@ fn a_black_and_white_colorized_image_asks_for_hard_pixels() {
         d.node_mut(id).unwrap().extras_mut().pixelated = false;
         for profile in [Profile::Svg11, Profile::Tiny12] {
             let svg = export_full(&d, &ExportOptions { profile, artboard: Some(0), ..Default::default() }, None).svg;
+            let style = "style=\"image-rendering:pixelated;image-rendering:crisp-edges\"";
             assert_eq!(svg.contains("image-rendering=\"optimizeSpeed\""), hard, "{profile:?}, hard {hard}: {svg}");
-            assert_eq!(svg.contains("style=\"image-rendering:crisp-edges\""), hard && profile == Profile::Svg11, "{profile:?}, hard {hard}: {svg}");
-            assert!(!svg.contains("pixelated"), "{profile:?}: {svg}");
+            assert_eq!(svg.contains(style), hard && profile == Profile::Svg11, "{profile:?}, hard {hard}: {svg}");
+            assert!(!svg.contains("image-rendering=\"pixelated\""), "{profile:?}: {svg}");
+            assert_eq!(svg.matches("pixelated").count(), svg.matches(style).count(), "{profile:?}: {svg}");
         }
     }
 }
+
+/// A scale at which each 20-point pixel of the image is 50.6 device pixels, not a whole number.
+const FRACTIONAL: f32 = 2.53;
 
 /// The pixels across the image (10 to 50 points, 20 points down) drawn by the SVG renderer
 /// (resvg) at `scale`, the image's own edges left out: they are partly covered wherever they fall.
@@ -356,11 +361,12 @@ fn across(svg: &str, scale: f32) -> Vec<[u8; 4]> {
         .collect()
 }
 
-/// Drawn by the SVG renderer at 2.5 times its size, a scale that isn't a whole number, the
-/// black-and-white image's pixels are each the ink or the white below, none partly covered, in
-/// both profiles and with each way of writing styles; without the hard-pixel request, it is
-/// smoothed. The renderer ignores `pixelated` and `crisp-edges` written as attributes (CSS values),
-/// so `image-rendering="pixelated"`, as this image was written before, is smoothed too. In a style
+/// Drawn by the SVG renderer at a scale where each image pixel isn't a whole number of device
+/// pixels, the black-and-white image's pixels are each the ink or the white below, none partly
+/// covered, in both profiles and with each way of writing styles, alone or twice (the copies share
+/// one image, `<use>`); without the hard-pixel request, it is smoothed. The renderer ignores
+/// `pixelated` and `crisp-edges` written as attributes (CSS values), so
+/// `image-rendering="pixelated"`, as this image was written before, is smoothed too. In a style
 /// it draws both with nearest sampling, so it can't show the difference between them that
 /// browsers may make. The exported image opens with hard pixels (the Pixelated setting) again.
 #[test]
@@ -368,6 +374,11 @@ fn a_black_and_white_colorized_image_keeps_hard_pixels_at_a_fractional_scale() {
     let mut d = document(bilevel(), Some(Paint::solid(Color::rgb8(255, 0, 0))));
     let id = d.layers[0].children().unwrap()[0].id;
     d.node_mut(id).unwrap().extras_mut().pixelated = false;
+    // Twice, the copy on top of the first: written as one shared image.
+    let mut twice = d.clone();
+    let mut copy = (*twice.layers[0].children().unwrap()[0]).clone();
+    copy.id = twice.alloc_id();
+    twice.insert(twice.default_layer(), 1, copy).unwrap();
     let partly = |px: &[[u8; 4]]| px.iter().filter(|p| ![[255, 0, 0, 255], [255, 255, 255, 255]].contains(*p)).count();
     let svg11 = |styling| ExportOptions { profile: Profile::Svg11, styling, artboard: Some(0), ..Default::default() };
     let options = [
@@ -378,24 +389,28 @@ fn a_black_and_white_colorized_image_keeps_hard_pixels_at_a_fractional_scale() {
         ExportOptions { profile: Profile::Tiny12, artboard: Some(0), ..Default::default() },
     ];
     for opts in options {
-        let what = format!("{:?}, {:?}", opts.profile, opts.styling);
-        let svg = export_full(&d, &opts, None).svg;
-        let hard = across(&svg, 2.5);
-        assert_eq!(hard.len(), 98, "{what}");
-        assert!(hard.contains(&[255, 0, 0, 255]) && hard.contains(&[255, 255, 255, 255]), "{what}: {hard:?}");
-        assert_eq!(partly(&hard), 0, "{what}: {hard:?}\n{svg}");
-        let back = vectorcraft_svg::import(&svg).unwrap();
-        // The image itself, or in SVG 1.1 the opacity mask's image.
-        let mut images = vec![];
-        back.visit_images(|n, _| images.push(n.extras().pixelated));
-        assert!(!images.is_empty() && images.iter().all(|p| *p), "{what}: {images:?}");
+        for (doc, shared) in [(&d, false), (&twice, true)] {
+            let what = format!("{:?}, {:?}, shared {shared}", opts.profile, opts.styling);
+            let svg = export_full(doc, &opts, None).svg;
+            assert_eq!(svg.contains("id=\"colorize-image"), shared, "{what}: {svg}");
+            let hard = across(&svg, FRACTIONAL);
+            assert_eq!(hard.len(), 98, "{what}");
+            assert!(hard.contains(&[255, 0, 0, 255]) && hard.contains(&[255, 255, 255, 255]), "{what}: {hard:?}");
+            assert_eq!(partly(&hard), 0, "{what}: {hard:?}\n{svg}");
+            let back = vectorcraft_svg::import(&svg).unwrap();
+            // The image itself, or in SVG 1.1 the opacity mask's image.
+            let mut images = vec![];
+            back.visit_images(|n, _| images.push(n.extras().pixelated));
+            assert!(!images.is_empty() && images.iter().all(|p| *p), "{what}: {images:?}");
+        }
     }
     let svg = export_full(&d, &svg11(Styling::PresentationAttributes), None).svg;
-    let plain = svg.replace(" image-rendering=\"optimizeSpeed\" style=\"image-rendering:crisp-edges\"", "");
+    let request = " image-rendering=\"optimizeSpeed\" style=\"image-rendering:pixelated;image-rendering:crisp-edges\"";
+    let plain = svg.replace(request, "");
     assert!(!plain.contains("image-rendering"), "{plain}");
-    assert!(partly(&across(&plain, 2.5)) >= 10, "smoothed without it");
-    let pixelated = svg.replace(" image-rendering=\"optimizeSpeed\" style=\"image-rendering:crisp-edges\"", " image-rendering=\"pixelated\"");
-    assert!(partly(&across(&pixelated, 2.5)) >= 10, "the renderer ignores pixelated as an attribute");
+    assert!(partly(&across(&plain, FRACTIONAL)) >= 10, "smoothed without it");
+    let pixelated = svg.replace(request, " image-rendering=\"pixelated\"");
+    assert!(partly(&across(&pixelated, FRACTIONAL)) >= 10, "the renderer ignores pixelated as an attribute");
 }
 
 /// An opaque colorized image (an image in one ink) is not a mask: black and white, it is still
