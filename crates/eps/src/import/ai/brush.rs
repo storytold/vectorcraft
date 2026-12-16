@@ -511,7 +511,7 @@ pub(super) fn finish_brushes(drafts: Vec<BrushDraft>, art: &HashMap<String, Node
 }
 
 /// What copying `art` costs: its nodes, the art of their opacity masks, and the anchors of their paths.
-pub(super) fn art_weight(art: &Node) -> usize {
+pub(crate) fn art_weight(art: &Node) -> usize {
     let mut weight = 0usize;
     art.walk(&mut |n| {
         weight = weight.saturating_add(1 + n.path_data().map_or(0, |p| p.anchor_count()));

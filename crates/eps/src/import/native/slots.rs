@@ -55,6 +55,13 @@ pub(super) const MAX_PAIRS: usize = 4_000_000;
 /// object's words, which [`MAX_PAIRS`] limits).
 pub(super) const MAX_PLACE_PAIRS: usize = 4 * MAX_PAIRS;
 
+/// Most [`ai::art_weight`] (objects and their points) copied into opacity masks of the page's parts
+/// of masked type in one import, where a text object's mask is copied onto each of its parts without
+/// one of their own ([`mask_plain_parts`]): as much as the editing data may hold
+/// ([`ai::MAX_EDITING_OBJECTS`], which a multi-layer mask's copies count toward too). Past it the
+/// layers aren't used, as past the import's other limits.
+const MAX_MASK_COPIES: usize = ai::MAX_EDITING_OBJECTS;
+
 /// `names` for a note: the first few, and how many more.
 pub(super) fn few(names: BTreeSet<String>) -> String {
     const SHOWN: usize = 5;
@@ -284,17 +291,27 @@ fn group_parts(doc: &mut Document, parts: &mut Vec<Arc<Node>>, visible: bool, lo
 /// Where some of `parts` (the page's parts of a text slot's type) come with an opacity mask of their
 /// own, gives each of the others a copy of the slot's `mask`, so each part is masked once, as the page
 /// draws it: a part with its own keeps it (the slot's on it too would mask it twice). Each copy after
-/// the first has art of its own ids. Nothing where no part has a mask of its own.
-fn mask_plain_parts(doc: &mut Document, parts: &mut [Arc<Node>], mask: Option<&vectorcraft_doc::OpacityMask>) {
-    let Some(mask) = mask.filter(|_| parts.iter().any(|p| p.extras().mask.is_some())) else { return };
-    let mut first = true;
+/// the first has art of its own ids, and takes its [`ai::art_weight`] from `budget` before it is
+/// made: an error when there isn't enough left. Nothing where no part has a mask of its own.
+fn mask_plain_parts(
+    doc: &mut Document,
+    parts: &mut [Arc<Node>],
+    mask: Option<&vectorcraft_doc::OpacityMask>,
+    budget: &mut usize,
+) -> Result<(), String> {
+    let Some(mask) = mask.filter(|_| parts.iter().any(|p| p.extras().mask.is_some())) else { return Ok(()) };
+    let mut weight = None;
     for p in parts.iter_mut().filter(|p| p.extras().mask.is_none()) {
         let mut copy = mask.clone();
-        if !std::mem::take(&mut first) {
+        if let Some(w) = weight {
+            *budget = budget.checked_sub(w).ok_or("the opacity masks of its type would be copied too many times")?;
             copy.art = reid(doc, &copy.art);
+        } else {
+            weight = Some(ai::art_weight(&mask.art));
         }
         Arc::make_mut(p).extras_mut().mask = Some(Box::new(copy));
     }
+    Ok(())
 }
 
 /// Replace the text slots in `nodes` with what `content` has for each, in order (a slot given none is
@@ -308,7 +325,8 @@ fn mask_plain_parts(doc: &mut Document, parts: &mut [Arc<Node>], mask: Option<&v
 /// own, those keep theirs and each of the others takes the slot's, so each part is masked once.
 /// `round` has the opacity and blend mode of each object around `nodes`, which the page can have folded
 /// into its type. `empty` counts those left out. `filled` gets what each slot
-/// became, by the slot's id.
+/// became, by the slot's id. An error when the copies of the slots' masks would go past
+/// [`MAX_MASK_COPIES`].
 #[allow(clippy::too_many_arguments)]
 pub(super) fn fill_slots(
     doc: &mut Document,
@@ -319,7 +337,24 @@ pub(super) fn fill_slots(
     made: &mut Vec<(u32, usize, NodeId)>,
     round: &mut Vec<(f32, BlendMode)>,
     filled: &mut std::collections::HashMap<NodeId, Filled>,
-) {
+) -> Result<(), String> {
+    let mut budget = MAX_MASK_COPIES;
+    fill_within(doc, nodes, content, names, empty, made, round, filled, &mut budget)
+}
+
+/// [`fill_slots`] with at most `budget` of [`ai::art_weight`] left for copies of the slots' masks.
+#[allow(clippy::too_many_arguments)]
+fn fill_within(
+    doc: &mut Document,
+    nodes: &mut Vec<Arc<Node>>,
+    content: &mut std::vec::IntoIter<Content>,
+    names: &std::collections::HashMap<NodeId, String>,
+    empty: &mut usize,
+    made: &mut Vec<(u32, usize, NodeId)>,
+    round: &mut Vec<(f32, BlendMode)>,
+    filled: &mut std::collections::HashMap<NodeId, Filled>,
+    budget: &mut usize,
+) -> Result<(), String> {
     let mut i = 0;
     while i < nodes.len() {
         let Some(n) = nodes.get(i) else { break };
@@ -356,7 +391,7 @@ pub(super) fn fill_slots(
                     text_ids(&parts, &mut text);
                     // Whether a part comes with a mask of its own, seen before the parts may be grouped.
                     let own_mask = parts.iter().any(|p| p.extras().mask.is_some());
-                    mask_plain_parts(doc, &mut parts, mask.as_deref());
+                    mask_plain_parts(doc, &mut parts, mask.as_deref(), budget)?;
                     let mut wrapped = false;
                     // When the page draws each of them with no transparency, the slot's, or the slot's
                     // combined with that of the objects around it, the slot's takes its place: on the one
@@ -485,12 +520,13 @@ pub(super) fn fill_slots(
                 && let Some(c) = nodes.get_mut(i).map(Arc::make_mut).and_then(Node::children_mut)
             {
                 round.push(state);
-                fill_slots(doc, c, content, names, empty, made, round, filled);
+                fill_within(doc, c, content, names, empty, made, round, filled, budget)?;
                 round.pop();
             }
             i += 1;
         }
     }
+    Ok(())
 }
 
 /// How far, in points, the page's type may be from where the file's text document puts it for the
@@ -780,7 +816,7 @@ mod tests {
         let mut content = vec![Content::Page(parts)].into_iter();
         let (mut empty, mut made, mut filled) = (0, vec![], std::collections::HashMap::new());
         let slot = nodes[0].id;
-        fill_slots(&mut doc, &mut nodes, &mut content, &Default::default(), &mut empty, &mut made, &mut vec![], &mut filled);
+        fill_slots(&mut doc, &mut nodes, &mut content, &Default::default(), &mut empty, &mut made, &mut vec![], &mut filled).unwrap();
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].extras().wrap, Some(wrap));
         let NodeKind::Group { children, .. } = &nodes[0].kind else { panic!("a group: {:?}", nodes[0].kind) };
@@ -809,7 +845,7 @@ mod tests {
             let mut nodes = vec![Arc::new(slot)];
             let mut content = vec![content].into_iter();
             let (mut empty, mut made, mut filled) = (0, vec![], std::collections::HashMap::new());
-            fill_slots(doc, &mut nodes, &mut content, &Default::default(), &mut empty, &mut made, &mut vec![], &mut filled);
+            fill_slots(doc, &mut nodes, &mut content, &Default::default(), &mut empty, &mut made, &mut vec![], &mut filled).unwrap();
             nodes
         };
         // Made type.
@@ -847,11 +883,46 @@ mod tests {
         let mut nodes = vec![Arc::new(slot)];
         let mut content = vec![Content::Page(vec![Arc::new(masked), Arc::new(plain)])].into_iter();
         let (mut empty, mut made, mut filled) = (0, vec![], std::collections::HashMap::new());
-        fill_slots(&mut doc, &mut nodes, &mut content, &Default::default(), &mut empty, &mut made, &mut vec![], &mut filled);
+        fill_slots(&mut doc, &mut nodes, &mut content, &Default::default(), &mut empty, &mut made, &mut vec![], &mut filled).unwrap();
         let [group] = nodes.as_slice() else { panic!("one group: {nodes:?}") };
         assert!(group.opacity == 0.5 && group.extras().mask.is_none(), "{group:?}");
         let children = group.children().expect("a group");
         assert_eq!(children.iter().map(|c| c.extras().mask.as_deref()).collect::<Vec<_>>(), [Some(&own), Some(&mask)]);
+    }
+
+    /// The copies of the slots' masks for the page's plain parts take their art's weight from one
+    /// budget for the whole import: a copy past what is left is an error, and isn't made.
+    #[test]
+    fn copies_of_slot_masks_stay_within_one_budget() {
+        let mut doc = Document::new(100.0, 100.0);
+        let art = Node::path(doc.alloc_id(), vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 60.0)), Default::default());
+        let mask = vectorcraft_doc::OpacityMask::new(art, true);
+        let own = vectorcraft_doc::OpacityMask::new(Node::group(doc.alloc_id(), vec![]), false);
+        // A part with a mask of its own and two plain parts: the second plain part takes a copy.
+        let parts = |doc: &mut Document| -> Vec<Arc<Node>> {
+            [10.0, 40.0, 70.0]
+                .into_iter()
+                .enumerate()
+                .map(|(i, x)| {
+                    let t = vectorcraft_doc::TextObject::point(Point::new(x, 50.0), "SCHOOL", Default::default());
+                    let mut n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+                    if i == 0 {
+                        n.extras_mut().mask = Some(Box::new(own.clone()));
+                    }
+                    Arc::new(n)
+                })
+                .collect()
+        };
+        // Room for one copy: the first slot's plain parts are masked.
+        let mut budget = ai::art_weight(&mask.art);
+        let mut first = parts(&mut doc);
+        assert!(mask_plain_parts(&mut doc, &mut first, Some(&mask), &mut budget).is_ok());
+        let slots = |p: &Arc<Node>| p.extras().mask.as_ref().map(|m| m.art.id);
+        assert!(matches!(first.as_slice(), [_, a, b] if slots(a).is_some_and(|a| a != own.art.id) && slots(b).is_some_and(|b| b != own.art.id)));
+        // The next slot's copy is past it, and isn't made.
+        let mut second = parts(&mut doc);
+        assert!(mask_plain_parts(&mut doc, &mut second, Some(&mask), &mut budget).is_err());
+        assert!(matches!(second.as_slice(), [_, _, b] if b.extras().mask.is_none()));
     }
 
     /// A slot filled with the page's type in a group and a stroke beside it became both of them, and
@@ -869,7 +940,7 @@ mod tests {
         let slot = nodes[0].id;
         let mut content = vec![Content::Page(vec![group, stroke])].into_iter();
         let (mut empty, mut made, mut filled) = (0, vec![], std::collections::HashMap::new());
-        fill_slots(&mut doc, &mut nodes, &mut content, &Default::default(), &mut empty, &mut made, &mut vec![], &mut filled);
+        fill_slots(&mut doc, &mut nodes, &mut content, &Default::default(), &mut empty, &mut made, &mut vec![], &mut filled).unwrap();
         assert_eq!(nodes.len(), 2);
         let inner = nodes[0].children().unwrap()[0].id;
         assert_eq!(filled.get(&slot), Some(&Filled { text: vec![inner], objects: vec![nodes[0].id, nodes[1].id] }));
@@ -898,7 +969,7 @@ mod tests {
         let mut nodes = vec![Arc::new(slot)];
         let mut content = vec![Content::Page(parts)].into_iter();
         let (mut empty, mut made, mut filled) = (0, vec![], std::collections::HashMap::new());
-        fill_slots(&mut doc, &mut nodes, &mut content, &Default::default(), &mut empty, &mut made, &mut vec![], &mut filled);
+        fill_slots(&mut doc, &mut nodes, &mut content, &Default::default(), &mut empty, &mut made, &mut vec![], &mut filled).unwrap();
 
         assert_eq!(nodes.len(), 1);
         let group = &nodes[0];
@@ -943,7 +1014,7 @@ mod tests {
         let mut nodes = vec![Arc::new(slot)];
         let mut content = vec![Content::Page(parts)].into_iter();
         let (mut empty, mut made, mut filled) = (0, vec![], std::collections::HashMap::new());
-        fill_slots(&mut doc, &mut nodes, &mut content, &Default::default(), &mut empty, &mut made, &mut vec![], &mut filled);
+        fill_slots(&mut doc, &mut nodes, &mut content, &Default::default(), &mut empty, &mut made, &mut vec![], &mut filled).unwrap();
 
         assert_eq!(nodes.len(), 1);
         let group = &nodes[0];
