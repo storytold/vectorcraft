@@ -121,9 +121,11 @@ const FLATTENED: &str = "transparent images (see-through pixels, an enabled opac
 const OMITTED: &str = "transparent images (see-through pixels, an enabled opacity mask, opacity or a blending mode) are left out";
 const SEPARATE: &str = "legacy .ai files have one artboard: each artboard is saved to a file of its own";
 
-/// Encode `doc` as legacy `.ai` files of version 7: one per chosen artboard (`artboard`, `artboards` or
-/// `range`; default all).
-pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<Encoded> {
+pub(super) fn check_save_options(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<()> {
+    save_options(cmd, f, doc, p).map(drop)
+}
+
+fn save_options(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<(SeeThrough, vectorcraft_eps::HiddenObjects, bool, Vec<usize>)> {
     let n = doc.artboards.len();
     if n == 0 {
         return Err(bad(cmd, "the document has no artboard"));
@@ -132,6 +134,13 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
     let (hidden, outline_text) = (hidden_objects(cmd, p)?, outline_text(cmd, p)?);
     let picked: ArtboardPick = super::encode::options(&named(f), p)?;
     let boards = picked.resolve(n).map_err(|e| bad(cmd, e))?.unwrap_or_else(|| (0..n).collect());
+    Ok((mode, hidden, outline_text, boards))
+}
+
+/// Encode `doc` as legacy `.ai` files of version 7: one per chosen artboard (`artboard`, `artboards` or
+/// `range`; default all).
+pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<Encoded> {
+    let (mode, hidden, outline_text, boards) = save_options(cmd, f, doc, p)?;
     let mut enc = Encoded { warnings: vec![FIDELITY.to_string()], ..Encoded::default() };
     if boards.len() > 1 {
         enc.warnings.push(SEPARATE.to_string());

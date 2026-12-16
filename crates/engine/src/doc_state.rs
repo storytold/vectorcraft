@@ -140,7 +140,7 @@ pub struct DocState {
     /// Advances when Undo, Redo or a canceled undo group restores an older document snapshot. The same node ID can name different objects
     /// across that boundary.
     pub history_restores: u64,
-    /// Identity stamps for the live targets of recorded SVG Source edits.
+    /// Identity stamps for recorded SVG Source targets, kept through ordinary deletion for Undo.
     pub(crate) svg_source_targets: std::collections::BTreeMap<NodeId, u64>,
     /// `Weak`s to the selection snapshots of canceled interactions ([`crate::Session::cancel_interaction`]) that
     /// something else held a `Weak` to, also when their previews changed only the tool's paints and left the document
@@ -557,8 +557,16 @@ impl SameContent {
 impl DocState {
     pub(crate) fn note_history_restore(&mut self, previous_next_id: u64) {
         self.history_restores += 1;
-        let reused = self.doc.peek_next_id()..previous_next_id;
-        self.svg_source_targets.retain(|node, _| !reused.contains(&node.0));
+        self.take_freed_svg_source_targets(previous_next_id);
+    }
+
+    /// Take stamps for ordinary IDs freed by restoring an earlier document.
+    pub(crate) fn take_freed_svg_source_targets(&mut self, previous_next_id: u64) -> Vec<(NodeId, u64)> {
+        let next_id = self.doc.peek_next_id();
+        if next_id >= previous_next_id {
+            return Vec::new();
+        }
+        self.svg_source_targets.extract_if(NodeId(next_id)..NodeId(previous_next_id), |_, _| true).collect()
     }
 
     /// Cached missing links still present and visible in the current art. Geometry-only edits
@@ -988,7 +996,9 @@ impl DocState {
             if !Arc::ptr_eq(&self.doc, &it.doc) {
                 self.rollbacks += 1;
             }
+            let previous_next_id = self.doc.peek_next_id();
             self.doc = it.doc;
+            self.take_freed_svg_source_targets(previous_next_id);
             self.selection = Arc::unwrap_or_clone(it.selection);
             self.sync_new_art();
             cmd::globaledit::follow_history(self);

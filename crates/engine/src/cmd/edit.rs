@@ -860,8 +860,7 @@ fn undo(s: &mut Session, _: &Value) -> Result<Value> {
     turned.gradient_marks = restored.map(|step| marks.undoing(step));
     // Move ordinary stamps for IDs the restored allocator can give to a new object.
     let previous_next_id = turned.doc.peek_next_id();
-    let next_id = st.doc.peek_next_id();
-    turned.svg_source_targets = st.svg_source_targets.extract_if(NodeId(next_id).., |node, _| node.0 < previous_next_id).collect();
+    turned.svg_source_targets = st.take_freed_svg_source_targets(previous_next_id);
     turned.recost_paints();
     st.history.redo.push(turned);
     st.history.trim();

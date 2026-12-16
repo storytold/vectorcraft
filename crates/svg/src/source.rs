@@ -77,11 +77,14 @@ pub struct SourcePatch {
 }
 
 impl SourcePatch {
+    /// The object whose path geometry this patch records.
+    pub fn path_target(&self) -> Option<NodeId> {
+        (self.attribute == SourceAttribute::D).then_some(self.node)
+    }
+
     /// Use the native geometry after the engine's edit processing, including pixel alignment.
     pub fn capture_committed_path(&mut self, doc: &NativeDocument) {
-        if self.attribute == SourceAttribute::D
-            && let Some(path) = doc.node(self.node).and_then(vectorcraft_doc::Node::path_data)
-        {
+        if let Some(path) = self.path_target().and_then(|node| doc.node(node)).and_then(vectorcraft_doc::Node::path_data) {
             self.after = Some(crate::export::source_path_data(path));
         }
     }

@@ -13,6 +13,15 @@ use super::{
 use crate::doc_state::{kept_from, objects_only};
 use vectorcraft_doc::{Node, NodeId};
 
+pub(crate) enum EditValidation<'a> {
+    /// Check an outline replacement before Global Edit applies it and snaps the result.
+    GlobalEditOutline {
+        peer: &'a Node,
+        replacement: &'a Node,
+    },
+    BeforeCommit(&'a Document),
+}
+
 #[cfg(test)]
 thread_local! {
     /// How many times [`Session::preview`] ran on this thread.
@@ -167,12 +176,12 @@ impl Session {
         self.edit_validated(label, f, |_| Ok(()))
     }
 
-    /// Like [`Self::edit`], with a check on the final document before it enters history.
+    /// Like [`Self::edit`], with checks during Global Edit and before entering history.
     pub(crate) fn edit_validated<T>(
         &mut self,
         label: &str,
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
-        validate: impl FnOnce(&Document) -> Result<()>,
+        validate: impl Fn(EditValidation<'_>) -> Result<()>,
     ) -> Result<T> {
         self.revealing(|s| s.edit_unwatched(label, None, None, MeshEffect::None, f, validate)).map(|(value, _)| value)
     }
@@ -243,7 +252,7 @@ impl Session {
         trimmed_selection: Option<&[NodeId]>,
         mesh_effect: MeshEffect<'_>,
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
-        validate: impl FnOnce(&Document) -> Result<()>,
+        validate: impl Fn(EditValidation<'_>) -> Result<()>,
     ) -> Result<(T, Propagation)> {
         if self.script_running() {
             return Err(EngineError::Busy);
@@ -275,7 +284,10 @@ impl Session {
             // Global Edit: the other members take what the edit changed about the one it edited.
             if let Some(ge) = &st.global_edit {
                 let selected_before = if trimmed_selection.is_none() { before_sel.objects.as_slice() } else { &[] };
-                spread = cmd::globaledit::propagate(&before, doc, ge, [selected_before, &st.selection.objects], mesh_effect)?;
+                let selected = [selected_before, st.selection.objects.as_slice()];
+                spread = cmd::globaledit::propagate(&before, doc, ge, selected, mesh_effect, &|peer, replacement| {
+                    validate(EditValidation::GlobalEditOutline { peer, replacement })
+                })?;
             }
             cmd::refresh_positional_masks(&before, doc);
             // Pixel-aligned objects the edit changed go back on the pixel grid.
@@ -395,7 +407,7 @@ impl Session {
                             && objects_in_range(&st.doc, &spread.edited)
                             && objects_in_range(&st.doc, trimmed_selection.unwrap_or_default())
                         {
-                            validate(&st.doc).map(|()| {
+                            validate(EditValidation::BeforeCommit(&st.doc)).map(|()| {
                                 st.inline_resolved = resolved;
                                 v
                             })
@@ -718,11 +730,14 @@ impl Session {
         // The document and selection on show, when a preview changed them.
         let previewed = !Arc::ptr_eq(&st.doc, &interaction.doc) || st.selection != *interaction.selection;
         let shown = previewed.then(|| (st.doc.clone(), st.selection.clone()));
+        let mut svg_source_targets = Vec::new();
         if previewed {
-            if st.doc.peek_next_id() > interaction.doc.peek_next_id() {
+            let previous_next_id = st.doc.peek_next_id();
+            if previous_next_id > interaction.doc.peek_next_id() {
                 st.rollbacks += 1;
             }
             st.doc = interaction.doc.clone();
+            svg_source_targets = st.take_freed_svg_source_targets(previous_next_id);
             if let Some((shown_doc, _)) = shown.as_ref().filter(|_| interaction.dialog) {
                 shown_base_selection(&mut st.selection, shown_doc, &st.doc);
             } else {
@@ -751,7 +766,8 @@ impl Session {
             }
             self.journal_in_undo_groups(Some(uid), &grouped, from);
         }
-        self.held_interaction = Some(crate::HeldInteraction { uid, interaction, shown, state, appearance_item, paint, journaled, refused: false });
+        self.held_interaction =
+            Some(crate::HeldInteraction { uid, interaction, shown, svg_source_targets, state, appearance_item, paint, journaled, refused: false });
         if previewed {
             self.sync_front_profiles();
         }
@@ -774,7 +790,7 @@ impl Session {
     /// than a move. A document the command left an interaction of its own on keeps that one.
     /// A dialog adopts the command's selection and paints and reruns its preview on its next pass.
     pub(crate) fn put_back_interaction(&mut self) {
-        let Some(crate::HeldInteraction { uid, interaction: mut it, shown, state, appearance_item, paint, journaled, refused }) =
+        let Some(crate::HeldInteraction { uid, interaction: mut it, shown, svg_source_targets, state, appearance_item, paint, journaled, refused }) =
             self.held_interaction.take()
         else {
             return;
@@ -854,6 +870,7 @@ impl Session {
             let back = (journaled && active).then(|| selection_steps(&it.selection, &given, &st.doc, st.active_layer, &st.highlighted_rows()));
             if let Some((doc, selection)) = shown {
                 st.doc = doc;
+                st.svg_source_targets.extend(svg_source_targets);
                 st.selection = selection;
                 st.revision += 1;
                 cmd::globaledit::follow_history(st);
@@ -1116,6 +1133,7 @@ impl Session {
             // survived as a cut piece or a Shaper source.
             st.restore_isolation(isolation, &undone, isolation_changes);
             cmd::globaledit::follow_history(st);
+            st.take_freed_svg_source_targets(undone.peek_next_id());
             (paint, restore_paint, inherited, last_preview_paint, st.uid, freed_ids, discarded)
         };
         if let Some((uid, edits)) = discarded_swatches {

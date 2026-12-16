@@ -589,7 +589,9 @@ impl Session {
                     if !std::sync::Arc::ptr_eq(&st.doc, &doc) {
                         st.rollbacks += 1;
                     }
+                    let previous_next_id = st.doc.peek_next_id();
                     st.doc = doc;
+                    st.take_freed_svg_source_targets(previous_next_id);
                     st.selection = selection;
                     st.interaction = interaction;
                     st.effect_step = None;

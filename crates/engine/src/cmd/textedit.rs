@@ -2282,7 +2282,9 @@ fn discard_empty(s: &mut Session, p: &Value) -> Result<Value> {
         let mut before = (*created.doc).clone();
         before.alloc_id();
         if now.remove(id).is_ok() && now == before {
+            let previous_next_id = st.doc.peek_next_id();
             st.doc = created.doc.clone();
+            st.take_freed_svg_source_targets(previous_next_id);
             st.history.undo.truncate(k);
             st.selection.prune(&st.doc);
             super::globaledit::follow_history(st);

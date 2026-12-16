@@ -9,7 +9,9 @@ use super::{
 };
 
 pub(super) fn read_svg_source_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Shared<Vec<SvgSourceId>>, D::Error> {
-    Ok(sorted_svg_source_ids(crate::node::counted_list(d)?))
+    // The writer keeps at most one assignment per live node. Bound the metadata separately so
+    // assignments for a full drawing, including hidden art, fit alongside the drawing itself.
+    crate::node::with_separate_node_budget(|| crate::node::counted_list(d).map(sorted_svg_source_ids))
 }
 
 fn sorted_svg_source_ids(mut ids: Vec<SvgSourceId>) -> Shared<Vec<SvgSourceId>> {
@@ -1077,6 +1079,14 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn svg_source_id_budget_rejects_excess_entries_before_deduplication() {
+        let data = r#"[{"node":1,"base":"shape","id":"shape-2"},{"node":1,"base":"shape","id":"shape-3"}]"#;
+        let read = |limit| crate::node::with_node_budget(limit, || read_svg_source_ids(&mut serde_json::Deserializer::from_str(data)));
+        assert_eq!(read(2).unwrap().len(), 1);
+        assert!(read(1).is_err(), "duplicate metadata entries still count against the assignment limit");
+    }
 
     #[test]
     fn pruning_svg_source_ids_checks_deleted_assignments_together() {

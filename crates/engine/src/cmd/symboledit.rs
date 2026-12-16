@@ -220,6 +220,7 @@ pub(crate) fn leave(s: &mut Session, _: &Value) -> Result<Value> {
         && let Some(entry) = st.history.undo.pop()
     {
         let now = std::mem::replace(&mut st.doc, entry.doc);
+        st.take_freed_svg_source_targets(now.peek_next_id());
         // What changed outside the undo history while editing (the current symbol and brush, the
         // perspective grid's view, export settings, the grid preferences) stays as it is now.
         if st.doc.unknown != now.unknown || st.doc.export_settings != now.export_settings || st.doc.grid != now.grid {

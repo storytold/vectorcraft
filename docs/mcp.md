@@ -21400,14 +21400,14 @@ an ordinary path that shows its native geometry update the canvas after a brief 
 valid draft first. If the draft cannot be applied, the save warns that it used the last valid artwork.
 Closing a document with an unsaved draft prompts you first, and choosing Save keeps the document open if the draft cannot be applied.
 A save inside `command.batch` or `action.batch` omits a pending draft and gives no warning about it, so apply
-it with `document.editSvgSource` or save outside the batch first. A selection change leaves the draft valid
-when the projected SVG stays the same. Undo, Redo, Revert, and other snapshot restores invalidate it even
+it with `document.editSvgSource` and then refresh the panel, or save outside the batch first. A selection change
+leaves the draft valid when the projected SVG stays the same. Undo, Redo, Revert, and other snapshot restores invalidate it even
 when the SVG looks identical. Refresh reloads the canvas version.
 
 `document.svgSource` returns `{uid, revision, identity, source}`. `document.editSvgSource` accepts the same keys with edited
 source and applies supported changes in one undo step. Use the `data-vc-source-node` markers as supplied so the
-editor can identify the original objects. To submit an older revision, include the original `identity` and source
-as `baseSource`. Both must exactly match the current drawing's identity and projection. New IDs can be up to
+editor can identify the original objects. Every draft must carry the current drawing's `identity`. To submit an
+older revision, also include the original source as `baseSource`. It must exactly match the current projection. New IDs can be up to
 256 bytes and start with an ASCII letter or underscore. The remaining characters can be ASCII letters, digits,
 underscores, hyphens, or periods. Existing IDs outside these limits can still appear in the editor.
 
@@ -21417,7 +21417,10 @@ a group. The marked path updates the geometry of the whole object. Use the canva
 effects such as Gaussian Blur, or when there is no marked path, such as artwork drawn only with conic-gradient
 wedges or images. The draft and the resulting SVG source can each be up to 1 MiB.
 Actions record the object edits and replay them on the original objects in their original open drawing.
-The same size limit applies during replay.
+The same size limit applies during replay. During Global Edit, path changes can propagate to matching objects.
+A draft or Action is refused if propagation would overwrite an explicit path edit. Drafts compare outlines before pixel
+alignment. During Action replay, the command compares the resulting outlines with the recorded path edits after pixel
+alignment. Independent path edits in matching groups can also be applied together.
 
 ### Smart Connectors
 

@@ -322,6 +322,10 @@ mod tests {
             let draft = if valid { source.replace(before, expected) } else { format!("{source}<unfinished") };
             let identity = original["identity"].as_str().unwrap().to_owned();
             app.ui.svg_source_editor.current = Draft { key, identity, source, draft, try_at: Some(0.3), error: None };
+            if name == "first.vectorcraft" {
+                app.run("select.none", json!({})).unwrap();
+                assert_ne!(app.session.active().map(|st| (st.uid, st.revision)), key);
+            }
             let path = dir.join(name);
             let result = app.run(command, json!({"path":path,"options":{}})).unwrap();
             let reopened = vectorcraft_format::load(&std::fs::read(&path).unwrap()).unwrap();
@@ -456,6 +460,87 @@ mod tests {
             assert!(source["source"].as_str().unwrap().contains("L70 30"));
             assert!(!app.ui.svg_source_editor.dirty_for(uid));
         }
+    }
+
+    fn check_svg_source_save_preflight(suffix: &str, invalid: serde_json::Value, valid: serde_json::Value, message: &str) {
+        let mut session = Session::new();
+        session.prefs.background_save = false;
+        let mut app = VectorcraftApp::new(
+            session,
+            crate::Services {
+                write: Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|error| error.to_string()))),
+                ..Default::default()
+            },
+        );
+        app.run("file.new", json!({"width":120,"height":100})).unwrap();
+        app.run("path.create", json!({"d":"M10 10 L50 20"})).unwrap();
+        stage_draft_for_test(&mut app, |source| source.replace("L50 20", "L70 30"));
+        let before = app.run("document.svgSource", json!({})).unwrap();
+        let uid = before["uid"].as_u64().unwrap();
+        let dir = vectorcraft_testkit::TempDir::new("svg-source-preflight");
+        let path = dir.join(format!("drawing.{suffix}"));
+        let save = if suffix == "ait" { "file.saveAsTemplate" } else { "document.save" };
+
+        let error = app.run(save, json!({"path":path,"options":invalid})).unwrap_err();
+        assert!(error.contains(message), "{error}");
+        assert!(!path.exists());
+        assert!(app.ui.svg_source_editor.dirty_for(uid));
+        assert_eq!(app.run("document.svgSource", json!({})).unwrap(), before);
+
+        app.run(save, json!({"path":path,"options":valid})).unwrap();
+        assert!(path.is_file());
+        assert!(!app.ui.svg_source_editor.dirty_for(uid));
+        assert!(app.run("document.svgSource", json!({})).unwrap()["source"].as_str().unwrap().contains("L70 30"));
+    }
+
+    #[test]
+    fn svg_source_checks_pdf_flattener_before_applying_a_draft() {
+        for use_artboards in [false, true] {
+            for (version, balance) in [("1.3", 80), ("1.4", 101)] {
+                check_svg_source_save_preflight(
+                    "pdf",
+                    json!({"useArtboards":use_artboards,"standard":"none","compatibility":"1.3","preserveEditing":false,"createLayers":false,"flattener":{"balance":101}}),
+                    json!({"useArtboards":use_artboards,"standard":"none","compatibility":version,"preserveEditing":false,"createLayers":false,"flattener":{"balance":balance}}),
+                    "balance must be between 0 and 100",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn svg_source_checks_ai_native_options_before_applying_a_draft() {
+        for suffix in ["ai", "ait"] {
+            for compatible in [true, false] {
+                check_svg_source_save_preflight(
+                    suffix,
+                    json!({"pdfCompatible":compatible,"embedProfiles":"yes"}),
+                    json!({"pdfCompatible":compatible,"embedProfiles":true,"version":"ignored","preview":"ignored","precision":"ignored"}),
+                    "invalid type",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn svg_source_save_keeps_the_draft_on_non_pdf_ai_artboard_errors() {
+        for (suffix, label) in [("ai", ".ai"), ("ait", ".ait template")] {
+            check_svg_source_save_preflight(
+                suffix,
+                json!({"pdfCompatible":false,"artboard":"2"}),
+                json!({"pdfCompatible":false,"artboard":0}),
+                &format!("non-PDF-compatible {label} options: invalid type"),
+            );
+        }
+    }
+
+    #[test]
+    fn svg_source_checks_legacy_ai_options_before_applying_a_draft() {
+        check_svg_source_save_preflight(
+            "ai",
+            json!({"aiVersion":"7","hiddenObjects":"invalid"}),
+            json!({"aiVersion":"7","hiddenObjects":"omit"}),
+            "hiddenObjects",
+        );
     }
 
     #[test]
