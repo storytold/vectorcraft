@@ -879,13 +879,14 @@ fn command_looks(app: &mut VectorcraftApp, ui: &egui::Ui, id: u32) -> Vec<Comman
     let labels = bar.map(|b| b.labels.clone()).unwrap_or_default();
     let texts = crate::palette::button_texts(app, ui, &commands);
     let tools = crate::icons::ToolIcons::of(&app.session.prefs);
+    let dark = app.ui.brightness.is_dark();
     commands
         .into_iter()
         .zip(texts)
         .map(|(id, listed)| {
             let own = labels.get(&id).map(|l| shown_label(l));
             let text = items::button_text(&id, listed);
-            let icon = if own.is_none() && text.is_some() { items::icon(&id, tools) } else { None };
+            let icon = if own.is_none() && text.is_some() { items::icon(&id, tools).map(|i| crate::icons::themed(i, dark)) } else { None };
             CommandLook { id, text, own, icon }
         })
         .collect()
