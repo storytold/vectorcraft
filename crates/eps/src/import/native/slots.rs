@@ -608,18 +608,28 @@ pub(super) fn join_pieces(parts: &mut Vec<Arc<Node>>, lines: &[(String, Point)])
     });
 }
 
-/// Do the regions of made type in the slots that `keep` takes cover most of `object`?
-pub(super) fn covered(object: &[Arc<Node>], content: &[Content], keep: impl Fn(usize) -> bool) -> bool {
+/// Do the regions of made type in the slots that `keep` takes cover most of `object`? A region is
+/// either of the slot's two `boxes` ([`region_boxes`]), not the box round both.
+pub(super) fn covered(object: &[Arc<Node>], content: &[Content], boxes: &[Option<[Rect; 2]>], keep: impl Fn(usize) -> bool) -> bool {
     let Some(r) = extent(object) else { return false };
     let inside: f64 = content
         .iter()
         .enumerate()
         .filter_map(|(k, c)| match c {
-            Content::Made(_, Some(region), ..) => Some(region.intersect(r).area()).filter(|a| *a > 0.0 && keep(k)),
+            Content::Made(_, Some(region), ..) => {
+                let [a, b] = region_boxes(boxes, k, *region).map(|x| x.intersect(r));
+                Some(a.area() + b.area() - a.intersect(b).area()).filter(|a| *a > 0.0 && keep(k))
+            }
             _ => None,
         })
         .sum();
     inside >= 0.5 * r.area().max(1e-9)
+}
+
+/// Where the made type in slot `k` that draws in `region` holds the page's type: the slot's two
+/// boxes in `boxes` (see [`matched_box`]) when `region` is the box round them, else `region` twice.
+pub(super) fn region_boxes(boxes: &[Option<[Rect; 2]>], k: usize, region: Rect) -> [Rect; 2] {
+    boxes.get(k).copied().flatten().filter(|[a, b]| a.union(*b) == region).unwrap_or([region, region])
 }
 
 /// The box round `parts`.

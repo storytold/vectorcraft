@@ -1,7 +1,7 @@
 use super::layers::closed_where_ends_meet;
 use super::slots::{
     Content, MAX_PAIRS, OUTLINE_REACH, PAGE_TYPE_LEFT_OUT, PAGE_TYPE_UNCHECKED, SlotInfo, assign, covered, extent, join_pieces, letters, matched_box,
-    same_type, word_pieces, words,
+    region_boxes, same_type, word_pieces, words,
 };
 use super::{Affine, Arc, Node, NodeId, NodeKind, Point, Rect, Story, TextKind};
 
@@ -163,8 +163,8 @@ pub(super) fn made_only(
         // Past the word searches, type where made type draws is taken to be that type.
         let (mut checks, mut unchecked) = (WordChecks::new(), false);
         let mut made_type = |o: &[Arc<Node>]| {
-            covered(o, &content, |_| true)
-                && has_made_words(o, &content, &spelled, &mut checks).unwrap_or_else(|| {
+            covered(o, &content, &boxes, |_| true)
+                && has_made_words(o, &content, &boxes, &spelled, &mut checks).unwrap_or_else(|| {
                     unchecked = true;
                     true
                 })
@@ -314,10 +314,16 @@ impl WordChecks {
     }
 }
 
-/// Has made type that shows and draws where the page's text object `object` lies every word of it
-/// ([`spelling`], each slot's in `spelled`), in any order? `None` once `checks` runs out before
-/// that is known.
-fn has_made_words(object: &[Arc<Node>], content: &[Content], spelled: &[String], checks: &mut WordChecks) -> Option<bool> {
+/// Has made type that shows and draws where the page's text object `object` lies (in either of its
+/// `boxes`, [`region_boxes`]) every word of it ([`spelling`], each slot's in `spelled`), in any
+/// order? `None` once `checks` runs out before that is known.
+fn has_made_words(
+    object: &[Arc<Node>],
+    content: &[Content],
+    boxes: &[Option<[Rect; 2]>],
+    spelled: &[String],
+    checks: &mut WordChecks,
+) -> Option<bool> {
     let Some(r) = extent(object) else { return Some(true) };
     if checks.spent() {
         return None;
@@ -325,8 +331,9 @@ fn has_made_words(object: &[Arc<Node>], content: &[Content], spelled: &[String],
     let near: Vec<&String> = content
         .iter()
         .zip(spelled)
-        .filter(|(c, _)| matches!(c, Content::Made(_, Some(region), _) if !region.intersect(r).is_zero_area()))
-        .map(|(_, s)| s)
+        .enumerate()
+        .filter(|(k, (c, _))| matches!(c, Content::Made(_, Some(region), _) if region_boxes(boxes, *k, *region).iter().any(|b| !b.intersect(r).is_zero_area())))
+        .map(|(_, (_, s))| s)
         .collect();
     for w in object_words(object) {
         let mut found = false;
@@ -432,7 +439,7 @@ fn see_page_type(content: &mut [Content], boxes: &[Option<[Rect; 2]>], shown: &[
         let Content::Made(node, region, _) = c else { continue };
         // Hidden made type has no region: where it draws, shown, is its own box.
         let Some(drawn) = region.or_else(|| node.visual_bounds()) else { continue };
-        let parts = boxes.get(slot).copied().flatten().filter(|[a, b]| Some(a.union(*b)) == *region).unwrap_or([drawn, drawn]);
+        let parts = region.map_or([drawn, drawn], |r| region_boxes(boxes, slot, r));
         let (spelled, holder) = match &node.kind {
             NodeKind::Text(t) => {
                 let text = t.plain_text();
@@ -586,8 +593,8 @@ pub(super) fn plan(
             None => {
                 // What lies where made type draws, with its words, is that type as the page draws it
                 // (in another font, maybe, and in any script).
-                let theirs = covered(object, &content, |_| true)
-                    && has_made_words(object, &content, &spelled, &mut checks).unwrap_or_else(|| {
+                let theirs = covered(object, &content, &boxes, |_| true)
+                    && has_made_words(object, &content, &boxes, &spelled, &mut checks).unwrap_or_else(|| {
                         unchecked = true;
                         true
                     });
@@ -744,20 +751,21 @@ mod tests {
         let missing = vec![Arc::new(text(1000, "Alpha beta"))];
         let one_word_everywhere = slots as usize;
         let mut short = WordChecks(one_word_everywhere - 1);
-        assert_eq!(has_made_words(&missing, &content, &spelled, &mut short), None, "past the budget the answer isn't known");
+        assert_eq!(has_made_words(&missing, &content, &[], &spelled, &mut short), None, "past the budget the answer isn't known");
         assert!(short.spent());
         let mut enough = WordChecks(one_word_everywhere);
-        assert_eq!(has_made_words(&missing, &content, &spelled, &mut enough), Some(false));
+        assert_eq!(has_made_words(&missing, &content, &[], &spelled, &mut enough), Some(false));
         // Words that the first made type has are found there, without searching the others.
         let present = vec![Arc::new(text(1001, "other TYPE"))];
         let mut few = WordChecks(one_word_everywhere);
-        assert_eq!(has_made_words(&present, &content, &spelled, &mut few), Some(true));
+        assert_eq!(has_made_words(&present, &content, &[], &spelled, &mut few), Some(true));
         assert!(one_word_everywhere - few.0 < one_word_everywhere / 2, "{} searches", one_word_everywhere - few.0);
     }
 
     /// Made type on a path holds the page's type where its glyphs draw and along its path, not in
     /// the box round both: the same word the page draws beside the glyphs, above a path that runs on
-    /// past them, is noted as type with no text object.
+    /// past them, is noted as type with no text object, and in the copy a look draws there it is the
+    /// copy's type.
     #[test]
     fn type_on_a_path_doesnt_hold_the_page_s_type_beside_its_glyphs() {
         // GUARDS: the box round the path's and the glyphs' boxes held the word there, and it was
@@ -789,6 +797,15 @@ mod tests {
         let near = |b: Rect| b.inflate(OUTLINE_REACH, OUTLINE_REACH).intersect(piece).area();
         assert!(path.union(glyphs).contains(piece.center()) && near(path) == 0.0 && near(glyphs) == 0.0, "{piece:?} {path:?} {glyphs:?}");
         assert!(left_out(beside));
+        // GUARDS: the box round both counted it as the type on the path's, so the copy a look draws
+        // there had no type, and the word was left out with a note.
+        let look = SlotInfo { story: Some(1), frame: 0, shown: true, art_path: None, look: Some(piece.inflate(2.0, 2.0)), group: Some(NodeId(9)) };
+        let page = TextObject::point(beside, "TOP", CharStyle { size: 8.0, ..CharStyle::default() });
+        let page = vec![Arc::new(Node::new(NodeId(2), NodeKind::Text(Box::new(page))))];
+        let mut warn = vec![];
+        let content = made_only(&[info(), look], &[None, None], vec![Some((Box::new(made.clone()), None)), None], [&[page], &[]], &mut warn);
+        assert!(matches!(content.get(1), Some(Content::Page(parts)) if parts.iter().any(|n| n.id == NodeId(2))), "{warn:?}");
+        assert!(!warn.iter().any(|w| w == PAGE_TYPE_LEFT_OUT), "{warn:?}");
     }
 
     /// The object's own path frames turned area type where the path is on the page: the frame is
