@@ -727,7 +727,8 @@ fn bitmap_gradient_mask_refuses_to_replace_an_existing_opacity_mask() {
     let before_doc = doc(&s).clone();
     let before_selection = s.doc().unwrap().selection.clone();
     let before_undo = s.doc().unwrap().history.undo.len();
-    assert!(s.execute("transparency.makeOpacityMask", &json!({"gradient": true})).is_err());
+    let err = s.execute("transparency.makeOpacityMask", &json!({"ids": [image.0], "gradient": true})).unwrap_err();
+    assert!(err.to_string().ends_with("the bitmap already has an opacity mask"), "{err}");
     assert!(*doc(&s) == before_doc);
     assert_eq!(mask(&s, image), Some(&original_mask));
     assert_eq!(s.doc().unwrap().selection, before_selection);
