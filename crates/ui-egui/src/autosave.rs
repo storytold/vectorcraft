@@ -13,9 +13,11 @@
 //! The one question a save can still ask is the one File → Save asks too: whether to replace a file
 //! another app changed since VectorCraft read or wrote it. A location that refuses the write is
 //! reported as any failed save is, without File → Save's Save As offer. While the file of a save
-//! started here is compared, choosing another document holds the save until its own document is in
-//! front again, so an automatic save never changes the document in front; meanwhile other
-//! documents are still saved automatically, and a Close or Quit that asks cancels it. Data Recovery's copies are made as
+//! started here is compared, anything that would make the save wait (another document in front, a
+//! Close or Quit, a dialog or file picker, a recording, script, plug-in run or undo group) cancels
+//! it instead, as does turning the preference off: an automatic save never changes the document
+//! in front, and never writes on a comparison made before the wait. Other documents are still
+//! saved automatically meanwhile. Data Recovery's copies are made as
 //! before, whatever this preference says. The web version saves by downloading, so it makes no
 //! automatic saves.
 
@@ -31,11 +33,26 @@ pub struct Timer {
     started: Vec<u64>,
 }
 
-/// Whether document `uid`'s automatic save waits for the comparison of its file: the save flow
-/// holds it while another document is in front ([`io::save`]). Each document's save is held on
-/// its own, so another document's automatic save can go on meanwhile.
+/// Whether document `uid`'s automatic save waits for the comparison of its file. Each document's
+/// save is tracked on its own, so another document's automatic save can go on meanwhile.
 pub(crate) fn started(app: &VectorcraftApp, uid: u64) -> bool {
     app.autosave.started.contains(&uid) && io::save::checking(app, uid)
+}
+
+/// Whether document `uid`'s automatic save, started while nothing was under way, has been
+/// overtaken since: the preference is off, another document is in front, or a recording, undo group, plug-in run, script,
+/// dialog, file picker, Close or Quit has begun. The save flow holds such a save ([`io::save`]) and
+/// the next [`frame`] cancels it, so it never resumes on a comparison of the file that has gone stale.
+pub(crate) fn overtaken(app: &VectorcraftApp, uid: u64) -> bool {
+    !app.session.prefs.save_to_file_automatically
+        || app.session.active().map(|d| d.uid) != Some(uid)
+        || app.ui.recording.is_some()
+        || app.closing.is_some()
+        || app.dialog_has_keys()
+        || app.file_dialog_open()
+        || app.session.script_running()
+        || crate::plugin_runs::any_running(app)
+        || app.session.documents().iter().any(|d| d.uid == uid && d.undo_group.is_some())
 }
 
 /// The native format's id ([`vectorcraft_engine::cmd::fileio`]): the only one saved automatically,
@@ -54,9 +71,9 @@ pub fn frame(app: &mut VectorcraftApp, now: f64) -> Option<f64> {
         if !io::save::checking(app, uid) {
             continue;
         }
-        if app.closing.is_some() {
-            // Close or Quit asks whether to save: the answer is the user's, so the automatic save
-            // gives way, and a Save answer starts a save of its own.
+        if overtaken(app, uid) {
+            // Turned off, or overtaken: nothing is written. A Close or Quit's Save answer starts a
+            // save of its own, and the next round compares the file again.
             io::save::cancel_unasked(app, uid);
         } else {
             app.autosave.started.push(uid);
@@ -95,6 +112,8 @@ fn busy(app: &VectorcraftApp) -> bool {
         || app.session.plugin_calls_open()
         || crate::plugin_runs::any_running(app)
         || app.dialog_has_keys()
+        || app.file_dialog_open()
+        || app.session.script_running()
         || app.session.active().is_some_and(|st| {
             st.interaction.as_ref().is_some_and(|it| it.label != "Typing")
                 || st.undo_group.is_some()

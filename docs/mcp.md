@@ -15233,11 +15233,12 @@ build does not check folders. The folder in the example below must exist before 
 Separately from recovery copies, the desktop app can save to the document's own file: while the
 `saveToFileAutomatically` preference is on (off by default), every `saveToFileInterval` minutes it saves the document
 in front as File › Save does, when it has unsaved changes, a file, and the native `.vectorcraft` format, and is neither
-converted from an older version nor restored by Data Recovery. A round waits while a drag, an undo group, a dialog, a
-Close or Quit, an action recording, a plug-in run or another save of the document is under way; text being typed is
+converted from an older version nor restored by Data Recovery. A round waits while a drag, an undo group, a dialog or file
+picker, a Close or Quit, an action recording, a script, a plug-in run or another save of the document is under way; text being typed is
 saved, as by File › Save. As with File › Save, a file another app changed since VectorCraft read or wrote it is asked
 about before it is replaced. A location that refuses the write is reported without File › Save's Save As offer, and a
-save whose file is still being compared waits while another document is in front rather than switching to its own. The web version
+save whose file is still being compared is cancelled, not resumed later, when another document comes to the front, one
+of those begins, or the preference is turned off; the next round compares the file again. The web version
 makes no automatic saves, and agents save with `file.save`.
 
 Each running app (each browser tab) keeps its copies in an area of its own (`<area>/<name>`): a sub-folder whose
