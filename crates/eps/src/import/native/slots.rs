@@ -655,23 +655,29 @@ pub(super) fn drawn_box(node: &Node) -> Option<Rect> {
     node.visual_bounds()
 }
 
-/// The box made type is matched with the page's type by in `made_only`: [`drawn_box`], but for type
-/// on a path, its visual box (its path's) joined with the box of its glyphs laid out in the fonts
+/// The boxes made type is matched with the page's type by in `made_only`: [`drawn_box`] twice, but
+/// for type on a path, its visual box (its path's) and the box of its glyphs laid out in the fonts
 /// the import has (grown by their strokes). The glyphs stand off the path by their size: outside
 /// the path's box round the outside of a circle, under it where they hang from a path, above a
 /// shallow arc. The path's box stays in, so where the layout spaces the glyphs tighter than the page
-/// does, the page's type the path's box held is still held. The node keeps no layout. The page
-/// comparison's type areas keep [`drawn_box`].
-pub(super) fn matched_box(node: &Node) -> Option<Rect> {
+/// does, the page's type the path's box held is still held. The page's type is held by either box,
+/// not by the box round both: that also holds space neither draws in, beside the glyphs above a
+/// path that runs on past them. The node keeps no layout. The page comparison's type areas keep
+/// [`drawn_box`].
+pub(super) fn matched_box(node: &Node) -> Option<[Rect; 2]> {
     if let NodeKind::Text(t) = &node.kind
         && matches!(t.kind, vectorcraft_doc::TextKind::OnPath { .. })
     {
         let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
         let glyphs = Some(laid.bounds).filter(|b| !laid.glyphs.is_empty() && !b.is_zero_area() && b.is_finite());
         let o = node.appearance.outset().max(t.char_stroke_outset());
-        return craft_geom::union_opt(node.visual_bounds(), glyphs.map(|b| t.xf.transform_rect_bbox(b).inflate(o, o)));
+        let glyphs = glyphs.map(|b| t.xf.transform_rect_bbox(b).inflate(o, o));
+        return match (node.visual_bounds(), glyphs) {
+            (Some(path), Some(glyphs)) => Some([path, glyphs]),
+            (one, other) => one.or(other).map(|b| [b, b]),
+        };
     }
-    drawn_box(node)
+    drawn_box(node).map(|b| [b, b])
 }
 
 #[cfg(test)]

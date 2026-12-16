@@ -152,7 +152,7 @@ pub(super) fn made_only(
 ) -> Vec<Content> {
     let [shown, hidden] = pages;
     // Every text object that shows has made type: each is matched with the page's type where it draws.
-    let mut content = made_content(infos, made, true);
+    let (mut content, boxes) = made_content(infos, made, true);
     // The page's type where no made type draws, in the copies that looks draw, is theirs (past
     // `MAX_PAIRS` comparisons it isn't looked for).
     let looks = infos.iter().any(|i| i.shown && i.look.is_some());
@@ -187,7 +187,7 @@ pub(super) fn made_only(
         rest = shown.iter().filter(|o| !o.iter().any(|n| taken.contains(&n.id))).cloned().collect();
         &rest
     };
-    match see_page_type(&mut content, untaken) {
+    match see_page_type(&mut content, &boxes, untaken) {
         Some(0) => {}
         Some(_) => warn.push(PAGE_TYPE_LEFT_OUT.into()),
         None => note_unchecked(warn),
@@ -382,41 +382,49 @@ fn object_words(o: &[Arc<Node>]) -> Vec<String> {
 /// Each slot's made type as its content, else nothing yet. Made type that shows has where it draws,
 /// or where its story lies when it draws nothing. `laid`: point type and type on a path are laid out
 /// for their box ([`matched_box`]); without it the box is that of type without a layout, as it
-/// always was.
-fn made_content(infos: &[SlotInfo], made: Vec<Option<Made>>, laid: bool) -> Vec<Content> {
+/// always was. With each slot, the boxes that hold the page's type for it ([`see_page_type`]): the
+/// two of `matched_box` that its box is the box round, else its box twice.
+fn made_content(infos: &[SlotInfo], made: Vec<Option<Made>>, laid: bool) -> (Vec<Content>, Vec<Option<[Rect; 2]>>) {
     infos
         .iter()
         .zip(made)
         .map(|(info, m)| match m {
             Some((node, region)) => {
                 // Type that doesn't show has no region: it isn't laid out for one.
-                let own = || if laid { matched_box(&node) } else { node.visual_bounds() };
-                let drawn = info.shown.then(|| own().filter(|b| !b.is_zero_area() && b.is_finite()).or(region)).flatten();
-                Content::Made(node, drawn, false)
+                let own = || if laid { matched_box(&node) } else { node.visual_bounds().map(|b| [b, b]) };
+                let boxes = info.shown.then(|| own().filter(|[a, b]| !a.union(*b).is_zero_area() && a.union(*b).is_finite())).flatten();
+                let drawn = info.shown.then(|| boxes.map(|[a, b]| a.union(b)).or(region)).flatten();
+                (Content::Made(node, drawn, false), boxes.or(drawn.map(|b| [b, b])))
             }
-            None => Content::Empty,
+            None => (Content::Empty, None),
         })
-        .collect()
+        .unzip()
 }
 
 /// Mark the made type that has at least half of a piece of the page's type where it draws (or round
-/// it, as far as strokes round type reach) as type the page draws. How many of the page's text
-/// objects no made type takes, shown or not: none that holds a piece of the object has its words
-/// ([`spelling`]). Past `MAX_PAIRS` comparisons nothing is marked or counted (`None`).
+/// it, as far as strokes round type reach) as type the page draws. Where it draws is either of its
+/// two `boxes` (`None`: its box, or its own box for made type that doesn't show), not the box round
+/// both. How many of the page's text objects no made type takes, shown or not: none that holds a
+/// piece of the object has its words ([`spelling`]). Past `MAX_PAIRS` comparisons nothing is marked
+/// or counted (`None`).
 ///
 /// The page can draw two text objects as one word: a word and a letter set apart from it (a swash
 /// "h" after "Spirit") come out of the page as one piece, "Spirith", that neither spells. A word
 /// left that is the last word of one text object holding the piece joined to the first word of
 /// another that holds it and draws after it, along the first one's lines, is theirs
 /// ([`joined_by_two`]).
-fn see_page_type(content: &mut [Content], shown: &[Vec<Arc<Node>>]) -> Option<usize> {
+fn see_page_type(content: &mut [Content], boxes: &[Option<[Rect; 2]>], shown: &[Vec<Arc<Node>>]) -> Option<usize> {
     let texts = |o: &[Arc<Node>]| o.iter().filter_map(|n| if let NodeKind::Text(_) = &n.kind { Some(n.clone()) } else { None }).collect::<Vec<_>>();
     // Each object's pieces of type, and the words of them that no made type holding it has yet.
     let mut objects: Vec<(Vec<Rect>, Vec<String>, bool)> =
         shown.iter().map(|o| (texts(o).iter().filter_map(|n| n.visual_bounds()).collect(), object_words(o), false)).collect();
     let pieces: usize = objects.iter().map(|o| o.0.len()).sum();
     let mut budget = MAX_PAIRS.checked_sub(content.len().checked_mul(pieces)?)?;
-    let holds = |drawn: Rect, r: &Rect| drawn.inflate(OUTLINE_REACH, OUTLINE_REACH).intersect(*r).area() >= 0.5 * r.area().max(1e-9);
+    // The area of `r` in either box, each grown as far as strokes round type reach.
+    let holds = |[a, b]: [Rect; 2], r: &Rect| {
+        let [a, b] = [a, b].map(|x| x.inflate(OUTLINE_REACH, OUTLINE_REACH).intersect(*r));
+        a.area() + b.area() - a.intersect(b).area() >= 0.5 * r.area().max(1e-9)
+    };
     // The made type holding each object, in order: where it draws and its words.
     let mut holders: Vec<Vec<Arc<Holder>>> = vec![vec![]; objects.len()];
     let mut seen_slots = Vec::new();
@@ -424,6 +432,7 @@ fn see_page_type(content: &mut [Content], shown: &[Vec<Arc<Node>>]) -> Option<us
         let Content::Made(node, region, _) = c else { continue };
         // Hidden made type has no region: where it draws, shown, is its own box.
         let Some(drawn) = region.or_else(|| node.visual_bounds()) else { continue };
+        let parts = boxes.get(slot).copied().flatten().filter(|[a, b]| Some(a.union(*b)) == *region).unwrap_or([drawn, drawn]);
         let (spelled, holder) = match &node.kind {
             NodeKind::Text(t) => {
                 let text = t.plain_text();
@@ -433,7 +442,7 @@ fn see_page_type(content: &mut [Content], shown: &[Vec<Arc<Node>>]) -> Option<us
             _ => (String::new(), None),
         };
         for ((rects, words, held), by) in objects.iter_mut().zip(&mut holders) {
-            if rects.iter().any(|r| holds(drawn, r)) {
+            if rects.iter().any(|r| holds(parts, r)) {
                 *held = true;
                 if region.is_some() && seen_slots.last() != Some(&slot) {
                     seen_slots.push(slot);
@@ -517,7 +526,7 @@ pub(super) fn plan(
     // stays that of type without a layout here: with text objects whose type isn't made stacked on
     // made type that has their words (the copies of an outlined heading), the page's pieces in the
     // box where the made type draws are theirs too, and the made type would take them all.
-    let mut content = made_content(infos, made, false);
+    let (mut content, boxes) = made_content(infos, made, false);
     // Is `object` the type of a text object that doesn't show, as the page draws it: in its frame,
     // with its words? (A copied object's lines are where its original's are, so they don't say.)
     // `None` once `checks` runs out before that is known.
@@ -597,7 +606,7 @@ pub(super) fn plan(
         note_unchecked(warn);
     }
     // The page's type that no made type takes is the spare type below.
-    let _ = see_page_type(&mut content, shown);
+    let _ = see_page_type(&mut content, &boxes, shown);
     for (k, c) in content.iter_mut().enumerate() {
         if let (Content::Page(parts), Some(Some(l))) = (c, lines.get(k)) {
             join_pieces(parts, l);

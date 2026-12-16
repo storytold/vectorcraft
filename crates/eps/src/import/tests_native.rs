@@ -5798,6 +5798,31 @@ fn type_on_a_path_takes_the_pages_type_where_its_glyphs_draw() {
     assert!(!r.warnings.iter().any(|w| crate::is_loss(w)), "{:?}", r.warnings);
 }
 
+/// Type on a path holds the page's type where its glyphs draw or along its path, not in the box
+/// round both: the same word the page draws beside the glyphs, above the path, isn't the type on the
+/// path. It isn't dropped without a word: it is noted as left out, or the file comes in as its page.
+/// (Held by the box round both, it was taken for the type on the path, and the layers came in
+/// without it and without a note.)
+#[test]
+fn the_pages_type_beside_type_on_a_path_isnt_that_type() {
+    // A long open path, level from (5, 30) to (95, 30), then down to (98, 20). "TOP" in 30 point
+    // Source Sans 3 stands on it from its start, about 50 points wide; the box round the path and
+    // the glyphs also holds the space right of them, above the path.
+    let (a, b, c) = (canvas(5.0, 30.0), canvas(95.0, 30.0), canvas(98.0, 20.0));
+    let path = format!(
+        "<< /0 << /0 [ 0 0 ] /1 << /0 [ {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} ] >> /2 << /0 2 /6 [ 0.0 2.0 ] >> >> >>",
+        a.0, a.1, a.0, a.1, b.0, b.1, b.0, b.1, b.0, b.1, b.0, b.1, c.0, c.1, c.0, c.1
+    );
+    let doc = document_of(&[path], &[story("TOP\\r", &[0], "/0 0", "/0 0 /1 30.0")]).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
+    let art = native_with_text(&layer("Art", true, &text_object(0)), &doc);
+    // The page draws the word where the glyphs stand, and again, small, in that space.
+    let page = "0 0 0 1 setcmykcolor /SourceSans3-Regular findfont 30 scalefont setfont 5 30 moveto (TOP) show \
+                /SourceSans3-Regular findfont 10 scalefont setfont 70 38 moveto (TOP) show";
+    let r = import(&eps(page, &art)).unwrap();
+    let as_page = r.warnings.iter().any(|w| w.contains("comes in as its page"));
+    assert!(as_page || r.warnings.iter().any(|w| crate::is_loss(w)), "{:?}", r.warnings);
+}
+
 /// Area type keeps the rows, columns, gutters and first baseline its frame keeps, and so does
 /// each frame of a thread; a frame without them keeps the defaults.
 #[test]
