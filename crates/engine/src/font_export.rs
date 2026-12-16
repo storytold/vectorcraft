@@ -1912,6 +1912,34 @@ mod tests {
     }
 
     #[test]
+    fn save_settings_defers_anchors_of_a_glyph_composed_from_a_custom_bearing() -> crate::Result<()> {
+        // A starts at X=120 and B at X=150. A left bearing of 30 on A moves the composed Á and its anchor from 220 to 130.
+        let doc = component_artboards(&[
+            ('A', Some(Rect::new(0., 0., 200., 600.))),
+            ('B', Some(Rect::new(30., 0., 230., 600.))),
+            ('\u{301}', Some(Rect::new(0., 0., 60., 80.))),
+            ('Á', None),
+        ])?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let features = |b_anchor: &str| {
+            json!({
+                "components": "Á=A",
+                "weightMasters": "Á=B",
+                "baseAnchors": format!("Á=top:220:700,B=top:{b_anchor}:700"),
+                "markAnchors": "\u{301}=top:30:0",
+                "glyphMetrics": {"A": {"advance": 400, "leftBearing": 30}},
+            })
+        };
+        session.execute("document.setFontSettings", &json!({"family":"Draft","features":features("130")}))?;
+        session.execute("document.exportFont", &json!({"format":"ttf","family":"Draft","features":features("130")}))?;
+        let error =
+            session.execute("document.exportFont", &json!({"format":"ttf","family":"Draft","features":features("140")})).unwrap_err().to_string();
+        assert!(error.contains("Use matching anchors on the glyph and its weight master"), "{error}");
+        Ok(())
+    }
+
+    #[test]
     fn an_unanchored_combining_mark_keeps_no_custom_advance_when_marks_are_positioned() -> crate::Result<()> {
         let mark = Some(Rect::new(0., 0., 60., 80.));
         let doc = component_artboards(&[('A', Some(Rect::new(0., 0., 200., 600.))), ('\u{300}', mark), ('\u{301}', mark)])?;

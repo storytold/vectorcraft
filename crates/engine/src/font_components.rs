@@ -368,6 +368,25 @@ pub(crate) fn targets(components: &str) -> Result<std::collections::BTreeSet<cha
     Ok(rules(components)?.into_iter().filter_map(|(target, _)| glyph_character(target)).collect())
 }
 
+/// Maps each glyph to the glyph whose placement moves its outline and anchors: the first component, followed through
+/// nested recipes. Glyphs without a recipe map to themselves.
+pub(crate) fn first_sources(components: &str) -> Result<impl Fn(char) -> char, String> {
+    let mut origins = BTreeMap::new();
+    for (target, recipe) in rules(components)? {
+        let first = recipe.split('+').next().unwrap_or_default();
+        if let (Some(target), Some(first)) = (glyph_character(target), glyph_character(first.split_once('@').map_or(first, |(source, _)| source))) {
+            origins.insert(target, first);
+        }
+    }
+    Ok(move |mut ch| {
+        for _ in 0..8 {
+            let Some(&first) = origins.get(&ch) else { break };
+            ch = first;
+        }
+        ch
+    })
+}
+
 pub(crate) fn include_sources(used: &mut std::collections::BTreeSet<char>, components: &str) -> Result<(), String> {
     let rules = rules(components)?;
     let mut pending: Vec<_> = used.iter().copied().collect();

@@ -341,7 +341,7 @@ Settings checks custom advances inherited through nested component recipes.
 If you assign a weight master to a spacing glyph, the master must have a nonzero advance.
 When the font positions marks, custom metrics for any combining mark, including
 a mark without an anchor, must use an advance of 0. When a glyph or its weight
-master has a custom left bearing, Save Settings skips the horizontal anchor
+master, or the first component it is composed from, has a custom left bearing, Save Settings skips the horizontal anchor
 comparison, and preview and export compare the anchors after applying the
 bearings.
 Mark-positioning anchors stay fixed as weight changes. When both a glyph

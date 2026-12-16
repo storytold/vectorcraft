@@ -576,14 +576,19 @@ impl Features {
         if plan.anchors.positions_marks() && (plan.width_axis || plan.slant_axis) {
             return Err("Turn off the width and slant axes to position combining marks.".into());
         }
+        // A custom bearing moves the outline and its anchors by an offset known only once the outline is drawn.
+        // A composed glyph moves with its first component.
+        let first_source = crate::font_components::first_sources(&self.components)?;
+        let placed = |ch: char| {
+            let source = first_source(ch);
+            !self.glyph_metrics.contains_key(&source) || plan.bearing_placements.contains_key(&source)
+        };
         for &base in plan.masters.keys() {
             for master in plan.weight_sources(base) {
                 if build && letters[&base].1 > 0 && letters[&master].1 == 0 {
                     return Err(format!("Use a weight master with an advance for a spacing glyph.\n{base}={master}"));
                 }
-                // A custom bearing moves the outline and its anchors by an offset known only once the outline is drawn.
-                let placed = |ch: &char| !self.glyph_metrics.contains_key(ch) || plan.bearing_placements.contains_key(ch);
-                plan.anchors.check_weight_anchors(base, master, check_horizontal && placed(&base) && placed(&master))?;
+                plan.anchors.check_weight_anchors(base, master, check_horizontal && placed(base) && placed(master))?;
             }
         }
         letters.plan = plan;
