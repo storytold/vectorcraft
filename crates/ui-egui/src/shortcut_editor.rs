@@ -1270,7 +1270,7 @@ fn set_hold_test_active(ctx: &egui::Context, active: bool) {
         if active {
             data.insert_temp(id, true);
         } else {
-            data.remove::<bool>(id);
+            data.remove_temp::<bool>(id);
         }
     });
 }
@@ -1281,8 +1281,7 @@ struct QuarantinedKey {
     key: HeldTestKey,
 }
 
-fn store_quarantined_keys(ctx: &egui::Context, keys: impl IntoIterator<Item = HeldTestKey>) {
-    let viewport = ctx.viewport_id();
+fn store_quarantined_keys(ctx: &egui::Context, viewport: egui::ViewportId, keys: impl IntoIterator<Item = HeldTestKey>) {
     ctx.data_mut(|data| {
         let id = egui::Id::unique(HOLD_TEST_QUARANTINE_ID);
         let mut quarantined = data.get_temp::<Vec<QuarantinedKey>>(id).unwrap_or_default();
@@ -1293,7 +1292,7 @@ fn store_quarantined_keys(ctx: &egui::Context, keys: impl IntoIterator<Item = He
             }
         }
         if quarantined.is_empty() {
-            data.remove::<Vec<QuarantinedKey>>(id);
+            data.remove_temp::<Vec<QuarantinedKey>>(id);
         } else {
             data.insert_temp(id, quarantined);
         }
@@ -1301,19 +1300,22 @@ fn store_quarantined_keys(ctx: &egui::Context, keys: impl IntoIterator<Item = He
 }
 
 fn take_quarantined_keys(ctx: &egui::Context) -> Vec<QuarantinedKey> {
-    ctx.data_mut(|data| data.remove::<Vec<QuarantinedKey>>(egui::Id::unique(HOLD_TEST_QUARANTINE_ID)).unwrap_or_default())
+    ctx.data_mut(|data| data.remove_temp::<Vec<QuarantinedKey>>(egui::Id::unique(HOLD_TEST_QUARANTINE_ID)).unwrap_or_default())
 }
 
-fn preserve_dialog_quarantine(ctx: &egui::Context, test: &mut HoldShortcutTest) {
+fn preserve_dialog_quarantine(ctx: &egui::Context, viewport: egui::ViewportId, test: &mut HoldShortcutTest) {
     test.active = false;
     test.quarantine_captured();
-    store_quarantined_keys(ctx, std::mem::take(&mut test.quarantined));
+    store_quarantined_keys(ctx, viewport, std::mem::take(&mut test.quarantined));
     set_hold_test_active(ctx, false);
 }
 
-fn capture_closed_dialog_quarantine(ctx: &egui::Context, raw: &mut egui::RawInput, removed: &mut impl FnMut(usize)) {
-    let viewport = ctx.viewport_id();
-    let mut quarantined = take_quarantined_keys(ctx);
+fn capture_closed_dialog_quarantine(
+    raw: &mut egui::RawInput,
+    mut quarantined: Vec<QuarantinedKey>,
+    removed: &mut impl FnMut(usize),
+) -> Vec<QuarantinedKey> {
+    let viewport = raw.viewport_id;
     let focus_lost = !raw.focused || raw.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false)));
     let mut quarantined_key_preceded_text = false;
     let mut consumed = Vec::new();
@@ -1340,9 +1342,8 @@ fn capture_closed_dialog_quarantine(ctx: &egui::Context, raw: &mut egui::RawInpu
     if focus_lost {
         quarantined.retain(|entry| entry.viewport != viewport);
     }
-    store_quarantined_entries(ctx, quarantined);
     if consumed.is_empty() {
-        return;
+        return quarantined;
     }
     let mut consumed = consumed.into_iter().peekable();
     raw.events = std::mem::take(&mut raw.events)
@@ -1351,32 +1352,24 @@ fn capture_closed_dialog_quarantine(ctx: &egui::Context, raw: &mut egui::RawInpu
         .filter_map(|(event_index, event)| match consumed.peek().copied() {
             Some(next) if next == event_index => {
                 consumed.next();
-                if matches!(event, egui::Event::Key { .. }) {
-                    removed(event_index);
-                }
+                removed(event_index);
                 None
             }
             _ => Some(event),
         })
         .collect();
+    quarantined
 }
 
 fn store_quarantined_entries(ctx: &egui::Context, entries: Vec<QuarantinedKey>) {
     ctx.data_mut(|data| {
         let id = egui::Id::unique(HOLD_TEST_QUARANTINE_ID);
         if entries.is_empty() {
-            data.remove::<Vec<QuarantinedKey>>(id);
+            data.remove_temp::<Vec<QuarantinedKey>>(id);
         } else {
             data.insert_temp(id, entries);
         }
     });
-}
-
-fn retire_closed_dialog_key(ctx: &egui::Context, key: HeldTestKey) {
-    let viewport = ctx.viewport_id();
-    let mut quarantined = take_quarantined_keys(ctx);
-    quarantined.retain(|entry| entry.viewport != viewport || !HoldShortcutTest::same_key(entry.key, key));
-    store_quarantined_entries(ctx, quarantined);
 }
 
 #[derive(Default)]
@@ -1507,9 +1500,12 @@ impl HoldShortcutTest {
 /// dialog's widgets or shortcut runtime. Keep modifier events visible to egui's input state; the
 /// framework dialog's modal registration gates app commands and native menu equivalents.
 pub(crate) fn capture_hold_test_input(app: &mut VectorcraftApp, ctx: &egui::Context, raw: &mut egui::RawInput, removed: &mut impl FnMut(usize)) {
+    let viewport = raw.viewport_id;
+    let mut closed_quarantine = take_quarantined_keys(ctx);
     let Some(dialog) = app.shortcuts_dialog.as_mut().filter(|dialog| dialog.hold_test.active || !dialog.hold_test.quarantined.is_empty()) else {
         set_hold_test_active(ctx, false);
-        capture_closed_dialog_quarantine(ctx, raw, removed);
+        closed_quarantine = capture_closed_dialog_quarantine(raw, closed_quarantine, removed);
+        store_quarantined_entries(ctx, closed_quarantine);
         return;
     };
     let delay = dialog.hold.delay;
@@ -1525,6 +1521,7 @@ pub(crate) fn capture_hold_test_input(app: &mut VectorcraftApp, ctx: &egui::Cont
         test.clear_press();
         test.captured.clear();
         test.quarantined.clear();
+        closed_quarantine.retain(|entry| entry.viewport != viewport);
     }
     for (index, event) in raw.events.iter().enumerate() {
         if focus_lost {
@@ -1539,8 +1536,17 @@ pub(crate) fn capture_hold_test_input(app: &mut VectorcraftApp, ctx: &egui::Cont
             egui::Event::Key { key, physical_key, pressed, repeat, modifiers, .. } => {
                 let current = HeldTestKey { logical: *key, physical: *physical_key };
                 quarantined_key_preceded_text = false;
+                let closed_index =
+                    closed_quarantine.iter().position(|entry| entry.viewport == viewport && HoldShortcutTest::same_key(entry.key, current));
+                if let Some(index) = closed_index {
+                    quarantined_key_preceded_text = true;
+                    consumed.push(index);
+                    if !*pressed {
+                        closed_quarantine.remove(index);
+                    }
+                    continue;
+                }
                 if test.active && *pressed && *key == egui::Key::Escape {
-                    retire_closed_dialog_key(ctx, current);
                     test.capture_down(current);
                     test.active = false;
                     test.quarantine_captured();
@@ -1548,7 +1554,6 @@ pub(crate) fn capture_hold_test_input(app: &mut VectorcraftApp, ctx: &egui::Cont
                     quarantined_key_preceded_text = true;
                     consumed.push(index);
                 } else if test.active {
-                    retire_closed_dialog_key(ctx, current);
                     if *pressed {
                         test.capture_down(current);
                     } else {
@@ -1583,6 +1588,7 @@ pub(crate) fn capture_hold_test_input(app: &mut VectorcraftApp, ctx: &egui::Cont
                 test.clear_press();
                 test.captured.clear();
                 test.quarantined.clear();
+                closed_quarantine.retain(|entry| entry.viewport != viewport);
                 focus_lost = true;
             }
             _ => {}
@@ -1598,6 +1604,10 @@ pub(crate) fn capture_hold_test_input(app: &mut VectorcraftApp, ctx: &egui::Cont
     if test.active {
         set_hold_test_active(ctx, true);
     }
+    if focus_lost {
+        closed_quarantine.retain(|entry| entry.viewport != viewport);
+    }
+    store_quarantined_entries(ctx, closed_quarantine);
 
     if !consumed.is_empty() {
         let mut indices = consumed.into_iter().peekable();
@@ -1812,7 +1822,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     if state.is_open() {
         app.shortcuts_dialog = Some(current);
     } else {
-        preserve_dialog_quarantine(ui.ctx(), hold_test);
+        preserve_dialog_quarantine(ui.ctx(), ui.ctx().viewport_id(), hold_test);
     }
     if let Some(id) = restore_focus {
         ui.ctx().memory_mut(|memory| memory.request_focus(id));
@@ -2612,7 +2622,7 @@ mod tests {
         assert!(escape.events.is_empty(), "Escape closes the test while same-frame semantic Cut/Copy stay gated");
 
         let dialog = app.shortcuts_dialog.as_mut().unwrap();
-        preserve_dialog_quarantine(&ctx, &mut dialog.hold_test);
+        preserve_dialog_quarantine(&ctx, egui::ViewportId::ROOT, &mut dialog.hold_test);
         app.shortcuts_dialog = None; // The Cancel/close path drops this dialog state.
         open(&mut app); // Reopening must not discard the outstanding key release.
 
@@ -2636,7 +2646,7 @@ mod tests {
         open(&mut app);
         let dialog = app.shortcuts_dialog.as_mut().unwrap();
         dialog.hold_test.capture_down(HeldTestKey { logical: egui::Key::B, physical: Some(egui::Key::B) });
-        preserve_dialog_quarantine(&ctx, &mut dialog.hold_test);
+        preserve_dialog_quarantine(&ctx, egui::ViewportId::ROOT, &mut dialog.hold_test);
         app.shortcuts_dialog = None;
 
         let mut lost =
@@ -2647,6 +2657,73 @@ mod tests {
         let mut fresh = egui::RawInput { events: vec![raw_key(egui::Key::B, true, false)], ..Default::default() };
         app.raw_input(&ctx, &mut fresh);
         assert_eq!(fresh.events, vec![raw_key(egui::Key::B, true, false)], "focus loss clears only the stale quarantine");
+    }
+
+    #[test]
+    fn closed_quarantine_reports_all_original_mixed_event_slots() {
+        let (mut app, ctx) = app();
+        open(&mut app);
+        let dialog = app.shortcuts_dialog.as_mut().unwrap();
+        dialog.hold_test.capture_down(HeldTestKey { logical: egui::Key::A, physical: Some(egui::Key::A) });
+        preserve_dialog_quarantine(&ctx, egui::ViewportId::ROOT, &mut dialog.hold_test);
+        app.shortcuts_dialog = None;
+
+        let mut raw = egui::RawInput {
+            events: vec![
+                egui::Event::Text("unrelated".into()),
+                raw_key(egui::Key::A, true, true),
+                egui::Event::Text("a".into()),
+                egui::Event::PointerMoved(egui::pos2(1.0, 2.0)),
+                raw_key(egui::Key::B, true, false),
+            ],
+            ..Default::default()
+        };
+        let mut removed = Vec::new();
+        app.raw_input_with_removed_events(&ctx, &mut raw, |index| removed.push(index));
+        assert_eq!(removed, vec![1, 2], "key and associated text retain their original event slots");
+        assert_eq!(
+            raw.events,
+            vec![egui::Event::Text("unrelated".into()), egui::Event::PointerMoved(egui::pos2(1.0, 2.0)), raw_key(egui::Key::B, true, false)],
+            "unrelated input survives closed-dialog quarantine"
+        );
+
+        store_quarantined_keys(&ctx, egui::ViewportId::ROOT, [HeldTestKey { logical: egui::Key::A, physical: Some(egui::Key::A) }]);
+        let mut legacy_raw = egui::RawInput { events: vec![raw_key(egui::Key::A, true, true), egui::Event::Text("a".into())], ..Default::default() };
+        let mut legacy_removed = Vec::new();
+        app.raw_input_with_removed_keys(&ctx, &mut legacy_raw, |index| legacy_removed.push(index));
+        assert_eq!(legacy_removed, vec![0], "the legacy callback still reports removed key events only");
+        assert!(legacy_raw.events.is_empty());
+    }
+
+    #[test]
+    fn reopened_test_drains_old_key_release_before_new_escape() {
+        let (mut app, ctx) = app();
+        open(&mut app);
+        let dialog = app.shortcuts_dialog.as_mut().unwrap();
+        dialog.hold_test.capture_down(HeldTestKey { logical: egui::Key::A, physical: Some(egui::Key::A) });
+        preserve_dialog_quarantine(&ctx, egui::ViewportId::ROOT, &mut dialog.hold_test);
+        app.shortcuts_dialog = None;
+
+        open(&mut app);
+        app.shortcuts_dialog.as_mut().unwrap().hold_test.begin(None, egui::Modifiers::NONE);
+        let mut raw =
+            egui::RawInput { events: vec![raw_key(egui::Key::A, false, false), raw_key(egui::Key::Escape, true, false)], ..Default::default() };
+        app.raw_input(&ctx, &mut raw);
+        assert!(raw.events.is_empty(), "the prior release is retired and the new Escape exits the active tester");
+        let test = &app.shortcuts_dialog.as_ref().unwrap().hold_test;
+        assert!(!test.active);
+        assert!(test.quarantined.iter().any(|key| key.logical == egui::Key::Escape));
+    }
+
+    #[test]
+    fn active_test_focus_loss_clears_closed_keys_for_its_raw_viewport() {
+        let (mut app, ctx) = app();
+        store_quarantined_keys(&ctx, egui::ViewportId::ROOT, [HeldTestKey { logical: egui::Key::A, physical: Some(egui::Key::A) }]);
+        open(&mut app);
+        app.shortcuts_dialog.as_mut().unwrap().hold_test.begin(None, egui::Modifiers::NONE);
+        let mut raw = egui::RawInput { focused: false, events: vec![egui::Event::WindowFocused(false)], ..Default::default() };
+        app.raw_input(&ctx, &mut raw);
+        assert!(take_quarantined_keys(&ctx).is_empty(), "focus loss retires closed entries for the active raw viewport");
     }
 
     #[test]
