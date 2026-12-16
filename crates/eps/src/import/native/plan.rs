@@ -479,8 +479,10 @@ fn see_page_type(content: &mut [Content], shown: &[Vec<Arc<Node>>], lines: bool)
     // The shown made type that holds no piece (set along a line: not on a path, not vertical, laid
     // out on one line), with where it draws in its own space and its words as it shows them (see
     // [`shown_text`]), split at spaces as the page's words are ([`words_drawn`]): a private-use
-    // character stays in its word on both sides ([`written_as`]).
-    let mut loose: Vec<(usize, Placed, Vec<String>)> = content
+    // character stays in its word on both sides ([`written_as`]). And how many pieces those words
+    // have ([`word_pieces`]): a run of the page's words written as them has as many, each looked
+    // for among the words left when the run is taken.
+    let mut loose: Vec<(usize, Placed, Vec<String>, usize)> = content
         .iter()
         .enumerate()
         .filter_map(|(at, c)| match c {
@@ -488,7 +490,10 @@ fn see_page_type(content: &mut [Content], shown: &[Vec<Arc<Node>>], lines: bool)
                 NodeKind::Text(t) if !t.vertical && !matches!(t.kind, TextKind::OnPath { .. }) => {
                     let chars = t.runs.iter().fold(0usize, |n, r| n.saturating_add(r.text.len()));
                     budget = budget.checked_sub(chars.max(1))?;
-                    Some((at, (t.xf, single_line_box(t)?), shown_text(t).split_whitespace().map(str::to_string).collect()))
+                    let placed = (t.xf, single_line_box(t)?);
+                    let written: Vec<String> = shown_text(t).split_whitespace().map(str::to_string).collect();
+                    let pieces = written.iter().map(|w| word_pieces(w).count().max(1)).fold(0usize, usize::saturating_add);
+                    Some((at, placed, written, pieces))
                 }
                 _ => None,
             },
@@ -501,7 +506,7 @@ fn see_page_type(content: &mut [Content], shown: &[Vec<Arc<Node>>], lines: bool)
         }
         // An object no loose made type reaches has no words where one draws: it isn't laid out. These
         // checks, one per made type and piece, are within the comparisons counted at the start.
-        let Some(o) = shown.get(k).filter(|o| loose.iter().any(|(_, made, _)| reaches(o, *made))) else { continue };
+        let Some(o) = shown.get(k).filter(|o| loose.iter().any(|(_, made, ..)| reaches(o, *made))) else { continue };
         // Where the page draws the object's words comes from laying it out: in a font that isn't
         // there (nor carried by the file), the fallback's, which would make the result depend on the
         // fonts of the machine. Such an object isn't looked at this way.
@@ -510,8 +515,9 @@ fn see_page_type(content: &mut [Content], shown: &[Vec<Arc<Node>>], lines: bool)
         }
         // What the pass does for the object, counted before it runs: laying it out, a step a
         // character; each text object comparing its words with every run of as many of the
-        // object's words (no more than its text has); and, for the run it takes, its words looked
-        // for among those left. An object the budget left can't cover is weighed as it is, and the
+        // object's words (no more than its text has); and, for the run it takes, each piece of its
+        // words (a word with private-use characters in it is several, [`word_pieces`]) looked for
+        // among those left. An object the budget left can't cover is weighed as it is, and the
         // pass goes on to the next.
         let (laying, most) = o.iter().fold((0usize, 0usize), |(chars, count), n| match &n.kind {
             NodeKind::Text(t) => (
@@ -520,8 +526,8 @@ fn see_page_type(content: &mut [Content], shown: &[Vec<Arc<Node>>], lines: bool)
             ),
             _ => (chars, count),
         });
-        let matching = loose.iter().fold(0usize, |sum, (.., written)| {
-            sum.saturating_add(most.saturating_mul(written.len().max(1))).saturating_add(written.len().saturating_mul(words.len()))
+        let matching = loose.iter().fold(0usize, |sum, (.., written, pieces)| {
+            sum.saturating_add(most.saturating_mul(written.len().max(1))).saturating_add(pieces.saturating_mul(words.len()))
         });
         let Some(rest) = budget.checked_sub(laying.saturating_add(matching)) else { continue };
         budget = rest;
@@ -529,7 +535,7 @@ fn see_page_type(content: &mut [Content], shown: &[Vec<Arc<Node>>], lines: bool)
         // account for isn't theirs (the page may be of another state of the file).
         let page = words_drawn(o);
         let (mut left, mut claimed, mut takers) = (words.clone(), vec![false; page.len()], vec![]);
-        for (i, (_, made, written)) in loose.iter().enumerate() {
+        for (i, (_, made, written, _)) in loose.iter().enumerate() {
             if take_words_drawn_at(&page, &mut claimed, &mut left, written, *made) {
                 takers.push(i);
             }
@@ -1237,6 +1243,39 @@ mod tests {
         let mut content = [made(2, top_box.x0, "Top"), made(3, word_box.x0, "Qual\u{E028}y")];
         assert_eq!(see_page_type(&mut content, &shown, true), Some(0), "the page's line keeps a loss note");
         assert_eq!(content.each_ref().map(|c| matches!(c, Content::Made(_, _, true))), [true; 2]);
+    }
+
+    /// Taking a run of the page's words looks for each piece of them among the words left, and a
+    /// word with private-use characters in it is that many pieces: the line pass counts them
+    /// against its budget before it runs. A line of two such words, each of more pieces than half
+    /// the square root of the budget, is left as it is, though made type draws each word where the
+    /// page does; the same line of short words is the made type's.
+    #[test]
+    fn the_line_pass_counts_each_piece_of_a_word_against_its_budget() {
+        let db = vectorcraft_text::FontDb::global();
+        let laid = |at: Point, s: &str| {
+            let style = CharStyle { font_family: "Source Sans 3".into(), font_style: "Regular".into(), size: 14.0, ..CharStyle::default() };
+            let mut t = TextObject::point(at, s, style);
+            t.cached_bounds = Some(vectorcraft_text::layout(db, &t).bounds);
+            t
+        };
+        let at = Point::new(100.0, 100.0);
+        // Each made word's pieces looked for among the 2n left: 4n² steps, past the budget.
+        let past = (MAX_PAIRS as f64).sqrt() as usize / 2 + 100;
+        for (pieces, left) in [(3, Some(0)), (past, Some(1))] {
+            let word = vec!["a"; pieces].join("\u{E000}");
+            let line = Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(laid(at, &format!("{word}{}{word}", " ".repeat(20)))))));
+            let shown = [vec![line]];
+            let words = words_drawn(&shown[0]);
+            let [(_, (_, first)), (_, (_, second))] = words.as_slice() else { panic!("two positioned words") };
+            let made = |id, x: f64| {
+                let n = Node::new(NodeId(id), NodeKind::Text(Box::new(laid(Point::new(at.x + x, at.y), &word))));
+                let region = n.visual_bounds();
+                Content::Made(Box::new(n), region, false)
+            };
+            let mut content = [made(2, first.x0), made(3, second.x0)];
+            assert_eq!(see_page_type(&mut content, &shown, true), left, "{pieces} pieces a word");
+        }
     }
 
     #[test]
