@@ -12302,7 +12302,13 @@ or exceeds the anchor limit, the command can retry by bisecting the longest inte
 positions. The opened cuts may hold at most 1,000,000 anchors across all cells, including the first cell and cuts on
 a separate layer. The measurement includes every nonzero segment of the contour. At document size, each gap's
 endpoints must differ by more than one HP-GL step (0.025 mm, about 0.071 pt) on at least one axis. Each cut between
-bridges must also span more than one HP-GL step on at least one axis. The check allows for measurement rounding.
+bridges must also span more than one HP-GL step on at least one axis. The check counts a curve's turn-back points
+when its end and control points lie within about 0.00125 mm of the line through its start and farthest point.
+The check counts each turn-back point 0.0025 mm short of where it lies on each axis.
+The cutter export uses half the selected curve tolerance as its off-line limit (0.0025 mm at its finest setting).
+The check measures curves outside its own limit using points flattened at the largest curve tolerance (1 mm).
+This includes curves within the cutter's limit, and the check can refuse a cut that the cutter export keeps.
+The check allows for measurement rounding.
 A diagonal or curved gap can need a larger width. Recheck the gaps if the cutter layout scales or rotates the
 artwork, applies overcut, or uses a coarser coordinate grid.
 Specify a single closed cut path with `cutId`, or select it on its own. The command opens the path and removes its
