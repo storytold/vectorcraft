@@ -17,7 +17,7 @@
     <StandardDirectory Id="ProgramFiles6432Folder">
       <Directory Id="CraftSuiteFolder" Name="ArtCraft">
         <Directory Id="INSTALLFOLDER" Name="VectorCraft">
-          <Directory Id="FontsFolder" Name="fonts" />
+          <Directory Id="VectorcraftFontsFolder" Name="fonts" />
         </Directory>
       </Directory>
     </StandardDirectory>
@@ -89,7 +89,7 @@
       <Files Include="$(var.DocsDir)\**" />
     </ComponentGroup>
     <!-- The fonts both programs read from the fonts folder beside them (cargo xtask font-folder). -->
-    <ComponentGroup Id="FontFiles" Directory="FontsFolder">
+    <ComponentGroup Id="FontFiles" Directory="VectorcraftFontsFolder">
       <Files Include="$(var.FontsDir)\**" />
     </ComponentGroup>
     <ComponentGroup Id="VectorcraftFiles" Directory="INSTALLFOLDER">
