@@ -24,6 +24,9 @@ pub struct Inks {
     pub data: Vec<u8>,
 }
 
+/// A gradient mesh sample with straight ink amounts and opacity, all in 0 to 1.
+pub type MeshInkSample = ([f32; 4], f32);
+
 impl Inks {
     /// `data` as a `width` × `height` image; `None` when it doesn't hold that many pixels, the
     /// image is empty or it has more than [`MAX_CMYK_PIXELS`].
@@ -1145,6 +1148,58 @@ impl ImageBlob {
         let k = |n: u32, of: u32| n as f64 / of.max(1) as f64;
         sample_inks(&inks, x * k(inks.width, object.0), y * k(inks.height, object.1), size)
     }
+
+    /// The ink amounts of a `rows` × `cols` mesh laid over a CMYK image, as
+    /// [`Self::grid_samples`] gives its colors. Each crossing takes the alpha-weighted average of
+    /// its straight C, M, Y and K values and the plain average of its alpha. Returns one
+    /// sample per crossing, or `None` for an empty grid or a non-CMYK image. Malformed or
+    /// oversized CMYK images and grids beyond 50 rows or columns return an error.
+    pub fn grid_cmyk_samples(&self, rows: u32, cols: u32) -> Result<Option<Vec<MeshInkSample>>, &'static str> {
+        if rows > 50 || cols > 50 {
+            return Err("a gradient mesh can have at most 50 rows and columns");
+        }
+        if rows == 0 || cols == 0 {
+            return Ok(None);
+        }
+        let bytes = self.bytes.as_slice();
+        let normalized = |inks: [f64; 4], alpha: f64| (inks.map(|ink| (ink / 65_535.0) as f32), (alpha / 65_535.0) as f32);
+        if has_cmyk_alpha(bytes) {
+            let image = read_extra_samples(bytes, 0, true).ok_or("could not decode CMYK alpha samples")?;
+            return Ok(crate::pixels::grid_average(
+                image.width,
+                image.height,
+                rows,
+                cols,
+                |x, y| {
+                    let (first, alpha) = image.pixel(x as usize + y as usize * image.width as usize);
+                    let inks = std::array::from_fn(|k| (image.level(first, k, alpha) * 65_535.0).round() as u16);
+                    (inks, (alpha * 65_535.0).round() as u16)
+                },
+                normalized,
+            ));
+        }
+        if !self.is_cmyk() {
+            return Ok(None);
+        }
+        let (width, height, samples) = if self.is_cmyk16() {
+            let source = tiff_source(bytes).or_else(|| legacy_tiff_samples(bytes)).ok_or("could not decode CMYK samples")?;
+            (source.width, source.height, source.samples)
+        } else {
+            let inks = self.cmyk().ok_or("could not decode CMYK samples")?;
+            (inks.width, inks.height, Samples::Eight(inks.data))
+        };
+        let index = |x: u32, y: u32| y as usize * width as usize + x as usize;
+        Ok(match samples.as_slice() {
+            SampleSlice::Sixteen(samples) => {
+                let (pixels, _) = samples.as_chunks::<4>();
+                crate::pixels::grid_average(width, height, rows, cols, |x, y| (pixels[index(x, y)], u16::MAX), normalized)
+            }
+            SampleSlice::Eight(samples) => {
+                let (pixels, _) = samples.as_chunks::<4>();
+                crate::pixels::grid_average(width, height, rows, cols, |x, y| (pixels[index(x, y)].map(|v| u16::from(v) * 257), u16::MAX), normalized)
+            }
+        })
+    }
 }
 
 /// The latest stored and straight samples. Only an opaque decode can populate both slots.
@@ -1211,13 +1266,15 @@ fn jpeg_inks(bytes: &[u8]) -> Option<Inks> {
 /// aren't unsigned integers, or samples that with the decoder's row take more than
 /// [`crate::MAX_RASTER_ALLOC`].
 fn tiff_inks(bytes: &[u8]) -> Option<Inks> {
-    if let Some(source) = tiff_source(bytes) {
-        let data = match source.samples {
-            Samples::Eight(v) => v,
-            Samples::Sixteen(v) => v.into_iter().map(|s| u8::try_from((u32::from(s) + 128) / 257).unwrap_or(u8::MAX)).collect(),
-        };
-        return Inks::new(source.width, source.height, data);
-    }
+    let source = tiff_source(bytes).or_else(|| legacy_tiff_samples(bytes))?;
+    let data = match source.samples {
+        Samples::Eight(v) => v,
+        Samples::Sixteen(v) => v.into_iter().map(|s| u8::try_from((u32::from(s) + 128) / 257).unwrap_or(u8::MAX)).collect(),
+    };
+    Inks::new(source.width, source.height, data)
+}
+
+fn legacy_tiff_samples(bytes: &[u8]) -> Option<CmykSource> {
     // A CMYK TIFF whose alpha follows another extra sample (e.g. ExtraSamples [0, 1]) is given
     // ColorType::CMYK by the `tiff` crate, so ImageBlob::is_cmyk() is true and its inks are kept.
     let (kind, mut d) = tiff(bytes)?;
@@ -1226,7 +1283,8 @@ fn tiff_inks(bytes: &[u8]) -> Option<Inks> {
         return None;
     }
     let n = usize::try_from(pixels(w, h)?).ok()?;
-    Inks::new(w, h, read_samples(&mut d, n, 4)?)
+    let samples = read_samples_at_depth(&mut d, n, 4)?;
+    Some(CmykSource { width: w, height: h, samples, icc: None })
 }
 
 /// CMYK TIFF `bytes` that no orientation turns ([`turned_cmyk`] stores the others) as Open and
@@ -1292,20 +1350,58 @@ pub fn extra_samples_tiff_rgba(bytes: &[u8], rgb: impl Fn([f32; 4]) -> [f32; 3])
 /// Uses the same alpha selection, unpremultiplication and allocation limits as the RGBA reader.
 /// Returns `Ok(None)` for images without CMYK alpha and an error when named alpha cannot be read.
 pub fn extra_samples_tiff_inks(bytes: &[u8]) -> Result<Option<(Inks, Vec<u8>)>, &'static str> {
-    let Some(mut d) = tiff_decoder(bytes) else { return Ok(None) };
-    let extras = extra_samples(&mut d);
-    let cmyk = d.find_tag_unsigned::<u16>(tiff::tags::Tag::PhotometricInterpretation).ok().flatten() == Some(5);
-    let alpha = extras.iter().any(|e| matches!(e, 1 | 2)) || (extras.is_empty() && matches!(d.colortype(), Ok(tiff::ColorType::CMYKA(_))));
-    if !cmyk || !alpha {
+    if !has_cmyk_alpha(bytes) {
         return Ok(None);
     }
     let (w, h, inks, alpha) = extra_samples_tiff_pixels(bytes, |_| [0.0; 3], true).ok_or("could not decode CMYK alpha samples")?;
     Ok(Some((Inks::new(w, h, inks).ok_or("invalid CMYK alpha dimensions")?, alpha)))
 }
 
+fn has_cmyk_alpha(bytes: &[u8]) -> bool {
+    let Some(mut d) = tiff_decoder(bytes) else { return false };
+    let extras = extra_samples(&mut d);
+    let cmyk = d.find_tag_unsigned::<u16>(tiff::tags::Tag::PhotometricInterpretation).ok().flatten() == Some(5);
+    let alpha = extras.iter().any(|e| matches!(e, 1 | 2)) || (extras.is_empty() && matches!(d.colortype(), Ok(tiff::ColorType::CMYKA(_))));
+    cmyk && alpha
+}
+
 type ExtraPixels = (u32, u32, Vec<u8>, Vec<u8>);
 
-fn extra_samples_tiff_pixels(bytes: &[u8], rgb: impl Fn([f32; 4]) -> [f32; 3], keep_inks: bool) -> Option<ExtraPixels> {
+struct TiffExtraSamples {
+    width: u32,
+    height: u32,
+    data: Samples,
+    samples: usize,
+    white_is_zero: bool,
+    color: usize,
+    alpha: Option<(usize, bool)>,
+}
+
+impl TiffExtraSamples {
+    fn level_at(&self, i: usize) -> Option<f32> {
+        match &self.data {
+            Samples::Eight(v) => v.get(i).map(|&s| f32::from(s) / 255.0),
+            Samples::Sixteen(v) => v.get(i).map(|&s| f32::from(s) / 65_535.0),
+        }
+    }
+
+    fn pixel(&self, i: usize) -> (usize, f32) {
+        let first = i * self.samples;
+        (first, self.alpha.and_then(|(at, _)| self.level_at(first + at)).unwrap_or(1.0))
+    }
+
+    fn level(&self, first: usize, sample: usize, opacity: f32) -> f32 {
+        let v = self.level_at(first + sample).unwrap_or(0.0);
+        match self.alpha {
+            Some((_, true)) if opacity > 0.0 => (v / opacity).min(1.0),
+            // With zero associated alpha the color is zero (TIFF 6.0, Associated Alpha Handling).
+            Some((_, true)) => 0.0,
+            _ => v,
+        }
+    }
+}
+
+fn read_extra_samples(bytes: &[u8], output: u64, strict_alpha: bool) -> Option<TiffExtraSamples> {
     use tiff::tags::Tag;
     let mut d = tiff_decoder(bytes)?;
     // The decoder gives no color type to a CMYK file that has six or more samples besides the
@@ -1325,7 +1421,6 @@ fn extra_samples_tiff_pixels(bytes: &[u8], rgb: impl Fn([f32; 4]) -> [f32; 3], k
         _ => return None,
     };
     let n = usize::try_from(pixels(w, h)?).ok()?;
-    let output = if keep_inks { 5 } else { 4 };
     // The decoder gives a CMYK pixel its inks and at most one extra sample, and doesn't read
     // white-is-zero gray with extra samples: those are read as black-is-zero gray, every sample.
     let given = kind.map_or(0, |k| usize::from(k.num_samples()));
@@ -1339,50 +1434,36 @@ fn extra_samples_tiff_pixels(bytes: &[u8], rgb: impl Fn([f32; 4]) -> [f32; 3], k
     };
     // (the alpha's sample in a pixel, is it associated?), when the pixel has that sample.
     let alpha = alpha.map(|(i, associated)| (colour + i, associated));
-    if keep_inks && alpha.is_some_and(|(at, _)| at >= samples) {
+    if strict_alpha && alpha.is_some_and(|(at, _)| at >= samples) {
         return None;
     }
     let alpha = alpha.filter(|(at, _)| *at < samples);
-    // Sample `i` of the image, 0..1.
-    let level_at = |i: usize| match &data {
-        Samples::Eight(v) => v.get(i).map(|&s| f32::from(s) / 255.0),
-        Samples::Sixteen(v) => v.get(i).map(|&s| f32::from(s) / 65535.0),
-    };
-    // Sample `i` of the image as 8 bits, a 16-bit sample rounded to the nearest.
-    let byte_at = |i: usize| match &data {
-        Samples::Eight(v) => v.get(i).copied(),
-        Samples::Sixteen(v) => v.get(i).map(|&s| u8::try_from((u32::from(s) + 128) / 257).unwrap_or(u8::MAX)),
-    };
+    Some(TiffExtraSamples { width: w, height: h, data, samples, white_is_zero: photometric == Some(0), color: colour, alpha })
+}
+
+fn extra_samples_tiff_pixels(bytes: &[u8], rgb: impl Fn([f32; 4]) -> [f32; 3], keep_inks: bool) -> Option<ExtraPixels> {
+    let image = read_extra_samples(bytes, if keep_inks { 5 } else { 4 }, keep_inks)?;
+    let n = usize::try_from(pixels(image.width, image.height)?).ok()?;
     let mut out = Vec::with_capacity(n.checked_mul(4)?);
     let mut alphas = Vec::with_capacity(if keep_inks { n } else { 0 });
-    for first in (0..n).map(|p| p * samples) {
-        let (opacity, a) = match alpha {
-            Some((at, _)) => (byte_at(first + at).unwrap_or(u8::MAX), level_at(first + at).unwrap_or(1.0)),
-            None => (u8::MAX, 1.0),
-        };
-        let level = |s: usize| {
-            let v = level_at(first + s).unwrap_or(0.0);
-            match alpha {
-                Some((_, true)) if a > 0.0 => (v / a).min(1.0),
-                // No associated alpha: the color is zero (TIFF 6.0, Associated Alpha Handling).
-                Some((_, true)) => 0.0,
-                _ => v,
-            }
-        };
+    for i in 0..n {
+        let (first, alpha) = image.pixel(i);
+        let opacity = (alpha * 255.0).round() as u8;
+        let level = |s| image.level(first, s, alpha);
         if keep_inks {
             out.extend([level(0), level(1), level(2), level(3)].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
             alphas.push(opacity);
             continue;
         }
-        let [r, g, b] = match colour {
+        let [r, g, b] = match image.color {
             4 => rgb([level(0), level(1), level(2), level(3)]),
-            _ if photometric == Some(0) => [1.0 - level(0); 3],
+            _ if image.white_is_zero => [1.0 - level(0); 3],
             _ => [level(0); 3],
         };
         out.extend([r, g, b].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
         out.push(opacity);
     }
-    Some((w, h, out, alphas))
+    Some((image.width, image.height, out, alphas))
 }
 
 /// Why a TIFF compressed with CCITT Group 3 wasn't read ([`group3_tiff_rgba`]).
@@ -2717,6 +2798,83 @@ mod tests {
         let mut png = Vec::new();
         image::RgbaImage::new(2, 2).write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
         assert_eq!(ImageBlob::png(png).sample_cmyk_object(0.5, 0.5, (2, 2), 1), None, "an RGB image has no inks");
+    }
+
+    #[test]
+    fn a_cmyk_image_gives_a_mesh_grid_its_ink_amounts() {
+        // 4 × 2: 80% cyan on the left half, 40% black on the right.
+        let data = (0..8).flat_map(|i| if i % 4 < 2 { [204, 0, 0, 0] } else { [0, 0, 0, 102] }).collect();
+        let b = ImageBlob::cmyk_tiff(&Inks::new(4, 2, data).unwrap()).unwrap();
+        let g = b.grid_cmyk_samples(1, 2).unwrap().unwrap();
+        // The edges take their half's inks, the middle the average of both halves.
+        assert_eq!(g[..3], [([0.8, 0.0, 0.0, 0.0], 1.0), ([0.4, 0.0, 0.0, 0.2], 1.0), ([0.0, 0.0, 0.0, 0.4], 1.0)]);
+        assert_eq!(g[3..], g[..3], "the bottom row matches the top");
+        assert_eq!(b.grid_cmyk_samples(0, 2), Ok(None));
+        assert!(b.grid_cmyk_samples(50, 51).is_err());
+        assert!(b.grid_cmyk_samples(u32::MAX, 1).is_err());
+        let mut png = Vec::new();
+        image::RgbaImage::new(2, 2).write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        assert_eq!(ImageBlob::png(png).grid_cmyk_samples(1, 1), Ok(None), "an RGB image has no inks");
+    }
+
+    /// A CMYK image with alpha averages its inks weighted by the alpha, as the RGB grid does, and
+    /// takes the plain average over transparent pixels.
+    #[test]
+    fn a_cmyk_image_with_alpha_weights_its_mesh_grid_inks() {
+        // One row: two pixels of cyan at alpha 0, then two of black, opaque.
+        let px = |inks: [u8; 4], alpha: u8| [&inks[..], &[9, alpha][..]].concat();
+        let data = [px([255, 0, 0, 0], 0), px([255, 0, 0, 0], 0), px([0, 0, 0, 255], 255), px([0, 0, 0, 255], 255)].concat();
+        let b = ImageBlob::new("image/tiff", extras_tiff::<Cmyk6x8>(&[0, 2], &data));
+        assert!(b.is_cmyk());
+        let g = b.grid_cmyk_samples(1, 2).unwrap().unwrap();
+        assert_eq!(g[1], ([0.0, 0.0, 0.0, 1.0], 0.5), "the transparent cyan adds nothing");
+        assert_eq!(g[0], ([1.0, 0.0, 0.0, 0.0], 0.0), "transparent only: their plain average");
+    }
+
+    #[test]
+    fn mesh_grid_uses_straight_inks_for_associated_alpha() {
+        let associated = ImageBlob::new("image/tiff", extras_tiff::<Cmyk6x8>(&[0, 1], &[64, 0, 0, 0, 9, 128].repeat(4)));
+        let grid = associated.grid_cmyk_samples(1, 1).unwrap().unwrap();
+        assert!((grid[0].0[0] - 0.5).abs() < 1.0 / 65_535.0);
+        assert_eq!(grid[0].1, 128.0 / 255.0);
+    }
+
+    #[test]
+    fn mesh_grid_keeps_faint_16_bit_ink() {
+        let cyan = [32u16, 32, 64, 64];
+        let samples: Vec<_> = cyan.into_iter().flat_map(|c| [c, 0, 0, 0]).collect();
+        let tiff = write_cmyk_tiff(4, 1, SampleSlice::Sixteen(&samples), None, None).unwrap();
+        let blob = ImageBlob::new("image/tiff", tiff);
+        let grid = blob.grid_cmyk_samples(1, 2).unwrap().unwrap();
+        assert_eq!(grid[1], ([48.0 / 65_535.0, 0.0, 0.0, 0.0], 1.0));
+        assert!(grid[0].0[0] < grid[1].0[0] && grid[1].0[0] < grid[2].0[0]);
+
+        let data: Vec<_> = samples.into_iter().flat_map(u16::to_le_bytes).collect();
+        let entries = [
+            (256, 4, vec![4]),
+            (257, 4, vec![1]),
+            (258, 3, vec![16; 4]),
+            (259, 3, vec![1]),
+            (262, 3, vec![5]),
+            (273, 4, vec![8]),
+            (277, 3, vec![4]),
+            (278, 4, vec![1]),
+            (279, 4, vec![32]),
+            (34675, 7, vec![0; 5]),
+        ];
+        let mut tiff = tiff_file(false, &entries, &data);
+        // Declare an oversized ICC payload. The legacy decoder only reads the pixel tags.
+        let count_at = 8 + data.len() + 2 + (entries.len() - 1) * 12 + 4;
+        tiff[count_at..count_at + 4].copy_from_slice(&((MAX_TIFF_ICC + 1) as u32).to_le_bytes());
+        assert!(oversized_tiff_metadata(&tiff));
+        assert!(tiff_source(&tiff).is_none());
+        let fallback = ImageBlob::new("image/tiff", tiff);
+        assert_eq!(fallback.grid_cmyk_samples(1, 2).unwrap().unwrap(), grid);
+
+        let samples_with_alpha: Vec<_> = cyan.into_iter().flat_map(|c| [c, 0, 0, 0, 65_535]).collect();
+        let alpha = ImageBlob::new("image/tiff", extra_tiff::<Cmyka16>(2, &samples_with_alpha));
+        let grid_with_alpha = alpha.grid_cmyk_samples(1, 2).unwrap().unwrap();
+        assert_eq!(grid_with_alpha, grid, "declaring opaque alpha does not quantize the inks");
     }
 
     #[test]

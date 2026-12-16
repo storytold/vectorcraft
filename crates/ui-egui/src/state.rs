@@ -796,6 +796,9 @@ pub struct UiState {
     /// Not saved.
     #[serde(skip)]
     pub status_notes: Option<(String, Vec<String>)>,
+    /// The status text and its individual command warnings, kept for localization at draw time.
+    #[serde(skip)]
+    pub(crate) status_command_warnings: Option<(String, Vec<String>)>,
     /// An export status and the error from trying to open its location, translated separately.
     #[serde(skip)]
     pub status_reveal_error: Option<(String, String)>,
@@ -1693,6 +1696,7 @@ impl Default for UiState {
             last_find: None,
             find_action: None,
             status_notes: None,
+            status_command_warnings: None,
             status_reveal_error: None,
             startup_notes: Vec::new(),
             startup_note_text: Vec::new(),

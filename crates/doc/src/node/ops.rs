@@ -609,6 +609,20 @@ impl Node {
         })
     }
 
+    /// Returns the horizontal and vertical character stroke margins, or zero for objects other
+    /// than type. Projected type uses the largest of the two axis margins and the uniform text
+    /// stroke outset on both axes.
+    pub fn char_stroke_outsets(&self) -> Vec2 {
+        let NodeKind::Text(t) = &self.kind else { return Vec2::ZERO };
+        let chars = t.char_stroke_outsets();
+        if self.projection().is_some() {
+            let margin = chars.x.max(chars.y).max(t.char_stroke_outset());
+            Vec2::new(margin, margin)
+        } else {
+            chars
+        }
+    }
+
     /// The box of [`Node::visual_bounds`], or of [`Node::visual_bounds_with`] when `symbols` is
     /// given. Type path strokes contribute only outside perspective, where the type path draws.
     pub(crate) fn visual(&self, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
@@ -676,8 +690,9 @@ impl Node {
             NodeKind::Text(t) => {
                 // The characters' strokes paint around the glyphs, and the type path's around it.
                 let path_outset = if self.extras().perspective.is_none() { t.type_path_outset() } else { 0.0 };
-                let o = self.appearance.outset().max(t.char_stroke_outset()).max(path_outset);
-                self.geometric(symbols).map(|b| b.inflate(o, o))
+                let object_outset = self.appearance.outset().max(path_outset);
+                let chars = self.char_stroke_outsets();
+                self.geometric(symbols).map(|b| b.inflate(object_outset.max(chars.x), object_outset.max(chars.y)))
             }
             // An image is measured by its frame, without its own fills and strokes.
             NodeKind::Image(_) => self.geometric(symbols),

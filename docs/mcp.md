@@ -1261,7 +1261,9 @@ first frame's direction, frames taken out of a thread keep theirs, and a file wh
 with the first frame's direction in all of them. When every frame already has the direction, the command records no
 undo step.
 
-For SVG/SVGZ, `export`'s top-level `outlineText: true` writes text as paths; DXF and DWG take it too (their type is outlined anyway unless `preserve: editability`).
+For SVG/SVGZ, `export`'s top-level `outlineText: true` writes text as paths. The paths and their character strokes scale
+together. When type is stretched or sheared, its character strokes are filled paths so their shape survives reopening.
+DXF and DWG take the same option (their type is outlined anyway unless `preserve: editability`).
 PDF instead uses `options: {"advanced": {"outlineText": true}}`; its default is false (live text).
 
 With `mods.shift`, a marquee dragged with the Selection tool toggles the objects it reaches (the selected ones leave
@@ -1500,6 +1502,8 @@ Cmd+Alt+/ runs `appearance.addStroke` (`press_key {key: "/", mods: {cmd: true, a
 `item` to edit one of them; `run_command appearance.setActiveItem {"index": n}` makes that row the target of later
 calls that omit `item` (as clicking the row in the Appearance panel does) until the selection changes; the proxy of
 its kind (`paint.proxies`) and the Gradient tool's annotator then show that row.
+When a layer is targeted in the Layers panel, the index refers to that layer's own Appearance stack. The layer row
+can be made active even if its artwork is locked and there are no selected objects.
 An `appearance.setActiveItem` call made outside a drag's preview keeps its selected row, including an explicit
 `index: null`, when the preview is replaced or canceled.
 `inspect_document` reports it as `paint.appearanceItem`. `paint.setFill` and `paint.setStroke` also take `opacity`
@@ -1842,8 +1846,13 @@ drawn the same way, and the selected objects' opacities and blend modes do not a
 `against` takes a color, or `"below"` (the default, also for `null`): the color VectorCraft draws at the center of the
 selection's bounds with the selected objects hidden, as the canvas shows it (locked art, opacity, blend modes and
 images included; template layers and guides left out, as exports leave them out; the artboard's white where nothing
-is drawn); a picked object of a dynamic symbol instance hides only itself, and the color is read at its own center.
-These are errors: `"below"` with nothing selected; a "?" proxy (hidden objects count there, as in the Color panel);
+is drawn). With `color` omitted or null and an active fill or stroke row on a targeted layer, the background is
+read at the layer's center and includes the artwork and rows drawn below that row. This works with no selected
+objects when the layer has artwork with measurable bounds. Contents and the other appearance rows follow their
+drawing order. With an explicit `color`, the sample uses the selected objects. A picked object of a dynamic symbol
+instance hides only itself, and the color is read at its own center.
+`"below"` requires selected artwork or a targeted layer row with measurable bounds under the rules above.
+These are also errors: a "?" proxy (hidden objects count there, as in the Color panel);
 selected objects that draw one color with different blend modes or live color adjustments, or at different opacities
 without `opacity` (with `"below"`, also in different groups or layers that are translucent, have a blend mode or isolate their blending, or
 with a translucent or blending row over different shown rows below it, or over a shown row that blends in objects
@@ -1853,9 +1862,9 @@ proxy's object drawn through an opacity mask that is not disabled, its own or th
 around it, since the mask sets how much of the color shows at each point; and with `"below"`, a color drawn with a
 blend mode other than Normal (its row's, the object's, or a group's or layer's) while the art read behind it (a 1 pt
 square at the center, as each level reads it) is not one color, since the mode mixes the color with each part of
-that art in its own way; and with `"below"`, art drawn after the topmost selected object (for a picked object of a
-dynamic symbol instance, also the objects drawn after it in the instance's art) that draws on that square. A clipping
-path's stroke draws after the clipped artwork, so that artwork can be the background when measuring the stroke;
+that art in its own way; and with `"below"`, art drawn after the topmost selected object, the measured layer row,
+or a picked object in its dynamic symbol instance's art that draws on that square. A clipping
+path's stroke draws after the clipped artwork and clipping layer rows, so that artwork can be the background when measuring the stroke;
 when measuring the clipping path's fill, the clipped artwork draws over it. `against` in the
 answer is the background as a working RGB `#rrggbb`, the form `against` takes. In an RGB document, the sampled
 background is rounded to 8 bits before measurement, so giving it back answers the same ratio, except when `opacity`
@@ -8932,6 +8941,9 @@ The maps are the effects' `mapArt` (up to 64 `{surface, symbol, x, y, scaleX, sc
 draws nothing, as the archived reference describes; the Wireframe surface draws no mapped art. The canvas, exports and
 `effect.expandAppearance` draw the mapped art the same way, and renaming a symbol renames it in the maps. The limits
 and the shading of the mapped art are VectorCraft's own; see [three-d.md](three-d.md#map-art).
+In the dialog's flat view, a drag of the art's box ended with Escape while the button is held, or released with the box
+back where the press found it, leaves the maps as they were stored and the dialog open (see
+[three-d.md](three-d.md#map-art)).
 
 ```json
 {"name":"run_command","arguments":{"command":"threeD.mapArt","params":{"surface":1,"symbol":"Label","fit":true}}}
@@ -9983,11 +9995,17 @@ characters' painted fill or stroke for a kind it has no row of. Which row a copy
 `paint.sampleColor {color}` puts a sampled color into the active proxy, the fill or the stroke
 ([copying a sampled color](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/apply-graphic-styles/copy-appearance-attributes-between-objects.html)
 goes to whichever of the two is active), and into the active Appearance row of that kind when there is one, so type
-keeps its characters' paint (in a CMYK document an RGB color is stored as CMYK, as `paint.setFill` stores it). `paint.sampleColor {color, stop}` recolors that stop of
-the gradient behind the proxy; with objects in `ids` it recolors that stop in the topmost fill (or stroke) gradient of
-the first object `paint.editGradient` edits for them, whatever tool is active. Clicking an image samples its pixels: a CMYK image (a
-four-component JPEG, or an 8- or 16-bit chunky CMYK TIFF) gives its ink amounts as they are, and an RGB image's sRGB
-pixel is taken into the working RGB space.
+keeps its characters' paint (in a CMYK document an RGB color is stored as CMYK, as `paint.setFill` stores it).
+`paint.sampleColor {color, stop}` recolors a stop. With `ids: []` or `defaultsOnly: true`, it reads the default
+paint and edits only that default. When previewing either form, it reads the default from the start of the
+interaction. With a nonempty `ids` list, it reads the topmost fill or stroke of the first object that
+`paint.editGradient` targets, regardless of the active tool. For type, this can be the first run's paint.
+The list must resolve to at least one paintable object. With `ids` omitted and `defaultsOnly` omitted or false,
+it reads the paint behind the proxy. In each case the source paint must be a gradient, and the error identifies
+the source if it isn't.
+Clicking an image samples its pixels. For a CMYK image (a four-component JPEG or a supported CMYK TIFF), it
+samples the ink amounts. In a 16-bit CMYK TIFF, each ink value rounds to the nearest 8-bit value for sampling.
+The stored image retains its 16-bit values. An RGB image's sRGB pixel is converted into the working RGB space.
 
 ```json
 {"name":"run_command","arguments":{"command":"eyedropper.setOptions","params":{"pickUp":{"appearance":{"stroke":{"weight":false}}}}}}

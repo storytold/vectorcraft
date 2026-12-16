@@ -981,6 +981,8 @@ pub(super) struct RatioKey {
     /// The document and its revision.
     pub(super) doc: Option<(u64, u64)>,
     pub(super) selection: Vec<NodeId>,
+    /// The target can be a layer's appearance while the same children stay selected.
+    pub(super) target: Option<NodeId>,
     /// The picked object of a dynamic symbol instance.
     pub(super) symbol_part: Option<Vec<u32>>,
     /// Whether the Fill proxy is active.
@@ -1315,6 +1317,7 @@ fn measure(app: &VectorcraftApp, panel: &mut WheelUi) -> Measured {
             .map(|_| format!("{:?}", (app.session.new_art(), app.session.new_art_transparency(), app.session.new_art_parent()))),
         doc: st.map(|d| (d.uid, d.revision)),
         selection: st.map(|d| d.selection.objects.clone()).unwrap_or_default(),
+        target: st.and_then(|d| d.selection.target),
         symbol_part: st.and_then(picked_part),
         fill_active: app.session.fill_active,
         appearance_item: app.session.appearance_item(),
