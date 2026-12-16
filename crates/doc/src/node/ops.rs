@@ -619,14 +619,12 @@ impl Node {
     }
 
     /// Returns the character stroke margins by axis, or zero for objects other than type.
-    /// Projected type uses the outlined stroke margin on both axes.
+    /// Projected type uses the margins of its strokes as drawn through the projection.
     pub fn char_stroke_outsets(&self) -> Vec2 {
         let NodeKind::Text(t) = &self.kind else { return Vec2::ZERO };
-        if self.projection().is_some() {
-            let margin = t.outlined_char_stroke_outset();
-            Vec2::new(margin, margin)
-        } else {
-            t.char_stroke_outsets()
+        match self.projection() {
+            Some(h) => t.projected_char_stroke_outsets(&h),
+            None => t.char_stroke_outsets(),
         }
     }
 
