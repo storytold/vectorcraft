@@ -91,26 +91,32 @@ to write a file instead. The destination must differ from every open drawing.
 Set `acknowledgeLoss` to `true` only if you intend
 to overwrite a source file after a lossy import. The command accepts `ttf`, `otf`, `woff`, `woff2`,
 `svg` and `ufoz` as the format. It uses saved values for omitted `family`,
-`sequence`, `pairs`, `baseline`, `autoSpace` and `margin` settings. Supply a family if none is saved.
+`sequence`, `pairs`, `baseline`, `autoSpace`, `margin` and `features` settings.
+Supply a family if none is saved.
 Use `"format":"png"` with optional `sample` text for a proof 840 pixels
 wide and 180 pixels tall per line. A multiline proof accepts up to 20
 lines of up to 80 characters. Single-line samples use the first 80
 characters. The proof clips text at the right edge.
 
 Use `document.setFontSettings` with `family` and optional `sequence`, `pairs`,
-`sample`, `baseline`, `autoSpace` and `margin` to replace the document settings.
+`sample`, `baseline`, `autoSpace`, `margin` and `features` to replace the document settings.
 Omitted text fields default to empty strings. The baseline defaults to 800.
-By default, `autoSpace` is false. Set it to true to use the outline width
-rounded up to a whole unit plus `margin` on each side. The margin accepts
-integers from 0 to 500 and defaults to 50. The original artwork stays in place.
+By default, `autoSpace` is false. Set it to true to fit glyphs without custom
+metrics to the outline width rounded up to a whole unit plus `margin` on
+each side. The margin accepts integers from 0 to 500 and defaults to 50.
+The original artwork stays in place.
 
 Use `document.suggestKerning` to read suggested adjustments without changing
 the document. It accepts optional `sequence`, `baseline`, `pairs`, `sample`,
-`autoSpace`, `margin` and `gap`. The target gap accepts integers from 0 to
-500 and defaults to 50. The result includes the existing and suggested
+`autoSpace`, `margin`, `features` and `gap`. The target gap accepts integers
+from 0 to 500 and defaults to 50. The result includes the existing and suggested
 pairs in `pairs` and lists skipped characters in `unmapped`. Review the pairs
 before passing them to `document.setFontSettings`. Wait for pending tool edits
-to finish before requesting suggestions. You can save spacing settings while
+to finish before requesting suggestions. An explicit `features` object
+replaces the saved features for the suggestion. Copy the saved `glyphMetrics`
+and `trueTypeBearings` into the override to keep imported advances and the
+bearing convention. With CFF bearings, suggestions measure both outlines
+after rounding to CFF coordinates. You can save spacing settings while
 glyphs are blank or paths are open. Saving rechecks the current artboard
 mapping even when the settings match the saved values. Suggestions check
 the advances of sampled glyphs
@@ -130,9 +136,15 @@ filled area after rounding to font units.
    The editor skips other names. To override the names, enter one character
    per artboard in **Characters**, in artboard order.
 3. Enter a family name. Each artboard scales to 1,000 units high. The baseline
-   starts 800 units below the top. The artboard width sets the advance.
-   Move artwork horizontally to adjust the side bearings, or select
-   **Fit margins to visible outlines** and adjust **Margin on each side**.
+   starts 800 units below the top. The artboard width sets the advance when
+   the glyph has no custom metrics and **Fit margins to visible outlines** is
+   off.
+   For glyphs using artboard metrics, move artwork horizontally to adjust the
+   side bearings, or select **Fit margins to visible outlines** and adjust
+   **Margin on each side**. A saved custom or imported left bearing sets
+   the exported position. Change or reset it in **Glyph metrics**.
+   A reset glyph uses its artboard placement unless **Fit margins to
+   visible outlines** is enabled.
    TrueType metrics include curve control points, so the reported side
    bearings can differ from the visible margins in TTF, WOFF and WOFF2.
 4. Enter optional kerning pairs such as `AV -60, To -30`. Enter sample text
@@ -170,6 +182,40 @@ as the preview. Enter multiple lines to make a proof sheet with up to
 20 lines of up to 80 characters each. Text that runs past the right edge
 of a line is clipped.
 
+### Import font outlines
+
+Open **Type > Create Font** with or without a drawing. Under
+**Import font outlines**, enter 1 to 256 distinct characters with outlines,
+then choose a standalone TTF or OTF file. The
+editor creates a new drawing with a separate artboard for each character
+and saves the original advances and left bearings scaled to the drawing's
+font units. For a TrueType composite with inherited metrics, the drawing
+saves the inherited advance and the positioned outline's left bearing.
+Use **Glyph metrics** to edit these values or set custom
+metrics for a drawn glyph. Import reads the
+default outlines and metrics of one face. Layout rules, variable axes and
+color layers require separate authoring.
+
+`document.importFontOutlines` accepts `characters` and either a local
+`path` or both `name` and `dataBase64`. It returns the new document
+`index`, the number of `glyphs`, and a `warning` about omitted font
+features. Local files may be up to 32 MiB.
+Use `path` for files that would exceed the transport's inline request limit.
+Export to a different file to preserve the original font. An inline
+import stores no source path. An import from `path` requires
+`acknowledgeLoss` to replace the source while the imported drawing
+remains open. Saving and reopening the drawing clears that source path.
+Font settings accept `features.glyphMetrics`, keyed by mapped character.
+An entry contains an integer `advance` from 0 to 16,000 and an integer
+`leftBearing` from -16,000 to 16,000. Both use font units. Custom metrics
+override fitted margins for those glyphs. Set `autoSpace` to `true` to use
+fitted margins after removing a glyph's metrics entry. With Auto Space off,
+removing the entry restores artboard placement.
+An import stores `features.trueTypeBearings` so the other export formats
+can preserve the same horizontal placement. TrueType measures from the stored
+points of the glyph. CFF measures from the left bound of the rounded outline,
+rounded outward to a whole font unit.
+
 ### Family styles and named weights
 
 Use the same **Family** for related drawings. Choose **Regular**, **Italic**,
@@ -202,7 +248,14 @@ or WOFF2. The `features` object accepts `widthAxis`, `slantAxis`,
 
 Open **OpenType features** in **Create Font** or pass a `features` object to
 `document.setFontSettings` or `document.exportFont`. An explicit object replaces
-the saved rules for the operation. Use `{}` to export without the features.
+the saved rules for the operation. Use `{}` to export without the features
+and use the artboard widths or fitted margins. Copy `glyphMetrics` and
+`trueTypeBearings` from the saved features into the override to keep the
+imported advances and horizontal placement.
+When calling `document.setFontSettings`, include the existing
+`features.glyphMetrics` and `features.trueTypeBearings` to retain imported advances and bearings.
+Omitting `features` clears both. Omitting only `glyphMetrics` clears the
+custom metrics.
 Each rule field accepts up to 4,096 UTF-8 bytes. Keep each ligature within
 one script and direction. Use the NFC spelling when the font maps all
 characters in the normalized sequence. Map each source and
@@ -991,7 +1044,10 @@ Appearance item, they recolor the active proxy's fills or strokes of the objects
 `paint.lastGradient` re-apply the last solid color or gradient, and `paint.recent` returns the recent colors that every
 paint command (and the eyedropper) feeds: up to 30, newest first and each once, kept across documents for the session.
 `paint.proxies` returns what the proxies show: the fill and stroke, which one is active, and whether the selected
-objects' fills or strokes differ (`fillMixed` / `strokeMixed`, drawn as a "?" proxy).
+objects' fills or strokes differ (`fillMixed` / `strokeMixed`, drawn as a "?" proxy). When the selected characters
+have only solid colors or None for a proxy, that proxy shows their first paint and compares only those characters.
+When a whole text object's characters supply the paint, the proxy shows the first nonempty run and compares all
+nonempty runs. Empty text shows its insertion paint.
 
 In the app's Color panel, RGB, HSB and Web Safe RGB values describe the active document's RGB space: its assigned
 profile when it has one, otherwise the working RGB space of Edit › Color Settings. The Color Picker's RGB values
@@ -2643,8 +2699,11 @@ Freeform gradients: `paint.editGradient {kind: "freeform"}` places four or more 
 object (coloured along the stops; `mode: "points"|"lines"` is the Draw toggle). `paint.freeform.get` lists the points
 (document coordinates), lines and the selected point; `paint.freeform.addPoint {at, color?, opacity?, spread?,
 line?}`, `setPoint {index?, …}`, `deletePoint {index?}`, `addLine {points}`, `splitLine {line, segment, t?}` and
-`selectPoint {index|null}` edit them (`index` defaults to the selected point; each edit is one undo step). The color
-of a point colored along the stops, of a point `splitLine` adds and of a point `addPoint` adds without `color` is a mix
+`selectPoint {index|null}` edit them (`index` defaults to the selected point; each edit is one undo step). When a
+whole text object's characters supply the paint, `paint.editGradient`, `paint.setGradientGeom` and the point and
+line commands use the runs containing text, or the insertion style for empty text. The Gradient panel compares
+those same runs when deciding whether to show the existing gradient or offer a replacement. The color of a point colored along
+the stops, of a point `splitLine` adds and of a point `addPoint` adds without `color` is a mix
 of the colors around it (the two stops, the line's two points, or all the points) in the color model those colors
 share, so CMYK stops and points give CMYK points. Points that are all CMYK, Gray, Lab or RGB mix in that model on the
 canvas, in the swatch and Fill and Stroke chips, and in the SVG, PDF, EPS and EMF writers; points in different models
@@ -19307,7 +19366,7 @@ effects keep their colours.
 ## Vector halftone
 
 `object.vectorHalftone` turns the selection into vector dots, lines or shapes sized by its
-tone (the `shape` and `style` values are those of the live effect below, Euclidean, Elliptical and Merging dots included; mono, or CMYK screens multiplied over each other), clipped to the art's outline by default. Here a `shape` or `angle` given with a `style` wins over the style's, and an unknown style is refused. `screening`, `minDot`, `spread` and `seed` work as in the live effect, and an unknown screening, a `minDot` outside 1 to 20, a `spread` outside 0 to 100 or a `seed` that is not a whole number from 0 to 999999 is refused. In the result, `dots` counts `scattered` dots that have run together as one. An image in the
+tone (the `shape` and `style` values are those of the live effect below, Euclidean, Elliptical and Merging dots included; mono, or CMYK screens multiplied over each other), clipped to the art's outline by default. Euclidean, Elliptical, and Merging dots of one color join into one outline where they share a cell side. The outline omits the shared side, and separate color paths stay separate. Here a `shape` or `angle` given with a `style` wins over the style's, and an unknown style is refused. `screening`, `minDot`, `spread` and `seed` work as in the live effect, and an unknown screening, a `minDot` outside 1 to 20, a `spread` outside 0 to 100 or a `seed` that is not a whole number from 0 to 999999 is refused. In the result, `dots` counts `scattered` dots that have run together as one. An image in the
 art that can't be decoded is sampled as blank (no dots, or full dots with `invert`), and the result carries the
 `warning` that Flatten Transparency gives. Object › Vector Halftone's dialog opens with the values of its last OK that
 applied, Keep Original and the values of rows its choices hid (Shape and Angle under a named style, Color under CMYK)
@@ -21544,7 +21603,7 @@ dots from light to dark; the strips are not settings and change no parameter.
 
 | Parameter | Values (default) | Does |
 |---|---|---|
-| `shape` | `circle`, `ellipse`, `square`, `diamond`, `line`, `euclidean`, `elliptical`, `merging` (`circle`) | The dot shape; with AM screening from 1% up to full tone `circle`, `ellipse` and `diamond` dots stay inside their cell, sized to preserve the tone's coverage; below 1% these three shapes draw no dot; lines join along a row; `euclidean` dots are round, become diamonds with rounded corners from 39%, meet corner to corner at 50% and turn into light holes past it, diamonds with rounded corners at first and round from 61%; `elliptical` dots are long, join into chains along their length at 40% and on every side at 60%, then turn into long holes; `merging` dots are round, touch their neighbors at the middle of each side at 78.5% and merge with them along the sides past it, leaving holes with curved sides on the cell corners that shrink to points at full tone, each hole sized by the tones of the four cells around it so neighbors of different tones meet along their shared side; a dot's dark runs along its sides only toward a corner whose tone (the mean of the surrounding cells, with `clip` only those that reach into the art, when any does) is past touching, a little over 78.5%, so a black cell in white art stays the circle that touches its sides; with AM at full tone every shape but `line` is the cell's own square, for `euclidean`, `elliptical` and `merging` once the surrounding cells are at full tone too |
+| `shape` | `circle`, `ellipse`, `square`, `diamond`, `line`, `euclidean`, `elliptical`, `merging` (`circle`) | The dot shape; with AM screening from 1% up to full tone `circle`, `ellipse` and `diamond` dots stay inside their cell, sized to preserve the tone's coverage; below 1% these three shapes draw no dot; lines join along a row; `euclidean` dots are round, become diamonds with rounded corners from 39%, meet corner to corner at 50% and turn into light holes past it, diamonds with rounded corners at first and round from 61%; `elliptical` dots are long, join into chains along their length at 40% and on every side at 60%, then turn into long holes; `merging` dots are round, touch their neighbors at the middle of each side at 78.5% and merge with them along the sides past it, leaving holes with curved sides on the cell corners that shrink to points at full tone, each hole sized by the tones of the four cells around it so neighbors of different tones meet along their shared side; a dot's dark runs along its sides only toward a corner whose tone (the mean of the surrounding cells, with `clip` only those that reach into the art, when any does) is past touching, a little over 78.5%, so a black cell in white art stays the circle that touches its sides; with AM at full tone every shape but `line` is the cell's own square, for `euclidean`, `elliptical` and `merging` once the surrounding cells are at full tone too; `euclidean`, `elliptical` and `merging` dots of one color that share a cell side join into one outline without that side, and separate color paths stay separate |
 | `style` | `custom`, `grid`, `gridAngle`, `gridDots`, `gridDotsAngle`, `mergingDots`, `mergingDotsAngle`, `gridEllipses`, `gridEllipsesAngle`, `gridSquares`, `gridSquaresAngle`, `gridDiamonds`, `gridDiamondsAngle`, `gridLines`, `gridLinesAngle`, `gridChains`, `gridChainsAngle` (`custom`) | A named style sets the shape and angle in place of the stored ones: `grid` is `euclidean`, `gridDots` `circle`, `mergingDots` `merging`, `gridEllipses` `ellipse`, `gridSquares` `square`, `gridDiamonds` `diamond`, `gridLines` `line` and `gridChains` `elliptical`, each at 0°, and the same name ending in `Angle` (`gridAngle`, `gridDotsAngle`, `gridSquaresAngle` and so on) is that shape at 45°; the Style list shows every one of them, and the dialog hides Shape and Angle while one is chosen. Names match in any letter case, and `effect.apply` and `effect.setParams` refuse an unknown style |
 | `frequency` | lines per inch 1…300 (20) | Cells per inch of the screen |
 | `angle` | degrees (45) | The screen angle; CMYK: the black screen's, cyan −30°, magenta +30°, yellow −45° from it |
