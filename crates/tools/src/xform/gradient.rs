@@ -590,9 +590,10 @@ impl GradientTool {
         json!({ "start": [start.x, start.y], "end": [end.x, end.y], "stroke": !cx.fill_active })
     }
     /// The stops the tool sends carry the gradient's own colors or samples of it, so they keep
-    /// their models (`keepModel`), in a CMYK document too.
+    /// their models (`keepModel`), in a CMYK document too. The bar shows a vector gradient, so the
+    /// edit leaves selected freeform art and its points unchanged (`skipFreeform`).
     fn stops_params(cx: &ToolContext, stops: &[GradientStop]) -> Value {
-        json!({ "stops": crate::params::stops_json(stops), "stroke": !cx.fill_active, "keepModel": true })
+        json!({ "stops": crate::params::stops_json(stops), "stroke": !cx.fill_active, "keepModel": true, "skipFreeform": true })
     }
     fn select_stop(i: usize) -> Action {
         Action::Exec("gradient.selectStop".into(), json!({ "index": i }))

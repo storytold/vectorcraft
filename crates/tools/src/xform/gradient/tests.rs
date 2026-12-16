@@ -82,6 +82,52 @@ fn freeform_annotator_follows_a_linear_fill_selected_before_a_freeform_fill() {
 }
 
 #[test]
+fn vector_stop_edits_skip_a_freeform_fill_selected_after_a_linear_fill() {
+    use vectorcraft_color::{Color, Freeform, FreeformPoint};
+
+    let (mut d, mut s) = graded(two());
+    let linear = s.objects[0];
+    let freeform = d.alloc_id();
+    let mut appearance = vectorcraft_doc::Appearance::default_art();
+    let mut gradient = GradientPaint::new(Gradient::new(GradientKind::Freeform, two()));
+    gradient.freeform = Some(Freeform {
+        points: vec![FreeformPoint::new(Point::new(250.0, 130.0), Color::BLACK), FreeformPoint::new(Point::new(290.0, 170.0), Color::BLACK)],
+        ..Default::default()
+    });
+    appearance.set_fill(Paint::Gradient(Box::new(gradient)));
+    let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(220.0, 100.0, 320.0, 200.0));
+    d.insert(Some(d.layers[0].id), 1, Node::path(freeform, shape, appearance)).unwrap();
+    s.set([linear, freeform]);
+
+    let p = paint();
+    let mut cx = cx(&d, &s, &p);
+    let skips = |v: &Value| v["skipFreeform"] == json!(true);
+    let mut t = GradientTool::default();
+    // A stop drag.
+    let chip = Annotator::of(&cx).unwrap().stop_point(&cx, 0).unwrap();
+    t.pointer(&cx, &ev(PointerKind::Down, chip));
+    let v = preview(&t.pointer(&cx, &ev(PointerKind::Drag, Point::new(140.0, chip.y)))).clone();
+    assert!(skips(&v), "{v}");
+    t.pointer(&cx, &ev(PointerKind::Up, Point::new(140.0, chip.y)));
+    // A midpoint drag.
+    let diamond = Annotator::of(&cx).unwrap().mid_point(&cx, 0).unwrap();
+    t.pointer(&cx, &ev(PointerKind::Down, diamond));
+    let v = preview(&t.pointer(&cx, &ev(PointerKind::Drag, Point::new(130.0, diamond.y)))).clone();
+    assert!(skips(&v), "{v}");
+    t.pointer(&cx, &ev(PointerKind::Up, Point::new(130.0, diamond.y)));
+    // A click on the bar that adds a stop.
+    t.pointer(&cx, &ev(PointerKind::Down, Point::new(130.0, 150.0)));
+    let a = t.pointer(&cx, &ev(PointerKind::Up, Point::new(130.0, 150.0)));
+    let (c, v) = exec(&a[0]);
+    assert!(c == "paint.editGradient" && skips(v), "{a:?}");
+    // An arrow key on the selected stop.
+    cx.gradient_stop = Some(1);
+    let a = t.key(&cx, ToolKey::Left, Mods::default());
+    let (c, v) = exec(&a[0]);
+    assert!(c == "paint.editGradient" && skips(v), "{a:?}");
+}
+
+#[test]
 fn gradient_tool_hides_handles_on_generated_graph_design_art() {
     let (mut d, mut s) = graded(two());
     let layer = d.layers[0].id;

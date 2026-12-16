@@ -6602,7 +6602,9 @@ topmost fill when it has no effect, rather than the original row. A call that ga
 reference. If art is already selected or targeted, Reselect repeats the command using that current selection.
 
 `select.same.graphicStyle` uses the targeted layer's linked style, even for an empty layer. Otherwise it uses the
-linked style of the first selected object that can be selected. After Deselect, Reselect restores the layer reference
+linked style of the first selected object that can be selected. When that object is a member of a compound path or
+compound shape, the command uses the linked style of the outermost compound that draws it, unless the member is the
+targeted object or the command runs in isolation mode inside a compound path. After Deselect, Reselect restores the layer reference
 and repeats the query. If Undo removes the layer and Redo brings it back, Reselect can use that layer again. A new
 undo step recorded while the layer is absent discards the saved layer reference. If the layer was deleted,
 surviving reference objects supply the style. A replay that fails leaves nothing selected and keeps the current
@@ -10542,6 +10544,11 @@ clear the selection to edit the drawing defaults.
 Use `paint.freeform.setPoint` to edit points on freeform art. By default, `stop` returns an error on
 freeform art. The popover and selected stop controls send `"skipFreeform": true` inside `stop` to skip
 freeform art. A freeform default recolors its points along the edited stops.
+Outside `stop`, `"skipFreeform": true` leaves out the art whose edited row holds a freeform gradient,
+and the edit changes the other targets as usual. The command still
+checks the params against the freeform gradients it leaves out, and returns only the objects it
+edits. The Gradient tool sends it with the stops of the vector gradient bar it shows, so a stop edit
+there does not recolor selected freeform points.
 `paint.freeform.setPoint` also accepts `colorMode` with the same four values. It converts each targeted
 point's own color and preserves the other point fields. `colorMode` cannot accompany `color`.
 
