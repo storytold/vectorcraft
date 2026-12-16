@@ -1308,8 +1308,9 @@ fn eps_unread_object_takes_a_page_image_mask_with_its_ink() {
 }
 
 /// The page art an unread object takes when it is an image mask in a spot ink at a tint prints as
-/// that ink: on separations its stencil lands on the ink's plate at the tint, and, overprinting,
-/// it leaves the process ink of the live art below on that ink's plate; knocking out, it clears it.
+/// that ink: on separations its stencil lands on the ink's plate at the tint and on none of the
+/// process plates of the ink's alternate, and, overprinting, it leaves the process ink of the live
+/// art below on that ink's plate; knocking out, it clears it.
 #[test]
 fn eps_unread_object_s_page_image_mask_separates_onto_its_ink_at_its_tint() {
     let tint = 0.6;
@@ -1325,13 +1326,20 @@ fn eps_unread_object_s_page_image_mask_separates_onto_its_ink_at_its_tint() {
         );
         let doc = import(&eps(&page, &art)).unwrap().document;
         assert_eq!(names(&doc), ["Live", "Mixed"]);
-        let mut found = None;
-        doc.walk(|n| {
-            if matches!(n.kind, NodeKind::Image(_)) {
-                found = n.visual_bounds();
-            }
-        });
-        let mask = found.expect("the image mask");
+        // One image, the mask, in the layer of the object it fills in for.
+        let images = |layer: &Node| {
+            let mut found = vec![];
+            layer.walk(&mut |n: &Node| {
+                if matches!(n.kind, NodeKind::Image(_)) {
+                    found.extend(n.visual_bounds());
+                }
+            });
+            found
+        };
+        let (live, mixed) = (images(&doc.layers[0]), images(&doc.layers[1]));
+        let [mask] = mixed.as_slice() else { panic!("one image in Mixed: {mixed:?}") };
+        assert!(live.is_empty(), "no image in Live: {live:?}");
+        let mask = *mask;
         let settings: vectorcraft_pdf::PrintSettings = serde_json::from_value(serde_json::json!({"output": {"mode": "separations"}})).unwrap();
         [false, true].map(|postscript| {
             let plan =
@@ -1343,16 +1351,20 @@ fn eps_unread_object_s_page_image_mask_separates_onto_its_ink_at_its_tint() {
                 let img = vectorcraft_testkit::raster::render_region(&plan.plates[i], mask, 4.0);
                 (img.over_white(img.width / 4, img.height / 2)[0], img.over_white(3 * img.width / 4, img.height / 2)[0])
             };
-            (postscript, plate("Spot Red"), plate("Cyan"))
+            (postscript, plate("Spot Red"), plate("Cyan"), [plate("Magenta"), plate("Yellow")])
         })
     };
     let paper = 250;
     let at_tint = |gray: u8| (f32::from(gray) - 255.0 * (1.0 - tint)).abs() < 20.0;
     for overprint in [true, false] {
-        for (postscript, red, cyan) in plates(overprint) {
-            let case = format!("overprint {overprint}, postscript {postscript}: Spot Red {red:?}, Cyan {cyan:?}");
+        for (postscript, red, cyan, alternate) in plates(overprint) {
+            let case = format!("overprint {overprint}, postscript {postscript}: Spot Red {red:?}, Cyan {cyan:?}, Magenta and Yellow {alternate:?}");
             assert!(at_tint(red.0) && red.1 >= paper, "the stencil on the spot plate at the tint, paper beside it; {case}");
             assert!(cyan.1 < 10, "the cyan beside the stencil prints; {case}");
+            // The spot's alternate is magenta and yellow: the stencil prints on neither plate.
+            for (painted, clear) in alternate {
+                assert!(painted >= paper && clear >= paper, "no stencil on the process plates; {case}");
+            }
             if overprint {
                 assert!(cyan.0 < 10, "the cyan under the stencil prints; {case}");
             } else {
