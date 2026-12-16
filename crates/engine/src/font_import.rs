@@ -188,7 +188,6 @@ fn import(bytes: &[u8], characters: &str) -> Result<Document, String> {
             return Err("Import fewer glyphs to keep the drawing within the canvas limits.".into());
         }
         let path = PathData::from_bezpath(&path);
-        // Custom metrics retain the source contours, even when their signed areas cancel.
         let normalized = artboard_to_font(board.rect, baseline, 1000. / board.rect.height()) * path.to_bezpath();
         let bearing = left as i16;
         let positioned = if true_type_bearings {
@@ -355,6 +354,62 @@ mod tests {
         let id = face.glyph_index('A').ok_or("Missing exported A")?;
         let bounds = face.glyph_bounding_box(id).ok_or("Missing exported outline")?;
         assert_eq!((bounds.x_min, bounds.x_max, face.glyph_hor_advance(id)), (0, 200, Some(520)));
+        Ok(())
+    }
+
+    #[test]
+    fn import_checks_the_same_contours_that_the_drawing_keeps() -> Result<(), String> {
+        let mut visible = Rect::new(0., 0., 80., 120.).to_path(0.1);
+        visible.extend(Rect::new(120., 0., 200., 120.).to_path(0.1).reverse_subpaths());
+        let mut with_thin_contours = visible.clone();
+        let thin = Rect::new(240., 0., 241., 120.).to_path(0.1);
+        with_thin_contours.extend(thin.iter());
+        with_thin_contours.extend(thin.reverse_subpaths());
+
+        let mut doc = Document::new(600., 1000.);
+        let template = doc.artboards.pop().ok_or("Missing artboard")?;
+        let layer = doc.layers[0].id;
+        for (index, (character, path)) in [("A", visible), ("B", with_thin_contours)].into_iter().enumerate() {
+            let x = 640. * index as f64;
+            let mut board = template.clone();
+            board.id = (index + 1) as u32;
+            board.name = character.into();
+            board.rect = Rect::new(x, 0., x + 600., 1000.);
+            doc.artboards.push(board);
+            let path = Affine::new([1., 0., 0., -1., x + 50., 800.]) * path;
+            let node = Node::path(doc.alloc_id(), PathData::from_bezpath(&path), Appearance::default_art());
+            doc.insert(Some(layer), index, node).map_err(|error| error.to_string())?;
+        }
+
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let font = session
+            .execute(
+                "document.exportFont",
+                &json!({
+                    "format":"ttf","family":"Import Contours",
+                    "features":{"glyphMetrics":{"A":{"advance":520,"leftBearing":0},"B":{"advance":520,"leftBearing":0}}}
+                }),
+            )
+            .map_err(|error| error.to_string())?;
+        let mut bytes = font["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or("Missing font bytes")?;
+        let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+        let head = face.raw_face().table_records.into_iter().find(|table| table.tag == ttf_parser::Tag::from_bytes(b"head")).ok_or("Missing head")?;
+        let upem = head.offset as usize + 18;
+        bytes[upem..upem + 2].copy_from_slice(&4000_u16.to_be_bytes());
+        let encoded = vectorcraft_format::base64_encode(&bytes);
+        let import = |session: &mut crate::Session, character| {
+            session.execute("document.importFontOutlines", &json!({"characters":character,"name":"Contours.ttf","dataBase64":encoded}))
+        };
+        import(&mut session, "A").map_err(|error| error.to_string())?;
+        session.execute("document.exportFont", &json!({"format":"ttf"})).map_err(|error| error.to_string())?;
+
+        let count = session.documents().len();
+        let Err(error) = import(&mut session, "B") else {
+            panic!("Reject the saved outline if its thin contours would collapse during export");
+        };
+        assert!(error.to_string().contains("Remove stray points and collapsed contours."), "{error}");
+        assert_eq!(session.documents().len(), count);
         Ok(())
     }
 

@@ -125,6 +125,19 @@ pub(crate) fn master_outline(sources: &[&BezPath], index: usize) -> Result<Simpl
     checked_glyph(glyph)
 }
 
+pub(crate) fn matching_master_winding(base: &BezPath, master: &BezPath) -> bool {
+    !base.subpaths().zip(master.subpaths()).any(|(a, b)| a.area() * b.area() <= 0.)
+}
+
+pub(crate) fn selected_master_outlines(sources: &[&BezPath], include: impl Fn(usize) -> bool) -> Result<Vec<(usize, SimpleGlyph)>, String> {
+    converted_masters(sources)?
+        .into_iter()
+        .enumerate()
+        .filter(|(index, _)| include(*index))
+        .map(|(index, glyph)| checked_glyph(glyph).map(|glyph| (index, glyph)))
+        .collect()
+}
+
 fn converted_masters(sources: &[&BezPath]) -> Result<Vec<SimpleGlyph>, String> {
     let invalid = "Match contour counts, point order and curve types for all weight masters.";
     let first = sources.first().ok_or(invalid)?;

@@ -4,6 +4,7 @@ use super::kind::NodeKind;
 use super::live_shape::{LiveShape, Scaling, moves_only};
 use super::opacity::Knockout;
 use super::{Affine, Appearance, Arc, BlendMode, EnvelopeKind, FillRule, Node, PathData, Point, Rect, RepeatSpec, SYMBOL_SQUARE, Shape, SymbolBoxes};
+use craft_geom::Vec2;
 
 impl Node {
     pub fn new(id: NodeId, kind: NodeKind) -> Self {
@@ -608,6 +609,20 @@ impl Node {
         })
     }
 
+    /// Returns the horizontal and vertical character stroke margins, or zero for objects other
+    /// than type. Projected type uses the largest of the two axis margins and the uniform text
+    /// stroke outset on both axes.
+    pub fn char_stroke_outsets(&self) -> Vec2 {
+        let NodeKind::Text(t) = &self.kind else { return Vec2::ZERO };
+        let chars = t.char_stroke_outsets();
+        if self.projection().is_some() {
+            let margin = chars.x.max(chars.y).max(t.char_stroke_outset());
+            Vec2::new(margin, margin)
+        } else {
+            chars
+        }
+    }
+
     /// The box of [`Node::visual_bounds`], or of [`Node::visual_bounds_with`] when `symbols` is
     /// given. Type path strokes contribute only outside perspective, where the type path draws.
     pub(crate) fn visual(&self, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
@@ -675,8 +690,9 @@ impl Node {
             NodeKind::Text(t) => {
                 // The characters' strokes paint around the glyphs, and the type path's around it.
                 let path_outset = if self.extras().perspective.is_none() { t.type_path_outset() } else { 0.0 };
-                let o = self.appearance.outset().max(t.char_stroke_outset()).max(path_outset);
-                self.geometric(symbols).map(|b| b.inflate(o, o))
+                let object_outset = self.appearance.outset().max(path_outset);
+                let chars = self.char_stroke_outsets();
+                self.geometric(symbols).map(|b| b.inflate(object_outset.max(chars.x), object_outset.max(chars.y)))
             }
             // An image is measured by its frame, without its own fills and strokes.
             NodeKind::Image(_) => self.geometric(symbols),
@@ -692,6 +708,14 @@ impl Node {
     /// only, see [`Scaling`]).
     pub fn transform(&mut self, a: Affine, scaling: impl Into<Scaling>) {
         self.transform_scaled(a, &scaling.into());
+    }
+
+    /// Keep the Global Edit grid frame with an affine geometry change.
+    pub fn transform_mesh_grid(&mut self, a: Affine) {
+        if let Some((id, frame)) = self.extras().mesh_grid {
+            let frame = a.with_translation(Vec2::ZERO) * frame;
+            self.extras_mut().mesh_grid = (frame.is_finite() && frame.inverse().is_finite()).then_some((id, frame));
+        }
     }
 
     /// The path of the child an Objects on Path group's objects are attached to.
@@ -842,7 +866,10 @@ impl Node {
                     EnvelopeKind::Warp { .. } => {}
                 }
             }
-            NodeKind::Mesh(m) => m.transform(a),
+            NodeKind::Mesh(m) => {
+                m.transform(a);
+                self.transform_mesh_grid(a);
+            }
             NodeKind::Repeat(r) => r.transform(a, *sc),
             // A ruler guide stays where it is when the art around it (its layer) is transformed:
             // the guide commands move it.
@@ -969,10 +996,10 @@ impl Node {
     /// The paint behind the Fill (or Stroke) proxy, the map from its space to the document and
     /// the box (in that space) an unplaced gradient fits. `item` (the Appearance panel's active
     /// item) stands in for the topmost fill or stroke when it is of the proxy's kind. Otherwise
-    /// type objects paint their runs (the first run speaks for all) in text space, fitted to the
-    /// layout bounds; everything else paints its fill or stroke in the document, fitted to the
-    /// geometric bounds. Strokes fit the box grown by half their weight. A colorized image shows
-    /// its colorize paint as its fill.
+    /// type objects use the first nonempty run (or their insertion style if empty) in text space,
+    /// fitted to the layout bounds. Everything else paints its fill or stroke in the document,
+    /// fitted to the geometric bounds. Strokes fit the box grown by half their weight. A colorized
+    /// image shows its colorize paint as its fill.
     pub fn proxy_paint(&self, stroke: bool, item: Option<usize>) -> Option<(&vectorcraft_color::Paint, Affine, Rect)> {
         let item = self.appearance.item_of_kind(item, !stroke);
         if item.is_none()
@@ -984,7 +1011,7 @@ impl Node {
         if item.is_none()
             && let NodeKind::Text(t) = &self.kind
         {
-            let st = &t.runs.first()?.style;
+            let st = t.proxy_style()?;
             let b = t.local_bounds();
             return Some(if stroke { (&st.stroke, t.xf, crate::appearance::stroke_paint_bounds(b, st.stroke_width)) } else { (&st.fill, t.xf, b) });
         }
@@ -1010,7 +1037,7 @@ impl Node {
         if item.is_none()
             && let NodeKind::Text(t) = &self.kind
         {
-            let st = &t.runs.first()?.style;
+            let st = t.proxy_style()?;
             return Some(if stroke { &st.stroke } else { &st.fill });
         }
         if stroke { self.appearance.stroke_at(item).map(|s| &s.paint) } else { self.appearance.fill_at(item).map(|f| &f.paint) }

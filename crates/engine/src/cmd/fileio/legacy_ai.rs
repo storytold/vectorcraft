@@ -141,6 +141,7 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
     for b in boards {
         let one = super::save::artboard_doc(doc, b);
         let (full, placed) = crate::cmd::place::document::full_documents(&one);
+        let _reads = full.use_prepared_placed_reads();
         let mut d = full.into_owned();
         if expand_appearances(&mut d) {
             note(&mut enc.warnings, super::super::effectcmd::RASTER_EFFECTS_LEFT);
