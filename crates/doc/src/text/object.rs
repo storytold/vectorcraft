@@ -407,10 +407,17 @@ impl TextObject {
         let k = crate::node::Scaling::factor(self.xf).unwrap_or(1.0);
         self.runs.iter().map(|r| r.style.stroke_outset()).fold(0.0, f64::max) * k
     }
+    /// The horizontal and vertical visual margins of the character strokes. The transform maps
+    /// a circular outset in text space to an ellipse, whose extrema follow its two rows.
+    pub fn char_stroke_outsets(&self) -> Vec2 {
+        let margin = self.runs.iter().map(|r| r.style.stroke_outset()).fold(0.0, f64::max);
+        let [a, b, c, d, ..] = self.xf.as_coeffs();
+        Vec2::new(a.hypot(c) * margin, b.hypot(d) * margin)
+    }
     /// How far the characters' strokes can paint past their glyphs, their miter spikes and square
     /// caps included ([`StrokeLayer::reach`]), in document space: what a change of the type must
     /// redraw. They stretch with the type, so this is as far as its transform takes them on either
-    /// axis. The visual bounds take [`Self::char_stroke_outset`].
+    /// axis. The visual bounds take [`Self::char_stroke_outsets`].
     pub fn char_stroke_reach(&self) -> f64 {
         let reach = self.runs.iter().filter(|r| r.style.has_stroke()).map(|r| r.style.stroke_layer().reach()).fold(0.0, f64::max);
         let [a, b, c, d, ..] = self.xf.as_coeffs();
@@ -538,10 +545,15 @@ impl TextObject {
     fn reshape_area(&mut self, f: impl FnOnce(&mut PathData, Affine) -> bool) -> bool {
         matches!(self.kind, TextKind::Area { .. }) && self.reshape_local(f)
     }
+    /// Whether the object's transform can map an edit to its frame or type path.
+    pub fn can_reshape_path(&self) -> bool {
+        let det = self.xf.determinant();
+        det.is_finite() && det.abs() >= 1e-12 && matches!(self.kind, TextKind::Area { .. } | TextKind::OnPath { .. })
+    }
+
     /// [`Self::reshape_area`] for the area frame or type on a path's path.
     fn reshape_local(&mut self, f: impl FnOnce(&mut PathData, Affine) -> bool) -> bool {
-        let det = self.xf.determinant();
-        if !det.is_finite() || det.abs() < 1e-12 {
+        if !self.can_reshape_path() {
             return false;
         }
         let to_text = self.xf.inverse();

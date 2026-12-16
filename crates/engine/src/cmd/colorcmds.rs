@@ -162,7 +162,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Contrast",
             [],
             None,
-            "{color?: a color (#rrggbbaa and #rgba are refused; default the active Fill or Stroke proxy's color, or its selected gradient stop or freeform point, or a gradient mesh's first picked point; a picked object's solid color mixed towards the fill that stains its dynamic symbol instance; recolored by the live color adjustments of its fill or stroke row, the object, and its groups and layer, as the canvas draws it; with nothing selected, new art's paint, drawn as a new path would draw it: its appearance, opacity and blend mode, in the group or layer it would go into), against?: a color or \"below\" (default: the color VectorCraft draws at the center of the selection's bounds with the selected objects hidden, as the canvas shows it without template layers and guides; a picked object of a dynamic symbol instance hides only itself and is measured at its own center; needs a selection), opacity?: 0..100 (default the opacity the proxy's color is drawn with: the object's opacity times that of its groups and layer (for a picked symbol object, also of its instance and the groups of the symbol's art around it), its fill's or stroke's row (not for type's character paint) and a stop's or point's own, a colorized image's color as strongly as its pixels are dark (averaged over the 1 pt square the background is read in; an error for one picked in a symbol instance), a translucent group or layer drawing the art inside it, the art behind the object included, over what is outside it; 100 for a given `color` or while the active tool paints with the proxy's color), for?: normalText|largeText|graphics (default normalText: the category `fix` answers for)} (with \"below\", a color drawn with a blend mode other than Normal over art that is not one color where it is read is an error, and so is art drawn after the topmost selected object (or after a picked object in its instance's art) that draws where the background is read) the WCAG 2 contrast ratio (https://www.w3.org/TR/WCAG22/#dfn-contrast-ratio) of the color, drawn at that opacity over the background with the blend modes the proxy's color is drawn with (its row's, the object's and those of its groups and layer, innermost first, each blending the result with the art below it inside the object, groups and layer around it, the object's rows below its row included, and not with the paper, which the canvas puts under the art afterwards (with `against` or `opacity` given, with the background); inside an object, group or layer that isolates its blending, the modes blend only with the art it holds; Normal for a given `color` or while the active tool paints with the proxy's color), against the background, in display sRGB (in a CMYK document the color, the background and the art below each level composite as inks, as the canvas draws the document; sampled pixels convert to display colors before averaging): normal text needs 4.5:1 for AA and 7:1 for AAA, large text 3:1 and 4.5:1, and graphics 3:1 for AA; a level passes when it is met both by the unrounded ratio and by the ratio with the color, the background, the art below each group or layer, the opacities, and the color and alpha each level gives rounded to 8 bits per channel, as the canvas paints them; `ratio` is the unrounded one → {ratio, against: \"#rrggbb\" (the background in working RGB, as `against` takes it; the sampled one rounded to 8 bits (CMYK measures the display average before that rounding), so giving it back answers the same ratio unless `opacity` is omitted and a group or layer around the object is translucent, has a blend mode or isolates its blending, or a blend mode mixes with transparent art, or the measured row is translucent or blends over rows below it, since a given background includes the paper and stands for the art below each such level, or in a CMYK document, since the given background loses the individual pixels and is separated into inks again), normalText: {aa, aaa}, largeText: {aa, aaa}, graphics: {aa}, for, fix: {aa, aaa (not for graphics)}: for each level of `for`, the closest color that meets it, drawn the same way, in the model of the measured color (as the Color Wheel stores a pick): the same OKLCH hue with the lightness raised or lowered, whichever takes the smaller step, and the chroma lowered where sRGB cannot show it, that also meets the level with the color, the background, the art below each group or layer, the opacities, and the color and alpha each level gives rounded to 8 bits per channel (16 lightnesses are tested on each side and the first that passes is narrowed down, so where the passing ones fall apart in more than one stretch, a nearer one between two tested can be missed); null when the color already meets the level, or when no lightness of its hue does}",
+            "{color?: a color (#rrggbbaa and #rgba are refused; default the active Fill or Stroke proxy's color, or its selected gradient stop or freeform point, or a gradient mesh's first picked point; a picked object's solid color mixed towards the fill that stains its dynamic symbol instance; recolored by the live color adjustments of its fill or stroke row, the object, and its groups and layer, as the canvas draws it; with nothing selected, new art's paint, drawn as a new path would draw it: its appearance, opacity and blend mode, in the group or layer it would go into), against?: a color or \"below\" (default: the color VectorCraft draws at the center of the selection's bounds with the selected objects hidden, as the canvas shows it without template layers and guides; with `color` omitted or null, an active fill or stroke row of a targeted layer is measured at the layer's center, including when the layer has measurable bounds but no objects selected, with Contents and the layer's other rows classified by paint order; a picked object of a dynamic symbol instance hides only itself and is measured at its own center; needs artwork to measure), opacity?: 0..100 (default the opacity the proxy's color is drawn with: the object's opacity times that of its groups and layer (for a picked symbol object, also of its instance and the groups of the symbol's art around it), its fill's or stroke's row (not for type's character paint) and a stop's or point's own, a colorized image's color as strongly as its pixels are dark (averaged over the 1 pt square the background is read in; an error for one picked in a symbol instance), a translucent group or layer drawing the art inside it, the art behind the object included, over what is outside it; 100 for a given `color` or while the active tool paints with the proxy's color), for?: normalText|largeText|graphics (default normalText: the category `fix` answers for)} (with \"below\", a color drawn with a blend mode other than Normal over art that is not one color where it is read is an error, and so is art drawn after the topmost selected object (or after a measured layer row or a picked object in its instance's art) that draws where the background is read) the WCAG 2 contrast ratio (https://www.w3.org/TR/WCAG22/#dfn-contrast-ratio) of the color, drawn at that opacity over the background with the blend modes the proxy's color is drawn with (its row's, the object's and those of its groups and layer, innermost first, each blending the result with the art below it inside the object, groups and layer around it, the object's rows below its row included, and not with the paper, which the canvas puts under the art afterwards (with `against` or `opacity` given, with the background); inside an object, group or layer that isolates its blending, the modes blend only with the art it holds; Normal for a given `color` or while the active tool paints with the proxy's color), against the background, in display sRGB (in a CMYK document the color, the background and the art below each level composite as inks, as the canvas draws the document; sampled pixels convert to display colors before averaging): normal text needs 4.5:1 for AA and 7:1 for AAA, large text 3:1 and 4.5:1, and graphics 3:1 for AA; a level passes when it is met both by the unrounded ratio and by the ratio with the color, the background, the art below each group or layer, the opacities, and the color and alpha each level gives rounded to 8 bits per channel, as the canvas paints them; `ratio` is the unrounded one → {ratio, against: \"#rrggbb\" (the background in working RGB, as `against` takes it; the sampled one rounded to 8 bits (CMYK measures the display average before that rounding), so giving it back answers the same ratio unless `opacity` is omitted and a group or layer around the object is translucent, has a blend mode or isolates its blending, or a blend mode mixes with transparent art, or the measured row is translucent or blends over rows below it, since a given background includes the paper and stands for the art below each such level, or in a CMYK document, since the given background loses the individual pixels and is separated into inks again), normalText: {aa, aaa}, largeText: {aa, aaa}, graphics: {aa}, for, fix: {aa, aaa (not for graphics)}: for each level of `for`, the closest color that meets it, drawn the same way, in the model of the measured color (as the Color Wheel stores a pick): the same OKLCH hue with the lightness raised or lowered, whichever takes the smaller step, and the chroma lowered where sRGB cannot show it, that also meets the level with the color, the background, the art below each group or layer, the opacities, and the color and alpha each level gives rounded to 8 bits per channel (16 lightnesses are tested on each side and the first that passes is narrowed down, so where the passing ones fall apart in more than one stretch, a nearer one between two tested can be missed); null when the color already meets the level, or when no lightness of its hue does}",
             always,
             contrast
         ),
@@ -1504,8 +1504,9 @@ fn contrast_reading(s: &Session, p: &Value, need_color: bool) -> Result<(Option<
     };
     let below = p.get("against").is_none_or(|v| v.is_null() || v.as_str() == Some("below"));
     let given = p.get("color").is_some_and(|v| !v.is_null());
+    let layer_row = if below && !given { LayerRow::active(s) } else { None };
     let (color, drawn) = match p.get("color") {
-        None | Some(Value::Null) => proxy_color(s, opacity.is_some(), below).map_err(|e| bad(C, e))?,
+        None | Some(Value::Null) => proxy_color(s, opacity.is_some(), below, layer_row.is_some()).map_err(|e| bad(C, e))?,
         Some(v) => (Some((color_value(v).ok_or_else(|| bad(C, "invalid `color`"))?, None)), Drawn::default()),
     };
     let (color, link) = color.map_or((None, None), |(c, link)| (Some(c), link));
@@ -1517,7 +1518,7 @@ fn contrast_reading(s: &Session, p: &Value, need_color: bool) -> Result<(Option<
     let mut renderer = vectorcraft_render::Renderer::new();
     // Art drawn over the selection where the background is read covers the color, which the
     // background read behind it does not stand for.
-    if below && covered(s, &mut renderer, rich_black).map_err(|e| bad(C, e))? {
+    if below && covered(s, &mut renderer, rich_black, layer_row).map_err(|e| bad(C, e))? {
         return Err(bad(C, "art above the selection is drawn over it where the background is read: give `against`"));
     }
     let cms = vectorcraft_color::cms::active();
@@ -1533,7 +1534,7 @@ fn contrast_reading(s: &Session, p: &Value, need_color: bool) -> Result<(Option<
     // CMYK retains each pixel's inks through composition and converts before averaging.
     let (against, backgrounds, written) = match p.get("against").filter(|_| !below) {
         None => {
-            let sample = color_below(s, &mut renderer, rich_black, None, &[], None).map_err(|e| bad(C, e))?;
+            let sample = color_below(s, &mut renderer, rich_black, layer_row, None, &[], None).map_err(|e| bad(C, e))?;
             uniform &= sample.uniform;
             if inks && sample.alpha >= 1.0 {
                 canvas_against = Some(sample.display);
@@ -1573,7 +1574,13 @@ fn contrast_reading(s: &Session, p: &Value, need_color: bool) -> Result<(Option<
         hide: Some(Part::Rows),
         within: Part::Rows,
     });
-    let object = Step { blend: drawn.blend, opacity: opacity.unwrap_or(drawn.opacity), isolate: drawn.isolate, hide: None, within: Part::Object };
+    let object = Step {
+        blend: drawn.blend,
+        opacity: opacity.unwrap_or(drawn.opacity),
+        isolate: drawn.isolate,
+        hide: layer_row.map(|row| Part::Doc(row.layer)),
+        within: Part::Object,
+    };
     let groups = drawn.around.iter().map(|l| Step {
         blend: l.blend,
         opacity: if opacity.is_some() { 1.0 } else { l.opacity },
@@ -1607,7 +1614,8 @@ fn contrast_reading(s: &Session, p: &Value, need_color: bool) -> Result<(Option<
         let above = &steps[k + 1..];
         let scope = above.iter().find(|a| a.isolate);
         let full = above.iter().filter(|a| a.blend != BlendMode::Normal || a.opacity < 1.0).map(|a| &a.within).collect::<Vec<_>>();
-        let mut read = |scope: Option<&Part>| color_below(s, &mut renderer, rich_black, step.hide.as_ref(), &full, scope).map_err(|e| bad(C, e));
+        let mut read =
+            |scope: Option<&Part>| color_below(s, &mut renderer, rich_black, layer_row, step.hide.as_ref(), &full, scope).map_err(|e| bad(C, e));
         if inks && step.opacity <= 0.0 && (step.within != Part::Rows || !sampled || read(Some(&Part::Object))?.alpha == 0.0) {
             invisible = true;
         }
@@ -1675,6 +1683,29 @@ fn contrast_reading(s: &Session, p: &Value, need_color: bool) -> Result<(Option<
         return Err(bad(C, "the art behind the selection is not one color where it is read, and the color blends with it: give `against`"));
     }
     Ok((color, backdrop))
+}
+
+/// An active appearance row whose layer draws the proxy color.
+#[derive(Clone, Copy)]
+struct LayerRow {
+    layer: NodeId,
+    index: usize,
+}
+
+impl LayerRow {
+    fn active(s: &Session) -> Option<Self> {
+        let st = s.active()?;
+        let layer = st.selection.target?;
+        let node = st.doc.node(layer)?;
+        if !node.is_layer() {
+            return None;
+        }
+        let (source, index) = s.proxy_source_id(!s.fill_active)?;
+        if source != layer {
+            return None;
+        }
+        Some(Self { layer, index: node.appearance.item_of_kind(index, s.fill_active)? })
+    }
 }
 
 /// An object around the proxy's object: one in the document, or a group of the picked object's
@@ -1828,9 +1859,10 @@ type LinkedColor = (Color, Option<(String, f32)>);
 /// such level is read with it hidden. The color comes with the global or spot swatch it is linked
 /// to and its tint. It is None when the proxy has none (None, a pattern), and the drawing is then
 /// the one a solid color in its place would have.
-fn proxy_color(s: &Session, given_opacity: bool, below: bool) -> std::result::Result<(Option<LinkedColor>, Drawn), String> {
+fn proxy_color(s: &Session, given_opacity: bool, below: bool, targets_layer_row: bool) -> std::result::Result<(Option<LinkedColor>, Drawn), String> {
     let stroke = !s.fill_active;
-    let (fill_mixed, stroke_mixed) = s.proxy_mixed();
+    // The targeted row supplies its own paint independently of the selected children.
+    let (fill_mixed, stroke_mixed) = if targets_layer_row { (false, false) } else { s.proxy_mixed() };
     if if stroke { stroke_mixed } else { fill_mixed } {
         return Err("the selected objects' colors differ: give `color`".into());
     }
@@ -2152,16 +2184,19 @@ fn color_below(
     s: &Session,
     renderer: &mut vectorcraft_render::Renderer,
     rich_black: bool,
+    layer_row: Option<LayerRow>,
     hide: Option<&Part>,
     full: &[&Part],
     scope: Option<&Part>,
 ) -> std::result::Result<Sample, String> {
-    super::has_selection(s)?;
+    if layer_row.is_none() {
+        super::has_selection(s)?;
+    }
     let st = s.active().ok_or("no document open")?;
-    let ids = st.selection.objects.clone();
-    let (center, picked) = read_point(&st.doc, &st.selection)?;
+    let ids = &st.selection.objects;
+    let (center, picked) = read_point(&st.doc, &st.selection, layer_row)?;
     let picked = picked.as_ref().map(|sp| (sp, center));
-    let stack = Stack::of(&st.doc, &ids, picked.map(|(sp, _)| sp), !s.fill_active);
+    let stack = Stack::of(&st.doc, ids, picked.map(|(sp, _)| sp), !s.fill_active, layer_row);
     // The objects the proxy's color comes from, with the row each shows (`proxy_color`); for a picked
     // object, the object itself at `sp.path`, with its topmost row of the kind.
     let stroke = !s.fill_active;
@@ -2188,8 +2223,13 @@ fn color_below(
             || !stack.art_above.is_empty()
             || !stack.art_clip_strokes.is_empty()
             || !stack.art_rows_above.is_empty());
-    let mut copy = (art_edits || !full.is_empty() || hide == Some(&Part::Rows) || !stack.clip_strokes.is_empty() || !stack.rows_above.is_empty())
-        .then(|| Document::clone(&st.doc));
+    let mut copy = (art_edits
+        || !full.is_empty()
+        || hide == Some(&Part::Rows)
+        || (hide.is_none() && layer_row.is_some())
+        || !stack.clip_strokes.is_empty()
+        || !stack.rows_above.is_empty())
+    .then(|| Document::clone(&st.doc));
     let mut hidden = HashSet::new();
     // The art of the picked object's instance in `copy`, as a copy of its symbol that only this
     // instance draws, so other instances of the symbol keep it.
@@ -2204,7 +2244,10 @@ fn color_below(
         (None, Some((sp, _))) if sp.path.is_empty() => hidden.extend([sp.instance]),
         (None, Some((sp, _))) => hide_art_node(copy.as_mut(), symbol, &sp.path, &mut hidden).ok_or_else(lost)?,
         // A selected path of a compound is drawn by the compound, which is hidden whole.
-        (None, None) => hidden.extend(ids.iter().map(|id| st.doc.node(*id).map_or(*id, |n| super::appearance_owner(&st.doc, n).id))),
+        (None, None) => match layer_row {
+            Some(row) => hide_row(copy.as_mut().and_then(|d| d.node_mut(row.layer)).ok_or("the targeted layer is not found")?, row.index),
+            None => hidden.extend(ids.iter().map(|id| st.doc.node(*id).map_or(*id, |n| super::appearance_owner(&st.doc, n).id))),
+        },
         (Some(Part::Doc(id)), _) => hidden.extend([*id]),
         // The art's root is all the instance draws.
         (Some(Part::Art(path)), Some((sp, _))) if path.is_empty() => hidden.extend([sp.instance]),
@@ -2372,11 +2415,12 @@ struct Sample {
     uniform: bool,
 }
 
-/// The point [`color_below`] reads: the center of the selection's bounds, or of the picked object of
-/// a dynamic symbol instance, with the pick shortened to its outermost compound owner.
+/// The point [`color_below`] reads: the center of the selection's bounds, of the measured row's layer,
+/// or of a picked symbol object. The pick is shortened to its outermost compound owner.
 fn read_point(
     doc: &Document,
     selection: &vectorcraft_doc::Selection,
+    layer_row: Option<LayerRow>,
 ) -> std::result::Result<(kurbo::Point, Option<vectorcraft_doc::SymbolPart>), String> {
     let picked = selection.symbol_part.as_ref().and_then(|sp| {
         let inst = doc.node(sp.instance)?;
@@ -2398,7 +2442,10 @@ fn read_point(
     });
     match picked {
         Some((sp, center)) => Ok((center, Some(sp))),
-        None => Ok((doc.bounds_of(&selection.objects, false).ok_or("nothing selected")?.center(), None)),
+        None => {
+            let ids = layer_row.as_ref().map_or(selection.objects.as_slice(), |row| std::slice::from_ref(&row.layer));
+            Ok((doc.bounds_of(ids, false).ok_or("nothing selected")?.center(), None))
+        }
     }
 }
 
@@ -2438,15 +2485,16 @@ enum Drawing {
 }
 
 impl Stack {
-    fn of(doc: &Document, selected: &[NodeId], picked: Option<&vectorcraft_doc::SymbolPart>, stroke: bool) -> Self {
-        let targets: HashSet<NodeId> = match picked {
-            Some(sp) => HashSet::from([sp.instance]),
-            None => selected.iter().map(|id| doc.node(*id).map_or(*id, |n| super::appearance_owner(doc, n).id)).collect(),
+    fn of(doc: &Document, selected: &[NodeId], picked: Option<&vectorcraft_doc::SymbolPart>, stroke: bool, layer_row: Option<LayerRow>) -> Self {
+        let targets: HashSet<NodeId> = match (picked, layer_row) {
+            (Some(sp), _) => HashSet::from([sp.instance]),
+            (None, Some(row)) => HashSet::from([row.layer]),
+            (None, None) => selected.iter().map(|id| doc.node(*id).map_or(*id, |n| super::appearance_owner(doc, n).id)).collect(),
         };
         let around: HashSet<NodeId> = targets.iter().flat_map(|t| doc.ancestry(*t).unwrap_or_default()).filter(|a| !targets.contains(a)).collect();
         let mut order = vec![];
         let mut seen = 0;
-        Self::walk(&doc.layers, &targets, &around, stroke, &mut seen, &mut order);
+        Self::walk(&doc.layers, &targets, &around, stroke, layer_row, &mut seen, &mut order);
         let mut out = Stack {
             below: vec![],
             above: vec![],
@@ -2516,11 +2564,32 @@ impl Stack {
         targets: &HashSet<NodeId>,
         around: &HashSet<NodeId>,
         stroke: bool,
+        layer_row: Option<LayerRow>,
         seen: &mut usize,
         out: &mut Vec<(NodeId, usize, Drawing)>,
     ) {
         for n in nodes {
             if targets.contains(&n.id) {
+                if let Some(row) = layer_row.filter(|row| row.layer == n.id) {
+                    for i in (0..n.appearance.items.len()).filter(|i| *i != row.index) {
+                        out.push((n.id, *seen + usize::from(i > row.index), Drawing::Row(i)));
+                    }
+                    if let Some(children) = n.children() {
+                        let contents = if let Some((path, rest)) = children.split_first().filter(|_| clips(n)) {
+                            // A clipping path paints its fill before all layer rows and its stroke after them.
+                            out.push((path.id, *seen, Drawing::Object));
+                            if path.clip_paint().stroke.is_some() {
+                                out.push((path.id, *seen + 1, Drawing::ClipStroke));
+                            }
+                            rest
+                        } else {
+                            children.as_slice()
+                        };
+                        // Contents is rendered before the row at its insertion index.
+                        let before = *seen + usize::from(n.appearance.contents_at() > row.index);
+                        out.extend(contents.iter().map(|child| (child.id, before, Drawing::Object)));
+                    }
+                }
                 *seen += 1;
             } else if around.contains(&n.id) {
                 if let Some(children) = n.children() {
@@ -2532,10 +2601,10 @@ impl Stack {
                         && children.first().is_some_and(|c| (targets.contains(&c.id) || around.contains(&c.id)) && c.clip_paint().stroke.is_some())
                     {
                         // A measured clipping stroke draws after the clipped art; a fill draws before it.
-                        Self::walk(&children[1..], targets, around, stroke, seen, out);
-                        Self::walk(&children[..1], targets, around, stroke, seen, out);
+                        Self::walk(&children[1..], targets, around, stroke, layer_row, seen, out);
+                        Self::walk(&children[..1], targets, around, stroke, layer_row, seen, out);
                     } else {
-                        Self::walk(children, targets, around, stroke, seen, out);
+                        Self::walk(children, targets, around, stroke, layer_row, seen, out);
                     }
                     for row in n.appearance.contents_at()..n.appearance.items.len() {
                         out.push((n.id, *seen, Drawing::Row(row)));
@@ -2575,6 +2644,10 @@ fn hide_clip_paint(n: &mut Node, stroke: bool, pieces: bool) {
         }
     }
     if let NodeKind::Text(t) = &mut n.kind {
+        if !stroke {
+            // The type path paints below the character strokes and the clipped art.
+            t.type_path_paint = None;
+        }
         for r in &mut t.runs {
             match stroke {
                 true => r.style.stroke = Paint::None,
@@ -2592,13 +2665,20 @@ fn hide_art_kind(doc: &mut Document, symbol: Option<usize>, path: &[u32], stroke
 
 /// Whether art the renderer draws over the selection ([`Stack`]) draws at the point [`color_below`]
 /// reads, where it covers the selection's color.
-fn covered(s: &Session, renderer: &mut vectorcraft_render::Renderer, rich_black: bool) -> std::result::Result<bool, String> {
-    super::has_selection(s)?;
+fn covered(
+    s: &Session,
+    renderer: &mut vectorcraft_render::Renderer,
+    rich_black: bool,
+    layer_row: Option<LayerRow>,
+) -> std::result::Result<bool, String> {
+    if layer_row.is_none() {
+        super::has_selection(s)?;
+    }
     let st = s.active().ok_or("no document open")?;
     let ids = &st.selection.objects;
-    let (center, picked) = read_point(&st.doc, &st.selection)?;
+    let (center, picked) = read_point(&st.doc, &st.selection, layer_row)?;
     let picked = picked.as_ref();
-    let stack = Stack::of(&st.doc, ids, picked, !s.fill_active);
+    let stack = Stack::of(&st.doc, ids, picked, !s.fill_active, layer_row);
     if stack.above.is_empty()
         && stack.art_above.is_empty()
         && stack.clip_strokes.is_empty()
@@ -2634,7 +2714,13 @@ fn covered(s: &Session, renderer: &mut vectorcraft_render::Renderer, rich_black:
         Some(sp) => {
             hidden.insert(sp.instance);
         }
-        None => hidden.extend(ids.iter().map(|id| st.doc.node(*id).map_or(*id, |n| super::appearance_owner(&st.doc, n).id))),
+        None => match layer_row {
+            Some(row) => hide_row(
+                copy.get_or_insert_with(|| Document::clone(&st.doc)).node_mut(row.layer).ok_or("the targeted layer is not found")?,
+                row.index,
+            ),
+            None => hidden.extend(ids.iter().map(|id| st.doc.node(*id).map_or(*id, |n| super::appearance_owner(&st.doc, n).id))),
+        },
     }
     let h = BELOW_SIDE / 2.0;
     let region = craft_geom::Rect::new(center.x - h, center.y - h, center.x + h, center.y + h);
