@@ -1041,8 +1041,8 @@ impl Session {
         let before_item = self.active_appearance_item.clone();
         // While the active tool paints with the chosen fill or stroke (the Live Paint Bucket, the
         // Shape Builder), paint previews of that kind change only the colors it paints with, so each
-        // preview starts from the colors the interaction began with; so does a preview with
-        // `defaultsOnly: true`, and one after it.
+        // preview starts from the colors the interaction began with. The same applies to an
+        // explicit default-only preview and to previews that follow it.
         let tool_paints = self.tool_paints(false) || self.tool_paints(true);
         let new_art_basic = self.prefs.new_art_basic;
         let discarded_swatches = self.active().and_then(|st| st.interaction.as_ref().map(|it| (st.uid, it.delivered_swatch_edits.clone())));
@@ -1063,13 +1063,13 @@ impl Session {
             let isolation_changes = it.isolation_changes;
             // A batch, or a preview that changed the new-art paints (a pattern rename), started from
             // the paints the interaction began with.
-            it.used_defaults_only |= cmd::asks_defaults_only(params);
+            it.used_defaults_only |= cmd::asks_defaults_only(cmd, params);
             it.preserve_paint_on_cancel |= cmd == "addon.document.floodFillArtboards";
             it.tool_paints |= tool_paints;
             let restore_paint = it.tool_paints
                 || cmd == "command.batch"
                 || it.used_defaults_only
-                || it.preview.iter().chain(&it.preview_commands).any(|(id, p)| id == "command.batch" || cmd::asks_defaults_only(p))
+                || it.preview.iter().chain(&it.preview_commands).any(|(id, p)| id == "command.batch" || cmd::asks_defaults_only(id, p))
                 || it.color_mode_paints.is_some()
                 || (!new_art_basic
                     && it.selection.is_empty()
@@ -1368,7 +1368,7 @@ impl Session {
         self.pending_paint = None;
         // A color previewed while the active tool painted with the chosen fill or stroke is the
         // tool's color, which the cancel puts back as well, also after another tool was chosen, as
-        // it does a color previewed with `defaultsOnly: true`.
+        // it does a color previewed with an explicit request to change only defaults.
         let tool_paints = self.tool_paints(false) || self.tool_paints(true);
         let used_defaults_only = self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.used_defaults_only);
         let preserve_paint = self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.preserve_paint_on_cancel);
@@ -1393,7 +1393,7 @@ impl Session {
         cmd::compositefonts::sync(self);
         // With New Art Has Basic Appearance off, new art takes the appearance of the selection as
         // the document has it again, not as a preview left it. An interaction that changed only the
-        // defaults (`defaultsOnly: true`) leaves the defaults it began with.
+        // defaults by explicit request leaves the defaults it began with.
         if !used_defaults_only && !preserve_paint {
             self.inherit_new_art();
         }
