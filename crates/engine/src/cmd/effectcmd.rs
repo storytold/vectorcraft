@@ -595,6 +595,7 @@ pub(crate) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     super::params::check_effect_center(C, id, &params)?;
     super::params::check_effect_halftone_style(C, id, &params)?;
     super::params::check_effect_halftone_screening(C, id, &params)?;
+    super::params::check_effect_halftone_inks(C, id, &params)?;
     super::params::check_effect_pathfinder(C, id, &params)?;
     // Crop Marks take their style from the preferences when applied.
     if id == effects::CROP_MARKS && params.get("style").is_none() {
@@ -1005,6 +1006,7 @@ fn set_params_on(s: &mut Session, p: &Value, index: usize, targets: &[EffectTarg
         super::params::check_effect_center(C, effect, &params)?;
         super::params::check_effect_halftone_style(C, effect, &params)?;
         super::params::check_effect_halftone_screening(C, effect, &params)?;
+        super::params::check_effect_halftone_inks(C, effect, &params)?;
         super::params::check_effect_pathfinder(C, effect, &params)?;
     }
     if edited.iter().any(|e| texture_load_effect(e)) {
@@ -1052,6 +1054,20 @@ fn set_params_on(s: &mut Session, p: &Value, index: usize, targets: &[EffectTarg
         if kind.is_some() && effect.is_some_and(|e| !effects::is_three_d(&e.id)) {
             return Err(bad(C, format!("object {} needs a 3D effect at index {index}", id.0)));
         }
+        // Validate a Vector Halftone's resulting screen mode and ink visibility.
+        if let Some(e) = effect
+            && e.id == vectorcraft_render::effects::addons::halftone::HALFTONE
+            && let (Value::Object(cur), Value::Object(new)) = (&e.params, &params)
+        {
+            use vectorcraft_render::effects::addons::halftone::{INKS, ink_keys};
+            let screens: serde_json::Map<String, Value> = INKS
+                .iter()
+                .map(|(ink, ..)| ink_keys(ink).1)
+                .chain(std::iter::once("mode".to_owned()))
+                .filter_map(|key| new.get(&key).or_else(|| cur.get(&key)).map(|v| (key, v.clone())))
+                .collect();
+            super::params::check_effect_halftone_inks(C, &e.id, &Value::Object(screens))?;
+        }
         if let Some(e) = effect
             && effects::is_three_d(&e.id)
         {
@@ -1074,12 +1090,17 @@ fn set_params_on(s: &mut Session, p: &Value, index: usize, targets: &[EffectTarg
             }
         }
     }
-    // Supplying the current 3D values, including omitted defaults and numeric JSON representations,
-    // must not rewrite the effect or make an otherwise unchanged preview into an Undo step.
-    if kind.is_none() && warp_id.is_none() && visible.is_none() {
+    // Supplying the current 3D or Vector Halftone values, including omitted defaults and numeric JSON
+    // representations, must not rewrite the effect or make an otherwise unchanged preview into an Undo step.
+    // A `visible` equal to the effect's own is no change either.
+    if kind.is_none() && warp_id.is_none() {
         let d = &s.doc()?.doc;
         let fx: Vec<&Effect> = targets.iter().filter_map(|&(id, at, index)| d.node(id)?.appearance.effects_at(at)?.get(index)).collect();
-        if !fx.is_empty() && fx.iter().all(|e| three_d_edit_changes_nothing(e, &params)) {
+        if !fx.is_empty()
+            && fx.iter().all(|e| {
+                visible.is_none_or(|v| v == e.visible) && (three_d_edit_changes_nothing(e, &params) || halftone_edit_changes_nothing(e, &params))
+            })
+        {
             return with_render_warning(s, &targets.iter().map(|t| t.0).collect::<Vec<_>>(), json!({ "ids": [] }));
         }
     }
@@ -1131,6 +1152,17 @@ fn three_d_edit_changes_nothing(effect: &Effect, params: &Value) -> bool {
     }
     let upgraded = effects::upgrade_params(&effect.id, params);
     let Some(given) = upgraded.as_object() else { return true };
+    let current = effects::merged_params(&effect.id, &effect.params);
+    given.iter().all(|(key, value)| current.get(key).is_some_and(|stored| same_three_d_value(stored, value)))
+}
+
+/// Whether validated parameters leave a Vector Halftone unchanged, including values supplied by its
+/// defaults (an ink's angle and visibility among them).
+fn halftone_edit_changes_nothing(effect: &Effect, params: &Value) -> bool {
+    if effect.id != vectorcraft_render::effects::addons::halftone::HALFTONE {
+        return false;
+    }
+    let Some(given) = params.as_object() else { return true };
     let current = effects::merged_params(&effect.id, &effect.params);
     given.iter().all(|(key, value)| current.get(key).is_some_and(|stored| same_three_d_value(stored, value)))
 }

@@ -408,3 +408,114 @@ fn halftone_paths_to_edit_have_no_overlapping_parts() {
         }
     }
 }
+
+/// The ink screens of red art in CMYK (magenta and yellow) with `params` over 18 lpi square dots,
+/// as their fill colors and paths.
+fn cmyk_inks_of(params: serde_json::Value) -> Vec<(String, craft_geom::PathData)> {
+    let mut s = session();
+    red_rect(&mut s);
+    let mut p = json!({"frequency": 18, "mode": "cmyk", "shape": "square"});
+    if let (Some(p), Some(given)) = (p.as_object_mut(), params.as_object()) {
+        p.extend(given.clone());
+    }
+    let r = s.execute("object.vectorHalftone", &p).unwrap();
+    let g = node(&s, NodeId(r["id"].as_u64().unwrap()));
+    g.children().unwrap().iter().map(|c| (fill_hex(c), c.path_data().unwrap().clone())).collect()
+}
+
+#[test]
+fn halftone_cmyk_inks_take_their_own_angles_and_can_be_hidden() {
+    let classic = cmyk_inks_of(json!({}));
+    assert_eq!(classic.len(), 2, "red art has magenta and yellow screens");
+    let given = json!({"cyanAngle": -30, "magentaAngle": 30, "yellowAngle": -45, "blackAngle": 0, "cyanVisible": true, "blackVisible": true});
+    assert_eq!(cmyk_inks_of(given), classic, "the default ink angles are the classic ones");
+    // Magenta turned level: its dots move, yellow's stay.
+    let level = cmyk_inks_of(json!({"magentaAngle": -45}));
+    assert_eq!(level.len(), 2);
+    assert_eq!(level[0], classic[0], "yellow keeps its screen");
+    assert_ne!(level[1].1, classic[1].1, "magenta's screen turned");
+    // The ink angle counts from the screen angle.
+    assert_eq!(cmyk_inks_of(json!({"angle": 0, "magentaAngle": 75}))[1], classic[1]);
+    // A hidden ink draws no dots.
+    assert_eq!(cmyk_inks_of(json!({"yellowVisible": false})), vec![classic[1].clone()], "only magenta is left");
+    // With the inks the art has hidden, the refusal names the inks rather than the tone.
+    let mut s = session();
+    red_rect(&mut s);
+    let err = s.execute("object.vectorHalftone", &json!({"mode": "cmyk", "magentaVisible": false, "yellowVisible": false})).unwrap_err();
+    assert!(err.to_string().contains("the shown inks have no dots"), "{err}");
+    // Art with no ink on any screen is too light, whichever inks are hidden.
+    s.execute("paint.setFill", &json!({"color": "#ffffff"})).unwrap();
+    let err = s.execute("object.vectorHalftone", &json!({"mode": "cmyk", "magentaVisible": false})).unwrap_err();
+    assert!(err.to_string().contains("too light for any dots"), "{err}");
+}
+
+/// `effect.setParams` with the values a live halftone already has, its ink defaults included, is no
+/// edit and records no undo step; a changed ink is one.
+#[test]
+fn halftone_unchanged_ink_settings_record_no_undo_step() {
+    let mut s = session();
+    red_rect(&mut s);
+    s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": {"mode": "cmyk", "magentaAngle": 15}})).unwrap();
+    let applied = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    for same in [json!({"blackVisible": true}), json!({"magentaAngle": 15.0, "cyanAngle": -30}), json!({"frequency": 20, "mode": "cmyk"})] {
+        let r = s.execute("effect.setParams", &json!({"index": 0, "params": same})).unwrap();
+        assert_eq!(r["ids"], json!([]), "{same}");
+        assert_eq!(s.doc().unwrap().doc, applied, "{same} changed the effect");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{same} recorded an undo step");
+    }
+    // The visibility the effect already has is no change either.
+    s.execute("effect.setParams", &json!({"index": 0, "visible": true, "params": {"blackVisible": true}})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo, "repeating the effect's visibility recorded an undo step");
+    s.execute("effect.setParams", &json!({"index": 0, "params": {"blackVisible": false}})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+}
+
+#[test]
+fn halftone_inks_refuse_bad_values_and_all_four_hidden() {
+    let mut hidden = json!({"mode": "cmyk", "cyanVisible": false, "magentaVisible": false, "yellowVisible": false, "blackVisible": false});
+    for bad in
+        [hidden.clone(), json!({"cyanAngle": "10"}), json!({"magentaVisible": 1}), json!({"blackAngle": null}), json!({"yellowVisible": "false"})]
+    {
+        let mut s = session();
+        red_rect(&mut s);
+        let before = s.doc().unwrap().doc.clone();
+        assert!(matches!(s.execute("object.vectorHalftone", &bad), Err(EngineError::BadParams { .. })), "{bad}");
+        assert!(s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": bad})).is_err(), "{bad}");
+        assert_eq!(s.doc().unwrap().doc, before, "{bad} changed the document");
+    }
+    // A CMYK edit cannot hide the last visible ink.
+    let mut s = session();
+    let id = red_rect(&mut s);
+    let three = json!({"mode": "CmYk", "cyanVisible": false, "magentaVisible": false, "yellowVisible": false});
+    s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": three})).unwrap();
+    let applied = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let err = s.execute("effect.setParams", &json!({"index": 0, "params": {"blackVisible": false}})).unwrap_err();
+    assert!(matches!(err, EngineError::BadParams { .. }), "{err}");
+    assert_eq!(s.doc().unwrap().doc, applied, "the refused edit changed the effect");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo, "the refused edit recorded an undo step");
+    // Showing another ink in the same edit lets black be hidden.
+    s.execute("effect.setParams", &json!({"index": 0, "params": {"blackVisible": false, "magentaVisible": true}})).unwrap();
+    let inks = vectorcraft_render::effects::addons::halftone::Halftone::of(&node(&s, id)).unwrap().inks;
+    assert_eq!(inks.map(|i| i.visible), [false, true, false, false]);
+
+    // Mono screens read no inks, so all four may be hidden; switching such an effect to CMYK is refused.
+    hidden["mode"] = json!("mono");
+    let mut mono = session();
+    red_rect(&mut mono);
+    mono.execute("object.vectorHalftone", &hidden).unwrap();
+    red_rect(&mut mono);
+    mono.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": hidden})).unwrap();
+
+    s.execute("effect.setParams", &json!({"index": 0, "params": hidden})).unwrap();
+    let mono_effect = vectorcraft_render::effects::addons::halftone::Halftone::of(&node(&s, id)).unwrap();
+    assert!(mono_effect.mono && mono_effect.inks.iter().all(|ink| !ink.visible));
+    let before = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let err = s.execute("effect.setParams", &json!({"index": 0, "params": {"mode": "CmYk"}})).unwrap_err();
+    assert!(matches!(err, EngineError::BadParams { .. }), "{err}");
+    assert!(err.to_string().contains("at least one of cyanVisible"), "{err}");
+    assert_eq!(s.doc().unwrap().doc, before, "the refused mode change changed the effect");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo, "the refused mode change recorded an undo step");
+}
