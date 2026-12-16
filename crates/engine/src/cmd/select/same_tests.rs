@@ -353,6 +353,49 @@ fn reselect_source_puts_the_saved_row_back_only_on_the_saved_reference() {
 }
 
 #[test]
+fn reselect_source_drops_the_saved_row_when_another_object_now_shows_the_stack() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 800, "height": 600}));
+    let blue = rect(&mut s, 10.0, 10.0, "#0000ff");
+    let reference = rect(&mut s, 30.0, 10.0, "#ff0000");
+    rect(&mut s, 50.0, 10.0, "#ff0000");
+    sel(&mut s, &[reference]);
+    run(&mut s, "appearance.setActiveItem", json!({"index": 0}));
+    run(&mut s, "select.same.appearanceAttribute", json!({}));
+    let last = s.doc().unwrap().last_selection_cmd.clone().unwrap();
+    assert!(last.appearance_item.is_some(), "the red fill row is saved");
+
+    // The compound path takes the blue path's stack, which has a fill and a stroke in the same order.
+    sel(&mut s, &[blue, reference]);
+    run(&mut s, "object.compoundPath.make", json!({}));
+    run(&mut s, "select.none", json!({}));
+    assert!(super::restore_reselect_source(&mut s, &last).unwrap());
+    assert_eq!(s.appearance_item(), None, "the compound's blue fill is not the saved red fill row");
+}
+
+#[test]
+fn reselect_source_reads_a_type_path_row_from_the_type_path_stack() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 800, "height": 600}));
+    let frame = id(&run(&mut s, "text.create", json!({"x": 20, "y": 20, "size": 12, "area": {"width": 160, "height": 120}, "text": "Hi"})));
+    run(&mut s, "select.typePath", json!({"ids": [frame.0]}));
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+    run(&mut s, "paint.setStroke", json!({"color": "#0000ff"}));
+    run(&mut s, "appearance.setActiveItem", json!({"index": 1}));
+    run(&mut s, "select.same.appearanceAttribute", json!({}));
+    let last = s.doc().unwrap().last_selection_cmd.clone().unwrap();
+    assert!(last.type_paths);
+    assert!(last.appearance_item.is_some(), "the type path's stroke row is saved");
+
+    // Edit the text object's own stack; the type path's stack keeps its fill and stroke.
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "appearance.removeItem", json!({"ids": [frame.0], "index": 0}));
+    assert!(super::restore_reselect_source(&mut s, &last).unwrap());
+    assert!(s.doc().unwrap().selection.is_type_paths());
+    assert_eq!(s.appearance_item(), Some(1), "the saved type path stroke row is active again");
+}
+
+#[test]
 fn reselect_source_restores_a_type_path_and_a_targeted_layer() {
     let mut s = Session::new();
     run(&mut s, "file.new", json!({"width": 800, "height": 600}));

@@ -575,16 +575,18 @@ fn restore_reselect_source(s: &mut Session, last: &LastSelectionCommand) -> Resu
     // The saved row goes back only on the object the command takes its reference from again: the
     // equal row wherever the stack holds it now, else the row at the saved place while the stack
     // still holds the same fills and strokes in the same order (rows edited in place). A row that
-    // moved into the place of a deleted one is not the saved row.
+    // moved into the place of a deleted one is not the saved row, and neither is a row of another
+    // object's stack (a path that became a compound path's member shows the compound's).
     let refn = same_reference(st, &last.command).ok().map(|(n, _)| n);
-    if let Some((index, saved)) = &last.appearance_item
+    if let Some((index, owner, saved)) = &last.appearance_item
         && let Some(row) = saved.get(*index)
-        && let Some(refn) = refn.filter(|n| Some(n.id) == last.reference)
+        && refn.is_some_and(|n| Some(n.id) == last.reference)
         && sel.target == last.target
         && sel.is_type_paths() == last.type_paths
         && last.target.as_ref().or(last.objects.first()) == sel.subjects().first()
+        && let Some((now_owner, rows)) = indexed_rows(s)
+        && now_owner == *owner
     {
-        let rows = &refn.appearance.items;
         let edited_in_place = || rows.len() == saved.len() && rows.iter().zip(saved).all(|(now, was)| now.is_fill() == was.is_fill());
         let at = match rows.get(*index) {
             Some(r) if r == row => Some(*index),
@@ -1538,13 +1540,28 @@ pub(super) fn select_and_remember(s: &mut Session, cmd: &str, p: &Value, ids: Ve
         target: sel.target,
         type_paths: sel.is_type_paths(),
         reference: refn.map(|n| n.id),
-        // Select Same reads the active row as an index into the reference object's stack.
-        // Save that index with the whole stack.
-        appearance_item: s.appearance_item().and_then(|i| refn.filter(|n| i < n.appearance.items.len()).map(|n| (i, n.appearance.items.clone()))),
+        // Save the active row's index with the object whose stack it indexes and the whole stack.
+        appearance_item: s
+            .appearance_item()
+            .and_then(|i| refn.and(indexed_rows(s)).filter(|(_, rows)| i < rows.len()).map(|(owner, rows)| (i, owner, rows.to_vec()))),
     };
     s.select(|_, sel| sel.set(ids))?;
     s.doc_mut()?.last_selection_cmd = Some(last);
     Ok(())
+}
+
+/// The stack the active Appearance row indexes ([`Session::appearance_item`]): the stack the panel
+/// lists for the first subject, or that type path's own stack while type paths are selected, with
+/// the object that holds it.
+fn indexed_rows(s: &Session) -> Option<(NodeId, &[vectorcraft_doc::AppearanceItem])> {
+    let type_paths = s.active()?.selection.is_type_paths();
+    let n = s.first_appearance_subject()?;
+    let rows = match &n.kind {
+        NodeKind::Text(t) if type_paths => &t.type_path_paint.as_deref()?.items,
+        _ if type_paths => return None,
+        _ => &n.appearance.items,
+    };
+    Some((n.id, rows))
 }
 
 /// The objects [`walk_selectable`] visits that `f` accepts, in paint order, not looking inside

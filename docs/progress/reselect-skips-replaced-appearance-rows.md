@@ -1,1 +1,1 @@
-Select › Reselect skips rows that moved into a deleted row's place and restores saved type paths as type objects when they can no longer be type paths.
+Select › Reselect skips rows that moved into a deleted row's place or that belong to another object's stack, reads a selected type path's row from the type path's own stack, and restores saved type paths as type objects when they can no longer be type paths.
