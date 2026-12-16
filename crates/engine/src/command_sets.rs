@@ -86,6 +86,10 @@ const REPLAY_ONLY: [(&str, &str); 43] = [
     ("artboard.move", "matchedArt"),
 ];
 
+pub(crate) fn svg_source_unchanged(id: &str, result: &Value) -> bool {
+    id == "document.editSvgSource" && result.get("changed").and_then(Value::as_u64) == Some(0)
+}
+
 /// `p`, the params of command `id`, without its [`REPLAY_ONLY`] values (a batch: its steps').
 pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
     let strip = |id: &str, p: &mut Value| {

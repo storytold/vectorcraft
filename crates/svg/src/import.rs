@@ -21,6 +21,7 @@ use text::TextSlots;
 
 pub use depth::MAX_ELEMENT_DEPTH;
 pub(crate) use depth::xml_too_deep;
+pub(crate) use files::percent_decoded;
 pub use files::{MAX_DATA_URL_BYTES, MAX_NESTED_SVG_IMAGES, MAX_NESTED_SVG_READS, MAX_NESTED_SVG_TEXT};
 pub(crate) use fx::BLEND;
 
@@ -38,6 +39,7 @@ mod importer;
 mod layers;
 mod prepass;
 
+pub(crate) use convert::MADE_UP_ID;
 pub(super) use convert::href;
 use convert::{aff, made_up, mask_flags, midpoint_stops, only_clips};
 pub(super) use importer::PT_PER_IN;

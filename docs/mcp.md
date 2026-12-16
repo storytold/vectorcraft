@@ -21734,8 +21734,9 @@ Swatch choice lists the document's global and spot swatches.
 ### SVG Source
 
 Window › SVG Source shows the active document as SVG. Edits to an object's `id`, `class`, or the `d` attribute of
-an ordinary path that shows its native geometry update the canvas after a brief pause. Saving applies a pending
-valid draft first. If the draft cannot be applied, the save warns that it used the last valid artwork.
+an ordinary path that shows its native geometry update the canvas after a brief pause. Restoring the draft to
+the original source cancels its pending edit and clears its error. Saving applies a pending valid draft first.
+If the draft cannot be applied, the save warns that it used the last valid artwork.
 During Actions recording, if applying the draft leaves too little room to record the save, `document.save` returns
 a recording limit error and leaves the applied draft in the document.
 Closing a document with an unsaved draft prompts you first, and choosing Save keeps the document open if the draft cannot be applied.
@@ -21749,17 +21750,26 @@ source and applies supported changes in one undo step. Use the `data-vc-source-n
 editor can identify the original objects. Every draft must carry the current drawing's `identity`. To submit an
 older revision, also include the original source as `baseSource`. It must exactly match the current projection. New IDs can be up to
 256 bytes and start with an ASCII letter or underscore. The remaining characters can be ASCII letters, digits,
-underscores, hyphens, or periods. Existing IDs outside these limits can still appear in the editor.
+underscores, hyphens, or periods. VectorCraft reserves the `vectorcraft-id-` prefix for SVG import. An ID edit
+fails if it would break a same-document fragment link. A Layer Names export preserves explicit IDs that look
+like Unique export IDs when reopened. Existing IDs outside these limits can still appear in the editor.
+A draft can assign up to 128 classes per object, each up to 256 bytes. SVG import keeps up to 128 distinct
+classes per element.
 
 Edit `d` on an ordinary path with no object-level effects that carries `data-vc-source-node`, or on its child
 marked `data-vc-source-path="true"` when an appearance such as Multiply, stacked fills, or blended strokes needs
 a group. The marked path updates the geometry of the whole object. Use the canvas for paths with object-level
 effects such as Gaussian Blur, or when there is no marked path, such as artwork drawn only with conic-gradient
-wedges or images. The draft and the resulting SVG source can each be up to 1 MiB.
-Actions record the object edits and replay them on the original objects in their original open drawing.
+wedges or images. SVG Source does not mark synthetic text outlines as editable paths. The draft and the
+resulting SVG source can each be up to 1 MiB.
+Actions record SVG Source edits only when the document changes. They replay the edits on the original objects
+in their original open drawing.
+Send `{recorded}` by itself when submitting a recorded edit.
 The current and resulting SVG projections must each fit within 1 MiB during replay. Formatting added when rebuilding
-the draft does not count toward that limit. An Action reapplies the submitted path geometry and leaves the art
-unchanged if a resulting path differs from the recording at SVG Source's seven-decimal precision.
+the draft does not count toward that limit. Replay reapplies the submitted path geometry even if pixel alignment
+restored the original outline of the edited object while Global Edit moved a matching object. Replay returns an
+error and leaves the art unchanged if an edited path or a path changed by Global Edit in the recording differs
+from the recorded result at SVG Source's seven-decimal precision.
 During Global Edit, path changes can propagate to matching objects before pixel alignment.
 The command refuses a draft or Action if propagation would overwrite an explicit path edit. It allows coordinate
 differences of up to half a unit in the seventh decimal place. The command checks drafts before pixel alignment.

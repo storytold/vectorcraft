@@ -132,7 +132,7 @@ impl Importer {
     /// Store custom IDs independently of the Layers name. IDs generated from that name
     /// should continue to follow renames.
     pub(super) fn keep_imported_id(id: &str, label: Option<&Label>, node: &mut Node) {
-        let Some(label) = label.filter(|label| label.from_data_name) else { return };
+        let Some(label) = label.filter(|label| label.explicit_id || label.from_data_name) else { return };
         if made_up(id) || !crate::source::valid_id(id) {
             return;
         }
@@ -145,7 +145,7 @@ impl Importer {
                 })
         };
         let generated = matches_name(id) || (label.has_unsuffixed_id && id.rsplit_once('-').is_some_and(|(stem, _)| matches_name(stem)));
-        if !generated {
+        if label.explicit_id || !generated {
             node.edit_attrs(|attrs| attrs.svg_id = Some(id.to_owned()));
         }
     }

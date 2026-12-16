@@ -9,6 +9,7 @@ use craft_svg::tree::usvg::roxmltree::{Document, Node, ParsingOptions};
 use serde::{Deserialize, Serialize};
 use vectorcraft_doc::{Document as NativeDocument, MAX_COORD, NodeId, SvgSourceId};
 
+pub use crate::export::source_path_data;
 use crate::export::{object_id_name, sanitize_id};
 use crate::{ExportOptions, ImageMode};
 
@@ -16,6 +17,8 @@ pub const MAX_BYTES: usize = 1024 * 1024;
 pub const DECIMALS: u8 = 7;
 const KEY: &str = "data-vc-source-node";
 pub(crate) const PATH_KEY: &str = "data-vc-source-path";
+pub(crate) const MAX_CLASSES: usize = 128;
+const MAX_CLASS_BYTES: usize = 256;
 const MAX_PATH_ELEMENTS: usize = 60_000;
 
 pub struct SourceEdit {
@@ -281,9 +284,12 @@ fn compare_draft(old: Document<'_>, new: Document<'_>, draft: &str) -> Result<So
         if id.as_ref().is_some_and(|id| !id.is_empty() && !valid_id(id)) {
             return Err("Use an SVG ID beginning with a letter or underscore, with letters, numbers, periods, hyphens or underscores".into());
         }
+        if id.as_ref().is_some_and(|id| id.starts_with(crate::import::MADE_UP_ID)) {
+            return Err(format!("SVG IDs starting with {} are reserved for SVG import", crate::import::MADE_UP_ID));
+        }
         let class = edit_key.and_then(|_| different("class")).map(|classes| classes.split_ascii_whitespace().map(str::to_owned).collect::<Vec<_>>());
-        if class.as_ref().is_some_and(|classes| classes.len() > 128 || classes.iter().any(|c| c.len() > 256)) {
-            return Err("SVG Source supports up to 128 classes per object, each up to 256 bytes".into());
+        if class.as_ref().is_some_and(|classes| classes.len() > MAX_CLASSES || classes.iter().any(|c| c.len() > MAX_CLASS_BYTES)) {
+            return Err(format!("SVG Source supports up to {MAX_CLASSES} classes per object, each up to {MAX_CLASS_BYTES} bytes"));
         }
         if class.as_ref().is_some_and(|classes| classes.iter().any(|class| !valid_class_token(class))) {
             return Err("SVG Source classes must use characters that SVG export can preserve".into());
@@ -374,7 +380,8 @@ pub fn replay_draft(source: &str, patches: &[SourcePatch]) -> Result<String, Str
             }
             let current = element.attribute_node(name);
             let value = current.map(|attr| attr.value());
-            if attribute.same_projected_value(value, patch.after.as_deref()) {
+            let needs_submitted_path = patch.submitted_path.is_some() && patch.after == patch.before;
+            if attribute.same_projected_value(value, patch.after.as_deref()) && !needs_submitted_path {
                 continue;
             }
             if !attribute.same_projected_value(value, patch.before.as_deref()) {
@@ -418,8 +425,18 @@ pub fn retain_ids(doc: &mut NativeDocument, ids: &HashMap<NodeId, Option<String>
     if let Some(id) = previous.iter().filter_map(|(node, id)| (!ids.contains_key(node) && projected.contains(id.as_str())).then_some(id)).min() {
         return Err(format!("SVG ID is already assigned to an object outside SVG Source: {id}"));
     }
+    let changed_ids: HashSet<_> =
+        ids.iter().filter_map(|(node, id)| previous.get(node).filter(|old| id.as_ref() != Some(*old)).map(String::as_str)).collect();
     let mut retained = Vec::with_capacity(previous.len());
+    let mut breaks_link = false;
     doc.walk(|node| {
+        if !breaks_link
+            && !changed_ids.is_empty()
+            && let Some(fragment) = node.url().and_then(|url| url.trim_ascii().strip_prefix('#'))
+        {
+            breaks_link =
+                changed_ids.contains(fragment) || (fragment.contains('%') && changed_ids.contains(crate::import::percent_decoded(fragment).as_str()));
+        }
         let Some(base) = object_id_name(node, true).map(sanitize_id) else { return };
         let id = match ids.get(&node.id) {
             Some(id) => id.as_deref(),
@@ -429,6 +446,9 @@ pub fn retain_ids(doc: &mut NativeDocument, ids: &HashMap<NodeId, Option<String>
             retained.push(SvgSourceId { node: node.id, id: id.to_owned(), base });
         }
     });
+    if breaks_link {
+        return Err("Changing this SVG ID would break a link to an object in this drawing".into());
+    }
     doc.retain_svg_source_ids(retained);
     Ok(())
 }
@@ -536,6 +556,18 @@ mod tests {
         assert!(changes(SOURCE, &next.replace("node=\"42\"", "node=\"43\"")).is_err());
         assert!(changes(SOURCE, &next.replace("L20 15", "Lbad")).is_err());
         assert!(changes(SOURCE, &next.replace("id=\"icon\"", "id=\"icon\" opacity=\"0.5\"")).is_err());
+    }
+
+    #[test]
+    fn source_rejects_reserved_import_ids() {
+        let reserved = SOURCE.replace("id=\"mark\"", "id=\"vectorcraft-id-12\"");
+        let Err(error) = changes(SOURCE, &reserved) else { panic!("expected a reserved ID error") };
+        assert!(error.contains("reserved for SVG import"), "{error}");
+
+        let draft = SOURCE.replace("id=\"mark\"", "id=\"brand-12\"");
+        let edits = changes(SOURCE, &draft).unwrap();
+        assert_eq!(edits[0].id.as_deref(), Some("brand-12"));
+        assert!(changes(&reserved, &reserved.replace("L10 10", "L20 20")).is_ok());
     }
 
     #[test]

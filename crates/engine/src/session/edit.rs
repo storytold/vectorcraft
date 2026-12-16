@@ -15,13 +15,13 @@ use vectorcraft_doc::{Node, NodeId};
 
 pub(crate) enum EditValidation<'a> {
     /// Check an outline replacement before Global Edit applies it and snaps the result.
-    GlobalEditOutline {
-        peer: &'a Node,
-        replacement: &'a Node,
-    },
+    GlobalEditOutline { peer: &'a Node, replacement: &'a Node },
     BeforeCommit {
+        before: &'a Document,
         doc: &'a Document,
+        global_edit_peers: &'a [NodeId],
         refresh_explicit: &'a dyn Fn(Arc<Document>, Selection) -> Result<Arc<Document>>,
+        commit: &'a mut bool,
     },
 }
 
@@ -465,6 +465,7 @@ impl Session {
         // The Global Edit members the edit reached besides the selection.
         let mut spread = Propagation::default();
         let mut snapped = false;
+        let mut commit = true;
         let edited = f(Arc::make_mut(&mut st.doc), &mut st.selection);
         let result = edited.and_then(|v| {
             let doc = Arc::make_mut(&mut st.doc);
@@ -490,16 +491,26 @@ impl Session {
                 return Err(EngineError::Other("result would exceed the canvas (coordinates out of range)".into()));
             }
             validate(EditValidation::BeforeCommit {
+                before: &before,
                 doc: &st.doc,
+                global_edit_peers: &spread.edited,
                 refresh_explicit: &|mut doc, mut selection| {
                     refresh_after_edit(&before, &before_sel, &mut doc, &mut selection, st.inline_resolved.as_ref())?;
                     Ok(doc)
                 },
+                commit: &mut commit,
             })?;
-            st.inline_resolved = resolved;
+            if commit {
+                st.inline_resolved = resolved;
+            }
             Ok(v)
         });
         let r = match result {
+            Ok(v) if !commit => {
+                st.doc = before;
+                st.selection = before_sel;
+                Ok(v)
+            }
             Ok(v) => {
                 st.selection.prune(&st.doc);
                 // An edit that selects what it unlocks, shows or pastes leaves locked guides out,
@@ -1375,8 +1386,8 @@ impl Session {
             it.used_defaults_only |= ran_defaults_only;
             // A failed preview leaves the document at the snapshot, so nothing is left to commit
             // (not even an earlier successful preview, which the reset above already undid).
-            it.preview = r.is_ok().then(|| (cmd.to_string(), params));
-            it.preview_warn_on_snap = r.is_ok() && warn_on_snap;
+            it.preview = r.as_ref().ok().filter(|result| !crate::command_sets::svg_source_unchanged(cmd, result)).map(|_| (cmd.to_string(), params));
+            it.preview_warn_on_snap = it.preview.is_some() && warn_on_snap;
             it.preview_queued = false;
             it.preview_commands.clear();
             if r.is_err() {

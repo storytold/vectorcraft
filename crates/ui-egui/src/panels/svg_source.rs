@@ -159,7 +159,10 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         .show(ui);
     if let Some(text) = field.events.landed().filter(|text| **text != editor.draft) {
         editor.draft.clone_from(text);
-        editor.try_at = Some(now + 0.3);
+        editor.try_at = (editor.draft != editor.source).then_some(now + 0.3);
+        if editor.try_at.is_none() {
+            editor.error = None;
+        }
     }
     if let Some(try_at) = editor.try_at {
         if now >= try_at {
@@ -263,6 +266,38 @@ mod tests {
         assert_eq!(panel.value_role(SOURCE, INPUT).as_deref(), Some(invalid.as_str()));
         let source = panel.app().run("document.svgSource", json!({})).unwrap();
         assert_eq!(source["source"].as_str().unwrap(), other);
+    }
+
+    #[test]
+    fn restoring_base_svg_source_cancels_the_pending_edit_and_clears_its_error() {
+        const SOURCE: &str = "SVG Source";
+        const INPUT: Role = Role::MULTILINE_TEXT_INPUT;
+        let mut session = Session::new();
+        session.add_document(vectorcraft_doc::Document::new(100.0, 100.0), None);
+        let mut panel = Panel::new(VectorcraftApp::new(session, Default::default()), show);
+        panel.room(egui::vec2(400.0, 360.0)).frame();
+        let original = panel.value_role(SOURCE, INPUT).unwrap();
+        let journal = panel.app().session.journal.len();
+
+        panel.click_role(SOURCE, INPUT);
+        panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+        panel.type_text(&format!("{original}<unfinished"));
+        panel.advance(0.4);
+        panel.frame();
+        assert!(panel.app().ui.svg_source_editor.current.error.is_some());
+
+        panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+        panel.type_text(&format!("{original}<!-- pending -->"));
+        assert!(panel.app().ui.svg_source_editor.current.try_at.is_some());
+        panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+        panel.type_text(&original);
+        {
+            let editor = &panel.app().ui.svg_source_editor.current;
+            assert!(editor.try_at.is_none() && editor.error.is_none());
+        }
+        panel.advance(0.4);
+        panel.frame();
+        assert_eq!(panel.app().session.journal.len(), journal);
     }
 
     #[test]

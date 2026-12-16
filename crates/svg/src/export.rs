@@ -48,7 +48,8 @@ pub enum ImageSource<'a> {
 /// A callback receiving the drawing document, image key and emitted source.
 pub type ImageSourceObserver<'a> = dyn Fn(&Document, &str, ImageSource<'_>) + 'a;
 
-pub(crate) fn source_path_data(path: &PathData) -> String {
+/// Format native path data at SVG Source precision.
+pub fn source_path_data(path: &PathData) -> String {
     Writer::write_path_data(path, Affine::IDENTITY, crate::source::DECIMALS)
 }
 

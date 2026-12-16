@@ -326,6 +326,7 @@ impl Writer<'_> {
     fn editable_geometry(&self, n: &Node, tag: &str, items: &[&AppearanceItem], bounds: Option<Rect>) -> (bool, bool) {
         let editable = self.opts.editor_markers
             && !self.anonymous
+            && !self.suppress_identity
             && tag == "path"
             && n.appearance.effects.is_empty()
             && matches!(&n.kind, NodeKind::Path { live: None, guide: false, clipping: false, .. });

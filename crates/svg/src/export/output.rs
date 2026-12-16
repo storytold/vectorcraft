@@ -245,6 +245,13 @@ impl Writer<'_> {
                 self.warn("Object names containing invalid XML characters were left out of SVG name attributes");
             }
         }
+        if !self.opts.editor_markers
+            && self.opts.object_ids == ObjectIds::LayerNames
+            && self.names.contains_key(&n.id)
+            && n.extras().attrs.as_deref().and_then(|attrs| attrs.svg_id.as_deref()).is_some_and(|id| !id.is_empty())
+        {
+            let _ = write!(out, " {}=\"true\"", crate::EXPLICIT_ID);
+        }
         // Preserve sublayer identity independently of object data attributes.
         if !out.is_empty() && n.is_layer() && self.layer_nest > 1 {
             out.push_str(&format!(" {}=\"sublayer\"", crate::import::SUBLAYER));

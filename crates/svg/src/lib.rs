@@ -112,6 +112,8 @@ mod import;
 mod path_data;
 pub mod source;
 
+const EXPLICIT_ID: &str = "data-vc-explicit-id";
+
 pub use css::{CssOptions, CssRule, CssSheet, CssUnits, css_rules};
 pub use path_data::parse_svg_path;
 

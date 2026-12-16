@@ -151,11 +151,11 @@ fn run_steps(
     label: &str,
     artboard: Option<u64>,
     require_save_path: bool,
-    cmds: &mut [Value],
+    cmds: &mut Vec<Value>,
     grouped: &mut Vec<(Vec<u64>, Option<usize>)>,
 ) -> Result<Vec<Value>> {
     let mut results = Vec::with_capacity(cmds.len());
-    for c in cmds {
+    for mut c in std::mem::take(cmds) {
         let id = c.get("command").and_then(Value::as_str).unwrap_or("").to_string();
         if id == "command.batch" {
             return Err(bad("command.batch", "batches cannot nest"));
@@ -209,7 +209,7 @@ fn run_steps(
         let start = s.active().map(|d| d.uid);
         let held: Vec<(u64, Arc<Document>)> = s.docs.iter().filter(|st| st.undo_group.is_some()).map(|st| (st.uid, st.doc.clone())).collect();
         let step_error = |reason: &str| EngineError::Other(format!("batch step {} (`{id}`) failed: {reason}", results.len()));
-        let (no_files, step_require_save_path) = execution_options(c)?;
+        let (no_files, step_require_save_path) = execution_options(&c)?;
         let standalone_paints = c.get("standalonePaints").and_then(Value::as_bool) == Some(true);
         if standalone_paints {
             // Like a top-level command, this step starts without the preceding command's
@@ -233,6 +233,11 @@ fn run_steps(
         if s.previewing && s.active().map(|d| d.uid) != start {
             return Err(bad("command.batch", "a batch preview cannot switch documents"));
         }
+        let unchanged_svg_source = crate::command_sets::svg_source_unchanged(&id, &v);
+        results.push(v);
+        if unchanged_svg_source {
+            continue;
+        }
         grouped.push(step_groups(s, &id, start, &held));
         // The step's journal entry records what it took from the preferences or the clock (a
         // save's date, a new document's), as a command of its own would, and the artboard defaults
@@ -243,7 +248,7 @@ fn run_steps(
         {
             c.insert("params".into(), noted);
         }
-        results.push(v);
+        cmds.push(c);
     }
     Ok(results)
 }
