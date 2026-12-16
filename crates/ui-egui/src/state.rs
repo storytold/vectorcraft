@@ -715,6 +715,14 @@ pub struct UiState {
     /// The toolbars made with New Toolbar, in the order they were made.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom_toolbars: Vec<CustomToolbar>,
+    /// The Properties panel's Quick Actions as the user arranged them, by kind of selection
+    /// ([`crate::panels::properties::quick_actions`]): a kind that is not listed shows the default ones.
+    #[serde(
+        default,
+        skip_serializing_if = "std::collections::BTreeMap::is_empty",
+        deserialize_with = "crate::panels::properties::quick_actions::deserialize"
+    )]
+    pub quick_actions: std::collections::BTreeMap<String, Vec<String>>,
     /// The toolbar made with New Toolbar that the open All Tools drawer edits (none: the Tools
     /// panel's toolbar).
     #[serde(skip)]
@@ -1673,6 +1681,7 @@ impl Default for UiState {
             toolbar_show: ToolbarShow::default(),
             tools_drawer: false,
             custom_toolbars: vec![],
+            quick_actions: Default::default(),
             drawer_toolbar: None,
             docking_hidden_groups: Vec::new(),
             status_bar: true,

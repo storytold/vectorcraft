@@ -227,6 +227,10 @@ fn parse_color(code: &str) -> Option<[u8; 3]> {
 }
 
 fn rules(text: &str) -> Result<Vec<(&str, &str)>, String> {
+    parse_rules(text, false)
+}
+
+fn parse_rules(text: &str, allow_incomplete: bool) -> Result<Vec<(&str, &str)>, String> {
     if text.len() > 4096 {
         return Err("Use at most 4,096 bytes per feature field.".into());
     }
@@ -240,6 +244,7 @@ fn rules(text: &str) -> Result<Vec<(&str, &str)>, String> {
                 .filter(|(a, b)| !a.is_empty() && !b.is_empty() && !b.contains('='))
                 .ok_or_else(|| "Enter each rule as input=output and separate rules with commas.".into())
         })
+        .filter(|rule| !allow_incomplete || rule.is_ok())
         .collect()
 }
 
@@ -520,14 +525,18 @@ impl Features {
     }
 
     pub(crate) fn metric_masters(&self) -> Result<BTreeMap<char, Vec<char>>, String> {
+        self.parse_metric_masters(false)
+    }
+
+    fn parse_metric_masters(&self, allow_incomplete: bool) -> Result<BTreeMap<char, Vec<char>>, String> {
         let mut masters = BTreeMap::new();
-        for (base, heavy) in rules(&self.weight_masters)? {
+        for (base, heavy) in parse_rules(&self.weight_masters, allow_incomplete)? {
             if let (Some(base), Some(heavy)) = (one_char(base), one_char(heavy)) {
                 masters.insert(base, vec![heavy]);
             }
         }
         for text in self.intermediate_masters.values() {
-            for (base, intermediate) in rules(text)? {
+            for (base, intermediate) in parse_rules(text, allow_incomplete)? {
                 if let (Some(base), Some(intermediate)) = (one_char(base), one_char(intermediate))
                     && let Some(sources) = masters.get_mut(&base)
                 {
@@ -539,7 +548,8 @@ impl Features {
     }
 
     pub fn default_bearing(&self, letters: &Letters, ch: char) -> Result<i16, String> {
-        self.bearing_reference(letters, ch, self.metric_masters()?.remove(&ch).into_iter().flatten())
+        let masters = if self.true_type_bearings == Some(false) { None } else { self.metric_masters()?.remove(&ch) };
+        self.bearing_reference(letters, ch, masters.into_iter().flatten())
     }
 
     fn bearing_reference(&self, letters: &Letters, ch: char, masters: impl Iterator<Item = char>) -> Result<i16, String> {
@@ -559,9 +569,9 @@ impl Features {
         crate::font_design::outline(path)
     }
 
-    pub(crate) fn metric_contour_glyphs(&self) -> Result<std::collections::BTreeSet<char>, String> {
+    pub(crate) fn metric_contour_glyphs(&self, allow_incomplete: bool) -> Result<std::collections::BTreeSet<char>, String> {
         let mut preserved: std::collections::BTreeSet<_> = self.glyph_metrics.keys().copied().collect();
-        for (base, masters) in self.metric_masters()? {
+        for (base, masters) in self.parse_metric_masters(allow_incomplete)? {
             if self.glyph_metrics.contains_key(&base) || masters.iter().any(|master| self.glyph_metrics.contains_key(master)) {
                 preserved.insert(base);
                 preserved.extend(masters);
@@ -579,14 +589,20 @@ impl Features {
         }
     }
 
+    pub(crate) fn kerning_uses_true_type_outlines(&self, letters: &Letters) -> bool {
+        // Use the mapped font settings so changing the sample cannot change the measurement basis.
+        self.true_type_bearings != Some(false) && self.glyph_metrics.keys().any(|ch| letters.contains_key(ch))
+    }
+
     pub(crate) fn apply_kerning_metrics(&self, letters: &mut Letters, sample: &str) -> Result<(), String> {
         self.validate_metrics(letters)?;
         self.apply_advances(letters);
         let cff = self.true_type_bearings == Some(false);
-        if self.glyph_metrics.is_empty() && !cff {
+        if !cff && !self.kerning_uses_true_type_outlines(letters) {
             return Ok(());
         }
         let masters = if cff { BTreeMap::new() } else { self.metric_masters()? };
+        let weight_sources: std::collections::BTreeSet<_> = masters.values().flatten().copied().collect();
         let sampled: std::collections::BTreeSet<_> = sample.chars().collect();
         let mut positioned = Vec::new();
         for &ch in &sampled {
@@ -594,14 +610,16 @@ impl Features {
             let metric = self.glyph_metrics.get(&ch);
             let path = if cff {
                 Self::cff_kerning_outline(source, metric).map_err(|error| format!("{error}\n{ch}"))?
-            } else if let Some(metric) = metric {
+            } else {
                 let sources = masters.get(&ch).into_iter().flatten().copied();
-                let glyph = Self::true_type_metric_outline(letters, ch, sources)?;
-                let offset = crate::font_design::bearing_translation(&glyph, metric.left_bearing);
+                let glyph = match Self::true_type_metric_outline(letters, ch, sources) {
+                    // A master with no custom bearing can still be measured from its source path.
+                    Err(_) if metric.is_none() && !masters.contains_key(&ch) && weight_sources.contains(&ch) => continue,
+                    result => result?,
+                };
+                let offset = metric.map_or(0, |metric| crate::font_design::bearing_translation(&glyph, metric.left_bearing));
                 let glyph = crate::font_design::translate_glyph(glyph, offset)?;
                 crate::font_design::glyph_path(&glyph).ok_or("Remove stray points and collapsed contours.")?
-            } else {
-                continue;
             };
             positioned.push((ch, path));
         }
@@ -611,9 +629,8 @@ impl Features {
         }
         // Use the visible fill of the positioned outlines. For CFF, resolving before
         // rounding could snap intersections that the exported outline leaves fractional.
-        let preserved = if cff || self.glyph_metrics.is_empty() { Default::default() } else { self.metric_contour_glyphs()? };
-        for ch in sampled.iter().filter(|ch| cff || preserved.contains(*ch)) {
-            let Some((path, _)) = letters.glyphs.get_mut(ch) else { continue };
+        for ch in sampled {
+            let Some((path, _)) = letters.glyphs.get_mut(&ch) else { continue };
             let outline = craft_geom::PathData::from_bezpath(path);
             *path = craft_pathops::try_boolean_n(&[(&outline, craft_geom::FillRule::NonZero)], |inside| !inside.is_empty())
                 .map_err(|error| format!("The glyph paths could not be combined.\n{ch} {error:?}"))?
