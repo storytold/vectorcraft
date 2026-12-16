@@ -29,7 +29,7 @@ use craft::ui::runtime::focus;
 use craft::ui::runtime::overlay::CloseReason;
 use craft::ui::text::{NumberField, NumberOutput, NumberPick, StepArrows};
 use craft_geom::{Point, Rect, Vec2};
-use egui::Ui;
+use egui::{IdSalt, Ui};
 use serde_json::{Value, json};
 use vectorcraft_doc::{LiveShape, Node, NodeKind, OrientedBox};
 
@@ -37,7 +37,7 @@ use super::first_selected;
 use crate::VectorcraftApp;
 use crate::caches::PixelAligned;
 use crate::canvas::rulers::{general_lengths, general_rulers};
-use crate::edits::{EditPath, apply_edits, apply_event, apply_number, apply_number_event, end_preview};
+use crate::edits::{EditPath, apply_edits, apply_event, apply_number, apply_number_event, discard_unowned_cancel, end_preview};
 use crate::fields::stops_stepper;
 use crate::panel_docking::visible;
 use crate::panels::{Live, part_hidden, popup_view, set_part_hidden};
@@ -94,6 +94,8 @@ pub struct TransformUi {
     rotate_preview_left: Option<(u64, u64)>,
     /// The object Rotate field's running edit ([`RotateFieldTarget`]).
     rotate_edit_target: Option<RotateFieldTarget>,
+    /// The document uid and revision [`selection_target`] last worked out its target at, with that target.
+    selection_edit_target: Option<((u64, u64), IdSalt)>,
 }
 
 impl Default for TransformUi {
@@ -107,6 +109,7 @@ impl Default for TransformUi {
             gesture_boards: Vec::new(),
             rotate_preview_left: None,
             rotate_edit_target: None,
+            selection_edit_target: None,
         }
     }
 }
@@ -359,7 +362,15 @@ fn box_state(app: &VectorcraftApp, bx: &OrientedBox) -> BoxState {
 }
 
 /// The transform fields over `state` (none: every field blank and disabled) measured in the document's general unit.
-fn fields<'a>(app: &VectorcraftApp, state: Option<BoxState>, start: Rect, groups: TransformGroups, bar: bool) -> TransformFields<'a> {
+/// A change of `target` drops a value typed into a field and not yet committed.
+fn fields<'a>(
+    app: &VectorcraftApp,
+    state: Option<BoxState>,
+    start: Rect,
+    groups: TransformGroups,
+    bar: bool,
+    target: impl egui::AsIdSalt,
+) -> TransformFields<'a> {
     let rulers = general_rulers(app);
     let size = SizeUnit::length(rulers.x, rulers.y);
     let has = state.is_some();
@@ -370,8 +381,41 @@ fn fields<'a>(app: &VectorcraftApp, state: Option<BoxState>, start: Rect, groups
         .length_decimals(crate::canvas::rulers::length_decimals)
         .reference_look(ReferencePointLook::Squares)
         .groups(groups)
-        .enabled(has);
+        .enabled(has)
+        .edit_target(target);
     if bar { fields.bar() } else { fields.arrangement(FieldArrangement::PositionFirst) }
+}
+
+/// The active document's identity across content replacements: its id and its revert, history restore and rollback
+/// counters, after any of which the same node id can name another object.
+fn document_target(app: &VectorcraftApp) -> Option<(u64, u64, u64, u64)> {
+    app.session.active().map(|st| (st.uid, st.reverts, st.history_restores, st.rollbacks))
+}
+
+/// The target of X, Y, W and H includes the document, selected objects, anchors, ruler guides,
+/// the selected symbol part or Objects on Path member, and selected type paths.
+/// The cache uses the active document's ID and revision.
+fn selection_target(app: &mut VectorcraftApp) -> IdSalt {
+    let Some(st) = app.session.active() else { return IdSalt::new(None::<()>) };
+    let key = (st.uid, st.revision);
+    if let Some((k, target)) = app.ui.transform_panel.selection_edit_target
+        && k == key
+    {
+        return target;
+    }
+    let document = (st.uid, st.reverts, st.history_restores, st.rollbacks);
+    let selection = &st.selection;
+    let target = IdSalt::new(Some((
+        document,
+        selection.objects.as_slice(),
+        &selection.anchors,
+        selection.guides.as_slice(),
+        &selection.symbol_part,
+        selection.on_path_member,
+        &selection.type_paths,
+    )));
+    app.ui.transform_panel.selection_edit_target = Some((key, target));
+    target
 }
 
 /// The width and height of the box a row reports, along its own sides.
@@ -388,7 +432,8 @@ fn pick_reference(app: &mut VectorcraftApp, row: &TransformRow) {
 }
 
 /// Applies what the fields reported along `path`, one undo step per gesture: `run` gets each edit with the field it came
-/// from, how it was made and its phase. A changed link is saved first.
+/// from, how it was made and its phase. A changed link is saved first. On [`EditPath::Preview`] a cancel leaves running
+/// a preview its gesture no longer owns ([`discard_unowned_cancel`]).
 fn apply_fields(
     app: &mut VectorcraftApp,
     out: &TransformFieldsOutput,
@@ -401,6 +446,9 @@ fn apply_fields(
     let linked = app.session.prefs.constrain_proportions;
     let no_anchors = app.session.active().is_some_and(|st| st.selection.anchors.is_empty());
     for (event, source) in out.events.iter().zip(&out.sources) {
+        if path == EditPath::Preview && discard_unowned_cancel(app, event) {
+            continue;
+        }
         let source = *source;
         let entered = out.submitted.filter(|(field, _)| TransformSource::Field(*field) == source);
         let intent = Intent {
@@ -475,7 +523,8 @@ pub(crate) fn object_fields(app: &mut VectorcraftApp, ui: &mut Ui, groups: Trans
     let bx = measured.map(|readout| OrientedBox::aligned(readout.rect));
     let state = bx.as_ref().map(|b| box_state(app, b));
     let start = bx.map_or(Rect::ZERO, |b| b.rect);
-    let out = fields(app, state, start, groups, false).show(ui);
+    let target = selection_target(app);
+    let out = fields(app, state, start, groups, false, target).show(ui);
     show_bounds_quality(&out.response, measured.is_some_and(|result| result.approximate));
     apply_fields(app, &out, EditPath::Preview, set_object_bounds);
 }
@@ -492,7 +541,8 @@ pub(crate) fn object_bar_fields(app: &mut VectorcraftApp, ui: &mut Ui, groups: T
     let measured = app.selection_page_readout()?;
     let bx = OrientedBox::aligned(measured.rect);
     let state = box_state(app, &bx);
-    let out = fields(app, Some(state), bx.rect, groups, true).caption_press(LabelPress::Link).show(ui);
+    let target = selection_target(app);
+    let out = fields(app, Some(state), bx.rect, groups, true, target).caption_press(LabelPress::Link).show(ui);
     show_bounds_quality(&out.response, measured.approximate);
     apply_fields(app, &out, EditPath::Preview, set_object_bounds);
     // A click on a caption opens the Transform popover as the Transform link does, or closes it.
@@ -663,7 +713,14 @@ fn artboard_form(app: &mut VectorcraftApp, ui: &mut Ui, index: usize, r: Rect, b
     let refi = app.ui.transform_panel.reference_point;
     let mut state = BoxState::from_rect(r);
     state.pivot = craft_geom::reference_point(r, refi);
-    let out = fields(app, Some(state), r, panel_groups(), bar).show(ui);
+    let target = document_target(app).zip(app.session.active()).and_then(|(document, st)| {
+        let active = st.doc.artboards.get(index)?.id;
+        let mut recipients: Vec<u32> =
+            crate::panels::artboards::resized_with(app, index).into_iter().filter_map(|i| st.doc.artboards.get(i).map(|a| a.id)).collect();
+        recipients.sort_unstable();
+        Some((document, active, recipients))
+    });
+    let out = fields(app, Some(state), r, panel_groups(), bar, target).show(ui);
     apply_fields(app, &out, EditPath::Preview, |app, source, row, intent, live| {
         let (w, h) = sides(row);
         let p = row.state.pivot;

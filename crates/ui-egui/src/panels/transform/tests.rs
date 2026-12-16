@@ -800,6 +800,262 @@ fn a_history_restore_during_a_guide_rotate_edit_drops_the_value() {
     }
 }
 
+/// A panel's drawing function.
+type Draw = fn(&mut VectorcraftApp, &mut Ui);
+
+/// The panel's and the Control bar's X, Y, W and H drawers, by name.
+fn size_drawers() -> [(&'static str, Draw); 2] {
+    [("Transform", show), ("Control bar", bar)]
+}
+
+/// Types an expression into W, which waits for Enter or blur before it applies.
+fn type_width_draft(p: &mut Panel) {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    p.click_role("Width", Role::SPIN_BUTTON);
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text("50+10");
+}
+
+/// The width of object `id` in the active document, to a millionth of a point.
+fn width_of(p: &Panel, id: vectorcraft_doc::NodeId) -> f64 {
+    let width = p.app().session.active().unwrap().doc.bounds_of(&[id], false).unwrap().width();
+    (width * 1e6).round() / 1e6
+}
+
+/// A W value typed for one selection and not yet committed does not apply to the next one, in the panel and the
+/// Control bar: Enter after the selection changes leaves both objects as they were and adds no undo step. A value
+/// typed for the new selection applies to it, and a value typed and committed for one selection applies to it.
+#[test]
+fn a_selection_change_during_a_size_edit_drops_the_value() {
+    use egui::{Key, Modifiers};
+    use vectorcraft_doc::NodeId;
+    for (name, draw) in size_drawers() {
+        let mut app = new_app();
+        let mut rect = |x| NodeId(app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 100, "height": 50})).unwrap()["id"].as_u64().unwrap());
+        let (a, b) = (rect(0), rect(150));
+        app.run("select.set", json!({"ids": [a.0]})).unwrap();
+        let mut p = Panel::new(app, draw);
+        p.room(egui::vec2(1600.0, 400.0));
+        type_width_draft(&mut p);
+        p.app().run("select.set", json!({"ids": [b.0]})).unwrap();
+        let depth = undo_depth(&p.app());
+        p.frame();
+        p.key(Key::Enter, Modifiers::NONE);
+        assert_eq!((width_of(&p, a), width_of(&p, b)), (100.0, 100.0), "{name}: the dropped value resizes neither object");
+        assert_eq!(undo_depth(&p.app()), depth, "{name}: the dropped value adds no undo step");
+        p.type_into("Width", "110");
+        assert_eq!((width_of(&p, a), width_of(&p, b)), (100.0, 110.0), "{name}: a value typed for the new selection applies to it");
+        type_width_draft(&mut p);
+        p.frame();
+        p.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(width_of(&p, b), 60.0, "{name}: a value committed for the same selection applies");
+    }
+}
+
+/// Adding a ruler guide to the selection drops a pending X value.
+#[test]
+fn adding_a_guide_during_a_position_edit_drops_the_value() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    use vectorcraft_doc::NodeId;
+    for (name, draw) in size_drawers() {
+        let mut app = new_app();
+        let rect = app.run("shape.rectangle", json!({"x": 0, "y": 10, "width": 100, "height": 50})).unwrap();
+        let id = NodeId(rect["id"].as_u64().unwrap());
+        app.run("select.set", json!({"ids": [id.0]})).unwrap();
+        let mut p = Panel::new(app, draw);
+        p.room(egui::vec2(1600.0, 400.0));
+        let bounds = |p: &Panel| p.app().session.active().unwrap().doc.bounds_of(&[id], false).unwrap();
+        let before = bounds(&p);
+        p.click_role("X position", Role::SPIN_BUTTON);
+        p.key(Key::A, Modifiers::COMMAND);
+        p.type_text("50+10");
+        assert_eq!(bounds(&p), before, "{name}: the expression waits for Enter");
+        let guide = p.app().run("guide.add", json!({"vertical": true, "pos": 120})).unwrap();
+        p.frame();
+        p.app().run("guide.select", json!({"indexes": [guide["index"]], "toggle": true})).unwrap();
+        let depth = undo_depth(&p.app());
+        {
+            let app = p.app();
+            let selection = &app.session.active().unwrap().selection;
+            assert_eq!(selection.objects.as_slice(), &[id], "{name}: the rectangle stays selected");
+            assert_eq!(selection.guides.len(), 1, "{name}: the guide joins the selection");
+        }
+        p.frame();
+        p.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(bounds(&p), before, "{name}: the rectangle keeps its position");
+        assert_eq!(p.app().session.active().unwrap().doc.ruler_guides()[0].pos, 120.0, "{name}: the guide keeps its position");
+        assert_eq!(undo_depth(&p.app()), depth, "{name}: the dropped value adds no undo step");
+    }
+}
+
+/// Selecting the whole symbol instance drops a pending W value typed for one of its parts.
+#[test]
+fn selecting_the_whole_symbol_during_a_size_edit_drops_the_value() {
+    use egui::{Key, Modifiers};
+    use vectorcraft_doc::NodeId;
+    for (name, draw) in size_drawers() {
+        let mut app = new_app();
+        let mut rect = |x| app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 100, "height": 50})).unwrap()["id"].as_u64().unwrap();
+        let (a, b) = (rect(0), rect(150));
+        let id = app.run("symbol.new", json!({"name": "Pair", "ids": [a, b], "type": "dynamic"})).unwrap()["id"].as_u64().unwrap();
+        app.run("symbol.instance.selectPart", json!({"id": id, "path": [0]})).unwrap();
+        let mut p = Panel::new(app, draw);
+        p.room(egui::vec2(1600.0, 400.0));
+        let width = width_of(&p, NodeId(id));
+        type_width_draft(&mut p);
+        assert!(p.app().session.active().unwrap().selection.symbol_part.is_some(), "{name}: a symbol part is selected");
+        p.app().run("select.set", json!({"ids": [id]})).unwrap();
+        let depth = undo_depth(&p.app());
+        {
+            let app = p.app();
+            let selection = &app.session.active().unwrap().selection;
+            assert_eq!(selection.objects.as_slice(), &[NodeId(id)], "{name}: the instance stays selected");
+            assert!(selection.symbol_part.is_none(), "{name}: the whole instance is selected");
+        }
+        p.frame();
+        p.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(width_of(&p, NodeId(id)), width, "{name}: the instance keeps its width");
+        assert_eq!(undo_depth(&p.app()), depth, "{name}: the dropped value adds no undo step");
+    }
+}
+
+/// A W value typed in one document and not yet committed does not apply to the next document brought to the front,
+/// in the panel and the Control bar, even where that document's selection has the same size and node id.
+#[test]
+fn a_document_change_during_a_size_edit_drops_the_value() {
+    use egui::{Key, Modifiers};
+    use vectorcraft_doc::NodeId;
+    for (name, draw) in size_drawers() {
+        let mut app = new_app();
+        let rect = json!({"x": 0, "y": 10, "width": 100, "height": 50});
+        let a = NodeId(app.run("shape.rectangle", rect.clone()).unwrap()["id"].as_u64().unwrap());
+        let mut p = Panel::new(app, draw);
+        p.room(egui::vec2(1600.0, 400.0));
+        type_width_draft(&mut p);
+        p.app().run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        let b = NodeId(p.app().run("shape.rectangle", rect.clone()).unwrap()["id"].as_u64().unwrap());
+        assert_eq!(a, b, "{name}: the second document's rectangle has the first one's node id");
+        let depth = undo_depth(&p.app());
+        p.frame();
+        p.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(width_of(&p, b), 100.0, "{name}: the dropped value leaves the second document's rectangle");
+        assert_eq!(undo_depth(&p.app()), depth, "{name}: the dropped value adds no undo step");
+        p.type_into("Width", "110");
+        assert_eq!(width_of(&p, b), 110.0, "{name}: a value typed in the second document applies to it");
+    }
+}
+
+/// Dropping a pending W value whose preview ended leaves running the interaction another caller opened since.
+#[test]
+fn a_target_change_during_a_size_edit_keeps_another_preview_open() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    for (name, draw) in size_drawers() {
+        let mut app = new_app();
+        let rect = app.run("shape.rectangle", json!({"x": 0, "y": 10, "width": 100, "height": 50})).unwrap();
+        app.run("select.set", json!({"ids": [rect["id"]]})).unwrap();
+        let mut p = Panel::new(app, draw);
+        p.room(egui::vec2(1600.0, 400.0));
+        p.click_role("Width", Role::SPIN_BUTTON);
+        p.key(Key::A, Modifiers::COMMAND);
+        p.type_text("60");
+        let depth = {
+            let mut app = p.app();
+            assert!(app.session.in_interaction(), "{name}: the typed number previews");
+            app.session.cancel_interaction().unwrap();
+            app.session.begin_interaction("Rotate").unwrap();
+            app.session.preview("object.rotate", &json!({"angle": 45, "absolute": true})).unwrap();
+            let st = app.session.active_mut().unwrap();
+            st.history_restores += 1;
+            st.revision += 1;
+            undo_depth(&app)
+        };
+        p.frame();
+        assert!(p.app().session.in_interaction(), "{name}: the rotation preview stays open");
+        assert_eq!(undo_depth(&p.app()), depth, "{name}: dropping the value adds no undo step");
+    }
+}
+
+/// With the Artboard tool, a W value typed for one artboard and not yet committed does not apply to another artboard,
+/// in the panel and the Control bar, when the other artboard becomes active, a reorder puts it at the active number or
+/// the artboard selection takes it in; a value typed for that artboard applies to it.
+#[test]
+fn an_artboard_change_during_a_size_edit_drops_the_value() {
+    use egui::{Key, Modifiers};
+    let bar_artboard: Draw = |app, ui| {
+        if let Some((i, r)) = tool_artboard(app) {
+            artboard_bar_fields(app, ui, i, r);
+        }
+    };
+    // How the other artboard comes under the fields, and its number afterward.
+    let switches: [(&str, Value, usize); 2] =
+        [("tool.setOption", json!({"tool": "artboard", "values": {"active": 1}}), 1), ("artboard.reorder", json!({"index": 0, "to": 1}), 0)];
+    for (name, draw) in [("Transform", show as Draw), ("Control bar", bar_artboard)] {
+        for (cmd, params, at) in &switches {
+            let mut app = new_app();
+            app.run("artboard.new", json!({"x": 400, "y": 0, "width": 300, "height": 300})).unwrap();
+            app.run("tool.select", json!({"tool": "artboard"})).unwrap();
+            app.run("tool.setOption", json!({"tool": "artboard", "values": {"active": 0}})).unwrap();
+            let other = app.session.active().unwrap().doc.artboards[1].id;
+            let mut p = Panel::new(app, draw);
+            p.room(egui::vec2(1600.0, 400.0));
+            let width = |p: &Panel, id: u32| p.app().session.active().unwrap().doc.artboards.iter().find(|a| a.id == id).unwrap().rect.width();
+            type_width_draft(&mut p);
+            let first = p.app().session.active().unwrap().doc.artboards[0].id;
+            p.app().run(cmd, params.clone()).unwrap();
+            let active = tool_artboard(&p.app()).map(|(i, _)| i);
+            assert_eq!(active, Some(*at), "{name}, {cmd}: the active number");
+            assert_eq!(p.app().session.active().unwrap().doc.artboards[*at].id, other, "{name}, {cmd}: the other artboard is active");
+            let depth = undo_depth(&p.app());
+            p.frame();
+            p.key(Key::Enter, Modifiers::NONE);
+            assert_eq!((width(&p, first), width(&p, other)), (300.0, 300.0), "{name}, {cmd}: the dropped value resizes neither artboard");
+            assert_eq!(undo_depth(&p.app()), depth, "{name}, {cmd}: the dropped value adds no undo step");
+            p.type_into("Width", "110");
+            assert_eq!((width(&p, first), width(&p, other)), (300.0, 110.0), "{name}, {cmd}: a value typed for the active artboard applies to it");
+        }
+        // Selecting another artboard beside the active one adds it to the artboards a new size goes to.
+        let mut app = new_app();
+        app.run("artboard.new", json!({"x": 400, "y": 0, "width": 300, "height": 300})).unwrap();
+        app.run("tool.select", json!({"tool": "artboard"})).unwrap();
+        app.run("tool.setOption", json!({"tool": "artboard", "values": {"active": 0, "selected": [0]}})).unwrap();
+        let mut p = Panel::new(app, draw);
+        p.room(egui::vec2(1600.0, 400.0));
+        let widths = |p: &Panel| p.app().session.active().unwrap().doc.artboards.iter().map(|a| a.rect.width()).collect::<Vec<_>>();
+        type_width_draft(&mut p);
+        p.app().run("tool.setOption", json!({"tool": "artboard", "values": {"selected": [0, 1]}})).unwrap();
+        assert_eq!(tool_artboard(&p.app()).map(|(i, _)| i), Some(0), "{name}: the first artboard stays active");
+        let depth = undo_depth(&p.app());
+        p.frame();
+        p.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(widths(&p), [300.0, 300.0], "{name}: a wider artboard selection drops the value");
+        assert_eq!(undo_depth(&p.app()), depth, "{name}: the dropped value adds no undo step");
+        p.type_into("Width", "110");
+        assert_eq!(widths(&p), [110.0, 110.0], "{name}: a value typed for both artboards resizes both");
+        // With both artboards selected at the same Y, Y moves the active one alone: a new active artboard drops it.
+        let mut app = new_app();
+        app.run("artboard.new", json!({"x": 400, "y": 0, "width": 300, "height": 300})).unwrap();
+        app.run("tool.select", json!({"tool": "artboard"})).unwrap();
+        app.run("tool.setOption", json!({"tool": "artboard", "values": {"active": 0, "selected": [0, 1]}})).unwrap();
+        let mut p = Panel::new(app, draw);
+        p.room(egui::vec2(1600.0, 400.0));
+        let tops = |p: &Panel| p.app().session.active().unwrap().doc.artboards.iter().map(|a| a.rect.y0).collect::<Vec<_>>();
+        p.click_role("Y position", craft::ui::contract::Role::SPIN_BUTTON);
+        p.key(Key::A, Modifiers::COMMAND);
+        p.type_text("200+50");
+        p.app().run("tool.setOption", json!({"tool": "artboard", "values": {"selected": [1, 0]}})).unwrap();
+        assert_eq!(tool_artboard(&p.app()).map(|(i, _)| i), Some(1), "{name}: the second artboard is active");
+        assert_eq!(crate::panels::artboards::tool_selection(&p.app(), 2), [0, 1], "{name}: both artboards stay selected");
+        let depth = undo_depth(&p.app());
+        p.frame();
+        p.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(tops(&p), [0.0, 0.0], "{name}: a new active artboard drops the Y value");
+        assert_eq!(undo_depth(&p.app()), depth, "{name}: the dropped Y value adds no undo step");
+    }
+}
+
 /// #1824: with an anchor selected with Direct Selection the panel shows that anchor's position,
 /// and a new X moves it alone.
 #[test]
