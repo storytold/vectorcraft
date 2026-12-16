@@ -411,7 +411,7 @@ struct Ladder {
 /// Every unit a stroke can show in, with its ladder.
 static LADDERS: LazyLock<Vec<(Unit, Ladder)>> = LazyLock::new(|| {
     use Unit::*;
-    [Millimeters, Centimeters, Inches, Pixels, Picas, Points, FeetInches, Feet, Meters, Yards, Q, Ha]
+    [Millimeters, Centimeters, Inches, Pixels, Picas, Points]
         .into_iter()
         .map(|unit| {
             let stops = weight_presets(unit).to_vec();
@@ -425,9 +425,8 @@ static LADDERS: LazyLock<Vec<(Unit, Ladder)>> = LazyLock::new(|| {
 static BLANK_WEIGHT_STOPS: [f64; 2] = [0.25, 0.5];
 
 /// The weight field (Stroke panel, Control bar, Properties panel): Units > Stroke, the presets list, step arrows and
-/// scrubbing by its label, blank when mixed. A plain step stops at each preset (0.52 pt goes down to 0.5 pt, not to
-/// 0 pt); Shift or Page steps the grid by ten. The field is as wide as the widest weight its range holds in the stroke
-/// unit ("352.7778 mm"), so every weight shows whole with its unit.
+/// scrubbing by its label, blank when mixed. A plain step stops at the next distinct preset or grid point. Shift or
+/// Page steps the grid by ten. The field makes room for the widest weight in the shown unit, such as "352.7778 mm".
 // PLAN: the sheet names `NumberField<'static, f64>`; `NumberField::length` takes `Option<f64>`.
 pub(crate) fn weight_number(app: &VectorcraftApp, weight: Option<f64>, target: &EditTarget) -> NumberField<'static> {
     let field = steps_weight(app, weight, target, None).sizing(Sizing::Content);
@@ -537,7 +536,8 @@ pub(crate) fn paint_digest(paint: &impl std::fmt::Debug) -> u64 {
     sink.0.finish()
 }
 
-/// [`weight_number`] without the presets list. A plain step stops at each preset unless it already reads as that preset.
+/// [`weight_number`] without the presets list. A plain step skips a preset with the current display text. Fine steps
+/// compare the underlying point values.
 pub(crate) fn steps_weight(
     app: &VectorcraftApp,
     weight: Option<f64>,
@@ -553,7 +553,7 @@ pub(crate) fn steps_weight(
         .step_arrows(StepArrows::Leading)
         .scrub_by_label()
         .edit_target(target);
-    let step_unit = if compact_decimals.is_some() && shown == UnitKind::Points { Unit::Points } else { unit };
+    let step_unit = if shown == UnitKind::Points { Unit::Points } else { unit };
     let one_point = step_unit.from_pt(1.0);
     let compact_decimals = compact_decimals.filter(|_| weight.is_some()).map(|decimals| move |shown| decimals(shown, one_point));
     let field = match (weight, compact_decimals) {
@@ -568,10 +568,18 @@ pub(crate) fn steps_weight(
                 let shown = step_unit.from_pt(pt);
                 NumberCodec::new(Default::default(), decimals(shown)).format(&Some(shown))
             } else {
-                unit.format(pt)
+                step_unit.format(pt)
             }
         });
-        move |from: f64, direction: i32, scale: f64| step_unit.from_pt(step(if blank { stops[0] } else { step_unit.to_pt(from) }, direction, scale))
+        move |from: f64, direction: i32, scale: f64| {
+            let from = if blank { stops[0] } else { step_unit.to_pt(from) };
+            let next = if scale < 1.0 {
+                crate::fields::step_through(from, scale, f64::from(direction), stops, |a, b| (a - b).abs() <= scale * 1e-6)
+            } else {
+                step(from, direction, scale)
+            };
+            step_unit.from_pt(next)
+        }
     };
     match ladder {
         // A blank weight (the selected objects differ) steps in points from 0.25 pt, whatever the unit's ladder: up
@@ -1289,6 +1297,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_full_weight_field_fine_steps_use_the_point_grid() {
+        for (unit, start, expected) in [("inches", 720.099, 720.1), ("meters", 720.0, 720.1), ("inches", 0.55, Unit::Inches.to_pt(0.0078))] {
+            let (mut app, _) = profiled_line(None);
+            app.session.prefs.units_stroke = unit.into();
+            app.run("stroke.set", json!({"weight": start})).unwrap();
+            let mut panel = Panel::new(app, show);
+            panel.click_part("Weight", NumberField::STEP_UP, egui::Modifiers::ALT);
+            let up = current_stroke(&panel.app()).unwrap().width;
+            assert!((up - expected).abs() < 1e-9, "the nearest grid step or preset from {start} pt in {unit}: {up} pt");
+        }
+    }
+
+    #[test]
+    fn a_fallback_stroke_unit_steps_through_point_presets() {
+        let (mut app, _) = profiled_line(None);
+        app.session.prefs.units_stroke = "meters".into();
+        app.run("stroke.set", json!({"weight": 0.52})).unwrap();
+        let mut panel = Panel::new(app, show);
+        assert_eq!(panel.value("Weight").as_deref(), Some("0.52 pt"));
+        panel.click_part("Weight", NumberField::STEP_DOWN, egui::Modifiers::NONE);
+        let down = current_stroke(&panel.app()).unwrap().width;
+        assert!((down - 0.5).abs() < 1e-9, "the next point preset below 0.52 pt: {down} pt");
     }
 
     #[test]

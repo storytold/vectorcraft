@@ -978,10 +978,9 @@ fn paint_swatch(label: impl Into<Label>, paint: &Paint) -> Swatch {
     Swatch::new(label, color).face(paint_preview::rect_face(paint)).size(ControlSize::Sm)
 }
 
-/// The weight field of a stroke row, or the room it takes in a fill row: the Stroke panel's field as a small control,
-/// as the row's swatch is, without the presets list (a step still stops at each preset), so the row's label shows
-/// whole in the narrowest group. The field shows the weight to [`row_weight_decimals`], so the value and its unit
-/// fit the small field ("0.35 mm", not "0.3528 mm" cut to "0.3528 m").
+/// The small weight field of a stroke row, or the room it takes in a fill row. It uses the Stroke panel's step arrows
+/// without the presets list so the row's label fits in the narrowest group. [`row_weight_decimals`] limits the displayed
+/// decimals to leave room for the whole unit, as in "0.35 mm".
 fn row_weight(app: &VectorcraftApp, weight: Option<f64>, target: &impl egui::AsIdSalt) -> NumberField<'static> {
     let field = stroke::steps_weight(app, weight, target, Some(row_weight_decimals)).size(ControlSize::Sm);
     if app.session.stroke_unit() == vectorcraft_doc::Unit::Picas { field.sizing(craft::ui::contract::Sizing::Content) } else { field }
@@ -991,8 +990,7 @@ fn row_weight(app: &VectorcraftApp, weight: Option<f64>, target: &impl egui::AsI
 /// `one_point` is 1 pt in that unit: one from 10 on, so the widest weight ("352.8 mm") fits the field with its unit,
 /// and two below 10. It shows more where fewer would hide a change or a stroke: enough that a 1 pt step changes the
 /// shown value ("10.01 in" after "10 in"), and enough that a thin stroke does not read as zero ("0.0003 in" for
-/// 0.02 pt), up to [`ROW_WEIGHT_MOST_DECIMALS`]. The field keeps at least one decimal, so a fine step (Alt with an
-/// arrow) still moves by a tenth.
+/// 0.02 pt), up to [`ROW_WEIGHT_MOST_DECIMALS`]. Fine steps follow the tenth-point grid even when the text stays the same.
 fn row_weight_decimals(shown: f64, one_point: f64) -> usize {
     let base = if shown.abs() >= 10.0 { 1 } else { 2 };
     base.max(decimals_to_show(one_point)).max(decimals_to_show(shown)).min(ROW_WEIGHT_MOST_DECIMALS)

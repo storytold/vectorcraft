@@ -917,14 +917,12 @@ fn the_narrowest_group_shows_the_stroke_and_fill_labels_whole() {
 }
 
 /// The stroke row's weight shows two decimals below 10 and one from 10 on, in the unit the field shows, and more where
-/// those would hide a 1 pt step or show a thin stroke as zero. Only the shown text is shorter: Enter on the field leaves the weight as it
-/// is, a typed weight keeps all its digits, and Alt with Up Arrow still steps by a tenth.
+/// those would hide a 1 pt step or show a thin stroke as zero. Enter on the displayed value leaves the weight alone,
+/// a typed weight keeps all its digits, and Alt with Up Arrow still steps by a tenth.
 #[test]
 fn the_stroke_row_weight_drops_decimals_but_keeps_the_weight() {
     use craft::ui::contract::Role;
-    let stroke_width = |app: &VectorcraftApp| {
-        node(app).appearance.items.iter().find_map(|it| if let AppearanceItem::Stroke(st) = it { Some(st.width) } else { None }).expect("a stroke")
-    };
+    let stroke_width = |app: &VectorcraftApp| node(app).appearance.stroke().unwrap().width;
     let mut app = app_with_a_selected_rectangle();
     app.session.prefs.units_stroke = "millimeters".into();
     app.run("stroke.set", json!({"weight": 1.0})).unwrap();
@@ -941,11 +939,16 @@ fn the_stroke_row_weight_drops_decimals_but_keeps_the_weight() {
     let typed = stroke_width(&panel.app());
     assert!((typed - 0.3528 / 25.4 * 72.0).abs() < 1e-6, "a typed 0.3528 mm commits all its digits, not 0.35 mm: {typed} pt");
 
+    panel.type_into("Weight", "invalid");
+    assert_eq!(stroke_width(&panel.app()), typed, "invalid input preserves the precise weight");
+    panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+
     // Meters are not a weight unit the field shows, so it shows points, to the decimals of points. In inches a 1 pt
     // step from 720 pt still changes the shown value, and a hairline does not read as zero.
     for (unit, pt, shown) in [
         ("millimeters", 72.0, "25.4 mm"),
         ("millimeters", 1000.0, "352.8 mm"),
+        ("inches", 0.0, "0 in"),
         ("inches", 0.25, "0.003 in"),
         ("inches", 0.02, "0.0003 in"),
         ("inches", 720.0, "10 in"),
@@ -963,6 +966,33 @@ fn the_stroke_row_weight_drops_decimals_but_keeps_the_weight() {
     panel.click_part("Weight", NumberField::STEP_UP, egui::Modifiers::ALT);
     let stepped = stroke_width(&panel.app());
     assert!(stepped > 120.25 && stepped < 121.0, "Alt with Up Arrow steps 120.25 pt by a tenth, not a whole point: {stepped} pt");
+}
+
+#[test]
+fn fine_steps_in_inches_follow_the_tenth_point_grid() {
+    use craft::ui::contract::Role;
+
+    let mut app = app_with_a_selected_rectangle();
+    app.session.prefs.units_stroke = "inches".into();
+    app.run("stroke.set", json!({"weight": 720.0})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.room(egui::vec2(crate::panel_docking::PANEL_MIN_WIDTH, 900.0)).frame();
+    let width = |panel: &Panel| node(&panel.app()).appearance.stroke().unwrap().width;
+    assert_eq!(panel.value_role("Weight", Role::SPIN_BUTTON).as_deref(), Some("10 in"));
+
+    panel.click_part("Weight", NumberField::STEP_UP, egui::Modifiers::ALT);
+    let up = width(&panel);
+    assert!((up - 720.1).abs() < 1e-9, "Alt with the up arrow reaches the next tenth-point step: {up} pt");
+    assert_eq!(panel.value_role("Weight", Role::SPIN_BUTTON).as_deref(), Some("10 in"));
+
+    panel.click_part("Weight", NumberField::STEP_DOWN, egui::Modifiers::ALT);
+    let down = width(&panel);
+    assert!((down - 720.0).abs() < 1e-9, "Alt with the down arrow returns to the previous tenth-point step: {down} pt");
+
+    panel.app().run("stroke.set", json!({"weight": 1000.0})).unwrap();
+    panel.frame();
+    panel.click_part("Weight", NumberField::STEP_UP, egui::Modifiers::ALT);
+    assert_eq!(width(&panel), 1000.0, "a fine step cannot exceed the field's upper limit");
 }
 
 #[test]
