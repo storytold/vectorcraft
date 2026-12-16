@@ -268,6 +268,134 @@ fn reselect_keeps_a_saved_row_edited_in_place() {
 }
 
 #[test]
+fn reselect_drops_a_deleted_saved_row() {
+    let mut s = Session::new();
+    let (reference, reversed, blue) = red_and_blue_with_strokes(&mut s);
+    let green = rect(&mut s, 70.0, 10.0, "#00ff00");
+    run(&mut s, "appearance.addFill", json!({"ids": [reference.0]}));
+    run(&mut s, "appearance.setItem", json!({"ids": [reference.0], "index": 2, "color": "#00ff00"}));
+    run(&mut s, "appearance.addFill", json!({"ids": [reference.0]}));
+    run(&mut s, "appearance.setItem", json!({"ids": [reference.0], "index": 3, "color": "#0000ff"}));
+    run(&mut s, "appearance.moveItem", json!({"ids": [reference.0], "from": 1, "to": 3}));
+    sel(&mut s, &[reference]);
+    run(&mut s, "appearance.setActiveItem", json!({"index": 0}));
+    run(&mut s, "select.same.appearanceAttribute", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, [reference, reversed], "the red fill");
+
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "appearance.removeItem", json!({"ids": [reference.0], "index": 0}));
+    run(&mut s, "select.reselect", json!({}));
+    // The green fill moved into the deleted red fill's place; it is not the saved row.
+    let selected = &s.doc().unwrap().selection.objects;
+    assert!(!selected.contains(&green), "Reselect must not match the green fill that moved into the deleted row's place");
+    assert_eq!(selected.as_slice(), [reference, blue], "Reselect falls back to the topmost fill");
+}
+
+#[test]
+fn reselect_keeps_type_that_can_no_longer_have_a_type_path() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 800, "height": 600}));
+    let frame = id(&run(&mut s, "text.create", json!({"x": 20, "y": 20, "size": 12, "area": {"width": 160, "height": 120}, "text": "Hi"})));
+    run(&mut s, "select.typePath", json!({"ids": [frame.0]}));
+    run(&mut s, "select.color", json!({"fill": "#ff0000"}));
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "perspective.attach", json!({"ids": [frame.0], "plane": "left"}));
+    let node = s.doc().unwrap().doc.node(frame).unwrap();
+    assert!(matches!(node.kind, NodeKind::Text(_)) && node.extras().perspective.is_some());
+
+    run(&mut s, "select.reselect", json!({}));
+    let last = s.doc().unwrap().last_selection_cmd.as_ref().unwrap();
+    assert_eq!(last.objects, [frame], "the type object is still the reference");
+    assert!(!last.type_paths);
+}
+
+#[test]
+fn reselect_keeps_type_paths_when_only_a_hidden_one_lost_its_type_path() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 800, "height": 600}));
+    let area = json!({"width": 160, "height": 120});
+    let first = id(&run(&mut s, "text.create", json!({"x": 20, "y": 20, "size": 12, "area": area, "text": "Hi"})));
+    let second = id(&run(&mut s, "text.create", json!({"x": 220, "y": 20, "size": 12, "area": area, "text": "Hi"})));
+    run(&mut s, "select.typePath", json!({"ids": [first.0, second.0]}));
+    run(&mut s, "select.color", json!({"fill": "#ff0000"}));
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "perspective.attach", json!({"ids": [second.0], "plane": "left"}));
+    sel(&mut s, &[second]);
+    run(&mut s, "object.hide", json!({}));
+    run(&mut s, "select.none", json!({}));
+
+    run(&mut s, "select.reselect", json!({}));
+    // The hidden frame is left out before Reselect decides whether the others come back as type paths.
+    let last = s.doc().unwrap().last_selection_cmd.as_ref().unwrap();
+    assert_eq!(last.objects, [first]);
+    assert!(last.type_paths, "the visible frame still comes back as its type path");
+}
+
+#[test]
+fn reselect_source_puts_the_saved_row_back_only_on_the_saved_reference() {
+    let mut s = Session::new();
+    let (reference, reversed, _) = red_and_blue_with_strokes(&mut s);
+    sel(&mut s, &[reference, reversed]);
+    run(&mut s, "appearance.setActiveItem", json!({"index": 0}));
+    run(&mut s, "select.same.appearanceAttribute", json!({}));
+    let last = s.doc().unwrap().last_selection_cmd.clone().unwrap();
+    assert_eq!(last.reference, Some(reference));
+    assert!(last.appearance_item.is_some(), "the red fill row is saved");
+
+    sel(&mut s, &[reference]);
+    run(&mut s, "object.hide", json!({}));
+    run(&mut s, "select.none", json!({}));
+    assert!(super::restore_reselect_source(&mut s, &last).unwrap());
+    assert_eq!(s.doc().unwrap().selection.objects, [reference, reversed], "the saved objects come back");
+    // The hidden object is still the first subject, but the command now takes its reference from the
+    // other object, whose stack holds the red fill at row 1.
+    assert_eq!(s.appearance_item(), None, "no row of another object's stack becomes active");
+}
+
+#[test]
+fn reselect_source_drops_the_saved_row_when_another_object_now_shows_the_stack() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 800, "height": 600}));
+    let blue = rect(&mut s, 10.0, 10.0, "#0000ff");
+    let reference = rect(&mut s, 30.0, 10.0, "#ff0000");
+    rect(&mut s, 50.0, 10.0, "#ff0000");
+    sel(&mut s, &[reference]);
+    run(&mut s, "appearance.setActiveItem", json!({"index": 0}));
+    run(&mut s, "select.same.appearanceAttribute", json!({}));
+    let last = s.doc().unwrap().last_selection_cmd.clone().unwrap();
+    assert!(last.appearance_item.is_some(), "the red fill row is saved");
+
+    // The compound path takes the blue path's stack, which has a fill and a stroke in the same order.
+    sel(&mut s, &[blue, reference]);
+    run(&mut s, "object.compoundPath.make", json!({}));
+    run(&mut s, "select.none", json!({}));
+    assert!(super::restore_reselect_source(&mut s, &last).unwrap());
+    assert_eq!(s.appearance_item(), None, "the compound's blue fill is not the saved red fill row");
+}
+
+#[test]
+fn reselect_source_reads_a_type_path_row_from_the_type_path_stack() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 800, "height": 600}));
+    let frame = id(&run(&mut s, "text.create", json!({"x": 20, "y": 20, "size": 12, "area": {"width": 160, "height": 120}, "text": "Hi"})));
+    run(&mut s, "select.typePath", json!({"ids": [frame.0]}));
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+    run(&mut s, "paint.setStroke", json!({"color": "#0000ff"}));
+    run(&mut s, "appearance.setActiveItem", json!({"index": 1}));
+    run(&mut s, "select.same.appearanceAttribute", json!({}));
+    let last = s.doc().unwrap().last_selection_cmd.clone().unwrap();
+    assert!(last.type_paths);
+    assert!(last.appearance_item.is_some(), "the type path's stroke row is saved");
+
+    // Edit the text object's own stack; the type path's stack keeps its fill and stroke.
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "appearance.removeItem", json!({"ids": [frame.0], "index": 0}));
+    assert!(super::restore_reselect_source(&mut s, &last).unwrap());
+    assert!(s.doc().unwrap().selection.is_type_paths());
+    assert_eq!(s.appearance_item(), Some(1), "the saved type path stroke row is active again");
+}
+
+#[test]
 fn reselect_source_restores_a_type_path_and_a_targeted_layer() {
     let mut s = Session::new();
     run(&mut s, "file.new", json!({"width": 800, "height": 600}));
@@ -292,6 +420,30 @@ fn reselect_source_restores_a_type_path_and_a_targeted_layer() {
     run(&mut s, "layer.setProps", json!({"id": layer.0, "locked": true}));
     run(&mut s, "select.reselect", json!({}));
     assert_eq!(s.doc().unwrap().last_selection_cmd.as_ref().unwrap().target, None);
+}
+
+#[test]
+fn reselect_reads_a_targeted_layer_row_from_the_layer_stack() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 800, "height": 600}));
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    // Green comes first, so Select Same without the restored row falls back to its green fill.
+    let green = rect(&mut s, 30.0, 10.0, "#00ff00");
+    let red = rect(&mut s, 10.0, 10.0, "#ff0000");
+    run(&mut s, "appearance.addFill", json!({"ids": [layer.0]}));
+    run(&mut s, "appearance.setItem", json!({"ids": [layer.0], "index": 0, "color": "#ff0000"}));
+    run(&mut s, "appearance.addStroke", json!({"ids": [layer.0]}));
+    run(&mut s, "layer.target", json!({"id": layer.0}));
+    assert_eq!(s.doc().unwrap().selection.objects, [green, red], "targeting the layer selects its art");
+    run(&mut s, "appearance.setActiveItem", json!({"index": 0}));
+    run(&mut s, "select.same.appearanceAttribute", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, [red], "the layer's red fill");
+
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "appearance.moveItem", json!({"ids": [layer.0], "from": 0, "to": 1}));
+    run(&mut s, "select.reselect", json!({}));
+    // The green rectangle's row 1 is its stroke, which both rectangles have.
+    assert_eq!(s.doc().unwrap().selection.objects, [red], "Reselect matches the layer's red fill at its new place");
 }
 
 /// The walk visits the objects it visited before, in the same order and with the same objects left
