@@ -9,6 +9,132 @@ mod direct_pdf;
 pub struct SystemPrint {
     /// The paper-size lookup in flight, dropped when its worker answers or disconnects.
     papers: PaperLookup,
+    /// The settings chosen in the printer driver's own dialog with Setup… (Windows). They stay in memory for this
+    /// session, and each job printed on the printer they were chosen for carries them.
+    driver: KeptDriverSettings,
+    /// The main window, which the driver's dialog is modal to (Windows).
+    #[cfg(windows)]
+    parent: Option<isize>,
+}
+
+/// The driver settings Setup… chose, one for each printer, the newest last.
+type KeptDriverSettings = std::sync::Arc<std::sync::Mutex<Vec<craft::print::DriverSettings>>>;
+
+/// The driver settings kept in `driver`.
+fn kept(driver: &KeptDriverSettings) -> Vec<craft::print::DriverSettings> {
+    driver.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+}
+
+/// The kept settings chosen for `printer`.
+fn kept_for<'a>(kept: &'a [craft::print::DriverSettings], printer: &str) -> Option<&'a craft::print::DriverSettings> {
+    kept.iter().find(|d| d.printer() == printer)
+}
+
+/// The printer a job on `printer` goes to: `printer`, or for a job on the default printer, the printer `default`
+/// names when settings are `kept` for it, so the job and its settings name the same printer. `None`: the spooler's
+/// default.
+fn job_printer(printer: Option<&str>, kept: &[craft::print::DriverSettings], default: impl FnOnce() -> Option<String>) -> Option<String> {
+    match printer {
+        Some(printer) => Some(printer.to_string()),
+        None if kept.is_empty() => None,
+        None => default().filter(|default| kept_for(kept, default).is_some()),
+    }
+}
+
+/// Print `job` on [`job_printer`] with the `kept` settings chosen for that printer. A direct-PDF job, which does not
+/// go through the driver, keeps its printer.
+fn print_with_kept(job: &PrintJob, kept: &[craft::print::DriverSettings], default: impl FnOnce() -> Option<String>) -> Result<String, String> {
+    let kept: &[craft::print::DriverSettings] = if job.direct_pdf { &[] } else { kept };
+    let printer = job_printer(job.printer, kept, default);
+    let printer = printer.as_deref();
+    let job =
+        PrintJob { printer, title: job.title, pdf: job.pdf, copies: job.copies, collate: job.collate, paper: job.paper, direct_pdf: job.direct_pdf };
+    system::print(&job, printer.and_then(|p| kept_for(kept, p)))
+}
+
+/// The system's default printer, from its queue list.
+fn default_printer() -> Option<String> {
+    system::queues().into_iter().find(|p| p.default).map(|p| p.name)
+}
+
+/// Keep `settings` in `kept` in place of the earlier ones for their printer.
+#[cfg(any(windows, test))]
+fn keep(kept: &mut Vec<craft::print::DriverSettings>, settings: craft::print::DriverSettings) {
+    forget(kept, settings.printer());
+    kept.push(settings);
+}
+
+/// Drop the settings `kept` holds for `printer`.
+#[cfg(any(windows, test))]
+fn forget(kept: &mut Vec<craft::print::DriverSettings>, printer: &str) {
+    kept.retain(|d| d.printer() != printer);
+}
+
+impl SystemPrint {
+    /// The print service for the app's main `window`.
+    pub(crate) fn new(window: &crate::host_services::Parent) -> Self {
+        #[cfg(windows)]
+        {
+            use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+            let parent = window.as_ref().and_then(|window| match window.window_handle().ok()?.as_raw() {
+                RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+                _ => None,
+            });
+            Self { parent, ..Self::default() }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = window;
+            Self::default()
+        }
+    }
+
+    /// Setup… on Windows: the driver's own dialog for `printer` (`None` or blank: the default printer), whose
+    /// settings this session's jobs on that printer use. A name that is not an installed printer is an error. A driver
+    /// without a dialog of its own opens the printer's preferences, and once they open the settings kept for it are
+    /// dropped, so later jobs use the preferences chosen there. With no printer installed, the system's printer
+    /// settings open.
+    #[cfg(windows)]
+    fn driver_setup(&mut self, printer: Option<&str>) -> Result<(), String> {
+        use vectorcraft_ui_egui::hang_beacon::{Activity, BEACON};
+        let list = system::queues();
+        let named = printer.map(str::trim).filter(|p| !p.is_empty());
+        if let Some(name) = named
+            && !list.iter().any(|q| q.name == name)
+        {
+            return Err(format!("The printer {name} is not installed"));
+        }
+        let default = || list.iter().find(|p| p.default).or_else(|| list.first()).map(|p| p.name.clone());
+        let Some(target) = named.map(str::to_string).or_else(default) else {
+            return system::preferences(None);
+        };
+        let parent = self.parent;
+        let earlier = kept(&self.driver);
+        let chosen = {
+            // The driver's dialog waits for the user, which the hang report does not count as a stall.
+            let _waiting = BEACON.activity(Activity::Dialog);
+            choose_driver_settings(Some(target.as_str()), kept_for(&earlier, &target).cloned(), |job| {
+                craft::print::driver_settings_dialog(job, parent)
+            })
+        };
+        match chosen {
+            Ok(Some(settings)) => {
+                keep(&mut self.driver.lock().unwrap_or_else(std::sync::PoisonError::into_inner), settings);
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(e) => {
+                log::debug!("printing: the driver's settings dialog did not open: {e}");
+                let opened = system::preferences(Some(target.as_str()));
+                // Later jobs on the printer use the preferences chosen there: the settings kept for it are dropped, unless
+                // the preferences did not open either.
+                if opened.is_ok() {
+                    forget(&mut self.driver.lock().unwrap_or_else(std::sync::PoisonError::into_inner), &target);
+                }
+                opened
+            }
+        }
+    }
 }
 
 impl PrintService for SystemPrint {
@@ -16,14 +142,16 @@ impl PrintService for SystemPrint {
         system::printers()
     }
     fn print(&mut self, job: &PrintJob) -> Result<String, String> {
-        let note = system::print(job)?;
+        let note = print_with_kept(job, &kept(&self.driver), default_printer)?;
         Ok(sent(job.title, job.printer, &note))
     }
     fn shared_printers(&self) -> Option<vectorcraft_ui_egui::print::SharedPrintersFn> {
         Some(std::sync::Arc::new(system::queues))
     }
     fn shared_print(&self) -> Option<vectorcraft_ui_egui::print::SharedPrintFn> {
-        Some(std::sync::Arc::new(|job| system::print(job).map(|note| sent(job.title, job.printer, &note))))
+        // The settings as they are when the job is queued: a later Setup… does not change a job already waiting.
+        let driver = kept(&self.driver);
+        Some(std::sync::Arc::new(move |job| print_with_kept(job, &driver, default_printer).map(|note| sent(job.title, job.printer, &note))))
     }
     fn applies_paper(&self) -> bool {
         !cfg!(windows)
@@ -40,7 +168,14 @@ impl PrintService for SystemPrint {
         true
     }
     fn setup(&mut self, printer: Option<&str>) -> Result<(), String> {
-        system::setup(printer)
+        #[cfg(windows)]
+        {
+            self.driver_setup(printer)
+        }
+        #[cfg(not(windows))]
+        {
+            system::setup(printer)
+        }
     }
     fn scripts_may_print(&self) -> bool {
         true
@@ -53,6 +188,23 @@ impl PrintService for SystemPrint {
 /// Windows jobs embed every copy; CUPS queues make the copies.
 fn queue_makes_copies(windows: bool) -> bool {
     !windows
+}
+
+/// Setup…'s driver dialog for `printer` (`None`: the default printer): `dialog` shows it for a job on that printer,
+/// opening on the `kept` settings when they were chosen for it. → the settings to keep: the new ones when the user
+/// chose OK and changed them, else `kept`.
+#[cfg(any(windows, test))]
+fn choose_driver_settings(
+    printer: Option<&str>,
+    kept: Option<craft::print::DriverSettings>,
+    dialog: impl FnOnce(&mut craft::print::Job) -> Result<bool, craft::print::Error>,
+) -> Result<Option<craft::print::DriverSettings>, String> {
+    let mut job = craft::print::Job { printer: printer.map(str::to_string), driver_settings: kept.clone(), ..Default::default() };
+    match dialog(&mut job) {
+        Ok(true) => Ok(job.driver_settings),
+        Ok(false) => Ok(kept),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// A paper-size read that waits for the worker before it.
@@ -436,16 +588,19 @@ mod system {
             }
         }
     }
-    pub fn print(job: &PrintJob) -> Result<String, String> {
+    pub fn print(job: &PrintJob, driver: Option<&craft::print::DriverSettings>) -> Result<String, String> {
         if job.direct_pdf {
             return super::direct_pdf::print(job);
         }
-        craft::print::submit(job.pdf, &settings(job)).map_err(|e| e.to_string())
+        craft::print::submit(job.pdf, &settings(job, driver)).map_err(|e| e.to_string())
     }
     /// The spooler's settings for `job`. Layout, marks and color management are already in the PDF. Preserve
     /// its physical sheet size and the queue's duplex default. The queue makes the copies `job` leaves out of the
     /// PDF. The driver's paper keyword goes to CUPS as `media`, so the queue feeds the paper the job was laid out for.
-    pub(crate) fn settings(job: &PrintJob) -> craft::print::Job {
+    /// The `driver` settings Setup… chose (Windows) go with a job on the printer they were chosen for; a job on
+    /// another printer prints without them. A job on the default printer takes them, and craft-print drops them
+    /// when the default printer is not the one they were chosen for.
+    pub(crate) fn settings(job: &PrintJob, driver: Option<&craft::print::DriverSettings>) -> craft::print::Job {
         let options = job.paper.map(|paper| ("media".to_string(), paper.to_string())).into_iter().collect();
         craft::print::Job {
             printer: job.printer.map(str::to_string),
@@ -453,6 +608,7 @@ mod system {
             collate: job.collate,
             title: job.title.into(),
             options,
+            driver_settings: driver.filter(|d| job.printer.is_none_or(|p| p == d.printer())).cloned(),
             ..Default::default()
         }
     }
@@ -469,20 +625,18 @@ mod system {
             cmd
         }
     }
-    pub fn setup(printer: Option<&str>) -> Result<(), String> {
-        #[cfg(windows)]
-        {
-            let list = printers();
-            let default = list.iter().find(|p| p.default).or_else(|| list.first()).map(|p| p.name.as_str());
-            // Only an installed printer's own name reaches the command line: `printer` can come
-            // from a command or MCP, and PrintUIEntry reads options from its arguments.
-            let printer = printer.map(str::trim).filter(|p| list.iter().any(|q| q.name == *p));
-            let mut cmd = setup_command(printer, default);
-            match cmd.spawn() {
-                Ok(_) => Ok(()),
-                Err(_) => Command::new("explorer").arg("ms-settings:printers").spawn().map(|_| ()).map_err(|e| e.to_string()),
-            }
+    /// The preferences of `printer`, an installed printer's own name (`None`: the system's printer settings). Only
+    /// such a name reaches the command line: PrintUIEntry reads options from its arguments.
+    #[cfg(windows)]
+    pub fn preferences(printer: Option<&str>) -> Result<(), String> {
+        let mut cmd = setup_command(printer, None);
+        match cmd.spawn() {
+            Ok(_) => Ok(()),
+            Err(_) => Command::new("explorer").arg("ms-settings:printers").spawn().map(|_| ()).map_err(|e| e.to_string()),
         }
+    }
+    #[cfg(not(windows))]
+    pub fn setup(printer: Option<&str>) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         {
             let _ = printer;
@@ -977,7 +1131,7 @@ mod job_settings_tests {
     #[test]
     fn the_print_queue_makes_the_copies() {
         for (collate, option) in [(true, "collate=true"), (false, "collate=false")] {
-            let sent = settings(&PrintJob { copies: 148, collate, ..job(None) });
+            let sent = settings(&PrintJob { copies: 148, collate, ..job(None) }, None);
             assert_eq!((sent.copies, sent.collate), (148, collate));
             let args = craft::print::lp_args(&sent);
             assert!(args.windows(2).any(|w| w == ["-n", "148"]), "{args:?}");
@@ -987,14 +1141,100 @@ mod job_settings_tests {
 
     #[test]
     fn the_chosen_paper_goes_to_cups_as_media() {
-        let args = craft::print::lp_args(&settings(&job(Some("CR80"))));
+        let args = craft::print::lp_args(&settings(&job(Some("CR80")), None));
         assert!(args.windows(2).any(|w| w == ["-o", "media=CR80"]), "{args:?}");
         assert!(args.windows(2).any(|w| w == ["-d", "Card"]), "{args:?}");
     }
 
     #[test]
     fn without_a_paper_the_queue_keeps_its_own() {
-        let args = craft::print::lp_args(&settings(&job(None)));
+        let args = craft::print::lp_args(&settings(&job(None), None));
         assert!(!args.iter().any(|a| a.starts_with("media=")), "{args:?}");
+    }
+
+    /// Driver settings chosen for `printer`, a DEVMODE whose bytes are all `fill`.
+    fn driver(printer: &str, fill: u8) -> craft::print::DriverSettings {
+        let mut bytes = vec![fill; 228];
+        bytes[68..70].copy_from_slice(&220u16.to_le_bytes());
+        bytes[70..72].copy_from_slice(&8u16.to_le_bytes());
+        craft::print::DriverSettings::new(printer, craft::print::rgb::DevMode::from_bytes(bytes).unwrap())
+    }
+
+    #[test]
+    fn the_job_carries_the_driver_settings_chosen_for_its_printer() {
+        let chosen = driver("Card", 1);
+        assert!(settings(&job(None), Some(&chosen)).driver_settings == Some(chosen.clone()));
+        // A job on the default printer takes them too; craft-print checks that printer's name when it prints.
+        let default = PrintJob { printer: None, ..job(None) };
+        assert!(settings(&default, Some(&chosen)).driver_settings == Some(chosen));
+    }
+
+    #[test]
+    fn driver_settings_chosen_for_another_printer_are_left_out() {
+        let other = driver("Office Laser", 1);
+        assert!(settings(&job(None), Some(&other)).driver_settings.is_none());
+        assert!(settings(&job(None), None).driver_settings.is_none());
+    }
+
+    #[test]
+    fn setup_keeps_what_the_driver_dialog_returns() {
+        use super::choose_driver_settings;
+        let kept = driver("Card", 1);
+        let chosen = driver("Card", 2);
+        // OK: the dialog opens on the kept settings for the printer chosen, and its new settings are kept.
+        let new = choose_driver_settings(Some("Card"), Some(kept.clone()), |job| {
+            assert_eq!(job.printer.as_deref(), Some("Card"));
+            assert!(job.driver_settings == Some(kept.clone()), "the dialog opens on the settings kept");
+            job.driver_settings = Some(chosen.clone());
+            Ok(true)
+        });
+        assert!(new.unwrap() == Some(chosen.clone()));
+        // Cancel keeps the earlier settings.
+        let canceled = choose_driver_settings(Some("Card"), Some(kept.clone()), |job| {
+            job.driver_settings = Some(chosen.clone());
+            Ok(false)
+        });
+        assert!(canceled.unwrap() == Some(kept.clone()));
+        // A driver without a dialog is an error, so Setup… opens the printer's preferences instead.
+        let refused = choose_driver_settings(None, Some(kept), |job| {
+            assert!(job.printer.is_none(), "no printer chosen: the dialog uses the default one");
+            Err(craft::print::Error::Spool("no dialog".into()))
+        });
+        assert!(refused.is_err());
+    }
+
+    #[test]
+    fn each_printer_keeps_its_own_driver_settings() {
+        use super::{keep, kept_for};
+        let mut kept = Vec::new();
+        keep(&mut kept, driver("Card", 1));
+        keep(&mut kept, driver("Office Laser", 2));
+        // Settings chosen for a second printer leave the first one's in place.
+        assert!(kept_for(&kept, "Card") == Some(&driver("Card", 1)));
+        assert!(kept_for(&kept, "Office Laser") == Some(&driver("Office Laser", 2)));
+        assert!(kept_for(&kept, "Proofer").is_none());
+        // New settings for a printer replace its earlier ones.
+        keep(&mut kept, driver("Card", 3));
+        assert_eq!(kept.len(), 2);
+        assert!(kept_for(&kept, "Card") == Some(&driver("Card", 3)));
+        // Dropping one printer's settings leaves the others'.
+        super::forget(&mut kept, "Card");
+        assert!(kept_for(&kept, "Card").is_none());
+        assert!(kept_for(&kept, "Office Laser") == Some(&driver("Office Laser", 2)));
+    }
+
+    #[test]
+    fn a_job_on_the_default_printer_names_it_once_settings_are_kept() {
+        use super::job_printer;
+        let kept = [driver("Card", 1), driver("Office Laser", 2)];
+        let no_default = || -> Option<String> { panic!("a job on a named printer does not ask for the default one") };
+        assert_eq!(job_printer(Some("Card"), &kept, no_default).as_deref(), Some("Card"));
+        // The job goes to the printer that is the default now, the same one its settings were looked up for.
+        assert_eq!(job_printer(None, &kept, || Some("Office Laser".into())).as_deref(), Some("Office Laser"));
+        assert_eq!(job_printer(None, &kept, || None), None);
+        // A default printer with no settings kept stays the spooler's choice.
+        assert_eq!(job_printer(None, &kept, || Some("Proofer".into())), None);
+        // With nothing kept, the job stays on the spooler's default and the default printer is not looked up.
+        assert_eq!(job_printer(None, &[], || -> Option<String> { panic!("nothing is kept") }), None);
     }
 }
