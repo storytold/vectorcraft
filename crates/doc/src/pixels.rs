@@ -20,7 +20,7 @@ fn ink_bytes(c: &Color) -> Option<[u8; 4]> {
 }
 
 /// Bound the memo for noisy images whose pixels may all have distinct colors.
-fn mapped<const N: usize>(memo: &mut HashMap<[u8; N], Color>, input: [u8; N], f: impl FnOnce() -> Color) -> Color {
+fn mapped<const N: usize, T: Copy>(memo: &mut HashMap<[u8; N], T>, input: [u8; N], f: impl FnOnce() -> T) -> T {
     const MAX_MEMO_COLORS: usize = 65_536;
     if memo.len() < MAX_MEMO_COLORS { *memo.entry(input).or_insert_with(f) } else { memo.get(&input).copied().unwrap_or_else(f) }
 }
@@ -155,23 +155,33 @@ impl ImageBlob {
                 None => recolor(),
             };
         }
-        // The new image carries no profile, so the colors are read as they are drawn.
+        // The new image carries no profile, so the colors are read as they are drawn. `f` gets
+        // each one in the working RGB space, where `Color::Rgb` values live. `None`: `f` gave the
+        // color back as it got it, and the pixel keeps its bytes.
         let mut img = srgb_rgba_within(&self.bytes, MAX_RASTER_ALLOC)?;
         let mut memo = HashMap::new();
+        let active = cms::active();
         let mut map = |px: &image::Rgba<u8>| {
             let rgb = [px.0[0], px.0[1], px.0[2]];
-            mapped(&mut memo, rgb, || f(Color::rgb8(rgb[0], rgb[1], rgb[2])))
+            mapped(&mut memo, rgb, || {
+                let [r, g, b] = active.srgb_to_rgb(rgb.map(|c| f32::from(c) / 255.0));
+                let input = Color::rgb(r, g, b);
+                Some(f(input)).filter(|out| out.key() != input.key())
+            })
         };
         // A CMYK image has no alpha channel, so an image with transparent pixels stays RGB.
         if img.pixels().all(|p| p.0[3] == 255) {
             let (width, height) = img.dimensions();
-            if let Some(inks) = all_ink_bytes(img.pixels().map(&mut map)).and_then(|data| Inks::new(width, height, data)) {
+            // A pixel `f` gave back is still RGB, which keeps the image RGB.
+            let colors = img.pixels().map(|px| map(px).unwrap_or(Color::rgb8(px.0[0], px.0[1], px.0[2])));
+            if let Some(inks) = all_ink_bytes(colors).and_then(|data| Inks::new(width, height, data)) {
                 return Self::cmyk_tiff(&inks);
             }
         }
         let mut changed = false;
         for px in img.pixels_mut().filter(|p| p.0[3] > 0) {
-            let [r, g, b, _] = map(px).to_rgba8(1.0);
+            let Some(out) = map(px) else { continue };
+            let [r, g, b, _] = out.to_rgba8(1.0);
             if [r, g, b] != px.0[..3] {
                 px.0[..3].copy_from_slice(&[r, g, b]);
                 changed = true;
@@ -794,6 +804,77 @@ mod tests {
         assert_eq!(got.len(), 2);
         assert!(got[0][..3].iter().zip(kept).all(|(a, b)| a.abs_diff(b) <= 1), "map_rgb untouched pixel {:?}, shown as {kept:?}", got[0]);
         assert_eq!(got[1][..3], [0, 0, 0], "map_rgb mapped pixel");
+    }
+
+    /// With a working RGB space other than sRGB, recoloring hands the map each pixel's color in
+    /// that space, so a pixel the map leaves alone keeps the color it is drawn in, in an untagged
+    /// image and in one that embeds an RGB profile.
+    #[test]
+    fn recoloring_keeps_untouched_pixels_in_a_wide_gamut_working_space() {
+        let settings = cms::ColorSettings { rgb: cms::WIDE_GAMUT_RGB.into(), ..Default::default() };
+        let wide = Arc::new(cms::Cms::new(&settings).unwrap());
+        assert!(!wide.rgb_is_srgb());
+        let untagged = blob(&[[200, 60, 40, 255], [10, 200, 30, 255]], 2, 1);
+        let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap().to_vec();
+        let px = [200u8, 60, 40, 10, 200, 30].to_vec();
+        let img = craft_image_codecs::Image::from_u8(2, 1, craft_image_codecs::ChannelLayout::Rgb, px).unwrap().with_icc(Some(icc));
+        let opts = craft_image_codecs::EncodeOptions { embed_icc: true, ..Default::default() };
+        let tagged = ImageBlob::png(craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &opts).unwrap());
+        for (name, b) in [("untagged", untagged), ("tagged", tagged)] {
+            let shown = srgb_rgba_within(&b.bytes, MAX_RASTER_ALLOC).unwrap();
+            let kept: [u8; 3] = shown.get_pixel(0, 0).0[..3].try_into().unwrap();
+            cms::with_active(wide.clone(), || {
+                let mapped = b.map_colors(false, |c| if c.to_rgba8(1.0)[1] > 150 { Color::rgb8(0, 0, 0) } else { c }).expect("a pixel changed");
+                let got = pixels(&mapped);
+                assert!(got[0][..3].iter().zip(kept).all(|(a, b)| a.abs_diff(b) <= 1), "{name}: untouched pixel {:?}, shown as {kept:?}", got[0]);
+                assert_eq!(got[1][..3], [0, 0, 0], "{name}: the mapped pixel");
+                let mapped = b.map_rgb(|rgb| if rgb[1] > 150 { [0, 0, 0] } else { rgb }).expect("a pixel changed");
+                let got = pixels(&mapped);
+                assert!(
+                    got[0][..3].iter().zip(kept).all(|(a, b)| a.abs_diff(b) <= 1),
+                    "{name}: map_rgb untouched pixel {:?}, shown as {kept:?}",
+                    got[0]
+                );
+                assert_eq!(got[1][..3], [0, 0, 0], "{name}: map_rgb mapped pixel");
+            });
+        }
+    }
+
+    /// With a working RGB space narrower than sRGB, a pixel the map gives back unchanged keeps its
+    /// bytes, though the color the map saw was clipped to that space.
+    #[test]
+    fn recoloring_keeps_given_back_pixels_in_a_narrow_working_space() {
+        // sRGB with each primary moved 30% of the way toward the white point: the same white, and
+        // a gamut inside sRGB's.
+        let mut icc = cms::icc_bytes(cms::SRGB).unwrap().to_vec();
+        let be = |b: &[u8], at: usize| u32::from_be_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+        let colorant = |icc: &[u8], sig: &[u8; 4]| {
+            let at = (0..be(icc, 128)).map(|i| 132 + i * 12).find(|e| &icc[*e..*e + 4] == sig).unwrap();
+            be(icc, at + 4) + 8
+        };
+        let at = [b"rXYZ", b"gXYZ", b"bXYZ"].map(|sig| colorant(&icc, sig));
+        let read = |icc: &[u8], at: usize| [0, 4, 8].map(|o| f64::from(be(icc, at + o) as i32) / 65_536.0);
+        let xyz = at.map(|a| read(&icc, a));
+        let mean = [0, 1, 2].map(|i| xyz.iter().map(|c| c[i]).sum::<f64>() / 3.0);
+        for (a, c) in at.iter().zip(xyz) {
+            for i in 0..3 {
+                let v = ((0.7 * c[i] + 0.3 * mean[i]) * 65_536.0).round() as i32;
+                icc[a + i * 4..a + i * 4 + 4].copy_from_slice(&v.to_be_bytes());
+            }
+        }
+        let name = cms::register_icc(&icc, Some("Recolor Test Narrow RGB".into())).unwrap().name;
+        let narrow = Arc::new(cms::Cms::new(&cms::ColorSettings { rgb: name.clone(), ..Default::default() }).unwrap());
+        let b = blob(&[[255, 0, 0, 255], [10, 200, 30, 255]], 2, 1);
+        let clipped = narrow.rgb_to_srgb(narrow.srgb_to_rgb([1.0, 0.0, 0.0]));
+        let (mapped, same) = cms::with_active(narrow, || {
+            (b.map_colors(false, |c| if c.to_rgba8(1.0)[1] > 150 { Color::rgb8(0, 0, 0) } else { c }), b.map_colors(false, |c| c))
+        });
+        assert!(cms::unregister_icc(&name));
+        assert!((clipped[0] - 1.0).abs() > 0.05 || clipped[1] > 0.05, "the space clips pure red: {clipped:?}");
+        let got = pixels(&mapped.expect("a pixel changed"));
+        assert_eq!(got[0], [255, 0, 0, 255], "the given-back pixel");
+        assert_eq!(got[1], [0, 0, 0, 255], "the mapped pixel");
+        assert!(same.is_none(), "a map that gives every color back changes nothing");
     }
 
     /// An uncompressed 1-bit TIFF, BlackIsZero, of `w` × `h` pixels: `rows` holds each row's bits,

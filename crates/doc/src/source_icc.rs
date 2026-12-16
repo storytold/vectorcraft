@@ -24,12 +24,49 @@ pub fn row_scratch(icc: Option<&[u8]>, color: bool, width: u32) -> u64 {
 
 /// The profile the gray (`color` false) or RGB samples of an image are converted from: `icc` when
 /// it is a well-formed profile of their color space ([`crate::cmyk::valid_icc`], at most
-/// [`crate::cmyk::MAX_ICC`] bytes) that the CMS reads. `None` leaves the samples as they
-/// are.
+/// [`crate::cmyk::MAX_ICC`] bytes) that the CMS reads and that is not sRGB ([`is_srgb`]). `None`
+/// leaves the samples as they are.
 pub fn source_profile(icc: Option<&[u8]>, color: bool) -> Option<IccProfile> {
     let space = if color { *b"RGB " } else { *b"GRAY" };
     let icc = icc.filter(|icc| crate::cmyk::valid_icc(icc, space))?;
-    IccProfile::from_bytes(None, icc).ok()
+    IccProfile::from_bytes(None, icc).ok().filter(|p| !is_srgb(icc, p, color))
+}
+
+/// The largest change, as a fraction of a sample's full scale, that converting with an sRGB
+/// profile may make: 16 steps of a 16-bit sample.
+const SRGB_TOLERANCE: f32 = 16.0 / 65_535.0;
+
+/// Whether gray (`color` false) or RGB profile `p`, read from `icc`, is sRGB. It must be a
+/// tone-curve profile (with an RGB matrix), with no lookup-table tag (`A2B*` or `D2B*`), and
+/// converting from it to sRGB must move no sample by more than [`SRGB_TOLERANCE`] over 1,024 gray
+/// levels, and for RGB over 1,024 levels of each primary as well. A tone-curve profile converts
+/// with its curves and matrix alone, and the ramps cover each curve with its matrix column. The
+/// profile's data decides, not its name.
+fn is_srgb(icc: &[u8], p: &IccProfile, color: bool) -> bool {
+    const RAMP: u16 = 1024;
+    let be = |at: usize| icc.get(at..at + 4).and_then(|b| b.try_into().ok()).map(u32::from_be_bytes);
+    let tags = be(128).unwrap_or(0) as usize;
+    let lut = (0..tags).any(|i| icc.get(132 + i * 12..135 + i * 12).is_some_and(|sig| sig == b"A2B" || sig == b"D2B"));
+    if lut {
+        return false;
+    }
+    let level = |i: u16| f32::from(i) / f32::from(RAMP - 1);
+    let (n, src): (usize, Vec<f32>) = if color {
+        // RUN pixels: the probe's buffers take RUN_BYTES, as a converted run's do.
+        let ramps = (0..RAMP).flat_map(|i| {
+            let v = level(i);
+            [v, 0.0, 0.0, 0.0, v, 0.0, 0.0, 0.0, v, v, v, v]
+        });
+        (3, ramps.collect())
+    } else {
+        (1, (0..RAMP).map(level).collect())
+    };
+    let mut dst = vec![0.0; src.len() / n * 3];
+    p.to_srgb_pixels(&src, &mut dst, Intent::RelativeColorimetric).is_some()
+        && src
+            .chunks_exact(n)
+            .zip(dst.as_chunks::<3>().0)
+            .all(|(s, d)| d.iter().enumerate().all(|(i, v)| (v - s.get(i).or(s.first()).copied().unwrap_or(0.0)).abs() <= SRGB_TOLERANCE))
 }
 
 /// `img` with its samples converted from ICC profile `icc` ([`source_profile`]) to sRGB, a gray
@@ -127,5 +164,48 @@ impl Scratch {
             }
         }
         Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vectorcraft_color::cms;
+
+    /// An sRGB profile is not converted from, and a wide-gamut RGB profile is.
+    #[test]
+    fn an_srgb_profile_leaves_the_samples_as_they_are() {
+        let srgb = cms::icc_bytes(cms::SRGB).unwrap();
+        assert!(source_profile(Some(&srgb), true).is_none(), "sRGB");
+        let wide = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap();
+        assert!(source_profile(Some(&wide), true).is_some(), "wide-gamut RGB");
+    }
+
+    /// A profile with a lookup-table tag is not taken as sRGB, though its curves match sRGB's.
+    #[test]
+    fn a_lookup_table_profile_is_not_taken_as_srgb() {
+        let srgb = cms::icc_bytes(cms::SRGB).unwrap().to_vec();
+        let p = IccProfile::from_bytes(None, &srgb).unwrap();
+        assert!(is_srgb(&srgb, &p, true), "the tone-curve profile");
+        for lut in [b"A2B0", b"A2B1", b"D2B0"] {
+            let mut icc = srgb.clone();
+            let desc = (0..u32::from_be_bytes(icc[128..132].try_into().unwrap()) as usize)
+                .map(|i| 132 + i * 12)
+                .find(|e| &icc[*e..*e + 4] == b"desc")
+                .unwrap();
+            icc[desc..desc + 4].copy_from_slice(lut);
+            assert!(!is_srgb(&icc, &p, true), "with an {} tag", String::from_utf8_lossy(lut));
+        }
+    }
+
+    /// Every 16-bit sample of an image tagged sRGB comes back unchanged.
+    #[test]
+    fn a_16_bit_srgb_image_keeps_every_sample() {
+        let samples: Vec<u16> = (0..=u16::MAX).flat_map(|v| [v, v.wrapping_add(21_845), v.wrapping_add(43_690)]).collect();
+        let img = image::ImageBuffer::<image::Rgb<u16>, _>::from_raw(256, 256, samples.clone()).unwrap();
+        let srgb = cms::icc_bytes(cms::SRGB).unwrap();
+        let out = in_srgb(DynamicImage::ImageRgb16(img), Some(&srgb));
+        let out = out.as_rgb16().expect("still 16-bit RGB");
+        assert!(out.as_raw() == &samples, "samples changed");
     }
 }
