@@ -786,6 +786,9 @@ impl<'a> Walk<'a> {
             return;
         };
         let mut paint = first.clip_paint();
+        if let Some(background) = &paint.background {
+            self.node(background, false);
+        }
         // A stroke at 0% opacity isn't drawn, so the clipping path is drawn in its fill.
         let type_stroke = |s: &Node| matches!(&s.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.has_stroke()));
         // The strokes of a clipping path whose stroke effects were applied are a group of pieces,
@@ -822,6 +825,12 @@ impl<'a> Walk<'a> {
                 let closing = std::mem::replace(&mut self.closing, paint.fill.as_ref().is_some_and(fills_in_pieces));
                 self.node(stroke, false);
                 self.closing = closing;
+            } else if matches!(first.kind, NodeKind::Text(_)) {
+                let mut foreground = (**first).clone();
+                if let NodeKind::Text(t) = &mut foreground.kind {
+                    t.type_path_paint = None;
+                }
+                self.node(&foreground, false);
             } else {
                 self.node(first, false);
             }

@@ -64,6 +64,32 @@ fn ev(kind: PointerKind, x: f64, y: f64) -> PointerEvent {
     PointerEvent::new(kind, x, y)
 }
 
+#[test]
+fn nearby_anchor_labels_follow_isolation_at_the_same_document_revision() {
+    let mut d = Document::new(200.0, 200.0);
+    let layer = d.layers[0].id;
+    let first = d.alloc_id();
+    let second = d.alloc_id();
+    let anchor = Point::new(40.0, 40.0);
+    for (id, at) in [(first, anchor), (second, Point::new(80.0, 80.0))] {
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[at], false));
+        d.insert(Some(layer), 0, vectorcraft_doc::Node::path(id, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    }
+    let (selection, paint, memo) = (Selection::default(), paint(), PreviewMemo::default());
+    let c = ToolContext { revision: (1, 1), preview_memo: Some(&memo), anchor_path_labels: true, ..cx(&d, &selection, &paint) };
+    let p = anchor - Vec2::new(3.0, 3.0);
+    let label = Some((anchor, "anchor"));
+    assert_eq!(SelectionTool::nearby_guide_anchor(&c, p), label);
+    let measured = memo.measurements();
+    assert_eq!(SelectionTool::nearby_guide_anchor(&c, p), label, "repeated hover with the same scope");
+    assert_eq!(memo.measurements(), measured, "the second hover reuses the source boxes");
+    for (id, expected) in [(second, None), (first, label), (NodeId(u64::MAX), None)] {
+        let isolated = ToolContext { isolation: Some(id), ..c };
+        assert_eq!(SelectionTool::nearby_guide_anchor(&isolated, p), expected, "isolation scope {id:?}");
+    }
+    assert_eq!(SelectionTool::nearby_guide_anchor(&c, p), label);
+}
+
 /// A Selection tool press on a clip group's mask edge, where the art it clips lies over it,
 /// selects the clip group, as a press on the art inside does.
 #[test]
@@ -4305,4 +4331,30 @@ fn selection_edge_mask_coverage_qualifies_the_margin() {
         s.set([id]);
         assert_eq!(over_raster_margin(&cx(&d, &s, &paint), Point::new(92.0, 40.0)), blocked, "{color:?}, invert {invert}");
     }
+}
+
+/// The normal arrow needs no artwork hit when the selection is empty. Alt still needs the hit
+/// to show that it can copy the object, and shows the normal arrow on a miss.
+#[test]
+fn empty_selection_cursor_checks_art_only_with_alt() {
+    use vectorcraft_doc::locked_artboard_measures;
+
+    let (mut d, _) = doc_with_rect();
+    d.artboards[0].rect = Rect::new(350.0, 350.0, 450.0, 450.0);
+    d.artboards[0].locked = true;
+    let (s, p) = (Selection::default(), paint());
+    let c = ToolContext { snap_to_point: false, ..cx(&d, &s, &p) };
+    let t = SelectionTool::default();
+    let art = Point::new(150.0, 150.0);
+    let empty = Point::new(300.0, 300.0);
+    let alt = Mods { alt: true, ..Mods::default() };
+
+    let before = locked_artboard_measures();
+    assert_eq!(t.cursor(&c, art, Mods::default()), Cursor::Arrow);
+    assert_eq!(t.cursor(&c, empty, Mods::default()), Cursor::Arrow);
+    assert_eq!(locked_artboard_measures(), before, "the normal arrow requires no art walk");
+
+    assert_eq!(t.cursor(&c, art, alt), Cursor::SelectionMove);
+    assert!(locked_artboard_measures() > before, "Alt measures art against the locked artboard");
+    assert_eq!(t.cursor(&c, empty, alt), Cursor::Arrow);
 }

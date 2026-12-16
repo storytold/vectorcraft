@@ -106,7 +106,7 @@ impl Writer<'_> {
     }
 
     pub(super) fn num(&self, v: f64) -> String {
-        fmt_num(v, self.opts.decimals)
+        fmt_num(v, self.decimals)
     }
 
     pub(super) fn indent(&self, depth: usize) -> String {
@@ -171,10 +171,24 @@ impl Writer<'_> {
                 art.insert(n.id);
             });
         }
+        // Unpainted clip geometry is emitted only inside an anonymous clip definition.
+        // Its name must not reserve the identity of the visible art split from it.
+        // Track the node itself: combined documents can reuse a numeric id for a layer.
+        let mut unpainted_clips = HashSet::new();
+        self.doc.walk(|n| {
+            if n.clips()
+                && let Some(clip) = n.children().and_then(|children| children.first()).filter(|clip| clip.name.is_some())
+            {
+                let paint = clip.clip_paint();
+                if paint.background.is_none() && paint.fill.is_none() && paint.stroke.is_none() {
+                    unpainted_clips.insert(std::ptr::from_ref(clip.as_ref()));
+                }
+            }
+        });
         let mut named: Vec<(NodeId, String)> = Vec::new();
         self.doc.walk(|n| {
             // Ruler guides are not written, so their names reserve no id.
-            if n.is_ruler_guide() || art.contains(&n.id) {
+            if n.is_ruler_guide() || art.contains(&n.id) || unpainted_clips.contains(&std::ptr::from_ref(n)) {
                 return;
             }
             if let Some(name) = &n.name {
@@ -192,7 +206,7 @@ impl Writer<'_> {
     /// The id of `n`'s element (with its name when the id isn't it), then the object's own data
     /// as `data-*` attributes. Sublayers also retain their import marker.
     pub(super) fn id_attr(&mut self, n: &Node) -> String {
-        if self.anonymous {
+        if self.anonymous || self.suppress_identity {
             return String::new();
         }
         let mut out = self.names.get(&n.id).map_or_else(String::new, |id| format!(" id=\"{}\"", xml_escape(id)));
@@ -479,7 +493,7 @@ impl Writer<'_> {
     pub(super) fn path_d(&self, p: &PathData, m: Affine) -> String {
         let mut s = String::new();
         // Each point as "x y", appended in place (no string per number or per point).
-        let dec = self.opts.decimals;
+        let dec = self.decimals;
         let pt = |s: &mut String, p: Point| {
             let p = m * p;
             crate::push_num(s, p.x, dec);
@@ -552,9 +566,9 @@ impl Writer<'_> {
                 if i > 0 {
                     s.push(' ');
                 }
-                crate::push_num(&mut s, q.x, self.opts.decimals);
+                crate::push_num(&mut s, q.x, self.decimals);
                 s.push(',');
-                crate::push_num(&mut s, q.y, self.opts.decimals);
+                crate::push_num(&mut s, q.y, self.decimals);
             }
             s.push('"');
             Some((tag, s))
@@ -575,7 +589,7 @@ impl Writer<'_> {
     /// quarter a cubic with handles [`KAPPA`] of the radii long), within the written precision:
     /// `<circle>` when its radii are written the same, else `<ellipse>`.
     fn ellipse_shape(&self, sp: &SubPath, m: Affine) -> Option<(&'static str, String)> {
-        let tol = 10f64.powi(-i32::from(self.opts.decimals));
+        let tol = 10f64.powi(-i32::from(self.decimals));
         let (anchors, closed) = (sp.anchors.contiguous(), sp.closed);
         let [a0, a1, a2, a3] = &*anchors else { return None };
         let [p0, p1, p2, p3] = [a0.p, a1.p, a2.p, a3.p].map(|p| m * p);

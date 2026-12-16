@@ -3,8 +3,8 @@ use super::entries::{Content, DocInputs, Drawn, FX_RASTER_BUDGET, Inputs, ItemGe
 #[cfg(test)]
 use super::raster::RASTERIZED;
 use super::raster::{
-    DRAG_PIXEL_BUDGET, PIXEL_BUDGET, PixelEntry, ViewCrop, content_changing, doc_raster_ppi, drag_scale, draw_placed, draw_scaled, filter_region,
-    filter_region_within, hard_edged, image_size, linear_key, looks_around, pan_margin,
+    DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, PixelEntry, ViewCrop, bitmap_plane, content_changing, doc_raster_ppi, drag_scale, draw_placed,
+    draw_scaled, filter_region, filter_region_within, hard_edged, image_size, linear_key, looks_around, pan_margin, separate_bitmap,
 };
 use super::{
     Affine, AppearanceItem, Arc, BezPath, Channels, DefaultHasher, Document, FillRule, Frame, GeomContext, Hash, Hasher, Ink, Node, PixelFx,
@@ -76,6 +76,14 @@ fn holds(outer: Rect, inner: Rect) -> bool {
 }
 
 impl Renderer {
+    /// The key of the raster kept for effect `slot` of `n`, painted in `ink` in frame `f`. The ink
+    /// passes of a transparent Bitmap effect keep theirs apart: transparent Bitmap effects nested in
+    /// it read their content in screen colors, and as outermost ones blended in inks
+    /// ([`Self::paint_in_inks`]).
+    pub(super) fn raster_key(&self, f: &Frame, n: &Node, slot: usize, ink: Ink) -> crate::frame::RasterKey {
+        (std::ptr::from_ref(n) as usize, slot, ink, f.raster_neutral_marks(n), self.bitmap_ink_pass)
+    }
+
     /// Whether kept pixel rasters and view copies draw in frame `f` only at the current sampling
     /// phase: in an exact frame and while the ink passes are drawn again ([`Renderer::ink_retry`]).
     fn exact_pixel_pans(&self, f: &Frame) -> bool {
@@ -86,7 +94,7 @@ impl Renderer {
     /// and ink plane during paired passes of a frame that is not exact.
     fn note_ink_pan_reuse(&mut self, f: &Frame, key: Option<crate::frame::RasterKey>, fractional: bool, rebuilt: bool) {
         let Some(seen) = self.ink_pan_reuse.as_mut().filter(|_| !f.exact_pans && (fractional || rebuilt)) else { return };
-        let Some((node, slot, ink, _)) = key else { return };
+        let Some((node, slot, ink, ..)) = key else { return };
         let plane = match ink.base() {
             Ink::Cmy => 0,
             Ink::K => 1,
@@ -133,8 +141,11 @@ impl Renderer {
     ) {
         let chain: Vec<&RasterFx> = rfx.iter().filter(content_changing).collect();
         // When the first draw of this content kept its raster, that raster is drawn.
-        if let Some(KeptImage::Raster(image, place, failed, image_left_out, showed_still)) = content.kept.and_then(|k| k.image.borrow().clone()) {
+        if let Some(KeptImage::Raster(image, place, failed, image_left_out, showed_still, contour_fallbacks)) =
+            content.kept.and_then(|k| k.image.borrow().clone())
+        {
             crate::pattern::note_still_in_draft(showed_still);
+            self.stats.contour_fallbacks += contour_fallbacks;
             crate::paint::add_decode_failures(failed);
             if image_left_out {
                 self.image_left_out = self.image_left_out.map(|_| true);
@@ -153,6 +164,15 @@ impl Renderer {
             }
             None => (f, Rect::new(0.0, 0.0, ctx.width() as f64, ctx.height() as f64)),
         };
+        // A Bitmap image on a transparent background is clear where the art's color is light, which
+        // one ink plane alone does not show: its content and effects draw in screen colors, and the
+        // result is separated into the plane.
+        let ink = f.ink;
+        let separated = bitmap_plane(ink, &chain);
+        let screen_colors = Frame { ink: separated.map_or(ink, Ink::screen), ..*f };
+        let f = &screen_colors;
+        let mut paint = |r: &mut Self, ctx: &mut RenderContext, frame: &Frame| r.paint_content(ctx, frame, separated, &mut *paint);
+        let paint = &mut paint;
         // Where the result can paint: each effect spreads what the ones before it painted.
         let reach = chain.iter().fold(content.reach, |r, fx| {
             let o = fx.outset(r);
@@ -170,7 +190,7 @@ impl Renderer {
         let line = 72.0 / ppi;
         let margin = chain.iter().try_fold(2.0, |m, fx| looks_around(fx, line).map(|d| m + d / f.px));
         let linear = linear_key(f.view);
-        let key = content.cache.map(|slot| (content.node as *const Node as usize, slot, f.ink, f.raster_neutral_marks(content.node)));
+        let key = content.cache.map(|slot| self.raster_key(f, content.node, slot, ink));
         // Made again at this zoom and rotation (after a pan), a raster cropped to the view covers a
         // margin around the view too, so that later pans within the margin draw it.
         let again = key.and_then(|key| self.pixel_fx.get(&key)).is_some_and(|e| e.linear == linear && e.valid.is_none())
@@ -277,6 +297,7 @@ impl Renderer {
             let fractional = !in_place(e, true);
             e.stamp = stamp;
             self.stats.moved += usize::from(e.moved);
+            self.stats.contour_fallbacks += e.contour_fallbacks;
             let (image, at, k) = (e.image.clone(), e.top_left(f.view, f.output), e.k);
             crate::paint::add_decode_failures(e.failed);
             if e.image_left_out {
@@ -307,12 +328,12 @@ impl Renderer {
         let to_doc = view.inverse();
         let px = f.px / k;
         let frame = Frame { mt: false, exact_pans: true, view, visible: to_doc.transform_rect_bbox(Rect::new(0.0, 0.0, w, h)), px, ..*f };
-        let (before, decoded) = (self.stats.moved, crate::paint::decode_failures());
+        let (before, decoded, fallbacks) = (self.stats.moved, crate::paint::decode_failures(), self.stats.contour_fallbacks);
         let outer_image_left_out = self.image_left_out.replace(false);
         let pattern_images_left_out = crate::pattern::images_left_out();
         let stills = crate::pattern::stills_in_draft();
         // A Rasterize first in the chain draws the content on its image's own grid instead, unless
-        // that image is too large: the content is drawn once.
+        // that image is too large.
         let mut rasterized = match chain.first() {
             Some(RasterFx::Rasterize(r)) => {
                 let rect = r.image(content.bounds.unwrap_or(content.reach), line);
@@ -322,20 +343,22 @@ impl Renderer {
             _ => None,
         };
         let mut pm = vello_cpu::Pixmap::new(wu, hu);
+        let hard_source = hard_edged(&chain, px);
+        let source_anti_alias = f.opts.anti_alias != crate::AntiAlias::None && !hard_source;
         if rasterized.is_none() {
             #[cfg(test)]
             if matches!(chain.first(), Some(RasterFx::Rasterize(_))) {
                 RASTERIZED.with(|n| n.set(n.get() + 1));
             }
-            let mut off = f.offscreen_context(wu, hu);
-            if hard_edged(&chain, px) {
-                off.set_aliasing_threshold(crate::AntiAlias::None.threshold());
-            }
-            self.inside_layer(|r| paint(r, &mut off, &frame));
+            let opts = hard_source.then(|| crate::RenderOptions { anti_alias: crate::AntiAlias::None, ..frame.opts.clone() });
+            let source = Frame { opts: opts.as_ref().unwrap_or(frame.opts), ..frame };
+            let mut off = source.offscreen_context(wu, hu);
+            self.inside_layer(|r| paint(r, &mut off, &source));
             off.flush();
             off.render(&mut pm, &mut self.resources);
         }
         let failed = crate::paint::decode_failures() - decoded;
+        let contour_fallbacks = self.stats.contour_fallbacks - fallbacks;
         let image_left_out = self.image_left_out.unwrap_or(false) || crate::pattern::images_left_out() > pattern_images_left_out;
         self.image_left_out = outer_image_left_out.map(|outer| outer || image_left_out);
         // Content drawn over moved rasters makes a moved raster, as does a drag.
@@ -382,7 +405,7 @@ impl Renderer {
                             let (pixels, cols, rows) = &*image;
                             r.compose(pm.data_as_u8_slice_mut(), wz, hz, &space, pixels, *cols, *rows, rect)
                         }
-                        None => r.apply(pm.data_as_u8_slice_mut(), wz, hz, &space, before),
+                        None => r.apply(pm.data_as_u8_slice_mut(), wz, hz, &space, before, source_anti_alias),
                     }
                     if let Some((g, rule)) = outline.filter(|_| r.clipping_mask) {
                         self.clip_pixels(&mut pm, &frame, g, rule);
@@ -394,6 +417,7 @@ impl Renderer {
                 _ => {}
             }
         }
+        separate_bitmap(separated, pm.data_as_u8_slice_mut());
         let image = std::sync::Arc::new(pm);
         // A raster kept for this view alone at a lower resolution than the view's is resampled to the
         // view's pixels once: each frame that draws it then copies it pixel for pixel, where sampling
@@ -438,6 +462,7 @@ impl Renderer {
                 moved,
                 failed,
                 image_left_out,
+                contour_fallbacks,
                 stamp,
             };
             self.keep_pixel_content(key, entry);
@@ -448,11 +473,57 @@ impl Renderer {
         match content.kept.filter(|kept| !kept.shared && kept.image.borrow().is_none()) {
             Some(kept) => {
                 let place = f.view.inverse() * Affine::translate((x0, y0)) * Affine::scale(1.0 / k);
-                *kept.image.borrow_mut() = Some(KeptImage::Raster(image.clone(), place, failed, image_left_out, showed_still));
+                *kept.image.borrow_mut() = Some(KeptImage::Raster(image.clone(), place, failed, image_left_out, showed_still, contour_fallbacks));
                 if f.view == call { draw_scaled(ctx, image, (x0, y0), k) } else { draw_placed(ctx, image, call * place) }
             }
             None => self.draw_kept(ctx, f, kept_low, screen, (image, (x0, y0), k)),
         }
+    }
+
+    /// Paint content into `ctx` with `paint`. For a transparent Bitmap being separated in a CMYK
+    /// document, blend in both ink planes unless another Bitmap effect is painting its planes
+    /// ([`Self::paint_in_inks`]). Otherwise paint once in `frame`, which holds screen colors when
+    /// separating a transparent Bitmap.
+    fn paint_content(
+        &mut self,
+        ctx: &mut RenderContext,
+        frame: &Frame,
+        separated: Option<Ink>,
+        paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame),
+    ) {
+        match separated {
+            Some(ink) if frame.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk && !self.bitmap_ink_pass => {
+                self.paint_in_inks(ctx, frame, ink, paint)
+            }
+            _ => paint(self, ctx, frame),
+        }
+    }
+
+    /// Paint content into `ctx` in both planes of `ink` and draw the two composed into screen
+    /// colors, without a soft proof, so a transparent Bitmap cutoff reads the content blended in
+    /// inks. Both passes start with the same allowances, and nested transparent Bitmap effects,
+    /// including earlier ones in the same appearance stack, paint once in screen colors.
+    fn paint_in_inks(&mut self, ctx: &mut RenderContext, frame: &Frame, ink: Ink, paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame)) {
+        let bitmap_ink_pass = std::mem::replace(&mut self.bitmap_ink_pass, true);
+        let [cmy_ink, k_ink] = ink.planes();
+        let (w, h) = (ctx.width(), ctx.height());
+        let budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work);
+        let mut cmy = vello_cpu::Pixmap::new(w, h);
+        paint(self, ctx, &Frame { ink: cmy_ink, ..*frame });
+        ctx.flush();
+        ctx.render(&mut cmy, &mut self.resources);
+        ctx.reset();
+        (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work) = budgets;
+        let mut k = vello_cpu::Pixmap::new(w, h);
+        paint(self, ctx, &Frame { ink: k_ink, ..*frame });
+        ctx.flush();
+        ctx.render(&mut k, &mut self.resources);
+        ctx.reset();
+        self.bitmap_ink_pass = bitmap_ink_pass;
+        let opts = crate::RenderOptions { proof: None, ..frame.opts.clone() };
+        let (pixels, _) = crate::ink::compose(cmy.data_as_u8_slice(), k.data_as_u8_slice(), &[], &opts, self.threads);
+        cmy.data_as_u8_slice_mut().copy_from_slice(&pixels);
+        draw_placed(ctx, Arc::new(cmy), Affine::IDENTITY);
     }
 
     /// Draw or reuse the Rasterize image on its own grid for this draw's placements.
@@ -464,15 +535,19 @@ impl Renderer {
         rect: Rect,
         paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame),
     ) -> Option<std::rc::Rc<(Vec<u8>, usize, usize)>> {
-        if let Some(KeptImage::Grid(image, failed, image_left_out, showed_still)) = content.kept.and_then(|k| k.image.borrow().clone()) {
+        if let Some(KeptImage::Grid(image, failed, image_left_out, showed_still, contour_fallbacks)) =
+            content.kept.and_then(|k| k.image.borrow().clone())
+        {
             crate::paint::add_decode_failures(failed);
             if image_left_out {
                 self.image_left_out = self.image_left_out.map(|_| true);
             }
             crate::pattern::note_still_in_draft(showed_still);
+            self.stats.contour_fallbacks += contour_fallbacks;
             return Some(image);
         }
         let failures = crate::paint::decode_failures();
+        let fallbacks = self.stats.contour_fallbacks;
         let outer_image_left_out = self.image_left_out.replace(false);
         let pattern_images_left_out = crate::pattern::images_left_out();
         let stills = crate::pattern::stills_in_draft();
@@ -481,7 +556,13 @@ impl Renderer {
         self.image_left_out = outer_image_left_out.map(|outer| outer || left_out);
         if let (Some(k), Some(image)) = (content.kept, image.as_ref()) {
             let showed_still = crate::pattern::stills_in_draft() != stills;
-            *k.image.borrow_mut() = Some(KeptImage::Grid(image.clone(), crate::paint::decode_failures() - failures, left_out, showed_still));
+            *k.image.borrow_mut() = Some(KeptImage::Grid(
+                image.clone(),
+                crate::paint::decode_failures() - failures,
+                left_out,
+                showed_still,
+                self.stats.contour_fallbacks - fallbacks,
+            ));
         }
         image
     }
@@ -581,7 +662,7 @@ impl Renderer {
 
     /// While interacting, give `content` (cache key `key`) the filtered raster an earlier frame
     /// made at full size for its object (the same id, slot and ink, at this zoom and rotation, with
-    /// the same `inputs`) when only the content's place changed after that frame: made by the same
+    /// the same `inputs`) when the content still draws the same pixels: made by the same
     /// effects `chain`, told of the same `channels`, from content whose bounds have the same size
     /// (and the same Feather outline against its anchor), and whose pixels are the pixels of
     /// `content` drawn into a raster placed as that one was against its anchor. The raster is kept
@@ -611,7 +692,7 @@ impl Renderer {
         let (linear, stamp, anchor) = (linear_key(f.view), self.stamp, content.reach.origin());
         let outline = feather_outline(chain, content, anchor);
         let fits = |k: &crate::frame::RasterKey, e: &PixelEntry| {
-            (k.1, k.2, k.3) == (key.1, key.2, key.3)
+            (k.1, k.2, k.3, k.4) == (key.1, key.2, key.3, key.4)
                 && e.stamp < stamp
                 && e.linear == linear
                 && match crop {
@@ -636,10 +717,10 @@ impl Renderer {
         let px = f.px / k;
         let frame = Frame { mt: false, exact_pans: true, view, visible, px, ..*f };
         let mut off = f.offscreen_context(w, h);
-        if hard_edged(chain, px) {
-            off.set_aliasing_threshold(crate::AntiAlias::None.threshold());
-        }
+        let fallbacks = self.stats.contour_fallbacks;
         self.inside_layer(|r| paint(r, &mut off, &frame));
+        let contour_fallbacks = self.stats.contour_fallbacks - fallbacks;
+        self.stats.contour_fallbacks = fallbacks;
         off.flush();
         let mut pm = vello_cpu::Pixmap::new(w, h);
         off.render(&mut pm, &mut self.resources);
@@ -649,14 +730,15 @@ impl Renderer {
         let owner = content.owner.cloned().or_else(|| self.fx_owner.clone().filter(|o| std::ptr::eq(&**o, content.node)));
         if let Some(mut e) = self.pixel_fx.remove(&old) {
             (e.node, e.anchor, e.moved) = (Drawn::of(content.node, owner.as_ref()), anchor, true);
+            e.contour_fallbacks = contour_fallbacks;
             self.pixel_fx.insert(key, e);
         }
     }
 
     /// The inputs a raster of `n`'s content, which reads `reads`, is drawn with in frame `f`: the
-    /// color settings, the render mode ([`crate::RenderOptions::precise`]), the image mip option
-    /// ([`crate::RenderOptions::image_mips`]), the edge
-    /// smoothing mode, the hidden objects and the instance left out during symbol editing, whether
+    /// document's color mode, the color settings, the render mode ([`crate::RenderOptions::precise`]),
+    /// the image mip option ([`crate::RenderOptions::image_mips`]), the edge smoothing mode,
+    /// the hidden objects and the instance left out during symbol editing, whether
     /// guides and template layers are left out, the guide color and style, whether Layer Options
     /// show on screen, whether dashed strokes draw as solid lines,
     /// the document's raster effects resolution (which a Rasterize or De-Interlace anywhere in the
@@ -692,6 +774,7 @@ impl Renderer {
         // an installed plug-in paints its pieces.
         let hashed = if plugins && !f.doc.patterns.is_empty() && self.painting_plugins { reads.with_definitions() } else { reads };
         let mut h = DefaultHasher::new();
+        std::mem::discriminant(&f.doc.color_mode).hash(&mut h);
         (doc.cms, f.opts.precise, f.opts.image_mips, std::mem::discriminant(&f.opts.anti_alias), self.knockout, f.doc.raster_effects_ppi.to_bits())
             .hash(&mut h);
         // Cached effects on containers can include paths made into guides, drawn in the guide
@@ -775,7 +858,7 @@ impl Renderer {
         if reads.three_d {
             self.three_d_draft.hash(&mut h);
         }
-        Inputs { reads, key: h.finish(), _doc: doc }
+        Inputs { reads, key: h.finish(), brush_plate: f.brush_plate.cloned(), _doc: doc }
     }
 
     /// [`DocInputs`] for document `doc`: found once a frame (and again for another document drawn
@@ -844,7 +927,7 @@ impl Renderer {
         let mut planes = std::collections::HashMap::<_, Vec<_>>::new();
         for (&key, e) in &self.pixel_fx {
             if matches!(key.2.base(), Ink::Cmy | Ink::K) && e.pan.is_some() && e.k < 1.0 && !e.exact_pans {
-                planes.entry((key.0, key.1)).or_default().push(key);
+                planes.entry((key.0, key.1, key.4)).or_default().push(key);
             }
         }
         planes.retain(|_, keys| keys.iter().any(|key| key.2.base() == Ink::Cmy) && keys.iter().any(|key| key.2.base() == Ink::K));
@@ -860,7 +943,7 @@ impl Renderer {
                 if !pixel {
                     continue;
                 }
-                let keys = planes.get(&(key.0, key.1)).filter(|keys| keys.contains(&key)).map_or(std::slice::from_ref(&key), Vec::as_slice);
+                let keys = planes.get(&(key.0, key.1, key.4)).filter(|keys| keys.contains(&key)).map_or(std::slice::from_ref(&key), Vec::as_slice);
                 // A pair is reduced only when every plane has a view copy; otherwise both keep
                 // their whole rasters, and are evicted together below if still over budget.
                 if keys.len() > 1 && !keys.iter().all(|key| self.pixel_fx.get(key).is_some_and(|e| e.pan.is_some() && e.shown.is_some())) {
@@ -884,7 +967,8 @@ impl Renderer {
                     return;
                 }
                 if pixel {
-                    let keys = planes.get(&(key.0, key.1)).filter(|keys| keys.contains(&key)).map_or(std::slice::from_ref(&key), Vec::as_slice);
+                    let keys =
+                        planes.get(&(key.0, key.1, key.4)).filter(|keys| keys.contains(&key)).map_or(std::slice::from_ref(&key), Vec::as_slice);
                     for key in keys {
                         total -= self.pixel_fx.remove(key).map_or(0, |e| e.bytes());
                     }
@@ -1096,9 +1180,18 @@ impl Renderer {
                 continue;
             }
             // Clipping effects use the item's silhouette. Rasterize also measures it for its image.
-            let rasterizes = rfx.iter().any(|fx| matches!(fx, RasterFx::Rasterize(_)));
+            // The first Rasterize that runs sets the grid for its source, including earlier effects.
+            let rasterize = rfx
+                .iter()
+                .rev()
+                .filter_map(|fx| match fx {
+                    RasterFx::Rasterize(r) => Some(r),
+                    _ => None,
+                })
+                .take(MAX_RASTERIZE)
+                .last();
             let clips = rfx.iter().any(|fx| matches!(fx, RasterFx::InnerGlow { .. } | RasterFx::Feather { .. }));
-            let outline = (rasterizes || clips).then(|| match item {
+            let outline = (rasterize.is_some() || clips).then(|| match item {
                 AppearanceItem::Fill(_) => ig.clone(),
                 AppearanceItem::Stroke(st) => {
                     #[cfg(test)]
@@ -1111,14 +1204,15 @@ impl Renderer {
             let outset = n.appearance.outset();
             let orule = if item.is_fill() { rule } else { FillRule::NonZero };
             // Each item's shadows get their own cache slots.
-            // Rasterize makes its image over the item's silhouette.
-            let bounds = outline.as_ref().filter(|_| rasterizes).map(Shape::bounding_box);
+            // Rasterize measures the painted area. Explicit clips keep the original silhouette.
+            let bounds = outline.as_ref().zip(rasterize).map(|(outline, r)| rasterize_item_bounds(item, ig, rule, outline, f, r));
+            let reach = bounds.map_or(ib.inflate(outset, outset), |b| b.union(ib.inflate(outset, outset)));
             let content = Content {
                 node: n,
                 owner: None,
                 cache: Some((j + 1) << 8),
-                reach: ib.inflate(outset, outset),
-                object: ib.inflate(outset, outset),
+                reach,
+                object: reach,
                 outline: outline.as_ref().map(|g| (g, orule)),
                 bounds,
                 kept: None,
@@ -1139,13 +1233,20 @@ impl Renderer {
         }
         match item {
             AppearanceItem::Fill(fl) => {
+                if fl.opacity <= 0.0 {
+                    return;
+                }
                 let layered = fl.opacity < 1.0 || fl.blend != vectorcraft_doc::color::BlendMode::Normal;
                 if layered {
                     ctx.set_transform(Affine::IDENTITY);
                     ctx.push_layer(None, Some(blend_mode(fl.blend)), Some(fl.opacity), None, None);
                 }
                 ctx.set_transform(f.view);
-                if paint::set_paint(ctx, &fl.paint, ib, f) {
+                if let vectorcraft_color::Paint::Gradient(g) = &fl.paint
+                    && g.contour().is_some()
+                {
+                    self.draw_contour(ctx, f, g, ig, rule, true);
+                } else if paint::set_paint(ctx, &fl.paint, ib, f, &mut self.stats.contour_fallbacks) {
                     ctx.set_fill_rule(fill_rule(rule));
                     ctx.fill_path(ig);
                 }
@@ -1165,4 +1266,33 @@ impl Renderer {
             }
         }
     }
+}
+
+fn rasterize_item_bounds(item: &AppearanceItem, path: &BezPath, rule: FillRule, outline: &BezPath, f: &Frame, r: &effects::Rasterize) -> Rect {
+    let outset = item.paint().contour_outset();
+    let bounds = outline.bounding_box();
+    if let AppearanceItem::Stroke(st) = item {
+        let st = f.stroke(st);
+        let px = r.cell(72.0 / doc_raster_ppi(f.doc));
+        let min_width = crate::renderer::min_display_width(&st, px, Affine::IDENTITY);
+        if matches!(&st.paint, vectorcraft_color::Paint::Gradient(g) if g.contour().is_some()) {
+            if let Ok(region) = effects::stroke::contour_region(&craft_geom::PathData::from_bezpath(path), rule, &st, min_width) {
+                return region.bounds().map_or(bounds, |region| region.inflate(outset, outset));
+            }
+        } else if st.start_arrow.is_none() && st.end_arrow.is_none() {
+            return bounds;
+        }
+        // A normal stroke includes its heads. Measure its line at the raster's own scale.
+        let width = effects::stroke::aligned_width(&st, effects::stroke::is_closed(path)).max(min_width);
+        let pieces = effects::stroke::stroke_pieces(path, &st);
+        let fine = st.profile.is_none() && crate::stroke::fine(Affine::scale(1.0 / px), px);
+        let line = crate::renderer::uncached_outline(&pieces.line, &st, width, px * 0.25, fine);
+        return std::iter::once(&line)
+            .chain(pieces.heads.iter().map(|head| &head.outline))
+            .filter(|part| !part.elements().is_empty())
+            .map(Shape::bounding_box)
+            .reduce(|a, b| a.union(b))
+            .unwrap_or(bounds);
+    }
+    bounds.inflate(outset, outset)
 }

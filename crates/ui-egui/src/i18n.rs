@@ -521,6 +521,10 @@ pub fn numbered_label(lang: Lang, s: &str) -> Cow<'_, str> {
 /// `[x, y] (two numbers)`, or when it fits a template that starts with `[` and an index of digits,
 /// such as an effect's refusal ``[0] `id`: {why}``.
 pub fn message(lang: Lang, s: &str) -> String {
+    message_in(i18n(), lang, s)
+}
+
+fn message_in(catalog: &I18n, lang: Lang, s: &str) -> String {
     if let Some(shown) = script_file_message(lang, s) {
         return shown;
     }
@@ -529,7 +533,7 @@ pub fn message(lang: Lang, s: &str) -> String {
         return i18n().message_exact(lang, s).unwrap_or_else(|| tr(lang, s).to_string());
     }
     // The hook sees only values that are not between quotes; a quoted value stays as written.
-    i18n().message_with(lang, s, &|m, key, value| match key {
+    catalog.message_with(lang, s, &|m, key, value| match key {
         "kinds" => left_out_kinds(lang, s, m.captures),
         "_1" if matches!(
             m.english,
@@ -704,26 +708,37 @@ fn liquify_skip_values(lang: Lang, s: &str, caps: &[(&str, &str)]) -> Option<(St
     Some((catalog.get(lang, "liquify-tool", tool).unwrap_or(tool).to_string(), list))
 }
 
-/// The last answer of [`msg`] or [`msg_keeping`] for `key` in the current language: the status bar
-/// asks for the same message every frame. The memo holds every input the answer reads.
-fn remembered(key: &[&str], make: impl FnOnce(Lang) -> String) -> String {
-    static LAST: Mutex<Option<(Lang, Vec<String>, String)>> = Mutex::new(None);
+type LastMessage = Mutex<Option<(Lang, Vec<String>, String)>>;
+
+/// The last answer for `key` in the current language. The status bar asks for the same message every frame.
+fn remembered_in(cache: &LastMessage, key: &[impl AsRef<str>], make: impl FnOnce(Lang) -> String) -> String {
     let lang = current();
-    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut last = cache.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some((l, k, out)) = last.as_ref()
         && *l == lang
-        && k.iter().map(String::as_str).eq(key.iter().copied())
+        && k.iter().map(String::as_str).eq(key.iter().map(AsRef::as_ref))
     {
         return out.clone();
     }
     let out = make(lang);
-    *last = Some((lang, key.iter().map(|part| (*part).to_string()).collect(), out.clone()));
+    *last = Some((lang, key.iter().map(|part| part.as_ref().to_owned()).collect(), out.clone()));
     out
+}
+
+fn remembered(key: &[&str], make: impl FnOnce(Lang) -> String) -> String {
+    static LAST: LastMessage = Mutex::new(None);
+    remembered_in(&LAST, key, make)
 }
 
 /// [`message`] in the current language, remembering the last answer.
 pub fn msg(s: &str) -> String {
     remembered(&[s], |lang| message(lang, s))
+}
+
+/// Translate each command warning before joining them for display.
+pub(crate) fn msg_list(warnings: &[String]) -> String {
+    static LAST: LastMessage = Mutex::new(None);
+    remembered_in(&LAST, warnings, |lang| warnings.iter().map(|warning| message(lang, warning)).collect::<Vec<_>>().join("; "))
 }
 
 /// Translate an export status and its file-manager error with one status-bar cache entry.

@@ -850,3 +850,68 @@ fn tile_renderer_depth_survives_caught_panics() {
     }
     assert!(with_tile_renderer(|_| ()).is_some(), "depth leaked after caught panics");
 }
+
+#[test]
+fn pattern_swatch_uses_the_brush_plate_in_each_color_mode() {
+    let mut doc = doc_with_pattern(TileType::Grid);
+    let art = Arc::unwrap_or_clone(doc.patterns[0].art[0].clone());
+    let brush = vectorcraft_brush::Brush {
+        name: "Swatch brush".into(),
+        kind: vectorcraft_brush::BrushKind::Art(vectorcraft_brush::ArtBrush {
+            art,
+            colorization: vectorcraft_brush::Colorization::None,
+            ..Default::default()
+        }),
+    };
+    vectorcraft_brush::store(&mut doc, &[brush]);
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0);
+    look.stroke_mut().unwrap().brush = Some("Swatch brush".into());
+    let line = craft_geom::SubPath::polyline(&[(2.0, 10.0).into(), (18.0, 10.0).into()], false);
+    let path = Node::path(NodeId(901), craft_geom::PathData::new(vec![line]), look);
+    doc.patterns[0].art = vec![Arc::new(path)];
+    for mode in [ColorMode::Rgb, ColorMode::Cmyk] {
+        doc.color_mode = mode;
+        let before = render_pattern_swatch(&doc, "Checks", 40).unwrap().pixel(20, 20);
+        assert!(before[0] > before[1].saturating_add(60));
+        doc.brush_plate = Some(vectorcraft_doc::BrushPlate::new(
+            |piece| {
+                piece.appearance.set_fill(Paint::solid(Color::BLACK));
+            },
+            None,
+        ));
+        let after = render_pattern_swatch(&doc, "Checks", 40).unwrap().pixel(20, 20);
+        assert!(after[0] < 40 && after[1] < 40 && after[2] < 40 && after[3] > 224, "{mode:?}: {after:?}");
+        assert!(render_pattern_swatch(&doc, "Missing", 40).is_none());
+        doc.brush_plate = None;
+    }
+}
+
+#[test]
+fn pattern_tiles_replay_contour_fallbacks_when_cached() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+
+    for over_budget in [true, false] {
+        let mut doc = doc_with_pattern(TileType::Grid);
+        let def = &mut doc.patterns[0];
+        let mut path = shapes::rectangle(Rect::new(1.0, 1.0, 9.0, 9.0));
+        if over_budget {
+            for _ in 0..1000 {
+                path.subpaths.extend(shapes::rectangle(Rect::new(2.0, 2.0, 3.0, 3.0)).subpaths);
+            }
+        }
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Contour, stops))));
+        def.art = vec![Arc::new(Node::path(NodeId(901), path, Appearance::basic(paint, Paint::None, 0.0)))];
+        let mut renderer = Renderer::new();
+        let draws = DRAWN.with(std::cell::Cell::get);
+        let first = renderer.render(&doc, 200, 200, Affine::IDENTITY, &Default::default());
+        let fallbacks = renderer.stats.contour_fallbacks;
+        let after = DRAWN.with(std::cell::Cell::get);
+        assert!(after > draws, "the tile was rasterized");
+        assert_eq!(fallbacks > 0, over_budget);
+        let second = renderer.render(&doc, 200, 200, Affine::IDENTITY, &Default::default());
+        assert_eq!(DRAWN.with(std::cell::Cell::get), after, "second draw used the cached tile");
+        assert_eq!(renderer.stats.contour_fallbacks, fallbacks);
+        assert!(first.pixels == second.pixels);
+    }
+}

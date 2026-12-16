@@ -787,7 +787,7 @@ fn collect(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Whether `id` lies inside the isolated group or layer (always, outside isolation mode).
-fn in_isolation(doc: &Document, isolation: Option<NodeId>, id: NodeId) -> bool {
+pub(super) fn in_isolation(doc: &Document, isolation: Option<NodeId>, id: NodeId) -> bool {
     isolation.is_none_or(|iso| iso != id && doc.ancestry(id).is_some_and(|a| a.contains(&iso)))
 }
 
@@ -1173,8 +1173,7 @@ fn video_pixel_aspect(p: &Value, cmd: &str) -> Result<Option<f64>> {
 
 fn artboard_new(s: &mut Session, p: &Value) -> Result<Value> {
     let d0 = &s.doc()?.doc;
-    let last = d0.artboards.last().map(|a| a.rect).unwrap_or(Rect::new(0.0, 0.0, 612.0, 792.0));
-    let def = Rect::new(last.x1 + 20.0, last.y0, last.x1 + 20.0 + last.width(), last.y1);
+    let def = d0.default_new_artboard_rect();
     let color = artboard_color(p, "artboard.new")?.flatten();
     let guide_label = artboard_guide_label(p, "artboard.new")?.flatten();
     check_switches(p, &["showCenterMark", "showCrossHairs", "showVideoSafeAreas"], "artboard.new")?;
@@ -1471,7 +1470,17 @@ fn artboard_set(s: &mut Session, p: &Value) -> Result<Value> {
         if edits.iter().any(|e| e.fit.is_some_and(|xf| Scaling::factor(xf).is_some())) { super::object::scaling(s, p) } else { Scaling::default() };
     let art: Vec<NodeId> = edits.iter().flat_map(|e| e.art.iter().copied()).collect();
     let patterns = super::object::transform_patterns(s, p, &art)?;
-    s.edit("Artboard Options", |d, _| {
+    let art_scaling = |fit: Option<Affine>| {
+        let mut sc = if fit.is_some_and(|xf| Scaling::factor(xf).is_some()) { scaling } else { Scaling::default() };
+        sc.patterns = patterns;
+        sc
+    };
+    let transform_mesh = |doc: &Document, id| {
+        let ancestors = doc.ancestry(id)?;
+        let e = edits.iter().find(|e| e.art.iter().any(|id| ancestors.contains(id)))?;
+        Some((e.transform?, art_scaling(e.fit)))
+    };
+    s.edit_with_mesh_effect("Artboard Options", super::globaledit::MeshEffect::Transform(&transform_mesh), |d, _| {
         for e in &edits {
             let a = d.artboards.get_mut(e.index).ok_or_else(|| EngineError::Other("no such artboard".into()))?;
             a.rect = e.now;
@@ -1502,8 +1511,7 @@ fn artboard_set(s: &mut Session, p: &Value) -> Result<Value> {
             }
             let id = a.id;
             if let Some(xf) = e.transform {
-                let mut sc = if e.fit.is_some_and(|xf| Scaling::factor(xf).is_some()) { scaling } else { Scaling::default() };
-                sc.patterns = patterns;
+                let sc = art_scaling(e.fit);
                 d.map_artboard_guides(id, xf);
                 for id in &e.art {
                     if let Some(n) = d.node_mut(*id) {
@@ -1608,7 +1616,7 @@ mod tests {
                 NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
                     let Some((clip, rest)) = children.split_first() else { return false };
                     let paint = clip.clip_paint();
-                    if (paint.fill.is_some() || paint.stroke.is_some()) && meets(clip.visual_bounds_with(s), rect) {
+                    if (paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some()) && meets(clip.visual_bounds_with(s), rect) {
                         return true;
                     }
                     let Some(b) = c.visual_bounds_with(s).filter(|b| meets(Some(*b), rect)) else { return false };

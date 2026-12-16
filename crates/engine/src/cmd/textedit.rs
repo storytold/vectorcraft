@@ -1878,6 +1878,7 @@ fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {
         list_count: 0,
         file_fonts: None,
         list_level_counts: Vec::new(),
+        type_path_paint: None,
         cached_bounds: None,
         cached_baselines: Vec::new(),
         cached_ink: None,
@@ -1939,26 +1940,25 @@ pub(crate) fn editing_range(s: &mut Session) -> Result<Option<(NodeId, usize, us
 /// The Type tool's selected text while it edits, as [`editing_range`] reads it, with its typing
 /// session left running.
 pub(crate) fn selected_range(s: &Session) -> Option<(NodeId, usize, usize)> {
+    selection_scope(s).map(|(id, start, end, _)| (id, start, end))
+}
+
+/// The current character range, with the flag for Select All across a threaded story.
+pub(crate) fn selection_scope(s: &Session) -> Option<(NodeId, usize, usize, bool)> {
     if !s.tool_has_text_selection() {
         return None;
     }
     let o = s.tool_options();
     let id = o.get("editing").and_then(Value::as_u64).map(NodeId)?;
     let at = |k: &str| byte_param(&o, k).unwrap_or(0);
-    Some((id, at("start"), at("end")))
+    let story = o.get("story").and_then(Value::as_array).is_some_and(|ids| !ids.is_empty());
+    Some((id, at("start"), at("end"), story))
 }
 
 /// The frames of the story whose whole text the Type tool has selected after Select All in a
 /// frame of threaded text, in thread order; empty when its selection is in one type object.
 pub(crate) fn editing_story(s: &Session) -> Vec<NodeId> {
-    if !s.tool_has_text_selection() {
-        return vec![];
-    }
-    let o = s.tool_options();
-    let Some(id) = o.get("editing").and_then(Value::as_u64).map(NodeId) else { return vec![] };
-    if !o.get("story").and_then(Value::as_array).is_some_and(|ids| !ids.is_empty()) {
-        return vec![];
-    }
+    let Some((id, _, _, true)) = selection_scope(s) else { return vec![] };
     s.active().map(|st| super::threads::story_of(&st.doc, id)).unwrap_or_default()
 }
 
@@ -2211,6 +2211,7 @@ fn headline_tracking(t: &TextObject, target: f64) -> Option<f64> {
             list_count: 0,
             file_fonts: None,
             list_level_counts: Vec::new(),
+            type_path_paint: None,
             cached_bounds: None,
             cached_baselines: Vec::new(),
             cached_ink: None,

@@ -11,7 +11,7 @@ use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{
     AppearanceItem, Document, FillLayer, LineCap, LineJoin, Node, NodeId, NodeKind, SVG_EVENTS, StrokeAlign, StrokeLayer, TextKind, TextObject, Unit,
 };
-use vectorcraft_doc::{CharStyle, ImageBlob, Justify};
+use vectorcraft_doc::{CharStyle, ImageBlob, Justify, LinkInfo};
 use vectorcraft_effects::stroke::{self, Written, WrittenShape};
 
 use vectorcraft_text::{FontDb, FontFace};
@@ -39,11 +39,20 @@ use text::FontUse;
 
 const UNIQUE_PLACEHOLDER: &str = "u_vc_unique_-";
 
-pub(crate) fn export(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>) -> Output {
-    vectorcraft_doc::symbol_overrides::with_source_inks(|| export_scoped(doc, opts, native))
+/// The source used by an emitted SVG image.
+pub enum ImageSource<'a> {
+    Pixels(&'a ImageBlob),
+    External { link: &'a LinkInfo, blob: Option<&'a ImageBlob> },
 }
 
-fn export_scoped(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>) -> Output {
+/// A callback receiving the drawing document, image key and emitted source.
+pub type ImageSourceObserver<'a> = dyn Fn(&Document, &str, ImageSource<'_>) + 'a;
+
+pub(crate) fn export(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, observe: Option<&ImageSourceObserver<'_>>) -> Output {
+    vectorcraft_doc::symbol_overrides::with_source_inks(|| export_scoped(doc, opts, native, observe))
+}
+
+fn export_scoped(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, observe: Option<&ImageSourceObserver<'_>>) -> Output {
     // Live geometry effects (Roughen, Warp, Offset Path, Effect → Pathfinder…) export as their result.
     // An instance of a symbol whose art has such effects is written as that art placed by the
     // instance and then baked, as the canvas draws it; other symbols keep one `<symbol>` def.
@@ -54,11 +63,11 @@ fn export_scoped(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>) ->
     let baked = vectorcraft_effects::bake_document_placing_symbols(doc, true, layers);
     let doc = baked.as_ref().unwrap_or(doc);
     if opts.object_ids != ObjectIds::Unique {
-        return write(doc, opts, native, "");
+        return write(doc, opts, native, "", observe);
     }
     // Unique ids: write the body once with a placeholder prefix ([`UNIQUE_PLACEHOLDER`]),
     // hash the result, and replace the placeholder with the computed prefix in a single pass.
-    let mut out = write(doc, opts, native, UNIQUE_PLACEHOLDER);
+    let mut out = write(doc, opts, native, UNIQUE_PLACEHOLDER, observe);
     let prefix = format!("u{:010x}-", fnv1a(out.svg.as_bytes()) & 0xff_ffff_ffff);
     out.svg = out.svg.replace(UNIQUE_PLACEHOLDER, &prefix);
     if opts.preserve_editing && native.is_some() {
@@ -106,7 +115,7 @@ fn physical_num(v: f64) -> String {
 
 /// `doc` as SVG with `opts`, the native file `native` embedded for Preserve Editing, its generated
 /// ids starting with `id_prefix`.
-fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix: &str) -> Output {
+fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix: &str, observe_image: Option<&ImageSourceObserver<'_>>) -> Output {
     let rect = opts
         .artboard
         .and_then(|i| doc.artboards.get(i))
@@ -117,6 +126,7 @@ fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix:
     let mut w = Writer {
         doc,
         opts,
+        decimals: opts.decimals,
         xf: Affine::translate((-rect.x0, -rect.y0)),
         body: String::new(),
         defs: String::new(),
@@ -131,9 +141,11 @@ fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix:
         patterns: HashMap::new(),
         gradients: HashMap::new(),
         pattern_nest: 0,
+        filter_context: FilterContext::default(),
         brushes: None,
         knockout: doc.page_knockout,
         anonymous: false,
+        suppress_identity: false,
         knockout_filters: HashMap::new(),
         region_boxes: None,
         art_reach: HashMap::new(),
@@ -141,6 +153,7 @@ fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix:
         setting_notes: vec![],
         id_prefix,
         linked: Vec::new(),
+        observe_image,
         instance_xf: Affine::IDENTITY,
         symbols: HashMap::new(),
         symbol_lookup: doc.symbol_boxes(),
@@ -297,11 +310,35 @@ fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix:
 /// component bits, since its midtones are tints in that model.
 type ColorizedKey = (String, u32, u32, Option<[u8; 3]>, bool, Option<[u32; 5]>);
 
-type SharedImageKey = (String, u32, u32, Option<String>);
+// Shared external images must carry the same saved source identity to the observer.
+type SharedImageLink = (String, Option<String>, BTreeMap<String, String>);
+type SharedImageKey = (String, u32, u32, Option<SharedImageLink>);
+
+#[derive(Clone, Copy, Default)]
+struct FilterContext {
+    /// Art that contributes geometry to an emitted live SVG filter's input.
+    active: bool,
+    /// During a symbol definition, whether the inherited filter changes its art.
+    symbol_depends_on_filter: Option<bool>,
+}
+
+impl FilterContext {
+    fn check_clear_bounds(self) -> bool {
+        self.active || self.symbol_depends_on_filter == Some(false)
+    }
+
+    fn note_filter_dependent_art(&mut self) {
+        if let Some(depends) = &mut self.symbol_depends_on_filter {
+            *depends = true;
+        }
+    }
+}
 
 struct Writer<'a> {
     doc: &'a Document,
     opts: &'a ExportOptions,
+    /// Coordinate precision, increased when an enclosing transform magnifies the user space.
+    decimals: u8,
     /// Document → SVG user space (artboard origin translation, symbol instance transforms).
     xf: Affine,
     body: String,
@@ -324,10 +361,13 @@ struct Writer<'a> {
     /// Gradient def ids by content (everything but the id).
     gradients: HashMap<String, String>,
     pattern_nest: u32,
+    filter_context: FilterContext,
     /// Whether the group being written is a knockout group (what its neutral children inherit).
     knockout: bool,
     /// Writing a copy of an object (a knockout mask): no object ids, so they stay unique.
     anonymous: bool,
+    /// Suppress duplicate object identity while retaining character links.
+    suppress_identity: bool,
     /// The filters that paint art black keeping its alpha (knockout masks), by the region
     /// attributes they were defined with.
     knockout_filters: HashMap<String, String>,
@@ -345,6 +385,7 @@ struct Writer<'a> {
     id_prefix: &'a str,
     /// Image files the SVG links to ([`ImageMode::Link`]).
     linked: Vec<LinkedImage>,
+    observe_image: Option<&'a ImageSourceObserver<'a>>,
     /// The transform of the symbol instances written out as their own art around the object
     /// being written (document space; identity outside them and in symbol defs).
     instance_xf: Affine,

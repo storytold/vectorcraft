@@ -16,7 +16,7 @@ use super::{
     CommandSpec, Result, Session, bad, bool_or, checked_id, checked_ids_param, cmd, color_value, has_doc, has_selection, index_opt, ok, str_param,
     switch_or, text_param,
 };
-use crate::DocState;
+use crate::{DocState, LastSelectionCommand};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -98,6 +98,15 @@ pub fn specs() -> Vec<CommandSpec> {
             key
         ),
         cmd!("select.anchors", "Select Anchors", [], None, "{id, anchors: [[subpath, anchor]…], mode: \"set\"|\"add\"|\"toggle\"}", has_doc, anchors),
+        cmd!(
+            "select.typePath",
+            "Select Type Path",
+            [],
+            None,
+            "{ids: [id…], mode?: \"set\"|\"add\"|\"toggle\" (set by default)} select the type path of area type or type on a path, as Direct Selection does with a click on an area's frame or on an anchor of its frame or of a path type's path, and Group Selection with a click on an area's frame. While only type paths are selected, paint.setFill, paint.setStroke, paint.none, paint.swap, paint.default, paint.invert, paint.complement, paint.editGradient, paint.setGradientGeom, stroke.set, stroke.setAdvanced, stroke.widthProfile.set, stroke.weightUp, stroke.weightDown and appearance.setItem without ids or id paint the type paths (drawn behind the characters) instead of the characters, and paint.proxies shows their paint. add and toggle keep the type paths already selected; removing selected type paths keeps the remaining type paths in this mode, and selecting ordinary objects ends it. Attaching selected type to perspective ends type path mode and keeps the object selection. Point type, type in perspective, other objects and targets that are hidden, locked or outside the isolated object are errors that leave the selection unchanged → {count, ids} (resulting selection)",
+            has_doc,
+            type_path
+        ),
         cmd!(
             "select.segments",
             "Select Segments",
@@ -297,7 +306,7 @@ fn similar(s: &mut Session, p: &Value) -> Result<Value> {
             })?;
             // Select › Reselect repeats `all`, whichever attribute is kept by then.
             if let Some(last) = s.doc_mut()?.last_selection_cmd.as_mut() {
-                last.1 = json!({ "by": by.0 });
+                last.params = json!({ "by": by.0 });
             }
             r
         }
@@ -522,19 +531,69 @@ fn none(s: &mut Session, _: &Value) -> Result<Value> {
 
 fn reselect(s: &mut Session, _: &Value) -> Result<Value> {
     let st = s.doc()?;
-    let Some((c, p, from)) = st.last_selection_cmd.clone() else { return ok() };
+    let Some(last) = st.last_selection_cmd.clone() else { return ok() };
     // After Deselect, a Same command takes its reference again from the objects that were selected
-    // when it ran, those still there (#903).
-    let from: Vec<NodeId> = from.into_iter().filter(|id| st.doc.node(*id).is_some()).collect();
-    let restore = st.selection.objects.is_empty() && !from.is_empty();
-    if restore {
-        s.select(|_, sel| sel.set(from))?;
-    }
-    let r = s.execute(&c, &p);
+    // when it ran, those still there (#903), with their target and Appearance context.
+    let restore = st.selection.objects.is_empty() && st.selection.target.is_none() && restore_reselect_source(s, &last)?;
+    let r = s.execute(&last.command, &last.params);
     if restore && r.is_err() {
         s.select(|_, sel| sel.clear())?;
     }
     r
+}
+
+fn restore_reselect_source(s: &mut Session, last: &LastSelectionCommand) -> Result<bool> {
+    let st = s.doc()?;
+    let d = &st.doc;
+    let locks = d.locked_artboards();
+    let target = last.target.filter(|id| d.is_editable_with(&locks, *id) && super::layer::in_isolation(d, st.isolation, *id));
+    let ids: Vec<_> = last
+        .objects
+        .iter()
+        .copied()
+        .filter(|id| {
+            d.node(*id).is_some_and(|n| {
+                !last.type_paths
+                    || (n.extras().perspective.is_none()
+                        && matches!(&n.kind, NodeKind::Text(t) if t.type_path_outline().is_some())
+                        && d.is_editable_with(&locks, *id)
+                        && is_selectable(d, st.isolation, &locks, *id))
+            })
+        })
+        .collect();
+    if ids.is_empty() && target.is_none() {
+        return Ok(false);
+    }
+    s.select(|_, sel| {
+        if last.type_paths {
+            sel.set_type_paths(ids);
+        } else {
+            sel.set(ids);
+        }
+        sel.target = target;
+    })?;
+    let st = s.doc()?;
+    let sel = &st.selection;
+    // The saved row goes back only on the object the command takes its reference from again: the
+    // equal row wherever the stack holds it now, else the row at the saved place while it is still
+    // of the same kind (a fill or stroke edited in place).
+    let refn = same_reference(st, &last.command).ok().map(|(n, _)| n);
+    if let Some((index, row)) = &last.appearance_item
+        && let Some(refn) = refn.filter(|n| Some(n.id) == last.reference)
+        && sel.target == last.target
+        && sel.is_type_paths() == last.type_paths
+        && last.target.as_ref().or(last.objects.first()) == sel.subjects().first()
+    {
+        let rows = &refn.appearance.items;
+        let at = match rows.get(*index) {
+            Some(r) if r == row => Some(*index),
+            r => rows.iter().position(|x| x == row).or(r.filter(|r| r.is_fill() == row.is_fill()).map(|_| *index)),
+        };
+        if let Some(index) = at {
+            s.reactivate_appearance_item(index);
+        }
+    }
+    Ok(true)
 }
 
 fn inverse(s: &mut Session, _: &Value) -> Result<Value> {
@@ -573,6 +632,50 @@ fn toggle(s: &mut Session, p: &Value) -> Result<Value> {
         vec![checked_id(s, value, "select.toggle")?]
     };
     s.select(|_, sel| sel.toggle_all(ids))?;
+    selection_result(s)
+}
+
+/// `select.typePath`: the type paths of area type and type on a path outside perspective
+/// ([`Selection::type_paths`]); every target must be editable and selectable within isolation.
+/// Invalid targets leave the selection unchanged. Attaching selected type to perspective ends this mode during pruning.
+fn type_path(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "select.typePath";
+    let ids = checked_ids_param(s, p, "ids", C)?;
+    if ids.is_empty() {
+        return Err(bad(C, "`ids` must name at least one object"));
+    }
+    let mode = match text_param(p, "mode", C)? {
+        None | Some("set") => "set",
+        Some("add") => "add",
+        Some("toggle") => "toggle",
+        Some(m) => return Err(bad(C, format!("unknown mode {m:?}"))),
+    };
+    let st = s.doc()?;
+    let d = &st.doc;
+    let locks = d.locked_artboards();
+    for id in &ids {
+        let n = d.node(*id).ok_or(super::EngineError::NoNode(*id))?;
+        let has_path = matches!(&n.kind, NodeKind::Text(t) if t.type_path_outline().is_some());
+        if !has_path || n.extras().perspective.is_some() {
+            return Err(bad(C, format!("object {} is not area type or type on a path outside perspective", id.0)));
+        }
+        if !d.is_editable_with(&locks, *id) || !is_selectable(d, st.isolation, &locks, *id) {
+            return Err(bad(C, format!("object {} is hidden, locked or outside the isolated object", id.0)));
+        }
+    }
+    s.select(|_, sel| {
+        let mut picked: Vec<NodeId> = if mode == "set" || !sel.is_type_paths() { vec![] } else { sel.objects.clone() };
+        for id in ids {
+            match picked.iter().position(|x| *x == id) {
+                Some(i) if mode == "toggle" => {
+                    picked.remove(i);
+                }
+                Some(_) => {}
+                None => picked.push(id),
+            }
+        }
+        sel.set_type_paths(picked);
+    })?;
     selection_result(s)
 }
 
@@ -1143,6 +1246,7 @@ impl Members {
     /// [`Selection::add`]: clears what any selection change clears, and selects `id` at the end
     /// unless it is selected.
     fn add(&mut self, sel: &mut Selection, id: NodeId) {
+        sel.type_paths.clear();
         sel.target = None;
         sel.slices.clear();
         sel.symbol_part = None;
@@ -1157,6 +1261,7 @@ impl Members {
     /// [`Selection::remove`]: clears what any selection change clears, and deselects `id` with
     /// its anchors, segments, and the key or key anchor it is.
     fn remove(&mut self, sel: &mut Selection, id: NodeId) {
+        sel.type_paths.remove(&id);
         sel.target = None;
         sel.slices.clear();
         sel.symbol_part = None;
@@ -1273,10 +1378,7 @@ fn by_note(s: &mut Session, p: &Value) -> Result<Value> {
     if found.objects.is_empty() {
         return Err(not_found());
     }
-    let before = st.selection.objects.clone();
-    s.select(|_, sel| sel.set(ids.iter().copied()))?;
-    let st = s.doc_mut()?;
-    st.last_selection_cmd = Some((C.to_string(), selection_params(p), before));
+    select_and_remember(s, C, p, ids)?;
     selection_result(s)
 }
 
@@ -1420,12 +1522,29 @@ fn live_paint_group(parent: Option<&Node>) -> Option<NodeId> {
 pub(crate) fn select_where(s: &mut Session, cmd: &str, p: &Value, f: impl Fn(&Document, &Node, Option<&Node>) -> bool) -> Result<Value> {
     let st = s.doc()?;
     let ids = matching(&st.doc, st.isolation, |n, parent| f(&st.doc, n, parent));
-    let from = st.selection.objects.clone();
-    s.select(|_, sel| sel.set(ids.iter().copied()))?;
-    let st = s.doc_mut()?;
-    st.last_selection_cmd = Some((cmd.to_string(), selection_params(p), from));
+    select_and_remember(s, cmd, p, ids)?;
     // The objects selected, after Lock Guides has left out guide paths.
-    Ok(json!({ "count": st.selection.objects.len() }))
+    Ok(json!({ "count": s.doc()?.selection.objects.len() }))
+}
+
+/// Select the results of a repeatable command, remembering how it read its reference.
+pub(super) fn select_and_remember(s: &mut Session, cmd: &str, p: &Value, ids: Vec<NodeId>) -> Result<()> {
+    let st = s.doc()?;
+    let sel = &st.selection;
+    // The active row as Select Same reads it: at its index in the reference object's own stack.
+    let refn = same_reference(st, cmd).ok().map(|(n, _)| n);
+    let last = LastSelectionCommand {
+        command: cmd.to_string(),
+        params: selection_params(p),
+        objects: sel.objects.clone(),
+        target: sel.target,
+        type_paths: sel.is_type_paths(),
+        reference: refn.map(|n| n.id),
+        appearance_item: s.appearance_item().and_then(|i| Some((i, refn?.appearance.items.get(i)?.clone()))),
+    };
+    s.select(|_, sel| sel.set(ids))?;
+    s.doc_mut()?.last_selection_cmd = Some(last);
+    Ok(())
 }
 
 /// The objects [`walk_selectable`] visits that `f` accepts, in paint order, not looking inside

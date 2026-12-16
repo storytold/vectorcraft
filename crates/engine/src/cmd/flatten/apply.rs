@@ -806,7 +806,7 @@ fn ramp_fill(elems: &[Elem], sources: &[usize], path: &PathData, placed: &Placed
     }
     let stops = stops.into_iter().map(|(t, c)| GradientStop { opacity: c[4], ..GradientStop::new(t, color(c)) }).collect();
     let gradient = Gradient { stops, spread: g.gradient.spread, repeats: g.gradient.repeats, ..Gradient::new(g.gradient.kind, vec![]) };
-    let paint = GradientPaint { gradient, geom: g.geom, angle: g.angle, swatch: None, freeform: None };
+    let paint = GradientPaint { geom: g.geom, angle: g.angle, ..GradientPaint::new(gradient) };
     // Writers unroll spread gradients over the region bounds. Refuse both truncated runs and
     // stop-budget reduction: either would change a fit already accepted at our tolerance.
     if paint.gradient.is_spread() {
@@ -1079,9 +1079,7 @@ pub(super) fn opaque(n: &mut Node) {
             AppearanceItem::Stroke(s) => (s.opacity, s.blend) = (1.0, BlendMode::Normal),
         }
         if let Paint::Gradient(g) = i.paint_mut() {
-            let points = g.freeform.as_ref().filter(|f| g.gradient.kind == vectorcraft_color::GradientKind::Freeform && !f.points.is_empty());
-            let draws = points.map_or_else(|| g.gradient.stops.iter().any(|s| s.opacity > 0.0), |f| f.points.iter().any(|p| p.opacity > 0.0));
-            if !draws {
+            if !crate::cmd::paint::gradient_has_positive_opacity(g) {
                 continue;
             }
             for stop in &mut g.gradient.stops {
@@ -1320,15 +1318,12 @@ fn normalize_node_transparency(d: &mut Document, n: &mut Node) -> bool {
 }
 
 fn sanitize_container_transparency(n: &mut Node) {
-    if n.is_container() {
+    // Compound paths own their paint, even though they have children.
+    if matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
         clear_transparency(n);
-        if let Some(children) = n.children_mut() {
-            for c in children.iter_mut() {
-                if c.is_container() {
-                    sanitize_container_transparency(Arc::make_mut(c));
-                }
-            }
-        }
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        sanitize_container_transparency(Arc::make_mut(c));
     }
 }
 

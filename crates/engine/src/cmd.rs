@@ -7,7 +7,7 @@ pub(crate) mod appearance;
 pub mod arrowheads;
 mod artboardalign;
 mod assets;
-pub use assets::collects_art;
+pub use assets::{collects_art, export_file_names as asset_export_file_names};
 mod attributes;
 pub mod bevels;
 pub mod brushlib;
@@ -20,6 +20,7 @@ pub mod colortheme;
 pub mod compositefonts;
 mod compoundshape;
 pub mod conceptvector;
+pub(crate) mod connector;
 pub(crate) mod create;
 mod css;
 mod cut;
@@ -59,6 +60,7 @@ pub mod library;
 pub mod linkfiles;
 pub mod links;
 mod live;
+pub(crate) use live::MeshCreate;
 pub(crate) mod maskedit;
 pub(crate) mod menucmds;
 pub(crate) mod newart;
@@ -124,6 +126,7 @@ pub(crate) mod threads;
 pub mod toast;
 pub(crate) mod typecmd;
 mod typemenu;
+pub(crate) mod typepath;
 mod variablecmds;
 pub(crate) mod views;
 pub mod wand;
@@ -178,6 +181,54 @@ pub struct CommandInfo {
     /// The same schema in the form an MCP tool's `inputSchema` takes ([`input_schema`]).
     #[serde(rename = "inputSchema", skip_serializing_if = "Option::is_none")]
     pub input_schema: Option<Value>,
+}
+
+/// Narrows a serialized command catalogue: `filter` (or `query`) on the
+/// id, label and menu path, `menu` on the menu path, `enabledOnly`, and `brief` (no `params`
+/// text, `schema` or `inputSchema`: the full catalogue is too large for many clients, #2173).
+pub fn filter_command_catalog(all: Value, a: &Value) -> Value {
+    let text = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_lowercase).filter(|s| !s.is_empty());
+    let needle = text("filter").or_else(|| text("query"));
+    let in_menu = text("menu");
+    let enabled_only = a.get("enabledOnly").and_then(Value::as_bool).unwrap_or(false);
+    let brief = a.get("brief").and_then(Value::as_bool).unwrap_or(false);
+    if needle.is_none() && in_menu.is_none() && !enabled_only && !brief {
+        return all;
+    }
+    let Value::Array(list) = all else { return all };
+    let menu_path = |c: &Value, sep: &str| {
+        c.get("menu")
+            .and_then(Value::as_array)
+            .map(|m| m.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(sep))
+            .unwrap_or_default()
+            .to_lowercase()
+    };
+    let hit = |c: &Value| {
+        if enabled_only && c.get("enabled").and_then(Value::as_bool) == Some(false) {
+            return false;
+        }
+        if let Some(m) = &in_menu
+            && !menu_path(c, " > ").contains(m.as_str())
+        {
+            return false;
+        }
+        let Some(n) = &needle else { return true };
+        let field = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or("").to_lowercase();
+        field("id").contains(n.as_str()) || field("label").contains(n.as_str()) || menu_path(c, " ").contains(n.as_str())
+    };
+    Value::Array(
+        list.into_iter()
+            .filter(hit)
+            .map(|mut c| {
+                if brief && let Some(o) = c.as_object_mut() {
+                    for key in ["params", "schema", "inputSchema"] {
+                        o.remove(key);
+                    }
+                }
+                c
+            })
+            .collect(),
+    )
 }
 
 /// `schema` as an MCP tool input schema: the root `type` is `"object"`, since the arguments are
@@ -248,6 +299,11 @@ pub fn has_anchors(s: &Session) -> std::result::Result<(), String> {
 pub fn has_multi(s: &Session) -> std::result::Result<(), String> {
     let st = s.active().ok_or("no document open")?;
     if st.selection.len() < 2 { Err("select at least two objects".into()) } else { Ok(()) }
+}
+/// The outermost selected objects in paint order, for commands that act on whole objects.
+/// Returns an empty list when there is no document, no selection, or a selected part of a dynamic symbol instance.
+pub fn selected_root_ids(s: &Session) -> Vec<NodeId> {
+    edit::selected_roots(s).unwrap_or_default()
 }
 /// The isolated group, layer or object in isolation mode. Pattern editing mode, opacity mask
 /// editing and symbol editing mode isolate their own layer, which does not count here; an object
@@ -347,6 +403,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(live::specs());
         v.extend(colorcmds::specs());
         v.extend(colormgmt::specs());
+        v.extend(connector::specs());
         v.extend(typemenu::specs());
         v.extend(textedit::specs());
         v.extend(inline::specs());
@@ -946,6 +1003,7 @@ pub(crate) const MAX_IMPORTED_PRESETS: usize = 1000;
 pub(crate) use addons::{DecodedImages, refresh_color_masks};
 /// Packaging Tools' blanks and the objects their print leaves out, for the Fold Preview window.
 pub use addons::{FoldAngles, fold_source, print_hidden, selection_fold_angles, selection_fold_lines};
+pub use addons::{selection_has_corner_target, selection_has_edit_points_target, selection_has_releasable_container};
 pub use colorcmds::{Backdrop, contrast_measure, contrast_pick_backdrop, contrast_shown};
 /// Document Info's category titles, the Objects category's count labels, and how its image rows
 /// write a resolution and a number of bytes.
@@ -954,14 +1012,20 @@ pub use docmenu::guide_indexes;
 pub(crate) use edit::{Unrecorded, artboard_tool_picks, settle_interaction, typing_in_progress};
 /// The Layers panel refuses the drops `layer.move` refuses: into a locked layer or group.
 pub use layer::locked_within;
-pub(crate) use object::bounds_rewrite;
+pub use object::selection_has_clipping_release_target;
+pub(crate) use object::{bounds_rewrite, transform_with_snap_warning};
 pub(crate) use object::{keep_aligned_in, refresh_pixel_aligned, refresh_positional_masks};
 /// The rules `object.scale`, `object.reflect` and `object.shear` check their params with.
 pub use object::{reflect_axis, scale_factors, shear_tangent};
-pub(crate) use paint::{asks_defaults_only, painting_tool_of};
+pub(crate) use paint::painting_tool_of;
 pub use plugin_call::{Location, ParamsPlace, key_location, location_in, location_keys};
 pub use select::SIMILAR;
 pub(crate) use vectorcraft_doc::range::parse_range;
+
+/// Whether the command explicitly requests the default-paint route, before it runs.
+pub(crate) fn asks_defaults_only(id: &str, p: &Value) -> bool {
+    paint::asks_defaults_only(p) || (id == "paint.sampleColor" && xform::sample_has_empty_ids(p))
+}
 
 /// What the fill and stroke proxies read from the selected objects, kept with the selection
 /// ([`crate::doc_state::SelectionRecord`]).

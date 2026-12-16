@@ -233,7 +233,7 @@ fn run_steps(
         if s.previewing && s.active().map(|d| d.uid) != start {
             return Err(bad("command.batch", "a batch preview cannot switch documents"));
         }
-        grouped.push(step_groups(s, start, &held));
+        grouped.push(step_groups(s, &id, start, &held));
         // The step's journal entry records what it took from the preferences or the clock (a
         // save's date, a new document's), as a command of its own would, and the artboard defaults
         // filled in above. A preview can then append standalone commands without giving them its
@@ -266,18 +266,19 @@ pub(crate) fn save_without_file(id: &str, reply: &Value) -> Option<&'static str>
 /// changed, each group it opened and edited, and the group of the document with [`DocState::uid`]
 /// `start` when it started there and ended there. With the index of the document it left active
 /// when it changed the active document.
-fn step_groups(s: &Session, start: Option<u64>, held: &[(u64, Arc<Document>)]) -> (Vec<u64>, Option<usize>) {
+fn step_groups(s: &Session, id: &str, start: Option<u64>, held: &[(u64, Arc<Document>)]) -> (Vec<u64>, Option<usize>) {
     let end = s.active().map(|d| d.uid);
     let uids = s
         .docs
         .iter()
         .filter(|st| {
             st.undo_group.as_ref().is_some_and(|g| {
+                let started = start == Some(st.uid) && end == start;
                 let edited = match held.iter().find(|(uid, _)| *uid == st.uid) {
                     Some((_, d)) => !Arc::ptr_eq(d, &st.doc),
                     None => g.first.is_some(),
                 };
-                edited || (start == Some(st.uid) && end == start)
+                (edited || started) && !(started && g.keeps_history_move(id, &st.history))
             })
         })
         .map(|st| st.uid)

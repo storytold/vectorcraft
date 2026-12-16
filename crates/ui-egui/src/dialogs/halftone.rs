@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use vectorcraft_effects::addons::halftone::{MAX_SEED, MIN_DOT_DEFAULT, MIN_DOT_RANGE, SPREAD_DEFAULT, SPREAD_RANGE};
 
 use super::form::{fields_of, json_of};
+use super::halftone_pictures;
 use super::host::{HeldOptions, open_held_with};
 use super::preview::LivePreview;
 use crate::VectorcraftApp;
@@ -103,10 +104,12 @@ pub(crate) fn screen_params(live: bool, fields: &DialogFields) -> Vec<Param> {
     let custom = !scattered && !named_style(fields);
     let mut rows = vec![];
     if !scattered {
-        rows.push(Param::new("style", tl!("Style"), ParamKind::choice(options(&styles), Some("custom".into()))));
+        let style = Param::new("style", tl!("Style"), ParamKind::choice(options(&styles), Some("custom".into())));
+        rows.push(halftone_pictures::with_styles(style, fields));
     }
     if custom {
-        rows.push(Param::new("shape", tl!("Shape"), ParamKind::choice(options(&shapes), Some("circle".into()))));
+        let shape = Param::new("shape", tl!("Shape"), ParamKind::choice(options(&shapes), Some("circle".into())));
+        rows.push(halftone_pictures::with_shapes(shape, fields));
     }
     rows.push(Param::new("frequency", tl!("Frequency"), ParamKind::range(1.0, 150.0, 20.0, SliderScale::Linear)).unit(UnitKind::LinesPerInch));
     if custom {

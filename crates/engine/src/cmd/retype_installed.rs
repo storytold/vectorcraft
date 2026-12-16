@@ -286,7 +286,7 @@ fn search_sought(
         }
         let wanted = |f: &FontFace| styles.iter().any(|(family, style)| f.family.eq_ignore_ascii_case(family) && f.style.eq_ignore_ascii_case(style));
         let faces: Vec<Arc<FontFace>> = file.faces.into_iter().filter(|f| wanted(f)).collect();
-        for (j, face) in faces.iter().enumerate() {
+        'face: for (j, face) in faces.iter().enumerate() {
             if out.faces.len() >= limits.faces {
                 // The faces not compared past the cap: the rest of this file's and the later files'.
                 out.skipped += styles.len().saturating_sub(j) + files.iter().skip(i + 1).map(|f| f.2.len()).sum::<usize>();
@@ -332,16 +332,12 @@ fn search_sought(
                 // a split shape is not found. The latest are kept: the oldest goes when the cap is
                 // reached.
                 if !every && open(&matched) {
-                    #[cfg(test)]
-                    KEPT_PARTIAL.with(|n| n.set(n.get() + 1));
-                    if partial.len() >= MAX_FACES {
-                        partial.remove(0);
-                    }
-                    partial.push((face.clone(), index));
+                    keep_partial(&mut partial, face.clone(), index);
                 }
                 continue;
             }
-            let loaded = load(db, face);
+            // A face whose file was written again since the read is not found: the next search reads the file anew.
+            let Some(loaded) = load(db, face) else { continue };
             let same = loaded.id() == face.id();
             let (mut fits, index) = still_fit(db, face, &loaded, index, keys, near, fits, &fit);
             if fits.is_empty() {
@@ -350,27 +346,39 @@ fn search_sought(
             // The faces read before whose glyphs the shapes it fits use, loaded with it: those
             // that leave room under the cap, or else only the shapes it fits without them. A face
             // loaded in place of the one read is matched again for them.
-            let matches: Vec<Vec<super::GlyphMatch>> = if same {
-                first.into_iter().flat_map(|(_, p)| p).collect()
-            } else {
-                fits.iter().flat_map(|k| parts_with(&parts, &index, *k)).collect()
-            };
+            let mut matches = if same { first } else { fits.iter().map(|&k| (k, parts_with(&parts, &index, k))).collect() };
             let held: Vec<&Arc<FontFace>> = index.faces().iter().chain(found.iter().flat_map(|ix| ix.faces())).chain(&out.faces).collect();
-            let (mut used, mut with_loaded) = companions(&matches, &held, beside, &partial);
-            if out.faces.len() + used.len() + with_loaded.len() >= limits.faces {
-                let alone: Vec<&RetypeIndex> = found.iter().chain(std::iter::once(&index)).collect();
-                fits.retain(|k| shapes.get(*k).is_some_and(|s| found_in(&alone, s, tolerance)));
-                used.clear();
-                with_loaded.clear();
-                if fits.is_empty() {
-                    continue;
+            let (loaded_companions, with_loaded) = loop {
+                let (used, with_loaded) = companions(matches.iter().flat_map(|(_, parts)| parts).map(Vec::as_slice), &held, beside, &partial);
+                if out.faces.len() + used.len() + with_loaded.len() >= limits.faces {
+                    let alone: Vec<&RetypeIndex> = found.iter().chain(std::iter::once(&index)).collect();
+                    fits.retain(|k| shapes.get(*k).is_some_and(|s| found_in(&alone, s, tolerance)));
+                    if fits.is_empty() {
+                        continue 'face;
+                    }
+                    break (vec![], vec![]);
                 }
-            }
+                let stale_ids = match load_companions(db, &used, &mut partial) {
+                    Ok(loaded_companions) => break (loaded_companions, with_loaded),
+                    Err(stale_ids) => stale_ids,
+                };
+                let remaining: Vec<&RetypeIndex> = partial.iter().map(|(_, ix)| ix).collect();
+                drop_stale(&mut matches, &stale_ids, &|k| parts_with(&remaining, &index, k));
+                if matches.is_empty() {
+                    // A later face can complete a split shape with the current face, kept as a face
+                    // that completes no shape is kept above.
+                    if !every && open(&matched) {
+                        keep_partial(&mut partial, loaded, index);
+                    }
+                    continue 'face;
+                }
+                fits.clear();
+                fits.extend(matches.iter().map(|(k, _)| *k));
+            };
             let mut shadowed = false;
             let mut promoted: Vec<Arc<FontFace>> = vec![];
-            for at in used.into_iter().rev() {
+            for (at, loaded) in loaded_companions {
                 let (read, ix) = partial.remove(at);
-                let loaded = load(db, &read);
                 let ix = if loaded.id() == read.id() {
                     ix
                 } else {
@@ -428,18 +436,79 @@ fn search_sought(
     Ok(out)
 }
 
+/// `face` and its index kept in `partial` for a later face to complete a split shape with: the
+/// latest [`MAX_FACES`] are kept, and the oldest goes when the cap is reached.
+fn keep_partial(partial: &mut Vec<(Arc<FontFace>, RetypeIndex)>, face: Arc<FontFace>, index: RetypeIndex) {
+    #[cfg(test)]
+    KEPT_PARTIAL.with(|n| n.set(n.get() + 1));
+    if partial.len() >= MAX_FACES {
+        partial.remove(0);
+    }
+    partial.push((face, index));
+}
+
+/// The faces of `partial` at `used` (places in order) loaded ([`load`]), the last place first,
+/// with `partial` unchanged; or, when the files of some were written again since they were read,
+/// the ids of those faces, removed from `partial` and not loaded. The files are checked before any
+/// face loads, so none loads when one is found changed then; a file written again between that
+/// check and its face's load leaves the faces loaded before it loaded, and the rest unloaded.
+fn load_companions(
+    db: &FontDb,
+    used: &[usize],
+    partial: &mut Vec<(Arc<FontFace>, RetypeIndex)>,
+) -> std::result::Result<Vec<(usize, Arc<FontFace>)>, Vec<u32>> {
+    let changed: Vec<usize> = used.iter().rev().copied().filter(|&at| partial.get(at).is_some_and(|(read, _)| !read.file_unchanged())).collect();
+    let mut stale: Vec<u32> = changed.into_iter().map(|at| partial.remove(at).0.id()).collect();
+    if !stale.is_empty() {
+        return Err(stale);
+    }
+    let mut loaded = Vec::new();
+    for &at in used.iter().rev() {
+        let Some((read, _)) = partial.get(at) else { continue };
+        match load(db, read) {
+            Some(face) => loaded.push((at, face)),
+            None => {
+                stale.push(partial.remove(at).0.id());
+                break;
+            }
+        }
+    }
+    if stale.is_empty() { Ok(loaded) } else { Err(stale) }
+}
+
+/// `matches` (each shape's place and the candidates of its parts) without the candidates in the
+/// faces of `stale`: a shape that has a part left with none is matched again with `rematch`, and
+/// leaves `matches` when that matches nothing.
+fn drop_stale(matches: &mut Vec<(usize, Vec<Vec<super::GlyphMatch>>)>, stale: &[u32], rematch: &dyn Fn(usize) -> Vec<Vec<super::GlyphMatch>>) {
+    matches.retain_mut(|(k, parts)| {
+        for part in parts.iter_mut() {
+            part.retain(|m| !stale.contains(&m.face.id()));
+        }
+        if parts.iter().any(Vec::is_empty) {
+            *parts = rematch(*k);
+        }
+        !parts.is_empty()
+    });
+}
+
 #[cfg(test)]
 thread_local! {
     /// How many times a search on this thread kept a face it read in `partial`.
     static KEPT_PARTIAL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Called by a search on this thread with each face it read, just before loading it.
+    static BEFORE_LOAD: std::cell::RefCell<Option<BeforeLoad>> = const { std::cell::RefCell::new(None) };
 }
+
+/// [`BEFORE_LOAD`]'s hook.
+#[cfg(test)]
+type BeforeLoad = Box<dyn Fn(&Arc<FontFace>)>;
 
 /// For each of `parts` (each part's candidates) that none of the faces of `held` has a glyph of,
 /// one face that does: a loaded face of `beside` (the command compares it with the face found),
 /// or else a face of `partial`, read before. The places in `partial` of those, in order, and the
 /// loaded faces.
-fn companions(
-    parts: &[Vec<super::GlyphMatch>],
+fn companions<'a>(
+    parts: impl IntoIterator<Item = &'a [super::GlyphMatch]>,
     held: &[&Arc<FontFace>],
     beside: &[&RetypeIndex],
     partial: &[(Arc<FontFace>, RetypeIndex)],
@@ -506,7 +575,14 @@ fn still_fit(
 
 /// `face` (read from an installed file and not loaded) loaded into `db` as it was read
 /// ([`FontDb::load_read_face`]): neither its file nor the family's other files are read again.
-fn load(db: &FontDb, face: &Arc<FontFace>) -> Arc<FontFace> {
+/// `None`, with nothing loaded, when its file was written again since it was read.
+fn load(db: &FontDb, face: &Arc<FontFace>) -> Option<Arc<FontFace>> {
+    #[cfg(test)]
+    BEFORE_LOAD.with(|hook| {
+        if let Some(hook) = hook.borrow().as_ref() {
+            hook(face);
+        }
+    });
     db.load_read_face(face.clone())
 }
 

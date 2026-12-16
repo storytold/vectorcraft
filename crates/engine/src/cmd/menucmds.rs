@@ -9,7 +9,7 @@ use craft_geom::{Affine, Anchor, Homography, PathData, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::marks::{MarkStyle, TrimMarks};
-use vectorcraft_doc::{Appearance, ImageObject, LiveShape, Node, NodeId, NodeKind, RasterColorModel, RasterEffectsSettings, Scaling};
+use vectorcraft_doc::{Appearance, ImageObject, LiveShape, Node, NodeId, NodeKind, RasterColorModel, Scaling};
 use vectorcraft_render::AntiAlias;
 use vectorcraft_render::encode::{RasterExportOptions, RasterFormat};
 
@@ -655,7 +655,7 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
     if roots.is_empty() || (!copy && !scales_change && mh == 0.0 && mv == 0.0 && rot == 0.0 && !rx && !ry) {
         return Ok(ids_json(&roots));
     }
-    let ids = s.edit(label, |d, sel| {
+    let ids = s.edit_with_mesh_transforms(label, |d, sel, record| {
         let targets = if copy { duplicate_in(d, sel, &roots, Affine::IDENTITY)? } else { roots.clone() };
         // Measure each object's geometric bounds first, with symbol instances measured by their art.
         let symbols = d.symbol_boxes();
@@ -686,7 +686,7 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
                 k_mv = mv * (r_mv * 2.0 - 1.0);
                 k_rot = rot * (r_rot * 2.0 - 1.0);
             }
-            // The object's own box, turned with it, as the Transform panel and the dialog show it:
+            // The object's own box, turned with it, as the dialog shows it:
             // the scales act along its axes, about that box's reference point, so a turned square
             // keeps its shape and the size the dialog shows is the one it takes.
             let frame = vectorcraft_doc::OrientedBox { angle: d.bbox_angle(&[*id]), rect: own };
@@ -698,6 +698,9 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
             let m = Affine::translate((k_mh, k_mv)) * about(o, frame.conjugate(scale));
             if let Some(n) = d.node_mut(*id) {
                 super::object::transform_node(n, m, sc, objects);
+                if objects && !copy {
+                    record(*id, m, sc);
+                }
             }
             if objects {
                 super::object::keep_compound_aligned(d, *id, sc);
@@ -739,8 +742,9 @@ pub(crate) fn unique_key(d: &vectorcraft_doc::Document, stem: &str) -> String {
     }
 }
 
-/// `doc` rendered over `region` with `opts` in colour model `color` (premultiplied RGBA), with the
-/// note that an image in it couldn't be decoded ([`super::rasterfx::undecoded_warning`]).
+/// `doc` rendered over `region` with `opts` in colour model `color` (premultiplied RGBA; the
+/// background of `opts`, when it has one, is opaque and under all of `region`), with the note
+/// that an image in it couldn't be decoded ([`super::rasterfx::undecoded_warning`]).
 fn render_pixels(
     doc: &vectorcraft_doc::Document,
     region: Rect,
@@ -759,7 +763,7 @@ fn render_pixels(
     let failed = vectorcraft_render::decode_failures();
     let mut img = r.render_region_with(doc, region, scale, opts);
     let warning = super::rasterfx::undecoded_warning(failed);
-    RasterEffectsSettings { color_model: color, ..Default::default() }.finish_pixels(&mut img.pixels);
+    color.convert_pixels(&mut img.pixels, opts.background.is_some());
     Ok((img, warning))
 }
 
@@ -2007,10 +2011,12 @@ fn rearrange_artboards(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let ids: Vec<NodeId> = art.iter().map(|(id, _)| *id).collect();
     let sc = Scaling { patterns: super::object::transform_patterns(s, p, &ids)?, ..Scaling::default() };
-    s.edit("Rearrange Artboards", |d, _| {
+    s.edit_with_mesh_transforms("Rearrange Artboards", |d, _, record| {
         for (id, dl) in &art {
             if let Some(n) = d.node_mut(*id) {
-                n.transform(Affine::translate(*dl), sc);
+                let xf = Affine::translate(*dl);
+                n.transform(xf, sc);
+                record(*id, xf, sc);
                 super::object::keep_pixel_aligned(n, sc);
             }
         }

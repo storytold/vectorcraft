@@ -66,6 +66,7 @@ use vectorcraft_doc::{Document, NodeId, Selection, Unit};
 
 pub use catalog::{TOOL_GROUPS, ToolInfo, tool_info};
 
+pub mod connector;
 mod context;
 mod cursor;
 mod input;
@@ -244,6 +245,10 @@ pub trait Tool: Send {
     /// a tool that takes a key only without modifiers leaves the modified presses to the shortcuts.
     fn claims_key_with(&self, cx: &ToolContext, key: ToolKey, _mods: Mods) -> bool {
         self.claims_key(cx, key)
+    }
+    /// The on or off state of a toggle the tool can change with `key` now.
+    fn key_toggle_state(&self, _cx: &ToolContext, _key: ToolKey) -> Option<bool> {
+        None
     }
     /// Has the tool started something that Escape ends while no button is pressed (a path being
     /// drawn, the Blend tool's first pick)? That Escape ends nothing else, such as isolation mode or
@@ -433,6 +438,7 @@ pub fn create(id: &str) -> Box<dyn Tool> {
         "groupSelection" => Box::new(direct::DirectSelectionTool::new(true)),
         "pen" => Box::new(pen::PenTool::default()),
         "dimension" => Box::new(dimension::DimensionTool::default()),
+        connector::ID => Box::new(connector::ConnectorTool::default()),
         "type" | "areaType" | "typeOnPath" | "verticalType" | "verticalAreaType" | "verticalTypeOnPath" => Box::new(text::TypeTool::new(id)),
         "rectangle" | "roundedRectangle" | "ellipse" | "polygon" | "star" | "lineSegment" => Box::new(shape::ShapeTool::new(id)),
         circle::ID => Box::new(circle::CircleTool::default()),
@@ -754,6 +760,7 @@ pub(crate) mod testutil {
             smart_guides: true,
             guides: true,
             guides_visible: true,
+            hide_templates: false,
             snap_to_grid: false,
             force_snap_to_grid: true,
             show_bbox: true,

@@ -57,12 +57,13 @@ pub(super) enum KeptImage {
     /// The image on its own grid, as [`Renderer::rasterize_image`] makes it, and how many images
     /// in the content failed to decode while it was made ([`crate::paint::decode_failures`]):
     /// each draw of the image from here counts them again ([`crate::paint::add_decode_failures`]).
-    /// The last two values record whether an image was left out and whether draft fallback pixels were drawn.
-    Grid(std::rc::Rc<(Vec<u8>, usize, usize)>, u64, bool, bool),
+    /// The remaining values record omitted images, draft fallback pixels and contour fallbacks.
+    Grid(std::rc::Rc<(Vec<u8>, usize, usize)>, u64, bool, bool, usize),
     /// An image over [`Renderer::rasterize_image`]'s limits: the content's raster with the
     /// Rasterize applied, as the first draw made it, and the transform from its pixels to
-    /// document space. The remaining values record decode failures, omitted images and draft fallback pixels.
-    Raster(Arc<vello_cpu::Pixmap>, Affine, u64, bool, bool),
+    /// document space. The remaining values record decode failures, omitted images, draft fallback
+    /// pixels and contour fallbacks.
+    Raster(Arc<vello_cpu::Pixmap>, Affine, u64, bool, bool, usize),
 }
 
 /// A cached shadow / glow raster: premultiplied, already tinted and faded, positioned relative to
@@ -92,6 +93,7 @@ pub(crate) struct ShadowEntry {
     /// Whether an image in the silhouette failed to draw while the raster was made, as
     /// [`PixelEntry::image_left_out`].
     pub(super) image_left_out: bool,
+    pub(super) contour_fallbacks: usize,
     pub(crate) stamp: u64,
 }
 
@@ -348,6 +350,9 @@ impl Reads {
                 self.three_d = true;
             }
             NodeKind::Text(t) => {
+                if let Some(frame) = n.type_path_shape() {
+                    self.add(&frame, drawn, blend_step);
+                }
                 self.text = true;
                 self.symbols |= t.runs.iter().any(|r| r.inline.is_some());
                 self.patterns |= t.runs.iter().any(|r| pattern(&r.style.fill) || pattern(&r.style.stroke));
@@ -376,6 +381,8 @@ pub(crate) struct Inputs {
     /// A hash of the inputs as found when the raster was made: those every raster reads, those
     /// `reads` names, and what the effects read themselves ([`Inputs::with`]).
     pub(super) key: u64,
+    /// Print plate used by generated brush colors in the raster.
+    pub(super) brush_plate: Option<vectorcraft_doc::BrushPlate>,
     /// The document's resources and the color settings `key` was found with: holding them keeps
     /// the addresses they hashed for their values ([`DocInputs`]).
     pub(super) _doc: Arc<DocInputs>,
@@ -383,7 +390,7 @@ pub(crate) struct Inputs {
 
 impl PartialEq for Inputs {
     fn eq(&self, other: &Self) -> bool {
-        (self.reads, self.key) == (other.reads, other.key)
+        (self.reads, self.key) == (other.reads, other.key) && self.brush_plate == other.brush_plate
     }
 }
 

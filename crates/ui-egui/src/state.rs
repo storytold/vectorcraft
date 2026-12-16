@@ -608,6 +608,8 @@ pub struct UiState {
     pub(crate) font_studio: Option<crate::font_studio::Studio>,
     #[serde(skip)]
     pub(crate) font_drafts: std::collections::BTreeMap<u64, crate::font_studio::Studio>,
+    /// Import creates a drawing, so picker errors belong to the window instead of a drawing draft.
+    pub(crate) font_import_error: Option<String>,
     /// Ellipse Properties' Constrain Pie Angle link (Transform and Properties panels): a Pie Start
     /// or End Angle typed while it is on keeps each selected ellipse's pie span. Kept while the app
     /// runs; off at every launch.
@@ -701,7 +703,7 @@ pub struct UiState {
     #[serde(skip)]
     pub link_statuses: crate::addons::select::link_status::Present,
     /// The Basic and Advanced toolbars as Edit Toolbar left them (none: as they ship).
-    #[serde(default)]
+    #[serde(default = "missing_toolbar_edits")]
     pub toolbar_edits: ToolbarEdits,
     /// The controls under the toolbar's tools that the All Tools drawer's Show section shows
     /// (`toolbar.show`).
@@ -713,6 +715,14 @@ pub struct UiState {
     /// The toolbars made with New Toolbar, in the order they were made.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom_toolbars: Vec<CustomToolbar>,
+    /// The Properties panel's Quick Actions as the user arranged them, by kind of selection
+    /// ([`crate::panels::properties::quick_actions`]): a kind that is not listed shows the default ones.
+    #[serde(
+        default,
+        skip_serializing_if = "std::collections::BTreeMap::is_empty",
+        deserialize_with = "crate::panels::properties::quick_actions::deserialize"
+    )]
+    pub quick_actions: std::collections::BTreeMap<String, Vec<String>>,
     /// The toolbar made with New Toolbar that the open All Tools drawer edits (none: the Tools
     /// panel's toolbar).
     #[serde(skip)]
@@ -794,6 +804,9 @@ pub struct UiState {
     /// Not saved.
     #[serde(skip)]
     pub status_notes: Option<(String, Vec<String>)>,
+    /// The status text and its individual command warnings, kept for localization at draw time.
+    #[serde(skip)]
+    pub(crate) status_command_warnings: Option<(String, Vec<String>)>,
     /// An export status and the error from trying to open its location, translated separately.
     #[serde(skip)]
     pub status_reveal_error: Option<(String, String)>,
@@ -828,6 +841,10 @@ pub struct UiState {
     /// restart with no way out).
     #[serde(skip)]
     pub screen_mode: u8,
+    /// The first of the two Escapes in a row that reset a rotated view while a tool other than Rotate View is
+    /// selected ([`crate::shortcuts::escape`]). Not saved.
+    #[serde(skip)]
+    pub(crate) rotation_escape: Option<crate::shortcuts::RotationEscape>,
     /// Window › Arrange › Tile: the open documents share the document area, one pane each, until
     /// Consolidate All Windows. Not saved: the reference app does not save windows with a document.
     #[serde(skip)]
@@ -1453,12 +1470,35 @@ impl ToolbarShow {
 }
 
 /// The toolbars Edit Toolbar changed: each one is `None` while it is as it ships.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolbarEdits {
     #[serde(default)]
     pub basic: Option<Vec<ToolbarCategory>>,
     #[serde(default)]
     pub advanced: Option<Vec<ToolbarCategory>>,
+    /// The saved layout version. An omitted field defaults to 0 for legacy migration.
+    /// An invalid value uses the current version and skips the legacy rewrite.
+    #[serde(default, deserialize_with = "deserialize_toolbar_edits_version")]
+    pub version: u32,
+}
+
+/// Read a saved unsigned 32-bit integer. Use the current version for invalid values so toolbar
+/// groups still load and skip the legacy rewrite.
+fn deserialize_toolbar_edits_version<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    Ok(Value::deserialize(d)?.as_u64().and_then(|v| u32::try_from(v).ok()).unwrap_or(crate::edit_toolbar::EDITS_VERSION))
+}
+
+impl Default for ToolbarEdits {
+    fn default() -> Self {
+        Self { basic: None, advanced: None, version: crate::edit_toolbar::EDITS_VERSION }
+    }
+}
+
+/// An omitted [`UiState::toolbar_edits`] represents the version 0 shipped toolbars. Basic counts
+/// as having split its old Ellipse group, so [`crate::edit_toolbar::move_circle_strip`] can check
+/// whether to migrate a torn-off strip.
+fn missing_toolbar_edits() -> ToolbarEdits {
+    ToolbarEdits { basic: None, advanced: None, version: 0 }
 }
 
 /// A group of panels dragged out of the dock, as files from before the canvas joined the panel
@@ -1523,12 +1563,22 @@ impl UiState {
             self.group_tool = UiState::default().group_tool;
         }
         sanitize_toolbar_pos(&mut self.control_bar_float_pos);
-        crate::edit_toolbar::sanitize(&mut self.toolbar_edits);
+        let before_circle_slot = self.toolbar_edits.version < crate::edit_toolbar::EDITS_VERSION;
+        let split_circle_group = crate::edit_toolbar::sanitize(&mut self.toolbar_edits);
         // `read_preferences` converted the file's older layouts already; this covers a state read
         // any other way. What it reports lost was dropped there.
         let _ = crate::layout_migration::migrate_ui(&mut self);
         crate::panel_docking::reconcile(&mut self.dock_workspace);
         self.workspaces.sanitize();
+        if split_circle_group.contains(&true) {
+            crate::edit_toolbar::move_circle_strip(&mut self);
+        }
+        if before_circle_slot {
+            crate::edit_toolbar::copy_circle_choice(&mut self.tools_last_used, &self.toolbar_edits, self.toolbar_advanced);
+            for record in self.workspaces.records.values_mut().chain(self.workspaces.edited.values_mut()) {
+                crate::edit_toolbar::copy_circle_choice(&mut record.tools_last_used, &self.toolbar_edits, record.toolbar_advanced);
+            }
+        }
         // A file from before the shortcut sets: its overrides, set name and holds become the sets.
         let legacy = std::mem::take(&mut self.legacy_shortcuts);
         if !legacy.is_empty() {
@@ -1601,6 +1651,7 @@ impl Default for UiState {
             find_font_in: String::new(),
             font_studio: None,
             font_drafts: Default::default(),
+            font_import_error: None,
             constrain_pie_angle: false,
             learn: Default::default(),
             discover: Default::default(),
@@ -1630,6 +1681,7 @@ impl Default for UiState {
             toolbar_show: ToolbarShow::default(),
             tools_drawer: false,
             custom_toolbars: vec![],
+            quick_actions: Default::default(),
             drawer_toolbar: None,
             docking_hidden_groups: Vec::new(),
             status_bar: true,
@@ -1653,6 +1705,7 @@ impl Default for UiState {
             last_find: None,
             find_action: None,
             status_notes: None,
+            status_command_warnings: None,
             status_reveal_error: None,
             startup_notes: Vec::new(),
             startup_note_text: Vec::new(),
@@ -1663,6 +1716,7 @@ impl Default for UiState {
             palette_query: String::new(),
             palette_toggled: false,
             screen_mode: 0,
+            rotation_escape: None,
             tiled: false,
             tile_layout: crate::canvas::TileLayout::Grid,
             floating: Vec::new(),
