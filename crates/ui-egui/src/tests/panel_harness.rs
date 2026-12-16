@@ -54,6 +54,8 @@ const VALUED: [Role; 7] =
 pub(crate) struct Panel {
     fixture: Fixture,
     app: Rc<RefCell<VectorcraftApp>>,
+    /// The announcements the frames made since the last [`Panel::take_said`], in order.
+    said: Vec<String>,
 }
 
 impl Panel {
@@ -74,7 +76,7 @@ impl Panel {
         }
         // The fixture's context is the app's window, as a host's is.
         app.borrow_mut().ui_ctx = Some(fixture.ctx().clone());
-        let mut panel = Panel { fixture, app };
+        let mut panel = Panel { fixture, app, said: Vec::new() };
         panel.frame();
         panel.frame();
         panel
@@ -105,7 +107,9 @@ impl Panel {
     /// The app's frame input for the next frame, given as the hosts give it: the commands the frames since the last
     /// call fired run first.
     fn take_input(&mut self) {
-        let input = self.app.borrow_mut().frame_input(take_output(self.fixture.ctx()));
+        let mut out = take_output(self.fixture.ctx());
+        self.said.append(&mut out.announcements);
+        let input = self.app.borrow_mut().frame_input(out);
         self.fixture.root(input.root).commands(input.commands);
         if let Some(host) = input.host {
             self.fixture.host(host);
@@ -493,16 +497,36 @@ impl Panel {
         self.fixture.by_label(name).is_some()
     }
 
+    /// The latest frame's status text. It joins the frame's announcements to those of the last quarter second.
+    pub(crate) fn statuses(&self) -> Vec<String> {
+        let tree = self.fixture.tree();
+        let status = |key| (tree.role_of(key) == Some(Role::STATUS)).then(|| tree.name_of(key).unwrap_or_default().to_string());
+        tree.keys().into_iter().filter_map(status).collect()
+    }
+
     /// Whether the latest frame has a status announcement with this text.
     pub(crate) fn announces(&self, text: &str) -> bool {
         let tree = self.fixture.tree();
         tree.keys().into_iter().any(|key| tree.role_of(key) == Some(Role::STATUS) && tree.name_of(key) == Some(text))
     }
 
+    /// The announcements the frames made since the last call, in order. An announcement counts once, in the frame
+    /// that made it, however long the status node keeps its text.
+    pub(crate) fn take_said(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.said)
+    }
+
     /// Whether the latest frame shows a node of `role` named `name`, where nodes of other roles share the name.
     pub(crate) fn shows_role(&self, name: &str, role: craft::ui::contract::Role) -> bool {
         let tree = self.fixture.tree();
         self.fixture.by_role(role).into_iter().any(|t| tree.name_of(t.node) == Some(name))
+    }
+
+    /// Whether a named alert is an assertive live region in the latest accessibility tree.
+    pub(crate) fn shows_assertive_alert(&self, name: &str) -> bool {
+        self.fixture.tree().update().nodes.iter().any(|(_, node)| {
+            node.role() == egui::accesskit::Role::Alert && node.label() == Some(name) && node.live() == Some(egui::accesskit::Live::Assertive)
+        })
     }
 
     /// Whether some of the control named `name` can be seen in the latest frame: inside its arena's clip and inside the

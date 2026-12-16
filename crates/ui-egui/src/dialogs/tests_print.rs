@@ -81,13 +81,17 @@ pub(super) fn pump(app: &mut VectorcraftApp) {
 
 /// Presses the topmost dialog's default button (Print, or Done when `choice` says so), then runs its answer.
 pub(super) fn confirm(app: &mut VectorcraftApp) {
+    hold_confirmation(app);
+    // The held OK is answered in the first frame and the dialog closes in the second.
+    pump(app);
+    pump(app);
+}
+
+pub(super) fn hold_confirmation(app: &mut VectorcraftApp) {
     let ctx = ctx(app);
     let (id, _) = top(app).expect("a dialog is open");
     // A refused answer is read from the dialog staying open.
     let _ = app.dialogs().expect("a window host").with(|host| host.confirm_by_id(&ctx, id));
-    // The held OK is answered in the first frame and the dialog closes in the second.
-    pump(app);
-    pump(app);
 }
 
 /// One control request, answered as the control channel answers it: at once, or, for synthetic input (`ui.text`,
@@ -1230,17 +1234,13 @@ impl PrintService for CopyQueue {
     }
 
     fn print(&mut self, job: &PrintJob) -> Result<String, String> {
-        self.sent.lock().unwrap().push((job.copies, job.collate, pages(job.pdf)));
-        Ok("Sent".into())
+        submit_copy_job(&self.sent, job)
     }
 
     fn shared_print(&self) -> Option<crate::print::SharedPrintFn> {
         let sent = self.sent.clone();
         self.shared.then(|| {
-            let submit: crate::print::SharedPrintFn = std::sync::Arc::new(move |job| {
-                sent.lock().unwrap().push((job.copies, job.collate, pages(job.pdf)));
-                Ok("Sent".into())
-            });
+            let submit: crate::print::SharedPrintFn = std::sync::Arc::new(move |job| submit_copy_job(&sent, job));
             submit
         })
     }
@@ -1252,6 +1252,238 @@ impl PrintService for CopyQueue {
     fn scripts_may_print(&self) -> bool {
         true
     }
+}
+
+fn submit_copy_job(sent: &Copies, job: &PrintJob) -> Result<String, String> {
+    if job.printer == Some("Offline") {
+        return Err("Printer offline".into());
+    }
+    sent.lock().unwrap().push((job.copies, job.collate, pages(job.pdf)));
+    Ok("Sent".into())
+}
+
+pub(super) fn linked_print_document(app: &mut VectorcraftApp, dir: &vectorcraft_testkit::TempDir) -> (std::path::PathBuf, std::path::PathBuf) {
+    let source = dir.join("photo.png");
+    let saved = dir.join("print.vectorcraft");
+    image::RgbaImage::from_pixel(600, 300, image::Rgba([180, 20, 40, 255])).save(&source).unwrap();
+    app.session.execute("file.new", &json!({"width": 120, "height": 90})).unwrap();
+    let placed = app.session.execute("file.place", &json!({"path": source, "at": [60, 45]})).unwrap();
+    assert_eq!(placed["linked"], true);
+    app.session.execute("document.save", &json!({"path": saved})).unwrap();
+    (source, saved)
+}
+
+pub(super) fn reopen_linked_print_preview(app: &mut VectorcraftApp, dir: &vectorcraft_testkit::TempDir) -> std::path::PathBuf {
+    let (source, saved) = linked_print_document(app, dir);
+    let bytes = std::fs::read(&source).unwrap();
+    std::fs::remove_file(&source).unwrap();
+    app.session.execute("document.open", &json!({"path": saved})).unwrap();
+    std::fs::write(&source, bytes).unwrap();
+    source
+}
+
+#[test]
+fn a_sent_print_shows_a_warning_when_linked_art_uses_its_preview() {
+    for shared in [false, true] {
+        let sent = Copies::default();
+        let mut services = Services { print: Some(Box::new(CopyQueue { sent: sent.clone(), shared })), ..Default::default() };
+        if shared {
+            services.write_shared = Some(std::sync::Arc::new(|_: &str, _: &[u8]| Ok(())));
+        }
+        let mut app = VectorcraftApp::new(Session::new(), services);
+        let dir = vectorcraft_testkit::TempDir::new("print-queue-missing-link");
+        let (source, saved) = linked_print_document(&mut app, &dir);
+        app.run("file.print", json!({"printer": "Office"})).unwrap();
+        crate::background::wait_all(&mut app);
+        assert_eq!(app.ui.status, "Sent");
+
+        std::fs::remove_file(&source).unwrap();
+        app.session.execute("document.open", &json!({"path": saved})).unwrap();
+        let reply = app.run("file.print", json!({"printer": "Office", "settings": {"graphics": {"fonts": "none"}}})).unwrap();
+        crate::background::wait_all(&mut app);
+        assert_eq!(sent.lock().unwrap().len(), 2);
+        let warning = "linked image output as its preview";
+        assert!(reply["warnings"].to_string().contains(warning), "{reply}");
+        assert!(app.ui.status.contains(warning), "shared: {shared}, status: {:?}", app.ui.status);
+        let (status, notes) = app.ui.status_notes.as_ref().unwrap();
+        assert_eq!(&app.ui.status, status);
+        assert_eq!(notes, &crate::io::notes_of(&reply));
+        assert!(notes.len() > 1, "{notes:?}");
+
+        let refused = app.run("file.print", json!({"printer": "Offline"}));
+        if shared {
+            assert_eq!(refused.unwrap()["printed"], false);
+            crate::background::wait_all(&mut app);
+            assert!(app.ui.status.contains("Printer offline"), "{}", app.ui.status);
+        } else {
+            assert_eq!(refused.unwrap_err(), "Printer offline");
+        }
+        assert_eq!(sent.lock().unwrap().len(), 2);
+    }
+}
+
+pub(super) fn print_with_manual_jobs(services: Services) -> (VectorcraftApp, std::sync::Arc<craft::host::ManualJobs>) {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    let jobs = std::sync::Arc::new(craft::host::ManualJobs::new());
+    app.host = std::sync::Arc::new(craft::host::Host::builder(app.host.app().clone()).i18n(crate::i18n::shared()).jobs(jobs.clone()).build());
+    (app, jobs)
+}
+
+#[test]
+fn dialog_submits_only_after_checking_the_current_linked_preview() {
+    let written = Written::default();
+    let captured = written.clone();
+    let services = Services {
+        download: Some(Box::new(move |name, bytes| {
+            captured.borrow_mut().push((name.into(), bytes.to_vec()));
+            Ok(())
+        })),
+        ..Default::default()
+    };
+    let (mut app, jobs) = print_with_manual_jobs(services);
+    let dir = vectorcraft_testkit::TempDir::new("print-link-verification");
+    let source = reopen_linked_print_preview(&mut app, &dir);
+
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    confirm(&mut app);
+    assert!(written.borrow().is_empty(), "Print waits for the background check");
+    assert_eq!(jobs.waiting(), 1);
+    set(&mut app, "copies", json!(2));
+    pump(&mut app);
+    assert!(jobs.run_next());
+    pump(&mut app);
+    assert!(written.borrow().is_empty(), "a result for older settings cannot print");
+
+    confirm(&mut app);
+    assert_eq!(jobs.waiting(), 1);
+    call(&mut app, "ui.dialog.cancel", json!({}));
+    assert!(jobs.run_next());
+    pump(&mut app);
+    assert!(written.borrow().is_empty(), "closing the dialog discards the pending print");
+
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    confirm(&mut app);
+    std::fs::remove_file(&source).unwrap();
+    assert!(jobs.run_next());
+    pump(&mut app);
+    assert!(written.borrow().is_empty(), "changed links require a new review");
+    pump(&mut app);
+    confirm(&mut app);
+    assert!(jobs.run_next());
+    pump(&mut app);
+    assert_eq!(written.borrow().len(), 1, "the refreshed preview can be accepted");
+}
+
+#[test]
+fn dialog_discards_pending_print_when_driver_bypass_changes() {
+    struct RouteQueue(Rc<RefCell<Vec<bool>>>);
+
+    impl PrintService for RouteQueue {
+        fn printers(&mut self) -> Vec<Printer> {
+            vec![Printer::new("Office").is_default(true)]
+        }
+
+        fn print(&mut self, job: &PrintJob) -> Result<String, String> {
+            self.0.borrow_mut().push(job.direct_pdf);
+            Ok("Sent".into())
+        }
+    }
+
+    let routes = Rc::new(RefCell::new(Vec::new()));
+    let services = Services { print: Some(Box::new(RouteQueue(routes.clone()))), ..Default::default() };
+    let (mut app, jobs) = print_with_manual_jobs(services);
+    let dir = vectorcraft_testkit::TempDir::new("print-dialog-driver-bypass");
+    reopen_linked_print_preview(&mut app, &dir);
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    confirm(&mut app);
+    assert!(jobs.run_next());
+    // Inject the Windows header field so the held-answer behavior can also run on the build host.
+    app.dialogs().unwrap().with(|host| {
+        host.get_mut::<craft::print::ui::HostedPrint>().unwrap().fields_mut().set("directPdf", true);
+    });
+    pump(&mut app);
+    assert!(routes.borrow().is_empty(), "the held answer used the driver before the checkbox changed");
+    assert!(is_open(&app));
+    confirm(&mut app);
+    assert!(jobs.run_next());
+    pump(&mut app);
+    assert_eq!(*routes.borrow(), [true]);
+}
+
+#[test]
+fn dialog_discards_pending_print_when_equal_size_driver_paper_changes() {
+    struct SameSizeQueue(SentPapers);
+
+    impl PrintService for SameSizeQueue {
+        fn applies_paper(&self) -> bool {
+            true
+        }
+
+        fn printers(&mut self) -> Vec<Printer> {
+            vec![Printer::new("Same Size").is_default(true)]
+        }
+
+        fn print(&mut self, job: &PrintJob) -> Result<String, String> {
+            self.0.borrow_mut().push(job.paper.map(str::to_owned));
+            Ok("Sent".into())
+        }
+
+        fn papers(&mut self, _: &str, _: bool) -> Papers {
+            Papers::Ready(
+                ["CR80", "CR80Alt"].map(|key| crate::print::Paper { key: key.into(), label: key.into(), width: 153.0, height: 243.0 }).to_vec(),
+            )
+        }
+    }
+
+    let sent = SentPapers::default();
+    let services = Services { print: Some(Box::new(SameSizeQueue(sent.clone()))), ..Default::default() };
+    let (mut app, jobs) = print_with_manual_jobs(services);
+    let dir = vectorcraft_testkit::TempDir::new("print-dialog-equal-paper");
+    reopen_linked_print_preview(&mut app, &dir);
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "media", json!("printer:CR80"));
+    pump(&mut app);
+    confirm(&mut app);
+    assert!(jobs.run_next());
+    set(&mut app, "media", json!("printer:CR80Alt"));
+    pump(&mut app);
+    assert!(sent.borrow().is_empty(), "the old driver keyword cannot print on the new selection");
+    assert!(is_open(&app));
+    confirm(&mut app);
+    assert!(jobs.run_next());
+    pump(&mut app);
+    assert_eq!(*sent.borrow(), [Some("CR80Alt".into())]);
+}
+
+#[test]
+fn print_saved_without_a_service_keeps_its_link_warning_notes() {
+    let written = Written::default();
+    let captured = written.clone();
+    let services = Services {
+        download: Some(Box::new(move |name, bytes| {
+            captured.borrow_mut().push((name.into(), bytes.to_vec()));
+            Ok(())
+        })),
+        ..Default::default()
+    };
+    let mut app = VectorcraftApp::new(Session::new(), services);
+    let dir = vectorcraft_testkit::TempDir::new("print-saved-missing-link");
+    let (source, saved) = linked_print_document(&mut app, &dir);
+    std::fs::remove_file(source).unwrap();
+    app.session.execute("document.open", &json!({"path": saved})).unwrap();
+    let reply = app.run("file.print", json!({"settings": {"graphics": {"fonts": "none"}}})).unwrap();
+    assert_eq!(reply["printed"], false);
+    assert_eq!(pages(&written.borrow()[0].1), 1);
+    assert!(app.ui.status.contains("linked image output as its preview"), "{}", app.ui.status);
+    assert!(app.ui.status.contains("saved as a PDF"), "{}", app.ui.status);
+    let (status, notes) = app.ui.status_notes.as_ref().unwrap();
+    assert_eq!(&app.ui.status, status);
+    assert!(notes.iter().any(|note| note.contains("linked image output as its preview")), "{notes:?}");
+    assert!(notes.len() > 1, "{notes:?}");
 }
 
 #[test]
@@ -1487,12 +1719,44 @@ fn the_summary_names_its_pages_options_and_warnings() {
     app.run("file.print", json!({})).unwrap();
     pump(&mut app);
     set(&mut app, "section", json!("Summary"));
-    pump(&mut app);
-    let ctx = ctx(&app);
-    let out = crate::testing::app_frame(&mut app, &ctx, Default::default());
-    let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+    let nodes = summary_tree(&mut app).nodes;
     for name in ["Pages", "Options", "Warnings"] {
-        assert!(nodes.iter().any(|(_, n)| n.label() == Some(name) && n.value().is_some_and(|v| !v.is_empty())), "{name} has no summary");
+        assert!(
+            nodes.iter().any(|(_, n)| n.role() == Role::Label && n.label() == Some(name) && n.value().is_some_and(|v| !v.is_empty())),
+            "{name} has no summary"
+        );
+    }
+}
+
+/// Lay out all the Summary rows before reading the accessibility tree.
+fn summary_tree(app: &mut VectorcraftApp) -> egui::accesskit::TreeUpdate {
+    let ctx = ctx(app);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1000.0));
+    let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+    crate::testing::app_frame(app, &ctx, input.clone());
+    crate::testing::app_frame(app, &ctx, input).platform_output.accesskit_update.expect("the Summary accessibility tree")
+}
+
+#[test]
+fn print_summary_warnings_follow_the_output_format() {
+    let (mut app, _) = app();
+    app.run("print.setup", json!({"settings": {"graphics": {"fonts": "complete", "autoFlatness": false}}})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "section", json!("Summary"));
+
+    for (destination, warn_about_pdf) in [("PDF File", true), ("PostScript File", false), ("PDF File", true)] {
+        set(&mut app, "printer", json!(destination));
+        let nodes = summary_tree(&mut app).nodes;
+        // A section heading shares the label with the selectable summary value.
+        let warnings = nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Label && n.label() == Some("Warnings"))
+            .find_map(|(_, n)| n.value())
+            .unwrap_or_else(|| panic!("the Warnings value for {destination} is missing"));
+        assert_eq!(warnings.contains("PDF print embeds subsets"), warn_about_pdf, "{destination}: {warnings}");
+        assert_eq!(warnings.contains("a fixed flatness is not written"), warn_about_pdf, "{destination}: {warnings}");
+        assert!(!warnings.is_empty(), "{destination}: a successful preview has a warnings summary");
     }
 }
 
@@ -1680,7 +1944,7 @@ fn a_separations_preview_shows_each_inks_plate() {
         let sheet = &pv["sheets"][index];
         let a: Vec<f64> = sheet["area"].as_array().unwrap().iter().filter_map(Value::as_f64).collect();
         let area = craft_geom::Rect::new(a[0], a[1], a[2], a[3]);
-        let image = super::print::art_image(&doc, job.print_layers, area, Some((&job, sheet["ink"].as_str().unwrap())));
+        let image = super::print::art_image(&doc, job.print_layers, area, Some((&job, sheet["ink"].as_str().unwrap())), false);
         let scale = image.size[0] as f64 / area.width();
         [50.0, 150.0].map(|x| {
             let (px, py) = (((x - area.x0) * scale) as usize, ((50.0 - area.y0) * scale) as usize);
@@ -1724,7 +1988,7 @@ fn a_separations_preview_separates_raster_effects() {
     let doc = &s.active().unwrap().doc;
     let area = craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0);
     let set: vectorcraft_pdf::PrintSettings = serde_json::from_value(json!({"output": {"mode": "separations"}})).unwrap();
-    let render = |ink: Option<&str>| super::print::art_image(doc, set.print_layers, area, ink.map(|ink| (&set, ink)));
+    let render = |ink: Option<&str>| super::print::art_image(doc, set.print_layers, area, ink.map(|ink| (&set, ink)), false);
     let shadow = |image: &egui::ColorImage| image.pixels[(image.size[1] * 60 / 100) * image.size[0] + image.size[0] * 60 / 100];
     let composite = render(None);
     let p = shadow(&composite);
@@ -1755,8 +2019,9 @@ fn a_separations_preview_preserves_character_overprints() {
         }
         let area = craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0);
         let set: vectorcraft_pdf::PrintSettings = serde_json::from_value(json!({"output": {"mode": "separations"}})).unwrap();
-        let render =
-            |s: &Session, plate: bool| super::print::art_image(&s.active().unwrap().doc, set.print_layers, area, plate.then_some((&set, "Cyan")));
+        let render = |s: &Session, plate: bool| {
+            super::print::art_image(&s.active().unwrap().doc, set.print_layers, area, plate.then_some((&set, "Cyan")), false)
+        };
         let knockout = render(&s, true);
         let composite = render(&s, false);
         let glyph = knockout.pixels.iter().position(|p| p.r() > 100 && p.r() < 200).expect("the lighter glyph draws over cyan");

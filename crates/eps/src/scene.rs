@@ -54,6 +54,7 @@ const CONIC_WEDGE_COUNT: usize = 360;
 /// The most colorants a DeviceN color space may have (PostScript's limit).
 const MAX_DEVICE_N: usize = 32;
 const MISSING_PATTERN: &str = "missing patterns are written as mid-grey";
+const BRUSH_ART_LEFT_OUT: &str = "some brush stamp artwork was left out because it exceeded the symbol expansion limit";
 const TOO_LARGE: &str = "the artwork is too large for EPS: what follows 256 MB of PostScript was left out";
 /// The most PostScript the page body may grow to: symbols and patterns that hold one another
 /// expand into every instance, so nesting depth alone doesn't bound the output. An image placed
@@ -269,7 +270,7 @@ pub(crate) struct Scene<'a> {
     /// DeviceN color spaces defined in the setup (`VCdn<i>`), as their definitions.
     device_n: Vec<String>,
     warnings: Vec<String>,
-    brushes: Option<Vec<vectorcraft_brush::Brush>>,
+    brushes: vectorcraft_brush::BrushLookup,
     /// Image keys → the index in `codes` of what draws them (`None`: left out).
     images: HashMap<String, Option<usize>>,
     /// The source key and solid paint together identify a colorized encoding.
@@ -326,7 +327,7 @@ impl<'a> Scene<'a> {
             spots: vec![],
             device_n: vec![],
             warnings: vec![],
-            brushes: None,
+            brushes: Default::default(),
             images: HashMap::new(),
             colorized_images: HashMap::new(),
             too_large_images: HashMap::new(),
@@ -646,7 +647,9 @@ impl<'a> Scene<'a> {
                     // Off a plate, a white process color knocks out with Discard White Overprint
                     // (a plate's colors come from the separator, which has applied it already); a
                     // spot ink with a white color still overprints, as it is written as that ink.
-                    Some(p @ Paint::Solid { .. }) if blob.is_none_or(|b| b.gray_source().is_some()) => {
+                    // Separated colorized artwork retains the original coverage samples,
+                    // which can be RGB. The encoder derives their darkness in the plate ink.
+                    Some(p @ Paint::Solid { .. }) if blob.is_none_or(|b| if self.plate { b.takes_colorize() } else { b.gray_source().is_some() }) => {
                         let discarded = !self.plate
                             && vectorcraft_doc::overprint::is_white(p)
                             && vectorcraft_doc::overprint::DiscardWhite::of(self.doc).discards(p);
@@ -727,9 +730,12 @@ impl<'a> Scene<'a> {
     /// paint behind the art (clipped) and its strokes over it (not clipped).
     fn clip_group(&mut self, children: &[Arc<Node>]) {
         let Some((clip, rest)) = children.split_first() else { return };
+        let paint = clip.clip_paint();
+        if let Some(background) = &paint.background {
+            self.node(background, false);
+        }
         // Nothing to clip by hides the clipped art.
         let Some((outline, rule)) = vectorcraft_effects::clip_outline(clip) else { return };
-        let paint = clip.clip_paint();
         self.line("q");
         push_path(&mut self.body, &outline);
         self.body.push_str(clip_op(rule));
@@ -966,9 +972,15 @@ impl<'a> Scene<'a> {
             return false;
         }
         let doc = self.doc;
-        let brushes = self.brushes.get_or_insert_with(|| vectorcraft_brush::library(doc));
-        let Some(b) = st.brush.as_deref().and_then(|name| brushes.iter().find(|b| b.name == name)) else { return false };
-        let art = vectorcraft_brush::stroke_pieces(doc, b, bp, st);
+        let Some(b) = self.brushes.stroke(doc, st) else { return false };
+        let plate = doc.brush_plate.as_ref().filter(|plate| self.plate && plate.is_postscript());
+        let mut used = 0;
+        let mut budget = vectorcraft_brush::BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
+        budget.depth_limit = (MAX_NEST - self.nest - 1) as usize;
+        let (art, _) = vectorcraft_brush::drawing_pieces_with_budget(doc, &b, bp, st, plate, Default::default(), &mut budget);
+        if budget.left_out {
+            self.warn(BRUSH_ART_LEFT_OUT);
+        }
         self.note_item(st.opacity, st.blend);
         self.nest += 1;
         for piece in &art {
@@ -985,6 +997,13 @@ impl<'a> Scene<'a> {
     fn text(&mut self, n: &Node, t: &TextObject) {
         if !invertible(t.xf) {
             return;
+        }
+        // The type path's own fills and strokes paint behind the characters.
+        if let Some(shape) = n.type_path_shape()
+            && let NodeKind::Path { path, rule, .. } = &shape.kind
+        {
+            self.note_losses(&shape);
+            self.shape(&shape, &path.to_bezpath(), *rule);
         }
         let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
         let tb = t.xf.transform_rect_bbox(layout.bounds);

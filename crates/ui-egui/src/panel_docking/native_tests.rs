@@ -161,14 +161,14 @@ impl Host {
     }
 }
 
-struct Harness {
-    app: VectorcraftApp,
+pub(crate) struct Harness {
+    pub(crate) app: VectorcraftApp,
     ctx: egui::Context,
     host: Rc<RefCell<Host>>,
 }
 
 impl Harness {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let host = Rc::new(RefCell::new(Host { windows: HashMap::new(), focus: ViewportId::ROOT, time: 0.0 }));
         let shared = host.clone();
         egui::Context::set_immediate_viewport_renderer(move |ctx, viewport| Host::render(&shared, ctx, viewport));
@@ -210,7 +210,7 @@ impl Harness {
     }
 
     /// Float `panel` into a native window and give that window the keyboard.
-    fn float(&mut self, panel: &str) -> ViewportId {
+    pub(crate) fn float(&mut self, panel: &str) -> ViewportId {
         self.app.run("window.panel.float", json!({"panel": panel, "x": 200, "y": 200})).unwrap();
         self.frames(3);
         let viewport = self.viewport(panel);
@@ -221,7 +221,7 @@ impl Harness {
 
     /// Press and release `key` in the window `viewport`, with the text a letter types, then let
     /// the main window run.
-    fn key_in(&mut self, viewport: ViewportId, key: Key) {
+    pub(crate) fn key_in(&mut self, viewport: ViewportId, key: Key) {
         let letter = key.name().len() == 1 && key.name().chars().all(|c| c.is_ascii_alphabetic());
         for pressed in [true, false] {
             let mut events = vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() }];
@@ -835,7 +835,7 @@ fn native_undo_and_redo_from_a_floating_window_change_the_document_once() {
             menu.0.borrow_mut().push(craft::menu::Event::Key(craft::menu::Chord::parse(chord).unwrap()));
             h.frame(vec![]);
             // The key-up reaches the window that has the keys.
-            let modifiers = egui::Modifiers { mac_cmd: true, command: true, shift, ..Default::default() };
+            let modifiers = craft::keymap::Mods { shift, ..craft::keymap::Mods::CMD }.to_egui(craft::keymap::egui::platform(&h.ctx));
             frame_in(&mut h, viewport, vec![Event::Key { key: Key::Z, physical_key: Some(Key::Z), pressed: false, repeat: false, modifiers }]);
             h.frames(3);
             assert_eq!(present(&h), after, "{what}: {chord} changes the document once");
@@ -1374,4 +1374,33 @@ fn a_floating_panel_stays_shown_while_a_main_menu_is_open_over_it() {
         assert!(shown_next_frame(&mut h), "the Gradient window shows {frame} frames after the menu closed");
     }
     assert_eq!(frames_of(&h, menu_id), stopped, "the closed menu's window draws no more frames");
+}
+
+/// A library panel's window that the OS moves in the frame its Next Library button shows another library stays
+/// where the OS put it: the button changes the workspace in the dock's pass, and the move lands in a later pass.
+#[test]
+fn a_native_window_the_os_moves_while_its_panel_shows_the_next_library_stays_put() {
+    let mut h = Harness::new();
+    h.ctx.enable_accesskit();
+    let opened = h.app.run("window.swatchLibrary", json!({"library": "pastels"})).unwrap();
+    let panel = opened["panel"].as_str().expect("the library's panel id").to_string();
+    h.frames(3);
+    let viewport = h.viewport(&panel);
+    let next =
+        h.host.borrow().windows[&viewport].nodes.iter().find(|(name, _)| name == "Next Library").map(|(_, r)| r.center()).expect("Next Library");
+    for events in [vec![Event::PointerMoved(next)], vec![button(next, true)]] {
+        frame_in(&mut h, viewport, events);
+    }
+    let start = h.host.borrow().windows[&viewport].rect;
+    let moved = start.translate(vec2(150.0, 110.0));
+    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().rect = moved;
+    frame_in(&mut h, viewport, vec![button(next, false)]);
+    h.frames(5);
+    let shown = h.app.ui.library_panels.iter().map(crate::panels::library_panel::LibraryPanel::panel).find(|p| *p != panel);
+    let shown = shown.expect("the panel shows another library");
+    assert_eq!(window_viewport(&h.app, &shown), Some(viewport), "the same window holds the next library");
+    assert_eq!(h.host.borrow().windows[&viewport].rect, moved, "the window stays where the OS moved it");
+    let window = layout_of(&h.app.ui).floating.iter().find(|w| w.contains(&shown)).expect("the next library's window floats");
+    let recorded = window.native.as_ref().and_then(|place| place.position());
+    assert_eq!(recorded, Some(moved.min.into()), "the workspace records where the OS moved it");
 }

@@ -412,6 +412,11 @@ pub(crate) fn cmyk_icc(blob: &ImageBlob) -> Option<Vec<u8>> {
     blob.cmyk_icc_profile().filter(|icc| valid_icc(icc, *b"CMYK"))
 }
 
+/// Whether the image declares an ICC profile, even if its bytes cannot tag the CMYK samples.
+pub(crate) fn declares_icc(blob: &ImageBlob) -> bool {
+    if blob.bytes.starts_with(&[0xff, 0xd8]) { jpeg_has_icc(&blob.bytes) } else { vectorcraft_doc::cmyk::tiff_has_icc_tag(&blob.bytes) }
+}
+
 /// Is `icc` a profile an image of colour space `space` (`GRAY`, `RGB ` or `CMYK`) can be tagged
 /// with: at most [`MAX_ICC`] bytes, the size its header declares, the `acsp` signature, an input,
 /// display, output or colour space profile of `space` colours, and a tag table whose tags lie
@@ -494,6 +499,8 @@ struct Rule {
 const UNCOMPRESSED: &str = "uncompressed images are not written: images are compressed with ZIP";
 const CMYK_KEPT: &str = "a CMYK image couldn't be decoded: it is written as it is, not resampled or converted";
 const CMYK_RGB: &str = "a CMYK image couldn't be decoded in CMYK: it is written in RGB";
+pub(crate) const JPEG_TO_ZIP: &str =
+    "an image was compressed with ZIP instead of JPEG because its color profile metadata could not be removed from the JPEG data";
 
 /// JPEG quality (1–100) of a quality setting.
 fn quality(q: JpegQuality) -> u8 {
@@ -534,8 +541,8 @@ pub(crate) type WrittenAlpha = Option<(u32, u32, Arc<Vec<u8>>)>;
 /// What [`recode`] makes of an image.
 #[derive(Default)]
 pub(crate) struct Recoded {
-    /// The image to write; `None` keeps the source image as it is, unless `budget_refused` or
-    /// `oversize` is set: such an image is not written as it is.
+    /// The image to write. `None` permits a retry with the source image and its fallback profile
+    /// policy, unless it was refused by the budget, too large, or left unconverted.
     pub image: Option<Image>,
     /// The soft mask written by [`recode_cmyk`] when the image has one.
     pub written_alpha: WrittenAlpha,
@@ -543,6 +550,8 @@ pub(crate) struct Recoded {
     pub warning: Option<&'static str>,
     /// A conversion fallback note when the source profile cannot be read or used.
     pub note: Option<&'static str>,
+    /// An override for the source profile policy if the exporter retries with the original image.
+    pub fallback_profiles: Option<SourceProfiles>,
     /// Set when the colors were to be converted but the image couldn't be decoded within the
     /// budget or written with them: the source image, kept as it is, would be in its own colors.
     /// [`Self::budget_refused`] takes precedence in the export's warnings.
@@ -601,7 +610,7 @@ pub(crate) enum CmykTag<'a> {
     /// None; a JPEG embedded as it is keeps its data unchanged.
     Untagged,
     /// None, and a JPEG embedded as it is loses its `ICC_PROFILE` segments, its other segments
-    /// and compressed samples unchanged (Don't Include Profiles).
+    /// and compressed samples unchanged.
     Removed,
 }
 
@@ -618,7 +627,13 @@ impl<'a> CmykTag<'a> {
 /// JPEG `bytes` as they are embedded: without their `ICC_PROFILE` segments with `remove`
 /// ([`vectorcraft_doc::cmyk::jpeg_without_icc`]). `None` when those can't be taken out.
 pub(crate) fn jpeg_data(bytes: &[u8], remove: bool) -> Option<Vec<u8>> {
-    if remove { vectorcraft_doc::cmyk::jpeg_without_icc(bytes) } else { Some(bytes.to_vec()) }
+    if remove && jpeg_has_icc(bytes) {
+        // The shared rewriter only strips header metadata. Use decoded pixels if an ICC
+        // segment between scans remains.
+        vectorcraft_doc::cmyk::jpeg_without_icc(bytes).filter(|data| !jpeg_has_icc(data))
+    } else {
+        Some(bytes.to_vec())
+    }
 }
 
 /// The ICC profile image `bytes` carries ([`source_icc`]), when it is a well-formed profile of
@@ -1188,6 +1203,11 @@ fn is_icc_segment((marker, data): &(u8, &[u8])) -> bool {
     *marker == 0xe2 && data.starts_with(b"ICC_PROFILE\0")
 }
 
+/// Detect ICC segments even if they don't assemble into a profile, skipping inter-segment padding.
+fn jpeg_has_icc(bytes: &[u8]) -> bool {
+    jpeg_segments_inner(bytes, true).any(|segment| is_icc_segment(&segment))
+}
+
 /// The width and height the header of image `bytes` declares ([`recode_header`]): read from the
 /// bytes of a PNG, JPEG or GIF, by a decoder for other formats. `None` when it can't be read.
 pub(crate) fn header_size(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -1640,18 +1660,20 @@ pub(crate) fn recode_cmyk(
     let rule = rule(c, Kind::Color);
     let jpeg = jpeg_components(&blob.bytes).is_some();
     let icc = tag.icc().filter(|_| convert.is_none());
+    let mut strip_failed = false;
     if jpeg && convert.is_none() && alpha.is_none() {
         let dims = ImageReader::new(Cursor::new(blob.bytes.as_slice())).with_guessed_format().ok().and_then(|r| r.into_dimensions().ok());
         // The JPEG data as it is (without its `ICC_PROFILE` segments with `CmykTag::Removed`: its
-        // inks are encoded again when those can't be taken out), tagged with `icc` rather than
+        // inks are compressed with ZIP when those can't be taken out), tagged with `icc` rather than
         // with its own segments; one larger than [`MAX_EMBED_PIXELS`] is not written.
-        if let Some((w, h)) = dims.filter(|d| kept(&rule, *d, size, true))
-            && let Some(data) = jpeg_data(&blob.bytes, tag == CmykTag::Removed)
-        {
-            let image = (u64::from(w) * u64::from(h) <= MAX_EMBED_PIXELS)
-                .then(|| Image::from_jpeg_with_icc(data.into(), icc.map(|i| i.to_vec().into()), interpolate).ok())
-                .flatten();
-            return Recoded { image, warning: rule.instead, ..Recoded::default() };
+        if let Some((w, h)) = dims.filter(|d| kept(&rule, *d, size, true)) {
+            if let Some(data) = jpeg_data(&blob.bytes, tag == CmykTag::Removed) {
+                let image = (u64::from(w) * u64::from(h) <= MAX_EMBED_PIXELS)
+                    .then(|| Image::from_jpeg_with_icc(data.into(), icc.map(|i| i.to_vec().into()), interpolate).ok())
+                    .flatten();
+                return Recoded { image, warning: rule.instead, ..Recoded::default() };
+            }
+            strip_failed = true;
         }
     }
     // Inks that can't be read can't be converted: the image is not to be kept as it is.
@@ -1672,13 +1694,17 @@ pub(crate) fn recode_cmyk(
         Some(p) => p.convert(&inks),
         None => (inks, ImageColorspace::Cmyk),
     };
-    // JPEG needs opaque pixels.
-    let image = jpeg_quality(&rule, jpeg).filter(|_| alpha.is_none()).and_then(|q| to_jpeg(&samples, space, width, height, q, interpolate, icc));
+    // JPEG needs opaque pixels. If stripping metadata prevented passthrough, use lossless
+    // compression to preserve the decoded ink values.
+    let image = jpeg_quality(&rule, jpeg)
+        .filter(|_| alpha.is_none() && !strip_failed)
+        .and_then(|q| to_jpeg(&samples, space, width, height, q, interpolate, icc));
     let alpha = alpha.map(Arc::new);
     let image = image.or_else(|| lossless(samples, alpha.clone(), space, width, height, interpolate, icc));
     let written_alpha = image.as_ref().and(alpha).map(|a| (width, height, a));
     let unconverted = image.is_none() && convert.is_some();
-    Recoded { image, written_alpha, warning: rule.instead, unconverted, ..Recoded::default() }
+    let warning = if strip_failed && image.is_some() { Some(JPEG_TO_ZIP) } else { rule.instead };
+    Recoded { image, written_alpha, warning, unconverted, ..Recoded::default() }
 }
 
 /// Ink amounts (four bytes a pixel) and their alpha (one byte a pixel), if any.
@@ -1846,14 +1872,12 @@ fn jpeg_segments_inner(bytes: &[u8], through_scans: bool) -> impl Iterator<Item 
                 scan = false;
             }
         }
-        if rest.first() != Some(&0xff) {
-            return None;
-        }
-        while rest.first() == Some(&0xff) {
-            rest = rest.get(1..)?;
-        }
+        // The decoder searches for the next marker after each payload, skipping both
+        // inter-segment padding and repeated 0xff fill bytes.
+        let at = rest.windows(2).position(|pair| pair[0] == 0xff && !matches!(pair[1], 0 | 0xff))?;
+        rest = rest.get(at + 1..)?;
         let marker = *rest.first()?;
-        if matches!(marker, 0 | 0xd9) {
+        if marker == 0xd9 {
             return None;
         }
         let len = usize::from(u16::from_be_bytes(rest.get(1..3)?.try_into().ok()?));

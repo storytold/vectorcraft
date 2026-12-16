@@ -10,6 +10,29 @@ use vectorcraft_doc::NodeId;
 
 use super::{canvas, render_worker};
 
+/// What the active tool last heard of the pointer resting or moving over the canvas.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) enum ToolHover {
+    /// The canvas does not have the pointer.
+    #[default]
+    None,
+    /// The canvas got the pointer back or the hover's view settings changed. The tool gets a new
+    /// hover once the view is still.
+    Pending,
+    /// The tool got a hover with these view settings.
+    Picked { screen: Option<vectorcraft_tools::ScreenFrame>, hide_templates: bool, anchor_labels: bool },
+}
+
+impl ToolHover {
+    pub(crate) fn picked(view: vectorcraft_engine::ViewInfo, anchor_path_labels: bool) -> Self {
+        Self::Picked {
+            screen: view.screen,
+            hide_templates: view.hide_templates,
+            anchor_labels: anchor_path_labels && view.smart_guides && !view.pixel_preview,
+        }
+    }
+}
+
 /// The outline of the object under the pointer in document units.
 #[derive(Clone)]
 pub(crate) struct Hovered {
@@ -70,9 +93,9 @@ pub struct CanvasCache {
     /// The shown web frame can still be patched outside this enclosure in its own raster pixels.
     /// Present only when all frame-size-dependent output has a known bound.
     pub view_sized_bounds: Option<craft_geom::Rect>,
-    /// Draws for a patch against a web frame with bounded view-sensitive art.
-    /// The renderer of the whole frame keeps its raster and derived-art caches across these patches.
-    pub web_patch_renderer: Option<Box<vectorcraft_render::Renderer>>,
+    /// Draws patches of a web frame and samples artwork for Color Picker. The whole-frame
+    /// renderer keeps its raster and derived-art state across both operations.
+    pub patch_renderer: Option<Box<vectorcraft_render::Renderer>>,
     /// The frame shown holds pixels the worker copied from its last frame, and when it was shown
     /// (seconds, egui's input time): it renders whole once it has been shown for
     /// [`canvas::STILL_SECS`] with the view unmoved.
@@ -127,6 +150,8 @@ pub struct CanvasCache {
     /// The Hand, Zoom and Rotate View tools the Space key and its chords lend the canvas, between
     /// passes; the tool adapter takes it out for its call and puts it back.
     pub momentary: Option<craft::ui::canvas::Momentary>,
+    /// What took the keys from the type being edited ([`crate::type_editing::keep_keys`]).
+    pub(crate) type_keys_away: crate::type_editing::KeysAway,
     pub hand: Option<craft::ui::canvas::HandTool>,
     /// The selected Zoom tool keeps its press and drag rectangle between canvas passes.
     pub zoom_tool: Option<craft::ui::canvas::ZoomTool>,
@@ -135,6 +160,8 @@ pub struct CanvasCache {
     /// [`VectorcraftApp::selection_box`] for (document uid, revision, Use Preview Bounds and
     /// Measure Type by Glyph Bounds).
     pub selection_box: Option<((u64, u64, vectorcraft_effects::preview::Measure), Option<vectorcraft_doc::OrientedBox>)>,
+    /// The page-aligned panel readout, keyed as `selection_box` is.
+    pub selection_page_bounds: Option<((u64, u64, vectorcraft_effects::preview::Measure), Option<vectorcraft_effects::preview::PageBoundsReadout>)>,
     /// [`VectorcraftApp::selection_bounds`] for (document uid, revision).
     pub selection_bounds: Option<((u64, u64), Option<craft_geom::Rect>)>,
     /// Selection descriptions and announcements, kept with each open document.
@@ -167,6 +194,8 @@ pub struct CanvasCache {
     /// The view the canvas last drew and when it last changed (egui's input time): while it moves,
     /// the canvas doesn't hit-test the art under the pointer ([`canvas::hover_wait`], #2452).
     pub view_moved: Option<(canvas::ViewKey, f64)>,
+    /// Whether the active tool's last hover still fits the view under the pointer.
+    pub(crate) tool_hover: ToolHover,
     /// The cursor the active tool last gave over the canvas, with the tool and the modifier keys
     /// it was for: kept while the view moves.
     pub hover_cursor: Option<(&'static str, vectorcraft_tools::Mods, vectorcraft_tools::Cursor)>,

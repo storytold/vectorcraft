@@ -30,6 +30,7 @@ use serde_json::{Value, json};
 use vectorcraft_engine::units::{Measure, UnitOverrides};
 
 use crate::VectorcraftApp;
+use crate::edit_toolbar;
 use crate::file_asks::{self, Owner};
 use crate::io::save::{WriteContext, write_named_in};
 use crate::layout_migration::Outcome;
@@ -612,6 +613,9 @@ const WORKSPACE_FILE_LIMIT: usize = 2 * 1024 * 1024;
 struct WorkspaceFile {
     format: String,
     version: u32,
+    /// [`edit_toolbar::EDITS_VERSION`] when the file was written; 0 in files from before the field.
+    #[serde(default)]
+    toolbar_version: u32,
     name: String,
     layout: DockWorkspace<String>,
     record: WorkspaceRecord,
@@ -622,6 +626,7 @@ fn export_workspace(app: &mut VectorcraftApp, key: &str, path: Option<String>) -
     let file = WorkspaceFile {
         format: WORKSPACE_FORMAT.to_owned(),
         version: 1,
+        toolbar_version: edit_toolbar::EDITS_VERSION,
         name: saved.name.clone(),
         layout: saved.layout.clone(),
         record: saved_record(&app.ui.workspaces, &saved.id),
@@ -642,7 +647,7 @@ fn import_workspace_bytes(ui: &mut UiState, bytes: &[u8]) -> Result<String, Stri
     if bytes.len() > WORKSPACE_FILE_LIMIT {
         return Err("This workspace file is too large".into());
     }
-    let file: WorkspaceFile = serde_json::from_slice(bytes).map_err(|_| "Invalid VectorCraft workspace file".to_string())?;
+    let mut file: WorkspaceFile = serde_json::from_slice(bytes).map_err(|_| "Invalid VectorCraft workspace file".to_string())?;
     if file.format != WORKSPACE_FORMAT {
         return Err("Invalid VectorCraft workspace file".into());
     }
@@ -653,6 +658,12 @@ fn import_workspace_bytes(ui: &mut UiState, bytes: &[u8]) -> Result<String, Stri
     let base = file.name.trim();
     if base.is_empty() {
         return Err("The workspace file has no name".into());
+    }
+    if file.toolbar_version < edit_toolbar::EDITS_VERSION {
+        if let Some((from, to)) = edit_toolbar::circle_strip_move(&ui.toolbar_edits) {
+            edit_toolbar::rename_strip(&mut file.layout, &from, &to);
+        }
+        edit_toolbar::copy_circle_choice(&mut file.record.tools_last_used, &ui.toolbar_edits, file.record.toolbar_advanced);
     }
     let set = &mut ui.workspaces.set;
     // Each workspace reserves its name, title and ID, plus a name the generated ID might match.
@@ -957,6 +968,7 @@ mod tests {
         let file = WorkspaceFile {
             format: WORKSPACE_FORMAT.into(),
             version: 1,
+            toolbar_version: edit_toolbar::EDITS_VERSION,
             name: saved.name.clone(),
             layout: saved.layout.clone(),
             record: saved_record(&editor.ui.workspaces, &saved.id),
@@ -992,6 +1004,65 @@ mod tests {
     }
 
     #[test]
+    fn an_old_workspace_import_moves_the_ellipse_strip_and_choice() {
+        let mut editor = app();
+        editor.run("window.floatTools", json!({"tool": "circle", "floating": true})).unwrap();
+        let owner = crate::toolbar::Owner::Tools;
+        let circle = crate::toolbar::strip_id(&owner, "circle");
+        let ellipse = crate::toolbar::strip_id(&owner, "ellipse");
+        let mut layout = DockWorkspace::clone(&editor.ui.dock_workspace);
+        layout.rename(&circle, ellipse.clone()).unwrap();
+        let mut record = record(&editor.ui);
+        record.tools_last_used.set(crate::toolbar::slot_id("ellipse"), "curvatureCircle".into());
+        let bytes = serde_json::to_vec(&json!({
+            "format": WORKSPACE_FORMAT,
+            "version": 1,
+            "name": "Studio",
+            "layout": layout,
+            "record": record,
+        }))
+        .unwrap();
+        let live = editor.ui.dock_workspace.clone();
+
+        let name = import_workspace_bytes(&mut editor.ui, &bytes).unwrap();
+
+        assert_eq!(editor.ui.dock_workspace, live);
+        let imported = find(&editor.ui, &name).unwrap();
+        assert!(imported.layout.layout().contains(&circle));
+        assert!(!imported.layout.layout().contains(&ellipse));
+        let imported = saved_record(&editor.ui.workspaces, &imported.id);
+        assert_eq!(imported.tools_last_used.get(crate::toolbar::slot_id("circle")).map(String::as_str), Some("curvatureCircle"));
+    }
+
+    #[test]
+    fn a_new_workspace_export_keeps_its_ellipse_strip_on_import() {
+        let mut editor = app();
+        editor.ui.toolbar_edits.basic =
+            Some(vec![crate::state::ToolbarCategory { name: Some("Shapes".into()), slots: vec![vec!["ellipse".into(), "star".into()]] }]);
+        editor.run("window.floatTools", json!({"tool": "ellipse", "floating": true})).unwrap();
+        save_as(&mut editor.ui, "Studio").unwrap();
+        let output = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let written = output.clone();
+        editor.services.write = Some(Box::new(move |_, bytes| {
+            *written.borrow_mut() = bytes.to_vec();
+            Ok(())
+        }));
+        export_workspace(&mut editor, "Studio", Some("test.vcworkspace".into())).unwrap();
+        let bytes = output.borrow();
+        let file: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(file["version"], json!(1));
+        assert_eq!(file["toolbar_version"], json!(edit_toolbar::EDITS_VERSION));
+        editor.ui.toolbar_edits = Default::default();
+
+        let name = import_workspace_bytes(&mut editor.ui, &bytes).unwrap();
+
+        let imported = find(&editor.ui, &name).unwrap();
+        let owner = crate::toolbar::Owner::Tools;
+        assert!(imported.layout.layout().contains(&crate::toolbar::strip_id(&owner, "ellipse")));
+        assert!(!imported.layout.layout().contains(&crate::toolbar::strip_id(&owner, "circle")));
+    }
+
+    #[test]
     fn workspace_file_import_avoids_names_that_resolve_to_existing_ids() {
         let mut editor = app();
         save_as(&mut editor.ui, "Studio").unwrap();
@@ -1005,6 +1076,7 @@ mod tests {
             let file = WorkspaceFile {
                 format: WORKSPACE_FORMAT.into(),
                 version: 1,
+                toolbar_version: edit_toolbar::EDITS_VERSION,
                 name: base.into(),
                 layout: DockWorkspace::clone(&editor.ui.dock_workspace),
                 record: record(&editor.ui),
@@ -1040,6 +1112,7 @@ mod tests {
             let file = WorkspaceFile {
                 format: WORKSPACE_FORMAT.into(),
                 version: 1,
+                toolbar_version: edit_toolbar::EDITS_VERSION,
                 name: base.into(),
                 layout: DockWorkspace::clone(&layout),
                 record: record(&editor.ui),
@@ -1076,6 +1149,7 @@ mod tests {
         let mut file = WorkspaceFile {
             format: WORKSPACE_FORMAT.into(),
             version: 1,
+            toolbar_version: edit_toolbar::EDITS_VERSION,
             name: " ".into(),
             layout: DockWorkspace::clone(&editor.ui.dock_workspace),
             record: record(&editor.ui),
@@ -1609,7 +1683,7 @@ mod tests {
         for bad in [
             json!({"stroke": "inches", "general": "points"}),
             json!({"stroke": "inches", "asianType": "q"}),
-            json!({"stroke": "inches", "type": "q"}),
+            json!({"stroke": "inches", "type": "ha"}),
             json!({"stroke": "furlongs"}),
             json!({"stroke": 3}),
             json!([]),
@@ -1638,11 +1712,13 @@ mod tests {
         assert_eq!(panel.value_role("Stroke", Role::COMBO_BOX).as_deref(), Some("Picas"));
         assert_eq!(panel.value_role("Type", Role::COMBO_BOX).as_deref(), Some("Follow Preferences"));
         panel.click_role("Type", Role::COMBO_BOX);
-        panel.click("Millimeters");
+        assert!(!panel.shows("Ha"));
+        panel.click("Q");
         panel.click_role("Stroke", Role::COMBO_BOX);
+        assert!(!panel.shows("Q") && !panel.shows("Ha"));
         panel.click("Follow Preferences");
         panel.click("OK");
-        assert_eq!(units(&panel.app()), mm_type());
+        assert_eq!(units(&panel.app()), UnitOverrides { type_size: Some(vectorcraft_doc::Unit::Q), stroke: None });
     }
 
     /// OK in Workspace Options sets nothing once another workspace has become current, and the

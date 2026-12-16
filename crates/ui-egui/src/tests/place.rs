@@ -620,13 +620,15 @@ fn a_dropped_file_of_each_library_kind_opens_in_its_destination() {
     let set = "/Menus {\n /Acme\\ Undo { /Modifiers 11 /Key 902 }\n}\n";
     let library = json!({"name": "Dropped", "colors": [{"name": "Red", "color": {"model": "rgb", "r": 1, "g": 0, "b": 0}}]}).to_string();
     type Opened = fn(&VectorcraftApp, &str) -> bool;
-    let kinds: [(&str, Vec<u8>, Opened); 4] = [
+    let checked_script: Opened =
+        |app, _| app.dialogs().is_some_and(|d| d.with(|h| h.get::<craft::ui::patterns::form_dialogs::HostedReport>().is_some()));
+    let kinds: [(&str, Vec<u8>, Opened); 6] = [
         ("dropped.gpl", b"GIMP Palette\nName: Dropped\n#\n255   0   0\tRed\n".to_vec(), |app, path| {
             crate::panels::library_panel::last_open(&app.ui).is_some_and(|o| o.id == format!("loaded/{path}"))
         }),
-        ("dropped.jsx", b"#target acme\napp.executeMenuCommand('acmecopyall');\n".to_vec(), |app, _| {
-            app.dialogs().is_some_and(|d| d.with(|h| h.get::<craft::ui::patterns::form_dialogs::HostedReport>().is_some()))
-        }),
+        ("dropped.jsx", b"#target acme\napp.executeMenuCommand('acmecopyall');\n".to_vec(), checked_script),
+        ("dropped.js", b"var color = 1;\n".to_vec(), checked_script),
+        ("dropped.mjs", b"export default 1;\n".to_vec(), checked_script),
         ("dropped.vclibrary", library.into_bytes(), |app, _| app.ui.status == "Imported library Dropped"),
         // PLAN: `DialogState::snapshot(..).review` (shortcuts-w8) is not asserted; the dialog open is
         ("dropped.kys", set.as_bytes().to_vec(), |app, _| app.shortcuts_dialog.is_some()),
@@ -666,6 +668,8 @@ fn a_dropped_file_of_each_library_kind_opens_in_its_destination() {
         "a.vcperspective",
         "a.vcexportpresets",
         "a.wasm",
+        "a.js",
+        "a.mjs",
         "a.jsx",
         "a.jsxinc",
         "a.jsxbin",
@@ -1890,7 +1894,7 @@ fn the_place_cursors_files_ask_for_their_import_options_when_show_import_options
     assert_eq!(dialog_kind(&app), None);
 }
 
-/// A PDF the place cursor places embedded without asking takes the PDF Text preference.
+/// A PDF the place cursor places embedded without asking takes the Import PDF Text As preference.
 #[test]
 fn the_place_cursors_embedded_pdf_takes_the_pdf_text_preference() {
     use vectorcraft_testkit::pdf::{first_extra, pdf_with};
