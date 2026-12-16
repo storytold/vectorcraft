@@ -12702,6 +12702,35 @@ the active artboard.
 {"name":"run_command","arguments":{"command":"select.allOnArtboard","params":{"artboard":1}}}
 ```
 
+## Align by Optical Center
+
+Enable `alignOpticalCenters` in General preferences or the Align panel menu to use area centroids for center
+alignment and center distribution. Filled shapes and closed stroke-only shapes use their enclosed area, with
+compound-path holes subtracted. Paint on a group or layer can also contribute when an individual member
+is selected. Text uses the outlines of painted glyphs. Text with an inline graphic, image glyph, or color
+glyph in a painted run uses the center of its alignment bounds. Objects without a usable outline use the center of
+their alignment bounds. In preview mode (`bounds: "preview"`, or Use Preview Bounds with no override),
+objects with geometry-changing or projected 3D effects fall back to their preview bounds. For selected
+point or area text with ink and the corresponding Align to Glyph Bounds preference enabled, the fallback
+uses the original glyph ink bounds, including the character stroke outset in preview mode.
+Align by Optical Center is off by default.
+
+A closed stroke-only shape with a brush uses its enclosed area when the stroke draws and falls back to
+its bounds center when the stroke leaves no paint. Calligraphic and bristle brushes and unresolved
+brush names use the stroke paint, and art, scatter, and pattern brushes use their artwork's paint.
+A pattern whose tile draws nothing contributes no paint. Pattern brush corner tiles count only on paths
+where the brush places them.
+
+When aligning to the selection, if at least one object has a usable outline, the target is the average of the
+object centers weighted by their outline area or fallback bounds area. If every object falls back to its bounds,
+the target is the center of the collective bounds. A key object supplies its own center. An artboard or key guide
+supplies its usual reference. Edge alignment, equal gaps, and direct anchor alignment use their usual measurements.
+
+```json
+{"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"alignOpticalCenters","value":true}}}
+{"name":"run_command","arguments":{"command":"object.align","params":{"horizontal":"center","vertical":"center","to":"artboard"}}}
+```
+
 ## Align to Glyph Bounds
 
 Align and Distribute normally measure type by its em box (point type) or its frame (area type). With the preference
@@ -12711,7 +12740,8 @@ type by the ink of its glyphs instead: lowercase "ace" aligned to the top of a r
 letters, not the space above them that the em box keeps for capitals and ascenders. `alignGlyphBoundsArea` (Area Text)
 does the same for area type. The two are independent and off by default; type on a path, type that draws nothing and
 type inside a selected group are measured as before. With Use Preview Bounds on, the glyphs' ink takes in the
-characters' strokes. [Align text](https://helpx.adobe.com/illustrator/desktop/design-with-text/edit-format-text/align-text.html).
+characters' strokes. When these glyph bounds apply, they take precedence over the text's effect-adjusted
+preview bounds. [Align text](https://helpx.adobe.com/illustrator/desktop/design-with-text/edit-format-text/align-text.html).
 
 ```json
 {"name":"run_command","arguments":{"command":"prefs.set","params":{"values":{"alignGlyphBoundsPoint":true,"alignGlyphBoundsArea":true}}}}
