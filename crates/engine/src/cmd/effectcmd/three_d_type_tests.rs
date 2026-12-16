@@ -23,6 +23,82 @@ fn undo_len(s: &Session) -> usize {
 }
 
 #[test]
+fn rotation_presets_turn_modern_and_classic_effects_together_and_preserve_other_settings() {
+    let (mut s, first) = setup(
+        "threeD.revolve",
+        json!({"angle": 235, "offset": 3, "rotationZ": 23, "perspectiveAngle": 25, "material": {"roughness": 0.3, "metallic": 0.6},
+            "lights": [{"color": "#ff8040"}, {"color": "#4080ff", "rotation": -35}]}),
+    );
+    let second = s.execute("shape.rectangle", &json!({"x":250,"y":100,"width":80,"height":60})).unwrap()["id"].as_u64().unwrap();
+    s.execute("effect.apply", &json!({"effect":"threeD.classicExtrude","item":null,"params":{"depth":17,"surface":"diffuse"}})).unwrap();
+    s.execute("select.set", &json!({"ids":[first.0,second]})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let history = undo_len(&s);
+    for (preset, [x, y, z]) in vectorcraft_render::effects::ROTATION_PRESETS {
+        let p = json!({"index":0,"item":null,"preset":preset});
+        s.execute("effect.rotationPreset", &p).unwrap();
+        let after = s.doc().unwrap().doc.clone();
+        for id in [first, NodeId(second)] {
+            let mut expected = before.node(id).unwrap().appearance.effects[0].clone();
+            expected.params["rotationX"] = json!(x);
+            expected.params["rotationY"] = json!(y);
+            expected.params["rotationZ"] = json!(z);
+            assert_eq!(after.node(id).unwrap().appearance.effects[0], expected, "{preset}");
+        }
+        assert_eq!(s.execute("effect.rotationPreset", &p).unwrap()["ids"], json!([]));
+        assert_eq!(undo_len(&s), history + 1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc, before);
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc, after);
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+}
+
+#[test]
+fn rotation_presets_refuse_invalid_targets_before_turning_any_object() {
+    let (mut s, first) = setup("threeD.rotate", json!({"rotationZ": 23}));
+    let other = s.execute("shape.rectangle", &json!({"x":250,"y":100,"width":80,"height":60})).unwrap()["id"].clone();
+    let both = json!({"ids":[first.0,other],"index":0,"item":null,"preset":"front"});
+    for missing in [true, false] {
+        if !missing {
+            s.execute("effect.apply", &json!({"effect":"path.offsetPath","item":null})).unwrap();
+        }
+        let before = s.doc().unwrap().doc.clone();
+        let history = undo_len(&s);
+        let error = s.execute("effect.rotationPreset", &both).unwrap_err().to_string();
+        assert!(error.contains(&format!("object {other} needs a 3D effect at index 0")), "{error}");
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(undo_len(&s), history);
+    }
+}
+
+#[test]
+fn rotation_presets_edit_only_the_targeted_appearance_row_even_on_replay() {
+    let (mut s, id) = setup("path.offsetPath", json!({}));
+    s.execute("effect.apply", &json!({"effect":"threeD.rotate","item":0,"params":{"rotationX":25}})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let history = undo_len(&s);
+    for p in [
+        json!({"index":0,"item":0,"preset":"custom"}),
+        json!({"index":0,"item":0,"preset":null}),
+        json!({"index":0,"item":0,"preset":"front","visible":false}),
+    ] {
+        assert!(s.execute("effect.rotationPreset", &p).is_err(), "{p}");
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(undo_len(&s), history);
+    }
+    let p = json!({"id":id.0,"index":0,"item":0,"preset":"front","visible":false});
+    s.replay("effect.rotationPreset", &p).unwrap();
+    let now = &s.doc().unwrap().doc.node(id).unwrap().appearance;
+    assert_eq!(now.effects, before.node(id).unwrap().appearance.effects);
+    let fill = &now.effects_at(Some(0)).unwrap()[0];
+    assert!(fill.visible);
+    assert_eq!(fill.params["rotationX"], 0.0);
+    assert_eq!(undo_len(&s), history + 1);
+}
+
+#[test]
 fn unchanged_three_d_parameters_preserve_the_document_revision_and_history() {
     for effect_id in ["threeD.extrude", "threeD.classicExtrude"] {
         let (mut s, id) = setup(effect_id, json!({"rotationX": 12.345}));

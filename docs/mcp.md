@@ -8544,6 +8544,29 @@ document revision and Undo history, with Preview on or off. `effect.setParams` r
 only its 3D parameters are being set and they equal the current values after validation, including omitted defaults and equivalent JSON number
 representations. A changed option still saves in one step; invalid parameters are still refused.
 
+## 3D rotation presets
+
+Use `effect.rotationPreset` to turn an existing Revolve, Extrude & Bevel, Inflate or Rotate effect,
+including the three Classic variants. For example, to set the first object-level effect on the
+selection to Isometric Left, call
+
+```json
+{"name":"run_command","arguments":{"command":"effect.rotationPreset","params":{"index":0,"item":null,"preset":"isometricLeft"}}}
+```
+
+The required `preset` is one of the [views in the 3D panel](three-d.md#rotation-presets).
+
+- Facing views use `front`, `back`, `left`, `right`, `top` or `bottom`.
+- Off-axis views use `offAxisFront`, `offAxisBack`, `offAxisLeft`, `offAxisRight`, `offAxisTop` or `offAxisBottom`.
+- Isometric views use `isometricLeft`, `isometricRight`, `isometricTop` or `isometricBottom`.
+
+Use `effect.list` to find the zero-based `index`. Set `item` to a fill or stroke index, or omit it to
+use the active Appearance item if there is one. The optional `id`, `ids`, `target` and `aligned` work
+as in `effect.setParams`. If any addressed effect is missing or is not 3D, nothing changes.
+The command stores only the three rotation angles and returns `{ids}`. One Undo restores the
+previous views. Applying the current rotation again returns `{"ids":[]}` without an Undo step.
+For a custom view, set `rotationX`, `rotationY` and `rotationZ` with `effect.setParams`.
+
 ## 3D lighting presets
 
 `effect.lightingPreset {index: int, preset: "standard" | "diffuse" | "topLeft" | "right", item?, ids?, target?}`
