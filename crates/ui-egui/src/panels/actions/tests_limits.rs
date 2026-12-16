@@ -250,6 +250,30 @@ fn recording_with(app: &mut VectorcraftApp, filler: usize) {
     }
 }
 
+#[test]
+fn svg_source_save_rechecks_recording_capacity_after_applying_draft() {
+    let (mut app, _) = app_with_three_moves();
+    app.run("path.create", json!({"d":"M10 10 L50 10"})).unwrap();
+    app.session.prefs.background_save = false;
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|error| error.to_string())));
+    crate::panels::svg_source::stage_draft_for_test(&mut app, |source| source.replace("L50 10", "L60 10"));
+    recording_with(&mut app, files::MAX_ACTION_STEPS - 1);
+    let dir = vectorcraft_testkit::TempDir::new("source-save-recording");
+    let path = dir.join("pending.vectorcraft");
+    let limit = "the action already has 10,000 steps";
+
+    assert_eq!(app.run("document.save", json!({"path":path})).unwrap_err(), limit);
+    assert_eq!(app.ui.status, limit);
+    assert!(!path.exists());
+    let source = app.run("document.svgSource", json!({})).unwrap();
+    assert!(source["source"].as_str().unwrap().contains("L60 10"));
+    let start = recording_start(&app).unwrap();
+    assert_eq!(app.session.journal.since(start).len(), files::MAX_ACTION_STEPS);
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    let recorded = set_actions(&app, 0).pop().unwrap();
+    assert_eq!(recorded.steps.last().map(|s| s.command.as_str()), Some("document.editSvgSource"));
+}
+
 /// A script whose commands take a recording past 10,000 steps keeps its edit and the whole
 /// journal, the status bar names the limit as the run ends, the next recorded command does not
 /// run, and Stop Playing/Recording keeps the 10,000 steps that fit. One that fills the action
