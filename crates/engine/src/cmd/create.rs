@@ -94,7 +94,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Circle Through Points",
             [],
             None,
-            "{points?: [[x, y], [x, y]] or [[x, y], [x, y], [x, y]] (two: the ends of a diameter; left out: the two or three selected anchor points, where a path selected whole counts all its anchors and selected segments' ends do not count), center?: [x, y] (the circle's center; `points` then holds the one point its edge passes through, [[x, y]]), anchors?: \"standard\"|\"points\" (default standard: four anchors at 0°, 90°, 180° and 270°; points: an anchor at each point and more between them so that no curve turns more than a quarter)} → {id, cx, cy, radius}: a circle with the current paint whose edge passes through the points, not pixel-aligned even while Align New Objects to Pixel Grid is on; two points that are the same, a point on `center`, three on one line, a circle reaching past the canvas, or one too small for its edges to differ at its coordinates are an error, and nothing is drawn",
+            "{points?: [[x, y], [x, y]] or [[x, y], [x, y], [x, y]] (two: the ends of a diameter; left out: the two or three selected anchor points, where a path selected whole counts all its anchors and selected segments' ends do not count), center?: [x, y] (the circle's center; `points` then holds the one point its edge passes through, [[x, y]]), diameter?: length (the circle of that diameter from the one point in `points`, or around `center` without `points`), radius?: length (around `center`, without `points`), angle?: deg counterclockwise (with diameter or radius: the direction from that point or from the center to the circle's other point, default 0, to the right), anchors?: \"standard\"|\"points\" (default standard: four anchors at 0°, 90°, 180° and 270°; points: an anchor at each point and more between them so that no curve turns more than a quarter)} → {id, cx, cy, radius}: a circle with the current paint whose edge passes through the points, not pixel-aligned even while Align New Objects to Pixel Grid is on; two points that are the same, a point on `center`, three on one line, a diameter or radius of 0 or less, both of them, an angle without one, a radius without `center`, a circle reaching past the canvas, or one too small for its edges to differ at its coordinates are an error, and nothing is drawn",
             has_doc,
             circle_through_points
         ),
@@ -122,7 +122,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Arc",
             [],
             None,
-            "{x1, y1, x2, y2, closed?, slope?: −100…100 (default 100), rotation?: deg clockwise about (x1, y1)} or {x, y, lengthX, lengthY, reference?: 0–8 (default 0), baseAlong?: x|y (either case; default x), slope?: −100…100 (default 50), closed?, fillArc?, rotation?: deg clockwise about the reference point (x, y)} (0: upright); a reference or baseAlong given as anything else (null included) or a slope outside its range is an error and draws nothing → {id}",
+            "{x1, y1, x2, y2, baseAlong?: x|y (default x; at a positive slope an x arc leaves (x1, y1) along x and a y arc along y, a negative slope swaps them and 0 is a straight chord), closed?, fillArc?, slope?: −100…100 (default 100), rotation?: deg clockwise about (x1, y1), easeEnds?: bool (default: prefs easeArcEnds)} or {x, y, lengthX, lengthY, reference?: 0–8 (default 0), baseAlong?: x|y (either case; default x), slope?: −100…100 (default 50), closed?, fillArc?, rotation?: deg clockwise about the reference point (x, y), easeEnds?: bool (default: prefs easeArcEnds)} (0: upright); easeEnds true draws an open arc whose slope is between 0 and ±100 as the quarter ellipse of slope ±100 blended with its straight chord, the chord weighted by 1 − |slope|/100, so each end leaves partly along the chord; a reference or baseAlong given as anything else (null included) or a slope outside its range is an error and draws nothing → {id}",
             has_doc,
             arc
         ),
@@ -464,7 +464,8 @@ fn ellipse(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// A live ellipse whose edge passes through two or three points: `points`, or the two or three
-/// selected anchor points ([`selected_anchor_points`]). Two points are the ends of a diameter. With
+/// selected anchor points ([`selected_anchor_points`]). Two points are the ends of a diameter. A
+/// size gives the circle from one point or a center ([`sized_circle`]). With
 /// `anchors: "points"` the circle is a plain path with an anchor at each point
 /// ([`shapes::circle_with_anchors_at`]); otherwise it is a live ellipse. One undo step, named as an
 /// Ellipse tool drag is.
@@ -472,6 +473,8 @@ fn circle_through_points(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "shape.circleThroughPoints";
     const SAME: &str = "no circle passes through these points: two are the same or all three lie on one line";
     let (center, radius, points) = match p.get("center") {
+        // A size given as a number.
+        _ if SIZE_KEYS.iter().any(|k| crate::cmd::given(p, k).is_some()) => sized_circle(p, C)?,
         // From a center: the circle at `center` whose edge passes through the one point. A null
         // `center` is refused, as a null `points` with a center is.
         Some(c) => {
@@ -520,6 +523,42 @@ fn circle_through_points(s: &mut Session, p: &Value) -> Result<Value> {
     out["cy"] = json!(center.y);
     out["radius"] = json!(radius);
     Ok(out)
+}
+
+/// The params that give a circle's size, or the direction it is drawn in, by number.
+const SIZE_KEYS: [&str; 3] = ["diameter", "radius", "angle"];
+
+/// The center, radius and points of the circle `p` gives `cmd` by its size: `diameter` from the one
+/// point in `points` in the direction `angle`, or `diameter` or `radius` around `center`, with its
+/// point on the outline at `angle`.
+fn sized_circle(p: &Value, cmd: &str) -> Result<(Point, f64, Vec<Point>)> {
+    use vectorcraft_tools::value_box::point_at;
+    let given = |key: &str| crate::cmd::given(p, key);
+    let size = |key: &str| super::pathops::length_given(p, key, cmd);
+    let angle = number_or(p, "angle", 0.0, cmd)?;
+    let (diameter, radius) = match (size("diameter")?, size("radius")?) {
+        (Some(d), None) => (d, d / 2.0),
+        (None, Some(r)) if given("center").is_some() => (r * 2.0, r),
+        (None, Some(_)) => return Err(bad(cmd, "`radius` needs `center`")),
+        (Some(_), Some(_)) => return Err(bad(cmd, "give `diameter` or `radius`, not both")),
+        (None, None) => return Err(bad(cmd, "`angle` needs `diameter` or `radius`")),
+    };
+    if !(radius > 0.0 && diameter.is_finite() && angle.is_finite()) {
+        return Err(bad(cmd, "the circle's size must be greater than 0"));
+    }
+    if let Some(c) = given("center") {
+        if given("points").is_some() {
+            return Err(bad(cmd, "with `center`, give `points` or a size, not both"));
+        }
+        let c = pair(c).ok_or_else(|| bad(cmd, "`center` must be an [x, y] pair of numbers"))?;
+        return Ok((c, radius, vec![point_at(c, radius, angle)]));
+    }
+    let one = given("points").and_then(Value::as_array).and_then(|v| match v.as_slice() {
+        [q] => pair(q),
+        _ => None,
+    });
+    let a = one.ok_or_else(|| bad(cmd, "with `diameter`, `points` must hold one [x, y] pair of numbers, or give `center`"))?;
+    Ok((point_at(a, radius, angle), radius, vec![a, point_at(a, diameter, angle)]))
 }
 
 /// The point an `[x, y]` pair of finite numbers gives.
@@ -748,6 +787,8 @@ fn arc(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let closed = switch_or(p, "closed", false, "shape.arc")?;
     let fill_arc = switch_or(p, "fillArc", false, "shape.arc")?;
+    // A saved step without `easeEnds` was recorded before the preference existed and draws as then.
+    let ease_ends = switch_or(p, "easeEnds", s.prefs.ease_arc_ends && !s.replaying(), "shape.arc")?;
     // Given values are checked in both forms, null included; only a left-out key takes its default.
     let base_x = match p.get("baseAlong") {
         None => true,
@@ -768,23 +809,29 @@ fn arc(s: &mut Session, p: &Value) -> Result<Value> {
         if (lo..=hi).contains(&v) { Ok(v) } else { Err(bad("shape.arc", format!("`{key}` must be from {lo} to {hi}, not {v}"))) }
     };
     // The upright path, and the point `rotation` turns it about.
-    let (path, pivot) = if p.get("lengthX").is_some() || p.get("lengthY").is_some() {
+    let (mut path, pivot, slope) = if p.get("lengthX").is_some() || p.get("lengthY").is_some() {
         let anchor = Point::new(f64_req(p, "x", "shape.arc")?, f64_req(p, "y", "shape.arc")?);
+        let slope = slope(50.0)?;
         let path = shapes::arc_segment(
             anchor,
             reference,
             number_or(p, "lengthX", 100.0, "shape.arc")?,
             number_or(p, "lengthY", 100.0, "shape.arc")?,
             base_x,
-            slope(50.0)?,
+            slope,
             closed,
         );
-        (path, anchor)
+        (path, anchor, slope)
     } else {
         let a = Point::new(f64_req(p, "x1", "shape.arc")?, f64_req(p, "y1", "shape.arc")?);
         let b = Point::new(f64_req(p, "x2", "shape.arc")?, f64_req(p, "y2", "shape.arc")?);
-        (shapes::arc(a, b, slope(100.0)?, closed, base_x), a)
+        let slope = slope(100.0)?;
+        (arc_between(a, b, slope, closed, base_x), a, slope)
     };
+    s.note_journal("easeEnds", json!(ease_ends));
+    if ease_ends {
+        ease_arc_ends(&mut path, slope);
+    }
     // 0 and whole turns leave the path as it is; quarter turns are exact.
     let bbox_angle = bbox_turn(rotation);
     let path = if bbox_angle == 0.0 {
@@ -800,6 +847,49 @@ fn arc(s: &mut Session, p: &Value) -> Result<Value> {
         s.paint.stroke_width.max(0.1),
     );
     insert_look_turned(s, "Arc", path_kind(path, None), look, None, true, bbox_angle, true)
+}
+
+/// General › Ease Arc Ends Toward the Chord: turns the arc segment of `path` (its first subpath's
+/// first segment, as [`shapes::arc`] and [`arc_between`] build it) into its quarter ellipse (the arc
+/// at a slope of ±100) blended with the straight chord between its ends, the chord weighted by
+/// `1 − |slope| / 100`. `path` already holds the quarter ellipse's share, so each handle moves along the
+/// chord by the chord's weight times a third of the chord, so an end leaves between its base axis and the
+/// chord. At a slope of ±100 (a quarter ellipse) and at 0 (the straight chord) the path is left
+/// as it is, and so is a closed arc: its ends are corners where the arc meets its straight sides,
+/// and easing them could narrow those corners into miter spikes. Arc Segment Tool
+/// Options' picture calls it too, so it shows the arc `shape.arc` draws.
+pub fn ease_arc_ends(path: &mut PathData, slope: f64) {
+    let chord_share = 1.0 - slope.abs() / 100.0;
+    if !(chord_share > 0.0 && chord_share < 1.0) {
+        return;
+    }
+    let Some(anchors) = path.subpaths.first_mut().filter(|sp| !sp.closed).map(|sp| &mut sp.anchors).filter(|a| a.len() >= 2) else {
+        return;
+    };
+    let third = (anchors[1].p - anchors[0].p) / 3.0 * chord_share;
+    anchors[0].h_out += third;
+    anchors[1].h_in -= third;
+}
+
+/// The arc of `shape.arc`'s `x1`, `y1`, `x2`, `y2` form, from `a` to `b`. With its base along x
+/// and a positive slope it leaves `a` along the x axis ([`shapes::arc`]: convex toward
+/// `(b.x, a.y)`, closed through `(a.x, b.y)`); along y it leaves `a` along the y axis, convex
+/// toward `(a.x, b.y)` and closed through `(b.x, a.y)`. A negative slope bends either one the
+/// other way. Either way it starts at `a` and ends at `b`.
+fn arc_between(a: Point, b: Point, slope: f64, closed: bool, base_x: bool) -> PathData {
+    if base_x {
+        return shapes::arc(a, b, slope, closed, true);
+    }
+    // The base-X arc from `b` to `a` is the base-Y arc from `a` to `b` run backward.
+    let mut path = shapes::arc(b, a, slope, closed, true);
+    for sp in &mut path.subpaths {
+        sp.reverse();
+        if sp.closed {
+            // Reversed, the closing corner comes first; start at `a` again.
+            sp.anchors.rotate_left(1);
+        }
+    }
+    path
 }
 
 /// An open circular arc from `start` to `end` ([`shapes::CircularArc`]): through `through`, or
@@ -985,7 +1075,7 @@ fn path_create(s: &mut Session, p: &Value) -> Result<Value> {
     // Checked with `d` too, where the path data alone decides whether the path is closed.
     let closed = switch_or(p, "closed", false, "path.create")?;
     let path = if let Some(d) = str_param(p, "d") {
-        let bp = craft_geom::BezPath::from_svg(d).map_err(|e| bad("path.create", format!("bad path data: {e}")))?;
+        let bp = vectorcraft_svg::parse_svg_path(d).map_err(|e| bad("path.create", format!("bad path data: {e}")))?;
         PathData::from_bezpath(&bp)
     } else {
         let anchors: Vec<Anchor> = p
@@ -1243,4 +1333,61 @@ pub(crate) fn new_type_style(s: &Session, p: &Value, cmd: &str) -> Result<CharSt
         style.language = document.or_else(|| chosen(&s.prefs.hyphenation_language)).map(str::to_string);
     }
     Ok(style)
+}
+
+#[cfg(test)]
+mod path_create_tests {
+    use super::*;
+
+    #[test]
+    fn path_create_corrects_svg_arcs_and_rejects_invalid_input_atomically() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({})).unwrap();
+        let created = session.execute("path.create", &json!({"d": "M50 150 A0.000001 0.000001 0 0 , 1 150 150"})).unwrap();
+        let id = NodeId(created["id"].as_u64().unwrap());
+        let active = session.active().unwrap();
+        let path = active.doc.node(id).unwrap().path_data().unwrap();
+        assert!(path.bounds().unwrap().height() > 49.0);
+        let revision = active.revision;
+        let selection = active.selection.clone();
+
+        for invalid in ["M0 0 L5 5 A10".into(), format!("M0 0 A10 10 0 0 1 20 0 {}", "h1 ".repeat(100_000))] {
+            assert!(matches!(session.execute("path.create", &json!({"d": invalid})), Err(EngineError::BadParams { .. })));
+            let active = session.active().unwrap();
+            assert_eq!(active.revision, revision);
+            assert_eq!(active.selection, selection);
+        }
+    }
+
+    #[test]
+    fn path_create_preserves_move_only_subpaths() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({})).unwrap();
+        for (segment, expected_segments) in [("A10 10 0 0 1 20 0", 2), ("L20 0", 1)] {
+            let d = format!("M100 100 M0 0 {segment} M200 200");
+            let created = session.execute("path.create", &json!({"d": d})).unwrap();
+            let id = NodeId(created["id"].as_u64().unwrap());
+            let path = session.active().unwrap().doc.node(id).unwrap().path_data().unwrap();
+
+            let [first, contour, last] = path.subpaths.as_slice() else { panic!("expected three editable subpaths for {d}") };
+            assert_eq!(first.anchors.to_vec(), [Anchor::corner(Point::new(100.0, 100.0))]);
+            assert_eq!(last.anchors.to_vec(), [Anchor::corner(Point::new(200.0, 200.0))]);
+            assert_eq!(contour.segment_count(), expected_segments);
+        }
+    }
+
+    #[test]
+    fn path_create_preserves_smooth_shorthand_and_arc_joins() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({})).unwrap();
+        let d = "M0 0 C2 4 8 4 10 0 S18 -4 20 0 Q25 5 30 0 T40 0 A10 10 0 0 1 60 0";
+        let created = session.execute("path.create", &json!({"d": d})).unwrap();
+        let id = NodeId(created["id"].as_u64().unwrap());
+        let path = session.active().unwrap().doc.node(id).unwrap().path_data().unwrap();
+        let anchors = &path.subpaths[0].anchors;
+        for index in [1, 3, 5] {
+            assert_eq!(anchors[index].kind, AnchorKind::Smooth, "join {index}");
+        }
+        assert_eq!(anchors[2].kind, AnchorKind::Corner);
+    }
 }

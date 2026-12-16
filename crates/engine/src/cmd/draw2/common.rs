@@ -264,7 +264,8 @@ pub(super) fn pressure_region(spine: &PathData, size: f64, variation: f64, prof:
     let width = |t: f64| vectorcraft_tools::draw2::pressure_size(size, variation, prof.at(t)) / widest;
     let profile = WidthProfile { points: prof.points.iter().map(|&(t, _)| (t, width(t), width(t))).collect() };
     let round = StrokeLayer { cap: LineCap::Round, join: LineJoin::Round, ..StrokeLayer::new(Paint::None, widest) };
-    let outline = PathData::from_bezpath(&vectorcraft_render::width_outline(&spine.to_bezpath(), widest, &profile, &round, 0.05));
+    let outline = vectorcraft_render::effects::stroke::width_outline_untrimmed(&spine.to_bezpath(), widest, &profile, &round, 0.05);
+    let outline = PathData::from_bezpath(&outline);
     po::try_unite_all(&[(&outline, FillRule::NonZero)]).map_err(|e| EngineError::Other(e.to_string()))
 }
 
@@ -400,7 +401,7 @@ pub(super) fn has_fill(n: &Node) -> bool {
     n.appearance.items.iter().any(|item| item.is_fill() && item.visible() && !item.paint().is_none())
 }
 
-/// A visible painted stroke keeps open paths on the existing outline-erasure route.
+/// Whether a node has a visible painted stroke with positive width.
 pub(super) fn has_painted_stroke(n: &Node) -> bool {
     n.appearance.items.iter().any(
         |item| matches!(item, vectorcraft_doc::AppearanceItem::Stroke(stroke) if stroke.visible && !stroke.paint.is_none() && stroke.width > 0.0),

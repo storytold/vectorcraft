@@ -148,6 +148,37 @@ fn an_interaction_that_changed_nothing_records_no_step_after_the_fonts_change() 
     assert_eq!(s.doc().unwrap().history.undo.len(), steps, "an interaction that changed nothing records no step");
 }
 
+/// Refresh Font List outlives a canceled or failed artwork preview and stays in the journal.
+#[test]
+fn refreshing_fonts_is_independent_of_preview_edits() {
+    let _serial = serial();
+    for (family, ending) in [("Relayout Cancel Refresh Sans", "cancel"), ("Relayout Failed Refresh Sans", "failure")] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+        let id = point_type(&mut s, 40.0, family);
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let original = text(&s, id);
+        let fallback = width(&original);
+        let steps = s.doc().unwrap().history.undo.len();
+        s.begin_interaction("Move").unwrap();
+        s.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+        assert_ne!(text(&s, id).xf, original.xf, "the preview moves the text");
+        install(&mut s, family);
+        if ending == "failure" {
+            assert!(s.preview("object.move", &json!({"dx": "invalid"})).is_err());
+            s.commit_interaction().unwrap();
+        } else {
+            s.cancel_interaction().unwrap();
+        }
+        s.poll_fonts();
+        let restored = text(&s, id);
+        assert_eq!(restored.xf, original.xf, "both endings restore the original position");
+        assert!(measured_now(&restored) && width(&restored) > fallback, "the restored art uses the wider refreshed font");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps, "refreshing fonts adds no artwork undo step");
+        assert!(s.journal.since(0).iter().any(|(id, _)| id == "text.rescanFonts"), "refreshing fonts survives discarded preview edits");
+    }
+}
+
 /// New Document from State of a state from before the fonts changed: its type is measured in the
 /// fonts now.
 #[test]
@@ -556,6 +587,45 @@ fn the_type_tool_keeps_its_caret_in_type_that_flowed_again() {
     let o = s.tool_options();
     let caret = o["caret"].as_u64().unwrap_or_else(|| panic!("{o}"));
     assert!(caret as usize <= held, "caret {caret} past the frame's {held} bytes");
+}
+
+/// Font relayout in a background document leaves the Type selection at the range the field scrub started with.
+#[test]
+fn background_font_relayout_preserves_a_field_scrubs_text_range() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Background Scrub Sans";
+    let mut s = Session::new();
+    s.prefs.real_time_drawing = true;
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    point_type(&mut s, 40.0, FAMILY);
+    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    let story = "The quick brown fox jumps over the lazy dog. ".repeat(10);
+    let area = json!({"x": 10, "y": 10, "text": story, "size": 12, "area": {"width": 150, "height": 60}});
+    let a = id_of(&s.execute("text.create", &area).unwrap());
+    s.execute("text.thread.add", &json!({"from": a, "rect": [200, 10, 150, 400]})).unwrap();
+    s.execute("select.set", &json!({"ids": [a]})).unwrap();
+    s.select_tool("type", ViewInfo::default()).unwrap();
+    let end = text(&s, a).plain_text().len();
+    let start = end / 2;
+    s.set_tool_option("textSelection", &json!({"editing": a, "anchor": start, "caret": end}));
+    s.begin_interaction("Character").unwrap();
+    let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+    it.dialog = true;
+    it.keep_on_switch = true;
+    it.field_preview = true;
+    s.preview("text.setRangeStyle", &json!({"id": a, "start": start, "end": end, "size": 24})).unwrap();
+    assert!(text(&s, a).plain_text().len() < end, "the size preview pushes text into the next frame");
+    assert_eq!(s.tool_options()["caret"], json!(end));
+
+    let background = s.documents()[0].doc.clone();
+    let mut other = Session::new();
+    other.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    install(&mut other, FAMILY);
+    assert!(s.poll_fonts(), "the active document waits for the scrub to end");
+    assert!(!Arc::ptr_eq(&s.documents()[0].doc, &background), "the background document reflows");
+    let options = s.tool_options();
+    assert_eq!(options["anchor"], json!(start));
+    assert_eq!(options["caret"], json!(end));
 }
 
 /// Refresh Font List as a step of `command.batch` while the Type tool edits a frame of threaded

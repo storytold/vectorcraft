@@ -2184,8 +2184,21 @@ pub(crate) fn scale_document(doc: &mut Document, k: f64, styles: bool) {
     }
     if styles {
         for g in doc.graphic_styles.iter_mut() {
-            g.appearance.scale_strokes(k);
-            g.appearance.scale_effects(k, vectorcraft_effects::scale_effect);
+            scale_style(g, k);
+        }
+    }
+}
+
+pub(super) fn scale_style(style: &mut vectorcraft_doc::GraphicStyle, scale: f64) {
+    style.appearance.scale_strokes(scale);
+    style.appearance.scale_effects(scale, vectorcraft_effects::scale_effect);
+    transform_style_patterns(style, Affine::scale(scale));
+}
+
+pub(super) fn transform_style_patterns(style: &mut vectorcraft_doc::GraphicStyle, transform: Affine) {
+    for item in &mut style.appearance.items {
+        if let vectorcraft_color::Paint::Pattern { xf, .. } = item.paint_mut() {
+            *xf = transform * *xf;
         }
     }
 }

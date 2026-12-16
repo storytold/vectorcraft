@@ -912,8 +912,10 @@ fn a_failed_run_puts_back_the_choices_its_commands_made() {
     assert!(!s.caps_lock);
     assert!(run(&mut s, "vc.run('view.capsLock', {on: true}); throw new Error('x');").is_err());
     assert!(!s.caps_lock, "the Caps Lock state went back");
+    assert!(!s.caps_lock_set, "the failed run's `view.capsLock` call went back with it");
     run(&mut s, "vc.run('view.capsLock', {on: true});").unwrap();
     assert!(s.caps_lock, "a finished run keeps it");
+    assert!(s.caps_lock_set, "a finished run keeps its `view.capsLock` call");
 }
 
 #[test]
@@ -935,6 +937,7 @@ fn a_finished_run_keeps_its_preferences_and_the_ones_the_app_changed_meanwhile()
     while s.script_pump().is_none() {}
     assert_eq!((s.prefs.new_art_basic, s.prefs.keyboard_increment), (!basic, increment + 1.0));
     assert!(s.caps_lock, "the Caps Lock state the app reported during the run stays");
+    assert!(s.caps_lock_set, "the app's `view.capsLock` call during the run stays");
 }
 
 #[test]

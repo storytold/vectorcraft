@@ -222,6 +222,7 @@ impl Renderer {
             })
         };
         if let Some(Shown { pm, level, at: (ax, ay) }) = shown {
+            crate::effects::stroke::note_raster_lobe_fallback(|| f.doc.image_blob(im).map(|blob| &blob.bytes));
             // The pixels drawn are `pm`, from (`ax`, `ay`) on the original averaging grid.
             let sx = im.width as f64 * level.pixel.0;
             let sy = im.height as f64 * level.pixel.1;
@@ -523,7 +524,7 @@ impl Renderer {
         touch: bool,
     ) -> Option<(images::ImageKey, Arc<Pixmap>)> {
         let (key, colour) = match own.or_else(|| doc.images.get(key)) {
-            Some(blob) => blob_pixmap_with(blob, embedded, touch)?,
+            Some(blob) => blob_pixmap_with(blob, embedded, touch, self.threads)?,
             None => {
                 let (src, hash, map) = self.adjusts.get(key)?.clone();
                 let (src_key, src) = self.image_pixmap(doc, &src, None, embedded, false, touch)?;

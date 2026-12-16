@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
+use vectorcraft_color::blend::{cmyk_planes, planes_cmyk};
 use vectorcraft_color::cms::Model;
 use vectorcraft_color::css;
 use vectorcraft_color::harmony::{self, Guide, GuideOptions, Harmony};
@@ -21,7 +22,7 @@ use vectorcraft_doc::live::lerp_color;
 use vectorcraft_doc::pattern::PatternDef;
 pub(crate) use vectorcraft_doc::recolor::map_paint;
 use vectorcraft_doc::recolor::{ColorVisitor, Reach, map_links, recolor_node};
-use vectorcraft_doc::{Document, ImageBlob, MAX_RASTER_ALLOC, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Appearance, Document, ImageBlob, MAX_RASTER_ALLOC, Node, NodeId, NodeKind};
 use vectorcraft_render::effects;
 use vectorcraft_render::encode::png::{PngOptions, encode_indexed};
 use vectorcraft_render::encode::quantize::{Dither, Indexed, PaletteOptions, Reduction, quantize, quantize_to};
@@ -161,7 +162,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Contrast",
             [],
             None,
-            "{color?: a color (#rrggbbaa and #rgba are refused; default the active Fill or Stroke proxy's color, or its selected gradient stop or freeform point, or a gradient mesh's first picked point; a picked object's solid color mixed towards the fill that stains its dynamic symbol instance; recolored by the live color adjustments of its fill or stroke row, the object, and its groups and layer, as the canvas draws it; with nothing selected, new art's paint, drawn as a new path would draw it: its appearance, opacity and blend mode, in the group or layer it would go into), against?: a color or \"below\" (default: the color VectorCraft draws at the center of the selection's bounds with the selected objects hidden, as the canvas shows it without template layers and guides; a picked object of a dynamic symbol instance hides only itself and is measured at its own center; needs a selection), opacity?: 0..100 (default the opacity the proxy's color is drawn with: the object's opacity times that of its groups and layer (for a picked symbol object, also of its instance and the groups of the symbol's art around it), its fill's or stroke's row (not for type's character paint) and a stop's or point's own, a colorized image's color as strongly as its pixels are dark (averaged over the 1 pt square the background is read in; an error for one picked in a symbol instance), a translucent group or layer drawing the art inside it, the art behind the object included, over what is outside it; 100 for a given `color` or while the active tool paints with the proxy's color), for?: normalText|largeText|graphics (default normalText: the category `fix` answers for)} (with \"below\", a color drawn with a blend mode other than Normal over art that is not one color where it is read is an error) the WCAG 2 contrast ratio (https://www.w3.org/TR/WCAG22/#dfn-contrast-ratio) of the color, drawn at that opacity over the background with the blend modes the proxy's color is drawn with (its row's, the object's and those of its groups and layer, innermost first, each blending the result with the art below it inside the object, groups and layer around it, the object's rows below its row included, and not with the paper, which the canvas puts under the art afterwards (with `against` or `opacity` given, with the background); inside an object, group or layer that isolates its blending, the modes blend only with the art it holds; Normal for a given `color` or while the active tool paints with the proxy's color), against the background, in display sRGB: normal text needs 4.5:1 for AA and 7:1 for AAA, large text 3:1 and 4.5:1, and graphics 3:1 for AA; a level passes when it is met both by the unrounded ratio and by the ratio with the color, the background, the art below each group or layer, the opacities, and the color and alpha each level gives rounded to 8 bits per channel, as the canvas paints them; `ratio` is the unrounded one → {ratio, against: \"#rrggbb\" (the background in working RGB, as `against` takes it; the sampled one rounded to 8 bits, so giving it back answers the same ratio unless `opacity` is omitted and a group or layer around the object is translucent, has a blend mode or isolates its blending, or a blend mode mixes with transparent art, or the measured row is translucent or blends over rows below it, since a given background includes the paper and stands for the art below each such level), normalText: {aa, aaa}, largeText: {aa, aaa}, graphics: {aa}, for, fix: {aa, aaa (not for graphics)}: for each level of `for`, the closest color that meets it, drawn the same way, in the model of the measured color (as the Color Wheel stores a pick): the same OKLCH hue with the lightness raised or lowered, whichever takes the smaller step, and the chroma lowered where sRGB cannot show it, that also meets the level with the color, the background, the art below each group or layer, the opacities, and the color and alpha each level gives rounded to 8 bits per channel (16 lightnesses are tested on each side and the first that passes is narrowed down, so where the passing ones fall apart in more than one stretch, a nearer one between two tested can be missed); null when the color already meets the level, or when no lightness of its hue does}",
+            "{color?: a color (#rrggbbaa and #rgba are refused; default the active Fill or Stroke proxy's color, or its selected gradient stop or freeform point, or a gradient mesh's first picked point; a picked object's solid color mixed towards the fill that stains its dynamic symbol instance; recolored by the live color adjustments of its fill or stroke row, the object, and its groups and layer, as the canvas draws it; with nothing selected, new art's paint, drawn as a new path would draw it: its appearance, opacity and blend mode, in the group or layer it would go into), against?: a color or \"below\" (default: the color VectorCraft draws at the center of the selection's bounds with the selected objects hidden, as the canvas shows it without template layers and guides; with `color` omitted or null, an active fill or stroke row of a targeted layer is measured at the layer's center, including when the layer has measurable bounds but no objects selected, with Contents and the layer's other rows classified by paint order; a picked object of a dynamic symbol instance hides only itself and is measured at its own center; needs artwork to measure), opacity?: 0..100 (default the opacity the proxy's color is drawn with: the object's opacity times that of its groups and layer (for a picked symbol object, also of its instance and the groups of the symbol's art around it), its fill's or stroke's row (not for type's character paint) and a stop's or point's own, a colorized image's color as strongly as its pixels are dark (averaged over the 1 pt square the background is read in; an error for one picked in a symbol instance), a translucent group or layer drawing the art inside it, the art behind the object included, over what is outside it; 100 for a given `color` or while the active tool paints with the proxy's color), for?: normalText|largeText|graphics (default normalText: the category `fix` answers for)} (with \"below\", a color drawn with a blend mode other than Normal over art that is not one color where it is read is an error, and so is art drawn after the topmost selected object (or after a measured layer row or a picked object in its instance's art) that draws where the background is read) the WCAG 2 contrast ratio (https://www.w3.org/TR/WCAG22/#dfn-contrast-ratio) of the color, drawn at that opacity over the background with the blend modes the proxy's color is drawn with (its row's, the object's and those of its groups and layer, innermost first, each blending the result with the art below it inside the object, groups and layer around it, the object's rows below its row included, and not with the paper, which the canvas puts under the art afterwards (with `against` or `opacity` given, with the background); inside an object, group or layer that isolates its blending, the modes blend only with the art it holds; Normal for a given `color` or while the active tool paints with the proxy's color), against the background, in display sRGB (in a CMYK document the color, the background and the art below each level composite as inks, as the canvas draws the document; sampled pixels convert to display colors before averaging): normal text needs 4.5:1 for AA and 7:1 for AAA, large text 3:1 and 4.5:1, and graphics 3:1 for AA; a level passes when it is met both by the unrounded ratio and by the ratio with the color, the background, the art below each group or layer, the opacities, and the color and alpha each level gives rounded to 8 bits per channel, as the canvas paints them; `ratio` is the unrounded one → {ratio, against: \"#rrggbb\" (the background in working RGB, as `against` takes it; the sampled one rounded to 8 bits (CMYK measures the display average before that rounding), so giving it back answers the same ratio unless `opacity` is omitted and a group or layer around the object is translucent, has a blend mode or isolates its blending, or a blend mode mixes with transparent art, or the measured row is translucent or blends over rows below it, since a given background includes the paper and stands for the art below each such level, or in a CMYK document, since the given background loses the individual pixels and is separated into inks again), normalText: {aa, aaa}, largeText: {aa, aaa}, graphics: {aa}, for, fix: {aa, aaa (not for graphics)}: for each level of `for`, the closest color that meets it, drawn the same way, in the model of the measured color (as the Color Wheel stores a pick): the same OKLCH hue with the lightness raised or lowered, whichever takes the smaller step, and the chroma lowered where sRGB cannot show it, that also meets the level with the color, the background, the art below each group or layer, the opacities, and the color and alpha each level gives rounded to 8 bits per channel (16 lightnesses are tested on each side and the first that passes is narrowed down, so where the passing ones fall apart in more than one stretch, a nearer one between two tested can be missed); null when the color already meets the level, or when no lightness of its hue does}",
             always,
             contrast
         ),
@@ -274,7 +275,9 @@ impl Scope {
 /// solid colours and gradient stops of fills, strokes and text runs, gradient-mesh points, the
 /// pixels of embedded images without a colorize paint and the art of patterns used as fills or
 /// strokes. A recoloured image becomes a new image and a recoloured pattern a new pattern swatch
-/// ("Dots 2"); the originals stay as they are for other objects. Colours that change lose their
+/// ("Dots 2"); the originals stay as they are for other objects. A CMYK image gives `f` its inks,
+/// and an image whose new colors are all CMYK is stored as a CMYK image
+/// ([`ImageBlob::map_colors`]). Colours that change lose their
 /// swatch link. Only nodes that change are kept as copies.
 pub(crate) struct Recolor<'a> {
     f: &'a dyn Fn(Color) -> Color,
@@ -285,8 +288,8 @@ pub(crate) struct Recolor<'a> {
     gray_images: bool,
     /// Makes each embedded image's new copy in place of `f` (`None`: it stays as it is).
     remake: Option<&'a Remake<'a>>,
-    /// Image key → the key of its recoloured copy (`None`: unchanged).
-    images: HashMap<String, Option<String>>,
+    /// Image key and embedded-profile policy → the key of its recolored copy (`None`: unchanged).
+    images: HashMap<(String, bool), Option<String>>,
     /// Pattern name → the name of its recoloured copy (`None`: unchanged, or being recoloured).
     patterns: HashMap<String, Option<String>>,
     new_images: Vec<(String, ImageBlob)>,
@@ -420,8 +423,10 @@ impl<'a> Recolor<'a> {
     }
 
     /// The key of image `key` recoloured (one copy per pass), `None` when no pixel changes.
-    fn image(&mut self, d: &Document, key: &str) -> Option<String> {
-        if let Some(done) = self.images.get(key) {
+    fn image(&mut self, d: &Document, key: &str, embedded_profile: bool) -> Option<String> {
+        let use_embedded_profile = embedded_profile && self.remake.is_none() && !self.gray_images;
+        let cache_key = (key.to_owned(), use_embedded_profile);
+        if let Some(done) = self.images.get(&cache_key) {
             return done.clone();
         }
         let f = self.f;
@@ -431,17 +436,14 @@ impl<'a> Recolor<'a> {
         } else if self.gray_images {
             blob.map_gray(|[r, g, b]| f(Color::rgb8(r, g, b)).to_rgba8(1.0)[0])
         } else {
-            blob.map_rgb(|[r, g, b]| {
-                let [r, g, b, _] = f(Color::rgb8(r, g, b)).to_rgba8(1.0);
-                [r, g, b]
-            })
+            blob.map_colors(use_embedded_profile, f)
         };
         let new = new.map(|blob| {
             let k = blob.content_key();
             self.new_images.push((k.clone(), blob));
             k
         });
-        self.images.insert(key.to_string(), new.clone());
+        self.images.insert(cache_key, new.clone());
         new
     }
 
@@ -513,8 +515,8 @@ impl ColorVisitor for Visit<'_, '_> {
     fn color(&mut self, c: Color) -> Color {
         (self.pass.f)(c)
     }
-    fn image(&mut self, key: &str) -> Option<String> {
-        self.pass.image(self.d, key)
+    fn image(&mut self, key: &str, embedded_profile: bool) -> Option<String> {
+        self.pass.image(self.d, key, embedded_profile)
     }
     fn enters(&mut self, n: &Node) -> bool {
         !self.pass.skip.contains(&n.id)
@@ -574,6 +576,21 @@ fn run_pass(s: &mut Session, p: &Value, cmd: &str, label: &str, pass: Recolor) -
 /// copy. Only a changed copy becomes the document, as one undo step named `label`; otherwise the
 /// undo and redo steps and the saved state stay as they were.
 pub(crate) fn edit_if_changed<T>(s: &mut Session, label: &str, f: impl FnOnce(&Document, &mut Document) -> Result<(T, bool)>) -> Result<T> {
+    let (value, doc) = prepare_edit_if_changed(s, f)?;
+    if let Some(doc) = doc {
+        s.edit(label, |d, _| {
+            *d = doc;
+            Ok(())
+        })?;
+    }
+    Ok(value)
+}
+
+/// Prepare a conditional edit for a caller that needs to commit with its own edit method.
+pub(crate) fn prepare_edit_if_changed<T>(
+    s: &mut Session,
+    f: impl FnOnce(&Document, &mut Document) -> Result<(T, bool)>,
+) -> Result<(T, Option<Document>)> {
     if s.script_running() {
         return Err(EngineError::Busy);
     }
@@ -585,15 +602,7 @@ pub(crate) fn edit_if_changed<T>(s: &mut Session, label: &str, f: impl FnOnce(&D
     let before = s.doc()?.doc.clone();
     let mut doc = (*before).clone();
     let (v, changed) = f(&before, &mut doc)?;
-    // The document is shared with `before` no longer, so `s.edit` does not copy it again.
-    drop(before);
-    if changed {
-        s.edit(label, |d, _| {
-            *d = doc;
-            Ok(())
-        })?;
-    }
-    Ok(v)
+    Ok((v, changed.then_some(doc)))
 }
 
 /// Run `recolor` on `d` (it returns how many objects it changed) over `roots`, then store on their graphs what it changed
@@ -1079,14 +1088,14 @@ const PAPER: [f32; 3] = [1.0; 3];
 pub struct Backdrop {
     /// The background in display sRGB.
     against: [f32; 3],
+    /// Rounded background display average, independent of the measured color.
+    rounded_against: [f32; 3],
+    /// The background cells and the levels the color is drawn through.
+    cells: Vec<ContrastCell>,
     /// The background in working RGB, rounded to 8 bits, as the answer writes it.
     written: [u8; 3],
-    /// What the color drawn through the levels shows over where it leaves the art below it showing
-    /// through, in display sRGB: the paper when the art below is read (the canvas draws the art over
-    /// nothing and puts the paper under it afterwards), else the background.
-    paper: [f32; 3],
-    /// The levels the color is drawn through, innermost first, without those that leave it as it is.
-    passes: Vec<Pass>,
+    /// The paper under sampled art; a given background instead uses each cell’s background.
+    paper: Option<Planes>,
     /// The color and amount a fill stains the picked object of a dynamic symbol instance with.
     stain: Option<(Color, f32)>,
     /// The live color adjustments the measured color is drawn through, one per level, innermost
@@ -1099,29 +1108,86 @@ pub struct Backdrop {
     spots: HashMap<String, bool>,
     /// Whether the canvas shows 100 % K alone as black (a rich black Appearance of Black).
     rich_black: bool,
+    /// Whether colors composite as ink planes (a CMYK document).
+    inks: bool,
+    /// Whether a zero-opacity level removes the entire selected contribution.
+    invisible: bool,
+    /// Whether a blended sample must stay uniform when black coverage becomes visible.
+    check_black_coverage: bool,
 }
 
-/// One level of a [`Backdrop`]: its blend mode and opacity, the art below it (a display sRGB color
-/// and its alpha), whether it isolates its blending, and the alpha of the art below it inside
-/// the level around it.
+/// One background cell and its levels. Identical CMYK pixels share a weighted cell; RGB uses
+/// one cell for its averaged background.
+#[derive(Clone, Debug, PartialEq)]
+struct ContrastCell {
+    count: usize,
+    under: Planes,
+    passes: Vec<Pass>,
+}
+
+/// Merge only identical replay inputs, retaining their contribution to the display average.
+fn coalesce_cells(cells: Vec<ContrastCell>) -> Vec<ContrastCell> {
+    let mut unique: Vec<ContrastCell> = Vec::with_capacity(cells.len());
+    for cell in cells {
+        if let Some(same) = unique.iter_mut().find(|same| same.under == cell.under && same.passes == cell.passes) {
+            same.count += cell.count;
+        } else {
+            unique.push(cell);
+        }
+    }
+    unique
+}
+
+/// A replay's display average and whether rich-black coverage makes it nonuniform.
+struct ContrastReplay {
+    display: [f32; 3],
+    mixed_black: bool,
+}
+
+fn average_display(colors: impl Iterator<Item = [f32; 3]>) -> [f32; 3] {
+    weighted_display(colors.map(|color| (color, 1)))
+}
+
+fn weighted_display(colors: impl Iterator<Item = ([f32; 3], usize)>) -> [f32; 3] {
+    let mut sum = [0.0f64; 3];
+    let mut count = 0;
+    for (color, weight) in colors {
+        for (sum, value) in sum.iter_mut().zip(color) {
+            *sum += f64::from(value) * weight as f64;
+        }
+        count += weight;
+    }
+    sum.map(|v| (v / count.max(1) as f64) as f32)
+}
+
+/// A color as [`contrast`] composites it, as the renderer draws the document, each plane blended on
+/// its own: in an RGB document its display sRGB three times; in a CMYK document, drawn by ink
+/// planes, its complemented C, M and Y inks and its complemented K as a gray ([`cmyk_planes`]),
+/// then the gray the renderer's black coverage pass paints for it (0 for 100 % K alone in vector
+/// art, which a rich black Appearance of Black shows as black, else 1).
+pub type Planes = [[f32; 3]; 3];
+
+/// One level of a [`Backdrop`]: its blend mode and opacity, the art below it (a color and its
+/// alpha), whether it isolates its blending, and the alpha of the art
+/// below it inside the level around it, when the next level does not isolate.
 #[derive(Clone, Debug, PartialEq)]
 struct Pass {
     blend: BlendMode,
     opacity: f32,
-    backdrop: ([f32; 3], f32),
+    backdrop: (Planes, f32),
     isolate: bool,
     inner: f32,
 }
 
 /// A color drawn through the levels so far: the color, its alpha, and the alpha of what the next
 /// level out holds drawn alone.
-type Through = ([f32; 3], f32, f32);
+type Through = (Planes, f32, f32);
 
 impl Pass {
     /// What the level draws for color and alpha `x`, drawn over the art below it: a level that
     /// does not isolate takes that art back out by `alone`, the alpha of what it holds drawn alone,
     /// even in Normal mode, so the next composition includes the backdrop only once.
-    fn source(&self, x: ([f32; 3], f32), alone: f32) -> ([f32; 3], f32) {
+    fn source(&self, x: (Planes, f32), alone: f32) -> (Planes, f32) {
         if self.isolate {
             return x;
         }
@@ -1129,7 +1195,8 @@ impl Pass {
             return (x.0, 0.0);
         }
         let b = self.backdrop;
-        (std::array::from_fn(|i| ((x.0[i] * x.1 - (1.0 - alone) * b.0[i] * b.1) / alone).clamp(0.0, 1.0)), alone)
+        let out = std::array::from_fn(|p| std::array::from_fn(|i| ((x.0[p][i] * x.1 - (1.0 - alone) * b.0[p][i] * b.1) / alone).clamp(0.0, 1.0)));
+        (out, alone)
     }
 
     /// `d` drawn through the level. The level's opacity applies to what it holds, a level that
@@ -1145,8 +1212,49 @@ impl Pass {
     /// The level with its opacity, the art below it and its alphas passed through `q`.
     fn with(&self, q: impl Fn(f32) -> f32) -> Pass {
         let (color, alpha) = self.backdrop;
-        Pass { opacity: q(self.opacity), backdrop: (color.map(&q), q(alpha)), inner: q(self.inner), ..self.clone() }
+        Pass { opacity: q(self.opacity), backdrop: (color.map(|p| p.map(&q)), q(alpha)), inner: q(self.inner), ..self.clone() }
     }
+}
+
+/// [`wcag::over`] for each plane.
+fn over_planes(fg: Planes, opacity: f32, bg: Planes) -> Planes {
+    std::array::from_fn(|p| wcag::over(fg[p], opacity, bg[p]))
+}
+
+/// The [`Planes`] of inks `inks`, with the black coverage gray `coverage`.
+fn ink_planes(inks: [f32; 4], coverage: f32) -> Planes {
+    let [cmy, k] = cmyk_planes(inks);
+    [cmy, k, [coverage; 3]]
+}
+
+/// What color `c` of vector art composites as in an RGB document (`inks` false) or a CMYK one
+/// ([`Planes`]).
+fn planes_of(cms: &vectorcraft_color::cms::Cms, rich_black: bool, inks: bool, c: &Color) -> Planes {
+    if !inks {
+        return [shown_rgb(cms, rich_black, c); 3];
+    }
+    let inks = cms.to_cmyk(c, cms.settings().intent);
+    let [c, m, y, k] = inks;
+    ink_planes(inks, if c <= 0.0 && m <= 0.0 && y <= 0.0 && k >= 1.0 { 0.0 } else { 1.0 })
+}
+
+#[cfg(test)]
+thread_local! {
+    static DISPLAY_CONVERSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The display sRGB the canvas shows for composited `planes`: in a CMYK document their inks
+/// through the color settings; with a rich black Appearance of Black, 100 % K alone shows darker
+/// by as much as the black coverage gray lets through, as the renderer composes the ink planes.
+fn planes_display(rich_black: bool, inks: bool, planes: Planes) -> [f32; 3] {
+    if !inks {
+        return planes[0];
+    }
+    let [c, m, y, k] = planes_cmyk(planes[0], planes[1][0]);
+    #[cfg(test)]
+    DISPLAY_CONVERSIONS.set(DISPLAY_CONVERSIONS.get().saturating_add(1));
+    let rgb = vectorcraft_render::display_inks([c, m, y, k]);
+    if rich_black && c <= 0.0 && m <= 0.0 && y <= 0.0 && k >= 1.0 { rgb.map(|v| v * planes[2][0].clamp(0.0, 1.0)) } else { rgb }
 }
 
 impl Backdrop {
@@ -1173,48 +1281,93 @@ impl Backdrop {
         c
     }
 
-    /// The display sRGB the canvas shows for `c` drawn as the measured object draws it, through
-    /// `cms` and the Appearance of Black the backdrop was read with.
-    pub fn shown(&self, cms: &vectorcraft_color::cms::Cms, c: &Color) -> [f32; 3] {
-        shown_rgb(cms, self.rich_black, &self.drawn_color(c))
+    /// What the canvas composites for `c` drawn as the measured object draws it ([`Planes`]),
+    /// through `cms` and the Appearance of Black the backdrop was read with.
+    pub fn shown(&self, cms: &vectorcraft_color::cms::Cms, c: &Color) -> Planes {
+        planes_of(cms, self.rich_black, self.inks, &self.drawn_color(c))
     }
 
     /// [`Backdrop::shown`] for the measured color `c`, with the swatch link it has.
-    fn shown_measured(&self, cms: &vectorcraft_color::cms::Cms, c: &Color) -> [f32; 3] {
-        shown_rgb(cms, self.rich_black, &self.drawn_linked(c, self.link.as_ref()))
+    fn shown_measured(&self, cms: &vectorcraft_color::cms::Cms, c: &Color) -> Planes {
+        planes_of(cms, self.rich_black, self.inks, &self.drawn_linked(c, self.link.as_ref()))
     }
 
-    /// Display sRGB `shown`, drawn as the measured color is drawn, over the background.
-    pub fn front(&self, shown: [f32; 3]) -> [f32; 3] {
-        let (color, alpha, _) = self.passes.iter().fold((shown, 1.0f32, 1.0f32), |d, p| p.draw(d));
-        if alpha >= 1.0 { color } else { wcag::over(color, alpha, self.paper) }
+    /// The display sRGB the canvas shows for `shown` drawn as the measured color is drawn, over the
+    /// background.
+    pub fn front(&self, shown: Planes) -> [f32; 3] {
+        // Replaying a contribution that disappears completely can differ from the background by
+        // a container's render-time ink rounding. A row with surviving lower paint must replay.
+        if self.invisible {
+            return self.against;
+        }
+        self.replay(shown, false).display
     }
 
-    /// The contrast ratio of display sRGB `shown`, drawn as the measured color is drawn, against
-    /// the background.
-    pub fn ratio(&self, shown: [f32; 3]) -> f64 {
+    /// The display sRGB the canvas shows for composited `planes`.
+    fn display(&self, planes: Planes) -> [f32; 3] {
+        planes_display(self.rich_black, self.inks, planes)
+    }
+
+    /// The contrast ratio of `shown`, drawn as the measured color is drawn, against the background.
+    pub fn ratio(&self, shown: Planes) -> f64 {
         wcag::contrast_ratio(self.front(shown), self.against)
     }
 
-    /// [`Backdrop::ratio`] with every value rounded to 8 bits per channel: the color, the art
-    /// below each level, the background, the opacities, and the color and alpha each level gives.
-    fn ratio_at_eight_bits(&self, shown: [f32; 3]) -> f64 {
+    /// The ink or display planes of one cell after replay at the canvas's channel precision.
+    fn rounded_cell(&self, shown: Planes, cell: &ContrastCell) -> Planes {
         let eight = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() / 255.0;
-        let painted = |c: [f32; 3]| c.map(eight);
-        let against = painted(self.against);
-        let (color, alpha, _) = self.passes.iter().fold((painted(shown), 1.0f32, 1.0f32), |d, p| {
+        let painted = |c: Planes| c.map(|p| p.map(eight));
+        let (color, alpha, _) = cell.passes.iter().fold((painted(shown), 1.0f32, 1.0f32), |d, p| {
             let (color, alpha, alone) = p.with(eight).draw(d);
             (painted(color), eight(alpha), eight(alone))
         });
-        let front = if alpha >= 1.0 { color } else { wcag::over(color, alpha, painted(self.paper)) };
-        wcag::contrast_ratio(painted(front), against)
+        if alpha >= 1.0 { color } else { painted(over_planes(color, alpha, painted(self.paper.unwrap_or(cell.under)))) }
     }
 
-    /// The ratio AA and AAA are rated on: the lower of [`Backdrop::ratio`] and
-    /// [`Backdrop::ratio_at_eight_bits`], so a color passes a level only when the canvas also
-    /// meets it with 8 bits per channel.
-    pub fn rated(&self, shown: [f32; 3]) -> f64 {
-        self.ratio(shown).min(self.ratio_at_eight_bits(shown))
+    /// Replay once per cell, retaining the same coverage qualification for measurement, fixes,
+    /// and contour candidates. The display conversion also supplies the average, without a
+    /// second conversion of the foreground just to check coverage.
+    fn replay(&self, shown: Planes, rounded: bool) -> ContrastReplay {
+        let eight = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() / 255.0;
+        let mut span = None::<([f32; 3], [f32; 3])>;
+        let mut pure_black = false;
+        let display = weighted_display(self.cells.iter().map(|cell| {
+            let planes = if rounded {
+                self.rounded_cell(shown, cell)
+            } else {
+                let (color, alpha, _) = cell.passes.iter().fold((shown, 1.0f32, 1.0f32), |d, p| p.draw(d));
+                if alpha >= 1.0 { color } else { over_planes(color, alpha, self.paper.unwrap_or(cell.under)) }
+            };
+            let display = self.display(planes);
+            if self.check_black_coverage {
+                let [c, m, y, k] = planes_cmyk(planes[0], planes[1][0]);
+                pure_black |= c <= 0.0 && m <= 0.0 && y <= 0.0 && k >= 1.0;
+                let (lo, hi) = span.get_or_insert((display, display));
+                for i in 0..3 {
+                    lo[i] = lo[i].min(display[i]);
+                    hi[i] = hi[i].max(display[i]);
+                }
+            }
+            (if rounded { display.map(eight) } else { display }, cell.count)
+        }));
+        let mixed = span.is_some_and(|(lo, hi)| lo.into_iter().zip(hi).any(|(a, b)| b - a > 1.0 / 255.0));
+        ContrastReplay { display, mixed_black: pure_black && mixed }
+    }
+
+    /// The lower unrounded or 8-bit ratio used to grade AA and AAA. Zero means a blended
+    /// candidate makes black coverage visibly nonuniform, so it cannot be offered as a passing
+    /// correction or contour point. A measurement of that color reports an error instead.
+    pub fn rated(&self, shown: Planes) -> f64 {
+        if self.invisible {
+            return 1.0;
+        }
+        let (front, rounded) = (self.replay(shown, false), self.replay(shown, true));
+        if front.mixed_black || rounded.mixed_black {
+            return 0.0;
+        }
+        let eight = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() / 255.0;
+        let against = if self.inks { self.rounded_against } else { self.against.map(eight) };
+        wcag::contrast_ratio(front.display, self.against).min(wcag::contrast_ratio(rounded.display, against))
     }
 
     /// The background as `#rrggbb` in working RGB, the form a color param takes.
@@ -1233,10 +1386,13 @@ fn shown_rgb(cms: &vectorcraft_color::cms::Cms, rich_black: bool, c: &Color) -> 
     }
 }
 
-/// The display sRGB `color.contrast` measures a given color `c` as in session `s`, through `cms` and
-/// the on-screen Appearance of Black.
+/// The unrounded display sRGB `color.contrast` uses for a given color or background in session
+/// `s`, with its document color mode and on-screen Appearance of Black. CMYK documents separate
+/// the source color through `cms` and show the inks through the canvas conversion.
 pub fn contrast_shown(s: &Session, cms: &vectorcraft_color::cms::Cms, c: &Color) -> [f32; 3] {
-    shown_rgb(cms, s.prefs.black_on_screen == "rich", c)
+    let rich_black = s.prefs.black_on_screen == "rich";
+    let inks = s.active().is_some_and(|st| st.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk);
+    planes_display(rich_black, inks, planes_of(cms, rich_black, inks, c))
 }
 
 /// Display sRGB `srgb` as a color in the model of `like`, as a pick on the Color Wheel stores it:
@@ -1348,8 +1504,9 @@ fn contrast_reading(s: &Session, p: &Value, need_color: bool) -> Result<(Option<
     };
     let below = p.get("against").is_none_or(|v| v.is_null() || v.as_str() == Some("below"));
     let given = p.get("color").is_some_and(|v| !v.is_null());
+    let layer_row = if below && !given { LayerRow::active(s) } else { None };
     let (color, drawn) = match p.get("color") {
-        None | Some(Value::Null) => proxy_color(s, opacity.is_some(), below).map_err(|e| bad(C, e))?,
+        None | Some(Value::Null) => proxy_color(s, opacity.is_some(), below, layer_row.is_some()).map_err(|e| bad(C, e))?,
         Some(v) => (Some((color_value(v).ok_or_else(|| bad(C, "invalid `color`"))?, None)), Drawn::default()),
     };
     let (color, link) = color.map_or((None, None), |(c, link)| (Some(c), link));
@@ -1357,28 +1514,55 @@ fn contrast_reading(s: &Session, p: &Value, need_color: bool) -> Result<(Option<
         return Err(bad(C, no_color()));
     }
     let rich_black = s.prefs.black_on_screen == "rich";
+    // One renderer reads every sample of the measurement.
+    let mut renderer = vectorcraft_render::Renderer::new();
+    // Art drawn over the selection where the background is read covers the color, which the
+    // background read behind it does not stand for.
+    if below && covered(s, &mut renderer, rich_black, layer_row).map_err(|e| bad(C, e))? {
+        return Err(bad(C, "art above the selection is drawn over it where the background is read: give `against`"));
+    }
     let cms = vectorcraft_color::cms::active();
-    let shown = |c: &Color| shown_rgb(&cms, rich_black, c);
+    // A CMYK document composites transparency as ink planes, as the renderer draws it.
+    let inks = s.active().is_some_and(|st| st.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk);
     let to_8bit = |c: [f32; 3]| c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
     // Whether the background read is one color across its pixels.
     let mut uniform = true;
-    // The art behind the selection over nothing, with its alpha, when it is read.
+    // Keep sampled art separate from the paper so blend modes mix only with the art.
     let mut art = None;
-    // The background in display sRGB, and as the working RGB `#rrggbb` a given `against` reads as.
-    let (against, written) = match p.get("against").filter(|_| !below) {
+    let mut canvas_against = None;
+    let paper_planes = if inks { ink_planes([0.0; 4], 1.0) } else { [PAPER; 3] };
+    // CMYK retains each pixel's inks through composition and converts before averaging.
+    let (against, backgrounds, written) = match p.get("against").filter(|_| !below) {
         None => {
-            // The art over the paper, in working RGB, rounded to 8 bits: the background the answer
-            // writes is the one the ratio uses. A given background already includes the paper.
-            let ((sample, alpha), one) = color_below(s, rich_black, None, &[], None).map_err(|e| bad(C, e))?;
-            uniform &= one;
-            art = Some((sample, alpha));
-            let working = to_8bit(cms.srgb_to_rgb(wcag::over(sample, alpha, PAPER)));
-            (cms.rgb_to_srgb(working.map(|v| f32::from(v) / 255.0)), working)
+            let sample = color_below(s, &mut renderer, rich_black, layer_row, None, &[], None).map_err(|e| bad(C, e))?;
+            uniform &= sample.uniform;
+            if inks && sample.alpha >= 1.0 {
+                canvas_against = Some(sample.display);
+            }
+            let backgrounds = if inks {
+                sample.pixels.iter().map(|(planes, alpha)| (over_planes(*planes, *alpha, paper_planes), 1.0)).collect::<Vec<_>>()
+            } else {
+                vec![([wcag::over(sample.display, sample.alpha, PAPER); 3], 1.0)]
+            };
+            let display = average_display(backgrounds.iter().map(|(planes, _)| planes_display(rich_black, inks, *planes)));
+            let working = to_8bit(cms.srgb_to_rgb(display));
+            let against = cms.rgb_to_srgb(working.map(|v| f32::from(v) / 255.0));
+            art = Some(if inks {
+                sample.pixels
+            } else if sample.alpha < 1.0 {
+                vec![([sample.display; 3], sample.alpha)]
+            } else {
+                vec![([against; 3], 1.0)]
+            });
+            (if inks { display } else { against }, if inks { backgrounds } else { vec![([against; 3], 1.0)] }, working)
         }
         Some(v) => {
             let key = "against";
-            let shown = shown(&color_value(v).ok_or_else(|| bad(C, format!("`{key}` must be a color or {}", "\"below\"")))?);
-            (shown, to_8bit(cms.srgb_to_rgb(shown)))
+            let color = color_value(v).ok_or_else(|| bad(C, format!("`{key}` must be a color or {}", "\"below\"")))?;
+            // In a CMYK document the canvas shows an RGB or Lab color separated into inks.
+            let under = planes_of(&cms, rich_black, inks, &color);
+            let shown = planes_display(rich_black, inks, under);
+            (shown, vec![(under, 1.0)], to_8bit(cms.srgb_to_rgb(shown)))
         }
     };
     // Innermost first: the row (inside the object), the object, then its groups and layer. A given
@@ -1390,7 +1574,13 @@ fn contrast_reading(s: &Session, p: &Value, need_color: bool) -> Result<(Option<
         hide: Some(Part::Rows),
         within: Part::Rows,
     });
-    let object = Step { blend: drawn.blend, opacity: opacity.unwrap_or(drawn.opacity), isolate: drawn.isolate, hide: None, within: Part::Object };
+    let object = Step {
+        blend: drawn.blend,
+        opacity: opacity.unwrap_or(drawn.opacity),
+        isolate: drawn.isolate,
+        hide: layer_row.map(|row| Part::Doc(row.layer)),
+        within: Part::Object,
+    };
     let groups = drawn.around.iter().map(|l| Step {
         blend: l.blend,
         opacity: if opacity.is_some() { 1.0 } else { l.opacity },
@@ -1410,60 +1600,112 @@ fn contrast_reading(s: &Session, p: &Value, need_color: bool) -> Result<(Option<
     // applies to what it holds, and the art beside it in the level around it adds to the alpha once.
     // The alphas, the art below each level and `alone` do not depend on the color, so each level
     // is read once here and [`Backdrop::front`] draws any color through the levels.
-    let mut passes = vec![];
-    let mut alpha = 1.0f32;
-    let mut alone = 1.0f32;
+    let mut cells = backgrounds.iter().map(|(under, _)| ContrastCell { count: 1, under: *under, passes: vec![] }).collect::<Vec<_>>();
+    let mut alphas = vec![(1.0f32, 1.0f32); cells.len()];
     // Whether a level so far read art that is not one color.
     let mut mixed = false;
+    // Container opacity removes the selected contribution before any inner blend is checked.
+    // A zero-opacity row can leave lower paint, so it still needs the scoped read below.
+    let mut invisible = inks && steps.iter().any(|step| step.within != Part::Rows && step.opacity <= 0.0);
     for (k, step) in steps.iter().enumerate() {
-        if step.blend == BlendMode::Normal && step.opacity >= 1.0 && alpha >= 1.0 && alone >= 1.0 {
+        if step.blend == BlendMode::Normal && step.opacity >= 1.0 && alphas.iter().all(|(alpha, alone)| *alpha >= 1.0 && *alone >= 1.0) {
             continue;
         }
         let above = &steps[k + 1..];
         let scope = above.iter().find(|a| a.isolate);
         let full = above.iter().filter(|a| a.blend != BlendMode::Normal || a.opacity < 1.0).map(|a| &a.within).collect::<Vec<_>>();
-        let read = |scope: Option<&Part>| color_below(s, rich_black, step.hide.as_ref(), &full, scope).map_err(|e| bad(C, e));
-        let (backdrop, one) = match scope {
-            Some(_) if !sampled => (([0.0; 3], 0.0), true),
-            None if !sampled => ((against, 1.0), uniform),
-            // The art behind the selection: where it covers the paper, the background itself, as
-            // the answer writes it; else the art over nothing, which a blend mode mixes with only
-            // where it is drawn.
-            None if step.hide.is_none() && full.is_empty() => match art {
-                Some(a) if a.1 < 1.0 => (a, uniform),
-                _ => ((against, 1.0), uniform),
-            },
-            _ => read(scope.map(|a| &a.within))?,
+        let mut read =
+            |scope: Option<&Part>| color_below(s, &mut renderer, rich_black, layer_row, step.hide.as_ref(), &full, scope).map_err(|e| bad(C, e));
+        if inks && step.opacity <= 0.0 && (step.within != Part::Rows || !sampled || read(Some(&Part::Object))?.alpha == 0.0) {
+            invisible = true;
+        }
+        let expand = |sample: Sample| {
+            let pixels = if inks { sample.pixels } else { vec![([sample.display; 3], sample.alpha)] };
+            (pixels, sample.uniform)
+        };
+        let (backdrops, one) = match scope {
+            Some(_) if !sampled => (vec![([[0.0; 3]; 3], 0.0); cells.len()], true),
+            None if !sampled => (backgrounds.clone(), uniform),
+            // Sampled art retains its alpha; the canvas puts the paper under it afterwards.
+            None if step.hide.is_none() && full.is_empty() => (art.clone().unwrap_or_else(|| backgrounds.clone()), uniform),
+            _ => {
+                let sample = read(scope.map(|a| &a.within))?;
+                expand(sample)
+            }
         };
         // The alpha of the art below the level inside the next level, so that extracting that
         // level's source preserves its own lower artwork (none for a given background).
         let (inner, inner_one) = match above.first() {
             Some(around) if sampled && !around.isolate => {
-                let ((_, a), one) = read(Some(&around.within))?;
-                (a, one)
+                let sample = read(Some(&around.within))?;
+                let (pixels, uniform) = expand(sample);
+                (pixels.into_iter().map(|(_, alpha)| alpha).collect::<Vec<_>>(), uniform)
             }
-            _ => (0.0, true),
+            _ => (vec![0.0; cells.len()], true),
         };
         // A blend mode mixes the color with the art below it pixel by pixel, which one color read for
         // art of several colors does not stand for, also when that art reaches it through the levels
         // inside it.
         mixed |= !one || !inner_one;
-        if mixed && step.blend != BlendMode::Normal && step.opacity > 0.0 {
+        if mixed && !invisible && step.blend != BlendMode::Normal && step.opacity > 0.0 {
             return Err(bad(C, "the art behind the selection is not one color where it is read, and the color blends with it: give `against`"));
         }
-        let pass = Pass { blend: step.blend, opacity: step.opacity, backdrop, isolate: step.isolate, inner };
-        (_, alpha, alone) = pass.draw(([0.0; 3], alpha, alone));
-        passes.push(pass);
+        for (((cell, (alpha, alone)), backdrop), inner) in cells.iter_mut().zip(&mut alphas).zip(backdrops).zip(inner) {
+            let pass = Pass { blend: step.blend, opacity: step.opacity, backdrop, isolate: step.isolate, inner };
+            (_, *alpha, *alone) = pass.draw(([[0.0; 3]; 3], *alpha, *alone));
+            cell.passes.push(pass);
+        }
     }
     let stain = if given { None } else { stain_of(s, !need_color) };
-    let paper = if sampled { PAPER } else { against };
+    let paper = sampled.then_some(paper_planes);
     // A given color is drawn without adjustments (`Drawn::default`).
     let adjust = drawn.adjust;
     let spots = match s.active() {
         Some(st) if !adjust.is_empty() => effects::addons::duotone::swatch_kinds(&st.doc),
         _ => HashMap::new(),
     };
-    Ok((color, Backdrop { against, written, paper, passes, stain, adjust, link, spots, rich_black }))
+    let eight = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() / 255.0;
+    let rounded_against = if inks {
+        canvas_against.unwrap_or_else(|| {
+            average_display(cells.iter().map(|cell| planes_display(rich_black, inks, cell.under.map(|p| p.map(eight))).map(eight)))
+        })
+    } else {
+        against.map(eight)
+    };
+    let check_black_coverage =
+        inks && rich_black && !invisible && cells.len() > 1 && steps.iter().any(|s| s.blend != BlendMode::Normal && s.opacity > 0.0);
+    let cells = coalesce_cells(cells);
+    let backdrop =
+        Backdrop { against, rounded_against, cells, written, paper, stain, adjust, link, spots, rich_black, inks, invisible, check_black_coverage };
+    // Use the candidate qualification here too: otherwise a suggested correction can be rejected
+    // when it is applied. Both precision replays can reveal previously dormant black coverage.
+    if need_color && check_black_coverage && color.is_some_and(|c| backdrop.rated(backdrop.shown_measured(&cms, &c)) == 0.0) {
+        return Err(bad(C, "the art behind the selection is not one color where it is read, and the color blends with it: give `against`"));
+    }
+    Ok((color, backdrop))
+}
+
+/// An active appearance row whose layer draws the proxy color.
+#[derive(Clone, Copy)]
+struct LayerRow {
+    layer: NodeId,
+    index: usize,
+}
+
+impl LayerRow {
+    fn active(s: &Session) -> Option<Self> {
+        let st = s.active()?;
+        let layer = st.selection.target?;
+        let node = st.doc.node(layer)?;
+        if !node.is_layer() {
+            return None;
+        }
+        let (source, index) = s.proxy_source_id(!s.fill_active)?;
+        if source != layer {
+            return None;
+        }
+        Some(Self { layer, index: node.appearance.item_of_kind(index, s.fill_active)? })
+    }
 }
 
 /// An object around the proxy's object: one in the document, or a group of the picked object's
@@ -1540,18 +1782,21 @@ struct Step {
     within: Part,
 }
 
-/// `x` (a display sRGB color and its alpha) drawn at `opacity` with blend mode `mode` over `backdrop`
-/// (likewise), as the PDF compositing formulas give it: the mode applies where the backdrop is
-/// drawn, and over nothing the color stays as it is.
-fn composite(mode: BlendMode, x: ([f32; 3], f32), opacity: f32, backdrop: ([f32; 3], f32)) -> ([f32; 3], f32) {
+/// `x` (a color and its alpha, [`Planes`]) drawn at `opacity` with blend mode `mode` over
+/// `backdrop` (likewise), as the PDF compositing formulas give it, each plane on its own: the mode
+/// applies where the backdrop is drawn, and over nothing the color stays as it is.
+fn composite(mode: BlendMode, x: (Planes, f32), opacity: f32, backdrop: (Planes, f32)) -> (Planes, f32) {
     let (b, ab) = backdrop;
     let a = x.1 * if opacity.is_finite() { opacity.clamp(0.0, 1.0) } else { 1.0 };
-    let mixed = vectorcraft_color::blend::blend_rgb(mode, b, x.0);
     let out = a + ab * (1.0 - a);
     if out <= 0.0 {
         return (b, 0.0);
     }
-    (std::array::from_fn(|i| (a * ((1.0 - ab) * x.0[i] + ab * mixed[i]) + ab * (1.0 - a) * b[i]) / out), out)
+    let planes = std::array::from_fn(|p| {
+        let mixed = vectorcraft_color::blend::blend_rgb(mode, b[p], x.0[p]);
+        std::array::from_fn(|i| (a * ((1.0 - ab) * x.0[p][i] + ab * mixed[i]) + ab * (1.0 - a) * b[p][i]) / out)
+    });
+    (planes, out)
 }
 
 /// Whether `a` and `b` draw a color alike: the same blend modes, isolation and live color
@@ -1614,9 +1859,10 @@ type LinkedColor = (Color, Option<(String, f32)>);
 /// such level is read with it hidden. The color comes with the global or spot swatch it is linked
 /// to and its tint. It is None when the proxy has none (None, a pattern), and the drawing is then
 /// the one a solid color in its place would have.
-fn proxy_color(s: &Session, given_opacity: bool, below: bool) -> std::result::Result<(Option<LinkedColor>, Drawn), String> {
+fn proxy_color(s: &Session, given_opacity: bool, below: bool, targets_layer_row: bool) -> std::result::Result<(Option<LinkedColor>, Drawn), String> {
     let stroke = !s.fill_active;
-    let (fill_mixed, stroke_mixed) = s.proxy_mixed();
+    // The targeted row supplies its own paint independently of the selected children.
+    let (fill_mixed, stroke_mixed) = if targets_layer_row { (false, false) } else { s.proxy_mixed() };
     if if stroke { stroke_mixed } else { fill_mixed } {
         return Err("the selected objects' colors differ: give `color`".into());
     }
@@ -1640,16 +1886,16 @@ fn proxy_color(s: &Session, given_opacity: bool, below: bool) -> std::result::Re
     // Selected objects that share a color but draw it differently have no one answer. While the
     // active tool paints with the proxy's color, the selection does not draw it.
     if let Some(st) = s.active().filter(|st| st.selection.symbol_part.is_none() && !s.tool_paints(stroke)) {
-        let item = s.appearance_item();
-        // Every painted object inside a selected group counts, as the proxy's color comes from all,
-        // except hidden ones and those inside a hidden group, which draw nothing. The first shown
-        // one gives the opacity and blend modes the answer uses.
+        let active = active_paint_row(s, stroke);
+        // Without an active row, every painted object inside a subject group or layer counts. Hidden
+        // objects and those inside hidden groups draw nothing. The first shown object gives the
+        // opacity and blend modes the answer uses.
         let shown = |id: NodeId| st.doc.ancestry(id).unwrap_or_default().iter().all(|a| st.doc.node(*a).is_some_and(|x| x.visible));
         let mut drawn = vec![];
         let mut adjusted = vec![];
         let spots = effects::addons::duotone::swatch_kinds(&st.doc);
         for n in st.selection.subjects().iter().filter_map(|id| st.doc.node(*id)).filter(|n| shown(n.id)) {
-            for (n, item) in shown_sources(&st.doc, n, item, stroke).into_iter().filter(|(c, _)| shown(c.id)) {
+            for (n, item) in shown_sources(st, n, active, stroke).into_iter().filter(|(c, _)| shown(c.id)) {
                 let d = drawn_settings(s, n, item, stroke)?;
                 let paint = super::paint::proxy_paint(n, stroke, item);
                 // Picked mesh points have their own colors instead of an appearance row's paint.
@@ -1742,15 +1988,26 @@ fn picked_opacities(n: &Node, points: &[(NodeId, Vec<usize>)]) -> Vec<f32> {
 }
 
 /// The objects whose fill or stroke the proxy shows for selected object `n`, with the appearance
-/// item each shows: `n` itself when it holds such an item, else every painted object inside it, or
-/// the compound a selected member is in ([`Session::proxy_source`] shows the first).
-fn shown_sources<'a>(d: &'a Document, n: &'a Node, item: Option<usize>, stroke: bool) -> Vec<(&'a Node, Option<usize>)> {
-    if n.appearance.item_of_kind(item, !stroke).is_some() {
-        return vec![(n, item)];
+/// item each shows. With an `active` row (the first object's stack and the row's index in it), the
+/// object that draws `n` shows its equal row, else its topmost one of the kind. Without an active row,
+/// or when that object has no row of the kind, every painted object inside `n` counts, or the compound
+/// a selected member is in ([`Session::proxy_source`] shows the first).
+fn shown_sources<'a>(st: &'a crate::DocState, n: &'a Node, active: Option<(&Appearance, usize)>, stroke: bool) -> Vec<(&'a Node, Option<usize>)> {
+    if let Some((first, index)) = active
+        && let Some(source) = super::paint::active_paint_source(super::appearance::selected_appearance_owner(st, n), first, index, stroke)
+    {
+        return vec![source];
     }
     let mut nodes = vec![];
-    super::paint::painted(super::appearance_owner(d, n), true, stroke, &mut nodes);
+    super::paint::painted(super::appearance_owner(&st.doc, n), true, stroke, &mut nodes);
     nodes.into_iter().map(|c| (c, None)).collect()
+}
+
+/// The active Appearance row when it is a stroke (`stroke`) or a fill: the stack the panel lists and the row's index in it.
+fn active_paint_row(s: &Session, stroke: bool) -> Option<(&Appearance, usize)> {
+    let first = s.first_appearance_subject()?;
+    let index = first.appearance.item_of_kind(s.appearance_item(), !stroke)?;
+    Some((&first.appearance, index))
 }
 
 /// How object `n` draws its fill or stroke (`item`, else the proxy's row), as [`Drawn`] gives it. An
@@ -1920,39 +2177,37 @@ fn new_art_enclosing(s: &Session) -> Vec<Level> {
 /// group or layer around the selection) is hidden in place of the selection, or for [`Part::Rows`],
 /// the proxy's row and the rows above it; the objects of `full` draw at full opacity in Normal
 /// mode; and with `scope` (a group or layer around the selection, or the proxy's objects), only the
-/// art inside it is drawn. Also whether the square's pixels are all one color.
+/// art inside it is drawn. The art drawn over the selection ([`Stack`]) is left out. Also whether
+/// the square's pixels are all one color, and each pixel as a color composites over it
+/// (in a CMYK document, its inks).
 fn color_below(
     s: &Session,
+    renderer: &mut vectorcraft_render::Renderer,
     rich_black: bool,
+    layer_row: Option<LayerRow>,
     hide: Option<&Part>,
     full: &[&Part],
     scope: Option<&Part>,
-) -> std::result::Result<(([f32; 3], f32), bool), String> {
-    super::has_selection(s)?;
+) -> std::result::Result<Sample, String> {
+    if layer_row.is_none() {
+        super::has_selection(s)?;
+    }
     let st = s.active().ok_or("no document open")?;
-    let ids = st.selection.objects.clone();
-    // A picked object of a dynamic symbol instance hides only itself: the rest of the instance
-    // stays in the sample, measured at the object's center.
-    let picked = st.selection.symbol_part.as_ref().and_then(|sp| {
-        let inst = st.doc.node(sp.instance)?;
-        let center = kurbo::Shape::bounding_box(&vectorcraft_doc::hit::symbol_part_outline(&st.doc, inst, &sp.path)?).center();
-        vectorcraft_doc::symbol_overrides::part(inst_art(&st.doc, sp.instance)?, &sp.path)?;
-        Some((sp, center))
-    });
-    let center = match picked {
-        Some((_, center)) => center,
-        None => st.doc.bounds_of(&ids, false).ok_or("nothing selected")?.center(),
-    };
+    let ids = &st.selection.objects;
+    let (center, picked) = read_point(&st.doc, &st.selection, layer_row)?;
+    let picked = picked.as_ref().map(|sp| (sp, center));
+    let stack = Stack::of(&st.doc, ids, picked.map(|(sp, _)| sp), !s.fill_active, layer_row);
     // The objects the proxy's color comes from, with the row each shows (`proxy_color`); for a picked
     // object, the object itself at `sp.path`, with its topmost row of the kind.
-    let (stroke, item) = (!s.fill_active, s.appearance_item());
+    let stroke = !s.fill_active;
+    let active = active_paint_row(s, stroke);
     let shown = |id: NodeId| st.doc.ancestry(id).unwrap_or_default().iter().all(|a| st.doc.node(*a).is_some_and(|x| x.visible));
     let painted = match picked {
         Some(_) => vec![],
         None => {
             let nodes = st.selection.subjects().iter().filter_map(|id| st.doc.node(*id)).filter(|n| shown(n.id));
             let mut painted: Vec<_> =
-                nodes.flat_map(|n| shown_sources(&st.doc, n, item, stroke)).filter(|(c, _)| shown(c.id)).map(|(c, item)| (c.id, item)).collect();
+                nodes.flat_map(|n| shown_sources(st, n, active, stroke)).filter(|(c, _)| shown(c.id)).map(|(c, item)| (c.id, item)).collect();
             // Two selected paths of one compound show the compound's one row: listed once, its rows are hidden once.
             let mut seen = HashSet::new();
             painted.retain(|p| seen.insert(*p));
@@ -1960,8 +2215,21 @@ fn color_below(
         }
     };
     let own = |p: Option<&Part>| matches!(p, Some(Part::Art(_) | Part::Object | Part::Rows));
-    let art_edits = picked.is_some() && (hide.is_none() || own(hide) || full.iter().any(|p| own(Some(p))) || own(scope));
-    let mut copy = (art_edits || !full.is_empty() || hide == Some(&Part::Rows)).then(|| Document::clone(&st.doc));
+    let art_edits = picked.is_some()
+        && (hide.is_none()
+            || own(hide)
+            || full.iter().any(|p| own(Some(p)))
+            || own(scope)
+            || !stack.art_above.is_empty()
+            || !stack.art_clip_strokes.is_empty()
+            || !stack.art_rows_above.is_empty());
+    let mut copy = (art_edits
+        || !full.is_empty()
+        || hide == Some(&Part::Rows)
+        || (hide.is_none() && layer_row.is_some())
+        || !stack.clip_strokes.is_empty()
+        || !stack.rows_above.is_empty())
+    .then(|| Document::clone(&st.doc));
     let mut hidden = HashSet::new();
     // The art of the picked object's instance in `copy`, as a copy of its symbol that only this
     // instance draws, so other instances of the symbol keep it.
@@ -1974,13 +2242,16 @@ fn color_below(
         // Placed symbol roots are drawn regardless of visibility. Picking the root picks all
         // this instance draws, so hide the instance, as for an enclosing art root below.
         (None, Some((sp, _))) if sp.path.is_empty() => hidden.extend([sp.instance]),
-        (None, Some((sp, _))) => art_mut(copy.as_mut(), symbol, &sp.path).ok_or_else(lost)?.visible = false,
+        (None, Some((sp, _))) => hide_art_node(copy.as_mut(), symbol, &sp.path, &mut hidden).ok_or_else(lost)?,
         // A selected path of a compound is drawn by the compound, which is hidden whole.
-        (None, None) => hidden.extend(ids.iter().map(|id| st.doc.node(*id).map_or(*id, |n| super::appearance_owner(&st.doc, n).id))),
+        (None, None) => match layer_row {
+            Some(row) => hide_row(copy.as_mut().and_then(|d| d.node_mut(row.layer)).ok_or("the targeted layer is not found")?, row.index),
+            None => hidden.extend(ids.iter().map(|id| st.doc.node(*id).map_or(*id, |n| super::appearance_owner(&st.doc, n).id))),
+        },
         (Some(Part::Doc(id)), _) => hidden.extend([*id]),
         // The art's root is all the instance draws.
         (Some(Part::Art(path)), Some((sp, _))) if path.is_empty() => hidden.extend([sp.instance]),
-        (Some(Part::Art(path)), _) => art_mut(copy.as_mut(), symbol, path).ok_or_else(lost)?.visible = false,
+        (Some(Part::Art(path)), _) => hide_art_node(copy.as_mut(), symbol, path, &mut hidden).ok_or_else(lost)?,
         (Some(Part::Rows), Some((sp, _))) => hide_rows(art_mut(copy.as_mut(), symbol, &sp.path).ok_or_else(lost)?, None, stroke),
         (Some(Part::Rows), None) => {
             for (id, item) in &painted {
@@ -1991,20 +2262,35 @@ fn color_below(
         }
         (Some(Part::Object), _) => return Err(lost()),
     }
-    // The levels around the one read draw what is inside them as it is. An instance's override of
-    // an object of its art's opacity or blend mode is dropped with it.
+    // The art drawn over the selection is not behind it.
+    hidden.extend(stack.above.iter().copied());
+    for path in &stack.art_above {
+        hide_art_node(copy.as_mut(), symbol, path, &mut hidden).ok_or_else(lost)?;
+    }
+    for id in &stack.clip_strokes {
+        if let Some(n) = copy.as_mut().and_then(|d| d.node_mut(*id)) {
+            hide_kind(n, true);
+        }
+    }
+    for path in &stack.art_clip_strokes {
+        hide_art_kind(copy.as_mut().ok_or_else(lost)?, symbol, path, true).ok_or_else(lost)?;
+    }
+    for &(id, row) in &stack.rows_above {
+        if let Some(n) = copy.as_mut().and_then(|d| d.node_mut(id)) {
+            hide_row(n, row);
+        }
+    }
+    for (path, row) in &stack.art_rows_above {
+        hide_row(art_mut(copy.as_mut(), symbol, path).ok_or_else(lost)?, *row);
+    }
+    // The levels around the one read draw what is inside them as it is. Instance overrides
+    // have already been applied to the private art, so these edits cannot be overridden.
     let plain = |n: &mut Node| {
         n.opacity = 1.0;
         n.blend = BlendMode::Normal;
     };
     let plain_art = |copy: &mut Option<Document>, path: &[u32]| -> std::result::Result<(), String> {
         plain(art_mut(copy.as_mut(), symbol, path).ok_or_else(lost)?);
-        let sp = picked.ok_or_else(lost)?.0;
-        if let Some(e) = copy.as_mut().and_then(|d| d.node_mut(sp.instance)).and_then(Node::extras_if_any) {
-            for o in e.symbol_overrides.iter_mut().filter(|o| o.path == path) {
-                (o.opacity, o.blend) = (None, None);
-            }
-        }
         Ok(())
     };
     for p in full {
@@ -2056,26 +2342,480 @@ fn color_below(
     // Template layers and guides are aids to drawing, not artwork: left out as exports leave them.
     let opts =
         vectorcraft_render::RenderOptions { background: None, artboards: false, hidden, rich_black, skip_templates: true, ..Default::default() };
-    let img = vectorcraft_render::Renderer::new().render_region_with(copy.as_ref().unwrap_or(&st.doc), region, BELOW_SCALE, &opts);
+    exclude_hidden_effect_sources(&st.doc, &mut copy, &opts.hidden);
+    let doc = copy.as_ref().unwrap_or(&st.doc);
+    let sample = renderer.render_region_sample(doc, region, BELOW_SCALE, &opts);
+    let (img, inks, coverage_px) = (sample.display, sample.inks, sample.black_coverage);
     let px = img.pixels.as_chunks::<4>().0;
-    if px.is_empty() {
-        return Ok((([0.0; 3], 0.0), true));
+    let ink_px = inks.as_deref().map(|i| i.as_chunks::<4>().0);
+    if px.is_empty() || ink_px.is_some_and(|i| i.len() != px.len()) || coverage_px.as_ref().is_some_and(|c| c.len() != px.len()) {
+        let (display, alpha) = ([0.0; 3], 0.0);
+        let planes = if inks.is_some() { ink_planes([0.0; 4], 1.0) } else { [display; 3] };
+        return Ok(Sample { display, pixels: vec![(planes, alpha); px.len().max(1)], alpha, uniform: true });
     }
-    // Whether the pixels are one color, to within one step of 255 per channel.
-    let uniform = px.first().is_none_or(|first| px.iter().all(|p| p.iter().zip(first).all(|(a, b)| a.abs_diff(*b) <= 1)));
-    // The pixels are premultiplied: the average color is their sum over their alpha's.
-    let mut sum = [0.0f64; 4];
-    for p in px {
-        for (s, v) in sum.iter_mut().zip(p) {
-            *s += f64::from(*v);
+    // Display and inks must be uniform to within one byte. Coverage remains per pixel for replay.
+    let uniform = sample_channels_uniform(px) && ink_px.is_none_or(sample_channels_uniform);
+    // The pixels are premultiplied: the average is their sum over their alpha's.
+    let sum = |px: &[[u8; 4]]| {
+        let mut sum = [0.0f64; 4];
+        for p in px {
+            for (s, v) in sum.iter_mut().zip(p) {
+                *s += f64::from(*v);
+            }
+        }
+        sum.map(|s| s / (px.len() as f64 * 255.0))
+    };
+    let colors = sum(px);
+    let alpha = colors[3];
+    if alpha <= 0.0 {
+        let planes = if inks.is_some() { ink_planes([0.0; 4], 1.0) } else { [[0.0; 3]; 3] };
+        return Ok(Sample { display: [0.0; 3], pixels: vec![(planes, 0.0); px.len()], alpha: 0.0, uniform });
+    }
+    let unmultiplied = |s: [f64; 4], i: usize| (s[i] / alpha).clamp(0.0, 1.0) as f32;
+    let display = [0, 1, 2].map(|i| unmultiplied(colors, i));
+    let pixels = px
+        .iter()
+        .enumerate()
+        .map(|(index, p)| {
+            let alpha = f32::from(p[3]) / 255.0;
+            let planes = match ink_px {
+                Some(inks) => {
+                    let amounts = inks[index].map(|v| if p[3] == 0 { 0.0 } else { (f32::from(v) / f32::from(p[3])).clamp(0.0, 1.0) });
+                    let coverage =
+                        coverage_px.as_ref().map_or(1.0, |c| if p[3] == 0 { 1.0 } else { 1.0 - f32::from(c[index].min(p[3])) / f32::from(p[3]) });
+                    ink_planes(amounts, coverage)
+                }
+                None => [[p[0], p[1], p[2]].map(|v| if p[3] == 0 { 0.0 } else { f32::from(v) / f32::from(p[3]) }); 3],
+            };
+            (planes, alpha)
+        })
+        .collect();
+    Ok(Sample { display, pixels, alpha: alpha as f32, uniform })
+}
+
+/// Whether every channel spans at most one byte across the sampled pixels.
+fn sample_channels_uniform(px: &[[u8; 4]]) -> bool {
+    let Some(first) = px.first() else { return true };
+    let (mut lo, mut hi) = (*first, *first);
+    for pixel in px {
+        for i in 0..4 {
+            lo[i] = lo[i].min(pixel[i]);
+            hi[i] = hi[i].max(pixel[i]);
         }
     }
-    let alpha = sum[3] / (px.len() as f64 * 255.0);
-    if alpha <= 0.0 {
-        return Ok((([0.0; 3], 0.0), uniform));
+    lo.into_iter().zip(hi).all(|(lo, hi)| hi - lo <= 1)
+}
+
+/// The art [`color_below`] reads: its average display color and alpha, each pixel as the color
+/// composites over it ([`Planes`]), and whether the pixels are one color.
+struct Sample {
+    display: [f32; 3],
+    pixels: Vec<(Planes, f32)>,
+    alpha: f32,
+    uniform: bool,
+}
+
+/// The point [`color_below`] reads: the center of the selection's bounds, of the measured row's layer,
+/// or of a picked symbol object. The pick is shortened to its outermost compound owner.
+fn read_point(
+    doc: &Document,
+    selection: &vectorcraft_doc::Selection,
+    layer_row: Option<LayerRow>,
+) -> std::result::Result<(kurbo::Point, Option<vectorcraft_doc::SymbolPart>), String> {
+    let picked = selection.symbol_part.as_ref().and_then(|sp| {
+        let inst = doc.node(sp.instance)?;
+        let center = kurbo::Shape::bounding_box(&vectorcraft_doc::hit::symbol_part_outline(doc, inst, &sp.path)?).center();
+        let art = inst_art(doc, sp.instance)?;
+        vectorcraft_doc::symbol_overrides::part(art, &sp.path)?;
+        // As in appearance_owner, the outermost compound draws every member. Keep the
+        // member's sample point, but classify and hide the art that actually draws it.
+        let mut path = sp.path.clone();
+        let mut n: &Node = art;
+        for (k, &at) in sp.path.iter().enumerate() {
+            if super::owns_members_appearance(n) {
+                path.truncate(k);
+                break;
+            }
+            n = n.children()?.get(usize::try_from(at).ok()?)?;
+        }
+        Some((vectorcraft_doc::SymbolPart { instance: sp.instance, path }, center))
+    });
+    match picked {
+        Some((sp, center)) => Ok((center, Some(sp))),
+        None => {
+            let ids = layer_row.as_ref().map_or(selection.objects.as_slice(), |row| std::slice::from_ref(&row.layer));
+            Ok((doc.bounds_of(ids, false).ok_or("nothing selected")?.center(), None))
+        }
     }
-    let rgb = [0, 1, 2].map(|i| (sum[i] / (px.len() as f64 * 255.0) / alpha).clamp(0.0, 1.0) as f32);
-    Ok(((rgb, alpha as f32), uniform))
+}
+
+/// The art the renderer draws before and after the selection: the objects before and after the last
+/// selected appearance owner (for a picked object of a dynamic symbol instance, the instance), apart
+/// from the groups and layers around the selection, and for a picked object, the objects of its instance's art
+/// before and after it, by their paths in the art. A clipping group draws its clipping path's fill
+/// before the art it clips and the path's stroke after it, so the clipping path of a clipping group
+/// around the selection is below it, and its stroke can be above it. Container appearance rows
+/// are classified individually on either side of Contents, including inside a picked instance.
+struct Stack {
+    below: Vec<NodeId>,
+    above: Vec<NodeId>,
+    art_below: Vec<Vec<u32>>,
+    art_above: Vec<Vec<u32>>,
+    /// Clipping paths in `below` (`art_below`) whose strokes are drawn after the selection.
+    clip_strokes: Vec<NodeId>,
+    art_clip_strokes: Vec<Vec<u32>>,
+    rows_below: Vec<(NodeId, usize)>,
+    rows_above: Vec<(NodeId, usize)>,
+    art_rows_below: Vec<(Vec<u32>, usize)>,
+    art_rows_above: Vec<(Vec<u32>, usize)>,
+}
+
+/// Whether `n` is a group or layer that clips the art it holds with its first object.
+fn clips(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. })
+}
+
+/// What [`Stack::walk`] lists: an object, a container appearance row, or the stroke of a clipping
+/// path, drawn after the art its group clips.
+#[derive(PartialEq)]
+enum Drawing {
+    Object,
+    ClipStroke,
+    Row(usize),
+}
+
+impl Stack {
+    fn of(doc: &Document, selected: &[NodeId], picked: Option<&vectorcraft_doc::SymbolPart>, stroke: bool, layer_row: Option<LayerRow>) -> Self {
+        let targets: HashSet<NodeId> = match (picked, layer_row) {
+            (Some(sp), _) => HashSet::from([sp.instance]),
+            (None, Some(row)) => HashSet::from([row.layer]),
+            (None, None) => selected.iter().map(|id| doc.node(*id).map_or(*id, |n| super::appearance_owner(doc, n).id)).collect(),
+        };
+        let around: HashSet<NodeId> = targets.iter().flat_map(|t| doc.ancestry(*t).unwrap_or_default()).filter(|a| !targets.contains(a)).collect();
+        let mut order = vec![];
+        let mut seen = 0;
+        Self::walk(&doc.layers, &targets, &around, stroke, layer_row, &mut seen, &mut order);
+        let mut out = Stack {
+            below: vec![],
+            above: vec![],
+            art_below: vec![],
+            art_above: vec![],
+            clip_strokes: vec![],
+            art_clip_strokes: vec![],
+            rows_below: vec![],
+            rows_above: vec![],
+            art_rows_below: vec![],
+            art_rows_above: vec![],
+        };
+        for (id, before, drawing) in order {
+            let after = before == seen && seen > 0;
+            match (drawing, after) {
+                (Drawing::Object, true) => out.above.push(id),
+                (Drawing::Object, false) => out.below.push(id),
+                (Drawing::ClipStroke, true) => out.clip_strokes.push(id),
+                (Drawing::ClipStroke, false) => {}
+                (Drawing::Row(row), true) => out.rows_above.push((id, row)),
+                (Drawing::Row(row), false) => out.rows_below.push((id, row)),
+            }
+        }
+        if let Some(sp) = picked
+            && let Some(art) = inst_art(doc, sp.instance)
+            && let Some(inst) = doc.node(sp.instance)
+        {
+            let effective = vectorcraft_doc::symbol_overrides::dynamic_art(art, inst);
+            let mut n: &Node = &effective;
+            for (k, &at) in sp.path.iter().enumerate() {
+                let Some(children) = n.children() else { break };
+                for row in 0..n.appearance.items.len() {
+                    let target = if row < n.appearance.contents_at() { &mut out.art_rows_below } else { &mut out.art_rows_above };
+                    target.push((sp.path[..k].to_vec(), row));
+                }
+                if clips(n) && at > 0 {
+                    let mut path = sp.path[..k].to_vec();
+                    path.push(0);
+                    out.art_clip_strokes.push(path);
+                }
+                let clip_stroke = stroke && clips(n) && at == 0 && children.first().is_some_and(|c| c.clip_paint().stroke.is_some());
+                for j in 0..children.len() {
+                    let Ok(j32) = u32::try_from(j) else { break };
+                    let mut path = sp.path[..k].to_vec();
+                    path.push(j32);
+                    match j32.cmp(&at) {
+                        std::cmp::Ordering::Less => out.art_below.push(path),
+                        std::cmp::Ordering::Greater if clip_stroke => out.art_below.push(path),
+                        std::cmp::Ordering::Greater => out.art_above.push(path),
+                        std::cmp::Ordering::Equal => {}
+                    }
+                }
+                let Some(c) = usize::try_from(at).ok().and_then(|i| children.get(i)) else { break };
+                n = c;
+            }
+        }
+        out
+    }
+
+    /// Lists the objects of `nodes` back to front, each with how many of `targets` are drawn before
+    /// it (`seen` counts them), going into the groups and layers `around` them, and after the art a
+    /// clipping group around them clips, its clipping path's stroke. Container rows are listed
+    /// before or after the members according to Contents. `stroke` classifies clipped art before
+    /// a measured clipping stroke, and after a measured clipping fill.
+    fn walk(
+        nodes: &[Arc<Node>],
+        targets: &HashSet<NodeId>,
+        around: &HashSet<NodeId>,
+        stroke: bool,
+        layer_row: Option<LayerRow>,
+        seen: &mut usize,
+        out: &mut Vec<(NodeId, usize, Drawing)>,
+    ) {
+        for n in nodes {
+            if targets.contains(&n.id) {
+                if let Some(row) = layer_row.filter(|row| row.layer == n.id) {
+                    for i in (0..n.appearance.items.len()).filter(|i| *i != row.index) {
+                        out.push((n.id, *seen + usize::from(i > row.index), Drawing::Row(i)));
+                    }
+                    if let Some(children) = n.children() {
+                        let contents = if let Some((path, rest)) = children.split_first().filter(|_| clips(n)) {
+                            // A clipping path paints its fill before all layer rows and its stroke after them.
+                            out.push((path.id, *seen, Drawing::Object));
+                            if path.clip_paint().stroke.is_some() {
+                                out.push((path.id, *seen + 1, Drawing::ClipStroke));
+                            }
+                            rest
+                        } else {
+                            children.as_slice()
+                        };
+                        // Contents is rendered before the row at its insertion index.
+                        let before = *seen + usize::from(n.appearance.contents_at() > row.index);
+                        out.extend(contents.iter().map(|child| (child.id, before, Drawing::Object)));
+                    }
+                }
+                *seen += 1;
+            } else if around.contains(&n.id) {
+                if let Some(children) = n.children() {
+                    for row in 0..n.appearance.contents_at() {
+                        out.push((n.id, *seen, Drawing::Row(row)));
+                    }
+                    if stroke
+                        && clips(n)
+                        && children.first().is_some_and(|c| (targets.contains(&c.id) || around.contains(&c.id)) && c.clip_paint().stroke.is_some())
+                    {
+                        // A measured clipping stroke draws after the clipped art; a fill draws before it.
+                        Self::walk(&children[1..], targets, around, stroke, layer_row, seen, out);
+                        Self::walk(&children[..1], targets, around, stroke, layer_row, seen, out);
+                    } else {
+                        Self::walk(children, targets, around, stroke, layer_row, seen, out);
+                    }
+                    for row in n.appearance.contents_at()..n.appearance.items.len() {
+                        out.push((n.id, *seen, Drawing::Row(row)));
+                    }
+                    if clips(n)
+                        && let Some(path) = children.first().filter(|c| !targets.contains(&c.id))
+                    {
+                        out.push((path.id, *seen, Drawing::ClipStroke));
+                    }
+                }
+            } else {
+                out.push((n.id, *seen, Drawing::Object));
+            }
+        }
+    }
+}
+
+/// Hides the clipping path's fills or, with `stroke`, its strokes, including character paint
+/// and the paint of pieces inside a grouped clipping path.
+fn hide_kind(n: &mut Node, stroke: bool) {
+    let pieces = n.extras().clip_pieces;
+    hide_clip_paint(n, stroke, pieces);
+}
+
+/// [`hide_kind`] for `n`, and with `pieces` for every object inside it through plain groups.
+fn hide_clip_paint(n: &mut Node, stroke: bool, pieces: bool) {
+    if pieces && let NodeKind::Group { children, clip: false } = &mut n.kind {
+        for c in children {
+            hide_clip_paint(Arc::make_mut(c), stroke, true);
+        }
+    }
+    for r in &mut n.appearance.items {
+        match r {
+            vectorcraft_doc::AppearanceItem::Fill(f) if !stroke => f.visible = false,
+            vectorcraft_doc::AppearanceItem::Stroke(s) if stroke => s.visible = false,
+            _ => {}
+        }
+    }
+    if let NodeKind::Text(t) = &mut n.kind {
+        if !stroke {
+            // The type path paints below the character strokes and the clipped art.
+            t.type_path_paint = None;
+        }
+        for r in &mut t.runs {
+            match stroke {
+                true => r.style.stroke = Paint::None,
+                false => r.style.fill = Paint::None,
+            }
+        }
+    }
+}
+
+/// Hides one kind of clipping paint after the instance's overrides have been applied to its copy.
+fn hide_art_kind(doc: &mut Document, symbol: Option<usize>, path: &[u32], stroke: bool) -> Option<()> {
+    hide_kind(art_mut(Some(doc), symbol, path)?, stroke);
+    Some(())
+}
+
+/// Whether art the renderer draws over the selection ([`Stack`]) draws at the point [`color_below`]
+/// reads, where it covers the selection's color.
+fn covered(
+    s: &Session,
+    renderer: &mut vectorcraft_render::Renderer,
+    rich_black: bool,
+    layer_row: Option<LayerRow>,
+) -> std::result::Result<bool, String> {
+    if layer_row.is_none() {
+        super::has_selection(s)?;
+    }
+    let st = s.active().ok_or("no document open")?;
+    let ids = &st.selection.objects;
+    let (center, picked) = read_point(&st.doc, &st.selection, layer_row)?;
+    let picked = picked.as_ref();
+    let stack = Stack::of(&st.doc, ids, picked, !s.fill_active, layer_row);
+    if stack.above.is_empty()
+        && stack.art_above.is_empty()
+        && stack.clip_strokes.is_empty()
+        && stack.art_clip_strokes.is_empty()
+        && stack.rows_above.is_empty()
+        && stack.art_rows_above.is_empty()
+    {
+        return Ok(false);
+    }
+    let lost = || "the picked object is not found".to_string();
+    // Only the art over the selection is drawn: for a picked object, the instance draws the objects
+    // of its art after it, and a clipping path drawn after the selection draws only its stroke.
+    let mut hidden: HashSet<NodeId> = stack.below.iter().filter(|id| !stack.clip_strokes.contains(id)).copied().collect();
+    let mut copy = None;
+    for id in &stack.clip_strokes {
+        let doc = copy.get_or_insert_with(|| Document::clone(&st.doc));
+        hide_kind(doc.node_mut(*id).ok_or("an object is not found")?, false);
+    }
+    match picked {
+        Some(sp) if !stack.art_above.is_empty() || !stack.art_clip_strokes.is_empty() || !stack.art_rows_above.is_empty() => {
+            let doc = copy.get_or_insert_with(|| Document::clone(&st.doc));
+            let symbol = Some(own_symbol(doc, sp.instance).ok_or_else(lost)?);
+            for path in stack.art_below.iter().filter(|p| !stack.art_clip_strokes.contains(p)).chain([&sp.path]) {
+                hide_art_node(Some(doc), symbol, path, &mut hidden).ok_or_else(lost)?;
+            }
+            for path in &stack.art_clip_strokes {
+                hide_art_kind(doc, symbol, path, false).ok_or_else(lost)?;
+            }
+            for (path, row) in &stack.art_rows_below {
+                hide_row(art_mut(Some(doc), symbol, path).ok_or_else(lost)?, *row);
+            }
+        }
+        Some(sp) => {
+            hidden.insert(sp.instance);
+        }
+        None => match layer_row {
+            Some(row) => hide_row(
+                copy.get_or_insert_with(|| Document::clone(&st.doc)).node_mut(row.layer).ok_or("the targeted layer is not found")?,
+                row.index,
+            ),
+            None => hidden.extend(ids.iter().map(|id| st.doc.node(*id).map_or(*id, |n| super::appearance_owner(&st.doc, n).id))),
+        },
+    }
+    let h = BELOW_SIDE / 2.0;
+    let region = craft_geom::Rect::new(center.x - h, center.y - h, center.x + h, center.y + h);
+    for &(id, row) in &stack.rows_below {
+        hide_row(copy.get_or_insert_with(|| Document::clone(&st.doc)).node_mut(id).ok_or("an object is not found")?, row);
+    }
+    let opts =
+        vectorcraft_render::RenderOptions { background: None, artboards: false, hidden, rich_black, skip_templates: true, ..Default::default() };
+    exclude_hidden_effect_sources(&st.doc, &mut copy, &opts.hidden);
+    let img = renderer.render_region_with(copy.as_ref().unwrap_or(&st.doc), region, BELOW_SCALE, &opts);
+    Ok(img.pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0))
+}
+
+/// Generated 3D surfaces carry their container's ID. Suppress hidden sources' paint in both
+/// sample reads, retaining their geometry and strokes to place the shared projection frame.
+fn exclude_hidden_effect_sources(original: &Document, copy: &mut Option<Document>, hidden: &HashSet<NodeId>) {
+    fn filtered(n: &Arc<Node>, hidden: &HashSet<NodeId>, generated: bool) -> Option<Arc<Node>> {
+        if generated && hidden.contains(&n.id) {
+            let mut out = n.as_ref().clone();
+            // Removing a profile moves the shared rotation axis; removing its paints also
+            // changes Extrude/Inflate's bounds of filled regions and stroke outlines. Member
+            // opacity suppresses its generated surfaces and shadows without changing either.
+            // Wireframes ignore opacity, so their builders also receive an explicit exclusion.
+            out.opacity = 0.0;
+            out.extras_mut().exclude_effect_paint = true;
+            return Some(Arc::new(out));
+        }
+        let generated = generated || n.appearance.effects.iter().any(|e| e.visible && effects::is_three_d(&e.id));
+        let mut out: Option<Node> = None;
+        if let Some(children) = n.children() {
+            for (index, child) in children.iter().enumerate() {
+                if let Some(child) = filtered(child, hidden, generated) {
+                    let edited = out.get_or_insert_with(|| n.as_ref().clone());
+                    if let Some(children) = edited.children_mut() {
+                        children[index] = child;
+                    }
+                }
+            }
+        }
+        out.map(Arc::new)
+    }
+    // Effects on instances or their enclosing containers also consume symbol geometry.
+    fn effect_symbols(n: &Node, generated: bool, names: &mut Vec<String>) {
+        let generated = generated || n.appearance.effects.iter().any(|e| e.visible && effects::is_three_d(&e.id));
+        if generated && let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+            names.push(symbol.clone());
+        }
+        for child in n.children().into_iter().flatten() {
+            effect_symbols(child, generated, names);
+        }
+    }
+    let doc = copy.as_ref().unwrap_or(original);
+    let mut pending = vec![];
+    for n in doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)) {
+        effect_symbols(n, false, &mut pending);
+    }
+    let mut generated = HashSet::new();
+    while let Some(name) = pending.pop() {
+        if generated.insert(name.clone())
+            && let Some(symbol) = doc.symbols.iter().find(|s| s.name == name)
+        {
+            effect_symbols(&symbol.art, true, &mut pending);
+        }
+    }
+    let layers: Vec<_> = doc.layers.iter().enumerate().filter_map(|(i, n)| filtered(n, hidden, false).map(|n| (i, n))).collect();
+    let symbols: Vec<_> =
+        doc.symbols.iter().enumerate().filter_map(|(i, s)| filtered(&s.art, hidden, generated.contains(&s.name)).map(|n| (i, n))).collect();
+    if !layers.is_empty() || !symbols.is_empty() {
+        let doc = copy.get_or_insert_with(|| original.clone());
+        for (i, n) in layers {
+            doc.layers[i] = n;
+        }
+        for (i, n) in symbols {
+            doc.symbols[i].art = n;
+        }
+    }
+}
+
+/// Hide rows without changing their indices or the position of Contents.
+fn hide_row(n: &mut Node, row: usize) {
+    match n.appearance.items.get_mut(row) {
+        Some(vectorcraft_doc::AppearanceItem::Fill(f)) => f.visible = false,
+        Some(vectorcraft_doc::AppearanceItem::Stroke(s)) => s.visible = false,
+        None => {}
+    }
+}
+
+/// Exclude copied symbol art from drawing while retaining geometry for ordinary ancestor paint.
+/// A private id keeps the exclusion from affecting other instances of the original symbol.
+fn hide_art_node(doc: Option<&mut Document>, symbol: Option<usize>, path: &[u32], hidden: &mut HashSet<NodeId>) -> Option<()> {
+    let doc = doc?;
+    let id = doc.alloc_id();
+    art_mut(Some(doc), symbol, path)?.id = id;
+    hidden.insert(id);
+    Some(())
 }
 
 /// Hides fill or stroke row `item` of `n` (else its topmost row of the kind) and every row above it.
@@ -2107,15 +2847,134 @@ fn art_mut<'a>(doc: Option<&'a mut Document>, symbol: Option<usize>, path: &[u32
 }
 
 /// Makes the symbol instance `inst` of `doc` draw a copy of its symbol, so that a change to the copy
-/// leaves other instances as they are. Returns the copy's index in the document's symbols.
+/// leaves other instances as they are. Applies its overrides once before rows are filtered, and
+/// preserves its slice placement settings. Returns the copy's index in the document's symbols.
 fn own_symbol(doc: &mut Document, inst: NodeId) -> Option<usize> {
     let NodeKind::SymbolInstance { symbol, .. } = &doc.node(inst)?.kind else { return None };
     let mut sym = doc.symbols.iter().find(|s| s.name == *symbol)?.clone();
+    let source = sym.name.clone();
+    let overrides = &doc.node(inst)?.extras().symbol_overrides;
+    vectorcraft_doc::symbol_overrides::apply(Arc::make_mut(&mut sym.art), overrides);
     sym.name = unique_name(&sym.name, |name| doc.symbols.iter().any(|s| s.name == name));
     let name = sym.name.clone();
+    doc.set_symbol_nine_slice(&name, doc.symbol_nine_slice(&source));
+    let natural = doc.symbol_natural_xf(&source).as_coeffs();
+    let side = 2.0 * vectorcraft_doc::SYMBOL_HALF;
+    super::brushsym::set_natural_size(doc, &name, Some((natural[0] * side, natural[3] * side)));
     doc.symbols.push(sym);
+    if let Some(e) = doc.node_mut(inst)?.extras_if_any() {
+        e.symbol_overrides.clear();
+    }
     if let NodeKind::SymbolInstance { symbol, .. } = &mut doc.node_mut(inst)?.kind {
         *symbol = name;
     }
     Some(doc.symbols.len() - 1)
+}
+
+#[cfg(test)]
+mod contrast_cache_tests {
+    use super::*;
+
+    /// Coverage qualification uses the full channel range, independent of cell order.
+    #[test]
+    fn cmyk_black_coverage_checks_the_full_sample_span() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"colorMode": "cmyk"})).unwrap();
+        s.prefs.black_on_screen = "rich".into();
+        let (_, mut backdrop) = contrast_measure(&s, &json!({"color": "#ffffff", "against": "#ffffff"})).unwrap();
+        backdrop.check_black_coverage = true;
+        let black = ink_planes([0.0, 0.0, 0.0, 1.0], 1.0);
+        let peak = backdrop.display(black).into_iter().fold(0.0f32, f32::max);
+        assert!(peak > 0.0);
+        for span in [0.75, 1.5] {
+            for order in [[1, 0, 2], [0, 1, 2], [2, 1, 0]] {
+                backdrop.cells = order
+                    .into_iter()
+                    .map(|i| {
+                        let mut under = black;
+                        under[2] = [i as f32 * span / (2.0 * 255.0 * peak); 3];
+                        ContrastCell {
+                            count: 1,
+                            under,
+                            passes: vec![Pass { blend: BlendMode::Normal, opacity: 0.0, backdrop: (under, 1.0), isolate: true, inner: 0.0 }],
+                        }
+                    })
+                    .collect();
+                assert_eq!(backdrop.replay(black, false).mixed_black, span > 1.0, "span={span}, order={order:?}");
+                if span > 1.0 {
+                    assert_eq!(backdrop.rated(black), 0.0);
+                }
+            }
+        }
+        backdrop.check_black_coverage = false;
+        assert!(!backdrop.replay(black, false).mixed_black);
+        backdrop.check_black_coverage = true;
+        for cell in &mut backdrop.cells {
+            cell.passes[0].backdrop.0[0][0] = 0.5;
+        }
+        assert!(!backdrop.replay(black, false).mixed_black, "colored inks do not expose pure-black coverage");
+    }
+
+    /// Ink and display uniformity use the full byte range, not the first sample as a midpoint.
+    #[test]
+    fn sampled_channels_check_the_full_sample_span() {
+        for order in [[1, 0, 2], [0, 1, 2], [2, 1, 0]] {
+            let pixels = order.map(|v| [v, 0, 0, 255]);
+            assert!(!sample_channels_uniform(&pixels));
+            assert!(sample_channels_uniform(&pixels[..1]));
+        }
+        assert!(sample_channels_uniform(&[[1, 2, 3, 255], [2, 1, 3, 254]]));
+        assert!(sample_channels_uniform(&[]));
+        assert!(!sample_channels_uniform(&[[0, 0, 0, 0], [0, 0, 0, 2]]));
+    }
+
+    /// Coalescing preserves weights and keeps distinct coverage and pass inputs separate.
+    #[test]
+    fn cmyk_replay_coalesces_only_identical_inputs() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"colorMode": "cmyk"})).unwrap();
+        let (_, mut backdrop) = contrast_measure(&s, &json!({"color": "#ff00ff", "against": "#00ffff", "opacity": 50})).unwrap();
+        let cell = backdrop.cells[0].clone();
+        let mut coverage = cell.clone();
+        coverage.under[2][0] = 0.0;
+        let mut pass = cell.clone();
+        pass.passes[0].opacity = 0.25;
+        let mut under = cell.clone();
+        under.under[0][0] = 0.5;
+        backdrop.cells = vec![cell.clone(), cell.clone(), cell, coverage, pass, under];
+        let cms = vectorcraft_color::cms::active();
+        let shown = backdrop.shown(&cms, &Color::WHITE);
+        let expected = backdrop.front(shown);
+        backdrop.cells = coalesce_cells(backdrop.cells);
+        assert_eq!(backdrop.cells.len(), 4);
+        assert_eq!(backdrop.cells[0].count, 3);
+        assert_eq!(backdrop.cells.iter().map(|cell| cell.count).sum::<usize>(), 6);
+        let actual = backdrop.front(shown);
+        assert!(actual.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-6));
+        assert!(coalesce_cells(vec![]).is_empty());
+        backdrop.cells = coalesce_cells(vec![backdrop.cells[0].clone(); 16]);
+        let before = DISPLAY_CONVERSIONS.get();
+        backdrop.rated(shown);
+        assert_eq!(DISPLAY_CONVERSIONS.get() - before, 2, "each precision converts one foreground");
+    }
+
+    /// Rating different picks converts their foregrounds, without converting the backdrop again.
+    #[test]
+    fn cmyk_ratings_reuse_the_background_display_average() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"colorMode": "cmyk"})).unwrap();
+        let (_, backdrop) = contrast_measure(&s, &json!({"color": "#ff00ff", "against": "#00ffff"})).unwrap();
+        let cms = vectorcraft_color::cms::active();
+        for color in [Color::WHITE, Color::BLACK, Color::cmyk(0.3, 0.7, 0.1, 0.2)] {
+            let shown = backdrop.shown(&cms, &color);
+            let before = DISPLAY_CONVERSIONS.get();
+            backdrop.front(shown);
+            let foreground = DISPLAY_CONVERSIONS.get() - before;
+            let before = DISPLAY_CONVERSIONS.get();
+            assert!(backdrop.rated(shown).is_finite());
+            let rated = DISPLAY_CONVERSIONS.get() - before;
+            assert!(foreground > 0);
+            assert!(rated <= foreground * 2, "only the unrounded and rounded foregrounds convert: front={foreground}, rated={rated}");
+        }
+    }
 }

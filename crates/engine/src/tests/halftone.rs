@@ -199,6 +199,71 @@ fn halftone_takes_hybrid_screening_and_refuses_bad_values() {
     }
 }
 
+/// Scattered screening follows its spread and seed and not the shape or the angle; the command and
+/// the live effect refuse settings out of range, given with any screening, and leave the document as
+/// it was; a saved effect draws the same dots after it is opened again.
+#[test]
+fn halftone_takes_scattered_screening_and_refuses_bad_values() {
+    let scattered = dots_of(json!({"frequency": 18, "screening": "scattered"}));
+    let defaults = json!({"frequency": 18, "screening": "Scattered", "spread": 50, "seed": 0, "shape": "square", "angle": 10});
+    assert_eq!(dots_of(defaults), scattered);
+    assert_eq!(dots_of(json!({"frequency": 18, "screening": "scattered", "spread": null, "seed": null})), scattered);
+    let mut s = session();
+    let id = red_rect(&mut s);
+    let nulls = json!({"screening": "scattered", "spread": null, "seed": null});
+    s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": nulls})).unwrap();
+    let applied = vectorcraft_render::effects::addons::halftone::Halftone::of(&node(&s, id)).unwrap().screening;
+    assert_eq!(applied, vectorcraft_render::effects::addons::halftone::Screening::Scattered { spread: 0.5, seed: 0 });
+    s.execute("effect.setParams", &json!({"index": 0, "params": {"spread": 70, "seed": 12}})).unwrap();
+    let changed = vectorcraft_render::effects::addons::halftone::Halftone::of(&node(&s, id)).unwrap().screening;
+    assert_eq!(changed, vectorcraft_render::effects::addons::halftone::Screening::Scattered { spread: 0.7, seed: 12 });
+    s.execute("effect.setParams", &json!({"index": 0, "params": nulls})).unwrap();
+    let live = vectorcraft_render::effects::addons::halftone::Halftone::of(&node(&s, id)).unwrap().screening;
+    assert_eq!(live, vectorcraft_render::effects::addons::halftone::Screening::Scattered { spread: 0.5, seed: 0 });
+    assert_ne!(dots_of(json!({"frequency": 18})), scattered);
+    assert_ne!(dots_of(json!({"frequency": 18, "screening": "scattered", "seed": 1})), scattered);
+    assert_ne!(dots_of(json!({"frequency": 18, "screening": "scattered", "spread": 90})), scattered);
+    for bad in [
+        json!({"screening": "scattered", "spread": 100.5}),
+        json!({"screening": "scattered", "spread": "50"}),
+        json!({"screening": "am", "spread": -1}),
+        json!({"screening": "scattered", "seed": 1.5}),
+        json!({"screening": "scattered", "seed": -1}),
+        json!({"screening": "scattered", "seed": 1_000_000}),
+        json!({"seed": "1"}),
+    ] {
+        let mut s = session();
+        let id = red_rect(&mut s);
+        let before = s.doc().unwrap().doc.clone();
+        assert!(matches!(s.execute("object.vectorHalftone", &bad), Err(EngineError::BadParams { .. })), "{bad}");
+        assert!(s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": bad})).is_err(), "{bad}");
+        assert_eq!(s.doc().unwrap().doc, before, "{bad} changed the document");
+        s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": {"screening": "scattered"}})).unwrap();
+        let applied = s.doc().unwrap().doc.clone();
+        assert!(s.execute("effect.setParams", &json!({"index": 0, "params": bad})).is_err(), "{bad}");
+        assert_eq!(s.doc().unwrap().doc, applied, "{bad} changed the effect");
+        assert_eq!(node(&s, id).appearance.effects[0].params["screening"], json!("scattered"));
+    }
+}
+
+/// A live scattered halftone keeps its settings in a saved file and expands to the same dots when
+/// the file is opened again.
+#[test]
+fn scattered_halftone_draws_the_same_dots_after_reopening() {
+    use vectorcraft_render::effects::addons::halftone::halftone_art;
+    let mut s = session();
+    let id = red_rect(&mut s);
+    let params = json!({"frequency": 18, "screening": "scattered", "spread": 70, "seed": 12, "mode": "cmyk"});
+    s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": params})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let art = |d: &vectorcraft_doc::Document| halftone_art(d, d.node(id).unwrap()).expect("dots");
+    let dots = art(doc);
+    assert!(dots.children().is_some_and(|c| c.len() == 2), "magenta and yellow");
+    let reopened = vectorcraft_format::load(&vectorcraft_format::save(doc, false)).unwrap();
+    assert_eq!(reopened.node(id).unwrap().appearance.effects, doc.node(id).unwrap().appearance.effects);
+    assert_eq!(art(&reopened), dots);
+}
+
 /// Null screening values use their defaults when applying and editing a live effect.
 #[test]
 fn halftone_effect_null_screening_uses_defaults() {
@@ -283,6 +348,63 @@ fn halftone_keeps_a_compound_hole_inside_one_cell() {
                 assert_eq!(covered(Point::new(41.3, 41.3)), !clip, "live {live}, clip {clip}, {rule:?}");
                 assert!(covered(Point::new(42.0, 42.0)), "the surrounding ink stays");
             }
+        }
+    }
+}
+
+/// Euclidean and Elliptical cells just below half tone with corners past it (where a 45% gray meets
+/// a 60% one, on a screen turned 45°) become paths with no overlapping parts, through Object ›
+/// Vector Halftone and through Expand Appearance of the live effect: no two parts of a path cover
+/// each other, no two holes do, and each path's parts less its holes add up to the area it fills.
+#[test]
+fn halftone_paths_to_edit_have_no_overlapping_parts() {
+    use craft_geom::{FillRule, PathData, Rect, Shape, shapes};
+    use craft_pathops::BoolOp;
+    let no_overlaps = |g: &vectorcraft_doc::Node, what: &str| {
+        let paths: Vec<_> = g.children().unwrap().iter().filter_map(|n| n.path_data().cloned()).collect();
+        assert!(!paths.is_empty(), "{what}");
+        for path in paths {
+            // A hole runs the other way round from the parts around it. The parts that run one
+            // way must not cover each other, nor must the holes. The path then fills the parts
+            // less the holes plus twice any hole area outside the parts, so the parts less the
+            // holes add up to the area the path fills only when every hole lies inside ink.
+            let page = shapes::rectangle(Rect::new(-100.0, -100.0, 300.0, 300.0));
+            let filled = |path: &PathData| {
+                craft_pathops::boolean(path, FillRule::NonZero, &page, FillRule::NonZero, BoolOp::Intersect).to_bezpath().area().abs()
+            };
+            let largest = path.subpaths.iter().map(|s| s.area()).fold(0.0_f64, |a, b| if b.abs() > a.abs() { b } else { a });
+            let (outer, holes): (Vec<_>, Vec<_>) = path.subpaths.iter().cloned().partition(|s| s.area().signum() == largest.signum());
+            for (kind, subpaths) in [("parts", outer), ("holes", holes)] {
+                let sum: f64 = subpaths.iter().map(|s| s.area().abs()).sum();
+                let covered = if subpaths.is_empty() { 0.0 } else { filled(&PathData::new(subpaths)) };
+                assert!((sum - covered).abs() < 1e-3 * sum.max(1.0), "{what}: {kind} of {sum} cover {covered}");
+            }
+            let parts = largest.signum() * path.subpaths.iter().map(|s| s.area()).sum::<f64>();
+            let fill = filled(&path);
+            assert!(fill > 0.0 && (parts - fill).abs() < 1e-3 * fill, "{what}: parts less holes {parts} for a fill of {fill}");
+        }
+    };
+    for shape in ["euclidean", "elliptical"] {
+        for live in [false, true] {
+            let mut s = session();
+            let mut ids = vec![];
+            for (x, gray) in [(20, "#8c8c8c"), (60, "#666666")] {
+                let r = s.execute("shape.rectangle", &json!({"x": x, "y": 20, "width": 40, "height": 60})).unwrap();
+                ids.push(r["id"].as_u64().unwrap());
+                s.execute("paint.setFill", &json!({"color": gray})).unwrap();
+                s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+            }
+            let g = NodeId(s.execute("object.group", &json!({"ids": ids})).unwrap()["id"].as_u64().unwrap());
+            let params = json!({"shape": shape, "frequency": 18, "angle": 45, "clip": false});
+            let dots = if live {
+                s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": params})).unwrap();
+                s.execute("effect.expandAppearance", &json!({})).unwrap();
+                node(&s, g)
+            } else {
+                let r = s.execute("object.vectorHalftone", &params).unwrap();
+                node(&s, NodeId(r["id"].as_u64().unwrap()))
+            };
+            no_overlaps(&dots, &format!("{shape}, live {live}"));
         }
     }
 }
