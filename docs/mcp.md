@@ -15128,10 +15128,21 @@ decoded, an app that never sends its data, a clipboard reader still busy with an
 nothing and records no undo step. The status-bar message depends on the failure reason, for example
 `Couldn't paste from the clipboard: what was copied could not be read` for an unreadable bitmap.
 On Linux and BSD, if recovery from an earlier unanswered read leaves a picture's text check pending, the next
-deferred Paste on the canvas waits for that read until 10 seconds after it was sent. If the read finishes in time,
+deferred Paste on the canvas waits for that read until 10 seconds after it was sent, except for the SVG and PDF
+reads described below. If the read finishes in time,
 Paste reads the current clipboard. If the read is still pending at the deadline, Paste reports a read error and
 does not read the current clipboard.
 Synchronous `edit.paste*` commands over MCP and scripts can still report a busy clipboard reader.
+On Linux with the data-control protocol or X11, when VectorCraft has not written the clipboard and SVG or PDF
+is offered, a Paste that finds such a pending read reads the offered formats as a Paste with no pending read
+does, without waiting for the earlier answer. That read can give text or a PNG when the SVG or PDF transfer
+fails. If Paste takes what that read gives while the earlier read is still pending, it keeps the earlier read for
+the next deferred Paste. When SVG or PDF is not offered or Paste cannot read the offer at first, Paste checks
+again for SVG or PDF after the earlier read finishes. If the offered-format reads find nothing or a transfer
+fails, Paste waits for the earlier answer and reads the current text or bitmap through the other reader.
+Paste excludes time spent reading SVG or PDF from the 10 seconds after the earlier read was sent, including the
+time earlier Pastes that kept the read spent on those reads.
+Paste allows at least 2 seconds for a fresh text read and at least 10 seconds for a fresh bitmap read.
 When the clipboard offers a picture's address, Paste can use the address as text if it finds no usable bitmap
 or cannot read or convert the optional bitmap.
 If decoding the chosen picture fails, Paste reports the error and inserts nothing.
