@@ -13,7 +13,9 @@
 //!   formats) and reads it on the thread that runs its work, so an app that renders its data only
 //!   when asked for it keeps that thread waiting, not the window. The paste fails when another
 //!   copy replaces that offer, and skips the system clipboard when it still holds the app's own
-//!   write. The app's clipboard opens take turns, so one thread's open is never ended by another's.
+//!   write. The offer check and the paste's reads happen in one opening of the clipboard, so no
+//!   other copy lands between them. The app's clipboard opens take turns, so one thread's open is
+//!   never ended by another's.
 //!   A paste into a text field reads its text the same way, and a copy from one goes through the
 //!   eframe fork ([`publish_editor_clipboard`]).
 
@@ -53,29 +55,39 @@ fn decode_png(png: &[u8]) -> Option<ClipboardImage> {
 /// call holds the app's clipboard lock (`win::locked`).
 pub(crate) struct Clipboard<B = SystemClipboard> {
     system: B,
+    /// Whether calls take the app's clipboard lock: the system clipboard's do; a test's fake, which
+    /// opens no clipboard, takes none.
+    #[cfg(windows)]
+    serialized: bool,
 }
 
 impl<B: ClipboardBackend> Clipboard<B> {
     fn new(system: B) -> Self {
-        Self { system }
+        Self {
+            system,
+            #[cfg(windows)]
+            serialized: true,
+        }
     }
 
     /// `call` on the system clipboard.
     fn system<T>(&mut self, call: impl FnOnce(&mut B) -> Result<T, ClipboardError>) -> Result<T, ClipboardError> {
         #[cfg(windows)]
-        return win::locked(|| call(&mut self.system));
-        #[cfg(not(windows))]
+        if self.serialized {
+            return win::locked(|| call(&mut self.system));
+        }
         call(&mut self.system)
     }
-}
 
-/// `work` run where it does not overlap the app's other clipboard opens: on Windows it waits for
-/// the clipboard lock.
-fn serialized(work: TryLaterRead) -> TryLaterRead {
-    #[cfg(windows)]
-    return Box::new(move || win::locked_wait(work));
-    #[cfg(not(windows))]
-    work
+    /// `work` run where it does not overlap the app's other clipboard opens: on Windows it waits
+    /// for the clipboard lock.
+    fn serialized(&self, work: TryLaterRead) -> TryLaterRead {
+        #[cfg(windows)]
+        if self.serialized {
+            return Box::new(move || win::locked_wait(work));
+        }
+        work
+    }
 }
 
 impl<B: ClipboardBackend> ClipboardBackend for Clipboard<B> {
@@ -108,7 +120,7 @@ impl<B: ClipboardBackend> ClipboardBackend for Clipboard<B> {
     /// back, before the clipboard's formats.
     fn try_read_later(&mut self, mimes: &[&str], limit: u64) -> Result<Option<TryLaterRead>, ClipboardError> {
         let (paths, file_error) = copied_paths(mimes, || self.system(|s| s.read_files(MAX_URIS)))?;
-        let rest = self.system(|s| s.try_read_later(&asked(mimes), limit)).map(|work| work.map(serialized));
+        let rest = self.system(|s| s.try_read_later(&asked(mimes), limit)).map(|work| work.map(|work| self.serialized(work)));
         if paths.is_empty() {
             let rest = after_files(rest, file_error.clone())?;
             return Ok(rest.map(|work| Box::new(move || after_files(work(), file_error)) as TryLaterRead));
@@ -197,8 +209,9 @@ fn bounded(f: Flavour, limit: u64) -> Result<Flavor, ClipboardError> {
     Ok(Flavor::new(f.mime, f.data))
 }
 
-/// The most bytes a paste takes from a copied file (untrusted data), VectorCraft's own limit: a
-/// larger file is skipped.
+/// The most bytes a paste takes from another app (untrusted data), VectorCraft's own limit: a larger
+/// copied file is skipped, and on Windows a larger format of the clipboard's fails to read (a
+/// bitmap's pixels have their own limit).
 const MAX_BYTES: usize = 64 << 20;
 
 /// The most files a copied file list may name, VectorCraft's own limit: a longer list (untrusted
@@ -433,14 +446,19 @@ mod win {
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
     use clipboard_win::{formats, options::NoClear, raw};
-    use craft::platform::clipboard::{ClipboardLimits, EMF, EPS, PDF, SVG, SystemClipboard};
+    use craft::platform::clipboard::{ClipboardSession, EMF, EPS, PDF, SVG, SystemClipboard};
     use eframe::{WindowsClipboardOutput, WindowsClipboardPublication};
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     use super::{
-        BITMAP, ClipboardBackend, ClipboardError, ClipboardReadError, ClipboardStamp, DeferredClipboardRead, Flavor, MAX_URIS, PNG, TEXT,
+        BITMAP, ClipboardBackend, ClipboardError, ClipboardReadError, ClipboardStamp, DeferredClipboardRead, Flavor, MAX_BYTES, MAX_URIS, PNG, TEXT,
         TryLaterRead, after_files, asked, bounded, copied_file, copied_paths, first_read, open_ui_clipboard, prepare_external_offer, same_offer,
+        takes_files,
     };
+
+    /// The most bytes of pixels a paste takes from a bitmap the clipboard holds, VectorCraft's own
+    /// limit: an 8192 × 8192 RGBA picture.
+    const MAX_BITMAP_BYTES: u64 = 4 * 8192 * 8192;
 
     /// The device-independent bitmaps. Each is there whenever the other or a `CF_BITMAP` is: the
     /// system converts between them.
@@ -553,29 +571,40 @@ mod win {
     /// Reads only Unicode text for a keyboard paste into a text editor.
     pub(crate) fn shortcut_text(copied: Option<&ClipboardStamp>) -> Result<Option<String>, ClipboardError> {
         let mut system = SystemClipboard::new();
-        let text = with_unchanged(copied, OpenMode::Try, || system.read(&[TEXT], ClipboardLimits::DEFAULT.text_bytes))
-            .map_err(ClipboardReadError::into_platform)??;
+        let text = with_unchanged(copied, OpenMode::Try, || system.read(&[TEXT], MAX_BYTES as u64)).map_err(ClipboardReadError::into_platform)??;
         Ok(text.and_then(|text| String::from_utf8(text.data).ok()).map(|text| text.replace("\r\n", "\n")).filter(|text| !text.is_empty()))
     }
 
     /// The first of `mimes` the offer `copied` captured holds: a copied file that is art, else the
-    /// first format that reads ([`first_read`]).
+    /// first format that reads ([`first_read`]), each at most [`MAX_BYTES`] (a bitmap's pixels
+    /// [`MAX_BITMAP_BYTES`]). A PNG over its limit is not read again as the bitmap, whose read takes
+    /// the PNG first. The file list and the formats are each read in one opening of the clipboard
+    /// checked against `copied` ([`with_unchanged`]); the copied files are read from disk between
+    /// them, with the clipboard closed.
     fn read_offer(
         system: &mut SystemClipboard,
         mimes: &[&str],
         copied: Option<&ClipboardStamp>,
         mode: OpenMode,
     ) -> Result<Option<Flavor>, ClipboardReadError> {
-        let limits = ClipboardLimits::DEFAULT;
-        let limit = |mime: &str| if mime == SVG || mime.starts_with("text/") { limits.text_bytes } else { limits.image_bytes };
-        let read = with_unchanged(copied, mode, || {
-            let (paths, file_error) = copied_paths(mimes, || system.read_files(MAX_URIS))?;
-            if let Some(f) = copied_file(paths, mimes) {
-                return bounded(f, limits.image_bytes).map(Some);
-            }
-            after_files(first_read(asked(mimes), |mime| system.read(&[mime], limit(mime))), file_error)
+        let (paths, file_error) =
+            if takes_files(mimes) { with_unchanged(copied, mode, || copied_paths(mimes, || system.read_files(MAX_URIS)))?? } else { (vec![], None) };
+        if let Some(f) = copied_file(paths, mimes) {
+            return Ok(Some(bounded(f, MAX_BYTES as u64)?));
+        }
+        let limit = |mime: &str| if mime == BITMAP { MAX_BITMAP_BYTES } else { MAX_BYTES as u64 };
+        let formats = with_unchanged(copied, mode, || {
+            let mut png_too_large = false;
+            first_read(asked(mimes), |mime| {
+                if mime == BITMAP && png_too_large {
+                    return Ok(None);
+                }
+                let read = system.read(&[mime], limit(mime));
+                png_too_large |= mime == PNG && matches!(read, Err(ClipboardError::TooLarge { .. }));
+                read
+            })
         })?;
-        Ok(read?)
+        Ok(after_files(formats, file_error)?)
     }
 
     /// `flavors` written through `system`, and the clipboard's sequence kept as the app's own write
@@ -583,10 +612,13 @@ mod win {
     pub(super) fn write(system: &mut impl ClipboardBackend, flavors: &[Flavor]) -> Result<usize, ClipboardError> {
         let _lock = lock(OpenMode::Try)?;
         let written = system.write(flavors)?;
-        let sequence = sequence();
-        // Another app's copy that landed after the write is not ours.
-        let ours = flavors.is_empty() || system.owns() != Some(false);
-        WRITTEN_SEQUENCE.store(if ours { sequence } else { 0 }, Ordering::Relaxed);
+        let after_write = sequence();
+        // The sequence is the write's only when the clipboard still holds the write after it was
+        // read (the owner marker, or no format after a clear) and no copy came since: another app
+        // can copy as soon as the write closes the clipboard.
+        let holds_write = if flavors.is_empty() { raw::count_formats() == Some(0) } else { system.owns() == Some(true) };
+        let ours = holds_write && sequence() == after_write;
+        WRITTEN_SEQUENCE.store(if ours { after_write } else { 0 }, Ordering::Relaxed);
         Ok(written)
     }
 
@@ -637,6 +669,13 @@ mod win {
         lock_and(mode, |_| Some(())).map(|(lock, ())| lock)
     }
 
+    /// Keeps the lock held until the clipboard's [`ClipboardSession`] ends, with fields dropped in
+    /// declaration order.
+    struct Session {
+        _session: ClipboardSession,
+        rendered: MutexGuard<'static, Rendered>,
+    }
+
     /// Keeps the lock held until the clipboard closes, with fields dropped in declaration order.
     struct OpenClipboard {
         clipboard: clipboard_win::Clipboard,
@@ -655,33 +694,33 @@ mod win {
         }
     }
 
-    /// Checks the captured offer, then runs `read` with the lock held and the clipboard closed (its
-    /// reads open it themselves). Records any sequence advance during the read, with the owner and
-    /// formats unchanged, so the same paste can read more formats after delayed rendering.
+    /// Checks the captured offer, then runs `read` with the lock held and the clipboard held open
+    /// by a [`ClipboardSession`], so the check and every read of `read` see one clipboard: no other
+    /// copy lands between them. Records any sequence advance during the read, with the owner and
+    /// formats unchanged (the owner rendering a format it offered when it is read), so the same
+    /// paste can read more formats after delayed rendering.
     fn with_unchanged<T>(copied: Option<&ClipboardStamp>, mode: OpenMode, read: impl FnOnce() -> T) -> Result<T, ClipboardReadError> {
-        let OpenClipboard { clipboard, mut rendered } = OpenClipboard::new(mode)?;
+        let (rendered, session) = lock_and(mode, |_| ClipboardSession::open().ok())?;
+        let mut open = Session { _session: session, rendered };
         let before = open_stamp();
-        if copied.is_some_and(|copied| !same_offer(copied, &before, rendered.as_ref())) {
+        if copied.is_some_and(|copied| !same_offer(copied, &before, open.rendered.as_ref())) {
             return Err(ClipboardReadError::OfferChanged);
         }
-        drop(clipboard);
         let value = read();
-        let after = match clipboard_win::Clipboard::new_attempts(10) {
-            Ok(_open) => open_stamp(),
-            Err(_) => stamp(None),
-        };
+        let after = open_stamp();
         let formats_agree = match (&before.formats, &after.formats) {
             (Some(before), Some(after)) => before == after,
             _ => true,
         };
         if before.sequence != 0 && after.sequence != 0 && before.owner == after.owner && formats_agree {
-            let first = rendered
+            let first = open
+                .rendered
                 .take()
                 .filter(|(first, last)| first.owner == before.owner && first.formats == before.formats && *last == before.sequence)
                 .map_or(before, |(first, _)| first);
-            *rendered = Some((first, after.sequence));
+            *open.rendered = Some((first, after.sequence));
         } else {
-            *rendered = None;
+            *open.rendered = None;
             if copied.is_some() {
                 return Err(ClipboardReadError::OfferChanged);
             }
@@ -1009,6 +1048,16 @@ mod tests {
         }
     }
 
+    /// `fake` behind the wrapper, without the app's clipboard lock, so tests that run at once
+    /// don't wait for each other.
+    fn fake_clipboard(fake: Fake) -> Clipboard<Fake> {
+        Clipboard {
+            system: fake,
+            #[cfg(windows)]
+            serialized: false,
+        }
+    }
+
     fn read_mime(cb: &mut Clipboard<Fake>, mimes: &[&str]) -> Option<String> {
         cb.read(mimes, u64::MAX).unwrap().map(|f| f.mime.to_string())
     }
@@ -1027,7 +1076,7 @@ mod tests {
             flavors: vec![Flavor::new(TEXT, b"the paths".to_vec()), Flavor::new(PNG, png(2, 2))],
             ..Fake::default()
         };
-        let mut cb = Clipboard::new(fake);
+        let mut cb = fake_clipboard(fake);
         assert_eq!(read_mime(&mut cb, &PASTE_ORDER).as_deref(), Some(SVG));
         let later = cb.try_read_later(&PASTE_ORDER, u64::MAX).unwrap().expect("the files are listed");
         assert_eq!(later().unwrap().map(|f| f.mime.to_string()).as_deref(), Some(SVG));
@@ -1050,7 +1099,7 @@ mod tests {
     fn a_file_list_error_is_reported_only_when_nothing_else_reads() {
         let list_error = ClipboardError::Other("the file list".into());
         let fake = Fake { files_fail: Some(list_error.clone()), flavors: vec![Flavor::new(TEXT, b"text".to_vec())], ..Fake::default() };
-        let mut cb = Clipboard::new(fake);
+        let mut cb = fake_clipboard(fake);
         assert_eq!(read_mime(&mut cb, &PASTE_ORDER).as_deref(), Some(TEXT));
         cb.system.flavors.clear();
         assert_eq!(cb.read(&PASTE_ORDER, u64::MAX).err(), Some(list_error.clone()));
