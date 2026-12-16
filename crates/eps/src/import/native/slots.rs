@@ -669,7 +669,7 @@ pub(super) fn matched_box(node: &Node) -> Option<Rect> {
         let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
         let glyphs = Some(laid.bounds).filter(|b| !laid.glyphs.is_empty() && !b.is_zero_area() && b.is_finite());
         let o = node.appearance.outset().max(t.char_stroke_outset());
-        return vectorcraft_geom::union_opt(node.visual_bounds(), glyphs.map(|b| t.xf.transform_rect_bbox(b).inflate(o, o)));
+        return craft_geom::union_opt(node.visual_bounds(), glyphs.map(|b| t.xf.transform_rect_bbox(b).inflate(o, o)));
     }
     drawn_box(node)
 }
