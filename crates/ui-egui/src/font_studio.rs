@@ -766,13 +766,21 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                     ("License website", &mut metadata.license_url),
                 ] {
                     let label = ui.label(tr(caption));
-                    changed |= ui.text_edit_singleline(value).labelled_by(label.id).changed();
+                    let response = ui.text_edit_singleline(value).labelled_by(label.id);
+                    if response.gained_focus() {
+                        response.scroll_to_me(None);
+                    }
+                    changed |= response.changed();
                 }
                 for (caption, value) in
                     [("Copyright", &mut metadata.copyright), ("Description", &mut metadata.description), ("License text", &mut metadata.license)]
                 {
                     let label = ui.label(tr(caption));
-                    changed |= ui.add(egui::TextEdit::multiline(value).desired_rows(2)).labelled_by(label.id).changed();
+                    let response = ui.add(egui::TextEdit::multiline(value).desired_rows(2)).labelled_by(label.id);
+                    if response.gained_focus() {
+                        response.scroll_to_me(None);
+                    }
+                    changed |= response.changed();
                 }
             });
             for (caption, field) in [("Family", &mut s.family), ("Characters", &mut s.sequence), ("Kerning (AV -60, To -30)", &mut s.pairs)] {
@@ -1568,6 +1576,74 @@ mod tests {
             assert_eq!(panel.ctx().memory(|m| m.focused()), None, "the focus of the field showing {value} carries over to the other document");
             panel.app().session.set_active(0);
             panel.frame();
+        }
+    }
+
+    /// Tabbing to a font metadata field scrolls the whole field into view.
+    #[test]
+    fn tab_scrolls_font_metadata_fields_into_view() {
+        use craft::ui::contract::Role;
+        use vectorcraft_engine::font_export::FontMetadata;
+
+        use crate::tests::panel_harness::Panel;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        assert!(app.run("file.new", serde_json::json!({"width": 300, "height": 500})).is_ok());
+        let uid = app.session.active().map(|st| st.uid);
+        let license_url = "https://license.example/terms";
+        let license = "License body text";
+        let features = Features {
+            metadata: FontMetadata { license_url: license_url.into(), license: license.into(), ..Default::default() },
+            ..Default::default()
+        };
+        app.ui.font_studio = Some(Studio { open: true, uid, features, ..Default::default() });
+        let mut panel = Panel::showing(app, |app, ui| show(app, ui.ctx()));
+        let bottom_edge = "Resize window bottom edge";
+        let fields = [("License website", Role::TEXT_INPUT, license_url), ("License text", Role::MULTILINE_TEXT_INPUT, license)];
+        panel.room(egui::vec2(800., 1600.)).frame();
+        panel.ctx().global_style_mut(|style| {
+            style.animation_time = 0.;
+            style.scroll_animation = egui::style::ScrollAnimation::none();
+        });
+        let edge = panel.rect(bottom_edge);
+        panel.drag_to(bottom_edge, egui::pos2(edge.center().x, 1500.), egui::Modifiers::NONE);
+        panel.click("Font metadata");
+        panel.frame();
+        let window_bottom = panel.rect(bottom_edge).center().y;
+        for (name, role, value) in fields {
+            let rect = panel.rect_role_with_value(role, value);
+            assert!(rect.bottom() <= window_bottom, "opening Font metadata shows {name} at {rect:?} above the window edge at {window_bottom}");
+        }
+
+        let edge = panel.rect(bottom_edge);
+        panel.drag_to(bottom_edge, egui::pos2(edge.center().x, 240.), egui::Modifiers::NONE);
+        let room = egui::vec2(800., 600.);
+        panel.room(room).frame();
+        panel.frame();
+        let room_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, room);
+        let window_bottom = panel.rect(bottom_edge).center().y;
+        assert!(window_bottom < room_rect.bottom(), "the resized window ends inside the room at {window_bottom}");
+
+        for (name, role, value) in fields {
+            let rect = panel.rect_role_with_value(role, value);
+            assert!(rect.top() >= window_bottom, "{name} at {rect:?} starts below the window edge at {window_bottom}");
+        }
+        for (name, role, value) in fields {
+            for _ in 0..64 {
+                panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+                if panel.focused_role_with_value(role, value) {
+                    break;
+                }
+            }
+            panel.frame();
+            assert!(panel.focused_role_with_value(role, value), "Tab reaches {name}");
+            let rect = panel.rect_role_with_value(role, value);
+            let window_bottom = panel.rect(bottom_edge).center().y;
+            assert!(
+                room_rect.contains_rect(rect) && rect.bottom() <= window_bottom,
+                "focused {name} at {rect:?} scrolls inside the room and above the window edge at {window_bottom}"
+            );
         }
     }
 }
