@@ -288,7 +288,8 @@ fn group_parts(doc: &mut Document, parts: &mut Vec<Arc<Node>>, visible: bool, lo
 /// combined with that of the objects around `nodes`; otherwise they keep their own. Where the slot has
 /// transparency and the type comes with other art that has none of its own, a group of them takes the
 /// slot's instead. The slot's opacity mask goes to the type with it: to the made type, to the page's one
-/// part, or to a group of the page's parts, unless the page's parts come with a mask of their own.
+/// part, or to a group of the page's parts. Where some of the page's parts come with a mask of their
+/// own, those keep theirs and each of the others takes the slot's, so each part is masked once.
 /// `round` has the opacity and blend mode of each object around `nodes`, which the page can have folded
 /// into its type. `empty` counts those left out. `filled` gets what each slot
 /// became, by the slot's id.
@@ -339,6 +340,19 @@ pub(super) fn fill_slots(
                     text_ids(&parts, &mut text);
                     // Whether a part comes with a mask of its own, seen before the parts may be grouped.
                     let own_mask = parts.iter().any(|p| p.extras().mask.is_some());
+                    // Then each part is masked once, as the page draws it: a part with its own mask
+                    // keeps it, and each part without one takes the slot's.
+                    // (Each copy of the mask after the first has art of its own ids.)
+                    if let Some(mask) = mask.as_ref().filter(|_| own_mask) {
+                        let mut first = true;
+                        for p in parts.iter_mut().filter(|p| p.extras().mask.is_none()) {
+                            let mut copy = mask.clone();
+                            if !std::mem::take(&mut first) {
+                                copy.art = reid(doc, &copy.art);
+                            }
+                            Arc::make_mut(p).extras_mut().mask = Some(copy);
+                        }
+                    }
                     let mut wrapped = false;
                     // When the page draws each of them with no transparency, the slot's, or the slot's
                     // combined with that of the objects around it, the slot's takes its place: on the one
@@ -369,8 +383,8 @@ pub(super) fn fill_slots(
                             wrapped = true;
                         }
                     }
-                    // The slot's opacity mask masks the page's type as one: on the one part, or on a group
-                    // of the parts. A part the page draws with a mask of its own keeps it, and the slot's goes.
+                    // Where no part has a mask of its own, the slot's masks the page's type as one: on the
+                    // one part, or on a group of the parts.
                     if let Some(mask) = mask.filter(|_| !own_mask) {
                         wrapped |= group_parts(doc, &mut parts, visible, locked);
                         for p in &mut parts {
@@ -774,7 +788,7 @@ mod tests {
 
     /// A text slot with an opacity mask hands it to the type that fills it: to made type, to the
     /// page's one text object, and to a group of the page's parts when there are several. A page part
-    /// with a mask of its own keeps it.
+    /// with a mask of its own keeps it, and a part beside it without one takes the slot's.
     #[test]
     fn a_masked_slot_hands_its_opacity_mask_to_its_type() {
         let mut doc = Document::new(100.0, 100.0);
@@ -818,7 +832,7 @@ mod tests {
         let nodes = fill(&mut doc, Content::Page(vec![Arc::new(masked.clone())]));
         assert!(matches!(nodes.as_slice(), [n] if n.extras().mask.as_deref() == Some(&own)), "{nodes:?}");
         // So does one of several parts of a see-through slot, which go into a group with the slot's
-        // opacity: the group doesn't take the slot's mask either.
+        // opacity: the group doesn't take the slot's mask, and the plain part beside it does.
         masked.opacity = 0.5;
         let mut plain = text(&mut doc, 60.0);
         plain.opacity = 0.5;
@@ -833,7 +847,7 @@ mod tests {
         let [group] = nodes.as_slice() else { panic!("one group: {nodes:?}") };
         assert!(group.opacity == 0.5 && group.extras().mask.is_none(), "{group:?}");
         let children = group.children().expect("a group");
-        assert_eq!(children.iter().map(|c| c.extras().mask.as_deref()).collect::<Vec<_>>(), [Some(&own), None]);
+        assert_eq!(children.iter().map(|c| c.extras().mask.as_deref()).collect::<Vec<_>>(), [Some(&own), Some(&mask)]);
     }
 
     /// A slot filled with the page's type in a group and a stroke beside it became both of them, and
