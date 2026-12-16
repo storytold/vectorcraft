@@ -392,9 +392,8 @@ pub(super) fn selected_paint_at<'a>(cx: &ToolContext<'a>, p: Point) -> Option<Co
     let owner = if cx.selection.target == Some(n.id) || cx.selection.is_type_paths() { n } else { cx.doc.appearance_owner(n) };
     let selected = objects.contains(&owner.id)
         || (vectorcraft_doc::owns_members_appearance(owner) && objects.iter().any(|id| paint_node(cx, *id).is_some_and(|o| o.id == owner.id)))
-        || target.is_some_and(|&id| {
-            vectorcraft_doc::owns_members_appearance(owner) && vectorcraft_doc::hit::compound_part_at(owner, p, tol) == Some(id)
-        })
+        || target
+            .is_some_and(|&id| vectorcraft_doc::owns_members_appearance(owner) && vectorcraft_doc::hit::compound_part_at(owner, p, tol) == Some(id))
         || (target.is_some() && cx.doc.ancestry(n.id)?.iter().any(|id| objects.contains(id)));
     if !selected {
         return None;
