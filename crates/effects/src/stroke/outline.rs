@@ -2,8 +2,8 @@
 //!
 //! - [`for_writer`]: what a file format whose strokes only have a weight, caps, joins, a miter
 //!   limit and a dash array (SVG, PDF) writes so a stroke looks as it does on the canvas: a plain
-//!   stroke where that is exact, else the canvas's filled outlines (arrowheads, width profiles,
-//!   dashes fitted to corners, dots);
+//!   stroke where that is exact, else the filled path that Outline Stroke makes (arrowheads,
+//!   width profiles, dashes fitted to corners, dots, and trimmed inner lobes);
 //! - [`outline_region`]: the area a stroke paints as one clean path, used by the live Outline
 //!   Stroke effect. The Outline Stroke command uses [`try_outline_region`]. A trimmed body that
 //!   exceeds the union limit retries with its lobes.
@@ -29,8 +29,9 @@ pub const OUTLINE_TOL: f64 = 0.01;
 #[derive(Clone, Debug)]
 pub struct Written {
     pub shape: WrittenShape,
-    /// `Some` for an inside or outside stroke of a closed path: the shape is drawn twice as wide
-    /// and clipped to the path's interior (inside) or has the interior removed (outside).
+    /// `Some` for an inside or outside stroke of a closed path drawn twice as wide: the shape is
+    /// clipped to the path's interior (inside) or has the interior removed (outside). `None` when
+    /// the shape is the outline that [`try_outline_region`] already keeps on its side.
     pub side: Option<StrokeAlign>,
 }
 
@@ -40,10 +41,11 @@ pub enum WrittenShape {
     /// A plain stroke of the path itself at `width`, with the layer's caps, joins, miter limit
     /// and dash pattern.
     Stroke { width: f64 },
-    /// Filled outlines (non-zero rule): the line, then each arrowhead. They overlap, so they take
-    /// the stroke's opacity once, as a group. A gradient along or across the stroke
-    /// ([`StrokeLayer::path_gradient`]) paints its [`gradient_slices`](super::gradient_slices)
-    /// clipped to them instead.
+    /// Filled outlines (non-zero rule): the one path of [`try_outline_region`], already on its
+    /// side of an aligned stroke's path. A stroke whose line and arrowheads can't be united, or
+    /// whose line is too thin to keep there, has the line's own outline followed by each arrowhead.
+    /// The outlines can overlap and take the stroke's opacity as a group. A gradient along or across the stroke ([`StrokeLayer::path_gradient`])
+    /// paints its [`gradient_slices`](super::gradient_slices) clipped to the outlines instead.
     Fill(Vec<BezPath>),
 }
 
@@ -258,32 +260,31 @@ fn hit_outline(st: &StrokeLayer, bp: &BezPath, width: f64, probe: impl FnOnce(&H
     })
 }
 
-/// How a writer draws stroke `st` along `bp` (brushes aside) to match the canvas.
-pub fn for_writer(bp: &BezPath, st: &StrokeLayer) -> Written {
-    let plain = Written { shape: WrittenShape::Stroke { width: st.width }, side: None };
+/// How a writer draws stroke `st` along `bp` (fill rule `rule`, brushes aside).
+/// A filled stroke uses the same clean region as [`try_outline_region`] ([`written_region`]).
+/// Otherwise it uses the line's own outline and each arrowhead, clipped to its side.
+pub fn for_writer(bp: &BezPath, rule: FillRule, st: &StrokeLayer) -> Written {
     let trim = trims_inner_lobes();
     if is_plain(st) && !trim {
-        return plain;
+        return Written { shape: WrittenShape::Stroke { width: st.width }, side: None };
     }
     let closed = is_closed(bp);
     let side = (st.align != StrokeAlign::Center && closed).then_some(st.align);
     let width = aligned_width(st, closed);
     let pieces = stroke_pieces(bp, st);
-    // Width profiles are always filled. Other strokes need a fill when trimming removes a lobe.
+    // Width profiles already need a fill. A removed lobe also requires a fill.
     let trimmed = if trim && st.profile.is_none() { lobe_outline(&pieces.line, st, width, OUTLINE_TOL) } else { None };
-    if is_plain(st) && trimmed.is_none() {
-        return plain;
+    if trimmed.is_none() && !needs_outline(&pieces, st) {
+        return Written { shape: WrittenShape::Stroke { width }, side };
     }
-    let shape = if trimmed.is_some() || needs_outline(&pieces, st) {
-        let line = trimmed.unwrap_or_else(|| line_outline(&pieces.line, st, width, OUTLINE_TOL));
-        let mut fills = vec![line];
-        fills.extend(pieces.heads.into_iter().map(|h| h.outline));
-        fills.retain(|f| !f.elements().is_empty());
-        WrittenShape::Fill(fills)
-    } else {
-        WrittenShape::Stroke { width }
-    };
-    Written { shape, side }
+    if let Some(region) = written_region(&PathData::from_bezpath(bp), rule, st) {
+        return Written { shape: WrittenShape::Fill(vec![region.to_bezpath()]), side: None };
+    }
+    let line = trimmed.unwrap_or_else(|| line_outline(&pieces.line, st, width, OUTLINE_TOL));
+    let mut fills = vec![line];
+    fills.extend(pieces.heads.into_iter().map(|head| head.outline));
+    fills.retain(|fill| !fill.elements().is_empty());
+    Written { shape: WrittenShape::Fill(fills), side }
 }
 
 impl Written {
@@ -334,6 +335,22 @@ pub fn try_outline_region(path: &PathData, rule: FillRule, st: &StrokeLayer) -> 
 /// Apply the alignment Boolean, preserving the distinction between failure and an empty region.
 fn clip_region(region: &PathData, path: &PathData, rule: FillRule, op: BoolOp) -> Result<PathData, PathOpsError> {
     craft_pathops::try_boolean(region, FillRule::NonZero, path, rule, op, DEFAULT_PRECISION)
+}
+
+/// [`clip_region`] that fails when precision cleanup removes a contour of the result.
+fn checked_clip_region(region: &PathData, path: &PathData, rule: FillRule, op: BoolOp) -> Result<PathData, PathOpsError> {
+    craft_pathops::try_boolean_checked(region, FillRule::NonZero, path, rule, op, DEFAULT_PRECISION)
+}
+
+/// The clean region a writer fills for stroke `st` along `path` (fill rule `rule`), already on its
+/// side of an aligned stroke's path: [`try_outline_region`] when it keeps the line. `None` when the
+/// line is lost, the outline fails, or the side Boolean drops a contour of the region; the writer
+/// then draws the line's own outline clipped to its side.
+pub fn written_region(path: &PathData, rule: FillRule, st: &StrokeLayer) -> Option<PathData> {
+    match region_by(path, rule, st, trims_inner_lobes(), false, &clean, &checked_clip_region) {
+        Ok((region, true)) => Some(region),
+        _ => None,
+    }
 }
 
 /// The outline behind [`outline_region`] (`allow_partial`) and [`try_outline_region`], with the

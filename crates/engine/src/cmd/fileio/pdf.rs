@@ -279,6 +279,21 @@ fn options_at(cmd: &str, doc: &Document, p: &Value, now: Option<i64>) -> Result<
     })
 }
 
+pub(super) fn check_save_options(cmd: &str, doc: &Document, p: &Value) -> Result<()> {
+    if super::encode::use_artboards(cmd, p)? == Some(false) {
+        // The encoder derives its page from the art's bounds and ignores the artboard selection.
+        return flattener_options(cmd, &settings(cmd, p)?, p).map(drop);
+    }
+    check_page_options(cmd, doc, p)
+}
+
+/// Validate PDF options for writers that always use the artboards as pages.
+pub(super) fn check_page_options(cmd: &str, doc: &Document, p: &Value) -> Result<()> {
+    let options = options_at(cmd, doc, p, None)?;
+    vectorcraft_pdf::check_page_sizes(doc, &options).map_err(|e| pdf_error(cmd, e))?;
+    flattener_options(cmd, &options.settings, p).map(drop)
+}
+
 /// Why a PDF of some artboards carries no editing data.
 pub const EDITING_NEEDS_EVERY_ARTBOARD: &str =
     "Preserve editing was left out: it needs a PDF of every artboard, in order (reopened, this one would show the others too)";
@@ -658,6 +673,14 @@ fn encode_carrying_at(
 /// The flattener preset of PDF 1.3 files whose `flattenerPreset` is empty.
 pub const DEFAULT_FLATTENER: &str = "High Resolution";
 
+fn flattener_options(cmd: &str, set: &PdfSettings, p: &Value) -> Result<Option<FlattenOptions>> {
+    if !set.pdf13() {
+        return Ok(None);
+    }
+    let name = Some(set.flattener_preset.trim()).filter(|n| !n.is_empty()).unwrap_or(DEFAULT_FLATTENER);
+    FlattenOptions::for_export(Some(name), p.get("flattener"), &[]).map(Some).map_err(|e| bad(cmd, format!("PDF flattener: {e}")))
+}
+
 /// `doc` with its transparency flattened for a PDF 1.3 file (asked for, or PDF/X-1a and PDF/X-3,
 /// whose files have none), with `flattenerPreset` (default High Resolution) and `p`'s `flattener`
 /// options over it; images with see-through pixels and colorized images, including those in
@@ -672,17 +695,13 @@ fn flatten_for(
     p: &Value,
     regions: &[craft_geom::Rect],
 ) -> Result<(Option<Document>, Option<FlattenOptions>, bool)> {
-    if !set.pdf13() {
-        return Ok((None, None, false));
-    }
+    let Some(mut o) = flattener_options(cmd, set, p)? else { return Ok((None, None, false)) };
     let printed = if set.include_non_printing || set.create_layers { None } else { without_non_printing(&doc.layers) };
     let shown = printed.map(|layers| {
         let mut d = doc.clone();
         d.layers = layers;
         d
     });
-    let name = Some(set.flattener_preset.trim()).filter(|n| !n.is_empty()).unwrap_or(DEFAULT_FLATTENER);
-    let mut o = FlattenOptions::for_export(Some(name), p.get("flattener"), &[]).map_err(|e| bad(cmd, format!("PDF flattener: {e}")))?;
     o.preserve_overprints &= set.advanced.overprint == Overprint::Preserve;
     o.no_transparency = Some(see_through_images(doc));
     // Without soft masks a rasterized area can't be a rectangle with see-through pixels around
