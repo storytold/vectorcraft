@@ -128,6 +128,7 @@ pub(crate) mod typecmd;
 mod typemenu;
 pub(crate) mod typepath;
 mod variablecmds;
+pub(crate) use variablecmds::csv_escape;
 pub(crate) mod views;
 pub mod wand;
 pub mod webexport;
@@ -138,6 +139,7 @@ use craft_geom::{Affine, Point};
 use serde::Serialize;
 use serde_json::Value;
 use vectorcraft_color::Color;
+pub(crate) use vectorcraft_doc::owns_members_appearance;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use crate::{EngineError, Result, Session};
@@ -901,11 +903,6 @@ pub(crate) fn ok() -> Result<Value> {
     Ok(Value::Null)
 }
 
-/// Does `n` hold the appearance its members are drawn with? A compound path and a compound shape do.
-pub(crate) fn owns_members_appearance(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Compound { .. }) || n.is_compound_shape()
-}
-
 /// A group or layer that a paint command gives to its contents: any but a compound shape.
 fn stands_for_contents(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !n.is_compound_shape()
@@ -916,8 +913,7 @@ fn stands_for_contents(n: &Node) -> bool {
 /// The compound draws everything in it, including a Live Paint group, which draws nothing of its own
 /// there. [`leaf_targets`] changes this object's paint, and the proxies and the Stroke panel show it.
 pub(crate) fn appearance_owner<'a>(d: &'a Document, n: &'a Node) -> &'a Node {
-    let Some(up) = d.ancestry(n.id) else { return n };
-    up.iter().filter_map(|id| d.node(*id)).find(|p| p.id != n.id && owns_members_appearance(p)).unwrap_or(n)
+    d.appearance_owner(n)
 }
 
 /// Leaves whose appearance a paint command changes: groups and layers expand to their contents,
@@ -928,8 +924,7 @@ pub(crate) fn leaf_targets(s: &Session, ids: &[NodeId]) -> Result<Vec<NodeId>> {
 }
 
 /// [`leaf_targets`] of an edit of the contents of `ids` themselves (`target: "contents"`): groups and
-/// layers in a compound expand to their contents too, and only a direct member of a compound path or
-/// compound shape stands for it.
+/// layers in a compound expand to their contents too, and a selected member keeps its own stack.
 pub(crate) fn contents_targets(s: &Session, ids: &[NodeId]) -> Result<Vec<NodeId>> {
     leaf_targets_with_contents(s, ids, true)
 }
@@ -940,13 +935,7 @@ fn leaf_targets_with_contents(s: &Session, ids: &[NodeId], contents: bool) -> Re
     for id in ids {
         // A ruler guide has no appearance to paint, given or in a layer.
         let Some(n) = d.node(*id).filter(|n| !n.is_ruler_guide()) else { continue };
-        let n = if !contents {
-            appearance_owner(d, n)
-        } else if stands_for_contents(n) {
-            n
-        } else {
-            d.parent_of(n.id).and_then(|p| d.node(p)).filter(|p| owns_members_appearance(p)).unwrap_or(n)
-        };
+        let n = if contents { n } else { appearance_owner(d, n) };
         if stands_for_contents(n) {
             n.walk(&mut |c| {
                 if (!c.is_container() && !c.is_ruler_guide()) || owns_members_appearance(c) {
@@ -999,6 +988,9 @@ pub(crate) fn unique_name_from(base: &str, next: &mut std::collections::HashMap<
 
 /// The most presets one presets file imports: each is looked up among the saved ones.
 pub(crate) const MAX_IMPORTED_PRESETS: usize = 1000;
+
+#[cfg(test)]
+pub(crate) use effectcmd::effect_lists_matched;
 
 pub(crate) use addons::{DecodedImages, refresh_color_masks};
 /// Packaging Tools' blanks and the objects their print leaves out, for the Fold Preview window.

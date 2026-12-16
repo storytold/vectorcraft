@@ -3081,7 +3081,7 @@ fn the_first_view_reports_the_plug_in_effects_it_deferred() {
 /// queues, with [`crate::render_worker::render`] and the worker's own renderer and last frame.
 struct WorkerSide {
     jobs: crate::render_worker::Jobs,
-    done: std::sync::mpsc::Sender<crate::render_worker::Done>,
+    done: crate::render_worker::TestDoneSender,
     renderer: vectorcraft_render::Renderer,
     kept: Option<crate::canvas::KeptFrame>,
 }
@@ -4622,6 +4622,32 @@ fn a_worker_frame_of_other_color_settings() {
     frame(&mut app);
     let back = jobs.try_recv().expect("the pan's frame is asked for again");
     assert_eq!(back.key, pan.key);
+}
+
+#[test]
+fn a_worker_frame_of_the_other_stroke_trimming_setting_is_not_shown() {
+    use vectorcraft_render::effects::stroke::with_trim_inner_lobes;
+
+    keeping_color_settings(|| {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        app.canvas.worker_started = true;
+        let (worker, jobs, done_tx) = crate::render_worker::Worker::test_channel();
+        app.canvas.worker = Some(worker);
+        let ctx = crate::testing::ui_context();
+        let done = with_trim_inner_lobes(true, || {
+            shapes(&mut app, &ctx);
+            let job = jobs.try_recv().expect("the first frame goes to the worker");
+            assert!(job.key.trim_inner_stroke_lobes);
+            crate::render_worker::render(&mut vectorcraft_render::Renderer::new(), &mut None, job)
+        });
+        let key_doc = done.key.doc;
+        with_trim_inner_lobes(false, || {
+            done_tx.send(done).unwrap();
+            ctx.run_ui(egui::RawInput::default(), |ui| poll_worker(&mut app, ui, key_doc)).textures_delta.clear();
+            assert!(app.canvas.key.is_none(), "the frame drawn with trimming enabled is not shown");
+        });
+    });
 }
 
 #[test]
@@ -9282,7 +9308,7 @@ struct WorkerCanvas {
     group: serde_json::Value,
     square: serde_json::Value,
     jobs: crate::render_worker::Jobs,
-    done: std::sync::mpsc::Sender<crate::render_worker::Done>,
+    done: crate::render_worker::TestDoneSender,
 }
 
 /// Draw canvas frames, finishing each frame the canvas asks the worker for ([`finished`]), until
@@ -9291,7 +9317,7 @@ fn finish_worker_frames(
     app: &mut VectorcraftApp,
     ctx: &egui::Context,
     jobs: &crate::render_worker::Jobs,
-    done: &std::sync::mpsc::Sender<crate::render_worker::Done>,
+    done: &crate::render_worker::TestDoneSender,
 ) {
     for _ in 0..8 {
         shapes(app, ctx);
@@ -10109,6 +10135,54 @@ fn a_ui_thread_frame_that_left_stacks_for_later_renders_again() {
     frame(&mut app, 1.0 + STILL_SECS + 0.2);
     super::raster::TEST_STACK_BUDGET.with(|b| b.set(vectorcraft_render::STACK_WORK_BUDGET));
     assert_eq!(app.canvas.renderer.stats.stacks_deferred, 0, "still: the frame rendered whole made the stack");
+}
+
+/// A change during a render discards that frame, clears it from pending, and lets the next job finish.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_worker_discards_a_frame_when_stroke_trimming_changes() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, mpsc};
+
+    use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_trim_inner_lobes};
+
+    let (doc, key) = pan_doc();
+    let generation = Arc::new(AtomicU64::new(0));
+    let generation_at_render = Arc::clone(&generation);
+    let (started, rendering) = mpsc::sync_channel(0);
+    let (resume, paused) = mpsc::sync_channel(0);
+    let mut worker = crate::render_worker::Worker::spawn_with_render(
+        crate::testing::ui_context(),
+        move || generation_at_render.load(Ordering::Acquire),
+        move |renderer, kept, job| {
+            assert_eq!(trims_inner_lobes(), job.key.trim_inner_stroke_lobes);
+            if !trims_inner_lobes() {
+                started.send(()).unwrap();
+                paused.recv().unwrap();
+            }
+            crate::render_worker::render(renderer, kept, job)
+        },
+    )
+    .unwrap();
+
+    with_trim_inner_lobes(false, || {
+        let key = CacheKey { trim_inner_stroke_lobes: trims_inner_lobes(), ..key };
+        assert!(worker.submit(pan_job(&doc, &key, (0.0, 0.0))));
+        rendering.recv().unwrap();
+        with_trim_inner_lobes(true, || {
+            generation.store(u64::from(trims_inner_lobes()), Ordering::Release);
+            resume.send(()).unwrap();
+            assert!(worker.wait_for_completion().is_none(), "the stale pixels were discarded");
+            assert!(worker.pending.is_none());
+
+            let key = CacheKey { trim_inner_stroke_lobes: trims_inner_lobes(), ..key };
+            let job = pan_job(&doc, &key, (0.0, 0.0));
+            let expected = job.key.clone();
+            assert!(worker.submit(job));
+            assert_eq!(worker.wait_for_completion().unwrap().key, expected);
+            assert!(worker.pending.is_none());
+        });
+    });
 }
 
 /// An Objects on Path click that attaches nothing says why in the status bar. The click that then

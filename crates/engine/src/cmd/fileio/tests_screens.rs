@@ -349,6 +349,34 @@ fn write_prepared(export: super::ScreenExport) -> (Value, BTreeMap<String, Vec<u
     (r, files)
 }
 
+/// A prepared export uses the trimming preference captured before encoding.
+#[test]
+fn a_prepared_export_keeps_its_stroke_trimming_setting() {
+    use craft_geom::{BezPath, PathData, Point, kurbo};
+    use vectorcraft_doc::color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, LineCap, Node};
+    use vectorcraft_render::effects::stroke::with_trim_inner_lobes;
+
+    let mut s = session(1);
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let center = Point::new(20.0, 15.0);
+    let mut arc = BezPath::new();
+    arc.move_to(center + (3.0, 0.0));
+    kurbo::Arc::new(center, (3.0, 3.0), 0.0, 1.5 * std::f64::consts::PI, 0.0).to_cubic_beziers(0.01, |a, b, c| arc.curve_to(a, b, c));
+    let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 15.0);
+    ap.stroke_mut().unwrap().cap = LineCap::Butt;
+    let art = Node::path(d.alloc_id(), PathData::from_bezpath(&arc), ap);
+    d.insert(Some(d.layers[0].id), usize::MAX, art).unwrap();
+
+    let p = json!({"formats": [{"format": "svg"}]});
+    let full = with_trim_inner_lobes(false, || export(&mut s, p.clone()));
+    let trimmed = with_trim_inner_lobes(true, || export(&mut s, p.clone()));
+    let prepared = with_trim_inner_lobes(true, || s.prepare_screen_export("document.exportForScreens", &p)).unwrap();
+    let (written, _) = with_trim_inner_lobes(false, || write_prepared(prepared));
+    assert_ne!(files(&full), files(&trimmed));
+    assert_eq!(files(&written), files(&trimmed));
+}
+
 /// The files reply `r` names (its `files`, else the zip at its `path`) as they are on disk, by path.
 fn on_disk(r: &Value) -> BTreeMap<String, Vec<u8>> {
     let paths: Vec<&str> = match r["path"].as_str() {

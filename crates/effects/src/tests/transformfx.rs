@@ -310,6 +310,116 @@ fn a_strokes_own_transform_draws_bakes_expands_and_measures_alike() {
     assert_eq!(Some(b), drawn.visual_bounds_with(&symbols));
 }
 
+/// Use Preview Bounds leaves out the removed lobe of a butt-capped quarter arc, including in
+/// groups, clipping paths and symbol instances, and after a stroke's own geometry effect.
+/// A group's own stroke and a lobe introduced by scaling an instance or squeezing an envelope
+/// are measured after trimming.
+/// The swept box remains the measurement with trimming off.
+#[test]
+fn preview_bounds_follow_trimmed_strokes_through_groups_and_symbols() {
+    use std::sync::Arc;
+
+    use craft_geom::{BezPath, PathData, Point};
+    use vectorcraft_doc::live::EnvelopeKind;
+    use vectorcraft_doc::symbol_overrides::SymbolOverride;
+    use vectorcraft_doc::{LineCap, Symbol};
+
+    use crate::preview::{bounds_in, drawn_art, draws_geometry, visual_bounds};
+    use crate::stroke::with_trim_inner_lobes;
+
+    let mut path = BezPath::new();
+    path.move_to((30.0, 0.0));
+    let arc = kurbo::Arc::new(Point::ZERO, (30.0, 30.0), 0.0, std::f64::consts::FRAC_PI_2, 0.0);
+    arc.to_cubic_beziers(0.01, |a, b, c| path.curve_to(a, b, c));
+    let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 150.0);
+    ap.stroke_mut().unwrap().cap = LineCap::Butt;
+    let n = Arc::new(Node::path(NodeId(1), PathData::from_bezpath(&path), ap));
+    let group = Node::group(NodeId(2), vec![n.clone()]);
+    let instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Arc".into(), xf: Affine::IDENTITY });
+    let clip = Node::new(NodeId(4), NodeKind::Group { children: vec![n.clone()], clip: true });
+    let member = Node::path(NodeId(5), PathData::from_bezpath(&path), Appearance::default());
+    let mut painted_group = Node::group(NodeId(6), vec![Arc::new(member)]);
+    painted_group.appearance = n.appearance.clone();
+    let mut broad_arc = (*n).clone();
+    broad_arc.transform(Affine::scale(4.0), false);
+    let scaled_instance = Node::new(NodeId(7), NodeKind::SymbolInstance { symbol: "Broad Arc".into(), xf: Affine::scale(0.25) });
+    let mut override_art = painted_group.clone();
+    override_art.appearance.stroke_mut().unwrap().paint = Paint::None;
+    let mut painted_instance = Node::new(NodeId(8), NodeKind::SymbolInstance { symbol: "Arc Group".into(), xf: Affine::IDENTITY });
+    painted_instance.extras_mut().symbol_overrides.push(SymbolOverride { stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() });
+    let mut effected = (*n).clone();
+    effected.appearance.stroke_mut().unwrap().effects.push(transform(json!({"moveH": 60.0})));
+    let mut d = Document::new(600.0, 600.0);
+    d.symbols.push(Symbol { name: "Arc".into(), art: n.clone(), dynamic: false });
+    let broad_arc = Arc::new(broad_arc);
+    d.symbols.push(Symbol { name: "Broad Arc".into(), art: broad_arc.clone(), dynamic: false });
+    d.symbols.push(Symbol { name: "Arc Group".into(), art: Arc::new(override_art), dynamic: true });
+    let arc_box = n.geometric_bounds().unwrap();
+    let envelope = Node::new(
+        NodeId(9),
+        NodeKind::Envelope {
+            content: vec![broad_arc.clone()],
+            kind: Box::new(EnvelopeKind::Mesh {
+                rows: 1,
+                cols: 1,
+                points: vec![
+                    Point::new(arc_box.x0, arc_box.y0),
+                    Point::new(arc_box.x1, arc_box.y0),
+                    Point::new(arc_box.x0, arc_box.y1),
+                    Point::new(arc_box.x1, arc_box.y1),
+                ],
+                handles: vec![],
+            }),
+            fidelity: 0.0,
+            editing: false,
+            options: Default::default(),
+            frame: Box::new(Affine::IDENTITY),
+        },
+    );
+    let symbols = d.symbol_boxes();
+    let (expanded_envelope, envelope_swept) = with_trim_inner_lobes(false, || {
+        assert!(!draws_geometry(&symbols, &envelope));
+        let expanded = crate::expanded_live_group(Some(&d), &envelope);
+        let swept = visual_bounds(&symbols, &expanded).unwrap();
+        (expanded, swept)
+    });
+    let moved = Affine::translate((20.0, 10.0));
+    let (swept, moved_swept, effected_swept) = with_trim_inner_lobes(false, || {
+        for node in [n.as_ref(), &group, &instance, &clip, &painted_group, &scaled_instance, &painted_instance] {
+            assert_eq!(visual_bounds(&symbols, node), node.visual_bounds_with(&symbols));
+            assert_eq!(bounds_in(&symbols, node, moved), node.bounds_in(&symbols, moved, true));
+        }
+        (n.visual_bounds_with(&symbols).unwrap(), n.bounds_in(&symbols, moved, true).unwrap(), visual_bounds(&symbols, &effected).unwrap())
+    });
+    with_trim_inner_lobes(true, || {
+        let trimmed = visual_bounds(&symbols, &n).unwrap();
+        let moved_trimmed = bounds_in(&symbols, &n, moved).unwrap();
+        assert!(trimmed.x0 > swept.x0 && trimmed.y0 > swept.y0);
+        assert!(moved_trimmed.x0 > moved_swept.x0 && moved_trimmed.y0 > moved_swept.y0);
+        assert!(!draws_geometry(&symbols, &broad_arc));
+        assert!(draws_geometry(&symbols, &envelope));
+        let envelope_trimmed = visual_bounds(&symbols, &envelope).unwrap();
+        assert_eq!(Some(envelope_trimmed), visual_bounds(&symbols, &expanded_envelope));
+        assert!(envelope_trimmed.x0 > envelope_swept.x0 && envelope_trimmed.y0 > envelope_swept.y0);
+        for node in [&group, &instance] {
+            assert_eq!(visual_bounds(&symbols, node), Some(trimmed));
+            assert_eq!(bounds_in(&symbols, node, moved), Some(moved_trimmed));
+        }
+        for node in [&painted_group, &scaled_instance] {
+            assert!(draws_geometry(&symbols, node));
+            let swept = node.visual_bounds_with(&symbols).unwrap();
+            let trimmed = visual_bounds(&symbols, node).unwrap();
+            assert!(trimmed.x0 > swept.x0 && trimmed.y0 > swept.y0, "{trimmed:?} vs {swept:?}");
+        }
+        assert!(draws_geometry(&symbols, &painted_instance));
+        assert_eq!(visual_bounds(&symbols, &painted_instance), visual_bounds(&symbols, &painted_group));
+        assert!(visual_bounds(&symbols, &clip).unwrap().x0 > clip.visual_bounds_with(&symbols).unwrap().x0);
+        let effected_trimmed = visual_bounds(&symbols, &effected).unwrap();
+        assert!(effected_trimmed.x0 > effected_swept.x0 && effected_trimmed.x0 > trimmed.x0);
+        assert!(drawn_art(&symbols, &n).is_none());
+    });
+}
+
 /// Three strokes, each with three max-detail Roughens (#3578: nearly one effect budget on their
 /// own) before its own Transform effect: their paths keep to one effect budget together, not one
 /// each.

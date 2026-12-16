@@ -40,7 +40,8 @@ use kurbo::{Affine, Rect, Vec2};
 use serde::Serialize;
 use vectorcraft_color::cms::{self, ProfileKind};
 use vectorcraft_doc::marks::PrinterMarks;
-use vectorcraft_doc::overprint::{DiscardWhite, OverprintBlack, clear_overprints, darken_overprints};
+use vectorcraft_doc::overprint::{DiscardWhite, OverprintBlack, clear_appearance_overprints, clear_overprints, darken_overprints};
+use vectorcraft_doc::symbol_overrides::repaints;
 use vectorcraft_doc::{ColorMode, Document, Node, NodeKind};
 
 pub use layout::{MAX_COPIES_PER_SHEET, MAX_TILES, TileGrid};
@@ -311,14 +312,6 @@ fn inline_symbols(doc: &Document) -> HashSet<String> {
     out
 }
 
-/// Does symbol instance `n` repaint its symbol's art: with its own fill or stroke changes, or with
-/// its fill's stain?
-fn repaints(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::SymbolInstance { .. })
-        && (n.extras().symbol_overrides.iter().any(|o| o.fill.is_some() || o.stroke.is_some())
-            || vectorcraft_doc::symbol_overrides::stain(n).is_some())
-}
-
 /// Does `n`'s subtree hold a repainting instance ([`repaints`]) or an instance of one of the
 /// symbols `holders`?
 fn holds_repaint(n: &Node, holders: &HashSet<String>) -> bool {
@@ -419,8 +412,8 @@ impl Placing {
 }
 
 /// Overprinting fills and strokes in composite output: discarded (they knock out) or simulated
-/// (drawn with Darken, as Overprint Preview shows them), after which nothing overprints any
-/// more; or preserved. Separations always honour them.
+/// (drawn with Darken, as Overprint Preview shows them), or preserved. Simulation keeps the
+/// character flags for text rendering. Separations always honour them.
 fn composite_overprints(doc: &mut Document, set: &PrintSettings) {
     let how = set.advanced.overprints;
     if set.output.mode == OutputMode::Separations || how == PrintOverprints::Preserve {
@@ -432,8 +425,10 @@ fn composite_overprints(doc: &mut Document, set: &PrintSettings) {
     for n in nodes {
         if how == PrintOverprints::Simulate {
             darken_overprints(n, &discard_white, &doc.images);
+            clear_appearance_overprints(n);
+        } else {
+            clear_overprints(n);
         }
-        clear_overprints(n);
     }
 }
 
@@ -794,7 +789,15 @@ fn upright(mut s: PlannedSheet) -> PlannedSheet {
 
 /// Print `doc` to a PDF as `opts` say.
 pub fn print(doc: &Document, opts: &PrintOptions) -> Result<PrintReport, PdfError> {
-    craft::pdf::write::guard(|| leaving_out_undecodable(doc, |left_out| print_inner(doc, opts, left_out)))
+    use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
+
+    let (report, fallback) =
+        with_lobe_fallback(|| craft::pdf::write::guard(|| leaving_out_undecodable(doc, |left_out| print_inner(doc, opts, left_out))));
+    let mut report = report?;
+    if fallback {
+        report.warnings.push(STROKE_OUTLINE_LOBES.into());
+    }
+    Ok(report)
 }
 
 fn print_inner(doc: &Document, opts: &PrintOptions, left_out: &mut HashSet<String>) -> Result<PrintReport, PdfError> {
@@ -816,8 +819,8 @@ fn print_inner(doc: &Document, opts: &PrintOptions, left_out: &mut HashSet<Strin
         ex.out = w.out.clone();
         // Composite output keeps overprints as the Advanced option says (plates darken them).
         ex.overprint = !separations && pdf.advanced.overprint == Overprint::Preserve;
-        // A plate's overprinting characters darken, as its fills and strokes do.
-        ex.darken_overprints = separations;
+        // Draw overprinting characters with the same blend as their appearance rows.
+        ex.darken_overprints = separations || opts.settings.advanced.overprints == PrintOverprints::Simulate;
         ex.left_out = left_out.clone();
     }
     for &i in &plan.order {
