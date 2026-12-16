@@ -250,16 +250,21 @@ fn on_object(cx: &ToolContext, id: NodeId, p: Point) -> bool {
         keep.insert(c.id);
     });
     keep.extend(ancestry);
+    let hit_options = cx.hit_options();
     // The art as painted, whatever the view, the layers' Preview and the path-only selection
-    // preferences. A compound shape is tested without the selection tolerance, so a point inside a
-    // cutout narrower than the tolerance stays off the object.
+    // preferences. A compound shape is tested without the selection tolerance, and without the
+    // isolation scope when that scope is the compound shape or one of its members, so a point inside
+    // a cutout stays off the object even when the cutout is narrower than the tolerance or the
+    // compound shape is isolated.
+    let edits_compound = |s: &NodeId| n.is_compound_shape() && (*s == n.id || n.children().is_some_and(|c| c.iter().any(|c| c.id == *s)));
     let opt = HitOptions {
         outline: false,
         path_only: false,
         type_path_only: false,
         ignore_layer_preview: true,
         tol: if n.is_compound_shape() { 0.0 } else { cx.pick_tol() },
-        ..cx.hit_options()
+        scope: hit_options.scope.filter(|s| !edits_compound(s)),
+        ..hit_options
     };
     hit_test_visible_skipping(cx.doc, p, opt, &|n| !keep.contains(&n)).is_some_and(|h| h.leaf == id || h.ancestry.contains(&id))
 }
@@ -887,6 +892,40 @@ mod tests {
             tool.pointer(&cx, &ev(PointerKind::Move, x, 150.0));
             assert!(!tool.claims_key(&cx, ToolKey::Escape), "the cutout ends the line within the tolerance of its edges");
         }
+    }
+
+    #[test]
+    fn freeform_line_ends_inside_a_cutout_of_an_isolated_compound_shape() {
+        vectorcraft_doc::hit::set_drawn_art(vectorcraft_effects::preview::drawn_art);
+        let (doc, selection) = compound_shape_with_cutout(FreeformMode::Lines, 20.0);
+        let defaults = paint();
+        let mut cx = cx(&doc, &selection, &defaults);
+        cx.isolation = Some(selection.objects[0]);
+        cx.freeform_point = Some(0);
+        let mut tool = GradientTool::default();
+        assert!(click(&mut tool, &cx, 120.0, 120.0).is_empty());
+        tool.pointer(&cx, &ev(PointerKind::Move, 170.0, 150.0));
+        assert!(tool.claims_key(&cx, ToolKey::Escape), "the painted area keeps the line open");
+        tool.pointer(&cx, &ev(PointerKind::Move, 150.0, 150.0));
+        assert!(!tool.claims_key(&cx, ToolKey::Escape), "the cutout ends the line");
+    }
+
+    #[test]
+    fn freeform_line_ends_inside_a_cutout_when_a_compound_member_is_isolated() {
+        vectorcraft_doc::hit::set_drawn_art(vectorcraft_effects::preview::drawn_art);
+        let (doc, selection) = compound_shape_with_cutout(FreeformMode::Lines, 20.0);
+        let member = doc.node(selection.objects[0]).and_then(|n| n.children()).and_then(|c| c.first()).map(|c| c.id);
+        assert!(member.is_some());
+        let defaults = paint();
+        let mut cx = cx(&doc, &selection, &defaults);
+        cx.isolation = member;
+        cx.freeform_point = Some(0);
+        let mut tool = GradientTool::default();
+        assert!(click(&mut tool, &cx, 120.0, 120.0).is_empty());
+        tool.pointer(&cx, &ev(PointerKind::Move, 170.0, 150.0));
+        assert!(tool.claims_key(&cx, ToolKey::Escape), "the painted area keeps the line open");
+        tool.pointer(&cx, &ev(PointerKind::Move, 150.0, 150.0));
+        assert!(!tool.claims_key(&cx, ToolKey::Escape), "the cutout ends the line");
     }
 
     /// Frame points use the selected paint geometry for removal and restore selection on return.
