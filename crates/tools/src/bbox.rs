@@ -135,8 +135,8 @@ pub(crate) fn rotate_for_drag_ticked(center: Point, from: Point, to: Point, snap
     }
     match ticks.turn(deg, (to - center).hypot()) {
         Some(tick) => {
-            let r = -tick.to_radians();
-            (Affine::translate(center.to_vec2()) * Affine::rotate(r) * Affine::translate(-center.to_vec2()), tick + 0.0)
+            let a = (0.0 - tick).to_radians();
+            (Affine::translate(center.to_vec2()) * Affine::rotate(a) * Affine::translate(-center.to_vec2()), -a.to_degrees())
         }
         None => (a, deg),
     }

@@ -13452,7 +13452,9 @@ Guides change where a snapped point lands:
   of that circle's point at a tick's angle takes the tick's angle, so a drag can land on 30° or any other multiple
   of 5°, as a pie widget drag measures on its outline. With the Rotate tool, a pointer that Smart Guides, Snap to
   Grid or Snap to Pixel already pulled keeps that place and shows no ticks. Shift still turns in 45° steps. Off, a
-  rotation drag shows no ticks and does not snap to them. A value that is not a boolean is refused.
+  rotation drag shows no ticks and does not snap to them. A value other than `true` or `false` (a boolean or that
+  string) is refused. With the Selection tool, Cmd/Ctrl pressed during the drag turns the snapping off as it does
+  for a scale.
 - `snapToLastLocation` (Snap to Last Location, off by default): with Smart Guides on, a selection moved by dragging
   (Selection, Group Selection or Direct Selection tool / `pointer_gesture` with `selection`, Shift too) goes back to
   where the move began while the move is no longer than `snappingTolerance`, labeled "last location"; farther, it

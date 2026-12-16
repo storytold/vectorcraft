@@ -1987,7 +1987,8 @@ impl Tool for SelectionTool {
                 self.last_backquote = ev.backquote;
                 self.last_box_pos = Some(p);
                 self.last_box_alt = m.alt;
-                let (a, deg) = rotate_for_drag_ticked(center, start, p, m.shift, TickSnap::rotation(cx));
+                let ticks = if self.cmd.suspends_snapping(m) { TickSnap::NONE } else { TickSnap::rotation(cx) };
+                let (a, deg) = rotate_for_drag_ticked(center, start, p, m.shift, ticks);
                 self.measure = cx.transform_tools_guides.then(|| (p, format!("{:.1}°", -deg)));
                 self.guides = rotation_ticks(cx, center, start, p);
                 let edges = self.rotation_edges.as_mut().filter(|_| !ev.backquote).and_then(|edges| edges.overlays(cx, a, m.alt));

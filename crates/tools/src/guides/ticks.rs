@@ -40,16 +40,20 @@ pub(crate) fn nearest(deg: f64) -> f64 {
 }
 
 /// The ticks around `center`, from 0° on: the one for angle `deg` lies just outside `point_at(deg)`
-/// on the ray from `center` through it. An angle whose point is the center gets no tick.
+/// on the ray from `center` through it. An angle whose point is at or too near the center, or
+/// whose point is not finite, gets no tick.
 pub(crate) fn ticks(cx: &ToolContext, center: Point, point_at: impl Fn(f64) -> Point) -> Vec<Overlay> {
     (0..360)
         .step_by(TICK_DEG as usize)
         .filter_map(|deg| {
             let out = point_at(f64::from(deg)) - center;
             let len = out.hypot();
+            if !len.is_finite() || len <= 1e-9 {
+                return None;
+            }
             let at = |px: f64| center + out * (1.0 + cx.tol(px) / len);
             let (a, b) = (at(TICK_GAP_PX), at(TICK_GAP_PX + tick_length(deg)));
-            (len > 1e-9 && len.is_finite()).then_some(Overlay::Line { a, b, color: cx.smart_guide_color, dashed: false })
+            Some(Overlay::Line { a, b, color: cx.smart_guide_color, dashed: false })
         })
         .collect()
 }
@@ -94,9 +98,10 @@ impl TickSnap {
 
 /// While [`rotation_ticks_on`], the ticks of a rotation drag about `center` that began at `from`
 /// and is at `to`: around the circle about `center` through `to` (at least [`MIN_RADIUS_PX`] on
-/// screen), each tick at its turn from the direction of `from`. Empty otherwise.
+/// screen), each tick at its turn from the direction of `from`. Empty when the ticks are off or
+/// any of the three points has a non-finite coordinate.
 pub(crate) fn rotation_ticks(cx: &ToolContext, center: Point, from: Point, to: Point) -> Vec<Overlay> {
-    if !rotation_ticks_on(cx) {
+    if !rotation_ticks_on(cx) || ![center.x, center.y, from.x, from.y, to.x, to.y].into_iter().all(f64::is_finite) {
         return vec![];
     }
     let radius = (to - center).hypot().max(TickSnap::rotation(cx).min_radius);

@@ -1337,7 +1337,7 @@ fn snap_to_last_location_puts_a_dragged_square_back() {
 }
 
 /// Smart Guides › Angle Ticks While Rotating (off by default, #12272) reaches the tools' context,
-/// which their rotation drags read. A value that is not a boolean is refused.
+/// which their rotation drags read. A value other than `true` or `false` is refused.
 #[test]
 fn angle_ticks_while_rotating_reach_the_tools() {
     let mut s = new_doc();

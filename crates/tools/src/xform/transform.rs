@@ -642,10 +642,10 @@ impl Tool for TransformTool {
             o.extend(target_overlays(r, cx.tol(8.0)));
         }
         o.extend(self.hover.iter().cloned());
-        // Show the rotation ticks only when the last drag event enabled tick snapping.
+        // Show the ring while the last drag event let the angle ticks pull the turn: Smart Guides
+        // and the preference were on, and no point, pixel or grid snap pulled the pointer.
         if let (Some(d), TransformKind::Rotate) = (self.drag, self.kind)
             && d.transforming()
-            && self.measure.is_some()
             && d.ticks != TickSnap::NONE
         {
             o.extend(rotation_ticks(cx, d.origin, d.pick, d.pointer));
@@ -862,8 +862,10 @@ mod tests {
         let to = pivot + Vec2::from_angle(deg.to_radians()) * 100.0;
         let a = t.pointer(cx, &ev(PointerKind::Drag, to.x, to.y).with_mods(mods));
         assert_eq!(a[0], Action::Begin("Rotate".into()));
+        assert!((matrix(&a[1]) * pivot).distance(pivot) < 1e-9);
         let ticks = tick_count(&t.overlays(cx), cx);
         let up = t.pointer(cx, &ev(PointerKind::Up, to.x, to.y).with_mods(mods));
+        assert_eq!(tick_count(&t.overlays(cx), cx), 0);
         (turn_of(&a[1]), ticks, up)
     }
 
@@ -922,6 +924,47 @@ mod tests {
             let up = t.pointer(&on, &ev(PointerKind::Up, to.x, to.y));
             assert!((turn_of(&up[0]) - 31.0).abs() < 1e-9, "{to:?}: {up:?}");
         }
+    }
+
+    /// Snap to Grid sets the pointer's angle when rotating a selected ruler guide and hides the
+    /// angle ticks, even when the grid point is close enough to an angle tick to snap to it.
+    #[test]
+    fn a_rotate_drag_uses_the_grid_with_angle_ticks_on() {
+        let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+        d.grid.spacing = 5.0;
+        d.grid.subdivisions = 1;
+        let g = d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 100.0));
+        let mut s = Selection::default();
+        s.guides.push(g);
+        let p = paint();
+        let on = ToolContext { snap_to_grid: true, rotation_angle_ticks: true, ..cx(&d, &s, &p) };
+        let (turn, ticks, _) = turn_guide(&on, 31.0, false);
+        let grid_turn = (Point::new(185.0, 300.0) - Point::new(100.0, 250.0)).atan2().to_degrees();
+        assert!((turn - grid_turn).abs() < 1e-9, "{turn}");
+        assert_eq!(ticks, 0);
+    }
+
+    /// A rotation of direct-selected anchors uses the same tick snap in the drag and release
+    /// previews.
+    #[test]
+    fn a_rotate_drag_keeps_the_snapped_turn_on_release_for_selected_anchors() {
+        let (d, id) = doc_with_rect();
+        let mut s = Selection::default();
+        s.add(id);
+        s.anchors.insert(id, [(0, 0), (0, 1)].into());
+        let p = paint();
+        let on = ToolContext { rotation_angle_ticks: true, ..cx(&d, &s, &p) };
+        let mut t = TransformTool::new(TransformKind::Rotate);
+        let pivot = t.reference_point(&on).unwrap();
+        let from = pivot + Vec2::new(100.0, 0.0);
+        let to = pivot + Vec2::from_angle(31f64.to_radians()) * 100.0;
+        assert!(t.pointer(&on, &ev(PointerKind::Down, from.x, from.y)).is_empty());
+        let drag = t.pointer(&on, &ev(PointerKind::Drag, to.x, to.y));
+        assert_eq!(drag[0], Action::Begin("Rotate".into()));
+        assert!((turn_of(&drag[1]) - 30.0).abs() < 1e-9, "{drag:?}");
+        let up = t.pointer(&on, &ev(PointerKind::Up, to.x, to.y));
+        assert!(matches!(up.as_slice(), [Action::Preview(..), Action::Commit]), "{up:?}");
+        assert!((turn_of(&up[0]) - 30.0).abs() < 1e-9, "{up:?}");
     }
 
     /// #11385: the Rotate tool turns a single live triangle about the point it was drawn about,
