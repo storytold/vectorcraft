@@ -181,8 +181,9 @@ It returns mapped glyphs with their artboard indices and lists missing
 and unsupported characters separately. Pass a single missing `character` to
 `document.addGlyphArtboard` when mapping by artboard name. To switch from a
 saved sequence, use `artboard.rename` to name each glyph artboard for its
-corresponding character, then save an empty sequence with
-`document.setFontSettings`. The reply from `document.addGlyphArtboard` contains
+corresponding character, then call `document.setFontSettings` with an empty
+sequence and all other saved settings, since omitted settings are cleared.
+The reply from `document.addGlyphArtboard` contains
 the new artboard's zero-based `index`. The command reports an error if no
 placement fits or the document already maps 65,000 glyphs. The limit counts
 mapped glyphs only. The optional boolean `autoSpace` uses the saved font setting
