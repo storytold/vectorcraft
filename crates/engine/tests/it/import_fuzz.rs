@@ -1266,8 +1266,17 @@ proptest! {
         );
         let more = [format!("<< /Length {} >>\nstream\n{map}\nendstream", map.len() + 1).into_bytes(), form.into_bytes()];
         let pdf = handmade_pdf_with("", &format!("<< /Font << {} >> /XObject << /X0 6 0 R >> >>", list.join(" ")), "[0 0 100 100]", &more);
-        let read = catch_quiet(|| vectorcraft_pdf::open_pdf(&pdf, None).ok().map(|o| o.page_widths()));
-        prop_assert!(read.is_ok(), "{fonts:?} {cmap:?}: {read:?}");
+        let read = catch_quiet(|| vectorcraft_pdf::open_pdf(&pdf, None).ok().map(|o| o.page_widths()))
+            .map_err(|e| TestCaseError::fail(format!("{fonts:?} {cmap:?}: panicked: {e}")))?;
+        // Whatever the dictionaries say, only usable widths come out, under either name they give.
+        let unusable: Vec<(char, f32)> = read
+            .iter()
+            .flat_map(|pages| ["Fuzz", "Fuzz-Identity-H"].into_iter().filter_map(|name| pages.widths(name)))
+            .flat_map(|widths| widths.iter())
+            .filter(|(_, w)| !(w.is_finite() && **w > 0.0 && **w < 1e5))
+            .map(|(c, w)| (*c, *w))
+            .collect();
+        prop_assert_eq!(unusable, Vec::<(char, f32)>::new(), "{:?} {:?}", fonts, cmap);
     }
 }
 
@@ -2011,18 +2020,35 @@ const VARIABLE_LIBRARY: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
 </v:sampleDataSets>\n</variableSet>\n</variableSets>\n</svg>\n";
 
 /// `variable.loadLibrary` with `params` on [`merge_session`]'s document, the first three data sets
-/// it read selected in turn and every data set exported; the document then renders and exports.
-fn variable_library(what: &str, params: Value) -> Result<(), TestCaseError> {
+/// it read selected in turn and every data set exported; the document then renders and exports. A
+/// refused library leaves the variables and data sets as they were, and a loaded one leaves the
+/// data sets it names.
+fn load_variable_library(what: &str, params: Value) -> Result<(), TestCaseError> {
+    let mut outcome = None;
     survive(what, || {
         let mut s = merge_session();
-        if let Ok(r) = no_panic(s.execute("variable.loadLibrary", &params)) {
-            for name in r["names"].as_array().into_iter().flatten().take(3) {
-                let _ = no_panic(s.execute("dataset.select", &json!({"name": name})));
-            }
+        let before = s.doc().ok()?.doc.variables.clone();
+        let loaded = no_panic(s.execute("variable.loadLibrary", &params));
+        let after = s.doc().ok()?.doc.variables.clone();
+        let names = loaded.ok().map(|r| r["names"].clone());
+        for name in names.as_ref().and_then(Value::as_array).into_iter().flatten().take(3) {
+            let _ = no_panic(s.execute("dataset.select", &json!({"name": name})));
         }
+        outcome = Some((before, after, names));
         let _ = no_panic(s.execute("dataset.export", &json!({})));
         Some((*s.doc().ok()?.doc).clone())
-    })
+    })?;
+    let Some((before, after, names)) = outcome else {
+        return Err(TestCaseError::fail(format!("{what}: the session has no document")));
+    };
+    match names {
+        Some(names) => {
+            let held: Vec<&str> = after.datasets.iter().map(|d| d.name.as_str()).collect();
+            prop_assert_eq!(json!(held), names, "{}", what);
+        }
+        None => prop_assert_eq!(after, before, "{}: a refused library changed the variables", what),
+    }
+    Ok(())
 }
 
 proptest! {
@@ -2036,12 +2062,12 @@ proptest! {
         "<variableSets><variableSet><variables><variable varName=\"Title\" trait=\"textcontent\"/></variables><sampleDataSets><sampleDataSet dataSetName=\"A\"><Title><p>",
         "<!DOCTYPE svg [<!ENTITY a \"",
     ])) {
-        variable_library("variable library garbage", json!({"xml": format!("{head}{s}")}))?;
+        load_variable_library("variable library garbage", json!({"xml": format!("{head}{s}")}))?;
     }
 
     #[test]
     fn variable_library_bytes_never_panic(bytes in prop::collection::vec(any::<u8>(), 0..300)) {
-        variable_library("variable library bytes", json!({"dataBase64": vectorcraft_format::base64_encode(&bytes)}))?;
+        load_variable_library("variable library bytes", json!({"dataBase64": vectorcraft_format::base64_encode(&bytes)}))?;
     }
 
     /// The library cut short and with characters replaced, then with `nest` elements nested in one
@@ -2054,7 +2080,7 @@ proptest! {
     ) {
         let xml = mutate_text(VARIABLE_LIBRARY, cut, &edits);
         let xml = xml.replacen("<svg>", &format!("<svg>{}", "<a>".repeat(nest)), 1).replacen("</svg>", &format!("{}</svg>", "</a>".repeat(nest)), 1);
-        variable_library("mutated variable library", json!({"xml": xml}))?;
+        load_variable_library("mutated variable library", json!({"xml": xml}))?;
     }
 }
 
@@ -7931,7 +7957,10 @@ proptest! {
         if let Some(cut) = cut {
             bytes.truncate(cut);
         }
-        search_reads("mutated font file", &bytes)?;
+        // Each of the three fonts searched for is reported at most once, in order, and no other.
+        let provided = search_reads("mutated font file", &bytes)?;
+        let in_order: Vec<usize> = (0..3).filter(|i| provided.contains(i)).collect();
+        prop_assert_eq!(provided, in_order);
     }
 }
 
