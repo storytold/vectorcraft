@@ -846,9 +846,9 @@ pub(crate) fn current_paints(app: &VectorcraftApp) -> (Paint, Paint) {
 
 /// What the proxies' fill and stroke and the mixed marks are read from: the document and its
 /// revision, the selection, the Appearance panel's active item, whether the active tool paints with
-/// the proxies' colors, the picked gradient mesh points (picking points changes no revision) and the
-/// defaults for new art. Every proxy, panel and menu reads them several times a frame, so the walks
-/// of the selection are kept while these stay the same.
+/// the proxies' colors, and the defaults for new art. The picked mesh points and selected
+/// characters can change without a document revision. Proxies, panels and menus
+/// read these several times a frame, so they reuse the paints while the inputs match.
 pub(crate) struct PaintInputs {
     uid: u64,
     revision: u64,
@@ -861,6 +861,7 @@ pub(crate) struct PaintInputs {
     /// and the selection settle.
     may_hold_mesh: bool,
     mesh_points: Option<PaintMeshPoints>,
+    characters: Option<(NodeId, usize, usize, bool)>,
     defaults: (Paint, Paint),
 }
 
@@ -879,6 +880,7 @@ impl PaintInputs {
             tool: (s.tool_paints(false), s.tool_paints(true)),
             may_hold_mesh,
             mesh_points: mesh_picks(app, may_hold_mesh),
+            characters: s.proxy_text_selection(),
             defaults: (s.paint.fill.clone(), s.paint.stroke.clone()),
         })
     }
@@ -899,6 +901,7 @@ impl PaintInputs {
             && (!defaults || (self.defaults.0 == s.paint.fill && self.defaults.1 == s.paint.stroke))
             // The revision and selection match, so `may_hold_mesh` still holds.
             && self.mesh_points == mesh_picks(app, self.may_hold_mesh)
+            && self.characters == s.proxy_text_selection()
     }
 }
 
@@ -1890,6 +1893,37 @@ mod tests {
         app.session.select_tool("selection", view).unwrap();
         assert_eq!(current_paints(&app), whole);
         assert_eq!(mixed_paints(&app, &ctx), (false, false));
+    }
+
+    /// Selecting other characters with the Type tool changes no revision, and the proxies and their
+    /// "?" mark show the newly selected characters at once.
+    #[test]
+    fn proxy_paints_follow_the_selected_characters() {
+        let mut app = crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let ctx = crate::testing::ui_context();
+        app.adopt_context(&ctx);
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        let id = app.run("text.create", json!({"x": 10, "y": 100, "text": "Hello"})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        app.run("paint.setFill", json!({"color": "#ffffff"})).unwrap();
+        app.session.select_tool("type", Default::default()).unwrap();
+        let pick = |app: &mut crate::VectorcraftApp, anchor: usize, caret: usize| {
+            app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": anchor, "caret": caret}));
+        };
+        pick(&mut app, 2, 5);
+        app.run("paint.setFill", json!({"color": "#800080"})).unwrap();
+        pick(&mut app, 0, 2);
+        let hex = |app: &crate::VectorcraftApp| current_paints(app).0.color().map(|c| c.to_hex());
+        assert_eq!(hex(&app), Some("#ffffff".into()));
+        assert_eq!(mixed_paints(&app, &ctx), (false, false));
+        pick(&mut app, 2, 5);
+        assert_eq!(hex(&app), Some("#800080".into()), "the purple characters' fill");
+        assert_eq!(mixed_paints(&app, &ctx), (false, false));
+        pick(&mut app, 1, 4);
+        assert_eq!(mixed_paints(&app, &ctx), (true, false), "white and purple characters");
+        pick(&mut app, 3, 3);
+        assert_eq!(hex(&app), Some("#ffffff".into()), "a caret returns to the whole object's first color");
+        assert_eq!(mixed_paints(&app, &ctx), (true, false), "a caret returns to whole-object comparison");
     }
 
     #[test]

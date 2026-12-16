@@ -128,7 +128,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "type.createFont",
         "Create Font…",
         "",
-        "{} opens the font editor for character artboards. The editor previews text and exports TTF, OTF, WOFF, WOFF2, SVG and UFOZ files.",
+        "{} opens Create Font. Import outlines from TTF or OTF into a new drawing. With a drawing open, preview text or export character artboards as TTF, OTF, WOFF, WOFF2, SVG or UFOZ.",
     ),
     ("type.findFont", "Find Font…", "", "{} open the Find Font dialog (engine: text.fonts / text.replaceFont / select.font)"),
     (
