@@ -2,10 +2,10 @@
 //! colour field clipped to the shape (or the stroke's outline), and the SVG reads back looking as
 //! the canvas paints it.
 
-use craft_geom::{Point, Rect, shapes};
+use craft_geom::{Affine, Point, Rect, shapes};
 use vectorcraft_color::freeform::spread_scale;
 use vectorcraft_color::{Color, Freeform, FreeformPoint, Gradient, GradientKind, GradientPaint, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, LineJoin, Node, NodeId, NodeKind, TextObject};
 use vectorcraft_svg::{ExportOptions, ImageMode, export_full, import};
 use vectorcraft_testkit::format::base64_decode;
 use vectorcraft_testkit::raster::{assert_similar, render_artboard};
@@ -111,6 +111,27 @@ fn a_freeform_stroke_is_an_image_clipped_to_the_stroke_outline() {
     assert!(svg.contains("opacity=\"0.8\"") && !svg.contains("linearGradient"), "{svg}");
     let back = import(&svg).unwrap();
     assert_similar(&render_artboard(&d), &render_artboard(&back), 12.0, 0.01);
+}
+
+#[test]
+fn a_stretched_freeform_character_stroke_covers_the_whole_outline() {
+    use craft_svg::tree::draw::resvg;
+    let bounds = |paint| {
+        let style =
+            CharStyle { size: 40.0, fill: Paint::None, stroke: paint, stroke_width: 12.0, stroke_join: LineJoin::Round, ..Default::default() };
+        let mut text = TextObject::point(Point::new(15.0, 95.0), "H", style);
+        text.xf = Affine::scale_non_uniform(3.0, 0.5) * text.xf;
+        let d = doc_with(Node::new(NodeId(0), NodeKind::Text(Box::new(text))));
+        let svg = export_full(&d, &ExportOptions { outline_text: true, ..Default::default() }, None).svg;
+        let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).unwrap();
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(200, 160).unwrap();
+        resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pixmap.as_mut());
+        let painted = |x| (0..pixmap.height()).any(|y| pixmap.pixel(x, y).is_some_and(|pixel| pixel.alpha() > 32));
+        ((0..pixmap.width()).find(|&x| painted(x)).unwrap(), (0..pixmap.width()).rfind(|&x| painted(x)).unwrap())
+    };
+    let solid = bounds(Paint::solid(Color::BLACK));
+    let gradient = bounds(freeform());
+    assert!(solid.0.abs_diff(gradient.0) <= 1 && solid.1.abs_diff(gradient.1) <= 1, "{solid:?} vs {gradient:?}");
 }
 
 #[test]

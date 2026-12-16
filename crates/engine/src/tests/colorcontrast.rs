@@ -870,6 +870,86 @@ fn ancestor_paint_follows_contents(symbol: bool, layer: bool, stroke: bool) {
     assert!(e.contains("art above the selection"), "ancestor paint alone covers the sample: {e}");
 }
 
+#[test]
+fn contrast_below_a_targeted_layer_row_follows_contents() {
+    let mut s = session();
+    s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    let layer = s.active().unwrap().doc.layers[0].id;
+    s.execute("layer.target", &json!({"id": layer.0})).unwrap();
+    s.execute("appearance.addFill", &json!({"id": layer.0})).unwrap();
+    let row = s.active().unwrap().doc.node(layer).unwrap().appearance.items.len() - 1;
+    s.execute("appearance.setItem", &json!({"id": layer.0, "index": row, "color": "#ffffff"})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": row})).unwrap();
+
+    Arc::make_mut(&mut s.active_mut().unwrap().doc).node_mut(layer).unwrap().appearance.set_contents_at(row);
+    let above_contents = s.execute("color.contrast", &json!({"against": "below"}));
+    let reading = above_contents.expect("the measured fill above Contents is not covering itself");
+    assert_eq!(reading["against"], "#000000", "Contents is the background of this row: {reading}");
+    assert!((ratio(&reading) - 21.0).abs() < 0.01, "white over black: {reading}");
+
+    Arc::make_mut(&mut s.active_mut().unwrap().doc).node_mut(layer).unwrap().appearance.set_contents_at(row + 1);
+    let covered = s.execute("color.contrast", &json!({"against": "below"})).unwrap_err().to_string();
+    assert!(covered.contains("art above the selection"), "Contents covers the measured row: {covered}");
+}
+
+#[test]
+fn contrast_below_a_targeted_clipping_layer_row_splits_clip_paint() {
+    let mut s = session();
+    let layer = s.active().unwrap().doc.layers[0].id.0;
+    let child = s.execute("shape.rectangle", &json!({"x": 60, "y": 60, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    let clip = s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    s.execute("layer.clippingMask.toggle", &json!({"id": layer})).unwrap();
+    s.execute("paint.setFill", &json!({"id": child, "color": "#0000ff"})).unwrap();
+    s.execute("paint.setFill", &json!({"id": clip, "color": "#0000ff"})).unwrap();
+    s.execute("paint.setStroke", &json!({"id": clip, "color": "#000000"})).unwrap();
+    s.execute("stroke.set", &json!({"id": clip, "weight": 140})).unwrap();
+    s.execute("layer.target", &json!({"id": layer})).unwrap();
+    s.execute("appearance.addFill", &json!({"id": layer})).unwrap();
+    s.execute("appearance.setItem", &json!({"id": layer, "index": 0, "color": "#ffffff"})).unwrap();
+    s.execute("appearance.moveItem", &json!({"id": layer, "from": "contents", "to": 0})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+
+    let covered = s.execute("color.contrast", &json!({"against": "below"})).expect_err("the clipping stroke covers the targeted layer row");
+    assert!(covered.to_string().contains("art above the selection"), "a clipping stroke draws above the row: {covered}");
+
+    s.execute("paint.setStroke", &json!({"id": clip, "none": true})).unwrap();
+    s.execute("appearance.moveItem", &json!({"id": layer, "from": "contents", "to": 1})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    let reading = s.execute("color.contrast", &json!({"against": "below"})).expect("the clipping fill is behind the targeted layer row");
+    assert_eq!(reading["against"], "#0000ff", "a clipping fill draws below even the rows beneath Contents: {reading}");
+
+    s.execute("paint.setFill", &json!({"id": child, "color": "#ff0000"})).unwrap();
+    s.execute("layer.target", &json!({"id": layer})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    assert!(s.proxy_mixed().0, "the selected children have different fills");
+    let mixed_children = s.execute("color.contrast", &json!({"against": "below"})).expect("the targeted layer row supplies its own fill");
+    assert_eq!(mixed_children, reading, "a mixed selection does not replace the targeted layer row's paint: {mixed_children}");
+}
+
+#[test]
+fn contrast_below_a_targeted_layer_row_with_no_selected_objects() {
+    let mut s = session();
+    let layer = s.active().unwrap().doc.layers[0].id.0;
+    let child = s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"id": child, "color": "#000000"})).unwrap();
+    s.execute("layer.setProps", &json!({"id": child, "locked": true})).unwrap();
+    let no_target = s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap_err();
+    assert!(no_target.to_string().contains("nothing selected"));
+    s.execute("layer.target", &json!({"id": layer})).unwrap();
+    assert!(s.active().unwrap().selection.objects.is_empty());
+    s.execute("appearance.addFill", &json!({"id": layer})).unwrap();
+    s.execute("appearance.setItem", &json!({"id": layer, "index": 0, "color": "#ffffff"})).unwrap();
+    s.execute("appearance.moveItem", &json!({"id": layer, "from": "contents", "to": 0})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+
+    let reading = s.execute("color.contrast", &json!({"against": "below", "color": null})).unwrap();
+    assert_eq!(reading["against"], "#000000", "the locked art contributes to the background: {reading}");
+    assert!((ratio(&reading) - 21.0).abs() < 0.01, "the layer row supplies the white foreground: {reading}");
+    let explicit = s.execute("color.contrast", &json!({"against": "below", "color": "#ffffff"})).unwrap_err();
+    assert!(explicit.to_string().contains("nothing selected"), "explicit color uses selected artwork: {explicit}");
+}
+
 /// A selected framed image is absent from coverage and background reads, while a visible image
 /// above another selected object still blocks the measurement.
 #[test]
