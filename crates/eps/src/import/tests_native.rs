@@ -5915,6 +5915,49 @@ fn a_smaller_copy_of_a_word_where_a_later_frame_s_starts_is_another_copy() {
     assert!(r.warnings.iter().any(|w| crate::is_loss(w) && w.contains("no text object in the layers")), "{:?}", r.warnings);
 }
 
+/// A later frame's line that the page paints for its fill in one piece of type and for its stroke
+/// in two ("TWO", then " SIX" where it ends) is the frame's type: each word's copies start to draw
+/// at one place, so nothing is noted as left out.
+#[test]
+fn a_later_frame_s_line_painted_in_pieces_cut_differently_is_its_type() {
+    // The frames of `threaded_area_type_takes_the_pages_type_in_its_later_frames`, the second wide
+    // enough for "TWO SIX" on one line.
+    let frame = |rect: (f64, f64, f64, f64)| {
+        format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {} ] >> /2 << /0 1 >> >> >>", canvas_rect(rect.0, rect.1, rect.2, rect.3))
+    };
+    let frames = [frame((10.0, 60.0, 45.0, 80.0)), frame((55.0, 60.0, 200.0, 80.0))];
+    let doc =
+        document_of(&frames, &[story("ONE\\rTWO SIX\\r", &[0, 1], "/0 0", "/0 0 /1 14.0")]).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
+    let art = native_with_text(&layer("Art", true, &(frame_object(0, 0) + &frame_object(0, 1))), &doc);
+    let page = "0 0 0 1 setcmykcolor /SourceSans3-Regular findfont 14 scalefont setfont 10 66 moveto (ONE) show \
+                55 66 moveto (TWO SIX) show 1 0 0 0 setcmykcolor 55 66 moveto (TWO) show ( SIX) show";
+    let r = import(&eps(page, &art)).unwrap();
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    assert_eq!(threaded_frames_text(&r.document, 0), ["ONE\n", "TWO SIX"]);
+    assert!(!r.warnings.iter().any(|w| crate::is_loss(w)), "{:?}", r.warnings);
+}
+
+/// "TWO" after other words in two pieces of type that start where a later frame's line does ("A
+/// TWO", "LONG TWO") draws at two places: the frame shows it once, so one is noted as left out.
+#[test]
+fn a_word_after_others_in_pieces_that_start_together_is_two_copies_in_a_later_frame() {
+    let frame = |rect: (f64, f64, f64, f64)| {
+        format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {} ] >> /2 << /0 1 >> >> >>", canvas_rect(rect.0, rect.1, rect.2, rect.3))
+    };
+    let frames = [frame((10.0, 60.0, 45.0, 80.0)), frame((55.0, 60.0, 200.0, 80.0))];
+    let doc = document_of(&frames, &[story("ONE\\rA LONG TWO\\r", &[0, 1], "/0 0", "/0 0 /1 14.0")]).replacen(
+        "/0 (Helvetica)",
+        "/0 (SourceSans3-Regular)",
+        1,
+    );
+    let art = native_with_text(&layer("Art", true, &(frame_object(0, 0) + &frame_object(0, 1))), &doc);
+    let page = "0 0 0 1 setcmykcolor /SourceSans3-Regular findfont 14 scalefont setfont 10 66 moveto (ONE) show \
+                55 66 moveto (A TWO) show 55 66 moveto (LONG TWO) show";
+    let r = import(&eps(page, &art)).unwrap();
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| crate::is_loss(w) && w.contains("no text object in the layers")), "{:?}", r.warnings);
+}
+
 /// A later frame of a thread showing two lines that the page paints in two passes, every line for
 /// the fill and then every line for the stroke, is the page's type: each line's copies take its
 /// words once, and nothing is noted as left out.
