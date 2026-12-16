@@ -41,7 +41,7 @@ pub use save::{
     SAVE_CANCELED, ask_format_options, ask_pdf_options, cancel_saves, hide_saves, remember_active_artboard, remember_view, save, save_pdf,
 };
 pub(crate) use save::{
-    ask_format_options_with, clear_notes_left, export_path, is_web, notes_of, recheck_host_name, report_saved, save_pdf_with,
+    ask_format_options_with, clear_notes_left, export_path, is_web, notes_of, prepend_save_note, recheck_host_name, report_saved, save_pdf_with,
     save_under_host_suggestion, show_with_notes, target_path, write_named, write_named_over, write_reporting, write_to,
 };
 #[cfg(test)]

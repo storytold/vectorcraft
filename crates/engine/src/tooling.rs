@@ -2281,6 +2281,7 @@ impl Session {
                             crate::deselect_hidden(&menu, &st.doc, &mut st.selection);
                             st.restore_isolation(isolation, &undone, isolation_changes);
                             crate::cmd::globaledit::follow_history(st);
+                            st.take_freed_svg_source_targets(undone.peek_next_id());
                         }
                         self.sync_front_profiles();
                         crate::cmd::compositefonts::sync(self);
@@ -2486,7 +2487,9 @@ impl Session {
             (vec![], None)
         };
         if let Ok(st) = self.doc_mut() {
+            let previous_next_id = st.doc.peek_next_id();
             st.doc = snapshot;
+            st.take_freed_svg_source_targets(previous_next_id);
             st.selection = selection;
             // A measured preview that removed the isolated object leaves isolation mode as it was.
             st.isolation = isolation;

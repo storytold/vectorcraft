@@ -72,6 +72,7 @@ impl VectorcraftApp {
         let uids: Vec<u64> = docs.iter().map(|d| d.uid).collect();
         if documents_changed {
             self.ui.image_trace_panel.retain_open_drawings(&uids);
+            self.ui.svg_source_editor.retain_documents(docs);
         }
         if let Some(ctx) = &self.ui_ctx {
             for closed in self.view_uids.iter().filter(|u| !uids.contains(u)) {

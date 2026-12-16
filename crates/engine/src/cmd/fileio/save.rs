@@ -826,7 +826,7 @@ fn named_artboards_exist(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Re
     if n == 0 {
         return Ok(());
     }
-    // The encoders refuse a value of the wrong type themselves, each with its own label.
+    // The writer's option reader reports type errors with the format's label.
     let Ok(mut picked) = super::encode::options::<ArtboardPick>(&written_as(cmd, f, p), p) else {
         return Ok(());
     };
@@ -907,20 +907,26 @@ fn ai_pdf_params(p: &Value, editing: bool) -> Value {
     params
 }
 
-/// [`encode_ai`] of a `.ai` file with or without PDF content, carrying the native document and
-/// the editing copy for other apps when `editing` is true, and neither otherwise.
-fn encode_ai_pages(cmd: &str, f: &Format, doc: &Document, p: &Value, editing: bool) -> Result<Encoded> {
-    let params = ai_pdf_params(p, editing);
-    let pdf_compatible = bool_or(&params, "pdfCompatible", true);
+fn ai_page_options(cmd: &str, f: &Format, doc: &Document, params: &Value) -> Result<(vectorcraft_format::SaveOptions, AiEditingData)> {
+    let pdf_compatible = bool_or(params, "pdfCompatible", true);
     let f = &if pdf_compatible { *f } else { without_pdf(f) };
-    let native_options = super::native::ai_options(cmd, f, doc, &params)?;
+    let native_options = super::native::ai_options(cmd, f, doc, params)?;
     if !pdf_compatible {
-        let picked: ArtboardPick = super::encode::options(f, &params)?;
+        let picked: ArtboardPick = super::encode::options(f, params)?;
         let picked = picked.resolve(doc.artboards.len()).map_err(|e| bad(cmd, e))?;
         if picked.is_some_and(|v| !v.into_iter().eq(0..doc.artboards.len())) {
             return Err(bad(cmd, "pdfCompatible: false needs every artboard to keep the editable artwork"));
         }
     }
+    Ok((native_options, super::encode::options(f, params)?))
+}
+
+/// [`encode_ai`] of a `.ai` file with or without PDF content, carrying the native document and
+/// the editing copy for other apps when `editing` is true, and neither otherwise.
+fn encode_ai_pages(cmd: &str, f: &Format, doc: &Document, p: &Value, editing: bool) -> Result<Encoded> {
+    let params = ai_pdf_params(p, editing);
+    let pdf_compatible = bool_or(&params, "pdfCompatible", true);
+    let (native_options, other_apps) = ai_page_options(cmd, f, doc, &params)?;
     let edited = doc.without_edit_modes();
     // Resolve placed files only for the drawn pages. Missing files become preview images there;
     // the native attachment keeps the original placed objects and their relinkable metadata.
@@ -931,7 +937,6 @@ fn encode_ai_pages(cmd: &str, f: &Format, doc: &Document, p: &Value, editing: bo
     };
     let _reads = pages.use_prepared_placed_reads();
     let native = || super::native::ai_native(cmd, doc, &native_options);
-    let other_apps: AiEditingData = super::encode::options(f, &params)?;
     let carries_editing = std::cell::Cell::new(false);
     let private = || {
         if !other_apps.editing_data.unwrap_or(true) {
@@ -997,6 +1002,8 @@ fn job_for_stamped(s: &Session, st: &DocState, plan: SavePlan, stamped: Option<i
     let params = Value::Object(params);
     // Other formats are checked below, with the options the encoder reads.
     if is_svg(plan.format) {
+        let (_, boards, _) = super::svg::plan(&own, &params).map_err(|e| bad(cmd, e))?;
+        check_single_save_file(cmd, boards.len())?;
         super::check_linked_images(cmd, plan.format.id, st, &own, &params)?;
     }
     // The file the document is saved as (else its own) titles it if New's name is all it has.
@@ -1024,6 +1031,11 @@ fn job_for_stamped(s: &Session, st: &DocState, plan: SavePlan, stamped: Option<i
     }
     let boards = separate_boards(cmd, plan.format, &doc, &params)?;
     let mut params = super::pdf::expand_preset(s, cmd, &params)?.into_owned();
+    match plan.format.id {
+        "pdf" => super::pdf::check_save_options(cmd, &doc, &params)?,
+        "eps" => super::eps::check_save_options(&doc, &params).map_err(|e| named_for_save(cmd, e))?,
+        _ => {}
+    }
     let recording_options = params.clone();
     let legacy = super::legacy_ai::wanted(cmd, plan.format, &params)?;
     if matches!(plan.format.id, "ai" | "ait") {
@@ -1046,6 +1058,11 @@ fn job_for_stamped(s: &Session, st: &DocState, plan: SavePlan, stamped: Option<i
         }
         _ => std::borrow::Cow::Borrowed(&params),
     };
+    if legacy {
+        super::legacy_ai::check_save_options(cmd, plan.format, &doc, &checked).map_err(|e| named_for_save(cmd, e))?;
+    } else if matches!(plan.format.id, "ai" | "ait") {
+        check_ai_save_options(cmd, plan.format, &doc, &checked)?;
+    }
     super::check_linked_scripts(cmd, plan.format.id, st, &checked)?;
     super::access::check_native_images(cmd, plan.format.id, &st.doc, crate::cmd::links::LinkBase::of(st), &checked)?;
     let redact_paths = !plan.path_given;
@@ -1063,6 +1080,23 @@ fn job_for_stamped(s: &Session, st: &DocState, plan: SavePlan, stamped: Option<i
         boards,
         redact_paths,
     })
+}
+
+fn check_ai_save_options(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<()> {
+    let pdf = ai_pdf_params(p, true);
+    ai_page_options(cmd, f, doc, &pdf).map_err(|e| named_for_save(cmd, e))?;
+    super::pdf::check_page_options(cmd, doc, &pdf)
+}
+
+fn check_single_save_file(cmd: &str, count: usize) -> Result<()> {
+    if count == 1 { Ok(()) } else { Err(bad(cmd, "Save writes one artboard: name one, or export several with document.export")) }
+}
+
+impl SavePlan {
+    /// Check that a save job can be prepared before a frontend applies pending document edits.
+    pub fn validate(&self, s: &Session) -> Result<()> {
+        job_for(s, s.doc()?, self.clone()).map(drop)
+    }
 }
 
 impl SaveJob {
@@ -1159,8 +1193,8 @@ impl SaveJob {
         // Artboards and two or more artboards the central file at the path and a file per
         // artboard beside it.
         let per_artboard = f.id == "eps" || (f.id == "ai" && super::legacy_ai::wanted(cmd, f, &self.params)?);
-        if enc.files.len() != 1 && !per_artboard {
-            return Err(bad(cmd, "Save writes one artboard: name one, or export several with document.export"));
+        if !per_artboard {
+            check_single_save_file(cmd, enc.files.len())?;
         }
         Ok(enc)
     }
