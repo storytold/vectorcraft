@@ -48,7 +48,7 @@ pub(crate) use envelope::TYPE_DRAWN as ENVELOPE_TYPE_DRAWN;
 pub(crate) use envelope::{GridPoint as EnvelopeGridPoint, PLUGIN as DEFORM_PLUGIN, outline as envelope_outline, upright as envelope_upright};
 pub(crate) use envelope::{MAX_ANY as ENVELOPE_MAX_ANY, MAX_SOLID as ENVELOPE_MAX_SOLID};
 pub(crate) use envelope::{MAX_CHECKED, MAX_DASH_CHECKS};
-pub(crate) use envelope::{WARPED_TYPE_DRAWN, WarpedType};
+pub(crate) use envelope::{TypedSettled, WARPED_TYPE_DRAWN, WarpedType};
 #[cfg(test)]
 pub(crate) use frames::TEXT_FRAME_SCANS;
 pub(crate) use frames::text_frames;
@@ -66,8 +66,8 @@ pub(crate) use read::{
     parsed_type_color, read_over_page, read_parsed_style, read_program, read_style_list, slot_frame, slot_of, symbol_art_member,
 };
 pub use read::{
-    BindingRef, Brushes, PaletteSwatches, PlacedEps, PlacedPage, Structure, Symbols, active_artboard, artboards, bindings_note, brushes,
-    graphic_styles, palette, read_beside, read_in, symbols, variables,
+    BindingRef, Brushes, GraphicStyles, PaletteSwatches, PlacedEps, PlacedPage, STYLES_UNREAD, Structure, Symbols, active_artboard, artboards,
+    bindings_note, brushes, graphic_styles, palette, read_beside, read_in, symbols, variables,
 };
 #[cfg(test)]
 pub(crate) use style::ART_STYLE_PARSES;

@@ -405,7 +405,7 @@ Method:
    removeWord / dictionary; for this document only, text.spelling.ignoreAll.
 4. Prefer those commands over inventing replacements. screenshot if the layout may reflow.
 
-Desktop-only Auto Spell Check is edit.autoSpellCheck (ui: true); use --connect for the underlines.",
+Desktop-only Auto Spell Check is edit.autoSpellCheck (ui: true); the underlines need the open window.",
     },
     PromptDef {
         name: "variables-bind",

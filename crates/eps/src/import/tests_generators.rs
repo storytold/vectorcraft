@@ -4,9 +4,9 @@
 //! fallback to the preview. No generator's files or prologs are copied: these reproduce the
 //! PostScript constructs only.
 
+use craft_geom::{FillRule, Point, Rect};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{ColorMode, Document, Node, NodeKind};
-use vectorcraft_geom::{FillRule, Point, Rect};
 
 use super::tests::{all, bounds, fill, near, objects, read, stroke};
 use crate::import::{Imported, import};
@@ -861,6 +861,11 @@ fn probing_operators_answer() {
         "/n 0 def 0 0 moveto 10 0 lineto { pop pop /n n 1 add def } { pop pop /n n 2 add def } { 6 { pop } repeat } {} pathforall n 3 eq",
     );
     super::tests::check("1 0 0 setrgbcolor currenthsbcolor 1 eq exch 1 eq and exch 0 eq and");
+    // Green largest: hue (2 + (b - r) / d) / 6 = 5/12; blue largest: (4 + (r - g) / d) / 6 = 9/12;
+    // each with saturation 0.8 and brightness 1. Gray has no hue and no saturation.
+    super::tests::check("0.2 1 0.6 setrgbcolor currenthsbcolor 1 eq exch 0.8 sub abs 1e-6 lt and exch 12 mul 5 sub abs 1e-5 lt and");
+    super::tests::check("0.6 0.2 1 setrgbcolor currenthsbcolor 1 eq exch 0.8 sub abs 1e-6 lt and exch 12 mul 9 sub abs 1e-5 lt and");
+    super::tests::check("0.5 setgray currenthsbcolor 0.5 sub abs 1e-6 lt exch 0 eq and exch 0 eq and");
     super::tests::check("currentcacheparams counttomark 2 eq exch pop exch pop exch pop");
     super::tests::check("cachestatus 7 { pop } repeat true");
     super::tests::check("currentcolorrendering /ColorRenderingType known");
@@ -997,6 +1002,17 @@ fn hostile_patterns_glyphs_and_shadings_end() {
          /Function << /FunctionType 0 /Domain [0 1] /Range [0 1] /Size [99999999] /BitsPerSample 8 /DataSource () >> >> shfill",
     );
     assert!(r.warnings[0].contains("rangecheck in `shfill`: a sampled function"), "{:?}", r.warnings);
+    // A sampled function of two inputs may hold 2^24 samples (4096 × 4096), and no more.
+    let sized = |size: &str| {
+        read(&format!(
+            "0 0 1 1 rectfill << /ShadingType 1 /ColorSpace /DeviceGray \
+             /Function << /FunctionType 0 /Domain [0 1 0 1] /Range [0 1] /Size [{size}] /BitsPerSample 8 /DataSource () >> >> shfill"
+        ))
+    };
+    let r = sized("4096 4096");
+    assert!(!r.warnings.iter().any(|w| w.contains("error")), "{:?}", r.warnings);
+    let r = sized("4096 4097");
+    assert!(r.warnings[0].contains("limitcheck in `shfill`: Size"), "{:?}", r.warnings);
     // Procedures nesting through operators that run them end at the nesting limit.
     for body in ["/f { { f } exec } def f", "/f { true { f } if } def f", "/f { 1 { f } repeat } def f", "/f { { f } stopped } def f"] {
         assert!(import(&super::tests::eps(body)).is_err(), "{body}");

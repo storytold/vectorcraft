@@ -2,8 +2,8 @@
 //! application data; shapes, lines, regions, patterns, text, bitmaps, pixel maps and QuickTime
 //! JPEG images; and pictures that are cut short, damaged or never end.
 
+use craft_geom::{Point, Rect};
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind};
-use vectorcraft_geom::{Point, Rect};
 
 use crate::import_pict;
 

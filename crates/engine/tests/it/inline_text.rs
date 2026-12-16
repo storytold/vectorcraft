@@ -1,9 +1,9 @@
 //! Inline graphics in text drawn on the canvas and written to SVG and PDF: a symbol (a red
 //! circle drawn in code) set inline in a line of type.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, NodeId, NodeKind, TextObject};
-use vectorcraft_geom::Rect;
 use vectorcraft_testkit::fixtures::{self, exec, id_of};
 use vectorcraft_testkit::raster;
 

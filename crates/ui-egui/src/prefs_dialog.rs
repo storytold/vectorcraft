@@ -5,6 +5,7 @@
 
 // PLAN: assumed import paths of the framework items below through the `craft_ui` facade (it re-exports the dialog
 // host, the standard prompt, the colour picker dialog, `Bind`, `SaveKey` and the preferences pattern).
+use craft::automation::{dialogs, protocol::Params};
 use craft::color_ui::ui::ColorPickerDialog;
 use craft::host::{PickRequest, Picked};
 use craft::ui::contract::Bind;
@@ -19,11 +20,14 @@ use crate::VectorcraftApp;
 use crate::file_asks::{self, Owner};
 use crate::i18n::LangExt as _;
 
+mod controls;
 mod descriptions;
 mod model;
+mod placement;
 mod runtime;
 mod script_access;
 
+pub(crate) use placement::section_titles;
 pub use runtime::*;
 
 use model::Live;
@@ -43,11 +47,15 @@ const APP_TITLE_BAR_SHOWN: bool = cfg!(not(any(target_arch = "wasm32", target_os
 pub struct PrefsWindow {
     state: PreferencesState,
     draft: SettingsDraft,
+    /// The automatic thread count read on open and when Automatic Render Threads is turned off.
+    automatic_threads: i64,
+    /// The Render Threads value before Automatic Render Threads was turned off, when the row was unedited; `None` once
+    /// the row is set or read again.
+    render_threads_before_toggle: Option<i64>,
     /// The draft as it was when the window opened or last applied: Apply is enabled while the draft differs.
     opened: SettingsDraft,
-    /// Each row's value as the window last read it from the preferences, the document or the UI state. OK and Apply
-    /// write only the rows whose draft value differs from it ([`Self::edited`]), so a setting changed outside the
-    /// window while it is open keeps its new value.
+    /// Each row's value as the window last read it from the preferences, the document or the UI state. For a group
+    /// with staged edits after an options dialog applies, this can hold just the group's applied fields.
     source: SettingsDraft,
     /// The Units ▸ General value Reset Preferences put in the draft, while it is still the row's value: OK then
     /// leaves the open document's units alone.
@@ -56,17 +64,40 @@ pub struct PrefsWindow {
     /// even when they hold the value they were read with: a reset of a row a command changed while the window is
     /// open, or of Units ▸ General, which shows the document's units, is still written.
     touched: std::collections::BTreeSet<String>,
-    /// The colour picker and the Reset question, drawn in the window's own viewport.
+    /// The dialogs drawn in the window's viewport.
     nested: DialogHost,
+    /// The viewport the window drew in last pass: its own OS window, or the main window where it shows as a layer.
+    viewport: Option<egui::ViewportId>,
     reset_asked: Option<DialogId>,
+    /// The options dialog a row's button opened over the window.
+    options_asked: Option<model::OptionsAsked>,
     /// The draft's text and choice values, which the model's rows borrow (the draft hands out owned values only).
     strings: std::collections::BTreeMap<String, String>,
     /// General › Script File Access: the file access kept with Always, read when the window opens; `None` where the
     /// session keeps none (no settings folder, and the web).
     script_access: Option<script_access::Access>,
+    /// Automation drove the window: a pass that carried injected input showed it. OK then saves no agent setting
+    /// changed in it until the window closes ([`model::Live`]'s `apply`).
+    automated: bool,
+    /// The folder New from Template… and Save as Template… use while `templatesFolder` is empty, read when the window
+    /// opens; `None` where there is no home folder (the web).
+    templates_default: Option<String>,
 }
 
 impl PrefsWindow {
+    /// The id of the options dialog a row opened, while it is open over the window.
+    fn options_id(&self) -> Option<DialogId> {
+        let id = self.options_asked.as_ref()?.id;
+        dialogs::open_ids(&self.nested).contains(&id).then_some(id)
+    }
+
+    /// The open options dialog as `ui.inspect` lists a dialog.
+    fn inspect_options(&self) -> Option<Value> {
+        let id = self.options_id()?.value().to_string();
+        let Value::Array(open) = dialogs::inspect(&self.nested) else { return None };
+        open.into_iter().find(|dialog| dialog["id"] == id.as_str())
+    }
+
     /// Writes `value` at `key`. `Err` for a key that is no preference or a value of another kind than the
     /// preference holds. Choosing another General unit after Reset Preferences makes OK set the document's units
     /// again.
@@ -107,6 +138,9 @@ impl PrefsWindow {
         self.draft.set(key, value);
         self.source.set(key, value);
         self.touched.remove(key);
+        if key == "renderThreads" {
+            self.render_threads_before_toggle = None;
+        }
     }
 
     fn explicitly_edited(&self, key: &str) -> bool {
@@ -122,7 +156,10 @@ impl PrefsWindow {
 
     fn read_external(&mut self, key: &str, value: &Value) {
         if self.explicitly_edited(key) {
-            self.source.set(key, value);
+            // A staged group is merged into the live preferences by prefs.set.
+            if !PREF_GROUPS.contains(&key) {
+                self.source.set(key, value);
+            }
         } else {
             self.read(key, value);
             self.opened.set(key, value);
@@ -133,6 +170,9 @@ impl PrefsWindow {
     fn set_row(&mut self, key: &str, value: &Value) {
         self.draft.set(key, value);
         self.touched.insert(key.to_string());
+        if key == "renderThreads" {
+            self.render_threads_before_toggle = None;
+        }
     }
 
     /// Reads the draft's text and choice values again, after any write to the draft.
@@ -158,18 +198,43 @@ impl PrefsWindow {
         self.sync_strings();
     }
 
-    /// Sets every key of `keys` to its default; Units ▸ General among them is then the reset value.
+    /// Sets every key of `keys` to its default; Units ▸ General among them is then the reset value. A reset that
+    /// leaves out Units ▸ General keeps a unit chosen in the window, so OK still sets the document's units.
     fn reset_keys<'k>(&mut self, keys: impl IntoIterator<Item = &'k str>) {
         let defaults = Prefs::default().to_json();
         for key in keys {
             if let Some(v) = defaults.get(key) {
                 self.set_row(key, v);
+                if key == "unitsGeneral" {
+                    self.reset_units = v.as_str().map(str::to_string);
+                }
             }
         }
-        if self.draft.get::<String>("unitsGeneral").is_some() {
-            self.reset_units = self.draft.get::<String>("unitsGeneral");
-        }
         self.sync_strings();
+    }
+}
+
+/// The English names of the window's pages: the preference categories, then AI Integrations where agents may use the
+/// window (the desktop app with preferences).
+fn categories(app: &VectorcraftApp) -> impl Iterator<Item = &'static str> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let agents = app.agents.is_some().then_some(crate::agents::PAGE_TITLE);
+    #[cfg(target_arch = "wasm32")]
+    let agents = {
+        let _ = app;
+        None
+    };
+    PREF_CATEGORIES.iter().copied().chain([crate::language_packs::PAGE]).chain(agents)
+}
+
+/// The agent settings as the AI Integrations page edits them; `None` where the window has no such page.
+fn agent_settings(app: &VectorcraftApp) -> Option<Value> {
+    #[cfg(not(target_arch = "wasm32"))]
+    return crate::agents::draft_value(app);
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = app;
+        None
     }
 }
 
@@ -203,7 +268,10 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
     draft.set("__smartGuides", &app.ui.view.smart_guides);
     draft.set("__snapToGrid", &app.ui.view.snap_to_grid);
     draft.set("__taskBar", &app.ui.task_bar);
-    let selected = category.and_then(|c| PREF_CATEGORIES.iter().find(|x| x.eq_ignore_ascii_case(c))).copied().unwrap_or(PREF_CATEGORIES[0]);
+    if let Some(agents) = agent_settings(app) {
+        draft.set(model::AGENTS_KEY, &agents);
+    }
+    let selected = category.and_then(|c| categories(app).find(|x| x.eq_ignore_ascii_case(c))).unwrap_or(PREF_CATEGORIES[0]);
     // The saved delay, so OK writes the delay in use in its place.
     let mut source = draft.clone();
     if let Some(saved) = &saved_delay {
@@ -215,12 +283,18 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
         opened: draft.clone(),
         source,
         draft,
+        automatic_threads: controls::automatic_threads(),
+        render_threads_before_toggle: None,
         reset_units: None,
         touched: Default::default(),
         nested: DialogHost::new(),
+        viewport: None,
         reset_asked: None,
+        options_asked: None,
         strings: Default::default(),
         script_access,
+        automated: false,
+        templates_default: vectorcraft_engine::cmd::fileio::templates_folder(&vectorcraft_engine::Prefs::default()),
     };
     w.state.selected = selected.to_string();
     w.sync_strings();
@@ -230,6 +304,13 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
 /// One pass of the window, while it is open. The window leaves `app` for the pass so its model can use the app.
 pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let Some(mut w) = app.prefs.take() else { return };
+    w.automated |= app.automation_is_acting();
+    // Length fields parse bare numbers using this row. Keep it current unless it was edited here.
+    let key = "numbersWithoutUnitsArePoints";
+    let points = app.session.prefs.numbers_without_units_are_points;
+    if w.source.get::<bool>(key) != Some(points) {
+        w.read_external(key, &json!(points));
+    }
     // Rows drawn by `PathSetting` edit the draft directly.
     w.sync_strings();
     let mut state = std::mem::take(&mut w.state);
@@ -271,16 +352,46 @@ pub(crate) fn is_open(app: &VectorcraftApp) -> bool {
     app.prefs.is_some()
 }
 
+/// The viewport the open window drew in last pass; `None` while it is closed or before its first pass.
+pub(crate) fn viewport(app: &VectorcraftApp) -> Option<egui::ViewportId> {
+    app.prefs.as_ref().and_then(|w| w.viewport)
+}
+
 /// The English name of the category the window shows.
 #[cfg(test)]
 pub(crate) fn page(app: &VectorcraftApp) -> Option<&str> {
     app.prefs.as_ref().map(|w| w.state.selected.as_str())
 }
 
+/// Whether Apply is enabled: the window holds a change it has not applied.
+#[cfg(test)]
+pub(crate) fn can_apply(app: &mut VectorcraftApp) -> bool {
+    use craft::ui::patterns::preferences::PreferencesDraft as _;
+    let Some(mut w) = app.prefs.take() else { return false };
+    let differs = Live { app: &mut *app, w: &mut w }.differs();
+    app.prefs = Some(w);
+    differs
+}
+
+/// Apply: applies the window's changes and keeps it open.
+#[cfg(test)]
+pub(crate) fn apply(app: &mut VectorcraftApp) -> Result<(), String> {
+    use craft::ui::patterns::preferences::PreferencesDraft as _;
+    let Some(mut w) = app.prefs.take() else { return Err("no dialog open".into()) };
+    let r = Live { app: &mut *app, w: &mut w }.apply();
+    app.prefs = Some(w);
+    r
+}
+
 /// The language the draft chooses, so a change shows before OK; `None` while the window is closed.
 pub(crate) fn draft_language(app: &VectorcraftApp) -> Option<crate::i18n::Lang> {
     let code = app.prefs.as_ref()?.draft.get::<String>("interfaceLanguage")?;
     Some(crate::i18n::Lang::from_pref(&code))
+}
+
+/// The Direction the draft chooses (`uiDirection`), so a change shows before OK; `None` while the window is closed.
+pub(crate) fn draft_direction(app: &VectorcraftApp) -> Option<String> {
+    app.prefs.as_ref()?.draft.get::<String>("uiDirection")
 }
 
 /// The draft as JSON, plus `__category`, `__search` and General › Script File Access's rows and error
@@ -298,11 +409,12 @@ pub(crate) fn fields(app: &VectorcraftApp) -> Option<Map<String, Value>> {
 /// Sets one field as the user editing it would (`ui.dialog.set`). `Err` while the window is closed, for an unknown
 /// key or a value of the wrong kind.
 pub(crate) fn set_field(app: &mut VectorcraftApp, key: &str, value: Value) -> Result<(), String> {
+    let category = (key == "__category").then(|| value.as_str().map(|name| (name, categories(app).find(|c| c.eq_ignore_ascii_case(name)))));
     let w = app.prefs.as_mut().ok_or("no dialog open")?;
     match key {
         "__category" => {
-            let name = value.as_str().ok_or("`__category` takes text")?;
-            let category = PREF_CATEGORIES.iter().find(|c| c.eq_ignore_ascii_case(name)).ok_or_else(|| format!("no category `{name}`"))?;
+            let (name, category) = category.flatten().ok_or("`__category` takes text")?;
+            let category = category.ok_or_else(|| format!("no category `{name}`"))?;
             w.state.selected = category.to_string();
             Ok(())
         }
@@ -355,6 +467,60 @@ pub(crate) fn answer_reset(app: &mut VectorcraftApp, choice: PromptChoice) -> bo
     asked.is_some()
 }
 
+/// The options dialog a row opened over the window, as `ui.inspect` lists a dialog; `None` when none is open.
+pub(crate) fn inspect_options(app: &VectorcraftApp) -> Option<Value> {
+    app.prefs.as_ref()?.inspect_options()
+}
+
+/// The id of the options dialog a row opened over the window; `None` when none is open.
+pub(crate) fn options_id(app: &VectorcraftApp) -> Option<DialogId> {
+    app.prefs.as_ref()?.options_id()
+}
+
+/// Whether an options dialog is still over Preferences, including while its accepted OK closes it.
+pub(crate) fn options_open(app: &VectorcraftApp) -> bool {
+    app.prefs.as_ref().is_some_and(|w| w.options_asked.as_ref().is_some_and(|asked| w.nested.stack().contains(asked.id)))
+}
+
+/// Runs a `ui.dialog.*` request on the options dialog open over the window. Its OK applies the options and returns
+/// the form's or the command's refusal as an error, with the dialog left open.
+pub(crate) fn options_method(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Value) -> Result<Value, String> {
+    let mut w = app.prefs.take().ok_or("Preferences is closed")?;
+    let result = (|| {
+        let id = w.options_id().ok_or("no options dialog is open")?;
+        let keys: &[&str] = if method == "ui.dialog.set" { &["dialog", "field", "value", "fields", "action"] } else { &["dialog"] };
+        let mut params = Params(p).only(None, keys)?;
+        params["dialog"] = json!(id.value().to_string());
+        let action = params.as_object_mut().and_then(|obj| obj.remove("action"));
+        let answer = match action.as_ref().map(Value::as_str) {
+            None => None,
+            Some(Some("confirm")) => Some("ui.dialog.confirm"),
+            Some(Some("cancel")) => Some("ui.dialog.cancel"),
+            Some(_) => return Err("`action` must be confirm or cancel".into()),
+        };
+        let run = |w: &mut PrefsWindow, method: &str, params: &Value| -> Result<Value, String> {
+            dialogs::dialog_method(&mut w.nested, ctx, method, params).ok_or("unknown dialog method")?
+        };
+        let result = if let Some(answer) = answer {
+            if ["field", "value", "fields"].iter().any(|key| params.get(*key).is_some()) {
+                run(&mut w, method, &params)?;
+            }
+            let dialog = w.inspect_options();
+            let result = run(&mut w, answer, &json!({"dialog": params["dialog"]}))?;
+            json!({"dialog": dialog, "result": result})
+        } else {
+            let result = run(&mut w, method, &params)?;
+            if method == "ui.dialog.set" { w.inspect_options().unwrap_or(Value::Null) } else { result }
+        };
+        if let Some(verdict) = (Live { app: &mut *app, w: &mut w }).take_options_answer() {
+            verdict?;
+        }
+        Ok(result)
+    })();
+    app.prefs = Some(w);
+    result
+}
+
 /// The file name Export Preferences… suggests.
 const PREFS_FILE_NAME: &str = "VectorCraft Preferences.json";
 
@@ -392,7 +558,12 @@ fn import_preferences(app: &mut VectorcraftApp) {
             _ => return Ok(Value::Null),
         };
         match app.run("prefs.import", params) {
-            Ok(_) => app.status("Preferences imported."),
+            Ok(reply) => {
+                let has_warnings = reply["warnings"].as_array().is_some_and(|warnings| !warnings.is_empty());
+                if !has_warnings {
+                    app.status("Preferences imported.");
+                }
+            }
             Err(e) => app.status(e),
         }
         Ok(Value::Null)

@@ -210,7 +210,7 @@ fn slot(i: &Interp, o: ObjId, name: &str) -> JsResult<Value> {
     if let Some(Class::XmpFile(fields)) = i.heap.object(o).map(|object| &object.class) {
         return Ok(fields.get(&key(name)).cloned().unwrap_or(Value::Undefined));
     }
-    Ok(match i.get_own_property(o, &key(name))? {
+    Ok(match i.ordinary_own_property(o, &key(name))? {
         Some(Prop::Data { value, .. }) => value,
         _ => Value::Undefined,
     })

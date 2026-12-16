@@ -5,7 +5,7 @@
 // PLAN: this file needs the `craft` facade (feature `behavior`) in crates/ui-egui/Cargo.toml (not in this set's Files table).
 
 use craft::behavior as cb;
-use craft::behavior::{CountMark, CursorBadge, CursorIcon, CursorPriority, IconId, PaintedCursor, PointerGlyph};
+use craft::behavior::{CursorBadge, CursorIcon, CursorPriority, IconId, PaintedCursor, PointerGlyph};
 use craft::ui::primitives::AppIcons;
 use egui::Vec2;
 use vectorcraft_tools::Cursor;
@@ -18,33 +18,63 @@ pub static CURSOR_ICONS: AppIcons = AppIcons::new(
     None,
     &[
         ("cursor-anchor-point", include_bytes!("../../../assets/cursors/cursor-anchor-point.svg")),
-        ("cursor-direct-anchor", include_bytes!("../../../assets/cursors/cursor-direct-anchor.svg")),
-        ("cursor-direct-anchor-selected", include_bytes!("../../../assets/cursors/cursor-direct-anchor-selected.svg")),
         ("cursor-loaded-text", include_bytes!("../../../assets/cursors/cursor-loaded-text.svg")),
         ("cursor-loaded-text-link", include_bytes!("../../../assets/cursors/cursor-loaded-text-link.svg")),
         ("cursor-mark-bracket", include_bytes!("../../../assets/cursors/cursor-mark-bracket.svg")),
         ("cursor-mark-edge", include_bytes!("../../../assets/cursors/cursor-mark-edge.svg")),
-        ("cursor-mark-line-level", include_bytes!("../../../assets/cursors/cursor-mark-line-level.svg")),
-        ("cursor-mark-line-rising", include_bytes!("../../../assets/cursors/cursor-mark-line-rising.svg")),
-        ("cursor-mark-ring", include_bytes!("../../../assets/cursors/cursor-mark-ring.svg")),
+        ("cursor-magic-wand", include_bytes!("../../../assets/cursors/cursor-magic-wand.svg")),
         ("cursor-mark-square", include_bytes!("../../../assets/cursors/cursor-mark-square.svg")),
-        ("cursor-mark-star", include_bytes!("../../../assets/cursors/cursor-mark-star.svg")),
+        ("cursor-move", include_bytes!("../../../assets/cursors/cursor-move.svg")),
+        ("cursor-not-allowed", include_bytes!("../../../assets/cursors/cursor-not-allowed.svg")),
+        ("cursor-paintbrush", include_bytes!("../../../assets/cursors/cursor-paintbrush.svg")),
+        ("cursor-paintbrush-close", include_bytes!("../../../assets/cursors/cursor-paintbrush-close.svg")),
+        ("cursor-path-eraser", include_bytes!("../../../assets/cursors/cursor-path-eraser.svg")),
         ("cursor-pen-convert", include_bytes!("../../../assets/cursors/cursor-pen-convert.svg")),
         ("cursor-pen-curvature", include_bytes!("../../../assets/cursors/cursor-pen-curvature.svg")),
         ("cursor-pen-join", include_bytes!("../../../assets/cursors/cursor-pen-join.svg")),
         ("cursor-pen-new", include_bytes!("../../../assets/cursors/cursor-pen-new.svg")),
+        ("cursor-pen-smart", include_bytes!("../../../assets/cursors/cursor-pen-smart.svg")),
+        ("cursor-pencil", include_bytes!("../../../assets/cursors/cursor-pencil.svg")),
+        ("cursor-pencil-close", include_bytes!("../../../assets/cursors/cursor-pencil-close.svg")),
+        ("cursor-pencil-continue", include_bytes!("../../../assets/cursors/cursor-pencil-continue.svg")),
+        ("cursor-pencil-new", include_bytes!("../../../assets/cursors/cursor-pencil-new.svg")),
+        ("cursor-pencil-straight", include_bytes!("../../../assets/cursors/cursor-pencil-straight.svg")),
+        ("cursor-puppet-pin", include_bytes!("../../../assets/cursors/cursor-puppet-pin.svg")),
         ("cursor-reshape-segment", include_bytes!("../../../assets/cursors/cursor-reshape-segment.svg")),
+        ("cursor-resize-h", include_bytes!("../../../assets/cursors/cursor-resize-h.svg")),
+        ("cursor-resize-nesw", include_bytes!("../../../assets/cursors/cursor-resize-nesw.svg")),
+        ("cursor-resize-nwse", include_bytes!("../../../assets/cursors/cursor-resize-nwse.svg")),
+        ("cursor-resize-v", include_bytes!("../../../assets/cursors/cursor-resize-v.svg")),
+        ("cursor-scissors", include_bytes!("../../../assets/cursors/cursor-scissors.svg")),
+        ("cursor-select-by-path", include_bytes!("../../../assets/cursors/cursor-select-by-path.svg")),
+        ("cursor-shaper", include_bytes!("../../../assets/cursors/cursor-shaper.svg")),
+        ("cursor-smooth", include_bytes!("../../../assets/cursors/cursor-smooth.svg")),
+        ("cursor-type-vertical", include_bytes!("../../../assets/cursors/cursor-type-vertical.svg")),
+        ("cursor-width", include_bytes!("../../../assets/cursors/cursor-width.svg")),
+        ("cursor-width-add", include_bytes!("../../../assets/cursors/cursor-width-add.svg")),
+        ("cursor-width-point", include_bytes!("../../../assets/cursors/cursor-width-point.svg")),
     ],
 );
 
 /// Where the glyphs that start at the box's upper left have their tip, in the icon's 24-unit box.
 const TIP: Vec2 = Vec2::new(2.0, 2.0);
-/// The pipette's sampling tip, at the box's lower left.
-const PIPETTE_TIP: Vec2 = Vec2::new(2.0, 22.0);
+/// Where the glyphs held as a pen is (the pipette, the pencil, the paintbrush, the pushpin) have their tip, at the
+/// box's lower left.
+const HELD_TIP: Vec2 = Vec2::new(2.0, 22.0);
+/// The middle of the path eraser's working end, at its lower left.
+const ERASER_END: Vec2 = Vec2::new(4.0, 20.0);
+/// The middle of the magic wand's tip, at its upper left.
+const WAND_TIP: Vec2 = Vec2::new(2.5, 2.5);
+/// The end of the lasso's rope, below its loop.
+const ROPE_END: Vec2 = Vec2::new(4.3, 21.4);
+/// Where the scissors' blades cross.
+const BLADES_CROSS: Vec2 = Vec2::new(9.5, 9.5);
 /// The middle of the Anchor Point caret's square.
 const CARET: Vec2 = Vec2::new(12.0, 6.0);
 /// The blade's point of the knife, at the box's upper right.
 const BLADE_POINT: Vec2 = Vec2::new(20.0, 4.0);
+/// The middle of the box: the crossing of the move, resize and not-allowed glyphs and the vertical I-beam's center.
+const CENTER: Vec2 = Vec2::new(12.0, 12.0);
 /// The bottom of the drop below the paint bucket.
 const BUCKET_DROP: Vec2 = Vec2::new(20.0, 22.0);
 /// The bottom of the drop beside the Live Paint diamond.
@@ -78,24 +108,29 @@ fn turn_toward(octant: u8) -> cb::Cursor {
     PaintedCursor::turn(Vec2::new(-angle.sin(), angle.cos())).into()
 }
 
-/// The cursor service's cursor for the tools' cursor `c`. A cursor not drawn yet shows the one it
-/// borrows ([`Cursor::stand_in`]).
+/// The cursor service's cursor for the tools' cursor `c`. A tool whose glyph has a point of its own (a pencil's lead,
+/// a brush's bristles) is that glyph with the point on the pointer; a tool that aims at an exact spot and has none is
+/// a crosshair with a mark beside it: the tool's icon, or a simpler shape where that says what a press does (Slice,
+/// Blend, the Shape Builder). The marks do not follow Preferences › User Interface › Tool Icons, since Classic shows
+/// one icon for several of these tools.
 pub fn tool_cursor(c: Cursor) -> cb::Cursor {
     use PointerGlyph::{Arrow, Crosshair};
     match c {
         Cursor::Arrow => PaintedCursor::arrow(false).into(),
         Cursor::ArrowHollow => PaintedCursor::arrow(true).into(),
-        Cursor::DirectAnchor => tool("cursor-direct-anchor", TIP, None),
-        Cursor::DirectAnchorSelected => tool("cursor-direct-anchor-selected", TIP, None),
+        Cursor::DirectAnchor => PaintedCursor::anchor_selection(false).into(),
+        Cursor::DirectAnchorSelected => PaintedCursor::anchor_selection(true).into(),
         Cursor::ReshapeSegment => tool("cursor-reshape-segment", TIP, None),
         Cursor::GroupSelection => badged(CursorBadge::Add),
+        Cursor::SelectByPath => tool("cursor-select-by-path", TIP, None),
+        Cursor::SelectionMove => badged(CursorBadge::Move),
         Cursor::SelectionCopy => badged(CursorBadge::Copy),
-        Cursor::Move => system(CursorIcon::Move),
+        Cursor::Move => tool("cursor-move", CENTER, None),
         Cursor::Crosshair => PaintedCursor::Crosshair.into(),
-        Cursor::ResizeH => system(CursorIcon::ResizeHorizontal),
-        Cursor::ResizeV => system(CursorIcon::ResizeVertical),
-        Cursor::ResizeNwSe => system(CursorIcon::ResizeNwSe),
-        Cursor::ResizeNeSw => system(CursorIcon::ResizeNeSw),
+        Cursor::ResizeH => tool("cursor-resize-h", CENTER, None),
+        Cursor::ResizeV => tool("cursor-resize-v", CENTER, None),
+        Cursor::ResizeNwSe => tool("cursor-resize-nwse", CENTER, None),
+        Cursor::ResizeNeSw => tool("cursor-resize-nesw", CENTER, None),
         Cursor::ShearH => PaintedCursor::skew(Vec2::new(1.0, 0.0)).into(),
         Cursor::ShearV => PaintedCursor::skew(Vec2::new(0.0, -1.0)).into(),
         Cursor::Rotate => turn_toward(0),
@@ -111,24 +146,26 @@ pub fn tool_cursor(c: Cursor) -> cb::Cursor {
         Cursor::PenConvert => tool("cursor-pen-convert", TIP, None),
         Cursor::Curvature => tool("cursor-pen-curvature", TIP, None),
         Cursor::AnchorPoint => tool("cursor-anchor-point", CARET, None),
-        Cursor::Text => system(CursorIcon::Text),
-        Cursor::TypeVertical | Cursor::TypeAreaVertical | Cursor::TypeOnPathVertical => system(CursorIcon::VerticalText),
+        Cursor::Text => PaintedCursor::IBeam.into(),
+        Cursor::TypeVertical | Cursor::TypeAreaVertical | Cursor::TypeOnPathVertical => tool("cursor-type-vertical", CENTER, None),
         Cursor::TypeArea => PaintedCursor::type_on(false).into(),
         Cursor::TypeOnPath => PaintedCursor::type_on(true).into(),
         Cursor::Hand => PaintedCursor::Hand.into(),
-        Cursor::HandGrab => system(CursorIcon::Grabbing),
+        // The framework draws the hand closed while the primary button is down.
+        Cursor::HandGrab => PaintedCursor::Hand.into(),
         Cursor::ZoomIn => PaintedCursor::zoom(false).into(),
         Cursor::ZoomOut => PaintedCursor::zoom(true).into(),
-        Cursor::Eyedropper => tool("pipette", PIPETTE_TIP, None),
-        Cursor::NotAllowed => system(CursorIcon::NotAllowed),
+        Cursor::Eyedropper => tool("pipette", HELD_TIP, None),
+        Cursor::NotAllowed => tool("cursor-not-allowed", CENTER, None),
+        // The window-wide wait pointer of a long operation, not a canvas tool's cursor.
         Cursor::Busy => system(CursorIcon::Progress),
         Cursor::AddStop => badged(CursorBadge::Add),
         Cursor::RemoveStop => badged(CursorBadge::Subtract),
         Cursor::Slice => marked(Crosshair, "slice"),
         Cursor::SliceSelect => marked(Arrow, "slice"),
-        Cursor::Width => marked(Arrow, "dc-width"),
-        Cursor::WidthAdd => badged(CursorBadge::Count(CountMark::Add)),
-        Cursor::WidthPoint => badged(CursorBadge::Count(CountMark::Move)),
+        Cursor::Width => marked(Arrow, "cursor-width"),
+        Cursor::WidthAdd => marked(Arrow, "cursor-width-add"),
+        Cursor::WidthPoint => marked(Arrow, "cursor-width-point"),
         Cursor::Blend => marked(Crosshair, "square"),
         Cursor::BlendObject => marked(Crosshair, "cursor-mark-square"),
         Cursor::BlendAnchor => marked(Crosshair, "circle"),
@@ -138,10 +175,43 @@ pub fn tool_cursor(c: Cursor) -> cb::Cursor {
         Cursor::LoadedTextLink => tool("cursor-loaded-text-link", TIP, None),
         Cursor::ShapeBuilder => marked(Crosshair, "plus"),
         Cursor::ShapeBuilderErase => marked(Crosshair, "minus"),
-        Cursor::PencilNew => marked(Crosshair, "cursor-mark-star"),
-        Cursor::PencilClose | Cursor::PaintbrushClose => marked(Crosshair, "cursor-mark-ring"),
-        Cursor::PencilStraight => marked(Crosshair, "cursor-mark-line-level"),
-        Cursor::PencilContinue => marked(Crosshair, "cursor-mark-line-rising"),
+        Cursor::Pencil => tool("cursor-pencil", HELD_TIP, None),
+        Cursor::PencilNew => tool("cursor-pencil-new", HELD_TIP, None),
+        Cursor::PencilClose => tool("cursor-pencil-close", HELD_TIP, None),
+        Cursor::PencilStraight => tool("cursor-pencil-straight", HELD_TIP, None),
+        Cursor::PencilContinue => tool("cursor-pencil-continue", HELD_TIP, None),
+        Cursor::Paintbrush => tool("cursor-paintbrush", HELD_TIP, None),
+        Cursor::PaintbrushClose => tool("cursor-paintbrush-close", HELD_TIP, None),
+        Cursor::Smooth => tool("cursor-smooth", HELD_TIP, None),
+        Cursor::Shaper => tool("cursor-shaper", HELD_TIP, None),
+        Cursor::PathEraser => tool("cursor-path-eraser", ERASER_END, None),
+        Cursor::Join => marked(Crosshair, "dc-join"),
+        Cursor::Lasso => tool("dc-lasso", ROPE_END, None),
+        Cursor::MagicWand => tool("cursor-magic-wand", WAND_TIP, None),
+        Cursor::Scissors => tool("cursor-scissors", BLADES_CROSS, None),
+        Cursor::ScissorsNotAllowed => tool("cursor-scissors", BLADES_CROSS, Some(CursorBadge::NotAllowed)),
+        Cursor::PuppetPin => tool("cursor-puppet-pin", HELD_TIP, None),
+        Cursor::SmartPen => tool("cursor-pen-smart", TIP, None),
+        Cursor::MeshAdd => PaintedCursor::pointer_tool_badged(Crosshair, IconId::new("dc-mesh"), Some(CursorBadge::Add)).into(),
+        Cursor::Measure => marked(Crosshair, "dc-measure"),
+        Cursor::ObjectsOnPath => marked(Crosshair, "dc-objects-on-path"),
+        Cursor::PrintTiling => marked(Crosshair, "dc-print-tiling"),
+        // The tool draws the brush's circle round the crosshair.
+        Cursor::SymbolSprayer => marked(Crosshair, "dc-symbol-sprayer"),
+        Cursor::SymbolShifter => marked(Crosshair, "dc-symbol-shifter"),
+        Cursor::SymbolScruncher => marked(Crosshair, "dc-symbol-scruncher"),
+        Cursor::SymbolSizer => marked(Crosshair, "dc-symbol-sizer"),
+        Cursor::SymbolSpinner => marked(Crosshair, "dc-symbol-spinner"),
+        Cursor::SymbolStainer => marked(Crosshair, "dc-symbol-stainer"),
+        Cursor::SymbolScreener => marked(Crosshair, "dc-symbol-screener"),
+        Cursor::SymbolStyler => marked(Crosshair, "dc-symbol-styler"),
+        Cursor::AnchorEraser => marked(Crosshair, "dc-remove-brush"),
+        Cursor::SharedEdge => marked(Crosshair, "dc-shared-edge"),
+        Cursor::ExtendPath => marked(Crosshair, "dc-arrow-extend"),
+        Cursor::MeasureInspect => marked(Crosshair, "dc-measure-inspect"),
+        Cursor::ParametricShape => marked(Crosshair, "dc-parametric-shape"),
+        Cursor::CornerTool => marked(Crosshair, "dc-corner-tool"),
+        Cursor::SlideAnchor => marked(Crosshair, "dc-slide-anchor"),
         // Only the centre: the tool draws the tip's outline round it, at the zoom.
         Cursor::BlobBrush | Cursor::Eraser => PaintedCursor::circle(1.25).into(),
         Cursor::Knife => tool("dc-knife", BLADE_POINT, None),
@@ -151,37 +221,6 @@ pub fn tool_cursor(c: Cursor) -> cb::Cursor {
         Cursor::LivePaintSelectFace => marked(Arrow, "cursor-mark-square"),
         Cursor::LivePaintSelectEdge => marked(Arrow, "cursor-mark-edge"),
         Cursor::LivePaintSelectOutside => marked(Arrow, "x"),
-        Cursor::Lasso
-        | Cursor::MagicWand
-        | Cursor::Pencil
-        | Cursor::Paintbrush
-        | Cursor::Smooth
-        | Cursor::PathEraser
-        | Cursor::Join
-        | Cursor::Shaper
-        | Cursor::Measure
-        | Cursor::ObjectsOnPath
-        | Cursor::PrintTiling
-        | Cursor::SymbolSprayer
-        | Cursor::SymbolShifter
-        | Cursor::SymbolScruncher
-        | Cursor::SymbolSizer
-        | Cursor::SymbolSpinner
-        | Cursor::SymbolStainer
-        | Cursor::SymbolScreener
-        | Cursor::SymbolStyler
-        | Cursor::Scissors
-        | Cursor::ScissorsNotAllowed
-        | Cursor::MeshAdd
-        | Cursor::PuppetPin
-        | Cursor::AnchorEraser
-        | Cursor::ExtendPath
-        | Cursor::MeasureInspect
-        | Cursor::ParametricShape
-        | Cursor::CornerTool
-        | Cursor::SlideAnchor
-        | Cursor::SharedEdge
-        | Cursor::SmartPen => c.stand_in().map_or_else(|| PaintedCursor::Crosshair.into(), tool_cursor),
     }
 }
 
@@ -193,9 +232,78 @@ pub(crate) fn request_busy(app: &crate::VectorcraftApp, ctx: &egui::Context) {
     }
 }
 
-/// Every cursor with a look: its own, or the one it borrows.
+/// Makes the window cursor images the app's own size: from the next pass on, every image the
+/// framework hands to the window is cut down to its drawn pixels ([`TrimCursorImages`]).
+pub(crate) fn trim_window_images(ctx: &egui::Context) {
+    if ctx.plugin_opt::<TrimCursorImages>().is_none() {
+        ctx.add_plugin(TrimCursorImages::default());
+    }
+}
+
+/// Cuts each window cursor image down to its drawn pixels before the window takes it. The
+/// framework centers the hotspot in a square image, so a pen drawn 24 by 23 pixels comes as a
+/// 49 by 49 image, mostly transparent. The trimmed image is about the drawing's size, at the
+/// display's scale, with the hotspot on the same pixel of the drawing.
+#[derive(Default)]
+struct TrimCursorImages {
+    /// The last image the framework handed over and its trimmed copy. The window keys its cursor
+    /// on the pixel buffer, so the same image keeps the same trimmed buffer from pass to pass.
+    last: Option<(egui::CustomCursorImage, egui::CustomCursorImage)>,
+    /// The image of the last pass egui presented and its trimmed copy, which the window shows. It stays alive while discarded passes trim other images, so no new buffer takes the
+    /// address the window keys its cursor on.
+    shown: Option<(egui::CustomCursorImage, egui::CustomCursorImage)>,
+}
+
+impl egui::Plugin for TrimCursorImages {
+    fn debug_name(&self) -> &'static str {
+        "TrimCursorImages"
+    }
+
+    fn output_hook(&mut self, ctx: &egui::Context, output: &mut egui::FullOutput) {
+        // egui discards a pass that asks for it unless the pass is the last one it allows.
+        let passes = output.platform_output.num_completed_passes;
+        let discarded = output.platform_output.requested_discard() && passes < ctx.options(|o| o.max_passes.get());
+        let Some(image) = output.platform_output.cursor_image.as_mut() else { return };
+        let same = |pair: &&(egui::CustomCursorImage, egui::CustomCursorImage)| std::sync::Arc::ptr_eq(&pair.0.rgba, &image.rgba);
+        let pair = match self.last.as_ref().filter(same).or(self.shown.as_ref().filter(same)) {
+            Some(pair) => pair.clone(),
+            None => (image.clone(), trimmed_image(image).unwrap_or_else(|| image.clone())),
+        };
+        if !discarded {
+            self.shown = Some(pair.clone());
+        }
+        *image = pair.1.clone();
+        self.last = Some(pair);
+    }
+}
+
+/// `image` cut down to the smallest box that holds every pixel with any alpha and the hotspot,
+/// with the hotspot moved by the cut; `None` when no row or column can go, or when the buffer
+/// does not match the size.
+pub(crate) fn trimmed_image(image: &egui::CustomCursorImage) -> Option<egui::CustomCursorImage> {
+    let [w, h] = image.size.map(usize::from);
+    let [hx, hy] = image.hotspot.map(usize::from);
+    if image.rgba.len() != w * h * 4 || hx >= w || hy >= h {
+        return None;
+    }
+    let (mut x0, mut y0, mut x1, mut y1) = (hx, hy, hx, hy);
+    for (i, px) in image.rgba.as_chunks::<4>().0.iter().enumerate() {
+        if px[3] > 0 {
+            let (x, y) = (i % w, i / w);
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+        }
+    }
+    if (x0, y0, x1 + 1, y1 + 1) == (0, 0, w, h) {
+        return None;
+    }
+    let rgba: Vec<u8> = (y0..=y1).flat_map(|y| image.rgba[(y * w + x0) * 4..(y * w + x1 + 1) * 4].iter().copied()).collect();
+    let side = |n: usize| u16::try_from(n).ok();
+    Some(egui::CustomCursorImage { rgba: rgba.into(), size: [side(x1 + 1 - x0)?, side(y1 + 1 - y0)?], hotspot: [side(hx - x0)?, side(hy - y0)?] })
+}
+
+/// The cursors the tools show on the canvas.
 #[cfg(test)]
-const GLYPHS: [Cursor; 99] = [
+const GLYPHS: [Cursor; 102] = [
     Cursor::Hand,
     Cursor::HandGrab,
     Cursor::ZoomIn,
@@ -206,7 +314,9 @@ const GLYPHS: [Cursor; 99] = [
     Cursor::DirectAnchorSelected,
     Cursor::ReshapeSegment,
     Cursor::GroupSelection,
+    Cursor::SelectByPath,
     Cursor::SelectionCopy,
+    Cursor::SelectionMove,
     Cursor::Move,
     Cursor::Crosshair,
     Cursor::ResizeH,
@@ -285,6 +395,7 @@ const GLYPHS: [Cursor; 99] = [
     Cursor::TypeOnPath,
     Cursor::TypeOnPathVertical,
     Cursor::Scissors,
+    Cursor::ScissorsNotAllowed,
     Cursor::MeshAdd,
     Cursor::PuppetPin,
     Cursor::AnchorEraser,

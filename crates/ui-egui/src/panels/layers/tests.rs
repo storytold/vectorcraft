@@ -4,9 +4,9 @@ use vectorcraft_engine::Session;
 use super::*;
 use crate::i18n::LangExt;
 // PLAN: assumed paths for the framework and keymap types the table tests build events from.
-use craft::behavior::SelectionChange;
+use craft::behavior::{CancelReason, EditEvent, GestureId, Mixed, SelectionChange};
 use craft::keymap::{Chord, Mods};
-use craft::layers::ui::panel::{LayerColumn, LayerSelect, LayersEvent};
+use craft::layers::ui::panel::{LayerColumn, LayerSelect, LayerToggle, LayersEvent};
 use craft::layers::ui::tree::LayerRowKey;
 use craft::layers::ui::tree::LayerTree;
 
@@ -74,21 +74,15 @@ fn answer(app: &mut VectorcraftApp, ctx: &egui::Context, ok: bool) {
     crate::dialogs::host::pump(app, ctx);
 }
 
-/// The target-mark rule: each of the four looks (neither, targeted, an appearance, both) differs,
-/// and the dot sits clear of the inner ring, drawn in the theme's thin stroke, when both show.
+/// The four target/appearance combinations remain distinct, with the appearance diamond clear of
+/// the inner target ring in the theme's thin stroke.
 #[test]
 fn target_circle_marks_follow_targeted_and_styled() {
-    use rows::{TARGET_DOT, TARGET_DOT_IN_RING, TARGET_RING, target_marks};
+    use rows::{APPEARANCE_MARK, APPEARANCE_MARK_IN_RING, TARGET_RING, target_marks};
     assert_eq!(target_marks(false, false), (None, None));
     assert_eq!(target_marks(true, false), (Some(TARGET_RING), None));
-    assert_eq!(target_marks(false, true), (None, Some(TARGET_DOT)));
-    let (ring, dot) = target_marks(true, true);
-    assert_eq!((ring, dot), (Some(TARGET_RING), Some(TARGET_DOT_IN_RING)));
-    let thin = std::rc::Rc::new(std::cell::Cell::new(f32::INFINITY));
-    let seen = std::rc::Rc::clone(&thin);
-    let mut fixture = craft::ui::testing::Fixture::new(move |ui| seen.set(craft::ui::runtime::env::Env::of(ui).tokens.stroke.thin));
-    fixture.root(crate::app::root_env(&vectorcraft_engine::Prefs::default(), 1.0, None)).frame(vec![]);
-    assert!(TARGET_DOT_IN_RING + 0.5 < TARGET_RING - thin.get() / 2.0, "the dot covers the ring");
+    assert_eq!(target_marks(false, true), (None, Some(APPEARANCE_MARK)));
+    assert_eq!(target_marks(true, true), (Some(TARGET_RING), Some(APPEARANCE_MARK_IN_RING)));
 }
 
 /// A document with two rectangles on one layer → (app, layer, [bottom, top]).
@@ -336,7 +330,7 @@ fn rows_list_by_depth_and_ruler_guide_nodes_get_no_object_row() {
     let doc = Arc::make_mut(&mut st.doc);
     let (first, second) = (doc.layers[0].id, doc.add_layer(Some("Guides only")));
     for l in [first, second] {
-        let g = Node::new(doc.alloc_id(), NodeKind::RulerGuide { vertical: true, pos: 20.0, artboard: None });
+        let g = Node::new(doc.alloc_id(), NodeKind::RulerGuide { vertical: true, pos: 20.0, angle: 0.0, artboard: None });
         doc.insert(Some(l), usize::MAX, g).unwrap();
     }
     let ids: Vec<NodeId> = listed_ids(&app).into_iter().map(|(id, _)| id).collect();
@@ -347,7 +341,7 @@ fn rows_list_by_depth_and_ruler_guide_nodes_get_no_object_row() {
 /// guide kind's ruler, and both glyphs are in the app's icon set.
 #[test]
 fn horizontal_and_vertical_guide_rows_show_their_own_drawn_glyphs() {
-    use craft::ui::primitives::{has_icon, register_app_icons};
+    use craft::ui::primitives::has_icon;
 
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
@@ -361,7 +355,7 @@ fn horizontal_and_vertical_guide_rows_show_their_own_drawn_glyphs() {
     };
     let (across, down) = (icon_of(false), icon_of(true));
     assert_ne!(across, down, "the two kinds of guide rows look alike");
-    register_app_icons(&crate::icons::APP_ICONS);
+    crate::icons::register();
     for icon in [&across, &down] {
         assert!(has_icon(icon), "{icon:?} is in no icon set, so the row draws nothing");
     }
@@ -370,6 +364,91 @@ fn horizontal_and_vertical_guide_rows_show_their_own_drawn_glyphs() {
 /// The undo steps of the active document.
 pub(super) fn undo_len(app: &VectorcraftApp) -> usize {
     app.session.active().unwrap().history.undo.len()
+}
+
+fn toggle_rows(app: &mut VectorcraftApp, column: LayerColumn, rows: &[NodeId], edit: EditEvent<bool>) {
+    feed(app, vec![LayersEvent::Toggle(LayerToggle::new(rows.iter().copied().map(layer_key).collect(), column, edit))]);
+}
+
+/// Read each node's own state, including the two objects inside the first layer.
+fn own_toggle_state(app: &VectorcraftApp, rows: [NodeId; 4], column: LayerColumn) -> [bool; 4] {
+    let doc = &app.session.active().unwrap().doc;
+    rows.map(|id| {
+        let node = doc.node(id).unwrap();
+        if column == LayerColumn::Visibility { node.visible } else { node.locked }
+    })
+}
+
+#[test]
+fn separately_reported_eye_and_lock_rows_stay_changed_through_release_and_one_undo() {
+    for (column, prop, on) in [(LayerColumn::Visibility, "visible", false), (LayerColumn::Lock, "locked", true)] {
+        let (mut app, layer, [a, b]) = two_rects();
+        let last = NodeId(app.run("layer.new", json!({"top": true})).unwrap()["id"].as_u64().unwrap());
+        app.run("layer.setProps", json!({"ids": [b.0], prop: on})).unwrap();
+        let rows = [layer, a, b, last];
+        let initial = [!on, !on, on, !on];
+        let before = undo_len(&app);
+        let id = GestureId::new(1);
+        toggle_rows(&mut app, column, &[layer], EditEvent::begin(id, Mixed::Same(!on), "Sweep".into(), None));
+        toggle_rows(&mut app, column, &[layer], EditEvent::update(id, on));
+        assert_eq!(own_toggle_state(&app, rows, column), [on, !on, on, !on]);
+        toggle_rows(&mut app, column, &[a, b], EditEvent::update(id, on));
+        assert_eq!(own_toggle_state(&app, rows, column), [on, on, on, !on]);
+        toggle_rows(&mut app, column, &[last], EditEvent::update(id, on));
+        assert_eq!(own_toggle_state(&app, rows, column), [on; 4]);
+        assert_eq!(undo_len(&app), before);
+        toggle_rows(&mut app, column, &[layer], EditEvent::commit(id, Mixed::Same(!on), on));
+        assert_eq!(own_toggle_state(&app, rows, column), [on; 4]);
+        assert_eq!(undo_len(&app), before + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(own_toggle_state(&app, rows, column), initial);
+    }
+}
+
+#[test]
+fn cancelling_a_sweep_restores_mixed_flags_and_the_next_click_only_edits_its_row() {
+    let (mut app, layer, [a, b]) = two_rects();
+    let column = LayerColumn::Visibility;
+    let last = NodeId(app.run("layer.new", json!({"top": true})).unwrap()["id"].as_u64().unwrap());
+    app.run("layer.setProps", json!({"ids": [b.0], "visible": false})).unwrap();
+    let rows = [layer, a, b, last];
+    let before = undo_len(&app);
+    let id = GestureId::new(1);
+    toggle_rows(&mut app, column, &[layer], EditEvent::begin(id, Mixed::Same(true), "Sweep".into(), None));
+    toggle_rows(&mut app, column, &[layer, a], EditEvent::update(id, false));
+    toggle_rows(&mut app, column, &[b, last], EditEvent::update(id, false));
+    assert_eq!(own_toggle_state(&app, rows, column), [false; 4]);
+    toggle_rows(&mut app, column, &[layer, a, last], EditEvent::cancel(id, CancelReason::Escape, Some(Mixed::Same(true))));
+    toggle_rows(&mut app, column, &[b], EditEvent::cancel(id, CancelReason::Escape, Some(Mixed::Same(false))));
+    assert_eq!(own_toggle_state(&app, rows, column), [true, true, false, true]);
+    assert_eq!(undo_len(&app), before);
+    assert!(!app.session.in_interaction());
+    toggle_rows(&mut app, column, &[a], EditEvent::set(Mixed::Same(true), false, "Visibility".into(), None));
+    assert_eq!(own_toggle_state(&app, rows, column), [true, false, false, true]);
+    assert_eq!(undo_len(&app), before + 1);
+}
+
+#[test]
+fn a_sweep_release_does_not_apply_to_the_next_document() {
+    let (mut app, layer, [a, _]) = two_rects();
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    let other = app.session.active().unwrap().doc.layers[0].id;
+    let column = LayerColumn::Lock;
+    let id = GestureId::new(1);
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    let before = undo_len(&app);
+    toggle_rows(&mut app, column, &[layer], EditEvent::begin(id, Mixed::Same(false), "Lock".into(), None));
+    toggle_rows(&mut app, column, &[layer], EditEvent::update(id, true));
+    toggle_rows(&mut app, column, &[a], EditEvent::update(id, true));
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    let other_before = undo_len(&app);
+    toggle_rows(&mut app, column, &[other], EditEvent::commit(id, Mixed::Same(false), true));
+    assert!(!app.session.active().unwrap().doc.node(other).unwrap().locked);
+    assert_eq!(undo_len(&app), other_before);
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    let doc = &app.session.active().unwrap().doc;
+    assert!(doc.node(layer).unwrap().locked && doc.node(a).unwrap().locked);
+    assert_eq!(undo_len(&app), before + 1);
 }
 
 /// Cmd+Alt+L pressed through the key stage opens Layer Options for a new layer on the host, as
@@ -666,6 +745,58 @@ fn the_footer_counts_the_layers() {
 /// Names object `id` `name`, so its target circle is "Target {name}".
 fn name_row(app: &mut VectorcraftApp, id: NodeId, name: &str) {
     app.session.execute("layer.setProps", &json!({"ids": [id.0], "name": name})).unwrap();
+}
+
+/// A row dragged over a locked layer's row shows no drop mark, and the release moves nothing, as
+/// `layer.move` refuses it; over an unlocked layer's row it shows the box and goes in.
+#[test]
+fn a_row_dragged_onto_a_locked_layer_shows_no_mark() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use craft::ui::runtime::drag::{self, DropMark};
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let run = |app: &mut VectorcraftApp, id: &str, p: serde_json::Value| app.session.execute(id, &p).unwrap();
+    let id = |v: serde_json::Value| NodeId(v["id"].as_u64().unwrap());
+    run(&mut app, "file.new", json!({"width": 200, "height": 200}));
+    let source = app.session.active().unwrap().doc.layers[0].id;
+    name_row(&mut app, source, "Source");
+    let a = id(run(&mut app, "shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 30})));
+    let b = id(run(&mut app, "shape.rectangle", json!({"x": 60, "y": 10, "width": 30, "height": 30})));
+    run(&mut app, "select.set", json!({"ids": [a.0, b.0]}));
+    let group = id(run(&mut app, "object.group", json!({})));
+    name_row(&mut app, group, "Moved");
+    run(&mut app, "select.none", json!({}));
+    let new_layer = |app: &mut VectorcraftApp, name: &str| {
+        run(app, "layer.new", json!({}));
+        let layer = app.session.active().unwrap().current_layer().unwrap();
+        name_row(app, layer, name);
+        run(app, "shape.rectangle", json!({"x": 120, "y": 120, "width": 30, "height": 30}));
+        run(app, "select.none", json!({}));
+        layer
+    };
+    let open = new_layer(&mut app, "Open");
+    let locked = new_layer(&mut app, "Locked");
+    run(&mut app, "layer.setProps", json!({"ids": [locked.0], "locked": true}));
+    expand(&mut app, &json!({})).unwrap();
+    let parent = |panel: &Panel| panel.app().session.active().unwrap().doc.parent_of(group);
+
+    let mut panel = Panel::new(app, show);
+    let history = undo_len(&panel.app());
+    let row = |panel: &mut Panel, name: &str| panel.rect_role(name, Role::TREE_ITEM).center();
+    let (from, to) = (row(&mut panel, "Moved"), row(&mut panel, "Locked"));
+    panel.drag_hold_between(from, to);
+    assert!(drag::active::<craft::layers::ui::panel::LayersDrag<RowId>>(panel.ctx()).is_some(), "the group row is held");
+    assert!(drag::mark(panel.ctx()).is_none(), "the locked layer's row shows no mark");
+    panel.release();
+    assert_eq!(parent(&panel), Some(source), "the group stays in its layer");
+    assert_eq!(undo_len(&panel.app()), history, "the refused drop records no step");
+
+    let (from, to) = (row(&mut panel, "Moved"), row(&mut panel, "Open"));
+    panel.drag_hold_between(from, to);
+    assert!(matches!(drag::mark(panel.ctx()), Some(DropMark::Into(_))), "the unlocked layer's row takes the group with a box");
+    panel.release();
+    assert_eq!(parent(&panel), Some(open));
 }
 
 #[test]
@@ -982,6 +1113,45 @@ fn a_layer_with_all_its_art_selected_shows_the_full_square() {
     assert!(rows::shows_targeted(&tree, st.doc.node(layer).unwrap(), false), "the layer shows as targeted");
 }
 
+/// A collapsed row's held-art mark stays legible next to a full selection and inside the hit cell.
+#[test]
+fn a_collapsed_layers_held_art_mark_is_legible_and_distinct() {
+    use crate::tests::panel_harness::Panel;
+    use egui::{Color32, Rect, Shape};
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 320, "height": 240})).unwrap();
+    app.run("layer.new", json!({"name": "Empty", "color": "#20f1da"})).unwrap();
+    app.run("layer.new", json!({"name": "Full", "color": "#e33acf"})).unwrap();
+    let full = app.run("shape.rectangle", json!({"x": 35, "y": 80, "width": 35, "height": 25})).unwrap()["id"].clone();
+    app.run("layer.new", json!({"name": "Partial", "color": "#e3c33a"})).unwrap();
+    let held = app.run("shape.rectangle", json!({"x": 35, "y": 120, "width": 35, "height": 25})).unwrap()["id"].clone();
+    app.run("shape.rectangle", json!({"x": 120, "y": 120, "width": 35, "height": 25})).unwrap();
+    app.run("select.set", json!({"ids": [full, held]})).unwrap();
+    app.run("ui.layersExpand", json!({"open": false})).unwrap();
+    let mut panel = Panel::new(app, show);
+
+    for pixels_per_point in [1.0, 1.5] {
+        let (shapes, _) = panel.paint_at(pixels_per_point);
+        let cell = |row: &str| panel.rect(&format!("Select art of {row}"));
+        let mark = |cell: Rect, fill| {
+            shapes.iter().find_map(|shape| match shape {
+                Shape::Rect(rect) if rect.fill == fill && cell.contains(rect.rect.center()) => Some(rect.rect),
+                _ => None,
+            })
+        };
+        let held_cell = cell("Partial");
+        let full_cell = cell("Full");
+        let held = mark(held_cell, Color32::from_rgb(227, 195, 58)).expect("collapsed partial layer's mark");
+        let full = mark(full_cell, Color32::from_rgb(227, 58, 207)).expect("full selection mark");
+        assert!(held.width() >= 0.75 * full.width(), "the held mark remains easy to see at {pixels_per_point} px/pt");
+        assert!(held.width() < full.width(), "full and partial selection remain visibly different");
+        assert!(held_cell.contains_rect(held) && full_cell.contains_rect(full));
+        assert!(held_cell.width() > full.width() && held_cell.size() == full_cell.size());
+        assert!(mark(cell("Empty"), Color32::from_rgb(32, 241, 218)).is_none());
+    }
+}
+
 /// A layer with no selectable art shows no square, whatever else is selected.
 #[test]
 fn a_layer_without_art_shows_no_square() {
@@ -1078,6 +1248,250 @@ fn row_menus_list_plugin_commands() {
 
     app.run("plugin.remove", json!({"id": id})).unwrap();
     assert!(plugins(&app, b).is_empty(), "removed: no Plug-ins submenu");
+}
+
+/// Layer `id`'s color in the active document.
+fn layer_color_of(app: &VectorcraftApp, id: NodeId) -> vectorcraft_doc::LayerColor {
+    match app.session.active().unwrap().doc.node(id).unwrap().kind {
+        NodeKind::Layer { color, .. } => color,
+        _ => panic!("{id} is not a layer"),
+    }
+}
+
+/// The preset of `LAYER_COLORS` named `name`.
+fn preset(name: &str) -> vectorcraft_doc::LayerColor {
+    let i = vectorcraft_doc::LAYER_COLORS.iter().position(|(n, _)| *n == name).unwrap();
+    vectorcraft_doc::LayerColor::Preset(u8::try_from(i).unwrap())
+}
+
+/// Right-clicks the row named `row`, opening its menu.
+fn row_menu_on(panel: &mut crate::tests::panel_harness::Panel, row: &str) {
+    panel.secondary_click_role(row, craft::ui::contract::Role::TREE_ITEM);
+}
+
+/// Right-clicks the row named `row` and picks `color` in its Label Color submenu.
+fn pick_label_color(panel: &mut crate::tests::panel_harness::Panel, row: &str, color: &str) {
+    row_menu_on(panel, row);
+    panel.click_menu_item("Label Color");
+    panel.click_role(color, craft::ui::contract::Role::MENU_ITEM_CHECK_BOX);
+}
+
+/// A layer row's Label Color submenu sets the layer's color: the label's layer color, in one undo step, shown by
+/// the row's color bar and checked in the submenu (the row's label), and the canvas draws that layer's selection
+/// in it. No Color sets the layer back to Light Blue. With two layer rows highlighted, one pick colors both in one
+/// step. An object row's menu has no Label Color submenu.
+#[test]
+fn label_color_sets_the_layer_color() {
+    use crate::tests::panel_harness::Panel;
+    use craft::theme::LabelColor;
+
+    let (mut app, layer, [a, _]) = two_rects();
+    name_row(&mut app, layer, "Art");
+    name_row(&mut app, a, "A");
+    app.run("layer.new", json!({})).unwrap();
+    let other = app.session.active().unwrap().current_layer().unwrap();
+    name_row(&mut app, other, "Other");
+    expand(&mut app, &json!({})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    let info = |panel: &Panel, id: NodeId| {
+        let app = panel.app();
+        DocLayers::new(&app, app.session.active().unwrap()).info(&RowId::Node(id))
+    };
+
+    let mut panel = Panel::new(app, show);
+    let undo = undo_len(&panel.app());
+    pick_label_color(&mut panel, "Art", "Green");
+    assert_eq!(layer_color_of(&panel.app(), layer), preset("Green"));
+    assert_eq!(undo_len(&panel.app()), undo + 1, "one undo step");
+    let [r, g, b] = preset("Green").rgb();
+    let row = info(&panel, layer);
+    assert_eq!(row.color, Some(craft::ui::style::DataColor::new(Color32::from_rgb(r, g, b))), "the row's color bar");
+    assert_eq!(row.label, Some(LabelColor::Green), "the submenu checks Green");
+    panel.app().run("select.set", json!({"ids": [a.0]})).unwrap();
+    assert_eq!(panel.app().session.active().unwrap().doc.layer_color(a), [r, g, b], "the selection is drawn in Green");
+    panel.app().run("select.none", json!({})).unwrap();
+
+    pick_label_color(&mut panel, "Art", "No Color");
+    assert_eq!(layer_color_of(&panel.app(), layer), preset("Light Blue"));
+    assert_eq!(info(&panel, layer).label, None);
+
+    panel.app().run("layer.highlight", json!({"ids": [layer.0, other.0], "mode": "set"})).unwrap();
+    let undo = undo_len(&panel.app());
+    pick_label_color(&mut panel, "Other", "Red");
+    assert_eq!(layer_color_of(&panel.app(), layer), preset("Red"));
+    assert_eq!(layer_color_of(&panel.app(), other), preset("Red"));
+    assert_eq!(undo_len(&panel.app()), undo + 1, "both layers in one undo step");
+
+    panel.app().run("layer.highlight", json!({"ids": [], "mode": "set"})).unwrap();
+    row_menu_on(&mut panel, "A");
+    assert!(panel.shows("Layer Options…") || panel.shows("Options…"), "the object row's menu is open");
+    assert!(!panel.shows("Label Color"), "an object has no layer color of its own");
+}
+
+/// A label color pick (the row menu's submenu or the eye's menu) colors the layer and sublayer rows among its rows in
+/// one `layer.setProps`, leaving objects and ruler guides out; with no layer among them there is no command.
+#[test]
+fn label_color_picks_color_only_layer_rows() {
+    use craft::theme::LabelColor;
+
+    let (mut app, layer, [a, _]) = two_rects();
+    let sub = NodeId(app.run("layer.newSublayer", json!({})).unwrap()["id"].as_u64().unwrap());
+    app.run("guide.add", json!({"vertical": true, "pos": 40})).unwrap();
+    let doc = app.session.active().unwrap().doc.clone();
+    let command = |rows: &[RowId], color| rows::label_color_command(&doc, rows, color);
+    let rows = [RowId::Node(a), RowId::Node(layer), RowId::Guide(0), RowId::Node(sub)];
+    assert_eq!(command(&rows, Some(LabelColor::Seafoam)), Some(("layer.setProps".into(), json!({"ids": [layer.0, sub.0], "color": "Teal"}))));
+    assert_eq!(command(&[RowId::Node(sub)], None), Some(("layer.setProps".into(), json!({"ids": [sub.0], "color": "Light Blue"}))));
+    assert_eq!(command(&[RowId::Node(a), RowId::Guide(0)], Some(LabelColor::Green)), None, "no layer row");
+}
+
+/// Locate Object in an object row's menu finds the art selected on the canvas, whichever row was right-clicked, and is
+/// off with nothing selected. A ruler guide row's entry finds the selected art as well.
+#[test]
+fn row_menu_locate_object_finds_the_canvas_selection() {
+    use crate::tests::panel_harness::Panel;
+    use craft::keymap::CommandRef;
+    use craft::layers::ui::panel::MenuTarget;
+    use craft::ui::menu::MenuRow;
+
+    let (mut app, layer, [a, b]) = two_rects();
+    name_row(&mut app, layer, "Art");
+    name_row(&mut app, a, "A");
+    name_row(&mut app, b, "B");
+    expand(&mut app, &json!({})).unwrap();
+    app.run("select.set", json!({"ids": [a.0]})).unwrap();
+
+    let mut panel = Panel::new(app, show);
+    row_menu_on(&mut panel, "B");
+    assert!(panel.menu_item_enabled("Locate Object"));
+    panel.click_menu_item("Locate Object");
+    assert_eq!(rows_of(&panel.app()), vec![a], "the selected object's row, not the right-clicked one");
+
+    panel.app().run("select.none", json!({})).unwrap();
+    row_menu_on(&mut panel, "B");
+    assert!(!panel.menu_item_enabled("Locate Object"), "nothing selected to locate");
+
+    // A ruler guide row's entry finds the canvas selection too, not the guide.
+    panel.app().run("guide.add", json!({"vertical": true, "pos": 40})).unwrap();
+    panel.app().run("select.set", json!({"ids": [b.0]})).unwrap();
+    let (command, params, enabled) = {
+        let app = panel.app();
+        let tree = DocLayers::new(&app, app.session.active().unwrap());
+        let menu = controls::row_menu(&tree, &MenuTarget::new(Some(LayerRowKey::Layer(RowId::Guide(0)))));
+        menu.iter()
+            .find_map(|r| match r {
+                MenuRow::Entry(e) if e.label().as_str() == "Locate Object" => {
+                    let c = CommandRef::parse_key(e.value().expect("a command")).expect("a command key");
+                    Some((c.id.to_string(), c.params.clone(), e.is_enabled()))
+                }
+                _ => None,
+            })
+            .expect("a guide row's menu has Locate Object")
+    };
+    assert!(enabled, "art is selected");
+    panel.app().run(&command, params).unwrap();
+    assert_eq!(rows_of(&panel.app()), vec![b], "the selected object's row, not the guide's");
+}
+
+/// Collect for Export in a row's menu makes an asset of that row's art, not the canvas selection, and shows the
+/// Asset Export panel with it selected. Picking it again adds no asset and no undo step and still shows it. An empty
+/// layer's entries are off; a layer holding only a path made into a guide has art to collect.
+#[test]
+fn row_menu_collect_for_export_shows_the_new_asset() {
+    use crate::tests::panel_harness::Panel;
+    use craft::keymap::CommandRef;
+
+    let (mut app, layer, [a, b]) = two_rects();
+    name_row(&mut app, layer, "Art");
+    name_row(&mut app, a, "A");
+    name_row(&mut app, b, "B");
+    expand(&mut app, &json!({})).unwrap();
+    app.run("select.set", json!({"ids": [a.0]})).unwrap();
+    let assets = |panel: &Panel| panel.app().session.active().unwrap().doc.assets.iter().map(|x| (x.id, x.nodes.clone())).collect::<Vec<_>>();
+    let shown = |panel: &Panel| crate::panel_docking::visible(&panel.app(), crate::panels::asset_export::ID);
+
+    let mut panel = Panel::new(app, show);
+    assert!(!shown(&panel));
+    let undo = undo_len(&panel.app());
+    row_menu_on(&mut panel, "B");
+    panel.click_menu_item("Collect for Export");
+    panel.click_menu_item("As Single Asset");
+    let made = assets(&panel);
+    assert_eq!(made.iter().map(|(_, nodes)| nodes.clone()).collect::<Vec<_>>(), vec![vec![b]], "the row's art");
+    assert_eq!(undo_len(&panel.app()), undo + 1);
+    assert!(shown(&panel), "Asset Export shows the new asset");
+    assert_eq!(crate::panels::asset_export::selected(&panel.app()), vec![made[0].0], "selected in the panel");
+
+    crate::panel_docking::hide_group(&mut panel.app(), crate::panels::asset_export::ID).unwrap();
+    assert!(!shown(&panel));
+    row_menu_on(&mut panel, "B");
+    panel.click_menu_item("Collect for Export");
+    panel.click_menu_item("As Single Asset");
+    assert_eq!(assets(&panel), made, "no second asset");
+    assert_eq!(undo_len(&panel.app()), undo + 1, "no undo step");
+    assert!(shown(&panel));
+
+    let empty = NodeId(panel.app().run("layer.new", json!({"name": "Empty"})).unwrap()["id"].as_u64().unwrap());
+    let collect_entries = |row: NodeId| {
+        let app = panel.app();
+        let tree = DocLayers::new(&app, app.session.active().unwrap());
+        let menu = controls::row_menu(&tree, &craft::layers::ui::panel::MenuTarget::new(Some(layer_key(row))));
+        let entries = menu.iter().find_map(|r| match r {
+            craft::ui::menu::MenuRow::Submenu(label, entries) if label.as_str() == tl!("Collect for Export") => Some(entries.clone()),
+            _ => None,
+        });
+        let entry = |r: &craft::ui::menu::MenuRow<String>| {
+            let craft::ui::menu::MenuRow::Entry(e) = r else { panic!("a Collect for Export submenu holds entries only") };
+            let c = CommandRef::parse_key(e.value().expect("an entry runs a command")).expect("a command key");
+            (c.id.to_string(), c.params.clone(), e.is_enabled())
+        };
+        entries.expect("a Collect for Export submenu").iter().map(entry).collect::<Vec<_>>()
+    };
+    let collect_enabled = |row| collect_entries(row).iter().map(|e| e.2).collect::<Vec<_>>();
+    assert_eq!(collect_enabled(empty), [false, false], "an empty layer has no art");
+    assert_eq!(collect_enabled(layer), [true, true]);
+    let guides = NodeId(panel.app().run("layer.new", json!({"name": "Guides"})).unwrap()["id"].as_u64().unwrap());
+    panel.app().run("shape.rectangle", json!({"x": 0, "y": 100, "width": 20, "height": 20})).unwrap();
+    panel.app().run("view.guides.make", json!({})).unwrap();
+    assert_eq!(collect_enabled(guides), [true, true], "assets.add collects a path made into a guide");
+
+    panel.app().run("guide.add", json!({"vertical": true, "pos": 40})).unwrap();
+    let guide = panel.app().session.active().unwrap().doc.ruler_guides()[0].id.unwrap();
+    // A ruler guide among the highlighted rows (`layer.locate {id}` of a guide highlights its node).
+    panel.app().session.active_mut().unwrap().layer_rows = vec![layer, guide];
+    let entries = collect_entries(layer);
+    assert_eq!(entries.iter().map(|e| e.2).collect::<Vec<_>>(), [true, true], "highlighted ruler guides do not block collecting art");
+    for (_, params, _) in &entries {
+        assert_eq!(params["ids"], json!([layer.0]), "highlighted ruler guides are left out");
+    }
+    let (command, params, _) = &entries[0];
+    panel.app().run(command, params.clone()).unwrap();
+
+    // The panel menu's entries follow the same rule for the highlighted rows.
+    let panel_entry = |panel: &Panel, ids: &[NodeId]| {
+        let mut states = craft::ui::runtime::commands::CommandStates::default();
+        controls::menu_states(&panel.app(), &mut states);
+        let row = CommandRef::with_params("ui.collectForExport", json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "multiple": false}));
+        states.get(&row).map(craft::ui::runtime::commands::CommandState::is_enabled)
+    };
+    panel.app().session.active_mut().unwrap().layer_rows = vec![empty];
+    assert_eq!(panel_entry(&panel, &[empty]), Some(false), "an empty layer has no art");
+    panel.app().session.active_mut().unwrap().layer_rows = vec![layer, guide];
+    assert_eq!(panel_entry(&panel, &[layer]), Some(true), "the guide is left out");
+
+    panel.app().run("select.set", json!({"ids": [a.0]})).unwrap();
+    panel.app().session.active_mut().unwrap().layer_rows = vec![guide];
+    assert_eq!(panel_entry(&panel, &[]), Some(false), "a ruler guide alone does not fall back to selected art");
+    panel.app().session.active_mut().unwrap().layer_rows = vec![layer, guide];
+
+    // A refused call leaves the assets, the undo history and the panel as they were.
+    crate::panel_docking::hide_group(&mut panel.app(), crate::panels::asset_export::ID).unwrap();
+    panel.app().run("select.none", json!({})).unwrap();
+    let (before, undo) = (assets(&panel), undo_len(&panel.app()));
+    assert!(panel.app().run("ui.collectForExport", json!({"multiple": "yes"})).is_err(), "multiple must be true or false");
+    assert!(panel.app().run("ui.collectForExport", json!({})).is_err(), "nothing selected to collect");
+    assert_eq!((assets(&panel), undo_len(&panel.app())), (before, undo));
+    assert!(!shown(&panel));
 }
 
 /// Whether `a` and `b` are within float rounding of each other.
@@ -1329,6 +1743,156 @@ fn a_target_circle_drop_after_file_revert_leaves_the_restored_appearance_in_plac
     assert_eq!(fill(&panel.app(), b), red, "a target circle drag started after the revert still moves the appearance");
 }
 
+/// The cardinal four-point outline actually painted by the native cell, independently of its constants.
+fn appearance_diamond(shape: &egui::Shape) -> Option<(egui::Pos2, f32, f32)> {
+    let egui::Shape::Path(path) = shape else { return None };
+    if !path.closed || path.fill != egui::Color32::TRANSPARENT || path.points.len() != 4 {
+        return None;
+    }
+    let c = egui::pos2((path.points[0].x + path.points[2].x) / 2.0, (path.points[0].y + path.points[2].y) / 2.0);
+    let r = path.points[0].distance(c);
+    if ![2.5, 1.0].iter().any(|expected| (r - expected).abs() < 1e-4) {
+        return None;
+    }
+    let expected = [c - egui::vec2(0.0, r), c + egui::vec2(r, 0.0), c + egui::vec2(0.0, r), c - egui::vec2(r, 0.0)];
+    path.points.iter().zip(expected).all(|(a, b)| a.distance(b) < 1e-4).then_some((c, r, path.stroke.width))
+}
+
+/// The actual native cell's marks at `name`, read from the fixture's paint output: radius, diamond, width.
+fn target_marks_painted(panel: &mut crate::tests::panel_harness::Panel, name: &str) -> Vec<(f32, bool, f32)> {
+    let center = panel.rect(name).center();
+    let (shapes, _) = panel.paint_at(1.0);
+    let ink = shapes
+        .iter()
+        .find_map(|shape| match shape {
+            egui::Shape::Circle(circle) if circle.center.distance(center) < 0.01 && (circle.radius - 5.0).abs() < 1e-4 => Some(circle.stroke.color),
+            _ => None,
+        })
+        .expect("the cell's outer target ring");
+    for shape in &shapes {
+        if appearance_diamond(shape).is_some_and(|(at, _, _)| at.distance(center) < 0.01)
+            && let egui::Shape::Path(path) = shape
+        {
+            assert_eq!(path.stroke.color, egui::epaint::ColorMode::Solid(ink), "the native marker keeps the target ring's themed ink");
+            assert_eq!(path.stroke.kind, egui::StrokeKind::Middle, "the diamond's stroke is centered on its outline");
+        }
+    }
+    let mut marks: Vec<_> = shapes
+        .iter()
+        .filter_map(|shape| match shape {
+            egui::Shape::Circle(circle)
+                if circle.center.distance(center) < 0.01 && circle.radius < 5.0 && circle.fill == egui::Color32::TRANSPARENT =>
+            {
+                Some((circle.radius, false, circle.stroke.width))
+            }
+            shape => appearance_diamond(shape).filter(|(at, _, _)| at.distance(center) < 0.01).map(|(_, r, width)| (r, true, width)),
+        })
+        .collect();
+    marks.sort_by(|a, b| a.0.total_cmp(&b.0));
+    marks
+}
+
+/// Retain #8757's historical regression name: the own-appearance diamond leaves the actual inner
+/// ring visible, and neither, targeted, styled and both paint four different looks.
+#[test]
+fn a_targeted_circle_with_an_appearance_shows_both_ring_and_dot() {
+    use crate::tests::panel_harness::Panel;
+    let (mut app, _, [a, _]) = two_rects();
+    name_row(&mut app, a, "A");
+    let mut panel = Panel::new(app, show);
+    let neither = target_marks_painted(&mut panel, "Target A");
+    panel.click("Target A");
+    let targeted = target_marks_painted(&mut panel, "Target A");
+    panel.app().session.execute("transparency.set", &json!({"ids": [a.0], "opacity": 30})).unwrap();
+    panel.frame();
+    let both = target_marks_painted(&mut panel, "Target A");
+    panel.app().session.execute("select.none", &json!({})).unwrap();
+    panel.frame();
+    let styled = target_marks_painted(&mut panel, "Target A");
+    let ring = both.iter().find(|m| (m.0 - 2.8).abs() < 1e-4 && !m.1).expect("the actual inner ring");
+    let mark = both.iter().find(|m| m.1).expect("the actual hollow diamond");
+    let outer_extent = mark.0 + mark.2 * std::f32::consts::FRAC_1_SQRT_2;
+    assert!(outer_extent < ring.0 - ring.2 / 2.0 - 0.5, "the diamond {mark:?} covers the ring {ring:?}");
+    assert!((mark.0 - 1.0).abs() < 1e-4);
+    assert_eq!(mark.2, ring.2, "the marker retains the theme's thin stroke");
+    let alone = styled.iter().find(|m| m.1).expect("the standalone diamond");
+    assert!((alone.0 - 2.5).abs() < 1e-4);
+    let looks = [&neither, &targeted, &styled, &both];
+    for (i, x) in looks.iter().enumerate() {
+        for y in &looks[i + 1..] {
+            assert_ne!(x, y, "all four actual cell looks differ");
+        }
+    }
+}
+
+/// Hover and accessibility explain the mark without replacing the contextual row name; the same
+/// native cell still targets its art, while selecting other art leaves its own appearance intact.
+#[test]
+fn appearance_marker_names_its_state_and_keeps_targeting_actions() {
+    use crate::tests::panel_harness::Panel;
+    struct RestoreLanguage(crate::i18n::Lang);
+    impl Drop for RestoreLanguage {
+        fn drop(&mut self) {
+            crate::i18n::set_current(self.0);
+        }
+    }
+    let _language = RestoreLanguage(crate::i18n::current());
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let (mut app, _, [a, b]) = two_rects();
+    name_row(&mut app, a, "A");
+    name_row(&mut app, b, "B");
+    app.session.execute("transparency.set", &json!({"ids": [a.0], "opacity": 30})).unwrap();
+    let mut panel = Panel::new(app, show);
+    let idle = "Target appearance: not targeted, additional appearance or transparency";
+    let active = "Target appearance: targeted, additional appearance or transparency";
+    assert_eq!(panel.description("Target A").as_deref(), Some(idle));
+    assert_eq!(panel.description("Target B").as_deref(), Some("Target appearance: not targeted, basic appearance"));
+    assert_eq!(panel.toggled("Target A"), Some(craft::behavior::Mixed::Same(false)));
+    let before = {
+        let app = panel.app();
+        (app.session.active().unwrap().selection.clone(), undo_len(&app))
+    };
+    panel.hover("Target A");
+    panel.advance(2.0);
+    panel.frame();
+    let (shapes, _) = panel.paint_at(1.0);
+    assert!(shapes.iter().any(|s| matches!(s, egui::Shape::Text(t) if t.galley.text() == idle)), "the native tooltip explains the mark");
+    {
+        let app = panel.app();
+        assert_eq!((app.session.active().unwrap().selection.clone(), undo_len(&app)), before, "hover changes no selection or history");
+    }
+    panel.click("Target A");
+    assert_eq!(targeted(&panel.app()), (Some(a), vec![a]));
+    assert_eq!(panel.description("Target A").as_deref(), Some(active));
+    assert_eq!(panel.toggled("Target A"), Some(craft::behavior::Mixed::Same(true)));
+    panel.click("Target B");
+    assert_eq!(panel.description("Target A").as_deref(), Some(idle));
+    assert_eq!(panel.description("Target B").as_deref(), Some("Target appearance: targeted, basic appearance"));
+    assert_eq!(panel.toggled("Target B"), Some(craft::behavior::Mixed::Same(true)));
+    assert!(target_marks_painted(&mut panel, "Target A").iter().any(|m| m.1), "the appearance stays after targeting other art");
+}
+
+/// The marker's native cell retains appearance move and Alt-copy admission and payloads.
+#[test]
+fn dragging_a_target_circle_moves_or_copies_the_appearance() {
+    use crate::tests::panel_harness::Panel;
+    let (mut app, layer, [a, b]) = two_rects();
+    name_row(&mut app, layer, "Layer");
+    name_row(&mut app, a, "A");
+    name_row(&mut app, b, "B");
+    app.session.execute("transparency.set", &json!({"ids": [a.0], "opacity": 30})).unwrap();
+    let mut panel = Panel::new(app, show);
+    let opacity = |app: &VectorcraftApp, id: NodeId| app.session.active().unwrap().doc.node(id).unwrap().opacity;
+    panel.drag("Target A", "Target B", egui::Modifiers::ALT);
+    {
+        let app = panel.app();
+        assert!((opacity(&app, a) - 0.3).abs() < 1e-6 && (opacity(&app, b) - 0.3).abs() < 1e-6);
+    }
+    panel.drag("Target B", "Target Layer", egui::Modifiers::NONE);
+    let app = panel.app();
+    assert!((opacity(&app, layer) - 0.3).abs() < 1e-6 && opacity(&app, b) == 1.0);
+}
+
 /// The rows find which nodes hold selected art once per revision: frames that change nothing walk no node for the
 /// selection squares, and a new selection walks the tree once.
 #[test]
@@ -1426,4 +1990,57 @@ fn the_order_revision_follows_what_the_display_order_reads() {
     assert_ne!(closed, left, "closing a row moves it");
     name_row(&mut app, a, "A");
     assert_ne!(order(&app), closed, "an edit moves it");
+}
+
+/// The Layers panel beside the Swatches panel, for comparing their footer icons.
+fn layers_and_swatches(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    show(app, ui);
+    crate::panels::swatches::show(app, ui);
+}
+
+/// The texture of the icon drawn inside `rect`, and the part of it the icon shows: icons share packed atlas pages.
+fn icon_texture(shapes: &[egui::Shape], rect: egui::Rect) -> (egui::TextureId, egui::Rect) {
+    shapes
+        .iter()
+        .find_map(|shape| match shape {
+            egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() && rect.contains_rect(mesh.calc_bounds()) => {
+                let uv: Vec<egui::Pos2> = mesh.vertices.iter().map(|v| v.uv).collect();
+                Some((mesh.texture_id, egui::Rect::from_points(&uv)))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no icon drawn in {rect:?}"))
+}
+
+/// Create New Layer shows the icon the other panels' new-item buttons show (here New Swatch), and Create New
+/// Sublayer shows a different one, so the generic new-item glyph adds a layer rather than a sublayer. A click on
+/// each makes a layer directly above the current one and a sublayer inside it.
+#[test]
+fn the_new_item_icon_makes_a_layer_and_the_sublayer_button_has_its_own() {
+    use crate::tests::panel_harness::Panel;
+
+    let (app, layer, _) = two_rects();
+    let mut panel = Panel::new(app, layers_and_swatches);
+    let (shapes, _) = panel.paint_at(2.0);
+    let new_item = icon_texture(&shapes, panel.rect("New Swatch"));
+    let new_layer = icon_texture(&shapes, panel.rect("Create New Layer"));
+    let new_sublayer = icon_texture(&shapes, panel.rect("Create New Sublayer"));
+    assert_eq!(new_layer, new_item, "Create New Layer shows the new-item icon");
+    assert_ne!(new_sublayer, new_item, "Create New Sublayer does not show the new-item icon");
+
+    panel.click("Create New Layer");
+    let added = {
+        let app = panel.app();
+        let doc = &app.session.active().unwrap().doc;
+        let ids: Vec<NodeId> = doc.layers.iter().map(|l| l.id).collect();
+        assert_eq!(ids.len(), 2, "a top-level layer is added");
+        assert_eq!(ids[0], layer, "directly above the current layer");
+        assert!(doc.node(layer).unwrap().children().into_iter().flatten().all(|c| !c.is_layer()), "and not inside it");
+        ids[1]
+    };
+    panel.click("Create New Sublayer");
+    let app = panel.app();
+    let doc = &app.session.active().unwrap().doc;
+    assert_eq!(doc.layers.len(), 2, "no top-level layer is added");
+    assert!(doc.node(added).unwrap().children().into_iter().flatten().any(|c| c.is_layer()), "a sublayer goes inside the current layer");
 }

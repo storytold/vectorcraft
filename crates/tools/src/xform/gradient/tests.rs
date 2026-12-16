@@ -302,8 +302,7 @@ fn a_click_inside_the_art_applies_the_gradient_from_there() {
 fn a_click_on_a_dynamic_instance_with_a_picked_object_names_no_object() {
     use std::sync::Arc;
     use vectorcraft_doc::{Appearance, Node, NodeId, NodeKind, Symbol};
-    let square =
-        Node::path(NodeId(0), vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    let square = Node::path(NodeId(0), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
     let art = Node::group(NodeId(0), vec![Arc::new(square)]);
     let (mut d, _) = doc_with_rect();
     d.symbols.push(Symbol { dynamic: true, name: "One".into(), art: Arc::new(art) });
@@ -452,7 +451,7 @@ fn a_diamond_shows_its_square_and_aspect_handle() {
         for want in [geom.end, geom.start - w, geom.start - u, geom.start + w] {
             assert!(corners.iter().any(|c| c.distance(want) < 1e-9), "{aspect}: {want:?} in {corners:?}");
         }
-        assert!(!squares[0].elements().iter().any(|e| matches!(e, vectorcraft_geom::kurbo::PathEl::CurveTo(..))), "straight sides");
+        assert!(!squares[0].elements().iter().any(|e| matches!(e, craft_geom::kurbo::PathEl::CurveTo(..))), "straight sides");
         assert!(o.contains(&Overlay::Handle { p: Point::new(100.0, 100.0), color: BAR }), "{aspect}: {o:?}");
         let a = Annotator::of(&cx).unwrap();
         assert_eq!(a.hit(&cx, Point::new(100.0, 100.0)), Some(Part::Aspect));
@@ -513,4 +512,93 @@ fn the_annotator_marks_where_the_runs_meet() {
     let quarter = frame * Point::new(0.0, 1.0);
     assert!(lines[0].0.midpoint(lines[0].1).distance(quarter) < 1e-9, "{lines:?} {quarter:?}");
     assert!(ticks(GradientKind::Radial, GradientSpread::Pad).0.is_empty());
+}
+
+/// The annotator uses the selected frame's gradient rather than the character gradient, and
+/// switches back to the characters when the whole type object is selected.
+#[test]
+fn selected_type_paths_annotate_the_frame_paint() {
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+
+    let (mut d, id) = doc_with_rect();
+    let mut frame = GradientPaint::new(Gradient::default());
+    let geom = GradientGeom { start: Point::new(110.0, 120.0), end: Point::new(180.0, 170.0), aspect: 1.0, focal: None };
+    frame.geom = Some(geom);
+    let character = GradientPaint::new(Gradient::new(GradientKind::Radial, two()));
+    let mut text = TextObject::point(Point::new(100.0, 100.0), "Hi", CharStyle { fill: Paint::Gradient(Box::new(character)), ..Default::default() });
+    text.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)) };
+    text.type_path_paint = Some(Box::new(vectorcraft_doc::Appearance::basic(Paint::Gradient(Box::new(frame.clone())), Paint::None, 0.0)));
+    d.node_mut(id).unwrap().kind = NodeKind::Text(Box::new(text));
+    let mut selection = Selection::default();
+    selection.set_type_paths([id]);
+    let paint = paint();
+    let a = Annotator::of(&cx(&d, &selection, &paint)).unwrap();
+    assert_eq!(a.geom, geom);
+    assert_eq!(a.gradient, frame.gradient);
+    selection.type_paths.clear();
+    assert_eq!(Annotator::of(&cx(&d, &selection, &paint)).unwrap().gradient.kind, GradientKind::Radial);
+}
+
+/// Freeform and linear annotators share the selected frame owner, with characters used only for whole text.
+#[test]
+fn type_path_review_freeform_annotator_reads_the_selected_frame() {
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+    let (mut d, id) = doc_with_rect();
+    let freeform = GradientPaint::new(Gradient::new(GradientKind::Freeform, two()));
+    let mut text =
+        TextObject::point(Point::new(100.0, 100.0), "Hi", CharStyle { fill: Paint::Gradient(Box::new(freeform.clone())), ..Default::default() });
+    text.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)) };
+    text.type_path_paint =
+        Some(Box::new(vectorcraft_doc::Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(Gradient::default()))), Paint::None, 0.0)));
+    d.node_mut(id).unwrap().kind = NodeKind::Text(Box::new(text));
+    let mut selection = Selection::default();
+    selection.set_type_paths([id]);
+    let paint = paint();
+    assert!(super::super::freeform::Annotator::of(&cx(&d, &selection, &paint)).is_none());
+    let NodeKind::Text(text) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+    text.type_path_paint.as_mut().unwrap().set_fill(Paint::Gradient(Box::new(freeform)));
+    assert!(super::super::freeform::Annotator::of(&cx(&d, &selection, &paint)).is_some());
+    selection.type_paths.clear();
+    assert!(super::super::freeform::Annotator::of(&cx(&d, &selection, &paint)).is_some());
+    selection.clear();
+    assert!(super::super::freeform::Annotator::of(&cx(&d, &selection, &paint)).is_none());
+}
+
+/// Annotators share the engine fallback when a selected frame lacks the active stroke index.
+#[test]
+fn review6_frame_annotator_resolves_selection_wide_rows() {
+    use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, StrokeLayer, TextKind, TextObject};
+    let (mut d, a) = doc_with_rect();
+    let b = d.alloc_id();
+    let make = |id, lower: bool| {
+        let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
+        t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)) };
+        let grad = |angle| {
+            let mut g = GradientPaint::new(Gradient::default());
+            g.angle = angle;
+            AppearanceItem::Stroke(StrokeLayer::new(Paint::Gradient(Box::new(g)), 3.0))
+        };
+        let mut ap = Appearance::default();
+        if lower {
+            ap.items.push(grad(15.0));
+        }
+        ap.items.push(grad(70.0));
+        t.type_path_paint = Some(Box::new(ap));
+        Node::new(id, NodeKind::Text(Box::new(t)))
+    };
+    *d.node_mut(a).unwrap() = make(a, true);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 1, make(b, false)).unwrap();
+    let mut selection = Selection::default();
+    selection.set_type_paths([a, b]);
+    let paint = paint();
+    let mut context = cx(&d, &selection, &paint);
+    context.fill_active = false;
+    context.appearance_item = Some(1);
+    // Row 1 is absent on B, so both tool and command use the top stroke.
+    assert_eq!(super::paint_item(&context), None);
+    context.appearance_item = Some(0);
+    assert_eq!(super::paint_item(&context), Some(0));
+    context.appearance_item = Some(99);
+    assert_eq!(super::paint_item(&context), None);
 }

@@ -524,6 +524,125 @@ fn until_growth(app: &mut VectorcraftApp) {
 }
 
 #[test]
+fn a_run_waiting_at_its_dialog_asks_for_no_frames() {
+    let mut app = app();
+    start(&mut app, &format!("{FORM} vc.log(w.show());"));
+    assert!(until_window(&mut app));
+    let ctx = app.ui_ctx.clone().unwrap();
+    let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0)));
+    let mut delay = std::time::Duration::ZERO;
+    for _ in 0..5 {
+        let out = crate::testing::part_frame(&mut app, &ctx, egui::RawInput { screen_rect, ..Default::default() }, |app, ui| app.tick(ui.ctx()));
+        delay = out.viewport_output.get(&egui::ViewportId::ROOT).map_or(std::time::Duration::MAX, |v| v.repaint_delay);
+        if delay == std::time::Duration::MAX {
+            break;
+        }
+    }
+    assert_eq!(delay, std::time::Duration::MAX, "the app idles until the person answers");
+    assert!(app.session.script_window().is_some(), "the run still waits at its dialog");
+}
+
+#[test]
+fn a_control_request_while_a_run_waits_at_its_dialog_asks_for_the_next_frame() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = app().with_control(rx);
+    start(&mut app, &format!("{FORM} vc.log(w.show());"));
+    assert!(until_window(&mut app));
+    let ctx = app.ui_ctx.clone().unwrap();
+    let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0)));
+    let drain = |app: &mut VectorcraftApp| {
+        let out = crate::testing::part_frame(app, &ctx, egui::RawInput { screen_rect, ..Default::default() }, |app, ui| app.run_control(ui.ctx()));
+        out.viewport_output.get(&egui::ViewportId::ROOT).map_or(std::time::Duration::MAX, |v| v.repaint_delay)
+    };
+    // A new context asks for a frame or two of its own first.
+    let mut settled = false;
+    for _ in 0..10 {
+        if !drain(&mut app).is_zero() {
+            settled = true;
+            break;
+        }
+    }
+    assert!(settled, "nothing asks for a frame while the run waits");
+    // What MCP's `answer_dialog` sends, which a later pass gives the run.
+    let (req, _reply) = ControlRequest::new("ui.dialog.confirm", json!({}));
+    tx.send(req).unwrap();
+    let delay = drain(&mut app);
+    assert!(delay.is_zero(), "the answer is taken in the next frame: {delay:?}");
+}
+
+#[test]
+fn a_pass_that_gives_the_dialog_s_queued_event_asks_for_the_next_frame() {
+    let mut app = app();
+    start(&mut app, &format!("{FORM} vc.log(w.show());"));
+    assert!(until_window(&mut app));
+    let ctx = app.ui_ctx.clone().unwrap();
+    let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0)));
+    // One pass of the frame's pump, which gives the run the dialog's next queued event.
+    let pass = |app: &mut VectorcraftApp| {
+        let out = crate::testing::part_frame(app, &ctx, egui::RawInput { screen_rect, ..Default::default() }, |app, _| script_window::pump(app));
+        out.viewport_output.get(&egui::ViewportId::ROOT).map_or(std::time::Duration::MAX, |v| v.repaint_delay)
+    };
+    let mut settled = false;
+    for _ in 0..40 {
+        if !pass(&mut app).is_zero() {
+            settled = true;
+            break;
+        }
+    }
+    assert!(settled, "the pump stops asking for the very next frame while nothing waits in the dialog");
+    // A click on Bold that waited in line behind a typed text.
+    with_window(&app, |d| d.queue(&UiEvent::Click(2))).unwrap();
+    assert!(pass(&mut app).is_zero(), "the run the click let go on asks for its next slice");
+    assert!(app.session.script_window().is_none(), "the run took the click and has not waited again yet");
+}
+
+#[test]
+fn a_queued_list_choice_is_not_given_after_a_handler_changed_the_list() {
+    let mut app = app();
+    start(
+        &mut app,
+        "var w = new Window('dialog'); var l = w.add('listbox', undefined, ['a', 'b']); var swap = w.add('button', undefined, 'Swap'); \
+        w.add('button', undefined, 'OK'); swap.onClick = function () { l.removeAll(); l.add('item', 'x'); l.add('item', 'y'); }; \
+        vc.log([w.show(), String(l.selection)]);",
+    );
+    assert!(until_window(&mut app));
+    // A click on Swap, then a choice in the list as it was before Swap's handler ran, both given
+    // in one frame. Swap puts back items with other texts.
+    with_window(&app, |d| {
+        d.queue(&UiEvent::Click(2));
+        d.queue(&UiEvent::Change(1, UiValue::Index(Some(1))));
+    })
+    .unwrap();
+    step(&mut app, Vec::new());
+    assert!(until_window(&mut app), "the script takes the click and waits again");
+    assert_eq!(app.session.script_window().unwrap().nodes[1].items, ["x", "y"]);
+    step(&mut app, Vec::new());
+    assert!(queued(&app).is_empty(), "the choice left the line");
+    assert!(until_window(&mut app));
+    give(&mut app, json!({"event": "click", "control": "OK"})).unwrap();
+    assert!(!until_window(&mut app));
+    assert_eq!(log(&app), json!([[1, "null"]]), "the choice for the old items was not given");
+}
+
+#[test]
+fn a_queued_list_choice_is_given_while_its_list_is_unchanged() {
+    let mut app = app();
+    start(
+        &mut app,
+        "var w = new Window('dialog'); var l = w.add('listbox', undefined, ['a', 'b']); w.add('button', undefined, 'OK'); \
+        vc.log([w.show(), String(l.selection)]);",
+    );
+    assert!(until_window(&mut app));
+    with_window(&app, |d| d.queue(&UiEvent::Change(1, UiValue::Index(Some(1))))).unwrap();
+    step(&mut app, Vec::new());
+    assert!(queued(&app).is_empty(), "the choice left the line");
+    assert!(until_window(&mut app), "the script takes the choice and waits again");
+    give(&mut app, json!({"event": "click", "control": "OK"})).unwrap();
+    assert!(!until_window(&mut app));
+    assert_eq!(log(&app), json!([[1, "b"]]), "the choice for the same items was given");
+}
+
+#[test]
 fn continue_on_the_growth_question_shows_the_dialog_again_with_its_queued_click_and_typed_text() {
     let mut app = app();
     start(
@@ -734,6 +853,9 @@ fn ui_dialog_set_with_an_action_gives_the_event() {
     let fields = json!({"fields": [{"field": "event", "value": "change"}, {"field": "control", "value": "name"}, {"field": "value", "value": "Ann"}], "action": "confirm"});
     let r = run(&mut app, "ui.dialog.set", fields);
     assert_eq!(r["ok"], true, "{r}");
+    // A set with an `action` replies `{dialog, result}`: the dialog as the set left it, and the answer's result.
+    assert!(r["result"]["dialog"]["fields"].is_object(), "{r}");
+    assert!(r["result"].get("result").is_some(), "{r}");
     assert!(until_window(&mut app));
     let r = run(&mut app, "ui.dialog.set", json!({"field": "title", "value": "x"}));
     assert_eq!(r["ok"], false, "the title is read only: {r}");
@@ -1002,6 +1124,13 @@ fn ui_dialog_requests_on_the_script_dialog_are_checked_as_on_other_dialogs() {
     assert_eq!(r["ok"], false, "{r}");
     let r = run(&mut app, "ui.dialog.set", json!({"dialog": id, "action": "confirm"}));
     assert_eq!(r["ok"], false, "{r}");
+    // Cancel waits for that answer too.
+    let r = run(&mut app, "ui.dialog.cancel", json!({"dialog": id}));
+    assert_eq!(r["ok"], false, "{r}");
+    let r = run(&mut app, "ui.dialog.set", json!({"dialog": id, "action": "cancel"}));
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(queued(&app).is_empty(), "the refused cancels queued nothing");
+    assert!(is_open::<CloseQuestion>(&app), "the question stays open");
     assert!(app.session.script_window().is_some(), "the script still waits at its dialog");
     cancel_close_question(&mut app);
     let r = run(&mut app, "ui.dialog.confirm", json!({}));
@@ -1153,4 +1282,51 @@ fn a_queued_text_the_script_refuses_goes_back_in_its_field() {
     give(&mut app, json!({"event": "click", "control": "OK"})).unwrap();
     assert!(!until_window(&mut app));
     assert_eq!(log(&app), json!([[1, "first"]]));
+}
+
+/// While a dialog over the ScriptUI dialog closes with the app's accepted answer at the next pass, a cancel, a confirm
+/// and a set with an `action` are refused: the script gets no event, and the dialog over it keeps that answer. A set
+/// without an `action` still sets the fields. Each request goes to a run of its own.
+#[test]
+fn an_accepted_dialog_over_it_holds_back_its_answers() {
+    use craft::ui::dialog::HeldOk;
+    use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, ParamDialog};
+
+    let click = json!([{"field": "event", "value": "click"}, {"field": "control", "value": "OK"}]);
+    let mut wrong = Vec::new();
+    for (method, params, answers) in [
+        ("ui.dialog.cancel", json!({}), true),
+        ("ui.dialog.set", json!({"fields": [], "action": "cancel"}), true),
+        ("ui.dialog.confirm", json!({}), true),
+        ("ui.dialog.set", json!({"fields": click, "action": "confirm"}), true),
+        ("ui.dialog.set", json!({"fields": click}), false),
+    ] {
+        let mut app = app();
+        start(&mut app, &format!("{FORM} vc.log([w.show(), name.text]);"));
+        assert!(until_window(&mut app));
+        let ctx = app.ui_ctx.clone().unwrap();
+        let parent = open_id(&app, KIND);
+        let over = HostedParamDialog::new(&ctx, "over", DialogFields::new(), |_| ParamDialog::new("over", "Over", vec![]));
+        let options = crate::dialogs::host::HeldOptions { parent: Some(parent), cancel: None };
+        let over = crate::dialogs::host::open_held_with(&mut app, over, |_, _| Ok(()), options).expect("the dialog over it opens");
+        assert!(!with_host(&app, |h, c| h.confirm_by_id(c, over)).unwrap(), "OK waits for the app's answer");
+        for _ in 0..2 {
+            crate::dialogs::host::pump(&mut app, &ctx);
+        }
+        assert_eq!(with_host(&app, |h, _| h.held_state(over)).unwrap(), Some(HeldOk::Accepted), "the app accepted the OK");
+
+        let (req, _) = ControlRequest::new(method, params.clone());
+        let Reply::Done(r) = crate::control::handle(&mut app, &ctx, &req) else { panic!("{method}: not done") };
+        let kept = with_host(&app, |h, _| h.held_state(over)).flatten() == Some(HeldOk::Accepted);
+        let refused = r["error"].as_str().is_some_and(|e| e.contains("accepted answer"));
+        let staged = with_window(&app, |d| {
+            let fields = d.json_fields().unwrap();
+            [fields["event"].clone(), fields["control"].clone()]
+        });
+        let as_expected = if answers { refused } else { r["ok"] == true && staged == Some([json!("click"), json!("OK")]) };
+        if !as_expected || !kept || !queued(&app).is_empty() || app.session.script_window().is_none() {
+            wrong.push(format!("{method} {params}: {r}, the dialog over it keeps its answer: {kept}"));
+        }
+    }
+    assert!(wrong.is_empty(), "not as expected while a dialog over it closes: {wrong:#?}");
 }

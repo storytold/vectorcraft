@@ -157,10 +157,10 @@ fn a_preview_keeps_the_document_filters_families() {
     let mut app = app_with_type(&["Source Serif 4", "Inter"]);
     assert_eq!(used(&mut app), ["inter", "source serif 4"]);
     // The selected text, the only type in Inter, previewed in Source Serif 4.
-    super::apply_preview(&mut app, owner, Preview::Shows("Source Serif 4".into()));
+    super::apply_preview(&mut app, owner, Preview::Shows("Source Serif 4".into()), None);
     assert!(app.session.active().unwrap().interaction.is_some(), "the preview is open");
     assert_eq!(used(&mut app), ["inter", "source serif 4"], "the preview leaves the set as it was");
-    super::apply_preview(&mut app, owner, Preview::Shows("Inter".into()));
+    super::apply_preview(&mut app, owner, Preview::Shows("Inter".into()), None);
     assert_eq!(used(&mut app), ["inter", "source serif 4"], "previewing back changes nothing");
     super::apply_family(&mut app, set("Inter", "Source Serif 4"), None);
     assert_eq!(used(&mut app), ["source serif 4"], "the pick is an edit: Inter is no longer used");
@@ -173,6 +173,43 @@ fn a_preview_keeps_the_document_filters_families() {
 fn the_document_filter_on_an_empty_document_or_none() {
     let mut app = app_with_type(&[]);
     assert!(used(&mut app).is_empty());
+}
+
+/// The font list draws each family's sample in its own face, and egui hints text by default, so a TrueType face
+/// without hinting instructions goes through the automatic hinter. A Hebrew letter in such a face that is a bar 20
+/// by 700 thousandths of an em lays out. The layout runs on a thread of its own, and the test fails when it has not
+/// ended after 300 s.
+#[test]
+fn a_face_without_hinting_instructions_lays_out_a_tall_hebrew_letter() {
+    use egui::epaint::text::{FontData, FontDefinitions, FontFamily, FontId, FontTweak, Fonts, TextOptions};
+    use vectorcraft_text::{FileFontInfo, FileGlyph, build_file_font};
+
+    let mut glyph = FileGlyph { ch: '\u{5d1}', outline: Default::default(), advance: 300.0 };
+    glyph.outline.move_to((0.0, 0.0));
+    glyph.outline.line_to((0.0, 700.0));
+    glyph.outline.line_to((20.0, 700.0));
+    glyph.outline.line_to((20.0, 0.0));
+    glyph.outline.close_path();
+    let info = FileFontInfo { family: "Unhinted Bar".into(), style: "Regular".into(), ..Default::default() };
+    let bytes = build_file_font(&info, &[glyph]).unwrap();
+    let family = FontFamily::Name("Unhinted Bar".into());
+    let mut definitions = FontDefinitions::empty();
+    definitions.font_data.insert("Unhinted Bar".into(), Arc::new(FontData::from_owned(bytes).tweak(FontTweak::default())));
+    definitions.families.insert(family.clone(), vec!["Unhinted Bar".into()]);
+    let options = TextOptions::default();
+    assert!(options.font_hinting, "egui hints text by default");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut fonts = Fonts::new(options, definitions);
+        let mut view = fonts.with_pixels_per_point(1.0);
+        let font_id = FontId::new(14.0, family);
+        let in_face = view.has_glyph(&font_id, '\u{5d1}');
+        let galley = view.layout_no_wrap("\u{5d1}".into(), font_id, egui::Color32::BLACK);
+        tx.send((in_face, galley.size())).ok()
+    });
+    let (in_face, size) = rx.recv_timeout(std::time::Duration::from_secs(300)).unwrap_or_else(|e| panic!("laying out U+05D1: {e}"));
+    assert!(in_face, "the face maps U+05D1");
+    assert!(size.x > 0.0, "the letter is laid out with its advance: {size:?}");
 }
 
 /// A fixed time the Recently Added tests count from.
@@ -244,7 +281,7 @@ fn a_preview_size_asked_for_sets_the_preference_and_keeps_the_preview() {
         vectorcraft_doc::NodeKind::Text(t) => t.first_style().font_family,
         _ => String::new(),
     };
-    super::apply_preview(&mut app, owner, Preview::Shows("Source Serif 4".into()));
+    super::apply_preview(&mut app, owner, Preview::Shows("Source Serif 4".into()), None);
     assert_eq!(font(&app), "Source Serif 4");
     assert!(!app.take_prefs_changed(), "nothing to write yet");
     let undo_depth = |app: &VectorcraftApp| app.session.doc().unwrap().history.undo.len();
@@ -262,7 +299,7 @@ fn a_preview_size_asked_for_sets_the_preference_and_keeps_the_preview() {
     assert_eq!(app.ui.engine_prefs["fontPreviewSize"], "large");
     assert!(app.session.in_interaction(), "the preview is still open");
     assert_eq!(font(&app), "Source Serif 4", "the preview stays on the type");
-    super::apply_preview(&mut app, owner, Preview::Ended);
+    super::apply_preview(&mut app, owner, Preview::Ended, None);
     assert_eq!(font(&app), "Inter");
     app.run("edit.undo", serde_json::json!({})).unwrap();
     assert!(
@@ -272,7 +309,7 @@ fn a_preview_size_asked_for_sets_the_preference_and_keeps_the_preview() {
 }
 
 #[test]
-fn a_highlighted_font_style_applies_only_once_it_is_chosen() {
+fn hovering_a_font_style_previews_and_only_a_pick_enters_history() {
     use craft::ui::contract::Role;
     use egui::{Key, Modifiers};
 
@@ -296,17 +333,68 @@ fn a_highlighted_font_style_applies_only_once_it_is_chosen() {
     let before = state(&panel);
     assert_eq!(before.0, styles[0]);
     panel.click_role("Style", Role::COMBO_BOX);
-    panel.key(Key::ArrowDown, Modifiers::NONE);
+    panel.hover(&styles[1]);
     panel.frame();
-    assert_eq!(state(&panel), before, "a highlighted style changes nothing");
+    assert_eq!(state(&panel), (styles[1].clone(), before.1), "hover previews the style without changing undo history");
     panel.key(Key::Escape, Modifiers::NONE);
     panel.frame();
     assert_eq!(state(&panel), before, "Escape leaves the style as it was");
     panel.click_role("Style", Role::COMBO_BOX);
-    panel.key(Key::ArrowDown, Modifiers::NONE);
-    panel.key(Key::Enter, Modifiers::NONE);
+    panel.hover(&styles[1]);
+    panel.click(&styles[1]);
     panel.frame();
     let (style, undo) = state(&panel);
-    assert_eq!(style, styles[1], "Enter applies the style");
+    assert_eq!(style, styles[1], "the picked style remains after the list closes");
     assert_eq!(undo, before.1 + 1, "the choice is one undo step");
+}
+
+#[test]
+fn changing_selection_cancels_the_hover_preview_before_selecting() {
+    let mut app = app_with_type(&[]);
+    let other = app.run("text.create", serde_json::json!({"x": 20, "y": 100, "text": "Other"})).unwrap()["id"].as_u64().unwrap();
+    let id = app.run("text.create", serde_json::json!({"x": 20, "y": 150, "text": "Preview", "font": "Inter"})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", serde_json::json!({"ids": [id]})).unwrap();
+    let read_font = |app: &VectorcraftApp| match &app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind {
+        vectorcraft_doc::NodeKind::Text(text) => text.first_style().font_family,
+        _ => panic!("expected a text object"),
+    };
+    let owner = egui::Id::unique("changing selection");
+    super::apply_preview(&mut app, owner, Preview::Shows("Source Serif 4".into()), None);
+    assert_eq!(read_font(&app), "Source Serif 4");
+    app.run("select.set", serde_json::json!({"ids": [other]})).unwrap();
+    super::apply_preview(&mut app, owner, Preview::Ended, None);
+    assert_eq!(read_font(&app), "Inter");
+    assert!(!app.session.in_interaction());
+    let state = app.session.active().unwrap();
+    assert!(state.selection.contains(vectorcraft_doc::NodeId(other)));
+    assert!(state.history.redo.is_empty());
+
+    app.run("select.set", serde_json::json!({"ids": [id]})).unwrap();
+    super::apply_preview(&mut app, owner, Preview::Shows("Source Serif 4".into()), None);
+    app.run("document.find", serde_json::json!({"text": "Other"})).unwrap();
+    assert_eq!(read_font(&app), "Source Serif 4");
+    app.run("document.find", serde_json::json!({"text": "Other", "select": true})).unwrap();
+    assert_eq!(read_font(&app), "Inter");
+    assert!(app.session.active().unwrap().selection.contains(vectorcraft_doc::NodeId(other)));
+
+    app.run("select.set", serde_json::json!({"ids": [id]})).unwrap();
+    let undo = app.session.active().unwrap().history.undo.len();
+    super::apply_preview(&mut app, owner, Preview::Shows("Source Serif 4".into()), None);
+    app.run("command.batch", serde_json::json!({"commands": []})).unwrap();
+    assert_eq!(read_font(&app), "Inter");
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+}
+
+#[test]
+fn a_stale_font_picker_cannot_cancel_a_new_interaction() {
+    let mut app = app_with_type(&[]);
+    let id = app.run("text.create", serde_json::json!({"x": 20, "y": 160, "text": "Preview", "font": "Inter"})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", serde_json::json!({"ids": [id]})).unwrap();
+    let owner = egui::Id::unique("stale picker");
+    super::apply_preview(&mut app, owner, Preview::Shows("Source Serif 4".into()), None);
+    assert!(super::owns_preview(&app));
+    app.session.cancel_interaction().unwrap();
+    app.begin_interaction("New edit").unwrap();
+    super::apply_preview(&mut app, owner, Preview::Ended, None);
+    assert_eq!(app.session.active().unwrap().interaction.as_ref().unwrap().label, "New edit");
 }

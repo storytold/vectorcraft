@@ -1,9 +1,9 @@
 //! Area type fitting (Shrink Text to Fit) and type on a path fitting (Dynamic Text).
 
 use crate::*;
+use craft_geom::PathData;
 use kurbo::Shape;
 use vectorcraft_doc::{AreaFit, CharStyle, TextKind, TextRun};
-use vectorcraft_geom::PathData;
 
 const COPY: &str = "Typography is the craft of arranging type to make written language legible, readable and appealing when displayed. \
 The arrangement of type involves selecting typefaces, point sizes, line lengths, line spacing and letter spacing, and adjusting the space \

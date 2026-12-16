@@ -276,7 +276,7 @@ impl MeshReader {
                     *slot = v;
                 }
             }
-            MeshPoint { p, color, opacity, handles: h }
+            MeshPoint::new(p, color, opacity, h)
         };
         let points = vec![
             point(a, [(H_DOWN, a.1), (H_RIGHT, a.2)]),
@@ -506,7 +506,7 @@ fn coons(corners: [Corner; 4], anchors: &[(usize, [f64; 6])], cuts_at: Option<(&
             let (u32_, v32) = (u as f32, v as f32);
             let color = mix(&mix(&ra.3, &rd.3, u32_), &mix(&rb.3, &rc.3, u32_), v32);
             let opacity = (ra.4 * (1.0 - u32_) + rd.4 * u32_) * (1.0 - v32) + (rb.4 * (1.0 - u32_) + rc.4 * u32_) * v32;
-            points.push(MeshPoint { p: surface(u, v).to_point(), color, opacity, handles: h });
+            points.push(MeshPoint::new(surface(u, v).to_point(), color, opacity, h));
         }
     }
     GradientMesh { rows: (vs.len() - 1) as u32, cols: (us.len() - 1) as u32, points }
@@ -785,6 +785,17 @@ mod tests {
         }
     }
 
+    /// A row of patches with as many columns as a mesh keeps is stitched into one mesh; one more
+    /// column is not.
+    #[test]
+    fn a_mesh_with_more_lines_than_are_kept_is_not_stitched() {
+        for (n, kept) in [(MAX_LINES, true), (MAX_LINES + 1, false)] {
+            let r = Grid::new(n, 1).read([n as f64, 1.0]);
+            let at: Vec<(usize, usize)> = (0..n).map(|i| (0, i)).collect();
+            assert_eq!(stitch(&r.cells, &at, 1, n).is_some(), kept, "{n} columns");
+        }
+    }
+
     /// A 2 × 2 mesh comes in as one mesh of 9 shared points, each where the patches put it, with
     /// the colours the separate patches had at every place.
     #[test]
@@ -873,6 +884,7 @@ mod tests {
         }
         r.entry(&[V::Num(0.0), name("E")], Affine::IDENTITY);
         let mesh = r.one_mesh().unwrap();
+        assert_eq!(mesh.points.len(), 9, "{mesh:?}");
         assert!(mesh.points.iter().all(|q| q.p.x.is_finite() && q.p.y.is_finite() && q.handles.iter().all(|h| h.x.is_finite() && h.y.is_finite())));
     }
 
@@ -962,6 +974,7 @@ mod tests {
             assert!(!reader.unread, "{with_opacity} {data_first}");
             let mesh = reader.one_mesh().unwrap();
             let want = if with_opacity { 0.25 } else { 1.0 };
+            assert_eq!(mesh.points.len(), 4, "{with_opacity} {data_first}: {mesh:?}");
             assert!(mesh.points.iter().all(|p| p.opacity == want), "{with_opacity} {data_first}: {mesh:?}");
         }
     }

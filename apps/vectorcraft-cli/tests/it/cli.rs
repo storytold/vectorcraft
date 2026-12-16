@@ -836,3 +836,20 @@ fn runs_without_preferences_remember_nothing() {
     let r = run_in(&config, &[("pdf.preset.list", json!({}))]);
     assert!(r[0]["presets"].as_array().unwrap().iter().all(|p| p["builtIn"] == true));
 }
+
+/// Plain `mcp` takes `--when-closed` for the open window only, and `--connect` still works for one
+/// release but says it is deprecated before it connects.
+#[test]
+fn mcp_when_closed_and_the_deprecated_connect() {
+    let fails = |args: &[&str], why: &str| {
+        let out = Command::new(crate::bin()).args(args).env("VECTORCRAFT_NO_PREFS", "1").stdin(Stdio::null()).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains(why), "{args:?}: {err}");
+        err.into_owned()
+    };
+    fails(&["mcp", "--when-closed", "later"], "--when-closed must be launch, headless or error");
+    fails(&["mcp", "--when-closed", "launch", "--headless"], "--when-closed is for the open window");
+    fails(&["mcp", "--when-closed=error", "--connect", "127.0.0.1:1"], "--when-closed is for the open window");
+    let err = fails(&["mcp", "--connect", "127.0.0.1:1"], "--connect is deprecated");
+    assert!(err.contains("cannot connect") || err.contains("no control token"), "{err}");
+}

@@ -1,9 +1,10 @@
 //! The Selection tool's on-canvas widgets as one canvas control: the symbol 9-slice guides, the Shaper mode widget,
-//! the live mirror axis, the Image Trace split divider and the grid and radial repeat handles.
+//! the live mirror axis, the Image Trace split divider, the grid and radial repeat handles and the Repeater's spacing
+//! and shift handles.
 //!
 //! Each widget is a set of parts in the canvas's press arena, so a press on one stays with the control and one
-//! elsewhere reaches the tool. A part exists only where the Selection tool would let the widget take the press: a
-//! bounding-box handle or a shown centre point keeps its own drag (the parts cut those discs out of their shapes),
+//! elsewhere reaches the tool. Bounding-box handles and shown center points keep their own drags: widget parts
+//! exclude those discs from new presses. Repeater parts remain registered when a preview moves them into a disc,
 //! and a press with Cmd, Ctrl or Alt held belongs to the tool's own gestures. The control paints, declares and
 //! reports presses; [`show`] runs the modules' drag values with the presses and sends their actions to the session,
 //! where one `Begin`..`Commit` is one undo step.
@@ -16,10 +17,10 @@ use craft::ui::canvas::CanvasSpace;
 use craft::ui::contract::{Common, Component, Cx, MeasureCx, Outcome, PaintUi, PartsCx, Pointer as _, Props as _, Role, Show as _};
 use craft::ui::primitives::{PaintShape, StrokeWidth};
 use craft::ui::style::{ComponentStyle, DataColor, StyleColor, StyleCx};
+use craft_geom::{Point, Vec2 as DocVec};
 use egui::{Color32, CornerRadius, Pos2, Rect, Response, Vec2};
-use vectorcraft_geom::{Point, Vec2 as DocVec};
 use vectorcraft_tools::{Action, Mods, PointerEvent, PointerKind, ToolContext};
-use vectorcraft_tools::{mirror, repeat_grid, repeat_radial, select, shaperwidget, trace_split};
+use vectorcraft_tools::{mirror, repeat_grid, repeat_radial, repeater, select, shaperwidget, trace_split};
 
 use super::BodyKind;
 use crate::VectorcraftApp;
@@ -27,9 +28,6 @@ use crate::cursors::tool_cursor;
 
 #[cfg(test)]
 mod tests;
-
-/// Where a press on a bounding-box handle still counts: the circle around the handle that holds its square reach.
-const BOX_HANDLE_REACH: f32 = 5.0 * std::f32::consts::SQRT_2;
 
 /// Which widgets the app's state shows, before the document says which exist.
 #[derive(Clone, Copy, Debug)]
@@ -52,6 +50,7 @@ pub(super) enum Widget {
     Mirror,
     Grid,
     Radial,
+    Repeater,
     Trace,
 }
 
@@ -63,6 +62,7 @@ impl Widget {
             Widget::Mirror => PartKey::new("mirror"),
             Widget::Grid => PartKey::new("grid_repeat"),
             Widget::Radial => PartKey::new("radial_repeat"),
+            Widget::Repeater => PartKey::new("repeater"),
             Widget::Trace => PartKey::new("trace_split"),
         }
     }
@@ -136,7 +136,9 @@ impl Layout {
     pub(super) fn of(cx: &ToolContext, view: &CanvasView, show: Show) -> Self {
         let mut l = Layout::default();
         let at = |p: Point| view.to_screen(p);
-        let boxes: Vec<(Pos2, f32)> = select::bbox_handle_points(cx).into_iter().map(|p| (at(p), BOX_HANDLE_REACH)).collect();
+        // Where a press on a bounding-box handle still counts: the circle around the handle that holds its square reach.
+        let box_reach = (select::bbox_handle_reach(cx) * std::f64::consts::SQRT_2) as f32;
+        let boxes: Vec<(Pos2, f32)> = select::bbox_handle_points(cx).into_iter().map(|p| (at(p), box_reach)).collect();
         let centre_reach = (cx.point_tol() * cx.zoom) as f32;
         let centres = select::shown_centers(cx).into_iter().map(|(_, p)| (at(p), centre_reach));
         let move_cursor = tool_cursor(vectorcraft_tools::Cursor::Move);
@@ -201,6 +203,20 @@ impl Layout {
                 if let Some(cursor) = repeat_grid::cursor(cx, p) {
                     let disc = HitShape::circle(c, repeat_grid::REACH as f32);
                     self.item(Widget::Grid, HitShape::excluding(disc, boxes.to_vec()), tool_cursor(cursor), 1);
+                }
+            }
+        }
+        if let Some(h) = repeater::RepeaterHandles::of(cx.doc, cx.selection) {
+            for (_, p) in h.parts() {
+                let c = at(p);
+                if !c.is_finite() {
+                    continue;
+                }
+                self.grid.push(GridMark { at: c, bar: None });
+                {
+                    let cursor = vectorcraft_tools::Cursor::Move;
+                    let disc = HitShape::circle(c, repeater::REACH as f32);
+                    self.item(Widget::Repeater, HitShape::excluding(disc, boxes.to_vec()), tool_cursor(cursor), 1);
                 }
             }
         }
@@ -410,6 +426,7 @@ pub(super) enum Drag {
     Mirror(mirror::MirrorDrag),
     Grid(repeat_grid::GridDrag),
     Radial(repeat_radial::RadialDrag),
+    Repeater(repeater::RepeaterDrag),
     Trace(trace_split::SplitDrag),
     Nine(vectorcraft_tools::nineslice::GuideDrag),
 }
@@ -422,6 +439,7 @@ impl Drag {
             Widget::Mirror => mirror::MirrorDrag::hit(cx, p, mods).map(Drag::Mirror),
             Widget::Grid => repeat_grid::GridDrag::hit(cx, p, mods).map(Drag::Grid),
             Widget::Radial => repeat_radial::RadialDrag::hit(cx, p, mods).map(Drag::Radial),
+            Widget::Repeater => repeater::RepeaterDrag::hit(cx, p, mods).map(Drag::Repeater),
             Widget::Trace => trace_split::SplitDrag::hit(cx, p, mods).map(Drag::Trace),
             Widget::Nine => vectorcraft_tools::nineslice::GuideDrag::hit(cx, &PointerEvent::new(PointerKind::Down, p.x, p.y)).map(Drag::Nine),
             Widget::Shaper => None,
@@ -433,6 +451,7 @@ impl Drag {
             Drag::Mirror(d) => d.drag(cx, p, mods),
             Drag::Grid(d) => d.drag(p),
             Drag::Radial(d) => d.drag(p),
+            Drag::Repeater(d) => d.drag(p),
             Drag::Trace(d) => d.drag(cx, p),
             Drag::Nine(d) => d.drag(cx, p),
         }
@@ -443,6 +462,7 @@ impl Drag {
             Drag::Mirror(d) => d.finish(),
             Drag::Grid(d) => d.finish(),
             Drag::Radial(d) => d.finish(),
+            Drag::Repeater(d) => d.finish(),
             Drag::Trace(d) => d.finish(),
             Drag::Nine(d) => d.finish(),
         }
@@ -453,6 +473,7 @@ impl Drag {
             Drag::Mirror(d) => d.cancel(),
             Drag::Grid(d) => d.cancel(),
             Drag::Radial(d) => d.cancel(),
+            Drag::Repeater(d) => d.cancel(),
             Drag::Trace(d) => d.cancel(),
             Drag::Nine(d) => d.cancel(),
         }

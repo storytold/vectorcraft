@@ -685,7 +685,9 @@ mod tests {
         let mid = f.split_line(0, 0, 0.5).unwrap();
         assert_eq!((mid, &f.lines[0]), (3, &vec![0, 3, 1, 2]));
         let p = f.points[3];
-        assert!(p.at.y.abs() < 1e-9 && p.at.x > 0.0 && p.at.x < 100.0 && (p.opacity - 0.75).abs() < 1e-6, "on the curve, half way: {p:?}");
+        // The Catmull-Rom segment from (0, 0) to (100, 0), with (200, 0) after it, is at x = 43.75
+        // half way, not at the straight line's 50.
+        assert!(p.at.y.abs() < 1e-9 && (p.at.x - 43.75).abs() < 1e-9 && (p.opacity - 0.75).abs() < 1e-6, "on the curve, half way: {p:?}");
         assert!(f.remove_point(1));
         assert_eq!(f.lines, vec![vec![0, 2, 1]]);
         assert!(f.add_line(vec![0, 9]).is_err() && f.add_line(vec![0]).is_err());

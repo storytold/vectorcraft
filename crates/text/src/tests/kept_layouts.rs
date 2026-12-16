@@ -1,10 +1,10 @@
 //! Layouts kept for the first frame: found only for an equal text object at the same stamp, taken
 //! once, and limited in bytes.
 
+use craft_geom::PathData;
 use kurbo::{Affine, Point};
 use vectorcraft_doc::color::{Color, Gradient, GradientPaint, Paint};
 use vectorcraft_doc::{CharStyle, Dash, RubySpan, TabAlign, TabStop, TextKind, TextObject, TextWrap, WrapShape};
-use vectorcraft_geom::PathData;
 
 use crate::kept::test_shelf::{FRAMES, PER_HASH, TestShelf, bytes_of, stamp};
 use crate::{FontDb, ListMarker, TextLayout, layout};
@@ -282,7 +282,7 @@ fn the_budget_counts_frames_paths_and_markers() {
     let mut with_carets = laid_out(&t);
     let no_carets = bytes_of(&t, &with_carets);
     with_carets.glyphs[0].carets = vec![(0, 0.0); 1000];
-    let anchors = 999 * size_of::<vectorcraft_geom::Anchor>();
+    let anchors = 999 * size_of::<craft_geom::Anchor>();
     let counted = [
         ("frames", with_frames >= plain + 1000 * size_of::<kurbo::Rect>()),
         ("markers", with_markers >= with_frames + 1000),

@@ -345,13 +345,9 @@ fn a_dirty_documents_save_is_written_before_its_package() {
     app.session.execute("prefs.set", &json!({"values": {"backgroundExport": false}})).unwrap();
     app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
     package_dialog(&mut app, &out);
-    let opener = gate.clone();
-    let release = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        opener.open();
-    });
+    let waited = gate.open_on_wait();
     reply(&mut app).unwrap();
-    release.join().unwrap();
+    assert!(waited.get(), "the package waited for the save");
     assert_eq!(written(&files), [doc]);
     assert!(app.background.jobs.is_empty() && !app.session.active().unwrap().is_dirty());
     assert!(app.ui.status.starts_with("Packaged 3 files in "), "the package's status came last: {}", app.ui.status);
@@ -451,14 +447,10 @@ fn a_package_made_at_once_waits_for_one_in_the_background() {
     // the background.
     app.session.execute("prefs.set", &json!({"values": {"backgroundExport": false}})).unwrap();
     package_dialog(&mut app, &out);
-    let opener = gate.clone();
-    let release = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        opener.open();
-    });
+    let waited = gate.open_on_wait();
     reply(&mut app).unwrap();
+    assert!(waited.get(), "the package made at once waited for the one in the background");
     assert!(app.background.jobs.is_empty(), "the package in the background was written first");
-    release.join().unwrap();
     assert_eq!(written(&files).len(), 3);
     assert!(std::path::Path::new(&out).join("card Folder/card.vectorcraft").is_file());
 }
@@ -569,6 +561,23 @@ fn a_background_package_behind_another_dialog_names_every_font_in_the_status() {
     assert!(!status.contains('…'), "{status}");
 }
 
+/// A package written in the background while a panel shows in its icon column's flyout offers to show its folder: the
+/// flyout is not a dialog, and the question asks over it.
+#[test]
+fn a_background_package_asks_while_a_panel_shows_in_its_flyout() {
+    let dir = Folder::new("flyout");
+    let gate = Gate::default();
+    let (mut app, _files) = saved_with_worker(&dir, &gate);
+    package_dialog(&mut app, &dir.path("out"));
+    assert!(press_ok(&mut app));
+    let (mut app, _frame) = crate::opening::tests::panel_in_flyout(app);
+    gate.open();
+    background::wait_all(&mut app);
+    let (_, _, command) = confirm::open_question(&app).expect("the package asks");
+    assert_eq!(command, "file.showPackage");
+    assert_eq!(app.ui.open_panel.as_deref(), Some("imageTrace"), "the flyout stays open");
+}
+
 /// A package status written in English, for one file or several, with or without a folder and a
 /// note, is translated by every catalog when the status bar shows it after a language switch, in
 /// the form the language's plural rule picks for the count, and a folder whose name has a space or
@@ -600,6 +609,33 @@ fn an_english_package_status_is_translated_after_a_language_switch() {
             // The notes are translated too.
             assert!(!shown.contains("linked file") && !shown.contains("not copied"), "{}: {shown}", lang.code());
         }
+    }
+}
+
+#[test]
+fn swedish_package_status_keeps_a_folder_name_ending_in_an_error_phrase() {
+    let lang = crate::i18n::Lang::from_code("sv").expect("Swedish is bundled");
+    let font = "Cannot edit page item Regular";
+    let status = package::package_status(1, None, &format!("(fonts not copied: {font})"));
+    let shown = crate::i18n::message(lang, &status);
+    let expected = crate::i18n::message(lang, "fonts not copied: Mono").replace("Mono", font);
+    assert!(shown.contains(&format!("({expected})")), "{shown}");
+
+    for folder in ["/out/card not found", "/out/card is not available", "/out/sample file(s) in draft"] {
+        let status = package::package_status(1, Some(folder), "");
+        let shown = crate::i18n::message(lang, &status);
+        assert_ne!(shown, status);
+        assert!(shown.contains(folder), "{shown}");
+
+        let export_status = format!("Exported 1 file to {folder}");
+        let shown = crate::i18n::message(lang, &export_status);
+        assert_ne!(shown, export_status);
+        assert!(shown.contains(folder), "{shown}");
+
+        let export_status = format!("Exported {folder}");
+        let shown = crate::i18n::message(lang, &export_status);
+        assert_ne!(shown, export_status);
+        assert!(shown.contains(folder), "{shown}");
     }
 }
 

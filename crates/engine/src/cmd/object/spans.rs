@@ -1,3 +1,4 @@
+use super::effects::preview::BoundsWorkLimit;
 use super::shape::scale_across;
 use super::{Affine, Appearance, Document, Node, NodeId, NodeKind, OrientedBox, Point, Rect};
 
@@ -38,14 +39,15 @@ impl Spans {
     /// that [`open`] opens object by object in its art. Past [`MAX_SPANS`] parts, each object of
     /// `ids` is measured as one. The margins of the visual box without the strokes in symbols' art
     /// ([`scaling_box`]) scale with the strokes, and the rest stay. With `strokes` false, every
-    /// margin stays.
-    pub(super) fn measure(d: &Document, ids: &[NodeId], frame: &OrientedBox, strokes: bool) -> Self {
-        let (symbols, without, art) = (d.symbol_boxes(), d.symbol_boxes().without_art_strokes(), d.symbol_boxes().quick());
+    /// margin stays. The fit cannot use these spans if transformed symbol geometry ran out of work.
+    pub(super) fn measure(d: &Document, ids: &[NodeId], frame: &OrientedBox, strokes: bool) -> Result<Self, BoundsWorkLimit> {
+        let symbols = d.symbol_boxes().with_exact_geometry();
+        let without = d.symbol_boxes().with_exact_geometry().without_art_strokes();
         let to_local = frame.to_doc().inverse();
         let measure = |n: &Node, s: &vectorcraft_doc::SymbolBoxes, visual: bool| match (frame.angle == 0.0, visual) {
             (true, false) => n.geometric_bounds_with(s),
             (true, true) => n.visual_bounds_with(s),
-            (false, _) => n.bounds_in(s, to_local, visual),
+            (false, _) => n.bounds_in_frame(s, to_local, visual),
         };
         // The box the strokes of the plain groups around `n` paint along it, square to `frame`
         // (`Node::painted_by_container`).
@@ -53,16 +55,10 @@ impl Spans {
             if groups.is_empty() {
                 return None;
             }
-            let placed;
-            let n = if frame.angle == 0.0 {
-                n
-            } else {
-                let mut m = n.clone();
-                m.transform(to_local, false);
-                placed = m;
-                &placed
-            };
-            groups.iter().fold(None, |acc, a| vectorcraft_geom::union_opt(acc, n.painted_by_container(a, Some(s))))
+            groups.iter().fold(None, |acc, a| {
+                let b = if frame.angle == 0.0 { n.painted_by_container(a, Some(s)) } else { n.container_strokes_in_frame(a, s, to_local) };
+                craft_geom::union_opt(acc, b)
+            })
         };
         let roots: Vec<&Node> = ids.iter().filter_map(|id| d.node(*id)).collect();
         let mut parts = vec![];
@@ -71,23 +67,25 @@ impl Spans {
         }
         let mut out = Self { x: vec![], y: vec![], strokes };
         for part in parts {
+            if symbols.geometric_work_limit_hit() || without.geometric_work_limit_hit() {
+                return Err(BoundsWorkLimit);
+            }
             let (g, v, vs) = match part {
                 Part::Object(n, groups) => {
                     let Some(g) = measure(n, &symbols, false) else { continue };
-                    let v = vectorcraft_geom::union_opt(measure(n, &symbols, true), painted(n, &groups, &symbols)).unwrap_or(g);
-                    let vs =
-                        if strokes { vectorcraft_geom::union_opt(measure(n, &without, true), painted(n, &groups, &without)).unwrap_or(g) } else { g };
+                    let v = craft_geom::union_opt(measure(n, &symbols, true), painted(n, &groups, &symbols)).unwrap_or(g);
+                    let vs = if strokes { craft_geom::union_opt(measure(n, &without, true), painted(n, &groups, &without)).unwrap_or(g) } else { g };
                     (g, v, vs)
                 }
                 // Measured as the instance's own box measures its art (`Node::visual_bounds_with`):
                 // the strokes at their own weight, those of the plain groups around it in the art
-                // included, and the instances in it by their art boxes.
+                // included, and nested instances measured by their placed outlines.
                 Part::Art(n, xf, grow, kept) => {
                     let mut placed = n.clone();
                     placed.transform(xf, false);
-                    let Some(g) = placed.geometric_bounds_with(&art) else { continue };
-                    let v = placed.visual_bounds_with(&art).map_or(g, |v| v.union(g));
-                    let v = kept.iter().fold(v, |v, a| placed.painted_by_container(a, Some(&art)).map_or(v, |p| v.union(p))).inflate(grow, grow);
+                    let Some(g) = placed.geometric_bounds_with(&symbols) else { continue };
+                    let v = placed.visual_bounds_with(&symbols).map_or(g, |v| v.union(g));
+                    let v = kept.iter().fold(v, |v, a| placed.painted_by_container(a, Some(&symbols)).map_or(v, |p| v.union(p))).inflate(grow, grow);
                     let vs = if strokes { g.inflate(grow, grow) } else { g };
                     (g, v, vs)
                 }
@@ -95,11 +93,11 @@ impl Spans {
             out.x.push(Span { lo: g.x0, hi: g.x1, scaling: [g.x0 - vs.x0, vs.x1 - g.x1], kept: [vs.x0 - v.x0, v.x1 - vs.x1] });
             out.y.push(Span { lo: g.y0, hi: g.y1, scaling: [g.y0 - vs.y0, vs.y1 - g.y1], kept: [vs.y0 - v.y0, v.y1 - vs.y1] });
         }
-        out
+        if symbols.geometric_work_limit_hit() || without.geometric_work_limit_hit() { Err(BoundsWorkLimit) } else { Ok(out) }
     }
 
     /// The visual box after a scale by `sx`, `sy` about `c`.
-    fn visual(&self, c: Point, sx: f64, sy: f64) -> Option<Rect> {
+    pub(super) fn visual(&self, c: Point, sx: f64, sy: f64) -> Option<Rect> {
         let k = if self.strokes { (sx * sy).abs().sqrt() } else { 1.0 };
         let boxes = self.x.iter().zip(&self.y).map(|(x, y)| {
             let ((x0, x1), (y0, y1)) = (x.scaled(c.x, sx, k), y.scaled(c.y, sy, k));
@@ -118,7 +116,7 @@ impl Spans {
     pub(super) fn refit(&self, c: Point, refi: usize, size: [f64; 2], closed: (f64, f64, Point)) -> Option<(f64, f64, Point)> {
         let ([w, h], (sx, sy, at)) = (size, closed);
         let b = self.visual(c, sx, sy)?;
-        let p = vectorcraft_geom::reference_point(b, refi);
+        let p = craft_geom::reference_point(b, refi);
         let tolerance = 1e-12 * [b.x0, b.y0, b.x1, b.y1, w, h, at.x, at.y].iter().fold(1.0, |m: f64, v| m.max(v.abs()));
         let near = |a: f64, b: f64| (a - b).abs() <= tolerance;
         let placed = near(p.x, at.x) && near(p.y, at.y);
@@ -131,7 +129,7 @@ impl Spans {
             return None;
         }
         let b = self.visual(c, tx, ty)?;
-        Some((tx, ty, vectorcraft_geom::reference_point(b, refi)))
+        Some((tx, ty, craft_geom::reference_point(b, refi)))
     }
 
     /// The scales of 0 or more along x and y that give the visual box the size `w` × `h`, each
@@ -192,7 +190,7 @@ enum Part<'a> {
 /// instance without effects or an opacity mask of its own adds the objects of its art, with plain
 /// groups there opened too ([`Part::Art`]), when its symbol's art
 /// measures it, it is not in perspective, and its transform keeps the art square to the frame (a
-/// turned or slanted instance is measured by the box around its turned art box). Anything else is
+/// turned or slanted instance is measured as a single part). Anything else is
 /// one part. Returns false when the parts pass [`MAX_SPANS`].
 fn open<'a>(
     n: &'a Node,
@@ -214,6 +212,8 @@ fn open<'a>(
                 let xf = to_local * *xf;
                 if n.projection().is_none()
                     && square(xf)
+                    && !symbols.rebuilds_when_scaled(n)
+                    && !symbols.draws_sliced_symbols(n)
                     && symbols.art_bounds(symbol).is_some()
                     && let Some(art) = d.symbols.iter().find(|s| s.name == *symbol)
                 {

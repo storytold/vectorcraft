@@ -1,0 +1,446 @@
+use std::collections::HashSet;
+
+use craft::behavior::{IconId, Mixed};
+use egui::{Key, Modifiers, vec2};
+use vectorcraft_engine::Session;
+
+use super::*;
+use crate::VectorcraftApp;
+use crate::menus::Node;
+use crate::state::{CustomToolbar, UiState};
+use crate::tests::panel_harness::Panel;
+use crate::tests::picks::open_dialogs;
+
+const ALIGN_LEFT: &str = r#"object.align {"horizontal":"left"}"#;
+const CMYK: &str = r#"file.documentColorMode {"mode":"cmyk"}"#;
+const RGB: &str = r#"file.documentColorMode {"mode":"rgb"}"#;
+const SETTINGS: &str = r#"edit.preferences {"category":"General"}"#;
+/// The id Object › Group has if it is saved while it is not built.
+const GROUP_BY_PATH: &str = "menu:Object › Group";
+
+/// An app with two rectangles, neither selected, and a blank toolbar called Mine.
+fn app() -> VectorcraftApp {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 10, "height": 10})).unwrap();
+    app.run("shape.rectangle", json!({"x": 80, "y": 50, "width": 30, "height": 30})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
+    crate::testing::windowed(app)
+}
+
+/// The commands of the toolbar called Mine, and the dialogs.
+fn draw(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    footer(app, ui, 1);
+}
+
+/// [`draw`] in a rail of two columns.
+fn draw_two(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    footer(app, ui, 2);
+}
+
+fn footer(app: &mut VectorcraftApp, ui: &mut egui::Ui, columns: usize) {
+    if let Some(id) = app.ui.custom_toolbars.first().map(|bar| bar.id) {
+        crate::custom_toolbars::add_menu(app, ui, id, columns, false);
+    }
+    crate::tests::picks::dialogs(app, ui);
+}
+
+/// The toolbar called Mine with the buttons `ids`, in a window tall enough for its menus.
+fn shown(ids: &[&str], draw: fn(&mut VectorcraftApp, &mut egui::Ui)) -> Panel {
+    let mut app = app();
+    for id in ids {
+        app.run("toolbar.addCommand", json!({"command": id, "toolbar": "Mine"})).unwrap();
+    }
+    let mut panel = Panel::new(app, draw);
+    panel.room(vec2(1200.0, 5000.0));
+    panel.frame();
+    panel
+}
+
+fn commands(app: &VectorcraftApp) -> Vec<String> {
+    app.ui.custom_toolbars[0].commands.clone()
+}
+
+/// The left edges of the selected objects, smallest first.
+fn lefts(app: &VectorcraftApp) -> Vec<f64> {
+    let st = app.session.active().unwrap();
+    let mut lefts: Vec<f64> = st.selection.objects.iter().filter_map(|id| Some(st.doc.node(*id)?.geometric_bounds()?.x0)).collect();
+    lefts.sort_by(f64::total_cmp);
+    lefts
+}
+
+/// The texts of the tooltip of the control named `name`.
+fn tip(panel: &mut Panel, name: &str) -> String {
+    panel.hover(name);
+    panel.advance(2.0);
+    panel.frame();
+    panel.frame();
+    panel.texts().into_iter().map(|(text, _)| text).collect::<Vec<_>>().join("\n")
+}
+
+/// Add Menu Item shows the menu bar in its menus, and a click on Object › Align › Horizontal Align
+/// Left adds that item, whose button aligns the selected objects as the menu item does.
+#[test]
+fn a_menu_item_with_params_of_its_own_is_added_from_the_menu_and_runs() {
+    let mut panel = shown(&[], draw);
+    panel.click("Add Tool…");
+    for row in ["Add Menu Item", "Object", "Align", "Horizontal Align Left"] {
+        panel.click_menu_item(row);
+        panel.frame();
+    }
+    assert_eq!(commands(&panel.app()), [ALIGN_LEFT]);
+    panel.app().run("select.all", json!({})).unwrap();
+    panel.frame();
+    assert_eq!(lefts(&panel.app()), [10.0, 80.0]);
+    panel.click("Horizontal Align Left");
+    assert_eq!(lefts(&panel.app()), [10.0, 10.0], "the button ran the item");
+}
+
+/// Add Command's search finds the menu bar's items that are no results of the Command Palette too,
+/// by their labels and their menus.
+#[test]
+fn add_command_finds_the_menu_bars_items() {
+    let mut panel = shown(&[], |app, ui| {
+        let found = crate::palette::command_matches(app, ui, "horizontal align left", 30);
+        for (id, name) in found {
+            craft::ui::contract::Show::show(craft::ui::display::Text::new(format!("{id}|{name}")), ui);
+        }
+    });
+    panel.frame();
+    let want = format!("{ALIGN_LEFT}|Object › Align › Horizontal Align Left");
+    assert!(panel.texts().iter().any(|(text, _)| *text == want), "{:?}", panel.texts());
+}
+
+/// A button with an icon shows it in place of its label and keeps the label as its name; a label
+/// given with Rename Button… shows in the icon's place, and a command with no icon shows its label.
+#[test]
+fn a_button_shows_its_commands_icon() {
+    let mut panel = shown(&["object.group", "object.path.outlineStroke"], draw);
+    assert!(icon("object.group", ToolIcons::Classic).is_some() && icon("object.path.outlineStroke", ToolIcons::Classic).is_none());
+    assert!(panel.shows("Group") && panel.painted("Group").is_empty(), "Group shows its icon alone");
+    assert_eq!(panel.painted("Outline Stroke").len(), 1, "a command with no icon shows its label");
+    panel.app().run("toolbar.renameCommand", json!({"command": "object.group", "toolbar": "Mine", "label": "Grp"})).unwrap();
+    panel.frame();
+    assert_eq!(panel.painted("Grp").len(), 1, "a label of its own shows");
+}
+
+/// In a rail of two columns two icons that follow each other share a line; in one column each has
+/// its own.
+#[test]
+fn icons_share_a_line_in_a_rail_of_two_columns() {
+    let tops = |draw| {
+        let panel = shown(&["object.group", "object.ungroup", "object.lock"], draw);
+        ["Group", "Ungroup", "Selection"].map(|name| panel.rect(name).top())
+    };
+    let [group, ungroup, lock] = tops(draw);
+    assert!(group < ungroup && ungroup < lock, "one column: {group} {ungroup} {lock}");
+    let [group, ungroup, lock] = tops(draw_two);
+    assert!(group == ungroup && ungroup < lock, "two columns: {group} {ungroup} {lock}");
+}
+
+/// A button is dimmed while its menu item is, its tooltip says why, and a click runs nothing.
+#[test]
+fn a_dimmed_button_says_why() {
+    let mut panel = shown(&[ALIGN_LEFT], draw);
+    assert!(!panel.enabled("Horizontal Align Left"), "nothing is selected");
+    let why = {
+        let app = panel.app();
+        let item = menu_bar_items().find(ALIGN_LEFT).cloned().unwrap();
+        crate::menus::model::off_reason(&app, &item.command, &item.label)
+    };
+    let shown = tip(&mut panel, "Horizontal Align Left");
+    assert!(shown.contains("Object › Align › Horizontal Align Left") && shown.contains(&why), "{why}: {shown}");
+    panel.app().run("select.all", json!({})).unwrap();
+    panel.frame();
+    assert!(panel.enabled("Horizontal Align Left"));
+}
+
+/// A button's tooltip shows its command's shortcut once.
+#[test]
+fn a_tooltip_shows_the_shortcut_once() {
+    let mut panel = shown(&["object.group"], draw);
+    let keys = crate::menus::shortcut_of(&panel.app(), "object.group").expect("Group's shortcut").display(crate::keymap::platform());
+    let shown = tip(&mut panel, "Group");
+    assert_eq!(shown.matches(&keys).count(), 1, "{keys}: {shown}");
+}
+
+/// A button whose menu item is checked is pressed, and follows the item as it changes.
+#[test]
+fn a_button_is_pressed_while_its_menu_item_is_checked() {
+    let mut panel = shown(&[CMYK, RGB], draw);
+    let pressed = |panel: &Panel| ["CMYK Color", "RGB Color"].map(|name| panel.toggled(name));
+    let (on, off) = (Some(Mixed::Same(true)), Some(Mixed::Same(false)));
+    panel.app().run("file.documentColorMode", json!({"mode": "rgb"})).unwrap();
+    panel.frame();
+    assert_eq!(pressed(&panel), [off, on]);
+    panel.click("CMYK Color");
+    assert_eq!(pressed(&panel), [on, off], "the button ran its item");
+}
+
+/// The button of a Window menu panel hides a docked panel and shows it again, as its menu item does.
+#[test]
+fn a_panel_button_hides_the_panel_it_shows() {
+    let mut panel = shown(&["panel:layers"], draw);
+    let visible = |panel: &Panel, id| crate::panel_docking::visible(&panel.app(), id);
+    panel.app().run("window.collapseDock", json!({"collapsed": false})).unwrap();
+    panel.app().run("window.panel.dock", json!({"panel": "layers", "side": "End"})).unwrap();
+    panel.app().run("window.panel.dock", json!({"panel": "links", "onto": "layers"})).unwrap();
+    panel.app().run("window.panel.activate", json!({"panel": "layers"})).unwrap();
+    panel.frame();
+    assert!(visible(&panel, "layers"));
+    assert_eq!(panel.toggled("Layers"), Some(Mixed::Same(true)));
+    panel.click("Layers");
+    assert!(!visible(&panel, "layers"), "the first click hides Layers");
+    assert!(visible(&panel, "links"), "the neighboring tab stays open");
+    panel.click("Layers");
+    assert!(visible(&panel, "layers"), "the second click shows Layers");
+}
+
+/// The button of a "…" item with params of its own opens the dialog its menu item opens, and is
+/// dimmed while that item is.
+#[test]
+fn a_dialog_items_button_opens_its_dialog() {
+    let item = menu_bar_items().items.iter().find(|item| item.label == "1 Color Job…").cloned().unwrap();
+    let mut panel = shown(&[&item.id], draw);
+    assert!(!panel.enabled("1 Color Job"), "nothing is selected");
+    panel.app().run("select.all", json!({})).unwrap();
+    panel.frame();
+    assert!(open_dialogs(&panel.app()).is_empty());
+    let mut by_menu = app();
+    by_menu.run("select.all", json!({})).unwrap();
+    let (id, params) = menus::click_target(&item.label, &item.command.id, &item.command.params);
+    assert_eq!(item.run(), CommandRef::with_params(id.clone(), params.clone()));
+    menus::invoke(&mut by_menu, &id, params);
+    panel.click("1 Color Job");
+    panel.frame();
+    assert_eq!(open_dialogs(&by_menu).len(), 1, "the menu item opens one");
+    assert_eq!(open_dialogs(&panel.app()).len(), 1, "and so does the button");
+}
+
+/// Two items that are not built yet.
+fn unbuilt() -> MenuBarItems {
+    let light = menus::sub("Light", vec![menus::todo("Glow Later…"), menus::todo("Shine Later…")]);
+    MenuBarItems::of(vec![("Effect", vec![light])], Target::Linux)
+}
+
+/// The buttons of the [`unbuilt`] items, the second with an icon.
+fn draw_unbuilt(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    for (item, icon) in unbuilt().items.iter().zip([None, Some("lock")]) {
+        let look = crate::custom_toolbars::CommandLook { id: item.id.clone(), text: Some(item.text(Lang::EN)), own: None, icon };
+        crate::custom_toolbars::command_button(app, ui, "Mine", &look, (0, 1), false);
+    }
+}
+
+/// An item that is not built yet can be held under an id of its own: its button is dimmed, says so,
+/// and runs nothing.
+#[test]
+fn an_item_that_is_not_built_yet_is_a_dimmed_button() {
+    let items = unbuilt();
+    let ids: Vec<&str> = items.items.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(ids, ["menu:Effect › Light › Glow Later…", "menu:Effect › Light › Shine Later…"]);
+    for (id, item) in ids.iter().zip(&items.items) {
+        assert_eq!(items.find(id).map(|found| &found.label), Some(&item.label));
+        assert!(!item.built());
+    }
+    let names = ["Glow Later", "Shine Later"];
+    let mut panel = shown(&[], draw_unbuilt);
+    let runs = panel.app().run_count;
+    for name in names {
+        panel.key(Key::Tab, Modifiers::NONE);
+        assert!(panel.focused(name), "Tab focuses {name}");
+        panel.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(panel.app().run_count, runs, "Enter on {name} runs nothing");
+    }
+    for name in names {
+        let mut panel = shown(&[], draw_unbuilt);
+        assert!(!panel.enabled(name));
+        let runs = panel.app().run_count;
+        panel.click(name);
+        assert_eq!(panel.app().run_count, runs, "a click on {name} runs nothing");
+        let shown = tip(&mut panel, name);
+        assert!(shown.contains(&format!("Effect › Light › {name}…")), "{shown}");
+        assert_eq!(shown.matches(crate::menus::model::TODO_TOOLTIP).count(), 1, "{shown}");
+    }
+}
+
+/// A button saved while its item was not built is the item's, with its label, once its place in the
+/// menus holds a built one: the toolbar holds the item once, by either id.
+#[test]
+fn a_button_saved_before_its_item_was_built_is_the_items() {
+    let mut app = app();
+    let mut saved = serde_json::to_value(&app.ui).unwrap();
+    let bar = json!({"id": 1, "name": "Mine", "slots": [["pen"]], "commands": ["object.lock", GROUP_BY_PATH, "object.group"], "labels": {GROUP_BY_PATH: "Grp"}});
+    saved["custom_toolbars"] = json!([bar]);
+    app.ui = serde_json::from_value::<UiState>(saved).unwrap().sanitized();
+    assert_eq!(commands(&app), ["object.lock", "object.group"]);
+    assert_eq!(app.ui.custom_toolbars[0].labels["object.group"], "Grp");
+    let mut run = |id: &str, p: Value| app.run(id, p);
+    let added = run("toolbar.addCommand", json!({"command": GROUP_BY_PATH, "toolbar": "Mine", "at": 0})).unwrap();
+    assert_eq!(added, json!(["object.group", "object.lock"]), "it moves");
+    run("toolbar.renameCommand", json!({"command": GROUP_BY_PATH, "toolbar": "Mine", "label": "G"})).unwrap();
+    assert!(run("toolbar.addCommand", json!({"command": "menu:Object › No Such Item", "toolbar": "Mine"})).is_err());
+    let left = run("toolbar.removeCommand", json!({"command": GROUP_BY_PATH, "toolbar": "Mine"})).unwrap();
+    assert_eq!(left, json!(["object.lock"]));
+}
+
+/// Every item is held, under its own id, by its command's id and its params too.
+#[test]
+fn a_command_with_its_items_params_is_the_item() {
+    let mut app = app();
+    let item = menu_bar_items().items.iter().find(|item| item.label == "Clean Up…").cloned().unwrap();
+    assert!(!item.command.params.is_null() && item.id == "object.path.cleanUp");
+    let spaced = item.command.key().replace(':', ": ");
+    for command in [item.command.key(), spaced] {
+        let added = app.run("toolbar.addCommand", json!({"command": command, "toolbar": "Mine"})).unwrap();
+        assert_eq!(added, json!(["object.path.cleanUp"]), "{command}");
+    }
+    let all = menu_bar_items();
+    for item in &all.items {
+        let found = all.find(&item.command.key()).map(|found| found.run());
+        assert!(found.is_none_or(|run| run == item.run()), "{}", item.id);
+    }
+}
+
+/// Add Menu Item's rows are those of the platform's menu bar, and every item is found whatever the
+/// platform.
+#[test]
+fn the_rows_are_the_platforms() {
+    for (target, mac) in [(Target::Mac, true), (Target::Windows, false), (Target::Linux, false), (Target::Web, false)] {
+        let items = MenuBarItems::of(menus::menu_tree(), target);
+        let titles: Vec<&str> = items.rows.iter().map(|row| if let Row::Menu(title, _) = row { title.as_str() } else { "" }).collect();
+        assert_eq!(titles.contains(&"VectorCraft"), mac, "{target:?}: {titles:?}");
+        assert!(titles.contains(&"Object"), "{target:?}: {titles:?}");
+        let Some(Row::Menu(_, file)) = items.rows.iter().find(|row| matches!(row, Row::Menu(title, _) if title == "File")) else {
+            panic!("{target:?}: no File menu");
+        };
+        let exit = file.iter().any(|row| matches!(row, Row::Item(_, label) if label == "Exit"));
+        assert_eq!(exit, target == Target::Windows, "{target:?}: only Windows has File › Exit");
+        assert!(items.find(SETTINGS).is_some() && items.find("edit.preferences").is_some(), "{target:?}");
+    }
+}
+
+/// The button of Settings' first page shows the shortcut its menu item shows.
+#[test]
+fn a_settings_page_shows_the_preferences_shortcut() {
+    let mut panel = shown(&[SETTINGS], draw);
+    let keys = crate::menus::shortcut_of(&panel.app(), "edit.preferences").expect("Preferences' shortcut").display(crate::keymap::platform());
+    let shown = tip(&mut panel, "General");
+    assert_eq!(shown.matches(&keys).count(), 1, "{keys}: {shown}");
+}
+
+#[test]
+fn a_settings_page_button_opens_preferences_on_that_page() {
+    let mut panel = shown(&[r#"edit.preferences {"category":"Units"}"#], draw);
+    panel.click("Units");
+    panel.frame();
+    let app = panel.app();
+    assert_eq!(crate::prefs_dialog::page(&app), Some("Units"));
+    assert!(open_dialogs(&app).is_empty());
+}
+
+/// A toolbar's menu items are saved with it and load again, a toolbar saved before them loads
+/// unchanged, and an id nothing has stays, dimmed, with the rest.
+#[test]
+fn menu_items_are_saved_with_their_toolbar() {
+    let mut app = app();
+    for id in ["object.group", ALIGN_LEFT, "panel:layers"] {
+        app.run("toolbar.addCommand", json!({"command": id, "toolbar": "Mine"})).unwrap();
+    }
+    let load = |ui: &Value| serde_json::from_value::<UiState>(ui.clone()).unwrap().sanitized();
+    let mut saved = serde_json::to_value(&app.ui).unwrap();
+    assert_eq!(load(&saved).custom_toolbars, app.ui.custom_toolbars);
+    let old = json!({"id": 1, "name": "Mine", "slots": [["pen", "curvature"]]});
+    saved["custom_toolbars"] = json!([old]);
+    let loaded = load(&saved).custom_toolbars;
+    let bar: CustomToolbar = serde_json::from_value(old).unwrap();
+    assert_eq!(loaded, [bar], "a toolbar of tools alone");
+    let mixed = ["object.group", "no.such", r#"object.align {"horizontal":"sideways"}"#, "menu:Nowhere › Nothing", ALIGN_LEFT];
+    saved["custom_toolbars"] = json!([{"id": 1, "name": "Mine", "slots": [["pen"]], "commands": mixed}]);
+    app.ui = load(&saved);
+    assert_eq!(commands(&app), mixed);
+    let mut panel = Panel::new(app, draw);
+    panel.room(vec2(1200.0, 5000.0));
+    panel.app().run("select.all", json!({})).unwrap();
+    panel.frame();
+    for gone in &mixed[1..4] {
+        assert!(!panel.enabled(gone), "{gone} is dimmed");
+    }
+    assert!(panel.enabled("Group") && panel.enabled("Horizontal Align Left"));
+}
+
+/// Every item a toolbar can hold has a button with a label, and items that share an id run the same
+/// command.
+#[test]
+fn every_menu_item_has_a_button() {
+    let all = menu_bar_items();
+    assert!(all.items.len() > 400, "{}", all.items.len());
+    for item in &all.items {
+        assert!(can_hold(&item.id), "{}", item.id);
+        let first = all.find(&item.id).unwrap();
+        assert_eq!(first.run(), item.run(), "{}", item.id);
+    }
+    let names: HashSet<String> = all.items.iter().map(|item| item.text(Lang::EN).name).collect();
+    assert_eq!(names.len(), all.items.len(), "each place in the menus has a name of its own");
+}
+
+/// The menus' rows for the user's own files, fonts, views and libraries, installed plug-ins' rows
+/// and the language rows are left out, and nothing else is.
+#[test]
+fn rows_that_list_the_users_own_things_are_left_out() {
+    fn walk(nodes: &[Node], out: &mut Vec<CommandRef>) {
+        for node in nodes {
+            match node {
+                Node::Item(item) if left_out(item).is_some() => out.push(item.command.clone()),
+                Node::Submenu { children, .. } => walk(children, out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (_, nodes) in menus::menu_tree() {
+        walk(&nodes, &mut out);
+    }
+    let families = [
+        "file.openRecent",
+        "type.recentFont",
+        "select.recall",
+        "view.goto",
+        "window.user",
+        "perspective.grid.user",
+        "app.language",
+        "text.setStyle",
+        menus::PLACEHOLDER,
+        crate::scripts_menu::COMMAND,
+        crate::dialogs::perspective_presets::SLOT,
+    ];
+    let odd: Vec<_> = out.iter().filter(|c| !families.iter().any(|f| c.id.starts_with(f)) && !menus::lists_plugin(&c.id, &c.params)).collect();
+    assert!(odd.is_empty(), "{odd:?}");
+    let items = menu_bar_items();
+    assert!(items.items.iter().any(|item| item.command.params == json!({"size": 12})), "Type › Size is held");
+    let fonts = |item: &&MenuBarItem| item.command.id == "text.setStyle" && item.command.params.get("font").is_some();
+    assert!(!items.items.iter().any(|item| fonts(&item)), "Type › Font is not");
+}
+
+/// Each icon in the table is one the app has, stands for a command a toolbar can hold, and is no
+/// other's in the table.
+#[test]
+fn the_icons_are_the_apps() {
+    crate::icons::register();
+    let mut seen = HashSet::new();
+    for (id, name) in ICONS {
+        assert!(can_hold(id), "{id}");
+        assert!(craft::ui::primitives::has_icon(&IconId::new(name)), "{id}: no icon {name}");
+        assert!(seen.insert(*name), "{name} is used twice");
+        assert_eq!(icon(id, ToolIcons::Current), Some(*name));
+    }
+    assert_eq!(icon(ALIGN_LEFT, ToolIcons::Current), Some("align-start-vertical"));
+    assert_eq!(icon(r#"tool.select {"tool":"smartPen"}"#, ToolIcons::Current), crate::panels::command_icon("tool:smartPen", ToolIcons::Current));
+    assert_eq!(icon("panel:layers", ToolIcons::Current), crate::state::rail_panel("layers").map(|p| p.2));
+    assert_eq!(icon("effect:stylize.dropShadow", ToolIcons::Current), None, "no placeholder");
+    for item in &menu_bar_items().items {
+        for tools in [ToolIcons::Current, ToolIcons::Classic] {
+            assert_ne!(icon(&item.id, tools), Some("rect_dashed"), "{}: the icon of a tool with none", item.id);
+        }
+    }
+}

@@ -55,12 +55,19 @@ pub struct Services {
     /// The system clipboard (desktop). Without it (tests, the web before its host sets one) copies
     /// stay inside the app.
     pub clipboard: Option<Box<dyn ClipboardBackend>>,
+    /// Takes a clipboard snapshot whose data can be read on the paste worker.
+    pub clipboard_read_later: Option<crate::sysclip::PrepareClipboardRead>,
+    /// The clipboard sequence recorded by the last successful write on this host.
+    pub clipboard_written_sequence: Option<fn() -> Option<u32>>,
+    /// The system clipboard's change counter, sampled around a paste of a picture beside its address.
+    /// The counter can also move when an app supplies a format on demand.
+    pub clipboard_changes: Option<Box<dyn Fn() -> Option<u64>>>,
     /// Makes a second clipboard connection on the paste probe's own thread (Linux), so an
     /// unresponsive clipboard owner never stalls a frame. Without it Paste checks the clipboard in
     /// line, a few times a second.
     pub clipboard_probe: Option<Box<dyn FnOnce() -> Box<dyn ClipboardBackend> + Send>>,
     /// The pen the host reads itself (tablet APIs the window system doesn't route): the same
-    /// handle the host installs for the framework's pointer feed.
+    /// handle the host installs for the framework's pointer feed ([`crate::stylus::share_pen`]).
     pub pen: Option<PenSource>,
     /// Told whether the active tool reads an airbrush pen's finger wheel (Windows: the host opens
     /// the tablet driver's Wintab context only while it does). Without it nothing is told.
@@ -83,6 +90,8 @@ pub struct Services {
     pub page_inbox: Option<Inbox>,
     /// Web: trigger a browser download instead of writing a path.
     pub download: Option<DownloadFn>,
+    /// Web: saves go to a hosting page that keeps files by name.
+    pub host_bridge: bool,
     /// Files that arrived asynchronously to be placed (web: dropped on the canvas).
     pub place_inbox: Option<place::PlaceInbox>,
     /// File → Show in Folder: select a file in the system file manager (desktop).
@@ -101,6 +110,11 @@ pub struct Services {
     /// Open a file (or a folder) in the system's default app for it (desktop: Edit Original, Show
     /// Package). Without it (the web) those answer with an error.
     pub open_file: Option<RevealFn>,
+    /// Open a `file:` URL of a file the app wrote (View PDF after Saving, Save for Web's and SVG
+    /// Options' Show in Browser) in the web browser (desktop). The UI runtime's link
+    /// opener opens only `http`, `https` and `mailto` links. Without it the URL goes to egui like
+    /// any other link.
+    pub open_file_url: Option<RevealFn>,
     /// Open a file in PhotoCraft where it is installed (desktop: Edit Original of a raster image
     /// with Preferences › File Handling › Use System Defaults for Edit Original off); `Ok(false)`
     /// when it isn't. Without it Edit Original uses `open_file`.

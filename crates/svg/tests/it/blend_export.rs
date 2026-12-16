@@ -1,12 +1,12 @@
 //! Blend modes and opacity masks in SVG export look as on the canvas: every mode follows the
 //! reference formulas when resvg draws the file, and masks take luminance the canvas's way.
 
+use craft_geom::{Point, Rect, shapes};
 use craft_svg::tree::draw::resvg;
 use craft_svg::tree::usvg::roxmltree;
 use vectorcraft_color::blend::blend_rgb;
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{Appearance, CharStyle, Document, Node, NodeKind, OpacityMask, TextObject};
-use vectorcraft_geom::{Point, Rect, shapes};
 use vectorcraft_svg::{ExportOptions, export};
 use vectorcraft_testkit::raster::{Image, render_artboard};
 
@@ -132,7 +132,7 @@ fn a_knockout_group_with_a_brushed_stroke_keeps_its_masks() {
     let below = rect(&mut d, Rect::new(0.0, 0.0, 40.0, 40.0), [200, 0, 0]);
     let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::rgb8(0, 0, 200)), 8.0);
     stroke.brush = Some("Bristle Round".into());
-    let line = shapes::line(vectorcraft_geom::Point::new(5.0, 20.0), vectorcraft_geom::Point::new(35.0, 20.0));
+    let line = shapes::line(craft_geom::Point::new(5.0, 20.0), craft_geom::Point::new(35.0, 20.0));
     let top = Node::path(d.alloc_id(), line, Appearance { items: vec![vectorcraft_doc::AppearanceItem::Stroke(stroke)], ..Default::default() });
     let mut group = Node::group(d.alloc_id(), vec![below.into(), top.into()]);
     group.knockout = vectorcraft_doc::Knockout::On;
@@ -333,13 +333,12 @@ fn a_masked_group_spans_its_region_when_its_art_paints_past_its_shapes() {
             }
             InSymbol => {
                 d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Square".into(), art: std::sync::Arc::new(red) });
-                let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: vectorcraft_geom::Affine::IDENTITY });
+                let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: craft_geom::Affine::IDENTITY });
                 group(&mut d, instance)
             }
             OverriddenSymbol => {
                 d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "Square".into(), art: std::sync::Arc::new(red) });
-                let mut instance =
-                    Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: vectorcraft_geom::Affine::IDENTITY });
+                let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: craft_geom::Affine::IDENTITY });
                 let fill = Some(Paint::solid(Color::rgb8(255, 0, 0)));
                 instance.extras_mut().symbol_overrides.push(vectorcraft_doc::symbol_overrides::SymbolOverride { fill, ..Default::default() });
                 group(&mut d, instance)
@@ -381,6 +380,38 @@ fn a_masked_group_spans_its_region_when_its_art_paints_past_its_shapes() {
         let svg = export(&d, &ExportOptions::default());
         let want = shadowed || path_shadowed;
         assert_eq!(svg.contains("visibility=\"hidden\""), want, "type {shadowed}, path {path_shadowed}:\n{svg}");
+    }
+}
+
+/// A masked group holding area type spans its mask's region when the filled type path has a
+/// visible stack or fill-row raster effect. Hidden effects do not add a spanning rectangle.
+#[test]
+fn a_masked_group_spans_its_region_for_type_path_raster_effects() {
+    for id in ["stylize.dropShadow", "blur.gaussian"] {
+        for row in [false, true] {
+            for visible in [false, true] {
+                let mut d = Document::new(100.0, 60.0);
+                let mut t = TextObject::point(Point::ZERO, "Area", CharStyle::default());
+                t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 40.0)) };
+                let mut ap = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+                let fx = vectorcraft_doc::Effect { id: id.into(), params: serde_json::json!({"x": 5, "y": 10, "blur": 3, "radius": 3}), visible };
+                if row {
+                    ap.items[0].effects_mut().push(fx);
+                } else {
+                    ap.effects.push(fx);
+                }
+                t.type_path_paint = Some(Box::new(ap));
+                let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+                assert!(text.appearance.items.is_empty() && text.appearance.effects.is_empty());
+                let mut group = Node::group(d.alloc_id(), vec![text.into()]);
+                let art = rect(&mut d, Rect::new(0.0, 0.0, 100.0, 60.0), [255, 255, 255]);
+                group.extras_mut().mask = Some(Box::new(OpacityMask::new(art, false)));
+                add(&mut d, group);
+                let svg = export(&d, &ExportOptions::default());
+                assert_eq!(spanning_rects(&svg), (visible, visible), "{id}, row {row}, visible {visible}:\n{svg}");
+                assert_eq!(svg.contains("<filter "), visible, "{id}, row {row}, visible {visible}:\n{svg}");
+            }
+        }
     }
 }
 

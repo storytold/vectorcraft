@@ -1,7 +1,7 @@
+use craft_geom::{Affine, shapes};
 use serde_json::json;
 use vectorcraft_doc::color::Color;
 use vectorcraft_doc::{AppearanceItem, BlendSpacing, BlendSpec, Document, FillLayer, ImageObject, NodeId, StrokeLayer, Symbol};
-use vectorcraft_geom::{Affine, shapes};
 
 use super::*;
 
@@ -184,8 +184,7 @@ fn a_clipping_groups_solid_is_built_from_its_art_inside_the_clip() {
     // A compound path counts as one shape at the depth limit: a symbol's art nested as deep as a
     // path may be also takes a compound path there.
     let square = rect(80, 0.0, 0.0, 10.0, 10.0, 0.0);
-    let mut compound =
-        Node::new(NodeId(81), NodeKind::Compound { children: vec![Arc::new(square.clone())], rule: vectorcraft_geom::FillRule::NonZero });
+    let mut compound = Node::new(NodeId(81), NodeKind::Compound { children: vec![Arc::new(square.clone())], rule: craft_geom::FillRule::NonZero });
     compound.appearance = square.appearance.clone();
     let mut seen = vec![];
     for levels in 60..70 {

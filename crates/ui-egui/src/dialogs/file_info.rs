@@ -20,7 +20,7 @@ use craft::ui::choice::{Radio, RadioGroup, Rating};
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _, Trigger, clicked};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, HoldsOk, StackDialog, dialog_id};
 use craft::ui::display::Divider;
-use craft::ui::form::Field;
+use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::Stack;
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::notices::{Notice, NoticeLayout};
@@ -279,52 +279,59 @@ impl FileInfoDialog {
         std::mem::take(&mut self.templates.requests)
     }
 
-    /// The rows of the form.
+    /// The rows of the form. The rows above the boxes, and the rows in each box, share one label column, so their
+    /// controls start at one x.
     fn rows(ui: &mut egui::Ui, fields: &mut Info) {
-        for (key, label) in [("title", tl!("Document Title:")), ("author", tl!("Author:")), ("authorTitle", tl!("Author Title:"))] {
-            text_row(ui, fields, key, label, 1);
-        }
-        text_row(ui, fields, "description", tl!("Description:"), 3);
-        let mut stars = fields.get("rating").and_then(Value::as_u64).and_then(|r| u8::try_from(r).ok()).unwrap_or(0);
-        let shown = stars;
-        Field::new(tl!("Rating:")).show(ui, |ui, _| {
-            Rating::new(Bind::bound(&mut stars), MAX_RATING).show(ui);
-        });
-        if stars != shown {
-            fields.insert("rating".into(), json!(stars));
-        }
-        let mut list = keywords(fields);
-        Field::new(tl!("Keywords:")).show(ui, |ui, _| {
-            ChipField::new(tl!("Keywords:"), Bind::bound(&mut list)).show(ui);
-        });
-        let list = merge_keywords(Vec::new(), list.iter().map(String::as_str));
-        if list != keywords(fields) {
-            fields.insert("keywords".into(), json!(list));
-        }
-        GroupBox::new(tl!("Copyright"), None).show(ui, |ui, _| {
-            let entries: Vec<Entry<String>> = CopyrightStatus::ALL.iter().map(|c| Entry::new(c.id().to_string(), c.label())).collect();
-            let mut status = text_of(fields, "copyrightStatus");
-            let shown = status.clone();
-            Field::new(tl!("Copyright Status:")).show(ui, |ui, _| {
-                Select::new(tl!("Copyright Status:"), Bind::bound(&mut status), &entries).show(ui);
-            });
-            if status != shown {
-                fields.insert("copyrightStatus".into(), json!(status));
+        FieldGroup::new(tl!("File Info")).show(ui, |ui, _| {
+            for (key, label) in [("title", tl!("Document Title:")), ("author", tl!("Author:")), ("authorTitle", tl!("Author Title:"))] {
+                text_row(ui, fields, key, label, 1);
             }
-            text_row(ui, fields, "copyrightNotice", tl!("Copyright Notice:"), 2);
-            text_row(ui, fields, "copyrightUrl", tl!("Copyright Info URL:"), 1);
+            text_row(ui, fields, "description", tl!("Description:"), 3);
+            let mut stars = fields.get("rating").and_then(Value::as_u64).and_then(|r| u8::try_from(r).ok()).unwrap_or(0);
+            let shown = stars;
+            Field::new(tl!("Rating:")).show(ui, |ui, _| {
+                Rating::new(Bind::bound(&mut stars), MAX_RATING).show(ui);
+            });
+            if stars != shown {
+                fields.insert("rating".into(), json!(stars));
+            }
+            let mut list = keywords(fields);
+            Field::new(tl!("Keywords:")).show(ui, |ui, _| {
+                ChipField::new(tl!("Keywords:"), Bind::bound(&mut list)).show(ui);
+            });
+            let list = merge_keywords(Vec::new(), list.iter().map(String::as_str));
+            if list != keywords(fields) {
+                fields.insert("keywords".into(), json!(list));
+            }
+        });
+        GroupBox::new(tl!("Copyright"), None).show(ui, |ui, _| {
+            FieldGroup::new(tl!("Copyright")).show(ui, |ui, _| {
+                let entries: Vec<Entry<String>> = CopyrightStatus::ALL.iter().map(|c| Entry::new(c.id().to_string(), c.label())).collect();
+                let mut status = text_of(fields, "copyrightStatus");
+                let shown = status.clone();
+                Field::new(tl!("Copyright Status:")).show(ui, |ui, _| {
+                    Select::new(tl!("Copyright Status:"), Bind::bound(&mut status), &entries).show(ui);
+                });
+                if status != shown {
+                    fields.insert("copyrightStatus".into(), json!(status));
+                }
+                text_row(ui, fields, "copyrightNotice", tl!("Copyright Notice:"), 2);
+                text_row(ui, fields, "copyrightUrl", tl!("Copyright Info URL:"), 1);
+            });
         });
         GroupBox::new(tl!("Dates"), None).show(ui, |ui, _| {
-            for (key, label) in [("created", tl!("Created:")), ("modified", tl!("Modified:"))] {
-                // ISO 8601 UTC from the engine, shown as "2026-10-05 14:03:00 UTC".
-                let shown = fields
-                    .get(key)
-                    .and_then(Value::as_str)
-                    .map_or_else(|| "—".to_string(), |s| format!("{} UTC", s.replace('T', " ").trim_end_matches('Z')));
-                Field::new(label).show(ui, |ui, _| {
-                    SelectableText::new(label, &shown).show(ui);
-                });
-            }
+            FieldGroup::new(tl!("Dates")).show(ui, |ui, _| {
+                for (key, label) in [("created", tl!("Created:")), ("modified", tl!("Modified:"))] {
+                    // ISO 8601 UTC from the engine, shown as "2026-10-05 14:03:00 UTC".
+                    let shown = fields
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .map_or_else(|| "—".to_string(), |s| format!("{} UTC", s.replace('T', " ").trim_end_matches('Z')));
+                    Field::new(label).show(ui, |ui, _| {
+                        SelectableText::new(label, &shown).show(ui);
+                    });
+                }
+            });
         });
     }
 }
@@ -556,10 +563,24 @@ fn list_templates(app: &mut VectorcraftApp) -> (Vec<(String, String)>, Option<St
 
 /// Save Metadata Template…: the fields as they are in the dialog, at the path a save pick answered. A name
 /// typed without `.xmp` takes it, so the templates list shows the file; a file already there under the
-/// completed name is replaced only after a question.
+/// completed name is replaced only after a question. In the document portal, which takes only the name
+/// answered, the save pick opens again with the completed name in the answer's folder.
 fn save_template(app: &mut VectorcraftApp, picked: PathBuf, fields: Info) -> Result<(), String> {
     let picked = picked.to_string_lossy().into_owned();
     let path = if picked.to_ascii_lowercase().ends_with(&format!(".{XMP_EXT}")) { picked.clone() } else { format!("{picked}.{XMP_EXT}") };
+    if let Some((name, folder)) = crate::io::save::portal_ask_again(app, &picked, &path) {
+        let mut request = template_request(name);
+        if let Some(folder) = folder {
+            request = request.directory(folder);
+        }
+        file_asks::ask(app, request, file_asks::Owner::Free, move |app, picked| {
+            if let Some(path) = picked.first_path() {
+                save_template(app, path, fields)?;
+            }
+            Ok(Value::Null)
+        });
+        return Ok(());
+    }
     // The save pick does not ask about the completed name.
     app.session.execute("file.info.templates", &json!({ "create": true })).map_err(|e| e.to_string())?;
     let save = {
@@ -573,6 +594,11 @@ fn save_template(app: &mut VectorcraftApp, picked: PathBuf, fields: Info) -> Res
     save(app).map(|_| ())
 }
 
+/// A save pick for a metadata template, suggesting `name`.
+fn template_request(name: String) -> PickRequest {
+    PickRequest::save(PURPOSE).file_name(name).suggested_extension(XMP_EXT).filter(tl!("XMP metadata templates"), &[XMP_EXT])
+}
+
 /// Save the draft through the browser's file service. Serializing it changes neither drawing nor draft.
 fn download_template(app: &mut VectorcraftApp, fields: Info) -> Result<(), String> {
     let title = text_of(&fields, "title");
@@ -580,8 +606,7 @@ fn download_template(app: &mut VectorcraftApp, fields: Info) -> Result<(), Strin
     let name = format!("{stem}.{XMP_EXT}");
     let result = app.run("file.info.saveTemplate", json!({"fields": fields}))?;
     let data = result["data"].as_str().ok_or("the metadata template contains no data")?.as_bytes().to_vec();
-    let request = PickRequest::save(PURPOSE).file_name(name).suggested_extension(XMP_EXT).filter(tl!("XMP metadata templates"), &[XMP_EXT]);
-    file_asks::save(app, request, data, file_asks::Owner::Free, |app, picked| {
+    file_asks::save(app, template_request(name), data, file_asks::Owner::Free, |app, picked| {
         match picked {
             Picked::Downloaded(name) => app.status(format!("Saved {name}")),
             Picked::Saved { path, .. } => app.status(format!("Saved {}", path.display())),
@@ -884,6 +909,32 @@ mod tests {
         assert!(app.session.active().unwrap().history.undo.is_empty());
     }
 
+    /// In the document portal, which takes only the name the save pick answered, Save Metadata
+    /// Template… writes nothing under the completed name (`Card` for `Card.xmp`): the save pick opens
+    /// again in the answer's folder suggesting `Card.xmp`, and its answer is written.
+    #[test]
+    fn a_template_save_asks_again_for_a_name_the_document_portal_did_not_grant() {
+        let dir = vectorcraft_testkit::TempDir::new("ui-file-info-portal");
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let picker = crate::tests::picks::scripted(&mut app);
+        app.session.attach_metadata_templates_dir(dir.join("Metadata Templates"));
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        let portal = "/run/user/1000/doc/a1b2c3d4";
+        let fields = json!({"author": "Ada"}).as_object().cloned().unwrap_or_default();
+        super::save_template(&mut app, format!("{portal}/Card").into(), fields).unwrap();
+        let requests = picker.requests();
+        let [again] = requests.as_slice() else { panic!("the save pick opens again: {requests:?}") };
+        assert_eq!(again.file_name.as_deref(), Some("Card.xmp"));
+        assert_eq!(again.directory.as_deref(), Some(std::path::Path::new(portal)));
+        assert!(app.ui.status.contains("Card.xmp"), "{}", app.ui.status);
+        let granted = dir.join("Card.xmp");
+        picker.answer_saved(&granted.to_string_lossy(), None);
+        let ctx = app.ui_ctx.clone().unwrap_or_default();
+        crate::tests::picks::poll(&mut app, &ctx);
+        assert!(std::fs::read_to_string(&granted).is_ok_and(|xmp| xmp.contains("Ada")), "the granted name is written");
+        assert_eq!(picker.requests().len(), 1, "a granted name is written without asking again");
+    }
+
     #[test]
     fn an_imported_template_fills_the_fields_and_ok_is_one_undo_step() {
         let dir = vectorcraft_testkit::TempDir::new("ui-file-info-template");
@@ -975,5 +1026,37 @@ mod tests {
         assert_eq!(held_state(&app), None, "OK and Enter wait while the merge choice is shown");
         with_dialog(&app, |d| d.import = None).unwrap();
         assert!(press_ok(&mut app), "OK files once the choice is answered");
+    }
+
+    /// The rows above the boxes, and the rows in the Copyright box, each share one label column, so their fields
+    /// start at one x whatever the length of their own labels.
+    #[test]
+    fn file_info_fields_start_at_one_left_edge_in_each_block() {
+        use craft::ui::contract::Role;
+
+        use crate::tests::panel_harness::Panel;
+
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1280.0, 1100.0));
+        panel.app().run("ui.fileInfoDialog", json!({})).unwrap();
+        panel.frame();
+        panel.frame();
+        let top = [
+            ("Document Title:", Role::TEXT_INPUT),
+            ("Author:", Role::TEXT_INPUT),
+            ("Author Title:", Role::TEXT_INPUT),
+            ("Description:", Role::MULTILINE_TEXT_INPUT),
+        ];
+        let copyright =
+            [("Copyright Status:", Role::COMBO_BOX), ("Copyright Notice:", Role::MULTILINE_TEXT_INPUT), ("Copyright Info URL:", Role::TEXT_INPUT)];
+        for block in [&top[..], &copyright[..]] {
+            let lefts: Vec<(&str, f32)> = block.iter().map(|(name, role)| (*name, panel.rect_role(name, *role).left())).collect();
+            let (first, x) = lefts[0];
+            for (name, left) in &lefts {
+                assert!((left - x).abs() < 0.5, "{name} starts at x {left}, {first} at x {x}");
+            }
+        }
     }
 }

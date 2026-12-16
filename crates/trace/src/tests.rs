@@ -1,5 +1,5 @@
 use super::*;
-use vectorcraft_geom::Point;
+use craft_geom::Point;
 
 const BLACK: [u8; 4] = [0, 0, 0, 255];
 const WHITE: [u8; 4] = [255, 255, 255, 255];
@@ -16,7 +16,7 @@ fn disc(size: u32, cx: f64, cy: f64, r: f64) -> Raster {
 }
 
 /// Net filled area (outer contours positive, holes negative).
-fn net_area(p: &vectorcraft_geom::PathData) -> f64 {
+fn net_area(p: &craft_geom::PathData) -> f64 {
     p.subpaths.iter().map(|s| s.area()).sum()
 }
 
@@ -912,11 +912,11 @@ fn snap_curves_to_lines_straightens_near_lines() {
 
 #[test]
 fn presets_resolve() {
-    assert_eq!(presets().len(), 15);
-    for n in PRESET_NAMES {
-        assert!(preset(n).is_some(), "{n}");
-    }
-    assert!(preset("[Default]").is_some());
+    // Every name resolves: `presets` leaves out a name `preset` does not know.
+    assert_eq!(PRESET_NAMES.len(), 15);
+    assert_eq!(presets().len(), PRESET_NAMES.len());
+    assert_eq!(preset("[Default]"), preset("Default"));
+    assert_eq!(preset(" Line Art "), preset("line art"));
     assert_eq!(preset("16 colors").unwrap().colors, 16);
     assert_eq!(preset("Shades of Gray").unwrap().mode, Mode::Grayscale);
     assert_eq!(preset("flat logo").unwrap().mode, Mode::Logo);
@@ -1084,6 +1084,52 @@ fn a_watched_trace_counts_its_layers_and_stops_when_told() {
     // Stopped before the layers, and after the first.
     assert!(matches!(trace_watched(&img, &p, usize::MAX, &|_, _| false), Err(TraceError::Cancelled)));
     assert!(matches!(trace_watched(&img, &p, usize::MAX, &|done, _| done == 0), Err(TraceError::Cancelled)));
+}
+
+/// A trace made a part at a time finds its layers in the first part and traces one layer a part
+/// after it (all of them in the second part for Overlapping with Fills, which stacks them), and
+/// gives what one call gives, Auto Grouping, Logo mode and the anchor budget included.
+#[test]
+fn a_trace_made_a_part_at_a_time_matches_one_made_at_once() {
+    fn parts(img: &Raster, p: &TraceParams, max: usize) -> (usize, Result<TraceResult, TraceError>) {
+        let mut s = TraceSteps::new(std::sync::Arc::new(img.clone()), p.clone(), max);
+        let mut n = 0;
+        loop {
+            n += 1;
+            assert!(n < 1000, "the parts never end");
+            match s.step() {
+                Ok(None) => {}
+                Ok(Some(r)) => return (n, Ok(r)),
+                Err(e) => return (n, Err(e)),
+            }
+        }
+    }
+    let img = stripes(120, 8);
+    let overlapping =
+        TraceParams { mode: Mode::Color, colors: 16, noise: 1, method: Method::Overlapping, auto_grouping: true, ..TraceParams::default() };
+    // Overlapping with Fills traces its layers together: one part finds them, the next traces them.
+    for (p, layered) in [
+        (TraceParams { mode: Mode::Color, colors: 16, noise: 1, ..TraceParams::default() }, true),
+        (TraceParams { strokes: true, ..overlapping.clone() }, true),
+        (overlapping, false),
+    ] {
+        let at_once = trace_within(&img, &p, usize::MAX).unwrap();
+        let (n, made) = parts(&img, &p, usize::MAX);
+        assert_eq!(made.unwrap(), at_once, "{p:?}");
+        assert!(at_once.palette.len() > 1, "{} colors", at_once.palette.len());
+        assert!(if layered { n > 2 } else { n == 2 }, "{n} parts for {} colors, {p:?}", at_once.palette.len());
+    }
+    let logo = TraceParams { mode: Mode::Logo, ..TraceParams::default() };
+    let round = disc(64, 32.0, 32.0, 20.0);
+    let (n, made) = parts(&round, &logo, usize::MAX);
+    assert_eq!((n, made.unwrap()), (1, trace_within(&round, &logo, usize::MAX).unwrap()), "Logo mode is one part");
+    let p = TraceParams { mode: Mode::Color, colors: 16, noise: 1, ..TraceParams::default() };
+    let anchors = trace(&img, &p).anchor_count();
+    assert!(matches!(parts(&img, &p, anchors / 2).1, Err(TraceError::TooComplex { max }) if max == anchors / 2));
+    assert_eq!(parts(&img, &p, anchors).1.unwrap(), trace(&img, &p));
+    let mut done = TraceSteps::new(std::sync::Arc::new(Raster::from_fn(0, 0, |_, _| WHITE)), p, usize::MAX);
+    assert_eq!(done.step().unwrap(), Some(TraceResult::default()), "an empty image");
+    assert_eq!(done.step().unwrap(), None, "nothing after the result");
 }
 
 /// Layers traced in parallel come out in the same order every time: bottom (largest) first.
@@ -1310,7 +1356,7 @@ fn strokes(fills: bool) -> TraceParams {
 }
 
 /// Endpoints (first and last anchor) of each open subpath of the stroked paths.
-fn stroked(res: &TraceResult) -> Vec<(&TracedPath, &vectorcraft_geom::SubPath)> {
+fn stroked(res: &TraceResult) -> Vec<(&TracedPath, &craft_geom::SubPath)> {
     res.paths.iter().filter(|p| p.stroke.is_some()).flat_map(|p| p.path.subpaths.iter().map(move |s| (p, s))).collect()
 }
 
@@ -1406,7 +1452,7 @@ fn thin_features_of_a_wide_shape_are_strokes_and_its_body_a_fill() {
     assert!(b.x1 < 76.0 && b.y0 > 34.0, "the fill stays the disc: {b:?}");
     let lines = stroked(&res);
     assert_eq!(lines.len(), 2, "{:?}", lines.iter().map(|(p, s)| (p.stroke, s.anchors.len())).collect::<Vec<_>>());
-    let ends = |s: &vectorcraft_geom::SubPath| (s.anchors[0].p, s.anchors[s.anchors.len() - 1].p);
+    let ends = |s: &craft_geom::SubPath| (s.anchors[0].p, s.anchors[s.anchors.len() - 1].p);
     let (across, up) = if ends(lines[0].1).0.y.min(ends(lines[0].1).1.y) > 50.0 { (lines[0], lines[1]) } else { (lines[1], lines[0]) };
     // The arm across: its free end where the bar ends (less its cap), its other end at the disc, the
     // cap closing the join.
@@ -1607,8 +1653,8 @@ fn soft(w: u32, h: u32, inside: impl Fn(f64, f64) -> bool) -> Raster {
 }
 
 /// Points along every curve of `p`.
-fn along(p: &vectorcraft_geom::PathData) -> Vec<Point> {
-    use vectorcraft_geom::ParamCurve;
+fn along(p: &craft_geom::PathData) -> Vec<Point> {
+    use craft_geom::ParamCurve;
     p.subpaths
         .iter()
         .flat_map(|sp| (0..sp.segment_count()).flat_map(move |i| (0..16).map(move |k| sp.segment(i).eval(f64::from(k) / 16.0))))
@@ -1624,7 +1670,7 @@ fn an_anti_aliased_disc_is_traced_to_a_fraction_of_a_pixel() {
     assert!(off < 0.12, "{off} px off the circle");
     // Smooth all the way round, with a handful of anchors.
     assert!(res.paths[0].path.anchor_count() <= 8, "{} anchors", res.paths[0].path.anchor_count());
-    assert!(res.paths[0].path.subpaths[0].anchors.iter().all(|a| a.kind == vectorcraft_geom::AnchorKind::Smooth));
+    assert!(res.paths[0].path.subpaths[0].anchors.iter().all(|a| a.kind == craft_geom::AnchorKind::Smooth));
 }
 
 #[test]
@@ -1993,7 +2039,7 @@ fn wavy_bands() -> Raster {
 /// the square, of the point's [`wavy_u`] less the mean of its stretch (the points in a row along
 /// one curve), over stretches that run at least 30 px down the image. Also returns their number.
 fn contour_spread(res: &TraceResult) -> (f64, usize) {
-    use vectorcraft_geom::ParamCurve;
+    use craft_geom::ParamCurve;
     let [l, t, r, b] = WAVY_SQUARE;
     let away = |p: Point| p.x > 6.0 && p.x < 250.0 && p.y > 6.0 && p.y < 122.0 && !(p.x > l - 6.0 && p.x < r + 6.0 && p.y > t - 6.0 && p.y < b + 6.0);
     let mut stretches: Vec<Vec<Point>> = vec![];
@@ -2031,7 +2077,7 @@ fn the_borders_of_a_gradients_bands_follow_its_contours() {
         square.path.subpaths[0]
             .anchors
             .iter()
-            .filter(|a| a.kind == vectorcraft_geom::AnchorKind::Corner)
+            .filter(|a| a.kind == craft_geom::AnchorKind::Corner)
             .map(|a| a.p.distance(corner))
             .fold(f64::MAX, f64::min)
     });
@@ -2548,7 +2594,7 @@ fn stacked_layers_go_by_lightness_and_leave_ignored_white_alone() {
 }
 
 /// The cubic pieces of a path: (from, handle, handle, to).
-fn pieces_of(p: &vectorcraft_geom::PathData) -> Vec<[Point; 4]> {
+fn pieces_of(p: &craft_geom::PathData) -> Vec<[Point; 4]> {
     p.subpaths
         .iter()
         .flat_map(|sp| {

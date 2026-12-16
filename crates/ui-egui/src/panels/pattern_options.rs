@@ -1,32 +1,34 @@
 //! Pattern Options panel: active in pattern editing mode (Object → Pattern → Make / Edit
-//! Pattern). Name, Tile Type, Brick Offset, Width/Height, Size Tile to Art with H/V spacing, Move
-//! Tile with Art, Overlap, Copies, Dim Copies, Show Tile Edge, Show Swatch Bounds; Save a Copy / Done / Cancel. Outside editing
-//! mode it lists the document's patterns with an Edit button.
+//! Pattern). Name, Tile Type, Brick Offset, Width/Height with the W/H link, Size Tile to Art with
+//! H/V spacing, Move Tile with Art, Overlap, Copies, Dim Copies, Show Tile Edge, Show Swatch
+//! Bounds; Save a Copy / Done / Cancel. Outside editing mode it lists the document's patterns with
+//! an Edit button.
 
 use craft::behavior::IconId;
 use craft::keymap::CommandRef;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, Bracket, EditResponse, Entry, Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::form::{Field, FieldGroup};
-use craft::ui::layout_components::Row;
+use craft::ui::layout_components::{Row, Stack};
 use craft::ui::menu::PanelRow;
 use craft::ui::notices::{Notice, NoticeIcon, NoticeLayout};
 use craft::ui::pickers::Select;
 use craft::ui::runtime::commands::{CommandState, CommandStates};
-use craft::ui::runtime::env::LengthUnits;
 use craft::ui::runtime::focus::{self, FocusTarget};
-use craft::ui::text::{NumberField, TextField};
+use craft::ui::text::{NumberField, TextField, link_toggle};
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::pattern::{PatternDef, RepeatKind, TileType};
 use vectorcraft_doc::{NodeId, NodeKind};
 
 use super::attributes::side_name;
+use super::{Live, live_run};
 use crate::VectorcraftApp;
 use crate::canvas::rulers::general_lengths;
+use crate::edits::apply_number;
 
 const TILE_LABELS: [&str; 5] = ["Grid", "Brick by Row", "Brick by Column", "Hex by Column", "Hex by Row"];
 const BRICK: [(&str, f64); 4] = [("1/2", 0.5), ("1/3", 1.0 / 3.0), ("1/4", 0.25), ("1/5", 0.2)];
@@ -54,6 +56,21 @@ fn set(app: &mut VectorcraftApp, name: &str, mut p: Value) {
     }
 }
 
+/// The `pattern.options` parameters of a number field's value in its phase (`None`: the tiling stays at the last value it
+/// showed). A field drops what is typed when its value changes under it, so a refused value does not put the tiling back.
+type NumberParams = dyn Fn(f64, Live) -> Option<Value>;
+
+/// Applies a number field's edits to pattern `name`: the tiling shows each value of a scrub or a wheel run as it
+/// comes, and the gesture is one undo step.
+fn set_number(app: &mut VectorcraftApp, name: &str, edit: &EditResponse<Option<f64>>, params: &NumberParams) {
+    apply_number(app, edit, |app, v, phase| {
+        if let Some(mut p) = params(v, phase) {
+            p["name"] = json!(name);
+            live_run(app, "Pattern Options", "pattern.options", p, phase);
+        }
+    });
+}
+
 /// Runs an engine command of the panel; its error shows in the status bar.
 fn command(app: &mut VectorcraftApp, id: &str, params: Value) {
     if let Err(e) = app.run(id, params) {
@@ -76,11 +93,6 @@ fn choose(ui: &mut Ui, name: &str, salt: &'static str, current: usize, labels: &
     pick.events.committed().copied()
 }
 
-/// A length field in the shown unit, kept in the document's: the length committed this pass.
-fn length(ui: &mut Ui, name: &str, value: f64, lengths: LengthUnits, enabled: bool) -> Option<f64> {
-    NumberField::length(name.to_owned(), Bind::given(Some(value)), lengths).enabled(enabled).show(ui).events.committed().copied().flatten()
-}
-
 /// A check box named `label`: the value it was set to this pass.
 fn check(ui: &mut Ui, label: &'static str, on: bool) -> Option<bool> {
     Checkbox::new(Bind::given(on)).label(label).show(ui).events.committed().copied()
@@ -100,15 +112,22 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         return;
     };
     let mut name = def.name.clone();
+    // A rename, Revert or history restore ends any number edit still in progress.
+    let target = (edit_scope, &def.name, app.session.active().map(|st| (st.reverts, st.history_restores)));
     let lengths = general_lengths(app);
     // The patches of this pass, applied in order once the rows are drawn.
     let mut edits: Vec<Value> = Vec::new();
+    // The number fields' edits of this pass, applied before the patches: a patch run inside a preview would go with it.
+    let mut numbers: Vec<(EditResponse<Option<f64>>, Box<NumberParams>)> = Vec::new();
     let mut run_command: Option<&'static str> = None;
     let offset = match def.tile_type {
         TileType::BrickByRow { offset } | TileType::BrickByColumn { offset } => Some(offset),
         _ => None,
     };
     let sized = def.size_tile_to_art;
+    // The Constrain Width and Height Proportions link: the preference the Transform panel's link sets.
+    let linked = app.session.prefs.constrain_proportions;
+    let mut link: Option<bool> = None;
     let canvas = crate::doc_windows::current(app).map(crate::canvas::canvas_id);
     // The temporary layer identifies this editing session even when the pattern is renamed.
     FieldGroup::new(tl!("Pattern Options")).id_salt(edit_scope).show(ui, |ui, _| {
@@ -137,13 +156,31 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 edits.push(json!({ "brickOffset": v }));
             }
         });
-        for (key, label, value) in [("width", tl!("Width:"), def.tile.width()), ("height", tl!("Height:"), def.tile.height())] {
-            row(ui, label, |ui, label| edits.extend(length(ui, label, value, lengths, !sized).map(|v| json!({ key: v }))));
-        }
+        // Width and Height, with the link beside them, halfway between the two, and after them in Tab order. While it
+        // is on, or when Ctrl/Cmd+Enter applies the value, a new width or height changes the other in proportion (#8566).
+        Row::new().bracket(Bracket::Unlinked).show(ui, |ui, _| {
+            Stack::new().show(ui, |ui, _| {
+                for (key, label, value) in [("width", tl!("Width:"), def.tile.width()), ("height", tl!("Height:"), def.tile.height())] {
+                    row(ui, label, |ui, label| {
+                        let out =
+                            NumberField::length(label.to_owned(), Bind::given(Some(value)), lengths).edit_target(target).enabled(!sized).show(ui);
+                        let keep = linked || out.submit_mods.cmd;
+                        // `pattern.options` refuses 0 and less: the "0" of a "0.5" being typed leaves the tile alone, and
+                        // a 0 entered shows the refusal.
+                        let params = move |v: f64, phase| (v > 0.0 || phase == Live::Released).then(|| json!({ key: v, "proportional": keep }));
+                        numbers.push((out.edit, Box::new(params)));
+                    });
+                }
+            });
+            link = link_toggle(tl!("Constrain Width and Height Proportions"), Bind::given(linked)).enabled(!sized).show(ui).value().copied();
+        });
         edits.extend(check(ui, tl!("Size Tile to Art"), sized).map(|on| json!({ "sizeTileToArt": on })));
         edits.extend(check(ui, tl!("Move Tile with Art"), def.move_tile_with_art).map(|on| json!({ "moveTileWithArt": on })));
         for (key, label, value) in [("hSpacing", tl!("H Spacing:"), def.h_spacing), ("vSpacing", tl!("V Spacing:"), def.v_spacing)] {
-            row(ui, label, |ui, label| edits.extend(length(ui, label, value, lengths, sized).map(|v| json!({ key: v }))));
+            row(ui, label, |ui, label| {
+                let field = NumberField::length(label.to_owned(), Bind::given(Some(value)), lengths).edit_target(target).enabled(sized).show(ui);
+                numbers.push((field.edit, Box::new(move |v, _| Some(json!({ key: v })))));
+            });
         }
         row(ui, tl!("Overlap:"), |ui, label| {
             Row::new().show(ui, |ui, _| {
@@ -161,8 +198,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             }
         });
         row(ui, tl!("Dim Copies to:"), |ui, label| {
-            let edit = NumberField::new(label.to_owned(), Bind::given(Some(def.dim_copies as f64))).unit("%").show(ui);
-            edits.extend(edit.events.committed().copied().flatten().map(|v| json!({ "dimCopies": v.round() })));
+            let edit = NumberField::new(label.to_owned(), Bind::given(Some(def.dim_copies as f64))).edit_target(target).unit("%").show(ui);
+            numbers.push((edit.edit, Box::new(|v, _| Some(json!({ "dimCopies": v.round() })))));
         });
         edits.extend(check(ui, tl!("Show Tile Edge"), def.show_tile_edge).map(|on| json!({ "showTileEdge": on })));
         edits.extend(check(ui, tl!("Show Swatch Bounds"), def.show_swatch_bounds).map(|on| json!({ "showSwatchBounds": on })));
@@ -175,6 +212,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             }
         });
     });
+    for (edit, params) in &numbers {
+        set_number(app, &name, edit, params);
+    }
     for patch in edits {
         let renames = patch.get("newName").is_some();
         set(app, &name, patch);
@@ -182,6 +222,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         if renames && let Some((now, _)) = editing(app) {
             name = now.name;
         }
+    }
+    if let Some(on) = link {
+        super::transform::set_pref(app, "constrainProportions", on);
     }
     if let Some(id) = run_command {
         command(app, id, json!({}));
@@ -249,6 +292,8 @@ pub fn repeat_fields(app: &VectorcraftApp) -> Option<Value> {
             json!({"hSpacing": h_spacing, "vSpacing": v_spacing, "rows": rows, "cols": cols, "gridType": grid_type.id(), "flipRows": flip_rows, "flipCols": flip_cols})
         }
         RepeatKind::Mirror { angle, .. } => json!({"angle": angle}),
+        // The Repeater panel holds a Repeater's options.
+        RepeatKind::Repeater(_) => return None,
     })
 }
 
@@ -267,6 +312,30 @@ mod tests {
         Panel::new(app, show)
     }
 
+    #[test]
+    fn scrolling_a_short_docked_form_reaches_its_last_action() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        app.run("object.pattern.make", json!({"name": "Dots"})).unwrap();
+        let mut panel = Panel::new(app, |app, ui| crate::dock::panel_body(app, ui, "patternOptions"));
+        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 200.0));
+        panel.room(viewport.size());
+        panel.frame();
+        panel.frame();
+        let before = panel.rect("Done");
+        assert!(before.center().y > viewport.bottom(), "Done starts at {before:?} in {viewport:?}");
+        for _ in 0..20 {
+            panel.scroll_at(egui::pos2(30.0, 30.0), -120.0);
+            panel.advance(0.2);
+            panel.frame();
+        }
+        let after = panel.rect("Done");
+        assert!(viewport.contains(after.center()), "Done moved from {before:?} to {after:?} in {viewport:?}");
+        panel.click("Done");
+        assert!(editing(&panel.app()).is_none());
+    }
+
     /// Shift+Enter in the Name field renames the pattern and keeps the field active; Enter then
     /// renames it again and ends the editing.
     #[test]
@@ -280,6 +349,43 @@ mod tests {
         panel.type_into("Name", "Waves");
         assert!(named(&panel, "Waves"), "Enter applies the name");
         assert!(!panel.focused("Name"), "Enter ends the editing");
+    }
+
+    /// The Constrain Width and Height Proportions link sits right of the Width and Height fields,
+    /// between them. A click turns it on (the preference the Transform panel's link sets), and then
+    /// a new width changes the height in proportion (#8566). With the link off, Ctrl/Cmd+Enter in a
+    /// field keeps the proportions too. While Size Tile to Art is on, the link is disabled with the
+    /// fields.
+    #[test]
+    fn the_size_link_keeps_the_tile_proportions() {
+        const LINK: &str = "Constrain Width and Height Proportions";
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        app.run("object.pattern.make", json!({"name": "Dots", "width": 20, "height": 10})).unwrap();
+        let mut panel = Panel::new(app, show);
+        let size = |panel: &Panel| {
+            let tile = panel.app().session.active().unwrap().doc.pattern("Dots").unwrap().tile;
+            (tile.width(), tile.height())
+        };
+        panel.frame();
+        let (w, h, link) = (panel.rect("Width"), panel.rect("Height"), panel.rect(LINK));
+        assert!(panel.enabled(LINK));
+        assert!(link.left() >= w.right() && link.left() >= h.right(), "right of the fields: {link:?}, {w:?}, {h:?}");
+        assert!(w.center().y < link.center().y && link.center().y < h.center().y, "between them: {link:?}, {w:?}, {h:?}");
+        assert!(!panel.app().session.prefs.constrain_proportions);
+        panel.click(LINK);
+        assert!(panel.app().session.prefs.constrain_proportions, "the click turned the link on");
+        panel.type_into("Width", "40");
+        assert_eq!(size(&panel), (40.0, 20.0), "a new width changed the height in proportion");
+        panel.app().run("prefs.set", json!({"key": "constrainProportions", "value": false})).unwrap();
+        panel.type_into("Height", "30");
+        assert_eq!(size(&panel), (40.0, 30.0), "with the link off a new height leaves the width");
+        panel.type_into_with("Height", "15", egui::Modifiers::COMMAND);
+        assert_eq!(size(&panel), (20.0, 15.0), "Ctrl/Cmd+Enter kept the proportions with the link off");
+        panel.app().run("pattern.options", json!({"sizeTileToArt": true})).unwrap();
+        panel.frame();
+        assert!(!panel.enabled(LINK) && !panel.enabled("Width"), "disabled with Size Tile to Art");
     }
 
     #[test]
@@ -308,5 +414,151 @@ mod tests {
         assert_eq!(panel.app().session.active().unwrap().uid, source);
         assert_eq!(panel.value("Name").as_deref(), Some("Dots"));
         assert!(panel.app().session.active().unwrap().doc.pattern("Dots").is_some());
+    }
+
+    /// The tile's width and height of the pattern "Dots".
+    fn tile_size(panel: &Panel) -> (f64, f64) {
+        let app = panel.app();
+        let tile = &app.session.active().unwrap().doc.pattern("Dots").unwrap().tile;
+        (tile.width(), tile.height())
+    }
+
+    /// With the Width field focused, a wheel notch steps it only while the pointer is over it: over another control,
+    /// or over the unfocused Height field, the wheel scrolls the panel and the tile keeps its size.
+    #[test]
+    fn the_wheel_steps_the_focused_number_field_only_under_the_pointer() {
+        use craft::ui::contract::Role;
+        let mut panel = editing_panel();
+        panel.room(egui::vec2(220.0, 320.0));
+        panel.frame();
+        assert_eq!(tile_size(&panel), (10.0, 10.0));
+        panel.click_role("Width", Role::SPIN_BUTTON);
+        assert!(panel.focused("Width"), "the click focuses Width");
+
+        // One whole notch at `at` (a value control counts point scroll in notches), then the frame after the wheel
+        // gesture's gap, which ends the gesture.
+        let notch_points = craft::behavior::wheel::WheelNotch::DEFAULT.points(0.0);
+        let notch = |panel: &mut Panel, at: egui::Pos2| {
+            panel.scroll_at(at, -notch_points);
+            panel.advance(1.0);
+            panel.frame();
+        };
+
+        let check = panel.rect("Size Tile to Art").center();
+        notch(&mut panel, check);
+        assert_eq!(tile_size(&panel), (10.0, 10.0), "a notch over Size Tile to Art leaves the focused Width alone");
+        assert!(panel.focused("Width"), "Width keeps the focus");
+
+        let height = panel.rect_role("Height", Role::SPIN_BUTTON).center();
+        notch(&mut panel, height);
+        assert_eq!(tile_size(&panel), (10.0, 10.0), "a notch over the unfocused Height steps neither field");
+
+        let width = panel.rect_role("Width", Role::SPIN_BUTTON).center();
+        notch(&mut panel, width);
+        assert_eq!(tile_size(&panel), (9.0, 10.0), "a notch over the focused Width steps it");
+    }
+
+    /// A wheel run over a number field shows every value in the tiling before it ends, and is one undo step. With the
+    /// link on, the height follows the width from the tile the run began with.
+    #[test]
+    fn a_wheel_run_shows_in_the_tiling_as_it_turns() {
+        let steps = |panel: &Panel| panel.app().session.active().unwrap().history.undo.len();
+        let mut panel = editing_panel();
+        panel.app().run("prefs.set", json!({"key": "constrainProportions", "value": true})).unwrap();
+        let before = steps(&panel);
+        panel.wheel_field("Width", 2);
+        assert_eq!(tile_size(&panel), (12.0, 12.0), "the tile follows the wheel");
+        assert_eq!(steps(&panel), before, "the run is not over");
+        panel.end_wheel();
+        assert_eq!((tile_size(&panel), steps(&panel)), ((12.0, 12.0), before + 1), "one step for the run");
+        panel.app().run("edit.undo", json!({})).unwrap();
+        panel.frame();
+        assert_eq!(tile_size(&panel), (10.0, 10.0));
+
+        let dim = |panel: &Panel| panel.app().session.active().unwrap().doc.pattern("Dots").unwrap().dim_copies;
+        let shown = dim(&panel);
+        panel.click_role("Dim Copies to", craft::ui::contract::Role::SPIN_BUTTON);
+        panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+        panel.type_text("30");
+        assert_eq!(dim(&panel), 30.0, "the copies dim as the value is typed");
+        panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert_eq!((dim(&panel), steps(&panel)), (shown, before), "Escape puts the value back, with no undo step");
+    }
+
+    /// Renaming a pattern during a wheel run keeps the width it showed and ends the run before more wheel input.
+    #[test]
+    fn a_rename_during_a_wheel_run_keeps_the_previewed_width() {
+        let mut panel = editing_panel();
+        panel.wheel_field("Width", 2);
+        let width = tile_size(&panel).0;
+        assert!(width > 10.0, "the wheel previews a wider tile");
+        panel.app().run("pattern.options", json!({"name": "Dots", "newName": "Stripes"})).unwrap();
+        panel.wheel_on("Width", 2);
+        panel.end_wheel();
+        let app = panel.app();
+        let st = app.session.active().unwrap();
+        assert_eq!(st.doc.pattern("Stripes").unwrap().tile.width(), width, "the rename keeps the previewed width");
+        assert!(st.doc.pattern("Dots").is_none(), "the old name is gone");
+    }
+
+    /// Undo drops a Width typed and not yet entered, though it takes back another option and leaves the width as it was.
+    #[test]
+    fn undo_drops_an_unfinished_width() {
+        use egui::{Key, Modifiers};
+        let mut panel = editing_panel();
+        panel.app().run("pattern.options", json!({"name": "Dots", "dimCopies": 30})).unwrap();
+        panel.click_role("Width", craft::ui::contract::Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("20+");
+        panel.app().run("edit.undo", json!({})).unwrap();
+        panel.frame();
+        panel.type_text("1");
+        panel.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(tile_size(&panel), (1.0, 10.0), "the width takes 1 pt, not 20+1");
+    }
+
+    /// Typing 0.5 over a width that showed goes on past its "0", and a 0 entered there puts back the width the edit began
+    /// with and shows the refusal.
+    #[test]
+    fn a_width_of_zero_types_over_a_previewed_one() {
+        use egui::{Key, Modifiers};
+        let mut panel = editing_panel();
+        let type_zero = |panel: &mut Panel| {
+            panel.click_role("Width", craft::ui::contract::Role::SPIN_BUTTON);
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text("30");
+            assert_eq!(tile_size(panel).0, 30.0, "the typed width shows");
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text("0");
+            panel.frame();
+        };
+        type_zero(&mut panel);
+        panel.type_text(".5");
+        panel.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(tile_size(&panel), (0.5, 10.0));
+        type_zero(&mut panel);
+        panel.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(tile_size(&panel), (0.5, 10.0), "the width before the edit");
+        assert!(panel.app().ui.status.contains("width must be"), "{}", panel.app().ui.status);
+        assert!(!panel.app().session.in_interaction(), "no preview is open");
+    }
+
+    /// Typing a width under 1 leaves the tile as it is at the "0", without the refusal of a width of 0, which shows when
+    /// a 0 is entered.
+    #[test]
+    fn a_width_under_one_types_without_a_refusal() {
+        use egui::{Key, Modifiers};
+        let mut panel = editing_panel();
+        panel.click_role("Width", craft::ui::contract::Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        for text in ["0", ".", "5"] {
+            panel.type_text(text);
+            assert!(!panel.app().ui.status.contains("width must be"), "after {text:?}: {}", panel.app().ui.status);
+        }
+        panel.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(tile_size(&panel), (0.5, 10.0));
+        panel.type_into("Width", "0");
+        assert!(panel.app().ui.status.contains("width must be"), "{}", panel.app().ui.status);
+        assert_eq!(tile_size(&panel), (0.5, 10.0), "a width of 0 changes nothing");
     }
 }

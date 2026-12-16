@@ -93,7 +93,12 @@ pub fn edge_near(group: &Node, p: Point, tol: f64) -> Option<&Arc<Node>> {
 
 /// The edge of `group` nearest to `p` within `tol` among its edges that are not hidden.
 pub fn visible_edge_near(group: &Node, p: Point, tol: f64) -> Option<&Arc<Node>> {
-    nearest_edge(edges(group).into_iter().filter(|e| e.visible), p, tol)
+    visible_edge_near_where(group, p, tol, |_| true)
+}
+
+/// The nearest visible edge among candidates accepted by `takes`.
+pub fn visible_edge_near_where(group: &Node, p: Point, tol: f64, takes: impl Fn(NodeId) -> bool) -> Option<&Arc<Node>> {
+    nearest_edge(edges(group).into_iter().filter(|e| e.visible && takes(e.id)), p, tol)
 }
 
 /// The edges of `group` that are not hidden and that the polyline through the points of each chunk
@@ -174,10 +179,10 @@ fn nearest_edge<'a>(edges: impl IntoIterator<Item = &'a Arc<Node>>, p: Point, to
 pub const LP_JOIN_TOL: f64 = 1e-4;
 
 /// The greatest distance (pt) between the middle of a Live Paint face's outline segment and an edge
-/// it runs along. The planar map refits outlines to [`vectorcraft_pathops::DEFAULT_PRECISION`],
+/// it runs along. The planar map refits outlines to [`craft_pathops::DEFAULT_PRECISION`],
 /// keeping each refit segment's ends, and with Gap Detection on, the faces and the edges come from
 /// two maps, so an outline can lie that far off its edges between its ends.
-const LP_FACE_EDGE_TOL: f64 = vectorcraft_pathops::DEFAULT_PRECISION;
+const LP_FACE_EDGE_TOL: f64 = craft_pathops::DEFAULT_PRECISION;
 
 /// The cell [`LP_JOIN_TOL`] wide that holds `p`, for finding the points near it; two points within
 /// [`LP_JOIN_TOL`] of each other lie in the same or neighboring cells. The cast saturates, so a
@@ -541,6 +546,15 @@ pub fn leaf_shapes<'a>(n: &'a Node, out: &mut Vec<&'a Node>) {
     collect_leaves(n, false, out);
 }
 
+/// Whether `n` contributes an outline with at least one segment to Live Paint Make.
+/// A selected Live Paint group contributes its source paths.
+pub fn has_live_paint_outline(n: &Node) -> bool {
+    let has_outline = |n: &Node| {
+        visit_members(n, false, &mut |leaf| node_outline(leaf).is_some_and(|(path, _)| path.subpaths.iter().any(|sp| sp.segment_count() > 0)))
+    };
+    if is_live_paint(n) { sources(n).and_then(|g| g.children()).into_iter().flatten().any(|c| has_outline(c)) } else { has_outline(n) }
+}
+
 /// [`leaf_shapes`]; with `builder` (the Shape Builder's inputs), a Live Paint group contributes
 /// only its filled faces and its stroked edges, and locked objects contribute nothing.
 fn collect_leaves<'a>(n: &'a Node, builder: bool, out: &mut Vec<&'a Node>) {
@@ -560,32 +574,32 @@ pub fn builder_members(n: &Node) -> Vec<&Node> {
 
 /// [`collect_leaves`] with, for `builder`, each hidden or locked object in place of what it holds.
 fn collect_members<'a>(n: &'a Node, builder: bool, out: &mut Vec<&'a Node>) {
+    visit_members(n, builder, &mut |member| {
+        out.push(member);
+        false
+    });
+}
+
+/// Visits members in paint order, stopping when `visit` returns true.
+fn visit_members<'a>(n: &'a Node, builder: bool, visit: &mut impl FnMut(&'a Node) -> bool) -> bool {
     if !n.visible && !builder {
-        return;
+        return false;
     }
     if builder && (!n.visible || n.locked) {
-        out.push(n);
-        return;
+        return visit(n);
     }
     if n.extras().shaper.is_some() {
-        for c in n.children().into_iter().flatten().skip(1) {
-            collect_members(c, builder, out);
-        }
-        return;
+        return n.children().into_iter().flatten().skip(1).any(|c| visit_members(c, builder, visit));
     }
     match &n.kind {
-        NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. } => {}
-        NodeKind::Path { .. } | NodeKind::Compound { .. } => out.push(n),
+        NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. } => false,
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => visit(n),
         NodeKind::Group { .. } if builder && is_live_paint(n) => {
-            out.extend(faces(n).into_iter().filter(|f| !f.visible || f.locked || (f.opacity > 0.0 && f.appearance.has_drawn_fill())).map(|f| &**f));
-            out.extend(edges(n).into_iter().filter(|e| !e.visible || e.locked || (e.opacity > 0.0 && e.appearance.has_drawn_stroke())).map(|e| &**e));
+            faces(n).into_iter().filter(|f| !f.visible || f.locked || (f.opacity > 0.0 && f.appearance.has_drawn_fill())).any(|f| visit(f))
+                || edges(n).into_iter().filter(|e| !e.visible || e.locked || (e.opacity > 0.0 && e.appearance.has_drawn_stroke())).any(|e| visit(e))
         }
-        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
-            for c in children {
-                collect_members(c, builder, out);
-            }
-        }
-        _ => {}
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().any(|c| visit_members(c, builder, visit)),
+        _ => false,
     }
 }
 
