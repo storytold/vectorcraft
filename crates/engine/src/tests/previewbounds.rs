@@ -793,6 +793,28 @@ fn the_w_field_fits_a_group_whose_members_are_all_hidden_member_by_member() {
 }
 
 #[test]
+fn the_w_field_fits_a_hidden_nested_group_by_its_editing_bounds() {
+    // A visible group holds only a hidden group of a shown 10 pt square at x = 100 and a hidden
+    // 20 pt square at x = 200, both unstroked. The outer group is measured by its editing bounds,
+    // 120 pt wide, which take in both squares.
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 10.0, 0.0);
+    let b = rect(&mut s, 200.0, 20.0, 0.0);
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    let inner = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "object.hide", json!({"ids": [b.0]}));
+    run(&mut s, "object.hide", json!({"ids": [inner.0]}));
+    run(&mut s, "select.set", json!({"ids": [inner.0]}));
+    let g = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": [g.0]}));
+    preview(&mut s, true);
+    assert_eq!(s.transform_bounds(&[g]).unwrap().width(), 120.0);
+    run(&mut s, "object.setBounds", json!({"width": 240, "reference": 0, "proportional": false}));
+    let v = s.transform_bounds(&[g]).unwrap();
+    assert!((v.width() - 240.0).abs() < 1e-6 && (v.x0 - 100.0).abs() < 1e-6, "{v:?}");
+}
+
+#[test]
 fn a_size_below_what_a_kept_stroke_adds_gives_the_path_no_width_or_height() {
     // The 10 pt stroke adds 10 pt to the width and the height. With strokes kept, a width or height
     // of 0 or more below 10 pt gives the path no width or height, and the visual box is the

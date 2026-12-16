@@ -3291,7 +3291,8 @@ An unclipped group with all art hidden can still be sized when selected through 
 art is all hidden. A clip group inside a selected group adds its frame if the clip shows art or a
 containing group's own fill or stroke paints the frame.
 For placed SVG art, `file.place` reports the geometric size of the visible art. A clip containing only hidden
-art adds no size unless its clipping path paints. A clip holding shown art adds its whole clipping frame, so the
+art adds no size unless its clipping path paints or a containing group's own fill or stroke paints the frame.
+A clip holding shown art adds its whole clipping frame, so the
 reported size can be larger than the visible art. An explicit crop reports its frame. The Transform box of the
 placed art follows the same rule.
 An index or place given as a value that is not a whole number of 0 or more, such as `"3"`, `2.5`, `-1` or `true`, is

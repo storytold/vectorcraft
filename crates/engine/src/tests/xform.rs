@@ -175,6 +175,36 @@ fn preview_bounds_include_an_empty_clip_painted_by_its_group() {
 }
 
 #[test]
+fn placing_an_editable_svg_measures_an_empty_clip_painted_by_its_group() {
+    let mut s = session();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+    let mark = rect(&mut s, 10.0, 10.0, 20.0, 30.0);
+    let art = rect(&mut s, 210.0, 40.0, 30.0, 30.0);
+    let mask = rect(&mut s, 200.0, 30.0, 60.0, 50.0);
+    let clip = NodeId(s.execute("object.clippingMask.make", &json!({"ids": [art.0, mask.0]})).unwrap()["id"].as_u64().unwrap());
+    let group = NodeId(s.execute("object.group", &json!({"ids": [mark.0, clip.0]})).unwrap()["id"].as_u64().unwrap());
+    s.execute("appearance.addStroke", &json!({"ids": [group.0]})).unwrap();
+    s.execute("appearance.setItem", &json!({"ids": [group.0], "index": 0, "color": "#000000", "weight": 4})).unwrap();
+    s.execute("stroke.set", &json!({"ids": [group.0], "join": "round"})).unwrap();
+    s.execute("object.hide", &json!({"ids": [art.0]})).unwrap();
+    let shown = s.transform_box(&[group]).unwrap().rect;
+    assert!(shown.x1 > bounds(&s, clip).x1, "the group strokes the clipping frame: {shown:?}");
+
+    let exported = s.execute("document.export", &json!({"format": "svg", "preserveEditing": true})).unwrap();
+    let mut placing = session();
+    let params = json!({"name": "painted-clip.svg", "dataBase64": exported["dataBase64"]});
+    let placed = placing.execute("file.place", &params).unwrap();
+    // The group's stroke paints along the clipping frame, so the placed size reaches from the mark
+    // at (10, 10) to the frame's far corner at (260, 80).
+    let size = (placed["width"].as_f64().unwrap(), placed["height"].as_f64().unwrap());
+    assert!(size.0 >= 250.0 - 1e-6 && size.1 >= 70.0 - 1e-6, "placed {size:?}, shown {shown:?}");
+    // The natural size that centering and `rect` fitting use measures the same frame.
+    let info = placing.execute("file.place.info", &params).unwrap();
+    let natural = (info["width"].as_f64().unwrap(), info["height"].as_f64().unwrap());
+    assert!(natural.0 >= 250.0 - 1e-6 && natural.1 >= 70.0 - 1e-6, "natural {natural:?}");
+}
+
+#[test]
 fn preview_bounds_include_a_clip_with_art_from_a_nested_group_stroke() {
     let mut s = session();
     s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
