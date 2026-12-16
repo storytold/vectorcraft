@@ -376,7 +376,10 @@ pub fn check_keys(id: &str, doc: &'static str, params: &Value) -> Result<()> {
         }
     };
     let Some(keys) = keys else { return Ok(()) };
-    match given.keys().find(|k| !keys.contains(&k.as_str())) {
+    match given.keys().find(|key| {
+        let key = key.as_str();
+        !(keys.contains(&key) || id == "select.segments" && key == super::select::RECORDED_SEGMENT_ENDPOINTS)
+    }) {
         Some(key) => Err(unknown(id, key, keys)),
         None => Ok(()),
     }

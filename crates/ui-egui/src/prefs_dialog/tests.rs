@@ -1471,6 +1471,7 @@ fn another_page_opens_scrolled_to_the_top() {
     panel.click("Selection & Anchor Display");
     let tolerance_top = panel.rect("Tolerance").top();
     search(&mut panel, "grid");
+    assert!(panel.in_view("Snap to Grid"), "the search opens Guides & Grid");
     let snap_top = panel.rect("Snap to Grid").top();
     set_field(&mut panel.app(), "__search", json!("")).unwrap();
     panel.frame();

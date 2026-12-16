@@ -530,11 +530,12 @@ impl DrawingSelection {
 
 /// With Select Newly Drawn Objects off ([`ToolContext::select_new_art`]), the action that selects
 /// `before` again once the tool has finished `made`, the new object it drew ([`Action::Reselect`]).
-/// Keep the current selection if the preference is on or it includes another object, a segment,
-/// an anchor other than `tool_anchor` on `made`, or a guide or Layers target absent from `before`.
+/// Keep the current selection if the preference is on or it includes another object, a type path,
+/// a segment, an anchor other than `tool_anchor` on `made`, or a guide or Layers target absent from `before`.
 pub(crate) fn reselect_after_drawing(cx: &ToolContext, before: DrawingSelection, made: NodeId, tool_anchor: Option<AnchorRef>) -> Option<Action> {
     if cx.select_new_art
         || cx.selection.objects != [made]
+        || cx.selection.is_type_paths()
         || !cx.selection.segments.is_empty()
         || cx.selection.anchors.iter().any(|(&id, anchors)| anchors.iter().any(|&anchor| id != made || Some(anchor) != tool_anchor))
         || cx.selection.guides.iter().any(|id| !before.selection.guides.contains(id))

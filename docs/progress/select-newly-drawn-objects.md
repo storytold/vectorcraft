@@ -1,1 +1,3 @@
 Preferences > Selection & Anchor Display has Select Newly Drawn Objects, on by default. Off, the shape, line, arc, spiral, grid, flare, circle, freehand, connector, pen, curvature and type tools leave the prior selection in place once the new art is finished. Undo and Redo keep the prior selection for art drawn in one step. A Pen or Curvature path is selected when Undo or Redo returns to an earlier drawing step. Quick Pen, Smart Pen, Parametric Shape, 3D Box and the graph tools still select what they draw.
+
+Finishing type editing keeps an explicitly selected type path. Playback deselects a path if a restored segment has different endpoint indices or its subpath has a different anchor count.

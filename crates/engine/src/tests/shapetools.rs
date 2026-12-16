@@ -798,6 +798,13 @@ fn replay_of_a_rectangle_drag_drops_a_segment_whose_endpoints_changed() {
     let selection = &triangle.doc().unwrap().selection;
     assert!(selection.segments.is_empty(), "the triangle's segment 2 joins anchors 2 and 0, not 2 and 3");
     assert!(!selection.objects.contains(&polygon));
+
+    let (mut pentagon, _) = setup(5);
+    let result = pentagon.replay(cmd, params).unwrap();
+    let selection = &pentagon.doc().unwrap().selection;
+    assert!(!selection.objects.contains(&polygon), "segment 2 still joins indices 2 and 3 on the five-sided path");
+    assert!(selection.anchors.is_empty() && selection.segments.is_empty());
+    assert!(result["results"].as_array().unwrap().iter().any(|step| step["skipped"] == true));
 }
 
 /// `select.anchorsMany` in replace mode changes only the listed paths' point picks.
@@ -2126,6 +2133,48 @@ fn canceling_a_group_inside_a_batch_drops_its_pending_selection_restoration() {
 }
 
 #[test]
+fn canceling_a_group_inside_a_batch_keeps_layer_view_changes() {
+    let setup = || {
+        let mut s = new_doc();
+        let first = s.doc().unwrap().doc.layers[0].id;
+        let second = NodeId(s.execute("layer.new", &json!({"name": "Other"})).unwrap()["id"].as_u64().unwrap());
+        s.execute("layer.setCurrent", &json!({"id": first.0})).unwrap();
+        (s, second)
+    };
+    for command in ["layer.setCurrent", "layer.highlight"] {
+        let (mut s, layer) = setup();
+        let start = s.journal.len();
+        let rect = json!({"x": 60, "y": 20, "width": 30, "height": 25});
+        s.begin_undo_group();
+        let canceled = NodeId(s.execute("shape.rectangle", &rect).unwrap()["id"].as_u64().unwrap());
+        let params = if command == "layer.setCurrent" { json!({"id": layer.0}) } else { json!({"ids": [layer.0]}) };
+        s.execute(
+            "command.batch",
+            &json!({"commands": [
+                {"command": command, "params": params},
+                {"command": "edit.undoGroup.end", "params": {"cancel": true}},
+            ]}),
+        )
+        .unwrap();
+        let st = s.doc().unwrap();
+        assert!(st.doc.node(canceled).is_none());
+        assert_eq!(st.active_layer, Some(layer));
+        assert_eq!(st.highlighted_rows(), [layer]);
+        s.execute("shape.rectangle", &rect).unwrap();
+
+        let (mut replay, _) = setup();
+        let ((cmd, params), before_shape) = s.journal.since(start).split_last().unwrap();
+        for (cmd, params) in before_shape {
+            replay.replay(cmd, params).unwrap();
+        }
+        assert_eq!(replay.doc().unwrap().highlighted_rows(), [layer], "{command}");
+        assert_eq!(cmd, "shape.rectangle");
+        let drawn = NodeId(replay.replay(cmd, params).unwrap()["id"].as_u64().unwrap());
+        assert_eq!(replay.doc().unwrap().doc.layer_containing(drawn), Some(layer), "{command}");
+    }
+}
+
+#[test]
 fn a_joined_paint_scope_replays_after_canceling_a_selection_only_batch() {
     let (mut s, seed) = seeded(true);
     s.begin_undo_group();
@@ -2478,6 +2527,28 @@ fn finishing_area_type_restores_the_target_of_the_consumed_paths_layer() {
     assert_eq!(replay.doc().unwrap().selection.target, Some(layer));
     assert!(selected(&replay).is_empty());
     assert!(matches!(replay.doc().unwrap().doc.node(newest(&replay)).map(|n| &n.kind), Some(NodeKind::Text(_))));
+}
+
+#[test]
+fn finishing_new_area_type_keeps_its_explicit_outline_pick() {
+    let (mut s, seed) = seeded(false);
+    s.execute("shape.rectangle", &json!({"x": 200, "y": 200, "width": 100, "height": 80})).unwrap();
+    let frame = bounds(&s, newest(&s));
+    s.execute("select.set", &json!({"ids": [seed.0]})).unwrap();
+    s.select_tool("areaType", view()).unwrap();
+    let (x, y) = (frame.center().x, frame.y0);
+    gesture(&mut s, NONE, &[(PointerKind::Down, x, y), (PointerKind::Up, x, y)]);
+    s.tool_text("Hi", view()).unwrap();
+    let text = newest(&s);
+    s.execute("select.typePath", &json!({"ids": [text.0]})).unwrap();
+    assert!(s.tool_wants_text());
+    assert!(s.doc().unwrap().selection.is_type_paths());
+
+    s.tool_key(ToolKey::Escape, NONE, view()).unwrap();
+
+    assert!(!s.tool_wants_text());
+    assert_eq!(selected(&s), [text]);
+    assert!(s.doc().unwrap().selection.is_type_paths());
 }
 
 #[test]

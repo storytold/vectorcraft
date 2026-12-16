@@ -12618,8 +12618,8 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   selection when the path is finished (Escape, Enter, closing it, choosing another tool, or, with the Pen, joining
   it to another path). A path they continue stays selected. The type tools keep new type selected while typing and
   restore the prior selection when editing ends. If the selection is changed while the path is drawn or the type is
-  edited (another object, an anchor other than the last one the Pen placed, a segment, a guide or a Layers panel
-  target is picked), the prior selection is not restored. The Type tool's `stopEditing` option ends editing and
+  edited (another object, an anchor other than the last one the Pen placed, a segment, a type path, a guide or a
+  Layers panel target is picked), the prior selection is not restored. The Type tool's `stopEditing` option ends editing and
   leaves the current selection in place. Quick Pen, Smart Pen, Parametric Shape, 3D Box and the graph tools still
   select what they draw.
   `shape.rectangle` (including rounded rectangles), `shape.ellipse`, `shape.polygon`, `shape.star`, `shape.line`,
@@ -12636,8 +12636,9 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   Playback restores surviving picks using the document's current visibility and locks, including the exemption
   for newly drawn art still selected on a locked artboard. If none of the opening picks survive, the drawing
   stays unselected. Playback restores recorded anchor picks by index and leaves additional anchors unselected.
-  If a recorded segment now joins different anchors, playback deselects that path, including its other anchor
-  picks. A recorded point pick on an object that is no longer a path leaves that object unselected.
+  If a recorded segment has different endpoint indices or its subpath has a different anchor count, playback
+  deselects that path, including its other anchor picks. A recorded point pick on an object that is no longer
+  a path leaves that object unselected.
   A text frame that no longer has an eligible type path does not block restoration of the other frames.
   When no recorded frame is eligible, the restoration before a document switch leaves the selection unchanged.
   Automatic reselection keeps the current layer and

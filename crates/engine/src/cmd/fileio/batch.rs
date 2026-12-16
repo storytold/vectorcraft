@@ -362,13 +362,14 @@ fn run_steps(
             });
         }
         for (group, (command, params)) in prefix {
+            let groups = selection_step_group(&command, group);
             let step = json!({ "command": command, "params": params, (RESTORED_SELECTION): true });
-            resolved.push((step, BatchStepGroups::Selection(group)));
+            resolved.push((step, groups));
         }
         let groups = if restores
             || matches!(id.as_str(), "select.add" | "select.toggle" | "select.remove" | "select.storedPath" | "select.recall" | "select.none")
         {
-            BatchStepGroups::Selection(selection_group)
+            selection_step_group(&id, selection_group)
         } else {
             step_groups(s, start, &held)
         };
@@ -429,6 +430,11 @@ fn step_groups(s: &Session, start: Option<u64>, held: &[(u64, Arc<Document>)]) -
         .map(|st| st.uid)
         .collect();
     BatchStepGroups::Command { documents, switched: if end == start { None } else { s.active } }
+}
+
+fn selection_step_group(id: &str, group: Option<u64>) -> BatchStepGroups {
+    let group = group.filter(|_| !matches!(id, "layer.setCurrent" | "layer.highlight"));
+    BatchStepGroups::Selection(group)
 }
 
 /// The documents as they were before the batch (`start`), whatever the steps did to them: opened

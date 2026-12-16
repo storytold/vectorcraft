@@ -1808,8 +1808,8 @@ fn object_steps(selection: &Selection, doc: &Document) -> Vec<(String, Value)> {
         }
         for (id, refs) in &selection.segments {
             let mut params = json!({ "id": id.0, "segments": json_refs(&mut refs.iter()), "mode": "add" });
-            if let Some(wrapping) = cmd::select::wrapping_segments(doc, *id, refs) {
-                params[cmd::select::RECORDED_WRAPPING_SEGMENTS] = wrapping;
+            if let Some(endpoints) = cmd::select::recorded_segment_endpoints(doc, *id, refs) {
+                params[cmd::select::RECORDED_SEGMENT_ENDPOINTS] = endpoints;
             }
             steps.push(("select.segments".into(), params));
         }

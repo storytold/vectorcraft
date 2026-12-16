@@ -112,7 +112,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Segments",
             [],
             None,
-            "{id, segments: [[subpath, segment]…], mode?: \"set\"|\"add\"|\"toggle\"} select path segments; their endpoints move with them, Delete removes only their connections. Playback deselects the path and returns {skipped: true, reason} when a recorded segment no longer matches its endpoints",
+            "{id, segments: [[subpath, segment]…], mode?: \"set\"|\"add\"|\"toggle\"} select path segments; their endpoints move with them, Delete removes only their connections. Playback deselects the path and returns {skipped: true, reason} if a recorded segment no longer exists, its endpoint picks do not match, or its subpath anchor count changes",
             has_doc,
             segments
         ),
@@ -1009,21 +1009,18 @@ fn segment_endpoints(doc: &Document, id: NodeId, refs: &BTreeSet<(usize, usize)>
     Ok(endpoints)
 }
 
-/// The recorded segments that closed their subpath (ended at anchor 0). A segment `(si, seg)`
-/// starts at anchor `seg`, so its end differs on replay exactly when this changes.
-pub(crate) const RECORDED_WRAPPING_SEGMENTS: &str = "recordedWrappingSegments";
+pub(crate) const RECORDED_SEGMENT_ENDPOINTS: &str = "recordedSegmentEndpoints";
 
-/// The segments of `refs` that end at anchor 0 of their subpath, or `None` when one is missing.
-pub(crate) fn wrapping_segments(doc: &Document, id: NodeId, refs: &BTreeSet<(usize, usize)>) -> Option<Value> {
+/// The subpath index, start and end anchor indices, and anchor count for each segment.
+pub(crate) fn recorded_segment_endpoints(doc: &Document, id: NodeId, refs: &BTreeSet<(usize, usize)>) -> Option<Value> {
     let path = doc.node(id).and_then(|n| n.path_data())?;
-    let mut wrapping = vec![];
+    let mut endpoints = Vec::with_capacity(refs.len());
     for &(si, seg) in refs {
         let sp = path.subpaths.get(si).filter(|sp| seg < sp.segment_count())?;
-        if (seg + 1).is_multiple_of(sp.anchors.len().max(1)) {
-            wrapping.push(serde_json::json!([si, seg]));
-        }
+        let n = sp.anchors.len();
+        endpoints.push(json!([si, seg, (seg + 1) % n.max(1), n]));
     }
-    Some(Value::Array(wrapping))
+    Some(Value::Array(endpoints))
 }
 
 fn segments(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1041,13 +1038,8 @@ fn segments(s: &mut Session, p: &Value) -> Result<Value> {
         return ok();
     }
     let endpoints = segment_endpoints(&st.doc, id, &refs, C);
-    // The preceding anchor restoration supplies the recorded endpoints. If the segment
-    // no longer fits those picks, drop the path's point selection so Delete cannot
-    // treat its former segment endpoints as individually selected anchors. A segment whose
-    // endpoints differ from the recorded ones now connects other anchors, so it is dropped too.
-    let moved_ends = p.get(RECORDED_WRAPPING_SEGMENTS).is_some_and(|recorded| wrapping_segments(&st.doc, id, &refs).as_ref() != Some(recorded));
     if s.restoring_selection
-        && (moved_ends
+        && (p.get(RECORDED_SEGMENT_ENDPOINTS).is_some_and(|recorded| recorded_segment_endpoints(&st.doc, id, &refs).as_ref() != Some(recorded))
             || !endpoints.as_ref().is_ok_and(|endpoints| st.selection.anchors.get(&id).is_some_and(|anchors| endpoints.is_subset(anchors))))
     {
         s.select(|_, sel| sel.remove(id))?;
