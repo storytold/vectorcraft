@@ -207,6 +207,7 @@ pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, w: imp
     } else {
         std::borrow::Cow::Borrowed(doc)
     };
+    let _reads = full.use_prepared_placed_reads();
     // With a precision, the preview and PDF show the rounded art the file holds.
     let drawn = match so.precision {
         Some(decimals) if extras.preview || extras.pdf => Cow::Owned(rounded(&full, so.version, decimals)),

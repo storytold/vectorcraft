@@ -336,6 +336,35 @@ fn text_run_fill_drafts_compare_every_run() {
 }
 
 #[test]
+fn freeform_text_shows_draw_and_point_controls_with_an_empty_solid_run() {
+    let solid = Paint::solid(Color::WHITE);
+    for insertion in [false, true] {
+        let mut app = app(json!({"gradient": {"kind": "freeform"}}));
+        let gradient = active_paint(&app);
+        let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "AB"})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        app.session
+            .edit("Text fixture", |doc, _| {
+                let vectorcraft_doc::NodeKind::Text(text) = &mut doc.node_mut(NodeId(id)).unwrap().kind else { panic!("text fixture") };
+                let mut unused = text.runs[0].clone();
+                unused.text.clear();
+                unused.style.fill = solid.clone();
+                text.runs[0].style.fill = gradient.clone();
+                if insertion {
+                    text.runs[0].text.clear();
+                }
+                text.runs.insert(usize::from(insertion), unused);
+                Ok(())
+            })
+            .unwrap();
+        app.run("paint.freeform.selectPoint", json!({"index": 1})).unwrap();
+        let rig = Rig::new(app);
+        let _ = rig.target("Draw");
+        assert!(!rig.disabled("Delete Point"), "the selected point is editable for insertion={insertion}");
+    }
+}
+
+#[test]
 fn solid_fill_drafts_compare_swatch_links_and_tints() {
     for difference in ["same", "link", "tint", "unlinked"] {
         let mut app = app(json!({"gradient": {"stops": [

@@ -159,6 +159,24 @@ impl TextObject {
     pub fn plain_text(&self) -> String {
         self.runs.iter().map(|r| r.text.as_str()).collect()
     }
+    /// The styles of runs that hold characters, in text order, or the first insertion style for empty text.
+    pub fn proxy_styles(&self) -> impl Iterator<Item = &CharStyle> {
+        let shows = self.proxy_run_filter();
+        self.runs.iter().enumerate().filter(move |(i, run)| shows(*i, run)).map(|(_, run)| &run.style)
+    }
+    /// The runs whose existing paints the whole-text proxy represents.
+    pub fn proxy_runs_mut(&mut self) -> impl Iterator<Item = &mut TextRun> {
+        let shows = self.proxy_run_filter();
+        self.runs.iter_mut().enumerate().filter(move |(i, run)| shows(*i, run)).map(|(_, run)| run)
+    }
+    fn proxy_run_filter(&self) -> impl Fn(usize, &TextRun) -> bool + use<> {
+        let has_text = self.runs.iter().any(|run| !run.text.is_empty());
+        move |i, run| if has_text { !run.text.is_empty() } else { i == 0 }
+    }
+    /// The first nonempty run's style, or the insertion style for empty text.
+    pub(crate) fn proxy_style(&self) -> Option<&CharStyle> {
+        self.proxy_styles().next()
+    }
     /// The fonts the file this type came from carried ([`FileFonts`]) while its text is still the
     /// file's (at most [`MAX_FILE_FONTS`]); none once it was edited, and for other type.
     pub fn file_fonts_in_use(&self) -> &[FileFont] {

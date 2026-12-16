@@ -983,10 +983,10 @@ impl Node {
     /// The paint behind the Fill (or Stroke) proxy, the map from its space to the document and
     /// the box (in that space) an unplaced gradient fits. `item` (the Appearance panel's active
     /// item) stands in for the topmost fill or stroke when it is of the proxy's kind. Otherwise
-    /// type objects paint their runs (the first run speaks for all) in text space, fitted to the
-    /// layout bounds; everything else paints its fill or stroke in the document, fitted to the
-    /// geometric bounds. Strokes fit the box grown by half their weight. A colorized image shows
-    /// its colorize paint as its fill.
+    /// type objects use the first nonempty run (or their insertion style if empty) in text space,
+    /// fitted to the layout bounds. Everything else paints its fill or stroke in the document,
+    /// fitted to the geometric bounds. Strokes fit the box grown by half their weight. A colorized
+    /// image shows its colorize paint as its fill.
     pub fn proxy_paint(&self, stroke: bool, item: Option<usize>) -> Option<(&vectorcraft_color::Paint, Affine, Rect)> {
         let item = self.appearance.item_of_kind(item, !stroke);
         if item.is_none()
@@ -998,7 +998,7 @@ impl Node {
         if item.is_none()
             && let NodeKind::Text(t) = &self.kind
         {
-            let st = &t.runs.first()?.style;
+            let st = t.proxy_style()?;
             let b = t.local_bounds();
             return Some(if stroke { (&st.stroke, t.xf, crate::appearance::stroke_paint_bounds(b, st.stroke_width)) } else { (&st.fill, t.xf, b) });
         }
@@ -1024,7 +1024,7 @@ impl Node {
         if item.is_none()
             && let NodeKind::Text(t) = &self.kind
         {
-            let st = &t.runs.first()?.style;
+            let st = t.proxy_style()?;
             return Some(if stroke { &st.stroke } else { &st.fill });
         }
         if stroke { self.appearance.stroke_at(item).map(|s| &s.paint) } else { self.appearance.fill_at(item).map(|f| &f.paint) }

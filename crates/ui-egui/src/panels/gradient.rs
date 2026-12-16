@@ -915,7 +915,7 @@ fn fill_draft(app: &VectorcraftApp) -> Option<FillDraft> {
     if !session.fill_active || session.tool_paints(false) || session.active().is_none_or(|st| st.selection.is_empty()) {
         return None;
     }
-    // Compare only paints the new fill will replace, including each swatch and tint.
+    // Compare the fills represented by the panel, including each swatch and tint.
     let (paint, paints) = session.gradient_fill_paints().ok()?;
     if !paints.all_paints_match(|p| p == &paint) {
         // Different existing gradients still expose their stops and freeform points for editing.

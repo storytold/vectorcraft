@@ -1251,6 +1251,15 @@ const DOCKING_ACTION: &str = "action";
 pub fn handle(app: &mut VectorcraftApp, ctx: &egui::Context, req: &ControlRequest) -> Reply {
     app.held_set = None;
     app.held_before = Hiding::default();
+    // Before the request and after it: neither it nor the window's next edit can hide a change by undoing it.
+    crate::dialogs::save_pdf::observe(app);
+    let reply = handle_observed(app, ctx, req);
+    crate::dialogs::save_pdf::observe(app);
+    reply
+}
+
+/// [`handle`] between its two looks at the open Save PDF dialog.
+fn handle_observed(app: &mut VectorcraftApp, ctx: &egui::Context, req: &ControlRequest) -> Reply {
     let method = req.method.as_str();
     if vectorcraft_engine::file_access::current().is_none() {
         return dispatch(app, ctx, method, &req.params);
