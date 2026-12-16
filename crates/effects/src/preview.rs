@@ -207,9 +207,13 @@ pub fn bounds_in_with(symbols: &SymbolBoxes, n: &Node, a: Affine, m: Measure) ->
 }
 
 /// See [`bounds_in_with`]. With `m.preview`, the box takes in what the raster effects in `n` paint
-/// past it ([`Drawn::with_raster_reach`]).
+/// past it ([`Drawn::with_raster_reach`]), except for type measured by the ink of its glyphs, which
+/// keeps that ink as Align to Glyph Bounds does.
 fn measured_in(drawn: &Drawn, n: &Node, a: Affine, m: Measure) -> Option<Rect> {
-    let b = drawn_box_in(drawn, n, a, m);
+    if let Some(ink) = glyph_box_in(drawn, n, a, m) {
+        return Some(ink);
+    }
+    let b = art_box_in(drawn, n, a, m);
     if !m.preview {
         return b;
     }
@@ -218,6 +222,11 @@ fn measured_in(drawn: &Drawn, n: &Node, a: Affine, m: Measure) -> Option<Rect> {
 
 /// [`measured_in`] without the reach of raster effects.
 fn drawn_box_in(drawn: &Drawn, n: &Node, a: Affine, m: Measure) -> Option<Rect> {
+    glyph_box_in(drawn, n, a, m).or_else(|| art_box_in(drawn, n, a, m))
+}
+
+/// The ink of `n`'s glyphs when `m` measures it by them and it has ink.
+fn glyph_box_in(drawn: &Drawn, n: &Node, a: Affine, m: Measure) -> Option<Rect> {
     if m.by_glyphs(drawn, n)
         && let NodeKind::Text(t) = &n.kind
         && let Some(r) = text_ink_in(t, a)
@@ -226,6 +235,11 @@ fn drawn_box_in(drawn: &Drawn, n: &Node, a: Affine, m: Measure) -> Option<Rect> 
         let o = if m.preview { n.appearance.outset().max(t.char_paint_outset()) } else { 0.0 };
         return Some(r.inflate(o, o));
     }
+    None
+}
+
+/// The box of `n`'s art, or of the art its geometry effects draw with `m.preview`.
+fn art_box_in(drawn: &Drawn, n: &Node, a: Affine, m: Measure) -> Option<Rect> {
     let art = if m.preview { drawn.next().drawn_art(n) } else { None };
     art.as_ref().unwrap_or(n).transform_bounds_in(drawn.symbols, a, m.preview)
 }
@@ -321,6 +335,20 @@ fn reaches(fx: &RasterFx) -> bool {
     }
 }
 
+/// Whether `fx` paints only where its input has pixels: a shadow, glow, blur or Feather, or a
+/// Rasterize without a white background.
+fn needs_paint(fx: &RasterFx) -> bool {
+    match fx {
+        RasterFx::DropShadow { .. }
+        | RasterFx::OuterGlow { .. }
+        | RasterFx::GaussianBlur { .. }
+        | RasterFx::InnerGlow { .. }
+        | RasterFx::Feather { .. } => true,
+        RasterFx::Rasterize(z) => !z.white,
+        RasterFx::Pixel(_) => false,
+    }
+}
+
 /// The visible raster effects `n` paints with: for each fill and stroke that paints and has any,
 /// its index and its own effects, following `n`'s Transform effects ([`item_effects_in`]); and
 /// `n`'s own.
@@ -348,8 +376,12 @@ fn own_raster(n: &Node) -> OwnRaster {
         .iter()
         .enumerate()
         .filter(|(_, i)| paints(i))
-        .map(|(j, i)| (j, raster_effects(&item_effects_in(owner, i.effects()))))
-        .filter(|(_, fx)| fx.iter().any(reaches))
+        .map(|(j, i)| (j, i, raster_effects(&item_effects_in(owner, i.effects()))))
+        // A fill at 0% opacity gives shadows, glows and blurs nothing to work on; a white Rasterize
+        // and a pixel filter can still paint.
+        .filter(|(_, i, fx)| !(i.is_fill() && i.opacity() <= 0.0) || !fx.iter().all(needs_paint))
+        .filter(|(_, _, fx)| fx.iter().any(reaches))
+        .map(|(j, _, fx)| (j, fx))
         .collect();
     OwnRaster { items, object: raster_effects(owner) }
 }

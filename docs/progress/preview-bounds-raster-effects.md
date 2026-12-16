@@ -5,8 +5,11 @@ grown by its Blur, Outer Glow and Gaussian Blur grow the art by their Blur and R
 far it paints, and Effect › Rasterize adds its image. Create Clipping Mask clips the image and the earlier
 effects baked into it. A later Transform effect that moves the image also moves its clipping outline. Each
 Transform copy is measured with the effects it carries. A clipping group or layer clips the effects of its own
-fills and strokes, and objects at 0% opacity retain their editing bounds. Inner Glow, Feather and shadows and
-glows at 0% opacity add no reach. Shadows and glows are cast by the art and the ones before them. Blurs and filters
+fills and strokes, and objects at 0% opacity retain their editing bounds. A fill at 0% opacity adds no reach
+unless it has a pixel filter or a Rasterize with a white background. Inner Glow, Feather and shadows and
+glows at 0% opacity add no reach. Raster effects in a symbol's art and in a repeat's source art are not measured.
+Type measured by its glyphs with Measure Type by Glyph Bounds or Align to Glyph Bounds keeps the ink of its glyphs
+without the reach of its raster effects. Shadows and glows are cast by the art and the ones before them. Blurs and filters
 change the art separately. A 100 pt square with a Drop Shadow at X and Y
 Offset 7 pt and Blur 5 pt measures 112 pt. [Create drop shadows](https://helpx.adobe.com/illustrator/using/drop-shadows-glows-feathering.html)
-describes the Blur distance. Tests: `crates/engine/src/tests/previewbounds.rs`.
+describes the Blur distance. Tests: `crates/engine/src/tests/previewbounds.rs`, `crates/engine/src/tests/typeglyphbounds.rs`.
