@@ -630,10 +630,12 @@ pub(crate) fn object_profile(n: &Node, label: &str) -> Result<(PathData, FillRul
 }
 
 /// A group in a 3D effect's group, or a member of it, whose opacity is below 100%, whose blending
-/// mode is not Normal or that has an opacity mask. The members of one group share its `key`.
+/// mode is not Normal, that has an opacity mask, or that sampling excludes from generated paint.
+/// The members of one group share its `key`.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Scope {
     pub(crate) key: usize,
+    pub(crate) exclude_effect_paint: bool,
     pub(crate) opacity: f32,
     pub(crate) blend: BlendMode,
     /// The object's opacity mask, unless it has none or it is disabled. The mask art is in
@@ -643,22 +645,26 @@ pub(crate) struct Scope {
 
 impl Scope {
     /// The scope of `n` with key `key`, or `None` when `n` is opaque, blends normally and has no
-    /// opacity mask that applies.
+    /// opacity mask or sampling exclusion that applies.
     fn of(n: &Node, key: usize) -> Option<Self> {
         let mask = n.extras().mask.as_deref().filter(|m| !m.disabled);
-        (n.opacity < 1.0 || n.blend != BlendMode::Normal || mask.is_some()).then(|| Scope {
+        (n.opacity < 1.0 || n.blend != BlendMode::Normal || mask.is_some() || n.extras().exclude_effect_paint).then(|| Scope {
             key,
+            exclude_effect_paint: n.extras().exclude_effect_paint,
             opacity: n.opacity,
             blend: n.blend,
             mask: mask.map(|m| Arc::new(m.clone())),
         })
     }
 
-    /// A group of `children` with id `id` and this scope's opacity, blending mode and opacity mask.
+    /// A group of `children` with id `id` and this scope's transparency and sampling exclusion.
     pub(crate) fn group(&self, id: NodeId, children: Vec<Arc<Node>>) -> Node {
         let mut group = Node::group(id, children);
         group.opacity = self.opacity;
         group.blend = self.blend;
+        if self.exclude_effect_paint {
+            group.extras_mut().exclude_effect_paint = true;
+        }
         if let Some(mask) = &self.mask {
             group.extras_mut().mask = Some(Box::new((**mask).clone()));
         }

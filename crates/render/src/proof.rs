@@ -16,7 +16,8 @@
 //!   Registration swatch print their tint on every plate, spot plates included.
 //!   Placed raster images show their pixels' process inks the same way ([`plate_image`]): a CMYK
 //!   image its own inks, an RGB one its pixels separated through the color settings. They carry
-//!   no spot ink; a colorized image takes its color's plates, as a fill of it does. An image
+//!   no spot ink; a colorized image takes its color's plates, as a fill of it does. Opaque
+//!   colorized images apply each sample's darkness to their source color before mapping plates. An image
 //!   placed from a DCS file shows its own plates, spot plates included ([`plates_shown`]).
 //! * **Overprint Preview** (and Separations Preview, which implies it): fills and strokes that
 //!   overprint ([`vectorcraft_doc::FillLayer::overprint`], characters' too) are drawn with
@@ -173,6 +174,64 @@ fn plate_color(doc: &Document, c: &Cms, proof: &ProofSetup, visible: &[String], 
     Color::Rgb { r, g, b }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static OPAQUE_TABLE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct OpaqueTintTable {
+    plates: Plates,
+    paint: Paint,
+    ink: crate::ink::Ink,
+    display: u64,
+    /// Full-cache misses for this conversion since this entry was last used.
+    cold_misses: u8,
+    table: Arc<[[u32; 3]; 256]>,
+}
+
+// Bounded independently of image pixels; each entry retains its source conversion identity.
+static OPAQUE_TINT_TABLES: Mutex<Vec<OpaqueTintTable>> = Mutex::new(Vec::new());
+
+/// Opaque image samples apply darkness to the source color and linked ink tint before
+/// mapping visible plates. Reuse the table before looking up derived image pixels.
+pub(crate) fn opaque_tint_table(doc: &Document, paint: &Paint, proof: &ProofSetup, ink: crate::ink::Ink) -> Option<Arc<[[u32; 3]; 256]>> {
+    let visible = proof.separations.as_deref()?;
+    let Paint::Solid { color, swatch, tint } = paint else { return None };
+    let c = cms::active();
+    cms::with_active(c.clone(), || {
+        let plates = Plates::new(doc, proof, &c);
+        let display = crate::ink::conversion_identity();
+        let mut tables = OPAQUE_TINT_TABLES.lock().unwrap_or_else(|e| e.into_inner());
+        tables.retain(|e| e.plates.cms.strong_count() > 0);
+        if let Some(entry) = tables.iter_mut().find(|e| e.plates == plates && e.paint == *paint && e.ink == ink && e.display == display) {
+            entry.cold_misses = 0;
+            return Some(entry.table.clone());
+        }
+        #[cfg(test)]
+        OPAQUE_TABLE_BUILDS.with(|n| n.set(n.get() + 1));
+        let table = Arc::new(std::array::from_fn(|dark| {
+            let dark = dark as f32 / 255.0;
+            let link = swatch.as_deref().map(|s| (s, tint * dark));
+            ink.rgb(&plate_color(doc, &c, proof, visible, &color.tinted(dark), link, None)).map(f32::to_bits)
+        }));
+        // Retain a useful resident set during scans larger than the cache. Admitting each
+        // miss would evict the next frame's first hit and rebuild the entire scan. Age each
+        // entry separately so hits protect only the tables actually used, allowing changed
+        // paints and proof settings to replace stale entries even amid frequent hits.
+        if tables.iter().filter(|e| e.display == display).count() >= 64 {
+            for entry in tables.iter_mut().filter(|e| e.display == display) {
+                entry.cold_misses = entry.cold_misses.saturating_add(1);
+            }
+            tables.retain(|e| e.display != display || e.cold_misses < 64);
+            if tables.iter().filter(|e| e.display == display).count() >= 64 {
+                return Some(table);
+            }
+        }
+        tables.push(OpaqueTintTable { plates, paint: paint.clone(), ink, display, cold_misses: 0, table: table.clone() });
+        Some(table)
+    })
+}
+
 /// A configured effect color is still in its original inks when the effect creates pixels.
 pub(crate) fn effect_color(doc: &Document, opts: &RenderOptions, color: Color) -> Color {
     let Some((proof, visible)) = opts.proof.as_ref().and_then(|p| Some((p, p.separations.as_deref()?))) else { return color };
@@ -206,7 +265,25 @@ pub(crate) fn generated_black(doc: &Document, proof: &ProofSetup, art: &Arc<Node
             *color
         }
     });
-    if changed { Arc::new(made) } else { art.clone() }
+    if changed {
+        // Source grayscale on opaque images is not newly generated vector black.
+        restore_opaque_sources(&mut made, art);
+        Arc::new(made)
+    } else {
+        art.clone()
+    }
+}
+
+/// Restore image source paints after mapping generated art without changing its structure.
+fn restore_opaque_sources(mapped: &mut Node, source: &Node) {
+    if source.colorize_opaque() {
+        mapped.extras_mut().colorize = source.extras().colorize.clone();
+    }
+    if let (Some(mapped), Some(source)) = (mapped.children_mut(), source.children()) {
+        for (mapped, source) in mapped.iter_mut().zip(source) {
+            restore_opaque_sources(Arc::make_mut(mapped), source);
+        }
+    }
 }
 
 fn hide_generated_black(node: &mut Node) {
@@ -359,8 +436,9 @@ pub(crate) fn plate_image(lut: &PlateLut, key: &ImageKey, pm: &Pixmap, blob: Opt
             });
             for (o, p) in out.data_mut().iter_mut().zip(inks.data.as_chunks::<4>().0) {
                 let [x, y, z, _] = t.apply(p.map(|v| f32::from(v) / 255.0));
-                let [r, g, b] = lab::xyz_to_srgb([x, y, z]).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
-                *o = PremulRgba8 { r, g, b, a: 255 };
+                let a = o.a;
+                let [r, g, b] = lab::xyz_to_srgb([x, y, z]).map(|v| (v.clamp(0.0, 1.0) * f32::from(a)).round() as u8);
+                *o = PremulRgba8 { r, g, b, a };
             }
         }
         None => {
@@ -501,13 +579,22 @@ pub(crate) struct Prepared {
     patterns: Vec<ArtPair>,
 }
 
+impl Prepared {
+    /// Reuse the frame's white-ink classification when the text uses the same swatches.
+    pub(crate) fn discard_white_for(&self, doc: &Document) -> Option<Arc<DiscardWhite>> {
+        let spots = self.spots.as_ref()?;
+        (doc.setup.discard_white_overprint && Shared::ptr_eq(&spots.swatches, &doc.swatches) && Shared::ptr_eq(&spots.groups, &doc.swatch_groups))
+            .then(|| self.inputs.discard_white.clone())
+    }
+}
+
 type ArtPair = (Vec<Arc<Node>>, Vec<Arc<Node>>);
 
 /// What [`prepare`] reads besides the art.
 #[derive(PartialEq)]
 struct Inputs {
     /// Discard White Overprint, with the spot inks a white tint of which still overprints.
-    discard_white: DiscardWhite,
+    discard_white: Arc<DiscardWhite>,
     /// [`images_state`]: which pixels a colorized image shows, and whether they take its color
     /// ([`ImageBlob::takes_colorize`]), and so whether it darkens, depend on the document's images.
     images: u64,
@@ -547,6 +634,19 @@ struct Plates {
     profiles: u64,
 }
 
+impl Plates {
+    fn new(doc: &Document, proof: &ProofSetup, c: &Arc<Cms>) -> Self {
+        Self {
+            proof: proof.clone(),
+            swatches: doc.swatches.clone(),
+            groups: doc.swatch_groups.clone(),
+            spot_use_lab: doc.spot_use_lab,
+            cms: Arc::downgrade(c),
+            profiles: cms::profiles_generation(),
+        }
+    }
+}
+
 impl PartialEq for Plates {
     fn eq(&self, o: &Self) -> bool {
         (&self.proof, &self.swatches, &self.groups, self.spot_use_lab, self.profiles)
@@ -569,12 +669,17 @@ impl How<'_> {
     /// Whether [`Self::apply`] can change `n`: with Separations Preview any node, else a node with
     /// an overprinting fill or stroke, or a colorized image whose color overprints.
     fn changes(&self, n: &Node) -> bool {
-        self.plates.is_some() || n.appearance.items.iter().any(|i| i.overprint()) || n.colorize_overprints() || self.white_characters(n)
+        self.plates.is_some() || n.appearance.items.iter().any(|i| i.overprint()) || n.colorize_overprints()
     }
 
     /// Whether type `n` has an overprinting character fill or stroke that Discard White Overprint
     /// knocks out ([`DiscardWhite::discards`]).
     fn white_characters(&self, n: &Node) -> bool {
+        // Composite drawing can still apply instance paints after preparation. The text
+        // renderer decides from the final paint, before applying Darken.
+        if self.plates.is_none() {
+            return false;
+        }
         let white = |r: &vectorcraft_doc::TextRun| {
             (r.style.overprint_fill && self.discard_white.discards(&r.style.fill))
                 || (r.style.overprint_stroke && self.discard_white.discards(&r.style.stroke))
@@ -597,7 +702,13 @@ impl How<'_> {
             }
         }
         if let Some((c, proof, visible)) = self.plates {
-            map_node_inks(Arc::make_mut(a), &mut |col, sw, plates| plate_color(self.doc, c, proof, visible, col, sw, plates));
+            let node = Arc::make_mut(a);
+            // Opaque images apply sample darkness before the plate conversion, in image_tint.
+            let colorize = node.colorize_opaque().then(|| node.extras_mut().colorize.take()).flatten();
+            map_node_inks(node, &mut |col, sw, plates| plate_color(self.doc, c, proof, visible, col, sw, plates));
+            if let Some(colorize) = colorize {
+                node.extras_mut().colorize = Some(colorize);
+            }
         }
     }
 }
@@ -616,16 +727,9 @@ pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Op
     let spots = doc.setup.discard_white_overprint.then(|| SpotSwatches { swatches: doc.swatches.clone(), groups: doc.swatch_groups.clone() });
     let read = kept.as_ref().filter(|k| k.spots == spots).map(|k| k.inputs.discard_white.clone());
     let inputs = Inputs {
-        discard_white: read.unwrap_or_else(|| DiscardWhite::of(doc)),
+        discard_white: read.unwrap_or_else(|| Arc::new(DiscardWhite::of(doc))),
         images: images_state(&doc.images),
-        plates: seps.map(|(proof, _)| Plates {
-            proof: proof.clone(),
-            swatches: doc.swatches.clone(),
-            groups: doc.swatch_groups.clone(),
-            spot_use_lab: doc.spot_use_lab,
-            cms: Arc::downgrade(&c),
-            profiles: cms::profiles_generation(),
-        }),
+        plates: seps.map(|(proof, _)| Plates::new(doc, proof, &c)),
     };
     let earlier = kept.take().filter(|k| k.inputs == inputs);
     let how = How { doc, discard_white: &inputs.discard_white, plates: seps.map(|(proof, visible)| (&*c, proof, visible.as_slice())) };

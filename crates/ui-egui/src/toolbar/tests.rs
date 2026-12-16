@@ -8,6 +8,24 @@ use craft::ui::rails::ToolTips as _;
 
 use super::*;
 
+#[test]
+fn saved_slot_keys_keep_their_order_when_circle_moves() {
+    assert_eq!(
+        ["circle", "curvatureCircle", "polygon", "paintbrush"].map(slot_id),
+        ["ellipse", "circle", "curvatureCircle", "flare"].map(|tool| slot_id(tool) + 1)
+    );
+}
+
+#[test]
+fn a_custom_polygon_slot_keeps_its_saved_star_selection() {
+    let tools = ["polygon", "star"];
+    let mut bar: CustomToolbar = serde_json::from_value(json!({"id": 1, "name": "Shapes", "slots": [tools]})).unwrap();
+    // In the saved order, Polygon, Star and Flare came directly before Paintbrush.
+    let saved_polygon = slot_id("paintbrush") - SlotId::try_from(["polygon", "star", "flare"].len()).unwrap();
+    bar.last_used.set(saved_polygon, "star".into());
+    assert_eq!(crate::custom_toolbars::shown_tool(&bar, "selection", &tools), Some("star"));
+}
+
 /// A fresh app with a document `width` by `height` points.
 fn app_with(width: u32, height: u32) -> VectorcraftApp {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
@@ -86,7 +104,7 @@ fn cells(app: &VectorcraftApp, nodes: &[Node]) -> Vec<egui::Rect> {
     found
 }
 
-/// Whether a control is shown whole: one a scrolling body hides, wholly or in part, has bounds of no area.
+/// Whether a control still has a visible area after clipping.
 fn shown(r: &egui::Rect) -> bool {
     r.width() > 0.0 && r.height() > 0.0
 }
@@ -143,6 +161,22 @@ fn shift_tab_hides_the_panels_and_keeps_the_tools() {
         assert_eq!(crate::panel_docking::panels_shown(&app), !hidden);
         assert!(!crate::panel_docking::tab_hidden(&app), "Shift+Tab is not Tab's hide");
         tool_rect(&nodes, "selection");
+    }
+}
+
+/// A tool `has_options_dialog` names opens a dialog with nothing selected, so the Properties panel's Tool Options
+/// button works for it: a Liquify, a freehand and a drawing tool, and the Blend tool, whose options also have a menu
+/// command that needs a blend. A tool without options, or whose options are a panel or need a selection, is left out.
+#[test]
+fn tools_with_an_options_dialog_open_it_with_nothing_selected() {
+    for tool in ["scallop", "paintbrush", vectorcraft_tools::circle::ID, "blend", "shapeBuilder", "eyedropper"] {
+        assert!(has_options_dialog(tool), "{tool}");
+        let mut app = windowed(app_with(300, 200));
+        open_options(&mut app, tool).unwrap_or_else(|e| panic!("{tool}: {e}"));
+        assert!(tool_dialog(&app).is_some(), "{tool} opens a dialog");
+    }
+    for tool in ["pen", "gradient", "rotate", "typeOnPath", "artboard"] {
+        assert!(!has_options_dialog(tool), "{tool}");
     }
 }
 
@@ -255,6 +289,30 @@ fn select_by_path_opens_options_dialog_on_options_and_enter_and_has_help_bar_hin
             && hint.ends_with("Escape cancels"),
         "{hint}"
     );
+}
+
+/// A double-click on the Rotate View tool's button resets the view's rotation and leaves its zoom, its center and the
+/// document as they were; a single click chooses the tool and leaves the rotation.
+#[test]
+fn double_clicking_the_rotate_view_button_resets_the_rotation() {
+    let mut app = app_with(600, 400);
+    app.run("window.toolbarAdvanced", json!({})).unwrap();
+    app.select_tool("rotateView");
+    let ctx = reader();
+    let at = tool_rect(&settled(&mut app, &ctx, 0.0, 2000.0), "rotateView").center();
+    app.select_tool("selection");
+    app.run("view.rotate", json!({"angle": 30})).unwrap();
+    settled(&mut app, &ctx, 1.0, 2000.0);
+    let state = |app: &VectorcraftApp| {
+        let v = app.view().unwrap();
+        (v.center, v.zoom, app.session.active().unwrap().revision)
+    };
+    let before = state(&app);
+    click(&mut app, &ctx, 2.0, at, 2000.0);
+    assert_eq!((app.session.tool_id(), app.view().unwrap().rotation), ("rotateView", 30.0), "one click chooses the tool");
+    click(&mut app, &ctx, 2.15, at, 2000.0);
+    assert_eq!(app.view().unwrap().rotation, 0.0, "the second click resets the rotation");
+    assert_eq!(state(&app), before);
 }
 
 /// Type on a Path opens its options for the selected type on a path only: nothing selected and a path without type refuse.
@@ -384,6 +442,118 @@ fn the_paint_and_drawing_mode_buttons_fit_the_toolbar_width() {
     let nodes = settled(&mut app, &ctx, t0, height);
     click(&mut app, &ctx, t0 + 10.0, named_rect(&nodes, modes[1]).center(), height);
     assert_eq!(app.session.draw_mode, vectorcraft_engine::DrawMode::Behind);
+}
+
+/// In two columns the Fill and Stroke pair takes the width of the column of tools, as the Color, Gradient and None chips
+/// under it do, with Compact Tools off and on and at UI scales 1 and 2: its wells grow in proportion from one column,
+/// its Swap and Default buttons stay at their own size at its two ends, and a click on the Stroke well past the room one
+/// column has for it brings Stroke forward.
+#[test]
+fn the_fill_and_stroke_pair_takes_the_width_of_a_two_column_rail() {
+    let height = 2000.0;
+    for (scale, compact) in [(1.0, false), (1.0, true), (2.0, false), (2.0, true)] {
+        let case = format!("scale {scale}, compact {compact}");
+        let mut app = app_with(200, 200);
+        let ctx = reader();
+        app.session.prefs.ui_scaling = scale;
+        app.run("window.toolbarCompact", json!({ "on": compact })).unwrap();
+        app.run("window.toolbarColumns", json!({ "double": false })).unwrap();
+        let one = settled(&mut app, &ctx, 0.0, height);
+        app.run("window.toolbarColumns", json!({ "double": true })).unwrap();
+        let two = settled(&mut app, &ctx, 10.0, height);
+        let tools = cells(&app, &two).into_iter().reduce(egui::Rect::union).expect("the rail shows tools");
+        // Whole-point chip widths can leave a gap of up to one point per chip at the end of the row.
+        let slack = 3.0;
+        for (what, first, last) in [("the pair", "Fill and Stroke", "Fill and Stroke"), ("the chips", "Color (, or Shift+,)", "None (/)")] {
+            let (first, last) = (named_rect(&two, first), named_rect(&two, last));
+            assert!(
+                (first.left() - tools.left()).abs() < 0.5 && last.right() <= tools.right() + 0.5 && last.right() > tools.right() - slack,
+                "{case}: {what} from {first:?} to {last:?} takes the width of {tools:?}"
+            );
+        }
+        let pair = named_rect(&two, "Fill and Stroke");
+        let [default, swap] = ["Default Fill and Stroke", "Swap Fill and Stroke"].map(|label| named_rect(&two, label));
+        assert!(default.left() < pair.center().x && swap.right() > pair.right() - 0.5, "{case}: {default:?} and {swap:?} at the ends of {pair:?}");
+        assert!((default.left() - pair.left()).abs() < 0.5, "{case}: {default:?} aligns with the left edge of {pair:?}");
+        assert!((swap.right() - pair.right()).abs() < 0.5, "{case}: {swap:?} aligns with the right edge of {pair:?}");
+        let well = |nodes: &[Node], label: &str| {
+            let node = nodes.iter().find(|n| n.role() == Role::RadioButton && n.label() == Some(label));
+            node.and_then(bounds).unwrap_or_else(|| panic!("{case}: the {label} well is drawn"))
+        };
+        for label in ["Fill", "Stroke"] {
+            assert!(well(&two, label).width() > well(&one, label).width(), "{case}: the {label} well grows");
+            assert!(pair.expand(0.5).contains_rect(well(&two, label)), "{case}: the {label} well is inside {pair:?}");
+            let (narrow, wide) = (well(&one, label), well(&two, label));
+            assert!(shown(&narrow) && shown(&wide), "{case}: the {label} well is shown in both layouts");
+            assert!(
+                (wide.height() - narrow.height() * wide.width() / narrow.width()).abs() < 0.5,
+                "{case}: the {label} well keeps its proportions from {narrow:?} to {wide:?}"
+            );
+        }
+        // Stroke's offset from Fill grows with the wells.
+        let offset = |nodes: &[Node]| (well(nodes, "Stroke").min - well(nodes, "Fill").min) / well(nodes, "Fill").width();
+        assert!((offset(&two) - offset(&one)).length() < 0.05, "{case}: Stroke's offset from Fill keeps its proportion");
+        let grown = well(&two, "Fill").width() / well(&one, "Fill").width();
+        let narrow_pair = named_rect(&one, "Fill and Stroke");
+        let narrow_left_inset = well(&one, "Fill").left() - narrow_pair.left();
+        let wide_left_inset = well(&two, "Fill").left() - pair.left();
+        let narrow_right_inset = narrow_pair.right() - well(&one, "Stroke").right();
+        let wide_right_inset = pair.right() - well(&two, "Stroke").right();
+        assert!(
+            wide_left_inset <= narrow_left_inset * grown + 0.5,
+            "{case}: Fill's left inset grows from {narrow_left_inset} to {wide_left_inset} with {grown}x well growth"
+        );
+        assert!(
+            wide_right_inset <= narrow_right_inset * grown + 0.5,
+            "{case}: Stroke's right inset grows from {narrow_right_inset} to {wide_right_inset} with {grown}x well growth"
+        );
+        // Default and Swap stop at their own size while the wells grow on.
+        assert!((default.size() - swap.size()).length() < 0.5, "{case}: {default:?} and {swap:?} are the same size");
+        for (label, wide) in [("Default Fill and Stroke", default), ("Swap Fill and Stroke", swap)] {
+            let narrow = named_rect(&one, label);
+            assert!(shown(&narrow) && shown(&wide), "{case}: {label} is shown in both layouts");
+            assert!(
+                wide.width() > narrow.width() - 0.5 && wide.width() < narrow.width() * grown,
+                "{case}: {label} does not grow with the wells ({grown}x): {narrow:?} to {wide:?}"
+            );
+        }
+        let modes = named_rect(&two, "Draw Normal (Shift+D)");
+        let chips = named_rect(&two, "None (/)");
+        assert!(pair.bottom() <= chips.top() && chips.bottom() <= modes.top(), "{case}: the pair, the chips and the modes are apart");
+        // The rail counts the grown pair in its height, so the last row of its footer shows whole.
+        let (screen, edit) = (named_rect(&two, "Change Screen Mode (F)"), named_rect(&two, "Edit Toolbar"));
+        assert!(shown(&screen) && shown(&edit), "{case}: {screen:?} and {edit:?} are shown whole");
+        assert!((edit.height() - screen.height()).abs() < 0.5 && screen.bottom() <= edit.top(), "{case}: {edit:?} shows whole under {screen:?}");
+        assert!(app.session.fill_active, "{case}: Fill starts in front");
+        let narrow = narrow_pair.width();
+        let at = well(&two, "Stroke").right_bottom() - egui::vec2(2.0, 2.0);
+        assert!(at.x > pair.left() + narrow, "{case}: {at:?} is past the width of the one-column pair");
+        click(&mut app, &ctx, 20.0, at, height);
+        assert!(!app.session.fill_active, "{case}: the click brings Stroke forward");
+        // A panel's pair with room to spare draws the buttons at their own size.
+        let room = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 600.0))), ..Default::default() };
+        let mut out = crate::testing::part_frame(&mut app, &ctx, room, crate::panels::proxy);
+        let roomy: Vec<Node> = out.platform_output.accesskit_update.take().expect("nodes").nodes.into_iter().map(|(_, node)| node).collect();
+        let own = named_rect(&roomy, "Default Fill and Stroke").size();
+        assert!(
+            (default.size() - own).length() < 0.5 && (swap.size() - own).length() < 0.5,
+            "{case}: Default and Swap are at their own size {own:?} in two columns: {default:?}, {swap:?}"
+        );
+    }
+}
+
+/// The Fill and Stroke pair of a panel (Color Wheel, Gradient, Swatches) keeps its own size in a panel far wider than it.
+#[test]
+fn a_panels_fill_and_stroke_pair_does_not_grow_with_the_panel() {
+    let sizes = [200.0, 400.0].map(|width| {
+        let mut app = app_with(200, 200);
+        let ctx = reader();
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 600.0))), ..Default::default() };
+        let mut out = crate::testing::part_frame(&mut app, &ctx, input, crate::panels::proxy);
+        let nodes: Vec<Node> = out.platform_output.accesskit_update.take().expect("nodes").nodes.into_iter().map(|(_, node)| node).collect();
+        named_rect(&nodes, "Fill and Stroke").size()
+    });
+    assert_eq!(sizes[0], sizes[1], "the same pair in a panel twice as wide");
 }
 
 /// In one column the Color, Gradient and None chips share one line, and one rule across the rail parts the controls
@@ -552,6 +722,275 @@ fn the_columns_command_toggles_or_sets_the_toolbar_columns() {
 /// The Tools group of `first`'s strip panel, with the rect of its floating window.
 fn strip_rect(app: &VectorcraftApp, first: &str) -> Option<egui::Rect> {
     crate::panel_docking::layout_of(&app.ui).location(&strip_id(&Owner::Tools, first)).ok()?.floating
+}
+
+#[test]
+fn showing_tools_keeps_an_already_open_strip_floating() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let owner = Owner::Tools;
+    let strip = strip_id(&owner, "circle");
+    app.run("window.floatTools", json!({"tool": "circle", "floating": true})).unwrap();
+    app.run("window.panel.dock", json!({"panel": strip, "side": "start"})).unwrap();
+    app.run("window.panel.float", json!({"panel": strip})).unwrap();
+    app.ui.strips_hidden_with.insert(owner.panel(), vec![strip]);
+    let rect = strip_rect(&app, "circle").expect("the Circle strip floats before Tools is shown");
+
+    strips_follow(&mut app, &owner, true);
+
+    assert_eq!(strip_rect(&app, "circle"), Some(rect));
+    assert!(!app.ui.strips_hidden_with.contains_key(&owner.panel()));
+}
+
+/// A strip hidden with the Tools panel stays closed when Tools shows again after its group has gone: the Basic
+/// toolbar's Type group starts with Area Type, and no group of the Advanced toolbar does.
+#[test]
+fn showing_tools_leaves_closed_a_strip_whose_group_has_gone() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let strip = strip_id(&Owner::Tools, "areaType");
+    let open = |app: &VectorcraftApp| crate::panel_docking::layout_of(&app.ui).contains(&strip);
+    assert_eq!(app.run("window.floatTools", json!({"tool": "areaType", "floating": true})).unwrap(), json!(true));
+    assert!(open(&app));
+    set_shown(&mut app, false);
+    assert!(!open(&app) && !super::shown(&app.ui));
+    app.run("window.toolbarAdvanced", json!({"advanced": true})).unwrap();
+
+    set_shown(&mut app, true);
+
+    assert!(super::shown(&app.ui));
+    assert!(!open(&app), "the Area Type strip has no group in the Advanced toolbar and stays closed");
+    assert!(!app.ui.strips_hidden_with.contains_key(TOOLS));
+}
+
+/// A strip hidden with the Tools panel whose group Edit Toolbar left with one tool still opens when Tools shows again.
+#[test]
+fn showing_tools_reopens_a_one_tool_strip() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let owner = Owner::Tools;
+    let strip = strip_id(&owner, "ellipse");
+    let open = |app: &VectorcraftApp| crate::panel_docking::layout_of(&app.ui).contains(&strip);
+    app.ui.toolbar_edits = serde_json::from_value(json!({
+        "version": 0,
+        "basic": [{"name": "Shapes", "slots": [["ellipse", "star"], ["circle", "curvatureCircle"]]}],
+        "advanced": [{"slots": [["circle", "curvatureCircle"]]}],
+    }))
+    .unwrap();
+    app.run("window.floatTools", json!({"tool": "ellipse", "floating": true})).unwrap();
+    app.run("toolbar.removeTool", json!({"tool": "star"})).unwrap();
+    assert_eq!(strip_tools(&app, &owner, "ellipse"), vec!["ellipse"]);
+    assert!(open(&app));
+    assert_eq!(app.run("window.toolbar", json!({})).unwrap(), json!(false));
+    assert!(!open(&app) && !super::shown(&app.ui));
+
+    assert_eq!(app.run("window.toolbar", json!({})).unwrap(), json!(true));
+
+    assert!(super::shown(&app.ui));
+    assert!(open(&app), "the one-tool Ellipse strip reopens with Tools");
+}
+
+/// A strip hidden with a toolbar made with New Toolbar stays closed when the toolbar shows again after its group was
+/// taken out of the toolbar, or was left holding its first tool alone.
+#[test]
+fn showing_a_toolbar_leaves_closed_a_strip_whose_group_has_gone() {
+    for (case, removed) in [("group removed", json!({"tool": "pen", "group": true})), ("Pen left alone", json!({"tool": "curvature"}))] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
+        app.run("toolbar.addTool", json!({"tool": "pen", "toolbar": "Mine"})).unwrap();
+        app.run("toolbar.addTool", json!({"tool": "curvature", "toolbar": "Mine", "slot": 0, "place": "group"})).unwrap();
+        let owner = Owner::Toolbar(crate::custom_toolbars::find(&app.ui, "Mine").expect("the toolbar Mine").id);
+        let strip = strip_id(&owner, "pen");
+        let open = |app: &VectorcraftApp| crate::panel_docking::layout_of(&app.ui).contains(&strip);
+        assert_eq!(app.run("window.floatTools", json!({"tool": "pen", "floating": true, "toolbar": "Mine"})).unwrap(), json!(true));
+        assert!(open(&app), "{case}");
+        assert_eq!(app.run("window.toolbar.custom", json!({"name": "Mine", "show": false})).unwrap(), json!(false));
+        assert!(!open(&app), "{case}");
+        let mut removed = removed;
+        removed["toolbar"] = json!("Mine");
+        app.run("toolbar.removeTool", removed).unwrap();
+
+        assert_eq!(app.run("window.toolbar.custom", json!({"name": "Mine", "show": true})).unwrap(), json!(true));
+
+        assert!(!open(&app), "{case}: the toolbar no longer holds the Pen group, so its strip stays closed");
+        assert!(!app.ui.strips_hidden_with.contains_key(&owner.panel()), "{case}");
+    }
+}
+
+/// A strip that Edit Toolbar left with one tool on the Tools panel stays open, and `strips` and `is_floating` report
+/// it as floating.
+#[test]
+fn a_one_tool_tools_strip_counts_as_floating() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let strip = strip_id(&Owner::Tools, "ellipse");
+    app.ui.toolbar_edits = serde_json::from_value(json!({
+        "version": 0,
+        "basic": [{"name": "Shapes", "slots": [["ellipse", "star"], ["circle", "curvatureCircle"]]}],
+        "advanced": [{"slots": [["circle", "curvatureCircle"]]}],
+    }))
+    .unwrap();
+    app.run("window.floatTools", json!({"tool": "ellipse", "floating": true})).unwrap();
+
+    app.run("toolbar.removeTool", json!({"tool": "star"})).unwrap();
+
+    assert!(crate::panel_docking::layout_of(&app.ui).contains(&strip));
+    assert!(strips(&app, None).contains(&vec!["ellipse"]), "the one-tool Ellipse strip is listed");
+    assert!(is_floating(&app, None, "ellipse"), "the one-tool Ellipse strip floats");
+}
+
+/// `window.floatTools` puts back a strip that Edit Toolbar left with one tool on the Tools panel, by `floating: false`
+/// or by a toggle, and does not tear the one-tool group off again.
+#[test]
+fn window_float_tools_puts_back_a_one_tool_tools_strip() {
+    for close in [json!({"tool": "ellipse", "floating": false}), json!({"tool": "ellipse"})] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let strip = strip_id(&Owner::Tools, "ellipse");
+        app.ui.toolbar_edits = serde_json::from_value(json!({
+            "version": 0,
+            "basic": [{"name": "Shapes", "slots": [["ellipse", "star"], ["circle", "curvatureCircle"]]}],
+            "advanced": [{"slots": [["circle", "curvatureCircle"]]}],
+        }))
+        .unwrap();
+        let float = json!({"tool": "ellipse", "floating": true});
+        app.run("window.floatTools", float.clone()).unwrap();
+        app.run("toolbar.removeTool", json!({"tool": "star"})).unwrap();
+
+        assert_eq!(app.run("window.floatTools", float.clone()).unwrap(), json!(true));
+        assert!(crate::panel_docking::layout_of(&app.ui).contains(&strip));
+        assert_eq!(app.run("window.floatTools", close).unwrap(), json!(false));
+        assert!(!crate::panel_docking::layout_of(&app.ui).contains(&strip));
+        assert!(app.run("window.floatTools", float).is_err());
+        assert!(app.run("window.floatTools", json!({"tool": "ellipse"})).is_err());
+    }
+}
+
+/// An open strip torn off a toolbar made with New Toolbar closes when an edit takes its group out of the toolbar or
+/// leaves the group holding its first tool alone.
+#[test]
+fn an_open_toolbar_strip_closes_when_its_group_has_gone() {
+    for (case, removed) in [("group removed", json!({"tool": "pen", "group": true})), ("Pen left alone", json!({"tool": "curvature"}))] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
+        app.run("toolbar.addTool", json!({"tool": "pen", "toolbar": "Mine"})).unwrap();
+        app.run("toolbar.addTool", json!({"tool": "curvature", "toolbar": "Mine", "slot": 0, "place": "group"})).unwrap();
+        let owner = Owner::Toolbar(crate::custom_toolbars::find(&app.ui, "Mine").expect("the toolbar Mine").id);
+        let strip = strip_id(&owner, "pen");
+        let open = |app: &VectorcraftApp| crate::panel_docking::layout_of(&app.ui).contains(&strip);
+        assert_eq!(app.run("window.floatTools", json!({"tool": "pen", "floating": true, "toolbar": "Mine"})).unwrap(), json!(true));
+        assert!(open(&app), "{case}");
+        let mut removed = removed;
+        removed["toolbar"] = json!("Mine");
+
+        app.run("toolbar.removeTool", removed).unwrap();
+
+        assert!(!open(&app), "{case}: the toolbar no longer holds the Pen group, so its strip closes");
+    }
+}
+
+/// An open strip torn off the Tools panel closes when an Edit Toolbar edit leaves no group led by its first tool: the
+/// tool removed, its group removed, or the tool moved into another group. An edit that keeps the group's first tool
+/// keeps the strip.
+#[test]
+fn an_open_tools_strip_closes_when_an_edit_takes_its_group_away() {
+    let cases = [
+        ("Pen removed", json!({"tool": "pen"}), "toolbar.removeTool"),
+        ("group removed", json!({"tool": "pen", "group": true}), "toolbar.removeTool"),
+        ("Pen moved into the Selection group", json!({"tool": "pen", "slot": 0, "place": "group"}), "toolbar.addTool"),
+    ];
+    for (case, params, id) in cases {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let strip = strip_id(&Owner::Tools, "pen");
+        let open = |app: &VectorcraftApp| crate::panel_docking::layout_of(&app.ui).contains(&strip);
+        assert_eq!(app.run("window.floatTools", json!({"tool": "pen", "floating": true})).unwrap(), json!(true));
+        app.run("toolbar.removeTool", json!({"tool": "addAnchor"})).unwrap();
+        assert!(open(&app), "{case}: Pen still leads its group, so its strip stays");
+
+        app.run(id, params).unwrap();
+
+        assert!(!open(&app), "{case}: no group of the toolbar starts with Pen, so its strip closes");
+        assert!(!is_floating(&app, None, "pen"), "{case}");
+    }
+}
+
+/// The status bar reports a strip that an Edit Toolbar edit closes, and an edit that closes none leaves the status as
+/// it was.
+#[test]
+fn a_toolbar_edit_announces_an_automatic_strip_closure() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("toolbar.addTool", json!({"tool": "star", "slot": 0, "place": "after"})).unwrap();
+    app.run("toolbar.addTool", json!({"tool": "spiral", "slot": 1, "place": "group"})).unwrap();
+    app.run("window.floatTools", json!({"tool": "star", "floating": true})).unwrap();
+    app.status("Previous status");
+
+    app.run("toolbar.removeTool", json!({"tool": "addAnchor"})).unwrap();
+    assert_eq!(app.ui.status, "Previous status");
+
+    app.run("toolbar.reset", json!({})).unwrap();
+    assert_eq!(app.ui.status, "Closed a tool strip whose group is no longer in the toolbar.");
+}
+
+/// `toolbar.reset` on the Tools panel closes an open strip whose group the toolbar as it ships does not have, and keeps
+/// one whose group it has.
+#[test]
+fn resetting_the_tools_panel_closes_a_strip_whose_group_has_gone() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let (star, pen) = (strip_id(&Owner::Tools, "star"), strip_id(&Owner::Tools, "pen"));
+    let open = |app: &VectorcraftApp, strip: &String| crate::panel_docking::layout_of(&app.ui).contains(strip);
+    app.run("toolbar.addTool", json!({"tool": "star", "slot": 0, "place": "after"})).unwrap();
+    app.run("toolbar.addTool", json!({"tool": "spiral", "slot": 1, "place": "group"})).unwrap();
+    app.run("window.floatTools", json!({"tool": "star", "floating": true})).unwrap();
+    app.run("window.floatTools", json!({"tool": "pen", "floating": true})).unwrap();
+    assert!(open(&app, &star) && open(&app, &pen));
+
+    app.run("toolbar.reset", json!({})).unwrap();
+
+    assert!(!open(&app, &star), "the Basic toolbar as it ships has no group led by Star");
+    assert!(open(&app, &pen), "the Basic toolbar as it ships keeps the Pen group");
+}
+
+/// An Edit Toolbar command that leaves the Tools panel's toolbar as it was (a tool that isn't in it removed, a reset
+/// of the toolbar as it ships) keeps an open strip, even one whose group the toolbar does not have, as a restored
+/// workspace can leave.
+#[test]
+fn an_edit_that_changes_nothing_keeps_the_open_tools_strips() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let star = strip_id(&Owner::Tools, "star");
+    let open = |app: &VectorcraftApp| crate::panel_docking::layout_of(&app.ui).contains(&star);
+    let toolbar = |slots: serde_json::Value| serde_json::from_value(json!([{"name": "Shapes", "slots": slots}])).unwrap();
+    app.ui.toolbar_edits.basic = Some(toolbar(json!([["star", "spiral"], ["ellipse"]])));
+    app.run("window.floatTools", json!({"tool": "star", "floating": true})).unwrap();
+    assert!(open(&app));
+    // The toolbar changes without a command, as switching to a workspace that floats the strip leaves it.
+    app.ui.toolbar_edits.basic = None;
+
+    app.run("toolbar.reset", json!({})).unwrap();
+
+    assert!(open(&app), "the toolbar already ships as it is, so the reset keeps the Star strip");
+    app.ui.toolbar_edits.basic = Some(toolbar(json!([["ellipse"]])));
+
+    app.run("toolbar.removeTool", json!({"tool": "star"})).unwrap();
+
+    assert!(open(&app), "Star isn't in the toolbar, so removing it keeps the Star strip");
+
+    app.run("toolbar.removeTool", json!({"tool": "ellipse"})).unwrap();
+
+    assert!(!open(&app), "removing Ellipse changes the toolbar, so the Star strip closes");
+}
+
+/// Switching the Tools panel to the Advanced toolbar, by its value or by a toggle, closes an open strip whose group
+/// that toolbar does not have (Area Type), and keeps one whose group it has (Pen).
+#[test]
+fn switching_to_advanced_closes_a_strip_whose_group_has_gone() {
+    for params in [json!({"advanced": true}), json!({})] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let (area, pen) = (strip_id(&Owner::Tools, "areaType"), strip_id(&Owner::Tools, "pen"));
+        let open = |app: &VectorcraftApp, strip: &String| crate::panel_docking::layout_of(&app.ui).contains(strip);
+        app.run("window.floatTools", json!({"tool": "areaType", "floating": true})).unwrap();
+        app.run("window.floatTools", json!({"tool": "pen", "floating": true})).unwrap();
+        assert!(open(&app, &area) && open(&app, &pen) && super::shown(&app.ui), "{params}");
+
+        assert_eq!(app.run("window.toolbarAdvanced", params.clone()).unwrap(), json!(true));
+
+        assert!(!open(&app, &area), "{params}: no group of the Advanced toolbar starts with Area Type");
+        assert!(open(&app, &pen), "{params}: the Advanced toolbar's Pen group keeps its strip");
+    }
 }
 
 #[test]
@@ -893,7 +1332,7 @@ fn one_column_rail_shows_edit_toolbar_in_a_1000_point_window() {
 }
 
 #[test]
-fn review_8758_toolbar_search_accepts_a_tool_query_and_is_disabled_over_a_dialog() {
+fn review_8758_toolbar_search_accepts_a_tool_query_and_is_blocked_over_a_dialog() {
     crate::i18n::set_current(crate::i18n::Lang::EN);
     let mut app = app_with(300, 300);
     // The two-column rail, whose footer has Search.
@@ -927,10 +1366,11 @@ fn review_8758_toolbar_search_accepts_a_tool_query_and_is_disabled_over_a_dialog
     let runs = app.run_count;
     let recent = app.ui.recent_commands.clone();
     let search = review_8758_button(&app, &ctx, &nodes, "Search commands");
-    assert!(search.is_disabled(), "screen readers find Search disabled while a modal window is open");
+    // The button keeps its look behind the dialog; `tests::dialog_backdrop` checks that screen readers do not reach the
+    // toolbar there.
     click(&mut app, &ctx, 1.2, bounds(search).unwrap().center(), 1400.0);
-    assert!(!app.ui.palette_open, "the disabled footer cannot open Search over a dialog");
-    assert_eq!(app.run_count, runs, "the disabled footer does not invoke the palette command");
+    assert!(!app.ui.palette_open, "the blocked footer cannot open Search over a dialog");
+    assert_eq!(app.run_count, runs, "the blocked footer does not invoke the palette command");
     assert_eq!(craft::ui::runtime::focus::focused_rec(&ctx), focus, "the existing modal keeps focus");
     assert_eq!(app.ui.recent_commands, recent);
     assert_eq!(tool_dialog(&app), Some(dialog));
@@ -1044,8 +1484,8 @@ fn the_tools_panel_controls_scroll_with_the_tools_in_a_short_window() {
 }
 
 /// The tool rail's and the icon column's glyphs (`size.icon.lg`) are no larger than the framework's rail glyphs, cover
-/// whole pixels at 1x, 1.5x and 2x, and leave an inline gap on each side inside a tool button and an icon cell as the
-/// app draws them at UI scales 1 and 2.
+/// whole pixels at 1x, 1.5x and 2x, and leave a framework compact inline gap on each side inside a tool button and an
+/// icon cell at UI scales 1 and 2. The app's inline gap spaces the groups around the buttons.
 #[test]
 fn rail_and_icon_column_glyphs_leave_room_in_their_buttons() {
     use craft::theme::{AppSizes, Size};
@@ -1060,7 +1500,7 @@ fn rail_and_icon_column_glyphs_leave_room_in_their_buttons() {
         let mut fixture = Fixture::new(move |ui| {
             let env = Env::of(ui);
             let t = env.tokens.tokens();
-            seen_in.set(Some((t.size.icon.lg, t.space.gap.inline)));
+            seen_in.set(Some(t.size.icon.lg));
         });
         let mut root = RootEnv::new().density(density);
         root.sizes = sizes;
@@ -1069,15 +1509,16 @@ fn rail_and_icon_column_glyphs_leave_room_in_their_buttons() {
         seen.get().expect("the fixture drew a frame")
     };
     for density in [Size::Compact, Size::Comfortable] {
-        let (glyph, _) = tokens(crate::theme::app_sizes(), density);
-        let (framework, _) = tokens(Arc::new(AppSizes::default()), density);
+        let glyph = tokens(crate::theme::app_sizes(), density);
+        let framework = tokens(Arc::new(AppSizes::default()), density);
         assert!(glyph <= framework, "{density:?}: {glyph}-point rail glyphs, the framework's {framework}");
         for ppp in [1.0_f32, 1.5, 2.0] {
             let pixels = glyph * ppp;
             assert!((pixels - pixels.round()).abs() < 1e-3, "{density:?}: a {glyph}-point glyph covers {pixels} pixels at {ppp}x");
         }
     }
-    let (glyph, gap) = tokens(crate::theme::app_sizes(), Size::Compact);
+    let glyph = tokens(crate::theme::app_sizes(), Size::Compact);
+    let gap = craft::theme::sizes::builtin(Size::Compact).base.space.gap.inline;
     for scale in [1.0_f32, 2.0] {
         let mut app = app_with(200, 200);
         let ctx = reader();
@@ -1327,7 +1768,7 @@ fn flyout_row(nodes: &[Node], tool: &str) -> Option<egui::Rect> {
         .find_map(bounds)
 }
 
-/// Every slot of the toolbar layout has its rail button, and each one in view paints an icon: a textured shape with
+/// Every slot of the toolbar layout has its rail button, and each fully visible button paints an icon: a textured shape with
 /// a tint that is not fully transparent, over a texture that is live in `textures`.
 fn assert_slots_show_icons(app: &VectorcraftApp, nodes: &[Node], out: &egui::FullOutput, textures: &Textures, label: &str) {
     use egui::epaint::Shape;
@@ -1340,7 +1781,9 @@ fn assert_slots_show_icons(app: &VectorcraftApp, nodes: &[Node], out: &egui::Ful
             missing.push(format!("{tools:?}: no rail button"));
             continue;
         };
-        if !shown(&cell) {
+        // Accessibility clips a square slot to the scroller. A sliver can show the button's edge
+        // with the centered glyph entirely offscreen.
+        if !shown(&cell) || (cell.width() - cell.height()).abs() > 0.5 {
             continue;
         }
         in_view += 1;
@@ -1372,8 +1815,8 @@ fn assert_slots_show_icons(app: &VectorcraftApp, nodes: &[Node], out: &egui::Ful
 }
 
 /// Direct Selection picked from its flyout by a right click and by a press held on its slot, and by its key, in the
-/// Basic and Advanced toolbars, in one and two columns, at 1.5x and in a short scrolled rail, leaves every slot of the
-/// Tools rail that is in view with a visible icon (#10208).
+/// Basic and Advanced toolbars, in one and two columns, at 1.5x and in a short scrolled rail, leaves a visible icon
+/// in every fully visible Tools rail slot (#10208).
 #[test]
 fn selecting_direct_selection_keeps_tool_icons_visible() {
     let mut app = app_with(300, 300);
@@ -1526,4 +1969,145 @@ fn selecting_direct_selection_keeps_tool_icons_visible() {
     let up = named_rect(&nodes, "Fill and Stroke");
     assert!((up.top() - top.top()).abs() < 0.5, "scrolling back up returns Fill and Stroke: {top:?}, then {up:?}");
     assert_slots_show_icons(&app, &nodes, &out, &tex, "one column scrolled back up");
+}
+
+thread_local! {
+    /// How many times this thread ran the rail's Color, Gradient and None chips ([`show_color_chips`]).
+    pub(super) static CHIP_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many times this thread ran the rail's drawing mode and screen mode buttons ([`show_draw_modes`]).
+    pub(super) static MODE_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread ran the Fill/Stroke proxy, the color chips and the mode buttons.
+fn control_runs() -> (u64, u64, u64) {
+    (crate::panels::PROXY_RUNS.with(std::cell::Cell::get), CHIP_RUNS.with(std::cell::Cell::get), MODE_RUNS.with(std::cell::Cell::get))
+}
+
+/// The height of a window whose Tools rail shows every control under the tools without scrolling.
+const TALL: f32 = 2000.0;
+
+/// A two-column Tools rail over a 200 by 200 point document in a [`TALL`] window, settled; returns the time of its
+/// last frame.
+fn settled_two_columns(app: &mut VectorcraftApp, ctx: &egui::Context) -> f64 {
+    app.run("window.toolbarColumns", json!({ "double": true })).unwrap();
+    settled(app, ctx, 0.0, TALL);
+    0.1
+}
+
+/// Frames that change nothing the controls under the tools show replay them, the frames of a pointer move over the
+/// canvas included, and the replayed controls still show and still take clicks.
+#[test]
+fn idle_and_canvas_hover_frames_replay_the_controls_under_the_tools() {
+    let mut app = app_with(200, 200);
+    let ctx = reader();
+    let mut t = settled_two_columns(&mut app, &ctx);
+    let before = control_runs();
+    for i in 0..10 {
+        t += 0.05;
+        frame(&mut app, &ctx, t, vec![Event::PointerMoved(Pos2::new(700.0 + 7.0 * i as f32, 400.0))], TALL);
+    }
+    t += 0.05;
+    let nodes = frame(&mut app, &ctx, t, vec![], TALL);
+    assert_eq!(control_runs(), before, "idle and canvas hover frames run none of the controls");
+    for label in ["Fill and Stroke", "Color (, or Shift+,)", "Draw Behind (Shift+D)", "Change Screen Mode (F)"] {
+        assert!(shown(&named_rect(&nodes, label)), "{label} still shows");
+    }
+    click(&mut app, &ctx, t + 1.0, named_rect(&nodes, "Draw Behind (Shift+D)").center(), TALL);
+    assert_eq!(app.session.draw_mode, vectorcraft_engine::DrawMode::Behind, "a replayed button takes a click");
+}
+
+/// A new drawing mode, or a Show choice of the All Tools drawer, runs the mode buttons alone, and they show it.
+#[test]
+fn a_new_drawing_mode_runs_only_the_mode_buttons() {
+    let mut app = app_with(200, 200);
+    let ctx = reader();
+    let mut t = settled_two_columns(&mut app, &ctx);
+    let before = control_runs();
+    app.run("view.drawMode", json!({ "mode": "behind" })).unwrap();
+    t += 0.05;
+    let nodes = frame(&mut app, &ctx, t, vec![], TALL);
+    let after = control_runs();
+    assert!(after.2 > before.2, "a new drawing mode runs the mode buttons");
+    assert_eq!((after.0, after.1), (before.0, before.1), "the proxy and the chips replay");
+    let pressed = |nodes: &[Node], label: &str| nodes.iter().find(|n| n.label() == Some(label)).and_then(Node::toggled);
+    assert_eq!(pressed(&nodes, "Draw Behind (Shift+D)"), Some(Toggled::True));
+    assert_eq!(pressed(&nodes, "Draw Normal (Shift+D)"), Some(Toggled::False));
+    app.ui.toolbar_show.screen_mode = false;
+    t += 0.05;
+    let nodes = frame(&mut app, &ctx, t, vec![], TALL);
+    assert!(control_runs().2 > after.2, "a Show choice runs the mode buttons");
+    assert!(!nodes.iter().any(|n| n.label() == Some("Change Screen Mode (F)")), "a hidden button leaves");
+}
+
+/// A new last solid color runs the chips alone, and the Color chip paints it.
+#[test]
+fn a_new_last_color_runs_only_the_chips() {
+    let mut app = app_with(200, 200);
+    let ctx = reader();
+    let t = settled_two_columns(&mut app, &ctx);
+    let painted = |app: &mut VectorcraftApp, time: f64| {
+        let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, TALL)));
+        let mut out = crate::testing::app_frame(app, &ctx, egui::RawInput { time: Some(time), screen_rect, ..Default::default() });
+        let nodes: Vec<Node> = out.platform_output.accesskit_update.take().map(|u| u.nodes.into_iter().map(|(_, n)| n).collect()).unwrap_or_default();
+        let chip = named_rect(&nodes, "Color (, or Shift+,)");
+        let shapes = crate::tests::labels::flat_painted_shapes(&out.shapes);
+        let fills: Vec<egui::Color32> = shapes
+            .iter()
+            .filter(|s| chip.expand(0.01).contains_rect(s.visual_bounding_rect()))
+            .filter_map(|s| match s {
+                egui::Shape::Rect(r) => Some(r.fill),
+                _ => None,
+            })
+            .collect();
+        fills
+    };
+    let old = painted(&mut app, t + 0.05);
+    let before = control_runs();
+    app.session.last_solid = vectorcraft_color::Color::rgb(0.2, 0.6, 0.9);
+    let new = painted(&mut app, t + 0.1);
+    let after = control_runs();
+    assert!(after.1 > before.1, "a new last color runs the chips");
+    assert_eq!((after.0, after.2), (before.0, before.2), "the proxy and the mode buttons replay");
+    assert_ne!(old, new, "the Color chip paints the new color");
+}
+
+/// A new fill or stroke, or a swap of the active proxy, runs the Fill/Stroke proxy alone.
+#[test]
+fn a_new_proxy_paint_runs_only_the_proxy() {
+    let mut app = app_with(200, 200);
+    let ctx = reader();
+    let mut t = settled_two_columns(&mut app, &ctx);
+    let before = control_runs();
+    app.run("paint.swap", json!({})).unwrap();
+    t += 0.05;
+    frame(&mut app, &ctx, t, vec![], TALL);
+    let after = control_runs();
+    assert!(after.0 > before.0, "swapped paints run the proxy");
+    assert_eq!((after.1, after.2), (before.1, before.2), "the chips and the mode buttons replay");
+    app.run("paint.toggleActive", json!({})).unwrap();
+    t += 0.05;
+    frame(&mut app, &ctx, t, vec![], TALL);
+    assert!(control_runs().0 > after.0, "a new active proxy runs the proxy");
+}
+
+/// Another RGB profile changes how the same paints display, so assigning one runs the chips and the proxy. The active
+/// color settings are the whole process's, so the test runs in its own.
+#[test]
+fn a_new_color_profile_runs_the_chips_and_the_proxy() {
+    if !crate::testing::in_own_process("toolbar::tests::a_new_color_profile_runs_the_chips_and_the_proxy") {
+        return;
+    }
+    let mut app = app_with(200, 200);
+    let ctx = reader();
+    let mut t = settled_two_columns(&mut app, &ctx);
+    let key = crate::panels::color_key();
+    let before = control_runs();
+    app.run("edit.assignProfile", json!({ "rgb": vectorcraft_color::cms::DISPLAY_P3 })).unwrap();
+    t += 0.05;
+    frame(&mut app, &ctx, t, vec![], TALL);
+    assert_ne!(crate::panels::color_key(), key, "the new profile changes the color settings the previews use");
+    let after = control_runs();
+    assert!(after.0 > before.0, "the proxy runs");
+    assert!(after.1 > before.1, "the chips run");
+    assert_eq!(after.2, before.2, "the mode buttons replay");
 }

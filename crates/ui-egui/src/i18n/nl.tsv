@@ -5437,6 +5437,7 @@ font-technology	Variable	Variabel
 	Couldn't copy to the system clipboard: {e}	Kon niet naar het systeemklembord kopiëren: {e}
 	Couldn't paste from the clipboard: {e}	Kon niet vanaf het klembord plakken: {e}
 	Channel	Kanaal
+	Channels	Kanalen
 	Circle	Cirkel
 	Circle Tool	Cirkelgereedschap
 	Curvature Circle Tool	Krommingscirkelgereedschap

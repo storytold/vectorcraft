@@ -246,7 +246,13 @@ mod system {
     /// The real path of a socket path, through symbolic links (`/var/run/cupsd` is `/private/var/run/cupsd` on macOS).
     #[cfg(not(windows))]
     pub(super) fn real_path(path: &str) -> Option<String> {
-        std::fs::canonicalize(path).ok().map(|p| p.to_string_lossy().into_owned())
+        match std::fs::canonicalize(path) {
+            Ok(p) => Some(p.to_string_lossy().into_owned()),
+            Err(e) => {
+                log::debug!("printing: resolving a CUPS socket path failed: {:?}", e.kind());
+                None
+            }
+        }
     }
     /// The domain sockets of the local scheduler: CUPS's own, and those the `Listen` lines of `/etc/cups/cupsd.conf` add.
     #[cfg(not(windows))]
@@ -254,6 +260,9 @@ mod system {
         use std::io::Read as _;
         let mut text = String::new();
         let read = std::fs::File::open("/etc/cups/cupsd.conf").and_then(|f| f.take(1 << 20).read_to_string(&mut text));
+        if let Err(e) = &read {
+            log::debug!("printing: reading the CUPS scheduler config failed: {:?}", e.kind());
+        }
         cupsd_listen_sockets(if read.is_ok() { &text } else { "" })
     }
     /// CUPS's own domain sockets and the socket paths of the `Listen` lines of a `cupsd.conf`.
@@ -317,7 +326,10 @@ mod system {
         home.into_iter().chain([std::path::PathBuf::from("/etc/cups/client.conf")]).find_map(|path| {
             use std::io::Read as _;
             let mut text = String::new();
-            std::fs::File::open(path).and_then(|f| f.take(1 << 16).read_to_string(&mut text)).ok()?;
+            if let Err(e) = std::fs::File::open(&path).and_then(|f| f.take(1 << 16).read_to_string(&mut text)) {
+                log::debug!("printing: reading a CUPS client config failed: {:?}", e.kind());
+                return None;
+            }
             client_conf_server_name(&text)
         })
     }

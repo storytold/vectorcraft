@@ -12,13 +12,63 @@ use craft::layers::ui::panel::MenuTarget;
 use craft::layers::ui::tree::{
     LayerInfo, LayerKind, LayerPart, LayerProperties, LayerRowKey, LayerSelection, LayerTree, LayerView, SubRowGroup, SubRows,
 };
+use craft::theme::LabelColor;
 use craft::ui::contract::{Entry, PlainData, ReorderMove};
 use craft::ui::list::LabelUnderline;
 use craft::ui::style::DataColor;
-use vectorcraft_doc::Guide;
+use vectorcraft_doc::{Guide, LAYER_COLORS, LayerColor};
 use vectorcraft_engine::{DocState, OpenRows};
 
 use super::{Arc, Color32, Document, LiveShape, Node, NodeId, NodeKind, PanelOptions, Value, VectorcraftApp};
+
+/// The layer color each label color of the row menu's Label Color submenu and the eye menu sets, by its
+/// [`LAYER_COLORS`] name: the named layer color nearest the label.
+///
+/// | Label   | Layer color |
+/// |---------|-------------|
+/// | Red     | Red         |
+/// | Orange  | Orange      |
+/// | Yellow  | Yellow      |
+/// | Green   | Green       |
+/// | Seafoam | Teal        |
+/// | Blue    | Blue        |
+/// | Indigo  | Dark Blue   |
+/// | Magenta | Magenta     |
+/// | Fuchsia | Purple      |
+/// | Violet  | Violet      |
+/// | Gray    | Gray        |
+///
+/// No Color sets [`NO_LABEL_COLOR`].
+const LABEL_LAYER_COLORS: [(LabelColor, &str); 11] = [
+    (LabelColor::Red, "Red"),
+    (LabelColor::Orange, "Orange"),
+    (LabelColor::Yellow, "Yellow"),
+    (LabelColor::Green, "Green"),
+    (LabelColor::Seafoam, "Teal"),
+    (LabelColor::Blue, "Blue"),
+    (LabelColor::Indigo, "Dark Blue"),
+    (LabelColor::Magenta, "Magenta"),
+    (LabelColor::Fuchsia, "Purple"),
+    (LabelColor::Violet, "Violet"),
+    (LabelColor::Gray, "Gray"),
+];
+
+/// The layer color No Color sets: Light Blue, the color of a new document's first layer.
+const NO_LABEL_COLOR: &str = "Light Blue";
+
+/// The [`LAYER_COLORS`] name of the layer color label `label` sets ([`LABEL_LAYER_COLORS`]; `None`, No Color:
+/// [`NO_LABEL_COLOR`]).
+pub(super) fn label_layer_color(label: Option<LabelColor>) -> &'static str {
+    label.and_then(|label| LABEL_LAYER_COLORS.iter().find(|(l, _)| *l == label)).map_or(NO_LABEL_COLOR, |(_, name)| name)
+}
+
+/// The label color a layer of color `color` shows in its eye cell and checks in the Label Color submenu: the label
+/// that sets it ([`label_layer_color`]), else none.
+pub(super) fn label_of(color: LayerColor) -> Option<LabelColor> {
+    let LayerColor::Preset(i) = color else { return None };
+    let (name, _) = LAYER_COLORS.get(usize::from(i))?;
+    LABEL_LAYER_COLORS.iter().find(|(_, n)| n == name).map(|(label, _)| *label)
+}
 
 /// The name painted for a row in `lang`: a generated `<Kind>` name is translated, anything else is
 /// user data (an unnamed text object shows its text, which can look like `<Path>`; only an empty
@@ -407,6 +457,11 @@ impl LayerRows {
         &self.guides
     }
 
+    /// Whether any art is selected on the canvas.
+    pub(super) fn selects_art(&self) -> bool {
+        !self.selected.is_empty()
+    }
+
     /// Whether object `id` is selected.
     pub(super) fn is_selected(&self, id: NodeId) -> bool {
         self.selected.contains(&id)
@@ -503,6 +558,9 @@ impl LayerRows {
         info.dimmed = !self.shown(n.id) || n.is_template();
         info.locks.all = n.locked;
         info.color = Some(self.color(n.id));
+        if let NodeKind::Layer { color, .. } = &n.kind {
+            info.label = label_of(*color);
+        }
         info.view = if n.is_template() {
             LayerView::Template
         } else if matches!(n.kind, NodeKind::Layer { preview: false, .. }) {
@@ -530,7 +588,16 @@ impl LayerRows {
     fn guide_info(&self, i: usize) -> LayerInfo {
         let g = self.ruler.get(i);
         let vertical = g.is_some_and(|g| g.vertical);
-        let name = format!("<{}>", if vertical { tl!("Vertical Guide") } else { tl!("Horizontal Guide") });
+        let name = format!(
+            "<{}>",
+            if g.is_some_and(|g| g.slant().is_some()) {
+                tl!("Angled Guide")
+            } else if vertical {
+                tl!("Vertical Guide")
+            } else {
+                tl!("Horizontal Guide")
+            }
+        );
         let mut info = LayerInfo::new(name, LayerKind::Guide);
         let node = g.and_then(|g| g.id).and_then(|id| self.doc.node(id));
         info.visible = node.is_none_or(|n| n.visible);
@@ -591,6 +658,13 @@ impl LayerTree for LayerRows {
 
     fn effects_open(&self, _: &RowId) -> bool {
         false
+    }
+
+    /// The Label Color submenu ends the menu of a layer or sublayer row only: objects, groups, ruler guides and
+    /// spines have no layer color of their own.
+    fn label_colors_in_menu(&self, target: &MenuTarget<RowId>) -> bool {
+        let Some(LayerRowKey::Layer(RowId::Node(id))) = &target.row else { return false };
+        target.part.is_none() && self.doc.node(*id).is_some_and(Node::is_layer)
     }
 
     /// The display order changes only with what [`LayerRows::order_of`] hashes: a selection change keeps it.
@@ -691,5 +765,24 @@ impl LayerTree for LayerRows {
             }
             Some(_) => false,
         }
+    }
+
+    /// Only layers lie at the top level: an object or a ruler guide dropped over any part of a top
+    /// row goes into that layer. In isolation mode nothing lies beside the isolated art, so a sublayer
+    /// dropped there goes into it too. A row inside another dragged row moves with it (`layer.move`
+    /// drops it), so only the outermost rows decide.
+    fn top_level_takes(&self, rows: &[LayerRowKey<RowId>]) -> bool {
+        let node = |key: &LayerRowKey<RowId>| match key {
+            LayerRowKey::Layer(RowId::Node(id)) => Some(*id),
+            _ => None,
+        };
+        let dragged: HashSet<NodeId> = rows.iter().filter_map(node).collect();
+        let carried =
+            |id: NodeId| self.doc.ancestry(id).is_some_and(|a| a.split_last().is_some_and(|(_, above)| above.iter().any(|x| dragged.contains(x))));
+        let layer = |key: &LayerRowKey<RowId>| match node(key) {
+            Some(id) => carried(id) || self.doc.node(id).is_some_and(Node::is_layer),
+            None => false,
+        };
+        self.root.is_none() && rows.iter().all(layer)
     }
 }

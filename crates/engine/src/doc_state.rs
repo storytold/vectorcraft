@@ -3,6 +3,31 @@ use super::history::{History, HistoryEntry};
 use super::interaction::{Interaction, LastTransform, UndoGroup};
 use super::{Arc, Document, NodeId, NodeKind, Paint, Selection, Value, cmd, file_access};
 
+/// Rollback tracks edits separately from explicit choices, retaining their order and chosen root.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct IsolationChanges {
+    edits: u64,
+    choices: u64,
+    /// The last explicit scope, including an exit.
+    choice: Option<NodeId>,
+    /// The explicit choice in force when an edit most recently ended isolation.
+    edit_choice: u64,
+}
+
+/// A repeatable Select command and the selection it used as its reference.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LastSelectionCommand {
+    pub command: String,
+    pub params: Value,
+    pub objects: Vec<NodeId>,
+    pub target: Option<NodeId>,
+    pub type_paths: bool,
+    /// The object a Select Same command took its reference from, when it had one.
+    pub reference: Option<NodeId>,
+    /// The active Appearance row's index and the row itself.
+    pub appearance_item: Option<(usize, vectorcraft_doc::AppearanceItem)>,
+}
+
 /// A document's window as the desktop app shows it ([`crate::Session::window_views`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WindowView {
@@ -83,6 +108,8 @@ pub struct DocState {
     pub variables_sort: cmd::VariableSort,
     /// Isolation mode container.
     pub isolation: Option<NodeId>,
+    /// Edit-driven exits and explicit choices used to restore canceled isolation changes.
+    pub(crate) isolation_changes: crate::doc_state::IsolationChanges,
     /// Select › Start Global Edit: the objects edited together until Stop Global Edit or Escape
     /// ([`cmd::globaledit`]). Editing state: not saved, not undoable.
     pub global_edit: Option<cmd::globaledit::GlobalEdit>,
@@ -108,9 +135,8 @@ pub struct DocState {
     /// `corners` when it scales; a drag keeps the params of its last preview with the values that
     /// preview noted ([`Session::note_journal`]).
     pub last_transform: Option<LastTransform>,
-    /// What Select → Reselect repeats: the last selection command, its params and the objects
-    /// selected when it ran (a Same command's reference objects).
-    pub last_selection_cmd: Option<(String, Value, Vec<NodeId>)>,
+    /// What Select → Reselect repeats, including the selection modes used by the reference.
+    pub last_selection_cmd: Option<LastSelectionCommand>,
     /// The saved selection last recalled (`select.recall`), which Select → Update Selection
     /// changes. It is not saved with the file, and a recall is not an undo step.
     pub recalled_selection: RecalledSelection,
@@ -292,7 +318,7 @@ pub(crate) struct SelectionRecord {
 }
 
 /// Whether `sel` holds selected objects and nothing else: no anchors, segments, key, target,
-/// slices, ruler guides, object of a symbol instance's art or object on a path.
+/// slices, ruler guides, object of a symbol instance's art, object on a path, or type paths.
 pub(crate) fn objects_only(sel: &Selection) -> bool {
     sel.anchors.is_empty()
         && sel.segments.is_empty()
@@ -304,6 +330,7 @@ pub(crate) fn objects_only(sel: &Selection) -> bool {
         && sel.key_anchor.is_none()
         && sel.symbol_part.is_none()
         && sel.on_path_member.is_none()
+        && sel.type_paths.is_empty()
 }
 
 /// How `after` starts with objects of `before` kept in their order: → how many objects of `after`
@@ -363,7 +390,8 @@ struct EmptyArtboards {
 struct ArtToFit {
     doc: std::sync::Weak<Document>,
     indices: Vec<usize>,
-    outside: (u64, u64),
+    outside: (u64, u64, u64),
+    trim: u64,
     any: bool,
 }
 
@@ -595,6 +623,7 @@ impl DocState {
             variables_highlight: None,
             variables_sort: Default::default(),
             isolation: None,
+            isolation_changes: Default::default(),
             global_edit: None,
             similar_outlines: Default::default(),
             global_edit_support: Default::default(),
@@ -761,14 +790,19 @@ impl DocState {
     /// menu asks on every frame it is open, and measuring builds the solids of 3D effects, so the
     /// answer is kept for this version of the document and those artboards, and a change of the
     /// selection or the view keeps it. It is measured again when what the measure reads outside the
-    /// document changes: the installed plug-ins, whose effects draw art, and the installed fonts and
-    /// the hyphenation exceptions, which set the bounds of all type.
+    /// document changes. Those inputs include the installed plug-ins, the fonts and hyphenation
+    /// exceptions, the placed files read or let go, and stroke trimming.
     pub fn any_art_to_fit(&self, indices: &[usize]) -> bool {
-        self.any_art_to_fit_with(indices, (vectorcraft_plugins::registry::revision(), vectorcraft_text::layout_inputs()))
+        self.any_art_to_fit_with(
+            indices,
+            (vectorcraft_plugins::registry::revision(), vectorcraft_text::layout_inputs(), vectorcraft_doc::placed_document::reads_revision()),
+        )
     }
-    /// [`Self::any_art_to_fit`], with `outside` the generations of the plug-ins and the layout inputs
-    /// ([`vectorcraft_text::layout_inputs`]).
-    pub(crate) fn any_art_to_fit_with(&self, indices: &[usize], outside: (u64, u64)) -> bool {
+    /// [`Self::any_art_to_fit`], with `outside` the generations of the plug-ins, the layout inputs
+    /// ([`vectorcraft_text::layout_inputs`]) and the placed files' reads
+    /// ([`vectorcraft_doc::placed_document::reads_revision`]).
+    pub(crate) fn any_art_to_fit_with(&self, indices: &[usize], outside: (u64, u64, u64)) -> bool {
+        let trim = vectorcraft_render::effects::stroke::trim_key();
         // Measuring runs renderer and plug-in code; should it ever ask again while measuring, it
         // is measured without being kept rather than borrowed twice.
         let Ok(mut last) = self.art_to_fit.try_borrow_mut() else {
@@ -779,6 +813,7 @@ impl DocState {
             && std::ptr::eq(k.doc.as_ptr(), Arc::as_ptr(&self.doc))
             && k.indices == indices
             && k.outside == outside
+            && k.trim == trim
         {
             return k.any;
         }
@@ -787,7 +822,7 @@ impl DocState {
         // One renderer measures every artboard: each object once.
         let mut r = vectorcraft_render::Renderer::new();
         let any = indices.iter().filter_map(|i| self.doc.artboards.get(*i)).any(|a| !a.locked && r.art_bounds_on(&self.doc, a.rect).is_some());
-        *last = Some(ArtToFit { doc: Arc::downgrade(&self.doc), indices: indices.to_vec(), outside, any });
+        *last = Some(ArtToFit { doc: Arc::downgrade(&self.doc), indices: indices.to_vec(), outside, trim, any });
         any
     }
     /// Unsaved changes: the document differs from the saved one (selection changes and changes that
@@ -853,7 +888,7 @@ impl DocState {
             let rows = |d: &Document, id| d.node_uncached(id).map(|n| n.appearance.items.len());
             let changed = it.appearance_rows_changed || it.selection.subjects().first().is_some_and(|id| rows(&it.doc, *id) != rows(&self.doc, *id));
             let selection = match self.history.undo.last() {
-                Some(l) if l.selection == it.selection => l.selection.clone(),
+                Some(l) if l.selection == it.selection && l.selection.pen_endpoint.0 == it.selection.pen_endpoint.0 => l.selection.clone(),
                 _ => it.selection,
             };
             let effect = std::mem::replace(&mut self.effect_step, it.effect);
@@ -870,6 +905,10 @@ impl DocState {
                 e.appearance_item_remaps = e.appearance_item_remaps.saturating_add(u64::from(changed));
             }
             self.effect_step = effect;
+            if let Some(e) = self.history.undo.last_mut() {
+                e.swatch_edits.extend(it.swatch_edits);
+                e.recost_paints();
+            }
             if let Some(paints) = it.color_mode_paints
                 && let Some(e) = self.history.undo.last_mut()
             {
@@ -881,6 +920,15 @@ impl DocState {
                 self.history.trim();
             }
             self.revision += 1;
+        }
+    }
+    /// Add committed identity edits to the interaction or the step that owns the edit.
+    pub(crate) fn record_swatch_edits(&mut self, edits: &[crate::swatch_state::SwatchEdit]) {
+        if let Some(it) = &mut self.interaction {
+            it.swatch_edits.extend_from_slice(edits);
+        } else if let Some(e) = self.history.undo.last_mut() {
+            e.swatch_edits.extend_from_slice(edits);
+            e.recost_paints();
         }
     }
     /// Record an undo step: `doc` and `selection` as they were before an edit (the document now is
@@ -916,7 +964,11 @@ impl DocState {
         e.effect = effect.filter(|id| crate::history::effect_step_label(id) == Some(e.label.as_str()));
         e.gradient_marks = gradient_marks;
         self.history.undo.push(e);
-        self.history.clear_redo();
+        let group_redo = self.undo_group.as_mut().map(|group| {
+            group.earlier_redo.extend(group.redo.drain(..).filter(|e| !e.group_redo));
+            &mut group.redo
+        });
+        self.history.clear_redo(group_redo);
         self.history.trim();
     }
     /// Whether the interaction whose selection snapshot `selection` points to was canceled. Only an interaction
@@ -929,18 +981,25 @@ impl DocState {
     pub fn canceled_paints(&self, selection: &std::sync::Weak<Selection>) -> Option<(&Paint, &Paint)> {
         self.canceled_interactions.iter().find(|(s, ..)| s.as_ptr() == selection.as_ptr()).map(|(_, fill, stroke)| (fill, stroke))
     }
+    /// Discard an interaction while remembering its cancellation, without restoring its document.
+    /// Scope rollback has already restored its own baseline before calling this.
+    pub(crate) fn discard_interaction(&mut self) -> Option<Interaction> {
+        let it = self.interaction.take()?;
+        // Only a snapshot something holds a `Weak` to can be asked about. The record keeps a `Weak` too, so the
+        // selection still moves back without a copy. Once the selection moves out, a `Weak` cannot tell whether
+        // anything else still holds one, so only the most recent records are kept.
+        if Arc::weak_count(&it.selection) > 0 {
+            if self.canceled_interactions.len() >= CANCELED_INTERACTIONS_KEPT {
+                self.canceled_interactions.remove(0);
+            }
+            self.canceled_interactions.push((Arc::downgrade(&it.selection), it.paint.fill.clone(), it.paint.stroke.clone()));
+        }
+        Some(it)
+    }
+
     /// End the interaction in progress, undoing what it changed.
     pub(crate) fn undo_interaction(&mut self) {
-        if let Some(it) = self.interaction.take() {
-            // Only a snapshot something holds a `Weak` to can be asked about. The record keeps a `Weak` too, so the
-            // selection still moves back without a copy. Once the selection moves out, a `Weak` cannot tell whether
-            // anything else still holds one, so only the most recent records are kept.
-            if Arc::weak_count(&it.selection) > 0 {
-                if self.canceled_interactions.len() >= CANCELED_INTERACTIONS_KEPT {
-                    self.canceled_interactions.remove(0);
-                }
-                self.canceled_interactions.push((Arc::downgrade(&it.selection), it.paint.fill.clone(), it.paint.stroke.clone()));
-            }
+        if let Some(it) = self.discard_interaction() {
             if !Arc::ptr_eq(&self.doc, &it.doc) {
                 self.rollbacks += 1;
             }
@@ -952,7 +1011,37 @@ impl DocState {
             self.layer_rows = it.layer_rows;
             self.variables_highlight = it.variables_highlight;
             self.isolation = it.isolation;
+            self.isolation_changes = it.isolation_changes;
             self.revision += 1;
+        }
+    }
+    /// Whether a tool that looks for art under its gesture may change an object: it is editable
+    /// ([`Document::editable`]), and in isolation mode it is the isolated object or inside it.
+    pub(crate) fn editable_in_isolation(&self) -> impl Fn(NodeId) -> bool + '_ {
+        let editable = self.doc.editable();
+        move |id| editable(id) && vectorcraft_tools::in_isolation(&self.doc, self.isolation, id)
+    }
+    /// Choose a scope explicitly, even when it is already current. Canceling earlier edits must
+    /// preserve this choice, including an explicit exit after an edit already ended isolation.
+    pub(crate) fn choose_isolation(&mut self, isolation: Option<NodeId>) {
+        self.isolation_changes.choices = self.isolation_changes.choices.wrapping_add(1);
+        self.isolation_changes.choice = isolation;
+        self.isolation = isolation;
+    }
+    /// End ordinary isolation as part of an edit, preserving a mask, pattern or symbol editing
+    /// layer. Replacing a preview must undo this state change even when the old root still exists.
+    pub(crate) fn end_edit_isolation(&mut self) {
+        let next = self
+            .doc
+            .mask_edit
+            .map(|m| m.layer)
+            .or_else(|| self.doc.pattern_edit.as_ref().map(|e| e.layer))
+            .or_else(|| self.doc.symbol_edit.as_ref().map(|e| e.layer))
+            .filter(|id| self.doc.node(*id).is_some());
+        if self.isolation != next {
+            self.isolation_changes.edit_choice = self.isolation_changes.choices;
+            self.isolation_changes.edits = self.isolation_changes.edits.wrapping_add(1);
+            self.isolation = next;
         }
     }
     /// End isolation mode when the isolated object is no longer in the document (an edit deleted,
@@ -962,24 +1051,50 @@ impl DocState {
     /// layer.
     pub(crate) fn leave_isolation_if_gone(&mut self) {
         if self.isolation.is_some_and(|i| self.doc.node(i).is_none()) {
-            let d = &self.doc;
-            let layer = d.mask_edit.map(|e| e.layer).or(d.pattern_edit.as_ref().map(|e| e.layer)).or(d.symbol_edit.as_ref().map(|e| e.layer));
-            self.isolation = layer.filter(|l| d.node(*l).is_some());
+            self.end_edit_isolation();
             self.revision += 1;
         }
     }
     /// After the document went back from `undone` to a state from when `before` was isolated (a
     /// canceled undo group or undo scope, an interaction's next preview): `before` is isolated
-    /// again when the edits taken back had removed it.
-    pub(crate) fn restore_isolation(&mut self, before: Option<NodeId>, undone: &Document) {
-        if let Some(b) = before
-            && self.isolation != before
-            && undone.node(b).is_none()
-            && self.doc.node(b).is_some()
-        {
-            self.isolation = before;
+    /// again when the edits taken back had removed it or ended isolation, unless an explicit
+    /// choice has since superseded that scope.
+    pub(crate) fn restore_isolation(&mut self, before: Option<NodeId>, undone: &Document, isolation_changes: crate::doc_state::IsolationChanges) {
+        let valid = |id: NodeId| self.doc.node(id).is_some();
+        let changed = self.isolation_changes;
+        let edited = changed.edits != isolation_changes.edits || before.is_some_and(|b| undone.node(b).is_none());
+        let prior = before.filter(|id| valid(*id));
+        let mut next = self.isolation;
+        if changed.choices == isolation_changes.choices && edited {
+            next = prior;
+        } else if changed.choices != isolation_changes.choices && changed.choices == changed.edit_choice && edited {
+            // A choice before the edit is restored with its object; a later choice wins instead.
+            next = changed.choice.filter(|id| valid(*id));
+            if changed.choice.is_some() && next.is_none() {
+                next = prior;
+            }
+        }
+        if next.is_some_and(|id| !valid(id)) {
+            next = prior;
+        }
+        let layer = self
+            .doc
+            .mask_edit
+            .map(|e| e.layer)
+            .or_else(|| self.doc.pattern_edit.as_ref().map(|e| e.layer))
+            .or_else(|| self.doc.symbol_edit.as_ref().map(|e| e.layer));
+        if let Some(layer) = layer {
+            let inside = |id| vectorcraft_tools::in_isolation(&self.doc, Some(layer), id);
+            if next.is_none_or(|id| !inside(id)) {
+                next = prior.filter(|id| inside(*id)).or(Some(layer));
+            }
+        }
+        if self.isolation != next {
+            self.isolation = next;
             self.revision += 1;
         }
+        self.isolation_changes.edits = isolation_changes.edits;
+        self.isolation_changes.edit_choice = isolation_changes.edit_choice;
     }
     /// Clear the Variables panel highlight when the document defines no variable of that name
     /// (deleted, or taken out by Undo or Redo), so a variable defined later under that name is
@@ -1002,34 +1117,42 @@ impl DocState {
     /// on. The selection and the document get the new art; the document's changes in place, so a
     /// selection change doesn't replace the document.
     pub(crate) fn protect_locked_artboards(&mut self, was: &[NodeId], old: &std::collections::HashSet<NodeId>, before: Option<&Document>) {
-        let new_art: std::collections::HashSet<NodeId> = {
-            let (doc, locks) = (&self.doc, self.doc.locked_artboards());
-            if locks.is_empty() {
-                Default::default()
-            } else {
-                // `was` and `old` name the objects of the document they were selected in.
-                let then = before.unwrap_or(doc);
-                let was: std::collections::HashSet<NodeId> =
-                    was.iter().filter_map(|o| then.layer_object(*o)).map(|n| n.id).filter(|o| old.contains(o)).collect();
-                let selected: Vec<(NodeId, &vectorcraft_doc::Node)> =
-                    self.selection.objects.iter().filter_map(|o| doc.layer_object(*o).map(|n| (*o, n))).collect();
-                // One walk of the document before the edit finds where the selected objects were;
-                // the objects the edit made aren't in it.
-                let paths = before.filter(|_| !selected.is_empty()).map(|b| b.index_paths(selected.iter().flat_map(|(o, n)| [*o, n.id])));
-                let new = |o: NodeId, object: NodeId| {
-                    was.contains(&object)
-                        || before.zip(paths.as_ref()).is_some_and(|(b, p)| {
-                            !p.contains_key(&object) || p.get(&o).and_then(|p| b.layer_object_at(p)).is_some_and(|n| was.contains(&n.id))
-                        })
-                };
-                selected.into_iter().filter(|(o, n)| new(*o, n.id) && locks.overlaps(n)).map(|(_, n)| n.id).collect()
-            }
-        };
+        let new_art = self.new_art_on_locked_artboards(&self.doc.locked_artboards(), &self.selection.objects, was, old, before);
         if new_art != *self.selection.new_art {
             self.selection.new_art = Arc::new(new_art);
         }
         self.sync_new_art();
         self.selection.deselect_on_locked_artboards(&self.doc);
+    }
+
+    /// The layer objects that stay editable as new art in `selected`, without changing the
+    /// selection or the document. The caller can reuse `locks` to filter the other objects.
+    pub(crate) fn new_art_on_locked_artboards(
+        &self,
+        locks: &vectorcraft_doc::LockedArtboards<'_>,
+        selected: &[NodeId],
+        was: &[NodeId],
+        old: &std::collections::HashSet<NodeId>,
+        before: Option<&Document>,
+    ) -> std::collections::HashSet<NodeId> {
+        if locks.is_empty() || (before.is_none() && old.is_empty()) {
+            return Default::default();
+        }
+        // `was` and `old` name the objects of the document they were selected in.
+        let then = before.unwrap_or(&self.doc);
+        let was: std::collections::HashSet<NodeId> =
+            was.iter().filter_map(|o| then.layer_object(*o)).map(|n| n.id).filter(|o| old.contains(o)).collect();
+        let selected: Vec<(NodeId, &vectorcraft_doc::Node)> = selected.iter().filter_map(|o| self.doc.layer_object(*o).map(|n| (*o, n))).collect();
+        // One walk of the document before the edit finds where the selected objects were;
+        // the objects the edit made aren't in it.
+        let paths = before.filter(|_| !selected.is_empty()).map(|b| b.index_paths(selected.iter().flat_map(|(o, n)| [*o, n.id])));
+        let new = |o: NodeId, object: NodeId| {
+            was.contains(&object)
+                || before.zip(paths.as_ref()).is_some_and(|(b, p)| {
+                    !p.contains_key(&object) || p.get(&o).and_then(|p| b.layer_object_at(p)).is_some_and(|n| was.contains(&n.id))
+                })
+        };
+        selected.into_iter().filter(|(o, n)| new(*o, n.id) && locks.overlaps(n)).map(|(_, n)| n.id).collect()
     }
     /// Give the document the selection's new art ([`Selection::new_art`]), less the objects the
     /// selection no longer holds: after Undo, Redo or a failed batch brings back a document and
@@ -1047,6 +1170,28 @@ impl DocState {
             self.doc.new_art.set(self.selection.new_art.clone());
         }
     }
+
+    /// A saved selection can hold new art on a locked artboard. Apply that exemption before
+    /// checking editability. A layer target survives the loss of its selected art.
+    pub(crate) fn filter_restored_selection(&mut self) {
+        self.sync_new_art();
+        let target = self.selection.target.filter(|&id| self.doc.is_editable(id));
+        self.selection.deselect_uneditable(&self.doc);
+        self.selection.target = target.filter(|&id| self.selection.target == Some(id) || self.doc.node(id).is_some_and(|n| n.is_layer()));
+        self.sync_new_art();
+    }
+
+    /// A change in object picks makes the last object's layer current.
+    pub(crate) fn follow_selection_layer(&mut self, before: &[NodeId]) {
+        if self.selection.objects != before
+            && let Some(layer) = self.selection.objects.last().and_then(|id| self.doc.layer_containing(*id)).filter(|l| self.doc.is_editable(*l))
+            && self.active_layer != Some(layer)
+        {
+            self.active_layer = Some(layer);
+            self.layer_rows.clear();
+        }
+    }
+
     pub fn title(&self) -> String {
         let name = self
             .path

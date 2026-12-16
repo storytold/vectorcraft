@@ -609,7 +609,8 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
         // other error, such as a document past a budget, is returned without a second read.
         Err(ReadError::Json(e)) if e.is_data() && refused_preference_at(file.json(), &e) => {
             let f = within_budgets(max_nodes, max_values, || Contents::<Document>::read(file.json())).map_err(read_error)?;
-            let pdf_compatible = pdf_member(file.json()).map_err(|e| FormatError::NotVectorcraft(e.to_string()))?;
+            let (preference, present) = pdf_members(file.json()).map_err(|e| FormatError::NotVectorcraft(e.to_string()))?;
+            let pdf_compatible = preference.unwrap_or(present);
             (f, pdf_compatible)
         }
         Err(e) => return Err(read_error(e)),
@@ -690,8 +691,13 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
     // Untrusted, and unset in a file saved after a dimension was pasted into a document that had
     // none: the flag is set when some object is a dimension (after the depth limit too).
     let mut dimensions = false;
-    doc.walk(|n| dimensions |= n.extras().dimension.is_some());
+    let mut connectors = false;
+    doc.walk(|n| {
+        dimensions |= n.extras().dimension.is_some();
+        connectors |= n.extras().connector.is_some();
+    });
     doc.dimensions = dimensions;
+    doc.connectors = connectors;
     // Untrusted: ruby ranges over the type's text, clamped to it (after the depth limit too).
     doc.fix_ruby();
     // Untrusted: at most 64 tags an object, each name and value at most 64 KiB, with distinct ids
@@ -771,20 +777,27 @@ fn refused_preference_at(json: &[u8], e: &serde_json::Error) -> bool {
         .is_err_and(|s| s.is_data() && s.line() == e.line() && s.column() == e.column())
 }
 
-/// The saved PDF preference, falling back to the presence of its payload without retaining or
+/// The explicitly saved PDF compatibility preference, without loading the document or its PDF.
+/// Older files that carry no preference return `None`, whether or not they hold a PDF.
+pub fn pdf_compatibility_preference(bytes: &[u8]) -> Option<bool> {
+    let file = unpack::Unpacked::open(bytes, ReadCaps::default()).ok()?;
+    pdf_members(file.json()).ok()?.0
+}
+
+/// The saved PDF preference and whether the file includes a PDF payload, without retaining or
 /// decoding it. The array form has neither member. Repeated members use their last value.
-fn pdf_member(json: &[u8]) -> Result<bool, serde_json::Error> {
+fn pdf_members(json: &[u8]) -> Result<(Option<bool>, bool), serde_json::Error> {
     #[cfg(test)]
     PDF_MEMBER_SCANS.with(|n| n.set(n.get() + 1));
     struct PdfMember;
     impl<'de> Visitor<'de> for PdfMember {
-        type Value = bool;
+        type Value = (Option<bool>, bool);
 
         fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
             f.write_str("a native file envelope")
         }
 
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
             let mut present = false;
             let mut preference = None;
             while let Some(key) = map.next_key::<String>()? {
@@ -796,12 +809,12 @@ fn pdf_member(json: &[u8]) -> Result<bool, serde_json::Error> {
                     }
                 }
             }
-            Ok(preference.unwrap_or(present))
+            Ok((preference, present))
         }
 
-        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
             while seq.next_element::<IgnoredAny>()?.is_some() {}
-            Ok(false)
+            Ok((None, false))
         }
     }
     serde_json::Deserializer::from_slice(json).deserialize_any(PdfMember)
@@ -914,6 +927,66 @@ pub fn preview(bytes: &[u8]) -> Option<Vec<u8>> {
 /// are missing. The document itself is not read (Finder's thumbnails, #663).
 pub fn preview_checked(bytes: &[u8]) -> Result<Option<Vec<u8>>, FormatError> {
     preview_checked_within(bytes, ReadCaps::default())
+}
+
+/// Read the preview from a plain or gzip stream within the given decoded byte limits.
+/// The stream is consumed only through the JSON and, for a blob-backed preview, through that
+/// entry. Callers can also cap the input stream to bound bytes read from disk.
+pub fn preview_from_reader(mut source: impl std::io::BufRead, caps: ReadCaps) -> Result<Option<Vec<u8>>, FormatError> {
+    use std::io::{BufReader, Cursor, Read as _};
+
+    let mut magic = [0; 2];
+    source.read_exact(&mut magic).map_err(preview_read_error)?;
+    let compressed = is_compressed(&magic);
+    let source = Cursor::new(magic).chain(source);
+    if compressed {
+        scan_preview(BufReader::new(flate2::bufread::GzDecoder::new(source)), caps.within_defaults())
+    } else {
+        scan_preview(source, caps.within_defaults())
+    }
+}
+
+fn preview_read_error(e: std::io::Error) -> FormatError {
+    FormatError::NotVectorcraft(format!("incomplete preview data: {e}"))
+}
+
+fn scan_preview(mut source: impl std::io::BufRead, caps: ReadCaps) -> Result<Option<Vec<u8>>, FormatError> {
+    use std::io::{BufRead as _, Read as _};
+
+    // A literal NUL is illegal in JSON. The writer puts the first one in the trailer marker.
+    let mut json = Vec::new();
+    source.by_ref().take(caps.json + 2).read_until(0, &mut json).map_err(preview_read_error)?;
+    let has_tail = json.last() == Some(&0);
+    if has_tail {
+        let n = json.len();
+        if !json.ends_with(&BLOB_MAGIC[..2]) {
+            return Err(FormatError::NotVectorcraft("invalid blob marker".into()));
+        }
+        json.truncate(n - 2);
+        let mut marker = [0; BLOB_MAGIC.len() - 2];
+        source.read_exact(&mut marker).map_err(preview_read_error)?;
+        if marker != BLOB_MAGIC[2..] {
+            return Err(FormatError::NotVectorcraft("invalid blob marker".into()));
+        }
+    }
+    if json.len() as u64 > caps.json {
+        return Err(FormatError::TooBig);
+    }
+    let Some(img) = checked_preview_member(&json)? else { return Ok(None) };
+    let png = if let Some([offset, length]) = img.blob {
+        if offset.saturating_add(length) > caps.blobs || length > MAX_BLOB {
+            return Err(FormatError::TooBig);
+        }
+        if !has_tail || std::io::copy(&mut source.by_ref().take(offset), &mut std::io::sink()).map_err(preview_read_error)? != offset {
+            return Err(FormatError::BadImage("preview".into()));
+        }
+        let mut bytes = Vec::new();
+        source.take(length).read_to_end(&mut bytes).map_err(preview_read_error)?;
+        (bytes.len() as u64 == length).then_some(bytes)
+    } else {
+        base64_decode(&img.data)
+    };
+    png.map(Some).ok_or_else(|| FormatError::BadImage("preview".into()))
 }
 
 /// [`preview_checked`] unpacking no more than `caps` allow ([`FormatError::TooBig`] past them):
@@ -1192,6 +1265,7 @@ mod tests {
                     let options = SaveOptions { version, compress, pdf: present.then(|| vec![7; 128 * 1024]), ..SaveOptions::default() };
                     let bytes = save_with(&d, &options).unwrap();
                     assert_eq!(load_info(&bytes).unwrap().1.pdf_compatible, present);
+                    assert_eq!(pdf_compatibility_preference(&bytes), None, "a payload is not an explicit preference");
                 }
             }
         }
@@ -1209,7 +1283,9 @@ mod tests {
             for (pdf, present) in [(serde_json::Value::Null, false), (serde_json::json!({"mime":"application/pdf"}), true)] {
                 value["pdf"] = pdf;
                 value["pdfCompatible"] = odd.clone();
-                assert_eq!(load_info(&serde_json::to_vec(&value).unwrap()).unwrap().1.pdf_compatible, present, "{odd}");
+                let bytes = serde_json::to_vec(&value).unwrap();
+                assert_eq!(load_info(&bytes).unwrap().1.pdf_compatible, present, "{odd}");
+                assert_eq!(pdf_compatibility_preference(&bytes), None, "{odd}");
             }
         }
     }
@@ -1277,11 +1353,15 @@ mod tests {
 
     #[test]
     fn file_info_keeps_the_pdf_preference_without_artboards() {
+        for bytes in [b"".as_slice(), b"not a native file", b"{\"pdfCompatible\":false,\"document\":", b"\x1f\x8b"] {
+            assert_eq!(pdf_compatibility_preference(bytes), None, "unreadable data has no preference");
+        }
         let mut d = Document::new(10.0, 10.0);
         d.artboards.clear();
         for compatible in [false, true] {
             let bytes = save_with(&d, &SaveOptions { pdf_compatible: Some(compatible), ..SaveOptions::default() }).unwrap();
             assert_eq!(load_info(&bytes).unwrap().1.pdf_compatible, compatible);
+            assert_eq!(pdf_compatibility_preference(&bytes), Some(compatible));
             assert!(pdf_content(&bytes).is_none());
         }
     }

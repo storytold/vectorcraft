@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::slices::SliceArea;
 use vectorcraft_doc::{CellAlign, CellVAlign, Document, NodeId, NodeKind, SliceKind};
 use vectorcraft_render::AntiAlias;
+use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 use vectorcraft_render::encode::quantize::{self, Dither, Indexed, PaletteOptions, Reduction};
 use vectorcraft_render::encode::web::{self, ColorSort};
 use vectorcraft_render::encode::{gif, jpeg, png};
@@ -1254,9 +1255,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         None => super::fileio::safe_file_name(&super::fileio::file_stem(&st.doc.title)),
     };
     let stem = if stem.trim().is_empty() { "Untitled".to_string() } else { stem };
-    let failed = vectorcraft_render::decode_failures();
-    let (files, (width, height)) = export_files(&st.doc, &selected, &settings, &stem).map_err(|e| bad(C, e))?;
-    let warnings = undecoded(failed);
+    let ((files, (width, height)), warnings) = render_with_warnings(|| export_files(&st.doc, &selected, &settings, &stem)).map_err(|e| bad(C, e))?;
     let total: usize = files.iter().map(|f| f.bytes.len()).sum();
     let Some(path) = path else {
         let rows: Vec<Value> = files.iter().map(|f| json!({ "name": f.name, "dataBase64": vectorcraft_format::base64_encode(&f.bytes) })).collect();
@@ -1290,11 +1289,12 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "path": written.first(), "files": written, "bytes": total, "width": width, "height": height, "warnings": warnings }))
 }
 
-/// The warnings of a rendering that started when this thread's decode failure count was `failed`:
-/// the note the raster exports add (`fileio::encode::encode_all_of`) when an image has failed to
-/// decode since then and so is missing from the image.
-fn undecoded(failed: u64) -> Vec<&'static str> {
-    super::rasterfx::undecoded_warning(failed).into_iter().collect()
+/// Collect warnings for images left out and strokes that kept their lobes during rendering.
+fn render_with_warnings<T>(render: impl FnOnce() -> std::result::Result<T, String>) -> std::result::Result<(T, Vec<&'static str>), String> {
+    let failed = vectorcraft_render::decode_failures();
+    let (result, fallback) = with_lobe_fallback(render);
+    let warnings = super::rasterfx::undecoded_warning(failed).into_iter().chain(fallback.then_some(STROKE_OUTLINE_LOBES)).collect();
+    Ok((result?, warnings))
 }
 
 fn preview(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1348,9 +1348,7 @@ fn shown(s: &mut Session, settings: &WebSettings, p: &Value, cmd: &str, count_im
     };
     let st = s.doc()?;
     let doc = &st.doc;
-    let failed = vectorcraft_render::decode_failures();
-    let r = render(doc, settings).map_err(|e| bad(cmd, e))?;
-    let warnings = undecoded(failed);
+    let (r, warnings) = render_with_warnings(|| render(doc, settings)).map_err(|e| bad(cmd, e))?;
     let areas = doc.slice_layout();
     let cells = if count_images || slice.is_some() {
         let selected = super::slices::selected_slices(doc, &st.selection);
@@ -1782,9 +1780,7 @@ fn optimize_to_file_size(s: &mut Session, p: &Value) -> Result<Value> {
     let settings = s.web_settings(p).map_err(|e| bad(O, e))?;
     let st = s.doc()?;
     let doc = &st.doc;
-    let failed = vectorcraft_render::decode_failures();
-    let r = render(doc, &settings).map_err(|e| bad(O, e))?;
-    let warnings = undecoded(failed);
+    let (r, warnings) = render_with_warnings(|| render(doc, &settings)).map_err(|e| bad(O, e))?;
     let areas = doc.slice_layout();
     let selected = super::slices::selected_slices(doc, &st.selection);
     let cells = cells(&areas, &selected, &settings, &r).map_err(|e| bad(O, e))?;

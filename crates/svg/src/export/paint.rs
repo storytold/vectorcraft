@@ -1,9 +1,11 @@
-use super::nodes::{MASK, UNDECODED, doc_path};
+use std::borrow::Cow;
+
+use super::nodes::{MASK, UNDECODED, doc_path, preserves_stroke_width};
 use super::output::sanitize_id;
 use super::{
     Affine, BezPath, BlendMode, Color, FillLayer, FillRule, GradientKind, GradientPaint, HashMap, ImageBlob, ImageMode, LineCap, LineJoin,
-    LinkedImage, Node, NodeKind, Paint, PathData, Point, Props, Rect, StrokeAlign, StrokeLayer, Writer, Written, base64_encode, blend_css, css,
-    fmt_num, stroke, xml_escape,
+    LinkedImage, Node, NodeKind, Paint, PathData, Point, Props, Rect, StrokeAlign, StrokeLayer, StrokeSpace, Writer, Written, WrittenShape,
+    base64_encode, blend_css, css, fmt_num, stroke, xml_escape,
 };
 
 /// Image `b` as SVG viewers show it: PNG, JPEG, GIF, WebP and SVG as they are, other formats (a
@@ -39,10 +41,13 @@ fn image_ext(mime: &str) -> &str {
 /// How one stroke is written.
 pub(super) enum StrokePlan {
     /// Its brush art in document space after applying the stroke's brush options.
-    Brush {
-        art: Vec<Node>,
+    Brush { art: Vec<Node> },
+    /// A plain stroke or filled outlines in the path's own space.
+    Written {
+        stroke: Written,
+        /// The placed centerline when a scaled symbol needs its own stroke geometry.
+        placed: Option<BezPath>,
     },
-    Written(Written),
 }
 
 /// Visit `n` and the descendants the writer draws ([`Writer::node_body`]): a hidden layer or object
@@ -153,26 +158,37 @@ impl Writer<'_> {
             if self.doc.image_blob(im).is_none_or(|blob| blob.gray_source().is_none()) {
                 return;
             }
-            let key = self.colorized_key(im, *color);
+            let key = self.colorized_key(im, *color, n.colorize_opaque());
             *self.colorized_counts.entry(key).or_default() += 1;
         });
     }
 
-    fn colorized_key(&self, im: &vectorcraft_doc::ImageObject, color: Color) -> super::ColorizedKey {
+    fn colorized_key(&self, im: &vectorcraft_doc::ImageObject, color: Color, opaque: bool) -> super::ColorizedKey {
         let rgb = color.to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
-        (im.key.clone(), im.width, im.height, self.tiny().then_some(rgb))
+        let source = opaque.then(|| match color {
+            Color::Rgb { r, g, b } => [0, r.to_bits(), g.to_bits(), b.to_bits(), 0],
+            Color::Cmyk { c, m, y, k } => [1, c.to_bits(), m.to_bits(), y.to_bits(), k.to_bits()],
+            Color::Gray { k } => [2, k.to_bits(), 0, 0, 0],
+            Color::Lab { l, a, b } => [3, l.to_bits(), a.to_bits(), b.to_bits(), 0],
+        });
+        (im.key.clone(), im.width, im.height, (self.tiny() || opaque).then_some(rgb), opaque, source)
     }
 
     /// Colorize the decoded gray pixels without changing the source blob. The white pixels of the
     /// coverage image contribute their alpha to an alpha mask; Tiny uses the same alpha in RGBA.
+    /// An opaque colorized image ([`Node::colorize_opaque`]) is written as the color tinted to
+    /// each pixel's darkness, then converted to RGB, with the pixel's own alpha, in both profiles.
     /// `swatch` is the swatch `color` is linked to, if any.
     pub(super) fn colorized_image(&mut self, n: &Node, im: &vectorcraft_doc::ImageObject, color: Color, swatch: Option<&str>, blob: &ImageBlob) {
-        let key = self.colorized_key(im, color);
+        let opaque = n.colorize_opaque();
+        let key = self.colorized_key(im, color, opaque);
         let rgb = color.to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
         let href = if let Some(href) = self.colorized_hrefs.get(&key) {
             href.clone()
         } else {
-            let Some((width, height, coverage)) = blob.coverage() else {
+            // An opaque image's darkness and its own alpha; another image's coverage, its alpha.
+            let read = if opaque { blob.darkness_and_alpha() } else { blob.coverage().map(|(w, h, cover)| (w, h, cover, None)) };
+            let Some((width, height, coverage, own_alpha)) = read else {
                 self.warn(UNDECODED);
                 return;
             };
@@ -185,8 +201,19 @@ impl Writer<'_> {
                 return;
             }
             let mut rgba = Vec::with_capacity(coverage.len().saturating_mul(4));
-            for alpha in coverage {
-                rgba.extend_from_slice(&if self.tiny() { [rgb[0], rgb[1], rgb[2], alpha] } else { [255, 255, 255, alpha] });
+            let mut tints = [None; 256];
+            for (i, alpha) in coverage.into_iter().enumerate() {
+                rgba.extend_from_slice(&if opaque {
+                    let own = own_alpha.as_ref().and_then(|a| a.get(i).copied()).unwrap_or(255);
+                    // Scale the source inks before converting, once per darkness level.
+                    let [r, g, b] = *tints[usize::from(alpha)]
+                        .get_or_insert_with(|| color.tinted(f32::from(alpha) / 255.0).to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
+                    [r, g, b, own]
+                } else if self.tiny() {
+                    [rgb[0], rgb[1], rgb[2], alpha]
+                } else {
+                    [255, 255, 255, alpha]
+                });
             }
             let Ok(pixels) =
                 craft_image_codecs::Image::from_raw(width, height, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, rgba)
@@ -202,6 +229,13 @@ impl Writer<'_> {
             self.colorized_hrefs.insert(key.clone(), href.clone());
             href
         };
+        vectorcraft_effects::stroke::note_raster_lobe_fallback(|| Some(&blob.bytes));
+        if let Some(observe) = self.observe_image {
+            observe(self.doc, &im.key, super::ImageSource::Pixels(blob));
+        }
+        if self.opts.images == ImageMode::Link && im.link.is_some() && blob.is_proxy() {
+            self.warn("SVG colorizes a linked image using its saved preview");
+        }
         let shared = if self.opts.images == ImageMode::Embed && self.colorized_counts.get(&key).is_some_and(|count| *count > 1) {
             if let Some(id) = self.shared_colorized.get(&key) {
                 Some(id.clone())
@@ -227,7 +261,7 @@ impl Writer<'_> {
         let outer = self.attrs(&css::transparency(n));
         let sampling = if n.extras().pixelated { " image-rendering=\"pixelated\"" } else { "" };
         self.note_color(&color, swatch);
-        if self.tiny() {
+        if self.tiny() || opaque {
             if let Some(shared) = shared {
                 self.line(&format!("<use{id} transform=\"{transform}\"{outer}{sampling} xlink:href=\"#{shared}\"/>"));
             } else {
@@ -271,12 +305,29 @@ impl Writer<'_> {
     /// The `href` of image `im`: its file with [`ImageMode::Link`] (or when its pixels are
     /// missing), else its bytes. `None` when it has neither.
     pub(super) fn image_href(&mut self, im: &vectorcraft_doc::ImageObject) -> Option<String> {
-        let (doc, link) = (self.doc, self.opts.images == ImageMode::Link);
-        match (im.link.as_ref().filter(|_| link), doc.image_blob(im)) {
-            (Some(l), _) => Some(l.path.clone()),
-            (None, Some(b)) if !b.bytes.is_empty() => Some(self.blob_href(&web_image(b))),
-            _ => im.link.as_ref().map(|l| l.path.clone()),
+        if let Some(link) = self.external_image_link(im) {
+            if let Some(observe) = self.observe_image {
+                observe(self.doc, &im.key, super::ImageSource::External { link, blob: self.doc.image_blob(im) });
+            }
+            return Some(link.path.clone());
         }
+        let blob = self.doc.image_blob(im).filter(|b| !b.bytes.is_empty())?;
+        vectorcraft_effects::stroke::note_raster_lobe_fallback(|| Some(&blob.bytes));
+        if let Some(observe) = self.observe_image {
+            observe(self.doc, &im.key, super::ImageSource::Pixels(blob));
+        }
+        Some(self.blob_href(&web_image(blob)))
+    }
+
+    fn external_image_link<'a>(&self, im: &'a vectorcraft_doc::ImageObject) -> Option<&'a vectorcraft_doc::LinkInfo> {
+        let link = im.link.as_ref()?;
+        let external = self.opts.images == ImageMode::Link || self.doc.image_blob(im).is_none_or(|blob| blob.bytes.is_empty());
+        external.then_some(link)
+    }
+
+    pub(super) fn shared_image_key(&self, im: &vectorcraft_doc::ImageObject) -> super::SharedImageKey {
+        let link = self.external_image_link(im).map(|link| (link.path.clone(), link.hash.clone(), link.plate_names.clone()));
+        (im.key.clone(), im.width, im.height, link)
     }
 
     /// Images drawn more than once in `art` (the pieces of a distorted image) go into the defs
@@ -284,7 +335,7 @@ impl Writer<'_> {
     pub(super) fn share_images(&mut self, art: &Node) {
         self.count_colorized_images(art);
         // Each image's count and its first piece, which shows what they all show.
-        let mut seen: HashMap<(String, u32, u32), (usize, vectorcraft_doc::ImageObject)> = HashMap::new();
+        let mut seen: HashMap<super::SharedImageKey, (usize, vectorcraft_doc::ImageObject)> = HashMap::new();
         walk_drawn(art, self.opts.hidden_layers, &mut |c| {
             if let NodeKind::Image(im) = &c.kind {
                 let shown = self.doc.shown_image(c, im);
@@ -294,14 +345,15 @@ impl Writer<'_> {
                 {
                     return;
                 }
-                seen.entry((im.key.clone(), im.width, im.height)).or_insert_with(|| (0, im.clone())).0 += 1;
+                seen.entry(self.shared_image_key(im)).or_insert_with(|| (0, im.clone())).0 += 1;
             }
         });
         let mut repeated: Vec<_> = seen.into_iter().filter(|(k, (n, _))| *n > 1 && !self.shared_images.contains_key(k)).collect();
         repeated.sort_by(|a, b| a.0.cmp(&b.0));
-        for ((key, width, height), (_, im)) in repeated {
+        for (key, (_, im)) in repeated {
             let Some(href) = self.image_href(&im) else { continue };
             let id = self.fresh_id("image");
+            let (width, height) = (im.width, im.height);
             self.def(
                 0,
                 &format!(
@@ -309,7 +361,7 @@ impl Writer<'_> {
                     xml_escape(&href)
                 ),
             );
-            self.shared_images.insert((key, width, height), id);
+            self.shared_images.insert(key, id);
         }
     }
 
@@ -333,7 +385,7 @@ impl Writer<'_> {
         let doc = self.doc;
         let def = doc.pattern(name)?;
         let m = self.xf * xf;
-        let key = format!("{name}|{:?}", m.as_coeffs());
+        let key = format!("{name}|{}|{:?}", self.decimals, m.as_coeffs());
         if let Some(id) = self.patterns.get(&key) {
             return Some(id.clone());
         }
@@ -344,7 +396,11 @@ impl Writer<'_> {
         self.patterns.insert(key, id.clone());
         let (pw, ph) = def.period();
         let (saved_body, saved_xf, saved_depth) = (std::mem::take(&mut self.body), self.xf, self.depth);
+        let saved_stroke_xf = std::mem::replace(&mut self.stroke_instance_xf, Affine::IDENTITY);
+        let saved_stroke_space = std::mem::take(&mut self.stroke_space);
+        let enclosing_filter = std::mem::take(&mut self.filter_context);
         self.depth = 3;
+        let suppressed = std::mem::replace(&mut self.suppress_identity, false);
         self.pattern_nest += 1;
         for o in def.offsets_covering(Rect::new(0.0, 0.0, pw, ph)) {
             self.xf = def.instance_xf(o);
@@ -353,8 +409,12 @@ impl Writer<'_> {
             }
         }
         self.pattern_nest -= 1;
+        self.filter_context = enclosing_filter;
+        self.suppress_identity = suppressed;
         let content = std::mem::replace(&mut self.body, saved_body);
         self.xf = saved_xf;
+        self.stroke_instance_xf = saved_stroke_xf;
+        self.stroke_space = saved_stroke_space;
         self.depth = saved_depth;
         let head = format!(
             "<pattern id=\"{id}\" patternUnits=\"userSpaceOnUse\" width=\"{}\" height=\"{}\" patternTransform=\"{}\">",
@@ -419,7 +479,7 @@ impl Writer<'_> {
                 };
                 ("radialGradient", "radial-gradient", attrs)
             }
-            GradientKind::Linear | GradientKind::Freeform | GradientKind::Conic => (
+            GradientKind::Linear | GradientKind::Freeform | GradientKind::Conic | GradientKind::Contour => (
                 "linearGradient",
                 "linear-gradient",
                 format!(" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\"", self.num(s.x), self.num(s.y), self.num(e.x), self.num(e.y)),
@@ -503,19 +563,82 @@ impl Writer<'_> {
         }
     }
 
+    /// The placement used to outline a stroke before mapping it back to writer space.
+    pub(super) fn stroke_plan_xf(&self) -> Affine {
+        let xf = self.stroke_instance_xf;
+        match self.stroke_space {
+            StrokeSpace::Placed => xf,
+            // As on the canvas, the placed and scaled stroke decides which lobes are left out,
+            // under a uniform scale too.
+            StrokeSpace::Inline if stroke::trims_inner_lobes() => xf,
+            StrokeSpace::Inline | StrokeSpace::Text => Affine::IDENTITY,
+        }
+    }
+
+    /// Scale inline strokes as node placement does. Arrowhead percentages stay relative to weight.
+    pub(super) fn placed_stroke<'s>(&self, st: &'s StrokeLayer, xf: Affine) -> Cow<'s, StrokeLayer> {
+        let mut placed = Cow::Borrowed(st);
+        if self.stroke_space == StrokeSpace::Inline
+            && let Some(scale) = vectorcraft_doc::Scaling::factor(xf)
+        {
+            let st = placed.to_mut();
+            st.width *= scale;
+            if let Some(dash) = &mut st.dash {
+                dash.scale(scale);
+            }
+        }
+        placed
+    }
+
     /// How stroke `st` is written (`bp`: the shape in document space, built on first use from
     /// `paths`): its brush art, or a plain stroke or filled outlines matching the canvas.
-    pub(super) fn stroke_plan(&mut self, st: &StrokeLayer, bp: &mut Option<BezPath>, paths: &[&PathData]) -> StrokePlan {
-        if stroke::is_plain(st) {
-            return StrokePlan::Written(stroke::for_writer(&BezPath::new(), st));
+    pub(super) fn stroke_plan(&mut self, st: &StrokeLayer, original: &StrokeLayer, bp: &mut Option<BezPath>, paths: &[&PathData]) -> StrokePlan {
+        // A plain stroke needs its shape only when the outlines leave out the inner lobes of tight
+        // turns, which a plain stroke would paint.
+        if stroke::is_plain(st) && !stroke::trims_inner_lobes() {
+            return StrokePlan::Written { stroke: stroke::for_writer(&BezPath::new(), st), placed: None };
         }
         let bp = bp.get_or_insert_with(|| doc_path(paths));
         let doc = self.doc;
         let brushes = self.brushes.get_or_insert_with(|| vectorcraft_brush::library(doc));
         match st.brush.as_deref().and_then(|name| brushes.iter().find(|b| b.name == name)) {
             Some(b) => StrokePlan::Brush { art: vectorcraft_brush::stroke_pieces(doc, b, bp, st) },
-            None => StrokePlan::Written(stroke::for_writer(bp, st)),
+            None => self.outline_plan(st, original, bp),
         }
+    }
+
+    fn outline_plan(&mut self, st: &StrokeLayer, original: &StrokeLayer, bp: &BezPath) -> StrokePlan {
+        // Place the centerline before testing for lobes. Map outlines back for paint and clips.
+        let xf = self.stroke_plan_xf();
+        let inline = self.stroke_space == StrokeSpace::Inline;
+        if stroke::trims_inner_lobes() && !preserves_stroke_width(xf) {
+            if vectorcraft_doc::node::flattens(xf) || !xf.inverse().is_finite() {
+                if stroke::loses_inner_lobe(bp, st) || (xf.is_finite() && stroke::loses_inner_lobe(&(xf * bp), &self.placed_stroke(original, xf))) {
+                    self.warn("Stroke trimming was skipped under a nearly flat transform.");
+                }
+                let written = stroke::with_trim_inner_lobes(false, || stroke::for_writer(bp, st));
+                return StrokePlan::Written { stroke: written, placed: None };
+            }
+            let placed = xf * bp;
+            // The placed centerline determines which side each original profile width goes on.
+            let placed_st = self.placed_stroke(original, xf);
+            if stroke::loses_inner_lobe(&placed, &placed_st) || stroke::loses_inner_lobe(bp, st) {
+                let mut stroke = stroke::for_writer(&placed, &placed_st);
+                if inline && let WrittenShape::Stroke { width } = stroke.shape {
+                    // A lobe can disappear after placement. Keep the placed outline.
+                    let outline = stroke::line_outline(&placed, &placed_st, width, stroke::OUTLINE_TOL);
+                    stroke.shape = WrittenShape::Fill(vec![outline]);
+                }
+                if let WrittenShape::Fill(outlines) = &mut stroke.shape {
+                    let local = xf.inverse();
+                    for outline in outlines {
+                        outline.apply_affine(local);
+                    }
+                }
+                return StrokePlan::Written { stroke, placed: Some(placed) };
+            }
+        }
+        StrokePlan::Written { stroke: stroke::for_writer(bp, st), placed: None }
     }
 
     /// The `clip-path` (inside) or `mask` (outside) attribute that keeps an aligned stroke on its
@@ -712,6 +835,107 @@ impl Writer<'_> {
         }
     }
 
+    pub(super) fn contour_image(&mut self, g: &GradientPaint, path: &BezPath, rule: FillRule, props: &Props, fill: bool) {
+        if g.has_only_transparent_stops() {
+            if self.filter_context.check_clear_bounds() && !path.elements().is_empty() {
+                let outline = PathData::from_bezpath(path);
+                // Use the filled region's bounds when we can measure it within the sampling
+                // limit. Otherwise keep the same path geometry as the first-stop fallback.
+                if vectorcraft_effects::contour::ContourRaster::can_sample(path)
+                    && let Some(contour) = g.contour().filter(|c| c.valid())
+                    && let Ok(region) = craft_pathops::try_normalize(&outline, rule)
+                {
+                    if let Some(shape) = region.bounds().filter(|s| s.width() > 0.0 && s.height() > 0.0) {
+                        self.clear_contour_bounds(contour.bounds(shape));
+                    }
+                } else {
+                    self.clear_contour_path(&outline, rule);
+                }
+            }
+            return;
+        }
+        if self.write_contour_image(g, path, rule == FillRule::EvenOdd, props, fill).is_some() {
+            return;
+        }
+        let Some(stop) = g.gradient.stops.first() else {
+            self.warn("a contour gradient could not be rasterized and was left out");
+            return;
+        };
+        self.warn("a contour gradient could not be rasterized and uses its first color stop");
+        let paint = Paint::Solid { color: stop.color, swatch: stop.swatch.clone(), tint: stop.tint };
+        let mut props = props.clone();
+        props.push(("fill", self.paint(&paint, None)));
+        props.push(("fill-opacity", fmt_num(f64::from(stop.opacity), 3)));
+        if rule == FillRule::EvenOdd {
+            props.push(("fill-rule", "evenodd".into()));
+        }
+        let attrs = self.attrs(&props);
+        let d = self.path_d(&PathData::from_bezpath(path), self.xf);
+        self.line(&format!("<path d=\"{d}\"{attrs}/>"));
+    }
+
+    /// A live filter can generate output from clear input and use its bounding box for units.
+    /// Keep the bounds of a skipped contour image as transparent geometry.
+    fn clear_contour_bounds(&mut self, bounds: Rect) {
+        if !bounds.is_finite() {
+            return;
+        }
+        self.filter_context.note_filter_dependent_art();
+        if self.filter_context.active {
+            let geometry = self.contour_rect_attrs(bounds);
+            let attrs = self.attrs(&vec![("fill-opacity", "0".into())]);
+            self.line(&format!("<rect{geometry}{attrs} pointer-events=\"none\"/>"));
+        }
+    }
+
+    fn clear_contour_path(&mut self, path: &PathData, rule: FillRule) {
+        self.filter_context.note_filter_dependent_art();
+        if !self.filter_context.active {
+            return;
+        }
+        let d = self.path_d(path, self.xf);
+        let mut props = vec![("fill-opacity", "0".into())];
+        if rule == FillRule::EvenOdd {
+            props.push(("fill-rule", "evenodd".into()));
+        }
+        let attrs = self.attrs(&props);
+        self.line(&format!("<path d=\"{d}\"{attrs} pointer-events=\"none\"/>"));
+    }
+
+    fn contour_rect_attrs(&self, bounds: Rect) -> String {
+        let (x, y, w, h) = (self.num(bounds.x0), self.num(bounds.y0), self.num(bounds.width()), self.num(bounds.height()));
+        let tr = if self.xf == Affine::IDENTITY { String::new() } else { format!(" transform=\"{}\"", self.matrix(self.xf)) };
+        format!(" x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\"{tr}")
+    }
+
+    fn write_contour_image(&mut self, g: &GradientPaint, path: &BezPath, even_odd: bool, props: &Props, fill: bool) -> Option<()> {
+        let [a, b, c, d, _, _] = self.xf.as_coeffs();
+        let scale = a.hypot(b).max(c.hypot(d)) * self.doc.raster_effects_ppi / 72.0;
+        let Some(raster) = vectorcraft_effects::contour::ContourRaster::new(g, path, even_odd, scale, fill, &Color::to_rgb).ok()? else {
+            return Some(());
+        };
+        if !raster.has_visible_samples {
+            self.clear_contour_bounds(raster.bounds);
+            return Some(());
+        }
+        let png = craft_image_codecs::Image::from_raw(
+            raster.width.into(),
+            raster.height.into(),
+            craft_image_codecs::ChannelLayout::Rgba,
+            craft_image_codecs::SampleType::U8,
+            raster.rgba,
+        )
+        .ok()
+        .and_then(|img| craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).ok())?;
+        self.warn("contour gradients are exported as raster images");
+        self.note_gradient_paint(g);
+        let href = self.blob_href(&ImageBlob::new("image/png", png));
+        let geometry = self.contour_rect_attrs(raster.bounds);
+        let attrs = self.attrs(props);
+        self.line(&format!("<image{geometry}{attrs} preserveAspectRatio=\"none\" xlink:href=\"{}\"/>", xml_escape(&href)));
+        Some(())
+    }
+
     /// Raster effects (drop shadow, glows, Gaussian blur, feather) as SVG filters: one `<g filter>`
     /// per effect, the first effect innermost (the reference app's stacking order). A drop shadow
     /// with Darkness can use a live filter for a uniform RGB source. Other source colors and
@@ -743,8 +967,13 @@ impl Writer<'_> {
             self.line(&format!("<g transform=\"{}\">", exact_matrix(space)));
             self.depth += 1;
         }
-        let opened = self.open_filters(n, &n.appearance.effects);
+        let (opened, live_filter_written) = self.open_filters(n, &n.appearance.effects);
+        let enclosing_filter = live_filter_written
+            .then(|| std::mem::replace(&mut self.filter_context, super::FilterContext { active: true, symbol_depends_on_filter: None }));
         self.node_body(&inner);
+        if let Some(context) = enclosing_filter {
+            self.filter_context = context;
+        }
         self.close_filters(opened);
         if moved || turned.is_some() {
             self.xf = xf;
@@ -761,15 +990,16 @@ impl Writer<'_> {
     }
 
     /// Open one `<g filter>` per visible raster effect of `effects` (an object's, or one fill or
-    /// stroke's) on `n`, outermost last effect; returns how many to close.
-    pub(super) fn open_filters(&mut self, n: &Node, effects: &[vectorcraft_doc::Effect]) -> usize {
+    /// stroke's) on `n`, outermost last effect. Returns how many groups to close and whether
+    /// a live SVG filter was written.
+    pub(super) fn open_filters(&mut self, n: &Node, effects: &[vectorcraft_doc::Effect]) -> (usize, bool) {
         use vectorcraft_effects::RasterFx;
         let fx = vectorcraft_effects::raster_effects(effects);
         if self.tiny() {
             if !fx.is_empty() {
                 self.warn("SVG Tiny 1.2 has no filters: shadows, glows, blurs and feathers are left out");
             }
-            return 0;
+            return (0, false);
         }
         let bounds = n.visual_bounds_with(&self.symbol_lookup.unmeasured());
         // An Outer Glow's silhouette grows by a quarter of a pixel of the document's raster grid first.
@@ -779,6 +1009,7 @@ impl Writer<'_> {
                 + 2.0;
         let region = bounds.map(|b| self.xf.transform_rect_bbox(b).inflate(reach, reach));
         let mut opened = 0;
+        let mut live_filter_written = false;
         // An SVG filter that is the object's last effect is written as it is ([`Self::filtered`]).
         let live = if std::ptr::eq(effects, n.appearance.effects.as_slice()) { live_svg_filter(effects) } else { None };
         let turned = self.turned_filter_space(live.as_ref());
@@ -815,6 +1046,7 @@ impl Writer<'_> {
                 if let Some(def) = &def {
                     self.def(1, def);
                     self.line(&format!("<g filter=\"url(#{fid})\">"));
+                    live_filter_written = true;
                     self.depth += 1;
                     opened += 1;
                 }
@@ -927,7 +1159,7 @@ impl Writer<'_> {
             self.depth += 1;
             opened += 1;
         }
-        opened
+        (opened, live_filter_written)
     }
 
     pub(super) fn close_filters(&mut self, opened: usize) {
@@ -955,10 +1187,9 @@ pub(super) fn pixel_gradient(p: &Paint, fill: bool) -> Option<&GradientPaint> {
     }
 }
 
-/// `a` as an SVG `matrix(…)` with every digit its numbers need to read back the same, whatever
-/// the export's decimals: the transforms around a turned SVG filter ([`Writer::turned_filter_space`])
-/// and their inverses still undo each other when one holds very small numbers.
-fn exact_matrix(a: Affine) -> String {
+/// `a` as an SVG `matrix(…)` that reads back exactly, regardless of export precision. This
+/// keeps small bitmap glyphs visible and lets the transforms around a turned filter undo each other.
+pub(super) fn exact_matrix(a: Affine) -> String {
     // (Without negative zeros.)
     let [a, b, c, d, e, f] = a.as_coeffs().map(|v| v + 0.0);
     format!("matrix({a} {b} {c} {d} {e} {f})")

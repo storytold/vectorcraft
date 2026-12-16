@@ -13,8 +13,8 @@ use crate::i18n::{Lang, LangExt};
 /// system fonts on native; the web build has the faces its server offers instead.
 pub fn ui_fonts() -> UiFonts<'static> {
     let fonts = UiFonts::new(&I18nScripts)
-        .craft_faces(vectorcraft_text::INTERFACE_FACES)
-        .craft_faces(vectorcraft_text::CRAFT_FONTS)
+        .craft_faces(&vectorcraft_text::INTERFACE_FACES)
+        .craft_faces(&vectorcraft_text::CRAFT_FONTS)
         .family(Family::monospace())
         .family(Family::named(SEMIBOLD).weight(600));
     #[cfg(not(target_arch = "wasm32"))]
@@ -91,7 +91,7 @@ pub(crate) fn retry_failed_languages(ctx: &egui::Context, served: &[craft::ui::f
 #[cfg(test)]
 pub(crate) fn stack_without_craft_fonts() -> craft::ui::fonts::Stack {
     let mut stack = ui_fonts().stack();
-    for face in vectorcraft_text::CRAFT_FONTS {
+    for face in vectorcraft_text::CRAFT_FONTS.iter() {
         stack.remove(&face.name());
     }
     stack

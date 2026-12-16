@@ -1,7 +1,7 @@
 //! Path Precision Tools' commands: each one undo step, bad params refused, and the tools' gestures
 //! through the session.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use craft_geom::shapes::CornerKind;
 use craft_geom::{AnchorKind, PathData, Point, SubPath};
@@ -494,10 +494,9 @@ fn set_keeps_the_reference_point_of_the_bounding_box_in_place() {
         let id = id_of(&r);
         if turn != 0.0 {
             s.execute("object.rotate", &json!({"angle": turn, "origin": [200, 150]})).unwrap();
-            assert!(s.transform_box(&[id]).unwrap().angle != 0.0, "the box turns with the object");
         }
-        // Each of the 9 points of the box the Transform panel shows stays where it was while the
-        // width and then the height change, as `object.setBounds` keeps it.
+        assert!((s.transform_box(&[id]).unwrap().angle - turn).abs() < 1e-9, "the box follows its stored angle");
+        // Each of the box's nine references stays fixed while its width and height change.
         for refi in 0..9 {
             for key in ["width", "height"] {
                 let (before, was) = (shape_of(&s, id).unwrap(), corner(&s, id, refi));
@@ -917,8 +916,10 @@ fn corner_items_take_their_documented_keys() {
     assert_eq!(drawn(&s, id, 2), 6.0);
     let r = s.execute("addon.pathtools.cornerRemove", &json!({"items": [{"id": i, "anchors": [0]}]})).unwrap();
     assert_eq!((r["corners"].clone(), drawn(&s, id, 0), drawn(&s, id, 2)), (json!(1), 0.0, 6.0));
-    // A null `ids` beside `items` counts as not given.
-    s.execute("addon.pathtools.cornerRemove", &json!({"items": [{"id": i}], "ids": null})).unwrap();
+    // A null `ids` beside `items` is refused and changes nothing.
+    assert!(s.execute("addon.pathtools.cornerRemove", &json!({"items": [{"id": i}], "ids": null})).is_err());
+    assert_eq!(drawn(&s, id, 2), 6.0);
+    s.execute("addon.pathtools.cornerRemove", &json!({"items": [{"id": i}]})).unwrap();
     assert_eq!(drawn(&s, id, 2), 0.0);
 }
 
@@ -1284,6 +1285,101 @@ fn the_tangent_circle_tool_adds_points_where_the_circle_touches_in_one_step() {
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!((steps(&s), points(&s, a).len(), points(&s, b).len()), (n, 2, 2));
     assert!(s.doc().unwrap().doc.node(circle).is_none(), "the circle is gone too");
+}
+
+#[test]
+fn tangent_circle_with_added_points_follows_select_newly_drawn_objects() {
+    use PointerKind::{Down, Up};
+    for select_new in [true, false] {
+        for both_selected in [true, false] {
+            let mut s = session();
+            s.execute("prefs.set", &json!({"key": "selectNewlyDrawnObjects", "value": select_new})).unwrap();
+            let a = line(&mut s, &[(100.0, 100.0), (300.0, 100.0)], false);
+            let b = line(&mut s, &[(100.0, 140.0), (300.0, 140.0)], false);
+            let other = line(&mut s, &[(100.0, 240.0), (300.0, 240.0)], false);
+            let before = if both_selected { vec![a, b, other] } else { vec![a, other] };
+            s.select(|_, sel| {
+                sel.set(before.iter().copied());
+                sel.anchors.insert(a, BTreeSet::from([(0, 0)]));
+                sel.anchors.insert(other, BTreeSet::from([(0, 0)]));
+            })
+            .unwrap();
+            let before_anchors = s.doc().unwrap().selection.anchors.clone();
+            let mut after_anchors = before_anchors.clone();
+            after_anchors.remove(&a);
+            if select_new {
+                after_anchors.clear();
+            }
+            let view = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+            s.select_tool("tangentCircle", view).unwrap();
+            s.set_tool_option("addPoints", &json!(true));
+            let n = steps(&s);
+            for (kind, x, y) in [(Down, 150.0, 101.0), (Up, 150.0, 101.0), (Down, 200.0, 139.0), (Up, 200.0, 139.0)] {
+                s.pointer(&PointerEvent::new(kind, x, y), view).unwrap();
+            }
+
+            let st = s.doc().unwrap();
+            let children = st.doc.layers[0].children().unwrap();
+            assert_eq!(children.len(), 4);
+            let circle = children.last().unwrap().id;
+            let after = if select_new { vec![circle] } else { before.clone() };
+            assert_eq!(st.selection.objects, after);
+            assert_eq!(st.selection.anchors, after_anchors);
+            let anchor_counts = |s: &Session| [a, b].map(|id| path(s, id).subpaths[0].anchors.len());
+            assert_eq!(anchor_counts(&s), [3, 3]);
+            assert_eq!(steps(&s), n + 1);
+
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(steps(&s), n);
+            assert_eq!(s.doc().unwrap().selection.objects, before);
+            assert_eq!(s.doc().unwrap().selection.anchors, before_anchors);
+            assert_eq!(anchor_counts(&s), [2, 2]);
+            assert!(s.doc().unwrap().doc.node(circle).is_none());
+
+            s.execute("edit.redo", &json!({})).unwrap();
+            assert_eq!(s.doc().unwrap().selection.objects, after);
+            assert_eq!(s.doc().unwrap().selection.anchors, after_anchors);
+            assert_eq!(anchor_counts(&s), [3, 3]);
+            assert!(s.doc().unwrap().doc.node(circle).is_some());
+        }
+    }
+}
+
+#[test]
+fn tangent_circle_clears_picks_on_paths_changed_by_global_edit() {
+    use PointerKind::{Down, Up};
+    let mut s = session();
+    s.execute("prefs.set", &json!({"key": "selectNewlyDrawnObjects", "value": false})).unwrap();
+    let a = line(&mut s, &[(100.0, 100.0), (300.0, 100.0)], false);
+    line(&mut s, &[(100.0, 140.0), (250.0, 140.0)], false);
+    let copy = line(&mut s, &[(100.0, 200.0), (300.0, 200.0)], false);
+    let other = line(&mut s, &[(100.0, 240.0), (200.0, 240.0)], false);
+    select(&mut s, &[a]);
+    let global_edit = s.execute("select.globalEdit", &json!({"size": true})).unwrap();
+    assert_eq!(global_edit["ids"], json!([a.0, copy.0]));
+
+    let anchors = BTreeSet::from([(0, 0), (0, 1)]);
+    let segments = BTreeSet::from([(0, 0)]);
+    s.select(|_, sel| {
+        sel.set([a, copy, other]);
+        for id in [copy, other] {
+            sel.anchors.insert(id, anchors.clone());
+            sel.segments.insert(id, segments.clone());
+        }
+    })
+    .unwrap();
+    let view = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    s.select_tool("tangentCircle", view).unwrap();
+    s.set_tool_option("addPoints", &json!(true));
+    for (kind, x, y) in [(Down, 150.0, 101.0), (Up, 150.0, 101.0), (Down, 200.0, 139.0), (Up, 200.0, 139.0)] {
+        s.pointer(&PointerEvent::new(kind, x, y), view).unwrap();
+    }
+
+    assert_eq!(path(&s, copy).subpaths[0].anchors.len(), 3);
+    let selection = &s.doc().unwrap().selection;
+    assert_eq!(selection.objects, [a, copy, other]);
+    assert_eq!(selection.anchors, BTreeMap::from([(other, anchors)]));
+    assert_eq!(selection.segments, BTreeMap::from([(other, segments)]));
 }
 
 /// In Draw Behind, the Tangent Circle tool's circle goes behind the object selected before the

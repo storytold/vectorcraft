@@ -1019,6 +1019,11 @@ fn aligned_rows_of_a_graph_designs_art_edit_the_equal_rows_of_the_other_objects(
     let rows = |s: &Session, id: NodeId| (*s.doc().unwrap().doc.node(id).unwrap().appearance).clone();
     let green = Paint::solid(vectorcraft_color::Color::rgb(0.0, 1.0, 0.0));
     let (mut s, _, art, mark) = aligned_design_art();
+    s.execute("select.set", &json!({"ids": [art.0]})).unwrap();
+    assert!(!s.can_edit_aligned_appearance_rows());
+    s.execute("select.set", &json!({"ids": [art.0, mark.0]})).unwrap();
+    assert!(s.can_edit_aligned_appearance_rows());
+    s.execute("select.set", &json!({"ids": []})).unwrap();
     let (art_was, mark_was) = (rows(&s, art), rows(&s, mark));
     s.execute("appearance.removeItem", &json!({"ids": [art.0, mark.0], "index": 1, "aligned": true})).unwrap();
     assert_eq!(rows(&s, art), art_was);
@@ -1062,6 +1067,56 @@ fn aligned_rows_of_a_graph_designs_art_edit_the_equal_rows_of_the_other_objects(
     s.execute("appearance.removeItem", &json!({"ids": [art.0, mark.0], "index": 0, "aligned": true})).unwrap();
     assert_eq!((rows(&s, art), rows(&s, mark)), (art_was, mark_was));
     assert_eq!(s.doc().unwrap().history.undo.len(), steps, "no undo step is recorded");
+}
+
+/// An aligned row past the end of the graph design art's stack is an error, also with a valid row beside it.
+#[test]
+fn aligned_rows_outside_a_graph_designs_art_are_an_error() {
+    let rows = |s: &Session, id: NodeId| (*s.doc().unwrap().doc.node(id).unwrap().appearance).clone();
+    let (mut s, _, art, mark) = aligned_design_art();
+    let (art_was, mark_was) = (rows(&s, art), rows(&s, mark));
+    let steps = s.doc().unwrap().history.undo.len();
+    for (cmd, p) in [
+        ("appearance.removeItem", json!({"ids": [art.0, mark.0], "index": 3, "aligned": true})),
+        ("appearance.setItem", json!({"ids": [art.0, mark.0], "index": 3, "aligned": true, "color": "#00ff00"})),
+        ("appearance.duplicateItem", json!({"ids": [art.0, mark.0], "indices": [1, 3], "aligned": true})),
+    ] {
+        let e = s.execute(cmd, &p).unwrap_err();
+        assert!(e.to_string().contains("no appearance item 3"), "{cmd}: {e}");
+    }
+    assert_eq!((rows(&s, art), rows(&s, mark)), (art_was, mark_was));
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps, "no undo step is recorded");
+}
+
+#[test]
+fn aligned_isolation_accepts_a_design_art_row_beyond_the_marks_stack() {
+    let (mut s, _, art, mark) = aligned_design_art();
+    s.edit("Rows", |d, _| {
+        let ap = &mut d.node_mut(art).unwrap().appearance;
+        let red = ap.items[0].clone();
+        ap.items.insert(0, red);
+        Ok(())
+    })
+    .unwrap();
+
+    s.execute("transparency.set", &json!({"ids": [art.0, mark.0], "item": 2, "aligned": true, "isolate": true})).unwrap();
+    assert!(s.doc().unwrap().doc.node(mark).unwrap().isolate);
+}
+
+#[test]
+fn aligned_isolation_checks_the_design_art_index_without_matching_mark_rows() {
+    let (mut s, _, art, mark) = aligned_design_art();
+    let ids = [art.0, mark.0];
+    let rows = s.doc().unwrap().doc.node(mark).unwrap().appearance.clone();
+    s.execute("transparency.set", &json!({"ids": ids, "item": 0, "aligned": true, "isolate": true})).unwrap();
+    assert!(s.doc().unwrap().doc.node(mark).unwrap().isolate);
+    assert_eq!(s.doc().unwrap().doc.node(mark).unwrap().appearance, rows);
+    assert!(!s.doc().unwrap().doc.node(art).unwrap().isolate);
+
+    let index = s.doc().unwrap().doc.node(art).unwrap().appearance.items.len();
+    let err = s.execute("transparency.set", &json!({"ids": ids, "item": index, "aligned": true, "isolate": false})).unwrap_err();
+    assert!(err.to_string().contains(&format!("no appearance item {index}")), "{err}");
+    assert!(s.doc().unwrap().doc.node(mark).unwrap().isolate);
 }
 
 /// Aligned effects given with the art of a graph design in a series first go on, and come off, the rows equal to the art's
@@ -4087,6 +4142,93 @@ fn a_paint_command_on_several_marks_of_a_series_stores_the_frontmost_ones_paint(
     assert_eq!(spec(&s, id).series_paints[0].stroke, Some(Paint::None));
 }
 
+#[test]
+fn an_aligned_fill_in_a_graph_document_uses_the_first_given_id() {
+    let (mut s, _, _, _) = column_marks();
+    let mut rect = |x| {
+        let r = s.execute("shape.rectangle", &json!({"x": x, "y": 600, "width": 10, "height": 10})).unwrap();
+        NodeId(r["id"].as_u64().unwrap())
+    };
+    let (earlier, later) = (rect(600), rect(620));
+    assert!(later.0 > earlier.0);
+    let index = top_row(&s, later, true);
+    s.execute("appearance.duplicateItem", &json!({"id": earlier.0, "index": index})).unwrap();
+    s.execute("appearance.setItem", &json!({"id": earlier.0, "index": index, "color": "#ff0000"})).unwrap();
+
+    s.execute("paint.setFill", &json!({"ids": [later.0, earlier.0], "item": index, "aligned": true, "color": "#0000ff"})).unwrap();
+
+    let d = &s.doc().unwrap().doc;
+    let fill = |id, at| d.node(id).unwrap().appearance.fill_at(Some(at)).unwrap().paint.color().unwrap().to_hex();
+    assert_eq!(fill(later, index), "#0000ff");
+    assert_eq!(fill(earlier, index + 1), "#0000ff");
+    assert_eq!(fill(earlier, index), "#ff0000");
+}
+
+/// An aligned row of two marks of a series is a row of the first selected one, and the frontmost mark still sets what the
+/// graph stores, whichever mark was selected first.
+#[test]
+fn an_aligned_row_of_several_marks_stores_the_frontmost_ones_paint() {
+    let params = [("appearance.setItem", json!({"visible": false, "aligned": true})), ("appearance.removeItem", json!({"aligned": true}))];
+    every_case([[0, 1], [1, 0]].into_iter().flat_map(|order| params.clone().map(|p| (order, p))), |case| {
+        let (order, (command, mut params)) = case.clone();
+        let (mut s, id, _, marks) = column_marks();
+        // Different fills under one that both marks have.
+        for (mark, hex) in [(marks[0], "#ff0000"), (marks[1], "#00ff00")] {
+            s.execute("appearance.setItem", &json!({"ids": [mark.0], "index": top_row(&s, mark, true), "color": hex})).unwrap();
+            s.execute("appearance.addFill", &json!({"ids": [mark.0]})).unwrap();
+            s.execute("appearance.setItem", &json!({"ids": [mark.0], "index": top_row(&s, mark, true), "color": "#0000ff"})).unwrap();
+        }
+        let below = s.doc().unwrap().doc.node(marks[1]).unwrap().appearance.items.iter().find_map(|it| {
+            let fill = it.paint().color()?.to_hex();
+            (it.is_fill() && fill == "#00ff00").then(|| it.paint().clone())
+        });
+        assert!(below.is_some(), "the front mark keeps its own fill under the shared one");
+        s.execute("select.set", &json!({"ids": order.map(|i| marks[i].0)})).unwrap();
+        params["index"] = json!(top_row(&s, marks[order[0]], true));
+        s.execute(command, &params).unwrap();
+        assert_eq!(spec(&s, id).series_paints[0].fill, below, "{order:?} {command}");
+    });
+}
+
+#[test]
+fn an_aligned_row_uses_the_first_selected_mark_when_its_series_group_is_also_selected() {
+    let (mut s, id, _, marks) = column_marks();
+    let d = &s.doc().unwrap().doc;
+    let series = series(d.node(id).unwrap(), 0);
+    assert!(series.appearance.items.is_empty());
+    let group = series.id;
+    let mark = marks[1];
+    let index = top_row(&s, mark, true);
+    s.execute("select.set", &json!({"ids": [mark.0, group.0]})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.subjects(), &[mark, group]);
+
+    s.execute("appearance.setItem", &json!({"index": index, "aligned": true, "opacity": 40})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    for mark in marks {
+        assert_eq!(d.node(mark).unwrap().appearance.fill_at(Some(index)).unwrap().opacity, 0.4);
+    }
+}
+
+#[test]
+fn transparency_uses_the_active_row_of_a_mark_selected_with_its_series_group() {
+    let (mut s, id, _, marks) = column_marks();
+    let (back, selected) = (marks[0], marks[1]);
+    let group = series(s.doc().unwrap().doc.node(id).unwrap(), 0).id;
+    let index = top_row(&s, selected, true);
+    s.execute("appearance.duplicateItem", &json!({"id": back.0, "index": index})).unwrap();
+    s.execute("appearance.setItem", &json!({"id": back.0, "index": index, "color": "#ff0000"})).unwrap();
+    s.execute("select.set", &json!({"ids": [selected.0, group.0]})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": index})).unwrap();
+
+    s.execute("transparency.set", &json!({"opacity": 40})).unwrap();
+
+    let d = &s.doc().unwrap().doc;
+    let opacity = |id, at| d.node(id).unwrap().appearance.fill_at(Some(at)).unwrap().opacity;
+    assert_eq!(opacity(selected, index), 0.4);
+    assert_eq!(opacity(back, index + 1), 0.4);
+    assert_eq!(opacity(back, index), 1.0);
+}
+
 /// Apply Fill to Stroke on two marks whose strokes already have their fills, while the series stores the front mark's
 /// stroke: the back mark's stroke is taken first and the front mark's after it, so the graph ends up storing what it
 /// stored before. The document and its undo history stay as they are.
@@ -5331,7 +5473,10 @@ fn the_dialog_round_trip_keeps_series_on_both_axes_where_they_are() {
         s.execute("select.set", &json!({"ids": [series(&n, 0).id.0, series(&n, 1).id.0]})).unwrap();
         let fields = s.execute("graph.setType", &json!({})).unwrap();
         assert!(fields["valueAxis"].is_null(), "{side}: {fields}");
-        s.execute("graph.setType", &fields).unwrap();
+        // The dialog sends the fields it shows, leaving out the blank ones.
+        let mut fields = fields.as_object().cloned().unwrap();
+        fields.retain(|_, v| !v.is_null());
+        s.execute("graph.setType", &serde_json::Value::Object(fields)).unwrap();
         let g = spec(&s, id);
         assert_eq!((g.right_series, g.value_axis.id()), (vec![1], side), "{side}");
         s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
@@ -8022,8 +8167,7 @@ fn filled_lines_take_a_line_width() {
     assert_eq!(s.execute("graph.setType", &json!({"id": id.0})).unwrap()["lineWidth"], json!(8.0));
     let steps = |s: &Session| s.doc().unwrap().history.undo.len();
     let before = steps(&s);
-    for p in [json!({"id": id.0, "lineWidth": 8}), json!({"id": id.0, "lineWidth": 8.0, "filledLines": true}), json!({"id": id.0, "lineWidth": null})]
-    {
+    for p in [json!({"id": id.0, "lineWidth": 8}), json!({"id": id.0, "lineWidth": 8.0, "filledLines": true}), json!({"id": id.0})] {
         s.execute("graph.setType", &p).unwrap();
         assert_eq!(steps(&s), before, "nothing changed: {p}");
     }
@@ -10430,9 +10574,9 @@ fn a_row_attribute_set_on_an_axis_line_keeps_the_others_its_kind_keeps() {
     for key in ["weight", "opacity"] {
         let mut p = json!({"ids": [lines[1].id.0], "index": stroke_row(&lines[1])});
         p[key] = serde_json::Value::Null;
-        s.execute("appearance.setItem", &p).unwrap();
+        assert!(s.execute("appearance.setItem", &p).is_err(), "{key}");
     }
-    assert_eq!(s.doc().unwrap().history.undo.len(), steps, "a null value adds no undo step");
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps, "a refused null value adds no undo step");
     assert!(redrawn_line_looks(&mut s, id).iter().all(|l| l.0 == "#ff0000"));
 }
 
@@ -11060,11 +11204,14 @@ fn graph_commands_refuse_params_of_the_wrong_type() {
         refused(&mut s, "graph.create", p, msg);
     }
     assert_eq!((count(&s), undo_len(&s)), (objects, steps));
-    // A null is a key left out, except for an axis bound, where it goes back to the calculated value.
-    s.execute("graph.setType", &json!({"id": id.0, "legend": null, "ticks": null, "prefix": null, "axisMin": null})).unwrap();
+    // A null is refused, except for an axis bound, where it goes back to the calculated value.
+    refused(&mut s, "graph.setType", json!({"id": id.0, "legend": null}), "`legend` must be true or false");
+    refused(&mut s, "graph.setType", json!({"id": id.0, "prefix": null}), "`prefix` must be a string");
+    refused(&mut s, "graph.setData", json!({"id": id.0, "rows": [[1, 2]], "transpose": null}), "`transpose` must be true or false");
+    s.execute("graph.setType", &json!({"id": id.0, "axisMin": null})).unwrap();
     assert_eq!(spec(&s).axis_min, None);
     assert_eq!(spec(&s).axis_max, Some(10.0));
-    s.execute("graph.setData", &json!({"id": id.0, "rows": [[1, null], [2, 3]], "series": null, "transpose": null})).unwrap();
+    s.execute("graph.setData", &json!({"id": id.0, "rows": [[1, null], [2, 3]]})).unwrap();
     assert_eq!(spec(&s).cells(), vec![vec![Some(1.0), None], vec![Some(2.0), Some(3.0)]]);
 }
 
@@ -11373,4 +11520,20 @@ fn a_graph_opened_from_ai_measures_moves_without_its_labels() {
     let moved = spec(&s, id).rect;
     assert!((moved.x0 - (rect.x0 + 15.0)).abs() < 1e-6 && (moved.y0 - (rect.y0 + 25.0)).abs() < 1e-6, "{moved:?}");
     assert!((moved.width() - rect.width()).abs() < 1e-6 && (moved.height() - rect.height()).abs() < 1e-6, "{moved:?}");
+}
+
+#[test]
+fn line_width_null_rejects_other_options_before_editing_and_replays_as_omitted() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    s.execute("graph.create", &json!({"type": "line", "x": 0, "y": 0, "width": 300, "height": 200, "rows": [[1], [2]]})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let params = json!({"legend": false, "lineWidth": null});
+    let error = s.execute("graph.setType", &params).unwrap_err().to_string();
+    assert!(error.contains("lineWidth"), "{error}");
+    assert!(s.doc().unwrap().doc == before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    s.replay("graph.setType", &params).unwrap();
+    s.execute("graph.setType", &json!({"lineWidth": 2})).unwrap();
 }

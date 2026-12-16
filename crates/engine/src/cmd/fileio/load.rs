@@ -92,6 +92,9 @@ pub struct RasterImage {
     pub note: Option<String>,
 }
 
+/// The error of a `layerComp` that `document.open` can't apply.
+const LAYER_COMP_ONLY: &str = "layerComp applies to a PSD or PSB file opened with its layers";
+
 pub(super) fn err(e: impl std::fmt::Display) -> EngineError {
     EngineError::Other(e.to_string())
 }
@@ -226,7 +229,9 @@ fn restore_or_import(
             None => fallback = Some(if intact { EDITING_DAMAGED } else { EDITING_STALE }),
         }
     }
-    let (doc, mut warnings) = import()?;
+    let read = import();
+    vectorcraft_doc::cancel::check()?;
+    let (doc, mut warnings) = read?;
     if let Some(why) = fallback {
         warnings.insert(0, why.to_string());
     }
@@ -260,14 +265,16 @@ fn through_editing_data(
     doc: Document,
     warnings: Vec<String>,
     unit: f64,
-) -> (Document, Vec<String>, bool) {
-    let Some(layers) = layers else { return (doc, warnings, false) };
+) -> Result<(Document, Vec<String>, bool)> {
+    let Some(layers) = layers else { return Ok((doc, warnings, false)) };
+    let layers = if opts.explicit_crop_box { layers.with_pdf_crop_box() } else { layers };
     let outlined = opts.text_as == vectorcraft_pdf::TextAs::Outlines;
     let (doc, mut warnings, read) =
-        vectorcraft_eps::layered_ai_from(layers, doc, warnings, outlined, opts.trust_editing_data, unit, opts.legacy_names);
+        vectorcraft_eps::layered_ai_from(layers, doc, warnings, outlined, opts.trust_editing_data, unit, opts.legacy_names)
+            .map_err(|_| EngineError::Cancelled)?;
     // The layers weren't read (or couldn't be): the notes of reading the PDF part still hold.
     if !read {
-        return (doc, warnings, false);
+        return Ok((doc, warnings, false));
     }
     // The layers' text objects hold type and the stroked paths around it, which can include stroked
     // glyphs the PDF part kept as outlines: without any such glyph in the document, the warnings on
@@ -278,7 +285,7 @@ fn through_editing_data(
     // The layers hold the art that the PDF part leaves out or, in a PDF, that the import clipped
     // to the page.
     warnings.retain(|w| w != vectorcraft_pdf::OFF_ARTBOARD_NOTE && w != vectorcraft_pdf::PAST_PAGE_NOTE);
-    (doc, warnings, true)
+    Ok((doc, warnings, true))
 }
 
 /// A `.ai` saved without PDF compatibility (its PDF part is a placeholder page), `opened`, from the
@@ -341,8 +348,9 @@ fn editing_copy(opened: &vectorcraft_pdf::Opened, opts: &LoadOptions) -> Option<
 /// is read, its first note saying why. Else `e`: as it is when pages are picked, layers or the
 /// editing data are off, or the file has no editing data, and followed by why when the file has
 /// editing data that can't be read. Its type is outlines when `opts` asks.
-fn without_pdf_part(bytes: &[u8], opts: &LoadOptions, e: EngineError) -> Result<(Document, Vec<String>)> {
-    if opts.pages.is_some() || !opts.layers || !opts.editing_data {
+pub(super) fn without_pdf_part(bytes: &[u8], opts: &LoadOptions, e: EngineError) -> Result<(Document, Vec<String>)> {
+    vectorcraft_doc::cancel::check()?;
+    if opts.pages.is_some() || !opts.layers || !opts.editing_data || matches!(e, EngineError::Cancelled) {
         return Err(e);
     }
     let read = vectorcraft_pdf::read_illustrator_data_without_pdf_part_with(bytes, opts.password.as_deref(), |private| {
@@ -351,6 +359,7 @@ fn without_pdf_part(bytes: &[u8], opts: &LoadOptions, e: EngineError) -> Result<
     .and_then(|private| {
         private.map(|p| p.data.and_then(|data| vectorcraft_eps::ai_alone_on_page_decoded(&data, p.trim, p.user_unit, opts.legacy_names))).transpose()
     });
+    vectorcraft_doc::cancel::check()?;
     match read {
         Ok(Some((doc, warnings))) => {
             let notes =
@@ -417,27 +426,74 @@ fn every_page(count: usize, opts: &LoadOptions) -> bool {
     parse_range(range, count).is_ok_and(|p| p.len() == count)
 }
 
+/// The intact native attachment of an editing-only AI envelope. Normal PDF exports with Preserve
+/// Editing do not set a PDF compatibility preference in their attachments.
+pub(super) fn editing_only_attachment(opened: &vectorcraft_pdf::Opened) -> Option<vectorcraft_pdf::Editing> {
+    opened.editing().filter(|e| e.intact && vectorcraft_format::pdf_compatibility_preference(&e.data) == Some(false))
+}
+
+/// A new import flows its story through its frames. A restored document keeps its saved text and
+/// recomputes the frame properties that depend on the rest of the thread.
+fn initialize_file_threads(doc: &mut Document, restored: bool) {
+    if doc.text_threads.is_empty() {
+        return;
+    }
+    let fonts = doc.composite_fonts.clone();
+    let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&fonts);
+    if restored {
+        crate::cmd::threads::keep_frame_sizes(doc);
+        crate::cmd::threads::share_optical_margin(doc);
+        crate::cmd::threads::share_orientation(doc);
+        // A continued paragraph starts without the first-line indent or list marker.
+        crate::cmd::threads::mark_continued(doc);
+    } else {
+        crate::cmd::threads::reflow(&Document::new(1.0, 1.0), doc);
+    }
+}
+
 /// Page `page_index` (0-based) read from a PDF or `.ai` (`read`, as [`super::page_document`] reads
 /// it) → (document, notes, false); for a `.ai` saved without PDF compatibility (its page only a
 /// placeholder), the file `name` read as `document.open` reads it with `opts`' password, from its
-/// editing copy alone → (document, notes, true). So too, read with `opts` but every page, for the
-/// first page of a `.ai` or PDF whose PDF part can't be read and whose editing copy reads; the
-/// error of any other page stays.
+/// editing copy alone → (document, notes, true). VectorCraft records that option in the native
+/// attachment; its PDF pages can still draw backgrounds or marks. So too, read with `opts` but every
+/// page, for the first page of a `.ai` or PDF whose PDF part can't be read and whose editing copy
+/// reads; the error of any other page stays.
 pub(crate) fn page_or_editing_data(
     name: &str,
     bytes: &[u8],
+    opened: Option<&vectorcraft_pdf::Opened>,
     opts: &LoadOptions,
     page_index: usize,
     read: Result<(Document, Vec<String>)>,
 ) -> Result<(Document, Vec<String>, bool)> {
+    vectorcraft_doc::cancel::check()?;
     match read {
-        Ok((doc, notes)) => Ok((doc, notes, false)),
+        Ok((doc, notes)) => {
+            if let Some(editing) = opened.and_then(editing_only_attachment) {
+                let (mut doc, _, mut notes) = decode_native_file(&editing.data)?;
+                notes.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut doc));
+                initialize_file_threads(&mut doc, true);
+                let fonts = doc.composite_fonts.clone();
+                let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&fonts);
+                for note in Session::refresh_text_bounds(&mut doc) {
+                    if !notes.contains(&note) {
+                        notes.push(note);
+                    }
+                }
+                let (doc, notes) = outlined_if_asked(doc, notes, opts);
+                Ok((doc, notes, true))
+            } else {
+                Ok((doc, notes, false))
+            }
+        }
+        Err(EngineError::Cancelled) => Err(EngineError::Cancelled),
         Err(e) if is_placeholder(&e) => {
             let l = load_with(name, bytes, &LoadOptions { password: opts.password.clone(), legacy_names: opts.legacy_names, ..Default::default() })?;
             Ok((l.doc, l.warnings, true))
         }
         Err(e) if page_index == 0 => match load_with(name, bytes, &LoadOptions { pages: None, ..opts.clone() }) {
             Ok(l) if l.editing_data => Ok((l.doc, l.warnings, true)),
+            Err(EngineError::Cancelled) => Err(EngineError::Cancelled),
             _ => Err(e),
         },
         Err(e) => Err(e),
@@ -454,6 +510,9 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
         None => err(format!("can't open `{name}`: not a format VectorCraft reads (see document.formats)")),
     })?;
     let title = file_name(name);
+    if opts.layer_comp.is_some() && !(matches!(format.id, "psd" | "psb") && opts.layers) {
+        return Err(bad("document.open", LAYER_COMP_ONLY));
+    }
     // The File Info a PDF, `.ai` or `.ait` gives.
     let mut file_info = None;
     let mut converted = false;
@@ -510,7 +569,9 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
         "pdf" | "ai" | "ait" => {
             // The file is read and checked once, for the document it carries, its pages, the
             // editor's copy and its File Info.
+            vectorcraft_doc::cancel::check()?;
             let opened = vectorcraft_pdf::open_pdf(bytes, opts.password.as_deref());
+            vectorcraft_doc::cancel::check()?;
             editor_copy = opened.as_ref().is_ok_and(super::carries_copy);
             let recovery_opts = opts;
             // Without `textAs`, `textAsDefault` decides the text of a PDF that carries neither an
@@ -545,7 +606,10 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                 if let Some((o, private)) = opened.as_ref().ok().filter(|_| reads_layers_alone(opts)).and_then(|o| Some((o, editing_copy(o, opts)?)))
                 {
                     let pages = o.trim_pages();
-                    match vectorcraft_eps::ai_layers_alone_decoded(private, &pages.sizes, pages.user_unit, opts.legacy_names, widths()) {
+                    vectorcraft_doc::cancel::check()?;
+                    let read = vectorcraft_eps::ai_layers_alone_decoded(private, &pages.sizes, pages.user_unit, opts.legacy_names, widths());
+                    vectorcraft_doc::cancel::check()?;
+                    match read {
                         Ok((mut doc, warnings)) => {
                             doc.setup.bleed = pages.bleed;
                             editing_data = true;
@@ -556,6 +620,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                 }
                 match imported() {
                     Ok(r) => {
+                        vectorcraft_doc::cancel::check()?;
                         // The editor's copy, read once the import is done with the pages, unless
                         // its layers were read before it.
                         let private = layers.is_none().then(|| opened.as_ref().ok().and_then(|o| editing_copy(o, opts))).flatten();
@@ -578,13 +643,17 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                             .flatten()
                             .and_then(|read| read.ok())
                             .map(|(doc, warnings)| outlined_if_asked(doc, warnings, opts));
+                        vectorcraft_doc::cancel::check()?;
                         let (doc, warnings, read) = match alone {
                             Some((doc, warnings)) => (doc, warnings, true),
                             None => {
                                 let layers = layers
                                     .or_else(|| private.map(|p| vectorcraft_eps::AiLayers::decoded(p).with_page_widths(widths())))
-                                    .map(|layers| layers.with_bounding_source(r.bounding_source));
-                                through_editing_data(layers, opts, r.document, r.warnings, r.user_unit)
+                                    .map(|layers| {
+                                        let sizes = opened.as_ref().ok().map(vectorcraft_pdf::Opened::unrotated_trim_sizes);
+                                        layers.with_bounding_source(r.bounding_source).with_pdf_trim(r.graphic_style_trim_transform, sizes)
+                                    });
+                                through_editing_data(layers, opts, r.document, r.warnings, r.user_unit)?
                             }
                         };
                         editing_data = read;
@@ -592,13 +661,16 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                     }
                     // Saved without its PDF part: the editing copy is all the file has (`pages` that
                     // name every page read it as the whole file).
-                    Err(e) if is_placeholder(&e) => opened
-                        .as_ref()
-                        .ok()
-                        .and_then(|o| from_editing_data_alone(o, opts))
-                        .unwrap_or(Err(e))
-                        .map(|(doc, warnings)| outlined_if_asked(doc, warnings, opts))
-                        .inspect(|_| editing_data = true),
+                    Err(e) if is_placeholder(&e) => {
+                        vectorcraft_doc::cancel::check()?;
+                        opened
+                            .as_ref()
+                            .ok()
+                            .and_then(|o| from_editing_data_alone(o, opts))
+                            .unwrap_or(Err(e))
+                            .map(|(doc, warnings)| outlined_if_asked(doc, warnings, opts))
+                            .inspect(|_| editing_data = true)
+                    }
                     // A PDF part that can't be read (a stream the import refuses): the editing copy
                     // alone where it reads, else the error.
                     Err(e) => without_pdf_part(bytes, recovery_opts, e).inspect(|_| {
@@ -658,11 +730,19 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
         }
         // A PSD or PSB file's layers become layers (`layers`, default on); without layers, or with
         // `layers: false`, its merged image opens. Layers that can't be read leave the merged image.
-        "psd" | "psb" if opts.layers => match super::psdlayers::import_active(bytes, opts.hidden_layers) {
-            Ok(Some((doc, warnings))) => (doc, warnings, false),
-            Ok(None) => (raster_doc(&title, bytes)?, vec![], false),
-            Err(e) => (raster_doc(&title, bytes)?, vec![format!("the layers can't be read ({e}): the file opened as its merged image")], false),
-        },
+        // A `layerComp` the file doesn't list is an error.
+        "psd" | "psb" if opts.layers => {
+            let comp = super::psdcomps::chosen(bytes, opts.layer_comp.as_ref()).map_err(|e| bad("document.open", e))?;
+            match super::psdlayers::import_active(bytes, opts.hidden_layers, comp.as_ref()) {
+                Ok(Some((doc, warnings))) => (doc, warnings, false),
+                Ok(None) => (raster_doc(&title, bytes)?, vec![], false),
+                // The merged image shows the layers as the file stores them, not as the comp does.
+                Err(e) if comp.is_some() => {
+                    return Err(bad("document.open", format!("the layers can't be read ({e}), so the layer comp can't be applied")));
+                }
+                Err(e) => (raster_doc(&title, bytes)?, vec![format!("the layers can't be read ({e}): the file opened as its merged image")], false),
+            }
+        }
         // A `.pcraft` document opens as its full-size image, its layers combined, or its preview
         // with a note that says so.
         "pcraft" => {
@@ -695,26 +775,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
         super::super::fileinfo::read_pdf(&mut doc.metadata, info);
     }
     doc.type_measured.set(fonts_generation);
-    // Threaded type read from a file flows through its frames (the threaded type of a restored
-    // document keeps its text as saved), and every frame of a thread takes its first frame's
-    // Optical Margin Alignment setting and writing direction. When that changes the direction of a
-    // frame of a restored document, the story flows through that frame's thread again. Threaded
-    // frames keep their size: Auto Size is off for them. The story is laid out in the document's
-    // own composite fonts, and type naming one the document does not define flows as in a missing
-    // font, also when the document defines none.
-    let fonts = if doc.text_threads.is_empty() { Default::default() } else { doc.composite_fonts.clone() };
-    let lent = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&fonts);
-    if !doc.text_threads.is_empty() && !restored {
-        crate::cmd::threads::reflow(&Document::new(1.0, 1.0), &mut doc);
-    } else if !doc.text_threads.is_empty() {
-        crate::cmd::threads::keep_frame_sizes(&mut doc);
-        crate::cmd::threads::share_optical_margin(&mut doc);
-        crate::cmd::threads::share_orientation(&mut doc);
-        // A frame whose first paragraph continues from the frame before draws it without the
-        // paragraph's first-line indent and list marker.
-        crate::cmd::threads::mark_continued(&mut doc);
-    }
-    drop(lent);
+    initialize_file_threads(&mut doc, restored);
     if let Some(mode) = opts.color_mode.filter(|m| *m != doc.color_mode) {
         super::super::colormgmt::set_color_mode(&mut doc, mode, true, None, opts.grays);
     }
@@ -919,10 +980,16 @@ pub fn read_for_open_asking(
 ) -> Result<ReadFile> {
     let opts = LoadOptions { path: path.clone(), ..LoadOptions::from_params("document.open", p)? };
     let choice = crate::cmd::colormgmt::ProfileChoice::param(p, "document.open")?;
+    // Linked pages, an importer plug-in and a text file don't read a PSD file's layers.
+    let psd = || detect(name, bytes).is_some_and(|f| matches!(f.id, "psd" | "psb")) && !crate::cmd::place::opens_as_text(name, bytes);
+    if opts.layer_comp.is_some() && (opts.link_pages || !psd()) {
+        return Err(bad("document.open", LAYER_COMP_ONLY));
+    }
     let (loaded, color_mode) = if opts.link_pages {
         (linked_pages(name, bytes, path.as_deref(), &opts)?, None)
     } else {
         match super::importer::pick(name, bytes, p)? {
+            Some(_) if opts.layer_comp.is_some() => return Err(bad("document.open", LAYER_COMP_ONLY)),
             Some(plugin) => (super::importer::load(name, bytes, &plugin, p)?, opts.color_mode),
             // The color mode `p` asks for converts the colors after the policies did, through the
             // profiles the document keeps.
@@ -1007,6 +1074,7 @@ impl ReadFile {
     pub fn finish_read(&mut self) -> Result<()> {
         self.apply_answer()?;
         self.finish_links();
+        vectorcraft_doc::cancel::check()?;
         Ok(())
     }
 
@@ -1015,7 +1083,14 @@ impl ReadFile {
     fn finish_links(&mut self) {
         let Some((update_links, low_res_proxy_eps)) = self.links_left.take() else { return };
         let base = crate::cmd::links::LinkBase::file(self.path.as_deref());
-        self.links = crate::cmd::links::resolve(&mut self.loaded.doc, base, update_links, low_res_proxy_eps);
+        let mut doc = self.loaded.doc.clone();
+        let links = vectorcraft_doc::cancel::quiet(|| crate::cmd::links::resolve(&mut doc, base, update_links, low_res_proxy_eps));
+        if vectorcraft_doc::cancel::is_cancelled() {
+            self.links_left = Some((update_links, low_res_proxy_eps));
+            return;
+        }
+        self.loaded.doc = doc;
+        self.links = links;
         if matches!(self.loaded.format.id, "dxf" | "dwg") {
             self.loaded.warnings.extend(super::dxfimport::missing_image_notes(&self.links.missing));
         }
@@ -1140,6 +1215,7 @@ pub fn open_template(s: &mut Session, name: &str, bytes: &[u8], path: Option<&st
     let policy_changed = apply_policies(&mut loaded);
     let base = crate::cmd::links::LinkBase::file(path);
     let links = crate::cmd::links::resolve(&mut loaded.doc, base, s.prefs.update_links == "automatically", s.prefs.low_res_proxy_eps);
+    vectorcraft_doc::cancel::check()?;
     open_loaded(s, loaded, links, path.map(str::to_string), &opts, true, policy_changed)
 }
 
@@ -1659,17 +1735,59 @@ pub(crate) fn preview_dcs_clip(blob: &ImageBlob) -> Option<craft_geom::PathData>
 
 /// The clipping path in PNG `png`'s text chunk of `keyword`, as [`png_clip`] reads it.
 fn png_text_clip(png: &[u8], keyword: &str) -> Option<craft_geom::PathData> {
+    let json = png_text(png, keyword).filter(|json| json.len() <= MAX_PNG_CLIP)?;
+    craft_geom::path::with_anchor_budget(craft_geom::path::MAX_READ_ANCHORS, || serde_json::from_slice(json).ok())
+}
+
+fn png_text<'a>(png: &'a [u8], keyword: &str) -> Option<&'a [u8]> {
     if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
         return None;
     }
     let keyword = [keyword.as_bytes(), &[0]].concat();
-    let json = super::ppi::png_chunks(png)
+    super::ppi::png_chunks(png)
         .take_while(|(ty, _)| *ty != b"IDAT")
-        .find_map(|(ty, data)| data.strip_prefix(keyword.as_slice()).filter(|_| ty == b"tEXt"))?;
-    if json.len() > MAX_PNG_CLIP {
+        .find_map(|(ty, data)| data.strip_prefix(keyword.as_slice()).filter(|_| ty == b"tEXt"))
+}
+
+/// The sidecar timestamps recorded in a DCS preview, in TIFF plate-file order. They allow a later
+/// copy to be checked against the original image key even when the filesystem timestamps differ.
+const DCS_STAMPS_KEYWORD: &str = "VectorCraft DCS plate timestamps";
+const DCS_KEY_KEYWORD: &str = "VectorCraft DCS image key";
+
+/// Distinguish a legacy preview from one with unreadable plate identity metadata.
+pub(crate) fn has_dcs_identity(png: &[u8]) -> bool {
+    png_text(png, DCS_KEY_KEYWORD).is_some() || png_text(png, DCS_STAMPS_KEYWORD).is_some()
+}
+
+/// A pasted DCS image's full TIFF key after plate renames, independent of its resource name.
+pub(crate) fn preview_dcs_key(png: &[u8]) -> Option<&str> {
+    let key = std::str::from_utf8(png_text(png, DCS_KEY_KEYWORD)?).ok()?;
+    (key.len() == 19 && key.strip_prefix("img")?.bytes().all(|b| b.is_ascii_hexdigit())).then_some(key)
+}
+
+pub(crate) fn preview_with_dcs_key(mut blob: ImageBlob) -> ImageBlob {
+    if let Some(proxy) = &blob.proxy {
+        let key = blob.content_key();
+        if preview_dcs_key(proxy) != Some(key.as_str()) {
+            let mut entries = vec![(DCS_KEY_KEYWORD, key.into())];
+            entries.extend(dcs_stamp_text(&blob));
+            blob.proxy = Some(std::sync::Arc::new(vectorcraft_render::encode::png::with_text(proxy.to_vec(), &entries)));
+        }
+    }
+    blob
+}
+
+fn dcs_stamp_text(blob: &ImageBlob) -> Option<(&'static str, std::borrow::Cow<'static, str>)> {
+    let stamps: Vec<_> = blob.plate_files().into_iter().map(|f| f.modified).collect();
+    if stamps.is_empty() {
         return None;
     }
-    craft_geom::path::with_anchor_budget(craft_geom::path::MAX_READ_ANCHORS, || serde_json::from_slice(json).ok())
+    Some((DCS_STAMPS_KEYWORD, serde_json::to_string(&stamps).ok()?.into()))
+}
+
+pub(crate) fn preview_dcs_stamps(png: &[u8]) -> Option<Vec<u64>> {
+    let text = png_text(png, DCS_STAMPS_KEYWORD).filter(|text| text.len() <= 8192)?;
+    serde_json::from_slice(text).ok()
 }
 
 /// The imported clipping-path marker in a stored PNG or CMYK TIFF, within the path budget.
@@ -1697,23 +1815,29 @@ pub(crate) fn image_clip(blob: &ImageBlob) -> Option<craft_geom::PathData> {
     craft_geom::path::with_anchor_budget(craft_geom::path::MAX_READ_ANCHORS, || serde_json::from_slice(json).ok())
 }
 
-/// `blob` with its preview keeping the clipping path its PNG or TIFF keeps ([`image_clip`]), in a
-/// text chunk of the preview PNG as [`png_with_clip`] writes it, or the clipping path of the DCS
-/// file it was read from ([`ImageBlob::separated_clip`]), in a text chunk of
-/// [`DCS_CLIP_KEYWORD`]: a document saved without its linked files holds the preview alone, and
-/// the Links commands then still know a clip group of that path as the file's. Unchanged without a
-/// preview or a clipping path, and for a preview that keeps the path already.
-pub(crate) fn preview_with_clip(mut blob: ImageBlob) -> ImageBlob {
-    let Some(proxy) = blob.proxy.clone().filter(|p| !std::sync::Arc::ptr_eq(p, &blob.bytes)) else { return blob };
-    let Some((keyword, clip)) = blob.separated_clip().map(|c| (DCS_CLIP_KEYWORD, c)).or_else(|| image_clip(&blob).map(|c| (CLIP_KEYWORD, c))) else {
-        return blob;
-    };
-    if png_text_clip(&proxy, keyword).is_some() {
-        return blob;
+/// Record the file clipping path and plate timestamps when creating a preview.
+pub(crate) fn preview_with_clip(blob: ImageBlob) -> ImageBlob {
+    preview_with_metadata(blob, false)
+}
+
+/// Keep a preview's file clipping path and, for multi-file DCS, the TIFF's plate timestamps.
+/// A save without linked files retains only the preview. A retained preview still belongs to
+/// its original resource key, even if the reopened TIFF's plate timestamps have changed.
+pub(crate) fn preview_with_metadata(mut blob: ImageBlob, kept_preview: bool) -> ImageBlob {
+    let Some(proxy) = blob.proxy.as_ref().filter(|p| !std::sync::Arc::ptr_eq(p, &blob.bytes)) else { return blob };
+    let mut entries = vec![];
+    if let Some((keyword, clip)) = blob.separated_clip().map(|c| (DCS_CLIP_KEYWORD, c)).or_else(|| image_clip(&blob).map(|c| (CLIP_KEYWORD, c)))
+        && png_text_clip(proxy, keyword).is_none()
+        && let Some(json) = serde_json::to_string(&clip).ok().filter(|j| j.len() <= MAX_PNG_CLIP)
+    {
+        entries.push((keyword, json.into()));
     }
-    let Some(json) = serde_json::to_string(&clip).ok().filter(|j| j.len() <= MAX_PNG_CLIP) else { return blob };
-    let png = vectorcraft_render::encode::png::with_text(proxy.to_vec(), &[(keyword, json.into())]);
-    blob.proxy = Some(std::sync::Arc::new(png));
+    if !kept_preview && png_text(proxy, DCS_STAMPS_KEYWORD).is_none() && preview_dcs_key(proxy).is_none_or(|key| key == blob.content_key()) {
+        entries.extend(dcs_stamp_text(&blob));
+    }
+    if !entries.is_empty() {
+        blob.proxy = Some(std::sync::Arc::new(vectorcraft_render::encode::png::with_text(proxy.to_vec(), &entries)));
+    }
     blob
 }
 
@@ -1783,9 +1907,15 @@ fn lossy_overwrite(target: &str, losses: &[String], cmd: &str) -> EngineError {
 
 /// The file the document was read from and what reading it left out, when a write to that file
 /// needs `acknowledgeLoss` and `p` does not have it ([`overwrite_losses`]).
-pub(crate) fn lossy_source(st: &crate::DocState, p: &Value) -> Option<(String, Vec<String>)> {
+pub fn lossy_source(st: &crate::DocState, p: &Value) -> Option<(String, Vec<String>)> {
     let source = st.imported_from.as_deref().filter(|_| !st.import_losses.is_empty())?;
     (!bool_or(p, "acknowledgeLoss", false)).then(|| (source.to_string(), st.import_losses.clone()))
+}
+
+/// What writing the file `target` would lose for good, for a [`lossy_source`] taken earlier: its
+/// losses when `target` is its file. Checks a write after the document may have closed.
+pub fn source_overwrite_losses<'a>(source: &'a (String, Vec<String>), target: &str) -> Option<&'a [String]> {
+    same_file(&source.0, target).then_some(source.1.as_slice())
 }
 
 /// None of the files `targets` (every file a save writes, before any is written) is the
@@ -1819,7 +1949,7 @@ pub fn losses_summary(losses: &[String]) -> String {
 }
 
 /// Do `a` and `b` name one file (spelled differently, or through a symbolic or hard link)?
-fn same_file(a: &str, b: &str) -> bool {
+pub(crate) fn same_file(a: &str, b: &str) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(a), Ok(b)) => a == b || same_identity(&a, &b),
         _ => a == b,

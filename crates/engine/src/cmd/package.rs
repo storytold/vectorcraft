@@ -12,6 +12,8 @@ use vectorcraft_doc::{Document, LinkInfo};
 
 use serde_json::{Value, json};
 
+use crate::EngineError;
+
 use super::fileio::{ReplaceCheck, create_dir, document_path, replaced, replaces_reply, shown_link, shown_path, write_file};
 use super::links::LinkBase;
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, switch_or, text_param, unique_name};
@@ -200,7 +202,7 @@ fn check_carried_folder(name: &str, bytes: &[u8]) -> Result<()> {
 /// The fonts of the type on `pages` of the PDF, `.ai` or EPS file `name` (`bytes`, found at
 /// `path`), and on the placed documents that art holds (an EPS file whose bytes a legacy `.ai` or
 /// EPS file includes), [`MAX_NESTED_PAGES`] deep; none for other files.
-fn page_fonts(name: &str, bytes: &[u8], path: &str, pages: &PlacedPages) -> BTreeSet<super::fonts::UsedFont> {
+fn page_fonts(name: &str, bytes: &[u8], path: &str, pages: &PlacedPages) -> Result<BTreeSet<super::fonts::UsedFont>> {
     nested_page_fonts(name, bytes, path, pages, 0)
 }
 
@@ -208,13 +210,17 @@ fn page_fonts(name: &str, bytes: &[u8], path: &str, pages: &PlacedPages) -> BTre
 const MAX_NESTED_PAGES: usize = 8;
 
 /// [`page_fonts`], `depth` placed documents in.
-fn nested_page_fonts(name: &str, bytes: &[u8], path: &str, pages: &PlacedPages, depth: usize) -> BTreeSet<super::fonts::UsedFont> {
+fn nested_page_fonts(name: &str, bytes: &[u8], path: &str, pages: &PlacedPages, depth: usize) -> Result<BTreeSet<super::fonts::UsedFont>> {
     let mut fonts = BTreeSet::new();
     if super::place::document::is_pdf(name, bytes) || super::place::document::is_postscript(bytes) {
         for &(page, bounding, page_box) in pages {
             #[cfg(test)]
             PAGES_READ.with(|c| c.set(c.get() + 1));
-            let Ok(a) = super::place::document::document_art(name, bytes, Some(path), page, bounding, page_box, C) else { continue };
+            let a = match super::place::document::document_art(name, bytes, Some(path), page, bounding, page_box, C) {
+                Ok(a) => a,
+                Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
+                Err(_) => continue,
+            };
             fonts.extend(super::fonts::art_fonts(&a.doc, &a.nodes));
             if depth + 1 >= MAX_NESTED_PAGES {
                 continue;
@@ -231,25 +237,26 @@ fn nested_page_fonts(name: &str, bytes: &[u8], path: &str, pages: &PlacedPages, 
             for p in inner {
                 // Only the bytes the art keeps: its own file isn't looked for.
                 let Some(blob) = a.doc.images.get(&p.key).filter(|b| !b.is_proxy()) else { continue };
-                fonts.extend(nested_page_fonts(p.link.name(), &blob.bytes, &p.link.path, &vec![(p.page(), p.bounding, p.page_box)], depth + 1));
+                fonts.extend(nested_page_fonts(p.link.name(), &blob.bytes, &p.link.path, &vec![(p.page(), p.bounding, p.page_box)], depth + 1)?);
             }
         }
     }
-    fonts
+    Ok(fonts)
 }
 
 /// The document whose links are copied beside the placed file `name` (`bytes`), which is copied
 /// as it is: a `.ai` file's editing data ([`super::place::document::editing_data`]), or the native
 /// document an EPS or PostScript file carries, which placing it reads. `None` for other files and
 /// for data that can't be read.
-fn editing_data(name: &str, bytes: &[u8]) -> Option<Document> {
-    if let Some(doc) = super::place::document::editing_data(name, bytes) {
-        return Some(doc);
+fn editing_data(name: &str, bytes: &[u8]) -> Result<Option<Document>> {
+    let doc = crate::cancel::quiet(|| super::place::document::editing_data(name, bytes));
+    crate::cancel::check()?;
+    if doc.is_some() || !super::place::document::is_postscript(bytes) {
+        return Ok(doc);
     }
-    if !super::place::document::is_postscript(bytes) {
-        return None;
-    }
-    vectorcraft_format::load(&vectorcraft_eps::native(bytes)?).ok()
+    let doc = vectorcraft_eps::native(bytes).and_then(|data| vectorcraft_format::load(&data).ok());
+    crate::cancel::check()?;
+    Ok(doc)
 }
 
 /// Collect dependencies depth-first so nested VectorCraft files are rewritten before
@@ -362,7 +369,7 @@ impl<'a> Collector<'a> {
         if self.opts.copy_fonts && !self.opts.copy_links && !placed.is_empty() {
             for file in linked_files(doc) {
                 if let (Some(pages), Some(bytes)) = (placed.get(&file.path), &file.bytes) {
-                    placed_fonts.extend(page_fonts(&file.name, bytes, file.found_path.as_deref().unwrap_or(&file.path), pages));
+                    placed_fonts.extend(page_fonts(&file.name, bytes, file.found_path.as_deref().unwrap_or(&file.path), pages)?);
                 }
             }
         }
@@ -390,7 +397,7 @@ impl<'a> Collector<'a> {
                     if self.opts.copy_fonts
                         && let (Some(pages), Some(bytes)) = (placed.get(&file.path), &file.bytes)
                     {
-                        placed_fonts.extend(page_fonts(&file.name, bytes, found_path, pages));
+                        placed_fonts.extend(page_fonts(&file.name, bytes, found_path, pages)?);
                     }
                     local.insert(file.path.clone(), existing);
                     continue;
@@ -416,7 +423,7 @@ impl<'a> Collector<'a> {
                 let pages = placed.get(&file.path);
                 let placed_file = pages.is_some();
                 check_carried_scripts(&file.name, &bytes, found_path)?;
-                if placed_file && let Some(mut art) = editing_data(&file.name, &bytes) {
+                if placed_file && let Some(mut art) = editing_data(&file.name, &bytes)? {
                     if depth >= vectorcraft_doc::placed_document::MAX_DEPTH {
                         self.warn(&mut lines, format!("{shown}: nesting limit reached; copied unchanged without collecting its own links"));
                     } else {
@@ -425,7 +432,7 @@ impl<'a> Collector<'a> {
                 } else if self.opts.copy_fonts
                     && let Some(pages) = pages
                 {
-                    placed_fonts.extend(page_fonts(&file.name, &bytes, found_path, pages));
+                    placed_fonts.extend(page_fonts(&file.name, &bytes, found_path, pages)?);
                 }
                 if placed_file && super::place::document::is_native(&file.name, &bytes) {
                     if depth >= vectorcraft_doc::placed_document::MAX_DEPTH {
@@ -655,7 +662,7 @@ fn collect_and_write(
     let Package { o, doc_path, links_from, stem, name, root, info, doc: original, scope: _, replace_check } = package;
     let mut doc = (*original).clone();
     let doc_name = format!("{stem}.{}", vectorcraft_format::EXTENSION);
-    let base = LinkBase { doc: Some(&doc_path), relative: Some(&links_from) };
+    let base = LinkBase { doc: Some(&doc_path), relative: Some(&links_from), alternate: None };
     // After a save in another folder, links found away from their paths take the paths where they
     // were found, as a copy of the document has them.
     let found = (links_from != doc_path).then(|| {

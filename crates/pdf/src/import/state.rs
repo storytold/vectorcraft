@@ -4,6 +4,7 @@ use super::{
     LineJoin, LumaData, MaskSpec, Node, NodeId, Paint, PathEl, PatternDef, Rect, Scan, StrokeLayer, StrokeProps, TextAs, TextLine, TypeStroke,
 };
 use crate::import_fonts::FileFontGlyphs;
+use crate::import_scan::ImageScope;
 
 /// Decoded RGBA pixels, width, height and hayro's scale factors.
 pub(super) type Decoded = (Vec<u8>, u32, u32, (f32, f32));
@@ -146,6 +147,8 @@ pub(super) struct Builder<'p> {
     /// Images in a Separation space, by key: the paint of their ink, or `None` when they open in
     /// RGB (an ink that can't be told, tints that can't be read).
     pub(super) separation_paints: HashMap<u128, Option<Paint>>,
+    /// Mixed DeviceN resources declined in ordinary or unsupported drawing contexts.
+    pub(super) mixed_raster_declines: HashSet<(u128, bool)>,
     /// The fill overprint (`/op`) and overprint mode (`/OPM`) the interpreter reported last. It
     /// reports them before each image it draws, and an image paints with the fill's overprint.
     pub(super) fill_overprint: (bool, u8),
@@ -191,8 +194,6 @@ pub(super) struct Builder<'p> {
     pub(super) function_budget: FunctionBudget,
     /// What is left of the import's objects ([`super::entry::max_objects`]).
     pub(super) objects_left: usize,
-    /// Swatch names in use.
-    pub(super) taken: Vec<String>,
     /// The page as walked by [`scan_page`], and how far the interpreter is through it.
     pub(super) scan: Scan<'p>,
     pub(super) tag_at: usize,
@@ -208,6 +209,8 @@ pub(super) struct Builder<'p> {
     /// at or around it (kept per level, so art drawn deep in sequences finds its group at once).
     pub(super) marked: Vec<(Option<usize>, Option<usize>)>,
     pub(super) nested: u32,
+    /// The active resource scope for diagnostics while importing nested artwork.
+    pub(super) image_scope: Option<ImageScope>,
     /// Reading an alpha soft mask's art: images are read white with their own alpha, so the
     /// mask's luminance is their alpha, as whitened vector art's is (cairo, and so Inkscape,
     /// rasterizes masks into such images).
@@ -356,7 +359,7 @@ pub(super) fn stroke_outline(path: &BezPath, transform: Affine, p: &StrokeProps)
     }
     // To a hundredth of a point in the document, within reason at extreme scales.
     let tolerance = (0.01 / scale).clamp(1e-4, 1.0);
-    let mut out = kurbo::stroke(path.iter(), &style, &kurbo::StrokeOpts::default(), tolerance);
+    let mut out = vectorcraft_effects::stroke::expand(path, &style, tolerance);
     out.apply_affine(transform);
     (!out.elements().is_empty()).then_some(out)
 }

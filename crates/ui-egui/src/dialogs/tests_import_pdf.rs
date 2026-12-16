@@ -132,6 +132,29 @@ fn confirming_a_desktop_pdf_import_queues_the_read_and_closes_the_dialog() {
     });
 }
 
+/// On the web with `hostSaveInPlace` on, a PDF the page sent that waits for its pages, while a file
+/// of the same name opens and takes that name, opens untitled once confirmed.
+#[test]
+fn a_page_pdf_confirmed_after_its_name_was_taken_opens_untitled() {
+    let mut app = app();
+    let page = crate::services::Inbox::default();
+    app.services.page_inbox = Some(page.clone());
+    app.services.download = Some(Box::new(|_: &str, _: &[u8]| Ok(())));
+    app.run("prefs.set", json!({"key": "hostSaveInPlace", "value": true})).unwrap();
+    let documents = app.session.documents().len();
+    page.lock().unwrap().push(("one/three.pdf".into(), three_pages()));
+    app.drain_inbox();
+    assert_eq!(field(&app, "path"), "three.pdf", "the waiting import has the name");
+    page.lock().unwrap().push(("two/three.pdf".into(), pdf(&[PdfPage::new(80.0, 40.0, "")], None)));
+    app.drain_inbox();
+    assert_eq!(app.session.documents().len(), documents + 1);
+    assert_eq!(app.session.active().unwrap().path.as_deref(), Some("three.pdf"), "the one-page file opens at once");
+    confirm(&mut app).unwrap();
+    assert_eq!(app.session.documents().len(), documents + 2);
+    assert_eq!(app.session.active().unwrap().path, None, "the confirmed import opens untitled");
+    assert_eq!(app.session.documents().iter().filter(|st| st.path.as_deref() == Some("three.pdf")).count(), 1);
+}
+
 #[test]
 fn files_picked_together_keep_background_visibility_through_pdf_confirmation() {
     crate::opening::tests::with_threads(|| {
@@ -258,6 +281,17 @@ fn picking_all_or_a_range_sets_the_links_default() {
     // A file given without its path can't link its pages: the box stays clear.
     io::open_bytes(&mut app, "three.pdf", &three_pages(), None).unwrap();
     assert!(!on(&app));
+}
+
+/// On the web a PDF's pages don't open linked even with a file name, since the browser can't read
+/// the file again: All Pages leaves Import PDF Pages as Links clear.
+#[test]
+fn a_pdf_opened_on_the_web_does_not_link_its_pages() {
+    let services = crate::Services { download: Some(Box::new(|_: &str, _: &[u8]| Ok(()))), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    io::open_bytes(&mut app, "three.pdf", &three_pages(), Some("three.pdf".into())).unwrap();
+    assert!(is_open(&app));
+    assert_eq!((field(&app, "__linkable"), field(&app, "linksOn")), (json!(false), json!(false)));
 }
 
 #[test]
@@ -548,7 +582,7 @@ fn opened(app: &mut VectorcraftApp) {
     app.ui.pending_fonts.clear();
 }
 
-/// The Text choice starts from the PDF Text preference (Editable by default), Outlines opens the
+/// The Text choice starts from the Import PDF Text As preference (Editable by default), Outlines opens the
 /// pages' text as outlines, and OK keeps the choice for the next PDF. Outlines clears and dims
 /// Import PDF pages as links (`linkPages` refuses it).
 #[test]
@@ -578,7 +612,7 @@ fn the_text_choice_opens_text_as_outlines_and_is_kept() {
 }
 
 /// Off the UI thread, OK keeps the Text choice once the file has been read and opens. A read that fails is
-/// reported, and the PDF Text preference stays as it was.
+/// reported, and the Import PDF Text As preference stays as it was.
 #[test]
 fn a_background_open_keeps_the_text_choice_only_once_the_file_opens() {
     crate::opening::tests::with_threads(|| {
@@ -731,7 +765,7 @@ fn pdf_profile_completion(background: bool, queued: bool, outcome: &str) {
     }
 }
 
-/// A PDF that opens without the dialog (one page) takes the PDF Text preference, unless the open
+/// A PDF that opens without the dialog (one page) takes the Import PDF Text As preference, unless the open
 /// gives `textAs`; a `.ai` file opens as it says.
 #[test]
 fn a_pdf_opened_without_the_dialog_takes_the_pdf_text_preference() {
@@ -811,7 +845,7 @@ fn the_text_choice_applies_to_embedded_places_only() {
     assert_eq!(type_objects(&app), before, "placed as outlines");
 }
 
-/// `file.place` run as a command (MCP, scripts) without the dialog takes the PDF Text preference for
+/// `file.place` run as a command (MCP, scripts) without the dialog takes the Import PDF Text As preference for
 /// an embedded PDF with no `textAs`, as a place by the user does; a `textAs` given and a linked
 /// place keep their own text.
 #[test]
@@ -852,7 +886,7 @@ fn file_place_without_the_dialog_takes_the_pdf_text_preference() {
 }
 
 /// PDF bytes placed without a `name`, or under another extension, are a PDF by their content, as
-/// `file.place` reads them, and take the PDF Text preference; under a `.ai` name they are placed as
+/// `file.place` reads them, and take the Import PDF Text As preference; under a `.ai` name they are placed as
 /// the file says.
 #[test]
 fn pdf_bytes_without_a_pdf_name_take_the_pdf_text_preference() {
@@ -886,8 +920,8 @@ fn an_empty_password_asks_for_the_password_of_an_encrypted_pdf() {
     assert!((b.width() - 120.0).abs() < 0.01, "placed once unlocked: {}", b.width());
 }
 
-/// `file.place` reads an empty or null `password` as none: a place from a path with Link on stays
-/// linked with the PDF Text preference at Outlines, and only a password that is given embeds it.
+/// `file.place` reads an empty or omitted `password` as none: a place from a path with Link on stays
+/// linked with the Import PDF Text As preference at Outlines, and only a password that is given embeds it.
 #[test]
 fn an_empty_password_keeps_a_place_linked() {
     let mut app = app();
@@ -899,8 +933,14 @@ fn an_empty_password_keeps_a_place_linked() {
     let mut p = json!({"path": path, "password": ""});
     import_pdf::place_with_preferred_text_as(&app, &mut p);
     assert_eq!(p, json!({"path": path, "password": "", "textAsDefault": "outlines"}));
+    let error = crate::place::run_for_user(&mut app, &json!({"path": path, "password": null})).unwrap_err();
+    assert!(error.contains("password"), "{error}");
     for password in [json!(""), json!(null)] {
-        crate::place::run_for_user(&mut app, &json!({"path": path, "password": password})).unwrap();
+        let mut params = json!({"path": path});
+        if !password.is_null() {
+            params["password"] = password.clone();
+        }
+        crate::place::run_for_user(&mut app, &params).unwrap();
         opened(&mut app);
         let st = app.session.active().unwrap();
         let placed = st.doc.node(st.selection.objects[0]).unwrap();
@@ -909,7 +949,7 @@ fn an_empty_password_keeps_a_place_linked() {
 }
 
 /// A PDF saved with an editor's copy of its art opens and is placed as its params say, as a `.ai`
-/// file is: the PDF Text preference would open it from its PDF content instead. The Import PDF
+/// file is: the Import PDF Text As preference would open it from its PDF content instead. The Import PDF
 /// dialog starts it from Editable, also once an encrypted one is unlocked, and keeps no choice for
 /// it in the preference.
 #[test]
@@ -952,7 +992,7 @@ fn a_pdf_with_an_editors_copy_of_its_art_does_not_take_the_pdf_text_preference()
     assert_eq!((field(&app, "__locked"), field(&app, "textAs")), (json!(false), json!("outlines")));
 }
 
-/// A `textAsDefault` the params give is sent as it is: the PDF Text preference does not replace
+/// A `textAsDefault` the params give is sent as it is: the Import PDF Text As preference does not replace
 /// it, and one that isn't a choice reaches the command, which refuses it.
 #[test]
 fn a_text_as_default_given_is_not_replaced_by_the_preference() {

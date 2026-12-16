@@ -178,6 +178,122 @@ fn isolate(s: &mut Session, iso: Option<NodeId>) {
     }
 }
 
+#[test]
+fn reselect_reuses_the_active_appearance_row() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 800, "height": 600}));
+    let reference = rect(&mut s, 10.0, 10.0, "#ff0000");
+    let same_fill = rect(&mut s, 30.0, 10.0, "#ff0000");
+    let other_fill = rect(&mut s, 50.0, 10.0, "#0000ff");
+    sel(&mut s, &[reference]);
+    run(&mut s, "effect.apply", json!({"effect": "distort.roughen"}));
+    run(&mut s, "appearance.setActiveItem", json!({"index": 0}));
+    let expected = vec![reference, same_fill];
+    run(&mut s, "select.same.appearanceAttribute", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, expected, "Select Same uses the active fill");
+
+    for _ in 0..2 {
+        run(&mut s, "select.none", json!({}));
+        run(&mut s, "select.reselect", json!({}));
+        assert_eq!(s.doc().unwrap().selection.objects, expected, "Reselect must use the original Appearance row");
+    }
+
+    sel(&mut s, &[other_fill]);
+    run(&mut s, "select.reselect", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, [other_fill], "an existing selection is the current reference");
+}
+
+/// Red fill below a black stroke on the reference; the rows of `reversed` are the other way round.
+fn red_and_blue_with_strokes(s: &mut Session) -> (NodeId, NodeId, NodeId) {
+    run(s, "file.new", json!({"width": 800, "height": 600}));
+    let reference = rect(s, 10.0, 10.0, "#ff0000");
+    let reversed = rect(s, 30.0, 10.0, "#ff0000");
+    let blue = rect(s, 50.0, 10.0, "#0000ff");
+    let rows = |s: &Session, id: NodeId| s.doc().unwrap().doc.node(id).unwrap().appearance.items.iter().map(|i| i.is_fill()).collect::<Vec<_>>();
+    assert_eq!(rows(s, reference), [true, false], "a rectangle paints its fill below its stroke");
+    assert_eq!(rows(s, blue), [true, false]);
+    run(s, "appearance.moveItem", json!({"ids": [reversed.0], "from": 0, "to": 1}));
+    assert_eq!(rows(s, reversed), [false, true]);
+    (reference, reversed, blue)
+}
+
+#[test]
+fn reselect_drops_the_saved_row_when_the_reference_object_changes() {
+    let mut s = Session::new();
+    let (reference, reversed, _) = red_and_blue_with_strokes(&mut s);
+    sel(&mut s, &[reference, reversed]);
+    run(&mut s, "appearance.setActiveItem", json!({"index": 0}));
+    run(&mut s, "select.same.appearanceAttribute", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, [reference, reversed], "both have the red fill");
+
+    sel(&mut s, &[reference]);
+    run(&mut s, "object.hide", json!({}));
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "select.reselect", json!({}));
+    // The hidden reference is passed over, so the other object's row 0, its stroke, must not be used.
+    assert_eq!(s.doc().unwrap().selection.objects, [reversed], "Reselect falls back to the new reference's fill");
+}
+
+#[test]
+fn reselect_follows_the_saved_row_when_the_stack_is_reordered() {
+    let mut s = Session::new();
+    let (reference, reversed, blue) = red_and_blue_with_strokes(&mut s);
+    sel(&mut s, &[reference]);
+    run(&mut s, "appearance.setActiveItem", json!({"index": 1}));
+    run(&mut s, "select.same.appearanceAttribute", json!({}));
+    let stroked = vec![reference, reversed, blue];
+    assert_eq!(s.doc().unwrap().selection.objects, stroked, "the black stroke");
+
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "appearance.moveItem", json!({"ids": [reference.0], "from": 1, "to": 0}));
+    run(&mut s, "select.reselect", json!({}));
+    // Without the row, Select Same would fall back to the red fill.
+    assert_eq!(s.doc().unwrap().selection.objects, stroked, "Reselect still matches the stroke at its new place");
+}
+
+#[test]
+fn reselect_keeps_a_saved_row_edited_in_place() {
+    let mut s = Session::new();
+    let (reference, ..) = red_and_blue_with_strokes(&mut s);
+    sel(&mut s, &[reference]);
+    run(&mut s, "appearance.setActiveItem", json!({"index": 1}));
+    run(&mut s, "select.same.appearanceAttribute", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects.len(), 3, "every object has the black stroke");
+
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "stroke.set", json!({"ids": [reference.0], "weight": 5}));
+    run(&mut s, "select.reselect", json!({}));
+    // The edited stroke is still the row; without it Select Same would fall back to the red fill.
+    assert_eq!(s.doc().unwrap().selection.objects, [reference], "Reselect matches the edited stroke");
+}
+
+#[test]
+fn reselect_source_restores_a_type_path_and_a_targeted_layer() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 800, "height": 600}));
+    let frame = id(&run(&mut s, "text.create", json!({"x": 20, "y": 20, "size": 12, "area": {"width": 160, "height": 120}, "text": "Hi"})));
+    run(&mut s, "select.typePath", json!({"ids": [frame.0]}));
+    run(&mut s, "select.color", json!({"fill": "#ff0000"}));
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "select.reselect", json!({}));
+    let from_path = s.doc().unwrap().last_selection_cmd.as_ref().unwrap();
+    assert_eq!(from_path.objects, [frame]);
+    assert!(from_path.type_paths);
+
+    let layer = id(&run(&mut s, "layer.new", json!({"top": true})));
+    run(&mut s, "layer.target", json!({"id": layer.0}));
+    assert!(s.doc().unwrap().selection.objects.is_empty(), "the targeted layer has no art");
+    run(&mut s, "select.color", json!({"fill": "#ff0000"}));
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "select.reselect", json!({}));
+    assert_eq!(s.doc().unwrap().last_selection_cmd.as_ref().unwrap().target, Some(layer));
+
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "layer.setProps", json!({"id": layer.0, "locked": true}));
+    run(&mut s, "select.reselect", json!({}));
+    assert_eq!(s.doc().unwrap().last_selection_cmd.as_ref().unwrap().target, None);
+}
+
 /// The walk visits the objects it visited before, in the same order and with the same objects left
 /// out, and hands each the node that `Document::parent_of` names for it.
 #[test]
@@ -244,15 +360,24 @@ fn select_same_takes_the_objects_it_took_when_it_looked_up_parents() {
                     assert!(s.execute(cmd, &json!({})).is_err(), "{cmd} from {from:?} isolating {iso:?}");
                     continue;
                 };
-                let refn = refn.clone();
-                let expected = same_by_id(&st.doc, st.isolation, &refn, members, live_paint, eq);
-                assert_eq!(same_now(&st.doc, st.isolation, &refn, members, live_paint, eq), expected, "{cmd} from {from:?} isolating {iso:?}");
+                // These commands used the compound as their reference when its member was
+                // selected outside compound-path isolation.
+                let refn = st
+                    .doc
+                    .parent_of(refn.id)
+                    .filter(|_| !members)
+                    .and_then(|id| st.doc.node(id))
+                    .filter(|n| matches!(n.kind, NodeKind::Compound { .. }))
+                    .unwrap_or(refn);
+                let expected = same_by_id(&st.doc, st.isolation, refn, members, live_paint, eq);
+                assert_eq!(same_now(&st.doc, st.isolation, refn, members, live_paint, eq), expected, "{cmd} from {from:?} isolating {iso:?}");
                 let before = st.selection.objects.clone();
                 let reply = run(&mut s, cmd, json!({}));
                 let st = s.doc().unwrap();
                 assert_eq!(st.selection.objects, expected, "{cmd} from {from:?} isolating {iso:?}");
                 assert_eq!(reply, json!({"count": expected.len()}));
-                assert_eq!(st.last_selection_cmd, Some((cmd.to_string(), json!({}), before)));
+                let recorded = st.last_selection_cmd.as_ref().unwrap();
+                assert_eq!((recorded.command.as_str(), &recorded.params, &recorded.objects), (cmd, &json!({}), &before));
                 checked += 1;
             }
         }
@@ -265,7 +390,7 @@ fn select_same_takes_the_objects_it_took_when_it_looked_up_parents() {
             let st = s.doc().unwrap();
             assert_eq!(st.selection.objects, expected, "select.color {hex} isolating {iso:?}");
             assert_eq!(reply, json!({"count": expected.len()}));
-            assert_eq!(st.last_selection_cmd.as_ref().map(|(c, p, _)| (c.as_str(), p)), Some(("select.color", &p)));
+            assert_eq!(st.last_selection_cmd.as_ref().map(|last| (last.command.as_str(), &last.params)), Some(("select.color", &p)));
         }
     }
     // Most of the references can be selected in some scope.

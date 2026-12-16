@@ -121,16 +121,20 @@ type Look = Vec<usize>;
 /// A document (uid) at one revision.
 type Revision = (u64, u64);
 
+/// The key of an asset thumbnail: its objects' look, the size, a CMYK document, the color settings
+/// and the stroke trimming generation.
+type ThumbKey = (Look, u32, bool, u64, u64);
+
 /// Asset `a` of `doc` (document uid and revision `revision`) fitted into `r` on white. Rendered once
 /// per size and look of its objects (an edited object is a new allocation, so its address is a free change
 /// detector, as in the Layers panel) and of the document's color mode (a CMYK document's objects
-/// are drawn through ink planes), and the active color settings and profile generation.
+/// are drawn through ink planes), the active color settings and profile generation, and stroke trimming.
 pub(crate) fn paint_thumb(painter: &egui::Painter, revision: Revision, doc: &Document, a: &ExportAsset, r: Rect) {
     thread_local! {
         static RENDERER: RefCell<vectorcraft_render::Renderer> = RefCell::new(vectorcraft_render::Renderer::new());
         /// The addresses of each asset's objects in one document revision (no tree walks per frame).
         static KEYS: RefCell<(Revision, HashMap<u64, Look>)> = RefCell::new(Default::default());
-        static CACHE: crate::graphics::TexCache<HashMap<(Look, u32, bool, u64), egui::TextureHandle>> = crate::graphics::TexCache::default();
+        static CACHE: crate::graphics::TexCache<HashMap<ThumbKey, egui::TextureHandle>> = crate::graphics::TexCache::default();
     }
     painter.rect_filled(r, 0.0, Color32::WHITE);
     if !painter.clip_rect().intersects(r) {
@@ -145,7 +149,7 @@ pub(crate) fn paint_thumb(painter: &egui::Painter, revision: Revision, doc: &Doc
         k.1.entry(a.id).or_insert_with(|| ids().iter().filter_map(|id| doc.node(*id)).map(|n| std::ptr::from_ref(n) as usize).collect()).clone()
     });
     let px = (r.width() * painter.ctx().pixels_per_point()).round().max(8.0) as u32;
-    let key = (nodes, px, doc.color_mode == ColorMode::Cmyk, super::color_key());
+    let key = (nodes, px, doc.color_mode == ColorMode::Cmyk, super::color_key(), vectorcraft_render::effects::stroke::trim_generation());
     let tex = CACHE.with(|c| c.borrow().get(&key).cloned()).or_else(|| {
         let art: Vec<&Node> = ids().iter().filter_map(|id| doc.node(*id)).collect();
         let color = RENDERER.with(|rr| thumb_image(&mut rr.borrow_mut(), doc, &art, px))?;
@@ -253,6 +257,18 @@ pub(crate) fn collect(app: &mut VectorcraftApp, ids: Option<&[u64]>, single: boo
     }
 }
 
+/// `ui.collectForExport`: collects art as assets with `assets.add` (params `p`: its `ids` and `multiple`), then shows
+/// the Asset Export panel with those assets selected, also when they were assets already (`added: 0`, no undo
+/// step). A `multiple` other than true, false or null (null: as omitted) is refused before anything runs, and when
+/// `assets.add` refuses the call the panel is left as it was. Returns `assets.add`'s answer.
+pub(crate) fn collect_and_show(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    crate::menus::run::opt_bool(p, "multiple")?;
+    let answer = app.run("assets.add", p.clone())?;
+    crate::panel_docking::reveal_panel(app, ID)?;
+    select(app, assets_of(&answer));
+    Ok(answer)
+}
+
 /// Does the export of 3D asset `asset` draw a texture for the graphics mapped onto its faces
 /// ([`vectorcraft_engine::cmd::fileio::draws_textures`])? Only objects whose 3D effects map graphics
 /// are built to find out.
@@ -264,24 +280,23 @@ fn writes_textures(doc: &vectorcraft_doc::Document, asset: &ExportAsset) -> bool
             .is_ok_and(|parts| vectorcraft_engine::cmd::fileio::draws_textures(doc, &parts))
 }
 
-/// Export assets `ids` (`files_each`: the files one asset makes) into a picked folder (without a
-/// folder picker: the last folder Export for Screens used, else the Desktop); the web downloads
-/// them, several as one zip.
-pub(crate) fn export(app: &mut VectorcraftApp, ids: Vec<u64>, files_each: usize) {
+/// Export assets `ids` into a picked folder (without a folder picker: the last folder Export for
+/// Screens used, else the Desktop); the web downloads them, several as one zip.
+pub(crate) fn export(app: &mut VectorcraftApp, ids: Vec<u64>) {
     if io::is_web(app) || !file_asks::can(app, PickKind::Folder) {
-        return export_now(app, ids, files_each, None);
+        return export_now(app, ids, None);
     }
     // The folder is picked off the UI thread; a cancelled pick drops the export.
     file_asks::ask(app, PickRequest::folder("export"), Owner::Document, move |app, picked| {
         if let Some(path) = picked.first_path() {
-            export_now(app, ids, files_each, Some(path.to_string_lossy().into_owned()));
+            export_now(app, ids, Some(path.to_string_lossy().into_owned()));
         }
         Ok(Value::Null)
     });
 }
 
 /// Writes assets `ids` into `folder`, else the remembered folder or the Desktop (the web needs none).
-fn export_now(app: &mut VectorcraftApp, ids: Vec<u64>, files_each: usize, folder: Option<String>) {
+fn export_now(app: &mut VectorcraftApp, ids: Vec<u64>, folder: Option<String>) {
     // 3D assets are written as mesh files (`assets.export3D`), the others as pictures.
     let web = io::is_web(app);
     let Some(st) = app.session.active() else { return };
@@ -321,7 +336,9 @@ fn export_now(app: &mut VectorcraftApp, ids: Vec<u64>, files_each: usize, folder
         p["settings"] = given.remove("settings").unwrap_or_default();
     }
     if web {
-        p["zip"] = json!(ids.len() * files_each > 1);
+        // The files the export names: rows that make the same file write it once.
+        let files = vectorcraft_engine::cmd::asset_export_file_names(&app.session, &p).map_or(0, |files| files.len());
+        p["zip"] = json!(files > 1);
     } else {
         let saved = app.session.active().map(|st| st.doc.export_settings.clone()).unwrap_or_default();
         let remembered = || saved.get("folder").and_then(Value::as_str).filter(|f| !f.is_empty()).map(str::to_string);
@@ -456,17 +473,16 @@ fn text_of(fields: &Map<String, Value>, key: &str) -> String {
     fields.get(key).and_then(Value::as_str).unwrap_or_default().to_string()
 }
 
-/// The document's shared export format rows. Returns the change asked for and how many files one asset makes.
-fn settings(ui: &mut Ui, st: &DocState) -> (Option<Settings>, usize) {
+/// The document's shared export format rows. Returns the change asked for.
+fn settings(ui: &mut Ui, st: &DocState) -> Option<Settings> {
     let (rows, preset) = screen_saved_rows(&st.doc.export_settings);
     let preset = preset.unwrap_or_default().to_string();
-    let n = rows.len();
     let mut fields =
         Map::from_iter([("formats".to_string(), json!(&rows)), ("preset".to_string(), json!(preset)), ("__settings".to_string(), json!(""))]);
     screen_formats::rows(ui, &mut fields, None);
     let (shown, picked) = (text_of(&fields, "__settings"), text_of(&fields, "preset"));
     let formats = fields.remove("formats").unwrap_or(Value::Null);
-    let change = if !shown.is_empty() {
+    if !shown.is_empty() {
         Some(Settings::Format(shown))
     } else if picked != preset && !picked.is_empty() {
         Some(Settings::Set(json!({ "preset": picked, "subfolders": true })))
@@ -475,8 +491,7 @@ fn settings(ui: &mut Ui, st: &DocState) -> (Option<Settings>, usize) {
         Some(Settings::Set(keep_subfolders(&st.doc.export_settings, json!({ "formats": formats, "preset": "" }))))
     } else {
         None
-    };
-    (change, n)
+    }
 }
 
 /// The Save As Preset row while a name is being typed (`saving`): the pick it made, if any. The row
@@ -499,7 +514,6 @@ struct Seen {
     renames: Vec<(u64, String)>,
     dropped: Option<(Vec<u64>, bool)>,
     change: Option<Settings>,
-    files_each: usize,
     format_3d: Option<(Vec<u64>, &'static str)>,
     save: Option<PresetPick>,
     tile: Option<TileAct>,
@@ -586,8 +600,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             ui,
             |ui, _| {
                 crate::panels::section(tl!("Export Settings")).show(ui, |ui, _| {
-                    let (change, files_each) = settings(ui, st);
-                    (seen.change, seen.files_each) = (change, files_each);
+                    seen.change = settings(ui, st);
                     seen.format_3d = format_3d(ui, st, &sel_or_all(&shown_sel, &all));
                 });
             },
@@ -685,7 +698,6 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     {
         seen.tile = tile_menu(ui, opener, a, &sel, has_art);
     }
-    let files_each = seen.files_each;
     // Act on what the panel saw (the document is no longer borrowed).
     for (id, name) in seen.renames {
         run_command(app, "assets.rename", json!({ "asset": id, "name": name }));
@@ -715,10 +727,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         open_export_for_screens_assets(app, Some(&sel_or_all(&sel, &all)));
     }
     if export_clicked {
-        export(app, sel_or_all(&sel, &all), files_each);
+        export(app, sel_or_all(&sel, &all));
     }
     match seen.tile {
-        Some(TileAct::Export(targets)) => export(app, targets, files_each),
+        Some(TileAct::Export(targets)) => export(app, targets),
         Some(TileAct::Remove(targets)) => remove_selected(app, &targets),
         Some(TileAct::Rename(id)) => request_rename(&ctx, grid_id, &id),
         Some(TileAct::SelectArtwork(ids)) => {

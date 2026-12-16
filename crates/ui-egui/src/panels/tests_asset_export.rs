@@ -254,6 +254,21 @@ fn the_rows_are_the_shared_export_settings() {
     assert_eq!(log[0].0, "Untitled-1.zip");
 }
 
+/// Two identical rows write one file of an asset: the web downloads it as itself, not as a ZIP.
+#[test]
+fn identical_rows_download_one_asset_as_itself() {
+    let (mut app, log, [a, _]) = app(true);
+    app.run("assets.add", json!({"ids": [a]})).unwrap();
+    let row = json!({"format": "png", "scale": "1x", "suffix": ""});
+    app.run("assets.settings.set", json!({"formats": [row.clone(), row], "subfolders": false})).unwrap();
+    let mut p = panel(app);
+    p.click("Export");
+    let log = log.borrow();
+    let downloads: Vec<&str> = log.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(downloads.len(), 1, "{downloads:?}");
+    assert!(downloads[0].ends_with(".png"), "{downloads:?}");
+}
+
 /// The panel menu applies and saves presets, and lists presets imported while it is open.
 #[test]
 fn the_preset_menu_applies_saves_and_lists_presets() {
@@ -929,7 +944,7 @@ fn export_asks_before_replacing_files_that_are_there() {
         if there.len() > 1 {
             std::fs::write(&mesh, b"other mesh").unwrap();
         }
-        super::asset_export::export(&mut app, ids.clone(), 1);
+        super::asset_export::export(&mut app, ids.clone());
         picker.answer(&[&folder]);
         let ctx = app.ui_ctx.clone().unwrap();
         crate::tests::picks::poll(&mut app, &ctx);
@@ -965,7 +980,7 @@ fn joint_exports_reject_overlapping_paths_before_writing() {
         app.run("assets.add", json!({"ids": [b], "name": picture_name})).unwrap();
         app.run("assets.settings.set", json!({"subfolders": subfolders})).unwrap();
         let ids = asset_ids(&mut app);
-        super::asset_export::export(&mut app, ids, 1);
+        super::asset_export::export(&mut app, ids);
         picker.answer(&[&folder]);
         let ctx = app.ui_ctx.clone().unwrap();
         crate::tests::picks::poll(&mut app, &ctx);
@@ -1002,7 +1017,7 @@ fn joint_exports_reject_aliased_destinations_before_writing() {
         app.run("assets.add", json!({"ids": [b], "name": picture_name})).unwrap();
         app.run("assets.settings.set", json!({"subfolders": subfolders, "formats": [{"format": "png", "folder": alias}]})).unwrap();
         let ids = asset_ids(&mut app);
-        super::asset_export::export(&mut app, ids, 1);
+        super::asset_export::export(&mut app, ids);
         picker.answer(&[&folder]);
         let ctx = app.ui_ctx.clone().unwrap();
         crate::tests::picks::poll(&mut app, &ctx);
@@ -1051,7 +1066,7 @@ fn joint_exports_recheck_late_mesh_collisions_and_stop_on_failure() {
         let picture = dir.join("1x/Flat.png");
         let mesh = dir.join("Box.usda");
         std::fs::write(&picture, b"old picture").unwrap();
-        super::asset_export::export(&mut app, ids, 1);
+        super::asset_export::export(&mut app, ids);
         picker.answer(&[&folder]);
         let ctx = app.ui_ctx.clone().unwrap();
         crate::tests::picks::poll(&mut app, &ctx);
@@ -1443,7 +1458,7 @@ fn joint_exports_check_late_pictures_before_writing_the_mesh() {
         app.run("select.set", json!({"ids": [b]})).unwrap();
         app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
         let ids = asset_ids(&mut app);
-        super::asset_export::export(&mut app, ids, 1);
+        super::asset_export::export(&mut app, ids);
         picker.answer(&[&folder]);
         let ctx = app.ui_ctx.clone().unwrap();
         crate::tests::picks::poll(&mut app, &ctx);
@@ -1497,7 +1512,7 @@ fn joint_exports_resume_only_unwritten_files_after_a_commit_collision() {
         app.run("assets.add", json!({"ids": [b], "name": "Flat"})).unwrap();
         let ids = asset_ids(&mut app);
         let before = app.session.journal.len();
-        super::asset_export::export(&mut app, ids, 1);
+        super::asset_export::export(&mut app, ids);
         picker.answer(&[&folder]);
         let ctx = app.ui_ctx.clone().unwrap();
         crate::tests::picks::poll(&mut app, &ctx);
@@ -1555,7 +1570,7 @@ fn joint_exports_recheck_aliases_created_during_preparation() {
         app.run("assets.add", json!({"ids": [b], "name": "Box-texture-1"})).unwrap();
         app.run("assets.settings.set", json!({"subfolders": true})).unwrap();
         let ids = asset_ids(&mut app);
-        super::asset_export::export(&mut app, ids, 1);
+        super::asset_export::export(&mut app, ids);
         picker.answer(&[&folder]);
         let ctx = app.ui_ctx.clone().unwrap();
         crate::tests::picks::poll(&mut app, &ctx);

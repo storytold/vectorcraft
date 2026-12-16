@@ -665,6 +665,33 @@ fn an_english_package_status_is_translated_after_a_language_switch() {
     }
 }
 
+#[test]
+fn swedish_package_status_keeps_a_folder_name_ending_in_an_error_phrase() {
+    let lang = crate::i18n::Lang::from_code("sv").expect("Swedish is bundled");
+    let font = "Cannot edit page item Regular";
+    let status = package::package_status(1, None, &format!("(fonts not copied: {font})"));
+    let shown = crate::i18n::message(lang, &status);
+    let expected = crate::i18n::message(lang, "fonts not copied: Mono").replace("Mono", font);
+    assert!(shown.contains(&format!("({expected})")), "{shown}");
+
+    for folder in ["/out/card not found", "/out/card is not available", "/out/sample file(s) in draft"] {
+        let status = package::package_status(1, Some(folder), "");
+        let shown = crate::i18n::message(lang, &status);
+        assert_ne!(shown, status);
+        assert!(shown.contains(folder), "{shown}");
+
+        let export_status = format!("Exported 1 file to {folder}");
+        let shown = crate::i18n::message(lang, &export_status);
+        assert_ne!(shown, export_status);
+        assert!(shown.contains(folder), "{shown}");
+
+        let export_status = format!("Exported {folder}");
+        let shown = crate::i18n::message(lang, &export_status);
+        assert_ne!(shown, export_status);
+        assert!(shown.contains(folder), "{shown}");
+    }
+}
+
 /// A file the writer refuses is named once in the status bar: a refusal from the automation-root
 /// check already names the path, and an error without it gets the path in front.
 #[test]

@@ -175,7 +175,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release Guides",
             ["View", "Guides"],
             Some("Cmd+Alt+5"),
-            "{index?: a ruler guide's index, ids?: [guide path id…]} turn guides into paths: index releases that ruler guide and ids release those guide paths (and the guide paths inside them); otherwise the selected guide paths and ruler guides are released, and with no guide selected every guide path is released; a ruler guide becomes a straight path with no fill or stroke, across its artboard or, for a canvas guide, across the bounds of all the artboards; index and ids need guides unlocked; one undo step, the released paths selected → {count}",
+            "{index?: a ruler guide's index, ids?: [guide path id…]} turn guides into paths: index releases that ruler guide and ids release those guide paths (and the guide paths inside them); otherwise the selected guide paths and ruler guides are released, and with no guide selected every guide path is released; a ruler guide becomes a straight path with no fill or stroke, across its artboard or, for a canvas guide, across the bounds of all the artboards; an angled artboard guide that misses its artboard or touches only one of its corners stays a ruler guide, counted in skipped, and an error says so when nothing else is released; index and ids need guides unlocked; one undo step, the released paths selected → {count, skipped}",
             has_doc,
             release_guides
         ),
@@ -202,7 +202,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Guide",
             [],
             None,
-            "{vertical: bool, pos: pt (x for vertical, y for horizontal), artboard?: index (0-based whole number; an artboard guide: it runs across that artboard only and moves, is copied and is deleted with it; default, or null, a canvas guide, across the whole canvas), layer?: id (the layer it is on, shown, hidden, locked and deleted with it; default the current layer)} → {index}",
+            "{vertical: bool, pos: pt (x for vertical, y for horizontal), artboard?: index (0-based whole number; an artboard guide: it runs across that artboard only and moves, is copied and is deleted with it; default: a canvas guide, across the whole canvas), layer?: id (the layer it is on, shown, hidden, locked and deleted with it; default the current layer)} → {index}",
             has_doc,
             guide_add
         ),
@@ -211,7 +211,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Guides",
             [],
             None,
-            "{} → [{index, id (its node, which `layer.setProps` hides or locks on its own), vertical, pos, selected, artboard?: index (an artboard guide's), layer?: id (the layer it is on), hidden, locked (its own visibility and lock), shown, editable (it and its layer shown and unlocked)}…] the ruler guides",
+            "{} → [{index, id (its node, which `layer.setProps` hides or locks on its own), vertical, pos, angle?: deg (an angled guide's, counter-clockwise from horizontal; its pos is its line's distance from the page origin, measured square to the line), selected, artboard?: index (an artboard guide's), layer?: id (the layer it is on), hidden, locked (its own visibility and lock), shown, editable (it and its layer shown and unlocked)}…] the ruler guides",
             has_doc,
             guide_list
         ),
@@ -238,7 +238,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Guide",
             [],
             None,
-            "{index, pos: pt} | {dx?, dy?: pt, copy?: bool, interpolate?: bool (with art selected too: as object.move's)} put ruler guide `index` at `pos`, or move the selected guides (vertical ones by dx, horizontal ones by dy); copy leaves them and selects the moved copies",
+            "{index, pos: pt} | {dx?, dy?: pt, copy?: bool, interpolate?: bool (with art selected too: as object.move's)} put ruler guide `index` at `pos`, or move the selected guides (vertical ones by dx, horizontal ones by dy, angled ones by the part of the move square to their line); copy leaves them and selects the moved copies",
             guides_unlocked,
             guide_move
         ),
@@ -343,11 +343,8 @@ fn candidates(s: &Session, f: impl Fn(&Node) -> bool) -> Result<Vec<NodeId>> {
 }
 
 fn finish_same(s: &mut Session, cmd: &str, ids: Vec<NodeId>) -> Result<Value> {
-    let from = s.doc()?.selection.objects.clone();
-    s.select(|_, sel| sel.set(ids))?;
-    let st = s.doc_mut()?;
-    st.last_selection_cmd = Some((cmd.to_string(), json!({}), from));
-    Ok(json!({ "count": st.selection.objects.len() }))
+    super::select::select_and_remember(s, cmd, &json!({}), ids)?;
+    Ok(json!({ "count": s.doc()?.selection.objects.len() }))
 }
 
 /// The objects `eq` matches with the [`first_selectable`] selected object.
@@ -731,9 +728,14 @@ fn release_guides(s: &mut Session, p: &Value) -> Result<Value> {
     // Find each ruler guide's line and its parent: the guide's layer, else where new art goes.
     let st = s.doc()?;
     let mut lines = Vec::with_capacity(rulers.len());
+    let mut skipped = 0;
     for &i in &rulers {
         let Some(g) = st.doc.ruler_guide(i) else { continue };
-        let Some((a, b)) = st.doc.guide_line(&g) else { continue };
+        // An angled artboard guide that touches only a corner of its artboard has no line to make a path of.
+        let Some((a, b)) = st.doc.guide_segment(&g) else {
+            skipped += 1;
+            continue;
+        };
         let parent = match g.layer.filter(|l| st.doc.node(*l).is_some_and(Node::is_layer)) {
             Some(l) => Some(l),
             None => st.target_parent()?,
@@ -742,7 +744,9 @@ fn release_guides(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let n = paths.len() + lines.len();
     if n == 0 {
-        return Err(EngineError::Other("Release Guides: no guides".into()));
+        let message =
+            if skipped == 0 { "Release Guides: no guides" } else { "Release Guides: the selected guides have no line on their artboards to release" };
+        return Err(EngineError::Other(message.into()));
     }
     s.edit("Release Guides", |d, sel| {
         for id in &paths {
@@ -761,7 +765,7 @@ fn release_guides(s: &mut Session, p: &Value) -> Result<Value> {
         sel.set(paths.iter().copied().chain(made));
         Ok(())
     })?;
-    Ok(json!({ "count": n }))
+    Ok(json!({ "count": n, "skipped": skipped }))
 }
 
 fn lock_guides(s: &mut Session, p: &Value) -> Result<Value> {
@@ -824,6 +828,9 @@ fn guide_list(s: &mut Session, _: &Value) -> Result<Value> {
     let row = |(i, g): (usize, &Guide)| {
         let selected = g.id.is_some_and(|id| st.selection.guides.contains(&id));
         let mut r = json!({ "index": i, "vertical": g.vertical, "pos": g.pos, "selected": selected });
+        if let Some(angle) = g.slant() {
+            r["angle"] = json!(angle);
+        }
         if let Some(id) = g.id {
             r["id"] = json!(id.0);
         }

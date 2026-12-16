@@ -233,7 +233,9 @@ fn set_new_art(s: &mut Session, p: &Value) -> Result<Value> {
         st.overprint = on;
     }
     let changed = look(s) != was;
-    if !changed {
+    if changed {
+        s.note_defaults_only();
+    } else {
         s.paint = before;
     }
     Ok(json!({ "changed": changed }))
@@ -523,14 +525,14 @@ impl Session {
     }
 
     /// What [`Session::inherit_new_art`] gives new art: the appearance of the active document's
-    /// first selected object, if any.
+    /// first selected object, if any (for a member of a compound path or compound shape, the
+    /// compound's, which draws it).
     pub(crate) fn new_art_source(&self) -> Option<NewArtSource> {
         let st = self.active()?;
-        let id = *st.selection.subjects().first()?;
-        let n = st.doc.node(id)?;
+        let n = super::appearance_owner(&st.doc, st.doc.node(*st.selection.subjects().first()?)?);
         Some(NewArtSource {
             doc: st.uid,
-            id,
+            id: n.id,
             appearance: super::style::captured(n),
             opacity: n.opacity,
             blend: n.blend,
@@ -556,10 +558,10 @@ impl Session {
             return;
         }
         let read = self.read_selection_paints();
-        let (fill_mixed, stroke_mixed) = read.as_ref().map_or_else(|| self.proxy_mixed(), |p| (p.fill_mixed(), p.stroke_mixed()));
+        let (fill_mixed, stroke_mixed) = self.proxy_mixed_with_tally(read.as_ref());
         let (fill, stroke) = self.proxy_paints();
-        let weight_mixed = read.as_ref().map_or_else(|| self.active().is_some_and(|st| st.stroke_mixed().weight), |p| p.weight_mixed());
-        let weight = self.shown_stroke().filter(|st| st.paint != Paint::None && !weight_mixed).map(|st| st.width);
+        let weight_mixed = read.as_ref().map_or_else(|| self.active().is_some_and(crate::DocState::proxy_weight_mixed), |p| p.weight_mixed());
+        let weight = self.proxy_stroke().filter(|st| st.paint != Paint::None && !weight_mixed).map(|st| st.width);
         // A proxy that shows the color the active tool paints with (the Shape Builder's fill) keeps it.
         if !fill_mixed && !self.tool_paints(false) {
             self.paint.fill = unplaced(&fill);
@@ -572,12 +574,11 @@ impl Session {
         }
     }
 
-    /// The [`SelectionPaints`] of the active document's selection, read now and kept in its
-    /// [`SelectionRecord`] when the record holds none. `None` when anything besides whole objects
-    /// is selected ([`objects_only`]), with an active Appearance item, when a selected object is in
-    /// a Live Paint group, and with gradient mesh points picked: the proxies then read the
-    /// selection with [`Session::proxy_mixed`] and [`crate::DocState::stroke_mixed`]. While the
-    /// Live Paint Bucket paints, [`Session::load_selection_paints`] returns before reading them.
+    /// The [`SelectionPaints`] of a whole-object selection ([`objects_only`]), read now and kept
+    /// in its [`SelectionRecord`] when the record holds none. A character range can override
+    /// either paint comparison while the tally still supplies the weight comparison.
+    /// Returns `None` with an active Appearance item, a selected object in a Live Paint group,
+    /// or picked gradient mesh points.
     fn read_selection_paints(&mut self) -> Option<SelectionPaints> {
         if self.appearance_item().is_some() {
             return None;
