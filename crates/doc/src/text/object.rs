@@ -423,9 +423,21 @@ impl TextObject {
             .map(|r| r.style.stroke_weight_outset() * k + self.transformed_outset(r.style.stroke.contour_outset()))
             .fold(0.0, f64::max)
     }
+    /// The horizontal and vertical visual margins of the character strokes. The transform maps
+    /// a circular outset in text space to an ellipse, whose extrema follow its two rows.
+    pub fn char_stroke_outsets(&self) -> Vec2 {
+        let margin = self.runs.iter().map(|r| r.style.stroke_outset()).fold(0.0, f64::max);
+        let [a, b, c, d, ..] = self.xf.as_coeffs();
+        Vec2::new(a.hypot(c) * margin, b.hypot(d) * margin)
+    }
+    /// How far outward contour gradients on the character fills grow the visual bounds, in
+    /// document space.
+    pub fn char_fill_paint_outset(&self) -> f64 {
+        self.transformed_outset(self.char_fill_outset())
+    }
     /// How far character paint grows the visual bounds, in document space.
     pub fn char_paint_outset(&self) -> f64 {
-        self.char_stroke_outset().max(self.transformed_outset(self.char_fill_outset()))
+        self.char_stroke_outset().max(self.char_fill_paint_outset())
     }
     /// Character stroke caps, joins and outward gradient fills in the text's local space.
     pub fn char_paint_reach_local(&self) -> f64 {
@@ -435,7 +447,10 @@ impl TextObject {
     pub fn char_paint_reach(&self) -> f64 {
         self.char_stroke_reach().max(self.transformed_outset(self.char_fill_outset()))
     }
-    /// Conservative reach of character strokes, including joins and caps, in document space.
+    /// How far the characters' strokes can paint past their glyphs, their miter spikes and square
+    /// caps included ([`StrokeLayer::reach`]), in document space: what a change of the type must
+    /// redraw. They stretch with the type, so this is as far as its transform takes them on either
+    /// axis. The visual bounds take [`Self::char_stroke_outsets`].
     pub fn char_stroke_reach(&self) -> f64 {
         self.transformed_outset(self.char_stroke_reach_local())
     }

@@ -910,6 +910,30 @@ fn pattern_paints_in_symbols_stay_on_the_page() {
     assert_similar(&render_artboard(&d), &resvg_render(&svg, 200, 120), 24.0, 0.003);
 }
 
+#[test]
+fn a_pattern_used_by_stretched_outlined_type_keeps_text_space_precision() {
+    use vectorcraft_doc::{CharStyle, TextObject};
+    let mut d = Document::new(200.0, 120.0);
+    let tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+    let art = Node::path(d.alloc_id(), shapes::rectangle(tile), Appearance::default_art());
+    let mut def = PatternDef::new("Checks", vec![Arc::new(art)]);
+    def.tile = tile;
+    d.patterns.push(def);
+    let paint = Paint::Pattern { pattern: "Checks".into(), xf: Affine::scale_non_uniform(0.0004, 1.0) };
+    let path = Node::path(d.alloc_id(), shapes::rectangle(tile), Appearance::basic(paint.clone(), Paint::None, 0.0));
+    let style = CharStyle { size: 0.014, fill: Paint::None, stroke: paint, stroke_width: 0.001, ..Default::default() };
+    let mut text = TextObject::point(craft_geom::Point::new(0.06, 0.08), "H", style);
+    text.xf = Affine::scale_non_uniform(1000.0, 500.0) * text.xf;
+    let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, path).unwrap();
+    d.insert(Some(layer), 1, text).unwrap();
+
+    let svg = export(&d, &ExportOptions { outline_text: true, ..Default::default() });
+    assert_eq!(svg.matches("<pattern ").count(), 2, "{svg}");
+    assert!(svg.contains("patternTransform=\"matrix(0.0004 0 0 1 0 0)\""), "{svg}");
+}
+
 /// `d` with every top-level instance replaced by its art moved as the instance moves it.
 fn expanded(d: &Document) -> Document {
     let mut e = d.clone();
