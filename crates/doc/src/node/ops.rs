@@ -703,8 +703,11 @@ impl Node {
             }
             NodeKind::Text(t) => {
                 // Character paint can extend past the glyphs. The type path has its own paint.
+                // Projected type draws as outlines in document space, where contour distances
+                // keep their length instead of scaling with the type.
                 let path_outset = if self.extras().perspective.is_none() { t.type_path_outset() } else { 0.0 };
-                let object_outset = self.appearance.outset().max(path_outset).max(t.char_fill_paint_outset());
+                let char_outset = if self.projection().is_some() { t.outlined_char_paint_outset() } else { t.char_fill_paint_outset() };
+                let object_outset = self.appearance.outset().max(path_outset).max(char_outset);
                 let chars = self.char_stroke_outsets();
                 self.geometric(symbols).map(|b| b.inflate(object_outset.max(chars.x), object_outset.max(chars.y)))
             }

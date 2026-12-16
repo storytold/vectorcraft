@@ -435,6 +435,18 @@ impl TextObject {
     pub fn char_fill_paint_outset(&self) -> f64 {
         self.transformed_outset(self.char_fill_outset())
     }
+    /// How far character paint grows the visual bounds once the type is outlined in document
+    /// space, as type in perspective draws: stroke weights stretch with the type, and outward
+    /// contour distances on the fills and strokes keep their length.
+    pub fn outlined_char_paint_outset(&self) -> f64 {
+        let [a, b, c, d, ..] = self.xf.as_coeffs();
+        let stretch = a.hypot(c).max(b.hypot(d));
+        self.runs
+            .iter()
+            .filter(|r| r.style.has_stroke())
+            .map(|r| r.style.stroke_weight_outset() * stretch + r.style.stroke.contour_outset())
+            .fold(self.char_fill_outset(), f64::max)
+    }
     /// How far character paint grows the visual bounds, in document space.
     pub fn char_paint_outset(&self) -> f64 {
         self.char_stroke_outset().max(self.char_fill_paint_outset())

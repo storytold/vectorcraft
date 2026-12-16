@@ -826,6 +826,33 @@ fn perspective_type_visual_bounds_use_the_larger_character_stroke_margin_on_both
     assert_eq!(n.visual_bounds(), Some(projected.inflate(margins.x, margins.x)));
 }
 
+/// Type in perspective draws as outlines in document space, where an outward contour keeps its
+/// distance: scaled-down type grows its visual bounds by the whole distance, on fills and strokes.
+#[test]
+fn perspective_type_visual_bounds_keep_the_whole_contour_distance() {
+    use crate::color::{Color, ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+    use crate::text::{CharStyle, TextObject};
+    let contour = Paint::Gradient(Box::new(GradientPaint {
+        contour: Some(ContourGradient { distance: 20.0, direction: ContourDirection::Outward }),
+        ..GradientPaint::new(Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]))
+    }));
+    let fill = CharStyle { fill: contour.clone(), ..Default::default() };
+    let stroke = CharStyle { stroke: contour, stroke_width: 4.0, ..Default::default() };
+    for (style, grow, flat_grow) in [(fill, 20.0, 5.0), (stroke, 20.5, 5.5)] {
+        let mut t = TextObject::point(craft_geom::Point::new(0.0, 0.0), "Ab", style);
+        t.xf = Affine::scale(0.25) * t.xf;
+        let mut n = Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
+        let flat = n.geometric_bounds().unwrap();
+        assert_eq!(n.visual_bounds(), Some(flat.inflate(flat_grow, flat_grow)), "unprojected type scales the contour");
+
+        let mut perspective = crate::PerspectiveAttachment::new("left", 0.0);
+        perspective.projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.002, 0.0, 1.0]);
+        n.extras_mut().perspective = Some(Box::new(perspective));
+        let projected = n.geometric_bounds().unwrap();
+        assert_eq!(n.visual_bounds(), Some(projected.inflate(grow, grow)), "projected type keeps the contour distance");
+    }
+}
+
 /// A group holding a path, a compound, an image and a nested group, as a file writes it.
 fn nested_group() -> Node {
     let path = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());

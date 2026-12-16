@@ -2757,6 +2757,9 @@ EPS reports the omission if the fallback exceeds the remaining page budget.
 PDF omits artwork whose opacity mask cannot be fully written.
 `ui.inspect` sets `contourGradientFallback` when the canvas substitutes the first stop.
 Rasterize includes the outward band unless you enable Create Clipping Mask.
+An outward contour on scaled type grows its visual bounds by the distance scaled with the type.
+Type in perspective draws as outlines in document space, so its visual bounds grow by the whole
+distance.
 CSS palette export skips contour swatches.
 
 ### Freeform gradients
