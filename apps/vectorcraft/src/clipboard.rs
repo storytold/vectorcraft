@@ -1487,8 +1487,13 @@ mod portable {
     /// same dimensions but different content almost never collide, so `holds_ours` and
     /// [`Unanswered::paste`] don't mistake one for the other.
     fn image_fingerprint(bytes: &[u8]) -> u64 {
+        // A fixed stride samples only byte 0 for any image under its own length (eliets2's #6455
+        // finding): same-size images that start with the same byte, a common case for a
+        // transparent first pixel, then collide. Scale the stride to the buffer instead, so even a
+        // small image is fully sampled and a large one still gets about 256 samples.
+        let step = (bytes.len() / 256).max(1);
         let mut fp: u64 = 0;
-        for b in bytes.iter().step_by(997) {
+        for b in bytes.iter().step_by(step) {
             fp = fp.rotate_left(5) ^ u64::from(*b);
         }
         fp
@@ -2133,6 +2138,16 @@ mod portable {
             let blue = image_fingerprint(&[0, 0, 0xff, 0xff]);
             assert_ne!(red, blue);
             assert_eq!(red, image_fingerprint(&[0xff, 0, 0, 0xff]));
+        }
+
+        #[test]
+        fn small_images_sharing_a_first_byte_still_fingerprint_differently() {
+            // A fixed 997-byte stride sampled only byte 0 for any image under 997 bytes, so two
+            // small images with the same first byte (a transparent first pixel, say) collided
+            // regardless of the rest of their content (eliets2's #6455 follow-up).
+            let transparent_black = image_fingerprint(&[0, 0, 0, 0]);
+            let transparent_blue = image_fingerprint(&[0, 0, 0xff, 0]);
+            assert_ne!(transparent_black, transparent_blue);
         }
     }
 }
