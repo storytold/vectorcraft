@@ -41,7 +41,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Graphic Style",
             ["Window", "Graphic Styles"],
             None,
-            "{name?, id?} a style from object `id` or the first selected object: its appearance, opacity, blend mode, isolate and knockout (a group without fills or strokes of its own lends its topmost object's, type its characters'; a graph series group with no fill, stroke, effect, opacity, blend mode, isolation, knockout or style link of its own stands for the topmost path directly in it, and a graph's Axes or Legend group with none of these for its topmost line or label; placed gradients are kept relative to its bounds); links the object, unless it is the art of a graph design in a series. Names are made unique → {name}",
+            "{name?, id?} a style from object `id` or the selection's style source (requires selected objects): the targeted object or layer, else the first selected object's appearance owner or its outermost selected ancestor. Captures its appearance, opacity, blend mode, isolate and knockout (a group without fills or strokes of its own lends its topmost object's, type its characters'; a graph series group with no fill, stroke, effect, opacity, blend mode, isolation, knockout or style link of its own stands for the topmost path directly in it, and a graph's Axes or Legend group with none of these for its topmost line or label; placed gradients are kept relative to its bounds); links the object, unless it is the art of a graph design in a series. Names are made unique → {name}",
             has_doc,
             style_new
         ),
@@ -68,7 +68,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "List Graphic Styles",
             [],
             None,
-            "{} → {styles: [{id, name, fill, stroke, strokeWidth, fills, strokes, effects: [effect id…], opacity: 0..100, blend, isolate, knockout: \"on\"|\"off\"|\"neutral\", linked: [object ids]}], selected: the style the first selected object is linked to, or null, overrideCharColor}",
+            "{} → {styles: [{id, name, fill, stroke, strokeWidth, fills, strokes, effects: [effect id…], opacity: 0..100, blend, isolate, knockout: \"on\"|\"off\"|\"neutral\", linked: [object ids]}], selected: the style the selection's style source is linked to (see graphicStyle.new), or null, overrideCharColor}",
             has_doc,
             style_list
         ),
@@ -77,7 +77,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Redefine Graphic Style",
             ["Window", "Appearance"],
             None,
-            "{name?, id?} | {name, from} replace the style (default: the one the object was last linked to) with the look of object `id` or the first selected object (a graph series group with no fill, stroke, effect, opacity, blend mode, isolation, knockout or style link of its own: the topmost path directly in it; a graph's Axes or Legend group: its topmost line or label); the objects still linked to it update, and that object becomes linked. With `from`, the style takes the look of the style named `from` (its fills, strokes, effects, opacity, blend mode, isolate and knockout) and keeps its own name and place; `from` and the objects linked to it stay as they are, `from` naming the style itself or a style with the same look changes nothing, and `from` with `id` is an error. The art of a graph design in a series keeps its look and is unlinked, as the source or as a linked object. A linked graph series group passes the style to the paths directly in it, a linked Axes group to its lines and labels and a linked Legend group to its labels, other than the source, paths linked to the style whose look was edited and members linked to another style, and is left cleared (as appearance.clear) and unlinked. On a linked path directly in a graph series, the graph also stores the paint, weight, opacity and blend mode of the topmost visible fill and stroke and the object's opacity and blend mode (exceptions: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind → {name}",
+            "{name?, id?} | {name, from} replace the style (default: the one the object was last linked to) with the look of object `id` or the selection's style source (see graphicStyle.new) (a graph series group with no fill, stroke, effect, opacity, blend mode, isolation, knockout or style link of its own: the topmost path directly in it; a graph's Axes or Legend group: its topmost line or label); the objects still linked to it update, and that object becomes linked. With `from`, the style takes the look of the style named `from` (its fills, strokes, effects, opacity, blend mode, isolate and knockout) and keeps its own name and place; `from` and the objects linked to it stay as they are, `from` naming the style itself or a style with the same look changes nothing, and `from` with `id` is an error. The art of a graph design in a series keeps its look and is unlinked, as the source or as a linked object. A linked graph series group passes the style to the paths directly in it, a linked Axes group to its lines and labels and a linked Legend group to its labels, other than the source, paths linked to the style whose look was edited and members linked to another style, and is left cleared (as appearance.clear) and unlinked. On a linked path directly in a graph series, the graph also stores the paint, weight, opacity and blend mode of the topmost visible fill and stroke and the object's opacity and blend mode (exceptions: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind → {name}",
             has_doc,
             style_redefine
         ),
@@ -300,25 +300,38 @@ fn style_index(d: &Document, name: &str) -> Result<usize> {
     d.graphic_style_index(name).ok_or_else(|| EngineError::Other(format!("no graphic style `{name}`")))
 }
 
-/// The object a style is made from: `id`, else the first selected object.
-fn source<'a>(s: &'a Session, p: &Value, cmd: &str) -> Result<(NodeId, &'a Node)> {
-    let id = match object_param(p, "id", cmd)? {
-        Some(id) => id,
-        None => super::edit::selected_roots(s)?.first().copied().ok_or_else(|| bad(cmd, "select an object (or pass `id`)"))?,
-    };
-    Ok((id, s.doc()?.doc.node(id).ok_or_else(|| bad(cmd, format!("no object {}", id.0)))?))
+/// The object a style is made from: `id`, or the selection's style source.
+fn source<'a>(s: &'a Session, p: &Value, cmd: &str) -> Result<&'a Node> {
+    if let Some(id) = object_param(p, "id", cmd)? {
+        return s.doc()?.doc.node(id).ok_or_else(|| bad(cmd, format!("no object {}", id.0)));
+    }
+    if super::edit::selected_roots(s)?.is_empty() {
+        return Err(bad(cmd, "select an object (or pass `id`)"));
+    }
+    s.selection_style_source().ok_or_else(|| bad(cmd, "select an object (or pass `id`)"))
 }
 
 impl Session {
-    /// The graphic style of the first selected object: the one it was last linked to, and whether
-    /// it is still linked (still has that style's look). A graph series group that holds nothing of its own stands
+    /// The first appearance subject, or the outermost selected ancestor that takes style edits for it.
+    fn selection_style_source(&self) -> Option<&Node> {
+        let st = self.active()?;
+        let first = self.first_appearance_subject()?;
+        if st.selection.subjects().len() == 1 {
+            return Some(first);
+        }
+        let ancestor = st.doc.ancestry(first.id)?.into_iter().find(|id| st.selection.objects.contains(id));
+        Some(ancestor.and_then(|id| st.doc.node(id)).unwrap_or(first))
+    }
+
+    /// The style last linked to the selection's style source, and whether the
+    /// object still has that style's look. A graph series group that holds nothing of its own stands
     /// for the topmost path directly inside it, which a style applied to the group links.
     pub fn selection_graphic_style(&self) -> Option<(&GraphicStyle, bool)> {
-        self.graphic_style_of(*self.active()?.selection.subjects().first()?)
+        self.graphic_style_of(self.selection_style_source()?.id)
     }
 
     /// The graphic style of object `id` of the active document, as [`Self::selection_graphic_style`]
-    /// gives it for the first selected object.
+    /// gives it for the selection's style source.
     pub fn graphic_style_of(&self, id: NodeId) -> Option<(&GraphicStyle, bool)> {
         let st = self.active()?;
         let n = super::appearance::look_holder(&st.doc, st.doc.node(id)?);
@@ -411,7 +424,7 @@ fn style_apply(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn style_new(s: &mut Session, p: &Value) -> Result<Value> {
-    let (_, n) = source(s, p, "graphicStyle.new")?;
+    let n = source(s, p, "graphicStyle.new")?;
     let d = &s.doc()?.doc;
     // A series group that holds nothing of its own shows the look of its paths: the style is made from the topmost.
     let n = super::appearance::look_holder(d, n);
@@ -520,11 +533,10 @@ fn style_redefine(s: &mut Session, p: &Value) -> Result<Value> {
             (i, look, None)
         }
         None => {
-            let (src, n) = source(s, p, cmd)?;
+            let n = source(s, p, cmd)?;
             let d = &s.doc()?.doc;
             // A series group that holds nothing of its own is redefined from the topmost of its paths, which a style links.
             let n = super::appearance::look_holder(d, n);
-            let src = if n.id == src { src } else { n.id };
             let i = match str_param(p, "name") {
                 Some(name) => style_index(d, name)?,
                 None => n
@@ -534,7 +546,7 @@ fn style_redefine(s: &mut Session, p: &Value) -> Result<Value> {
                     .and_then(|g| d.graphic_style_index(&g.name))
                     .ok_or_else(|| bad(cmd, "the object has no graphic style (pass `name`)"))?,
             };
-            (i, GraphicStyle::of(String::new(), captured(n), n), Some(src))
+            (i, GraphicStyle::of(String::new(), captured(n), n), Some(n.id))
         }
     };
     let name = s.doc()?.doc.graphic_styles[i].name.clone();

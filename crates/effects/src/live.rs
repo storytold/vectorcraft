@@ -60,7 +60,14 @@ fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> 
     let tiles = |name: &str, xf: Affine, region: Rect| Some(doc?.pattern(name)?.instances_in(xf, region));
     let appearance = |n: &Node| bake_appearance(doc, n);
     let type_appearance = |n: &Node| bake_type_appearance(doc, n);
-    f(Hooks { outline: Some(&outline), appearance: Some(&appearance), type_appearance: Some(&type_appearance), pattern: Some(&tiles), symbols: doc })
+    f(Hooks {
+        outline: Some(&outline),
+        appearance: Some(&appearance),
+        type_appearance: Some(&type_appearance),
+        pattern: Some(&tiles),
+        symbols: doc,
+        ..Default::default()
+    })
 }
 
 /// One level of evaluation of live object `n` ([`live::expand_live_hooks`]).
