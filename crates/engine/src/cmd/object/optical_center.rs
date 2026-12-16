@@ -183,12 +183,11 @@ fn brush_draws(doc: &Document, node: &Node, stroke: &StrokeLayer, brushes: &Brus
     }
 }
 
-/// Returns false when a scatter brush's spacing places no copy along a path, whatever the
-/// brush's random values. Only a path without visible effects is checked: the renderer brushes the
-/// evaluated outline of other objects, and those count as placing a copy.
+/// Checks whether the first scatter copy fits along a path. Non-path objects and paths with
+/// visible effects on the object or the brushed stroke count as placing a copy.
 fn scatter_places_copy(node: &Node, brush: &Brush, art_width: f64, stroke: &StrokeLayer) -> bool {
     let NodeKind::Path { path, .. } = &node.kind else { return true };
-    let mut effects = node.appearance.effects.iter().chain(node.appearance.items.iter().flat_map(|item| item.effects()));
+    let mut effects = node.appearance.effects.iter().chain(&stroke.effects);
     effects.any(|effect| effect.visible) || vectorcraft_brush::scatter_places_copy(brush, art_width, &path.to_bezpath(), stroke)
 }
 

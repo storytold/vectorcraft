@@ -744,12 +744,23 @@ pub fn scatter_art_width(sc: &Scatter) -> Option<f64> {
     sc.art.geometric_bounds().map(|b| spacing_width(&sc.art, b))
 }
 
-/// Returns whether [`scatter`] can place a copy on a track of `bp`, whatever its random values and
-/// pen input. The first copy sits half a step along a track, and no step is shorter than the one
-/// from the smallest size and spacing in the brush's ranges.
-pub(crate) fn scatter_can_place(sc: &Scatter, art_width: f64, bp: &BezPath, weight: f64) -> bool {
-    let low = |(a, b): (f64, f64)| a.min(b).max(1.0) / 100.0;
-    let step = art_width * (low(sc.size) * weight) * low(sc.spacing);
+/// Returns whether any track of `bp` reaches the first copy's position, half a step from its
+/// start. For size and spacing, Fixed uses the first value, pen modes interpolate between the two
+/// values using the pen at the start of the track, and Random uses the smallest value in its range.
+pub(crate) fn scatter_can_place(sc: &Scatter, art_width: f64, bp: &BezPath, weight: f64, stroke: &StrokeLayer) -> bool {
+    let [size_mode, spacing_mode, ..] = sc.modes();
+    let pen = PenAt::of(stroke, 0.0);
+    let percent = |(a, b): (f64, f64), mode| {
+        let value = match pen.control(mode) {
+            Some(c) => a + (b - a) * c,
+            None if mode == Variation::Random => a.min(b),
+            None => a,
+        };
+        value.max(1.0) / 100.0
+    };
+    let size = percent(sc.size, size_mode) * weight;
+    let spacing = percent(sc.spacing, spacing_mode);
+    let step = art_width * size * spacing;
     tracks(bp, TRACK_TOL).iter().any(|t| step / 2.0 <= t.len() + 1e-9)
 }
 

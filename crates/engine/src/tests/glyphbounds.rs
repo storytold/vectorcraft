@@ -592,6 +592,32 @@ fn optical_center_uses_bounds_when_scatter_spacing_places_no_copy() {
 }
 
 #[test]
+fn optical_center_uses_bounds_for_sparse_scatter_with_an_effect_on_an_unpainted_fill() {
+    use craft_geom::{Point, shapes};
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Effect};
+
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+    run(&mut s, "prefs.set", json!({"key": "alignOpticalCenters", "value": true}));
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let art = Node::path(NodeId(0), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let brush = Brush { name: "Sparse".into(), kind: BrushKind::Scatter(Scatter { art, spacing: (10000.0, 10000.0), ..Default::default() }) };
+    vectorcraft_brush::store(Arc::make_mut(&mut s.doc_mut().unwrap().doc), &[brush]);
+
+    let triangle = id(run(&mut s, "path.create", json!({"d": "M0 0 V90 L60 0 Z"})));
+    let node = node_mut(&mut s, triangle);
+    node.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+    node.appearance.stroke_mut().unwrap().brush = Some("Sparse".into());
+    node.appearance.fill_mut().unwrap().effects.push(Effect { id: "blur.gaussian".into(), params: json!({"radius": 1}), visible: true });
+    run(&mut s, "object.align", json!({"horizontal": "center", "vertical": "center", "to": "artboard", "bounds": "geometric"}));
+
+    let bounds = em(&s, triangle);
+    assert!(bounds.center().distance(Point::new(300.0, 300.0)) < 1e-6, "{bounds:?}");
+}
+
+#[test]
 fn optical_center_counts_brush_text_frame_paint() {
     use craft_geom::{Point, shapes};
     use vectorcraft_brush::{ArtBrush, Brush, BrushKind, PatternBrush, Scatter};

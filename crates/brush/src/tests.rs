@@ -416,6 +416,32 @@ fn scatter_places_copy_holds_for_every_random_spacing() {
 }
 
 #[test]
+fn scatter_places_copy_uses_first_fixed_size_and_spacing() {
+    let doc = Document::new(1.0, 1.0);
+    let b = Brush {
+        name: "s".into(),
+        kind: BrushKind::Scatter(Scatter {
+            art: rect_art(10.0, 4.0),
+            size: (100.0, 50.0),
+            spacing: (10000.0, 100.0),
+            colorization: Colorization::None,
+            modes: Some([Variation::Fixed; 4]),
+            ..Default::default()
+        }),
+    };
+    let BrushKind::Scatter(sc) = &b.kind else { panic!("not a scatter brush") };
+    let width = scatter_art_width(sc).unwrap();
+    let stroke = stroke(1.0);
+    let first_copy = 50.0 * width;
+    let short = line(0.0, 0.0, first_copy - 1.0, 0.0);
+    let long = line(0.0, 0.0, first_copy, 0.0);
+    assert!(!scatter_places_copy(&b, width, &short, &stroke));
+    assert!(stroke_pieces(&doc, &b, &short, &stroke).is_empty());
+    assert!(scatter_places_copy(&b, width, &long, &stroke));
+    assert!(!stroke_pieces(&doc, &b, &long, &stroke).is_empty());
+}
+
+#[test]
 fn scatter_spaces_stroked_art_by_its_stroked_width() {
     let art = Node::path(
         NodeId(0),

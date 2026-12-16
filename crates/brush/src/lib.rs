@@ -1442,14 +1442,15 @@ pub fn stroke_pieces(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &Strok
     drawing_pieces(doc, brush, bp, stroke, None).0
 }
 
-/// Returns false when a scatter brush stroke along `bp` places no copy of its artwork whatever its
-/// random values and pen input: half the shortest step its size and spacing ranges allow reaches
-/// past the end of every track. `art_width` comes from [`scatter_art_width`]. The stroke's own
-/// brush settings apply as in [`stroke_pieces`]. Other brush kinds return true.
+/// Returns whether any track of `bp` reaches the scatter brush's first copy position, half a step
+/// from the start of the track. For size and spacing, Fixed uses the first value, pen modes
+/// interpolate between the two values using the pen at the start of the track, and Random uses
+/// the smallest value in its range. `art_width` comes from [`scatter_art_width`]. The stroke's
+/// own brush settings apply as in [`stroke_pieces`]. Other brush kinds return true.
 pub fn scatter_places_copy(brush: &Brush, art_width: f64, bp: &BezPath, stroke: &StrokeLayer) -> bool {
     let brush = with_stroke_settings(brush, stroke);
     let BrushKind::Scatter(s) = &brush.kind else { return true };
-    warp::scatter_can_place(s, art_width, bp, stroke_weight(stroke))
+    warp::scatter_can_place(s, art_width, bp, stroke_weight(stroke), stroke)
 }
 
 /// The brush a stroke draws with: the stroke's own brush settings replace the brush's values,
