@@ -2,6 +2,8 @@
 
 use craft_geom::{Affine, Point, Rect, Vec2};
 
+use crate::guides::ticks::TickSnap;
+
 /// The 8 handles, clockwise from top-left.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Handle {
@@ -120,6 +122,24 @@ pub fn rotate_for_drag(center: Point, from: Point, to: Point, snap: bool) -> (Af
         a = (a / step).round() * step;
     }
     (Affine::translate(center.to_vec2()) * Affine::rotate(a) * Affine::translate(-center.to_vec2()), -a.to_degrees())
+}
+
+/// [`rotate_for_drag`] that snaps to the angle ticks ([`crate::guides::ticks`]): without `snap`
+/// (Shift's 45° steps), a turn whose pointer lies near enough to a 5° tick by `ticks`
+/// ([`TickSnap::turn`]) takes that tick's turn. [`TickSnap::NONE`], as
+/// [`TickSnap::rotation`] gives with the ticks off, snaps to none.
+pub(crate) fn rotate_for_drag_ticked(center: Point, from: Point, to: Point, snap: bool, ticks: TickSnap) -> (Affine, f64) {
+    let (a, deg) = rotate_for_drag(center, from, to, snap);
+    if snap {
+        return (a, deg);
+    }
+    match ticks.turn(deg, (to - center).hypot()) {
+        Some(tick) => {
+            let r = -tick.to_radians();
+            (Affine::translate(center.to_vec2()) * Affine::rotate(r) * Affine::translate(-center.to_vec2()), tick + 0.0)
+        }
+        None => (a, deg),
+    }
 }
 
 /// Move constrained to 45° multiples when `shift`, counted from `base` degrees (General ›

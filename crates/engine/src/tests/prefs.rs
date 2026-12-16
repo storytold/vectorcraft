@@ -1336,6 +1336,23 @@ fn snap_to_last_location_puts_a_dragged_square_back() {
     assert_eq!(s.execute("prefs.get", &json!({"key": "snapToLastLocation"})).unwrap(), json!(true), "unchanged");
 }
 
+/// Smart Guides › Angle Ticks While Rotating (off by default, #12272) reaches the tools' context,
+/// which their rotation drags read. A value that is not a boolean is refused.
+#[test]
+fn angle_ticks_while_rotating_reach_the_tools() {
+    let mut s = new_doc();
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    assert_eq!(s.execute("prefs.get", &json!({"key": "rotationAngleTicks"})).unwrap(), json!(false));
+    let ticks = |s: &mut Session| s.with_tool_context(v, |cx| cx.rotation_angle_ticks);
+    assert!(!ticks(&mut s), "off by default");
+    set_pref(&mut s, "rotationAngleTicks", json!(true));
+    assert!(ticks(&mut s));
+    let refused = s.execute("prefs.set", &json!({"key": "rotationAngleTicks", "value": "yes"}));
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(s.execute("prefs.get", &json!({"key": "rotationAngleTicks"})).unwrap(), json!(true), "unchanged");
+}
+
 /// Preferences › Smart Guides (#394): Color, Alignment Guides, Anchor/Path Labels, Measurement
 /// Labels, Transform Tools and Snapping Tolerance change what the Selection tool shows while a
 /// square is dragged into line with another, and how far the pull reaches; a hidden guide still

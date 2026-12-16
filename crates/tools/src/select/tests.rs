@@ -2496,6 +2496,49 @@ fn escape_cancels_a_scale_or_a_rotation() {
     }
 }
 
+/// The Selection tool turning a 100 pt square about its center by a drag from just outside its
+/// bottom-right corner to `deg` degrees further on (clockwise on the canvas): the preview's turn and
+/// the number of angle ticks it shows.
+fn box_turn(c: &ToolContext, deg: f64) -> (f64, usize) {
+    let center = Point::new(150.0, 150.0);
+    let press = Point::new(210.0, 210.0);
+    let mut t = SelectionTool::default();
+    assert_eq!(t.pointer(c, &ev(PointerKind::Down, press.x, press.y)), vec![Action::Begin("Rotate".into())]);
+    let to = center + Vec2::from_angle((45.0 + deg).to_radians()) * (press - center).hypot();
+    let a = t.pointer(c, &ev(PointerKind::Drag, to.x, to.y));
+    let Some(Action::Preview(_, v)) = a.iter().find(|a| matches!(a, Action::Preview(cmd, _) if cmd == "object.transform")) else {
+        panic!("a rotate preview: {a:?}")
+    };
+    let m: Vec<f64> = v["matrix"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+    let ticks = t.overlays(c).iter().filter(|o| matches!(o, Overlay::Line { color, dashed: false, .. } if *color == c.smart_guide_color)).count();
+    (m[1].atan2(m[0]).to_degrees(), ticks)
+}
+
+/// #12272: with Smart Guides › Angle Ticks While Rotating on, a bounding-box rotation shows a tick
+/// every 5° around its pivot and a turn near one takes its angle; off, or with Smart Guides off, the
+/// turn follows the pointer and no tick shows.
+#[test]
+fn a_bounding_box_rotation_snaps_to_angle_ticks_with_the_preference_on() {
+    let (d, id) = doc_with_rect();
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let on = ToolContext { rotation_angle_ticks: true, ..cx(&d, &s, &p) };
+    let (turn, ticks) = box_turn(&on, 31.0);
+    assert!((turn - 30.0).abs() < 1e-9, "{turn}");
+    assert_eq!(ticks, 72);
+    // 2° from a tick lies 2.96 pt away at 84.9 pt: within a 4 px Snapping Tolerance at 100%, beyond
+    // a 2 px one.
+    assert!((box_turn(&on, 32.0).0 - 30.0).abs() < 1e-9);
+    assert!((box_turn(&ToolContext { snapping_tolerance: 2.0, ..on }, 32.0).0 - 32.0).abs() < 1e-9);
+    let on = ToolContext { rotation_angle_ticks: true, ..cx(&d, &s, &p) };
+    for off in [ToolContext { rotation_angle_ticks: false, ..cx(&d, &s, &p) }, ToolContext { smart_guides: false, ..on }] {
+        let (turn, ticks) = box_turn(&off, 31.0);
+        assert!((turn - 31.0).abs() < 1e-9, "{turn}");
+        assert_eq!(ticks, 0);
+    }
+}
+
 #[test]
 fn handle_drag_snaps_to_the_other_objects_with_smart_guides() {
     use vectorcraft_doc::{Appearance, Node};
