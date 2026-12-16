@@ -10382,8 +10382,8 @@ one undo step. `object` (on by default) turns the symbol instances in the select
 or on its fills and strokes) and not in perspective, those in a placed document's art included, into their art as `symbol.breakLink` places it (the instances
 that art holds stay instances; a hidden or locked instance's art stays hidden or locked), outlines type, turns live shapes into paths, turns gradient meshes, those in blends, repeats and envelopes included,
 into groups of flat-colored pieces in their place in the stacking order (as `object.mesh.expand` does) and bakes effects.
-Blends become groups of their steps, and the blends inside those steps also become groups. If these blends would
-exceed the shared generation limit, Expand returns an error and leaves the artwork as it was.
+Blends become groups of their steps, and the blends inside those steps also become groups. Blends in the opacity mask
+art of an expanded object stay live. If these blends would exceed the shared generation limit, Expand returns an error and leaves the artwork as it was.
 A mesh's perspective plane, Text Wrap and any effect that could not be baked stay on its group. The pieces are cut and
 colored as in SVG export. If the mesh has no see-through points, and neither it nor a group it is in has Text Wrap,
 each piece extends under later pieces, except across a fold, to keep the background from showing at their shared edges. Area type that wrapped
@@ -20109,7 +20109,7 @@ images interpolate their transforms (type also its colours, stroke weight and si
 symbol switch halfway). New blends are knockout groups (`object.setProps {knockout}` changes it), drawn on the
 canvas as they export. `object.blend.expand` and `object.blend.release` keep the blend's name, transparency,
 opacity mask and appearance (Release on a group around the keys and spine when the blend has any), and
-`object.expand` with `object: true` expands the blends in the selection, including those inside generated steps.
+`object.expand` with `object: true` expands the blends in the selection, including those inside generated steps. Blends in the opacity mask of an expanded object stay live.
 
 ## Objects on Path
 

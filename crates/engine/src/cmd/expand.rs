@@ -380,10 +380,24 @@ fn pattern_fill<'a, 'd>(d: &'d Document, i: &'a AppearanceItem) -> Option<(&'a F
 }
 
 fn expand(s: &mut Session, p: &Value) -> Result<Value> {
+    // Inside an interaction the stages record no undo steps, so a failed Expand puts back the
+    // document and selection it started from while that interaction is still open.
+    let checkpoint = s.active().filter(|st| st.interaction.is_some()).map(|st| (st.uid, st.doc.clone(), st.selection.clone()));
     let scope = s.begin_undo_scope();
     let result = expand_steps(s, p);
     if let Some(scope) = scope {
         s.end_undo_scope(scope, result.is_err());
+    }
+    if result.is_err()
+        && let Some((uid, doc, selection)) = checkpoint
+        && let Some(st) = s.document_mut(uid)
+        && st.interaction.is_some()
+        && !Arc::ptr_eq(&st.doc, &doc)
+    {
+        st.doc = doc;
+        st.selection = selection;
+        st.revision += 1;
+        super::globaledit::follow_history(st);
     }
     result
 }

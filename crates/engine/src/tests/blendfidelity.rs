@@ -259,3 +259,28 @@ fn object_expand_keeps_all_blends_live_if_they_exceed_the_shared_budget() {
     assert_eq!(node(&s, a), first, "a blend that fit before the refusal is restored");
     assert_eq!(node(&s, b), second, "the other blend stays live");
 }
+
+#[test]
+fn failed_object_expand_preview_puts_back_a_lifted_dimension() {
+    let mut s = session();
+    let shape = rect(&mut s, 0.0, 300.0, 100.0, 100.0);
+    let source = json!({"kind": "segment", "edge": {"node": shape.0, "subpath": 0, "segment": 0}});
+    let dimension = id_of(&s.execute("dimension.create", &json!({"source": source})).unwrap());
+    let mut blend = |y| {
+        let (a, b) = (rect(&mut s, 0.0, y, 10.0, 10.0), rect(&mut s, 100.0, y, 10.0, 10.0));
+        make(&mut s, &[a, b], 1)
+    };
+    let (a, b) = (blend(0.0), blend(100.0));
+    let one_blend = steps(&s, a).len() + 1;
+    s.execute("select.set", &json!({"ids": [dimension.0, shape.0, a.0, b.0]})).unwrap();
+    let measured = node(&s, dimension);
+    let (first, second) = (node(&s, a), node(&s, b));
+    s.begin_interaction("Expand").unwrap();
+    let result = vectorcraft_doc::live::with_generation_budget(one_blend, || {
+        s.preview("object.expand", &json!({"object": true, "fill": false, "stroke": false}))
+    });
+    assert!(result.unwrap_err().to_string().contains("the blends would make too many objects"));
+    assert_eq!(s.doc().unwrap().doc.node(dimension).cloned(), Some(measured), "the failed preview puts the dimension back");
+    assert_eq!(node(&s, a), first, "a blend that fit before the refusal is restored");
+    assert_eq!(node(&s, b), second, "the other blend stays live");
+}
