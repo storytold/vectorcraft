@@ -704,7 +704,8 @@ impl Prefs {
 
     /// Put back the folders `next` sets in place of these preferences' that the automation roots
     /// in force refuse: automation may only point them inside its roots ([`crate::file_access`]).
-    /// → why each was refused. Nothing is refused without roots, nor a folder cleared or kept.
+    /// Automation can't turn on Save Changes to File Automatically either. → why each was refused.
+    /// Nothing is refused without roots, nor a folder cleared or kept.
     fn keep_folders(&self, next: &mut Prefs) -> Vec<String> {
         let Some(roots) = crate::file_access::current() else { return vec![] };
         let mut before = self.clone();
@@ -718,6 +719,15 @@ impl Prefs {
                 refused.push(e);
                 *new = old.clone();
             }
+        }
+        // Automatic saves write the open documents' own files wherever they are, outside the roots
+        // too: turning them on is the person's choice, as the roots are.
+        if next.save_to_file_automatically && !self.save_to_file_automatically {
+            refused.push(
+                "Save Changes to File Automatically can be turned on only in Preferences by the person, not by automation confined to agent folders"
+                    .into(),
+            );
+            next.save_to_file_automatically = false;
         }
         refused
     }

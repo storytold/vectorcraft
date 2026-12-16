@@ -225,3 +225,34 @@ fn close_asking_cancels_a_held_automatic_save() {
     assert!(unwritten, "the file is not written");
     assert!(dirty(&app), "the document keeps its unsaved changes for the answer");
 }
+
+#[test]
+fn file_save_takes_over_a_waiting_automatic_save() {
+    let (d, path, before, mut app) = held_behind("takeover");
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    app.saves.held_from_thread = false;
+    let r = app.run("file.save", json!({}));
+    io::save::wait_for_checks(&mut app);
+    background::wait_all(&mut app);
+    let after = std::fs::read(&path).unwrap();
+    let _ = std::fs::remove_dir_all(d);
+    assert!(r.is_ok(), "File › Save is not refused as a save in progress: {r:?}");
+    assert_ne!(after, before, "the file is written");
+    assert!(!dirty(&app), "the document has no unsaved changes once saved");
+}
+
+#[test]
+fn automation_confined_to_agent_folders_cannot_turn_automatic_saves_on() {
+    let mut app = app();
+    let roots = vectorcraft_engine::file_access::AutomationRoots::none();
+    let on = vectorcraft_engine::file_access::confine(Some(&roots), || {
+        app.session.execute("prefs.set", &json!({"key": "saveToFileAutomatically", "value": true}))
+    });
+    let refused = (on.is_err(), app.session.prefs.save_to_file_automatically);
+    app.session.prefs.save_to_file_automatically = true;
+    let off = vectorcraft_engine::file_access::confine(Some(&roots), || {
+        app.session.execute("prefs.set", &json!({"key": "saveToFileAutomatically", "value": false}))
+    });
+    assert_eq!(refused, (true, false), "turning it on is refused and leaves it off");
+    assert!(off.is_ok() && !app.session.prefs.save_to_file_automatically, "turning it off is allowed: {off:?}");
+}

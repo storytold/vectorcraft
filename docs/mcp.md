@@ -15239,7 +15239,9 @@ saved, as by File › Save. As with File › Save, a file another app changed si
 about before it is replaced. A location that refuses the write is reported without File › Save's Save As offer, and a
 save whose file is still being compared is cancelled, not resumed later, when another document comes to the front, one
 of those begins, or the preference is turned off; the next round compares the file again. The web version
-makes no automatic saves, and agents save with `file.save`.
+makes no automatic saves, and agents save with `file.save`. A `file.save` the user or an agent asks for takes over an
+automatic save still comparing the file. Automation confined to agent folders can turn the preference off but not on
+(`prefs.set` refuses it): automatic saves write the open documents' files wherever they are.
 
 Each running app (each browser tab) keeps its copies in an area of its own (`<area>/<name>`): a sub-folder whose
 `.lock` file it keeps locked while it runs, or on the web an area with a heartbeat it refreshes every minute and a Web

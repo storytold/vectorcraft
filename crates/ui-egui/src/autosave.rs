@@ -40,7 +40,7 @@ pub(crate) fn started(app: &VectorcraftApp, uid: u64) -> bool {
 }
 
 /// Whether document `uid`'s automatic save, started while nothing was under way, has been
-/// overtaken since: the preference is off, another document is in front, or a recording, undo group, plug-in run, script,
+/// overtaken since: the preference is off, another document is in front, or a drag, recording, undo group, plug-in run, script,
 /// dialog, file picker, Close or Quit has begun. The save flow holds such a save ([`io::save`]) and
 /// the next [`frame`] cancels it, so it never resumes on a comparison of the file that has gone stale.
 pub(crate) fn overtaken(app: &VectorcraftApp, uid: u64) -> bool {
@@ -52,7 +52,11 @@ pub(crate) fn overtaken(app: &VectorcraftApp, uid: u64) -> bool {
         || app.file_dialog_open()
         || app.session.script_running()
         || crate::plugin_runs::any_running(app)
-        || app.session.documents().iter().any(|d| d.uid == uid && d.undo_group.is_some())
+        || app
+            .session
+            .documents()
+            .iter()
+            .any(|d| d.uid == uid && (d.undo_group.is_some() || d.interaction.as_ref().is_some_and(|it| it.label != "Typing")))
 }
 
 /// The native format's id ([`vectorcraft_engine::cmd::fileio`]): the only one saved automatically,
