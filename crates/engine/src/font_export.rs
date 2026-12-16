@@ -1886,6 +1886,51 @@ mod tests {
     }
 
     #[test]
+    fn weight_anchors_are_compared_after_custom_bearings_move_them() -> crate::Result<()> {
+        // A starts at X=120 and B at X=150. A left bearing of 30 moves both anchors to X=130.
+        let doc = component_artboards(&[
+            ('A', Some(Rect::new(0., 0., 200., 600.))),
+            ('B', Some(Rect::new(30., 0., 230., 600.))),
+            ('\u{301}', Some(Rect::new(0., 0., 60., 80.))),
+        ])?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let features = |b_anchor: &str| {
+            json!({
+                "weightMasters": "A=B",
+                "baseAnchors": format!("A=top:220:700,B=top:{b_anchor}:700"),
+                "markAnchors": "\u{301}=top:30:0",
+                "glyphMetrics": {"A": {"advance": 400, "leftBearing": 30}, "B": {"advance": 400, "leftBearing": 30}},
+            })
+        };
+        session.execute("document.setFontSettings", &json!({"family":"Draft","features":features("250")}))?;
+        session.execute("document.exportFont", &json!({"format":"ttf","family":"Draft","features":features("250")}))?;
+        let error =
+            session.execute("document.exportFont", &json!({"format":"ttf","family":"Draft","features":features("260")})).unwrap_err().to_string();
+        assert!(error.contains("Use matching anchors on the glyph and its weight master"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn an_unanchored_combining_mark_keeps_no_custom_advance_when_marks_are_positioned() -> crate::Result<()> {
+        let mark = Some(Rect::new(0., 0., 60., 80.));
+        let doc = component_artboards(&[('A', Some(Rect::new(0., 0., 200., 600.))), ('\u{300}', mark), ('\u{301}', mark)])?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let mut features = json!({"baseAnchors": "A=top:220:700", "glyphMetrics": {"\u{300}": {"advance": 60, "leftBearing": 0}}});
+        // Without positioned marks the font has no mark class, so the advance is kept.
+        session.execute("document.exportFont", &json!({"format":"ttf","family":"Marks","features":features}))?;
+        features["markAnchors"] = json!("\u{301}=top:30:0");
+        let save = json!({"family":"Marks","features":features});
+        let export = json!({"format":"ttf","family":"Marks","features":features});
+        for (command, params) in [("document.setFontSettings", save), ("document.exportFont", export)] {
+            let error = session.execute(command, &params).unwrap_err().to_string();
+            assert!(error.contains("Use an advance of 0 for a combining mark in a font that positions marks.\n\u{300}"), "{error}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn fitted_margins_move_composed_glyphs_and_their_anchors() -> crate::Result<()> {
         let command = "document.exportFont";
         let base = Some(Rect::new(0., 0., 200., 600.));

@@ -339,6 +339,11 @@ An anchor on a composed glyph follows the first component's shift.
 A spacing glyph must start with a component with a nonzero advance. Save
 Settings checks custom advances inherited through nested component recipes.
 If you assign a weight master to a spacing glyph, the master must have a nonzero advance.
+When the font positions marks, custom metrics for any combining mark, including
+a mark without an anchor, must use an advance of 0. When a glyph or its weight
+master has a custom left bearing, Save Settings skips the horizontal anchor
+comparison, and preview and export compare the anchors after applying the
+bearings.
 Mark-positioning anchors stay fixed as weight changes. When both a glyph
 and one of its weight masters supply active positioning anchors, their roles,
 classes, and coordinates must match after margins have been fitted.

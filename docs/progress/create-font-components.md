@@ -5,3 +5,4 @@ If you assign a weight master to a spacing glyph, the master must have a nonzero
 Anchor coordinates stay fixed as the weight changes. Component recipes accept Unicode escapes for glyphs such as plus.
 Composed glyphs and anchors follow the first component's custom left bearing and advance.
 Save Settings rejects a spacing glyph recipe when its first component inherits a zero advance.
+When the font positions marks, custom metrics for any combining mark must use an advance of 0.

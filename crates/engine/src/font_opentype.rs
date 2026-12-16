@@ -361,6 +361,12 @@ impl Features {
         if let Some((ch, _)) = self.glyph_metrics.iter().find(|(ch, metric)| anchors.attaches(**ch) && metric.advance != 0) {
             return Err(format!("Use an advance of 0 for a positioned combining mark.\n{ch}"));
         }
+        // Shaping gives every combining mark in a font that positions marks a zero advance.
+        if anchors.positions_marks()
+            && let Some((ch, _)) = self.glyph_metrics.iter().find(|(ch, metric)| anchors.is_mark(**ch) && metric.advance != 0)
+        {
+            return Err(format!("Use an advance of 0 for a combining mark in a font that positions marks.\n{ch}"));
+        }
         Ok(anchors)
     }
 
@@ -575,7 +581,9 @@ impl Features {
                 if build && letters[&base].1 > 0 && letters[&master].1 == 0 {
                     return Err(format!("Use a weight master with an advance for a spacing glyph.\n{base}={master}"));
                 }
-                plan.anchors.check_weight_anchors(base, master, check_horizontal)?;
+                // A custom bearing moves the outline and its anchors by an offset known only once the outline is drawn.
+                let placed = |ch: &char| !self.glyph_metrics.contains_key(ch) || plan.bearing_placements.contains_key(ch);
+                plan.anchors.check_weight_anchors(base, master, check_horizontal && placed(&base) && placed(&master))?;
             }
         }
         letters.plan = plan;
