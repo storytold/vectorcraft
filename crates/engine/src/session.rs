@@ -15,7 +15,7 @@ mod edit;
 mod execute;
 mod undo;
 
-pub(crate) use edit::EditValidation;
+pub(crate) use edit::{EditValidation, refresh_edit_outlines};
 
 #[cfg(test)]
 pub(crate) use edit::previews_run;

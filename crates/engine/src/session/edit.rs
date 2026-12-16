@@ -19,7 +19,16 @@ pub(crate) enum EditValidation<'a> {
         peer: &'a Node,
         replacement: &'a Node,
     },
+    AfterGlobalEdit {
+        before: &'a Document,
+        doc: &'a Document,
+    },
     BeforeCommit(&'a Document),
+}
+
+pub(crate) fn refresh_edit_outlines(before: &Document, doc: &mut Document) {
+    cmd::refresh_positional_masks(before, doc);
+    cmd::refresh_pixel_aligned(before, doc);
 }
 
 #[cfg(test)]
@@ -289,9 +298,10 @@ impl Session {
                     validate(EditValidation::GlobalEditOutline { peer, replacement })
                 })?;
             }
-            cmd::refresh_positional_masks(&before, doc);
-            // Pixel-aligned objects the edit changed go back on the pixel grid.
-            cmd::refresh_pixel_aligned(&before, doc);
+            refresh_edit_outlines(&before, doc);
+            if st.global_edit.is_some() {
+                validate(EditValidation::AfterGlobalEdit { before: &before, doc })?;
+            }
             // Color masks of images whose own pixels the edit replaced are made for the new ones.
             cmd::refresh_color_masks(Some(&*before), doc);
             let placed = cmd::objects_on_path::refresh(&before, doc);
