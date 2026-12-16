@@ -18474,10 +18474,11 @@ glyph it splits into matches. The search of the installed fonts reads their file
 stops when every such shape matches the fonts it has read. It leaves out files larger than 256 MiB, and the files and
 faces past 2 GiB read or 500,000 glyphs drawn in all. A file is read for the search and then released; a font whose
 glyphs match a shape, or complete the glyphs of a split compound path with the fonts found before it, is loaded from
-what the search read, without the family's other files. The fonts found are then matched with every selected shape,
-the shapes that matched already included, as the first 96 fonts are. A plain shape (one contour of up to
-four straight edges, such as a rectangle or a hyphen) does not start the search, and matches only a font the other
-shapes found. With `installed: false` the installed fonts are not read; `installed` true, omitted or null reads them,
+what the search read, without the family's other files. A font whose file now has another size or modification
+time than when the search read it is not loaded and is not found; the next search reads the file as it is now. The
+fonts found are then matched with every selected shape, the shapes that matched already included, as the first 96 fonts are. A plain
+shape (one contour of up to four straight edges, such as a rectangle or a hyphen) does not start the search, and
+matches only a font the other shapes found. With `installed: false` the installed fonts are not read; `installed` true, omitted or null reads them,
 and any other value is an error. The result's `installed` is `{read, skipped}`: the installed faces compared, and the
 faces the limits left out. These limits are VectorCraft's own.
 
