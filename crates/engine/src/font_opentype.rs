@@ -2311,6 +2311,7 @@ mod tests {
         let carets = face.ligature_carets(gid, 5).ok_or("Missing carets at 75% width")?;
         assert!(caret_positions_fit(carets.iter().copied(), advance));
         let scale = advance / regular.advance(gid);
+        assert_eq!(carets.len(), 5);
         assert!(carets.iter().zip(100..=104).all(|(&caret, original)| (caret - f64::from(original) * scale).abs() <= 1.));
 
         features.ligatures = "ffi=ﬁ".into();
@@ -2351,6 +2352,7 @@ mod tests {
         let carets = face.ligature_carets(gid, 2).ok_or("Missing carets at weight 650")?;
         assert!(caret_positions_fit(carets.iter().copied(), advance));
         let scale = advance / regular_advance;
+        assert_eq!(carets.len(), 2);
         assert!(carets.iter().zip([100., 101.]).all(|(&caret, original)| (caret - original * scale).abs() <= 1.));
         Ok(())
     }
@@ -2381,6 +2383,7 @@ mod tests {
         let carets = face.ligature_carets(gid, 2).ok_or("Missing carets at weight 650")?;
         assert!(caret_positions_fit(carets.iter().copied(), advance));
         let scale = advance / regular_advance;
+        assert_eq!(carets.len(), 2);
         assert!(carets.iter().zip([102., 103.]).all(|(&caret, original)| (caret - original * scale).abs() <= 1.));
         Ok(())
     }
