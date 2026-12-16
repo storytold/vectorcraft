@@ -1893,10 +1893,15 @@ pub(crate) fn report_saved(app: &mut VectorcraftApp, path: &str, r: &Value) {
     show_with_notes(app, saved_status(path, r), notes_of(r));
 }
 
-/// The warnings of a reply `r`, in the reply's order (a save's notes start with what the format
-/// loses).
+/// The warnings of a reply `r`, in the reply's order.
 pub(crate) fn notes_of(r: &Value) -> Vec<String> {
     r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
+}
+
+pub(crate) fn prepend_save_note(reply: &mut Value, note: &str) {
+    let mut warnings = notes_of(reply);
+    warnings.insert(0, note.to_owned());
+    reply["warnings"] = json!(warnings);
 }
 
 /// Show `status`, which names the first of `notes`, in the status bar and keep `notes` for its
@@ -1965,8 +1970,8 @@ fn check_host_outputs(paths: &[&str], content_named: Range<usize>, occupied: &Ha
 /// Write a planned save through the services and report it in the status bar.
 /// With Background Save on, the file is encoded and written from a snapshot off the UI thread
 /// ([`background`]): this returns `{path, background: true, status, format, warnings}` at once
-/// (`warnings`: what the format loses, then the save's notes on its params, such as an option the format
-/// doesn't read), and the document takes the file (and counts as saved, as of the snapshot) once it is written.
+/// (`warnings`: any omitted SVG Source draft, what the format loses, and notes on the save's params),
+/// and the document takes the file (and counts as saved, as of the snapshot) once it is written.
 /// A file it writes beside the one at its path that is there already, and that the document's last
 /// save did not write, is asked about before anything is written; `again` (a command and its params)
 /// runs the save again once the question's OK allows it ([`ask_to_replace_files`]).
@@ -2000,8 +2005,12 @@ fn write_plan(
         (Arc::clone(&stamp), stamp)
     };
     let refused = plan.path.clone().unwrap_or_else(|| plan.name.clone());
-    // Refused before writing (#4933): told as a failed write is, in the reason's own words.
-    let job = fileio::save_job(&mut app.session, plan).map_err(|e| {
+    // Refuse invalid requests before applying a draft or writing a snapshot.
+    let (job, draft_note) = (|| {
+        let draft_note = crate::panels::svg_source::flush_for_save(app, |session| plan.validate(session))?;
+        fileio::save_job(&mut app.session, plan).map(|job| (job, draft_note))
+    })()
+    .map_err(|e| {
         let reason = match &e {
             EngineError::BadParams { msg, .. } => msg.clone(),
             e => e.to_string(),
@@ -2010,7 +2019,8 @@ fn write_plan(
         e.to_string()
     })?;
     let (retargets, target) = (job.plan().retargets(), job.plan().path.clone());
-    let (format, warnings) = (job.plan().format.id, job.known_warnings());
+    let format = job.plan().format.id;
+    let warnings: Vec<_> = draft_note.into_iter().map(str::to_owned).chain(job.known_warnings()).collect();
     // Only writes to a file can be played again. Fixed destinations keep the resolved format and
     // options. An in-place Save plays with the active document's own file, format and options.
     let recorded = if let Some(path) = target.as_deref().filter(|_| !is_web(app)) {
@@ -2155,7 +2165,7 @@ fn write_plan(
             return r;
         }
         // Not written: the document keeps its file, format and modified state, and the user is told.
-        let r = r.inspect_err(|e| {
+        let mut r = r.inspect_err(|e| {
             if !by_control {
                 report_write_error(app, false, &failed, e);
             }
@@ -2180,6 +2190,9 @@ fn write_plan(
         }
         // The document may have closed meanwhile: the file is written all the same.
         done.complete(&mut app.session, uid);
+        if let Some(note) = draft_note {
+            prepend_save_note(&mut r, note);
+        }
         let path = r["path"].as_str().unwrap_or_default().to_string();
         if retargets {
             note_recent(app, &path);

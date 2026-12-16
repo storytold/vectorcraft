@@ -75,6 +75,80 @@ fn arrowheads_are_part_of_the_outline() {
     assert_eq!(path_of(&n).subpaths.len(), 1, "line and head are one shape");
 }
 
+/// The anchors of the filled paths in `d` from the top left of their bounds, and the number of
+/// subpaths they are in. A path whose stroke has paint fails.
+fn filled_anchors(d: &vectorcraft_doc::Document) -> (Vec<craft_geom::Vec2>, usize) {
+    let mut paths = vec![];
+    let mut members = std::collections::BTreeSet::new();
+    d.walk(|n| {
+        // A compound path is read whole, not once more per member.
+        if members.contains(&n.id) {
+            return;
+        }
+        if let NodeKind::Compound { children, .. } = &n.kind {
+            members.extend(children.iter().map(|c| c.id));
+        }
+        assert!(n.appearance.stroke().is_none_or(|s| s.paint.is_none()), "a stroke is left: {n:?}");
+        // A clipping path paints nothing.
+        if n.appearance.items.iter().any(|i| i.is_fill() && !i.paint().is_none()) {
+            paths.push(path_of(n));
+        }
+    });
+    let subpaths: Vec<_> = paths.into_iter().flat_map(|p| p.subpaths).collect();
+    let at = PathData::new(subpaths.clone()).bounds().unwrap().origin();
+    (subpaths.iter().flat_map(|s| &s.anchors).map(|a| a.p - at).collect(), subpaths.len())
+}
+
+/// The SVG and PDF files and the SVG that a copy puts on the clipboard hold the outline that
+/// Expand and Outline Stroke make of a stroke with a width profile or a brush: the same subpaths
+/// and anchors.
+#[test]
+fn exported_strokes_are_the_outline_that_expand_makes() {
+    let star = json!({"cx": 200, "cy": 150, "radius1": 100, "radius2": 45, "points": 5});
+    let line = json!({"x1": 50, "y1": 50, "x2": 250, "y2": 90});
+    for (shape, params, stroke) in [
+        ("shape.star", &star, json!({"weight": 30, "profile": "lens"})),
+        ("shape.star", &star, json!({"weight": 30, "profile": "lens", "join": "round", "align": "inside"})),
+        ("shape.star", &star, json!({"weight": 30, "profile": "taperEnd", "align": "outside"})),
+        ("shape.line", &line, json!({"weight": 12, "profile": "lens", "endArrow": "Triangle"})),
+        ("shape.star", &star, json!({"weight": 6})),
+    ] {
+        let mut s = session();
+        s.execute(shape, params).unwrap();
+        s.execute("paint.setFill", &json!({"none": true})).unwrap();
+        s.execute("stroke.set", &stroke).unwrap();
+        if stroke.get("profile").is_none() {
+            s.execute("brush.apply", &json!({"name": "Tapered Stroke"})).unwrap();
+        }
+        s.execute("edit.copy", &json!({})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let svg = vectorcraft_svg::export(doc, &Default::default());
+        let pdf = vectorcraft_pdf::export(doc, &vectorcraft_pdf::PdfOptions::default()).unwrap();
+        let written = [
+            ("SVG", vectorcraft_svg::import(&svg).unwrap()),
+            ("clipboard SVG", vectorcraft_svg::import(&s.clipboard_svg().unwrap()).unwrap()),
+            ("PDF", vectorcraft_pdf::import(&pdf).unwrap()),
+        ];
+        for command in ["object.expand", "object.path.outlineStroke"] {
+            s.execute(command, &json!({})).unwrap();
+            let (expanded, subpaths) = filled_anchors(&s.doc().unwrap().doc);
+            assert!(expanded.len() >= 8, "{command} {stroke}: {expanded:?}");
+            for (format, back) in &written {
+                let (anchors, count) = filled_anchors(back);
+                assert_eq!((anchors.len(), count), (expanded.len(), subpaths), "{format} and {command}, {stroke}");
+                let unmatched = |of: &[craft_geom::Vec2], to: &[craft_geom::Vec2]| -> Vec<craft_geom::Vec2> {
+                    of.iter().copied().filter(|a| to.iter().all(|e| (*a - *e).hypot() > 0.02)).collect()
+                };
+                let far = unmatched(&anchors, &expanded);
+                assert!(far.is_empty(), "{format} and {command}, {stroke}: {far:?} are not anchors of {expanded:?}");
+                let missing = unmatched(&expanded, &anchors);
+                assert!(missing.is_empty(), "{format} and {command}, {stroke}: {missing:?} are missing from {anchors:?}");
+            }
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+    }
+}
+
 /// Outline Stroke of a Lens-profile line covers 7/12 of the full-width rectangle.
 #[test]
 fn a_lens_profile_outlines_to_seven_twelfths_of_the_rectangle() {
@@ -331,6 +405,49 @@ fn outline_stroke_reports_an_outline_failure_in_a_live_stroke_effect() {
         assert_eq!(error.to_string(), crate::cmd::pathops::OUTLINE_TOO_COMPLEX, "on_object={on_object}");
         assert_eq!(s.doc().unwrap().doc, before, "on_object={on_object}");
     }
+}
+
+/// A copying Transform after the object's Outline Stroke makes the path become the art the canvas
+/// draws; an Outline Stroke that fails on the path is still reported.
+#[test]
+fn outline_stroke_reports_an_outline_failure_before_a_copying_transform() {
+    let (mut s, id) = filled_path_with_complex_stroke();
+    s.edit("Add Outline Stroke and copying Transform effects", |d, _| {
+        let effects = &mut d.node_mut(id).unwrap().appearance.effects;
+        effects.push(vectorcraft_render::effects::new_effect("path.outlineStroke", &json!({})).unwrap());
+        effects.push(vectorcraft_render::effects::new_effect("distort.transform", &json!({"moveH": 40, "copies": 1})).unwrap());
+        Ok(())
+    })
+    .unwrap();
+    assert!(vectorcraft_render::effects::has_transform_art(s.doc().unwrap().doc.node(id).unwrap()));
+    let before = s.doc().unwrap().doc.clone();
+
+    let error = s.execute("object.path.outlineStroke", &json!({})).unwrap_err();
+
+    assert_eq!(error.to_string(), crate::cmd::pathops::OUTLINE_TOO_COMPLEX);
+    assert_eq!(s.doc().unwrap().doc, before);
+}
+
+/// A Transform that makes no copies before the object's Outline Stroke does not end the check:
+/// an Outline Stroke that fails on the path it leaves is still reported.
+#[test]
+fn outline_stroke_reports_an_outline_failure_after_a_transform_without_copies() {
+    let (mut s, id) = filled_path_with_complex_stroke();
+    s.edit("Add Transform, Outline Stroke and copying Transform effects", |d, _| {
+        let effects = &mut d.node_mut(id).unwrap().appearance.effects;
+        effects.push(vectorcraft_render::effects::new_effect("distort.transform", &json!({"copies": 0})).unwrap());
+        effects.push(vectorcraft_render::effects::new_effect("path.outlineStroke", &json!({})).unwrap());
+        effects.push(vectorcraft_render::effects::new_effect("distort.transform", &json!({"moveH": 40, "copies": 1})).unwrap());
+        Ok(())
+    })
+    .unwrap();
+    assert!(vectorcraft_render::effects::has_transform_art(s.doc().unwrap().doc.node(id).unwrap()));
+    let before = s.doc().unwrap().doc.clone();
+
+    let error = s.execute("object.path.outlineStroke", &json!({})).unwrap_err();
+
+    assert_eq!(error.to_string(), crate::cmd::pathops::OUTLINE_TOO_COMPLEX);
+    assert_eq!(s.doc().unwrap().doc, before);
 }
 
 #[test]

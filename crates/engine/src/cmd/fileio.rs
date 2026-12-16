@@ -163,6 +163,7 @@ mod formats;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use access::FILES_READ;
+pub(crate) use access::check_svg_source_images;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use access::list_dir;
 pub(crate) use access::write_export_file;

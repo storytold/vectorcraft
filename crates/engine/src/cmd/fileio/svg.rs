@@ -150,7 +150,7 @@ pub fn options_map(p: &Value) -> Result<Map<String, Value>, String> {
 /// The writer options and the artboards (`None`: the art bounds) an SVG export of `doc` covers,
 /// and whether `p` named those artboards (else the first stands for the whole document, as Save
 /// writes it).
-fn plan(doc: &Document, p: &Value) -> Result<(ExportOptions, Vec<Option<usize>>, bool), String> {
+pub(super) fn plan(doc: &Document, p: &Value) -> Result<(ExportOptions, Vec<Option<usize>>, bool), String> {
     let mut m = options_map(p)?;
     // Fonts: unless chosen, Document Setup → Type → Export decides (appearance = outlines).
     if !m.contains_key("outlineText") && doc.setup.export_text == vectorcraft_doc::ExportText::Appearance {

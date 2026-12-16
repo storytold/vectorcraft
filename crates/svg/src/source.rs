@@ -1,0 +1,688 @@
+//! Map edits of a live SVG projection back to the native nodes that produced it.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use craft_geom::{BezPath, PathData, Point};
+use craft_svg::path_data::parse_path_with_quads;
+use craft_svg::prefix_path::parse_path_data_bounded;
+use craft_svg::tree::usvg::roxmltree::{Document, Node, ParsingOptions};
+use serde::{Deserialize, Serialize};
+use vectorcraft_doc::{Document as NativeDocument, MAX_COORD, NodeId, SvgSourceId};
+
+pub use crate::export::source_path_data;
+use crate::export::{object_id_name, sanitize_id};
+use crate::{ExportOptions, ImageMode};
+
+pub const MAX_BYTES: usize = 1024 * 1024;
+pub const DECIMALS: u8 = 7;
+const KEY: &str = "data-vc-source-node";
+pub(crate) const PATH_KEY: &str = "data-vc-source-path";
+pub(crate) const MAX_CLASSES: usize = 128;
+const MAX_CLASS_BYTES: usize = 256;
+const MAX_PATH_ELEMENTS: usize = 60_000;
+
+pub struct SourceEdit {
+    pub node: NodeId,
+    pub id: Option<String>,
+    pub class: Option<Vec<String>>,
+    pub path: Option<SourcePathEdit>,
+}
+
+pub struct SourceChanges {
+    pub edits: Vec<SourceEdit>,
+    /// The projected nodes and their IDs, including nodes without an ID, after an ID change.
+    pub ids: Option<HashMap<NodeId, Option<String>>>,
+    pub patches: Vec<SourcePatch>,
+}
+
+#[derive(Clone, Copy, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum SourceAttribute {
+    Id,
+    Class,
+    D,
+}
+
+impl SourceAttribute {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Id => "id",
+            Self::Class => "class",
+            Self::D => "d",
+        }
+    }
+
+    fn owner(self, element: Node<'_, '_>) -> Option<NodeId> {
+        match self {
+            Self::Id | Self::Class => key(element),
+            Self::D if element.tag_name().name() == "path" => key(element).or_else(|| path_owner(element)),
+            Self::D => None,
+        }
+    }
+
+    fn same_projected_value(self, first: Option<&str>, second: Option<&str>) -> bool {
+        match self {
+            Self::Id => first.unwrap_or_default() == second.unwrap_or_default(),
+            Self::Class => first.unwrap_or_default().split_ascii_whitespace().eq(second.unwrap_or_default().split_ascii_whitespace()),
+            Self::D => first == second,
+        }
+    }
+}
+
+/// Attribute changes on a single projected object. Actions apply them to a fresh projection.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourcePatch {
+    pub node: NodeId,
+    attribute: SourceAttribute,
+    before: Option<String>,
+    after: Option<String>,
+    #[serde(default, rename = "submittedPath", skip_serializing_if = "Option::is_none")]
+    submitted_path: Option<String>,
+}
+
+impl SourcePatch {
+    /// The object whose path geometry this patch records.
+    pub fn path_target(&self) -> Option<NodeId> {
+        (self.attribute == SourceAttribute::D).then_some(self.node)
+    }
+
+    fn committed_path(&self, doc: &NativeDocument) -> Option<String> {
+        let path = doc.node(self.path_target()?)?.path_data()?;
+        Some(crate::export::source_path_data(path))
+    }
+
+    /// Check that a recorded path still has its committed geometry at SVG Source precision.
+    pub fn matches_committed_path(&self, doc: &NativeDocument) -> bool {
+        self.path_target().is_none() || self.committed_path(doc).is_some_and(|path| Some(path) == self.after)
+    }
+
+    /// Use the native geometry after the engine's edit processing, including pixel alignment.
+    pub fn capture_committed_path(&mut self, doc: &NativeDocument) {
+        if let Some(path) = self.committed_path(doc) {
+            self.after = Some(path);
+            if self.submitted_path == self.after {
+                self.submitted_path = None;
+            }
+        }
+    }
+}
+
+/// The live editor's SVG along with the writer's reserved object IDs, including hidden art.
+pub struct Projection {
+    pub source: String,
+    pub assigned_ids: HashMap<NodeId, String>,
+}
+
+pub fn project(doc: &NativeDocument) -> Projection {
+    let opts = ExportOptions { artboard: None, editor_markers: true, decimals: DECIMALS, images: ImageMode::Link, ..Default::default() };
+    crate::export::source_projection(doc, &opts)
+}
+
+pub struct SourcePathEdit {
+    pub path: PathData,
+    original: String,
+}
+
+impl SourcePathEdit {
+    /// SVG projection may write the result of an effect instead of the native path's points.
+    pub fn matches_native(&self, path: &PathData) -> bool {
+        self.original == crate::export::source_path_data(path)
+    }
+}
+
+fn parse(text: &str) -> Result<Document<'_>, String> {
+    if text.len() > MAX_BYTES {
+        return Err("SVG Source is limited to 1 MiB".into());
+    }
+    parse_xml(text)
+}
+
+fn parse_xml(text: &str) -> Result<Document<'_>, String> {
+    let options = ParsingOptions { allow_dtd: false, nodes_limit: 60_000, ..Default::default() };
+    let xml = Document::parse_with_options(text, options).map_err(|e| e.to_string())?;
+    let name = xml.root_element().tag_name();
+    if name.name() != "svg" || name.namespace() != Some("http://www.w3.org/2000/svg") {
+        return Err("Expected an SVG document".into());
+    }
+    Ok(xml)
+}
+
+fn key(node: Node<'_, '_>) -> Option<NodeId> {
+    node.attribute(KEY)?.parse().ok().map(NodeId)
+}
+
+fn path_owner(node: Node<'_, '_>) -> Option<NodeId> {
+    if node.tag_name().name() != "path" || node.attribute(PATH_KEY) != Some("true") || node.attribute(KEY).is_some() {
+        return None;
+    }
+    node.ancestors().find_map(key)
+}
+
+fn payload_text(node: Node<'_, '_>, include_space: bool) -> Vec<(usize, String)> {
+    let mut runs: Vec<(usize, String)> = Vec::new();
+    let mut position = 0;
+    let mut continues_run = false;
+    for child in node.children() {
+        if child.is_element() {
+            position += 1;
+            continues_run = false;
+        } else if child.is_pi() {
+            continues_run = false;
+        } else if child.is_text()
+            && let Some(text) = child.text()
+        {
+            if let Some((_, run)) = runs.last_mut().filter(|_| continues_run) {
+                run.push_str(text);
+            } else {
+                runs.push((position, text.to_owned()));
+            }
+            continues_run = true;
+        }
+    }
+    runs.retain(|(_, text)| include_space || !text.trim().is_empty());
+    runs
+}
+
+fn other_attrs<'a, 'input>(node: Node<'a, 'input>, identity: bool, path: bool) -> BTreeMap<(Option<&'a str>, &'a str), &'a str> {
+    node.attributes()
+        .filter(|a| a.namespace().is_some() || !(identity && matches!(a.name(), "id" | "class") || path && a.name() == "d"))
+        .map(|a| ((a.namespace(), a.name()), a.value()))
+        .collect()
+}
+
+pub(crate) fn valid_id(value: &str) -> bool {
+    if value.len() > 256 {
+        return false;
+    }
+    let mut chars = value.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+pub(crate) fn valid_class_token(value: &str) -> bool {
+    !value.is_empty() && !value.chars().any(|ch| ch.is_control() || matches!(ch, '\u{fffe}' | '\u{ffff}'))
+}
+
+fn point_in_range(point: Point) -> bool {
+    point.x.abs() <= MAX_COORD && point.y.abs() <= MAX_COORD
+}
+
+fn parse_path(data: &str, remaining: &mut usize) -> Result<BezPath, String> {
+    // The bounded reader accepts a valid prefix. Validate the complete input first.
+    parse_path_with_quads(data).map_err(|error| format!("Invalid SVG path: {error}"))?;
+    let (path, exceeded) = parse_path_data_bounded(data, *remaining);
+    if exceeded {
+        return Err("SVG Source can apply up to 60,000 path elements in one edit".into());
+    }
+    *remaining -= path.elements().len();
+    Ok(path)
+}
+
+/// An edit may change the ID, CSS class list and path data of an existing object. Structure and
+/// other attributes must match the projection, so an unsupported edit cannot silently lose native art.
+pub fn changes(original: &str, draft: &str) -> Result<Vec<SourceEdit>, String> {
+    Ok(changes_with_ids(original, draft)?.edits)
+}
+
+/// Validates changes and retains the draft's projected IDs after an intentional ID edit.
+pub fn changes_with_ids(original: &str, draft: &str) -> Result<SourceChanges, String> {
+    compare_draft(parse(original)?, parse(draft)?, draft)
+}
+
+/// Validate a replay using the bounds on its projection and recorded attributes.
+pub fn replay_changes(source: &str, patches: &[SourcePatch]) -> Result<SourceChanges, String> {
+    let draft = replay_draft(source, patches)?;
+    // The reconstructed XML includes projection whitespace that the original draft could omit.
+    compare_draft(parse(source)?, parse_xml(&draft)?, &draft)
+}
+
+fn compare_draft(old: Document<'_>, new: Document<'_>, draft: &str) -> Result<SourceChanges, String> {
+    if draft.contains("<?xml-stylesheet") && new.descendants().any(|node| node.pi().is_some_and(|pi| pi.target == "xml-stylesheet")) {
+        return Err("SVG Source cannot apply stylesheet processing instructions".into());
+    }
+    let mut keys = HashMap::new();
+    let mut paths = HashMap::new();
+    for n in old.descendants().filter(|n| n.is_element()) {
+        if let Some(key) = key(n) {
+            *keys.entry(key).or_insert(0_u32) += 1;
+        }
+        if let Some(owner) = path_owner(n) {
+            *paths.entry(owner).or_insert(0_u32) += 1;
+        }
+    }
+    let mut all_ids = HashSet::new();
+    let mut parents = HashMap::new();
+    let mut after = new.descendants().filter(|n| n.is_element());
+    let mut changes: Vec<SourceEdit> = Vec::new();
+    let mut patches = Vec::new();
+    let mut indices = HashMap::new();
+    let mut remaining_path_elements = MAX_PATH_ELEMENTS;
+    for a in old.descendants().filter(|n| n.is_element()) {
+        let Some(b) = after.next() else { return Err("Adding or removing SVG elements is unavailable in SVG Source".into()) };
+        let edit_key = key(a).filter(|id| keys.get(id) == Some(&1));
+        let geometry_key = path_owner(a).filter(|id| keys.get(id) == Some(&1) && paths.get(id) == Some(&1));
+        let path_key = edit_key.or(geometry_key);
+        let parent = a.parent_element().and_then(|parent| parents.get(&parent.id())).copied();
+        let include_space = parent.is_some_and(|(_, include_space)| include_space) || matches!(a.tag_name().name(), "text" | "tspan" | "textPath");
+        if a.tag_name() != b.tag_name()
+            || parent.map(|(id, _)| id) != b.parent_element().map(|parent| parent.id())
+            || a.attribute(KEY) != b.attribute(KEY)
+            || payload_text(a, include_space) != payload_text(b, include_space)
+            || other_attrs(a, edit_key.is_some(), path_key.is_some()) != other_attrs(b, edit_key.is_some(), path_key.is_some())
+        {
+            return Err("SVG Source can edit the ID, classes, and path data on existing objects".into());
+        }
+        parents.insert(a.id(), (b.id(), include_space));
+        if let Some(id) = b.attribute("id").filter(|id| !id.is_empty())
+            && !all_ids.insert(id)
+        {
+            return Err("SVG element IDs must be unique".into());
+        }
+        let Some(node) = path_key else { continue };
+        let different = |name| (a.attribute(name) != b.attribute(name)).then(|| b.attribute(name).unwrap_or_default());
+        let id = edit_key.and_then(|_| different("id")).map(str::to_owned);
+        if id.as_ref().is_some_and(|id| !id.is_empty() && !valid_id(id)) {
+            return Err("Use an SVG ID beginning with a letter or underscore, with letters, numbers, periods, hyphens or underscores".into());
+        }
+        if id.as_ref().is_some_and(|id| id.starts_with(crate::import::MADE_UP_ID)) {
+            return Err(format!("SVG IDs starting with {} are reserved for SVG import", crate::import::MADE_UP_ID));
+        }
+        let class = edit_key.and_then(|_| different("class")).map(|classes| classes.split_ascii_whitespace().map(str::to_owned).collect::<Vec<_>>());
+        if class.as_ref().is_some_and(|classes| classes.len() > MAX_CLASSES || classes.iter().any(|c| c.len() > MAX_CLASS_BYTES)) {
+            return Err(format!("SVG Source supports up to {MAX_CLASSES} classes per object, each up to {MAX_CLASS_BYTES} bytes"));
+        }
+        if class.as_ref().is_some_and(|classes| classes.iter().any(|class| !valid_class_token(class))) {
+            return Err("SVG Source classes must use characters that SVG export can preserve".into());
+        }
+        let path = different("d")
+            .map(|value| -> Result<SourcePathEdit, String> {
+                let bezier = parse_path(value, &mut remaining_path_elements)?;
+                let path = PathData::from_bezpath(&bezier);
+                if a.tag_name().name() != "path" || path.is_empty() {
+                    return Err("Enter a nonempty path description in the d attribute".into());
+                }
+                let valid = path
+                    .subpaths
+                    .iter()
+                    .flat_map(|subpath| &subpath.anchors)
+                    .all(|anchor| [anchor.p, anchor.h_in, anchor.h_out].into_iter().all(point_in_range));
+                if !valid {
+                    return Err("Path coordinates are outside VectorCraft's drawing range".into());
+                }
+                Ok(SourcePathEdit { path, original: a.attribute("d").unwrap_or_default().to_owned() })
+            })
+            .transpose()?;
+        if id.is_some() || class.is_some() || path.is_some() {
+            let attribute_edits =
+                [(SourceAttribute::Id, id.is_some()), (SourceAttribute::Class, class.is_some()), (SourceAttribute::D, path.is_some())];
+            for (attribute, changed) in attribute_edits {
+                if changed {
+                    let after = match attribute {
+                        SourceAttribute::Id => id.as_ref().filter(|value| !value.is_empty()).cloned(),
+                        SourceAttribute::Class => class.as_ref().filter(|classes| !classes.is_empty()).map(|classes| classes.join(" ")),
+                        SourceAttribute::D => path.as_ref().map(|edit| crate::export::source_path_data(&edit.path)),
+                    };
+                    let submitted_path = if attribute == SourceAttribute::D { different("d").map(str::to_owned) } else { None };
+                    patches.push(SourcePatch { node, attribute, before: a.attribute(attribute.name()).map(str::to_owned), after, submitted_path });
+                }
+            }
+            let index = *indices.entry(node).or_insert(changes.len());
+            if let Some(change) = changes.get_mut(index) {
+                change.id = id.or(change.id.take());
+                change.class = class.or(change.class.take());
+                change.path = path.or(change.path.take());
+            } else {
+                changes.push(SourceEdit { node, id, class, path });
+            }
+        }
+    }
+    if after.next().is_some() {
+        return Err("Adding or removing SVG elements is unavailable in SVG Source".into());
+    }
+    let ids = changes.iter().any(|edit| edit.id.is_some()).then(|| {
+        new.descendants()
+            .filter(|n| n.is_element())
+            .filter_map(|n| {
+                let node = key(n).filter(|id| keys.get(id) == Some(&1))?;
+                let id = n.attribute("id").filter(|id| !id.is_empty()).map(str::to_owned);
+                Some((node, id))
+            })
+            .collect()
+    });
+    Ok(SourceChanges { edits: changes, ids, patches })
+}
+
+/// Rebuild a draft from recorded attribute changes. Refuse missing, conflicting or ambiguous targets.
+/// The normal source validator still checks the result before the native document is changed.
+pub fn replay_draft(source: &str, patches: &[SourcePatch]) -> Result<String, String> {
+    let bytes = patches.iter().flat_map(|patch| [patch.before.as_deref(), patch.after.as_deref()]).flatten().map(str::len).sum::<usize>();
+    let submitted_bytes = patches.iter().filter_map(|patch| patch.submitted_path.as_deref()).map(str::len).sum::<usize>();
+    if patches.len() > 60_000 || bytes > 2 * MAX_BYTES || submitted_bytes > MAX_BYTES {
+        return Err("The recorded SVG Source edit is too large".into());
+    }
+    if patches.iter().any(|patch| patch.attribute != SourceAttribute::D && patch.submitted_path.is_some()) {
+        return Err("Only SVG Source path edits can have submitted path data".into());
+    }
+    let pending: HashMap<_, _> = patches.iter().map(|patch| ((patch.node, patch.attribute), patch)).collect();
+    if pending.len() != patches.len() {
+        return Err("The recorded SVG Source edit repeats a target attribute".into());
+    }
+    let document = parse(source)?;
+    let mut seen = HashSet::new();
+    let mut replacements = Vec::new();
+    for element in document.descendants().filter(|node| node.is_element()) {
+        for attribute in [SourceAttribute::Id, SourceAttribute::Class, SourceAttribute::D] {
+            let Some(target) = attribute.owner(element).map(|node| (node, attribute)) else { continue };
+            let Some(patch) = pending.get(&target) else { continue };
+            let name = attribute.name();
+            if !seen.insert(target) {
+                return Err("The recorded SVG Source target is ambiguous".into());
+            }
+            let current = element.attribute_node(name);
+            let value = current.map(|attr| attr.value());
+            let needs_submitted_path = patch.submitted_path.is_some() && patch.after == patch.before;
+            if attribute.same_projected_value(value, patch.after.as_deref()) && !needs_submitted_path {
+                continue;
+            }
+            if !attribute.same_projected_value(value, patch.before.as_deref()) {
+                return Err("A recorded SVG Source attribute has changed".into());
+            }
+            let range = match current {
+                Some(attr) => attr.range(),
+                None => {
+                    let start = element.range().start;
+                    let name_end =
+                        source[start..].find(|ch: char| ch.is_ascii_whitespace() || matches!(ch, '/' | '>')).ok_or("Missing SVG tag end")?;
+                    let insertion = start + name_end;
+                    insertion..insertion
+                }
+            };
+            let replacement = patch.submitted_path.as_ref().or(patch.after.as_ref()).map_or_else(String::new, |value| {
+                let space = if current.is_none() { " " } else { "" };
+                format!("{space}{name}=\"{}\"", craft_xml::esc_attr(value))
+            });
+            replacements.push((range, replacement));
+        }
+    }
+    if seen.len() != pending.len() {
+        return Err("A recorded SVG Source object is missing".into());
+    }
+    replacements.sort_by_key(|(range, _)| (range.start, range.end));
+    let mut draft = String::with_capacity(source.len());
+    let mut last = 0;
+    for (range, replacement) in replacements {
+        draft.push_str(&source[last..range.start]);
+        draft.push_str(&replacement);
+        last = range.end;
+    }
+    draft.push_str(&source[last..]);
+    Ok(draft)
+}
+
+/// Records the emitted IDs, preserving names still assigned outside the projection.
+pub fn retain_ids(doc: &mut NativeDocument, ids: &HashMap<NodeId, Option<String>>, previous: &HashMap<NodeId, String>) -> Result<(), String> {
+    let projected: HashSet<_> = ids.values().filter_map(Option::as_deref).collect();
+    if let Some(id) = previous.iter().filter_map(|(node, id)| (!ids.contains_key(node) && projected.contains(id.as_str())).then_some(id)).min() {
+        return Err(format!("SVG ID is already assigned to an object outside SVG Source: {id}"));
+    }
+    let changed_ids: HashSet<_> =
+        ids.iter().filter_map(|(node, id)| previous.get(node).filter(|old| id.as_ref() != Some(*old)).map(String::as_str)).collect();
+    let mut retained = Vec::with_capacity(previous.len());
+    let mut breaks_link = false;
+    doc.walk(|node| {
+        if !breaks_link
+            && !changed_ids.is_empty()
+            && let Some(fragment) = node.url().and_then(|url| url.trim_ascii().strip_prefix('#'))
+        {
+            breaks_link =
+                changed_ids.contains(fragment) || (fragment.contains('%') && changed_ids.contains(crate::import::percent_decoded(fragment).as_str()));
+        }
+        let Some(base) = object_id_name(node, true).map(sanitize_id) else { return };
+        let id = match ids.get(&node.id) {
+            Some(id) => id.as_deref(),
+            None => previous.get(&node.id).map(String::as_str),
+        };
+        if let Some(id) = id {
+            retained.push(SvgSourceId { node: node.id, id: id.to_owned(), base });
+        }
+    });
+    if breaks_link {
+        return Err("Changing this SVG ID would break a link to an object in this drawing".into());
+    }
+    doc.retain_svg_source_ids(retained);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SOURCE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg"><path data-vc-source-node="42" id="mark" d="M0 0 L10 10"/></svg>"#;
+
+    #[test]
+    fn svg_source_import_preserves_custom_object_and_layer_ids() {
+        let input = r#"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="100">
+            <g id="custom-layer" data-name="Layer Name">
+                <path id="custom-path" data-name="Path Name" d="M10 10 L50 10 L50 50 Z"/>
+                <path d="M60 10 L100 10 L100 50 Z"/>
+            </g>
+            <g id="other-layer"><path d="M10 60 L50 60 L50 90 Z"/></g>
+        </svg>"#;
+        for id in ["custom-layer", "Layer_Name-2"] {
+            let doc = crate::import(&input.replace("custom-layer", id)).unwrap();
+            let children = doc.layers[0].children().unwrap();
+            assert_eq!(children[1].name, None);
+            assert!(children[1].extras().attrs.as_ref().is_none_or(|attrs| attrs.svg_id.is_none()));
+            let exported = crate::export(&doc, &Default::default());
+            assert!(exported.contains(&format!("id=\"{id}\"")) && exported.contains("data-name=\"Layer Name\""), "{exported}");
+            assert!(exported.contains("id=\"custom-path\"") && exported.contains("data-name=\"Path Name\""), "{exported}");
+        }
+
+        for id in ["Logo-2", "u012345abcd-Logo-2"] {
+            let input = format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><path id="{id}" data-name="Logo" d="M10 10 L50 10 L50 50 Z"/></svg>"#);
+            let doc = crate::import(&input).unwrap();
+            let path = &doc.layers[0].children().unwrap()[0];
+            assert_eq!(path.extras().attrs.as_ref().and_then(|attrs| attrs.svg_id.as_deref()), Some(id));
+            let exported = crate::export(&doc, &Default::default());
+            assert!(exported.contains(&format!(r#"id="{id}" data-name="Logo""#)), "{exported}");
+        }
+
+        let root = r#"<svg xmlns="http://www.w3.org/2000/svg" id="custom-root" data-name="Root Layer" width="120" height="100">
+            <path d="M10 10 L50 10 L50 50 Z"/>
+        </svg>"#;
+        let exported = crate::export(&crate::import(root).unwrap(), &Default::default());
+        assert!(exported.contains("id=\"custom-root\"") && exported.contains("data-name=\"Root Layer\""), "{exported}");
+    }
+
+    #[test]
+    fn svg_source_import_leaves_derived_and_unsupported_ids_unset() {
+        for (id, label) in [
+            ("Layer_Name", "Layer Name"),
+            ("u0123456789-Layer_Name", "Layer Name"),
+            ("custom:layer", "Layer Name"),
+            (&"a".repeat(257), "Layer Name"),
+            ("unchanged", ""),
+        ] {
+            let label_attr = if label.is_empty() { String::new() } else { format!(r#" data-name="{label}""#) };
+            let path = r#"<path d="M10 10 L50 10 L50 50 Z"/>"#;
+            for input in [
+                format!(r#"<svg xmlns="http://www.w3.org/2000/svg" id="{id}"{label_attr}>{path}</svg>"#),
+                format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><g id="{id}"{label_attr}>{path}</g></svg>"#),
+                format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><path id="{id}"{label_attr} d="M10 10 L50 10 L50 50 Z"/></svg>"#),
+            ] {
+                let doc = crate::import(&input).unwrap();
+                let mut found = false;
+                doc.walk(|node| {
+                    found |= node.name.as_deref() == Some(if label.is_empty() { id } else { label });
+                    assert!(node.extras().attrs.as_deref().is_none_or(|attrs| attrs.svg_id.is_none()), "{input}");
+                });
+                assert!(found, "{input}");
+            }
+        }
+
+        let input = r#"<svg xmlns="http://www.w3.org/2000/svg">
+            <path id="Logo_A" data-name="Logo A" d="M10 10 L50 10 L50 50 Z"/>
+            <path id="second" d="M60 10 L100 10 L100 50 Z"/>
+        </svg>"#;
+        let mut original = crate::import(input).unwrap();
+        original.node_mut_at(&[0, 1]).unwrap().name = Some("Logo_A".into());
+        for opts in [ExportOptions::default(), ExportOptions { object_ids: crate::ObjectIds::Unique, ..Default::default() }] {
+            let exported = crate::export(&original, &opts);
+            assert!(exported.contains(r#"Logo_A" data-name="Logo A""#), "{exported}");
+            assert!(exported.contains(r#"Logo_A-2" data-name="Logo_A""#), "{exported}");
+            let mut imported = crate::import(&exported).unwrap();
+            let children = imported.layers[0].children().unwrap();
+            assert_eq!(children.len(), 2);
+            assert_eq!(children[0].name.as_deref(), Some("Logo A"));
+            assert_eq!(children[1].name.as_deref(), Some("Logo_A"));
+            for child in children {
+                assert!(child.extras().attrs.as_ref().is_none_or(|attrs| attrs.svg_id.is_none()), "{exported}");
+            }
+            imported.node_mut_at(&[0, 1]).unwrap().name = Some("Renamed Logo".into());
+            let renamed = crate::export(&imported, &opts);
+            assert!(renamed.contains(r#"Renamed_Logo" data-name="Renamed Logo""#), "{renamed}");
+        }
+    }
+
+    #[test]
+    fn only_supported_attributes_are_changed() {
+        let next = SOURCE.replace("id=\"mark\"", "id=\"icon\" class=\"brand primary\"").replace("L10 10", "L20 15");
+        let edits = changes(SOURCE, &next).unwrap();
+        let [edit] = edits.as_slice() else { panic!("expected exactly one edit") };
+        assert_eq!(edit.node, NodeId(42));
+        assert_eq!(edit.id.as_deref(), Some("icon"));
+        assert_eq!(edit.class.as_deref(), Some(["brand".to_owned(), "primary".to_owned()].as_slice()));
+        assert!(edit.path.is_some());
+        assert!(changes(SOURCE, &next.replace("node=\"42\"", "node=\"43\"")).is_err());
+        assert!(changes(SOURCE, &next.replace("L20 15", "Lbad")).is_err());
+        assert!(changes(SOURCE, &next.replace("id=\"icon\"", "id=\"icon\" opacity=\"0.5\"")).is_err());
+    }
+
+    #[test]
+    fn source_rejects_reserved_import_ids() {
+        let reserved = SOURCE.replace("id=\"mark\"", "id=\"vectorcraft-id-12\"");
+        let Err(error) = changes(SOURCE, &reserved) else { panic!("expected a reserved ID error") };
+        assert!(error.contains("reserved for SVG import"), "{error}");
+
+        let draft = SOURCE.replace("id=\"mark\"", "id=\"brand-12\"");
+        let edits = changes(SOURCE, &draft).unwrap();
+        assert_eq!(edits[0].id.as_deref(), Some("brand-12"));
+        assert!(changes(&reserved, &reserved.replace("L10 10", "L20 20")).is_ok());
+    }
+
+    #[test]
+    fn svg_source_patch_records_committed_geometry() {
+        let mut doc = NativeDocument::new(100.0, 100.0);
+        let layer = doc.layers[0].id;
+        let id = doc.alloc_id();
+        let original = SOURCE.replace("node=\"42\"", &format!("node=\"{}\"", id.0));
+        let requested = original.replace("L10 10", "L20 10.2");
+        let committed = original.replace("L10 10", "L20 10");
+        let path = PathData::from_bezpath(&BezPath::from_svg("M0 0 L20 10").unwrap());
+        let node = vectorcraft_doc::Node::path(id, path, vectorcraft_doc::Appearance::default_art());
+        doc.insert(Some(layer), 0, node).unwrap();
+        let mut patches = changes_with_ids(&original, &requested).unwrap().patches;
+        for patch in &mut patches {
+            patch.capture_committed_path(&doc);
+        }
+        assert_eq!(replay_draft(&committed, &patches).unwrap(), committed);
+    }
+
+    #[test]
+    fn svg_source_replays_a_path_edit_that_used_space_from_indentation() {
+        let indent = MAX_BYTES - SOURCE.len() - 1;
+        let original = SOURCE.replace("<path", &format!("\n{}<path", " ".repeat(indent)));
+        let requested = format!("L20{}10.123456789", " ".repeat(256));
+        let growth = requested.len() - "L10 10".len();
+        let draft = SOURCE.replace("<path", &format!("\n{}<path", " ".repeat(indent - growth))).replace("L10 10", &requested);
+        let changes = changes_with_ids(&original, &draft).unwrap();
+        let untrimmed = original.replace("L10 10", &requested);
+        assert!(untrimmed.len() > MAX_BYTES);
+        assert!(changes_with_ids(&original, &untrimmed).is_err());
+
+        let replay = replay_changes(&original, &changes.patches).unwrap();
+        let [edit] = replay.edits.as_slice() else { panic!("expected one path edit") };
+        let path = &edit.path.as_ref().unwrap().path;
+        assert_eq!(path.subpaths[0].anchors[1].p, Point::new(20.0, 10.123456789));
+    }
+
+    #[test]
+    fn svg_source_refuses_classes_that_export_would_discard() {
+        let rejected = SOURCE.replace("id=\"mark\"", "id=\"mark\" class=\"a&#x7f;b\"");
+        assert!(changes(SOURCE, &rejected).is_err());
+    }
+
+    #[test]
+    fn svg_source_id_limits_apply_only_to_new_ids() {
+        let legacy = SOURCE.replace("mark", "café");
+        let with_class = legacy.replace("id=\"café\"", "id=\"café\" class=\"primary\"");
+        assert_eq!(changes(&legacy, &with_class).unwrap()[0].id, None);
+        let allowed = format!("_A9-.{}", "a".repeat(251));
+        let draft = legacy.replace("café", &allowed);
+        assert_eq!(changes(&legacy, &draft).unwrap()[0].id.as_deref(), Some(allowed.as_str()));
+        for value in ["café2", "1new", "new:name", &format!("{allowed}a")] {
+            assert!(changes(&legacy, &legacy.replace("café", value)).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn empty_ids_clear_multiple_projected_objects() {
+        let original = SOURCE.replace("</svg>", "<path data-vc-source-node=\"43\" id=\"other\"/></svg>");
+        let draft = original.replace("id=\"mark\"", "id=\"\"").replace("id=\"other\"", "id=\"\"");
+        let changes = changes_with_ids(&original, &draft).unwrap();
+        assert_eq!(changes.edits.len(), 2);
+        assert_eq!(changes.ids.unwrap(), HashMap::from([(NodeId(42), None), (NodeId(43), None)]));
+    }
+
+    #[test]
+    fn path_edits_require_the_original_native_geometry() {
+        let edits = changes(SOURCE, &SOURCE.replace("L10 10", "L20 15")).unwrap();
+        let edit = edits[0].path.as_ref().unwrap();
+        let path = |text| PathData::from_bezpath(&BezPath::from_svg(text).unwrap());
+        assert!(edit.matches_native(&path("M0 0 L10 10")));
+        assert!(!edit.matches_native(&path("M0 0 L5 5")));
+        let outside = SOURCE.replace("L10 10", &format!("L{} 10", MAX_COORD * 2.0));
+        assert!(changes(SOURCE, &outside).is_err());
+    }
+
+    #[test]
+    fn svg_source_accepts_normal_arcs_and_bounds_the_conversion() {
+        let arc = "M0 0 h10 v10 a10 10 0 0 1 10 10 z";
+        let edited = SOURCE.replace("M0 0 L10 10", arc);
+        assert!(changes(SOURCE, &edited).unwrap()[0].path.is_some());
+        assert!(parse_path(arc, &mut 3).unwrap_err().contains("path elements"));
+        let outside = SOURCE.replace("L10 10", &format!("A10 10 0 0 1 {} 10", MAX_COORD * 2.0));
+        assert!(changes(SOURCE, &outside).is_err_and(|error| error.contains("drawing range")));
+    }
+
+    #[test]
+    fn formatting_is_ignored_except_where_text_whitespace_is_visible() {
+        let original = r#"<svg xmlns="http://www.w3.org/2000/svg"><g><text><tspan> a</tspan></text></g></svg>"#;
+        let formatted = original.replace("<g>", "\n <g>").replace("<text>", "<!-- group --> <text>");
+        assert!(changes(original, &formatted).unwrap().is_empty());
+        assert!(changes(original, &formatted.replace("> a<", ">a<")).is_err());
+        assert!(changes(original, &formatted.replace("<g>", "<g/>").replace("</g>", "")).is_err());
+    }
+
+    #[test]
+    fn svg_source_ignores_comments_inside_text_runs() {
+        let original = r#"<svg xmlns="http://www.w3.org/2000/svg"><text>ab<tspan>cd</tspan>ef</text></svg>"#;
+        let commented = original.replace(">ab<", ">a<!-- note -->b<").replace(">cd<", ">c<!-- note -->d<");
+        assert_eq!(changes(original, &commented).unwrap().len(), 0);
+        let changed = commented.replace("-->d", "-->x");
+        assert!(changes(original, &changed).is_err_and(|error| error.contains("can edit the ID, classes, and path data")));
+        let reordered = original.replace("ab<tspan>cd</tspan>ef", "a<tspan>cd</tspan>bef");
+        assert!(changes(original, &reordered).is_err_and(|error| error.contains("can edit the ID, classes, and path data")));
+        let moved = original.replace("ab<tspan>cd</tspan>ef", "<tspan>cd</tspan>ab<g/>ef");
+        let original = original.replace("</tspan>ef", "</tspan><g/>ef");
+        assert!(changes(&original, &moved).is_err_and(|error| error.contains("can edit the ID, classes, and path data")));
+    }
+
+    #[test]
+    fn stylesheet_processing_instructions_are_rejected() {
+        let draft = format!("<?xml-stylesheet type=\"text/css\"?>\n{SOURCE}");
+        assert_eq!(changes(SOURCE, &draft).err().as_deref(), Some("SVG Source cannot apply stylesheet processing instructions"));
+        let comment = format!("<!-- <?xml-stylesheet type=\"text/css\"?> -->\n{SOURCE}");
+        assert!(changes(SOURCE, &comment).unwrap().is_empty());
+    }
+}
