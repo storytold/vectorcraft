@@ -2709,7 +2709,43 @@ space or an underscore for the hyphen, or without it.
 {"name":"run_command","arguments":{"command":"paint.editGradient","params":{"method":"hue-clockwise"}}}
 ```
 
-Freeform gradients: `paint.editGradient {kind: "freeform"}` places four or more colour points inside each selected
+### Contour gradients
+
+Enable **Show Contour Gradient Type** in Preferences › General › Gradients, or set
+`showContourGradient` with `prefs.set`, to choose the Contour type. Contour gradients remain
+visible in documents when the preference is off.
+
+`paint.setFill` and `paint.setStroke` accept a paint with `gradient.kind` set to `contour`
+and optional `gradient.contour` settings. `paint.editGradient` can change either setting
+without replacing the stops. `distance` is a positive length in points, up to 4,000,000.
+The defaults are 12 points and `inward`. An inward gradient starts at the outline and holds
+the last color beyond the chosen distance. An outward gradient uses the first color inside
+the shape and grades out to the last color at the edge of its painted extent. A contour stroke
+uses the stroke's outline, including its two sides, caps, and joins. Selection spanning
+requires a linear, radial, conic, or diamond gradient.
+
+```json
+{"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"showContourGradient","value":true}}}
+{"name":"run_command","arguments":{"command":"paint.editGradient","params":{"kind":"contour","contour":{"direction":"outward","distance":18}}}}
+```
+
+Native VectorCraft files keep the settings editable. SVG, PDF and EPS export their appearance
+as images and report the conversion. PDF 1.3 clips opaque contour images at their edges.
+PDF 1.3 requires flattening if a covered contour sample has ramp opacity below 100% or
+a solid fallback uses a translucent first stop. Zero-opacity paint rows are skipped.
+Editable `.ai` and metafile exports report their flat-color fallback.
+Resolution decreases for large or complex paths. When sampling exceeds its limits, the canvas
+and exports report the first-stop fallback when used. PDF and EPS warn when that fallback
+loses mixed inks. PDF, SVG, and EPS warn if a contour stroke outline cannot be written.
+EPS reports the omission if the fallback exceeds the remaining page budget.
+PDF omits artwork whose opacity mask cannot be fully written.
+`ui.inspect` sets `contourGradientFallback` when the canvas substitutes the first stop.
+Rasterize includes the outward band unless you enable Create Clipping Mask.
+CSS palette export skips contour swatches.
+
+### Freeform gradients
+
+`paint.editGradient {kind: "freeform"}` places four or more colour points inside each selected
 object (coloured along the stops; `mode: "points"|"lines"` is the Draw toggle). `paint.freeform.get` lists the points
 (document coordinates), lines and the selected point; `paint.freeform.addPoint {at, color?, opacity?, spread?,
 line?}`, `setPoint {index?, …}`, `deletePoint {index?}`, `addLine {points}`, `splitLine {line, segment, t?}` and
@@ -20729,6 +20765,9 @@ lands where it was drawn.
   right with a space between them. Each line becomes a left-aligned paragraph whose leading is the distance from the
   baseline above, so the lines stay where they were. Character styles stay; the object takes the top-left piece's
   place and paint. Returns `{id, joined, lines}`.
+  Both point text commands skip pieces whose character contour would change when baking their scale. A partial
+  result includes `warning` and `skipped: [{id, reason}]`. If no pieces can be merged after a contour refusal, the
+  command returns the contour error.
 - `addon.cleanup.removeBreaks {kind, ids?}` removes the forced line breaks (`kind: "line"`) or paragraph returns
   (`"paragraph"`) in the characters selected with a Type tool, else in all the text of the selected type. After
   Select All in a frame of threaded text, it removes them from the text of every frame of the story, locked and hidden

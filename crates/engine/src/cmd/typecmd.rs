@@ -50,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Scale Text Attributes",
             ["Type"],
             None,
-            "{ids?|id?} bake each selected type object's transform scale into its character sizes (leading, baseline shift and horizontal scale included), leaving rotation and position in the affine → {ids, changed}",
+            "{ids?|id?} bake each selected type object's transform scale into its character sizes (leading, baseline shift and horizontal scale included), leaving rotation and position in the affine. A bake that cannot preserve a character contour is refused for that object → {ids, changed, skipped?: [{id, reason}], warning?}",
             scale_text_attributes_enabled,
             scale_text_attributes
         ),
@@ -646,21 +646,36 @@ fn scale_text_attributes_enabled(s: &Session) -> std::result::Result<(), String>
 fn scale_text_attributes(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "type.scaleTextAttributes";
     let ids = text_targets(s, p, C)?;
-    let changed = s.edit("Scale Text Attributes", |d, _| {
+    let (changed, skipped) = s.edit("Scale Text Attributes", |d, _| {
         let mut n = 0usize;
+        let mut skipped = Vec::new();
         for id in &ids {
             let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|node| &mut node.kind) else { continue };
-            if t.scale_text_attributes() {
-                refresh_bounds(t);
-                n += 1;
+            match t.try_scale_text_attributes() {
+                Ok(true) => {
+                    refresh_bounds(t);
+                    n += 1;
+                }
+                Ok(false) => {}
+                Err(reason) => skipped.push((id.0, reason)),
             }
         }
         if n == 0 {
-            return Err(EngineError::Other("Scale Text Attributes: selected type has no scale to bake".into()));
+            let reason = skipped.first().map_or("Scale Text Attributes: selected type has no scale to bake", |(_, reason)| *reason);
+            return Err(EngineError::Other(reason.into()));
         }
-        Ok(n)
+        Ok((n, skipped))
     })?;
-    Ok(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "changed": changed }))
+    Ok(with_contour_scale_warning(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "changed": changed }), &skipped))
+}
+
+/// Report the text whose character contour prevented a scale bake during a partial edit.
+pub(crate) fn with_contour_scale_warning(mut result: Value, skipped: &[(u64, &'static str)]) -> Value {
+    if !skipped.is_empty() {
+        result["warning"] = json!("Some text was skipped because scaling could not preserve its character contour.");
+        result["skipped"] = json!(skipped.iter().map(|(id, reason)| json!({ "id": id, "reason": reason })).collect::<Vec<_>>());
+    }
+    result
 }
 
 /// A path (or compound path) of `outline`, a piece of type `t`'s outline in text space, painted as

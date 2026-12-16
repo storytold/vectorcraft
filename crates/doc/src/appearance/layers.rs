@@ -280,18 +280,20 @@ impl StrokeLayer {
         let side = self.side_reach(true).max(self.side_reach(false));
         let miter = if self.join == LineJoin::Miter { self.miter_limit.max(1.0) } else { 1.0 };
         let cap = if self.cap == LineCap::Square { std::f64::consts::SQRT_2 } else { 1.0 };
-        (side * miter.max(cap)).max(self.arrow_reach())
+        (side * miter.max(cap)).max(self.arrow_reach()) + self.paint.contour_outset()
     }
     /// The box an unplaced gradient on this stroke fits to (see [`stroke_paint_bounds`]).
     pub fn paint_bounds(&self, geometric: craft_geom::Rect) -> craft_geom::Rect {
         stroke_paint_bounds(geometric, self.width)
     }
     /// The gradient this stroke lays along or across its path: its linear or radial gradient
-    /// paint when [`Self::gradient_mode`] isn't Within (freeform gradients always paint within).
+    /// paint when [`Self::gradient_mode`] isn't Within. Freeform and contour gradients use the
+    /// stroke's outline.
     pub fn path_gradient(&self) -> Option<&vectorcraft_color::GradientPaint> {
         match &self.paint {
             Paint::Gradient(g)
-                if self.gradient_mode != StrokeGradientMode::Within && g.gradient.kind != vectorcraft_color::GradientKind::Freeform =>
+                if self.gradient_mode != StrokeGradientMode::Within
+                    && !matches!(g.gradient.kind, vectorcraft_color::GradientKind::Freeform | vectorcraft_color::GradientKind::Contour) =>
             {
                 Some(g)
             }

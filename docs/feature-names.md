@@ -30,3 +30,15 @@ overrides this with perpendicular bending.
   its community pages); our name shares none of its words.
 - **Decision:** keep the name. It describes what the option does in ordinary words, and no conflict was found.
   The direct register searches above remain open.
+
+## Contour Gradient
+
+Checked on 2026-12-15. The name describes a color ramp that follows an artwork outline. The
+same phrase describes an edge effect, an outline option, and a gradient fill category in three
+unrelated products. [AbsentMotion effect guide](https://absentmotion.com/effects/contourgradient),
+[Graphite Outline node](https://www.graphite.art/learn/node-catalog/raster-effect/outline/),
+[eDesigner Gradient Fill](https://efab.de/products/edesigner/).
+
+The Adobe trademark list contains no exact match for the phrase. An exact-phrase web search
+returned descriptive uses. Direct searches in trademark registers remain open.
+[Adobe Trademark List for General Distribution](https://www.adobe.com/cc-shared/assets/pdf/legal/documents/adobe-trademark-database-external.pdf).
