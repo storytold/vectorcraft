@@ -469,7 +469,16 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                         && e.deps.as_ref().is_none_or(|d| d.current(doc))
                 })
                 .map(|e| {
-                    (e.pixmap.clone(), e.sx, e.sy, (e.failed, e.contour_fallbacks), e.image_left_out, e.draft_sensitive, e.editor_marks, e.lobe_fallback)
+                    (
+                        e.pixmap.clone(),
+                        e.sx,
+                        e.sy,
+                        (e.failed, e.contour_fallbacks),
+                        e.image_left_out,
+                        e.draft_sensitive,
+                        e.editor_marks,
+                        e.lobe_fallback,
+                    )
                 })
         })
     };

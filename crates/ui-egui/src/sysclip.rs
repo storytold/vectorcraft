@@ -1307,8 +1307,10 @@ impl VectorcraftApp {
         let picture = if asked { self.clipboard.try_read_later_with_text(&[BITMAP]) } else { Ok(None) };
         // Hosts with a counter capture the bitmap bytes during the request. Other hosts can
         // return both the bitmap and the text observed after its transfer from the worker.
-        let eager = self.services.clipboard_changes.is_some() || !matches!(picture, Ok(Some(_)));
-        let check = if asked && eager {
+        // Only a bitmap request that returned work reads the check.
+        let returned = matches!(picture, Ok(Some(_)));
+        let eager = self.services.clipboard_changes.is_some() || !returned;
+        let check = if asked && eager && returned {
             self.copy_check(before, asking)
         } else {
             match text {

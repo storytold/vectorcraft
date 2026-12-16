@@ -43,6 +43,8 @@ pub(super) struct Board {
     text_only_has: bool,
     /// How many times `has` was asked.
     has_calls: usize,
+    /// How many times the text alone was read.
+    text_reads: usize,
     /// The clipboard's change counter: every copy and every write moves it.
     changes: u64,
     /// Another app copies this right after the app's next read of the paste order.
@@ -126,8 +128,12 @@ impl ClipboardBackend for Fake {
     }
 
     fn read(&mut self, mimes: &[&str], _limit: u64) -> Result<Option<Flavor>, ClipboardError> {
-        if mimes == [TEXT] && self.board().busy_text_probe {
-            return Err(ClipboardError::Busy);
+        if mimes == [TEXT] {
+            let mut b = self.board();
+            b.text_reads += 1;
+            if b.busy_text_probe {
+                return Err(ClipboardError::Busy);
+            }
         }
         if mimes == [BITMAP] {
             let mut b = self.board();
@@ -1361,6 +1367,19 @@ fn an_address_without_a_usable_bitmap_survives_a_busy_text_probe() {
             assert_eq!(text.plain_text(), address);
         }
     }
+}
+
+/// A paste read off the UI thread reads a picture address once when the clipboard has no bitmap
+/// to take its place, and pastes the address.
+#[test]
+fn an_address_without_a_bitmap_is_read_once() {
+    let address = b"https://example.com/cat.png";
+    let (mut app, board) = app();
+    app.services.clipboard_changes = None;
+    copy_elsewhere(&board, vec![(TEXT, address.to_vec())]);
+    let pasted = system_read(&mut app, true).unwrap().expect("the address");
+    assert_eq!((pasted.mime, pasted.data), (TEXT, address.to_vec()));
+    assert_eq!(board.lock().unwrap().text_reads, 1);
 }
 
 /// A queued bitmap transfer can start after a subsequent copy. Check the text only after

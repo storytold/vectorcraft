@@ -1,6 +1,6 @@
 use super::{
-    CommandSpec, DRAWS_SHAPE, EngineError, JOURNALED_READS, NodeId, Result, SELECTS_GIVEN_IDS, Selection, Session, TAKES_GUIDE_IDS, Value, cmd,
-    find_command, given_ids, guard, strip_replay_only, waits_for_tool_edit,
+    CommandSpec, DRAWS_SHAPE, DocState, EngineError, JOURNALED_READS, NodeId, Result, SELECTS_GIVEN_IDS, Selection, Session, TAKES_GUIDE_IDS, Value,
+    cmd, find_command, given_ids, guard, strip_replay_only, waits_for_tool_edit,
 };
 
 /// A command's result `r` with the warnings of the previews that settling an interaction applied
@@ -41,15 +41,46 @@ impl Session {
         r.map(|v| with_settled_warnings(v, &settled))
     }
 
-    /// `spec`'s `enabled` with `ids` selected instead of the selection, which is then put back.
-    fn enabled_with_selection(&mut self, spec: &CommandSpec, ids: Vec<NodeId>) -> std::result::Result<(), String> {
+    /// `spec`'s `enabled` with a temporary selection, leaving the editing state alone.
+    fn enabled_with_selection(&mut self, spec: &CommandSpec, selection: Selection) -> std::result::Result<(), String> {
         let Some(d) = self.active_mut() else { return (spec.enabled)(self) };
-        let old = std::mem::replace(&mut d.selection, Selection { objects: ids, ..Selection::default() });
+        let old = std::mem::replace(&mut d.selection, selection);
         let r = (spec.enabled)(self);
         if let Some(d) = self.active_mut() {
             d.selection = old;
         }
         r
+    }
+
+    /// Apply `select.set`'s selection filters to already validated object IDs.
+    pub(crate) fn selection_for_given_ids(&self, ids: Option<&[NodeId]>) -> Selection {
+        let mut selection = Selection::default();
+        selection.set(ids.unwrap_or_default().iter().copied());
+        if let Some(st) = self.active() {
+            self.filter_given_selection(st, &st.doc.locked_artboards(), &mut selection);
+        }
+        selection
+    }
+
+    /// Checks whether any validated object ID survives the selection filters.
+    pub(crate) fn any_selectable_given_id(&self, mut ids: impl Iterator<Item = NodeId>) -> bool {
+        let Some(st) = self.active() else { return ids.next().is_some() };
+        let locks = st.doc.locked_artboards();
+        let mut selection = Selection::default();
+        ids.any(|id| {
+            selection.objects.push(id);
+            self.filter_given_selection(st, &locks, &mut selection);
+            !selection.objects.is_empty()
+        })
+    }
+
+    fn filter_given_selection(&self, st: &DocState, locks: &vectorcraft_doc::LockedArtboards<'_>, selection: &mut Selection) {
+        crate::sanity::deselect_hidden(&self.menu, &st.doc, selection);
+        if !locks.is_empty() && !selection.objects.is_empty() {
+            let new_art = st.new_art_on_locked_artboards(locks, &selection.objects, &st.selection.objects, &st.selection.new_art, None);
+            selection.objects.retain(|id| st.doc.layer_object(*id).is_none_or(|n| new_art.contains(&n.id) || !locks.overlaps(n)));
+            selection.new_art = std::sync::Arc::new(new_art);
+        }
     }
 
     /// Error, under the command's own id, at the first of `ids` that is malformed, else at the first
@@ -266,14 +297,28 @@ impl Session {
             let value = guide.0;
             return Err(cmd::bad(id, format!("id {value} is a ruler guide, not an object")));
         }
+        // Selection-only commands apply `select.set` before running. Check enablement against
+        // the objects that selection will keep, including when the requested list is empty.
+        let select_first = SELECTS_GIVEN_IDS
+            .contains(&id)
+            .then(|| {
+                params
+                    .get("ids")
+                    .filter(|v| !v.is_null())
+                    .cloned()
+                    .or_else(|| given.as_ref().map(|ids| ids.iter().map(|i| i.0).collect::<Vec<_>>().into()))
+            })
+            .flatten();
         let enabled = if (id == "edit.clear" && params.get("ids").is_some())
             || (matches!(id, "edit.copy" | "edit.cut") && params.get("selectedArtboards").is_some())
         {
             cmd::has_doc(self)
-        } else if let Some(ids) = given.clone() {
+        } else if select_first.is_some() {
+            self.enabled_with_selection(spec, self.selection_for_given_ids(given.as_deref()))
+        } else if let Some(objects) = given {
             // Objects given as `ids` (or `id`) stand in for the selection: the command is enabled
             // as it is with them selected (#1575).
-            self.enabled_with_selection(spec, ids)
+            self.enabled_with_selection(spec, Selection { objects, ..Selection::default() })
         } else {
             (spec.enabled)(self)
         };
@@ -293,12 +338,6 @@ impl Session {
         // A selection-only command given `ids` (or `id`) selects them first, in the same undo step
         // (#2130); when the command then fails, the selection (and the current layer selecting
         // them made current) goes back to how it was, as when the ids are refused.
-        let select_first = SELECTS_GIVEN_IDS
-            .contains(&id)
-            .then(|| {
-                params.get("ids").filter(|v| !v.is_null()).cloned().or_else(|| given.map(|ids| ids.iter().map(|i| i.0).collect::<Vec<_>>().into()))
-            })
-            .flatten();
         let selected_before = select_first.as_ref().and(self.active()).map(|d| (d.uid, d.selection.clone(), d.active_layer, d.selections));
         // Only a selection command that changes the selection loads its paints for new art: other
         // commands, and clicking what is already selected, keep a sampled paint in the proxies.
