@@ -689,7 +689,7 @@ fn bitmap_gradient_mask_changes_render_and_exports_as_a_soft_mask() {
     let mut s = session();
     let background = rect(&mut s, 0.0, 300.0);
     s.execute("paint.setFill", &json!({"color": "#0000ff", "ids": [background.0]})).unwrap();
-    let image = add_test_bitmap(&mut s, 20.0, 20.0, 200.0, 200.0);
+    add_test_bitmap(&mut s, 20.0, 20.0, 200.0, 200.0);
     let original = Renderer::new().render(doc(&s), 300, 300, Affine::IDENTITY, &RenderOptions::default());
     assert_eq!(original.pixel(40, 100), [220, 30, 10, 255]);
     assert_eq!(original.pixel(210, 100), [220, 30, 10, 255]);
@@ -727,7 +727,7 @@ fn bitmap_gradient_mask_refuses_to_replace_an_existing_opacity_mask() {
     let before_doc = doc(&s).clone();
     let before_selection = s.doc().unwrap().selection.clone();
     let before_undo = s.doc().unwrap().history.undo.len();
-    assert!(s.execute("transparency.makeOpacityMask", &json!({"id": image.0, "gradient": true})).is_err());
+    assert!(s.execute("transparency.makeOpacityMask", &json!({"gradient": true})).is_err());
     assert!(*doc(&s) == before_doc);
     assert_eq!(mask(&s, image), Some(&original_mask));
     assert_eq!(s.doc().unwrap().selection, before_selection);

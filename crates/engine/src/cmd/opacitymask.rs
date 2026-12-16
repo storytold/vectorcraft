@@ -688,7 +688,7 @@ mod tests {
             assert!(s.doc().unwrap().doc.node(id).unwrap().extras().mask.is_none(), "one Undo removes the new mask");
             assert_eq!(s.doc().unwrap().doc.node(id).unwrap().image_corners(), Some(corners));
             s.execute("edit.redo", &json!({})).unwrap();
-            s.execute("transparency.editOpacityMask", &json!({"id": id.0})).unwrap();
+            assert!(s.doc().unwrap().doc.mask_edit.is_some(), "Redo restores the editable mask session");
 
             let start = corners[1] + (corners[2] - corners[1]) * 0.5;
             let end = corners[0] + (corners[3] - corners[0]) * 0.5;
