@@ -1372,9 +1372,9 @@ impl HoldShortcutTest {
     }
 }
 
-/// While the test overlay is open, observe one raw key press and prevent it reaching either the
-/// dialog's widgets or the application's shortcut runtime. Keep the framework dialog rendered
-/// during the test as well: its modal registration gates app commands and native menu equivalents.
+/// While the test overlay is open, observe raw key presses and prevent captured keys reaching the
+/// dialog's widgets or shortcut runtime. Keep modifier events visible to egui's input state; the
+/// framework dialog's modal registration gates app commands and native menu equivalents.
 pub(crate) fn capture_hold_test_input(app: &mut VectorcraftApp, ctx: &egui::Context, raw: &mut egui::RawInput, removed: &mut impl FnMut(usize)) {
     let Some(dialog) = app.shortcuts_dialog.as_mut().filter(|dialog| dialog.hold_test.active || !dialog.hold_test.quarantined.is_empty()) else {
         return;
@@ -1383,14 +1383,6 @@ pub(crate) fn capture_hold_test_input(app: &mut VectorcraftApp, ctx: &egui::Cont
     let now = raw.time.unwrap_or_else(|| ctx.input(|input| input.time));
     let test = &mut dialog.hold_test;
     let mut consumed = Vec::new();
-    let frame_modifiers = raw.modifiers;
-
-    if test.active {
-        // Modifier-only changes can settle an ordinary hold wait. The open framework modal also
-        // makes the runtime discard such waits, while hiding modifiers from this isolated test.
-        test.modifiers_changed(frame_modifiers, now, delay);
-        raw.modifiers = egui::Modifiers::NONE;
-    }
 
     let mut quarantined_key_preceded_text = false;
     let mut focus_lost = !raw.focused;
@@ -1449,7 +1441,6 @@ pub(crate) fn capture_hold_test_input(app: &mut VectorcraftApp, ctx: &egui::Cont
             egui::Event::Paste(_) | egui::Event::Ime(_) if test.active => consumed.push((index, false)),
             egui::Event::ModifiersChanged(modifiers) if test.active => {
                 test.modifiers_changed(*modifiers, now, delay);
-                consumed.push((index, false));
             }
             egui::Event::WindowFocused(false) => {
                 test.active = false;
@@ -1460,9 +1451,6 @@ pub(crate) fn capture_hold_test_input(app: &mut VectorcraftApp, ctx: &egui::Cont
             }
             _ => {}
         }
-    }
-    if test.active {
-        test.modifiers = frame_modifiers;
     }
     test.tick(now, delay);
     if let Some(began_at) = test.began_at.filter(|_| test.feedback == HoldTestFeedback::Holding) {
@@ -2301,7 +2289,6 @@ mod tests {
         app.shortcuts_dialog.as_mut().unwrap().hold_test.begin(None, alt);
 
         let mut raw = egui::RawInput {
-            modifiers: alt,
             events: vec![egui::Event::Key { key: egui::Key::A, physical_key: Some(egui::Key::A), pressed: true, repeat: false, modifiers: alt }],
             ..Default::default()
         };
@@ -2313,6 +2300,10 @@ mod tests {
         let test = &app.shortcuts_dialog.as_ref().unwrap().hold_test;
         assert_eq!(test.key, None, "releasing Alt settles the pending hold");
         assert_eq!(test.feedback, HoldTestFeedback::TooShort);
+        assert!(
+            matches!(raw.events.as_slice(), [egui::Event::ModifiersChanged(modifiers)] if *modifiers == egui::Modifiers::NONE),
+            "the modifier release remains available to update egui's snapshot"
+        );
     }
 
     #[test]
@@ -2324,13 +2315,16 @@ mod tests {
 
         let command = egui::Modifiers { command: true, mac_cmd: true, ctrl: true, ..egui::Modifiers::NONE };
         let raw = egui::RawInput {
-            modifiers: command,
-            events: vec![egui::Event::Key { key: egui::Key::A, physical_key: Some(egui::Key::A), pressed: true, repeat: false, modifiers: command }],
+            events: vec![
+                egui::Event::ModifiersChanged(command),
+                egui::Event::Key { key: egui::Key::A, physical_key: Some(egui::Key::A), pressed: true, repeat: false, modifiers: command },
+            ],
             ..Default::default()
         };
         crate::testing::part_frame(&mut app, &ctx, raw, |app, ui| {
             show(app, ui);
             assert!(crate::menus::native::gate(app, ui.ctx()).modal, "the actual tester frame keeps app-owned native equivalents gated");
+            assert_eq!(ui.ctx().input(|input| input.modifiers), command, "the unfiltered modifier event keeps egui's snapshot current");
             assert_eq!(app.shortcuts_dialog.as_ref().unwrap().hold_test.feedback, HoldTestFeedback::SystemShortcut);
         });
     }
@@ -2356,7 +2350,6 @@ mod tests {
 
         let mut raw = egui::RawInput::default();
         let command = egui::Modifiers { command: true, mac_cmd: true, ctrl: true, ..egui::Modifiers::NONE };
-        raw.modifiers = command;
         raw.events = vec![
             egui::Event::ModifiersChanged(command),
             raw_key(egui::Key::A, true, false),
@@ -2364,8 +2357,11 @@ mod tests {
             raw_key(egui::Key::Escape, true, false),
         ];
         app.raw_input_with_removed_keys(&ctx, &mut raw, |_| {});
-        assert!(raw.events.is_empty(), "test keys never reach ordinary shortcut dispatch");
-        assert_eq!(raw.modifiers, egui::Modifiers::NONE, "test modifiers never reach ordinary shortcut dispatch");
+        assert!(raw.events.iter().all(|event| !matches!(event, egui::Event::Key { .. })), "test keys never reach ordinary shortcut dispatch");
+        assert!(
+            matches!(raw.events.as_slice(), [egui::Event::ModifiersChanged(modifiers)] if *modifiers == command),
+            "the modifier event remains to keep egui's snapshot current"
+        );
         let test = &app.shortcuts_dialog.as_ref().unwrap().hold_test;
         for key in [egui::Key::A, egui::Key::B, egui::Key::Escape] {
             assert!(test.quarantined.iter().any(|held| held.logical == key));
