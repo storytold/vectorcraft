@@ -293,11 +293,14 @@ fn wasm_set() -> Result<Vec<(String, String)>, String> {
 /// It leaves the rustflags alone, so `RUSTFLAGS` and the wasm flags in `.cargo/config.toml` still
 /// apply. The plug-in host is then checked on its own: in the shared build the web crates turn on
 /// its `web-clock` feature, so only this build compiles it without a clock. Both checks run.
+/// The web crates also select getrandom's browser source; the plug-in host alone has none, as an
+/// embedder supplies it, so that build selects getrandom's custom backend (it is only checked,
+/// never linked).
 fn cmd_wasm() -> Result<(), String> {
     let set = wasm_set()?;
-    let check = |set: &[(String, String)]| {
+    let check = |set: &[(String, String)], extra: &[&str]| {
         let mut c = cargo();
-        c.args(WASM_CHECK);
+        c.args(WASM_CHECK).args(extra);
         for (_, id) in set {
             c.args(["-p", id]);
         }
@@ -309,8 +312,10 @@ fn cmd_wasm() -> Result<(), String> {
     if clockless.is_empty() {
         return Err("vectorcraft-plugins is not in the wasm set".to_owned());
     }
-    let shared = check(&set);
-    shared.and(check(&clockless))
+    let shared = check(&set, &[]);
+    // `--config` joins this flag to the wasm flags of `.cargo/config.toml`; `RUSTFLAGS` would replace them.
+    let custom_random = ["--config", "target.wasm32-unknown-unknown.rustflags=[\"--cfg\",\"getrandom_backend=\\\"custom\\\"\"]"];
+    shared.and(check(&clockless, &custom_random))
 }
 
 /// The arguments of [`cmd_wasm`]'s `cargo check`, before its `-p` list.
