@@ -20,7 +20,9 @@ use vectorcraft_engine::WindowView;
 /// the background-work progress and last the message, so a narrow bar elides the message before anything else.
 pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     let held = crate::canvas::held_mods(ui.ctx());
-    let (info, next) = info_text(app, &held);
+    let path_metrics = (app.ui.status_bar_show == StatusBarShow::SelectionPathMetrics).then(|| crate::panels::doc_info::status_bar_path_metrics(app));
+    let path_metrics = path_metrics.flatten();
+    let (info, next) = info_text(app, &held, path_metrics.as_deref());
     if let Some(secs) = next {
         ui.ctx().request_repaint_after(std::time::Duration::from_secs(secs));
     }
@@ -540,6 +542,26 @@ mod tests {
         panel
     }
 
+    #[test]
+    fn selection_path_metrics_are_opt_in_cached_and_show_no_selection_clearly() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        app.run("view.statusBarShow", json!({"show": "selectionPathMetrics"})).unwrap();
+        let mut panel = Panel::new(app, status_bar);
+        panel.room(egui::vec2(1600.0, 300.0));
+        panel.frame();
+        assert!(panel.texts().iter().any(|(text, _)| text == "No artwork selected"));
+
+        let rect = panel.app().run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 10})).unwrap();
+        panel.app().run("select.set", &json!({"ids": [rect["id"].clone()]})).unwrap();
+        panel.frame();
+        let texts = panel.texts();
+        assert!(texts.iter().any(|(text, _)| text.contains("Path Length:") && text.contains("Path Area:")), "{texts:?}");
+        let cached = crate::panels::doc_info::status_bar_path_metrics(panel.app_mut()).unwrap();
+        let repeated = crate::panels::doc_info::status_bar_path_metrics(panel.app_mut()).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&cached, &repeated), "an unchanged document and selection reuse the metrics");
+    }
+
     /// Frames that change nothing the trailing readouts show replay the pointer readout, the timings and the snapping
     /// controls.
     #[test]
@@ -915,12 +937,20 @@ pub enum StatusBarShow {
     Undos,
     /// The profile the active document's colors use.
     ColorProfile,
+    /// The selected paths' total length and area.
+    SelectionPathMetrics,
 }
 
 impl StatusBarShow {
     /// Every choice, in the Show menu's order.
-    pub const ALL: [StatusBarShow; 5] =
-        [StatusBarShow::ArtboardName, StatusBarShow::CurrentTool, StatusBarShow::DateTime, StatusBarShow::Undos, StatusBarShow::ColorProfile];
+    pub const ALL: [StatusBarShow; 6] = [
+        StatusBarShow::ArtboardName,
+        StatusBarShow::CurrentTool,
+        StatusBarShow::DateTime,
+        StatusBarShow::Undos,
+        StatusBarShow::ColorProfile,
+        StatusBarShow::SelectionPathMetrics,
+    ];
 
     /// The `show` param of `view.statusBarShow`.
     pub fn param(self) -> &'static str {
@@ -930,6 +960,7 @@ impl StatusBarShow {
             StatusBarShow::DateTime => "dateTime",
             StatusBarShow::Undos => "undos",
             StatusBarShow::ColorProfile => "colorProfile",
+            StatusBarShow::SelectionPathMetrics => "selectionPathMetrics",
         }
     }
 
@@ -946,6 +977,7 @@ impl StatusBarShow {
             StatusBarShow::DateTime => tl!("Date and Time"),
             StatusBarShow::Undos => tl!("Number of Undos"),
             StatusBarShow::ColorProfile => tl!("Document Color Profile"),
+            StatusBarShow::SelectionPathMetrics => tl!("Selection Path Length and Area"),
         }
     }
 }
@@ -971,7 +1003,7 @@ pub fn set_status_bar_show(app: &mut VectorcraftApp, p: &serde_json::Value) -> R
 /// The info field's text for the choice in the Show menu, and for Date and Time the seconds until
 /// the minute it shows ends (when the bar draws again). Current Tool names the selection tool Cmd
 /// lends while it is held (`held`).
-pub(super) fn info_text(app: &VectorcraftApp, held: &vectorcraft_tools::Mods) -> (String, Option<u64>) {
+pub(super) fn info_text(app: &VectorcraftApp, held: &vectorcraft_tools::Mods, path_metrics: Option<&serde_json::Value>) -> (String, Option<u64>) {
     let st = app.session.active();
     match app.ui.status_bar_show {
         StatusBarShow::CurrentTool => {
@@ -1001,6 +1033,21 @@ pub(super) fn info_text(app: &VectorcraftApp, held: &vectorcraft_tools::Mods) ->
             (text.unwrap_or_default(), None)
         }
         StatusBarShow::ColorProfile => (st.map(|d| color_profile_name(&d.doc)).unwrap_or_default(), None),
+        StatusBarShow::SelectionPathMetrics => {
+            let Some(st) = st else {
+                return (tl!("No document").to_string(), None);
+            };
+            if st.selection.objects.is_empty() {
+                return (tl!("No artwork selected").to_string(), None);
+            }
+            let Some(metrics) = path_metrics else {
+                return (tl!("Path metrics unavailable").to_string(), None);
+            };
+            let unit = app.session.general_unit();
+            let length = unit.format(metrics["pathLength"].as_f64().unwrap_or(0.0));
+            let area = unit.format_area(metrics["pathArea"].as_f64().unwrap_or(0.0));
+            (format!("{}: {length}  {}: {area}", tl!("Path Length"), tl!("Path Area")), None)
+        }
     }
 }
 

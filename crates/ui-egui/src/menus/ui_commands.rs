@@ -535,7 +535,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "view.statusBarShow",
         "Status Bar Show",
         "",
-        "{show: \"artboardName\" | \"currentTool\" | \"dateTime\" | \"undos\" | \"colorProfile\"} the status bar's Show menu (a click on its info field): the field shows the name of the artboard the navigator shows, the tool in use (the default), the date and time (local on the desktop, UTC on the web), the active document's undo and redo step counts, or the profile its colors use (the one assigned for its color mode, else, or when that one is not available, that mode's working space); kept with the UI state; any other value is an error → show",
+        "{show: \"artboardName\" | \"currentTool\" | \"dateTime\" | \"undos\" | \"colorProfile\" | \"selectionPathMetrics\"} the status bar's Show menu (a click on its info field): the field shows the name of the artboard the navigator shows, the tool in use (the default), the date and time (local on the desktop, UTC on the web), the active document's undo and redo step counts, the profile its colors use (the one assigned for its color mode, else, or when that one is not available, that mode's working space), or the selected paths' combined length and area in the document's units; kept with the UI state; any other value is an error → show",
     ),
     ("view.edges", "Hide Edges", "Cmd+H", "{}"),
     ("view.artboards", "Hide Artboards", "Cmd+Shift+H", "{}"),

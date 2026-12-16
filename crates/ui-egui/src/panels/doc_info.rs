@@ -157,6 +157,22 @@ pub(crate) fn info(app: &mut VectorcraftApp) -> Option<Arc<Value>> {
     Some(info)
 }
 
+/// The path metrics for the Status Bar's explicit combined readout. Keep this cache separate from
+/// the Document Info panel: its category and scope choices must not evict or trigger this value.
+pub(crate) fn status_bar_path_metrics(app: &mut VectorcraftApp) -> Option<Arc<Value>> {
+    let st = app.session.active()?;
+    let selection = format!("{:?}", st.selection.objects);
+    let key = (st.uid, st.revision, selection);
+    if let Some((cached, info)) = &app.canvas.status_bar_path_info
+        && *cached == key
+    {
+        return Some(Arc::clone(info));
+    }
+    let info = Arc::new(app.session.execute("document.info", &json!({ "selectionOnly": true, "pathArea": true })).ok()?);
+    app.canvas.status_bar_path_info = Some((key, Arc::clone(&info)));
+    Some(info)
+}
+
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some(i) = info(app) else {
         Text::new(tl!("No document").to_string()).shade(Shade::Muted).show(ui);
