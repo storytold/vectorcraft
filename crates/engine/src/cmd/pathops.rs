@@ -780,7 +780,7 @@ pub(super) fn with_trim_param(s: &mut Session, p: &Value, cmd: &str, run: impl F
 }
 
 /// Commands whose results list each warning in `warningDetails` as well as joining them in `warning`.
-const WARNING_DETAIL_COMMANDS: &[&str] = &["effect.expandAppearance", "object.rasterize"];
+const WARNING_DETAIL_COMMANDS: &[&str] = &["effect.expandAppearance", "object.flattenTransparency", "object.rasterize"];
 
 /// Run with the requested trimming setting and add any outline fallback to the reply.
 pub(super) fn with_trim_warning(trim: bool, run: impl FnOnce() -> Result<Value>) -> Result<Value> {
@@ -812,8 +812,9 @@ fn with_lobe_warning(trim: bool, details: bool, run: impl FnOnce() -> Result<Val
     Ok(result)
 }
 
-/// Rasterize and Expand Appearance list an outline fallback in `warningDetails`, whether it is
-/// their only warning or joins others; commands without the field do not gain it.
+/// Rasterize, Flatten Transparency and Expand Appearance list an outline fallback in
+/// `warningDetails`, whether it is their only warning or joins others; commands without the field
+/// do not gain it.
 #[cfg(test)]
 #[test]
 fn trim_param_lists_lobe_fallback_in_warning_details() {
@@ -821,7 +822,7 @@ fn trim_param_lists_lobe_fallback_in_warning_details() {
 
     let mut s = Session::new();
     let trim = json!({"trimInnerStrokeLobes": true});
-    for cmd in ["object.rasterize", "effect.expandAppearance"] {
+    for cmd in ["object.rasterize", "object.flattenTransparency", "effect.expandAppearance"] {
         let alone = with_trim_param(&mut s, &trim, cmd, |_| {
             note_lobe_fallback();
             Ok(json!({"id": 1}))

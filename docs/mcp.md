@@ -9979,7 +9979,9 @@ override it, at the top level or in `options`. An image that would be larger tha
 rasterized whole. `balance: 0` rasterizes everything; lower balances rasterize groups
 that split into many regions. The result reports `{ids, vector, rasterized, options}`. When an image in the art
 can't be decoded, the image that replaces the art does not show it, and the result also carries `warning`: "an image
-couldn't be decoded and is missing from the picture", the note raster exports give.
+couldn't be decoded and is missing from the picture", the note raster exports give. The result also warns when a
+Rasterize image is made at the resolution of the drawing around it, or when a stroke outline is too complex to trim.
+`warning` joins the warnings with `; `, and `warningDetails` lists them as separate strings.
 
 ```json
 {"name":"run_command","arguments":{"command":"object.flattenTransparency","params":{"ids":[12,15],"preset":"high"}}}

@@ -198,6 +198,7 @@ pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
         && let Some(fields) = out.as_object_mut()
     {
         fields.remove("warning");
+        fields.remove("warningDetails");
     }
     Ok(out)
 }
@@ -224,6 +225,7 @@ fn flatten_roots(s: &mut Session, roots: Vec<NodeId>, o: FlattenOptions) -> Resu
     let mut out = json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "rasterized": rasterized, "vector": vector, "options": options });
     if !warnings.is_empty() {
         out["warning"] = json!(warnings.join("; "));
+        out["warningDetails"] = json!(warnings);
     }
     Ok(out)
 }

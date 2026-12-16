@@ -495,6 +495,32 @@ fn flattening_uses_the_bitmap_effects_grid_for_coverage() {
     assert_eq!(png.get_pixel(50, 50)[3], 0, "the white background clears at the bitmap cutoff");
 }
 
+/// Flatten Transparency joins an undecodable image and a Rasterize band fallback in `warning` and
+/// lists each in `warningDetails`.
+#[test]
+fn flattening_reports_decode_and_rasterize_band_warnings_separately() {
+    let mut s = session(256.0, 256.0, 1);
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    let art = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 256, "height": 256})).unwrap();
+    let image = crate::tests_menucmds::place_undecodable_png(&mut s);
+    s.execute("select.set", &json!({"ids": [image.0, art["id"]]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap();
+    s.execute("transparency.set", &json!({"ids": [group["id"]], "opacity": 40})).unwrap();
+    // The group's 2400 ppi image exceeds the band limits, so the fallback draws its children.
+    let params = json!({"background": "transparent", "useDocumentResolution": false, "resolution": 2400});
+    s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+
+    let flat = s.execute("object.flattenTransparency", &json!({"balance": 0, "lineArtPpi": 72, "preserveAlpha": true})).unwrap();
+    let warnings = [
+        "an image couldn't be decoded and is missing from the picture",
+        "a Rasterize image could not be drawn on its own grid and was made at the resolution of the drawing around it",
+    ];
+    assert_eq!(flat["rasterized"], 1, "{flat}");
+    assert_eq!(flat["warning"], json!(warnings.join("; ")));
+    assert_eq!(flat["warningDetails"], json!(warnings));
+}
+
 /// Save As and Export of an EPS whose flattened Rasterize image is past the band limits each warn
 /// once that the image was made at the resolution of the drawing around it.
 #[test]

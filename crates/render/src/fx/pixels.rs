@@ -12,7 +12,7 @@ use super::{
     Affine, AppearanceItem, Arc, BezPath, Channels, DefaultHasher, Document, FillRule, Frame, GeomContext, Hash, Hasher, Ink, Node, PixelFx,
     RasterFx, Rect, RenderContext, Renderer, Shape, blend_mode, effects, fill_rule, paint, peniko,
 };
-use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
+use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback, without_lobe_fallback};
 
 /// The content to filter. An inner glow's output has an enclosing clip, while a shadow can spread beyond its content.
 pub(super) enum FilterReach {
@@ -1200,6 +1200,7 @@ impl Renderer {
         let band_fallbacks = rasterize_band_fallbacks();
         let tile_counts = (crate::pattern::images_left_out(), crate::pattern::stills_in_draft());
         let marks = [f.editor_marks, f.blended_editor_marks].map(|mark| mark.map(|m| (m, m.get())));
+        let mut lobe_fallback = false;
         self.rasterize_band = Some(Drawing);
         for (rows, part) in bands {
             if vectorcraft_doc::cancel::is_cancelled() {
@@ -1211,7 +1212,9 @@ impl Renderer {
                 let _ = self.charge_stack_work(BAND_STACK_WORK.get());
             }
             // Cull against the whole image so band boundaries do not change which symbols enter the draw.
-            let image = self.rasterize_image(f, r, *part, Some(rect), paint);
+            // Only the kept image contributes stroke warnings to the enclosing draw.
+            let (image, band_lobe_fallback) = without_lobe_fallback(|| with_lobe_fallback(|| self.rasterize_image(f, r, *part, Some(rect), paint)));
+            lobe_fallback |= band_lobe_fallback;
             (self.twice_drawn, self.offscreen_live, self.offscreen_budget) = live;
             let charge = (self.symbol_nodes.saturating_sub(work.0), self.stack_work.saturating_sub(work.1));
             largest_charge = (largest_charge.0.max(charge.0), largest_charge.1.max(charge.1));
@@ -1256,6 +1259,9 @@ impl Renderer {
             note_band_work_fallback(matches!(rejection, WorkDenied));
             add_rasterize_band_fallbacks(1);
             return false;
+        }
+        if lobe_fallback {
+            note_lobe_fallback();
         }
         true
     }

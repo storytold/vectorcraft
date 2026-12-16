@@ -2413,6 +2413,48 @@ fn a_rasterize_image_drawn_in_bands_leaves_out_an_object_with_an_incomplete_mask
     assert!(r.pixel_fx.values().any(|e| e.image_left_out), "the kept raster reports incomplete mask art");
 }
 
+/// A stroke outline fallback in a Rasterize band reaches the draw only when the bands are kept,
+/// not when they are discarded for the frame-resolution retry.
+#[test]
+fn only_kept_rasterize_bands_report_stroke_lobe_fallbacks() {
+    use super::RasterFx;
+    use super::entries::Content;
+    use super::raster::{RASTERIZE_BUDGET, RASTERIZED_FROM_FRAME};
+    use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
+
+    with_small_banded_rasterize(|f, effect| {
+        let node = Node::group(f.doc.layers[0].id, vec![]);
+        let rect = f.visible;
+        let content = Content { node: &node, owner: None, cache: None, reach: rect, object: rect, outline: None, bounds: None, kept: None };
+        let chain = [RasterFx::Rasterize(effect)];
+        for reject in [false, true] {
+            let mut r = Renderer::new();
+            r.set_stack_budget(10);
+            let before = crate::rasterize_band_fallbacks();
+            let from_frame = RASTERIZED_FROM_FRAME.get();
+            let mut painted_band = false;
+            let budget = RASTERIZE_BUDGET.replace(72.0);
+            let ((), lobe_fallback) = with_lobe_fallback(|| {
+                r.pixel_content(&mut f.offscreen_context(12, 12), f, &content, &chain, &mut |r, _, _| {
+                    if r.rasterize_band.is_some() {
+                        painted_band = true;
+                        note_lobe_fallback();
+                        if reject {
+                            assert!(!r.charge_stack_work(11));
+                        }
+                    }
+                });
+            });
+            RASTERIZE_BUDGET.set(budget);
+
+            assert!(painted_band);
+            assert_eq!(crate::rasterize_band_fallbacks() - before, u64::from(reject));
+            assert_eq!(RASTERIZED_FROM_FRAME.get() - from_frame, u64::from(reject));
+            assert_eq!(lobe_fallback, !reject, "only a kept band contributes its stroke warning");
+        }
+    });
+}
+
 /// A Rasterize image past the band limits is made at the frame's resolution and counts one band
 /// fallback in every draw, also when the draw reuses the cached raster.
 #[test]
