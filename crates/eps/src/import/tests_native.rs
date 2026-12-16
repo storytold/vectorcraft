@@ -5869,6 +5869,29 @@ fn a_word_a_later_frame_shows_once_takes_one_of_the_pages_copies() {
     assert!(r.warnings.iter().any(|w| crate::is_loss(w) && w.contains("no text object in the layers")), "{:?}", r.warnings);
 }
 
+/// The page's text object that draws a word a later frame of a thread shows once, once for its
+/// fill and once for its stroke, is that frame's type: its copies are one text object, so they take
+/// the word once and nothing is noted as left out.
+#[test]
+fn a_word_a_later_frame_shows_once_is_its_type_with_its_fill_and_stroke() {
+    // The frames and story of `threaded_area_type_takes_the_pages_type_in_its_later_frames`: the
+    // second frame shows "TWO" once.
+    let frame = |rect: (f64, f64, f64, f64)| {
+        format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {} ] >> /2 << /0 1 >> >> >>", canvas_rect(rect.0, rect.1, rect.2, rect.3))
+    };
+    let frames = [frame((10.0, 60.0, 45.0, 80.0)), frame((55.0, 60.0, 90.0, 80.0))];
+    let doc =
+        document_of(&frames, &[story("ONE\\rTWO\\r", &[0, 1], "/0 0", "/0 0 /1 14.0")]).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
+    let art = native_with_text(&layer("Art", true, &(frame_object(0, 0) + &frame_object(0, 1))), &doc);
+    // The page paints "TWO" twice in place where the frame shows it, as it paints type's fill and
+    // then its stroke: one text object.
+    let page = "0 0 0 1 setcmykcolor /SourceSans3-Regular findfont 14 scalefont setfont 10 66 moveto (ONE) show 55 66 moveto (TWO) show \
+                1 0 0 0 setcmykcolor 55 66 moveto (TWO) show";
+    let r = import(&eps(page, &art)).unwrap();
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|w| crate::is_loss(w)), "{:?}", r.warnings);
+}
+
 /// The text each frame of `doc`'s thread `k` shows, in thread order, once the story flows through
 /// them as the opened document flows it.
 fn threaded_frames_text(doc: &Document, k: usize) -> Vec<String> {
