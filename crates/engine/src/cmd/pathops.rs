@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::appearance::{AppearanceItem, StrokeLayer};
 use vectorcraft_doc::{AnchorRef, Appearance, Document, LockedArtboards, Node, NodeId, NodeKind, SegmentRef, TextObject};
+use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
 use super::edit::{selected_roots, selection_roots};
 use super::expand::{fill_shape, reshaped, seeded};
@@ -28,7 +29,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Unite",
             ["Window", "Pathfinder"],
             None,
-            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry)} operate on the selected objects (back → front) → {ids, warning?: when a selected object is or holds a line or another open path that encloses no area once closed, and so does not change the result's shape (when such a path leaves the result empty, as in Intersect, the error says so)}",
+            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} operate on the selected objects (back → front) → {ids, warning?: a stroke outline was too complex to trim or a selected object is or holds a line or another open path that encloses no area once closed, and so does not change the result's shape (when such a path leaves the result empty, as in Intersect, the error says so)}",
             has_selection,
             |s, p| run_pf(s, p, PathfinderOp::Unite)
         ),
@@ -37,7 +38,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Minus Front",
             ["Window", "Pathfinder"],
             None,
-            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry)} operate on the selected objects (back → front) → {ids, warning?: when a selected object is or holds a line or another open path that encloses no area once closed, and so does not change the result's shape (when such a path leaves the result empty, as in Intersect, the error says so)}",
+            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} operate on the selected objects (back → front) → {ids, warning?: a stroke outline was too complex to trim or a selected object is or holds a line or another open path that encloses no area once closed, and so does not change the result's shape (when such a path leaves the result empty, as in Intersect, the error says so)}",
             has_selection,
             |s, p| run_pf(s, p, PathfinderOp::MinusFront)
         ),
@@ -46,7 +47,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Intersect",
             ["Window", "Pathfinder"],
             None,
-            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry)} operate on the selected objects (back → front) → {ids, warning?: when a selected object is or holds a line or another open path that encloses no area once closed, and so does not change the result's shape (when such a path leaves the result empty, as in Intersect, the error says so)}",
+            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} operate on the selected objects (back → front) → {ids, warning?: a stroke outline was too complex to trim or a selected object is or holds a line or another open path that encloses no area once closed, and so does not change the result's shape (when such a path leaves the result empty, as in Intersect, the error says so)}",
             has_selection,
             |s, p| run_pf(s, p, PathfinderOp::Intersect)
         ),
@@ -55,7 +56,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Exclude",
             ["Window", "Pathfinder"],
             None,
-            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry)} operate on the selected objects (back → front) → {ids, warning?: when a selected object is or holds a line or another open path that encloses no area once closed, and so does not change the result's shape (when such a path leaves the result empty, as in Intersect, the error says so)}",
+            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} operate on the selected objects (back → front) → {ids, warning?: a stroke outline was too complex to trim or a selected object is or holds a line or another open path that encloses no area once closed, and so does not change the result's shape (when such a path leaves the result empty, as in Intersect, the error says so)}",
             has_selection,
             |s, p| run_pf(s, p, PathfinderOp::Exclude)
         ),
@@ -64,7 +65,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Divide",
             ["Window", "Pathfinder"],
             None,
-            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry)} operate on the selected objects (back → front). When open paths are among them, the command stops with an error and leaves the art unchanged if the paths are too many or too complex to map. This happens when the paths it maps, as it prepares them from the selection, have more than 65,536 segments, have more than 131,072 pieces once cut where they meet, or exceed the sweep's work budget, which counts pairs of segments with overlapping bounds. → {ids}",
+            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} operate on the selected objects (back → front). When open paths are among them, the command stops with an error and leaves the art unchanged if the paths are too many or too complex to map. This happens when the paths it maps, as it prepares them from the selection, have more than 65,536 segments, have more than 131,072 pieces once cut where they meet, or exceed the sweep's work budget, which counts pairs of segments with overlapping bounds. → {ids, warning?: a stroke outline was too complex to trim}",
             has_selection,
             |s, p| run_pf(s, p, PathfinderOp::Divide)
         ),
@@ -73,7 +74,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Trim",
             ["Window", "Pathfinder"],
             None,
-            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry)} operate on the selected objects (back → front) → {ids}",
+            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} operate on the selected objects (back → front) → {ids, warning?: a stroke outline was too complex to trim}",
             has_selection,
             |s, p| run_pf(s, p, PathfinderOp::Trim)
         ),
@@ -82,7 +83,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Merge",
             ["Window", "Pathfinder"],
             None,
-            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry)} operate on the selected objects (back → front) → {ids}",
+            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} operate on the selected objects (back → front) → {ids, warning?: a stroke outline was too complex to trim}",
             has_selection,
             |s, p| run_pf(s, p, PathfinderOp::Merge)
         ),
@@ -91,7 +92,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Crop",
             ["Window", "Pathfinder"],
             None,
-            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry)} operate on the selected objects (back → front) → {ids}",
+            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} operate on the selected objects (back → front) → {ids, warning?: a stroke outline was too complex to trim}",
             has_selection,
             |s, p| run_pf(s, p, PathfinderOp::Crop)
         ),
@@ -100,7 +101,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Outline",
             ["Window", "Pathfinder"],
             None,
-            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry)} operate on the selected objects (back → front) → {ids}",
+            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} operate on the selected objects (back → front) → {ids, warning?: a stroke outline was too complex to trim}",
             has_selection,
             |s, p| run_pf(s, p, PathfinderOp::Outline)
         ),
@@ -109,7 +110,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Minus Back",
             ["Window", "Pathfinder"],
             None,
-            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry)} operate on the selected objects (back → front) → {ids, warning?: when a selected object is or holds a line or another open path that encloses no area once closed, and so does not change the result's shape (when such a path leaves the result empty, as in Intersect, the error says so)}",
+            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} operate on the selected objects (back → front) → {ids, warning?: a stroke outline was too complex to trim or a selected object is or holds a line or another open path that encloses no area once closed, and so does not change the result's shape (when such a path leaves the result empty, as in Intersect, the error says so)}",
             has_selection,
             |s, p| run_pf(s, p, PathfinderOp::MinusBack)
         ),
@@ -136,7 +137,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Outline Stroke",
             ["Object", "Path"],
             None,
-            "{} replace stroked paths with filled outlines; a dimension whose lines are outlined becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines stay as they are, and if the outlined art no longer fits its link it stays where it was, no longer linked; fails if any stroke is too complex to outline → {ids}",
+            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace stroked paths with filled outlines; a dimension whose lines are outlined becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines stay as they are, and if the outlined art no longer fits its link it stays where it was, no longer linked; fails if any stroke is too complex to outline → {ids, warning?: a stroke outline was too complex to trim}",
             has_selection,
             outline_stroke
         ),
@@ -739,6 +740,85 @@ fn pf_options(s: &mut Session, p: &Value, id: &str) -> Result<PathfinderOptions>
     Ok(options)
 }
 
+/// Commands that journal the effective stroke trimming setting, which inserted menu steps also keep.
+pub const TRIM_PARAM_COMMANDS: &[&str] = &[
+    "addon.cleanup.fix",
+    "addon.cutting.weed",
+    "effect.expandAppearance",
+    "object.compoundShape.expand",
+    "object.envelope.expand",
+    "object.expand",
+    "object.expandBrush",
+    "object.flattenTransparency",
+    "object.intertwine.arrange",
+    "object.path.outlineStroke",
+    "object.pathfinder.unite",
+    "object.pathfinder.minusFront",
+    "object.pathfinder.intersect",
+    "object.pathfinder.exclude",
+    "object.pathfinder.divide",
+    "object.pathfinder.trim",
+    "object.pathfinder.merge",
+    "object.pathfinder.crop",
+    "object.pathfinder.outline",
+    "object.pathfinder.minusBack",
+    "object.rasterize",
+    "shapeBuilder.copyRegion",
+    "type.createOutlines",
+];
+
+/// Warning when an outline that was too complex to unite fell back to keeping lobes.
+pub const LOBE_FALLBACK_WARNING: &str = "A stroke outline was too complex to trim, so it kept its inner lobes.";
+
+/// Journal the trimming override or effective preference, run the command with that setting,
+/// and report any outline fallback in its result.
+pub(super) fn with_trim_param(s: &mut Session, p: &Value, cmd: &str, run: impl FnOnce(&mut Session) -> Result<Value>) -> Result<Value> {
+    debug_assert!(TRIM_PARAM_COMMANDS.contains(&cmd), "{cmd} journals trimInnerStrokeLobes");
+    let trim = switch_or(p, "trimInnerStrokeLobes", trims_inner_lobes(), cmd)?;
+    s.note_journal("trimInnerStrokeLobes", json!(trim));
+    with_trim_warning(trim, || run(s))
+}
+
+/// Run with the requested trimming setting and add any outline fallback to the reply.
+pub(super) fn with_trim_warning(trim: bool, run: impl FnOnce() -> Result<Value>) -> Result<Value> {
+    if !trim {
+        return with_trim_inner_lobes(false, run);
+    }
+    let (result, fallback) = with_lobe_fallback(|| with_trim_inner_lobes(true, run));
+    let mut result = result?;
+    if fallback && let Some(fields) = result.as_object_mut() {
+        let warning = match fields.get("warning").and_then(Value::as_str) {
+            Some(warning) if !warning.is_empty() => format!("{warning}; {LOBE_FALLBACK_WARNING}"),
+            _ => LOBE_FALLBACK_WARNING.to_string(),
+        };
+        fields.insert("warning".into(), json!(warning));
+    }
+    Ok(result)
+}
+
+/// A nested outline fallback reaches the enclosing command and joins its existing warning.
+#[cfg(test)]
+#[test]
+fn trim_param_joins_lobe_fallback_with_an_existing_warning() {
+    use vectorcraft_render::effects::stroke::note_lobe_fallback;
+
+    let mut s = Session::new();
+    let params = json!({"trimInnerStrokeLobes": true});
+    let result = with_trim_inner_lobes(false, || {
+        with_trim_param(&mut s, &params, "object.expand", |s| {
+            let outlined = with_trim_param(s, &json!({}), "object.path.outlineStroke", |_| {
+                assert!(trims_inner_lobes());
+                note_lobe_fallback();
+                Ok(json!({"ids": [1]}))
+            })?;
+            assert_eq!(outlined["warning"], json!(LOBE_FALLBACK_WARNING));
+            Ok(json!({"ids": [1], "warning": "Existing warning"}))
+        })
+    })
+    .unwrap();
+    assert_eq!(result, json!({"ids": [1], "warning": format!("Existing warning; {LOBE_FALLBACK_WARNING}")}));
+}
+
 /// Most neighboring shapes [`unite_in_runs`] unites in one sweep once the whole stack is too
 /// complex for one.
 const UNITE_RUN: usize = 64;
@@ -1109,7 +1189,8 @@ fn discard_isolated_unite_clips(prepared: &mut [(&Node, Vec<ClippedLeaf>)], prec
 /// Runs `op` on the selection. A step that shares the name of the operation's Pathfinder effect
 /// (Outline, Divide, Minus Back…) keeps that effect's id, so History names it as the effect.
 fn run_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
-    s.edit_effect(&format!("pathfinder.{}", pf_id(op)), |s| apply_pf(s, p, op))
+    let name = pf_id(op);
+    with_trim_param(s, p, &format!("object.pathfinder.{name}"), |s| s.edit_effect(&format!("pathfinder.{name}"), |s| apply_pf(s, p, op)))
 }
 
 fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
@@ -1983,7 +2064,12 @@ pub(crate) fn replace_leaves(
     Ok((replacement, changed))
 }
 
-fn outline_stroke(s: &mut Session, _: &Value) -> Result<Value> {
+fn outline_stroke(s: &mut Session, p: &Value) -> Result<Value> {
+    with_trim_param(s, p, "object.path.outlineStroke", outline_selection)
+}
+
+/// Replace the selected strokes with filled outlines using the current trimming setting.
+fn outline_selection(s: &mut Session) -> Result<Value> {
     let roots = selected_roots(s)?;
     let ids = s.edit("Outline Stroke", |d, sel| {
         let before = d.clone();

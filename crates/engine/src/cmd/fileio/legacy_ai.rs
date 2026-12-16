@@ -143,7 +143,7 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
         let (full, placed) = crate::cmd::place::document::full_documents(&one);
         let _reads = full.use_prepared_placed_reads();
         let mut d = full.into_owned();
-        let raster = expand_appearances(&mut d);
+        let (raster, fallback) = vectorcraft_render::effects::stroke::with_lobe_fallback(|| expand_appearances(&mut d));
         if raster.left > 0 {
             note(&mut enc.warnings, super::super::effectcmd::RASTER_EFFECTS_LEFT);
         }
@@ -152,6 +152,9 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
         }
         if raster.patterns_left > 0 {
             note(&mut enc.warnings, super::super::effectcmd::PATTERNS_LEFT);
+        }
+        if fallback {
+            note(&mut enc.warnings, vectorcraft_render::effects::stroke::STROKE_OUTLINE_LOBES);
         }
         if mode == SeeThrough::Flatten {
             expand_image_patterns(&mut d)?;

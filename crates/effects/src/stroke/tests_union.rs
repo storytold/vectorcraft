@@ -379,7 +379,7 @@ const DENSE_SCALLOPS: u32 = 2000;
 fn assert_needs_pieces(path: &BezPath, st: &StrokeLayer) {
     let whole = line_outline(path, st, st.width, OUTLINE_TOL);
     assert!(craft_pathops::stroke_region(&[whole]).is_empty(), "the whole outline is past one sweep's budget");
-    let compact = outline_by(plain_outline, path, st, st.width, OUTLINE_TOL);
+    let compact = outline_by(plain_outline, path, st, st.width, OUTLINE_TOL, false);
     assert!(craft_pathops::stroke_region(&[compact]).is_empty(), "the compact outline is past one sweep's budget");
 }
 

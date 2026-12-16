@@ -250,11 +250,30 @@ sets C as the 650-weight drawing for A. A also needs a heavy master at
 
 Enable **Width axis** to condense the base outlines and advances from 100%
 to 75%. Enable **Slant axis** to shear upright base outlines from 0 to
--12 degrees. Both axes can accompany variable weight. They adjust the
-interpolated weight outlines. Kerning adjustments keep their font-unit
-values across all axis positions. Export these fonts as TTF, WOFF
+-12 degrees. The slant axis requires the Regular or Bold style. Italic and
+Bold Italic styles cannot use it. Both axes can accompany variable weight.
+They adjust the interpolated weight outlines. Kerning adjustments keep their
+font-unit values across all axis positions. Export these fonts as TTF, WOFF
 or WOFF2. The `features` object accepts `widthAxis`, `slantAxis`,
 `previewWidth` and `previewSlant`.
+
+### Font metadata
+
+Open **Font metadata** in **Create Font** to set the version, designer,
+manufacturer, description, copyright, trademark, and license text or URL.
+The drawing saves these fields with its font settings. Binary fonts store
+the supplied fields as OpenType names. UFOZ writes them to `fontinfo.plist`
+and SVG includes them in the font's metadata element.
+
+The `features.metadata` object accepts `version`, `designer`,
+`designerUrl`, `manufacturer`, `vendorUrl`, `description`, `copyright`,
+`trademark`, `license`, and `licenseUrl`. Omit a field or leave it empty
+to use the default. The default version is 1.000. Use an integer from
+0 to 32,767 followed by a period and one to three decimal digits. Each text
+field can use up to 2,048 UTF-8 bytes.
+Use absolute HTTP or HTTPS URLs without credentials for website fields.
+Percent-encode unsupported characters, such as literal brackets in query
+strings, and use two hexadecimal digits after each percent sign.
 
 ### OpenType features
 
@@ -2280,7 +2299,8 @@ its `/Thumb` image. `fastWebView: true` writes a linearised file (the linearizat
 page with hint tables saying where every other page's objects are), which stays linearised when a password encrypts it.
 `compatibility: "1.3"` writes a PDF 1.3 file, which has no transparency: a copy of the document is flattened first
 with `flattenerPreset` (empty: High Resolution; `high`, `medium`, `low` or a saved preset, `flattener.presets.list`)
-and `flattener` options over it (as `object.flattenTransparency` takes them); images with see-through pixels count as
+and `flattener` options over it (the preset fields of `object.flattenTransparency`). Export trimming follows the
+General preference. Images with see-through pixels count as
 transparency and rasterized areas are clipped to their regions, with no alpha (`clipComplexRegions` and `preserveAlpha`
 given in `flattener` are not used). Layers the file leaves out (non-printing ones, unless
 `includeNonPrinting` or `createLayers` is set) are left out of the flattening. A file that would still have transparency fails the
@@ -2757,6 +2777,10 @@ EPS reports the omission if the fallback exceeds the remaining page budget.
 PDF omits artwork whose opacity mask cannot be fully written.
 `ui.inspect` sets `contourGradientFallback` when the canvas substitutes the first stop.
 Rasterize includes the outward band unless you enable Create Clipping Mask.
+The visual bounds of scaled type reach at least as far as an outward contour, with the distance
+scaled with the type. Type in perspective draws as outlines in document space, so its visual
+bounds reach the whole distance past its glyphs, and past its character strokes as the projection
+draws them.
 CSS palette export skips contour swatches.
 
 ### Freeform gradients
@@ -7935,7 +7959,8 @@ already walks Image Trace. Short agent entry points:
   object or with Align to Artboard, else `selection`), so a later Align To choice does not change it, and a step that
   aligns to the key object fails in playback when the selection has no key then. In an action with `automaticAlignTo`
   on (`ui.action.new`), playback sends `to: "auto"` for every `object.align` step instead. With anchor points selected the click
-  sends no `to`, and neither does the step. These are VectorCraft's own rules. A
+  sends no `to`, and neither does the step. A command such as Outline Stroke that journals
+  `trimInnerStrokeLobes` also keeps the value in force at insertion for playback. These are VectorCraft's own rules. A
   View menu step plays as `ui.action.play` describes. Object › Collect for Export's As Single Asset and As Multiple
   Assets insert `assets.add {multiple: false}` and `assets.add {multiple: true}` respectively. Playback collects the
   current selection; ordinary menu clicks also show Asset Export through `ui.collectForExport`. With `set` and `action`, the
@@ -10482,11 +10507,13 @@ the preferences and work as `preset` in `object.flattenTransparency` (and anywhe
 
 ## Flattener Preview
 
-`flattener.preview {highlight?, overprints?, preset?, …options, ids?}` reports what flattening the document (or
+`flattener.preview {highlight?, overprints?, preset?, …options, ids?, trimInnerStrokeLobes?}` reports what flattening the document (or
 `ids`) would do without changing it: `counts` of transparent objects, all affected objects, patterns, outlined
 strokes and type, rasterized complex regions (areas the raster/vector balance rasterizes whole), all rasterized areas
 and flat-colour regions, plus `regions` (bounds, and `id` for objects) for the `highlight` asked for. `overprints:
 "discard"` or `"simulate"` flatten without preserving overprints.
+`trimInnerStrokeLobes` overrides the General preference for this preview. The result includes `warning` if an outline
+was too complex to trim and kept its inner stroke lobes.
 
 ```json
 {"name":"run_command","arguments":{"command":"flattener.preview","params":{"highlight":"allRasterized","preset":"low"}}}
@@ -12718,6 +12745,35 @@ the active artboard.
 {"name":"run_command","arguments":{"command":"select.allOnArtboard","params":{"artboard":1}}}
 ```
 
+## Align by Optical Center
+
+Enable `alignOpticalCenters` in General preferences or the Align panel menu to use area centroids for center
+alignment and center distribution. Filled shapes and closed stroke-only shapes use their enclosed area, with
+compound-path holes subtracted. Paint on a group or layer can also contribute when an individual member
+is selected. Text uses the outlines of painted glyphs. Text with an inline graphic, image glyph, or color
+glyph in a painted run uses the center of its alignment bounds. Objects without a usable outline use the center of
+their alignment bounds. In preview mode (`bounds: "preview"`, or Use Preview Bounds with no override),
+objects with geometry-changing or projected 3D effects fall back to their preview bounds. For selected
+point or area text with ink and the corresponding Align to Glyph Bounds preference enabled, the fallback
+uses the original glyph ink bounds, including the character stroke outset in preview mode.
+Align by Optical Center is off by default.
+
+A closed stroke-only shape with a brush uses its enclosed area when the stroke draws and falls back to
+its bounds center when the stroke leaves no paint. Calligraphic and bristle brushes and unresolved
+brush names use the stroke paint, and art, scatter, and pattern brushes use their artwork's paint.
+A pattern whose tile draws nothing contributes no paint. Pattern brush corner tiles count only on paths
+where the brush places them.
+
+When aligning to the selection, if at least one object has a usable outline, the target is the average of the
+object centers weighted by their outline area or fallback bounds area. If every object falls back to its bounds,
+the target is the center of the collective bounds. A key object supplies its own center. An artboard or key guide
+supplies its usual reference. Edge alignment, equal gaps, and direct anchor alignment use their usual measurements.
+
+```json
+{"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"alignOpticalCenters","value":true}}}
+{"name":"run_command","arguments":{"command":"object.align","params":{"horizontal":"center","vertical":"center","to":"artboard"}}}
+```
+
 ## Align to Glyph Bounds
 
 Align and Distribute normally measure type by its em box (point type) or its frame (area type). With the preference
@@ -12727,7 +12783,8 @@ type by the ink of its glyphs instead: lowercase "ace" aligned to the top of a r
 letters, not the space above them that the em box keeps for capitals and ascenders. `alignGlyphBoundsArea` (Area Text)
 does the same for area type. The two are independent and off by default; type on a path, type that draws nothing and
 type inside a selected group are measured as before. With Use Preview Bounds on, the glyphs' ink takes in the
-characters' strokes. [Align text](https://helpx.adobe.com/illustrator/desktop/design-with-text/edit-format-text/align-text.html).
+characters' strokes. When these glyph bounds apply, they take precedence over the text's effect-adjusted
+preview bounds. [Align text](https://helpx.adobe.com/illustrator/desktop/design-with-text/edit-format-text/align-text.html).
 
 ```json
 {"name":"run_command","arguments":{"command":"prefs.set","params":{"values":{"alignGlyphBoundsPoint":true,"alignGlyphBoundsArea":true}}}}
@@ -12738,10 +12795,19 @@ characters' strokes. [Align text](https://helpx.adobe.com/illustrator/desktop/de
 
 With the preference `usePreviewBounds` on (`prefs.set {key: "usePreviewBounds", value: true}`; also the Align panel
 flyout's Use Preview Bounds), the Transform panel's and Control bar's X, Y, W and H, the bounding box, and
-`object.align`, `object.distribute` and `object.distributeSpacing` measure visual bounds, which take in the whole
-stroke (see Stroke bounds and clicks); off, they measure the paths. The three Align commands also take
+`object.align`, `object.distribute` and `object.distributeSpacing` measure visual bounds, which include the strokes
+(see Stroke bounds and clicks). With Trim Inner Stroke Lobes on Tight Curves enabled, a stroke without a brush
+that loses a lobe is measured by its outlined area, including painted type paths, clipping paths and strokes in
+groups or symbol instances. Preview Bounds uses the full stroke when the trimmed outline is empty. Character
+strokes and strokes in scaled symbols with nine-slice guides also keep their untrimmed measures. The preference is
+read each time a command measures, as Use
+Preview Bounds and Align to Glyph Bounds are, so an action's Align or Distribute step measures with the preferences
+in force when it plays.
+With Use Preview Bounds off, these commands measure the paths. The three Align commands also take
 `bounds: "preview"|"geometric"` for one call. `object.setBounds` then sets the visual box: with Scale Strokes &
 Effects off a 100 pt wide rectangle with a 10 pt stroke set to `width: 220` gets a 210 pt path.
+Fit to Artwork Bounds and the crop of Export Selection and exported assets measure the full swept stroke, including
+inner lobes, so a crop can have empty space where a lobe was left out.
 When Direct Selection includes both anchors and whole objects, the selection bounds combine the anchor positions
 with the bounds of the whole objects, measured according to this preference.
 
@@ -12961,7 +13027,22 @@ drawn; off, the box hides during both, except that a Selection tool move with `r
 box. `highlightAlternateGlyphs` (off by default: on, the canvas paints a pink cell behind glyphs OpenType features
 substituted — ligatures, contextual forms — on screen; Document Setup's Highlight Substituted Glyphs stays
 separate). `highlightSubstitutedFonts` (on by default: the canvas paints pink behind text drawn in a substitute for a
-missing font, in every document). `blackOnScreen`
+missing font, in every document). `trimInnerStrokeLobes` (General › Trim Inner Stroke Lobes on Tight Curves,
+VectorCraft's own, off by default): where half a stroke's width is more than the radius a curve turns with, the
+inner side of the stroke stops at the center of the turn, so the lobe the stroke would paint past that center is
+left out. The canvas, Outline Stroke and the PDF, EPS, SVG and metafile exports draw the same outline: a plain
+stroke with such a curve is written as its filled outline, and a stroke with a width profile leaves out the same
+lobes. Outline Stroke, Expand, Expand Appearance, Flatten Transparency, Create Outlines, Expand Envelope,
+Expand Compound Shape, Expand Brush Strokes, Rasterize, Arrange Intertwine Area, Fill Area, Weed Box and Lines,
+Fix All Issues and the Pathfinder operations from Unite through Minus Back accept a `trimInnerStrokeLobes` override, and the value used joins each command's journal entry.
+When a trimmed stroke outline is too complex to unite, it falls back to a simpler outline that keeps the lobes.
+These commands report the fallback in `warning` alongside any existing warning.
+A stroke that names a brush keeps its whole area for clicks and selection. Native `.ai` editing data keeps the
+stroke as a stroke, and opening a file reads the outlines it defines
+(PostScript `strokepath`, the art of `.ai` arrowheads) with their lobes. When SVG export keeps type as text,
+it writes ordinary character strokes with their lobes and warns. Outlining type preserves the trimmed appearance.
+Inside- and outside-aligned character strokes are written as outlines. With trimming off, a plain, solid, centered
+stroke paints up to half its width along the curve's normals. `blackOnScreen`
 (Appearance of Black › On Screen, `accurate` by default) sets how the canvas shows pure CMYK black, black ink alone
 at 100%: `accurate` shows it through the CMYK profile, a dark grey, and `rich` shows it as RGB black. Rich blacks,
 black tints and images show the same either way, and exports are unchanged. `blackOutput` (Appearance of Black ›
@@ -14865,6 +14946,11 @@ When another app's copy is on the clipboard but can't be read (a bitmap over the
 decoded, an app that never sends its data, a clipboard reader still busy with an earlier paste's read), Paste inserts
 nothing and records no undo step. The status-bar message depends on the failure reason, for example
 `Couldn't paste from the clipboard: what was copied could not be read` for an unreadable bitmap.
+On Linux and BSD, if recovery from an earlier unanswered read leaves a picture's text check pending, the next
+deferred Paste on the canvas waits for that read until 10 seconds after it was sent. If the read finishes in time,
+Paste reads the current clipboard. If the read is still pending at the deadline, Paste reports a read error and
+does not read the current clipboard.
+Synchronous `edit.paste*` commands over MCP and scripts can still report a busy clipboard reader.
 When the clipboard offers a picture's address, Paste can use the address as text if it finds no usable bitmap
 or cannot read or convert the optional bitmap.
 If decoding the chosen picture fails, Paste reports the error and inserts nothing.
@@ -14913,7 +14999,11 @@ opens it in inches (2000 and later) or millimeters (R12 to R14)); `scaleLineweig
 width profiles, arrowheads, dashes offset into their pattern) as filled outlines; `"editability"` keeps type as text
 and every stroke a line. `alterPaths` writes as filled outlines those strokes (with `"editability"` too), strokes
 wider than the widest lineweight (2.11 mm), and every stroke in R13 and R14, which have no lineweights; it keeps other
-strokes as lines. `outlineText` outlines type. `groupBlocks: true` (Always Export Group as Block Reference; default
+strokes as lines. With stroke trimming on, a stroke written as a line adds a note to `warnings` when the line paints an
+inner lobe that trimming leaves out. The check uses the stroke width for polylines before 2000 and the lineweight from
+2000 onward. Native circles, arcs, ellipses, and splines in R13 and R14 carry no width. If DXF writes a line because
+it could not fill a trimmed outline, it reports the fallback separately.
+`outlineText` outlines type. `groupBlocks: true` (Always Export Group as Block Reference; default
 `false`, and `dxfPreset` does not set it) writes each group as a block definition holding its contents, placed by one
 INSERT on its layer at the origin, unscaled; a group inside it becomes a block placed inside that block, and a group
 that writes nothing writes no block. Block names come from the group names (`Group` for an unnamed one), made unique
@@ -15345,8 +15435,8 @@ from the picture" once for all such images.
 Colorized grayscale and 1-bit images use their process or spot ink; the flattener leaves them alone unless they have opacity, a blending mode, an opacity mask or effects, or overlap other transparent art. Binary coverage leaves underlying art untouched. For a grayscale image, Level 3 leaves white (zero-coverage) pixels out, Level 2 writes them white, and gray midtones are written over white at both levels.
 
 PostScript has no transparency: it is flattened first with `flattenerPreset` (`high`, `medium` (default), `low` or a
-saved preset, see `flattener.presets.list`) and `flattener: {…}` options over it (those of
-`object.flattenTransparency`); a warning says so. EPS flattens over white and does not use `preserveAlpha`.
+saved preset, see `flattener.presets.list`) and `flattener: {…}` options over it (the preset fields of
+`object.flattenTransparency`). A warning reports the flattening. Export trimming follows the General preference. EPS flattens over white and does not use `preserveAlpha`.
 Kept linear and radial gradients are smooth shadings at PostScript Level 3 and bands with `compatibleGradients` or
 Level 2. Colors are checked at sample points along each span, and stops are added until the sampled colors are within
 1/255 of the art's, color weighted by alpha. Gradient regions stay in the image when visible art in the region contributes
@@ -16507,11 +16597,43 @@ flat image. The rest are VectorCraft's own rules:
   import's warnings. A file whose layers can't be read is embedded as its merged image with a warning.
 - `file.place.queue` and `file.place.info` take `layers` and `hiddenLayers` too.
 
+`layerComp` brings a PSD or PSB file's layers in as one of its layer comps, which the
+[PSD import options](https://helpx.adobe.com/illustrator/desktop/add-and-import-files/import-from-other-apps/photoshop-import-options.html)
+offer as Layer Comp. Give the comp's id (a whole number) or its name; the first comp with that name is taken. The
+comps are read from image resource 1065 as the
+[Photoshop File Formats Specification](https://www.adobe.com/devnet-apps/photoshop/fileformatashtml/) lists it,
+and each layer's settings for them from the `cmls` item of its `shmd` block, as the MIT-licensed
+[ag-psd](https://github.com/Agamnentzar/ag-psd) reads them. The rest are VectorCraft's own rules:
+
+- `document.open` takes `layerComp` with its layers (`layers`, default true); `file.place` takes it with
+  `layers: true`, and `file.place.info` takes it too. Without `layerComp`, the layers come in as the file stores
+  them.
+- A comp can record visibility, position and appearance for each layer. Visibility shows or hides the layer.
+  A layer's offset moves its pixels and mask from their stored positions. A group's offset moves only its mask.
+  Each child uses its own offset, if recorded. Appearance sets opacity, fill opacity, blend mode and knockout.
+  The importer counts knockouts it cannot apply in the warnings. Omitted settings keep their stored values.
+  A layer the comp hides is left out unless `hiddenLayers: true`.
+- A comp the file doesn't list is an error, and so are `layerComp` with `layers: false`, with a file that isn't a
+  PSD or PSB file or that an importer plug-in reads, and with `file.place.queue`, whose files each come in as they
+  store their layers. With a comp, a file without layers and layers that can't be read are an error instead of the
+  merged image, and so is placing a comp that shows no layer with art.
+- The importer reads only the visibility, position and appearance settings the selected comp records. If it
+  can't read those settings, the layer comes in as the file stores it, with a warning. This also happens when
+  no valid entry lists the comp and a list of comp IDs in the layer's settings can't be read, or when a move
+  would put a layer or mask edge outside VectorCraft's coordinate range after converting pixels to points
+  at the file's resolution. Layer effects a comp switches on aren't drawn, and the warnings count them with
+  the layer's own effects.
+- When a comp picks an internal layer comp for a placed layer, the importer keeps the layer's stored pixels
+  and counts the affected layer in the warnings.
+
 `document.psdInfo` reads a PSD or PSB file without opening it: its `format` (`psd` or `psb`), the canvas `width`
-and `height` in pixels, and the counts `layers` (group markers left out), `hiddenLayers`, `groups` and `slices`
-(the slices `importSlices` brings in). A file without layer records, or whose layer records can't be read, has
-`layers: 0`; a file without slices, or whose slices can't be read, has `slices: 0`. A file that is not a PSD or PSB
-file is an error.
+and `height` in pixels, the counts `layers` (group markers left out), `hiddenLayers`, `groups` and `slices`
+(the slices `importSlices` brings in), and `layerComps`, the comps it lists, each with its `id`, `name` and
+`comment`. A file without layer records, or whose layer records can't be read, has `layers: 0`; a file without
+slices, or whose slices can't be read, has `slices: 0`; a file without comps, or whose comps can't be read, has
+`layerComps: []`. When the comps can't be read, `layerCompsError` contains the error. This includes a comp
+resource with a missing or invalid list, a list item that isn't an object, or a comp without a numeric ID.
+A file that is not a PSD or PSB file is an error.
 
 `importSlices` brings a PSD or PSB file's slices in as user slices (Object › Slice), which Save for Web exports.
 The [PSD import options](https://helpx.adobe.com/illustrator/desktop/add-and-import-files/import-from-other-apps/photoshop-import-options.html)
@@ -16543,7 +16665,14 @@ show it. Several files placed together without Link load the place cursor withou
 on, each PSD or PSB file among them that would show the dialog shows it when it is clicked or dragged; with it off,
 each one comes in with the choices made last.
 
+For a file with layer comps, the dialog also shows Layer Comp, which lists Last Document State (the layers as the
+file stores them) and then the file's comps. The dialog displays the chosen comp's comments as read-only text.
+Layer Comp starts at Last Document State for each file and applies only to Convert Layers to Objects. A file with
+layer comps shows the dialog even with one layer. When the comps can't be read, the dialog shows a note and
+uses the stored layer settings for Convert Layers to Objects.
+
 ```json
+{"name":"run_command","arguments":{"command":"document.open","params":{"path":"/tmp/poster.psd","layerComp":"Summer"}}}
 {"name":"run_command","arguments":{"command":"file.place","params":{"path":"/tmp/poster.psd","layers":true,"hiddenLayers":true}}}
 {"name":"run_command","arguments":{"command":"document.psdInfo","params":{"path":"/tmp/poster.psd"}}}
 {"name":"run_command","arguments":{"command":"document.open","params":{"path":"/tmp/poster.psd","importSlices":false}}}
@@ -19962,8 +20091,10 @@ or group, directly above the object in it that holds that path. No area is found
 or compound path), is a Live Paint group, compound shape, Shaper group, graph, Image Trace result, dimension, flare or
 Objects on Path group, is a layer or group with a live effect or a clipping mask, or lies inside one of these or
 inside an envelope. A point in no enclosed area is the error "Fill Area: no enclosed area under the pointer" and records no undo
-step; a `gap` outside 0 to 72 is an error. It returns `{id, above}`. The command looks for the area among the paths
-near the point first. When the paths together have more than 65,536 segments and the paths near the point do not
+step; a `gap` outside 0 to 72 is an error. The command accepts `trimInnerStrokeLobes` for live clipping masks,
+defaults to the General preference and records the value used in the journal. It returns `{id, above, warning?}`.
+A stroke outline that was too complex to trim adds a warning. The command looks for the area among the paths near
+the point first. When the paths together have more than 65,536 segments and the paths near the point do not
 enclose it, the point counts as in no enclosed area. A path that this search leaves out to stay within that limit
 stops the command from finding the area only when it crosses the area or comes within the gap plus 0.05 pt of its
 outline.
@@ -20775,11 +20906,14 @@ The health check looks for issues in the selection, or in the whole document whi
 "selection"|"document"` picks one). Locked and hidden objects, and the insides of live or generated art (blends,
 envelopes, graphs, symbols), are left out.
 
-- `addon.cleanup.check {scope?, kinds?}` changes nothing and lists `findings`: for each kind found, its `count`, the
+- `addon.cleanup.check {scope?, kinds?, trimInnerStrokeLobes?}` changes nothing and lists `findings`: for each kind found, its `count`, the
   `ids` of the objects it is on (at most 1,000) and, for empty artboards, their indexes.
-- `addon.cleanup.show {kind, scope?}` selects the objects with that issue.
-- `addon.cleanup.fix {scope?, kinds?}` fixes the issues as one undo step and reports how many of each kind it fixed. When the fixes would delete the
-  artboard an open Create Font Sheet… dialog uses, it returns an error and fixes nothing; close the dialog or leave
+- `addon.cleanup.show {kind, scope?, trimInnerStrokeLobes?}` selects the objects with that issue. Both commands
+  accept a boolean `trimInnerStrokeLobes` override and default to the General preference. They include a `warning`
+  when a stroke outline was too complex to trim while evaluating a live clipping path.
+- `addon.cleanup.fix {scope?, kinds?, trimInnerStrokeLobes?}` fixes the issues as one undo step and reports how many of each kind it fixed.
+  For live clipping paths, trimming defaults to the General preference, the journal records the value used, and an outline
+  that was too complex to trim adds a `warning`. When the fixes would delete the artboard an open Create Font Sheet… dialog uses, it returns an error and fixes nothing; close the dialog or leave
   `emptyArtboards` out of `kinds`.
   The kinds run in a fixed order, so art removed by one kind can leave a group that a later kind unwraps, and they
   run again (three rounds at most) while a round still fixes something.
@@ -21561,7 +21695,7 @@ Crossing) and Keep Original.
 
 ### Weed Box and Lines
 
-`addon.cutting.weed {margin?, box?, direction?, count?, spacing?, gap?, weight?, swatch?}` adds a weed box around the
+`addon.cutting.weed {margin?, box?, direction?, count?, spacing?, gap?, weight?, swatch?, trimInnerStrokeLobes?}` adds a weed box around the
 selected art and weeding lines across the box, so the waste vinyl around the art lifts off in pieces
 ([what a weeding border is](https://help.arlon.com/what-is-a-weeding-border)). The ranges, defaults and rules below are
 VectorCraft's own. The weed box is a rectangle `margin` points (0 to 100000, default 9) outside the art's bounds;
@@ -21571,7 +21705,8 @@ or with `spacing` points instead (more than 0 and at most 100000), as few lines 
 `spacing` that needs more than 1000 lines each way is refused, and so is a request that gives both `count` and
 `spacing`. A line is left out over the art's area and within `gap` points of its outlines (0 to 100000, default 0: the
 lines stop at the outlines), so it ends in several pieces, each a straight path. The lines and the box are stroked `weight` points wide (0.01 to 1000, default 0.3) in the
-color swatch `swatch` (default `"[Registration]"`), with no fill.
+color swatch `swatch` (default `"[Registration]"`), with no fill. For live clipping paths, trimming defaults to the
+General preference, the journal records the value used, and an outline that was too complex to trim adds a `warning`.
 
 The art is measured by the outlines a cutter cuts. Closed paths enclose their area by their fill rule, so the hole of a
 compound path filled even-odd gets lines too, and open paths are lines with no area. Type is measured by its glyph

@@ -11,6 +11,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use vectorcraft_doc::{Artboard, Document, Node, NodeKind, SYMBOL_SIZES, SymbolOverride};
 use vectorcraft_render::AntiAlias;
+use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 use vectorcraft_render::encode::jpeg::{self, JpegOptions};
 use vectorcraft_render::encode::quantize::{Dither, PaletteOptions, Reduction};
 use vectorcraft_render::encode::tiff::{ByteOrder, TiffOptions};
@@ -1092,9 +1093,13 @@ fn encode_all_of(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) ->
         return plugin_file(doc, &plugin, f, p);
     }
     let failed = vectorcraft_render::decode_failures();
-    let mut enc = encode_files(doc, f, p, base)?;
+    let (encoded, fallback) = with_lobe_fallback(|| encode_files(doc, f, p, base));
+    let mut enc = encoded?;
     // Baking, flattening and drawing stop early when cancelled and leave a truncated result.
     vectorcraft_doc::cancel::check()?;
+    if fallback && !enc.warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES) {
+        enc.warnings.push(STROKE_OUTLINE_LOBES.into());
+    }
     // An image the renderer couldn't decode draws nothing: say so rather than write a picture
     // that silently lacks it.
     if f.raster

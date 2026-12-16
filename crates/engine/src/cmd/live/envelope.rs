@@ -1,4 +1,5 @@
 use super::super::object::choice;
+use super::super::pathops::with_trim_param;
 use super::common::{fix_ids, ids_json, is_envelope, roots_param, selected_of, wrap};
 use super::mesh::{envelope_edit_grid, handle_param, index_param, mesh_envelope, warp_point_stays, whole};
 use super::{
@@ -371,16 +372,18 @@ pub(in super::super) fn expand_envelopes_under(d: &mut Document, root: NodeId) -
     Ok(envs.len())
 }
 
-pub(super) fn env_expand(s: &mut Session, _: &Value) -> Result<Value> {
-    let envs = selected_of(s, is_envelope);
-    let ids = s.edit("Expand Envelope", |d, sel| {
-        for e in &envs {
-            expand_envelope(d, *e)?;
-        }
-        sel.set(envs.iter().copied());
-        Ok(envs.clone())
-    })?;
-    Ok(ids_json(&ids))
+pub(super) fn env_expand(s: &mut Session, p: &Value) -> Result<Value> {
+    with_trim_param(s, p, "object.envelope.expand", |s| {
+        let envs = selected_of(s, is_envelope);
+        let ids = s.edit("Expand Envelope", |d, sel| {
+            for e in &envs {
+                expand_envelope(d, *e)?;
+            }
+            sel.set(envs.iter().copied());
+            Ok(envs.clone())
+        })?;
+        Ok(ids_json(&ids))
+    })
 }
 
 /// The margins the strokes of `content` give in the axes of `frame` (none for content without

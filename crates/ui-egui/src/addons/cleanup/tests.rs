@@ -1,5 +1,6 @@
 use serde_json::json;
 use vectorcraft_engine::Session;
+use vectorcraft_render::effects::stroke::with_trim_inner_lobes;
 
 use super::{check, current, fix};
 use crate::VectorcraftApp;
@@ -38,6 +39,20 @@ fn check_lists_what_it_found_and_fix_clears_it() {
     assert!(after.rows.is_empty() && after.status.contains('1'), "{}", after.status);
     assert_eq!(after.doc, uid);
     assert_eq!(app.session.doc().unwrap().history.undo.len(), steps + 1, "one undo step");
+}
+
+#[test]
+fn results_are_stale_while_stroke_trimming_differs() {
+    with_trim_inner_lobes(false, || {
+        let mut app = app();
+        check(&mut app, None);
+        let revision = app.session.active().unwrap().revision;
+        let results = current(&app).expect("the check's results");
+
+        assert!(!results.is_stale(revision));
+        with_trim_inner_lobes(true, || assert!(results.is_stale(revision)));
+        assert!(!results.is_stale(revision));
+    });
 }
 
 #[test]

@@ -321,6 +321,28 @@ fn the_flattener_preset_and_options_apply() {
 }
 
 #[test]
+fn a_selected_pdf13_page_keeps_the_flattener_raster_fringe() {
+    use vectorcraft_render::effects::stroke::with_trim_inner_lobes;
+
+    for (x, trim, writes_image) in [(100.5, false, true), (100.5, true, true), (130.0, true, false)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": x, "y": 30, "width": 12, "height": 12})).unwrap();
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#406080"})).unwrap();
+        s.execute("transparency.set", &json!({"opacity": 50})).unwrap();
+        let (pdf, _) = with_trim_inner_lobes(trim, || {
+            export(
+                &mut s,
+                json!({"artboard": 0, "compatibility": "1.3", "preserveEditing": false,
+                       "flattener": {"balance": 0, "lineArtPpi": 72, "gradientPpi": 72}}),
+            )
+        });
+        assert_eq!(String::from_utf8_lossy(&pdf).contains("/Subtype/Image"), writes_image, "source x={x}, trim={trim}");
+    }
+}
+
+#[test]
 fn pdf_1_3_files_flatten_without_alpha_whatever_the_options() {
     let mut s = session();
     let p = json!({"compatibility": "1.3", "preserveEditing": false, "flattener": {"balance": 0, "preserveAlpha": true}});

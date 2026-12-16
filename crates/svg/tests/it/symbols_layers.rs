@@ -705,6 +705,300 @@ fn instances_the_def_cant_stand_for_get_their_own_art() {
     assert_similar(&render_artboard(&d), &resvg_render(&svg, 200, 120), 24.0, 0.002);
 }
 
+/// Scaling a broad curve down or a tight curve up keeps the stroke weight and trims in page space.
+#[test]
+fn scaled_symbols_trim_their_placed_curves() {
+    use craft_geom::{BezPath, PathData, Point, kurbo};
+    use vectorcraft_doc::{LineCap, StrokeLayer};
+    use vectorcraft_effects::stroke::with_trim_inner_lobes;
+
+    let mut d = Document::new(520.0, 260.0);
+    for (name, radius, scale, x) in [("Broad", 120.0, 0.25, 130.0), ("Tight", 15.0, 2.0, 390.0)] {
+        let mut arc = BezPath::new();
+        arc.move_to(Point::new(radius, 0.0));
+        kurbo::Arc::new(Point::ZERO, (radius, radius), 0.0, 1.5 * std::f64::consts::PI, 0.0).to_cubic_beziers(0.01, |a, b, c| arc.curve_to(a, b, c));
+        let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 150.0);
+        stroke.cap = LineCap::Butt;
+        let ap = Appearance { items: vec![vectorcraft_doc::AppearanceItem::Stroke(stroke)], ..Default::default() };
+        let art = Node::path(d.alloc_id(), PathData::from_bezpath(&arc), ap);
+        d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        instance(&mut d, name, Affine::translate((x, 130.0)) * Affine::scale(scale));
+    }
+    with_trim_inner_lobes(true, || {
+        let svg = export(&d, &ExportOptions::default());
+        assert!(!svg.contains("stroke-width=\"150\""), "{svg}");
+        assert_similar(&render_artboard(&d), &resvg_render(&svg, 520, 260), 24.0, 0.003);
+    });
+}
+
+/// A missing brush falls back to an ordinary stroke planned at the symbol's placed size.
+#[test]
+fn scaled_symbol_with_missing_brush_keeps_plain_stroke() {
+    use craft_geom::{BezPath, PathData};
+    use vectorcraft_doc::{AppearanceItem, LineCap, StrokeLayer};
+    use vectorcraft_effects::stroke::with_trim_inner_lobes;
+
+    let mut doc = Document::new(400.0, 400.0);
+    let arc = BezPath::from_svg("M30 0 C30 16.57 16.57 30 0 30 C-16.57 30 -30 16.57 -30 0 C-30 -16.57 -16.57 -30 0 -30").unwrap();
+    let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 150.0);
+    stroke.cap = LineCap::Butt;
+    stroke.brush = Some("Missing brush".into());
+    let ap = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() };
+    let art = Node::path(doc.alloc_id(), PathData::from_bezpath(&arc), ap);
+    doc.symbols.push(Symbol { dynamic: false, name: "Arc".into(), art: Arc::new(art) });
+    instance(&mut doc, "Arc", Affine::translate((200.0, 200.0)) * Affine::scale(4.0));
+
+    let svg = with_trim_inner_lobes(true, || export(&doc, &ExportOptions::default()));
+    assert!(svg.contains("stroke-width=\"150\""), "{svg}");
+}
+
+/// An unplaced gradient spans the trimmed outline of a reduced symbol at its unchanged stroke weight.
+#[test]
+fn scaled_symbol_gradient_covers_trimmed_stroke() {
+    use craft_geom::kurbo::Shape;
+    use craft_geom::{BezPath, PathData, Point, kurbo};
+    use vectorcraft_color::{Gradient, GradientPaint};
+    use vectorcraft_doc::{AppearanceItem, LineCap, StrokeLayer};
+    use vectorcraft_effects::stroke::with_trim_inner_lobes;
+
+    let mut doc = Document::new(300.0, 300.0);
+    let mut arc = BezPath::new();
+    arc.move_to((120.0, 0.0));
+    kurbo::Arc::new(Point::ZERO, (120.0, 120.0), 0.0, 1.5 * std::f64::consts::PI, 0.0).to_cubic_beziers(0.01, |a, b, c| arc.curve_to(a, b, c));
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    let mut stroke = StrokeLayer::new(paint, 150.0);
+    stroke.cap = LineCap::Butt;
+    let ap = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() };
+    let art = Node::path(doc.alloc_id(), PathData::from_bezpath(&arc), ap);
+    doc.symbols.push(Symbol { dynamic: false, name: "Arc".into(), art: Arc::new(art) });
+    instance(&mut doc, "Arc", Affine::translate((150.0, 150.0)) * Affine::scale(0.25));
+
+    let svg = with_trim_inner_lobes(true, || export(&doc, &ExportOptions::default()));
+    assert!(!svg.contains("stroke-width="), "{svg}");
+    let xml = resvg::usvg::roxmltree::Document::parse(&svg).unwrap();
+    let gradient = xml.descendants().find(|n| n.has_tag_name("linearGradient")).unwrap();
+    let edge = |name| gradient.attribute(name).unwrap().parse::<f64>().unwrap();
+    let path = xml.descendants().find(|n| n.has_tag_name("path")).unwrap();
+    let outline = BezPath::from_svg(path.attribute("d").unwrap()).unwrap().bounding_box();
+    assert!(edge("x1") <= outline.x0 + 0.05 && edge("x2") >= outline.x1 - 0.05, "{svg}");
+}
+
+/// Direct strokes in a reduced inline graphic trim in symbol space, even inside a scaled instance.
+#[test]
+fn reduced_inline_graphics_trim_in_symbol_space() {
+    use craft_geom::{BezPath, PathData, Point, kurbo};
+    use vectorcraft_doc::{AppearanceItem, CharStyle, InlineArt, LineCap, StrokeLayer, TextObject, TextRun, WidthProfile};
+    use vectorcraft_effects::stroke::{WrittenShape, for_writer, with_trim_inner_lobes};
+    use vectorcraft_svg::Profile;
+    use vectorcraft_text::{FontDb, layout};
+
+    let opts = ExportOptions { outline_text: true, profile: Profile::Tiny12, ..Default::default() };
+    let paths = |svg: &str| svg.split("<path d=\"").skip(1).filter_map(|p| p.split_once('"').map(|(d, _)| d.to_string())).collect::<Vec<_>>();
+    for profiled in [false, true] {
+        for (radius, tight) in [(120.0, false), (30.0, true)] {
+            let mut arc = BezPath::new();
+            arc.move_to((radius, 0.0));
+            let curve = kurbo::Arc::new(Point::ZERO, (radius, radius), 0.0, 1.5 * std::f64::consts::PI, 0.0);
+            curve.to_cubic_beziers(0.01, |a, b, c| arc.curve_to(a, b, c));
+            let path = PathData::from_bezpath(&arc);
+            let arc = path.to_bezpath();
+            let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 150.0);
+            stroke.cap = LineCap::Butt;
+            stroke.profile = profiled.then(|| WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+            let ap = Appearance { items: vec![AppearanceItem::Stroke(stroke.clone())], ..Default::default() };
+            let mut d = Document::new(400.0, 400.0);
+            let art = Node::path(d.alloc_id(), path, ap);
+            d.symbols.push(Symbol { dynamic: false, name: "Arc".into(), art: Arc::new(art) });
+            let style = CharStyle { size: 12.0, ..Default::default() };
+            let mut t = TextObject::point(Point::new(20.0, 20.0), "", style.clone());
+            t.runs = vec![TextRun::inline(InlineArt::new("Arc"), style)];
+            let lay = layout(FontDb::global(), &d.inline_resolved(&t));
+            let [inline] = lay.inlines.as_slice() else { panic!("the fixture has one inline graphic") };
+            let inline_xf = t.xf * inline.xf;
+            let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+
+            for (outer_xf, nested) in [(Affine::IDENTITY, false), (Affine::scale(4.0), true)] {
+                let mut doc = d.clone();
+                if nested {
+                    doc.symbols.push(Symbol { dynamic: false, name: "Type".into(), art: Arc::new(text.clone()) });
+                    instance(&mut doc, "Type", outer_xf);
+                } else {
+                    doc.insert(Some(d.layers[0].id), usize::MAX, text.clone()).unwrap();
+                }
+                let off = with_trim_inner_lobes(false, || export(&doc, &opts));
+                with_trim_inner_lobes(true, || {
+                    let on = export(&doc, &opts);
+                    if tight {
+                        let WrittenShape::Fill(outlines) = for_writer(&arc, &stroke).shape else { panic!("the tight arc trims") };
+                        let [outline] = outlines.as_slice() else { panic!("the fixture has one stroke outline") };
+                        let mut expected = Document::new(400.0, 400.0);
+                        let placed = PathData::from_bezpath(outline).transformed(outer_xf * inline_xf);
+                        let ap = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+                        let shape = Node::path(expected.alloc_id(), placed, ap);
+                        expected.insert(Some(expected.layers[0].id), usize::MAX, shape).unwrap();
+                        let trimmed = paths(&on);
+                        assert_eq!(trimmed.len(), 1, "{on}");
+                        assert_eq!(trimmed, paths(&export(&expected, &opts)));
+                        assert_ne!(trimmed, paths(&off));
+                    } else {
+                        assert_eq!(paths(&on).len(), 1, "{on}");
+                        assert_eq!(on, off);
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// A stretched inline graphic can gain a lobe in placed space.
+#[test]
+fn stretched_inline_graphic_trims_in_placed_space() {
+    use craft_geom::{BezPath, PathData, Point, kurbo};
+    use vectorcraft_doc::{AppearanceItem, CharStyle, InlineArt, StrokeLayer, TextObject, TextRun};
+    use vectorcraft_effects::stroke::{WrittenShape, for_writer, loses_inner_lobe, with_trim_inner_lobes};
+    use vectorcraft_text::{FontDb, layout};
+
+    let mut doc = Document::new(600.0, 400.0);
+    let mut arc = BezPath::new();
+    arc.move_to((120.0, 0.0));
+    kurbo::Arc::new(Point::ZERO, (120.0, 120.0), 0.0, 1.5 * std::f64::consts::PI, 0.0).to_cubic_beziers(0.01, |a, b, c| arc.curve_to(a, b, c));
+    let path = PathData::from_bezpath(&arc);
+    let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 150.0);
+    let ap = Appearance { items: vec![AppearanceItem::Stroke(stroke.clone())], ..Default::default() };
+    let art = Node::path(doc.alloc_id(), path.clone(), ap);
+    doc.symbols.push(Symbol { dynamic: false, name: "Arc".into(), art: Arc::new(art) });
+
+    let style = CharStyle { size: 120.0, ..Default::default() };
+    let mut t = TextObject::point(Point::ZERO, "", style.clone());
+    t.runs = vec![TextRun::inline(InlineArt::new("Arc"), style)];
+    let lay = layout(FontDb::global(), &doc.inline_resolved(&t));
+    let [inline] = lay.inlines.as_slice() else { panic!("the fixture has one inline graphic") };
+    let stretch = Affine::translate((100.0, 120.0)) * Affine::scale_non_uniform(1.0, 0.125);
+    let xf = stretch * (t.xf * inline.xf * doc.symbol_natural_xf("Arc"));
+    let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+    doc.symbols.push(Symbol { dynamic: false, name: "Type".into(), art: Arc::new(text) });
+    instance(&mut doc, "Type", stretch);
+
+    let opts = ExportOptions { outline_text: true, decimals: 2, ..Default::default() };
+    let off = with_trim_inner_lobes(false, || export(&doc, &opts));
+    assert!(off.contains("stroke-width=\"150\"") && off.contains("xlink:href=\"#Type\""), "{off}");
+
+    with_trim_inner_lobes(true, || {
+        let arc = path.to_bezpath();
+        assert!(!loses_inner_lobe(&arc, &stroke));
+        stroke.width *= xf.determinant().abs().sqrt();
+        let WrittenShape::Fill(outlines) = for_writer(&(xf * arc), &stroke).shape else { panic!("the placed arc trims") };
+        let [outline] = outlines.as_slice() else { panic!("the fixture has one stroke outline") };
+
+        let mut expected = Document::new(600.0, 400.0);
+        let ap = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let shape = Node::path(expected.alloc_id(), PathData::from_bezpath(outline), ap);
+        expected.insert(Some(expected.layers[0].id), usize::MAX, shape).unwrap();
+        let on = export(&doc, &opts);
+        assert!(!on.contains("stroke-width=") && !on.contains("<use "), "{on}");
+        let paths = |svg: &str| svg.split("<path d=\"").skip(1).filter_map(|p| p.split_once('"').map(|(d, _)| d.to_string())).collect::<Vec<_>>();
+        let trimmed = paths(&on);
+        assert_eq!(trimmed.len(), 1, "{on}");
+        assert_eq!(trimmed, paths(&export(&expected, &opts)));
+    });
+}
+
+/// A nested ordinary instance keeps its stroke weight and uses the full inline placement.
+#[test]
+fn inline_graphics_keep_nested_instance_stroke_placement() {
+    use craft_geom::{BezPath, PathData, Point};
+    use vectorcraft_doc::{AppearanceItem, CharStyle, InlineArt, StrokeLayer, TextObject, TextRun};
+    use vectorcraft_effects::stroke::{WrittenShape, for_writer, with_trim_inner_lobes};
+    use vectorcraft_svg::Profile;
+    use vectorcraft_text::{FontDb, layout};
+
+    let mut d = Document::new(400.0, 400.0);
+    let arc = BezPath::from_svg("M30 0 C30 16.57 16.57 30 0 30 C-16.57 30 -30 16.57 -30 0 C-30 -16.57 -16.57 -30 0 -30").unwrap();
+    let path = PathData::from_bezpath(&arc);
+    let stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 150.0);
+    let ap = Appearance { items: vec![AppearanceItem::Stroke(stroke.clone())], ..Default::default() };
+    let art = Node::path(d.alloc_id(), path.clone(), ap);
+    d.symbols.push(Symbol { dynamic: false, name: "Arc".into(), art: Arc::new(art) });
+    let nested_xf = Affine::scale(4.0);
+    let nested = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Arc".into(), xf: nested_xf });
+    d.symbols.push(Symbol { dynamic: false, name: "Inline".into(), art: Arc::new(nested) });
+    let size = d.inline_art_bounds("Inline").unwrap().height() / 4.0;
+    let style = CharStyle { size, ..Default::default() };
+    let mut t = TextObject::point(Point::new(100.0, 100.0), "", style.clone());
+    t.runs = vec![TextRun::inline(InlineArt::new("Inline"), style)];
+    let lay = layout(FontDb::global(), &d.inline_resolved(&t));
+    let [inline] = lay.inlines.as_slice() else { panic!("the fixture has one inline graphic") };
+    let placed = t.xf * inline.xf * nested_xf;
+    let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+
+    let opts = ExportOptions { outline_text: true, ..Default::default() };
+    let mut scaled = d.clone();
+    scaled.symbols.push(Symbol { dynamic: false, name: "Type".into(), art: Arc::new(text.clone()) });
+    instance(&mut scaled, "Type", Affine::scale(4.0));
+    d.insert(Some(d.layers[0].id), usize::MAX, text).unwrap();
+    let off = with_trim_inner_lobes(false, || export(&d, &opts));
+    assert!(off.contains("<use "), "{off}");
+
+    with_trim_inner_lobes(true, || {
+        let tiny = ExportOptions { profile: Profile::Tiny12, ..opts.clone() };
+        let paths = |svg: &str| svg.split("<path d=\"").skip(1).filter_map(|p| p.split_once('"').map(|(d, _)| d.to_string())).collect::<Vec<_>>();
+        let WrittenShape::Fill(outlines) = for_writer(&path.to_bezpath(), &stroke).shape else { panic!("the tight arc trims") };
+        let [outline] = outlines.as_slice() else { panic!("the fixture has one stroke outline") };
+        let mut expected = Document::new(400.0, 400.0);
+        let ap = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let shape = Node::path(expected.alloc_id(), PathData::from_bezpath(outline).transformed(placed), ap);
+        expected.insert(Some(expected.layers[0].id), usize::MAX, shape).unwrap();
+        let on = export(&d, &tiny);
+        let trimmed = paths(&on);
+        assert_eq!(trimmed.len(), 1, "{on}");
+        assert_eq!(trimmed, paths(&export(&expected, &tiny)));
+
+        // A larger placement opens the arc. A reusable Type def would plan the tighter arc.
+        for brush in [None, Some("Missing brush".into())] {
+            Arc::make_mut(&mut scaled.symbols[0].art).appearance.stroke_mut().unwrap().brush = brush;
+            let on = export(&scaled, &opts);
+            assert!(!on.contains("xlink:href=\"#Type\""), "{on}");
+            assert!(on.contains("stroke-width=\"150\""), "{on}");
+        }
+    });
+}
+
+/// Outlined character strokes trim in text space before the instance scales them.
+#[test]
+fn scaled_symbol_character_strokes_trim_in_text_space() {
+    use craft_geom::Point;
+    use vectorcraft_doc::{CharStyle, TextObject};
+    use vectorcraft_effects::stroke::with_trim_inner_lobes;
+    use vectorcraft_svg::Profile;
+
+    let mut d = Document::new(400.0, 400.0);
+    let xf = Affine::translate((100.0, 100.0)) * Affine::scale(2.0);
+    let style = CharStyle { fill: Paint::None, stroke: Paint::solid(Color::BLACK), stroke_width: 40.0, size: 12.0, ..Default::default() };
+    let mut t = TextObject::point(Point::ZERO, "O", style);
+    let art = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t.clone())));
+    let mut direct = d.clone();
+    t.xf = xf * t.xf;
+    let text = Node::new(art.id, NodeKind::Text(Box::new(t)));
+    direct.insert(Some(d.layers[0].id), usize::MAX, text).unwrap();
+    d.symbols.push(Symbol { dynamic: false, name: "Type".into(), art: Arc::new(art) });
+    instance(&mut d, "Type", xf);
+
+    // Tiny writes each instance's own art. Apply the same transform to the standalone text so
+    // the emitted path data can be compared directly.
+    let opts = ExportOptions { outline_text: true, profile: Profile::Tiny12, ..Default::default() };
+    let paths = |doc: &Document| {
+        let svg = export(doc, &opts);
+        svg.split("<path d=\"").skip(1).filter_map(|p| p.split_once('"').map(|(d, _)| d.to_string())).collect::<Vec<_>>()
+    };
+    let full = with_trim_inner_lobes(false, || paths(&direct));
+    with_trim_inner_lobes(true, || {
+        let trimmed = paths(&direct);
+        assert!(!trimmed.is_empty());
+        assert_ne!(trimmed, full);
+        assert_eq!(paths(&d), trimmed);
+    });
+}
+
 /// Area type with a stroked type path reuses its symbol when moved, but a scaled instance gets
 /// its own art so the type path's stroke weight stays unchanged.
 #[test]
@@ -908,6 +1202,45 @@ fn pattern_paints_in_symbols_stay_on_the_page() {
     // Both instances paint the one page-fixed tiling.
     assert_eq!(svg.matches("<pattern ").count(), 1, "{svg}");
     assert_similar(&render_artboard(&d), &resvg_render(&svg, 200, 120), 24.0, 0.003);
+}
+
+/// A page-pinned pattern trims its tile strokes in the same space inside and outside a scaled symbol.
+#[test]
+fn pattern_tiles_trim_in_their_own_space() {
+    use craft_geom::{BezPath, PathData, Point, kurbo};
+    use vectorcraft_doc::LineCap;
+    use vectorcraft_effects::stroke::with_trim_inner_lobes;
+
+    let mut d = Document::new(200.0, 200.0);
+    let center = Point::new(100.0, 100.0);
+    let mut arc = BezPath::new();
+    arc.move_to(center + (15.0, 0.0));
+    kurbo::Arc::new(center, (15.0, 15.0), 0.0, 1.5 * std::f64::consts::PI, 0.0).to_cubic_beziers(0.01, |a, b, c| arc.curve_to(a, b, c));
+    let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 150.0);
+    ap.stroke_mut().unwrap().cap = LineCap::Butt;
+    let tile = Node::path(d.alloc_id(), PathData::from_bezpath(&arc), ap);
+    let mut def = PatternDef::new("Arc", vec![Arc::new(tile)]);
+    def.tile = Rect::new(0.0, 0.0, 200.0, 200.0);
+    d.patterns.push(def);
+    let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 25.0, 25.0)), Appearance::basic(pattern_paint("Arc"), Paint::None, 0.0));
+    let mut direct = d.clone();
+    direct.insert(Some(d.layers[0].id), usize::MAX, art.clone()).unwrap();
+    d.symbols.push(Symbol { dynamic: false, name: "Tiles".into(), art: Arc::new(art) });
+    instance(&mut d, "Tiles", Affine::scale(8.0));
+
+    let tile_art = |doc: &Document| {
+        let svg = export(doc, &ExportOptions::default());
+        let (_, def) = svg.split_once("<pattern ").unwrap();
+        let (_, body) = def.split_once('>').unwrap();
+        body.split_once("</pattern>").unwrap().0.to_string()
+    };
+    let full = with_trim_inner_lobes(false, || tile_art(&direct));
+    with_trim_inner_lobes(true, || {
+        let trimmed = tile_art(&direct);
+        assert!(trimmed.contains("<path "), "{trimmed}");
+        assert_ne!(trimmed, full);
+        assert_eq!(tile_art(&d), trimmed);
+    });
 }
 
 #[test]
