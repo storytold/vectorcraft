@@ -49,9 +49,11 @@ impl Session {
         Self {
             docs: vec![],
             active: None,
+            preview_count: 0,
             prefs: Prefs::default(),
             unit_overrides: crate::units::UnitOverrides::default(),
             caps_lock: false,
+            caps_lock_set: false,
             artboard_deletion_guard: None,
             paint: PaintDefaults::default(),
             fill_active: true,
@@ -73,9 +75,11 @@ impl Session {
             settling_tool_edit: false,
             held_ui: vec![],
             tool_step: None,
+            history_steps: 0,
             selection_at_lend: None,
             lent_selection: None,
             last_selection_tool: None,
+            lent_selection_override: None,
             last_part_selection_tool: None,
             press_lent: None,
             behind_armed: None,
@@ -94,7 +98,10 @@ impl Session {
             untitled_counter: 0,
             menu: Default::default(),
             gradient_stop: None,
+            gradient_stop_writes: 0,
+            gradient_selections: Vec::new(),
             gradient_mid: None,
+            gradient_midpoint_writes: 0,
             active_appearance_item: None,
             eyedropper_sample: None,
             last_solid: Color::WHITE,
@@ -135,6 +142,8 @@ impl Session {
             plugin_grants_from_requests: false,
             recent_urls: vec![],
             trace_preset_changes: Default::default(),
+            export_presets_revision: 0,
+            activations: 0,
             ui_language: None,
             journal_note: Default::default(),
             note_depth: 1,
@@ -144,7 +153,7 @@ impl Session {
             batch_stash: None,
             batch_steps: None,
             batch_paint_docs: Vec::new(),
-            swatch_renames: Vec::new(),
+            swatch_renames: Default::default(),
             composite_names: Vec::new(),
             composite_names_registered: HashSet::new(),
             reading: false,
@@ -188,6 +197,9 @@ impl Session {
             search_threads: None,
             link_stamps: Default::default(),
             link_scan: None,
+            plate_scan: None,
+            plate_scan_requested: false,
+            preflight_print_art: Default::default(),
             global_edit_options: Default::default(),
             select_similar: crate::cmd::SIMILAR[0].0,
             keyboard_text: false,
@@ -293,8 +305,17 @@ impl Session {
         order
     }
 
-    /// Marks the document in tab `index` as the one current most recently ([`Session::front_order`]).
+    /// How many times another document became the current one: by a switch, by opening a document, or by closing
+    /// the current one. Switches inside a batch or a script count, also when a failed batch puts the documents back,
+    /// so a caller that compares two readings learns whether another document was current in between.
+    pub fn activations(&self) -> u64 {
+        self.activations
+    }
+
+    /// Marks the document in tab `index` as the one current most recently ([`Session::front_order`]), and counts
+    /// the switch to it ([`Session::activations`]).
     fn stamp_activated(&mut self, index: usize) {
+        self.activations = self.activations.wrapping_add(1);
         let next = self.docs.iter().map(|d| d.activated).max().unwrap_or(0) + 1;
         if let Some(st) = self.docs.get_mut(index) {
             st.activated = next;
@@ -648,6 +669,7 @@ impl Session {
         }
         // Closed (saved or discarded): nothing left to recover.
         let uid = self.docs[index].uid;
+        self.preflight_print_art.forget_document(uid);
         cmd::recovery::forget(self, uid);
         // In a batch, the jobs are dropped when the batch ends without an error.
         if self.batch_stash.is_none() {

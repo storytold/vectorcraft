@@ -4,6 +4,7 @@ use super::{
     bool_or, check_numbers, check_switches, duplicate_beside, effects, f64_or, f64_req, ids_param, json, matrix_param, ok, outermost, point_param,
     selected_roots_to_transform,
 };
+use vectorcraft_doc::AngledGuides;
 
 /// An error unless the `origin` param is omitted, null, or `[x, y]` with two finite numbers. An
 /// omitted or null `origin` gives the transform's default point.
@@ -144,7 +145,7 @@ pub(crate) fn transforms_objects(p: &Value) -> bool {
 /// The on/off params of the transform commands that [`apply_transform`], [`scaling`],
 /// [`transform_patterns`] and [`transforms_objects`] read. The transform commands in this file
 /// check them with [`check_switches`] before they change anything.
-pub(super) const TRANSFORM_SWITCHES: [&str; 7] = ["copy", "strokes", "corners", "patterns", "objects", "typeAreas", "guideBox"];
+pub(super) const TRANSFORM_SWITCHES: [&str; 8] = ["copy", "strokes", "corners", "patterns", "objects", "typeAreas", "guideBox", "guideLines"];
 
 /// `xf` on `n` with Transform Objects (`objects`, see [`transforms_objects`]) on or off. The objects
 /// in `n` that are aligned to the pixel grid snap to it again ([`super::pixelgrid::keep_pixel_aligned`]).
@@ -208,6 +209,10 @@ fn apply_transform_moving_guides(
     // `guideBox` is false. A saved step without `guideBox` was recorded before such boxes turned: its path stays
     // square to the page, so a later absolute rotation in the same recording turns as far as when it was recorded.
     let turn_box = p.get("guideBox").and_then(Value::as_bool).unwrap_or(!s.replaying());
+    // A ruler guide turned to an angle stays a ruler guide unless `guideLines` is false. A saved step without
+    // `guideLines` was recorded before ruler guides could be angled: it makes a guide path, as it did then.
+    let guide_lines = p.get("guideLines").and_then(Value::as_bool).unwrap_or(!s.replaying());
+    let angled = if guide_lines { AngledGuides::Ruler } else { AngledGuides::Path { turn_box } };
     let mut sc = if Scaling::factor(xf).is_some() { scaling(s, p) } else { Scaling::default() };
     // The places of `ids`, found in one walk for Transform Patterns and for the edit below.
     let paths = s.doc()?.doc.index_paths(ids.iter().copied());
@@ -223,7 +228,7 @@ fn apply_transform_moving_guides(
     let has_guides = with_guides && {
         let d = &s.doc()?.doc;
         let same = |g: &vectorcraft_doc::Guide| {
-            d.transformed_guide(g, xf) == Some(vectorcraft_doc::GuideTransform::Ruler { vertical: g.vertical, pos: g.pos })
+            d.transformed_guide(g, xf) == Some(vectorcraft_doc::GuideTransform { vertical: g.vertical, pos: g.pos, angle: g.angle })
         };
         editable_guides(s)?.iter().any(|g| is_translation || copy || !same(g))
     };
@@ -242,7 +247,7 @@ fn apply_transform_moving_guides(
         }
         let mut ids = ids;
         if xf != Affine::IDENTITY {
-            ids.extend(crate::cmd::path::transform_anchors(s, label, xf, sc, interpolate.unwrap_or(false), turn_box)?);
+            ids.extend(crate::cmd::path::transform_anchors(s, label, xf, sc, interpolate.unwrap_or(false), angled)?);
         }
         ids
     } else if none || (!copy && xf == Affine::IDENTITY) {
@@ -253,7 +258,11 @@ fn apply_transform_moving_guides(
         // and the moved objects as the transform left them, for [`moved_by`] to check after the edit.
         let from = (objects && !areas && !reindex && c[..4] == [1.0, 0.0, 0.0, 1.0]).then(|| s.doc().map(|st| st.doc.clone())).transpose()?;
         let mut held: Vec<(Vec<usize>, Arc<Node>)> = vec![];
-        let targets = s.edit(label, |d, sel| {
+        let transform_mesh = |doc: &Document, id| {
+            let ancestors = doc.ancestry(id)?;
+            (objects && !copy && ids.iter().any(|id| ancestors.contains(id))).then_some((xf, sc))
+        };
+        let targets = s.edit_with_mesh_effect(label, crate::cmd::globaledit::MeshEffect::Transform(&transform_mesh), |d, sel| {
             let mut targets = match &kept {
                 // The document becomes the snapshot with the kept copies, untransformed, and the
                 // loop below transforms only the copies.
@@ -285,7 +294,7 @@ fn apply_transform_moving_guides(
             let paths = if reindex { d.index_paths(targets.iter().copied()) } else { paths };
             for id in &targets {
                 if let Some(n) = paths.get(id).and_then(|p| d.node_mut_at(p))
-                    && !(objects && areas && resize_type_area(n, xf))
+                    && !(objects && areas && resize_type_area(n, xf, sc.patterns))
                 {
                     transform_node(n, xf, sc, objects);
                 }
@@ -311,7 +320,7 @@ fn apply_transform_moving_guides(
             } else if with_guides && !is_translation {
                 // The guide paths are made already transformed, so they join the reply after the
                 // loop above.
-                targets.extend(d.transform_ruler_guides(sel, xf, turn_box));
+                targets.extend(d.transform_ruler_guides(sel, xf, angled));
             }
             Ok(targets)
         })?;
@@ -323,13 +332,15 @@ fn apply_transform_moving_guides(
     // replaying on another selection can resolve an oblique matrix even where this one is square to the page.
     if !pure_move {
         s.note_journal("guideBox", json!(turn_box));
+        s.note_journal("guideLines", json!(guide_lines));
     }
     let st = s.doc_mut()?;
     if st.interaction.is_none() {
         let mut options = json!({ "copy": copy, "typeAreas": areas, "patterns": sc.patterns, "objects": objects });
-        // Only non-translations need the guide box option for Transform Again.
+        // Only non-translations need the guide options for Transform Again.
         if !is_translation {
             options["guideBox"] = json!(turn_box);
+            options["guideLines"] = json!(guide_lines);
         }
         if Scaling::factor(xf).is_some() {
             options["strokes"] = json!(sc.strokes);
@@ -425,13 +436,34 @@ pub(crate) fn preview_copies(s: &mut Session, roots: &[NodeId], with_guides: boo
 
 /// Area type resized by its bounding box: `xf` reshapes its frame (the type area) and the text
 /// reflows at its size. False for anything else (and type in perspective), which transforms as
-/// usual.
-pub(super) fn resize_type_area(n: &mut Node, xf: Affine) -> bool {
+/// usual. Gradients follow the frame without scaling stroke weights or characters; pattern
+/// tiles follow it only when `patterns` is true.
+pub(super) fn resize_type_area(n: &mut Node, xf: Affine, patterns: bool) -> bool {
     if n.extras().perspective.is_some() {
         return false;
     }
     let NodeKind::Text(t) = &mut n.kind else { return false };
-    crate::cmd::typecmd::reshape_area_with(t, |t| t.transform_area(xf))
+    let paint = t.type_path_paint.clone();
+    let original = t.kind.clone();
+    if crate::cmd::typecmd::reshape_area_with(t, |t| t.transform_area(xf)) {
+        t.type_path_paint = paint.clone();
+        let changed = std::mem::replace(&mut t.kind, original);
+        t.transform_type_path_paint(xf, &vectorcraft_doc::Scaling::default());
+        t.kind = changed;
+        if patterns
+            && paint.is_some()
+            && let Some(mut shape) = super::super::typepath::shape_of(n)
+        {
+            vectorcraft_doc::pattern::transform_pattern_paints(&mut shape, xf);
+            if let NodeKind::Text(t) = &mut n.kind {
+                t.type_path_paint = Some(Box::new((*shape.appearance).clone()));
+            }
+        }
+        true
+    } else {
+        t.type_path_paint = paint;
+        false
+    }
 }
 
 pub(super) fn transform(s: &mut Session, p: &Value) -> Result<Value> {
@@ -519,10 +551,9 @@ pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
         if dx == 0.0 && dy == 0.0 {
             return ok();
         }
-        return crate::cmd::path::nudge_anchors(
-            s,
-            &json!({ "dx": dx, "dy": dy, "patterns": p.get("patterns"), "interpolate": p.get("interpolate") }),
-        );
+        let mut q = crate::cmd::passed_on(p, &["patterns", "interpolate"]);
+        (q["dx"], q["dy"]) = (json!(dx), json!(dy));
+        return crate::cmd::path::nudge_anchors(s, &q);
     }
     if objects && s.doc()?.selection.is_empty() {
         let copy = bool_or(p, "copy", false);
@@ -718,6 +749,7 @@ pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let last = s.doc()?.last_transform.clone().ok_or_else(|| EngineError::Other("no previous transform".into()))?;
     let legacy_guide_box = s.replaying() && p.get("guideBox").is_none_or(Value::is_null);
+    let legacy_guide_lines = s.replaying() && p.get("guideLines").is_none_or(Value::is_null);
     let merge = |mut options: Value| {
         if let (Some(o), Some(given)) = (options.as_object_mut(), p.as_object()) {
             o.extend(given.iter().filter(|(_, v)| v.is_boolean()).map(|(k, v)| (k.clone(), v.clone())));
@@ -725,6 +757,10 @@ pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
         // A saved repeat without guideBox predates turned guide boxes, regardless of the stored transform's option.
         if legacy_guide_box {
             options["guideBox"] = json!(false);
+        }
+        // One without guideLines predates angled ruler guides: angled guides become guide paths as they did then.
+        if legacy_guide_lines {
+            options["guideLines"] = json!(false);
         }
         options
     };
@@ -734,5 +770,27 @@ pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
             apply_transform(s, "Transform Again", ids, m, &merge(options), true)
         }
         LastTransform::Each(params) => crate::cmd::menucmds::transform_each_again(s, &merge(params)),
+    }
+}
+
+#[cfg(test)]
+mod type_path_review_tests {
+    use super::*;
+
+    /// A rejected frame reshape restores paint that was pinned before geometry validation.
+    #[test]
+    fn type_path_review_failed_area_resize_restores_paint() {
+        use vectorcraft_color::{Gradient, GradientPaint, Paint};
+        use vectorcraft_doc::{Appearance, CharStyle, TextKind, TextObject};
+        let mut text = TextObject::point(craft_geom::Point::ZERO, "Hi", CharStyle::default());
+        text.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 80.0)) };
+        text.type_path_paint =
+            Some(Box::new(Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(Gradient::default()))), Paint::None, 0.0)));
+        let mut node = Node::new(NodeId(1), NodeKind::Text(Box::new(text)));
+        let before = node.clone();
+        assert!(!resize_type_area(&mut node, Affine::translate((crate::MAX_COORD * 2.0, 0.0)), true));
+        assert_eq!(node, before);
+        assert!(resize_type_area(&mut node, Affine::scale_non_uniform(2.0, 1.0), true));
+        assert_ne!(node, before);
     }
 }

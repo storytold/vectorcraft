@@ -24,8 +24,9 @@ use crate::canvas::general_lengths;
 /// The dialog kind of Corners (the corner widgets' double-click).
 pub const KIND: &str = vectorcraft_tools::corners::DIALOG;
 
-/// Open Corners for `{id?, corners?}`: the path `id` (default: the selected one) and its
-/// `corners` (default: the selected corners), filled in with their kind and radius.
+/// Open Corners for `{id?, corners?, recoverRoundedCorners?}`: the path `id` (default: the
+/// selected one) and its `corners` (default: the selected corners), filled in with their kind
+/// and radius. Recovery includes recognizable circular corners on expanded paths.
 pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let st = app.session.active().ok_or("no document")?;
     let id = match p.get("id") {
@@ -35,7 +36,8 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
             _ => return Err("select one path, or give its `id`".into()),
         },
     };
-    let Some(live) = st.doc.node(id).and_then(LiveCorners::of) else {
+    let recover = p["recoverRoundedCorners"] == true;
+    let Some(live) = st.doc.node(id).and_then(|node| if recover { LiveCorners::for_widgets(node) } else { LiveCorners::of(node) }) else {
         return Err("Corners edits the corners of a path".into());
     };
     let corners: BTreeSet<usize> = match p.get("corners") {
@@ -56,6 +58,9 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let mut fields = DialogFields::new();
     fields.set("id", FieldValue::Json(json!(id.0)));
     fields.set("corners", FieldValue::Json(json!(corners)));
+    if recover {
+        fields.set("recoverRoundedCorners", FieldValue::Json(json!(true)));
+    }
     fields.set("radii", FieldValue::Text(if relative { "relative" } else { "absolute" }.into()));
     match kind {
         Some(k) => fields.set("kind", FieldValue::Text(kind_id(k))),
@@ -119,6 +124,10 @@ fn ok(app: &mut VectorcraftApp, result: &ParamResult) -> Result<(), String> {
     let f = &result.fields;
     let relative = f.text("radii") == Some("relative");
     let mut p = json!({"id": json_field(f, "id"), "corners": json_field(f, "corners"), "relativeRadii": relative});
+    let recover = json_field(f, "recoverRoundedCorners") == true;
+    if recover {
+        p["recoverRoundedCorners"] = json!(true);
+    }
     if let Some(k) = f.text("kind") {
         p["kind"] = json!(k);
     }
@@ -135,7 +144,7 @@ fn ok(app: &mut VectorcraftApp, result: &ParamResult) -> Result<(), String> {
     let id = NodeId(json_field(f, "id").as_u64().unwrap_or(0));
     let st = app.session.active().ok_or("no document")?;
     let mut lengths: Vec<(f64, Vec<usize>)> = vec![];
-    if let Some(lc) = st.doc.node(id).and_then(LiveCorners::of) {
+    if let Some(lc) = st.doc.node(id).and_then(|node| if recover { LiveCorners::for_widgets(node) } else { LiveCorners::of(node) }) {
         let corners: BTreeSet<usize> = serde_json::from_value(json_field(f, "corners")).unwrap_or_default();
         for k in corners {
             let len = (r / 100.0).clamp(0.0, 1.0) * lc.corner(k).map(|c| c.max_radius()).unwrap_or(0.0);

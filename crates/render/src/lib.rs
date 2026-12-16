@@ -18,6 +18,8 @@ mod group;
 mod images;
 pub use images::{image_cached, keep_decoded_image, physical_memory};
 mod ink;
+pub use ink::display_inks;
+pub use renderer::RegionSample;
 mod live;
 mod lru;
 mod paint;
@@ -52,6 +54,18 @@ pub use stacked::STACK_WORK_BUDGET;
 pub use vectorcraft_effects as effects;
 pub use vello_cpu;
 
+/// Identity of resolved rendering spaces, conversion options and registered profile contents, for
+/// picture caches in this process. Equal resolved profiles and options share a key across allocations.
+pub fn color_settings_key(cms: &vectorcraft_color::cms::Cms) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let s = cms.settings();
+    let profiles = cms.resolved_profile_ids();
+    let generation = vectorcraft_color::cms::profiles_generation();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (&s.rgb, &s.cmyk, s.intent, s.bpc, profiles, generation).hash(&mut h);
+    h.finish()
+}
+
 /// Art made to measure an object ([`Renderer::measured`]): the object, its art, and the key of
 /// what the art read from outside the object (`None`: nothing).
 type MeasuredArt = (Arc<Node>, Arc<Node>, Option<u64>);
@@ -80,6 +94,13 @@ impl InkPanReuse {
     }
 }
 
+/// Exact child culling bounds for one flat layer, in drawing order. An entry without
+/// boxes remembers that the layer needs ordinary traversal.
+struct FlatLayerBounds {
+    layer: std::sync::Weak<Node>,
+    children: Option<Arc<[Rect]>>,
+}
+
 /// Reusable renderer (keeps the render context, geometry and glyph caches between frames; decoded
 /// images are shared by all renderers, see [`set_image_cache_budget`]).
 pub struct Renderer {
@@ -96,6 +117,7 @@ pub struct Renderer {
     /// Worker threads for the multithreaded rasterizer (0 = single-threaded).
     pub threads: u16,
     geom: PtrMap<usize, GeomEntry>,
+    flat_layer_bounds: Option<FlatLayerBounds>,
     /// The paths of long paths and compound paths, by object id (see [`Self::kept_path`]): after
     /// an edit, `geom` makes the new object's path and bounds from the path kept for its id.
     kept: PtrMap<NodeId, kept_paths::KeptPath>,
@@ -112,6 +134,13 @@ pub struct Renderer {
     /// and kept, whether or not those bounds still are, until the library changes. `None` until
     /// then, and nothing is checked.
     brush_library: Option<u64>,
+    /// The placed documents' reads revision ([`vectorcraft_doc::placed_document::reads_revision`])
+    /// that `geom`'s bounds of objects holding a placed document were measured at (see
+    /// [`Self::check_symbols`]).
+    placed_reads: u64,
+    /// The font layout inputs ([`vectorcraft_text::layout_inputs`]) that `geom`'s bounds of objects
+    /// holding type, placed documents or symbol instances were measured at (see [`Self::check_symbols`]).
+    layout_fonts: u64,
     /// Is a live-effect plug-in that paints its pieces installed (found when `plugin_revision`
     /// changes)?
     painting_plugins: bool,
@@ -181,6 +210,8 @@ pub struct Renderer {
     /// Set while the CMY and K passes are drawn again: kept rasters draw only at the current
     /// sampling phase, as in an exact frame, and the rasters made are stored as the frame's own.
     ink_retry: bool,
+    /// Set while a transparent Bitmap effect paints its paired ink passes.
+    bitmap_ink_pass: bool,
     /// Type drawn with an anti-aliasing method other than Sharp, per object and ink (see
     /// [`Self::draw_type_edges`]).
     type_edges: FrameCache<(usize, Ink, bool), TypeEdgeEntry>,
@@ -213,6 +244,12 @@ pub struct Renderer {
     /// (`encode::drawn_bounds`), by the object they were made from: kept for a pass over artboards,
     /// let go when a frame ends.
     pub(crate) pass_bounds: PtrMap<usize, (Arc<Node>, Option<Rect>)>,
+    /// The painted objects' bounds in a layer's evaluated Pathfinder and geometry art, by the
+    /// layer held in its document: kept for a pass over artboards, let go when a frame ends.
+    pub(crate) pass_pieces: PtrMap<usize, (Arc<Node>, Arc<[Rect]>)>,
+    /// Filtered retained Pathfinder result trees by source identity, kept for one measurement
+    /// pass, with the same external-input invalidation as `pass_pieces`.
+    pub(crate) pass_result_art: PtrMap<usize, (Arc<Node>, Arc<Node>)>,
     /// The 3D effects' art among the art `fx_art` made, by its address, with the art (weakly: what
     /// keeps the art is `fx_arts` and `measured`) and its bounds once measured. An entry is added
     /// for every 3D art made, measured or not. Entries whose art is gone are swept when a frame
@@ -378,7 +415,7 @@ pub use node_checks::draws_placed_documents;
 pub use node_checks::draws_plugin_effects;
 #[cfg(test)]
 use node_checks::painted_items;
-use node_checks::{holds_placed_document, holds_plugin_effect};
+use node_checks::{holds_placed_document, holds_plugin_effect, holds_type};
 pub use options::{AntiAlias, ISOLATION_DIM, MAX_RASTER_PIXELS, MAX_RASTER_SIDE, RenderOptions, Rendered, raster_size, supersample_factor};
 pub(crate) use paint::blend_mode;
 use paint::fill_rule;
@@ -390,6 +427,6 @@ pub(crate) use text_geom::is_opentype_alternate;
 #[cfg(test)]
 use text_geom::text_geom;
 pub(crate) use threads::single_threaded_context;
-pub use threads::{default_threads, set_default_threads, set_usable_cores};
+pub use threads::{automatic_default_threads, default_threads, set_default_threads, set_usable_cores};
 #[cfg(test)]
 mod tests;

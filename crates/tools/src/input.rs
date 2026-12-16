@@ -282,4 +282,7 @@ pub enum Action {
     /// nothing); an empty message clears the status bar. It changes nothing in the document and
     /// records no undo step.
     Status(String),
+    /// Clear the status bar when it still shows this English message, which a [`Action::Status`]
+    /// put there; any other message stays.
+    ClearStatus(String),
 }

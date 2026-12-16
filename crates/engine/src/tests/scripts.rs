@@ -181,9 +181,9 @@ fn a_param_of_the_wrong_type_is_refused() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Null optional parameters behave like absent keys, including source fallback and missing input.
+/// Live null parameters are rejected before reading files; saved values retain source fallback.
 #[test]
-fn null_params_are_omitted() {
+fn null_params_are_rejected_live_and_saved_steps_keep_defaults() {
     let dir = folder("null");
     let path = dir.join("scripts/main.jsx");
     std::fs::write(&path, "#include 'lib/net.jsxinc'\n").unwrap();
@@ -192,7 +192,9 @@ fn null_params_are_omitted() {
     for key in ["data", "dataBase64", "name", "includes"] {
         let mut p = base.clone();
         p[key] = Value::Null;
-        assert_eq!(check(p), check(base.clone()), "null {key} with a path");
+        let error = Session::new().execute("script.check", &p).unwrap_err().to_string();
+        assert!(error.contains(key), "{error}");
+        assert_eq!(Session::new().replay("script.check", &p).unwrap(), check(base.clone()));
     }
     let text = json!({"data": "alert(1);"});
     let encoded = json!({"dataBase64": vectorcraft_format::base64_encode(b"alert(1);")});
@@ -201,14 +203,32 @@ fn null_params_are_omitted() {
             if base.get(key).is_none() {
                 let mut p = base.clone();
                 p[key] = Value::Null;
-                assert_eq!(check(p), check(base.clone()), "null {key} with {base}");
+                let error = Session::new().execute("script.check", &p).unwrap_err().to_string();
+                assert!(error.contains(key), "{error}");
+                assert_eq!(Session::new().replay("script.check", &p).unwrap(), check(base.clone()));
             }
         }
     }
     let mut s = Session::new();
     let e = s.execute("script.check", &json!({"path": null, "data": null, "dataBase64": null, "name": null, "includes": null})).unwrap_err();
-    assert!(e.to_string().contains("give `path`, `data` or `dataBase64`"), "{e}");
+    assert!(e.to_string().contains("`path` must be a string"), "{e}");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn checking_file_bytes_encodes_only_through_the_size_limit() {
+    use crate::cmd::scripts::check_bytes_params;
+    let limit = vectorcraft_scriptcheck::Limits::default().file_bytes;
+    let bytes = vec![0; limit + 512];
+    for (len, kind) in [(0, "script"), (limit, "notText"), (limit + 1, "tooLarge"), (bytes.len(), "tooLarge")] {
+        let params = check_bytes_params("input.js", &bytes[..len]);
+        let encoded = params["dataBase64"].as_str().unwrap();
+        let decoded = vectorcraft_format::base64_decode(encoded).unwrap();
+        assert_eq!(decoded.len(), len.min(limit + 1), "only the size-checking prefix is encoded");
+        let report = check(params);
+        assert_eq!(report["name"], "input.js");
+        assert_eq!(report["kind"], kind, "input length {len}");
+    }
 }
 
 #[test]

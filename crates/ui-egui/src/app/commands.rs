@@ -17,10 +17,11 @@ fn completed_pathfinder_operation<'a>(id: &'a str, params: &'a Value) -> Option<
 
 /// The `warnings` list of the reply `v` of a command whose list the status bar shows, joined by "; ": `cut.export`
 /// lists its encoding's warnings, which a cut file written once the replace question is answered reports here, and Use
-/// Profile Defaults lists the color profiles and fonts of the profile's file that can't be used. `None` for other
-/// commands and for an empty list.
+/// Profile Defaults lists the color profiles and fonts of the profile's file that can't be used. Link updates
+/// and paste commands list image and swatch warnings, and `prefs.import` warns when the build cannot show the
+/// imported Regular-Width Tab Titles setting. `None` for other commands and for an empty list.
 fn listed_warnings(id: &str, v: &Value) -> Option<String> {
-    if !matches!(id, "cut.export" | "file.newProfiles.applyDefaults") {
+    if !matches!(id, "cut.export" | "file.newProfiles.applyDefaults" | "links.update" | "prefs.import") && !id.starts_with("edit.paste") {
         return None;
     }
     let listed = v["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("; ");
@@ -59,9 +60,20 @@ fn command_status_warning<'a>(id: &'a str, params: &'a Value, v: &Value) -> Opti
 #[test]
 fn command_status_warning_keeps_preview_and_listed_warnings() {
     let reply = serde_json::json!({"warning": "Preview warning", "warnings": ["Profile warning", "Font warning"]});
-    for id in ["cut.export", "file.newProfiles.applyDefaults"] {
+    for id in ["cut.export", "file.newProfiles.applyDefaults", "links.update", "edit.paste", "edit.pasteInPlace", "edit.pasteOnAllArtboards"] {
         assert_eq!(command_status_warning(id, &Value::Null, &reply), Some(("Preview warning; Profile warning; Font warning".to_string(), id)));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn command_status_warning_reads_preferences_import_warnings() {
+    let id = "prefs.import";
+    let reply = serde_json::json!({"imported": 1, "warnings": ["W"]});
+    assert_eq!(command_status_warning(id, &Value::Null, &reply), Some(("W".to_string(), id)));
+
+    let reply = serde_json::json!({"imported": 1});
+    assert_eq!(command_status_warning(id, &Value::Null, &reply), None);
 }
 
 /// A batch joins the warnings from Use Profile Defaults or `cut.export` and skips the list from `cut.preview`.
@@ -220,6 +232,22 @@ impl VectorcraftApp {
     }
 
     fn run_command(&mut self, id: &str, params: Value, for_download: bool) -> Result<Value, String> {
+        if self.font_preview_owner.is_some() {
+            let dismiss = match id {
+                "document.find" => params.get("select").and_then(Value::as_bool) == Some(true),
+                // The font menu can resize its own sample rows while a preview is active.
+                "prefs.set" if params.get("key").and_then(Value::as_str) == Some("fontPreviewSize") => false,
+                _ => {
+                    vectorcraft_engine::waits_for_tool_edit(id)
+                        || matches!(id, "edit.undo" | "edit.redo" | "tool.select")
+                        || id.starts_with("select.")
+                        || id.starts_with("file.")
+                }
+            };
+            if dismiss {
+                crate::font_menu::dismiss_preview(self);
+            }
+        }
         // A plug-in run that holds the documents (the web's worker runs of a filter that calls
         // commands) lets only its Cancel through, and the `plugin.run` that applies its output.
         if crate::plugin_runs::holds_documents(self) && id != "plugin.cancelRuns" && !self.session.plugin_calls_end_with(id) {
@@ -240,6 +268,7 @@ impl VectorcraftApp {
         let guard = crate::addons::dialogs::artboard_deletion_guard(self);
         let previous_guard = std::mem::replace(&mut self.session.artboard_deletion_guard, guard);
         let result = self.run_now(id, params, for_download);
+        panels::gradient::retire_selected_location_scrub(self);
         self.session.artboard_deletion_guard = previous_guard;
         crate::prefs_dialog::apply_prefs_resets(self);
         if id == "prefs.import" && result.is_ok() {
@@ -248,10 +277,12 @@ impl VectorcraftApp {
         if let Ok(r) = &result {
             crate::plugin_runs::show_notice(self, id, r);
         }
-        placing::settle_swatch_paste(self);
-        for (uid, from, to) in self.session.take_swatch_renames() {
-            dialogs::gradient_stop::follow_swatch_rename(self, uid, &from, &to);
+        // A reveal requested inside a dock pass takes effect after that pass finishes.
+        if id != "window.focusSelectionProperties" {
+            crate::panels::properties::cancel_inactive_focus(self);
         }
+        placing::settle_swatch_paste(self);
+        dialogs::color_picker::follow_swatch_renames(self);
         result
     }
 
@@ -268,7 +299,7 @@ impl VectorcraftApp {
     /// A command that waits for the edit the tool computes on another thread and the input held
     /// for it waits before the app adds the view's active artboard to its params: a held press
     /// may change it. The app's own commands (its dialogs, panels and view) wait too.
-    fn wait_for_tool_edit(&mut self, id: &str) {
+    pub(crate) fn wait_for_tool_edit(&mut self, id: &str) {
         let ui_command = vectorcraft_engine::find_command(id).is_none();
         if (ui_command || vectorcraft_engine::waits_for_tool_edit(id)) && self.session.tool_waiting() {
             let r = self.session.finish_tool_edit();
@@ -554,6 +585,9 @@ impl VectorcraftApp {
         } else {
             self.ui.status = error.to_string();
             self.ui.profile_defaults_warning = None;
+            if id == "script.run" {
+                crate::script_runs::keep_failure_name(self);
+            }
         }
     }
 
@@ -728,6 +762,7 @@ impl VectorcraftApp {
     /// Show a transient status message.
     pub fn status(&mut self, s: impl Into<String>) {
         self.ui.status = s.into();
+        self.ui.status_reveal_error = None;
         self.ui.status_sets = self.ui.status_sets.wrapping_add(1);
     }
 

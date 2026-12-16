@@ -395,8 +395,8 @@ fn edit_menu_lists_pdf_presets() {
 #[test]
 fn clipboard_preferences_name_the_legacy_format_neutrally() {
     let label = |key: &str| vectorcraft_engine::cmd::prefscmds::PREF_SPECS.iter().find(|p| p.key == key).unwrap().label;
-    assert_eq!(label("copyAicb"), "Legacy vector clipboard (no transparency)");
-    assert_eq!(label("aicbMode"), "Legacy vector clipboard");
+    assert_eq!(label("copyAicb"), "Legacy Vector Clipboard (No Transparency)");
+    assert_eq!(label("aicbMode"), "Legacy Vector Clipboard");
 }
 
 #[test]

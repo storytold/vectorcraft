@@ -15,7 +15,8 @@ pub enum RasterColorModel {
     #[default]
     Document,
     Grayscale,
-    /// Black and white pixels only.
+    /// Black and white pixels on an opaque background, black and transparent ones on a transparent
+    /// background.
     Bitmap,
 }
 
@@ -27,6 +28,45 @@ impl RasterColorModel {
             RasterColorModel::Grayscale => "grayscale",
             RasterColorModel::Bitmap => "bitmap",
         }
+    }
+
+    /// Convert premultiplied RGBA8 `pixels` to this model. `opaque`: they are drawn on an opaque
+    /// background, which is already in them. Bitmap pixels on a transparent background become
+    /// opaque black when they are dark and their input alpha is at least 50%, and clear elsewhere.
+    pub fn convert_pixels(self, pixels: &mut [u8], opaque: bool) {
+        if self == Self::Document {
+            return;
+        }
+        for px in pixels.as_chunks_mut::<4>().0 {
+            *px = self.convert_pixel(*px, opaque, false);
+        }
+    }
+
+    /// The premultiplied RGBA8 pixel `px` in this model, as [`Self::convert_pixels`] makes it. With
+    /// `keep_coverage`, a black Bitmap pixel on a transparent background keeps its alpha: `px` is a
+    /// screen pixel wider than the image's own pixels.
+    pub fn convert_pixel(self, mut px: [u8; 4], opaque: bool, keep_coverage: bool) -> [u8; 4] {
+        let a = px[3];
+        if self == Self::Document || a == 0 {
+            return px;
+        }
+        // Rec. 709 luma of the premultiplied color (still premultiplied).
+        let luma = 0.2126 * px[0] as f32 + 0.7152 * px[1] as f32 + 0.0722 * px[2] as f32;
+        let dark = luma < a as f32 / 2.0;
+        let gray = match self {
+            Self::Bitmap if !opaque => {
+                return match (dark, keep_coverage) {
+                    (true, true) => [0, 0, 0, a],
+                    (true, false) if a >= 128 => [0, 0, 0, 255],
+                    _ => [0; 4],
+                };
+            }
+            Self::Bitmap if dark => 0,
+            Self::Bitmap => a,
+            _ => luma.round().min(a as f32) as u8,
+        };
+        px[..3].fill(gray);
+        px
     }
 }
 
@@ -47,7 +87,8 @@ pub struct RasterEffectsSettings {
     pub clipping_mask: bool,
     /// Extra room around the art, in points (0–[`MAX_ADD_AROUND`]).
     pub add_around: f64,
-    /// Keep spot colours in raster effects (stored; effect images are made in process colour).
+    /// Keep spot colors in raster effects: the images of art painted with spot inks hold each ink on
+    /// its own plate. Off, they are made in process color.
     pub preserve_spot_colors: bool,
 }
 
@@ -65,39 +106,21 @@ impl Default for RasterEffectsSettings {
 }
 
 impl RasterEffectsSettings {
-    /// Turn premultiplied RGBA8 pixels into what these settings make of them: the colour model,
-    /// then the background. (Anti-aliasing is the renderer's.)
+    /// Turn premultiplied RGBA8 pixels into what these settings make of them: the background, then
+    /// the color model, so a partly covered Bitmap pixel on white is black or white. (Anti-aliasing
+    /// is the renderer's.)
     pub fn finish_pixels(&self, pixels: &mut [u8]) {
         let white = self.background == Background::White;
-        if self.color_model == RasterColorModel::Document && !white {
-            return;
-        }
-        for px in pixels.as_chunks_mut::<4>().0 {
-            let a = px[3];
-            if self.color_model != RasterColorModel::Document && a != 0 {
-                // Rec. 709 luma of the premultiplied colour (still premultiplied).
-                let y = 0.2126 * px[0] as f32 + 0.7152 * px[1] as f32 + 0.0722 * px[2] as f32;
-                let y = match self.color_model {
-                    RasterColorModel::Bitmap => {
-                        if y >= a as f32 / 2.0 {
-                            a
-                        } else {
-                            0
-                        }
-                    }
-                    _ => y.round().min(a as f32) as u8,
-                };
-                px[..3].fill(y);
-            }
-            // Over white; a clipping mask leaves what the art doesn't cover transparent.
-            if white && !(self.clipping_mask && a == 0) {
-                let under = 255 - a;
-                for c in &mut px[..3] {
-                    *c = c.saturating_add(under);
+        if white {
+            for px in pixels.as_chunks_mut::<4>().0 {
+                // Over white; a clipping mask leaves what the art doesn't cover transparent.
+                if !(self.clipping_mask && px[3] == 0) {
+                    let under = 255 - px[3];
+                    *px = px.map(|c| c.saturating_add(under));
                 }
-                px[3] = 255;
             }
         }
+        self.color_model.convert_pixels(pixels, white);
     }
 }
 
@@ -122,9 +145,36 @@ mod tests {
         assert_eq!(finish(masked, [0, 0, 0, 0]), [0, 0, 0, 0]);
         let gray = RasterEffectsSettings { color_model: RasterColorModel::Grayscale, ..d.clone() };
         assert_eq!(finish(gray, [255, 0, 0, 255]), [54, 54, 54, 255]);
-        let bitmap = RasterEffectsSettings { color_model: RasterColorModel::Bitmap, ..d };
+        let bitmap = RasterEffectsSettings { color_model: RasterColorModel::Bitmap, background: Background::White, ..d };
         assert_eq!(finish(bitmap.clone(), [255, 0, 0, 255]), [0, 0, 0, 255]);
         assert_eq!(finish(bitmap, [0, 255, 0, 255]), [255, 255, 255, 255]);
+    }
+
+    /// Bitmap on a transparent background leaves opaque black and clear pixels only.
+    #[test]
+    fn a_transparent_bitmap_is_black_and_clear() {
+        let bitmap = |px| finish(RasterEffectsSettings { color_model: RasterColorModel::Bitmap, ..Default::default() }, px);
+        assert_eq!(bitmap([255; 4]), [0; 4], "white");
+        assert_eq!(bitmap([255, 0, 0, 255]), [0, 0, 0, 255], "red is dark");
+        assert_eq!(bitmap([0, 255, 0, 255]), [0; 4], "green is light");
+        assert_eq!(bitmap([0, 0, 0, 127]), [0; 4], "black just below 50% alpha");
+        assert_eq!(bitmap([0, 0, 0, 128]), [0, 0, 0, 255], "black just above 50% alpha");
+        assert_eq!(bitmap([128; 4]), [0; 4], "white just above 50% alpha");
+        assert_eq!(bitmap([0; 4]), [0; 4], "nothing");
+    }
+
+    /// Bitmap on a white background leaves black and white pixels only, also where the art covers
+    /// part of a pixel; a clipping mask keeps what it doesn't cover clear.
+    #[test]
+    fn a_white_bitmap_is_black_and_white_where_the_art_covers_part_of_a_pixel() {
+        let white = RasterEffectsSettings { color_model: RasterColorModel::Bitmap, background: Background::White, ..Default::default() };
+        let masked = RasterEffectsSettings { clipping_mask: true, ..white.clone() };
+        for s in [white.clone(), masked.clone()] {
+            assert_eq!(finish(s.clone(), [0, 0, 0, 127]), [255; 4], "{s:?}");
+            assert_eq!(finish(s.clone(), [0, 0, 0, 128]), [0, 0, 0, 255], "{s:?}");
+            assert_eq!(finish(s.clone(), [128; 4]), [255; 4], "{s:?}");
+        }
+        assert_eq!((finish(white, [0; 4]), finish(masked, [0; 4])), ([255; 4], [0; 4]));
     }
 
     #[test]

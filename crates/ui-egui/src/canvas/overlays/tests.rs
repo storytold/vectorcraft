@@ -74,6 +74,10 @@ fn spans(shapes: &[egui::Shape], lo: f32, hi: f32) -> Vec<(f32, f32)> {
         .iter()
         .map(|s| match s {
             egui::Shape::LineSegment { points: [a, b], .. } => (a.x.min(b.x).max(lo), a.x.max(b.x).min(hi)),
+            egui::Shape::Path(p) => {
+                let b = ScreenRect::from_points(&p.points);
+                (b.left().max(lo), b.right().min(hi))
+            }
             other => panic!("{other:?}"),
         })
         .filter(|(a, b)| b > a)
@@ -138,6 +142,115 @@ fn segments(shapes: &[egui::Shape]) -> Vec<[Pos2; 2]> {
         }
     }
     out
+}
+
+/// The open polyline through `points`, shared.
+fn shared(points: &[(f64, f64)]) -> Arc<BezPath> {
+    let mut path = BezPath::new();
+    path.move_to(points[0]);
+    points[1..].iter().for_each(|p| path.line_to(*p));
+    Arc::new(path)
+}
+
+fn lines_key() -> LinesKey {
+    LinesKey { view: view(), pixels_per_point: 1.0, options: Default::default(), dashes: Dashes::new(4.0, 3.0), dashed_width: 1.0 }
+}
+
+/// A kept line is tessellated again only when its path, width or color or the view changed; the lines before it keep
+/// their meshes, and the lines that went leave none.
+#[test]
+fn a_band_keeps_its_mesh_until_it_or_the_view_changes() {
+    let band = |path: &Arc<BezPath>, width: f32| Overlay::Band { path: Arc::clone(path), color: [128; 3], width };
+    let (a, b) = (shared(&[(20.0, 50.0), (60.0, 50.0)]), shared(&[(60.0, 50.0), (90.0, 80.0)]));
+    let mut kept = KeptMeshes::default();
+    let mut meshes = |list: &[Overlay], key: LinesKey| -> Vec<Arc<egui::Mesh>> {
+        kept.update(&[&[], list], key);
+        kept.lines.iter().map(|l| Arc::clone(&l.mesh)).collect()
+    };
+    let first = meshes(&[band(&a, 10.0), band(&b, 10.0)], lines_key());
+    let again = meshes(&[band(&a, 10.0), band(&b, 10.0)], lines_key());
+    assert!(first.iter().zip(&again).all(|(x, y)| Arc::ptr_eq(x, y)), "nothing changed");
+    let wider = meshes(&[band(&a, 10.0), band(&b, 14.0)], lines_key());
+    assert!(Arc::ptr_eq(&first[0], &wider[0]) && !Arc::ptr_eq(&first[1], &wider[1]), "only the wider band is new");
+    let mut zoomed = lines_key();
+    zoomed.view.zoom = 2.0;
+    let zoomed = meshes(&[band(&a, 10.0), band(&b, 14.0)], zoomed);
+    assert!(wider.iter().zip(&zoomed).all(|(x, y)| !Arc::ptr_eq(x, y)), "another view");
+    let mut denser_key = lines_key();
+    denser_key.view.zoom = 2.0;
+    denser_key.pixels_per_point *= 2.0;
+    let denser = meshes(&[band(&a, 10.0), band(&b, 14.0)], denser_key);
+    assert!(zoomed.iter().zip(&denser).all(|(x, y)| !Arc::ptr_eq(x, y)), "another pixel density");
+    let recolored = Overlay::Band { path: Arc::clone(&b), color: [64, 128, 192], width: 14.0 };
+    let recolored = meshes(&[band(&a, 10.0), recolored], denser_key);
+    assert!(Arc::ptr_eq(&denser[0], &recolored[0]), "the band in the same color keeps its mesh");
+    assert!(!Arc::ptr_eq(&denser[1], &recolored[1]), "another color");
+    assert_eq!(meshes(&[band(&a, 10.0)], lines_key()).len(), 1);
+    assert!(meshes(&[], lines_key()).is_empty());
+}
+
+/// A band is round at its ends and corners, as the cut is: it reaches half its width past each of them and nowhere
+/// farther, on a right-angled corner, where the drag turns back, and where the drag repeats its last point.
+#[test]
+fn a_band_is_round_at_its_ends_and_corners() {
+    let key = lines_key();
+    let line = [Pos2::new(40.0, 100.0), Pos2::new(80.0, 100.0)];
+    for last in [(80.0, 140.0), (50.0, 100.0), (80.0, 100.0)] {
+        let path = shared(&[(40.0, 100.0), (80.0, 100.0), last]);
+        let shapes = line_shapes(&path, [128; 3], LineLook::Band(20.0), &key);
+        let mesh = super::super::selection::tessellate(shapes, 1.0, key.options, key.view.rect);
+        let solid: Vec<Pos2> = mesh.vertices.iter().filter(|v| v.color == Color32::from_rgb(128, 128, 128)).map(|v| v.pos).collect();
+        let covers = |point| super::super::tests::band_covers(&mesh, point);
+        assert!(covers(Pos2::new(60.0, 100.0)), "to {last:?}: the band covers the segment interior");
+        assert!(covers(Pos2::new(34.0, 94.0)), "to {last:?}: the start cap is round");
+        assert!(!covers(Pos2::new(60.0, 85.0)), "to {last:?}: outside the band stays uncovered");
+        if last == (80.0, 140.0) {
+            assert!(covers(Pos2::new(86.0, 94.0)), "the outer corner is round");
+            assert!(!covers(Pos2::new(89.0, 91.0)), "the outer corner stays within the round footprint");
+        }
+        let points = [line[0], line[1], Pos2::new(last.0 as f32, last.1 as f32)];
+        let from_line = |p: Pos2| {
+            points
+                .windows(2)
+                .map(|w| {
+                    let along = w[1] - w[0];
+                    let t = if along == Vec2::ZERO { 0.0 } else { ((p - w[0]).dot(along) / along.length_sq()).clamp(0.0, 1.0) };
+                    p.distance(w[0] + along * t)
+                })
+                .fold(f32::INFINITY, f32::min)
+        };
+        let farthest = solid.iter().map(|p| from_line(*p)).fold(0.0, f32::max);
+        assert!(farthest < 10.5, "to {last:?}: the band reaches {farthest} points from a drag it covers 10 points of");
+        let covered = ScreenRect::from_points(&solid).expand(1.0);
+        for end in points {
+            let tip = ScreenRect::from_center_size(end, Vec2::splat(20.0));
+            assert!(covered.contains_rect(tip), "to {last:?}: {covered:?} leaves out the tip at {end:?}");
+        }
+    }
+}
+
+/// A line dashed in pieces, each starting as far along the pattern as the pieces before it are long, shows the dashes
+/// the whole line shows, whether a piece starts within a dash or within a gap.
+#[test]
+fn a_line_dashed_in_pieces_dashes_as_the_whole_line_does() {
+    let key = lines_key();
+    let dashes =
+        |x0: f64, x1: f64| line_shapes(&shared(&[(x0, 100.0), (f64::midpoint(x0, x1), 100.0), (x1, 100.0)]), [0; 3], LineLook::Dashed(x0), &key);
+    let joined = |shapes: &[egui::Shape]| {
+        let mut out: Vec<(f32, f32)> = vec![];
+        for (a, b) in spans(shapes, 0.0, 160.0) {
+            match out.last_mut() {
+                Some(last) if a - last.1 < 1e-3 => last.1 = last.1.max(b),
+                _ => out.push((a, b)),
+            }
+        }
+        out
+    };
+    let whole = joined(&dashes(0.0, 100.0));
+    // 50 is 1 point into the dash that starts at 49, and 75 is in the gap after the one that starts at 70.
+    let pieces = joined(&[dashes(0.0, 50.0), dashes(50.0, 75.0), dashes(75.0, 100.0)].concat());
+    assert_eq!(whole.len(), pieces.len(), "{whole:?} {pieces:?}");
+    assert!(whole.iter().zip(&pieces).all(|(w, p)| (w.0 - p.0).abs() < 1e-3 && (w.1 - p.1).abs() < 1e-3), "{whole:?} {pieces:?}");
 }
 
 /// A look for the tools' marks with plain colors.
@@ -243,4 +356,93 @@ fn a_dashed_line_off_the_canvas_draws_nothing() {
     assert!(visible_run(&view, Point::new(-1e6, 5000.0), Point::new(1e6, 5000.0), clip).is_none());
     assert!(visible_run(&view, Point::new(0.0, 100.0), Point::new(f64::INFINITY, 100.0), clip).is_none());
     assert!(visible_run(&view, Point::new(f64::NAN, 100.0), Point::new(10.0, 100.0), clip).is_none());
+}
+
+#[test]
+fn cached_grid_marks_follow_the_current_preference_before_paint_and_announcement() {
+    use craft::i18n::Direction;
+    use craft::theme::{Contrast, Mode};
+    use craft::ui::style::Ink;
+    use craft::ui::testing::Frames;
+    use craft::ui::testing::style::{paint_frame, tokens};
+
+    let grid = Overlay::GridSnapGuide { a: Point::new(40.0, 20.0), b: Point::new(40.0, 80.0), color: [0, 0, 255] };
+    let cached = [grid, tip(80.0)];
+    let (view, tokens, style) = (view(), tokens(Mode::Light, Contrast::Standard), marks_style());
+    let mut frames = Frames::new();
+    let ctx = crate::testing::ui_context();
+    ctx.enable_accesskit();
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    for (frame, (enabled, changed)) in [(true, true), (true, false), (false, true), (false, false), (true, true)].into_iter().enumerate() {
+        let visible = visible_grid_marks(&cached, enabled);
+        assert!(visible.iter().any(|o| matches!(o, Overlay::HoverText { .. })), "other feedback survives");
+        let (shapes, _) = paint_frame(&mut frames, &tokens, Direction::Ltr, Ink::OnPanel, |draw| {
+            paint(draw, &view, &visible, &PathOptionsSettings::default(), &style);
+        });
+        assert_eq!(!shapes.is_empty(), enabled, "cached grid feedback obeys the current preference");
+        let input = egui::RawInput { time: Some(10.0 * (frame + 1) as f64), ..Default::default() };
+        let output = crate::testing::part_frame(&mut app, &ctx, input, |_, ui| announce_grid_snap(ui, &visible, true));
+        let nodes = output.platform_output.accesskit_update.expect("the frame publishes accessibility nodes").nodes;
+        let expected = if enabled { "Snapped to a vertical gridline" } else { "No longer aligned to the grid" };
+        assert_eq!(
+            nodes.iter().any(|(_, node)| {
+                node.role() == egui::accesskit::Role::Status
+                    && node.live() == Some(egui::accesskit::Live::Polite)
+                    && node.label().is_some_and(|label| label.contains(expected))
+            }),
+            changed,
+            "the live status follows visibility without repeating: {nodes:?}"
+        );
+    }
+    assert!(visible_grid_marks(&[], false).is_empty());
+}
+
+#[test]
+fn grid_snap_guides_cover_whole_pixels_at_fractional_canvas_offsets() {
+    use craft::i18n::Direction;
+    use craft::theme::{Contrast, Mode};
+    use craft::ui::style::Ink;
+    use craft::ui::testing::Frames;
+    use craft::ui::testing::style::{paint_frame, tokens};
+
+    let (view, tokens, style) = (view(), tokens(Mode::Light, Contrast::Standard), marks_style());
+    let color = [255, 0, 255];
+    let ink = Color32::from_rgb(color[0], color[1], color[2]);
+    for scale in [1.0, 1.25, 2.0] {
+        let mut frames = Frames::new();
+        frames.pixels_per_point(scale);
+        for phase in [0.15, 0.45, 0.65] {
+            let x = 80.0 + phase / f64::from(scale);
+            let y = 100.0 + phase / f64::from(scale);
+            for (vertical, a, b) in
+                [(true, Point::new(x, y - 32.0), Point::new(x, y + 32.0)), (false, Point::new(x - 32.0, y), Point::new(x + 32.0, y))]
+            {
+                let mut width = 0.0;
+                let mut gap = 0.0;
+                let (shapes, _) = paint_frame(&mut frames, &tokens, Direction::Ltr, Ink::OnPanel, |draw| {
+                    width = (draw.width(StrokeWidth::Thin) * scale).round().max(1.0);
+                    gap = (draw.dashes().gap * scale).round().max(1.0);
+                    paint(draw, &view, &[Overlay::GridSnapGuide { a, b, color }], &PathOptionsSettings::default(), &style);
+                });
+                let dots: Vec<_> = shapes
+                    .iter()
+                    .filter_map(|shape| if let egui::Shape::Mesh(mesh) = shape { Some(mesh) } else { None })
+                    .flat_map(|mesh| mesh.vertices.as_chunks::<4>().0)
+                    .filter(|vertices| vertices.iter().all(|vertex| vertex.color == ink))
+                    .map(|vertices| ScreenRect::from_points(&vertices.iter().map(|vertex| vertex.pos * scale).collect::<Vec<_>>()))
+                    .collect();
+                assert!(dots.len() > 1, "the guide has opaque dots at {scale} pixels per point, phase {phase}, vertical: {vertical}");
+                for dot in &dots {
+                    for edge in [dot.left(), dot.right(), dot.top(), dot.bottom()] {
+                        assert!((edge - edge.round()).abs() < 0.001, "dot edge lies on a physical pixel: {edge}");
+                    }
+                    assert!((dot.width() - width).abs() < 0.001 && (dot.height() - width).abs() < 0.001, "the dot uses the thin stroke width");
+                }
+                for pair in dots.windows(2) {
+                    let spacing = if vertical { pair[1].top() - pair[0].bottom() } else { pair[1].left() - pair[0].right() };
+                    assert!((spacing - gap).abs() < 0.001, "the dots keep the theme's gap");
+                }
+            }
+        }
+    }
 }

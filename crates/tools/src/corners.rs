@@ -6,7 +6,8 @@
 //! also shows the widgets of the corners it did not pick, drawn apart from the picked ones, so a
 //! click or Shift-click on any of them picks it (#1232); a plain click on a picked one keeps the
 //! picks, so a double-click opens Corners for all of them; dragging or Alt-clicking one that is
-//! not picked adds its corner to the edit. Alt-clicking a widget cycles their corner
+//! not picked edits its corner alone, and the picked corners keep their radii (with Shift, it
+//! adds its corner to the edit). Alt-clicking a widget cycles their corner
 //! kind (round, inverted round, chamfer), as the Up and Down arrows do while one is dragged
 //! (#2898); double-clicking one opens the Corners dialog with Direct Selection and shows the
 //! Transform panel with the Selection tool. The
@@ -30,20 +31,88 @@ pub const DIALOG: &str = "corners";
 pub const MIN_INSET_PX: f64 = 10.0;
 /// Corners with a side shorter than this on screen (px) hide their widgets.
 const MIN_SIDE_PX: f64 = 3.0 * MIN_INSET_PX;
+/// How close the pointer must be to press a corner widget, in screen pixels.
+const HIT_REACH_PX: f64 = 5.0;
+
+/// A corner widget's inputs, in the corners' own space (where a corner's arc is circular), which `xf` maps to the
+/// document. The canvas uses the placement radius to paint the widget at the tool's press point.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CornerWidgetGeometry {
+    /// The corner's sharp vertex.
+    pub vertex: Point,
+    /// One side length from the vertex along the tangent toward the previous anchor.
+    pub prev: Point,
+    /// One side length from the vertex along the tangent toward the next anchor.
+    pub next: Point,
+    /// The radius the corner is drawn with.
+    pub radius: f64,
+    /// The radius whose arc center gives the widget's final position.
+    pub placed: f64,
+    /// The corner's kind.
+    pub kind: CornerKind,
+    /// The map from the corners' space to the document.
+    pub xf: Affine,
+}
+
+impl CornerWidgetGeometry {
+    /// The widget's center in the document, its placement radius, and the corner's angle in the document in
+    /// degrees at `zoom` (screen px per document point). The widget follows the arc center along the bisector
+    /// between the screen inset and the placement limit. Returns `None` for a short side, a straight corner,
+    /// or a folded corner.
+    fn placement(self, zoom: f64) -> Option<(Point, f64, f64)> {
+        let (prev, next) = (self.prev - self.vertex, self.next - self.vertex);
+        let (lu, lv) = (prev.hypot(), next.hypot());
+        let short = lu.min(lv);
+        if !(short > 1e-9 && on_screen(self.xf, prev, zoom).min(on_screen(self.xf, next, zoom)) >= MIN_SIDE_PX) {
+            return None;
+        }
+        let (u, v) = (prev / lu, next / lv);
+        // The framework painter's fillet and widget placement, in the corners' space.
+        let cos = u.dot(v).clamp(-1.0, 1.0);
+        let half = cos.acos() / 2.0;
+        if !(1e-6..=std::f64::consts::FRAC_PI_2 - 1e-6).contains(&half) {
+            return None;
+        }
+        let sum = u + v;
+        let step = (sum / sum.hypot()) / half.sin();
+        let tan = ((1.0 - cos) / (1.0 + cos)).sqrt();
+        let max_radius = short / 2.0 * tan;
+        let scale = zoom * self.xf.determinant().abs().sqrt();
+        let inset = MIN_INSET_PX / scale * std::f64::consts::SQRT_2 / step.hypot();
+        // For a fully rounded regular polygon, the arc centers meet at the polygon center. The wider-corner
+        // limit leaves two hit reaches between neighboring widgets, whose bisectors meet at the exterior angle.
+        let most = if half <= std::f64::consts::FRAC_PI_4 + 1e-6 { max_radius } else { max_radius * (1.0 - 2.0 * HIT_REACH_PX / (short * scale)) };
+        // Apply the painter's inset and maximum last so the painted widget and its press point agree.
+        let placed = self.radius.max(inset).min(most).max(inset).min(max_radius);
+        let at = self.xf * (self.vertex + step * placed);
+        let (u, v) = (linear(self.xf, u), linear(self.xf, v));
+        Some((at, placed, u.cross(v).abs().atan2(u.dot(v)).to_degrees()))
+    }
+}
+
+/// Vector `v` mapped by the linear part of `xf`.
+fn linear(xf: Affine, v: Vec2) -> Vec2 {
+    let [a, b, c, d, _, _] = xf.as_coeffs();
+    Vec2::new(a * v.x + c * v.y, b * v.x + d * v.y)
+}
+
+/// How long vector `v` of the corners' space is on screen once `xf` maps it, at `zoom`.
+fn on_screen(xf: Affine, v: Vec2, zoom: f64) -> f64 {
+    linear(xf, v).hypot() * zoom
+}
 
 /// One corner's widget.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Widget {
     /// The corner, in the corners' own space.
     corner: Corner,
-    /// The radius it is set to (document units), the one it is drawn with (no larger than its
-    /// neighbours leave room for) and its kind.
+    /// The authored radius in document units, or a fraction of this corner's maximum for relative radii.
     radius: f64,
-    drawn: f64,
-    kind: CornerKind,
+    /// The corner and widget geometry in the corner's own space.
+    geometry: CornerWidgetGeometry,
     /// The angle between its sides in the document, in degrees.
     angle: f64,
-    /// The widget's centre in the document.
+    /// The widget's center in the document.
     at: Point,
     /// Its corner is picked: a drag, an Alt-click and the Corners dialog edit it.
     picked: bool,
@@ -61,6 +130,7 @@ struct PathWidgets {
     total: usize,
     /// Every corner of the path is selected: the path selected whole, or every corner's anchor.
     whole: bool,
+    recovered: bool,
 }
 
 impl PathWidgets {
@@ -73,7 +143,8 @@ impl PathWidgets {
         if selection.segments.contains_key(&id) {
             return None;
         }
-        let NodeKind::Path { path, live, .. } = &doc.node(id)?.kind else { return None };
+        let node = doc.node(id)?;
+        let NodeKind::Path { path, live, .. } = &node.kind else { return None };
         if !any_path && !matches!(live.as_deref(), Some(LiveShape::Rectangle { .. } | LiveShape::Polygon { .. })) {
             return None;
         }
@@ -81,12 +152,12 @@ impl PathWidgets {
         if !editable(id) {
             return None;
         }
-        let lc = LiveCorners::new(path, live.as_deref())?;
+        let lc = if any_path { LiveCorners::for_widgets(node)? } else { LiveCorners::new(path, live.as_deref())? };
+        let recovered = live.is_none() && lc.is_cut();
         let det = lc.xf.determinant().abs();
-        if det < 1e-12 {
+        if !det.is_finite() || det < 1e-12 {
             return None;
         }
-        // Screen pixels per unit of the corners' space (a rectangle's may be skewed).
         let scale = zoom * det.sqrt();
         let partial = selection.partial(id);
         let picked = lc.picked(partial);
@@ -94,17 +165,29 @@ impl PathWidgets {
         let widgets: Vec<_> = lc
             .corners
             .iter()
-            .filter(|c| (any_path || picked.contains(&c.index)) && c.lu.min(c.lv) * scale >= MIN_SIDE_PX)
-            .map(|c| {
-                // On the bisector at the centre of the arc as drawn, at least the minimum inset
-                // in and at most half the shorter side.
-                let (radius, drawn) = (lc.radius(c.index), lc.drawn_radius(c.index));
-                let k = (drawn / c.sin()).max(MIN_INSET_PX / (scale * (1.0 + c.cos()).sqrt())).min(c.lu.min(c.lv) / 2.0);
-                let at = lc.xf * c.on_bisector(k);
-                Widget { corner: *c, radius, drawn, kind: lc.kind(c.index), angle: angle_in(lc.xf, c), at, picked: picked.contains(&c.index) }
+            // Both sides must be long enough on screen after the transform and under the uniform scale used for the widget inset.
+            .filter(|c| {
+                (any_path || picked.contains(&c.index))
+                    && c.lu.min(c.lv) * scale >= MIN_SIDE_PX
+                    && on_screen(lc.xf, c.u * c.lu, zoom).min(on_screen(lc.xf, c.v * c.lv, zoom)) >= MIN_SIDE_PX
+            })
+            .filter_map(|c| {
+                let drawn = lc.drawn_radius(c.index);
+                let mut geometry = CornerWidgetGeometry {
+                    vertex: c.at,
+                    prev: c.at + c.u * c.lu,
+                    next: c.at + c.v * c.lv,
+                    radius: drawn,
+                    placed: drawn,
+                    kind: lc.kind(c.index),
+                    xf: lc.xf,
+                };
+                let (at, placed, angle) = geometry.placement(zoom)?;
+                geometry.placed = placed;
+                Some(Widget { corner: *c, radius: lc.radius(c.index), geometry, angle, at, picked: picked.contains(&c.index) })
             })
             .collect();
-        Some(Self { id, xf: lc.xf, widgets, total: lc.corners.len(), whole })
+        Some(Self { id, xf: lc.xf, widgets, total: lc.corners.len(), whole, recovered })
     }
 
     /// The corners whose widgets show: anchor indices of the path's uncut outline.
@@ -188,6 +271,11 @@ impl CornerWidgets {
         self.paths.iter().flat_map(|p| p.widgets.iter().map(move |w| (p.id, w.at, w.picked)))
     }
 
+    /// The painter's inputs for the shown, picked widgets of each path.
+    pub fn picked_geometry(&self) -> impl Iterator<Item = (NodeId, impl Iterator<Item = CornerWidgetGeometry> + '_)> + '_ {
+        self.paths.iter().map(|p| (p.id, p.widgets.iter().filter(|w| w.picked).map(|w| w.geometry)))
+    }
+
     /// The corners whose widgets show, path after path: anchor indices of each path's uncut
     /// outline.
     pub fn corners(&self) -> Vec<usize> {
@@ -224,6 +312,9 @@ impl CornerWidgets {
         let corners = |p: &PathWidgets| (!p.edits_every()).then(|| p.edited());
         let paths: Vec<&PathWidgets> = self.paths.iter().filter(|p| p.widgets.iter().any(|w| w.picked)).collect();
         let mut out = Map::new();
+        if paths.iter().any(|p| p.recovered) {
+            out.insert("recoverRoundedCorners".into(), json!(true));
+        }
         match paths.as_slice() {
             [p] => {
                 out.insert("id".into(), json!(p.id.0));
@@ -254,7 +345,7 @@ impl CornerWidgets {
         let (id, w) = (self.paths.get(i)?.id, self.widget(i, k)?);
         let node = doc.node(id)?;
         let NodeKind::Path { path, .. } = &node.kind else { return None };
-        let lc = LiveCorners::of(node)?;
+        let lc = LiveCorners::for_widgets(node)?;
         let mut out = BezPath::new();
         for (sp, from) in path.subpaths.iter().zip(lc.sources()) {
             // A subpath whose anchors do not match its sources gives no cut rather than a wrong one.
@@ -276,14 +367,6 @@ impl CornerWidgets {
     }
 }
 
-/// The angle between corner `c`'s sides once `xf` maps them into the document, in degrees.
-fn angle_in(xf: Affine, c: &Corner) -> f64 {
-    let [a, b, cc, d, _, _] = xf.as_coeffs();
-    let map = |v: Vec2| Vec2::new(a * v.x + cc * v.y, b * v.x + d * v.y);
-    let (u, v) = (map(c.u), map(c.v));
-    u.cross(v).abs().atan2(u.dot(v)).to_degrees()
-}
-
 /// Is `p` over a corner widget the active tool would drag (Direct Selection: `any_path`)?
 pub fn over_widget(cx: &ToolContext, p: Point, any_path: bool) -> bool {
     widget_at(cx, p, any_path).is_some()
@@ -293,7 +376,7 @@ pub fn over_widget(cx: &ToolContext, p: Point, any_path: bool) -> bool {
 /// corner is picked, and its center.
 pub fn widget_at(cx: &ToolContext, p: Point, any_path: bool) -> Option<(bool, Point)> {
     let w = CornerWidgets::for_tool(cx, any_path)?;
-    let (i, k) = w.hit(p, cx.tol(5.0))?;
+    let (i, k) = w.hit(p, cx.tol(HIT_REACH_PX))?;
     w.widget(i, k).map(|w| (w.picked, w.at))
 }
 
@@ -310,14 +393,18 @@ pub fn double_click(cx: &ToolContext, p: Point, any_path: bool) -> Option<Action
 /// for its center (something else under the pointer takes the double-click).
 pub fn double_click_unless(cx: &ToolContext, p: Point, any_path: bool, yields: impl FnOnce(Point) -> bool) -> Option<Action> {
     let w = CornerWidgets::for_tool(cx, any_path)?;
-    let (i, k) = w.hit(p, cx.tol(5.0))?;
+    let (i, k) = w.hit(p, cx.tol(HIT_REACH_PX))?;
     let path = w.paths.get(i)?;
     let clicked = path.widgets.get(k)?;
     if !clicked.picked && yields(clicked.at) {
         return None;
     }
     let corners: Vec<usize> = if clicked.picked { path.edited() } else { vec![clicked.corner.index] };
-    Some(Action::Dialog(DIALOG.into(), json!({ "id": path.id.0, "corners": corners })))
+    let mut params = json!({ "id": path.id.0, "corners": corners });
+    if path.recovered {
+        params["recoverRoundedCorners"] = json!(true);
+    }
+    Some(Action::Dialog(DIALOG.into(), params))
 }
 
 /// A path's uncut outline with its corners' radii and kinds, and the corners' space (to outline
@@ -327,9 +414,13 @@ struct Outline {
     base: PathData,
     /// The corners of `base`.
     corners: Vec<Corner>,
+    /// The stored radii in document units, relative ones resolved against each corner's maximum.
     radii: Vec<f64>,
     kinds: Vec<CornerKind>,
     xf: Affine,
+    /// The radii are stored as fractions of each corner's maximum, so a corner draws no larger
+    /// than [`Corner::max_radius`].
+    relative: bool,
 }
 
 /// Dragging a corner widget: the radius follows the pointer along the corner's bisector. An
@@ -353,7 +444,8 @@ pub struct CornerDrag {
     at: Point,
     /// Direct Selection: what a click (no drag) on the pressed widget selects.
     click: Option<CornerClick>,
-    /// The pressed widget's corner was not picked: the press adds it to the edit.
+    /// The pressed widget's corner was not picked: the press edits it alone, or with Shift adds it
+    /// to the edit.
     unpicked: bool,
     /// The corner kind the Up and Down arrows picked during the drag, which it sets with the
     /// radius (#2898); None: the corners keep theirs.
@@ -403,13 +495,13 @@ impl CornerDrag {
     /// `any_path`).
     pub fn hit(cx: &ToolContext, ev: &PointerEvent, any_path: bool) -> Option<Self> {
         let (mut widgets, p) = (CornerWidgets::for_tool(cx, any_path)?, ev.pos);
-        let widget = widgets.hit(p, cx.tol(5.0))?;
+        let widget = widgets.hit(p, cx.tol(HIT_REACH_PX))?;
         let (radius, unpicked) = widgets.widget(widget.0, widget.1).map(|w| (w.radius, !w.picked))?;
         let click = any_path
             .then(|| {
                 let path = widgets.paths.get(widget.0)?;
                 let corner = path.widgets.get(widget.1)?.corner.index;
-                let lc = cx.doc.node(path.id).and_then(LiveCorners::of)?;
+                let lc = cx.doc.node(path.id).and_then(LiveCorners::for_widgets)?;
                 // While every corner of every selected path is selected (the paths selected
                 // whole), a Shift-click picks this corner alone, as the first click of "click one
                 // widget, then Shift-click the others" does: toggling it would deselect it and
@@ -441,8 +533,14 @@ impl CornerDrag {
                 Some(CornerClick { id: path.id, anchors, mode })
             })
             .flatten();
-        // Pressing a widget whose corner is not picked adds that corner to what the press edits;
-        // the press does not pick it.
+        // Pressing a widget whose corner is not picked edits that corner alone, as a click on it
+        // picks it alone, so the picked corners keep their radii and kinds; with Shift the press
+        // adds it to the picked corners. The press does not pick it.
+        if unpicked && !ev.mods.shift {
+            for w in widgets.paths.iter_mut().flat_map(|path| path.widgets.iter_mut()) {
+                w.picked = false;
+            }
+        }
         if let Some(w) = widgets.paths.get_mut(widget.0).and_then(|path| path.widgets.get_mut(widget.1)) {
             w.picked = true;
         }
@@ -450,10 +548,20 @@ impl CornerDrag {
             .paths
             .iter()
             .map(|w| {
-                let lc = cx.doc.node(w.id).and_then(LiveCorners::of)?;
+                let lc = cx.doc.node(w.id).and_then(LiveCorners::for_widgets)?;
                 let n = lc.base.anchor_count();
-                let (radii, kinds) = ((0..n).map(|k| lc.radius(k)).collect(), (0..n).map(|k| lc.kind(k)).collect());
-                Some(Outline { corners: lc.corners.clone(), base: lc.base.into_owned(), radii, kinds, xf: w.xf })
+                let relative = lc.radii_relative();
+                let mut radii: Vec<f64> = (0..n).map(|k| lc.radius(k)).collect();
+                if relative {
+                    // As `resolve_stored_radii`, with the corners `LiveCorners::of` already measured.
+                    for c in &lc.corners {
+                        if let Some(r) = radii.get_mut(c.index) {
+                            *r = r.clamp(0.0, 1.0) * c.max_radius();
+                        }
+                    }
+                }
+                let kinds = (0..n).map(|k| lc.kind(k)).collect();
+                Some(Outline { corners: lc.corners.clone(), base: lc.base.into_owned(), radii, kinds, xf: w.xf, relative })
             })
             .collect::<Option<Vec<_>>>()?;
         Some(Self {
@@ -483,16 +591,17 @@ impl CornerDrag {
         };
         let inv = xf.inverse();
         let max = self.max_radius(path, &w.corner);
-        let r = w.drawn + w.corner.radius_change(inv * p - inv * self.start);
+        let r = w.geometry.radius + w.corner.radius_change(inv * p - inv * self.start);
         (r.min(max).max(0.0), max > 0.0 && r >= max)
     }
 
     /// The largest radius `corner` of shown path `path` draws while the drag sets every edited
     /// corner of that path to one radius: up to the cuts of its neighbours, as far as its own
-    /// sides when they are square (#2332).
+    /// sides when they are square (#2332); with relative radii, no larger than its own maximum.
     fn max_radius(&self, path: usize, corner: &Corner) -> f64 {
         let (Some(shown), Some(o)) = (self.widgets.paths.get(path), self.outlines.get(path)) else { return corner.max_radius() };
-        corner.max_shared_radius(&o.corners, &o.radii, |k| shown.edits(k))
+        let shared = corner.max_shared_radius(&o.corners, &o.radii, |k| shown.edits(k));
+        if o.relative { shared.min(corner.max_radius()) } else { shared }
     }
 
     /// The cuts of the edited corners that are at their largest radius, in document coordinates.
@@ -503,7 +612,7 @@ impl CornerDrag {
             let mut radii = o.radii.clone();
             for w in &shown {
                 if let Some(r) = radii.get_mut(w.corner.index) {
-                    *r = self.radius;
+                    *r = if o.relative { self.radius.min(w.corner.max_radius()) } else { self.radius };
                 }
             }
             let full = |k: &usize| shown.iter().any(|w| w.corner.index == *k && self.radius >= self.max_radius(n, &w.corner) - 1e-9);
@@ -566,7 +675,7 @@ impl CornerDrag {
     /// next (or previous) kind, round, inverted round and chamfer in turn, starting from the
     /// pressed corner's, and keep it when the drag ends (#2898).
     pub fn step_kind(&mut self, up: bool) -> Vec<Action> {
-        let Some(from) = self.kind.or_else(|| self.widgets.widget(self.widget.0, self.widget.1).map(|w| w.kind)) else { return vec![] };
+        let Some(from) = self.kind.or_else(|| self.widgets.widget(self.widget.0, self.widget.1).map(|w| w.geometry.kind)) else { return vec![] };
         self.kind = Some(if up { from.next() } else { from.previous() });
         let mut out = vec![];
         if !self.began {
@@ -581,7 +690,7 @@ impl CornerDrag {
         if self.began {
             vec![Action::Commit]
         } else if let Some(w) = self.widgets.widget(self.widget.0, self.widget.1).filter(|_| self.alt) {
-            vec![Action::Exec("object.setLiveShape".into(), self.widgets.command("kind", json!(w.kind.next())))]
+            vec![Action::Exec("object.setLiveShape".into(), self.widgets.command("kind", json!(w.geometry.kind.next())))]
         } else if let Some(c) = self.click {
             // Direct Selection: the click selects the widget's corner, so the next drag on this
             // widget rounds that corner alone; the other corners' widgets show as not picked.

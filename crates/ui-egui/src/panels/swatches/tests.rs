@@ -1578,6 +1578,171 @@ fn recent_colors_wrap_at_the_grid_width_in_the_popover() {
     assert!((next.min.x - first.min.x).abs() <= 0.5, "the next line starts under the first cell: {next:?}, {first:?}");
 }
 
+/// In the panel and the popover, the Fill/Stroke pair and the view buttons share the first row, the pair at its start
+/// and the buttons at its end, with no row of their own above the swatches. The find field, when it shows, stands
+/// between them and leaves both in view.
+#[test]
+fn the_view_buttons_stand_at_the_end_of_the_fill_stroke_row() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    for (surface, draw) in [("panel", show as fn(&mut VectorcraftApp, &mut Ui)), ("popover", popover)] {
+        for (width, find) in [(220.0, false), (220.0, true), (600.0, false), (600.0, true)] {
+            let mut app = app();
+            app.ui.swatches_show_recent_colors = false;
+            app.ui.swatches_panel.show_find = find;
+            let mut panel = Panel::new(app, draw);
+            panel.room(vec2(width, 500.0));
+            panel.frame();
+            let at = format!("{surface}, {width} wide, find field {find}");
+            let pair = panel.rect("Fill").union(panel.rect("Stroke"));
+            let (grid, list) = (panel.rect("Grid View"), panel.rect("List View"));
+            let corner = panel.rect("Default Fill and Stroke");
+            assert!(grid.center().y > corner.top() && grid.center().y < pair.bottom(), "{at}: {grid:?} is on the row of {pair:?}");
+            assert!(list.center().y > corner.top() && list.center().y < pair.bottom(), "{at}: {list:?} is on the row of {pair:?}");
+            assert!(pair.right() < grid.left() && grid.right() <= list.left(), "{at}: the pair leads and the buttons follow");
+            let (start, end) = (corner.left().min(pair.left()), width - list.right());
+            assert!(start >= 0.0 && end >= 0.0 && (start - end).abs() <= 3.0, "{at}: the row spans the panel, {start} and {end} from its edges");
+            let swatches = panel.rect_role("[None]", Role::LIST_ITEM);
+            assert!(swatches.top() - pair.bottom() < grid.height(), "{at}: no row between the pair and the swatches: {swatches:?}");
+            let mut toolbar = pair.union(corner).union(panel.rect("Swap Fill and Stroke")).union(grid).union(list);
+            if find {
+                let field = panel.rect("Search");
+                toolbar = toolbar.union(field);
+                assert!(pair.right() <= field.left() && field.right() <= grid.left(), "{at}: the find field {field:?} is between them");
+            }
+            assert!(swatches.top() >= toolbar.bottom(), "{at}: {swatches:?} starts below the complete toolbar row {toolbar:?}");
+        }
+    }
+}
+
+/// The Fill chip's actual popover sizes itself around the complete toolbar, using its own find field and Recent
+/// Colors settings rather than the docked panel's settings.
+#[test]
+fn the_fill_chip_popover_keeps_the_toolbar_inside_its_bounds() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    for (find, recent) in [(false, false), (true, false), (true, true)] {
+        let mut app = app();
+        let (_, color) = art_with_two_recent_colors(&mut app);
+        app.ui.swatches_panel.show_find = !find;
+        app.ui.swatches_show_recent_colors = !recent;
+        super::super::popup_view::with(&mut app, |app| {
+            app.ui.swatches_panel.show_find = find;
+            app.ui.swatches_show_recent_colors = recent;
+        });
+        let mut panel = Panel::new(app, super::super::properties::show);
+        panel.click("Fill");
+        panel.frame();
+        let at = format!("Fill popover, find field {find}, Recent Colors {recent}");
+        let bounds = panel.rect_role("Fill", Role::DIALOG);
+        let pair = panel.rect_role("Fill", Role::RADIO_BUTTON).union(panel.rect_role("Stroke", Role::RADIO_BUTTON));
+        let corner = panel.rect("Default Fill and Stroke");
+        let (grid, list) = (panel.rect("Grid View"), panel.rect("List View"));
+        assert!(grid.center().y > corner.top() && grid.center().y < pair.bottom(), "{at}: Grid View shares the pair's row");
+        assert!(list.center().y > corner.top() && list.center().y < pair.bottom(), "{at}: List View shares the pair's row");
+        assert!(pair.right() < grid.left() && grid.right() <= list.left(), "{at}: the pair leads and the buttons follow");
+        let mut toolbar = pair.union(corner).union(panel.rect("Swap Fill and Stroke")).union(grid).union(list);
+        assert_eq!(panel.shows("Search"), find, "{at}: the popover uses its own find setting");
+        if find {
+            let field = panel.rect("Search");
+            toolbar = toolbar.union(field);
+            assert!(pair.right() <= field.left() && field.right() <= grid.left(), "{at}: the find field stays between the pair and buttons");
+        }
+        assert!(bounds.contains_rect(toolbar), "{at}: the complete toolbar {toolbar:?} fits inside the rendered popover {bounds:?}");
+        assert!(panel.seen_rect_role("Grid View", Role::RADIO_BUTTON).is_some_and(|seen| seen.contains_rect(grid)), "{at}: no clip cuts Grid View");
+        assert!(panel.seen_rect_role("List View", Role::RADIO_BUTTON).is_some_and(|seen| seen.contains_rect(list)), "{at}: no clip cuts List View");
+        let swatches = panel.rect_role("[None]", Role::LIST_ITEM);
+        assert!(swatches.top() >= toolbar.bottom(), "{at}: the swatches start below the complete toolbar");
+        assert_eq!(panel.shows_role("Recent Colors", Role::LIST_BOX), recent, "{at}: the popover uses its own Recent Colors setting");
+        if recent {
+            let chip = panel.rect_role(&chip_name(&color), Role::LIST_BOX_OPTION);
+            assert!(chip.top() >= toolbar.bottom() && swatches.top() >= chip.bottom(), "{at}: Recent Colors stands between the toolbar and swatches");
+        } else {
+            assert!(swatches.top() - pair.bottom() < grid.height(), "{at}: no extra row between the pair and swatches");
+        }
+    }
+}
+
+/// Recent Colors stands between the row of the pair and the view buttons and the swatches, starting where the swatches
+/// start.
+#[test]
+fn recent_colors_stand_between_the_fill_stroke_row_and_the_swatches() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    for draw in [show as fn(&mut VectorcraftApp, &mut Ui), popover] {
+        let mut app = app();
+        art_with_two_recent_colors(&mut app);
+        let name = chip_name(&app.session.recent_colors[0]);
+        let panel = Panel::new(app, draw);
+        let (stroke, list) = (panel.rect("Stroke"), panel.rect("List View"));
+        let chip = panel.rect_role(&name, Role::LIST_BOX_OPTION);
+        let swatch = panel.rect_role("[None]", Role::LIST_ITEM);
+        assert!(chip.top() >= stroke.bottom() && chip.top() >= list.bottom(), "{chip:?} is under {stroke:?} and {list:?}");
+        assert!(swatch.top() >= chip.bottom(), "{swatch:?} is under {chip:?}");
+        assert!((chip.left() - swatch.left()).abs() <= 1.0, "{chip:?} starts in the column of {swatch:?}");
+    }
+}
+
+/// The pair in the panel's first row works: its wells and Swap button run their commands, a swatch dropped on the
+/// well behind paints it, and the view buttons change the view.
+#[test]
+fn the_pair_and_the_view_buttons_work_in_their_shared_row() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use craft::ui::patterns::presets::PresetView;
+
+    let mut panel = Panel::new(app(), show);
+    panel.app().run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+    panel.app().run("paint.setStroke", json!({"color": "#0000ff"})).unwrap();
+    panel.frame();
+    let paints = |panel: &Panel| {
+        let app = panel.app();
+        (app.session.paint.fill.clone(), app.session.paint.stroke.clone())
+    };
+    let (fill, stroke) = paints(&panel);
+    panel.click("Swap Fill and Stroke");
+    assert_eq!(paints(&panel), (stroke, fill), "Swap exchanges the two paints once");
+    // Each well's outer corner shows while the other well is in front. Setting the stroke made the stroke active.
+    assert!(!panel.app().session.fill_active, "the stroke's well is in front");
+    panel.click_at(panel.rect("Fill").left_top() + vec2(2.0, 2.0));
+    assert!(panel.app().session.fill_active, "a click on the fill's well brings it forward");
+    panel.click_at(panel.rect("Stroke").right_bottom() - vec2(2.0, 2.0));
+    assert!(!panel.app().session.fill_active, "a click on the stroke's well brings it forward");
+    panel.click_at(panel.rect("Fill").left_top() + vec2(2.0, 2.0));
+    assert!(panel.app().session.fill_active, "a click on the fill's well brings it forward");
+    let corner = panel.rect("Stroke").right_bottom() - vec2(2.0, 2.0);
+    let swatch = panel.rect_role("Green, #39b54a", Role::LIST_ITEM).center();
+    panel.drag_between(swatch, corner, egui::Modifiers::NONE);
+    let (_, dropped) = paints(&panel);
+    assert_eq!(dropped.color().map(|c| c.to_hex()), Some("#39b54a".into()), "the dropped swatch paints the stroke");
+    panel.click("List View");
+    assert_eq!(panel.app().ui.swatches_panel.state.browser.view, PresetView::List);
+    panel.click("Grid View");
+    assert_eq!(panel.app().ui.swatches_panel.state.browser.view, PresetView::Grid);
+}
+
+/// A Fill well with the keyboard focus keeps it when another document shows: the pair's row is the same for every
+/// document, while the swatch rows are each document's own.
+#[test]
+fn the_focused_fill_well_keeps_the_focus_when_another_document_shows() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    let mut app = app();
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    let mut panel = Panel::new(app, show);
+    // The wells are Tab stops; their pointer sense does not request keyboard focus.
+    panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+    assert!(panel.focused_role("Fill", Role::RADIO_BUTTON), "Tab focuses the active fill's well");
+    panel.app().run("document.activate", json!({"index": 0})).unwrap();
+    panel.frame();
+    panel.frame();
+    assert!(panel.focused_role("Fill", Role::RADIO_BUTTON), "the fill's well keeps the focus in the other document");
+}
+
 /// The app with a filled rectangle whose fill changed more times than Recent Colors keeps; → it and the recent
 /// colors' hex names, newest first.
 fn app_with_full_recent_colors() -> (VectorcraftApp, Vec<String>) {
@@ -2199,4 +2364,59 @@ fn a_pattern_swatch_image_is_handed_over_without_a_copy() {
     assert_eq!(image.size, [24, 24], "the swatch's size");
     crate::canvas::assert_handed_over(&image, "the pattern swatch");
     assert!(pattern_image(&doc, "Missing", 24).is_none(), "no image for a pattern the document lacks");
+}
+
+/// A pattern swatch is drawn again when the document's color mode changes, though a Gray fill keeps its color and the
+/// pattern keeps its art, since a CMYK document draws the swatch through ink planes.
+#[test]
+fn a_pattern_swatch_is_drawn_again_when_the_color_mode_changes() {
+    use vectorcraft_doc::pattern::PatternDef;
+    use vectorcraft_doc::{Appearance, ColorMode, Node, NodeId};
+    let mut rgb = Document::new(100.0, 100.0);
+    let gray = Node::path(
+        NodeId(900),
+        craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)),
+        Appearance::basic(Paint::solid(Color::gray(0.9)), Paint::None, 0.0),
+    );
+    let mut def = PatternDef::new("Gray", vec![Arc::new(gray)]);
+    def.tile = craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0);
+    rgb.patterns.push(def);
+    let mut cmyk = rgb.clone();
+    cmyk.color_mode = ColorMode::Cmyk;
+    let cms = vectorcraft_color::cms::active();
+    let (a, b) = (pattern_key(&rgb, &cms, "Gray", 24).expect("a key"), pattern_key(&cmyk, &cms, "Gray", 24).expect("a key"));
+    assert_eq!(a.1, b.1, "both documents hold the same art");
+    assert_ne!(a, b, "the swatch is keyed by the color mode");
+    let settings = vectorcraft_color::cms::ColorSettings { cmyk: vectorcraft_color::cms::FOGRA51_CMYK.into(), ..Default::default() };
+    let other = Arc::new(vectorcraft_color::cms::Cms::new(&settings).unwrap());
+    assert_ne!(pattern_key(&cmyk, &other, "Gray", 24), Some(b), "the swatch is keyed by the color settings");
+    let center = |d: &Document| pattern_image(d, "Gray", 24).expect("the pattern draws").pixels[12 * 24 + 12];
+    assert_ne!(center(&rgb), center(&cmyk), "the CMYK swatch shows the black ink's color");
+    assert!(pattern_key(&rgb, &cms, "Missing", 24).is_none(), "no key for a pattern the document lacks");
+}
+
+/// The Swatches panel keeps a pattern swatch's image across idle frames and renders it again when the document's
+/// color mode changes without converting its colors, which leaves the pattern's art as it was.
+#[test]
+fn the_panel_renders_a_pattern_swatch_again_after_a_color_mode_change() {
+    use crate::tests::panel_harness::Panel;
+    let mut app = app();
+    let square = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    app.run("object.pattern.make", json!({"ids": [square], "name": "Dots", "edit": false})).unwrap();
+    let art = |app: &VectorcraftApp| doc(app).pattern("Dots").expect("the pattern").art.iter().map(|a| Arc::as_ptr(a) as usize).collect::<Vec<_>>();
+    let renders = || PATTERN_RENDERS.with(std::cell::Cell::get);
+    let start = renders();
+    let mut panel = Panel::new(app, show);
+    panel.frame();
+    panel.frame();
+    let shown = renders();
+    assert!(shown > start, "the panel renders the pattern swatch");
+    panel.frame();
+    assert_eq!(renders(), shown, "an idle frame reuses the swatch image");
+    let before = art(&panel.app());
+    panel.app().run("file.documentColorMode", json!({"mode": "cmyk", "convert": false})).unwrap();
+    assert_eq!(art(&panel.app()), before, "the pattern keeps its art");
+    panel.frame();
+    panel.frame();
+    assert!(renders() > shown, "the swatch is rendered again in the CMYK document");
 }

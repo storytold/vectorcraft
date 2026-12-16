@@ -1,0 +1,2506 @@
+use crate::cmd::{bad, fileio};
+pub use crate::font_design::Letters;
+pub use crate::font_import::MAX_FONT_IMPORT_BYTES;
+pub use crate::font_opentype::{Features, GlyphMetrics, Style};
+use craft_geom::{Affine, BezPath, FillRule, PathData, Shape};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use vectorcraft_doc::Document;
+use write_fonts::tables::glyf::SimpleGlyph;
+
+pub const KEY: &str = "vectorcraftFontDesign";
+pub const MAX_KERNING_PAIRS: usize = crate::font_design::MAX_PAIRS;
+
+pub fn validate(letters: &Letters, family: &str, pairs: &str) -> Result<(), String> {
+    crate::font_design::validate_settings(letters, family, pairs)
+}
+
+pub fn kerning_pairs(input: &str) -> Result<Vec<(char, char, i16)>, String> {
+    crate::font_design::parse_pairs(input)
+}
+
+pub fn group_kerning(mapped: &[(char, usize)], input: &str, left: &str, right: &str, adjustment: i16) -> Result<String, String> {
+    let is_mapped = |ch: char| mapped.binary_search_by_key(&ch, |(key, _)| *key).is_ok();
+    let groups = |text: &str| -> Result<Vec<char>, String> {
+        let mut members = std::collections::BTreeSet::new();
+        for ch in text.chars() {
+            if ch.is_whitespace()
+                || ch.is_control()
+                || matches!(ch, '\u{fffe}' | '\u{ffff}')
+                || !is_mapped(ch)
+                || !members.insert(ch)
+                || members.len() > 64
+            {
+                return Err("Enter up to 64 distinct mapped characters per kerning group.".into());
+            }
+        }
+        if members.is_empty() {
+            return Err("Enter characters in both kerning groups.".into());
+        }
+        Ok(members.into_iter().collect())
+    };
+    let (left, right) = (groups(left)?, groups(right)?);
+    let mut pairs = std::collections::BTreeMap::new();
+    for (a, b, delta) in kerning_pairs(input)? {
+        if !is_mapped(a) || !is_mapped(b) {
+            return Err("Correct unmapped kerning characters before editing groups.".into());
+        }
+        if pairs.insert((a, b), delta).is_some() {
+            return Err("Correct duplicate kerning rules before editing groups.".into());
+        }
+    }
+    let mut changed = false;
+    for a in left {
+        for &b in &right {
+            changed |= pairs.insert((a, b), adjustment) != Some(adjustment);
+            if pairs.len() > MAX_KERNING_PAIRS {
+                return Err("Use at most 10,920 kerning pairs.".into());
+            }
+        }
+    }
+    if !changed {
+        return Ok(input.to_owned());
+    }
+    Ok(pairs.into_iter().map(|((a, b), delta)| format!("{a}{b} {delta}")).collect::<Vec<_>>().join(", "))
+}
+
+pub fn glyph_artboards(doc: &Document, sequence: &str) -> Result<Vec<(char, usize)>, String> {
+    if !sequence.is_empty() && sequence.chars().count() != doc.artboards.len() {
+        return Err("Enter one character for each artboard, in artboard order.".into());
+    }
+    let mut chars = sequence.chars();
+    let mut glyphs = std::collections::BTreeMap::new();
+    for (index, board) in doc.artboards.iter().enumerate() {
+        let name = board.name.trim();
+        let character = if let Some(ch) = chars.next() {
+            ch
+        } else if let Some(code) = name.strip_prefix("U+") {
+            u32::from_str_radix(code, 16).ok().and_then(char::from_u32).ok_or("Invalid Unicode artboard name.")?
+        } else if name.chars().count() == 1 {
+            name.chars().next().ok_or("Missing character.")?
+        } else {
+            continue;
+        };
+        if character.is_whitespace() || character.is_control() || matches!(character, '\u{fffe}' | '\u{ffff}') {
+            return Err(format!("Use a supported character for each glyph artboard.\nU+{:04X}", u32::from(character)));
+        }
+        if glyphs.insert(character, index).is_some() {
+            return Err(format!("Multiple artboards map to this character.\n{character}"));
+        }
+    }
+    Ok(glyphs.into_iter().collect())
+}
+
+#[derive(Default, serde::Serialize)]
+pub struct Coverage {
+    pub missing: Vec<char>,
+    pub unsupported: Vec<char>,
+}
+
+pub fn glyph_coverage(mapped: &[(char, usize)], sample: &str) -> Coverage {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut coverage = Coverage::default();
+    for ch in sample.chars().filter(|ch| seen.insert(*ch)) {
+        if matches!(ch, ' ' | '\r' | '\n') {
+            continue;
+        }
+        if ch.is_whitespace() || ch.is_control() || matches!(ch, '\u{fffe}' | '\u{ffff}') {
+            coverage.unsupported.push(ch);
+        } else if mapped.binary_search_by_key(&ch, |(key, _)| *key).is_err() {
+            coverage.missing.push(ch);
+        }
+    }
+    coverage
+}
+
+pub(crate) fn coverage(session: &mut crate::Session, p: &Value) -> crate::Result<Value> {
+    const CMD: &str = "document.fontCoverage";
+    let options = p.as_object().ok_or_else(|| bad(CMD, "Specify font coverage options."))?;
+    if options.keys().any(|key| !matches!(key.as_str(), "characters" | "sequence")) {
+        return Err(bad(CMD, "Unknown font coverage option."));
+    }
+    let doc = &session.doc()?.doc;
+    let sequence = p
+        .get("sequence")
+        .or_else(|| doc.unknown.get(KEY).and_then(|settings| settings.get("sequence")))
+        .map(|value| value.as_str().ok_or_else(|| bad(CMD, "The character sequence must be text.")))
+        .transpose()?
+        .unwrap_or("");
+    let characters = p.get("characters").and_then(Value::as_str).ok_or_else(|| bad(CMD, "Enter characters to check."))?;
+    let mapped = glyph_artboards(doc, sequence).map_err(|error| bad(CMD, error))?;
+    let summary = glyph_coverage(&mapped, characters);
+    let glyphs: Vec<_> = mapped.iter().map(|(ch, index)| json!({"character": ch, "index": index})).collect();
+    Ok(json!({"glyphs": glyphs, "missing": summary.missing, "unsupported": summary.unsupported}))
+}
+
+pub(crate) fn kerning_group(session: &mut crate::Session, p: &Value) -> crate::Result<Value> {
+    const CMD: &str = "document.groupKerning";
+    let options = p.as_object().ok_or_else(|| bad(CMD, "Specify kerning group options."))?;
+    if options.keys().any(|key| !matches!(key.as_str(), "left" | "right" | "adjustment" | "pairs" | "sequence")) {
+        return Err(bad(CMD, "Unknown kerning group option."));
+    }
+    let doc = &session.doc()?.doc;
+    let text = |key| -> crate::Result<Option<&str>> {
+        p.get(key)
+            .or_else(|| doc.unknown.get(KEY).and_then(|settings| settings.get(key)))
+            .map(|value| value.as_str().ok_or_else(|| bad(CMD, format!("{key} must be text."))))
+            .transpose()
+    };
+    let mapped = glyph_artboards(doc, text("sequence")?.unwrap_or("")).map_err(|error| bad(CMD, error))?;
+    let delta = p
+        .get("adjustment")
+        .and_then(Value::as_i64)
+        .and_then(|n| i16::try_from(n).ok())
+        .ok_or_else(|| bad(CMD, "Enter an integer adjustment from -32,768 to 32,767."))?;
+    let result = group_kerning(&mapped, text("pairs")?.unwrap_or(""), text("left")?.unwrap_or(""), text("right")?.unwrap_or(""), delta)
+        .map_err(|error| bad(CMD, error))?;
+    Ok(json!({"pairs": result}))
+}
+
+struct Pen(tiny_skia::PathBuilder);
+impl ttf_parser::OutlineBuilder for Pen {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.0.move_to(x, y);
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.0.line_to(x, y);
+    }
+    fn quad_to(&mut self, a: f32, b: f32, x: f32, y: f32) {
+        self.0.quad_to(a, b, x, y);
+    }
+    fn curve_to(&mut self, a: f32, b: f32, c: f32, d: f32, x: f32, y: f32) {
+        self.0.cubic_to(a, b, c, d, x, y);
+    }
+    fn close(&mut self) {
+        self.0.close();
+    }
+}
+
+fn proof_instance(
+    face: &mut ttf_parser::Face<'_>,
+    hb: &harfrust::FontRef<'_>,
+    letters: &Letters,
+    features: &Features,
+) -> Result<harfrust::ShaperInstance, String> {
+    let mut set_variation = |tag: &[u8; 4], value| face.set_variation(ttf_parser::Tag::from_bytes(tag), value).ok_or("A variation axis is missing.");
+    if !letters.plan.masters.is_empty() {
+        let weight = f32::from(features.preview_weight);
+        let coordinate = ((weight - 400.) * 16384. / 500.).round();
+        let weight = if (400. ..900.).contains(&weight) && weight > 400. { 400. + (coordinate + 0.25) * 500. / 16384. } else { weight };
+        set_variation(b"wght", weight)?;
+    }
+    if features.width_axis {
+        set_variation(b"wdth", f32::from(features.preview_width))?;
+    }
+    if features.slant_axis {
+        set_variation(b"slnt", f32::from(features.preview_slant))?;
+    }
+    // Use the outline parser's normalized coordinates in axis order for shaping, too.
+    let coords = face.variation_coordinates().iter().map(|coord| harfrust::NormalizedCoord::from_bits(coord.get()));
+    Ok(harfrust::ShaperInstance::from_coords(hb, coords))
+}
+
+pub fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features) -> Result<tiny_skia::Pixmap, String> {
+    let mut face = ttf_parser::Face::parse(bytes, 0).map_err(|e| e.to_string())?;
+    let hb = harfrust::FontRef::from_index(bytes, 0).map_err(|e| e.to_string())?;
+    let instance = proof_instance(&mut face, &hb, letters, features)?;
+    let mut image = tiny_skia::Pixmap::new(840, 180).ok_or("Cannot allocate the preview.")?;
+    image.fill(tiny_skia::Color::WHITE);
+    let mut x = 0.;
+    let mut left = 0.0_f32;
+    let mut positions = Vec::new();
+    let bounds = face.global_bounding_box();
+    let mut top = f32::from(bounds.y_max.max(face.ascender()));
+    let mut bottom = f32::from(bounds.y_min.min(face.descender()));
+    let data = harfrust::ShaperData::new(&hb);
+    let shaper = data.shaper(&hb).instance(Some(&instance)).build();
+    let text: String = sample.chars().take(80).collect();
+    let layers: std::collections::BTreeMap<_, _> =
+        letters.plan.layers.iter().filter_map(|(ch, colors)| Some((face.glyph_index(*ch)?.0, colors))).collect();
+    let bidi = unicode_bidi::BidiInfo::new(&text, None);
+    for paragraph in &bidi.paragraphs {
+        let mut previous = None;
+        let (levels, ranges) = bidi.visual_runs(paragraph, paragraph.range.clone());
+        let runs = ranges.into_iter().flat_map(|r| {
+            let rtl = levels[r.start].is_rtl();
+            crate::font_opentype::script_runs(&text, r, rtl).into_iter().enumerate()
+        });
+        for (index, range) in runs {
+            if index == 0 {
+                previous = None;
+            }
+            let run = &text[range.clone()];
+            let mut buffer = harfrust::UnicodeBuffer::new();
+            buffer.push_str(run);
+            buffer.set_direction(if levels[range.start].is_rtl() { harfrust::Direction::RightToLeft } else { harfrust::Direction::LeftToRight });
+            buffer.guess_segment_properties();
+            let mut options = vec![harfrust::Feature::new(harfrust::Tag::new(b"salt"), u32::from(features.preview_alternate), ..)];
+            options.extend(features.preview_features.iter().filter_map(|tag| {
+                let bytes: &[u8; 4] = tag.as_bytes().try_into().ok()?;
+                Some(harfrust::Feature::new(harfrust::Tag::new(bytes), 1, ..))
+            }));
+            let shaped = shaper.shape(buffer, harfrust::ShapeOptions::new().features(&options));
+            if let (Some(left_id), Some(first)) = (previous, shaped.glyph_infos().first())
+                && let Some(kern) = face.tables().kern.and_then(|k| k.subtables.into_iter().next())
+                && let Some(amount) = kern.glyphs_kerning(left_id, ttf_parser::GlyphId(first.glyph_id as u16))
+            {
+                x += f32::from(amount);
+            }
+            previous = shaped.glyph_infos().last().map(|g| ttf_parser::GlyphId(g.glyph_id as u16));
+            for (info, pos) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
+                let id = ttf_parser::GlyphId(info.glyph_id as u16);
+                if id.0 == 0 {
+                    let end = shaped.glyph_infos().iter().map(|g| g.cluster).filter(|&offset| offset > info.cluster).min();
+                    let cluster = run.get(info.cluster as usize..end.map_or(run.len(), |n| n as usize)).unwrap_or(run);
+                    return Err(format!("The font cannot display this part of the sample.\n{cluster}"));
+                }
+                let origin = x + pos.x_offset as f32;
+                let offset = pos.y_offset as f32;
+                let mut place = |glyph, color| {
+                    if let Some(b) = face.glyph_bounding_box(glyph) {
+                        left = left.min(origin + f32::from(b.x_min));
+                        top = top.max(offset + f32::from(b.y_max));
+                        bottom = bottom.min(offset + f32::from(b.y_min));
+                    }
+                    positions.push((glyph, origin, offset, color));
+                };
+                if let Some(colors) = layers.get(&id.0) {
+                    for (layer, color) in colors.iter() {
+                        let color = letters.plan.palette_color(features.preview_palette, *color);
+                        place(face.glyph_index(*layer).ok_or("A color layer is missing.")?, color);
+                    }
+                } else {
+                    place(id, [0, 0, 0]);
+                }
+                x += pos.x_advance as f32;
+            }
+        }
+    }
+    let scale = 140. / (top - bottom);
+    for (id, position, offset, [r, g, b]) in positions {
+        let x = 12. + (position - left) * scale;
+        let baseline = 20. + (top - offset) * scale;
+        let mut pen = Pen(tiny_skia::PathBuilder::new());
+        face.outline_glyph(id, &mut pen);
+        if let Some(path) = pen.0.finish() {
+            let mut paint = tiny_skia::Paint::default();
+            paint.set_color_rgba8(r, g, b, 255);
+            image.fill_path(&path, &paint, tiny_skia::FillRule::Winding, tiny_skia::Transform::from_row(scale, 0., 0., -scale, x, baseline), None);
+        }
+    }
+    Ok(image)
+}
+
+pub fn proof_sample(bytes: &[u8], sample: &str, letters: &Letters, features: &Features) -> Result<tiny_skia::Pixmap, String> {
+    let lines: Vec<_> = sample.split('\n').take(21).map(|line| line.trim_end_matches('\r')).collect();
+    if lines.len() == 1 {
+        return proof(bytes, lines[0], letters, features);
+    }
+    if lines.len() > 20 || lines.iter().any(|line| line.chars().take(81).count() > 80) {
+        return Err("Use 1 to 20 proof lines of up to 80 characters each.".into());
+    }
+    let mut sheet = tiny_skia::Pixmap::new(840, 180 * lines.len() as u32).ok_or("Cannot allocate the proof sheet.")?;
+    for (index, line) in lines.iter().enumerate() {
+        let row = proof(bytes, line, letters, features)?;
+        let start = index * row.data().len();
+        sheet.data_mut()[start..start + row.data().len()].copy_from_slice(row.data());
+    }
+    Ok(sheet)
+}
+
+#[derive(serde::Serialize, serde::Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Settings {
+    family: String,
+    #[serde(default)]
+    features: Features,
+    #[serde(default, rename = "autoSpace")]
+    auto_space: bool,
+    #[serde(default = "default_margin")]
+    margin: u16,
+    #[serde(default)]
+    sequence: String,
+    #[serde(default = "default_baseline")]
+    baseline: u16,
+    #[serde(default)]
+    pairs: String,
+    #[serde(default)]
+    sample: String,
+}
+
+fn default_margin() -> u16 {
+    50
+}
+
+fn default_baseline() -> u16 {
+    800
+}
+
+pub(crate) fn save_settings(session: &mut crate::Session, p: &Value) -> crate::Result<Value> {
+    const CMD: &str = "document.setFontSettings";
+    if !p.is_object() || p.get("features").is_some_and(|v| !v.is_object()) {
+        return Err(bad(CMD, "Use objects for font settings and features."));
+    }
+    let settings: Settings = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    if settings.baseline > 1000 {
+        return Err(bad(CMD, "Use an integer baseline from 0 to 1,000."));
+    }
+    if settings.margin > 500 {
+        return Err(bad(CMD, "Use an integer margin from 0 to 500."));
+    }
+    let st = session.doc()?;
+    let ArtboardMapping { mut letters, .. } = map_artboards(
+        &st.doc.without_edit_modes(),
+        &settings.sequence,
+        settings.baseline,
+        settings.auto_space,
+        OutlineUse::Output("ttf"),
+        &settings.features,
+    )
+    .map_err(|e| bad(CMD, e))?;
+    settings.features.apply(&mut letters).map_err(|e| bad(CMD, e))?;
+    crate::font_design::validate_settings(&letters, &settings.family, &settings.pairs).map_err(|e| bad(CMD, e))?;
+    if st.doc.unknown.get(KEY).and_then(|saved| serde_json::from_value::<Settings>(saved.clone()).ok()).as_ref() == Some(&settings) {
+        return Ok(json!({"changed":false}));
+    }
+    let value = serde_json::to_value(&settings).map_err(|e| bad(CMD, e.to_string()))?;
+    session.edit("Save Font Settings", move |doc, _| {
+        doc.unknown.insert(KEY.into(), value);
+        Ok(())
+    })?;
+    Ok(json!({"changed":true}))
+}
+
+pub fn export(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<Vec<u8>, String> {
+    crate::font_formats::export(letters, family, pairs, format)
+}
+
+pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<Value> {
+    output(session, p, "document.exportFont", false)
+}
+
+pub(crate) fn suggest(session: &mut crate::Session, p: &Value) -> crate::Result<Value> {
+    if session.tool_editing() {
+        return Err(bad("document.suggestKerning", "Wait for the current edit to finish before suggesting kerning."));
+    }
+    output(session, p, "document.suggestKerning", true)
+}
+
+fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool) -> crate::Result<Value> {
+    let params = p.as_object().ok_or_else(|| bad(cmd, "Specify font export options."))?;
+    for key in params.keys() {
+        let allowed = match key.as_str() {
+            "sequence" | "baseline" | "pairs" | "sample" | "autoSpace" | "margin" | "features" => true,
+            "gap" => suggest,
+            "family" | "format" | "path" | "acknowledgeLoss" => !suggest,
+            _ => false,
+        };
+        if !allowed {
+            return Err(bad(cmd, format!("Unknown font export option {key}.")));
+        }
+    }
+    let st = session.doc()?;
+    let saved = st.doc.unknown.get(KEY);
+    if p.get("acknowledgeLoss").is_some_and(|v| !v.is_boolean()) {
+        return Err(bad(cmd, "acknowledgeLoss must be a boolean."));
+    }
+    let text = |key: &str| -> crate::Result<Option<&str>> {
+        p.get(key).or_else(|| saved.and_then(|s| s.get(key))).map(|v| v.as_str().ok_or_else(|| bad(cmd, format!("{key} must be text.")))).transpose()
+    };
+    let format = if suggest {
+        ""
+    } else {
+        p.get("format").and_then(Value::as_str).filter(|v| !v.is_empty()).ok_or_else(|| bad(cmd, "Specify a font format."))?
+    };
+    let path = p.get("path").map(|v| v.as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| bad(cmd, "Specify a nonempty path."))).transpose()?;
+    if let Some(dest) = path {
+        crate::file_access::check_write_unrecorded(dest).map_err(crate::EngineError::Other)?;
+        if session.documents().iter().filter_map(|doc| doc.path.as_deref().or(doc.links_from.as_deref())).any(|path| fileio::same_file(path, dest)) {
+            return Err(bad(cmd, "Choose a font destination other than an open drawing."));
+        }
+        for doc in session.documents() {
+            fileio::check_not_lossy_overwrite(doc, dest, p, cmd)?;
+        }
+    }
+    let baseline = p
+        .get("baseline")
+        .or_else(|| saved.and_then(|s| s.get("baseline")).filter(|v| !v.is_null()))
+        .map(|v| v.as_u64().filter(|n| *n <= 1000).ok_or_else(|| bad(cmd, "Use an integer baseline from 0 to 1,000.")))
+        .transpose()?
+        .unwrap_or(800);
+    let option = |key: &str| p.get(key).or_else(|| saved.and_then(|s| s.get(key)));
+    let auto_space = option("autoSpace").map(|v| v.as_bool().ok_or_else(|| bad(cmd, "autoSpace must be a boolean."))).transpose()?.unwrap_or(false);
+    let margin = option("margin")
+        .map(|v| v.as_u64().and_then(|n| u16::try_from(n).ok()).ok_or_else(|| bad(cmd, "Use an integer margin from 0 to 500.")))
+        .transpose()?
+        .unwrap_or_else(default_margin);
+    let pairs = text("pairs")?.unwrap_or("");
+    if option("features").is_some_and(|v| !v.is_object()) {
+        return Err(bad(cmd, "Use an object for font features."));
+    }
+    let features: Features =
+        option("features").map(|v| serde_json::from_value(v.clone()).map_err(|e| bad(cmd, e.to_string()))).transpose()?.unwrap_or_default();
+    let requested = if suggest { Some(text("sample")?.unwrap_or("")) } else { None };
+    let use_for = requested.map_or(OutlineUse::Output(format), OutlineUse::Kerning);
+    let mut letters = collect_outlines(&st.doc, text("sequence")?.unwrap_or(""), baseline as u16, auto_space, margin, use_for, &features)
+        .map_err(|e| bad(cmd, e))?;
+    if suggest {
+        let gap = p
+            .get("gap")
+            .map(|v| v.as_u64().filter(|n| *n <= 500).ok_or_else(|| bad(cmd, "Use an integer gap from 0 to 500.")))
+            .transpose()?
+            .unwrap_or(50);
+        let default: String = letters.keys().take(80).collect();
+        let sample: String = text("sample")?.filter(|s| !s.is_empty()).unwrap_or(&default).chars().take(80).collect();
+        features.apply_kerning_metrics(&mut letters, &sample).map_err(|e| bad(cmd, e))?;
+        if sample.char_indices().any(|(i, _)| vectorcraft_text::char_is_rtl(&sample, None, i)) {
+            return Err(bad(cmd, "Kerning suggestions require a left-to-right sample."));
+        }
+        validate(&letters, "Proof", pairs).map_err(|e| bad(cmd, e))?;
+        let pairs = crate::font_spacing::suggest_pairs(&letters, &sample, pairs, gap as u16).map_err(|e| bad(cmd, e))?;
+        validate(&letters, "Proof", &pairs).map_err(|e| bad(cmd, e))?;
+        let unmapped: String = sample.chars().take(80).filter(|ch| !matches!(ch, ' ' | '\n' | '\r') && !letters.contains_key(ch)).collect();
+        let count = crate::font_design::parse_pairs(&pairs).map_err(|e| bad(cmd, e))?.len();
+        return Ok(json!({"pairs":pairs, "unmapped":unmapped, "atCapacity":count == crate::font_design::MAX_PAIRS}));
+    }
+    let family = text("family")?.ok_or_else(|| bad(cmd, "Specify a font family."))?;
+    features.apply(&mut letters).map_err(|e| bad(cmd, e))?;
+    let bytes = if format == "png" {
+        let ttf = export(&letters, family, pairs, "ttf").map_err(|e| bad(cmd, e))?;
+        let default: String = letters.keys().take(80).collect();
+        let sample = text("sample")?.filter(|s| !s.is_empty()).unwrap_or(&default);
+        proof_sample(&ttf, sample, &letters, &features).map_err(|e| bad(cmd, e))?.encode_png().map_err(|e| bad(cmd, e.to_string()))?
+    } else {
+        if p.get("sample").is_some() {
+            return Err(bad(cmd, "Only PNG proofs accept sample text."));
+        }
+        export(&letters, family, pairs, format).map_err(|e| bad(cmd, e))?
+    };
+    fileio::write_or_return(path, &bytes, json!({"format":format,"glyphs":letters.len()}))
+}
+
+pub fn collect(doc: &Document, sequence: &str, baseline: u16) -> Result<Letters, String> {
+    collect_spaced(doc, sequence, baseline, false, default_margin())
+}
+
+pub fn collect_spaced(doc: &Document, sequence: &str, baseline: u16, auto_space: bool, margin: u16) -> Result<Letters, String> {
+    collect_outlines(doc, sequence, baseline, auto_space, margin, OutlineUse::Output("ttf"), &Default::default())
+}
+
+/// Collects outlines using the requested export format and the stored bearing convention.
+pub fn collect_with_metrics(
+    doc: &Document,
+    sequence: &str,
+    baseline: u16,
+    auto_space: bool,
+    margin: u16,
+    features: &Features,
+    format: &str,
+) -> Result<Letters, String> {
+    collect_outlines(doc, sequence, baseline, auto_space, margin, OutlineUse::Output(format), features)
+}
+
+/// Collects the initial values offered when a glyph first gets custom metrics.
+pub fn collect_for_metric_defaults(
+    doc: &Document,
+    sequence: &str,
+    baseline: u16,
+    auto_space: bool,
+    margin: u16,
+    features: &Features,
+) -> Result<Letters, String> {
+    collect_outlines(doc, sequence, baseline, auto_space, margin, OutlineUse::MetricDefaults, features)
+}
+
+#[derive(Clone, Copy)]
+enum OutlineUse<'a> {
+    Output(&'a str),
+    Kerning(&'a str),
+    MetricDefaults,
+}
+
+type GlyphBoard = (char, craft_geom::Rect, Affine);
+
+struct ArtboardMapping {
+    letters: Letters,
+    boards: Vec<GlyphBoard>,
+    sampled: Option<String>,
+    families: Vec<Vec<char>>,
+}
+
+fn needs_shared_outline(base: char, sample: Option<&str>, features: &Features) -> bool {
+    sample.is_none_or(|sample| sample.contains(base) && features.glyph_metrics.contains_key(&base))
+}
+
+fn metric_origin_families(features: &Features, format: MetricOutline, sample: Option<&str>, auto_space: bool) -> Result<Vec<Vec<char>>, String> {
+    if !matches!(format, MetricOutline::TrueType) || features.glyph_metrics.is_empty() {
+        return Ok(Vec::new());
+    }
+    let masters = features.metric_masters()?;
+    let mut families: Vec<Vec<_>> = masters.into_iter().map(|(base, sources)| std::iter::once(base).chain(sources).collect()).collect();
+    let Some(sample) = sample else { return Ok(families) };
+    if !auto_space {
+        families.retain(|family| needs_shared_outline(family[0], Some(sample), features));
+        return Ok(families);
+    }
+    // A glyph can be a base, a master, or both. An origin fallback can spread
+    // through any shared custom metric, so include the whole connected set.
+    let mut needed: BTreeSet<_> = sample.chars().filter(|ch| features.glyph_metrics.contains_key(ch)).collect();
+    let mut selected = Vec::new();
+    loop {
+        let count = selected.len();
+        families.retain(|family| {
+            if !family.iter().any(|ch| needed.contains(ch)) {
+                return true;
+            }
+            needed.extend(family.iter().copied().filter(|ch| features.glyph_metrics.contains_key(ch)));
+            selected.push(family.clone());
+            false
+        });
+        if selected.len() == count {
+            selected.sort_unstable_by_key(|family| family[0]);
+            return Ok(selected);
+        }
+    }
+}
+
+fn map_artboards(
+    doc: &Document,
+    sequence: &str,
+    baseline: u16,
+    auto_space: bool,
+    use_for: OutlineUse<'_>,
+    features: &Features,
+) -> Result<ArtboardMapping, String> {
+    let sample = match use_for {
+        OutlineUse::Kerning(sample) => Some(sample),
+        _ => None,
+    };
+    let metric_defaults = matches!(use_for, OutlineUse::MetricDefaults);
+    if baseline > 1000 {
+        return Err("Use an integer baseline from 0 to 1,000.".into());
+    }
+    let mut letters = Letters { baseline: baseline as i16, glyphs: Default::default(), plan: Default::default() };
+    let mut boards = Vec::new();
+    let mut mapped = glyph_artboards(doc, sequence)?;
+    mapped.sort_unstable_by_key(|(_, index)| *index);
+    for (ch, index) in mapped {
+        let r = doc.artboards[index].rect;
+        let scale = 1000. / r.height();
+        let width = (r.width() * scale).round();
+        if !r.is_finite() || r.height() <= 0. || r.width() <= 0. || !scale.is_finite() {
+            return Err(format!("The glyph artboard has an invalid size.\n{ch}"));
+        }
+        let advance = if auto_space {
+            1
+        } else if metric_defaults {
+            width.clamp(1., 16000.) as u16
+        } else {
+            width as u16
+        };
+        letters.glyphs.insert(ch, (BezPath::new(), advance));
+        boards.push((ch, r, Affine::new([scale, 0., 0., -scale, -r.x0 * scale, r.y0 * scale + f64::from(baseline)])));
+    }
+    if boards.is_empty() {
+        return Err("Name each glyph artboard with a character or a code such as U+0041.".into());
+    }
+    let sampled = sample.map(|text| if text.is_empty() { letters.keys().take(80).collect::<String>() } else { text.chars().take(80).collect() });
+    let format = MetricOutline::for_use(use_for, features.true_type_bearings != Some(false));
+    let families = metric_origin_families(features, format, sampled.as_deref(), auto_space)?;
+    if let Some(sampled) = &sampled {
+        let helpers: BTreeSet<_> = families.iter().flatten().copied().collect();
+        boards.retain(|(ch, _, _)| sampled.contains(*ch) || helpers.contains(ch));
+        for (ch, (_, advance)) in &mut letters.glyphs {
+            if !sampled.contains(*ch) {
+                *advance = 1;
+            }
+        }
+    }
+    if !auto_space && !metric_defaults {
+        for (ch, r, _) in &boards {
+            if sampled.as_ref().is_none_or(|sample| sample.contains(*ch))
+                && !features.glyph_metrics.contains_key(ch)
+                && !(1.0..=16000.).contains(&(r.width() * (1000. / r.height())).round())
+            {
+                return Err(format!("The glyph artboard has an invalid size.\n{ch}"));
+            }
+        }
+    }
+    Ok(ArtboardMapping { letters, boards, sampled, families })
+}
+
+#[derive(Clone, Copy)]
+enum MetricOutline {
+    TrueType,
+    Cff,
+    Source,
+}
+
+impl MetricOutline {
+    fn for_use(use_for: OutlineUse<'_>, point_bearing: bool) -> Self {
+        match use_for {
+            OutlineUse::Output("svg" | "ufoz") => Self::Source,
+            OutlineUse::Output("otf") => Self::Cff,
+            OutlineUse::Kerning(_) | OutlineUse::MetricDefaults if !point_bearing => Self::Cff,
+            _ => Self::TrueType,
+        }
+    }
+
+    fn validate(
+        self,
+        path: &BezPath,
+        bearing: i16,
+        point_bearing: bool,
+        true_type: impl FnOnce() -> Result<SimpleGlyph, String>,
+    ) -> Result<(), String> {
+        use crate::font_design::{outline, translate_glyph};
+        use crate::font_formats::{cubic_bounds, cubic_outline_and_bounds, position_outline};
+
+        let offset = |reference| i32::from(bearing) - i32::from(reference);
+        match self {
+            Self::TrueType => {
+                let glyph = true_type()?;
+                let reference = if point_bearing { glyph.bbox.x_min } else { cubic_bounds(path)?.x_min };
+                translate_glyph(glyph, offset(reference))?;
+            }
+            Self::Cff => {
+                let (rounded, bounds) = cubic_outline_and_bounds(path)?;
+                let reference = if point_bearing { outline(path)?.bbox.x_min } else { bounds.x_min };
+                position_outline(&rounded, offset(reference))?;
+            }
+            Self::Source => {
+                let reference = if point_bearing { outline(path)?.bbox.x_min } else { cubic_bounds(path)?.x_min };
+                position_outline(path, offset(reference))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn family_origins_valid(
+    family: &[char],
+    paths: &[&BezPath],
+    features: &Features,
+    format: MetricOutline,
+    sample: Option<&str>,
+    required: bool,
+) -> bool {
+    // Optional families can influence kerning only if they can supply an export outline.
+    if !required && paths[1..].iter().any(|master| !crate::font_design::matching_master_winding(paths[0], master)) {
+        return false;
+    }
+    let point_bearing = features.true_type_bearings != Some(false);
+    let check = |index: usize| {
+        let ch = family[index];
+        !required || (features.glyph_metrics.contains_key(&ch) && sample.is_none_or(|sample| sample.contains(ch)))
+    };
+    crate::font_design::selected_master_outlines(paths, check).is_ok_and(|outlines| {
+        outlines.into_iter().all(|(index, glyph)| {
+            features
+                .glyph_metrics
+                .get(&family[index])
+                .is_none_or(|metric| format.validate(paths[index], metric.left_bearing, point_bearing, || Ok(glyph)).is_ok())
+        })
+    })
+}
+
+fn family_origins_to_restore(
+    family: &[char],
+    letters: &Letters,
+    fitted: &BTreeMap<char, BezPath>,
+    features: &Features,
+    format: MetricOutline,
+    sample: Option<&str>,
+) -> Vec<char> {
+    if !family.iter().any(|ch| fitted.contains_key(ch)) {
+        return Vec::new();
+    }
+    let sources: Option<Vec<_>> = family.iter().map(|ch| letters.get(ch).map(|(path, _)| path)).collect();
+    let Some(sources) = sources else { return Vec::new() };
+    let paths: Vec<_> = family.iter().zip(&sources).map(|(ch, &source)| fitted.get(ch).unwrap_or(source)).collect();
+    let required = needs_shared_outline(family[0], sample, features);
+    let sampled = |ch| sample.is_none_or(|sample| sample.contains(ch));
+    let valid = |paths: &[&BezPath]| family_origins_valid(family, paths, features, format, sample, required);
+    // Roll back an optional family only if its source origins work together.
+    if valid(&paths) || (!required && !valid(&sources)) {
+        return Vec::new();
+    }
+    // Several fitted helpers can break conversion at once. Try restoring their
+    // source outlines together before rolling back the sampled origins.
+    let has_fitted_helpers = family.iter().any(|ch| !sampled(*ch) && fitted.contains_key(ch));
+    let restore_helpers = required && has_fitted_helpers && {
+        let paths: Vec<_> =
+            family.iter().zip(paths).zip(&sources).map(|((&ch, fitted), &source)| if sampled(ch) { fitted } else { source }).collect();
+        valid(&paths)
+    };
+    family.iter().copied().filter(|ch| fitted.contains_key(ch) && (!restore_helpers || !sampled(*ch))).collect()
+}
+
+fn apply_fitted_metric_origins(
+    letters: &mut Letters,
+    mut fitted: BTreeMap<char, BezPath>,
+    features: &Features,
+    format: MetricOutline,
+    families: &[Vec<char>],
+    sample: Option<&str>,
+) {
+    if fitted.is_empty() {
+        return;
+    }
+    let mut groups = BTreeMap::<char, Vec<(usize, usize)>>::new();
+    for (family_index, family) in families.iter().enumerate() {
+        for (index, &ch) in family.iter().enumerate() {
+            if fitted.contains_key(&ch) {
+                groups.entry(ch).or_default().push((family_index, index));
+            }
+        }
+    }
+
+    let mut keep_source = Vec::new();
+    let point_bearing = features.true_type_bearings != Some(false);
+    // Required families must convert for kerning, which only positions sampled
+    // glyphs. Optional families compare their origins against export.
+    let sampled = |ch| sample.is_none_or(|sample| sample.contains(ch));
+    for (&ch, candidate) in &fitted {
+        let source = &letters[&ch].0;
+        let bearing = features.glyph_metrics.get(&ch).map(|metric| metric.left_bearing);
+        let contexts = groups.get(&ch).map_or(&[][..], Vec::as_slice);
+        let check_standalone = sampled(ch) || contexts.iter().any(|&(family, _)| !needs_shared_outline(families[family][0], sample, features));
+        let standalone_failed = check_standalone
+            && bearing.is_some_and(|bearing| {
+                let valid = |path| format.validate(path, bearing, point_bearing, || crate::font_design::outline(path)).is_ok();
+                !contexts.iter().any(|(_, index)| *index == 0) && !valid(candidate) && valid(source)
+            });
+        if sampled(ch) && standalone_failed {
+            keep_source.push(ch);
+            continue;
+        }
+        let shared_failed = contexts.iter().any(|&(family_index, index)| {
+            let family = &families[family_index];
+            let required = needs_shared_outline(family[0], sample, features);
+            let bearing = bearing.filter(|_| !required || sampled(ch));
+            let outlines: Option<Vec<_>> =
+                family.iter().map(|member| fitted.get(member).or_else(|| letters.get(member).map(|(path, _)| path))).collect();
+            let Some(mut outlines) = outlines else { return false };
+            let glyph_valid = |outlines: &[&BezPath]| {
+                if let Some(bearing) = bearing {
+                    format.validate(outlines[index], bearing, point_bearing, || crate::font_design::master_outline(outlines, index)).is_ok()
+                } else if required {
+                    // An unsampled helper contributes to subdivision without being placed.
+                    crate::font_design::selected_master_outlines(outlines, |_| false).is_ok()
+                } else {
+                    crate::font_design::master_outline(outlines, index).is_ok()
+                }
+            };
+            if (required || !standalone_failed) && glyph_valid(&outlines) {
+                return false;
+            }
+            outlines[index] = source;
+            if required { glyph_valid(&outlines) } else { family_origins_valid(family, &outlines, features, format, sample, required) }
+        });
+        if shared_failed {
+            keep_source.push(ch);
+        }
+    }
+    // Keep the source origin when fitting breaks conversion or placement at the requested bearing.
+    for ch in keep_source {
+        fitted.remove(&ch);
+    }
+
+    // Individual fallbacks can leave a mix of origins that was never checked together.
+    let mut pending: BTreeSet<_> = (0..families.len()).collect();
+    while let Some(family_index) = pending.pop_first() {
+        for ch in family_origins_to_restore(&families[family_index], letters, &fitted, features, format, sample) {
+            // Each removed origin can invalidate only the families that share it.
+            fitted.remove(&ch);
+            pending.extend(groups[&ch].iter().map(|&(other, _)| other).filter(|&other| other != family_index));
+        }
+    }
+
+    for (ch, path) in fitted {
+        if let Some(glyph) = letters.glyphs.get_mut(&ch) {
+            glyph.0 = path;
+        }
+    }
+}
+
+fn collect_outlines(
+    doc: &Document,
+    sequence: &str,
+    baseline: u16,
+    auto_space: bool,
+    margin: u16,
+    use_for: OutlineUse<'_>,
+    features: &Features,
+) -> Result<Letters, String> {
+    if margin > 500 {
+        return Err("Use an integer margin from 0 to 500.".into());
+    }
+    let doc = &*doc.without_edit_modes();
+    let ArtboardMapping { mut letters, boards, sampled, mut families } = map_artboards(doc, sequence, baseline, auto_space, use_for, features)?;
+    let sample = sampled.as_deref();
+    let required_helpers: BTreeSet<_> =
+        families.iter().filter(|family| needs_shared_outline(family[0], sample, features)).flatten().copied().collect();
+    let required = |ch| sample.is_none_or(|sample| sample.contains(ch)) || required_helpers.contains(&ch);
+    let mut shapes = BTreeMap::<char, Vec<(PathData, FillRule)>>::new();
+    let mut unfinished = BTreeSet::new();
+    let mut stack: Vec<_> = doc.layers.iter().map(|node| (node, false)).collect();
+    let symbols = doc.symbol_boxes();
+    while let Some((node, clipped)) = stack.pop() {
+        if !node.visible || node.opacity <= 0. || node.is_guide() || node.is_template() {
+            continue;
+        }
+        let path = node.stroke_path();
+        let clipped = clipped
+            || node.clips()
+            || node.is_compound_shape()
+            || node.extras().trace.is_some()
+            || node.extras().mask.as_ref().is_some_and(|m| !m.disabled)
+            || node.appearance.effects.iter().any(|effect| effect.visible)
+            || node.appearance.items.iter().any(|item| item.visible() && item.effects().iter().any(|effect| effect.visible));
+        let filled = node.appearance.items.iter().any(|item| {
+            let vectorcraft_doc::AppearanceItem::Fill(f) = item else { return false };
+            if !f.visible || f.opacity <= 0. || f.paint.is_none() {
+                return false;
+            }
+            let vectorcraft_color::Paint::Gradient(g) = &f.paint else { return true };
+            if g.gradient.kind == vectorcraft_color::GradientKind::Freeform
+                && let Some(mesh) = &g.freeform
+                && !mesh.points.is_empty()
+            {
+                return mesh.points.iter().any(|point| point.opacity > 0.);
+            }
+            g.gradient.stops.is_empty() || g.gradient.stops.iter().any(|stop| stop.opacity > 0.)
+        });
+        if matches!(&node.kind, vectorcraft_doc::NodeKind::Group { .. } | vectorcraft_doc::NodeKind::Layer { .. }) {
+            let unsupported = clipped || filled || node.appearance.has_drawn_stroke();
+            stack.extend(node.drawn_children().map(|child| (child, unsupported)));
+            continue;
+        }
+        let Some(b) = node.geometric_bounds_with(&symbols) else { continue };
+        if !clipped && path.is_some() && !filled && !node.appearance.has_drawn_stroke() {
+            continue;
+        }
+        let center = b.center();
+        let Some(&(ch, _, matrix)) = boards.iter().find(|(_, r, _)| r.contains(center)) else { continue };
+        if doc.artboards.iter().filter(|board| board.rect.contains(center)).nth(1).is_some() {
+            for &(ch, _, _) in boards.iter().filter(|(_, r, _)| r.contains(center)) {
+                if required(ch) {
+                    return Err(format!("Overlapping artboards make the mapping ambiguous.\n{ch}"));
+                }
+                unfinished.insert(ch);
+                shapes.remove(&ch);
+            }
+            continue;
+        }
+        if unfinished.contains(&ch) {
+            continue;
+        }
+        let glyph_shape = || {
+            if clipped {
+                return Err(format!(
+                    "Expand group and layer appearances, traces, compound shapes and effects and flatten masks before exporting.\n{ch}"
+                ));
+            }
+            let p = path.ok_or_else(|| format!("Convert the artwork to paths.\n{ch}"))?;
+            if !filled {
+                if node.appearance.has_drawn_stroke() {
+                    return Err(format!("Apply a fill or expand strokes before exporting.\n{ch}"));
+                }
+                return Ok(None);
+            }
+            let rule = match &node.kind {
+                vectorcraft_doc::NodeKind::Path { rule, .. } | vectorcraft_doc::NodeKind::Compound { rule, .. } => *rule,
+                _ => return Err(format!("Convert the artwork to paths.\n{ch}")),
+            };
+            let transformed = matrix * p;
+            if !transformed.is_finite() {
+                return Err(format!("The glyph outline is invalid.\n{ch}"));
+            }
+            let pd = PathData::from_bezpath(&transformed);
+            if pd.subpaths.iter().any(|s| !s.closed) {
+                return Err(format!("Close all paths on this artboard.\n{ch}"));
+            }
+            Ok(Some((pd, rule)))
+        };
+        match glyph_shape() {
+            Ok(Some(shape)) => shapes.entry(ch).or_default().push(shape),
+            Ok(None) => {}
+            Err(error) if required(ch) => return Err(error),
+            Err(_) => {
+                unfinished.insert(ch);
+                shapes.remove(&ch);
+            }
+        }
+    }
+    let preserve_metric_contours = if features.glyph_metrics.is_empty() { Default::default() } else { features.metric_contour_glyphs()? };
+    let metric_defaults = matches!(use_for, OutlineUse::MetricDefaults);
+    let point_bearing = features.true_type_bearings != Some(false);
+    let metric_outline = MetricOutline::for_use(use_for, point_bearing);
+    // CFF kerning uses the same source contours as unspaced export before quantizing them.
+    let preserve_unspaced = !auto_space && (!matches!(use_for, OutlineUse::Kerning(_)) || !point_bearing);
+    let mut fitted_origins = BTreeMap::new();
+    let mut unexportable_helpers = BTreeSet::new();
+    for (ch, paths) in shapes {
+        let Some(glyph) = letters.glyphs.get_mut(&ch) else { continue };
+        let in_sample = sample.is_none_or(|sample| sample.contains(ch));
+        let metric = features.glyph_metrics.get(&ch);
+        let fit = auto_space && in_sample && metric.is_none();
+        let resolve_fill = || {
+            let refs: Vec<_> = paths.iter().map(|(p, r)| (p, *r)).collect();
+            craft_pathops::try_boolean_n(&refs, |inside| !inside.is_empty())
+                .map(|fill| fill.to_bezpath())
+                .map_err(|e| format!("The glyph paths could not be combined.\n{ch} {e:?}"))
+        };
+        let (outline, visible_for_fit) = match paths.as_slice() {
+            // The reference used to initialize a bearing must match the source contour
+            // reference used once the glyph has explicit metrics. Fit the visible fill
+            // and move the source contours by the same amount, including for weight masters.
+            [(p, FillRule::NonZero)] if metric_defaults || preserve_metric_contours.contains(&ch) => {
+                (Ok(p.to_bezpath()), auto_space.then(resolve_fill))
+            }
+            [(p, FillRule::NonZero)] if preserve_unspaced && p.to_bezpath().area() != 0. => (Ok(p.to_bezpath()), None),
+            _ => (resolve_fill(), None),
+        };
+        let mut outline = match outline {
+            Ok(outline) => outline,
+            Err(error) if required(ch) => return Err(error),
+            Err(_) => continue,
+        };
+        if fit {
+            let visible = visible_for_fit.transpose()?;
+            let ink = visible.as_ref().unwrap_or(&outline);
+            if !ink.is_empty() {
+                *glyph = crate::font_spacing::spacing_from_visible(&outline, ink, margin).map_err(|e| format!("{e}\n{ch}"))?;
+            }
+            continue;
+        }
+        if auto_space && !outline.is_empty() {
+            let visible = visible_for_fit.transpose().ok();
+            let ink = visible.as_ref().map(|visible| visible.as_ref().unwrap_or(&outline));
+            let mut fitted = None;
+            if metric.is_none() {
+                fitted = ink.and_then(|ink| crate::font_spacing::spacing_from_visible(&outline, ink, margin).ok()).map(|(path, _)| path);
+                if fitted.is_none() {
+                    unexportable_helpers.insert(ch);
+                }
+            }
+            if let Some(fitted) = fitted.or_else(|| ink.and_then(|ink| crate::font_spacing::fit_origin(&outline, ink, margin).ok())) {
+                fitted_origins.insert(ch, fitted);
+            }
+            // The comparison can use an unsampled helper that exceeds export limits.
+            if !in_sample && crate::font_design::validate_coordinates(&outline).is_err() {
+                let center = outline.control_box().center().x;
+                outline.apply_affine(Affine::translate((-center, 0.)));
+            }
+        }
+        glyph.0 = outline;
+    }
+    // A family that kerning needs can still use the geometry of an unsampled
+    // helper. An optional family can influence placement only if export can fit it.
+    families.retain(|family| needs_shared_outline(family[0], sample, features) || !family.iter().any(|ch| unexportable_helpers.contains(ch)));
+    apply_fitted_metric_origins(&mut letters, fitted_origins, features, metric_outline, &families, sample);
+    Ok(letters)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn metric_artboards(outlines: impl IntoIterator<Item = (char, BezPath)>) -> crate::Result<Document> {
+        let mut doc = Document::new(600., 1000.);
+        let layer = doc.layers[0].id;
+        let template = doc.artboards.pop().unwrap();
+        for (index, (ch, outline)) in outlines.into_iter().enumerate() {
+            let x = index as f64 * 640.;
+            let mut board = template.clone();
+            board.id = (index + 1) as u32;
+            board.name = ch.to_string();
+            board.rect = Rect::new(x, 0., x + 600., 1000.);
+            doc.artboards.push(board);
+            let drawing = Affine::new([1., 0., 0., -1., x + 120., 800.]) * outline;
+            let node = Node::path(doc.alloc_id(), PathData::from_bezpath(&drawing), Appearance::default_art());
+            doc.insert(Some(layer), index, node).map_err(|error| bad("document.exportFont", error.to_string()))?;
+        }
+        Ok(doc)
+    }
+
+    #[test]
+    fn standalone_metrics_export_visible_glyphs_with_zero_signed_area() -> crate::Result<()> {
+        let command = "document.exportFont";
+        let mut glyph = Rect::new(0., 0., 160., 200.).to_path(0.1);
+        glyph.extend(Rect::new(260., 0., 420., 200.).to_path(0.1).reverse_subpaths());
+        assert_eq!(glyph.area(), 0.);
+        let doc = metric_artboards([('A', glyph)])?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        for auto_space in [false, true] {
+            let result = session.execute(
+                command,
+                &json!({"format":"ttf","family":"Visible Fill","autoSpace":auto_space,"features":{"glyphMetrics":{"A":{"advance":600,"leftBearing":30}}}}),
+            )?;
+            let bytes =
+                result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing exported font."))?;
+            let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+            let glyph = face.glyph_index('A').ok_or_else(|| bad(command, "Missing A."))?;
+            let bounds = face.glyph_bounding_box(glyph).ok_or_else(|| bad(command, "Missing A outline."))?;
+            assert_eq!((bounds.x_min, bounds.x_max, face.glyph_hor_advance(glyph)), (30, 450, Some(600)), "auto spacing {auto_space}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn custom_metrics_export_when_optional_fill_exceeds_the_budget() -> crate::Result<()> {
+        let command = "document.exportFont";
+        let contour = Rect::new(0., 0., 200., 200.).to_path(0.1);
+        let mut glyph = BezPath::new();
+        for _ in 0..2100 {
+            glyph.extend(contour.iter());
+        }
+        let mut session = crate::Session::new();
+        session.add_document(metric_artboards([('A', glyph)])?, None);
+        let mut export = |auto_space, features| {
+            session.execute(command, &json!({"format":"ttf","family":"Overlapping","autoSpace":auto_space,"features":features}))
+        };
+        let Err(crate::EngineError::BadParams { msg, .. }) = export(true, json!({})) else {
+            panic!("Fitting the advance must require a visible fill");
+        };
+        assert!(msg.contains("The glyph paths could not be combined."), "{msg}");
+        let metrics = json!({"glyphMetrics":{"A":{"advance":600,"leftBearing":30}}});
+        for auto_space in [false, true] {
+            let result = export(auto_space, metrics.clone())?;
+            let bytes = result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing export."))?;
+            let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+            let id = face.glyph_index('A').ok_or_else(|| bad(command, "Missing A."))?;
+            let bounds = face.glyph_bounding_box(id).ok_or_else(|| bad(command, "Missing outline."))?;
+            assert_eq!((bounds.x_min, bounds.x_max, face.glyph_hor_advance(id)), (30, 230, Some(600)), "auto spacing {auto_space}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn custom_metrics_fit_origin_within_the_saved_advance() -> crate::Result<()> {
+        let command = "document.exportFont";
+        let glyph = Rect::new(-7620.8, 0., 7479.6, 200.).to_path(0.1);
+        let mut session = crate::Session::new();
+        session.add_document(metric_artboards([('A', glyph)])?, None);
+        let mut export = |margin, features| {
+            session.execute(command, &json!({"format":"ttf","family":"Wide Glyph","autoSpace":true,"margin":margin,"features":features}))
+        };
+        let Err(crate::EngineError::BadParams { msg, .. }) = export(500, json!({})) else {
+            panic!("The automatic advance must still fit within the limit");
+        };
+        assert!(msg.contains("16,000-unit advance"), "{msg}");
+        let metrics = json!({"glyphMetrics":{"A":{"advance":15800,"leftBearing":900}}});
+        for margin in [0, 500] {
+            let result = export(margin, metrics.clone())?;
+            let bytes = result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing export."))?;
+            let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+            let id = face.glyph_index('A').ok_or_else(|| bad(command, "Missing A."))?;
+            let bounds = face.glyph_bounding_box(id).ok_or_else(|| bad(command, "Missing outline."))?;
+            assert_eq!((bounds.x_min, bounds.x_max, face.glyph_hor_advance(id)), (900, 16000, Some(15800)), "margin {margin}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn font_metric_defaults_keep_fractional_cff_ink() -> crate::Result<()> {
+        let command = "document.exportFont";
+        let glyph = Rect::new(0.2, 0., 200.6, 200.).to_path(0.1);
+        let doc = metric_artboards([('A', glyph)])?;
+        let mut features = Features { true_type_bearings: Some(false), ..Default::default() };
+        let letters = collect_for_metric_defaults(&doc, "", 800, true, 50, &features).map_err(|error| bad(command, error))?;
+        let advance = letters[&'A'].1;
+        let left_bearing = features.default_bearing(&letters, 'A').map_err(|error| bad(command, error))?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let mut ink = |features: &Features| {
+            let result = session.execute(command, &json!({"format":"otf","family":"Fractional","autoSpace":true,"margin":50,"features":features}))?;
+            let bytes = result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing export."))?;
+            let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+            visible_ink_metrics(&face, 'A')
+        };
+        let fitted = ink(&features)?;
+        assert_eq!((fitted.0, fitted.2), (50, Some(301)));
+        features.glyph_metrics.insert('A', GlyphMetrics { advance, left_bearing });
+        assert_eq!(ink(&features)?, fitted, "setting the initial CFF metric preserves ink and advance");
+        features.glyph_metrics.get_mut(&'A').unwrap().left_bearing = -25;
+        assert_eq!(ink(&features)?.1 + 25, fitted.1 - fitted.0, "a bearing over the origin preserves width");
+        Ok(())
+    }
+
+    #[test]
+    fn true_type_metric_defaults_keep_fractional_fitted_ink() -> crate::Result<()> {
+        let command = "document.exportFont";
+        let glyph = Rect::new(0.2, 0., 200.6, 200.).to_path(0.1);
+        let doc = metric_artboards([('A', glyph)])?;
+        let mut features = Features::default();
+        let defaults = collect_for_metric_defaults(&doc, "", 800, true, 50, &features).map_err(|error| bad(command, error))?;
+        let metric =
+            GlyphMetrics { advance: defaults[&'A'].1, left_bearing: features.default_bearing(&defaults, 'A').map_err(|error| bad(command, error))? };
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let mut ink = |features: &Features, auto_space| {
+            let result =
+                session.execute(command, &json!({"format":"ttf","family":"Fractional","autoSpace":auto_space,"margin":50,"features":features}))?;
+            let bytes = result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing export."))?;
+            let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+            visible_ink_metrics(&face, 'A')
+        };
+        let fitted = ink(&features, true)?;
+        features.glyph_metrics.insert('A', metric);
+        assert_eq!(ink(&features, true)?, fitted, "initializing metrics preserves fitted ink and advance");
+        assert_ne!(ink(&features, false)?, fitted, "disabling Auto Space keeps the original rounding origin");
+        features.glyph_metrics.clear();
+        assert_eq!(ink(&features, false)?, (120, 321, Some(600)), "resetting with Auto Space off restores artboard metrics");
+        assert_eq!(ink(&features, true)?, fitted, "resetting with Auto Space on restores fitted metrics");
+        let wide = Rect::new(-7500., 0., 7600., 200.).to_path(0.1);
+        let wide_doc = metric_artboards([('A', wide)])?;
+        let defaults = collect_for_metric_defaults(&wide_doc, "", 800, true, 500, &features);
+        assert!(defaults.is_err(), "the outline and both margins exceed the fitted advance limit");
+        features.glyph_metrics.insert('A', GlyphMetrics { advance: 15300, left_bearing: -7400 });
+        let explicit = collect_with_metrics(&wide_doc, "", 800, true, 500, &features, "ttf").map_err(|error| bad(command, error))?;
+        assert_eq!(explicit[&'A'].0.bounding_box().width(), 15100., "the custom advance bypasses the failed fit");
+        Ok(())
+    }
+
+    fn narrow_custom_metric_exports(format: &str) -> crate::Result<()> {
+        let command = "document.exportFont";
+        let mut session = crate::Session::new();
+        let glyph = Rect::new(0.3, 0., 0.7, 200.).to_path(0.1);
+        session.add_document(metric_artboards([('A', glyph)])?, None);
+        let features = json!({"trueTypeBearings":format != "otf","glyphMetrics":{"A":{"advance":600,"leftBearing":30}}});
+        let mut ink = |auto_space| {
+            let result =
+                session.execute(command, &json!({"format":format,"family":"Narrow Glyph","autoSpace":auto_space,"margin":50,"features":features}))?;
+            let bytes = result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing export."))?;
+            let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+            visible_ink_metrics(&face, 'A')
+        };
+        let original = ink(false)?;
+        assert_eq!(ink(true)?, original);
+        assert_eq!(original, (30, 31, Some(600)));
+
+        let suggestion =
+            session.execute("document.suggestKerning", &json!({"sample":"AA","autoSpace":true,"margin":50,"gap":50,"features":features}))?;
+        assert_eq!(suggestion["pairs"], "AA -549");
+        Ok(())
+    }
+
+    #[test]
+    fn true_type_custom_metrics_keep_narrow_ink_after_fitting() -> crate::Result<()> {
+        narrow_custom_metric_exports("ttf")
+    }
+
+    #[test]
+    fn cff_custom_metrics_keep_narrow_ink_after_fitting() -> crate::Result<()> {
+        narrow_custom_metric_exports("otf")
+    }
+
+    #[test]
+    fn custom_metrics_keep_source_origin_at_the_coordinate_limit() -> crate::Result<()> {
+        let command = "document.exportFont";
+        let glyph = Rect::new(0.6, 0., 200.2, 200.).to_path(0.1);
+        let mut session = crate::Session::new();
+        session.add_document(metric_artboards([('A', glyph)])?, None);
+        for (format, true_type_bearings) in [("ttf", true), ("otf", false)] {
+            let features = json!({"trueTypeBearings":true_type_bearings,"glyphMetrics":{"A":{"advance":16000,"leftBearing":15801}}});
+            let mut ink = |auto_space| -> crate::Result<_> {
+                let result =
+                    session.execute(command, &json!({"format":format,"family":"Coordinate Limit","autoSpace":auto_space,"features":features}))?;
+                let bytes =
+                    result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing export."))?;
+                let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+                let glyph = face.glyph_index('A').ok_or_else(|| bad(command, "Missing A."))?;
+                let bounds = face.glyph_bounding_box(glyph).ok_or_else(|| bad(command, "Missing A outline."))?;
+                Ok((bounds.x_min, bounds.x_max, face.glyph_hor_advance(glyph)))
+            };
+            let source = ink(false)?;
+            assert_eq!(source, (15801, 16000, Some(16000)));
+            assert_eq!(ink(true)?, source, "{format} retains the valid positioned source outline");
+            let mut params = json!({"sample":"AA","autoSpace":false,"gap":50,"features":features});
+            let source = session.execute("document.suggestKerning", &params)?;
+            params["autoSpace"] = true.into();
+            assert_eq!(session.execute("document.suggestKerning", &params)?, source);
+            params["features"]["glyphMetrics"]["A"]["leftBearing"] = 15802.into();
+            let Err(crate::EngineError::BadParams { msg, .. }) = session.execute("document.suggestKerning", &params) else {
+                panic!("{format} must reject placement outside the limit at both origins");
+            };
+            assert!(msg.contains("Keep outlines within 16,000 units of the origin."), "{msg}");
+        }
+        for format in ["woff", "woff2", "png"] {
+            session.execute(
+                command,
+                &json!({"format":format,"family":"Coordinate Limit","autoSpace":true,
+                    "features":{"glyphMetrics":{"A":{"advance":16000,"leftBearing":15801}}}}),
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn source_exports_check_fractional_placement_at_the_coordinate_limit() -> crate::Result<()> {
+        let command = "document.exportFont";
+        let glyph = Rect::new(0.7, 0., 200., 200.).to_path(0.1);
+        let mut session = crate::Session::new();
+        session.add_document(metric_artboards([('A', glyph)])?, None);
+        for format in ["svg", "ufoz"] {
+            let mut params = json!({"format":format,"family":"Fractional Limit","autoSpace":false,
+                "features":{"glyphMetrics":{"A":{"advance":16000,"leftBearing":15801}}}});
+            let source = session.execute(command, &params)?;
+            params["autoSpace"] = true.into();
+            assert_eq!(session.execute(command, &params)?, source);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cff_custom_metrics_keep_fitting_when_only_true_type_loses_a_contour() -> crate::Result<()> {
+        let command = "document.exportFont";
+        let mut glyph = Rect::new(0.3, 0., 0.7, 200.).to_path(0.1);
+        glyph.extend(Rect::new(2., 0., 200.5, 200.).to_path(0.1));
+        let mut session = crate::Session::new();
+        session.add_document(metric_artboards([('A', glyph)])?, None);
+        let mut ink = |format, auto_space, features| {
+            let result = session.execute(command, &json!({"format":format,"family":"Thin Contour","autoSpace":auto_space,"features":features}))?;
+            let bytes = result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing export."))?;
+            let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+            visible_ink_metrics(&face, 'A')
+        };
+        let fitted = ink("otf", true, json!({}))?;
+        let metrics = json!({"trueTypeBearings":false,"glyphMetrics":{"A":{"advance":600,"leftBearing":30}}});
+        let source = ink("otf", false, metrics.clone())?;
+        let positioned = ink("otf", true, metrics.clone())?;
+        assert_ne!(source.1 - source.0, fitted.1 - fitted.0);
+        assert_eq!(positioned, (fitted.0 - 20, fitted.1 - 20, Some(600)));
+        assert_eq!(ink("ttf", true, metrics.clone())?, ink("ttf", false, metrics.clone())?);
+        let mut point_metrics = metrics;
+        point_metrics["trueTypeBearings"] = true.into();
+        assert_eq!(ink("otf", true, point_metrics.clone())?, ink("otf", false, point_metrics)?);
+        Ok(())
+    }
+
+    #[test]
+    fn custom_metrics_still_reject_ink_collapsed_at_both_origins() -> crate::Result<()> {
+        let command = "document.exportFont";
+        let mut session = crate::Session::new();
+        let glyph = Rect::new(0.1, 0., 0.3, 200.).to_path(0.1);
+        session.add_document(metric_artboards([('A', glyph)])?, None);
+        for format in ["ttf", "otf"] {
+            let params = json!({
+                "format":format,"family":"Collapsed Glyph","autoSpace":true,"margin":50,
+                "features":{"trueTypeBearings":format != "otf","glyphMetrics":{"A":{"advance":600,"leftBearing":30}}}
+            });
+            let Err(crate::EngineError::BadParams { msg, .. }) = session.execute(command, &params) else {
+                panic!("{format} must reject ink that collapses at both origins");
+            };
+            assert!(msg.contains("Remove stray points and collapsed contours."), "{msg}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn custom_metrics_keep_narrow_weight_master_after_fitting() -> crate::Result<()> {
+        let command = "document.exportFont";
+        let regular = Rect::new(0., 0., 200., 200.).to_path(0.1);
+        let heavy = Rect::new(0.3, 0., 0.7, 200.).to_path(0.1);
+        let mut session = crate::Session::new();
+        session.add_document(metric_artboards([('A', regular), ('B', heavy)])?, None);
+        let result = session.execute(
+            command,
+            &json!({
+                "format":"ttf","family":"Narrow Master","autoSpace":true,"margin":50,
+                "features":{"weightMasters":"A=B","glyphMetrics":{"B":{"advance":600,"leftBearing":30}}}
+            }),
+        )?;
+        let bytes = result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing export."))?;
+        let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+        assert_eq!(visible_ink_metrics(&face, 'A')?, (50, 250, Some(300)));
+        face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), 900.).ok_or_else(|| bad(command, "Missing weight axis."))?;
+        let heavy_ink = visible_ink_metrics(&face, 'A')?;
+        assert_eq!((heavy_ink.0, heavy_ink.1), (30, 31));
+        Ok(())
+    }
+
+    #[test]
+    fn custom_metrics_keep_narrow_curves_after_shared_weight_conversion() -> crate::Result<()> {
+        let command = "document.exportFont";
+        let contour = |x, a, b| {
+            let mut path = BezPath::new();
+            path.move_to((x, 0.));
+            path.curve_to((a, 100.), (b, 200.), (x, 300.));
+            path.close_path();
+            path
+        };
+        // The narrow cubic is an exact quadratic with a control 0.6 units from the
+        // chord. The asymmetric master requires more quadratic segments.
+        let narrow = contour(0.3, 0.7, 0.7);
+        let wide = contour(0., 150., 5.);
+        let symmetric = contour(0., 150., 150.);
+        let fitted = crate::font_spacing::spacing_from_visible(&narrow, &narrow, 50).map_err(|error| bad(command, error))?.0;
+        assert!(crate::font_design::outline(&fitted).is_ok());
+        assert!(crate::font_design::masters(&[&fitted, &wide]).is_err());
+
+        let mut session = crate::Session::new();
+        session.add_document(metric_artboards([('A', narrow), ('B', wide), ('C', symmetric)])?, None);
+        for (base, weight, masters, intermediates) in
+            [('A', 400., "A=B", json!({})), ('B', 900., "B=A", json!({})), ('A', 400., "A=C", json!({"650":"A=B"}))]
+        {
+            let features = json!({"weightMasters":masters,"intermediateMasters":intermediates,"glyphMetrics":{"A":{"advance":600,"leftBearing":30}}});
+            let mut params = json!({"format":"ttf","family":"Shared Curves","features":features});
+            let mut export = |auto_space: bool| -> crate::Result<_> {
+                params["autoSpace"] = auto_space.into();
+                let result = session.execute(command, &params)?;
+                let bytes =
+                    result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing export."))?;
+                let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+                face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), weight).ok_or_else(|| bad(command, "Missing weight axis."))?;
+                visible_ink_metrics(&face, base)
+            };
+            let source = export(false)?;
+            assert_eq!((source.0, source.1), (30, 31));
+            let fitted = export(true)?;
+            assert_eq!((fitted.0, fitted.1), (source.0, source.1));
+            if base == 'A' {
+                assert_eq!(fitted.2, source.2);
+                let mut params = json!({"sample":"AA","gap":50,"features":features});
+                let original = session.execute("document.suggestKerning", &params)?;
+                params["autoSpace"] = true.into();
+                assert_eq!(session.execute("document.suggestKerning", &params)?, original);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sampled_metric_families_follow_shared_custom_origins_only_when_fitting() -> Result<(), String> {
+        let metric = GlyphMetrics { advance: 600, left_bearing: 0 };
+        let mut features = Features {
+            weight_masters: "A=B, C=D, E=F, X=Y".into(),
+            intermediate_masters: BTreeMap::from([(650, "C=B, E=D".into())]),
+            glyph_metrics: BTreeMap::from([('A', metric), ('B', metric), ('D', metric), ('X', metric)]),
+            ..Default::default()
+        };
+        let families = metric_origin_families(&features, MetricOutline::TrueType, Some("DD"), true)?;
+        assert_eq!(families, [vec!['A', 'B'], vec!['C', 'D', 'B'], vec!['E', 'F', 'D']]);
+        assert!(metric_origin_families(&features, MetricOutline::TrueType, Some("BB"), false)?.is_empty());
+        assert_eq!(metric_origin_families(&features, MetricOutline::TrueType, Some("AA"), false)?, [vec!['A', 'B']]);
+        assert!(metric_origin_families(&features, MetricOutline::Cff, Some("BB"), true)?.is_empty());
+        features.weight_masters.push_str(", invalid");
+        assert!(metric_origin_families(&features, MetricOutline::TrueType, Some("BB"), true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn weight_family_fallback_checks_the_origins_left_after_individual_fallbacks() -> Result<(), String> {
+        let contour = |x, a, b, y| {
+            let mut path = BezPath::new();
+            path.move_to((x, y));
+            path.curve_to((a, y + 100.), (b, y + 200.), (x, y + 300.));
+            path.close_path();
+            path
+        };
+        let mut regular = contour(0.3, 0.7, 0.7, 0.);
+        regular.extend(contour(20., 40., 40., 400.));
+        let mut heavy = contour(-15150., -15000., -15145., 0.);
+        heavy.extend(contour(799., 799.9, 799.9, 400.));
+        let fitted_regular = crate::font_spacing::fit_origin(&regular, &regular, 50)?;
+        let fitted_heavy = crate::font_spacing::fit_origin(&heavy, &heavy, 50)?;
+        // The fitted heavy drawing exceeds the quadratic control point limit. Its source
+        // still needs enough subdivisions to collapse the fitted narrow regular contour.
+        assert!(crate::font_design::outline(&fitted_heavy).is_err());
+        assert!(crate::font_design::masters(&[&fitted_regular, &heavy]).is_err());
+        crate::font_design::masters(&[&regular, &heavy])?;
+
+        let metric = GlyphMetrics { advance: 600, left_bearing: 0 };
+        let features = Features {
+            weight_masters: "A=B, C=D".into(),
+            glyph_metrics: BTreeMap::from([('A', metric), ('B', metric), ('C', metric), ('D', metric)]),
+            ..Default::default()
+        };
+        let wide = Rect::new(10., 0., 200., 200.).to_path(0.1);
+        let fitted_wide = crate::font_spacing::fit_origin(&wide, &wide, 50)?;
+        let mut letters = Letters::from([('A', (regular.clone(), 600)), ('B', (heavy.clone(), 600)), ('C', (wide.clone(), 600)), ('D', (wide, 600))]);
+        let fitted = BTreeMap::from([('A', fitted_regular), ('B', fitted_heavy), ('C', fitted_wide.clone()), ('D', fitted_wide.clone())]);
+        let families = metric_origin_families(&features, MetricOutline::TrueType, None, true)?;
+        apply_fitted_metric_origins(&mut letters, fitted, &features, MetricOutline::TrueType, &families, None);
+        assert_eq!(letters[&'A'].0, regular);
+        assert_eq!(letters[&'B'].0, heavy);
+        assert_eq!(letters[&'C'].0, fitted_wide);
+        assert_eq!(letters[&'D'].0, fitted_wide);
+        features.apply(&mut letters)?;
+        export(&letters, "Mixed Origins", "", "ttf")?;
+        Ok(())
+    }
+
+    #[test]
+    fn kerning_family_fallback_rechecks_sampled_masters_after_individual_fallbacks() -> Result<(), String> {
+        let contour = |x, a, b, y| {
+            let mut path = BezPath::new();
+            path.move_to((x, y));
+            path.curve_to((a, y + 100.), (b, y + 200.), (x, y + 300.));
+            path.close_path();
+            path
+        };
+        let mut regular = contour(-15150., -15000., -15145., 0.);
+        regular.extend(contour(799., 799.9, 799.9, 400.));
+        let mut heavy = contour(0.3, 0.7, 0.7, 0.);
+        heavy.extend(contour(20., 40., 40., 400.));
+        let fitted_regular = crate::font_spacing::fit_origin(&regular, &regular, 50)?;
+        let fitted_heavy = crate::font_spacing::fit_origin(&heavy, &heavy, 50)?;
+
+        let metric = GlyphMetrics { advance: 600, left_bearing: 0 };
+        let features = Features { weight_masters: "A=B".into(), glyph_metrics: BTreeMap::from([('A', metric), ('B', metric)]), ..Default::default() };
+        let source = [('A', (regular, 600)), ('B', (heavy, 600))];
+        let fitted = BTreeMap::from([('A', fitted_regular), ('B', fitted_heavy)]);
+        let mut exported = Letters::from(source.clone());
+        let mut sampled = Letters::from(source);
+        let families = metric_origin_families(&features, MetricOutline::TrueType, None, true)?;
+        apply_fitted_metric_origins(&mut exported, fitted.clone(), &features, MetricOutline::TrueType, &families, None);
+        let families = metric_origin_families(&features, MetricOutline::TrueType, Some("BB"), true)?;
+        apply_fitted_metric_origins(&mut sampled, fitted, &features, MetricOutline::TrueType, &families, Some("BB"));
+        assert_eq!(sampled.glyphs, exported.glyphs);
+        Ok(())
+    }
+
+    #[test]
+    fn kerning_pair_keeps_its_fitted_origin_when_sampling_an_unrounded_master() -> crate::Result<()> {
+        let command = "document.suggestKerning";
+        let mut regular = Rect::new(0.75, 0., 10., 200.).to_path(0.1);
+        regular.extend(Rect::new(20., 0., 40.3, 200.).to_path(0.1));
+        let mut heavy = Rect::new(0.75, 0., 10., 200.).to_path(0.1);
+        heavy.extend(Rect::new(20., 0., 20.125, 200.).to_path(0.1));
+        let mut session = crate::Session::new();
+        session.add_document(metric_artboards([('A', regular), ('B', heavy)])?, None);
+        let mut params = json!({"sample":"AA","autoSpace":true,"features":{"weightMasters":"A=B",
+            "glyphMetrics":{"A":{"advance":600,"leftBearing":30}}}});
+        let fitted = session.execute(command, &params)?;
+        params["autoSpace"] = false.into();
+        assert_ne!(session.execute(command, &params)?["pairs"], fitted["pairs"]);
+        params["autoSpace"] = true.into();
+        params["sample"] = "AAB".into();
+        let expanded = session.execute(command, &params)?;
+        assert_eq!(expanded["pairs"].as_str().and_then(|pairs| pairs.split(", ").next()), fitted["pairs"].as_str());
+        Ok(())
+    }
+
+    #[test]
+    fn kerning_measures_the_regular_outline_when_an_unsampled_master_rounds_flat() -> crate::Result<()> {
+        let command = "document.suggestKerning";
+        let mut regular = Rect::new(0.75, 0., 10., 200.).to_path(0.1);
+        regular.extend(Rect::new(20.125, 0., 40., 200.).to_path(0.1));
+        let mut heavy = Rect::new(0.75, 0., 10., 200.).to_path(0.1);
+        heavy.extend(Rect::new(20.125, 0., 20.375, 200.).to_path(0.1));
+        let mut session = crate::Session::new();
+        session.add_document(metric_artboards([('A', regular), ('B', heavy)])?, None);
+        let metrics = json!({"A":{"advance":600,"leftBearing":30}});
+        let standalone = session.execute(command, &json!({"sample":"AA","autoSpace":true,"features":{"glyphMetrics":metrics}}))?;
+        assert!(standalone["pairs"].as_str().is_some_and(|pairs| pairs.starts_with("AA -")));
+        let features = json!({"weightMasters":"A=B","glyphMetrics":metrics});
+        let paired = session.execute(command, &json!({"sample":"AA","autoSpace":true,"features":features}))?;
+        assert_eq!(paired, standalone);
+        session.execute("document.exportFont", &json!({"family":"Narrow Weight","format":"ttf","autoSpace":true,"features":features}))?;
+
+        let params = json!({"sample":"BB","features":{"glyphMetrics":{"B":{"advance":600,"leftBearing":30}}}});
+        let Err(crate::EngineError::BadParams { msg, .. }) = session.execute(command, &params) else {
+            panic!("The sampled outline must still pass the rounded contour check");
+        };
+        assert!(msg.contains("Remove stray points and collapsed contours."), "{msg}");
+        Ok(())
+    }
+
+    #[test]
+    fn kerning_keeps_fitted_ink_with_an_unusable_unsampled_bearing() -> crate::Result<()> {
+        let command = "document.suggestKerning";
+        let regular = Rect::new(0.625, 0., 1.375, 200.).to_path(0.1);
+        let heavy = Rect::new(0., 0., 100., 200.).to_path(0.1);
+        let mut session = crate::Session::new();
+        session.add_document(metric_artboards([('A', regular), ('B', heavy)])?, None);
+        let mut params = json!({"sample":"AA","autoSpace":true,"features":{"glyphMetrics":{"A":{"advance":100,"leftBearing":30}}}});
+        let fitted = session.execute(command, &params)?;
+        assert!(fitted["pairs"].as_str().is_some_and(|pairs| pairs.starts_with("AA -")));
+        params["features"]["weightMasters"] = "A=B".into();
+        for bearing in [30, 16000] {
+            params["features"]["glyphMetrics"]["B"] = json!({"advance":600,"leftBearing":bearing});
+            assert_eq!(session.execute(command, &params)?, fitted);
+        }
+        params["sample"] = "BB".into();
+        let error = session.execute(command, &params).expect_err("A sampled bearing must still fit");
+        assert!(error.to_string().contains("Keep outlines within 16,000 units of the origin."), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn kerning_restores_an_unsampled_helper_when_fitting_breaks_shared_conversion() -> crate::Result<()> {
+        let command = "document.suggestKerning";
+        let contour = |x, a, b, y| {
+            let mut path = BezPath::new();
+            path.move_to((x, y));
+            path.curve_to((a, y + 100.), (b, y + 200.), (x, y + 300.));
+            path.close_path();
+            path
+        };
+        let mut regular = contour(0., 150., 5., 0.);
+        regular.extend(contour(20., 40., 40., 400.));
+        // Center the artwork on its artboard. Fitting moves the narrow second
+        // contour near the limit, where its quadratic controls exceed it.
+        let mut heavy = contour(-7975., -7825., -7970., 0.);
+        heavy.extend(contour(7974., 7974.9, 7974.9, 400.));
+        let fitted_heavy = crate::font_spacing::fit_origin(&heavy, &heavy, 50).map_err(|error| bad(command, error))?;
+        assert!(crate::font_design::master_outline(&[&regular, &heavy], 0).is_ok());
+        assert!(crate::font_design::master_outline(&[&regular, &fitted_heavy], 0).is_err());
+
+        let mut session = crate::Session::new();
+        session.add_document(metric_artboards([('A', regular.clone()), ('B', heavy), ('C', regular)])?, None);
+        for features in [
+            json!({"weightMasters":"A=B","glyphMetrics":{"A":{"advance":600,"leftBearing":30}}}),
+            json!({"weightMasters":"A=C","intermediateMasters":{"650":"A=B"},"glyphMetrics":{"A":{"advance":600,"leftBearing":30}}}),
+        ] {
+            let mut params = json!({"sample":"AA","features":features});
+            let source = session.execute(command, &params)?;
+            assert!(source["pairs"].as_str().is_some_and(|pairs| pairs.starts_with("AA -")));
+            params["autoSpace"] = true.into();
+            assert_eq!(session.execute(command, &params)?, source);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn kerning_keeps_the_sampled_fit_when_two_helpers_need_restoring() -> crate::Result<()> {
+        let command = "document.suggestKerning";
+        let contour = |x, control| {
+            let mut path = BezPath::new();
+            path.move_to((x, 400.));
+            path.curve_to((control, 500.), (control, 600.), (x, 700.));
+            path.close_path();
+            path
+        };
+        let mut regular = Rect::new(0.625, 0., 1.375, 200.).to_path(0.1);
+        regular.extend(contour(20., 40.));
+        let mut helper = Rect::new(-7975., 0., -7875., 200.).to_path(0.1);
+        helper.extend(contour(7974., 7974.9));
+        let mut session = crate::Session::new();
+        session.add_document(metric_artboards([('A', regular), ('B', helper.clone()), ('C', helper)])?, None);
+        let mut params = json!({"sample":"AA","autoSpace":true,"features":{"glyphMetrics":{"A":{"advance":600,"leftBearing":30}}}});
+        let fitted = session.execute(command, &params)?;
+        assert!(fitted["pairs"].as_str().is_some_and(|pairs| pairs.starts_with("AA -")));
+        params["features"]["weightMasters"] = "A=B".into();
+        params["features"]["intermediateMasters"] = json!({"650":"A=C"});
+        assert_eq!(session.execute(command, &params)?, fitted);
+        Ok(())
+    }
+
+    fn narrow_weight_master_outlines() -> (BezPath, BezPath) {
+        let contour = |x, a, b| {
+            let mut path = BezPath::new();
+            path.move_to((x, 0.));
+            path.curve_to((a, 100.), (b, 200.), (x, 300.));
+            path.close_path();
+            path
+        };
+        let mut regular = contour(0., 800., 0.);
+        regular.extend(Rect::new(20., 400., 200., 600.).to_path(0.1));
+        let mut heavy = contour(0.3, 0.7, 0.7);
+        heavy.extend(Rect::new(20., 400., 200.6, 600.).to_path(0.1));
+        (regular, heavy)
+    }
+
+    #[test]
+    fn kerning_uses_the_export_origin_of_sampled_weight_masters() -> crate::Result<()> {
+        let command = "document.exportFont";
+        let (regular, heavy) = narrow_weight_master_outlines();
+        let fit = |path| crate::font_spacing::fit_origin(path, path, 50).map_err(|error| bad(command, error));
+        let fitted_regular = fit(&regular)?;
+        let fitted_heavy = fit(&heavy)?;
+        assert!(crate::font_design::outline(&fitted_heavy).is_ok());
+        assert!(crate::font_design::master_outline(&[&fitted_regular, &fitted_heavy], 1).is_err());
+        assert!(crate::font_design::master_outline(&[&fitted_regular, &heavy], 1).is_ok());
+
+        let mut session = crate::Session::new();
+        session.add_document(metric_artboards([('A', regular), ('B', heavy)])?, None);
+        let features = json!({"weightMasters":"A=B","glyphMetrics":{"A":{"advance":600,"leftBearing":30},"B":{"advance":600,"leftBearing":30}}});
+        let font = session.execute(command, &json!({"family":"Sampled Weight","format":"ttf","autoSpace":true,"features":features}))?;
+        let bytes = font["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing exported font."))?;
+        let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+        let id = face.glyph_index('B').ok_or_else(|| bad(command, "Missing B."))?;
+        let bounds = face.glyph_bounding_box(id).ok_or_else(|| bad(command, "Missing B outline."))?;
+        let advance = face.glyph_hor_advance(id).ok_or_else(|| bad(command, "Missing B advance."))?;
+        // The rectangular contour sets the widest same-height span. Its left edge
+        // is 20 units to the right of the rounded curve's left edge.
+        let width = i32::from(bounds.x_max) - i32::from(bounds.x_min) - 20;
+        let expected = 50 + width - i32::from(advance);
+        let command = "document.suggestKerning";
+        for sample in ["BB", "ABB"] {
+            let result = session.execute(command, &json!({"sample":sample,"autoSpace":true,"gap":50,"features":features}))?;
+            let pairs = kerning_pairs(result["pairs"].as_str().unwrap_or_default()).map_err(|error| bad(command, error))?;
+            let measured = pairs.iter().find_map(|&(left, right, delta)| ((left, right) == ('B', 'B')).then_some(i32::from(delta)));
+            assert_eq!(measured, Some(expected), "{sample}: {result}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn kerning_keeps_standalone_fit_when_an_optional_weight_bearing_cannot_be_placed() -> crate::Result<()> {
+        let command = "document.suggestKerning";
+        let (regular, narrow) = narrow_weight_master_outlines();
+        let mut session = crate::Session::new();
+        session.add_document(metric_artboards([('A', regular.clone()), ('B', narrow), ('C', regular)])?, None);
+        let mut params = json!({"sample":"BB","autoSpace":true,"gap":50,"features":{"glyphMetrics":{"B":{"advance":600,"leftBearing":30}}}});
+        let fitted = session.execute(command, &params)?;
+        params["autoSpace"] = false.into();
+        assert_ne!(session.execute(command, &params)?["pairs"], fitted["pairs"]);
+        params["autoSpace"] = true.into();
+        for (weight, intermediate, unusable) in [("A=B", json!({}), "A"), ("A=C", json!({"650":"A=B"}), "C"), ("A=B", json!({"650":"A=C"}), "C")] {
+            let mut case = params.clone();
+            case["features"]["weightMasters"] = weight.into();
+            case["features"]["intermediateMasters"] = intermediate;
+            case["features"]["glyphMetrics"][unusable] = json!({"advance":600,"leftBearing":16000});
+            assert_eq!(session.execute(command, &case)?, fitted, "{case}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn kerning_keeps_standalone_fit_when_an_optional_weight_advance_exceeds_the_limit() -> crate::Result<()> {
+        let command = "document.suggestKerning";
+        let (regular, narrow) = narrow_weight_master_outlines();
+        let mut wide: BezPath = regular.iter().take(3).collect();
+        wide.extend(Rect::new(20., 400., 15200., 600.).to_path(0.1));
+        wide.apply_affine(Affine::translate((-7600., 0.)));
+        for (base, helper, weight, intermediate) in
+            [(&wide, &regular, "A=B", json!({})), (&regular, &wide, "A=C", json!({"650":"A=B"})), (&regular, &wide, "A=B", json!({"650":"A=C"}))]
+        {
+            let mut session = crate::Session::new();
+            session.add_document(metric_artboards([('A', base.clone()), ('B', narrow.clone()), ('C', helper.clone())])?, None);
+            let mut params = json!({"sample":"BB","autoSpace":true,"margin":500,"features":{"glyphMetrics":{"B":{"advance":600,"leftBearing":30}}}});
+            let fitted = session.execute(command, &params)?;
+            params["features"]["weightMasters"] = weight.into();
+            params["features"]["intermediateMasters"] = intermediate;
+            let export = session.execute(
+                "document.exportFont",
+                &json!({"family":"Weight Advance","format":"ttf","autoSpace":true,"margin":500,"features":params["features"]}),
+            );
+            assert!(export.unwrap_err().to_string().contains("16,000-unit advance"));
+            assert_eq!(session.execute(command, &params)?, fitted, "{params}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn kerning_keeps_standalone_fit_when_an_optional_family_has_mismatched_winding() -> crate::Result<()> {
+        let command = "document.suggestKerning";
+        let (regular, narrow) = narrow_weight_master_outlines();
+        let mut session = crate::Session::new();
+        session.add_document(metric_artboards([('A', regular.reverse_subpaths()), ('B', narrow)])?, None);
+        let mut params = json!({"sample":"BB","autoSpace":true,"gap":50,"features":{"glyphMetrics":{"B":{"advance":600,"leftBearing":30}}}});
+        let fitted = session.execute(command, &params)?;
+        params["features"]["weightMasters"] = "A=B".into();
+        assert_eq!(session.execute(command, &params)?, fitted);
+        Ok(())
+    }
+
+    fn check_kerning_with_unfinished_weight_base(base: BezPath) -> crate::Result<()> {
+        let command = "document.suggestKerning";
+        let master = Rect::new(0.75, 0., 40.3, 200.).to_path(0.1);
+        let mut session = crate::Session::new();
+        session.add_document(metric_artboards([('A', base), ('B', master)])?, None);
+        let mut params = json!({"sample":"BB","autoSpace":true,"features":{"glyphMetrics":{"B":{"advance":600,"leftBearing":30}}}});
+        let fitted = session.execute(command, &params)?;
+        params["autoSpace"] = false.into();
+        assert_ne!(session.execute(command, &params)?["pairs"], fitted["pairs"]);
+        params["autoSpace"] = true.into();
+        params["features"]["weightMasters"] = "A=B".into();
+        assert_eq!(session.execute(command, &params)?, fitted);
+        Ok(())
+    }
+
+    #[test]
+    fn kerning_keeps_standalone_fit_with_an_open_unsampled_weight_base() -> crate::Result<()> {
+        let mut base = Rect::new(0., 0., 100., 200.).to_path(0.1);
+        base.truncate(base.elements().len() - 1);
+        check_kerning_with_unfinished_weight_base(base)
+    }
+
+    #[test]
+    fn kerning_keeps_standalone_fit_with_a_blank_unsampled_weight_base() -> crate::Result<()> {
+        check_kerning_with_unfinished_weight_base(BezPath::new())
+    }
+
+    #[test]
+    fn kerning_keeps_standalone_fit_with_an_incompatible_unsampled_weight_base() -> crate::Result<()> {
+        let mut base = Rect::new(0., 0., 40., 200.).to_path(0.1);
+        base.extend(Rect::new(60., 0., 100., 200.).to_path(0.1));
+        check_kerning_with_unfinished_weight_base(base)
+    }
+
+    #[test]
+    fn cff_kerning_quantizes_before_positioning_at_the_coordinate_limit() -> crate::Result<()> {
+        let command = "document.suggestKerning";
+        let glyph = Rect::new(0.6, 0., 200.2, 200.).to_path(0.1);
+        let mut session = crate::Session::new();
+        session.add_document(metric_artboards([('A', glyph)])?, None);
+        let mut suggest = |bearing| {
+            session.execute(
+                command,
+                &json!({
+                    "sample":"AA", "gap":50,
+                    "features":{"trueTypeBearings":false,"glyphMetrics":{"A":{"advance":600,"leftBearing":bearing}}}
+                }),
+            )
+        };
+        assert_eq!(suggest(121)?["pairs"], "AA -351");
+        assert_eq!(suggest(15801)?["pairs"], "AA -351");
+        let Err(crate::EngineError::BadParams { msg, .. }) = suggest(15802) else {
+            panic!("A rounded outline beyond the coordinate limit must fail");
+        };
+        assert!(msg.contains("Keep outlines within 16,000 units of the origin."), "{msg}");
+        Ok(())
+    }
+
+    #[test]
+    fn cff_kerning_matches_export_with_mixed_custom_metrics() -> crate::Result<()> {
+        let command = "document.exportFont";
+        let mut session = crate::Session::new();
+        let left = Rect::new(0., 0., 550.2, 200.).to_path(0.1);
+        let right = Rect::new(79.8, 0., 200., 200.).to_path(0.1);
+        session.add_document(metric_artboards([('A', left), ('B', right)])?, None);
+        for glyph_metrics in [json!({"B":{"advance":600,"leftBearing":120}}), json!({"A":{"advance":600,"leftBearing":120}}), json!({})] {
+            let features = json!({"trueTypeBearings":false,"glyphMetrics":glyph_metrics});
+            let result = session.execute(command, &json!({"format":"otf","family":"Mixed Metrics","features":features}))?;
+            let bytes = result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing export."))?;
+            let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+            let metrics = |character| {
+                let id = face.glyph_index(character).ok_or_else(|| bad(command, "Missing glyph."))?;
+                let bbox = face.glyph_bounding_box(id).ok_or_else(|| bad(command, "Missing outline."))?;
+                let advance = face.glyph_hor_advance(id).ok_or_else(|| bad(command, "Missing advance."))?;
+                Ok::<_, crate::EngineError>((bbox, advance))
+            };
+            let (left, advance) = metrics('A')?;
+            let (right, _) = metrics('B')?;
+            let gap = i32::from(advance) + i32::from(right.x_min) - i32::from(left.x_max);
+            let suggestion = session.execute("document.suggestKerning", &json!({"sample":"AB?","gap":gap,"features":features}))?;
+            assert_eq!(suggestion, json!({"pairs":"","unmapped":"?","atCapacity":false}), "{glyph_metrics}");
+            let suggestion = session.execute("document.suggestKerning", &json!({"sample":"AB","gap":gap + 2,"features":features}))?;
+            assert_eq!(suggestion["pairs"], "AB 2", "{glyph_metrics}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cff_kerning_measures_intersections_between_rounded_contours() -> crate::Result<()> {
+        let command = "document.exportFont";
+        let left = BezPath::from_svg("M0,0 L200,0 L200,4 L0,4 Z M150,0 L184,0 L224,4 L150,4 Z").map_err(|error| bad(command, error.to_string()))?;
+        let right = Rect::new(0., 0., 200., 2.).to_path(0.1);
+        let mut session = crate::Session::new();
+        session.add_document(metric_artboards([('A', left), ('B', right)])?, None);
+        for glyph_metrics in [json!({}), json!({"A":{"advance":600,"leftBearing":120}}), json!({"B":{"advance":600,"leftBearing":120}})] {
+            let features = json!({"trueTypeBearings":false,"glyphMetrics":glyph_metrics});
+            let result = session.execute(command, &json!({"format":"otf","family":"Crossing Outlines","features":features}))?;
+            let bytes = result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing export."))?;
+            let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+            let a = face.glyph_index('A').ok_or_else(|| bad(command, "Missing A."))?;
+            let b = face.glyph_index('B').ok_or_else(|| bad(command, "Missing B."))?;
+            let left_bounds = face.glyph_bounding_box(a).ok_or_else(|| bad(command, "Missing A outline."))?;
+            let right_bounds = face.glyph_bounding_box(b).ok_or_else(|| bad(command, "Missing B outline."))?;
+            let advance = face.glyph_hor_advance(a).ok_or_else(|| bad(command, "Missing advance."))?;
+            // The stored sloped edge advances 10 units per unit of height. At B's
+            // top it is 20 units inside A's right bound and 4 past the rectangle.
+            let gap = i32::from(advance) + i32::from(right_bounds.x_min) - (i32::from(left_bounds.x_max) - 20);
+            let suggestion = session.execute("document.suggestKerning", &json!({"sample":"AB","gap":gap,"features":features}))?;
+            assert_eq!(suggestion["pairs"], "", "{glyph_metrics}");
+            let suggestion = session.execute("document.suggestKerning", &json!({"sample":"AB","gap":gap + 2,"features":features}))?;
+            assert_eq!(suggestion["pairs"], "AB 2", "{glyph_metrics}");
+        }
+        Ok(())
+    }
+
+    fn visible_ink_metrics(face: &ttf_parser::Face<'_>, character: char) -> crate::Result<(u32, u32, Option<u16>)> {
+        let command = "document.exportFont";
+        let glyph = face.glyph_index(character).ok_or_else(|| bad(command, format!("Missing {character}.")))?;
+        let mut pen = Pen(tiny_skia::PathBuilder::new());
+        face.outline_glyph(glyph, &mut pen).ok_or_else(|| bad(command, "Missing exported outline."))?;
+        let outline = pen.0.finish().ok_or_else(|| bad(command, "Missing exported ink."))?;
+        let mut image = tiny_skia::Pixmap::new(600, 400).ok_or_else(|| bad(command, "Cannot allocate the test image."))?;
+        image.fill_path(
+            &outline,
+            &tiny_skia::Paint { anti_alias: false, ..Default::default() },
+            tiny_skia::FillRule::Winding,
+            tiny_skia::Transform::from_translate(0., 300.),
+            None,
+        );
+        let mut columns = (0..image.width()).filter(|&x| (0..image.height()).any(|y| image.pixel(x, y).is_some_and(|p| p.alpha() != 0)));
+        let left = columns.next().ok_or_else(|| bad(command, "Missing visible ink."))?;
+        Ok((left, columns.next_back().unwrap_or(left) + 1, face.glyph_hor_advance(glyph)))
+    }
+
+    #[test]
+    fn initializing_custom_metrics_keeps_fitted_ink_and_advance() -> crate::Result<()> {
+        let command = "document.exportFont";
+        let mut glyph = Rect::new(0., 0., 200., 200.).to_path(0.1);
+        let canceled = Rect::new(-100., 0., -50., 200.).to_path(0.1);
+        glyph.extend(canceled.iter());
+        glyph.extend(canceled.reverse_subpaths());
+        let doc = metric_artboards([('A', glyph)])?;
+        let mut features = Features::default();
+        let letters = collect_for_metric_defaults(&doc, "", 800, true, 50, &features).map_err(|error| bad(command, error))?;
+        let advance = letters[&'A'].1;
+        let left_bearing = features.default_bearing(&letters, 'A').map_err(|error| bad(command, error))?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let mut ink = |features: &Features| {
+            let result =
+                session.execute(command, &json!({"format":"ttf","family":"Initial metrics","autoSpace":true,"margin":50,"features":features}))?;
+            let bytes =
+                result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing exported font."))?;
+            let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+            visible_ink_metrics(&face, 'A')
+        };
+        let fitted = ink(&features)?;
+        assert_eq!(fitted, (50, 250, Some(300)));
+        features.glyph_metrics.insert('A', GlyphMetrics { advance, left_bearing });
+        assert_eq!(ink(&features)?, fitted, "initializing metrics must preserve fitted ink");
+        features.glyph_metrics.get_mut(&'A').unwrap().left_bearing += 20;
+        assert_eq!(ink(&features)?, (70, 270, Some(300)), "changing the bearing still moves the ink");
+        features.glyph_metrics.clear();
+        assert_eq!(ink(&features)?, fitted, "resetting custom metrics restores the original fit");
+        Ok(())
+    }
+
+    #[test]
+    fn weight_base_auto_space_matches_export_when_only_its_master_has_metrics() -> crate::Result<()> {
+        let command = "document.exportFont";
+        let visible = Rect::new(0., 0., 200., 200.).to_path(0.1);
+        let canceled = Rect::new(-100., 0., -50., 200.).to_path(0.1);
+        let mut master = visible.clone();
+        master.extend(canceled.iter());
+        master.extend(canceled.reverse_subpaths());
+        let doc = metric_artboards([('A', master.clone()), ('B', master), ('V', visible)])?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let features = json!({"weightMasters":"A=B","glyphMetrics":{"B":{"advance":600,"leftBearing":30}}});
+        let result = session.execute(command, &json!({"format":"ttf","family":"Master Spacing","autoSpace":true,"margin":50,"features":features}))?;
+        let bytes =
+            result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing exported font."))?;
+        let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+        assert_eq!(visible_ink_metrics(&face, 'A')?, (50, 250, Some(300)), "Auto Space fits only visible ink");
+        let suggestions =
+            session.execute("document.suggestKerning", &json!({"sample":"VA","autoSpace":true,"margin":50,"gap":50,"features":features}))?;
+        assert_eq!(suggestions["pairs"].as_str(), Some("VA -50"));
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_font_metrics_align_kerning_and_exported_ink() -> crate::Result<()> {
+        let command = "document.exportFont";
+        let glyph = BezPath::from_svg("M0,0 L200,0 L200,400 L0,400 Q-100,200 0,0 Z M-60,0 L0,0 L0,400 L-60,400 Z")
+            .map_err(|error| bad(command, error.to_string()))?;
+        let doc = metric_artboards([('A', glyph), ('V', Rect::new(0., 0., 220., 400.).to_path(0.1))])?;
+        let settings = json!({"glyphMetrics":{"A":{"advance":600,"leftBearing":30}}});
+        let features: Features = serde_json::from_value(settings.clone()).map_err(|error| bad(command, error.to_string()))?;
+        let mut positioned = collect_outlines(&doc, "", 800, true, 40, OutlineUse::Kerning("AV"), &features).map_err(|error| bad(command, error))?;
+        features.apply_kerning_metrics(&mut positioned, "AV").map_err(|error| bad(command, error))?;
+        let suggested_left = positioned[&'A'].0.bounding_box().x0;
+
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let response = session.execute(command, &json!({"format":"ttf","family":"Metrics","autoSpace":true,"margin":40,"features":settings}))?;
+        let bytes =
+            response["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing exported font."))?;
+        let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+        let id = face.glyph_index('A').ok_or_else(|| bad(command, "Missing exported A."))?;
+        let mut pen = Pen(tiny_skia::PathBuilder::new());
+        face.outline_glyph(id, &mut pen).ok_or_else(|| bad(command, "Missing exported outline."))?;
+        let bounds = pen.0.finish().and_then(|path| path.compute_tight_bounds()).ok_or_else(|| bad(command, "Missing exported ink."))?;
+        assert!((suggested_left - f64::from(bounds.left())).abs() < 0.1, "suggestions x={suggested_left}, export x={}", bounds.left());
+        Ok(())
+    }
+
+    #[test]
+    fn kerning_measures_unmoved_weight_masters_at_the_coordinate_limit() -> crate::Result<()> {
+        let command = "document.suggestKerning";
+        let outline = BezPath::from_svg("M0,0 L200,0 L200,400 L0,400 C-20,380 -20,20 0,0 Z").map_err(|error| bad(command, error.to_string()))?;
+        let doc = metric_artboards([('A', outline.clone()), ('B', outline)])?;
+        let features = json!({"weightMasters":"B=A","glyphMetrics":{
+            "A":{"advance":600,"leftBearing":-16000},"B":{"advance":600,"leftBearing":0}
+        }});
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        session.execute("document.exportFont", &json!({"format":"ttf","family":"Master Limits","autoSpace":true,"features":features}))?;
+        let result = session.execute(command, &json!({"sample":"AB","autoSpace":true,"features":features}))?;
+        assert!(result["pairs"].as_str().is_some_and(|pairs| pairs.starts_with("AB -")), "{result}");
+        Ok(())
+    }
+
+    #[test]
+    fn custom_metric_masters_keep_contours_for_suggestions_and_full_export() -> crate::Result<()> {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::{Appearance, Node};
+        let mut doc = Document::new(600., 1000.);
+        let layer = doc.layers[0].id;
+        let template = doc.artboards.pop().unwrap();
+        for (i, (name, second)) in [("A", Some(120.)), ("B", Some(230.)), ("V", None)].into_iter().enumerate() {
+            let x = 640. * i as f64;
+            let mut board = template.clone();
+            board.id = (i + 1) as u32;
+            board.name = name.into();
+            board.rect = Rect::new(x, 0., x + 600., 1000.);
+            doc.artboards.push(board);
+            let mut path = shapes::rectangle(Rect::new(x + 30., 150., x + 190., 700.));
+            if let Some(second) = second {
+                path.subpaths.extend(shapes::rectangle(Rect::new(x + second, 200., x + second + 140., 620.)).subpaths);
+            }
+            let node = Node::path(doc.alloc_id(), path, Appearance::default_art());
+            doc.insert(Some(layer), i, node).map_err(|error| bad("document.suggestKerning", error.to_string()))?;
+        }
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        for auto_space in [false, true] {
+            let result = session.execute(
+                "document.suggestKerning",
+                &json!({"sample":"AV", "autoSpace":auto_space, "features":{"weightMasters":"A=B","glyphMetrics":{"A":{"advance":600,"leftBearing":30}}}}),
+            )?;
+            assert!(result["pairs"].as_str().is_some_and(|pairs| pairs.starts_with("AV -")), "auto spacing {auto_space}: {result}");
+        }
+        let command = "document.exportFont";
+        for auto_space in [false, true] {
+            let result = session.execute(
+                command,
+                &json!({
+                    "format":"ttf", "family":"Master outlines", "autoSpace":auto_space, "margin":100,
+                    "features":{"weightMasters":"A=B", "glyphMetrics":{
+                        "A":{"advance":600,"leftBearing":30}, "B":{"advance":600,"leftBearing":30}
+                    }}
+                }),
+            )?;
+            let bytes =
+                result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing exported font."))?;
+            let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+            assert!(face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), 900.).is_some());
+            for ch in ['A', 'B', 'V'] {
+                let glyph = face.glyph_index(ch).ok_or_else(|| bad(command, format!("Missing {ch}.")))?;
+                let expected = if auto_space && ch == 'V' { 360 } else { 600 };
+                assert_eq!(face.glyph_hor_advance(glyph), Some(expected), "auto spacing {auto_space}, {ch}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn kern_suggestions_preserve_visible_weight_masters_with_zero_signed_area() -> crate::Result<()> {
+        let mut doc = Document::new(600., 1000.);
+        let layer = doc.layers[0].id;
+        let template = doc.artboards.pop().unwrap();
+        for (index, (name, second_x)) in [("A", Some(140.)), ("B", Some(390.)), ("V", None)].into_iter().enumerate() {
+            let x = 640. * index as f64;
+            let mut board = template.clone();
+            board.id = (index + 1) as u32;
+            board.name = name.into();
+            board.rect = Rect::new(x, 0., x + 600., 1000.);
+            doc.artboards.push(board);
+            let mut path = Rect::new(x + 40., 300., x + 340., 400.).to_path(0.1);
+            if let Some(second_x) = second_x {
+                // Opposite-winding rectangles have equal signed areas. A still has four
+                // visible islands where they cross, while B has two disjoint filled rectangles.
+                path.extend(Rect::new(x + second_x, 200., x + second_x + 100., 500.).to_path(0.1).reverse_subpaths());
+                assert_eq!(path.area(), 0.);
+            }
+            let node = Node::path(doc.alloc_id(), PathData::from_bezpath(&path), Appearance::default_art());
+            doc.insert(Some(layer), index, node).map_err(|error| bad("document.suggestKerning", error.to_string()))?;
+        }
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        for auto_space in [true, false] {
+            let result = session.execute(
+                "document.suggestKerning",
+                &json!({"sample":"AV", "autoSpace":auto_space, "features":{"weightMasters":"A=B","glyphMetrics":{"A":{"advance":600,"leftBearing":30}}}}),
+            )?;
+            assert!(result["pairs"].as_str().is_some_and(|pairs| pairs.starts_with("AV -")), "auto spacing {auto_space}: {result}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn kern_suggestions_do_not_fit_the_advance_of_an_unsampled_weight_master() -> crate::Result<()> {
+        let mut doc = Document::new(600., 1000.);
+        let layer = doc.layers[0].id;
+        let template = doc.artboards.pop().unwrap();
+        for (index, (name, x, artboard_width, glyph_width)) in
+            [("A", 0., 600., 320.), ("B", 640., 16000., 15900.), ("V", 16680., 600., 240.)].into_iter().enumerate()
+        {
+            let mut board = template.clone();
+            board.id = (index + 1) as u32;
+            board.name = name.into();
+            board.rect = Rect::new(x, 0., x + artboard_width, 1000.);
+            doc.artboards.push(board);
+            let path = shapes::rectangle(Rect::new(x + 20., 150., x + 20. + glyph_width, 700.));
+            let node = Node::path(doc.alloc_id(), path, Appearance::default_art());
+            doc.insert(Some(layer), index, node).map_err(|error| bad("document.suggestKerning", error.to_string()))?;
+        }
+        let heavy = doc.layers[0].children().unwrap()[1].id;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let features = json!({"weightMasters":"A=B", "glyphMetrics":{"A":{"advance":600,"leftBearing":30}}});
+        let options = json!({"sample":"AV","autoSpace":true,"margin":100,"features":features});
+        let result = session.execute("document.suggestKerning", &options)?;
+        assert!(result["pairs"].as_str().is_some_and(|pairs| pairs.starts_with("AV -")), "{result}");
+        // The same helper now extends past +16,000 in font units, while its center remains on B.
+        session.execute("object.move", &json!({"ids":[heavy.0], "dx":160, "dy":0}))?;
+        let shifted = session.execute("document.suggestKerning", &options).expect("an unsampled heavy master can be repositioned");
+        assert_eq!(shifted, result);
+
+        for (command, params) in [
+            ("document.suggestKerning", json!({"sample":"BV","autoSpace":true,"margin":100,"features":features})),
+            ("document.exportFont", json!({"format":"ttf","family":"Proof bearings","autoSpace":true,"margin":100,"features":features})),
+        ] {
+            let error = session.execute(command, &params).expect_err("B needs a fitted advance in this output");
+            assert!(error.to_string().contains("margins"), "{command}: {error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn variable_heavy_outline_uses_its_requested_left_bearing() -> Result<(), String> {
+        use crate::font_opentype::GlyphMetrics;
+
+        let curve = |x, upper, lower| {
+            let mut path = BezPath::new();
+            path.move_to((0., 0.));
+            path.line_to((200., 0.));
+            path.line_to((200., 400.));
+            path.line_to((0., 400.));
+            path.curve_to((x, upper), (x, lower), (0., 0.));
+            path.close_path();
+            (path, 600)
+        };
+        let mut letters = Letters::from([('A', curve(-5., 300., 100.)), ('B', curve(-20., 380., 20.))]);
+        let features = Features {
+            weight_masters: "A=B".into(),
+            glyph_metrics: std::collections::BTreeMap::from([('B', GlyphMetrics { advance: 600, left_bearing: 30 })]),
+            ..Default::default()
+        };
+        features.apply(&mut letters)?;
+        let bytes = export(&letters, "Proof bearings", "", "ttf")?;
+        let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
+        for (character, weight) in [('B', 400.), ('A', 900.)] {
+            face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), weight).ok_or("Missing weight axis")?;
+            let glyph = face.glyph_index(character).ok_or("Missing glyph")?;
+            let mut pen = Pen(tiny_skia::PathBuilder::new());
+            face.outline_glyph(glyph, &mut pen).ok_or("Missing outline")?;
+            let left = pen.0.finish().ok_or("Empty outline")?.bounds().left();
+            assert_eq!(left, 30., "the outline of {character} at weight {weight}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn proof_sheet_keeps_each_sample_on_its_own_row() -> Result<(), String> {
+        let block = Rect::new(20., 0., 280., 600.).to_path(0.1);
+        let letters = Letters::from([('A', (block, 500))]);
+        let bytes = export(&letters, "Proof", "", "ttf")?;
+        let settings = Features::default();
+        let row = proof(&bytes, "A", &letters, &settings)?;
+        let sheet = proof_sample(&bytes, "A\nA", &letters, &settings)?;
+        assert_eq!((sheet.width(), sheet.height()), (840, 360));
+        assert_eq!(&sheet.data()[row.data().len()..], row.data());
+        assert!(proof_sample(&bytes, &"A\n".repeat(21), &letters, &settings).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn coverage_and_group_kerning_use_imported_glyph_mappings() -> crate::Result<()> {
+        let block = Rect::new(20., 0., 280., 600.).to_path(0.1);
+        let letters = Letters::from([('A', (block.clone(), 520)), ('V', (block, 610))]);
+        let bytes = export(&letters, "Imported Proof", "", "ttf").map_err(|error| bad("document.importFontOutlines", error))?;
+        let mut session = crate::Session::new();
+        let data = vectorcraft_format::base64_encode(&bytes);
+        session.execute("document.importFontOutlines", &json!({"name":"proof.ttf","dataBase64":data,"characters":"VA"}))?;
+        let settings = session.doc()?.doc.unknown[KEY].clone();
+        assert_eq!(settings["features"]["glyphMetrics"]["A"]["advance"], 520);
+
+        let coverage = session.execute("document.fontCoverage", &json!({"characters":"AVZ"}))?;
+        assert_eq!(coverage, json!({"glyphs":[{"character":"A","index":1},{"character":"V","index":0}],"missing":["Z"],"unsupported":[]}));
+        let pairs = session.execute("document.groupKerning", &json!({"left":"AV","right":"V","adjustment":-30}))?;
+        assert_eq!(pairs, json!({"pairs":"AV -30, VV -30"}));
+        assert_eq!(session.doc()?.doc.unknown[KEY], settings);
+        Ok(())
+    }
+
+    #[test]
+    fn glyph_coverage_uses_character_mappings_and_preserves_missing_order() -> Result<(), String> {
+        let mut doc = Document::new(600., 1000.);
+        doc.artboards[0].name = "U+00C1".into();
+        let mut board = doc.artboards[0].clone();
+        board.name = "A".into();
+        doc.artboards.push(board);
+        let mapped = glyph_artboards(&doc, "")?;
+        assert_eq!(mapped, vec![('A', 1), ('Á', 0)]);
+        let coverage = glyph_coverage(&mapped, " AΩÁΩβ\u{2003}");
+        assert_eq!(coverage.missing, vec!['Ω', 'β']);
+        assert_eq!(coverage.unsupported, vec!['\u{2003}']);
+        assert_eq!(group_kerning(&mapped, "AA -12", "AÁ", "Á", -22)?, "AA -12, AÁ -22, ÁÁ -22");
+        assert!(group_kerning(&mapped, "", "AA", "Á", -22).is_err());
+        assert!(group_kerning(&mapped, "", "A", "Z", -22).is_err());
+        assert_eq!(glyph_artboards(&doc, "XY")?, vec![('X', 0), ('Y', 1)]);
+        assert!(glyph_artboards(&doc, "XX").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn proof_shaping_and_outlines_share_width_and_slant_coordinates() -> Result<(), String> {
+        let rect = Rect::new(20., 0., 420., 700.).to_path(0.1);
+        let mut letters = Letters::from([('A', (rect, 500))]);
+        let mut features = Features { width_axis: true, slant_axis: true, ..Default::default() };
+        features.apply(&mut letters)?;
+        let bytes = export(&letters, "Proof Axes", "", "ttf")?;
+        let hb = harfrust::FontRef::from_index(&bytes, 0).map_err(|e| e.to_string())?;
+        let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
+
+        for (width, slant) in [(78, -11), (100, 0), (75, -12), (99, -1)] {
+            features.preview_width = width;
+            features.preview_slant = slant;
+            let instance = proof_instance(&mut face, &hb, &letters, &features)?;
+            let outlines: Vec<_> = face.variation_coordinates().iter().map(|coord| coord.get()).collect();
+            assert_eq!(outlines.len(), 2);
+            // HarfRust represents an all-default instance with no coordinate entries.
+            let coords = instance.coords();
+            let shaping = if coords.is_empty() { vec![0; outlines.len()] } else { coords.iter().map(|coord| coord.to_bits()).collect() };
+            assert_eq!(outlines, shaping, "proof width {width}, slant {slant}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn proof_selects_the_same_colors_as_the_exported_palette() -> Result<(), String> {
+        let rect = Rect::new(20., 0., 420., 700.).to_path(0.1);
+        let mut letters = Letters::from([('A', (rect, 500))]);
+        let mut features = Features {
+            layers: "A=A#FF0000".into(),
+            palettes: vec![std::collections::BTreeMap::from([("FF0000".into(), [0, 128, 255])])],
+            ..Default::default()
+        };
+        features.apply(&mut letters)?;
+        let bytes = export(&letters, "Palette Proof", "", "ttf")?;
+        let face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
+        assert_eq!(face.color_palettes().map(std::num::NonZeroU16::get), Some(2));
+        let cpal = face.raw_face().table(ttf_parser::Tag::from_bytes(b"CPAL")).ok_or("Missing palette table.")?;
+        let offset = u32::from_be_bytes(cpal[8..12].try_into().map_err(|_| "Invalid palette offset.")?) as usize;
+        assert_eq!(&cpal[offset..offset + 8], &[0, 0, 255, 255, 255, 128, 0, 255]);
+        let original = proof(&bytes, "A", &letters, &features)?;
+        assert!(original.data().as_chunks::<4>().0.contains(&[255, 0, 0, 255]));
+        features.preview_palette = 1;
+        let alternate = proof(&bytes, "A", &letters, &features)?;
+        assert!(alternate.data().as_chunks::<4>().0.contains(&[0, 128, 255, 255]));
+        Ok(())
+    }
+
+    #[test]
+    fn authored_small_caps_fractions_and_context_shape_in_the_proof() -> Result<(), String> {
+        let mut letters = Letters::from(['a', 'A', 'B', 'C', '1', '/', '2', '3', '½', '⅔', 'Z'].map(|ch| {
+            let x = 100. + f64::from(u32::from(ch));
+            (ch, (Rect::new(20., 0., x, 600.).to_path(0.1), 500))
+        }));
+        let mut settings = Features {
+            glyph_metrics: std::collections::BTreeMap::from([('A', GlyphMetrics { advance: 510, left_bearing: 30 })]),
+            small_caps: "a=A".into(),
+            stylistic_sets: std::collections::BTreeMap::from([(1, "B=C,3=C".into())]),
+            fractions: "1/2=½,1/22=Z,2/3=⅔".into(),
+            contextual: "ABA=C".into(),
+            ..Default::default()
+        };
+        settings.apply(&mut letters)?;
+        let bytes = export(&letters, "Proof", "", "ttf")?;
+        let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+        let glyph = face.glyph_index('A').ok_or("Missing substituted glyph A.")?;
+        assert_eq!((face.glyph_hor_advance(glyph), face.glyph_hor_side_bearing(glyph)), (Some(510), Some(30)));
+        settings.preview_features = vec!["smcp".into(), "frac".into(), "ss01".into()];
+        let draw = |sample| proof(&bytes, sample, &letters, &settings);
+        assert!(draw("a")? == draw("A")?);
+        assert!(draw("1/2")? == draw("½")?);
+        assert!(draw("11/2")? != draw("1½")?);
+        assert!(draw("1/22")? == draw("Z")?);
+        assert!(draw("1/222")? != draw("Z2")?);
+        let mut only_style = settings.clone();
+        only_style.preview_features.retain(|tag| tag != "frac");
+        assert!(draw("1/23")? == proof(&bytes, "1/2C", &letters, &only_style)?);
+        assert!(draw("11/2/3")? == draw("11/⅔")?);
+        assert!(draw("B")? == draw("C")?);
+        assert!(draw("ABA")? == draw("ACA")?);
+        settings.preview_features.clear();
+        assert!(proof(&bytes, "ABA", &letters, &settings)? == proof(&bytes, "ACA", &letters, &settings)?);
+        Ok(())
+    }
+    use craft_geom::{Rect, Shape, shapes};
+    use vectorcraft_doc::{Appearance, Node};
+    #[test]
+    fn sample_ignores_unused_advances_and_invisible_gradients() -> Result<(), String> {
+        use vectorcraft_color::{Gradient, GradientPaint, Paint};
+        let mut doc = Document::new(600., 1000.);
+        doc.artboards[0].name = "A".into();
+        let layer = doc.layers[0].id;
+        let mut gradient = Gradient::default();
+        for stop in &mut gradient.stops {
+            stop.opacity = 0.;
+        }
+        let invisible = Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(gradient))), Paint::None, 0.);
+        for (i, art) in [Appearance::default_art(), invisible].into_iter().enumerate() {
+            let x = 20. + i as f64 * 300.;
+            let node = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(x, 100., x + 150., 500.)), art);
+            doc.insert(Some(layer), i, node).map_err(|e| e.to_string())?;
+        }
+        let mut b = doc.artboards[0].clone();
+        b.id += 1;
+        b.name = "B".into();
+        b.rect = Rect::new(650., 0., 20650., 1000.);
+        doc.artboards.push(b);
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        for fit in [false, true] {
+            let params = json!({"sample":"AA","autoSpace":fit,"gap":50});
+            let result = session.execute("document.suggestKerning", &params).map_err(|e| e.to_string())?;
+            assert_eq!(result["pairs"], if fit { "AA -50" } else { "AA -400" });
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fitted_width_can_replace_an_oversized_advance() -> Result<(), String> {
+        let mut doc = Document::new(1000., 50.);
+        doc.artboards[0].name = "A".into();
+        let layer = doc.layers[0].id;
+        let node = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(900., 5., 920., 40.)), Appearance::default_art());
+        doc.insert(Some(layer), 0, node).map_err(|e| e.to_string())?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let mut params = json!({"family":"Proof", "format":"ttf"});
+        assert!(session.execute("document.exportFont", &params).is_err());
+        params["autoSpace"] = json!(true);
+        session.execute("document.exportFont", &params).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[test]
+    fn draft_settings_accept_an_open_path() -> Result<(), String> {
+        let mut doc = Document::new(600., 1000.);
+        doc.artboards[0].name = "A".into();
+        let layer = doc.layers[0].id;
+        let mut path = BezPath::new();
+        path.move_to((10., 10.));
+        path.line_to((240., 60.));
+        path.line_to((150., 420.));
+        let node = Node::path(doc.alloc_id(), PathData::from_bezpath(&path), Appearance::default_art());
+        doc.insert(Some(layer), 0, node).map_err(|e| e.to_string())?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let settings = json!({"family":"Draft"});
+        session.execute("document.setFontSettings", &settings).map_err(|e| e.to_string())?;
+        let before = session.journal.len();
+        let result = session.execute("document.setFontSettings", &settings).map_err(|e| e.to_string())?;
+        assert_eq!(result["changed"], false);
+        assert_eq!(session.journal.len(), before);
+        assert!(session.execute("document.exportFont", &json!({"format":"ttf"})).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn unchanged_settings_recheck_the_current_character_map() {
+        let mut doc = Document::new(600., 1000.);
+        doc.artboards[0].name = "A".into();
+        let settings = json!({"family":"Proof","features":{"alternates":"A=B"}});
+        doc.unknown.insert(KEY.into(), settings.clone());
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let before = session.journal.len();
+        assert!(session.execute("document.setFontSettings", &settings).is_err());
+        assert_eq!(session.journal.len(), before);
+    }
+
+    #[test]
+    fn proof_applies_indic_ligatures_and_isolates_direction_runs() -> Result<(), String> {
+        let block = |w| (Rect::new(20., 0., w, 600.).to_path(0.1), 500);
+        let mut letters = Letters::from([('A', block(100.)), ('א', block(170.)), ('ב', block(230.)), ('क', block(280.)), ('Z', block(400.))]);
+        let features = Features { ligatures: "कक=Z".into(), ..Default::default() };
+        features.apply(&mut letters)?;
+        let draw = |s: &str, pairs: &str| proof(&export(&letters, "Proof", pairs, "ttf")?, s, &letters, &features);
+        assert!(draw("Aאב", "")? == draw("Aאב", "Aב -60")?);
+        assert!(draw("कक", "")? == draw("Z", "")?);
+        Ok(())
+    }
+
+    #[test]
+    fn proof_kerns_across_script_boundaries() -> Result<(), String> {
+        let block = (Rect::new(20., 0., 320., 600.).to_path(0.1), 500);
+        let letters = Letters::from([('A', block.clone()), ('Ω', block)]);
+        let draw = |pairs: &str| proof(&export(&letters, "Proof", pairs, "ttf")?, "AΩ", &letters, &Features::default());
+        assert!(draw("")? != draw("AΩ -60")?);
+        Ok(())
+    }
+
+    #[test]
+    fn proof_shapes_each_script_and_fits_positioned_marks() -> Result<(), String> {
+        let block = |w| (Rect::new(20., 0., w, 800.).to_path(0.1), 500);
+        let mut letters = Letters::from([('A', block(120.)), ('가', block(280.)), ('क', block(350.)), ('ि', block(190.)), ('\u{301}', block(95.))]);
+        let features = Features { ligatures: "AA=A".into(), ..Default::default() };
+        features.apply(&mut letters)?;
+        let bytes = export(&letters, "Proof", "", "ttf")?;
+        let draw = |text| proof(&bytes, text, &letters, &features);
+        assert!(draw("A가")? == draw("A가")?);
+        let marked = draw("A\u{301}")?;
+        assert_eq!(marked.data().len(), 840 * 180 * 4);
+        assert!(marked.data()[..840 * 15 * 4].iter().all(|b| *b == 255));
+        let face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
+        let table = face.tables().gsub.ok_or("Missing GSUB")?;
+        assert!(table.scripts.find(ttf_parser::Tag::from_bytes(b"dev2")).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn proof_preserves_latin_order_in_a_right_to_left_sample() -> Result<(), String> {
+        let block = |w| (Rect::new(20., 0., w, 600.).to_path(0.1), 500);
+        let letters = Letters::from([('א', block(270.)), ('A', block(120.)), ('B', block(420.))]);
+        let bytes = export(&letters, "Proof", "", "ttf")?;
+        let draw = |text| proof(&bytes, text, &letters, &Features::default());
+        assert!(draw("אAB")? == draw("ABא")?);
+        assert!(draw("A\u{301}").is_err_and(|e| e.contains("A\u{301}")));
+        Ok(())
+    }
+
+    #[test]
+    fn weight_drafts_and_composed_proofs() -> Result<(), String> {
+        let mut doc = Document::new(600., 1000.);
+        let layer = doc.layers[0].id;
+        for i in 1..4 {
+            let mut b = doc.artboards[0].clone();
+            b.id += i;
+            let x = f64::from(i) * 650.;
+            b.rect = Rect::new(x, 0., x + 600., 1000.);
+            doc.artboards.push(b);
+        }
+        let mut draft = crate::Session::new();
+        draft.add_document(doc.clone(), None);
+        let settings = json!({"family":"Draft","sequence":"ABCD","features":{"weightMasters":"A=B"}});
+        draft.execute("document.setFontSettings", &settings).map_err(|e| e.to_string())?;
+        assert!(draft.execute("document.exportFont", &json!({"format":"ttf"})).is_err());
+        for i in 0..4 {
+            let x = i as f64 * 650.;
+            let path = shapes::rectangle(Rect::new(x + 20., 100., x + 100. + 80. * i as f64, 600.));
+            let node = Node::path(doc.alloc_id(), path, Appearance::default_art());
+            doc.insert(Some(layer), i, node).map_err(|e| e.to_string())?;
+        }
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let mut request = json!({"format":"png","family":"Demo","sequence":"e\u{301}éZ","features":{"ligatures":"ee=Z"}});
+        request["sample"] = json!("e\u{301}");
+        let composed = session.execute("document.exportFont", &request).map_err(|e| e.to_string())?;
+        request["sample"] = json!("é");
+        let expected = session.execute("document.exportFont", &request).map_err(|e| e.to_string())?;
+        assert!(composed["dataBase64"] == expected["dataBase64"]);
+        Ok(())
+    }
+
+    #[test]
+    fn draft_spacing_does_not_require_finished_glyphs() -> Result<(), String> {
+        let mut session = crate::Session::new();
+        session.add_document(Document::new(300., 500.), None);
+        let draft = json!({"family":"Proof", "sequence":"A", "autoSpace":true});
+        session.execute("document.setFontSettings", &draft).map_err(|e| e.to_string())?;
+        assert!(session.execute("document.exportFont", &json!({"format":"ttf"})).is_err());
+        Ok(())
+    }
+    #[test]
+    fn suggestions_report_missing_artwork() {
+        let mut session = crate::Session::new();
+        session.add_document(Document::new(300., 500.), None);
+        assert!(session.execute("document.suggestKerning", &json!({"sequence":"A","sample":"AA"})).is_err());
+    }
+    #[test]
+    fn font_command_unites_opposite_windings_and_rejects_clips() -> Result<(), String> {
+        let mut doc = Document::new(600., 1000.);
+        doc.artboards[0].name = "A".into();
+        let layer = doc.layers[0].id;
+        for (i, x) in [20., 120.].into_iter().enumerate() {
+            let mut path = shapes::rectangle(Rect::new(x, 100., x + 200., 400.));
+            if i == 1 {
+                path = PathData::from_bezpath(&path.to_bezpath().reverse_subpaths());
+            }
+            let node = Node::path(doc.alloc_id(), path, Appearance::default_art());
+            doc.insert(Some(layer), i, node).map_err(|e| e.to_string())?;
+        }
+        let mut session = crate::Session::new();
+        session.add_document(doc.clone(), None);
+        let settings = json!({"family":"Example"});
+        session.execute("document.setFontSettings", &settings).map_err(|e| e.to_string())?;
+        let steps = session.journal.len();
+        session.execute("document.setFontSettings", &settings).map_err(|e| e.to_string())?;
+        assert_eq!(session.journal.len(), steps);
+        assert!(session.execute("document.setFontSettings", &json!({"family":"Example","features":[]})).is_err());
+        assert!(session.execute("document.exportFont", &json!({"format":"ttf","features":[]})).is_err());
+        let color = json!({"family":"Example","features":{"layers":"A=A#ff0000"}});
+        session.execute("document.setFontSettings", &color).map_err(|e| e.to_string())?;
+        session.execute("document.setFontSettings", &color).map_err(|e| e.to_string())?;
+        assert_eq!(session.journal.len(), steps + 1);
+        for (extra, red) in [(json!({}), true), (json!({"features":{}}), false)] {
+            let mut request = extra;
+            request["format"] = json!("png");
+            request["sample"] = json!("A");
+            let data = session.execute("document.exportFont", &request).map_err(|e| e.to_string())?;
+            let bytes = vectorcraft_format::base64_decode(data["dataBase64"].as_str().ok_or("Missing proof")?).ok_or("Invalid proof data")?;
+            let proof = tiny_skia::Pixmap::decode_png(&bytes).map_err(|e| e.to_string())?;
+            assert_eq!(proof.data().as_chunks::<4>().0.contains(&[255, 0, 0, 255]), red);
+        }
+        let result = session.execute("document.exportFont", &json!({"format":"otf","family":"Example"})).map_err(|e| e.to_string())?;
+        assert!(result["dataBase64"].as_str().is_some_and(|s| s.starts_with("T1RU")));
+        let opts = json!({"family":"Example","autoSpace":true,"margin":45});
+        session.execute("document.setFontSettings", &opts).map_err(|e| e.to_string())?;
+        let before = session.journal.len();
+        let suggested = session.execute("document.suggestKerning", &json!({"sample":"AA","gap":60})).map_err(|e| e.to_string())?;
+        assert_eq!(suggested["pairs"], "AA -30");
+        assert_eq!(session.journal.len(), before);
+        for invalid in [json!({"gap":501}), json!({"gap":null}), json!({"gap":-1}), json!({"path":"file.ttf"})] {
+            assert!(session.execute("document.suggestKerning", &invalid).is_err());
+        }
+        for invalid in [json!({"margin":501}), json!({"margin":-1}), json!({"autoSpace":null}), json!({"autoSpace":"true"})] {
+            let mut params = invalid;
+            params["format"] = json!("otf");
+            assert!(session.execute("document.exportFont", &params).is_err());
+        }
+        for (params, expected) in [(json!({"format":"otf"}), 390), (json!({"format":"ttf","autoSpace":false}), 600)] {
+            let data = session.execute("document.exportFont", &params).map_err(|e| e.to_string())?;
+            let bytes = vectorcraft_format::base64_decode(data["dataBase64"].as_str().ok_or("Missing bytes")?).ok_or("Invalid font data")?;
+            let face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
+            assert_eq!(face.glyph_index('A').and_then(|id| face.glyph_hor_advance(id)), Some(expected));
+        }
+        assert!(session.execute("document.exportFont", &json!({"format":"ttf","family":"Example","baseline":1001})).is_err());
+        let letters = collect(&doc, "", 800)?;
+        assert!(letters[&'A'].0.contains(craft_geom::Point::new(150., 550.)));
+        let mut overlap = doc.clone();
+        let mut reference = overlap.artboards[0].clone();
+        reference.name = "Reference artwork".into();
+        overlap.artboards.push(reference);
+        assert!(collect(&overlap, "", 800).is_err());
+        let mut painted = doc.clone();
+        std::sync::Arc::make_mut(&mut painted.layers[0]).appearance = Appearance::default_art().into();
+        assert!(collect(&painted, "", 800).is_err());
+        std::sync::Arc::make_mut(&mut doc.layers[0]).set_clips(true);
+        assert!(collect(&doc, "", 800).is_err());
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn font_export_preserves_the_open_drawing() -> Result<(), String> {
+        let mut doc = Document::new(600., 1000.);
+        doc.artboards[0].name = "A".into();
+        let layer = doc.layers[0].id;
+        let node = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10., 20., 100., 200.)), Appearance::default_art());
+        doc.insert(Some(layer), 0, node).map_err(|e| e.to_string())?;
+        let path = std::env::temp_dir().join(format!("vc-font-source-{}.vectorcraft", std::process::id()));
+        std::fs::File::create_new(&path).map_err(|e| e.to_string())?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, Some(path.to_string_lossy().into_owned()));
+        let result = session.execute("document.exportFont", &json!({"format":"otf","family":"Example","path":path,"acknowledgeLoss":true}));
+        let size = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
+        std::fs::remove_file(path).map_err(|e| e.to_string())?;
+        assert!(result.is_err());
+        assert_eq!(size, 0);
+        Ok(())
+    }
+}
