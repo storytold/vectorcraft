@@ -874,6 +874,20 @@ fn review6_frame_annotator_resolves_selection_wide_rows() {
 }
 
 #[test]
+fn explicit_gradient_member_target_accepts_a_click_on_its_own_art() {
+    let (d, mut s, _, _) = compound_with_gradient_member();
+    let member = s.objects[0];
+    s.target = Some(member);
+    let p = paint();
+    let mut context = cx(&d, &s, &p);
+    // The member's own fill row is the active Appearance row.
+    context.appearance_item = d.node(member).unwrap().appearance.items.iter().position(|it| it.is_fill());
+    assert!(context.appearance_item.is_some());
+    assert_eq!(selected_paint_at(&context, Point::new(150.0, 150.0)).map(|n| n.id), Some(member));
+    assert!(selected_paint_at(&context, Point::new(270.0, 150.0)).is_none(), "a click on the sibling member is refused");
+}
+
+#[test]
 fn review_explicit_gradient_member_target_does_not_accept_its_sibling() {
     let (d, mut s, owner, _) = compound_with_gradient_member();
     let p = paint();

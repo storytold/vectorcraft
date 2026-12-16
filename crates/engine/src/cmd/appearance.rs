@@ -658,16 +658,20 @@ pub(crate) fn items_per_target(d: &vectorcraft_doc::Document, ids: &[NodeId], id
 /// first of the [`appearance_targets`], or the listed one ([`listed_at`]) for a selection edit, when it is such art.
 /// The edit leaves that art out ([`without_design_art`]). Without a design reference, the anchor must be among `ids`.
 pub(crate) fn design_reference(s: &Session, p: &Value, ids: &[NodeId], cmd: &str) -> Result<Option<NodeId>> {
+    let of = design_reference_without_anchor_check(s, p, cmd)?;
+    check_listed_anchor(s, ids, uses_listed_anchor(p) && of.is_none())?;
+    Ok(of)
+}
+
+/// The [`design_reference`] of an edit that reads no row, such as isolation or knockout: no listed anchor is required.
+pub(super) fn design_reference_without_anchor_check(s: &Session, p: &Value, cmd: &str) -> Result<Option<NodeId>> {
     if !aligned(p, cmd)? {
         return Ok(None);
     }
     let all = appearance_targets(s, p)?;
-    let listed = uses_listed_anchor(p);
     let d = &s.doc()?.doc;
-    let at = if listed { listed_at(s, &all) } else { Some(0) };
-    let of = at.and_then(|at| all.get(at)).copied().filter(|id| super::graph::is_design_art(d, *id));
-    check_listed_anchor(s, ids, listed && of.is_none())?;
-    Ok(of)
+    let at = if uses_listed_anchor(p) { listed_at(s, &all) } else { Some(0) };
+    Ok(at.and_then(|at| all.get(at)).copied().filter(|id| super::graph::is_design_art(d, *id)))
 }
 
 /// Resolve a graph design reference for aligned effects, or require the listed object when
@@ -1818,8 +1822,9 @@ fn edit_row_indices(s: &Session, p: &Value, ids: &[NodeId], indices: &[usize], c
     let of = design_reference(s, p, ids, cmd)?;
     let aligned = aligned(p, cmd)?;
     let anchor = aligned_anchor(s, p, ids);
-    if aligned && of.is_none() {
-        let node = ids.get(anchor).and_then(|id| d.node(*id));
+    // Aligned rows are rows of the graph design's art when it is the reference, else of the anchor target.
+    if aligned {
+        let node = of.or_else(|| ids.get(anchor).copied()).and_then(|id| d.node(id));
         if let Some(index) = indices.iter().find(|&&index| node.is_none_or(|n| index >= n.appearance.items.len())) {
             return Err(bad(cmd, format!("no appearance item {index}")));
         }
@@ -2150,10 +2155,18 @@ fn target_contents(s: &mut Session, p: &Value) -> Result<Value> {
             displayed
         }
     };
-    let roots = targets_from_roots(s, p, displayed)?;
+    let mut roots = targets_from_roots(s, p, displayed)?;
     let ids: Vec<NodeId> = {
         let st = s.doc()?;
         let d = &st.doc;
+        if displayed && st.selection.target.is_none() {
+            for &id in &st.selection.objects {
+                if !roots.contains(&id) && d.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Layer { .. })) {
+                    roots.push(id);
+                }
+            }
+            roots = outermost(d, roots);
+        }
         let isolation = st.isolation.filter(|_| displayed);
         let group_or_layer = |n: &Node| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
         let editable = d.editable();

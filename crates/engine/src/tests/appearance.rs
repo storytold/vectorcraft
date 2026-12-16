@@ -1680,6 +1680,20 @@ fn aligned_active_transparency_requires_the_listed_anchor() {
 }
 
 #[test]
+fn aligned_explicit_transparency_flags_do_not_require_the_listed_anchor() {
+    let (mut s, _, _, other) = select_child_before_group();
+    let before = s.doc().unwrap().doc.clone();
+    let err = s.execute("transparency.set", &json!({"item": 0, "opacity": 40, "aligned": true})).unwrap_err();
+    assert!(err.to_string().contains("first selected appearance object"), "{err}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    // Isolation and knockout are object-level, so an explicit row does not need the listed anchor.
+    run(&mut s, "transparency.set", json!({"item": 0, "isolate": true, "aligned": true}));
+    assert!(node(&s, other).isolate);
+    run(&mut s, "transparency.set", json!({"item": 0, "knockout": "on", "aligned": true}));
+    assert_eq!(node(&s, other).knockout, vectorcraft_doc::Knockout::On);
+}
+
+#[test]
 fn unaligned_effect_lookup_uses_the_remaining_target_when_the_listed_child_is_dropped() {
     let mut s = session();
     let (child, sibling) = (rect(&mut s, 10.0), rect(&mut s, 130.0));
@@ -1732,6 +1746,37 @@ fn effect_dialog_with_a_missing_captured_row_keeps_object_effects_untouched() {
     assert!(err.to_string().contains("itemFallback"), "{err}");
     assert_eq!(s.doc().unwrap().doc, before);
     assert_eq!(history(&s), steps);
+}
+
+#[test]
+fn aligned_remove_item_rejects_an_index_outside_the_graph_design_stack() {
+    let mut s = session();
+    let csv = ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6";
+    let graph = run(&mut s, "graph.create", json!({"type": "column", "x": 100, "y": 100, "width": 300, "height": 200, "csv": csv}));
+    let graph = NodeId(graph["id"].as_u64().unwrap());
+    let (a, b) = (rect(&mut s, 10.0), rect(&mut s, 130.0));
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    run(&mut s, "graph.design", json!({"new": "Square"}));
+    run(&mut s, "graph.column", json!({"id": graph.0, "seriesIndexes": [0], "design": "Square"}));
+
+    let graph = node(&s, graph);
+    let series = |index| graph.children().unwrap().iter().find(|n| n.extras().series_index == Some(index)).unwrap();
+    let copy = &series(0).children().unwrap()[0];
+    let mut paths = Vec::new();
+    copy.walk(&mut |n| {
+        if n.path_data().is_some() {
+            paths.push(n.id);
+        }
+    });
+    let art = paths[0];
+    let mark = series(1).children().unwrap()[0].id;
+    run(&mut s, "select.set", json!({"ids": [art.0, mark.0]}));
+    assert_eq!(s.doc().unwrap().selection.subjects(), &[art, mark]);
+    let index = node(&s, art).appearance.items.len();
+    let before = s.doc().unwrap().doc.clone();
+    let err = s.execute("appearance.removeItem", &json!({"index": index, "aligned": true})).unwrap_err();
+    assert!(err.to_string().contains(&format!("no appearance item {index}")), "{err}");
+    assert_eq!(s.doc().unwrap().doc, before);
 }
 
 #[test]
@@ -2343,6 +2388,35 @@ fn review_contents_rejects_ineligible_members_before_replacing_selection() {
     assert_eq!(s.doc().unwrap().selection.objects, [outside]);
     run(&mut s, "view.guides.lock", json!({"locked": false}));
     assert_eq!(run(&mut s, "appearance.targetContents", params)["ids"], json!([b.0]));
+}
+
+#[test]
+fn displayed_target_contents_selects_members_of_a_selected_layer() {
+    let mut s = session();
+    let layer = NodeId(run(&mut s, "layer.new", json!({}))["id"].as_u64().unwrap());
+    let child = rect(&mut s, 10.0);
+    run(&mut s, "select.set", json!({"ids": [layer.0]}));
+    assert_eq!(s.doc().unwrap().selection.target, None);
+
+    run(&mut s, "appearance.targetContents", json!({"displayed": true}));
+    assert_eq!(s.doc().unwrap().selection.objects, [child]);
+}
+
+#[test]
+fn displayed_target_contents_selects_only_direct_members_of_the_outermost_selected_layer() {
+    let mut s = session();
+    let layer = run(&mut s, "layer.new", json!({}))["id"].as_u64().unwrap();
+    let child = rect(&mut s, 10.0);
+    let sublayer = NodeId(run(&mut s, "layer.newSublayer", json!({"parent": layer}))["id"].as_u64().unwrap());
+    let nested = rect(&mut s, 30.0);
+    assert_eq!(node(&s, sublayer).children().unwrap()[0].id, nested);
+    run(&mut s, "select.set", json!({"ids": [layer, sublayer.0]}));
+
+    run(&mut s, "appearance.targetContents", json!({"displayed": true}));
+    let selected = &s.doc().unwrap().selection.objects;
+    assert_eq!(selected.len(), 2);
+    assert!(selected.contains(&child));
+    assert!(selected.contains(&sublayer));
 }
 
 #[test]

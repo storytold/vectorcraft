@@ -8567,9 +8567,11 @@ representations. A changed option still saves in one step; invalid parameters ar
 replaces the lighting rig and ambient of an existing Revolve, Extrude & Bevel, Inflate or Rotate
 effect. `item: null` addresses object-level effects; an item index addresses a fill/stroke's
 effects. All targets must resolve to a supported 3D effect, otherwise nothing changes. With `aligned: true`,
-the reference uses `index`, and each other target must hold a matching effect, which can be at another index. Extrude & Bevel
-(Classic), Revolve (Classic) and Rotate (Classic) have no lighting presets: a target with any of them at `index` is an
-error, nothing changes, and `effect.setParams` sets its lights. The operation is one undo step and preserves Shading, geometry, source paint and the view.
+the reference uses `index`, and each other target must hold a matching effect, which can be at another index.
+Extrude & Bevel (Classic), Revolve (Classic) and Rotate (Classic) have no lighting presets. If a target's
+resolved effect (the effect at `index` on the reference or the matching effect on another aligned target)
+is any of these Classic effects, the command returns an error and makes no changes. Use `effect.setParams`
+to set its lights. The operation is one undo step and preserves Shading, geometry, source paint and the view.
 
 The four original rigs use one white front light at 80% intensity. Standard keeps the existing
 default; Diffuse uses 100% Softness and 35% Ambient Light, Top Left uses Rotation 135 and Height

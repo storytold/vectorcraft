@@ -1069,6 +1069,40 @@ fn aligned_rows_of_a_graph_designs_art_edit_the_equal_rows_of_the_other_objects(
     assert_eq!(s.doc().unwrap().history.undo.len(), steps, "no undo step is recorded");
 }
 
+/// An aligned row past the end of the graph design art's stack is an error, also with a valid row beside it.
+#[test]
+fn aligned_rows_outside_a_graph_designs_art_are_an_error() {
+    let rows = |s: &Session, id: NodeId| (*s.doc().unwrap().doc.node(id).unwrap().appearance).clone();
+    let (mut s, _, art, mark) = aligned_design_art();
+    let (art_was, mark_was) = (rows(&s, art), rows(&s, mark));
+    let steps = s.doc().unwrap().history.undo.len();
+    for (cmd, p) in [
+        ("appearance.removeItem", json!({"ids": [art.0, mark.0], "index": 3, "aligned": true})),
+        ("appearance.setItem", json!({"ids": [art.0, mark.0], "index": 3, "aligned": true, "color": "#00ff00"})),
+        ("appearance.duplicateItem", json!({"ids": [art.0, mark.0], "indices": [1, 3], "aligned": true})),
+    ] {
+        let e = s.execute(cmd, &p).unwrap_err();
+        assert!(e.to_string().contains("no appearance item 3"), "{cmd}: {e}");
+    }
+    assert_eq!((rows(&s, art), rows(&s, mark)), (art_was, mark_was));
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps, "no undo step is recorded");
+}
+
+#[test]
+fn aligned_isolation_accepts_a_design_art_row_beyond_the_marks_stack() {
+    let (mut s, _, art, mark) = aligned_design_art();
+    s.edit("Rows", |d, _| {
+        let ap = &mut d.node_mut(art).unwrap().appearance;
+        let red = ap.items[0].clone();
+        ap.items.insert(0, red);
+        Ok(())
+    })
+    .unwrap();
+
+    s.execute("transparency.set", &json!({"ids": [art.0, mark.0], "item": 2, "aligned": true, "isolate": true})).unwrap();
+    assert!(s.doc().unwrap().doc.node(mark).unwrap().isolate);
+}
+
 /// Aligned effects given with the art of a graph design in a series first go on, and come off, the rows equal to the art's
 /// row in the other objects; an object without an equal row is left as it is.
 #[test]

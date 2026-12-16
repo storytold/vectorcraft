@@ -2658,13 +2658,17 @@ fn transparency(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // The art of a graph design whose stack an explicit aligned item is a row of: appearance.setItem leaves it as it is
     // and matches the other objects' rows against it.
+    let reads_row = p.get("opacity").is_some() || p.get("blend").is_some();
     let of = if editing_mask {
         None
     } else if explicit {
-        super::appearance::reference_of(s, p, &item_ids, item, C)?
+        if reads_row {
+            super::appearance::reference_of(s, p, &item_ids, item, C)?
+        } else {
+            super::appearance::design_reference_without_anchor_check(s, p, C)?
+        }
     } else {
-        // Only opacity and blend read the active row; isolation and knockout stay object-level.
-        if p.get("opacity").is_some() || p.get("blend").is_some() {
+        if reads_row {
             item.check_anchor(s, p, &item_ids)?;
         }
         None
