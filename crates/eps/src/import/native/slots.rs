@@ -281,6 +281,22 @@ fn group_parts(doc: &mut Document, parts: &mut Vec<Arc<Node>>, visible: bool, lo
     true
 }
 
+/// Where some of `parts` (the page's parts of a text slot's type) come with an opacity mask of their
+/// own, gives each of the others a copy of the slot's `mask`, so each part is masked once, as the page
+/// draws it: a part with its own keeps it (the slot's on it too would mask it twice). Each copy after
+/// the first has art of its own ids. Nothing where no part has a mask of its own.
+fn mask_plain_parts(doc: &mut Document, parts: &mut [Arc<Node>], mask: Option<&vectorcraft_doc::OpacityMask>) {
+    let Some(mask) = mask.filter(|_| parts.iter().any(|p| p.extras().mask.is_some())) else { return };
+    let mut first = true;
+    for p in parts.iter_mut().filter(|p| p.extras().mask.is_none()) {
+        let mut copy = mask.clone();
+        if !std::mem::take(&mut first) {
+            copy.art = reid(doc, &copy.art);
+        }
+        Arc::make_mut(p).extras_mut().mask = Some(Box::new(copy));
+    }
+}
+
 /// Replace the text slots in `nodes` with what `content` has for each, in order (a slot given none is
 /// left out): the page's type takes its place as it is, made type keeps the slot's name. Made type
 /// takes the slot's opacity, blend mode, isolation and knockout. The page's type takes them too when
@@ -340,19 +356,7 @@ pub(super) fn fill_slots(
                     text_ids(&parts, &mut text);
                     // Whether a part comes with a mask of its own, seen before the parts may be grouped.
                     let own_mask = parts.iter().any(|p| p.extras().mask.is_some());
-                    // Then each part is masked once, as the page draws it: a part with its own mask
-                    // keeps it, and each part without one takes the slot's.
-                    // (Each copy of the mask after the first has art of its own ids.)
-                    if let Some(mask) = mask.as_ref().filter(|_| own_mask) {
-                        let mut first = true;
-                        for p in parts.iter_mut().filter(|p| p.extras().mask.is_none()) {
-                            let mut copy = mask.clone();
-                            if !std::mem::take(&mut first) {
-                                copy.art = reid(doc, &copy.art);
-                            }
-                            Arc::make_mut(p).extras_mut().mask = Some(copy);
-                        }
-                    }
+                    mask_plain_parts(doc, &mut parts, mask.as_deref());
                     let mut wrapped = false;
                     // When the page draws each of them with no transparency, the slot's, or the slot's
                     // combined with that of the objects around it, the slot's takes its place: on the one
