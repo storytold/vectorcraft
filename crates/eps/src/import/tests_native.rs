@@ -1307,6 +1307,61 @@ fn eps_unread_object_takes_a_page_image_mask_with_its_ink() {
     assert!(result.document.swatch("Spot Red").is_some_and(|s| s.spot), "the ink's swatch comes with the page art");
 }
 
+/// The page art an unread object takes when it is an image mask in a spot ink at a tint prints as
+/// that ink: on separations its stencil lands on the ink's plate at the tint, and, overprinting,
+/// it leaves the process ink of the live art below on that ink's plate; knocking out, it clears it.
+#[test]
+fn eps_unread_object_s_page_image_mask_separates_onto_its_ink_at_its_tint() {
+    let tint = 0.6;
+    // Live process cyan from (40, 0) to (70, 30), under the unread object at (50, 10).
+    let under = "1 0 0 0 k\n40 0 m\n70 0 L\n70 30 L\n40 30 L\nf";
+    let art = native(&(layer("Live", true, under) + &layer("Mixed", true, &os1_group(&format!("{}\nZZ", square(50, 10))))));
+    // A 4 × 4 mask over the unread object's 4 points: its set bits, the left half, paint.
+    let plates = |overprint: bool| {
+        let page = format!(
+            "1 0 0 0 setcmykcolor 40 0 moveto 70 0 lineto 70 30 lineto 40 30 lineto closepath fill\n\
+             [/Separation (Spot Red) /DeviceCMYK {{0 exch dup 0}}] setcolorspace {tint} setcolor {overprint} setoverprint\n\
+             gsave 50 10 translate 4 4 scale 4 4 true [4 0 0 4 0 0] <c0c0c0c0> imagemask grestore"
+        );
+        let doc = import(&eps(&page, &art)).unwrap().document;
+        assert_eq!(names(&doc), ["Live", "Mixed"]);
+        let mut found = None;
+        doc.walk(|n| {
+            if matches!(n.kind, NodeKind::Image(_)) {
+                found = n.visual_bounds();
+            }
+        });
+        let mask = found.expect("the image mask");
+        let settings: vectorcraft_pdf::PrintSettings = serde_json::from_value(serde_json::json!({"output": {"mode": "separations"}})).unwrap();
+        [false, true].map(|postscript| {
+            let plan =
+                vectorcraft_pdf::plan(&doc, &vectorcraft_pdf::PrintOptions { settings: settings.clone(), postscript, ..Default::default() }).unwrap();
+            // Ink `ink`'s plate over the mask, 4 px a point: the gray at a pixel well inside its
+            // painted (left) half and one well inside its clear (right) half.
+            let plate = |ink: &str| {
+                let i = plan.sheets.iter().find(|s| s.ink.as_ref().is_some_and(|p| p.name == ink)).and_then(|s| s.plate).expect(ink);
+                let img = vectorcraft_testkit::raster::render_region(&plan.plates[i], mask, 4.0);
+                (img.over_white(img.width / 4, img.height / 2)[0], img.over_white(3 * img.width / 4, img.height / 2)[0])
+            };
+            (postscript, plate("Spot Red"), plate("Cyan"))
+        })
+    };
+    let paper = 250;
+    let at_tint = |gray: u8| (f32::from(gray) - 255.0 * (1.0 - tint)).abs() < 20.0;
+    for overprint in [true, false] {
+        for (postscript, red, cyan) in plates(overprint) {
+            let case = format!("overprint {overprint}, postscript {postscript}: Spot Red {red:?}, Cyan {cyan:?}");
+            assert!(at_tint(red.0) && red.1 >= paper, "the stencil on the spot plate at the tint, paper beside it; {case}");
+            assert!(cyan.1 < 10, "the cyan beside the stencil prints; {case}");
+            if overprint {
+                assert!(cyan.0 < 10, "the cyan under the stencil prints; {case}");
+            } else {
+                assert!(cyan.0 >= paper, "the stencil knocks the cyan out; {case}");
+            }
+        }
+    }
+}
+
 /// The PDF part `d` as read in points from pages of `k` points a unit (their `UserUnit`): its
 /// pages and art `k` times as large.
 fn in_points(mut d: Document, k: f64) -> Document {
