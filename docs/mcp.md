@@ -14564,13 +14564,16 @@ When another app's copy is on the clipboard but can't be read (a bitmap over the
 decoded, an app that never sends its data, a clipboard reader still busy with an earlier paste's read), Paste inserts
 nothing and records no undo step. The status-bar message depends on the failure reason, for example
 `Couldn't paste from the clipboard: what was copied could not be read` for an unreadable bitmap.
-When the picture's address is on the clipboard beside it, the address pastes as text if the picture read succeeds
-without a usable picture. A worker read or picture decode error is reported and does not paste the address as text.
-When another app copies something between the read of the address and the read of the picture, Paste inserts nothing
-and reports `Couldn't paste from the clipboard: the system clipboard changed. Try pasting again.` On macOS the
-pasteboard's change count shows the copy; elsewhere a change in the clipboard's text does. A change count that moves
-only while the picture is read, with the text unchanged (an app that supplies the picture only when it is asked for),
-still pastes the picture.
+When the clipboard offers a picture's address, Paste can use the address as text if it finds no usable bitmap
+or cannot read or convert the optional bitmap.
+If decoding the chosen picture fails, Paste reports the error and inserts nothing.
+Before replacing the address or markup with a usable picture, Paste checks for a clipboard change. If the check
+detects a change, Paste inserts nothing and reports `Couldn't paste from the clipboard: the system clipboard changed. Try pasting again.`
+Where a change counter is available, Paste checks it before and after requesting the picture. If the counter moves
+only during the picture read and the text still matches, Paste accepts the picture because the source may have
+supplied it on demand. When Paste relies on text comparison, it checks the text again after the bitmap transfer.
+Different or missing text can reveal a new copy. Identical text can hide one. If the text check fails, Paste can
+report a read error instead of a clipboard change.
 On the web Copy publishes SVG text, and Paste takes SVG text and the pictures and files a paste carries (a screenshot pastes as an embedded image). A `.ai`
 or `.ait` file that holds a PDF, copied in a file manager or carried by a paste, is loaded with `clipboard.importPdf
 {editingData: true}`, and its objects go into the active layer.

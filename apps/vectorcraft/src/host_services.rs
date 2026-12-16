@@ -858,7 +858,6 @@ pub(crate) fn services(window: Parent) -> Services {
         clipboard_read_later: Some(Box::new(clipboard::prepare_paste)),
         #[cfg(windows)]
         clipboard_written_sequence: Some(clipboard::written_sequence),
-        // The general pasteboard's change count. Without it, a paste reads the text again.
         #[cfg(target_os = "macos")]
         clipboard_changes: Some(Box::new(clipboard::change_count)),
         // Linux checks whether Paste has something to take on a background thread: an X11 clipboard
