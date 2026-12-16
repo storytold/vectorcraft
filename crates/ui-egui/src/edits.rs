@@ -225,6 +225,24 @@ pub(crate) fn apply_number_event(app: &mut VectorcraftApp, event: &EditEvent<Opt
     });
 }
 
+/// Whether `event` is a cancel whose gesture no longer owns the preview in progress. For one, it clears the gesture's
+/// preview records, and the caller leaves that preview running.
+pub(crate) fn discard_unowned_cancel<V>(app: &mut VectorcraftApp, event: &EditEvent<V>) -> bool {
+    let EditEvent::Cancel { id, .. } = event else { return false };
+    if owns_preview(app, event) {
+        return false;
+    }
+    app.edit_previews.remove(id);
+    app.settled_previews.remove(id);
+    true
+}
+
+/// Whether the gesture of `event` opened the preview in progress and still owns it.
+fn owns_preview<V>(app: &VectorcraftApp, event: &EditEvent<V>) -> bool {
+    let (EditEvent::Update { id, .. } | EditEvent::Commit { id, .. } | EditEvent::Cancel { id, .. }) = event else { return false };
+    app.edit_previews.get(id).is_some_and(|open| is_open(open, app))
+}
+
 /// Ends the preview that a gesture other than `id` opened and still owns, before gesture `id` begins or applies a value,
 /// or before a `Set` (`None`) applies, on either [`EditPath`]: that preview's value stays as its own undo step. A step
 /// arrow takes no focus, so a value typed in another field and not yet entered keeps its preview open when the arrow's
