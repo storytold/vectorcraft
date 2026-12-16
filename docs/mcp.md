@@ -16795,8 +16795,8 @@ paste after something else was copied, take the surrounding text's formatting.
 
 Point type the Type tool places with a click and leaves empty is discarded when editing ends: Escape, another tool,
 a click elsewhere, switching documents, or a command that takes the text out of the selection (`select.none`, a
-`select.set` of other objects). The steps since the click go with it (`text.discardEmpty {id}`), so the document and
-its undo history are as if the click never happened. Commands on the edited text (the Character panel's
+`select.set` of other objects). When the click and its text are the only change, `text.discardEmpty {id}`
+removes the creation and later undo steps and clears redo. Commands on the edited text (the Character panel's
 `text.setRangeStyle {id}`) keep it in editing. Area type dragged as a frame and type in or on a path keep their frame
 (Object → Path → Clean Up removes empty text).
 Pressing Escape while dragging out a new type frame cancels the drag and keeps the current text edit active.
@@ -21491,6 +21491,8 @@ Swatch choice lists the document's global and spot swatches.
 Window › SVG Source shows the active document as SVG. Edits to an object's `id`, `class`, or the `d` attribute of
 an ordinary path that shows its native geometry update the canvas after a brief pause. Saving applies a pending
 valid draft first. If the draft cannot be applied, the save warns that it used the last valid artwork.
+During Actions recording, if applying the draft leaves too little room to record the save, `document.save` returns
+a recording limit error and leaves the applied draft in the document.
 Closing a document with an unsaved draft prompts you first, and choosing Save keeps the document open if the draft cannot be applied.
 A save inside `command.batch` or `action.batch` omits a pending draft and gives no warning about it, so apply
 it with `document.editSvgSource` and then refresh the panel, or save outside the batch first. A selection change
@@ -21510,10 +21512,13 @@ a group. The marked path updates the geometry of the whole object. Use the canva
 effects such as Gaussian Blur, or when there is no marked path, such as artwork drawn only with conic-gradient
 wedges or images. The draft and the resulting SVG source can each be up to 1 MiB.
 Actions record the object edits and replay them on the original objects in their original open drawing.
-The same size limit applies during replay. During Global Edit, path changes can propagate to matching objects.
+The current and resulting SVG projections must each fit within 1 MiB during replay. Formatting added when rebuilding
+the draft does not count toward that limit. An Action reapplies the submitted path geometry and leaves the art
+unchanged if a resulting path differs from the recording at SVG Source's seven-decimal precision.
+During Global Edit, path changes can propagate to matching objects before pixel alignment.
 The command refuses a draft or Action if propagation would overwrite an explicit path edit. It allows coordinate
 differences of up to half a unit in the seventh decimal place. The command checks drafts before pixel alignment.
-For drafts and Actions, it checks outlines after pixel alignment and Objects on Path placement.
+For drafts and Actions, it checks outlines after geometry updates, including pixel alignment, Objects on Path placement, and connector routing.
 Independent path edits in matching groups can also be applied together.
 
 ### Smart Connectors

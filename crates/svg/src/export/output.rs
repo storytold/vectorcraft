@@ -260,6 +260,20 @@ impl Writer<'_> {
             .collect();
         // SVG Tiny 1.2 has `class` among its core attributes, so every profile writes them.
         if !classes.is_empty() {
+            if self.opts.styling == Styling::InternalCss {
+                let id_prefix = self.id_prefix;
+                self.user_class_prefixes.extend(classes.iter().flat_map(|class| class.split_ascii_whitespace()).filter_map(|class| {
+                    let (prefix, number) = class.rsplit_once('-')?;
+                    if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+                        return None;
+                    }
+                    let local = prefix.strip_prefix(id_prefix).or_else(|| {
+                        let (scope, local) = prefix.strip_prefix('u')?.split_once('-')?;
+                        (scope.len() == 10 && scope.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(local)
+                    })?;
+                    Some(local.to_owned())
+                }));
+            }
             out.push_str(&format!(" class=\"{}\"", xml_attr_escape(&classes.join(" "))));
         }
         let mut keys = HashSet::new();
@@ -389,9 +403,19 @@ impl Writer<'_> {
             Styling::StyleEntities => format!(" style=\"&st{};\"", self.class(css::declarations(props))),
             Styling::InternalCss => {
                 let i = self.class(css::declarations(props));
-                format!(" class=\"{}cls-{i}\"", self.id_prefix)
+                format!(" class=\"{}-{i}\"", super::CLASS_PREFIX_SLOT)
             }
         }
+    }
+
+    pub(super) fn class_prefix(&self) -> String {
+        let mut prefix = "cls".to_owned();
+        let mut suffix = 1;
+        while self.user_class_prefixes.contains(&prefix) {
+            prefix = format!("vc-{suffix}-cls");
+            suffix += 1;
+        }
+        format!("{}{prefix}", self.id_prefix)
     }
 
     /// The 1-based number of a distinct declaration block (a CSS class or a style entity).

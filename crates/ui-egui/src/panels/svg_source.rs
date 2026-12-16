@@ -616,6 +616,41 @@ mod tests {
     }
 
     #[test]
+    fn svg_source_save_retry_clears_only_its_previous_draft_warning() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width":120,"height":100})).unwrap();
+        app.run("path.create", json!({"d":"M10 10 L50 10"})).unwrap();
+        let dir = vectorcraft_testkit::TempDir::new("source-save-retry");
+        let template = dir.join("copy.vctemplate");
+        let bytes = json!({"pdfCompatible":false});
+        let to_template = json!({"path":template,"pdfCompatible":false});
+
+        for (retry, expected, before, after) in
+            [(&bytes, "", "L50 10", "L60 10"), (&to_template, "", "L60 10", "L70 10"), (&bytes, "Unrelated status", "L70 10", "L80 10")]
+        {
+            stage_draft_for_test(&mut app, |source| format!("{source}<unfinished"));
+            let omitted = app.run("document.save", bytes.clone()).unwrap();
+            assert!(omitted["path"].is_null());
+            assert!(app.ui.status.contains("SVG Source draft"));
+
+            stage_draft_for_test(&mut app, |source| source.replace(before, after));
+            if !expected.is_empty() {
+                app.status(expected);
+            }
+            let reply = app.run("document.save", retry.clone()).unwrap();
+            assert!(crate::io::notes_of(&reply).is_empty(), "{reply}");
+            assert_eq!(app.ui.status, expected);
+            assert!(app.run("document.svgSource", json!({})).unwrap()["source"].as_str().unwrap().contains(after));
+            if retry["path"].is_null() {
+                assert!(reply["path"].is_null());
+            } else {
+                assert_eq!(reply["format"], "template");
+                assert!(template.exists());
+            }
+        }
+    }
+
+    #[test]
     fn svg_source_background_save_warns_when_history_makes_a_draft_stale() {
         let mut session = Session::new();
         session.execute("file.new", &json!({"width": 120, "height": 100})).unwrap();

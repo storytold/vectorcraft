@@ -582,7 +582,10 @@ impl Session {
         let snapshot: Vec<_> = self
             .docs
             .iter()
-            .map(|d| (d.uid, d.doc.clone(), d.selection.clone(), d.interaction.clone(), (!in_run).then(|| d.history.clone())))
+            .map(|d| {
+                let history = (!in_run).then(|| d.history.clone());
+                (d.uid, d.doc.clone(), d.selection.clone(), d.interaction.clone(), history, d.svg_source_targets.clone())
+            })
             .collect();
         let active = self.active().map(|d| d.uid);
         let swatch_renames = self.swatch_renames.clone();
@@ -592,15 +595,14 @@ impl Session {
                 self.swatch_renames = swatch_renames;
                 self.depth = 0;
                 self.journal_note.clear();
-                for (uid, doc, selection, interaction, history) in snapshot {
+                for (uid, doc, selection, interaction, history, svg_source_targets) in snapshot {
                     // A document the command closed stays closed.
                     let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid) else { continue };
                     if !std::sync::Arc::ptr_eq(&st.doc, &doc) {
                         st.rollbacks += 1;
                     }
-                    let previous_next_id = st.doc.peek_next_id();
                     st.doc = doc;
-                    st.take_freed_svg_source_targets(previous_next_id);
+                    st.svg_source_targets = svg_source_targets;
                     st.selection = selection;
                     st.interaction = interaction;
                     st.effect_step = None;

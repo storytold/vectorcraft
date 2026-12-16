@@ -226,9 +226,14 @@ pub(super) fn prepass<'s>(
         }
     }
     if markers.contains("data-") || markers.contains("class") {
+        let generated = xml
+            .root_element()
+            .attribute(crate::export::GENERATED_CLASSES)
+            .and_then(|marker| marker.rsplit_once(':'))
+            .and_then(|(prefix, count)| count.parse::<usize>().ok().map(|count| (prefix, count)));
         for e in elements().filter(|e| OBJECT_ELEMENTS.contains(&e.tag_name().name())) {
             let data = user_data(e);
-            let classes = user_classes(e);
+            let classes = user_classes(e, generated);
             if !data.is_empty() || !classes.is_empty() {
                 found.data.insert(edits.id(svg, e), (data, classes));
             }
@@ -351,10 +356,19 @@ pub(super) type Extras = (Vec<(String, String)>, Vec<String>);
 const MAX_CLASSES: usize = 64;
 
 /// The CSS classes of element `e`, in order and without repeats. Classes our own export
-/// generated (`cls-1`, with or without a prefix) aren't kept: export makes them again. A class list
+/// generated are identified by the prefix and count recorded on the exported root. A class list
 /// is split on SVG's five ASCII whitespace characters only, so a no-break space stays inside a name.
-fn user_classes(e: XNode) -> Vec<String> {
-    let generated = |c: &str| c.rsplit_once("cls-").is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+fn user_classes(e: XNode, generated: Option<(&str, usize)>) -> Vec<String> {
+    let generated = |c: &str| {
+        generated.is_some_and(|(prefix, count)| {
+            c.rsplit_once('-').is_some_and(|(base, number)| {
+                base == prefix
+                    && number.as_bytes().first().is_some_and(|byte| matches!(*byte, b'1'..=b'9'))
+                    && number.bytes().all(|byte| byte.is_ascii_digit())
+                    && number.parse::<usize>().is_ok_and(|index| index <= count)
+            })
+        })
+    };
     let mut out: Vec<String> = Vec::new();
     for c in e.attribute("class").into_iter().flat_map(|v| v.split(['\u{20}', '\t', '\n', '\u{c}', '\r']).filter(|c| !c.is_empty())) {
         if out.len() < MAX_CLASSES && !generated(c) && !out.iter().any(|k| k == c) {

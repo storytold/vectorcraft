@@ -114,7 +114,7 @@ fn svg_source_direct_save_status_preserves_a_newer_message() {
     let before = app.ui.status_sets;
     app.status("Recording limit reached");
     let reply = serde_json::json!({"path":"drawing.vectorcraft","format":"vectorcraft","bytes":1});
-    app.report_command_reply_status("document.save", &Value::Null, &reply, before);
+    app.report_command_reply_status("document.save", &Value::Null, &reply, before, false);
     assert_eq!(app.ui.status, "Recording limit reached");
 }
 
@@ -124,12 +124,12 @@ fn svg_source_direct_save_status_shows_the_reply_warning() {
     let mut app = VectorcraftApp::new(Default::default(), Default::default());
     let mut reply = serde_json::json!({"path":"drawing.vectorcraft","format":"vectorcraft","bytes":1,"warning":"Preview warning"});
     let before = app.ui.status_sets;
-    app.report_command_reply_status("document.save", &Value::Null, &reply, before);
+    app.report_command_reply_status("document.save", &Value::Null, &reply, before, false);
     assert_eq!(app.ui.status, "Preview warning");
 
     reply["warnings"] = serde_json::json!(["Save warning"]);
     let before = app.ui.status_sets;
-    app.report_command_reply_status("document.save", &Value::Null, &reply, before);
+    app.report_command_reply_status("document.save", &Value::Null, &reply, before, false);
     assert_eq!(app.ui.status, "Preview warning; Save warning");
 }
 
@@ -513,8 +513,14 @@ impl VectorcraftApp {
             return Err(e);
         }
         let draft_note = if id == "document.save" {
-            panels::svg_source::flush_for_save(self, |session| fileio::save_plan(session, fileio::SaveMode::Save, &params)?.validate(session))
-                .map_err(|error| error.to_string())?
+            let note =
+                panels::svg_source::flush_for_save(self, |session| fileio::save_plan(session, fileio::SaveMode::Save, &params)?.validate(session))
+                    .map_err(|error| error.to_string())?;
+            if !for_download && let Err(e) = panels::actions::before_recorded_command(self, id, &params) {
+                self.set_command_error(id, &e);
+                return Err(e);
+            }
+            note
         } else {
             None
         };
@@ -522,6 +528,7 @@ impl VectorcraftApp {
         let plugins_before = dialogs::plugin::before_command();
         let status_sets = self.ui.status_sets;
         let mut r = self.execute_engine_command(id, &params, for_download);
+        let omitted_draft = draft_note.is_some();
         if let (Some(note), Ok(reply)) = (draft_note, &mut r) {
             io::prepend_save_note(reply, note);
         }
@@ -583,7 +590,7 @@ impl VectorcraftApp {
                 // A command's warning (Rasterize's when an image couldn't be decoded) shows in the
                 // status bar, as a tool preview's does. Batches and panel events return their
                 // commands' warnings in the step results; show the first when the reply has none.
-                self.report_command_reply_status(id, &params, v, status_sets);
+                self.report_command_reply_status(id, &params, v, status_sets, omitted_draft);
             }
         }
         // The message the Copy or Cut leaves is the one its clipboard formats' notes may replace.
@@ -593,10 +600,10 @@ impl VectorcraftApp {
         r
     }
 
-    fn report_command_reply_status(&mut self, id: &str, params: &Value, reply: &Value, status_sets: u64) {
-        if id == "document.save"
+    fn report_command_reply_status(&mut self, id: &str, params: &Value, reply: &Value, status_sets: u64, omitted_draft: bool) {
+        let saved = id == "document.save" && reply["bytes"].is_u64();
+        if saved
             && reply["format"] != "template"
-            && reply["bytes"].is_u64()
             && let Some(path) = reply["path"].as_str().filter(|path| !path.is_empty())
         {
             // A recording can report its own status while the save is completing.
@@ -606,11 +613,18 @@ impl VectorcraftApp {
             // The command warning also reports a singular warning alongside the save's notes.
             if !reply["warning"].is_string() {
                 io::report_saved(self, path, reply);
+                self.ui.svg_source_save_warning = omitted_draft.then(|| (self.ui.status.clone(), self.ui.status_sets));
                 return;
             }
         }
         if let Some((warnings, source_id)) = command_status_warning(id, params, reply) {
             self.set_command_warning(id, source_id, &warnings);
+            if saved {
+                self.ui.svg_source_save_warning = omitted_draft.then(|| (self.ui.status.clone(), self.ui.status_sets));
+            }
+        } else if saved {
+            let left = self.ui.svg_source_save_warning.take();
+            io::clear_notes_left(self, left);
         }
     }
 

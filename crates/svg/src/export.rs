@@ -153,6 +153,7 @@ fn write(
         defs: String::new(),
         classes: Vec::new(),
         class_ids: HashMap::new(),
+        user_class_prefixes: HashSet::new(),
         used_ids: HashSet::new(),
         next_suffix: HashMap::new(),
         next_fresh: HashMap::new(),
@@ -213,6 +214,11 @@ fn write(
 
     // Include Variable Data, once the body has written the bound objects' ids.
     let variables = w.variable_sets();
+    let class_prefix = (opts.styling == Styling::InternalCss && !w.classes.is_empty()).then(|| w.class_prefix());
+    if let Some(prefix) = &class_prefix {
+        w.defs = w.defs.replace(CLASS_PREFIX_SLOT, prefix);
+        w.body = w.body.replace(CLASS_PREFIX_SLOT, prefix);
+    }
     // XML names cannot use character references. Preserve names that Latin-1 cannot encode.
     let encoding = if opts.encoding == Encoding::Latin1 && w.non_latin1_names {
         w.note_setting("Unicode data attribute names require UTF-8; SVG was written in UTF-8");
@@ -240,6 +246,9 @@ fn write(
     let nonzero = |v: f64, s: String| if v > 0.0 && s == "0" { physical_num(v) } else { s };
     let (ww, hh) = (nonzero(rect.width(), w.num(rect.width())), nonzero(rect.height(), w.num(rect.height())));
     let mut root = svg.root().attr("xmlns:xlink", "http://www.w3.org/1999/xlink");
+    if let Some(prefix) = &class_prefix {
+        root = root.attr(GENERATED_CLASSES, format_args!("{prefix}:{}", w.classes.len()));
+    }
     for (ns, prefix) in &w.foreign_ns {
         root = root.attr(&format!("xmlns:{prefix}"), ns);
     }
@@ -265,15 +274,15 @@ fn write(
     root.attr("viewBox", format_args!("{x} {y} {ww} {hh}")).open();
     let mut out = svg.as_str().to_string();
     out.push_str(nl);
-    let css = opts.styling == Styling::InternalCss && !w.classes.is_empty();
     let fonts = w.font_faces();
-    if !w.defs.is_empty() || css || !fonts.is_empty() {
+    if !w.defs.is_empty() || class_prefix.is_some() || !fonts.is_empty() {
         out.push_str(&w.indent(1));
         out.push_str(&format!("<defs>{nl}"));
-        if css || !fonts.is_empty() {
+        if class_prefix.is_some() || !fonts.is_empty() {
             out.push_str(&w.indent(2));
             out.push_str("<style>");
-            let classes = w.classes.iter().enumerate().filter(|_| css).map(|(i, c)| format!(".{id_prefix}cls-{}{{{c}}}", i + 1));
+            let classes =
+                class_prefix.iter().flat_map(|prefix| w.classes.iter().enumerate().map(move |(i, c)| format!(".{prefix}-{}{{{c}}}", i + 1)));
             for rule in classes.chain(fonts) {
                 out.push_str(&format!("{nl}{}{}", w.indent(3), xml_escape(&rule)));
             }
@@ -335,6 +344,9 @@ type ColorizedKey = (String, u32, u32, Option<[u8; 3]>, bool, Option<[u32; 5]>);
 type SharedImageLink = (String, Option<String>, BTreeMap<String, String>);
 type SharedImageKey = (String, u32, u32, Option<SharedImageLink>);
 
+pub(crate) const GENERATED_CLASSES: &str = "data-vc-generated-classes";
+const CLASS_PREFIX_SLOT: &str = "\0vc-css-class\0";
+
 struct Writer<'a> {
     doc: &'a Document,
     opts: &'a ExportOptions,
@@ -348,6 +360,7 @@ struct Writer<'a> {
     classes: Vec<String>,
     /// 1-based class/entity number by declaration; avoids a linear scan for each style.
     class_ids: HashMap<String, usize>,
+    user_class_prefixes: HashSet<String>,
     used_ids: HashSet<String>,
     /// The next suffix to try for a base name, so a repeated name doesn't probe the ones taken again.
     next_suffix: HashMap<String, usize>,

@@ -74,6 +74,8 @@ pub struct SourcePatch {
     attribute: SourceAttribute,
     before: Option<String>,
     after: Option<String>,
+    #[serde(default, rename = "submittedPath", skip_serializing_if = "Option::is_none")]
+    submitted_path: Option<String>,
 }
 
 impl SourcePatch {
@@ -82,10 +84,23 @@ impl SourcePatch {
         (self.attribute == SourceAttribute::D).then_some(self.node)
     }
 
+    fn committed_path(&self, doc: &NativeDocument) -> Option<String> {
+        let path = doc.node(self.path_target()?)?.path_data()?;
+        Some(crate::export::source_path_data(path))
+    }
+
+    /// Check that a recorded path still has its committed geometry at SVG Source precision.
+    pub fn matches_committed_path(&self, doc: &NativeDocument) -> bool {
+        self.path_target().is_none() || self.committed_path(doc).is_some_and(|path| Some(path) == self.after)
+    }
+
     /// Use the native geometry after the engine's edit processing, including pixel alignment.
     pub fn capture_committed_path(&mut self, doc: &NativeDocument) {
-        if let Some(path) = self.path_target().and_then(|node| doc.node(node)).and_then(vectorcraft_doc::Node::path_data) {
-            self.after = Some(crate::export::source_path_data(path));
+        if let Some(path) = self.committed_path(doc) {
+            self.after = Some(path);
+            if self.submitted_path == self.after {
+                self.submitted_path = None;
+            }
         }
     }
 }
@@ -117,6 +132,10 @@ fn parse(text: &str) -> Result<Document<'_>, String> {
     if text.len() > MAX_BYTES {
         return Err("SVG Source is limited to 1 MiB".into());
     }
+    parse_xml(text)
+}
+
+fn parse_xml(text: &str) -> Result<Document<'_>, String> {
     let options = ParsingOptions { allow_dtd: false, nodes_limit: 60_000, ..Default::default() };
     let xml = Document::parse_with_options(text, options).map_err(|e| e.to_string())?;
     let name = xml.root_element().tag_name();
@@ -137,8 +156,29 @@ fn path_owner(node: Node<'_, '_>) -> Option<NodeId> {
     node.ancestors().find_map(key)
 }
 
-fn payload_text<'a>(node: Node<'a, '_>, include_space: bool) -> impl Iterator<Item = &'a str> {
-    node.children().filter(|n| n.is_text()).filter_map(|n| n.text()).filter(move |t| include_space || !t.trim().is_empty())
+fn payload_text(node: Node<'_, '_>, include_space: bool) -> Vec<(usize, String)> {
+    let mut runs: Vec<(usize, String)> = Vec::new();
+    let mut position = 0;
+    let mut continues_run = false;
+    for child in node.children() {
+        if child.is_element() {
+            position += 1;
+            continues_run = false;
+        } else if child.is_pi() {
+            continues_run = false;
+        } else if child.is_text()
+            && let Some(text) = child.text()
+        {
+            if let Some((_, run)) = runs.last_mut().filter(|_| continues_run) {
+                run.push_str(text);
+            } else {
+                runs.push((position, text.to_owned()));
+            }
+            continues_run = true;
+        }
+    }
+    runs.retain(|(_, text)| include_space || !text.trim().is_empty());
+    runs
 }
 
 fn other_attrs<'a, 'input>(node: Node<'a, 'input>, identity: bool, path: bool) -> BTreeMap<(Option<&'a str>, &'a str), &'a str> {
@@ -183,8 +223,17 @@ pub fn changes(original: &str, draft: &str) -> Result<Vec<SourceEdit>, String> {
 
 /// Validates changes and retains the draft's projected IDs after an intentional ID edit.
 pub fn changes_with_ids(original: &str, draft: &str) -> Result<SourceChanges, String> {
-    let old = parse(original)?;
-    let new = parse(draft)?;
+    compare_draft(parse(original)?, parse(draft)?, draft)
+}
+
+/// Validate a replay using the bounds on its projection and recorded attributes.
+pub fn replay_changes(source: &str, patches: &[SourcePatch]) -> Result<SourceChanges, String> {
+    let draft = replay_draft(source, patches)?;
+    // The reconstructed XML includes projection whitespace that the original draft could omit.
+    compare_draft(parse(source)?, parse_xml(&draft)?, &draft)
+}
+
+fn compare_draft(old: Document<'_>, new: Document<'_>, draft: &str) -> Result<SourceChanges, String> {
     if draft.contains("<?xml-stylesheet") && new.descendants().any(|node| node.pi().is_some_and(|pi| pi.target == "xml-stylesheet")) {
         return Err("SVG Source cannot apply stylesheet processing instructions".into());
     }
@@ -215,7 +264,7 @@ pub fn changes_with_ids(original: &str, draft: &str) -> Result<SourceChanges, St
         if a.tag_name() != b.tag_name()
             || parent.map(|(id, _)| id) != b.parent_element().map(|parent| parent.id())
             || a.attribute(KEY) != b.attribute(KEY)
-            || !payload_text(a, include_space).eq(payload_text(b, include_space))
+            || payload_text(a, include_space) != payload_text(b, include_space)
             || other_attrs(a, edit_key.is_some(), path_key.is_some()) != other_attrs(b, edit_key.is_some(), path_key.is_some())
         {
             return Err("SVG Source can edit the ID, classes, and path data on existing objects".into());
@@ -267,7 +316,8 @@ pub fn changes_with_ids(original: &str, draft: &str) -> Result<SourceChanges, St
                         SourceAttribute::Class => class.as_ref().filter(|classes| !classes.is_empty()).map(|classes| classes.join(" ")),
                         SourceAttribute::D => path.as_ref().map(|edit| crate::export::source_path_data(&edit.path)),
                     };
-                    patches.push(SourcePatch { node, attribute, before: a.attribute(attribute.name()).map(str::to_owned), after });
+                    let submitted_path = if attribute == SourceAttribute::D { different("d").map(str::to_owned) } else { None };
+                    patches.push(SourcePatch { node, attribute, before: a.attribute(attribute.name()).map(str::to_owned), after, submitted_path });
                 }
             }
             let index = *indices.entry(node).or_insert(changes.len());
@@ -300,8 +350,12 @@ pub fn changes_with_ids(original: &str, draft: &str) -> Result<SourceChanges, St
 /// The normal source validator still checks the result before the native document is changed.
 pub fn replay_draft(source: &str, patches: &[SourcePatch]) -> Result<String, String> {
     let bytes = patches.iter().flat_map(|patch| [patch.before.as_deref(), patch.after.as_deref()]).flatten().map(str::len).sum::<usize>();
-    if patches.len() > 60_000 || bytes > 2 * MAX_BYTES {
+    let submitted_bytes = patches.iter().filter_map(|patch| patch.submitted_path.as_deref()).map(str::len).sum::<usize>();
+    if patches.len() > 60_000 || bytes > 2 * MAX_BYTES || submitted_bytes > MAX_BYTES {
         return Err("The recorded SVG Source edit is too large".into());
+    }
+    if patches.iter().any(|patch| patch.attribute != SourceAttribute::D && patch.submitted_path.is_some()) {
+        return Err("Only SVG Source path edits can have submitted path data".into());
     }
     let pending: HashMap<_, _> = patches.iter().map(|patch| ((patch.node, patch.attribute), patch)).collect();
     if pending.len() != patches.len() {
@@ -336,7 +390,7 @@ pub fn replay_draft(source: &str, patches: &[SourcePatch]) -> Result<String, Str
                     insertion..insertion
                 }
             };
-            let replacement = patch.after.as_ref().map_or_else(String::new, |value| {
+            let replacement = patch.submitted_path.as_ref().or(patch.after.as_ref()).map_or_else(String::new, |value| {
                 let space = if current.is_none() { " " } else { "" };
                 format!("{space}{name}=\"{}\"", craft_xml::esc_attr(value))
             });
@@ -503,6 +557,24 @@ mod tests {
     }
 
     #[test]
+    fn svg_source_replays_a_path_edit_that_used_space_from_indentation() {
+        let indent = MAX_BYTES - SOURCE.len() - 1;
+        let original = SOURCE.replace("<path", &format!("\n{}<path", " ".repeat(indent)));
+        let requested = format!("L20{}10.123456789", " ".repeat(256));
+        let growth = requested.len() - "L10 10".len();
+        let draft = SOURCE.replace("<path", &format!("\n{}<path", " ".repeat(indent - growth))).replace("L10 10", &requested);
+        let changes = changes_with_ids(&original, &draft).unwrap();
+        let untrimmed = original.replace("L10 10", &requested);
+        assert!(untrimmed.len() > MAX_BYTES);
+        assert!(changes_with_ids(&original, &untrimmed).is_err());
+
+        let replay = replay_changes(&original, &changes.patches).unwrap();
+        let [edit] = replay.edits.as_slice() else { panic!("expected one path edit") };
+        let path = &edit.path.as_ref().unwrap().path;
+        assert_eq!(path.subpaths[0].anchors[1].p, Point::new(20.0, 10.123456789));
+    }
+
+    #[test]
     fn svg_source_refuses_classes_that_export_would_discard() {
         let rejected = SOURCE.replace("id=\"mark\"", "id=\"mark\" class=\"a&#x7f;b\"");
         assert!(changes(SOURCE, &rejected).is_err());
@@ -558,6 +630,20 @@ mod tests {
         assert!(changes(original, &formatted).unwrap().is_empty());
         assert!(changes(original, &formatted.replace("> a<", ">a<")).is_err());
         assert!(changes(original, &formatted.replace("<g>", "<g/>").replace("</g>", "")).is_err());
+    }
+
+    #[test]
+    fn svg_source_ignores_comments_inside_text_runs() {
+        let original = r#"<svg xmlns="http://www.w3.org/2000/svg"><text>ab<tspan>cd</tspan>ef</text></svg>"#;
+        let commented = original.replace(">ab<", ">a<!-- note -->b<").replace(">cd<", ">c<!-- note -->d<");
+        assert_eq!(changes(original, &commented).unwrap().len(), 0);
+        let changed = commented.replace("-->d", "-->x");
+        assert!(changes(original, &changed).is_err_and(|error| error.contains("can edit the ID, classes, and path data")));
+        let reordered = original.replace("ab<tspan>cd</tspan>ef", "a<tspan>cd</tspan>bef");
+        assert!(changes(original, &reordered).is_err_and(|error| error.contains("can edit the ID, classes, and path data")));
+        let moved = original.replace("ab<tspan>cd</tspan>ef", "<tspan>cd</tspan>ab<g/>ef");
+        let original = original.replace("</tspan>ef", "</tspan><g/>ef");
+        assert!(changes(&original, &moved).is_err_and(|error| error.contains("can edit the ID, classes, and path data")));
     }
 
     #[test]
