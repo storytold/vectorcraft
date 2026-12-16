@@ -729,7 +729,7 @@ fn undo_group_end(s: &mut Session, p: &Value) -> Result<Value> {
 pub(crate) fn settle_interaction(s: &mut Session) -> Result<()> {
     s.put_back_interaction();
     let typing = typing_in_progress(s);
-    match s.unapplied_interaction_preview().filter(|_| !s.previewing) {
+    match (!s.previewing).then(|| s.interaction_preview_for_commit()).flatten() {
         Some((cmd, p)) => match s.preview(&cmd, &p) {
             Ok(v) => {
                 if let Some(w) = v.get("warning").and_then(Value::as_str) {
@@ -1042,7 +1042,7 @@ fn new_document_from_state(s: &mut Session, p: &Value) -> Result<Value> {
 /// `selection` for an undo (redo) step, sharing that of `like`, the step beside it, when the same.
 fn shared_selection(selection: vectorcraft_doc::Selection, like: Option<&crate::HistoryEntry>) -> Arc<vectorcraft_doc::Selection> {
     match like {
-        Some(l) if *l.selection == selection => l.selection.clone(),
+        Some(l) if *l.selection == selection && l.selection.pen_endpoint.0 == selection.pen_endpoint.0 => l.selection.clone(),
         _ => Arc::new(selection),
     }
 }

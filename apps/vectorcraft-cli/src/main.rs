@@ -255,7 +255,8 @@ fn main() -> ExitCode {
         args.remove(0);
         vectorcraft_engine::cmd::plugin::start_in_safe_mode();
     }
-    let r = match args.first().map(String::as_str) {
+    let subcommand = args.first().map(String::as_str);
+    let r = match subcommand {
         // `commands` and `info` take no options, so `--help` or `-h` anywhere after them prints the
         // usage. The other subcommands check for it themselves.
         Some("commands" | "info") if help_requested(&args[1..], &[]) => help(),
@@ -274,6 +275,11 @@ fn main() -> ExitCode {
         }
         Some(other) => Err(format!("unknown subcommand `{other}`\n\n{}", usage())),
     };
+    if subcommand != Some("mcp") {
+        for warning in vectorcraft_text::font_folder_warnings() {
+            let _ = writeln!(std::io::stderr(), "vectorcraft-cli: warning: {warning}");
+        }
+    }
     match r {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

@@ -79,7 +79,7 @@ the window serves that channel for the whole run instead, and the page says so.
 
 Effect ids from `effect.list` / `apply_effect` / `vectorcraft://effect/{id}` (for example `warp.arc`, `blur.gaussian`, `threeD.revolve`, `adjust.hueSaturation`, `addon.path.dashes`, `addon.color.halftone`) are not command ids. Apply one with `effect.apply` or the `apply_effect` tool; do not pass an effect id to `command_run`. Path Effects keep the `addon.path.*` effect ids; the Path Tools add-on's *commands* are `addon.pathtools.*`.
 
-A release `vectorcraft-cli` on `PATH` can lag the checkout. Prefer `cargo install --path apps/vectorcraft-cli --locked` and put `$CARGO_HOME/bin` first in the MCP client's environment, or set the client's `command` to that binary's absolute path (#6460).
+A release `vectorcraft-cli` on `PATH` can lag the checkout. Prefer `VECTORCRAFT_EMBED_FONTS=1 cargo install --path apps/vectorcraft-cli --locked` (see [From a checkout](#from-a-checkout)) and put `$CARGO_HOME/bin` first in the MCP client's environment, or set the client's `command` to that binary's absolute path (#6460).
 
 ## Create a font from artboards
 
@@ -171,12 +171,32 @@ filled area after rounding to font units.
 Open **Glyph coverage** to search by character or Unicode code point and
 go to its artboard. Enter a set of required characters or leave the field
 empty to check the sample text. When glyphs are mapped by artboard name,
-select a missing character to add and open its artboard. Coverage checks
-artboard mappings, including blank glyphs.
+select a missing character to add and open its artboard. To switch from a
+character sequence, first rename each glyph artboard to its corresponding
+character or Unicode code, such as `U+0041`. Then clear the sequence and
+click **Save Settings**. Coverage checks artboard mappings, including blank glyphs.
 
 `document.fontCoverage` accepts `characters` and an optional `sequence`.
 It returns mapped glyphs with their artboard indices and lists missing
-and unsupported characters separately.
+and unsupported characters separately. Pass a single missing `character` to
+`document.addGlyphArtboard` when mapping by artboard name. To switch from a
+saved sequence, use `artboard.rename` to name each glyph artboard for its
+corresponding character, then call `document.setFontSettings` with an empty
+sequence and all other saved settings, since omitted settings are cleared.
+The reply from `document.addGlyphArtboard` contains
+the new artboard's zero-based `index`. The command reports an error if no
+placement fits or the document already maps 65,000 glyphs. The limit counts
+mapped glyphs only. The optional boolean `autoSpace` uses the saved font setting
+when omitted and defaults to `false` without one. When `autoSpace` is false,
+the copied size must give an advance from 1 to 16,000 units. Resize the source
+glyph artboard or turn on **Fit margins to visible outlines** to copy a size
+outside that range. Both Create Font and the command look around the existing
+layout before sweeping the full canvas.
+Placement avoids other artboards and the geometry, assignment centers, and
+visual bounds, including strokes, of artwork eligible for glyph assignment
+during font export, including sources that would cause an export error.
+Placement also avoids the painted bounds of visible groups and layers with
+effects that extend their bounds.
 
 Open **Edit kerning pairs** to adjust a pair from the sample or from the
 existing kerning list. Use **Apply kerning to groups** to set an adjustment
@@ -189,6 +209,23 @@ settings without writing a file. Use **PNG Proof** to save the same sample
 as the preview. Enter multiple lines to make a proof sheet with up to
 20 lines of up to 80 characters each. Text that runs past the right edge
 of a line is clipped.
+
+Open **Spacing proof** to see the shaped glyphs in visual order beside the
+sample preview. Each table row shows the glyph's draw origin, advance before
+and after shaping, and left and right bearings in font units. Monochrome
+glyphs use TrueType metrics, including off-curve points, so their bearings
+can differ from the fitted visible margins. Color glyphs use the combined
+visible layer bounds. **Before** shows an adjustment applied between
+shaping runs. For a ligature or mark,
+**Text** shows the part of the sample associated with that glyph.
+**Save spacing CSV** writes the table. Automation can set `format` to
+`csv` in `document.exportFont` and supply the same optional sample text.
+CSV proofs accept up to 20 lines and reject any line with more than 80 characters.
+An explicit empty CSV sample writes the column headers without glyph rows.
+The CSV uses UTF-8 and includes the original Unicode code points for each
+sample cluster. Text fields that resemble spreadsheet formulas have a
+leading apostrophe. When the fill of a color layer cannot be resolved,
+the table marks its estimated bearings with a tilde and the CSV marks the row.
 
 ### Import font outlines
 
@@ -412,10 +449,22 @@ claude mcp add vectorcraft-headless -- /absolute/path/to/vectorcraft-cli mcp --a
 From the repository root, with Rust 1.100+ and the platform's source-build prerequisites installed:
 
 ```sh
-cargo install --path apps/vectorcraft-cli --locked
+VECTORCRAFT_EMBED_FONTS=1 cargo install --path apps/vectorcraft-cli --locked
 ```
 
-The CLI's absolute path is then `$CARGO_HOME/bin/vectorcraft-cli` (`~/.cargo/bin/vectorcraft-cli` when
+On Windows, in PowerShell:
+
+```powershell
+$env:VECTORCRAFT_EMBED_FONTS = '1'
+cargo install --path apps/vectorcraft-cli --locked
+Remove-Item Env:VECTORCRAFT_EMBED_FONTS
+```
+
+In Command Prompt, run `set VECTORCRAFT_EMBED_FONTS=1`, the same `cargo install` command, and then
+`set VECTORCRAFT_EMBED_FONTS=`. A release packaged in the same shell needs the variable unset.
+
+`VECTORCRAFT_EMBED_FONTS=1` compiles the fonts into the CLI. Without it, the installed CLI reads them
+from the checkout's build folder and loses them when that folder is cleaned. The CLI's absolute path is then `$CARGO_HOME/bin/vectorcraft-cli` (`~/.cargo/bin/vectorcraft-cli` when
 `CARGO_HOME` is unset, `%USERPROFILE%\.cargo\bin\vectorcraft-cli.exe` on Windows), or the `bin` directory of
 `--root`, `CARGO_INSTALL_ROOT` or Cargo's `install.root` when you set one. Write it out in full in the client's
 configuration, not as `~` or `$HOME`. Cargo installs a binary, not a symlink into `target/`, so it survives
@@ -6373,6 +6422,8 @@ selected group or compound path the same way, so the anchors given leave the sel
 `openGroups: false` leaves the group selected. `select.magicWand` with mode `subtract` also takes matching objects out
 of a selected group. A path inside a live object such as an envelope, a blend, an Objects on Path group, or a Live Paint
 group leaves that object selected.
+With mode `replace`, `select.anchorsMany` selects exactly the listed anchors that exist on each listed, already selected path.
+It deselects a listed path if none of its listed anchors exist and leaves unselected paths alone.
 Every id must be a non-negative integer naming an existing object.
 A malformed or unknown id is an error naming that value; the entire selection is left unchanged.
 All four commands return `{count, ids}` for the resulting selection, in selection order.
@@ -10370,7 +10421,7 @@ and `layerRows`, the rows highlighted in the panel.
 These Layers panel commands refuse a string, a number or another value that is not true or false with
 `` `copy` must be true or false ``, naming the key, and leave the document, the selection, the highlighted rows and
 the undo history as they were: `top` in `layer.new` and `layer.newSublayer`, `add` in `layer.selectAll` and
-`layer.target`, `copy` in `layer.move`, `on` in `layer.template` and `layer.pasteRemembersLayers`, and `build` in
+`layer.target`, `preserveSelection` in `layer.target`, `copy` in `layer.move`, `on` in `layer.template` and `layer.pasteRemembersLayers`, and `build` in
 `layer.releaseToLayers`. An explicit null is refused; omit the key to keep its default.
 
 ```json
@@ -10387,6 +10438,9 @@ the undo history as they were: `top` in `layer.new` and `layer.newSublayer`, `ad
 the target, so `appearance.*`, `effect.*`, `transparency.*` and the opacity-mask commands without `ids` act on the
 layer (its opacity, its own fills and effects, an opacity mask on the whole layer); a group or object is simply
 selected. `document.inspect` reports it as `target`, and any other selection change ends it.
+`layer.target {id, preserveSelection: true}` targets a single layer and keeps the current object and point picks.
+It ends editing of a selected symbol part, Objects on Path member or type path.
+Use it with a layer ID and leave `add` off.
 `appearance.transfer {source, target, copy?}` is dragging a target circle onto another: the target gets the source's
 fills, strokes, effects and transparency, and the source is cleared unless `copy` (Alt-drag). Dropping a circle on the
 panel's trash is `appearance.reduceToBasic {ids: [id]}` (Reduce to Basic Appearance; nothing is deleted). Masked objects' names have a dashed underline; while an opacity mask
@@ -11620,10 +11674,12 @@ it touches and, with Measurement Labels on, its radius by the pointer, followed 
 radius. A click draws the circle, and a press dragged 2 screen points or more, or canceled with Escape, draws nothing;
 Shift held at the press puts the circle on the other side of the path. On a straight segment, at a cusp, at a corner
 anchor, or where the circle would reach past the canvas, the pointer shows "Straight segment", "Cusp", "Corner" or
-"Circle too large", and a click draws nothing. The pointer passes over the circles the tool drew until Deselect or a
-selection made outside the tool leaves none of them selected, another tool is chosen, another document becomes
-active, or an edit, Undo or Redo is made outside the tool. Selecting one of them again does not put it back out of
-reach.
+"Circle too large", and a click draws nothing. The pointer passes over the circles the tool drew until Deselect, a
+change to the selected objects that leaves none of those circles selected, a switch to another tool or document, or
+an edit, Undo or Redo outside the tool. With Select Newly Drawn Objects off, the pointer skips the circles while the
+same objects stay selected. Deselect makes them reachable even when the selection is already empty or the Curvature
+Circle tool has temporarily handed the gesture to Selection. This includes a Cmd-click (Ctrl-click on Windows and Linux)
+on blank canvas. In a preview, Deselect takes effect when the preview commits. Selecting a circle again leaves it reachable.
 
 Curvature Circle Tool Options (`tool.options {tool: "curvatureCircle"}`, or a double-click on the tool, dialog
 `curvatureCircleOptions`) sets the tool's options, which `tool.setOption {tool: "curvatureCircle", values}` also sets
@@ -12972,6 +13028,46 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   there, by its fill, stroke, path or bounds (a symbol instance, for example,
   is hit anywhere in its bounds), the topmost such path first, except in Outline view and on a layer whose Preview is
   off; guides and clipping paths are still picked by their path only (#9175).
+- `selectNewlyDrawnObjects` (on by default): when off, Rectangle, Rounded Rectangle, Ellipse, Polygon, Star, Line
+  Segment, Arc, Three-Point Arc, Spiral, Rectangular Grid, Polar Grid, Flare, Pencil, Paintbrush, Blob Brush, Smart
+  Connector, Circle Tool, Tangent Circle Tool and Curvature Circle Tool gestures keep the prior selection. This also
+  applies to their drawing dialogs, the Ellipse tool's three Shift-clicks and the shapes the Shaper recognizes. The
+  Pen and Curvature tools keep the path selected while drawing so the next click continues it. They restore the prior
+  selection when the path is finished (Escape, Enter, closing it, choosing another tool, or, with the Pen, joining
+  it to another path). A path they continue stays selected. The type tools keep new type selected while typing and
+  restore the prior selection when editing ends. If the selection is changed while the path is drawn or the type is
+  edited (another object, an anchor other than the last one the Pen placed, a segment, a type path, a guide or a
+  Layers panel target is picked), the prior selection is not restored. The Type tool's `stopEditing` option ends editing and
+  leaves the current selection in place. Quick Pen, Smart Pen, Parametric Shape, 3D Box and the graph tools still
+  select what they draw.
+  `shape.rectangle` (including rounded rectangles), `shape.ellipse`, `shape.polygon`, `shape.star`, `shape.line`,
+  `shape.arc`, `shape.threePointArc`, `shape.spiral`, `shape.rectangularGrid`, `shape.polarGrid`, `shape.flare`,
+  `path.freehand`, `brush.freehand`, `connector.create`, `shape.circleThroughPoints` and `shape.curvatureCircle` select
+  their new object by default. For `path.blob`, `keepSelected` controls whether the command selects its result (default
+  `false`), and `select: false` keeps a previously selected blob selected if the stroke merges into it and keeps its ID.
+  Pass `select: false` to restore the prior selection in the same undo step, with the current layer as the
+  command left it. Objects the command removed (blobs it merged) leave that selection, and a path whose anchors the
+  command changed comes back selected whole. An invalid `select` value returns an error and leaves the artwork
+  unchanged. `shape.drawTrail` restores the opening selection after the whole trail is drawn. For a new batch call,
+  parameter preflight checks the trail's shape steps before the first batch step runs.
+  If a paint or transform command leaves the preview selection alone, releasing the drag keeps that edit
+  and restores eligible prior picks in the same undo step. Hidden or locked art stays out of the selection.
+  Playback restores surviving picks using the document's current visibility and locks, including the exemption
+  for newly drawn art still selected on a locked artboard. If none of the opening picks survive, the drawing
+  stays unselected. Playback restores recorded anchor picks by index, including picks on an object targeted in the
+  Layers panel, and leaves additional anchors unselected.
+  If a recorded segment has different endpoint indices or its subpath has a different anchor count, playback
+  deselects that path, including its other anchor picks. A recorded point pick on an object that is no longer
+  a path leaves that object unselected.
+  A text frame that no longer has an eligible type path does not block restoration of the other frames.
+  When no recorded object or frame is eligible, the restoration before a document switch leaves the selection unchanged.
+  Automatic reselection keeps the current layer and Layers row highlights. An explicit replacement selection on the
+  preview stays selected when the drag ends, even if the command picked the same artwork. An explicit change to the
+  new-art paints made during the preview survives automatic reselection on release and in Actions panel and
+  script playback.
+  When a document switch finishes a drawing or text edit, the recording saves the restored selection before
+  the switch, including any Layers target. Playback skips a restoration step whose targets are unavailable and
+  continues with the switch.
 - `highlightSimilarObjects` (on by default): while one object is selected with the Selection tool and Global Edit is
   off, the canvas outlines the other objects `select.globalEdit` would take (see Global Edit). Off, those objects are
   outlined only while Global Edit is on; `select.globalEditOptions` still counts them.
@@ -18992,8 +19088,13 @@ stops when every such shape matches the fonts it has read. It leaves out files l
 faces past 2 GiB read or 500,000 glyphs drawn in all. A file is read for the search and then released; a font whose
 glyphs match a shape, or complete the glyphs of a split compound path with the fonts found before it, is loaded from
 what the search read, without the family's other files. A font whose file now has another size or modification
-time than when the search read it is not loaded and is not found; the next search reads the file as it is now. The
-fonts found are then matched with every selected shape, the shapes that matched already included, as the first 96 fonts are. A plain
+time than when the search read it is not loaded and is not found; the next search reads the file as it is now. Retype
+loads the fonts that match a split compound path together. If any of their files changed after the search read them,
+or if another font of the same family, style and version as one of the earlier fonts loaded after that font was read,
+none of the fonts in that group loads. When Retype checks the font that completes the match, it uses the glyphs of any
+already loaded font of the same family, style and version to match the shape again. If the shape still matches, Retype
+can load the earlier fonts with it. The fonts found are then matched with every selected shape, the shapes that matched
+already included, as the first 96 fonts are. A plain
 shape (one contour of up to four straight edges, such as a rectangle or a hyphen) does not start the search, and
 matches only a font the other shapes found. With `installed: false` the installed fonts are not read; `installed` true, omitted or null reads them,
 and any other value is an error. The result's `installed` is `{read, skipped}`: the installed faces compared, and the
@@ -19056,7 +19157,8 @@ character is drawn as its style draws it (a feature such as `salt` can draw anot
 keeps the character and its other attributes, and characters typed next to it take their default glyphs. The choice is
 saved with the character's style as `glyphAlternate: {ch, gid, font, version}`, the face's PostScript name and version
 string: set in another font or version, or with the font missing, the character takes its default glyph. Both commands
-refuse a character whose font is not available, and `text.setGlyphAlternate` refuses a glyph that is not one of those
+refuse a character whose font is not available (the error includes any font folder problems), and
+`text.setGlyphAlternate` refuses a glyph that is not one of those
 and a glyph that the character's style does not draw (All Caps, Small Caps or another numeral
 system). Choosing the glyph a character already draws is not an edit. Character styles do not take `glyphAlternate`:
 `charStyle.new`, `charStyle.edit` and `charStyle.setAttrs` refuse it.
@@ -19090,7 +19192,8 @@ one glyph and its first lookup record calls a ligature lookup at the first posit
 are not read, so the fraction glyphs a font substitutes only through them are not listed, and `fractions` is left out
 when no other lookup gives a glyph.
 Without `style` the family's first
-style is used. The command refuses a family or style that is not available and a `family` or `style` that is not a
+style is used. The command refuses a family or style that is not available (the error includes any font folder
+problems) and a `family` or `style` that is not a
 string. The categories, their features, their names and their order are VectorCraft's own; the panel restricting its
 glyphs to a category chosen from the Show menu is described in [Glyphs panel
 overview](https://helpx.adobe.com/illustrator/desktop/design-with-text/special-characters-glyphs/glyphs-panel-overview.html).
@@ -19839,9 +19942,15 @@ lists every family available, the installed ones included, each by its English (
 (macOS's ".SF NS", ".LastResort"), and on macOS without the installed families the system does not list as available
 (fonts it keeps for documents only, and fonts turned off in Font Book). Those still resolve when a document names them. Preferences › Type › Show Font
 Names in English (`fontNamesInEnglish`) only changes the UI menu labels, not this list. With `family` it gives that
-family's styles (upright by weight, then italics) and fails when the family isn't available; `axes` lists a variable
+family's styles (upright by weight, then italics) and fails when the family isn't available, with any font folder
+problems in the error; `axes` lists a variable
 font's variation axes (`tag`, `name`, `min`, `default`, `max`, `hidden`, and `value`, the setting of `style`, else of the
-first style), empty for a static font. `text.rescanFonts`
+first style), empty for a static font. Either form adds `warnings`, one line per problem, when the `fonts` folder that
+desktop builds read most fonts from was not found, was written for another build, or lacks a font file, holds it at
+another size or holds a file that is not a readable font. In headless mode, the MCP server also reports each font folder warning once in the next tool result,
+in a separate text item headed `Font folder:` with one warning per line. A tool error (`isError: true`) carries the
+item too; a call answered with a JSON-RPC error (invalid arguments, or a script running) does not, and the warnings
+wait for the next tool result. `text.rescanFonts`
 (Character panel menu › Refresh Font List) scans the font folders again, for fonts installed, removed or saved again
 under the same file name since the app started: type set in a font that became available redraws in it, type set in a
 font whose file was saved again (another size or modification time, as when a font editor exports a new version into the
@@ -19863,7 +19972,8 @@ serif, script and the font menu's other kinds) as further away. A family that sh
 comes after every family in its group that shares one. It reads these when a font is cataloged or loaded and opens
 no font file when asked. `limit` (a whole number from 1 to 100000) keeps
 the first ones. A missing or blank `family` fails with `` `family` is required ``, one that is not a string with
-`` `family` must be a string ``, a family that isn't available or that the font menus don't list with ``font family `<name>` is not available``, and any
+`` `family` must be a string ``, a family that isn't available or that the font menus don't list with ``font family `<name>` is not available``
+(followed by any font folder problems), and any
 other `limit` with `` `limit` must be a whole number from 1 to 100000 ``.
 
 ```json
@@ -20547,8 +20657,11 @@ EPS files hold its drawn steps, as they do for every blend:
 With the Blend tool active, `tool.select {tool: "blend"}` finishes the blend, as a click on the tool's button or W
 does: it drops the object clicked first and stops the next click adding to the blend just made. The document and the
 selection stay as they are. With the Pen active, `tool.select {tool: "pen"}` ends the path being drawn as Escape does,
-and so do P and a click on the Pen's button: the path stays open and selected (a path inside a compound path leaves
-the compound path selected), and the next click starts a new path. Choosing any other tool that is already active leaves its work as it is.
+and so do P and a click on the Pen's button. The path stays open, and the next click starts a new path. By default,
+a selected path stays selected, or its compound path becomes selected. With Select Newly Drawn Objects off,
+finishing a new path restores the prior selection if the selection has stayed with the path as the Pen placed its
+points. An explicitly selected endpoint keeps the new path selected. When a selection change is present on the live
+close preview, releasing the pointer or switching tools keeps that selection.
 
 A blend's spine is the straight lines between its key centres until it is edited. `object.blend.info` lists it
 (`spine.anchors`, `keyAnchors`: the point each key sits on). `object.blend.spine.addAnchor {x, y}` adds a point where
@@ -21115,7 +21228,8 @@ lands where it was drawn.
 - `addon.cleanup.replaceFonts {font?}` sets every character of the document's type whose font family isn't available
   in `font` (by default the default type font, Source Sans 3), in that family's style closest to the one it had. The
   type in the art of the document's symbols and pattern swatches and in opacity masks is replaced too, including
-  hidden or locked type and the type in disabled masks.
+  hidden or locked type and the type in disabled masks. The command fails when `font` is not available, and the error
+  includes any font folder problems.
 
 In the panel, the Text row (which the panel can hide) runs them: Shift-click Lines to break into paragraphs, and
 Alt-click Reset Transform to reset the horizontal scale too. Recovering live text from outlines, combining vertical
@@ -22794,7 +22908,7 @@ the fonts can be compared on the artboard or printed.
 | `text` | one line of sample text, at most 1000 characters, without line or paragraph breaks or other control characters (`The quick brown fox jumps over the lazy dog`) |
 | `size` | the sample's size, pt 1…1296 (12) |
 | `filter` | only the families whose name contains this text, in any case; empty: every family |
-| `families` | instead of `filter`: these family names, in this order; each must be available and named once. Giving both is an error, even with an empty `filter` |
+| `families` | instead of `filter`: these family names, in this order; each must be available and named once. The error for an unavailable family includes any font folder problems. Giving both is an error, even with an empty `filter` |
 | `allStyles` | false; true: one entry for each style of each family |
 | `labels` | true; false: the sample alone |
 | `columns` | whole number 1…50 (2) |

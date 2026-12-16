@@ -32,6 +32,10 @@ pub struct Interaction {
     /// Successful direct commands already applied, retained for replay on commit.
     /// A replacement preview discards them along with the document they changed.
     pub(crate) preview_commands: Vec<(String, Value)>,
+    /// A direct command changed the drawing preview's selection.
+    pub(crate) preview_selection_changed: bool,
+    /// The drawing preview has explicit new-art paints that automatic reselection should keep.
+    pub(crate) preview_defaults_only: bool,
     /// The active tool began it (a drag): a command from outside the tool runs as a step of its
     /// own under it ([`crate::Session::outside_interaction`]). A dialog or a panel that begins an
     /// interaction runs its commands inside it.
@@ -107,6 +111,12 @@ pub struct Interaction {
 }
 
 impl Interaction {
+    pub(crate) fn clear_preview_commands(&mut self) {
+        self.preview_commands.clear();
+        self.preview_selection_changed = false;
+        self.preview_defaults_only = false;
+    }
+
     /// Tentative new-art paints restored when this preview is canceled or its scope is rolled back.
     pub(crate) fn canceled_paint(&self, tool_paints: bool, new_art_basic: bool) -> Option<vectorcraft_tools::PaintDefaults> {
         (tool_paints
@@ -262,10 +272,15 @@ pub struct UndoGroup {
     pub(crate) isolation_changes: crate::doc_state::IsolationChanges,
 }
 
-/// A `command.batch` journal entry's number and the steps of it that belong to an undo group, each
-/// with the index of the document it left active when it changed the active document
+/// A `command.batch` journal entry's number and the steps of it that belong to an undo group
 /// ([`UndoGroup::steps`]).
-pub(crate) type BatchSteps = (usize, Vec<(usize, Option<usize>)>);
+pub(crate) type BatchSteps = (usize, Vec<(usize, BatchUndoStep)>);
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum BatchUndoStep {
+    Command(Option<usize>),
+    Selection,
+}
 
 /// One undo step begun with [`Session::begin_undo_scope`], which [`Session::end_undo_scope`] ends.
 #[derive(Clone, Debug)]

@@ -309,6 +309,15 @@ pub(crate) struct HistoryMark {
     limit: usize,
     byte_budget: usize,
     rewrites: u64,
+    /// Taken while an enclosing mark held the history: the enclosing mark keeps the hold, its
+    /// limits and the redo steps it set aside.
+    nested: Option<Nested>,
+}
+
+/// The state of the enclosing hold when a nested [`HistoryMark`] was taken.
+struct Nested {
+    /// Whether the enclosing hold had already set the redo steps aside.
+    set_aside: bool,
 }
 
 /// One stack of a [`HistoryMark`].
@@ -439,14 +448,21 @@ impl History {
     /// A [`HistoryMark`] of the history now. Until [`History::release`] or [`History::put_back`],
     /// [`History::trim`] lets no step go, so the steps under the newest one stay where they are, and
     /// [`History::clear_redo`] sets the redo steps aside.
+    /// While the history is already held, the mark is nested: releasing it leaves the enclosing
+    /// hold in place, and putting it back restores the stacks and keeps that hold.
     pub(crate) fn mark(&mut self) -> HistoryMark {
-        let mark = HistoryMark {
+        let mut mark = HistoryMark {
             undo: StackMark::of(&self.undo),
             redo: StackMark::of(&self.redo),
             limit: self.limit,
             byte_budget: self.byte_budget,
             rewrites: self.rewrites,
+            nested: None,
         };
+        if self.held {
+            mark.nested = Some(Nested { set_aside: self.set_aside.is_some() });
+            return mark;
+        }
         self.limit = usize::MAX;
         self.byte_budget = usize::MAX;
         self.held = true;
@@ -471,6 +487,9 @@ impl History {
 
     /// Keeps the history as it is now: the limits `mark` held back apply again.
     pub(crate) fn release(&mut self, mark: &HistoryMark) {
+        if mark.nested.is_some() {
+            return;
+        }
         self.held = false;
         self.set_aside = None;
         self.limit = mark.limit;
@@ -481,12 +500,18 @@ impl History {
     /// Gives the history back as it was at `mark`. → `false` when that is not possible: an undo or
     /// redo step under the newest one was removed or changed in place since.
     pub(crate) fn put_back(&mut self, mark: HistoryMark) -> bool {
-        if let Some(redo) = self.set_aside.take() {
+        // A nested mark gives back only the redo steps set aside after it was taken.
+        if mark.nested.as_ref().is_none_or(|n| !n.set_aside)
+            && let Some(redo) = self.set_aside.take()
+        {
             self.redo = redo;
         }
         let undo = mark.undo.put_back(&mut self.undo);
         let redo = mark.redo.put_back(&mut self.redo);
         let intact = self.rewrites == mark.rewrites && undo && redo;
+        if mark.nested.is_some() {
+            return intact;
+        }
         self.held = false;
         self.limit = mark.limit;
         self.byte_budget = mark.byte_budget;

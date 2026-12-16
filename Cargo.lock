@@ -9038,6 +9038,7 @@ dependencies = [
  "craft-fonts-build",
  "craft-geom",
  "craft-proof",
+ "fontique",
  "harfrust 0.13.3",
  "icu_segmenter",
  "kurbo 0.13.1",

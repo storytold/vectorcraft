@@ -900,7 +900,7 @@ impl DocState {
             let rows = |d: &Document, id| d.node_uncached(id).map(|n| n.appearance.items.len());
             let changed = it.appearance_rows_changed || it.selection.subjects().first().is_some_and(|id| rows(&it.doc, *id) != rows(&self.doc, *id));
             let selection = match self.history.undo.last() {
-                Some(l) if l.selection == it.selection => l.selection.clone(),
+                Some(l) if l.selection == it.selection && l.selection.pen_endpoint.0 == it.selection.pen_endpoint.0 => l.selection.clone(),
                 _ => it.selection,
             };
             let effect = std::mem::replace(&mut self.effect_step, it.effect);
@@ -1184,6 +1184,28 @@ impl DocState {
             self.doc.new_art.set(self.selection.new_art.clone());
         }
     }
+
+    /// A saved selection can hold new art on a locked artboard. Apply that exemption before
+    /// checking editability. A layer target survives the loss of its selected art.
+    pub(crate) fn filter_restored_selection(&mut self) {
+        self.sync_new_art();
+        let target = self.selection.target.filter(|&id| self.doc.is_editable(id));
+        self.selection.deselect_uneditable(&self.doc);
+        self.selection.target = target.filter(|&id| self.selection.target == Some(id) || self.doc.node(id).is_some_and(|n| n.is_layer()));
+        self.sync_new_art();
+    }
+
+    /// A change in object picks makes the last object's layer current.
+    pub(crate) fn follow_selection_layer(&mut self, before: &[NodeId]) {
+        if self.selection.objects != before
+            && let Some(layer) = self.selection.objects.last().and_then(|id| self.doc.layer_containing(*id)).filter(|l| self.doc.is_editable(*l))
+            && self.active_layer != Some(layer)
+        {
+            self.active_layer = Some(layer);
+            self.layer_rows.clear();
+        }
+    }
+
     pub fn title(&self) -> String {
         let name = self
             .path
