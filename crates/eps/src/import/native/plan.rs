@@ -152,7 +152,7 @@ pub(super) fn made_only(
 ) -> Vec<Content> {
     let [shown, hidden] = pages;
     // Every text object that shows has made type: each is matched with the page's type where it draws.
-    let (mut content, boxes) = made_content(infos, made, true);
+    let (mut content, boxes, kept) = made_content(infos, made, true);
     // The page's type where no made type draws, in the copies that looks draw, is theirs (past
     // `MAX_PAIRS` comparisons it isn't looked for).
     let looks = infos.iter().any(|i| i.shown && i.look.is_some());
@@ -160,15 +160,14 @@ pub(super) fn made_only(
     if looks && infos.len().saturating_mul(shown.len()) <= MAX_PAIRS {
         let spelled: Vec<String> =
             content.iter().map(|c| if let Content::Made(node, ..) = c { spelling(&plain_text(node)) } else { String::new() }).collect();
-        // Past the word searches, type where made type draws is taken to be that type. Type on a path
-        // keeps the page's type from the copies by its path's box alone, as before its glyphs had a
-        // box: a piece that the glyphs and a copy both hold is the copy's (the page's type no copy
-        // takes is still held by the glyphs, below).
-        let paths: Vec<Option<[Rect; 2]>> = boxes.iter().map(|b| b.map(|[path, _]| [path, path])).collect();
+        // Past the word searches, type where made type draws is taken to be that type. Here type on a
+        // path draws where it did before its glyphs had a box (`kept`): a piece that the glyphs alone
+        // and a copy hold is the copy's (the page's type no copy takes is still held by the glyphs,
+        // below).
         let (mut checks, mut unchecked) = (WordChecks::new(), false);
         let mut made_type = |o: &[Arc<Node>]| {
-            covered(o, &content, &paths, |_| true)
-                && has_made_words(o, &content, &paths, &spelled, &mut checks).unwrap_or_else(|| {
+            covered(o, &content, &kept, |_| true)
+                && has_made_words(o, &content, &kept, &spelled, &mut checks).unwrap_or_else(|| {
                     unchecked = true;
                     true
                 })
@@ -318,16 +317,10 @@ impl WordChecks {
     }
 }
 
-/// Has made type that shows and draws where the page's text object `object` lies (in either of its
-/// `boxes`, [`region_boxes`]) every word of it ([`spelling`], each slot's in `spelled`), in any
-/// order? `None` once `checks` runs out before that is known.
-fn has_made_words(
-    object: &[Arc<Node>],
-    content: &[Content],
-    boxes: &[Option<[Rect; 2]>],
-    spelled: &[String],
-    checks: &mut WordChecks,
-) -> Option<bool> {
+/// Has made type that shows and draws where the page's text object `object` lies (where `held`
+/// says, see [`covered`]) every word of it ([`spelling`], each slot's in `spelled`), in any order?
+/// `None` once `checks` runs out before that is known.
+fn has_made_words(object: &[Arc<Node>], content: &[Content], held: &[Option<Rect>], spelled: &[String], checks: &mut WordChecks) -> Option<bool> {
     let Some(r) = extent(object) else { return Some(true) };
     if checks.spent() {
         return None;
@@ -336,7 +329,7 @@ fn has_made_words(
         .iter()
         .zip(spelled)
         .enumerate()
-        .filter(|(k, (c, _))| matches!(c, Content::Made(_, Some(region), _) if region_boxes(boxes, *k, *region).iter().any(|b| !b.intersect(r).is_zero_area())))
+        .filter(|(k, (c, _))| matches!(c, Content::Made(_, Some(region), _) if held.get(*k).copied().unwrap_or(Some(*region)).is_some_and(|h| !h.intersect(r).is_zero_area())))
         .map(|(_, (_, s))| s)
         .collect();
     for w in object_words(object) {
@@ -394,22 +387,33 @@ fn object_words(o: &[Arc<Node>]) -> Vec<String> {
 /// or where its story lies when it draws nothing. `laid`: point type and type on a path are laid out
 /// for their box ([`matched_box`]); without it the box is that of type without a layout, as it
 /// always was. With each slot, the boxes that hold the page's type for it ([`see_page_type`]): the
-/// two of `matched_box` that its box is the box round, else its box twice.
-fn made_content(infos: &[SlotInfo], made: Vec<Option<Made>>, laid: bool) -> (Vec<Content>, Vec<Option<[Rect; 2]>>) {
-    infos
-        .iter()
-        .zip(made)
-        .map(|(info, m)| match m {
-            Some((node, region)) => {
-                // Type that doesn't show has no region: it isn't laid out for one.
-                let own = || if laid { matched_box(&node) } else { node.visual_bounds().map(|b| [b, b]) };
-                let boxes = info.shown.then(|| own().filter(|[a, b]| !a.union(*b).is_zero_area() && a.union(*b).is_finite())).flatten();
-                let drawn = info.shown.then(|| boxes.map(|[a, b]| a.union(b)).or(region)).flatten();
-                (Content::Made(node, drawn, false), boxes.or(drawn.map(|b| [b, b])))
-            }
-            None => (Content::Empty, None),
-        })
-        .unzip()
+/// two of `matched_box` that its box is the box round, else its box twice. And where it drew before
+/// type on a path had the box of its glyphs, `drawn_box` (the path's box), else the region where
+/// its story lies (round a level or upright straight path, whose box has no area): the copies that
+/// looks draw take the page's type by it ([`made_only`]).
+type MadeContent = (Vec<Content>, Vec<Option<[Rect; 2]>>, Vec<Option<Rect>>);
+fn made_content(infos: &[SlotInfo], made: Vec<Option<Made>>, laid: bool) -> MadeContent {
+    let ok = |b: &Rect| !b.is_zero_area() && b.is_finite();
+    let mut out: MadeContent = (vec![], vec![], vec![]);
+    for (info, m) in infos.iter().zip(made) {
+        let Some((node, region)) = m else {
+            out.0.push(Content::Empty);
+            out.1.push(None);
+            out.2.push(None);
+            continue;
+        };
+        // Type that doesn't show has no region: it isn't laid out for one.
+        let own = || if laid { matched_box(&node) } else { node.visual_bounds().map(|b| [b, b]) };
+        let boxes = info.shown.then(|| own().filter(|[a, b]| ok(&a.union(*b)))).flatten();
+        let drawn = info.shown.then(|| boxes.map(|[a, b]| a.union(b)).or(region)).flatten();
+        // `drawn_box` is the first of `matched_box` but for type on a path, whose box is its visual box.
+        let on_path = matches!(&node.kind, NodeKind::Text(t) if matches!(t.kind, TextKind::OnPath { .. }));
+        let before = if on_path { node.visual_bounds() } else { boxes.map(|[a, _]| a) };
+        out.2.push(info.shown.then(|| before.filter(ok).or(region)).flatten());
+        out.1.push(boxes.or(drawn.map(|b| [b, b])));
+        out.0.push(Content::Made(node, drawn, false));
+    }
+    out
 }
 
 /// Mark the made type that has at least half of a piece of the page's type where it draws (or round
@@ -537,7 +541,7 @@ pub(super) fn plan(
     // stays that of type without a layout here: with text objects whose type isn't made stacked on
     // made type that has their words (the copies of an outlined heading), the page's pieces in the
     // box where the made type draws are theirs too, and the made type would take them all.
-    let (mut content, boxes) = made_content(infos, made, false);
+    let (mut content, boxes, _) = made_content(infos, made, false);
     // Is `object` the type of a text object that doesn't show, as the page draws it: in its frame,
     // with its words? (A copied object's lines are where its original's are, so they don't say.)
     // `None` once `checks` runs out before that is known.
@@ -597,8 +601,8 @@ pub(super) fn plan(
             None => {
                 // What lies where made type draws, with its words, is that type as the page draws it
                 // (in another font, maybe, and in any script).
-                let theirs = covered(object, &content, &boxes, |_| true)
-                    && has_made_words(object, &content, &boxes, &spelled, &mut checks).unwrap_or_else(|| {
+                let theirs = covered(object, &content, &[], |_| true)
+                    && has_made_words(object, &content, &[], &spelled, &mut checks).unwrap_or_else(|| {
                         unchecked = true;
                         true
                     });
@@ -823,6 +827,57 @@ mod tests {
         let piece = piece.visual_bounds().unwrap();
         assert!(path.intersect(piece).is_zero_area() && glyphs.contains(piece.center()), "{piece:?} {path:?} {glyphs:?}");
         assert!(in_copy(on_glyphs));
+        // Two pieces "TOP" where the glyphs draw, one in a copy's box: the copy takes that one, and the
+        // type on the path the other, so it is seen and nothing is left out.
+        let word = |id, at| {
+            Arc::new(Node::new(NodeId(id), NodeKind::Text(Box::new(TextObject::point(at, "TOP", CharStyle { size: 8.0, ..CharStyle::default() })))))
+        };
+        let (first, second) = (word(2, on_glyphs), word(3, Point::new(on_glyphs.x + 20.0, on_glyphs.y)));
+        let (a, b) = (first.visual_bounds().unwrap(), second.visual_bounds().unwrap());
+        let copy = a.inflate(2.0, 2.0);
+        assert!(copy.intersect(b).is_zero_area() && glyphs.contains(b.center()) && path.intersect(b).is_zero_area(), "{a:?} {b:?} {glyphs:?}");
+        let look = SlotInfo { story: Some(1), frame: 0, shown: true, art_path: None, look: Some(copy), group: Some(NodeId(9)) };
+        let mut warn = vec![];
+        let content = made_only(
+            &[info(), look],
+            &[None, None],
+            vec![Some((Box::new(made.clone()), None)), None],
+            [&[vec![first], vec![second]], &[]],
+            &mut warn,
+        );
+        assert!(matches!(content.get(1), Some(Content::Page(parts)) if parts.iter().map(|n| n.id).eq([NodeId(2)])), "{warn:?}");
+        assert!(matches!(content.first(), Some(Content::Made(_, _, true))), "{warn:?}");
+        assert!(!warn.iter().any(|w| w == PAGE_TYPE_LEFT_OUT), "{warn:?}");
+    }
+
+    /// Type on a level straight path, whose box has no area, keeps the page's type where its glyphs
+    /// draw from a look's copy that holds it too, as it did before its glyphs had a box: by the
+    /// region where its story lies round the path. It is seen on the page.
+    #[test]
+    fn type_on_a_level_path_keeps_the_page_s_type_from_a_look_copy() {
+        // GUARDS: the path's box alone held nothing, so the copy took the word and the type on the
+        // path was left unseen, to be weighed against the page, without a note.
+        let style = CharStyle { font_family: "Source Sans 3".into(), font_style: "Regular".into(), size: 30.0, ..CharStyle::default() };
+        let mut t = TextObject::point(Point::ZERO, "TOP", style);
+        t.xf = Affine::IDENTITY;
+        let points = [Point::new(5.0, 100.0), Point::new(195.0, 100.0)];
+        t.kind = TextKind::OnPath { path: craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, false)), start: 0.0, end: None };
+        let glyphs = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).bounds;
+        let made = Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
+        let path = made.visual_bounds().unwrap();
+        assert!(path.is_zero_area() && !glyphs.is_zero_area(), "{path:?} {glyphs:?}");
+        // The region the import gives type on the object's own path: its box grown by 1.5 times the size.
+        let region = path.inflate(45.0, 45.0);
+        let page = TextObject::point(Point::new(glyphs.x0 + 5.0, glyphs.center().y), "TOP", CharStyle { size: 8.0, ..CharStyle::default() });
+        let page = Arc::new(Node::new(NodeId(2), NodeKind::Text(Box::new(page))));
+        let copy = page.visual_bounds().unwrap().inflate(2.0, 2.0);
+        let info = SlotInfo { story: Some(0), frame: 0, shown: true, art_path: None, look: None, group: None };
+        let look = SlotInfo { story: Some(1), frame: 0, shown: true, art_path: None, look: Some(copy), group: Some(NodeId(9)) };
+        let mut warn = vec![];
+        let content = made_only(&[info, look], &[None, None], vec![Some((Box::new(made), Some(region))), None], [&[vec![page]], &[]], &mut warn);
+        assert!(matches!(content.first(), Some(Content::Made(_, _, true))), "{warn:?}");
+        assert!(!matches!(content.get(1), Some(Content::Page(_))), "{warn:?}");
+        assert!(!warn.iter().any(|w| w == PAGE_TYPE_LEFT_OUT), "{warn:?}");
     }
 
     /// The object's own path frames turned area type where the path is on the page: the frame is

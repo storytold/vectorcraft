@@ -608,17 +608,16 @@ pub(super) fn join_pieces(parts: &mut Vec<Arc<Node>>, lines: &[(String, Point)])
     });
 }
 
-/// Do the regions of made type in the slots that `keep` takes cover most of `object`? A region is
-/// either of the slot's two `boxes` ([`region_boxes`]), not the box round both.
-pub(super) fn covered(object: &[Arc<Node>], content: &[Content], boxes: &[Option<[Rect; 2]>], keep: impl Fn(usize) -> bool) -> bool {
+/// Do the regions of made type in the slots that `keep` takes cover most of `object`? A slot's
+/// region is its box in `held` (none: it holds nothing), its region past the end of `held`.
+pub(super) fn covered(object: &[Arc<Node>], content: &[Content], held: &[Option<Rect>], keep: impl Fn(usize) -> bool) -> bool {
     let Some(r) = extent(object) else { return false };
     let inside: f64 = content
         .iter()
         .enumerate()
         .filter_map(|(k, c)| match c {
             Content::Made(_, Some(region), ..) => {
-                let [a, b] = region_boxes(boxes, k, *region).map(|x| x.intersect(r));
-                Some(a.area() + b.area() - a.intersect(b).area()).filter(|a| *a > 0.0 && keep(k))
+                held.get(k).copied().unwrap_or(Some(*region)).map(|h| h.intersect(r).area()).filter(|a| *a > 0.0 && keep(k))
             }
             _ => None,
         })
@@ -627,10 +626,9 @@ pub(super) fn covered(object: &[Arc<Node>], content: &[Content], boxes: &[Option
 }
 
 /// Where the made type in slot `k` that draws in `region` holds the page's type: the slot's two
-/// boxes in `boxes` (see [`matched_box`], or its path's box twice) when they lie in `region`, else
-/// `region` twice.
+/// boxes in `boxes` (see [`matched_box`]) when `region` is the box round them, else `region` twice.
 pub(super) fn region_boxes(boxes: &[Option<[Rect; 2]>], k: usize, region: Rect) -> [Rect; 2] {
-    boxes.get(k).copied().flatten().filter(|[a, b]| a.union(*b).union(region) == region).unwrap_or([region, region])
+    boxes.get(k).copied().flatten().filter(|[a, b]| a.union(*b) == region).unwrap_or([region, region])
 }
 
 /// The box round `parts`.
