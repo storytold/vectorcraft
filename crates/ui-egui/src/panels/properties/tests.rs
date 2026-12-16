@@ -3393,6 +3393,26 @@ fn scallop_tool_options_show_in_properties_with_nothing_selected() {
 }
 
 #[test]
+fn liquify_intensity_relative_edits_start_at_the_displayed_percentage() {
+    use craft::ui::contract::Role;
+
+    let mut app = new_app();
+    app.select_tool("scallop");
+    app.run("tool.setOption", json!({"key": "intensity", "value": 0.125})).unwrap();
+    let mut panel = Panel::new(app, show);
+    assert_eq!(panel.value_role("Intensity", Role::SPIN_BUTTON).as_deref(), Some("13%"), "12.5% displays as 13%");
+    panel.type_into("Intensity", "+1");
+    assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), Some(0.14));
+    panel.app().run("tool.setOption", json!({"key": "intensity", "value": 0.125})).unwrap();
+    panel.type_into("Intensity", "+0");
+    assert_eq!(
+        panel.app().session.tool_options_of("scallop")["intensity"].as_f64(),
+        Some(0.125),
+        "a result equal to the shown value keeps the option"
+    );
+}
+
+#[test]
 fn liquify_width_scrub_changes_the_brush_only_on_commit() {
     use craft::ui::contract::Role;
     use craft::ui::runtime::env::{ScrubDrags, with_env};
@@ -3596,6 +3616,190 @@ fn a_canvas_press_sets_a_liquify_draft_only_while_its_field_stands() {
     drop_unshown_tool_draft(&mut panel.app());
     commit_tool_draft(&mut panel.app());
     assert_eq!(intensity(&panel), before, "a section no longer drawn leaves no draft");
+}
+
+#[test]
+fn liquify_length_drafts_accept_pixels_and_split_picas() {
+    let mut app = new_app();
+    app.select_tool("scallop");
+    let mut panel = Panel::new(app, show);
+    for (label, key, text, points) in [("Width", "width", "12px", 12.0), ("Height", "height", "2p6", 30.0)] {
+        panel.focus(label);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text(text);
+        commit_tool_draft(&mut panel.app());
+        assert_eq!(panel.app().session.tool_options_of("scallop")[key].as_f64(), Some(points), "{text}");
+    }
+}
+
+#[test]
+fn localized_liquify_multiplication_waits_for_commit() {
+    use craft::host::{AppInfo, Host};
+    use craft::i18n::{Format, I18n};
+    use std::sync::Arc;
+
+    let format = Format::from_tag("ar-EG");
+    assert_eq!(format.separators().0, '٫');
+    let (i18n, problems) = I18n::from_owned([("ar".into(), String::new(), "@id\ttest.label\tاختبار\n".into())], &["ar"]);
+    assert!(problems.is_empty(), "{problems:?}");
+    i18n.set_format(format);
+    let mut app = new_app();
+    app.session.prefs.interface_language = "en".into();
+    app.host = Arc::new(Host::builder(AppInfo { id: "test", name: "Test", version: "0" }).i18n(Arc::new(i18n)).build());
+    app.select_tool("scallop");
+    app.run("tool.setOption", json!({"key": "intensity", "value": 0.304})).unwrap();
+    let mut panel = Panel::new(app, |app, ui| {
+        assert_eq!(craft::ui::runtime::env::Env::of(ui).format().separators().0, '٫');
+        show(app, ui);
+    });
+    panel.focus("Intensity");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("60");
+    panel.type_text("x٫5");
+    panel.frame();
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), Some(0.304));
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), Some(0.30));
+
+    panel.focus("Intensity");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("٩٠٫٦%");
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), Some(0.91), "a localized literal applies before the press");
+}
+
+#[test]
+fn a_pending_liquify_draft_does_not_overwrite_a_newer_option() {
+    for redraw in [false, true] {
+        let mut app = new_app();
+        app.select_tool("scallop");
+        let mut panel = Panel::new(app, show);
+        panel.focus("Intensity");
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("73");
+        panel.app().run("tool.setOption", json!({"key": "intensity", "value": 0.2})).unwrap();
+        if redraw {
+            panel.frame();
+        }
+        commit_tool_draft(&mut panel.app());
+        assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), Some(0.2), "redraw: {redraw}");
+
+        panel.focus("Intensity");
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("73");
+        assert!(panel.app().run("tool.setOption", json!({"key": "intensity", "value": "bad"})).is_err());
+        commit_tool_draft(&mut panel.app());
+        assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), Some(0.73), "a failed update leaves the edit current");
+    }
+}
+
+#[test]
+fn typed_liquify_intensity_is_dropped_when_the_saved_fraction_changes_under_the_same_percentage() {
+    let mut app = new_app();
+    app.select_tool("scallop");
+    app.run("tool.setOption", json!({"key": "intensity", "value": 0.304})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.focus("Intensity");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("73");
+    panel.app().run("tool.setOption", json!({"key": "intensity", "value": 0.301})).unwrap();
+    panel.frame();
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), Some(0.301), "the newer saved value stays");
+}
+
+#[test]
+fn a_liquify_draft_uses_only_the_current_plain_number_before_canvas_press() {
+    for (tool, label, key, expected) in [
+        ("scallop", "Width", "width", 12.0),
+        ("scallop", "Height", "height", 12.0),
+        ("scallop", "Intensity", "intensity", 0.12),
+        ("twirl", "Twirl Rate", "rate", 12.0),
+        ("scallop", "Complexity", "complexity", 12.0),
+    ] {
+        for (suffix, restore) in [("+1", false), ("x", false), ("", false), ("+1", true)] {
+            let mut app = new_app();
+            app.select_tool(tool);
+            let before = app.session.tool_options_of(tool)[key].as_f64();
+            let mut panel = Panel::new(app, show);
+            panel.focus(label);
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text("12");
+            if !suffix.is_empty() {
+                panel.type_text(suffix);
+            }
+            if restore {
+                // Re-enter the last reported value. It can be coalesced with the original numeric update.
+                panel.key(Key::A, Modifiers::COMMAND);
+                panel.type_text("12");
+            }
+            panel.frame();
+            commit_tool_draft(&mut panel.app());
+            let wanted = if suffix.is_empty() || restore { Some(expected) } else { before };
+            assert_eq!(panel.app().session.tool_options_of(tool)[key].as_f64(), wanted, "{label} with suffix {suffix:?}, restored: {restore}");
+            if suffix == "+1" && !restore {
+                panel.key(Key::Enter, Modifiers::NONE);
+                let expression = if key == "intensity" { 0.13 } else { 13.0 };
+                assert_eq!(panel.app().session.tool_options_of(tool)[key].as_f64(), Some(expression), "{label} commits the expression");
+            }
+        }
+    }
+}
+
+#[test]
+fn canvas_press_uses_explicit_intensity_even_when_the_display_is_unchanged() {
+    for (clear, expected) in [(false, 0.3), (true, 0.304)] {
+        let mut app = new_app();
+        app.select_tool("scallop");
+        app.run("tool.setOption", json!({"key": "intensity", "value": 0.304})).unwrap();
+        let mut panel = Panel::new(app, show);
+        panel.focus("Intensity");
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("30");
+        if clear {
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.key(Key::Backspace, Modifiers::NONE);
+        }
+        panel.frame();
+        commit_tool_draft(&mut panel.app());
+        assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), Some(expected), "cleared: {clear}");
+    }
+}
+
+#[test]
+fn a_pending_liquify_draft_requires_a_visible_tool_options_section() {
+    for change in ["close", "tab", "minimize", "presentation", "art", "guide", "slice", "failed close"] {
+        let mut app = new_app();
+        let id = rect(&mut app, 20.0, 20.0, 40.0, 40.0);
+        let guide = app.run("guide.add", json!({"vertical": true, "pos": 30})).unwrap()["index"].clone();
+        let slice = app.run("object.slice.create", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap()["id"].clone();
+        app.run("select.none", json!({})).unwrap();
+        app.run("window.panel.activate", json!({"panel": "properties"})).unwrap();
+        app.select_tool("scallop");
+        let mut panel = Panel::new(app, show);
+        panel.focus("Intensity");
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("73");
+        drop_unshown_tool_draft(&mut panel.app());
+
+        let (command, params) = match change {
+            "close" => ("window.panel.close", json!({"panel": "properties"})),
+            "tab" => ("window.panel.activate", json!({"panel": "layers"})),
+            "minimize" => ("window.panel.collapse", json!({"panel": "properties", "collapsed": true})),
+            "presentation" => ("view.presentation", json!({})),
+            "art" => ("select.set", json!({"ids": [id]})),
+            "guide" => ("guide.select", json!({"indexes": [guide]})),
+            "slice" => ("object.slice.select", json!({"slices": [slice]})),
+            "failed close" => ("window.panel.close", json!({"panel": "missing"})),
+            _ => panic!("unknown visibility change {change}"),
+        };
+        assert_eq!(panel.app().run(command, params).is_ok(), change != "failed close", "{change}");
+        // The canvas handles the press before another Properties pass can clear the draft.
+        commit_tool_draft(&mut panel.app());
+        let expected = if change == "failed close" { 0.73 } else { 0.5 };
+        assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), Some(expected), "{change}");
+    }
 }
 
 #[test]

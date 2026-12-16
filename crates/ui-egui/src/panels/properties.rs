@@ -176,7 +176,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 match guides {
                     Some(guides) => transform_section::guide_sections(app, ui, guides),
                     None => {
-                        if app.session.active().is_some_and(|st| st.selection.slices.is_empty()) {
+                        if tool_section::eligible(app) {
                             tool_section::tool_section(app, ui);
                         }
                         document_sections::document_sections(app, ui);

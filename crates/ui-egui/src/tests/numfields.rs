@@ -143,6 +143,8 @@ fn a_press_on_the_canvas_brushes_at_the_liquify_intensity_being_typed() {
         CanvasPress,
         Escape,
         CloseProperties,
+        HidePanels { command: &'static str, press_at: Option<egui::Pos2> },
+        PeekProperties { command: &'static str, dismiss: bool, press_at: Option<egui::Pos2> },
     }
 
     // The rectangle's width after one Bloat click just inside its left edge.
@@ -159,6 +161,14 @@ fn a_press_on_the_canvas_brushes_at_the_liquify_intensity_being_typed() {
         let shared = app.clone();
         let mut fixture = Fixture::new(move |ui| window(&mut shared.borrow_mut(), ui));
         fixture.room(egui::vec2(1600.0, 900.0)).settle();
+        if let EndEdit::PeekProperties { command, .. } = end {
+            app.borrow_mut().run(command, json!({})).expect("the shell hides the panels");
+            fixture.idle(2);
+            assert!(fixture.by_label("Intensity").is_none(), "Properties is hidden");
+            app.borrow_mut().run("window.panels.peek", json!({"side": "right"})).expect("the Properties dock peeks");
+            fixture.idle(2);
+            assert!(fixture.by_label("Intensity").is_some(), "the peek shows Properties");
+        }
         if let Some(text) = typed {
             let label = fixture.by_label("Intensity").expect("the Properties panel shows Intensity");
             fixture.click(&label).idle(2).key(Key::A, Modifiers::COMMAND).type_text(text).idle(1);
@@ -172,23 +182,77 @@ fn a_press_on_the_canvas_brushes_at_the_liquify_intensity_being_typed() {
                 app.borrow_mut()
                     .run("window.panel", json!({"panel": "properties", "open": false, "toggle": true}))
                     .expect("the Properties panel closes");
-                fixture.idle(2);
-                assert!(fixture.by_label("Intensity").is_none(), "closing Properties hides Intensity");
+                // Press in the next pass, before an idle pass can discard the draft.
+            }
+            EndEdit::HidePanels { command, press_at } => {
+                app.borrow_mut().run(command, json!({})).expect("the shell queues a visibility change");
+                if press_at.is_none() {
+                    // The controls find the canvas position after the shell lays it out without panels.
+                    fixture.idle(2);
+                }
+            }
+            EndEdit::PeekProperties { dismiss, press_at, .. } => {
+                if dismiss {
+                    app.borrow_mut().run("window.panels.peek", json!({"side": null})).expect("the shell queues the end of the peek");
+                    if press_at.is_none() {
+                        // Tab's reveal can change the canvas position. Measure the dismissed layout
+                        // without a draft, then press there on the first pass in the actual cases.
+                        fixture.idle(2);
+                    }
+                }
             }
         }
-        let inside = app.borrow().canvas_view().expect("the canvas is laid out").to_screen(craft_geom::Point::new(170.0, 150.0));
-        fixture.click_at(inside).idle(3);
+        let inside = match end {
+            EndEdit::HidePanels { press_at: Some(at), .. } | EndEdit::PeekProperties { press_at: Some(at), .. } => at,
+            _ => app.borrow().canvas_view().expect("the canvas is laid out").to_screen(craft_geom::Point::new(170.0, 150.0)),
+        };
+        fixture.frame(vec![
+            egui::Event::PointerMoved(inside),
+            egui::Event::PointerButton { pos: inside, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+        ]);
+        match end {
+            EndEdit::CloseProperties => {
+                assert!(fixture.by_label("Intensity").is_none(), "closing Properties hides Intensity");
+            }
+            EndEdit::PeekProperties { dismiss, .. } => {
+                assert_eq!(fixture.by_label("Intensity").is_none(), dismiss, "the reveal's visibility during the press");
+            }
+            _ => {}
+        }
+        fixture.release_at(inside).idle(3);
         let app = app.borrow();
-        app.session.transform_box(&ids).map(|b| b.rect.width()).expect("the rectangle is there")
+        let width = app.session.transform_box(&ids).map(|b| b.rect.width()).expect("the rectangle is there");
+        (width, inside)
     };
-    let (weak, strong) = (dab(0.1, None, EndEdit::CanvasPress), dab(0.9, None, EndEdit::CanvasPress));
+    let (weak, strong) = (dab(0.1, None, EndEdit::CanvasPress).0, dab(0.9, None, EndEdit::CanvasPress).0);
     assert!((weak - strong).abs() > SAME, "the click's dab depends on the intensity: {weak} and {strong}");
-    assert_eq!(dab(0.1, Some("90"), EndEdit::CanvasPress), strong, "the typed intensity applies to the press that ends the edit");
-    assert_eq!(dab(0.1, Some("90"), EndEdit::Escape), weak, "an intensity canceled with Escape does not apply");
-    let weak_after_close = dab(0.1, None, EndEdit::CloseProperties);
-    let strong_after_close = dab(0.9, None, EndEdit::CloseProperties);
+    assert_eq!(dab(0.1, Some("90"), EndEdit::CanvasPress).0, strong, "the typed intensity applies to the press that ends the edit");
+    assert_eq!(dab(0.1, Some("90"), EndEdit::Escape).0, weak, "an intensity canceled with Escape does not apply");
+    let weak_after_close = dab(0.1, None, EndEdit::CloseProperties).0;
+    let strong_after_close = dab(0.9, None, EndEdit::CloseProperties).0;
     assert!((weak_after_close - strong_after_close).abs() > SAME, "intensity still affects the dab with Properties closed");
-    assert_eq!(dab(0.1, Some("90"), EndEdit::CloseProperties), weak_after_close, "the dab uses the stored intensity after Properties closes");
+    assert_eq!(dab(0.1, Some("90"), EndEdit::CloseProperties).0, weak_after_close, "the dab uses the stored intensity after Properties closes");
+    for command in ["window.dock", "window.panels"] {
+        let (_, at) = dab(0.1, None, EndEdit::HidePanels { command, press_at: None });
+        let press_now = || EndEdit::HidePanels { command, press_at: Some(at) };
+        let stored = dab(0.1, None, press_now()).0;
+        let strong = dab(0.9, None, press_now()).0;
+        assert!((stored - strong).abs() > SAME, "{command}: the press reaches the artwork in the shell's first pass");
+        assert_eq!(dab(0.1, Some("90"), press_now()).0, stored, "{command} hides the draft in the press pass");
+        for dismiss in [false, true] {
+            let (_, at) = dab(0.1, None, EndEdit::PeekProperties { command, dismiss, press_at: None });
+            let peek = || EndEdit::PeekProperties { command, dismiss, press_at: Some(at) };
+            let weak = dab(0.1, None, peek()).0;
+            let strong = dab(0.9, None, peek()).0;
+            assert!((weak - strong).abs() > SAME, "{command}: the press reaches the artwork, dismissed: {dismiss}");
+            let want = if dismiss { weak } else { strong };
+            assert_eq!(
+                dab(0.1, Some("90"), peek()).0,
+                want,
+                "{command}: the first dab uses the draft only while Properties peeks, dismissed: {dismiss}"
+            );
+        }
+    }
 }
 
 /// The Transform panel's W field keeps the focus after Enter commits a typed width and after Up steps it. Cmd+Z then
