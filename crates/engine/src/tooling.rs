@@ -780,6 +780,7 @@ impl Session {
             } else {
                 &[]
             },
+            type_path_angle_ticks: self.prefs.type_path_angle_ticks,
             screen: view.screen,
             plane_widget: self.prefs.perspective_widget.show.then_some(self.prefs.perspective_widget.position),
             plane_targets: self.prefs.perspective_widget.targets(),
