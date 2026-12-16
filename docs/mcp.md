@@ -6268,6 +6268,12 @@ imported), or one that is hidden or has transparency settings (opacity, blend mo
 an appearance, an opacity mask or another setting of its own (a text wrap, for example), becomes a plain group
 instead, with the clipping path kept as its bottom member.
 
+`object.clippingMask.editContents` selects the clipped art of each selected clip group, or of the nearest clip group
+that holds a selected object. `object.clippingMask.editMask` selects the clipping path of the same groups. Each clip
+group is read once. Art that the selection filters leave out, such as a guide while Lock Guides is on, is skipped, and
+`count` gives the number of objects selected. When nothing is left to select, the command returns an error and keeps
+the selection.
+
 A path, compound path or text object used as the clipping path can be painted after Make (`paint.setFill`,
 `paint.setStroke`, `stroke.set` with its `ids`): its fill paints behind the clipped art and its stroke over it,
 not clipped, on screen and in SVG and PDF.
@@ -6819,6 +6825,57 @@ toolbar, Manage Toolbars' copy keeps them, and `toolbar.removeCommand` and `tool
 ```json
 {"name":"invoke_menu","arguments":{"command":"toolbar.addCommand","params":{"command":"object.group","toolbar":"Toolbar 1"}}}
 {"name":"invoke_menu","arguments":{"command":"toolbar.renameCommand","params":{"command":"object.group","toolbar":"Toolbar 1","label":"Grp"}}}
+```
+
+## Properties panel Quick Actions
+
+The Properties panel keeps its Quick Actions for each kind of selection: `multiple` (more than one object), `path`
+(a path or a compound path), `group`, `type`, `image` (an image or a placed document), `blend`, `symbol` and `other`.
+A kind the user has not changed shows the default Quick Actions. The More Quick Actions button (…) after them opens
+a menu. The menu lists the default Quick Actions the selection offers that were removed, then every Object menu item,
+and Type menu item for a selection that holds type, that acts on the selection and is on in the menu bar. Each
+command appears once. The Image Trace button of one image and the Embed and Unembed… buttons of several images
+stand before the Quick Actions.
+The Global Edit controls stand after the Quick Actions. These fixed controls can't be moved or removed, and
+`ui.quickActions.list` leaves them out of `actions`. More Quick Actions leaves out the Type menu's font lists and
+the commands of installed plug-ins. A click on a row runs it, and its Add to Quick Actions submenu adds a row's
+command to the Quick Actions. An added command from a submenu shows the innermost submenu's translated name before
+its own, as in “Slice: Make”. A Quick Actions button's context menu has Move Left, Move Right and Remove from Quick
+Actions. The More Quick Actions menu's Edit Quick Actions submenu has the same items for each button, including
+dimmed buttons. The Properties panel menu has Reset Quick Actions. These are VectorCraft's own. The
+`ui.quickActions.*` commands run in the app's window, and headless automation refuses them.
+
+- `ui.quickActions.add {command}` adds `command` at the end of the selection's Quick Actions. `command` is a default
+  Quick Action's command or any built menu bar item a toolbar made with New Toolbar can hold, also one More Quick Actions
+  leaves out, by the id `toolbar.addCommand` takes for it. A default Quick Action that this selection does not offer,
+  such as Make Clipping Mask with a raster image in front or Create Outlines with perspective text that has stored
+  frame paint, is an error. Adding `select.globalEdit` is an error because the Global Edit control already runs it.
+  This applies even when the control is hidden.
+- `ui.quickActions.remove {command}` takes a button out. A default Quick Action stays out until it is added
+  again or the kind is reset.
+- `ui.quickActions.move {command, by}` swaps a button with the previous (-1) or next (1) button shown for the
+  selection, skipping hidden entries in the saved order.
+- `ui.quickActions.reset {kind?}` shows the default Quick Actions again for `kind`
+  (omitted or null: the kind of the selection) and answers `{kind, reset}`. `reset` is true if it removed a saved
+  arrangement for that kind, even if the visible buttons stayed the same.
+- `ui.quickActions.list {}` answers
+  `{kind, changed, actions: [{command, label}], more: [{command, label, shown, addable}]}`: the buttons the panel shows
+  and the rows of the More Quick Actions menu. `actions[].label` is the button's label. `shown` is true for a command
+  the Quick Actions show already, and `addable` is true for a command Add to Quick Actions can add. For one selected
+  image, Object › Image Trace › Make counts as shown, since the Image Trace button before the Quick Actions runs it.
+  `addable` is false for every command while the kind holds 64 commands. The answer is the selection's also with the
+  Artboard tool, while the panel shows the artboard controls instead.
+
+`add`, `remove` and `move` answer `{kind, changed, actions}`. Errors leave the Quick Actions arrangement unchanged.
+All three require a selection and a known command. `add` refuses a command already shown or run by the Image Trace
+button, and a 65th command for one kind. `remove` and `move` require a shown button. `move` also requires `by` to
+be -1 or 1 and a shown neighbor in that direction. A default Quick Action shows only while the selection offers it,
+also after the user moved it. The changes are kept in the preferences, and a kind whose list is back to the default
+one is not kept.
+
+```json
+{"name":"invoke_menu","arguments":{"command":"ui.quickActions.add","params":{"command":"object.hide"}}}
+{"name":"invoke_menu","arguments":{"command":"ui.quickActions.move","params":{"command":"object.hide","by":-1}}}
 ```
 
 ## Help search

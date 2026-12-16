@@ -744,11 +744,13 @@ static PANEL_MENUS: &[PanelMenuSource] = &[
     menu!(script_console::ID, script_console),
     menu!(retype::ID, retype, run: retype::command),
     menu!("actions", actions_menu),
+    menu!("properties", quick_actions_menu, run: quick_actions_menu::command),
     menu!(crate::addons::packaging::ID, packaging_menu, run: runs_none),
 ];
 
 use crate::addons::packaging as packaging_menu;
 use actions::menu as actions_menu;
+use properties::quick_actions as quick_actions_menu;
 
 /// The rows of panel `id`'s (≡) menu; none for a panel without a menu of its own.
 pub(crate) fn panel_rows(app: &VectorcraftApp, id: &str) -> Vec<PanelRow> {
