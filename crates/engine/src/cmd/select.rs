@@ -1586,7 +1586,7 @@ fn same_graphic_style(s: &mut Session, _: &Value) -> Result<Value> {
         if !(st.editable_in_isolation())(layer.id) {
             return Err(bad(cmd, "the targeted layer is unavailable"));
         }
-        (layer, true)
+        (layer, false)
     } else {
         let (refn, members) = same_reference(st, cmd)?;
         let owner = if members { refn } else { super::appearance::selected_appearance_owner(st, refn) };

@@ -8655,9 +8655,9 @@ linked:
 `graphicStyle.new` can make a style from it, and `graphicStyle.redefine` leaves its look as it was and unlinks it,
 whether it is the source or a linked object. `graphicStyle.list` returns each style with the ids linked to it and the
 linked style of the object shown in the Appearance panel. `select.same.graphicStyle` selects objects that share the
-targeted layer's linked style. Without a targeted layer, it uses the first eligible selected object. In that case,
-compound members match by the style that draws them, including in isolation within a compound shape. In isolation
-within a compound path, member paths match by their own graphic style links.
+targeted layer's linked style. Without a targeted layer, it uses the first eligible selected object. Compound
+members match by the style that draws them, including in isolation within a compound shape. In isolation within
+a compound path, member paths match by their own graphic style links.
 Styles keep placed gradients relative to the bounds of the object they were made from, and each object a
 style is applied to gets them at the same place relative to its own bounds.
 

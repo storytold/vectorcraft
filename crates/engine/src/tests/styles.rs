@@ -564,6 +564,30 @@ fn select_same_graphic_style_uses_the_targeted_layers_link() {
 }
 
 #[test]
+fn select_same_graphic_style_from_a_targeted_layer_uses_the_compounds_style_for_members() {
+    let mut s = session();
+    let separate = rect(&mut s, 10.0);
+    set_fill(&mut s, separate, "#ff0000");
+    run(&mut s, "graphicStyle.new", json!({"name": "Red"}));
+    let member = rect(&mut s, 100.0);
+    run(&mut s, "graphicStyle.apply", json!({"name": "Red"}));
+    let sibling = rect(&mut s, 130.0);
+    set_fill(&mut s, sibling, "#0000ff");
+    run(&mut s, "graphicStyle.new", json!({"name": "Blue"}));
+    run(&mut s, "select.set", json!({"ids": [member.0, sibling.0]}));
+    run(&mut s, "object.compoundShape.make", json!({}));
+    run(&mut s, "graphicStyle.apply", json!({"name": "Blue"}));
+    assert!(linked(&mut s, "Red").contains(&member.0));
+
+    let empty = NodeId(run(&mut s, "layer.new", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "graphicStyle.apply", json!({"id": empty.0, "name": "Red"}));
+    run(&mut s, "layer.target", json!({"id": empty.0}));
+    assert!(s.doc().unwrap().selection.objects.is_empty());
+    run(&mut s, "select.same.graphicStyle", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, [separate]);
+}
+
+#[test]
 fn select_same_appearance_attribute() {
     let mut s = session();
     let a = rect(&mut s, 10.0);
