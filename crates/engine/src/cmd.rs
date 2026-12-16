@@ -1006,14 +1006,19 @@ pub use docmenu::guide_indexes;
 pub(crate) use edit::{Unrecorded, artboard_tool_picks, settle_interaction, typing_in_progress};
 /// The Layers panel refuses the drops `layer.move` refuses: into a locked layer or group.
 pub use layer::locked_within;
-pub(crate) use object::bounds_rewrite;
+pub(crate) use object::{bounds_rewrite, transform_with_snap_warning};
 pub(crate) use object::{keep_aligned_in, refresh_pixel_aligned, refresh_positional_masks};
 /// The rules `object.scale`, `object.reflect` and `object.shear` check their params with.
 pub use object::{reflect_axis, scale_factors, shear_tangent};
-pub(crate) use paint::{asks_defaults_only, painting_tool_of};
+pub(crate) use paint::painting_tool_of;
 pub use plugin_call::{Location, ParamsPlace, key_location, location_in, location_keys};
 pub use select::SIMILAR;
 pub(crate) use vectorcraft_doc::range::parse_range;
+
+/// Whether the command explicitly requests the default-paint route, before it runs.
+pub(crate) fn asks_defaults_only(id: &str, p: &Value) -> bool {
+    paint::asks_defaults_only(p) || (id == "paint.sampleColor" && xform::sample_has_empty_ids(p))
+}
 
 /// What the fill and stroke proxies read from the selected objects, kept with the selection
 /// ([`crate::doc_state::SelectionRecord`]).

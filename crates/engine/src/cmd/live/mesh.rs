@@ -4,10 +4,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use craft_geom::kurbo::{ParamCurveExtrema, ParamCurveNearest, QuadBez};
 use craft_geom::{Affine, BezPath, FillRule, Line, ParamCurve, PathData, PathSeg, Rect, Vec2};
+use vectorcraft_color::cms::{IccProfile, ProfileKind};
 use vectorcraft_doc::hit::exact_segment_winding;
-use vectorcraft_doc::{LineCap, StrokeAlign, StrokeLayer};
+use vectorcraft_doc::{ColorMode, ImageBlob, ImageObject, LineCap, StrokeAlign, StrokeLayer};
 use vectorcraft_render::effects::stroke::{Dot, aligned_width, dash, dash_kept, is_closed, stroke_pieces};
 
+use super::super::colormgmt::{CMYK_BPC_WARNING, doc_cms};
 use super::common::{fix_ids, ids_json, is_mesh, replace_with, roots_param, selected_of};
 use super::envelope::{outline_of, rows_cols};
 use super::{
@@ -37,12 +39,15 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
     let global_edit = s.doc()?.global_edit.is_some();
     // Keep each object's refusal with its cause, which may be shared by other objects.
     let mut skipped = BTreeMap::new();
+    let mut profile_warnings = Vec::new();
     let (direct_indices, propagation) = s.edit_with_mesh_creation("Create Gradient Mesh", settings, &roots, |d, sel| {
         let mut out = vec![];
         let mut indices = BTreeMap::new();
         let mut refused = None;
+        let mut last_image_samples = None;
         for id in &roots {
             let Some(n) = d.node(*id).cloned() else { continue };
+            let mut image_warnings = Vec::new();
             let made = if let NodeKind::Image(im) = &n.kind {
                 if n.is_distorted_image() {
                     let e = super::super::xform::distorted_image_error(C, *id);
@@ -52,10 +57,13 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
                     continue;
                 }
                 // An embedded image: the points take the picture's colours there.
-                check_mesh_target(d, n.id).and_then(|()| image_mesh(d, im, rows, cols)).and_then(|mut m| {
-                    m.highlight(app, highlight);
-                    settings.place_lines(m)
-                })
+                check_mesh_target(d, n.id)
+                    .and_then(|()| image_mesh(d, im, n.extras().embedded_profile, (rows, cols), &mut last_image_samples))
+                    .and_then(|(mut m, warnings)| {
+                        image_warnings = warnings;
+                        m.highlight(app, highlight);
+                        settings.place_lines(m)
+                    })
             } else {
                 match mesh_outline(d, &n) {
                     Ok(Some(path)) => settings.path_mesh(d, &n, path, Affine::IDENTITY),
@@ -78,6 +86,7 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
             let grid = global_edit.then(|| (NEXT_MESH_GRID.fetch_add(1, Ordering::Relaxed), Affine::IDENTITY));
             set_mesh(d.node_mut(*id).ok_or(EngineError::NoNode(*id))?, m, grid);
             out.push(*id);
+            profile_warnings.extend(image_warnings);
         }
         if out.is_empty() {
             return Err(refused.unwrap_or_else(|| bad(C, "select a path, a compound path or an embedded image")));
@@ -104,16 +113,17 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
         r["index"] = json!(index);
     }
     let peer_warnings: Vec<_> = propagation.mesh_refusals.into_values().map(|reason| bad(C, reason).to_string()).collect();
-    // The status bar shows each cause once, including refusals of peers outside the request.
+    // The status bar shows profile warnings and each cause once, including refusals of peers outside the request.
     let mut seen = BTreeSet::new();
-    let reasons: Vec<_> = skipped
-        .iter()
-        .map(|(_, reason, status)| status.unwrap_or(reason))
+    let reasons: Vec<_> = profile_warnings
+        .into_iter()
+        .chain(skipped.iter().map(|(_, reason, status)| status.unwrap_or(reason)))
         .chain(peer_warnings.iter().map(String::as_str))
         .filter(|reason| seen.insert(*reason))
         .collect();
     if !reasons.is_empty() {
         r["warning"] = json!(reasons.join("; "));
+        r["warningDetails"] = json!(reasons);
     }
     if !skipped.is_empty() {
         r["skipped"] = json!(skipped.iter().map(|(id, reason, _)| json!({"id": id.0, "reason": reason})).collect::<Vec<_>>());
@@ -160,6 +170,7 @@ impl MeshCreate {
         }
         let Self { rows, cols, app, highlight, .. } = self;
         let mesh = match n.appearance.fill_paint() {
+            Paint::Gradient(g) if g.contour().is_some() => return Err("a contour gradient cannot become a gradient mesh"),
             // Sample in the object's own coordinates, over the drawn bounds of its fill.
             Paint::Gradient(g) => bounds.and_then(|b| {
                 let sample = gradient_sampler(&g, b, d);
@@ -875,8 +886,16 @@ impl DotEdges {
 
 /// Create Gradient Mesh on an embedded image: a `rows` × `cols` mesh over the picture's rectangle
 /// (placed with the image's transform), each point taking the average colour and opacity of the
-/// area around it. Linked images are refused: the documentation allows embedded ones only.
-fn image_mesh(d: &Document, im: &vectorcraft_doc::ImageObject, rows: u32, cols: u32) -> std::result::Result<GradientMesh, &'static str> {
+/// area around it. A CMYK image's points take its ink amounts as CMYK colors. Other images' points
+/// take their RGB pixels, which a CMYK document separates through its color settings. Linked
+/// images are refused because the command requires an embedded image.
+fn image_mesh(
+    d: &Document,
+    im: &ImageObject,
+    embedded_profile: bool,
+    (rows, cols): (u32, u32),
+    last_samples: &mut Option<PreparedImageMesh>,
+) -> std::result::Result<(GradientMesh, Vec<&'static str>), &'static str> {
     if im.link.is_some() {
         return Err("a linked image can't become a gradient mesh: embed it first");
     }
@@ -884,18 +903,101 @@ fn image_mesh(d: &Document, im: &vectorcraft_doc::ImageObject, rows: u32, cols: 
     if im.width == 0 || im.height == 0 || !xf.iter().all(|k| k.is_finite()) {
         return Err("the image has no usable size or position");
     }
-    let samples = d.images.get(&im.key).and_then(|b| b.grid_samples(rows, cols)).ok_or("the image's pixels can't be read")?;
+    let blob = d.images.get(&im.key).ok_or("the image's pixels can't be read")?;
     let (w, h) = (im.width as f64, im.height as f64);
     let at = |u: f64, v: f64| im.xf * Point::new(u * w, v * h);
     if ![at(0.0, 0.0), at(1.0, 0.0), at(0.0, 1.0), at(1.0, 1.0)].iter().all(|p| p.x.abs() < 1e15 && p.y.abs() < 1e15) {
         return Err("the image has no usable size or position");
     }
+    // Grid dimensions and destination stay fixed during the command. Keep one grid for repeated
+    // placements, whose transforms are applied below. The profile choice can affect the warning.
+    if last_samples.as_ref().is_some_and(|last| last.key != im.key || last.embedded_profile != embedded_profile) {
+        *last_samples = None;
+    }
+    let prepared = last_samples.get_or_insert_with(|| PreparedImageMesh {
+        key: im.key.clone(),
+        embedded_profile,
+        samples: image_mesh_samples(d, blob, embedded_profile, rows, cols),
+    });
+    let (samples, warnings) = prepared.samples.as_ref().map_err(|&why| why)?;
     let cols_n = cols as usize + 1;
     let steps = |n: u32| (0..=n).map(|i| i as f64 / n as f64).collect::<Vec<_>>();
-    Ok(GradientMesh::from_grid(&steps(cols), &steps(rows), &at, &|r, c, _| {
-        let [pr, pg, pb, pa] = samples.get(r * cols_n + c).copied().unwrap_or([0; 4]);
-        (Color::rgb8(pr, pg, pb), pa as f32 / 255.0)
-    }))
+    let mesh = GradientMesh::from_grid(&steps(cols), &steps(rows), &at, &|r, c, _| samples[r * cols_n + c]);
+    Ok((mesh, warnings.clone()))
+}
+
+type ImageMeshSamples = (Vec<(Color, f32)>, Vec<&'static str>);
+
+struct PreparedImageMesh {
+    key: String,
+    embedded_profile: bool,
+    samples: std::result::Result<ImageMeshSamples, &'static str>,
+}
+
+fn image_mesh_samples(
+    d: &Document,
+    blob: &ImageBlob,
+    embedded_profile: bool,
+    rows: u32,
+    cols: u32,
+) -> std::result::Result<ImageMeshSamples, &'static str> {
+    const UNREADABLE: &str = "the image's pixels can't be read";
+    const RECOVERED: &str = "The image's inks couldn't be read. The mesh uses the recovered RGB pixels.";
+    let unit = |v| f32::from(v) / 255.0;
+    let (ink_grid, recovered) = match blob.grid_cmyk_samples(rows, cols) {
+        Ok(grid) => (grid, false),
+        Err(_) => (None, true),
+    };
+    if let Some(grid) = ink_grid {
+        let warning = embedded_profile.then(|| blob.cmyk_icc_profile()).flatten().and_then(|profile| {
+            let cms = doc_cms(d);
+            let same = cms.cmyk_icc_bytes().is_ok_and(|document| document.as_ref() == profile.as_slice());
+            (!same && cms.with_cmyk_icc(&profile).is_ok())
+                .then_some("The mesh uses the document's CMYK profile. Keeping the image's inks may change how its colors look.")
+        });
+        return Ok((grid.into_iter().map(|([c, m, y, k], alpha)| (Color::cmyk(c, m, y, k), alpha)).collect(), warning.into_iter().collect()));
+    }
+    if d.color_mode == ColorMode::Rgb {
+        let grid = blob.grid_samples(rows, cols).ok_or(UNREADABLE)?;
+        return Ok((
+            grid.into_iter().map(|[r, g, b, alpha]| (Color::rgb8(r, g, b), unit(alpha))).collect(),
+            recovered.then_some(RECOVERED).into_iter().collect(),
+        ));
+    }
+    let (grid, profile, model) = blob.grid_samples_with_profile(rows, cols).ok_or(UNREADABLE)?;
+    let cms = doc_cms(d);
+    let intent = cms.settings().intent;
+    let source =
+        profile.as_deref().filter(|_| !recovered).and_then(|bytes| IccProfile::from_bytes(None, bytes).ok()).filter(|source| source.kind == model);
+    let mut fallback = profile.is_some() && source.is_none() && !recovered;
+    let mut bpc_skipped = false;
+    let samples = grid
+        .into_iter()
+        .map(|(rgb, alpha)| {
+            let profiled = source.as_ref().and_then(|source| {
+                let values = if model == ProfileKind::Gray { &rgb[..1] } else { &rgb[..] };
+                if let Some(separated) =
+                    cms.profile_to_cmyk_with_status(source, values, intent).filter(|(inks, _)| inks.iter().all(|v| v.is_finite()))
+                {
+                    return Some(separated);
+                }
+                fallback = true;
+                source
+                    .to_srgb_into(values, intent)
+                    .filter(|rgb| rgb.iter().all(|v| v.is_finite()))
+                    .map(|rgb| cms.assumed_srgb_to_cmyk_with_status(rgb, intent))
+            });
+            let ([c, m, y, k], skipped) = profiled.unwrap_or_else(|| cms.assumed_srgb_to_cmyk_with_status(rgb, intent));
+            bpc_skipped |= skipped;
+            (Color::cmyk(c, m, y, k), alpha)
+        })
+        .collect();
+    let warning = if recovered {
+        Some(RECOVERED)
+    } else {
+        fallback.then_some("The image's color profile couldn't be used directly. Its colors were separated through sRGB.")
+    };
+    Ok((samples, warning.into_iter().chain(bpc_skipped.then_some(CMYK_BPC_WARNING)).collect()))
 }
 
 /// Run `f` on the gradient mesh `p.id` (one undo step `label`); with `envelopes`, a mesh

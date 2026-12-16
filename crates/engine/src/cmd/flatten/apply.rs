@@ -806,7 +806,7 @@ fn ramp_fill(elems: &[Elem], sources: &[usize], path: &PathData, placed: &Placed
     }
     let stops = stops.into_iter().map(|(t, c)| GradientStop { opacity: c[4], ..GradientStop::new(t, color(c)) }).collect();
     let gradient = Gradient { stops, spread: g.gradient.spread, repeats: g.gradient.repeats, ..Gradient::new(g.gradient.kind, vec![]) };
-    let paint = GradientPaint { gradient, geom: g.geom, angle: g.angle, swatch: None, freeform: None };
+    let paint = GradientPaint { geom: g.geom, angle: g.angle, ..GradientPaint::new(gradient) };
     // Writers unroll spread gradients over the region bounds. Refuse both truncated runs and
     // stop-budget reduction: either would change a fit already accepted at our tolerance.
     if paint.gradient.is_spread() {

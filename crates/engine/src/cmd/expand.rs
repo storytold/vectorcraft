@@ -508,6 +508,16 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
         let _ = run_raw(s, "object.path.outlineStroke", &json!({}));
     }
     if fill {
+        let doc = &s.doc()?.doc;
+        let mut contour = false;
+        for root in selected_roots(s)?.iter().filter_map(|id| doc.node(*id)) {
+            root.walk(&mut |n| {
+                contour |= n.appearance.items.iter().any(|i| matches!(gradient_fill(i), Some((_, g)) if g.contour().is_some()));
+            });
+        }
+        if contour {
+            return Err(bad(C, "Contour gradients cannot be expanded to vector objects or gradient meshes. Use Rasterize to bake their appearance."));
+        }
         let _ = expand_gradient_fills(s, to);
         let _ = expand_pattern_fills(s);
     }

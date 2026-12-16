@@ -28,7 +28,7 @@ pub use arrow::{Arrow, StrokePieces, cap_extent, stroke_pieces};
 pub use dash::{Dashed, Dot, dash, dash_kept, dot_outline};
 pub use expand::expand;
 pub use gradient::{Slice, WrittenSlices, gradient_meshes, gradient_slices, written_slices};
-pub use outline::{OUTLINE_TOL, Written, WrittenShape, for_writer, is_plain, outline_region};
+pub use outline::{OUTLINE_TOL, Written, WrittenShape, contour_region, for_writer, is_plain, outline_region};
 pub use width::{round_cap_support, width_outline};
 
 /// Arc-length accuracy for dashing and trimming (document points).
@@ -77,7 +77,8 @@ type Stroker = fn(&BezPath, &kurbo::Stroke, f64) -> BezPath;
 
 /// [`line_outline`], with `stroker` outlining the parts of one width.
 fn outline_by(stroker: Stroker, line: &BezPath, st: &StrokeLayer, width: f64, tol: f64) -> BezPath {
-    if line.elements().is_empty() || width <= 0.0 || !width.is_finite() {
+    // A zero-reach profile would only trace coincident edges, even at the display width floor.
+    if line.elements().is_empty() || width <= 0.0 || !width.is_finite() || st.profile_max() == 0.0 {
         return BezPath::new();
     }
     let tol = tol.max(1e-4);
