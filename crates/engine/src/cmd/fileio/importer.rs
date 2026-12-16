@@ -298,6 +298,7 @@ pub(super) fn load(name: &str, bytes: &[u8], plugin: &Plugin, p: &Value) -> Resu
     }
     doc.title = file_name(name);
     Ok(Loaded {
+        visual_mismatch: false,
         doc,
         format,
         warnings,

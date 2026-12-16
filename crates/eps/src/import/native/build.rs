@@ -131,7 +131,7 @@ pub(super) fn build_without_page(
         return Err(Box::new(structure));
     };
     let (styles, own_size) = (structure.styles_read, structure.symbols_own_size);
-    let built = build_weighing(structure, data, None, Page::Artboard, false, false, 1.0, &mut None, text).map(|(mut doc, notes)| {
+    let built = build_weighing(structure, data, None, Page::Artboard, false, false, 1.0, &mut None, text, &mut false).map(|(mut doc, notes)| {
         if scale != 1.0 {
             // The graphic styles read from the file are drawn in its units too.
             scale_read_document(&mut doc, scale, styles, own_size);
@@ -317,7 +317,7 @@ pub(super) fn build_from(
     trust: bool,
     unit: f64,
 ) -> Result<(Document, Vec<String>), String> {
-    build_weighing(structure, data, visible, page, outlined, trust, unit, &mut None, &mut ReadText::default())
+    build_weighing(structure, data, visible, page, outlined, trust, unit, &mut None, &mut ReadText::default(), &mut false)
 }
 
 /// Report page sizes in points and their ratio when both dimensions are proportional.
@@ -355,6 +355,7 @@ pub(super) fn build_weighing(
     unit: f64,
     free: &mut Option<Vec<usize>>,
     text: &mut ReadText,
+    visual_mismatch: &mut bool,
 ) -> Result<(Document, Vec<String>), String> {
     let Structure {
         mut doc,
@@ -669,6 +670,7 @@ pub(super) fn build_weighing(
                             let layers = Placements { doc: &doc, unseen, other: other.as_ref(), drawn: &envelopes_drawn, places: &places };
                             let found = keep_differing_typed(&frame, &mut view, &layers, &threaded_frames, &shown, reflow, free);
                             let Some((kept, unseen, kept_notes, typed)) = found else {
+                                *visual_mismatch = true;
                                 return Err(why);
                             };
                             doc = kept;

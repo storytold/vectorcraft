@@ -60,7 +60,7 @@ use compare::{
 };
 pub use layers::{
     AiLayers, ai_alone, ai_alone_decoded, ai_alone_on_page, ai_alone_on_page_decoded, ai_alone_with, ai_layers_alone, ai_layers_alone_decoded,
-    ai_opened_artboard, ai_opened_artboard_decoded, decode_ai_private, layered_ai, layered_ai_from,
+    ai_opened_artboard, ai_opened_artboard_decoded, decode_ai_private, layered_ai, layered_ai_from, layered_ai_with_mismatch,
 };
 pub(super) use layers::{layered, program_alone};
 pub(crate) use slots::MAX_TEXT;
