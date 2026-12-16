@@ -1,9 +1,9 @@
 //! Smooth Bridge: the outline in place of the circles or above them, one undo step, the radius or
 //! gap, many circles joined to their neighbors within reach, and what it refuses.
 
+use craft_geom::kurbo::Shape;
 use serde_json::{Value, json};
 use vectorcraft_doc::{LiveShape, NodeId, NodeKind};
-use vectorcraft_geom::kurbo::Shape;
 
 use crate::Session;
 
@@ -226,7 +226,7 @@ fn ids(v: &Value) -> Vec<NodeId> {
     v.as_array().unwrap().iter().map(|i| NodeId(i.as_u64().unwrap())).collect()
 }
 
-fn path(s: &Session, id: NodeId) -> vectorcraft_geom::PathData {
+fn path(s: &Session, id: NodeId) -> craft_geom::PathData {
     s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().clone()
 }
 
@@ -246,7 +246,7 @@ fn a_grid_of_circles_joins_each_to_its_neighbors_in_one_shape() {
     // Its outline and a hole in each square of four circles, which no diagonal bridge fills.
     let outline = path(&s, g[8]);
     assert_eq!(outline.subpaths.len(), 5, "{}", outline.subpaths.len());
-    let inside = |p: &vectorcraft_geom::PathData, x: f64, y: f64| p.to_bezpath().winding(vectorcraft_geom::kurbo::Point::new(x, y)) != 0;
+    let inside = |p: &craft_geom::PathData, x: f64, y: f64| p.to_bezpath().winding(craft_geom::kurbo::Point::new(x, y)) != 0;
     assert!(inside(&outline, 112.0, 100.0) && inside(&outline, 100.0, 112.0) && !inside(&outline, 112.0, 112.0));
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(top_level(&s), g);

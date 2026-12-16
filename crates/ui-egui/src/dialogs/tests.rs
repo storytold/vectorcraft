@@ -477,6 +477,36 @@ fn split_into_grid_opens_at_the_selections_size_and_previews() {
     assert_eq!(objects(&app), 6);
 }
 
+/// Leaving a Split Into Grid field on text that is not a number cancels the typing, and the grid goes back to what it
+/// was before it.
+#[test]
+fn a_canceled_split_into_grid_number_restores_the_grid() {
+    use craft::ui::contract::Role as Control;
+    use egui::{Key, Modifiers};
+
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 112, "height": 62})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1280.0, 1100.0));
+    assert!(super::object_dialogs::open_from_menu(&mut panel.app(), "object.path.splitIntoGrid"));
+    panel.frame();
+    for name in ["Rows:", "Height:", "Rows: Gutter:", "Columns: Total:"] {
+        let before = fields(&panel.app());
+        panel.click_role(name, Control::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("4");
+        assert_ne!(fields(&panel.app()), before, "typing into {name} proposes a value");
+        panel.type_text("x");
+        panel.key(Key::Tab, Modifiers::NONE);
+        panel.frame();
+        assert!(is_open(&panel.app()), "leaving {name} keeps the dialog open");
+        assert_eq!(fields(&panel.app()), before, "leaving {name} on text that is not a number restores the grid");
+    }
+}
+
 #[test]
 fn the_transform_effect_dialog_has_its_controls_previews_them_and_shows_them_again() {
     let mut app = app();
@@ -663,7 +693,7 @@ fn transform_each_absolute_shows_the_size_the_objects_share() {
     assert_eq!((num(&app, "absH"), num(&app, "absV")), (60.0, 20.0), "not the 170 pt the two together span");
 }
 
-/// Each object is measured by its own box, as the Transform panel and the Control bar show it: rotated circles of one size
+/// Each object is measured by its own box, rotated with it: rotated circles of one size
 /// read as that size, though their axis-aligned bounds differ by a hair (a rotated Bezier circle's bounding box runs
 /// slightly larger than the circle).
 #[test]
@@ -749,6 +779,122 @@ fn transform_each_absolute_measures_the_compound_a_member_stands_for() {
     app.run("select.add", json!({"ids": [inner]})).unwrap();
     open_each(&mut app, true);
     assert_eq!((num(&app, "absH"), num(&app, "absV")), (100.0, 100.0), "the compound's size, not the member's");
+}
+
+/// Leaving a Transform Each number field on text that is not a number cancels the typing, and the field goes back to
+/// the value it had before it.
+#[test]
+fn a_canceled_transform_each_number_restores_the_value_before_it() {
+    use craft::ui::contract::Role as Control;
+    use egui::{Key, Modifiers};
+
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 60, "height": 20})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1280.0, 1100.0));
+    open_each(&mut panel.app(), false);
+    panel.frame();
+    let state = |panel: &Panel| fields(&panel.app());
+    for name in ["Scale Horizontal:", "Move Vertical:", "Angle:"] {
+        let before = state(&panel);
+        panel.click_role(name, Control::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("30");
+        assert_ne!(state(&panel), before, "typing into {name} proposes a value");
+        panel.type_text("x");
+        panel.key(Key::Tab, Modifiers::NONE);
+        panel.frame();
+        assert!(is_open(&panel.app()), "leaving {name} keeps the dialog open");
+        assert_eq!(state(&panel), before, "leaving {name} on text that is not a number restores it");
+    }
+}
+
+/// Types `text` into the number field `name` of the open dialog and leaves it with Tab.
+fn type_scale(panel: &mut crate::tests::panel_harness::Panel, name: &str, text: &str) {
+    use craft::ui::contract::Role as Control;
+    use egui::{Key, Modifiers};
+
+    panel.click_role(name, Control::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text(text);
+    panel.key(Key::Tab, Modifiers::NONE);
+    panel.frame();
+}
+
+/// The Transform effect's Scale fields keep a fraction of a percent: the field shows it, the dialog holds it and the
+/// applied effect scales by it (#11123).
+#[test]
+fn the_transform_effect_scale_keeps_a_fraction_of_a_percent() {
+    use craft::ui::contract::Role as Control;
+
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app();
+    let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.all", json!({})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1280.0, 1100.0));
+    panel.app().run("effect.dialog", json!({"effect": "distort.transform"})).unwrap();
+    panel.frame();
+    type_scale(&mut panel, "Scale Horizontal:", "99.8");
+    type_scale(&mut panel, "Scale Vertical:", "50.25");
+    assert_eq!(panel.value_role("Scale Horizontal:", Control::SPIN_BUTTON).as_deref(), Some("99.8%"));
+    assert_eq!(panel.value_role("Scale Vertical:", Control::SPIN_BUTTON).as_deref(), Some("50.25%"));
+    let held = fields(&panel.app());
+    assert_eq!((held["scaleH"].as_f64(), held["scaleV"].as_f64()), (Some(99.8), Some(50.25)));
+    panel.click("OK");
+    panel.frame();
+    let app = panel.app();
+    assert!(!is_open(&app), "OK closes the dialog");
+    let params = &app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().appearance.effects[0].params;
+    assert_eq!((params["scaleH"].as_f64(), params["scaleV"].as_f64()), (Some(99.8), Some(50.25)));
+}
+
+/// A fraction with a unit typed into Move's Horizontal field moves the object by that part of the unit, whatever unit the
+/// document is in.
+#[test]
+fn a_fraction_of_an_inch_in_move_moves_by_half_an_inch() {
+    use crate::tests::panel_harness::Panel;
+
+    for units in ["Points", "Millimeters"] {
+        let mut app = app();
+        app.run("document.setUnits", json!({"units": units})).unwrap();
+        let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.all", json!({})).unwrap();
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1280.0, 1100.0));
+        assert!(crate::dialogs::object_dialogs::open_from_menu(&mut panel.app(), "object.move"));
+        panel.frame();
+        type_scale(&mut panel, "Horizontal", "1/2 in");
+        panel.click("OK");
+        panel.frame();
+        let app = panel.app();
+        assert!(!is_open(&app), "{units}: OK closes the dialog");
+        let x = app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().geometric_bounds().unwrap().x0;
+        assert!((x - 46.0).abs() < 1e-6, "{units}: the left edge is at {x}");
+    }
+}
+
+/// Object > Transform > Transform Each's Scale fields keep a fraction of a percent, as the Transform effect's do.
+#[test]
+fn transform_each_scale_keeps_a_fraction_of_a_percent() {
+    use craft::ui::contract::Role as Control;
+
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 60, "height": 20})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1280.0, 1100.0));
+    open_each(&mut panel.app(), false);
+    panel.frame();
+    type_scale(&mut panel, "Scale Horizontal:", "99.8");
+    assert_eq!(panel.value_role("Scale Horizontal:", Control::SPIN_BUTTON).as_deref(), Some("99.8%"));
+    assert_eq!(num(&panel.app(), "scaleH"), 99.8);
 }
 
 /// The corners in the open dialog, and those of the first object's first effect.

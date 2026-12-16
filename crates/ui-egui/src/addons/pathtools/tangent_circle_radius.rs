@@ -16,7 +16,7 @@ use vectorcraft_tools::addons::tangent_circle;
 
 use crate::VectorcraftApp;
 use crate::canvas::rulers::general_lengths;
-use crate::dialogs::host::{HeldOptions, open_held_with};
+use crate::dialogs::host::{HeldOptions, PreviewsOn as _, open_held_with, preview_canvas};
 use crate::dialogs::preview::LivePreview;
 
 /// The dialog's kind.
@@ -64,9 +64,10 @@ pub(crate) fn open(app: &mut VectorcraftApp, p: &Value) {
     let lengths = general_lengths(app);
     let fields = DialogFields::from_pairs([("radius", FieldValue::Number(radius))]);
     // The field has no bounds: a radius typed outside the tool's range is kept as typed and shows [`RADIUS_RANGE`].
+    let canvas = preview_canvas(app);
     let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |fields| {
         let rows = vec![Param::number("radius", tl!("Radius:"), radius, 1.0, 2).length(lengths)];
-        ParamDialog::new(KIND, tl!("Tangent Circle"), rows).values(Bind::bound(fields)).previews(true)
+        ParamDialog::new(KIND, tl!("Tangent Circle"), rows).values(Bind::bound(fields)).previews_on(true, canvas)
     });
     let cancel: Box<dyn FnOnce(&mut VectorcraftApp)> = Box::new(|app| {
         if let Some(mut open) = app.addon_dialogs.tangent_radius.take() {
@@ -133,7 +134,11 @@ fn circle(app: &VectorcraftApp, open: &mut Open, fields: &DialogFields) -> Resul
             found
         }
     };
-    found.map(|points| (r, points)).ok_or_else(no_circle)
+    let mut params = found.ok_or_else(no_circle)?;
+    if !app.session.prefs.select_newly_drawn_objects {
+        params["select"] = json!(false);
+    }
+    Ok((r, params))
 }
 
 /// Why the active document cannot take a new circle now: its target layer is locked or hidden. The draw would be
@@ -164,7 +169,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     let found = circle(app, &mut open, &fields);
     // Without a circle the preview rolls back; the preview reports its own failures on the status line.
     let previewed = match &found {
-        Ok((_, points)) => (previewing, points.clone()),
+        Ok((_, params)) => (previewing, params.clone()),
         Err(_) => (false, Value::Null),
     };
     let _ = preview.run(app, previewed.0, "Tangent Circle", DRAW, &previewed.1);
@@ -187,7 +192,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
 /// becomes the tool's when it is in the tool's range. Without a circle the dialog stays open.
 fn ok(app: &mut VectorcraftApp, result: &ParamResult) -> Result<(), String> {
     let Some(mut open) = app.addon_dialogs.tangent_radius.take() else { return Err(shown(tangent_circle::NO_CIRCLE)) };
-    let (r, points) = match circle(app, &mut open, &result.fields) {
+    let (r, params) = match circle(app, &mut open, &result.fields) {
         Ok(found) => found,
         Err(why) => {
             app.addon_dialogs.tangent_radius = Some(open);
@@ -196,7 +201,7 @@ fn ok(app: &mut VectorcraftApp, result: &ParamResult) -> Result<(), String> {
     };
     let auto = app.session.tool_options_of(tangent_circle::ID).get("autoUpdateDefault").and_then(Value::as_bool) == Some(true);
     // A failed commit leaves the interaction running: the dialog keeps its preview, so Cancel still ends it.
-    if let Err(e) = open.preview.clone().commit(app, DRAW, points) {
+    if let Err(e) = open.preview.clone().commit(app, DRAW, params) {
         app.addon_dialogs.tangent_radius = Some(open);
         return Err(e);
     }
@@ -272,6 +277,37 @@ mod tests {
         assert!(!confirm(app, id), "OK is off");
         frame(app);
         assert!(is_open(app));
+    }
+
+    #[test]
+    fn the_radius_dialog_follows_select_newly_drawn_objects() {
+        for select_new in [true, false] {
+            let mut app = app_with_lines(&[100, 140]);
+            app.run("prefs.set", json!({"key": "selectNewlyDrawnObjects", "value": select_new})).unwrap();
+            let before = app.session.doc().unwrap().selection.objects.clone();
+            assert_eq!(before.len(), 1);
+            let steps = undo_steps(&app);
+
+            click(&mut app, 150.0, 100.0, false);
+            click(&mut app, 200.0, 140.0, false);
+            frame(&mut app);
+            let st = app.session.doc().unwrap();
+            let children = st.doc.layers[0].children().unwrap();
+            assert_eq!(children.len(), 3);
+            let circle = children.last().unwrap().id;
+            let after = if select_new { vec![circle] } else { before.clone() };
+            assert_eq!(st.selection.objects, after);
+
+            assert!(press_ok(&mut app), "{}", app.ui.status);
+            assert_eq!((count(&app), undo_steps(&app)), (3, steps + 1));
+            assert_eq!(app.session.doc().unwrap().selection.objects, after);
+            app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(count(&app), 2);
+            assert_eq!(app.session.doc().unwrap().selection.objects, before);
+            app.run("edit.redo", json!({})).unwrap();
+            assert_eq!(count(&app), 3);
+            assert_eq!(app.session.doc().unwrap().selection.objects, after);
+        }
     }
 
     #[test]

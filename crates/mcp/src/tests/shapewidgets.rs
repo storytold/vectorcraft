@@ -36,7 +36,7 @@ fn a_corner_widget_double_click_with_a_shape_tool_requests_the_transform_panel()
 }
 
 /// The selected live polygon's sides, radius and transform.
-fn polygon(h: &mut Headless) -> (u32, f64, vectorcraft_geom::Affine) {
+fn polygon(h: &mut Headless) -> (u32, f64, craft_geom::Affine) {
     let st = h.session.doc().unwrap();
     let id = st.selection.objects[0];
     let vectorcraft_doc::NodeKind::Path { live, .. } = &st.doc.node(id).unwrap().kind else { panic!("not a path") };

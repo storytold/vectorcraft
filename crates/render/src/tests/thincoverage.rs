@@ -5,13 +5,59 @@ use vectorcraft_doc::{LineCap, LineJoin, StrokeLayer};
 /// How many lines a fill of `path` takes once flattened at `tol`.
 fn lines_at(path: &BezPath, tol: f64) -> usize {
     let mut n = 0;
-    vectorcraft_geom::flatten(path.iter(), tol, |el| n += usize::from(matches!(el, kurbo::PathEl::LineTo(_) | kurbo::PathEl::ClosePath)));
+    craft_geom::flatten(path.iter(), tol, |el| n += usize::from(matches!(el, kurbo::PathEl::LineTo(_) | kurbo::PathEl::ClosePath)));
     n
 }
 
 /// Whether `path` holds lines only.
 fn lines_only(path: &BezPath) -> bool {
     path.elements().iter().all(|el| !matches!(el, kurbo::PathEl::QuadTo(..) | kurbo::PathEl::CurveTo(..)))
+}
+
+/// A fixed three-quarter circle with its missing section in the lower-right quadrant.
+fn thin_arc() -> BezPath {
+    BezPath::from_svg("M.1 0 C.1 .05523 .05523 .1 0 .1 C-.05523 .1 -.1 .05523 -.1 0 C-.1 -.05523 -.05523 -.1 0 -.1").unwrap()
+}
+
+/// The thin path uses the trimmed band rather than drawing the full swept area.
+#[test]
+fn a_thin_stroke_uses_the_trimmed_outline_on_a_tight_turn() {
+    use crate::effects::stroke::{line_outline_untrimmed, with_trim_inner_lobes};
+    use kurbo::Point;
+
+    let (width, tol) = (0.3, 0.125);
+    let path = thin_arc();
+    let st = StrokeLayer::new(Paint::solid(Color::BLACK), width);
+    let lobe = Point::new(0.025, -0.025);
+    let band = Point::new(-0.14, 0.14);
+    let full = line_outline_untrimmed(&path, &st, width, 0.005);
+    let trimmed = with_trim_inner_lobes(true, || raster_stroke_outline(&path, &st, width, tol));
+    assert_ne!(full.winding(lobe), 0, "the full outline paints the lobe");
+    assert_eq!(trimmed.winding(lobe), 0, "the trimmed outline leaves the lobe out");
+    assert_ne!(trimmed.winding(band), 0, "the outer band stays painted");
+}
+
+#[test]
+fn near_the_lobe_cutoff_raster_and_writer_agree_at_every_scale() {
+    use crate::effects::stroke::{WrittenShape, for_writer, with_trim_inner_lobes};
+
+    let path = thin_arc();
+    let width = 0.21;
+    let st = StrokeLayer::new(Paint::solid(Color::BLACK), width);
+    for tol in [0.0625, 0.25] {
+        let (off, on) = (
+            with_trim_inner_lobes(false, || raster_stroke_outline(&path, &st, width, tol)),
+            with_trim_inner_lobes(true, || raster_stroke_outline(&path, &st, width, tol)),
+        );
+        assert_eq!(on, off, "the trim setting does not change the thin band below the cutoff");
+    }
+    with_trim_inner_lobes(true, || {
+        assert!(matches!(for_writer(&path, &st).shape, WrittenShape::Stroke { .. }));
+        let wide = StrokeLayer::new(Paint::solid(Color::BLACK), 0.3);
+        assert!(matches!(for_writer(&path, &wide).shape, WrittenShape::Fill(_)));
+        let empty = with_trim_inner_lobes(false, || raster_stroke_outline(&BezPath::new(), &st, width, 0.25));
+        assert_eq!(raster_stroke_outline(&BezPath::new(), &st, width, 0.25), empty);
+    });
 }
 
 /// A thin curved stroke's outline takes at most twice the lines the stroke's plain outline takes
@@ -138,7 +184,7 @@ fn thin_strokes_drawn_as_lines_keep_both_turns_of_a_curve() {
 fn close_smooth_anchors(gap: f64, handle: f64, zoom: f64) -> (BezPath, Vec<kurbo::Point>) {
     let path = close_smooth_path(gap, handle, zoom);
     let mut line = Vec::new();
-    vectorcraft_geom::flatten(path.iter(), 1e-3, |el| {
+    craft_geom::flatten(path.iter(), 1e-3, |el| {
         if let kurbo::PathEl::MoveTo(p) | kurbo::PathEl::LineTo(p) = el {
             line.push(p);
         }
@@ -154,7 +200,7 @@ fn from_curve(path: &BezPath, q: kurbo::Point) -> f64 {
 
 /// The path of [`close_smooth_anchors`].
 fn close_smooth_path(gap: f64, handle: f64, zoom: f64) -> BezPath {
-    use vectorcraft_geom::path::{Anchor, AnchorKind, PathData, SubPath};
+    use craft_geom::path::{Anchor, AnchorKind, PathData, SubPath};
     let dir = kurbo::Vec2::new(0.8, 0.6);
     let mut anchors = vec![
         Anchor::corner(kurbo::Point::new(0.0, 0.0)),
@@ -240,7 +286,7 @@ fn thin_strokes_along_long_handles_cover_the_curve_outline() {
         let o = raster_stroke_outline(&path, &st, w, tol);
         let fine = (tol / 8.0).min(w / 32.0);
         let mut want = BezPath::new();
-        vectorcraft_geom::flatten(crate::effects::stroke::line_outline(&path, &st, w, fine).iter(), fine, |el| want.push(el));
+        craft_geom::flatten(crate::effects::stroke::line_outline(&path, &st, w, fine).iter(), fine, |el| want.push(el));
         let bb = want.bounding_box().inflate(w, w);
         for i in 0..90 {
             for j in 0..90 {
@@ -289,7 +335,7 @@ fn fractional_curved_strokes_retain_coverage_between_notches() {
             let mut previous = 0.0;
             path.move_to((950.0, 500.0));
             let mut arcs = Vec::new();
-            let point = |r: f64, a: f64| vectorcraft_geom::Point::new(500.0 + r * a.cos(), 500.0 + r * a.sin());
+            let point = |r: f64, a: f64| craft_geom::Point::new(500.0 + r * a.cos(), 500.0 + r * a.sin());
             for degrees in [17.0_f64, 64.0, 119.0, 147.0, 201.0, 242.0, 313.0, 360.0] {
                 let a = degrees.to_radians();
                 let k = 4.0 / 3.0 * ((a - previous) / 4.0).tan();
@@ -345,7 +391,7 @@ fn fractional_curved_strokes_retain_coverage_between_notches() {
             }
             let mut node = Node::path(
                 d.alloc_id(),
-                vectorcraft_geom::PathData::from_bezpath(&path),
+                craft_geom::PathData::from_bezpath(&path),
                 Appearance::basic(Paint::None, Paint::solid(Color::BLACK), weight),
             );
             node.opacity = opacity;

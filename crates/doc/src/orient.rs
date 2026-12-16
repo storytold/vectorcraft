@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use vectorcraft_geom::{Affine, Point, Rect, Vec2, normalize_deg, union_opt};
+use craft_geom::{Affine, Point, Rect, Vec2, normalize_deg, union_opt};
 
 use crate::{Document, Node, NodeId, NodeKind, SymbolBoxes};
 
@@ -43,7 +43,20 @@ impl OrientedBox {
     }
     /// One of the 9 reference points (row-major from the box's own top-left), on the page.
     pub fn reference_point(&self, index: usize) -> Point {
-        self.to_doc() * vectorcraft_geom::reference_point(self.rect, index)
+        self.to_doc() * craft_geom::reference_point(self.rect, index)
+    }
+    /// The page-axis extents of `r` in the turned frame, for the pointer size hint.
+    pub fn shown_size(&self, r: Rect) -> (f64, f64) {
+        let (w, h) = (r.width(), r.height());
+        let angle = self.angle.abs();
+        if (angle - 90.0).abs() <= EPS_DEG {
+            return (h, w);
+        }
+        if angle == 0.0 || angle == 180.0 {
+            return (w, h);
+        }
+        let (sin, cos) = angle.to_radians().sin_cos();
+        (cos.abs() * w + sin.abs() * h, sin.abs() * w + cos.abs() * h)
     }
     /// The corners on the page: top-left, top-right, bottom-right, bottom-left of the box itself.
     pub fn corners(&self) -> [Point; 4] {
@@ -115,34 +128,264 @@ impl Node {
         }
     }
 
+    /// This object's center point (Attributes panel › Show Center), symbol instances measured by
+    /// their art from `symbols`: the center a live rectangle, ellipse, polygon or star was drawn
+    /// about ([`LiveShape::center`](crate::LiveShape::center)), else the center of its geometric
+    /// bounding box square to its own angle ([`Node::bbox_angle`]). None for an object with no
+    /// bounds and no finite live-shape center.
+    pub fn center_point_with(&self, symbols: &SymbolBoxes) -> Option<Point> {
+        if let Some(c) = self.live_shape().and_then(crate::LiveShape::center).filter(|c| c.x.is_finite() && c.y.is_finite()) {
+            return Some(c);
+        }
+        if self.bbox_angle == 0.0 {
+            return self.geometric_bounds_with(symbols).map(|b| b.center());
+        }
+        let frame = OrientedBox { angle: self.bbox_angle, rect: Rect::ZERO };
+        let rect = self.bounds_in_frame(symbols, frame.to_doc().inverse(), false)?;
+        Some(OrientedBox { rect, ..frame }.center())
+    }
+
     /// Bounds of this object as `a` would place it (geometric, or `visual` with its strokes),
     /// without changing it, symbol instances measured by their art from `symbols`
     /// ([`Node::geometric_bounds_with`]).
     pub fn bounds_in(&self, symbols: &SymbolBoxes, a: Affine, visual: bool) -> Option<Rect> {
+        self.bounds_after_transform(symbols, a, visual, false)
+    }
+
+    /// Measure in a rotated frame. Live layouts keep their document-space placements.
+    pub fn bounds_in_frame(&self, symbols: &SymbolBoxes, to_frame: Affine, visual: bool) -> Option<Rect> {
+        if to_frame == Affine::IDENTITY {
+            return if visual { self.visual_bounds_with(symbols) } else { self.geometric_bounds_with(symbols) };
+        }
+        self.bounds_after_transform(symbols, to_frame, visual, true)
+    }
+
+    /// Measures this object for sizing or moving it as a selection, in the frame `a` maps document
+    /// coordinates to ([`Node::bounds_in_frame`]). Hidden members move with the object. A member
+    /// clip group adds its frame when it shows art or a containing group paints it. A clip group
+    /// selected on its own keeps its frame when all its contents are hidden. An unclipped group
+    /// selected on its own keeps its editing bounds when all members are hidden.
+    pub fn transform_bounds_in(&self, symbols: &SymbolBoxes, a: Affine, visual: bool) -> Option<Rect> {
+        self.transform_bounds_with_member_paint_in(symbols, a, visual, false)
+    }
+
+    /// Measures Transform bounds with `painted` set when an enclosing container paints the
+    /// object's shape. The box includes those member shapes. The caller measures the enclosing
+    /// container's strokes separately.
+    pub fn transform_bounds_with_member_paint_in(&self, symbols: &SymbolBoxes, a: Affine, visual: bool, painted: bool) -> Option<Rect> {
+        let bounds = self.measure_after_transform(symbols, a, visual, true, true, painted);
+        if bounds.is_none() && self.all_group_members_hidden(painted) {
+            return self.bounds_in_frame(symbols, a, visual);
+        }
+        bounds
+    }
+
+    /// Returns whether this is an unclipped container with no members that add selection bounds.
+    /// `painted` indicates that an enclosing container paints along its members.
+    pub fn all_group_members_hidden(&self, painted: bool) -> bool {
+        matches!(self.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. })
+            && self.drawn_children().all(|child| child.adds_no_selection_bounds(painted || self.appearance.paints_members()))
+    }
+
+    /// Returns whether this member contributes no selection bounds. A clip group or clip layer
+    /// contributes its frame when it shows art or an enclosing container paints it.
+    pub fn adds_no_selection_bounds(&self, painted: bool) -> bool {
+        self.all_group_members_hidden(painted) || (!painted && self.is_clip_without_art())
+    }
+
+    /// Whether this object, or one of its members, is shown apart from a clipping frame. A hidden
+    /// object or a guide shows nothing. An unclipped group or layer shows art when a member it
+    /// draws does ([`Node::drawn_children`], an Image Trace object's source image in its source
+    /// view included) or when its appearance paints a member's shape. A clip group or layer shows
+    /// art when a member after its clipping path does, when the clipping path paints a background,
+    /// fill or stroke, or when the group's own appearance draws a fill or stroke. Any other object
+    /// shows art.
+    pub fn shows_art(&self) -> bool {
+        self.visible && self.shows_drawn_art()
+    }
+
+    /// [`Node::shows_art`] for an object its container draws, whatever its own visibility.
+    fn shows_drawn_art(&self) -> bool {
+        if self.is_guide() {
+            return false;
+        }
         match &self.kind {
-            NodeKind::Group { clip: false, .. } => {
+            NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } => {
+                let paints_members = self.appearance.paints_members();
+                self.drawn_children().any(|child| child.shows_drawn_art() || (paints_members && child.has_member_shape()))
+            }
+            NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
+                let Some((clip, members)) = children.split_first() else { return false };
+                if members.iter().any(|child| child.shows_art()) || self.appearance.has_drawn_fill() || self.appearance.has_drawn_stroke() {
+                    return true;
+                }
+                let paint = clip.clip_paint();
+                [paint.background, paint.fill, paint.stroke].iter().flatten().any(|part| part.visible)
+            }
+            _ => true,
+        }
+    }
+
+    /// Returns whether this visible object supplies a shape for a containing group's paint.
+    fn has_member_shape(&self) -> bool {
+        self.visible
+            && match &self.kind {
+                NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => true,
+                NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } => self.geometric_bounds().is_some(),
+                NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+                    self.is_compound_shape() || children.iter().any(|child| child.has_member_shape())
+                }
+                _ => crate::live::is_live(self),
+            }
+    }
+
+    /// Whether this is a clip group or clip layer that shows no art ([`Node::shows_art`]), whatever
+    /// its own visibility.
+    fn is_clip_without_art(&self) -> bool {
+        matches!(self.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. }) && !self.shows_drawn_art()
+    }
+
+    fn bounds_after_transform(&self, symbols: &SymbolBoxes, a: Affine, visual: bool, frame: bool) -> Option<Rect> {
+        self.measure_after_transform(symbols, a, visual, frame, false, false)
+    }
+
+    /// Measures editing bounds, or with `selection`, selection bounds. `painted` keeps clip frames
+    /// used by enclosing appearances when measuring a selection.
+    fn measure_after_transform(&self, symbols: &SymbolBoxes, a: Affine, visual: bool, frame: bool, selection: bool, painted: bool) -> Option<Rect> {
+        match &self.kind {
+            NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } if frame || !self.is_layer() => {
                 // The group's own strokes paint along its members, placed by `a` (as in `visual_bounds`).
-                let stroked = visual && self.appearance.painted_strokes().next().is_some();
-                self.editing_children().iter().fold(None, |acc, c| {
-                    let own = stroked.then(|| {
+                // A selection box also takes in the reach of the group's own contour fills.
+                let fills = selection && self.appearance.fill_outset() > 0.0;
+                let stroked = visual && (fills || self.appearance.painted_strokes().next().is_some());
+                let painted = painted || (selection && self.appearance.paints_members());
+                let measure = |acc, c: &Arc<Node>| {
+                    if selection && c.adds_no_selection_bounds(painted) {
+                        return acc;
+                    }
+                    let bounds = c.measure_after_transform(symbols, a, visual, frame, selection, painted);
+                    let own = if stroked && frame {
+                        match &c.kind {
+                            NodeKind::Repeat(_) if c.visible && !c.is_guide() => {
+                                let outset = self.appearance.outset();
+                                bounds.map(|b| b.inflate(outset, outset))
+                            }
+                            _ => c.container_paint_in_frame(&self.appearance, symbols, a, fills),
+                        }
+                    } else if stroked {
                         let mut placed = (**c).clone();
                         placed.transform(a, false);
                         placed.painted_by_container(&self.appearance, Some(symbols))
-                    });
-                    union_opt(union_opt(acc, c.bounds_in(symbols, a, visual)), own.flatten())
-                })
+                    } else {
+                        None
+                    };
+                    union_opt(union_opt(acc, bounds), own)
+                };
+                if selection {
+                    self.drawn_children().fold(None, measure)
+                } else {
+                    self.editing_children().iter().filter(|c| !self.is_layer() || c.visible || visual).fold(None, measure)
+                }
             }
-            NodeKind::Group { children, clip: true } => {
+            NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } if !(selection && a == Affine::IDENTITY) => {
                 let clip = children.first()?;
-                let stroked = matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_));
-                clip.bounds_in(symbols, a, visual && stroked)
+                if clip.clips_by_overlap() && !(visual && clip.extras().clip_pieces) {
+                    let placed = clip.in_measuring_frame(a, frame);
+                    return placed.clip_box(Some(symbols));
+                }
+                let stroked = matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_)) || clip.extras().clip_pieces;
+                clip.bounds_after_transform(symbols, a, visual && stroked, frame)
             }
+            _ if selection && a == Affine::IDENTITY => {
+                if visual {
+                    self.visual_bounds_with(symbols)
+                } else {
+                    self.geometric_bounds_with(symbols)
+                }
+            }
+            NodeKind::Intertwine { children } if frame => {
+                children.iter().fold(None, |acc, c| union_opt(acc, c.bounds_after_transform(symbols, a, visual, frame)))
+            }
+            NodeKind::Blend { children, spec } if frame => {
+                let keys = children.iter().fold(None, |acc, key| union_opt(acc, key.bounds_after_transform(symbols, a, visual, frame)));
+                let spine = spec.spine.as_ref().and_then(|path| {
+                    let mut path = path.clone();
+                    path.transform(a);
+                    path.bounds()
+                });
+                if visual {
+                    crate::blend::visual_bounds(children, spine, keys, Some(symbols), |key| key.bounds_after_transform(symbols, a, false, frame))
+                } else {
+                    union_opt(keys, spine)
+                }
+            }
+            NodeKind::Repeat(repeat) if frame => repeat.bounds_in_frame(symbols, a, visual),
+            NodeKind::SymbolInstance { symbol, xf } if frame && self.projection().is_none() => {
+                if let Some(bounds) = symbols.live_placement_in_frame(symbol, *xf, a, visual) {
+                    let outset = if visual { self.appearance.outset() + symbols.brush_pad(symbol) } else { 0.0 };
+                    return Some(bounds.inflate(outset, outset));
+                }
+                self.transformed_bounds(symbols, a, visual, frame)
+            }
+            _ => self.transformed_bounds(symbols, a, visual, frame),
+        }
+    }
+
+    /// Measure a container's inherited strokes along members in the requested frame.
+    pub fn container_strokes_in_frame(&self, appearance: &crate::Appearance, symbols: &SymbolBoxes, frame: Affine) -> Option<Rect> {
+        self.container_paint_in_frame(appearance, symbols, frame, false)
+    }
+
+    /// [`Node::container_strokes_in_frame`], also measuring the container's contour fills when
+    /// `fills` is set.
+    fn container_paint_in_frame(&self, appearance: &crate::Appearance, symbols: &SymbolBoxes, frame: Affine, fills: bool) -> Option<Rect> {
+        let paints = appearance.painted_strokes().next().is_some() || (fills && appearance.fill_outset() > 0.0);
+        if !self.visible || self.is_guide() || !paints {
+            return None;
+        }
+        match &self.kind {
+            NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } if !self.is_compound_shape() => {
+                self.editing_children().iter().filter_map(|c| c.container_paint_in_frame(appearance, symbols, frame, fills)).reduce(|a, b| a.union(b))
+            }
+            NodeKind::Repeat(repeat) => {
+                let outset = appearance.outset();
+                repeat.bounds_in_frame(symbols, frame, true).map(|b| b.inflate(outset, outset))
+            }
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+                let placed = self.in_measuring_frame(frame, true);
+                placed.painted_by_container(appearance, Some(symbols))
+            }
+            NodeKind::Image(_) | NodeKind::SymbolInstance { .. } => None,
             _ => {
-                let mut n = self.clone();
-                n.transform(a, false);
-                if visual { n.visual_bounds_with(symbols) } else { n.geometric_bounds_with(symbols) }
+                let outset = appearance.outset();
+                self.bounds_in_frame(symbols, frame, true).map(|b| b.inflate(outset, outset))
             }
         }
+    }
+
+    fn transformed_bounds(&self, symbols: &SymbolBoxes, a: Affine, visual: bool, frame: bool) -> Option<Rect> {
+        let n = self.in_measuring_frame(a, frame);
+        if visual { n.visual_bounds_with(symbols) } else { n.geometric_bounds_with(symbols) }
+    }
+
+    fn in_measuring_frame(&self, a: Affine, frame: bool) -> Self {
+        fn keep_stored_paths(n: &mut Node) {
+            if let NodeKind::Path { live, .. } = &mut n.kind {
+                // Changing axes measures the outline already stored in document space.
+                *live = None;
+            } else if let Some(children) = n.children_mut() {
+                for c in children {
+                    keep_stored_paths(Arc::make_mut(c));
+                }
+            }
+        }
+
+        let mut n = self.clone();
+        if frame {
+            keep_stored_paths(&mut n);
+        }
+        n.transform(a, false);
+        n
     }
 }
 
@@ -173,7 +416,7 @@ impl Document {
             return self.bounds_of_with(ids, visual, symbols).map(OrientedBox::aligned);
         }
         let to_local = OrientedBox { angle, rect: Rect::ZERO }.to_doc().inverse();
-        let rect = ids.iter().filter_map(|id| self.node(*id)).fold(None, |acc, n| union_opt(acc, n.bounds_in(symbols, to_local, visual)))?;
+        let rect = ids.iter().filter_map(|id| self.node(*id)).fold(None, |acc, n| union_opt(acc, n.bounds_in_frame(symbols, to_local, visual)))?;
         Some(OrientedBox { angle, rect })
     }
 }
@@ -182,7 +425,7 @@ impl Document {
 mod tests {
     use super::*;
     use crate::Appearance;
-    use vectorcraft_geom::shapes;
+    use craft_geom::shapes;
 
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-9
@@ -198,6 +441,20 @@ mod tests {
         assert!(close(transformed_angle(170.0, rot(20.0)), -170.0));
         assert_eq!(transformed_angle(30.0, Affine::translate((5.0, 7.0))), 30.0);
         assert_eq!(transformed_angle(45.0, rot(-45.0)), 0.0);
+    }
+
+    #[test]
+    fn the_shown_size_projects_the_scaled_box_onto_the_page() {
+        let r = Rect::new(120.0, 80.0, 320.0, 200.0);
+        let near_quarter = 90.0 + EPS_DEG / 2.0;
+        for (angle, size) in [(0.0, (200.0, 120.0)), (near_quarter, (120.0, 200.0)), (-90.0, (120.0, 200.0)), (180.0, (200.0, 120.0))] {
+            assert_eq!(OrientedBox { angle, rect: Rect::ZERO }.shown_size(r), size, "{angle}°");
+        }
+        for angle in [30.0, -30.0] {
+            let (w, h) = OrientedBox { angle, rect: Rect::ZERO }.shown_size(r);
+            let cos_30 = 3.0_f64.sqrt() / 2.0;
+            assert!(close(w, 200.0 * cos_30 + 60.0) && close(h, 100.0 + 120.0 * cos_30), "{angle}°: {w} by {h}");
+        }
     }
 
     #[test]
@@ -257,6 +514,87 @@ mod tests {
         assert!(close(g.bbox_angle, -170.0), "wraps to (-180, 180]");
         assert!(close(g.children().unwrap()[0].bbox_angle, 20.0));
         assert!(close(g.extras().mask.as_ref().unwrap().art.bbox_angle, 20.0));
+    }
+
+    #[test]
+    fn transform_review_blend_keys_keep_their_layout_in_box_axes() {
+        let mut d = Document::new(100.0, 100.0);
+        let fill = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+        let tile = Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), fill.clone()));
+        let key = Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(1.0, 1.0, 2.0, 2.0)), fill));
+        let mut grid = crate::RepeatSpec::grid(vec![tile], 5.0, 5.0);
+        let crate::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind else { panic!("expected a grid") };
+        (*rows, *cols) = (1, 2);
+        let repeat = Arc::new(Node::new(d.alloc_id(), NodeKind::Repeat(grid)));
+        let frame = rot(90.0);
+        for spine in [None, Some(shapes::rectangle(Rect::new(5.0, 0.0, 6.0, 20.0)))] {
+            let expected = if spine.is_some() { 20.0 } else { 10.0 };
+            let spec = crate::BlendSpec { no_spine: spine.is_none(), spine, ..Default::default() };
+            let mut blend = Node::new(d.alloc_id(), NodeKind::Blend { children: vec![repeat.clone(), key.clone()], spec: Box::new(spec) });
+            blend.bbox_angle = -90.0;
+            let symbols = d.symbol_boxes().with_exact_geometry();
+            assert!(close(blend.bounds_in(&symbols, frame, false).unwrap().width(), 25.0), "placements still lay out the transformed keys");
+            for visual in [false, true] {
+                let b = blend.bounds_in_frame(&symbols, frame, visual).unwrap();
+                assert!(close(b.width(), expected), "visual {visual}: {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn inherited_repeat_strokes_use_document_layout_through_subgroups() {
+        let mut d = Document::new(100.0, 100.0);
+        let tile = Arc::new(Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+            Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0),
+        ));
+        let mut grid = crate::RepeatSpec::grid(vec![tile], 5.0, 5.0);
+        let crate::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind else { panic!("expected a grid") };
+        (*rows, *cols) = (1, 2);
+        let repeat = Arc::new(Node::new(d.alloc_id(), NodeKind::Repeat(grid)));
+        let mut nested = Arc::new(Node::group(d.alloc_id(), vec![repeat.clone()]));
+        let appearance = Appearance::basic(vectorcraft_color::Paint::None, vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), 2.0);
+        let mut group = |child| {
+            let mut group = Node::group(d.alloc_id(), vec![child]);
+            group.appearance = appearance.clone().into();
+            group
+        };
+        let direct = group(repeat);
+        let wrapped = group(nested.clone());
+        Arc::make_mut(&mut nested).visible = false;
+        let hidden = group(nested);
+        let symbols = d.symbol_boxes().with_exact_geometry();
+        let frame = rot(90.0);
+        let direct = direct.bounds_in_frame(&symbols, frame, true).unwrap();
+        let wrapped = wrapped.bounds_in_frame(&symbols, frame, true).unwrap();
+        assert!((wrapped.width() - direct.width()).abs() < 1e-9, "{wrapped:?} vs {direct:?}");
+        assert!(hidden.bounds_in_frame(&symbols, frame, true).unwrap().width() < wrapped.width());
+    }
+
+    #[test]
+    fn transform_review_inherited_strokes_measure_the_stored_live_outline() {
+        use vectorcraft_color::{Color, Paint};
+
+        let mut d = Document::new(200.0, 200.0);
+        let shape = crate::LiveShape::Rectangle {
+            w: 100.0,
+            h: 60.0,
+            radii: [22.0; 4],
+            kinds: Default::default(),
+            radii_relative: false,
+            xf: Affine::rotate(0.2) * Affine::scale_non_uniform(1.5, 0.7),
+        };
+        let path = Node::path(d.alloc_id(), shape.to_path(), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let mut live_path = path.clone();
+        let NodeKind::Path { live, .. } = &mut live_path.kind else { panic!("expected a path") };
+        *live = Some(Box::new(shape));
+        let appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 8.0);
+        let frame = rot(45.0);
+        let symbols = d.symbol_boxes().with_exact_geometry();
+        let stroke = |node: &Node| node.container_strokes_in_frame(&appearance, &symbols, frame).unwrap();
+        assert_eq!(stroke(&live_path), stroke(&path));
+        assert_ne!(live_path.bounds_in(&symbols, frame, false), path.bounds_in(&symbols, frame, false), "placement still recuts corners");
     }
 
     #[test]

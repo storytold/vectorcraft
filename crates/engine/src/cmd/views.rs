@@ -2,10 +2,10 @@
 //! toggles (Show Transparency Grid); the Character panel's Snap to Glyph options; the Pixel
 //! Snapping Options.
 
+use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_apischema::{Bound, Param, ParamSchema, Type, Writes};
 use vectorcraft_doc::SavedView;
-use vectorcraft_geom::Point;
 
 use super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, f64_req, finite_numbers, has_doc, str_param, switch_or};
 
@@ -164,6 +164,10 @@ fn pixel_snap_options(s: &mut Session, p: &Value) -> Result<Value> {
 fn caps_lock(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(on) = p.get("on") {
         s.caps_lock = on.as_bool().ok_or_else(|| bad("view.capsLock", "on must be true or false"))?;
+        // A preview leaves the set flag as it was.
+        if !s.previewing {
+            s.caps_lock_set = true;
+        }
     }
     Ok(json!({ "on": s.caps_lock }))
 }

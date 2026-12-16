@@ -3,11 +3,11 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, BezPath, PathData, Point, Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Gradient, GradientPaint, Paint};
 use vectorcraft_doc::text::{Bullet, NumberStyle, ParaList};
 use vectorcraft_doc::{CharStyle, Document, Effect, Node, NodeKind, ParaStyle, TextKind, TextObject, TextRun};
-use vectorcraft_geom::{Affine, BezPath, PathData, Point, Rect, shapes};
 use vectorcraft_text::{FALLBACK_FAMILY, FontDb};
 
 use crate::*;
@@ -102,7 +102,7 @@ fn type_copied_by_a_transform_effect_is_written_as_text() {
 /// when `hyphenate` is set.
 fn hyphenated(text: &str, style: CharStyle, hyphenate: bool) -> TextObject {
     let mut t = TextObject::point(Point::ZERO, text, style);
-    t.kind = TextKind::Area { frame: vectorcraft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 140.0, 280.0)) };
+    t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 140.0, 280.0)) };
     t.xf = Affine::IDENTITY;
     t.para.hyphenate = hyphenate;
     t
@@ -215,7 +215,7 @@ fn kashidas_are_not_written_as_hyphens() {
     };
     let text = "كتب ورد محمد";
     let mut t = TextObject::point(Point::ZERO, text, CharStyle { font_family: face.family.clone(), ..style(20.0) });
-    t.kind = TextKind::Area { frame: vectorcraft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 320.0, 280.0)) };
+    t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 320.0, 280.0)) };
     t.xf = Affine::IDENTITY;
     t.para.justify = vectorcraft_doc::Justify::JustifyAll;
     t.para.kashida = vectorcraft_doc::text::Kashida::Medium;
@@ -990,6 +990,35 @@ fn dithered_type_keeps_its_resolution_when_scaled_and_stays_searchable() {
     assert_eq!(texts(&import_as(&scaled, TextAs::Text)), ["Dither"]);
 }
 
+/// Japanese type in the default font and Arabic type in Noto Sans Arabic draw in the craft-fonts
+/// faces, which desktop builds read from the font folder, and are written as text in embedded
+/// subsets of those faces.
+#[test]
+fn japanese_and_arabic_type_is_written_in_the_craft_fonts_faces() {
+    use skrifa::MetadataProvider;
+    let fonts = vectorcraft_text::craft_fonts::document_fonts();
+    let (Some(jp), Some(ar)) = (fonts.iter().find(|f| f.has_script("Jpan")), fonts.iter().find(|f| f.family == "Noto Sans Arabic")) else {
+        assert!(std::env::var("CRAFT_FONTS_REQUIRED").as_deref() != Ok("1"), "the Japanese and Arabic craft-fonts faces are required");
+        eprintln!("SKIPPED: needs the craft-fonts Japanese faces and Noto Sans Arabic");
+        return;
+    };
+    let postscript = |f: &vectorcraft_text::EmbeddedFace| {
+        let font = skrifa::FontRef::from_index(f.bytes, f.index).unwrap();
+        font.localized_strings(skrifa::string::StringId::POSTSCRIPT_NAME).english_or_first().unwrap().to_string()
+    };
+    let d = doc(vec![
+        TextObject::point(Point::new(20.0, 60.0), "日本語の文字", style(24.0)),
+        TextObject::point(Point::new(20.0, 120.0), "مرحبا", CharStyle { font_family: ar.family.to_string(), ..style(24.0) }),
+    ]);
+    let r = pdf(&d, false);
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let text = String::from_utf8_lossy(&r.bytes);
+    for face in [jp, ar] {
+        assert!(text.contains(&format!("+{}", postscript(face))), "a subset of {} {}", face.family, face.style);
+    }
+    assert!(texts(&import_as(&r.bytes, TextAs::Text)).iter().any(|t| t == "日本語の文字"), "the Japanese type comes back as text");
+}
+
 /// Exact craft-fonts face: a substituted Arabic font would miss Noto's dot decomposition.
 fn mark_text(text: &str) -> Option<TextObject> {
     // The craft-fonts build of the face: a system font of the same family (Linux distributions
@@ -1092,7 +1121,7 @@ fn mark_stream(bytes: &[u8]) -> (usize, Vec<String>, Vec<String>) {
 
 /// Every contour, including each dot and harakat, must stay at the outline export's position.
 fn mark_placement(real: &[u8], outlined: &[u8]) {
-    use vectorcraft_geom::{PathEl, Shape};
+    use craft_geom::{PathEl, Shape};
     let contours = |bytes: &[u8]| {
         let mut boxes = vec![];
         import_as(bytes, TextAs::Outlines).walk(|n| {

@@ -60,7 +60,7 @@ pub use playback::{
 };
 pub(crate) use playback::{KnownCommands, add_script_actions, has_stop, is_ui_step, shown_text, step_place, stop_params, unknown_commands};
 pub use recording::{START_RECORDING, STOP_RECORDING, record, stop};
-pub(crate) use recording::{after_journaled_edit, after_recorded_command, before_recorded_command};
+pub(crate) use recording::{WriteSnapshot, WrittenStep, after_journaled_edit, after_recorded_command, before_recorded_command};
 
 /// The error a canceled file dialog reports; it is not worth a status line.
 const CANCELLED: &str = "cancelled";
@@ -159,6 +159,7 @@ fn apply(app: &mut VectorcraftApp, event: ActionsEvent) {
             app.ui.actions_panel.selected = Some(ActionSelection::Action(action));
             command(app, ActionsPanelCommands::Batch)
         }
+        ActionsEvent::ActionOptions(action) => open_action_options(app, action),
         ActionsEvent::Load => command(app, ActionsPanelCommands::Load),
         ActionsEvent::ClearAll => command(app, ActionsPanelCommands::ClearAll),
         ActionsEvent::Reset => command(app, ActionsPanelCommands::Reset),
@@ -214,6 +215,13 @@ fn action_command(app: &mut VectorcraftApp, id: &str, action: usize, fields: Val
     run(app, id, params)
 }
 
+/// Action Options… from an action row's menu: opens Action Options for the action at list index `action`.
+fn open_action_options(app: &mut VectorcraftApp, action: usize) -> Result<(), String> {
+    let (set, at) = located(&app.ui.actions, action)?;
+    crate::dialogs::action_set_options::open_action(app, set, at);
+    Ok(())
+}
+
 /// Play on from a stop the playback waits at, else play the action.
 fn play_selected(app: &mut VectorcraftApp, action: usize) -> Result<(), String> {
     if waiting_at_stop(app) {
@@ -223,10 +231,16 @@ fn play_selected(app: &mut VectorcraftApp, action: usize) -> Result<(), String> 
     run(app, PLAY_AT, json!({ "set": set, "action": at }))
 }
 
-/// Begin Recording records into the selected action, after its selected step; with no action it
-/// records a new one.
+/// Begin Recording records into the selected action, after its selected step. With no action
+/// (Create New Action, or Begin Recording with nothing selected) it opens New Action, whose Record
+/// makes the action and records into it; with no sets it records a new action in a new Set 1.
 fn begin_recording(app: &mut VectorcraftApp, into: Option<usize>) -> Result<(), String> {
-    let Some(action) = into else { return run(app, START_RECORDING, json!({})) };
+    let Some(action) = into else {
+        if app.ui.actions.sets().is_empty() {
+            return run(app, START_RECORDING, json!({}));
+        }
+        return command(app, ActionsPanelCommands::NewAction);
+    };
     let (set, at) = located(&app.ui.actions, action)?;
     let mut params = json!({ "set": set, "action": at });
     if let Some(ActionSelection::Step(selected, step)) = app.ui.actions_panel.selected

@@ -155,6 +155,12 @@ pub fn revision() -> u64 {
     state.revision * 2 + u64::from(state.note_at(now()) == Some(SLOW))
 }
 
+/// Moves [`revision`] on this test's thread with the listing left as it was, as a read that finds the same scripts does.
+#[cfg(test)]
+pub(crate) fn bump_revision() {
+    state().revision += 1;
+}
+
 /// Read the Scripts folder again, unless the session has no folder (the web, and a run without
 /// preferences) or the context has no host. A read asked for while one runs waits for it (the
 /// queue runs one job per folder). `ctx` is asked to draw when the read ends.

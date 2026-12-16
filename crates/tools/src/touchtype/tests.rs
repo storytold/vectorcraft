@@ -397,8 +397,7 @@ fn a_character_before_an_open_paths_start_has_no_box() {
     let l = d.layers[0].id;
     let id = d.alloc_id();
     let mut text = TextObject::point(Point::ZERO, "Type", CharStyle { size: 40.0, ..Default::default() });
-    let line =
-        vectorcraft_geom::PathData::new(vec![vectorcraft_geom::SubPath::polyline(&[Point::new(100.0, 200.0), Point::new(500.0, 200.0)], false)]);
+    let line = craft_geom::PathData::new(vec![craft_geom::SubPath::polyline(&[Point::new(100.0, 200.0), Point::new(500.0, 200.0)], false)]);
     text.kind = vectorcraft_doc::TextKind::OnPath { path: line, start: -0.05, end: None };
     d.insert(Some(l), 0, Node::new(id, NodeKind::Text(Box::new(text.clone())))).unwrap();
     let mut s = Selection::default();

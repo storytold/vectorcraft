@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{AnchorRef, Document, LockedArtboards, Node, NodeId, NodeKind, Selection};
 use vectorcraft_tools::builder::is_live_paint;
+use vectorcraft_tools::select::opens_for_deselection;
 
 use super::object::can_align;
 use super::panelcmds::artboard_at;
@@ -15,7 +16,7 @@ use super::{
     CommandSpec, Result, Session, bad, bool_or, checked_id, checked_ids_param, cmd, color_value, has_doc, has_selection, index_opt, ok, str_param,
     switch_or, text_param,
 };
-use crate::DocState;
+use crate::{DocState, LastSelectionCommand};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -47,7 +48,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Objects",
             [],
             None,
-            "{ids: [id…]} all ids must be non-negative integers naming existing objects → {count, ids} (resulting selection)",
+            "{ids: [id…]} all ids must be non-negative integers naming existing objects. An explicit pick of a live drawing preview stays selected on release → {count, ids} (resulting selection)",
             has_doc,
             set
         ),
@@ -83,7 +84,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove from Selection",
             [],
             None,
-            "{id} or {ids: [id…]}: each one leaves the selection; one inside a selected group or compound path (Direct Selection's Shift-click on it) leaves it too, and the rest of that group stays selected: the outermost selected object around it gives way to the objects inside it on the way down, leaving out hidden and locked objects; an id that is neither selected nor inside a selected object is left alone; all ids must be non-negative integers naming existing objects → {count, ids} (resulting selection)",
+            "{id} or {ids: [id…]}: each one leaves the selection; one inside a selected group or compound path (Direct Selection's Shift-click on it) leaves it too, and the rest of that group stays selected: the outermost selected object around it gives way to the objects inside it on the way down, leaving out hidden and locked objects. When one target contains another, the targets are applied in the order given. An id that is neither selected nor inside a selected object is left alone; all ids must be non-negative integers naming existing objects → {count, ids} (resulting selection)",
             has_doc,
             remove
         ),
@@ -98,11 +99,20 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!("select.anchors", "Select Anchors", [], None, "{id, anchors: [[subpath, anchor]…], mode: \"set\"|\"add\"|\"toggle\"}", has_doc, anchors),
         cmd!(
+            "select.typePath",
+            "Select Type Path",
+            [],
+            None,
+            "{ids: [id…], mode?: \"set\"|\"add\"|\"toggle\" (set by default)} select the type path of area type or type on a path, as Direct Selection does with a click on an area's frame or on an anchor of its frame or of a path type's path, and Group Selection with a click on an area's frame. While only type paths are selected, paint.setFill, paint.setStroke, paint.none, paint.swap, paint.default, paint.invert, paint.complement, paint.editGradient, paint.setGradientGeom, stroke.set, stroke.setAdvanced, stroke.widthProfile.set, stroke.weightUp, stroke.weightDown and appearance.setItem without ids or id paint the type paths (drawn behind the characters) instead of the characters, and paint.proxies shows their paint. add and toggle keep the type paths already selected; removing selected type paths keeps the remaining type paths in this mode, and selecting ordinary objects ends it. Attaching selected type to perspective ends type path mode and keeps the object selection. Point type, type in perspective, other objects and targets that are hidden, locked or outside the isolated object are errors that leave the selection unchanged → {count, ids} (resulting selection)",
+            has_doc,
+            type_path
+        ),
+        cmd!(
             "select.segments",
             "Select Segments",
             [],
             None,
-            "{id, segments: [[subpath, segment]…], mode?: \"set\"|\"add\"|\"toggle\"} select path segments; their endpoints move with them, Delete removes only their connections",
+            "{id, segments: [[subpath, segment]…], mode?: \"set\"|\"add\"|\"toggle\"} select path segments; their endpoints move with them, Delete removes only their connections. Playback deselects the path and returns {skipped: true, reason} if a recorded segment no longer exists, its endpoint picks do not match, or its subpath anchor count changes",
             has_doc,
             segments
         ),
@@ -111,7 +121,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Anchors",
             [],
             None,
-            "{items: [{id, anchors}], mode?: \"set\"|\"add\"|\"toggle\"|\"subtract\" (set by default; add: true is mode add), add?: bool (an older way to ask for mode add)}: toggle selects the anchors not selected and deselects the others, subtract deselects them; a path left with none leaves the selection",
+            "{items: [{id, anchors}], mode?: \"set\"|\"add\"|\"toggle\"|\"subtract\"|\"replace\" (set by default; add: true is mode add), add?: bool (an older way to ask for mode add), openGroups?: bool (true by default; for toggle and subtract)}: toggle selects the anchors not selected and deselects the others, subtract deselects them; replace gives each listed selected path exactly the listed existing anchors; a path left with none leaves the selection; a path (or other object) that toggle or subtract changes inside a selected group or compound path starts from all its anchors, unless some of its own are selected: the outermost selected object around it gives way to the objects inside it on the way down, so the rest of the group stays selected. Live objects such as Objects on Path and Live Paint groups stay selected. Set openGroups: false to leave any enclosing group selected",
             has_doc,
             anchors_many
         ),
@@ -232,7 +242,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Graphic Style",
             ["Select", "Same"],
             None,
-            "{} the objects linked to the graphic style the first selected object is linked to (compound paths as select.same.fillColor)",
+            "{} select objects that share the first selected object's graphic style. Compound members match by the style that draws them, except that paths in an isolated compound path match by their own links.",
             has_selection,
             same_graphic_style
         ),
@@ -241,7 +251,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Appearance Attribute",
             ["Select", "Same"],
             None,
-            "{item?: appearance item index (0-based whole number; default, or null: the Appearance panel's active item)} the objects sharing an appearance attribute of the first selected object: its fill or stroke `item` (default: the Appearance panel's active item), else its first effect, else its topmost fill (compound paths as select.same.fillColor)",
+            "{item?: appearance item index (0-based whole number; default: the Appearance panel's active item)} the objects sharing an appearance attribute of the first selected object: its fill or stroke at the chosen item, else its first effect, else its topmost fill. In isolation within a compound path, the active item matches the appearance that draws each member, and an explicit `item` matches the member's own stack. Ordinary object selections match the appearance that draws compound members, including within isolated compound shapes. Selected type paths supply their own fill or stroke",
             has_selection,
             same_attribute
         ),
@@ -296,7 +306,7 @@ fn similar(s: &mut Session, p: &Value) -> Result<Value> {
             })?;
             // Select › Reselect repeats `all`, whichever attribute is kept by then.
             if let Some(last) = s.doc_mut()?.last_selection_cmd.as_mut() {
-                last.1 = json!({ "by": by.0 });
+                last.params = json!({ "by": by.0 });
             }
             r
         }
@@ -510,7 +520,7 @@ fn all_on_artboard(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Is `n` on the artboard at `r`, as All on Active Artboard takes it: its geometric bounds (a
 /// symbol instance's measured by its art) overlap the artboard, or its center is on it.
-pub(crate) fn on_artboard(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes, r: vectorcraft_geom::Rect) -> bool {
+pub(crate) fn on_artboard(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes, r: craft_geom::Rect) -> bool {
     n.geometric_bounds_with(symbols).is_some_and(|b| b.intersect(r).area() > 0.0 || vectorcraft_doc::artboard_holds(r, b.center()))
 }
 
@@ -521,19 +531,69 @@ fn none(s: &mut Session, _: &Value) -> Result<Value> {
 
 fn reselect(s: &mut Session, _: &Value) -> Result<Value> {
     let st = s.doc()?;
-    let Some((c, p, from)) = st.last_selection_cmd.clone() else { return ok() };
+    let Some(last) = st.last_selection_cmd.clone() else { return ok() };
     // After Deselect, a Same command takes its reference again from the objects that were selected
-    // when it ran, those still there (#903).
-    let from: Vec<NodeId> = from.into_iter().filter(|id| st.doc.node(*id).is_some()).collect();
-    let restore = st.selection.objects.is_empty() && !from.is_empty();
-    if restore {
-        s.select(|_, sel| sel.set(from))?;
-    }
-    let r = s.execute(&c, &p);
+    // when it ran, those still there (#903), with their target and Appearance context.
+    let restore = st.selection.objects.is_empty() && st.selection.target.is_none() && restore_reselect_source(s, &last)?;
+    let r = s.execute(&last.command, &last.params);
     if restore && r.is_err() {
         s.select(|_, sel| sel.clear())?;
     }
     r
+}
+
+fn restore_reselect_source(s: &mut Session, last: &LastSelectionCommand) -> Result<bool> {
+    let st = s.doc()?;
+    let d = &st.doc;
+    let locks = d.locked_artboards();
+    let target = last.target.filter(|id| d.is_editable_with(&locks, *id) && super::layer::in_isolation(d, st.isolation, *id));
+    let ids: Vec<_> = last
+        .objects
+        .iter()
+        .copied()
+        .filter(|id| {
+            d.node(*id).is_some_and(|n| {
+                !last.type_paths
+                    || (n.extras().perspective.is_none()
+                        && matches!(&n.kind, NodeKind::Text(t) if t.type_path_outline().is_some())
+                        && d.is_editable_with(&locks, *id)
+                        && is_selectable(d, st.isolation, &locks, *id))
+            })
+        })
+        .collect();
+    if ids.is_empty() && target.is_none() {
+        return Ok(false);
+    }
+    s.select(|_, sel| {
+        if last.type_paths {
+            sel.set_type_paths(ids);
+        } else {
+            sel.set(ids);
+        }
+        sel.target = target;
+    })?;
+    let st = s.doc()?;
+    let sel = &st.selection;
+    // The saved row goes back only on the object the command takes its reference from again: the
+    // equal row wherever the stack holds it now, else the row at the saved place while it is still
+    // of the same kind (a fill or stroke edited in place).
+    let refn = same_reference(st, &last.command).ok().map(|(n, _)| n);
+    if let Some((index, row)) = &last.appearance_item
+        && let Some(refn) = refn.filter(|n| Some(n.id) == last.reference)
+        && sel.target == last.target
+        && sel.is_type_paths() == last.type_paths
+        && last.target.as_ref().or(last.objects.first()) == sel.subjects().first()
+    {
+        let rows = &refn.appearance.items;
+        let at = match rows.get(*index) {
+            Some(r) if r == row => Some(*index),
+            r => rows.iter().position(|x| x == row).or(r.filter(|r| r.is_fill() == row.is_fill()).map(|_| *index)),
+        };
+        if let Some(index) = at {
+            s.reactivate_appearance_item(index);
+        }
+    }
+    Ok(true)
 }
 
 fn inverse(s: &mut Session, _: &Value) -> Result<Value> {
@@ -552,9 +612,44 @@ fn step(s: &mut Session, dir: i64) -> Result<Value> {
     ok()
 }
 
+pub(crate) const RESTORED_NEW_ART: &str = "restoredNewArt";
+pub(crate) const RESTORE_NEW_ART_ONLY: &str = "restoreNewArtOnly";
+/// A post-draw restoration replaces the preview pick even when every saved object is gone.
+pub(crate) const CLEAR_MISSING_SELECTION: &str = "clearMissingSelection";
+
+/// Whether a selection command loads paint proxies. A replay step that prepares the selection
+/// for a specialized target leaves the proxies for the target command that follows.
+pub(crate) fn loads_paints(command: &str, params: &Value) -> bool {
+    (command.starts_with("select.") || command == "layer.target") && !(command == "select.set" && params[RESTORE_NEW_ART_ONLY] == true)
+}
+
+/// Keep the surviving IDs of a saved selection. A departing tool leaves the current selection
+/// alone when its saved objects are all gone. Explicit commands still validate every ID.
+fn selection_ids(s: &Session, p: &Value, command: &str) -> Result<Vec<NodeId>> {
+    if !s.restoring_selection {
+        return checked_ids_param(s, p, "ids", command);
+    }
+    let mut ids = super::ids_param(p, "ids", command)?.ok_or_else(|| bad(command, "missing ids"))?;
+    let doc = &s.doc()?.doc;
+    let first = ids.first().copied();
+    ids.retain(|id| doc.node(*id).is_some());
+    if ids.is_empty()
+        && p[CLEAR_MISSING_SELECTION] != true
+        && let Some(first) = first
+    {
+        return Err(crate::EngineError::NoNode(first));
+    }
+    Ok(ids)
+}
+
 fn set(s: &mut Session, p: &Value) -> Result<Value> {
-    let ids = checked_ids_param(s, p, "ids", "select.set")?;
-    s.select(|_, sel| sel.set(ids.iter().copied()))?;
+    let ids = selection_ids(s, p, "select.set")?;
+    let new_art = if s.replaying() || s.batch_stash.is_some() { super::ids_param(p, RESTORED_NEW_ART, "select.set")? } else { None };
+    if new_art.is_some() || s.restoring_selection {
+        s.select_recorded_objects(ids, new_art.unwrap_or_default().into_iter().collect(), false, p[CLEAR_MISSING_SELECTION] == true)?;
+    } else {
+        s.select(|_, sel| sel.set(ids.iter().copied()))?;
+    }
     selection_result(s)
 }
 
@@ -575,6 +670,84 @@ fn toggle(s: &mut Session, p: &Value) -> Result<Value> {
     selection_result(s)
 }
 
+pub(crate) fn has_selectable_type_path(n: &Node) -> bool {
+    n.extras().perspective.is_none() && matches!(&n.kind, NodeKind::Text(t) if t.type_path_outline().is_some())
+}
+
+/// `select.typePath`: the type paths of area type and type on a path outside perspective
+/// ([`Selection::type_paths`]); every target must be editable and selectable within isolation.
+/// Invalid targets leave the selection unchanged. Attaching selected type to perspective ends this mode during pruning.
+fn type_path(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "select.typePath";
+    let mut ids = selection_ids(s, p, C)?;
+    if ids.is_empty() && !(s.restoring_selection && p[CLEAR_MISSING_SELECTION] == true) {
+        return Err(bad(C, "`ids` must name at least one object"));
+    }
+    let mode = match text_param(p, "mode", C)? {
+        None | Some("set") => "set",
+        Some("add") => "add",
+        Some("toggle") => "toggle",
+        Some(m) => return Err(bad(C, format!("unknown mode {m:?}"))),
+    };
+    let new_art = if mode == "set" && (s.replaying() || s.batch_stash.is_some()) {
+        super::ids_param(p, RESTORED_NEW_ART, C)?.map(|ids| ids.into_iter().collect::<HashSet<_>>())
+    } else {
+        None
+    };
+    let st = s.doc()?;
+    let d = &st.doc;
+    let locks = d.locked_artboards();
+    let invalid = |id: NodeId| {
+        let Some(n) = d.node(id) else { return Some(super::EngineError::NoNode(id)) };
+        if !has_selectable_type_path(n) {
+            return Some(bad(C, format!("object {} is not area type or type on a path outside perspective", id.0)));
+        }
+        let selectable = if let Some(new_art) = &new_art {
+            is_selectable_on_any_artboard(d, st.isolation, id)
+                && !d.layer_object(id).is_some_and(|object| !new_art.contains(&object.id) && locks.overlaps(object))
+        } else {
+            d.is_editable_with(&locks, id) && is_selectable(d, st.isolation, &locks, id)
+        };
+        if !selectable {
+            return Some(bad(C, format!("object {} is hidden, locked or outside the isolated object", id.0)));
+        }
+        None
+    };
+    if s.restoring_selection {
+        // A departing tool's restoration leaves the selection alone when no saved frame is eligible.
+        let first_error = ids.iter().copied().find_map(invalid);
+        let requested = !ids.is_empty();
+        ids.retain(|id| invalid(*id).is_none());
+        if requested
+            && ids.is_empty()
+            && p[CLEAR_MISSING_SELECTION] != true
+            && let Some(error) = first_error
+        {
+            return Err(error);
+        }
+    } else if let Some(error) = ids.iter().copied().find_map(invalid) {
+        return Err(error);
+    }
+    if let Some(new_art) = new_art {
+        s.select_recorded_objects(ids, new_art, true, p[CLEAR_MISSING_SELECTION] == true)?;
+        return selection_result(s);
+    }
+    s.select(|_, sel| {
+        let mut picked: Vec<NodeId> = if mode == "set" || !sel.is_type_paths() { vec![] } else { sel.objects.clone() };
+        for id in ids {
+            match picked.iter().position(|x| *x == id) {
+                Some(i) if mode == "toggle" => {
+                    picked.remove(i);
+                }
+                Some(_) => {}
+                None => picked.push(id),
+            }
+        }
+        sel.set_type_paths(picked);
+    })?;
+    selection_result(s)
+}
+
 fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "select.remove";
     let ids = if p.get("ids").is_some() {
@@ -584,12 +757,19 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
         vec![checked_id(s, value, C)?]
     };
     s.select(|d, sel| {
-        for id in ids {
-            sel.expand_to(d, id);
-            if sel.contains(id) {
-                sel.remove(id);
+        let targets: HashSet<NodeId> = ids.iter().copied().collect();
+        if ids.iter().any(|id| d.ancestry(*id).is_some_and(|chain| chain.iter().any(|a| a != id && targets.contains(a)))) {
+            for id in ids {
+                sel.expand_to(d, id);
+                if sel.contains(id) {
+                    sel.remove(id);
+                }
             }
+            return;
         }
+        sel.expand_to_each(d, ids);
+        let gone: Vec<NodeId> = sel.objects.iter().copied().filter(|o| targets.contains(o)).collect();
+        sel.remove_all(gone);
     })?;
     selection_result(s)
 }
@@ -745,13 +925,13 @@ fn stored_path(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn key(s: &mut Session, p: &Value) -> Result<Value> {
     let id = p.get("id").map(|value| checked_id(s, value, "select.key")).transpose()?;
-    let guide = match p.get("guide").filter(|v| !v.is_null()) {
+    let guide = match crate::cmd::given(p, "guide") {
         Some(v) => {
             Some(v.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| bad("select.key", "`guide` must be a guide index (guide.list)"))?)
         }
         None => None,
     };
-    if let Some(v) = p.get("anchor").filter(|v| !v.is_null()) {
+    if let Some(v) = crate::cmd::given(p, "anchor") {
         return key_anchor(s, id, guide, v);
     }
     if let Some(g) = guide {
@@ -879,6 +1059,20 @@ fn segment_endpoints(doc: &Document, id: NodeId, refs: &BTreeSet<(usize, usize)>
     Ok(endpoints)
 }
 
+pub(crate) const RECORDED_SEGMENT_ENDPOINTS: &str = "recordedSegmentEndpoints";
+
+/// The subpath index, start and end anchor indices, and anchor count for each segment.
+pub(crate) fn recorded_segment_endpoints(doc: &Document, id: NodeId, refs: &BTreeSet<(usize, usize)>) -> Option<Value> {
+    let path = doc.node(id).and_then(|n| n.path_data())?;
+    let mut endpoints = Vec::with_capacity(refs.len());
+    for &(si, seg) in refs {
+        let sp = path.subpaths.get(si).filter(|sp| seg < sp.segment_count())?;
+        let n = sp.anchors.len();
+        endpoints.push(json!([si, seg, (seg + 1) % n.max(1), n]));
+    }
+    Some(Value::Array(endpoints))
+}
+
 fn segments(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "select.segments";
     let id = checked_id(s, p.get("id").ok_or_else(|| bad(C, "missing id"))?, C)?;
@@ -889,7 +1083,19 @@ fn segments(s: &mut Session, p: &Value) -> Result<Value> {
         Some("toggle") => "toggle",
         Some(m) => return Err(bad(C, format!("unknown mode {m:?}"))),
     };
-    let endpoints = segment_endpoints(&s.doc()?.doc, id, &refs, C)?;
+    let st = s.doc()?;
+    if s.restoring_selection && !st.doc.is_editable(id) {
+        return ok();
+    }
+    let endpoints = segment_endpoints(&st.doc, id, &refs, C);
+    if s.restoring_selection
+        && (p.get(RECORDED_SEGMENT_ENDPOINTS).is_some_and(|recorded| recorded_segment_endpoints(&st.doc, id, &refs).as_ref() != Some(recorded))
+            || !endpoints.as_ref().is_ok_and(|endpoints| st.selection.anchors.get(&id).is_some_and(|anchors| endpoints.is_subset(anchors))))
+    {
+        s.select(|_, sel| sel.remove(id))?;
+        return Ok(json!({"skipped": true, "reason": "recorded segment no longer matches the path or its selected anchors"}));
+    }
+    let endpoints = endpoints?;
     s.select(|d, sel| {
         if mode == "set" {
             sel.clear();
@@ -962,6 +1168,9 @@ fn anchors(s: &mut Session, p: &Value) -> Result<Value> {
         Some("toggle") => "toggle",
         Some(m) => return Err(bad(C, format!("unknown mode {m:?}"))),
     };
+    if s.restoring_selection && !s.doc()?.doc.is_editable(id) {
+        return ok();
+    }
     s.select(|d, sel| {
         if mode == "set" {
             sel.clear();
@@ -969,14 +1178,15 @@ fn anchors(s: &mut Session, p: &Value) -> Result<Value> {
         // A path selected as a whole has every anchor selected: toggle and add start from them all,
         // but only when no partial anchor selection is active and only on a single isolated object.
         // A toggle on a path inside a selected group selects the path itself in the group's place,
-        // beside the group's other objects, and starts from all its anchors. A toggle on a group
+        // beside the group's other objects, and starts from all its anchors, unless some of its own
+        // anchors are already selected: then only the clicked anchors change. A toggle on a group
         // member that is itself selected whole (as an earlier toggle in the group leaves the other
         // members) starts from all its anchors whatever else is selected.
         let toggle = mode == "toggle";
         let inside = toggle && sel.expand_to(d, id);
         let own = sel.contains(id) && sel.partial(id).is_none();
         let in_group = || d.ancestry(id).is_some_and(|c| c.len() >= 2 && d.node(c[c.len() - 2]).is_some_and(|n| !n.is_layer()));
-        let whole = inside || (own && ((sel.anchors.is_empty() && sel.objects.len() <= 1) || (toggle && in_group())));
+        let whole = (inside && sel.partial(id).is_none()) || (own && ((sel.anchors.is_empty() && sel.objects.len() <= 1) || (toggle && in_group())));
         sel.add(id);
         // A segment pick's endpoints aren't selected anchors: start from none of them.
         if sel.segments.remove(&id).is_some() {
@@ -1003,29 +1213,80 @@ fn anchors(s: &mut Session, p: &Value) -> Result<Value> {
 fn anchors_many(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "select.anchorsMany";
     let raw = p.get("items").and_then(Value::as_array).ok_or_else(|| bad(C, "`items` must be an array of {id, anchors}"))?;
-    let items: Vec<(NodeId, BTreeSet<(usize, usize)>)> = raw
+    let mut items: Vec<(NodeId, BTreeSet<(usize, usize)>)> = raw
         .iter()
         .map(|it| {
-            let id = checked_id(s, it.get("id").ok_or_else(|| bad(C, "each item needs an id"))?, C)?;
+            let id = it.get("id").ok_or_else(|| bad(C, "each item needs an id"))?;
+            let id = if s.restoring_selection {
+                id.as_u64().map(NodeId).ok_or_else(|| bad(C, format!("invalid object id {id}: expected a non-negative integer")))?
+            } else {
+                checked_id(s, id, C)?
+            };
             let refs = checked_refs(it.get("anchors"), C)?;
             Ok((id, refs.into_iter().collect()))
         })
         .collect::<Result<_>>()?;
     // `add: true` is the older spelling of mode add.
     let mode = match str_param(p, "mode") {
-        Some(m @ ("set" | "add" | "toggle" | "subtract")) => m,
+        Some(m @ ("set" | "add" | "toggle" | "subtract" | "replace")) => m,
         Some(m) => return Err(bad("select.anchorsMany", format!("unknown mode {m:?}"))),
         None if bool_or(p, "add", false) => "add",
         None => "set",
     };
-    s.select(|d, sel| select_anchor_items(d, sel, items, mode))?;
+    if s.restoring_selection {
+        let doc = &s.doc()?.doc;
+        let editable = doc.editable();
+        items.retain(|(id, _)| editable(*id) && doc.node(*id).is_some_and(|node| !node.is_ruler_guide()));
+    }
+    let open = switch_or(p, "openGroups", true, C)? && matches!(mode, "toggle" | "subtract");
+    let guides_locked = s.menu.guides_locked;
+    // A recorded point pick on an object that is no longer a path is dropped, so playback does not
+    // leave the whole object selected in its place.
+    let drop_non_paths = s.restoring_selection && mode == "replace";
+    s.select(|d, sel| {
+        if open {
+            let parts: Vec<NodeId> =
+                items.iter().filter(|(id, refs)| !locked_guide_path(d, *id, guides_locked) && names_part(d, *id, refs)).map(|(id, _)| *id).collect();
+            open_groups(d, sel, &parts);
+        }
+        select_anchor_items(d, sel, items, mode, drop_non_paths);
+    })?;
     ok()
+}
+
+/// Is `id` a path made into a guide, which cannot be selected or deselected while guides are locked?
+pub(crate) fn locked_guide_path(d: &Document, id: NodeId, guides_locked: bool) -> bool {
+    guides_locked && d.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Path { guide: true, .. }))
+}
+
+/// Before `ids` are deselected: each selected group or compound path around one of them gives way
+/// to the objects inside it ([`Selection::expand_to_each`]). One around it that `ids` lists too
+/// does not, since it is deselected whole. Neither does a live object such as an envelope or a
+/// blend, which would come apart.
+pub(crate) fn open_groups(d: &Document, sel: &mut Selection, ids: &[NodeId]) {
+    let (listed, selected): (HashSet<NodeId>, HashSet<NodeId>) = (ids.iter().copied().collect(), sel.objects.iter().copied().collect());
+    let opens = |id: &NodeId| {
+        let Some(mut around) = d.ancestry(*id) else { return false };
+        around.pop();
+        let Some(top) = around.iter().position(|a| selected.contains(a)) else { return false };
+        around[top..].iter().all(|a| !listed.contains(a) && d.node(*a).is_some_and(opens_for_deselection))
+    };
+    sel.expand_to_each(d, ids.iter().copied().filter(opens));
+}
+
+/// Does an item of `select.anchorsMany` change its object: has it no anchors, or does `refs` name
+/// one of them?
+fn names_part(d: &Document, id: NodeId, refs: &BTreeSet<AnchorRef>) -> bool {
+    let path = d.node(id).and_then(|n| n.path_data());
+    path.is_none_or(|p| p.anchors().next().is_none() || refs.iter().any(|(si, ai)| p.subpaths.get(*si).is_some_and(|sp| *ai < sp.anchors.len())))
 }
 
 /// `select.anchorsMany`'s change to `sel`: each item in order, with the selected objects kept in a
 /// [`Members`] map while the items run, so that an item's membership check and change don't go
 /// through `sel.objects`.
-fn select_anchor_items(d: &Document, sel: &mut Selection, items: Vec<(NodeId, BTreeSet<AnchorRef>)>, mode: &str) {
+/// With `drop_non_paths`, replace mode deselects a listed object that is not a path instead of
+/// leaving it selected.
+fn select_anchor_items(d: &Document, sel: &mut Selection, items: Vec<(NodeId, BTreeSet<AnchorRef>)>, mode: &str, drop_non_paths: bool) {
     if mode == "set" {
         sel.clear();
     }
@@ -1034,11 +1295,26 @@ fn select_anchor_items(d: &Document, sel: &mut Selection, items: Vec<(NodeId, BT
     }
     let mut members = Members::of(sel);
     for (id, refs) in items {
-        // A segment pick's endpoints aren't selected anchors: start from none of them.
-        let segment_pick = sel.segments.remove(&id).is_some();
+        let endpoints = sel.segments.remove(&id).and_then(|segments| segment_endpoints(d, id, &segments, "select.anchorsMany").ok());
         let all: BTreeSet<AnchorRef> =
             d.node(id).and_then(|n| n.path_data()).map(|p| p.anchors().map(|(s, i, _)| (s, i)).collect()).unwrap_or_default();
-        // Anything but a path is selected, toggled or deselected as a whole.
+        if mode == "replace" {
+            // Only paths take point picks here; other listed objects keep their selection unless
+            // playback drops them.
+            let is_path = d.node(id).and_then(|n| n.path_data()).is_some();
+            if !is_path && drop_non_paths && members.contains(id) {
+                members.remove(sel, id);
+            } else if is_path && members.contains(id) {
+                let picked: BTreeSet<_> = refs.intersection(&all).copied().collect();
+                if picked.is_empty() {
+                    members.remove(sel, id);
+                } else {
+                    sel.anchors.insert(id, picked);
+                }
+            }
+            continue;
+        }
+        // An object without anchors changes selection as a whole.
         if all.is_empty() {
             match mode {
                 "toggle" => members.toggle(sel, id),
@@ -1049,8 +1325,10 @@ fn select_anchor_items(d: &Document, sel: &mut Selection, items: Vec<(NodeId, BT
         }
         // From the anchors selected now (all of them for a path selected as a whole).
         let now = match sel.partial(id) {
-            _ if segment_pick => BTreeSet::new(),
-            Some(a) => a.clone(),
+            Some(a) => match &endpoints {
+                Some(endpoints) => a.difference(endpoints).copied().collect(),
+                None => a.clone(),
+            },
             None if members.contains(id) => all.clone(),
             None => BTreeSet::new(),
         };
@@ -1097,6 +1375,7 @@ impl Members {
     /// [`Selection::add`]: clears what any selection change clears, and selects `id` at the end
     /// unless it is selected.
     fn add(&mut self, sel: &mut Selection, id: NodeId) {
+        sel.type_paths.clear();
         sel.target = None;
         sel.slices.clear();
         sel.symbol_part = None;
@@ -1111,6 +1390,7 @@ impl Members {
     /// [`Selection::remove`]: clears what any selection change clears, and deselects `id` with
     /// its anchors, segments, and the key or key anchor it is.
     fn remove(&mut self, sel: &mut Selection, id: NodeId) {
+        sel.type_paths.remove(&id);
         sel.target = None;
         sel.slices.clear();
         sel.symbol_part = None;
@@ -1177,7 +1457,7 @@ fn stroke_weight(n: &Node) -> f64 {
 /// `#rrggbb` `document.inspect` reports, so a script can pick art by colour without an object id.
 fn select_color(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "select.color";
-    let hex = |key: &str| match p.get(key).filter(|v| !v.is_null()) {
+    let hex = |key: &str| match crate::cmd::given(p, key) {
         None => Ok(None),
         Some(v) => color_value(v).map(|c| Some(c.to_hex())).ok_or_else(|| bad(C, format!("`{key}`: not a colour: {v}"))),
     };
@@ -1227,10 +1507,7 @@ fn by_note(s: &mut Session, p: &Value) -> Result<Value> {
     if found.objects.is_empty() {
         return Err(not_found());
     }
-    let before = st.selection.objects.clone();
-    s.select(|_, sel| sel.set(ids.iter().copied()))?;
-    let st = s.doc_mut()?;
-    st.last_selection_cmd = Some((C.to_string(), p.clone(), before));
+    select_and_remember(s, C, p, ids)?;
     selection_result(s)
 }
 
@@ -1318,21 +1595,15 @@ fn paint_reported(n: &Node, parent: Option<&Node>) -> bool {
 
 /// The object Select > Same compares the others with, and whether isolation mode is inside a
 /// compound path. The object is the first selected one that [`is_selectable`] accepts (none that is
-/// hidden, locked, on a hidden, locked or template layer, or outside the isolated group), or its
-/// compound path when it is a member of one; in isolation mode inside a compound path it is the
-/// member path itself.
+/// hidden, locked, on a hidden, locked or template layer, or outside the isolated group).
 fn same_reference<'a>(st: &'a DocState, cmd: &str) -> Result<(&'a Node, bool)> {
     let compound = |n: &Node| matches!(n.kind, NodeKind::Compound { .. });
     let members = st.isolation.and_then(|i| st.doc.ancestry(i)).is_some_and(|a| a.iter().any(|i| st.doc.node(*i).is_some_and(compound)));
     let first = first_selectable(st).ok_or_else(|| bad(cmd, "nothing selected"))?;
-    let refn = match st.doc.parent_of(first.id).and_then(|p| st.doc.node(p)) {
-        Some(p) if !members && compound(p) => p,
-        _ => first,
-    };
-    Ok((refn, members))
+    Ok((first, members))
 }
 
-/// Select > Same: the objects `eq` matches with the object [`same_reference`] returns, among those
+/// Select > Same: the objects `eq` matches with the first selectable object, among those
 /// [`paint_reported`] accepts. A compound path matches as a whole. In isolation mode inside a
 /// compound path, its member paths are matched instead.
 fn same(s: &mut Session, cmd: &str, eq: impl Fn(&Node, &Node) -> bool) -> Result<Value> {
@@ -1350,6 +1621,10 @@ fn same_fill(s: &mut Session, cmd: &str, eq: impl Fn(&Node, &Node) -> bool) -> R
 fn same_in(s: &mut Session, cmd: &str, live_paint: bool, eq: impl Fn(&Node, &Node) -> bool) -> Result<Value> {
     let st = s.doc()?;
     let (refn, members) = same_reference(st, cmd)?;
+    let refn = match st.doc.parent_of(refn.id).and_then(|p| st.doc.node(p)) {
+        Some(p) if !members && matches!(p.kind, NodeKind::Compound { .. }) => p,
+        _ => refn,
+    };
     let group = live_paint_group(st.doc.parent_of(refn.id).and_then(|p| st.doc.node(p)));
     let refn = refn.clone();
     select_where(s, cmd, &json!({}), |_, n, parent| same_candidate(n, parent, live_paint, group, members) && eq(n, &refn))
@@ -1374,12 +1649,29 @@ fn live_paint_group(parent: Option<&Node>) -> Option<NodeId> {
 pub(crate) fn select_where(s: &mut Session, cmd: &str, p: &Value, f: impl Fn(&Document, &Node, Option<&Node>) -> bool) -> Result<Value> {
     let st = s.doc()?;
     let ids = matching(&st.doc, st.isolation, |n, parent| f(&st.doc, n, parent));
-    let from = st.selection.objects.clone();
-    s.select(|_, sel| sel.set(ids.iter().copied()))?;
-    let st = s.doc_mut()?;
-    st.last_selection_cmd = Some((cmd.to_string(), p.clone(), from));
+    select_and_remember(s, cmd, p, ids)?;
     // The objects selected, after Lock Guides has left out guide paths.
-    Ok(json!({ "count": st.selection.objects.len() }))
+    Ok(json!({ "count": s.doc()?.selection.objects.len() }))
+}
+
+/// Select the results of a repeatable command, remembering how it read its reference.
+pub(super) fn select_and_remember(s: &mut Session, cmd: &str, p: &Value, ids: Vec<NodeId>) -> Result<()> {
+    let st = s.doc()?;
+    let sel = &st.selection;
+    // The active row as Select Same reads it: at its index in the reference object's own stack.
+    let refn = same_reference(st, cmd).ok().map(|(n, _)| n);
+    let last = LastSelectionCommand {
+        command: cmd.to_string(),
+        params: selection_params(p),
+        objects: sel.objects.clone(),
+        target: sel.target,
+        type_paths: sel.is_type_paths(),
+        reference: refn.map(|n| n.id),
+        appearance_item: s.appearance_item().and_then(|i| Some((i, refn?.appearance.items.get(i)?.clone()))),
+    };
+    s.select(|_, sel| sel.set(ids))?;
+    s.doc_mut()?.last_selection_cmd = Some(last);
+    Ok(())
 }
 
 /// The objects [`walk_selectable`] visits that `f` accepts, in paint order, not looking inside
@@ -1399,9 +1691,15 @@ fn matching(d: &Document, iso: Option<NodeId>, f: impl Fn(&Node, Option<&Node>) 
 fn same_graphic_style(s: &mut Session, _: &Value) -> Result<Value> {
     let cmd = "select.same.graphicStyle";
     let st = s.doc()?;
-    let (refn, _) = same_reference(st, cmd)?;
-    let id = super::style::linked_style(&st.doc, refn).map(|g| g.id).ok_or_else(|| bad(cmd, "the selection has no graphic style"))?;
-    select_where(s, cmd, &json!({}), |d, n, _| n.extras().graphic_style == Some(id) && super::style::linked_style(d, n).is_some())
+    let (refn, members) = same_reference(st, cmd)?;
+    // Graphic styles follow the drawing owner even when a member's type path is selected.
+    let owner = if members { refn } else { super::appearance::selected_appearance_owner(st, refn) };
+    let id = super::style::linked_style(&st.doc, owner).map(|g| g.id).ok_or_else(|| bad(cmd, "the selection has no graphic style"))?;
+    let target = st.selection.target;
+    select_where(s, cmd, &json!({}), |d, n, _| {
+        let n = if members || target == Some(n.id) { n } else { d.appearance_owner(n) };
+        n.extras().graphic_style == Some(id) && super::style::linked_style(d, n).is_some()
+    })
 }
 
 /// An appearance attribute Select > Same > Appearance Attribute matches.
@@ -1414,20 +1712,34 @@ enum Attribute {
 
 fn same_attribute(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "select.same.appearanceAttribute";
-    let item = index_opt(p, "item", cmd)?.or(s.appearance_item());
+    let explicit = index_opt(p, "item", cmd)?;
+    let item = explicit.or(s.appearance_item());
     let st = s.doc()?;
-    let (refn, _) = same_reference(st, cmd)?;
-    let ap = &refn.appearance;
-    let attr = match (item.and_then(|i| ap.items.get(i)), ap.effects.first()) {
+    let (refn, members) = same_reference(st, cmd)?;
+    // A row, given or active, comes from the stack the Appearance panel lists, including a selected type path's own stack.
+    // Inside an isolated compound path, a given row is the member's own.
+    let own_stack = members && (explicit.is_some() || item.is_none());
+    let listed = if own_stack { refn } else { s.appearance_subject(refn.id).unwrap_or(refn) };
+    let row = item.and_then(|i| match &listed.kind {
+        NodeKind::Text(t) if st.selection.is_type_paths() => t.type_path_paint.as_deref()?.items.get(i),
+        _ => listed.appearance.items.get(i),
+    });
+    let ap = if members { &refn.appearance } else { &listed.appearance };
+    let attr = match (row, ap.effects.first()) {
         (Some(it), _) => Attribute::Item(it.clone()),
         (None, Some(e)) => Attribute::Effect(e.clone()),
         (None, None) => {
             Attribute::Item(ap.items.iter().rev().find(|i| i.is_fill()).cloned().ok_or_else(|| bad(cmd, "the object has no fill, stroke or effect"))?)
         }
     };
-    select_where(s, cmd, p, |_, n, _| match &attr {
-        Attribute::Item(it) => n.appearance.items.contains(it),
-        Attribute::Effect(e) => n.appearance.effects.iter().any(|x| x.id == e.id && x.params == e.params),
+    let own_stack = own_stack || st.selection.is_type_paths() || (members && row.is_none());
+    let target = st.selection.target;
+    select_where(s, cmd, p, |d, n, _| {
+        let n = if own_stack || target == Some(n.id) { n } else { d.appearance_owner(n) };
+        match &attr {
+            Attribute::Item(it) => n.appearance.items.contains(it),
+            Attribute::Effect(e) => n.appearance.effects.iter().any(|x| x.id == e.id && x.params == e.params),
+        }
     })
 }
 
@@ -1511,3 +1823,14 @@ mod step_tests;
 
 #[cfg(test)]
 mod tests;
+
+/// Cached selection commands run live when reselected. Preserve values, but leave out the nulls
+/// their readers omitted during replay, in both the general selector and Select by Note.
+fn selection_params(p: &Value) -> Value {
+    p.as_object().map_or_else(
+        || p.clone(),
+        |params| {
+            Value::Object(params.iter().filter(|(key, _)| super::given(p, key).is_some()).map(|(key, value)| (key.clone(), value.clone())).collect())
+        },
+    )
+}

@@ -378,6 +378,7 @@ const LOCATION_KEYS: &[(&str, Location)] = &[
     ("file", Location::File),
     ("files", Location::File),
     ("diffPath", Location::File),
+    ("xrefPaths", Location::File),
     ("folder", Location::Folder),
     ("dir", Location::Folder),
     ("directory", Location::Folder),
@@ -400,8 +401,11 @@ const NOT_LOCATIONS: &[&str] = &[
     "emptyTextPaths",
     "sortPaths",
     "alterPaths",
+    "compoundPaths",
     "includeLinkedFiles",
+    "requireSavePath",
     "linksFolder",
+    "typePath",
 ];
 
 /// Commands and the key in [`LOCATION_KEYS`] that, at the top of their params, names part of the
@@ -666,6 +670,7 @@ fn structured_junk() {
         ("paint.setFill", json!({"color": [1e308, -1e308, 2]})),
         ("paint.setFill", json!({"color": {"c": 200, "m": -1, "y": 0, "k": 1e9}})),
         ("paint.setGradientGeom", json!({"start": [0, 0], "end": [0, 0]})),
+        ("gradient.selectMidpoint", json!({"index": u64::MAX})),
         ("stroke.set", json!({"weight": -5, "dash": [0, 0, 0], "miterLimit": -1})),
         ("stroke.set", json!({"weight": 1e308, "dash": [-1, -2], "dashOffset": 1e308})),
         ("stroke.set", json!({"dash": [1e-12]})),
@@ -764,6 +769,14 @@ fn structured_junk() {
         ("effect.apply", json!({"effect": "addon.color.halftone", "params": {"frequency": 1e308, "angle": -1e308, "shape": "star", "mode": "rgb"}})),
         ("effect.apply", json!({"effect": "addon.color.halftone", "params": {"frequency": 300, "invert": true, "clip": false, "fromArt": true}})),
         ("effect.apply", json!({"effect": "addon.color.halftone", "params": {"frequency": -1e308, "mode": "cmyk", "color": "#123456", "target": 3}})),
+        (
+            "effect.apply",
+            json!({"effect": "addon.color.halftone", "params": {"screening": "scattered", "spread": 100, "seed": 999_999, "frequency": 300, "invert": true, "clip": false, "fromArt": true}}),
+        ),
+        (
+            "effect.apply",
+            json!({"effect": "addon.color.halftone", "params": {"screening": "scattered", "spread": 0, "frequency": 1e308, "mode": "cmyk"}}),
+        ),
         ("effect.apply", json!({"effect": "addon.color.duotone", "params": {"tones": "x", "skipSpot": "yes"}})),
         // Effect › SVG Filters: hostile filters are refused or drawn within their bounds.
         ("effect.apply", json!({"effect": "svg.filter", "params": {"xml": "<filter id=\"a\"><feTurbulence numOctaves=\"1e308\"/></filter>"}})),
@@ -1072,6 +1085,9 @@ fn structured_junk() {
         ("addon.document.symbolsFromLayers", json!({"layers": "x", "replace": 3})),
         ("addon.document.symbolsFromLayers", json!({"layers": [1e308, -1, null, u64::MAX], "replace": true})),
         ("addon.document.symbolsFromLayers", json!({"layers": [], "replace": true})),
+        ("addon.document.floodFillArtboards", json!({"artboards": [1e308, -1, null, u64::MAX], "color": [1e308]})),
+        ("addon.document.floodFillArtboards", json!({"all": true, "artboards": "x", "layer": {"name": 3}})),
+        ("addon.document.floodFillArtboards", json!({"color": {"c": f64::MAX, "m": -1e308, "y": 0, "k": 0}, "layer": "\u{0}"})),
         // Packaging Tools add-on.
         ("addon.packaging.setRole", json!({"role": "cut", "ids": [u64::MAX], "overprint": "no"})),
         ("addon.packaging.setRole", json!({"role": ["crease"], "ids": "all"})),
@@ -1626,8 +1642,8 @@ fn text_commands_with_junk_params_on_inline_graphics() {
 /// transform) with junk rows and columns: never a panic or a broken tree.
 #[test]
 fn gradient_mesh_from_images_with_junk_params() {
+    use craft_geom::Affine;
     use vectorcraft_doc::{ImageBlob, ImageObject, LinkInfo, Node, NodeKind};
-    use vectorcraft_geom::Affine;
     let img = image::RgbaImage::from_fn(5, 3, |x, y| image::Rgba([x as u8 * 50, y as u8 * 90, 7, if x == 2 { 0 } else { 255 }]));
     let mut png = vec![];
     {

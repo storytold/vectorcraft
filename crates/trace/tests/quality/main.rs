@@ -146,7 +146,7 @@ fn svg_trace(svg: &str) -> TraceResult {
             });
         }
         Some(TracedPath {
-            path: vectorcraft_geom::PathData::from_bezpath(&path),
+            path: craft_geom::PathData::from_bezpath(&path),
             color: [0; 3],
             pixels: 0,
             stroke: None,

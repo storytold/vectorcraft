@@ -47,6 +47,23 @@ struct Context {
     /// The code is a generator function's body or parameters: `yield` starts a yield expression
     /// there and is not an identifier (ECMA-262 2015 sections 12.1.1 and 14.4).
     generator: bool,
+    /// The code is an async function's body: `await` is an operator, not an identifier.
+    in_async: bool,
+    /// The code is an async function's parameters: `await` is neither an operator nor an
+    /// identifier there (ECMA-262 2017 section 14.6.1).
+    async_params: bool,
+}
+
+/// What the parser noted about a parenthesized expression or a call to `async` that may turn out
+/// to be an arrow function's head.
+#[derive(Clone, Copy, Debug)]
+struct Head {
+    /// A line break comes between `async` and `(`.
+    line_break: bool,
+    /// The parentheses hold an `await` expression or the identifier `await`.
+    awaits: bool,
+    /// A comma follows the last item in the parentheses.
+    trailing_comma: bool,
 }
 
 /// The names declared in a scope, for the early errors of ECMA-262 2015 about redeclarations
@@ -104,6 +121,8 @@ enum BinKind {
 enum Prefix {
     Unary(UnaryOp),
     Update(UpdateOp),
+    /// `await`, in an async function's body.
+    Await,
 }
 
 pub(crate) struct Parser<'s> {
@@ -154,11 +173,20 @@ pub(crate) struct Parser<'s> {
     /// Where each yield expression read so far starts, in the order read, so the parameters of a
     /// generator function and an arrow function's head can be checked for one.
     yields: Vec<u32>,
+    /// Read async functions and `await` ([`crate::Options::es2017`]).
+    es2017: bool,
+    /// How many `await` expressions and `await` identifiers have been read.
+    awaits: u32,
+    /// The parenthesized expressions and calls to `async` read so far that may be arrow heads.
+    heads: HashMap<ExprId, Head>,
+    /// The last identifier expression read from an `async` written without escapes.
+    async_ident: Option<ExprId>,
 }
 
 impl<'s> Parser<'s> {
     pub(crate) fn new(src: &'s [u16], options: &crate::Options, keep_tokens: bool) -> Result<Self> {
-        let lex = Lexer::new(src, options.preprocessor_lines, options.max_depth).with_e4x(options.e4x).with_es2015(options.es2015);
+        let es2015 = options.modern();
+        let lex = Lexer::new(src, options.preprocessor_lines, options.max_depth).with_e4x(options.e4x).with_es2015(es2015);
         let placeholder =
             Token { kind: TokenKind::Eof, span: Span::default(), line: 1, column: 1, newline_before: false, escaped: false, legacy_octal: false };
         let mut parser = Self {
@@ -176,8 +204,12 @@ impl<'s> Parser<'s> {
             function_allowed: false,
             in_list: false,
             e4x: options.e4x,
-            es2015: options.es2015,
-            scopes: if options.es2015 { vec![Scope { function: true, ..Scope::default() }] } else { Vec::new() },
+            es2015,
+            scopes: if es2015 { vec![Scope { function: true, ..Scope::default() }] } else { Vec::new() },
+            es2017: options.es2017,
+            awaits: 0,
+            heads: HashMap::new(),
+            async_ident: None,
             supers: SuperRules::default(),
             module: false,
             cover_inits: Vec::new(),
@@ -349,6 +381,9 @@ impl<'s> Parser<'s> {
         if self.ctx.generator && name == "yield" {
             return Err(self.error_at_token(token, "'yield' cannot be an identifier in a generator function"));
         }
+        if name == "await" && (self.ctx.in_async || self.ctx.async_params) {
+            return Err(self.error_at_token(token, "'await' cannot be an identifier in an async function"));
+        }
         Ok(())
     }
 
@@ -356,6 +391,17 @@ impl<'s> Parser<'s> {
     fn yield_between(&self, offset: u32, end: u32) -> bool {
         let i = self.yields.partition_point(|&y| y < offset);
         self.yields.get(i).is_some_and(|&y| y < end)
+    }
+
+    /// The current token is `async` written without escapes, read as the start of an async
+    /// function or arrow function only with [`crate::Options::es2017`].
+    fn at_async(&self) -> bool {
+        self.es2017 && self.tok.ident() == Some("async") && !self.tok.escaped
+    }
+
+    /// The current token is `async` and `function` follows it on the same line: an async function.
+    fn at_async_function(&self) -> bool {
+        self.at_async() && self.peek().is_some_and(|t| t.is_keyword(Keyword::Function) && !t.newline_before)
     }
 
     /// Reads an identifier that a declaration binds: checked as [`Self::check_identifier`] does,
@@ -368,6 +414,9 @@ impl<'s> Parser<'s> {
         self.check_identifier(&self.tok, &name)?;
         if self.ctx.strict && is_eval_or_arguments(&name) {
             return Err(self.error_at_token(&self.tok, format!("'{name}' cannot be declared in strict mode")));
+        }
+        if name == "await" {
+            self.awaits = self.awaits.saturating_add(1);
         }
         let token = self.bump()?;
         Ok(Name { name, span: token.span })
@@ -438,7 +487,11 @@ impl<'s> Parser<'s> {
     /// Declares a function declaration that stands in a statement list: var-scoped in a function
     /// body or the script, lexical in a block.
     fn declare_function(&mut self, id: crate::ast::FunctionId) -> Result<()> {
-        let Some((name, generator)) = self.ast.function(id).and_then(|f| Some((f.name.clone()?, f.generator))) else { return Ok(()) };
+        let Some(f) = self.ast.function(id) else { return Ok(()) };
+        let Some(name) = f.name.clone() else { return Ok(()) };
+        // Only plain function declarations may repeat in a block (Annex B.3.3.4), not generator
+        // or async ones.
+        let plain = !f.is_async && !f.generator;
         if self.module && self.scopes.len() == 1 {
             return self.declare_lexical(&name, true);
         }
@@ -450,8 +503,7 @@ impl<'s> Parser<'s> {
                 scope.vars.insert(name.name);
                 Ok(())
             }
-            // Only plain function declarations may repeat in a block (Annex B.3.3.4).
-            Some(_) => self.declare_lexical(&name, !generator),
+            Some(_) => self.declare_lexical(&name, plain),
             None => Ok(()),
         }
     }
@@ -565,7 +617,7 @@ impl<'s> Parser<'s> {
 
     /// A source element: a function declaration or a statement.
     fn parse_statement_item(&mut self) -> Result<StmtId> {
-        if self.at_keyword(Keyword::Function) {
+        if self.at_keyword(Keyword::Function) || self.at_async_function() {
             self.enter()?;
             let result = self.parse_function_declaration();
             self.leave();
@@ -630,6 +682,9 @@ impl<'s> Parser<'s> {
                     return Err(self.error_at_token(&self.tok, "a generator declaration cannot stand here; put it in a block"));
                 }
                 self.parse_function_declaration()
+            }
+            TokenKind::Ident(_) if self.at_async_function() => {
+                Err(self.error_at_token(&self.tok, "an async function declaration cannot stand here; put it in a block"))
             }
             TokenKind::Ident(_) if self.peek().is_some_and(|t| t.is_punct(Punct::Colon)) => self.parse_labeled(in_list),
             _ => self.plain_statement(start),
@@ -1138,10 +1193,13 @@ impl<'s> Parser<'s> {
     // ---- functions ----
 
     fn parse_function_declaration(&mut self) -> Result<StmtId> {
-        let start = self.expect_keyword(Keyword::Function)?.span;
-        let generator = self.es2015 && self.eat(Punct::Star)?;
+        let is_async = self.at_async();
+        let start = if is_async { self.bump()?.span } else { self.tok.span };
+        self.expect_keyword(Keyword::Function)?;
+        // Async generators (ECMAScript 2018) stay syntax errors: the `*` is not read after `async`.
+        let generator = !is_async && self.es2015 && self.eat(Punct::Star)?;
         let name = self.function_name()?;
-        let id = self.parse_function_rest(FunctionKind::Declaration, Some(name), start, generator)?;
+        let id = self.parse_function_rest(FunctionKind::Declaration, Some(name), start, generator, is_async)?;
         Ok(self.ast.push_stmt(Stmt::FunctionDecl(id), self.span_from(start)))
     }
 
@@ -1157,20 +1215,22 @@ impl<'s> Parser<'s> {
         Ok((Name { name, span: token.span }, token))
     }
 
-    /// The parameters and body of a function, from `(`; with `generator`, a generator function's.
+    /// The parameters and body of a function, from `(`; with `generator`, a generator function's,
+    /// and with `is_async`, an async function's.
     fn parse_function_rest(
         &mut self,
         kind: FunctionKind,
         name: Option<(Name, Token)>,
         start: Span,
         generator: bool,
+        is_async: bool,
     ) -> Result<crate::ast::FunctionId> {
-        self.parse_function_with(kind, name, start, false, generator)
+        self.parse_function_with(kind, name, start, false, generator, is_async)
     }
 
     /// The parameters and body of a function, from `(`; `home` for one defined in a class body or
-    /// as a method of an object literal, where `super.property` may stand, and with `generator`, a
-    /// generator function's.
+    /// as a method of an object literal, where `super.property` may stand, with `generator`, a
+    /// generator function's, and with `is_async`, an async function's.
     fn parse_function_with(
         &mut self,
         kind: FunctionKind,
@@ -1178,6 +1238,7 @@ impl<'s> Parser<'s> {
         start: Span,
         home: bool,
         generator: bool,
+        is_async: bool,
     ) -> Result<crate::ast::FunctionId> {
         self.enter()?;
         let rules = SuperRules::function(home, kind == FunctionKind::DerivedConstructor);
@@ -1185,7 +1246,16 @@ impl<'s> Parser<'s> {
         // The parameters are read with the function's own `yield` rule, not the enclosing code's.
         let outer_generator = std::mem::replace(&mut self.ctx.generator, generator);
         let yields = self.yields.len();
-        let result = self.function_rest(kind, name, start, home, generator);
+        // The parameters are read with `await` as the function has it, then the code around
+        // them goes on as it was.
+        // An `await` inside the function does not count for an arrow function's head around it.
+        let (in_async, async_params, awaits) = (self.ctx.in_async, self.ctx.async_params, self.awaits);
+        self.ctx.in_async = false;
+        self.ctx.async_params = is_async;
+        let result = self.function_rest(kind, name, start, home, generator, is_async);
+        self.ctx.in_async = in_async;
+        self.ctx.async_params = async_params;
+        self.awaits = awaits;
         // The `yield` expressions of this function are not in the code around it.
         self.yields.truncate(yields);
         self.ctx.generator = outer_generator;
@@ -1201,6 +1271,7 @@ impl<'s> Parser<'s> {
         start: Span,
         home: bool,
         generator: bool,
+        is_async: bool,
     ) -> Result<crate::ast::FunctionId> {
         let params_start = self.tok.span.start;
         self.expect(Punct::LParen)?;
@@ -1254,7 +1325,7 @@ impl<'s> Parser<'s> {
         self.expect(Punct::LBrace)?;
         let names: Vec<String> = params.iter().chain(&rest).flat_map(|p| self.ast.bound_names(p)).map(|n| n.name).collect();
         let outer_strict = self.ctx.strict;
-        let inner = Context { strict: outer_strict, in_function: true, generator, ..Context::default() };
+        let inner = Context { strict: outer_strict, in_function: true, in_async: is_async, generator, ..Context::default() };
         let outer = std::mem::replace(&mut self.ctx, inner);
         self.push_scope(true, names);
         let body = self.parse_body(true);
@@ -1263,14 +1334,18 @@ impl<'s> Parser<'s> {
         self.ctx = outer;
         let body = body?;
         self.expect(Punct::RBrace)?;
-        let function =
-            Function { kind, name: name.map(|(n, _)| n), params, defaults, rest, body, strict, generator, span: self.span_from(start), home };
+        let span = self.span_from(start);
+        let function = Function { kind, name: name.map(|(n, _)| n), params, defaults, rest, body, strict, generator, is_async, span, home };
+        // An async declaration or expression takes FormalParameters as a plain function does
+        // (ECMA-262 2017 section 14.6): repeated simple names are an error only in strict code.
+        // Arrow functions and async methods reject every repeat.
         self.check_params(&function, use_strict)?;
         Ok(self.ast.push_function(function))
     }
 
-    /// An arrow function's body and the function, from `=>`, with its parameters read.
-    fn parse_arrow(&mut self, start: Span, (params, defaults, rest): Params, no_in: bool) -> Result<ExprId> {
+    /// An arrow function's body and the function, from `=>`, with its parameters read; with
+    /// `is_async`, an async arrow function's.
+    fn parse_arrow(&mut self, start: Span, (params, defaults, rest): Params, no_in: bool, is_async: bool) -> Result<ExprId> {
         if self.tok.newline_before {
             return Err(self.error_at_token(&self.tok, "a line break cannot come before '=>'"));
         }
@@ -1278,8 +1353,10 @@ impl<'s> Parser<'s> {
         self.enter()?;
         let names: Vec<String> = params.iter().chain(&rest).flat_map(|p| self.ast.bound_names(p)).map(|n| n.name).collect();
         let outer_strict = self.ctx.strict;
-        let inner = Context { strict: outer_strict, in_function: true, ..Context::default() };
+        let inner = Context { strict: outer_strict, in_function: true, in_async: is_async, ..Context::default() };
         let outer = std::mem::replace(&mut self.ctx, inner);
+        // An `await` in the body does not count for an async arrow function's head around it.
+        let awaits = self.awaits;
         self.push_scope(true, names);
         let block = self.at(Punct::LBrace);
         let body = if block {
@@ -1288,6 +1365,7 @@ impl<'s> Parser<'s> {
             self.parse_assignment(no_in).map(|e| vec![self.ast.push_stmt(Stmt::Return(Some(e)), self.ast.expr_span(e))])
         };
         self.pop_scope();
+        self.awaits = awaits;
         let (strict, use_strict) = (self.ctx.strict, self.ctx.use_strict);
         self.ctx = outer;
         self.leave();
@@ -1305,6 +1383,7 @@ impl<'s> Parser<'s> {
             body,
             strict,
             generator: false,
+            is_async,
             span: self.span_from(start),
             home: false,
         };
@@ -1323,6 +1402,13 @@ impl<'s> Parser<'s> {
             Some(Expr::Sequence(list)) => list.clone(),
             _ => vec![*inner],
         };
+        self.arrow_items(items)
+    }
+
+    /// The parameters the items of an arrow function's head give: names, names with `= default`,
+    /// and a last `...name`.
+    fn arrow_items(&mut self, items: Vec<ExprId>) -> Result<Params> {
+        let invalid = |p: &Self, at: ExprId| p.error_at_offset(p.ast.expr_span(at).start, "invalid arrow function parameters");
         let (mut params, mut defaults, mut rest) = (Vec::new(), Vec::new(), None);
         let count = items.len();
         for (i, item) in items.into_iter().enumerate() {
@@ -1426,10 +1512,12 @@ impl<'s> Parser<'s> {
     fn assignment(&mut self, no_in: bool) -> Result<ExprId> {
         let mut targets: Vec<(ExprId, AssignOp)> = Vec::new();
         loop {
+            // `async` followed on its line by a name starts an async arrow function.
+            let async_name = self.at_async() && self.peek().is_some_and(|t| matches!(t.kind, TokenKind::Ident(_)) && !t.newline_before);
             let expr = if self.ctx.generator && self.tok.ident() == Some("yield") && !self.tok.escaped {
                 self.parse_yield(no_in)?
             } else {
-                let mut expr = self.parse_conditional(no_in)?;
+                let mut expr = if async_name { self.parse_async_name_arrow(no_in)? } else { self.parse_conditional(no_in)? };
                 if self.es2015 && self.at(Punct::Arrow) {
                     expr = self.arrow_from(expr, no_in)?;
                 }
@@ -1475,12 +1563,46 @@ impl<'s> Parser<'s> {
         if self.yield_between(start.start, start.end) {
             return Err(self.error_at_offset(start.start, "a yield expression cannot stand in an arrow function's parameters"));
         }
-        let params = match self.ast.expr(expr) {
-            Some(Expr::Ident(name)) => (vec![Binding::Name(Name { name: name.clone(), span: start })], vec![None], None),
-            Some(Expr::Paren(_)) => self.arrow_params(expr)?,
+        let head = self.heads.get(&expr).copied();
+        let (params, is_async) = match self.ast.expr(expr) {
+            Some(Expr::Ident(name)) => ((vec![Binding::Name(Name { name: name.clone(), span: start })], vec![None], None), false),
+            Some(Expr::Paren(_)) => (self.arrow_params(expr)?, false),
+            // `async (…) =>` was read as a call to `async` (ECMA-262 2017 section 14.7).
+            Some(Expr::Call { args, .. }) if head.is_some() => {
+                if head.is_some_and(|h| h.line_break) {
+                    return Err(self.error_at_offset(start.start, "a line break cannot come after 'async' in an async arrow function"));
+                }
+                // No comma may follow a rest parameter (ECMA-262 2017 section 14.1).
+                if let Some(&last) = args.last()
+                    && head.is_some_and(|h| h.trailing_comma)
+                    && matches!(self.ast.expr(last), Some(Expr::Spread(_)))
+                {
+                    return Err(self.error_at_offset(self.ast.expr_span(last).start, "a rest parameter must be the last parameter"));
+                }
+                (self.arrow_items(args.clone())?, true)
+            }
             _ => return Err(self.unexpected()),
         };
-        self.parse_arrow(start, params, no_in)
+        // `await` cannot be an arrow function's parameter, or stand in one's default value,
+        // where it is an operator or in an async arrow function's head.
+        if head.is_some_and(|h| h.awaits) && (is_async || self.ctx.in_async) {
+            return Err(self.error_at_offset(start.start, "'await' cannot stand in an arrow function's parameters here"));
+        }
+        self.parse_arrow(start, params, no_in, is_async)
+    }
+
+    /// `async name => …` from `async` (ECMA-262 2017 section 14.7): the one parameter is read as
+    /// an async function's is.
+    fn parse_async_name_arrow(&mut self, no_in: bool) -> Result<ExprId> {
+        let start = self.bump()?.span;
+        let async_params = std::mem::replace(&mut self.ctx.async_params, true);
+        let param = self.binding_identifier();
+        self.ctx.async_params = async_params;
+        let param = param?;
+        if !self.at(Punct::Arrow) {
+            return Err(self.error_at_token(&self.tok, format!("expected '=>' but found {}", describe(&self.tok))));
+        }
+        self.parse_arrow(start, (vec![Binding::Name(param)], vec![None], None), no_in, true)
     }
 
     /// An assignment's, `++`'s, `--`'s or `for-in`'s target: an identifier (in strict code
@@ -1571,7 +1693,17 @@ impl<'s> Parser<'s> {
     /// Prefix operators, read with a loop and applied innermost first.
     fn parse_unary(&mut self) -> Result<ExprId> {
         let mut prefixes = Vec::new();
-        while let Some(prefix) = prefix_op(&self.tok) {
+        loop {
+            // In an async function's body, `await` is a prefix operator (ECMA-262 2017 section 14.6).
+            let prefix = if self.ctx.in_async && self.tok.ident() == Some("await") {
+                if self.tok.escaped {
+                    return Err(self.error_at_token(&self.tok, "keyword 'await' must not contain escaped characters"));
+                }
+                Prefix::Await
+            } else {
+                let Some(prefix) = prefix_op(&self.tok) else { break };
+                prefix
+            };
             prefixes.push((prefix, self.tok.span));
             self.bump()?;
         }
@@ -1588,6 +1720,10 @@ impl<'s> Parser<'s> {
                         return Err(self.error_at_offset(start.start, "delete of an unqualified identifier in strict mode"));
                     }
                     self.ast.push_expr(Expr::Unary { op, arg: expr }, span)
+                }
+                Prefix::Await => {
+                    self.awaits = self.awaits.saturating_add(1);
+                    self.ast.push_expr(Expr::Await(expr), span)
                 }
             };
         }
@@ -1650,12 +1786,23 @@ impl<'s> Parser<'s> {
                     expr = self.ast.push_expr(Expr::TaggedTemplate { tag: expr, quasis, exprs }, span);
                 }
                 TokenKind::Punct(Punct::LParen) => {
-                    let args = self.parse_arguments()?;
+                    let async_head = news.is_empty() && self.async_ident.is_some_and(|a| a == expr);
+                    let line_break = self.tok.newline_before;
+                    let awaits = self.awaits;
+                    // The arguments of a possible async arrow function's head may be patterns
+                    // such as `{a = 1}`; they are checked as expressions once no `=>` follows.
+                    let mark = self.cover_inits.len();
+                    let (args, trailing_comma) = self.arguments(async_head)?;
                     let span = Span::new(self.ast.expr_span(expr).start, self.prev_end);
                     expr = match news.pop() {
                         Some(new) => self.ast.push_expr(Expr::New { callee: expr, args }, Span::new(new.start, self.prev_end)),
                         None => self.ast.push_expr(Expr::Call { callee: expr, args }, span),
                     };
+                    if async_head && self.at(Punct::Arrow) {
+                        self.heads.insert(expr, Head { line_break, awaits: self.awaits != awaits, trailing_comma });
+                    } else if async_head {
+                        self.check_cover(mark)?;
+                    }
                 }
                 TokenKind::Punct(Punct::QuestionDot) => {
                     if !news.is_empty() {
@@ -1802,19 +1949,33 @@ impl<'s> Parser<'s> {
     }
 
     fn parse_arguments(&mut self) -> Result<Vec<ExprId>> {
+        Ok(self.arguments(false)?.0)
+    }
+
+    /// An argument list, and whether a comma follows its last argument. With `cover`, the
+    /// arguments may hold initializers such as `{a = 1}`, which the caller checks.
+    fn arguments(&mut self, cover: bool) -> Result<(Vec<ExprId>, bool)> {
         self.expect(Punct::LParen)?;
         let mut args = Vec::new();
+        let mut trailing_comma = false;
         if !self.at(Punct::RParen) {
             loop {
+                if cover {
+                    self.cover_ok = true;
+                }
                 args.push(self.parse_element()?);
                 // A comma may follow the last argument (ECMAScript 2017, section 12.3).
-                if !self.eat(Punct::Comma)? || self.at(Punct::RParen) {
+                if !self.eat(Punct::Comma)? {
+                    break;
+                }
+                if self.at(Punct::RParen) {
+                    trailing_comma = true;
                     break;
                 }
             }
         }
         self.expect(Punct::RParen)?;
-        Ok(args)
+        Ok((args, trailing_comma))
     }
 
     fn parse_primary(&mut self) -> Result<ExprId> {
@@ -1836,9 +1997,20 @@ impl<'s> Parser<'s> {
                 let class = self.parse_class(false)?;
                 return Ok(self.ast.push_expr(Expr::Class(Box::new(class)), self.span_from(start)));
             }
+            TokenKind::Ident(_) if self.at_async_function() => return self.parse_function_expression(),
             TokenKind::Ident(name) => {
                 let name = name.clone();
                 self.check_identifier(&self.tok, &name)?;
+                if name == "await" {
+                    self.awaits = self.awaits.saturating_add(1);
+                }
+                // With E4X, `async::name` is a qualified name.
+                if self.at_async() && !(self.e4x && self.peek().is_some_and(|t| t.is_punct(Punct::ColonColon))) {
+                    let token = self.bump()?;
+                    let id = self.ast.push_expr(Expr::Ident(name), token.span);
+                    self.async_ident = Some(id);
+                    return Ok(id);
+                }
                 Expr::Ident(name)
             }
             TokenKind::Number(n) => {
@@ -1887,9 +2059,11 @@ impl<'s> Parser<'s> {
     }
 
     /// `( … )` with [`crate::Options::es2015`]: a parenthesized expression, or the head of an arrow
-    /// function, which may also be `()` or end with `...name`; those two must come before `=>`.
+    /// function, which may also be `()`, end with `...name` or end with a comma; those three must
+    /// come before `=>`.
     fn parse_paren_or_arrow_head(&mut self) -> Result<ExprId> {
         let start = self.expect(Punct::LParen)?.span;
+        let awaits = self.awaits;
         let mut items = Vec::new();
         let mut head_only = self.at(Punct::RParen);
         let mark = self.cover_inits.len();
@@ -1906,8 +2080,11 @@ impl<'s> Parser<'s> {
             if !self.eat(Punct::Comma)? {
                 break;
             }
+            // A comma may follow the last parameter (ECMA-262 2017 section 14.2), but not the
+            // last item of a parenthesized expression.
             if self.at(Punct::RParen) {
-                return Err(self.unexpected());
+                head_only = true;
+                break;
             }
         }
         self.expect(Punct::RParen)?;
@@ -1924,7 +2101,11 @@ impl<'s> Parser<'s> {
                 self.ast.push_expr(Expr::Sequence(items), span)
             }
         };
-        Ok(self.ast.push_expr(Expr::Paren(inner), self.span_from(start)))
+        let paren = self.ast.push_expr(Expr::Paren(inner), self.span_from(start));
+        if self.at(Punct::Arrow) {
+            self.heads.insert(paren, Head { line_break: false, awaits: self.awaits != awaits, trailing_comma: false });
+        }
+        Ok(paren)
     }
 
     /// A template literal from its first piece (the current token): its pieces and substitutions.
@@ -1953,14 +2134,25 @@ impl<'s> Parser<'s> {
     }
 
     fn parse_function_expression(&mut self) -> Result<ExprId> {
-        let start = self.expect_keyword(Keyword::Function)?.span;
-        let generator = self.es2015 && self.eat(Punct::Star)?;
-        // A generator expression's name is read with its own `yield` rule.
+        let is_async = self.at_async();
+        let start = if is_async { self.bump()?.span } else { self.tok.span };
+        self.expect_keyword(Keyword::Function)?;
+        // Async generators (ECMAScript 2018) stay syntax errors: the `*` is not read after `async`.
+        let generator = !is_async && self.es2015 && self.eat(Punct::Star)?;
+        // A function expression's name is read as its own body reads names (ECMA-262 2017
+        // section 14.6): `await` is a name for an ordinary one, and not for an async one, and a
+        // generator expression's name is read with its own `yield` rule.
+        // Nor does the name count for an arrow function's head around it.
+        let (in_async, async_params, awaits) = (self.ctx.in_async, self.ctx.async_params, self.awaits);
+        self.ctx.in_async = is_async;
+        self.ctx.async_params = false;
         let outer_generator = std::mem::replace(&mut self.ctx.generator, generator);
         let name = if matches!(self.tok.kind, TokenKind::Ident(_)) { self.function_name().map(Some) } else { Ok(None) };
         self.ctx.generator = outer_generator;
-        let name = name?;
-        let id = self.parse_function_rest(FunctionKind::Expression, name, start, generator)?;
+        self.ctx.in_async = in_async;
+        self.ctx.async_params = async_params;
+        self.awaits = awaits;
+        let id = self.parse_function_rest(FunctionKind::Expression, name?, start, generator, is_async)?;
         Ok(self.ast.push_expr(Expr::Function(id), self.span_from(start)))
     }
 
@@ -2023,14 +2215,21 @@ impl<'s> Parser<'s> {
             self.bump()?;
         }
         let start = self.tok.span;
-        let generator = self.eat(Punct::Star)?;
+        // `async name(…) {…}` (ECMA-262 2017 section 14.6): an async method, with no line break
+        // after `async`. Async generator methods (ECMAScript 2018) stay syntax errors.
+        let is_async =
+            self.at_async() && self.peek().is_some_and(|t| !t.newline_before && (property_key(&t).is_some() || t.is_punct(Punct::LBracket)));
+        if is_async {
+            self.bump()?;
+        }
+        let generator = !is_async && self.eat(Punct::Star)?;
         // `get` and `set` start an accessor only when written without escapes and followed by a name.
         let accessor = match self.tok.ident().filter(|_| !self.tok.escaped) {
             Some("get") => Some(MethodKind::Get),
             Some("set") => Some(MethodKind::Set),
             _ => None,
         }
-        .filter(|_| !generator && self.peek().is_some_and(|t| property_key(&t).is_some() || t.is_punct(Punct::LBracket)));
+        .filter(|_| !generator && !is_async && self.peek().is_some_and(|t| property_key(&t).is_some() || t.is_punct(Punct::LBracket)));
         if accessor.is_some() {
             self.bump()?;
         }
@@ -2051,7 +2250,10 @@ impl<'s> Parser<'s> {
                 return Err(self.error_at_offset(start.start, "a class constructor cannot be a generator"));
             }
             let ctor = if derived { FunctionKind::DerivedConstructor } else { FunctionKind::ClassConstructor };
-            return Ok(Err(self.parse_function_with(ctor, None, start, true, false)?));
+            if is_async {
+                return Err(self.error_at_offset(start.start, "a class constructor cannot be async"));
+            }
+            return Ok(Err(self.parse_function_with(ctor, None, start, true, false, false)?));
         }
         if is_static && named("prototype") {
             return Err(self.error_at_offset(start.start, "a class cannot have a static method named 'prototype'"));
@@ -2061,7 +2263,7 @@ impl<'s> Parser<'s> {
             MethodKind::Get => FunctionKind::Getter,
             MethodKind::Set => FunctionKind::Setter,
         };
-        let function = self.parse_function_with(fkind, None, start, true, generator)?;
+        let function = self.parse_function_with(fkind, None, start, true, generator, is_async)?;
         Ok(Ok(ClassElement { key, is_static, kind, function }))
     }
 
@@ -2078,8 +2280,19 @@ impl<'s> Parser<'s> {
         } else {
             (FunctionKind::ClassConstructor, None, Vec::new())
         };
-        let function =
-            Function { kind, name: None, params: Vec::new(), defaults: Vec::new(), rest, body, strict: true, generator: false, span, home: true };
+        let function = Function {
+            kind,
+            name: None,
+            params: Vec::new(),
+            defaults: Vec::new(),
+            rest,
+            body,
+            strict: true,
+            generator: false,
+            is_async: false,
+            span,
+            home: true,
+        };
         self.ast.push_function(function)
     }
 
@@ -2162,7 +2375,7 @@ impl<'s> Parser<'s> {
             let word = self.bump()?;
             if property_key(&self.tok).is_some() {
                 let (key, _) = self.parse_property_key()?;
-                let function = self.parse_function_rest(kind, None, start, false)?;
+                let function = self.parse_function_rest(kind, None, start, false, false)?;
                 let value = if kind == FunctionKind::Getter { PropertyValue::Get(function) } else { PropertyValue::Set(function) };
                 return Ok(Property { key, value, span: self.span_from(start) });
             }

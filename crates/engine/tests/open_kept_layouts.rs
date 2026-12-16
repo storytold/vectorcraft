@@ -7,11 +7,11 @@
 
 use std::sync::{Mutex, MutexGuard};
 
+use craft_geom::{Affine, Point};
 use serde_json::{Value, json};
 use vectorcraft_doc::{CharStyle, Document, Node, NodeKind, TextObject, TextRun};
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::fileio;
-use vectorcraft_geom::{Affine, Point};
 use vectorcraft_render::{RenderOptions, Renderer};
 use vectorcraft_text::test_fonts::{drop_kept_layouts, layouts_on_this_thread};
 use vectorcraft_text::{FontDb, KeptLayoutsFrame};
@@ -271,9 +271,92 @@ fn an_ink_frame_lets_go_of_what_it_did_not_draw() {
     fonts_loaded(&bytes);
     let s = open(&bytes);
     let doc = &s.doc().unwrap().doc;
-    let region = vectorcraft_geom::Rect::new(0.0, 0.0, 300.0, 100.0);
+    let region = craft_geom::Rect::new(0.0, 0.0, 300.0, 100.0);
     assert!(!Renderer::new().render_region_inks(doc, region, 1.0, &RenderOptions::default()).is_empty());
     let out = type_objects(doc).into_iter().find(|t| t.plain_text() == "Out of view 2").unwrap();
     let _frame = KeptLayoutsFrame::begin();
     assert!(vectorcraft_text::take_kept_layout(&out).is_none());
+}
+
+/// The wrap outline of a group containing type depends on the fonts available when the
+/// document opens. The saved outline was made with the fallback face.
+#[test]
+fn opening_rebuilds_text_wrap_after_measuring_the_label() {
+    let _process = process();
+    const FAMILY: &str = "Open Wrap Sans";
+    let make = |thread: bool| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": WIDTH, "height": HEIGHT})).unwrap();
+        let area = s
+            .execute(
+                "text.create",
+                &json!({
+                    "x": 25, "y": 55, "text": "word ".repeat(60),
+                    "size": 18, "area": {"width": 400, "height": 115}
+                }),
+            )
+            .unwrap();
+        if thread {
+            s.execute("text.thread.add", &json!({"from": area["id"], "rect": [25, 240, 400, 400]})).unwrap();
+        }
+        let label = s.execute("text.create", &json!({"x": 40, "y": 110, "text": "Wide words wide", "font": FAMILY, "size": 36})).unwrap();
+        s.execute("select.set", &json!({"ids": [label["id"]]})).unwrap();
+        s.execute("object.group", &json!({})).unwrap();
+        s.execute("object.textWrap.make", &json!({})).unwrap();
+        s
+    };
+    let files = [false, true].map(|thread| {
+        let s = make(thread);
+        (thread, vectorcraft_format::save_file(&s.doc().unwrap().doc))
+    });
+    let face = vectorcraft_text::test_fonts::named_copy(true, (FAMILY, "Regular", "Version 1.000", "OpenWrapSans-Regular")).unwrap();
+    FontDb::global().add_font(face);
+    for (thread, bytes) in files {
+        let fresh = make(thread);
+        let expected = &fresh.doc().unwrap().doc;
+        let saved = vectorcraft_format::load(&bytes).unwrap();
+        let want = type_objects(expected);
+        if thread {
+            assert_ne!(type_objects(&saved)[0].plain_text(), want[0].plain_text(), "the new outline moves the frame break");
+        }
+        let mut added = Session::new();
+        added.add_document(saved, None);
+        for s in [open(&bytes), added] {
+            let opened = s.doc().unwrap();
+            let actual = &opened.doc;
+            let got = type_objects(actual);
+            assert!(!want[0].wrap.is_empty());
+            assert_eq!(got[0].wrap, want[0].wrap, "wrap follows the label as measured on open");
+            assert_eq!(got[0].plain_text(), want[0].plain_text());
+            assert_eq!(got[0].cached_baselines, want[0].cached_baselines);
+            assert!(frame(actual) == frame(expected), "first frame with threading {thread}");
+            assert!(!opened.is_dirty());
+            assert!(opened.history.undo.is_empty());
+        }
+    }
+}
+
+/// Loading a file must not expand a large wrap object into every text frame without a bound.
+#[test]
+fn opening_keeps_saved_shapes_when_rebuilding_would_copy_too_much() {
+    let _process = process();
+    let mut doc = Document::new(600.0, 600.0);
+    let layer = doc.layers[0].id;
+    let rect = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0));
+    let mut t = TextObject::point(Point::ZERO, "word", style());
+    t.kind = vectorcraft_doc::TextKind::Area { frame: rect.clone() };
+    for _ in 0..100 {
+        let node = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t.clone())));
+        doc.insert(Some(layer), usize::MAX, node).unwrap();
+    }
+    let mut path = rect;
+    path.subpaths.resize(4100, path.subpaths[0].clone());
+    let mut shape = Node::path(doc.alloc_id(), path, Default::default());
+    shape.extras_mut().wrap = Some(vectorcraft_doc::TextWrap::default());
+    doc.insert(Some(layer), usize::MAX, shape).unwrap();
+    let mut s = Session::new();
+    let bytes = vectorcraft_format::save_file(&doc);
+    let result = fileio::open_bytes(&mut s, "wrapping.vectorcraft", &bytes, None).unwrap();
+    assert!(result["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("Text Wrap")));
+    assert!(type_objects(&s.doc().unwrap().doc).iter().all(|t| t.wrap.is_empty()));
 }

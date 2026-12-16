@@ -599,6 +599,118 @@ fn the_divider_slider_keeps_an_exact_divider_and_a_drag_is_one_undo_step() {
     assert_eq!(undo(&panel.app()), steps + 1, "one undo step for the edit");
 }
 
+/// Two traced objects with the same settings, the first one selected: the app, the first and the second object.
+fn two_traced_objects(app: VectorcraftApp) -> (VectorcraftApp, NodeId, NodeId) {
+    let mut app = app;
+    let a = first_selected(&app).unwrap().id;
+    app.run("edit.duplicate", json!({})).unwrap();
+    let b = first_selected(&app).unwrap().id;
+    assert_ne!(a, b);
+    app.run("select.set", json!({"ids": [a.0]})).unwrap();
+    (app, a, b)
+}
+
+/// Types `text` into the number box of the slider row `name` without finishing the edit.
+fn type_unfinished(panel: &mut Panel, name: &str, text: &str) {
+    panel.click_role(name, craft::ui::contract::Role::SPIN_BUTTON);
+    panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+    panel.type_text(text);
+}
+
+/// A value typed into a settings slider for one Image Trace object, and not finished, is dropped when another
+/// object is selected: Enter afterwards changes neither object.
+#[test]
+fn an_unfinished_slider_value_is_dropped_when_another_object_is_selected() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let (app, a, b) = two_traced_objects(traced_app());
+    let mut panel = panel_over(app);
+    panel.frame();
+    let threshold = param(&panel.app(), "threshold");
+    let steps = undo(&panel.app());
+    type_unfinished(&mut panel, "Threshold", "3");
+    select(&mut panel, b);
+    panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(param(&panel.app(), "threshold"), threshold, "B keeps its threshold");
+    assert_eq!(undo(&panel.app()), steps, "nothing was traced");
+    select(&mut panel, a);
+    assert_eq!(param(&panel.app(), "threshold"), threshold, "A keeps its threshold");
+}
+
+/// A value typed into the Divider for one Image Trace object, and not finished, is dropped when another object is
+/// selected: Enter afterwards moves neither divider.
+#[test]
+fn an_unfinished_divider_value_is_dropped_when_another_object_is_selected() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = traced_app();
+    app.run("imageTrace.setView", json!({"view": "split", "split": 0.4})).unwrap();
+    let (app, a, b) = two_traced_objects(app);
+    let mut panel = panel_over(app);
+    panel.frame();
+    let steps = undo(&panel.app());
+    type_unfinished(&mut panel, "Divider", "8");
+    select(&mut panel, b);
+    assert_eq!(first_selected(&panel.app()).unwrap().trace_split(), 0.4, "B has the same divider");
+    panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(first_selected(&panel.app()).unwrap().trace_split(), 0.4, "B keeps its divider");
+    assert_eq!(undo(&panel.app()), steps, "no undo step");
+    select(&mut panel, a);
+    assert_eq!(first_selected(&panel.app()).unwrap().trace_split(), 0.4, "A keeps its divider");
+}
+
+/// Saves the traced object of `app` to a file in `dir`, makes an unsaved change for File › Revert to undo, and selects
+/// the traced object again.
+fn saved_trace(app: &mut VectorcraftApp, dir: &vectorcraft_testkit::TempDir) -> NodeId {
+    let id = first_selected(app).unwrap().id;
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+    app.run("file.saveAs", json!({"path": dir.join("Trace.vectorcraft")})).unwrap();
+    app.run("shape.rectangle", json!({"x": 60, "y": 60, "width": 10, "height": 10})).unwrap();
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    id
+}
+
+/// File › Revert drops a value typed into the Divider and not finished, though the reverted document has the same
+/// Image Trace object, with the same divider, selected again before the next frame: Enter afterwards leaves the
+/// divider as saved.
+#[test]
+fn an_unfinished_divider_value_is_dropped_by_file_revert() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = traced_app();
+    app.run("imageTrace.setView", json!({"view": "split", "split": 0.4})).unwrap();
+    let dir = vectorcraft_testkit::TempDir::new("trace-divider-revert");
+    let id = saved_trace(&mut app, &dir);
+    let mut panel = panel_over(app);
+    panel.frame();
+    type_unfinished(&mut panel, "Divider", "8");
+    panel.app().run("file.revert", json!({"confirmed": true})).unwrap();
+    panel.app().run("select.set", json!({"ids": [id.0]})).unwrap();
+    let steps = undo(&panel.app());
+    panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(first_selected(&panel.app()).unwrap().trace_split(), 0.4, "the divider stays as saved");
+    assert_eq!(undo(&panel.app()), steps, "no undo step");
+}
+
+/// File › Revert drops a value typed into a settings slider and not finished, though the reverted document has the
+/// same Image Trace object, with the same settings, selected again before the next frame: Enter afterwards leaves
+/// the setting as saved.
+#[test]
+fn an_unfinished_slider_value_is_dropped_by_file_revert() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = traced_app();
+    let dir = vectorcraft_testkit::TempDir::new("trace-slider-revert");
+    let id = saved_trace(&mut app, &dir);
+    let mut panel = panel_over(app);
+    panel.frame();
+    let threshold = param(&panel.app(), "threshold");
+    type_unfinished(&mut panel, "Threshold", "3");
+    panel.app().run("file.revert", json!({"confirmed": true})).unwrap();
+    panel.app().run("select.set", json!({"ids": [id.0]})).unwrap();
+    let steps = undo(&panel.app());
+    panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(param(&panel.app(), "threshold"), threshold, "the threshold stays as saved");
+    assert_eq!(undo(&panel.app()), steps, "nothing was traced");
+}
+
 /// Properties shows the Divider slider of the selected Image Trace object in the Split view only,
 /// with its name and value for screen readers.
 #[test]
@@ -1215,6 +1327,29 @@ fn the_preset_list_is_read_once_for_each_change_of_the_saved_presets() {
     assert_eq!(shown_preset(&panel), "D");
 }
 
+/// The Preset row's list names each preset, one under the other: the presets have no pictures, so a grid of tiles would
+/// not tell them apart.
+#[test]
+fn the_preset_list_shows_each_preset_by_name() {
+    let mut app = traced_app_with_ink(100);
+    trace_and_open(&mut app, "Default");
+    let mut panel = panel_over(app);
+    let names = ["6 Colors", "16 Colors", "Technical Drawing"];
+    for name in names {
+        assert!(panel.painted(preset_label(name)).is_empty(), "{name} shows only in the open list");
+    }
+    panel.click("Preset");
+    let mut rows: Vec<egui::Rect> =
+        names.iter().map(|name| *panel.painted(preset_label(name)).first().unwrap_or_else(|| panic!("the open list shows {name} by name"))).collect();
+    rows.sort_by(|a, b| a.top().total_cmp(&b.top()));
+    for pair in rows.windows(2) {
+        assert!(pair[1].top() >= pair[0].bottom(), "the names are rows, one under the other: {rows:?}");
+        assert!((pair[1].left() - pair[0].left()).abs() < 1.0, "and start at the same edge: {rows:?}");
+    }
+    panel.click(preset_label("16 Colors"));
+    assert_eq!(selected_trace(&panel.app()).unwrap().0, "16 Colors", "a click on a name chooses that preset");
+}
+
 #[test]
 fn the_selected_preset_button_follows_the_preset_menu() {
     let mut app = traced_app_with_ink(100);
@@ -1280,11 +1415,7 @@ fn a_trace_off_the_ui_thread_is_adopted_when_it_lands() {
     assert_eq!(undo(&panel.app()), steps, "not traced yet");
     {
         let mut app = panel.app();
-        let t0 = std::time::Instant::now();
-        while !app.trace_runs.running.is_empty() && t0.elapsed() < std::time::Duration::from_secs(30) {
-            crate::trace_runs::poll(&mut app);
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        crate::trace_runs::finish_all(&mut app);
         assert_eq!(undo(&app), steps + 1, "one undo step");
         assert_eq!(param(&app, "strokes"), Some(json!(true)));
         let st = &app.ui.image_trace_panel.shown;
@@ -1303,16 +1434,24 @@ fn a_trace_off_the_ui_thread_is_adopted_when_it_lands() {
 }
 
 /// The object Trace acts on as the panel found it before [`find_target`]: every selected object put
-/// in paint order, the first image or Image Trace object among them taken, else the first selected
-/// object.
+/// in paint order, the first image or Image Trace object among them taken (an Image Trace object's
+/// source image is traced through that object, so it is skipped), else the first selected object
+/// when it is neither.
 fn target_node_sorting_everything(app: &VectorcraftApp) -> Option<Node> {
     let st = app.session.active()?;
-    let traceable = |n: &&Node| is_trace(n) || matches!(n.kind, NodeKind::Image(_));
+    let traceable = |n: &Node| is_trace(n) || matches!(n.kind, NodeKind::Image(_));
+    let source = |id: NodeId| {
+        st.doc
+            .parent_of(id)
+            .and_then(|g| st.doc.node(g))
+            .is_some_and(|g| is_trace(g) && g.children().and_then(|c| c.first()).is_some_and(|f| f.id == id))
+    };
     st.selection
         .in_paint_order(&st.doc)
         .into_iter()
-        .find_map(|id| st.doc.node(id).filter(traceable).cloned())
-        .or_else(|| first_selected(app).map(|n| (*n).clone()))
+        .filter(|id| !source(*id))
+        .find_map(|id| st.doc.node(id).filter(|n| traceable(n)).cloned())
+        .or_else(|| first_selected(app).filter(|n| !traceable(n)).map(|n| (*n).clone()))
 }
 
 /// [`Target`] from [`target_node_sorting_everything`] and a scan of the whole selection for Image
@@ -1387,6 +1526,8 @@ fn lookup_fixture() -> (VectorcraftApp, std::collections::HashMap<&'static str, 
     ids.insert("other", doc.insert(Some(second), usize::MAX, other).unwrap());
     let other_trace = doc.reid(&trace);
     ids.insert("other trace", doc.insert(Some(second), 0, other_trace).unwrap());
+    let added = doc.reid(&image);
+    ids.insert("trace added", doc.insert(Some(trace.id), usize::MAX, added).unwrap());
     st.revision += 1;
     (app, ids)
 }
@@ -1410,6 +1551,9 @@ fn the_target_lookup_matches_sorting_the_whole_selection() {
         &["trace", "trace image"],
         &["trace image", "trace"],
         &["rect", "trace image"],
+        &["trace image"],
+        &["trace image", "rect"],
+        &["trace image", "front"],
         &["clip"],
         &["rect", "clipped"],
         &["outer"],
@@ -1442,6 +1586,12 @@ fn the_target_lookup_matches_sorting_the_whole_selection() {
         objects.insert(expected.object.map(|(_, id)| id));
     }
     assert!(objects.len() >= 8, "the cases reach many different objects: {objects:?}");
+
+    // The source image with a second image of the same tracing: the panel targets the second image.
+    for sel in [[ids["trace image"], ids["trace added"]], [ids["trace added"], ids["trace image"]]] {
+        select_as_is(&mut app, &sel);
+        assert_eq!(target(&mut app).object.map(|o| o.1), Some(ids["trace added"]), "{sel:?}");
+    }
 
     // An edit and Undo.
     app.run("select.set", json!({"ids": [ids["rect"].0, ids["trace"].0]})).unwrap();

@@ -4,11 +4,11 @@
 
 use std::sync::Arc;
 
+use craft_geom::PathData;
 use kurbo::{Affine, Point, Rect, Shape};
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::text::Kashida;
 use vectorcraft_doc::{CharStyle, Justify, TextKind, TextObject};
-use vectorcraft_geom::PathData;
 
 use crate::harakat::{harakat_ranges, is_gdef_mark, is_harakat, own_chars, paint_only, paint_only_mark_boundary};
 use crate::{FontDb, FontFace, PositionedGlyph, TextLayout, layout};

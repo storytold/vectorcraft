@@ -15,11 +15,11 @@
 //! that of the vertical or concentric ones.
 //! Escape cancels the drag and puts back the options its keys and modifiers changed.
 
+use craft_geom::Point;
 use serde_json::{Value, json};
-use vectorcraft_geom::Point;
 
 use crate::guides::{DrawSnap, Leave};
-use crate::shape::{box_params, turned_box};
+use crate::shape::{box_params, turned_box, turned_ends};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 /// How much ↑ or ↓ changes the arc's slope while it is dragged out.
@@ -163,7 +163,7 @@ impl FamilyTool {
     /// the grids' corner keeps to a diagonal with Shift (an arc's or a grid's square is taken along
     /// the Constrain Angle's axes instead when it turns them, [`Self::command_at`]).
     fn leave(&self, cx: &ToolContext, start: Point, m: Mods) -> Option<Leave> {
-        let turned = vectorcraft_geom::constrain_axes(cx.constrain_angle).is_some();
+        let turned = craft_geom::constrain_axes(cx.constrain_angle).is_some();
         (self.id != "spiral").then(|| Leave::diagonal(start, m.shift && !turned))
     }
 
@@ -275,27 +275,26 @@ impl FamilyTool {
                 }
                 (format!("shape.{}", self.id), params)
             }
-            // The arc: its box along the Constrain Angle's axes, with the reference point taken in
-            // that box and turned out onto the page; the arc turns about it.
+            // The arc: from the start (or, with Alt, the point opposite the second end across the
+            // start) to the pointer (with Shift, the square's corner), in the drag's direction,
+            // along the Constrain Angle's axes. The first end is turned out onto the page and the
+            // second keeps its offset from it upright; the arc turns about the first end, which
+            // puts the second on the pointer or the square's corner.
             _ => {
-                let (r, axes) = turned_box(start, p, m, base);
-                let r = r.abs();
-                let (w, h) = (r.width().max(1e-9), r.height().max(1e-9));
-                let rp = vectorcraft_geom::reference_point(vectorcraft_geom::Rect::new(0.0, 0.0, w, h), self.reference.min(8));
-                let local = Point::new(r.x0 + rp.x, r.y0 + rp.y);
-                let anchor = axes.map_or(local, |a| a * local);
+                let ((a, b), axes) = turned_ends(start, p, m, base);
+                let first = axes.map_or(a, |x| x * a);
+                let second = first + (b - a);
                 let mut params = json!({
-                    "x": anchor.x,
-                    "y": anchor.y,
-                    "lengthX": w,
-                    "lengthY": h,
-                    "reference": self.reference,
+                    "x1": first.x,
+                    "y1": first.y,
+                    "x2": second.x,
+                    "y2": second.y,
                     "baseAlong": self.base_along,
                     "slope": self.slope,
                     "closed": self.closed,
                     "fillArc": self.fill_arc,
                 });
-                if let Some(rotation) = axes.and_then(|_| vectorcraft_geom::constrain_rotation(base)) {
+                if let Some(rotation) = axes.and_then(|_| craft_geom::constrain_rotation(base)) {
                     params["rotation"] = json!(rotation);
                 }
                 ("shape.arc".into(), params)
@@ -408,7 +407,7 @@ impl Tool for FamilyTool {
             }
             ("rectangularGrid" | "polarGrid", ToolKey::Letter(_)) => match self.grid_skew_key(key) {
                 Some((i, sign)) => {
-                    let max = vectorcraft_geom::shapes::GRID_SKEW_MAX;
+                    let max = craft_geom::shapes::GRID_SKEW_MAX;
                     self.skew[i] = (self.skew[i] + sign * GRID_SKEW_STEP).clamp(-max, max);
                     true
                 }
@@ -537,7 +536,7 @@ impl Tool for FamilyTool {
         if self.options().get(key).is_none() {
             return Err(c::unknown(key));
         }
-        let skew = vectorcraft_geom::shapes::GRID_SKEW_MAX;
+        let skew = craft_geom::shapes::GRID_SKEW_MAX;
         match key {
             "lengthX" | "lengthY" => c::number(key, v, 1e-9, 1e6),
             "width" | "height" => c::positive(key, v, 1e6),
@@ -576,7 +575,7 @@ fn grid_length(v: &Value, current: f64) -> f64 {
 
 /// A grid divider skew from option value `v`: a finite number within the range, else `current`.
 fn grid_skew(v: &Value, current: f64) -> f64 {
-    let max = vectorcraft_geom::shapes::GRID_SKEW_MAX;
+    let max = craft_geom::shapes::GRID_SKEW_MAX;
     v.as_f64().filter(|s| s.is_finite()).map_or(current, |s| s.clamp(-max, max))
 }
 
@@ -598,7 +597,7 @@ mod tests {
             assert_eq!(params["decay"], json!(expected));
             // Inspect the actual adjacent radii, not a second copy of the tool's clamp. Decay is per full
             // wind and a segment is a quarter turn, so four segments give the decay.
-            let path = vectorcraft_geom::shapes::spiral(Point::ZERO, 100.0, params["decay"].as_f64().unwrap(), 2, true);
+            let path = craft_geom::shapes::spiral(Point::ZERO, 100.0, params["decay"].as_f64().unwrap(), 2, true);
             let anchors = &path.subpaths[0].anchors;
             let outer = anchors[2].p.distance(Point::ZERO);
             let next = anchors[1].p.distance(Point::ZERO);
@@ -640,8 +639,8 @@ mod tests {
             for clockwise in [false, true] {
                 for segments in [2, 10, 1000] {
                     for radius in [1.0, 100.0, 1e6] {
-                        let previous = vectorcraft_geom::shapes::spiral(Point::ZERO, radius, requested, segments, clockwise);
-                        let normalized = vectorcraft_geom::shapes::spiral(Point::ZERO, radius, t.decay, segments, clockwise);
+                        let previous = craft_geom::shapes::spiral(Point::ZERO, radius, requested, segments, clockwise);
+                        let normalized = craft_geom::shapes::spiral(Point::ZERO, radius, t.decay, segments, clockwise);
                         let old = &previous.subpaths[0].anchors;
                         let new = &normalized.subpaths[0].anchors;
                         assert_eq!(old.len(), new.len());
@@ -782,17 +781,64 @@ mod tests {
         assert_eq!(
             v,
             json!({
-                "x": 0.0,
-                "y": 0.0,
-                "lengthX": 10.0,
-                "lengthY": 10.0,
-                "reference": 0,
+                "x1": 0.0,
+                "y1": 0.0,
+                "x2": 10.0,
+                "y2": 10.0,
                 "baseAlong": "x",
                 "slope": 50.0,
                 "closed": false,
                 "fillArc": false,
             })
         );
+    }
+
+    /// An arc drag sends its ends in the drag's direction, the press first and the pointer second,
+    /// whichever way it goes; the size label shows the arc's width and height, the drag's run along
+    /// each axis.
+    #[test]
+    fn arc_drag_runs_from_the_press_to_the_pointer_in_every_direction() {
+        let (d, _) = doc_with_rect();
+        let s = Selection::default();
+        let p = paint();
+        let mut cx = cx(&d, &s, &p);
+        cx.smart_guides = false;
+        cx.measurement_labels = true;
+        for (x, y) in [(160.0, 140.0), (40.0, 140.0), (40.0, 60.0), (160.0, 60.0)] {
+            let mut t = FamilyTool::new("arc");
+            t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 100.0, 100.0));
+            let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, x, y));
+            let Some(Action::Preview(c, v)) = a.last() else { panic!("{a:?}") };
+            assert_eq!(c, "shape.arc");
+            assert_eq!((v["x1"].clone(), v["y1"].clone(), v["x2"].clone(), v["y2"].clone()), (json!(100.0), json!(100.0), json!(x), json!(y)), "{v}");
+            let label = cx.size_label(60.0, 40.0);
+            assert!(t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Measure { text, .. } if *text == label)), "to ({x}, {y})");
+        }
+    }
+
+    /// Space held during an arc drag moves the drag's origin with the pointer, so the arc's first
+    /// end leaves the press and the arc keeps its size; let go, the second end follows the pointer
+    /// again from the moved origin.
+    #[test]
+    fn arc_drag_with_space_moves_its_first_end_with_the_pointer() {
+        let (d, _) = doc_with_rect();
+        let s = Selection::default();
+        let p = paint();
+        let mut cx = cx(&d, &s, &p);
+        cx.smart_guides = false;
+        let ends = |a: &[Action]| match a.last() {
+            Some(Action::Preview(c, v)) if c == "shape.arc" => (v["x1"].clone(), v["y1"].clone(), v["x2"].clone(), v["y2"].clone()),
+            _ => panic!("{a:?}"),
+        };
+        let mut t = FamilyTool::new("arc");
+        t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 100.0, 100.0));
+        let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 160.0, 140.0));
+        assert_eq!(ends(&a), (json!(100.0), json!(100.0), json!(160.0), json!(140.0)));
+        let space = Mods { space: true, ..Mods::default() };
+        let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 170.0, 150.0).with_mods(space));
+        assert_eq!(ends(&a), (json!(110.0), json!(110.0), json!(170.0), json!(150.0)), "Space moves the arc at its size");
+        let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 190.0, 120.0));
+        assert_eq!(ends(&a), (json!(110.0), json!(110.0), json!(190.0), json!(120.0)), "the origin stays where Space left it");
     }
 
     /// While a spiral is dragged out, Alt and Ctrl/Cmd keep its inner end at the distance from the
@@ -1184,14 +1230,15 @@ mod tests {
         }
         let (command, params) = t.command(Point::new(10.0, 20.0), Point::new(50.0, 70.0), Mods::default());
         assert_eq!(command, "shape.arc");
+        // The dialog's lengths and reference point are for a click; a drag runs from the press to
+        // the pointer.
         assert_eq!(
             params,
             json!({
-                "x": 30.0,
-                "y": 45.0,
-                "lengthX": 40.0,
-                "lengthY": 50.0,
-                "reference": 4,
+                "x1": 10.0,
+                "y1": 20.0,
+                "x2": 50.0,
+                "y2": 70.0,
                 "baseAlong": "y",
                 "slope": -25.0,
                 "closed": true,
@@ -1228,7 +1275,11 @@ mod tests {
         assert_eq!((v["closed"].clone(), v["baseAlong"].clone(), v["slope"].clone()), (json!(true), json!("x"), json!(50.0)));
         let v = preview(t.key(&cx, f, Mods::default()));
         assert_eq!((v["closed"].clone(), v["baseAlong"].clone()), (json!(true), json!("y")));
-        assert_eq!((v["x"].clone(), v["y"].clone(), v["reference"].clone()), (json!(10.0), json!(10.0), json!(0)), "the reference point stays");
+        assert_eq!(
+            (v["x1"].clone(), v["y1"].clone(), v["x2"].clone(), v["y2"].clone()),
+            (json!(10.0), json!(10.0), json!(60.0), json!(40.0)),
+            "the ends stay at the press and the pointer"
+        );
         assert_eq!(preview(t.key(&cx, ToolKey::Up, Mods::default()))["slope"], json!(60.0));
         for _ in 0..30 {
             t.key(&cx, ToolKey::Down, Mods::default());
@@ -1271,30 +1322,45 @@ mod tests {
         assert_eq!(v["rotation"], json!(-30.0));
     }
 
-    /// General › Constrain Angle: an arc is drawn along the turned axes, its reference point taken
-    /// in the turned box and the arc turned about it; Shift's equal lengths are taken along the
-    /// turned axes, and F, C and ↑ keep the turn and the reference point; at 0° and whole turns
-    /// the arc is as before.
+    /// General › Constrain Angle: an arc is drawn along the turned axes, turned about its first
+    /// end so that its second end is on the pointer; Shift's equal lengths are taken along the
+    /// turned axes, and F, C and ↑ keep the turn and the ends; at whole turns the arc is the one
+    /// drawn at 0°.
     #[test]
     fn arcs_follow_the_constrain_angle() {
         let t = FamilyTool::new("arc");
         let (a, b) = (Point::new(100.0, 100.0), Point::new(160.0, 120.0));
         let flat = t.command(a, b, Mods::default());
         assert!(flat.1.get("rotation").is_none(), "{flat:?}");
-        assert_eq!(t.command_at(a, b, Mods::default(), 0.0), flat);
+        let ends = |v: &Value| [&v["x1"], &v["y1"], &v["x2"], &v["y2"]].map(|n| n.as_f64().unwrap());
+        assert_eq!(ends(&flat.1), [100.0, 100.0, 160.0, 120.0], "{flat:?}");
         assert_eq!(t.command_at(a, b, Mods::default(), 360.0), flat);
-        // At 90° the drag runs 20 along the turned x axis and 60 along the turned y axis; the
-        // top-left reference point of that box is at (100, 120) on the page.
+        // At 90° the drag runs 20 along the turned x axis and 60 along the turned y axis; the arc
+        // starts at the press and turns about it.
         let (c, v) = t.command_at(a, b, Mods::default(), 90.0);
         assert_eq!(c, "shape.arc");
-        assert_eq!(
-            v,
-            json!({"x": 100.0, "y": 120.0, "lengthX": 20.0, "lengthY": 60.0, "reference": 0, "baseAlong": "x", "slope": 50.0, "closed": false, "fillArc": false, "rotation": -90.0})
-        );
+        let run = |v: &Value| ((v["x2"].as_f64().unwrap() - v["x1"].as_f64().unwrap()), (v["y2"].as_f64().unwrap() - v["y1"].as_f64().unwrap()));
+        assert_eq!((v["x1"].clone(), v["y1"].clone(), v["rotation"].clone()), (json!(100.0), json!(100.0), json!(-90.0)), "{v}");
+        // Turning the run by `rotation` degrees clockwise on the y-down page lands it on the pointer.
+        let turned = |v: &Value| {
+            let (dx, dy) = run(v);
+            let r = v["rotation"].as_f64().unwrap().to_radians();
+            (dx * r.cos() - dy * r.sin(), dx * r.sin() + dy * r.cos())
+        };
+        let (dx, dy) = run(&v);
+        assert!((dx.abs() - 20.0).abs() < 1e-9 && (dy.abs() - 60.0).abs() < 1e-9, "{v}");
+        let (px, py) = turned(&v);
+        assert!((px - 60.0).abs() < 1e-9 && (py - 20.0).abs() < 1e-9, "the end on the pointer: {v}");
         let shift = Mods { shift: true, ..Mods::default() };
         let (_, v) = t.command_at(a, b, shift, 30.0);
-        assert!((v["lengthX"].as_f64().unwrap() - v["lengthY"].as_f64().unwrap()).abs() < 1e-9, "equal along the turned axes: {v}");
+        let (dx, dy) = run(&v);
+        assert!(dx.abs() > 1.0 && (dx.abs() - dy.abs()).abs() < 1e-9, "equal along the turned axes: {v}");
         assert_eq!(v["rotation"], json!(-30.0));
+        // The square's corner is on the pointer's side of the press along both turned axes: the
+        // pointer's run (60, 20) taken back through a turn of 30° clockwise on the y-down page.
+        let r = 30f64.to_radians();
+        let (ux, uy) = (60.0 * r.cos() - 20.0 * r.sin(), 60.0 * r.sin() + 20.0 * r.cos());
+        assert!(dx * ux > 0.0 && dy * uy > 0.0, "toward the pointer: {v}");
 
         // A Shift drag at 30°: the pointer is not held to the page's diagonal.
         let (d, _) = doc_with_rect();
@@ -1318,7 +1384,7 @@ mod tests {
         assert_eq!(v["closed"], json!(true));
         let v = preview(t.key(&cx, ToolKey::Up, Mods::default()));
         assert_eq!(v["slope"], json!(60.0));
-        for k in ["x", "y", "lengthX", "lengthY", "rotation"] {
+        for k in ["x1", "y1", "x2", "y2", "rotation"] {
             assert_eq!(v[k], expected.1[k], "{k} stays");
         }
     }

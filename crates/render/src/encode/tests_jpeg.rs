@@ -1,7 +1,7 @@
+use craft_geom::shapes;
 use vectorcraft_color::cms::{self, IccProfile, ProfileKind};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Node};
-use vectorcraft_geom::shapes;
 
 use super::jpeg::{self, ColorModel, JpegOptions, Method};
 use super::*;
@@ -164,15 +164,18 @@ fn colour_models_write_their_components_and_profiles() {
 
 #[test]
 fn model_and_method_ids_round_trip() {
-    for m in ColorModel::ALL {
-        assert_eq!(ColorModel::from_id(m.id()), Some(m));
-        assert_eq!(ColorModel::from_id(m.label()), Some(m));
-    }
+    // Saved options name a model or a method by id or label, in any case.
+    assert_eq!(ColorModel::from_id("cmyk"), Some(ColorModel::Cmyk));
+    assert_eq!(ColorModel::from_id("RGB"), Some(ColorModel::Rgb));
+    assert_eq!(ColorModel::from_id("gray"), Some(ColorModel::Gray));
+    assert_eq!(ColorModel::from_id("Grayscale"), Some(ColorModel::Gray));
     assert_eq!(ColorModel::from_id("grey"), Some(ColorModel::Gray));
-    for m in Method::ALL {
-        assert_eq!(Method::from_id(m.id()), Some(m));
-    }
+    assert_eq!(ColorModel::from_id("lab"), None);
+    assert_eq!(Method::from_id("optimized"), Some(Method::Optimized));
+    assert_eq!(Method::from_id("baseline optimized"), Some(Method::Optimized));
+    assert_eq!(Method::from_id("Progressive"), Some(Method::Progressive));
     assert_eq!(Method::from_id("bogus"), None);
+    assert_eq!(Method::from_id(""), None);
 }
 
 /// A 20×10 pt document: a black-ink rectangle on the left half, an RGB red one on the right.

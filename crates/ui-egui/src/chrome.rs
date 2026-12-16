@@ -108,8 +108,10 @@ fn leading(ui: &mut Ui, app: &mut VectorcraftApp) {
     if home != before {
         app.run("app.home", json!({})).ok();
     }
-    // With the macOS menu bar the menus are at the top of the screen instead.
-    if app.services.native_menu.is_none() && MenuBarUi::new(&app.menus.laid).show(ui).opened {
+    // With the macOS menu bar the menus are at the top of the screen instead. General › Alt Key Selects the Menu Bar
+    // decides whether a lone Alt and Alt with a letter reach this bar; F10 and clicks reach it either way.
+    let alt_keys = app.session.prefs.alt_selects_menu_bar;
+    if app.services.native_menu.is_none() && MenuBarUi::new(&app.menus.laid).alt_keys(alt_keys).show(ui).opened {
         // A menu opened: File › Scripts lists the Scripts folder as it is now.
         crate::scripts_menu::refresh(app, ui.ctx());
     }

@@ -2,6 +2,7 @@ use super::{
     AngleProfile, Appearance, Arc, Beside, Cap, Color, Document, EngineError, FillRule, Join, Node, NodeId, NodeKind, Paint, PathData, Point,
     PressureProfile, Rect, Result, Selection, Session, SubPath, Value, Vec2, bad, index, json, number_or, po,
 };
+use crate::DocState;
 use vectorcraft_doc::{LineCap, LineJoin, StrokeLayer, WidthProfile};
 
 // ---------- helpers ----------
@@ -245,7 +246,7 @@ impl PenRecord {
 pub(super) fn size_profile(p: &Value, samples: &[Sample], cmd: &str) -> Result<Option<(PressureProfile, f64)>> {
     const MODES: &str = "\"fixed\", \"pressure\" or \"stylusWheel\"";
     let variation = ranged(p, "sizeVariation", 0.0, SIZE_VARIATIONS, cmd)?;
-    let read = match p.get("sizeMode").filter(|v| !v.is_null()).map(|v| v.as_str().ok_or(v)) {
+    let read = match crate::cmd::given(p, "sizeMode").map(|v| v.as_str().ok_or(v)) {
         None | Some(Ok("fixed")) => return Ok(None),
         Some(Ok("pressure")) => stroke_pressure(samples),
         Some(Ok("stylusWheel")) => stroke_wheel(samples),
@@ -263,7 +264,8 @@ pub(super) fn pressure_region(spine: &PathData, size: f64, variation: f64, prof:
     let width = |t: f64| vectorcraft_tools::draw2::pressure_size(size, variation, prof.at(t)) / widest;
     let profile = WidthProfile { points: prof.points.iter().map(|&(t, _)| (t, width(t), width(t))).collect() };
     let round = StrokeLayer { cap: LineCap::Round, join: LineJoin::Round, ..StrokeLayer::new(Paint::None, widest) };
-    let outline = PathData::from_bezpath(&vectorcraft_render::width_outline(&spine.to_bezpath(), widest, &profile, &round, 0.05));
+    let outline = vectorcraft_render::effects::stroke::width_outline_untrimmed(&spine.to_bezpath(), widest, &profile, &round, 0.05);
+    let outline = PathData::from_bezpath(&outline);
     po::try_unite_all(&[(&outline, FillRule::NonZero)]).map_err(|e| EngineError::Other(e.to_string()))
 }
 
@@ -288,13 +290,11 @@ pub(super) fn usize_req(p: &Value, key: &str, cmd: &str) -> Result<usize> {
     crate::cmd::u64_req(p, key, cmd).map(index)
 }
 
-/// The whole number of 0 or more that `key` holds, or `None` when `key` is absent or null. Any other
-/// value is [`usize_req`]'s error.
+/// The whole number of 0 or more that `key` holds, or `None` when `key` is absent, as
+/// [`index_opt`](crate::cmd::index_opt) reads it. Any other value, null included, is an error:
+/// "`{key}` must be a whole number".
 pub(in super::super) fn usize_opt(p: &Value, key: &str, cmd: &str) -> Result<Option<usize>> {
-    match p.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(_) => usize_req(p, key, cmd).map(Some),
-    }
+    crate::cmd::index_opt(p, key, cmd)
 }
 
 pub(super) fn path_mut(d: &mut Document, id: NodeId) -> Result<&mut PathData> {
@@ -306,6 +306,29 @@ pub(super) fn path_mut(d: &mut Document, id: NodeId) -> Result<&mut PathData> {
         }
         _ => Err(EngineError::Other(format!("object {id} is not a path"))),
     }
+}
+
+/// Run `f` on the anchors the anchor tools edit on `id` ([`Node::anchor_path`]): a path's, as
+/// [`path_mut`] gives them, or type on a path's path in document space. The type keeps the edited
+/// path and lays out again; an edit that leaves a subpath with fewer than two anchors, or a path
+/// that is not finite or reaches past the canvas, is an error and changes nothing.
+pub(in super::super) fn with_anchor_path<R>(d: &mut Document, id: NodeId, f: impl FnOnce(&mut PathData) -> Result<R>) -> Result<R> {
+    if !matches!(d.node(id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
+        return f(path_mut(d, id)?);
+    }
+    let n = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
+    let mut path = n.anchor_path().map(std::borrow::Cow::into_owned).ok_or_else(|| EngineError::Other(format!("object {id} is not a path")))?;
+    let r = f(&mut path)?;
+    let within = path.bounds().is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::MAX_COORD));
+    if path.subpaths.is_empty() || path.subpaths.iter().any(|sp| sp.anchors.len() < 2) || !within {
+        return Err(EngineError::Other(format!("type on a path keeps at least two anchors on its path, within the canvas (object {id})")));
+    }
+    let NodeKind::Text(t) = &mut n.kind else { return Err(EngineError::NoNode(id)) };
+    if !t.set_type_path(&path) {
+        return Err(EngineError::Other(format!("the path of object {id} would not be finite")));
+    }
+    crate::cmd::typecmd::refresh_bounds(t);
+    Ok(r)
 }
 
 pub(super) fn path_of(d: &Document, id: NodeId) -> Result<(PathData, FillRule)> {
@@ -346,8 +369,10 @@ pub(super) fn brush_region(pts: &[Point], size: f64) -> PathData {
 }
 
 /// Path leaves the area tools act on: under the selected objects, or every path when nothing is
-/// selected. Only editable, non-guide paths whose bounds meet `area`.
-pub(super) fn target_paths(doc: &Document, sel: &Selection, area: Rect) -> Vec<NodeId> {
+/// selected. Only editable, non-guide paths whose bounds meet `area`, and in isolation mode only
+/// those in the isolated object.
+pub(super) fn target_paths(st: &DocState, sel: &Selection, area: Rect) -> Vec<NodeId> {
+    let doc = &st.doc;
     let mut out = vec![];
     let mut push = |n: &Node| {
         if let NodeKind::Path { guide: false, path, .. } = &n.kind
@@ -366,7 +391,7 @@ pub(super) fn target_paths(doc: &Document, sel: &Selection, area: Rect) -> Vec<N
             }
         }
     }
-    let editable = doc.editable();
+    let editable = st.editable_in_isolation();
     out.retain(|id| editable(*id));
     out
 }
@@ -376,7 +401,7 @@ pub(super) fn has_fill(n: &Node) -> bool {
     n.appearance.items.iter().any(|item| item.is_fill() && item.visible() && !item.paint().is_none())
 }
 
-/// A visible painted stroke keeps open paths on the existing outline-erasure route.
+/// Whether a node has a visible painted stroke with positive width.
 pub(super) fn has_painted_stroke(n: &Node) -> bool {
     n.appearance.items.iter().any(
         |item| matches!(item, vectorcraft_doc::AppearanceItem::Stroke(stroke) if stroke.visible && !stroke.paint.is_none() && stroke.width > 0.0),
@@ -397,19 +422,21 @@ pub(super) fn has_painted_ancestor_stroke(doc: &Document, id: NodeId) -> bool {
         .any(|node| matches!(node.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && has_painted_stroke(node))
 }
 
-/// [`target_paths`] for the tools that cut fills, with each target's geometry and fill rule: the
-/// members of a compound path whose members are all closed paths give the compound path itself,
-/// once, so its fill (holes included) is cut as one shape under its own fill rule.
+/// [`target_paths`] of the selection for the tools that cut fills, with each target's geometry and
+/// fill rule: the members of a compound path whose members are all closed paths give the compound
+/// path itself, once, so its fill (holes included) is cut as one shape under its own fill rule.
 /// With `open_fills`, an open compound with a visible fill and no painted visible stroke does too.
-pub(super) fn fill_targets(doc: &Document, sel: &Selection, area: Rect, open_fills: bool) -> Result<Vec<(NodeId, PathData, FillRule)>> {
+/// An isolated member stays a separate target with its compound’s fill rule.
+pub(super) fn fill_targets(st: &DocState, area: Rect, open_fills: bool) -> Result<Vec<(NodeId, PathData, FillRule)>> {
+    let doc = &st.doc;
     let area_compound = |n: &Node| {
         let filled = open_fills && has_fill(n) && !has_painted_stroke(n) && !has_painted_ancestor_stroke(doc, n.id);
         matches!(&n.kind, NodeKind::Compound { children, .. }
             if children.iter().all(|c| matches!(&c.kind, NodeKind::Path { path, .. } if path.is_closed() || filled)))
     };
-    let editable = doc.editable();
+    let editable = st.editable_in_isolation();
     let mut out: Vec<(NodeId, PathData, FillRule)> = vec![];
-    for id in target_paths(doc, sel, area) {
+    for id in target_paths(st, &st.selection, area) {
         let compound = doc.parent_of(id).and_then(|p| doc.node(p)).filter(|p| area_compound(p) && editable(p.id));
         let target = compound.map_or(id, |c| c.id);
         if out.iter().any(|t| t.0 == target) {
@@ -419,7 +446,14 @@ pub(super) fn fill_targets(doc: &Document, sel: &Selection, area: Rect, open_fil
             Some(NodeKind::Compound { children, rule }) => {
                 (PathData::new(children.iter().filter_map(|c| c.path_data()).flat_map(|p| p.subpaths.clone()).collect()), *rule)
             }
-            _ => path_of(doc, id)?,
+            _ => {
+                let (pd, rule) = path_of(doc, id)?;
+                let rule = match doc.parent_of(id).and_then(|p| doc.node(p)).map(|p| &p.kind) {
+                    Some(NodeKind::Compound { rule, .. }) => *rule,
+                    _ => rule,
+                };
+                (pd, rule)
+            }
         };
         out.push((target, pd, rule));
     }
@@ -501,6 +535,18 @@ pub(in super::super) fn replace_with_pieces(d: &mut Document, cut: &mut Beside, 
         cut.put(d, id, [n].into_iter().chain(above).collect())?;
     }
     Ok(ids)
+}
+
+/// [`replace_with_pieces`] for the tools that also cut a clip group's clipping path (its first
+/// child): the clipping path keeps the contours of every piece in its own slot, and an empty mask
+/// stays there too, so the clipped art never becomes the mask. Other targets become the pieces.
+pub(in super::super) fn replace_cut_pieces(d: &mut Document, cut: &mut Beside, id: NodeId, pieces: Vec<PathData>) -> Result<Vec<NodeId>> {
+    let clipping_path = d.position(id).is_some_and(|(parent, i, _)| i == 0 && parent.and_then(|p| d.node(p)).is_some_and(|p| p.clips()));
+    if !clipping_path {
+        return replace_with_pieces(d, cut, id, pieces);
+    }
+    set_geometry(d, id, PathData::new(pieces.into_iter().flat_map(|p| p.subpaths).collect()))?;
+    Ok(vec![id])
 }
 
 pub(in super::super) fn ids_json(ids: &[NodeId]) -> Value {

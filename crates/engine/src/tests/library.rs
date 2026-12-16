@@ -71,7 +71,9 @@ fn a_graphic_goes_into_a_library_and_comes_out_in_another_document() {
     let g = &got["graphics"][0];
     // Its size as it draws: the 1 pt stroke included.
     assert!((g["width"].as_f64().unwrap() - 41.0).abs() < 1e-6 && (g["height"].as_f64().unwrap() - 31.0).abs() < 1e-6, "{g}");
-    assert!(!g["thumbnail"].as_str().unwrap().is_empty(), "a thumbnail of the art");
+    let thumbnail = vectorcraft_format::base64_decode(g["thumbnail"].as_str().unwrap()).unwrap();
+    let (w, h) = craft_image_codecs::decode(&thumbnail).unwrap().dimensions();
+    assert_eq!(w.max(h), vectorcraft_format::PREVIEW_MAX, "a thumbnail of the art, smaller than a file's preview");
     // The same art again is the item already there.
     assert_eq!(run(&mut s, "library.add", json!({"kind": "graphic"}))["existing"], true);
     // Placed in another document, centred where asked, selected, one undo step.
@@ -89,6 +91,32 @@ fn a_graphic_goes_into_a_library_and_comes_out_in_another_document() {
     // A graphic is removed by id.
     run(&mut s, "library.removeItem", json!({"library": lib, "kind": "graphic", "item": item}));
     assert!(s.execute("library.use", &json!({"library": lib, "kind": "graphic", "item": item})).is_err());
+}
+
+/// A color without a swatch is named by its values in its own model (hex only for RGB), and a
+/// process swatch dropped on the panel keeps its name, as a spot swatch does (#11410).
+#[test]
+fn a_cmyk_color_is_named_by_its_values_and_a_process_swatch_keeps_its_name() {
+    let mut s = session();
+    let lib = run(&mut s, "library.create", json!({}))["id"].as_str().unwrap().to_string();
+    let cmyk = json!({"c": 10, "m": 20, "y": 30, "k": 0});
+    let r = run(&mut s, "library.add", json!({"library": lib, "kind": "fillColor", "color": cmyk}));
+    assert_eq!(r["name"], "C=10 M=20 Y=30 K=0");
+    let r = run(&mut s, "library.add", json!({"library": lib, "kind": "fillColor", "color": {"gray": 40}}));
+    assert_eq!(r["name"], "Gray K=40");
+    let r = run(&mut s, "library.add", json!({"library": lib, "kind": "fillColor", "color": {"l": 52, "a": 70, "b": -30}}));
+    assert_eq!(r["name"], "L=52 a=70 b=-30");
+    let teal = json!({"c": 80, "m": 0, "y": 40, "k": 10});
+    run(&mut s, "swatch.new", json!({"name": "Brand Teal", "color": teal, "keepModel": true}));
+    let r = run(&mut s, "library.add", json!({"library": lib, "kind": "fillColor", "color": teal, "swatch": "Brand Teal"}));
+    assert_eq!(r["name"], "Brand Teal");
+    let got = run(&mut s, "library.get", json!({"library": lib}));
+    assert_eq!(got["colors"][3]["spot"], Value::Null, "a process swatch stays a process colour");
+    // The selection's color is named the same way.
+    let a = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20}))["id"].clone();
+    run(&mut s, "paint.setFill", json!({"color": {"c": 0, "m": 60, "y": 90, "k": 5}, "ids": [a]}));
+    run(&mut s, "select.set", json!({"ids": [a]}));
+    assert_eq!(run(&mut s, "library.add", json!({"library": lib, "kind": "fillColor"}))["name"], "C=0 M=60 Y=90 K=5");
 }
 
 #[test]
@@ -1298,4 +1326,27 @@ fn a_library_is_exported_to_a_file_and_imported_from_it() {
     let mut v = session();
     v.libraries.set_dir(Some(folder));
     assert_eq!(groups(&mut v), [("Logos".into(), refs(&[("graphic", &g)]))]);
+}
+
+/// A library file over 512 MB is refused from its size before it is opened: the file here cannot
+/// be opened at all, so only the size check gives this error.
+#[cfg(unix)]
+#[test]
+fn a_library_file_over_the_size_limit_is_refused_before_it_is_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("vc-library-too-big-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("big.vclibrary");
+    // Sparse: no data blocks are written.
+    std::fs::File::create(&path).unwrap().set_len((512 << 20) + 1).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // A process that may read any file (root) opens it: nothing to check.
+    let opened = std::fs::File::open(&path).is_ok();
+    let r = (!opened).then(|| session().execute("library.import", &json!({"path": path.to_string_lossy()})));
+    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    let _ = std::fs::remove_dir_all(&dir);
+    let Some(r) = r else { return }; // root opened the file: the size check is not what refuses it
+    let e = r.err().unwrap_or_else(|| panic!("the file was imported")).to_string();
+    assert!(e.contains("the file is larger than 512 MB"), "{e}");
 }

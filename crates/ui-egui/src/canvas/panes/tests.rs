@@ -2,10 +2,10 @@ use std::collections::BTreeSet;
 
 use craft::behavior::CanvasView;
 use craft::ui::primitives::textures::{CachedTexture, TextureState};
+use craft_geom::{Point, Rect};
 use egui::{Color32, Pos2, Shape, pos2, vec2};
 use serde_json::json;
 use vectorcraft_engine::Session;
-use vectorcraft_geom::{Point, Rect};
 
 use super::*;
 use crate::menus::{Node, enabled};
@@ -407,10 +407,11 @@ fn tile_shows_a_pane_for_each_document_fitted_to_it() {
     frame(&mut app, &ctx, vec![]);
     let (docs, rects) = panes(&app);
     assert_eq!(docs, [0, 1, 2]);
-    // Three documents: two columns and two rows, the lower-right cell empty.
-    assert_eq!(rects[0].top(), rects[1].top());
-    assert_eq!(rects[0].left(), rects[2].left());
-    assert!(rects[2].top() > rects[0].top());
+    // Three documents: two columns and two rows filled column by column, the lower-right cell empty.
+    assert_eq!(rects[0].left(), rects[1].left());
+    assert!(rects[1].top() > rects[0].top());
+    assert_eq!(rects[0].top(), rects[2].top());
+    assert!(rects[2].left() > rects[0].left());
     let canvas = app.canvas_view().unwrap().rect;
     // The scroll bars are drawn inside the canvas (cv.S2), which fills its half-wide pane.
     assert!(rects[2].contains_rect(canvas) && canvas.width() <= tabbed.width() / 2.0, "the current document's pane is the canvas: {canvas:?}");

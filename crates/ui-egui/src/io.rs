@@ -25,13 +25,13 @@ pub(crate) use export::{
     EXPORT_SELECTION, export_files, exported_with_notes, file_url, open_in_app, open_original, reveal_path, run_to_file, save_command_output_named,
     selection_path, take_selection,
 };
-pub(crate) use open::asks_first;
-pub(crate) use open::{EXPORT_PRESETS, import_presets, open_notes, open_with_on, opened, opened_after_notice, show_opened};
+pub(crate) use open::{EXPORT_PRESETS, import_bytes, import_presets, open_notes, open_with_on, opened, opened_after_notice, show_opened};
 pub use open::{
     MAX_RECENT_FILES, OpensAs, ask_revert, install_module, install_plugin, new_from_template, note_recent, open_bytes, open_dialog, open_document,
     open_path, open_path_with, open_reporting, open_with, opens_as, place_bytes, recent_files, report_open_error,
 };
-pub(crate) use open::{install_module_as, open_bytes_reporting, report_installed};
+pub(crate) use open::{asks_first, open_document_then};
+pub(crate) use open::{host_file_name, install_module_as, open_bytes_reporting, open_page_file_reporting, report_installed};
 #[cfg(test)]
 pub(crate) use open::{open_file, opened_with_notes};
 #[cfg(test)]
@@ -41,8 +41,8 @@ pub use save::{
     SAVE_CANCELED, ask_format_options, ask_pdf_options, cancel_saves, hide_saves, remember_active_artboard, remember_view, save, save_pdf,
 };
 pub(crate) use save::{
-    clear_notes_left, export_path, is_web, notes_of, report_saved, show_with_notes, target_path, write_named, write_named_over, write_reporting,
-    write_to,
+    ask_format_options_with, clear_notes_left, export_path, is_web, notes_of, recheck_host_name, report_saved, save_pdf_with,
+    save_under_host_suggestion, show_with_notes, target_path, write_named, write_named_over, write_reporting, write_to,
 };
 #[cfg(test)]
 pub(crate) use save::{report_write_error, saved_status};
@@ -171,6 +171,20 @@ mod tests {
         let [page, layers] = &notes_of(&r)[..] else { panic!("two notes: {r}") };
         assert_eq!(app.ui.status, opened_with_notes(2, layers));
         assert_eq!(app.ui.status_notes, Some((app.ui.status.clone(), vec![layers.clone(), page.clone()])));
+    }
+
+    #[test]
+    fn new_from_template_bytes_show_open_warnings() {
+        let (mut app, _) = app();
+        let pdf = vectorcraft_testkit::ai::pdf(b"%AI12_CompressedData not zlib", "0 g 150 20 100 60 re f");
+        let params = json!({"name": "damaged.pdf", "dataBase64": vectorcraft_format::base64_encode(&pdf)});
+        for command in ["file.newFromTemplate", "document.open"] {
+            app.status("Before Open");
+            let reply = app.run(command, params.clone()).unwrap();
+            let warnings = notes_of(&reply);
+            assert!(warnings.iter().any(|note| note.contains("layers weren't read")), "{reply}");
+            assert!(warnings.iter().all(|note| app.ui.status.contains(note)), "{}", app.ui.status);
+        }
     }
 
     /// A save and an export with several notes: the status bar names the first, counts them, and
@@ -437,7 +451,7 @@ mod tests {
         assert!(vectorcraft_format::sniff(&w[1].1));
         assert_eq!(app.session.active().unwrap().path.as_deref(), Some("/tmp/doc.vectorcraft"));
         drop(w);
-        assert!(export(&mut app, None, Some("/tmp/x.dwg".into()), &Value::Null).is_err(), "DWG can't be written");
+        assert!(export(&mut app, None, Some("/tmp/x.pmd".into()), &Value::Null).is_err(), "PageMaker can't be written");
     }
 
     #[test]

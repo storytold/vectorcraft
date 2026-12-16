@@ -3,14 +3,14 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, PathData, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, AreaFit, Document, Justify, Node, NodeId, NodeKind, RubyAlign, RubyPosition, RubySpan, TextObject,
 };
-use vectorcraft_geom::{Affine, PathData, Vec2};
 
 use super::edit::selected_roots;
-use super::pathops::{length_given, number_given, shape_node};
+use super::pathops::{length_given, number_given, shape_node, with_trim_param};
 use super::{
     CommandSpec, EngineError, Result, Session, bad, check_numbers, cmd, color_value, f64_req, has_doc, has_selection, index, index_opt, number_or,
     object_param, ok, switch_or, targets, text_param,
@@ -41,8 +41,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Outlines",
             ["Type"],
             Some("Cmd+Shift+O"),
-            "{} convert the selected text to groups of compound paths (one per glyph); on type scaled unevenly, sheared or flattened, each glyph's stroke becomes a filled path over it, shaped as the canvas strokes it; the type object's own fills and strokes (not its characters') go on paths of its whole outline, below or above the glyphs as its Characters row places them; the group keeps the object's transparency, opacity mask and effects, once; a frame of threaded text leaves its thread with the text it shows; a dimension whose label is outlined becomes a plain group of its art → {ids}",
-            has_selection,
+            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} convert the selected text to groups of compound paths (one per glyph); on type scaled unevenly, sheared or flattened, each glyph's stroke becomes a filled path over it, shaped as the canvas strokes it; the type object's own fills and strokes (not its characters') go on paths of its whole outline, below or above the glyphs as its Characters row places them; the group keeps the object's transparency, opacity mask and effects, once; frame paint becomes a path behind the glyphs, and perspective text with stored frame paint is refused until detached; a frame of threaded text leaves its thread with the text it shows; a dimension whose label is outlined becomes a plain group of its art → {ids, warning?: a stroke outline was too complex to trim}",
+            create_outlines_enabled,
             create_outlines
         ),
         cmd!(
@@ -50,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Scale Text Attributes",
             ["Type"],
             None,
-            "{ids?|id?} bake each selected type object's transform scale into its character sizes (leading, baseline shift and horizontal scale included), leaving rotation and position in the affine → {ids, changed}",
+            "{ids?|id?} bake each selected type object's transform scale into its character sizes (leading, baseline shift and horizontal scale included), leaving rotation and position in the affine. A bake that cannot preserve a character contour is refused for that object → {ids, changed, skipped?: [{id, reason}], warning?}",
             scale_text_attributes_enabled,
             scale_text_attributes
         ),
@@ -140,7 +140,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Character",
             [],
             None,
-            "{ids?|id?, font?, style? (font alone: the style is kept when the new family has it, else its closest), size?: pt 0.1..1296 (outside it: an error), leading?: pt|\"auto\", keepLineGap?: bool = false (true: Dynamic Text (Block) keeps the frame's line gap, as Reset Panel does), tracking?: 1/1000 em, justify?: \"auto\" (the start of each paragraph's direction)|\"left\"|\"center\"|\"right\"|\"justifyAll\", fill?: colour|\"none\", stroke?: colour|\"none\" (characters without a stroke weight get 1 pt; #rrggbbaa and #rgba are refused in both), keepModel?: bool (fill and stroke, as paint.setFill), strokeWidth?: pt (the character stroke's weight, in document points as stroke.set), features?: [\"dlig\", \"-liga\", \"salt=2\", …] OpenType (swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom and aalt take the font's alternate number as `tag=N`, N 0–65535: \"salt=2\" draws the second alternate of each glyph that has one, \"salt\" is \"salt=1\", \"-salt\" and \"salt=0\" are off; \"hkna\" is H or V Style, kana in the font's forms for the writing direction, shaped as `vkna` in vertical type, and \"ital\" is Roman Italics, half-width alphanumerics in the font's italic forms, both on or off only), featureChanges?: [\"tnum\", \"-onum\", \"salt=2\", …] (OpenType features turned on, or with - off, on top of each character's own, a value replacing the feature's last one; its other features are kept), start?: byte, end?: byte} (size/leading are document points after object scaling; on area type with Dynamic Text (Block) on, a leading change sets the frame's line gap (text.areaOptions lineGap) to the new leading less the size of the first character changed, within -1296..1296 pt, so every line spreads or tightens by the change, unless keepLineGap is true; with a range: the character attributes style that range and justify the paragraphs it touches; without: all the text; no undo step when no character, paragraph or graph label style changes) → {ids, overflow?: [id…] (area type and type on a path whose text no longer fits; left out when all fits), warning?: text (the font or style set isn't available: its type is drawn in the fallback font or the family's closest style)}",
+            "{ids?|id?, font?, style? (font alone: the style is kept when the new family has it, else its closest), size?: pt 0.1..1296 (outside it: an error), leading?: pt|\"auto\", keepLineGap?: bool = false (true: Dynamic Text (Block) keeps the frame's line gap, as Reset Panel does), tracking?: 1/1000 em, justify?: \"auto\" (the start of each paragraph's direction)|\"left\"|\"center\"|\"right\"|\"justifyLeft\"|\"justifyCenter\"|\"justifyRight\"|\"justifyAll\", keepPosition?: bool = false (with justify, true: point type moves so the longest of all its lines stays where it is, instead of staying on its anchor; the other attributes of the call change the type about its anchor first; area type and type on a path are only aligned; the keepPointTypeInPlace preference is not read here), fill?: colour|\"none\", stroke?: colour|\"none\" (characters without a stroke weight get 1 pt; #rrggbbaa and #rgba are refused in both), keepModel?: bool (fill and stroke, as paint.setFill), strokeWidth?: pt (the character stroke's weight, in document points as stroke.set), features?: [\"dlig\", \"-liga\", \"salt=2\", …] OpenType (swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom and aalt take the font's alternate number as `tag=N`, N 0–65535: \"salt=2\" draws the second alternate of each glyph that has one, \"salt\" is \"salt=1\", \"-salt\" and \"salt=0\" are off; \"hkna\" is H or V Style, kana in the font's forms for the writing direction, shaped as `vkna` in vertical type, and \"ital\" is Roman Italics, half-width alphanumerics in the font's italic forms, both on or off only), featureChanges?: [\"tnum\", \"-onum\", \"salt=2\", …] (OpenType features turned on, or with - off, on top of each character's own, a value replacing the feature's last one; its other features are kept), start?: byte, end?: byte} (size/leading are document points after object scaling; on area type with Dynamic Text (Block) on, a leading change sets the frame's line gap (text.areaOptions lineGap) to the new leading less the size of the first character changed, within -1296..1296 pt, so every line spreads or tightens by the change, unless keepLineGap is true; with a range: the character attributes style that range and justify the paragraphs it touches; without: all the text; no undo step when no character, paragraph or graph label style changes) → {ids, overflow?: [id…] (area type and type on a path whose text no longer fits; left out when all fits), warning?: text (the font or style set isn't available: its type is drawn in the fallback font or the family's closest style)}",
             has_doc,
             set_style
         ),
@@ -341,10 +341,10 @@ pub(crate) fn refresh_bounds(t: &mut TextObject) {
 /// The part of [`refresh_bounds`] after Block has fitted the lines.
 fn refresh_fitted(t: &mut TextObject) {
     auto_height(t);
-    let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let (lay, ink) = vectorcraft_text::layout_and_ink(vectorcraft_text::FontDb::global(), t);
     t.cached_bounds = Some(lay.bounds);
     t.cached_baselines = lay.baselines();
-    t.cached_ink = Some((lay.bounds, vectorcraft_render::effects::preview::laid_out_ink(&lay, t)));
+    t.cached_ink = Some((lay.bounds, ink));
 }
 
 /// [`refresh_bounds`] after a change that set the leading of the character at `at` to `leading`
@@ -384,17 +384,17 @@ pub(crate) fn refresh_bounds_for_first_frame(t: &mut TextObject) {
     block::block_fit(t);
     auto_height(t);
     let stamp = vectorcraft_text::LayoutStamp::now();
-    let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let (lay, ink) = vectorcraft_text::layout_and_ink(vectorcraft_text::FontDb::global(), t);
     t.cached_bounds = Some(lay.bounds);
     t.cached_baselines = lay.baselines();
-    t.cached_ink = Some((lay.bounds, vectorcraft_render::effects::preview::laid_out_ink(&lay, t)));
+    t.cached_ink = Some((lay.bounds, ink));
     vectorcraft_text::keep_layout(t, stamp, lay);
 }
 
 /// The text-space bounds of area type's frame, when Auto Size can fit it: a rectangle (one
 /// subpath, as large as its bounds) of horizontal type in one row, with some height.
-fn auto_height_frame(t: &TextObject) -> Option<vectorcraft_geom::Rect> {
-    use vectorcraft_geom::Shape;
+pub(super) fn auto_height_frame(t: &TextObject) -> Option<craft_geom::Rect> {
+    use craft_geom::Shape;
     let vectorcraft_doc::TextKind::Area { frame } = &t.kind else { return None };
     if t.area.fit != vectorcraft_doc::AreaFit::AutoHeight || t.vertical || t.area.rows > 1 || frame.subpaths.len() != 1 {
         return None;
@@ -418,7 +418,7 @@ thread_local! {
 /// the inset), so the frame's height follows the text. Text in several columns gets the least
 /// height (to 0.01 pt) at which it fits. True when the frame changed.
 fn auto_height(t: &mut TextObject) -> bool {
-    use vectorcraft_geom::Shape;
+    use craft_geom::Shape;
     let Some(b) = auto_height_frame(t) else { return false };
     let db = vectorcraft_text::FontDb::global();
     // Lay out in a frame as tall as the canvas allows: everything the width lets through flows.
@@ -429,7 +429,7 @@ fn auto_height(t: &mut TextObject) -> bool {
     let mut probe = t.clone();
     let with_size = |probe: &mut TextObject, w: f64, h: f64| {
         if let vectorcraft_doc::TextKind::Area { frame } = &mut probe.kind {
-            *frame = PathData::from_bezpath(&vectorcraft_geom::Rect::new(b.x0, b.y0, b.x0 + w, b.y0 + h).to_path(0.1));
+            *frame = PathData::from_bezpath(&craft_geom::Rect::new(b.x0, b.y0, b.x0 + w, b.y0 + h).to_path(0.1));
         }
     };
     // Columns: all the text in one column as wide as each of them is surely tall enough.
@@ -589,16 +589,30 @@ fn overflow_note(ids: &[NodeId], left_out: &str) -> Option<String> {
     }
 }
 
-/// Whether Create Outlines has a text object to convert in the selected roots.
+/// Whether Create Outlines can convert the text in the selected roots.
 pub fn can_create_outlines(s: &Session) -> bool {
-    use std::ops::ControlFlow::{Break, Continue};
+    create_outlines_enabled(s).is_ok()
+}
 
-    let Ok(roots) = selected_roots(s) else { return false };
-    let Some(st) = s.active() else { return false };
-    roots
-        .iter()
-        .filter_map(|id| st.doc.node(*id))
-        .any(|node| node.try_walk(&mut |child| if matches!(child.kind, NodeKind::Text(_)) { Break(()) } else { Continue(()) }).is_break())
+fn create_outlines_enabled(s: &Session) -> std::result::Result<(), String> {
+    has_selection(s)?;
+    let roots = selected_roots(s).map_err(|err| err.to_string())?;
+    let st = s.doc().map_err(|err| err.to_string())?;
+    outline_texts(&st.doc, &roots).map(drop).map_err(|err| err.to_string())
+}
+
+/// The text Create Outlines can convert. One incompatible frame blocks the whole selection.
+fn outline_texts(d: &Document, roots: &[NodeId]) -> Result<Vec<NodeId>> {
+    let texts = text_ids(d, roots);
+    if texts.is_empty() {
+        return Err(EngineError::Other("Create Outlines: select text objects".into()));
+    }
+    if texts.iter().any(|id| {
+        d.node(*id).is_some_and(|n| n.extras().perspective.is_some() && matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.is_some()))
+    }) {
+        return Err(bad("type.createOutlines", "detach text with stored frame paint from perspective before creating outlines"));
+    }
+    Ok(texts)
 }
 
 /// Text objects among `ids` and their descendants.
@@ -646,21 +660,36 @@ fn scale_text_attributes_enabled(s: &Session) -> std::result::Result<(), String>
 fn scale_text_attributes(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "type.scaleTextAttributes";
     let ids = text_targets(s, p, C)?;
-    let changed = s.edit("Scale Text Attributes", |d, _| {
+    let (changed, skipped) = s.edit("Scale Text Attributes", |d, _| {
         let mut n = 0usize;
+        let mut skipped = Vec::new();
         for id in &ids {
             let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|node| &mut node.kind) else { continue };
-            if t.scale_text_attributes() {
-                refresh_bounds(t);
-                n += 1;
+            match t.try_scale_text_attributes() {
+                Ok(true) => {
+                    refresh_bounds(t);
+                    n += 1;
+                }
+                Ok(false) => {}
+                Err(reason) => skipped.push((id.0, reason)),
             }
         }
         if n == 0 {
-            return Err(EngineError::Other("Scale Text Attributes: selected type has no scale to bake".into()));
+            let reason = skipped.first().map_or("Scale Text Attributes: selected type has no scale to bake", |(_, reason)| *reason);
+            return Err(EngineError::Other(reason.into()));
         }
-        Ok(n)
+        Ok((n, skipped))
     })?;
-    Ok(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "changed": changed }))
+    Ok(with_contour_scale_warning(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "changed": changed }), &skipped))
+}
+
+/// Report the text whose character contour prevented a scale bake during a partial edit.
+pub(crate) fn with_contour_scale_warning(mut result: Value, skipped: &[(u64, &'static str)]) -> Value {
+    if !skipped.is_empty() {
+        result["warning"] = json!("Some text was skipped because scaling could not preserve its character contour.");
+        result["skipped"] = json!(skipped.iter().map(|(id, reason)| json!({ "id": id, "reason": reason })).collect::<Vec<_>>());
+    }
+    result
 }
 
 /// A path (or compound path) of `outline`, a piece of type `t`'s outline in text space, painted as
@@ -687,13 +716,15 @@ fn type_piece(d: &mut Document, t: &TextObject, bounds: kurbo::Rect, run: usize,
     out
 }
 
-fn create_outlines(s: &mut Session, _: &Value) -> Result<Value> {
+fn create_outlines(s: &mut Session, p: &Value) -> Result<Value> {
+    with_trim_param(s, p, "type.createOutlines", create_text_outlines)
+}
+
+/// Outline the selected type and any glyph strokes that require filled paths.
+fn create_text_outlines(s: &mut Session) -> Result<Value> {
     let roots = selected_roots(s)?;
     let ids = s.edit("Create Outlines", |d, sel| {
-        let texts = text_ids(d, &roots);
-        if texts.is_empty() {
-            return Err(EngineError::Other("Create Outlines: select text objects".into()));
-        }
+        let texts = outline_texts(d, &roots)?;
         // Outlining a graph's labels does not move or scale its plot at the next redraw.
         let graphs = super::graph::graphs_holding(d, &texts);
         let before = (!super::dimension::reached(d, &roots).is_empty()).then(|| d.clone());
@@ -784,6 +815,10 @@ fn create_outlines(s: &mut Session, _: &Value) -> Result<Value> {
                 if !above.is_empty() {
                     children.push(whole(above));
                 }
+            }
+            if let Some(mut path) = n.type_path_shape() {
+                path.id = d.alloc_id();
+                children.insert(0, Arc::new(path));
             }
             let (par, idx, _) = d.position(tid).ok_or(EngineError::NoNode(tid))?;
             d.remove(tid)?;
@@ -1003,6 +1038,7 @@ fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "nothing to change"));
     }
     let keep_line_gap = switch_or(p, "keepLineGap", false, C)?;
+    let keep_position = switch_or(p, "keepPosition", false, C)?;
     let range = TextRange::parse(p, C)?;
     let ids = text_targets(s, p, C)?;
     let protect = s.prefs.missing_glyph_protection && (font.is_some() || style.is_some());
@@ -1078,7 +1114,11 @@ fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
             }
             if let Some(j) = justify {
                 let span = para_span(range, t);
-                t.edit_paras(span, |pa| pa.justify = j);
+                if keep_position {
+                    realign_in_place(t, span, j);
+                } else {
+                    t.edit_paras(span, |pa| pa.justify = j);
+                }
             }
             // With Block on, the leading goes to the frame's line gap; an empty range styles nothing.
             let changed = leading.filter(|_| !keep_line_gap).and_then(|l| {
@@ -1178,6 +1218,13 @@ pub(crate) fn reshape_area_with(t: &mut TextObject, f: impl FnOnce(&mut TextObje
         t.kind = before;
         return false;
     }
+    if let (vectorcraft_doc::TextKind::Area { frame: old }, vectorcraft_doc::TextKind::Area { frame: new }) = (&before, &t.kind)
+        && let Some(a) = area_frame_affine(old, new)
+    {
+        let changed = std::mem::replace(&mut t.kind, before.clone());
+        t.transform_type_path_paint(t.xf * a * t.xf.inverse(), &vectorcraft_doc::Scaling::default());
+        t.kind = changed;
+    }
     // Setting the height by hand turns Auto Size off (as in Illustrator); a new width keeps it.
     if let (Some(a), Some(b)) = (was, height(t))
         && (a - b).abs() > 1e-6
@@ -1186,6 +1233,25 @@ pub(crate) fn reshape_area_with(t: &mut TextObject, f: impl FnOnce(&mut TextObje
     }
     refresh_bounds(t);
     true
+}
+
+/// Recover an axis-aligned affine only when it maps every frame anchor and handle.
+fn area_frame_affine(old: &craft_geom::PathData, new: &craft_geom::PathData) -> Option<Affine> {
+    let (a, b) = (old.bounds()?, new.bounds()?);
+    if a.width() <= 1e-9 || a.height() <= 1e-9 {
+        return None;
+    }
+    let xf = Affine::translate(b.origin().to_vec2())
+        * Affine::scale_non_uniform(b.width() / a.width(), b.height() / a.height())
+        * Affine::translate(-a.origin().to_vec2());
+    let mapped = old.transformed(xf);
+    let left: Vec<_> = mapped.anchors().collect();
+    let right: Vec<_> = new.anchors().collect();
+    let same = left.len() == right.len()
+        && left.iter().zip(right).all(|((si, ai, a), (sj, aj, b))| {
+            *si == sj && *ai == aj && a.p.distance(b.p) < 1e-6 && a.h_in.distance(b.h_in) < 1e-6 && a.h_out.distance(b.h_out) < 1e-6
+        });
+    same.then_some(xf)
 }
 
 /// Area type's text, if `n` is area type.
@@ -1198,7 +1264,7 @@ pub(crate) fn area_text(n: Option<&Node>) -> Option<&TextObject> {
 
 /// The width and height of area type's frame in points, along the type's own axes, and the frame's
 /// bounds in text space.
-fn area_size(t: &TextObject) -> Option<(f64, f64, vectorcraft_geom::Rect)> {
+fn area_size(t: &TextObject) -> Option<(f64, f64, craft_geom::Rect)> {
     let vectorcraft_doc::TextKind::Area { frame } = &t.kind else { return None };
     let b = frame.bounds()?;
     let [a, bb, c, d, _, _] = t.xf.as_coeffs();
@@ -1502,7 +1568,7 @@ fn set_path_handle(s: &mut Session, p: &Value) -> Result<Value> {
     let si = super::draw2::usize_opt(p, "subpath", C)?.unwrap_or(0);
     let ai = index_opt(p, "anchor", C)?.ok_or_else(|| bad(C, "missing anchor"))?;
     let out = super::object::choice(p, C, "which", &["in", "out"])? != Some("in");
-    let pos = vectorcraft_geom::Point::new(f64_req(p, "x", C)?, f64_req(p, "y", C)?);
+    let pos = craft_geom::Point::new(f64_req(p, "x", C)?, f64_req(p, "y", C)?);
     let independent = switch_or(p, "independent", false, C)?;
     let symmetric = switch_or(p, "symmetric", false, C)?;
     if symmetric && independent {
@@ -1540,6 +1606,8 @@ pub(crate) use block::needed_room;
 mod block_tests;
 #[cfg(test)]
 mod noop_tests;
+mod realign;
+pub(crate) use realign::realign_in_place;
 
 /// Width of the first line and of the space it can fill, with `tracking` on the first paragraph.
 /// The third value is where the first line ends in the plain text.

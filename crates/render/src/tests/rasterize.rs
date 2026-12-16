@@ -1,10 +1,10 @@
 //! Effect › Rasterize on the canvas: the art drawn as square pixels of the effect's resolution
 //! over its bounds and the room around them, on white or on nothing, its paths left as they are.
 
+use craft_geom::{Anchor, PathData, Point, SubPath, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Effect, Node};
-use vectorcraft_geom::{Anchor, PathData, Point, SubPath, shapes};
 
 use crate::*;
 
@@ -222,6 +222,80 @@ fn an_export_draws_the_image_with_the_effects_own_anti_aliasing() {
     let r = Renderer::new().render_region_with(&d, Rect::new(0.0, 0.0, 40.0, 40.0), 10.0, &opts);
     let partly = (0..20).map(|k| pixel(&r, 105 + k * 10, 105 + (19 - k) * 10)[3]).filter(|a| *a > 0 && *a < 255).count();
     assert!(partly > 10, "{partly} of 20");
+}
+
+/// A white square over 0..100 pt with a black bar over 40..60 pt on it, as a group with a Bitmap
+/// Rasterize effect at `ppi` on a transparent background, shows the bar in black and the white as
+/// nothing: in an image drawn on its own grid (72 ppi) and in one too large for it (2,400 ppi, 11
+/// million pixels), at zooms that make image pixels wider and narrower than a screen pixel, in a
+/// turned view and without anti-aliasing.
+#[test]
+fn a_transparent_bitmap_is_black_and_clear_on_the_canvas() {
+    for (ppi, anti_alias) in [(72, "art"), (72, "none"), (2400, "art"), (2400, "none")] {
+        let params = json!({"useDocumentResolution": false, "resolution": ppi, "colorModel": "bitmap", "antiAlias": anti_alias});
+        let mut d = doc(shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), &[], 72.0);
+        let l = d.layers[0].id;
+        let square = Arc::make_mut(&mut d.children_mut(Some(l)).unwrap()[0]);
+        square.appearance = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0).into();
+        let bar = shapes::rectangle(Rect::new(40.0, 0.0, 60.0, 100.0));
+        let bar = Node::path(d.alloc_id(), bar, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let mut members = d.children_mut(Some(l)).map(std::mem::take).unwrap();
+        members.push(Arc::new(bar));
+        let mut group = Node::group(d.alloc_id(), members);
+        group.appearance.effects.push(Effect { id: "rasterize".into(), params, visible: true });
+        d.insert(Some(l), 0, group).unwrap();
+        // The views: upright at 50%, 100% and 4,000%, and turned 30° about the bar's center.
+        let turned = Affine::translate((100.0, 100.0)) * Affine::rotate(30f64.to_radians()) * Affine::translate((-50.0, -50.0));
+        let views = [
+            Affine::translate((75.0, 75.0)) * Affine::scale(0.5),
+            Affine::translate((50.0, 50.0)),
+            Affine::translate((100.0, 100.0)) * Affine::scale(40.0) * Affine::translate((-50.0, -50.0)),
+            Affine::translate((50.0, 100.0)) * Affine::scale(40.0) * Affine::translate((-40.0, -50.0)),
+            turned,
+        ];
+        for view in views {
+            let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+            let r = Renderer::new().render(&d, 200, 200, view, &opts);
+            let what = format!("{ppi} ppi, {anti_alias}, {view:?}");
+            assert!(r.pixels.chunks(4).all(|p| p[..3] == [0, 0, 0]), "{what}: no white");
+            let to_doc = view.inverse();
+            // Away from the bar's edges, the pixels in it are black and the others clear.
+            for i in (0..200 * 200).step_by(7) {
+                let (x, y) = (i % 200, i / 200);
+                let p = to_doc * Point::new(x as f64 + 0.5, y as f64 + 0.5);
+                let clear_of = |v: f64| (v - 40.0).abs().min((v - 60.0).abs()) > 3.0;
+                if clear_of(p.x) && (3.0..97.0).contains(&p.y) {
+                    let want = if (40.0..60.0).contains(&p.x) { 255 } else { 0 };
+                    assert_eq!(pixel(&r, x, y)[3], want, "{what}: {p:?}");
+                }
+            }
+        }
+    }
+}
+
+/// A black line thinner than a screen pixel shows as a partly covered pixel in a Bitmap image on a
+/// transparent background whose pixels are smaller still.
+#[test]
+fn a_transparent_bitmap_keeps_thin_black_lines_on_the_canvas() {
+    for (ppi, size) in [(2400, 100.0), (2400, 40.0)] {
+        let params = json!({"useDocumentResolution": false, "resolution": ppi, "colorModel": "bitmap"});
+        let mut d = doc(shapes::rectangle(Rect::new(20.25, 0.0, 20.5, size)), &[], 72.0);
+        let l = d.layers[0].id;
+        let line = Arc::make_mut(&mut d.children_mut(Some(l)).unwrap()[0]);
+        line.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+        // A hairline at the far side makes the group `size` points wide.
+        let mut far = line.clone();
+        far.id = d.alloc_id();
+        let NodeKind::Path { path, .. } = &mut far.kind else { panic!("a path") };
+        *path = shapes::rectangle(Rect::new(size - 0.25, 0.0, size, size));
+        let mut members = d.children_mut(Some(l)).map(std::mem::take).unwrap();
+        members.push(Arc::new(far));
+        let mut group = Node::group(d.alloc_id(), members);
+        group.appearance.effects.push(Effect { id: "rasterize".into(), params, visible: true });
+        d.insert(Some(l), 0, group).unwrap();
+        let [r, g, b, a] = pixel(&draw(&d, 1.0, 100), 20, 20);
+        assert!([r, g, b] == [0, 0, 0] && (40..=90).contains(&a), "{size} pt: {:?}", [r, g, b, a]);
+    }
 }
 
 #[test]

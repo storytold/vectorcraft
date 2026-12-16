@@ -399,6 +399,54 @@ fn a_user_compound_in_a_series_with_a_plain_path_design_takes_a_color() {
 }
 
 #[test]
+fn a_user_compound_in_a_column_series_naming_an_undrawn_compound_marker_takes_a_color() {
+    let mut s = session();
+    let tile = rects(&mut s, 2);
+    select(&mut s, &tile);
+    let design = NodeId(s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    select(&mut s, &[design]);
+    s.execute("graph.design", &json!({"new": "Tile"})).unwrap();
+    assert!(matches!(s.doc().unwrap().doc.graph_designs[0].art.kind, NodeKind::Compound { .. }));
+    let graph = NodeId(
+        s.execute(
+            "graph.create",
+            &json!({"type": "column", "x": 100, "y": 100, "width": 200, "height": 150, "series": ["X", "A"], "rows": [[10, 20], [20, 30]]}),
+        )
+        .unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    // A column series keeps a marker design it was given as a line series, and does not draw it.
+    s.edit("Name a marker design on a column series", |d, _| {
+        let mut extras = d.node_mut(graph).unwrap().extras_mut();
+        let spec = extras.graph.as_deref_mut().unwrap();
+        spec.series_markers = vec![Some("Tile".into()), Some("Tile".into())];
+        Ok(())
+    })
+    .unwrap();
+    let d = &s.doc().unwrap().doc;
+    let series = d.node(graph).unwrap().children().into_iter().flatten().find(|n| n.extras().series_index.is_some()).unwrap();
+    let group = series.id;
+    let marks: Vec<NodeId> = series
+        .children()
+        .into_iter()
+        .flatten()
+        .filter(|m| matches!(m.kind, NodeKind::Path { .. }) && !m.appearance.fill_paint().is_none())
+        .map(|m| m.id)
+        .collect();
+    assert!(marks.len() >= 2);
+    let marks = &marks[..2];
+    select(&mut s, marks);
+    let compound = NodeId(s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    assert_eq!(s.doc().unwrap().doc.parent_of(compound), Some(group));
+    for ids in [vec![compound], vec![group], vec![graph]] {
+        s.execute(C, &json!({"scheme": "gray", "min": 40, "max": 40, "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})).unwrap();
+        assert_eq!(fill(&s, compound), Paint::solid(Color::gray(0.4)), "{ids:?}");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+}
+
+#[test]
 fn grouped_paths_in_a_graph_series_keep_their_fills_as_for_paint_set_fill() {
     for kind in ["column", "line", "scatter"] {
         let mut s = session();

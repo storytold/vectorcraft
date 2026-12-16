@@ -3,8 +3,8 @@
 
 use crate::effects;
 use crate::kurbo::{Affine, CubicBez, Line, ParamCurve, ParamCurveDeriv, PathEl, PathSeg, Point, QuadBez, Vec2};
+use craft_geom::BezPath;
 use vectorcraft_doc::StrokeLayer;
-use vectorcraft_geom::BezPath;
 
 /// Vello flattens the two sides of a filled stroke independently at 0.25 device pixels.
 /// For strokes narrower than four times the raster tolerance, fit and preflatten the
@@ -12,20 +12,26 @@ use vectorcraft_geom::BezPath;
 ///
 /// A plain stroke (no dashes, no width profile) along a line with curves is drawn as lines first
 /// ([`thin_line`]) and outlined by [`thin_band`], with one line on each side for each line of the
-/// path. Other thin strokes are fitted and flattened at the fine tolerance.
+/// path unless trimming removes an inner lobe. Other thin strokes are fitted and flattened at
+/// the fine tolerance.
 pub(crate) fn outline(line: &BezPath, st: &StrokeLayer, width: f64, tol: f64) -> BezPath {
     if width >= tol * 4.0 {
         return effects::stroke::line_outline(line, st, width, tol);
     }
     // Closed endpoint rounding must not consume a substantial part of a subpixel band.
     let fine = (tol / 8.0).min(width / 32.0).max(1e-4);
-    if let Some(band) = thin_line(line, st, width).and_then(|lines| thin_band(&lines, &corners(line), st, width, fine)) {
+    if let Some(lines) = thin_line(line, st, width)
+        && (!effects::stroke::trims_inner_lobes()
+            || !effects::stroke::may_have_inner_lobe(line, st, width)
+            || !effects::stroke::has_inner_lobe(line, st, width, fine))
+        && let Some(band) = thin_band(&lines, &corners(line), st, width, fine)
+    {
         return band;
     }
     let outline = effects::stroke::line_outline(line, st, width, fine);
     let mut flat = BezPath::new();
     // Keep upstream's per-curve work cap for untrusted or extreme coordinates.
-    vectorcraft_geom::flatten(outline.iter(), fine, |el| flat.push(el));
+    craft_geom::flatten(outline.iter(), fine, |el| flat.push(el));
     flat
 }
 

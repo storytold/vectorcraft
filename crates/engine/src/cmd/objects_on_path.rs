@@ -28,10 +28,10 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_doc::objects_on_path::{CENTER, Held, ObjectsOnPath, attachable_path, held, is_objects_on_path, place};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, changed_nodes};
-use vectorcraft_geom::Rect;
 
 use super::edit::{roots_of, selected_roots};
 use super::{CommandSpec, EngineError, Result, Session, bad, check_numbers, checked_id, checked_ids_param, cmd, has_doc, has_selection};
@@ -102,7 +102,7 @@ pub fn specs() -> Vec<CommandSpec> {
 
 /// The Objects on Path groups of `ids`: the ones among them, and the innermost one around each
 /// object in one.
-fn groups_of(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+pub(crate) fn groups_of(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     let mut out = vec![];
     for id in ids {
         let group = d.ancestry(*id).unwrap_or_default().into_iter().rev().find(|a| d.node(*a).is_some_and(is_objects_on_path));
@@ -465,6 +465,30 @@ pub(crate) fn refresh(before: &Document, doc: &mut Document) -> Vec<NodeId> {
         }
     }
     placed
+}
+
+/// The Objects on Path groups in object `id` and inside it, outer ones first; empty when it holds
+/// none.
+pub(crate) fn groups_in(doc: &Document, id: NodeId) -> Vec<NodeId> {
+    fn walk(n: &Node, out: &mut Vec<NodeId>) {
+        if is_objects_on_path(n) {
+            out.push(n.id);
+        }
+        for c in n.children().into_iter().flatten() {
+            walk(c, out);
+        }
+    }
+    let mut out = vec![];
+    if let Some(n) = doc.node(id) {
+        walk(n, &mut out);
+    }
+    out
+}
+
+/// Put the objects of `groups` (outer ones first, from [`groups_in`]) back on their paths, inner
+/// groups first, as [`refresh`] does. Returns the groups that placing changed.
+pub(crate) fn place_groups(doc: &mut Document, groups: &[NodeId]) -> Vec<NodeId> {
+    groups.iter().rev().copied().filter(|id| place_in(doc, *id)).collect()
 }
 
 /// Members of the group `id` that the edit replaced with new art at the same index keep their

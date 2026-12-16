@@ -73,6 +73,17 @@ fn sizes_parse_as_factor_width_height_or_resolution() {
 }
 
 #[test]
+fn sizes_read_digits_of_other_scripts() {
+    assert_eq!(ScreenSize::parse("२x"), Some(ScreenSize::Scale(2.0)));
+    assert_eq!(ScreenSize::parse("૧૦૦W"), Some(ScreenSize::Width(100.0)));
+    assert_eq!(ScreenSize::parse("१४४ppi"), Some(ScreenSize::Ppi(144.0)));
+    // One digit set per number, and the same grammar as ASCII digits.
+    for bad in ["1२x", "१.5x", "-२x", "०w"] {
+        assert_eq!(ScreenSize::parse(bad), None, "{bad}");
+    }
+}
+
+#[test]
 fn a_width_or_height_row_gives_that_many_pixels() {
     let mut s = session(1);
     let r = export(
@@ -182,8 +193,8 @@ fn an_artboard_name_keeps_its_dots() {
 /// `first_file` names the file the export writes first, for the same params: the item's file name,
 /// a prefix and a suffix with characters Windows does not allow, a range, a Windows device name,
 /// every kind of folder, presets, size suffixes, a name pattern with its counter and date, an
-/// export preset, a ZIP, Full Document, Include Bleed, assets, layers and the selection; and it
-/// refuses what the export refuses.
+/// export preset, a ZIP, Full Document, a single-file PDF of several artboards, Include Bleed,
+/// assets, layers and the selection. It also refuses what the export refuses.
 #[test]
 fn the_first_file_is_the_file_the_export_writes_first() {
     let mut s = session(3);
@@ -214,6 +225,9 @@ fn the_first_file_is_the_file_the_export_writes_first() {
         json!({"exportPreset": "Logo Package"}),
         json!({"zip": true, "formats": [{"format": "svg"}, {"format": "png"}]}),
         json!({"fullDocument": true, "folders": "item", "formats": [{"format": "pdf"}]}),
+        json!({"range": "1-2", "pdfs": "single", "formats": [{"format": "pdf"}, {"format": "png"}]}),
+        json!({"range": "1-2", "pdfs": "single", "formats": [{"format": "png"}, {"format": "pdf"}]}),
+        json!({"range": "1-2", "pdfs": "single", "folders": "item", "formats": [{"format": "pdf"}]}),
         json!({"fullDocument": true, "formats": [{"format": "png"}]}),
         json!({"includeBleed": true}),
         json!({"assets": [asset], "formats": [{"format": "svg"}]}),
@@ -333,6 +347,34 @@ fn write_prepared(export: super::ScreenExport) -> (Value, BTreeMap<String, Vec<u
     };
     let r = export.write(&mut write).unwrap_or_else(|e| panic!("{e}"));
     (r, files)
+}
+
+/// A prepared export uses the trimming preference captured before encoding.
+#[test]
+fn a_prepared_export_keeps_its_stroke_trimming_setting() {
+    use craft_geom::{BezPath, PathData, Point, kurbo};
+    use vectorcraft_doc::color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, LineCap, Node};
+    use vectorcraft_render::effects::stroke::with_trim_inner_lobes;
+
+    let mut s = session(1);
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let center = Point::new(20.0, 15.0);
+    let mut arc = BezPath::new();
+    arc.move_to(center + (3.0, 0.0));
+    kurbo::Arc::new(center, (3.0, 3.0), 0.0, 1.5 * std::f64::consts::PI, 0.0).to_cubic_beziers(0.01, |a, b, c| arc.curve_to(a, b, c));
+    let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 15.0);
+    ap.stroke_mut().unwrap().cap = LineCap::Butt;
+    let art = Node::path(d.alloc_id(), PathData::from_bezpath(&arc), ap);
+    d.insert(Some(d.layers[0].id), usize::MAX, art).unwrap();
+
+    let p = json!({"formats": [{"format": "svg"}]});
+    let full = with_trim_inner_lobes(false, || export(&mut s, p.clone()));
+    let trimmed = with_trim_inner_lobes(true, || export(&mut s, p.clone()));
+    let prepared = with_trim_inner_lobes(true, || s.prepare_screen_export("document.exportForScreens", &p)).unwrap();
+    let (written, _) = with_trim_inner_lobes(false, || write_prepared(prepared));
+    assert_ne!(files(&full), files(&trimmed));
+    assert_eq!(files(&written), files(&trimmed));
 }
 
 /// The files reply `r` names (its `files`, else the zip at its `path`) as they are on disk, by path.
@@ -1511,4 +1553,40 @@ fn each_piece_writes_its_own_native_document() {
         let board = doc.artboards[0].name.clone();
         assert!(name.contains(&board), "{name} holds the artboard {board}");
     }
+}
+
+/// With Include Bleed, a native, `.ai` or EPS file of an artboard holds the artboard grown by the
+/// bleed, and no bleed of its own: opened again, a PDF with the document's bleed has the same page
+/// as the export's own PDF row, not one grown by the bleed twice. A Full Document file keeps the
+/// document's bleed around its art's bounds, which Include Bleed doesn't grow.
+#[test]
+fn include_bleed_native_files_hold_the_bleed_once() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    s.execute("document.setup", &json!({"bleed": 9})).unwrap();
+    let r = export(&mut s, json!({"includeBleed": true, "artboard": 0, "formats": [{"format": "pdf"}]}));
+    let [(_, pdf)] = &files(&r)[..] else { panic!("one PDF: {r}") };
+    let [(media, bleed, ..)] = page_sizes(pdf)[..] else { panic!("one page") };
+    let reopened = |name: &str, bytes: &[u8]| -> (Session, Vec<PageSizes>) {
+        let mut t = Session::new();
+        t.execute("document.open", &json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(bytes)})).unwrap();
+        let r = t.execute("document.exportPdf", &json!({"bleed": {"useDocument": true}, "preserveEditing": false})).unwrap();
+        let pages = page_sizes(&b64(&r));
+        (t, pages)
+    };
+    for format in ["vectorcraft", "ai", "eps"] {
+        let r = export(&mut s, json!({"includeBleed": true, "artboard": 0, "formats": [{"format": format}]}));
+        let [(name, bytes)] = &files(&r)[..] else { panic!("one {format} file: {r}") };
+        let (t, pages) = reopened(name, bytes);
+        let [(m, b, trim, _)] = pages[..] else { panic!("{format}: one page") };
+        assert_eq!((m, b), (media, bleed), "{format}: the page of the PDF row");
+        assert_eq!(trim, bleed, "{format}: the artboard holds the bleed");
+        assert_eq!(t.doc().unwrap().doc.setup.bleed, [0.0; 4], "{format}: no second bleed");
+    }
+    // Full Document: the art's bounds, with the document's bleed around them.
+    let r = export(&mut s, json!({"includeBleed": true, "fullDocument": true, "formats": [{"format": "vectorcraft"}]}));
+    let [(name, bytes)] = &files(&r)[..] else { panic!("one file: {r}") };
+    let (t, _) = reopened(name, bytes);
+    assert_eq!(t.doc().unwrap().doc.setup.bleed, [9.0; 4]);
 }

@@ -3,9 +3,9 @@
 
 use std::path::PathBuf;
 
+use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_doc::SavedView;
-use vectorcraft_geom::Point;
 
 use crate::cmd::fileio::{SaveMode, save_plan};
 use crate::*;
@@ -130,6 +130,118 @@ fn pathless_save_rejection_hides_document_folder() {
     assert!(!e.contains(&hidden), "{e}");
     let e = confine(roots.as_ref(), || s.execute("document.save", &json!({"path": own}))).unwrap_err().to_string();
     assert!(e.contains(&format!("{own} is the file this document was read from")), "{e}");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn multi_file_save_directory_errors_hide_paths_the_caller_did_not_give() {
+    use crate::file_access::{AutomationRoots, confine};
+
+    let d = dir("multi-file-directory-error");
+    let (inside, outside) = (d.join("in"), d.join("kept-out"));
+    for folder in [&inside, &outside] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+    let own = path(&outside, "doc.vectorcraft");
+    let saved = s.execute("document.save", &json!({"path": own, "separateArtboards": true})).unwrap();
+    let files: Vec<String> = saved["files"].as_array().unwrap().iter().map(|f| f.as_str().unwrap().to_string()).collect();
+    assert!(files.len() > 1, "{saved}");
+    let primary = std::fs::read(&own).unwrap();
+    rect(&mut s);
+    let write_only = AutomationRoots::new(&[inside.as_path()], &[outside.as_path()]).unwrap();
+    let both = AutomationRoots::new(&[inside.as_path(), outside.as_path()], &[outside.as_path()]).unwrap();
+    for target in [&files[0], &files[1]] {
+        let original = std::fs::read(target).unwrap();
+        std::fs::remove_file(target).unwrap();
+        std::fs::create_dir(target).unwrap();
+        let name = std::path::Path::new(target).file_name().unwrap().to_string_lossy();
+        for (roots, params, shown) in [
+            (&write_only, json!({"separateArtboards": true}), name.as_ref()),
+            (&write_only, json!({"path": null, "separateArtboards": true}), name.as_ref()),
+            (&write_only, json!({"path": own, "separateArtboards": true}), target.as_str()),
+            (&both, json!({"separateArtboards": true}), target.as_str()),
+        ] {
+            let error = confine(roots.as_ref(), || s.execute("document.save", &params)).unwrap_err().to_string();
+            assert_eq!(error, format!("{shown}: not a file"), "{params}");
+            assert!(std::path::Path::new(target).is_dir());
+            if target != &own {
+                assert_eq!(std::fs::read(&own).unwrap(), primary);
+            }
+            assert!(s.doc().unwrap().is_dirty());
+        }
+        std::fs::remove_dir(target).unwrap();
+        std::fs::write(target, original).unwrap();
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn refused_multi_file_save_never_calls_the_writer() {
+    use crate::cmd::fileio::save_job;
+    use crate::file_access::{AutomationRoots, confine};
+
+    let d = dir("refused-writer");
+    let inside = d.join("in");
+    let outside = d.join("out");
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+    let own = path(&outside, "doc.vectorcraft");
+    s.execute("document.save", &json!({"path": own})).unwrap();
+    let original = std::fs::read(&own).unwrap();
+    let roots = AutomationRoots::new(&[inside.as_path()], &[inside.as_path()]).unwrap();
+    for explicit in [false, true] {
+        let p = if explicit { json!({"path": own, "separateArtboards": true}) } else { json!({"separateArtboards": true}) };
+        let plan = save_plan(&s, SaveMode::Save, &p).unwrap();
+        let job = save_job(&mut s, plan).unwrap();
+        let mut calls = 0;
+        let error = confine(roots.as_ref(), || {
+            job.write_unless(
+                |_| None,
+                |_, _| {
+                    calls += 1;
+                    Ok(())
+                },
+            )
+        })
+        .unwrap_err()
+        .to_string();
+        assert_eq!(calls, 0);
+        assert!(error.contains("outside the write root"), "{error}");
+        assert_eq!(error.contains(&outside.to_string_lossy().to_string()), explicit, "{error}");
+        assert_eq!(std::fs::read(&own).unwrap(), original);
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A save of several files into a folder that may not be read fails as a write there fails, with
+/// READ_ONLY_LOCATION, and not because the files' real paths could not be compared.
+#[cfg(unix)]
+#[test]
+fn a_multi_file_save_into_a_locked_folder_is_read_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let d = dir("locked-multi");
+    let locked = d.join("locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+    let own = path(&locked, "doc.vectorcraft");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Where permissions don't hold (root), the folder reads as any other.
+    let enforced = std::fs::read_dir(&locked).is_err();
+    let r = s.execute("document.save", &json!({"path": own, "separateArtboards": true}));
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if enforced {
+        let e = r.unwrap_err();
+        assert!(matches!(e, EngineError::ReadOnlyLocation(_)), "{e}");
+        assert!(std::fs::read_dir(&locked).unwrap().next().is_none());
+    } else {
+        assert!(r.is_ok(), "{r:?}");
+    }
     let _ = std::fs::remove_dir_all(d);
 }
 
@@ -804,6 +916,174 @@ fn units_and_ruler_guides_survive_save_and_reopen() {
         assert_eq!((doc.units, guides), (vectorcraft_doc::Unit::Millimeters, vec![(true, 50.0), (false, 30.0)]), "{ext}");
     }
     let _ = std::fs::remove_dir_all(d);
+}
+
+/// #4646: SVG Save, Save As, Save a Copy and Export write the units and ruler guides beside the
+/// native document only with Preserve Editing, and no other option writes them.
+#[test]
+fn svg_keeps_units_and_guides_only_with_preserve_editing() {
+    let d = dir("svg-settings");
+    for command in ["document.save", "file.saveAs", "file.saveCopy", "document.export"] {
+        for preserve in [false, true] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 200, "height": 100, "units": "Centimeters"})).unwrap();
+            s.execute("guide.add", &json!({"vertical": true, "pos": 50})).unwrap();
+            rect(&mut s);
+            let p = path(&d, "a.svg");
+            let mut params = json!({"path": p, "preserveEditing": preserve});
+            if command == "document.export" {
+                params["format"] = json!("svg");
+            }
+            s.execute(command, &params).unwrap();
+            let text = std::fs::read_to_string(&p).unwrap();
+            let kept = text.contains("units=\"centimeters\"") && text.contains("<vectorcraft:guide orientation=\"vertical\"");
+            assert_eq!(kept, preserve, "{command}, preserve {preserve}: {text}");
+            assert_eq!(text.contains("vectorcraft:settings"), preserve, "{command}, preserve {preserve}");
+        }
+    }
+    // No separate option writes them without Preserve Editing: the same call succeeds without it.
+    let mut s = session();
+    let p = path(&d, "b.svg");
+    for command in ["document.save", "document.export"] {
+        s.execute(command, &json!({"path": p, "format": "svg", "svg": {}})).unwrap();
+        let r = s.execute(command, &json!({"path": p, "format": "svg", "svg": {"guidesAndUnits": true}}));
+        assert!(r.as_ref().is_err_and(|e| e.to_string().contains("guidesAndUnits")), "{command}: {r:?}");
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// The undo and redo steps of the active document, and whether it has unsaved changes.
+fn history(s: &Session) -> (usize, usize, bool) {
+    let st = s.doc().unwrap();
+    (st.history.undo.len(), st.history.redo.len(), st.is_dirty())
+}
+
+/// A Save in a batch (as the Actions panel plays an action) or in a script is no undo step, as a
+/// Save of its own is none, and leaves the steps to redo.
+#[test]
+fn a_save_in_a_batch_or_a_script_records_no_undo_step() {
+    let d = dir("no-step");
+    let p = path(&d, "a.vectorcraft");
+    let save = json!({"modified": 2_000_000_000});
+    let played = json!([{"set": "Set", "name": "Save", "steps": [{"command": "document.save", "params": save}]}]);
+    for (id, params) in [
+        ("document.save", save.clone()),
+        ("command.batch", json!({"commands": [{"command": "document.save", "params": save}]})),
+        ("script.run", json!({"source": "vc.run('document.save', {modified: 2000000000});"})),
+        ("script.run", json!({"source": "app.doScript('Save', 'Set');", "actions": played})),
+    ] {
+        let mut s = session();
+        rect(&mut s);
+        rect(&mut s);
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("document.save", &json!({"path": p, "modified": 1_900_000_000})).unwrap();
+        let art = s.doc().unwrap().doc.layers.clone();
+        assert_eq!(history(&s), (1, 1, false), "{id} {params}");
+        s.execute(id, &params).unwrap_or_else(|e| panic!("{id} {params}: {e}"));
+        assert_eq!(history(&s), (1, 1, false), "{id} {params}");
+        let st = s.doc().unwrap();
+        assert_eq!(st.doc.layers, art, "{id} {params}");
+        assert_ne!(st.doc.metadata.modified, Some(1_900_000_000), "the document was saved: {id} {params}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(history(&s), (0, 2, true), "Undo takes back the edit before: {id} {params}");
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// Saving in a batch or a script leaves the saved document's history alone while a refresh
+/// of another open document that places it gets that document's own undo step.
+#[test]
+fn a_save_only_run_records_a_step_only_for_a_document_that_places_it() {
+    let d = dir("no-step-linked");
+    let p = path(&d, "source.vectorcraft");
+    for (id, params, label) in [
+        ("command.batch", json!({"commands": [{"command": "document.save", "params": {}}]}), "Update Links"),
+        ("script.run", json!({"source": "vc.run('document.save', {});"}), "Run Script"),
+    ] {
+        let mut s = session();
+        rect(&mut s);
+        s.execute("document.save", &json!({"path": p})).unwrap();
+        let child = s.active_index().unwrap();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        s.execute("file.place", &json!({"path": p, "link": true})).unwrap();
+        let parent = s.active_index().unwrap();
+        let before = s.doc().unwrap().doc.layers.clone();
+        let parent_steps = s.doc().unwrap().history.undo.len();
+        assert!(s.set_active(child));
+        rect(&mut s);
+        let child_steps = history(&s);
+        s.execute(id, &params).unwrap_or_else(|e| panic!("{id}: {e}"));
+        assert_eq!(history(&s), (child_steps.0, child_steps.1, false), "{id}");
+        assert_eq!(s.active_index(), Some(child), "{id}");
+        let st = &s.documents()[parent];
+        assert_eq!(st.history.undo.len(), parent_steps + 1, "{id}");
+        assert_eq!(st.history.undo.last().unwrap().label, label, "{id}");
+        let after = st.doc.layers.clone();
+        assert_ne!(after, before, "the placed document refreshes: {id}");
+        assert!(s.set_active(parent));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc.layers, before, "{id}");
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc.layers, after, "{id}");
+        assert!(!s.documents()[child].is_dirty(), "{id}");
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A batch or a script that saves and then edits is one undo step, and Undo brings back the
+/// document as it was saved. One that edits and then saves brings back the document before it.
+#[test]
+fn undo_of_a_save_and_an_edit_brings_back_the_saved_document() {
+    let d = dir("save-and-edit");
+    let p = path(&d, "a.vectorcraft");
+    let save = json!({"command": "document.save", "params": {}});
+    let edit = json!({"command": "shape.rectangle", "params": {"x": 60, "y": 10, "width": 20, "height": 20}});
+    let script = |steps: &[&Value]| {
+        let source: String = steps.iter().map(|c| format!("vc.run({}, {});", c["command"], c["params"])).collect();
+        ("script.run", json!({"source": source}))
+    };
+    for (first, second, dirty) in [(&save, &edit, false), (&edit, &save, true)] {
+        for (id, params) in [("command.batch", json!({"commands": [first, second]})), script(&[first, second])] {
+            let mut s = session();
+            rect(&mut s);
+            s.execute("document.save", &json!({"path": p, "modified": 1_900_000_000})).unwrap();
+            let before = objects(&s);
+            s.execute(id, &params).unwrap_or_else(|e| panic!("{id} {params}: {e}"));
+            assert_eq!(history(&s), (2, 0, !dirty), "{id} {params}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!((objects(&s), history(&s)), (before, (1, 1, dirty)), "{id} {params}");
+            s.execute("edit.redo", &json!({})).unwrap();
+            assert_eq!((objects(&s), history(&s)), (before + 1, (2, 0, !dirty)), "{id} {params}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A save that ends while a drag has not changed the document yet stamps its dates under the drag:
+/// the drag ends without an undo step, and the document stays saved.
+#[test]
+fn a_save_that_ends_during_an_interaction_records_no_undo_step() {
+    use crate::cmd::fileio::save_job;
+
+    for cancel in [false, true] {
+        let mut s = session();
+        rect(&mut s);
+        let plan = save_plan(&s, SaveMode::SaveAs, &json!({"path": "/x/a.vectorcraft", "modified": 1_900_000_000})).unwrap();
+        let job = save_job(&mut s, plan).unwrap();
+        let uid = s.doc().unwrap().uid;
+        s.begin_interaction("Move").unwrap();
+        s.preview("object.move", &json!({"dx": 0, "dy": 0})).unwrap();
+        let st = s.doc().unwrap();
+        assert!(st.interaction.as_ref().is_some_and(|it| it.preview.is_some() && std::sync::Arc::ptr_eq(&it.doc, &st.doc)));
+        job.complete(&mut s, uid);
+        if cancel {
+            s.cancel_interaction().unwrap();
+        } else {
+            s.commit_interaction().unwrap();
+        }
+        assert_eq!(history(&s), (1, 0, false), "canceled: {cancel}");
+        assert_eq!(s.doc().unwrap().doc.metadata.modified, Some(1_900_000_000), "canceled: {cancel}");
+    }
 }
 
 /// A ruler guide hidden or locked on its own (the Layers panel's eye and lock on its row,

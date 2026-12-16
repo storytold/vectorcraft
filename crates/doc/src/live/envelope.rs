@@ -1,7 +1,7 @@
 use super::expand::{Hooks, Outliner, Warper, map_node};
 use super::mesh::{GradientMesh, MeshPoint, grid_len, grid_points, surface_of};
 use super::{Affine, Arc, Color, Deserialize, Node, NodeId, NodeKind, PathData, Point, Rect, Serialize, Vec2, yes};
-use vectorcraft_geom::Homography;
+use craft_geom::Homography;
 
 fn is_zero(n: &u32) -> bool {
     *n == 0
@@ -176,7 +176,7 @@ pub fn envelope_content_bounds(content: &[Arc<Node>]) -> Option<Rect> {
 
 /// The union of the boxes [`content_box`] gives each of `content`.
 fn content_set_box(content: &[Arc<Node>], stroked: bool, to: Affine, blank_type_box: bool) -> Option<Rect> {
-    content.iter().fold(None, |acc, c| vectorcraft_geom::union_opt(acc, content_box(c, stroked, to, blank_type_box)))
+    content.iter().fold(None, |acc, c| craft_geom::union_opt(acc, content_box(c, stroked, to, blank_type_box)))
 }
 
 /// The box of type's glyph outlines, underlines and strikethroughs with its text space mapped by
@@ -480,12 +480,12 @@ fn typed_box_in(n: &Arc<Node>, stroked: bool, to: Affine, typed: &Typed, blank_t
                 members.fold(None, |acc, c| {
                     let b = content_box_in(c, true, to, typed, blank_type_box);
                     let own = if painted { container_strokes_in(c, &own_strokes.appearance, Some(b), to, typed, blank_type_box) } else { None };
-                    vectorcraft_geom::union_opt(vectorcraft_geom::union_opt(acc, b), own)
+                    craft_geom::union_opt(craft_geom::union_opt(acc, b), own)
                 })
             } else {
                 members
                     .filter(|c| c.visible || !layer)
-                    .fold(None, |acc, c| vectorcraft_geom::union_opt(acc, content_box_in(c, false, to, typed, blank_type_box)))
+                    .fold(None, |acc, c| craft_geom::union_opt(acc, content_box_in(c, false, to, typed, blank_type_box)))
             }
         }
         _ => own(&moved()),
@@ -522,7 +522,7 @@ fn container_strokes_in(
         NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } if !n.is_compound_shape() => n
             .editing_children()
             .iter()
-            .fold(None, |acc, c| vectorcraft_geom::union_opt(acc, container_strokes_in(c, appearance, None, to, typed, blank_type_box))),
+            .fold(None, |acc, c| craft_geom::union_opt(acc, container_strokes_in(c, appearance, None, to, typed, blank_type_box))),
         _ => {
             let o = appearance.outset();
             measured.unwrap_or_else(|| content_box_in(n, true, to, typed, blank_type_box)).map(|b| b.inflate(o, o))
@@ -613,7 +613,7 @@ pub fn envelope_grid(rows: u32, cols: u32, points: &[Point], handles: &[[Vec2; 4
         smooth = smooth_handles(rows, cols, points);
         &smooth
     };
-    let points = points.iter().zip(handles).map(|(p, h)| MeshPoint { p: *p, color: Color::BLACK, opacity: 1.0, handles: *h }).collect();
+    let points = points.iter().zip(handles).map(|(p, h)| MeshPoint::new(*p, Color::BLACK, 1.0, *h)).collect();
     Some(GradientMesh { rows, cols, points })
 }
 
@@ -827,7 +827,14 @@ pub(super) fn expand_envelope(
     frame: Affine,
     hooks: Hooks,
 ) -> Vec<Node> {
-    let Some(map) = EnvelopeMap::new(content, kind, frame, options) else { return content.iter().map(|c| (**c).clone()).collect() };
+    // Keep the source bounds and each group's geometry intact. Only skip hidden direct content.
+    let members = content.iter().filter(|c| hooks.reserve.is_none() || c.visible);
+    let Some(map) = EnvelopeMap::new(content, kind, frame, options) else {
+        return members
+            .map(|c| hooks.reserve.is_none_or(|reserve| reserve(c.count_with_masks())).then(|| (**c).clone()))
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default();
+    };
     let src = map.src();
     let fid = if fidelity.is_finite() { fidelity.clamp(0.0, 100.0) / 100.0 } else { 0.5 };
     let f = |p: Point| map.map(p);
@@ -836,12 +843,13 @@ pub(super) fn expand_envelope(
         piece: src.width().hypot(src.height()).max(1e-6) / (8.0 + fid * 56.0),
         eps: (src.width().max(src.height()) * 0.05).max(0.5),
         cells: (4.0 + fid * 12.0).round() as usize,
-        hooks,
+        hooks: hooks.child(),
         options,
         depth: 0,
         type_outlines: false,
+        hidden: false,
     };
-    content.iter().map(|c| map_node(c, &w)).collect()
+    members.map(|c| map_node(c, &w)).collect::<Option<Vec<_>>>().unwrap_or_default()
 }
 
 /// Envelope bounds: a mesh's points, a top object's path, the warp's surface (sampled).
@@ -959,7 +967,7 @@ mod tests {
     fn a_groups_own_miter_stroke_is_measured_along_its_members_with_type() {
         let paint = |fill, stroke, w| crate::Appearance::basic(fill, stroke, w);
         let path = |id, r: Rect| {
-            let square = vectorcraft_geom::shapes::rectangle(r);
+            let square = craft_geom::shapes::rectangle(r);
             Arc::new(Node::path(NodeId(id), square, paint(vectorcraft_color::Paint::solid(Color::BLACK), vectorcraft_color::Paint::None, 0.0)))
         };
         let text = type_node(1, "Type");
@@ -1005,7 +1013,7 @@ mod tests {
     /// A warp envelope of `style` at `bend` with map `version` around a 200×100 rectangle at
     /// (100, 50).
     fn warp_node(style: &str, bend: f64, h: f64, version: u32) -> Node {
-        let rect = vectorcraft_geom::shapes::rectangle(Rect::new(100.0, 50.0, 300.0, 150.0));
+        let rect = craft_geom::shapes::rectangle(Rect::new(100.0, 50.0, 300.0, 150.0));
         let content = Arc::new(Node::path(NodeId(1), rect, crate::Appearance::default_art()));
         let kind = EnvelopeKind::Warp { style: style.into(), bend, h, v: 0.0, horizontal: true, version };
         Node::new(

@@ -1,4 +1,4 @@
-use vectorcraft_geom::Point;
+use craft_geom::Point;
 
 use super::entry::RgbInCmyk;
 use super::{
@@ -8,8 +8,7 @@ use super::{
 
 pub(super) use crate::surface::xf;
 
-/// How deep inline graphics nest before they are left out.
-pub(super) const MAX_INLINE_DEPTH: u32 = 4;
+pub(super) use vectorcraft_doc::MAX_INLINE_DEPTH;
 
 /// How deep tiling patterns nest: deeper pattern fills are written as their tiles.
 pub(super) const MAX_PATTERN_DEPTH: u32 = 4;
@@ -21,6 +20,25 @@ pub(super) const UNDECODED: &str = "an image couldn't be decoded and is missing 
 /// The warning for an image left out because its colors can't be converted as the Output
 /// settings ask, although it could be written in its own colors.
 pub(super) const UNCONVERTED: &str = "an image couldn't be converted to the Output destination and is missing from the picture";
+
+/// The warning for an image of `w` × `h` pixels left out because decoding and resampling it
+/// would hold more than the memory budget of one image allows
+/// ([`crate::images::Recoded::budget_refused`]).
+pub(super) fn over_budget((w, h): (u32, u32)) -> String {
+    format!("an image of {w} × {h} pixels exceeds the export memory budget and is missing from the picture")
+}
+
+/// The warning for an image of `w` × `h` pixels, more than are written
+/// ([`crate::images::MAX_EMBED_PIXELS`]), written scaled down to `nw` × `nh`.
+pub(super) fn scaled_down((w, h): (u32, u32), (nw, nh): (u32, u32)) -> String {
+    format!("an image of {w} × {h} pixels was scaled down and written at {nw} × {nh} pixels")
+}
+
+/// The warning for an image of `w` × `h` pixels, more than are written
+/// ([`crate::images::MAX_EMBED_PIXELS`]), left out because it couldn't be scaled down.
+pub(super) fn too_large((w, h): (u32, u32)) -> String {
+    format!("an image of {w} × {h} pixels is too large to write and is missing from the picture")
+}
 
 /// The warning for an image whose placement cannot be written.
 pub(super) const UNWRITABLE_IMAGE: &str = "an image couldn't be written and is missing from the picture";
@@ -36,11 +54,16 @@ impl<'a> Exporter<'a> {
             images: HashMap::new(),
             image_left_out: None,
             piece_image: None,
+            mask_alphas: HashMap::new(),
             warp_size: None,
-            brushes: None,
+            brushes: Default::default(),
+            brush_plate: doc.brush_plate.as_ref().filter(|plate| !plate.is_postscript()),
+            mounted_origin: craft_geom::Vec2::ZERO,
             knockout: doc.page_knockout,
             lab_spots: vec![],
             interpolate: set.standard != Standard::PdfA2b,
+            pdf13: set.pdf13(),
+            translucent_contour: false,
             sweeps: set.standard != Standard::PdfA2b,
             // PDF 1.3 and 1.4 files are written with the PDF 1.4 settings ([`Writer::new`]).
             sixteen_bit: !matches!(set.compatibility, Compatibility::Pdf13 | Compatibility::Pdf14),

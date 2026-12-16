@@ -414,6 +414,7 @@ font-technology	Variable	Değişken
 	Changes made since it was last saved will be lost.	Son kaydedilmesinden bu yana yapılan değişiklikler kaybolacak.
 	Changing these settings changes how raster effects look when exported, flattened or expanded.	Bu ayarların değiştirilmesi, dışa aktarıldığında, düzleştirildiğinde veya genişletildiğinde tarama efektlerinin nasıl görüneceğini değiştirir.
 	Channel	Kanal
+	Channels	Kanallar
 	Character	Karakter
 	Character Alignment	Karakter Hizalaması
 	Character / Paragraph	Karakter / Paragraf
@@ -2340,6 +2341,9 @@ font-technology	Variable	Değişken
 	No document open	Hiçbir belge açık değil
 	No document open.	Hiçbir belge açık değil.
 	No filter plug-ins installed	Filtre eklentisi yüklü değil
+	No panel plug-ins installed	Panel eklentisi yüklü değil
+	This plug-in is no longer installed.	Bu eklenti artık yüklü değil.
+	The file is larger than 4 MiB, the most a plug-in panel is given.	Dosya 4 MiB'den büyük; bir eklenti paneline en fazla bu kadar verilir.
 	No fonts are available.	Hiçbir yazı tipi mevcut değil.
 	No gradient swatches	Degrade renk örneği yok
 	No graphic styles	Grafik stili yok
@@ -2662,6 +2666,8 @@ shape	Open	Açık
 	Append adds the default set after the current sets instead.	Ekle bunun yerine varsayılan seti geçerli setlerin sonuna ekler.
 	Append	Ekle
 	Plug-in Info	Eklenti Bilgisi
+	Plug-in Panel	Eklenti Paneli
+	Plug-in Panel Event	Eklenti Paneli Etkinliği
 	Plug-ins	Eklentiler
 	Plug-in…	Eklenti…
 	Point Sample	Nokta Örneği
@@ -4696,6 +4702,7 @@ axis	Both	Her İkisi
 @msg	a drag or an undo group is open; finish it before running a script	bir sürükleme veya geri alma grubu açık; betiği çalıştırmadan önce tamamlayın
 @msg	the script left a document that cannot be kept	betik, saklanamayan bir belge bıraktı
 @msg	the script is no longer in the Scripts folder	betik artık Scripts klasöründe değil
+@msg	The script asks to turn off the warning shown before a script picked with File › Scripts › Other Script… runs. Scripts picked later would then run without it. Turn the warning off?	Komut dosyası, Dosya › Komut dosyaları › Diğer Komut Dosyası… ile seçilen bir komut dosyası çalışmadan önce gösterilen uyarıyı kapatmak istiyor. Daha sonra seçilen komut dosyaları bu durumda uyarı olmadan çalışır. Uyarı kapatılsın mı?
 	Some scripts were not listed	Bazı komut dosyaları listelenmedi
 	The Scripts folder cannot be read	Scripts klasörü okunamıyor
 	Loading scripts…	Betikler yükleniyor…
@@ -6724,6 +6731,8 @@ arrowhead	Feather	Tüy
 	⚠ {chord} was already used by {names} — it has been removed there.	⚠ {chord} zaten {names} tarafından kullanılmıştı — oradan kaldırıldı.
 @id	file.close	Kapat
 @id	pathfinder.add	Birleşim
+@id	object.pathfinder.outline	Kontur
+@id	pathfinder.outline	Kontur
 @msg	give corners of the path: anchors between two straight sides	yolun köşelerini verin: iki düz kenar arasındaki çapalar
 @msg	this kind of brush has no options dialog yet	bu tür bir fırçanın henüz seçenekler iletişim kutusu yok
 @plural	{n} PR|{n} PRs	{n} PR|{n} PR
@@ -7805,6 +7814,8 @@ axis	Y Axis	Y ekseni
 @msg	`align` must be a string	`align` bir dize olmalıdır
 @msg	`answer` for this {kind} dialog must be one of: {_1}	bu {kind} iletişim kutusu için `answer` şunlardan biri olmalıdır: {_1}
 @msg	`answers` has more than {MAX_ANSWERS} answers	`answers` içinde {MAX_ANSWERS} taneden fazla yanıt var
+@msg	{MAX_WAITING} script palette events already wait; this one was not kept	{MAX_WAITING} betik paleti olayı zaten bekliyor; bu olay tutulmadı
+@msg	The list's items changed before the choice was taken	Seçim alınmadan önce listenin öğeleri değişti
 @msg	`answers` is larger than 1 MiB	`answers` 1 MiB'tan büyük
 @msg	`answers` must be a list of answers	`answers` bir yanıt listesi olmalıdır
 @msg	`artboard` must be the index of an artboard of the document	`artboard`, belgedeki bir çalışma yüzeyinin dizini olmalıdır
@@ -9685,7 +9696,7 @@ axis	Y Axis	Y ekseni
 	Polar Grid Tool Options	Yuvarlak Izgara Aracı Seçenekleri
 	Fill Line	Çizgiyi doldur
 	Pathfinder Options	Yol Bulucu Seçenekleri
-	Divide and Outline Will Remove Unpainted Artwork	Böl ve Taslak boyanmamış çizimi kaldırır
+	Divide and Outline Will Remove Unpainted Artwork	Böl ve Kontur boyanmamış çizimi kaldırır
 @msg	precision must be from 0.001 to 10 pt	precision 0,001 ile 10 pt arasında olmalıdır
 @msg	`pathfinder` must be an object	`pathfinder` bir nesne olmalıdır
 	Add to Brushes	Fırçalara Ekle

@@ -240,8 +240,8 @@ fn tsume_inside_a_tate_chu_yoko_block_keeps_its_cell() {
 
 #[test]
 fn upright_glyphs_on_a_vertical_path_take_the_tsume_of_point_type() {
+    use craft_geom::PathData;
     use vectorcraft_doc::TextKind;
-    use vectorcraft_geom::PathData;
     let point_type = vertical("§§§", style(20.0));
     let mut on_path = point_type.clone();
     on_path.kind =

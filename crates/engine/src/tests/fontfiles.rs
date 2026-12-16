@@ -126,13 +126,82 @@ fn the_fonts_folder_next_to_a_document_in_another_apps_folder_isnt_offered() {
     s.search_rules = Some(Rules { home: Some(home.clone()), ..Rules::default() });
     for (dir, offered) in [("Library/Mail Downloads/pkg", false), ("Documents/pkg", true)] {
         std::fs::create_dir_all(home.join(dir).join("Fonts")).unwrap();
-        let mut doc = vectorcraft_doc::Document::new(100.0, 100.0);
-        doc.title = "doc".into();
-        s.add_document(doc, Some(home.join(dir).join("doc.vectorcraft").to_string_lossy().into_owned()));
-        text(&mut s, 20.0, "No Such Font Family", "Regular");
-        let r = s.execute("text.missingFonts", &json!({})).unwrap();
-        assert_eq!(r.get("fontsNextToDocument").is_some(), offered, "{dir}: {r}");
+        for imported in [false, true] {
+            let mut doc = vectorcraft_doc::Document::new(100.0, 100.0);
+            doc.title = "doc".into();
+            let source = home.join(dir).join("doc.ai").to_string_lossy().into_owned();
+            s.add_document(doc, (!imported).then_some(source.clone()));
+            if imported {
+                s.doc_mut().unwrap().links_from = Some(source);
+            }
+            text(&mut s, 20.0, "No Such Font Family", "Regular");
+            let r = s.execute("text.missingFonts", &json!({})).unwrap();
+            assert_eq!(r.get("fontsNextToDocument").is_some(), offered, "{dir}, imported={imported}: {r}");
+        }
     }
+}
+
+/// A document read from a file of another app (a `.ai`) has no path of its own: the Fonts folder
+/// is looked for beside the file it was read from, as its links are.
+#[test]
+fn the_fonts_folder_next_to_the_file_a_document_was_read_from_is_offered() {
+    let (_dir, root) = folder("read-from");
+    std::fs::create_dir_all(root.join("pkg/Fonts")).unwrap();
+    let mut s = session_for(&root);
+    let mut doc = vectorcraft_doc::Document::new(100.0, 100.0);
+    doc.title = "doc".into();
+    s.add_document(doc, None);
+    s.doc_mut().unwrap().links_from = Some(root.join("pkg/art.ai").to_string_lossy().into_owned());
+    text(&mut s, 20.0, "No Such Font Family", "Regular");
+    let r = s.execute("text.missingFonts", &json!({})).unwrap();
+    assert_eq!(
+        r["fontsNextToDocument"].as_str().map(std::fs::canonicalize).transpose().unwrap(),
+        Some(std::fs::canonicalize(root.join("pkg/Fonts")).unwrap()),
+        "{r}"
+    );
+}
+
+/// A caller confined to some folders is offered the Fonts folder beside the file a document was
+/// read from only when it may read that folder.
+#[test]
+fn the_fonts_folder_beside_the_source_file_is_not_offered_outside_the_read_roots() {
+    let (_dir, root) = folder("read-roots");
+    std::fs::create_dir_all(root.join("pkg/Fonts")).unwrap();
+    std::fs::create_dir_all(root.join("other")).unwrap();
+    let mut s = session_for(&root);
+    let mut doc = vectorcraft_doc::Document::new(100.0, 100.0);
+    doc.title = "doc".into();
+    s.add_document(doc, None);
+    s.doc_mut().unwrap().links_from = Some(root.join("pkg/art.ai").to_string_lossy().into_owned());
+    text(&mut s, 20.0, "No Such Font Family", "Regular");
+    let roots = |folder: &str| crate::file_access::AutomationRoots::new(&[&root.join(folder)], &[]).unwrap().unwrap();
+    let (outside, inside) = (roots("other"), roots("pkg"));
+    let r = crate::file_access::confine(Some(&outside), || s.execute("text.missingFonts", &json!({}))).unwrap();
+    assert!(r.get("fontsNextToDocument").is_none(), "{r}");
+    let r = crate::file_access::confine(Some(&inside), || s.execute("text.missingFonts", &json!({}))).unwrap();
+    assert!(r.get("fontsNextToDocument").is_some(), "{r}");
+}
+
+/// Once saved elsewhere, the document searches beside its own file, not its old import source.
+#[test]
+fn the_saved_document_font_folder_takes_precedence_over_its_import_source() {
+    let (_dir, root) = folder("saved-before-source");
+    std::fs::create_dir_all(root.join("saved/Fonts")).unwrap();
+    std::fs::create_dir_all(root.join("source/Fonts")).unwrap();
+    let mut s = session_for(&root);
+    let doc = vectorcraft_doc::Document::new(100.0, 100.0);
+    s.add_document(doc, Some(root.join("saved/art.vectorcraft").to_string_lossy().into_owned()));
+    s.doc_mut().unwrap().links_from = Some(root.join("source/art.ai").to_string_lossy().into_owned());
+    text(&mut s, 20.0, "No Such Font Family", "Regular");
+    let r = s.execute("text.missingFonts", &json!({})).unwrap();
+    assert_eq!(
+        r["fontsNextToDocument"].as_str().map(std::fs::canonicalize).transpose().unwrap(),
+        Some(std::fs::canonicalize(root.join("saved/Fonts")).unwrap()),
+        "{r}"
+    );
+    std::fs::remove_dir(root.join("saved/Fonts")).unwrap();
+    let r = s.execute("text.missingFonts", &json!({})).unwrap();
+    assert!(r.get("fontsNextToDocument").is_none(), "a saved document must not offer fonts from its old import source: {r}");
 }
 
 /// A document opened by a relative path gives the Fonts folder next to it as an absolute path,
@@ -143,8 +212,8 @@ fn the_fonts_folder_next_to_a_document_is_an_absolute_path() {
     let (_dir, root) = folder("relative");
     std::fs::create_dir_all(root.join("pkg/Fonts")).unwrap();
     let cwd = std::env::current_dir().unwrap();
-    let up = "../".repeat(cwd.components().count().saturating_sub(1));
-    let relative = format!("{up}{}", root.join("pkg/doc.vectorcraft").strip_prefix("/").unwrap().display());
+    let up: PathBuf = cwd.components().skip(1).map(|_| std::path::Component::ParentDir).collect();
+    let relative = up.join(root.join("pkg/doc.vectorcraft").strip_prefix("/").unwrap()).display().to_string();
     assert!(Path::new(&relative).is_relative());
     let mut s = session_for(&root);
     let mut doc = vectorcraft_doc::Document::new(100.0, 100.0);
@@ -417,6 +486,7 @@ fn a_search_skips_font_files_too_large_to_add() {
 /// A suitcase font: a file without an extension or with `.suit`, empty but for the fonts in its
 /// resource fork, which only macOS keeps. A search finds it, and Add Fonts copies it with its fork.
 #[cfg(target_os = "macos")]
+// test-lint: allow never-run macOS only; CI runs tests on Linux and FreeBSD
 #[test]
 fn suitcase_fonts_are_found_and_copied_with_their_fork() {
     use vectorcraft_testkit::fonts::{renamed, suitcase_fork};

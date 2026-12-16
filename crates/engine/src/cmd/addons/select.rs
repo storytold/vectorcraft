@@ -11,9 +11,9 @@ mod tests;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+use craft_geom::{PathData, Point};
 use serde_json::{Value, json};
 use vectorcraft_doc::{AnchorRef, LockedArtboards, Node, NodeId, NodeKind};
-use vectorcraft_geom::{PathData, Point};
 
 use super::super::links::{Status, statuses};
 use super::super::panelcmds::listed_artboards;
@@ -221,22 +221,35 @@ fn segment_ends(path: &PathData, segments: &BTreeSet<AnchorRef>) -> BTreeSet<Anc
     ends
 }
 
-/// The paths inside container `n` with at least one anchor point, depth first, through the groups
-/// and compound paths in it: hidden and locked objects (and what they hold), a Shaper Group's
-/// original shapes, and paths made into guides while `guides_locked`, are left out.
-fn paths_inside<'a>(n: &'a Node, guides_locked: bool, out: &mut Vec<&'a Node>) {
+/// Visits paths with anchors inside `n` in depth-first order until `visit` returns true.
+/// Skips hidden and locked branches, a Shaper Group's original shapes, and locked guide paths.
+fn any_path_inside(n: &Node, guides_locked: bool, visit: &mut impl FnMut(&Node) -> bool) -> bool {
     let originals = usize::from(n.extras().shaper.is_some());
-    for c in n.children().into_iter().flatten().skip(originals) {
-        if !c.visible || c.locked {
-            continue;
-        }
-        match &c.kind {
-            NodeKind::Path { guide: true, .. } if guides_locked => {}
-            NodeKind::Path { path, .. } if path.anchors().next().is_some() => out.push(c),
-            NodeKind::Group { .. } | NodeKind::Compound { .. } => paths_inside(c, guides_locked, out),
-            _ => {}
-        }
-    }
+    n.children().into_iter().flatten().skip(originals).filter(|c| c.visible && !c.locked).any(|c| match &c.kind {
+        NodeKind::Path { path, guide, .. } => !(*guide && guides_locked) && path.anchors().next().is_some() && visit(c),
+        NodeKind::Group { .. } | NodeKind::Compound { .. } => any_path_inside(c, guides_locked, visit),
+        _ => false,
+    })
+}
+
+/// Selected nodes whose ancestry is visible and unlocked, in selection order.
+fn editable_point_selection(st: &DocState) -> impl Iterator<Item = &Node> {
+    st.selection.objects.iter().filter_map(|&id| {
+        let node = st.doc.node(id)?;
+        let ancestors = st.doc.ancestry(id)?;
+        ancestors.iter().all(|&id| st.doc.node(id).is_some_and(|n| n.visible && !n.locked)).then_some(node)
+    })
+}
+
+/// Whether Edit Points Only has a path with anchors to act on in the selection.
+pub fn selection_has_edit_points_target(s: &Session) -> bool {
+    s.active().is_some_and(|st| {
+        editable_point_selection(st).any(|n| match &n.kind {
+            NodeKind::Path { path, .. } => path.anchors().next().is_some(),
+            NodeKind::Group { .. } | NodeKind::Compound { .. } => any_path_inside(n, s.menu.guides_locked, &mut |_| true),
+            _ => false,
+        })
+    })
 }
 
 /// `addon.select.editPointsOnly`: narrow the selection to the anchor points selected in it.
@@ -248,7 +261,7 @@ fn edit_points_only(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let guides_locked = s.menu.guides_locked;
     let st = s.doc()?;
-    let (doc, sel) = (&st.doc, &st.selection);
+    let sel = &st.selection;
     if sel.objects.is_empty() {
         return Err(bad(C, "select anchor points or segments first"));
     }
@@ -256,42 +269,35 @@ fn edit_points_only(s: &mut Session, p: &Value) -> Result<Value> {
     let mut seen = HashSet::new();
     let explicit: HashSet<NodeId> = sel.objects.iter().copied().filter(|id| sel.anchors.contains_key(id)).collect();
     let mut kept: Vec<(NodeId, usize, Option<BTreeSet<AnchorRef>>)> = vec![];
-    for id in &sel.objects {
-        let Some(n) = doc.node(*id) else { continue };
-        if !doc.ancestry(*id).is_some_and(|ancestors| ancestors.iter().all(|id| doc.node(*id).is_some_and(|n| n.visible && !n.locked))) {
-            continue;
-        }
+    for n in editable_point_selection(st) {
+        let id = n.id;
         match &n.kind {
             NodeKind::Path { path, .. } => {
-                let Some(refs) = sel.anchors.get(id) else {
+                let Some(refs) = sel.anchors.get(&id) else {
                     let count = path.anchors().count();
-                    if count > 0 && seen.insert(*id) {
-                        kept.push((*id, count, None));
+                    if count > 0 && seen.insert(id) {
+                        kept.push((id, count, None));
                     }
                     continue;
                 };
                 let mut picked = on_path(path, refs);
-                if let Some(segments) = sel.segments.get(id)
+                if let Some(segments) = sel.segments.get(&id)
                     && !keep_ends
                 {
                     let ends = segment_ends(path, segments);
                     picked.retain(|r| !ends.contains(r));
                 }
-                if !picked.is_empty() && seen.insert(*id) {
-                    kept.push((*id, picked.len(), Some(picked)));
+                if !picked.is_empty() && seen.insert(id) {
+                    kept.push((id, picked.len(), Some(picked)));
                 }
             }
             NodeKind::Group { .. } | NodeKind::Compound { .. } => {
-                let mut inside = vec![];
-                paths_inside(n, guides_locked, &mut inside);
-                for c in inside {
-                    if explicit.contains(&c.id) {
-                        continue;
-                    }
-                    if seen.insert(c.id) {
+                any_path_inside(n, guides_locked, &mut |c| {
+                    if !explicit.contains(&c.id) && seen.insert(c.id) {
                         kept.push((c.id, c.path_data().map_or(0, |path| path.anchors().count()), None));
                     }
-                }
+                    false
+                });
             }
             _ => {}
         }

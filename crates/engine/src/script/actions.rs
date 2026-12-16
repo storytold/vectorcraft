@@ -25,7 +25,8 @@ use std::rc::Rc;
 use serde_json::{Map, Value, json};
 use vectorcraft_js::{Data, HostError, HostMember};
 
-use super::{Host, Link, command, current, refused_to_scripts};
+use super::{Host, Link, command_value, current, refused_to_scripts};
+use crate::cmd::fileio::{KEEP_NEW_ART_PAINTS, RESTORED_SELECTION, save_without_file};
 
 /// The most actions a run's request may carry.
 pub const MAX_ACTIONS: usize = 4096;
@@ -60,6 +61,8 @@ struct Step {
     params: Value,
     bytes: u64,
     artboard: Option<u64>,
+    /// The recorded batch or step forbids file access.
+    no_files: bool,
 }
 
 /// `script.run`'s `actions`: `[{set, name, steps: [{command, params?, step?}]}]`, where `step` is the
@@ -104,14 +107,24 @@ pub fn parse(v: Option<&Value>) -> Result<Vec<Playable>, String> {
                     // The batch's `artboard`, for its steps that act on the active artboard, as
                     // `command.batch` reads it.
                     let artboard = params.get("artboard").and_then(Value::as_u64);
+                    let batch_no_files = no_files(params.get("fileAccess"), params.get("requireSavePath"), params.get("standalonePaints"), &at)?;
                     for (k, c) in inner.iter().enumerate() {
                         let at = format!("{at}.params.commands[{k}]");
                         let Value::Object(c) = c else { return Err(format!("{at} must be an object")) };
-                        let (id, params) = command_of(c, &at)?;
+                        let (id, mut params) = command_of(c, &at)?;
                         if id == "command.batch" {
                             return Err(format!("{at} is a command.batch inside a command.batch"));
                         }
-                        steps.push(step(format!("{place}.{}", k + 1), id, params, artboard));
+                        // The script runs each recorded batch step as its own command.
+                        for key in [RESTORED_SELECTION, KEEP_NEW_ART_PAINTS] {
+                            if c.get(key) == Some(&Value::Bool(true)) {
+                                params[key] = Value::Bool(true);
+                            }
+                        }
+                        let mut held = step(format!("{place}.{}", k + 1), id, params, artboard);
+                        let step_no_files = no_files(c.get("fileAccess"), c.get("requireSavePath"), c.get("standalonePaints"), &at)?;
+                        held.no_files = batch_no_files || step_no_files;
+                        steps.push(held);
                     }
                 }
                 _ if id == "command.batch" => return Err(format!("{at}.params.commands must be a list")),
@@ -171,9 +184,23 @@ fn command_of(o: &Map<String, Value>, at: &str) -> Result<(String, Value), Strin
     Ok((id, params))
 }
 
+/// A recorded batch's file restriction also applies when a script plays its steps.
+fn no_files(value: Option<&Value>, save_path: Option<&Value>, standalone_paints: Option<&Value>, at: &str) -> Result<bool, String> {
+    for (key, value) in [("requireSavePath", save_path), ("standalonePaints", standalone_paints)] {
+        if value.is_some_and(|v| !v.is_boolean()) {
+            return Err(format!("{at}.{key} must be true or false"));
+        }
+    }
+    match value {
+        None | Some(Value::Null | Value::Bool(true)) => Ok(false),
+        Some(Value::Bool(false)) => Ok(true),
+        Some(_) => Err(format!("{at}.fileAccess must be true or false")),
+    }
+}
+
 fn step(place: String, id: String, params: Value, artboard: Option<u64>) -> Step {
     let bytes = serde_json::to_vec(&params).map_or(0, |b| b.len() as u64);
-    Step { place, id, params, bytes, artboard }
+    Step { place, id, params, bytes, artboard, no_files: false }
 }
 
 /// `text` as an error shows it: at most 80 characters, with … after a cut, and control characters
@@ -222,13 +249,18 @@ fn do_script(h: &Host, a: &[Data]) -> std::result::Result<Data, HostError> {
     if !matches!(arg(a, 3), Data::Undefined | Data::Bool(_)) {
         return Err(HostError::Type("doScript's dialogs must be true or false".into()));
     }
-    let found: Vec<&Playable> = h.actions.iter().filter(|p| p.set == *set && p.name == *action).take(2).collect();
+    // A palette's handler that a palette's `update()` runs plays the actions of the run that showed
+    // the palette, as the handler's own run would.
+    let handler = h.palette_actions.borrow();
+    let actions = handler.as_deref().unwrap_or(&h.actions);
+    let found: Vec<&Playable> = actions.iter().filter(|p| p.set == *set && p.name == *action).take(2).collect();
     let p = match found.as_slice() {
-        [p] => *p,
-        [] if !h.actions.iter().any(|p| p.set == *set) => return Err(HostError::Error(format!("there is no action set “{}”", shown(set)))),
+        [p] => (*p).clone(),
+        [] if !actions.iter().any(|p| p.set == *set) => return Err(HostError::Error(format!("there is no action set “{}”", shown(set)))),
         [] => return Err(HostError::Error(format!("the set “{}” has no action “{}”", shown(set), shown(action)))),
         _ => return Err(HostError::Error(format!("the set “{}” has more than one action “{}”", shown(set), shown(action)))),
     };
+    drop(handler);
     if p.steps.is_empty() {
         return Err(HostError::Error(format!("the action “{}” has no included steps", shown(&p.name))));
     }
@@ -253,11 +285,31 @@ fn do_script(h: &Host, a: &[Data]) -> std::result::Result<Data, HostError> {
         h.charge_call(16 + s.id.len() as u64 + s.bytes)?;
         // Saved steps run as they run in the Actions panel: keys their commands no longer read are
         // passed over.
-        let start = Start { active: &h.active_artboards, picks: h.artboard_picks.as_ref(), batch: s.artboard };
+        // A document whose active artboard the script chose, or whose artboards the script added or
+        // removed, uses its active artboard by id, not the index the run started with, nor the
+        // Artboard tool's selection from the start of the run.
+        let chosen = h.session.borrow().active().and_then(|st| {
+            h.dom.chosen_artboards.borrow().iter().find(|(uid, reverts)| *uid == st.uid && *reverts == st.reverts)?;
+            Some((st.uid, super::dom::active_artboard(st)))
+        });
+        let active = match &chosen {
+            Some(chosen) => std::slice::from_ref(chosen),
+            None => h.active_artboards.as_slice(),
+        };
+        let picks = h.artboard_picks.as_ref().filter(|(uid, _)| !chosen.as_ref().is_some_and(|(c, _)| c == uid));
+        let start = Start { active, picks, batch: s.artboard };
         let params = on_active_artboard(&h.session.borrow(), &start, &s.id, &s.params);
         let outer = h.session.borrow_mut().set_replaying(true);
-        let r = command(h, &s.id, &params);
+        // A save step that writes no file fails, as when the panel plays the action.
+        let roots = s.no_files.then(crate::file_access::AutomationRoots::none);
+        let r = crate::file_access::confine(roots.as_ref(), || command_value(h, &s.id, &params)).and_then(|(_, reply)| {
+            match save_without_file(&s.id, &reply) {
+                Some(reason) => Err(HostError::Error(reason.to_string())),
+                None => Ok(()),
+            }
+        });
         h.session.borrow_mut().set_replaying(outer);
+        super::dom::forget_removed(h)?;
         if let Err(e) = r {
             let named = |m: String| format!("action step {} of “{}” (`{}`) failed: {m}", s.place, shown(&p.name), shown(&s.id));
             return Err(match e {

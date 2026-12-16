@@ -887,6 +887,7 @@ mod tests {
             let r = toggle_ref(tag);
             assert!(rows.iter().any(|row| matches!(row, PanelRow::Submenu(_, sub) if has_row(sub, &r))), "the submenu has a row for {tag}");
         }
+        // Only an installed face without bundled fonts can offer no set; the rows above are checked.
         let Some((first, flag, _)) = sets.first() else { return };
         let (label, tag) = (set_label(first), flag.tag().unwrap());
         set(&mut app, OtFeatures { small_caps: true, ..Default::default() });
@@ -972,7 +973,9 @@ mod tests {
             assert_eq!(state_of(&app, &toggle_ref(tag)), Some(toggled(label, false)), "{label}");
             run(&mut app, TOGGLE, &json!({"tag": tag})).unwrap().unwrap();
             let runs = run_features(&mut app, &id, 8);
-            assert!(runs.iter().all(|(_, f)| f.as_array().is_some_and(|f| f.iter().any(|x| x == tag))), "{label}: {runs:?}");
+            let tagged: String =
+                runs.iter().filter(|(_, f)| f.as_array().is_some_and(|f| f.iter().any(|x| x == tag))).map(|(t, _)| t.as_str()).collect();
+            assert_eq!(tagged, "かなAB", "{label}: {runs:?}");
         }
     }
 
@@ -1023,6 +1026,11 @@ mod tests {
         }
     }
 
+    /// The characters of `runs` ([`metrics_runs`]) whose Proportional Metrics and features `keep` accepts.
+    fn text_where(runs: &[(String, bool, Vec<String>)], keep: impl Fn(bool, &[String]) -> bool) -> String {
+        runs.iter().filter(|(_, on, f)| keep(*on, f)).map(|(t, _, _)| t.as_str()).collect()
+    }
+
     /// Where the panel menu's top-level rows list the command `r`.
     fn row_index(rows: &[PanelRow], r: &CommandRef) -> Option<usize> {
         rows.iter().position(|row| matches!(row, PanelRow::Command(c) if c == r))
@@ -1068,13 +1076,14 @@ mod tests {
         assert_eq!(run(&mut app, METRICS, &json!({})), Some(Ok(json!({"on": true}))));
         assert_eq!(undo_steps(&app), undo + 1);
         let runs = metrics_runs(&app, &id);
-        assert!(runs.iter().all(|(_, on, _)| *on), "{runs:?}");
-        assert_eq!(runs.iter().map(|(t, _, f)| (t.as_str(), f.clone())).collect::<Vec<_>>(), [("か", vec!["smcp".to_string()]), ("なAB", vec![])]);
+        assert_eq!(runs, [("か".to_string(), true, vec!["smcp".to_string()]), ("なAB".to_string(), true, vec![])]);
         assert_eq!(state_of(&app, &metrics), Some(toggled("Proportional Metrics", true)));
         assert_eq!(run(&mut app, METRICS, &json!({})), Some(Ok(json!({"on": false}))));
         assert_eq!(undo_steps(&app), undo + 2);
         let runs = metrics_runs(&app, &id);
-        assert!(runs.iter().all(|(_, on, f)| !*on && (f.is_empty() || *f == ["smcp"])), "{runs:?}");
+        assert_eq!(text_where(&runs, |on, _| on), "", "{runs:?}");
+        assert_eq!(text_where(&runs, |_, f| f == ["smcp"]), "か", "each run keeps its features: {runs:?}");
+        assert_eq!(text_where(&runs, |_, f| f.is_empty()), "なAB", "{runs:?}");
     }
 
     /// With the Selection tool, Proportional Metrics turns on for the whole selected object. At a
@@ -1089,7 +1098,7 @@ mod tests {
         let id = app.session.execute("text.create", &json!({"x": 10, "y": 40, "text": "かなAB"})).unwrap()["id"].clone();
         app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
         run(&mut app, METRICS, &json!({})).unwrap().unwrap();
-        assert!(metrics_runs(&app, &id).iter().all(|(_, on, _)| *on), "{:?}", metrics_runs(&app, &id));
+        assert_eq!(text_where(&metrics_runs(&app, &id), |on, _| on), "かなAB");
 
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
         app.session.prefs.show_east_asian_options = true;
@@ -1104,7 +1113,7 @@ mod tests {
         assert_eq!(state_of(&app, &CommandRef::new(METRICS)), Some(toggled("Proportional Metrics", false)));
         run(&mut app, METRICS, &json!({})).unwrap().unwrap();
         let runs = metrics_runs(&app, &id);
-        assert!(runs.iter().all(|(_, on, _)| *on), "{runs:?}");
+        assert_eq!(text_where(&runs, |on, _| on), "かなAB", "{runs:?}");
     }
 
     /// With Real-time Drawing off, Proportional Metrics and H or V Style decide from the text with

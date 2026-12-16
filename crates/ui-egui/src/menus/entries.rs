@@ -1,7 +1,7 @@
 use craft::keymap::{Chord, CommandRef};
 
 use super::context::context_items;
-use super::labels::{display_label, dynamic_label, effect_item_label, item_shortcut_in, spelling_item_label, unlock_item_label};
+use super::labels::{display_label, dynamic_label, effect_item_label, item_shortcut_in, lists_plugin, spelling_item_label, unlock_item_label};
 use super::slots::{recent_readable, recent_slot};
 use super::state::{command_shortcuts, shown_state};
 use super::tree::{Listed, menu_tree_named};
@@ -14,6 +14,8 @@ pub fn shown_label(app: &VectorcraftApp, id: &str, p: &Value, label: &str) -> St
     effect_item_label(id, p, crate::i18n::current())
         .or_else(|| unlock_item_label(app, id, p, crate::i18n::current()))
         .or_else(|| spelling_item_label(id, p))
+        // An installed plug-in's panel listed by its own name keeps it, whatever it says.
+        .or_else(|| lists_plugin(id, p).then(|| label.to_string()))
         .unwrap_or_else(|| display_label(app, id, label))
 }
 
@@ -76,7 +78,7 @@ const MENU_ONLY_COMMANDS: [&str; 5] = ["imageTrace.make", "imageTrace.makeAndExp
 /// action ([`plays_in_app`]): Outline, Pixel Preview, Trim View, Presentation Mode and Screen Mode,
 /// the zoom, fit and rotate view items, and the items that show or hide or turn snapping on or off.
 /// The saved-view slots are not among them.
-const UI_STEP_COMMANDS: [&str; 30] = [
+const UI_STEP_COMMANDS: [&str; 31] = [
     "view.outline",
     "view.pixelPreview",
     "view.trimView",
@@ -100,6 +102,7 @@ const UI_STEP_COMMANDS: [&str; 30] = [
     "view.gradientAnnotator",
     "view.cornerWidget",
     "view.livePaintGaps",
+    "view.curvatureComb",
     "view.guides",
     "view.smartGuides",
     "view.grid",
@@ -141,17 +144,26 @@ pub fn insertable(title: &str, label: &str, id: &str, p: &Value) -> bool {
 
 /// Every menu item that can be a step of an action ([`insertable`]), in menu order. An item that
 /// shows in two places is listed in both. `english_names` and `listed` are as [`menu_tree_named`]
-/// takes them.
+/// takes them. Collect for Export inserts `assets.add` with the item's params; ordinary clicks
+/// use `ui.collectForExport` to also reveal the Asset Export panel.
 pub fn insertable_items(english_names: bool, listed: &Listed) -> Vec<InsertableItem> {
     fn walk(title: &'static str, path: &mut Vec<String>, nodes: &[Node], out: &mut Vec<InsertableItem>) {
         for node in nodes {
             match node {
-                Node::Item(it) if insertable(title, &it.label, &it.command.id, &it.command.params) => out.push(InsertableItem {
-                    path: path.clone(),
-                    label: it.label.clone(),
-                    command: it.command.id.clone(),
-                    params: if it.command.params.is_null() { serde_json::json!({}) } else { it.command.params.clone() },
-                }),
+                Node::Item(it) => {
+                    let id = match it.command.id.as_str() {
+                        "ui.collectForExport" => "assets.add",
+                        id => id,
+                    };
+                    if insertable(title, &it.label, id, &it.command.params) {
+                        out.push(InsertableItem {
+                            path: path.clone(),
+                            label: it.label.clone(),
+                            command: id.to_string(),
+                            params: if it.command.params.is_null() { serde_json::json!({}) } else { it.command.params.clone() },
+                        });
+                    }
+                }
                 // A submenu with a role is a piece of the Mac application menu, not a menu of the tree.
                 Node::Submenu { label, children, role: None, .. } => {
                     path.push(label.clone());

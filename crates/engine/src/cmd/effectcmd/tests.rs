@@ -15,6 +15,112 @@ fn node(s: &Session, id: NodeId) -> vectorcraft_doc::Node {
     s.doc().unwrap().doc.node(id).cloned().unwrap()
 }
 
+/// A path whose stroke names a brush the document lacks, so Expand Appearance outlines it, and is
+/// too complex to outline.
+pub(crate) fn path_with_a_missing_brush() -> (Session, NodeId) {
+    let (mut s, id) = crate::tests_outlinestroke::filled_path_with_complex_stroke();
+    s.edit("Set the missing brush", |d, _| {
+        d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().brush = Some("Missing brush".into());
+        Ok(())
+    })
+    .unwrap();
+    (s, id)
+}
+
+#[test]
+fn expand_appearance_reports_a_stroke_too_complex_to_outline() {
+    let (mut s, id) = path_with_a_missing_brush();
+    let before = s.doc().unwrap().doc.clone();
+
+    let error = s.execute("effect.expandAppearance", &json!({"ids": [id.0]})).unwrap_err();
+
+    assert_eq!(error.to_string(), "Expand Appearance: the stroke is too complex to outline");
+    assert_eq!(s.doc().unwrap().doc, before);
+}
+
+#[test]
+fn expand_appearance_leaves_crop_marks_when_the_stroke_cannot_be_outlined() {
+    let (mut s, id) = path_with_a_missing_brush();
+    s.execute("effect.apply", &json!({"ids": [id.0], "effect": "cropMarks", "params": {}})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+
+    let error = s.execute("effect.expandAppearance", &json!({"ids": [id.0]})).unwrap_err();
+
+    assert_eq!(error.to_string(), "Expand Appearance: the stroke is too complex to outline");
+    assert_eq!(s.doc().unwrap().doc, before);
+}
+
+#[test]
+fn expand_appearance_warns_when_a_stroke_fails_and_another_object_expands() {
+    let (mut s, id) = path_with_a_missing_brush();
+    let rect = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    s.execute("effect.apply", &json!({"ids": [rect], "effect": "path.offsetPath", "params": {"offset": 10}, "item": null})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0, rect]})).unwrap();
+    let path_before = node(&s, id);
+    let rect_before = node(&s, NodeId(rect));
+    assert!(!rect_before.appearance.effects.is_empty());
+
+    let out = s.execute("effect.expandAppearance", &json!({})).unwrap();
+
+    assert_eq!(out["warning"], json!("Expand Appearance left some objects as they were because a stroke is too complex to outline"));
+    assert_eq!(out["ids"], json!([rect]));
+    assert_eq!(node(&s, id), path_before);
+    assert_ne!(node(&s, NodeId(rect)), rect_before);
+    assert!(node(&s, NodeId(rect)).appearance.effects.is_empty());
+}
+
+/// Expand with Stroke off fails with Expand Appearance's reason when that step is all there is to do.
+#[test]
+fn expand_with_stroke_off_reports_a_stroke_too_complex_to_outline() {
+    let (mut s, id) = path_with_a_missing_brush();
+    s.execute("effect.apply", &json!({"ids": [id.0], "effect": "cropMarks", "params": {}})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+
+    let error = s.execute("object.expand", &json!({"stroke": false})).unwrap_err();
+
+    assert_eq!(error.to_string(), "Expand Appearance: the stroke is too complex to outline");
+    assert_eq!(s.doc().unwrap().doc, before);
+}
+
+#[test]
+fn expand_with_stroke_off_forwards_the_appearance_warning() {
+    let (mut s, id) = path_with_a_missing_brush();
+    let rect = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    s.execute("effect.apply", &json!({"ids": [rect], "effect": "path.offsetPath", "params": {"offset": 10}, "item": null})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0, rect]})).unwrap();
+    let path_before = node(&s, id);
+
+    let out = s.execute("object.expand", &json!({"stroke": false})).unwrap();
+
+    assert_eq!(out["warning"], json!(super::STROKES_LEFT));
+    assert_eq!(node(&s, id), path_before);
+    assert!(node(&s, NodeId(rect)).appearance.effects.is_empty());
+}
+
+/// Expand warns about the object it left as it is when only a step after Expand Appearance, here
+/// the live rectangle becoming a path, changes something.
+#[test]
+fn expand_with_stroke_off_warns_when_only_a_later_step_changes_art() {
+    let (mut s, id) = path_with_a_missing_brush();
+    s.execute("effect.apply", &json!({"ids": [id.0], "effect": "cropMarks", "params": {}})).unwrap();
+    let rect = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    s.edit("Give the rectangle a basic appearance", |d, _| {
+        d.node_mut(NodeId(rect)).unwrap().appearance = Default::default();
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [id.0, rect]})).unwrap();
+    let path_before = node(&s, id);
+    assert!(matches!(node(&s, NodeId(rect)).kind, NodeKind::Path { live: Some(_), .. }));
+
+    let out = s.execute("object.expand", &json!({"stroke": false})).unwrap();
+
+    assert_eq!(out["warning"], json!(super::STROKES_LEFT));
+    assert_eq!(node(&s, id), path_before);
+    assert!(matches!(node(&s, NodeId(rect)).kind, NodeKind::Path { live: None, .. }));
+}
+
 #[test]
 fn revolve_commands_keep_profile_live_edit_options_expand_and_undo() {
     let mut s = Session::new();
@@ -176,13 +282,13 @@ fn extrude_is_refused_when_its_solids_together_are_too_complex() {
     use vectorcraft_doc::color::{Color, Paint};
     use vectorcraft_doc::{Appearance, AppearanceItem};
     let (mut s, id) = session_with_rect();
-    let points: Vec<vectorcraft_geom::Point> = (0..16_384)
+    let points: Vec<craft_geom::Point> = (0..16_384)
         .map(|k| {
             let (sin, cos) = (k as f64 * std::f64::consts::TAU / 16_384.0).sin_cos();
-            vectorcraft_geom::Point::new(20_000.0 + 10_000.0 * cos, 20_000.0 + 10_000.0 * sin)
+            craft_geom::Point::new(20_000.0 + 10_000.0 * cos, 20_000.0 + 10_000.0 * sin)
         })
         .collect();
-    let polygon = vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&points, true));
+    let polygon = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, true));
     let painted = |strokes: usize| {
         let mut items = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).items;
         let stroke = AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::WHITE), 20.0));
@@ -230,7 +336,7 @@ fn group_with_an_image() -> (Session, NodeId, NodeId) {
                 key: "k".into(),
                 width: 4,
                 height: 4,
-                xf: vectorcraft_geom::Affine::translate((250.0, 250.0)),
+                xf: craft_geom::Affine::translate((250.0, 250.0)),
                 link: None,
                 placement: Default::default(),
                 pixels: None,
@@ -665,8 +771,8 @@ fn warp_options_non_warp_target_rejection_is_atomic() {
 }
 
 /// `effect.setParams` refuses a `visible` that is not true or false, when called and when a step
-/// plays, and the effect, the document and the undo history stay as they were. `null` leaves the
-/// visibility as it is.
+/// plays, and the effect, the document and the undo history stay as they were. `null` is refused
+/// too when called; a step recorded with it leaves the visibility as it is.
 #[test]
 fn set_params_refuses_a_visible_that_is_not_true_or_false() {
     let (mut s, id) = session_with_rect();
@@ -686,7 +792,11 @@ fn set_params_refuses_a_visible_that_is_not_true_or_false() {
             assert!(!state.is_dirty());
         }
     }
-    s.execute("effect.setParams", &json!({"index": 0, "item": null, "visible": null, "params": {"size": 9}})).unwrap();
+    let null = json!({"index": 0, "item": null, "visible": null, "params": {"size": 9}});
+    let err = s.execute("effect.setParams", &null).unwrap_err().to_string();
+    assert!(err.contains("`visible` must be true or false"), "{err}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    s.replay("effect.setParams", &null).unwrap();
     let n = node(&s, id);
     assert!(n.appearance.effects[0].visible);
     assert_eq!(n.appearance.effects[0].params["size"], 9);
@@ -792,14 +902,14 @@ fn pathfinder_effect_on_a_group_with_type_cuts_the_glyphs_out() {
     let glyphs = effects::outline_text(&node(&s, t)).unwrap();
     let b = glyphs.geometric_bounds().unwrap();
     assert!(b.x0 > 105.0 && b.y0 > 105.0 && b.x1 < 195.0 && b.y1 < 195.0, "the type lies inside the square: {b:?}");
-    let area = |n: &vectorcraft_doc::Node| effects::member_shapes(None, n).iter().map(|(p, r)| vectorcraft_pathops::area(p, *r)).sum::<f64>();
+    let area = |n: &vectorcraft_doc::Node| effects::member_shapes(None, n).iter().map(|(p, r)| craft_pathops::area(p, *r)).sum::<f64>();
     let glyph_area = area(&glyphs);
     s.execute("select.set", &json!({"ids": [a.0, t.0]})).unwrap();
     let g = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
     s.execute("effect.apply", &json!({"effect": "pathfinder.subtract"})).unwrap();
     // Live: the renderer leaves the glyph's place in the square empty.
     let doc = s.doc().unwrap().doc.clone();
-    let img = vectorcraft_render::Renderer::new().render(&doc, 400, 400, vectorcraft_geom::Affine::IDENTITY, &Default::default());
+    let img = vectorcraft_render::Renderer::new().render(&doc, 400, 400, craft_geom::Affine::IDENTITY, &Default::default());
     let empty = (105..195).flat_map(|y| (105..195).map(move |x| (x, y))).filter(|&(x, y)| img.pixel(x, y)[3] == 0).count();
     assert!(empty as f64 > glyph_area / 2.0, "{empty} empty pixels for a glyph area of {glyph_area}");
     // Expanded: the group holds the square minus the glyph.
@@ -818,7 +928,7 @@ fn pathfinder_effect_on_a_group_renders_live_and_expands() {
     s.execute("effect.apply", &json!({"effect": "pathfinder.subtract"})).unwrap();
     // Live: the renderer shows only the back square minus the front one.
     let doc = s.doc().unwrap().doc.clone();
-    let img = vectorcraft_render::Renderer::new().render(&doc, 400, 400, vectorcraft_geom::Affine::IDENTITY, &Default::default());
+    let img = vectorcraft_render::Renderer::new().render(&doc, 400, 400, craft_geom::Affine::IDENTITY, &Default::default());
     assert!(img.pixel(125, 150)[3] > 0);
     assert_eq!(img.pixel(200, 150)[3], 0);
     s.execute("effect.expandAppearance", &json!({})).unwrap();
@@ -1028,7 +1138,7 @@ fn a_soft_3d_shadow_is_drawn_measured_exported_and_expanded_blurred() {
         s.execute("effect.setParams", &json!({"ids": [id.0], "index": 0, "item": null, "params": params})).unwrap();
     };
     let draw = |s: &Session| {
-        vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 400, 400, vectorcraft_geom::Affine::IDENTITY, &Default::default()).pixels
+        vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 400, 400, craft_geom::Affine::IDENTITY, &Default::default()).pixels
     };
     let bounds = |s: &Session| {
         let doc = &s.doc().unwrap().doc;
@@ -1066,7 +1176,7 @@ fn a_soft_3d_shadow_is_drawn_measured_exported_and_expanded_blurred() {
 fn radial_blur_center_is_stored_drawn_and_checked() {
     let (mut s, id) = session_with_rect();
     let draw = |s: &Session| {
-        vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 300, 300, vectorcraft_geom::Affine::IDENTITY, &Default::default()).pixels
+        vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 300, 300, craft_geom::Affine::IDENTITY, &Default::default()).pixels
     };
     s.execute("effect.apply", &json!({"effect": "blur.radial", "params": {"amount": 40}})).unwrap();
     assert_eq!(node(&s, id).appearance.effects[0].params["centerX"], json!(0.5), "the default center is stored");
@@ -1117,7 +1227,7 @@ fn radial_blur_center_stays_in_the_object_when_the_stack_splits() {
         for (effect, params) in stack {
             s.execute("effect.apply", &json!({"effect": effect, "params": params})).unwrap();
         }
-        vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 300, 300, vectorcraft_geom::Affine::IDENTITY, &Default::default()).pixels
+        vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 300, 300, craft_geom::Affine::IDENTITY, &Default::default()).pixels
     };
     let (plain, split) = (draw(false), draw(true));
     let alpha = |px: &[u8]| px.iter().skip(3).step_by(4).map(|a| u64::from(*a)).sum::<u64>();
@@ -1137,18 +1247,98 @@ fn an_image_past_the_pixels_left_stays_unmade() {
     let pixels = super::rasterfx::raster_pixels(&d, &n, false, true);
     assert!(pixels > 10_000, "a 100 pt square at 72 ppi: {pixels}");
 
-    let mut budget = super::RasterBudget { images: 10, pixels: pixels - 1, left: 0 };
-    assert!(super::raster_image(&mut d, &n, &mut budget).is_err());
+    let mut budget = super::RasterBudget { images: 10, pixels: pixels - 1, ..super::RasterBudget::new() };
+    let rows = n.appearance.items.len();
+    assert!(super::raster_image(&mut d, &n, rows, &mut budget).is_err());
     assert_eq!((budget.images, budget.pixels, budget.left), (10, pixels - 1, 1), "nothing is taken");
 
-    let mut budget = super::RasterBudget { images: 10, pixels, left: 0 };
-    let (image, _) = super::raster_image(&mut d, &n, &mut budget).unwrap().expect("the image is made");
+    let mut budget = super::RasterBudget { images: 10, pixels, ..super::RasterBudget::new() };
+    let (image, _) = super::raster_image(&mut d, &n, rows, &mut budget).unwrap().expect("the image is made");
     let NodeKind::Image(img) = &image.kind else { panic!("not an image") };
     assert_eq!(u64::from(img.width) * u64::from(img.height), pixels, "the charge is the image's size");
     assert_eq!((budget.images, budget.pixels, budget.left), (9, 0, 0));
 
-    let mut budget = super::RasterBudget { images: 0, pixels, left: 0 };
-    assert!(super::raster_image(&mut d, &n, &mut budget).is_err(), "no image is left");
+    let mut budget = super::RasterBudget { images: 0, pixels, ..super::RasterBudget::new() };
+    assert!(super::raster_image(&mut d, &n, rows, &mut budget).is_err(), "no image is left");
+}
+
+/// An object whose upper fill casts a shadow on the fill under it stays as it is when the raster
+/// budget has no image left for that shadow: the document holds no image its expansion made, the
+/// budget gets its charge back, and one object is counted.
+#[test]
+fn an_upper_fills_shadow_past_the_budget_leaves_the_object() {
+    let (mut s, id) = session_with_rect();
+    let shadow = json!({"x": 5, "y": 5, "blur": 2});
+    s.execute("appearance.addFill", &json!({"ids": [id.0]})).unwrap();
+    let top = s.doc().unwrap().doc.node(id).unwrap().appearance.items.len() - 1;
+    for item in [json!(top), json!(null)] {
+        s.execute("effect.apply", &json!({"ids": [id.0], "effect": "stylize.dropShadow", "params": shadow, "item": item})).unwrap();
+    }
+    let mut d = s.doc().unwrap().doc.as_ref().clone();
+    let n = d.node(id).cloned().unwrap();
+    let images = d.images.len();
+    let mut budget = super::RasterBudget { images: 1, pixels: super::MAX_RASTER_PIXELS, ..super::RasterBudget::new() };
+    let mut out = vec![];
+    assert!(super::expanded_node(&mut d, n.clone(), &[], &[], &mut out, &mut budget).is_none());
+    assert_eq!((budget.images, budget.pixels, budget.left), (1, super::MAX_RASTER_PIXELS, 1));
+    assert_eq!(d.images.len(), images);
+    assert!(out.is_empty());
+
+    let mut budget = super::RasterBudget { images: 2, pixels: super::MAX_RASTER_PIXELS, ..super::RasterBudget::new() };
+    let m = super::expanded_node(&mut d, n, &[], &[], &mut out, &mut budget).expect("the object expands");
+    assert_eq!((budget.images, budget.left, d.images.len()), (0, 0, images + 2));
+    assert!(super::rasterfx::raster_fx(&m).is_empty());
+    assert_eq!(out, [(id, 0)]);
+}
+
+/// A group whose fill casts a shadow on its members stays as it is when the raster budget has no
+/// image left for that shadow, and the members' own expansions keep their budget.
+#[test]
+fn a_group_fills_shadow_past_the_budget_leaves_the_group() {
+    let (mut s, id) = session_with_rect();
+    let g = NodeId(s.execute("object.group", &json!({"ids": [id.0]})).unwrap()["id"].as_u64().unwrap());
+    s.execute("appearance.addFill", &json!({"ids": [g.0]})).unwrap();
+    s.execute("effect.apply", &json!({"ids": [g.0], "effect": "stylize.dropShadow", "params": {"x": 5, "y": 5}, "item": 0})).unwrap();
+    let mut d = s.doc().unwrap().doc.as_ref().clone();
+    let n = d.node(g).cloned().unwrap();
+    assert!(!super::rasterfx::raster_fx(&n).is_empty(), "the group's fill has the shadow");
+    let images = d.images.len();
+    let mut out = vec![];
+    let mut budget = super::RasterBudget { images: 0, pixels: super::MAX_RASTER_PIXELS, ..super::RasterBudget::new() };
+    assert!(super::expanded_node(&mut d, n.clone(), &[], &[], &mut out, &mut budget).is_none());
+    assert_eq!((budget.images, budget.left, d.images.len(), out.len()), (0, 1, images, 0));
+
+    let mut budget = super::RasterBudget { images: 1, pixels: super::MAX_RASTER_PIXELS, ..super::RasterBudget::new() };
+    assert!(super::expanded_node(&mut d, n, &[], &[], &mut out, &mut budget).is_some());
+    assert_eq!((budget.images, budget.left, d.images.len()), (0, 0, images + 1));
+    assert_eq!(out, [(g, 0)]);
+}
+
+/// An object whose images keep its spot inks takes every image and its pixels from the raster
+/// budget: the process colors', each ink's and the opacity mask's, or only the ink's of art in one
+/// solid ink.
+#[test]
+fn the_images_of_spot_inks_count_toward_the_raster_budget() {
+    let (mut s, id) = session_with_rect();
+    s.execute("swatch.new", &json!({"name": "Ink", "color": "#cc0066", "spot": true})).unwrap();
+    s.execute("effect.apply", &json!({"ids": [id.0], "effect": "blur.gaussian", "params": {"radius": 3}})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true, "ids": [id.0]})).unwrap();
+    for (tint, made) in [(40, 3), (100, 1)] {
+        s.execute("paint.setFill", &json!({"swatch": "Ink", "tint": tint, "ids": [id.0]})).unwrap();
+        let mut d = s.doc().unwrap().doc.as_ref().clone();
+        let n = d.node(id).cloned().unwrap();
+        let pixels = super::rasterfx::raster_pixels(&d, &n, false, true);
+
+        let mut budget = super::RasterBudget { images: 2, pixels: pixels * 10, ..super::RasterBudget::new() };
+        assert!(super::raster_image(&mut d, &n, n.appearance.items.len(), &mut budget).is_err(), "{tint}%: three images may be needed");
+        let mut budget = super::RasterBudget { images: 10, pixels: pixels * 3 - 1, ..super::RasterBudget::new() };
+        assert!(super::raster_image(&mut d, &n, n.appearance.items.len(), &mut budget).is_err(), "{tint}%: and their pixels");
+
+        let mut budget = super::RasterBudget { images: 10, pixels: pixels * 10, ..super::RasterBudget::new() };
+        let before = d.images.len();
+        assert!(super::raster_image(&mut d, &n, n.appearance.items.len(), &mut budget).unwrap().is_some());
+        assert_eq!((d.images.len() - before, budget.images, budget.pixels), (made, 10 - made as u32, pixels * (10 - made as u64)), "{tint}%");
+    }
 }
 
 /// A group whose Transform effect's copies each carry the drop shadow listed before it, with a
@@ -1170,7 +1360,7 @@ fn copies_the_raster_budget_leaves_keep_their_random_moves() {
     s.execute("effect.apply", &json!({"ids": [g.0], "effect": "stylize.dropShadow", "params": shadow})).unwrap();
     s.execute("effect.apply", &json!({"ids": [g.0], "effect": "distort.transform", "params": {"moveV": 150, "copies": 1}})).unwrap();
     let draw = |d: &vectorcraft_doc::Document| {
-        vectorcraft_render::Renderer::new().render(d, 400, 400, vectorcraft_geom::Affine::IDENTITY, &Default::default()).pixels
+        vectorcraft_render::Renderer::new().render(d, 400, 400, craft_geom::Affine::IDENTITY, &Default::default()).pixels
     };
     for images in [0, 1] {
         let mut d = s.doc().unwrap().doc.as_ref().clone();
@@ -1178,7 +1368,7 @@ fn copies_the_raster_budget_leaves_keep_their_random_moves() {
         assert!(effects::outer_effects(&before).len() < before.appearance.effects.len(), "each copy carries the shadow");
         let (drawn, keys) = (draw(&d), d.images.keys().cloned().collect::<Vec<_>>());
 
-        let mut budget = super::RasterBudget { images, pixels: u64::MAX, left: 0 };
+        let mut budget = super::RasterBudget { images, pixels: u64::MAX, ..super::RasterBudget::new() };
         let mut out = vec![];
         super::expand_node(&mut d, g, &[], &mut out, &mut budget);
         assert!(budget.left > 0, "{images}: a copy's shadow is left");
@@ -1210,7 +1400,7 @@ fn a_member_the_raster_budget_leaves_keeps_its_random_move() {
     let g = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
     s.execute("effect.apply", &json!({"ids": [g.0], "effect": "distort.transform", "params": {"moveV": 150, "copies": 1}})).unwrap();
     let draw = |d: &vectorcraft_doc::Document| {
-        vectorcraft_render::Renderer::new().render(d, 400, 400, vectorcraft_geom::Affine::IDENTITY, &Default::default()).pixels
+        vectorcraft_render::Renderer::new().render(d, 400, 400, craft_geom::Affine::IDENTITY, &Default::default()).pixels
     };
     for images in [0, 1, 1_024] {
         let mut d = s.doc().unwrap().doc.as_ref().clone();
@@ -1222,7 +1412,7 @@ fn a_member_the_raster_budget_leaves_keeps_its_random_move() {
         assert!(instances >= 2, "{images}: each copy's instance has the id and its random effect: {instances}");
         let (drawn, keys) = (draw(&d), d.images.keys().cloned().collect::<Vec<_>>());
 
-        let mut budget = super::RasterBudget { images, pixels: u64::MAX, left: 0 };
+        let mut budget = super::RasterBudget { images, pixels: u64::MAX, ..super::RasterBudget::new() };
         let mut out = vec![];
         super::expand_node(&mut d, g, &[], &mut out, &mut budget);
         if images < 2 {
@@ -1259,14 +1449,14 @@ fn crop_marks_the_raster_budget_leaves_keep_their_random_move() {
     s.execute("effect.apply", &json!({"ids": [id.0], "effect": "distort.transform", "params": random})).unwrap();
     s.execute("effect.apply", &json!({"ids": [id.0], "effect": "cropMarks", "params": {}})).unwrap();
     let draw = |d: &vectorcraft_doc::Document| {
-        vectorcraft_render::Renderer::new().render(d, 400, 400, vectorcraft_geom::Affine::IDENTITY, &Default::default()).pixels
+        vectorcraft_render::Renderer::new().render(d, 400, 400, craft_geom::Affine::IDENTITY, &Default::default()).pixels
     };
     let mut d = s.doc().unwrap().doc.as_ref().clone();
     let before = d.node(id).cloned().unwrap();
     assert!(effects::crop_marks_art(&before).is_some(), "the object has crop marks");
     let (drawn, keys) = (draw(&d), d.images.keys().cloned().collect::<Vec<_>>());
 
-    let mut budget = super::RasterBudget { images: 0, pixels: u64::MAX, left: 0 };
+    let mut budget = super::RasterBudget { images: 0, pixels: u64::MAX, ..super::RasterBudget::new() };
     let mut out = vec![];
     super::expand_node(&mut d, id, &[], &mut out, &mut budget);
     assert!(budget.left > 0, "the shadow is left");
@@ -1275,4 +1465,94 @@ fn crop_marks_the_raster_budget_leaves_keep_their_random_move() {
     assert!(draw(&d) == drawn, "the object draws as before");
     assert_eq!(d.images.keys().cloned().collect::<Vec<_>>(), keys, "no image is added");
     assert_eq!((budget.images, budget.pixels), (0, u64::MAX), "the budget is as it was");
+}
+
+/// Both expansion and rasterizing a container must detect plug-in effects on drawable frames.
+#[test]
+fn type_path_review_safe_mode_preflight_checks_frame_effects() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    let result = s.execute("text.create", &json!({"text": "Hi", "x": 20, "y": 20, "area": {"width": 100, "height": 80}})).unwrap();
+    let id = NodeId(result["id"].as_u64().unwrap());
+    let d = &s.doc().unwrap().doc;
+    for on_row in [false, true] {
+        let mut n = d.node(id).unwrap().clone();
+        let NodeKind::Text(t) = &mut n.kind else { panic!("text") };
+        let mut ap =
+            vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+        let effect = vectorcraft_doc::Effect { id: "plugin.test.frame".into(), params: json!({}), visible: true };
+        if on_row {
+            ap.items[0].effects_mut().push(effect);
+        } else {
+            ap.effects.push(effect);
+        }
+        t.type_path_paint = Some(Box::new(ap));
+        assert!(super::holds_plugin_effect(d, &n, false, &mut Default::default()));
+        assert!(super::draws_plugin_effect(d, &n, &mut Default::default()));
+        let NodeKind::Text(t) = &mut n.kind else { panic!("text") };
+        let ap = t.type_path_paint.as_mut().unwrap();
+        if on_row {
+            ap.items[0].effects_mut()[0].visible = false;
+        } else {
+            ap.effects[0].visible = false;
+        }
+        assert!(!super::holds_plugin_effect(d, &n, false, &mut Default::default()));
+        assert!(!super::draws_plugin_effect(d, &n, &mut Default::default()));
+    }
+}
+
+/// A partial expansion must not change a random frame effect's seed when its image is over budget.
+#[test]
+fn type_path_review_expansion_budget_preserves_seeded_frame() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    let result = s.execute("text.create", &json!({"text": "Hi", "x": 20, "y": 20, "area": {"width": 100, "height": 80}})).unwrap();
+    let id = NodeId(result["id"].as_u64().unwrap());
+    let mut d = s.doc().unwrap().doc.as_ref().clone();
+    let n = d.node_mut(id).unwrap();
+    let paint =
+        vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+    n.appearance = paint.clone().into();
+    let NodeKind::Text(t) = &mut n.kind else { panic!("text") };
+    let mut frame = paint;
+    frame.effects = vec![
+        vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true },
+        vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 20, "random": true}), visible: true },
+    ];
+    t.type_path_paint = Some(Box::new(frame));
+    let before = d.clone();
+    let mut raster = super::RasterBudget { images: 0, pixels: u64::MAX, ..super::RasterBudget::new() };
+    let mut out = vec![];
+    super::expand_node(&mut d, id, &[], &mut out, &mut raster);
+    assert!(raster.left > 0, "the frame image exceeds the budget");
+    assert!(out.is_empty(), "the partial expansion is rolled back");
+    assert_eq!(d.node(id), before.node(id), "the original IDs and effects stay intact");
+    assert_eq!(d.images, before.images);
+    assert_eq!((raster.images, raster.pixels), (0, u64::MAX));
+}
+
+/// Frame effects and nested frame effects both prevent unsafe renumbering after partial expansion.
+#[test]
+fn review6_seed_guard_reads_nested_frame_paint() {
+    use vectorcraft_doc::{Appearance, CharStyle, Effect, Node, TextKind, TextObject};
+    let mut t = TextObject::point(craft_geom::Point::ZERO, "", CharStyle::default());
+    t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)) };
+    let mut ap = Appearance::default_art();
+    ap.effects.push(Effect { id: "distort.transform".into(), params: json!({"random": true}), visible: true });
+    t.type_path_paint = Some(Box::new(ap));
+    let mut n = Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
+    assert!(super::has_seeded_frame(&n));
+    let NodeKind::Text(t) = &mut n.kind else { panic!("expected text") };
+    t.type_path_paint.as_mut().unwrap().effects[0].visible = false;
+    assert!(!super::has_seeded_frame(&n));
+    let NodeKind::Text(t) = &mut n.kind else { panic!("expected text") };
+    t.type_path_paint.as_mut().unwrap().effects[0].visible = true;
+    let group = Node::group(NodeId(2), vec![std::sync::Arc::new(n)]);
+    assert!(super::has_seeded_frame(&group));
+    let mut masked = Node::group(NodeId(4), vec![]);
+    masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(group, true)));
+    assert!(super::has_seeded_frame(&masked), "mask artwork also retains seeded frame effects");
+    masked.extras_mut().mask.as_mut().unwrap().art = std::sync::Arc::new(Node::group(NodeId(5), vec![]));
+    assert!(!super::has_seeded_frame(&masked));
+    assert!(!super::has_seeded_frame(&Node::group(NodeId(3), vec![])));
 }
