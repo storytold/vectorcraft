@@ -24,7 +24,7 @@ use craft_geom::{CubicBez, PathEl, Shape};
 use write_fonts::{
     FontBuilder,
     tables::{
-        cmap::Cmap,
+        cmap::{Cmap, CmapSubtable, EncodingRecord, PlatformId, SequentialMapGroup},
         glyf::{GlyfLocaBuilder, Glyph, SimpleGlyph},
         head::{Flags, Head, MacStyle},
         hhea::Hhea,
@@ -340,7 +340,7 @@ pub(crate) fn compile_otf(letters: &Letters, family: &str, pairs: &str) -> Resul
 }
 
 pub(crate) fn compile_woff2(letters: &Letters, family: &str, pairs: &str) -> Result<Vec<u8>, String> {
-    woff2(&sfnt(letters, family, pairs, Flavor::Web)?)
+    woff2(&sfnt(letters, family, pairs, Flavor::Web)?, letters.plan.metadata.version_parts()?)
 }
 
 fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<Vec<u8>, String> {
@@ -351,8 +351,20 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     let style = letters.plan.style;
     let label = style.label();
     let ps = format!("{}-{}", family.replace(' ', ""), label.replace(' ', ""));
-    let names = [family.to_owned(), label.into(), format!("1.000;{ps}"), format!("{family} {label}"), "Version 1.000".into(), ps];
+    let (major, minor) = letters.plan.metadata.version_parts()?;
+    let version = format!("{major}.{minor:03}");
+    let names = [family.to_owned(), label.into(), format!("{version};{ps}"), format!("{family} {label}"), format!("Version {version}"), ps];
     let mut name = Name::new(names.into_iter().enumerate().map(|(i, s)| NameRecord::new(3, 1, 0x409, NameId::new(i as u16 + 1), s.into())).collect());
+    let supplementary_metadata = letters.plan.metadata.fields().any(|(_, _, value)| value.chars().any(|ch| ch > '\u{ffff}'));
+    for (id, _, value) in letters.plan.metadata.fields().filter(|(_, _, value)| !value.is_empty()) {
+        let encoding = if value.chars().any(|ch| u32::from(ch) > 0xffff) {
+            name.name_record.push(NameRecord::new(0, 4, 0, NameId::new(id), value.to_owned().into()));
+            10
+        } else {
+            1
+        };
+        name.name_record.push(NameRecord::new(3, encoding, 0x409, NameId::new(id), value.to_owned().into()));
+    }
     let mut ids = BTreeMap::from([(' ', 1u16)]);
     let mut builder = GlyfLocaBuilder::new();
     let mut metrics = vec![LongMetric::new(600, 50), LongMetric::new(300, 0)];
@@ -385,7 +397,25 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     }
     let count = metrics.len() as u16;
     let (glyf, loca, format) = builder.build();
-    let cmap = Cmap::from_mappings(ids.iter().map(|(&c, &id)| (c, GlyphId::new(id.into())))).map_err(|e| format!("{e:?}"))?;
+    let mut cmap = Cmap::from_mappings(ids.iter().map(|(&c, &id)| (c, GlyphId::new(id.into())))).map_err(|e| format!("{e:?}"))?;
+    if supplementary_metadata && !ids.keys().any(|&ch| ch > '\u{ffff}') {
+        let mut groups: Vec<SequentialMapGroup> = Vec::new();
+        for (&ch, &id) in &ids {
+            let code = u32::from(ch);
+            let id = u32::from(id);
+            if let Some(group) = groups.last_mut()
+                && group.end_char_code + 1 == code
+                && group.start_glyph_id + code - group.start_char_code == id
+            {
+                group.end_char_code = code;
+            } else {
+                groups.push(SequentialMapGroup::new(code, code, id));
+            }
+        }
+        let full = CmapSubtable::format_12(0, groups);
+        cmap.encoding_records.insert(1, EncodingRecord::new(PlatformId::Unicode, 4, full.clone()));
+        cmap.encoding_records.push(EncodingRecord::new(PlatformId::Windows, 10, full));
+    }
     for record in &cmap.encoding_records {
         if let write_fonts::tables::cmap::CmapSubtable::Format4(table) = &*record.subtable
             && 16 + 8 * table.end_code.len() + 2 * table.glyph_id_array.len() > usize::from(u16::MAX)
@@ -420,7 +450,7 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
         mac_style,
         created: date,
         modified: date,
-        font_revision: Fixed::ONE,
+        font_revision: Fixed::from_f64(f64::from(major) + f64::from(minor) / 1000.),
         units_per_em: 1000,
         lowest_rec_ppem: 8,
         index_to_loc_format: if cff { 0 } else { format as i16 },
@@ -489,6 +519,7 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     };
     let mut font = FontBuilder::new();
     crate::font_opentype::add_tables(&mut font, &mut name, letters, &ids, cff)?;
+    name.name_record.sort();
     font.add_table(&head)
         .and_then(|f| f.add_table(&hhea))
         .and_then(|f| f.add_table(&Hmtx::new(metrics, vec![])))
@@ -512,7 +543,7 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     Ok(bytes)
 }
 
-fn woff2(ttf: &[u8]) -> Result<Vec<u8>, String> {
+fn woff2(ttf: &[u8], (major, minor): (u16, u16)) -> Result<Vec<u8>, String> {
     let invalid = "Invalid TrueType table directory.";
     let count = u16::from_be_bytes(ttf.get(4..6).ok_or(invalid)?.try_into().map_err(|_| invalid)?);
     let mut out = vec![0; 48];
@@ -520,7 +551,8 @@ fn woff2(ttf: &[u8]) -> Result<Vec<u8>, String> {
     out[4..8].copy_from_slice(&ttf[..4]);
     out[12..14].copy_from_slice(&count.to_be_bytes());
     out[16..20].copy_from_slice(&u32::try_from(ttf.len()).map_err(|_| invalid)?.to_be_bytes());
-    out[25] = 1;
+    out[24..26].copy_from_slice(&major.to_be_bytes());
+    out[26..28].copy_from_slice(&minor.to_be_bytes());
     use std::io::Read;
     let mut tables: Box<dyn Read + '_> = Box::new(std::io::empty());
     for row in ttf.get(12..12 + 16 * usize::from(count)).ok_or(invalid)?.as_chunks::<16>().0 {
@@ -757,7 +789,7 @@ mod tests {
     fn web_font_preserves_the_true_type_table_stream() -> Result<(), String> {
         let path = Rect::new(0., 0., 500., 700.).to_path(0.1);
         let ttf = sfnt(&Letters::from([('A', (path, 550))]), "Sample", "AA -20", Flavor::Web)?;
-        let web = woff2(&ttf)?;
+        let web = woff2(&ttf, (1, 0))?;
         assert_eq!(&web[..4], b"wOF2");
         assert_eq!(u32::from_be_bytes(web[8..12].try_into().map_err(|_| "size")?) as usize, web.len());
         let count = u16::from_be_bytes([web[12], web[13]]) as usize;
