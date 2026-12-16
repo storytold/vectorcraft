@@ -1064,6 +1064,33 @@ fn separation_source_lookup_stops_at_the_only_visible_label() {
 }
 
 #[test]
+fn separation_generated_text_skips_source_art_searches() {
+    let mut doc = page(TypeAntiAlias::Sharp, None);
+    let label = Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().pop().unwrap();
+    let kind = vectorcraft_doc::RepeatKind::Grid {
+        h_spacing: 4.0,
+        v_spacing: 4.0,
+        rows: 1,
+        cols: 4,
+        grid_type: vectorcraft_doc::TileType::Grid,
+        flip_rows: false,
+        flip_cols: false,
+    };
+    let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(vectorcraft_doc::RepeatSpec { kind, source: vec![label] }));
+    doc.insert(doc.default_layer(), 0, repeat).unwrap();
+    let art = Node::path(doc.alloc_id(), rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+    doc.symbols.push(vectorcraft_doc::Symbol { name: "Unused".into(), art: Arc::new(art), dynamic: false });
+    let opts =
+        RenderOptions { proof: Some(proof::ProofSetup { separations: Some(vec!["Black".into()]), ..Default::default() }), ..Default::default() };
+    let mut renderer = Renderer::new();
+    renderer.threads = 0;
+    let start = crate::frame::source_nodes_read();
+    let image = renderer.render(&doc, W, H, Affine::IDENTITY, &opts);
+    assert!(image.pixels.as_chunks::<4>().0.iter().any(|px| px[3] > 0 && px[0] < 128), "the repeated text paints the black plate");
+    assert_eq!(crate::frame::source_nodes_read() - start, 0, "generated text has no source ID to look up");
+}
+
+#[test]
 fn separation_pattern_tiles_reuse_source_character_art() {
     let mut doc = Document::new(f64::from(W), f64::from(H));
     let count = 24;

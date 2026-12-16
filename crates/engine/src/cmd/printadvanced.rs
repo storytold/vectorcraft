@@ -16,7 +16,7 @@ use vectorcraft_doc::marks::outset;
 use vectorcraft_doc::overprint::{DiscardWhite, clear_overprints, darken_overprints};
 use vectorcraft_doc::symbol_overrides::repaints;
 use vectorcraft_doc::{
-    CharStyle, Document, ImageBlob, ImageObject, InlineBounds, Knockout, LayerColor, MAX_INLINE_DEPTH, Node, NodeKind, SymbolBoxes, TextObject,
+    CharStyle, Document, ImageBlob, ImageObject, InlineBounds, Knockout, LayerColor, MAX_INLINE_DEPTH, Node, NodeKind, SymbolBoxes, TextObject, live,
 };
 use vectorcraft_pdf::{OutputMode, PrintOverprints, PrintSettings};
 use vectorcraft_render::{AntiAlias, RenderOptions, effects};
@@ -216,6 +216,14 @@ impl<'a> CharacterOutlines<'a> {
                 let scan = if scan == CharacterScan::PossibleInk && repaints(node) { CharacterScan::PossibleFlags } else { scan };
                 return self.symbol_reaches_characters(symbol, depth - 1, inline_depth, scan);
             }
+            NodeKind::Blend { children, .. } if scan != CharacterScan::DrawnInk => {
+                // Interpolation can produce visible ink even when a key is hidden or has no drawn ink.
+                for child in children {
+                    if self.reaches_characters(child, depth - 1, inline_depth, CharacterScan::PossibleFlags)? {
+                        return Ok(true);
+                    }
+                }
+            }
             _ => {
                 // Symbol and inline roots draw as placed. Ordinary children obey visibility.
                 let skip_clip = node.clips() && clipping_text(node).is_none();
@@ -231,7 +239,7 @@ impl<'a> CharacterOutlines<'a> {
 
     fn text_reaches_characters(&self, text: &TextObject, depth: usize, inline_depth: u32, scan: CharacterScan) -> Result<bool> {
         let own_ink = text.runs.iter().any(|run| scan.matches_style(&run.style, &self.white));
-        if own_ink && scan != CharacterScan::DrawnInk {
+        if own_ink && !matches!(scan, CharacterScan::Ink | CharacterScan::DrawnInk) {
             return Ok(true);
         }
         // Candidate scans recurse through references without layout or repainted copies.
@@ -302,6 +310,14 @@ impl<'a> CharacterOutlines<'a> {
         if depth == 0 || !node.visible {
             return Ok(());
         }
+        if matches!(node.kind, NodeKind::Blend { .. }) {
+            if let Some(mut art) = self.expand_character_blend(node, depth, 0)? {
+                super::live::fix_ids(placed, &mut art);
+                self.replace_children(&mut art, placed, depth - 1)?;
+                *node = Arc::new(art);
+            }
+            return Ok(());
+        }
         if let Some(clip) = clipping_text(node)
             && self.reaches_characters(clip, depth - 1, 0, CharacterScan::Ink)?
             && let Some(mut separated) = effects::try_separate_type_clip(node, |child| self.replace(child, placed, depth - 1))?
@@ -327,6 +343,26 @@ impl<'a> CharacterOutlines<'a> {
             self.replace(child, placed, depth)?;
         }
         Ok(())
+    }
+
+    fn expand_character_blend(&self, node: &Node, depth: usize, inline_depth: u32) -> Result<Option<Node>> {
+        if !self.reaches_characters(node, depth, inline_depth, CharacterScan::PossibleFlags)? {
+            return Ok(None);
+        }
+        let failure = Cell::new(None);
+        let reserve = |nodes| match self.charge(nodes) {
+            Ok(()) => true,
+            Err(error) => {
+                failure.set(Some(error));
+                false
+            }
+        };
+        let steps = live::expand_live_hooks(node, live::Hooks { reserve: Some(&reserve), ..Default::default() });
+        if let Some(error) = failure.into_inner() {
+            return Err(error);
+        }
+        // Match the live expansion, including its knockout rule for opaque steps.
+        Ok(Some(live::expanded_group_with_children(node, steps)))
     }
 
     /// Reserve the nodes a placement will copy before transforming or painting the definition.
@@ -385,6 +421,13 @@ impl<'a> CharacterOutlines<'a> {
                 |art, xf| self.place_inline(art, xf, depth, inline_depth, rows),
             )?,
             NodeKind::SymbolInstance { symbol, xf } => self.place_instance(node, symbol, *xf, depth, inline_depth)?,
+            NodeKind::Blend { .. } => {
+                if let Some(art) = self.expand_character_blend(node, remaining + 1, inline_depth)? {
+                    *node = Arc::new(art);
+                    self.outline_children(node, depth, inline_depth, rows)?;
+                }
+                return Ok(());
+            }
             _ => {
                 return self.outline_children(node, depth, inline_depth, rows);
             }

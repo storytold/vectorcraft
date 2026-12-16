@@ -536,6 +536,65 @@ fn instance(doc: &mut Document, name: &str, symbol: &str, xf: Affine) -> Node {
 }
 
 #[test]
+fn simulated_character_outlines_interpolate_live_text_blends() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Knockout, live};
+
+    let mut doc = Document::new(200.0, 100.0);
+    let keys = [(20.0, 16.0, "H", Color::BLACK), (120.0, 48.0, "W", Color::cmyk(0.0, 0.0, 1.0, 0.0))]
+        .into_iter()
+        .map(|(x, size, label, color)| {
+            let style = CharStyle { size, fill: Paint::solid(color), overprint_fill: true, ..Default::default() };
+            let text = TextObject::point(Point::new(x, 65.0), label, style);
+            Arc::new(Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text))))
+        })
+        .collect();
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() });
+    let mut blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys, spec });
+    // Knocking out opaque steps has no visible effect, so the live expansion turns it off.
+    blend.knockout = Knockout::On;
+    let expanded = live::expanded_group(&blend, None);
+    assert_eq!(expanded.knockout, Knockout::Off);
+    let mut expected = doc.clone();
+    insert(&mut expected, expanded);
+    outline_simulated_characters("file.print", &mut expected, 100).unwrap();
+
+    insert(&mut doc, blend);
+    let mut limited = doc.clone();
+    let error = outline_simulated_characters("file.print", &mut limited, 1).unwrap_err();
+    assert!(error.to_string().contains("print artwork limit"));
+    assert!(limited == doc);
+    outline_simulated_characters("file.print", &mut doc, 100).unwrap();
+    let prepared = &doc.layers[0].children().unwrap()[0];
+    assert!(matches!(prepared.kind, NodeKind::Group { .. }), "the text blend should be evaluated before outlining");
+    assert_eq!(prepared.knockout, Knockout::Off, "the evaluated steps follow the live knockout rule");
+    assert_eq!(pixels(&doc, RenderOptions::default()), pixels(&expected, RenderOptions::default()));
+}
+
+#[test]
+fn simulated_character_outlines_skip_overset_symbol_ink() {
+    use vectorcraft_doc::TextKind;
+    use vectorcraft_text::{FontDb, layout};
+
+    let mut doc = Document::new(200.0, 100.0);
+    let mut area = text(&mut doc, false, &[]);
+    let NodeKind::Text(t) = &mut area.kind else { panic!("expected text") };
+    t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 120.0, 50.0)) };
+    t.runs[0].text = "H\n".into();
+    t.runs.push(TextRun::new("H", CharStyle { size: 90.0, overprint_fill: true, ..Default::default() }));
+    let drawn = layout(FontDb::global(), t);
+    assert!(drawn.overflow && !drawn.glyphs.is_empty() && drawn.glyphs.iter().all(|g| g.run == 0));
+    define(&mut doc, "Area", area);
+    for x in [0.0, 50.0, 100.0] {
+        let placement = instance(&mut doc, "Placed label", "Area", Affine::translate((x, 0.0)));
+        insert(&mut doc, placement);
+    }
+
+    let expected = doc.clone();
+    outline_simulated_characters("file.print", &mut doc, 0).unwrap();
+    assert!(doc == expected, "the placements stay live when only overset characters overprint");
+}
+
+#[test]
 fn simulated_character_outlines_use_each_placement_depth() {
     let mut doc = Document::new(300.0, 100.0);
     let rect = Rect::new(0.0, 0.0, 10.0, 10.0);
@@ -1246,16 +1305,7 @@ fn simulated_character_outlines_skip_overset_ink_at_slice_depth() {
                 assert!(doc == before);
             } else {
                 result.unwrap();
-                let mut clipped_area = false;
-                doc.layers[0].walk(&mut |node| {
-                    clipped_area |= node.clips()
-                        && node
-                            .children()
-                            .into_iter()
-                            .flatten()
-                            .any(|child| child.name.as_deref() == Some("Area label") && matches!(child.kind, NodeKind::Text(_)));
-                });
-                assert!(clipped_area, "the slice cells keep the live area label at the drawing limit");
+                assert!(doc == before, "overset ink leaves the sliced placement live");
             }
         }
     });

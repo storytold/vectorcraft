@@ -707,6 +707,10 @@ fn character_overprints<'a>(
         }
         let original = original
             .get_or_init(|| {
+                // Generated text has no source node ID.
+                if id.0 == 0 {
+                    return None;
+                }
                 let node = f.unseparated.and_then(|_| f.unseparated_node(id))?;
                 match &node.kind {
                     NodeKind::Text(text) => Some(text),
