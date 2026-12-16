@@ -98,7 +98,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Pattern Options",
             ["Window", "Pattern Options"],
             None,
-            "{name? (default: the pattern being edited), newName? (trimmed; blank: the name is kept), tileType?, brickOffset?, width?, height?, hSpacing?, vSpacing?, sizeTileToArt?: bool, moveTileWithArt?: bool (in pattern editing mode, a move of all of the tile art moves the tile with it; off for a new pattern), overlap?: {h: left|right, v: top|bottom}, copies?: 3|5|7|9, dimCopies?: %, showTileEdge?: bool, showSwatchBounds?: bool (outline the part of the tiling the swatch repeats, dashed)}",
+            "{name? (default: the pattern being edited), newName? (trimmed; blank: the name is kept), tileType?, brickOffset?, width?, height?, proportional?: bool (a new width changes the height in proportion, or a height given alone the width, as the Pattern Options panel's Constrain Width and Height Proportions link does), hSpacing?, vSpacing?, sizeTileToArt?: bool, moveTileWithArt?: bool (in pattern editing mode, a move of all of the tile art moves the tile with it; off for a new pattern), overlap?: {h: left|right, v: top|bottom}, copies?: 3|5|7|9, dimCopies?: %, showTileEdge?: bool, showSwatchBounds?: bool (outline the part of the tiling the swatch repeats, dashed)}",
             has_doc,
             pattern_options
         ),
@@ -226,7 +226,7 @@ fn can_replace_pattern_art(s: &Session) -> std::result::Result<(), String> {
 
 /// The repeats of the selection: selected ones, and those around a selected object. None while
 /// an object of a dynamic symbol instance's art is selected.
-fn selected_repeats(s: &Session) -> Vec<NodeId> {
+pub(super) fn selected_repeats(s: &Session) -> Vec<NodeId> {
     let Some(st) = s.active().filter(|st| st.selection.symbol_part.is_none()) else { return vec![] };
     let mut out = vec![];
     for id in &st.selection.objects {
@@ -240,6 +240,13 @@ fn selected_repeats(s: &Session) -> Vec<NodeId> {
         }
     }
     out
+}
+
+/// Is `r` a Repeater ([`RepeatKind::Repeater`])?
+pub(super) fn is_repeater(s: &Session, r: NodeId) -> bool {
+    s.active()
+        .and_then(|st| st.doc.node(r))
+        .is_some_and(|n| matches!(&n.kind, NodeKind::Repeat(spec) if matches!(spec.kind, RepeatKind::Repeater(_))))
 }
 
 fn has_repeat(s: &Session) -> std::result::Result<(), String> {
@@ -256,7 +263,7 @@ fn ids_json(ids: &[NodeId]) -> Value {
 
 /// The outermost objects among `ids` (layers left out), else the selected ones. An id that names
 /// no object is an error, so the command never acts on the other ids alone.
-fn roots(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
+pub(super) fn roots(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
     match ids_param(p, "ids", cmd)? {
         Some(ids) => {
             let st = s.doc()?;
@@ -322,7 +329,7 @@ fn leave_edit(d: &mut Document, sel: &mut Selection) -> Result<(PatternEdit, Vec
 
 fn after_edit_mode(s: &mut Session, layer: Option<NodeId>) -> Result<()> {
     let st = s.doc_mut()?;
-    st.isolation = layer;
+    st.choose_isolation(layer);
     st.active_layer = layer.or_else(|| st.doc.default_layer());
     st.revision += 1;
     Ok(())
@@ -710,6 +717,22 @@ fn pattern_save_copy(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "name": name }))
 }
 
+/// The size `pattern.options` gives a tile that is `tile` now, for its `width` and `height`
+/// params: a missing one keeps its side. With `proportional`, the other side scales with the given
+/// one so the tile keeps its proportions; with both given, the width wins, as in
+/// `object.setBounds`. A tile with a side that is not a positive number has no proportions to
+/// keep, so its other side is kept or taken as given.
+fn tile_size(tile: Rect, width: Option<f64>, height: Option<f64>, proportional: bool) -> (f64, f64) {
+    let (w0, h0) = (tile.width(), tile.height());
+    let usable = |v: f64| v.is_finite() && v > 0.0;
+    match (proportional, width, height) {
+        // Divide first: `h0 * w` overflows for a large but finite width the quotient keeps.
+        (true, Some(w), _) if usable(h0 * (w / w0)) => (w, h0 * (w / w0)),
+        (true, None, Some(h)) if usable(w0 * (h / h0)) => (w0 * (h / h0), h),
+        _ => (width.unwrap_or(w0), height.unwrap_or(h0)),
+    }
+}
+
 fn pattern_options(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "pattern.options";
     let name = match text_param(p, "name", C)? {
@@ -720,6 +743,7 @@ fn pattern_options(s: &mut Session, p: &Value) -> Result<Value> {
     let tt = tile_type_param(p, C, cur.tile_type)?;
     check_numbers(p, &["width", "height", "hSpacing", "vSpacing", "copies", "dimCopies"], C)?;
     check_switches(p, &["sizeTileToArt", "moveTileWithArt", "showTileEdge", "showSwatchBounds"], C)?;
+    let proportional = switch_or(p, "proportional", false, C)?;
     let num = |k: &str| p.get(k).and_then(Value::as_f64);
     for k in ["width", "height"] {
         if num(k).is_some_and(|v| !(v.is_finite() && v > 0.0)) {
@@ -787,7 +811,7 @@ fn pattern_options(s: &mut Session, p: &Value) -> Result<Value> {
             def.art = saved;
         } else if num("width").is_some() || num("height").is_some() {
             let c = def.tile.center();
-            def.tile = Rect::from_center_size(c, (num("width").unwrap_or(def.tile.width()), num("height").unwrap_or(def.tile.height())));
+            def.tile = Rect::from_center_size(c, tile_size(def.tile, num("width"), num("height"), proportional));
         }
     };
     // Options that change nothing leave the document and its undo history as they are.
@@ -975,6 +999,9 @@ fn make_repeat(s: &mut Session, p: &Value, cmd: &str, label: &str, make: impl Fn
         && let [r] = existing.as_slice()
     {
         let r = *r;
+        if is_repeater(s, r) {
+            return Err(bad(cmd, "release the Repeater first: its boundary would be repeated with its shapes"));
+        }
         s.edit(label, |d, _| {
             let n = d.node_mut(r).ok_or(EngineError::NoNode(r))?;
             if let NodeKind::Repeat(spec) = &mut n.kind {
@@ -1115,6 +1142,9 @@ pub(crate) fn expand_repeats(d: &mut Document, roots: &[NodeId]) -> Result<usize
 fn repeat_options(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.repeat.options";
     let reps = selected_repeats(s);
+    if reps.iter().any(|r| is_repeater(s, *r)) {
+        return Err(bad(C, "a Repeater's options are set with object.repeater.options"));
+    }
     let numbers = ["instances", "radius", "startAngle", "endAngle", "hSpacing", "vSpacing", "rows", "cols", "brickOffset", "angle"];
     check_numbers(p, &numbers, C)?;
     check_switches(p, &["reverseOverlap", "flipRows", "flipCols"], C)?;
@@ -1192,6 +1222,8 @@ fn repeat_options(s: &mut Session, p: &Value) -> Result<Value> {
                         *c = v;
                     }
                 }
+                // Refused above.
+                RepeatKind::Repeater(_) => {}
             }
         }
         Ok(())

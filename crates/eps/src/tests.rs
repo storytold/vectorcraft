@@ -38,6 +38,91 @@ fn text(out: &EpsOutput) -> String {
     String::from_utf8(sections(&out.bytes).unwrap().0.to_vec()).unwrap()
 }
 
+#[test]
+fn editable_eps_marker_requires_adjacent_complete_lines() {
+    for newline in ["\n", "\r\n"] {
+        let eps = |body: &str| format!("%!PS-Adobe-3.0 EPSF-3.0{newline}{body}{newline}"); // brand-ok: DSC EPS header
+        let markers = format!("%AI9_PrintingDataEnd{newline}%AI9_PrivateDataBegin");
+        assert!(has_editable_eps_data(eps(&markers).as_bytes()));
+        for body in [
+            format!("prefix{markers}"),
+            format!("{markers}suffix"),
+            format!("%AI9_PrintingDataEnd{newline}other{newline}%AI9_PrivateDataBegin"),
+            "%AI9_PrivateDataBegin".into(),
+        ] {
+            assert!(!has_editable_eps_data(eps(&body).as_bytes()), "{body:?}");
+        }
+    }
+    assert!(!has_editable_eps_data(b"not an EPS"));
+}
+
+#[test]
+fn editable_eps_keeps_live_area_type_without_a_native_attachment() {
+    let board = Rect::new(0.0, 0.0, 200.0, 200.0);
+    editable_area_roundtrip(board, board, Point::new(0.0, 200.0));
+}
+
+#[test]
+fn editable_eps_aligns_a_fractional_print_page_with_large_canvas_art() {
+    let board = Rect::new(-25.25, -15.75, 17_000.0, 220.0);
+    let page = Rect::new(-2.25, 5.5, 198.125, 155.75);
+    editable_area_roundtrip(board, page, Point::new(-40.25, 190.75));
+}
+
+fn editable_area_roundtrip(board: Rect, page: Rect, origin: Point) {
+    use craft_geom::SubPath;
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+
+    let points = [Point::new(40.0, 40.0), Point::new(165.0, 40.0), Point::new(148.0, 98.0), Point::new(25.0, 98.0)];
+    let mut d = doc_with(|d| {
+        let mut text = TextObject::point(Point::ZERO, "Editable area", CharStyle::default());
+        text.kind = TextKind::Area { frame: PathData::single(SubPath::polyline(&points, true)) };
+        vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)))]
+    });
+    d.artboards[0].rect = board;
+    Arc::make_mut(&mut d.layers[0]).name = Some("Type layer".into());
+    d.swatches = vec![Swatch { name: "Test ink".into(), paint: Paint::solid(Color::rgb(0.25, 0.5, 0.75)), global: true, spot: false }].into();
+
+    let options = EpsOptions { region: page, origin, ..opts(&d) };
+    let ordinary = export(&d, &options, None, None).unwrap();
+    let (editing, write_warnings) = eps_editing_data(&d, &AiEditingOptions::default(), options.region).unwrap();
+    let editable = export(&d, &EpsOptions { editing: Some(editing), ..options }, None, None).unwrap();
+    assert!(native(&editable.bytes).is_none());
+
+    let read = import_trusting(&editable.bytes, true, true).unwrap();
+    let imported = read.document;
+    let layer = imported.layers.iter().find(|l| l.name.as_deref() == Some("Type layer")).expect("recovers the named layer from the editing copy");
+    let children = layer.children().expect("the imported layer holds artwork");
+    let [node] = children.as_slice() else {
+        panic!("expected one live text object in the named layer; EPS write warnings: {write_warnings:?}; read warnings: {:?}", read.warnings);
+    };
+    let NodeKind::Text(value) = &node.kind else { panic!("expected editable text") };
+    let TextKind::Area { frame } = &value.kind else { panic!("expected a live Area Type frame") };
+    assert_eq!(value.plain_text(), "Editable area");
+    let [path] = frame.subpaths.as_slice() else { panic!("expected one frame contour") };
+    assert!(path.closed);
+    assert_eq!(path.anchors.len(), points.len());
+    // The reader can move the document origin. Match every corner relative to its bounds.
+    let relative_corners = |mut points: Vec<Point>| {
+        let x = points.iter().map(|p| p.x).reduce(f64::min).unwrap();
+        let y = points.iter().map(|p| p.y).reduce(f64::min).unwrap();
+        let mut relative: Vec<_> = points.drain(..).map(|p| p - Point::new(x, y)).collect();
+        relative.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+        relative
+    };
+    let actual = relative_corners(path.anchors.iter().map(|anchor| anchor.p).collect());
+    let expected = relative_corners(points.to_vec());
+    for (actual, expected) in actual.into_iter().zip(expected) {
+        assert!((actual - expected).hypot() < 0.001);
+    }
+    assert!(imported.swatches.iter().any(|swatch| swatch.name == "Test ink"));
+
+    let output = text(&editable);
+    let (drawing, _) = output.split_once("%AI9_PrintingDataEnd\n").expect("editable EPS keeps a separate printing program");
+    let metadata = format!("%%AI8_CreatorVersion: {CREATOR_VERSION}\n%AI9_PrintingDataBegin\n");
+    assert_eq!(drawing.replace(&metadata, ""), text(&ordinary), "editability leaves the printing program unchanged");
+}
+
 fn page_of(d: &Document, o: &EpsOptions) -> String {
     checked_page(&text(&export(d, o, None, None).unwrap()))
 }
@@ -491,6 +576,71 @@ fn transparency_is_written_opaque_with_a_warning() {
     let out = export(&d, &opts(&d), None, None).unwrap();
     assert!(text(&out).contains("1 0 0 rg"), "drawn, opaque");
     assert!(out.warnings.iter().any(|w| w.contains("written opaque")), "{:?}", out.warnings);
+}
+
+/// A fill's raster effect is left out with a warning, and a hidden fill's, which draws nothing,
+/// without one.
+#[test]
+fn a_hidden_fills_raster_effect_gives_no_warning() {
+    for visible in [true, false] {
+        let d = doc_with(|d| {
+            let mut n = red_rect(d);
+            let fill = n.appearance.fill_mut().unwrap();
+            fill.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
+            fill.visible = visible;
+            vec![n]
+        });
+        let out = export(&d, &opts(&d), None, None).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w.contains("raster effects")), visible, "{:?}", out.warnings);
+    }
+}
+
+/// Fills, strokes, objects and layers at opacity 0 draw nothing, and EPS has no opacity: none of
+/// them is painted (a path's own fill and stroke, a type object's own fill and stroke, a whole
+/// object, the opaque art of a group and of a layer at opacity 0), while the opaque art beside
+/// them is (a square, and the same type with an opaque fill of its own).
+#[test]
+fn art_at_opacity_0_is_not_painted() {
+    use vectorcraft_doc::{CharStyle, FillLayer, StrokeLayer, TextObject};
+    let green = || Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+    let type_at = |d: &mut Document, y: f64, items: Vec<AppearanceItem>| {
+        let style = CharStyle { size: 30.0, fill: Paint::None, ..CharStyle::default() };
+        let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, y), "AB", style))));
+        n.appearance.items = items;
+        n
+    };
+    let mut d = doc_with(|d| {
+        let mut items = path(d, shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 40.0)), Paint::None, Paint::None, 0.0);
+        items.appearance.items = vec![
+            AppearanceItem::Fill(FillLayer { opacity: 0.0, ..FillLayer::new(green()) }),
+            AppearanceItem::Stroke(StrokeLayer { opacity: 0.0, ..StrokeLayer::new(green(), 4.0) }),
+        ];
+        let mut object = path(d, shapes::rectangle(Rect::new(60.0, 10.0, 90.0, 40.0)), green(), Paint::None, 0.0);
+        object.opacity = 0.0;
+        let opaque = path(d, shapes::rectangle(Rect::new(110.0, 10.0, 140.0, 40.0)), green(), Paint::None, 0.0);
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(opaque)]);
+        group.opacity = 0.0;
+        let clear_type = type_at(
+            d,
+            150.0,
+            vec![
+                AppearanceItem::Fill(FillLayer { opacity: 0.0, ..FillLayer::new(green()) }),
+                AppearanceItem::Stroke(StrokeLayer { opacity: 0.0, ..StrokeLayer::new(green(), 2.0) }),
+            ],
+        );
+        let blue_type = type_at(d, 190.0, vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0))))]);
+        vec![red_rect(d), items, object, group, clear_type, blue_type]
+    });
+    let clear = d.add_layer(Some("Clear"));
+    let on_clear = path(&mut d, shapes::rectangle(Rect::new(160.0, 10.0, 190.0, 40.0)), green(), Paint::None, 0.0);
+    d.insert(Some(clear), usize::MAX, on_clear).unwrap();
+    if let Some(l) = d.layers.iter_mut().find(|l| l.id == clear) {
+        Arc::make_mut(l).opacity = 0.0;
+    }
+    let page = page_of(&d, &opts(&d));
+    assert!(page.contains("1 0 0 rg"), "the opaque square is painted: {page}");
+    assert!(page.contains("0 0 1 rg"), "the type's opaque fill of its own is painted: {page}");
+    assert!(!page.contains("0 1 0 rg"), "nothing at opacity 0 is painted: {page}");
 }
 
 #[test]
@@ -1240,6 +1390,21 @@ fn binary_colorized_images_are_ink_stencils_at_both_levels() {
     }
 }
 
+/// An opaque colorized image is an image of its ink's tints at both levels, black and white pixels
+/// included: no stencil, no color key and no transparency warning, so its white pixels knock out.
+#[test]
+fn an_opaque_colorized_image_writes_every_pixel_as_a_sample() {
+    let mut d = colorized_doc(vec![0, 255, 128], Some(Paint::Solid { color: Color::rgb8(255, 0, 0), swatch: Some("Ink".into()), tint: 1.0 }));
+    let id = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+    for level in [Level::Two, Level::Three] {
+        let (ps, samples, warnings) = colorized_samples(&d, level);
+        assert!(!ps.contains("imagemask") && ps.contains("/ImageType 1") && !ps.contains("/MaskColor"), "{level:?}: {ps}");
+        assert_eq!(samples, vec![255, 0, 127], "{level:?}");
+        assert!(warnings.is_empty(), "{level:?}: {warnings:?}");
+    }
+}
+
 #[test]
 fn one_bit_source_uses_the_same_stencil_coverage() {
     let mut d = colorized_doc(vec![0, 255, 255], Some(Paint::solid(Color::rgb8(0, 0, 255))));
@@ -1457,6 +1622,27 @@ fn a_plate_leaves_out_an_overprinting_image_without_its_ink() {
     assert!(!body(true, true).contains("image"), "{}", body(true, true));
     assert!(body(false, true).contains("image"), "{}", body(false, true));
     assert!(body(true, false).contains("image"), "{}", body(true, false));
+}
+
+#[test]
+fn a_contour_gradient_leaves_its_zero_ink_cells_clear_only_when_overprinting() {
+    let page = |overprint| {
+        let mut d = doc_with(|d| {
+            let stops = [GradientStop::new(0.0, Color::WHITE), GradientStop::new(0.4, Color::WHITE), GradientStop::new(1.0, Color::BLACK)];
+            let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Contour, stops.to_vec()))));
+            let shape = shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0));
+            let mut node = path(d, shape, paint, Paint::None, 0.0);
+            if let Some(AppearanceItem::Fill(fill)) = node.appearance.items.first_mut() {
+                fill.overprint = overprint;
+            }
+            vec![node]
+        });
+        d.setup.discard_white_overprint = false;
+        let o = EpsOptions { level: Level::Three, ..opts(&d) };
+        crate::scene::Scene::new(&d, &o).on_plate(true).run().body
+    };
+    assert!(page(true).contains("/ImageType 4"), "the plate's zero-ink cells are keyed out");
+    assert!(!page(false).contains("/ImageType 4"), "the same cells knock out without overprint");
 }
 
 /// With Discard White Overprint on, an overprinting colorized image in a tint of a spot ink whose
@@ -1899,7 +2085,7 @@ fn a_field_taken_back_at_the_page_limit_leaves_no_image_behind() {
     // A many-sided shape whose stroke passes the limit after its fill's field was placed.
     let big = |d: &mut Document, stroke: Paint| {
         let paint = freeform(&[(60.0, 100.0, Color::rgb(0.0, 1.0, 0.0)), (140.0, 100.0, red)]);
-        path(d, shapes::polygon(Point::new(100.0, 100.0), 90.0, 2000, 0.0), paint, stroke, 1.0)
+        path(d, many_sided_outline(), paint, stroke, 1.0)
     };
     let filled = doc_with(|d| vec![big(d, Paint::None)]);
     let stroked = doc_with(|d| vec![big(d, Paint::solid(Color::rgb(0.0, 0.0, 0.0)))]);
@@ -2032,10 +2218,18 @@ fn pic_pattern(d: &mut Document, pic: Pic) -> Paint {
     Paint::Pattern { pattern: "tile".into(), xf: Affine::IDENTITY }
 }
 
-/// A 2000-sided shape filled with each of `fills` in turn, and stroked in black when `stroked`.
+/// Two overlapping 1000-sided contours, enough stroke data to cross the rollback tests' page limit. Each polygon
+/// stays within the shape builder's side limit.
+fn many_sided_outline() -> PathData {
+    let mut outline = shapes::polygon(Point::new(100.0, 100.0), 90.0, 1000, 0.0);
+    outline.subpaths.extend(shapes::polygon(Point::new(100.0, 100.0), 90.0, 1000, 0.18).subpaths);
+    outline
+}
+
+/// A shape with two many-sided contours filled with each of `fills` in turn, and stroked in black when `stroked`.
 fn many_sided(d: &mut Document, fills: &[Paint], stroked: bool) -> Node {
     let stroke = if stroked { Paint::solid(Color::rgb(0.0, 0.0, 0.0)) } else { Paint::None };
-    let mut n = path(d, shapes::polygon(Point::new(100.0, 100.0), 90.0, 2000, 0.0), fills[0].clone(), stroke, 1.0);
+    let mut n = path(d, many_sided_outline(), fills[0].clone(), stroke, 1.0);
     let Some(AppearanceItem::Fill(first)) = n.appearance.items.first().cloned() else { panic!("a filled shape") };
     for (k, paint) in fills.iter().enumerate().skip(1) {
         let mut fill = first.clone();
@@ -2553,4 +2747,363 @@ fn edit_payloads_and_bounded_malformed_inputs_preserve_benign_fixtures() {
     // Unterminated PostScript string at EOF is refused cleanly.
     let unterminated = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 10 10\n%%EndComments\n(unterminated";
     assert!(import_with(unterminated, false).is_err());
+}
+
+/// Process tint midtones are converted after mixing in their source model.
+#[test]
+fn opaque_process_tints_mix_before_eps_color_conversion() {
+    // GUARDS: Lab midtones were mixed between converted output endpoints.
+    let color = Color::lab(50.0, 80.0, 70.0);
+    let mut d = colorized_doc(vec![127, 255, 0], Some(Paint::solid(color)));
+    let id = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+    let want: Vec<_> =
+        [128.0 / 255.0, 0.0, 1.0].into_iter().flat_map(|t| color.tinted(t).to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)).collect();
+    for level in [Level::Two, Level::Three] {
+        let (_, samples, warnings) = colorized_samples(&d, level);
+        assert_eq!(samples, want, "{level:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+}
+
+/// RGB process tints flatten alpha after conversion, as explicit RGB pixels do at both levels.
+#[test]
+fn opaque_process_alpha_flattens_in_the_output_color_space() {
+    // GUARDS: source alpha changed Lab tint conversion instead of mixing the converted tint with paper.
+    let color = Color::lab(50.0, 80.0, 70.0);
+    for alpha in [96, 255] {
+        let mut d = colorized_doc(vec![0, 127, 255], Some(Paint::solid(color)));
+        let id = d.layers[0].children().unwrap()[0].id;
+        d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+        let mut png = Vec::new();
+        image::GrayAlphaImage::from_raw(3, 1, vec![0, alpha, 127, alpha, 255, alpha])
+            .unwrap()
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        d.images.insert("gray".into(), ImageBlob::png(png));
+        let mut control = d.clone();
+        control.node_mut(id).unwrap().extras_mut().colorize = None;
+        let rgba: Vec<_> = [255u8, 128, 0]
+            .into_iter()
+            .flat_map(|dark| {
+                let [r, g, b] = color.tinted(f32::from(dark) / 255.0).to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+                [r, g, b, alpha]
+            })
+            .collect();
+        let mut png = Vec::new();
+        image::RgbaImage::from_raw(3, 1, rgba).unwrap().write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        control.images.insert("gray".into(), ImageBlob::png(png));
+        for level in [Level::Two, Level::Three] {
+            let (_, actual, _) = colorized_samples(&d, level);
+            let (_, expected, _) = colorized_samples(&control, level);
+            assert_eq!(actual.len(), 9);
+            assert_eq!(actual.len(), expected.len());
+            assert!(actual.iter().zip(&expected).all(|(a, b)| a.abs_diff(*b) <= 1), "{level:?} alpha {alpha}: {actual:?} vs {expected:?}");
+        }
+    }
+}
+
+/// Selected process plates use the converted source tint before alpha is flattened.
+#[test]
+fn opaque_overprint_process_tints_are_converted_before_plate_selection() {
+    // GUARDS: process overprint passes scaled converted endpoints instead of converting each tint.
+    use vectorcraft_color::cms;
+    let intent = cms::active().settings().intent;
+    for color in [Color::lab(50.0, 20.0, 30.0), Color::gray(0.7), Color::cmyk(0.2, 0.8, 0.4, 0.1)] {
+        let full = color.to_cmyk_managed(intent);
+        let channels: Vec<_> = (0..4).filter(|&i| full[i] > 0.0).collect();
+        assert!(!channels.is_empty());
+        for alpha in [96, 255] {
+            let mut d = colorized_doc(vec![127], Some(Paint::solid(color)));
+            d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+            let id = d.layers[0].children().unwrap()[0].id;
+            let node = d.node_mut(id).unwrap();
+            node.extras_mut().colorize_opaque = true;
+            node.extras_mut().colorize_overprint = true;
+            let mut png = Vec::new();
+            image::GrayAlphaImage::from_raw(1, 1, vec![127, alpha])
+                .unwrap()
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .unwrap();
+            d.images.insert("gray".into(), ImageBlob::png(png));
+            let converted = color.tinted(128.0 / 255.0).to_cmyk_managed(intent);
+            for level in [Level::Two, Level::Three] {
+                let (_, actual, _) = colorized_samples(&d, level);
+                let selected = if level == Level::Two { &channels[..1] } else { channels.as_slice() };
+                let expected: Vec<_> = selected.iter().map(|&i| (converted[i] * f32::from(alpha)).round() as u8).collect();
+                assert!(!actual.is_empty());
+                assert_eq!(actual.len(), expected.len());
+                assert!(
+                    actual.iter().zip(&expected).all(|(a, b)| a.abs_diff(*b) <= 1),
+                    "{color:?} {level:?} alpha {alpha}: {actual:?} vs {expected:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn eps_contour_falls_back_to_the_first_stop_for_an_over_budget_outline() {
+    let make = |count, contour| {
+        doc_with(|d| {
+            let mut shape = shapes::rectangle(Rect::new(10.0, 10.0, 18.0, 18.0));
+            for i in 1..count {
+                let x = 10.0 + f64::from(i % 35) * 12.0;
+                let y = 10.0 + f64::from(i / 35) * 12.0;
+                shape.subpaths.extend(shapes::rectangle(Rect::new(x, y, x + 8.0, y + 8.0)).subpaths);
+            }
+            let red = Color::rgb8(200, 40, 20);
+            let paint = if contour {
+                let stops = vec![GradientStop::new(0.0, red), GradientStop::new(1.0, Color::BLACK)];
+                Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Contour, stops))))
+            } else {
+                Paint::solid(red)
+            };
+            vec![path(d, shape, paint, Paint::None, 0.0), red_rect(d)]
+        })
+    };
+    let complex = make(1100, true);
+    let solid = make(1100, false);
+    assert!(page_of(&complex, &opts(&complex)) == page_of(&solid, &opts(&solid)), "the complex contour keeps its first stop");
+    let mut simple = make(1, true);
+    let solid = make(1, false);
+    for level in [Level::Two, Level::Three] {
+        let options = EpsOptions { level, ..opts(&simple) };
+        assert!(page_of(&simple, &options).contains("/ImageType"));
+        let expected = crate::scene::Scene::new(&solid, &options).run().body;
+        simple.raster_effects_ppi = 720.0;
+        let bounded = crate::scene::Scene::new(&simple, &options).with_max_body(expected.len() + 8).run();
+        assert_eq!(bounded.body, expected, "the first stop fits when the image placement exceeds the page budget");
+        assert!(bounded.warnings.iter().any(|w| w.contains("uses its first color stop")), "{:?}", bounded.warnings);
+        assert!(bounded.warnings.iter().all(|w| !w.contains("was left out")), "{:?}", bounded.warnings);
+        let omitted = crate::scene::Scene::new(&simple, &options).with_max_body(0).run();
+        assert!(omitted.warnings.iter().any(|w| w.contains("PostScript was left out")), "{:?}", omitted.warnings);
+    }
+}
+
+#[test]
+fn eps_over_budget_contour_fallback_leaves_other_paint_rows_intact() {
+    let build = |contour: bool, stroke: bool| {
+        let mut doc = doc_with(|d| {
+            let mut first = GradientStop::new(0.0, Color::BLACK);
+            first.swatch = Some("Fallback Ink".into());
+            let gradient = Gradient::new(GradientKind::Contour, vec![first, GradientStop::new(1.0, Color::WHITE)]);
+            let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+            let stroke_paint = match (stroke, contour) {
+                (false, _) => Paint::solid(Color::BLACK),
+                (true, true) => paint.clone(),
+                (true, false) => Paint::None,
+            };
+            let mut n = path(d, shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 40.0)), Paint::solid(Color::gray(0.5)), stroke_paint, 2.0);
+            if contour && !stroke {
+                let mut fill = n.appearance.fill_mut().unwrap().clone();
+                fill.paint = paint;
+                fill.overprint = true;
+                n.appearance.items.push(AppearanceItem::Fill(fill));
+            }
+            vec![n]
+        });
+        doc.raster_effects_ppi = 720.0;
+        doc.swatches.push(Swatch { name: "Fallback Ink".into(), paint: Paint::solid(Color::BLACK), global: true, spot: true });
+        doc
+    };
+    for level in Level::ALL {
+        for stroke in [false, true] {
+            let doc = build(true, stroke);
+            let options = EpsOptions { level, overprint: Overprint::Preserve, ..opts(&doc) };
+            let expected = crate::scene::Scene::new(&build(false, stroke), &options).run();
+            let actual = crate::scene::Scene::new(&doc, &options).with_max_body(expected.body.len() + 1).run();
+            assert_eq!(actual.body, expected.body, "{level:?}, stroke={stroke}");
+            assert_eq!(actual.setup, expected.setup, "an omitted contour adds no spot ink");
+            assert!(actual.warnings.iter().any(|w| w.contains("contour gradient") && w.contains("was left out")), "{:?}", actual.warnings);
+            assert!(!actual.warnings.iter().any(|w| w.contains("first color stop")), "{:?}", actual.warnings);
+        }
+    }
+}
+
+fn over_budget_plate_contour(first: GradientStop, overprint: bool) -> Document {
+    doc_with(|d| {
+        let mut shape = shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0));
+        for _ in 0..1000 {
+            shape.subpaths.extend(shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0)).subpaths);
+        }
+        let under = path(d, shapes::rectangle(Rect::new(10.0, 10.0, 190.0, 190.0)), Paint::solid(Color::gray(1.0)), Paint::None, 0.0);
+        let gradient = Gradient::new(GradientKind::Contour, vec![first, GradientStop::new(1.0, Color::gray(1.0))]);
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+        let mut node = path(d, shape, paint, Paint::None, 0.0);
+        node.appearance.fill_mut().unwrap().overprint = overprint;
+        vec![under, node]
+    })
+}
+
+#[test]
+fn eps_contour_fallback_preserves_overprinted_plate_ink() {
+    for (coverage, overprint, fills) in [(0.0, true, 1), (0.0, false, 2), (0.7, true, 2)] {
+        let doc = over_budget_plate_contour(GradientStop::new(0.0, Color::gray(coverage)), overprint);
+        let page = crate::scene::Scene::new(&doc, &opts(&doc)).on_plate(true).run();
+        assert_eq!(page.body.lines().filter(|line| *line == "f").count(), fills, "coverage={coverage}, overprint={overprint}");
+        let outcome = if fills == 1 { "puts no ink on the plate" } else { "uses its first color stop" };
+        assert!(page.warnings.iter().any(|w| w.contains(outcome)), "{:?}", page.warnings);
+    }
+}
+
+#[test]
+fn eps_contour_fallback_uses_discard_white_overprint_in_composite_output() {
+    let white = Color::cmyk(0.0, 0.0, 0.0, 0.0);
+    for (spot, discard, overprints) in [(false, true, false), (false, false, true), (true, true, true)] {
+        let mut first = GradientStop::new(0.0, white);
+        first.swatch = spot.then(|| "Opaque White".into());
+        first.tint = if spot { 0.5 } else { 1.0 };
+        let mut doc = over_budget_plate_contour(first, true);
+        doc.setup.discard_white_overprint = discard;
+        doc.swatches.push(vectorcraft_color::Swatch { name: "Opaque White".into(), paint: Paint::solid(white), global: true, spot: true });
+        let options = EpsOptions { overprint: Overprint::Preserve, ..opts(&doc) };
+        let page = crate::scene::Scene::new(&doc, &options).run();
+        assert_eq!(page.body.lines().filter(|line| *line == "f").count(), 2, "both paths are written");
+        assert_eq!(page.body.lines().any(|line| line == "true op"), overprints, "spot={spot}, discard={discard}");
+    }
+}
+
+#[test]
+fn eps_contour_fallback_warns_about_mixed_inks() {
+    let first = GradientStop { plates: Some([0.3, 0.0, 0.0, 0.0]), ..spot_stop(0.0, "Gold Ink", GOLD, 0.5) };
+    let mut doc = over_budget_plate_contour(first, false);
+    doc.swatches.push(vectorcraft_color::Swatch { name: "Gold Ink".into(), paint: Paint::solid(GOLD), global: true, spot: true });
+    let page = crate::scene::Scene::new(&doc, &opts(&doc)).run();
+    assert!(page.warnings.iter().any(|w| w.contains("cannot preserve mixed inks")), "{:?}", page.warnings);
+}
+
+#[test]
+fn eps_contour_failure_warns_even_with_a_transparent_first_stop() {
+    let mut first = GradientStop::new(0.0, Color::gray(1.0));
+    first.opacity = 0.0;
+    let doc = over_budget_plate_contour(first, false);
+    let page = crate::scene::Scene::new(&doc, &opts(&doc)).on_plate(true).run();
+    assert_eq!(page.body.lines().filter(|line| *line == "f").count(), 1, "only the backing artwork is drawn");
+    assert!(page.warnings.iter().any(|w| w.contains("contour gradient") && w.contains("left out")), "{:?}", page.warnings);
+}
+
+#[test]
+fn eps_transparent_contour_strokes_skip_outline_failures() {
+    for opacity in [1.0, 0.0] {
+        let doc = doc_with(|d| {
+            let stops = [Color::BLACK, Color::WHITE]
+                .into_iter()
+                .enumerate()
+                .map(|(i, color)| GradientStop { opacity, ..GradientStop::new(i as f32, color) })
+                .collect();
+            let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Contour, stops))));
+            let points: Vec<_> = (0..3200)
+                .map(|i| {
+                    let x = if i % 2 == 0 { 15.0 } else { 85.0 };
+                    Point::new(x, 20.0 + f64::from(i * 73 % 601) / 10.0)
+                })
+                .collect();
+            let shape = PathData::single(craft_geom::SubPath::polyline(&points, false));
+            let mut stroke = path(d, shape, Paint::None, paint, 4.0);
+            stroke.appearance.stroke_mut().unwrap().profile = Some(vectorcraft_doc::WidthProfile::lens());
+            let backing = path(d, shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)), Paint::solid(Color::BLACK), Paint::None, 0.0);
+            vec![backing, stroke]
+        });
+        let page = crate::scene::Scene::new(&doc, &opts(&doc)).run();
+        assert_eq!(page.body.lines().filter(|line| *line == "f").count(), 1);
+        assert_eq!(page.warnings.iter().any(|w| w.contains("contour stroke outline")), opacity > 0.0, "{:?}", page.warnings);
+    }
+}
+
+#[test]
+fn eps_empty_contour_exports_without_a_fallback() {
+    let doc = doc_with(|d| {
+        let mut shape = shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0));
+        shape.subpaths.extend(shape.subpaths.clone());
+        let gradient = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]);
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+        let mut node = path(d, shape, paint, Paint::None, 0.0);
+        node.appearance.fill_mut().unwrap().overprint = true;
+        let NodeKind::Path { rule, .. } = &mut node.kind else { panic!("expected a path") };
+        *rule = craft_geom::FillRule::EvenOdd;
+        vec![node]
+    });
+    let options = EpsOptions { overprint: Overprint::Preserve, ..opts(&doc) };
+    let page = crate::scene::Scene::new(&doc, &options).with_max_body(1).run();
+    assert!(page.body.is_empty());
+    assert!(!page.warnings.iter().any(|w| w.contains("contour gradient")), "{:?}", page.warnings);
+    assert!(!page.warnings.iter().any(|w| w.contains("was left out")), "{:?}", page.warnings);
+}
+
+#[test]
+fn eps_clear_contour_samples_do_not_draw_the_first_stop_under_a_tight_budget() {
+    let make = |last_opacity| {
+        doc_with(|d| {
+            let stops = vec![
+                GradientStop::new(0.0, Color::BLACK),
+                GradientStop { opacity: last_opacity, ..GradientStop::new(0.0, Color::WHITE) },
+                GradientStop { opacity: last_opacity, ..GradientStop::new(1.0, Color::WHITE) },
+            ];
+            let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Contour, stops))));
+            vec![path(d, shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0)), paint, Paint::None, 0.0)]
+        })
+    };
+    for level in Level::ALL {
+        let visible = make(1.0);
+        let options = EpsOptions { level, ..opts(&visible) };
+        let limited = |doc| crate::scene::Scene::new(doc, &options).with_max_body(96).run();
+        assert!(crate::scene::Scene::new(&visible, &options).run().warnings.iter().any(|w| w.contains("as raster images")));
+        let fallback = limited(&visible);
+        assert!(fallback.body.lines().any(|line| line == "f"));
+        assert!(fallback.warnings.iter().any(|w| w.contains("uses its first color stop")));
+        let clear = limited(&make(0.0));
+        assert!(clear.body.is_empty(), "{level:?}: {}", clear.body);
+        assert!(clear.warnings.iter().all(|w| !w.contains("contour gradient")), "{:?}", clear.warnings);
+    }
+}
+
+#[test]
+fn eps_clear_contour_stops_skip_an_oversized_fill_outline() {
+    let make = |opacity| {
+        doc_with(|d| {
+            let mut shape = shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0));
+            shape.subpaths = vec![shape.subpaths[0].clone(); 1100];
+            let stops = vec![
+                GradientStop { opacity, ..GradientStop::new(0.0, Color::BLACK) },
+                GradientStop { opacity, ..GradientStop::new(1.0, Color::WHITE) },
+            ];
+            let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Contour, stops))));
+            vec![path(d, shape, paint, Paint::None, 0.0)]
+        })
+    };
+    for opacity in [0.0, 1.0] {
+        let doc = make(opacity);
+        let page = crate::scene::Scene::new(&doc, &opts(&doc)).run();
+        assert_eq!(page.body.lines().any(|line| line == "f"), opacity > 0.0);
+        assert_eq!(page.warnings.iter().any(|w| w.contains("contour gradient")), opacity > 0.0, "{:?}", page.warnings);
+    }
+}
+
+#[test]
+fn eps_contour_coverage_budgets_the_cached_image_reference() {
+    let build = |count| {
+        let mut doc = doc_with(|d| {
+            let stops = vec![GradientStop::new(0.0, Color::rgb8(220, 80, 10)), GradientStop::new(1.0, Color::BLACK)];
+            let mut gradient = Gradient::new(GradientKind::Contour, stops);
+            gradient.dither = true;
+            let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+            (0..count).map(|_| path(d, shapes::ellipse(Rect::new(10.0, 10.0, 74.0, 74.0)), paint.clone(), Paint::None, 0.0)).collect()
+        });
+        doc.raster_effects_ppi = 144.0;
+        doc
+    };
+    let one = build(1);
+    let two = build(2);
+    let o = EpsOptions { level: Level::Two, ..opts(&two) };
+    let single = crate::scene::Scene::new(&one, &o).run();
+    let full = crate::scene::Scene::new(&two, &o).run();
+    // The second ellipse clips up to 128 rows of five path elements at two pixels per point.
+    let coverage_bytes = 128 * 5 * 12;
+    let budget = (full.body.len() + full.setup.len()).max(single.body.len() + coverage_bytes) + 1024;
+    let reused = crate::scene::Scene::new(&two, &o).with_max_body(budget).run();
+    assert!(reused.body == full.body && reused.setup == full.setup, "both placements fit as references: {:?}", reused.warnings);
+    assert!(reused.body.matches("VCim").count() > single.body.matches("VCim").count());
+    let skipped = crate::scene::Scene::new(&two, &o).with_max_body(single.body.len() + 1).run();
+    assert!(skipped.warnings.iter().any(|w| w.contains("uses its first color stop")), "{:?}", skipped.warnings);
 }

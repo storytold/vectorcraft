@@ -85,24 +85,63 @@ fn outline_points(font: &skrifa::FontRef<'_>, gid: GlyphId, depth: usize, visits
 /// The family used when a requested family is unknown (Illustrator's Myriad Pro analogue).
 pub const FALLBACK_FAMILY: &str = "Source Sans 3";
 
-/// The fonts every database starts with (feature `bundled-fonts`, on by default).
-#[cfg(feature = "bundled-fonts")]
-pub(super) static BUNDLED: &[&[u8]] = &[
-    include_bytes!("../../../../assets/fonts/SourceSans3-Regular.ttf"),
-    include_bytes!("../../../../assets/fonts/SourceSans3-Semibold.ttf"),
-    include_bytes!("../../../../assets/fonts/SourceSans3-Bold.ttf"),
-    include_bytes!("../../../../assets/fonts/SourceSans3-It.ttf"),
-    include_bytes!("../../../../assets/fonts/SourceSerif4-Regular.ttf"),
-    include_bytes!("../../../../assets/fonts/Inter-Regular.ttf"),
-    include_bytes!("../../../../assets/fonts/Inter-Medium.ttf"),
-    include_bytes!("../../../../assets/fonts/Inter-SemiBold.ttf"),
-    include_bytes!("../../../../assets/fonts/JetBrainsMono-Regular.ttf"),
-];
+/// Inter Regular, one of the [`BUNDLED`] fonts, which the interface's font stack uses too. A
+/// desktop build reads it from the font folder, and it is `None` when the folder lacks it or its
+/// face can't be read.
+#[cfg(all(feature = "bundled-fonts", not(target_arch = "wasm32"), not(embedded_fonts)))]
+pub(crate) fn inter_regular() -> Option<&'static [u8]> {
+    crate::font_folder::FOLDER.bundled("Inter-Regular.ttf")
+}
+
+/// Inter Regular, one of the [`BUNDLED`] fonts, which the interface's font stack uses too.
+#[cfg(all(feature = "bundled-fonts", any(target_arch = "wasm32", embedded_fonts)))]
+pub(crate) fn inter_regular() -> Option<&'static [u8]> {
+    Some(INTER_REGULAR)
+}
+
+#[cfg(all(feature = "bundled-fonts", any(target_arch = "wasm32", embedded_fonts)))]
+static INTER_REGULAR: &[u8] = include_bytes!("../../../../assets/fonts/Inter-Regular.ttf");
+
+/// Without `bundled-fonts` there is no bundled Inter.
+#[cfg(not(feature = "bundled-fonts"))]
+pub(crate) fn inter_regular() -> Option<&'static [u8]> {
+    None
+}
+
+/// Source Sans 3 Regular, the [`FALLBACK_FAMILY`]: the one bundled font compiled into desktop
+/// builds.
+#[cfg(all(feature = "bundled-fonts", not(target_arch = "wasm32"), not(embedded_fonts)))]
+static SOURCE_SANS_REGULAR: &[u8] = include_bytes!("../../../../assets/fonts/SourceSans3-Regular.ttf");
+
+/// The fonts every database starts with (feature `bundled-fonts`, on by default): Source Sans 3
+/// Regular, then the font folder's `assets/fonts` faces that it holds and that can be read.
+#[cfg(all(feature = "bundled-fonts", not(target_arch = "wasm32"), not(embedded_fonts)))]
+pub(super) static BUNDLED: std::sync::LazyLock<Vec<&'static [u8]>> = std::sync::LazyLock::new(|| {
+    let folder = &crate::font_folder::FOLDER;
+    std::iter::once(SOURCE_SANS_REGULAR).chain(crate::font_folder::list::BUNDLED_FONTS.iter().filter_map(|name| folder.bundled(name))).collect()
+});
+
+/// The fonts every database starts with (feature `bundled-fonts`, on by default), compiled in: web
+/// builds, and desktop builds made with `VECTORCRAFT_EMBED_FONTS=1`.
+#[cfg(all(feature = "bundled-fonts", any(target_arch = "wasm32", embedded_fonts)))]
+pub(super) static BUNDLED: std::sync::LazyLock<Vec<&'static [u8]>> = std::sync::LazyLock::new(|| {
+    vec![
+        include_bytes!("../../../../assets/fonts/SourceSans3-Regular.ttf"),
+        include_bytes!("../../../../assets/fonts/SourceSans3-Semibold.ttf"),
+        include_bytes!("../../../../assets/fonts/SourceSans3-Bold.ttf"),
+        include_bytes!("../../../../assets/fonts/SourceSans3-It.ttf"),
+        include_bytes!("../../../../assets/fonts/SourceSerif4-Regular.ttf"),
+        INTER_REGULAR,
+        include_bytes!("../../../../assets/fonts/Inter-Medium.ttf"),
+        include_bytes!("../../../../assets/fonts/Inter-SemiBold.ttf"),
+        include_bytes!("../../../../assets/fonts/JetBrainsMono-Regular.ttf"),
+    ]
+});
 
 /// Without `bundled-fonts` a database starts with none: the embedder adds its fonts
 /// ([`FontDb::add_font`]); until then text has no glyphs.
 #[cfg(not(feature = "bundled-fonts"))]
-pub(super) static BUNDLED: &[&[u8]] = &[];
+pub(super) static BUNDLED: std::sync::LazyLock<Vec<&'static [u8]>> = std::sync::LazyLock::new(Vec::new);
 
 /// An axis setting of a variable font: the axis tag (`wght`) and its value in user units (700).
 pub type Variation = ([u8; 4], f32);
@@ -131,9 +170,10 @@ pub struct VariationAxis {
 }
 
 /// Faces of variable fonts instanced at axis settings their named instances don't have
-/// ([`FontDb::instance`]). Each setting of a face keeps its id for the life of the process, so a
+/// ([`FontDb::instance`]). Each setting of a face keeps its id while the face is loaded, so a
 /// laid-out glyph's face can be found again ([`FontDb::face_by_id`]) after the built face was
-/// dropped to bound the memory the cache holds.
+/// dropped to bound the memory the cache holds. A rescan that drops the face drops its settings
+/// too, and the settings of the faces instanced from them ([`FontDb::load_system_fonts`]).
 #[derive(Default)]
 pub(super) struct Instances {
     /// The id of each face and setting.
@@ -149,6 +189,39 @@ pub(super) type InstanceKey = (u32, Vec<([u8; 4], u32)>);
 
 /// How many instanced faces [`Instances::live`] holds at most.
 pub(crate) const MAX_LIVE_INSTANCES: usize = 256;
+
+/// A font file's size in bytes (a suitcase font's resource fork's) and its modification time, or
+/// `None` for the time when the file system does not give one ([`FontFace::file_stamp`]).
+pub(super) type FileStamp = (u64, Option<std::time::SystemTime>);
+
+/// The [`FileStamp`] of the file at `path` now; `None` when its metadata cannot be read.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    // A suitcase font has nothing in its data fork: its fonts are in the resource fork.
+    let len = if meta.len() == 0 { crate::suitcase::fork_len(path) } else { meta.len() };
+    Some((len, meta.modified().ok()))
+}
+
+/// Whether a face read from `path` when it had `stamp` may join the loaded faces: true without a
+/// path or a stamp (a rescan checks a face without a stamp, [`FontDb::load_system_fonts`]), else
+/// whether the file's [`FileStamp`] is still `stamp`. Called with the faces' write lock held, so a
+/// rescan ([`FontDb::load_system_fonts`]) runs either before the check or after the face joins.
+/// Always true on wasm.
+pub(super) fn stamp_current(path: Option<&std::path::Path>, stamp: Option<FileStamp>) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        match (path, stamp) {
+            (Some(p), Some(s)) => file_stamp(p) == Some(s),
+            _ => true,
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (path, stamp);
+        true
+    }
+}
 
 #[derive(Clone)]
 pub(super) enum FontBytes {
@@ -181,6 +254,11 @@ pub struct FontFace {
     /// The file the face was read from (cataloged system fonts); `None` for the bundled fonts and
     /// fonts added as bytes.
     pub(super) path: Option<std::path::PathBuf>,
+    /// The [`FileStamp`] [`Self::path`] had just before the face's bytes were read from it; `None`
+    /// without a path, or when the file's metadata could not be read then. A rescan drops a face
+    /// whose file now has another stamp, or whose metadata can no longer be read, and a face
+    /// without a stamp whose file's metadata can now be read ([`FontDb::load_system_fonts`]).
+    pub(super) file_stamp: Option<FileStamp>,
     pub(crate) upem: f64,
     /// Ascender in font units (positive = up).
     pub(crate) ascent: f64,
@@ -748,6 +826,12 @@ impl FontFace {
     /// The file the face was read from (cataloged system fonts).
     pub fn path(&self) -> Option<&std::path::Path> {
         self.path.as_deref()
+    }
+    /// Is the face's file unchanged since the face was read from it: the same size and
+    /// modification time, as [`FontDb::load_read_face`] requires? True for a face without a file or
+    /// without a stamp.
+    pub fn file_unchanged(&self) -> bool {
+        stamp_current(self.path.as_deref(), self.file_stamp)
     }
     /// The bytes of the face's font file (a collection holds several faces).
     pub fn file_data(&self) -> &[u8] {

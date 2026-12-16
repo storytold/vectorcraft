@@ -657,9 +657,62 @@ struct Style {
     /// Key 35 at 1 (Standard): Standard Vertical Roman Alignment, half-width characters upright in
     /// a column. Any other value, or no key in the run, its character style or the defaults, is off.
     standard_vertical_roman: bool,
+    /// The dictionary language of the run, as a BCP 47 tag.
+    language: Option<&'static str>,
     /// Keys 49 and 50, Insert Aki Left and Right ([`CharStyle::aki_left`]), in 1/1000 em.
     aki_left: f64,
     aki_right: f64,
+}
+
+/// Dictionary languages in a text document's character features. Earlier EPS text uses a
+/// different numbering for the `XL` operator. Spelling reform variants use the same language
+/// tag when VectorCraft has one dictionary for them.
+fn dictionary_language(code: f64) -> Option<&'static str> {
+    Some(match code {
+        0.0 => "en-US",
+        1.0 => "fi",
+        2.0 => "fr",
+        3.0 => "fr-CA",
+        4.0 | 5.0 | 42.0 => "de",
+        6.0 | 44.0 => "de-CH",
+        7.0 => "it",
+        8.0 => "nb",
+        9.0 => "nn",
+        10.0 => "pt",
+        11.0 => "pt-BR",
+        12.0 => "es",
+        13.0 => "sv",
+        14.0 => "en-GB",
+        15.0 | 43.0 => "nl",
+        16.0 => "da",
+        17.0 => "ca",
+        18.0 => "ru",
+        19.0 => "uk",
+        20.0 => "bg",
+        21.0 => "sr",
+        22.0 => "cs",
+        23.0 => "pl",
+        24.0 => "ro",
+        25.0 => "el",
+        26.0 => "tr",
+        27.0 => "is",
+        28.0 => "hu",
+        29.0 => "zh",
+        30.0 => "ja",
+        39.0 => "ar",
+        41.0 => "fa",
+        49.0 => "hi",
+        50.0 => "mr",
+        51.0 => "bn",
+        52.0 => "pa",
+        53.0 => "gu",
+        54.0 => "or",
+        55.0 => "ta",
+        56.0 => "te",
+        57.0 => "kn",
+        58.0 => "ml",
+        _ => return None,
+    })
 }
 
 /// Insert Aki Left or Right as key `v` of a character style gives it, in 1/1000 em (the unit the
@@ -1056,12 +1109,14 @@ impl Texts {
         Some(Story { text, anchor, lines, frames, paras, runs, kerns, path_spacing, vertical, tabs_left_out: tabs_left_out.into() })
     }
 
-    /// A paragraph's attributes (`run`: its attributes, key 5, and the paragraph style it is based
-    /// on, key 6): its own keys, else those of its paragraph style and the ones that is based on,
-    /// else those of `[Normal Paragraph Style]`, else the document's.
+    /// A paragraph run is a direct sheet index or a dictionary of its own attributes (key 5)
+    /// and parent sheet (key 6). Missing attributes come from the sheet and its parents, then
+    /// `[Normal Paragraph Style]`, then the document defaults.
     fn para(&self, run: Option<&Val>) -> Para {
+        let sheet_index = |n: f64| (n >= 0.0 && n.fract() == 0.0).then_some(n as usize);
+        let direct_sheet = run.and_then(Val::num).and_then(sheet_index);
         let mut chain = vec![];
-        let mut at = run;
+        let mut at = direct_sheet.and_then(|i| self.para_sheets.get(i)).or(run);
         for _ in 0..=MAX_SHEETS_BASED_ON {
             let Some(style) = at else { break };
             chain.extend(style.get("5"));
@@ -1093,11 +1148,9 @@ impl Texts {
         let kinsoku = |s: &Val| s.get("27").and_then(|v| set(v, Kinsoku::None, &self.kinsoku_sets));
         let mojikumi = |s: &Val| s.get("28").and_then(|v| set(v, Mojikumi::None, &self.mojikumi_sets));
         Para {
-            style_name: run
-                .and_then(|style| style.get("6"))
-                .and_then(Val::num)
-                .filter(|i| i.is_finite() && i.fract() == 0.0 && *i >= 0.0)
-                .and_then(|i| self.para_style_names.get(i as usize))
+            style_name: direct_sheet
+                .or_else(|| run.and_then(|style| style.get("6")).and_then(Val::num).and_then(sheet_index))
+                .and_then(|i| self.para_style_names.get(i))
                 .and_then(Clone::clone)
                 .filter(|name| name != NORMAL_PARA_STYLE),
             kinsoku: levels().find_map(|s| kinsoku(s).flatten()),
@@ -1187,6 +1240,8 @@ impl Texts {
         let on = |k: &str| !matches!(pick(k), Some(Val::Bool(false)));
         let font = num("0").and_then(|i| self.fonts.get(i as usize)).filter(|f| !f.name.is_empty());
         let size = num("1").filter(|v| *v > 0.0 && *v < 1e5).unwrap_or(12.0);
+        let language =
+            chain.iter().copied().chain([&self.defaults]).find_map(|style| style.get("38").and_then(Val::num).and_then(dictionary_language));
         // Key 5 of a paint names the art style that paints it ([`Self::with_paints`]).
         let styled = |k: &str| pick(k).and_then(|p| p.get("5")).and_then(Val::str).and_then(|name| self.paints.get(name)).cloned();
         Style {
@@ -1230,6 +1285,7 @@ impl Texts {
             },
             tate_chu_yoko: num("35") == Some(3.0),
             standard_vertical_roman: num("35") == Some(1.0),
+            language,
             aki_left: aki(pick("49")),
             aki_right: aki(pick("50")),
         }
@@ -1906,6 +1962,7 @@ fn char_style(s: &Style, scale: f64, to_text: Affine) -> CharStyle {
         position: s.position,
         tate_chu_yoko: s.tate_chu_yoko,
         standard_vertical_roman: s.standard_vertical_roman,
+        language: s.language.map(str::to_owned),
         // In ems of the type's own size, so the art's scale does not apply.
         aki_left: s.aki_left,
         aki_right: s.aki_right,
@@ -2521,6 +2578,30 @@ mod tests {
         assert!(texts(b"/35 3").style(None).tate_chu_yoko && !texts(b"/35 3").style(None).standard_vertical_roman);
     }
 
+    #[test]
+    fn a_run_keeps_its_dictionary_language_and_named_style_default() {
+        let doc = b"/DocumentResources << /FontSet << /Resources [ ] >> /TextFrameSet << /Resources [ ] >> \
+            /StyleSheetSet << /Resources [ << /Resource << /Features << >> >> >> \
+            << /Resource << /Features << /Language 14 >> >> >> \
+            << /Resource << /Features << /Language 999 >> >> >> ] >> >> \
+            /DocumentObjects << /TextObjects [ ] /OriginalNormalStyleFeatures << /Language 2 >> >>";
+        let data = format!("%AI11_BeginTextDocument\n/AI11TextDocument : /ASCII85Decode ,\n{}\n%AI11_EndTextDocument\n", crate::ps::ascii85(doc));
+        let texts = Texts::read(data.as_bytes()).unwrap();
+        let language = |run: &[u8]| {
+            let style = texts.style(Some(&read(run).unwrap()));
+            char_style(&style, 1.0, Affine::IDENTITY).language
+        };
+        assert_eq!(language(b"/6 << >>").as_deref(), Some("fr"), "the document default");
+        assert_eq!(language(b"/5 1 /6 << >>").as_deref(), Some("en-GB"), "the named style");
+        assert_eq!(language(b"/5 2 /6 << >>").as_deref(), Some("fr"), "an invalid named style leaves the document default");
+        assert_eq!(language(b"/5 1 /6 << /38 3 >>").as_deref(), Some("fr-CA"), "the run's own language");
+        assert_eq!(language(b"/5 1 /6 << /38 0 >>").as_deref(), Some("en-US"), "an explicit English override");
+        for bad in [&b"-1"[..], b"3.5", b"(3)", b"999", b"true"] {
+            let run = [&b"/5 1 /6 << /38 "[..], bad, b" >>"].concat();
+            assert_eq!(language(&run).as_deref(), Some("en-GB"), "{}", String::from_utf8_lossy(bad));
+        }
+    }
+
     /// Keys 49 and 50 of a character style are Insert Aki Left and Right in 1/1000 em, each from the
     /// run, its character style and the styles that is based on, `[Normal Character Style]`, then the
     /// document's defaults. A run's own 0 wins over a style's value, a value past 1000 is 1000, and a
@@ -3085,6 +3166,7 @@ mod tests {
                     position: CharPosition::Normal,
                     tate_chu_yoko: false,
                     standard_vertical_roman: false,
+                    language: None,
                     aki_left: 0.0,
                     aki_right: 0.0,
                 },

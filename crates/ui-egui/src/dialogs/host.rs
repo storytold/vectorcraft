@@ -42,6 +42,9 @@ pub(crate) struct HeldOptions {
 /// Rolls back what a held dialog did, when it is cancelled.
 pub(crate) type Cancel = Box<dyn FnOnce(&mut VectorcraftApp)>;
 
+/// What a held dialog's OK runs with its answer; an `Err` keeps the dialog open with the reason under its rows.
+pub(crate) type HeldOk<A> = Box<dyn FnMut(&mut VectorcraftApp, &A) -> Result<(), String>>;
+
 /// Runs one held dialog's pass; `Some(cancelled)` once the dialog is gone.
 type Drain = Box<dyn FnMut(&mut VectorcraftApp) -> Option<bool>>;
 
@@ -148,8 +151,8 @@ pub(crate) fn preview_canvas(app: &VectorcraftApp) -> Option<egui::Id> {
 
 /// A parameter dialog's Preview box over a document canvas.
 pub(crate) trait PreviewsOn {
-    /// Shows the Preview box when `on`, and then registers `canvas` (from [`preview_canvas`]): the modal layer's
-    /// scrim leaves that canvas undimmed, so the preview shows its true colors, and the wheel still moves the view.
+    /// Shows the Preview box when `on`, and then registers `canvas` (from [`preview_canvas`]): the modal layer leaves
+    /// that canvas open to the wheel, which still moves the view.
     fn previews_on(self, on: bool, canvas: Option<egui::Id>) -> Self;
 }
 
@@ -190,10 +193,11 @@ pub(crate) fn reset_top(app: &mut VectorcraftApp) -> Result<Value, String> {
 }
 
 /// Pushes the app's facts into the dialogs that convert against them (Create Object Mosaic against the selected
-/// image, Width Point Edit against the selected stroke).
+/// image, Width Point Edit against the selected stroke), and loads the tool settings of a machine chosen in Cut.
 pub(crate) fn sync(app: &mut VectorcraftApp) {
     super::object_mosaic::sync(app);
     super::width_point::sync(app);
+    super::cut::sync(app);
 }
 
 macro_rules! pumps {

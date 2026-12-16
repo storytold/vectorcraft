@@ -130,6 +130,7 @@ pub(crate) fn series_marks_in(doc: &Document, roots: &[NodeId]) -> Vec<NodeId> {
 
 /// Group Selection on a graph series targets its constituent marks and legend swatch, not a
 /// group-level appearance which the generated art does not inherit. Other ids pass through.
+/// The given order is kept, and expanded targets are deduplicated by first occurrence.
 pub(crate) fn paint_targets(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     let members = series_members(doc);
     if members.is_empty() {
@@ -149,8 +150,8 @@ pub(crate) fn paint_targets(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
             _ => out.push(*id),
         }
     }
-    out.sort_unstable();
-    out.dedup();
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|id| seen.insert(*id));
     out
 }
 
@@ -257,6 +258,18 @@ pub(crate) fn capture_series_top_paints(doc: &mut Document, edited: &[(NodeId, b
         if !*fill && *bands.entry((r.graph, r.index)).or_insert_with(drawn) {
             continue;
         }
+        // The graph draws its marks along its own axes and then turns them with it, so a gradient is kept as it stands
+        // on the mark along those axes.
+        let to_frame = doc.node(r.graph).map_or(craft_geom::Affine::IDENTITY, super::edit::own_frame);
+        let framed;
+        let node = if to_frame == craft_geom::Affine::IDENTITY {
+            node
+        } else {
+            let mut n = node.clone();
+            n.transform(to_frame, false);
+            framed = n;
+            &framed
+        };
         let (paint, width) = shown_paint(node, *fill);
         let width = (!*fill).then_some(width);
         captures.push((r.graph, r.index, *fill, paint, width, paint_box(node, width)));
@@ -686,6 +699,12 @@ fn graph_labels(doc: &Document) -> HashMap<NodeId, (NodeId, Role)> {
         }
     });
     out
+}
+
+/// The labels a graph generates among `ids` (see [`graph_label_of`]), each graph's labels read once.
+pub(crate) fn graph_labels_among(doc: &Document, ids: &[NodeId]) -> std::collections::HashSet<NodeId> {
+    let mut own = HashMap::new();
+    ids.iter().copied().filter(|id| graph_label_of(doc, *id, &mut own).is_some()).collect()
 }
 
 /// The graph and kind of generated label `id`, as [`graph_labels`] finds it. Only the graphs among its parent and

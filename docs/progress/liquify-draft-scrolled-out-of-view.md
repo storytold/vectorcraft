@@ -1,0 +1,1 @@
+While Tool Options is visible, a canvas press uses the pending plain number from a focused Liquify field even if the field is scrolled out of view. Typing, pasting, cutting, composing text, or pressing an editing key while the field is out of view clears the pending number for the canvas press.

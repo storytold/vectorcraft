@@ -31,6 +31,88 @@ fn fill_gradient(s: &Session, id: NodeId) -> GradientPaint {
 }
 
 #[test]
+fn contour_gradient_creation_requires_an_opt_in_and_keeps_valid_geometry() {
+    let mut s = session();
+    let id = rect(&mut s, 60.0, 60.0, 90.0, 90.0);
+    let gradient = json!({"kind": "contour", "contour": {"direction": "outward", "distance": 14.0}});
+    let params = json!({"gradient": gradient});
+    for command in ["paint.setFill", "paint.setStroke"] {
+        assert!(s.execute(command, &params).is_err(), "{command} must respect the preference");
+    }
+    assert!(s.execute("paint.editGradient", &gradient).is_err());
+    s.execute("prefs.set", &json!({"key": "showContourGradient", "value": true})).unwrap();
+    s.execute("paint.setFill", &params).unwrap();
+    let before = fill_gradient(&s, id);
+    let visible = node(&s, id).visual_bounds().unwrap();
+    assert!(visible.width() > node(&s, id).geometric_bounds().unwrap().width());
+    assert!(s.execute("paint.editGradient", &json!({"contour": {"distance": 0}})).is_err());
+    assert_eq!(fill_gradient(&s, id), before);
+    s.execute("paint.setFill", &json!({"defaultsOnly": true, "color": "#ff0000"})).unwrap();
+    let default = s.paint.fill.clone();
+    s.execute("paint.editGradient", &json!({"id":id.0,"contour": {"direction": "inward"}})).unwrap();
+    assert_eq!(s.paint.fill, default, "geometry edits target the contour without changing the drawing default");
+    let readback = vectorcraft_tools::params::gradient_params(&fill_gradient(&s, id));
+    assert_eq!(readback["contour"], json!({"direction": "inward", "distance": 14.0}));
+    assert!(node(&s, id).visual_bounds().unwrap().width() < visible.width());
+    let bytes = vectorcraft_format::save(&s.doc().unwrap().doc, false);
+    let opened = vectorcraft_format::load(&bytes).unwrap();
+    assert_eq!(opened.node(id).unwrap().appearance.fill_paint(), node(&s, id).appearance.fill_paint());
+    assert!(s.execute("object.expand", &json!({"object": false, "fill": true, "stroke": false})).unwrap_err().to_string().contains("Contour"));
+    assert_eq!(opened.node(id).unwrap().appearance.fill_paint(), node(&s, id).appearance.fill_paint());
+}
+
+#[test]
+fn a_contour_drawing_default_leaves_selected_vector_gradient_edits_available() {
+    let mut s = session();
+    let id = rect(&mut s, 60.0, 60.0, 90.0, 90.0);
+    s.execute("paint.setFill", &json!({"gradient": {"kind": "linear"}})).unwrap();
+    s.execute("prefs.set", &json!({"key": "showContourGradient", "value": true})).unwrap();
+    s.execute("paint.setFill", &json!({"defaultsOnly": true, "gradient": {"kind": "contour"}})).unwrap();
+    let default = s.paint.fill.clone();
+    s.execute("paint.editGradient", &json!({"id": id.0, "angle": 40.0, "spread": "repeat"})).unwrap();
+    let gradient = fill_gradient(&s, id);
+    assert_eq!(gradient.angle, 40.0);
+    assert!(gradient.gradient.is_spread());
+    assert_eq!(s.paint.fill, default);
+}
+
+#[test]
+fn contour_gradient_exports_write_an_image_and_report_the_conversion() {
+    let mut s = session();
+    rect(&mut s, 60.0, 60.0, 90.0, 90.0);
+    s.execute("prefs.set", &json!({"key": "showContourGradient", "value": true})).unwrap();
+    s.execute("paint.editGradient", &json!({"kind": "contour", "contour": {"direction": "outward", "distance": 14.0}})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let (xml, warnings) = vectorcraft_svg::export_with_report(doc, &vectorcraft_svg::ExportOptions::default());
+    assert!(xml.contains("<image"), "{xml}");
+    assert!(warnings.iter().any(|w| w.contains("contour gradients")), "{warnings:?}");
+    let raster = vectorcraft_svg::import(&xml).unwrap();
+    let mut image = false;
+    raster.walk(|n| image |= matches!(n.kind, vectorcraft_doc::NodeKind::Image(_)));
+    assert!(image, "SVG import reads back the exported image");
+
+    for (command, options) in [
+        ("document.exportPdf", json!({})),
+        ("document.exportPdf", json!({"compatibility":"1.3"})),
+        ("document.exportEps", json!({"previewFormat":"none", "thumbnails": false})),
+    ] {
+        let out = s.execute(command, &options).unwrap();
+        let warnings = out["warnings"].as_array().unwrap();
+        assert!(warnings.iter().any(|w| w.as_str().is_some_and(|w| w.contains("contour gradients"))), "{command}: {warnings:?}");
+        let bytes = vectorcraft_format::base64_decode(out["dataBase64"].as_str().unwrap()).unwrap();
+        if command == "document.exportPdf" {
+            let readback = vectorcraft_pdf::import(&bytes).unwrap();
+            let mut image = false;
+            readback.walk(|n| image |= matches!(n.kind, vectorcraft_doc::NodeKind::Image(_)));
+            assert!(image, "PDF import reads back the exported image");
+        } else {
+            let marker = b"/ImageType";
+            assert!(bytes.windows(marker.len()).any(|w| w == marker), "EPS should include a contour image");
+        }
+    }
+}
+
+#[test]
 fn new_gradient_defaults_follow_the_cmyk_document_mode() {
     for kind in ["linear", "radial", "conic", "diamond", "freeform"] {
         let mut s = Session::new();
@@ -164,7 +246,7 @@ fn gradient_commands_refuse_a_number_or_boolean_given_as_text() {
     ];
     let wrong = not_refused(&mut s, &calls);
     assert!(wrong.is_empty(), "not refused: {wrong:#?}");
-    s.execute("paint.editGradient", &json!({"angle": 30, "reverse": false, "stroke": null, "stops": stops(json!(50))})).unwrap();
+    s.execute("paint.editGradient", &json!({"angle": 30, "reverse": false, "stops": stops(json!(50))})).unwrap();
     let g = fill_gradient(&s, id);
     assert_eq!((g.angle, g.gradient.stops[0].tint), (30.0, 0.5));
 }
@@ -271,6 +353,219 @@ fn run_gradient(p: &Paint) -> &GradientPaint {
         Paint::Gradient(g) => g,
         p => panic!("expected a gradient, got {p:?}"),
     }
+}
+
+#[test]
+fn stop_patch_keeps_coincident_stops_in_order_when_location_is_unchanged() {
+    let mut s = session();
+    let id = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.execute("paint.setFill", &json!({"gradient": {"stops": [{"offset": 0.5, "color": "#ff0000"}, {"offset": 0.5, "color": "#0000ff"}]}})).unwrap();
+    let before = fill_gradient(&s, id);
+    assert_eq!(before.gradient.stops.len(), 2);
+    assert_ne!(before.gradient.stops[0].color, before.gradient.stops[1].color);
+    let undo = s.doc().unwrap().history.undo.len();
+    s.execute("paint.editGradient", &json!({"stop": {"index": 0, "offset": 0.5}})).unwrap();
+    assert_eq!(fill_gradient(&s, id), before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+}
+
+#[test]
+fn review_11354_art_stop_noop_keeps_defaults_and_remembered_gradient() {
+    let mut s = session();
+    let solid = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.execute("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
+    let original = node(&s, solid).appearance.clone();
+    s.execute("paint.editGradient", &json!({"kind": "linear", "defaultsOnly": true})).unwrap();
+    let default = s.paint.fill.clone();
+    let remembered = s.last_gradient.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let patch = json!({"index": 0, "opacity": 0.25});
+    s.execute("paint.editGradient", &json!({"id": solid.0, "stop": patch})).unwrap();
+    assert_eq!(node(&s, solid).appearance, original);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    assert_eq!(s.paint.fill, default, "a stop edit that skips all art must preserve the default");
+    assert_eq!(s.last_gradient, remembered);
+    let next = rect(&mut s, 120.0, 0.0, 100.0, 100.0);
+    assert_eq!(fill_gradient(&s, next).gradient, run_gradient(&default).gradient);
+
+    s.execute("paint.editGradient", &json!({"stop": patch})).unwrap();
+    s.execute("paint.editGradient", &json!({"defaultsOnly": true, "stop": {"index": 0, "opacity": 0.75}})).unwrap();
+    let remembered = s.last_gradient.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    s.execute("paint.editGradient", &json!({"id": next.0, "stop": patch})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    assert_eq!(run_gradient(&s.paint.fill).gradient.stops[0].opacity, 0.75, "an already matching art stop must preserve the default");
+    assert_eq!(s.last_gradient, remembered, "an already matching art stop must preserve the remembered gradient");
+
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("paint.editGradient", &json!({"stop": patch})).unwrap();
+    assert_eq!(run_gradient(&s.paint.fill).gradient.stops[0].opacity, 0.25);
+}
+
+#[test]
+fn stop_patch_preserves_distinct_text_runs_and_undo() {
+    for stroke in [false, true] {
+        let mut s = session();
+        let id = text(&mut s, 100.0, 200.0);
+        s.execute(
+            "paint.editGradient",
+            &json!({"stroke": stroke, "stops": [
+                {"offset": 0, "color": "#ff0000", "opacity": 0.4},
+                {"offset": 1, "color": "#0000ff", "midpoint": 0.3}
+            ]}),
+        )
+        .unwrap();
+        let node = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap();
+        let vectorcraft_doc::NodeKind::Text(t) = &mut node.kind else { panic!("the fixture must contain text") };
+        if stroke {
+            t.runs[0].style.stroke_width = 0.0;
+        }
+        let mut other = t.runs[0].clone();
+        other.text = "Other".into();
+        let paint = if stroke { &mut other.style.stroke } else { &mut other.style.fill };
+        let Paint::Gradient(g) = paint else { panic!("the fixture must contain a gradient") };
+        g.gradient.kind = GradientKind::Radial;
+        g.gradient.stops[0].offset = 0.2;
+        g.gradient.stops[0].opacity = 0.7;
+        g.gradient.stops[1].color = Color::BLACK;
+        t.runs.push(other);
+        let before = s.doc().unwrap().doc.clone();
+        let runs = text_obj(&s, id).runs.clone();
+        let undo = s.doc().unwrap().history.undo.len();
+        let params = json!({"stroke": stroke, "stop": {"index": 0, "color": "#00ff00"}, "keepModel": true});
+        s.execute("paint.editGradient", &params).unwrap();
+        for (was, now) in runs.iter().zip(&text_obj(&s, id).runs) {
+            let mut expected = was.clone();
+            let paint = if stroke { &mut expected.style.stroke } else { &mut expected.style.fill };
+            let Paint::Gradient(g) = paint else { panic!("the fixture must contain a gradient") };
+            g.gradient.stops[0].set_color(Color::from_hex("#00ff00").unwrap(), None);
+            g.swatch = None;
+            assert_eq!(now, &expected);
+        }
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+        s.execute("paint.editGradient", &params).unwrap();
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "an unchanged stop adds no undo step");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc, before);
+    }
+}
+
+#[test]
+fn stop_patch_preserves_lower_appearance_rows_in_a_group() {
+    for grouped in [false, true] {
+        let mut s = session();
+        let a = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+        s.execute("paint.editGradient", &json!({"kind": "linear"})).unwrap();
+        s.execute("appearance.addFill", &json!({})).unwrap();
+        let top = node(&s, a).appearance.items.iter().rposition(|row| row.is_fill()).unwrap();
+        s.execute("paint.setFill", &json!({"item": top, "color": "#00ff00"})).unwrap();
+        let b = rect(&mut s, 200.0, 0.0, 100.0, 100.0);
+        s.execute("paint.editGradient", &json!({"item": 0, "kind": "radial"})).unwrap();
+        s.execute("appearance.addFill", &json!({})).unwrap();
+        let top = node(&s, b).appearance.items.iter().rposition(|row| row.is_fill()).unwrap();
+        s.execute("paint.setFill", &json!({"item": top, "color": "#0000ff"})).unwrap();
+        s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+        if grouped {
+            s.execute("object.group", &json!({})).unwrap();
+        }
+        let before = s.doc().unwrap().doc.clone();
+        let undo = s.doc().unwrap().history.undo.len();
+        s.execute("paint.editGradient", &json!({"item": 0, "target": "contents", "stop": {"index": 0, "color": "#ff00ff"}})).unwrap();
+        for id in [a, b] {
+            let mut expected = before.node(id).unwrap().appearance.clone();
+            let Paint::Gradient(mut g) = expected.paint_at(Some(0), true).unwrap().clone() else { panic!("the fixture must contain a gradient") };
+            g.gradient.stops[0].set_color(Color::from_hex("#ff00ff").unwrap(), None);
+            g.swatch = None;
+            expected.set_paint_at(Some(0), true, Paint::Gradient(g));
+            assert_eq!(node(&s, id).appearance, expected);
+        }
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc, before);
+    }
+}
+
+#[test]
+fn stop_patch_rejects_invalid_fields_without_edits() {
+    let mut s = session();
+    rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.execute("swatch.new", &json!({"name": "Ink", "color": "#003399"})).unwrap();
+    s.execute("paint.editGradient", &json!({})).unwrap();
+    for stop in [
+        json!({}),
+        json!({"index": -1, "color": "#ff0000"}),
+        json!({"index": 0, "color": "invalid"}),
+        json!({"index": 0, "colorMode": "unknown"}),
+        json!({"index": 0, "opacity": "half"}),
+        json!({"index": 0, "opacity": -1}),
+        json!({"index": 0, "opacity": 101}),
+        json!({"index": 0, "offset": -0.1}),
+        json!({"index": 0, "offset": 1.1}),
+        json!({"index": 0, "swatch": "Ink", "tint": -1}),
+        json!({"index": 0, "swatch": "Ink", "tint": 101}),
+        json!({"index": 0, "swatch": ""}),
+        json!({"index": 0, "swatch": "Missing"}),
+        json!({"index": 0, "swatch": "Ink", "color": "invalid"}),
+        json!({"index": 0, "color": "#ff0000", "extra": true}),
+        json!({"index": 0, "colorMode": "rgb", "color": "#ff0000"}),
+    ] {
+        let before = s.doc().unwrap().doc.clone();
+        let undo = s.doc().unwrap().history.undo.len();
+        assert!(s.execute("paint.editGradient", &json!({"stop": stop})).is_err(), "{stop}");
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    }
+    s.execute("paint.editGradient", &json!({"kind": "freeform"})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    assert!(s.execute("paint.editGradient", &json!({"stop": {"index": 0, "color": "#ff0000"}})).is_err());
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+}
+
+#[test]
+fn stop_patch_preserves_other_points_in_a_freeform_default() {
+    let mut s = session();
+    let id = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.execute("paint.editGradient", &json!({"kind": "freeform"})).unwrap();
+    s.execute("paint.freeform.addPoint", &json!({"at": [20, 30], "color": "#0000ff"})).unwrap();
+    let mut expected = fill_gradient(&s, id);
+    s.execute("select.none", &json!({})).unwrap();
+    s.paint.fill = Paint::Gradient(Box::new(expected.clone()));
+    s.execute("paint.editGradient", &json!({"stop": {"index": 0, "color": "#ff0000"}, "keepModel": true})).unwrap();
+    let mut freeform = expected.freeform.clone().unwrap();
+    freeform.points[0].color = Color::from_hex("#ff0000").unwrap();
+    expected.set_freeform(freeform);
+    expected.swatch = None;
+    assert_eq!(s.paint.fill, Paint::Gradient(Box::new(expected)));
+}
+
+#[test]
+fn stop_patch_keeps_existing_models_and_stores_new_colors_in_the_document_mode() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+    let id = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.execute(
+        "paint.setFill",
+        &json!({"gradient": {"stops": [
+        {"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}
+    ]}, "keepModel": true}),
+    )
+    .unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let mut expected = fill_gradient(&s, id);
+    let undo = s.doc().unwrap().history.undo.len();
+    s.execute("paint.editGradient", &json!({"stop": {"index": 0, "color": "#ff0000"}})).unwrap();
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    s.execute("paint.editGradient", &json!({"stop": {"index": 0, "color": "#00ff00"}})).unwrap();
+    let now = fill_gradient(&s, id);
+    assert!(matches!(now.gradient.stops[0].color, Color::Cmyk { .. }));
+    expected.gradient.stops[0].color = now.gradient.stops[0].color;
+    assert_eq!(now, expected, "the other stop keeps its native RGB model");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc, before);
 }
 
 #[test]
@@ -1683,7 +1978,7 @@ fn a_conic_gradient_is_set_edited_transformed_and_saved() {
         assert_eq!(fill_gradient(&s, id).gradient.kind, GradientKind::Conic, "{name}");
     }
     let e = s.execute("paint.editGradient", &json!({"kind": "spiral"})).unwrap_err().to_string();
-    assert!(e.contains("(linear, radial, conic, diamond, freeform)"), "{e}");
+    assert!(e.contains("(linear, radial, conic, diamond, freeform, contour)"), "{e}");
     // Placed, an angle turns the vector about the center.
     s.execute("paint.setGradientGeom", &json!({"start": [200, 150], "end": [260, 150], "aspect": 50})).unwrap();
     s.execute("paint.editGradient", &json!({"angle": 90})).unwrap();
@@ -1870,7 +2165,7 @@ fn a_diamond_gradient_is_set_edited_transformed_and_saved() {
     s.execute("paint.editGradient", &json!({"kind": "DIAMOND"})).unwrap();
     assert_eq!(fill_gradient(&s, id).gradient.kind, GradientKind::Diamond);
     let e = s.execute("paint.editGradient", &json!({"kind": "spiral"})).unwrap_err().to_string();
-    assert!(e.contains("(linear, radial, conic, diamond, freeform)"), "{e}");
+    assert!(e.contains("(linear, radial, conic, diamond, freeform, contour)"), "{e}");
     // Placed, an angle turns the vector about the center.
     s.execute("paint.setGradientGeom", &json!({"start": [200, 150], "end": [260, 150], "aspect": 50})).unwrap();
     s.execute("paint.editGradient", &json!({"angle": 90})).unwrap();
@@ -2272,4 +2567,57 @@ fn canceling_an_art_only_group_keeps_its_current_default_midpoint() {
     assert_eq!(node(&s, id).opacity, opacity, "the art-only edit is canceled");
     assert_eq!(s.paint.fill, restored.fill);
     assert_eq!(s.selected_gradient_midpoint(), Some(0), "the art-only group keeps the current default midpoint");
+}
+
+#[test]
+fn contour_drawing_default_allows_freeform_mode_edits() {
+    let mut s = session();
+    let id = rect(&mut s, 60.0, 60.0, 90.0, 90.0);
+    s.execute("paint.editGradient", &json!({"kind": "freeform", "mode": "points"})).unwrap();
+    s.execute("prefs.set", &json!({"key": "showContourGradient", "value": true})).unwrap();
+    s.execute("paint.setFill", &json!({"defaultsOnly": true, "gradient": {"kind": "contour"}})).unwrap();
+    let default = s.paint.fill.clone();
+    s.execute("paint.editGradient", &json!({"id": id.0, "mode": "lines"})).unwrap();
+    let edited = fill_gradient(&s, id);
+    assert_eq!(vectorcraft_tools::params::gradient_params(&edited)["freeform"]["mode"], "lines");
+    assert!(s.execute("paint.editGradient", &json!({"id": id.0, "mode": "invalid"})).is_err());
+    assert_eq!(fill_gradient(&s, id), edited);
+    assert_eq!(s.paint.fill, default);
+}
+
+#[test]
+fn contour_paint_refuses_selection_spanning_for_fill_and_stroke() {
+    let mut s = session();
+    let a = rect(&mut s, 60.0, 60.0, 90.0, 90.0);
+    let b = rect(&mut s, 260.0, 60.0, 90.0, 90.0);
+    s.execute("prefs.set", &json!({"key": "showContourGradient", "value": true})).unwrap();
+    for command in ["paint.setFill", "paint.setStroke"] {
+        let mut params = json!({"ids": [a.0, b.0], "gradient": {"kind": "contour"}, "span": "selection"});
+        let before = node(&s, a).appearance.clone();
+        let e = s.execute(command, &params).unwrap_err();
+        assert!(e.to_string().contains("span"), "{e}");
+        assert_eq!(node(&s, a).appearance, before);
+        params["span"] = json!("object");
+        s.execute(command, &params).unwrap();
+        params["span"] = json!("selection");
+        params["gradient"]["kind"] = json!("linear");
+        s.execute(command, &params).unwrap();
+    }
+}
+
+#[test]
+fn contour_character_stroke_bounds_follow_anisotropic_text_scaling() {
+    use craft_geom::Affine;
+    use vectorcraft_color::{ContourDirection, ContourGradient};
+    use vectorcraft_doc::{CharStyle, StrokeAlign, TextObject};
+
+    let g = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]);
+    let paint = GradientPaint { contour: Some(ContourGradient { direction: ContourDirection::Outward, distance: 20.0 }), ..GradientPaint::new(g) };
+    let style = CharStyle { stroke: Paint::Gradient(Box::new(paint)), stroke_width: 2.0, stroke_align: StrokeAlign::Inside, ..Default::default() };
+    let mut text = TextObject::point(Point::ORIGIN, "A", style);
+    let initial = text.char_stroke_outset();
+    text.transform(Affine::scale_non_uniform(4.0, 1.0));
+    assert!(text.char_stroke_outset() >= 4.0 * initial, "the bounds include the longer axis of the stroke contour");
+    text.runs[0].style.stroke = Paint::solid(Color::BLACK);
+    assert_eq!(text.char_stroke_outset(), 0.0, "an ordinary inside stroke has no outset");
 }

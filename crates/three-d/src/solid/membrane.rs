@@ -492,8 +492,6 @@ pub(super) fn material(outline: &[(Rect, craft_geom::SubPath)], cell: Rect) -> O
         outline.iter().filter(|(b, _)| b.x0 <= cell.x1 && cell.x0 <= b.x1 && b.y0 <= cell.y1 && cell.y0 <= b.y1).map(|(_, s)| s.clone()).collect(),
     );
     let rule = FillRule::NonZero;
-    let part =
-        vectorcraft_pathops::try_boolean(&r, rule, &near, rule, vectorcraft_pathops::BoolOp::Intersect, vectorcraft_pathops::DEFAULT_PRECISION)
-            .ok()?;
+    let part = craft_pathops::try_boolean(&r, rule, &near, rule, craft_pathops::BoolOp::Intersect, craft_pathops::DEFAULT_PRECISION).ok()?;
     rings(&part, rule, cell.width(), MAX_PLANE_POINTS).ok()
 }

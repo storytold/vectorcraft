@@ -64,6 +64,32 @@ fn ev(kind: PointerKind, x: f64, y: f64) -> PointerEvent {
     PointerEvent::new(kind, x, y)
 }
 
+#[test]
+fn nearby_anchor_labels_follow_isolation_at_the_same_document_revision() {
+    let mut d = Document::new(200.0, 200.0);
+    let layer = d.layers[0].id;
+    let first = d.alloc_id();
+    let second = d.alloc_id();
+    let anchor = Point::new(40.0, 40.0);
+    for (id, at) in [(first, anchor), (second, Point::new(80.0, 80.0))] {
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[at], false));
+        d.insert(Some(layer), 0, vectorcraft_doc::Node::path(id, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    }
+    let (selection, paint, memo) = (Selection::default(), paint(), PreviewMemo::default());
+    let c = ToolContext { revision: (1, 1), preview_memo: Some(&memo), anchor_path_labels: true, ..cx(&d, &selection, &paint) };
+    let p = anchor - Vec2::new(3.0, 3.0);
+    let label = Some((anchor, "anchor"));
+    assert_eq!(SelectionTool::nearby_guide_anchor(&c, p), label);
+    let measured = memo.measurements();
+    assert_eq!(SelectionTool::nearby_guide_anchor(&c, p), label, "repeated hover with the same scope");
+    assert_eq!(memo.measurements(), measured, "the second hover reuses the source boxes");
+    for (id, expected) in [(second, None), (first, label), (NodeId(u64::MAX), None)] {
+        let isolated = ToolContext { isolation: Some(id), ..c };
+        assert_eq!(SelectionTool::nearby_guide_anchor(&isolated, p), expected, "isolation scope {id:?}");
+    }
+    assert_eq!(SelectionTool::nearby_guide_anchor(&c, p), label);
+}
+
 /// A Selection tool press on a clip group's mask edge, where the art it clips lies over it,
 /// selects the clip group, as a press on the art inside does.
 #[test]
@@ -206,6 +232,40 @@ fn an_enclosing_marquee_measures_a_group_without_its_locked_guides() {
     assert!(crate::select::inside(&ToolContext { guides: true, ..cx(&d, &none, &p) }, r, vec![gid]).is_empty(), "shown and unlocked");
 }
 
+thread_local! {
+    pub(super) static HOVER_POINTS_MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn selection_reuses_a_hover_anchor_for_the_cursor_and_measures_after_changes() {
+    let (d, id) = doc_with_rect();
+    let selection = Selection::default();
+    let paint = paint();
+    let memo = PreviewMemo::default();
+    let context = ToolContext { revision: (1, 1), preview_memo: Some(&memo), smart_guides: true, snap_to_point: true, ..cx(&d, &selection, &paint) };
+    let mut tool = SelectionTool::default();
+    let at = Point::new(100.0, 100.0);
+    let count = || HOVER_POINTS_MEASURED.with(std::cell::Cell::get);
+    let start = count();
+    tool.pointer(&context, &ev(PointerKind::Move, at.x, at.y));
+    assert_eq!(tool.cursor(&context, at, Mods::default()), Cursor::ArrowHollow);
+    assert_eq!(count() - start, 1, "the pointer move and cursor share the anchor query");
+
+    let center = Point::new(150.0, 150.0);
+    assert_eq!(SelectionTool::hover_point(&context, center), Some((center, "center")));
+    let no_guides = ToolContext { smart_guides: false, ..context };
+    assert_eq!(SelectionTool::hover_point(&no_guides, center), None);
+
+    assert_eq!(SelectionTool::hover_point(&context, at), Some((at, "anchor")));
+    let mut moved = d.clone();
+    moved.node_mut(id).unwrap().transform(Affine::translate((150.0, 0.0)), false);
+    let after_edit = ToolContext { revision: (1, 2), doc: &moved, ..context };
+    assert_eq!(SelectionTool::hover_point(&after_edit, at), None);
+    let after_miss = count();
+    assert_eq!(SelectionTool::hover_point(&after_edit, at), None);
+    assert_eq!(count(), after_miss, "the cursor also reuses a miss");
+}
+
 /// #955: grabbed by an anchor and dropped near another object's anchor, the anchor lands
 /// exactly on it with Smart Guides, even where lining the bounds up would leave it beside it.
 #[test]
@@ -316,6 +376,23 @@ fn the_anchor_search_does_not_search_the_hit_path_twice() {
     d.insert(Some(l), 0, g).unwrap();
     let (s, p) = (Selection::default(), paint());
     assert_eq!(SelectionTool::hover_point(&cx(&d, &s, &p), c), Some((Point::new(304.0, 304.0), "anchor")));
+}
+
+#[test]
+fn the_anchor_search_keeps_the_first_rounded_distance_tie_at_the_reach() {
+    use vectorcraft_doc::{Appearance, Node};
+
+    let first = Point::new(4.0, 5e-8);
+    let second = Point::new(4.0, 0.0);
+    let pointer = Point::ZERO;
+    assert!((first - pointer).hypot2() > (second - pointer).hypot2());
+    assert_eq!(first.distance(pointer), second.distance(pointer));
+
+    let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[first, second], false));
+    let node = Node::path(NodeId(1), path, Appearance::default_art());
+    let mut budget = 3;
+    assert_eq!(anchor_near(&node, pointer, 4.0, &mut budget, None), Some(first));
+    assert_eq!(budget, 1);
 }
 
 /// #11235: while a mask is edited, a press on a selected Shaper original shape over the art the
@@ -1253,6 +1330,62 @@ fn a_move_snaps_the_grabbed_point_to_a_ruler_guide_with_smart_guides_on() {
     assert_eq!(dx(&ToolContext { snap_to_point: false, ..cx(&d, &s, &p) }, 172.0), 22.0);
 }
 
+/// A drag of the Selection tool to (172, 150) with `m` held: how far the move goes across, and
+/// whether it shows any snapping guide.
+fn moved_across(t: &mut SelectionTool, c: &ToolContext, m: Mods) -> (f64, bool) {
+    let a = t.pointer(c, &ev(PointerKind::Drag, 172.0, 150.0).with_mods(m));
+    let Some(Action::Preview(_, v)) = a.last() else { panic!("{a:?}") };
+    (v["matrix"][4].as_f64().unwrap(), !t.guides.is_empty())
+}
+
+/// #1745: Cmd/Ctrl pressed during a move suspends snapping while it is down. The grabbed point
+/// passes the ruler guide by, lands on it again once Cmd/Ctrl is let go, and passes it by again
+/// when Cmd/Ctrl is pressed once more.
+#[test]
+fn cmd_pressed_during_a_move_suspends_snapping() {
+    let (mut d, id) = doc_with_rect();
+    d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 173.4));
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let cmd = Mods { cmd: true, ..Mods::default() };
+    let mut t = SelectionTool::default();
+    t.pointer(&c, &ev(PointerKind::Down, 150.0, 150.0));
+    assert_eq!(moved_across(&mut t, &c, cmd), (22.0, false));
+    let (x, guided) = moved_across(&mut t, &c, Mods::default());
+    assert!((x - 23.4).abs() < 1e-9 && guided, "onto the guide: {x}");
+    assert_eq!(moved_across(&mut t, &c, cmd), (22.0, false));
+}
+
+/// #1745: a Cmd/Ctrl already down at the press does not suspend snapping: neither one held for
+/// the press itself nor one that lent the tool for the gesture (`lentByCmd`), whose press comes
+/// without it. Once that Cmd/Ctrl is let go, pressing it again suspends snapping.
+#[test]
+fn cmd_held_since_the_press_keeps_a_move_snapping() {
+    let (mut d, id) = doc_with_rect();
+    d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 173.4));
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let cmd = Mods { cmd: true, ..Mods::default() };
+    for lent in [false, true] {
+        let mut t = SelectionTool::default();
+        let press = if lent {
+            t.set_option("lentByCmd", &json!(true));
+            Mods::default()
+        } else {
+            cmd
+        };
+        t.pointer(&c, &ev(PointerKind::Down, 150.0, 150.0).with_mods(press));
+        let (x, guided) = moved_across(&mut t, &c, cmd);
+        assert!((x - 23.4).abs() < 1e-9 && guided, "lent: {lent}: onto the guide: {x}");
+        moved_across(&mut t, &c, Mods::default());
+        assert_eq!(moved_across(&mut t, &c, cmd), (22.0, false), "lent: {lent}");
+    }
+}
+
 /// #4312: a Shift move keeps to its line while its edges and centre land on a ruler guide, as a
 /// move without Shift does (#5746).
 #[test]
@@ -1617,22 +1750,71 @@ fn a_move_keeps_an_object_on_the_grid_when_its_center_is_off_it() {
     s.add(id);
     let p = paint();
     let cx = ToolContext { snap_to_grid: true, ..cx(&d, &s, &p) };
-    let moved = |to: (f64, f64)| {
+    let moved = |cx: &ToolContext<'_>, to: (f64, f64)| {
         let mut t = SelectionTool::default();
-        t.pointer(&cx, &ev(PointerKind::Down, 150.0, 150.0));
-        let a = t.pointer(&cx, &ev(PointerKind::Drag, to.0, to.1));
+        t.pointer(cx, &ev(PointerKind::Down, 150.0, 150.0));
+        let a = t.pointer(cx, &ev(PointerKind::Drag, to.0, to.1));
         let Some(Action::Preview(_, v)) = a.get(1) else { panic!("{a:?}") };
         Vec2::new(v["matrix"][4].as_f64().unwrap(), v["matrix"][5].as_f64().unwrap())
     };
-    let m = moved((158.0, 158.0));
+    let m = moved(&cx, (158.0, 158.0));
     assert!(moved_by(m, (0.0, 0.0)), "{m:?}");
-    let m = moved((181.0, 179.0));
+    let m = moved(&cx, (181.0, 179.0));
     assert!(moved_by(m, (40.0, 20.0)), "{m:?}");
+    let mut tool = SelectionTool::default();
+    tool.pointer(&cx, &ev(PointerKind::Down, 150.0, 150.0));
+    tool.pointer(&cx, &ev(PointerKind::Drag, 181.0, 179.0));
+    let marks = tool.overlays(&cx);
+    assert!(marks.iter().any(|o| matches!(o, Overlay::GridSnapGuide { a, b, .. } if a.x == 140.0 && b.x == 140.0)));
+    assert!(marks.iter().any(|o| matches!(o, Overlay::GridSnapGuide { a, b, .. } if a.y == 120.0 && b.y == 120.0)));
+    tool.pointer(&cx, &ev(PointerKind::Up, 181.0, 179.0));
+    assert!(!tool.overlays(&cx).iter().any(|o| matches!(o, Overlay::GridSnapGuide { .. })));
     // With Shift, level and diagonal moves by 8 come back to where they started too.
     let (m, _) = shift_moved(&cx, (158.0, 150.0));
     assert!(moved_by(m, (0.0, 0.0)), "{m:?}");
     let (m, _) = shift_moved(&cx, (158.0, 158.0));
     assert!(moved_by(m, (0.0, 0.0)), "{m:?}");
+
+    let near = ToolContext { force_snap_to_grid: false, ..cx };
+    let m = moved(&near, (158.0, 158.0));
+    assert!(moved_by(m, (8.0, 8.0)), "a move away from grid lines is free: {m:?}");
+    let m = moved(&near, (171.0, 158.0));
+    assert!(moved_by(m, (20.0, 8.0)), "only the edge near the grid line snaps: {m:?}");
+    let (m, _) = shift_moved(&near, (171.0, 150.0));
+    assert!(moved_by(m, (20.0, 0.0)), "the pull from a nearby grid line stays on the constrained axis: {m:?}");
+}
+
+/// Grid reach is measured perpendicular to the gridline, before traveling along Shift's line.
+#[test]
+fn a_proximity_grid_shift_move_uses_axis_distance() {
+    let (mut d, id) = doc_with_rect();
+    d.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 5 };
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let c = ToolContext { snap_to_grid: true, force_snap_to_grid: false, ..cx(&d, &s, &p) };
+    for (to, want) in [
+        ((168.5, 168.5), (20.0, 20.0)),
+        ((131.5, 168.5), (-20.0, 20.0)),
+        ((168.0, 168.0), (20.0, 20.0)),
+        ((167.9, 167.9), (17.9, 17.9)),
+        ((158.0, 158.0), (8.0, 8.0)),
+        ((150.0, 168.5), (0.0, 20.0)),
+    ] {
+        let (m, _) = shift_moved(&c, to);
+        assert!(moved_by(m, want), "{to:?}: {m:?}, expected {want:?}");
+    }
+    let delta = Vec2::new(197.9, 18.5);
+    let rotated = ToolContext { constrain_angle: -delta.y.atan2(delta.x).to_degrees(), ..c };
+    let (m, _) = shift_moved(&rotated, (150.0 + delta.x, 150.0 + delta.y));
+    assert!((m.y - 20.0).abs() < 1e-9, "the eligible y gridline wins: {m:?}");
+    assert!((m.x * delta.y - m.y * delta.x).abs() < 1e-9, "the move stays on its line: {m:?}");
+    let zoomed = ToolContext { zoom: 2.0, ..c };
+    let (m, _) = shift_moved(&zoomed, (168.5, 168.5));
+    assert!(moved_by(m, (18.5, 18.5)), "outside the zoomed reach: {m:?}");
+    let forced = ToolContext { force_snap_to_grid: true, ..zoomed };
+    let (m, _) = shift_moved(&forced, (158.0, 158.0));
+    assert!(moved_by(m, (0.0, 0.0)), "forced mode keeps reaching across the cell: {m:?}");
 }
 
 /// A Shift-constrained move with Snap to Pixel on puts the top-left on a whole pixel on the
@@ -2210,6 +2392,37 @@ fn handle_drag_scales() {
     assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, 300.0, 300.0)), vec![Action::Commit]);
 }
 
+/// At Selection & Anchor Display › Size 7 the canvas draws the box's handles 12 points square, so a
+/// press 5.5 screen points out from a corner handle's centre along each axis, on the drawn square,
+/// scales the selection at any zoom. At the default Size the handle is drawn 8 points square and
+/// the same press turns the selection from the rotate zone.
+#[test]
+fn a_press_on_a_large_handles_outer_rim_scales() {
+    let (d, id) = doc_with_rect();
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    for zoom in [1.0, 2.0] {
+        let rim = 200.0 + 5.5 / zoom;
+        let base = ToolContext { zoom, ..cx(&d, &s, &p) };
+        let mut t = SelectionTool::default();
+        assert_eq!(t.pointer(&base, &ev(PointerKind::Down, rim, rim)), vec![Action::Begin("Rotate".into())], "{zoom}");
+        let large = ToolContext { anchor_size: 7, ..base };
+        assert!(crate::select::bbox_handle_at(&large, Point::new(rim, rim)), "{zoom}");
+        let mut t = SelectionTool::default();
+        assert_eq!(t.cursor(&large, Point::new(rim, rim), Mods::default()), Cursor::ResizeNwSe, "{zoom}");
+        assert_eq!(t.pointer(&large, &ev(PointerKind::Down, rim, rim)), vec![Action::Begin("Scale".into())], "{zoom}");
+    }
+    // The drawn square stays square to the screen in a view turned 45°: a press 5.5 screen points
+    // right of and below the corner handle's centre, 7.8 pt along the box's own axes, scales.
+    let screen = turned_view(45.0);
+    let f = screen.unwrap_or_else(|| panic!("a turned view"));
+    let turned = ToolContext { screen, anchor_size: 7, ..cx(&d, &s, &p) };
+    let rim = Point::new(200.0, 200.0) + f.right * 5.5 + f.down * 5.5;
+    let mut t = SelectionTool::default();
+    assert_eq!(t.pointer(&turned, &ev(PointerKind::Down, rim.x, rim.y)), vec![Action::Begin("Scale".into())]);
+}
+
 #[test]
 fn backquote_move_uses_release_state_and_one_commit() {
     let (d, id) = doc_with_rect();
@@ -2347,8 +2560,9 @@ fn handle_drag_lands_what_it_moves_on_the_grid() {
     // The bottom-right corner, dragged to (213, 204), lands on (216, 207).
     let r = drag((200.0, 200.0), (213.0, 204.0), none);
     assert!(near(r, Rect::new(100.0, 100.0, 216.0, 207.0)), "{r:?}");
-    // Shift: the corner, at (213, 213) in proportion, lands on (216, 216), still square.
-    let r = drag((200.0, 200.0), (213.0, 204.0), Mods { shift: true, ..none });
+    // Shift: the corner, at (212, 212) on its diagonal nearest the pointer, lands on (216, 216),
+    // still square.
+    let r = drag((200.0, 200.0), (213.0, 211.0), Mods { shift: true, ..none });
     assert!(near(r, Rect::new(100.0, 100.0, 216.0, 216.0)), "{r:?}");
     // Alt: the right side lands on 216 and the left side mirrors it about the center.
     let r = drag((200.0, 150.0), (213.0, 150.0), Mods { alt: true, ..none });
@@ -2448,6 +2662,28 @@ fn handle_drag_snaps_to_anchors_and_ruler_guides_with_snap_to_point() {
     // Smart Guides on: the ruler guide, 2.5 px away, pulls the side too.
     let r = drag(&cx(&d, &s, &p), (200.0, 150.0), (233.0, 150.0));
     assert!(near(r, Rect::new(100.0, 100.0, 230.5, 200.0)), "{r:?}");
+}
+
+/// #1745: Cmd/Ctrl pressed during a handle drag suspends its snapping while it is down, as for a
+/// move; one that lent the tool for the gesture does not.
+#[test]
+fn cmd_pressed_during_a_handle_drag_suspends_snapping() {
+    let (mut d, id) = doc_with_rect();
+    d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 230.5));
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let cmd = Mods { cmd: true, ..Mods::default() };
+    let right = |t: &mut SelectionTool, m: Mods| scaled(&t.pointer(&c, &ev(PointerKind::Drag, 232.0, 150.0).with_mods(m))).x1;
+    let mut t = SelectionTool::default();
+    t.pointer(&c, &ev(PointerKind::Down, 200.0, 150.0));
+    assert!((right(&mut t, cmd) - 232.0).abs() < 1e-9, "follows the pointer");
+    assert!((right(&mut t, Mods::default()) - 230.5).abs() < 1e-9, "onto the guide");
+    let mut t = SelectionTool::default();
+    t.set_option("lentByCmd", &json!(true));
+    t.pointer(&c, &ev(PointerKind::Down, 200.0, 150.0));
+    assert!((right(&mut t, cmd) - 230.5).abs() < 1e-9, "a lent tool's Cmd/Ctrl keeps snapping");
 }
 
 /// Smart Guides › Measurement Labels, Transform Tools and Snapping Tolerance (#394): the
@@ -3234,6 +3470,88 @@ fn a_ruler_guide_under_the_centre_point_keeps_the_pointer() {
     assert!(drag.iter().any(|a| matches!(a, Action::Preview(cmd, _) if cmd == "guide.move")), "the guide drags: {down:?} {drag:?}");
 }
 
+/// #11385: a live triangle's centre point is the point it was drawn about, not the middle of its
+/// bounding box (15 pt higher), and a press there takes it.
+#[test]
+fn a_live_triangles_centre_point_is_where_it_was_drawn_about() {
+    let (d, id) = doc_with_live_triangle();
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let drawn_about = Point::new(200.0, 200.0);
+    let [(got, at)] = shown_centers(&c)[..] else { panic!("one centre point: {:?}", shown_centers(&c)) };
+    assert_eq!(got, id);
+    assert!(at.distance(drawn_about) < 1e-9, "{at:?}");
+    assert!(hit_center(&c, Point::new(200.0, 185.0), c.point_tol()).is_none(), "the box's middle is not the centre point");
+}
+
+/// #11385: a turned object's centre point is the middle of its box turned with it, so it stays put
+/// when the object turns about it; the middle of a box square to the page moves.
+#[test]
+fn a_turned_objects_centre_point_stays_put() {
+    let (mut d, id) = doc_with_live_triangle();
+    let n = d.node_mut(id).unwrap();
+    // A plain path: the triangle without its live shape, showing its centre point.
+    if let NodeKind::Path { live, .. } = &mut n.kind {
+        *live = None;
+    }
+    n.edit_attrs(|a| a.show_center = Some(true));
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let before = shown_centers(&cx(&d, &s, &p))[0].1;
+    assert!(before.distance(Point::new(200.0, 185.0)) < 1e-9, "{before:?}");
+    let turn = Affine::translate(before.to_vec2()) * Affine::rotate(-37f64.to_radians()) * Affine::translate(-before.to_vec2());
+    d.node_mut(id).unwrap().transform(turn, false);
+    let after = shown_centers(&cx(&d, &s, &p))[0].1;
+    assert!(after.distance(before) < 1e-9, "{before:?} → {after:?}");
+}
+
+/// #11385: the Selection tool's rotate zone turns a single live triangle about the point it was
+/// drawn about, where its centre point is.
+#[test]
+fn the_rotate_zone_turns_a_live_triangle_about_its_centre_point() {
+    let (d, id) = doc_with_live_triangle();
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let mut t = SelectionTool::default();
+    // Just outside the box's top-right corner, (251.96, 140).
+    assert_eq!(t.pointer(&c, &ev(PointerKind::Down, 259.0, 133.0)), vec![Action::Begin("Rotate".into())]);
+    let drag = t.pointer(&c, &ev(PointerKind::Drag, 300.0, 260.0));
+    let Some(Action::Preview(_, v)) = drag.iter().find(|a| matches!(a, Action::Preview(cmd, _) if cmd == "object.transform")) else {
+        panic!("a rotate preview: {drag:?}")
+    };
+    let m: Vec<f64> = v["matrix"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+    let m = Affine::new([m[0], m[1], m[2], m[3], m[4], m[5]]);
+    let drawn_about = Point::new(200.0, 200.0);
+    assert!((m * drawn_about).distance(drawn_about) < 1e-9, "{m:?}");
+    assert!((m * Point::new(200.0, 140.0)).distance(Point::new(200.0, 140.0)) > 1.0, "it turns");
+}
+
+/// #11385: a single live triangle gives the rotate tools its drawn-about center only alone: with
+/// one of its anchors direct-selected, or with a ruler guide selected beside it, the rotate zone
+/// turns about the middle of the selection's box.
+#[test]
+fn selected_anchors_or_guides_turn_a_live_triangle_about_its_box() {
+    let (d, id) = doc_with_live_triangle();
+    let mut alone = Selection::default();
+    alone.add(id);
+    let p = paint();
+    let b = OrientedBox::aligned(Rect::new(150.0, 150.0, 250.0, 220.0));
+    assert!(single_shape_center(&d, &alone).is_some_and(|c| c.distance(Point::new(200.0, 200.0)) < 1e-9));
+    let mut anchors = alone.clone();
+    anchors.anchors.entry(id).or_default().insert((0, 0));
+    assert_eq!(single_shape_center(&d, &anchors), None, "an anchor selected");
+    assert_eq!(rotate_pivot(&cx(&d, &anchors, &p), &b), b.center(), "an anchor selected");
+    let mut guides = alone.clone();
+    guides.guides.push(id);
+    assert_eq!(single_shape_center(&d, &guides), None, "a guide selected");
+    assert_eq!(rotate_pivot(&cx(&d, &guides, &p), &b), b.center(), "a guide selected");
+}
+
 /// #6437: in Outline view, where an image is drawn as its frame, a click inside it on the edge of
 /// a path behind selects that path, with the image selected or not. In Preview the image takes
 /// the click.
@@ -3384,4 +3702,693 @@ fn a_press_near_an_anchor_of_a_selected_group_member_grabs_it_by_that_anchor() {
         let moved = (v["matrix"][4].as_f64().unwrap(), v["matrix"][5].as_f64().unwrap());
         assert!((moved.0 - 200.0).abs() < 1e-9 && moved.1.abs() < 1e-9, "smart guides {smart_guides}, snap to point {snap_to_point}: {moved:?}");
     }
+}
+
+#[test]
+fn a_shear_measurement_appears_only_after_the_threshold_and_clears_on_finish() {
+    let (d, id) = doc_with_rect();
+    let (mut s, p) = (Selection::default(), paint());
+    s.add(id);
+    let c = ToolContext { transform_tools_guides: true, ..cx(&d, &s, &p) };
+    for (cancel, crosses) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut t = SelectionTool::default();
+        t.pointer(&c, &ev(PointerKind::Down, 160.0, 92.0));
+        assert!(t.pointer(&c, &ev(PointerKind::Drag, 161.0, 92.0)).is_empty());
+        assert!(!t.overlays(&c).iter().any(|o| matches!(o, Overlay::Measure { .. })));
+        if crosses {
+            t.pointer(&c, &ev(PointerKind::Drag, 180.0, 92.0));
+            assert!(t.overlays(&c).iter().any(|o| matches!(o, Overlay::Measure { .. })));
+        }
+        if cancel {
+            t.key(&c, ToolKey::Escape, Mods::default());
+        } else {
+            t.pointer(&c, &ev(PointerKind::Up, 160.0, 92.0));
+        }
+        assert!(!t.overlays(&c).iter().any(|o| matches!(o, Overlay::Measure { .. })), "cancel: {cancel}");
+    }
+}
+
+#[test]
+fn a_shear_begins_only_at_the_threshold_and_cancels_only_after_beginning() {
+    let (d, id) = doc_with_rect();
+    let (mut s, p) = (Selection::default(), paint());
+    s.add(id);
+    let c = cx(&d, &s, &p);
+    for crosses in [false, true] {
+        for dropped in [false, true] {
+            let mut t = SelectionTool::default();
+            assert!(t.pointer(&c, &ev(PointerKind::Down, 160.0, 92.0)).is_empty());
+            assert!(t.pointer(&c, &ev(PointerKind::Drag, 161.0, 92.0)).is_empty());
+            if crosses {
+                let actions = t.pointer(&c, &ev(PointerKind::Drag, 180.0, 92.0));
+                assert!(matches!(actions.as_slice(), [Action::Begin(_), Action::Preview(_, _)]));
+                let again = t.pointer(&c, &ev(PointerKind::Drag, 181.0, 92.0));
+                assert!(matches!(again.as_slice(), [Action::Preview(_, _)]));
+            }
+            let actions = if dropped { t.drop_press(&c) } else { t.key(&c, ToolKey::Escape, Mods::default()) };
+            assert_eq!(actions.iter().any(|a| matches!(a, Action::Cancel)), crosses);
+            assert!(matches!(t.state, State::Idle));
+            assert!(t.pointer(&c, &ev(PointerKind::Down, 160.0, 92.0)).is_empty());
+        }
+    }
+    let external = ToolContext { interaction_doc: Some(&d), ..c };
+    for cancel in [false, true] {
+        let mut t = SelectionTool::default();
+        assert!(t.pointer(&external, &ev(PointerKind::Down, 160.0, 92.0)).is_empty());
+        assert!(t.pointer(&external, &ev(PointerKind::Drag, 180.0, 92.0)).is_empty(), "another interaction owns the preview");
+        let actions =
+            if cancel { t.key(&external, ToolKey::Escape, Mods::default()) } else { t.pointer(&external, &ev(PointerKind::Up, 180.0, 92.0)) };
+        assert!(actions.is_empty(), "another interaction must neither commit nor cancel");
+    }
+}
+
+/// Effect-free ancestors must not trigger recursive preview measurements on every hover.
+#[test]
+fn selection_edge_raster_margin_measures_only_effect_bearing_nodes() {
+    use vectorcraft_doc::{Appearance, Effect, Node};
+    let mut d = Document::new(200.0, 200.0);
+    let layer = d.layers[0].id;
+    let art = d.alloc_id();
+    let mut tree = Node::path(art, craft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), Appearance::default_art());
+    for _ in 0..32 {
+        tree = Node::new(d.alloc_id(), NodeKind::Group { children: vec![std::sync::Arc::new(tree)], clip: false });
+    }
+    let root = tree.id;
+    d.insert(Some(layer), 0, tree).unwrap();
+    let (mut s, p) = (Selection::default(), paint());
+    s.set([root]);
+    let at = Point::new(92.0, 40.0);
+    let mut measured = Vec::new();
+    assert!(!over_raster_margin_with(&cx(&d, &s, &p), at, |n| {
+        measured.push(n.id);
+        n.visual_bounds()
+    }));
+    assert!(measured.is_empty(), "effect-free art was measured: {measured:?}");
+    d.node_mut(art).unwrap().appearance.effects.push(Effect {
+        id: "stylize.dropShadow".into(),
+        params: json!({"x": 40, "y": 0, "blur": 0}),
+        visible: true,
+    });
+    assert!(over_raster_margin_with(&cx(&d, &s, &p), at, |n| {
+        measured.push(n.id);
+        n.visual_bounds()
+    }));
+    assert_eq!(measured, [art], "only the shadow-bearing node needs bounds");
+    measured.clear();
+    let memo = PreviewMemo::default();
+    let c = ToolContext { preview_memo: Some(&memo), ..cx(&d, &s, &p) };
+    for at in [at, Point::new(93.0, 40.0)] {
+        assert!(over_raster_margin_with(&c, at, |n| {
+            measured.push(n.id);
+            n.visual_bounds()
+        }));
+    }
+    assert_eq!(measured, [art], "moving the pointer reuses the source bounds");
+    let revised = ToolContext { revision: (1, 2), ..c };
+    assert!(over_raster_margin_with(&revised, at, |n| {
+        measured.push(n.id);
+        n.visual_bounds()
+    }));
+    assert_eq!(measured, [art, art], "a document revision invalidates the memo");
+}
+
+#[test]
+fn selection_edge_raster_margin_keeps_appearance_stacks_separate() {
+    use vectorcraft_doc::{Appearance, Effect, Node};
+
+    let mut d = Document::new(200.0, 200.0);
+    let layer = d.layers[0].id;
+    let id = d.alloc_id();
+    let mut art = Node::path(id, craft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), Appearance::default_art());
+    let shadow = Effect { id: "stylize.dropShadow".into(), params: json!({"x": 6, "y": 0, "blur": 0}), visible: true };
+    let mut fill = art.appearance.items[0].clone();
+    fill.effects_mut().push(shadow.clone());
+    art.appearance.items = vec![fill.clone(), fill];
+    d.insert(Some(layer), 0, art).unwrap();
+    let (mut s, p) = (Selection::default(), paint());
+    s.set([id]);
+    let at = Point::new(90.0, 40.0);
+    assert!(!over_raster_margin(&cx(&d, &s, &p), at), "parallel fills do not cast shadows of each other");
+    d.node_mut(id).unwrap().appearance.items[0].effects_mut().push(shadow);
+    assert!(over_raster_margin(&cx(&d, &s, &p), at), "two shadows within one fill accumulate");
+}
+
+#[test]
+fn selection_edge_raster_margin_prunes_unpainted_subtrees_and_keeps_visible_siblings() {
+    use vectorcraft_doc::{Appearance, Effect, Node};
+
+    for hidden in [true, false] {
+        let mut d = Document::new(200.0, 200.0);
+        let layer = d.layers[0].id;
+        let mut art = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), Appearance::default_art());
+        art.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({"x": 40, "y": 0, "blur": 0}), visible: true });
+        let mut sibling = art.clone();
+        sibling.id = d.alloc_id();
+        let sibling_id = sibling.id;
+        let mut unpainted = Node::new(d.alloc_id(), NodeKind::Group { children: vec![std::sync::Arc::new(art)], clip: false });
+        if hidden {
+            unpainted.visible = false;
+        } else {
+            unpainted.opacity = 0.0;
+        }
+        let root = d.alloc_id();
+        d.insert(
+            Some(layer),
+            0,
+            Node::new(root, NodeKind::Group { children: vec![std::sync::Arc::new(unpainted), std::sync::Arc::new(sibling)], clip: false }),
+        )
+        .unwrap();
+        let (mut s, p) = (Selection::default(), paint());
+        s.set([root]);
+        let mut measured = Vec::new();
+        assert!(over_raster_margin_with(&cx(&d, &s, &p), Point::new(92.0, 40.0), |n| {
+            measured.push(n.id);
+            n.visual_bounds()
+        }));
+        assert_eq!(measured, [sibling_id], "prune the unpainted subtree, then visit the painted sibling");
+    }
+}
+
+#[test]
+fn selection_edge_raster_free_transformed_group_skips_evaluation() {
+    use vectorcraft_doc::{Appearance, Effect, Node};
+
+    let mut d = Document::new(200.0, 200.0);
+    let layer = d.layers[0].id;
+    let child = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), Appearance::default_art());
+    let root = d.alloc_id();
+    let mut group = Node::new(root, NodeKind::Group { children: vec![std::sync::Arc::new(child)], clip: false });
+    group.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 2}), visible: true });
+    d.insert(Some(layer), 0, group).unwrap();
+    let (mut s, p) = (Selection::default(), paint());
+    s.set([root]);
+    let memo = PreviewMemo::default();
+    let c = ToolContext { preview_memo: Some(&memo), ..cx(&d, &s, &p) };
+    let mut evaluations = 0;
+    let measurements = std::cell::Cell::new(0);
+    let measure = |n: &Node| {
+        measurements.set(measurements.get() + 1);
+        n.visual_bounds()
+    };
+    for x in [90.0, 91.0, 92.0] {
+        assert!(!over_raster_margin_with_evaluator(&c, Point::new(x, 40.0), measure, |n| {
+            evaluations += 1;
+            vectorcraft_effects::evaluate_container(Some(&d), n)
+        }));
+    }
+    assert_eq!(evaluations, 0, "raster-free transformed art must not be evaluated for the shear strip");
+    assert_eq!(memo.measurements(), 0, "raster-free art needs no margin measurements");
+
+    // Once a child has raster art, evaluate the transformed container once per memo key.
+    let child_id = d.node(root).unwrap().children().unwrap()[0].id;
+    d.node_mut(child_id).unwrap().appearance.effects.push(Effect {
+        id: "stylize.dropShadow".into(),
+        params: json!({"x": 40, "y": 0, "blur": 0}),
+        visible: true,
+    });
+    let c = ToolContext { preview_memo: Some(&memo), revision: (1, 2), ..cx(&d, &s, &p) };
+    for x in [90.0, 91.0, 92.0] {
+        assert!(over_raster_margin_with_evaluator(&c, Point::new(x, 40.0), measure, |n| {
+            evaluations += 1;
+            vectorcraft_effects::evaluate_container(Some(&d), n)
+        }));
+    }
+    assert_eq!(evaluations, 1, "moving the pointer reuses the evaluated container art");
+    let measured = measurements.get();
+    assert!(measured > 0);
+    assert!(over_raster_margin_with_evaluator(&c, Point::new(93.0, 40.0), measure, |n| {
+        evaluations += 1;
+        vectorcraft_effects::evaluate_container(Some(&d), n)
+    }));
+    assert_eq!(measurements.get(), measured, "the same memo key needs no further measurements");
+    let revised = ToolContext { revision: (1, 3), ..c };
+    assert!(over_raster_margin_with_evaluator(&revised, Point::new(93.0, 40.0), measure, |n| {
+        evaluations += 1;
+        vectorcraft_effects::evaluate_container(Some(&d), n)
+    }));
+    assert_eq!(evaluations, 2, "a revision invalidates evaluated art");
+    assert!(measurements.get() > measured, "a revision remeasures evaluated descendants");
+}
+
+#[test]
+fn selection_edge_hard_shadow_uses_the_painted_silhouette() {
+    use vectorcraft_doc::{Appearance, Effect, Node};
+    for placement in ["object", "fill", "group"] {
+        let mut d = Document::new(400.0, 400.0);
+        let mut id = d.alloc_id();
+        let mut n = Node::path(id, craft_geom::shapes::ellipse(Rect::new(100.0, 100.0, 300.0, 300.0)), Appearance::default_art());
+        let shadow = Effect { id: "stylize.dropShadow".into(), params: json!({"x": 0, "y": -12, "blur": 0}), visible: true };
+        if placement == "group" {
+            id = d.alloc_id();
+            n = Node::group(id, vec![std::sync::Arc::new(n)]);
+        }
+        if placement == "fill" {
+            n.appearance.items[0].effects_mut().push(shadow);
+        } else {
+            n.appearance.effects.push(shadow);
+        }
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        let (mut s, paint) = (Selection::default(), paint());
+        s.set([id]);
+        let c = cx(&d, &s, &paint);
+        assert!(!over_raster_margin(&c, Point::new(150.0, 92.0)), "{placement}: blank corner of the shifted circle");
+        assert!(over_raster_margin(&c, Point::new(180.0, 92.0)), "{placement}: painted shadow");
+        assert!(!over_raster_margin(&c, Point::new(180.0, 70.0)), "{placement}: outside shadow bounds");
+        let node = d.node(id).unwrap();
+        assert!(raster_coverage(&c, node, Point::ORIGIN, &mut 0, &mut |_| None), "exhaustion keeps a conservative hit");
+        let mut hidden = node.clone();
+        hidden.visible = false;
+        assert!(!raster_coverage(&c, &hidden, Point::new(180.0, 92.0), &mut 100, &mut |_| None));
+        hidden.visible = true;
+        hidden.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 100}), visible: true });
+        assert!(raster_coverage(&c, &hidden, Point::ORIGIN, &mut 100, &mut |_| None), "failed evaluation keeps a conservative hit");
+    }
+}
+
+/// A hard shadow follows the remaining stroke band when trimming removes an inner lobe.
+#[test]
+fn hard_shadow_coverage_follows_trimmed_stroke_lobes() {
+    use craft_geom::{BezPath, PathData};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, AppearanceItem, Effect, LineCap, StrokeLayer};
+    use vectorcraft_effects::stroke::{
+        curve_may_have_inner_lobe, trimmed_stroke_hit, trimmed_stroke_hit_segment, trims_inner_lobes, with_trim_inner_lobes,
+    };
+
+    vectorcraft_doc::hit::set_trimmed_stroke_hit(trimmed_stroke_hit, trimmed_stroke_hit_segment, trims_inner_lobes, curve_may_have_inner_lobe);
+    let center = Point::new(200.0, 150.0);
+    let mut path = BezPath::new();
+    path.move_to(center + (30.0, 0.0));
+    let arc = kurbo::Arc::new(center, (30.0, 30.0), 0.0, 1.5 * std::f64::consts::PI, 0.0);
+    arc.to_cubic_beziers(0.01, |a, b, c| path.curve_to(a, b, c));
+    let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 150.0);
+    stroke.cap = LineCap::Butt;
+    let appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() };
+    let mut d = Document::new(800.0, 400.0);
+    let mut n = Node::path(d.alloc_id(), PathData::from_bezpath(&path), appearance);
+    let offset = Vec2::new(300.0, 0.0);
+    n.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({"x": offset.x, "y": offset.y, "blur": 0}), visible: true });
+    let (s, paint) = (Selection::default(), paint());
+    let c = cx(&d, &s, &paint);
+    let covers = |p| raster_coverage(&c, &n, p, &mut 100, &mut |_| None);
+    let lobe = center + offset + (14.0, -14.0);
+    assert!(with_trim_inner_lobes(false, || covers(lobe)));
+    with_trim_inner_lobes(true, || {
+        assert!(!covers(lobe));
+        assert!(covers(center + offset + (-42.0, 42.0)));
+    });
+}
+
+#[test]
+fn selection_edge_three_d_shadows_keep_conservative_coverage() {
+    use vectorcraft_doc::{Appearance, Effect, Node};
+    for effect in [vectorcraft_effects::ROTATE, vectorcraft_effects::CLASSIC_ROTATE] {
+        for placement in ["object", "fill", "stroke"] {
+            for grouped in [false, true] {
+                let mut d = Document::new(400.0, 400.0);
+                let mut appearance = Appearance::default_art();
+                if placement == "stroke" {
+                    appearance.items.retain(|i| matches!(i, vectorcraft_doc::AppearanceItem::Stroke(_)));
+                    appearance.stroke_mut().unwrap().width = 8.0;
+                }
+                let mut n = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 300.0)), appearance);
+                let project = Effect {
+                    id: effect.into(),
+                    params: json!({"rotationX": 0, "rotationY": 0, "rotationZ": 45, "shade": false, "surface": "none"}),
+                    visible: true,
+                };
+                if placement == "object" {
+                    n.appearance.effects.push(project);
+                } else {
+                    n.appearance.items[0].effects_mut().push(project);
+                }
+                let projected = vectorcraft_effects::solid_art_in(Some(&d), &n).expect("projected fixture");
+                let bounds = vectorcraft_effects::preview::visual_bounds(&d.symbol_boxes(), &n).unwrap();
+                let at = Point::new(bounds.center().x, bounds.y0 - 6.0);
+                assert!(at.y + 12.0 < 100.0, "shadow source is outside the original path");
+                let (mut s, paint) = (Selection::default(), paint());
+                assert!(
+                    raster_coverage(&cx(&d, &s, &paint), &projected, at + Vec2::new(0.0, 12.0), &mut 4096, &mut |_| None),
+                    "projected art really paints the shadow source"
+                );
+                let shadow = Effect { id: "stylize.dropShadow".into(), params: json!({"x": 0, "y": -12, "blur": 0}), visible: true };
+                if grouped {
+                    n = Node::group(d.alloc_id(), vec![std::sync::Arc::new(n)]);
+                    n.appearance.effects.push(shadow);
+                } else if placement == "object" {
+                    n.appearance.effects.push(shadow);
+                } else {
+                    n.appearance.items[0].effects_mut().push(shadow);
+                }
+                let id = n.id;
+                d.insert(Some(d.layers[0].id), 0, n).unwrap();
+                s.set([id]);
+                let c = cx(&d, &s, &paint);
+                assert!(over_raster_margin(&c, at), "{effect}, {placement}, grouped {grouped}: projected shadow");
+                assert!(!over_raster_margin(&c, at - Vec2::new(0.0, 30.0)), "outside the shadow broad phase");
+                let mut hidden = d.node(id).unwrap().clone();
+                hidden.visible = false;
+                assert!(!raster_coverage(&c, &hidden, at, &mut 4096, &mut |_| None));
+                let mut unprojected = if grouped { d.node(id).unwrap().children().unwrap()[0].as_ref().clone() } else { d.node(id).unwrap().clone() };
+                for fx in &mut unprojected.appearance.effects {
+                    if vectorcraft_effects::is_three_d(&fx.id) {
+                        fx.visible = false;
+                    }
+                }
+                for item in &mut unprojected.appearance.items {
+                    for fx in item.effects_mut() {
+                        if vectorcraft_effects::is_three_d(&fx.id) {
+                            fx.visible = false;
+                        }
+                    }
+                }
+                assert!(!raster_coverage(&c, &unprojected, at, &mut 4096, &mut |_| None), "disabled 3D leaves a real hole");
+            }
+        }
+    }
+}
+
+#[test]
+fn selection_edge_live_shadows_keep_conservative_coverage() {
+    use vectorcraft_doc::pattern::{RepeatKind, RepeatSpec};
+    use vectorcraft_doc::{Appearance, Effect, Node};
+    for kind in ["envelope", "blend", "repeat"] {
+        for grouped in [false, true] {
+            let mut d = Document::new(400.0, 400.0);
+            let source = std::sync::Arc::new(Node::path(
+                d.alloc_id(),
+                craft_geom::shapes::ellipse(Rect::new(100.0, 100.0, 300.0, 300.0)),
+                Appearance::default_art(),
+            ));
+            let content = vec![source];
+            let live = match kind {
+                "envelope" => NodeKind::Envelope {
+                    content,
+                    kind: Box::new(vectorcraft_doc::EnvelopeKind::Warp {
+                        style: "arc".into(),
+                        bend: 50.0,
+                        h: 0.0,
+                        v: 0.0,
+                        horizontal: true,
+                        version: 0,
+                    }),
+                    fidelity: 50.0,
+                    editing: false,
+                    options: Default::default(),
+                    frame: Box::new(Affine::IDENTITY),
+                },
+                "blend" => NodeKind::Blend { children: content, spec: Default::default() },
+                _ => NodeKind::Repeat(RepeatSpec {
+                    source: content,
+                    kind: RepeatKind::Radial {
+                        instances: 3,
+                        radius: 50.0,
+                        center: Point::new(200.0, 200.0),
+                        reverse_overlap: false,
+                        start_angle: 0.0,
+                        end_angle: 360.0,
+                    },
+                }),
+            };
+            let mut n = Node::new(d.alloc_id(), live);
+            if grouped {
+                n = Node::group(d.alloc_id(), vec![std::sync::Arc::new(n)]);
+            }
+            n.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({"x": 0, "y": -12, "blur": 0}), visible: true });
+            let id = n.id;
+            d.insert(Some(d.layers[0].id), 0, n).unwrap();
+            let (mut s, paint) = (Selection::default(), paint());
+            s.set([id]);
+            let c = cx(&d, &s, &paint);
+            // This point misses the source circle. Unevaluated live art cannot prove a hole
+            // there, including when an ordinary group casts the shadow from that live art.
+            assert!(over_raster_margin(&c, Point::new(150.0, 92.0)), "{kind}, grouped {grouped}: uncertain silhouette");
+            assert!(!over_raster_margin(&c, Point::new(150.0, 70.0)), "{kind}, grouped {grouped}: outside broad-phase bounds");
+            let mut hidden = d.node(id).unwrap().clone();
+            hidden.visible = false;
+            assert!(!raster_coverage(&c, &hidden, Point::new(150.0, 92.0), &mut 100, &mut |_| None));
+        }
+    }
+}
+
+#[test]
+fn selection_edge_brush_shadows_keep_conservative_coverage() {
+    use craft_geom::Shape;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Effect, Node};
+
+    for placement in ["object", "stroke", "group"] {
+        let mut d = Document::new(400.0, 400.0);
+        let mut lib = vectorcraft_brush::library(&d);
+        let (name, nib) = lib
+            .iter_mut()
+            .find_map(|brush| match &mut brush.kind {
+                vectorcraft_brush::BrushKind::Calligraphic(nib) => Some((brush.name.clone(), nib)),
+                _ => None,
+            })
+            .unwrap();
+        nib.size = 20.0;
+        nib.roundness = 100.0;
+        nib.variation = [0.0; 3];
+        vectorcraft_brush::store(&mut d, &lib);
+        let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+        ap.stroke_mut().unwrap().brush = Some(name);
+        let mut n = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 300.0)), ap);
+        let source = Point::new(180.0, 110.0);
+        let bp = n.stroke_path().unwrap();
+        assert!(!n.appearance.stroke().unwrap().hits(&bp, craft_geom::FillRule::NonZero, source, 0.0));
+        let art = vectorcraft_brush::expand(&d, &n).unwrap();
+        assert!(
+            art.children().unwrap().iter().any(|piece| piece.stroke_path().is_some_and(|bp| bp.winding(source) != 0)),
+            "brush art reaches past the ordinary stroke"
+        );
+        let shadow = Effect { id: "stylize.dropShadow".into(), params: json!({"x": 0, "y": -30, "blur": 0}), visible: true };
+        if placement == "group" {
+            n = Node::group(d.alloc_id(), vec![std::sync::Arc::new(n)]);
+        }
+        if placement == "stroke" {
+            n.appearance.stroke_mut().unwrap().effects.push(shadow);
+        } else {
+            n.appearance.effects.push(shadow);
+        }
+        let id = n.id;
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        let (mut s, paint) = (Selection::default(), paint());
+        s.set([id]);
+        let c = cx(&d, &s, &paint);
+        assert!(over_raster_margin(&c, source - Vec2::new(0.0, 30.0)), "{placement}: brush shadow keeps the margin protected");
+        assert!(!over_raster_margin(&c, Point::new(180.0, 50.0)), "{placement}: outside the broad-phase shadow bounds");
+    }
+}
+
+#[test]
+fn selection_edge_brushed_masks_keep_uncertain_coverage() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Node, OpacityMask};
+
+    let d = Document::new(400.0, 400.0);
+    let (s, paint) = (Selection::default(), paint());
+    let c = cx(&d, &s, &paint);
+    let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::WHITE), 2.0);
+    ap.stroke_mut().unwrap().brush = Some("unresolved brush".into());
+    let mut mask = OpacityMask::new(Node::path(NodeId(50), craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 300.0)), ap), true);
+    let at = Point::new(180.0, 110.0);
+    let known = vectorcraft_brush::library(&d)[0].name.clone();
+    for name in [known, "unresolved brush".into()] {
+        std::sync::Arc::make_mut(&mut mask.art).appearance.stroke_mut().unwrap().brush = Some(name);
+        for invert in [false, true] {
+            mask.invert = invert;
+            assert!(
+                crate::xform::eyedropper::sample_mask_value(&c, &mask, at).is_none(),
+                "brush coverage is uncertain, including unresolved definitions"
+            );
+        }
+    }
+    std::sync::Arc::make_mut(&mut mask.art).appearance.stroke_mut().unwrap().brush = None;
+    mask.invert = false;
+    assert_eq!(crate::xform::eyedropper::sample_mask_value(&c, &mask, at), Some(0.0), "ordinary strokes still establish holes");
+}
+
+#[test]
+fn selection_edge_knockout_masks_keep_uncertain_coverage() {
+    use std::sync::Arc;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Effect, Knockout, Node, OpacityMask};
+
+    for layer in [false, true] {
+        for nested in [false, true] {
+            for isolate in [false, true] {
+                for invert in [false, true] {
+                    let mut d = Document::new(200.0, 200.0);
+                    let mut art =
+                        Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), Appearance::default_art());
+                    art.appearance.effects.push(Effect {
+                        id: "stylize.dropShadow".into(),
+                        params: json!({"x": 40, "y": 0, "blur": 0}),
+                        visible: true,
+                    });
+                    let white = Node::path(
+                        d.alloc_id(),
+                        craft_geom::shapes::rectangle(Rect::new(85.0, 20.0, 120.0, 80.0)),
+                        Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0),
+                    );
+                    let mut half = white.clone();
+                    half.id = d.alloc_id();
+                    half.opacity = 0.5;
+                    let children = vec![Arc::new(white), Arc::new(half)];
+                    let mut group = if layer {
+                        let mut layer = Node::layer(d.alloc_id(), "Mask", vectorcraft_doc::LayerColor::Preset(0));
+                        *layer.children_mut().unwrap() = children;
+                        layer
+                    } else {
+                        Node::group(d.alloc_id(), children)
+                    };
+                    group.isolate = isolate;
+                    let (s, paint) = (Selection::default(), paint());
+                    let at = Point::new(92.0, 40.0);
+                    for plain in [Knockout::Off, Knockout::Neutral] {
+                        group.knockout = plain;
+                        let mut mask = OpacityMask::new(group.clone(), true);
+                        mask.invert = invert;
+                        assert_eq!(
+                            crate::xform::eyedropper::sample_mask_value(&cx(&d, &s, &paint), &mask, at).unwrap() > 0.0,
+                            !invert,
+                            "ordinary overlapping white art establishes coverage or an inverted hole"
+                        );
+                    }
+                    group.knockout = Knockout::On;
+                    if nested {
+                        group = Node::group(d.alloc_id(), vec![Arc::new(group)]);
+                    }
+                    let mut mask = OpacityMask::new(group, true);
+                    mask.invert = invert;
+                    assert!(
+                        crate::xform::eyedropper::sample_mask_value(&cx(&d, &s, &paint), &mask, at).is_none(),
+                        "knockout coverage remains uncertain: layer {layer}, nested {nested}, isolate {isolate}, invert {invert}"
+                    );
+                    let mut hidden = mask.clone();
+                    Arc::make_mut(&mut hidden.art).visible = false;
+                    assert_eq!(
+                        crate::xform::eyedropper::sample_mask_value(&cx(&d, &s, &paint), &hidden, at).unwrap() > 0.0,
+                        invert,
+                        "hidden knockout art retains known coverage"
+                    );
+                    art.extras_mut().mask = Some(Box::new(mask));
+                    let id = art.id;
+                    d.insert(Some(d.layers[0].id), 0, art).unwrap();
+                    let mut selected = Selection::default();
+                    selected.set([id]);
+                    let c = cx(&d, &selected, &paint);
+                    assert!(over_raster_margin(&c, at), "uncertain mask coverage protects the shadow");
+                    assert!(!over_raster_margin(&c, Point::new(130.0, 40.0)), "outside the shadow broad phase");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn selection_edge_mask_sampling_composites_alpha_and_keeps_uncertain_coverage() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Effect, Node, OpacityMask};
+    let d = Document::new(200.0, 200.0);
+    let (s, paint) = (Selection::default(), paint());
+    let c = cx(&d, &s, &paint);
+    let at = Point::new(40.0, 40.0);
+    for clip in [false, true] {
+        for invert in [false, true] {
+            for color in [Color::BLACK, Color::WHITE] {
+                let art = Node::path(
+                    NodeId(50),
+                    craft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)),
+                    Appearance::basic(Paint::solid(color), Paint::None, 0.0),
+                );
+                let mut mask = OpacityMask::new(art, clip);
+                mask.invert = invert;
+                let sample = |mask: &OpacityMask, at| crate::xform::eyedropper::sample_mask_value(&c, mask, at);
+                assert_eq!(sample(&mask, at).unwrap() > 0.0, (color == Color::WHITE) != invert);
+                assert_eq!(sample(&mask, Point::ORIGIN).unwrap() > 0.0, clip == invert);
+                std::sync::Arc::make_mut(&mut mask.art).opacity = 0.5;
+                assert!(sample(&mask, at).is_some());
+                if (!clip && color == Color::BLACK) || (clip && invert && color == Color::WHITE) {
+                    assert!(sample(&mask, at).unwrap() > 0.0, "partial alpha must not become a hole");
+                }
+                std::sync::Arc::make_mut(&mut mask.art).visible = false;
+                assert_eq!(sample(&mask, at).unwrap() > 0.0, clip == invert);
+                std::sync::Arc::make_mut(&mut mask.art).visible = true;
+                std::sync::Arc::make_mut(&mut mask.art).appearance.effects.push(Effect {
+                    id: "stylize.dropShadow".into(),
+                    params: json!({}),
+                    visible: true,
+                });
+                assert!(sample(&mask, at).is_none(), "uncertain effect coverage preserves the broad-phase hit");
+            }
+        }
+    }
+    let white = Node::path(
+        NodeId(60),
+        craft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)),
+        Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0),
+    );
+    let mut black = white.clone();
+    black.id = NodeId(61);
+    *black.appearance.items[0].paint_mut() = Paint::solid(Color::BLACK);
+    for alpha in [1.0, 0.5, 0.0] {
+        black.opacity = alpha;
+        let mask = OpacityMask::new(Node::group(NodeId(62), vec![std::sync::Arc::new(white.clone()), std::sync::Arc::new(black.clone())]), true);
+        let value = crate::xform::eyedropper::sample_mask_value(&c, &mask, at).unwrap();
+        assert_eq!(value > 0.0, alpha < 1.0, "black over white must composite before becoming coverage");
+    }
+}
+
+#[test]
+fn selection_edge_mask_coverage_qualifies_the_margin() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Effect, Node, OpacityMask};
+    for (color, invert, blocked) in
+        [(Color::WHITE, false, true), (Color::BLACK, false, false), (Color::WHITE, true, false), (Color::BLACK, true, true)]
+    {
+        let mut d = Document::new(200.0, 200.0);
+        let id = d.alloc_id();
+        let mut art = Node::path(id, craft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), Appearance::default_art());
+        art.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({"x": 40, "y": 0, "blur": 0}), visible: true });
+        let mask = Node::path(
+            d.alloc_id(),
+            craft_geom::shapes::rectangle(Rect::new(85.0, 20.0, 120.0, 80.0)),
+            Appearance::basic(Paint::solid(color), Paint::None, 0.0),
+        );
+        let mut mask = OpacityMask::new(mask, true);
+        mask.invert = invert;
+        art.extras_mut().mask = Some(Box::new(mask));
+        d.insert(Some(d.layers[0].id), 0, art).unwrap();
+        let (mut s, paint) = (Selection::default(), paint());
+        s.set([id]);
+        assert_eq!(over_raster_margin(&cx(&d, &s, &paint), Point::new(92.0, 40.0)), blocked, "{color:?}, invert {invert}");
+    }
+}
+
+/// The normal arrow needs no artwork hit when the selection is empty. Alt still needs the hit
+/// to show that it can copy the object, and shows the normal arrow on a miss.
+#[test]
+fn empty_selection_cursor_checks_art_only_with_alt() {
+    use vectorcraft_doc::locked_artboard_measures;
+
+    let (mut d, _) = doc_with_rect();
+    d.artboards[0].rect = Rect::new(350.0, 350.0, 450.0, 450.0);
+    d.artboards[0].locked = true;
+    let (s, p) = (Selection::default(), paint());
+    let c = ToolContext { snap_to_point: false, ..cx(&d, &s, &p) };
+    let t = SelectionTool::default();
+    let art = Point::new(150.0, 150.0);
+    let empty = Point::new(300.0, 300.0);
+    let alt = Mods { alt: true, ..Mods::default() };
+
+    let before = locked_artboard_measures();
+    assert_eq!(t.cursor(&c, art, Mods::default()), Cursor::Arrow);
+    assert_eq!(t.cursor(&c, empty, Mods::default()), Cursor::Arrow);
+    assert_eq!(locked_artboard_measures(), before, "the normal arrow requires no art walk");
+
+    assert_eq!(t.cursor(&c, art, alt), Cursor::SelectionMove);
+    assert!(locked_artboard_measures() > before, "Alt measures art against the locked artboard");
+    assert_eq!(t.cursor(&c, empty, alt), Cursor::Arrow);
 }

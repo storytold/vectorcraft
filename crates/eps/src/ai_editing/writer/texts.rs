@@ -31,7 +31,7 @@ use vectorcraft_doc::{
 use crate::{ai_ops, ps};
 
 /// What the text document holds of type, and what it leaves out.
-pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, horizontal and vertical scale, solid fill and its overprint, solid stroke and its weight, cap, join and miter limit, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation on or off, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi (for example underline, kerning, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, character and paragraph styles, tabs, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, and type on a path's effect, alignment and spacing and an end bracket at the very end of an open path) are left out of the editing data for other apps";
+pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, horizontal and vertical scale, solid fill and its overprint, solid stroke and its weight, cap, join and miter limit, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation on or off, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi (for example underline, kerning, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, character and paragraph styles, tabs, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, and type on a path's effect, alignment and spacing and an end bracket at the very end of an open path) are left out of the editing data for other apps";
 
 /// The version of the text document's form (`/98 << /0 n >>`), as the newest files users sent have it.
 const STREAM_VERSION: u32 = 14;
@@ -571,6 +571,7 @@ fn loses(t: &TextObject, fonts: &mut ResolvedFonts, links: &HashMap<LinkKey, Opt
         || t.optical_margin
         || t.system_layout
         || !t.fractional_widths
+        || t.type_path_appearance().is_some()
         || (matches!(t.kind, TextKind::Area { .. })
             && (t.area.inset != area.inset
                 || t.area.vertical_align != VerticalAlign::default()
@@ -622,14 +623,18 @@ struct FontRecord {
 /// variable font the setting of each of its axes (the named instance's, or the style's own Variable
 /// Font setting, clamped to the axis as layout clamps it); else its family and style as
 /// `family-style` (the family alone for Regular), the form the reader's `family_style` splits.
+/// A family named by another of its names (a localized family name, a full name or a PostScript
+/// name) is the installed face that name gives, as [`FontDb::canonical`] finds it. When another of
+/// a family's names asks for a style the family has no face in, the record keeps the name and
+/// style the style gives.
+///
+/// [`FontDb::canonical`]: vectorcraft_text::FontDb::canonical
 fn font_name(st: &CharStyle) -> FontRecord {
     let db = vectorcraft_text::FontDb::global();
+    let (family, style) = db.canonical(&st.font_family, &st.font_style);
     // The face of that family and style (the font database gives a fallback face for others).
     let record = |name: String| FontRecord { name, truetype: false, design: vec![], version: String::new() };
-    match db
-        .face_version(&st.font_family, &st.font_style, st.font_version.as_deref())
-        .filter(|f| f.family == st.font_family && f.style == st.font_style)
-    {
+    match db.face_version(&family, &style, st.font_version.as_deref()).filter(|f| f.family == family && f.style == style) {
         Some(face) => {
             let axes = face.axes();
             let design: Vec<f32> = axes
@@ -686,14 +691,19 @@ fn fixed(v: f32) -> i64 {
 /// the record it is written as (its name, and its version as the reader takes it, as its
 /// `char_style` does) the style's own, and the face they and the version read back resolve to the
 /// face of the style? A version that isn't installed draws in the face the font resolves to anyway.
+/// A family named by another of its names may come back under the family's own name
+/// ([`FontDb::canonical`]), which counts as itself.
+///
+/// [`FontDb::canonical`]: vectorcraft_text::FontDb::canonical
 fn font_kept(st: &CharStyle) -> bool {
     let record = font_name(st);
     let version = crate::import::record_version(&record.version);
     let (family, style, read) = crate::import::document_font(&record.name, version, None);
     let db = vectorcraft_text::FontDb::global();
     let face = |family: &str, style: &str, version: Option<&str>| db.face_version(family, style, version).map(|f| f.id());
-    family == st.font_family
-        && style == st.font_style
+    let named = |f: &str, s: &str| family == f && style == s;
+    let (own_family, own_style) = db.canonical(&st.font_family, &st.font_style);
+    (named(&st.font_family, &st.font_style) || named(&own_family, &own_style))
         && face(&family, &style, read.as_deref()) == face(&st.font_family, &st.font_style, st.font_version.as_deref())
 }
 

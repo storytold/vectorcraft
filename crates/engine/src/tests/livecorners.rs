@@ -11,6 +11,59 @@ use vectorcraft_doc::{AnchorRef, LiveCorners, LiveShape, NodeKind};
 
 use crate::*;
 
+#[test]
+fn an_edge_length_sizes_every_polygon_or_star_edge() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    for align in [false, true] {
+        s.execute("document.setup", &json!({"alignNewObjectsToPixelGrid": align})).unwrap();
+        for (command, params) in [
+            ("shape.polygon", json!({"cx": 100, "cy": 100, "sides": 5, "edgeLength": 24})),
+            ("shape.star", json!({"cx": 200, "cy": 200, "points": 6, "radius1": 30, "radius2": 10, "edgeLength": 24})),
+        ] {
+            let id = NodeId(s.execute(command, &params).unwrap()["id"].as_u64().unwrap());
+            let (path, live) = node_path(&s, id);
+            let anchors = &path.subpaths[0].anchors;
+            for (a, b) in anchors.iter().zip(anchors.iter().cycle().skip(1)) {
+                assert!((a.p.distance(b.p) - 24.0).abs() < 1e-9, "{command} with pixel alignment {align}: {a:?} to {b:?}");
+            }
+            if let Some(LiveShape::Star { r1, r2, .. }) = live {
+                assert!((r1 / r2 - 3.0).abs() < 1e-9);
+            }
+            assert!(!s.doc().unwrap().doc.node(id).unwrap().extras().pixel_aligned);
+            assert!(s.execute(command, &json!({"cx": 0, "cy": 0, "edgeLength": 0})).is_err());
+        }
+    }
+}
+
+#[test]
+fn optional_edge_length_parameters_reject_null_and_omission_keeps_the_radius() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    s.execute("document.setup", &json!({"alignNewObjectsToPixelGrid": true})).unwrap();
+    for (command, mut params) in [
+        ("shape.polygon", json!({"cx": 100, "cy": 100, "radius": 30, "edgeLength": null})),
+        ("shape.star", json!({"cx": 100, "cy": 100, "radius1": 30, "edgeLength": null})),
+    ] {
+        let before = s.doc().unwrap().doc.clone();
+        let undo = s.doc().unwrap().history.undo.len();
+        let error = s.execute(command, &params).unwrap_err().to_string();
+        assert!(error.contains("edgeLength"), "{error}");
+        assert!(s.doc().unwrap().doc == before);
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+        params.as_object_mut().unwrap().remove("edgeLength");
+        let id = NodeId(s.execute(command, &params).unwrap()["id"].as_u64().unwrap());
+        assert!(s.doc().unwrap().doc.node(id).unwrap().extras().pixel_aligned);
+        params["edgeLength"] = json!("24");
+        assert!(s.execute(command, &params).is_err());
+    }
+
+    assert!(s.execute("shape.star", &json!({"cx": 100, "cy": 100, "edgeLength": 24, "radius1": null})).is_err());
+    let id = NodeId(s.execute("shape.star", &json!({"cx": 100, "cy": 100, "edgeLength": 24})).unwrap()["id"].as_u64().unwrap());
+    let (_, Some(LiveShape::Star { r1, r2, .. })) = node_path(&s, id) else { panic!("expected a live star") };
+    assert!((r1 / r2 - 2.0).abs() < 1e-9);
+}
+
 /// A 100 × 60 pt live rectangle at (10, 10), selected.
 fn session() -> (Session, NodeId) {
     let mut s = Session::new();
@@ -287,6 +340,65 @@ fn a_drag_previews_one_corner_and_commits_one_step() {
     s.commit_interaction().unwrap();
     assert_eq!(corners(&s, id), ([0.0, 0.0, 14.0, 0.0], [CornerKind::Round; 4], 5));
     assert_eq!(selected_anchors(&s, id), Some(anchors(&[2, 3])));
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+}
+
+#[test]
+fn direct_selection_drags_the_rounded_corner_of_an_expanded_octagon() {
+    use vectorcraft_tools::corners::CornerWidgets;
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+
+    let (mut s, _) = session();
+    let center = Point::new(200.0, 200.0);
+    let id = NodeId(s.execute("shape.polygon", &json!({"cx":center.x,"cy":center.y,"radius":100,"sides":8})).unwrap()["id"].as_u64().unwrap());
+    run(&mut s, json!({"id": id.0, "radius": 14, "corners": [0, 2, 4, 6]}));
+    let corner = BTreeSet::from([0]);
+    let before = node_path(&s, id).0.clone();
+    let rounded = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
+    let picks = rounded.anchors_of(&corner);
+    assert_eq!(picks.len(), 2);
+    let initial_radius = rounded.drawn_radius(0);
+    assert!(initial_radius > 0.0);
+    let ends: Vec<_> = picks.iter().map(|&(_, ai)| before.subpaths[0].anchors[ai].p).collect();
+    let bounds = craft_geom::Rect::from_points(ends[0], ends[1]);
+    let view = ViewInfo::default();
+    s.select_tool("directSelection", view).unwrap();
+    s.execute("select.anchors", &json!({"id":id.0,"anchors":picks,"mode":"set"})).unwrap();
+    let at = {
+        let st = s.doc().unwrap();
+        let widgets = CornerWidgets::showing(&st.doc, &st.selection, view.zoom, true, true, 180.0).unwrap();
+        let picked: Vec<_> = widgets.visible_on().filter(|&(_, _, picked)| picked).collect();
+        assert_eq!(picked.len(), 1);
+        picked[0].1
+    };
+    s.execute("object.expandShape", &json!({})).unwrap();
+    assert!(node_path(&s, id).1.is_none(), "the starting outline is expanded");
+    s.execute("select.none", &json!({})).unwrap();
+    let pointer = |s: &mut Session, kind, point: Point| s.pointer(&PointerEvent::new(kind, point.x, point.y), view).unwrap();
+    let from = Point::new(bounds.min_x() - 5.0, bounds.min_y() - 16.0);
+    let to = Point::new(bounds.max_x() + 5.0, bounds.max_y() + 5.0);
+    pointer(&mut s, PointerKind::Down, from);
+    pointer(&mut s, PointerKind::Drag, to);
+    pointer(&mut s, PointerKind::Up, to);
+    assert_eq!(selected_anchors(&s, id), Some(picks.clone()), "marquee picks the arc's two anchors");
+
+    let undo = s.doc().unwrap().history.undo.len();
+    let inward = at + (center - at).normalize() * 12.0;
+    pointer(&mut s, PointerKind::Down, at);
+    pointer(&mut s, PointerKind::Drag, inward);
+    pointer(&mut s, PointerKind::Up, inward);
+    let edited = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
+    assert!(edited.drawn_radius(0) > initial_radius, "dragging the widget increases the radius");
+    let after = node_path(&s, id).0;
+    assert_eq!(after.anchor_count(), before.anchor_count());
+    for (i, (old, new)) in before.subpaths[0].anchors.iter().zip(&after.subpaths[0].anchors).enumerate() {
+        if picks.contains(&(0, i)) {
+            assert!(old.p.distance(new.p) > 1.0, "the selected arc endpoint moves along its side");
+        } else {
+            assert!(old.p.distance(new.p) < 1e-8, "anchor {i} stays put: {old:?} to {new:?}");
+        }
+    }
+    assert_eq!(selected_anchors(&s, id), Some(picks));
     assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
 }
 
@@ -642,7 +754,7 @@ fn constrain_pie_keeps_each_ellipses_span() {
 
 /// Invert Pie and Make Sides Equal given as text or as another value that is not true or false are
 /// an error naming the key: the ellipse's pie, the polygon and the undo history stay as they were.
-/// True makes the change, and false and null leave the shape as it is.
+/// So is a null. True makes the change, and false leaves the shape as it is.
 #[test]
 fn invert_pie_and_make_sides_equal_refuse_a_boolean_given_as_text() {
     let mut s = Session::new();
@@ -666,13 +778,14 @@ fn invert_pie_and_make_sides_equal_refuse_a_boolean_given_as_text() {
         ("invertPie", json!({"id": ellipse.0, "pieEnd": 180, "invertPie": 1})),
         ("makeSidesEqual", json!({"id": polygon.0, "makeSidesEqual": "true"})),
         ("makeSidesEqual", json!({"id": polygon.0, "sides": 5, "makeSidesEqual": [true]})),
+        ("makeSidesEqual", json!({"id": polygon.0, "makeSidesEqual": null})),
     ] {
         let r = s.execute("object.setLiveShape", &p);
         let want = format!("`{key}` must be true or false");
         assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if *msg == want), "{p}: {r:?}");
         assert_eq!((undo(&s), shapes(&s)), before, "{p}");
     }
-    for p in [json!({"id": ellipse.0, "invertPie": false}), json!({"id": polygon.0, "makeSidesEqual": null})] {
+    for p in [json!({"id": ellipse.0, "invertPie": false}), json!({"id": polygon.0, "makeSidesEqual": false})] {
         run(&mut s, p);
     }
     assert_eq!((undo(&s), shapes(&s)), before);
