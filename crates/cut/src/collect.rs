@@ -1,5 +1,7 @@
 //! The paths a cut traces: every visible path's line among the objects, flattened.
 
+use std::collections::HashSet;
+
 use craft_geom::BezPath;
 use kurbo::common::solve_quadratic;
 use kurbo::{CubicBez, ParamCurve, PathEl, Point, QuadBez};
@@ -28,9 +30,10 @@ pub struct Design {
 /// ignores on `n`.
 pub fn ignored_appearance(n: &Node) -> impl Iterator<Item = &'static str> {
     let a = &n.appearance;
+    let rows = a.items.iter().filter(|i| i.visible()).flat_map(|i| i.effects());
     [
         n.extras().mask.as_ref().is_some_and(|m| !m.disabled).then_some(MASKS),
-        a.effects.iter().chain(a.items.iter().flat_map(|i| i.effects())).any(|e| e.visible).then_some(EFFECTS),
+        a.effects.iter().chain(rows).any(|e| e.visible).then_some(EFFECTS),
         matches!(&n.kind, NodeKind::Layer { clip: true, .. } | NodeKind::Group { clip: true, .. }).then_some(CLIPPED),
         n.is_compound_shape().then_some(COMPOUND_SHAPES),
     ]
@@ -40,6 +43,7 @@ pub fn ignored_appearance(n: &Node) -> impl Iterator<Item = &'static str> {
 
 /// The lines of the visible paths among `nodes` and inside them (groups, compound paths, layers),
 /// in paint order, each curve flattened to straight moves no further than `tolerance_pt` from it.
+/// Each node is visited only where first reached, even if also named in `nodes`.
 /// Guides, hidden objects and objects of other kinds are left out; [`Design::warnings`] names the
 /// kinds left out. [`Error::Invalid`] when `tolerance_pt` is not a positive number,
 /// [`Error::NothingToCut`] when no path has a length, [`Error::TooManyPoints`] past craft-plotter's
@@ -52,9 +56,10 @@ pub fn collect(nodes: &[&Node], tolerance_pt: f64) -> Result<Design, Error> {
     let mut points = 0usize;
     // Depth first, in paint order, without recursion: a selection can nest groups deeply.
     let mut stack: Vec<&Node> = nodes.iter().rev().copied().collect();
+    let mut visited = HashSet::new();
     let mut bez = BezPath::new();
     while let Some(n) = stack.pop() {
-        if !n.visible {
+        if !n.visible || !visited.insert(std::ptr::from_ref(n)) {
             continue;
         }
         for warning in ignored_appearance(n) {

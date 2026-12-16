@@ -727,6 +727,95 @@ fn an_image_under_a_geometry_effect_keeps_its_color_and_smoothing() {
     assert_eq!(seen, vec![(n.extras().colorize.clone(), true, true)]);
 }
 
+/// Standard base64 of `bytes`, with padding: the form a live effect gives its overlay's data in.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().fold(0_u32, |n, b| (n << 8) | u32::from(*b)) << (8 * (3 - chunk.len()));
+        for i in 0..4 {
+            let sextet = ((n >> (18 - 6 * i)) & 63) as usize;
+            out.push(if i <= chunk.len() { char::from(ALPHABET[sextet]) } else { '=' });
+        }
+    }
+    out
+}
+
+/// A live effect's overlay shows only with its geometry. Geometry past the chain's budget is left
+/// out, as drawing leaves it out, and the canvas then shows no overlay for it (#3807's review).
+#[test]
+fn an_overlay_is_left_out_with_geometry_past_the_budget() {
+    use vectorcraft_plugins::overlay::{FORMAT, Line, Overlay};
+    const ID: &str = "test.effects.overlay.budget";
+    let overlay = Overlay { lines: vec![Line { color: [0, 0, 255, 255], width: 2.0, points: vec![[1.0, 1.0], [9.0, 9.0]] }] };
+    // The plug-in answers any path with one of 8 anchors, and shows a line.
+    let corners: Vec<Point> = (0..8).map(|i| Point::new(f64::from(i), f64::from(i % 2) * 5.0)).collect();
+    let eight = PathData::single(SubPath::polyline(&corners, true));
+    let output = json!({"objects": [{"path": eight}], "overlay": {"format": FORMAT, "data": base64(&overlay.encode())}});
+    install_showing(ID, &output);
+    let effects = [fx(&vectorcraft_plugins::effect::effect_id(ID), json!({}))];
+    let square = PathData::single(SubPath::polyline(&[(0.0, 0.0), (9.0, 0.0), (9.0, 9.0), (0.0, 9.0)].map(|(x, y)| Point::new(x, y)), true));
+    let (bounds, ctx) = (square.bounds().unwrap(), GeomContext::default());
+    let shown = |budget: Budget| {
+        let mut overlays = Vec::new();
+        let path = crate::geometry::chain(&effects, &square, bounds, &ctx, budget, (None, Some((&mut overlays, &mut Steps::default()))));
+        (path, overlays.iter().map(|o| (**o).clone()).collect::<Vec<Overlay>>())
+    };
+    // Drawing runs the plug-in, which leaves its result in the cache the canvas reads.
+    assert_eq!(within(&effects, &square, Budget::EFFECTS), eight, "the plug-in's geometry, within the budget");
+    assert_eq!(shown(Budget::EFFECTS), (Some(eight.clone()), vec![overlay.clone()]), "the geometry fits: its overlay shows");
+    // A budget of the square's own 4 anchors: the plug-in's 8 don't fit, and the square stays.
+    let tight = Budget { anchors: 4, lines: usize::MAX };
+    assert_eq!(within(&effects, &square, tight), square, "drawing leaves the geometry out");
+    assert_eq!(shown(tight), (Some(square.clone()), vec![]), "and the canvas shows no overlay for it");
+    vectorcraft_plugins::registry::remove(ID);
+}
+
+/// Installs live-effect plug-in `id` at the level that shows overlays, answering any run with
+/// `output`.
+fn install_showing(id: &str, output: &Value) {
+    let manifest = vectorcraft_plugins::wat::showing_effect(id);
+    let module = wat::parse_str(vectorcraft_plugins::wat::returning(&manifest, &output.to_string())).unwrap();
+    vectorcraft_plugins::registry::install_bytes(&module).unwrap();
+}
+
+/// While a plug-in's result isn't in its cache, looking for an object's overlays again (when the
+/// cache changes) repeats only the plug-in's lookup: the Offset Path before it ran once, and its
+/// result comes from the object's steps. Without them it runs on every look (#3807's review).
+#[test]
+fn looking_again_repeats_only_the_plug_in_lookup() {
+    use vectorcraft_plugins::overlay::{FORMAT, Line, Overlay};
+    const ID: &str = "test.effects.overlay.steps";
+    let overlay = Overlay { lines: vec![Line { color: [0, 0, 255, 255], width: 0.0, points: vec![[1.0, 1.0], [9.0, 9.0]] }] };
+    install_showing(ID, &json!({"overlay": {"format": FORMAT, "data": base64(&overlay.encode())}}));
+    let effects = [fx("path.offsetPath", json!({"offset": 4.0, "joins": "round"})), fx(&vectorcraft_plugins::effect::effect_id(ID), json!({}))];
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let (bounds, ctx) = (square.bounds().unwrap(), GeomContext::default());
+    let offsets = || crate::geometry::OFFSET_SUBPATHS.with(std::cell::Cell::get);
+    let look = |steps: &mut Steps| {
+        let mut overlays = Vec::new();
+        let found = apply_geometry_bez_showing(&effects, &square.to_bezpath(), bounds, &ctx, (&mut overlays, steps)).is_some();
+        (found, overlays.len())
+    };
+    let mut steps = Steps::default();
+    let first = offsets();
+    assert_eq!(look(&mut steps), (false, 0), "the plug-in hasn't run");
+    let once = offsets();
+    assert!(once > first, "the first look offsets the square");
+    assert_eq!(look(&mut steps), (false, 0));
+    assert_eq!(offsets(), once, "looking again doesn't offset it again");
+    // Drawing runs the plug-in: the next look finds its result and its overlay, still without
+    // offsetting the square again.
+    apply_geometry(&effects, &square, bounds);
+    let drawn = offsets();
+    assert_eq!(look(&mut steps), (true, 1));
+    assert_eq!(offsets(), drawn);
+    // A look without the object's steps offsets the square again.
+    assert_eq!(look(&mut Steps::default()), (true, 1));
+    assert!(offsets() > drawn);
+    vectorcraft_plugins::registry::remove(ID);
+}
+
 /// What `effects` make of `path` within `budget`.
 fn within(effects: &[Effect], path: &PathData, budget: Budget) -> PathData {
     apply_geometry_within(effects, path, path.bounds().unwrap(), &GeomContext::default(), budget)
@@ -1881,6 +1970,41 @@ fn scribble_does_not_cross_holes() {
 }
 
 #[test]
+fn scribble_join_coverage_survives_either_fill_rule() {
+    let params = json!({
+        "angle": 0, "spacing": 20, "strokeWidth": 10, "curviness": 0,
+        "overlapVariation": 0, "spacingVariation": 0, "curvinessVariation": 0
+    });
+    let out = run("stylize.scribble", params, &square()).to_bezpath();
+    // Inner corners overlap their adjacent bands, but inherited EvenOdd fill must still paint them.
+    for p in [(99.0, 11.0), (1.0, 31.0), (50.0, 10.0), (100.0, 20.0)] {
+        let winding = out.winding(Point::from(p));
+        assert_ne!(winding, 0, "bare corner or band at {p:?}");
+        assert_ne!(winding % 2, 0, "EvenOdd hole at {p:?}");
+    }
+    for p in [(50.0, 20.0), (110.0, 20.0), (50.0, -10.0)] {
+        assert_eq!(out.winding(Point::from(p)), 0, "paint outside bands at {p:?}");
+    }
+}
+
+#[test]
+fn scribble_keeps_its_outline_when_normalization_exceeds_the_budget() {
+    let path = shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0));
+    let params = json!({
+        "angle": 0, "spacing": 0.1, "strokeWidth": 1000, "curviness": 0,
+        "overlapVariation": 0, "spacingVariation": 0, "curvinessVariation": 0
+    });
+    let out = run("stylize.scribble", params, &path);
+    assert!(!out.is_empty(), "normalization must not discard a dense scribble");
+    assert!(all_finite(&out));
+    let outline = out.to_bezpath();
+    for p in [(100.0, 100.0), (-200.0, 100.0), (400.0, 100.0)] {
+        assert_ne!(outline.winding(Point::from(p)), 0, "missing wide stroke at {p:?}");
+    }
+    assert_eq!(outline.winding(Point::new(-600.0, 100.0)), 0);
+}
+
+#[test]
 fn scribble_produces_filled_outline_inside_bounds() {
     let out = run("stylize.scribble", json!({}), &square());
     assert!(!out.is_empty());
@@ -2050,6 +2174,107 @@ fn rasterize_compose_leaves_the_raster_alone_when_the_sizes_do_not_fit() {
         .map(|c| c.0)
         .collect();
     assert!(failures.is_empty(), "{failures:?}");
+}
+
+/// Bitmap on a transparent background, made from the art drawn at the view's zoom: each image pixel
+/// is black or clear where it is at least a raster pixel wide, and a wider raster pixel shows the
+/// black that covers it.
+#[test]
+fn rasterize_bitmap_on_nothing_is_black_and_clear_at_any_zoom() {
+    const K: [u8; 4] = [0, 0, 0, 255];
+    const W: [u8; 4] = [255; 4];
+    const O: [u8; 4] = [0; 4];
+    // `art` has rows of `w` raster pixels `px` points wide. The view transform is `to_doc`.
+    let apply = |params: Value, art: &[[u8; 4]], w: usize, px: f64, to_doc: Affine, bounds: Rect, source_anti_alias: bool| {
+        let mut p = json!({"useDocumentResolution": false, "resolution": 72, "colorModel": "bitmap"});
+        p.as_object_mut().unwrap().extend(params.as_object().unwrap().clone());
+        let r = match raster_effects(&[fx(RASTERIZE, p)]).as_slice() {
+            [RasterFx::Rasterize(r)] => *r,
+            other => panic!("{other:?}"),
+        };
+        let space = PixelSpace {
+            to_doc,
+            px,
+            center: bounds.center(),
+            size: bounds.size().to_vec2(),
+            channels: pixel::Channels::Rgb,
+            line: 1.0,
+            extent: std::f64::consts::SQRT_2,
+        };
+        let mut data = art.concat();
+        r.apply(&mut data, w, art.len() / w, &space, bounds, source_anti_alias);
+        data.as_chunks::<4>().0.to_vec()
+    };
+    // Two by two raster pixels to an image pixel: white, black, half black and a quarter black.
+    let art = [W, W, K, K, W, W, K, K, K, K, K, O, O, O, O, O];
+    let area = Rect::new(0.0, 0.0, 2.0, 2.0);
+    let zoomed = apply(json!({}), &art, 4, 0.5, Affine::scale(0.5), area, true);
+    assert_eq!(zoomed, [O, O, K, K, O, O, K, K, K, K, O, O, K, K, O, O], "200%");
+    // Without anti-aliasing, the raster pixel at the image pixel's center.
+    let hard = apply(json!({"antiAlias": "none"}), &art, 4, 0.5, Affine::scale(0.5), area, false);
+    assert_eq!(hard, [O, O, K, K, O, O, K, K, O, O, O, O, O, O, O, O], "200%, hard edges");
+    // A view turned a quarter of a circle: raster rows are image columns, from the right.
+    let turned = Affine::new([0.0, 0.5, -0.5, 0.0, 2.0, 0.0]);
+    let quarter = apply(json!({}), &art, 4, 0.5, turned, area, true);
+    assert!(quarter.iter().all(|p| [K, O].contains(p)), "{quarter:?}");
+    assert!(quarter.iter().filter(|p| **p == K).count() == 8, "{quarter:?}");
+    // At 100%, a black pixel with at least 50% alpha becomes opaque.
+    let half = [0, 0, 0, 128];
+    let quarter_black = [0, 0, 0, 64];
+    let row = [W, K, half, quarter_black];
+    let wide = Rect::new(0.0, 0.0, 4.0, 1.0);
+    assert_eq!(apply(json!({}), &row, 4, 1.0, Affine::IDENTITY, wide, true), [O, K, K, O], "100%");
+    // At 50%, a raster pixel is two image pixels wide: black keeps its coverage and white goes.
+    let small = Rect::new(0.0, 0.0, 8.0, 2.0);
+    let white_half = [128; 4];
+    let row = [W, K, quarter_black, white_half];
+    assert_eq!(apply(json!({}), &row, 4, 2.0, Affine::scale(2.0), small, true), [O, K, quarter_black, O], "50%");
+    // The image covers a quarter of the last raster pixel, as black does.
+    let edge = Rect::new(0.25, 0.0, 2.25, 1.0);
+    let row = [[0, 0, 0, 191], K, quarter_black, O];
+    assert_eq!(apply(json!({}), &row, 4, 1.0, Affine::IDENTITY, edge, true), row, "the image's edges");
+    // Image-edge coverage follows the cutoff for translucent black art.
+    let faint = [[0, 0, 0, 48], quarter_black, [0, 0, 0, 16], O];
+    assert_eq!(apply(json!({}), &faint, 4, 1.0, Affine::IDENTITY, edge, true), [O; 4], "the image's edges, 25% black");
+    let dark = [[0, 0, 0, 143], [0, 0, 0, 191], [0, 0, 0, 48], O];
+    assert_eq!(apply(json!({}), &dark, 4, 1.0, Affine::IDENTITY, edge, true), row, "the image's edges, 75% black");
+    // A two-unit image pixel starts at x = 0.25; partial raster edges weight the cutoff.
+    let strip_area = Rect::new(0.25, 0.0, 2.25, 2.0);
+    for (end, alpha, expected) in [(1.20, 51, [O; 6]), (1.45, 115, [[0, 0, 0, 191], K, quarter_black, [0, 0, 0, 191], K, quarter_black])] {
+        let strip = [[0, 0, 0, 191], [0, 0, 0, alpha], O].repeat(2);
+        let got = apply(json!({"resolution": 36, "antiAlias": "art"}), &strip, 3, 1.0, Affine::IDENTITY, strip_area, true);
+        assert_eq!(got, expected, "black strip from x = 0.25 to {end}");
+    }
+    // Hard-edged art holds its own opacity before the cutoff, then takes the image's share.
+    let faint = [[0, 0, 0, 102], O, O, O];
+    assert_eq!(apply(json!({"antiAlias": "none"}), &faint, 4, 1.0, Affine::IDENTITY, edge, false), [O; 4], "the image's edges, hard 40% black");
+    assert_eq!(
+        apply(json!({"antiAlias": "none"}), &[K, O, O, O], 4, 1.0, Affine::IDENTITY, edge, false),
+        [[0, 0, 0, 191], O, O, O],
+        "the image's edges, hard opaque black"
+    );
+    // Hard-edged 40% black stays clear with smooth effect edges and 60% image overlap.
+    let overlap = Rect::new(0.4, 0.0, 1.4, 1.0);
+    for resolution in [72, 36] {
+        assert_eq!(
+            apply(json!({"antiAlias": "art", "resolution": resolution}), &[[0, 0, 0, 102]], 1, 1.0, Affine::IDENTITY, overlap, false),
+            [O],
+            "smooth effect edges, hard 40% black, {resolution} ppi"
+        );
+    }
+    // An image pixel slightly wider than a raster pixel keeps black at a partially covered corner.
+    // Anti-aliased art includes the image's share of each raster pixel; hard-edged art holds its own
+    // opacity.
+    let corner = Rect::new(0.48, 0.48, 1.48, 1.48);
+    let shares = |a: [u8; 4]| a.map(|a| [0, 0, 0, a]);
+    for (anti_alias, drawn) in [("art", shares([69, 64, 64, 59])), ("none", [K, K, K, K])] {
+        let params = json!({"resolution": 72.0 / 1.01, "antiAlias": anti_alias});
+        let got = apply(params, &drawn, 2, 1.0, Affine::IDENTITY, corner, anti_alias != "none");
+        assert_eq!(got[0], [0, 0, 0, 69], "the image's corner, {anti_alias}");
+    }
+    // On white, the image is black and white.
+    let white = apply(json!({"background": "white"}), &art, 4, 0.5, Affine::scale(0.5), area, true);
+    assert_eq!(white, [W, W, K, K, W, W, K, K, K, K, W, W, K, K, W, W], "white, 200%");
 }
 
 #[test]

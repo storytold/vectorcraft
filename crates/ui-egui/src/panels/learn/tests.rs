@@ -301,6 +301,20 @@ fn learn_finish_and_learn_next_follow_the_practice() {
     assert_eq!(app.ui.learn, View { tab: Tab::Skills, skill: Some("color"), tutorial: Some("copy-colors") });
 }
 
+/// In a panel as narrow as a docked one, the Quick skill guide card's description wraps inside the
+/// card: it ends within the card and within the clip it is painted under.
+#[test]
+fn the_quick_skill_guide_description_wraps_inside_its_card() {
+    let detail = "Short hands-on tutorials for the essential tools, grouped by skill. Choose a skill to see its tutorials.";
+    let panel = crate::tests::panel_harness::Panel::new(app(), show);
+    let card = panel.rect("Quick skill guide");
+    let runs = panel.painted(detail);
+    let clips = panel.painted_clips(detail);
+    assert_eq!(runs.len(), 1, "the card paints its description once");
+    assert!(runs[0].max.x <= card.max.x, "the description {:?} ends inside the card {card:?}", runs[0]);
+    assert!(runs[0].max.x <= clips[0].max.x, "the description {:?} ends inside its clip {:?}", runs[0], clips[0]);
+}
+
 /// `learn.skills` shows the panel on the Skills tab with the list of skills and answers what
 /// `learn.list` answers. Back to skills and the Quick skill guide card run it: each one also shows
 /// a panel that was hidden, as the command does.

@@ -1,0 +1,1 @@
+The Contextual Task Bar's Lock button names the key Object › Lock › Selection has, as the menus write it on this platform (Ctrl+2 on Windows and Linux, ⌘2 on macOS), instead of "Lock (⌘2)" everywhere. It follows a key set in Keyboard Shortcuts and reads "Lock" when Lock has no key.

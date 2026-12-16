@@ -139,7 +139,8 @@ fn artboards_are_added_and_duplicated_on_a_side() {
     assert_eq!(board(&s, 2), src + craft_geom::Vec2::new(-(src.width() + 20.0), 0.0));
     s.execute("artboard.new", &json!({"side": "top"})).unwrap();
     assert_eq!(board(&s, 3), board(&s, 2) + craft_geom::Vec2::new(0.0, -(src.height() + 20.0)), "by default beside the last");
-    s.execute("artboard.new", &json!({"side": "top", "beside": null, "x": null})).unwrap();
+    assert!(s.execute("artboard.new", &json!({"side": "top", "x": null})).is_err());
+    s.execute("artboard.new", &json!({"side": "top"})).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
 
     let before = undo(&s);
@@ -546,11 +547,10 @@ fn duplicate_artboard_and_alt_drag_copy_artwork_larger_than_artboard() {
     assert!(!alt_copies.contains(&bg_id) && !alt_copies.contains(&banner_id));
     s.execute("edit.undo", &json!({})).unwrap();
 
-    // 3. Move artboard with Artboard tool / command (artboard.move with moveArt: true).
-    // Under strict containment (#890 / #1295), overhanging art stays behind during plain move.
+    // 3. Move artboard with Artboard tool / command (artboard.move with moveArt: true): the move
+    // takes the overhanging art the copy takes (#1295).
     let moved = s.execute("artboard.move", &json!({"index": 0, "dx": 200, "dy": 100, "moveArt": true})).unwrap();
-    let moved_ids = ids(&moved["moved"]);
-    assert_eq!(moved_ids.len(), 0, "move leaves overhanging artwork behind: {moved_ids:?}");
+    assert_eq!(ids(&moved["moved"]), vec![bg_id, banner_id], "the move takes the overhanging artwork");
 }
 
 /// New Artboard and Artboard Options trim the name they are given, as the Artboards panel's rename
@@ -591,7 +591,7 @@ fn artboard_copies_refuse_an_index_that_names_no_artboard() {
         (json!("1"), not_whole),
         (json!(true), not_whole),
         (json!([1]), not_whole),
-        (serde_json::Value::Null, Some("missing index")),
+        (serde_json::Value::Null, not_whole),
     ];
     for (index, error) in cases {
         for cmd in ["artboard.duplicate", "artboard.copy", "artboard.cut", "artboard.reorder"] {
@@ -658,8 +658,8 @@ fn artboard_lists_name_the_fault_and_the_key() {
 }
 
 /// Align, Distribute and Distribute Spacing for artboards name the key that holds a malformed
-/// artboard to align to (`artboard` or `activeArtboard`), not `index`; a null one is left out, and
-/// a whole number past the last artboard is `no such artboard`.
+/// artboard to align to (`artboard` or `activeArtboard`), not `index`, null included; a whole
+/// number past the last artboard is `no such artboard`.
 #[test]
 fn artboard_align_names_the_key_of_a_malformed_reference() {
     let mut s = session();
@@ -684,6 +684,9 @@ fn artboard_align_names_the_key_of_a_malformed_reference() {
             assert_eq!(s.execute(cmd, &p).unwrap_err().to_string(), "no such artboard", "{cmd} {p}");
             assert_eq!((boards(&s), s.doc().unwrap().history.undo.len()), (was, n), "{cmd} {key}: nothing moved");
             p[key] = json!(null);
+            let want = format!("invalid parameters for `{cmd}`: `{key}` must be a whole number");
+            assert_eq!(s.execute(cmd, &p).unwrap_err().to_string(), want, "{cmd} {p}");
+            p.as_object_mut().unwrap().remove(key);
             s.execute(cmd, &p).unwrap();
         }
     }
@@ -692,8 +695,7 @@ fn artboard_align_names_the_key_of_a_malformed_reference() {
 /// Artboard Options, Move Artboard, Duplicate Artboards, Copy Artboard and Cut Artboard refuse an
 /// option given as text or as another value that is not true or false, such as "true", and
 /// Artboard Options and Move Artboard a position, size or move given as text, such as "10". The
-/// artboards, the art, the undo history and the clipboard stay as they were; a null reads as the
-/// option left out.
+/// artboards, the art, the undo history and the clipboard stay as they were; so does a null.
 #[test]
 fn artboard_commands_refuse_a_boolean_or_number_given_as_text() {
     use crate::tests::{not_a_number, not_a_switch, not_refused};
@@ -729,20 +731,22 @@ fn artboard_commands_refuse_a_boolean_or_number_given_as_text() {
         ("artboard.setProps", "height", json!({"index": 1, "height": [300]})),
         ("artboard.move", "dx", json!({"index": 0, "dx": "10"})),
         ("artboard.move", "dy", json!({"index": 0, "dx": 10, "dy": "5"})),
+        ("artboard.move", "dy", json!({"index": 0, "dx": 10, "dy": null})),
     ] {
         calls.push(not_a_number(cmd, p, key));
     }
+    calls.push(not_a_switch("artboard.move", json!({"index": 0, "dx": 10, "copy": null}), "copy"));
     let wrong = not_refused(&mut s, &calls);
     assert!(wrong.is_empty(), "not refused: {wrong:#?}");
     assert!(s.clipboard.nodes.is_empty() && s.clipboard.artboards.is_empty(), "nothing copied");
-    let p = json!({"index": 0, "dx": 10, "dy": null, "moveArt": true, "copy": null, "patterns": false});
+    let p = json!({"index": 0, "dx": 10, "moveArt": true, "patterns": false});
     s.execute("artboard.move", &p).unwrap();
     assert_eq!(node(&s, r).geometric_bounds().map(|b| b.x0), Some(20.0));
 }
 
 /// New Artboard refuses a position or size given as text or as another value that is not a number,
 /// such as "10", and New Artboard and Artboard Options refuse a name that is not text, such as 5.
-/// The artboards and the undo history stay as they were; a null reads as the key left out.
+/// The artboards and the undo history stay as they were; so does a null.
 #[test]
 fn artboard_commands_refuse_a_number_or_name_of_the_wrong_type() {
     use crate::tests::{not_a_number, not_refused};
@@ -753,6 +757,7 @@ fn artboard_commands_refuse_a_number_or_name_of_the_wrong_type() {
         ("artboard.new", "y", json!({"x": 2000, "y": [0]})),
         ("artboard.new", "width", json!({"width": "200"})),
         ("artboard.new", "height", json!({"height": true})),
+        ("artboard.new", "x", json!({"x": null})),
     ]
     .into_iter()
     .map(|(cmd, key, p)| not_a_number(cmd, p, key))
@@ -760,15 +765,15 @@ fn artboard_commands_refuse_a_number_or_name_of_the_wrong_type() {
     let not_text = |cmd: &str, p: serde_json::Value| (cmd.to_string(), p, "`name` must be a string".to_string());
     calls.extend([
         not_text("artboard.new", json!({"name": 5})),
+        not_text("artboard.new", json!({"name": null})),
         not_text("artboard.setProps", json!({"index": 0, "name": 5})),
         not_text("artboard.setProps", json!({"index": 0, "x": 50, "name": true})),
         not_text("artboard.setProps", json!({"artboards": [{"index": 0, "name": "Front"}, {"index": 1, "name": ["Back"]}]})),
     ]);
     let wrong = not_refused(&mut s, &calls);
     assert!(wrong.is_empty(), "not refused: {wrong:#?}");
-    s.execute("artboard.new", &json!({"x": null, "y": null, "width": null, "height": null, "name": null})).unwrap();
+    s.execute("artboard.new", &json!({})).unwrap();
     s.execute("artboard.setProps", &json!({"index": 0, "name": "Front"})).unwrap();
-    s.execute("artboard.setProps", &json!({"index": 0, "name": null})).unwrap();
     let names: Vec<String> = boards(&s).into_iter().map(|(_, n)| n).collect();
     assert_eq!(names, ["Front", "Artboard 2", "Artboard 3"]);
 }
@@ -1283,10 +1288,6 @@ fn artboard_commands_journal_the_locked_art_preference() {
         ("artboard.rearrange", json!({"layout": "row", "spacing": 100})),
         ("edit.copy", json!({})),
         ("edit.cut", json!({})),
-        // A null reads as a key left out.
-        ("artboard.duplicate", json!({"index": 1, "art": true, "lockedAndHidden": null})),
-        ("artboard.rearrange", json!({"layout": "row", "spacing": 100, "lockedAndHidden": null})),
-        ("edit.cut", json!({"lockedAndHidden": null})),
     ] {
         let (with, (id_with, p_with)) = run(true, cmd, &p);
         let (without, (id_without, p_without)) = run(false, cmd, &p);
@@ -2242,9 +2243,9 @@ fn delete_empty_artboards_check_measures_a_document_once() {
 }
 
 /// Whether Fit to Artwork Bounds has art to fit on `indices`, as a menu asks for it, with the
-/// plug-ins' and fonts' generations `outside`, and how many times asking measured a document on
-/// this thread.
-fn art_to_fit_counted(s: &Session, indices: &[usize], outside: (u64, u64)) -> (bool, usize) {
+/// plug-ins', layout inputs', and placed-document reads' generations `outside`, and how many times
+/// asking measured a document on this thread.
+fn art_to_fit_counted(s: &Session, indices: &[usize], outside: (u64, u64, u64)) -> (bool, usize) {
     let measures = || crate::doc_state::ART_TO_FIT_MEASURES.with(std::cell::Cell::get);
     let before = measures();
     let any = s.doc().unwrap().any_art_to_fit_with(indices, outside);
@@ -2259,18 +2260,68 @@ fn art_to_fit_counted(s: &Session, indices: &[usize], outside: (u64, u64)) -> (b
 fn art_to_fit_is_measured_once_for_a_version_of_the_document() {
     let mut s = row_of_artboards(2);
     let both = [0, 1];
-    assert_eq!(art_to_fit_counted(&s, &both, (0, 0)), (false, 1), "the first frame");
-    assert_eq!(art_to_fit_counted(&s, &both, (0, 0)), (false, 0), "a later frame");
+    assert_eq!(art_to_fit_counted(&s, &both, (0, 0, 0)), (false, 1), "the first frame");
+    assert_eq!(art_to_fit_counted(&s, &both, (0, 0, 0)), (false, 0), "a later frame");
     let art = box_at(&mut s, 10.0, 20.0);
-    assert_eq!(art_to_fit_counted(&s, &both, (0, 0)), (true, 1), "an edit puts art on artboard 1");
+    assert_eq!(art_to_fit_counted(&s, &both, (0, 0, 0)), (true, 1), "an edit puts art on artboard 1");
     s.execute("select.set", &json!({"ids": [art.0]})).unwrap();
-    assert_eq!(art_to_fit_counted(&s, &both, (0, 0)), (true, 0), "after a change of the selection");
+    assert_eq!(art_to_fit_counted(&s, &both, (0, 0, 0)), (true, 0), "after a change of the selection");
     s.execute("view.transparencyGrid", &json!({})).unwrap();
-    assert_eq!(art_to_fit_counted(&s, &both, (0, 0)), (true, 0), "after a change of the view");
-    assert_eq!(art_to_fit_counted(&s, &[1], (0, 0)), (false, 1), "other artboards");
-    assert_eq!(art_to_fit_counted(&s, &[1], (1, 0)), (false, 1), "a plug-in installed or removed");
-    assert_eq!(art_to_fit_counted(&s, &[1], (1, 1)), (false, 1), "fonts installed");
-    assert_eq!(art_to_fit_counted(&s, &[1], (1, 1)), (false, 0));
+    assert_eq!(art_to_fit_counted(&s, &both, (0, 0, 0)), (true, 0), "after a change of the view");
+    assert_eq!(art_to_fit_counted(&s, &[1], (0, 0, 0)), (false, 1), "other artboards");
+    assert_eq!(art_to_fit_counted(&s, &[1], (1, 0, 0)), (false, 1), "a plug-in installed or removed");
+    assert_eq!(art_to_fit_counted(&s, &[1], (1, 1, 0)), (false, 1), "fonts installed");
+    assert_eq!(art_to_fit_counted(&s, &[1], (1, 1, 0)), (false, 0));
+}
+
+/// Fit to Artwork Bounds finds a transformed layer's placed file art once the file is read.
+#[test]
+fn art_to_fit_is_measured_again_when_its_placed_file_is_read() {
+    use craft_geom::{Affine, Rect, shapes};
+    use vectorcraft_doc::{Appearance, Document, Effect, ImageBlob, LinkInfo, Node, PlacedDocument};
+
+    if !super::in_own_process("tests::panelcmds::art_to_fit_is_measured_again_when_its_placed_file_is_read") {
+        return;
+    }
+    let dir = crate::tests_links::Folder::new("art-to-fit-read-later");
+    let path = dir.file("card.vectorcraft");
+    let mut source = Document::new(40.0, 20.0);
+    let layer = source.layers[0].id;
+    for (i, bounds) in [Rect::new(0.0, 0.0, 40.0, 20.0), Rect::new(0.0, 0.0, 10.0, 40.0)].into_iter().enumerate() {
+        let id = source.alloc_id();
+        let blue = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+        source.insert(Some(layer), i, Node::path(id, shapes::rectangle(bounds), blue)).unwrap();
+    }
+    crate::tests_links::write(&path, &vectorcraft_format::save_file(&source));
+
+    let mut s = row_of_artboards(1);
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let p = PlacedDocument {
+        link: LinkInfo::new(&path),
+        key: "art-to-fit-read-later".into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 40.0,
+        height: 20.0,
+        xf: Affine::translate((10.0, 10.0)) * Affine::scale(2.0),
+        placement: Default::default(),
+    };
+    d.images.insert(p.key.clone(), ImageBlob::new("application/json", std::fs::read(&path).unwrap()));
+    let layer = d.layers[0].id;
+    let id = d.alloc_id();
+    d.insert(Some(layer), 0, Node::new(id, NodeKind::PlacedDocument(Box::new(p.clone())))).unwrap();
+    let layer = Arc::make_mut(&mut d.layers[0]);
+    layer.appearance.effects.push(Effect { id: "pathfinder.add".into(), params: json!({}), visible: true });
+    layer.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveV": 300}), visible: true });
+    // The unread box ends at y 350 after the move; the file's united art reaches y 390.
+    d.artboards[0].rect = Rect::new(15.0, 365.0, 25.0, 385.0);
+
+    let st = s.doc().unwrap();
+    assert!(vectorcraft_doc::placed_document::read_cached(&p).is_none(), "the file has not been read");
+    assert!(!st.any_art_to_fit(&[0]), "the unread placed box does not reach the artboard");
+    st.doc.with_placed_art();
+    assert!(vectorcraft_doc::placed_document::read_cached(&p).is_some(), "the file is now read");
+    assert!(st.any_art_to_fit(&[0]), "the file's art reaches the artboard once read");
 }
 
 /// A change made to the document in place (`Arc::make_mut`, with no other holder and no change
@@ -2280,13 +2331,13 @@ fn art_to_fit_is_measured_once_for_a_version_of_the_document() {
 fn art_to_fit_follows_a_change_in_place() {
     let mut s = row_of_artboards(2);
     box_at(&mut s, 10.0, 20.0);
-    assert_eq!(art_to_fit_counted(&s, &[0], (0, 0)), (true, 1), "art on artboard 1");
+    assert_eq!(art_to_fit_counted(&s, &[0], (0, 0, 0)), (true, 1), "art on artboard 1");
     let st = s.doc_mut().unwrap();
     assert_eq!(Arc::strong_count(&st.doc), 1, "the undo history holds the document before the edit");
     let (revision, empty_spot) = (st.revision, st.doc.artboards[1].rect);
     Arc::make_mut(&mut st.doc).artboards[0].rect = empty_spot;
     assert_eq!(st.revision, revision);
-    assert_eq!(art_to_fit_counted(&s, &[0], (0, 0)), (false, 1), "artboard 1 moved off the art");
+    assert_eq!(art_to_fit_counted(&s, &[0], (0, 0, 0)), (false, 1), "artboard 1 moved off the art");
 }
 
 /// The enabled state follows an edit, an undo, a redo, an added and a removed artboard, a locked

@@ -48,6 +48,7 @@ mod fields;
 mod file_asks;
 pub mod find_font;
 pub mod font_menu;
+mod font_studio;
 mod frame_rate;
 mod free_transform;
 pub mod graphics;
@@ -112,7 +113,7 @@ mod testing;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
@@ -257,7 +258,7 @@ pub struct VectorcraftApp {
     /// again for them.
     pub(crate) fonts_changed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The font menu whose live preview the canvas shows, while one does.
-    pub(crate) font_preview_owner: Option<egui::Id>,
+    pub(crate) font_preview_owner: Option<font_menu::FontPreviewOwner>,
     /// Saves and exports running in the background (Preferences → File Handling).
     pub background: background::Background,
     /// Documents being read off the UI thread ([`opening`]).
@@ -290,6 +291,8 @@ pub struct VectorcraftApp {
     /// The bindings the active shortcut set changes, as the key stage takes them: rebuilt from
     /// [`UiState::shortcut_sets`] when the set changes.
     pub(crate) shortcut_overrides: Arc<craft::keymap::Overrides>,
+    /// The set Keyboard Shortcuts last migrated its Zoom In primary for, so a repaint does not repeat it.
+    pub(crate) shortcuts_pinned: Option<String>,
     /// Messages waiting for the dialog that shows them.
     pub(crate) told: dialogs::host::Told,
     /// The Type tool's pending edit, kept even when the dialog closes without a prompt answer.
@@ -301,6 +304,13 @@ pub struct VectorcraftApp {
     /// The undo step each value gesture in progress edits under: a scrub or a slider drag is one
     /// step however many values it sets.
     pub(crate) edit_scopes: HashMap<GestureId, edits::OpenScope>,
+    /// The engine interaction each preview gesture in progress opened with its first preview.
+    pub(crate) edit_previews: HashMap<GestureId, edits::OpenPreview>,
+    /// The next command on the text the Type tool edits is the preview of a field's gesture
+    /// ([`panels::character::apply_text_event`]).
+    pub(crate) text_preview: bool,
+    /// The gestures whose previews or undo scopes another edit ends, ignored until they end or are removed.
+    pub(crate) settled_previews: HashSet<GestureId>,
     /// The parameter dialog of a command, while one is open.
     pub(crate) command_dialog: dialogs::command::CommandDialog,
     /// The open dialogs of the Effect menu.
@@ -313,6 +323,8 @@ pub struct VectorcraftApp {
     pub(crate) export_dialogs: dialogs::export_host::ExportDialogs,
     /// The open Cut dialog's last preview, while the dialog is open.
     pub(crate) cut_dialog: Option<dialogs::cut::Open>,
+    /// A canceled Cut worker may still be releasing its connection after its dialog closes.
+    canceled_cut_worker: Option<std::thread::JoinHandle<()>>,
     /// The drawing and loaded contents the open Package dialog saves and collects.
     pub(crate) package_document: Option<(u64, u64)>,
     /// Save for Web's renders and colour table.
@@ -325,6 +337,8 @@ pub struct VectorcraftApp {
     pub(crate) print_dialog: dialogs::print::PrintDialogs,
     /// The Save PDF dialog's record, while it is open.
     pub(crate) save_pdf: Option<dialogs::save_pdf::SavePdfOpen>,
+    /// Summary checks dropped while they were encoding, also by a closed Save PDF dialog: the next one waits for them.
+    pub(crate) pdf_checks_settling: dialogs::save_pdf::SettlingChecks,
     /// The open dialogs of the Object menu.
     pub(crate) object_dialogs: dialogs::object_dialogs::ObjectDialogs,
     /// The open dialogs of the colour area.
@@ -408,25 +422,37 @@ impl VectorcraftApp {
     /// modal dialog opened since: a command or a canvas gesture waits while one does. This includes
     /// job progress, which is a modal layer.
     pub(crate) fn any_dialog_open(&self) -> bool {
-        self.dialog_open(OpenFilter::Modal)
+        self.dialog_open(OpenFilter::Modal, true)
     }
 
     /// Whether a question or popup is open. Applying a job's result can close its progress window. An icon column's
     /// flyout is not counted: it shows a panel, which asks nothing, and a job its panel started (the Image Trace panel's
     /// Trace) is applied while it stays open (#11147).
     pub(crate) fn asking_dialog_open(&self) -> bool {
-        self.dialog_open(OpenFilter::Asks)
+        self.dialog_open(OpenFilter::Asks, false)
     }
 
-    /// Whether a layer matching the filter, a popup or a pending app modal is open. With `OpenFilter::Asks` a popup that
-    /// a panel body shows in (an icon column's flyout) is left out.
-    fn dialog_open(&self, filter: OpenFilter) -> bool {
-        let asks = filter == OpenFilter::Asks;
+    /// Whether a modal layer (job progress included), a popup or a pending app modal has the keys. An icon column's
+    /// flyout is not counted: the panel it shows leaves the window's shortcuts to the window, as a docked panel does.
+    /// The questions a file asks as it opens (its profile question, its Missing Fonts dialog, a text file's Text Import
+    /// Options) wait their turn while this is true, so they open while a panel shows in a flyout (#11411). The startup
+    /// recovery offer, a restored document's link questions, a script's dialogs, an action's stop message, a checked
+    /// plug-in install and the linked-file checks behind Ask When Modified wait while it is true too. A package written
+    /// in the background does not ask to show its folder while it is true, and a Type tool press on type set in fonts
+    /// that aren't available starts no edit. A save of another document whose file comparison has answered waits while
+    /// it is true.
+    pub(crate) fn dialog_has_keys(&self) -> bool {
+        self.dialog_open(OpenFilter::Modal, false)
+    }
+
+    /// Whether a layer matching the filter, a popup or a pending app modal is open. Without `flyouts`, a popup that a
+    /// panel body shows in (an icon column's flyout) is left out.
+    fn dialog_open(&self, filter: OpenFilter, flyouts: bool) -> bool {
         // A modeless layer with a focus scope (the canvas's task bar) takes keys too, and blocks nothing.
         let popup = |ctx: &egui::Context| {
             overlay::top(ctx)
                 .and_then(|id| overlay::entry(ctx, id))
-                .is_some_and(|e| e.rank == overlay::Rank::Popup && !(asks && panel_docking::panel_layer(self, e.id)))
+                .is_some_and(|e| e.rank == overlay::Rank::Popup && (flyouts || !panel_docking::panel_layer(self, e.id)))
         };
         self.ui_ctx.as_ref().is_some_and(|ctx| overlay::any_open(ctx, filter) || popup(ctx))
             || self.dialogs().is_some_and(|d| d.with(|h| h.shows_modal()))

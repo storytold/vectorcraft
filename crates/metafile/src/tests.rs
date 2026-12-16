@@ -290,6 +290,16 @@ fn emf_clips_gradients_and_images() {
     assert_eq!((count(&k, 35), count(&k, 36)), (3, 3));
 }
 
+#[test]
+fn emf_reports_the_flat_color_fallback_for_a_contour_gradient() {
+    let gradient = Gradient { kind: vectorcraft_color::GradientKind::Contour, ..Gradient::default() };
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+    let shape = shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 30.0));
+    let out = emf(&doc_with(100.0, 100.0, vec![path(shape, paint, Paint::None, 0.0)]));
+    assert!(out.warnings.iter().any(|w| w.contains("contour") && w.contains("one colour")), "{:?}", out.warnings);
+    assert_eq!(count(&kinds(&emf_records(&out.bytes)), 81), 0, "a contour is not exported as a linear gradient bitmap");
+}
+
 /// Gradient images stop at a budget of pixels in all: the gradients past it are written as one
 /// color each, with a warning, and the ones before it keep their images.
 #[test]
@@ -385,6 +395,20 @@ fn the_pieces_of_a_distorted_image_store_only_the_pixels_they_show() {
         // Each row runs on from that pixel.
         let last = (part.width as usize - 1) * 4;
         assert_eq!(f64::from(part.rgba[last] / 4), x0 + f64::from(part.width - 1));
+    }
+}
+
+/// A fill's raster effect is left out with a warning, and a hidden fill's, which draws nothing,
+/// without one.
+#[test]
+fn a_hidden_fills_raster_effect_gives_no_warning() {
+    for visible in [true, false] {
+        let mut n = path(shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 30.0)), red(), blue(), 1.0);
+        let fill = n.appearance.fill_mut().unwrap();
+        fill.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
+        fill.visible = visible;
+        let out = emf(&doc_with(100.0, 100.0, vec![n]));
+        assert_eq!(out.warnings.iter().any(|w| w.contains("raster effects")), visible, "{:?}", out.warnings);
     }
 }
 
@@ -869,4 +893,39 @@ fn hex_tilings_and_stroked_tiles_keep_each_tile_apart() {
     let d = striped_doc(stripes("stroked", Some(line)));
     let (ops, _) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run();
     assert!(fills(&ops).len() > 400 && clips(&ops) > 200, "stroked: {} fills, {} clips", fills(&ops).len(), clips(&ops));
+}
+
+/// Frame paint survives empty glyph clips and stays outside nonempty glyph clips.
+#[test]
+fn review10_clip_frame_background_precedes_glyph_clip() {
+    use crate::scene::Op;
+    use kurbo::Shape as _;
+    for content in ["", "H"] {
+        for clipping in [true, false] {
+            let frame = Rect::new(20.0, 20.0, 180.0, 90.0);
+            let mut t = TextObject::point(Point::ZERO, content, CharStyle::default());
+            t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(frame) };
+            t.type_path_paint = Some(Box::new(Appearance::basic(red(), blue(), 2.0)));
+            let clip = Node::new(vectorcraft_doc::NodeId(1), NodeKind::Text(Box::new(t)));
+            let mut group = Node::group(vectorcraft_doc::NodeId(2), vec![Arc::new(clip)]);
+            group.set_clips(true);
+            let d = doc_with(200.0, 100.0, vec![group]);
+            let (ops, _) = crate::scene::Scene::new(&d, d.artboards[0].rect, clipping).run();
+            let red: Vec<_> = ops
+                .iter()
+                .enumerate()
+                .filter_map(|(i, op)| match op {
+                    Op::Fill { path, rgb: [255, 0, 0], .. } => Some((i, path)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(red.len(), 1, "frame fill must paint once: {content:?}, clipping={clipping}");
+            assert_eq!(red[0].1.bounding_box(), frame);
+            assert!(matches!(ops.get(red[0].0 + 1), Some(Op::Stroke { .. })), "the frame stroke follows its fill");
+            assert!(
+                !ops[..red[0].0].iter().any(|op| matches!(op, Op::Clip { path, .. } if path.bounding_box() != d.artboards[0].rect)),
+                "frame must precede the glyph clip"
+            );
+        }
+    }
 }

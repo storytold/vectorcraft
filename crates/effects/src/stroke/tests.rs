@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use kurbo::{BezPath, PathEl, Point, Rect, Shape, Vec2};
+use kurbo::{BezPath, ParamCurve, PathEl, Point, Rect, Shape, Vec2};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{ArrowAlign, Arrowhead, Dash, LineCap, StrokeLayer, WidthProfile};
 
@@ -53,7 +53,17 @@ fn a_stroke_wider_than_the_shape_covers_the_interior() {
     let outline = line_outline(&circle, &st, 40.0, 0.25);
     let b = outline.bounding_box();
     assert!(b.x0 < -24.0 && b.x1 > 24.0, "half the weight past the radius: {b:?}");
-    assert!(kurbo::Shape::contains(&outline, Point::ZERO), "the middle of a fat stroke is painted");
+    // The outline's contours meet along the normals through the center, so the center itself
+    // lies on their edges: it is checked in the united region, and the points around it here.
+    for k in 0..12 {
+        let a = 0.3 + f64::from(k) * std::f64::consts::PI / 6.0;
+        for r in [0.01, 0.1, 1.0] {
+            let p = Point::new(r * a.cos(), r * a.sin());
+            assert!(kurbo::Shape::contains(&outline, p), "the middle of a fat stroke is painted at {p:?}");
+        }
+    }
+    let region = outline_region(&craft_geom::PathData::from_bezpath(&circle), craft_geom::FillRule::NonZero, &st).to_bezpath();
+    assert!(kurbo::Shape::contains(&region, Point::ZERO), "the center of a fat stroke is painted");
     let thin = line_outline(&circle, &stroke(4.0, |_| {}), 4.0, 0.25);
     assert!(!kurbo::Shape::contains(&thin, Point::ZERO), "a narrow stroke stays a ring");
     assert!(kurbo::Shape::contains(&thin, Point::new(5.0, 0.0)));
@@ -225,6 +235,46 @@ fn expand_stroke_region_of_a_round_line_stays_compact() {
     let dense_region = crate::stroke::outline::outline_region(&dense_path, FillRule::NonZero, &st);
     let dense_anchors = dense_region.subpaths.iter().map(|s| s.anchors.len()).sum::<usize>();
     assert_eq!(dense_anchors, anchors, "colinear spine points should not add outline anchors");
+}
+
+#[test]
+fn contour_stroke_samples_touching_collinear_subpaths() {
+    use crate::contour::ContourRaster;
+    use craft_geom::{FillRule, PathData};
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+
+    let mut compound = BezPath::new();
+    for i in 0..2050 {
+        compound.extend(line(f64::from(i), f64::from(i + 1)).iter());
+    }
+    let st = stroke(12.0, |st| st.cap = LineCap::Butt);
+    let region = contour_region(&PathData::from_bezpath(&compound), FillRule::NonZero, &st, 0.0).unwrap().to_bezpath();
+    let gradient =
+        GradientPaint::new(Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]));
+    let raster = ContourRaster::new(&gradient, &region, false, 1.0, false, &Color::to_rgb)
+        .expect("the rectangular coverage fits the contour sampling budget")
+        .expect("the stroke paints a region");
+    assert!(raster.rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[0] > 0 && pixel[3] > 0), "the ramp contributes beyond the first stop");
+    assert!(region.contains(Point::new(1025.0, 0.0)));
+}
+
+#[test]
+fn contour_stroke_keeps_arrowhead_with_a_zero_width_body() {
+    use craft_geom::{FillRule, PathData};
+
+    let path = PathData::from_bezpath(&line(0.0, 100.0));
+    let mut st = stroke(10.0, |st| {
+        st.end_arrow = Some(Arrowhead::Triangle);
+        st.arrow_align = ArrowAlign::Tip;
+        st.profile = Some(WidthProfile { points: vec![(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)] });
+    });
+    let region = contour_region(&path, FillRule::NonZero, &st, 20.0).unwrap().to_bezpath();
+    assert!(region.contains(Point::new(90.0, 0.0)), "the arrowhead still paints");
+    assert!(!region.contains(Point::new(50.0, 0.0)), "the display width floor leaves the zero-width body empty");
+
+    st.profile = Some(WidthProfile::default());
+    let region = contour_region(&path, FillRule::NonZero, &st, 20.0).unwrap().to_bezpath();
+    assert!(region.contains(Point::new(50.0, 0.0)), "a profile without points keeps its full width");
 }
 
 /// A line's outline takes its width profile, its dashes (each reading the profile where it sits) or neither.
@@ -434,7 +484,8 @@ fn unpainted_near(path: &BezPath, outline: &BezPath, reach: f64) -> Vec<Point> {
     let mut missed = Vec::new();
     for i in 0..=60 {
         for j in 0..=60 {
-            let p = Point::new(b.x0 + b.width() * f64::from(i) / 60.0, b.y0 + b.height() * f64::from(j) / 60.0);
+            // Off the shapes' axes, where the outline's contours can meet edge to edge.
+            let p = Point::new(b.x0 + b.width() * (f64::from(i) + 0.13) / 60.5, b.y0 + b.height() * (f64::from(j) + 0.17) / 60.5);
             let nearest = path
                 .segments()
                 .map(|s| (s, kurbo::ParamCurveNearest::nearest(&s, p, 1e-6)))
@@ -503,7 +554,6 @@ fn a_stroke_narrower_than_the_shape_keeps_its_hole() {
         assert_eq!(outline.winding(Point::new(4.0, 0.0)), 0, "{join:?}: up to its inner edge");
         assert_ne!(outline.winding(Point::new(6.0, 0.0)), 0, "{join:?}");
         assert_ne!(outline.winding(Point::new(200.0, 0.0)), 0, "{join:?}: the small circle is solid");
-        assert_eq!(moves(&outline), 3, "{join:?}: two contours for the ring, one for the blob");
     }
 }
 

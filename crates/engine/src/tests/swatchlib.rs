@@ -193,8 +193,8 @@ fn add_brings_a_library_color_group_holding_a_gradient_whole() {
 
 /// The swatch library commands, and the graphic style library save and load that share their file
 /// handling, refuse a parameter of the wrong form, such as `user: "true"` or `names: "Grays"`, with
-/// an error that names it; the document keeps its swatches and no undo step is recorded. A null
-/// counts as a value left out.
+/// an error that names it; the document keeps its swatches and no undo step is recorded. A null is
+/// refused too.
 #[test]
 fn library_commands_refuse_params_of_the_wrong_form() {
     let mut s = session();
@@ -227,20 +227,22 @@ fn library_commands_refuse_params_of_the_wrong_form() {
         ("graphicStyle.addFromLibrary", json!({"library": "shadows-glows", "apply": true, "add": "true"}), "`add` must be true or false"),
         ("graphicStyle.addFromLibrary", json!({"library": "shadows-glows", "apply": true, "ids": "x"}), "ids must be an array"),
         ("graphicStyle.loadLibrary", json!({"path": 5, "data": "{}"}), "`path` must be a string"),
+        ("swatch.library.save", json!({"path": null}), "`path` must be a string"),
+        ("swatch.resetDefaults", json!({"replace": null}), "`replace` must be true or false"),
     ] {
         let e = s.execute(cmd, &p).unwrap_err().to_string();
         assert!(e.contains(msg), "{cmd} {p}: {e}");
     }
     assert_eq!((swatches(&s), undo_len(&s)), (names.clone(), before), "nothing changed");
-    let r = run(&mut s, "swatch.library.save", json!({"path": null, "format": null, "name": null, "names": null, "user": null}));
+    let r = run(&mut s, "swatch.library.save", json!({}));
     assert_eq!(r["format"], "vcswatches");
-    let r = run(&mut s, "swatch.library.load", json!({"path": null, "data": data, "dataBase64": null, "name": null}));
+    let r = run(&mut s, "swatch.library.load", json!({"data": data}));
     assert_eq!(r["count"], 9);
-    run(&mut s, "swatch.resetDefaults", json!({"replace": null}));
-    let r = run(&mut s, "swatch.library.add", json!({"library": "earth-tones", "names": null, "apply": null, "focus": null}));
+    run(&mut s, "swatch.resetDefaults", json!({}));
+    let r = run(&mut s, "swatch.library.add", json!({"library": "earth-tones"}));
     assert!(r["added"].as_array().is_some_and(|a| !a.is_empty()) && r.get("applied").is_none(), "{r}");
-    run(&mut s, "graphicStyle.saveLibrary", json!({"name": null, "names": null}));
-    let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "shadows-glows", "name": null, "names": null}));
+    run(&mut s, "graphicStyle.saveLibrary", json!({}));
+    let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "shadows-glows"}));
     assert!(r["added"].as_array().is_some_and(|a| !a.is_empty()), "{r}");
 }
 
@@ -285,6 +287,94 @@ fn libraries_saved_in_the_user_folder_are_user_defined() {
     assert_eq!(r["library"], "user/Library.vcswatches");
     assert_eq!(cmd::swatchlib::library(&s, "user/Library.vcswatches").map(|(info, _)| info.name), Some("...".into()));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Refreshing User Defined keeps the parsed library while its bytes match and picks up replacements and removals.
+#[test]
+fn refreshing_user_libraries_reuses_only_the_same_contents() {
+    use std::sync::Arc;
+
+    let dir = temp_dir("user-library-refresh");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Colors.gpl");
+    let original = "GIMP Palette\nName: Warm\n255 0 0 Red\n";
+    let replacement = "GIMP Palette\nName: Cool\n0 0 255 Sky\n";
+    assert_eq!(original.len(), replacement.len());
+    std::fs::write(&path, original).unwrap();
+
+    let mut s = session();
+    s.swatch_libraries.set_user_dir(Some(dir.to_string_lossy().into_owned()));
+    let id = "user/Colors.gpl";
+    let (_, first) = s.swatch_libraries.get(id).unwrap();
+    run(&mut s, "swatch.library.list", json!({}));
+    assert!(Arc::ptr_eq(&first, &s.swatch_libraries.get(id).unwrap().1), "the unchanged palette is still parsed once");
+
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    std::fs::write(&path, replacement).unwrap();
+    std::fs::File::options().write(true).open(&path).unwrap().set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
+    run(&mut s, "swatch.library.list", json!({}));
+    let (info, replaced) = s.swatch_libraries.get(id).unwrap();
+    assert_eq!(info.name, "Cool");
+    assert!(replaced.swatch("Sky").is_some());
+    assert!(!Arc::ptr_eq(&first, &replaced));
+
+    std::fs::remove_file(&path).unwrap();
+    run(&mut s, "swatch.library.list", json!({}));
+    assert!(s.swatch_libraries.get(id).is_none(), "a removed file is no longer listed");
+    std::fs::write(&path, original).unwrap();
+    run(&mut s, "swatch.library.list", json!({}));
+    assert!(s.swatch_libraries.get(id).unwrap().1.swatch("Red").is_some(), "a readded file is parsed again");
+
+    std::fs::write(&path, b"not a palette").unwrap();
+    run(&mut s, "swatch.library.list", json!({}));
+    assert!(s.swatch_libraries.get(id).is_none(), "invalid bytes evict the cached library");
+    std::fs::write(&path, original).unwrap();
+    run(&mut s, "swatch.library.list", json!({}));
+    assert!(s.swatch_libraries.get(id).is_some());
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    run(&mut s, "swatch.library.list", json!({}));
+    assert!(s.swatch_libraries.get(id).is_none(), "an unreadable file is skipped");
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, replacement).unwrap();
+    run(&mut s, "swatch.library.list", json!({}));
+    assert!(s.swatch_libraries.get(id).unwrap().1.swatch("Sky").is_some(), "a repaired file is read again");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Graphic style libraries share the content cache and discard invalid replacements.
+#[test]
+fn refreshing_user_style_libraries_reuses_only_the_same_contents() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{StyleLibrary, style_libs};
+
+    let dir = temp_dir("user-style-library-refresh");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Looks.vcstyles");
+    let write = |name: &str| {
+        std::fs::write(&path, style_libs::write(&StyleLibrary { name: name.into(), ..StyleLibrary::default() })).unwrap();
+    };
+    write("Warm");
+    let mut libraries = cmd::swatchlib::Libraries::<StyleLibrary>::default();
+    libraries.set_user_dir(Some(dir.to_string_lossy().into_owned()));
+    let id = "user/Looks.vcstyles";
+    let (_, first) = libraries.get(id).unwrap();
+    libraries.rescan();
+    assert!(Arc::ptr_eq(&first, &libraries.get(id).unwrap().1));
+    write("Cool");
+    libraries.rescan();
+    let (info, replaced) = libraries.get(id).unwrap();
+    assert_eq!(info.name, "Cool");
+    assert!(!Arc::ptr_eq(&first, &replaced));
+    std::fs::write(&path, b"not a style library").unwrap();
+    libraries.rescan();
+    assert!(libraries.get(id).is_none());
+    write("Back");
+    libraries.rescan();
+    assert_eq!(libraries.get(id).unwrap().0.name, "Back");
+    libraries.set_user_dir(None);
+    assert!(libraries.get(id).is_none());
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// A library kind whose reader panics on a file that holds `trap`, as a parser bug would.
@@ -2387,7 +2477,8 @@ fn save_counts_the_swatches_the_file_holds() {
         let held = if format == "css" {
             r["data"].as_str().unwrap().lines().filter(|l| l.starts_with("  --")).count() as u64
         } else {
-            let load = json!({"data": r["data"], "dataBase64": r["dataBase64"], "name": format!("Saved.{format}")});
+            let key = if r["data"].is_null() { "dataBase64" } else { "data" };
+            let load = json!({key: r[key], "name": format!("Saved.{format}")});
             run(&mut s, "swatch.library.load", load)["count"].as_u64().unwrap()
         };
         counts.push((format, r["count"].as_u64().unwrap(), held));
