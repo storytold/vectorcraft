@@ -400,13 +400,16 @@ fn select_same_graphic_style_uses_the_targeted_layers_link() {
     run(&mut s, "graphicStyle.new", json!({"name": "Child style"}));
     run(&mut s, "layer.target", json!({"id": layer.0}));
     run(&mut s, "graphicStyle.new", json!({"id": layer.0, "name": "Layer style"}));
-    run(&mut s, "layer.new", json!({}));
+    let other_layer = NodeId(run(&mut s, "layer.new", json!({}))["id"].as_u64().unwrap());
     let other = rect(&mut s, 100.0);
     run(&mut s, "graphicStyle.apply", json!({"id": other.0, "name": "Layer style"}));
 
     run(&mut s, "layer.target", json!({"id": layer.0}));
     run(&mut s, "select.same.graphicStyle", json!({}));
     assert_eq!(s.doc().unwrap().selection.objects, vec![other], "the layer's style takes precedence over its child's");
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "select.reselect", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, vec![other], "replay uses the layer's style");
 
     let empty = NodeId(run(&mut s, "layer.new", json!({}))["id"].as_u64().unwrap());
     run(&mut s, "graphicStyle.apply", json!({"id": empty.0, "name": "Layer style"}));
@@ -414,10 +417,44 @@ fn select_same_graphic_style_uses_the_targeted_layers_link() {
     assert!(s.doc().unwrap().selection.objects.is_empty());
     run(&mut s, "select.same.graphicStyle", json!({}));
     assert_eq!(s.doc().unwrap().selection.objects, vec![other], "an empty layer supplies its own linked style");
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "select.reselect", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, vec![other], "replay restores the empty layer target");
+
+    run(&mut s, "layer.target", json!({"id": empty.0}));
+    assert!(s.execute("select.similar", &json!({"by": "fillColor"})).is_err());
+    run(&mut s, "select.similar", json!({"by": "graphicStyle"}));
+    assert_eq!(s.doc().unwrap().selection.objects, vec![other]);
+    run(&mut s, "graphicStyle.breakLink", json!({"id": empty.0}));
+    run(&mut s, "select.none", json!({}));
+    let error = s.execute("select.reselect", &json!({})).unwrap_err();
+    assert!(error.to_string().contains("the selection has no graphic style"), "{error}");
+    assert_eq!(s.doc().unwrap().selection, Default::default(), "a failed replay clears the temporary reference");
 
     run(&mut s, "select.set", json!({"ids": [child.0]}));
     run(&mut s, "select.same.graphicStyle", json!({}));
     assert_eq!(s.doc().unwrap().selection.objects, vec![child]);
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "select.reselect", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, vec![child], "ordinary object references still replay");
+
+    run(&mut s, "layer.target", json!({"id": layer.0}));
+    run(&mut s, "select.same.graphicStyle", json!({}));
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "graphicStyle.breakLink", json!({"id": layer.0}));
+    let active_layer = s.doc().unwrap().active_layer;
+    assert!(s.execute("select.reselect", &json!({})).is_err());
+    assert_eq!(s.doc().unwrap().active_layer, active_layer, "temporary selection does not change layers on failure");
+    run(&mut s, "graphicStyle.apply", json!({"id": layer.0, "name": "Layer style"}));
+    run(&mut s, "layer.setProps", json!({"id": layer.0, "locked": true}));
+    let error = s.execute("select.reselect", &json!({})).unwrap_err();
+    assert!(error.to_string().contains("the targeted layer is unavailable"), "{error}");
+    assert_eq!(s.doc().unwrap().selection, Default::default());
+    run(&mut s, "layer.setProps", json!({"id": layer.0, "locked": false}));
+    run(&mut s, "node.move", json!({"id": child.0, "parent": other_layer.0, "index": 0}));
+    run(&mut s, "layer.delete", json!({"id": layer.0}));
+    run(&mut s, "select.reselect", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, vec![child], "a surviving object is used if the saved layer was deleted");
 }
 
 #[test]

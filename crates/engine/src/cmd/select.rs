@@ -17,6 +17,7 @@ use super::{
     switch_or, text_param,
 };
 use crate::DocState;
+use crate::doc_state::SelectionQuery;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -260,8 +261,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Similar Objects",
             [],
             None,
-            "{by?: \"all\"|\"fillColor\"|\"fillAndStroke\"|\"strokeColor\"|\"strokeWeight\"|\"opacity\"|\"blendingMode\"|\"appearance\"|\"graphicStyle\"|\"shapeType\"|\"symbolInstance\"} the Control bar's Select Similar Objects button and its menu: selects the objects like the first selected object by `by`, running the select.same command of that name; `all` selects the objects with its fill and stroke colours, stroke weight, opacity and blending mode (tints, compound paths and Live Paint faces as select.same.fillColor). A `by` given is kept for the session once the selection is made; without it, the kept one (`all` until one is given). Any other `by` is an error that keeps the selection and the kept attribute → {count, by}",
-            has_selection,
+            "{by?: \"all\"|\"fillColor\"|\"fillAndStroke\"|\"strokeColor\"|\"strokeWeight\"|\"opacity\"|\"blendingMode\"|\"appearance\"|\"graphicStyle\"|\"shapeType\"|\"symbolInstance\"} the Control bar's Select Similar Objects button and its menu: runs the select.same command named by `by`. `all` selects the objects matching the first selected object by fill and stroke colors, stroke weight, opacity and blending mode (tints, compound paths and Live Paint faces as select.same.fillColor). A `by` given is kept for the session once the selection is made. An omitted `by` uses the kept one (`all` until one is given). Any other `by` is an error that keeps the selection and the kept attribute → {count, by}",
+            has_style_reference,
             similar
         ),
     ]
@@ -306,7 +307,7 @@ fn similar(s: &mut Session, p: &Value) -> Result<Value> {
             })?;
             // Select › Reselect repeats `all`, whichever attribute is kept by then.
             if let Some(last) = s.doc_mut()?.last_selection_cmd.as_mut() {
-                last.1 = json!({ "by": by.0 });
+                last.params = json!({ "by": by.0 });
             }
             r
         }
@@ -531,19 +532,27 @@ fn none(s: &mut Session, _: &Value) -> Result<Value> {
 
 fn reselect(s: &mut Session, _: &Value) -> Result<Value> {
     let st = s.doc()?;
-    let Some((c, p, from)) = st.last_selection_cmd.clone() else { return ok() };
-    // After Deselect, a Same command takes its reference again from the objects that were selected
-    // when it ran, those still there (#903).
-    let from: Vec<NodeId> = from.into_iter().filter(|id| st.doc.node(*id).is_some()).collect();
-    let restore = st.selection.objects.is_empty() && !from.is_empty();
-    if restore {
-        s.select(|_, sel| sel.set(from))?;
+    let Some(SelectionQuery { command, params, objects, layer }) = st.last_selection_cmd.clone() else { return ok() };
+    // After Deselect, use the original reference layer and objects that still exist.
+    let restore = st.selection.objects.is_empty() && (command != "select.same.graphicStyle" || targeted_style_layer(st).is_none());
+    let objects: Vec<_> = objects.into_iter().filter(|id| st.doc.node(*id).is_some()).collect();
+    let layer = layer.filter(|id| st.doc.node(*id).is_some_and(Node::is_layer));
+    if !restore || (layer.is_none() && objects.is_empty()) {
+        return s.execute(&command, &params);
     }
-    let r = s.execute(&c, &p);
-    if restore && r.is_err() {
-        s.select(|_, sel| sel.clear())?;
+    let (before, active_layer, rows) = (st.selection.clone(), st.active_layer, st.layer_rows.clone());
+    s.select(|_, sel| {
+        sel.set(objects);
+        sel.target = layer;
+    })?;
+    let result = s.execute(&command, &params);
+    if result.is_err() {
+        s.select(|_, sel| *sel = before)?;
+        let st = s.doc_mut()?;
+        st.active_layer = active_layer;
+        st.layer_rows = rows;
     }
-    r
+    result
 }
 
 fn inverse(s: &mut Session, _: &Value) -> Result<Value> {
@@ -1331,7 +1340,7 @@ fn by_note(s: &mut Session, p: &Value) -> Result<Value> {
     let before = st.selection.objects.clone();
     s.select(|_, sel| sel.set(ids.iter().copied()))?;
     let st = s.doc_mut()?;
-    st.last_selection_cmd = Some((C.to_string(), selection_params(p), before));
+    st.last_selection_cmd = Some(SelectionQuery { command: C.to_string(), params: selection_params(p), objects: before, layer: None });
     selection_result(s)
 }
 
@@ -1475,10 +1484,11 @@ fn live_paint_group(parent: Option<&Node>) -> Option<NodeId> {
 pub(crate) fn select_where(s: &mut Session, cmd: &str, p: &Value, f: impl Fn(&Document, &Node, Option<&Node>) -> bool) -> Result<Value> {
     let st = s.doc()?;
     let ids = matching(&st.doc, st.isolation, |n, parent| f(&st.doc, n, parent));
-    let from = st.selection.objects.clone();
+    let layer = (cmd == "select.same.graphicStyle").then(|| targeted_style_layer(st).map(|n| n.id)).flatten();
+    let query = SelectionQuery { command: cmd.to_string(), params: selection_params(p), objects: st.selection.objects.clone(), layer };
     s.select(|_, sel| sel.set(ids.iter().copied()))?;
     let st = s.doc_mut()?;
-    st.last_selection_cmd = Some((cmd.to_string(), selection_params(p), from));
+    st.last_selection_cmd = Some(query);
     // The objects selected, after Lock Guides has left out guide paths.
     Ok(json!({ "count": st.selection.objects.len() }))
 }

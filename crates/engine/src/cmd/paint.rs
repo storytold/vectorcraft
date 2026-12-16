@@ -211,7 +211,8 @@ impl Session {
     /// edge's stroke, or the next selected object's when it has no face or edge; type: its first
     /// run's), else the defaults for new art. When the object whose fill the proxy shows is a
     /// gradient mesh with points picked ([`Session::fill_mesh_points`]), the fill is its first
-    /// picked point's paint, including its swatch link and tint.
+    /// picked point's paint, including its swatch link and tint. The Gradient tool uses the same
+    /// editable gradient for the proxy and the annotator.
     pub fn proxy_paints(&self) -> (Paint, Paint) {
         let points = self.fill_mesh_points();
         let show = |stroke: bool| match self.proxy_source(stroke) {
@@ -230,6 +231,7 @@ impl Session {
     /// stroke), or another tool works for it ([`Session::tool_paints`]): the proxy shows the color
     /// it paints with.
     /// Selected type paths read their active row of the requested kind when it applies to every target.
+    /// In the Gradient tool the proxies follow the displayed editable gradient.
     pub(crate) fn proxy_source(&self, stroke: bool) -> Option<(Cow<'_, Node>, Option<usize>)> {
         if self.tool_paints(stroke) {
             return None;
@@ -238,14 +240,38 @@ impl Session {
         if let Some(part) = st.selected_symbol_part() {
             return Some((Cow::Owned(part), None));
         }
-        // Type paths selected with Direct Selection: the first one's own fill and stroke.
-        if st.selection.is_type_paths() {
-            let n = st.doc.node(*st.selection.objects.first()?)?;
-            let item = super::typepath::item(self, &json!({}), &st.selection.objects, !stroke, "paint").ok()?;
-            return super::typepath::shape_of(n).map(|n| (Cow::Owned(n), item));
-        }
         let first = st.doc.node(*st.selection.subjects().first()?)?;
-        let item = self.appearance_item();
+        let gradient_tool = self.tool_id() == "gradient";
+        let frames = st.selection.is_type_paths();
+        let item = if frames {
+            // The Gradient tool resolves the row against the frames its edits change (typepath::gradient_targets).
+            let ids: Vec<_> = st.selection.objects.iter().copied().filter(|id| !gradient_tool || !st.doc.is_graph_design_art(*id)).collect();
+            super::typepath::item(self, &json!({}), &ids, !stroke, "paint").ok()?
+        } else {
+            self.appearance_item().filter(|_| !gradient_tool || !st.doc.is_graph_design_art(first.id))
+        };
+        if gradient_tool
+            && let Some((n, row)) = [true, false]
+                .into_iter()
+                .find_map(|freeform| vectorcraft_tools::xform::gradient_source(&st.doc, &st.selection, stroke, item, freeform))
+        {
+            let row = n.appearance.item_of_kind(row, !stroke);
+            return Some((n, row));
+        }
+        if frames {
+            let n = st.selection.objects.iter().find(|id| !gradient_tool || !st.doc.is_graph_design_art(**id))?;
+            return super::typepath::shape_of(st.doc.node(*n)?).map(|n| (Cow::Owned(n), item));
+        }
+        Self::object_proxy_source(st, first, stroke, item, gradient_tool)
+    }
+
+    fn object_proxy_source<'a>(
+        st: &'a crate::DocState,
+        first: &'a Node,
+        stroke: bool,
+        item: Option<usize>,
+        gradient_tool: bool,
+    ) -> Option<(Cow<'a, Node>, Option<usize>)> {
         // Only an active Appearance row is shown here: it is a row of the first selected object.
         if first.appearance.item_of_kind(item, !stroke).is_some() {
             return Some((Cow::Borrowed(first), item));
@@ -258,10 +284,17 @@ impl Session {
         let covered = st.selection_live_paint_covered(&st.selection.objects);
         for id in st.selection.objects.iter().filter(|id| !covered.contains(*id)) {
             let Some(n) = st.doc.node(*id).map(|n| appearance_owner(&st.doc, n)) else { continue };
+            if gradient_tool && st.doc.is_graph_design_art(n.id) {
+                continue;
+            }
             let mut nodes = vec![];
             painted(n, true, stroke, &mut nodes);
-            if let Some(n) = nodes.first() {
-                return Some((Cow::Borrowed(*n), None));
+            let has_painted_nodes = !nodes.is_empty();
+            if let Some(n) = nodes.into_iter().find(|n| !gradient_tool || !st.doc.is_graph_design_art(n.id)) {
+                return Some((Cow::Borrowed(n), None));
+            }
+            if gradient_tool && has_painted_nodes {
+                continue;
             }
             if !is_live_paint(n) {
                 return None;

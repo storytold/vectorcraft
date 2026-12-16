@@ -1,1 +1,1 @@
-Select Same Graphic Style uses the targeted layer's linked style, including on an empty layer. The Gradient tool shows editable handles on ordinary series paths and omits them on art regenerated from a graph design.
+Select Same Graphic Style uses the targeted layer's linked style, including on an empty layer. Reselect restores the layer reference after Deselect. The Gradient tool omits handles on art regenerated from a graph design and uses the displayed editable gradient for stop and point selection in a mixed selection.

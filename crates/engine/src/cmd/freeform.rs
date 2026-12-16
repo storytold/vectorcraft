@@ -105,12 +105,9 @@ impl Session {
     pub fn selected_freeform_point(&self) -> Option<usize> {
         let (i, owner) = self.freeform_point?;
         let current = if let Some(st) = self.active().filter(|st| st.selection.is_type_paths() && self.painting_tool(!self.fill_active).is_none()) {
-            let item = super::typepath::item(self, &json!({}), &st.selection.objects, self.fill_active, "paint.freeform.selectPoint").ok()?;
-            let id = st.selection.objects.iter().find_map(|id| {
-                let frame = super::typepath::shape_of(st.doc.node(*id)?)?;
-                frame.proxy_freeform(!self.fill_active, item)?;
-                Some(*id)
-            })?;
+            let ids = super::typepath::gradient_targets(self, &json!({})).ok()?;
+            let item = super::typepath::item(self, &json!({}), &ids, self.fill_active, "paint.freeform.selectPoint").ok()?;
+            let id = vectorcraft_tools::xform::gradient_source(&st.doc, &st.selection, !self.fill_active, item, true)?.0.id;
             StopOwner::type_path(self, id, item, self.fill_active)
         } else {
             StopOwner::of(self)
@@ -142,7 +139,7 @@ impl Session {
 
 /// The owner of the requested paint kind and row, including the displayed or named frame.
 fn point_owner(s: &Session, p: &Value, cmd: &str, fill: bool) -> Result<StopOwner> {
-    let ids = super::typepath::targets(s, p)?;
+    let ids = super::typepath::gradient_targets(s, p)?;
     if let Some(v) = p.get("typePath") {
         let id = v.as_u64().map(NodeId).filter(|id| ids.contains(id)).ok_or_else(|| bad(cmd, "`typePath` must name a selected type path"))?;
         let item = super::typepath::item(s, p, &[id], fill, cmd)?;
@@ -247,7 +244,7 @@ fn edit<R>(s: &mut Session, p: &Value, cmd: &str, mut f: impl FnMut(&mut Freefor
         let none = tool_no_points(s, kind).unwrap_or(NOT_FREEFORM);
         return Err(bad(cmd, format!("{none} (give ids, id or item to edit an object's)")));
     }
-    let mut type_paths = super::typepath::targets(s, p)?;
+    let mut type_paths = super::typepath::gradient_targets(s, p)?;
     if let Some(v) = p.get("typePath") {
         let id = v.as_u64().map(NodeId).filter(|id| type_paths.contains(id)).ok_or_else(|| bad(cmd, "`typePath` must name a selected type path"))?;
         type_paths = vec![id];

@@ -367,8 +367,8 @@ pub struct StopOwner {
     /// The active document's uid, which stays the same when its tab moves.
     doc: Option<u64>,
     object: Option<NodeId>,
-    /// The object whose paint the active proxy shows: a Live Paint group without faces (or edges)
-    /// first in the selection shows the next object's.
+    /// The object whose paint the active proxy shows, including the Gradient tool's displayed
+    /// editable gradient and the next object after a Live Paint group without faces or edges.
     source: Option<NodeId>,
     /// The paint row on `source` (`None`: topmost), independently of the panel's raw row.
     source_item: Option<usize>,
@@ -498,7 +498,7 @@ impl Session {
         if super::paint::for_tool(self, &p, stroke) {
             return false;
         }
-        if super::typepath::targets(self, &p).is_ok_and(|ids| !ids.is_empty()) {
+        if super::typepath::gradient_targets(self, &p).is_ok_and(|ids| !ids.is_empty()) {
             return true;
         }
         item_target(self, &p, "paint.editGradient")
@@ -548,7 +548,7 @@ impl Session {
             return Ok(GradientEditPaints(Vec::new()));
         }
         let doc = &self.doc()?.doc;
-        let paths = super::typepath::targets(self, &p)?;
+        let paths = super::typepath::gradient_targets(self, &p)?;
         if !paths.is_empty() {
             let index = super::typepath::item(self, &p, &paths, !stroke, CMD)?;
             let mut out = vec![];
@@ -1255,7 +1255,7 @@ fn link_stop_edit(doc: &Document, mut params: Value) -> Parsed<Value> {
 /// so the active row also determines the implicit fill or stroke kind.
 pub(super) fn gradient_item_target(s: &Session, p: &Value, cmd: &str) -> Result<ItemTarget> {
     let null_target = ["ids", "id"].iter().any(|k| p.get(*k).is_some_and(Value::is_null));
-    if null_target && !super::typepath::targets(s, p)?.is_empty() {
+    if null_target && !super::typepath::gradient_targets(s, p)?.is_empty() {
         let mut p = p.clone();
         if let Some(params) = p.as_object_mut() {
             params.retain(|key, value| !matches!(key.as_str(), "ids" | "id") || !value.is_null());
@@ -1266,11 +1266,11 @@ pub(super) fn gradient_item_target(s: &Session, p: &Value, cmd: &str) -> Result<
 }
 
 /// Whether a gradient edit `cmd` with params `p` changes a stroke ([`edits_stroke`]). With type
-/// paths selected ([`super::typepath::targets`]): the `stroke` param, else the kind of the type
+/// paths selected ([`super::typepath::gradient_targets`]): the `stroke` param, else the kind of the type
 /// path's row that `item` names (in the path `typePath` names, else the first one), else the
 /// stroke when the Stroke proxy is in front.
 pub(super) fn gradient_edits_stroke(s: &Session, p: &Value, item: ItemTarget, cmd: &str) -> Result<bool> {
-    let targets = super::typepath::targets(s, p)?;
+    let targets = super::typepath::gradient_targets(s, p)?;
     let named = p.get("typePath").and_then(Value::as_u64).map(NodeId).filter(|id| targets.contains(id));
     if let Some(id) = named.as_ref().or(targets.first()) {
         check_switches(p, &["stroke"], cmd)?;
@@ -1301,7 +1301,7 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
     check_switches(p, &["reverse", "dither"], C)?;
     check_numbers(p, &["angle"], C)?;
     let item = item.of_kind(s, !stroke);
-    let type_paths = if for_tool.is_none() { super::typepath::targets(s, p)? } else { vec![] };
+    let type_paths = if for_tool.is_none() { super::typepath::gradient_targets(s, p)? } else { vec![] };
     let (ids, skipped) = if type_paths.is_empty() { item.targets_and_skipped(s, p, !stroke)? } else { (type_paths.clone(), false) };
     // Objects were given or selected, even when all of them are graph design art left out below, or Live Paint group parts
     // of the other kind left out above: the stroke mode is then not one for new art.
@@ -1615,7 +1615,7 @@ fn set_gradient_geom(s: &mut Session, p: &Value) -> Result<Value> {
     let item = gradient_item_target(s, p, C)?;
     let stroke = gradient_edits_stroke(s, p, item, C)?;
     let item = item.of_kind(s, !stroke);
-    let mut type_paths = super::typepath::targets(s, p)?;
+    let mut type_paths = super::typepath::gradient_targets(s, p)?;
     if let Some(v) = p.get("typePath") {
         let id = v.as_u64().map(NodeId).ok_or_else(|| bad(C, "`typePath` must be a selected type path object id"))?;
         if !type_paths.contains(&id) {

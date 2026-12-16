@@ -44,9 +44,9 @@ use std::borrow::Cow;
 use craft_geom::{Affine, Point, Shape, Vec2, constrain_angle_from};
 use serde_json::{Value, json};
 use vectorcraft_color::gradient::{duplicate_stop, insert_stop, midpoint_from_pos, midpoint_pos, move_stop, remove_stop, set_midpoint};
-use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientStop};
+use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientStop, Paint};
 use vectorcraft_doc::hit::hit_test;
-use vectorcraft_doc::{Node, NodeId, NodeKind};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection};
 
 use super::freeform::{self, Annotator as FreeformAnnotator};
 use super::paint_owner;
@@ -115,11 +115,10 @@ pub enum Part {
 impl Annotator {
     /// The first selected gradient, reading the frame paint when only type paths are selected.
     pub fn of(cx: &ToolContext) -> Option<Self> {
-        cx.selection.objects.iter().find_map(|id| {
-            let n = paint_node(cx, *id)?;
-            let (g, geom) = n.proxy_gradient(!cx.fill_active, paint_item(cx))?;
-            (g.gradient.kind != GradientKind::Freeform).then(|| Self { geom, gradient: g.gradient.clone() })
-        })
+        let stroke = !cx.fill_active;
+        let (n, item) = gradient_source(cx.doc, cx.selection, stroke, paint_item(cx), false)?;
+        let (g, geom) = n.proxy_gradient(stroke, item)?;
+        Some(Self { geom, gradient: g.gradient.clone() })
     }
     /// An annotator showing `stops` on `geom` (the state a drag started from).
     fn with(geom: GradientGeom, stops: &[GradientStop]) -> Self {
@@ -358,6 +357,54 @@ fn along_bar(geom: &GradientGeom, p: Point, min: f64) -> Option<Point> {
     Some(geom.start + u * (p - geom.start).dot(u).max(min.min(len)))
 }
 
+/// Finds the requested gradient for the Gradient tool's annotator and paint proxies.
+/// For a type path selection, it checks each frame's path paint in selection order. For other
+/// selections, if the first subject has an active row `item` of the requested fill or stroke type,
+/// it checks only that row. Otherwise it checks the topmost fill or stroke of each selected
+/// object in order, using the outermost compound path or compound shape ancestor when present.
+/// It skips plain groups, layers, and Live Paint groups in that search because gradient edits
+/// affect their contents. It excludes graph design art throughout.
+/// It returns the paint owner and the appearance row. `None` for the row means the topmost paint.
+pub fn gradient_source<'a>(
+    doc: &'a Document,
+    sel: &Selection,
+    stroke: bool,
+    item: Option<usize>,
+    freeform: bool,
+) -> Option<(Cow<'a, Node>, Option<usize>)> {
+    let fits = |owner: &Node, id: NodeId, item: Option<usize>| {
+        matches!(owner.proxy_paint_only(stroke, item), Some(Paint::Gradient(g)) if (g.gradient.kind == GradientKind::Freeform) == freeform)
+            && !doc.is_graph_design_art(id)
+    };
+    if sel.is_type_paths() {
+        return sel.objects.iter().filter_map(|id| doc.node(*id)).find_map(|n| {
+            let owner = n.type_path_shape()?;
+            fits(&owner, n.id, item).then(|| (Cow::Owned(owner), item))
+        });
+    }
+    if let Some(first) = sel.subjects().first().and_then(|id| doc.node(*id)).filter(|n| n.appearance.item_of_kind(item, !stroke).is_some()) {
+        return fits(first, first.id, item).then_some((Cow::Borrowed(first), item));
+    }
+    sel.objects.iter().filter_map(|id| doc.node(*id)).find_map(|n| {
+        let owner = doc
+            .ancestry(n.id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|id| doc.node(id))
+            .find(|p| p.id != n.id && (matches!(p.kind, NodeKind::Compound { .. }) || p.is_compound_shape()))
+            .unwrap_or(n);
+        let stands_for_contents = matches!(owner.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !owner.is_compound_shape();
+        (!stands_for_contents && !crate::builder::is_live_paint(owner) && fits(owner, owner.id, None)).then_some((Cow::Borrowed(owner), None))
+    })
+}
+
+/// The editable paint owner under a Gradient tool gesture.
+pub(super) fn editable_hit_owner(cx: &ToolContext, p: Point) -> Option<NodeId> {
+    let h = hit_test(cx.doc, p, cx.hit_options())?;
+    let id = paint_owner(cx.doc, h.leaf);
+    (!cx.doc.is_graph_design_art(id)).then_some(id)
+}
+
 /// The selected paint owner, using a type path's own appearance and document-space geometry
 /// while only type paths are selected, including frames that have no paint yet.
 pub(super) fn paint_node<'a>(cx: &ToolContext<'a>, id: NodeId) -> Option<Cow<'a, Node>> {
@@ -372,27 +419,34 @@ pub(super) fn paint_node<'a>(cx: &ToolContext<'a>, id: NodeId) -> Option<Cow<'a,
     Some(Cow::Borrowed(n))
 }
 
-/// Match the engine's selection-wide implicit row fallback for frame annotators and drags.
+/// Match the engine's implicit row fallback for frame annotators and graph design art.
 pub(super) fn paint_item(cx: &ToolContext) -> Option<usize> {
+    paint_item_for(cx, &cx.selection.objects)
+}
+
+fn paint_item_for(cx: &ToolContext, objects: &[NodeId]) -> Option<usize> {
     cx.appearance_item.filter(|index| {
-        !cx.selection.is_type_paths()
-            || cx
-                .selection
-                .objects
-                .iter()
-                .all(|id| paint_node(cx, *id).is_some_and(|n| n.appearance.items.get(*index).is_some_and(|it| it.is_fill() == cx.fill_active)))
+        let generated = cx.selection.subjects().first().is_some_and(|id| cx.doc.is_graph_design_art(*id));
+        !generated
+            && (!cx.selection.is_type_paths()
+                || objects.iter().filter(|id| !cx.doc.is_graph_design_art(**id)).all(|id| {
+                    cx.doc.node(*id).is_some_and(|n| {
+                        matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.as_ref().and_then(|ap| ap.items.get(*index))
+                            .is_some_and(|it| it.is_fill() == cx.fill_active))
+                    })
+                }))
     })
 }
 
 /// The vector a click applies to `id`: the targeted object's or type path's current gradient,
 /// else the default fit on its box.
-fn click_vector(cx: &ToolContext, id: NodeId) -> Option<Vec2> {
+fn click_vector(cx: &ToolContext, id: NodeId, item: Option<usize>) -> Option<Vec2> {
     let stroke = !cx.fill_active;
     let n = paint_node(cx, id)?;
-    if let Some((_, g)) = n.proxy_gradient(stroke, cx.appearance_item) {
+    if let Some((_, g)) = n.proxy_gradient(stroke, item) {
         return Some(g.end - g.start);
     }
-    let (to_doc, b) = match n.proxy_paint(stroke, cx.appearance_item) {
+    let (to_doc, b) = match n.proxy_paint(stroke, item) {
         Some((_, a, b)) => (a, b),
         None => (Affine::IDENTITY, n.geometric_bounds()?),
     };
@@ -433,14 +487,10 @@ impl GradientTool {
             Some((a, Part::Aspect)) => Grab::Aspect(GradientGeom { aspect: a.geom.aspect.abs(), ..a.geom }),
             None => {
                 if cx.selection.is_empty() {
-                    let Some(h) = hit_test(cx.doc, p, cx.hit_options()) else {
+                    let Some(id) = editable_hit_owner(cx, p) else {
                         self.snap.clear();
                         return out;
                     };
-                    let id = paint_owner(cx.doc, h.leaf);
-                    if cx.doc.is_graph_design_art(id) {
-                        return out;
-                    }
                     out.push(Action::Exec("select.set".into(), json!({ "ids": [id.0] })));
                 } else if cx.selection.objects.iter().all(|id| cx.doc.is_graph_design_art(*id)) {
                     return out;
@@ -465,7 +515,7 @@ impl GradientTool {
     /// annotator, elsewhere with nothing selected, or during a press.
     fn hover(&mut self, cx: &ToolContext, p: Point) {
         let on_annotator = || Annotator::of(cx).is_some_and(|a| a.hit(cx, p).is_some());
-        let off_art = || cx.selection.is_empty() && hit_test(cx.doc, p, cx.hit_options()).is_none();
+        let off_art = || cx.selection.is_empty() && editable_hit_owner(cx, p).is_none();
         if self.gesture.is_some() || self.free.is_some() || FreeformAnnotator::of(cx).is_some() || on_annotator() || off_art() {
             self.snap.clear();
         } else {
@@ -591,20 +641,26 @@ impl GradientTool {
             Grab::Art => {
                 let Some(h) = hit_test(cx.doc, p, cx.hit_options()) else { return vec![] };
                 let id = paint_owner(cx.doc, h.leaf);
-                let Some(v) = cx.selection.objects.contains(&id).then(|| click_vector(cx, id)).flatten() else { return vec![] };
+                if !cx.selection.objects.contains(&id) {
+                    return vec![];
+                }
+                let type_path = cx.selection.is_type_paths();
+                let item = if type_path { paint_item_for(cx, &[id]) } else { paint_item(cx) };
+                let Some(v) = click_vector(cx, id, item) else { return vec![] };
                 let mut params = Self::geom_params(cx, g.start, g.start + v);
                 // Without `ids`, the engine refuses the gradient while an object of a dynamic symbol
                 // instance's art is selected.
                 if cx.selection.symbol_part.is_some() {
                     return vec![Action::Exec("paint.setGradientGeom".into(), params)];
                 }
-                if cx.selection.is_type_paths() {
+                if type_path {
                     params["typePath"] = json!(id.0);
+                    params["item"] = json!(item);
                     return vec![Action::Exec("paint.setGradientGeom".into(), params)];
                 }
                 params["ids"] = json!([id.0]);
                 // With `ids` the engine edits the topmost fill or stroke unless an item is named.
-                if let Some(i) = cx.doc.node(id).and_then(|n| n.appearance.item_of_kind(cx.appearance_item, cx.fill_active)) {
+                if let Some(i) = cx.doc.node(id).and_then(|n| n.appearance.item_of_kind(item, cx.fill_active)) {
                     params["item"] = json!(i);
                 }
                 vec![Action::Exec("paint.setGradientGeom".into(), params)]

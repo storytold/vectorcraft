@@ -565,6 +565,304 @@ fn gesture(s: &mut Session, events: &[(PointerKind, f64, f64)]) {
     }
 }
 
+#[test]
+fn gradient_annotator_selects_marks_on_editable_art_in_a_mixed_graph_selection() {
+    use vectorcraft_tools::Overlay;
+
+    for kind in [GradientKind::Linear, GradientKind::Freeform] {
+        let mut s = session();
+        let generated = rect(&mut s, 20.0, 100.0, 100.0, 100.0);
+        let editable = rect(&mut s, 200.0, 100.0, 100.0, 100.0);
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        doc.node_mut(generated).unwrap().appearance.set_fill(marked_gradient(kind, 20.0, 2));
+        doc.node_mut(editable).unwrap().appearance.set_fill(marked_gradient(kind, 200.0, 4));
+        let graph_id = wrap_in_graph_design(doc, generated);
+
+        let view = ViewInfo::default();
+        s.select_tool("gradient", view).unwrap();
+        s.execute("select.set", &json!({"ids": [generated.0, editable.0]})).unwrap();
+        let swatches: Vec<_> = s
+            .overlays(view)
+            .into_iter()
+            .filter_map(|o| match o {
+                Overlay::Swatch { p, .. } => Some(p),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(swatches.len(), 4, "{kind:?}");
+        let last = swatches[3];
+        gesture(&mut s, &[(PointerKind::Down, last.x, last.y), (PointerKind::Up, last.x, last.y)]);
+        let (cmd, selected): (_, fn(&Session) -> Option<usize>) = if kind == GradientKind::Freeform {
+            ("paint.freeform.selectPoint", Session::selected_freeform_point)
+        } else {
+            ("gradient.selectStop", Session::selected_stop)
+        };
+        assert_eq!(selected(&s), Some(3), "{kind:?}: the displayed mark can be selected");
+        assert_eq!(s.proxy_source_id(false), Some((editable, None)));
+        assert!(s.overlays(view).iter().any(|o| matches!(o, Overlay::Swatch { p, selected: true, .. } if *p == last)));
+        assert!(s.execute(cmd, &json!({"index": 4})).is_err());
+        assert_eq!(selected(&s), Some(3), "a refused index leaves the mark selected");
+        if kind == GradientKind::Freeform {
+            let before = fill_gradient(&s, editable);
+            gesture(&mut s, &[(PointerKind::Down, 75.0, 170.0), (PointerKind::Up, 75.0, 170.0)]);
+            assert_eq!(fill_gradient(&s, editable), before, "a click on generated art does not add a point to editable art");
+            gesture(&mut s, &[(PointerKind::Down, 250.0, 180.0), (PointerKind::Up, 250.0, 180.0)]);
+            assert_eq!(s.selected_freeform_point(), Some(4), "a click on editable art still adds a point");
+        } else {
+            s.execute("gradient.selectMidpoint", &json!({"index": 2})).unwrap();
+            assert_eq!(s.selected_gradient_midpoint(), Some(2));
+            assert_eq!(s.selected_stop(), None);
+            assert!(s.execute("gradient.selectMidpoint", &json!({"index": 3})).is_err());
+            assert_eq!(s.selected_gradient_midpoint(), Some(2), "a refused index leaves the midpoint selected");
+        }
+
+        s.execute("select.set", &json!({"ids": [generated.0]})).unwrap();
+        assert_eq!(selected(&s), None);
+        assert!(s.proxy_source_id(false).is_none());
+        assert!(!s.overlays(view).iter().any(|o| matches!(o, Overlay::Swatch { .. })));
+
+        s.execute("select.set", &json!({"ids": [graph_id.0, editable.0]})).unwrap();
+        gesture(&mut s, &[(PointerKind::Down, last.x, last.y), (PointerKind::Up, last.x, last.y)]);
+        assert_eq!(selected(&s), Some(3), "a selected graph must also skip its generated descendants");
+        assert_eq!(s.proxy_source_id(false), Some((editable, None)));
+    }
+}
+
+fn marked_gradient(kind: GradientKind, x: f64, count: usize) -> Paint {
+    use vectorcraft_color::{Freeform, FreeformPoint};
+
+    let color = Color::rgb(0.1, 0.2, 0.3);
+    let stops = (0..count).map(|i| GradientStop::new(i as f32 / (count - 1) as f32, color)).collect();
+    let mut g = GradientPaint::new(Gradient::new(kind, stops));
+    if kind == GradientKind::Freeform {
+        let points = (0..count).map(|i| FreeformPoint::new(Point::new(x + 14.0 + 23.0 * i as f64, 150.0), color)).collect();
+        g.set_freeform(Freeform { points, ..Freeform::default() });
+    }
+    Paint::Gradient(Box::new(g))
+}
+
+fn wrap_in_graph_design(doc: &mut vectorcraft_doc::Document, id: NodeId) -> NodeId {
+    use std::sync::Arc;
+    use vectorcraft_doc::Node;
+
+    let layer = doc.layers[0].id;
+    let art = doc.remove(id).unwrap();
+    let design = Node::group(doc.alloc_id(), vec![art]);
+    let mut series = Node::group(doc.alloc_id(), vec![Arc::new(design)]);
+    series.extras_mut().series_index = Some(0);
+    let mut graph = Node::group(doc.alloc_id(), vec![Arc::new(series)]);
+    graph.extras_mut().graph = Some(Box::default());
+    doc.insert(Some(layer), 0, graph).unwrap()
+}
+
+#[test]
+fn gradient_proxy_skips_a_graph_with_only_generated_paint() {
+    let mut s = session();
+    let generated = rect(&mut s, 20.0, 100.0, 100.0, 100.0);
+    let editable = rect(&mut s, 200.0, 100.0, 100.0, 100.0);
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let fill = Paint::solid(Color::rgb(0.1, 0.2, 0.3));
+    doc.node_mut(generated).unwrap().appearance.set_fill(fill.clone());
+    doc.node_mut(editable).unwrap().appearance.set_fill(fill);
+    let graph = wrap_in_graph_design(doc, generated);
+
+    s.execute("select.set", &json!({"ids": [graph.0, editable.0]})).unwrap();
+    assert_eq!(s.proxy_source_id(false), Some((generated, None)));
+    s.select_tool("gradient", ViewInfo::default()).unwrap();
+    assert_eq!(s.proxy_source_id(false), Some((editable, None)));
+}
+
+#[test]
+fn gradient_annotator_excludes_generated_type_paths_in_a_mixed_selection() {
+    use vectorcraft_doc::{Appearance, NodeKind};
+    use vectorcraft_tools::Overlay;
+
+    let mut s = session();
+    let frame = |s: &mut Session, x: f64, count: usize| {
+        let reply = s.execute("text.create", &json!({"x": x, "y": 100, "area": {"width": 100, "height": 100}, "text": "Frame"})).unwrap();
+        let id = NodeId(reply["id"].as_u64().unwrap());
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("expected a type frame") };
+        t.type_path_paint = Some(Box::new(Appearance::basic(marked_gradient(GradientKind::Freeform, x, count), Paint::None, 0.0)));
+        id
+    };
+    let generated = frame(&mut s, 20.0, 2);
+    let editable = frame(&mut s, 200.0, 4);
+    wrap_in_graph_design(std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc), generated);
+    let view = ViewInfo::default();
+    s.select_tool("gradient", view).unwrap();
+    s.execute("select.typePath", &json!({"ids": [generated.0, editable.0]})).unwrap();
+
+    let last = s
+        .overlays(view)
+        .into_iter()
+        .filter_map(|o| match o {
+            Overlay::Swatch { p, .. } => Some(p),
+            _ => None,
+        })
+        .next_back()
+        .unwrap();
+    gesture(&mut s, &[(PointerKind::Down, last.x, last.y), (PointerKind::Up, last.x, last.y)]);
+    assert_eq!(s.selected_freeform_point(), Some(3));
+    assert_eq!(s.proxy_source_id(false), Some((editable, None)));
+    assert!(s.execute("paint.freeform.selectPoint", &json!({"typePath": generated.0, "index": 0})).is_err());
+
+    let before = node(&s, generated).clone();
+    s.execute("paint.freeform.setPoint", &json!({"index": 0, "color": "#f00000"})).unwrap();
+    assert_eq!(node(&s, generated), &before);
+}
+
+/// The active row is resolved against the editable frames only, so the proxy and the annotator show
+/// the lower fill that a stop edit changes even when generated art lacks that row.
+#[test]
+fn gradient_annotator_resolves_the_active_frame_row_without_generated_type_paths() {
+    use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer, NodeKind, StrokeLayer};
+    use vectorcraft_tools::Overlay;
+
+    let mut s = session();
+    let frame = |s: &mut Session, x: f64, items: Vec<AppearanceItem>| {
+        let reply = s.execute("text.create", &json!({"x": x, "y": 100, "area": {"width": 100, "height": 100}, "text": "Frame"})).unwrap();
+        let id = NodeId(reply["id"].as_u64().unwrap());
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("expected a type frame") };
+        t.type_path_paint = Some(Box::new(Appearance { items, ..Appearance::default() }));
+        id
+    };
+    let lower = AppearanceItem::Fill(FillLayer::new(marked_gradient(GradientKind::Linear, 20.0, 3)));
+    let top = AppearanceItem::Fill(FillLayer::new(marked_gradient(GradientKind::Linear, 20.0, 2)));
+    let editable = frame(&mut s, 20.0, vec![lower, top]);
+    let generated = frame(&mut s, 200.0, vec![AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 0.0)), 1.0))]);
+    wrap_in_graph_design(std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc), generated);
+    let view = ViewInfo::default();
+    s.select_tool("gradient", view).unwrap();
+    s.execute("select.typePath", &json!({"ids": [editable.0, generated.0]})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+
+    assert_eq!(s.proxy_source_id(false), Some((editable, Some(0))), "the proxy shows the active lower fill");
+    let swatches = s.overlays(view).into_iter().filter(|o| matches!(o, Overlay::Swatch { .. })).count();
+    assert_eq!(swatches, 3, "the annotator shows the active lower fill's stops");
+    s.execute("gradient.selectStop", &json!({"index": 2})).unwrap();
+    assert_eq!(s.selected_stop(), Some(2), "a displayed stop of the lower fill can be selected");
+}
+
+/// Without an active row, the proxy uses the selected group's member and the annotator draws no stops.
+#[test]
+fn gradient_annotator_skips_a_groups_own_gradient_without_an_active_row() {
+    use vectorcraft_tools::Overlay;
+
+    let mut s = session();
+    let member = rect(&mut s, 20.0, 100.0, 100.0, 100.0);
+    let group = NodeId(s.execute("object.group", &json!({"ids": [member.0]})).unwrap()["id"].as_u64().unwrap());
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(member).unwrap().appearance.set_fill(marked_gradient(GradientKind::Linear, 20.0, 4));
+    doc.node_mut(group).unwrap().appearance.set_fill(marked_gradient(GradientKind::Linear, 20.0, 2));
+    let view = ViewInfo::default();
+    s.select_tool("gradient", view).unwrap();
+    s.execute("select.set", &json!({"ids": [group.0]})).unwrap();
+
+    assert_eq!(s.proxy_source_id(false), Some((member, None)), "the proxy shows the member the edits change");
+    let swatches = s.overlays(view).into_iter().filter(|o| matches!(o, Overlay::Swatch { .. })).count();
+    assert_eq!(swatches, 0);
+    s.execute("gradient.selectStop", &json!({"index": 3})).unwrap();
+    assert_eq!(s.selected_stop(), Some(3));
+}
+
+#[test]
+fn gradient_annotator_uses_the_compound_path_of_a_selected_member() {
+    use vectorcraft_tools::Overlay;
+
+    let mut s = session();
+    let member = rect(&mut s, 20.0, 100.0, 100.0, 100.0);
+    let other = rect(&mut s, 200.0, 100.0, 100.0, 100.0);
+    s.execute("select.set", &json!({"ids": [member.0, other.0]})).unwrap();
+    let compound = NodeId(s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(compound).unwrap().appearance.set_fill(marked_gradient(GradientKind::Linear, 20.0, 2));
+    doc.node_mut(member).unwrap().appearance.set_fill(marked_gradient(GradientKind::Linear, 20.0, 4));
+    s.execute("select.set", &json!({"ids": [member.0]})).unwrap();
+    let view = ViewInfo::default();
+    s.select_tool("gradient", view).unwrap();
+
+    assert_eq!(s.proxy_source_id(false), Some((compound, None)));
+    let swatches = s.overlays(view).into_iter().filter(|o| matches!(o, Overlay::Swatch { .. })).count();
+    assert_eq!(swatches, 2);
+}
+
+/// With a member of a compound path selected, a click on the compound's art adds a point to the
+/// freeform gradient the annotator shows.
+#[test]
+fn freeform_click_on_a_selected_members_compound_adds_a_point() {
+    let mut s = session();
+    let member = rect(&mut s, 20.0, 100.0, 100.0, 100.0);
+    let other = rect(&mut s, 200.0, 100.0, 100.0, 100.0);
+    s.execute("select.set", &json!({"ids": [member.0, other.0]})).unwrap();
+    let compound = NodeId(s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(compound).unwrap().appearance.set_fill(marked_gradient(GradientKind::Freeform, 20.0, 2));
+    s.execute("select.set", &json!({"ids": [member.0]})).unwrap();
+    s.select_tool("gradient", ViewInfo::default()).unwrap();
+
+    gesture(&mut s, &[(PointerKind::Down, 60.0, 180.0), (PointerKind::Up, 60.0, 180.0)]);
+    assert_eq!(s.selected_freeform_point(), Some(2), "the click adds a third point to the compound's gradient");
+}
+
+/// Ordinary fill commands still edit the active row of every selected frame when generated art is
+/// the first selected type path; only the Gradient tool's edits leave that art out.
+#[test]
+fn fill_commands_keep_the_active_frame_row_with_generated_type_paths_first() {
+    use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer, NodeKind};
+
+    let mut s = session();
+    let solid = |c: f32| AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(c, c, c))));
+    let frame = |s: &mut Session, x: f64, items: Vec<AppearanceItem>| {
+        let reply = s.execute("text.create", &json!({"x": x, "y": 100, "area": {"width": 100, "height": 100}, "text": "Frame"})).unwrap();
+        let id = NodeId(reply["id"].as_u64().unwrap());
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("expected a type frame") };
+        t.type_path_paint = Some(Box::new(Appearance { items, ..Appearance::default() }));
+        id
+    };
+    let generated = frame(&mut s, 20.0, vec![solid(0.1), solid(0.2)]);
+    let editable = frame(&mut s, 200.0, vec![solid(0.1), solid(0.2)]);
+    wrap_in_graph_design(std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc), generated);
+    s.execute("select.typePath", &json!({"ids": [generated.0, editable.0]})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+
+    let NodeKind::Text(t) = &node(&s, editable).kind else { panic!("expected a type frame") };
+    let rows = &t.type_path_paint.as_ref().unwrap().items;
+    let red =
+        |it: &AppearanceItem| matches!(it, AppearanceItem::Fill(f) if matches!(&f.paint, Paint::Solid { color, .. } if color.to_rgba8(1.0)[0] > 230));
+    assert!(red(&rows[0]), "the active lower row is edited: {rows:?}");
+    assert!(!red(&rows[1]), "the topmost row is left as it was: {rows:?}");
+}
+
+/// A targeted layer whose own row is active keeps the proxy and the annotator: the active row's
+/// edits change the layer's stack, not its selected art.
+#[test]
+fn gradient_annotator_stays_on_a_targeted_layers_active_row() {
+    use vectorcraft_tools::Overlay;
+
+    let mut s = session();
+    let child = rect(&mut s, 20.0, 100.0, 100.0, 100.0);
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(child).unwrap().appearance.set_fill(marked_gradient(GradientKind::Linear, 20.0, 4));
+    doc.node_mut(layer).unwrap().appearance.set_fill(marked_gradient(GradientKind::Linear, 20.0, 2));
+    let view = ViewInfo::default();
+    s.select_tool("gradient", view).unwrap();
+    s.execute("layer.target", &json!({"id": layer.0})).unwrap();
+    let row = node(&s, layer).appearance.items.iter().position(|it| it.is_fill()).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": row})).unwrap();
+
+    assert_eq!(s.proxy_source_id(false), Some((layer, Some(row))), "the proxy shows the layer's active row");
+    let swatches = s.overlays(view).into_iter().filter(|o| matches!(o, Overlay::Swatch { .. })).count();
+    assert_eq!(swatches, 2, "the annotator shows the layer's stops");
+
+    s.execute("appearance.setActiveItem", &json!({"index": null})).unwrap();
+    assert_eq!(s.proxy_source_id(false), Some((child, None)), "without an active row the painted art stays the source");
+}
+
 fn stop_count(s: &Session, id: NodeId) -> usize {
     fill_gradient(s, id).gradient.stops.len()
 }

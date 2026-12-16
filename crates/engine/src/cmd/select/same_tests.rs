@@ -11,6 +11,7 @@ use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use super::{fill_of, is_live_paint, matching, same_candidate, same_paint, same_reference, selectable, stroke_of, walk_selectable_in};
 use crate::Session;
+use crate::doc_state::SelectionQuery;
 
 /// `walk_selectable` as it was before it handed each object its parent.
 fn walk_by_id(d: &Document, iso: Option<NodeId>, mut f: impl FnMut(&Node) -> bool) {
@@ -252,7 +253,7 @@ fn select_same_takes_the_objects_it_took_when_it_looked_up_parents() {
                 let st = s.doc().unwrap();
                 assert_eq!(st.selection.objects, expected, "{cmd} from {from:?} isolating {iso:?}");
                 assert_eq!(reply, json!({"count": expected.len()}));
-                assert_eq!(st.last_selection_cmd, Some((cmd.to_string(), json!({}), before)));
+                assert_eq!(st.last_selection_cmd, Some(SelectionQuery { command: cmd.to_string(), params: json!({}), objects: before, layer: None }));
                 checked += 1;
             }
         }
@@ -265,7 +266,7 @@ fn select_same_takes_the_objects_it_took_when_it_looked_up_parents() {
             let st = s.doc().unwrap();
             assert_eq!(st.selection.objects, expected, "select.color {hex} isolating {iso:?}");
             assert_eq!(reply, json!({"count": expected.len()}));
-            assert_eq!(st.last_selection_cmd.as_ref().map(|(c, p, _)| (c.as_str(), p)), Some(("select.color", &p)));
+            assert_eq!(st.last_selection_cmd.as_ref().map(|query| (query.command.as_str(), &query.params)), Some(("select.color", &p)));
         }
     }
     // Most of the references can be selected in some scope.

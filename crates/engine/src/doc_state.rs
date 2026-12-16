@@ -55,6 +55,14 @@ impl WindowView {
 /// How many canceled interactions [`DocState::was_canceled`] remembers.
 const CANCELED_INTERACTIONS_KEPT: usize = 32;
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SelectionQuery {
+    pub command: String,
+    pub params: Value,
+    pub objects: Vec<NodeId>,
+    pub layer: Option<NodeId>,
+}
+
 /// Per-document editing state.
 #[derive(Clone, Debug)]
 pub struct DocState {
@@ -121,9 +129,8 @@ pub struct DocState {
     /// `corners` when it scales; a drag keeps the params of its last preview with the values that
     /// preview noted ([`Session::note_journal`]).
     pub last_transform: Option<LastTransform>,
-    /// What Select → Reselect repeats: the last selection command, its params and the objects
-    /// selected when it ran (a Same command's reference objects).
-    pub last_selection_cmd: Option<(String, Value, Vec<NodeId>)>,
+    /// The query Select → Reselect repeats and the references it used.
+    pub(crate) last_selection_cmd: Option<SelectionQuery>,
     /// The saved selection last recalled (`select.recall`), which Select → Update Selection
     /// changes. It is not saved with the file, and a recall is not an undo step.
     pub recalled_selection: RecalledSelection,

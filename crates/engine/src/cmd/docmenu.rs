@@ -346,7 +346,7 @@ fn finish_same(s: &mut Session, cmd: &str, ids: Vec<NodeId>) -> Result<Value> {
     let from = s.doc()?.selection.objects.clone();
     s.select(|_, sel| sel.set(ids))?;
     let st = s.doc_mut()?;
-    st.last_selection_cmd = Some((cmd.to_string(), json!({}), from));
+    st.last_selection_cmd = Some(crate::doc_state::SelectionQuery { command: cmd.to_string(), params: json!({}), objects: from, layer: None });
     Ok(json!({ "count": st.selection.objects.len() }))
 }
 

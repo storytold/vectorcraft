@@ -17,9 +17,8 @@ use serde_json::{Value, json};
 use vectorcraft_color::freeform::LineHit;
 use vectorcraft_color::{Color, Freeform, FreeformMode, FreeformPoint};
 use vectorcraft_doc::NodeId;
-use vectorcraft_doc::hit::{HitOptions, hit_test, hit_test_visible_skipping};
+use vectorcraft_doc::hit::{HitOptions, hit_test_visible_skipping};
 
-use super::paint_owner;
 use crate::{Action, Cursor, Overlay, ToolContext, ToolKey};
 
 const LINE: [u8; 3] = [0x20, 0x20, 0x20];
@@ -46,12 +45,10 @@ pub(super) struct Annotator {
 
 impl Annotator {
     pub fn of(cx: &ToolContext) -> Option<Self> {
-        cx.selection.objects.iter().find_map(|id| {
-            let n = super::gradient::paint_node(cx, *id)?;
-            let item = super::gradient::paint_item(cx);
-            let (freeform, scale) = n.proxy_freeform(!cx.fill_active, item)?;
-            Some(Self { id: *id, item, freeform, scale })
-        })
+        let stroke = !cx.fill_active;
+        let (n, item) = super::gradient::gradient_source(cx.doc, cx.selection, stroke, super::gradient::paint_item(cx), true)?;
+        let (freeform, scale) = n.proxy_freeform(stroke, item)?;
+        Some(Self { id: n.id, item, freeform, scale })
     }
 
     /// The point under `p` (the topmost chip where chips overlap).
@@ -199,9 +196,10 @@ fn select_gesture(g: &Gesture, index: usize) -> Action {
     }
 }
 
-/// Is `p` on selected art (where a click adds a point)?
+/// Is `p` on selected art or on the object whose points the annotator shows, such as the compound
+/// path of a selected member (where a click adds a point)?
 fn on_art(cx: &ToolContext, p: Point) -> bool {
-    hit_test(cx.doc, p, cx.hit_options()).is_some_and(|h| cx.selection.objects.contains(&paint_owner(cx.doc, h.leaf)))
+    super::gradient::editable_hit_owner(cx, p).is_some_and(|id| cx.selection.objects.contains(&id) || Annotator::of(cx).is_some_and(|a| a.id == id))
 }
 
 /// Is `p` on object `id`: inside its path's area (where a dragged point stays) and every clipping
