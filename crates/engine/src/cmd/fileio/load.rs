@@ -92,6 +92,9 @@ pub struct RasterImage {
     pub note: Option<String>,
 }
 
+/// The error of a `layerComp` that `document.open` can't apply.
+const LAYER_COMP_ONLY: &str = "layerComp applies to a PSD or PSB file opened with its layers";
+
 pub(super) fn err(e: impl std::fmt::Display) -> EngineError {
     EngineError::Other(e.to_string())
 }
@@ -507,6 +510,9 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
         None => err(format!("can't open `{name}`: not a format VectorCraft reads (see document.formats)")),
     })?;
     let title = file_name(name);
+    if opts.layer_comp.is_some() && !(matches!(format.id, "psd" | "psb") && opts.layers) {
+        return Err(bad("document.open", LAYER_COMP_ONLY));
+    }
     // The File Info a PDF, `.ai` or `.ait` gives.
     let mut file_info = None;
     let mut converted = false;
@@ -724,11 +730,19 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
         }
         // A PSD or PSB file's layers become layers (`layers`, default on); without layers, or with
         // `layers: false`, its merged image opens. Layers that can't be read leave the merged image.
-        "psd" | "psb" if opts.layers => match super::psdlayers::import_active(bytes, opts.hidden_layers) {
-            Ok(Some((doc, warnings))) => (doc, warnings, false),
-            Ok(None) => (raster_doc(&title, bytes)?, vec![], false),
-            Err(e) => (raster_doc(&title, bytes)?, vec![format!("the layers can't be read ({e}): the file opened as its merged image")], false),
-        },
+        // A `layerComp` the file doesn't list is an error.
+        "psd" | "psb" if opts.layers => {
+            let comp = super::psdcomps::chosen(bytes, opts.layer_comp.as_ref()).map_err(|e| bad("document.open", e))?;
+            match super::psdlayers::import_active(bytes, opts.hidden_layers, comp.as_ref()) {
+                Ok(Some((doc, warnings))) => (doc, warnings, false),
+                Ok(None) => (raster_doc(&title, bytes)?, vec![], false),
+                // The merged image shows the layers as the file stores them, not as the comp does.
+                Err(e) if comp.is_some() => {
+                    return Err(bad("document.open", format!("the layers can't be read ({e}), so the layer comp can't be applied")));
+                }
+                Err(e) => (raster_doc(&title, bytes)?, vec![format!("the layers can't be read ({e}): the file opened as its merged image")], false),
+            }
+        }
         // A `.pcraft` document opens as its full-size image, its layers combined, or its preview
         // with a note that says so.
         "pcraft" => {
@@ -966,10 +980,16 @@ pub fn read_for_open_asking(
 ) -> Result<ReadFile> {
     let opts = LoadOptions { path: path.clone(), ..LoadOptions::from_params("document.open", p)? };
     let choice = crate::cmd::colormgmt::ProfileChoice::param(p, "document.open")?;
+    // Linked pages, an importer plug-in and a text file don't read a PSD file's layers.
+    let psd = || detect(name, bytes).is_some_and(|f| matches!(f.id, "psd" | "psb")) && !crate::cmd::place::opens_as_text(name, bytes);
+    if opts.layer_comp.is_some() && (opts.link_pages || !psd()) {
+        return Err(bad("document.open", LAYER_COMP_ONLY));
+    }
     let (loaded, color_mode) = if opts.link_pages {
         (linked_pages(name, bytes, path.as_deref(), &opts)?, None)
     } else {
         match super::importer::pick(name, bytes, p)? {
+            Some(_) if opts.layer_comp.is_some() => return Err(bad("document.open", LAYER_COMP_ONLY)),
             Some(plugin) => (super::importer::load(name, bytes, &plugin, p)?, opts.color_mode),
             // The color mode `p` asks for converts the colors after the policies did, through the
             // profiles the document keeps.

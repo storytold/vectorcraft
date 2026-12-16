@@ -71,6 +71,8 @@ impl HoverOutlineCache {
 
 /// Cached canvas raster.
 pub struct CanvasCache {
+    /// A contour drawn with its first stop in the most recent full canvas frame.
+    pub(crate) contour_fallback: bool,
     pub renderer: vectorcraft_render::Renderer,
     pub texture: Option<egui::TextureHandle>,
     pub key: Option<CacheKey>,

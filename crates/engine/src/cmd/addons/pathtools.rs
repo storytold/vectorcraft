@@ -23,6 +23,8 @@ mod tangents;
 mod tests;
 mod trim;
 
+pub use corners::selection_has_corner_target;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use craft_geom::{PathData, Point, SubPath};
