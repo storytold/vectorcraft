@@ -577,7 +577,7 @@ fn simulated_character_outlines_bound_fanout_and_stop_when_cancelled() {
     let original = doc.clone();
 
     let mut ample = doc.clone();
-    outline_simulated_characters("file.print", &mut ample, 100).unwrap();
+    outline_simulated_characters("file.print", &mut ample, 160).unwrap();
     assert!(named(&ample.layers[0], "Dot").is_some());
 
     let over_limit = outline_simulated_characters("file.print", &mut doc, 20);
@@ -746,8 +746,8 @@ fn simulated_character_outlines_skip_repainting_symbols_without_flags() {
     stained.appearance.set_fill(ink);
     insert(&mut doc, stained);
 
-    // Only the flagged placement needs a scan copy, a placement copy and its inline art.
-    outline_simulated_characters("file.print", &mut doc, 3).unwrap();
+    // Only the flagged placement needs a scan copy, a placement copy, its inline art and the two text outlines.
+    outline_simulated_characters("file.print", &mut doc, 7).unwrap();
     let (flagged, logos) = doc.layers[0].children().unwrap().split_last().unwrap();
     assert_eq!(logos.len(), 8);
     assert!(logos.iter().all(|logo| matches!(logo.kind, NodeKind::SymbolInstance { .. })));
@@ -1318,7 +1318,8 @@ fn simulated_character_outlines_use_first_inline_definition() {
         insert(&mut doc, sliced);
     }
     let start = vectorcraft_doc::symbols_read();
-    outline_simulated_characters("file.print", &mut doc, 100).unwrap();
+    // The lookup check needs enough budget for both nine-slice placements and their outline paths.
+    outline_simulated_characters("file.print", &mut doc, 128).unwrap();
     let reads = vectorcraft_doc::symbols_read() - start;
     assert!(reads <= 2 * doc.symbols.len(), "placement and layout share their indexes across the pass ({reads} entries read)");
     let [left, right, _, sliced_left, sliced_right] = doc.layers[0].children().unwrap().as_slice() else {
@@ -1422,4 +1423,299 @@ fn simulated_character_outlines_budget_row_effect_expansion() {
         plain.layers[0].walk(&mut |node| live |= matches!(node.kind, NodeKind::Repeat(_)));
         assert!(live, "without effects to transfer the Repeat stays live");
     }
+}
+
+fn print_envelope(doc: &mut Document, content: Vec<Arc<Node>>, bend: f64) -> Node {
+    use vectorcraft_doc::EnvelopeKind;
+    use vectorcraft_doc::live::EnvelopeOptions;
+
+    Node::new(
+        doc.alloc_id(),
+        NodeKind::Envelope {
+            content,
+            kind: Box::new(EnvelopeKind::Warp {
+                style: "arc".into(),
+                bend,
+                h: 0.0,
+                v: 0.0,
+                horizontal: true,
+                version: vectorcraft_doc::live::WARP_NET,
+            }),
+            fidelity: 50.0,
+            options: EnvelopeOptions::NEW,
+            frame: Box::new(Affine::IDENTITY),
+            editing: false,
+        },
+    )
+}
+
+#[test]
+fn simulated_character_outlines_warp_inline_art_when_transferring_envelope_rows() {
+    use vectorcraft_doc::Effect;
+
+    let fixture = |bend, inline| {
+        let mut doc = Document::new(300.0, 100.0);
+        let chip = patch(&mut doc, "Inline chip", Color::BLACK, Rect::new(0.0, 0.0, 12.0, 12.0));
+        define(&mut doc, "Chip", chip);
+        let names: &[_] = if inline { &["Chip"] } else { &["Missing"] };
+        let glyph = text(&mut doc, true, names);
+        let envelope = print_envelope(&mut doc, vec![Arc::new(glyph)], bend);
+        // A separate overprinting text object makes the containing instance enter the outline pass.
+        let companion = text(&mut doc, true, &[]);
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(companion), Arc::new(envelope)]);
+        define(&mut doc, "Artwork", art);
+        let mut placed = instance(&mut doc, "Placed", "Artwork", Affine::IDENTITY);
+        placed.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+        placed.appearance.fill_mut().unwrap().effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 3}), visible: true });
+        insert(&mut doc, placed);
+        doc
+    };
+    let check = |bend| {
+        let mut doc = fixture(bend, true);
+        outline_simulated_characters("file.print", &mut doc, 100).unwrap();
+        let chip = named(&doc.layers[0], "Inline chip").expect("the envelope must contain the placed inline artwork");
+        assert_eq!(chip.appearance.fill().unwrap().effects[0].id, "distort.transform");
+        chip.path_data().unwrap().clone()
+    };
+    assert_ne!(check(0.0), check(55.0), "the inline graphic follows the envelope's warp");
+
+    let mut missing = fixture(55.0, false);
+    outline_simulated_characters("file.print", &mut missing, 100).unwrap();
+    assert!(named(&missing.layers[0], "Inline chip").is_none());
+
+    let mut refused = fixture(55.0, true);
+    let before = refused.clone();
+    let result = outline_simulated_characters("file.print", &mut refused, 5);
+    assert!(result.is_err_and(|error| error.to_string().contains("print artwork limit")));
+    assert!(refused == before, "a refused outline leaves the input unchanged");
+}
+
+#[test]
+fn simulated_character_outlines_clip_warped_text_to_glyphs() {
+    use vectorcraft_doc::{Effect, NodeId, TextKind};
+    use vectorcraft_render::effects;
+
+    for grouped in [false, true] {
+        let mut doc = Document::new(300.0, 100.0);
+        let frame = Rect::new(0.0, 0.0, 200.0, 80.0);
+        let chip = patch(&mut doc, "Inline chip", Color::BLACK, Rect::new(0.0, 0.0, 12.0, 12.0));
+        define(&mut doc, "Chip", chip);
+        let mut mask = text(&mut doc, false, &["Chip"]);
+        let NodeKind::Text(t) = &mut mask.kind else { panic!("expected text") };
+        t.xf = Affine::IDENTITY;
+        t.kind = TextKind::Area { frame: shapes::rectangle(frame) };
+        if grouped {
+            t.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+        }
+        let (glyphs, _) = effects::clip_outline(&mask).unwrap();
+        let glyphs = Node::path(mask.id, craft_geom::PathData::from_bezpath(&glyphs), Appearance::default());
+        let wrap = |mask| if grouped { Node::group(NodeId(0), vec![Arc::new(mask)]) } else { mask };
+        let art = patch(&mut doc, "Clipped art", Color::BLACK, frame);
+        let clip = |id, mask| Node::new(id, NodeKind::Group { children: vec![Arc::new(wrap(mask)), Arc::new(art.clone())], clip: true });
+        let mut group = clip(doc.alloc_id(), mask);
+        group.name = Some("Warped clip".into());
+        // Give both envelopes the same source bounds, independent of the mask's layout bounds.
+        let anchor = Arc::new(patch(&mut doc, "Warp bounds", Color::BLACK, frame));
+        let companion = text(&mut doc, true, &["Chip"]);
+        let envelope = print_envelope(&mut doc, vec![Arc::new(group), Arc::new(companion), anchor.clone()], 55.0);
+        let reference = print_envelope(&mut doc, vec![Arc::new(clip(NodeId(0), glyphs)), anchor], 55.0);
+        let expected = vectorcraft_doc::live::expand_deep(&reference, None);
+        let region = |group: &Node| effects::clip_outline(&group.children().unwrap()[0]).unwrap().0;
+        define(&mut doc, "Artwork", envelope);
+        let mut placed = instance(&mut doc, "Placed", "Artwork", Affine::IDENTITY);
+        placed.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+        placed.appearance.fill_mut().unwrap().effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 3}), visible: true });
+        insert(&mut doc, placed);
+
+        outline_simulated_characters("file.print", &mut doc, 100).unwrap();
+        let clip = named(&doc.layers[0], "Warped clip").unwrap();
+        assert!(clip.clips());
+        assert!(named(clip, "Inline chip").is_none(), "the clipping path must exclude the inline placement");
+        assert!(region(clip) == region(&expected.children().unwrap()[0]), "the warp clips to the glyphs alone (grouped mask: {grouped})");
+        assert!(named(&doc.layers[0], "Inline chip").is_some(), "painted text still places inline graphics");
+    }
+}
+
+#[test]
+fn simulated_character_outlines_skip_hidden_envelope_inline_art() {
+    use vectorcraft_doc::{Effect, RepeatSpec};
+
+    for hidden_group in [false, true] {
+        let mut doc = Document::new(300.0, 100.0);
+        let chips = (0..64).map(|_| Arc::new(patch(&mut doc, "Inline chip", Color::BLACK, Rect::new(0.0, 0.0, 12.0, 12.0)))).collect();
+        let art = Node::group(doc.alloc_id(), chips);
+        define(&mut doc, "Chip", art);
+
+        let mut glyph = text(&mut doc, false, &["Chip"]);
+        glyph.transform(Affine::translate((120.0, 45.0)), true);
+        let mut hidden = if hidden_group {
+            // Deep evaluation must also leave live artwork under this hidden group alone.
+            let key = patch(&mut doc, "Repeat key", Color::BLACK, Rect::new(0.0, 0.0, 5.0, 5.0));
+            let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(key)], 2.0, 2.0)));
+            Node::group(doc.alloc_id(), vec![Arc::new(glyph), Arc::new(repeat)])
+        } else {
+            glyph
+        };
+        hidden.visible = false;
+        let anchor = patch(&mut doc, "Visible anchor", Color::BLACK, Rect::new(0.0, 0.0, 30.0, 10.0));
+        let content = vec![Arc::new(Node::group(doc.alloc_id(), vec![Arc::new(anchor), Arc::new(hidden)]))];
+        let envelope = print_envelope(&mut doc, content, 55.0);
+        let ordinary = vectorcraft_doc::live::expanded_group(&envelope, None);
+        let expected = named(&ordinary, "Visible anchor").unwrap().path_data().unwrap();
+        let companion = text(&mut doc, true, &[]);
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(companion), Arc::new(envelope)]);
+        define(&mut doc, "Artwork", art);
+        let mut placed = instance(&mut doc, "Placed", "Artwork", Affine::IDENTITY);
+        placed.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+        placed.appearance.fill_mut().unwrap().effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 3}), visible: true });
+        insert(&mut doc, placed);
+
+        outline_simulated_characters("file.print", &mut doc, 20).unwrap();
+        assert!(named(&doc.layers[0], "Inline chip").is_none(), "hidden group: {hidden_group}");
+        if hidden_group {
+            let mut kept_live = false;
+            doc.layers[0].walk(&mut |node| kept_live |= matches!(node.kind, NodeKind::Repeat(_)));
+            assert!(kept_live, "the hidden Repeat stays live");
+        }
+        let anchor = named(&doc.layers[0], "Visible anchor").unwrap();
+        assert_eq!(anchor.path_data().unwrap(), expected, "hidden group: {hidden_group}");
+        assert_eq!(anchor.appearance.fill().unwrap().effects.len(), 1);
+    }
+}
+
+#[test]
+fn simulated_character_outlines_keep_stroke_effects_on_warped_inline_type() {
+    use vectorcraft_doc::Effect;
+
+    for fill_effect in [false, true] {
+        let mut doc = Document::new(300.0, 100.0);
+        let fill = Paint::solid(Color::BLACK);
+        let stroke = Paint::solid(Color::rgb(0.8, 0.2, 0.1));
+        let style = CharStyle { fill: fill.clone(), stroke: stroke.clone(), stroke_width: 2.0, size: 24.0, ..Default::default() };
+        let mut glyph = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(0.0, 24.0), "H", style))));
+        glyph.name = Some("Inline type".into());
+        glyph.transform(Affine::scale_non_uniform(2.0, 1.0), true);
+        define(&mut doc, "Glyph", glyph);
+        let carrier = text(&mut doc, false, &["Glyph"]);
+        let envelope = print_envelope(&mut doc, vec![Arc::new(carrier)], 55.0);
+        let companion = text(&mut doc, true, &[]);
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(companion), Arc::new(envelope)]);
+        define(&mut doc, "Artwork", art);
+        let mut placed = instance(&mut doc, "Placed", "Artwork", Affine::IDENTITY);
+        placed.appearance = Appearance::basic(Paint::None, Paint::None, 2.0).into();
+        let effect = |dx| Effect { id: "distort.transform".into(), params: json!({"moveH": dx}), visible: true };
+        if fill_effect {
+            placed.appearance.fill_mut().unwrap().effects.push(effect(3));
+        }
+        placed.appearance.stroke_mut().unwrap().effects.push(effect(7));
+        insert(&mut doc, placed);
+
+        outline_simulated_characters("file.print", &mut doc, 100).unwrap();
+        let outlined = named(&doc.layers[0], "Inline type").unwrap();
+        let rows = outlined.children().unwrap();
+        let row = |paint| rows.iter().filter_map(|node| node.appearance.fill()).find(|row| row.paint == paint).unwrap();
+        let stroke = row(stroke);
+        assert_eq!(stroke.effects.len(), 1, "the filled stroke keeps only its source row effects");
+        assert_eq!(stroke.effects[0].params, json!({"moveH": 7}));
+        let fill = row(fill);
+        assert_eq!(fill.effects.len(), usize::from(fill_effect));
+        if fill_effect {
+            assert_eq!(fill.effects[0].params, json!({"moveH": 3}));
+        }
+    }
+}
+
+#[test]
+fn simulated_character_outlines_respect_nested_envelope_inline_depth() {
+    use vectorcraft_doc::depth::{MAX_DRAWN_DEPTH, with_deep_stack};
+
+    with_deep_stack(|| {
+        for parents in [MAX_DRAWN_DEPTH - 7, MAX_DRAWN_DEPTH - 6] {
+            let mut doc = Document::new(300.0, 100.0);
+            let mut glyph = text(&mut doc, true, &[]);
+            glyph.name = Some("Envelope inline ink".into());
+            define(&mut doc, "Glyph", glyph);
+            let carrier = text(&mut doc, false, &["Glyph"]);
+            let content = Node::group(doc.alloc_id(), vec![Arc::new(carrier)]);
+            let envelope = print_envelope(&mut doc, vec![Arc::new(content)], 55.0);
+            let companion = text(&mut doc, true, &[]);
+            let art = Node::group(doc.alloc_id(), vec![Arc::new(companion), Arc::new(envelope)]);
+            define(&mut doc, "Artwork", art);
+            let placed = effected_print_instance(&mut doc, Affine::IDENTITY);
+            let art = nested_instances(&mut doc, placed, parents);
+            insert(&mut doc, art);
+
+            outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+            let ink = named(&doc.layers[0], "Envelope inline ink").expect("the inline placement keeps its artwork");
+            assert_eq!(
+                matches!(ink.kind, NodeKind::Text(_)),
+                parents == MAX_DRAWN_DEPTH - 6,
+                "outline the inline only if it fits at its actual depth"
+            );
+        }
+    });
+}
+
+#[test]
+fn simulated_character_outlines_report_sliced_envelope_depth_exhaustion() {
+    use vectorcraft_doc::depth::{MAX_DRAWN_DEPTH, with_deep_stack};
+
+    with_deep_stack(|| {
+        let mut doc = Document::new(300.0, 100.0);
+        let mut ink = text(&mut doc, true, &[]);
+        ink.name = Some("Envelope ink".into());
+        ink.transform(Affine::translate((100.0, 170.0)) * Affine::scale(5.0), true);
+        let content = Node::group(doc.alloc_id(), vec![Arc::new(ink)]);
+        let envelope = print_envelope(&mut doc, vec![Arc::new(content)], 55.0);
+        let companion = text(&mut doc, true, &[]);
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(companion), Arc::new(envelope)]);
+        define(&mut doc, "Artwork", art);
+        let placed = effected_print_instance(&mut doc, Affine::scale_non_uniform(2.0, 1.5));
+        let art = nested_instances(&mut doc, placed, MAX_DRAWN_DEPTH - 6);
+        insert(&mut doc, art);
+
+        let mut unsliced = doc.clone();
+        outline_simulated_characters("file.print", &mut unsliced, 100_000).unwrap();
+        assert!(named(&unsliced.layers[0], "Envelope ink").is_some_and(|ink| ink.children().is_some()));
+
+        doc.set_symbol_nine_slice("Artwork", Some(vectorcraft_doc::SymbolNineSlice::default()));
+        let before = doc.clone();
+        let error = outline_simulated_characters("file.print", &mut doc, 100_000).unwrap_err();
+        assert!(error.to_string().contains("print artwork limit"), "{error}");
+        assert!(doc == before, "the refusal leaves the document unchanged");
+    });
+}
+
+fn effected_print_instance(doc: &mut Document, xf: Affine) -> Node {
+    let mut placed = instance(doc, "Placed", "Artwork", xf);
+    placed.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+    placed.appearance.fill_mut().unwrap().effects.push(vectorcraft_doc::Effect {
+        id: "distort.transform".into(),
+        params: json!({"moveH": 3}),
+        visible: true,
+    });
+    placed
+}
+
+#[test]
+fn simulated_character_outlines_budget_paths_from_one_inline_text_node() {
+    let mut doc = Document::new(300.0, 100.0);
+    let mut glyph = text(&mut doc, true, &[]);
+    let NodeKind::Text(t) = &mut glyph.kind else { panic!("expected text") };
+    let run = t.runs[0].clone();
+    t.runs.extend(std::iter::repeat_n(run, 15));
+    define(&mut doc, "Many runs", glyph);
+    let carrier = text(&mut doc, false, &["Many runs"]);
+    insert(&mut doc, carrier);
+
+    let mut ample = doc.clone();
+    outline_simulated_characters("file.print", &mut ample, 100).unwrap();
+    let mut painted = 0;
+    ample.layers[0].walk(&mut |node| painted += usize::from(node.path_data().is_some()));
+    assert!(painted > 8, "the inline text generates more paths than the smaller budget");
+
+    let before = doc.clone();
+    let error = outline_simulated_characters("file.print", &mut doc, 8).unwrap_err();
+    assert!(error.to_string().contains("print artwork limit"), "{error}");
+    assert!(doc == before, "the refusal leaves the document unchanged");
 }

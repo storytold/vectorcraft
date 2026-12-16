@@ -225,7 +225,8 @@ pub(crate) trait SourceNodes {
 
 /// Source art of one placement, indexed in drawing order as far as its ink lookups reach.
 pub(crate) struct SourceArt<'a> {
-    root: &'a Node,
+    root: Option<&'a Node>,
+    members: &'a [Arc<Node>],
     preferred: Option<&'a dyn SourceNodes>,
     cursor: RefCell<Option<SourceCursor<'a>>>,
 }
@@ -237,7 +238,11 @@ struct SourceCursor<'a> {
 
 impl<'a> SourceArt<'a> {
     pub(crate) fn new(root: &'a Node) -> Self {
-        Self { root, preferred: None, cursor: RefCell::new(None) }
+        Self { root: Some(root), members: &[], preferred: None, cursor: RefCell::new(None) }
+    }
+
+    pub(crate) fn members(members: &'a [Arc<Node>]) -> Self {
+        Self { root: None, members, preferred: None, cursor: RefCell::new(None) }
     }
 
     /// An inline graphic uses its definition's paints after checking its containing placement.
@@ -251,13 +256,13 @@ impl SourceNodes for SourceArt<'_> {
         if let Some(node) = self.preferred.and_then(|source| source.node(id)) {
             return Some(node);
         }
-        if self.root.id == id {
-            return Some(self.root);
+        if let Some(root) = self.root.filter(|root| root.id == id) {
+            return Some(root);
         }
         let mut cursor = self.cursor.borrow_mut();
         let cursor = cursor.get_or_insert_with(|| SourceCursor {
             nodes: HashMap::new(),
-            children: self.root.children().into_iter().map(|children| children.iter()).collect(),
+            children: vec![self.root.map_or(self.members, |root| root.children().map_or(&[], Vec::as_slice)).iter()],
         });
         if let Some(&node) = cursor.nodes.get(&id) {
             return Some(node);

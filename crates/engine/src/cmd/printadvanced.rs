@@ -4,7 +4,7 @@
 //! flattens transparency, both on the document as it prints (only the layers that print,
 //! overprints discarded or simulated in composite output) before it is laid out on paper.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -92,15 +92,15 @@ pub(crate) fn outline_simulated_characters(cmd: &str, doc: &mut Document, remain
     let symbols = doc.symbol_boxes().quick();
     let inline_bounds = doc.inline_bounds();
     let remaining = Cell::new(remaining);
-    let mut pass = CharacterOutlines {
+    let pass = CharacterOutlines {
         cmd,
         doc,
         white: DiscardWhite::of(doc),
         symbols: &symbols,
         inline_bounds: &inline_bounds,
         remaining: &remaining,
-        row_effects: effects::InstanceEffectTransfer::new(&symbols, &remaining),
-        reaches: HashMap::new(),
+        row_effects: effects::InstanceEffectTransfer::new(&symbols),
+        reaches: RefCell::default(),
     };
     let placed = pass.run()?;
     cancel::check()?;
@@ -156,6 +156,21 @@ struct OutlineDepth<'a> {
     clip_groups: Option<&'a HashSet<*const Node>>,
 }
 
+impl OutlineDepth<'_> {
+    fn descend(self, levels: usize, slice_levels: usize) -> Self {
+        // Once the drawing depth runs out, only the source levels displaced by slicing remain.
+        let beyond = levels.saturating_sub(self.remaining);
+        OutlineDepth {
+            remaining: self.remaining.saturating_sub(levels),
+            slice_levels: (self.slice_levels + slice_levels).saturating_sub(beyond),
+            clip_groups: None,
+        }
+    }
+}
+
+type ReachCache<'a> = HashMap<(&'a str, usize, u32, CharacterScan), bool>;
+type RowOutliner<'a> = &'a dyn Fn(&Node, usize, usize, bool) -> Option<Node>;
+
 struct CharacterOutlines<'a> {
     cmd: &'a str,
     doc: &'a Document,
@@ -164,11 +179,11 @@ struct CharacterOutlines<'a> {
     inline_bounds: &'a InlineBounds<'a>,
     remaining: &'a Cell<usize>,
     row_effects: effects::InstanceEffectTransfer<'a>,
-    reaches: HashMap<(&'a str, usize, u32, CharacterScan), bool>,
+    reaches: RefCell<ReachCache<'a>>,
 }
 
 impl<'a> CharacterOutlines<'a> {
-    fn run(&mut self) -> Result<Document> {
+    fn run(&self) -> Result<Document> {
         let mut placed = self.doc.clone();
         // A definition can be drawn at several inline depths. Outline its actual placements and
         // keep the shared original, including its geometry for inline layout.
@@ -185,7 +200,7 @@ impl<'a> CharacterOutlines<'a> {
     }
 
     /// The scans follow the same symbol and inline depth limits.
-    fn reaches_characters(&mut self, node: &Node, depth: usize, inline_depth: u32, scan: CharacterScan) -> Result<bool> {
+    fn reaches_characters(&self, node: &Node, depth: usize, inline_depth: u32, scan: CharacterScan) -> Result<bool> {
         cancel::check()?;
         if depth == 0 {
             return Ok(false);
@@ -214,7 +229,7 @@ impl<'a> CharacterOutlines<'a> {
         Ok(false)
     }
 
-    fn text_reaches_characters(&mut self, text: &TextObject, depth: usize, inline_depth: u32, scan: CharacterScan) -> Result<bool> {
+    fn text_reaches_characters(&self, text: &TextObject, depth: usize, inline_depth: u32, scan: CharacterScan) -> Result<bool> {
         let own_ink = text.runs.iter().any(|run| scan.matches_style(&run.style, &self.white));
         if own_ink && scan != CharacterScan::DrawnInk {
             return Ok(true);
@@ -255,7 +270,7 @@ impl<'a> CharacterOutlines<'a> {
         Ok(false)
     }
 
-    fn instance_reaches_ink(&mut self, node: &Node, name: &str, depth: usize, inline_depth: u32, scan: CharacterScan) -> Result<bool> {
+    fn instance_reaches_ink(&self, node: &Node, name: &str, depth: usize, inline_depth: u32, scan: CharacterScan) -> Result<bool> {
         // Placements with unchanged paints share the definition's ink result.
         if !repaints(node) {
             return self.symbol_reaches_characters(name, depth, inline_depth, scan);
@@ -270,19 +285,19 @@ impl<'a> CharacterOutlines<'a> {
         self.reaches_characters(&painted, depth, inline_depth, scan)
     }
 
-    fn symbol_reaches_characters(&mut self, name: &str, depth: usize, inline_depth: u32, scan: CharacterScan) -> Result<bool> {
+    fn symbol_reaches_characters(&self, name: &str, depth: usize, inline_depth: u32, scan: CharacterScan) -> Result<bool> {
         cancel::check()?;
         let Some(symbol) = self.symbols.symbol(name) else { return Ok(false) };
         let key = (symbol.name.as_str(), depth, inline_depth, scan);
-        if let Some(&reaches) = self.reaches.get(&key) {
+        if let Some(&reaches) = self.reaches.borrow().get(&key) {
             return Ok(reaches);
         }
         let reaches = self.reaches_characters(&symbol.art, depth, inline_depth, scan)?;
-        self.reaches.insert(key, reaches);
+        self.reaches.borrow_mut().insert(key, reaches);
         Ok(reaches)
     }
 
-    fn replace(&mut self, node: &mut Arc<Node>, placed: &mut Document, depth: usize) -> Result<()> {
+    fn replace(&self, node: &mut Arc<Node>, placed: &mut Document, depth: usize) -> Result<()> {
         cancel::check()?;
         if depth == 0 || !node.visible {
             return Ok(());
@@ -306,7 +321,7 @@ impl<'a> CharacterOutlines<'a> {
         Ok(())
     }
 
-    fn replace_children(&mut self, node: &mut Node, placed: &mut Document, depth: usize) -> Result<()> {
+    fn replace_children(&self, node: &mut Node, placed: &mut Document, depth: usize) -> Result<()> {
         let skip = usize::from(node.clips());
         for child in node.children_mut().into_iter().flatten().skip(skip) {
             self.replace(child, placed, depth)?;
@@ -315,7 +330,7 @@ impl<'a> CharacterOutlines<'a> {
     }
 
     /// Reserve the nodes a placement will copy before transforming or painting the definition.
-    fn charge_copy(&mut self, art: &Node) -> Result<()> {
+    fn charge_copy(&self, art: &Node) -> Result<()> {
         self.charge(1)?;
         if let Some(mask) = &art.extras().mask {
             self.charge_copy(&mask.art)?;
@@ -341,7 +356,7 @@ impl<'a> CharacterOutlines<'a> {
         bad(self.cmd, "Simulated character overprints exceed the print artwork limit")
     }
 
-    fn check_outline_depth(&mut self, node: &Node, depth: OutlineDepth, inline_depth: u32) -> Result<()> {
+    fn check_outline_depth(&self, node: &Node, depth: OutlineDepth, inline_depth: u32) -> Result<()> {
         // Outside the drawing budget, only ink the added groups pushed past the boundary
         // can require simulation. Use the same visibility, layout and effective-ink checks.
         if self.reaches_characters(node, depth.slice_levels, inline_depth, CharacterScan::DrawnInk)? {
@@ -350,7 +365,7 @@ impl<'a> CharacterOutlines<'a> {
         Ok(())
     }
 
-    fn outline(&mut self, node: &mut Arc<Node>, depth: OutlineDepth, inline_depth: u32, rows: &effects::InstanceRowEffects) -> Result<()> {
+    fn outline(&self, node: &mut Arc<Node>, depth: OutlineDepth, inline_depth: u32, rows: &effects::InstanceRowEffects) -> Result<()> {
         cancel::check()?;
         let Some(remaining) = depth.remaining.checked_sub(1) else {
             return self.check_outline_depth(node, depth, inline_depth);
@@ -361,22 +376,14 @@ impl<'a> CharacterOutlines<'a> {
             depth.slice_levels += 2;
         }
         let art = match &node.kind {
-            NodeKind::Text(_) => effects::outline_text_with_inlines(self.symbols, self.inline_bounds, node, rows, |art, xf| {
-                cancel::check()?;
-                if inline_depth >= MAX_INLINE_DEPTH {
-                    return Ok(None);
-                }
-                self.charge_copy(art)?;
-                let mut placed = art.clone();
-                placed.visible = true;
-                placed.transform(xf, true);
-                if !self.row_effects.transfer_inline(rows, &mut placed, &|nodes| self.charge(nodes).is_ok()) {
-                    return Err(self.row_effect_error());
-                }
-                let mut placed = Arc::new(placed);
-                self.outline(&mut placed, OutlineDepth { clip_groups: None, ..depth }, inline_depth + 1, rows)?;
-                Ok::<_, EngineError>(Some(placed))
-            })?,
+            NodeKind::Text(_) => effects::outline_text_with_inlines(
+                self.symbols,
+                self.inline_bounds,
+                node,
+                rows,
+                |nodes| self.charge(nodes),
+                |art, xf| self.place_inline(art, xf, depth, inline_depth, rows),
+            )?,
             NodeKind::SymbolInstance { symbol, xf } => self.place_instance(node, symbol, *xf, depth, inline_depth)?,
             _ => {
                 return self.outline_children(node, depth, inline_depth, rows);
@@ -394,7 +401,73 @@ impl<'a> CharacterOutlines<'a> {
         Ok(())
     }
 
-    fn outline_children(&mut self, node: &mut Arc<Node>, depth: OutlineDepth, inline_depth: u32, rows: &effects::InstanceRowEffects) -> Result<()> {
+    fn place_inline(
+        &self,
+        art: &Node,
+        xf: Affine,
+        depth: OutlineDepth,
+        inline_depth: u32,
+        rows: &effects::InstanceRowEffects,
+    ) -> Result<Option<Arc<Node>>> {
+        cancel::check()?;
+        if inline_depth >= MAX_INLINE_DEPTH {
+            return Ok(None);
+        }
+        self.charge_copy(art)?;
+        let depth = OutlineDepth { clip_groups: None, ..depth };
+        let mut placed = art.clone();
+        placed.visible = true;
+        placed.transform(xf, true);
+        self.with_row_transfer(depth, inline_depth + 1, |reserve, outline| {
+            self.row_effects.transfer_inline(rows, &mut placed, reserve, outline).then_some(())
+        })?;
+        let mut placed = Arc::new(placed);
+        self.outline(&mut placed, depth, inline_depth + 1, rows)?;
+        Ok(Some(placed))
+    }
+
+    /// Envelope evaluation needs the placement callback before it maps the text and inline art.
+    /// The outliner returns an optional node, so keep a failure until the transfer unwinds.
+    fn with_row_transfer<T>(
+        &self,
+        depth: OutlineDepth,
+        inline_depth: u32,
+        transfer: impl FnOnce(&dyn Fn(usize) -> bool, RowOutliner<'_>) -> Option<T>,
+    ) -> Result<T> {
+        let failure = RefCell::new(None);
+        let reserve = |nodes| failure.borrow().is_none() && self.charge(nodes).is_ok();
+        let outline = |node: &Node, levels, slice_levels, clipping| {
+            if !matches!(node.kind, NodeKind::Text(_)) || failure.borrow().is_some() {
+                return None;
+            }
+            let depth = depth.descend(levels, slice_levels);
+            // Transfer the enclosing effects after warping. Outlining records which filled
+            // pieces came from character strokes so they still take the instance's stroke effects.
+            let result = if clipping {
+                // Clip geometry is independent of the text artwork's drawing limit.
+                self.charge(1).map(|()| effects::outline_clip_glyphs(node, Some(self.inline_bounds)))
+            } else if depth.remaining == 0 {
+                self.check_outline_depth(node, depth, inline_depth).map(|()| None)
+            } else {
+                let mut art = Arc::new(node.clone());
+                self.outline(&mut art, depth, inline_depth, &effects::InstanceRowEffects::default()).map(|()| Some(Arc::unwrap_or_clone(art)))
+            };
+            match result {
+                Ok(art) => art,
+                Err(error) => {
+                    failure.replace(Some(error));
+                    None
+                }
+            }
+        };
+        let result = transfer(&reserve, &outline);
+        match failure.into_inner() {
+            Some(error) => Err(error),
+            None => result.ok_or_else(|| self.row_effect_error()),
+        }
+    }
+
+    fn outline_children(&self, node: &mut Arc<Node>, depth: OutlineDepth, inline_depth: u32, rows: &effects::InstanceRowEffects) -> Result<()> {
         let clip = clipping_text(node);
         if let Some(clip) = clip.filter(|_| depth.remaining == 0) {
             self.check_outline_depth(clip, depth, inline_depth)?;
@@ -420,7 +493,7 @@ impl<'a> CharacterOutlines<'a> {
         Ok(())
     }
 
-    fn place_instance(&mut self, node: &Node, name: &str, xf: Affine, depth: OutlineDepth, inline_depth: u32) -> Result<Option<Node>> {
+    fn place_instance(&self, node: &Node, name: &str, xf: Affine, depth: OutlineDepth, inline_depth: u32) -> Result<Option<Node>> {
         let Some(symbol) = self.symbols.symbol(name) else { return Ok(None) };
         self.charge_copy(&symbol.art)?;
         let mut painted = vectorcraft_render::instance_art(&symbol.art, node);
@@ -442,13 +515,21 @@ impl<'a> CharacterOutlines<'a> {
         if turn != 0.0 {
             placed.turn_boxes(turn);
         }
-        let rows =
-            self.row_effects.transfer_instance(node, &mut placed, &|nodes| self.charge(nodes).is_ok()).ok_or_else(|| self.row_effect_error())?;
+        let clip_groups = |root: &Node| -> HashSet<_> {
+            paths
+                .iter()
+                .filter_map(|path| path.iter().try_fold(root, |node, &i| Some(node.children()?.get(i)?.as_ref())))
+                .map(std::ptr::from_ref)
+                .collect()
+        };
+        let groups = clip_groups(&placed);
+        let rows = self.with_row_transfer(depth, inline_depth, |reserve, outline| {
+            self.row_effects.transfer_instance(node, &mut placed, reserve, outline, &groups)
+        })?;
         let mut placed = Arc::new(placed);
         // Resolve identities after the placement's mutations. A clipping text split can shift
         // child indices while keeping the original Arc of each child it visits.
-        let clip_groups: HashSet<_> =
-            paths.into_iter().filter_map(|path| path.into_iter().try_fold(&placed, |node, i| node.children()?.get(i))).map(Arc::as_ptr).collect();
+        let clip_groups = clip_groups(&placed);
         let depth = OutlineDepth { clip_groups: (!clip_groups.is_empty()).then_some(&clip_groups), ..depth };
         self.outline(&mut placed, depth, inline_depth, &rows)?;
         let mut group = Node::group(node.id, vec![placed]);

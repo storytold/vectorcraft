@@ -322,6 +322,8 @@ fn rasterize_as<T>(
     let kept_lut = tile.plates.is_none().then(|| crate::proof::ink_plate_lut(tile.ink, doc)).flatten();
     let plates = tile.plates.or(kept_lut.as_deref());
     let hidden_inputs = Frame::hidden_inputs(&opts);
+    // Tile instances keep their source IDs. Reuse one lookup across all offsets of the tile.
+    let source = tile.unseparated.and_then(|symbols| symbols.document().pattern(&def.name)).map(|p| crate::frame::SourceArt::members(&p.art));
     for o in def.offsets_covering(region) {
         let v = view * def.instance_xf(o);
         let frame = Frame {
@@ -330,7 +332,7 @@ fn rasterize_as<T>(
             patch: None,
             neutral_editor_marks: tile.neutral_marks,
             editor_reference: tile.editor_reference,
-            unseparated_art: None,
+            unseparated_art: source.as_ref().map(|source| source as &dyn crate::frame::SourceNodes),
             editor_marks: tile.editor_marks,
             unseparated: tile.unseparated,
             brush_plate: tile.brush_plate,

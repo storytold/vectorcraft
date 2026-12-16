@@ -1062,3 +1062,39 @@ fn separation_source_lookup_stops_at_the_only_visible_label() {
     assert_eq!(drawn, 1, "the label is visible");
     assert!((1..=2).contains(&reads), "{reads} source nodes visited for the first child");
 }
+
+#[test]
+fn separation_pattern_tiles_reuse_source_character_art() {
+    let mut doc = Document::new(f64::from(W), f64::from(H));
+    let count = 24;
+    let labels: Vec<_> = (0..count)
+        .map(|i| {
+            let at = Point::new(4.0 + f64::from(i % 8) * 12.0, 12.0 + f64::from(i / 8) * 13.0);
+            let style = CharStyle { size: 10.0, overprint_fill: i % 2 == 0, ..Default::default() };
+            let text = TextObject::point(at, "H", style);
+            Arc::new(Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text))))
+        })
+        .collect();
+    let mut pattern = PatternDef::new("Labels", labels);
+    pattern.tile = Rect::new(0.0, 0.0, 100.0, 42.0);
+    doc.patterns.push(pattern);
+    let art = Node::path(
+        doc.alloc_id(),
+        rectangle(Rect::new(0.0, 0.0, f64::from(W), f64::from(H))),
+        Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Labels"), Paint::None, 0.0),
+    );
+    doc.insert(doc.default_layer(), 0, art).unwrap();
+    let render = |options: &RenderOptions| {
+        let mut renderer = Renderer::new();
+        renderer.threads = 0;
+        let start = crate::frame::source_nodes_read();
+        let image = renderer.render(&doc, W, H, Affine::IDENTITY, options);
+        (image, crate::frame::source_nodes_read() - start)
+    };
+    let opts =
+        RenderOptions { proof: Some(proof::ProofSetup { separations: Some(vec!["Black".into()]), ..Default::default() }), ..Default::default() };
+    let (image, reads) = render(&opts);
+    assert!(image.pixels.as_chunks::<4>().0.iter().any(|px| px[3] > 0 && px[0] < 128), "the tile paints the black plate");
+    assert!((count as usize..=2 * count as usize).contains(&reads), "one source traversal per tile, got {reads} visits for {count} labels");
+    assert_eq!(render(&RenderOptions::default()).1, 0, "without separation proof the tile needs no source lookups");
+}

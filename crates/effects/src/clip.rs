@@ -3,7 +3,7 @@
 
 use craft_geom::{BezPath, FillRule, PathData};
 use vectorcraft_doc::color::{Color, Paint};
-use vectorcraft_doc::{Appearance, Document, Node, NodeKind};
+use vectorcraft_doc::{Appearance, Document, InlineBounds, Node, NodeKind};
 
 /// The clipping path `clip` of a clip group as one path and fill rule: compound paths keep their
 /// holes, even-odd paths their rule, text clips by its glyph outlines and a group by the union of
@@ -424,10 +424,16 @@ fn convex_intersection(subject: &[craft_geom::Point], clip: &[craft_geom::Point]
     out
 }
 
-/// Text as one path of its glyph outlines, in document space.
 fn outline_text(n: &Node) -> Option<Node> {
+    outline_clip_glyphs(n, None)
+}
+
+/// Text as one path of its glyph outlines, in document space. Inline symbols can affect
+/// layout through their bounds. Only the glyph contours supply clipping geometry.
+pub fn outline_clip_glyphs(n: &Node, inline_bounds: Option<&InlineBounds>) -> Option<Node> {
     let NodeKind::Text(t) = &n.kind else { return None };
-    let mut bp = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).to_bezpath();
+    let t = inline_bounds.map_or(std::borrow::Cow::Borrowed(t.as_ref()), |bounds| bounds.resolve(t));
+    let mut bp = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).to_bezpath();
     bp.apply_affine(t.xf);
     Some(Node::path(n.id, PathData::from_bezpath(&bp), Appearance::default()))
 }

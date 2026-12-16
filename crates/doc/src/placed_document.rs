@@ -135,12 +135,21 @@ impl PlacedDocument {
 
     /// The placed artwork, using the reads retained by a prepared document when available.
     pub fn art_in(&self, n: &Node, doc: Option<&Document>) -> Vec<Node> {
+        self.art_in_budget(n, doc, None).into_iter().collect()
+    }
+
+    /// Reserve the read artwork before copying and transforming it for live expansion.
+    pub(crate) fn art_in_budget(&self, n: &Node, doc: Option<&Document>, reserve: Option<&dyn Fn(usize) -> bool>) -> Option<Node> {
         if crossed() {
-            return vec![self.crossed_art(n)];
+            return reserve.is_none_or(|charge| charge(2)).then(|| self.crossed_art(n));
         }
-        let prefix = prefix(&self.key);
         let (read, scoped_brushes) = self.art_read(doc);
-        read.and_then(|e| self.art_node(n, &e, &prefix, scoped_brushes.then_some(self.key.as_str()))).into_iter().collect()
+        let read = read?;
+        let xf = self.art_xf(read.frame)?;
+        if reserve.is_some_and(|charge| !charge(read.art.count_with_masks())) {
+            return None;
+        }
+        Some(self.art_node(n, &read, xf, &prefix(&self.key), scoped_brushes.then_some(self.key.as_str())))
     }
 
     /// The effective read and brush scope used by live expansion.
@@ -181,14 +190,13 @@ impl PlacedDocument {
 
     /// Read `e`'s art placed as this object `n` shows it (`n`'s id), its resources renamed with
     /// `prefix`.
-    fn art_node(&self, n: &Node, e: &ReadDocument, prefix: &str, brush_owner: Option<&str>) -> Option<Node> {
-        let m = self.art_xf(e.frame)?;
+    fn art_node(&self, n: &Node, e: &ReadDocument, m: Affine, prefix: &str, brush_owner: Option<&str>) -> Node {
         let mut g = (*e.art).clone();
         rename_resources(&mut g, prefix, brush_owner);
         g.transform(m, true);
         each_mut(&mut g, &mut |c| crate::pattern::transform_pattern_paints(c, m));
         g.id = n.id;
-        Some(g)
+        g
     }
 
     /// An image object showing preview `bytes` (stored under this object's key) in this object's
@@ -1198,6 +1206,59 @@ mod tests {
         assert_eq!(stored_source, &source);
         assert_eq!(stored_rebased, &drawn);
         assert_ne!(Affine::translate(origin) * drawn, source);
+    }
+
+    #[test]
+    fn live_expansion_reserves_placed_art_before_transforming_it() {
+        let placement = placed("budgeted-art");
+        let mut source = Document::new(100.0, 100.0);
+        // The image keeps the same pixel payload across cloning and resource renaming.
+        let pixels = Arc::new(crate::ImageBlob::new("image/png", Vec::new()));
+        let image = Node::new(
+            source.alloc_id(),
+            NodeKind::Image(Box::new(ImageObject {
+                key: "budget-image".into(),
+                width: 10,
+                height: 10,
+                xf: Affine::IDENTITY,
+                link: None,
+                placement: Default::default(),
+                pixels: Some(pixels.clone()),
+            })),
+        );
+        let mut art = Node::group(source.alloc_id(), vec![Arc::new(image)]);
+        art.extras_mut().mask = Some(Box::new(crate::OpacityMask::new(Node::group(source.alloc_id(), vec![]), true)));
+        let art = Arc::new(art);
+        let read = Arc::new(ReadDocument {
+            key: placement.key.clone(),
+            preview: false,
+            bytes: Arc::new(vec![]),
+            frame: Rect::new(0.0, 0.0, 100.0, 100.0),
+            art: art.clone(),
+            doc: Arc::new(source),
+        });
+        let mut doc = Document::new(100.0, 100.0);
+        Arc::make_mut(&mut doc.placed_reads.files).insert(placement.key.clone(), Some(read));
+        let node = Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(placement.clone())));
+        let count = art.count_with_masks();
+        let refs = Arc::strong_count(&pixels);
+        let charge = |nodes| {
+            assert_eq!(Arc::strong_count(&pixels), refs);
+            assert!(nodes == 0 || nodes == count);
+            nodes == 0
+        };
+        let hooks = crate::live::Hooks { symbols: Some(&doc), reserve: Some(&charge), ..Default::default() };
+        assert!(crate::live::expand_live_hooks(&node, hooks).is_empty());
+        let left = std::cell::Cell::new(count);
+        let charge = |nodes| {
+            left.get().checked_sub(nodes).is_some_and(|remaining| {
+                left.set(remaining);
+                true
+            })
+        };
+        let hooks = crate::live::Hooks { reserve: Some(&charge), ..hooks };
+        assert_eq!(crate::live::expand_live_hooks(&node, hooks), placement.art_in(&node, Some(&doc)));
+        assert_eq!(left.get(), 0);
     }
 
     /// Nested open checks skip both new and cached art, and restore ordinary reads afterward.

@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, shapes};
-use vectorcraft_doc::live::Hooks;
+use vectorcraft_doc::live::{DepthOutliner, Hooks};
 use vectorcraft_doc::overprint::{DiscardWhite, image_rows_overprint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, ImageObject, InlineBounds, Node, NodeId, NodeKind, SymbolBoxes, TextObject};
 
@@ -392,36 +392,48 @@ pub struct InstanceRowEffects {
 impl InstanceRowEffects {
     /// Add the inherited effects to a piece of art produced during outlining.
     pub fn apply_to_art(&self, doc: &Document, art: &mut Node) {
-        apply_rows(art, self, RowTransfer { doc: Some(doc), live: true, print: None });
+        apply_rows(art, self, RowTransfer::new(Some(doc), true));
     }
 }
 
 type ReserveArtwork<'a> = &'a dyn Fn(usize) -> bool;
+/// Outline at the drawing level relative to the placement root, with the number of those
+/// ancestor levels added by slicing and whether the node supplies a clip region.
+type PrintOutliner<'a> = &'a dyn Fn(&Node, usize, usize, bool) -> Option<Node>;
 
 /// Row-effect transfers that share symbol reachability across print placements.
 pub struct InstanceEffectTransfer<'a> {
     symbols: &'a SymbolBoxes<'a>,
-    remaining: &'a Cell<usize>,
     recursive: RefCell<HashMap<String, HashMap<String, bool>>>,
 }
 
 impl<'a> InstanceEffectTransfer<'a> {
-    pub fn new(symbols: &'a SymbolBoxes<'a>, remaining: &'a Cell<usize>) -> Self {
-        Self { symbols, remaining, recursive: RefCell::new(HashMap::new()) }
+    pub fn new(symbols: &'a SymbolBoxes<'a>) -> Self {
+        Self { symbols, recursive: RefCell::new(HashMap::new()) }
     }
 
     /// Transfer an instance's active effects using the print artwork budget.
-    pub fn transfer_instance(&self, n: &Node, art: &mut Node, reserve: ReserveArtwork<'_>) -> Option<InstanceRowEffects> {
-        add_instance_rows(n, art, self.print_transfer(reserve))
+    pub fn transfer_instance(
+        &self,
+        n: &Node,
+        art: &mut Node,
+        reserve: ReserveArtwork<'_>,
+        outline: PrintOutliner<'_>,
+        clip_groups: &HashSet<*const Node>,
+    ) -> Option<InstanceRowEffects> {
+        let mut transfer = self.print_transfer(reserve, outline);
+        transfer.clip_groups = Some(clip_groups);
+        let transfer = transfer.enter(art);
+        add_instance_rows(n, art, transfer)
     }
 
     /// Transfer the containing instance's effects to its outlined inline artwork.
-    pub fn transfer_inline(&self, rows: &InstanceRowEffects, art: &mut Node, reserve: ReserveArtwork<'_>) -> bool {
-        apply_rows(art, rows, self.print_transfer(reserve))
+    pub fn transfer_inline(&self, rows: &InstanceRowEffects, art: &mut Node, reserve: ReserveArtwork<'_>, outline: PrintOutliner<'_>) -> bool {
+        apply_rows(art, rows, self.print_transfer(reserve, outline))
     }
 
-    fn print_transfer<'b>(&'b self, reserve: ReserveArtwork<'b>) -> RowTransfer<'b> {
-        RowTransfer { doc: Some(self.symbols.document()), live: true, print: Some((self, reserve)) }
+    fn print_transfer<'b>(&'b self, reserve: ReserveArtwork<'b>, outline: PrintOutliner<'b>) -> RowTransfer<'b> {
+        RowTransfer { print: Some((self, reserve, outline)), ..RowTransfer::new(Some(self.symbols.document()), true) }
     }
 
     fn places_symbol(&self, from: &str, to: &str, reserve: ReserveArtwork<'_>) -> Option<bool> {
@@ -478,21 +490,38 @@ impl<'a> InstanceEffectTransfer<'a> {
 /// appearance, so the effects never pass round a symbol that holds itself. Without `doc`, no
 /// instance in the art takes them.
 pub fn add_instance_row_effects(doc: Option<&Document>, n: &Node, art: &mut Node) -> InstanceRowEffects {
-    add_instance_rows(n, art, RowTransfer { doc, live: true, print: None }).unwrap_or_default()
+    add_instance_rows(n, art, RowTransfer::new(doc, true)).unwrap_or_default()
 }
 
 /// [`add_instance_row_effects`] for Direct Selection's parts of a symbol instance's art: live
 /// objects (blends, envelopes, repeats) are left as they are, without the effects, so that every
 /// object keeps its place in the art and the child indices that pick a part still lead to it.
 pub fn add_instance_row_effects_to_parts(doc: Option<&Document>, n: &Node, art: &mut Node) {
-    add_instance_rows(n, art, RowTransfer { doc, live: false, print: None });
+    add_instance_rows(n, art, RowTransfer::new(doc, false));
 }
 
 #[derive(Clone, Copy)]
 struct RowTransfer<'a> {
     doc: Option<&'a Document>,
     live: bool,
-    print: Option<(&'a InstanceEffectTransfer<'a>, ReserveArtwork<'a>)>,
+    print: Option<(&'a InstanceEffectTransfer<'a>, ReserveArtwork<'a>, PrintOutliner<'a>)>,
+    level: usize,
+    slice_levels: usize,
+    clip_groups: Option<&'a HashSet<*const Node>>,
+}
+
+impl<'a> RowTransfer<'a> {
+    fn new(doc: Option<&'a Document>, live: bool) -> Self {
+        Self { doc, live, print: None, level: 0, slice_levels: 0, clip_groups: None }
+    }
+
+    fn enter(mut self, n: &Node) -> Self {
+        if self.clip_groups.is_some_and(|groups| groups.contains(&std::ptr::from_ref(n))) {
+            // The enclosing group and its cell group each add a drawing level.
+            self.slice_levels += 2;
+        }
+        self
+    }
 }
 
 /// [`add_instance_row_effects`], evaluating live objects in the art only with `live`.
@@ -512,17 +541,16 @@ fn apply_rows(art: &mut Node, rows: &InstanceRowEffects, transfer: RowTransfer<'
 }
 
 fn evaluate_row_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
-    let Some((cache, reserve)) = transfer.print else { return Some(evaluated(transfer.doc, n)) };
+    let Some((_, reserve, outline)) = transfer.print else { return Some(evaluated(transfer.doc, n)) };
     let refused = Cell::new(false);
     let charge = |nodes| {
         let accepted = !refused.get() && reserve(nodes);
         refused.set(!accepted);
         accepted
     };
-    let art = vectorcraft_doc::live::expand_deep_hooks(
-        n,
-        Hooks { outline: Some(&outline_text), symbols: transfer.doc, reserve: Some(&charge), remaining: Some(cache.remaining), ..Default::default() },
-    );
+    let outline = |node: &Node, level, clipping| outline(node, transfer.level + level, transfer.slice_levels, clipping);
+    let hooks = Hooks { outline_at_depth: Some(DepthOutliner::new(&outline)), symbols: transfer.doc, reserve: Some(&charge), ..Default::default() };
+    let art = vectorcraft_doc::live::expand_deep_hooks(n, hooks);
     (!refused.get()).then_some(art)
 }
 
@@ -546,13 +574,13 @@ fn places_symbol(doc: &Document, from: &str, to: &str, seen: &mut HashSet<String
 /// instance of the symbol named `outer`. Without `live`, live objects are left as they are
 /// ([`add_instance_row_effects_to_parts`]).
 fn add_row_effects(outer: &str, n: &mut Node, fill: &[Effect], stroke: &[Effect], transfer: RowTransfer<'_>) -> bool {
-    if !transfer.print.is_none_or(|(_, reserve)| reserve(0)) {
+    if !transfer.print.is_none_or(|(_, reserve, _)| reserve(0)) {
         return false;
     }
     match &n.kind {
         NodeKind::Path { clipping: true, .. } | NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } => return true,
         NodeKind::SymbolInstance { symbol, .. } => {
-            let allowed = if let Some((cache, reserve)) = transfer.print {
+            let allowed = if let Some((cache, reserve, _)) = transfer.print {
                 let Some(recursive) = cache.places_symbol(symbol, outer, reserve) else { return false };
                 !recursive
             } else {
@@ -572,12 +600,11 @@ fn add_row_effects(outer: &str, n: &mut Node, fill: &[Effect], stroke: &[Effect]
         }
         _ => {}
     }
-    let takes = |i: &AppearanceItem| {
-        crate::paints(i) && !matches!(i, AppearanceItem::Fill(_) if fill.is_empty()) && !matches!(i, AppearanceItem::Stroke(_) if stroke.is_empty())
-    };
-    if n.appearance.items.iter().any(takes) {
-        for item in n.appearance.items.iter_mut().filter(|i| takes(i)) {
-            let fx = if matches!(item, AppearanceItem::Fill(_)) { fill } else { stroke };
+    let outlined_stroke = transfer.print.is_some() && n.extras().outlined_text_stroke;
+    let row = |item: &AppearanceItem| if !outlined_stroke && matches!(item, AppearanceItem::Fill(_)) { fill } else { stroke };
+    if n.appearance.items.iter().any(|item| crate::paints(item) && !row(item).is_empty()) {
+        for item in n.appearance.items.iter_mut().filter(|item| crate::paints(item)) {
+            let fx = row(item);
             item.effects_mut().extend_from_slice(fx);
         }
     }
@@ -587,11 +614,11 @@ fn add_row_effects(outer: &str, n: &mut Node, fill: &[Effect], stroke: &[Effect]
     }
     // A clip group's first member is its clipping path, whatever its kind.
     let clips = n.clips();
-    n.children_mut()
-        .into_iter()
-        .flatten()
-        .skip(usize::from(clips))
-        .all(|c| (transfer.print.is_some() && !c.visible) || add_row_effects(outer, Arc::make_mut(c), fill, stroke, transfer))
+    let child = RowTransfer { level: transfer.level + 1, ..transfer };
+    n.children_mut().into_iter().flatten().skip(usize::from(clips)).all(|c| {
+        let child = child.enter(c);
+        (transfer.print.is_some() && !c.visible) || add_row_effects(outer, Arc::make_mut(c), fill, stroke, child)
+    })
 }
 
 /// Add `fill` to the effects of symbol instance `n`'s active fill and `stroke` to those of its
@@ -854,35 +881,59 @@ fn painted_in(doc: Option<&Document>, n: &Node, depth: usize, budget: &mut u64, 
 /// The glyph outlines of type `t` in text space with its underline and strikethrough bars: one
 /// path per run, and all of them as one.
 pub(crate) fn glyph_outlines(t: &vectorcraft_doc::TextObject) -> (Vec<kurbo::BezPath>, kurbo::BezPath) {
-    let (runs, all, ..) = laid_out(t);
-    (runs, all)
-}
-
-/// [`glyph_outlines`], the layout of `t` in text space, and its colour glyphs, which have
-/// no outlines, placed in the document with their runs: bitmap glyphs (emoji) as images holding
-/// their pixels, then COLR and SVG glyphs as their art, as the renderer paints them.
-fn laid_out(t: &vectorcraft_doc::TextObject) -> (Vec<kurbo::BezPath>, kurbo::BezPath, vectorcraft_text::TextLayout, Vec<(usize, Node)>) {
     let db = vectorcraft_text::FontDb::global();
     let layout = vectorcraft_text::layout(db, t);
+    collect_glyph_outlines(t, db, &layout, &|_| Ok::<_, std::convert::Infallible>(())).unwrap_or_else(|never| match never {})
+}
+
+/// Collect one path per painted run, reserving it when its first contour is encountered.
+fn collect_glyph_outlines<E>(
+    t: &TextObject,
+    db: &vectorcraft_text::FontDb,
+    layout: &vectorcraft_text::TextLayout,
+    reserve: &impl Fn(usize) -> Result<(), E>,
+) -> Result<(Vec<kurbo::BezPath>, kurbo::BezPath), E> {
     let mut runs = vec![kurbo::BezPath::new(); t.runs.len()];
     let mut all = kurbo::BezPath::new();
+    let mut append = |run: usize, path: &kurbo::BezPath| -> Result<(), E> {
+        if let Some(r) = runs.get_mut(run).filter(|_| !path.elements().is_empty()) {
+            if r.elements().is_empty() {
+                reserve(1)?;
+            }
+            r.extend(path.iter());
+        }
+        all.extend(path.iter());
+        Ok(())
+    };
     // Ruby (furigana) glyphs are painted with their base text's run, as the renderer paints them.
     for g in layout.glyphs.iter().chain(&layout.ruby) {
-        if let Some(r) = runs.get_mut(g.run) {
-            r.extend(g.outline.iter());
-        }
-        all.extend(g.outline.iter());
+        append(g.run, &g.outline)?;
     }
     // Underline and strikethrough bars, painted as their run's type is (#847).
-    for (run, bar) in vectorcraft_text::decorations(&layout, db, t) {
-        if let Some(r) = runs.get_mut(run) {
-            r.extend(bar.iter());
-        }
-        all.extend(bar.iter());
+    for (run, bar) in vectorcraft_text::decorations(layout, db, t) {
+        append(run, &bar)?;
     }
-    let images = layout.glyphs.iter().filter_map(|g| Some((g.run, g.placed_image_node(t.xf)?)));
-    let colours = images.chain(layout.glyphs.iter().filter_map(|g| Some((g.run, g.placed_colour(t.xf)?)))).collect();
-    (runs, all, layout, colours)
+    Ok((runs, all))
+}
+
+/// Colour glyphs paint under their run's fill, bitmaps before COLR and SVG art.
+fn outline_colour_glyphs<E>(
+    layout: &vectorcraft_text::TextLayout,
+    xf: Affine,
+    reserve: &impl Fn(usize) -> Result<(), E>,
+) -> Result<BTreeMap<usize, Vec<Node>>, E> {
+    let mut colours = BTreeMap::<_, Vec<_>>::new();
+    for glyph in layout.glyphs.iter().filter(|g| g.image.is_some()) {
+        reserve(1)?;
+        colours.entry(glyph.run).or_default().extend(glyph.placed_image_node(xf));
+    }
+    for glyph in &layout.glyphs {
+        if let Some(art) = &glyph.colour {
+            reserve(art.count_with_masks())?;
+            colours.entry(glyph.run).or_default().extend(glyph.placed_colour(xf));
+        }
+    }
+    Ok(colours)
 }
 
 /// Paint `piece`, a piece of type's outline in text space (glyphs, ruby glyphs or an underline or
@@ -900,16 +951,26 @@ fn laid_out(t: &vectorcraft_doc::TextObject) -> (Vec<kurbo::BezPath>, kurbo::Bez
 /// filled with the stroke's paint, to paint over `piece`. `None` under a similarity and for a run
 /// without a stroke.
 pub fn paint_type_piece(piece: &mut Node, style: &vectorcraft_doc::CharStyle, bounds: Rect, xf: Affine) -> Option<Node> {
+    try_paint_type_piece(piece, style, bounds, xf, &|_| Ok::<_, std::convert::Infallible>(())).unwrap_or_else(|never| match never {})
+}
+
+fn try_paint_type_piece<E>(
+    piece: &mut Node,
+    style: &vectorcraft_doc::CharStyle,
+    bounds: Rect,
+    xf: Affine,
+    reserve: &impl Fn(usize) -> Result<(), E>,
+) -> Result<Option<Node>, E> {
     let scaling = vectorcraft_doc::Scaling { strokes: true, patterns: true, ..Default::default() };
     let mut ap = style.appearance();
     ap.pin_gradients(bounds);
-    let stroke = if is_similarity(xf) { None } else { filled_stroke(piece, &mut ap) };
+    let stroke = if is_similarity(xf) { None } else { filled_stroke(piece, &mut ap, reserve)? };
     piece.appearance = ap.into();
     piece.transform(xf, scaling);
-    stroke.map(|mut s| {
+    Ok(stroke.map(|mut s| {
         s.transform(xf, scaling);
         s
-    })
+    }))
 }
 
 /// Does `xf` keep angles and scale every direction alike (a move, a rotation, a uniform scale or a
@@ -924,14 +985,16 @@ fn is_similarity(xf: Affine) -> bool {
 /// Takes the stroke out of `ap`, the appearance of `piece` (a path or compound path in text space),
 /// and returns the area it paints there as a path filled with its paint, opacity, blend mode,
 /// effects and overprint, with `piece`'s id. `None` when `ap` has no stroke or it paints nothing.
-fn filled_stroke(piece: &Node, ap: &mut Appearance) -> Option<Node> {
-    let i = ap.items.iter().position(|i| matches!(i, AppearanceItem::Stroke(_)))?;
-    let AppearanceItem::Stroke(st) = ap.items.remove(i) else { return None };
-    let path = PathData::from_bezpath(&piece.stroke_path()?);
+fn filled_stroke<E>(piece: &Node, ap: &mut Appearance, reserve: &impl Fn(usize) -> Result<(), E>) -> Result<Option<Node>, E> {
+    let Some(i) = ap.items.iter().position(|i| matches!(i, AppearanceItem::Stroke(_))) else { return Ok(None) };
+    let AppearanceItem::Stroke(st) = ap.items.remove(i) else { return Ok(None) };
+    let Some(path) = piece.stroke_path() else { return Ok(None) };
+    let path = PathData::from_bezpath(&path);
     let region = crate::stroke::outline_region(&path, FillRule::NonZero, &st);
     if region.is_empty() {
-        return None;
+        return Ok(None);
     }
+    reserve(1)?;
     let fill = vectorcraft_doc::FillLayer {
         source_inks: st.source_inks.clone(),
         opacity: st.opacity,
@@ -940,7 +1003,7 @@ fn filled_stroke(piece: &Node, ap: &mut Appearance) -> Option<Node> {
         overprint: st.overprint,
         ..vectorcraft_doc::FillLayer::new(st.paint.stroke_as_fill())
     };
-    Some(Node::path(piece.id, region, Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() }))
+    Ok(Some(Node::path(piece.id, region, Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() })))
 }
 
 /// Type as glyph outlines in document space: one path per run with the run's fill and stroke,
@@ -959,21 +1022,24 @@ pub fn outline_text(n: &Node) -> Option<Node> {
 /// Glyph artwork for clipping excludes the frame, even when the type has geometry effects.
 pub(crate) fn outline_text_with_frame(n: &Node, include_frame: bool) -> Option<Node> {
     let NodeKind::Text(t) = &n.kind else { return None };
-    outline_text_art(None, n, t, include_frame, &InstanceRowEffects::default(), |_, _| Ok::<_, std::convert::Infallible>(None)).ok().flatten()
+    outline_text_art(None, n, t, include_frame, &InstanceRowEffects::default(), |_| Ok::<_, std::convert::Infallible>(()), |_, _| Ok(None))
+        .ok()
+        .flatten()
 }
 
 /// Outline type with its painted frame and give each inline graphic to `place_inline`,
 /// with the text renderer's transform. Share the symbol lookup and inline bounds across placements.
-/// Stop outlining if the placement callback returns an error.
+/// Reserve generated artwork before retaining it. Stop on a reservation or placement error.
 pub fn outline_text_with_inlines<E>(
     symbols: &SymbolBoxes,
     bounds: &InlineBounds,
     n: &Node,
     rows: &InstanceRowEffects,
+    reserve: impl Fn(usize) -> Result<(), E>,
     place_inline: impl FnMut(&Node, Affine) -> Result<Option<Arc<Node>>, E>,
 ) -> Result<Option<Node>, E> {
     let NodeKind::Text(t) = &n.kind else { return Ok(None) };
-    outline_text_art(Some(symbols), n, &bounds.resolve(t), true, rows, place_inline)
+    outline_text_art(Some(symbols), n, &bounds.resolve(t), true, rows, reserve, place_inline)
 }
 
 fn outline_text_art<E>(
@@ -982,16 +1048,21 @@ fn outline_text_art<E>(
     t: &TextObject,
     include_frame: bool,
     rows: &InstanceRowEffects,
+    reserve: impl Fn(usize) -> Result<(), E>,
     mut place_inline: impl FnMut(&Node, Affine) -> Result<Option<Arc<Node>>, E>,
 ) -> Result<Option<Node>, E> {
+    reserve(1)?;
     let doc = symbols.map(SymbolBoxes::document);
-    let (runs, all, vectorcraft_text::TextLayout { bounds, inlines, .. }, colours) = laid_out(t);
+    let db = vectorcraft_text::FontDb::global();
+    let layout = vectorcraft_text::layout(db, t);
+    let (runs, all) = collect_glyph_outlines(t, db, &layout, &reserve)?;
+    let bounds = layout.bounds;
+    let mut colours = outline_colour_glyphs(&layout, t.xf, &reserve)?;
     let path = |bp: &kurbo::BezPath| PathData::from_bezpath(bp).transformed(t.xf);
     let mut children: Vec<Arc<Node>> = vec![];
     for (i, (bp, run)) in runs.iter().zip(&t.runs).enumerate() {
-        // Colour glyphs paint themselves, under their run's fill, as the renderer paints them.
-        children.extend(colours.iter().filter(|(r, _)| *r == i).map(|(_, art)| {
-            let mut piece = with_id(art, n.id);
+        children.extend(colours.remove(&i).into_iter().flatten().map(|mut piece| {
+            set_outline_id(&mut piece, n.id);
             if let Some(doc) = doc {
                 rows.apply_to_art(doc, &mut piece);
             }
@@ -1001,7 +1072,7 @@ fn outline_text_art<E>(
             continue;
         }
         let mut piece = Node::path(n.id, PathData::from_bezpath(bp), Appearance::default());
-        let mut stroke = paint_type_piece(&mut piece, &run.style, bounds, t.xf);
+        let mut stroke = try_paint_type_piece(&mut piece, &run.style, bounds, t.xf, &reserve)?;
         for item in piece.appearance.items.iter_mut().filter(|item| crate::paints(item)) {
             let row = if matches!(item, AppearanceItem::Fill(_)) { &rows.fill } else { &rows.stroke };
             item.effects_mut().extend_from_slice(row);
@@ -1009,6 +1080,9 @@ fn outline_text_art<E>(
         // A stroke outlined for a nonuniform placement is now a filled path, but it still
         // receives the effects of the original stroke row.
         if let Some(stroke) = &mut stroke {
+            if symbols.is_some() {
+                stroke.extras_mut().outlined_text_stroke = true;
+            }
             for item in stroke.appearance.items.iter_mut().filter(|item| crate::paints(item)) {
                 item.effects_mut().extend_from_slice(&rows.stroke);
             }
@@ -1023,41 +1097,46 @@ fn outline_text_art<E>(
         Arc::new(Node::path(n.id, path(&all), ap))
     };
     if !all.elements().is_empty() && !below.is_empty() {
+        reserve(1)?;
         children.insert(0, glyphs(below));
     }
     if let Some(symbols) = symbols {
         let doc = symbols.document();
-        for inline in &inlines {
-            let Some(art) = t.runs.get(inline.run).and_then(|run| run.inline.as_ref()) else { continue };
-            let Some(symbol) = symbols.symbol(&art.symbol) else { continue };
-            let xf = t.xf * inline.xf * doc.symbol_natural_xf(&art.symbol);
-            children.extend(place_inline(&symbol.art, xf)?);
+        let placements = layout.inlines.iter().filter_map(|inline| {
+            let art = t.runs.get(inline.run)?.inline.as_ref()?;
+            let symbol = symbols.symbol(&art.symbol)?;
+            Some((&symbol.art, t.xf * inline.xf * doc.symbol_natural_xf(&art.symbol)))
+        });
+        for (art, xf) in placements {
+            children.extend(place_inline(art, xf)?);
         }
     }
     if !all.elements().is_empty() && !above.is_empty() {
+        reserve(1)?;
         children.push(glyphs(above));
     }
     // Shared outline consumers include 3D profiles: nondrawing frames supply no geometry.
-    if include_frame && let Some(mut frame) = n.type_path_shape().filter(|frame| frame.appearance.items.iter().any(crate::paints)) {
-        if let Some(doc) = doc {
-            rows.apply_to_art(doc, &mut frame);
+    if include_frame && n.extras().perspective.is_none() && t.type_path_appearance().is_some_and(|ap| ap.items.iter().any(crate::paints)) {
+        reserve(1)?;
+        if let Some(mut frame) = n.type_path_shape() {
+            if let Some(doc) = doc {
+                rows.apply_to_art(doc, &mut frame);
+            }
+            children.insert(0, Arc::new(frame));
         }
-        children.insert(0, Arc::new(frame));
     }
     let mut g = Node::group(n.id, children);
     g.extras_mut().type_outlines = true;
     Ok(Some(g))
 }
 
-/// `art` with `id` for it and all its members, as the other pieces of outlined type have the type's
+/// Set `id` on this art and all its members, as the other pieces of outlined type have the type's
 /// (Expand Appearance gives them ids of their own).
-fn with_id(art: &Node, id: NodeId) -> Node {
-    let mut art = art.clone();
+fn set_outline_id(art: &mut Node, id: NodeId) {
     art.id = id;
     for c in art.children_mut().into_iter().flatten() {
-        *c = Arc::new(with_id(c, id));
+        set_outline_id(Arc::make_mut(c), id);
     }
-    art
 }
 
 /// `n` as plain art that geometry effects can reshape, without its transparency and object
@@ -4447,6 +4526,44 @@ mod row_effect_transfer_tests {
     use super::*;
 
     #[test]
+    fn print_outline_refuses_run_paths_before_placing_later_inline_art() {
+        use vectorcraft_doc::{CharStyle, InlineArt, Symbol, TextRun};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        doc.symbols.push(Symbol { name: "Inline".into(), art: Arc::new(art), dynamic: false });
+        let mut text = TextObject::point(Point::new(10.0, 28.0), "H", CharStyle::default());
+        text.runs.push(text.runs[0].clone());
+        text.runs.push(TextRun::inline(InlineArt::new("Inline"), CharStyle::default()));
+        let node = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+        let symbols = doc.symbol_boxes().quick();
+        let bounds = doc.inline_bounds();
+        let inlines = Cell::new(0);
+        for budget in [2_usize, 4] {
+            let remaining = Cell::new(budget);
+            let result = outline_text_with_inlines(
+                &symbols,
+                &bounds,
+                &node,
+                &InstanceRowEffects::default(),
+                |count| -> Result<(), ()> {
+                    remaining.set(remaining.get().checked_sub(count).ok_or(())?);
+                    Ok(())
+                },
+                |_, _| {
+                    inlines.set(inlines.get() + 1);
+                    Ok(None)
+                },
+            );
+            if budget == 2 {
+                assert!(result.is_err() && inlines.get() == 0, "the second run is refused before the inline placement");
+            } else {
+                assert!(result.is_ok() && inlines.get() == 1, "affordable runs reach the inline placement");
+            }
+        }
+    }
+
+    #[test]
     fn instance_effect_transfer_reuses_dependency_results_and_retries_interrupted_scans() {
         let mut doc = Document::new(100.0, 100.0);
         for (name, target) in [("First", "Second"), ("Second", "First")] {
@@ -4454,8 +4571,7 @@ mod row_effect_transfer_tests {
             doc.symbols.push(vectorcraft_doc::Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
         }
         let symbols = doc.symbol_boxes().quick();
-        let remaining = Cell::new(0);
-        let transfer = InstanceEffectTransfer::new(&symbols, &remaining);
+        let transfer = InstanceEffectTransfer::new(&symbols);
         for (target, reaches) in [("Second", true), ("Missing", false)] {
             assert_eq!(transfer.places_symbol("First", target, &|_| false), None);
             let visited = Cell::new(0);
