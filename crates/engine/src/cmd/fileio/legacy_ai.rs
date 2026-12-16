@@ -152,9 +152,15 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
         let (full, placed) = crate::cmd::place::document::full_documents(&one);
         let _reads = full.use_prepared_placed_reads();
         let mut d = full.into_owned();
-        let (raster_left, fallback) = vectorcraft_render::effects::stroke::with_lobe_fallback(|| expand_appearances(&mut d));
-        if raster_left {
+        let (raster, fallback) = vectorcraft_render::effects::stroke::with_lobe_fallback(|| expand_appearances(&mut d));
+        if raster.left > 0 {
             note(&mut enc.warnings, super::super::effectcmd::RASTER_EFFECTS_LEFT);
+        }
+        if raster.strokes_left > 0 {
+            note(&mut enc.warnings, super::super::effectcmd::STROKES_LEFT);
+        }
+        if raster.patterns_left > 0 {
+            note(&mut enc.warnings, super::super::effectcmd::PATTERNS_LEFT);
         }
         if fallback {
             note(&mut enc.warnings, vectorcraft_render::effects::stroke::STROKE_OUTLINE_LOBES);
@@ -191,9 +197,9 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
     Ok(enc)
 }
 
-/// Expand Appearance of every layer's art whose appearance the format can't hold. Returns whether
-/// objects kept raster effects whose images would go past Expand Appearance's limits.
-fn expand_appearances(d: &mut Document) -> bool {
+/// Expand Appearance of every layer's art whose appearance the format can't hold.
+/// The budget counts objects left as they are.
+fn expand_appearances(d: &mut Document) -> super::super::effectcmd::RasterBudget {
     let brushes = vectorcraft_brush::library(d);
     let layers: Vec<NodeId> = d.layers.iter().map(|l| l.id).collect();
     let mut out = vec![];
@@ -201,7 +207,7 @@ fn expand_appearances(d: &mut Document) -> bool {
     for id in layers {
         super::super::effectcmd::expand_node(d, id, &brushes, &mut out, &mut raster);
     }
-    raster.left > 0
+    raster
 }
 
 /// Expand every layer's pattern fills that paint an image with see-through pixels, a colorize paint,

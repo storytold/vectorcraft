@@ -167,8 +167,8 @@ impl PatternCache {
 thread_local! {
     static CACHE: RefCell<PatternCache> = RefCell::new(PatternCache::default());
     static IMAGES_LEFT_OUT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// How many times a draft on this thread showed a tile kept at stored quality because the
-    /// pattern was nested too deep to draw it at Low quality: a tile drawn around one isn't kept.
+    static STRICT_NESTING_FAILURES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Draft and strict renders that used a fallback for a tile past the nesting limit.
     static STILL_IN_DRAFT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// How many tiles [`rasterize`] drew on this thread, nested ones included.
     #[cfg(test)]
@@ -181,14 +181,19 @@ pub(crate) fn images_left_out() -> u64 {
     IMAGES_LEFT_OUT.with(std::cell::Cell::get)
 }
 
-/// How many times a draft on this thread showed a tile kept at stored quality, or grey, for a
-/// pattern nested too deep to draw at Low quality: a raster drawn around one isn't kept.
+/// How many times on this thread a render requiring complete outlines hit the pattern
+/// nesting limit. Edits compare the count before and after rendering to detect placeholders.
+pub fn strict_pattern_nesting_failures() -> u64 {
+    STRICT_NESTING_FAILURES.with(std::cell::Cell::get)
+}
+
+/// Changes when a draft draws a tile kept at stored quality or when a draft or strict render uses
+/// a grey placeholder. Raster caches compare the count and discard results that used a fallback.
 pub(crate) fn stills_in_draft() -> u64 {
     STILL_IN_DRAFT.with(std::cell::Cell::get)
 }
 
-/// Count a draw of pixels that hold a tile kept at stored quality, or grey, in a draft, when
-/// `showed_still` is true.
+/// Count a draw that used a fallback tile when `showed_still` is true.
 pub(crate) fn note_still_in_draft(showed_still: bool) {
     STILL_IN_DRAFT.with(|n| n.set(n.get().wrapping_add(u64::from(showed_still))));
 }
@@ -397,13 +402,15 @@ fn rasterize_as<T>(
 /// Run `f` with the shared off-screen renderer (None when nested too deep: a pattern whose art
 /// uses a pattern whose art uses a pattern…).
 fn with_tile_renderer<T>(f: impl FnOnce(&mut Renderer) -> T) -> Option<T> {
+    let keep = !vectorcraft_effects::requires_complete_outlines();
     let r = CACHE.with(|c| {
         let mut c = c.borrow_mut();
         if c.depth >= 3 {
             return None;
         }
         c.depth += 1;
-        Some(c.renderer.take().unwrap_or_else(|| {
+        let kept = if keep { c.renderer.take() } else { None };
+        Some(kept.unwrap_or_else(|| {
             let mut r = Renderer::new();
             r.threads = 0;
             Box::new(r)
@@ -422,7 +429,7 @@ fn with_tile_renderer<T>(f: impl FnOnce(&mut Renderer) -> T) -> Option<T> {
     drop(guard);
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
-        if c.renderer.is_none() {
+        if keep && c.renderer.is_none() {
             c.renderer = Some(r);
         }
     });
@@ -460,7 +467,12 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
         )
     };
     let cms = vectorcraft_color::cms::active();
+    // A normal tile can hide an outline failure, and a strict tile can omit partial outlines.
+    let keep = !vectorcraft_effects::requires_complete_outlines();
     let lookup = |key: &TileKey| {
+        if !keep {
+            return None;
+        }
         CACHE.with(|c| {
             let mut c = c.borrow_mut();
             c.check_plugins();
@@ -531,9 +543,10 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                 let Some(still) = still else {
                     // The tiles around this grey are not kept for later drafts, which draw them
                     // again once this pattern's tile is kept.
-                    if f.opts.three_d_draft {
-                        STILL_IN_DRAFT.with(|n| n.set(n.get().wrapping_add(1)));
+                    if !keep {
+                        STRICT_NESTING_FAILURES.with(|n| n.set(n.get().wrapping_add(1)));
                     }
+                    note_still_in_draft(f.opts.three_d_draft || !keep);
                     ctx.set_paint(missing());
                     return true;
                 };
@@ -555,7 +568,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             // stored quality is not what later drafts draw: neither is kept for later frames.
             let showed_still = STILL_IN_DRAFT.with(std::cell::Cell::get) != still_in_draft;
             CACHE.with(|c| {
-                if vectorcraft_doc::cancel::is_cancelled() || showed_still {
+                if !keep || vectorcraft_doc::cancel::is_cancelled() || showed_still {
                     return;
                 }
                 let mut c = c.borrow_mut();

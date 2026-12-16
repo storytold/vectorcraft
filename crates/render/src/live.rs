@@ -521,6 +521,7 @@ impl Renderer {
     pub(crate) fn live_expanded(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, cache: bool) -> Expanded {
         let doc = symbols.document();
         let key = Arc::as_ptr(a) as usize;
+        let cache = cache && !crate::effects::requires_complete_outlines();
         // An evaluation the cache does not keep is made without the key, so the copy that
         // `draw_live_node` makes is not walked.
         let resources = cache.then(|| self.live_found(symbols, a));
@@ -541,7 +542,7 @@ impl Renderer {
         let hook = |c: &Node| crate::effects::outline_object(Some(doc), c);
         let (v, fallback) = with_lobe_fallback(|| match crate::effects::pathfinder_children(Some(doc), a, Some(&hook)) {
             Some(children) => Arc::new(children),
-            None => Arc::new(crate::effects::expand_live(Some(doc), a).into_iter().map(Arc::new).collect()),
+            None => Arc::new(crate::effects::expand_live_for_drawing(Some(doc), a).into_iter().map(Arc::new).collect()),
         });
         if let Some(resources) = resources {
             let bytes = size_of::<Expanded>() + v.iter().map(|n| lru::node_bytes(n)).sum::<usize>();

@@ -9977,7 +9977,16 @@ layer as its own layers draw it (over nothing with `preserveAlpha`), and the art
 override it, at the top level or in `options`. An image that would be larger than 64 million pixels or longer than
 32,768 pixels a side at `lineArtPpi` or `gradientPpi` is made at the highest resolution that fits, so a long area is
 rasterized whole. `balance: 0` rasterizes everything; lower balances rasterize groups
-that split into many regions. The result reports `{ids, vector, rasterized, options}`. When an image in the art
+that split into many regions. For art it flattens and art it keeps as an object with `strokesToOutlines` on,
+the command retries failed outlines without 0% opacity stroke rows that have no visible effects, provided
+the object has no visible effect of its own. If that leaves no stroke to outline, the flattened art uses
+the remaining rows and the kept object retains its original rows. If outlining still fails, the command fails
+without changes for art it flattens or visible art it keeps. A hidden object it keeps stays with its strokes.
+With `strokesToOutlines` off, compositing ignores an outline failure when the object has 0% opacity and its
+parent is not a knockout group, or when an enclosing group or layer has 0% opacity and its own parent is not
+a knockout group. Failures inside a group or layer at 0% opacity directly inside a knockout group are
+reported. The rule is the same when only an object inside a group is selected.
+The result reports `{ids, vector, rasterized, options}`. When an image in the art
 can't be decoded, the image that replaces the art does not show it, and the result also carries `warning`: "an image
 couldn't be decoded and is missing from the picture", the note raster exports give.
 
@@ -10477,17 +10486,43 @@ Before, an instance whose fill or stroke had only a shadow or glow stayed an ins
 effect on an instance in the art stayed live.
 One Expand Appearance makes at most 1,024 images of raster effects, holding 256 megapixels in all (VectorCraft's own
 limits). An object or symbol instance whose image would go past them stays as it is, with its effects and the objects
-in it; the result then carries a `warning` and `rasterLeft`, the number of objects left so, and when nothing else
-expands the command fails with the same message. A legacy `.ai` save notes it the same way.
+in it. When some objects expand, the result includes a `warning` and `rasterLeft`, the number of objects left
+because of the raster limit. If stroke complexity also leaves objects unexpanded, the result includes both
+warnings. When nothing expands, the command fails with the stroke message if both reasons apply, or with
+the raster limit message if only that limit applies. A legacy `.ai` save also warns about objects left because
+of the raster limit.
 The result is `{ids}`; when an image in the art can't be decoded, the images made from
 raster effects do not show it, and the result also carries the `warning` that Flatten Transparency gives.
+Expand Appearance skips an object for stroke complexity when a missing brush requires an outline that fails,
+or when a live Outline Stroke effect fails while baking geometry, converting an adjusted symbol instance to art,
+sampling Vector Halftone, or rendering a raster effect. An ordinary complex stroke stays live during vector expansion.
+When Expand Appearance renders a raster effect on or around a Distort Appearance envelope, it checks the strokes
+that the envelope draws. The check skips an envelope or a container holding one when its own opacity is 0%
+and its parent is not a knockout group. Inside a visible envelope that the check reaches, it still evaluates
+paths at 0% opacity.
+Visible blend steps can use strokes from hidden keys.
+If other objects expand, the result includes
+"Expand Appearance left some objects as they were because a stroke is too complex to outline"
+along with any other warnings. Otherwise the command fails with
+"Expand Appearance: the stroke is too complex to outline".
+A legacy `.ai` save also includes a warning when it leaves objects for this reason.
+When the pattern nesting limit prevents a complete render for a raster effect or Vector Halftone, Expand Appearance
+keeps the source object. It warns if other objects expand and fails with
+"Expand Appearance: the pattern nesting limit prevented a complete render" if nothing expands and
+no stroke was too complex to outline.
+Expand and legacy `.ai` export also report this reason when their appearance expansion step skips an object.
 A path's strokes stay strokes, as the
 [Expand objects](https://helpx.adobe.com/illustrator/desktop/manage-objects/arrange-objects/expand-objects.html) help
 page's two steps imply (Expand Appearance first, then Expand, whose Stroke option outlines strokes): `object.expand`
 or `object.path.outlineStroke` outline them (#3089). Object → Expand… in the menus is dimmed while the selection has
 an appearance Expand Appearance expands (`object.expand.info`'s `appearance`), and while `object.expand.info` reports
 `object`, `fill` and `stroke` all false; `object.expand` itself still bakes
-effects and outlines strokes in one step.
+effects and outlines strokes in one step. When a path's stroke is too complex to outline, `object.path.outlineStroke` and
+`object.expand` with `stroke` on fail with "Outline Stroke: the stroke is too complex to outline" and leave the art
+unchanged. With `object` on and `stroke` off, Expand forwards the Expand Appearance warning if any step changes the
+art. Later steps can still change objects skipped by Expand Appearance. If a stroke blocked Expand Appearance and
+no step changes the art, Expand returns
+"Expand Appearance: the stroke is too complex to outline".
 
 ```json
 {"name":"run_command","arguments":{"command":"effect.expandAppearance","params":{"ids":[12]}}}
@@ -10758,7 +10793,8 @@ reflected, stretched or sheared, or scaled while its art has geometry effects (R
 strokes (brushed ones included) and geometry effects of the tiles' paths become filled art and their live shapes
 become plain paths, in their opacity masks too. A path in the tile art with a Transform effect set to Random, or with
 a brush that varies at random (a calligraphic or scatter brush with Random variation, or a bristle brush), becomes
-filled art first, so every tile shows the one result the canvas draws. A pattern fill stays as it is when it lays no
+filled art first, so every tile shows the one result the canvas draws. A pattern fill stays a pattern fill when
+placing its tiles needs the outline of a stroke that is too complex to outline. It also stays as it is when it lays no
 tiles there (as when the box would take more than 250,000 tile positions), when a group or type in its art has a
 Transform effect set to Random, when the pattern is scaled, rotated, reflected, stretched or sheared and its art holds
 a symbol instance (the canvas scales the instance's strokes with the tile), and when the pattern is rotated,
@@ -10783,7 +10819,8 @@ art they change into a plain group of that art, in the same undo step. `object.e
 strokes or effects of their own, as it is and change only the other art; if the new art no longer fits the dimension's
 link, the dimension stays where it was, no longer linked (see [dimensions.md](dimensions.md)).
 `object.expand` rejects a param of the wrong type, such as `"fill": "yes"`, `"gradient": 3` or `"steps": "16"`, and
-changes nothing. Omitting a param or giving null keeps its default.
+changes nothing. Omitting a param or giving null keeps its default. The result is `{ids, warning?}`, with any warning
+from the Expand Appearance step.
 
 `ui.expandDialog {immediate?}` opens the Expand dialog (`object.expand` with no params opens it too). The dialog opens on
 the Object, Fill, Stroke, Expand Gradient To and steps choices that OK last expanded with since the app started, and on
@@ -12224,7 +12261,13 @@ or exceeds the anchor limit, the command can retry by bisecting the longest inte
 positions. The opened cuts may hold at most 1,000,000 anchors across all cells, including the first cell and cuts on
 a separate layer. The measurement includes every nonzero segment of the contour. At document size, each gap's
 endpoints must differ by more than one HP-GL step (0.025 mm, about 0.071 pt) on at least one axis. Each cut between
-bridges must also span more than one HP-GL step on at least one axis. The check allows for measurement rounding.
+bridges must also span more than one HP-GL step on at least one axis. The check counts a curve's turn-back points
+when its end and control points lie within about 0.00125 mm of the line through its start and farthest point.
+The check counts each turn-back point 0.0025 mm short of where it lies on each axis.
+The cutter export uses half the selected curve tolerance as its off-line limit (0.0025 mm at its finest setting).
+The check measures curves outside its own limit using points flattened at the largest curve tolerance (1 mm).
+This includes curves within the cutter's limit, and the check can refuse a cut that the cutter export keeps.
+The check allows for measurement rounding.
 A diagonal or curved gap can need a larger width. Recheck the gaps if the cutter layout scales or rotates the
 artwork, applies overcut, or uses a coarser coordinate grid.
 Specify a single closed cut path with `cutId`, or select it on its own. The command opens the path and removes its
@@ -12903,7 +12946,11 @@ A closed stroke-only shape with a brush uses its enclosed area when the stroke d
 its bounds center when the stroke leaves no paint. Calligraphic and bristle brushes and unresolved
 brush names use the stroke paint, and art, scatter, and pattern brushes use their artwork's paint.
 A pattern whose tile draws nothing contributes no paint. Pattern brush corner tiles count only on paths
-where the brush places them.
+where the brush places them. A scatter brush contributes no paint when its artwork has no geometric
+bounds. The placement check uses the path length only when the object, the brushed stroke, and every
+enclosing group or layer have no visible effects. In that case, the brush also contributes no paint
+when the first copy falls past the end of the path. For Random size or spacing, the placement check uses
+the smallest value in the corresponding range.
 
 When aligning to the selection, if at least one object has a usable outline, the target is the average of the
 object centers weighted by their outline area or fallback bounds area. If every object falls back to its bounds,
@@ -15128,10 +15175,21 @@ decoded, an app that never sends its data, a clipboard reader still busy with an
 nothing and records no undo step. The status-bar message depends on the failure reason, for example
 `Couldn't paste from the clipboard: what was copied could not be read` for an unreadable bitmap.
 On Linux and BSD, if recovery from an earlier unanswered read leaves a picture's text check pending, the next
-deferred Paste on the canvas waits for that read until 10 seconds after it was sent. If the read finishes in time,
+deferred Paste on the canvas waits for that read until 10 seconds after it was sent, except for the SVG and PDF
+reads described below. If the read finishes in time,
 Paste reads the current clipboard. If the read is still pending at the deadline, Paste reports a read error and
 does not read the current clipboard.
 Synchronous `edit.paste*` commands over MCP and scripts can still report a busy clipboard reader.
+On Linux with the data-control protocol or X11, when VectorCraft has not written the clipboard and SVG or PDF
+is offered, a Paste that finds such a pending read reads the offered formats as a Paste with no pending read
+does, without waiting for the earlier answer. That read can give text or a PNG when the SVG or PDF transfer
+fails. If Paste takes what that read gives while the earlier read is still pending, it keeps the earlier read for
+the next deferred Paste. When SVG or PDF is not offered or Paste cannot read the offer at first, Paste checks
+again for SVG or PDF after the earlier read finishes. If the offered-format reads find nothing or a transfer
+fails, Paste waits for the earlier answer and reads the current text or bitmap through the other reader.
+Paste excludes time spent reading SVG or PDF from the 10 seconds after the earlier read was sent, including the
+time earlier Pastes that kept the read spent on those reads.
+Paste allows at least 2 seconds for a fresh text read and at least 10 seconds for a fresh bitmap read.
 When the clipboard offers a picture's address, Paste can use the address as text if it finds no usable bitmap
 or cannot read or convert the optional bitmap.
 If decoding the chosen picture fails, Paste reports the error and inserts nothing.
@@ -20448,7 +20506,8 @@ New envelopes have no margins, and no command sets them.
 envelopes, the path for a top-object envelope); the content keeps the envelope's opacity, blend mode and opacity mask
 (a group around it carries them when there are several objects). `object.envelope.expand`, and `object.expand` with
 `object` on, replace envelopes by groups of their distorted content that keep the name, transparency, knockout and
-opacity mask.
+opacity mask. Both fail and change nothing when an envelope with `distortAppearance` on needs the outline of a stroke
+that is too complex to outline.
 Type inside an envelope distorts as its glyph outlines, run by run in each run's paint, on the canvas and in every
 export (SVG, PDF, EPS, EMF/WMF, DXF).
 An envelope maps type from the bounds of its glyph outlines, underlines and strikethroughs instead of its laid-out
