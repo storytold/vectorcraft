@@ -14,7 +14,7 @@ use vectorcraft_text::{FontDb, FontMatch, TextLayout, edit};
 
 use crate::cmd::fonts::{art_texts_of, edit_art_texts_of};
 use crate::cmd::textedit::{editing_range, editing_story};
-use crate::cmd::typecmd::refresh_bounds;
+use crate::cmd::typecmd::{realign_in_place, refresh_bounds, with_contour_scale_warning};
 use crate::cmd::{CommandSpec, bad, checked_ids_or_selection, cmd, has_doc, has_selection, switch_or, text_param};
 use crate::{EngineError, Result, Session};
 
@@ -54,7 +54,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Combine Point Text",
             ["Object", "Plug-ins", "Artwork Cleanup"],
             None,
-            "{ids?: [id…] (default: the selection; the type they name is taken locked or hidden too)} merge one-line horizontal point type into as few objects as it can, every glyph staying where it was: pieces turned and sheared alike, as visible and as locked (their groups and layers included), whose baselines line up (within 0.4 em; the difference becomes baseline shift) join left to right, a space goes between pieces at least half a space apart, and tracking on the character before each piece keeps the spacing; each object keeps its character styles, and the leftmost piece of each run its place and paint, as one undo step → {ids (the objects made, selected), combined (pieces merged into them)}",
+            "{ids?: [id…] (default: the selection; the type they name is taken locked or hidden too)} merge one-line horizontal point type into as few objects as it can, every glyph staying where it was: pieces turned and sheared alike, as visible and as locked (their groups and layers included), whose baselines line up (within 0.4 em; the difference becomes baseline shift) join left to right, a space goes between pieces at least half a space apart, and tracking on the character before each piece keeps the spacing; each object keeps its character styles, and the leftmost piece of each run its place and paint, as one undo step → {ids (the objects made, selected), combined (pieces merged into them), warning?, skipped?: [{id, reason}] (character contour scale refusals)}",
             has_selection,
             combine_text
         ),
@@ -63,7 +63,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Join Point Text",
             ["Object", "Plug-ins", "Artwork Cleanup"],
             None,
-            "{ids?: [id…] (default: the selection; the type they name is taken locked or hidden too)} join one-line horizontal point type into one point type object, as one undo step: pieces turned and sheared like the top-left one, and as visible and as locked (their groups and layers included), are read as lines (baselines within 0.4 em of each other), top to bottom, each line's pieces left to right with a space between them; each line becomes a paragraph, left aligned, and keeps the distance between baselines as its leading. The text keeps its character styles; the object takes the top-left piece's place and paint, and the other pieces go → {id (selected), joined (pieces merged into it), lines}",
+            "{ids?: [id…] (default: the selection; the type they name is taken locked or hidden too)} join one-line horizontal point type into one point type object, as one undo step: pieces turned and sheared like the top-left one, and as visible and as locked (their groups and layers included), are read as lines (baselines within 0.4 em of each other), top to bottom, each line's pieces left to right with a space between them; each line becomes a paragraph, left aligned, and keeps the distance between baselines as its leading. The text keeps its character styles; the object takes the top-left piece's place and paint, and the other pieces go → {id (selected), joined (pieces merged into it), lines, warning?, skipped?: [{id, reason}] (character contour scale refusals)}",
             has_selection,
             join_text
         ),
@@ -482,15 +482,19 @@ struct Piece {
 }
 
 impl Piece {
-    fn of(d: &Document, id: NodeId) -> Option<(Self, &Node)> {
-        let node = d.node(id)?;
-        let NodeKind::Text(t) = &node.kind else { return None };
+    fn of(d: &Document, id: NodeId) -> std::result::Result<Option<(Self, &Node)>, &'static str> {
+        let Some(node) = d.node(id) else { return Ok(None) };
+        let NodeKind::Text(t) = &node.kind else { return Ok(None) };
         let text = t.plain_text();
         if t.vertical || !matches!(t.kind, TextKind::Point) || text.trim().is_empty() || text.contains(['\n', '\u{2028}']) {
-            return None;
+            return Ok(None);
         }
         let mut t = (**t).clone();
-        t.scale_text_attributes();
+        t.try_scale_text_attributes()?;
+        Ok(Self::from_scaled(d, id, t).map(|piece| (piece, node)))
+    }
+
+    fn from_scaled(d: &Document, id: NodeId, t: TextObject) -> Option<Self> {
         t.style_scale()?;
         let lay = layout(&t);
         let line = lay.lines.first().filter(|l| !l.rtl && lay.lines.len() == 1)?;
@@ -507,7 +511,7 @@ impl Piece {
             return None;
         }
         let state = d.ancestry(id)?.iter().filter_map(|i| d.node(*i)).fold((true, true), |(v, u), n| (v && n.visible, u && !n.locked));
-        Some((Self { id, t, state, turn: [a, b, c, dd], at, end: at.x + end, size, pens }, node))
+        Some(Self { id, t, state, turn: [a, b, c, dd], at, end: at.x + end, size, pens })
     }
 
     /// Whether `o` is turned and sheared alike.
@@ -519,6 +523,23 @@ impl Piece {
     fn joins(&self, o: &Piece) -> bool {
         self.turned_like(o) && self.state == o.state
     }
+}
+
+type ContourRefusals = Vec<(u64, &'static str)>;
+
+fn cleanup_pieces(d: &Document, ids: Vec<NodeId>) -> (Vec<(Piece, &Node)>, ContourRefusals) {
+    let mut skipped = Vec::new();
+    let pieces = ids
+        .into_iter()
+        .filter_map(|id| match Piece::of(d, id) {
+            Ok(piece) => piece,
+            Err(reason) => {
+                skipped.push((id.0, reason));
+                None
+            }
+        })
+        .collect();
+    (pieces, skipped)
 }
 
 /// Whether two objects look alike apart from their text (paint, opacity, blending, effects).
@@ -620,7 +641,7 @@ fn merge(chain: &[&Piece]) -> std::result::Result<TextObject, usize> {
 fn combine_text(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "addon.cleanup.combineText";
     let d = &s.doc()?.doc;
-    let mut pieces: Vec<(Piece, &Node)> = target_texts(s, p, C)?.into_iter().filter_map(|id| Piece::of(d, id)).collect();
+    let (mut pieces, skipped) = cleanup_pieces(d, target_texts(s, p, C)?);
     // Lines: pieces turned alike, as visible and as locked and looking alike, by baseline, then left
     // to right.
     pieces.sort_by(|x, y| x.0.at.y.total_cmp(&y.0.at.y).then(x.0.at.x.total_cmp(&y.0.at.x)));
@@ -682,7 +703,8 @@ fn combine_text(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     if made.is_empty() {
-        return Err(EngineError::Other("Select two or more one-line point type objects on one baseline to combine".into()));
+        let reason = skipped.first().map_or("Select two or more one-line point type objects on one baseline to combine", |(_, reason)| *reason);
+        return Err(EngineError::Other(reason.into()));
     }
     let combined: usize = made.iter().map(|m| m.2.len()).sum();
     let ids: Vec<u64> = made.iter().map(|m| m.0.0).collect();
@@ -700,21 +722,21 @@ fn combine_text(s: &mut Session, p: &Value) -> Result<Value> {
         sel.set(ids.iter().map(|i| NodeId(*i)).filter(|id| editable(*id)));
         Ok(())
     })?;
-    Ok(json!({ "ids": ids, "combined": combined }))
+    Ok(with_contour_scale_warning(json!({ "ids": ids, "combined": combined }), &skipped))
 }
 
 fn join_text(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "addon.cleanup.joinText";
     let d = &s.doc()?.doc;
-    let pieces: Vec<Piece> = target_texts(s, p, C)?.into_iter().filter_map(|id| Piece::of(d, id).map(|p| p.0)).collect();
+    let (pieces, skipped) = cleanup_pieces(d, target_texts(s, p, C)?);
     // The piece top-left on the page sets the turn; the others turned like it, and as visible and as
     // locked, are read in that frame.
     let on_page = |p: &Piece| Affine::new([p.turn[0], p.turn[1], p.turn[2], p.turn[3], 0.0, 0.0]) * p.at;
-    let first = pieces.iter().min_by(|x, y| {
+    let first = pieces.iter().map(|(piece, _)| piece).min_by(|x, y| {
         let (a, b) = (on_page(x), on_page(y));
         a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x))
     });
-    let mut kept: Vec<&Piece> = first.map(|f| pieces.iter().filter(|p| f.joins(p)).collect()).unwrap_or_default();
+    let mut kept: Vec<&Piece> = first.map(|f| pieces.iter().map(|(piece, _)| piece).filter(|p| f.joins(p)).collect()).unwrap_or_default();
     kept.sort_by(|x, y| x.at.y.total_cmp(&y.at.y).then(x.at.x.total_cmp(&y.at.x)));
     // Lines, top to bottom, by baseline; each line's pieces left to right.
     let mut lines: Vec<Vec<&Piece>> = vec![];
@@ -729,7 +751,8 @@ fn join_text(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let joined: usize = lines.iter().map(Vec::len).sum();
     let (Some(top), true) = (lines.first().and_then(|l| l.first()).copied(), joined >= 2) else {
-        return Err(EngineError::Other("Select two or more one-line point type objects to join".into()));
+        let reason = skipped.first().map_or("Select two or more one-line point type objects to join", |(_, reason)| *reason);
+        return Err(EngineError::Other(reason.into()));
     };
     let mut runs: Vec<vectorcraft_doc::TextRun> = vec![];
     let mut prev_y = None;
@@ -779,7 +802,7 @@ fn join_text(s: &mut Session, p: &Value) -> Result<Value> {
         sel.set([id].into_iter().filter(|id| d.is_editable(*id)));
         Ok(())
     })?;
-    Ok(json!({ "id": id.0, "joined": joined, "lines": count }))
+    Ok(with_contour_scale_warning(json!({ "id": id.0, "joined": joined, "lines": count }), &skipped))
 }
 
 /// The breaks `brk` in bytes `a..b` of `text`, each with whether it becomes a space (it is between
@@ -959,15 +982,11 @@ fn align_in_place(s: &mut Session, p: &Value) -> Result<Value> {
     let d = &s.doc()?.doc;
     let mut changed = vec![];
     for id in ids {
-        let Some(t) = text_of(d, id).filter(|t| !t.vertical && t.para_styles().any(|para| para.justify != justify)) else { continue };
-        let was = layout(t);
-        // The longest line stays where it is.
-        let Some((i, line)) = was.lines.iter().enumerate().max_by(|a, b| (a.1.x1 - a.1.x0).total_cmp(&(b.1.x1 - b.1.x0))) else { continue };
+        let Some(t) = text_of(d, id).filter(|t| !t.vertical) else { continue };
         let mut n = t.clone();
-        n.edit_paras(None, |para| para.justify = justify);
-        let Some(now) = layout(&n).lines.get(i).map(|l| l.x0) else { continue };
-        n.xf *= Affine::translate((line.x0 - now, 0.0));
-        changed.push((id, n));
+        if realign_in_place(&mut n, None, justify) {
+            changed.push((id, n));
+        }
     }
     if changed.is_empty() {
         return Err(EngineError::Other("The point type is aligned that way already".into()));

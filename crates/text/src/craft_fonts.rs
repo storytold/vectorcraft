@@ -11,6 +11,21 @@ pub use craft_fonts_build::ServedFace;
 /// The craft-fonts faces embedded in the build (empty unless built with `CRAFT_FONTS_DIR`).
 pub static CRAFT_FONTS: &[EmbeddedFace] = include!(concat!(env!("OUT_DIR"), "/craft_fonts.rs"));
 
+/// The bundled Inter Regular, as a fallback face of the interface's font stack: it draws the Latin,
+/// Greek and Cyrillic letters and the symbols (▲ ▼) that the framework's subset of Inter leaves out.
+/// Empty without the `bundled-fonts` feature.
+#[cfg(feature = "bundled-fonts")]
+pub static INTERFACE_FACES: &[EmbeddedFace] = &[EmbeddedFace {
+    family: "Inter",
+    style: "Regular",
+    scripts: &["Latn", "Grek", "Cyrl"],
+    index: 0,
+    bytes: crate::fontdb::INTER_REGULAR,
+    role: None,
+}];
+#[cfg(not(feature = "bundled-fonts"))]
+pub static INTERFACE_FACES: &[EmbeddedFace] = &[];
+
 /// The craft-fonts faces the web build's interface font stack fetches from beside the wasm when its
 /// text needs them: the `startup` and `demand` lines of `crates/text/web-fonts.txt` (empty unless
 /// built with `CRAFT_FONTS_DIR`).
@@ -90,6 +105,16 @@ fn document_fonts_from(fonts: &[EmbeddedFace]) -> Vec<&EmbeddedFace> {
     v
 }
 
+/// Whether the build embeds the condensed tab-title face (role `tab`) that document tab titles draw in. False when
+/// built without craft-fonts and in web builds.
+pub fn has_tab_title_face() -> bool {
+    has_tab_title_face_in(CRAFT_FONTS)
+}
+
+fn has_tab_title_face_in(fonts: &[EmbeddedFace]) -> bool {
+    fonts.iter().any(|f| f.role == Some(craft_fonts_build::TAB_ROLE))
+}
+
 /// The craft-fonts faces for Japanese text, best for UI text first: Gothic (sans) families, then
 /// the others; `bold` puts bold faces before regular ones. Empty when built without craft-fonts.
 pub fn japanese_ui_fonts(bold: bool) -> Vec<&'static EmbeddedFace> {
@@ -143,6 +168,16 @@ mod tests {
     }
 
     #[test]
+    fn the_tab_title_face_is_found_only_by_its_role() {
+        let latin = EmbeddedFace { family: "Latin", style: "Regular", scripts: &["Latn"], index: 0, bytes: &[], role: None };
+        let named_alike = EmbeddedFace { family: "Noto Sans", style: "Condensed SemiBold", ..latin };
+        let tab = EmbeddedFace { role: Some(craft_fonts_build::TAB_ROLE), ..named_alike };
+        assert!(!has_tab_title_face_in(&[]), "no faces");
+        assert!(!has_tab_title_face_in(&[latin, named_alike]), "a condensed face without the tab role");
+        assert!(has_tab_title_face_in(&[latin, tab]), "the tab-role face");
+    }
+
+    #[test]
     fn web_fonts_follow_the_list() {
         if CRAFT_FONTS.is_empty() {
             eprintln!("skipping: built without craft-fonts (set CRAFT_FONTS_DIR to a craft-fonts checkout)");
@@ -171,10 +206,10 @@ mod tests {
         let expected: Vec<_> =
             ["Noto Sans Arabic", "Noto Sans Thai", "Noto Sans Georgian"].into_iter().filter(|n| CRAFT_FONTS.iter().any(|f| f.family == *n)).collect();
         assert_eq!(startup, expected);
-        // Korean, Devanagari, Gujarati and Lao faces are fetched only on demand, never at startup or
-        // in the background queue every session runs.
+        // Korean, Devanagari, Gujarati, Lao and Hebrew faces are fetched only on demand, never at startup or in
+        // the background queue every session runs.
         let demand: Vec<_> = WEB_FONTS.iter().filter(|w| w.demand).map(|w| w.family).collect();
-        let expected: Vec<_> = ["NanumGothic", "Noto Sans Devanagari", "Noto Sans Gujarati", "Noto Sans Lao"]
+        let expected: Vec<_> = ["NanumGothic", "Noto Sans Devanagari", "Noto Sans Gujarati", "Noto Sans Lao", "Noto Sans Hebrew"]
             .into_iter()
             .filter(|n| CRAFT_FONTS.iter().any(|f| f.family == *n))
             .collect();

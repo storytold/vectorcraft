@@ -1,0 +1,5 @@
+The gradient stop popover edits each selected gradient's stop independently for color drags, swatch picks, color mode changes, opacity and location. Each gradient keeps its other stops, placement and appearance rows. A multi-object edit creates one undo step. The mode menu edits the popover's selected stop or point when the selection contains different paints.
+
+Stop controls skip freeform art in a mixed selection. A Location edit closes the popover and clears the selected stop if the edited stops end up at different indices or the new index matches a stop in a ramp gradient that lacked the original stop. Stop edits that target art and change no paint leave the drawing defaults and remembered paint unchanged. A color mode command returns an error if a targeted freeform gradient lacks the selected point. The gradients and previous panel mode remain unchanged.
+
+Location and color mode changes preserve an active color preview. Freeform point opacity and spread changes preserve it too. Each completed gesture creates one undo step.

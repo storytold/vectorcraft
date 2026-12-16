@@ -1,7 +1,8 @@
 //! Object → Expand: live shapes, type and effects (Object), strokes (Stroke) and gradient and pattern
 //! fills (Fill) into plain art in one undo step; blends, repeats and Intertwine groups become groups of their steps, of their instances and of what they draw. Placed documents (Object) become editable copies of the
 //! art they show, their resources joining the document. Symbol instances (Object) become their art,
-//! as Break Link to Symbol places it. A linear or radial gradient fill becomes a
+//! as Break Link to Symbol places it. Gradient meshes (Object) become groups of flat-colored pieces,
+//! cut and colored as in SVG export. A linear or radial gradient fill becomes a
 //! gradient mesh, or solid strips / concentric ellipses, inside a clip group shaped like the object; a freeform
 //! gradient becomes a mesh shaped like the object. A pattern fill becomes the tiles it paints inside a clip
 //! group shaped like the object. Create Gradient Mesh shares the sampling. A dimension whose art
@@ -46,7 +47,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand…",
             ["Object"],
             None,
-            "{object?: true (symbol instances without effects (their fills' and strokes' included) and not in perspective → their art, as Break Link to Symbol places it (the instances that art holds stay instances), type → outlines (its own fills and strokes on paths of its whole outline, which Fill and Stroke expand), live shapes → paths, effects baked, blends → groups of their steps, repeats → groups of their instances, Intertwine groups → groups of their objects and of the parts drawn over the others (clip groups), envelopes → their distorted content, placed documents → editable copies of their art, as placing the file without link gives, its symbols, patterns, swatches and images joining the document), fill?: true (gradient fills → `gradient` art, pattern fills → their tiles in a clip group shaped like the object), stroke?: true (strokes → filled outlines, the stroked paths that baking effects leaves included), gradient?: \"objects\" (default: `steps` solid strips, concentric ellipses for radial gradients, wedges around the center for conic ones, nested squares for diamond ones) | \"mesh\" (a gradient mesh); both in a clip group shaped like the object (freeform gradients always become a mesh shaped like it), steps?: 1..1000 (255; a gradient that repeats or reflects gets the same whole number of them in each run, at least one, so a run starts on an object's edge; one that needs more than 256 runs across the box stays a gradient)} one undo step; a dimension whose art an option changes becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines and label stay as they are, and if the new art no longer fits its link it stays where it was, no longer linked → {ids}",
+            "{object?: true (symbol instances without effects (their fills' and strokes' included) and not in perspective → their art, as Break Link to Symbol places it (the instances that art holds stay instances), type → outlines (its own fills and strokes on paths of its whole outline, which Fill and Stroke expand), live shapes → paths, effects baked, blends → groups of their steps, including blends inside generated steps (too many generated objects fail the entire Expand), repeats → groups of their instances, Intertwine groups → groups of their objects and of the parts drawn over the others (clip groups), gradient meshes → groups of flat-colored pieces in their place (as object.mesh.expand), envelopes → their distorted content, placed documents → editable copies of their art, as placing the file without link gives, its symbols, patterns, swatches and images joining the document), fill?: true (gradient fills → `gradient` art, pattern fills → their tiles in a clip group shaped like the object), stroke?: true (strokes → filled outlines, the stroked paths that baking effects leaves included), gradient?: \"objects\" (default: `steps` solid strips, concentric ellipses for radial gradients, wedges around the center for conic ones, nested squares for diamond ones) | \"mesh\" (a gradient mesh); both in a clip group shaped like the object (freeform gradients always become a mesh shaped like it), steps?: 1..1000 (255; a gradient that repeats or reflects gets the same whole number of them in each run, at least one, so a run starts on an object's edge; one that needs more than 256 runs across the box stays a gradient)} one undo step; a dimension whose art an option changes becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines and label stay as they are, and if the new art no longer fits its link it stays where it was, no longer linked → {ids}",
             has_selection,
             expand
         ),
@@ -158,6 +159,8 @@ struct Expandable {
     repeats: bool,
     /// Intertwine groups (Object expands them into groups of what they draw).
     intertwines: bool,
+    /// Gradient meshes (Object expands them into groups of flat-colored pieces).
+    meshes: bool,
     /// Symbol instances (Object expands them into their art, as Break Link to Symbol does).
     symbols: bool,
     /// Fill, stroke and gradient that only the art of those symbol instances holds: Fill and Stroke
@@ -207,6 +210,7 @@ impl Expandable {
             e.placed |= matches!(c.kind, NodeKind::PlacedDocument(_));
             e.repeats |= matches!(c.kind, NodeKind::Repeat(_));
             e.intertwines |= matches!(c.kind, NodeKind::Intertwine { .. });
+            e.meshes |= matches!(c.kind, NodeKind::Mesh(_));
             // Type's outlines take its characters' stroke and fill, and a path of its whole outline
             // takes the type object's own fills and strokes (see `type.createOutlines`).
             // Any stroke Outline Stroke outlines, not only the topmost one.
@@ -243,7 +247,16 @@ impl Expandable {
     }
 
     fn object(&self) -> bool {
-        self.text || self.live || self.effects || self.envelope || self.blends || self.placed || self.repeats || self.intertwines || self.symbols
+        self.text
+            || self.live
+            || self.effects
+            || self.envelope
+            || self.blends
+            || self.placed
+            || self.repeats
+            || self.intertwines
+            || self.meshes
+            || self.symbols
     }
 }
 
@@ -367,10 +380,24 @@ fn pattern_fill<'a, 'd>(d: &'d Document, i: &'a AppearanceItem) -> Option<(&'a F
 }
 
 fn expand(s: &mut Session, p: &Value) -> Result<Value> {
+    // Inside an interaction the stages record no undo steps, so a failed Expand puts back the
+    // document and selection it started from while that interaction is still open.
+    let checkpoint = s.active().filter(|st| st.interaction.is_some()).map(|st| (st.uid, st.doc.clone(), st.selection.clone()));
     let scope = s.begin_undo_scope();
     let result = expand_steps(s, p);
     if let Some(scope) = scope {
         s.end_undo_scope(scope, result.is_err());
+    }
+    if result.is_err()
+        && let Some((uid, doc, selection)) = checkpoint
+        && let Some(st) = s.document_mut(uid)
+        && st.interaction.is_some()
+        && !Arc::ptr_eq(&st.doc, &doc)
+    {
+        st.doc = doc;
+        st.selection = selection;
+        st.revision += 1;
+        super::globaledit::follow_history(st);
     }
     result
 }
@@ -431,10 +458,10 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
         let roots = selected_roots(s)?;
         s.edit("Expand", |d, _| super::intertwine::expand_intertwines(d, &roots).map(|_| ()))?;
     }
-    // Blends first: what their steps hold (type, effects, strokes, gradients) expands below.
+    // Blends first, including blends in generated steps. Other art in their steps expands below.
     if object && e.blends {
         let roots = selected_roots(s)?;
-        s.edit("Expand", |d, _| super::live::expand_blends(d, &roots).map(|_| ()))?;
+        s.edit("Expand", |d, _| super::live::expand_blends(d, &roots))?;
     }
     // Repeats too: their instances are copies of art that expands below.
     if object && e.repeats {
@@ -475,6 +502,19 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
             Ok(())
         })?;
     }
+    // Gradient meshes, those in the art the steps above made included. The meshes Fill's Gradient
+    // Mesh choice makes below stay meshes. More pieces than `mesh_budget` allows fail Expand as a
+    // whole, so the artwork stays as it was.
+    let mut expanded_meshes = false;
+    if object {
+        let meshes = super::live::meshes_under(&s.doc()?.doc, &selected_roots(s)?);
+        if !meshes.is_empty() {
+            expanded_meshes = s.edit("Expand", |d, _| {
+                let limit = super::live::mesh_budget(d);
+                super::live::expand_meshes(d, &meshes, limit).map(|count| count != 0)
+            })?;
+        }
+    }
     if object && e.text {
         let _ = run_raw(s, "type.createOutlines", &json!({}));
     }
@@ -482,6 +522,16 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
         let _ = run_raw(s, "object.path.outlineStroke", &json!({}));
     }
     if fill {
+        let doc = &s.doc()?.doc;
+        let mut contour = false;
+        for root in selected_roots(s)?.iter().filter_map(|id| doc.node(*id)) {
+            root.walk(&mut |n| {
+                contour |= n.appearance.items.iter().any(|i| matches!(gradient_fill(i), Some((_, g)) if g.contour().is_some()));
+            });
+        }
+        if contour {
+            return Err(bad(C, "Contour gradients cannot be expanded to vector objects or gradient meshes. Use Rasterize to bake their appearance."));
+        }
         let _ = expand_gradient_fills(s, to);
         let _ = expand_pattern_fills(s);
     }
@@ -507,6 +557,9 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
         if !kept.is_empty() && s.doc()?.doc.layers == before.layers {
             return Err(EngineError::Other(NOTHING_TO_EXPAND.into()));
         }
+    }
+    if expanded_meshes {
+        super::live::check_mesh_document_budget(&s.doc()?.doc)?;
     }
     squash(s, from, "Expand");
     Ok(json!({ "ids": s.doc()?.selection.objects.iter().map(|i| i.0).collect::<Vec<_>>() }))
@@ -622,10 +675,11 @@ fn gradient_art(d: &mut Document, l: &Node, path: &PathData, bounds: Rect, f: &F
         let (g, runs) = padded_on(g, bounds)?;
         let g = &*g;
         let frame = Frame::new(g, bounds);
+        let mixed = as_drawn(&g.gradient, d);
         match to {
-            GradientTo::Mesh => vec![Node::new(d.alloc_id(), NodeKind::Mesh(frame.mesh(&g.gradient)))],
+            GradientTo::Mesh => vec![Node::new(d.alloc_id(), NodeKind::Mesh(frame.mesh(&mixed)))],
             GradientTo::Objects(n) => frame
-                .pieces(&g.gradient, n as usize, runs)
+                .pieces(&mixed, n as usize, runs)
                 .into_iter()
                 .map(|(shape, (color, opacity))| {
                     let fill = FillLayer { opacity, overprint: f.overprint, ..FillLayer::new(Paint::solid(color)) };
@@ -751,6 +805,7 @@ fn with_path(l: &Node, path: PathData) -> Node {
         NodeKind::Compound { rule, .. } => NodeKind::Path { path, rule: *rule, live: None, clipping: false, guide: false },
         k => k.clone(),
     };
+    m.set_clipping_path(l.is_clipping_path());
     m
 }
 
@@ -847,14 +902,23 @@ const PATTERN_LEVELS: u32 = 3;
 /// Whether a layer of `d` holds a pattern fill that [`expand_transparent_image_patterns`] would
 /// expand with `see_through` and `colorize` ([`holds_transparent_image_patterns`]).
 pub(crate) fn has_transparent_image_patterns(d: &Document, see_through: &BTreeSet<String>, colorize: &dyn Fn(&Document, &Node) -> bool) -> bool {
-    d.layers.iter().any(|l| holds_transparent_image_patterns(d, l, see_through, colorize, PATTERN_LEVELS))
+    d.layers.iter().any(|l| holds_transparent_image_patterns(d, l, see_through, colorize))
 }
 
 /// Whether `n`, art of `d`, is or holds a shown path or compound path (in groups, blends,
 /// envelopes, repeats and Intertwine groups) with a pattern fill that
-/// [`transparent_pattern_fill`] counts with `levels`. Guides, clipping paths and template layers
-/// don't count.
-fn holds_transparent_image_patterns(
+/// [`transparent_pattern_fill`] counts. Guides, clipping paths and template layers don't count.
+pub(crate) fn holds_transparent_image_patterns(
+    d: &Document,
+    n: &Node,
+    see_through: &BTreeSet<String>,
+    colorize: &dyn Fn(&Document, &Node) -> bool,
+) -> bool {
+    holds_transparent_image_patterns_within(d, n, see_through, colorize, PATTERN_LEVELS)
+}
+
+/// [`holds_transparent_image_patterns`] counting the patterns in tile art down to `levels`.
+fn holds_transparent_image_patterns_within(
     d: &Document,
     n: &Node,
     see_through: &BTreeSet<String>,
@@ -869,7 +933,7 @@ fn holds_transparent_image_patterns(
         NodeKind::Path { .. } | NodeKind::Compound { .. } => {
             n.appearance.items.iter().any(|i| transparent_pattern_fill(d, n, i, see_through, colorize, levels))
         }
-        _ => n.children().is_some_and(|ch| ch.iter().any(|c| holds_transparent_image_patterns(d, c, see_through, colorize, levels))),
+        _ => n.children().is_some_and(|ch| ch.iter().any(|c| holds_transparent_image_patterns_within(d, c, see_through, colorize, levels))),
     }
 }
 
@@ -879,7 +943,7 @@ fn drawn(n: &Node) -> bool {
 }
 
 /// Expand the shown blends, envelopes, repeats and Intertwine groups under `root` that hold a
-/// pattern fill [`holds_transparent_image_patterns`] counts with `levels` into the art the exporters write for
+/// pattern fill [`holds_transparent_image_patterns_within`] counts with `levels` into the art the exporters write for
 /// them ([`expand_live_deep`](vectorcraft_render::effects::expand_live_deep), under one budget for
 /// everything nested in each), so the shapes they draw are leaves. The objects that art holds count
 /// in `made`, and an object whose art would take `made` past `budget` stays live. Returns how many
@@ -906,7 +970,7 @@ fn expand_live_with_transparent_image_patterns(
         }
         match &n.kind {
             NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {
-                if holds_transparent_image_patterns(d, n, see_through, colorize, levels) {
+                if holds_transparent_image_patterns_within(d, n, see_through, colorize, levels) {
                     out.push(n.id);
                 }
             }
@@ -951,7 +1015,7 @@ fn expand_live_with_transparent_image_patterns(
     Ok(count)
 }
 
-/// Whether `i`, an item of leaf `l`, is a pattern fill whose tile art holds a transparent image
+/// Whether `i`, an item of leaf `l`, is a pattern fill whose tile art holds transparency
 /// ([`transparent_image`], through pattern fills in that art down to `levels` patterns),
 /// counting the fill's and the shape's opacity and blending mode.
 fn transparent_pattern_fill(
@@ -966,7 +1030,7 @@ fn transparent_pattern_fill(
     pattern_fill_holds_transparent_image(d, i, see_through, colorize, shape, levels)
 }
 
-/// Whether `i` is a pattern fill whose tile art holds a transparent image ([`transparent_image`]),
+/// Whether `i` is a pattern fill whose tile art holds transparency ([`transparent_image`]),
 /// down to `levels` patterns, counting the fill's opacity and blending mode, or anything when `on`.
 fn pattern_fill_holds_transparent_image(
     d: &Document,
@@ -989,10 +1053,9 @@ fn blended(n: &Node) -> bool {
     n.opacity < 1.0 || n.blend != BlendMode::Normal
 }
 
-/// Whether `n` (art of `d`) is or holds an image with see-through pixels (key in `keys`, a
-/// color-masked image's masked pixels counted as its own), a colorize paint that `colorize` counts, opacity or a blending mode of its own or of a group in
-/// `n`, or anywhere when `on`, also in the tile art of the pattern fills of the paths in `n`, down
-/// to `levels` patterns. Hidden art doesn't count.
+/// Whether visible tile art `n` needs flattening: image pixel alpha or colorization, transparent
+/// painted shapes, or pattern fills containing such art down to `levels` patterns. `on` carries
+/// object and group opacity and blending into the art they contain. Hidden art doesn't count.
 fn transparent_image(d: &Document, n: &Node, keys: &BTreeSet<String>, colorize: &dyn Fn(&Document, &Node) -> bool, on: bool, levels: u32) -> bool {
     if !n.visible {
         return false;
@@ -1003,8 +1066,10 @@ fn transparent_image(d: &Document, n: &Node, keys: &BTreeSet<String>, colorize: 
             on || keys.contains(&im.key) || keys.contains(&d.shown_image(n, im).key) || (n.extras().colorize.is_some() && colorize(d, n))
         }
         NodeKind::Path { .. } | NodeKind::Compound { .. } => {
-            n.appearance.items.iter().any(|i| pattern_fill_holds_transparent_image(d, i, keys, colorize, on, levels))
+            (n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none()) && (on || n.shows_transparency_with(&|c| colorize(d, c))))
+                || n.appearance.items.iter().any(|i| pattern_fill_holds_transparent_image(d, i, keys, colorize, on, levels))
         }
+        NodeKind::Mesh(mesh) => on || mesh.points.iter().any(|p| p.opacity < 1.0),
         _ => n.children().is_some_and(|ch| ch.iter().any(|c| transparent_image(d, c, keys, colorize, on, levels))),
     }
 }
@@ -1381,34 +1446,47 @@ fn tile_art(d: &mut Document, l: &Node, f: &FillLayer, tiles: &[Node]) -> Option
     Some(art)
 }
 
-/// The colour and opacity gradient fill `g` paints at a document point of an object whose box is
-/// `bounds`, as the canvas draws it (the end colours continue past the ends). Colours stay in the
-/// color model their stops share; display RGB where models differ. Freeform points mix in the
-/// model they share ([`vectorcraft_color::Freeform::model_field`]); where their models differ, the
-/// RGB color they mix to is stored as the document `doc` stores it, the way `paint.setFill` stores
-/// an RGB color ([`super::paint::stored_color`]). In a CMYK document those points mix in display
-/// RGB through the document's own profiles, and the mixed color is taken into the document's RGB
-/// space before it is stored.
+/// The color and opacity gradient fill `g` paints at a document point of an object whose box is
+/// `bounds`, with the end colors continuing past the ends. In an RGB document, stops keep their
+/// shared color model, or mix in display RGB when their models differ. In a CMYK document,
+/// expanded stops (including generated midpoint colors) that are not all CMYK or all gray, or
+/// that a method other than Classic mixes, separate through the document's own profiles and mix
+/// as inks ([`as_drawn`]). Freeform points mix in their shared model in either document mode
+/// ([`vectorcraft_color::Freeform::model_field`]). When their models differ, a CMYK document
+/// separates the points through its own profiles and mixes the inks; an RGB document mixes them
+/// in display RGB.
 pub(crate) fn gradient_sampler<'a>(g: &'a GradientPaint, bounds: Rect, doc: &Document) -> Box<dyn Fn(Point) -> (Color, f32) + 'a> {
     if g.gradient.kind == GradientKind::Freeform {
         let b = bounds.abs();
-        let (freeform, scale) = (g.freeform_on(b), spread_scale(b));
+        let (mut freeform, scale) = (g.freeform_on(b), spread_scale(b));
         if freeform.shared_model().is_none()
             && let Some(to) = super::paint::StoreIn::document(doc)
         {
-            let cms = to.cms().clone();
-            let mixed = freeform.field_with(scale, &|c| cms.display_rgb(c));
-            return Box::new(move |p| {
-                let (srgb, a) = mixed.sample(p);
-                let [r, g, b] = cms.srgb_to_rgb(srgb);
-                (super::paint::stored_color(Some(&to), Color::rgb(r, g, b)), a)
-            });
+            let (cms, intent) = (to.cms(), to.cms().settings().intent);
+            for p in &mut freeform.to_mut().points {
+                let [c, m, y, k] = cms.to_cmyk(&p.color, intent);
+                p.color = Color::cmyk(c, m, y, k);
+            }
         }
         let field = freeform.model_field(scale);
         return Box::new(move |p| field.sample(p));
     }
-    let (geom, spread) = (g.resolve(bounds), g.gradient.spreader());
-    Box::new(move |p| g.gradient.sample_keep_model(spread(geom.param_at(g.gradient.kind, p)) as f32))
+    let (geom, spread, kind) = (g.resolve(bounds), g.gradient.spreader(), g.gradient.kind);
+    let mixed = as_drawn(&g.gradient, doc);
+    Box::new(move |p| mixed.sample_keep_model(spread(geom.param_at(kind, p)) as f32))
+}
+
+/// Gradient `g` as the canvas mixes its colors in document `d`: in a CMYK document, its stops
+/// separated through the document's own profiles and mixed as inks where they would not already
+/// mix that way ([`vectorcraft_color::Gradient::in_inks`]); otherwise `g` as it is.
+fn as_drawn<'g>(g: &'g Gradient, d: &Document) -> std::borrow::Cow<'g, Gradient> {
+    use std::borrow::Cow;
+    if g.mixes_as_inks() {
+        return Cow::Borrowed(g);
+    }
+    let Some(to) = super::paint::StoreIn::document(d) else { return Cow::Borrowed(g) };
+    let (cms, intent) = (to.cms(), to.cms().settings().intent);
+    g.in_inks(|c| cms.to_cmyk(c, intent)).map_or(Cow::Borrowed(g), Cow::Owned)
 }
 
 /// For stops repeated by [`padded_on`]: where along the vector (0 to 1) their first run starts and

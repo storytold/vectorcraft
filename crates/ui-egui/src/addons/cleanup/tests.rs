@@ -3,6 +3,7 @@ use vectorcraft_engine::Session;
 
 use super::{check, current, fix};
 use crate::VectorcraftApp;
+use crate::i18n::LangExt;
 use crate::tests::panel_harness::Panel;
 
 /// An app with a rectangle and a stray point (a path of one anchor), nothing selected.
@@ -95,4 +96,25 @@ fn dismissing_the_keyboard_menu_returns_focus_to_the_finding() {
     panel.frame();
     assert!(panel.focused("Stray Points"));
     assert!(!panel.shows("Show Affected Artwork"));
+}
+
+/// In German at a docked panel's width, the buttons of the Text section's rows and Show, Fix Selected and Fix All show
+/// their whole labels: each row continues on a new line instead of cutting them. It runs in a process of its own
+/// ([`crate::testing::in_own_process`]): the interface language is the whole process's.
+#[test]
+fn the_button_rows_show_their_whole_german_labels() {
+    if !crate::testing::in_own_process("addons::cleanup::tests::the_button_rows_show_their_whole_german_labels") {
+        return;
+    }
+    let de = crate::i18n::Lang::from_code("de").expect("de registered");
+    crate::i18n::set_current(de);
+    let mut app = app();
+    check(&mut app, None);
+    let panel = Panel::new(app, super::show);
+    let mut labels: Vec<&str> = ["Left", "Center", "Right", "Split at Cursor", "Reset Transform", "Show", "Fix Selected", "Fix All"]
+        .into_iter()
+        .map(|s| crate::i18n::tr(de, s))
+        .collect();
+    labels.extend(["Lines", "Words", "Glyphs"].into_iter().map(|s| crate::i18n::tr_ctx(de, "breakText", s)));
+    panel.assert_whole(&labels, crate::tests::panel_harness::ROOM.x);
 }

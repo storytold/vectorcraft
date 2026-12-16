@@ -16,6 +16,7 @@ use vectorcraft_render::encode::quantize::{Dither, PaletteOptions, Reduction};
 use vectorcraft_render::encode::tiff::{ByteOrder, TiffOptions};
 use vectorcraft_render::encode::{RasterExportOptions, RasterFormat, bmp, psd, tga};
 
+use super::super::links::LinkBase;
 use super::super::{EngineError, Result, bad, color_value, parse_range};
 use super::Format;
 use super::imagemap::{self, MapKind};
@@ -1051,8 +1052,12 @@ pub fn encode_with_warnings(doc: &Document, format: &str, p: &Value) -> Result<(
 
 /// Like [`encode_with_warnings`], with each note's kind ([`Encoded::kinded_notes`]).
 pub fn encode_with_notes(doc: &Document, format: &str, p: &Value) -> Result<(Vec<u8>, Vec<Note>)> {
+    encode_with_notes_and_base(doc, format, p, LinkBase::default())
+}
+
+pub(crate) fn encode_with_notes_and_base(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) -> Result<(Vec<u8>, Vec<Note>)> {
     let f = super::writable(C, Some(format), None)?;
-    let enc = encode_all(doc, f.id, p)?;
+    let enc = encode_all_with_base(doc, f.id, p, base)?;
     // The error for a version 7 .ai of several artboards names the legacy .ai.
     let legacy = f.id == "ai" && super::legacy_ai::wanted(C, f, p)?;
     enc.single(&if legacy { super::legacy_ai::named(f) } else { *f })
@@ -1060,29 +1065,34 @@ pub fn encode_with_notes(doc: &Document, format: &str, p: &Value) -> Result<(Vec
 
 /// [`encode`], with every file the export writes.
 pub fn encode_all(doc: &Document, format: &str, p: &Value) -> Result<Encoded> {
+    encode_all_with_base(doc, format, p, LinkBase::default())
+}
+
+pub(super) fn encode_all_with_base(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) -> Result<Encoded> {
     let format = super::writable(C, Some(format), None)?.id;
     // Formats with editing data prepare their drawn output separately from their original
     // document. Other formats only need the placed files' art.
     if !matches!(format, "vectorcraft" | "template" | "ai" | "pdf" | "eps" | "svg" | "svgz") {
         let (full, warnings) = crate::cmd::place::document::full_documents(doc);
+        let _reads = full.use_prepared_placed_reads();
         if !warnings.is_empty() {
-            let mut enc = encode_all_of(&full, format, p)?;
+            let mut enc = encode_all_of(&full, format, p, base)?;
             enc.warnings.extend(warnings);
             return Ok(enc);
         }
-        return encode_all_of(&full, format, p);
+        return encode_all_of(&full, format, p, base);
     }
-    encode_all_of(doc, format, p)
+    encode_all_of(doc, format, p, base)
 }
 
 /// [`encode_all`] of `doc` as it is.
-fn encode_all_of(doc: &Document, format: &str, p: &Value) -> Result<Encoded> {
+fn encode_all_of(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) -> Result<Encoded> {
     let f = super::writable(C, Some(format), None)?;
     if let Some(plugin) = vectorcraft_plugins::export::by_format(f.id) {
         return plugin_file(doc, &plugin, f, p);
     }
     let failed = vectorcraft_render::decode_failures();
-    let mut enc = encode_files(doc, f, p)?;
+    let mut enc = encode_files(doc, f, p, base)?;
     // Baking, flattening and drawing stop early when cancelled and leave a truncated result.
     vectorcraft_doc::cancel::check()?;
     // An image the renderer couldn't decode draws nothing: say so rather than write a picture
@@ -1108,6 +1118,9 @@ fn encode_all_of(doc: &Document, format: &str, p: &Value) -> Result<Encoded> {
 /// ([`super::access::with_readable_settings_folder`]), and `p`'s `params`, for the file `p`'s `path`
 /// names (else one named after the document) with that path's extension when the plug-in lists it,
 /// else its first. Its warnings come back with the file, as losses (the plug-in gives them no kind).
+/// A document too large to hand over with its parameters is refused before the plug-in runs
+/// ([`vectorcraft_plugins::export::TOO_LARGE`], [`too_large`]); an export
+/// a limit stops names the plug-in and the limit, with its size for this export ([`stopped`]).
 fn plugin_file(doc: &Document, plugin: &vectorcraft_plugins::Plugin, f: &Format, p: &Value) -> Result<Encoded> {
     use vectorcraft_plugins::{Error, export};
     let doc = doc.without_edit_modes();
@@ -1119,9 +1132,12 @@ fn plugin_file(doc: &Document, plugin: &vectorcraft_plugins::Plugin, f: &Format,
     let name = super::file_stem(path.unwrap_or(&super::default_name(doc, extension)));
     let params = p.get("params").cloned().unwrap_or(Value::Null);
     let target = export::Target { extension, name: &name };
-    let out = export::run(plugin, vectorcraft_format::json_part(&file), &params, target).map_err(|e| match e {
+    let input = vectorcraft_format::json_part(&file);
+    let out = export::run(plugin, input, &params, target).map_err(|e| match e {
         Error::Cancelled => EngineError::Cancelled,
         Error::Params(why) => bad(C, why),
+        Error::Limit(what) if what == export::TOO_LARGE => too_large(plugin),
+        Error::Limit(what) => stopped(plugin, &what, input.len()),
         e => EngineError::Other(e.to_string()),
     })?;
     // The plug-in's output, so reported as its other output errors are.
@@ -1130,8 +1146,65 @@ fn plugin_file(doc: &Document, plugin: &vectorcraft_plugins::Plugin, f: &Format,
     Ok(Encoded { warnings: out.warnings, ..Encoded::one(bytes) })
 }
 
+/// The error of an export by `plugin` of `input_bytes` of document that the limit `what` stopped
+/// ([`vectorcraft_plugins::Error::Limit`]): the plug-in by its name, the limit, and for the
+/// instruction and time budgets what this export had of them. Nothing is written then. The
+/// instructions are those `vc_run` gets ([`vectorcraft_plugins::Limits::run_fuel`]), "up to" them
+/// because a `vc_alloc` call that runs out first had the base alone.
+fn stopped(plugin: &vectorcraft_plugins::Plugin, what: &str, input_bytes: usize) -> EngineError {
+    use vectorcraft_plugins::{INSTRUCTION_BUDGET, TIME_BUDGET, export};
+    let name = exporter_name(plugin);
+    let limits = export::limits(plugin);
+    match what {
+        INSTRUCTION_BUDGET => EngineError::Other(format!(
+            "the exporter “{name}” stopped at its instruction budget (up to {} instructions for this export): no file was written",
+            limits.run_fuel(input_bytes)
+        )),
+        TIME_BUDGET => EngineError::Other(format!(
+            "the exporter “{name}” stopped at its time budget ({} s for this export): no file was written",
+            seconds(limits.wall_time_ms)
+        )),
+        _ => EngineError::Other(format!("the exporter “{name}” stopped at its {what}: no file was written")),
+    }
+}
+
+/// The error of an export by `plugin` of a document that, with its parameters, is larger than it
+/// takes ([`vectorcraft_plugins::export::TOO_LARGE`]), which it is not handed. Nothing is written then.
+fn too_large(plugin: &vectorcraft_plugins::Plugin) -> EngineError {
+    let name = exporter_name(plugin);
+    EngineError::Other(format!("the document is too large for the exporter “{name}”: no file was written"))
+}
+
+/// Exporter `plugin`'s name as errors show it.
+fn exporter_name(plugin: &vectorcraft_plugins::Plugin) -> String {
+    use vectorcraft_plugins::permissions;
+    permissions::display_text(&plugin.manifest().name, permissions::MAX_SHOWN_NAME)
+}
+
+/// `ms` milliseconds as exact seconds, without trailing zeros: 300,000 reads `300`, 1,500 reads `1.5`.
+fn seconds(ms: u64) -> String {
+    let (whole, rest) = (ms / 1000, ms % 1000);
+    if rest == 0 {
+        return whole.to_string();
+    }
+    let rest = format!("{rest:03}");
+    format!("{whole}.{}", rest.trim_end_matches('0'))
+}
+
+#[cfg(test)]
+mod seconds_tests {
+    /// Milliseconds read as exact seconds: whole ones without a point, the rest without trailing
+    /// zeros, under one second with a leading zero.
+    #[test]
+    fn milliseconds_read_as_exact_seconds() {
+        for (ms, read) in [(1_500, "1.5"), (300_000, "300"), (500, "0.5"), (1_001, "1.001")] {
+            assert_eq!(super::seconds(ms), read, "{ms} ms");
+        }
+    }
+}
+
 /// [`encode_all`] without the font substitution warning.
-fn encode_files(doc: &Document, f: &Format, p: &Value) -> Result<Encoded> {
+fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Result<Encoded> {
     let doc = &*doc.without_edit_modes();
     let n = doc.artboards.len();
     // SVG reads its own `useArtboards` (an SVG option).
@@ -1144,7 +1217,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value) -> Result<Encoded> {
             o.remove("rect");
             o.remove("useArtboards");
         }
-        return encode_files(&single_artboard(doc, rect, "Rect"), f, &q);
+        return encode_files(&single_artboard(doc, rect, "Rect"), f, &q, base);
     }
     // A PDF of the art's bounds carries no editing data (it would replace the artboards).
     if use_artboards == Some(false)
@@ -1164,7 +1237,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value) -> Result<Encoded> {
     if use_artboards == Some(false)
         && let Some((art, q)) = art_page(C, doc, p, left_out)?
     {
-        return encode_files(&art, f, &q);
+        return encode_files(&art, f, &q, base);
     }
     let bytes = match f.id {
         "vectorcraft" => super::native::encode(C, f, doc, p)?,
@@ -1175,7 +1248,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value) -> Result<Encoded> {
             super::native::encode(C, f, &d, p)?
         }
         "txt" => super::text::encode(doc, p)?,
-        "svg" | "svgz" => return super::svg::encode(doc, p, f.id == "svgz").map_err(|e| bad(C, e)),
+        "svg" | "svgz" => return super::svg::encode(doc, p, f.id == "svgz", base).map_err(|e| bad(C, e)),
         "dxf" | "dwg" => return super::dxf::encode(doc, p, use_artboards, f.id == "dwg"),
         // EPS reads its own `useArtboards` (the art's bounds unless asked).
         "eps" => return super::eps::encode(doc, p),

@@ -8,7 +8,12 @@ use super::edit::selected_roots;
 use super::object::group_nodes;
 use super::{Affine, CommandSpec, NodeId, Result, Session, bad, check_numbers, check_switches, cmd, has_selection, switch_or};
 use crate::EngineError;
-use vectorcraft_doc::{Node, Scaling};
+use std::sync::Arc;
+use vectorcraft_color::Paint;
+use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, ObjectAttributes, Scaling, StrokeLayer};
+use vectorcraft_render::effects;
+
+mod contour;
 
 const CMD: &str = "object.stepAndRepeat";
 const MAX_CELLS: usize = 10_000;
@@ -32,7 +37,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Step and Repeat…",
         ["Object", "Transform"],
         None,
-        "{rows?: n (default 1), columns?: n (default 1), fill?: bool (rows and columns are as many as fit the sheet, ignoring `rows` and `columns`; the first copy goes to the sheet's top-left corner plus `margin`), sheet?: {x, y, width, height} (pt; default the artboard that holds the selection's center, else the first), margin?: pt (fill only, default 0, not negative), gap?: pt (between neighbors, both axes), gapX?: pt, gapY?: pt (default `gap`, default 0; measured between the bounds of `cutId`, else of the selection, not between centers; a negative gap overlaps neighbors and must be smaller than the width or height it is between), cutId?: id (a selected object whose geometric bounds measure the spacing and the 180° turn; default the selection), rotate?: \"none\"|\"columns\"|\"rows\" (turn every other column or row by 180° about its cell's center, the same clockwise or counter-clockwise; default none), patterns?: bool} copy the selection into a grid of cells, left to right and top to bottom, the first cell being the selection itself (moved to the sheet's corner with fill); when the selection holds a pixel-aligned object, every cell moves by whole points (the pitch is rounded up, with fill the first cell's place is rounded toward the sheet's inside and only cells that still fit are counted, and a turned cell turns about a center up to half a point right of and below its own, with extra pitch only between alternating columns or rows and fill reserving the turn offset on both axes only where turned cells fit), so the copies stay on the pixel grid and the objects in each copy keep their places against each other; otherwise gaps are exact; a selection of several objects is grouped first, so that a cut contour stays with its artwork in every copy; a grid of more than 10,000 cells, or one whose new copies (every cell but the first) would hold more than 250,000 objects in all (the art of opacity masks and the group of a multi-object selection counted), is refused; one undo step; a single cell that neither moves nor groups the artwork and leaves the selection unchanged adds no undo step; the copies are selected → {ids: [id…], rows, columns, count}",
+        "{rows?: n (default 1), columns?: n (default 1), fill?: bool (rows and columns are as many as fit the sheet, ignoring `rows` and `columns`; the first copy goes to the sheet's top-left corner plus `margin`), sheet?: {x, y, width, height} (pt; default the artboard that holds the selection's center, else the first), margin?: pt (fill only, default 0, not negative), gap?: pt (between neighbors, both axes), gapX?: pt, gapY?: pt (default `gap`, default 0; measured between the bounds of `cutId`, else of the selection, not between centers; a negative gap overlaps neighbors and must be smaller than the width or height it is between), cutId?: id (a selected object whose geometric bounds measure the spacing and the 180° turn; default the selection), cutLayer?: string (with cutId: move the original editable path or compound path and its copies to a unique, visible, unlocked top-level layer, creating it if needed; clipped or masked containers, live artwork containers and active container effects that change geometry are refused; extraction also refuses to remove an emptied group with an export asset, variable binding, saved selection membership, object slice, or custom metadata), cutStroke?: {color: hex or color object, or swatch: name, tint?: percent} (with cutLayer: recolor the top visible stroke that paints, or add a 1 pt stroke), spacing?: bounds|contour (bounds by default; contour measures nonnegative gaps between the actual sides of one closed cutId or one selected path, to 0.001 pt on curves; a contour that needs more than 2,000 edges is refused; artwork and bleed do not affect pitch, and a cut contour inside an envelope must be expanded first), rotate?: \"none\"|\"columns\"|\"rows\" (turn every other column or row by 180° about its cell's center, the same clockwise or counter-clockwise; default none), patterns?: bool} copy the selection into a grid of cells, left to right and top to bottom, the first cell being the selection itself (moved to the sheet's corner with fill); when the selection holds a pixel-aligned object, every cell moves by whole points (the pitch is rounded up, with fill the first cell's place is rounded toward the sheet's inside and only cells that still fit are counted, and a turned cell turns about a center up to half a point right of and below its own, with extra pitch only between alternating columns or rows and fill reserving the turn offset on both axes only where turned cells fit), so the copies stay on the pixel grid and the objects in each copy keep their places against each other; otherwise gaps are exact; when a cell has several artwork roots they are grouped before copying; a cut contour stays with its artwork in each copy unless cutLayer is given; a grid of more than 10,000 cells, or one whose new copies (every cell but the first) would hold more than 250,000 objects in all (including any separate cut, the art of opacity masks, and a group wrapping multiple remaining artwork roots), is refused; one undo step; without cutLayer, a single cell that neither moves nor groups the artwork and leaves the selection unchanged adds no undo step; the artwork and cut copies are selected → {ids: [id…] (one per cell, the artwork when there is any, otherwise the cuts), cutIds?: [id…] (on cutLayer), rows, columns, count}",
         has_selection,
         step_and_repeat
     )]
@@ -112,6 +117,156 @@ fn sheet_param(p: &Value) -> Result<Option<Rect>> {
     Ok(Some(Rect::new(x, y, x + w, y + h)))
 }
 
+struct CutOutput<'a> {
+    cut: NodeId,
+    name: &'a str,
+    layer: Option<NodeId>,
+    stroke: Option<Paint>,
+}
+
+fn simple_cut_container(node: &Node) -> bool {
+    let extra = node.extras();
+    matches!(node.kind, NodeKind::Layer { template: false, clip: false, .. } | NodeKind::Group { clip: false, .. })
+        && extra.shaper.is_none()
+        && extra.objects_on_path.is_none()
+        && extra.generated.is_none()
+        && extra.graph.is_none()
+        && extra.dimension.is_none()
+        && extra.flare.is_none()
+        && extra.mask.is_none()
+}
+
+fn reshapes_cut_members(node: &Node) -> bool {
+    effects::has_pathfinder(node)
+        || effects::addons::halftone::has_halftone(node)
+        || node.appearance.effects.iter().any(|effect| effect.visible && (effects::is_geometry(&effect.id) || effects::is_three_d(&effect.id)))
+        || node.appearance.items.iter().any(|item| item.opacity() > 0.0 && effects::paints(item) && effects::has_geometry(item.effects()))
+}
+
+fn cut_destination(doc: &Document, name: &str) -> Result<Option<NodeId>> {
+    let mut matches = doc.layers.iter().filter(|layer| layer.name.as_deref() == Some(name));
+    let layer = matches.next();
+    if matches.next().is_some() {
+        return Err(bad(CMD, "more than one layer has the cut layer name"));
+    }
+    if let Some(layer) = layer {
+        if layer.locked || !layer.visible || !matches!(layer.kind, NodeKind::Layer { template: false, clip: false, .. }) {
+            return Err(bad(CMD, "the cut layer must be visible, unlocked and unclipped"));
+        }
+        if !simple_cut_container(layer) || reshapes_cut_members(layer) {
+            return Err(bad(CMD, "the destination layer must have no opacity mask, geometry-changing effects or live artwork"));
+        }
+    }
+    Ok(layer.map(|layer| layer.id))
+}
+
+impl<'a> CutOutput<'a> {
+    fn from_params(s: &Session, p: &'a Value, cut: Option<NodeId>) -> Result<Option<Self>> {
+        let layer = super::given(p, "cutLayer");
+        let stroke = super::given(p, "cutStroke");
+        let Some(layer) = layer else {
+            return if stroke.is_some() { Err(bad(CMD, "`cutStroke` needs a cut layer")) } else { Ok(None) };
+        };
+        let name = layer.as_str().map(str::trim).filter(|name| !name.is_empty()).ok_or_else(|| bad(CMD, "`cutLayer` needs a layer name"))?;
+        let doc = &s.doc()?.doc;
+        let cut = cut.ok_or_else(|| bad(CMD, "choose a cut path to put on the cut layer"))?;
+        let node = doc.node(cut).ok_or_else(|| bad(CMD, "the cut path no longer exists"))?;
+        if !matches!(node.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }) || node.is_clipping_path() || !doc.is_editable(cut) {
+            return Err(bad(CMD, "the cut path must be an editable path or compound path with no clipping mask"));
+        }
+        if doc
+            .ancestry(cut)
+            .into_iter()
+            .flatten()
+            .rev()
+            .skip(1)
+            .filter_map(|id| doc.node(id))
+            .any(|parent| !simple_cut_container(parent) || reshapes_cut_members(parent))
+        {
+            return Err(bad(CMD, "a cut path's source container must be unclipped and have no mask, geometry-changing effects or live artwork"));
+        }
+        let layer = cut_destination(doc, name)?;
+        let stroke = stroke
+            .map(|param| {
+                super::paint::paint_from(s, param)?
+                    .filter(|p| matches!(p, Paint::Solid { .. }))
+                    .ok_or_else(|| bad(CMD, "`cutStroke` needs a solid color or swatch"))
+            })
+            .transpose()?;
+        Ok(Some(Self { cut, name, layer, stroke }))
+    }
+
+    fn extract(&self, doc: &mut Document, roots: &mut Vec<NodeId>) -> Result<Arc<Node>> {
+        let mut ancestry = doc.ancestry(self.cut).ok_or(EngineError::NoNode(self.cut))?;
+        ancestry.pop();
+        let cut = doc.remove(self.cut)?;
+        // Prune the empty branch up to the selected artwork's root, keeping its enclosing containers.
+        if let Some(root) = ancestry.iter().position(|id| roots.contains(id)) {
+            for &id in ancestry[root..].iter().rev() {
+                let Some(group) = doc.node(id) else { break };
+                if group.children().is_none_or(|children| !children.is_empty()) {
+                    break;
+                }
+                // These references and settings belong to the group itself.
+                if doc.assets.iter().any(|asset| asset.nodes.contains(&id)) {
+                    return Err(bad(CMD, format!("moving the cut path would remove group {} from an export asset", id.0)));
+                }
+                if doc.variables.bindings.contains_key(&id) {
+                    return Err(bad(CMD, format!("moving the cut path would remove a variable binding from group {}", id.0)));
+                }
+                if doc.saved_selections.iter().any(|selection| selection.objects.contains(&id)) {
+                    return Err(bad(CMD, format!("moving the cut path would remove group {} from a saved selection", id.0)));
+                }
+                if group.extras().slice.is_some() {
+                    return Err(bad(CMD, format!("moving the cut path would remove the object slice on group {}", id.0)));
+                }
+                if group.name.is_some() || group.extras().attrs.as_deref().is_some_and(|attrs| *attrs != ObjectAttributes::default()) {
+                    return Err(bad(CMD, format!("moving the cut path would discard metadata on group {}", id.0)));
+                }
+                doc.remove(id)?;
+                roots.retain(|root| *root != id);
+            }
+        }
+        roots.retain(|id| *id != self.cut);
+        Ok(cut)
+    }
+
+    fn place(&self, doc: &mut Document, source: Arc<Node>, cells: &[Cell], place: impl Fn(&Cell) -> Affine, scaling: Scaling) -> Result<Vec<NodeId>> {
+        let mut cuts = Vec::with_capacity(cells.len());
+        for (i, cell) in cells.iter().enumerate() {
+            let mut cut = if i == 0 { (*source).clone() } else { doc.reid(&source) };
+            let position = place(cell);
+            if position != Affine::IDENTITY {
+                cut.transform(position, scaling);
+                super::object::keep_pixel_aligned(&mut cut, scaling);
+            }
+            if let Some(stroke) = &self.stroke {
+                if let Some(drawn) = cut.appearance.items.iter_mut().rev().find_map(|item| match item {
+                    AppearanceItem::Stroke(drawn) if drawn.visible && !drawn.paint.is_none() && drawn.width > 0.0 && drawn.opacity > 0.0 => {
+                        Some(drawn)
+                    }
+                    _ => None,
+                }) {
+                    drawn.paint = stroke.clone();
+                } else {
+                    cut.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(stroke.clone(), 1.0)));
+                    // An added centered stroke would snap an unstroked path onto half points and move it off the art.
+                    if cut.extras().pixel_aligned {
+                        cut.extras_mut().pixel_aligned = false;
+                    }
+                }
+            }
+            cuts.push(Arc::new(cut));
+        }
+        let ids = cuts.iter().map(|cut| cut.id).collect();
+        let layer = self.layer.unwrap_or_else(|| doc.add_layer(Some(self.name)));
+        let children = doc.children_mut(Some(layer))?;
+        let at = Node::guide_run_start(children);
+        children.splice(at..at, cuts);
+        Ok(ids)
+    }
+}
+
 fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
     check_numbers(p, &["gap", "gapX", "gapY", "margin"], CMD)?;
     check_switches(p, &["patterns"], CMD)?;
@@ -136,7 +291,7 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let (rows, cols) = if fill { (1, 1) } else { (count_param(p, "rows")?, count_param(p, "columns")?) };
     let sheet = sheet_param(p)?;
-    let mut roots = selected_roots(s)?;
+    let roots = selected_roots(s)?;
     if roots.is_empty() {
         return Err(EngineError::Other("nothing selected".into()));
     }
@@ -156,6 +311,7 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
             Some(id)
         }
     };
+    let cut_output = CutOutput::from_params(s, p, cut)?;
     let measured = cut.map_or_else(|| roots.clone(), |id| vec![id]);
     let b = d.bounds_of(&measured, false);
     let b = b.ok_or_else(|| EngineError::Other("the selection has no bounds".into()))?;
@@ -204,15 +360,49 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
         Alternate::Rows => Vec2::new(0.0, turn.y),
         Alternate::None => Vec2::ZERO,
     };
-    let (gx, gy) = if aligned {
-        let pitch = |v: f64| {
-            let rounded = whole(v).max(1.0);
-            if rounded < v - EPS { rounded + 1.0 } else { rounded }
-        };
-        (pitch(w + gx + clearance.x) - w, pitch(h + gy + clearance.y) - h)
-    } else {
-        (gx, gy)
+    let pitch = |v: f64| {
+        if !aligned {
+            return v;
+        }
+        let rounded = whole(v).max(1.0);
+        if rounded < v - EPS { rounded + 1.0 } else { rounded }
     };
+    let (gx, gy) = match super::given(p, "spacing") {
+        None => (gx, gy),
+        Some(mode) if mode == "bounds" => (gx, gy),
+        Some(mode) if mode == "contour" => {
+            if gx < 0.0 || gy < 0.0 {
+                return Err(bad(CMD, "contour gaps must be 0 or more"));
+            }
+            let no_contour = || bad(CMD, "choose one closed cut contour to measure");
+            let cut = cut.or_else(|| (roots.len() == 1).then(|| roots[0])).ok_or_else(no_contour)?;
+            if vectorcraft_doc::live::envelope_of(d, cut).is_some() {
+                return Err(bad(CMD, "expand the envelope before measuring contour spacing"));
+            }
+            let path = d.node(cut).and_then(Node::path_data).ok_or_else(no_contour)?;
+            let outline = contour::Contour::new(path, b.center()).map_err(|why| bad(CMD, why))?;
+            let same = [(false, false), (true, true)];
+            let turned = [(false, true), (true, false)];
+            let x = if alt == Alternate::Columns { turned } else { same };
+            let y = if alt == Alternate::Rows { turned } else { same };
+            // A whole-point turn can move the turned copy by `turn`. Reserve that distance before computing the gap.
+            let (dx, dy) = (gx + turn.hypot(), gy + turn.hypot());
+            // Two or more cells apart, the separating axis' bounding boxes already guarantee the gap.
+            let raw_y = y.into_iter().map(|pair| outline.pitch(true, pair, 0.0, dy)).fold((h + dy) / 2.0, f64::max);
+            let py = pitch(raw_y + clearance.y);
+            let mut px = x.into_iter().map(|pair| outline.pitch(false, pair, 0.0, dx)).fold((w + dx) / 2.0, f64::max);
+            if fill || (rows > 1 && cols > 1) {
+                let diagonal = if alt == Alternate::None { same } else { turned };
+                let diagonal_gap = dx.min(dy);
+                for pair in diagonal {
+                    px = px.max(outline.pitch(false, pair, py, diagonal_gap)).max(outline.pitch(false, pair, -py, diagonal_gap));
+                }
+            }
+            (px - w, raw_y - h)
+        }
+        _ => return Err(bad(CMD, "`spacing` must be `bounds` or `contour`")),
+    };
+    let (gx, gy) = if aligned { (pitch(w + gx + clearance.x) - w, pitch(h + gy + clearance.y) - h) } else { (gx, gy) };
     let origin = anchor.map_or(Vec2::ZERO, |(sh, m)| {
         let raw = Vec2::new(sh.x0 + m - b.x0, sh.y0 + m - b.y0);
         let mut origin = Vec2::new(whole(raw.x), whole(raw.y));
@@ -253,14 +443,8 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
     if rows.saturating_mul(cols) > MAX_CELLS {
         return Err(bad(CMD, format!("more than {MAX_CELLS} copies")));
     }
-    // Each copy holds every object of the selection, the art of opacity masks included, and the
-    // group that a selection of several objects goes into.
-    let objects = roots.iter().filter_map(|r| d.node(*r)).fold(usize::from(roots.len() > 1), |sum, n| sum.saturating_add(n.count_with_masks()));
-    if objects.saturating_mul(rows * cols - 1) > MAX_COPIED_OBJECTS {
-        return Err(bad(CMD, format!("the copies would hold more than {MAX_COPIED_OBJECTS} objects")));
-    }
     let sc = Scaling { patterns: super::object::transform_patterns(s, p, &roots)?, ..Scaling::default() };
-    if rows == 1 && cols == 1 && origin == Vec2::ZERO && roots.len() == 1 {
+    if cut_output.is_none() && rows == 1 && cols == 1 && origin == Vec2::ZERO && roots.len() == 1 {
         let selection = &s.doc()?.selection;
         let mut next_selection = selection.clone();
         next_selection.set([roots[0]]);
@@ -273,7 +457,24 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
         let t = Affine::translate(origin + Vec2::new(c.dx, c.dy));
         if c.turned { t * Affine::translate(center) * rotate_deg(180.0) * Affine::translate(-center) } else { t }
     };
-    let ids = s.edit("Step and Repeat", |d, sel| {
+    let first = Affine::translate(origin);
+    let transform_mesh = |doc: &Document, id| {
+        let ancestors = doc.ancestry(id)?;
+        (first != Affine::IDENTITY && roots.iter().any(|id| ancestors.contains(id))).then_some((first, sc))
+    };
+    let (ids, cut_ids) = s.edit_with_mesh_effect("Step and Repeat", super::globaledit::MeshEffect::Transform(&transform_mesh), |d, sel| {
+        let mut roots = roots.clone();
+        let cut = cut_output.as_ref().map(|output| output.extract(d, &mut roots).map(|cut| (output, cut))).transpose()?;
+        // Count the artwork left after extraction, the cut placed separately, and any wrapper
+        // the remaining artwork needs. A limit error rolls back extraction with the rest of the edit.
+        let objects = roots
+            .iter()
+            .filter_map(|id| d.node(*id))
+            .chain(cut.iter().map(|(_, node)| node.as_ref()))
+            .fold(usize::from(roots.len() > 1), |sum, node| sum.saturating_add(node.count_with_masks()));
+        if objects.saturating_mul(cells.len() - 1) > MAX_COPIED_OBJECTS {
+            return Err(bad(CMD, format!("the copies would hold more than {MAX_COPIED_OBJECTS} objects")));
+        }
         if roots.len() > 1 {
             roots = vec![group_nodes(d, &roots)?];
         }
@@ -281,13 +482,11 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
         let originals: Vec<(NodeId, Node)> = roots.iter().filter_map(|id| d.node(*id).map(|n| (*id, n.clone()))).collect();
         let mut lists: Vec<(NodeId, Vec<Node>)> = originals.iter().map(|(id, _)| (*id, Vec::with_capacity(cells.len()))).collect();
         let mut copied: Vec<NodeId> = vec![];
-        let mut first = Affine::IDENTITY;
         for c in &cells {
-            let m = place(c);
             if c.row == 0 && c.col == 0 {
-                first = m;
                 continue;
             }
+            let m = place(c);
             for ((_, original), (_, list)) in originals.iter().zip(lists.iter_mut()) {
                 let mut n = d.reid(original);
                 n.transform(m, sc);
@@ -314,10 +513,18 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let mut out: Vec<NodeId> = roots.clone();
         out.extend(copied);
-        sel.set(out.iter().copied());
-        Ok(out)
+        let cut_ids = cut.map(|(output, node)| output.place(d, node, &cells, place, sc)).transpose()?;
+        sel.set(out.iter().copied().chain(cut_ids.iter().flatten().copied()));
+        if out.is_empty() {
+            out.extend(cut_ids.iter().flatten().copied());
+        }
+        Ok((out, cut_ids))
     })?;
-    Ok(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "rows": rows, "columns": cols, "count": ids.len() }))
+    let mut report = json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "rows": rows, "columns": cols, "count": cells.len() });
+    if let Some(cut_ids) = cut_ids {
+        report["cutIds"] = json!(cut_ids.iter().map(|id| id.0).collect::<Vec<_>>());
+    }
+    Ok(report)
 }
 
 #[cfg(test)]

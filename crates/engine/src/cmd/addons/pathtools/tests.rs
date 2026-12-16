@@ -425,7 +425,7 @@ fn crossings_add_anchors_on_each_subpath_of_a_compound_path() {
 // ---------- Parametric Shape Tool ----------
 
 /// The parametric shape object `id` is now, as the tool reads it.
-fn shape_of(s: &Session, id: NodeId) -> Option<vectorcraft_pathops::addons::pathtools::shapes::ParametricShape> {
+fn shape_of(s: &Session, id: NodeId) -> Option<craft_pathops::addons::pathtools::shapes::ParametricShape> {
     vectorcraft_tools::addons::parametric_shape::read(s.doc().unwrap().doc.node(id).unwrap())
 }
 
@@ -494,10 +494,9 @@ fn set_keeps_the_reference_point_of_the_bounding_box_in_place() {
         let id = id_of(&r);
         if turn != 0.0 {
             s.execute("object.rotate", &json!({"angle": turn, "origin": [200, 150]})).unwrap();
-            assert!(s.transform_box(&[id]).unwrap().angle != 0.0, "the box turns with the object");
         }
-        // Each of the 9 points of the box the Transform panel shows stays where it was while the
-        // width and then the height change, as `object.setBounds` keeps it.
+        assert!((s.transform_box(&[id]).unwrap().angle - turn).abs() < 1e-9, "the box follows its stored angle");
+        // Each of the box's nine references stays fixed while its width and height change.
         for refi in 0..9 {
             for key in ["width", "height"] {
                 let (before, was) = (shape_of(&s, id).unwrap(), corner(&s, id, refi));
@@ -917,8 +916,10 @@ fn corner_items_take_their_documented_keys() {
     assert_eq!(drawn(&s, id, 2), 6.0);
     let r = s.execute("addon.pathtools.cornerRemove", &json!({"items": [{"id": i, "anchors": [0]}]})).unwrap();
     assert_eq!((r["corners"].clone(), drawn(&s, id, 0), drawn(&s, id, 2)), (json!(1), 0.0, 6.0));
-    // A null `ids` beside `items` counts as not given.
-    s.execute("addon.pathtools.cornerRemove", &json!({"items": [{"id": i}], "ids": null})).unwrap();
+    // A null `ids` beside `items` is refused and changes nothing.
+    assert!(s.execute("addon.pathtools.cornerRemove", &json!({"items": [{"id": i}], "ids": null})).is_err());
+    assert_eq!(drawn(&s, id, 2), 6.0);
+    s.execute("addon.pathtools.cornerRemove", &json!({"items": [{"id": i}]})).unwrap();
     assert_eq!(drawn(&s, id, 2), 0.0);
 }
 

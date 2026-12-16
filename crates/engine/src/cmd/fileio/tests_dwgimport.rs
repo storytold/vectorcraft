@@ -195,7 +195,7 @@ fn dwg_is_read_and_written_and_detected_by_content() {
     assert!(f.read && f.write);
     let version = f.options.iter().find(|o| o.name == "version").unwrap();
     assert!(!version.description.contains("R14") && version.description.contains("2000"), "{}", version.description);
-    assert!(OPEN_EXTS.contains(&"dwg") && PLACE_EXTS.contains(&"dwg") && UNASSOCIATED_EXTS.contains(&"dwg"));
+    assert!(OPEN_EXTS.contains(&"dwg") && PLACE_EXTS.contains(&"dwg") && !UNASSOCIATED_EXTS.contains(&"dwg"));
     assert_eq!(detect("drawing.bin", &plan_dwg()).map(|f| f.id), Some("dwg"), "the content tells");
     let mut s = Session::new();
     let r = s.execute("document.formats", &json!({})).unwrap();
@@ -262,7 +262,7 @@ fn dwt_and_dws_are_read_only_and_exporting_them_says_to_write_dxf() {
     assert!(f.read && !f.write);
     assert_eq!(readable_format("dws").map(|f| f.id), Some("dwg"));
     for ext in ["dws", "dwt"] {
-        assert!(OPEN_EXTS.contains(&ext) && PLACE_EXTS.contains(&ext) && UNASSOCIATED_EXTS.contains(&ext), "{ext}");
+        assert!(OPEN_EXTS.contains(&ext) && PLACE_EXTS.contains(&ext) && !UNASSOCIATED_EXTS.contains(&ext), "{ext}");
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
         let e = s.execute("document.export", &json!({"format": ext})).unwrap_err().to_string();

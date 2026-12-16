@@ -292,7 +292,7 @@ impl StackDialog for InsertMenuItemDialog {
                     .select(SelectMode::Single)
                     .rows_stamp(Revision::of(&(rows_key, &fields.find, selected)).get())
                     .selection(Bind::bound(&mut selection))
-                    .sizing(Sizing::Content)
+                    .sizing(Sizing::FillWidth)
                     .max_rows(8)
                     .show_items(ui, &Listed(&texts), &mut |key, _| ListRow::new(texts.get(*key).cloned().unwrap_or_default()));
                 let chosen = selection.items.first().copied();
@@ -419,6 +419,36 @@ mod tests {
         let steps = &app.ui.actions.action(0).unwrap().steps;
         assert_eq!(steps.len(), 1);
         assert_eq!(steps[0].command, "view.outline");
+    }
+
+    /// The list runs from one side of the dialog to the other while Find narrows it to short rows.
+    #[test]
+    fn the_list_fills_the_dialog_s_width() {
+        use craft::ui::contract::Role;
+
+        let app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let mut panel = Panel::new(app, |app, ui| app.dialogs().unwrap().with(|host| host.run(ui)));
+        let rows = build(Lang::EN, true, &menus::Listed::default());
+        let dialog = InsertMenuItemDialog {
+            id: dialog_id(KEY),
+            target: Target::new(None, None),
+            form: Form::new(InsertMenuItemFields::default(), check),
+            rows,
+            key: None,
+        };
+        open_or_say(&mut panel.app(), dialog);
+        panel.frame();
+        panel.frame();
+        for find in ["", "view.zoomIn"] {
+            panel.app().dialogs().unwrap().with(|host| host.set_json_field(panel.ctx(), dialog_id(KEY), "find", json!(find))).unwrap();
+            for _ in 0..4 {
+                panel.frame();
+            }
+            let dialog = panel.rect_role("Insert Menu Item", Role::DIALOG);
+            let list = panel.rect_role("Menu Items", Role::LIST);
+            let (left, right) = (list.left() - dialog.left(), dialog.right() - list.right());
+            assert!((left - right).abs() < 1.0, "with {find:?} in Find, {list:?} is inset {left} on the left and {right} on the right of {dialog:?}");
+        }
     }
 
     /// The list holds the menu items that run an engine command, and the View menu items that the

@@ -116,6 +116,7 @@ fn guide_card(app: &mut VectorcraftApp, ui: &mut Ui) {
     let card = Button::new(tl!("Quick skill guide"))
         .icon(IconSpec::svg(IconId::new("graduation-cap")))
         .detail(tl!("Short hands-on tutorials for the essential tools, grouped by skill. Choose a skill to see its tutorials."))
+        .wrap_detail(true)
         .sizing(Sizing::FillWidth)
         .align(HAlign::Start);
     if clicked(&card.show(ui)) {

@@ -173,6 +173,17 @@ pub(crate) fn custom_dictionary() -> std::sync::MutexGuard<'static, ()> {
     HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The built-in CMYK profile's file renamed `name`, padded with spaces that profile names drop.
+pub(crate) fn named_cmyk_profile(name: &str) -> Vec<u8> {
+    use vectorcraft_color::cms;
+    let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+    let mut bytes = cms::icc_bytes(cms::DEVICE_CMYK).unwrap().to_vec();
+    let (from, to) = (utf16(cms::DEVICE_CMYK), utf16(&format!("{name:<width$}", width = cms::DEVICE_CMYK.len())));
+    let at = bytes.windows(from.len()).position(|w| w == from).unwrap();
+    bytes[at..at + to.len()].copy_from_slice(&to);
+    bytes
+}
+
 /// Runs the test `name` (its path in the crate, such as `canvas::tests::a_test`) alone in a child test process, for a
 /// test that loads or removes a color profile. The loaded profiles are the whole process's, and the canvas's frame key
 /// holds their generation ([`vectorcraft_color::cms::profiles_generation`]), so a profile loaded in this process while
@@ -182,12 +193,21 @@ pub(crate) fn custom_dictionary() -> std::sync::MutexGuard<'static, ()> {
 /// it returns `true`, and the test goes on. Here it waits for the child, fails when the child's test fails, and returns
 /// `false`.
 pub(crate) fn in_own_process(name: &str) -> bool {
+    in_own_process_without_env(name, &[])
+}
+
+/// Runs [`in_own_process`] with the given environment variables removed from the child.
+pub(crate) fn in_own_process_without_env(name: &str, variables: &[&str]) -> bool {
     const CHILD: &str = "VECTORCRAFT_TEST_OWN_PROCESS";
     if std::env::var_os(CHILD).is_some_and(|v| v == name) {
         return true;
     }
-    let output =
-        std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name, "--nocapture"]).env(CHILD, name).output().unwrap();
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", name, "--nocapture"]).env(CHILD, name);
+    for variable in variables {
+        command.env_remove(variable);
+    }
+    let output = command.output().unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
@@ -227,4 +247,47 @@ pub(crate) fn fixture_input(app: &mut crate::VectorcraftApp, fixture: &mut craft
     if let Some(host) = input.host {
         fixture.host(host);
     }
+}
+
+/// A 100 × 100 pt document with two stacks of colorized images on one pixel grid each, covering
+/// the page over a gray band: red and blue images 400 pixels square, and over them yellow and cyan
+/// ones 200 pixels square, each black on alternate pixels of a checkerboard, so each stack's two
+/// images share every pixel. Drawn shrunk with both stacks made, the page is half yellow, half cyan.
+pub(crate) fn two_stacks() -> vectorcraft_doc::Document {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Document, ImageBlob, ImageObject, Node, NodeKind};
+    let mut d = Document::new(100.0, 100.0);
+    let layer = Some(d.layers[0].id);
+    let band = Node::path(
+        d.alloc_id(),
+        craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)),
+        Appearance::basic(Paint::solid(Color::rgb(0.5, 0.5, 0.5)), Paint::None, 0.0),
+    );
+    d.insert(layer, 0, band).unwrap();
+    let images = [
+        (400, Color::rgb(0.9, 0.1, 0.2), 0),
+        (400, Color::rgb(0.1, 0.2, 0.9), 1),
+        (200, Color::rgb(1.0, 1.0, 0.0), 0),
+        (200, Color::rgb(0.0, 1.0, 1.0), 1),
+    ];
+    for (i, (size, color, parity)) in images.into_iter().enumerate() {
+        let gray = image::GrayImage::from_fn(size, size, |x, y| image::Luma([if (x + y) % 2 == parity { 0 } else { 255 }]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        gray.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let key = format!("stacked{i}");
+        d.images.insert(key.clone(), ImageBlob::new("image/png", png.into_inner()));
+        let im = ImageObject {
+            key,
+            width: size,
+            height: size,
+            xf: craft_geom::Affine::scale(100.0 / f64::from(size)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+        n.extras_mut().colorize = Some(Box::new(Paint::solid(color)));
+        d.insert(layer, i + 1, n).unwrap();
+    }
+    d
 }

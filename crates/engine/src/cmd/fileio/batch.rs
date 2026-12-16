@@ -15,15 +15,15 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     let artboard = p.get("artboard").and_then(Value::as_u64);
     // `fileAccess: false` runs the steps with no file access, as a panel plug-in's answer runs. The
     // journal entry keeps it, so a replay skips the same files.
-    let no_files = match p.get("fileAccess") {
-        None | Some(Value::Null | Value::Bool(true)) => None,
-        Some(Value::Bool(false)) => Some(crate::file_access::AutomationRoots::none()),
-        Some(_) => return Err(bad("command.batch", "`fileAccess` must be true or false")),
-    };
+    let (no_files, require_save_path) = execution_options(p)?;
+    for step in &cmds {
+        execution_options(step)?;
+    }
     // What an error rolls back besides the documents: session-level state a step may change
     // (paint defaults, drawing mode, clipboard, the Untitled-N count, a begun undo group, the
-    // Concept to Vector jobs, the selected gradient stop, midpoint and freeform point, the
-    // Appearance panel's active row).
+    // Concept to Vector jobs, the selected gradient stop, midpoint and freeform point, its saved
+    // press selection, the Appearance panel's active row, the Caps Lock state and whether
+    // `view.capsLock` set it).
     // A drag or typing still in progress is a step of its own, as before Undo: the batch's steps
     // would otherwise run inside it and take its baseline as theirs (#1697).
     if s.active().is_some() && !s.previewing {
@@ -34,7 +34,9 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     let saved = (s.paint.clone(), s.fill_active, s.draw_mode, s.draw_inside, s.clipboard.clone(), s.untitled_counter, s.explicit_undo_group.clone());
     let (clipboard_copied, copies) = (s.clipboard_copied, s.copies);
     let gradient_marks = s.gradient_marks();
+    let press_point = s.press_point;
     let appearance_item = s.active_appearance_item.clone();
+    let caps_lock = (s.caps_lock, s.caps_lock_set);
     let concept_jobs = s.concept_jobs_snapshot();
     // The documents as they are now, whole: what a failed step brings back. Their art, history,
     // file, format and saved state share their data with the open ones until a step changes them.
@@ -48,7 +50,7 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     let mut grouped = Vec::with_capacity(cmds.len());
     // The Type tool keeps what the steps' Undo and Redo change in it, to put back on a rollback.
     s.notify_text_tool("batch.begin");
-    let r = crate::file_access::confine(no_files.as_ref(), || run_steps(s, &label, artboard, &mut cmds, &mut grouped));
+    let r = crate::file_access::confine(no_files.as_ref(), || run_steps(s, &label, artboard, require_save_path, &mut cmds, &mut grouped));
     let stash = s.batch_stash.take().unwrap_or_default();
     let results = match r {
         Ok(results) => {
@@ -72,7 +74,9 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
             (s.paint, s.fill_active, s.draw_mode, s.draw_inside, s.clipboard, s.untitled_counter, s.explicit_undo_group) = saved;
             (s.clipboard_copied, s.copies) = (clipboard_copied, copies);
             s.put_gradient_marks(gradient_marks);
+            s.press_point = press_point;
             s.active_appearance_item = appearance_item;
+            (s.caps_lock, s.caps_lock_set) = caps_lock;
             s.pending_paint = None;
             s.restore_concept_jobs(concept_jobs);
             return Err(e);
@@ -98,11 +102,33 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(o) = entry.as_object_mut() {
         o.insert("commands".into(), Value::Array(cmds));
     }
-    if !s.previewing {
+    if s.previewing {
+        // The preview journals the resolved steps, including the artboard defaults each ran with.
+        s.note_journal("commands", entry["commands"].clone());
+    } else {
         s.note_shape_drawn("command.batch", &entry);
         s.journal.push(("command.batch".into(), entry));
     }
     Ok(json!({ "results": results }))
+}
+
+/// Restrictions may be attached to individual steps when a preview is combined with standalone
+/// commands. A step can add restrictions, but cannot relax those of the batch or automation roots.
+fn execution_options(p: &Value) -> Result<(Option<Arc<crate::file_access::AutomationRoots>>, bool)> {
+    if p.get("standalonePaints").is_some_and(|v| !v.is_boolean()) {
+        return Err(bad("command.batch", "`standalonePaints` must be true or false"));
+    }
+    let no_files = match p.get("fileAccess") {
+        None | Some(Value::Null | Value::Bool(true)) => None,
+        Some(Value::Bool(false)) => Some(crate::file_access::AutomationRoots::none()),
+        Some(_) => return Err(bad("command.batch", "`fileAccess` must be true or false")),
+    };
+    let require_save_path = match p.get("requireSavePath") {
+        None | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => true,
+        Some(_) => return Err(bad("command.batch", "`requireSavePath` must be true or false")),
+    };
+    Ok((no_files, require_save_path))
 }
 
 /// Run the steps → their results. Each runs inside an interaction of the document active when it
@@ -118,11 +144,13 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
 /// gets that artboard as its `index`. A Fit to Artwork Bounds step that still names neither gets
 /// `index` 0, the command's default. A Fit to Artwork Bounds step's journal entry records the
 /// `indices` or `index` it got.
+/// With `require_save_path`, a save step must write a file ([`save_without_file`]).
 /// `grouped` gets each step's undo groups, as [`Session::batch_steps`] keeps them.
 fn run_steps(
     s: &mut Session,
     label: &str,
     artboard: Option<u64>,
+    require_save_path: bool,
     cmds: &mut [Value],
     grouped: &mut Vec<(Vec<u64>, Option<usize>)>,
 ) -> Result<Vec<Value>> {
@@ -180,17 +208,37 @@ fn run_steps(
         // The documents with an undo group open, held so that the step's first edit in one copies it.
         let start = s.active().map(|d| d.uid);
         let held: Vec<(u64, Arc<Document>)> = s.docs.iter().filter(|st| st.undo_group.is_some()).map(|st| (st.uid, st.doc.clone())).collect();
-        let (v, noted) =
-            s.execute_step(&id, &params).map_err(|e| EngineError::Other(format!("batch step {} (`{id}`) failed: {e}", results.len())))?;
+        let step_error = |reason: &str| EngineError::Other(format!("batch step {} (`{id}`) failed: {reason}", results.len()));
+        let (no_files, step_require_save_path) = execution_options(c)?;
+        let standalone_paints = c.get("standalonePaints").and_then(Value::as_bool) == Some(true);
+        if standalone_paints {
+            // Like a top-level command, this step starts without the preceding command's
+            // defaults-only guard. Ordinary batch steps keep sharing that guard.
+            s.defaults_only_ran = None;
+        }
+        let selection =
+            (standalone_paints && (id.starts_with("select.") || id == "layer.target")).then(|| s.active().map(|d| d.selection.clone())).flatten();
+        let (v, noted) = crate::file_access::confine(no_files.as_ref(), || s.execute_step(&id, &params)).map_err(|e| step_error(&e.to_string()))?;
+        if standalone_paints {
+            s.inherit_new_art();
+            if selection.is_some_and(|was| s.active().is_some_and(|d| d.selection != was)) {
+                s.load_selection_paints();
+            }
+        }
+        if (require_save_path || step_require_save_path)
+            && let Some(reason) = save_without_file(&id, &v)
+        {
+            return Err(step_error(reason));
+        }
         if s.previewing && s.active().map(|d| d.uid) != start {
             return Err(bad("command.batch", "a batch preview cannot switch documents"));
         }
-        grouped.push(step_groups(s, start, &held));
+        grouped.push(step_groups(s, &id, start, &held));
         // The step's journal entry records what it took from the preferences or the clock (a
-        // save's date, a new document's), as a command of its own would, and the artboards a Fit to
-        // Artwork Bounds step took from the Artboard tool, the batch or the command's default, so a
-        // replay does not fit the artboards the Artboard tool has selected then.
-        if (noted != params || fit_unnamed)
+        // save's date, a new document's), as a command of its own would, and the artboard defaults
+        // filled in above. A preview can then append standalone commands without giving them its
+        // own artboard default. Resolved fit indices also keep replay independent of tool selection.
+        if (c.get("params") != Some(&noted) || fit_unnamed)
             && let Some(c) = c.as_object_mut()
         {
             c.insert("params".into(), noted);
@@ -200,23 +248,37 @@ fn run_steps(
     Ok(results)
 }
 
+/// Why the save command `id` wrote no file, from its `reply`, which holds the bytes instead; none
+/// when it wrote one, or when `id` is another command.
+pub(crate) fn save_without_file(id: &str, reply: &Value) -> Option<&'static str> {
+    if reply.get("path").is_some() || reply.get("dataBase64").is_none() {
+        return None;
+    }
+    match id {
+        "document.save" => Some("the document has no file of its own to save to"),
+        "file.saveAs" | "file.saveCopy" | "file.saveAsTemplate" => Some("no file to save to was given"),
+        _ => None,
+    }
+}
+
 /// The undo groups a step belongs to, as [`Session::execute`] notes a command's journal entry in
 /// them: the group of each document in `held` (the grouped documents before the step) that the step
 /// changed, each group it opened and edited, and the group of the document with [`DocState::uid`]
 /// `start` when it started there and ended there. With the index of the document it left active
 /// when it changed the active document.
-fn step_groups(s: &Session, start: Option<u64>, held: &[(u64, Arc<Document>)]) -> (Vec<u64>, Option<usize>) {
+fn step_groups(s: &Session, id: &str, start: Option<u64>, held: &[(u64, Arc<Document>)]) -> (Vec<u64>, Option<usize>) {
     let end = s.active().map(|d| d.uid);
     let uids = s
         .docs
         .iter()
         .filter(|st| {
             st.undo_group.as_ref().is_some_and(|g| {
+                let started = start == Some(st.uid) && end == start;
                 let edited = match held.iter().find(|(uid, _)| *uid == st.uid) {
                     Some((_, d)) => !Arc::ptr_eq(d, &st.doc),
                     None => g.first.is_some(),
                 };
-                edited || (start == Some(st.uid) && end == start)
+                (edited || started) && !(started && g.keeps_history_move(id, &st.history))
             })
         })
         .map(|st| st.uid)
