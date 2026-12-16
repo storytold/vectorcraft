@@ -609,7 +609,7 @@ impl Appearance {
 
 /// The most fills, strokes or effects a stack may have to be matched against another's
 /// ([`align`]); a larger stack shares nothing with the others.
-const MAX_ALIGNED: usize = 1024;
+pub const MAX_ALIGNED: usize = 1024;
 
 /// Where each entry of `first` is in `other`: the entries equal in both (`same`), matched in their
 /// stacking order (a longest common subsequence, so the matches never cross), by index into

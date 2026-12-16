@@ -360,9 +360,17 @@ fn select_same_takes_the_objects_it_took_when_it_looked_up_parents() {
                     assert!(s.execute(cmd, &json!({})).is_err(), "{cmd} from {from:?} isolating {iso:?}");
                     continue;
                 };
-                let refn = refn.clone();
-                let expected = same_by_id(&st.doc, st.isolation, &refn, members, live_paint, eq);
-                assert_eq!(same_now(&st.doc, st.isolation, &refn, members, live_paint, eq), expected, "{cmd} from {from:?} isolating {iso:?}");
+                // These commands used the compound as their reference when its member was
+                // selected outside compound-path isolation.
+                let refn = st
+                    .doc
+                    .parent_of(refn.id)
+                    .filter(|_| !members)
+                    .and_then(|id| st.doc.node(id))
+                    .filter(|n| matches!(n.kind, NodeKind::Compound { .. }))
+                    .unwrap_or(refn);
+                let expected = same_by_id(&st.doc, st.isolation, refn, members, live_paint, eq);
+                assert_eq!(same_now(&st.doc, st.isolation, refn, members, live_paint, eq), expected, "{cmd} from {from:?} isolating {iso:?}");
                 let before = st.selection.objects.clone();
                 let reply = run(&mut s, cmd, json!({}));
                 let st = s.doc().unwrap();

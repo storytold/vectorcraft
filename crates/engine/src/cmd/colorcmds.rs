@@ -22,7 +22,7 @@ use vectorcraft_doc::live::lerp_color;
 use vectorcraft_doc::pattern::PatternDef;
 pub(crate) use vectorcraft_doc::recolor::map_paint;
 use vectorcraft_doc::recolor::{ColorVisitor, Reach, map_links, recolor_node};
-use vectorcraft_doc::{Document, ImageBlob, MAX_RASTER_ALLOC, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Appearance, Document, ImageBlob, MAX_RASTER_ALLOC, Node, NodeId, NodeKind};
 use vectorcraft_render::effects;
 use vectorcraft_render::encode::png::{PngOptions, encode_indexed};
 use vectorcraft_render::encode::quantize::{Dither, Indexed, PaletteOptions, Reduction, quantize, quantize_to};
@@ -1886,16 +1886,16 @@ fn proxy_color(s: &Session, given_opacity: bool, below: bool, targets_layer_row:
     // Selected objects that share a color but draw it differently have no one answer. While the
     // active tool paints with the proxy's color, the selection does not draw it.
     if let Some(st) = s.active().filter(|st| st.selection.symbol_part.is_none() && !s.tool_paints(stroke)) {
-        let item = s.appearance_item();
-        // Every painted object inside a selected group counts, as the proxy's color comes from all,
-        // except hidden ones and those inside a hidden group, which draw nothing. The first shown
-        // one gives the opacity and blend modes the answer uses.
+        let active = active_paint_row(s, stroke);
+        // Without an active row, every painted object inside a subject group or layer counts. Hidden
+        // objects and those inside hidden groups draw nothing. The first shown object gives the
+        // opacity and blend modes the answer uses.
         let shown = |id: NodeId| st.doc.ancestry(id).unwrap_or_default().iter().all(|a| st.doc.node(*a).is_some_and(|x| x.visible));
         let mut drawn = vec![];
         let mut adjusted = vec![];
         let spots = effects::addons::duotone::swatch_kinds(&st.doc);
         for n in st.selection.subjects().iter().filter_map(|id| st.doc.node(*id)).filter(|n| shown(n.id)) {
-            for (n, item) in shown_sources(&st.doc, n, item, stroke).into_iter().filter(|(c, _)| shown(c.id)) {
+            for (n, item) in shown_sources(st, n, active, stroke).into_iter().filter(|(c, _)| shown(c.id)) {
                 let d = drawn_settings(s, n, item, stroke)?;
                 let paint = super::paint::proxy_paint(n, stroke, item);
                 // Picked mesh points have their own colors instead of an appearance row's paint.
@@ -1988,15 +1988,26 @@ fn picked_opacities(n: &Node, points: &[(NodeId, Vec<usize>)]) -> Vec<f32> {
 }
 
 /// The objects whose fill or stroke the proxy shows for selected object `n`, with the appearance
-/// item each shows: `n` itself when it holds such an item, else every painted object inside it, or
-/// the compound a selected member is in ([`Session::proxy_source`] shows the first).
-fn shown_sources<'a>(d: &'a Document, n: &'a Node, item: Option<usize>, stroke: bool) -> Vec<(&'a Node, Option<usize>)> {
-    if n.appearance.item_of_kind(item, !stroke).is_some() {
-        return vec![(n, item)];
+/// item each shows. With an `active` row (the first object's stack and the row's index in it), the
+/// object that draws `n` shows its equal row, else its topmost one of the kind. Without an active row,
+/// or when that object has no row of the kind, every painted object inside `n` counts, or the compound
+/// a selected member is in ([`Session::proxy_source`] shows the first).
+fn shown_sources<'a>(st: &'a crate::DocState, n: &'a Node, active: Option<(&Appearance, usize)>, stroke: bool) -> Vec<(&'a Node, Option<usize>)> {
+    if let Some((first, index)) = active
+        && let Some(source) = super::paint::active_paint_source(super::appearance::selected_appearance_owner(st, n), first, index, stroke)
+    {
+        return vec![source];
     }
     let mut nodes = vec![];
-    super::paint::painted(super::appearance_owner(d, n), true, stroke, &mut nodes);
+    super::paint::painted(super::appearance_owner(&st.doc, n), true, stroke, &mut nodes);
     nodes.into_iter().map(|c| (c, None)).collect()
+}
+
+/// The active Appearance row when it is a stroke (`stroke`) or a fill: the stack the panel lists and the row's index in it.
+fn active_paint_row(s: &Session, stroke: bool) -> Option<(&Appearance, usize)> {
+    let first = s.first_appearance_subject()?;
+    let index = first.appearance.item_of_kind(s.appearance_item(), !stroke)?;
+    Some((&first.appearance, index))
 }
 
 /// How object `n` draws its fill or stroke (`item`, else the proxy's row), as [`Drawn`] gives it. An
@@ -2188,14 +2199,15 @@ fn color_below(
     let stack = Stack::of(&st.doc, ids, picked.map(|(sp, _)| sp), !s.fill_active, layer_row);
     // The objects the proxy's color comes from, with the row each shows (`proxy_color`); for a picked
     // object, the object itself at `sp.path`, with its topmost row of the kind.
-    let (stroke, item) = (!s.fill_active, s.appearance_item());
+    let stroke = !s.fill_active;
+    let active = active_paint_row(s, stroke);
     let shown = |id: NodeId| st.doc.ancestry(id).unwrap_or_default().iter().all(|a| st.doc.node(*a).is_some_and(|x| x.visible));
     let painted = match picked {
         Some(_) => vec![],
         None => {
             let nodes = st.selection.subjects().iter().filter_map(|id| st.doc.node(*id)).filter(|n| shown(n.id));
             let mut painted: Vec<_> =
-                nodes.flat_map(|n| shown_sources(&st.doc, n, item, stroke)).filter(|(c, _)| shown(c.id)).map(|(c, item)| (c.id, item)).collect();
+                nodes.flat_map(|n| shown_sources(st, n, active, stroke)).filter(|(c, _)| shown(c.id)).map(|(c, item)| (c.id, item)).collect();
             // Two selected paths of one compound show the compound's one row: listed once, its rows are hidden once.
             let mut seen = HashSet::new();
             painted.retain(|p| seen.insert(*p));
