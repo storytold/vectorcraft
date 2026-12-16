@@ -1538,11 +1538,11 @@ pub(crate) fn capture_hold_test_input(app: &mut VectorcraftApp, ctx: &egui::Cont
                 quarantined_key_preceded_text = false;
                 let closed_index =
                     closed_quarantine.iter().position(|entry| entry.viewport == viewport && HoldShortcutTest::same_key(entry.key, current));
-                if let Some(index) = closed_index {
+                if let Some(quarantine_index) = closed_index {
                     quarantined_key_preceded_text = true;
                     consumed.push(index);
                     if !*pressed {
-                        closed_quarantine.remove(index);
+                        closed_quarantine.remove(quarantine_index);
                     }
                     continue;
                 }
@@ -1603,9 +1603,6 @@ pub(crate) fn capture_hold_test_input(app: &mut VectorcraftApp, ctx: &egui::Cont
     // stops owning UI input, so deferred host work cannot run before the normal UI resumes.
     if test.active {
         set_hold_test_active(ctx, true);
-    }
-    if focus_lost {
-        closed_quarantine.retain(|entry| entry.viewport != viewport);
     }
     store_quarantined_entries(ctx, closed_quarantine);
 
@@ -2706,10 +2703,13 @@ mod tests {
 
         open(&mut app);
         app.shortcuts_dialog.as_mut().unwrap().hold_test.begin(None, egui::Modifiers::NONE);
-        let mut raw =
-            egui::RawInput { events: vec![raw_key(egui::Key::A, false, false), raw_key(egui::Key::Escape, true, false)], ..Default::default() };
+        let unrelated = egui::Event::PointerMoved(egui::pos2(1.0, 2.0));
+        let mut raw = egui::RawInput {
+            events: vec![unrelated.clone(), raw_key(egui::Key::Escape, true, false), raw_key(egui::Key::A, false, false)],
+            ..Default::default()
+        };
         app.raw_input(&ctx, &mut raw);
-        assert!(raw.events.is_empty(), "the prior release is retired and the new Escape exits the active tester");
+        assert_eq!(raw.events, vec![unrelated], "the old release after Escape is drained without removing earlier unrelated input");
         let test = &app.shortcuts_dialog.as_ref().unwrap().hold_test;
         assert!(!test.active);
         assert!(test.quarantined.iter().any(|key| key.logical == egui::Key::Escape));
