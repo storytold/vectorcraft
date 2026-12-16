@@ -807,6 +807,10 @@ pub struct UiState {
     /// The status text and its individual command warnings, kept for localization at draw time.
     #[serde(skip)]
     pub(crate) status_command_warnings: Option<(String, Vec<String>)>,
+    /// A print receipt's status text and its parts (the receipt, then the warnings it shows), kept
+    /// for localization at draw time.
+    #[serde(skip)]
+    pub(crate) status_print_parts: Option<(String, Vec<String>)>,
     /// An export status and the error from trying to open its location, translated separately.
     #[serde(skip)]
     pub status_reveal_error: Option<(String, String)>,
@@ -1706,6 +1710,7 @@ impl Default for UiState {
             find_action: None,
             status_notes: None,
             status_command_warnings: None,
+            status_print_parts: None,
             status_reveal_error: None,
             startup_notes: Vec::new(),
             startup_note_text: Vec::new(),

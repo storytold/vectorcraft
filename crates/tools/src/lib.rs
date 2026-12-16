@@ -58,11 +58,13 @@ pub mod typewidget;
 pub mod value_box;
 pub mod xform;
 
-use craft_geom::{BezPath, Point, Rect, Vec2};
+use std::collections::BTreeSet;
+
+use craft_geom::{BezPath, Point, Rect, SubPath, Vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{Document, NodeId, Selection, Unit};
+use vectorcraft_doc::{AnchorRef, Document, NodeId, Selection, Unit};
 
 pub use catalog::{TOOL_GROUPS, ToolInfo, tool_info};
 
@@ -191,6 +193,10 @@ pub trait Tool: Send {
     fn mesh_point_selection(&self) -> Option<&meshedit::MeshPointSelection> {
         None
     }
+    /// Move the pending selection restoration along with a Type or Eyedropper text range.
+    fn replace_text_reselection(&mut self, _before: Option<DrawingSelection>) -> Option<DrawingSelection> {
+        None
+    }
 
     fn set_option(&mut self, _key: &str, _value: &Value) {}
     /// Whether [`Self::set_option`] takes `value` for option `key` as it is: an error names an
@@ -315,6 +321,8 @@ pub trait Tool: Send {
         None
     }
     fn notify(&mut self, _cx: &ToolContext, _what: &str) {}
+    /// A command the tool ran returned an object ID.
+    fn drew(&mut self, _cx: &ToolContext, _id: NodeId) {}
     /// The pointer stopped hovering for the tool while it holds no press: it left the canvas (for a
     /// panel or out of the window), went under a floating panel, menu, popup or dialog, or a press
     /// started panning, zooming or turning the view. Drop what shows only for the hover (the
@@ -491,6 +499,51 @@ pub(crate) const PREVIEW_ALL_UNTIL: usize = 1000;
 /// Whether a drag that made the stroke `n` samples long previews it ([`PREVIEW_ALL_UNTIL`]).
 pub(crate) fn previews_at(n: usize) -> bool {
     n <= PREVIEW_ALL_UNTIL || n.is_multiple_of(n / PREVIEW_ALL_UNTIL)
+}
+
+/// The selection before drawing and the subpaths its point and segment picks refer to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DrawingSelection {
+    selection: Selection,
+    subpaths: Vec<(NodeId, Vec<SubPath>)>,
+}
+
+impl DrawingSelection {
+    fn new(doc: &Document, selection: Selection) -> Self {
+        let ids: BTreeSet<_> =
+            selection.anchors.keys().chain(selection.segments.keys()).copied().chain(selection.key_anchor.map(|(id, _)| id)).collect();
+        let subpaths = ids.into_iter().filter_map(|id| Some((id, doc.node(id)?.path_data()?.subpaths.clone()))).collect();
+        Self { selection, subpaths }
+    }
+
+    /// Return the saved selection with picks cleared on paths whose subpaths changed or disappeared.
+    pub fn into_selection(self, doc: &Document) -> Selection {
+        let mut selection = self.selection;
+        for (id, subpaths) in self.subpaths {
+            if doc.node(id).and_then(|n| n.path_data()).is_none_or(|path| path.subpaths != subpaths) {
+                selection.select_path_whole(id);
+            }
+        }
+        selection
+    }
+}
+
+/// With Select Newly Drawn Objects off ([`ToolContext::select_new_art`]), the action that selects
+/// `before` again once the tool has finished `made`, the new object it drew ([`Action::Reselect`]).
+/// Keep the current selection if the preference is on or it includes another object, a type path,
+/// a segment, an anchor other than `tool_anchor` on `made`, or a guide or Layers target absent from `before`.
+pub(crate) fn reselect_after_drawing(cx: &ToolContext, before: DrawingSelection, made: NodeId, tool_anchor: Option<AnchorRef>) -> Option<Action> {
+    if cx.select_new_art
+        || cx.selection.objects != [made]
+        || cx.selection.is_type_paths()
+        || !cx.selection.segments.is_empty()
+        || cx.selection.anchors.iter().any(|(&id, anchors)| anchors.iter().any(|&anchor| id != made || Some(anchor) != tool_anchor))
+        || cx.selection.guides.iter().any(|id| !before.selection.guides.contains(id))
+        || cx.selection.target.is_some_and(|id| before.selection.target != Some(id))
+    {
+        return None;
+    }
+    Some(Action::Reselect(Box::new(before)))
 }
 
 pub(crate) fn json_ids(ids: &[NodeId]) -> Value {
@@ -779,6 +832,7 @@ pub(crate) mod testutil {
             revision: (0, 0),
             deferred_text_preview: false,
             selection: s,
+            cancel_selection: None,
             zoom: 1.0,
             marquee_mode: MarqueeMode::Touching,
             isolation: None,
@@ -820,6 +874,7 @@ pub(crate) mod testutil {
             slices_hidden: false,
             slices_locked: false,
             auto_add_delete: true,
+            select_new_art: true,
             selection_tolerance: 3.0,
             anchor_size: 3,
             theme_handle_side: DEFAULT_THEME_HANDLE_SIDE,

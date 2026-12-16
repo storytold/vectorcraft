@@ -563,6 +563,18 @@ fn an_image_that_cant_be_decoded_with_an_expanded_effect_is_noted() {
 }
 
 #[test]
+fn a_stroke_too_complex_to_expand_is_noted() {
+    use crate::cmd::effectcmd::{STROKES_LEFT, tests::path_with_a_missing_brush};
+
+    let (mut s, id) = path_with_a_missing_brush();
+    s.execute("effect.apply", &json!({"ids": [id.0], "effect": "cropMarks", "params": {}})).unwrap();
+
+    let r = s.execute("file.saveCopy", &json!({"format": "ai", "aiVersion": "7"})).unwrap();
+
+    assert!(warnings(&r).iter().any(|w| w == STROKES_LEFT), "{r}");
+}
+
+#[test]
 fn images_that_decode_give_no_decode_note() {
     let mut s = shadow_over_square();
     s.execute("effect.apply", &json!({"effect": "blur.gaussian", "params": {"radius": 3}})).unwrap(); // the blue image
