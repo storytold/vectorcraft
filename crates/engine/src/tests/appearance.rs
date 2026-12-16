@@ -1601,8 +1601,7 @@ fn aligned_effect_edits_reject_an_index_missing_from_the_first_selected_object()
     }
 }
 
-#[test]
-fn aligned_edits_reject_a_first_selected_child_dropped_from_the_targets() {
+fn select_child_before_group() -> (Session, NodeId, NodeId, NodeId) {
     let mut s = session();
     let (other, child, sibling) = (rect(&mut s, 10.0), rect(&mut s, 130.0), rect(&mut s, 250.0));
     run(&mut s, "select.set", json!({"ids": [child.0, sibling.0]}));
@@ -1610,6 +1609,12 @@ fn aligned_edits_reject_a_first_selected_child_dropped_from_the_targets() {
     run(&mut s, "effect.apply", json!({"ids": [other.0], "effect": "distort.twist", "item": null}));
     select_with_a_step_to_redo(&mut s, &[child, group, other]);
     assert_eq!(s.doc().unwrap().selection.subjects(), &[child, group, other]);
+    (s, child, group, other)
+}
+
+#[test]
+fn aligned_edits_reject_a_first_selected_child_dropped_from_the_targets() {
+    let (mut s, child, group, other) = select_child_before_group();
     let before = s.doc().unwrap().doc.clone();
     let steps = history(&s);
     for (command, params) in [
@@ -1625,13 +1630,53 @@ fn aligned_edits_reject_a_first_selected_child_dropped_from_the_targets() {
         assert_eq!(s.doc().unwrap().doc, before, "{command} changed the document");
         assert_eq!(history(&s), steps, "{command} changed history");
     }
-    run(&mut s, "appearance.setActiveItem", json!({"index": 0}));
-    run(&mut s, "transparency.set", json!({"opacity": 40}));
-    assert_eq!(node(&s, other).appearance.fill_at(Some(0)).unwrap().opacity, 0.4);
 
     run(&mut s, "select.set", json!({"ids": [group.0, other.0]}));
     run(&mut s, "appearance.setItem", json!({"index": 0, "opacity": 60, "target": "contents", "aligned": true}));
     assert_eq!(node(&s, child).appearance.fill_at(Some(0)).unwrap().opacity, 0.6);
+}
+
+#[test]
+fn aligned_active_paint_requires_the_listed_anchor() {
+    let (mut s, child, _, other) = select_child_before_group();
+    run(&mut s, "appearance.setActiveItem", json!({"index": 0}));
+    let before = s.doc().unwrap().doc.clone();
+    let steps = history(&s);
+    for (command, params) in [
+        ("paint.setFill", json!({"color": "#ff0000"})),
+        ("paint.editGradient", json!({"kind": "linear", "stroke": false})),
+        ("paint.setGradientGeom", json!({"start": [10, 30], "end": [60, 30], "stroke": false})),
+        ("paint.invert", json!({"stroke": false})),
+        ("paint.complement", json!({"stroke": false})),
+    ] {
+        let mut aligned = params.clone();
+        aligned["aligned"] = json!(true);
+        let err = s.execute(command, &aligned).unwrap_err();
+        assert!(err.to_string().contains("first selected appearance object"), "{command}: {err}");
+        assert_eq!(s.doc().unwrap().doc, before, "{command} changed the document");
+        assert_eq!(history(&s), steps, "{command} changed history");
+    }
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+    assert_eq!(node(&s, other).appearance.fill_paint(), Paint::solid(Color::rgb8(255, 0, 0)));
+    run(&mut s, "paint.setFill", json!({"color": "#00ff00", "item": null, "aligned": true}));
+    assert_eq!(node(&s, child).appearance.fill_paint(), Paint::solid(Color::rgb8(0, 255, 0)));
+}
+
+#[test]
+fn aligned_active_transparency_requires_the_listed_anchor() {
+    let (mut s, _, _, other) = select_child_before_group();
+    run(&mut s, "appearance.setActiveItem", json!({"index": 0}));
+    let before = s.doc().unwrap().doc.clone();
+    let steps = history(&s);
+    let err = s.execute("transparency.set", &json!({"opacity": 40, "aligned": true})).unwrap_err();
+    assert!(err.to_string().contains("first selected appearance object"), "{err}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(history(&s), steps);
+    // Isolation is object-level and does not read the active row.
+    run(&mut s, "transparency.set", json!({"isolate": true, "aligned": true}));
+    assert!(node(&s, other).isolate);
+    run(&mut s, "transparency.set", json!({"opacity": 40}));
+    assert_eq!(node(&s, other).appearance.fill_at(Some(0)).unwrap().opacity, 0.4);
 }
 
 #[test]
@@ -2358,6 +2403,31 @@ fn contents_paint_on_a_targeted_layer_leaves_hidden_and_locked_art_untouched() {
     assert_eq!(reply["changed"], 0);
     assert_eq!(s.paint.fill, default);
     assert_eq!(s.doc().unwrap().doc, before);
+}
+
+#[test]
+fn layer_contents_recolor_honors_defaults_only() {
+    let mut s = session();
+    let layer = NodeId(run(&mut s, "layer.new", json!({}))["id"].as_u64().unwrap());
+    let _id = rect(&mut s, 10.0);
+    run(&mut s, "layer.target", json!({"id": layer.0}));
+    let before = s.doc().unwrap().doc.clone();
+    let steps = history(&s);
+    for command in ["paint.invert", "paint.complement"] {
+        let original = Paint::solid(Color::rgb8(0x12, 0x34, 0x56));
+        s.paint.fill = original.clone();
+        let params = json!({"target": "contents", "stroke": false, "defaultsOnly": true});
+        let reply = run(&mut s, command, params.clone());
+        assert_eq!(reply["changed"], 1, "{command}");
+        let recolored = s.paint.fill.clone();
+        assert_ne!(recolored, original, "{command}");
+        let mut invalid = params;
+        invalid["aligned"] = json!("yes");
+        assert!(s.execute(command, &invalid).is_err());
+        assert_eq!(s.paint.fill, recolored);
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(history(&s), steps);
+    }
 }
 
 #[test]

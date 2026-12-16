@@ -1,4 +1,4 @@
-Explicit aligned Appearance edits change matching rows and effects. The panel disables row actions when the displayed object cannot anchor the edit. Select Same uses the drawing appearance for ordinary object selections, and gradient handles follow the paint that a drag edits. With no active row, the handles start at the first matching gradient in selection order.
+Explicit aligned Appearance edits change matching rows and effects. For mixed stacks, the panel disables aligned row actions when the displayed object cannot anchor the edit. Select Same uses the drawing appearance for ordinary object selections, and gradient handles follow the paint that a drag edits. With no active row, the handles start at the first matching gradient in selection order.
 
 Contents edits expand selected layers and keep directly selected compound members on their own stacks. Selecting Contents preserves the current selection when no member is selectable.
 

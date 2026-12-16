@@ -1577,20 +1577,24 @@ the paint and stroke weight for new art and the remembered colors as they are. W
 do not use the Appearance panel's active row. Rows and effects given with `aligned: true` are those of the first of
 `ids`, the object named by `id`, or the first selected object (for a compound member, the compound),
 which the Appearance panel lists, wherever that object paints. When the listed object only contains targets, as with
-`target: "contents"`, they are those of the first target in it. Without `ids` or `id`, an aligned edit is an error if
-the listed object neither is nor contains a target. Explicit aligned rows apply only to matching rows on other targets.
+`target: "contents"`, they are those of the first target in it. Without `ids` or `id`, an aligned edit requires the
+listed object or one of its contents among the targets, with the graph design reference exception below. Explicit aligned
+rows apply only to matching rows on other targets.
 An aligned effect index selects the effect directly on the reference and matches it in stacking order in each
 other target's resolved effect list. An omitted item can use the active row and fall back to the same row index,
 but an aligned effect edit skips a target whose row is missing or whose list lacks the matching effect.
-For `effect.setParams` on object-level effects, a target can also use the same index when it holds the same effect ID
-and that position fits between the exact matches. Graph design references still require equal effects.
+For object-level parameter edits, a target can also use the same index when it holds the same effect ID
+and that position fits between the exact matches. Captured active rows use the dialog rule below. Graph design
+references require equal effects.
 An aligned effect index absent from the reference list is an error.
-When that object is design art, they are rows of its stack in `appearance.setItem`, `appearance.removeItem`, `appearance.duplicateItem`,
+The following commands can read aligned rows from a graph design's stack while leaving that design out of the edit.
+This applies to `appearance.setItem`, `appearance.removeItem`, `appearance.duplicateItem`,
 `transparency.set` with an `item`, `effect.apply`, `appearance.addEffect` and the other `effect.*` commands that edit,
 move or remove an effect, `paint.setFill`, `paint.setStroke`, `paint.invert`, `paint.complement`, `paint.lastColor` and
 `paint.lastGradient` with an `item`, `stroke.set`, `stroke.setAdvanced`, `paint.editGradient`, `paint.setGradientGeom` and the `paint.freeform.*` commands
-that edit points and lines: each other object edits the row or effect equal to it, and an object without one is left
-as it is. When no object has one, `appearance.setItem` and `appearance.removeItem` leave the document as it is, as they
+that edit points and lines. Each other object edits the row or effect equal to it, and an object without one is left
+as it is, except with `effect.lightingPreset`, which is an error that changes nothing when any target has no matching
+3D effect. When no object has one, `appearance.setItem` and `appearance.removeItem` leave the document as it is, as they
 do for a row no object has, and the other commands are an error. The paint, stroke and gradient commands are also an
 error when the art's row is not the kind of row they edit, and `paint.editGradient`, `paint.setGradientGeom` and the
 `paint.freeform.*` commands without `stroke` edit the kind of the art's row. `appearance.moveItem`, `effect.move` and
@@ -8403,9 +8407,12 @@ identical object effect list or within a shared fill or stroke. Copies and moves
 
 Effect dialogs use the targeted object, group, or layer shown in Appearance. When `item` is omitted, the
 standard effect dialog keeps the active fill or stroke row from the opening. For another object, the dialog uses the equal row
-or falls back to the same row index. The edit uses the matching effect there, or the same effect ID
-at the original index if it fits between exact matches. The captured edit uses `effect.setParams` with named
-targets, `aligned: true`, and `itemFallback: true`.
+or falls back to the same row index. This captured edit uses `effect.setParams` with named targets, `aligned: true`,
+and `itemFallback: true`. For captured rows, the matching effect can also be the effect with the same ID
+at the original index if that position fits between exact matches. With `aligned: true`, `effect.lightingPreset`
+returns an error without changing any target if any target lacks a matching 3D effect. Other aligned row edits outside
+a captured dialog skip targets whose lists lack a matching effect. With `aligned: false`, `effect.setParams` uses the
+requested index on each target without matching effects.
 Dialogs with Map Art require a
 selected object to supply surfaces. The Transform dialog previews valid
 numbers as they are typed, including Copies, distances with units, and rotation. With Preview off, changes apply
@@ -8503,10 +8510,11 @@ representations. A changed option still saves in one step; invalid parameters ar
 
 ## 3D lighting presets
 
-`effect.lightingPreset {index: int, preset: "standard" | "diffuse" | "topLeft" | "right", item?, ids?, target?}`
+`effect.lightingPreset {index: int, preset: "standard" | "diffuse" | "topLeft" | "right", item?, ids?, target?, aligned?}`
 replaces the lighting rig and ambient of an existing Revolve, Extrude & Bevel, Inflate or Rotate
 effect. `item: null` addresses object-level effects; an item index addresses a fill/stroke's
-effects. All targets must have a 3D effect at `index`, otherwise nothing changes. Extrude & Bevel
+effects. All targets must resolve to a supported 3D effect, otherwise nothing changes. With `aligned: true`,
+the reference uses `index`, and each other target must hold a matching effect, which can be at another index. Extrude & Bevel
 (Classic), Revolve (Classic) and Rotate (Classic) have no lighting presets: a target with any of them at `index` is an
 error, nothing changes, and `effect.setParams` sets its lights. The operation is one undo step and preserves Shading, geometry, source paint and the view.
 

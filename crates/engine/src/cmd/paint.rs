@@ -2419,7 +2419,7 @@ fn proxy_recolor(s: &mut Session, p: &Value, cmd: &str, label: &str, f: &dyn Fn(
     // Read before the default is recolored, so that a bad `target` or `aligned` is refused with nothing selected too.
     let item = item_target(s, p, cmd)?;
     if ids.is_empty() {
-        if contents && s.doc()?.selection.target.is_some() {
+        if for_tool.is_none() && contents && s.doc()?.selection.target.is_some() {
             return Ok(json!({ "changed": 0 }));
         }
         let def = if stroke { &mut s.paint.stroke } else { &mut s.paint.fill };
@@ -2658,7 +2658,17 @@ fn transparency(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // The art of a graph design whose stack an explicit aligned item is a row of: appearance.setItem leaves it as it is
     // and matches the other objects' rows against it.
-    let of = if editing_mask { None } else { super::appearance::reference_of(s, p, &item_ids, item, C)? };
+    let of = if editing_mask {
+        None
+    } else if explicit {
+        super::appearance::reference_of(s, p, &item_ids, item, C)?
+    } else {
+        // Only opacity and blend read the active row; isolation and knockout stay object-level.
+        if p.get("opacity").is_some() || p.get("blend").is_some() {
+            item.check_anchor(s, p, &item_ids)?;
+        }
+        None
+    };
     if explicit {
         let d = &s.doc()?.doc;
         // With such art, an object has the item when it has a row equal to the art's.
@@ -2687,7 +2697,7 @@ fn transparency(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if opacity.is_some() || blend.is_some() {
         let mut row = json!({ "index": index, "aligned": aligned });
-        // The panel's active row falls back to the first target when its object was dropped.
+        // Without explicit alignment, the active row can fall back to the first remaining target.
         if editing_mask || (!explicit && super::appearance::listed_at(s, &item_ids).is_none()) {
             row["ids"] = json!(item_ids.iter().map(|id| id.0).collect::<Vec<_>>());
         } else {

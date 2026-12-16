@@ -89,7 +89,7 @@ fn effect_specs() -> Vec<CommandSpec> {
             "3D Lighting Preset",
             [],
             None,
-            "{index: int, preset: standard|diffuse|topLeft|right, item?: appearance item index|null (omitted: the active item, else the object's), ids?|id?: [..], target?: object|contents, aligned?: bool (index and item are rows of the stack of the first of ids, else of the first selected object: each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} replace an applied 3D effect's light rig and ambient with an original lighting preset; preserve shading, geometry and view; all targets must have a 3D effect at index other than Extrude & Bevel (Classic), Revolve (Classic) or Rotate (Classic), which have no lighting presets; one undo step → {ids}",
+            "{index: int, preset: standard|diffuse|topLeft|right, item?: appearance item index|null (omitted: the active item, else the object's), ids?|id?: [..], target?: object|contents, aligned?: bool (index and item are rows of the stack of the first of ids, else of the first selected object: each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} replace an applied 3D effect's light rig and ambient with an original lighting preset; preserve shading, geometry and view; every target must resolve to a 3D effect (the one at index, or with aligned the one matching the reference's), otherwise nothing changes; that effect must be one other than Extrude & Bevel (Classic), Revolve (Classic) or Rotate (Classic), which have no lighting presets; one undo step → {ids}",
             has_doc,
             lighting_preset
         ),
@@ -356,8 +356,9 @@ fn resolve_effect_targets(
     let requested = if append { &[0][..] } else { indices };
     let mut covered = vec![false; requested.len()];
     let mut out = Vec::with_capacity(roots.len());
+    let parameter_edit = matches!(cmd, "effect.setParams" | "effect.lightingPreset");
     let positional =
-        if of.is_none() && cmd == "effect.setParams" && (anchor_level.is_none() || item.captured_active()) { indices.first().copied() } else { None };
+        if of.is_none() && parameter_edit && (anchor_level.is_none() || item.captured_active()) { indices.first().copied() } else { None };
     for (id, item) in roots.iter().zip(item.each_target_of(s, of, &roots)) {
         let (Some(item), Some(n)) = (item, d.node(*id)) else { continue };
         let at = item.effects_item(&n.appearance, cmd)?;
@@ -381,6 +382,9 @@ fn resolve_effect_targets(
         && covered.contains(&false)
     {
         return Err(EngineError::Other(none.into()));
+    }
+    if cmd == "effect.lightingPreset" && out.len() != roots.len() {
+        return Err(bad(cmd, "every target needs a matching 3D effect"));
     }
     // Preserve reply order: first by the requested effect each object matches, then by root order.
     out.sort_by_key(|(first, _)| *first);
@@ -452,12 +456,23 @@ fn edit_effects(
     label: &str,
     none: &str,
     index: Option<usize>,
-    mut f: impl FnMut(&mut Vec<Effect>, usize) -> bool,
+    f: impl FnMut(&mut Vec<Effect>, usize) -> bool,
 ) -> Result<Vec<NodeId>> {
     let targets = effect_targets(s, p, item, index, cmd)?;
+    edit_effects_on(s, &targets, cmd, label, none, f)
+}
+
+fn edit_effects_on(
+    s: &mut Session,
+    targets: &[EffectTarget],
+    cmd: &str,
+    label: &str,
+    none: &str,
+    mut f: impl FnMut(&mut Vec<Effect>, usize) -> bool,
+) -> Result<Vec<NodeId>> {
     s.edit(label, |d, _| {
         let mut done = vec![];
-        for &(id, at, index) in &targets {
+        for &(id, at, index) in targets {
             let Some(n) = d.node_mut(id) else { continue };
             if n.appearance.effects_mut(at).is_some_and(|fx| f(fx, index)) {
                 check_revolve_count(n, cmd)?;
@@ -890,8 +905,12 @@ pub(crate) fn set_params_effects(s: &Session, p: &Value) -> Vec<String> {
     // the new effect's parameters.
     let kind = three_d_type(p, C).ok().flatten();
     let warp = p.get("warpStyle").and_then(Value::as_str).filter(|style| effects::WarpStyle::from_id(style).is_some());
+    edited_effect_ids(&st.doc, &targets, kind, warp)
+}
+
+fn edited_effect_ids(d: &vectorcraft_doc::Document, targets: &[EffectTarget], kind: Option<&str>, warp: Option<&str>) -> Vec<String> {
     let effect = |&(id, at, index): &(NodeId, Option<usize>, usize)| {
-        let id = &st.doc.node(id)?.appearance.effects_at(at)?.get(index)?.id;
+        let id = &d.node(id)?.appearance.effects_at(at)?.get(index)?.id;
         Some(edited_effect_id(id, kind, warp))
     };
     targets.iter().filter_map(effect).collect()
@@ -929,7 +948,8 @@ fn lighting_preset(s: &mut Session, p: &Value) -> Result<Value> {
     let index = index_param(p, "index", C)?;
     let item = item_target(s, p, C)?;
     // Validate every resolved target before changing any object's lighting rig.
-    for (id, slot, index) in effect_targets(s, p, item, Some(index), C)? {
+    let targets = effect_targets(s, p, item, Some(index), C)?;
+    for &(id, slot, index) in &targets {
         let n = s.doc()?.doc.node(id).ok_or(EngineError::NoNode(id))?;
         let effect = n.appearance.effects_at(slot).and_then(|fx| fx.get(index));
         if !effect.is_some_and(|e| effects::is_three_d(&e.id)) {
@@ -945,7 +965,7 @@ fn lighting_preset(s: &mut Session, p: &Value) -> Result<Value> {
     let map = options.as_object_mut().ok_or_else(|| bad(C, "parameters must be an object"))?;
     map.remove("preset");
     map.insert("params".into(), patch);
-    set_params(s, &options)
+    set_params_on(s, &options, index, &targets)
 }
 
 /// `effect.setParams`: merges `params` into the effect at `index` of the targets' active item, and
@@ -955,6 +975,13 @@ fn lighting_preset(s: &mut Session, p: &Value) -> Result<Value> {
 pub(crate) fn set_params(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "effect.setParams";
     let index = index_param(p, "index", C)?;
+    let item = item_target(s, p, C)?;
+    let targets = effect_targets(s, p, item, Some(index), C)?;
+    set_params_on(s, p, index, &targets)
+}
+
+fn set_params_on(s: &mut Session, p: &Value, index: usize, targets: &[EffectTarget]) -> Result<Value> {
+    const C: &str = "effect.setParams";
     let mut params = p.get("params").cloned().unwrap_or(Value::Null);
     if !params.is_null() && !params.is_object() {
         return Err(bad(C, "`params` must be an object"));
@@ -969,8 +996,8 @@ pub(crate) fn set_params(s: &mut Session, p: &Value) -> Result<Value> {
         .transpose()?;
     check_switches(p, &["visible"], C)?;
     let visible = p.get("visible").and_then(Value::as_bool);
-    let item = item_target(s, p, C)?;
-    let edited = set_params_effects(s, p);
+    let warp_style = p.get("warpStyle").and_then(Value::as_str);
+    let edited = edited_effect_ids(&s.doc()?.doc, targets, kind, warp_style);
     for effect in &edited {
         super::params::check_effect_color(C, effect, &params)?;
         super::params::check_effect_channel(C, effect, &params)?;
@@ -985,7 +1012,6 @@ pub(crate) fn set_params(s: &mut Session, p: &Value) -> Result<Value> {
     if edited.iter().any(|e| bevel_effect(e)) || kind == Some(effects::EXTRUDE) {
         super::bevels::resolve_custom(s, p, &mut params, C)?;
     }
-    let targets = effect_targets(s, p, item, Some(index), C)?;
     // The type each 3D effect already has, with nothing else to change, is no edit (and is not
     // checked again).
     let nothing_else = params.as_object().is_none_or(serde_json::Map::is_empty) && visible.is_none() && warp_id.is_none();
@@ -1015,7 +1041,7 @@ pub(crate) fn set_params(s: &mut Session, p: &Value) -> Result<Value> {
     {
         params["name"] = json!(svg_filter_name(s, xml, C)?);
     }
-    for &(id, target, index) in &targets {
+    for &(id, target, index) in targets {
         let d = &s.doc()?.doc;
         let n = d.node(id).ok_or(EngineError::NoNode(id))?;
         let effect = n.appearance.effects_at(target).and_then(|fx| fx.get(index));
@@ -1060,7 +1086,7 @@ pub(crate) fn set_params(s: &mut Session, p: &Value) -> Result<Value> {
     // preview names its step after it.
     let one = edited.first().filter(|e| edited.len() == targets.len() && edited.iter().all(|other| other == *e)).cloned().unwrap_or_default();
     let ids = s.edit_effect(&one, |s| {
-        edit_effects(s, p, item, C, "Effect Options", &format!("{C}: no effect at index {index}"), Some(index), |fx, index| {
+        edit_effects_on(s, targets, C, "Effect Options", &format!("{C}: no effect at index {index}"), |fx, index| {
             let Some(e) = fx.get_mut(index) else { return false };
             if let Some(id) = &warp_id {
                 e.id.clone_from(id);

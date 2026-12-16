@@ -432,6 +432,12 @@ impl ItemTarget {
         matches!(self, ItemTarget::Item { explicit: true, listed: true, .. })
     }
 
+    /// Require the displayed row's owner when the caller explicitly requests alignment.
+    pub(super) fn check_anchor(self, s: &Session, p: &Value, ids: &[NodeId]) -> Result<()> {
+        let required = matches!(self, ItemTarget::Item { listed: true, .. }) && uses_listed_anchor(p);
+        check_listed_anchor(s, ids, required)
+    }
+
     /// Returns the objects a fill or stroke edit changes: their own stacks when an item is
     /// targeted, else the painted leaves ([`paint_targets`]). With `target: "contents"`, plain
     /// groups and layers expand, and directly selected members retain their own stacks.
@@ -464,7 +470,7 @@ impl ItemTarget {
         };
         let before = ids.len();
         ids.retain(|id| !skipped.contains(id));
-        check_listed_anchor(s, &ids, self.explicit_listed())?;
+        self.check_anchor(s, p, &ids)?;
         // A contents edit already leaves hidden source paths out of `ids`, so `skipped` is checked on its own too.
         let skipped_any = ids.len() != before || !skipped.is_empty();
         Ok((ids, skipped_any))
@@ -667,8 +673,8 @@ pub(crate) fn design_reference(s: &Session, p: &Value, ids: &[NodeId], cmd: &str
 /// Resolve a graph design reference for aligned effects, or require the listed object when
 /// alignment was requested for an implicit active row.
 pub(super) fn aligned_effect_reference(s: &Session, p: &Value, ids: &[NodeId], item: ItemTarget, cmd: &str) -> Result<Option<NodeId>> {
-    if let ItemTarget::Item { explicit: false, listed, .. } = item {
-        check_listed_anchor(s, ids, listed && aligned(p, cmd)?)?;
+    if let ItemTarget::Item { explicit: false, .. } = item {
+        item.check_anchor(s, p, ids)?;
         Ok(None)
     } else {
         design_reference(s, p, ids, cmd)
@@ -1179,7 +1185,7 @@ pub(crate) fn edits_stroke(s: &Session, p: &Value, item: ItemTarget, default: bo
             // The art of a graph design is left out, unless it is all there is: the item is then a row of that art.
             let kept = drop_design_art(d, all.clone());
             let ids = if kept.is_empty() { all } else { kept };
-            check_listed_anchor(s, &ids, item.explicit_listed())?;
+            item.check_anchor(s, p, &ids)?;
             ids.get(item.anchor(s, &ids)).copied()
         }
     };
