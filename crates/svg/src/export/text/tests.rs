@@ -8,6 +8,13 @@ use craft_geom::{Point, shapes};
 use vectorcraft_doc::text::{Bullet, ParaList};
 use vectorcraft_doc::{Appearance, Document, JustificationOptions, Mojikumi, TextRun};
 
+#[test]
+fn a_shear_keeps_document_coordinate_precision() {
+    let shear = Affine::new([7.0, 0.0, 7.0, 1.0, 0.0, 0.0]);
+    let scale = stroke_scale(shear).unwrap();
+    assert_eq!(scale.extra_decimals, 2, "both coordinate rounding errors can add horizontally");
+}
+
 /// The advances with `t` laid out again as a reader sets it, whatever it holds.
 fn laid_out_again(t: &TextObject, lay: &vectorcraft_text::TextLayout, kerning: bool) -> HashMap<usize, (f64, f64)> {
     let mut set = TextObject { kind: TextKind::Point, ..t.clone() };

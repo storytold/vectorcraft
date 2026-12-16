@@ -12,10 +12,11 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::Document;
+use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
 use super::super::{CommandSpec, Result, Session, always, bad, bool_or, clock_date, cmd, date_param, has_doc, str_param};
 use super::{
-    ARTBOARD_PARAMS, ArtboardPick, Encoded, Format, LoadOptions, Loaded, encode_all, file_stem, format, format_for_name, load_with, read_file,
+    ARTBOARD_PARAMS, ArtboardPick, Encoded, Format, LoadOptions, Loaded, file_stem, format, format_for_name, load_with, read_file,
     with_compression_pref, write_encoded,
 };
 use crate::{DocState, Prefs};
@@ -667,9 +668,13 @@ pub struct SaveJob {
     recording_options: Value,
     /// The document when the job was made: what counts as saved once the file is written.
     snapshot: Arc<Document>,
+    /// The stroke trimming setting when the job's document was captured.
+    trim_inner_lobes: bool,
     /// The live document `snapshot` was made from, and the date stamped on `snapshot` (not on the
     /// live document until the file is written).
     source: Arc<Document>,
+    /// The original document's link bases, retained when the save runs in the background.
+    link_paths: (Option<String>, Option<String>),
     stamped: Option<i64>,
     /// The artboards also saved to files of their own (`separateArtboards`).
     boards: Vec<usize>,
@@ -925,6 +930,7 @@ fn encode_ai_pages(cmd: &str, f: &Format, doc: &Document, p: &Value, editing: bo
     } else {
         (std::borrow::Cow::Owned(blank_pages(&edited)), Vec::new())
     };
+    let _reads = pages.use_prepared_placed_reads();
     let native = || super::native::ai_native(cmd, doc, &native_options);
     let other_apps: AiEditingData = super::encode::options(f, &params)?;
     let carries_editing = std::cell::Cell::new(false);
@@ -941,6 +947,7 @@ fn encode_ai_pages(cmd: &str, f: &Format, doc: &Document, p: &Value, editing: bo
             resolved = d;
             (&resolved, w)
         };
+        let _reads = art.use_prepared_placed_reads();
         // With the artboards' background colors, as the pages draw them.
         let art = super::export::with_artboard_fills(art, &params, 0..art.artboards.len()).map_err(|e| bad(cmd, e))?;
         let o = vectorcraft_eps::AiEditingOptions {
@@ -999,6 +1006,7 @@ fn job_for_stamped(s: &Session, st: &DocState, plan: SavePlan, stamped: Option<i
         own = Arc::new(d);
     }
     let mut snapshot = st.doc.clone();
+    let trim_inner_lobes = trims_inner_lobes();
     if let Some(at) = stamped {
         stamp_doc_dates(Arc::make_mut(&mut own), at);
         stamp_doc_dates(Arc::make_mut(&mut snapshot), at);
@@ -1042,7 +1050,20 @@ fn job_for_stamped(s: &Session, st: &DocState, plan: SavePlan, stamped: Option<i
     super::check_linked_scripts(cmd, plan.format.id, st, &checked)?;
     super::access::check_native_images(cmd, plan.format.id, &st.doc, crate::cmd::links::LinkBase::of(st), &checked)?;
     let redact_paths = !plan.path_given;
-    Ok(SaveJob { plan, doc, params, recording_options, snapshot, source: st.doc.clone(), stamped, boards, redact_paths })
+    let link_paths = (st.path.clone(), st.links_from.clone());
+    Ok(SaveJob {
+        plan,
+        doc,
+        params,
+        recording_options,
+        snapshot,
+        trim_inner_lobes,
+        source: st.doc.clone(),
+        link_paths,
+        stamped,
+        boards,
+        redact_paths,
+    })
 }
 
 impl SaveJob {
@@ -1089,10 +1110,17 @@ impl SaveJob {
     /// the notes (what the format loses first, then the encoder's own notes: PDF options not
     /// applied yet…, then the plan's notes on its params, which are notes on the options).
     pub fn encode(&self) -> Result<Encoded> {
-        let mut enc = self.encode_one(&self.doc)?;
-        for &b in &self.boards {
-            let one = self.encode_one(&artboard_doc(&self.doc, b))?;
-            enc.files.extend(one.files.into_iter().map(|(_, bytes)| (Some(b), bytes)));
+        let (encoded, fallback) = with_lobe_fallback(|| -> Result<Encoded> {
+            let mut enc = self.encode_one(&self.doc)?;
+            for &b in &self.boards {
+                let one = self.encode_one(&artboard_doc(&self.doc, b))?;
+                enc.files.extend(one.files.into_iter().map(|(_, bytes)| (Some(b), bytes)));
+            }
+            Ok(enc)
+        });
+        let mut enc = encoded?;
+        if fallback && !enc.warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES) {
+            enc.warnings.push(STROKE_OUTLINE_LOBES.into());
         }
         enc.warnings.splice(0..0, self.format_losses());
         enc.setting_notes.extend(self.plan.notes.iter().cloned());
@@ -1117,11 +1145,16 @@ impl SaveJob {
     /// Encode one file of `doc` in the job's format.
     fn encode_one(&self, doc: &Document) -> Result<Encoded> {
         let (cmd, f) = (self.plan.mode.command(), self.plan.format);
-        let enc = match f.id {
+        let enc = with_trim_inner_lobes(self.trim_inner_lobes, || match f.id {
             "ai" | "ait" => encode_ai(cmd, f, doc, &self.params),
             "eps" => super::eps::encode_save(doc, &self.params),
-            _ => encode_all(doc, f.id, &self.params),
-        }
+            _ => super::encode::encode_all_with_base(
+                doc,
+                f.id,
+                &self.params,
+                crate::cmd::links::LinkBase::of_files(self.link_paths.0.as_deref(), self.link_paths.1.as_deref()),
+            ),
+        })
         .map_err(|e| named_for_save(cmd, e))?;
         // A legacy .ai file per artboard, or the files the EPS encoder writes: one, or with Use
         // Artboards and two or more artboards the central file at the path and a file per
@@ -1260,9 +1293,13 @@ impl SaveJob {
         // The encoder's failure, kept apart from the writer's (which `stream` reports).
         let mut failed = None;
         let mut written = 0u64;
+        let mut fallback = false;
         let mut fill = |w: &mut dyn std::io::Write| {
             let mut out = Counted { inner: std::io::BufWriter::with_capacity(STREAM_BUFFER, StopsWhenCancelled(w)), n: 0 };
-            let r = super::native::encode_to(cmd, f, &doc, &self.params, &mut out);
+            let (r, kept_lobes) = with_lobe_fallback(|| {
+                with_trim_inner_lobes(self.trim_inner_lobes, || super::native::encode_to(cmd, f, &doc, &self.params, &mut out))
+            });
+            fallback = kept_lobes;
             written = out.n;
             let r = match r {
                 Ok(()) => out.inner.flush(),
@@ -1280,7 +1317,8 @@ impl SaveJob {
         };
         let r = stream(path, &mut fill);
         r.map_err(|e| failed.take().unwrap_or(e))?;
-        Ok(json!({ "path": path, "bytes": written, "format": f.id, "warnings": self.known_warnings() }))
+        let warnings: Vec<_> = fallback.then(|| STROKE_OUTLINE_LOBES.to_string()).into_iter().chain(self.known_warnings()).collect();
+        Ok(json!({ "path": path, "bytes": written, "format": f.id, "warnings": warnings }))
     }
 
     /// Once written: Save and Save As (except to a template) make the file `st`'s own: path,

@@ -81,9 +81,9 @@ struct SymbolPictures<'a> {
 }
 
 impl ThumbSource<SymbolThumb> for SymbolPictures<'_> {
-    /// The key already names the symbol's content, so one key has one picture.
+    /// The key names the symbol's content. Stroke trimming can change how it is drawn.
     fn revision(&self, key: &SymbolThumb, _: &ThumbRequest) -> Revision {
-        Revision::of(key)
+        Revision::of(&(key, vectorcraft_render::effects::stroke::trim_generation()))
     }
 
     /// Rendered on the UI thread, which the store limits to a few renders a pass. An art picture is

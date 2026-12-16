@@ -242,6 +242,21 @@ fn the_rows_are_the_shared_export_settings() {
     assert_eq!(log[0].0, "Untitled-1.zip");
 }
 
+/// Two identical rows write one file of an asset: the web downloads it as itself, not as a ZIP.
+#[test]
+fn identical_rows_download_one_asset_as_itself() {
+    let (mut app, log, [a, _]) = app(true);
+    app.run("assets.add", json!({"ids": [a]})).unwrap();
+    let row = json!({"format": "png", "scale": "1x", "suffix": ""});
+    app.run("assets.settings.set", json!({"formats": [row.clone(), row], "subfolders": false})).unwrap();
+    let mut p = panel(app);
+    p.click("Export");
+    let log = log.borrow();
+    let downloads: Vec<&str> = log.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(downloads.len(), 1, "{downloads:?}");
+    assert!(downloads[0].ends_with(".png"), "{downloads:?}");
+}
+
 /// The panel menu applies and saves presets, and lists presets imported while it is open.
 #[test]
 fn the_preset_menu_applies_saves_and_lists_presets() {

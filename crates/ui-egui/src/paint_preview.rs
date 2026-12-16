@@ -145,6 +145,19 @@ pub fn gradient_chip_colors(gp: &GradientPaint, width: f32, height: f32, cols: u
         craft_geom::kurbo::Point::new(b.width() * i as f64 / cols as f64, b.height() * j as f64 / rows as f64)
     };
     let n = (cols + 1) * (rows + 1);
+    if let Some(contour) = gp.contour() {
+        let reach = b.width().min(b.height()) * 0.3;
+        let sample = gp.gradient.sampler();
+        return (0..n)
+            .map(|k| {
+                let p = at(k);
+                let from_edge = p.x.min(b.width() - p.x).min(p.y).min(b.height() - p.y);
+                let depth = (from_edge / reach).clamp(0.0, 1.0) as f32;
+                let t = if contour.direction == vectorcraft_color::ContourDirection::Inward { depth } else { 1.0 - depth };
+                rgba(sample(t))
+            })
+            .collect();
+    }
     if gp.gradient.kind == GradientKind::Freeform {
         let Some(painted) = vectorcraft_color::freeform::painted_box(b) else { return vec![Color32::TRANSPARENT; n] };
         let field = gp.freeform_on(painted).model_field(vectorcraft_color::freeform::spread_scale(painted));

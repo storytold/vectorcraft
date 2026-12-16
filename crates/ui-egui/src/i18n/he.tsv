@@ -2657,6 +2657,7 @@ swatch	Brown	חום
 	Changing the width or height in the Transform panel, the Properties panel or the Control bar changes the other in proportion.	שינוי הרוחב או הגובה בחלונית שינוי צורה, בחלונית מאפיינים או בסרגל הבקרה משנה את הממד השני באופן יחסי.
 	Changing these settings changes how raster effects look when exported, flattened or expanded.	שינוי הגדרות אלו משנה את המראה של אפקטי רסטר בעת ייצוא, שיטוח או הרחבה.
 	Channel	ערוץ
+	Channels	ערוצים
 	Channel 1	ערוץ 1
 	Channel 2	ערוץ 2
 	Channel 3	ערוץ 3

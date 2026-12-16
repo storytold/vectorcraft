@@ -431,6 +431,8 @@ pub struct DrawSnap {
 #[derive(PartialEq)]
 struct SnapKey {
     revision: (u64, u64),
+    /// A clipping path's live geometry can change which artwork edges are visible.
+    trim: u64,
     exclude: Vec<NodeId>,
     screen: Option<ScreenFrame>,
     isolation: Option<NodeId>,
@@ -445,6 +447,7 @@ impl SnapKey {
     fn of(cx: &ToolContext, exclude: &[NodeId]) -> Self {
         Self {
             revision: cx.revision,
+            trim: vectorcraft_effects::stroke::trim_key(),
             exclude: exclude.to_vec(),
             screen: cx.screen,
             isolation: cx.isolation,

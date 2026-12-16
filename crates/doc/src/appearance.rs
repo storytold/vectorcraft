@@ -290,10 +290,25 @@ impl Appearance {
     pub fn has_drawn_stroke(&self) -> bool {
         self.painted_strokes().any(|s| s.width > 0.0 && s.opacity > 0.0)
     }
+    /// Returns whether a container uses this appearance to paint its members' shapes.
+    pub fn paints_members(&self) -> bool {
+        self.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if f.visible && !f.paint.is_none()))
+            || self.painted_strokes().any(|s| s.width > 0.0)
+    }
     /// Largest distance the painted area can extend beyond any geometry (see
     /// [`StrokeLayer::reach`]); paths measure their own with [`Self::stroked_bounds`].
     pub fn outset(&self) -> f64 {
-        self.painted_strokes().map(StrokeLayer::reach).fold(0.0, f64::max)
+        self.painted_strokes().map(StrokeLayer::reach).fold(self.fill_outset(), f64::max)
+    }
+    /// How far a visible contour fill grows past the path's own bounds.
+    pub(crate) fn fill_outset(&self) -> f64 {
+        self.items
+            .iter()
+            .filter_map(|it| match it {
+                AppearanceItem::Fill(f) if f.visible && f.opacity > 0.0 => Some(f.paint.contour_outset()),
+                _ => None,
+            })
+            .fold(0.0, f64::max)
     }
     /// Scale stroke weights, dash lengths and dash offsets (Scale Strokes & Effects).
     pub fn scale_strokes(&mut self, s: f64) {
@@ -599,7 +614,7 @@ impl Appearance {
 
 /// The most fills, strokes or effects a stack may have to be matched against another's
 /// ([`align`]); a larger stack shares nothing with the others.
-const MAX_ALIGNED: usize = 1024;
+pub const MAX_ALIGNED: usize = 1024;
 
 /// Where each entry of `first` is in `other`: the entries equal in both (`same`), matched in their
 /// stacking order (a longest common subsequence, so the matches never cross), by index into

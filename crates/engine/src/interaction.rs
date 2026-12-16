@@ -25,11 +25,17 @@ pub struct Interaction {
     /// baseline advances it to the document's next revision.
     pub revision: u64,
     pub preview: Option<(String, Value)>,
+    /// Whether the stored matrix should report pixel alignment when reapplied.
+    pub(crate) preview_warn_on_snap: bool,
     /// The preview is queued for release rather than already applied.
     pub(crate) preview_queued: bool,
     /// Successful direct commands already applied, retained for replay on commit.
     /// A replacement preview discards them along with the document they changed.
     pub(crate) preview_commands: Vec<(String, Value)>,
+    /// A direct command changed the drawing preview's selection.
+    pub(crate) preview_selection_changed: bool,
+    /// The drawing preview has explicit new-art paints that automatic reselection should keep.
+    pub(crate) preview_defaults_only: bool,
     /// The active tool began it (a drag): a command from outside the tool runs as a step of its
     /// own under it ([`crate::Session::outside_interaction`]). A dialog or a panel that begins an
     /// interaction runs its commands inside it.
@@ -93,6 +99,10 @@ pub struct Interaction {
     /// A switch to another document keeps the previews as one undo step in this one, as a panel field's scrub keeps
     /// its edits; otherwise the switch cancels the interaction, as it does a drag.
     pub keep_on_switch: bool,
+    /// A Character or Paragraph panel field's gesture on the Type tool's text began it: a command from outside it runs as
+    /// its own undo step and the field's preview is applied again on that command's result, and typing or a key for the
+    /// active tool keeps the preview first as its own undo step.
+    pub field_preview: bool,
     /// The selected gradient stop, midpoint and freeform point for the interaction's document baseline: the undo step
     /// keeps them. Rebasing onto an outside command's document also takes the marks that command left.
     pub(crate) gradient_marks: crate::cmd::gradient::GradientMarks,
@@ -101,13 +111,19 @@ pub struct Interaction {
 }
 
 impl Interaction {
+    pub(crate) fn clear_preview_commands(&mut self) {
+        self.preview_commands.clear();
+        self.preview_selection_changed = false;
+        self.preview_defaults_only = false;
+    }
+
     /// Tentative new-art paints restored when this preview is canceled or its scope is rolled back.
     pub(crate) fn canceled_paint(&self, tool_paints: bool, new_art_basic: bool) -> Option<vectorcraft_tools::PaintDefaults> {
         (tool_paints
             || self.tool_paints
             || self.used_defaults_only
             || self.preserve_paint_on_cancel
-            || self.preview.iter().chain(&self.preview_commands).any(|(id, p)| id == "command.batch" || crate::cmd::asks_defaults_only(p))
+            || self.preview.iter().chain(&self.preview_commands).any(|(id, p)| id == "command.batch" || crate::cmd::asks_defaults_only(id, p))
             || self.color_mode_paints.is_some()
             || self.inherited_preview_paint.is_some()
             || self.inherited_preview_paint_used
@@ -134,6 +150,8 @@ pub(crate) struct HeldInteraction {
     /// The [`crate::DocState::uid`] of the interaction's document.
     pub(crate) uid: u64,
     pub(crate) interaction: Interaction,
+    /// The frame the Type tool edits when the command begins during a field gesture without a preview.
+    pub(crate) field_editing: Option<u64>,
     /// The document and the selection on show when the command began, when a preview had changed
     /// them from the interaction's snapshot.
     pub(crate) shown: Option<(Arc<Document>, Selection)>,
@@ -230,8 +248,12 @@ pub struct UndoGroup {
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
     /// The selected gradient stop, midpoint and freeform point when the group began.
     pub(crate) gradient_marks: crate::cmd::gradient::GradientMarks,
-    /// The document before the group's first edit, as the undo step that edit recorded keeps it.
+    /// The document snapshot in the group's current undo step, while that step is on Undo.
     pub(crate) first: Option<Arc<Document>>,
+    /// The redo steps cleared by the group's latest undo step, which a joined scope can restore.
+    pub(crate) redo: Vec<crate::HistoryEntry>,
+    /// The earlier cleared redo steps that remain valid if the group is canceled.
+    pub(crate) earlier_redo: Vec<crate::HistoryEntry>,
     /// The numbers of the journal entries made in the group's document while it was open: a canceled
     /// group drops them. An entry that changed the active document has the index of the document it
     /// left active, and a canceled group turns it into that change.
@@ -248,10 +270,15 @@ pub struct UndoGroup {
     pub(crate) isolation_changes: crate::doc_state::IsolationChanges,
 }
 
-/// A `command.batch` journal entry's number and the steps of it that belong to an undo group, each
-/// with the index of the document it left active when it changed the active document
+/// A `command.batch` journal entry's number and the steps of it that belong to an undo group
 /// ([`UndoGroup::steps`]).
-pub(crate) type BatchSteps = (usize, Vec<(usize, Option<usize>)>);
+pub(crate) type BatchSteps = (usize, Vec<(usize, BatchUndoStep)>);
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum BatchUndoStep {
+    Command(Option<usize>),
+    Selection,
+}
 
 /// One undo step begun with [`Session::begin_undo_scope`], which [`Session::end_undo_scope`] ends.
 #[derive(Clone, Debug)]
