@@ -57,21 +57,27 @@ fn params() -> Vec<Param> {
     let all = formats();
     let choices = all.iter().map(|f| (f.id, f.label));
     // An exporter plug-in writes the whole document: Use Artboards is not its to apply.
-    let whole: Vec<&str> = all.iter().filter(|f| !from_plugin(f)).map(|f| f.id).collect();
+    let artboard_formats: Vec<&str> = all.iter().filter(|f| !from_plugin(f)).map(|f| f.id).collect();
     vec![
         Param::new(
             "format",
             tl!("Format:"),
             ParamKind::choice(choices.map(|(id, label)| (id.to_string(), Label::from(label))).collect(), Some("png".into())),
         ),
-        Param::new("useArtboards", tl!("Use Artboards"), ParamKind::bool(false)).enabled_when_in("format", whole),
+        Param::new("useArtboards", tl!("Use Artboards"), ParamKind::bool(false)).enabled_when_in("format", artboard_formats.iter().copied()),
         Param::new(
             "all",
             tl!("Artboards"),
             ParamKind::radio(vec![("true".into(), Label::from(tl!("All"))), ("false".into(), Label::from(tl!("Range:")))], Some("true".into())),
         )
+        .enabled_when_in("format", artboard_formats.iter().copied())
         .enabled_when("useArtboards", true),
-        Param::new("range", tl!("Range:"), ParamKind::text("")).hide_caption().hint("1-3, 5").enabled_when("all", "false"),
+        Param::new("range", tl!("Range:"), ParamKind::text(""))
+            .hide_caption()
+            .hint("1-3, 5")
+            .enabled_when_in("format", artboard_formats)
+            .enabled_when("useArtboards", true)
+            .enabled_when("all", "false"),
     ]
 }
 

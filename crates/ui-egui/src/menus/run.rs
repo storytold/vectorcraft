@@ -11,6 +11,32 @@ use super::{Brightness, Face, SaveMode, Value, VectorcraftApp, io, json, next_zo
 use crate::UiState;
 use crate::i18n::LangExt as _;
 
+/// Zoom In (`up`) and Zoom Out: the next zoom stop, the selection in the middle (Selection & Anchor Display › Zoom to
+/// Selection), eased from the view before. The keyboard's own path: it does not wait for a tool edit to finish.
+pub(crate) fn zoom_view(app: &mut VectorcraftApp, up: bool, ease: bool) -> Result<Value, String> {
+    let print = app.print_ppi();
+    let focus = if app.session.prefs.zoom_to_selection { app.selection_box().map(|b| b.center()) } else { None };
+    let before = app.view().copied();
+    let result = match app.view_mut() {
+        Some(v) => {
+            v.zoom = next_zoom(v.zoom, up, print);
+            v.fit_zoom = None;
+            if let Some(c) = focus {
+                v.center = c;
+            }
+            Ok(json!({"zoom": crate::state::zoom_display_percent(v.zoom, print)}))
+        }
+        None => Err("no document".into()),
+    };
+    if ease
+        && let Some(before) = before
+        && app.view().is_some_and(|v| v.zoom != before.zoom || v.center != before.center)
+    {
+        app.ease_view(before);
+    }
+    result
+}
+
 /// Canonical panel id for `window.panel`: a dock tab's or an icon panel's id or display label,
 /// matched case-insensitively (`"Layers"`, `"swatches"`, `"Color Guide"`), or a library or plug-in
 /// panel's id as it is (`library:swatches:pastels`, `plugin:org.example.shapes`).
@@ -233,6 +259,13 @@ fn run_ui_part1(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             Some(path) => io::open_reporting(app, &path),
             None => Err("no such recent file".into()),
         },
+        "type.createFont" => {
+            if !p.is_null() && !p.as_object().is_some_and(|params| params.is_empty()) {
+                return Some(Err("Create Font takes no parameters.".into()));
+            }
+            app.ui.font_studio.get_or_insert_with(Default::default).open = true;
+            Ok(Value::Null)
+        }
         "type.findFont" => {
             crate::find_font::open(app);
             Ok(Value::Null)
@@ -396,6 +429,7 @@ fn run_ui_part3(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "type.highlightFontSize" => crate::panels::character::highlight(app, crate::panels::character::Field::FontSize),
         "type.highlightKerning" => crate::panels::character::highlight(app, crate::panels::character::Field::Kerning),
         "type.highlightTracking" => crate::panels::character::highlight(app, crate::panels::character::Field::Tracking),
+        "window.focusSelectionProperties" => crate::panels::properties::focus_selection(app),
         "type.underline" => crate::panels::character::toggle_underline(app),
         "type.superscript" => crate::panels::character::toggle_position(app, "superscript"),
         "type.subscript" => crate::panels::character::toggle_position(app, "subscript"),
@@ -474,23 +508,7 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
     };
     let r = match id {
         "view.snapToPoint" => flag(&mut app.ui.view.snap_to_point),
-        "view.zoomIn" | "view.zoomOut" => {
-            let up = id == "view.zoomIn";
-            let print = app.print_ppi();
-            // Selection & Anchor Display › Zoom to Selection: the selection comes to the middle.
-            let focus = if app.session.prefs.zoom_to_selection { app.selection_box().map(|b| b.center()) } else { None };
-            match app.view_mut() {
-                Some(v) => {
-                    v.zoom = next_zoom(v.zoom, up, print);
-                    v.fit_zoom = None;
-                    if let Some(c) = focus {
-                        v.center = c;
-                    }
-                    Ok(json!({"zoom": crate::state::zoom_display_percent(v.zoom, print)}))
-                }
-                None => Err("no document".into()),
-            }
-        }
+        "view.zoomIn" | "view.zoomOut" => zoom_view(app, id == "view.zoomIn", false),
         "view.setZoom" => {
             let print = app.print_ppi();
             let (zoom, center) = match opt_number(p, "zoom").and_then(|z| Ok((z, opt_point(p, "center")?))) {
@@ -648,7 +666,11 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         }
         "window.toolbarAdvanced" => opt_bool(p, "advanced").and_then(|advanced| match advanced {
             Some(advanced) => crate::edit_toolbar::pick_layout(app, advanced).map(|()| json!(advanced)),
-            None => flag(&mut app.ui.toolbar_advanced),
+            None => {
+                let advanced = !app.ui.toolbar_advanced;
+                crate::edit_toolbar::set_layout(app, advanced);
+                Ok(json!(advanced))
+            }
         }),
         "imageTrace.preview" => opt_bool(p, "on").map(|on| {
             let on = on.unwrap_or(!app.ui.image_trace_preview);
@@ -724,23 +746,22 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             Ok(Value::Null)
         }
         "tool.quickPen.flipArc" => {
-            // C's flip, for the toolbar's Flip Arc button: false, with nothing changed beyond the
-            // edit finished first, while the last piece of the path being drawn is not a sharp-corner
-            // arc. Input held for an edit is finished first, so the key is made now rather than
-            // held; when that fails the error is returned and the flip is not made.
+            // The toolbar uses the same flip target as C. Settle queued input first so the command
+            // reports whether the flip was available when it ran.
             match app.session.finish_tool_edit() {
                 Ok(reqs) => crate::canvas::apply_requests(app, Ok(reqs)),
                 Err(e) => return Some(Err(e.to_string())),
             }
             let view = app.view_info();
             let key = vectorcraft_tools::ToolKey::Letter('c');
-            if app.session.tool_id() != vectorcraft_tools::quickpen::ID || !app.session.tool_claims_key(key, view) {
+            let before = app.session.tool_key_toggle_state(key, view);
+            if app.session.tool_id() != vectorcraft_tools::quickpen::ID || before.is_none() {
                 return Some(Ok(json!(false)));
             }
             match app.session.tool_key(key, vectorcraft_tools::Mods::default(), view) {
                 Ok(reqs) => {
                     crate::canvas::apply_requests(app, Ok(reqs));
-                    Ok(json!(true))
+                    Ok(json!(app.session.tool_key_toggle_state(key, view) != before))
                 }
                 Err(e) => Err(e.to_string()),
             }
@@ -748,7 +769,8 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "tool.quickPen.arcLarger" | "tool.quickPen.arcSmaller" => {
             // `]` or `[`, for Ctrl+wheel over the canvas: the arc size 15° larger or smaller. Input
             // held for an edit is finished first, as for Flip Arc. False, with nothing changed beyond
-            // that, while the Quick Pen tool is not active or the step would leave 1° to 359°.
+            // that, while the Quick Pen tool is not active, the step would leave 1° to 359°, or
+            // the resized arc would leave the canvas.
             match app.session.finish_tool_edit() {
                 Ok(reqs) => crate::canvas::apply_requests(app, Ok(reqs)),
                 Err(e) => return Some(Err(e.to_string())),
@@ -784,6 +806,7 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             Some(ctx) => {
                 let hidden = crate::panel_docking::tab_hidden(app);
                 request_chrome_toggle(&ctx, egui::ViewportId::ROOT, if hidden { ChromeToggle::ShowPanels } else { ChromeToggle::Panels });
+                crate::panel_docking::invalidate_visibility(app);
                 Ok(json!(hidden))
             }
             None => Err("no window".into()),
@@ -793,6 +816,7 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             Some(ctx) => {
                 let hidden = craft::ui::shell::chrome_state(&ctx, egui::ViewportId::ROOT).panels_hidden;
                 request_chrome_toggle(&ctx, egui::ViewportId::ROOT, if hidden { ChromeToggle::ShowPanels } else { ChromeToggle::PanelsKeepTools });
+                crate::panel_docking::invalidate_visibility(app);
                 if !hidden {
                     app.ui.open_panel = None;
                 }
@@ -830,6 +854,13 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             switched.map(|()| json!({"tool": app.session.tool_id()}))
         }
         "tool.switchSelectionTools" => {
+            if app.session.prefs.keep_drawing_tool_during_selection_hold
+                && let Some(ctx) = app.ui_ctx.as_ref().filter(|ctx| ctx.input(|input| input.focused))
+                && let Some(tool) = app.session.switch_lent_selection_tool(&crate::canvas::held_mods(ctx), true)
+            {
+                app.canvas.hover_cursor = None;
+                return Some(Ok(json!({"tool": tool})));
+            }
             let tool = if app.session.tool_id() == "selection" { "directSelection" } else { "selection" };
             app.try_select_tool(tool).map(|()| json!({"tool": app.session.tool_id()}))
         }
@@ -1162,6 +1193,7 @@ fn run_ui_part10(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
         "ui.savePdfDialog" => crate::dialogs::open_save_pdf(app, p),
         crate::dialogs::save_pdf::SAVE_SUMMARY => crate::dialogs::save_pdf::save_summary(app, p),
 
+        "file.exportAs" if p.get("format").is_some_and(|v| !v.is_string()) => Err("`format` must be a string".into()),
         "file.exportAs" if s("path").is_none() => {
             crate::dialogs::open_export_as(app, s("format").as_deref(), p);
             Ok(Value::Null)
@@ -1179,6 +1211,7 @@ fn run_ui_part11(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
         "ui.fileInfoDialog" => crate::dialogs::file_info::open(app),
         "ui.rasterEffectsSettingsDialog" => crate::dialogs::raster_effects::open(app),
         "ui.effectGalleryDialog" => crate::dialogs::effect_gallery::open(app, p),
+        "ui.threeDMaterials" => crate::panels::three_d::open_materials(app),
         "ui.pdfPresetsDialog" => {
             crate::dialogs::pdf_presets::open(app, s("selected").as_deref());
             Ok(Value::Null)
@@ -1273,6 +1306,8 @@ fn run_ui_part12(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
                 json!({ "assets": ids })
             })
         }
+        // Object › Collect for Export and the Layers panel's entries: the new assets shown in Asset Export.
+        "ui.collectForExport" => crate::panels::asset_export::collect_and_show(app, p),
         "css.copy" => crate::panels::css_properties::copy(app, p),
         "css.exportFile" => crate::panels::css_properties::export_file(app, p),
         // File → Print…: its dialog; with params, print (or save the job as a PDF) without it.

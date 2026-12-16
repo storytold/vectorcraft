@@ -11,6 +11,7 @@ use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, ParamResult};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 
+use super::color_context::ColorContext;
 use super::host::{HeldOptions, open_held_with};
 use super::swatch_options::{NO_WINDOW, color_of, colour_fields, colour_params, colour_rows, hosted, name_row, with_dialog};
 use crate::VectorcraftApp;
@@ -28,6 +29,7 @@ pub(crate) struct Open {
     auto: String,
     /// The drawing that supplied the paint and the possible colour group, and its revert count.
     document: (u64, u64),
+    color_context: ColorContext,
 }
 
 /// Open New Swatch for the active paint, going into color `group`. A color opens as a spot color
@@ -36,6 +38,8 @@ pub fn open(app: &mut VectorcraftApp, spot: bool, global: bool, group: Option<&s
     let paint = crate::panels::active_paint(app);
     let source = app.session.active().ok_or("no document open")?;
     let document = (source.uid, source.reverts);
+    let color_context = ColorContext::new(&source.doc);
+    let confirmation_context = color_context.clone();
     let name = source.doc.new_swatch_name(&paint);
     let mut fields = DialogFields::new();
     fields.set("name", name.as_str());
@@ -57,13 +61,14 @@ pub fn open(app: &mut VectorcraftApp, spot: bool, global: bool, group: Option<&s
         if active.reverts != document.1 {
             return Err(tl!("The document was reverted. Reopen this dialog to continue.").into());
         }
+        confirmation_context.validate(&active.doc)?;
         app.run("swatch.new", params(kept.as_ref(), &group, &answer.fields))?;
         app.ui.new_swatch = None;
         Ok(())
     };
     let options = HeldOptions { parent: None, cancel: Some(Box::new(|app: &mut VectorcraftApp| app.ui.new_swatch = None)) };
     let id = open_held_with(app, dialog, ok, options).ok_or(NO_WINDOW)?;
-    app.ui.new_swatch = Some(Open { id, auto: name, document });
+    app.ui.new_swatch = Some(Open { id, auto: name, document, color_context });
     Ok(Value::Null)
 }
 
@@ -71,6 +76,9 @@ pub fn open(app: &mut VectorcraftApp, spot: bool, global: bool, group: Option<&s
 /// colour row asked for.
 pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     let Some(open) = app.ui.new_swatch.as_ref().filter(|o| app.session.active().is_some_and(|st| (st.uid, st.reverts) == o.document)) else { return };
+    if app.session.active().is_some_and(|st| open.color_context.validate(&st.doc).is_err()) {
+        return;
+    }
     let (id, auto) = (open.id, open.auto.clone());
     super::swatch_options::correct(app, id);
     let Some(fields) = with_dialog(app, id, |d| d.fields().clone()) else { return };

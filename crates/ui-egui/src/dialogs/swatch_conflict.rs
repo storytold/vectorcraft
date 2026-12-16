@@ -9,7 +9,7 @@
 use craft::theme::Srgba;
 use craft::ui::choice::{Checkbox, Radio, RadioGroup, Swatch};
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
-use craft::ui::dialog::{DialogId, DialogResult as Answer, DialogStack, FieldRefusal, Prompt, StackDialog, dialog_id};
+use craft::ui::dialog::{DialogHost, DialogId, DialogResult as Answer, DialogStack, FieldRefusal, Prompt, StackDialog, dialog_id};
 use craft::ui::display::Text;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::runtime::env::Env;
@@ -99,6 +99,12 @@ impl SwatchConflictDialog {
         self.conflicts.len() > 1
     }
 
+    /// Whether OK asks about the next conflict instead of answering the paste: conflicts are left after this one and
+    /// Apply to All is off.
+    fn asks_next(&self) -> bool {
+        !self.apply_to_all && self.index + 1 < self.conflicts.len()
+    }
+
     /// Records the answer. With conflicts left (and Apply to All off) it asks about the next one and answers
     /// `None`; else it answers the paste's value.
     fn answer(&mut self) -> Option<Value> {
@@ -107,7 +113,7 @@ impl SwatchConflictDialog {
         for name in answered.iter().filter_map(|c| c["name"].as_str()) {
             self.choices.insert(name.to_owned(), json!(self.choice.id()));
         }
-        if !self.apply_to_all && i + 1 < self.conflicts.len() {
+        if self.asks_next() {
             self.index = i + 1;
             // The press that answered this one closed the prompt's own open state.
             self.open = true;
@@ -226,6 +232,33 @@ pub fn ask(app: &mut VectorcraftApp, command: &str, params: &Value) -> Option<Re
     let Some(host) = app.dialogs() else { return Some(Err(NO_WINDOW.into())) };
     host.with(|h| h.open(dialog));
     Some(Ok(json!({ "dialog": KIND })))
+}
+
+/// `ui.dialog.confirm {dialog, choice?}` on the open question while OK asks about the next conflict: sets `choice` when
+/// it is given, records the answer, asks about the next conflict and replies null, as OK in the window does. `None`
+/// when `params` names another dialog, a dialog is open over the question, or OK answers the paste: the host's confirm
+/// then refuses or closes the question.
+pub(crate) fn confirm_next(host: &mut DialogHost, ctx: &Context, params: &Value) -> Option<Result<Value, String>> {
+    let id = craft::automation::dialogs::dialog_id(host, params).ok().filter(|id| *id == dialog_id(KIND))?;
+    if host.stack().has_child(id) {
+        return None;
+    }
+    // A null `choice` counts as left out, as the host's confirm reads it.
+    let params = match craft::automation::protocol::Params(params).only(None, &["dialog", "choice"]) {
+        Ok(params) => params,
+        Err(e) => return Some(Err(e)),
+    };
+    let dialog = host.get_mut_by_id::<SwatchConflictDialog>(id)?;
+    if let Some(choice) = params.get("choice")
+        && let Err(e) = dialog.set_json_field(ctx, "choice", choice.clone())
+    {
+        return Some(Err(e));
+    }
+    if !dialog.asks_next() {
+        return None;
+    }
+    dialog.answer();
+    Some(Ok(Value::Null))
 }
 
 /// The id of the open question, for the paste to take its answer by; `None` when none is open.

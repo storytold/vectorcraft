@@ -12,6 +12,7 @@ pub fn click_target(label: &str, id: &str, p: &Value) -> (String, Value) {
         && !matches!(
             id,
             "effect.dialog"
+                | "edit.preferences"
                 | "window.panel"
                 | "window.brightness"
                 | "view.screenMode"
@@ -203,6 +204,13 @@ fn open_view_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
     // Pixel Snapping Options: a dialog with the current options.
     if id == "view.snapToPixel.options" && p.as_object().is_none_or(|o| o.is_empty()) {
         crate::dialogs::pixel_snap_options::open(app);
+        return true;
+    }
+    // Repeat Options on a Repeater: the Repeater panel holds its options.
+    if id == "object.repeat.options" && p.as_object().is_none_or(|o| o.is_empty()) && crate::panels::repeater::any_selected(app) {
+        if let Err(e) = crate::panel_docking::reveal_panel(app, crate::panels::repeater::ID) {
+            app.status(e);
+        }
         return true;
     }
     // Repeat Options: a dialog with the selected repeat's current values.
@@ -400,4 +408,29 @@ fn open_object_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
         return true;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeat_options_opens_the_repeater_panel_only_without_params() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({})).unwrap();
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
+        app.run("shape.rectangle", json!({"x": 150, "y": 0, "width": 10, "height": 10})).unwrap();
+        app.run("select.all", json!({})).unwrap();
+        app.run("object.repeater.make", json!({})).unwrap();
+        let before = app.session.active().unwrap().doc.clone();
+        let steps = app.session.active().unwrap().history.undo.len();
+        invoke(&mut app, "object.repeat.options", json!({}));
+        assert!(crate::panel_docking::showing(&app.ui, "repeater"));
+        app.ui.open_panel = None;
+        invoke(&mut app, "object.repeat.options", json!({"hSpacing": 5}));
+        assert!(app.ui.open_panel.is_none(), "params reach the engine instead of opening the panel");
+        assert!(app.ui.status.contains("object.repeater.options"), "{}", app.ui.status);
+        assert_eq!(app.session.active().unwrap().doc, before);
+        assert_eq!(app.session.active().unwrap().history.undo.len(), steps);
+    }
 }

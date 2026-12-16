@@ -29,7 +29,7 @@ fn frame(app: &mut VectorcraftApp, ctx: &egui::Context, (native, ui_zoom): (f32,
 /// A 512 × 512 pt document shown at `native` device pixels a point and UI Scaling `ui_zoom`, with a
 /// controlled render worker, and the receiver of the frames it is asked to render. Display Print
 /// Size at 100% Zoom is off, so 100% is one document point per screen point.
-fn shown(native: f32, ui_zoom: f32) -> (VectorcraftApp, egui::Context, std::sync::mpsc::Receiver<crate::render_worker::Job>) {
+fn shown(native: f32, ui_zoom: f32) -> (VectorcraftApp, egui::Context, crate::render_worker::Jobs) {
     let ctx = crate::testing::ui_context();
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.session.execute("prefs.set", &json!({"key": "displayPrintSize", "value": false})).unwrap();
@@ -49,8 +49,8 @@ fn shown(native: f32, ui_zoom: f32) -> (VectorcraftApp, egui::Context, std::sync
 }
 
 /// The view matrix of the last frame the canvas asked the worker to render.
-fn rendered(jobs: &std::sync::mpsc::Receiver<crate::render_worker::Job>) -> Affine {
-    jobs.try_iter().last().expect("a frame was rendered").view
+fn rendered(jobs: &crate::render_worker::Jobs) -> Affine {
+    jobs.try_recv().expect("a frame was rendered").view
 }
 
 /// The device pixels between two document points in the frame `view` renders.
@@ -87,7 +87,7 @@ fn pixel_preview_compares_a_document_pixel_with_a_device_pixel() {
             app.ui.view.pixel_preview = true;
             app.run("view.setZoom", json!({"zoom": zoom * 100.0})).unwrap();
             frame(&mut app, &ctx, (native, ui_zoom), vec![]);
-            let job = jobs.try_iter().last().expect("a frame was rendered");
+            let job = jobs.try_recv().expect("a frame was rendered");
             assert_eq!(job.key.pixel.is_some(), pixels, "{native} device pixels a point at {zoom}, UI Scaling {ui_zoom}×");
         }
     }
