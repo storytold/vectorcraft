@@ -23,6 +23,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "Runs the scripts in the Startup Scripts folder when VectorCraft starts and before each script from File › Scripts; not in Safe Mode.",
     ),
     ("antiAliasedArtwork", "Smooths the edges of artwork on the canvas."),
+    ("showContourGradient", "Offers a gradient type that follows the outline of the painted shape."),
     (
         "selectSameTintPercent",
         "Select › Same › Fill Color, Stroke Color and Fill & Stroke match only the same tint of a global or spot swatch, not any tint of it.",

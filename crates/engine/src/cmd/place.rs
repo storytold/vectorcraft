@@ -453,7 +453,7 @@ fn load_into(
         if let Some(o) = &opened {
             opts.text_as = opts.text_as_for(format.id, fileio::carries_copy(o));
         }
-        let a = pdf_art(src.name, (&src.bytes, opened.as_ref(), true), src.path, page, opts, !crop, cmd)?;
+        let a = pdf_art(src.name, (&src.bytes, opened.as_ref(), true), Some(super::links::LinkBase::file(src.path)), page, opts, !crop, cmd)?;
         let art = Art::Vector { src: Box::new(a.doc), nodes: a.nodes, clip: a.clip };
         return Ok(Loaded { name, format, art, natural: a.frame, warnings: a.warnings, link: None, board: None });
     }
@@ -598,18 +598,18 @@ fn psd_objects(layers: &[Arc<Node>]) -> Vec<Node> {
         .collect()
 }
 
-/// Page `page` (1-based) of the PDF/.ai/.ait file `src` (`bytes`, read from `path` when there is
-/// one) as art to place: clipped to the box `opts.crop` names, or (`bounding`) the bounds of its
+/// Page `page` (1-based) of the PDF/.ai/.ait file `src` (`bytes`) as art to place: clipped to the box `opts.crop` names, or (`bounding`) the bounds of its
 /// art; read with `opts.password`. Only the page placed is read. A .ai saved without PDF
 /// compatibility is read from its editing data, as it opens, and placed as an EPS is: the art on
 /// artboard `page`, its linked images found from its folder. So is page 1 of a .ai or PDF whose
 /// PDF part can't be read. `opened`, when given, is the PDF `bytes` already read
 /// ([`vectorcraft_pdf::open_pdf`] with `opts`' password): its pages are read without reading the
 /// file again. `check_attachment` is false when the linked-pages importer already checked it once.
+/// When `base` is absent, output recovery verifies and resolves the editing data's stored links.
 pub(crate) fn pdf_art(
     src: &str,
     (bytes, opened, check_attachment): (&[u8], Option<&vectorcraft_pdf::Opened>, bool),
-    path: Option<&str>,
+    base: Option<super::links::LinkBase<'_>>,
     page: usize,
     opts: fileio::LoadOptions,
     bounding: bool,
@@ -646,8 +646,11 @@ pub(crate) fn pdf_art(
     // Linked images show their files, found from its folder. Its placed documents can place this
     // file again: one already being read further up, or past the most nested reads, keeps its links
     // as stored, as a VectorCraft document's do.
-    if alone && let Some(_reading) = document::Reading::enter(bytes) {
-        super::links::resolve(&mut doc, super::links::LinkBase::file(path), false, false);
+    if alone
+        && let Some(base) = base
+        && let Some(_reading) = document::Reading::enter(bytes)
+    {
+        super::links::resolve(&mut doc, base, false, false);
     }
     // A nested read Cancel cut short leaves a link unresolved; such art isn't returned to be cached.
     vectorcraft_doc::cancel::check()?;
@@ -669,12 +672,22 @@ pub(crate) fn pdf_art(
     let clip = (!bounding).then_some(board);
     let frame = clip.or_else(|| shown_bounds(&symbols, &nodes));
     let frame = frame.filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| bad(cmd, format!("`{name}` has no art to place")))?;
-    Ok(document::DocumentArt { doc, nodes, clip, frame, warnings, editing_data: alone })
+    let source_layers = if alone && base.is_none() { layers } else { vec![] };
+    Ok(document::DocumentArt { doc, nodes, clip, frame, warnings, editing_data: alone, source_layers })
 }
 
 /// A thumbnail document of the requested zero-based page, with the same artwork and frame as File Place.
 pub fn pdf_preview_document(name: &str, bytes: &[u8], path: Option<&str>, page: usize, opts: &fileio::LoadOptions) -> Option<Document> {
-    let art = pdf_art(name, (bytes, None, true), path, page.checked_add(1)?, opts.clone(), opts.crop == CropTo::Bounding, "file.place").ok()?;
+    let art = pdf_art(
+        name,
+        (bytes, None, true),
+        Some(super::links::LinkBase::file(path)),
+        page.checked_add(1)?,
+        opts.clone(),
+        opts.crop == CropTo::Bounding,
+        "file.place",
+    )
+    .ok()?;
     let mut doc = art.doc;
     let mut board = doc.artboards.get(if art.editing_data { page } else { 0 })?.clone();
     board.rect = art.frame;

@@ -13,7 +13,12 @@ pub(crate) fn drawable(control: Rect, view: Affine, n: &Node) -> bool {
     let b = view.transform_rect_bbox(control);
     let scale = view.determinant().abs().sqrt();
     let widest = n.appearance.items.iter().filter_map(|i| if let AppearanceItem::Stroke(st) = i { Some(st.width) } else { None }).fold(0.0, f64::max);
-    [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite() && v.abs() <= MAX_DEVICE) && (widest * scale).is_finite() && widest * scale <= MAX_DEVICE
+    device_bounds(b) && (widest * scale).is_finite() && widest * scale <= MAX_DEVICE
+}
+
+/// Whether a box can be handed to the rasterizer in device coordinates.
+pub(crate) fn device_bounds(b: Rect) -> bool {
+    [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite() && v.abs() <= MAX_DEVICE)
 }
 
 /// Exactly one visible painted item, a fill with its own Normal blend and full opacity (one

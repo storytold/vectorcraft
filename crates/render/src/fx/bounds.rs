@@ -1239,7 +1239,7 @@ fn placed_live_effect_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 /// ([`Node::visual_bounds_with`]) doesn't.
 fn glyphs_box(t: &vectorcraft_doc::TextObject, outset: f64) -> Option<Rect> {
     let b = t.cached_bounds.unwrap_or_else(|| vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
-    let o = outset.max(t.char_stroke_reach());
+    let o = outset.max(t.char_paint_reach());
     (b.width() > 0.0 || b.height() > 0.0).then(|| t.xf.transform_rect_bbox(b).inflate(o, o))
 }
 

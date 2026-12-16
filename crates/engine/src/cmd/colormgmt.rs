@@ -12,6 +12,7 @@
 //! Settings set them. A document drawn while another is in front draws through its own profiles
 //! ([`doc_cms`]).
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -32,6 +33,10 @@ pub mod proof_file;
 /// to `Document::color_profiles` on load).
 pub const PROFILES_KEY: &str = vectorcraft_doc::profiles::LEGACY_PROFILES_KEY;
 
+/// English command warning and desktop message catalog key for an unmeasurable black point.
+pub const CMYK_BPC_WARNING: &str =
+    "CMYK colors were converted without black-point compensation because a profile's black point could not be measured.";
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
@@ -39,7 +44,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Color Settings…",
             ["Edit"],
             Some("Cmd+Shift+K"),
-            "{rgb?: profile, cmyk?: profile (built in: \"VectorCraft Generic CMYK (SWOP-like)\" (default), \"VectorCraft Coated CMYK (FOGRA51)\" and \"VectorCraft Uncoated CMYK (FOGRA52)\" (computed from Fogra's characterization data), \"Device CMYK (uncalibrated)\"), intent?: \"perceptual\"|\"relative\"|\"saturation\"|\"absolute\", bpc?: bool, rgbPolicy?: \"off\"|\"preserveEmbedded\"|\"convert\", cmykPolicy?: \"off\"|\"preserveEmbedded\"|\"convert\"|\"preserveNumbers\", askMismatchOpen?: bool, askMismatchPaste?: bool, askMissingOpen?: bool (all false by default)} set the working spaces, the color management policies and the Ask boxes → {rgb, cmyk, intent, bpc, rgbPolicy, cmykPolicy, askMismatchOpen, askMismatchPaste, askMissingOpen, profiles: [{name, kind, builtin}]}. With askMismatchOpen or askMissingOpen on, the desktop app's File › Open asks what to do when the profile of a document's color mode is not the working space, or it has none (document.open takes the answer as profileChoice; it never asks); with askMismatchPaste on, Paste asks whether colors copied from a document with another profile keep their numbers or convert (edit.paste takes it as profileMismatch; see clipboard.profileMismatch). A policy decides what opening a document (document.open, file.newFromTemplate, file.revert) does with an RGB or CMYK profile it is tagged with that is not the working space: preserveEmbedded (default) keeps it; off and preserveNumbers take it off and keep the color numbers; convert converts the colors of that model into the working space with the intent and bpc and takes it off. The open reply's warnings name each profile taken off or converted, and a document a policy changed opens with unsaved changes. The desktop app and vectorcraft-cli keep them in `Color Settings.json` next to the preferences and use them again at the next start (not with VECTORCRAFT_NO_PREFS); saved settings naming a profile that is gone leave the defaults",
+            "{rgb?: profile, cmyk?: profile (built in: \"VectorCraft Generic CMYK (SWOP-like)\" (default), \"VectorCraft Coated CMYK (FOGRA51)\" and \"VectorCraft Uncoated CMYK (FOGRA52)\" (computed from Fogra's characterization data), \"Device CMYK (uncalibrated)\"), intent?: \"perceptual\"|\"relative\"|\"saturation\"|\"absolute\", bpc?: bool, rgbPolicy?: \"off\"|\"preserveEmbedded\"|\"convert\", cmykPolicy?: \"off\"|\"preserveEmbedded\"|\"convert\"|\"preserveNumbers\", askMismatchOpen?: bool, askMismatchPaste?: bool, askMissingOpen?: bool (all false by default)} set the working spaces, the color management policies and the Ask boxes → {rgb, cmyk, intent, bpc, rgbPolicy, cmykPolicy, askMismatchOpen, askMismatchPaste, askMissingOpen, profiles: [{name, kind, builtin}]}. With askMismatchOpen or askMissingOpen on, the desktop app's File › Open asks what to do when the profile of a document's color mode is not the working space, or it has none (document.open takes the answer as profileChoice; it never asks); with askMismatchPaste on, Paste asks whether colors copied from a document with another profile keep their numbers or convert (edit.paste takes it as profileMismatch; see clipboard.profileMismatch). A policy decides what opening a document (document.open, file.newFromTemplate, file.revert) does with an RGB or CMYK profile it is tagged with that is not the working space: preserveEmbedded (default) keeps it; off and preserveNumbers take it off and keep the color numbers; convert converts the colors of that model into the working space with the intent and bpc and takes it off. The open reply's warnings name each profile taken off or converted and report skipped black-point compensation. A document a policy changed opens with unsaved changes. The desktop app and vectorcraft-cli keep them in `Color Settings.json` next to the preferences and use them again at the next start (not with VECTORCRAFT_NO_PREFS); saved settings naming a profile that is gone leave the defaults",
             always,
             color_settings
         ),
@@ -996,13 +1001,17 @@ pub(crate) fn apply_open_policies_choosing(
         let dest = cms::working();
         let intent = working.intent;
         let (rgb_on, cmyk_on) = (from_rgb.is_some(), from_cmyk.is_some());
+        let bpc_skipped = Cell::new(false);
         let conv = |c: &Color| match c {
             Color::Rgb { .. } if rgb_on => source.convert_into(&dest, c, intent),
-            Color::Cmyk { .. } if cmyk_on => source.convert_into(&dest, c, intent),
+            Color::Cmyk { .. } if cmyk_on => convert_profile_inks(&source, &dest, c, intent, &bpc_skipped),
             _ => *c,
         };
         convert_colors(d, &conv);
         convert_setting_colors(d, &conv);
+        if bpc_skipped.get() {
+            notes.push(CMYK_BPC_WARNING.into());
+        }
     }
     if rgb_do.is_some() {
         d.color_profiles.rgb = None;
@@ -1198,7 +1207,8 @@ pub(crate) fn paste_mismatches(clip: &super::clipboard::Clipboard, d: &vectorcra
 /// there, whatever `choice` kept or converted and also without source profiles; Gray, Lab, CMYK
 /// and spot definitions in Lab keep their models. The mismatch lines report the profile step only.
 /// → the converted clipboard (`None` when nothing converts; its resources paste as another
-/// document's) and a line for each mismatched model (`{model, clipboard, document, choice}`).
+/// document's) and a line for each mismatched model
+/// (`{model, clipboard, document, choice, blackPointCompensationSkipped?}`).
 pub(crate) fn paste_profiles(
     clip: &super::clipboard::Clipboard,
     d: &vectorcraft_doc::Document,
@@ -1233,19 +1243,31 @@ pub(crate) fn paste_profiles(
     let source = clip.source_profiles.as_ref().map(|[from_rgb, from_cmyk]| cms::for_document(Some(from_rgb), Some(from_cmyk)));
     let dest = doc_cms(d);
     let intent = cms::working_settings().intent;
+    let bpc_skipped = Cell::new(false);
     let conv = |c: &Color| {
         let c = match (c, &source) {
             (Color::Rgb { .. }, Some(from)) if rgb_on => from.convert_into(&dest, c, intent),
-            (Color::Cmyk { .. }, Some(from)) if cmyk_on => from.convert_into(&dest, c, intent),
+            (Color::Cmyk { .. }, Some(from)) if cmyk_on => convert_profile_inks(from, &dest, c, intent, &bpc_skipped),
             _ => *c,
         };
         super::paint::stored_color(store.as_ref(), c)
     };
     let mut converted = clip.with_colors(&conv);
+    if bpc_skipped.get()
+        && let Some(line) = report.iter_mut().find(|line| line["model"] == "cmyk")
+    {
+        line["blackPointCompensationSkipped"] = json!(true);
+    }
     // Converted colors are not the source document's own: its resources of the same names are
     // compared with them, as another document's are.
     converted.colors_converted = true;
     (Some(converted), report)
+}
+
+fn convert_profile_inks(source: &cms::Cms, dest: &cms::Cms, color: &Color, intent: Intent, bpc_skipped: &Cell<bool>) -> Color {
+    let (converted, skipped) = source.convert_into_with_status(dest, color, intent);
+    bpc_skipped.set(bpc_skipped.get() || skipped);
+    converted
 }
 
 /// The colors of `d` outside its art that [`convert_colors`] leaves, converted with `conv`: each

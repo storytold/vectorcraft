@@ -10,6 +10,7 @@
 pub mod addons;
 mod brush_fx;
 mod changed;
+mod contour;
 mod dither;
 pub mod encode;
 mod freeform;

@@ -28,7 +28,7 @@ use vectorcraft_doc::{Document, Node, NodeId, NodeKind, OrientedBox};
 use vectorcraft_render::effects;
 
 use super::super::appearance::series_children_in_paint_order;
-use super::super::colorcmds::edit_if_changed;
+use super::super::colorcmds::{edit_if_changed, prepare_edit_if_changed};
 use super::super::edit::selected_roots;
 use super::super::graph::{capture_series_object_opacity, series_groups_among};
 use super::super::menucmds::whole_or;
@@ -200,10 +200,11 @@ fn transform_each(s: &mut Session, label: &str, p: &Value, strokes: bool, corner
     let ids: Vec<NodeId> = xfs.iter().map(|(id, _)| *id).collect();
     let mut sc = scaling(s, &p);
     sc.patterns = transform_patterns(s, &p, &ids)?;
-    s.edit(label, |d, _| {
+    s.edit_with_mesh_transforms(label, |d, _, record| {
         for (id, xf) in xfs {
             if let Some(n) = d.node_mut(*id) {
                 transform_node(n, *xf, sc, true);
+                record(*id, *xf, sc);
             }
         }
         Ok(())
@@ -337,7 +338,8 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
     sc.patterns = transform_patterns(s, &p, &ids)?;
     let last = items.len().saturating_sub(1);
     let natural = aligned_symbol_transforms(&s.doc()?.doc);
-    edit_if_changed(s, "Offset Objects", |before, d| {
+    let mut placements = Vec::with_capacity(items.len());
+    let ((), edited) = prepare_edit_if_changed(s, |before, d| {
         // Each one is moved (a pixel-aligned object snaps as it moves) and measured again, so the
         // next one starts from where the one before it ends up.
         let mut end: Option<f64> = None;
@@ -347,11 +349,14 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
         for (i, &(id, start, finish)) in items.iter().enumerate() {
             let shift = end.map_or(0.0, |e| e + gap - start);
             if shift.abs() <= 1e-9 {
+                placements.push((id, Affine::IDENTITY));
                 end = Some(finish);
                 continue;
             }
+            let xf = Affine::translate(if row { Vec2::new(shift, 0.0) } else { Vec2::new(0.0, shift) });
             if let Some(n) = d.node_mut(id) {
-                transform_node(n, Affine::translate(if row { Vec2::new(shift, 0.0) } else { Vec2::new(0.0, shift) }), sc, true);
+                transform_node(n, xf, sc, true);
+                placements.push((id, xf));
             }
             keep_symbol_instances_aligned(d, id, &natural);
             changed |= before.node(id) != d.node(id);
@@ -378,6 +383,15 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Ok(((), changed))
     })?;
+    if let Some(doc) = edited {
+        s.edit_with_mesh_transforms("Offset Objects", |d, _, record| {
+            *d = doc;
+            for (id, xf) in placements {
+                record(id, xf, sc);
+            }
+            Ok(())
+        })?;
+    }
     Ok(json!({ "count": items.len() }))
 }
 
@@ -529,11 +543,13 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let angle = s.doc()?.doc.bbox_angle(&[source]);
     let mut xfs = Vec::with_capacity(targets.len());
+    let mut unchanged = vec![source];
     // Where each turned target's reference point is before the match; it stays there.
     let mut pinned: HashMap<NodeId, Point> = HashMap::new();
     // The turned targets whose reference point is checked after pixel snapping.
     let mut checked: HashMap<NodeId, Point> = HashMap::new();
     let symbols = if rotate { aligned_symbols(&s.doc()?.doc) } else { HashMap::new() };
+    let still = |xf: &Affine| xf.as_coeffs().iter().zip(Affine::IDENTITY.as_coeffs()).all(|(a, b)| (a - b).abs() <= 1e-9);
     for &id in &targets {
         let turn = if rotate { craft_geom::normalize_deg(angle - s.doc()?.doc.bbox_angle(&[id])) } else { 0.0 };
         let Some(b) = s.transform_box(&[id]) else {
@@ -543,6 +559,7 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
             if turn.abs() > 1e-9 {
                 return Err(bad(C, format!("object {} has no bounds to rotate", id.0)));
             }
+            unchanged.push(id);
             continue;
         };
         let mut xf = Affine::IDENTITY;
@@ -574,10 +591,12 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
             let fit = Fit { at, refi: reference as usize, goal: match_goal(size, (w, h), b.rect), strokes, corners };
             xf = fit_turned(s, id, (xf, turned), fit).ok_or_else(|| bad(C, format!("object {} can't take the requested size", id.0)))?;
         }
-        xfs.push((id, xf));
+        if still(&xf) {
+            unchanged.push(id);
+        } else {
+            xfs.push((id, xf));
+        }
     }
-    let still = |xf: &Affine| xf.as_coeffs().iter().zip(Affine::IDENTITY.as_coeffs()).all(|(a, b)| (a - b).abs() <= 1e-9);
-    xfs.retain(|(_, xf)| !still(xf));
     let restack = stacking && !stacked_above(&s.doc()?.doc, source, &targets);
     let (mut placed, mut left) = (vec![], vec![]);
     if restack {
@@ -631,24 +650,31 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
     sc.patterns = transform_patterns(s, &q, &ids)?;
     let measure = s.bounds_measure();
     let before = s.doc()?.doc.clone();
-    s.edit("Match Objects", |d, _| {
-        for (id, xf) in &xfs {
-            if let Some(n) = d.node_mut(*id) {
-                transform_node(n, *xf, sc, true);
+    s.edit_with_mesh_transforms("Match Objects", |d, _, record| {
+        for id in unchanged {
+            record(id, Affine::IDENTITY, sc);
+        }
+        for &(id, xf) in &xfs {
+            let mut applied = xf;
+            if let Some(n) = d.node_mut(id) {
+                transform_node(n, xf, sc, true);
             }
             // A live effect that moves the art in page space (a Transform effect's offset) does
             // not turn with it: the measured reference point is put back where it was.
-            if let Some(at) = pinned.get(id)
-                && let Some(b) = effects::preview::oriented_bounds_with(d, &[*id], measure)
+            if let Some(at) = pinned.get(&id)
+                && let Some(b) = effects::preview::oriented_bounds_with(d, &[id], measure)
             {
                 let now = b.to_doc() * craft_geom::reference_point(b.rect, reference as usize);
                 let off = *at - now;
                 if off.hypot() > 1e-9
-                    && let Some(n) = d.node_mut(*id)
+                    && let Some(n) = d.node_mut(id)
                 {
-                    transform_node(n, Affine::translate(off), sc, true);
+                    let shift = Affine::translate(off);
+                    transform_node(n, shift, sc, true);
+                    applied = shift * applied;
                 }
             }
+            record(id, applied, sc);
         }
         if restack {
             let moved = d.remove_many(&targets)?;

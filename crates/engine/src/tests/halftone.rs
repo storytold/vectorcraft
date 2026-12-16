@@ -354,20 +354,34 @@ fn halftone_keeps_a_compound_hole_inside_one_cell() {
 
 /// Euclidean and Elliptical cells just below half tone with corners past it (where a 45% gray meets
 /// a 60% one, on a screen turned 45°) become paths with no overlapping parts, through Object ›
-/// Vector Halftone and through Expand Appearance of the live effect: each path's parts add up to
-/// the area it fills.
+/// Vector Halftone and through Expand Appearance of the live effect: no two parts of a path cover
+/// each other, no two holes do, and each path's parts less its holes add up to the area it fills.
 #[test]
 fn halftone_paths_to_edit_have_no_overlapping_parts() {
-    use craft_geom::{FillRule, Rect, Shape, shapes};
+    use craft_geom::{FillRule, PathData, Rect, Shape, shapes};
     use craft_pathops::BoolOp;
     let no_overlaps = |g: &vectorcraft_doc::Node, what: &str| {
         let paths: Vec<_> = g.children().unwrap().iter().filter_map(|n| n.path_data().cloned()).collect();
         assert!(!paths.is_empty(), "{what}");
         for path in paths {
-            let parts: f64 = path.subpaths.iter().map(|s| s.area().abs()).sum();
+            // A hole runs the other way round from the parts around it. The parts that run one
+            // way must not cover each other, nor must the holes. The path then fills the parts
+            // less the holes plus twice any hole area outside the parts, so the parts less the
+            // holes add up to the area the path fills only when every hole lies inside ink.
             let page = shapes::rectangle(Rect::new(-100.0, -100.0, 300.0, 300.0));
-            let filled = craft_pathops::boolean(&path, FillRule::NonZero, &page, FillRule::NonZero, BoolOp::Intersect).to_bezpath().area().abs();
-            assert!(filled > 0.0 && (parts - filled).abs() < 1e-3 * filled, "{what}: parts {parts} for a fill of {filled}");
+            let filled = |path: &PathData| {
+                craft_pathops::boolean(path, FillRule::NonZero, &page, FillRule::NonZero, BoolOp::Intersect).to_bezpath().area().abs()
+            };
+            let largest = path.subpaths.iter().map(|s| s.area()).fold(0.0_f64, |a, b| if b.abs() > a.abs() { b } else { a });
+            let (outer, holes): (Vec<_>, Vec<_>) = path.subpaths.iter().cloned().partition(|s| s.area().signum() == largest.signum());
+            for (kind, subpaths) in [("parts", outer), ("holes", holes)] {
+                let sum: f64 = subpaths.iter().map(|s| s.area().abs()).sum();
+                let covered = if subpaths.is_empty() { 0.0 } else { filled(&PathData::new(subpaths)) };
+                assert!((sum - covered).abs() < 1e-3 * sum.max(1.0), "{what}: {kind} of {sum} cover {covered}");
+            }
+            let parts = largest.signum() * path.subpaths.iter().map(|s| s.area()).sum::<f64>();
+            let fill = filled(&path);
+            assert!(fill > 0.0 && (parts - fill).abs() < 1e-3 * fill, "{what}: parts less holes {parts} for a fill of {fill}");
         }
     };
     for shape in ["euclidean", "elliptical"] {

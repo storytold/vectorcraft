@@ -1168,6 +1168,54 @@ fn mesh_create_reports_the_distorted_image_it_skips() {
     assert!(out.get("skipped").is_none(), "{out}");
 }
 
+/// Create Gradient Mesh gives distorted images one cause in `warning`, and lists in `skipped` an
+/// image whose pixels can't be read, a path with no outline and, with `at`, a path outside the
+/// point's reach. Existing meshes are ignored. An `at` of `null` is refused and changes nothing.
+#[test]
+fn mesh_create_reports_every_object_it_leaves() {
+    let mut s = session();
+    let a = placed_image(&mut s);
+    s.execute("object.distort", &json!({ "corners": [[40, 0], [60, 0], [100, 100], [0, 100]] })).unwrap();
+    let b = placed_image(&mut s);
+    s.execute("object.distort", &json!({ "corners": [[30, 0], [70, 0], [100, 100], [0, 100]] })).unwrap();
+    let unread = placed_image(&mut s);
+    let path = rect(&mut s, 200.0, 0.0, 100.0, 100.0);
+    let no_outline = rect(&mut s, 400.0, 100.0, 10.0, 10.0);
+    s.edit("Leave a lone anchor", |d, _| {
+        let NodeKind::Path { path, .. } = &mut d.node_mut(no_outline).unwrap().kind else { panic!("expected a path") };
+        path.subpaths = vec![craft_geom::SubPath::polyline(&[Point::new(400.0, 100.0)], true)];
+        Ok(())
+    })
+    .unwrap();
+    let out = s.execute("object.mesh.create", &json!({"ids": [a.0, b.0, unread.0, path.0, no_outline.0], "rows": 1, "cols": 1})).unwrap();
+    assert_eq!(out["ids"], json!([path.0]), "{out}");
+    let mut ids: Vec<u64> = out["skipped"].as_array().expect("skipped").iter().filter_map(|k| k["id"].as_u64()).collect();
+    ids.sort();
+    let mut want = vec![a.0, b.0, unread.0, no_outline.0];
+    want.sort();
+    assert_eq!(ids, want, "{out}");
+    let warning = out["warning"].as_str().unwrap_or_default();
+    assert_eq!(warning.matches("Perspective Distort or Free Distort").count(), 1, "{warning}");
+    assert!(warning.contains("the image's pixels can't be read"), "{warning}");
+    assert!(warning.contains("the path has no outline a gradient mesh can follow"), "{warning}");
+    let inside = rect(&mut s, 400.0, 0.0, 100.0, 100.0);
+    let outside = rect(&mut s, 400.0, 300.0, 10.0, 10.0);
+    let existing_mesh = s.doc().unwrap().doc.node(path).unwrap().clone();
+    let out = s.execute("object.mesh.create", &json!({"ids": [inside.0, outside.0, path.0], "at": [450, 50]})).unwrap();
+    assert_eq!(out["ids"], json!([inside.0]), "{out}");
+    assert_eq!(out["skipped"].as_array().unwrap().len(), 1, "{out}");
+    assert_eq!(out["skipped"][0]["id"], json!(outside.0), "{out}");
+    assert!(out["warning"].as_str().unwrap_or_default().contains("point is outside the object"), "{out}");
+    assert_eq!(s.doc().unwrap().doc.node(path), Some(&existing_mesh));
+    // `at` given as null is refused.
+    let before = s.doc().unwrap().doc.clone();
+    let undo = undo_len(&s);
+    let e = s.execute("object.mesh.create", &json!({"ids": [outside.0], "at": null})).unwrap_err().to_string();
+    assert!(e.contains("`at` must be [x, y]"), "{e}");
+    assert_eq!(*s.doc().unwrap().doc, *before);
+    assert_eq!(undo_len(&s), undo);
+}
+
 /// A blend takes the warp's affine approximation whole, so an image inside it does not stop a
 /// distort whose corners an image could not follow.
 #[test]
@@ -2347,6 +2395,177 @@ fn distort_rejects_malformed_coordinates_and_ids_without_editing_art() {
     }
     s.execute("object.distort", &json!({"corners": corners, "from": [0, 0, 100, 100], "ids": [a.0]})).unwrap();
     assert_eq!(undo_len(&s), history + 1);
+}
+
+#[test]
+fn transform_review_implicit_distort_replay_measures_oblique_symbol_art() {
+    for angle in [0, 15] {
+        let mut s = session();
+        s.execute("path.create", &json!({"d": "M0 0 L100 0 L0 100 Z"})).unwrap();
+        let symbol = s.execute("symbol.new", &json!({"name": "Triangle"})).unwrap();
+        let id = NodeId(symbol["id"].as_u64().unwrap());
+        s.edit("Turn symbol", |d, _| {
+            d.node_mut(id).unwrap().transform(craft_geom::Affine::rotate(std::f64::consts::FRAC_PI_4), false);
+            Ok(())
+        })
+        .unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let n = doc.node(id).unwrap();
+        let frame = vectorcraft_doc::OrientedBox { angle: f64::from(angle), rect: Rect::ZERO }.to_doc().inverse();
+        let expected = n.bounds_in(&doc.symbol_boxes(), frame, false).unwrap();
+        assert!(expected.height() < n.bounds_in(&doc.symbol_boxes().quick(), frame, false).unwrap().height());
+        assert_implicit_distort_box(&mut s, id, angle, expected);
+    }
+}
+
+#[test]
+fn transform_review_implicit_distort_replay_measures_overlap_masks() {
+    use std::sync::Arc;
+    use vectorcraft_doc::NodeKind;
+
+    let mut s = session();
+    let id = rect(&mut s, 0.0, 0.0, 50.0, 20.0);
+    s.edit("Overlap mask", |d, _| {
+        let mut path = |x0, x1| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x0, 0.0, x1, 20.0)), Appearance::default_art()));
+        let (left, right, content) = (path(0.0, 30.0), path(20.0, 50.0), path(0.0, 50.0));
+        let mut mask = Node::group(d.alloc_id(), vec![left, right]);
+        mask.extras_mut().clip_intersect = true;
+        d.node_mut(id).unwrap().kind = NodeKind::Group { children: vec![Arc::new(mask), content], clip: true };
+        Ok(())
+    })
+    .unwrap();
+    let expected = Rect::new(0.0, -30.0, 20.0, -20.0);
+    assert_implicit_distort_box(&mut s, id, -90, expected);
+}
+
+fn assert_implicit_distort_box(s: &mut Session, id: NodeId, angle: i32, expected: Rect) {
+    let corners = [[100, 0], [250, 0], [250, 200], [100, 200]];
+    s.execute(
+        "object.distort",
+        &json!({
+            "ids": [id.0], "angle": angle, "corners": corners, "from": [expected.x0, expected.y0, expected.x1, expected.y1]
+        }),
+    )
+    .unwrap();
+    let explicit = s.doc().unwrap().doc.node(id).unwrap().clone();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.replay("object.distort", &json!({"ids": [id.0], "angle": angle, "corners": corners})).unwrap();
+    let actual = s.doc().unwrap().doc.node(id).unwrap();
+    let symbols = s.doc().unwrap().doc.symbol_boxes();
+    let (actual, expected) = (actual.geometric_bounds_with(&symbols).unwrap(), explicit.geometric_bounds_with(&symbols).unwrap());
+    for (a, b) in [actual.x0, actual.y0, actual.x1, actual.y1].into_iter().zip([expected.x0, expected.y0, expected.x1, expected.y1]) {
+        assert!((a - b).abs() < 1e-6, "{actual:?} against {expected:?}");
+    }
+}
+
+#[test]
+fn transform_review_distort_actions_infer_from_the_playback_selection() {
+    let corners = [[100, 100], [200, 100], [200, 200], [100, 200]];
+    for batch in [false, true] {
+        for explicit in [false, true] {
+            let mut s = session();
+            rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+            let start = s.journal.len();
+            let from = if explicit { json!([0, 0, 10, 10]) } else { json!(null) };
+            let params = json!({"corners": corners, "from": from});
+            if batch {
+                s.execute("command.batch", &json!({"commands": [{"command": "object.distort", "params": params}]})).unwrap();
+            } else {
+                s.execute("object.distort", &params).unwrap();
+            }
+            let steps = s.journal_for_action(start);
+            let [(command, params)] = steps.as_slice() else { panic!("expected one action step") };
+            let target = rect(&mut s, 40.0, 50.0, 20.0, 30.0);
+            s.replay(command, params).unwrap();
+            let expected = if explicit { Rect::new(500.0, 600.0, 700.0, 900.0) } else { Rect::new(100.0, 100.0, 200.0, 200.0) };
+            let actual = bounds(&s, target);
+            for (a, b) in [actual.x0, actual.y0, actual.x1, actual.y1].into_iter().zip([expected.x0, expected.y0, expected.x1, expected.y1]) {
+                assert!((a - b).abs() < 1e-6, "batch={batch}, explicit={explicit}: {actual:?} against {expected:?}");
+            }
+        }
+    }
+}
+
+fn oblique_mirror_for_distort() -> (Session, NodeId) {
+    use std::sync::Arc;
+    use vectorcraft_doc::{NodeKind, RepeatKind, RepeatSpec};
+
+    let mut s = session();
+    let id = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.edit("Mirror triangle", |d, _| {
+        let mut triangle = craft_geom::kurbo::BezPath::new();
+        triangle.move_to((0.0, 0.0));
+        triangle.line_to((100.0, 0.0));
+        triangle.line_to((0.0, 100.0));
+        triangle.close_path();
+        let key = Node::path(d.alloc_id(), craft_geom::PathData::from_bezpath(&triangle), Appearance::default_art());
+        d.node_mut(id).unwrap().kind =
+            NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Mirror { angle: 22.5, center: Point::ZERO }, source: vec![Arc::new(key)] });
+        Ok(())
+    })
+    .unwrap();
+    (s, id)
+}
+
+fn mirrored_source_width(s: &Session, id: NodeId) -> f64 {
+    let vectorcraft_doc::NodeKind::Repeat(repeat) = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("expected a Mirror Repeat") };
+    repeat.repeated()[0].geometric_bounds().unwrap().width()
+}
+
+#[test]
+fn transform_review_distort_replays_implicit_and_recorded_source_boxes() {
+    let corners = [[0, 0], [200, 0], [200, 200], [0, 200]];
+    let p = json!({"corners": corners, "from": null});
+    let (mut current, id) = oblique_mirror_for_distort();
+    current.execute("object.distort", &p).unwrap();
+    assert!((mirrored_source_width(&current, id) - 200.0).abs() < 1e-6);
+    let recorded = &current.journal.last().unwrap().1;
+    assert!(recorded["resolvedFrom"].is_array());
+    assert!(recorded["from"].is_null());
+
+    let (mut replay, id) = oblique_mirror_for_distort();
+    replay.replay("object.distort", recorded).unwrap();
+    assert!((mirrored_source_width(&replay, id) - mirrored_source_width(&current, id)).abs() < 1e-6);
+
+    // Journals from before resolvedFrom could already be recorded using exact frame inference.
+    for params in [json!({"corners": corners}), p] {
+        let (mut replay, id) = oblique_mirror_for_distort();
+        replay.replay("object.distort", &params).unwrap();
+        assert!((mirrored_source_width(&replay, id) - mirrored_source_width(&current, id)).abs() < 1e-6);
+    }
+
+    let (mut bad, id) = oblique_mirror_for_distort();
+    let conflicting = json!({"corners": corners, "from": [0, 0, 0, 0], "resolvedFrom": recorded["resolvedFrom"]});
+    assert!(bad.replay("object.distort", &conflicting).is_err());
+    assert_eq!(mirrored_source_width(&bad, id), 100.0);
+}
+
+#[test]
+fn transform_review_distort_action_uses_current_mirror_bounds() {
+    let corners = [[0, 0], [200, 0], [200, 200], [0, 200]];
+    let params = json!({"corners": corners});
+    let (mut direct, id) = oblique_mirror_for_distort();
+    direct.execute("object.distort", &params).unwrap();
+    let expected = mirrored_source_width(&direct, id);
+    for batch in [false, true] {
+        let mut author = session();
+        rect(&mut author, 0.0, 0.0, 25.0, 25.0);
+        let start = author.journal.len();
+        if batch {
+            author.execute("command.batch", &json!({"commands": [{"command": "object.distort", "params": params}]})).unwrap();
+        } else {
+            author.execute("object.distort", &params).unwrap();
+        }
+        let steps = author.journal_for_action(start);
+        let [(command, params)] = steps.as_slice() else { panic!("expected one action step") };
+        let (mut playback, id) = oblique_mirror_for_distort();
+        playback.replay(command, params).unwrap();
+        let actual = mirrored_source_width(&playback, id);
+        assert!((actual - expected).abs() < 1e-6, "batch={batch}: {actual} against {expected}");
+        let recorded = &playback.journal.last().unwrap().1;
+        let recorded = if batch { &recorded["commands"][0]["params"] } else { recorded };
+        assert_eq!(recorded["resolvedFrom"], direct.journal.last().unwrap().1["resolvedFrom"]);
+    }
 }
 
 /// `object.distort` with `angle` reads `from` as a box in the frame turned by it, as the Free

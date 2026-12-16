@@ -263,9 +263,6 @@ fn run_ui_part1(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             if !p.is_null() && !p.as_object().is_some_and(|params| params.is_empty()) {
                 return Some(Err("Create Font takes no parameters.".into()));
             }
-            if app.session.active().is_none() {
-                return Some(Err("Open a document first.".into()));
-            }
             app.ui.font_studio.get_or_insert_with(Default::default).open = true;
             Ok(Value::Null)
         }

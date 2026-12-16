@@ -53,7 +53,10 @@ use craft::ui::text::{NumberField, NumberPick};
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_color::gradient::{MAX_REPEATS, MIN_STOPS, insert_stop, move_stop, remove_stop, set_midpoint};
-use vectorcraft_color::{Color, Freeform, FreeformMode, Gradient, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, Paint};
+use vectorcraft_color::{
+    Color, ContourDirection, ContourGradient, Freeform, FreeformMode, Gradient, GradientKind, GradientMethod, GradientPaint, GradientSpread,
+    GradientStop, Paint,
+};
 use vectorcraft_doc::{Document, Selection, StrokeGradientMode};
 use vectorcraft_engine::{GradientSelections, StopOwner};
 use vectorcraft_tools::params::stops_json;
@@ -816,13 +819,16 @@ where
 /// Properties panel's.
 pub(crate) fn type_row(app: &mut VectorcraftApp, ui: &mut Ui) {
     let kind = if fill_draft(app).is_some() { None } else { current(app).map(|g| g.gradient.kind) };
-    let entries = icon_entries([
+    let mut entries = icon_entries([
         (GradientKind::Linear, "dc-grad-linear", tl!("Linear Gradient")),
         (GradientKind::Radial, "dc-grad-radial", tl!("Radial Gradient")),
         (GradientKind::Conic, "dc-grad-conic", tl!("Conic Gradient")),
         (GradientKind::Diamond, "dc-grad-diamond", tl!("Diamond Gradient")),
         (GradientKind::Freeform, "dc-grad-freeform", tl!("Freeform Gradient")),
     ]);
+    if app.session.prefs.show_contour_gradient {
+        entries.push(Entry::new(GradientKind::Contour, tl!("Contour Gradient")).icon(IconId::new("dc-contour")));
+    }
     Row::new().wrap(true).show(ui, |ui, _| {
         Text::new(tl!("Type:")).shade(Shade::Muted).show(ui);
         let pick = Segmented::new(tl!("Type"), lit(kind), &entries).show(ui);
@@ -909,7 +915,7 @@ fn fill_draft(app: &VectorcraftApp) -> Option<FillDraft> {
     if !session.fill_active || session.tool_paints(false) || session.active().is_none_or(|st| st.selection.is_empty()) {
         return None;
     }
-    // Compare only paints the new fill will replace, including each swatch and tint.
+    // Compare the fills represented by the panel, including each swatch and tint.
     let (paint, paints) = session.gradient_fill_paints().ok()?;
     if !paints.all_paints_match(|p| p == &paint) {
         // Different existing gradients still expose their stops and freeform points for editing.
@@ -1122,13 +1128,14 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
             Row::new().show(ui, |ui, _| fill_box(app, ui, &g, is_grad));
             Stack::new().show(ui, |ui, _| {
                 type_row(app, ui);
-                if Button::new(tl!("Edit Gradient")).show(ui).clicked() {
+                if kind != GradientKind::Contour && Button::new(tl!("Edit Gradient")).show(ui).clicked() {
                     app.select_tool("gradient");
                 }
             });
         });
     }
     let freeform = is_grad && kind == GradientKind::Freeform;
+    let contour = g.contour().filter(|_| is_grad);
     let points = is_grad && edits_points(app, &g);
     if hidden {
         if !points {
@@ -1141,7 +1148,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
         presets_picker(app, ui, is_grad.then_some(&g));
     }
     // How the gradient lies on the stroke behind the Stroke proxy (a linear or radial one).
-    let stroke_mode = (!app.session.fill_active && is_grad && !freeform).then(|| app.session.proxy_stroke_mode()).flatten();
+    let stroke_mode = (!app.session.fill_active && is_grad && !freeform && contour.is_none()).then(|| app.session.proxy_stroke_mode()).flatten();
     let modes = icon_entries([
         (StrokeGradientMode::Within, "dc-grad-stroke-within", tl!("Gradient within stroke")),
         (StrokeGradientMode::Along, "dc-grad-stroke-along", tl!("Gradient along stroke")),
@@ -1171,13 +1178,19 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
         return;
     }
     method_select(app, ui, &g, is_grad);
-    spread_select(app, ui, &g, is_grad);
+    if let Some(contour) = contour {
+        contour_fields(app, ui, contour);
+    } else {
+        spread_select(app, ui, &g, is_grad);
+    }
     // The proxy beside the angle and aspect ratio fields.
     Row::new().show(ui, |ui, _| {
         super::proxy(app, ui);
         Stack::new().show(ui, |ui, _| {
             Row::new().show(ui, |ui, _| {
-                angle_field(app, ui, &g, placed, placement_draft);
+                if contour.is_none() {
+                    angle_field(app, ui, &g, placed, placement_draft);
+                }
                 let reverse = IconButton::new(IconId::new("dc-reverse"))
                     .label(tl!("Reverse Gradient"))
                     .tooltip(tl!("Reverse Gradient"))
@@ -1187,7 +1200,9 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
                     edit(app, json!({"reverse": true}), Live::Released);
                 }
             });
-            aspect_field(app, ui, &g, placed, placement_draft);
+            if contour.is_none() {
+                aspect_field(app, ui, &g, placed, placement_draft);
+            }
         });
     });
     let g = settle_location_changes(app, ui, g, is_grad);
@@ -1207,6 +1222,22 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
     if !is_grad {
         Notice::new(Tone::Neutral, tl!("Click the ramp or a type button to apply a gradient.")).show(ui);
     }
+}
+
+fn contour_fields(app: &mut VectorcraftApp, ui: &mut Ui, contour: ContourGradient) {
+    let directions = [Entry::new(ContourDirection::Inward, tl!("Inward")), Entry::new(ContourDirection::Outward, tl!("Outward"))];
+    Row::new().wrap(true).show(ui, |ui, _| {
+        Text::new(tl!("Direction")).shade(Shade::Muted).show(ui);
+        let pick = Segmented::new(tl!("Direction"), Bind::given(contour.direction), &directions).show(ui);
+        if let Some(direction) = pick.events.committed() {
+            edit(app, json!({"contour": {"direction": direction}}), Live::Released);
+        }
+        let field = NumberField::length(tl!("Distance"), Bind::given(Some(contour.distance)), crate::canvas::general_lengths(app))
+            .range(0.001..=ContourGradient::MAX_DISTANCE)
+            .edit_target(field_target(app))
+            .show(ui);
+        apply_number(app, &field.edit, |app, distance, phase| edit(app, json!({"contour": {"distance": distance}}), phase));
+    });
 }
 
 /// A number field's preset rows: each number with its unit.
