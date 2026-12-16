@@ -283,7 +283,7 @@ fn dash_subpath(out: &mut Dashed, plan: &Plan, pat: &[f64], mut ph: Phase, keep:
     }
     // A fitted open path whose pattern starts with a dot ends on one, whatever the rounding.
     if !plan.closed
-        && plan.restart[0]
+        && plan.restart.first().copied().unwrap_or(false)
         && pat[0] <= 0.0
         && let Some(seg) = plan.segs.last()
         && keep(seg)

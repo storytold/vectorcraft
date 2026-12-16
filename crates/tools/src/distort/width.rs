@@ -37,13 +37,13 @@ use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use craft_geom::hit::fill_contains;
-use craft_geom::kurbo::{ParamCurve, ParamCurveArclen, Shape};
+use craft_geom::kurbo::{ParamCurve, ParamCurveArclen, ParamCurveNearest, Shape};
 use craft_geom::{BezPath, FillRule, Point, Rect, SubPath, Vec2};
 use serde_json::json;
 use vectorcraft_brush::Brush;
 use vectorcraft_doc::{Document, NodeId, NodeKind, StrokeAlign, StrokeLayer};
 
-use super::pathutil::{eval_fraction, eval_fraction_side, left_normal, nearest_fraction, seg_lengths, tangent};
+use super::pathutil::{eval_fraction, eval_fraction_side, fraction_at, left_normal, nearest_fraction, seg_lengths, tangent};
 use super::{BLUE, diamond};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
@@ -254,6 +254,34 @@ fn norm_start(t: f64) -> f64 {
     if s >= 1.0 - 1e-12 || s <= 1e-12 { 0.0 } else { s }
 }
 
+fn nearest_fraction_continued(sp: &SubPath, target: Point, prior_p: Point, prior_tan: Vec2) -> Option<(usize, f64, Point, Vec2, f64)> {
+    let global = nearest_fraction(&craft_geom::PathData::single(sp.clone()), target)?;
+    let movement = target - prior_p;
+    if movement.dot(unit_vec(prior_tan)) < -1e-6 {
+        return Some(global);
+    }
+    let mut prior_seg = 0usize;
+    let mut prior_d = f64::INFINITY;
+    for i in 0..sp.segment_count() {
+        let seg = sp.segment(i);
+        let nr = seg.nearest(prior_p, 1e-9);
+        let d = nr.distance_sq.sqrt();
+        if d < prior_d {
+            prior_d = d;
+            prior_seg = i;
+        }
+    }
+    let seg = sp.segment(prior_seg);
+    let nr = seg.nearest(target, 1e-9);
+    let d = nr.distance_sq.sqrt();
+    if d <= global.4 + 1e-6 {
+        let q = seg.eval(nr.t);
+        let t = fraction_at(sp, prior_seg, nr.t);
+        return Some((0, t, q, tangent(&seg, nr.t), d));
+    }
+    Some(global)
+}
+
 fn endpoint_side(closed: bool, t: f64) -> Option<bool> {
     if !closed {
         None
@@ -307,6 +335,8 @@ fn crosses_closed_seam(sp: &SubPath, prev_t: f64, next_t: f64, chord: f64) -> bo
     }
     let (s0, s1) = (seg_index_at_fraction(&lens, total, prev_t), seg_index_at_fraction(&lens, total, next_t));
     let (e0, e1) = (edge_of[s0], edge_of[s1]);
+    let turn_at_seam =
+        (s0 == 0 && s1 + 1 == seg_n || s1 == 0 && s0 + 1 == seg_n) && tangent(&sp.segment(s0), 1.0).dot(tangent(&sp.segment(s1), 0.0)) < 1.0 - 1e-4;
     let edge_sum = |range: std::ops::Range<usize>| range.filter(|&k| edge_of[k] != e0 && edge_of[k] != e1).map(|k| lens[k]).sum::<f64>();
     let between_len: f64 = if s0 == s1 || e0 == e1 || (s0 == 0 && s1 + 1 == seg_n) || (s1 == 0 && s0 + 1 == seg_n) {
         0.0
@@ -315,9 +345,9 @@ fn crosses_closed_seam(sp: &SubPath, prev_t: f64, next_t: f64, chord: f64) -> bo
     } else {
         edge_sum(0..s0) + edge_sum(s1 + 1..seg_n)
     };
-    let adjacent = seg_n <= 2 || between_len <= 0.5 * chord + 1e-6;
+    let adjacent = seg_n <= 2 || turn_at_seam || between_len <= 0.5 * chord + 1e-6;
     let wrap_arc = (1.0 - (next_t - prev_t).abs()) * total;
-    adjacent && wrap_arc <= 3.0 * chord + 1e-6
+    adjacent && (turn_at_seam || wrap_arc <= 3.0 * chord + 1e-6)
 }
 
 fn point_to_seg_dist(p: Point, a: Point, b: Point) -> f64 {
@@ -463,35 +493,50 @@ impl<'a> OwnerFillIndex<'a> {
         self.collect(&self.root, q, scratch);
         !scratch.elements().is_empty() && fill_contains(scratch, self.rule, q)
     }
-}
 
-/// Probe slightly inside a non-degenerate segment near `start` so corners cannot straddle a
-/// perpendicular edge when checking `fill_contains`.
-fn interior_left_probe(sp: &SubPath, start: f64) -> Option<(Point, Vec2, f64)> {
-    let lens = seg_lengths(sp);
-    let total: f64 = lens.iter().sum();
-    if total <= 1e-12 {
-        return None;
-    }
-    let mut target = start.clamp(0.0, 1.0) * total;
-    for (i, &len) in lens.iter().enumerate() {
-        if (target <= len || i + 1 == lens.len()) && len > 1e-12 {
-            let c = sp.segment(i);
-            let guard = (len * 1e-3).clamp(1e-4, 0.05).min(len * 0.25);
-            let s_probe = target.clamp(guard, (len - guard).max(guard));
-            let u = c.inv_arclen(s_probe, 1e-4).clamp(0.0, 1.0);
-            let tan = tangent(&c, u);
-            let n = left_normal(tan);
-            let eps = (guard * 0.25).clamp(1e-5, 1e-2);
-            return Some((c.eval(u), n, eps));
+    fn outer_painted_reach(&self, guide_p: Point, guide_n: Vec2, max_reach: f64, want_inside: bool, scratch: &mut BezPath) -> f64 {
+        if max_reach <= 0.0 {
+            return 0.0;
         }
-        target -= len;
+        let mut cuts = vec![0.0, max_reach];
+        for (_, sp) in &self.items {
+            let mut points = Vec::new();
+            for i in 0..sp.segment_count() {
+                let seg = sp.segment(i);
+                let len = seg.arclen(1e-3);
+                let steps = (len.ceil() as usize).clamp(1, 256);
+                for k in 0..=steps {
+                    let u = k as f64 / steps as f64;
+                    let dist = len * u;
+                    points.push(seg.eval(seg.inv_arclen(dist, 1e-4)));
+                }
+            }
+            for w in points.windows(2) {
+                let a = w[0];
+                let d = w[1] - a;
+                let v = a - guide_p;
+                let nd = guide_n.x * d.y - guide_n.y * d.x;
+                if nd.abs() <= 1e-12 {
+                    continue;
+                }
+                let t = (v.x * d.y - v.y * d.x) / nd;
+                let s = (v.x * guide_n.y - v.y * guide_n.x) / (d.x * guide_n.y - d.y * guide_n.x);
+                if (-1e-7..=max_reach + 1e-7).contains(&t) && (-1e-7..=1.0 + 1e-7).contains(&s) {
+                    cuts.push(t.clamp(0.0, max_reach));
+                }
+            }
+        }
+        cuts.sort_by(f64::total_cmp);
+        cuts.dedup_by(|a, b| (*a - *b).abs() <= 1e-7);
+        let mut outer: f64 = 0.0;
+        for w in cuts.windows(2) {
+            let mid = 0.5 * (w[0] + w[1]);
+            if self.contains(guide_p + guide_n * mid, scratch) == want_inside {
+                outer = outer.max(w[1]);
+            }
+        }
+        outer
     }
-    lens.iter().enumerate().find(|(_, l)| **l > 1e-12).map(|(i, &len)| {
-        let c = sp.segment(i);
-        let tan = tangent(&c, 0.5);
-        (c.eval(0.5), left_normal(tan), (len * 1e-3).clamp(1e-5, 1e-2))
-    })
 }
 
 /// Outer painted left-side reach along the triangle guide at `(guide_p, guide_n)`, respecting
@@ -499,7 +544,7 @@ fn interior_left_probe(sp: &SubPath, start: f64) -> Option<(Point, Vec2, f64)> {
 fn start_left_reach(
     st: &StrokeLayer,
     sp: &SubPath,
-    start: f64,
+    _start: f64,
     guide_p: Point,
     guide_n: Vec2,
     shape: Option<&OwnerFillIndex<'_>>,
@@ -515,33 +560,7 @@ fn start_left_reach(
     let max_reach = seam_left * st.width;
     if let Some(idx) = shape {
         let want_inside = st.align == StrokeAlign::Inside;
-        let painted_at = |r: f64, scratch: &mut BezPath| idx.contains(guide_p + guide_n * r, scratch) == want_inside;
-        const SAMPLES: usize = 16;
-        let eps = (max_reach * 1e-4).clamp(1e-5, 1e-3);
-        if painted_at((max_reach - eps).max(eps), scratch) {
-            return max_reach;
-        }
-        for k in (1..SAMPLES).rev() {
-            let r = max_reach * k as f64 / SAMPLES as f64;
-            if painted_at(r, scratch) {
-                let (mut lo, mut hi) = (r, max_reach * (k + 1) as f64 / SAMPLES as f64);
-                for _ in 0..8 {
-                    let mid = 0.5 * (lo + hi);
-                    if painted_at(mid, scratch) {
-                        lo = mid;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                return lo;
-            }
-        }
-        if let Some((probe_p, probe_n, peps)) = interior_left_probe(sp, start)
-            && idx.contains(probe_p + probe_n * peps, scratch) == want_inside
-        {
-            return max_reach * (0.5 / SAMPLES as f64);
-        }
-        0.0
+        idx.outer_painted_reach(guide_p, guide_n, max_reach, want_inside, scratch)
     } else {
         let outside_left = craft_geom::PathData::single(sp.clone()).to_bezpath().area() >= 0.0;
         max_reach
@@ -892,7 +911,7 @@ impl WidthTool {
         if let Some(slot) = cache.iter_mut().find(|c| c.key.owner == owner) {
             *slot = CachedStartHandles { key, handles: handles.clone() };
         } else {
-            if cache.len() >= 16 {
+            if cache.len() >= 64 {
                 cache.remove(0);
             }
             cache.push(CachedStartHandles { key, handles: handles.clone() });
@@ -1348,7 +1367,8 @@ impl Tool for WidthTool {
                 if let Some((h, grab_offset)) = &mut self.start_drag {
                     let Some(NodeKind::Path { path, .. }) = cx.doc.node(h.id).map(|n| &n.kind) else { return vec![] };
                     let Some(sp) = path.subpaths.get(h.sub) else { return vec![] };
-                    let Some((_, mut t, mut q, mut tan, _)) = nearest_fraction(&craft_geom::PathData::single(sp.clone()), p - *grab_offset) else {
+                    let target = p - *grab_offset;
+                    let Some((_, mut t, mut q, mut tan, _)) = nearest_fraction_continued(sp, target, h.p, h.tan) else {
                         return vec![];
                     };
                     if ev.mods.shift {
@@ -2702,6 +2722,36 @@ mod tests {
     }
 
     #[test]
+    fn start_drag_keeps_the_grabbed_diagonal_at_a_crossing() {
+        let mut d = Document::new(500.0, 500.0);
+        let l = d.layers[0].id;
+        let id = d.alloc_id();
+        let mut ap = Appearance::default_art();
+        ap.stroke_mut().unwrap().width = 10.0;
+        ap.stroke_mut().unwrap().profile = Some(WidthProfile::lens());
+        ap.stroke_mut().unwrap().profile_start = 0.48;
+        let bow = PathData::single(SubPath::polyline(
+            &[Point::new(100.0, 100.0), Point::new(300.0, 300.0), Point::new(100.0, 300.0), Point::new(300.0, 100.0)],
+            true,
+        ));
+        d.insert(Some(l), 0, Node::path(id, bow, ap)).unwrap();
+        let mut sel = Selection::default();
+        sel.objects.push(id);
+        let p = paint();
+        let c = cx(&d, &sel, &p);
+        let mut t = WidthTool::default();
+        let h = t.visible_start_handles(&c)[0];
+        let start = h.p;
+        let down = t.pointer(&c, &ev(PointerKind::Down, h.center(&c).x, h.center(&c).y, Mods::default()));
+        assert_eq!(down, vec![Action::Begin("Width Profile Start".into())]);
+        let drag = t.pointer(&c, &ev(PointerKind::Drag, h.center(&c).x + 7.0, h.center(&c).y + 1.0, Mods::default()));
+        let [Action::Preview(cmd, val)] = drag.as_slice() else { panic!("expected preview: {drag:?}") };
+        assert_eq!(cmd, "stroke.widthProfile.setStart");
+        let start_after = val["start"].as_f64().unwrap();
+        assert!((start_after - h.start).abs() < 0.2, "bow-tie drag stays on grabbed diagonal: start={start_after}, before={start:?}");
+    }
+
+    #[test]
     fn closed_path_start_handle_hole_and_hover_revalidation() {
         let p = paint();
 
@@ -3211,6 +3261,9 @@ mod tests {
             true,
         );
         assert!(crosses_closed_seam(&dup_sp, 0.985, 0.02, 20.0), "zero-length segment does not split collinear top edge");
+
+        let sharp_sp = SubPath::polyline(&[Point::new(100.0, 100.0), Point::new(300.0, 100.0), Point::new(300.0, 215.47)], true);
+        assert!(crosses_closed_seam(&sharp_sp, 0.95, 0.05, 5.18), "short drag across a sharp closed seam corner must retain wrap");
 
         // Zero-length closed contour gets no start triangle while valid sibling contour keeps one.
         let mut d_zero = Document::new(500.0, 500.0);

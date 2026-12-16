@@ -707,6 +707,32 @@ fn dash_cap_across_gradient_uses_endpoint_width_across_shifted_seam() {
     });
     assert!(has_hard_step_rows, "hard color edge at 0.53 preserved at tight row positions across mesh");
 
+    // Dense Across Repeat meshes keep the final repeat even when the row budget cannot fit every
+    // full-gradient stop: repeat boundaries are reserved before optional uniform rows.
+    use vectorcraft_color::GradientSpread;
+    let mut repeat_poly = BezPath::new();
+    repeat_poly.move_to((0.0, 0.0));
+    for k in 1..63_000 {
+        repeat_poly.line_to((k as f64, 0.0));
+    }
+    let repeat_stops =
+        vec![GradientStop::new(0.0, Color::rgb8(255, 0, 0)), GradientStop::new(0.4, Color::WHITE), GradientStop::new(1.0, Color::rgb8(255, 0, 0))];
+    let repeat = Gradient { spread: GradientSpread::Repeat, repeats: 5, ..Gradient::new(vectorcraft_color::GradientKind::Linear, repeat_stops) };
+    let repeat_meshes = gradient_meshes(&repeat_poly, FillRule::NonZero, &stroke(10.0, StrokeGradientMode::Across), &repeat);
+    assert!(!repeat_meshes.is_empty());
+    let stride = repeat_meshes[0].cols as usize + 1;
+    let fifth_boundary = repeat_meshes
+        .iter()
+        .flat_map(|mesh| {
+            (1..mesh.rows as usize - 1).filter_map(move |row| {
+                let p = &mesh.points[row * stride];
+                let u = (p.p.y + 5.0) / 10.0;
+                (0.79..=0.81).contains(&u).then_some(p.color.to_hex())
+            })
+        })
+        .next();
+    assert!(fifth_boundary.is_some(), "dense Repeat mesh reserves the fifth-repeat boundary");
+
     // Across gradient slices use step_limits_at so a singleton 5e-8 before a shifted step does not widen outgoing slices.
     let mut across_sing = stroke(10.0, StrokeGradientMode::Across);
     across_sing.profile =

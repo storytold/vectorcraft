@@ -98,7 +98,7 @@ struct Lay<'a> {
 impl Lay<'_> {
     /// Width profile factors `(before, after)` at subpath fraction `t`, accounting for
     /// [`StrokeLayer::profile_start`], closed-seam steps, and carried step coordinates `step_u`.
-    fn around(&self, t: f64, closed: bool, step_u: Option<f64>) -> ((f64, f64), (f64, f64)) {
+    fn around(&self, t: f64, closed: bool, mark: VertexMark) -> ((f64, f64), (f64, f64)) {
         let Some(p) = &self.st.profile else { return ((1.0, 1.0), (1.0, 1.0)) };
         let ps = if closed { self.st.profile_start_norm() } else { 0.0 };
         let u = if ps > 0.0 {
@@ -109,9 +109,9 @@ impl Lay<'_> {
         } else {
             t
         };
-        if closed && u == 0.0 {
+        if closed && mark.seam {
             p.seam_limits()
-        } else if let Some(pair) = step_u.and_then(|su| self.clusters.as_ref()?.at(su)).or_else(|| self.clusters.as_ref()?.at(u)) {
+        } else if let Some(pair) = mark.step_u.and_then(|su| self.clusters.as_ref()?.at(su)).or_else(|| self.clusters.as_ref()?.at(u)) {
             pair
         } else {
             p.around(u)
@@ -121,7 +121,7 @@ impl Lay<'_> {
     /// How far the stroke reaches either side of the path at fraction `t` of a subpath: its wider
     /// side, just before or just after a step there.
     fn half(&self, t: f64, closed: bool) -> f64 {
-        let ((bl, br), (al, ar)) = self.around(t, closed, None);
+        let ((bl, br), (al, ar)) = self.around(t, closed, VertexMark::default());
         self.hw * bl.max(br).max(al).max(ar).max(0.0)
     }
 
@@ -190,15 +190,15 @@ impl Lay<'_> {
     /// Incoming and outgoing across bands at fraction `t` of a subpath whose visible side is `side`
     /// (`Some(true)`: left; `None`: both, a centred stroke). They differ at a closed seam or a
     /// discontinuous width step.
-    fn bands(&self, t: f64, closed: bool, side: Option<bool>, step_u: Option<f64>) -> ((f64, f64), (f64, f64)) {
-        let ((bl, br), (al, ar)) = self.around(t, closed, step_u);
+    fn bands(&self, t: f64, closed: bool, side: Option<bool>, mark: VertexMark) -> ((f64, f64), (f64, f64)) {
+        let ((bl, br), (al, ar)) = self.around(t, closed, mark);
         (self.clip_band((bl, br), side), self.clip_band((al, ar), side))
     }
 
     /// The across band at fraction `t` of a subpath whose visible side is `side` (`Some(true)`:
     /// left; `None`: both, a centred stroke).
     fn band(&self, t: f64, closed: bool, side: Option<bool>) -> (f64, f64) {
-        self.bands(t, closed, side, None).1
+        self.bands(t, closed, side, VertexMark::default()).1
     }
 
     /// The ribs at a turn at `p` from direction `din` to `dout` (unit vectors), reaching `r`
@@ -614,11 +614,11 @@ fn zone_band_at(zones: &[CapZone], s: f64, after: bool, total: f64) -> Option<(f
 
 fn vertex_bands(
     lay: &Lay,
-    (s, t, step_u): (f64, f64, Option<f64>),
+    (s, t, mark): (f64, f64, VertexMark),
     (closed, total, side): (bool, f64, Option<bool>),
     zones: &[CapZone],
 ) -> ((f64, f64), (f64, f64)) {
-    let (mut b, mut a) = lay.bands(t, closed, side, step_u);
+    let (mut b, mut a) = lay.bands(t, closed, side, mark);
     if !zones.is_empty() {
         if let Some(zb) = zone_band_at(zones, s, false, total) {
             b = zb;
@@ -703,7 +703,7 @@ fn strips(bp: &BezPath, rule: FillRule, st: &StrokeLayer, (tol, margin): (f64, f
                             (st.path_t(q.0, closed), VertexMark { seam: false, step_u })
                         })
                     })
-                    .chain(std::iter::once((ps, VertexMark::default())).filter(|_| st.profile.is_some() && ps > 0.0));
+                    .chain(std::iter::once((ps, VertexMark { seam: true, step_u: None })).filter(|_| st.profile.is_some() && ps > 0.0));
                 let heads = if closed { (0.0, 0.0) } else { heads };
                 // Where an arrowhead's reach ends gets a rib of its own, so the ribs that reach
                 // across a head run all the way there instead of narrowing towards the next corner
@@ -780,7 +780,7 @@ fn strip(
     let diag = if lay.st.dash.is_some() && lay.st.cap == LineCap::Square { std::f64::consts::SQRT_2 } else { 1.0 };
     let cover: Vec<f64> = (0..n)
         .map(|i| {
-            let (b, a) = vertex_bands(lay, (along[i], t_at(along[i]), vmarks[i].step_u), (closed, total, side), zones);
+            let (b, a) = vertex_bands(lay, (along[i], t_at(along[i]), vmarks[i]), (closed, total, side), zones);
             let zreach = b.0.max(b.1).max(a.0).max(a.1) * diag + lay.margin;
             lay.cover(t_at(along[i]), closed).max(zreach)
         })
@@ -807,7 +807,7 @@ fn strip(
     };
     let mut out = Vec::with_capacity(n + 4);
     if !closed {
-        let (d, b) = (dir[0], vertex_bands(lay, (0.0, 0.0, vmarks[0].step_u), (closed, total, side), zones).1);
+        let (d, b) = (dir[0], vertex_bands(lay, (0.0, 0.0, vmarks[0]), (closed, total, side), zones).1);
         out.push(Rib::square(pts[0] - d * lay.ext.0, d, reach(0), 0.0, b));
         out.push(Rib::square(pts[0], d, reach(0), 0.0, b));
     }
@@ -815,7 +815,7 @@ fn strip(
     for i in first..last {
         let v = i % n;
         let t = t_at(along[v]);
-        let (before, after) = vertex_bands(lay, (along[v], t, vmarks[v].step_u), (closed, total, side), zones);
+        let (before, after) = vertex_bands(lay, (along[v], t, vmarks[v]), (closed, total, side), zones);
         let (din, dout) = (dir[(v + seg_count - 1) % seg_count], dir[v % seg_count]);
         if closed && i == 0 {
             let ribs = lay.turn(pts[v], din, dout, reach(v), t, after);
@@ -829,8 +829,8 @@ fn strip(
         }
     }
     if closed {
-        let before = vertex_bands(lay, (total, 1.0, vmarks[0].step_u), (closed, total, side), zones).0;
-        let after = vertex_bands(lay, (0.0, 0.0, vmarks[0].step_u), (closed, total, side), zones).1;
+        let before = vertex_bands(lay, (total, 1.0, vmarks[0]), (closed, total, side), zones).0;
+        let after = vertex_bands(lay, (0.0, 0.0, vmarks[0]), (closed, total, side), zones).1;
         let (din, dout) = (dir[seg_count - 1], dir[0]);
         if before != after {
             lay.step_turn(&mut out, (pts[0], din, dout, reach(0), 1.0), (before, after), false);
@@ -838,7 +838,7 @@ fn strip(
             out.extend(lay.turn(pts[0], din, dout, reach(0), 1.0, before));
         }
     } else {
-        let (d, b) = (dir[seg_count - 1], vertex_bands(lay, (total, 1.0, vmarks[n - 1].step_u), (closed, total, side), zones).0);
+        let (d, b) = (dir[seg_count - 1], vertex_bands(lay, (total, 1.0, vmarks[n - 1]), (closed, total, side), zones).0);
         out.push(Rib::square(pts[n - 1], d, reach(n - 1), 1.0, b));
         out.push(Rib::square(pts[n - 1] + d * lay.ext.1, d, reach(n - 1), 1.0, b));
     }
@@ -1095,28 +1095,22 @@ fn fit_across_gradient(g: &Gradient, max_us: usize) -> (std::borrow::Cow<'_, Gra
     if full_us.len() <= max_us {
         return (full_fit, full_us);
     }
-    // Preserve repeat boundaries and hard color edges: if their required rows already exceed
-    // `max_us`, keep `full_fit` and let `rib_pieces` split the strip across bounded meshes.
-    if shared_stop_marks(&full_fit).len() > max_us {
-        return (full_fit, full_us);
-    }
-    let mut stop_budget = MAX_MESH_STOPS;
-    let (fitted, stop_us) = loop {
-        let fitted = g.fitted(stop_budget);
-        let us = dedup_us([0.0, 1.0].into_iter().chain(mesh_marks(&fitted)).collect());
-        if us.len() <= max_us || stop_budget <= 2 {
-            break (fitted, us);
-        }
-        stop_budget = (stop_budget / 2).max(2);
+    // Keep the full fitted gradient as the color source. Reserve repeat boundaries and hard
+    // color edges before adding ordinary rows, rather than fitting a smaller gradient.
+    let required = shared_stop_marks(&full_fit);
+    let stop_us = if required.len() <= max_us {
+        dedup_us([0.0, 1.0].into_iter().chain(required.iter().copied()).collect())
+    } else {
+        dedup_us([0.0, 1.0].into_iter().chain(required.iter().take(max_us.saturating_sub(2)).copied()).collect())
     };
     let extra = max_us.saturating_sub(stop_us.len());
     for rows in (1..=MESH_ROWS.min(extra + 1)).rev() {
         let combined = dedup_us((0..=rows).map(|i| i as f64 / rows as f64).chain(stop_us.iter().copied()).collect());
         if combined.len() <= max_us {
-            return (fitted, combined);
+            return (full_fit, combined);
         }
     }
-    (fitted, stop_us)
+    (full_fit, stop_us)
 }
 
 /// Outline Stroke of stroke `st` of `bp` (filled with `rule`) whose gradient `g` runs along or

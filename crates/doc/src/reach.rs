@@ -7,8 +7,9 @@ use craft_geom::bez::{CORNER_COS, has_length, kink, segments, subpaths, tangent,
 use craft_geom::hit::fill_contains;
 use craft_geom::kurbo::{Line, ParamCurveArclen, ParamCurveExtrema, ParamCurveNearest};
 use craft_geom::{BezPath, FillRule, ParamCurve, PathSeg, Point, Rect, Shape, Vec2};
+use std::cell::OnceCell;
 
-use crate::{Appearance, ArrowAlign, Dash, LineCap, LineJoin, StrokeAlign, StrokeLayer, WidthProfile};
+use crate::{Appearance, ArrowAlign, Dash, LineCap, LineJoin, StepClusters, StrokeAlign, StrokeLayer, WidthProfile};
 
 /// Arc-length accuracy for placing a point along a profile (document points).
 const ARCLEN_ACCURACY: f64 = 1e-3;
@@ -112,11 +113,6 @@ fn signed_seam_u(start: f64, closed: bool, u: f64) -> (bool, f64) {
     }
 }
 
-fn seam_join_width(profile: &WidthProfile) -> (f64, f64) {
-    let ((bl, br), (al, ar)) = profile.seam_limits();
-    (bl.max(al), br.max(ar))
-}
-
 fn seam_join_width_painted(st: &StrokeLayer, profile: &WidthProfile, total: f64, closed: bool, pf: f64) -> (f64, f64) {
     let ((bl, br), (al, ar)) = profile.seam_limits();
     let before_ok = step_side_painted(st, total, closed, pf, true);
@@ -137,12 +133,12 @@ fn profile_sample_at(st: &StrokeLayer, profile: &WidthProfile, start: f64, (tota
 
 /// Width at a corner join: takes the maximum of incoming and outgoing limits so step discontinuities
 /// right at a vertex retain full painted join reach.
-fn join_sample_at(profile: &WidthProfile, start: f64, closed: bool, u: f64) -> (f64, f64) {
+fn join_sample_at(st: &StrokeLayer, profile: &WidthProfile, start: f64, closed: bool, total: f64, u: f64, steps: &StepClusters) -> (f64, f64) {
     let (at_seam, s) = signed_seam_u(start, closed, u);
     if at_seam {
-        return seam_join_width(profile);
+        return seam_join_width_painted(st, profile, total, closed, u);
     }
-    if let Some(((bl, br), (al, ar))) = profile.step_limits_at(s) { (bl.max(al), br.max(ar)) } else { profile.at(s) }
+    if let Some(((bl, br), (al, ar))) = steps.at(s) { (bl.max(al), br.max(ar)) } else { profile.at(s) }
 }
 
 /// Width factor on the struck side of `seg` at `t` (`l.max(rt)` at segment ends beside a join/cap).
@@ -1256,6 +1252,7 @@ struct SubpathArcLen {
     lens: Vec<f64>,
     prefix: Vec<f64>,
     total: f64,
+    step_index: OnceCell<StepClusters>,
 }
 
 impl SubpathArcLen {
@@ -1267,7 +1264,10 @@ impl SubpathArcLen {
             prefix.push(prefix.last().copied().unwrap_or(0.0) + len);
         }
         let total = prefix.last().copied().unwrap_or(0.0).max(1e-12);
-        Self { lens, prefix, total }
+        Self { lens, prefix, total, step_index: OnceCell::new() }
+    }
+    fn steps(&self, profile: &WidthProfile) -> &StepClusters {
+        self.step_index.get_or_init(|| profile.step_clusters())
     }
 }
 
@@ -1289,7 +1289,7 @@ fn profile_at_prefix(
     let end = if i + 1 == n { 0.0 } else { al.prefix[i + 1] };
     for (is, at, pt) in [(starts, before, segs[i].start()), (ends, end, segs[i].end())] {
         if is {
-            let (l, r) = join_sample_at(profile, start, closed, at / al.total);
+            let (l, r) = join_sample_at(st, profile, start, closed, al.total, at / al.total, al.steps(profile));
             if p.distance(pt) <= corner_scale * l.max(r).max(0.0) + corner_tol {
                 w = (w.0.max(l), w.1.max(r));
             }

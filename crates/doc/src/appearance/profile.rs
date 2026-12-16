@@ -260,6 +260,18 @@ impl WidthProfile {
                 while end + 1 < pts.len() && (pts[end + 1].0 - pts[end].0).abs() <= 1e-9 {
                     end += 1;
                 }
+                let mut g = start;
+                while g <= end {
+                    let t = pts[g].0;
+                    let mut h = g + 1;
+                    while h <= end && (pts[h].0 - t).abs() <= 1e-12 {
+                        h += 1;
+                    }
+                    if h - g > 1 && (t - u).abs() <= 1e-12 {
+                        return Some(((pts[g].1, pts[g].2), (pts[h - 1].1, pts[h - 1].2)));
+                    }
+                    g = h;
+                }
                 return Some(((pts[start].1, pts[start].2), (pts[end].1, pts[end].2)));
             }
         }
@@ -277,7 +289,23 @@ impl WidthProfile {
                 end += 1;
             }
             if end > i {
-                clusters.push(StepCluster { lo: pts[i].0, hi: pts[end].0, before: (pts[i].1, pts[i].2), after: (pts[end].1, pts[end].2) });
+                let mut exact = false;
+                let mut k = i;
+                while k <= end {
+                    let t = pts[k].0;
+                    let mut m = k + 1;
+                    while m <= end && (pts[m].0 - t).abs() <= 1e-12 {
+                        m += 1;
+                    }
+                    if m - k > 1 {
+                        exact = true;
+                        clusters.push(StepCluster { lo: t, hi: t, before: (pts[k].1, pts[k].2), after: (pts[m - 1].1, pts[m - 1].2) });
+                    }
+                    k = m;
+                }
+                if !exact {
+                    clusters.push(StepCluster { lo: pts[i].0, hi: pts[end].0, before: (pts[i].1, pts[i].2), after: (pts[end].1, pts[end].2) });
+                }
             }
             i = end + 1;
         }
@@ -730,5 +758,18 @@ mod tests {
             WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5, 1.0, 1.0), (0.5000000008, 0.5, 0.5), (0.5000000016, 0.0, 0.0), (1.0, 0.0, 0.0)] };
         assert_eq!(triple.step_limits_at(0.5000000016), Some(((1.0, 1.0), (0.0, 0.0))));
         assert_eq!(triple.step_clusters().at(0.5000000016), Some(((1.0, 1.0), (0.0, 0.0))));
+
+        let separate = WidthProfile {
+            points: vec![
+                (0.0, 1.0, 1.0),
+                (0.125, 1.0, 1.0),
+                (0.125, 0.5, 0.5),
+                (0.125 + 5e-10, 0.5, 0.5),
+                (0.125 + 5e-10, 0.0, 0.0),
+                (1.0, 0.0, 0.0),
+            ],
+        };
+        assert_eq!(separate.step_clusters().at(0.125), Some(((1.0, 1.0), (0.5, 0.5))));
+        assert_eq!(separate.step_clusters().at(0.125 + 5e-10), Some(((0.5, 0.5), (0.0, 0.0))));
     }
 }

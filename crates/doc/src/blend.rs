@@ -3439,6 +3439,13 @@ fn profile_step_tuples(p: &WidthProfile) -> usize {
     n
 }
 
+fn merged_profile_positions(x: &WidthProfile, y: &WidthProfile) -> usize {
+    let mut positions: Vec<f64> = x.points.iter().chain(&y.points).map(|p| p.0).filter(|p| p.is_finite()).collect();
+    positions.sort_by(f64::total_cmp);
+    positions.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
+    positions.len()
+}
+
 fn appearance_profile_weight(a: &Appearance, b: &Appearance, closure: (StrokeClosure, StrokeClosure)) -> usize {
     let stroke_cost = |x: &StrokeLayer, y: &StrokeLayer| {
         let nx = x.profile.as_ref().map_or(0, |p| p.points.len());
@@ -3461,7 +3468,14 @@ fn appearance_profile_weight(a: &Appearance, b: &Appearance, closure: (StrokeClo
                 nx
             } else {
                 // Unshifted/mixed path merging distinct grids keeps both input tables plus step duplicates.
-                sum.saturating_mul(2)
+                let merged = match (&x.profile, &y.profile) {
+                    (Some(xp), Some(yp)) => merged_profile_positions(xp, yp),
+                    (Some(xp), None) => xp.points.len(),
+                    (None, Some(yp)) => yp.points.len(),
+                    (None, None) => 0,
+                };
+                let steps = x.profile.as_ref().map_or(0, profile_step_tuples).saturating_add(y.profile.as_ref().map_or(0, profile_step_tuples));
+                merged.saturating_add(steps).min(sum.saturating_mul(2))
             }
         } else {
             let mandatory = x.profile.as_ref().map_or(0, profile_step_tuples) + y.profile.as_ref().map_or(0, profile_step_tuples);
@@ -7287,10 +7301,21 @@ mod tests {
         let open_2048 = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(100.0, 0.0)], false));
         let pts_2048: Vec<(f64, f64, f64)> = (0..2048).map(|k| (k as f64 / 2047.0, 0.5, 0.5)).collect();
         let mut ap_2048 = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0);
-        ap_2048.stroke_mut().unwrap().profile = Some(WidthProfile { points: pts_2048 });
+        ap_2048.stroke_mut().unwrap().profile = Some(WidthProfile { points: pts_2048.clone() });
         let n_2048_a = Arc::new(Node::path(NodeId(26), open_2048.clone(), ap_2048.clone()));
-        let n_2048_b = Arc::new(Node::path(NodeId(27), open_2048, ap_2048));
+        let n_2048_b = Arc::new(Node::path(NodeId(27), open_2048, ap_2048.clone()));
         assert_eq!(blend_steps(&[n_2048_a, n_2048_b], &spec_many), vec![1000]);
+
+        // Distinct 2,048-knot open grids merge to one 2,049-position prepared table and keep all 1,000 steps.
+        let mut pts_shifted = pts_2048.clone();
+        let middle = 1024;
+        pts_shifted[middle].0 += 1e-6;
+        let mut ap_shifted = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0);
+        ap_shifted.stroke_mut().unwrap().profile = Some(WidthProfile { points: pts_shifted });
+        let open_2048_shifted = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(100.0, 0.0)], false));
+        let n_2048_shifted_a = Arc::new(Node::path(NodeId(26), open_2048_shifted.clone(), ap_2048.clone()));
+        let n_2048_shifted_b = Arc::new(Node::path(NodeId(27), open_2048_shifted, ap_shifted));
+        assert_eq!(blend_steps(&[n_2048_shifted_a, n_2048_shifted_b], &spec_many), vec![1000]);
 
         // 4,096 close pairs spaced 8e-10 apart per key throttle the shifted blend budget just like duplicate steps.
         let mut close_many = Vec::with_capacity(8192);
