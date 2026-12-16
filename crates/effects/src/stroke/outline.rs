@@ -261,8 +261,8 @@ fn hit_outline(st: &StrokeLayer, bp: &BezPath, width: f64, probe: impl FnOnce(&H
 }
 
 /// How a writer draws stroke `st` along `bp` (fill rule `rule`, brushes aside).
-/// A filled stroke uses the same clean region as [`try_outline_region`] when it keeps the line.
-/// Otherwise it uses the line's own outline and each arrowhead.
+/// A filled stroke uses the same clean region as [`try_outline_region`] ([`written_region`]).
+/// Otherwise it uses the line's own outline and each arrowhead, clipped to its side.
 pub fn for_writer(bp: &BezPath, rule: FillRule, st: &StrokeLayer) -> Written {
     let trim = trims_inner_lobes();
     if is_plain(st) && !trim {
@@ -277,8 +277,7 @@ pub fn for_writer(bp: &BezPath, rule: FillRule, st: &StrokeLayer) -> Written {
     if trimmed.is_none() && !needs_outline(&pieces, st) {
         return Written { shape: WrittenShape::Stroke { width }, side };
     }
-    let path = PathData::from_bezpath(bp);
-    if let Ok((region, true)) = region_by(&path, rule, st, trim, false, &clean, &clip_region) {
+    if let Some(region) = written_region(&PathData::from_bezpath(bp), rule, st) {
         return Written { shape: WrittenShape::Fill(vec![region.to_bezpath()]), side: None };
     }
     let line = trimmed.unwrap_or_else(|| line_outline(&pieces.line, st, width, OUTLINE_TOL));
@@ -336,6 +335,22 @@ pub fn try_outline_region(path: &PathData, rule: FillRule, st: &StrokeLayer) -> 
 /// Apply the alignment Boolean, preserving the distinction between failure and an empty region.
 fn clip_region(region: &PathData, path: &PathData, rule: FillRule, op: BoolOp) -> Result<PathData, PathOpsError> {
     craft_pathops::try_boolean(region, FillRule::NonZero, path, rule, op, DEFAULT_PRECISION)
+}
+
+/// [`clip_region`] that fails when precision cleanup removes a contour of the result.
+fn checked_clip_region(region: &PathData, path: &PathData, rule: FillRule, op: BoolOp) -> Result<PathData, PathOpsError> {
+    craft_pathops::try_boolean_checked(region, FillRule::NonZero, path, rule, op, DEFAULT_PRECISION)
+}
+
+/// The clean region a writer fills for stroke `st` along `path` (fill rule `rule`), already on its
+/// side of an aligned stroke's path: [`try_outline_region`] when it keeps the line. `None` when the
+/// line is lost, the outline fails, or the side Boolean drops a contour of the region; the writer
+/// then draws the line's own outline clipped to its side.
+pub fn written_region(path: &PathData, rule: FillRule, st: &StrokeLayer) -> Option<PathData> {
+    match region_by(path, rule, st, trims_inner_lobes(), false, &clean, &checked_clip_region) {
+        Ok((region, true)) => Some(region),
+        _ => None,
+    }
 }
 
 /// The outline behind [`outline_region`] (`allow_partial`) and [`try_outline_region`], with the

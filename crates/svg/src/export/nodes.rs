@@ -498,8 +498,7 @@ impl Writer<'_> {
         paths: &[&PathData],
         rule: FillRule,
     ) -> Option<BezPath> {
-        let clean =
-            |line: &BezPath, st: &StrokeLayer| stroke::try_outline_region(&PathData::from_bezpath(line), rule, st).ok().filter(|r| !r.is_empty());
+        let clean = |line: &BezPath, st: &StrokeLayer| stroke::written_region(&PathData::from_bezpath(line), rule, st);
         match placed {
             Some(line) => clean(line, &self.placed_stroke(s, plan_xf)).map(|region| plan_xf.inverse() * region.to_bezpath()),
             None => clean(bp.get_or_insert_with(|| doc_path(paths)), s).map(|region| region.to_bezpath()),

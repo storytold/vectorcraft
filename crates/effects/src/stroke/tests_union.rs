@@ -372,6 +372,23 @@ fn a_sliver_line_is_written_with_its_arrowhead() {
     assert!(fills[0].bounding_box().width() > 150.0, "{:?}", fills[0].bounding_box());
 }
 
+/// An outside stroke on an even-odd path paints its hole. When the hole is too narrow for the
+/// side Boolean to keep, the stroke is written as the line's own outline with its side clip.
+#[test]
+fn an_aligned_stroke_keeps_its_clip_when_the_side_boolean_drops_a_contour() {
+    let mut path = Rect::new(0.0, 0.0, 300.0, 200.0).to_path(TOL);
+    path.extend(Rect::new(50.0, 100.0, 250.0, 100.004).to_path(TOL));
+    let hole = Point::new(150.0, 100.002);
+    let mut st = stroke(LineJoin::Miter, LineCap::Butt);
+    (st.profile, st.align) = (one_width(), StrokeAlign::Outside);
+    let region = try_outline_region(&PathData::from_bezpath(&path), FillRule::EvenOdd, &st).map(|r| r.to_bezpath());
+    assert!(region.is_ok_and(|r| !r.elements().is_empty() && !r.contains(hole)), "the outline leaves out the hole");
+    let written = for_writer(&path, FillRule::EvenOdd, &st);
+    let WrittenShape::Fill(fills) = &written.shape else { panic!("a profile is written as outlines") };
+    assert_eq!(written.side, Some(StrokeAlign::Outside));
+    assert!(fills[0].contains(hole), "the line's outline covers the hole");
+}
+
 /// A body with more overlapping segment pairs than the union limit still spans the path when
 /// an arrowhead is present.
 #[test]

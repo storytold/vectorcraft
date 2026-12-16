@@ -633,12 +633,12 @@ impl Writer<'_> {
                 let mut stroke = stroke::for_writer(&placed, rule, &placed_st);
                 if inline && let WrittenShape::Stroke { width } = stroke.shape {
                     // A lobe can disappear after placement. Keep the placed outline.
-                    let outline = match stroke::try_outline_region(&PathData::from_bezpath(&placed), rule, &placed_st) {
-                        Ok(region) if !region.is_empty() => {
+                    let outline = match stroke::written_region(&PathData::from_bezpath(&placed), rule, &placed_st) {
+                        Some(region) => {
                             stroke.side = None;
                             region.to_bezpath()
                         }
-                        _ => stroke::line_outline(&placed, &placed_st, width, stroke::OUTLINE_TOL),
+                        None => stroke::line_outline(&placed, &placed_st, width, stroke::OUTLINE_TOL),
                     };
                     stroke.shape = WrittenShape::Fill(vec![outline]);
                 }

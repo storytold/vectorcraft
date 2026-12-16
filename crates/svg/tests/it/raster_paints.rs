@@ -126,6 +126,24 @@ fn a_freeform_stroke_is_an_image_clipped_to_the_stroke_outline() {
     }
 }
 
+/// An outside stroke paints the hole of an even-odd path. When the hole is too narrow for the clean
+/// outline to keep, the image is clipped to the line's outline and masked to the stroke's side.
+#[test]
+fn a_freeform_outside_stroke_keeps_its_mask_when_the_outline_drops_a_hole() {
+    let mut shape = shapes::rectangle(Rect::new(40.0, 40.0, 160.0, 120.0));
+    shape.subpaths.extend(shapes::rectangle(Rect::new(60.0, 80.0, 140.0, 80.004)).subpaths);
+    let mut ap = Appearance::basic(Paint::solid(Color::WHITE), freeform(), 16.0);
+    if let Some(AppearanceItem::Stroke(s)) = ap.items.get_mut(1) {
+        s.align = StrokeAlign::Outside;
+    }
+    let mut art = Node::path(NodeId(0), shape, ap);
+    let NodeKind::Path { rule, .. } = &mut art.kind else { panic!("expected a path") };
+    *rule = FillRule::EvenOdd;
+    let svg = export_full(&doc_with(art), &ExportOptions::default(), None).svg;
+    assert_eq!(svg.matches("<image ").count(), 1, "{svg}");
+    assert_eq!(svg.matches("<mask").count(), 1, "the stroke is masked to its side: {svg}");
+}
+
 #[test]
 fn a_stretched_freeform_character_stroke_covers_the_whole_outline() {
     use craft_svg::tree::draw::resvg;
