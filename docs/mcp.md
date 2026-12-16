@@ -6548,7 +6548,7 @@ references: [View artwork](https://helpx.adobe.com/illustrator/using/viewing-art
 `{tool, width?, height?, boundsApproximate?, readout?}`. `tool` is the active tool's id. `width` and `height` are the selection's size
 on the page in points, square to the page even when its bounding box is rotated. With Direct Selection, the
 measurements include selected anchors and any whole objects. They follow `usePreviewBounds` and are omitted
-when nothing is selected. `boundsApproximate` is true when the bounds reach the transformed geometry or preview effect work limit
+when the selection has no measurable bounds. `boundsApproximate` is true when the bounds reach the transformed geometry or preview effect work limit
 and use an estimate. `readout` is included when the tool has its own value to show:
 
 - `{kind: "drag", dx, dy, distance, angle}` while the Selection, Direct Selection or Group Selection tool moves the
@@ -11665,13 +11665,15 @@ bar applies `object.setBounds` with `basis: "page"` to size the selection about 
 Those numeric previews pass `clampPreview: false` so they can go below the handle drag minimum.
 With preview clamping enabled for whole-object sizing, page basis applies the minimum to the magnitude of a mirrored scale.
 Box basis clamps nonnegative scales. In an unlinked Page preview, if one scale reaches the
-minimum, the other can still fit its requested dimension.
+minimum, the other can still fit its requested dimension. `clampPreview: false` disables the minimum scale.
+With Use Preview Bounds, a negative size adds twice any fixed margin that increases the measured size to the
+requested magnitude, regardless of the minimum scale.
 The command accepts `basis: "box"` by default, which uses the bounding box's stored angle, or `basis: "page"`.
 Nonuniform resizes fit rebuilt Repeat layout and live corners in the requested frame. Repeat copies are laid out
 in document space, then measured along the requested axes. This includes flipped grid copies that rebuild nested
 Repeat layouts inside symbols.
 For either basis, a size edit is refused when measuring exact bounds exceeds the work limit. The allowance includes
-path geometry, Repeat copies, and symbol effects and nine-slice placements in Preview Bounds. Position edits can
+path geometry, Repeat layout and copies, and symbol effects and nine-slice placements in Preview Bounds. Position edits can
 use the approximate readout, which can miss edges of rebuilt art.
 With directly selected anchors and no copy, either basis uses the page-aligned bounds of the selected anchors
 and any whole objects. Page sizing measures the resized objects together with the moved anchors before applying
@@ -11731,9 +11733,11 @@ counter-clockwise direction on the page and the 0° starting value are VectorCra
 `object.distort` maps the corners of `from` (TL, TR, BR, BL) onto `corners`, which are page coordinates. With
 `angle` (counter-clockwise degrees), `from` is a box in the frame turned by that angle, as a rotated object's bounding
 box is; without `from`, that box is the selection's bounds measured in the turned frame. Supply `from` when exact
-measurement reaches its work limit. An `angle` that is not a
-number is an error. Without `angle`, `from` is a box on the page, as before. The Free Transform tool's Perspective Distort and Free Distort send the selection's turned box
-this way, so after a rotation they start from the corners the canvas shows.
+measurement reaches its work limit. The command journal saves any inferred box for replay. Reusable actions measure
+the selection at playback unless the original call supplied `from`. Journal steps without a saved source box also
+measure the selection at playback. Without `angle`, `from` is a box on the page. An `angle`
+that is not a number is an error. The Free Transform tool's Perspective Distort and Free Distort send the selection's
+turned box, so after a rotation they start from the corners the canvas shows.
 
 After the warp, each warped object's bounding box stands at the angle the warp turns the object's own x axis to at
 the object's center, as measured before the warp. This covers the objects inside a warped group, compound path or clip

@@ -1415,6 +1415,46 @@ fn transform_review_requires_exact_symbol_sizing_but_allows_a_move() {
 }
 
 #[test]
+fn transform_review_nested_repeater_estimate_allows_position_edits() {
+    use craft_geom::{BezPath, PathData};
+    use vectorcraft_doc::RepeatSpec;
+
+    let mut d = Document::new(400.0, 400.0);
+    let mut path = BezPath::new();
+    path.move_to((0.0, 0.0));
+    // A valid boundary dense enough that preparing its segment index exhausts exact measurement.
+    let segments = 140_000;
+    for i in 1..=segments {
+        path.line_to((100.0 * f64::from(i) / f64::from(segments), 0.0));
+    }
+    path.line_to((100.0, 100.0));
+    path.line_to((0.0, 100.0));
+    path.close_path();
+    let dense = Arc::new(Node::path(d.alloc_id(), PathData::from_bezpath(&path), Appearance::default_art()));
+    let tile = Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
+    let boundary = Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 150.0, 100.0)), Appearance::default_art()));
+    let inner = RepeatSpec::repeater(vec![tile.clone()], dense);
+    let mut outer = RepeatSpec::repeater(vec![tile], boundary);
+    outer.source[0] = Arc::new(Node::new(d.alloc_id(), NodeKind::Repeat(inner)));
+    let id = d.alloc_id();
+    d.insert(Some(d.layers[0].id), 0, Node::new(id, NodeKind::Repeat(outer))).unwrap();
+    let mut s = Session::new();
+    s.add_document(d, None);
+    preview(&mut s, false);
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+
+    let before = s.selection_page_readout().expect("estimated bounds");
+    assert!(before.approximate && before.rect.width() > 0.0, "{before:?}");
+    let resize = s.execute("object.setBounds", &json!({"basis": "page", "width": before.rect.width() * 2.0})).unwrap_err();
+    assert!(resize.to_string().contains("exact bounds exceed the work limit"), "{resize}");
+
+    let target = before.rect.center().x + 12.0;
+    run(&mut s, "object.setBounds", json!({"basis": "page", "x": target}));
+    let after = s.selection_page_readout().expect("estimated bounds after the move");
+    assert!(after.approximate && (after.rect.center().x - target).abs() < 1e-6, "{after:?}");
+}
+
+#[test]
 fn default_box_size_keeps_the_geometrically_empty_axis_fixed() {
     let mut s = session();
     let id = butt_line(&mut s, (100.0, 100.0), (100.0, 200.0));
@@ -2170,6 +2210,43 @@ fn transform_review_preview_floor_preserves_the_free_dimension() {
 }
 
 #[test]
+fn transform_review_nonfinite_bounds_transform_leaves_pattern_untouched() {
+    let mut s = session();
+    let tile = rect(&mut s, 0.0, 4.0, 0.0);
+    run(&mut s, "select.set", json!({"ids": [tile.0]}));
+    run(&mut s, "object.pattern.make", json!({"name": "Tiles", "width": 20, "height": 20}));
+    run(&mut s, "object.pattern.done", json!({}));
+    let id = rect(&mut s, 100.0, 10.0, 0.0);
+    run(&mut s, "paint.setFill", json!({"swatch": "Tiles", "ids": [id.0]}));
+    preview(&mut s, false);
+    let placement = |s: &Session| {
+        let n = s.doc().unwrap().doc.node(id).unwrap();
+        n.appearance
+            .items
+            .iter()
+            .find_map(|item| match item.paint() {
+                Paint::Pattern { xf, .. } => Some(*xf),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let before = placement(&s);
+    let before_geometry = geometric(&s, id);
+    let undo = s.doc().unwrap().history.undo.len();
+    for basis in ["box", "page"] {
+        let p = json!({"basis": basis, "width": 100, "origin": [1e308, 0], "objects": false, "patterns": true});
+        let err = s.execute("object.setBounds", &p).unwrap_err().to_string();
+        assert!(err.contains("nonfinite transform"), "{err}");
+        assert_eq!(placement(&s), before);
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    }
+    run(&mut s, "object.setBounds", json!({"basis": "page", "width": 100, "origin": [105, 125], "objects": false, "patterns": true}));
+    assert_ne!(placement(&s), before);
+    assert!(placement(&s).is_finite());
+    assert_eq!(geometric(&s, id), before_geometry);
+}
+
+#[test]
 fn transform_review_mirrored_pixel_retry_keeps_the_reflection() {
     for (basis, width, expected) in [("page", -11.2, 11.0), ("page", -11.8, 12.0), ("box", -11.2, 12.0)] {
         let mut s = session();
@@ -2198,6 +2275,13 @@ fn transform_review_mirrored_pixel_retry_keeps_opposite_sign_sizes_independent()
 
             // The short side first snaps to 12 pt. Its 11 pt retry should keep the other side at 114 pt.
             let position = if short == "width" { "x" } else { "y" };
+            let id = NodeId(shape["id"].as_u64().unwrap());
+            let diagonal = |s: &Session| {
+                let path = s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap();
+                let anchors = &path.subpaths[0].anchors;
+                anchors[2].p - anchors[0].p
+            };
+            let before = diagonal(&s);
             let params = json!({"basis": "page", "reference": 0, position: 100.2, short: -11.4, long: 114, "proportional": false});
             if interaction {
                 s.begin_interaction("Set Bounds").unwrap();
@@ -2209,6 +2293,13 @@ fn transform_review_mirrored_pixel_retry_keeps_opposite_sign_sizes_independent()
             let bounds = s.selection_page_bounds().unwrap();
             let (mirrored, other) = if short == "width" { (bounds.width(), bounds.height()) } else { (bounds.height(), bounds.width()) };
             assert!((mirrored - 11.4).abs() <= 0.5 && (other - 114.0).abs() < 1e-9, "{short}, interaction={interaction}: {bounds:?}");
+            let after = diagonal(&s);
+            let (x, y) = (before.x * after.x, before.y * after.y);
+            if short == "width" {
+                assert!(x < 0.0 && y > 0.0, "the retry must reflect only x: {before:?} to {after:?}");
+            } else {
+                assert!(x > 0.0 && y < 0.0, "the retry must reflect only y: {before:?} to {after:?}");
+            }
         }
     }
 }

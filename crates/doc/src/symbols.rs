@@ -1508,32 +1508,70 @@ mod tests {
     }
 
     #[test]
-    fn rotated_repeater_bounds_charge_the_laid_out_cells() {
+    fn transform_review_repeater_boundary_work_is_shared_across_measurements() {
+        use craft_geom::PathData;
+        use craft_geom::kurbo::BezPath;
+
         let mut d = Document::new(200.0, 200.0);
         let tile = Arc::new(rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0));
-        let boundary = Arc::new(rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0));
+        let simple = Arc::new(rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0));
+        let mut path = BezPath::new();
+        path.move_to((0.0, 0.0));
+        for i in 1..=256 {
+            path.line_to((10.0 * f64::from(i) / 256.0, 0.0));
+        }
+        path.line_to((10.0, 10.0));
+        path.line_to((0.0, 10.0));
+        path.close_path();
+        let dense = Arc::new(Node::path(d.alloc_id(), PathData::from_bezpath(&path), (*simple.appearance).clone()));
         let frame = Affine::rotate(0.3);
         for clipped in [false, true] {
-            let mut repeat = crate::RepeatSpec::repeater(vec![tile.clone()], boundary.clone());
-            let crate::RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("expected a Repeater") };
-            grid.clipped = clipped;
-            let copies = repeat.transforms(Some(&d)).len() as u64;
-            assert!(copies > 0 && copies < 10);
-            let direct = d.symbol_boxes().with_exact_geometry();
-            let source_work = geometric_measurement_cost(&tile, true);
-            direct.geometric_work.set(Some(copies + if clipped { 0 } else { source_work }));
-            assert!(repeat.bounds_in_frame(&direct, frame, false).is_some());
-            assert_eq!(direct.geometric_work.get(), Some(0), "clipped {clipped}");
-            drop(direct);
+            let repeat = |boundary: &Arc<Node>| {
+                let mut repeat = crate::RepeatSpec::repeater(vec![tile.clone()], boundary.clone());
+                let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("expected a Repeater") };
+                grid.clipped = clipped;
+                repeat
+            };
+            let (simple, dense) = (repeat(&simple), repeat(&dense));
+            let copies = simple.transforms(Some(&d));
+            assert!(!copies.is_empty());
+            assert_eq!(dense.transforms(Some(&d)), copies);
+            let exact = d.symbol_boxes().with_exact_geometry();
+            let measure_cost = |repeat: &crate::RepeatSpec| {
+                let initial = exact.geometric_work.get().unwrap();
+                let bounds = repeat.bounds_in_frame(&exact, frame, false).unwrap();
+                (bounds, initial - exact.geometric_work.get().unwrap())
+            };
+            let (plain_bounds, plain_cost) = measure_cost(&simple);
+            let (dense_bounds, dense_cost) = measure_cost(&dense);
+            assert!((plain_bounds.width() - dense_bounds.width()).abs() < 1e-9);
+            assert!(dense_cost > plain_cost, "subdivision costs work even though the cell count is unchanged");
 
-            let name = if clipped { "Clipped" } else { "Unclipped" };
-            let art = Node::new(d.alloc_id(), NodeKind::Repeat(repeat));
-            symbol(&mut d, name, vec![art]);
-            let placed = instance(&mut d, name, Affine::rotate(0.2));
-            let symbols = d.symbol_boxes().with_exact_geometry();
-            symbols.geometric_work.set(Some(64));
-            assert!(placed.bounds_in_frame(&symbols, frame, false).is_some());
-            assert!(!symbols.geometric_work_limit_hit(), "clipped {clipped}");
+            let limited = d.symbol_boxes().with_exact_geometry();
+            limited.geometric_work.set(Some(dense_cost + plain_cost));
+            assert_eq!(dense.bounds_in_frame(&limited, frame, false), Some(dense_bounds));
+            assert!(!limited.geometric_work_limit_hit());
+            assert!(dense.bounds_in_frame(&limited, frame, false).is_some(), "readouts can estimate unfinished bounds");
+            assert!(limited.geometric_work_limit_hit(), "the second boundary exhausts the same allowance");
+
+            let mut empty = simple;
+            // A filled ring keeps zero unclipped cells: the sole center lies in the hole.
+            let mut ring = BezPath::new();
+            for inset in [0.0, 2.0] {
+                ring.move_to((inset, inset));
+                ring.line_to((10.0 - inset, inset));
+                ring.line_to((10.0 - inset, 10.0 - inset));
+                ring.line_to((inset, 10.0 - inset));
+                ring.close_path();
+            }
+            let mut ring = Node::path(crate::NodeId(0), PathData::from_bezpath(&ring), crate::Appearance::default_art());
+            let NodeKind::Path { rule, .. } = &mut ring.kind else { panic!("expected a path") };
+            *rule = craft_geom::FillRule::EvenOdd;
+            empty.source[1] = Arc::new(ring);
+            let RepeatKind::Repeater(grid) = &mut empty.kind else { panic!("expected a Repeater") };
+            grid.clipped = false;
+            assert!(empty.bounds_in_frame(&exact, frame, false).is_none());
+            assert!(!exact.geometric_work_limit_hit());
         }
     }
 

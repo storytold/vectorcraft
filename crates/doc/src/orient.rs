@@ -197,6 +197,19 @@ impl Node {
             NodeKind::Intertwine { children } if frame => {
                 children.iter().fold(None, |acc, c| union_opt(acc, c.bounds_after_transform(symbols, a, visual, frame)))
             }
+            NodeKind::Blend { children, spec } if frame => {
+                let keys = children.iter().fold(None, |acc, key| union_opt(acc, key.bounds_after_transform(symbols, a, visual, frame)));
+                let spine = spec.spine.as_ref().and_then(|path| {
+                    let mut path = path.clone();
+                    path.transform(a);
+                    path.bounds()
+                });
+                if visual {
+                    crate::blend::visual_bounds(children, spine, keys, Some(symbols), |key| key.bounds_after_transform(symbols, a, false, frame))
+                } else {
+                    union_opt(keys, spine)
+                }
+            }
             NodeKind::Repeat(repeat) if frame => repeat.bounds_in_frame(symbols, a, visual),
             NodeKind::SymbolInstance { symbol, xf } if frame && self.projection().is_none() => {
                 if let Some(bounds) = symbols.live_placement_in_frame(symbol, *xf, a, visual) {
@@ -222,9 +235,14 @@ impl Node {
                 let outset = appearance.outset();
                 repeat.bounds_in_frame(symbols, frame, true).map(|b| b.inflate(outset, outset))
             }
-            _ => {
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => {
                 let placed = self.in_measuring_frame(frame, true);
                 placed.painted_by_container(appearance, Some(symbols))
+            }
+            NodeKind::Image(_) | NodeKind::SymbolInstance { .. } => None,
+            _ => {
+                let outset = appearance.outset();
+                self.bounds_in_frame(symbols, frame, true).map(|b| b.inflate(outset, outset))
             }
         }
     }
@@ -380,6 +398,31 @@ mod tests {
         assert!(close(g.bbox_angle, -170.0), "wraps to (-180, 180]");
         assert!(close(g.children().unwrap()[0].bbox_angle, 20.0));
         assert!(close(g.extras().mask.as_ref().unwrap().art.bbox_angle, 20.0));
+    }
+
+    #[test]
+    fn transform_review_blend_keys_keep_their_layout_in_box_axes() {
+        let mut d = Document::new(100.0, 100.0);
+        let fill = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+        let tile = Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), fill.clone()));
+        let key = Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(1.0, 1.0, 2.0, 2.0)), fill));
+        let mut grid = crate::RepeatSpec::grid(vec![tile], 5.0, 5.0);
+        let crate::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind else { panic!("expected a grid") };
+        (*rows, *cols) = (1, 2);
+        let repeat = Arc::new(Node::new(d.alloc_id(), NodeKind::Repeat(grid)));
+        let frame = rot(90.0);
+        for spine in [None, Some(shapes::rectangle(Rect::new(5.0, 0.0, 6.0, 20.0)))] {
+            let expected = if spine.is_some() { 20.0 } else { 10.0 };
+            let spec = crate::BlendSpec { no_spine: spine.is_none(), spine, ..Default::default() };
+            let mut blend = Node::new(d.alloc_id(), NodeKind::Blend { children: vec![repeat.clone(), key.clone()], spec: Box::new(spec) });
+            blend.bbox_angle = -90.0;
+            let symbols = d.symbol_boxes().with_exact_geometry();
+            assert!(close(blend.bounds_in(&symbols, frame, false).unwrap().width(), 25.0), "placements still lay out the transformed keys");
+            for visual in [false, true] {
+                let b = blend.bounds_in_frame(&symbols, frame, visual).unwrap();
+                assert!(close(b.width(), expected), "visual {visual}: {b:?}");
+            }
+        }
     }
 
     #[test]

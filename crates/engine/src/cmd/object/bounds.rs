@@ -453,7 +453,7 @@ fn fitted_size(
         }
         #[cfg(test)]
         DRAWN_SIZE_SAMPLES.set(DRAWN_SIZE_SAMPLES.get() + 1);
-        let xf = keep_origin(frame.conjugate(about(rp, Affine::scale_non_uniform(sx, sy))));
+        let xf = finite_bounds_transform(keep_origin(frame.conjugate(about(rp, Affine::scale_non_uniform(sx, sy))))).ok()?;
         let sc = if Scaling::factor(xf).is_some() { options } else { Scaling::default() };
         let mut bounds = anchors.map(|b| xf.transform_rect_bbox(b));
         for root in roots() {
@@ -666,7 +666,7 @@ fn fitted_size(
     }
     let xf = frame.conjugate(Affine::translate(to - new_rp) * scale);
     // `origin` stays where it is instead of the reference point.
-    let xf = keep_origin(xf);
+    let xf = finite_bounds_transform(keep_origin(xf))?;
     if origin.is_some()
         && resize_areas
         && roots().filter(|root| area_text(root).is_some()).any(|root| !resize_type_area(&mut root.clone(), xf, options.patterns))
@@ -674,6 +674,10 @@ fn fitted_size(
         return Err(bad("object.setBounds", "the origin would put an area type frame outside its allowed range"));
     }
     Ok((xf, BoundsSize { frame: v, requested, target: drawn_target, grid_offset }))
+}
+
+fn finite_bounds_transform(xf: Affine) -> Result<Affine> {
+    if xf.is_finite() { Ok(xf) } else { Err(bad("object.setBounds", "the size and reference point produce a nonfinite transform")) }
 }
 
 /// The area text that a direct transform can reshape.

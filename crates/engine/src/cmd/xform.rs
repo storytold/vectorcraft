@@ -429,11 +429,12 @@ fn distort(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "nothing to distort"));
     }
     let angle = p.get("angle").filter(|v| !v.is_null()).map(|_| f64_req(p, "angle", C)).transpose()?.map_or(0.0, craft_geom::normalize_deg);
-    let src = match p.get("from").filter(|v| !v.is_null()) {
+    let from = p.get("from").filter(|v| !v.is_null()).or_else(|| p.get("resolvedFrom").filter(|v| s.replaying() && !v.is_null()));
+    let to_local = OrientedBox { angle, rect: Rect::ZERO }.to_doc().inverse();
+    let src = match from {
         None => {
-            // The selection's bounds square to the turned frame.
             let doc = &s.doc()?.doc;
-            let (symbols, to_local) = (doc.symbol_boxes().with_exact_geometry(), OrientedBox { angle, rect: Rect::ZERO }.to_doc().inverse());
+            let symbols = doc.symbol_boxes().with_exact_geometry();
             let rect = infer_distort_bounds(ids.iter().filter_map(|id| doc.node(*id)), |n| {
                 let b = n.bounds_in_frame(&symbols, to_local, false);
                 if symbols.geometric_work_limit_hit() {
@@ -452,6 +453,9 @@ fn distort(s: &mut Session, p: &Value) -> Result<Value> {
     let r = src.rect;
     if !r.width().is_finite() || !r.height().is_finite() || r.width().abs() < 1e-9 || r.height().abs() < 1e-9 {
         return Err(bad(C, "cannot distort a zero-size or non-finite bounding box"));
+    }
+    if from.is_none() {
+        s.note_journal("resolvedFrom", json!([r.x0, r.y0, r.x1, r.y1]));
     }
     let ids_json = json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() });
     // Corners that stay where they are change nothing: no edit and no undo step.
