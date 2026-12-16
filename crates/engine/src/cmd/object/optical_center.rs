@@ -1,18 +1,19 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use craft_geom::kurbo::{ParamCurve, ParamCurveDeriv};
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Vec2};
-use vectorcraft_brush::BrushLookup;
+use vectorcraft_brush::{Brush, BrushKind, BrushLookup};
 use vectorcraft_color::{GradientKind, Paint};
-use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, TextObject};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeKind, StrokeLayer, TextObject};
 use vectorcraft_render::effects;
 
-/// The enclosed area and its center for closed vector artwork and outlined text. Unsupported
+/// The enclosed area and its center for painted vector artwork and outlined text. Unsupported
 /// silhouettes fall back to the alignment bounds in the caller. Reuse `brushes` across the
 /// objects measured in one command.
-pub(super) fn of(doc: &Document, node: &Node, preview: bool, brushes: &BrushLookup) -> Option<(Point, f64)> {
+pub(super) fn of(doc: &Document, node: &Node, preview: bool, brushes: &BrushCoverage) -> Option<(Point, f64)> {
     if preview && effects::preview::draws_geometry(&doc.symbol_boxes(), node) {
         return None;
     }
@@ -46,11 +47,11 @@ pub(super) fn of(doc: &Document, node: &Node, preview: bool, brushes: &BrushLook
 struct Outlines<'a> {
     shapes: Vec<(PathData, FillRule)>,
     indices: HashMap<(FillRule, u64), Vec<usize>>,
-    brushes: &'a BrushLookup,
+    brushes: &'a BrushCoverage,
 }
 
 impl<'a> Outlines<'a> {
-    fn new(brushes: &'a BrushLookup) -> Self {
+    fn new(brushes: &'a BrushCoverage) -> Self {
         Self { shapes: Vec::new(), indices: HashMap::new(), brushes }
     }
 
@@ -93,48 +94,184 @@ enum Coverage {
     Fill,
 }
 
-fn paint_can_draw(paint: &Paint) -> bool {
+fn paint_can_draw(doc: &Document, paint: &Paint) -> bool {
     match paint {
         Paint::None => false,
-        Paint::Solid { .. } | Paint::Pattern { .. } => true,
+        Paint::Solid { .. } => true,
+        Paint::Pattern { pattern, .. } => doc.pattern(pattern).is_none_or(|tile| !tile.art.is_empty()),
         Paint::Gradient(g) => {
-            if g.gradient.kind == GradientKind::Freeform
-                && let Some(f) = g.freeform.as_ref().filter(|f| !f.points.is_empty())
-            {
-                f.points.iter().any(|p| p.opacity > 0.0)
-            } else {
-                g.gradient.stops.iter().any(|s| s.opacity > 0.0)
+            if g.gradient.kind == GradientKind::Freeform {
+                if let Some(f) = g.freeform.as_ref().filter(|f| !f.points.is_empty()) {
+                    return f.points.iter().any(|p| p.opacity > 0.0);
+                }
+                // Automatic points sample opaque black when the gradient has no stops.
+                if g.gradient.stops.is_empty() {
+                    return true;
+                }
             }
+            g.gradient.stops.iter().any(|s| s.opacity > 0.0)
         }
     }
 }
 
-fn coverage(doc: &Document, node: &Node, brushes: &BrushLookup, inherited: Coverage) -> Coverage {
+fn visible_paints(appearance: &Appearance) -> impl Iterator<Item = &AppearanceItem> {
+    appearance.items.iter().filter(|item| item.opacity() > 0.0 && effects::paints(item))
+}
+
+fn coverage(doc: &Document, node: &Node, brushes: &BrushCoverage, inherited: Coverage) -> Coverage {
     if inherited == Coverage::Fill {
         return inherited;
     }
-    let paints = || node.appearance.items.iter().filter(|item| item.opacity() > 0.0 && effects::paints(item));
     let mut coverage = inherited;
-    for item in paints().filter(|item| paint_can_draw(item.paint())) {
-        if item.is_fill() {
-            return Coverage::Fill;
+    for item in visible_paints(&node.appearance).filter(|item| paint_can_draw(doc, item.paint())) {
+        match item {
+            AppearanceItem::Fill(_) => return Coverage::Fill,
+            AppearanceItem::Stroke(stroke) if stroke.brush.is_none() => coverage = Coverage::Stroke,
+            AppearanceItem::Stroke(_) => {}
         }
-        coverage = Coverage::Stroke;
     }
-    // Resolving a brush can load its library. Only try brushes when the paint alone gives no coverage.
+    // Defer loading the brush library until the outline needs coverage from a brushed stroke.
     if coverage == Coverage::None
-        && paints().any(|item| matches!(item, AppearanceItem::Stroke(stroke) if stroke.brush.is_some() && brush_draws(doc, stroke, brushes)))
+        && visible_paints(&node.appearance)
+            .any(|item| matches!(item, AppearanceItem::Stroke(stroke) if stroke.brush.is_some() && brush_draws(doc, stroke, brushes)))
     {
         return Coverage::Stroke;
     }
     coverage
 }
 
-fn brush_draws(doc: &Document, stroke: &vectorcraft_doc::StrokeLayer, brushes: &BrushLookup) -> bool {
-    let brush = brushes.stroke(doc, stroke);
+/// One command's resolved brushes and the coverage of each custom brush's artwork.
+#[derive(Default)]
+pub(super) struct BrushCoverage {
+    lookup: BrushLookup,
+    // The lookup retains each resolved allocation for the life of the cache, including mounted brushes.
+    art: RefCell<HashMap<*const Brush, bool>>,
+}
+
+fn brush_draws(doc: &Document, stroke: &StrokeLayer, brushes: &BrushCoverage) -> bool {
+    let brush = brushes.lookup.stroke(doc, stroke);
     #[cfg(test)]
     tests::record_brush(brush.as_ref());
-    brush.is_some()
+    match brush.as_ref() {
+        // An unresolved name renders as a plain stroke. These two brush kinds copy its paint.
+        None => paint_can_draw(doc, &stroke.paint),
+        Some(brush) if matches!(brush.kind, BrushKind::Calligraphic(_) | BrushKind::Bristle(_)) => paint_can_draw(doc, &stroke.paint),
+        Some(brush) => *brushes.art.borrow_mut().entry(Arc::as_ptr(brush)).or_insert_with(|| brush_definition_can_draw(doc, &brush.kind)),
+    }
+}
+
+fn brush_definition_can_draw(doc: &Document, kind: &BrushKind) -> bool {
+    let bent = |art: &Node| brush_art_can_draw(doc, art, BrushPlacement::Bent, 0);
+    let stamped = |art: &Node| brush_art_can_draw(doc, art, BrushPlacement::Stamped, 0);
+    match kind {
+        BrushKind::Art(brush) => bent(&brush.art),
+        BrushKind::Scatter(brush) => stamped(&brush.art),
+        // Stroke-only optical centers use closed outlines, which have no end tiles.
+        BrushKind::Pattern(brush) => bent(&brush.side) || [&brush.outer_corner, &brush.inner_corner].into_iter().flatten().any(stamped),
+        BrushKind::Calligraphic(_) | BrushKind::Bristle(_) => false,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BrushPlacement {
+    Bent,
+    Stamped,
+    // A failed effect can leave its source rows on the returned art. Inspect the result
+    // for paint without trying to generate its art again.
+    Evaluated,
+}
+
+/// Check for visible artwork without placing copies or bending paths. The renderer forces each
+/// brush piece's root to draw and respects visibility when it draws the piece's children.
+fn brush_art_can_draw(doc: &Document, node: &Node, placement: BrushPlacement, inline_depth: u32) -> bool {
+    #[cfg(test)]
+    tests::record_art_visit();
+    if node.opacity <= 0.0 || node.is_guide() {
+        return false;
+    }
+    // Art brushes and pattern sides only retain paths and their containers when bent.
+    if matches!(placement, BrushPlacement::Bent)
+        && !matches!(node.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { .. } | NodeKind::Layer { .. })
+    {
+        return false;
+    }
+    if visible_paints(&node.appearance).any(|item| paint_can_draw(doc, item.paint())) {
+        return true;
+    }
+    // These effects can paint the bounds of otherwise blank art.
+    let white_raster = has_white_rasterize(&node.appearance.effects) || node.appearance.items.iter().any(|item| row_has_white_rasterize(node, item));
+    if (white_raster || effects::has_crop_marks(node)) && node.visual_bounds().is_some() {
+        return true;
+    }
+    if !matches!(placement, BrushPlacement::Evaluated)
+        && generated_brush_art(doc, node).is_some_and(|art| brush_art_can_draw(doc, &art, BrushPlacement::Evaluated, inline_depth))
+    {
+        return true;
+    }
+    match &node.kind {
+        NodeKind::Text(text) => {
+            node.type_path_shape().is_some_and(|frame| brush_art_can_draw(doc, &frame, placement, inline_depth))
+                || text.runs.iter().any(|run| character_can_draw(doc, &run.style))
+                || brush_text_has_graphics(doc, text, inline_depth)
+        }
+        NodeKind::Image(_) | NodeKind::PlacedDocument(_) | NodeKind::SymbolInstance { .. } | NodeKind::Mesh(_) => true,
+        NodeKind::Compound { .. } => false,
+        _ => node.children().into_iter().flatten().filter(|child| child.visible).any(|child| brush_art_can_draw(doc, child, placement, inline_depth)),
+    }
+}
+
+fn row_has_white_rasterize(node: &Node, item: &AppearanceItem) -> bool {
+    let container = matches!(node.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+    effects::draws_effects(node, item) && (!container || effects::paints(item)) && has_white_rasterize(item.effects())
+}
+
+fn has_white_rasterize(stack: &[Effect]) -> bool {
+    stack.iter().any(|effect| {
+        effect.visible
+            && effect.id == effects::RASTERIZE
+            && effects::raster_effects(std::slice::from_ref(effect)).iter().any(|fx| matches!(fx, effects::RasterFx::Rasterize(r) if r.white))
+    })
+}
+
+/// These effects can supply their own paint even when the input has no paint rows. Only an
+/// inverted halftone needs checking here, since ordinary halftone dots sample the input paint.
+fn generated_brush_art(doc: &Document, node: &Node) -> Option<Node> {
+    if effects::addons::halftone::Halftone::of(node).is_some_and(|ht| ht.invert)
+        && let Some(dots) = vectorcraft_render::addons::halftone::art(doc, node)
+    {
+        return Some(dots);
+    }
+    if effects::has_painted_effects(node) {
+        return effects::reshape(Some(doc), node, None);
+    }
+    None
+}
+
+/// A stamp's text may draw art independently of the character runs' fill and stroke.
+fn brush_text_has_graphics(doc: &Document, text: &TextObject, inline_depth: u32) -> bool {
+    // Match the renderer's inline nesting limit. Resolving layout also drops missing, cyclic
+    // and overflowed inline graphics before the symbol artwork is visited.
+    const MAX_INLINE_DEPTH: u32 = 4;
+    let text = doc.inline_resolved(text);
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text);
+    let stamped = |art: &Node| brush_art_can_draw(doc, art, BrushPlacement::Stamped, inline_depth + 1);
+    let color =
+        layout.glyphs.iter().filter(|glyph| !glyph.off_path).any(|glyph| glyph.image.is_some() || glyph.colour.as_deref().is_some_and(stamped));
+    if color || inline_depth >= MAX_INLINE_DEPTH || layout.inlines.is_empty() {
+        return color;
+    }
+    let symbols = doc.symbol_boxes();
+    layout.inlines.iter().any(|glyph| {
+        text.runs
+            .get(glyph.run)
+            .and_then(|run| run.inline.as_ref())
+            .and_then(|inline| symbols.symbol(&inline.symbol))
+            .is_some_and(|symbol| stamped(&symbol.art))
+    })
+}
+
+fn character_can_draw(doc: &Document, style: &vectorcraft_doc::CharStyle) -> bool {
+    paint_can_draw(doc, &style.fill) || (style.has_stroke() && paint_can_draw(doc, &style.stroke))
 }
 
 fn has_unsupported_silhouette(node: &Node) -> bool {
@@ -145,7 +282,7 @@ fn has_unsupported_silhouette(node: &Node) -> bool {
 /// appearance. A zero-opacity container suppresses its contents, while paint higher in the tree
 /// can still cover their geometry. A clip, Pathfinder effect, active opacity mask or perspective
 /// stops inherited paint at that ancestor. Paint deeper in the tree can still contribute.
-fn ancestor_paint(doc: &Document, node: &Node, brushes: &BrushLookup) -> Option<(Coverage, bool)> {
+fn ancestor_paint(doc: &Document, node: &Node, brushes: &BrushCoverage) -> Option<(Coverage, bool)> {
     let path = doc.index_path(node.id)?;
     let (_, ancestors) = path.split_last()?;
     let mut children = doc.children(None)?;
@@ -194,7 +331,7 @@ fn collect(doc: &Document, node: &Node, inherited: Coverage, contents_visible: b
         NodeKind::Group { children, clip: false } | NodeKind::Layer { children, clip: false, .. } => {
             return children.iter().try_for_each(|child| collect(doc, child, paint, draws_contents, outlines));
         }
-        NodeKind::Text(text) => (painted_glyphs(text, paint), FillRule::NonZero),
+        NodeKind::Text(text) => (painted_glyphs(doc, text, paint), FillRule::NonZero),
         NodeKind::Path { .. } | NodeKind::Compound { .. } => {
             if paint == Coverage::None {
                 return Some(());
@@ -225,19 +362,9 @@ fn keep_enclosed(path: &mut PathData, paint: Coverage) {
 }
 
 /// Object or ancestor paint covers the entire outline. Character paint is local to its run.
-fn painted_glyphs(text: &TextObject, paint: Coverage) -> PathData {
+fn painted_glyphs(doc: &Document, text: &TextObject, paint: Coverage) -> PathData {
     let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), text);
-    let runs: Vec<_> = if paint == Coverage::None {
-        text.runs
-            .iter()
-            .map(|run| {
-                let style = &run.style;
-                paint_can_draw(&style.fill) || (style.has_stroke() && paint_can_draw(&style.stroke))
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let runs: Vec<_> = if paint == Coverage::None { text.runs.iter().map(|run| character_can_draw(doc, &run.style)).collect() } else { Vec::new() };
     let mut outline = BezPath::new();
     for glyph in layout.glyphs.iter().chain(&layout.ruby) {
         if paint != Coverage::None || runs.get(glyph.run) == Some(&true) {
@@ -277,9 +404,8 @@ mod tests {
     use super::*;
 
     use serde_json::json;
-    use vectorcraft_brush::Brush;
     use vectorcraft_color::{Color, Gradient, GradientPaint};
-    use vectorcraft_doc::{Appearance, CharStyle, NodeId, StrokeLayer};
+    use vectorcraft_doc::{Appearance, CharStyle, NodeId};
 
     type BrushLog = Vec<Option<Arc<Brush>>>;
 
@@ -287,6 +413,14 @@ mod tests {
         // Retain the brush allocations during the test so pointer equality detects reuse even
         // when consecutive lookups would otherwise allocate at the same address.
         static RESOLVED_BRUSHES: std::cell::RefCell<Option<BrushLog>> = const { std::cell::RefCell::new(None) };
+    }
+
+    thread_local! {
+        static ART_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn record_art_visit() {
+        ART_VISITS.set(ART_VISITS.get() + 1);
     }
 
     pub(super) fn record_brush(brush: Option<&Arc<Brush>>) {
@@ -312,7 +446,7 @@ mod tests {
         let black = Paint::solid(Color::BLACK);
         node.appearance = Appearance::basic(black.clone(), transparent_paint(), 1.0).into();
         node.appearance.stroke_mut().unwrap().brush = Some("Tapered Stroke".into());
-        let brushes = BrushLookup::default();
+        let brushes = BrushCoverage::default();
         for _ in 0..2 {
             RESOLVED_BRUSHES.set(Some(Vec::new()));
             let result = coverage(&doc, &node, &brushes, Coverage::None);
@@ -349,7 +483,10 @@ mod tests {
         let mut s = crate::Session::new();
         s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
         s.prefs.align_optical_centers = true;
-        let brushes = vectorcraft_brush::library(&s.doc().unwrap().doc);
+        let mut brushes = vectorcraft_brush::library(&s.doc().unwrap().doc);
+        let mut empty = vectorcraft_brush::ArtBrush::default();
+        empty.art.appearance = Appearance::default().into();
+        brushes.push(Brush { name: "Unpainted art".into(), kind: BrushKind::Art(empty) });
         vectorcraft_brush::store(Arc::make_mut(&mut s.doc_mut().unwrap().doc), &brushes);
         let transparent = transparent_paint();
         let mut ids = Vec::new();
@@ -357,7 +494,9 @@ mod tests {
             ("Tapered Stroke", transparent.clone()),
             ("Tapered Stroke", transparent.clone()),
             ("Tapered Stroke", transparent.clone()),
-            ("Missing brush", transparent),
+            ("Missing brush", transparent.clone()),
+            ("Unpainted art", Paint::solid(Color::BLACK)),
+            ("Unpainted art", transparent),
             ("Tapered Stroke", Paint::solid(Color::BLACK)),
         ]
         .into_iter()
@@ -380,13 +519,18 @@ mod tests {
             [("object.align", json!({"horizontal": "center", "to": "key"})), ("object.distribute", json!({"horizontal": "center", "spacing": 100}))]
         {
             RESOLVED_BRUSHES.set(Some(Vec::new()));
+            ART_VISITS.set(0);
             let result = s.execute(command, &params);
             let looked_up = RESOLVED_BRUSHES.take().unwrap();
             result.unwrap();
             assert_eq!(looked_up.iter().filter(|brush| brush.is_none()).count(), 1, "{command}: the unresolved brush falls back");
             let resolved: Vec<_> = looked_up.into_iter().flatten().collect();
-            assert_eq!(resolved.len(), 3, "{command}: the opaque stroke needs no lookup");
-            assert!(resolved.iter().all(|brush| Arc::ptr_eq(brush, &resolved[0])), "{command}: reloads the brush library");
+            for (name, count) in [("Tapered Stroke", 4), ("Unpainted art", 2)] {
+                let mut matching = resolved.iter().filter(|brush| brush.name == name);
+                let first = matching.next().unwrap();
+                assert_eq!(matching.filter(|brush| Arc::ptr_eq(brush, first)).count() + 1, count, "{command}: reuses {name}");
+            }
+            assert_eq!(ART_VISITS.get(), 2, "{command}: visits each brush's art once, including unpainted art");
             s.execute("edit.undo", &json!({})).unwrap();
         }
     }
@@ -400,7 +544,7 @@ mod tests {
         outer.appearance = Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 1.0).into();
 
         let doc = Document::new(100.0, 100.0);
-        let brushes = BrushLookup::default();
+        let brushes = BrushCoverage::default();
         let mut outlines = Outlines::new(&brushes);
         let before = vectorcraft_text::test_fonts::layouts_on_this_thread();
         collect(&doc, &outer, Coverage::None, true, &mut outlines).unwrap();

@@ -12436,6 +12436,10 @@ point or area text with ink and the corresponding Align to Glyph Bounds preferen
 uses the original glyph ink bounds, including the character stroke outset in preview mode.
 Align by Optical Center is off by default.
 
+A closed stroke-only shape with a brush uses its enclosed area when the stroke draws and falls back to
+its bounds center when the stroke leaves no paint. Calligraphic and bristle brushes and unresolved
+brush names use the stroke paint, and art, scatter, and pattern brushes use their artwork's paint.
+
 When aligning to the selection, if at least one object has a usable outline, the target is the average of the
 object centers weighted by their outline area or fallback bounds area. If every object falls back to its bounds,
 the target is the center of the collective bounds. A key object supplies its own center. An artboard or key guide

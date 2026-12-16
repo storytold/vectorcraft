@@ -3,7 +3,6 @@ use super::{
     effects, has_multi, ok, selected_roots, str_param,
 };
 use super::{optical_center, transform::transform_patterns};
-use vectorcraft_brush::BrushLookup;
 use vectorcraft_doc::{NodeKind, TextKind};
 
 impl Session {
@@ -278,7 +277,7 @@ pub(super) fn align(s: &mut Session, p: &Value) -> Result<Value> {
     let (moves, center) = {
         let st = s.doc()?;
         let items = items_bounds(&st.doc, &ids, m);
-        let brushes = BrushLookup::default();
+        let brushes = optical_center::BrushCoverage::default();
         let optical_at = |id| st.doc.node(id).and_then(|n| optical_center::of(&st.doc, n, m.preview, &brushes));
         let measured = optical.then(|| items.iter().map(|&(id, _)| if Some(id) == key { None } else { optical_at(id) }).collect::<Vec<_>>());
         let center = match (&measured, to) {
@@ -695,7 +694,7 @@ pub(super) fn distribute(s: &mut Session, p: &Value) -> Result<Value> {
     // The selected guides across the axis are spaced with the objects (#1597). A guide has no
     // size, so its left edge, center and right edge are all its line.
     let doc = &s.doc()?.doc;
-    let brushes = BrushLookup::default();
+    let brushes = optical_center::BrushCoverage::default();
     let mut items: Vec<_> = spaced_items(s, &ids, m, horiz)?
         .into_iter()
         .map(|(item, bounds)| {

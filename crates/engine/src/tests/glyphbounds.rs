@@ -120,6 +120,19 @@ fn optical_center_uses_collective_bounds_when_all_objects_fall_back() {
     }
 
     run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "object.align", json!({"horizontal": "center", "to": "artboard"}));
+    for object in [large, small] {
+        assert!(close(em(&s, object).center().x, 300.0));
+    }
+
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "select.key", json!({"id": small.0}));
+    run(&mut s, "object.align", json!({"horizontal": "center", "to": "key"}));
+    for object in [large, small] {
+        assert!(close(em(&s, object).center().x, small_bounds.center().x));
+    }
+
+    run(&mut s, "edit.undo", json!({}));
     run(&mut s, "paint.setFill", json!({"ids": [small.0], "color": "#000000", "opacity": 100}));
     let weighted =
         (large_bounds.center().x * large_bounds.area() + small_bounds.center().x * small_bounds.area()) / (large_bounds.area() + small_bounds.area());
@@ -247,7 +260,7 @@ fn optical_center_ignores_transparent_gradient_paint() {
 
 #[test]
 fn optical_center_counts_resolved_brush_art() {
-    use vectorcraft_color::{Gradient, GradientPaint, Paint};
+    use vectorcraft_color::{Color, Gradient, GradientPaint, Paint};
 
     let mut s = Session::new();
     run(&mut s, "file.new", json!({"width": 600, "height": 600}));
@@ -263,8 +276,17 @@ fn optical_center_counts_resolved_brush_art() {
     run(&mut s, "select.set", json!({"ids": [member.0]}));
     let align = json!({"horizontal": "center", "vertical": "center", "to": "artboard"});
     for painted in [member, group] {
-        node_mut(&mut s, painted).appearance.set_stroke(paint.clone());
-        for (brush, draws) in [(None, false), (Some("Tapered Stroke"), true), (Some("Missing brush"), false)] {
+        for (brush, base, draws) in [
+            (None, paint.clone(), false),
+            (Some("3 pt. Round"), paint.clone(), false),
+            (Some("Bristle Round"), paint.clone(), false),
+            (Some("Tapered Stroke"), paint.clone(), true),
+            (Some("Missing brush"), paint.clone(), false),
+            (Some("3 pt. Round"), Paint::solid(Color::BLACK), true),
+            (Some("Bristle Round"), Paint::solid(Color::BLACK), true),
+            (Some("Missing brush"), Paint::solid(Color::BLACK), true),
+        ] {
+            node_mut(&mut s, painted).appearance.set_stroke(base);
             let stroke = node_mut(&mut s, painted).appearance.stroke_mut().unwrap();
             stroke.width = 1.0;
             stroke.brush = brush.map(Into::into);
@@ -275,6 +297,348 @@ fn optical_center_counts_resolved_brush_art() {
         }
         node_mut(&mut s, painted).appearance.set_stroke(Paint::None);
     }
+}
+
+#[test]
+fn optical_center_counts_stopless_freeform_brush_paint() {
+    use craft_geom::Point;
+    use vectorcraft_color::{Color, Freeform, FreeformPoint, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+    run(&mut s, "prefs.set", json!({"key": "alignOpticalCenters", "value": true}));
+    let first = id(run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})));
+    let last = id(run(&mut s, "shape.rectangle", json!({"x": 500, "y": 0, "width": 20, "height": 20})));
+    let triangle = id(run(&mut s, "path.create", json!({"d": "M100 0 H160 L100 90 Z"})));
+    node_mut(&mut s, triangle).appearance.set_fill(Paint::None);
+    let group = id(run(&mut s, "object.group", json!({})));
+    let middle = (em(&s, first).center().x + em(&s, last).center().x) / 2.0;
+
+    let freeform = GradientPaint::new(Gradient::new(GradientKind::Freeform, vec![]));
+    let transparent_point = FreeformPoint { opacity: 0.0, ..FreeformPoint::new(Point::ZERO, Color::BLACK) };
+    let mut explicit = freeform.clone();
+    explicit.freeform = Some(Freeform { points: vec![transparent_point], ..Default::default() });
+    let mut empty_points = freeform.clone();
+    empty_points.freeform = Some(Freeform::default());
+    let mut transparent_stop = GradientStop::new(0.0, Color::BLACK);
+    transparent_stop.opacity = 0.0;
+    let transparent_stops = GradientPaint::new(Gradient::new(GradientKind::Freeform, vec![transparent_stop]));
+    let linear = GradientPaint::new(Gradient::new(GradientKind::Linear, vec![]));
+    let cases = [
+        (freeform, true, "automatic points without stops"),
+        (empty_points, true, "explicit empty point list"),
+        (explicit, false, "transparent explicit point"),
+        (transparent_stops, false, "transparent stop"),
+        (linear, false, "stopless linear gradient"),
+    ];
+    for painted in [triangle, group] {
+        for brush in [Some("3 pt. Round"), Some("Bristle Round"), Some("Missing brush"), None] {
+            for (gradient, draws, case) in &cases {
+                let appearance = &mut node_mut(&mut s, painted).appearance;
+                appearance.set_stroke(Paint::Gradient(Box::new(gradient.clone())));
+                let stroke = appearance.stroke_mut().unwrap();
+                stroke.width = 1.0;
+                stroke.brush = brush.map(Into::into);
+                let center = |s: &Session| {
+                    let b = em(s, triangle);
+                    if *draws { b.x0 + b.width() / 3.0 } else { b.center().x }
+                };
+                run(&mut s, "select.set", json!({"ids": [triangle.0]}));
+                run(&mut s, "object.align", json!({"horizontal": "center", "to": "artboard"}));
+                assert!(close(center(&s), 300.0), "align {painted:?}, {brush:?}, {case}: {}", center(&s));
+                run(&mut s, "select.set", json!({"ids": [first.0, triangle.0, last.0]}));
+                run(&mut s, "object.distribute", json!({"horizontal": "center"}));
+                assert!(close(center(&s), middle), "distribute {painted:?}, {brush:?}, {case}: {}", center(&s));
+            }
+        }
+        node_mut(&mut s, painted).appearance.set_stroke(Paint::None);
+    }
+}
+
+#[test]
+fn optical_center_skips_unpainted_brush_art() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, PatternBrush, Scatter};
+    use vectorcraft_color::{Color, Paint};
+
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+    run(&mut s, "prefs.set", json!({"key": "alignOpticalCenters", "value": true}));
+    let source = id(run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})));
+    let triangle = id(run(&mut s, "path.create", json!({"d": "M0 0 H60 L0 90 Z"})));
+    node_mut(&mut s, triangle).appearance.set_fill(Paint::None);
+    node_mut(&mut s, triangle).appearance.set_stroke(Paint::solid(Color::BLACK));
+    let align = json!({"horizontal": "center", "vertical": "center", "to": "artboard"});
+    let target = craft_geom::Point::new(300.0, 300.0);
+    for (case, painted, visible, opacity, grouped, draws) in [
+        ("unpainted root", false, true, 1.0, false, false),
+        ("hidden descendant", true, false, 1.0, true, false),
+        ("transparent root", true, true, 0.0, false, false),
+        ("visible descendant", true, true, 1.0, true, true),
+        ("hidden root", true, false, 1.0, false, true),
+    ] {
+        let art = node_mut(&mut s, source);
+        art.appearance.set_stroke(Paint::None);
+        art.appearance.set_fill(if painted { Paint::solid(Color::BLACK) } else { Paint::None });
+        art.visible = visible;
+        art.opacity = opacity;
+        let art = if grouped { Node::group(NodeId(0), vec![Arc::new(art.clone())]) } else { art.clone() };
+        let mut end_tile = art.clone();
+        end_tile.visible = true;
+        end_tile.opacity = 1.0;
+        end_tile.appearance.set_fill(Paint::solid(Color::BLACK));
+        let brushes = [
+            Brush { name: "Art".into(), kind: BrushKind::Art(ArtBrush { art: art.clone(), ..Default::default() }) },
+            Brush { name: "Scatter".into(), kind: BrushKind::Scatter(Scatter { art: art.clone(), ..Default::default() }) },
+            Brush { name: "Pattern".into(), kind: BrushKind::Pattern(PatternBrush { side: art, end: Some(end_tile), ..Default::default() }) },
+        ];
+        vectorcraft_brush::store(Arc::make_mut(&mut s.doc_mut().unwrap().doc), &brushes);
+        for brush in &brushes {
+            node_mut(&mut s, triangle).appearance.stroke_mut().unwrap().brush = Some(brush.name.clone());
+            run(&mut s, "object.align", align.clone());
+            let bounds = em(&s, triangle);
+            let center =
+                if draws { craft_geom::Point::new(bounds.x0 + bounds.width() / 3.0, bounds.y0 + bounds.height() / 3.0) } else { bounds.center() };
+            assert!(center.distance(target) < 1e-6, "{} with {case}: {bounds:?}", brush.name);
+        }
+    }
+}
+
+#[test]
+fn optical_center_counts_brush_text_frame_paint() {
+    use craft_geom::{Point, shapes};
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, PatternBrush, Scatter};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, CharStyle, Effect, TextKind, TextObject};
+
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+    run(&mut s, "prefs.set", json!({"key": "alignOpticalCenters", "value": true}));
+    let triangle = id(run(&mut s, "path.create", json!({"d": "M0 0 H60 L0 90 Z"})));
+    let shape = node_mut(&mut s, triangle);
+    shape.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+    let frame = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+    let mut text = TextObject::point(Point::ZERO, "a", CharStyle { fill: Paint::None, stroke: Paint::None, ..Default::default() });
+    text.kind = TextKind::Area { frame: frame.clone() };
+    let side = Node::path(NodeId(2), frame, Appearance::basic(Paint::None, Paint::None, 0.0));
+    let align = json!({"horizontal": "center", "vertical": "center", "to": "artboard"});
+    let target = Point::new(300.0, 300.0);
+    let fill = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let mut transparent = fill.clone();
+    transparent.fill_mut().unwrap().opacity = 0.0;
+    let mut rasterized = transparent.clone();
+    rasterized.effects.push(Effect { id: vectorcraft_render::effects::RASTERIZE.into(), params: json!({"background": "white"}), visible: true });
+    for (case, appearance, draws) in [
+        ("no frame paint", None, false),
+        ("transparent frame fill", Some(transparent), false),
+        ("white Rasterize on a transparent frame", Some(rasterized), true),
+        ("painted frame fill", Some(fill), true),
+        ("painted frame stroke", Some(Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0)), true),
+    ] {
+        text.type_path_paint = appearance.map(Box::new);
+        let art = Node::new(NodeId(1), NodeKind::Text(Box::new(text.clone())));
+        let brushes = [
+            Brush { name: "Scatter frame".into(), kind: BrushKind::Scatter(Scatter { art: art.clone(), ..Default::default() }) },
+            Brush {
+                name: "Pattern corner frame".into(),
+                kind: BrushKind::Pattern(PatternBrush { side: side.clone(), outer_corner: Some(art.clone()), ..Default::default() }),
+            },
+            Brush { name: "Art frame".into(), kind: BrushKind::Art(ArtBrush { art: art.clone(), ..Default::default() }) },
+            Brush { name: "Pattern side frame".into(), kind: BrushKind::Pattern(PatternBrush { side: art, ..Default::default() }) },
+        ];
+        vectorcraft_brush::store(Arc::make_mut(&mut s.doc_mut().unwrap().doc), &brushes);
+        for (brush, draws) in brushes.iter().zip([draws, draws, false, false]) {
+            node_mut(&mut s, triangle).appearance.stroke_mut().unwrap().brush = Some(brush.name.clone());
+            run(&mut s, "object.align", align.clone());
+            let bounds = em(&s, triangle);
+            let center = if draws { Point::new(bounds.x0 + bounds.width() / 3.0, bounds.y0 + bounds.height() / 3.0) } else { bounds.center() };
+            assert!(center.distance(target) < 1e-6, "{} with {case}: {bounds:?}", brush.name);
+        }
+    }
+}
+
+fn assert_brush_art_center(s: &mut Session, cases: impl IntoIterator<Item = (vectorcraft_doc::Node, bool, &'static str)>) {
+    use craft_geom::{Point, shapes};
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, PatternBrush, Scatter};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::Appearance;
+
+    run(s, "prefs.set", json!({"key": "alignOpticalCenters", "value": true}));
+    let triangle = id(run(s, "path.create", json!({"d": "M0 0 H60 L0 90 Z"})));
+    node_mut(s, triangle).appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+    let side = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default());
+    for (art, draws, case) in cases {
+        let keeps_art = !matches!(art.kind, NodeKind::Text(_));
+        let brushes = [
+            (BrushKind::Scatter(Scatter { art: art.clone(), ..Default::default() }), draws, "scatter"),
+            (BrushKind::Pattern(PatternBrush { side: side.clone(), outer_corner: Some(art.clone()), ..Default::default() }), draws, "pattern corner"),
+            (BrushKind::Art(ArtBrush { art: art.clone(), ..Default::default() }), draws && keeps_art, "art"),
+            (BrushKind::Pattern(PatternBrush { side: art, ..Default::default() }), draws && keeps_art, "pattern side"),
+        ];
+        vectorcraft_brush::store(
+            Arc::make_mut(&mut s.doc_mut().unwrap().doc),
+            &brushes.iter().map(|(kind, _, name)| Brush { name: (*name).into(), kind: kind.clone() }).collect::<Vec<_>>(),
+        );
+        for (_, draws, name) in brushes {
+            node_mut(s, triangle).appearance.stroke_mut().unwrap().brush = Some(name.into());
+            run(s, "object.align", json!({"horizontal": "center", "vertical": "center", "to": "artboard"}));
+            let b = em(s, triangle);
+            let center = if draws { Point::new(b.x0 + b.width() / 3.0, b.y0 + b.height() / 3.0) } else { b.center() };
+            assert!(center.distance(Point::new(300.0, 300.0)) < 1e-6, "{name} with {case}: {b:?}");
+        }
+    }
+}
+
+#[test]
+fn optical_center_counts_brush_inline_graphics() {
+    use craft_geom::{Point, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::text::{CharStyle, InlineArt, TextObject, TextRun};
+    use vectorcraft_doc::{Appearance, Symbol};
+
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+    let rect = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    for (name, fill) in [("Empty", Paint::None), ("Painted", Paint::solid(Color::BLACK))] {
+        let art = Node::path(NodeId(3), rect.clone(), Appearance::basic(fill, Paint::None, 0.0));
+        doc.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+    }
+    let inline_node = |name| {
+        let style = CharStyle { fill: Paint::None, stroke: Paint::None, ..Default::default() };
+        let mut text = TextObject::point(Point::ZERO, "", style.clone());
+        text.runs = vec![TextRun::inline(InlineArt::new(name), style)];
+        Node::new(NodeId(1), NodeKind::Text(Box::new(text)))
+    };
+    for (name, target) in [("One", "Painted"), ("Two", "One"), ("Three", "Two"), ("Four", "Three"), ("Cycle", "Cycle")] {
+        doc.symbols.push(Symbol { name: name.into(), art: Arc::new(inline_node(target)), dynamic: false });
+    }
+    let cases = [("Missing", false), ("Empty", false), ("Cycle", false), ("Painted", true), ("Three", true), ("Four", false)]
+        .map(|(name, draws)| (inline_node(name), draws, name));
+    assert_brush_art_center(&mut s, cases);
+}
+
+#[test]
+fn optical_center_counts_brush_color_glyphs() {
+    use craft_geom::Point;
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::{CharStyle, TextObject};
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, colour_bitmap_family, colour_bitmap_font, colr_family, colr_font};
+
+    let _fonts = crate::adding_fonts();
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+    let db = vectorcraft_text::FontDb::global();
+    db.add_font(colr_font(true).unwrap());
+    db.add_font(colour_bitmap_font(true).unwrap());
+    let cases = [
+        ("a", colr_family(true), false, "unpainted outline glyph"),
+        ("", colr_family(true), false, "empty color-font text"),
+        (&COLOUR_CHAR.to_string(), colr_family(true), true, "COLR glyph"),
+        (&COLOUR_CHAR.to_string(), colour_bitmap_family(true), true, "bitmap glyph"),
+    ]
+    .map(|(string, family, draws, case)| {
+        let style = CharStyle { font_family: family.into(), fill: Paint::None, stroke: Paint::None, ..Default::default() };
+        let text = TextObject::point(Point::ZERO, string, style);
+        (Node::new(NodeId(1), NodeKind::Text(Box::new(text))), draws, case)
+    });
+    assert_brush_art_center(&mut s, cases);
+}
+
+#[test]
+fn optical_center_counts_brush_crop_marks() {
+    use craft_geom::shapes;
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::{Appearance, Effect};
+
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+    let path = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+    let cases = [(false, "hidden crop marks"), (true, "visible crop marks")].map(|(visible, case)| {
+        let mut art = Node::path(NodeId(1), path.clone(), Appearance::basic(Paint::None, Paint::None, 0.0));
+        art.appearance.effects.push(Effect { id: vectorcraft_render::effects::CROP_MARKS.into(), params: json!({}), visible });
+        (art, visible, case)
+    });
+    assert_brush_art_center(&mut s, cases);
+}
+
+#[test]
+fn optical_center_counts_white_brush_rasterize_backgrounds() {
+    use craft_geom::shapes;
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, Paint};
+    use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer};
+    use vectorcraft_render::Renderer;
+    use vectorcraft_render::effects::RASTERIZE;
+
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+    let path = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+    let blank = Node::path(NodeId(100), path, Appearance::default());
+    let rasterize = |background, visible| Effect { id: RASTERIZE.into(), params: json!({"background": background}), visible };
+    let object = |background, visible| {
+        let mut art = blank.clone();
+        art.appearance.effects.push(rasterize(background, visible));
+        art
+    };
+    let row = |paint, opacity, visible| {
+        let mut art = blank.clone();
+        let fill = FillLayer { opacity, visible, effects: vec![rasterize("white", true)], ..FillLayer::new(paint) };
+        art.appearance.items.push(AppearanceItem::Fill(fill));
+        art
+    };
+    let blank_paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, vec![]))));
+    let mut container = Node::group(NodeId(101), vec![Arc::new(blank.clone())]);
+    container.appearance.effects.push(rasterize("white", true));
+    let cases = [
+        (object("transparent", true), false, "transparent Rasterize"),
+        (object("white", false), false, "hidden white Rasterize"),
+        (row(Paint::None, 1.0, true), false, "Rasterize on a no-paint row"),
+        (row(blank_paint.clone(), 1.0, false), false, "Rasterize on a hidden row"),
+        (object("WHITE", true), true, "white object Rasterize"),
+        (container, true, "white group Rasterize"),
+        (row(blank_paint, 0.0, true), true, "white Rasterize around a transparent fill"),
+    ];
+    for (art, draws, case) in &cases {
+        let mut doc = Document::new(30.0, 30.0);
+        doc.insert(Some(doc.layers[0].id), 0, art.clone()).unwrap();
+        let pixels = Renderer::new().render_region(&doc, Rect::new(0.0, 0.0, 30.0, 30.0), 1.0, false).pixels;
+        assert_eq!(pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0), *draws, "{case}");
+    }
+    assert_brush_art_center(&mut s, cases);
+}
+
+#[test]
+fn optical_center_counts_other_brush_effect_art() {
+    use craft_geom::shapes;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Effect};
+    use vectorcraft_render::effects::addons::halftone::HALFTONE;
+
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+    let path = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+    let plugin_art = |name, paint: Paint| {
+        let id = format!("test.engine.opticalBrush.{name}");
+        let manifest = json!({"id": id, "name": name, "version": "1", "kind": "effect", "api": 2, "paintOutput": true, "params": {}});
+        let output = json!({"objects": [{"path": path, "fills": [paint]}]});
+        let wat = vectorcraft_plugins::wat::returning(&manifest.to_string(), &output.to_string());
+        vectorcraft_plugins::registry::install_bytes(&wat::parse_str(wat).unwrap()).unwrap();
+        format!("plugin.{id}")
+    };
+    let painted = plugin_art("painted", Paint::solid(Color::BLACK));
+    let empty = plugin_art("empty", Paint::None);
+    let cases = [
+        (HALFTONE, json!({"frequency": 36, "clip": false}), false, "ordinary halftone without ink"),
+        (HALFTONE, json!({"frequency": 36, "clip": false, "invert": true}), true, "inverted halftone"),
+        (&painted, json!({}), true, "painted live effect"),
+        (&empty, json!({}), false, "unpainted live effect"),
+        ("plugin.test.engine.opticalBrush.missing", json!({}), false, "missing live effect"),
+    ]
+    .map(|(effect, params, draws, case)| {
+        let mut art = Node::path(NodeId(1), path.clone(), Appearance::basic(Paint::None, Paint::None, 0.0));
+        art.appearance.effects.push(Effect { id: effect.into(), params, visible: true });
+        (art, draws, case)
+    });
+    assert_brush_art_center(&mut s, cases);
 }
 
 #[test]
@@ -334,11 +698,16 @@ fn optical_center_counts_pattern_paint() {
     let painted = em(&s, member);
     assert!(painted.center().distance(target) > 1.0, "the missing pattern draws a mark");
 
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.patterns.push(PatternDef::new("Test tile", vec![]));
+    run(&mut s, "object.align", align.clone());
+    assert!(em(&s, member).center().distance(target) < 1e-6, "a defined pattern with no artwork draws nothing");
+
     let mut tile = node_mut(&mut s, member).clone();
     tile.appearance.set_fill(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK));
     let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     tile.id = doc.alloc_id();
-    doc.patterns.push(PatternDef::new("Test tile", vec![Arc::new(tile)]));
+    doc.patterns[0] = PatternDef::new("Test tile", vec![Arc::new(tile)]);
     run(&mut s, "object.align", align);
     assert!(em(&s, member).center().distance(painted.center()) < 1e-6, "the tile has artwork");
 }
