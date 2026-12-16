@@ -40,7 +40,8 @@ use kurbo::{Affine, Rect, Vec2};
 use serde::Serialize;
 use vectorcraft_color::cms::{self, ProfileKind};
 use vectorcraft_doc::marks::PrinterMarks;
-use vectorcraft_doc::overprint::{DiscardWhite, OverprintBlack, clear_overprints, darken_overprints};
+use vectorcraft_doc::overprint::{DiscardWhite, OverprintBlack, clear_appearance_overprints, clear_overprints, darken_overprints};
+use vectorcraft_doc::symbol_overrides::repaints;
 use vectorcraft_doc::{ColorMode, Document, Node, NodeKind};
 
 pub use layout::{MAX_COPIES_PER_SHEET, MAX_TILES, TileGrid};
@@ -198,6 +199,7 @@ pub fn printed_document<'a>(doc: &'a Document, set: &PrintSettings) -> Cow<'a, D
     // the art that prints; the layers kept are shown.
     let mut kept = doc.clone();
     keep_layers(&mut kept.layers, set.print_layers);
+    vectorcraft_brush::scope_placed_brushes(&mut kept);
     let layers = vectorcraft_effects::WrittenLayers { hidden: false, non_printing: true, hidden_objects: false };
     let mut d = vectorcraft_effects::bake_document_placing_symbols(&kept, true, layers).unwrap_or(kept);
     composite_overprints(&mut d, set);
@@ -310,14 +312,6 @@ fn inline_symbols(doc: &Document) -> HashSet<String> {
     out
 }
 
-/// Does symbol instance `n` repaint its symbol's art: with its own fill or stroke changes, or with
-/// its fill's stain?
-fn repaints(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::SymbolInstance { .. })
-        && (n.extras().symbol_overrides.iter().any(|o| o.fill.is_some() || o.stroke.is_some())
-            || vectorcraft_doc::symbol_overrides::stain(n).is_some())
-}
-
 /// Does `n`'s subtree hold a repainting instance ([`repaints`]) or an instance of one of the
 /// symbols `holders`?
 fn holds_repaint(n: &Node, holders: &HashSet<String>) -> bool {
@@ -418,8 +412,8 @@ impl Placing {
 }
 
 /// Overprinting fills and strokes in composite output: discarded (they knock out) or simulated
-/// (drawn with Darken, as Overprint Preview shows them), after which nothing overprints any
-/// more; or preserved. Separations always honour them.
+/// (drawn with Darken, as Overprint Preview shows them), or preserved. Simulation keeps the
+/// character flags for text rendering. Separations always honour them.
 fn composite_overprints(doc: &mut Document, set: &PrintSettings) {
     let how = set.advanced.overprints;
     if set.output.mode == OutputMode::Separations || how == PrintOverprints::Preserve {
@@ -431,8 +425,10 @@ fn composite_overprints(doc: &mut Document, set: &PrintSettings) {
     for n in nodes {
         if how == PrintOverprints::Simulate {
             darken_overprints(n, &discard_white, &doc.images);
+            clear_appearance_overprints(n);
+        } else {
+            clear_overprints(n);
         }
-        clear_overprints(n);
     }
 }
 
@@ -477,8 +473,11 @@ impl<'a> Job<'a> {
 
     fn from_printed_document(doc: Cow<'a, Document>, set: &PrintSettings, postscript: bool) -> Result<Self, PdfError> {
         let (mut warnings, mut setting_notes) = (vec![], vec![]);
-        let (layouts, tiles) = layout::layout(&doc, set, &mut warnings, &mut setting_notes)?;
         let separations = set.output.mode == OutputMode::Separations;
+        if postscript && !separations && !set.color.profile.trim().is_empty() {
+            setting_notes.push("the printer profile converts the colours of PDF output: PostScript prints the document's colours".into());
+        }
+        let (layouts, tiles) = layout::layout(&doc, set, &mut warnings, &mut setting_notes)?;
         let (document_inks, more) = if separations { document_inks(&doc, set) } else { Default::default() };
         setting_notes.extend(more);
         let inks: Vec<PrintInk> = document_inks.iter().filter(|i| !i.convert_to_process).cloned().collect();
@@ -550,9 +549,14 @@ fn preview_sheets(sheets: &[(usize, Option<usize>)], reverse: bool) -> impl Exac
     })
 }
 
-/// What printing `doc` with `set` makes: pages, tiles, inks and warnings.
+/// What printing `doc` as a PDF with `set` makes: pages, tiles, inks and warnings.
 pub fn preview(doc: &Document, set: &PrintSettings) -> Result<PrintPreview, PdfError> {
-    let job = Job::new(doc, set, false)?;
+    preview_for_output(doc, set, false)
+}
+
+/// Print layout and setting notes for PDF or, when `postscript` is true, PostScript.
+pub fn preview_for_output(doc: &Document, set: &PrintSettings, postscript: bool) -> Result<PrintPreview, PdfError> {
+    let job = Job::new(doc, set, postscript)?;
     let sheets = preview_sheets(&job.sheets, set.reverse)
         .filter_map(|(l, plate)| {
             let l = job.layouts.get(*l)?;
@@ -785,7 +789,15 @@ fn upright(mut s: PlannedSheet) -> PlannedSheet {
 
 /// Print `doc` to a PDF as `opts` say.
 pub fn print(doc: &Document, opts: &PrintOptions) -> Result<PrintReport, PdfError> {
-    craft::pdf::write::guard(|| leaving_out_undecodable(doc, |left_out| print_inner(doc, opts, left_out)))
+    use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
+
+    let (report, fallback) =
+        with_lobe_fallback(|| craft::pdf::write::guard(|| leaving_out_undecodable(doc, |left_out| print_inner(doc, opts, left_out))));
+    let mut report = report?;
+    if fallback {
+        report.warnings.push(STROKE_OUTLINE_LOBES.into());
+    }
+    Ok(report)
 }
 
 fn print_inner(doc: &Document, opts: &PrintOptions, left_out: &mut HashSet<String>) -> Result<PrintReport, PdfError> {
@@ -807,8 +819,8 @@ fn print_inner(doc: &Document, opts: &PrintOptions, left_out: &mut HashSet<Strin
         ex.out = w.out.clone();
         // Composite output keeps overprints as the Advanced option says (plates darken them).
         ex.overprint = !separations && pdf.advanced.overprint == Overprint::Preserve;
-        // A plate's overprinting characters darken, as its fills and strokes do.
-        ex.darken_overprints = separations;
+        // Draw overprinting characters with the same blend as their appearance rows.
+        ex.darken_overprints = separations || opts.settings.advanced.overprints == PrintOverprints::Simulate;
         ex.left_out = left_out.clone();
     }
     for &i in &plan.order {

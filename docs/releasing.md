@@ -68,9 +68,15 @@ the host Flatpak interface, and read-only access to the shared version choices.
 
 **Fonts.** Every build job checks out [craft-fonts](https://github.com/storytold/craft-fonts) at a
 pinned commit (the `ref:` of its craft-fonts checkout step) and builds with `CRAFT_FONTS_DIR` and
-`CRAFT_FONTS_REQUIRED=1`, so releases embed its Japanese fonts and fail rather than ship without
-them (the web build embeds only the UI font, BIZ UDPGothic Regular, to stay small). The packages carry each embedded font's licence as `OFL-<family>.txt`
-(`copy_font_licences` in `packaging/env.sh`). Bump the pins deliberately, in every job at once.
+`CRAFT_FONTS_REQUIRED=1`, so a release fails if its craft-fonts fonts are unavailable. Stable desktop
+packages install those faces, and the `assets/fonts` faces other than Source Sans 3 Regular, in the
+`fonts` folder that the programs read at run time. Each packaging script runs
+`cargo xtask font-folder` with the packaged programs. The command writes the folder, and fails
+before writing it if any of the programs was built for a different folder. Nightly builds compile
+every face into the program (`VECTORCRAFT_EMBED_FONTS=1`). The web build
+embeds only the UI font, BIZ UDPGothic Regular. The packages carry the craft-fonts fonts' licenses as
+`OFL-<family>.txt` (`copy_font_licences` in `packaging/env.sh`). Bump the pins deliberately, in every
+job at once.
 The build option is in
 [`docs/development.md`](development.md) › Fonts.
 

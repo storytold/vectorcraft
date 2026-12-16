@@ -18,6 +18,8 @@ struct L {
     rect: [i32; 4],
     /// Red, green, blue and alpha, the same for every pixel.
     rgba: [u8; 4],
+    /// Raw bytes written at the end of the record's extra data, after its tagged blocks.
+    extra_tail: &'static [u8],
     /// The alpha of each pixel, in place of `rgba`'s, stored raw.
     alpha: Option<Vec<u8>>,
     blend: &'static [u8; 4],
@@ -48,6 +50,7 @@ fn layer(name: &'static str, rect: [i32; 4], rgba: [u8; 4]) -> L {
         name,
         rect,
         rgba,
+        extra_tail: &[],
         alpha: None,
         blend: b"norm",
         opacity: 255,
@@ -231,6 +234,7 @@ fn layer_info(layers: &[L], depth: u16, rle: bool, psb: bool) -> Vec<u8> {
         for (key, d) in &l.blocks {
             extra.extend(block(key, d, psb));
         }
+        extra.extend(l.extra_tail);
         records.extend((extra.len() as u32).to_be_bytes());
         records.extend(extra);
     }
@@ -2864,7 +2868,7 @@ fn psd_info_counts_the_layers_without_opening_the_file() {
     let mut s = Session::new();
     let info = |s: &mut Session, f: &[u8]| s.execute("document.psdInfo", &json!({"dataBase64": vectorcraft_format::base64_encode(f)}));
     let r = info(&mut s, &file(8, 8, &stack(), 8, false, false)).unwrap();
-    assert_eq!(r, json!({"format": "psd", "width": 8, "height": 8, "layers": 5, "hiddenLayers": 1, "groups": 2, "slices": 0}));
+    assert_eq!(r, json!({"format": "psd", "width": 8, "height": 8, "layers": 5, "hiddenLayers": 1, "groups": 2, "slices": 0, "layerComps": []}));
     let r = info(&mut s, &file(4, 2, &[layer("x", [0, 0, 2, 2], [9, 9, 9, 255])], 16, true, true)).unwrap();
     assert_eq!((&r["format"], &r["width"], &r["height"], &r["layers"]), (&json!("psb"), &json!(4), &json!(2), &json!(1)), "{r}");
     // Layer records that can't be read count as no layers: the file opens as its merged image.
@@ -2873,4 +2877,542 @@ fn psd_info_counts_the_layers_without_opening_the_file() {
     cut[at..at + 4].copy_from_slice(&1000u32.to_be_bytes());
     assert_eq!(info(&mut s, &cut).unwrap()["layers"], json!(0));
     assert!(info(&mut s, b"not a psd").unwrap_err().to_string().contains("not a PSD file"));
+}
+
+/// A descriptor value of a synthetic layer comps resource or `cmls` item.
+#[derive(Clone)]
+enum D {
+    Long(i32),
+    Bool(bool),
+    Text(&'static str),
+    /// A unit double: the unit, then the value.
+    Unit(&'static [u8; 4], f64),
+    Enum(&'static str, &'static str),
+    Obj(Vec<(&'static str, D)>),
+    List(Vec<D>),
+}
+
+/// A key or class ID: a length of 0 and four characters, else the length and the characters.
+fn desc_key(k: &str) -> Vec<u8> {
+    let mut b = if k.len() == 4 { 0u32 } else { k.len() as u32 }.to_be_bytes().to_vec();
+    b.extend(k.as_bytes());
+    b
+}
+
+/// A Unicode string: a count of UTF-16 units, then the units.
+fn desc_text(s: &str) -> Vec<u8> {
+    let units: Vec<u16> = s.encode_utf16().collect();
+    let mut b = (units.len() as u32).to_be_bytes().to_vec();
+    b.extend(units.iter().flat_map(|u| u.to_be_bytes()));
+    b
+}
+
+/// A descriptor: an empty class name, the class ID, the count, then each item's key, type and value.
+fn desc(items: &[(&'static str, D)]) -> Vec<u8> {
+    let mut b = desc_text("");
+    b.extend(desc_key("null"));
+    b.extend((items.len() as u32).to_be_bytes());
+    for (k, v) in items {
+        b.extend(desc_key(k));
+        b.extend(desc_value(v));
+    }
+    b
+}
+
+fn desc_value(v: &D) -> Vec<u8> {
+    let mut b = vec![];
+    match v {
+        D::Long(n) => {
+            b.extend(b"long");
+            b.extend(n.to_be_bytes());
+        }
+        D::Bool(on) => {
+            b.extend(b"bool");
+            b.push(u8::from(*on));
+        }
+        D::Text(t) => {
+            b.extend(b"TEXT");
+            b.extend(desc_text(t));
+        }
+        D::Unit(unit, value) => {
+            b.extend(b"UntF");
+            b.extend(*unit);
+            b.extend(value.to_be_bytes());
+        }
+        D::Enum(t, e) => {
+            b.extend(b"enum");
+            b.extend(desc_key(t));
+            b.extend(desc_key(e));
+        }
+        D::Obj(items) => {
+            b.extend(b"Objc");
+            b.extend(desc(items));
+        }
+        D::List(items) => {
+            b.extend(b"VlLs");
+            b.extend((items.len() as u32).to_be_bytes());
+            for i in items {
+                b.extend(desc_value(i));
+            }
+        }
+    }
+    b
+}
+
+/// Image resource 1065 listing `comps`: (id, name, comment, what it records: 1 visibility, 2
+/// position, 4 appearance).
+fn comps_resource(comps: &[(i32, &'static str, &'static str, i32)]) -> Vec<u8> {
+    let list = comps
+        .iter()
+        .map(|&(id, name, comment, captured)| {
+            D::Obj(vec![("Nm  ", D::Text(name)), ("compID", D::Long(id)), ("capturedInfo", D::Long(captured)), ("comment", D::Text(comment))])
+        })
+        .collect();
+    comp_descriptor_resource(&[("list", D::List(list))])
+}
+
+fn comp_descriptor_resource(items: &[(&'static str, D)]) -> Vec<u8> {
+    let mut data = 16u32.to_be_bytes().to_vec();
+    data.extend(desc(items));
+    let mut b = b"8BIM".to_vec();
+    b.extend(1065u16.to_be_bytes());
+    b.extend([0, 0]);
+    b.extend((data.len() as u32).to_be_bytes());
+    b.extend(&data);
+    b.resize(b.len().next_multiple_of(2), 0);
+    b
+}
+
+/// One layer's settings for the comps: the comps it applies to, then its other items.
+fn comp_setting(comps: &[i32], items: Vec<(&'static str, D)>) -> D {
+    let mut items = items;
+    items.push(("compList", D::List(comps.iter().map(|&id| D::Long(id)).collect())));
+    D::Obj(items)
+}
+
+/// `l` with a `shmd` block holding a `cmls` item of `settings`.
+fn with_comps(mut l: L, settings: Vec<D>) -> L {
+    let mut cmls = 16u32.to_be_bytes().to_vec();
+    cmls.extend(desc(&[("LyrI", D::Long(1)), ("layerSettings", D::List(settings))]));
+    let mut shmd = 1u32.to_be_bytes().to_vec();
+    shmd.extend(b"8BIMcmls");
+    shmd.extend([0; 4]);
+    shmd.extend((cmls.len() as u32).to_be_bytes());
+    shmd.extend(cmls);
+    l.blocks.push((*b"shmd", shmd));
+    l
+}
+
+/// Two layers and three comps on a 16 × 16 canvas: "Hide Two" (id 1, visibility) hides Two and
+/// stores a move of One it doesn't record; "Move One" (id 2, visibility and position) shows both
+/// and moves One 10 px right and 2 px down; "Dim One" (id 3, appearance) gives One 50 % opacity,
+/// 25 % fill and Multiply.
+fn comps_file() -> Vec<u8> {
+    let offset = |x: i32, y: i32| D::Obj(vec![("Hrzn", D::Long(x)), ("Vrtc", D::Long(y))]);
+    let one = with_comps(
+        layer("One", [0, 0, 4, 4], [255, 0, 0, 255]),
+        vec![
+            comp_setting(&[1], vec![("enab", D::Bool(true)), ("Ofst", offset(5, 5))]),
+            comp_setting(&[2], vec![("enab", D::Bool(true)), ("Ofst", offset(10, 2))]),
+            comp_setting(
+                &[3],
+                vec![(
+                    "blendOptions",
+                    D::Obj(vec![("Opct", D::Unit(b"#Prc", 50.0)), ("fillOpacity", D::Unit(b"#Prc", 25.0)), ("Md  ", D::Enum("BlnM", "Mltp"))]),
+                )],
+            ),
+        ],
+    );
+    let two = with_comps(
+        layer("Two", [8, 8, 12, 12], [0, 255, 0, 255]),
+        vec![comp_setting(&[1], vec![("enab", D::Bool(false))]), comp_setting(&[2, 3], vec![("enab", D::Bool(true))])],
+    );
+    let resources = comps_resource(&[(1, "Hide Two", "", 1), (2, "Move One", "for the poster", 3), (3, "Dim One", "", 4)]);
+    file_in(16, 16, &[one, two], 8, (false, false), 3, &resources)
+}
+
+/// The names and visibility of the opened document's layers, and where the first one's image is.
+fn comp_state(s: &Session) -> (Vec<(String, bool)>, (f64, f64)) {
+    let d = &s.doc().unwrap().doc;
+    let layers = d.layers.iter().map(|l| (name(l).to_string(), l.visible)).collect();
+    (layers, image_of(s, &d.layers[0]).0)
+}
+
+#[test]
+fn a_layer_comp_sets_the_layers_visibility_position_and_appearance() {
+    let f = comps_file();
+    let shown = || vec![("One".to_string(), true), ("Two".to_string(), true)];
+    // Without layerComp, the layers as the file stores them.
+    let (s, _) = open(&f, json!({}));
+    assert_eq!(comp_state(&s), (shown(), (0.0, 0.0)));
+    // A comp that records visibility hides Two, and doesn't apply the move it doesn't record.
+    let (s, r) = open(&f, json!({"layerComp": "Hide Two"}));
+    assert_eq!(comp_state(&s), (vec![("One".to_string(), true)], (0.0, 0.0)), "{r}");
+    assert_eq!(r["warnings"], json!([HIDDEN_1]));
+    let (s, _) = open(&f, json!({"layerComp": "Hide Two", "hiddenLayers": true}));
+    assert_eq!(comp_state(&s).0, [("One".to_string(), true), ("Two".to_string(), false)]);
+    // One that records position moves One; chosen by its id too.
+    for comp in [json!("Move One"), json!(2)] {
+        let (s, r) = open(&f, json!({ "layerComp": comp }));
+        assert_eq!(comp_state(&s), (shown(), (10.0, 2.0)), "{r}");
+    }
+    // One that records appearance sets One's opacity (times its fill) and blend mode, not its place.
+    let (s, _) = open(&f, json!({"layerComp": 3}));
+    let one = &s.doc().unwrap().doc.layers[0];
+    assert!((one.opacity - 0.125).abs() < 1e-6 && one.blend == BlendMode::Multiply, "{} {:?}", one.opacity, one.blend);
+    assert_eq!(comp_state(&s), (shown(), (0.0, 0.0)));
+    // Placed with its layers, as a comp too.
+    let (s, r) = place(&f, json!({"layers": true, "layerComp": "Hide Two"}));
+    let g = placed(&s, &r.unwrap());
+    let names: Vec<&str> = g.children().unwrap().iter().map(|c| name(c)).collect();
+    assert_eq!(names, ["One"]);
+}
+
+#[test]
+fn a_layer_comp_moves_the_group_mask_and_leaves_its_child_in_place() {
+    let mut folder = group("Folder", b"norm");
+    folder.mask = Some(([0, 0, 1, 1], 255, 0, vec![0]));
+    let setting = comp_setting(&[1], vec![("Ofst", D::Obj(vec![("Hrzn", D::Long(3)), ("Vrtc", D::Long(2))]))]);
+    let layers = [group_end(), layer("Child", [1, 2, 6, 7], [255, 0, 0, 255]), with_comps(folder, vec![setting])];
+    let f = file_in(8, 8, &layers, 8, (false, false), 3, &comps_resource(&[(1, "Move group", "", 2)]));
+    let positions = |s: &Session| {
+        let folder = &s.doc().unwrap().doc.layers[0];
+        let child = &folder.children().unwrap()[0];
+        let mask = folder.extras().mask.as_deref().unwrap();
+        (image_of(s, child).0, pixels_of(s, &mask.art).0)
+    };
+    let (original, _) = open(&f, json!({}));
+    let (moved, _) = open(&f, json!({"layerComp": 1}));
+    let (child, (x, y)) = positions(&original);
+    assert_eq!(positions(&moved), (child, (x + 3.0, y + 2.0)));
+}
+
+#[test]
+fn a_layer_comp_overrides_the_stored_knockout() {
+    let resources = comps_resource(&[(1, "Change knockout", "", 4)]);
+    let cases = [(1, "none", &["Lower", "Cut"][..]), (0, "shallow", &["Lower + Cut"][..]), (1, "deep", &["Lower", "Cut"][..])];
+    for (stored, recorded, expected) in cases {
+        let options = D::Obj(vec![("knockout", D::Enum("knockout", recorded))]);
+        let setting = comp_setting(&[1], vec![("blendOptions", options)]);
+        let cut = knockout(layer("Cut", [0, 0, 2, 2], [0, 0, 255, 255]), stored, 255);
+        let layers = knockout_stack(b"norm", with_comps(cut, vec![setting]));
+        let f = file_in(4, 4, &layers, 8, (false, false), 3, &resources);
+        let (s, r) = open(&f, json!({"layerComp": 1}));
+        assert_eq!(knockout_names(&s).1, expected, "{recorded}");
+        let warnings = if recorded == "deep" { json!(["the knockout of 1 layer wasn't applied"]) } else { json!([]) };
+        assert_eq!(r["warnings"], warnings, "{recorded}");
+    }
+}
+
+#[test]
+fn layer_comps_that_cant_apply_are_refused() {
+    let f = comps_file();
+    let b64 = vectorcraft_format::base64_encode(&f);
+    let refused = |p: Value| {
+        let e = Session::new().execute("document.open", &merge(json!({"name": "layers.psd", "dataBase64": b64}), p.clone()));
+        e.expect_err(&p.to_string()).to_string()
+    };
+    assert!(refused(json!({"layerComp": "Nowhere"})).contains("no layer comp named `Nowhere`"));
+    assert!(refused(json!({"layerComp": 9})).contains("no layer comp with id 9"));
+    assert!(refused(json!({"layerComp": ""})).contains("layerComp must be"));
+    assert!(refused(json!({"layerComp": 1.5})).contains("layerComp must be"));
+    assert!(refused(json!({"layerComp": "Hide Two", "layers": false})).contains("opened with its layers"));
+    // A file without comps lists none.
+    let plain = vectorcraft_format::base64_encode(&file(4, 4, &[layer("x", [0, 0, 2, 2], [9, 9, 9, 255])], 8, false, false));
+    let e = Session::new().execute("document.open", &json!({"name": "a.psd", "dataBase64": plain, "layerComp": "Hide Two"}));
+    assert!(e.unwrap_err().to_string().contains("no layer comp named"));
+    // Another format.
+    let svg = vectorcraft_format::base64_encode(br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>"#);
+    let e = Session::new().execute("document.open", &json!({"name": "a.svg", "dataBase64": svg, "layerComp": 1}));
+    assert!(e.unwrap_err().to_string().contains("applies to a PSD or PSB file"));
+    let txt = vectorcraft_format::base64_encode(b"Some words");
+    let e = Session::new().execute("document.open", &json!({"name": "a.txt", "dataBase64": txt, "layerComp": 1}));
+    assert!(e.unwrap_err().to_string().contains("applies to a PSD or PSB file"));
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    let e = s.execute("file.place", &json!({"name": "a.txt", "dataBase64": txt, "layerComp": 1}));
+    assert!(e.unwrap_err().to_string().contains("placed with layers: true"));
+    // Placed without layers.
+    let (_, r) = place(&f, json!({"layerComp": 1}));
+    assert!(r.unwrap_err().to_string().contains("placed with layers: true"));
+    let (_, r) = place(&f, json!({"layers": true, "layerComp": "Nowhere"}));
+    assert!(r.unwrap_err().to_string().contains("no layer comp named"));
+    // The place cursor's files each come in as they store their layers.
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    let q = s.execute("file.place.queue", &json!({"files": [{"name": "a.psd", "dataBase64": b64}], "layers": true, "layerComp": 1}));
+    assert!(q.unwrap_err().to_string().contains("give it to file.place"));
+}
+
+/// A comp that shows no layer can't be placed. A layer with unreadable settings for the selected
+/// comp comes in as the file stores it, with a warning.
+#[test]
+fn layer_comps_that_show_nothing_or_cant_be_read_are_said() {
+    let off = with_comps(layer("Solo", [0, 0, 2, 2], [9, 9, 9, 255]), vec![comp_setting(&[1], vec![("enab", D::Bool(false))])]);
+    let f = file_in(4, 4, &[off], 8, (false, false), 3, &comps_resource(&[(1, "Off", "", 1)]));
+    let (_, r) = place(&f, json!({"layers": true, "layerComp": 1}));
+    assert!(r.unwrap_err().to_string().contains("shows no layer with art"));
+    let (s, r) = place(&f, json!({"layers": true, "layerComp": 1, "hiddenLayers": true}));
+    let g = placed(&s, &r.unwrap());
+    assert_eq!(g.children().unwrap().iter().map(|c| (name(c), c.visible)).collect::<Vec<_>>(), [("Solo", false)]);
+    // The `cmls` item says it is longer than the block holds.
+    let mut cut = layer("Cut", [0, 0, 2, 2], [9, 9, 9, 255]);
+    let mut shmd = 1u32.to_be_bytes().to_vec();
+    shmd.extend(b"8BIMcmls");
+    shmd.extend([0; 4]);
+    shmd.extend(100u32.to_be_bytes());
+    shmd.extend([0; 4]);
+    cut.blocks.push((*b"shmd", shmd));
+    let f = file_in(4, 4, &[cut, layer("Fine", [2, 2, 4, 4], [1, 2, 3, 255])], 8, (false, false), 3, &comps_resource(&[(1, "Any", "", 7)]));
+    let (s, r) = open(&f, json!({"layerComp": "Any"}));
+    assert_eq!(r["warnings"], json!(["1 layer's settings for the layer comp can't be read: it came in as the file stores it"]));
+    assert_eq!(s.doc().unwrap().doc.layers.len(), 2);
+    let (_, r) = open(&f, json!({}));
+    assert_eq!(r["warnings"], json!([]));
+    // A `cmls` item without a list of settings can't be read either.
+    let mut listless = layer("Listless", [0, 0, 2, 2], [9, 9, 9, 255]);
+    let mut cmls = 16u32.to_be_bytes().to_vec();
+    cmls.extend(desc(&[("LyrI", D::Long(1))]));
+    let mut shmd = 1u32.to_be_bytes().to_vec();
+    shmd.extend(b"8BIMcmls");
+    shmd.extend([0; 4]);
+    shmd.extend((cmls.len() as u32).to_be_bytes());
+    shmd.extend(cmls);
+    listless.blocks.push((*b"shmd", shmd));
+    // Effects a comp switches on aren't drawn, and the warnings say so.
+    let shadow = D::Obj(vec![("masterFXSwitch", D::Bool(true)), ("DrSh", D::Obj(vec![("enab", D::Bool(true))]))]);
+    let lit = with_comps(layer("Lit", [2, 2, 4, 4], [1, 2, 3, 255]), vec![comp_setting(&[1], vec![("Lefx", shadow)])]);
+    let f = file_in(4, 4, &[listless, lit], 8, (false, false), 3, &comps_resource(&[(1, "Any", "", 7)]));
+    let (_, r) = open(&f, json!({"layerComp": 1}));
+    let unread = "1 layer's settings for the layer comp can't be read: it came in as the file stores it";
+    assert_eq!(r["warnings"], json!(["the layer effects of 1 layer weren't drawn", unread]));
+    let (_, r) = open(&f, json!({}));
+    assert_eq!(r["warnings"], json!([]));
+    let bad_enab = with_comps(layer("Bad Enable", [0, 0, 2, 2], [9, 9, 9, 255]), vec![comp_setting(&[1], vec![("enab", D::Long(1))])]);
+    let f = file_in(4, 4, &[bad_enab], 8, (false, false), 3, &comps_resource(&[(1, "Any", "", 7)]));
+    let (_, r) = open(&f, json!({"layerComp": 1}));
+    assert_eq!(r["warnings"], json!([unread]));
+    // A file with comps and no layer records: the merged image isn't what the comp shows.
+    let flat = vectorcraft_format::base64_encode(&file_in(4, 4, &[], 8, (false, false), 3, &comps_resource(&[(1, "Any", "", 7)])));
+    let e = Session::new().execute("document.open", &json!({"name": "a.psd", "dataBase64": flat, "layerComp": 1}));
+    assert!(e.unwrap_err().to_string().contains("no layers for the layer comp"));
+    // PSD bytes named as a text file open as text, which takes no comp.
+    let e = Session::new().execute("document.open", &json!({"name": "a.txt", "dataBase64": flat, "layerComp": 1}));
+    assert!(e.unwrap_err().to_string().contains("applies to a PSD or PSB file"));
+}
+
+#[test]
+fn an_empty_layer_metadata_block_warns_when_importing_a_comp() {
+    let mut solo = layer("Solo", [0, 0, 2, 2], [9, 9, 9, 255]);
+    solo.blocks.push((*b"shmd", vec![]));
+    let f = file_in(4, 4, &[solo], 8, (false, false), 3, &comps_resource(&[(1, "Any", "", 7)]));
+    let (_, r) = open(&f, json!({"layerComp": 1}));
+    assert_eq!(r["warnings"], json!(["1 layer's settings for the layer comp can't be read: it came in as the file stores it"]));
+    let (_, r) = open(&f, json!({}));
+    assert_eq!(r["warnings"], json!([]));
+}
+
+#[test]
+fn a_truncated_layer_metadata_block_warns_when_importing_a_comp() {
+    let mut solo = layer("Solo", [0, 0, 2, 2], [9, 9, 9, 255]);
+    solo.blocks.push((*b"shmd", vec![0; 4]));
+    let mut f = file_in(4, 4, &[solo], 8, (false, false), 3, &comps_resource(&[(1, "Any", "", 7)]));
+    let length = f.windows(8).position(|w| w == b"8BIMshmd").unwrap() + 8;
+    f[length..length + 4].copy_from_slice(&8u32.to_be_bytes());
+    let (_, r) = open(&f, json!({"layerComp": 1}));
+    assert_eq!(r["warnings"], json!(["1 layer's settings for the layer comp can't be read: it came in as the file stores it"]));
+    let (_, r) = open(&f, json!({}));
+    assert_eq!(r["warnings"], json!([]));
+}
+
+#[test]
+fn a_layer_metadata_block_cut_in_its_length_warns_when_importing_a_comp() {
+    let mut solo = layer("Solo", [0, 0, 2, 2], [9, 9, 9, 255]);
+    solo.extra_tail = b"8BIMshmd\0\0";
+    let f = file_in(4, 4, &[solo], 8, (false, false), 3, &comps_resource(&[(1, "Any", "", 7)]));
+    let (_, r) = open(&f, json!({"layerComp": 1}));
+    assert_eq!(r["warnings"], json!(["1 layer's settings for the layer comp can't be read: it came in as the file stores it"]));
+    let (_, r) = open(&f, json!({}));
+    assert_eq!(r["warnings"], json!([]));
+}
+
+#[test]
+fn a_damaged_entry_for_another_layer_comp_does_not_block_the_selected_entry() {
+    let offset = D::Obj(vec![("Hrzn", D::Long(2)), ("Vrtc", D::Long(1))]);
+    let settings = vec![comp_setting(&[2], vec![("enab", D::Text("invalid"))]), comp_setting(&[1], vec![("Ofst", offset)])];
+    let solo = with_comps(layer("Solo", [0, 0, 2, 2], [9, 9, 9, 255]), settings);
+    let f = file_in(4, 4, &[solo], 8, (false, false), 3, &comps_resource(&[(1, "Move", "", 2), (2, "Show", "", 1)]));
+    let (s, r) = open(&f, json!({"layerComp": 1}));
+    assert_eq!(r["warnings"], json!([]));
+    assert_eq!(comp_state(&s).1, (2.0, 1.0));
+}
+
+#[test]
+fn a_visibility_only_comp_applies_visibility_with_unreadable_position_and_appearance() {
+    let setting = comp_setting(&[1], vec![("enab", D::Bool(false)), ("Ofst", D::Text("invalid")), ("blendOptions", D::Text("invalid"))]);
+    let solo = with_comps(layer("Solo", [0, 0, 2, 2], [9, 9, 9, 255]), vec![setting]);
+    let f = file_in(4, 4, &[solo], 8, (false, false), 3, &comps_resource(&[(1, "Hide", "", 1)]));
+    let (s, r) = open(&f, json!({"layerComp": 1, "hiddenLayers": true}));
+    assert_eq!(r["warnings"], json!([]));
+    assert_eq!(comp_state(&s).0, [("Solo".to_string(), false)]);
+}
+
+#[test]
+fn an_unreadable_comp_list_warns_unless_a_valid_entry_lists_the_comp() {
+    let resources = comps_resource(&[(1, "Hide", "", 1)]);
+    for comp_list in [None, Some(D::Long(1)), Some(D::List(vec![D::Long(1), D::Text("invalid")]))] {
+        let mut invalid = vec![("enab", D::Bool(false))];
+        if let Some(comp_list) = comp_list {
+            invalid.push(("compList", comp_list));
+        }
+        let invalid = D::Obj(invalid);
+        for found in [false, true] {
+            let mut settings = vec![invalid.clone()];
+            if found {
+                settings.push(comp_setting(&[1], vec![("enab", D::Bool(false))]));
+            }
+            let solo = with_comps(layer("Solo", [0, 0, 2, 2], [9, 9, 9, 255]), settings);
+            let f = file_in(4, 4, &[solo], 8, (false, false), 3, &resources);
+            let (s, r) = open(&f, json!({"layerComp": 1, "hiddenLayers": true}));
+            let unread = "1 layer's settings for the layer comp can't be read: it came in as the file stores it";
+            assert_eq!(r["warnings"], if found { json!([]) } else { json!([unread]) });
+            assert_eq!(comp_state(&s).0, [("Solo".to_string(), !found)]);
+        }
+    }
+}
+
+#[test]
+fn invalid_layer_comp_appearance_keeps_the_layer_as_stored() {
+    let invalid = [
+        ("Opct", D::Text("50")),
+        ("fillOpacity", D::Text("50")),
+        ("Md  ", D::Text("Mltp")),
+        ("Md  ", D::Enum("BlnM", "unknown")),
+        ("knockout", D::Text("shallow")),
+        ("knockout", D::Enum("knockout", "unknown")),
+    ];
+    let resources = comps_resource(&[(1, "Change appearance", "", 5)]);
+    for (key, value) in invalid {
+        let setting = comp_setting(&[1], vec![("enab", D::Bool(false)), ("blendOptions", D::Obj(vec![(key, value)]))]);
+        let solo = with_comps(layer("Solo", [0, 0, 2, 2], [9, 9, 9, 255]), vec![setting]);
+        let f = file_in(4, 4, &[solo], 8, (false, false), 3, &resources);
+        let (s, r) = open(&f, json!({"layerComp": 1, "hiddenLayers": true}));
+        assert_eq!(r["warnings"], json!(["1 layer's settings for the layer comp can't be read: it came in as the file stores it"]), "{key}");
+        assert_eq!(comp_state(&s).0, [("Solo".to_string(), true)], "{key}");
+    }
+}
+
+#[test]
+fn a_layer_comp_move_outside_the_coordinate_range_keeps_the_layer_and_mask_in_place() {
+    let resources = comps_resource(&[(1, "Move", "", 2)]);
+    let positions = |s: &Session| {
+        let solo = &s.doc().unwrap().doc.layers[0];
+        let mask = solo.extras().mask.as_deref().unwrap();
+        (image_of(s, solo).0, pixels_of(s, &mask.art).0)
+    };
+    for dx in [f64::from(i32::MAX) + 1.0, f64::from(i32::MAX) - 3.0, crate::MAX_COORD + 1.0, crate::MAX_COORD - 3.0] {
+        let mut solo = layer("Solo", [0, 1, 2, 3], [9, 9, 9, 255]);
+        solo.mask = Some(([1, 3, 2, 4], 255, 0, vec![0]));
+        let offset = D::Obj(vec![("Hrzn", D::Unit(b"#Pxl", dx)), ("Vrtc", D::Long(0))]);
+        let solo = with_comps(solo, vec![comp_setting(&[1], vec![("Ofst", offset)])]);
+        let f = file_in(4, 4, &[solo], 8, (false, false), 3, &resources);
+        let (original, _) = open(&f, json!({}));
+        let (s, r) = open(&f, json!({"layerComp": 1}));
+        assert_eq!(r["warnings"], json!(["1 layer's settings for the layer comp can't be read: it came in as the file stores it"]), "{dx}");
+        assert_eq!(positions(&s), positions(&original), "{dx}");
+    }
+}
+
+/// A file whose comps or layer settings are damaged, or cut short, reads without a panic: the comps
+/// listed, and the layers as each comp records them.
+#[test]
+fn damaged_layer_comps_never_panic() {
+    let good = comps_file();
+    let cms = |c: [f32; 4]| [c[0], c[1], c[2]];
+    let comp = |id| PsdLayerComp { id, name: String::new(), comment: String::new(), visibility: true, position: true, appearance: true };
+    let read = |f: &[u8]| {
+        let _ = super::psdcomps::comps(f);
+        for id in [1, 2, 3] {
+            let _ = psdlayers::import_comp(f, true, Some(&comp(id)), 1 << 30, cms);
+        }
+    };
+    assert_eq!(super::psdcomps::comps(&good).unwrap().len(), 3);
+    for i in 0..good.len() {
+        for v in [0, 1, 0x7f, 0x80, 0xff] {
+            let mut f = good.clone();
+            f[i] = v;
+            read(&f);
+        }
+    }
+    for n in 0..good.len() {
+        read(&good[..n]);
+    }
+}
+
+#[test]
+fn a_layer_comp_warns_when_it_picks_internal_comps_for_placed_layers() {
+    let layers = ["One", "Two"].map(|name| {
+        let placed = D::Obj(vec![("placedLayerCompID", D::Long(0))]);
+        let specific = D::Obj(vec![("placedLayerSettings", placed)]);
+        with_comps(layer(name, [0, 0, 2, 2], [9, 9, 9, 255]), vec![comp_setting(&[1, 2], vec![("layerSpecific", specific)])])
+    });
+    let resources = comps_resource(&[(1, "Pick Internal Comps", "", 4), (2, "Keep Internal Comps", "", 0)]);
+    let warnings = [
+        "1 placed layer shows its stored pixels, not the layer comp the comp picks for it",
+        "2 placed layers show their stored pixels, not the layer comps the comp picks for them",
+    ];
+    for (i, warning) in warnings.into_iter().enumerate() {
+        let f = file_in(4, 4, &layers[..=i], 8, (false, false), 3, &resources);
+        let (_, r) = open(&f, json!({"layerComp": 1}));
+        assert_eq!(r["warnings"], json!([warning]));
+        let (_, r) = open(&f, json!({"layerComp": 2}));
+        assert_eq!(r["warnings"], json!([]));
+    }
+}
+
+#[test]
+fn psd_info_lists_the_layer_comps() {
+    let r = Session::new().execute("document.psdInfo", &json!({"dataBase64": vectorcraft_format::base64_encode(&comps_file())})).unwrap();
+    assert_eq!(
+        r["layerComps"],
+        json!([
+            {"id": 1, "name": "Hide Two", "comment": ""},
+            {"id": 2, "name": "Move One", "comment": "for the poster"},
+            {"id": 3, "name": "Dim One", "comment": ""},
+        ])
+    );
+    assert!(r.get("layerCompsError").is_none());
+}
+
+#[test]
+fn psd_info_reports_a_truncated_layer_comps_descriptor() {
+    let mut resource = b"8BIM".to_vec();
+    resource.extend(1065u16.to_be_bytes());
+    resource.extend([0, 0]);
+    resource.extend(4u32.to_be_bytes());
+    resource.extend(16u32.to_be_bytes());
+    let layers = [layer("One", [0, 0, 2, 2], [9, 9, 9, 255])];
+    let f = file_in(4, 4, &layers, 8, (false, false), 3, &resource);
+    let r = Session::new().execute("document.psdInfo", &json!({"dataBase64": vectorcraft_format::base64_encode(&f)})).unwrap();
+    assert_eq!(r["layers"], 1);
+    assert_eq!(r["layerComps"], json!([]));
+    assert_eq!(r["layerCompsError"], "the layer comps can't be read");
+}
+
+#[test]
+fn psd_info_reports_a_malformed_layer_comps_list() {
+    let layers = [layer("One", [0, 0, 2, 2], [9, 9, 9, 255])];
+    for items in [
+        vec![],
+        vec![("list", D::Long(1))],
+        vec![("list", D::List(vec![D::Long(1)]))],
+        vec![("list", D::List(vec![D::Obj(vec![("Nm  ", D::Text("One"))])]))],
+        vec![("list", D::List(vec![D::Obj(vec![("compID", D::Text("1"))])]))],
+    ] {
+        let f = file_in(4, 4, &layers, 8, (false, false), 3, &comp_descriptor_resource(&items));
+        let r = Session::new().execute("document.psdInfo", &json!({"dataBase64": vectorcraft_format::base64_encode(&f)})).unwrap();
+        assert_eq!(r["layers"], 1);
+        assert_eq!(r["layerComps"], json!([]));
+        assert_eq!(r["layerCompsError"], "the layer comps can't be read");
+    }
 }

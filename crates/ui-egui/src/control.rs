@@ -201,6 +201,7 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
         "quickPenToolbar": {"pinned": app.ui.quick_pen_bar_place.place.pinned},
         "view": app.view().map(|v| serde_json::to_value(v).unwrap_or_default()),
         "canvasRect": app.canvas_view().map(|v| json!([v.rect.left(), v.rect.top(), v.rect.width(), v.rect.height()])),
+        "contourGradientFallback": app.canvas.key.is_some() && app.canvas.contour_fallback,
         // The display profile the canvas is drawn through, or why none (Preferences ›
         // User Interface › Use Monitor Profile for Canvas).
         "displayProfile": app.display_profile.status(app.session.prefs.monitor_profile_display),
@@ -1250,6 +1251,15 @@ const DOCKING_ACTION: &str = "action";
 pub fn handle(app: &mut VectorcraftApp, ctx: &egui::Context, req: &ControlRequest) -> Reply {
     app.held_set = None;
     app.held_before = Hiding::default();
+    // Before the request and after it: neither it nor the window's next edit can hide a change by undoing it.
+    crate::dialogs::save_pdf::observe(app);
+    let reply = handle_observed(app, ctx, req);
+    crate::dialogs::save_pdf::observe(app);
+    reply
+}
+
+/// [`handle`] between its two looks at the open Save PDF dialog.
+fn handle_observed(app: &mut VectorcraftApp, ctx: &egui::Context, req: &ControlRequest) -> Reply {
     let method = req.method.as_str();
     if vectorcraft_engine::file_access::current().is_none() {
         return dispatch(app, ctx, method, &req.params);

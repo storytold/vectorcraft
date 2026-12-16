@@ -17,6 +17,7 @@ use vectorcraft_engine::ViewInfo;
 use vectorcraft_tools::{Mods, PenPose, PointerEvent, PointerKind, ToolKey as EngineKey};
 
 use super::{Ui, VectorcraftApp};
+use crate::caches::ToolHover;
 use crate::cursors::tool_cursor;
 use crate::dialogs::color_picker;
 
@@ -172,6 +173,8 @@ struct SessionTool<'a> {
     /// The drag samples of this pass for a tool that takes every position the pointer passed, handed to the session
     /// together by [`Self::send_samples`].
     samples: RefCell<Vec<PointerEvent>>,
+    /// The host's hover sample, converted with its held keys, in case it sends no hover itself.
+    rehover: Option<PointerEvent>,
     /// What the tool's on-canvas value box took of the text typed in this pass: the keys of its letters are nothing
     /// else's.
     typed: String,
@@ -191,6 +194,7 @@ impl<'a> SessionTool<'a> {
             layer: ui.layer_id(),
             canvas,
             samples: RefCell::new(vec![]),
+            rehover: None,
             typed,
             ui,
         }
@@ -369,6 +373,11 @@ fn engine_key(chord: Chord) -> Option<(EngineKey, bool)> {
 }
 
 impl CanvasTool for SessionTool<'_> {
+    fn each_pass(&mut self, cx: &mut ToolContext<'_>) {
+        // The host supplies its latest pointer sample here, including the pen pose while the pen is still.
+        self.rehover = cx.pointer.filter(|_| cx.space().is_some()).map(|pointer| pointer_event(PointerKind::Move, &pointer, cx));
+    }
+
     fn press(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) -> ToolAction {
         self.send_samples();
         let mut app = self.app();
@@ -385,19 +394,28 @@ impl CanvasTool for SessionTool<'_> {
             return ToolAction::Done;
         }
         // Text typed into a panel's field (its preview) goes to the object it edits before the press can select another.
+        let mut tabs_pick = None;
         if app.session.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.keep_on_switch) {
             let shown_stop = app.session.previews_stop().then(|| app.session.shown_stop());
-            if let Err(e) = app.session.commit_interaction() {
-                app.ui.status = e.to_string();
-            } else if let Some(index) = shown_stop {
-                // The tool press acts on the stop shown by the panel's preview.
-                if let Err(e) = app.run("gradient.selectStop", json!({"index": index})) {
-                    app.ui.status = e.to_string();
+            let tabs_gesture = crate::panels::tabs::owned_position_gesture(&app);
+            match crate::edits::commit_panel_preview(&mut app, tabs_gesture) {
+                Ok(pick) => {
+                    tabs_pick = pick;
+                    // The tool press acts on the stop shown by the gradient panel's preview.
+                    if let Some(index) = shown_stop
+                        && let Err(e) = app.run("gradient.selectStop", json!({"index": index}))
+                    {
+                        app.ui.status = e.to_string();
+                    }
                 }
+                Err(e) => app.ui.status = e.to_string(),
             }
             app.sync_views();
-            app.canvas.committed_preview = true;
+            // An owned Tabs gesture ignores its late events through its settled record.
+            app.canvas.committed_preview = tabs_gesture.is_none();
         }
+        // A tool option being typed in the Properties panel applies to the stroke this press begins.
+        crate::panels::properties::commit_tool_draft(&mut app);
         let mut ev = pointer_event(PointerKind::Down, pointer, cx);
         // Brush Options' Key Color pick samples the click whatever is held: Cmd or Ctrl lends no selection tool.
         let key_pick = crate::dialogs::brush_art_options::key_color_pick_active(&app);
@@ -406,20 +424,25 @@ impl CanvasTool for SessionTool<'_> {
         }
         let sampler = key_pick
             || app.ui.trace_ignore_sampler.is_some() && app.session.tool_id() == "eyedropper" && app.session.lent_tool_id(&ev.mods).is_none();
-        if sampler || std::mem::take(&mut app.ui.trace_pick_stale) {
+        let intercepted = sampler || std::mem::take(&mut app.ui.trace_pick_stale);
+        if !intercepted {
+            run_clicks(&mut app, pointer.clicks);
+            // Where the art was grabbed, should a move carry it off the canvas.
+            app.canvas.grab = Some(ev.pos);
+            app.canvas.last_drag = None;
+        }
+        if sampler || !intercepted {
+            dispatch(&mut app, &ev, self.view);
+        }
+        if let Some(pick) = tabs_pick {
+            pick.apply_if_shown(&mut app);
+        }
+        if intercepted {
             // An armed pick takes this press whole, as does the one of the pass that ended a stale pick: no drag or
             // release follows, and it is not a click of a run.
-            if sampler {
-                dispatch(&mut app, &ev, self.view);
-            }
             app.ui.trace_pick_clicks = pointer.clicks;
             return ToolAction::Done;
         }
-        run_clicks(&mut app, pointer.clicks);
-        // Where the art was grabbed, should a move carry it off the canvas.
-        app.canvas.grab = Some(ev.pos);
-        app.canvas.last_drag = None;
-        dispatch(&mut app, &ev, self.view);
         drop(app);
         // The value box's keys after the press reach it now. A press the tool did not get above opens no value box, and
         // the keys after it are dropped when the pass ends.
@@ -513,6 +536,9 @@ impl CanvasTool for SessionTool<'_> {
     }
 
     fn hover(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
+        let mut app = self.app();
+        app.canvas.tool_hover = ToolHover::picked(self.view, app.session.prefs.anchor_path_labels);
+        drop(app);
         self.send_samples();
         self.send(PointerKind::Move, pointer, cx);
     }
@@ -632,8 +658,9 @@ impl CanvasTool for SessionTool<'_> {
                 !presenting && (self.send_key(EngineKey::Enter, held) || self.enter(held))
             }
             ToolKey::Cancel => {
-                // In Presentation Mode Escape leaves the mode: the tool takes none.
-                if self.app().ui.screen_mode == 3 {
+                // In Presentation Mode Escape leaves the mode, and an open popup whose field gave up the focus closes: the
+                // tool takes none.
+                if self.app().ui.screen_mode == 3 || self.app().dialog_has_keys() {
                     return false;
                 }
                 // Escape drops Rearrange waiting for its click.
@@ -739,7 +766,7 @@ impl CanvasTool for SessionTool<'_> {
 
 /// Whether the canvas `canvas` has the keys: nothing has the focus or the canvas itself has it (after a click on it),
 /// and the menu bar is neither focused nor open.
-fn canvas_has_keys(app: &VectorcraftApp, canvas: egui::Id) -> bool {
+pub(crate) fn canvas_has_keys(app: &VectorcraftApp, canvas: egui::Id) -> bool {
     app.ui_ctx.as_ref().is_some_and(|ctx| {
         ctx.memory(|m| m.focused()).is_none_or(|id| id == canvas) && !craft::ui::menu::bar::is_focused(ctx) && !craft::ui::menu::bar::is_open(ctx)
     })
@@ -884,6 +911,7 @@ fn sample_for_picker(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass, id: cra
 pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (ToolHostResponse, Option<ViewInfo>) {
     if crate::dialogs::three_d::gizmo_shown(app) {
         // The 3D dialog's gizmo owns the pointer.
+        app.canvas.tool_hover = ToolHover::None;
         return (ToolHostResponse::default(), None);
     }
     // Once a frame, before its press, which then uses the new tool; a held press (its grab) waits for the frame after
@@ -921,6 +949,7 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
     }
     let view_info = app.view_info();
     let mut picked = ToolHostResponse::default();
+    let mut rehover = None;
     let mut response = if let Some(id) = color_picker::canvas_picker(app, pass.id) {
         sample_for_picker(app, ui, pass, id)
     } else if crate::dialogs::recolor::edit_tab::with_theme_pick(app, |app, tool| picked = host_run(app, ui, pass, tool)) {
@@ -969,6 +998,7 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
         app.canvas.rotate_view_tool = None;
         let mut tool = SessionTool::new(app, view_info, ui, pass.id);
         let response = host_run_session(&mut tool, ui, pass);
+        rehover = tool.rehover.take();
         tool.send_samples();
         drop(tool);
         // Keep undelivered keys only while the host holds the press.
@@ -1016,10 +1046,44 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
     }
     // The press phase says whether the canvas has the pointer: a dialog, floating panel or menu over it hides the
     // document point, and a drag that began on the canvas keeps its own phase over them.
+    let was_over = app.hover_doc.is_some();
+    let pointer = ui.input(|i| i.pointer.hover_pos());
     app.hover_doc = match (pass.press.phase, view) {
         (PressPhase::Idle, _) | (_, None) => None,
-        (_, Some(view)) => ui.input(|i| i.pointer.hover_pos()).map(|p| view.to_doc(p)),
+        (_, Some(view)) => pointer.map(|p| view.to_doc(p)),
     };
+    let free = app.canvas.grab.is_none() && !ToolHost::in_gesture(ui.ctx(), pass.id);
+    if app.hover_doc.is_none() || !pointer.zip(view).is_some_and(|(at, view)| view.rect.contains(at)) {
+        app.canvas.tool_hover = ToolHover::None;
+        if was_over && app.hover_doc.is_none() && free {
+            app.session.tool_hover_ended(view_info);
+            ui.ctx().request_repaint();
+        }
+    } else if let Some(view) = view {
+        let settled = app.view_info();
+        let picked = ToolHover::picked(settled, app.session.prefs.anchor_path_labels);
+        if app.canvas.tool_hover != picked {
+            app.canvas.tool_hover = ToolHover::Pending;
+        }
+        if let (ToolHover::Pending, Some(ev), PressPhase::Hover) = (app.canvas.tool_hover, rehover, pass.press.phase)
+            && free
+            && !app.session.pointer_held()
+            && !ui.input(|i| i.pointer.any_down())
+            && app.ui.screen_mode != 3
+        {
+            // Wait for a still view before hit-testing again (#2452). If this pass moved the view, the host's
+            // sample needs the next pass's tool context.
+            let now = craft::ui::runtime::frame::clock(ui.ctx());
+            if let Some(secs) = super::cursor::hover_wait(&mut app.canvas.view_moved, super::ViewKey::of(&view), now) {
+                ui.ctx().request_repaint_after_secs(secs as f32);
+            } else if view_info.screen == settled.screen {
+                app.canvas.tool_hover = picked;
+                dispatch(app, &ev, settled);
+            } else {
+                ui.ctx().request_repaint();
+            }
+        }
+    }
     // Rearrange waiting for its click: dropped with its document or tool, and from the next pass Enter places it.
     if crate::dialogs::rearrange_artboards::refresh_placement(app) {
         crate::dialogs::rearrange_artboards::arm(app);
@@ -1263,6 +1327,11 @@ pub fn apply_requests(app: &mut VectorcraftApp, r: vectorcraft_engine::Result<Ve
                         }
                     }
                     vectorcraft_engine::UiRequest::Status(msg) => app.status(msg),
+                    vectorcraft_engine::UiRequest::ClearStatus(msg) => {
+                        if app.ui.status == msg {
+                            app.status("");
+                        }
+                    }
                     vectorcraft_engine::UiRequest::Place(p) => crate::place::place_from_cursor(app, &p),
                     // In the document the press was made in, which may no longer be the active one.
                     vectorcraft_engine::UiRequest::HeldPress { doc, pos, tool } => {

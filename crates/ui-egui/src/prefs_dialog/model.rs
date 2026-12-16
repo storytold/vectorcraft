@@ -17,10 +17,10 @@ use craft::ui::runtime::env::{LengthUnits, UnitKind};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{GridSize, Unit};
 use vectorcraft_engine::Prefs;
-use vectorcraft_engine::cmd::prefscmds::{PREF_GROUPS, PrefKind, PrefSpec, folder_check, spec};
+use vectorcraft_engine::cmd::prefscmds::{PREF_GROUPS, PrefKind, PrefSpec, spec};
 use vectorcraft_engine::units::{Measure, named_type_unit};
 
-use super::{APP_TITLE_BAR_SHOWN, PrefsWindow, UI_FIELDS, descriptions, placement, script_access};
+use super::{APP_TITLE_BAR_SHOWN, PrefsWindow, UI_FIELDS, controls, descriptions, placement, script_access};
 use crate::VectorcraftApp;
 use crate::dialogs::{form, host::HeldOk};
 use crate::i18n::{Lang, LangExt as _};
@@ -42,6 +42,9 @@ pub(super) fn language_choice(pref: &str, languages: Vec<Lang>) -> RowKind<'_> {
     }
     RowKind::choice(value, options)
 }
+
+/// The folder preferences, each shown as a path with Browse… where the host can pick a folder.
+const FOLDER_ROWS: [&str; 4] = ["fontsFolder", "pluginsFolder", "recoveryFolder", "templatesFolder"];
 
 /// The pixel size every point-stored length field of this port uses.
 const PIXELS_PER_INCH: f64 = 72.0;
@@ -206,6 +209,7 @@ fn counted(unit: &str) -> Option<UnitKind> {
         "px" => Some(UnitKind::Pixels),
         "%" => Some(UnitKind::Percent),
         "min" => Some(UnitKind::Minutes),
+        "s" => Some(UnitKind::Seconds),
         _ => None,
     }
 }
@@ -248,6 +252,18 @@ impl Live<'_> {
         self.w.strings.get(key).map_or("", String::as_str)
     }
 
+    /// Whether Render Threads is automatic (-1, or any value under 0 a settings file holds). A whole number written
+    /// as `8.0` is a count, as the engine reads it.
+    fn threads_automatic(&self) -> bool {
+        self.num_of("renderThreads").is_none_or(|n| n < 0.0)
+    }
+
+    /// Whether the panels are drawn dark at the window's Brightness.
+    fn dark(&self) -> bool {
+        use crate::theme::Brightness;
+        matches!(Brightness::parse(self.text_of("uiBrightness")).unwrap_or_default(), Brightness::Dark | Brightness::MediumDark)
+    }
+
     /// Can the draft or a workspace override supply picas to a length field?
     fn picas_in_use(&self) -> bool {
         let overrides = self.app.session.unit_overrides;
@@ -266,6 +282,9 @@ impl Live<'_> {
             // Draws the samples that Enable in-menu font previews shows.
             "fontSamplesOnWhite" => self.bool_of("fontPreview"),
             "keyHoldDelay" => self.bool_of("holdShortcuts"),
+            // Automatic Render Threads holds -1 while it is on. The web version always draws without worker threads.
+            "renderThreads" => !cfg!(target_arch = "wasm32") && !self.threads_automatic(),
+            controls::AUTO_THREADS_KEY => !cfg!(target_arch = "wasm32"),
             // VECTORCRAFT_TITLEBAR chooses the frame while it is set.
             "systemTitleBar" => !self.app.titlebar_from_env,
             // System Title Bar and VECTORCRAFT_TITLEBAR take precedence over it.
@@ -294,6 +313,8 @@ impl Live<'_> {
             // Only where the session keeps script grants: not without a settings folder, and not on the web.
             script_access::KEY => self.w.script_access.is_some(),
             "editOriginal" => self.app.services.check_application.is_some() && self.app.services.open_in_application.is_some(),
+            // Only where a hosting page can hand files over (the web).
+            "hostSaveInPlace" => self.app.services.page_inbox.is_some(),
             _ => true,
         }
     }
@@ -340,6 +361,7 @@ impl Live<'_> {
                 tl!("If a drawing tablet's pen doesn't draw, choose an X11 (XWayland) option.").to_string(),
             ],
             "monitorProfileDisplay" => vec![self.app.display_profile.note(self.bool_of(key))],
+            "hyphenationExceptions" => vec![tl!("Separate the words with commas.").to_string()],
             _ => Vec::new(),
         }
     }
@@ -363,18 +385,30 @@ impl Live<'_> {
     /// The row of the preference `sp`.
     fn spec_row(&self, sp: &'static PrefSpec) -> RowSpec<'_> {
         let key = sp.key;
-        let label = tl!(sp.label);
+        // A label that names a modifier key names the platform's.
+        let label = controls::modifier_label(key, crate::keymap::platform().is_mac()).unwrap_or_else(|| tl!(sp.label));
         let custom = |label: &'static str| self.row(key, label, sp.label, RowKind::Custom);
+        let (decimals, step) = controls::number(key);
+        let mut segments = false;
         let kind = match sp.kind {
             PrefKind::Bool => RowKind::Bool(self.bool_of(key)),
             PrefKind::Num { .. } | PrefKind::Int { .. } if matches!(key, "uiScaling" | "anchorSize") => return custom(label),
             PrefKind::Num { min, max, unit } => {
-                let field = RowKind::float(self.num_of(key).unwrap_or(min), min..=max, 3);
+                let field = RowKind::float(self.num_of(key).unwrap_or(min), min..=max, decimals);
                 match counted(unit) {
                     Some(kind) => field.counting(kind),
                     None if !unit.is_empty() => field.unit_text(tl!(unit)),
                     None => field,
                 }
+            }
+            // Under Automatic Render Threads: dimmed while it is on, showing the count it gives.
+            PrefKind::Int { max, .. } if key == "renderThreads" => {
+                let (threads, max) = match self.num_of(key) {
+                    Some(n) if n >= 0.0 => (n.round() as i64, max),
+                    // `VECTORCRAFT_RENDER_THREADS` can make the automatic count larger than a count the field takes.
+                    _ => (self.w.automatic_threads, max.max(self.w.automatic_threads)),
+                };
+                RowKind::int(threads, 0..=max)
             }
             PrefKind::Length { min, max, measure } => {
                 // In the window's own Units choice, so a change there shows right away.
@@ -385,24 +419,56 @@ impl Live<'_> {
                 let lengths = crate::fields::bare_points(lengths, self.bool_of("numbersWithoutUnitsArePoints"));
                 RowKind::length(self.num_of(key).unwrap_or(min), min..=max, lengths)
             }
-            PrefKind::Int { min, max } => RowKind::int(self.w.draft.get::<i64>(key).unwrap_or(min), min..=max),
+            PrefKind::Int { min, max } => {
+                let field = RowKind::int(self.w.draft.get::<i64>(key).unwrap_or(min), min..=max);
+                match controls::int_unit(key) {
+                    Some(unit) => field.counting(unit),
+                    None => field,
+                }
+            }
             PrefKind::Choice(opts) => {
                 let value = opts.iter().find(|o| o.0 == self.text_of(key)).map_or("", |o| o.0);
-                RowKind::choice(value, opts.iter().map(|o| Entry::new(o.0, tl!(o.1))).collect())
+                segments = controls::segmented(key, opts.iter().map(|o| tl!(o.1)));
+                let choice = RowKind::choice(value, opts.iter().map(|o| Entry::new(o.0, tl!(o.1))).collect());
+                // Each accent's swatch beside its name.
+                if key == "uiAccent" { choice.colors(controls::accent_colors(self.dark())) } else { choice }
             }
             PrefKind::Color => {
                 let hex = self.w.draft.get::<String>(key).unwrap_or_default();
                 RowKind::Color(Rgba::from_hex(&hex).unwrap_or(Rgba::BLACK))
             }
             PrefKind::Text if key == "interfaceLanguage" => language_choice(self.text_of(key), Lang::for_picker()),
-            // File Handling › Data Recovery › Folder and Plug-ins & Scratch Disks › Additional Plug-ins Folder:
-            // typed, or picked where the host has a folder picker (not on the web).
-            PrefKind::Text if folder_check(key).is_some() && crate::file_asks::can(self.app, PickKind::Folder) => {
-                return self.row(key, "", sp.label, RowKind::Custom);
+            // The folder rows: typed, or picked where the host has a folder picker (not on the web).
+            PrefKind::Text if FOLDER_ROWS.contains(&key) && crate::file_asks::can(self.app, PickKind::Folder) => {
+                let mut row = custom("");
+                if label != sp.label {
+                    row.keywords = intern(format!("{} {label}", row.keywords));
+                }
+                return row;
+            }
+            PrefKind::Text if FOLDER_ROWS.contains(&key) => {
+                return self.row(key, label, sp.label, RowKind::Text(self.text_of(key))).placeholder(self.folder_hint(key));
             }
             PrefKind::Text => RowKind::Text(self.text_of(key)),
         };
-        self.row(key, label, sp.label, kind)
+        let row = self.row(key, label, sp.label, kind);
+        let row = if segments { row.pills(true) } else { row };
+        match step {
+            Some(step) => row.step(step),
+            None => row,
+        }
+    }
+
+    /// What the empty field of the folder row `key` shows: the folder used while the setting is empty.
+    fn folder_hint(&self, key: &str) -> &'static str {
+        match key {
+            // The web keeps copies in the browser's storage; a desktop app without a default folder keeps none.
+            "recoveryFolder" if crate::io::is_web(self.app) => tl!("Browser storage"),
+            "recoveryFolder" => self.app.session.recovery.default_folder().map_or(tl!("None"), |f| intern(f.to_string())),
+            // No default where there is no home folder (the web).
+            "templatesFolder" => self.w.templates_default.as_deref().map_or(tl!("None"), |f| intern(f.to_string())),
+            _ => tl!("None"),
+        }
     }
 
     /// The row `key` as [`placement`] places it: a UI-only row, a preference, or one of the window's own rows.
@@ -423,6 +489,7 @@ impl Live<'_> {
             script_access::KEY => (tl!("Script File Access"), "Script File Access revoke read write file folder", RowKind::CustomRows),
             "editOriginal" => ("", "Edit Original with PhotoCraft", RowKind::Custom),
             TRANSPARENCY_GRID_PREVIEW => ("", "Transparency Grid Preview", RowKind::Custom),
+            controls::AUTO_THREADS_KEY => (tl!("Automatic Render Threads"), controls::AUTO_THREADS_LABEL, RowKind::Bool(self.threads_automatic())),
             _ => return None,
         };
         Some(self.row(key, label, english, kind))
@@ -435,7 +502,17 @@ impl Live<'_> {
             .iter()
             .map(|section| {
                 let title = (!section.title.is_empty()).then(|| tl!(section.title));
-                GroupSpec::new(title, section.keys.iter().filter_map(|&key| self.placed_row(key)).collect())
+                let mut rows: Vec<_> = section.keys.iter().filter_map(|&key| self.placed_row(key)).collect();
+                let mut threads = rows.iter_mut().filter(|row| matches!(row.key, controls::AUTO_THREADS_KEY | "renderThreads"));
+                if let (Some(automatic), Some(manual)) = (threads.next(), threads.next()) {
+                    let keywords = intern(
+                        [automatic.label, automatic.keywords, automatic.help.unwrap_or(""), manual.label, manual.keywords, manual.help.unwrap_or("")]
+                            .join("\n"),
+                    );
+                    automatic.keywords = keywords;
+                    manual.keywords = keywords;
+                }
+                GroupSpec::new(title, rows)
             })
             .collect();
         // The id is the English category (the window's `selected`, `prefs_dialog::page`).
@@ -592,6 +669,36 @@ impl PreferencesModel for Live<'_> {
     }
 
     fn set(&mut self, key: &str, value: PrefValue) {
+        // Automatic Render Threads sets Render Threads: -1 when turned on, and the count it gives when turned off.
+        if key == controls::AUTO_THREADS_KEY {
+            if let PrefValue::Bool(on) = value
+                && on != self.threads_automatic()
+            {
+                if !on {
+                    self.w.automatic_threads = controls::automatic_threads();
+                    let threads = self.w.automatic_threads.min(controls::MAX_THREADS);
+                    let before = (!self.w.edited("renderThreads")).then(|| self.w.draft.get::<i64>("renderThreads")).flatten();
+                    let _ = self.w.put("renderThreads", &json!(threads));
+                    // Kept after the write, which clears it.
+                    self.w.render_threads_before_toggle = before;
+                } else if self.w.render_threads_before_toggle == Some(controls::AUTO_THREADS)
+                    && let Some(value) = self.w.source.get::<Value>("renderThreads")
+                {
+                    // Back at the value the window read before the toggle, the row shows the value it last read, which
+                    // a command may have changed since, and is unedited.
+                    self.w.read("renderThreads", &value);
+                    self.w.opened.set("renderThreads", &value);
+                } else {
+                    let _ = self.w.put("renderThreads", &json!(controls::AUTO_THREADS));
+                }
+            }
+            return;
+        }
+        // The field is dimmed while Automatic Render Threads is on: a count it commits in the pass that turned the box
+        // on comes after the box's edit, and leaves the box on.
+        if key == "renderThreads" && self.threads_automatic() {
+            return;
+        }
         let value = match value {
             PrefValue::Bool(b) => json!(b),
             PrefValue::Int(i) => json!(i),
@@ -669,9 +776,15 @@ impl PreferencesModel for Live<'_> {
             _ => {
                 // The folder rows: typed, or picked with Browse….
                 let Some(sp) = spec(key) else { return false };
-                let changed = PathSetting::new(tl!(sp.label), key, &mut self.w.draft, PickRequest::folder(key)).show(ui).changed;
+                let hint = self.folder_hint(key);
+                let output = PathSetting::new(tl!(sp.label), key, &mut self.w.draft, PickRequest::folder(key)).placeholder(hint).show(ui);
+                let touched = output.changed || output.picked.is_some();
+                if touched {
+                    // OK saves the folder set in the window, even if Browse picks the folder the field already shows.
+                    self.w.touched.insert(key.to_string());
+                }
                 self.w.sync_strings();
-                changed
+                touched
             }
         }
     }
@@ -730,8 +843,9 @@ impl PreferencesDraft for Live<'_> {
             .to::<Map<String, Value>>()
             .unwrap_or_default()
             .into_iter()
-            .filter(|(k, _)| {
+            .filter(|(k, v)| {
                 self.w.edited(k)
+                    && (!FOLDER_ROWS.contains(&k.as_str()) || current.get(k) != Some(v))
                     && (k != "keyHoldDelay"
                         || self.w.explicitly_edited(k)
                         || current.get(k).and_then(Value::as_f64) == self.w.source.get::<Value>(k).as_ref().and_then(Value::as_f64))
@@ -831,6 +945,7 @@ impl PreferencesDraft for Live<'_> {
         self.w.opened = self.w.draft.clone();
         self.w.source = self.w.draft.clone();
         self.w.touched.clear();
+        self.w.render_threads_before_toggle = None;
         self.w.reset_units = None;
         self.w.sync_strings();
         Ok(())

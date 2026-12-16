@@ -630,7 +630,7 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
         fill_and_stroke(app, ui);
     }
     if group_on(app, "opacity") {
-        let transparency = has_first.then(|| crate::panels::current_transparency(app)).flatten();
+        let transparency = has_first.then(|| crate::panels::bar_transparency(app, ui.ctx())).flatten();
         let opacity = transparency.map_or(1.0, |t| t.0);
         opacity_field(app, ui, opacity, count > 0 && transparency.is_some());
     }

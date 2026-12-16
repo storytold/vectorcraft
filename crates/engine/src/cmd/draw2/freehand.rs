@@ -711,7 +711,7 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
             let drawn = old.extended(old_len, &pen, drawn_len - old_len);
             if connect.is_some() { drawn.extended(drawn_len, &other, other_len) } else { drawn }
         });
-        s.edit(label, |d, sel| {
+        let continue_path = |d: &mut Document, sel: &mut Selection| {
             let reverse = at_start && !sp.closed;
             // Resolve the key before removing the connected contour or resetting selection.
             let joined_key = sel.key_anchor.and_then(|(key, (sub, i))| {
@@ -779,7 +779,8 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
                 sel.remove(id);
             }
             Ok(())
-        })?;
+        };
+        s.edit_with_unselected_geometry(label, continue_path, |()| (!keep_selected).then_some(id))?;
         return Ok(json!({ "id": id.0 }));
     }
     if let Some(rd) = p.get("redraw").filter(|v| !v.is_null()) {
@@ -803,7 +804,7 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
             {
                 return Err(no_stroke(name));
             }
-            s.edit(label, |d, sel| {
+            let redraw = |d: &mut Document, sel: &mut Selection| {
                 *path_mut(d, id)?.subpaths.get_mut(si).ok_or_else(|| bad(C, "no such subpath"))? = sp;
                 if let Some(name) = brush_name {
                     set_brush(d, whole, name);
@@ -814,7 +815,8 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
                     sel.remove(whole);
                 }
                 Ok(())
-            })?;
+            };
+            s.edit_with_unselected_geometry(label, redraw, |()| (!keep_selected).then_some(whole))?;
             return Ok(json!({ "id": id.0 }));
         }
     }
@@ -1002,7 +1004,7 @@ pub(super) fn blob(s: &mut Session, p: &Value) -> Result<Value> {
         return insert_look(s, "Blob Brush", path_kind(region), ap, None, keep_selected);
     };
     let others: Vec<NodeId> = merge_ids.iter().map(|m| m.0).filter(|id| *id != keep).collect();
-    s.edit("Blob Brush", |d, sel| {
+    let grow = |d: &mut Document, sel: &mut Selection| {
         *path_mut(d, keep)? = merged;
         remove_each(d, &others)?;
         if keep_selected {
@@ -1011,7 +1013,8 @@ pub(super) fn blob(s: &mut Session, p: &Value) -> Result<Value> {
             sel.remove(keep);
         }
         Ok(())
-    })?;
+    };
+    s.edit_with_unselected_geometry("Blob Brush", grow, |()| (!keep_selected).then_some(keep))?;
     Ok(json!({ "id": keep.0 }))
 }
 

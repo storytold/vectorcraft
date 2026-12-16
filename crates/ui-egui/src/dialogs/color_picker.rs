@@ -89,7 +89,8 @@ impl Target {
     /// A gradient picker edits one appearance row by index: when the proxy no longer shows the node
     /// and row it opened on (the selection changed, or a row was removed or reordered so another
     /// row sits at its index), its preview and OK would land on an unrelated gradient. The same goes
-    /// for one opened on the default for new art when art comes behind the proxy.
+    /// for one opened on the default for new art when art comes behind the proxy, or when a text
+    /// range supplies a solid color or None while the object and row stay the same.
     fn paint_row_problem(&self, app: &VectorcraftApp) -> Option<&'static str> {
         let (stroke, owner, defaults_only) = match self {
             Self::GradientStop { stroke, owner, defaults_only, .. } => (*stroke, *owner, *defaults_only),
@@ -97,7 +98,11 @@ impl Target {
             _ => return None,
         };
         let current_owner = app.session.proxy_source_id(stroke);
-        (current_owner != owner || defaults_only != gradient_defaults_only(app, stroke, current_owner))
+        let character_color = app.session.proxy_text_selection().is_some() && {
+            let (fill, line) = crate::panels::current_paints(app);
+            !matches!(if stroke { line } else { fill }, Paint::Gradient(_))
+        };
+        (character_color || current_owner != owner || defaults_only != gradient_defaults_only(app, stroke, current_owner))
             .then(|| tl!("The gradient changed while the Color Picker was open. Reopen this dialog to continue."))
     }
 }

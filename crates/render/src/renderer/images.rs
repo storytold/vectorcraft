@@ -222,6 +222,7 @@ impl Renderer {
             })
         };
         if let Some(Shown { pm, level, at: (ax, ay) }) = shown {
+            crate::effects::stroke::note_raster_lobe_fallback(|| f.doc.image_blob(im).map(|blob| &blob.bytes));
             // The pixels drawn are `pm`, from (`ax`, `ay`) on the original averaging grid.
             let sx = im.width as f64 * level.pixel.0;
             let sy = im.height as f64 * level.pixel.1;
