@@ -681,10 +681,12 @@ fn glyphs_overlap(layout: &TextLayout, st: &StrokeLayer, width: f64) -> bool {
 type Shapes<'a> = (Rect, (Vec<kurbo::Line>, &'a BezPath), (Vec<kurbo::Line>, BezPath));
 
 /// Whether the filled outlines `p` and `q` (with their segments, flattened within `tolerance`)
-/// meet: their edges come together, or a contour of one lies inside the other.
+/// meet: their edges come together, or a contour of one lies inside the other. A stroke outline
+/// is itself approximated within `tolerance` before it is flattened, so with the other's
+/// flattening the edges may lie up to three tolerances nearer than their segments.
 fn meet((ps, p): (&[kurbo::Line], &BezPath), (qs, q): (&[kurbo::Line], &BezPath), tolerance: f64) -> bool {
     let inside = |p: &BezPath, q: &BezPath| q.elements().iter().any(|el| matches!(el, kurbo::PathEl::MoveTo(at) if p.winding(*at) != 0));
-    inside(p, q) || inside(q, p) || ps.iter().any(|x| qs.iter().any(|y| distance(x, y) <= 2.0 * tolerance))
+    inside(p, q) || inside(q, p) || ps.iter().any(|x| qs.iter().any(|y| distance(x, y) <= 3.0 * tolerance))
 }
 
 /// The outline `bp` flattened to segments within `tolerance`.
