@@ -748,7 +748,7 @@ fn hit_anchor(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, usize, us
 
 /// Compare the two branches at their first different child. Intertwine can lift a branch only
 /// inside a tier's area, so its paint order depends on the pointer position.
-fn above(cx: &ToolContext, p: Point, id: NodeId, other: NodeId) -> bool {
+pub(crate) fn above(cx: &ToolContext, p: Point, id: NodeId, other: NodeId) -> bool {
     let Some((a, b)) = cx.doc.index_path(id).zip(cx.doc.index_path(other)) else { return false };
     let Some(at) = a.iter().zip(&b).position(|(a, b)| a != b) else { return false };
     if at > 0

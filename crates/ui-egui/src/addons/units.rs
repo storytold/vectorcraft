@@ -145,8 +145,12 @@ pub(crate) fn from_selection(app: &mut VectorcraftApp, st: &mut Converter) -> Re
 /// Without a length it does nothing.
 pub(crate) fn apply(app: &mut VectorcraftApp, st: &Converter) -> Result<(), String> {
     let Some(pt) = st.points else { return Ok(()) };
-    let reference = app.selection_box().map_or_else(|| app.ui.transform_panel.reference_point, |b| transform::panel_reference(app, &b).index);
-    let params = json!({ st.side.key(): pt, "reference": reference, "proportional": app.session.prefs.constrain_proportions });
+    let proportional = app.session.prefs.constrain_proportions;
+    let params = match app.selection_page_box() {
+        Some(b) => transform::size_params(&transform::panel_reference(app, &b), st.side.key(), pt, proportional),
+        // `object.setBounds` reports that nothing is selected.
+        None => json!({ st.side.key(): pt }),
+    };
     let params = transform::with_pattern_switches(app, params);
     app.run("object.setBounds", params)?;
     Ok(())

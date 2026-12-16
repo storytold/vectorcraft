@@ -11,16 +11,26 @@ use vectorcraft_doc::NodeId;
 use super::{canvas, render_worker};
 
 /// What the active tool last heard of the pointer resting or moving over the canvas.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub(crate) enum ToolHover {
     /// The canvas does not have the pointer.
     #[default]
     None,
-    /// The canvas got the pointer back, or the view changed under it, since the tool's last hover: the tool gets one
-    /// once the view is still.
+    /// The canvas got the pointer back or the hover's view settings changed. The tool gets a new
+    /// hover once the view is still.
     Pending,
-    /// The tool got a hover in this view frame.
-    Picked(Option<vectorcraft_tools::ScreenFrame>),
+    /// The tool got a hover with these view settings.
+    Picked { screen: Option<vectorcraft_tools::ScreenFrame>, hide_templates: bool, anchor_labels: bool },
+}
+
+impl ToolHover {
+    pub(crate) fn picked(view: vectorcraft_engine::ViewInfo, anchor_path_labels: bool) -> Self {
+        Self::Picked {
+            screen: view.screen,
+            hide_templates: view.hide_templates,
+            anchor_labels: anchor_path_labels && view.smart_guides && !view.pixel_preview,
+        }
+    }
 }
 
 /// The outline of the object under the pointer in document units.
@@ -150,6 +160,8 @@ pub struct CanvasCache {
     /// [`VectorcraftApp::selection_box`] for (document uid, revision, Use Preview Bounds and
     /// Measure Type by Glyph Bounds), with the stroke trimming key for preview bounds.
     pub selection_box: Option<(SelectionBoxKey, Option<vectorcraft_doc::OrientedBox>)>,
+    /// The page-aligned panel readout, keyed as `selection_box` is.
+    pub selection_page_bounds: Option<(SelectionBoxKey, Option<vectorcraft_effects::preview::PageBoundsReadout>)>,
     /// [`VectorcraftApp::selection_bounds`] for (document uid, revision).
     pub selection_bounds: Option<((u64, u64), Option<craft_geom::Rect>)>,
     /// Selection descriptions and announcements, kept with each open document.

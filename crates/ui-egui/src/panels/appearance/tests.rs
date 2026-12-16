@@ -880,7 +880,7 @@ fn an_appearance_row_held_across_file_revert_is_not_dropped_on_the_footer() {
 
 /// A floating group at the narrowest panel width shows the "Stroke:" and "Fill:" links whole, as wide as a wide group
 /// shows them: the stroke weight beside them is a small field inside the panel, and the stroke and fill swatches still
-/// stand in one column.
+/// stand in one column, in points and in millimeters.
 #[test]
 fn the_narrowest_group_shows_the_stroke_and_fill_labels_whole() {
     use crate::panel_docking::APPEARANCE_MIN_WIDTH;
@@ -890,8 +890,10 @@ fn the_narrowest_group_shows_the_stroke_and_fill_labels_whole() {
         assert_eq!(rects.len(), 1, "one {name:?} at {width} pt: {rects:?}");
         rects[0]
     };
-    let links = |width: f32| {
-        let shown = floated(app_with_a_selected_rectangle(), "appearance", "en", Place::Floating(width), &["Stroke:", "Fill:"]);
+    let links = |width: f32, unit: &str| {
+        let mut app = app_with_a_selected_rectangle();
+        app.session.prefs.units_stroke = unit.into();
+        let shown = floated(app, "appearance", "en", Place::Floating(width), &["Stroke:", "Fill:"]);
         let [stroke, fill] = ["Stroke:", "Fill:"].map(|name| one(&shown, name, width).width());
         let [stroke_well, fill_well] = ["Stroke swatch", "Fill swatch"].map(|name| one(&shown, name, width).left());
         assert!((stroke_well - fill_well).abs() < 0.5, "the swatches stand at {stroke_well} and {fill_well} pt at {width} pt");
@@ -899,16 +901,151 @@ fn the_narrowest_group_shows_the_stroke_and_fill_labels_whole() {
         assert!(shown.body.contains_rect(weight), "the weight field {weight:?} stands inside the panel {:?} at {width} pt", shown.body);
         ([stroke, fill], format!("stroke swatch at {stroke_well} pt, weight {weight:?}"))
     };
-    let (wide, _) = links(400.0);
-    let (narrow, row) = links(APPEARANCE_MIN_WIDTH);
-    for (at, name) in ["Stroke:", "Fill:"].iter().enumerate() {
-        assert!(
-            narrow[at] >= wide[at] - 0.5,
-            "{name:?} is {} pt wide at {APPEARANCE_MIN_WIDTH} pt and {} pt at 400 pt ({row})",
-            narrow[at],
-            wide[at]
-        );
+    // Millimeters give the weight field its widest values ("352.7778 mm").
+    for unit in ["points", "millimeters"] {
+        let (wide, _) = links(400.0, unit);
+        let (narrow, row) = links(APPEARANCE_MIN_WIDTH, unit);
+        for (at, name) in ["Stroke:", "Fill:"].iter().enumerate() {
+            assert!(
+                narrow[at] >= wide[at] - 0.5,
+                "{name:?} is {} pt wide at {APPEARANCE_MIN_WIDTH} pt and {} pt at 400 pt in {unit} ({row})",
+                narrow[at],
+                wide[at]
+            );
+        }
     }
+}
+
+/// The stroke row's weight shows two decimals below 10 and one from 10 on, in the unit the field shows, and more where
+/// those would hide a 1 pt step or show a thin stroke as zero. Enter on the displayed value leaves the weight alone,
+/// a typed weight keeps all its digits, and Alt with Up Arrow still steps by a tenth.
+#[test]
+fn the_stroke_row_weight_drops_decimals_but_keeps_the_weight() {
+    use craft::ui::contract::Role;
+    let stroke_width = |app: &VectorcraftApp| node(app).appearance.stroke().unwrap().width;
+    let mut app = app_with_a_selected_rectangle();
+    app.session.prefs.units_stroke = "millimeters".into();
+    app.run("stroke.set", json!({"weight": 1.0})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.room(egui::vec2(crate::panel_docking::PANEL_MIN_WIDTH, 900.0)).frame();
+    assert_eq!(panel.value_role("Weight", Role::SPIN_BUTTON).as_deref(), Some("0.35 mm"), "1 pt reads to two decimals");
+
+    let before = node(&panel.app());
+    panel.click_role("Weight", Role::SPIN_BUTTON);
+    panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(Arc::ptr_eq(&before, &node(&panel.app())), "Enter on the shown 0.35 mm leaves the 1 pt weight as it is");
+
+    panel.type_into("Weight", "0.3528");
+    let typed = stroke_width(&panel.app());
+    assert!((typed - 0.3528 / 25.4 * 72.0).abs() < 1e-6, "a typed 0.3528 mm commits all its digits, not 0.35 mm: {typed} pt");
+
+    panel.type_into("Weight", "invalid");
+    assert_eq!(stroke_width(&panel.app()), typed, "invalid input preserves the precise weight");
+    panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+
+    // Meters are not a weight unit the field shows, so it shows points, to the decimals of points. In inches a 1 pt
+    // step from 720 pt still changes the shown value, and a hairline does not read as zero.
+    for (unit, pt, shown) in [
+        ("millimeters", 72.0, "25.4 mm"),
+        ("millimeters", 1000.0, "352.8 mm"),
+        ("inches", 0.0, "0 in"),
+        ("inches", 0.25, "0.003 in"),
+        ("inches", 0.02, "0.0003 in"),
+        ("inches", 720.0, "10 in"),
+        ("inches", 721.0, "10.01 in"),
+        ("meters", 120.4, "120.4 pt"),
+    ] {
+        panel.app().session.prefs.units_stroke = unit.into();
+        panel.app().run("stroke.set", json!({"weight": pt})).unwrap();
+        panel.frame();
+        assert_eq!(panel.value_role("Weight", Role::SPIN_BUTTON).as_deref(), Some(shown), "{pt} pt in {unit}");
+    }
+
+    panel.app().session.prefs.units_stroke = "points".into();
+    panel.app().run("stroke.set", json!({"weight": 120.25})).unwrap();
+    panel.click_part("Weight", NumberField::STEP_UP, egui::Modifiers::ALT);
+    let stepped = stroke_width(&panel.app());
+    assert!(stepped > 120.25 && stepped < 121.0, "Alt with Up Arrow steps 120.25 pt by a tenth, not a whole point: {stepped} pt");
+}
+
+#[test]
+fn fine_steps_in_inches_follow_the_tenth_point_grid() {
+    use craft::ui::contract::Role;
+
+    let mut app = app_with_a_selected_rectangle();
+    app.session.prefs.units_stroke = "inches".into();
+    app.run("stroke.set", json!({"weight": 720.0})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.room(egui::vec2(crate::panel_docking::PANEL_MIN_WIDTH, 900.0)).frame();
+    let width = |panel: &Panel| node(&panel.app()).appearance.stroke().unwrap().width;
+    assert_eq!(panel.value_role("Weight", Role::SPIN_BUTTON).as_deref(), Some("10 in"));
+
+    panel.click_part("Weight", NumberField::STEP_UP, egui::Modifiers::ALT);
+    let up = width(&panel);
+    assert!((up - 720.1).abs() < 1e-9, "Alt with the up arrow reaches the next tenth-point step: {up} pt");
+    assert_eq!(panel.value_role("Weight", Role::SPIN_BUTTON).as_deref(), Some("10 in"));
+
+    panel.click_part("Weight", NumberField::STEP_DOWN, egui::Modifiers::ALT);
+    let down = width(&panel);
+    assert!((down - 720.0).abs() < 1e-9, "Alt with the down arrow returns to the previous tenth-point step: {down} pt");
+
+    panel.app().run("stroke.set", json!({"weight": 1000.0})).unwrap();
+    panel.frame();
+    panel.click_part("Weight", NumberField::STEP_UP, egui::Modifiers::ALT);
+    assert_eq!(width(&panel), 1000.0, "a fine step cannot exceed the field's upper limit");
+}
+
+#[test]
+fn the_stroke_row_weight_skips_a_preset_with_the_same_display() {
+    use craft::ui::contract::Role;
+    use vectorcraft_doc::Unit;
+
+    let mut app = app_with_a_selected_rectangle();
+    app.session.prefs.units_stroke = "millimeters".into();
+    let original = Unit::Millimeters.to_pt(0.349);
+    app.run("stroke.set", json!({"weight": original})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.room(egui::vec2(crate::panel_docking::PANEL_MIN_WIDTH, 900.0)).frame();
+    assert_eq!(panel.value_role("Weight", Role::SPIN_BUTTON).as_deref(), Some("0.35 mm"));
+
+    panel.click_part("Weight", NumberField::STEP_UP, egui::Modifiers::NONE);
+    let stepped = node(&panel.app()).appearance.stroke().unwrap().width;
+    assert!((Unit::Millimeters.from_pt(stepped) - 0.5).abs() < 1e-9, "Up reaches the next visible preset: {stepped} pt");
+    assert_eq!(panel.value_role("Weight", Role::SPIN_BUTTON).as_deref(), Some("0.5 mm"));
+
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(node(&panel.app()).appearance.stroke().unwrap().width, original);
+}
+
+#[test]
+fn scrubbing_the_stroke_row_weight_preserves_its_fraction() {
+    use craft::ui::contract::Role;
+    use craft::ui::runtime::env::{ScrubDrags, with_env};
+
+    let mut app = app_with_a_selected_rectangle();
+    app.session.prefs.units_stroke = "points".into();
+    app.run("stroke.set", json!({"weight": 120.24})).unwrap();
+    let undo = app.session.active().unwrap().history.undo.len();
+    let mut panel = Panel::new(app, |app, ui| {
+        with_env(
+            ui,
+            |env| {
+                env.values.set(ScrubDrags::FieldAndLabel);
+            },
+            |ui| show(app, ui),
+        );
+    });
+    panel.room(egui::vec2(crate::panel_docking::PANEL_MIN_WIDTH, 900.0)).frame();
+    assert_eq!(panel.value_role("Weight", Role::SPIN_BUTTON).as_deref(), Some("120.2 pt"));
+
+    panel.drag_hold_role("Weight", Role::SPIN_BUTTON, egui::vec2(20.0, 0.0));
+    panel.release();
+    let scrubbed = node(&panel.app()).appearance.stroke().unwrap().width;
+    assert!((scrubbed - 140.24).abs() < 1e-9, "scrubbing by 20 points keeps the fractional weight: {scrubbed} pt");
+    assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo + 1);
+
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(node(&panel.app()).appearance.stroke().unwrap().width, 120.24);
 }
 
 /// The panel's subject is the `Arc` the document holds for the selected object, a targeted group
