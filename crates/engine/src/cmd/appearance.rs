@@ -36,8 +36,8 @@ use super::opacitymask::percent;
 use super::paint::paint_from;
 use super::{AppearanceAttrs, EyedropperAttrs, FillAttrs, StrokeAttrs};
 use super::{
-    CommandSpec, NodeId, Result, Session, bad, check_numbers, check_switches, cmd, has_doc, has_selection, ids_param, index, leaf_targets,
-    object_param, ok, paint_targets, switch_or, targets, u64_req,
+    CommandSpec, NodeId, Result, Session, bad, check_numbers, check_switches, cmd, has_doc, ids_param, index, leaf_targets, object_param, ok,
+    paint_targets, switch_or, targets, u64_req,
 };
 use crate::EngineError;
 
@@ -139,8 +139,11 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Appearance Item",
             [],
             None,
-            "{index: paint-order item index in the first selected object's stack (with type paths selected, its type path's stack) | null} make that fill/stroke row the target of the paint.setFill/setStroke, stroke.set/setAdvanced, paint.editGradient/setGradientGeom and transparency.set calls that omit `item`, and effect.* calls only for ordinary object selections (effect edits on selected type paths are unsupported); a fill row brings the Fill proxy forward, a stroke row the Stroke proxy. null or any selection change clears it. A row set or cleared outside a drag's preview stays set or cleared when the preview is replaced or canceled → {index}",
-            has_selection,
+            "{index: paint-order item index in the Layers target's stack or the first selected object's stack (with type paths selected, its type path's stack) | null} make that fill/stroke row the target of the paint.setFill/setStroke, stroke.set/setAdvanced, paint.editGradient/setGradientGeom and transparency.set calls that omit `item`, and effect.* calls only for ordinary object selections (effect edits on selected type paths are unsupported); a fill row brings the Fill proxy forward, a stroke row the Stroke proxy. null or any selection change clears it. A row set or cleared outside a drag's preview stays set or cleared when the preview is replaced or canceled → {index}",
+            |s| {
+                let st = s.active().ok_or("no document open")?;
+                if st.selection.subjects().is_empty() { Err("nothing selected".into()) } else { Ok(()) }
+            },
             set_active_item
         ),
         cmd!(
@@ -1036,7 +1039,7 @@ pub(crate) fn index_param(p: &Value, key: &str, cmd: &str) -> Result<usize> {
     u64_req(p, key, cmd).map(index)
 }
 
-/// Select a fill or stroke row of the first selected object or type path, refusing a missing row.
+/// Select a fill or stroke row of the Layers target, first selected object, or type path.
 fn set_active_item(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "appearance.setActiveItem";
     let index = match p.get("index") {

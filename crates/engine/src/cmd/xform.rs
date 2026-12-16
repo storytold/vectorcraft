@@ -31,7 +31,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Sample Color",
             [],
             None,
-            "{color (#rrggbbaa and #rgba are refused), stroke?: bool (default: whichever proxy is active), ids?, defaultsOnly?: bool, stop?: index, clearStroke?: bool} sample a color into the active fill/stroke (and the selection; `ids: []` changes only the paint default, and so does a sample without ids while the Live Paint Bucket, or for a fill the Shape Builder, is the active tool or with `defaultsOnly: true` (refused with ids), `stop` included); `clearStroke: true` requires `stroke: false`, `ids: []` and no `stop`, and clears the default stroke after sampling an image into the fill; with `stop`, recolor that stop of the gradient behind the proxy instead (paint.editGradient); with `stop` and objects in `ids`, whatever tool is active, the stops come from the topmost fill (or stroke) of the first object that paint.editGradient edits for those ids (a compound path for its member); in a CMYK document an RGB color is stored as CMYK through the color settings, as paint.setFill stores it",
+            "{color (#rrggbbaa and #rgba are refused), stroke?: bool (default: whichever proxy is active), ids?, defaultsOnly?: bool, stop?: index, clearStroke?: bool} sample a color into the chosen fill or stroke for new art and the targeted objects. `ids: []` and `defaultsOnly: true` change only the paint default. `defaultsOnly: true` cannot be combined with `ids`. Without `ids`, a sample also changes only the default while the Live Paint Bucket is active, or for a fill while Shape Builder is active. `clearStroke: true` requires `stroke: false`, `ids: []` and no `stop`, and clears the default stroke after sampling an image into the fill. With `stop`, recolor that stop of the source gradient (paint.editGradient). The source with `ids: []` or `defaultsOnly: true` is the default paint. With objects in `ids`, the source is the topmost fill or stroke of the first object that paint.editGradient edits for those ids (a compound path for its member), whatever tool is active. A nonempty list must resolve to at least one paintable object. Without `ids` or `defaultsOnly: true`, the source is the paint behind the proxy. In a CMYK document an RGB color is stored as CMYK through the color settings, as paint.setFill stores it",
             has_doc,
             sample_color
         ),
@@ -679,17 +679,24 @@ fn eyedropper_options(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!(s.prefs.eyedropper))
 }
 
+pub(super) fn sample_has_empty_ids(p: &Value) -> bool {
+    p.get("ids").and_then(Value::as_array).is_some_and(Vec::is_empty)
+}
+
 fn sample_color(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "paint.sampleColor";
     let stroke = super::switch_or(p, "stroke", !s.fill_active, C)?;
     let clear_stroke = super::switch_or(p, "clearStroke", false, C)?;
-    if clear_stroke && (stroke || p.get("stroke") != Some(&Value::Bool(false)) || p.get("ids") != Some(&json!([])) || p.get("stop").is_some()) {
+    let ids = p.get("ids");
+    let empty_ids = sample_has_empty_ids(p);
+    if clear_stroke && (stroke || p.get("stroke") != Some(&Value::Bool(false)) || !empty_ids || p.get("stop").is_some()) {
         return Err(bad(C, "`clearStroke` requires `stroke: false`, `ids: []` and no `stop`"));
     }
     let only = super::switch_or(p, "defaultsOnly", false, C)?;
-    if only && p.get("ids").is_some_and(|v| !v.is_null()) {
-        return Err(bad(C, "`defaultsOnly` cannot be combined with `ids`, `id` or `item`"));
+    if only && ids.is_some_and(|v| !v.is_null()) {
+        return Err(bad(C, "`defaultsOnly` cannot be combined with `ids`"));
     }
+    let defaults = only || empty_ids;
     let c = p.get("color").ok_or_else(|| bad(C, "missing color"))?;
     let (id, mut q) = match p.get("stop") {
         None | Some(Value::Null) => (if stroke { "paint.setStroke" } else { "paint.setFill" }, json!({ "color": c })),
@@ -697,11 +704,13 @@ fn sample_color(s: &mut Session, p: &Value) -> Result<Value> {
             let i = v.as_u64().map(index).ok_or_else(|| bad(C, "`stop` must be a stop index"))?;
             let color = super::paint::new_color(s, p, color_value(c).ok_or_else(|| bad(C, format!("bad color {c}")))?);
             let (paint, source) = match given_stop_paint(s, p, stroke)? {
-                Some(paint) => (paint, "the paint of the first object in `ids`"),
+                Some(paint) => (paint, "the paint of the first object targeted by `ids`"),
+                None if defaults => {
+                    let paint = if stroke { &s.paint.stroke } else { &s.paint.fill };
+                    (paint.clone(), "the default paint")
+                }
                 None => {
-                    // The default's gradient with `defaultsOnly`, as the proxies show it while the Live
-                    // Paint Bucket paints.
-                    let (fill, stroke_paint) = if only { (s.paint.fill.clone(), s.paint.stroke.clone()) } else { s.proxy_paints() };
+                    let (fill, stroke_paint) = s.proxy_paints();
                     (if stroke { stroke_paint } else { fill }, "the paint behind the proxy")
                 }
             };
@@ -714,10 +723,12 @@ fn sample_color(s: &mut Session, p: &Value) -> Result<Value> {
             ("paint.editGradient", json!({ "stops": vectorcraft_tools::params::stops_json(&stops), "stroke": stroke }))
         }
     };
-    if let Some(ids) = p.get("ids") {
+    // Both default-only forms use the paint command's path that preserves the default
+    // against selection inheritance.
+    if let Some(ids) = ids.filter(|_| !empty_ids) {
         q["ids"] = ids.clone();
     }
-    let q = super::paint::with_defaults_only(q, only);
+    let q = super::paint::with_defaults_only(q, defaults);
     let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.into()))?;
     let result = super::run_checked(s, spec, &q)?;
     if clear_stroke {
@@ -726,21 +737,19 @@ fn sample_color(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(result)
 }
 
-/// The paint whose gradient `paint.sampleColor` recolors a stop of when `p` gives `stop` and
-/// objects in `ids`: the fill (or stroke, `stroke`) of the first object `paint.editGradient` edits
-/// for those ids (a compound path for its member, a group's painted objects, not the art of a graph
-/// design in a series). None without `stop` or without objects in `ids`: the gradient behind the
-/// proxy is used.
+/// The topmost paint of the chosen kind on the first object that `paint.editGradient` targets
+/// for the given `ids`. For type without a row of that kind, read the first run's paint.
+/// Returns `None` without named IDs and an error if a nonempty list yields no paintable object.
 fn given_stop_paint(s: &Session, p: &Value, stroke: bool) -> Result<Option<Paint>> {
     const C: &str = "paint.sampleColor";
-    if p.get("stop").is_none_or(Value::is_null) || p.get("ids").and_then(Value::as_array).is_none_or(Vec::is_empty) {
+    if p.get("ids").and_then(Value::as_array).is_none_or(Vec::is_empty) {
         return Ok(None);
     }
     let q = json!({ "ids": p.get("ids"), "stroke": stroke });
     let item = super::appearance::item_target(s, &q, C)?.of_kind(s, !stroke);
     let ids = super::appearance::drop_design_art_rows(s, item.targets_for(s, &q, !stroke)?, item, !stroke, C)?;
     let d = &s.doc()?.doc;
-    let Some(n) = ids.first().and_then(|id| d.node(*id)) else { return Ok(None) };
+    let n = ids.first().and_then(|id| d.node(*id)).ok_or_else(|| bad(C, "no paintable objects in `ids`"))?;
     Ok(Some(super::paint::proxy_paint(n, stroke, None)))
 }
 
