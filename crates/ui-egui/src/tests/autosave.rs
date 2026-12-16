@@ -148,3 +148,68 @@ fn an_automatic_save_never_brings_its_document_to_the_front() {
     assert_ne!(after, before, "the file is written once its document is in front again");
     assert!(!dirty(&app), "the document has no unsaved changes once saved");
 }
+
+/// Document `a.vectorcraft`'s automatic save compares its file while a new document comes to the
+/// front, so the save is held → the folder, the file's path, its bytes before and the app.
+fn held_behind(tag: &str) -> (std::path::PathBuf, String, Vec<u8>, VectorcraftApp) {
+    let d = dir(tag);
+    let (path, mut app) = saved_then_changed(&d, "a.vectorcraft");
+    put_back(&path, &std::fs::read(&path).unwrap());
+    let before = std::fs::read(&path).unwrap();
+    app.session.prefs.save_to_file_automatically = true;
+    app.session.prefs.save_to_file_interval = 1;
+    app.saves.hold_answers = true;
+    app.saves.held_from_thread = true;
+    autosave::frame(&mut app, 0.0);
+    autosave::frame(&mut app, 60.0);
+    app.run("file.new", json!({"width": 50, "height": 50})).unwrap();
+    io::save::wait_for_answers(&mut app);
+    (d, path, before, app)
+}
+
+#[test]
+fn a_held_automatic_save_leaves_other_documents_saving() {
+    let (d, path, before, mut app) = held_behind("per-document");
+    let a = app.session.documents()[0].uid;
+    let ctx = app.ui_ctx.clone().expect("a window context");
+    io::save::pump(&mut app, &ctx);
+    // The document in front gets a file of its own and changes again.
+    let other = d.join("b.vectorcraft").to_string_lossy().to_string();
+    rect(&mut app);
+    app.run("file.saveAs", json!({"path": other, "options": {}})).unwrap();
+    background::wait_all(&mut app);
+    let _ = io::save::wait_for_contents(&app);
+    rect(&mut app);
+    let other_before = std::fs::read(&other).unwrap();
+    autosave::frame(&mut app, 120.0);
+    io::save::wait_for_answers(&mut app);
+    io::save::pump(&mut app, &ctx);
+    background::wait_all(&mut app);
+    let other_after = std::fs::read(&other).unwrap();
+    let a_waits = (io::save::checking(&app, a), std::fs::read(&path).unwrap() == before);
+    let _ = std::fs::remove_dir_all(d);
+    assert_ne!(other_after, other_before, "the document in front is saved while the other one's save waits");
+    assert!(!dirty(&app), "the document in front has no unsaved changes once saved");
+    assert_eq!(a_waits, (true, true), "the first document's save still waits, its file not written");
+}
+
+#[test]
+fn close_asking_cancels_a_held_automatic_save() {
+    let (d, path, before, mut app) = held_behind("close");
+    let a = app.session.documents()[0].uid;
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    // Close asks about the document: the automatic save gives way to the answer.
+    crate::unsaved::saving_for_test(&mut app, a);
+    let ctx = app.ui_ctx.clone().expect("a window context");
+    io::save::pump(&mut app, &ctx);
+    autosave::frame(&mut app, 61.0);
+    let cancelled = !io::save::checking(&app, a);
+    app.closing = None;
+    io::save::pump(&mut app, &ctx);
+    background::wait_all(&mut app);
+    let unwritten = std::fs::read(&path).unwrap() == before;
+    let _ = std::fs::remove_dir_all(d);
+    assert!(cancelled, "the automatic save is cancelled while Close asks");
+    assert!(unwritten, "the file is not written");
+    assert!(dirty(&app), "the document keeps its unsaved changes for the answer");
+}

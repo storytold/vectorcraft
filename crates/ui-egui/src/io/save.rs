@@ -382,11 +382,13 @@ pub(crate) fn checks_pending(app: &VectorcraftApp) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 fn held(app: &VectorcraftApp, uid: u64) -> bool {
     // An automatic save never brings its document to the front: it waits until the user does. Nor
-    // does it become a step of an action recording, cut into an undo group or a plug-in run started
-    // while its file was compared.
-    if crate::autosave::started(app) == Some(uid)
+    // does it become a step of an action recording, cut into an undo group or a plug-in run, or
+    // write while Close or Quit or another dialog asks something, started while its file was compared.
+    if crate::autosave::started(app, uid)
         && (app.session.active().map(|d| d.uid) != Some(uid)
             || app.ui.recording.is_some()
+            || app.closing.is_some()
+            || app.dialog_has_keys()
             || crate::plugin_runs::any_running(app)
             || app.session.documents().iter().any(|d| d.uid == uid && d.undo_group.is_some()))
     {
@@ -403,6 +405,22 @@ fn held(app: &VectorcraftApp, uid: u64) -> bool {
             || app.canvas.grab.is_some()
             || app.session.script_running())
 }
+
+/// Cancels document `uid`'s save whose file is still compared, as a Save As finished meanwhile
+/// does ([`advance`]): nothing is written or asked.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn cancel_unasked(app: &mut VectorcraftApp, uid: u64) {
+    if !app.saves.drop_check(uid) {
+        return;
+    }
+    if let Some(step) = app.saves.flows.get_mut(&uid).and_then(|f| f.cancel(app.host.files())) {
+        let _ = run_step(app, uid, step);
+    }
+}
+
+/// The web has no file comparisons.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn cancel_unasked(_: &mut VectorcraftApp, _: u64) {}
 
 /// Whether document `uid`'s save waits for the comparison of its file.
 #[cfg(not(target_arch = "wasm32"))]

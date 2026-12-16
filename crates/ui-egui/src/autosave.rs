@@ -14,7 +14,8 @@
 //! another app changed since VectorCraft read or wrote it. A location that refuses the write is
 //! reported as any failed save is, without File → Save's Save As offer. While the file of a save
 //! started here is compared, choosing another document holds the save until its own document is in
-//! front again, so an automatic save never changes the document in front. Data Recovery's copies are made as
+//! front again, so an automatic save never changes the document in front; meanwhile other
+//! documents are still saved automatically, and a Close or Quit that asks cancels it. Data Recovery's copies are made as
 //! before, whatever this preference says. The web version saves by downloading, so it makes no
 //! automatic saves.
 
@@ -26,14 +27,15 @@ use crate::io;
 pub struct Timer {
     /// When the interval last started (app time, s).
     last: Option<f64>,
-    /// The document (uid) whose save this timer started and whose file is still being compared.
-    started: Option<u64>,
+    /// The documents (uids) whose save this timer started and whose files are still being compared.
+    started: Vec<u64>,
 }
 
-/// The document (uid) whose automatic save waits for the comparison of its file: the save flow
-/// holds it while another document is in front ([`io::save`]).
-pub(crate) fn started(app: &VectorcraftApp) -> Option<u64> {
-    app.autosave.started.filter(|uid| io::save::checking(app, *uid))
+/// Whether document `uid`'s automatic save waits for the comparison of its file: the save flow
+/// holds it while another document is in front ([`io::save`]). Each document's save is held on
+/// its own, so another document's automatic save can go on meanwhile.
+pub(crate) fn started(app: &VectorcraftApp, uid: u64) -> bool {
+    app.autosave.started.contains(&uid) && io::save::checking(app, uid)
 }
 
 /// The native format's id ([`vectorcraft_engine::cmd::fileio`]): the only one saved automatically,
@@ -47,7 +49,19 @@ const RETRY: f64 = 1.0;
 /// passed and it can be saved without asking → in how many seconds the timer wants the next frame
 /// (none while the preference is off).
 pub fn frame(app: &mut VectorcraftApp, now: f64) -> Option<f64> {
-    app.autosave.started = started(app);
+    let pending = std::mem::take(&mut app.autosave.started);
+    for uid in pending {
+        if !io::save::checking(app, uid) {
+            continue;
+        }
+        if app.closing.is_some() {
+            // Close or Quit asks whether to save: the answer is the user's, so the automatic save
+            // gives way, and a Save answer starts a save of its own.
+            io::save::cancel_unasked(app, uid);
+        } else {
+            app.autosave.started.push(uid);
+        }
+    }
     if !app.session.prefs.save_to_file_automatically || io::save::is_web(app) {
         app.autosave.last = None;
         return None;
@@ -81,8 +95,6 @@ fn busy(app: &VectorcraftApp) -> bool {
         || app.session.plugin_calls_open()
         || crate::plugin_runs::any_running(app)
         || app.dialog_has_keys()
-        // An earlier automatic save still compares its file: a new one would drop its hold.
-        || started(app).is_some()
         || app.session.active().is_some_and(|st| {
             st.interaction.as_ref().is_some_and(|it| it.label != "Typing")
                 || st.undo_group.is_some()
@@ -106,7 +118,9 @@ pub(crate) fn save_front(app: &mut VectorcraftApp) -> bool {
     let (uid, title) = app.session.active().map(|st| (st.uid, st.title())).unwrap_or_default();
     match io::save::save_in_place_unasked(app) {
         Ok(_) => {
-            app.autosave.started = io::save::checking(app, uid).then_some(uid);
+            if io::save::checking(app, uid) {
+                app.autosave.started.push(uid);
+            }
             true
         }
         Err(e) => {
