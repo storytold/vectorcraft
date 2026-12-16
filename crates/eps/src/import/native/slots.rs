@@ -55,12 +55,27 @@ pub(super) const MAX_PAIRS: usize = 4_000_000;
 /// object's words, which [`MAX_PAIRS`] limits).
 pub(super) const MAX_PLACE_PAIRS: usize = 4 * MAX_PAIRS;
 
-/// Most [`ai::art_weight`] (objects and their points) copied into opacity masks of the page's parts
-/// of masked type in one import, where a text object's mask is copied onto each of its parts without
-/// one of their own ([`mask_plain_parts`]): as much as the editing data may hold
-/// ([`ai::MAX_EDITING_OBJECTS`], which a multi-layer mask's copies count toward too). Past it the
-/// layers aren't used, as past the import's other limits.
+/// Most [`ai::art_weight`] (objects, and the points of their paths, which each copy holds anew)
+/// copied into opacity masks of the page's parts of masked type in one import, where a text object's
+/// mask is copied onto each of its parts without one of their own ([`mask_plain_parts`]). It is the
+/// limit the reader charges a multi-layer mask's copies against, by the same measure
+/// ([`ai::MAX_EDITING_OBJECTS`]). Past it the layers aren't used, as past the import's other limits.
 const MAX_MASK_COPIES: usize = ai::MAX_EDITING_OBJECTS;
+
+#[cfg(test)]
+std::thread_local! {
+    /// [`MAX_MASK_COPIES`]'s stand-in in a test ([`with_mask_copies`]).
+    static TEST_MASK_COPIES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// `f` run with at most `budget` copied into the slots' masks in place of [`MAX_MASK_COPIES`].
+#[cfg(test)]
+pub(crate) fn with_mask_copies<T>(budget: usize, f: impl FnOnce() -> T) -> T {
+    TEST_MASK_COPIES.with(|b| b.set(Some(budget)));
+    let out = f();
+    TEST_MASK_COPIES.with(|b| b.set(None));
+    out
+}
 
 /// `names` for a note: the first few, and how many more.
 pub(super) fn few(names: BTreeSet<String>) -> String {
@@ -338,6 +353,9 @@ pub(super) fn fill_slots(
     round: &mut Vec<(f32, BlendMode)>,
     filled: &mut std::collections::HashMap<NodeId, Filled>,
 ) -> Result<(), String> {
+    #[cfg(test)]
+    let mut budget = TEST_MASK_COPIES.with(std::cell::Cell::get).unwrap_or(MAX_MASK_COPIES);
+    #[cfg(not(test))]
     let mut budget = MAX_MASK_COPIES;
     fill_within(doc, nodes, content, names, empty, made, round, filled, &mut budget)
 }
@@ -923,6 +941,47 @@ mod tests {
         let mut second = parts(&mut doc);
         assert!(mask_plain_parts(&mut doc, &mut second, Some(&mask), &mut budget).is_err());
         assert!(matches!(second.as_slice(), [_, _, b] if b.extras().mask.is_none()));
+    }
+
+    /// The slots in a group count toward the same budget for their masks' copies as those beside
+    /// it: past it, filling them is an error.
+    #[test]
+    fn slots_in_a_group_share_the_budget_for_mask_copies() {
+        let mut doc = Document::new(100.0, 100.0);
+        let art = Node::path(doc.alloc_id(), vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 60.0)), Default::default());
+        let mask = vectorcraft_doc::OpacityMask::new(art, true);
+        let weight = ai::art_weight(&mask.art);
+        // Each slot's page parts: one with a mask of its own and two plain ones, which take one copy.
+        let parts = |doc: &mut Document| -> Content {
+            let parts = [10.0, 40.0, 70.0].into_iter().enumerate().map(|(i, x)| {
+                let t = vectorcraft_doc::TextObject::point(Point::new(x, 50.0), "SCHOOL", Default::default());
+                let mut n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+                if i == 0 {
+                    n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(Node::group(doc.alloc_id(), vec![]), false)));
+                }
+                Arc::new(n)
+            });
+            Content::Page(parts.collect())
+        };
+        let slot = |doc: &mut Document| {
+            let mut slot = Node::group(doc.alloc_id(), vec![]);
+            slot.name = Some("\u{0}text0:0".into());
+            slot.extras_mut().mask = Some(Box::new(mask.clone()));
+            Arc::new(slot)
+        };
+        // A slot, and a group with another beside it.
+        let fill = |doc: &mut Document, budget: usize| {
+            let inner = slot(doc);
+            let mut nodes = vec![slot(doc), Arc::new(Node::group(doc.alloc_id(), vec![inner]))];
+            let mut content = vec![parts(doc), parts(doc)].into_iter();
+            let (mut empty, mut made, mut filled) = (0, vec![], std::collections::HashMap::new());
+            with_mask_copies(budget, || {
+                fill_slots(doc, &mut nodes, &mut content, &Default::default(), &mut empty, &mut made, &mut vec![], &mut filled)
+            })
+        };
+        assert_eq!(fill(&mut doc, 2 * weight), Ok(()));
+        let past = fill(&mut doc, 2 * weight - 1);
+        assert!(matches!(&past, Err(e) if e.contains("opacity masks")), "{past:?}");
     }
 
     /// A slot filled with the page's type in a group and a stroke beside it became both of them, and

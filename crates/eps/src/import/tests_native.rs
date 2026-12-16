@@ -5669,13 +5669,10 @@ fn a_hidden_text_object_that_cant_be_made_takes_the_pages_hidden_type() {
     }
 }
 
-/// A text object with an opacity mask whose type the text document can't make takes the page's
-/// parts of it, and each part is masked once, as drawn: a part the page draws with a mask of its
-/// own keeps that one (the text object's on it too would mask it twice), and a plain part beside it
-/// takes the text object's (each with mask art of its own ids). The mask is a 50% grey over the
-/// page, so a part masked once shows at about half its ink and one masked twice at about a quarter.
-#[test]
-fn a_masked_text_object_masks_each_of_its_page_parts_once() {
+/// A text object with the grey opacity mask over the page whose type the text document can't make
+/// (the file's editing data), and a page that draws its type as three parts, the first with the same
+/// grey mask of its own.
+fn masked_text_object_and_page() -> (String, Document) {
     let doc = last_frame_unread(&text_document(&[("Hi\rthere\rnow\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]));
     let grey = "%_/ArtDictionary :\n%_/Mask :\n%_X=\n%_0.5 g\n%_-10 -10 m\n%_-10 110 L\n%_110 110 L\n%_110 -10 L\n%_f\n%_X+\n\
                 %_(Art) ,\n%_1 /Bool (Clipping) ,\n%_; (AI9_Mask) ,\n%_;\n";
@@ -5698,6 +5695,17 @@ fn a_masked_text_object_masks_each_of_its_page_parts_once() {
         }
         page.insert(Some(first), i, n).unwrap();
     }
+    (art, page)
+}
+
+/// A text object with an opacity mask whose type the text document can't make takes the page's
+/// parts of it, and each part is masked once, as drawn: a part the page draws with a mask of its
+/// own keeps that one (the text object's on it too would mask it twice), and a plain part beside it
+/// takes the text object's (each with mask art of its own ids). The mask is a 50% grey over the
+/// page, so a part masked once shows at about half its ink and one masked twice at about a quarter.
+#[test]
+fn a_masked_text_object_masks_each_of_its_page_parts_once() {
+    let (art, page) = masked_text_object_and_page();
     let (d, w, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0);
     assert!(read, "{w:?}");
     let mut parts = vec![];
@@ -5728,6 +5736,16 @@ fn a_masked_text_object_masks_each_of_its_page_parts_once() {
         let share = ink(&d, r) / ink(&plain, r).max(1.0);
         assert!((0.35..0.7).contains(&share), "{s}: {share} of its ink");
     }
+}
+
+/// Past the budget for copies of text objects' masks, the layers aren't used: the file comes in as
+/// its PDF part, with the note that says why.
+#[test]
+fn masked_type_past_the_budget_for_mask_copies_comes_from_the_pdf_part() {
+    let (art, page) = masked_text_object_and_page();
+    let (_, w, read) = super::native::with_mask_copies(0, || crate::layered_ai(&private(&art), page, vec![], false, false, 1.0));
+    assert!(!read, "{w:?}");
+    assert!(w.iter().any(|n| n.contains("layers weren't read") && n.contains("opacity masks") && crate::is_loss(n)), "{w:?}");
 }
 
 /// A small label the page draws where no text object of the layers has type differs too little to
