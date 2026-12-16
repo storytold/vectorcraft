@@ -6,14 +6,15 @@ use std::hash::Hash;
 
 use craft_geom::PathData;
 use craft_geom::bez::{has_length, subpaths, tangent};
-use craft_geom::kurbo::{self, Affine, BezPath, ParamCurve, ParamCurveArclen, ParamCurveExtrema, PathSeg, Point, Rect, Vec2};
+use craft_geom::kurbo::{self, Affine, BezPath, ParamCurve, ParamCurveArclen, ParamCurveExtrema, ParamCurveNearest, PathSeg, Point, Rect, Vec2};
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientSpread, Paint};
+use vectorcraft_cut::{Language, MM_PER_PT};
 use vectorcraft_doc::{
     AppearanceItem, Dash, Document, LineCap, LineJoin, Node, NodeKind, StrokeAlign, StrokeGradientMode, StrokeLayer, WidthProfile,
 };
 use vectorcraft_render::effects::{
     draws_effects,
-    stroke::{is_plain, line_outline, round_cap_support},
+    stroke::{OUTLINE_TOL as EXPORT_OUTLINE_TOL, is_plain, line_outline, round_cap_support},
 };
 
 use super::DEFAULT_CUT_STROKE_WIDTH;
@@ -47,6 +48,9 @@ const CAPS_CLOSE: &str = "the stroke caps can close a painted bridge";
 const CAP_TOUCHES_BODY: &str = "a stroke cap touches the neighboring stroke across a bridge";
 const STROKE_COVERS_GAP: &str = "a retained stroke covers the center of a painted bridge";
 const CUT_TOO_SHORT: &str = "a cut between bridges is too short for SVG export to keep";
+const BRIDGE_BELOW_HPGL_STEP: &str = "a bridge needs more than one HP-GL step (0.025 mm) of separation on at least one axis";
+const CUT_WITHOUT_PAINT: &str = "cannot verify paint on every retained cut";
+pub(super) const TOO_MANY_CUT_ANCHORS: &str = "the repeated bridges would create too many cut anchors (limit 1,000,000)";
 const BRIDGE_LIMIT: &str = "use between 1 and 512 bridges per contour";
 
 pub(super) struct StrokeEnd<'a> {
@@ -303,7 +307,7 @@ pub(super) fn verify_cut_paint(open: &PathData, ends: &[StrokeEnd<'_>], placemen
     for place in placements {
         for span in &unpainted {
             if !paints(&fixed, span, place)? {
-                return Err("cannot verify paint on every retained cut");
+                return Err(CUT_WITHOUT_PAINT);
             }
         }
     }
@@ -496,14 +500,13 @@ fn stroke_end<'a>(stroke: &StrokeLayer, center_gradient: Option<&'a GradientPain
 
 impl StrokeEnd<'_> {
     /// The cap where `segment` ends a span, or where it starts one.
-    fn cap(&self, segment: &PathSeg, at_start: bool) -> Cap {
+    fn cap(&self, segment: &PathSeg, at_start: bool, turn: f64) -> Cap {
         // In the cap frame the tangent points away from the span. Reversing it at a start
         // also reverses the normal, so the right width comes first there.
-        let (outward, first, last) =
-            if at_start { (-tangent(segment, 0.0), self.right, self.left) } else { (tangent(segment, 1.0), self.left, self.right) };
+        let direction = endpoint_tangent(*segment, at_start);
+        let (outward, first, last) = if at_start { (-direction, self.right, self.left) } else { (direction, self.left, self.right) };
         // A square cap's half-diagonal bounds the reach of all supported cap styles.
         let radius = first.max(last).hypot(first.midpoint(last));
-        let turn = rounding_turn(handle_vector(segment, at_start));
         Cap { style: self.cap, outward, side: Vec2::new(outward.y, -outward.x), first, last, radius, rounding: SVG_EDGE_TOLERANCE + radius * turn }
     }
 
@@ -520,7 +523,7 @@ impl StrokeEnd<'_> {
     }
 
     fn join_coverage(&self, prev: PathSeg, next: PathSeg, limit: f64) -> Option<JoinCoverage> {
-        let dot = tangent(&prev, 1.0).dot(tangent(&next, 0.0));
+        let dot = endpoint_tangent(prev, false).dot(endpoint_tangent(next, true));
         let ratio = (2.0 / (1.0 + dot).max(1e-6)).sqrt();
         let slope = (ratio * ratio - 1.0).max(0.0).sqrt();
         if slope <= ACCURACY {
@@ -552,7 +555,7 @@ impl StrokeEnd<'_> {
         path.push(tail.as_path_el());
         path.push(next.subsegment(0.0..end).as_path_el());
         let style = self.body_style(join, miter_limit, SVG_EDGE_TOLERANCE + widening);
-        Some(JoinCoverage::Outline(line_outline(&path, &style, style.width, OUTLINE_TOL)))
+        Some(JoinCoverage::Outline { outline: line_outline(&path, &style, style.width, OUTLINE_TOL), clearance: 0.0 })
     }
 
     fn rounded_join(&self, prev: PathSeg, next: PathSeg, limit: f64) -> Option<RoundedJoin> {
@@ -566,7 +569,54 @@ impl StrokeEnd<'_> {
         }
         let half_width = self.left.max(self.right) + SVG_POINT_SPACING / 4.0;
         let sectors = if self.join == LineJoin::Miter && limit > 1.0 { miter_tip_sectors(heading, turn, change, limit) } else { Vec::new() };
-        Some(RoundedJoin { vertex: prev.end(), half_width, spread: change / 2.0, sectors })
+        Some(RoundedJoin { vertex: prev.end(), half_width, turn, spread: change / 2.0, sectors })
+    }
+
+    /// The part of a native join between the adjacent butt ends. Away from a split,
+    /// only a profile miter omitted by the finer body outline needs this check.
+    fn native_join(&self, prev: PathSeg, next: PathSeg, split: bool) -> Option<BezPath> {
+        let incoming = endpoint_tangent(prev, false);
+        let outgoing = endpoint_tangent(next, true);
+        let cross = incoming.cross(outgoing);
+        let dot = incoming.dot(outgoing);
+        let turn = cross.atan2(dot);
+        let (a, b) = (Vec2::new(incoming.y, -incoming.x), Vec2::new(outgoing.y, -outgoing.x));
+        let (a, b, width, turn) = if self.join == LineJoin::Round && cross == 0.0 && dot < 0.0 {
+            // Both profile rims round through the incoming direction. The wider rim
+            // contains the narrower one and sets the full reach of the join.
+            (a, b, self.left.max(self.right), PI)
+        } else if turn > 0.0 {
+            (a, b, self.left, turn)
+        } else {
+            (-a, -b, self.right, turn)
+        };
+        if turn == 0.0 || width == 0.0 {
+            return None;
+        }
+        let cosine = (a + b).hypot() / 2.0;
+        let ratio = cosine.recip();
+        // The profiled stroker also uses a miter for round and bevel joins when its
+        // tip lies within the outline tolerance of the stroke radius.
+        let excess = width * (ratio - 1.0);
+        let shallow_profile_miter = self.profiled && cosine > 1e-9 && excess <= EXPORT_OUTLINE_TOL;
+        if !split && (!shallow_profile_miter || ratio <= self.miter_limit || excess <= OUTLINE_TOL) {
+            return None;
+        }
+        let vertex = prev.end();
+        let mut outline = BezPath::new();
+        outline.move_to(vertex);
+        outline.line_to(vertex + a * width);
+        if cosine > 1e-9 && (ratio <= self.miter_limit || shallow_profile_miter) {
+            outline.line_to(vertex + (a + b) * (width / (2.0 * cosine * cosine)));
+            outline.line_to(vertex + b * width);
+        } else if self.join == LineJoin::Round {
+            let arc = kurbo::Arc::new(vertex, Vec2::new(width, width), a.atan2(), turn, 0.0);
+            outline.extend(arc.append_iter(OUTLINE_TOL.max(width * 1e-12)));
+        } else {
+            outline.line_to(vertex + b * width);
+        }
+        outline.close_path();
+        Some(outline)
     }
 }
 
@@ -593,11 +643,18 @@ fn miter_tip_sectors(heading: f64, turn: f64, change: f64, limit: f64) -> Vec<(f
 struct RoundedJoin {
     vertex: Point,
     half_width: f64,
+    turn: f64,
     spread: f64,
     sectors: Vec<(f64, f64)>,
 }
 
 impl RoundedJoin {
+    fn can_switch_sides(&self) -> bool {
+        let change = 2.0 * self.spread;
+        let turn = self.turn.abs();
+        change > 0.0 && turn.min(PI - turn) <= change
+    }
+
     // The support of the convex hull is the farthest point on the rounded stroke-radius disk
     // or the possible outer tips. Evaluating it directly avoids adding polygon error to the
     // rounding clearance, especially at shallow joins on wide strokes.
@@ -635,6 +692,20 @@ struct Cap {
     rounding: f64,
 }
 
+fn endpoint_tangent(segment: PathSeg, at_start: bool) -> Vec2 {
+    // A nonzero straight run has a direction even below the general tangent
+    // helper's normalization cutoff.
+    if let PathSeg::Line(line) = axis_aligned_segment(segment) {
+        let direction = line.p1 - line.p0;
+        let scale = direction.x.abs().max(direction.y.abs());
+        if scale > 0.0 {
+            let direction = Vec2::new(direction.x / scale, direction.y / scale);
+            return direction / direction.hypot();
+        }
+    }
+    tangent(&segment, if at_start { 0.0 } else { 1.0 })
+}
+
 /// The endpoint direction vector for SVG rounding checks.
 fn handle_vector(segment: &PathSeg, at_start: bool) -> Vec2 {
     let segment = if at_start { *segment } else { segment.reverse() };
@@ -660,6 +731,32 @@ fn rounding_turn(handle: Vec2) -> f64 {
     } else {
         2.0 * SVG_EDGE_TOLERANCE / length
     }
+}
+
+/// Segments point into the span from the cap. Short axis-aligned pieces may disappear
+/// in SVG, but a surviving piece of the same straight run preserves the cap direction.
+fn cap_rounding_turn(segments: impl Iterator<Item = PathSeg>, first: PathSeg) -> f64 {
+    let handle = handle_vector(&first, true);
+    let turn = rounding_turn(handle);
+    if turn == 0.0 || !matches!(axis_aligned_segment(first), PathSeg::Line(_)) || (handle.x != 0.0 && handle.y != 0.0) {
+        return turn;
+    }
+    let origin = first.start();
+    let mut end = first.end();
+    if handle.hypot() > SVG_POINT_SPACING + ACCURACY {
+        return 0.0;
+    }
+    for segment in segments {
+        let PathSeg::Line(line) = axis_aligned_segment(segment) else { break };
+        if line.p0 != end || !same_axis_direction(handle, line.p1 - line.p0) {
+            break;
+        }
+        end = line.p1;
+        if (end - origin).hypot() > SVG_POINT_SPACING + ACCURACY {
+            return 0.0;
+        }
+    }
+    turn
 }
 
 /// Maximum angular change of a surviving SVG segment at the join.
@@ -748,14 +845,17 @@ struct RetainedSpan {
     path: BezPath,
     first: PathSeg,
     last: PathSeg,
+    start_turn: f64,
+    end_turn: f64,
 }
 
 type CapCheck<'a> = (Point, &'a [Cap]);
 
 enum JoinCoverage {
-    Outline(BezPath),
+    Outline { outline: BezPath, clearance: f64 },
     Rounded(RoundedJoin),
-    MidpointMiter(RoundedJoin),
+    MidpointJoin { outline: BezPath, clearance: f64 },
+    MidpointRounded(RoundedJoin),
 }
 
 struct StrokeBody<'s, 'a> {
@@ -926,10 +1026,11 @@ fn validate_painted_gaps(
         .into_iter()
         .filter_map(|(range, _)| {
             let elements = &path.elements()[range];
-            let mut segments = kurbo::segments(elements.iter().copied()).filter(has_length);
-            let first = segments.next()?;
-            let last = segments.last().unwrap_or(first);
-            Some(RetainedSpan { path: BezPath::from_vec(elements.to_vec()), first, last })
+            let segments: Vec<_> = kurbo::segments(elements.iter().copied()).filter(has_length).collect();
+            let (&first, &last) = (segments.first()?, segments.last()?);
+            let start_turn = cap_rounding_turn(segments.iter().copied().skip(1), first);
+            let end_turn = cap_rounding_turn(segments.iter().rev().skip(1).map(PathSeg::reverse), last.reverse());
+            Some(RetainedSpan { path: BezPath::from_vec(elements.to_vec()), first, last, start_turn, end_turn })
         })
         .collect();
     // SVG can write every point of a shorter span at one place, which paints nothing with butt caps.
@@ -949,8 +1050,8 @@ fn validate_painted_gaps(
     let mut covered = false;
     for (before, after) in spans.iter().zip(spans.iter().cycle().skip(1)) {
         let gap = after.first.start() - before.last.end();
-        let before_caps: Vec<_> = caps.iter().map(|(stroke, _)| stroke.cap(&before.last, false)).collect();
-        let after_caps: Vec<_> = caps.iter().map(|(stroke, _)| stroke.cap(&after.first, true)).collect();
+        let before_caps: Vec<_> = caps.iter().map(|(stroke, _)| stroke.cap(&before.last, false, before.end_turn)).collect();
+        let after_caps: Vec<_> = caps.iter().map(|(stroke, _)| stroke.cap(&after.first, true, after.start_turn)).collect();
         let caps_touch = |a: &Cap, b: &Cap| convex_shapes_touch(gap, a.rounding + b.rounding, |d| a.support(d) - b.support(-d));
         if before_caps.iter().any(|a| after_caps.iter().any(|b| caps_touch(a, b))) {
             return Err(CAPS_CLOSE);
@@ -1010,12 +1111,12 @@ fn check_body(
             for (half, cap) in halves.iter().zip(caps) {
                 checks.spend(half.elements().len())?;
                 let outline = line_outline(half, &style, style.width, OUTLINE_TOL);
-                check_body_outline(&outline, body, std::slice::from_ref(cap), None, checks)?;
+                check_body_outline(&outline, body, std::slice::from_ref(cap), 0.0, None, checks)?;
             }
         }
         let outline = line_outline(path, &style, style.width, OUTLINE_TOL);
         let centers = |covered| if covered { None } else { centers };
-        covered |= check_body_outline(&outline, body, if halves.is_some() { &[] } else { caps }, centers(covered), checks)?;
+        covered |= check_body_outline(&outline, body, if halves.is_some() { &[] } else { caps }, 0.0, centers(covered), checks)?;
         check_joins(path, body.stroke, limit, split, checks, |coverage, [prev, next], checks| {
             // Use the original segment indices, even after coalescing straight runs. A join
             // crossing the midpoint can reach either cap, including when a run there vanishes.
@@ -1026,9 +1127,10 @@ fn check_body(
                 &caps[start..end]
             });
             covered |= match coverage {
-                JoinCoverage::Outline(outline) => check_body_outline(&outline, body, caps, centers(covered), checks)?,
+                JoinCoverage::Outline { outline, clearance } => check_body_outline(&outline, body, caps, clearance, centers(covered), checks)?,
                 JoinCoverage::Rounded(join) => check_rounded_join(&join, body, caps, centers(covered), checks)?,
-                JoinCoverage::MidpointMiter(join) => check_rounded_join(&join, body, caps, None, checks)?,
+                JoinCoverage::MidpointJoin { outline, clearance } => check_body_outline(&outline, body, caps, clearance, None, checks)?,
+                JoinCoverage::MidpointRounded(join) => check_rounded_join(&join, body, caps, None, checks)?,
             };
             Ok(())
         })?;
@@ -1040,15 +1142,16 @@ fn check_body_outline(
     outline: &BezPath,
     body: &StrokeBody<'_, '_>,
     caps: &[CapCheck<'_>],
+    clearance: f64,
     centers: Option<&GapCenters>,
     checks: &mut PaintChecks,
 ) -> Result<bool, &'static str> {
     checks.spend(outline.elements().len().max(1))?;
     let bounds = kurbo::Shape::bounding_box(outline);
     for &(endpoint, caps) in caps {
-        check_caps_against_body(endpoint, caps, outline, bounds, checks)?;
+        check_caps_against_body(endpoint, caps, outline, bounds, clearance, checks)?;
     }
-    centers.map_or(Ok(false), |centers| outline_covers_center(outline, bounds, centers, body, checks))
+    centers.map_or(Ok(false), |centers| outline_covers_center(outline, bounds, clearance, centers, body, checks))
 }
 
 fn check_rounded_join(
@@ -1090,7 +1193,7 @@ fn check_joins(
     checks: &mut PaintChecks,
     mut check: impl FnMut(JoinCoverage, [usize; 2], &mut PaintChecks) -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
-    if !stroke.svg_centerline && !matches!(stroke.join, LineJoin::Miter | LineJoin::Bevel) {
+    if !stroke.svg_centerline && !stroke.profiled && split.is_none() && stroke.join == LineJoin::Round {
         return Ok(());
     }
     let segments: Vec<_> = path
@@ -1106,14 +1209,12 @@ fn check_joins(
         {
             check(coverage, [prev, next], checks)?;
         }
-        // Neither half outline contains the tip of an existing miter at their shared end.
-        if stroke.svg_centerline
-            && stroke.join == LineJoin::Miter
-            && split.is_some_and(|(past_first_half, first_in_last_half)| prev < first_in_last_half && next >= past_first_half)
-            && let Some(join) = stroke.rounded_join(pair[0].segment, pair[1].segment, limit)
-            && !join.sectors.is_empty()
+        if split.is_some_and(|(past_first_half, first_in_last_half)| prev < first_in_last_half && next >= past_first_half) {
+            check_midpoint_join(stroke, pair, limit, checks, &mut check)?;
+        } else if stroke.profiled
+            && let Some(outline) = stroke.native_join(pair[0].segment, pair[1].segment, false)
         {
-            check(JoinCoverage::MidpointMiter(join), [prev, next], checks)?;
+            check(JoinCoverage::Outline { outline, clearance: SVG_EDGE_TOLERANCE }, [prev, next], checks)?;
         }
     }
     if !stroke.svg_centerline {
@@ -1137,6 +1238,33 @@ fn check_joins(
                 check(JoinCoverage::Rounded(join), [prev.last, pair[1].first], checks)?;
             }
         }
+    }
+    Ok(())
+}
+
+fn check_midpoint_join(
+    stroke: &StrokeEnd<'_>,
+    pair: &[JoinSegment],
+    limit: f64,
+    checks: &mut PaintChecks,
+    check: &mut impl FnMut(JoinCoverage, [usize; 2], &mut PaintChecks) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    // The two half outlines end in butt caps and omit the join at the split.
+    let (prev, next) = (pair[0].segment, pair[1].segment);
+    let indices = [pair[0].last, pair[1].first];
+    let mut clearance = SVG_EDGE_TOLERANCE;
+    if stroke.svg_centerline
+        && let Some(join) = stroke.rounded_join(prev, next, limit)
+    {
+        if !join.sectors.is_empty() || join.can_switch_sides() {
+            return check(JoinCoverage::MidpointRounded(join), indices, checks);
+        }
+        // SVG rounds the centerline before stroking it. Within the same side of the
+        // turn, the normals and the arc between them can rotate by at most this much.
+        clearance += join.half_width * (2.0 * join.spread).min(2.0);
+    }
+    if let Some(outline) = stroke.native_join(prev, next, true) {
+        check(JoinCoverage::MidpointJoin { outline, clearance }, indices, checks)?;
     }
     Ok(())
 }
@@ -1186,25 +1314,39 @@ fn same_axis_direction(axis: Vec2, leg: Vec2) -> bool {
 fn outline_covers_center(
     outline: &BezPath,
     bounds: Rect,
+    clearance: f64,
     centers: &GapCenters,
     body: &StrokeBody<'_, '_>,
     checks: &mut PaintChecks,
 ) -> Result<bool, &'static str> {
+    let bounds = bounds.inflate(clearance, clearance);
     let candidates = centers.candidates(bounds);
     checks.spend(candidates.len())?;
     for &center in candidates.iter().filter(|p| bounds.contains(**p)) {
         checks.spend(outline.elements().len())?;
-        if kurbo::Shape::winding(outline, center) != 0 && body.paint.paints_center(center, checks)? {
+        let mut inside = kurbo::Shape::winding(outline, center) != 0;
+        if !inside && clearance > 0.0 {
+            checks.spend(outline.elements().len())?;
+            inside = outline.segments().any(|segment| segment.nearest(center, ACCURACY).distance_sq <= clearance * clearance);
+        }
+        if inside && body.paint.paints_center(center, checks)? {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-fn check_caps_against_body(endpoint: Point, caps: &[Cap], outline: &BezPath, bounds: Rect, checks: &mut PaintChecks) -> Result<(), &'static str> {
+fn check_caps_against_body(
+    endpoint: Point,
+    caps: &[Cap],
+    outline: &BezPath,
+    bounds: Rect,
+    clearance: f64,
+    checks: &mut PaintChecks,
+) -> Result<(), &'static str> {
     for cap in caps {
         checks.spend(1)?;
-        let near = cap.nearby_bounds(endpoint);
+        let near = cap.nearby_bounds(endpoint).inflate(clearance, clearance);
         if !bounds.overlaps(near) {
             continue;
         }
@@ -1214,7 +1356,7 @@ fn check_caps_against_body(endpoint: Point, caps: &[Cap], outline: &BezPath, bou
             return Err(CAP_TOUCHES_BODY);
         }
         for segment in outline.segments().filter(|segment| segment.bounding_box().inflate(ACCURACY, ACCURACY).overlaps(near)) {
-            if cap_touches_curve(endpoint, cap, segment, checks, 0)? {
+            if cap_touches_curve(endpoint, cap, segment, clearance, checks, 0)? {
                 return Err(CAP_TOUCHES_BODY);
             }
         }
@@ -1222,7 +1364,14 @@ fn check_caps_against_body(endpoint: Point, caps: &[Cap], outline: &BezPath, bou
     Ok(())
 }
 
-fn cap_touches_curve(endpoint: Point, cap: &Cap, segment: PathSeg, checks: &mut PaintChecks, depth: u8) -> Result<bool, &'static str> {
+fn cap_touches_curve(
+    endpoint: Point,
+    cap: &Cap,
+    segment: PathSeg,
+    clearance: f64,
+    checks: &mut PaintChecks,
+    depth: u8,
+) -> Result<bool, &'static str> {
     checks.spend(1)?;
     let start = segment.start();
     let controls = match segment {
@@ -1231,8 +1380,9 @@ fn cap_touches_curve(endpoint: Point, cap: &Cap, segment: PathSeg, checks: &mut 
         PathSeg::Cubic(cubic) => [cubic.p0, cubic.p1, cubic.p2, cubic.p3],
     }
     .map(|p| p - start);
-    // The body outline already holds its own rounding.
-    let touches = convex_shapes_touch(start - endpoint, cap.rounding, |d| {
+    // A widened body outline already includes its own rounding. A midpoint join
+    // is drawn at its original width and supplies the extra clearance separately.
+    let touches = convex_shapes_touch(start - endpoint, cap.rounding + clearance, |d| {
         let offset = controls.into_iter().min_by(|a, b| a.dot(d).total_cmp(&b.dot(d))).unwrap_or_default();
         cap.support(d) - offset
     });
@@ -1246,7 +1396,7 @@ fn cap_touches_curve(endpoint: Point, cap: &Cap, segment: PathSeg, checks: &mut 
         return Ok(true);
     }
     let (a, b) = segment.subdivide();
-    Ok(cap_touches_curve(endpoint, cap, a, checks, depth + 1)? || cap_touches_curve(endpoint, cap, b, checks, depth + 1)?)
+    Ok(cap_touches_curve(endpoint, cap, a, clearance, checks, depth + 1)? || cap_touches_curve(endpoint, cap, b, clearance, checks, depth + 1)?)
 }
 
 type MeasuredSegment = (f64, f64, PathSeg);
@@ -1278,7 +1428,12 @@ pub(super) struct Bridges {
 }
 
 impl Bridges {
-    pub(super) fn cut(&self, contour: &PathData, stroke_ends: &[StrokeEnd<'_>]) -> Result<PathData, &'static str> {
+    pub(super) fn cut(
+        &self,
+        contour: &PathData,
+        stroke_ends: &[StrokeEnd<'_>],
+        validate_output: impl Fn(&PathData) -> Result<(), &'static str>,
+    ) -> Result<PathData, &'static str> {
         let [shape] = contour.subpaths.as_slice() else { return Err("choose one closed contour for bridges") };
         if !shape.closed {
             return Err("choose one closed contour for bridges");
@@ -1290,7 +1445,8 @@ impl Bridges {
             if !length.is_finite() {
                 return Err("the cut contour has an invalid length");
             }
-            if length > ACCURACY {
+            // Arc-length accuracy controls the solver. Short segments still add to the contour.
+            if length > 0.0 {
                 segments.push((total, length, segment));
                 total += length;
             }
@@ -1311,18 +1467,32 @@ impl Bridges {
         if self.width * count as f64 >= total {
             return Err("the bridges must leave room to cut the contour");
         }
+        let try_layout = |centers: &[f64]| {
+            let open = self.cut_at_centers(&segments, total, centers, stroke_ends)?;
+            validate_output(&open)?;
+            Ok(open)
+        };
         if !self.at_extremes {
             let centers: Vec<_> = (0..count).map(|i| (i as f64 + 0.5) * total / count as f64).collect();
-            return self.cut_at_centers(&segments, total, &centers, stroke_ends);
+            return try_layout(&centers);
         }
         let extremes = extreme_centers(&segments, total, count);
         let centers = self.subdivide_extremes(&extremes, total, count, roundoff)?;
-        match self.cut_at_centers(&segments, total, &centers, stroke_ends) {
-            Err(CAPS_CLOSE | CAP_TOUCHES_BODY | STROKE_COVERS_GAP | CUT_TOO_SHORT | COMPLEX_PAINT) if centers.len() > extremes.len() => {
-                // Midpoints can move a bridge off a corner or cut away geometry that made the
-                // first layout too complex to validate. Each layout has its own paint budget.
+        match try_layout(&centers) {
+            Err(
+                CAPS_CLOSE
+                | CAP_TOUCHES_BODY
+                | STROKE_COVERS_GAP
+                | CUT_TOO_SHORT
+                | COMPLEX_PAINT
+                | BRIDGE_BELOW_HPGL_STEP
+                | CUT_WITHOUT_PAINT
+                | TOO_MANY_CUT_ANCHORS,
+            ) if centers.len() > extremes.len() => {
+                // Midpoints can move a bridge off a corner or cut away enough geometry to fit
+                // the paint and anchor budgets, which apply separately to each layout.
                 let centers = self.midpoint_centers(extremes, total, count, roundoff)?;
-                self.cut_at_centers(&segments, total, &centers, stroke_ends)
+                try_layout(&centers)
             }
             result => result,
         }
@@ -1410,6 +1580,20 @@ impl Bridges {
             centers.insert(centers.partition_point(|old| *old < at), at);
         }
     }
+}
+
+pub(super) fn check_hpgl_bridges(open: &PathData) -> Result<(), &'static str> {
+    let step_pt = Language::Hpgl.step_mm() / MM_PER_PT;
+    for (before, after) in open.subpaths.iter().zip(open.subpaths.iter().cycle().skip(1)) {
+        let (Some(end), Some(start)) = (before.anchors.last(), after.anchors.first()) else { return Err(CUT_TOO_SHORT) };
+        let delta = start.p - end.p;
+        // A whole step on either axis keeps the rounded endpoints distinct at any origin.
+        // Allow for arc-length calculations and exclude exact ties at half-step boundaries.
+        if delta.x.abs().max(delta.y.abs()) <= step_pt + ACCURACY {
+            return Err(BRIDGE_BELOW_HPGL_STEP);
+        }
+    }
+    Ok(())
 }
 
 fn point_at_length(segments: &[MeasuredSegment], distance: f64) -> Point {
@@ -1518,6 +1702,218 @@ mod tests {
     use kurbo::Shape;
 
     #[test]
+    fn svg_clearance_accepts_a_narrow_bridge_before_the_cutter_check() {
+        let contour = PathData::from_bezpath(&BezPath::from_svg("M0 0H50V30H0Z").unwrap());
+        let stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        let ends = [stroke_end(&stroke, None, CutPaint::Present).unwrap()];
+        let bridges = Bridges { width: 0.004, frequency: Frequency::Count(1), at_extremes: true };
+        let open = bridges.cut(&contour, &ends, |_| Ok(())).unwrap();
+        let [span] = open.subpaths.as_slice() else { panic!("one bridge leaves one open cut") };
+        assert_ne!(svg_number(span.anchors[0].p.x, 3), svg_number(span.anchors.last().unwrap().p.x, 3));
+        assert_eq!(check_hpgl_bridges(&open), Err(BRIDGE_BELOW_HPGL_STEP));
+    }
+
+    #[test]
+    fn native_midpoint_joins_cover_the_space_between_half_outlines() {
+        let path = BezPath::from_svg("M-2 3.4641016L0 0L2 3.4641016").unwrap();
+        let halves = [BezPath::from_svg("M-2 3.4641016L0 0").unwrap(), BezPath::from_svg("M0 0L2 3.4641016").unwrap()];
+        let cap =
+            Cap { style: LineCap::Butt, outward: Vec2::new(1.0, 0.0), side: Vec2::new(0.0, -1.0), first: 0.0, last: 0.0, radius: 0.0, rounding: 0.0 };
+        let caps = [cap];
+        for (join, left, painted, clear) in
+            [(LineJoin::Bevel, 1.0, Some(0.4), 0.6), (LineJoin::Round, 1.0, Some(0.9), 1.05), (LineJoin::Round, 0.0, None, 0.4)]
+        {
+            let profile = WidthProfile { points: vec![(0.0, left, 1.0)] };
+            let stroke = StrokeLayer { join, profile: Some(profile), ..StrokeLayer::new(Paint::solid(Color::BLACK), 2.0) };
+            let ends = [stroke_end(&stroke, None, CutPaint::Present).unwrap()];
+            let bodies = stroke_bodies(&ends);
+            let probe = |distance: f64| {
+                let points = [(Point::new(0.0, -distance), caps.as_slice()); 2];
+                check_body(&path, &bodies, &points, Some(&halves), None, &mut PaintChecks(MAX_PAINT_CHECKS))
+            };
+            assert_eq!(probe(clear), Ok(false), "{join:?}");
+            if let Some(painted) = painted {
+                assert_eq!(probe(painted), Err(CAP_TOUCHES_BODY), "{join:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn native_round_reversal_checks_the_wider_profile_side() {
+        let path = BezPath::from_svg("M-4 0H0H-4").unwrap();
+        let halves = [BezPath::from_svg("M-4 0H0").unwrap(), BezPath::from_svg("M0 0H-4").unwrap()];
+        let caps = [Cap {
+            style: LineCap::Butt,
+            outward: Vec2::new(1.0, 0.0),
+            side: Vec2::new(0.0, -1.0),
+            first: 0.0,
+            last: 0.0,
+            radius: 0.0,
+            rounding: 0.0,
+        }];
+        for (left, right) in [(0.0_f64, 1.0_f64), (1.0, 0.0), (0.5, 1.0), (1.0, 0.5), (1.0, 1.0)] {
+            let stroke = StrokeLayer {
+                join: LineJoin::Round,
+                profile: Some(WidthProfile { points: vec![(0.0, left, right)] }),
+                ..StrokeLayer::new(Paint::solid(Color::BLACK), 2.0)
+            };
+            let ends = [stroke_end(&stroke, None, CutPaint::Present).unwrap()];
+            let bodies = stroke_bodies(&ends);
+            let rendered = line_outline(&path, &stroke, stroke.width, OUTLINE_TOL);
+            for x in [0.25, 0.9, 1.05] {
+                let touches = x < left.max(right);
+                let point = Point::new(x, 0.0);
+                assert_eq!(rendered.winding(point) != 0, touches, "{left}, {right}, {x}");
+                let points = [(point, caps.as_slice()); 2];
+                let expected = if touches { Err(CAP_TOUCHES_BODY) } else { Ok(false) };
+                assert_eq!(
+                    check_body(&path, &bodies, &points, Some(&halves), None, &mut PaintChecks(MAX_PAINT_CHECKS)),
+                    expected,
+                    "{left}, {right}, {x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn midpoint_profile_joins_cover_shallow_miters() {
+        use vectorcraft_render::effects::stroke::OUTLINE_TOL as EXPORT_TOL;
+
+        for join in [LineJoin::Bevel, LineJoin::Round] {
+            let stroke = StrokeLayer {
+                join,
+                profile: Some(WidthProfile { points: vec![(0.0, 1.0, 0.5)] }),
+                ..StrokeLayer::new(Paint::solid(Color::BLACK), 2.0)
+            };
+            let ends = [stroke_end(&stroke, None, CutPaint::Present).unwrap()];
+            let bodies = stroke_bodies(&ends);
+            for (angle, touches) in [(15.0_f64, true), (24.0, false)] {
+                let (sin, cos) = (angle.to_radians() / 2.0).sin_cos();
+                let [start, end] = [Point::new(-4.0 * cos, 4.0 * sin), Point::new(4.0 * cos, 4.0 * sin)];
+                let halves = [kurbo::Line::new(start, Point::ORIGIN).to_path(OUTLINE_TOL), kurbo::Line::new(Point::ORIGIN, end).to_path(OUTLINE_TOL)];
+                let mut path = halves[0].clone();
+                path.line_to(end);
+                let probe = Point::new(0.0, -1.005);
+                let rendered = line_outline(&path, &stroke, stroke.width, EXPORT_TOL);
+                assert_eq!(rendered.winding(probe) != 0, touches, "{join:?}, {angle}");
+                let caps = [ends[0].cap(&PathSeg::Line(kurbo::Line::new(probe, probe - Vec2::new(0.0, 4.0))), true, 0.0)];
+                let expected = if touches { Err(CAP_TOUCHES_BODY) } else { Ok(false) };
+                for split in [Some(&halves), None] {
+                    assert_eq!(
+                        check_body(&path, &bodies, &[(probe, caps.as_slice()); 2], split, None, &mut PaintChecks(MAX_PAINT_CHECKS)),
+                        expected,
+                        "{join:?}, {angle}, split={}",
+                        split.is_some()
+                    );
+                }
+                let centers = GapCenters::new(&[probe]);
+                assert_eq!(check_body(&path, &bodies, &[], None, Some(&centers), &mut PaintChecks(MAX_PAINT_CHECKS)), Ok(touches));
+            }
+        }
+    }
+
+    #[test]
+    fn midpoint_round_and_bevel_joins_allow_for_svg_rounding() {
+        let width = 1.00151;
+        let vertex = Point::new(0.0, 0.00049);
+        let path = BezPath::from_svg("M-40 40.00049L0 .00049L40 40.00049").unwrap();
+        let halves = [BezPath::from_svg("M-40 40.00049L0 .00049").unwrap(), BezPath::from_svg("M0 .00049L40 40.00049").unwrap()];
+        for join in [LineJoin::Round, LineJoin::Bevel] {
+            let stroke = StrokeLayer { join, ..StrokeLayer::new(Paint::solid(Color::BLACK), width) };
+            let ends = [stroke_end(&stroke, None, CutPaint::Present).unwrap()];
+            let bodies = stroke_bodies(&ends);
+            let reach = if join == LineJoin::Round { width / 2.0 } else { width / (2.0 * SQRT_2) };
+            for (gap, expected) in [(0.0012, Err(CAP_TOUCHES_BODY)), (0.004, Ok(false))] {
+                let probe = vertex - Vec2::new(0.0, reach + gap);
+                if join == LineJoin::Round && gap < 0.002 {
+                    assert_eq!(svg_number(probe.y, 3), svg_number(vertex.y, 3) - svg_number(width, 3) / 2.0);
+                }
+                let caps = [ends[0].cap(&PathSeg::Line(kurbo::Line::new(probe, probe - Vec2::new(0.0, 4.0))), true, 0.0)];
+                assert_eq!(
+                    check_body(&path, &bodies, &[(probe, caps.as_slice()); 2], Some(&halves), None, &mut PaintChecks(MAX_PAINT_CHECKS)),
+                    expected,
+                    "{join:?}, {gap}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn midpoint_join_preserves_short_straight_directions() {
+        for (first, last, probe) in
+            [("M0 -.0000000000001V0", "M0 0V4", Point::new(0.4, -0.4)), ("M0 -4V0", "M0 0V.0000000000001", Point::new(-0.4, 0.4))]
+        {
+            let halves = [BezPath::from_svg(first).unwrap(), BezPath::from_svg(last).unwrap()];
+            let mut path = halves[0].clone();
+            path.push(halves[1].elements()[1]);
+            for join in [LineJoin::Bevel, LineJoin::Round, LineJoin::Miter] {
+                let stroke = StrokeLayer { join, ..StrokeLayer::new(Paint::solid(Color::BLACK), 2.0) };
+                let ends = [stroke_end(&stroke, None, CutPaint::Present).unwrap()];
+                let bodies = stroke_bodies(&ends);
+                let caps = [Cap {
+                    style: LineCap::Butt,
+                    outward: Vec2::new(1.0, 0.0),
+                    side: Vec2::new(0.0, -1.0),
+                    first: 0.0,
+                    last: 0.0,
+                    radius: 0.0,
+                    rounding: 0.0,
+                }];
+                assert_eq!(
+                    check_body(&path, &bodies, &[(probe, caps.as_slice()); 2], Some(&halves), None, &mut PaintChecks(MAX_PAINT_CHECKS)),
+                    Ok(false),
+                    "{first}, {last}, {join:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn midpoint_rounding_can_create_a_round_or_bevel_join() {
+        let path = BezPath::from_svg("M-.0006 -.0004L0 .0002L.0004 .0006").unwrap();
+        let halves = [BezPath::from_svg("M-.0006 -.0004L0 .0002").unwrap(), BezPath::from_svg("M0 .0002L.0004 .0006").unwrap()];
+        let rounded = BezPath::from_svg("M-.001 0H0V.001").unwrap();
+        for join in [LineJoin::Round, LineJoin::Bevel] {
+            let stroke = StrokeLayer { join, ..StrokeLayer::new(Paint::solid(Color::BLACK), 1.0) };
+            let ends = [stroke_end(&stroke, None, CutPaint::Present).unwrap()];
+            let bodies = stroke_bodies(&ends);
+            let rendered = line_outline(&rounded, &stroke, stroke.width, OUTLINE_TOL);
+            for (probe, touches) in [(Point::new(0.15, -0.25), true), (Point::new(0.45, -0.55), false)] {
+                assert_eq!(rendered.winding(probe) != 0, touches, "{join:?}");
+                let caps = [Cap {
+                    style: LineCap::Butt,
+                    outward: Vec2::new(1.0, 0.0),
+                    side: Vec2::new(0.0, -1.0),
+                    first: 0.0,
+                    last: 0.0,
+                    radius: 0.0,
+                    rounding: SVG_EDGE_TOLERANCE,
+                }];
+                assert_eq!(
+                    check_body(&path, &bodies, &[(probe, caps.as_slice()); 2], Some(&halves), None, &mut PaintChecks(MAX_PAINT_CHECKS)),
+                    if touches { Err(CAP_TOUCHES_BODY) } else { Ok(false) },
+                    "{join:?}, {probe:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_cap_only_keeps_its_axis_if_the_straight_run_survives_svg_rounding() {
+        let first = BezPath::from_svg("M0 0H0.0000005").unwrap().segments().next().unwrap();
+        for (tail, keeps_direction) in [
+            ("M0.0000005 0H0.0006H0.0012", true),
+            ("M0.0000005 0Q0.0006 0 0.0012 0", true),
+            ("M0.0000005 0H0.0006V1", false),
+            ("M0.0000005 0H-1", false),
+            ("M0.0000005 0L1 0.0001", false),
+        ] {
+            let tail = BezPath::from_svg(tail).unwrap();
+            assert_eq!(cap_rounding_turn(tail.segments(), first) == 0.0, keeps_direction, "{tail:?}");
+        }
+    }
+
+    #[test]
     fn axis_aligned_curves_leave_room_beside_the_miter() {
         let stroke = StrokeLayer { join: LineJoin::Miter, ..StrokeLayer::new(Paint::solid(Color::BLACK), 1.0) };
         let ends = [stroke_end(&stroke, None, CutPaint::Present).unwrap()];
@@ -1544,7 +1940,8 @@ mod tests {
         for (svg, at_start, outward) in cases {
             let path = BezPath::from_svg(svg).unwrap();
             let segment = path.segments().next().unwrap();
-            let caps = [stroke.cap(&segment, at_start)];
+            let facing_in = if at_start { segment } else { segment.reverse() };
+            let caps = [stroke.cap(&segment, at_start, cap_rounding_turn(std::iter::empty(), facing_in))];
             let check = |distance| {
                 let centers = GapCenters::new(&[Point::ORIGIN + outward * distance]);
                 caps_cover_center(Point::ORIGIN, &caps, &styles, &centers, &mut PaintChecks(MAX_PAINT_CHECKS)).unwrap()

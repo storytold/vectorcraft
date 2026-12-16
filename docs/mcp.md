@@ -11807,13 +11807,20 @@ adds no bridges or cut layer output. `cutLayer` requires `cutId`.
 To leave uncut bridges, pass `bridges` with `width` measured in points along the original path and either `count`
 (1–512) or `spacing` (the maximum center-to-center distance along the path in points). The default
 `placement: "even"` spaces bridges evenly around the contour. `placement: "extremes"` starts with up to four
-positions at the top, bottom, left, and right, then divides the intervals as needed.
+positions at the top, bottom, left, and right, then divides the intervals as needed. When equal subdivision leaves
+a gap that is too narrow on the cutter's axes, fails a stroke clearance check, leaves a cut without verified paint,
+or exceeds the anchor limit, the command can retry by bisecting the longest intervals while keeping the extreme
+positions. The opened cuts may hold at most 1,000,000 anchors across all cells, including the first cell and cuts on
+a separate layer. The measurement includes every nonzero segment of the contour. At document size, each gap's
+endpoints must differ by more than one HP-GL step (0.025 mm, about 0.071 pt) on at least one axis. The check allows
+for measurement rounding. A diagonal or curved gap can need a larger width. Recheck the gaps if the cutter layout
+scales or rotates the artwork, applies overcut, or uses a coarser coordinate grid.
 Specify a single closed cut path with `cutId`, or select it on its own. The command opens the path and removes its
 fills. Without `cutStroke`, if neither the cut nor its final containers supply a stroke that paints in export, the
 command uses the topmost drawn fill's paint for a new stroke, or black if none is usable. It skips plain strokes with
 no painted reach, fully transparent gradients, missing patterns, and tiles without visible export paint. This includes
 tiles painted only by plain strokes whose width rounds to zero. When only gradients with transparent stops can paint
-the cut and one of the cuts shows no paint, the command is refused. With `cutStroke`, the command adds a 1 pt stroke
+the cut, the command requires verified paint on every retained cut. With `cutStroke`, the command adds a 1 pt stroke
 in that color when the stroke it would recolor supplies no SVG paint because of its row opacity or width. The gray
 canvas placeholder for a missing pattern still counts in gap coverage. A gradient used for the new stroke must
 already have a fixed placement. Drawn strokes must be centered and undashed, with constant width. Brushes can draw
@@ -11835,14 +11842,17 @@ stroke with transparent exported stops also has to paint farther than 0.0015 pt 
 gradient that SVG writes as a vector does not count as cut paint when its aspect is below 0.002.
 Gradients that run along the stroke are refused. A gap center counts as clear only when the gradient is clear there
 both in the document and wherever the rounded SVG values can move it. The gap checks allow 0.0011 pt of rounding for
-each stroke edge, so stroke ends that face each other need more than 0.0022 pt between them, and more when the last
-segment of a cut is so short that rounding can turn its cap. The checks widen the stroke at mitered or beveled
-corners between short segments, where rounding moves the tip farther. When consecutive segments can round to
-a single point, the checks allow for movement of that point and bound where a miter can reach using the
-rounded directions of both surviving segments. This bound uses the stroke radius and possible miter tips directly,
-with clearance for movement of the shared point. A join that can form across the midpoint of a single retained span
-is checked against both neighboring caps. Straight horizontal or vertical runs are checked as one segment when
-looking for collapsed joins.
+each stroke edge, so stroke ends that face each other need more than 0.0022 pt between them, and more when short
+segments can round away and turn a cap. A straight horizontal or vertical run that survives rounding keeps the cap
+pointing along that run. The checks widen the stroke at mitered or beveled corners between short segments, where
+rounding moves the tip farther. When consecutive segments can round to a single point, the checks allow for
+movement of that point and bound where a miter can reach using the rounded directions of both surviving segments.
+This bound uses the stroke radius and possible miter tips directly,
+with clearance for movement of the shared point. Joins at the midpoint of a single retained span are checked
+against both neighboring caps, allowing for rounding on both edges and changes in the direction of SVG centerlines.
+The check preserves the direction of very short straight segments and includes asymmetric round reversals.
+For profiled strokes, the checks also cover the shallow miters the outline can use at bevel or round corners.
+Straight horizontal or vertical runs are checked as one segment when looking for collapsed joins.
 A bridge layout that leaves a cut within 0.001 pt on both axes is refused. An SVG export with fewer than
 three `decimals` can still close a narrow gap. The command refuses a cut that is hidden or fully
 transparent, or whose final containers are, after grouping or on the cut layer.

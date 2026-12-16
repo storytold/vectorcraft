@@ -565,7 +565,7 @@ fn cut_bridges_respect_micropoint_spacing_maxima() {
         let (spacing, width) = (4.1e-6, 1.9e-6);
         // Stroke checks refuse gaps this small, so measure the spacing without a stroke.
         let bridges = bridges::Bridges { width, frequency: bridges::Frequency::Spacing(spacing), at_extremes: placement == "extremes" };
-        let path = bridges.cut(&square, &[]).unwrap();
+        let path = bridges.cut(&square, &[], |_| Ok(())).unwrap();
         assert_eq!(path.subpaths.len(), expected_count, "{placement}");
         for span in &path.subpaths {
             let length: f64 = PathData::single(span.clone()).to_bezpath().segments().map(|seg| seg.arclen(1e-12)).sum();
@@ -859,10 +859,11 @@ fn cut_bridges_limit_the_count_after_subdividing_unequal_extreme_intervals() {
     // 512 bridges could cover the perimeter at this spacing, but the required extreme centers
     // split it into four intervals that need 513 bridges in total.
     let spacing = (200.0 + 100.0 * 2.0_f64.sqrt()) / 511.99;
-    let command = json!({"bridges": {"spacing": spacing, "width": 0.1, "placement": "extremes"}});
-    assert!(s.execute(CMD, &command).unwrap_err().to_string().contains("512 bridges"));
+    // Keep the gaps across the acute corners wide enough on the cutter's axes.
+    let command = |spacing| json!({"bridges": {"spacing": spacing, "width": 0.3, "placement": "extremes"}});
+    assert!(s.execute(CMD, &command(spacing)).unwrap_err().to_string().contains("512 bridges"));
     assert_eq!(undo_steps(&s), steps);
-    s.execute(CMD, &json!({"bridges": {"spacing": 0.67, "width": 0.1, "placement": "extremes"}})).unwrap();
+    s.execute(CMD, &command(0.67)).unwrap();
     let path = s.doc().unwrap().doc.node(cut).unwrap().path_data().unwrap();
     assert_eq!(path.subpaths.len(), 512);
 }
@@ -1228,7 +1229,7 @@ fn cut_bridges_stay_clear_after_svg_rounds_the_geometry() {
             Some("caps can close"),
         ),
         ("endpoints that round together", wide, butt(1.0), top(0.0002), Some("the stroke caps can close")),
-        ("endpoints that stay apart", wide, butt(1.0), top(0.004), None),
+        ("endpoints that stay apart", wide, butt(1.0), top(0.1), None),
         // SVG writes this width as 2.25, which closes the 2.25 pt gap.
         ("facing caps that round together", wide, square(2.2496), top(2.25), Some("the stroke caps can close")),
         ("facing caps that stay apart", wide, square(2.247), top(2.25), None),
@@ -1271,7 +1272,7 @@ fn cut_bridges_stay_clear_after_svg_rounds_the_geometry() {
                     .collect()
             } else {
                 let contour = before.node(cut).unwrap().path_data().unwrap().to_bezpath();
-                let segments: Vec<_> = contour.segments().map(|seg| (seg, seg.arclen(1e-6))).filter(|&(_, length)| length > 1e-6).collect();
+                let segments: Vec<_> = contour.segments().map(|seg| (seg, seg.arclen(1e-6))).filter(|&(_, length)| length > 0.0).collect();
                 let total: f64 = segments.iter().map(|&(_, length)| length).sum();
                 (0..count)
                     .map(|k| {
@@ -1350,15 +1351,242 @@ fn cut_bridges_check_rounded_joins_across_the_single_span_midpoint() {
 }
 
 #[test]
+fn cut_bridges_check_profiled_miters_across_the_single_span_midpoint() {
+    use craft_geom::kurbo::BezPath;
+    use vectorcraft_doc::WidthProfile;
+
+    let (mut s, cut) = setup();
+    let params = json!({"bridges": {"count": 1, "width": 10.0, "placement": "extremes"}});
+    for (miter_limit, accepted) in [(10.0, false), (3.0, true)] {
+        s.edit("Set a constant width profile on the cut contour", |doc, _| {
+            let node = doc.node_mut(NodeId(cut)).unwrap();
+            let contour = BezPath::from_svg("M0 0H100V50H59L45 2L31 50H0V40H-5V20H0Z").unwrap();
+            *node.path_data_mut().unwrap() = PathData::from_bezpath(&contour);
+            let profile = WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] };
+            let stroke = StrokeLayer { profile: Some(profile), miter_limit, ..StrokeLayer::new(Paint::solid(Color::BLACK), 1.0) };
+            node.appearance.items = vec![AppearanceItem::Stroke(stroke)];
+            Ok(())
+        })
+        .unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let steps = undo_steps(&s);
+        let result = s.execute(CMD, &params);
+        if accepted {
+            result.unwrap();
+            assert!(!s.doc().unwrap().doc.node(NodeId(cut)).unwrap().path_data().unwrap().subpaths[0].closed);
+        } else {
+            assert!(result.expect_err("the native miter reaches the opposite cap").to_string().contains("neighboring stroke"));
+            assert_eq!(s.doc().unwrap().doc, before);
+            assert_eq!(undo_steps(&s), steps);
+        }
+    }
+}
+
+#[test]
+fn cut_bridges_measure_short_segments_along_the_contour() {
+    use craft_geom::kurbo::BezPath;
+
+    for divisions in [0, 20_000] {
+        let (mut s, cut) = setup();
+        s.edit("Subdivide the straight edge at the top extreme", |doc, _| {
+            let mut contour = BezPath::new();
+            contour.move_to((0.0, 0.0));
+            for i in 0..=divisions {
+                contour.line_to((24.991 + f64::from(i) * 0.0000009, 0.0));
+            }
+            // A zero-length segment must not affect the measurement either.
+            contour.line_to((25.009, 0.0));
+            contour.line_to((25.009, 0.0));
+            contour.line_to((50.0, 0.0));
+            contour.line_to((50.0, 30.0));
+            contour.line_to((0.0, 30.0));
+            contour.close_path();
+            *doc.node_mut(NodeId(cut)).unwrap().path_data_mut().unwrap() = PathData::from_bezpath(&contour);
+            Ok(())
+        })
+        .unwrap();
+        s.execute(CMD, &json!({"bridges": {"count": 1, "width": 2.25, "placement": "extremes"}})).unwrap();
+        let path = s.doc().unwrap().doc.node(NodeId(cut)).unwrap().path_data().unwrap();
+        let [span] = path.subpaths.as_slice() else { panic!("one bridge leaves one open span") };
+        let gap = span.anchors[0].p - span.anchors.last().unwrap().p;
+        assert!((gap.x - 2.25).abs() < 1e-6 && gap.y.abs() < 1e-6, "{divisions} subdivisions leave a gap of {gap:?}");
+    }
+}
+
+#[test]
+fn cut_bridges_bound_the_anchors_across_cells() {
+    use craft_geom::kurbo::BezPath;
+
+    for separate_layer in [false, true] {
+        let (mut s, cut) = setup();
+        let cut = NodeId(cut);
+        let divisions = 6_500;
+        s.edit("Subdivide a straight edge outside the bridge", |doc, _| {
+            let mut contour = BezPath::new();
+            contour.move_to((0.0, 0.0));
+            for i in 0..=divisions {
+                contour.line_to((44.6 + f64::from(i) * 0.0000009, 0.0));
+            }
+            contour.line_to((50.0, 0.0));
+            contour.line_to((50.0, 30.0));
+            contour.line_to((0.0, 30.0));
+            contour.close_path();
+            *doc.node_mut(cut).unwrap().path_data_mut().unwrap() = PathData::from_bezpath(&contour);
+            Ok(())
+        })
+        .unwrap();
+        let mut params = json!({"columns": 2, "bridges": {"count": 12, "width": 2.5, "placement": "extremes"}});
+        if separate_layer {
+            params["cutId"] = json!(cut.0);
+            params["cutLayer"] = json!("Cuts");
+            params["cutStroke"] = json!({"color": "#000000"});
+        }
+
+        let report = s.execute(CMD, &params).expect("a small repeat keeps the detailed cut");
+        let ids = if separate_layer { &report["cutIds"] } else { &report["ids"] };
+        for id in ids.as_array().unwrap() {
+            let path = s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().path_data().unwrap();
+            assert!(path.anchor_count() > divisions as usize);
+        }
+        s.execute("edit.undo", &json!({})).unwrap();
+
+        let before = s.doc().unwrap().doc.clone();
+        let selection = s.doc().unwrap().selection.clone();
+        let steps = undo_steps(&s);
+        let redo = s.doc().unwrap().history.redo.len();
+        params["columns"] = json!(154);
+        params["bridges"]["placement"] = json!("even");
+        let result = s.execute(CMD, &params);
+        assert!(result.is_err(), "the grid should refuse to materialize over a million cut anchors");
+        assert!(result.unwrap_err().to_string().contains("too many cut anchors"));
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(s.doc().unwrap().selection, selection);
+        assert_eq!(undo_steps(&s), steps);
+        assert_eq!(s.doc().unwrap().history.redo.len(), redo);
+
+        params["bridges"]["placement"] = json!("extremes");
+        let report = s.execute(CMD, &params).expect("midpoint subdivision removes the dense run and fits the anchor budget");
+        let ids = if separate_layer { &report["cutIds"] } else { &report["ids"] };
+        let path = s.doc().unwrap().doc.node(NodeId(ids[0].as_u64().unwrap())).unwrap().path_data().unwrap();
+        assert!(path.anchor_count() < divisions as usize);
+        assert_eq!(ids.as_array().unwrap().len(), 154);
+    }
+}
+
+#[test]
+fn cut_bridges_retry_when_a_corner_gap_is_too_narrow_for_hpgl() {
+    use craft_geom::kurbo::BezPath;
+
+    let (mut s, cut) = setup();
+    let cut = NodeId(cut);
+    s.edit("Use a tall rectangle with a thin stroke", |doc, _| {
+        let node = doc.node_mut(cut).unwrap();
+        *node.path_data_mut().unwrap() = PathData::from_bezpath(&BezPath::from_svg("M0 0H50V100H0Z").unwrap());
+        node.appearance.items = vec![AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 0.01))];
+        Ok(())
+    })
+    .unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let steps = undo_steps(&s);
+    for (mut bridges, expected) in [(json!({"count": 12}), 12), (json!({"spacing": 25.0}), 16)] {
+        bridges["placement"] = json!("extremes");
+        bridges["width"] = json!(0.06);
+        assert!(s.execute(CMD, &json!({"bridges": bridges})).unwrap_err().to_string().contains("HP-GL"));
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(undo_steps(&s), steps);
+
+        bridges["width"] = json!(0.09);
+        s.execute(CMD, &json!({"bridges": bridges})).expect("midpoint subdivision moves the corner gaps onto the sides");
+        let path = s.doc().unwrap().doc.node(cut).unwrap().path_data().unwrap();
+        assert_eq!(path.subpaths.len(), expected);
+        for (before, after) in path.subpaths.iter().zip(path.subpaths.iter().cycle().skip(1)) {
+            let gap = after.anchors[0].p - before.anchors.last().unwrap().p;
+            assert!((gap.x.abs().max(gap.y.abs()) - 0.09).abs() < 1e-6, "{gap:?}");
+        }
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+}
+
+#[test]
+fn cut_bridges_keep_butt_caps_aligned_with_a_subdivided_edge() {
+    use craft_geom::kurbo::{Affine, BezPath};
+
+    for (transform, half_segment) in [(Affine::IDENTITY, 2e-7), (Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]), 2e-13)] {
+        let (mut s, cut) = setup();
+        s.edit("Subdivide the edge at both bridge endpoints", |doc, _| {
+            let contour = BezPath::from_svg(&format!(
+                "M25 30H0V0H{}H{}H{}H{}H50V30Z",
+                24.75 - half_segment,
+                24.75 + half_segment,
+                25.25 - half_segment,
+                25.25 + half_segment
+            ))
+            .unwrap();
+            let node = doc.node_mut(NodeId(cut)).unwrap();
+            *node.path_data_mut().unwrap() = PathData::from_bezpath(&(transform * contour));
+            node.appearance.items = vec![AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 1.0))];
+            Ok(())
+        })
+        .unwrap();
+        s.execute(CMD, &json!({"bridges": {"count": 1, "width": 0.5}})).expect("the retained straight runs keep both butt caps aligned");
+        let path = s.doc().unwrap().doc.node(NodeId(cut)).unwrap().path_data().unwrap();
+        let [span] = path.subpaths.as_slice() else { panic!("one bridge leaves one open span") };
+        assert!(((span.anchors[0].p - span.anchors.last().unwrap().p).hypot() - 0.5).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn cut_bridges_keep_hpgl_endpoints_apart() {
+    use craft_geom::kurbo::BezPath;
+    use vectorcraft_cut::{Language, Options, encode, plan};
+
+    for (contour, width, accepted) in [
+        ("M25 0H50V30H0V0Z", 0.01, false),
+        ("M25 0H50V30H0V0Z", 0.1, true),
+        // This width exceeds one step along the edge, but its 45 degree projection does not.
+        ("M25 25L50 50L20 80L-30 30L0 0Z", 0.09, false),
+        ("M25 25L50 50L20 80L-30 30L0 0Z", 0.12, true),
+    ] {
+        let (mut s, cut) = setup();
+        s.edit("Set the cutter contour", |doc, _| {
+            let node = doc.node_mut(NodeId(cut)).unwrap();
+            *node.path_data_mut().unwrap() = PathData::from_bezpath(&BezPath::from_svg(contour).unwrap());
+            node.appearance.items = vec![AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 1.0))];
+            Ok(())
+        })
+        .unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let steps = undo_steps(&s);
+        let result = s.execute(CMD, &json!({"bridges": {"count": 1, "width": width}}));
+        if !accepted {
+            assert!(result.expect_err("the bridge is narrower than one step on both axes").to_string().contains("HP-GL"));
+            assert_eq!(s.doc().unwrap().doc, before);
+            assert_eq!(undo_steps(&s), steps);
+            continue;
+        }
+        result.unwrap();
+        let node = s.doc().unwrap().doc.node(NodeId(cut)).unwrap();
+        let (bytes, _) = encode(&plan(&[node], &Options { language: Language::Hpgl, ..Options::default() }).unwrap()).unwrap();
+        let program = std::str::from_utf8(&bytes).unwrap();
+        let start = program.split(';').find_map(|command| command.trim().strip_prefix("PU").filter(|s| !s.is_empty())).unwrap();
+        let draw = program.split(';').filter_map(|command| command.trim().strip_prefix("PD")).next_back().unwrap();
+        let mut coordinates = draw.rsplitn(3, ',');
+        let y = coordinates.next().unwrap();
+        let x = coordinates.next().unwrap();
+        assert_ne!(start, format!("{x},{y}"), "{program}");
+    }
+}
+
+#[test]
 fn cut_bridges_bound_checks_for_joins_created_by_svg_rounding() {
     use craft_geom::kurbo::BezPath;
 
     let bridges = json!({"bridges": {"count": 1, "width": 10.0, "placement": "extremes"}});
     for (case, vertices, turns, vertical, fails) in [
         ("a few turns", 8, true, false, false),
-        ("redundant horizontal lines", 600, false, false, false),
-        ("redundant vertical lines and curves", 600, false, true, false),
-        ("many turns", 600, true, false, true),
+        ("redundant horizontal lines", 960, false, false, false),
+        ("redundant vertical lines and curves", 960, false, true, false),
+        ("many turns", 960, true, false, true),
     ] {
         let (mut s, cut) = setup();
         s.edit("Put short segments in one SVG rounding cell", |doc, _| {
@@ -1874,6 +2102,43 @@ fn cut_bridges_verify_gradient_paint_on_each_retained_span() {
             assert_eq!(s.doc().unwrap().doc, before);
         }
     }
+}
+
+#[test]
+fn cut_bridges_retry_when_an_extreme_subdivision_leaves_an_unpainted_cut() {
+    use craft_geom::kurbo::{BezPath, Point};
+    use vectorcraft_color::{Gradient, GradientGeom, GradientPaint, GradientStop};
+
+    let (mut s, cut) = setup();
+    let cut = NodeId(cut);
+    let mut gradient = GradientPaint::new(Gradient {
+        stops: [(0.0, 1.0), (0.0075, 0.0), (0.2425, 0.0), (0.25, 1.0), (1.0, 1.0)]
+            .map(|(offset, opacity)| GradientStop { opacity, ..GradientStop::new(offset, Color::BLACK) })
+            .to_vec(),
+        ..Gradient::default()
+    });
+    gradient.geom = Some(GradientGeom { start: Point::ORIGIN, end: Point::new(0.0, 100.0), aspect: 1.0, focal: None });
+    let paint = Paint::Gradient(Box::new(gradient));
+    s.edit("Leave the first quarter of each upright edge clear", |doc, _| {
+        let node = doc.node_mut(cut).unwrap();
+        *node.path_data_mut().unwrap() = PathData::from_bezpath(&BezPath::from_svg("M12.5 0H50V100H0V0Z").unwrap());
+        node.appearance.items = vec![AppearanceItem::Stroke(StrokeLayer::new(paint.clone(), 0.01))];
+        Ok(())
+    })
+    .unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let steps = undo_steps(&s);
+    // Even placement has the same centers as the first extreme layout on this contour.
+    let even = json!({"bridges": {"spacing": 25.0, "width": 2.0}});
+    assert!(s.execute(CMD, &even).unwrap_err().to_string().contains("cannot verify paint"));
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(undo_steps(&s), steps);
+
+    s.execute(CMD, &json!({"bridges": {"spacing": 25.0, "width": 2.0, "placement": "extremes"}}))
+        .expect("midpoint subdivision extends each cut into painted parts of the contour");
+    let node = s.doc().unwrap().doc.node(cut).unwrap();
+    assert_eq!(node.path_data().unwrap().subpaths.len(), 16);
+    assert_eq!(node.appearance.stroke_paint(), paint);
 }
 
 #[test]
