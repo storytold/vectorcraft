@@ -394,18 +394,25 @@ impl CanvasTool for SessionTool<'_> {
             return ToolAction::Done;
         }
         // Text typed into a panel's field (its preview) goes to the object it edits before the press can select another.
+        let mut tabs_pick = None;
         if app.session.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.keep_on_switch) {
             let shown_stop = app.session.previews_stop().then(|| app.session.shown_stop());
-            if let Err(e) = app.session.commit_interaction() {
-                app.ui.status = e.to_string();
-            } else if let Some(index) = shown_stop {
-                // The tool press acts on the stop shown by the panel's preview.
-                if let Err(e) = app.run("gradient.selectStop", json!({"index": index})) {
-                    app.ui.status = e.to_string();
+            let tabs_gesture = crate::panels::tabs::owned_position_gesture(&app);
+            match crate::edits::commit_panel_preview(&mut app, tabs_gesture) {
+                Ok(pick) => {
+                    tabs_pick = pick;
+                    // The tool press acts on the stop shown by the gradient panel's preview.
+                    if let Some(index) = shown_stop
+                        && let Err(e) = app.run("gradient.selectStop", json!({"index": index}))
+                    {
+                        app.ui.status = e.to_string();
+                    }
                 }
+                Err(e) => app.ui.status = e.to_string(),
             }
             app.sync_views();
-            app.canvas.committed_preview = true;
+            // An owned Tabs gesture ignores its late events through its settled record.
+            app.canvas.committed_preview = tabs_gesture.is_none();
         }
         let mut ev = pointer_event(PointerKind::Down, pointer, cx);
         // Brush Options' Key Color pick samples the click whatever is held: Cmd or Ctrl lends no selection tool.
@@ -415,20 +422,25 @@ impl CanvasTool for SessionTool<'_> {
         }
         let sampler = key_pick
             || app.ui.trace_ignore_sampler.is_some() && app.session.tool_id() == "eyedropper" && app.session.lent_tool_id(&ev.mods).is_none();
-        if sampler || std::mem::take(&mut app.ui.trace_pick_stale) {
+        let intercepted = sampler || std::mem::take(&mut app.ui.trace_pick_stale);
+        if !intercepted {
+            run_clicks(&mut app, pointer.clicks);
+            // Where the art was grabbed, should a move carry it off the canvas.
+            app.canvas.grab = Some(ev.pos);
+            app.canvas.last_drag = None;
+        }
+        if sampler || !intercepted {
+            dispatch(&mut app, &ev, self.view);
+        }
+        if let Some(pick) = tabs_pick {
+            pick.apply_if_shown(&mut app);
+        }
+        if intercepted {
             // An armed pick takes this press whole, as does the one of the pass that ended a stale pick: no drag or
             // release follows, and it is not a click of a run.
-            if sampler {
-                dispatch(&mut app, &ev, self.view);
-            }
             app.ui.trace_pick_clicks = pointer.clicks;
             return ToolAction::Done;
         }
-        run_clicks(&mut app, pointer.clicks);
-        // Where the art was grabbed, should a move carry it off the canvas.
-        app.canvas.grab = Some(ev.pos);
-        app.canvas.last_drag = None;
-        dispatch(&mut app, &ev, self.view);
         drop(app);
         // The value box's keys after the press reach it now. A press the tool did not get above opens no value box, and
         // the keys after it are dropped when the pass ends.
@@ -522,7 +534,9 @@ impl CanvasTool for SessionTool<'_> {
     }
 
     fn hover(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
-        self.app().canvas.tool_hover = ToolHover::Picked(self.view.screen);
+        let mut app = self.app();
+        app.canvas.tool_hover = ToolHover::picked(self.view, app.session.prefs.anchor_path_labels);
+        drop(app);
         self.send_samples();
         self.send(PointerKind::Move, pointer, cx);
     }
@@ -1045,9 +1059,9 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
         }
     } else if let Some(view) = view {
         let settled = app.view_info();
-        match app.canvas.tool_hover {
-            ToolHover::Picked(screen) if screen == settled.screen => {}
-            _ => app.canvas.tool_hover = ToolHover::Pending,
+        let picked = ToolHover::picked(settled, app.session.prefs.anchor_path_labels);
+        if app.canvas.tool_hover != picked {
+            app.canvas.tool_hover = ToolHover::Pending;
         }
         if let (ToolHover::Pending, Some(ev), PressPhase::Hover) = (app.canvas.tool_hover, rehover, pass.press.phase)
             && free
@@ -1061,7 +1075,7 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
             if let Some(secs) = super::cursor::hover_wait(&mut app.canvas.view_moved, super::ViewKey::of(&view), now) {
                 ui.ctx().request_repaint_after_secs(secs as f32);
             } else if view_info.screen == settled.screen {
-                app.canvas.tool_hover = ToolHover::Picked(settled.screen);
+                app.canvas.tool_hover = picked;
                 dispatch(app, &ev, settled);
             } else {
                 ui.ctx().request_repaint();
