@@ -12885,7 +12885,8 @@ its bounds center when the stroke leaves no paint. Calligraphic and bristle brus
 brush names use the stroke paint, and art, scatter, and pattern brushes use their artwork's paint.
 A pattern whose tile draws nothing contributes no paint. Pattern brush corner tiles count only on paths
 where the brush places them. A scatter brush contributes no paint when its artwork has no geometric
-bounds. If neither the object nor the brushed stroke has visible effects, it also contributes no paint
+bounds. The placement check uses the path length only when the object, the brushed stroke, and every
+enclosing group or layer have no visible effects. In that case, the brush also contributes no paint
 when the first copy falls past the end of the path. For Random size or spacing, the placement check uses
 the smallest value in the corresponding range.
 

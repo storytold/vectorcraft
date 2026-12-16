@@ -176,19 +176,37 @@ fn brush_draws(doc: &Document, node: &Node, stroke: &StrokeLayer, brushes: &Brus
         Some(brush) => {
             let art = *brushes.art.borrow_mut().entry(Arc::as_ptr(brush)).or_insert_with(|| brush_definition_coverage(doc, &brush.kind));
             if matches!(brush.kind, BrushKind::Scatter(_)) {
-                return art.body && scatter_places_copy(node, brush, art.scatter_width, stroke);
+                return art.body && scatter_places_copy(doc, node, brush, art.scatter_width, stroke);
             }
             art.body || ((art.outer_corner || art.inner_corner) && pattern_corners_draw(doc, node, art))
         }
     }
 }
 
-/// Checks whether the first scatter copy fits along a path. Non-path objects and paths with
-/// visible effects on the object or the brushed stroke count as placing a copy.
-fn scatter_places_copy(node: &Node, brush: &Brush, art_width: f64, stroke: &StrokeLayer) -> bool {
+/// Checks the path length only if the object, the brushed stroke, and all enclosing groups and
+/// layers are free of visible effects. All other cases count as placing a copy.
+fn scatter_places_copy(doc: &Document, node: &Node, brush: &Brush, art_width: f64, stroke: &StrokeLayer) -> bool {
     let NodeKind::Path { path, .. } = &node.kind else { return true };
     let mut effects = node.appearance.effects.iter().chain(&stroke.effects);
-    effects.any(|effect| effect.visible) || vectorcraft_brush::scatter_places_copy(brush, art_width, &path.to_bezpath(), stroke)
+    effects.any(|effect| effect.visible)
+        || ancestor_has_visible_effects(doc, node).unwrap_or_default()
+        || vectorcraft_brush::scatter_places_copy(brush, art_width, &path.to_bezpath(), stroke)
+}
+
+fn ancestor_has_visible_effects(doc: &Document, node: &Node) -> Option<bool> {
+    let path = doc.index_path(node.id)?;
+    let (_, ancestors) = path.split_last()?;
+    let mut children = doc.children(None)?;
+    for &index in ancestors {
+        let parent = children.get(index)?;
+        let appearance = &parent.appearance;
+        let mut effects = appearance.effects.iter().chain(appearance.items.iter().flat_map(AppearanceItem::effects));
+        if matches!(parent.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && effects.any(|effect| effect.visible) {
+            return Some(true);
+        }
+        children = parent.children()?;
+    }
+    Some(false)
 }
 
 fn pattern_corners_draw(doc: &Document, node: &Node, art: BrushArtCoverage) -> bool {
