@@ -263,13 +263,21 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
     ) -> Option<Arc<Node>> {
         // Preserve the members that feed a container's own paint or effects, even if a member
         // alone would miss the artboard. A layer without its own paint keeps its name when empty.
+        // The leading members that `Node::editing_children` passes over (a Shaper group's source
+        // art, an Image Trace object's hidden source image) always stay, so the members after them
+        // keep their places.
         let plain_layer = matches!(n.kind, NodeKind::Layer { clip: false, .. });
         let plain_group = matches!(n.kind, NodeKind::Group { clip: false, .. });
         if (plain_layer || plain_group) && n.appearance.items.is_empty() && n.appearance.effects.is_empty() {
+            let skipped = n.children().map_or(0, Vec::len).saturating_sub(n.editing_children().len());
             let mut container = Node::clone(n);
             let children = container.children_mut()?;
-            *children = children.iter().filter_map(|c| kept(c, symbols, regions, renderer, crop)).collect();
-            return (plain_layer || !children.is_empty()).then(|| Arc::new(container));
+            *children = children
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| if i < skipped { Some(c.clone()) } else { kept(c, symbols, regions, renderer, crop) })
+                .collect();
+            return (plain_layer || children.len() > skipped).then(|| Arc::new(container));
         }
         let over = |b: craft_geom::Rect| regions.iter().any(|r| b.x0 <= r.x1 && r.x0 <= b.x1 && b.y0 <= r.y1 && r.y0 <= b.y1);
         let mut holds_instance = false;

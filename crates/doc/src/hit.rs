@@ -2266,6 +2266,18 @@ fn hit_leaf(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Optio
     hit_leaf_at(n, p, opt, symbols).filter(|kind| !opt.fill_only || *kind == HitKind::Fill)
 }
 
+/// Whether `p` hits the trimmed outline of `s` on `path`, for a stroke whose whole outline `p` hits.
+/// `None` when trimming is off on this thread or no curved segment of `path` can have an inner lobe;
+/// the curvature is checked on the subpaths before the full stroke is assembled.
+fn trimmed_path_stroke_hit(path: &PathData, s: &StrokeLayer, rule: FillRule, p: Point, tol: f64) -> Option<bool> {
+    let (trimmed_hit, _, active, may_trim) = TRIMMED_STROKE_HIT.get()?;
+    let curved = || path.subpaths.iter().any(|sp| (0..sp.segment_count()).any(|i| !sp.segment_is_line(i) && may_trim(sp.segment(i), s.width / 2.0)));
+    if !active() || !curved() {
+        return None;
+    }
+    trimmed_hit(s, &path.to_bezpath(), rule, p, tol)
+}
+
 fn hit_leaf_at(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Option<HitKind> {
     #[cfg(test)]
     LEAVES_TESTED.with(|c| c.set(c.get() + 1));
@@ -2313,20 +2325,7 @@ fn hit_leaf_at(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Op
                     if s.join != crate::LineJoin::Round || s.cap != crate::LineCap::Round { s.reach() + opt.tol } else { 0.0 },
                 )
             {
-                // Check curvature directly on the subpaths before assembling the full stroke.
-                if hit
-                    && let Some((trimmed_hit, _, active, may_trim)) = TRIMMED_STROKE_HIT.get()
-                    && active()
-                    && path
-                        .subpaths
-                        .iter()
-                        .any(|sp| (0..sp.segment_count()).any(|i| !sp.segment_is_line(i) && may_trim(sp.segment(i), s.width / 2.0)))
-                {
-                    let bp = path.to_bezpath();
-                    if let Some(hit) = trimmed_hit(s, &bp, *rule, p, opt.tol) {
-                        return if hit { Some(HitKind::Stroke) } else { inside() };
-                    }
-                }
+                let hit = hit && trimmed_path_stroke_hit(path, s, *rule, p, opt.tol).unwrap_or(true);
                 return if hit { Some(HitKind::Stroke) } else { inside() };
             }
             let bp = path.to_bezpath();
