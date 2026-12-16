@@ -51,8 +51,7 @@ const WIDE_LINES: &str =
     "lines wider than 2.11 mm (the widest lineweight) are written at 2.11 mm: Alter Paths for Appearance writes their true width";
 const STROKE_EXTRAS: &str = "stroke alignment, width profiles, arrowheads and brushes are left out (Maximize Editability writes strokes as lines)";
 const STROKE_TRIMMED_LOBES: &str = "strokes on tight curves are written as lines, which paint the inner lobes that stroke trimming leaves out (Alter Paths for Appearance keeps them out)";
-const STROKE_TRIMMED_LOBES_FALLBACK: &str =
-    "a stroke whose trimmed outline could not be filled was written as a line, which paints the inner lobes that stroke trimming leaves out";
+const STROKE_TRIMMED_LOBES_FALLBACK: &str = "a stroke whose trimmed outline could not be filled was written as a line";
 const CLIPPING: &str = "clipping masks are not applied: the art they clip is written whole";
 const DISTORTED_IMAGES: &str = "images changed by Perspective Distort or Free Distort are written as the nearest parallelogram";
 const TYPE_ITEMS: &str = "fills and strokes added to whole type objects are left out of text entities (outline the text to keep them)";
@@ -1007,13 +1006,13 @@ impl<'a> Scene<'a> {
         let Some(rgb) = self.paint_rgb(&st.paint) else { return };
         let plain = stroke::is_plain(st);
         // A linetype has no phase: dashes that start part way into their pattern need outlines. A
-        // line also paints the inner lobes of tight turns that stroke trimming leaves out.
+        // line can also paint the inner lobes of tight turns that stroke trimming leaves out.
         let plain_along = stroke::is_plain_along(bp, st);
         let dash_starts_with_pattern = st.dash.as_ref().is_none_or(starts_with_pattern);
         let lined = plain_along && dash_starts_with_pattern;
         // Alter Paths for Appearance outlines a stroke only when a line can't draw it.
         let width_needs_outline = self.o.alter_paths && !self.line_keeps_width(st.width);
-        let lobe_stroke = if width_needs_outline || ((self.o.alter_paths || appearance) && !lined) {
+        if width_needs_outline || ((self.o.alter_paths || appearance) && !lined) {
             let region = outline(&PathData::from_bezpath(bp), rule, st);
             if !region.is_empty() || !plain || !dash_starts_with_pattern || width_needs_outline {
                 let style = self.style(rgb, st.opacity, None, None);
@@ -1021,13 +1020,10 @@ impl<'a> Scene<'a> {
                 return;
             }
             self.warn(STROKE_TRIMMED_LOBES_FALLBACK);
-            None
-        } else {
-            if !plain {
-                self.warn(STROKE_EXTRAS);
-            }
-            (st.brush.is_none() && stroke::trims_inner_lobes()).then_some(st)
-        };
+        } else if !plain {
+            self.warn(STROKE_EXTRAS);
+        }
+        let lobe_stroke = (st.brush.is_none() && stroke::trims_inner_lobes()).then_some(st);
         let linetype = st.dash.as_ref().filter(|d| d.is_dashed()).map(|d| self.linetype(d));
         let style = self.style(rgb, st.opacity, Some(st.width), linetype);
         self.lines(bp, &style, st.width, lobe_stroke);
@@ -1604,16 +1600,19 @@ fn failed_trimmed_stroke_outline_writes_a_line_and_warning() {
     let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 150.0);
     st.cap = LineCap::Butt;
     let doc = Document::new(100.0, 100.0);
-    let o = DxfOptions { region: doc.artboards[0].rect, version: crate::DxfVersion::R2018, ..DxfOptions::default() };
-    let mut scene = Scene::new(&doc, &o);
-    stroke::with_trim_inner_lobes(true, || {
-        scene.stroke_with_outline(&arc, FillRule::NonZero, &st, |_, _, _| PathData::default());
-    });
-    let out = scene.run();
-    let dxf = std::str::from_utf8(&out.bytes).unwrap();
-    let lines: Vec<_> = dxf.lines().collect();
-    assert!(lines.as_chunks::<2>().0.iter().any(|[code, value]| code.trim() == "0" && *value == "ARC"));
-    assert!(out.warnings.iter().any(|w| w == STROKE_TRIMMED_LOBES_FALLBACK));
+    for (version, entity, paints_lobes) in [(crate::DxfVersion::R2018, "ARC", false), (crate::DxfVersion::R12, "POLYLINE", true)] {
+        let o = DxfOptions { region: doc.artboards[0].rect, version, ..DxfOptions::default() };
+        let mut scene = Scene::new(&doc, &o);
+        stroke::with_trim_inner_lobes(true, || {
+            scene.stroke_with_outline(&arc, FillRule::NonZero, &st, |_, _, _| PathData::default());
+        });
+        let out = scene.run();
+        let dxf = std::str::from_utf8(&out.bytes).unwrap();
+        let lines: Vec<_> = dxf.lines().collect();
+        assert!(lines.as_chunks::<2>().0.iter().any(|[code, value]| code.trim() == "0" && *value == entity));
+        assert!(out.warnings.iter().any(|w| w == STROKE_TRIMMED_LOBES_FALLBACK));
+        assert_eq!(out.warnings.iter().any(|w| w == STROKE_TRIMMED_LOBES), paints_lobes, "{version:?}");
+    }
 }
 
 #[cfg(test)]
