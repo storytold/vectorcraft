@@ -20419,7 +20419,11 @@ cells while they're small) reshape the grid; Lock Grid stops them. `press_key` E
 or of a plane widget, cancels it and puts the grid back. The Plane Switching Widget stays put in a corner
 of the document window (headless: the first artboard's top-left corner); a press on it picks the plane with any tool
 while the grid shows (choosing a perspective tool shows it, and `perspective.grid.show` hides it again with the tool
-still chosen), and the keys 1–4 (`key` with `"1"`…`"4"`) pick the left, horizontal, right and no plane.
+still chosen), and the keys 1–4 (`key` with `"1"`…`"4"`) pick the left, horizontal, right and no plane. The dot
+beside the cube picks no plane and leaves the grid showing; the Hide Grid button (an X in a square, on the cube's
+other side) hides the grid as `perspective.grid.show {visible: false}` does, without an undo step, whatever the tool
+([the help page](https://helpx.adobe.com/illustrator/using/perspective-drawing.html) lists a Hide Grid widget separate
+from the active plane widget).
 `perspective.widget.options {show?, position?, anchorPoint?, gridlineIntersection?}` (Perspective Grid Options,
 double-click the tool) hides it or moves it to `topLeft`, `topRight`, `bottomLeft` or `bottomRight`, and turns the
 two targets of Automatic Plane Positioning on or off (`anchorPoint`: Anchor Point of Perspective Artwork;

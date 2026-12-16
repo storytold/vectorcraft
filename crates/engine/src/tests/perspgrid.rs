@@ -882,6 +882,53 @@ fn the_plane_widget_stays_on_screen_and_takes_clicks_with_any_tool() {
 }
 
 #[test]
+fn the_hide_grid_button_beside_the_plane_widget_hides_the_grid() {
+    let mut s = session();
+    run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+    for zoom in [0.5, 2.0] {
+        let view = ViewInfo {
+            zoom,
+            screen: Some(ScreenFrame { right: craft_geom::Vec2::new(1.0 / zoom, 0.0), down: craft_geom::Vec2::new(0.0, 1.0 / zoom), ..screen() }),
+            ..Default::default()
+        };
+        for corner in WidgetCorner::ALL {
+            run(&mut s, "perspective.widget.options", json!({"position": corner.id()}));
+            for tool in ["perspectiveGrid", "perspectiveSelection"] {
+                s.select_tool(tool, view).unwrap();
+                assert!(grid(&s).visible, "{tool}: choosing it shows the grid");
+                run(&mut s, "perspective.plane.set", json!({"plane": "right"}));
+                let d = &s.doc().unwrap().doc;
+                let place = WidgetPlace { screen: view.screen.as_ref(), corner };
+                let q = grid(&s).hide_button_at(d, 1.0 / view.zoom, place);
+                let x = Point::new((q[0].x + q[2].x) / 2.0, (q[0].y + q[2].y) / 2.0);
+                let dot = face(&s, view, corner, Plane::None);
+                let what = format!("{zoom} {corner:?} {tool}");
+                // The dot only clears the active plane.
+                let n = undo_len(&s);
+                click(&mut s, dot, view);
+                assert_eq!(grid(&s).plane, Plane::None, "{what}");
+                assert!(grid(&s).visible, "{what}");
+                // The Hide Grid button hides the grid, with no undo step, and selects nothing.
+                click(&mut s, x, view);
+                assert!(!grid(&s).visible, "{what}");
+                assert_eq!(undo_len(&s), n, "{what}");
+                assert!(s.doc().unwrap().selection.is_empty(), "{what}");
+                assert!(!s.overlays(view).iter().any(|o| matches!(o, Overlay::GridLine { .. })), "{what}: no grid lines drawn");
+                run(&mut s, "perspective.grid.show", json!({"visible": true}));
+            }
+        }
+    }
+    // A hidden widget has no Hide Grid button.
+    run(&mut s, "perspective.widget.options", json!({"show": false, "position": "topLeft"}));
+    let view = windowed();
+    let q =
+        grid(&s).hide_button_at(&s.doc().unwrap().doc, 1.0 / view.zoom, WidgetPlace { screen: view.screen.as_ref(), corner: WidgetCorner::TopLeft });
+    s.select_tool("selection", view).unwrap();
+    click(&mut s, Point::new((q[0].x + q[2].x) / 2.0, (q[0].y + q[2].y) / 2.0), view);
+    assert!(grid(&s).visible);
+}
+
+#[test]
 fn direct_selection_leaves_a_mesh_point_under_the_plane_widget_unmarked() {
     let mut s = session();
     run(&mut s, "perspective.grid.preset", json!({"kind": 2}));

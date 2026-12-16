@@ -657,13 +657,9 @@ impl PerspectiveGrid {
         self.widget_at(doc, tol, widget::WidgetPlace::default())
     }
 
-    /// Which widget control is at `p`.
-    pub fn widget_hit(&self, doc: &Document, tol: f64, p: Point) -> Option<Plane> {
-        let (faces, (c, r)) = self.widget(doc, tol);
-        if p.distance(c) <= r * 1.5 {
-            return Some(Plane::None);
-        }
-        faces.into_iter().find(|(_, q)| in_quad(q, p)).map(|(pl, _)| pl)
+    /// Which widget control is at `p` (headless placement, see [`Self::widget`]).
+    pub fn widget_hit(&self, doc: &Document, tol: f64, p: Point) -> Option<widget::WidgetHit> {
+        self.widget_hit_at(doc, tol, widget::WidgetPlace::default(), p)
     }
 
     /// The left, right and horizontal plane widgets: where each sits (on its plane: the middle of a
@@ -885,6 +881,19 @@ pub fn grid_overlays_in(doc: &Document, tol: f64, place: Option<widget::WidgetPl
         width: 1.5,
         dashed: false,
     });
+    // The Hide Grid button: an X in a square, unlike the dot's ring.
+    let [a, b, c, d] = g.hide_button_at(doc, tol, place);
+    out.push(Overlay::Highlight { quad: [a, b, c, d], color: [0xff, 0xff, 0xff, 200] });
+    out.push(Overlay::Path { path: crate::xform::polygon(&[a, b, c, d], true), color: [0x40, 0x40, 0x40], width: 1.0, dashed: false });
+    let inset = |p: Point, q: Point| p.lerp(q, 0.25);
+    for (p, q) in [(a, c), (b, d)] {
+        out.push(Overlay::Path {
+            path: crate::xform::polygon(&[inset(p, q), inset(q, p)], false),
+            color: [0x20, 0x20, 0x20],
+            width: 1.5,
+            dashed: false,
+        });
+    }
     out.extend(plane_widget_overlays(&g, tol));
     out
 }
@@ -1218,6 +1227,52 @@ mod tests {
         assert_eq!(v["vpLeft"], json!(g.vp_left - 40.0));
         assert_eq!(v["horizon"], json!(g.horizon + 10.0));
         assert!(!grid_overlays(&d, 1.0).is_empty());
+    }
+
+    #[test]
+    fn the_hide_grid_button_hides_the_grid_and_the_dot_only_clears_the_plane() {
+        let mut d = Document::new(800.0, 600.0);
+        grid(2).store(&mut d);
+        let (s, p) = (Selection::default(), paint());
+        let g = PerspectiveGrid::effective(&d);
+        assert!(g.visible);
+        let centre = |q: &[Point; 4]| Point::new(q.iter().map(|p| p.x).sum::<f64>() / 4.0, q.iter().map(|p| p.y).sum::<f64>() / 4.0);
+        let hide = vec![Action::Exec("perspective.grid.show".into(), json!({"visible": false}))];
+        let clear = vec![Action::Exec("perspective.plane.set".into(), json!({"plane": "none"}))];
+        for zoom in [0.5, 1.0, 4.0] {
+            let screen = crate::ScreenFrame {
+                origin: Point::new(-120.0, 35.0),
+                right: Vec2::new(1.0 / zoom, 0.0),
+                down: Vec2::new(0.0, 1.0 / zoom),
+                size: (900.0, 640.0),
+            };
+            for corner in widget::WidgetCorner::ALL {
+                let mut c = cx(&d, &s, &p);
+                c.screen = Some(screen);
+                c.plane_widget = Some(corner);
+                let place = widget::WidgetPlace { screen: Some(&screen), corner };
+                let x = centre(&g.hide_button_at(&d, c.tol(1.0), place));
+                let (faces, (dot, _)) = g.widget_at(&d, c.tol(1.0), place);
+                // The button is clear of the cube's faces and the dot.
+                assert!(faces.iter().all(|(_, q)| !in_quad(q, x)), "{zoom} {corner:?}");
+                assert!(x.distance(dot) > 20.0 / zoom, "{zoom} {corner:?}");
+                let what = format!("{zoom} {corner:?}");
+                assert_eq!(PerspectiveGridTool::default().pointer(&c, &PointerEvent::new(PointerKind::Down, x.x, x.y)), hide, "{what}");
+                assert_eq!(PerspectiveSelectionTool::default().pointer(&c, &PointerEvent::new(PointerKind::Down, x.x, x.y)), hide, "{what}");
+                assert_eq!(PerspectiveGridTool::default().pointer(&c, &PointerEvent::new(PointerKind::Down, dot.x, dot.y)), clear, "{what}");
+                assert_eq!(PerspectiveSelectionTool::default().pointer(&c, &PointerEvent::new(PointerKind::Down, dot.x, dot.y)), clear, "{what}");
+            }
+        }
+        // On a hidden grid, the Perspective Grid tool's press there shows the grid again.
+        let mut hidden = d.clone();
+        let mut h = g.clone();
+        h.visible = false;
+        h.store(&mut hidden);
+        let c = cx(&hidden, &s, &p);
+        let x = centre(&h.hide_button_at(&hidden, c.tol(1.0), widget::WidgetPlace::default()));
+        let acts = PerspectiveGridTool::default().pointer(&c, &PointerEvent::new(PointerKind::Down, x.x, x.y));
+        assert_eq!(acts.first(), Some(&Action::Exec("perspective.grid.show".into(), json!({"visible": true}))), "{acts:?}");
+        assert!(!acts.contains(&hide[0]), "{acts:?}");
     }
 
     #[test]
