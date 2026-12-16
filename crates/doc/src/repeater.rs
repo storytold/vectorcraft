@@ -862,10 +862,20 @@ fn guide_instances(
     if grid.geometry.is_scatter() {
         let tone_scale = if grid.backdrop.scaling == BackdropMode::BackdropContent { grid.backdrop.scale_max / 100.0 } else { 1.0 };
         let footprint = source.width().hypot(source.height()) * p.scaling / 100.0 * tone_scale;
-        for place in grid.scatter_options.placements(grid.geometry, bounds, footprint) {
-            if !visit(place, &mut work_left)? {
-                break;
-            }
+        // A candidate counts toward the scatter count only once it passes the boundary test. The
+        // first `count` candidates judged must fit the work limit; running out of work on the
+        // later ones, which replace candidates the boundary rejected, keeps the copies placed so far.
+        let required = grid.scatter_options.count as usize;
+        let mut judged = 0usize;
+        let finished = grid.scatter_options.visit(grid.geometry, bounds, footprint, |place| {
+            judged += 1;
+            let accepted = instance(place, &mut work_left)?;
+            let kept = accepted.is_some();
+            result.extend(accepted);
+            Some(kept)
+        });
+        if finished.is_none() && judged <= required {
+            return None;
         }
     } else if grid.geometry == RepeaterGeometry::Sunflower {
         let mut exhausted = false;
@@ -1496,6 +1506,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn scattering_keeps_searching_until_copies_pass_the_boundary_test() {
+        let source = Rect::new(0.0, 0.0, 1.0, 1.0);
+        let triangle = BezPath::from_vec(vec![
+            craft_geom::kurbo::PathEl::MoveTo(Point::new(0.0, 0.0)),
+            craft_geom::kurbo::PathEl::LineTo(Point::new(100.0, 0.0)),
+            craft_geom::kurbo::PathEl::LineTo(Point::new(0.0, 100.0)),
+            craft_geom::kurbo::PathEl::ClosePath,
+        ]);
+        for geometry in [
+            RepeaterGeometry::Random,
+            RepeaterGeometry::Dispersed,
+            RepeaterGeometry::Halton,
+            RepeaterGeometry::Hammersley,
+            RepeaterGeometry::Scattered,
+        ] {
+            for count in [1, 40] {
+                let mut grid = RepeaterGrid { geometry, clipped: false, ..RepeaterGrid::for_source(source) };
+                grid.scatter_options.seed = 1;
+                grid.scatter_options.count = count;
+                let copies = repeater_transforms(&grid, source, &triangle, FillRule::NonZero);
+                assert_eq!(copies.len(), count as usize, "{geometry:?} places {count} copies inside the triangle");
+            }
+        }
+        // The first 80,000 candidates fit the work limit; the retries that run out of work keep the
+        // copies already placed.
+        let mut grid = RepeaterGrid { geometry: RepeaterGeometry::Random, clipped: false, ..RepeaterGrid::for_source(source) };
+        grid.scatter_options.seed = 1;
+        grid.scatter_options.count = 80_000;
+        let copies = checked_repeater_transforms(&grid, source, &triangle, FillRule::NonZero).unwrap_or_default();
+        assert!(copies.len() >= 40_000 && copies.len() < 80_000, "{} copies", copies.len());
     }
 
     #[test]

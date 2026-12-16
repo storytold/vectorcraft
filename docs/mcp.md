@@ -9364,9 +9364,11 @@ The `random`, `dispersed`, `halton`, `hammersley`, and `scattered` geometries po
 using seeded point distributions. `scatterOptions` accepts `count` (1–100,000),
 `minimumSeparation` in points, and `seed` (an unsigned 32-bit integer). Halton also accepts distinct,
 coprime `baseX` and `baseY` values from 2 through 257, defaulting to 2 and 3. Scattered uses at
-least one copy diagonal as the minimum separation. Shapes with limited space may keep fewer
-copies than requested. `randomize: true` advances the seed as one undoable change. Saving with
-the same seed retains the layout.
+least one copy diagonal as the minimum separation. A candidate counts toward `count` only after it
+passes the boundary test, and the layout tries at most 24 candidates per requested copy (400,000
+in all). When the layout's work limit runs out after the first `count` candidates, the copies
+already placed are kept. Shapes with limited space may keep fewer copies than requested. `randomize: true`
+advances the seed as one undoable change. Saving with the same seed retains the layout.
 
 `object.repeat.options` and the Radial, Grid and Mirror commands refuse a selected Repeater.
 
