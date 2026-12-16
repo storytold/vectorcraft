@@ -199,6 +199,7 @@ impl Session {
             link_scan: None,
             plate_scan: None,
             plate_scan_requested: false,
+            preflight_print_art: Default::default(),
             global_edit_options: Default::default(),
             select_similar: crate::cmd::SIMILAR[0].0,
             keyboard_text: false,
@@ -668,6 +669,7 @@ impl Session {
         }
         // Closed (saved or discarded): nothing left to recover.
         let uid = self.docs[index].uid;
+        self.preflight_print_art.forget_document(uid);
         cmd::recovery::forget(self, uid);
         // In a batch, the jobs are dropped when the batch ends without an error.
         if self.batch_stash.is_none() {
