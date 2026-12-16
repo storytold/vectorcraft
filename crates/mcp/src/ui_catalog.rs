@@ -723,7 +723,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "window.pathfinder.compoundShapes",
         "Shape Mode Buttons Make Compound Shapes",
         "",
-        "{} toggles the Compound Shapes add-on's setting: on, the Pathfinder panel's Shape Mode buttons make a compound shape and Alt-click gives the permanent Pathfinder result; off (the default), the other way round. Members of a compound shape selected always take the mode",
+        "{} toggles the Compound Shapes add-on's setting: on, the Shape Mode buttons (the Pathfinder panel's, the Properties panel's and the Contextual Task Bar's Unite) make a compound shape and Alt-click gives the permanent Pathfinder result; off (the default), the other way round. With members of a compound shape selected, a click gives them the mode and Alt-click makes a compound shape of two or more of them, with the setting on or off",
     ),
     (
         "window.taskBar.pin",

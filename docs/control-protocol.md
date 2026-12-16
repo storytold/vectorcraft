@@ -615,10 +615,12 @@ action and flip an aimed, held, or placed arc with a free starting direction (`t
 (`window.quickPenToolbar.reset`). `docs/mcp.md` (Drawing with the Quick Pen tool) says where it sits.
 
 The Compound Shapes add-on's setting, `window.pathfinder.compoundShapes` (omitted params toggle; checked while on; kept with the
-preferences; off by default), swaps what a click and an Alt-click do on the Pathfinder panel's Shape Mode buttons: on, a click makes a
-compound shape (`object.compoundShape.make`) and Alt-click gives the permanent Pathfinder result. Selected members of a compound
-shape always take the clicked mode (`object.compoundShape.setMode`). Its submenu, Object › Plug-ins › Compound Shapes, also lists
-Make, Release and Expand Compound Shape.
+preferences; off by default), swaps what a click and an Alt-click do on the Shape Mode buttons (the Pathfinder panel's, the
+Properties panel's Pathfinder buttons and the Contextual Task Bar's Unite): on, a click makes a compound shape
+(`object.compoundShape.make`) and Alt-click gives the permanent Pathfinder result. With members of a compound shape selected, a
+click gives them the clicked mode (`object.compoundShape.setMode`) and Alt-click makes a compound shape of two or more of them,
+whether the setting is on or off. The setting's submenu, Object › Plug-ins › Compound Shapes, also lists Make, Release and Expand
+Compound Shape.
 
 While the Free Transform tool (E) is active, a small widget appears near the canvas's top left. Its placement area
 excludes the scroll bar strips in modes that show them. The widget holds Constrain above the tool's three modes,

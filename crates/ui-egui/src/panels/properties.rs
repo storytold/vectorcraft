@@ -272,20 +272,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, first: Option<&Node>, n_sel: usiz
         });
     });
     if n_sel > 1 {
-        section(tl!("Pathfinder")).show(ui, |ui, _| {
-            Row::new().show(ui, |ui, _| {
-                for (icon, op) in [
-                    ("squares-unite", "unite"),
-                    ("squares-subtract", "minusFront"),
-                    ("squares-intersect", "intersect"),
-                    ("squares-exclude", "exclude"),
-                ] {
-                    let name = super::pathfinder::operation_name(op).unwrap_or(op);
-                    IconButton::command(IconId::new(icon), CommandRef::new(format!("object.pathfinder.{op}"))).label(name).show(ui);
-                }
-                more_options(ui, "pathfinder", tl!("More Pathfinder options"));
-            });
-        });
+        pathfinder_section(app, ui);
     }
     if anchors != crate::chrome::AnchorControls::None {
         section(tl!("Anchor Point")).show(ui, |ui, _| crate::chrome::anchor_buttons(app, ui, anchors));
@@ -296,6 +283,18 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, first: Option<&Node>, n_sel: usiz
         }
         quick_action_buttons(app, ui);
         appearance_section::global_edit_row(app, ui);
+    });
+}
+
+/// The Pathfinder section, shown for two or more selected objects. Its Shape Mode buttons are the
+/// Pathfinder panel's: Alt read from the click, the Compound Shapes setting and selected
+/// compound-shape members work here too, and the buttons show the selected members' mode (#6333).
+pub(crate) fn pathfinder_section(app: &mut VectorcraftApp, ui: &mut Ui) {
+    section(tl!("Pathfinder")).show(ui, |ui, _| {
+        Row::new().show(ui, |ui, _| {
+            super::pathfinder::shape_mode_buttons(app, ui, ["squares-unite", "squares-subtract", "squares-intersect", "squares-exclude"]);
+            more_options(ui, "pathfinder", tl!("More Pathfinder options"));
+        });
     });
 }
 
