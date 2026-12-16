@@ -43,6 +43,8 @@ pub struct Hooks<'a> {
     /// the bent outlines at their own weight (#6644). `None` when a piece has nothing to bake, and
     /// without this hook nothing in type's outlines is baked.
     pub type_appearance: Outliner<'a>,
+    /// Bake appearance only for visible envelope output.
+    pub visible_appearance_only: bool,
     /// Distort Pattern Fills: the tiles a pattern fill lays (see [`PatternTiles`]).
     pub pattern: Option<PatternTiles<'a>>,
     /// The document whose symbols' art counts toward the instance budget of a Repeat of their
@@ -180,6 +182,14 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     if w.hidden {
         return map_plain_node(n, w);
     }
+    // Live generators use their source appearance before their output reaches this check.
+    let hidden;
+    let w = if w.hooks.visible_appearance_only && (!n.visible || n.is_template()) {
+        hidden = Warper { hooks: Hooks { appearance: None, type_appearance: None, visible_appearance_only: false, ..w.hooks }, ..*w };
+        &hidden
+    } else {
+        w
+    };
     // The clip outline would replace clipping type with its unpainted glyphs, so its fills,
     // strokes, frame and inline art are kept apart from the region first.
     if n.clips()
@@ -785,6 +795,9 @@ pub fn expand_deep_mounted_hooks(n: &Node, hooks: Hooks) -> Node {
 }
 
 fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
+    if hooks.visible_appearance_only && (!n.visible || n.is_template()) {
+        return n.clone();
+    }
     let _generating = Generating::enter();
     if keep_mounted
         && let NodeKind::PlacedDocument(p) = &n.kind

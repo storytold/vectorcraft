@@ -50,7 +50,7 @@ pub use effects::stroke::width_outline;
 pub use fx::{casts_alone, pinned_appearance_for_geometry_edit, plugin_effect_objects, plugin_overlays};
 pub use images::{IMAGE_CACHE_MAX, image_cache_bytes, installed_memory, newly_undecodable, set_image_cache_budget};
 pub use live::expand_live;
-pub use pattern::{render_pattern_swatch, render_pattern_swatch_words};
+pub use pattern::{render_pattern_swatch, render_pattern_swatch_words, strict_pattern_nesting_failures};
 pub use stacked::STACK_WORK_BUDGET;
 pub use vectorcraft_effects as effects;
 pub use vello_cpu;

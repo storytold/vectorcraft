@@ -71,6 +71,11 @@ pub fn art(doc: &Document, n: &Node) -> Option<Node> {
 /// draws them while a 3D and Materials panel control is dragged.
 pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node> {
     let ht = Halftone::of(n)?;
+    // Strict evaluation must see any outline failure in the source. Its dots may omit partial
+    // outlines the canvas draws, so they cannot replace the shared result.
+    if vectorcraft_effects::requires_complete_outlines() {
+        return make(doc, n, &ht, draft);
+    }
     let found = Renderer::new().live_found(&doc.symbol_boxes(), &Arc::new(n.clone()));
     let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     let trim = trim_key();

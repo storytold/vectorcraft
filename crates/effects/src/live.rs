@@ -79,9 +79,18 @@ fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> 
     })
 }
 
+fn with_drawing_hooks<R>(doc: Option<&Document>, f: impl FnOnce(Hooks) -> R) -> R {
+    with_hooks(doc, Vec2::ZERO, |h| f(Hooks { visible_appearance_only: crate::requires_complete_outlines(), ..h }))
+}
+
 /// One level of evaluation of live object `n` ([`live::expand_live_hooks`]).
 pub fn expand_live(doc: Option<&Document>, n: &Node) -> Vec<Node> {
     with_hooks(doc, Vec2::ZERO, |h| live::expand_live_hooks(n, h))
+}
+
+/// One level of live evaluation for drawing, checking only drawn appearance when outlines must be complete.
+pub fn expand_live_for_drawing(doc: Option<&Document>, n: &Node) -> Vec<Node> {
+    with_drawing_hooks(doc, |h| live::expand_live_hooks(n, h))
 }
 
 /// Live object `n` evaluated into a plain group ([`live::expanded_group_hooks`]): Expand.
@@ -99,10 +108,20 @@ pub fn expanded_live_group_charged(doc: Option<&Document>, n: &Node, left: &mut 
     with_hooks(doc, Vec2::ZERO, |h| live::expanded_group_charged(n, h, left))
 }
 
+/// Evaluate a live object for drawing into a plain group.
+pub fn expanded_live_group_for_drawing(doc: Option<&Document>, n: &Node) -> Node {
+    with_drawing_hooks(doc, |h| live::expanded_group_hooks(n, h))
+}
+
 /// `n` with every live object in it replaced by its evaluated art ([`live::expand_deep_hooks`]):
 /// what the exporters write for live objects.
 pub fn expand_live_deep(doc: Option<&Document>, n: &Node) -> Node {
     with_hooks(doc, Vec2::ZERO, |h| live::expand_deep_hooks(n, h))
+}
+
+/// Recursively evaluate live objects for drawing, checking only drawn appearance when outlines must be complete.
+pub fn expand_live_deep_for_drawing(doc: Option<&Document>, n: &Node) -> Node {
+    with_drawing_hooks(doc, |h| live::expand_deep_hooks(n, h))
 }
 
 /// Evaluate live objects for a writer that draws mounted placements rebased to `origin`.

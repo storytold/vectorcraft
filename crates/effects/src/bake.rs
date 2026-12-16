@@ -31,6 +31,7 @@ use crate::reshape::{
     as_art, clip_region_path, clipping_text_outline, dressed, geometry_effects, glyph_outlines, knockout_inside, outline_nested_text,
     paint_type_clip, reshape_leaves,
 };
+use crate::stroke::{TooComplex, try_outline_region};
 use crate::{
     GeomContext, adjust_in_document, apply_geometry_carrying, crop_marks_art, evaluate_container, has_adjustment, has_crop_marks, has_geometry,
     has_instance_row_raster, has_item_geometry, has_pathfinder, is_pathfinder, merged_params, needs_outline, reshape,
@@ -1021,9 +1022,16 @@ pub fn expand_art(d: &mut Document, n: &mut Node, stroke_art: StrokeArt) {
 /// with [`has_transform_art`](crate::has_transform_art) is first made into the art [`reshape`]
 /// makes of it, and each copy is baked this way; the swatches and patterns that live-effect plug-ins
 /// painting their pieces name are looked up in `doc`. `None` when it has neither a stroke to
-/// outline nor a geometry effect, so bending first changes nothing.
+/// outline nor a geometry effect, so bending first changes nothing. Inside an evaluation that
+/// requires complete outlines ([`try_live_outlines`](crate::try_live_outlines)), a stroke too
+/// complex to outline completely is reported as that evaluation's failure.
 pub fn bake_appearance(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    bake_appearance_as(doc, n, true)
+    bake_appearance_as(doc, n, Some(|path, rule, st| Ok(crate::geometry::live_outline_region(path, rule, st)))).ok().flatten()
+}
+
+/// [`bake_appearance`] with an error if a stroke it outlines is too complex to outline completely.
+pub fn try_bake_appearance(doc: Option<&Document>, n: &Node) -> Result<Option<Node>, TooComplex> {
+    crate::try_live_outlines(|| bake_appearance_as(doc, n, Some(try_outline_region)))?
 }
 
 /// [`bake_appearance`] for the glyph outlines of type in an envelope with Distort Appearance:
@@ -1033,21 +1041,24 @@ pub fn bake_appearance(doc: Option<&Document>, n: &Node) -> Option<Node> {
 /// at its own weight, as `.ai` files draw the strokes of type in an envelope (#6644). `None` when
 /// it has no geometry effect, so bending first changes nothing.
 pub fn bake_type_appearance(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    bake_appearance_as(doc, n, false)
+    bake_appearance_as(doc, n, None).ok().flatten()
 }
 
-/// [`bake_appearance`], or with `outline_strokes` false [`bake_type_appearance`].
-fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline_strokes: bool) -> Option<Node> {
+type OutlineStroke = fn(&PathData, FillRule, &StrokeLayer) -> Result<PathData, TooComplex>;
+
+/// Bake path appearance using `outline` for unbrushed strokes, or preserve the strokes if it is `None`.
+/// `Ok(None)` as well when the placement work limit refuses the art.
+fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineStroke>) -> Result<Option<Node>, TooComplex> {
     use vectorcraft_doc::live::reserve_placement_work;
 
     if !reserve_placement_work(|| 0) {
-        return None;
+        return Ok(None);
     }
     if let Some(m) = crate::revolve_art_drawn_in(doc, n).or_else(|| crate::solid_art_drawn_in(doc, n)) {
-        return Some(m);
+        return Ok(Some(m));
     }
     if !matches!(n.kind, NodeKind::Path { clipping: false, guide: false, .. } | NodeKind::Compound { .. }) {
-        return None;
+        return Ok(None);
     }
     // A path whose Transform effect copies it with a gradient, or scales its strokes or moves its
     // patterns: the art Expand Appearance makes of it (each copy an object with its own strokes,
@@ -1056,20 +1067,20 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline_strokes: bool) -
         && let Some(mut m) = reshape(doc, n, None)
     {
         if !reserve_placement_work(|| 0) {
-            return None;
+            return Ok(None);
         }
-        bake_appearance_pieces(doc, &mut m, outline_strokes);
-        return reserve_placement_work(|| 0).then_some(m);
+        bake_appearance_pieces(doc, &mut m, outline)?;
+        return Ok(reserve_placement_work(|| 0).then_some(m));
     }
-    let outlined = |i: &AppearanceItem| outline_strokes && paints(i) && matches!(i, AppearanceItem::Stroke(s) if s.brush.is_none());
+    let outlined = |i: &AppearanceItem| outline.is_some() && paints(i) && matches!(i, AppearanceItem::Stroke(s) if s.brush.is_none());
     let geometric = has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(|i| has_geometry(item_effects(i)));
     if !geometric && !n.appearance.items.iter().any(outlined) {
-        return None;
+        return Ok(None);
     }
     if !reserve_placement_work(|| n.appearance.items.iter().filter(|item| paints(item)).count().saturating_add(1)) {
-        return None;
+        return Ok(None);
     }
-    let (g, rule, ctx, mut m) = leaf_base(n)?;
+    let Some((g, rule, ctx, mut m)) = leaf_base(n) else { return Ok(None) };
     let piece = |path: PathData, rule: FillRule, item: AppearanceItem| {
         let mut p = Node::path(n.id, path, Appearance { items: vec![item], ..Default::default() });
         if let NodeKind::Path { rule: r, .. } = &mut p.kind {
@@ -1081,12 +1092,15 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline_strokes: bool) -
     for (item, carried) in n.appearance.items.iter().zip(&m.appearance.items).filter(|(i, _)| paints(i)) {
         let (ig, mut it) = apply_item(item, carried, &g, &ctx);
         clear_item_effects(&mut it);
-        pieces.push(match &it {
-            AppearanceItem::Stroke(st) if outline_strokes && st.brush.is_none() => {
-                let outline = crate::stroke::outline_region(&ig, rule, st);
+        pieces.push(match (&it, outline) {
+            (AppearanceItem::Stroke(st), Some(outline)) if st.brush.is_none() => {
+                let outline = outline(&ig, rule, st)?;
                 match st.path_gradient() {
                     // A gradient along or across the stroke: its gradient meshes clipped to the outline.
-                    Some(g) => Arc::new(bake_gradient_stroke(n.id, &ig, rule, st, &g.gradient, outline)?),
+                    Some(g) => match bake_gradient_stroke(n.id, &ig, rule, st, &g.gradient, outline) {
+                        Some(group) => Arc::new(group),
+                        None => return Ok(None),
+                    },
                     None => {
                         let effects = st.effects.clone();
                         let fill = FillLayer {
@@ -1107,7 +1121,7 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline_strokes: bool) -
     m.appearance.items.clear();
     m.appearance.contents_index = None;
     m.kind = NodeKind::Group { children: pieces, clip: false };
-    Some(m)
+    Ok(Some(m))
 }
 
 /// Gradient meshes clipped to the stroke outline. The clip group was reserved as a paint item.
@@ -1141,19 +1155,21 @@ fn bake_gradient_stroke(
 }
 
 /// [`bake_appearance_as`] every path and compound path in `n` that it changes, in place.
-fn bake_appearance_pieces(doc: Option<&Document>, n: &mut Node, outline_strokes: bool) {
+/// On error, members baked before the error stay baked. The caller drops `n`.
+fn bake_appearance_pieces(doc: Option<&Document>, n: &mut Node, outline: Option<OutlineStroke>) -> Result<(), TooComplex> {
     if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
-        if let Some(m) = bake_appearance_as(doc, n, outline_strokes) {
+        if let Some(m) = bake_appearance_as(doc, n, outline)? {
             *n = m;
         }
-        return;
+        return Ok(());
     }
     for c in n.children_mut().into_iter().flatten() {
         if !vectorcraft_doc::live::reserve_placement_work(|| 0) {
             break;
         }
-        bake_appearance_pieces(doc, Arc::make_mut(c), outline_strokes);
+        bake_appearance_pieces(doc, Arc::make_mut(c), outline)?;
     }
+    Ok(())
 }
 
 /// A copy of `doc` ready to export: every live geometry effect baked into plain paths, and the

@@ -182,7 +182,7 @@ struct Shapes {
     anchors: usize,
     /// More anchors were asked for than fit; the shapes past the limit were not made.
     too_detailed: bool,
-    /// A clip group's art could not be combined or clipped, so a shape it paints is missing.
+    /// A stroke outline or clip group operation failed, leaving a painted shape missing.
     failed: bool,
 }
 
@@ -239,8 +239,10 @@ fn painted(d: &mut Document, brushes: &[vectorcraft_brush::Brush], n: &Node, out
         NodeKind::Path { .. } | NodeKind::Compound { .. } => {
             fills(n, out);
             // The outline holds a copy of the path for each fill too, which adds nothing new.
-            if let Some(o) = super::pathops::outline_strokes(d, brushes, n) {
-                fills_in(&o, out);
+            match super::pathops::try_outline_strokes_with_retry(d, brushes, n) {
+                Ok((Some(o), _)) => fills_in(&o, out),
+                Ok((None, _)) => {}
+                Err(_) => out.failed = true,
             }
         }
         NodeKind::Group { children, clip: true } => {
