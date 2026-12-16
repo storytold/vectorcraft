@@ -375,6 +375,16 @@ pub fn vector_gradient_source<'a>(doc: &'a Document, sel: &Selection, stroke: bo
     gradient_source_matching(doc, sel, stroke, item, |kind| !matches!(kind, GradientKind::Freeform | GradientKind::Contour))
 }
 
+/// Finds the first editable vector or freeform gradient in selection order and returns its owner and appearance row.
+pub fn annotatable_gradient_source<'a>(
+    doc: &'a Document,
+    sel: &Selection,
+    stroke: bool,
+    item: Option<usize>,
+) -> Option<(Cow<'a, Node>, Option<usize>)> {
+    gradient_source_matching(doc, sel, stroke, item, |kind| kind != GradientKind::Contour)
+}
+
 fn gradient_source_matching<'a>(
     doc: &'a Document,
     sel: &Selection,
