@@ -164,6 +164,22 @@ fn shift_tab_hides_the_panels_and_keeps_the_tools() {
     }
 }
 
+/// A tool `has_options_dialog` names opens a dialog with nothing selected, so the Properties panel's Tool Options
+/// button works for it: a Liquify, a freehand and a drawing tool, and the Blend tool, whose options also have a menu
+/// command that needs a blend. A tool without options, or whose options are a panel or need a selection, is left out.
+#[test]
+fn tools_with_an_options_dialog_open_it_with_nothing_selected() {
+    for tool in ["scallop", "paintbrush", vectorcraft_tools::circle::ID, "blend", "shapeBuilder", "eyedropper"] {
+        assert!(has_options_dialog(tool), "{tool}");
+        let mut app = windowed(app_with(300, 200));
+        open_options(&mut app, tool).unwrap_or_else(|e| panic!("{tool}: {e}"));
+        assert!(tool_dialog(&app).is_some(), "{tool} opens a dialog");
+    }
+    for tool in ["pen", "gradient", "rotate", "typeOnPath", "artboard"] {
+        assert!(!has_options_dialog(tool), "{tool}");
+    }
+}
+
 /// A double-click on a tool's button opens what `open_options` opens: the artboard's, a graph's and the tools' dialogs
 /// (each with what it needs selected), the view fits for Hand and Zoom, and a tool without options refuses.
 #[test]

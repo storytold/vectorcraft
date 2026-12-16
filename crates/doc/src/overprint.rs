@@ -401,36 +401,40 @@ impl Document {
     }
 }
 
-/// Whether any fill or stroke of `n`'s subtree overprints, characters' too, and with `images` an
-/// image's color.
-fn overprints_anywhere(n: &Node, images: bool) -> bool {
+/// Whether any requested kind of paint overprints within `n`'s subtree.
+fn overprints_anywhere(n: &Node, images: bool, characters: bool) -> bool {
     n.appearance.items.iter().any(|i| i.overprint())
         || (images && n.extras().colorize_overprint)
-        || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke))
-        || n.children().is_some_and(|c| c.iter().any(|c| overprints_anywhere(c, images)))
+        || (characters && matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke)))
+        || n.children().is_some_and(|c| c.iter().any(|c| overprints_anywhere(c, images, characters)))
 }
 
 /// Stop every fill and stroke of `a`'s subtree overprinting (characters' too), copying only the
 /// nodes on the way to them.
 pub fn clear_overprints(a: &mut Arc<Node>) {
-    clear(a, true);
+    clear(a, true, true);
 }
 
 /// [`clear_overprints`] for fills, strokes and characters only: the colors of images keep their
 /// overprint ([`crate::NodeExtras::colorize_overprint`]).
 pub fn clear_paint_overprints(a: &mut Arc<Node>) {
-    clear(a, false);
+    clear(a, false, true);
 }
 
-fn clear(a: &mut Arc<Node>, images: bool) {
-    if !overprints_anywhere(a, images) {
+/// Clear flags already simulated on appearance rows and images. Characters are simulated by the text renderer.
+pub fn clear_appearance_overprints(a: &mut Arc<Node>) {
+    clear(a, true, false);
+}
+
+fn clear(a: &mut Arc<Node>, images: bool, characters: bool) {
+    if !overprints_anywhere(a, images, characters) {
         return;
     }
     let n = Arc::make_mut(a);
     for it in &mut n.appearance.items {
         *it.overprint_mut() = false;
     }
-    if let NodeKind::Text(t) = &mut n.kind {
+    if characters && let NodeKind::Text(t) = &mut n.kind {
         for r in &mut t.runs {
             (r.style.overprint_fill, r.style.overprint_stroke) = (false, false);
         }
@@ -440,7 +444,7 @@ fn clear(a: &mut Arc<Node>, images: bool) {
         n.extras_mut().colorize_overprint = false;
     }
     for c in n.children_mut().into_iter().flatten() {
-        clear(c, images);
+        clear(c, images, characters);
     }
 }
 

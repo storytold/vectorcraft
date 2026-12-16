@@ -15,14 +15,15 @@ use craft_geom::Rect;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::Document;
+use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
 use super::super::{EngineError, NodeId, Result, Session, bad, bool_or, str_param};
 use super::encode::{add_note, single_artboard};
 use super::export::{export_crop, export_reads, isolated, selected_artwork, without_artboards};
 use super::naming::{self, NameParts};
 use super::{
-    ARTBOARD_PARAMS, ArtboardPick, Format, Note, artboard_file_names_keeping_dots, create_dir, distinct_names_by, encode_with_notes, merge,
-    note_texts, unique_file_names_keeping_dots, with_black_output, writable, write_file,
+    ARTBOARD_PARAMS, ArtboardPick, Format, Note, artboard_file_names_keeping_dots, create_dir, distinct_names_by, merge, note_texts,
+    unique_file_names_keeping_dots, with_black_output, writable, write_file,
 };
 
 const C: &str = "document.exportForScreens";
@@ -1237,7 +1238,10 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
     // a selection are written on a page of their own bounds, which Include Bleed doesn't grow.
     let ungrown = (grown && o.assets.is_none() && o.layers.is_none() && o.selection.is_none()).then_some(original);
     let crop = rows.iter().any(|r| r.format.id != "pdf");
-    let items = items(&doc, &o, selection, &selected, &naming.filename, crop, true)?;
+    let trim_inner_lobes = trims_inner_lobes();
+    let (items, crop_lobe_fallback) =
+        with_trim_inner_lobes(trim_inner_lobes, || with_lobe_fallback(|| items(&doc, &o, selection, &selected, &naming.filename, crop, true)));
+    let items = items?;
     for row in rows.iter().filter(|row| row.format.raster) {
         for item in &items {
             row.options_for(item.region, item.artboard)?;
@@ -1283,7 +1287,9 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
             Ok(Row { options: merge(with_black_output(s, C, &r.options)?, fill.clone()), ..r })
         })
         .collect::<Result<Vec<_>>>()?;
-    let export = ScreenExport { cmd: C, o, rows, naming, items, unused, hidden: None, ungrown };
+    let st = s.doc()?;
+    let link_paths = (st.path.clone(), st.links_from.clone());
+    let export = ScreenExport { cmd: C, o, rows, naming, items, unused, trim_inner_lobes, crop_lobe_fallback, hidden: None, ungrown, link_paths };
     match &mut s.screens_hand_off {
         Some(slot) => {
             *slot = Some(export);
@@ -1374,6 +1380,10 @@ pub struct ScreenExport {
     items: Vec<Item>,
     /// The notes on options the files don't read ([`unused_option_notes`]).
     unused: Vec<String>,
+    /// Whether to trim inner stroke lobes, as set when the export was prepared.
+    trim_inner_lobes: bool,
+    /// Whether evaluating art for a crop kept a stroke's inner lobes.
+    crop_lobe_fallback: bool,
     /// The export folder and the name the request that prepared the export may see it by, when the
     /// folder came from the `exportPreset` and is outside that request's read roots: the reply and
     /// the errors of [`ScreenExport::write`] name it as [`export_for_screens`] does.
@@ -1381,6 +1391,7 @@ pub struct ScreenExport {
     /// Include Bleed with artboards: the document with the artboards as they are, which PDF rows
     /// write (the items hold the artboards grown by the bleed).
     ungrown: Option<Arc<Document>>,
+    link_paths: (Option<String>, Option<String>),
 }
 
 impl Session {
@@ -1427,7 +1438,8 @@ impl ScreenExport {
         let cmd = self.cmd;
         let hidden = self.hidden.take();
         // A refusal names `assets.export` when that command prepared the export, as its reply does.
-        let r = encode_and_write(self, writer).map_err(|e| if cmd == C { e } else { crate::cmd::assets::of_cmd(cmd, e) });
+        let r = with_trim_inner_lobes(self.trim_inner_lobes, || encode_and_write(self, writer))
+            .map_err(|e| if cmd == C { e } else { crate::cmd::assets::of_cmd(cmd, e) });
         match hidden {
             Some((folder, name)) => {
                 let mut r = r.map_err(|e| super::access::naming_as(e, &folder, &name))?;
@@ -1441,7 +1453,8 @@ impl ScreenExport {
 
 /// [`ScreenExport::write`].
 fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
-    let ScreenExport { o, rows, naming, items, unused, ungrown, .. } = export;
+    let ScreenExport { o, rows, naming, items, unused, crop_lobe_fallback, ungrown, link_paths, .. } = export;
+    let base = crate::cmd::links::LinkBase::of_files(link_paths.0.as_deref(), link_paths.1.as_deref());
     let folder = o.folder.as_deref().filter(|f| !f.is_empty());
     if let Some(dir) = folder {
         create_dir(dir)?;
@@ -1460,6 +1473,9 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
     for text in unused {
         add_note(&mut notes, Note::setting(text));
     }
+    if crop_lobe_fallback {
+        add_note(&mut notes, Note::loss(STROKE_OUTLINE_LOBES));
+    }
     // The document a PDF row writes: with Include Bleed, the artboards as they are.
     let pdf_doc = ungrown.as_deref();
     // A PDF page of an artboard has the artboard as its trim, with or without Include Bleed. A
@@ -1468,7 +1484,7 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
     let artboard_page = o.assets.is_none() && o.layers.is_none() && o.selection.is_none();
     let mut write = |doc: &Document, format: &str, options: &Value| -> Result<Vec<u8>> {
         // The steps are the files: an encoder's own steps (artboards, pages) are not reported.
-        let (bytes, given) = vectorcraft_doc::cancel::quiet(|| encode_with_notes(doc, format, options))?;
+        let (bytes, given) = vectorcraft_doc::cancel::quiet(|| super::encode::encode_with_notes_and_base(doc, format, options, base))?;
         for n in given.into_iter().filter(|n| artboard_page || !super::pdf::is_short_of_bleed(&n.text)) {
             add_note(&mut notes, n);
         }

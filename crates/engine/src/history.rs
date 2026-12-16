@@ -1,4 +1,4 @@
-use super::{Arc, Document, Selection};
+use super::{Arc, Document, NodeId, Selection};
 
 #[cfg(test)]
 thread_local! {
@@ -9,16 +9,20 @@ thread_local! {
 /// One undo step.
 #[derive(Debug)]
 pub struct HistoryEntry {
+    /// Whether this redo step reapplies an edit from the open undo group.
+    pub(crate) group_redo: bool,
     pub label: String,
     /// Forward identity edits committed by this step, shared by Undo and Redo.
     pub(crate) swatch_edits: Vec<crate::swatch_state::SwatchEdit>,
+    /// Identity stamps for SVG Source objects this step restores after Undo frees their numeric IDs.
+    pub(crate) svg_source_targets: Vec<(NodeId, u64)>,
     /// The document as it was. It keeps no lookup cache ([`Document::drop_lookup_cache`]): a
     /// table per step would add up, and undoing builds it again once.
     pub doc: Arc<Document>,
     /// The selection as it was, shared with the neighbouring steps that have the same one.
     pub selection: Arc<Selection>,
     /// Roughly the memory this step keeps of its own: the unshared document data
-    /// ([`Document::retained_bytes`]) plus owned paint snapshots and swatch identity edits.
+    /// ([`Document::retained_bytes`]) plus owned paint snapshots and identity edits.
     pub bytes: usize,
     /// The same the other way round: what that next state keeps that `doc` doesn't share. Undoing
     /// (redoing) this step makes a step that keeps the next state: this is its `bytes`.
@@ -35,7 +39,7 @@ pub struct HistoryEntry {
     /// Original and changed new-art paints, only for steps that change them: a document color mode
     /// change, and a pattern Cancel, Delete or rename that clears or renames a pattern paint.
     pub(crate) color_mode_paints: Option<(vectorcraft_tools::PaintDefaults, vectorcraft_tools::PaintDefaults)>,
-    /// Owned new-art snapshots and swatch edits included in both directional estimates.
+    /// Owned new-art snapshots and identity edits included in both directional estimates.
     metadata_bytes: usize,
     /// The state that changes without an undo step as the next state had it: undo and redo compare
     /// it with `doc` to tell what the step changed.
@@ -57,8 +61,10 @@ impl Clone for HistoryEntry {
         #[cfg(test)]
         ENTRY_CLONES.with(|n| n.set(n.get() + 1));
         HistoryEntry {
+            group_redo: self.group_redo,
             label: self.label.clone(),
             swatch_edits: self.swatch_edits.clone(),
+            svg_source_targets: self.svg_source_targets.clone(),
             doc: self.doc.clone(),
             selection: self.selection.clone(),
             bytes: self.bytes,
@@ -117,6 +123,7 @@ impl HistoryEntry {
         HistoryEntry {
             label,
             swatch_edits: vec![],
+            svg_source_targets: vec![],
             doc,
             selection,
             bytes,
@@ -125,6 +132,7 @@ impl HistoryEntry {
             named: None,
             effect: None,
             serial: next_serial(),
+            group_redo: false,
             color_mode_paints: None,
             metadata_bytes: 0,
             unrecorded: Arc::new(crate::cmd::Unrecorded::of(next)),
@@ -169,6 +177,7 @@ impl HistoryEntry {
         HistoryEntry {
             label,
             swatch_edits: vec![],
+            svg_source_targets: vec![],
             doc,
             selection,
             bytes: costs.next_bytes,
@@ -177,6 +186,7 @@ impl HistoryEntry {
             named: None,
             effect: None,
             serial: next_serial(),
+            group_redo: false,
             color_mode_paints: None,
             metadata_bytes: 0,
             unrecorded: Arc::new(crate::cmd::Unrecorded::of(now)),
@@ -187,7 +197,7 @@ impl HistoryEntry {
         }
     }
 
-    /// Recount separately owned paint snapshots and swatch identity edits.
+    /// Recount separately owned paint snapshots and identity edits.
     pub(crate) fn recost_paints(&mut self) {
         let owned = |p: &vectorcraft_tools::PaintDefaults| {
             std::mem::size_of::<vectorcraft_tools::PaintDefaults>()
@@ -199,6 +209,7 @@ impl HistoryEntry {
         let bytes = self.color_mode_paints.as_ref().map_or(0, |(before, after)| owned(before).saturating_add(owned(after)));
         let bytes = bytes
             + self.swatch_edits.capacity() * std::mem::size_of::<crate::swatch_state::SwatchEdit>()
+            + self.svg_source_targets.capacity() * std::mem::size_of::<(NodeId, u64)>()
             + self.swatch_edits.iter().map(|e| e.heap_bytes()).sum::<usize>();
         self.bytes = self.bytes.saturating_sub(self.metadata_bytes).saturating_add(bytes);
         self.next_bytes = self.next_bytes.saturating_sub(self.metadata_bytes).saturating_add(bytes);
@@ -298,6 +309,15 @@ pub(crate) struct HistoryMark {
     limit: usize,
     byte_budget: usize,
     rewrites: u64,
+    /// Taken while an enclosing mark held the history: the enclosing mark keeps the hold, its
+    /// limits and the redo steps it set aside.
+    nested: Option<Nested>,
+}
+
+/// The state of the enclosing hold when a nested [`HistoryMark`] was taken.
+struct Nested {
+    /// Whether the enclosing hold had already set the redo steps aside.
+    set_aside: bool,
 }
 
 /// One stack of a [`HistoryMark`].
@@ -428,14 +448,21 @@ impl History {
     /// A [`HistoryMark`] of the history now. Until [`History::release`] or [`History::put_back`],
     /// [`History::trim`] lets no step go, so the steps under the newest one stay where they are, and
     /// [`History::clear_redo`] sets the redo steps aside.
+    /// While the history is already held, the mark is nested: releasing it leaves the enclosing
+    /// hold in place, and putting it back restores the stacks and keeps that hold.
     pub(crate) fn mark(&mut self) -> HistoryMark {
-        let mark = HistoryMark {
+        let mut mark = HistoryMark {
             undo: StackMark::of(&self.undo),
             redo: StackMark::of(&self.redo),
             limit: self.limit,
             byte_budget: self.byte_budget,
             rewrites: self.rewrites,
+            nested: None,
         };
+        if self.held {
+            mark.nested = Some(Nested { set_aside: self.set_aside.is_some() });
+            return mark;
+        }
         self.limit = usize::MAX;
         self.byte_budget = usize::MAX;
         self.held = true;
@@ -443,10 +470,15 @@ impl History {
         mark
     }
 
-    /// Removes the redo steps, as a new step does. While held ([`History::mark`]) the first call
-    /// keeps them for [`History::put_back`].
-    pub(crate) fn clear_redo(&mut self) {
-        if self.held && self.set_aside.is_none() {
+    /// Clears the redo steps, saving them for a cancelable group when given. A held checkpoint
+    /// ([`History::mark`]) also keeps its first cleared stack for [`History::put_back`].
+    pub(crate) fn clear_redo(&mut self, group_redo: Option<&mut Vec<HistoryEntry>>) {
+        if let Some(group_redo) = group_redo {
+            *group_redo = std::mem::take(&mut self.redo);
+            if self.held && self.set_aside.is_none() {
+                self.set_aside = Some(group_redo.clone());
+            }
+        } else if self.held && self.set_aside.is_none() {
             self.set_aside = Some(std::mem::take(&mut self.redo));
         } else {
             self.redo.clear();
@@ -455,6 +487,9 @@ impl History {
 
     /// Keeps the history as it is now: the limits `mark` held back apply again.
     pub(crate) fn release(&mut self, mark: &HistoryMark) {
+        if mark.nested.is_some() {
+            return;
+        }
         self.held = false;
         self.set_aside = None;
         self.limit = mark.limit;
@@ -465,12 +500,18 @@ impl History {
     /// Gives the history back as it was at `mark`. → `false` when that is not possible: an undo or
     /// redo step under the newest one was removed or changed in place since.
     pub(crate) fn put_back(&mut self, mark: HistoryMark) -> bool {
-        if let Some(redo) = self.set_aside.take() {
+        // A nested mark gives back only the redo steps set aside after it was taken.
+        if mark.nested.as_ref().is_none_or(|n| !n.set_aside)
+            && let Some(redo) = self.set_aside.take()
+        {
             self.redo = redo;
         }
         let undo = mark.undo.put_back(&mut self.undo);
         let redo = mark.redo.put_back(&mut self.redo);
         let intact = self.rewrites == mark.rewrites && undo && redo;
+        if mark.nested.is_some() {
+            return intact;
+        }
         self.held = false;
         self.limit = mark.limit;
         self.byte_budget = mark.byte_budget;

@@ -245,14 +245,13 @@ fn remap_corner_anchors(sel: &mut Selection, id: NodeId, before: &[Vec<usize>], 
 /// Snap pixel-aligned path `id`, or the pixel-aligned compound path that holds it, to the pixel
 /// grid again, with `sel` following its anchors when the snap cuts its Live Corners again with a
 /// different layout ([`remap_corner_anchors`]).
-fn snap_keeping_selection(d: &mut Document, id: NodeId, sel: &mut Selection, before: Option<&[Vec<usize>]>) {
+fn snap_keeping_selection(d: &mut Document, id: NodeId, sel: &mut Selection, before: Option<&[Vec<usize>]>) -> bool {
     let top = compound_or_self(d, id);
-    if let Some(n) = d.node_mut(top) {
-        super::object::snap_if_aligned(n);
-    }
+    let snapped = d.node_mut(top).is_some_and(super::object::snap_if_aligned);
     if let (Some(before), Some(after)) = (before, corner_sources(d, id)) {
         remap_corner_anchors(sel, id, before, &after);
     }
+    snapped
 }
 
 /// Whether `apply` on a copy of the active document, followed by the pixel-grid snap that
@@ -511,7 +510,7 @@ pub(crate) fn keeps_handle_angles(s: &mut Session, p: &Value, cmd: &str) -> Resu
 /// [`transform_selected`] on the active document's selection, as one undo step `label`. A
 /// transform other than a move also transforms the selected ruler guides
 /// ([`Document::transform_ruler_guides`], with `angled` for those turned to an angle). Returns the ids of the
-/// guide paths that adds.
+/// guide paths that adds and whether pixel alignment changed the edited art.
 pub(crate) fn transform_anchors(
     s: &mut Session,
     label: &str,
@@ -519,7 +518,7 @@ pub(crate) fn transform_anchors(
     sc: Scaling,
     interpolate: bool,
     angled: vectorcraft_doc::AngledGuides,
-) -> Result<Vec<NodeId>> {
+) -> Result<(Vec<NodeId>, bool)> {
     let sel = s.doc()?.selection.clone();
     // As [`transform_selected`] tells a move apart, which moves the guides itself.
     let c = xf.as_coeffs();
@@ -529,10 +528,13 @@ pub(crate) fn transform_anchors(
         let ancestors = doc.ancestry(id)?;
         whole.iter().any(|id| ancestors.contains(id)).then_some((xf, sc))
     };
-    s.edit_with_mesh_effect(label, super::globaledit::MeshEffect::Transform(&transform_mesh), |doc, live| {
-        transform_selected(doc, &sel, live, &BTreeSet::new(), xf, sc, interpolate)?;
-        Ok(if is_translation { vec![] } else { doc.transform_ruler_guides(live, xf, angled) })
-    })
+    let mesh_effect = super::globaledit::MeshEffect::Transform(&transform_mesh);
+    let ((guides, snapped), refreshed) = s.edit_reporting_snap(label, mesh_effect, |doc, live| {
+        let snapped = transform_selected(doc, &sel, live, &BTreeSet::new(), xf, sc, interpolate)?;
+        let guides = if is_translation { vec![] } else { doc.transform_ruler_guides(live, xf, angled) };
+        Ok((guides, snapped))
+    })?;
+    Ok((guides, snapped || refreshed))
 }
 
 /// Apply `xf` to the direct-selected anchors, their handles with them, and (with `sc`) to the
@@ -542,7 +544,7 @@ pub(crate) fn transform_anchors(
 /// are re-mapped ([`move_interpolating_handles`]). A path with rounded Live Corners keeps them
 /// ([`transform_live_corner_anchors`]), and `live_sel` follows its anchors when the recut changes
 /// them, except for the paths in `plain`, which are edited anchor by anchor.
-fn transform_selected(
+pub(super) fn transform_selected(
     doc: &mut Document,
     sel: &Selection,
     live_sel: &mut Selection,
@@ -550,11 +552,12 @@ fn transform_selected(
     xf: craft_geom::Affine,
     sc: Scaling,
     interpolate: bool,
-) -> Result<()> {
+) -> Result<bool> {
     let ids = super::edit::outermost(doc, sel.objects.clone());
     let c = xf.as_coeffs();
     let is_translation = (c[0] - 1.0).abs() < 1e-9 && c[1].abs() < 1e-9 && c[2].abs() < 1e-9 && (c[3] - 1.0).abs() < 1e-9;
     let delta = craft_geom::Vec2::new(c[4], c[5]);
+    let mut snapped = false;
     for id in &ids {
         match sel.anchors.get(id) {
             Some(set)
@@ -563,7 +566,7 @@ fn transform_selected(
                     && let Some(before) = corner_sources(doc, *id)
                     && transform_live_corner_anchors(doc, *id, set, xf, interpolate).is_some() =>
             {
-                snap_keeping_selection(doc, *id, live_sel, Some(&before));
+                snapped |= snap_keeping_selection(doc, *id, live_sel, Some(&before));
             }
             Some(set) => {
                 let path = path_mut(doc, *id)?;
@@ -581,16 +584,14 @@ fn transform_selected(
                 // A pixel-aligned path, or the pixel-aligned compound path that holds it, snaps
                 // to the pixel grid again after its anchors move.
                 let top = compound_or_self(doc, *id);
-                if let Some(n) = doc.node_mut(top) {
-                    super::object::snap_if_aligned(n);
-                }
+                snapped |= doc.node_mut(top).is_some_and(super::object::snap_if_aligned);
             }
             None => {
                 if let Some(n) = doc.node_mut(*id) {
                     n.transform(xf, sc);
-                    super::object::keep_pixel_aligned(n, sc);
+                    snapped |= super::object::keep_pixel_aligned(n, sc);
                 }
-                super::object::keep_compound_aligned(doc, *id, sc);
+                snapped |= super::object::keep_compound_aligned(doc, *id, sc);
             }
         }
     }
@@ -599,7 +600,7 @@ fn transform_selected(
             doc.edit_ruler_guide(i, |g| *g = g.moved(delta));
         }
     }
-    Ok(())
+    Ok(snapped)
 }
 
 /// Move the anchors `set` of `path` by `d`, their handles with them, then re-map the two handles
@@ -3006,6 +3007,7 @@ mod tests {
         Selection {
             objects: vec![NodeId(90), NodeId(91)],
             anchors: [(NodeId(90), [(0, 3)].into())].into(),
+            pen_endpoint: vectorcraft_doc::selection::PenEndpoint(Some((NodeId(90), (0, 3)))),
             segments: [(NodeId(91), [(0, 1)].into())].into(),
             key: Some(NodeId(90)),
             target: Some(NodeId(91)),

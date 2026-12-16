@@ -4,6 +4,11 @@ use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::pattern::{PatternEdit, RepeatSpec, pattern_paint};
 use vectorcraft_doc::{Appearance, ColorMode, NodeId, NodeKind};
 
+thread_local! {
+    /// Report a fallback on the next tile rasterization, independently of the path union budget.
+    pub(super) static REPORT_LOBE_FALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// A 20×20 tile with a red 10×10 square in its top-left corner.
 fn doc_with_pattern(tt: TileType) -> Document {
     let mut d = Document::new(200.0, 200.0);
@@ -275,6 +280,27 @@ fn kept_tiles_count_the_images_they_could_not_decode() {
         assert!(failed, "frame {n}");
     }
     assert_eq!(rasterized, 1, "the later frames draw from the tile kept");
+}
+
+/// A tile warmed outside a reporting scope still reports its stroke fallback when reused.
+#[test]
+fn kept_tiles_report_a_stroke_lobe_fallback() {
+    use crate::effects::stroke::with_trim_inner_lobes;
+
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    let (fallback, rasterized) = crate::tests_fontchange::with_fonts_unchanged(|| {
+        with_trim_inner_lobes(true, || {
+            let d = doc_with_pattern(TileType::Grid);
+            let mut r = Renderer::new();
+            let start = tiles_rasterized();
+            REPORT_LOBE_FALLBACK.set(true);
+            frame(&mut r, &d, 1.0);
+            let (_, fallback) = with_lobe_fallback(|| frame(&mut r, &d, 1.0));
+            (fallback, tiles_rasterized() - start)
+        })
+    });
+    assert_eq!(rasterized, 1, "the second render reuses the tile");
+    assert!(fallback);
 }
 
 /// The images in a pattern's tile are drawn as the frame draws images (File Handling › Display
@@ -883,5 +909,35 @@ fn pattern_swatch_uses_the_brush_plate_in_each_color_mode() {
         assert!(after[0] < 40 && after[1] < 40 && after[2] < 40 && after[3] > 224, "{mode:?}: {after:?}");
         assert!(render_pattern_swatch(&doc, "Missing", 40).is_none());
         doc.brush_plate = None;
+    }
+}
+
+#[test]
+fn pattern_tiles_replay_contour_fallbacks_when_cached() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+
+    for over_budget in [true, false] {
+        let mut doc = doc_with_pattern(TileType::Grid);
+        let def = &mut doc.patterns[0];
+        let mut path = shapes::rectangle(Rect::new(1.0, 1.0, 9.0, 9.0));
+        if over_budget {
+            for _ in 0..1000 {
+                path.subpaths.extend(shapes::rectangle(Rect::new(2.0, 2.0, 3.0, 3.0)).subpaths);
+            }
+        }
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Contour, stops))));
+        def.art = vec![Arc::new(Node::path(NodeId(901), path, Appearance::basic(paint, Paint::None, 0.0)))];
+        let mut renderer = Renderer::new();
+        let draws = DRAWN.with(std::cell::Cell::get);
+        let first = renderer.render(&doc, 200, 200, Affine::IDENTITY, &Default::default());
+        let fallbacks = renderer.stats.contour_fallbacks;
+        let after = DRAWN.with(std::cell::Cell::get);
+        assert!(after > draws, "the tile was rasterized");
+        assert_eq!(fallbacks > 0, over_budget);
+        let second = renderer.render(&doc, 200, 200, Affine::IDENTITY, &Default::default());
+        assert_eq!(DRAWN.with(std::cell::Cell::get), after, "second draw used the cached tile");
+        assert_eq!(renderer.stats.contour_fallbacks, fallbacks);
+        assert!(first.pixels == second.pixels);
     }
 }

@@ -851,6 +851,7 @@ fn write_file(path: &str, bytes: &[u8]) -> Result<(), String> {
 /// the framework's.
 pub(crate) fn services(window: Parent) -> Services {
     let probe_window = window.clone();
+    let print = printing::SystemPrint::new(&window);
     Services {
         // Every format Copy offers and Paste reads. Its calls are marked for the hang report (`hang_watch`).
         clipboard: Some(Box::new(vectorcraft_ui_egui::hang_beacon::Marked(clipboard::system_clipboard(window)))),
@@ -858,6 +859,8 @@ pub(crate) fn services(window: Parent) -> Services {
         clipboard_read_later: Some(Box::new(clipboard::prepare_paste)),
         #[cfg(windows)]
         clipboard_written_sequence: Some(clipboard::written_sequence),
+        #[cfg(target_os = "macos")]
+        clipboard_changes: Some(Box::new(clipboard::change_count)),
         // Linux checks whether Paste has something to take on a background thread: an X11 clipboard
         // owner that never answers holds a text read for up to 4 s for each format it tries, and
         // quitting waits up to `craft::platform::clipboard::PROBE_STOP_WAIT` for that thread. Windows
@@ -888,7 +891,7 @@ pub(crate) fn services(window: Parent) -> Services {
         check_application: Some(Box::new(|p| check_app(std::path::Path::new(p)))),
         open_in_application: Some(Box::new(open_in_application)),
         // File → Print: the system's printers and print queue.
-        print: Some(Box::new(printing::SystemPrint::default())),
+        print: Some(Box::new(print)),
         // The tablet driver's Wintab context, which reads an airbrush pen's finger wheel, opens
         // only while the active tool uses the wheel.
         #[cfg(all(windows, not(target_vendor = "win7")))]

@@ -2478,6 +2478,33 @@ fn segment_preview_rejects_stale_indices_and_missing_geometry() {
     assert!(target.overlay(&cx(&d, &selection, &paint)).is_none());
 }
 
+/// A segment hidden by trimming loses its preview and cannot be edited by a pending click.
+#[test]
+fn segment_edit_expires_when_trimming_hides_the_segment() {
+    use vectorcraft_effects::stroke::with_trim_inner_lobes;
+
+    let (doc, a, b) = doc_with_stroke_lobe_clip();
+    let (selection, paint) = (Selection::default(), paint());
+    let cx = cx(&doc, &selection, &paint);
+    let mut tool = DirectSelectionTool::new(false);
+    let at = a.midpoint(b);
+    let mods = Mods { cmd: true, alt: true, ..Default::default() };
+    let event = |kind| PointerEvent::new(kind, at.x, at.y).with_mods(mods);
+    let hover = with_trim_inner_lobes(false, || {
+        let target = tool.segment_edit_at(&cx, at, mods).unwrap();
+        assert!(target.overlay(&cx).is_some());
+        assert!(tool.pointer(&cx, &event(PointerKind::Down)).is_empty());
+        assert!(matches!(tool.state, State::SegmentEdit { .. }));
+        target
+    });
+    with_trim_inner_lobes(true, || {
+        assert!(tool.segment_edit_at(&cx, at, mods).is_none());
+        assert!(hover.overlay(&cx).is_none());
+        assert!(tool.pointer(&cx, &event(PointerKind::Up)).is_empty());
+        assert!(matches!(tool.state, State::Idle));
+    });
+}
+
 #[test]
 fn pending_segment_edit_rejects_changed_document_identity_or_revision() {
     let (d, _) = arch_doc();

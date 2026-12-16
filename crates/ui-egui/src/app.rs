@@ -129,6 +129,7 @@ impl VectorcraftApp {
             services,
             host,
             canvas: CanvasCache {
+                contour_fallback: false,
                 renderer: vectorcraft_render::Renderer::new(),
                 texture: None,
                 key: None,
@@ -164,6 +165,7 @@ impl VectorcraftApp {
                 zoom_tool: None,
                 rotate_view_tool: None,
                 selection_box: None,
+                selection_page_bounds: None,
                 selection_bounds: None,
                 selection_descriptions: Default::default(),
                 selection_document_uid: None,
@@ -293,6 +295,7 @@ impl VectorcraftApp {
             document_setup_source: None,
             edit_scopes: Default::default(),
             edit_previews: Default::default(),
+            text_preview: false,
             settled_previews: Default::default(),
             command_dialog: Default::default(),
             effect_dialogs: Default::default(),
@@ -333,6 +336,8 @@ impl VectorcraftApp {
             queued_profile_opens: Default::default(),
             pen_end: Default::default(),
             ticked_pass: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            font_folder_warnings_shown: 0,
             #[cfg(test)]
             now_override: None,
             #[cfg(test)]
@@ -854,6 +859,13 @@ impl VectorcraftApp {
                 self.ui_frame(ui);
                 self.window_keys(&ctx);
                 io::save::after_ui(self, &ctx);
+                // A font folder problem that a font lookup found, in this pass or before, shows in
+                // the status bar once, in the next frame.
+                #[cfg(not(target_arch = "wasm32"))]
+                if vectorcraft_text::font_folder_warning_count() > self.font_folder_warnings_shown {
+                    self.report_font_folder_warnings(vectorcraft_text::font_folder_warnings());
+                    ctx.request_repaint();
+                }
                 // What the canvas, a panel, a dialog or a window key changed in this pass reaches
                 // the plug-ins that react to it now, since an idle app draws no further frame; a
                 // line a handler wrote shows in the next one. The handlers' time counts toward the
@@ -971,6 +983,7 @@ impl VectorcraftApp {
         }
         // Only a field's commit in the pass of the press is the one it made.
         self.canvas.committed_preview = false;
+        panels::properties::drop_unshown_tool_draft(self);
         self.drop_formats_after_egui_copy(&ctx);
         // A command run by a menu, panel or dialog in this pass may have queued its text copy
         // after the input. Publish it now: an idle web host may have no further frame to run it in.

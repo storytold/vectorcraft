@@ -44,7 +44,10 @@ pub mod jxlread;
 mod legacy_ai;
 mod load;
 mod mesh3d;
-pub(crate) use load::{MAX_RASTER_ALLOC, file_clipped, image_clip, pixels_png, preview_dcs_clip, preview_with_clip, size_note};
+pub(crate) use load::{
+    MAX_RASTER_ALLOC, file_clipped, has_dcs_identity, image_clip, pixels_png, preview_dcs_clip, preview_dcs_key, preview_dcs_stamps,
+    preview_with_clip, preview_with_dcs_key, preview_with_metadata, size_note,
+};
 mod heifread;
 pub mod hpgl;
 mod jp2read;
@@ -59,6 +62,7 @@ mod pdfimport;
 pub mod pngtext;
 pub mod ppi;
 pub mod progress;
+mod psdcomps;
 mod psdlayers;
 pub mod psdread;
 mod psdslices;
@@ -74,14 +78,17 @@ use serde_json::{Value, json};
 
 pub(crate) use action_batch::action_step;
 pub use action_batch::batch_overwrites_one_file;
-pub(crate) use batch::save_without_file;
+pub(crate) use batch::{
+    KEEP_NEW_ART_PAINTS, RESTORED_SELECTION, checked_shape_trail_steps, draw_shape_trail, is_shape_trail, restores_selection, save_without_file,
+    skipped_restoration,
+};
 pub use dxf::{UNSUPPORTED, Unsupported, unsupported, write_hint};
 pub use encode::{
     ARTBOARD_PARAMS, ArtboardPick, Encoded, Note, NoteKind, encode, encode_all, encode_with_notes, encode_with_warnings, export_art_bounds,
     note_texts,
 };
 pub(crate) use encode::{anti_alias, background, with_single_artboard};
-pub(crate) use export::with_artboard_fills;
+pub(crate) use export::include_artboard_fill;
 pub(crate) use export::{EXPORT_PARAMS, export_crop, isolated};
 pub use export::{expand_export_presets, export_doc, export_source, selection_doc, unused_option_notes};
 pub(crate) use load::decode_native_file;
@@ -109,6 +116,8 @@ pub(crate) use native::small_preview_png;
 pub use native::with_compression_pref;
 pub(crate) use pdfimport::opened_page_document;
 pub use pdfimport::{LoadOptions, carries_copy, page_document, pages_can_link};
+pub(crate) use psdcomps::chosen as psd_chosen_comp;
+pub use psdcomps::{CompChoice as PsdCompChoice, LayerComp as PsdLayerComp, comps as psd_layer_comps};
 pub(crate) use psdlayers::import_active as psd_layers;
 pub use psdlayers::{LAYER_WARNINGS as PSD_LAYER_WARNINGS, MERGED_WARNING as PSD_MERGED_WARNING, PsdInfo, info as psd_info};
 pub(crate) use psdslices::over as psd_slices;
@@ -154,6 +163,7 @@ mod formats;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use access::FILES_READ;
+pub(crate) use access::check_svg_source_images;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use access::list_dir;
 pub(crate) use access::{READ_TOO_LARGE, check_images_in, check_scripts_of, with_read_limit, with_readable_settings_folder};

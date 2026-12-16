@@ -27,6 +27,189 @@ fn editing_text(text: &str) -> (VectorcraftApp, Value) {
     (app, id)
 }
 
+/// The text frame `id`.
+fn frame(app: &VectorcraftApp, id: u64) -> vectorcraft_doc::TextObject {
+    match &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind {
+        NodeKind::Text(t) => (**t).clone(),
+        _ => panic!("not text"),
+    }
+}
+
+/// `text` threaded from a frame `height` tall into a second one that holds the rest, both 150 wide.
+fn two_frames(text: &str, height: u32) -> (VectorcraftApp, u64, u64) {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 600, "height": 300})).unwrap();
+    let area = json!({"x": 10, "y": 10, "text": text, "size": 12, "area": {"width": 150, "height": height}});
+    let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+    let b = app.run("text.thread.add", json!({"from": a, "rect": [200, 10, 150, 280]})).unwrap()["id"].as_u64().unwrap();
+    (app, a, b)
+}
+
+/// Edits bytes `start..end` of the text in frame `id` with the Type tool.
+fn edit_range(app: &mut VectorcraftApp, id: u64, start: usize, end: usize) {
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.session.select_tool("type", Default::default()).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": start, "caret": end}));
+}
+
+/// The gesture of the scrubs below.
+fn scrub() -> craft::behavior::GestureId {
+    craft::behavior::GestureId::new(1)
+}
+
+/// A scrub of a Paragraph field over a Type tool range that reaches the end of a frame that threads on sets each of
+/// its values on every paragraph the range touches, though the value before it moved some or all of them on to the
+/// next frame, and the field shows those paragraphs' value.
+#[test]
+fn a_scrub_over_a_threaded_frames_end_sets_each_value_on_every_paragraph_of_the_range() {
+    let space = ParagraphChange::SpaceBefore;
+    // The range's first paragraph, with the paragraphs the first value moves on: two of three, or the only one.
+    for first in [1, 2] {
+        let (mut app, a, b) = two_frames("a\nb\nc\nd", 60);
+        edit_range(&mut app, a, first * 2, 5);
+        let spaces = |app: &VectorcraftApp| -> Vec<(char, f64)> {
+            let mut spaces = Vec::new();
+            for text in [frame(app, a), frame(app, b)] {
+                for (i, line) in text.plain_text().split('\n').enumerate() {
+                    spaces.extend(line.chars().map(|c| (c, text.para_at(i).space_before)));
+                }
+            }
+            spaces
+        };
+        let target = paragraph_target(&app);
+        let undo = app.session.active().unwrap().history.undo.len();
+        apply_paragraph_event(&mut app, &EditEvent::begin(scrub(), Mixed::Same(space(0.0)), "Paragraph".into(), None));
+        for value in [60.0, 70.0, 80.0] {
+            apply_paragraph_event(&mut app, &EditEvent::update(scrub(), space(value)));
+            assert!(frame(&app, a).plain_text().len() <= first * 2, "the paragraphs move on to the next frame");
+            let set = |i: usize| if (first..=2).contains(&i) { f64::from(value) } else { 0.0 };
+            assert_eq!(spaces(&app), [('a', set(0)), ('b', set(1)), ('c', set(2)), ('d', set(3))], "{value} pt from paragraph {first}");
+            assert_eq!(shared_para_field(&app, |p| p.space_before), Some(f64::from(value)), "the field shows the paragraphs' value");
+            assert_eq!(paragraph_target(&app), target, "the field keeps its edit target");
+        }
+        apply_paragraph_event(&mut app, &EditEvent::commit(scrub(), Mixed::Same(space(0.0)), space(80.0)));
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1, "the scrub is one undo step");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(spaces(&app), [('a', 0.0), ('b', 0.0), ('c', 0.0), ('d', 0.0)], "one undo takes the scrub back");
+    }
+}
+
+/// A size preview moves the paragraph with hyphenation on into the next frame.
+fn hyphenate_size_preview() -> (VectorcraftApp, u64, u64) {
+    use super::super::character::range_style;
+
+    let (mut app, a, b) = two_frames("A\u{2028}A\nB\nC", 60);
+    let caret = frame(&app, a).plain_text().find('B').unwrap();
+    app.run("text.setFormat", json!({"id": a, "start": 0, "end": 0, "hyphenate": false})).unwrap();
+    app.run("text.setFormat", json!({"id": a, "start": caret, "end": caret, "hyphenate": true})).unwrap();
+    edit_range(&mut app, a, caret, caret);
+    let size = |app: &mut VectorcraftApp, size: &f64| range_style(app, json!({"size": size}));
+    apply_text_event(&mut app, &EditEvent::begin(scrub(), Mixed::Same(12.0), "Character".into(), None), size);
+    apply_text_event(&mut app, &EditEvent::update(scrub(), 36.0), size);
+
+    let first = frame(&app, a);
+    let plain = first.plain_text();
+    assert!(plain.starts_with('A') && !plain.contains('\n'), "the first frame ends within the first paragraph");
+    assert!(!first.para_at(0).hyphenate);
+    assert_eq!(shared_hyphenate(&app), Some(true), "the preview reads the paragraph that moves to the next frame");
+    (app, a, b)
+}
+
+/// When a size scrub moves the caret's paragraph into the next frame, Hyphenate reads and changes the
+/// paragraph at the clamped caret in the original frame.
+#[test]
+fn hyphenate_toggles_the_paragraph_at_the_caret_after_keeping_a_size_scrub() {
+    let (mut app, a, b) = hyphenate_size_preview();
+    assert_eq!(app.run("type.hyphenate", json!({})).unwrap(), json!(true));
+    assert!(!app.session.in_interaction());
+    assert!(frame(&app, a).para_at(0).hyphenate);
+    let next = frame(&app, b);
+    let moved = next.plain_text().find('B').unwrap();
+    assert!(next.para_at(next.paragraphs_in(moved, moved).start).hyphenate);
+}
+
+/// Both Hyphenate checkboxes turn on hyphenation at the caret after keeping the size preview.
+#[test]
+fn hyphenate_checkboxes_toggle_the_paragraph_at_the_caret_after_keeping_a_size_scrub() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    for draw in [show, crate::panels::properties::type_sections] {
+        let (app, a, _) = hyphenate_size_preview();
+        let mut panel = Panel::new(app, draw);
+        assert!(panel.app().session.in_interaction());
+        panel.click_role("Hyphenate", Role::CHECK_BOX);
+        let app = panel.app();
+        assert!(!app.session.in_interaction());
+        assert!(frame(&app, a).para_at(0).hyphenate);
+    }
+}
+
+/// A Space Before scrub at a frame-ending newline includes the next frame's first paragraph in the panel readout.
+#[test]
+fn a_scrub_at_a_threaded_frames_final_newline_shows_mixed_space_after() {
+    let space = ParagraphChange::SpaceBefore;
+    let (mut app, a, b) = two_frames("A\nB\nC", 35);
+    app.run("text.setFormat", json!({"ids": [b], "start": 0, "end": 0, "spaceAfter": 8})).unwrap();
+    assert_eq!(frame(&app, a).plain_text(), "A\nB\n");
+    assert_eq!(frame(&app, b).plain_text(), "C");
+    edit_range(&mut app, a, 0, 4);
+    assert_eq!(shared_para_field(&app, |p| p.space_after), None);
+
+    apply_paragraph_event(&mut app, &EditEvent::begin(scrub(), Mixed::Same(space(0.0)), "Paragraph".into(), None));
+    apply_paragraph_event(&mut app, &EditEvent::update(scrub(), space(1.0)));
+    assert_eq!(shared_para_field(&app, |p| p.space_after), None);
+
+    apply_paragraph_event(&mut app, &EditEvent::commit(scrub(), Mixed::Same(space(0.0)), space(1.0)));
+    let next = frame(&app, b);
+    assert_eq!(next.plain_text(), "C");
+    assert_eq!(next.para_at(0).space_before, 1.0);
+}
+
+/// A Space Before scrub at a caret stays on the caret's paragraph when its value moves that paragraph into the frame
+/// before, where another paragraph takes its place: the panel shows the first paragraph's spacing, alignment and
+/// direction.
+#[test]
+fn a_space_before_scrub_follows_its_paragraph_into_the_previous_frame() {
+    let space = ParagraphChange::SpaceBefore;
+    let (mut app, a, b) = two_frames("A\nB\nC", 35);
+    assert_eq!(frame(&app, a).plain_text(), "A\nB\n");
+    app.run("text.setStyle", json!({"id": b, "justify": "right"})).unwrap();
+    app.run("text.setStyle", json!({"id": a, "start": 2, "end": 2, "justify": "center"})).unwrap();
+    app.run("text.setFormat", json!({"id": a, "start": 2, "end": 2, "direction": "rightToLeft", "spaceBefore": 40})).unwrap();
+    assert_eq!((frame(&app, a).plain_text().as_str(), frame(&app, b).plain_text().as_str()), ("A\n", "B\nC"));
+    edit_range(&mut app, b, 0, 0);
+    apply_paragraph_event(&mut app, &EditEvent::begin(scrub(), Mixed::Same(space(40.0)), "Paragraph".into(), None));
+    for value in [4.0, 2.0, 0.0] {
+        apply_paragraph_event(&mut app, &EditEvent::update(scrub(), space(value)));
+        let first = frame(&app, a);
+        assert_eq!(first.plain_text(), "A\nB\n", "the paragraph moves into the first frame");
+        assert_eq!([first.para_at(0).space_before, first.para_at(1).space_before], [0.0, f64::from(value)]);
+        assert_eq!(frame(&app, b).para_at(0).space_before, 0.0, "the paragraph that takes its place keeps its spacing");
+        assert_eq!(shared_para_field(&app, |p| p.space_before), Some(f64::from(value)), "the field shows the value just set");
+        assert_eq!(selected(&app), [Justify::Center]);
+        assert_eq!(values(&app).direction, Some(ParagraphDirection::RightToLeft));
+    }
+    apply_paragraph_event(&mut app, &EditEvent::commit(scrub(), Mixed::Same(space(40.0)), space(0.0)));
+    assert_eq!(frame(&app, a).para_at(1).space_before, 0.0);
+}
+
+/// A scrub that splits a paragraph between two frames leaves the direction the panel shows for it: Auto takes it from
+/// the whole paragraph the scrub began with, not from the part a frame holds.
+#[test]
+fn a_scrub_that_splits_a_paragraph_keeps_the_direction_it_shows() {
+    let indent = ParagraphChange::StartIndent;
+    // Digits have no direction of their own, so the paragraph takes it from the Hebrew word at its end.
+    let (mut app, a, _) = two_frames(&format!("{}שלום\nlast", "12 ".repeat(12)), 45);
+    let len = frame(&app, a).plain_text().find('\n').unwrap_or_else(|| panic!("the first frame holds the paragraph"));
+    edit_range(&mut app, a, 0, len);
+    assert_eq!(values(&app).direction, Some(ParagraphDirection::RightToLeft));
+    apply_paragraph_event(&mut app, &EditEvent::begin(scrub(), Mixed::Same(indent(0.0)), "Paragraph".into(), None));
+    apply_paragraph_event(&mut app, &EditEvent::update(scrub(), indent(120.0)));
+    assert!(!frame(&app, a).plain_text().contains('ש'), "the Hebrew word moves on to the next frame");
+    assert_eq!(values(&app).direction, Some(ParagraphDirection::RightToLeft));
+}
+
 /// The minimum-width Paragraph dock keeps translated alignment and spacing controls usable.
 #[test]
 fn compact_paragraph_dock_keeps_localized_alignment_and_spacing_usable() {
@@ -319,7 +502,7 @@ fn mojikumi_menu_offers_and_sets_every_predefined_set() {
     assert_eq!(shared_para(&app, |p| p.mojikumi), None, "mixed sets");
     format(&mut app, json!({"mojikumiBeforeRoman": 10, "mojikumiAfterRoman": 70.5}));
     assert_eq!(shared_para(&app, ParaStyle::mojikumi_roman_spacing), Some((100, 705)));
-    reset_panel(&mut app);
+    reset_panel(&mut app).unwrap();
     assert_eq!(shared_para(&app, |p| p.mojikumi), Some(Mojikumi::LineEndHalf), "Reset Panel");
     assert_eq!(shared_para(&app, ParaStyle::mojikumi_roman_spacing), Some((250, 250)), "Reset Panel restores preset spacing");
 }
@@ -379,7 +562,7 @@ fn korean_line_break_anywhere_toggles_the_selected_paragraphs_in_one_undo_step()
     app.session.set_tool_option("selectAll", &json!(true));
     toggle_korean_line_break_anywhere(&mut app);
     app.session.set_tool_option("selectAll", &json!(true));
-    reset_panel(&mut app);
+    reset_panel(&mut app).unwrap();
     assert_eq!(flags(&app), (false, false), "Reset Panel turns it off");
 }
 
@@ -421,7 +604,7 @@ fn bunri_kinshi_toggle_follows_kinsoku_and_the_selected_paragraphs() {
     app.session.set_tool_option("selectAll", &json!(true));
     toggle_bunri_kinshi(&mut app);
     app.session.set_tool_option("selectAll", &json!(true));
-    reset_panel(&mut app);
+    reset_panel(&mut app).unwrap();
     assert_eq!(flags(&app), (false, false), "Reset Panel turns it off");
 }
 
@@ -452,7 +635,7 @@ fn kurikaeshi_moji_shori_toggle_follows_the_selected_paragraphs() {
     app.session.set_tool_option("selectAll", &json!(true));
     toggle_kurikaeshi_moji_shori(&mut app);
     app.session.set_tool_option("selectAll", &json!(true));
-    reset_panel(&mut app);
+    reset_panel(&mut app).unwrap();
     assert_eq!(flags(&app), (false, false), "Reset Panel turns it off");
 }
 
@@ -638,14 +821,14 @@ fn reset_panel_keeps_point_type_in_place_and_the_command_ignores_the_preference(
         let x = start(&app, &id);
         assert!(x < placed - 1.0, "the command moves the text: {justify} {direction}");
         let (before, steps) = (type_of(&app, &id), app.session.active().unwrap().history.undo.len());
-        reset_panel(&mut app);
+        reset_panel(&mut app).unwrap();
         app.run("edit.undo", json!({})).unwrap();
         assert_eq!(type_of(&app, &id), before);
         app.run("edit.redo", json!({})).unwrap();
         assert_eq!((selected(&app), type_of(&app, &id).para_at(0).direction), (vec![Justify::Left], None));
         assert!((start(&app, &id) - x).abs() < 1e-6, "{justify} {direction}");
         assert_eq!(app.session.active().unwrap().history.undo.len(), steps + 1);
-        reset_panel(&mut app);
+        reset_panel(&mut app).unwrap();
         assert_eq!(app.session.active().unwrap().history.undo.len(), steps + 1, "nothing left to reset");
     }
 }
@@ -662,7 +845,7 @@ fn reset_panel_without_an_alignment_to_change_does_the_same_with_the_preference_
         app.run("prefs.set", json!({"key": "keepPointTypeInPlace", "value": on})).unwrap();
         let before = type_of(&app, &id);
         assert_eq!(before.para_at(0).justify, Justify::Auto);
-        reset_panel(&mut app);
+        reset_panel(&mut app).unwrap();
         let after = type_of(&app, &id);
         assert!(after.para_at(0).tabs.is_empty() && after.para_at(0).left_indent == 0.0);
         assert_eq!(after.xf, before.xf);
@@ -740,7 +923,7 @@ fn insert_kashidas_shows_with_the_indic_options_and_reset_panel_turns_it_off() {
     format(&mut app, json!({"kashida": "medium"}));
     assert_eq!(kashida(&app), vectorcraft_doc::text::Kashida::Medium);
     assert_eq!(shared_para(&app, |p| p.kashida), Some(vectorcraft_doc::text::Kashida::Medium));
-    reset_panel(&mut app);
+    reset_panel(&mut app).unwrap();
     assert_eq!(kashida(&app), vectorcraft_doc::text::Kashida::None);
 }
 
@@ -774,7 +957,7 @@ fn the_bullets_button_and_its_presets_set_the_list_and_reset_panel_clears_it() {
     app.run("type.applyBullets", json!({"bullet": "dash"})).unwrap();
     assert_eq!(lists(&app).0, Some(ParaList::bulleted(Bullet::Dash)));
     app.session.set_tool_option("selectAll", &json!(true));
-    reset_panel(&mut app);
+    reset_panel(&mut app).unwrap();
     assert_eq!(lists(&app), (None, None));
 }
 
@@ -817,7 +1000,7 @@ fn the_numbered_list_button_and_its_presets_set_the_list_and_reset_panel_clears_
     app.run("type.applyNumbers", json!({"number": "upperLetters"})).unwrap();
     assert_eq!(lists(&app).0, numbered(NumberStyle::UpperLetters));
     app.session.set_tool_option("selectAll", &json!(true));
-    reset_panel(&mut app);
+    reset_panel(&mut app).unwrap();
     assert_eq!(lists(&app), (None, None));
 }
 
@@ -1004,7 +1187,7 @@ fn reset_panel_resets_the_hyphenation_options() {
         assert!(para.roman_hanging);
         assert_ne!(para.justification, vectorcraft_doc::JustificationOptions::default());
     }
-    reset_panel(&mut app);
+    reset_panel(&mut app).unwrap();
     for para in paras(&app) {
         assert!(!para.hyphenate);
         assert_eq!(para.hyphenation, HyphenationOptions::default());
@@ -1081,7 +1264,7 @@ fn reset_panel_resets_the_mojikumi_set_and_tab_stops_in_one_step() {
     crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
     crate::tests::synthetic::key_frame(&mut app, &ctx, vec![egui::Event::Text("X".into())]);
     assert_eq!(app.session.tool_options()["typing"], json!(true));
-    reset_panel(&mut app);
+    reset_panel(&mut app).unwrap();
     assert_eq!(paras(&app), [custom, reset], "only the paragraph at the caret");
     assert_eq!((steps(&app), last_step(&app)), (before + 2, Some("Reset Panel".to_string())));
     app.run("edit.undo", json!({})).unwrap();
@@ -1091,7 +1274,7 @@ fn reset_panel_resets_the_mojikumi_set_and_tab_stops_in_one_step() {
     app.session.set_tool_option("stopEditing", &json!(true));
     let doc = app.session.active().unwrap().doc.clone();
     let before = steps(&app);
-    reset_panel(&mut app);
+    reset_panel(&mut app).unwrap();
     assert_eq!(paras(&app), [reset, reset]);
     assert_eq!((steps(&app), last_step(&app)), (before + 1, Some("Reset Panel".to_string())));
     app.run("edit.undo", json!({})).unwrap();
@@ -1100,7 +1283,7 @@ fn reset_panel_resets_the_mojikumi_set_and_tab_stops_in_one_step() {
     // part of that group's step.
     app.run("edit.undoGroup.begin", json!({"label": "Batch"})).unwrap();
     let before = steps(&app);
-    reset_panel(&mut app);
+    reset_panel(&mut app).unwrap();
     assert_eq!(paras(&app), [reset, reset]);
     app.run("text.setFormat", json!({"id": id, "mojikumi": "none"})).unwrap();
     app.run("edit.undoGroup.end", json!({})).unwrap();
@@ -1135,7 +1318,7 @@ fn reset_panel_resets_paragraphs_with_different_values_in_one_step() {
     select_range(&mut app, 2, 8);
     let doc = app.session.active().unwrap().doc.clone();
     let before = steps(&app);
-    reset_panel(&mut app);
+    reset_panel(&mut app).unwrap();
     assert_eq!(paras(&app, &id), [reset.clone(), reset.clone(), third.clone()], "only the paragraphs the selection touches");
     assert_eq!((steps(&app), last_step(&app)), (before + 1, Some("Reset Panel".to_string())));
     app.run("edit.undo", json!({})).unwrap();
@@ -1150,7 +1333,7 @@ fn reset_panel_resets_paragraphs_with_different_values_in_one_step() {
     app.run("select.set", json!({"ids": [id, other]})).unwrap();
     let doc = app.session.active().unwrap().doc.clone();
     let before = steps(&app);
-    reset_panel(&mut app);
+    reset_panel(&mut app).unwrap();
     assert_eq!(paras(&app, &id), [reset.clone(), reset.clone(), reset.clone()]);
     assert_eq!(paras(&app, &other), [reset]);
     assert_eq!((steps(&app), last_step(&app)), (before + 1, Some("Reset Panel".to_string())));
@@ -1182,7 +1365,7 @@ fn reset_panel_leaves_an_undo_group_open_in_another_document() {
     app.session.set_active(1);
     assert!(app.session.active().unwrap().undo_group.is_none());
     let b_steps = steps(app.session.active().unwrap()).0;
-    reset_panel(&mut app);
+    reset_panel(&mut app).unwrap();
     assert_eq!(steps(app.session.active().unwrap()), (b_steps + 1, Some("Reset Panel".to_string())));
     assert!(app.session.active().unwrap().undo_group.is_none());
     assert!(app.session.documents()[0].undo_group.is_some(), "the other document's undo group stays open");
@@ -1240,7 +1423,7 @@ fn selection_tool_paragraph_changes_reach_every_frame_of_the_story() {
     assert_eq!(selected_alignment(&app, &ParaStyle::default()), None);
 
     let steps = undo_steps(&app);
-    reset_panel(&mut app);
+    reset_panel(&mut app).unwrap();
     assert_eq!(undo_steps(&app), steps + 1, "Reset Panel is one undo step");
     for id in [a, b, c] {
         assert!(paragraphs(&app, id).iter().all(|p| p.space_before.abs() < 1e-9 && p.justify == Justify::Auto), "frame {id} is reset");

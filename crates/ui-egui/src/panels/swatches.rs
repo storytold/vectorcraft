@@ -793,7 +793,7 @@ thread_local! {
 
 /// What a pattern swatch's cached image depends on: the pattern's name, art, tiling, the document's color mode, the
 /// active color settings, profile generation and the size in pixels.
-type PatternKey = (String, Vec<usize>, String, bool, u64, u32);
+type PatternKey = (String, Vec<usize>, String, bool, u64, u64, u32);
 
 /// The cache key of pattern `name`'s swatch in `doc` at `px` pixels square, drawn with color settings `cms`; `None`
 /// when `doc` has no such pattern.
@@ -808,6 +808,8 @@ fn pattern_key(doc: &Document, cms: &vectorcraft_color::cms::Cms, name: &str, px
         doc.color_mode == vectorcraft_doc::ColorMode::Cmyk,
         // The color settings and profiles in use decide how colors show and separate into inks.
         vectorcraft_render::color_settings_key(cms),
+        // Stroke trimming changes how the tile's strokes draw.
+        vectorcraft_render::effects::stroke::trim_generation(),
         px,
     ))
 }
@@ -947,6 +949,7 @@ pub(super) fn kind_icons(paint: &Paint, global: bool, spot: bool) -> Vec<(IconSp
                 GradientKind::Conic => "dc-grad-conic",
                 GradientKind::Diamond => "dc-grad-diamond",
                 GradientKind::Freeform => "dc-grad-freeform",
+                GradientKind::Contour => "dc-contour",
             };
             vec![(svg(icon), describe(paint, global, spot))]
         }

@@ -84,9 +84,13 @@ pub struct Prefs {
     /// default.
     pub run_startup_scripts: bool,
     pub anti_aliased_artwork: bool,
+    /// General › Gradients › Show Contour Gradient Type.
+    pub show_contour_gradient: bool,
     pub select_same_tint_percent: bool,
     pub show_home_screen: bool,
     pub use_preview_bounds: bool,
+    /// Align and Distribute use enclosed outlines and glyph ink for object centers.
+    pub align_optical_centers: bool,
     /// Align panel menu › Align to Glyph Bounds › Point Text: Align and Distribute measure point
     /// type by the ink of its glyphs instead of its em box.
     pub align_glyph_bounds_point: bool,
@@ -118,6 +122,12 @@ pub struct Prefs {
     pub scale_corners: bool,
     /// Scale Strokes & Effects.
     pub scale_strokes: bool,
+    /// General › Trim Inner Stroke Lobes on Tight Curves (process-wide, off by default): where a
+    /// stroke is wider than twice the radius a curve turns with, its inner side stops at the
+    /// center of the turn when the trimmed outline can be filled. This applies on the canvas,
+    /// in Outline Stroke and in exports ([`vectorcraft_render::effects::stroke::set_trim_inner_lobes`]).
+    /// With trimming off, plain, solid, centered strokes paint up to half their width along the curve's normals.
+    pub trim_inner_stroke_lobes: bool,
     pub zoom_with_mouse_wheel: bool,
     /// While Zoom with Mouse Wheel is off, Cmd/Ctrl-wheel scrolls sideways instead of zooming.
     pub ctrl_wheel_scrolls_sideways: bool,
@@ -160,6 +170,9 @@ pub struct Prefs {
     /// Off (the default), a selection tool click inside a closed path with no fill starts a
     /// marquee; on, it selects the path when no other object is hit there (#9175).
     pub select_inside_unfilled_shapes: bool,
+    /// Select the objects the drawing and type tools and their click-to-size dialogs make (on by
+    /// default); off, the selection from before stays.
+    pub select_newly_drawn_objects: bool,
     /// On (the default), while the Selection tool is active, one object is selected and Global Edit
     /// is off, the canvas outlines the other objects Start Global Edit would take, except while a
     /// drag edits the document (a marquee does not). Off, they are outlined only while Global Edit
@@ -689,9 +702,11 @@ impl Default for Prefs {
             show_external_script_warning: true,
             run_startup_scripts: false,
             anti_aliased_artwork: true,
+            show_contour_gradient: false,
             select_same_tint_percent: false,
             show_home_screen: true,
             use_preview_bounds: false,
+            align_optical_centers: false,
             align_glyph_bounds_point: false,
             align_glyph_bounds_area: false,
             type_glyph_bounds: false,
@@ -706,6 +721,7 @@ impl Default for Prefs {
             transform_pattern_tiles: false,
             scale_corners: false,
             scale_strokes: false,
+            trim_inner_stroke_lobes: false,
             zoom_with_mouse_wheel: false,
             ctrl_wheel_scrolls_sideways: true,
             alt_selects_menu_bar: false,
@@ -722,6 +738,7 @@ impl Default for Prefs {
             marquee_selection: "touching".into(),
             object_selection_by_path_only: false,
             select_inside_unfilled_shapes: false,
+            select_newly_drawn_objects: true,
             highlight_similar_objects: true,
             snap_to_point_tolerance: 2.0,
             ctrl_click_selects_behind: true,

@@ -406,6 +406,7 @@ fn rebuild(app: &mut VectorcraftApp, target: Target) {
     row_states(app, &rows, &mut states, &mut checks);
     crate::panels::panel_menu_states(app, &mut states);
     toolbar_item_states(app, &mut states, &mut checks);
+    quick_action_item_states(app, &mut states, &mut checks);
 
     app.menus.rows = Some(rows);
     app.menus.bar = MenuBar::new(menus);
@@ -554,6 +555,25 @@ fn toolbar_item_states(app: &VectorcraftApp, states: &mut CommandStates, checks:
     }
     let items = crate::custom_toolbars::items::menu_bar_items();
     let held = app.ui.custom_toolbars.iter().flat_map(|bar| &bar.commands);
+    for item in held.filter_map(|id| items.find(id)).filter(|item| item.built()) {
+        let run = item.run();
+        if states.get(&run).is_none() {
+            states.set(run, row_state(app, &item.command, &item.label, checks));
+        }
+    }
+}
+
+/// The state of each menu bar item added to the selection's Quick Actions, where no row sets it.
+fn quick_action_item_states(app: &mut VectorcraftApp, states: &mut CommandStates, checks: &mut Checks) {
+    use crate::panels::properties::{default_actions, quick_actions};
+
+    let Some(kind) = quick_actions::kind(app) else { return };
+    if app.ui.quick_actions.get(kind).is_none_or(Vec::is_empty) {
+        return;
+    }
+    let defaults = default_actions(app);
+    let items = crate::custom_toolbars::items::menu_bar_items();
+    let held = app.ui.quick_actions.get(kind).into_iter().flatten().filter(|id| !defaults.iter().any(|(action, _)| action.command == *id));
     for item in held.filter_map(|id| items.find(id)).filter(|item| item.built()) {
         let run = item.run();
         if states.get(&run).is_none() {
