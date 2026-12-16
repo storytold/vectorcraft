@@ -2126,3 +2126,39 @@ fn an_image_stretched_far_more_one_way_is_magnified_by_its_smaller_stretch() {
     assert!(!magnified(Affine::scale_non_uniform(1e9, 0.5)));
     assert!(magnified(Affine::scale(1.0)) && !magnified(Affine::scale(0.99)) && !magnified(Affine::scale(0.0)));
 }
+
+/// An opaque colorized image (an image in one ink, as PDF import opens a Separation image) is not
+/// a mask: black and white and drawn magnified, it is still smoothed, as PDF export lets viewers
+/// smooth it.
+#[test]
+fn an_opaque_black_and_white_colorized_image_is_smoothed() {
+    let mut d = doc(ImageBlob::new("image/tiff", bilevel_tiff()), Some(Paint::solid(Color::rgb(0.0, 0.0, 1.0))));
+    let id = d.layers[0].children().unwrap()[1].id;
+    d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+    let soft = RenderOptions { hard_image_masks: false, ..Default::default() };
+    let nearest = RenderOptions { smooth_images: false, ..Default::default() };
+    let draw = |opts: &RenderOptions| Renderer::new().render(&d, 40, 20, Affine::IDENTITY, opts).pixels;
+    assert_eq!(draw(&RenderOptions::default()), draw(&soft), "smoothed as other images are");
+    assert_ne!(draw(&RenderOptions::default()), draw(&nearest), "not drawn hard");
+}
+
+/// A black-and-white colorized image stacked on one pixel grid with a grey one (the plates of a
+/// separation, one with tints) follows the stack's rule: a stack with a grey image is smoothed,
+/// so the black-and-white plate is too.
+#[test]
+fn a_black_and_white_plate_in_a_stack_with_a_grey_one_is_smoothed() {
+    let mut d = doc(ImageBlob::new("image/png", gray_png_of(2, 1, vec![128, 255])), Some(Paint::solid(Color::rgb(1.0, 0.0, 0.0))));
+    let layer = Some(d.layers[0].id);
+    d.images.insert("plate".into(), ImageBlob::new("image/tiff", bilevel_tiff()));
+    let im =
+        ImageObject { key: "plate".into(), width: 2, height: 1, xf: Affine::scale(20.0), link: None, placement: Default::default(), pixels: None };
+    let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+    n.extras_mut().colorize = Some(Box::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0))));
+    d.insert(layer, 2, n).unwrap();
+    let soft = RenderOptions { hard_image_masks: false, ..Default::default() };
+    let draw = |opts: &RenderOptions| Renderer::new().render(&d, 40, 20, Affine::IDENTITY, opts).pixels;
+    assert_eq!(draw(&RenderOptions::default()), draw(&soft), "smoothed with its stack");
+    // Drawn alone, the same plate keeps hard pixels.
+    let alone = doc(ImageBlob::new("image/tiff", bilevel_tiff()), Some(Paint::solid(Color::rgb(0.0, 0.0, 1.0))));
+    assert_eq!(blended(&Renderer::new().render(&alone, 40, 20, Affine::IDENTITY, &RenderOptions::default())), 0);
+}

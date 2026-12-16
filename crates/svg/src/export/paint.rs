@@ -200,9 +200,9 @@ impl Writer<'_> {
                 self.warn(UNDECODED);
                 return;
             }
-            // An opaque one's own alpha too: a partly clear white pixel shows the paper partly.
-            let bilevel = vectorcraft_doc::bilevel_coverage(coverage.iter().copied())
-                && own_alpha.as_ref().is_none_or(|a| vectorcraft_doc::bilevel_coverage(a.iter().copied()));
+            // An opaque one is an image in one ink, not a mask: smoothed, as PDF export lets
+            // viewers smooth it.
+            let bilevel = !opaque && vectorcraft_doc::bilevel_coverage(coverage.iter().copied());
             let mut rgba = Vec::with_capacity(coverage.len().saturating_mul(4));
             let mut tints = [None; 256];
             for (i, alpha) in coverage.into_iter().enumerate() {

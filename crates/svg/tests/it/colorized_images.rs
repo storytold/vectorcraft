@@ -332,3 +332,18 @@ fn a_black_and_white_colorized_image_asks_for_hard_pixels() {
         }
     }
 }
+
+/// An opaque colorized image (an image in one ink) is not a mask: black and white, it is still
+/// written without `image-rendering="pixelated"`, as PDF export lets viewers smooth it.
+#[test]
+fn an_opaque_black_and_white_colorized_image_is_smoothed() {
+    let mut d = document(bilevel(), Some(Paint::solid(Color::rgb8(255, 0, 0))));
+    let id = d.layers[0].children().unwrap()[0].id;
+    let node = d.node_mut(id).unwrap();
+    node.extras_mut().pixelated = false;
+    node.extras_mut().colorize_opaque = true;
+    for profile in [Profile::Svg11, Profile::Tiny12] {
+        let svg = export_full(&d, &ExportOptions { profile, artboard: Some(0), ..Default::default() }, None).svg;
+        assert!(!svg.contains("image-rendering=\"pixelated\""), "{profile:?}: {svg}");
+    }
+}

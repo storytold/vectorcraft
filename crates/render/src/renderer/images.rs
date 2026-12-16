@@ -174,9 +174,11 @@ impl Renderer {
         // fine dither shows its tone instead of aliasing. The key of the full pixels drawn, and
         // the pixels when this frame decoded them: a frame that draws only kept pixels uses the
         // answer an earlier frame found ([`Self::image_bilevel`]). In a stack, the stack decides.
-        let magnified = tint.is_some() && !in_stack && f.opts.hard_image_masks && images::magnified(f.view * im.xf);
+        // An opaque colorized image is an image in one ink, not a mask: it is smoothed, as PDF
+        // export lets viewers smooth it.
+        let mask = tint.as_ref().is_some_and(|t| t.paper.is_none());
+        let magnified = mask && !in_stack && f.opts.hard_image_masks && images::magnified(f.view * im.xf);
         let mut full: Option<(images::ImageKey, Option<Arc<Pixmap>>)> = None;
-        let opaque = tint.as_ref().is_some_and(|t| t.paper.is_some());
         let shown = if let Some(pm) = stacked {
             Some(pm)
         } else if outline && !self.shows_outline_images(f) {
@@ -244,7 +246,7 @@ impl Renderer {
                 Some(Shown { pm: shown_pixmap(f, key, pm, outline, tint, blob), level, at: (0, 0) })
             })
         };
-        let bilevel = full.is_some_and(|(key, pm)| Self::image_bilevel(key, pm.as_deref(), opaque));
+        let bilevel = full.is_some_and(|(key, pm)| Self::image_bilevel(key, pm.as_deref()));
         if let Some(Shown { pm, level, at: (ax, ay) }) = shown {
             crate::effects::stroke::note_raster_lobe_fallback(|| f.doc.image_blob(im).map(|blob| &blob.bytes));
             // The pixels drawn are `pm`, from (`ax`, `ay`) on the original averaging grid.
@@ -414,17 +416,16 @@ impl Renderer {
     }
 
     /// Whether the full pixels kept as `key` (decoded, not colorized or shrunk) are black and white
-    /// once colorized ([`images::bilevel`], with `opaque` their source alpha too), worked out once
-    /// from `pm` and kept in the image store, where every renderer reads it. Without `pm` (a frame
+    /// once colorized ([`images::bilevel`]), worked out once from `pm` and kept in the image
+    /// store, where every renderer reads it. Without `pm` (a frame
     /// that draws only kept pixels, as the canvas's quick fill does on its own renderer) only a
     /// kept answer is given, else `false`. The pixels are scanned outside the store's lock.
-    fn image_bilevel(mut key: images::ImageKey, pm: Option<&Pixmap>, opaque: bool) -> bool {
-        key.tint = opaque.then_some(images::Tint::OPAQUE);
+    fn image_bilevel(key: images::ImageKey, pm: Option<&Pixmap>) -> bool {
         if let Some(b) = images::store().kept_bilevel(&key) {
             return b;
         }
         let Some(pm) = pm else { return false };
-        let b = images::bilevel(pm, opaque);
+        let b = images::bilevel(pm, false);
         images::store().keep_bilevel(key, b);
         b
     }
