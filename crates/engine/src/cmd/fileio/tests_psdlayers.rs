@@ -18,6 +18,8 @@ struct L {
     rect: [i32; 4],
     /// Red, green, blue and alpha, the same for every pixel.
     rgba: [u8; 4],
+    /// Raw bytes written at the end of the record's extra data, after its tagged blocks.
+    extra_tail: &'static [u8],
     /// The alpha of each pixel, in place of `rgba`'s, stored raw.
     alpha: Option<Vec<u8>>,
     blend: &'static [u8; 4],
@@ -48,6 +50,7 @@ fn layer(name: &'static str, rect: [i32; 4], rgba: [u8; 4]) -> L {
         name,
         rect,
         rgba,
+        extra_tail: &[],
         alpha: None,
         blend: b"norm",
         opacity: 255,
@@ -231,6 +234,7 @@ fn layer_info(layers: &[L], depth: u16, rle: bool, psb: bool) -> Vec<u8> {
         for (key, d) in &l.blocks {
             extra.extend(block(key, d, psb));
         }
+        extra.extend(l.extra_tail);
         records.extend((extra.len() as u32).to_be_bytes());
         records.extend(extra);
     }
@@ -3195,6 +3199,41 @@ fn layer_comps_that_show_nothing_or_cant_be_read_are_said() {
     // PSD bytes named as a text file open as text, which takes no comp.
     let e = Session::new().execute("document.open", &json!({"name": "a.txt", "dataBase64": flat, "layerComp": 1}));
     assert!(e.unwrap_err().to_string().contains("applies to a PSD or PSB file"));
+}
+
+#[test]
+fn an_empty_layer_metadata_block_warns_when_importing_a_comp() {
+    let mut solo = layer("Solo", [0, 0, 2, 2], [9, 9, 9, 255]);
+    solo.blocks.push((*b"shmd", vec![]));
+    let f = file_in(4, 4, &[solo], 8, (false, false), 3, &comps_resource(&[(1, "Any", "", 7)]));
+    let (_, r) = open(&f, json!({"layerComp": 1}));
+    assert_eq!(r["warnings"], json!(["1 layer's settings for the layer comp can't be read: it came in as the file stores it"]));
+    let (_, r) = open(&f, json!({}));
+    assert_eq!(r["warnings"], json!([]));
+}
+
+#[test]
+fn a_truncated_layer_metadata_block_warns_when_importing_a_comp() {
+    let mut solo = layer("Solo", [0, 0, 2, 2], [9, 9, 9, 255]);
+    solo.blocks.push((*b"shmd", vec![0; 4]));
+    let mut f = file_in(4, 4, &[solo], 8, (false, false), 3, &comps_resource(&[(1, "Any", "", 7)]));
+    let length = f.windows(8).position(|w| w == b"8BIMshmd").unwrap() + 8;
+    f[length..length + 4].copy_from_slice(&8u32.to_be_bytes());
+    let (_, r) = open(&f, json!({"layerComp": 1}));
+    assert_eq!(r["warnings"], json!(["1 layer's settings for the layer comp can't be read: it came in as the file stores it"]));
+    let (_, r) = open(&f, json!({}));
+    assert_eq!(r["warnings"], json!([]));
+}
+
+#[test]
+fn a_layer_metadata_block_cut_in_its_length_warns_when_importing_a_comp() {
+    let mut solo = layer("Solo", [0, 0, 2, 2], [9, 9, 9, 255]);
+    solo.extra_tail = b"8BIMshmd\0\0";
+    let f = file_in(4, 4, &[solo], 8, (false, false), 3, &comps_resource(&[(1, "Any", "", 7)]));
+    let (_, r) = open(&f, json!({"layerComp": 1}));
+    assert_eq!(r["warnings"], json!(["1 layer's settings for the layer comp can't be read: it came in as the file stores it"]));
+    let (_, r) = open(&f, json!({}));
+    assert_eq!(r["warnings"], json!([]));
 }
 
 #[test]

@@ -363,8 +363,9 @@ struct Record<'a> {
     /// applied.
     knockout: u8,
     /// Its `shmd` (metadata setting) block, which holds its settings for the layer comps; read only
-    /// when a comp is applied ([`with_comp`]).
-    shmd: &'a [u8],
+    /// when a comp is applied ([`with_comp`]). `None` when the record has no such block, an error
+    /// when the block runs past the record's extra data.
+    shmd: Option<Result<&'a [u8], ()>>,
 }
 
 /// The layer records of `info` (the layer count, the records, then their channels' data).
@@ -423,7 +424,7 @@ fn record<'a>(r: &mut Reader<'a>, psb: bool) -> Result<(Record<'a>, Vec<(i16, us
         effects: false,
         vector_mask: false,
         knockout: 0,
-        shmd: &[],
+        shmd: None,
     };
     rec.read_extra(extra, psb)?;
     Ok((rec, lengths))
@@ -456,12 +457,17 @@ impl<'a> Record<'a> {
         let (mut effects, mut old_effects) = (None, false);
         // Whether an adjustment block has been read.
         let mut adjusted = false;
-        while e.rest().len() >= 12 {
+        while e.rest().len() >= 8 {
             let (Ok(signature), Ok(key)) = (e.array::<4>(), e.array::<4>()) else { break };
             if !matches!(&signature, b"8BIM" | b"8B64") {
                 break;
             }
-            let Ok(data) = e.section(psb && long_key(&key)) else { break };
+            let Ok(data) = e.section(psb && long_key(&key)) else {
+                if &key == b"shmd" {
+                    self.shmd = Some(Err(()));
+                }
+                break;
+            };
             match &key {
                 b"luni" => {
                     if let Some(name) = unicode(data) {
@@ -486,7 +492,7 @@ impl<'a> Record<'a> {
                 b"lrFX" => old_effects = true,
                 b"vmsk" | b"vsms" => self.vector_mask = true,
                 b"knko" => self.knockout = data.first().copied().unwrap_or(0),
-                b"shmd" => self.shmd = data,
+                b"shmd" => self.shmd = Some(Ok(data)),
                 // A second adjustment block, with other blocks between them or not, makes the
                 // layer's adjustment unreadable.
                 k if ADJUSTMENTS.contains(&k) => {
@@ -3021,10 +3027,8 @@ fn with_comp(records: &mut [Record<'_>], comp: &LayerComp, scale: (f64, f64)) ->
     let mut unread = 0;
     let mut placed_layer_comps = 0;
     for rec in records {
-        if rec.shmd.is_empty() {
-            continue;
-        }
-        let s = match layer_settings(rec.shmd, comp) {
+        let Some(shmd) = rec.shmd else { continue };
+        let s = match shmd.and_then(|data| layer_settings(data, comp)) {
             Ok(Some(s)) => s,
             Ok(None) => continue,
             Err(()) => {
@@ -3098,8 +3102,9 @@ pub struct PsdInfo {
 }
 
 /// What PSD or PSB file `bytes` holds, read from its header, its slices and its layer records
-/// without decoding any pixels. A file without layer records, or whose layer records can't be read, has no layers: it
-/// opens and places as its merged image.
+/// without decoding any pixels. A file without layer records, or whose layer records can't be
+/// read, has zero layers. Without `layerComp`, the file opens and places as its merged image.
+/// Opening or placing the file with `layerComp` returns an error.
 pub fn info(bytes: &[u8]) -> Result<PsdInfo, String> {
     let mut r = Reader::new(bytes);
     let h = header(&mut r)?;
