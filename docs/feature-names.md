@@ -33,7 +33,7 @@ overrides this with perpendicular bending.
 
 ## Save Changes to File Automatically
 
-File Handling › Files preference (`saveToFileAutomatically`, with `saveToFileInterval`): the desktop app saves the
+File Handling › Saving preference (`saveToFileAutomatically`, with `saveToFileInterval`): the desktop app saves the
 document in front to its own `.vectorcraft` file every few minutes while it has unsaved changes.
 
 - **Date:** 2026-12-13.

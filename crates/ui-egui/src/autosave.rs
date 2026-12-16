@@ -1,4 +1,4 @@
-//! Preferences → File Handling → Files → Save Changes to File Automatically: while it is on, the
+//! Preferences → File Handling → Saving → Save Changes to File Automatically: while it is on, the
 //! desktop app saves the document in front to its own file every
 //! `saveToFileInterval` minutes when it has unsaved changes, through the same path as File → Save
 //! ([`io::save::save_in_place_unasked`]), so the file's comparison with what is on disk,
@@ -79,6 +79,7 @@ fn busy(app: &VectorcraftApp) -> bool {
     app.closing.is_some()
         || app.ui.recording.is_some()
         || app.session.plugin_calls_open()
+        || crate::plugin_runs::any_running(app)
         || app.dialog_has_keys()
         // An earlier automatic save still compares its file: a new one would drop its hold.
         || started(app).is_some()
