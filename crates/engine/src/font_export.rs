@@ -891,8 +891,10 @@ pub(crate) fn save_settings(session: &mut crate::Session, p: &Value) -> crate::R
     )
     .map_err(|e| bad(CMD, e))?;
     settings.features.apply(&mut letters).map_err(|e| bad(CMD, e))?;
-    let advance_limit = settings.auto_space.then_some(crate::font_spacing::MAX_AUTO_ADVANCE);
-    crate::font_opentype::validate_ligature_caret_bounds(&letters, advance_limit).map_err(|e| bad(CMD, e))?;
+    // Auto-spaced glyphs without custom metrics get their advances at export, up to the fitting limit.
+    let fitted = |ch: char| settings.auto_space && !settings.features.glyph_metrics.contains_key(&ch);
+    let advance = |ch: char| if fitted(ch) { crate::font_spacing::MAX_AUTO_ADVANCE } else { letters[&ch].1 };
+    crate::font_opentype::validate_ligature_caret_bounds(&letters, advance).map_err(|e| bad(CMD, e))?;
     crate::font_design::validate_settings(&letters, &settings.family, &settings.pairs).map_err(|e| bad(CMD, e))?;
     if st.doc.unknown.get(KEY).and_then(|saved| serde_json::from_value::<Settings>(saved.clone()).ok()).as_ref() == Some(&settings) {
         return Ok(json!({"changed":false}));
@@ -4271,6 +4273,20 @@ mod tests {
         assert!(error.ends_with("Place each ligature caret inside the glyph advance.\nﬁ"), "{error}");
 
         settings["features"]["ligatureCarets"] = json!("ﬁ=15999");
+        let result = session.execute("document.setFontSettings", &settings).map_err(|e| e.to_string())?;
+        assert_eq!(result["changed"], true);
+        Ok(())
+    }
+
+    #[test]
+    fn auto_spaced_draft_checks_carets_against_custom_advances() -> Result<(), String> {
+        let mut session = ligature_caret_draft();
+        let features = json!({"ligatures":"fi=ﬁ","ligatureCarets":"ﬁ=150","glyphMetrics":{"ﬁ":{"advance":100,"leftBearing":0}}});
+        let mut settings = json!({"family":"Draft","autoSpace":true,"features":features});
+        let error = session.execute("document.setFontSettings", &settings).err().ok_or("A caret past a custom advance was accepted")?.to_string();
+        assert!(error.ends_with("Place each ligature caret inside the glyph advance.\nﬁ"), "{error}");
+
+        settings["features"]["ligatureCarets"] = json!("ﬁ=99");
         let result = session.execute("document.setFontSettings", &settings).map_err(|e| e.to_string())?;
         assert_eq!(result["changed"], true);
         Ok(())

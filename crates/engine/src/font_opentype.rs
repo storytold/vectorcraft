@@ -1133,10 +1133,10 @@ pub(crate) fn add_tables(font: &mut FontBuilder<'_>, name: &mut Name, letters: &
     add_gdef(font, letters, ids, 0, &BTreeMap::new())
 }
 
-/// Checks that each ligature's last caret lies below the supplied advance limit or, by default, its glyph's advance.
-pub(crate) fn validate_ligature_caret_bounds(letters: &Letters, advance_limit: Option<u16>) -> Result<(), String> {
-    for (ch, carets) in &letters.plan.ligature_carets {
-        let advance = advance_limit.unwrap_or_else(|| letters[ch].1);
+/// Checks that each ligature's last caret lies below the advance that `advance` returns for its glyph.
+pub(crate) fn validate_ligature_caret_bounds(letters: &Letters, advance: impl Fn(char) -> u16) -> Result<(), String> {
+    for (&ch, carets) in &letters.plan.ligature_carets {
+        let advance = advance(ch);
         if carets.last().is_some_and(|&last| i32::from(last) >= i32::from(advance)) {
             return Err(format!("Place each ligature caret inside the glyph advance.\n{ch}"));
         }
@@ -1160,7 +1160,7 @@ fn add_gdef(
     if plan.ligature_carets.is_empty() {
         return Ok(());
     }
-    validate_ligature_caret_bounds(letters, None)?;
+    validate_ligature_caret_bounds(letters, |ch| letters[&ch].1)?;
     let mut regions: Vec<Vec<RegionAxisCoordinates>> = Vec::new();
     let mut rows: Vec<Vec<(usize, i16)>> = Vec::new();
     let mut glyphs = BTreeMap::new();
