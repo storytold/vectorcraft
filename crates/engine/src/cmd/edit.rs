@@ -493,6 +493,7 @@ fn doc_compare(s: &mut Session, p: &Value) -> Result<Value> {
     // As a PNG export: linked images and placed documents drawn from their files, not the
     // previews saved for them.
     let (full, linked) = super::place::document::full_documents(doc);
+    let _reads = full.use_prepared_placed_reads();
     let failed = vectorcraft_render::decode_failures();
     let rendered = vectorcraft_render::Renderer::new().render(&full, iw, ih, view, &opts);
     // A canceled render stops drawing: the picture is not whole.

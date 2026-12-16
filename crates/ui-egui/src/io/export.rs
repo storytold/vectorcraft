@@ -460,19 +460,20 @@ pub(crate) fn run_to_file(
         return guarded_selection_path(app, path, ext, move |app, picked| {
             let e = Some(fileio::extension(&picked)).filter(|e| !e.is_empty()).unwrap_or_else(|| own_ext.clone());
             params["format"] = serde_json::json!(e);
-            write_output(app, &id, &own_ext, params, Some(picked), then)
+            write_output(app, &id, &own_ext, params, Some(picked), None, then)
         });
     }
-    write_output(app, id, ext, params, path, then)
+    write_output(app, id, ext, params, path, None, then)
 }
 
 /// Runs `id` with `params` and writes its bytes to `path`, else to a picked or suggested file.
-fn write_output(
+pub(crate) fn write_output(
     app: &mut VectorcraftApp,
     id: &str,
     ext: &str,
     params: Value,
     path: Option<String>,
+    preview: Option<&vectorcraft_engine::cmd::print::PreviewArtwork>,
     then: impl FnOnce(&mut VectorcraftApp, String, Value) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
     let params = if matches!(id, "document.export" | "document.exportSelection" | "document.exportForOffice") {
@@ -483,7 +484,11 @@ fn write_output(
     // The document the bytes are made from: the save panel can answer after another one is active.
     let uid = app.session.active().map(|st| st.uid);
     let at = app.session.journal.len();
-    let mut v = app.session.execute(id, &params).map_err(|e| e.to_string())?;
+    let mut v = match preview {
+        Some(preview) => app.session.execute_print_preview(&params, preview),
+        None => app.session.execute(id, &params),
+    }
+    .map_err(|e| e.to_string())?;
     // `file.print` past its `maxPages` composes nothing: its `{pages, format}` is the answer and no
     // file is written.
     if params.get("maxPages").is_some() && v.get("dataBase64").is_none() {
