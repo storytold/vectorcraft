@@ -9622,7 +9622,7 @@ fn an_envelope_of_an_image_mask_drawn_as_a_plain_image_opens_live() {
     let matrix = "[ 15 0 0 30 40 80 ]";
     let samples: String = rows.iter().map(|r| char::from(!u8::from_str_radix(r, 2).unwrap())).collect();
     assert!(samples.chars().all(|c| c.is_ascii_alphabetic()), "{samples:?}");
-    let mask = format!("{RED}0 O\n{matrix} 0 0 8 2 8 2 1 1 0 0 1 1\n%%BeginData: 2\r%_XI\r{samples}%%EndData\nXH\nF\n");
+    let mask = format!("{RED}0 O\n{matrix} 0 0 8 2 8 2 1 1 0 0 1 1\n%%BeginData: 2\r%_XI\r{samples}%_%%EndData\nXH\nF\n");
     let pixels = || rows.iter().flat_map(|r| r.chars());
     let rgb: String = pixels().map(|c| if c == '1' { "FF0000" } else { "FFFFFF" }).collect();
     let alpha: String = pixels().map(|c| if c == '1' { "FF" } else { "00" }).collect();
