@@ -820,10 +820,16 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
             return Ok(json!({ "id": id.0 }));
         }
     }
-    if pts.len() < 2 {
-        return Err(bad(C, "need at least two points"));
-    }
-    let sp = stroke_subpath(&pts, fit_tol, closed);
+    let dot = match pts.as_slice() {
+        [at] if brush && brush_name.is_none() && !closed && p.get("redraw").is_none_or(Value::is_null) => Some(*at),
+        [_] => return Err(bad(C, "need at least two points")),
+        _ => None,
+    };
+    // The renderer uses a zero-length segment for a capped dot; a lone move would not paint.
+    let sp = match dot {
+        Some(at) => SubPath::new(vec![Anchor::corner(at), Anchor::corner(at)], false),
+        None => stroke_subpath(&pts, fit_tol, closed),
+    };
     let fill = if filled { s.paint.fill.clone() } else { Paint::None };
     // A pencil path with a fill keeps a stroke of None (#1679); only one that would show nothing
     // gets black. A brush is its stroke.
@@ -831,6 +837,12 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
     let mut look = s.new_art_look(fill, stroke, s.paint.stroke_width.max(0.1));
     if let Some(st) = look.appearance.stroke_mut() {
         pen.write(st);
+        if dot.is_some() {
+            // A butt cap paints nothing on a zero-length path.
+            if st.cap == vectorcraft_doc::LineCap::Butt {
+                st.cap = vectorcraft_doc::LineCap::Round;
+            }
+        }
     }
     if let Some(name) = brush_name {
         if !can_brush(&look.appearance) {

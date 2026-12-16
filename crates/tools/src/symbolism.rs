@@ -405,6 +405,12 @@ impl Tool for BrushPaintTool {
     }
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let acts = self.inner.pointer(cx, ev);
+        // Named brushes need a track to paint. Leave their tap behavior unchanged.
+        if matches!(acts.as_slice(), [Action::Exec(c, v)] if c == "path.freehand" && v["points"].as_array().is_some_and(|p| p.len() == 1))
+            && self.brush_name(cx).is_some()
+        {
+            return vec![];
+        }
         self.map(cx, acts)
     }
     fn claims_key(&self, cx: &ToolContext, key: ToolKey) -> bool {

@@ -2941,3 +2941,29 @@ fn dropping_a_press_on_other_type_keeps_the_prior_selection_for_the_resumed_edit
     s.tool_key(ToolKey::Escape, NONE, view()).unwrap();
     assert_eq!((objects(&s), selected(&s)), (3, vec![seed]));
 }
+
+#[test]
+fn a_paintbrush_click_makes_one_visible_dot_and_undoes_in_one_step() {
+    let mut s = new_doc();
+    let before = undo_steps(&s);
+    s.select_tool("paintbrush", view()).unwrap();
+    gesture(&mut s, NONE, &[(PointerKind::Down, 225.0, 135.0), (PointerKind::Up, 225.0, 135.0)]);
+    assert_eq!(objects(&s), 1);
+    let id = newest(&s);
+    let d = s.doc().unwrap();
+    let node = d.doc.node(id).unwrap();
+    let anchors = &node.path_data().unwrap().subpaths[0].anchors;
+    assert_eq!(anchors.len(), 2);
+    assert_eq!(anchors[0].p, Point::new(225.0, 135.0));
+    assert_eq!(anchors[0].p, anchors[1].p);
+    assert_eq!(node.appearance.stroke().unwrap().cap, vectorcraft_doc::LineCap::Round);
+    assert_eq!(undo_steps(&s), before + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(objects(&s), 0);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(objects(&s), 1);
+
+    s.select_tool("pencil", view()).unwrap();
+    gesture(&mut s, NONE, &[(PointerKind::Down, 275.0, 135.0), (PointerKind::Up, 275.0, 135.0)]);
+    assert_eq!(objects(&s), 1, "a Pencil click still draws nothing");
+}

@@ -1739,6 +1739,13 @@ impl GestureTool {
         match self.id {
             "pencil" | "paintbrush" => {
                 if !self.began {
+                    // A tap is a new mark, not a request to extend or redraw the nearby path.
+                    if self.id == "paintbrush" && pts.len() == 1 {
+                        return vec![Action::Exec(
+                            "path.freehand".into(),
+                            json!({"points": self.stroke_json(), "style": "brush", "keepSelected": self.keep_selected}),
+                        )];
+                    }
                     return vec![];
                 }
                 // Close Paths When Ends Are Within is off at 0 pixels. A stroke continuing a
