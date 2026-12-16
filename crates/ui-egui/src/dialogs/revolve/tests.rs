@@ -323,6 +323,168 @@ fn a_highlighted_map_art_symbol_applies_only_once_it_is_chosen() {
     assert_eq!(maps.iter().map(|m| (m.surface, m.symbol.as_str())).collect::<Vec<_>>(), [(1, "Mark")], "Enter maps the symbol");
 }
 
+/// Maps of an Extrude & Bevel (Classic) effect over a square: surface 2's first and with only its required fields, then
+/// surface 1's with fractional numbers.
+fn fractional_map() -> Value {
+    json!([
+        {"surface": 2, "symbol": "Mark"},
+        {"surface": 1, "symbol": "Mark", "x": 10.12345, "y": 5.98765, "scaleX": 120.1234, "scaleY": 80.98765, "rotation": 17.2345},
+    ])
+}
+
+/// The panel of the whole app with the effect holding `maps` applied to the square, its dialog open on Map Art, and
+/// the document and the undo count from before the dialog opened.
+fn map_art_panel(maps: &Value) -> (crate::tests::panel_harness::Panel, std::sync::Arc<vectorcraft_doc::Document>, usize) {
+    use craft::ui::dialog::StackDialog as _;
+
+    use crate::tests::panel_harness::Panel;
+
+    fn whole_frame(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+        app.tick(ui.ctx());
+        app.ui(ui);
+    }
+
+    let mut app = with_symbol("M50 50L150 50L150 150L50 150Z");
+    let node = app.session.doc().unwrap().selection.objects[0];
+    app.run("effect.apply", json!({"ids": [node], "effect": CLASSIC_EXTRUDE, "item": null, "params": {"mapArt": maps}})).unwrap();
+    app.run("select.set", json!({"ids": [node]})).unwrap();
+    let mut panel = Panel::new(app, whole_frame);
+    panel.room(vec2(1440.0, 900.0));
+    settle_panel(&mut panel);
+    let (doc_before, steps_before) = {
+        let app = panel.app();
+        let state = app.session.doc().unwrap();
+        (state.doc.clone(), state.history.undo.len())
+    };
+    assert_eq!(&effect_maps(&panel), maps, "the effect holds the map as given");
+    if let Err(e) = effect::open(&mut panel.app(), &json!({"effect": CLASSIC_EXTRUDE, "index": 0, "item": null})) {
+        panic!("the dialog did not open: {e}");
+    }
+    settle_panel(&mut panel);
+    let ctx = panel.ctx().clone();
+    let page = super::super::three_d::with_fields(&mut panel.app(), |d| d.set_json_field(&ctx, "__page", json!("mapArt")));
+    assert!(matches!(page, Some(Ok(()))), "{page:?}");
+    settle_panel(&mut panel);
+    assert_eq!(&dialog_maps(&panel), maps, "the dialog opens with the map as stored");
+    (panel, doc_before, steps_before)
+}
+
+fn settle_panel(panel: &mut crate::tests::panel_harness::Panel) {
+    for _ in 0..6 {
+        panel.frame();
+    }
+}
+
+/// The open dialog's `mapArt`.
+fn dialog_maps(panel: &crate::tests::panel_harness::Panel) -> Value {
+    use craft::ui::dialog::StackDialog as _;
+
+    super::super::three_d::with_fields(&mut panel.app(), |d| d.json_fields()).flatten().and_then(|v| v.get("mapArt").cloned()).unwrap_or(Value::Null)
+}
+
+/// The `mapArt` of the selected object's first effect, as the document (or the dialog's preview of it) holds it.
+fn effect_maps(panel: &crate::tests::panel_harness::Panel) -> Value {
+    let app = panel.app();
+    let state = app.session.doc().unwrap();
+    state.doc.node(state.selection.objects[0]).unwrap().appearance.effects[0].params.get("mapArt").cloned().unwrap_or(Value::Null)
+}
+
+/// The x offset of the dialog's map of surface 1.
+fn dialog_x(panel: &crate::tests::panel_harness::Panel) -> f64 {
+    vectorcraft_effects::surface_maps(&json!({"mapArt": dialog_maps(panel)})).iter().find(|m| m.surface == 1).map_or(f64::NAN, |m| m.x)
+}
+
+/// Map Art's flat view: a drag of the art's box follows the pointer for as long as it is held, and the release keeps
+/// where it ended.
+#[test]
+fn a_map_art_box_drag_follows_the_pointer_to_its_release() {
+    use craft::ui::contract::Role;
+
+    let (mut panel, _, _) = map_art_panel(&fractional_map());
+    let from = panel.rect_role("Whole box", Role::BUTTON).center();
+    panel.drag_hold_between(from, from + vec2(20.0, 0.0));
+    settle_panel(&mut panel);
+    let first = dialog_x(&panel);
+    assert!(first > 10.12345, "the held drag moves the map: {first}");
+    panel.frame_with(vec![Event::PointerMoved(from + vec2(60.0, 0.0))]);
+    settle_panel(&mut panel);
+    let further = dialog_x(&panel);
+    assert!(further > first + 1.0, "the box still follows the held pointer: {first} then {further}");
+    panel.release();
+    settle_panel(&mut panel);
+    assert_eq!(dialog_x(&panel), further, "the release keeps the drag's end");
+    assert_eq!(effect_maps(&panel), dialog_maps(&panel), "the preview shows the dragged map");
+}
+
+/// Map Art's flat view: Escape while the art's box is held mid-drag puts back the map the press found, every number as
+/// it was stored, in the dialog and in the preview; the release that follows moves nothing, and Done then OK leave the
+/// effect and the history as they were.
+#[test]
+fn escape_during_a_held_map_art_box_drag_keeps_the_map_exactly() {
+    use craft::ui::contract::Role;
+
+    let original = fractional_map();
+    let (mut panel, doc_before, steps_before) = map_art_panel(&original);
+    let from = panel.rect_role("Whole box", Role::BUTTON).center();
+    panel.drag_hold_between(from, from + vec2(20.0, 0.0));
+    panel.frame_with(vec![Event::PointerMoved(from + vec2(60.0, 0.0))]);
+    settle_panel(&mut panel);
+    assert!(dialog_x(&panel) > 10.12345 + 1.0, "the held drag moves the map: {}", dialog_x(&panel));
+    assert_ne!(effect_maps(&panel), original, "the preview follows the drag");
+
+    panel.key(Key::Escape, Modifiers::NONE);
+    settle_panel(&mut panel);
+    assert!(panel.app().three_d_dialog.is_some(), "Escape ends the drag, not the dialog");
+    assert_eq!(dialog_maps(&panel), original, "Escape puts back every number of the map as stored");
+    assert_eq!(effect_maps(&panel), original, "the preview shows the map as stored");
+
+    panel.frame_with(vec![Event::PointerMoved(from + vec2(90.0, 0.0))]);
+    panel.release();
+    settle_panel(&mut panel);
+    assert_eq!(dialog_maps(&panel), original, "the pointer and the release after Escape do not apply the drag");
+    assert_eq!(effect_maps(&panel), original, "the release leaves the preview as stored");
+
+    panel.click("Done");
+    settle_panel(&mut panel);
+    panel.click("OK");
+    settle_panel(&mut panel);
+    assert!(panel.app().three_d_dialog.is_none(), "OK closes the dialog");
+    let app = panel.app();
+    let state = app.session.doc().unwrap();
+    assert_eq!(state.history.undo.len(), steps_before, "OK after a canceled drag adds no undo step");
+    assert_eq!(state.doc, doc_before, "the document is as it was");
+}
+
+#[test]
+fn releasing_a_map_art_box_drag_at_the_press_point_keeps_the_map_exactly() {
+    use craft::ui::contract::Role;
+
+    let original = fractional_map();
+    let (mut panel, doc_before, steps_before) = map_art_panel(&original);
+    let from = panel.rect_role("Whole box", Role::BUTTON).center();
+    panel.drag_hold_between(from, from + vec2(20.0, 0.0));
+    panel.frame_with(vec![Event::PointerMoved(from + vec2(60.0, 0.0))]);
+    settle_panel(&mut panel);
+    assert!(dialog_x(&panel) > 10.12345 + 1.0, "the held drag moves the map: {}", dialog_x(&panel));
+    assert_ne!(effect_maps(&panel), original, "the preview follows the drag");
+
+    panel.frame_with(vec![Event::PointerMoved(from)]);
+    panel.release();
+    settle_panel(&mut panel);
+    assert_eq!(dialog_maps(&panel), original, "releasing at the press point restores the stored maps");
+    assert_eq!(effect_maps(&panel), original, "the preview shows the stored maps");
+
+    panel.click("Done");
+    settle_panel(&mut panel);
+    panel.click("OK");
+    settle_panel(&mut panel);
+    assert!(panel.app().three_d_dialog.is_none(), "OK closes the dialog");
+    let app = panel.app();
+    let state = app.session.doc().unwrap();
+    assert_eq!(state.history.undo.len(), steps_before, "OK after returning to the press point adds no undo step");
+    assert_eq!(state.doc, doc_before, "the document is as it was");
+}
+
 /// The theme's plot size, as a pass of the app's interface resolves it.
 fn plot_size() -> egui::Vec2 {
     let mut plot = None;

@@ -305,6 +305,49 @@ fn nine_slice_instances_share_one_object_limit_in_an_export() {
 }
 
 #[test]
+fn mirrored_symbol_width_profile_matches_the_canvas() {
+    use craft_geom::Point;
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    use vectorcraft_doc::{StrokeGradientMode, WidthProfile};
+    use vectorcraft_svg::Profile;
+
+    let mut d = Document::new(200.0, 120.0);
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 20.0);
+    appearance.stroke_mut().unwrap().profile = Some(WidthProfile { points: vec![(0.0, 1.0, 0.2), (1.0, 1.0, 0.2)] });
+    let path = shapes::line(Point::new(-25.0, 0.0), Point::new(25.0, 0.0));
+    let art = Node::path(d.alloc_id(), path, appearance);
+    d.symbols.push(Symbol { dynamic: false, name: "Uneven".into(), art: Arc::new(art) });
+    instance(&mut d, "Uneven", Affine::translate((45.0, 60.0)) * Affine::scale_non_uniform(-1.0, 1.0));
+    instance(&mut d, "Uneven", Affine::translate((145.0, 60.0)) * Affine::rotate(0.25));
+
+    let canvas = render_artboard(&d);
+    let upper = canvas.over_white(45, 53);
+    let lower = canvas.over_white(45, 67);
+    assert!(upper[0].abs_diff(lower[0]) > 200, "the canvas paints only one side at the sample points: {upper:?}, {lower:?}");
+    for (profile, uses) in [(Profile::Svg11, 1), (Profile::Tiny12, 0)] {
+        let svg = export(&d, &ExportOptions { profile, ..Default::default() });
+        let written = resvg_render(&svg, 200, 120);
+        assert_eq!(written.over_white(45, 53), upper, "{profile:?}: the mirrored instance keeps the canvas's upper width");
+        assert_eq!(written.over_white(45, 67), lower, "{profile:?}: the mirrored instance keeps the canvas's lower width");
+        assert_eq!(svg.matches("<use ").count(), uses, "{svg}");
+    }
+
+    let gradient = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]);
+    let stroke = Arc::make_mut(&mut d.symbols[0].art).appearance.stroke_mut().unwrap();
+    stroke.paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+    stroke.gradient_mode = StrokeGradientMode::Across;
+    let svg = export(&d, &ExportOptions::default());
+    assert_similar(&render_artboard(&d), &resvg_render(&svg, 200, 120), 24.0, 0.003);
+
+    let stroke = Arc::make_mut(&mut d.symbols[0].art).appearance.stroke_mut().unwrap();
+    stroke.paint = Paint::solid(Color::BLACK);
+    stroke.gradient_mode = StrokeGradientMode::Within;
+    stroke.profile = Some(WidthProfile::lens());
+    let svg = export(&d, &ExportOptions::default());
+    assert_eq!(svg.matches("<use ").count(), 2, "a symmetric profile still reuses the symbol: {svg}");
+}
+
+#[test]
 fn instances_the_def_cant_stand_for_get_their_own_art() {
     // Rotated: shared (a stroke turns with its path). Scaled: stroke weights don't scale on the
     // canvas, so that instance is its own art.
@@ -534,6 +577,30 @@ fn pattern_paints_in_symbols_stay_on_the_page() {
     // Both instances paint the one page-fixed tiling.
     assert_eq!(svg.matches("<pattern ").count(), 1, "{svg}");
     assert_similar(&render_artboard(&d), &resvg_render(&svg, 200, 120), 24.0, 0.003);
+}
+
+#[test]
+fn a_pattern_used_by_stretched_outlined_type_keeps_text_space_precision() {
+    use vectorcraft_doc::{CharStyle, TextObject};
+    let mut d = Document::new(200.0, 120.0);
+    let tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+    let art = Node::path(d.alloc_id(), shapes::rectangle(tile), Appearance::default_art());
+    let mut def = PatternDef::new("Checks", vec![Arc::new(art)]);
+    def.tile = tile;
+    d.patterns.push(def);
+    let paint = Paint::Pattern { pattern: "Checks".into(), xf: Affine::scale_non_uniform(0.0004, 1.0) };
+    let path = Node::path(d.alloc_id(), shapes::rectangle(tile), Appearance::basic(paint.clone(), Paint::None, 0.0));
+    let style = CharStyle { size: 0.014, fill: Paint::None, stroke: paint, stroke_width: 0.001, ..Default::default() };
+    let mut text = TextObject::point(craft_geom::Point::new(0.06, 0.08), "H", style);
+    text.xf = Affine::scale_non_uniform(1000.0, 500.0) * text.xf;
+    let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, path).unwrap();
+    d.insert(Some(layer), 1, text).unwrap();
+
+    let svg = export(&d, &ExportOptions { outline_text: true, ..Default::default() });
+    assert_eq!(svg.matches("<pattern ").count(), 2, "{svg}");
+    assert!(svg.contains("patternTransform=\"matrix(0.0004 0 0 1 0 0)\""), "{svg}");
 }
 
 /// `d` with every top-level instance replaced by its art moved as the instance moves it.

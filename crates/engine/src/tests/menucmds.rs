@@ -1104,7 +1104,7 @@ fn transform_each_absolute_takes_each_object_to_the_size_given() {
     }
 }
 
-/// Absolute measures each object's own box, rotated with it, as the Transform panel shows it: a
+/// Absolute measures each object's own box, rotated with it: a
 /// square turned 45° keeps its size when the size it shows is applied, and a width applied is the
 /// square's own width, not its bounding box's.
 #[test]

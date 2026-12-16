@@ -516,6 +516,244 @@ fn frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>
     out.textures_delta.clear();
 }
 
+/// A Selection hover goes through the canvas tool host and paints the Smart Guides label itself.
+#[test]
+fn selection_canvas_labels_an_anchor_when_hovered_within_reach() {
+    let mut missing = Vec::new();
+    for (zoom, scale) in [(0.75, 1.0), (2.0, 2.0)] {
+        for (filled, stroked, selected) in [(true, true, false), (false, true, false), (true, true, true), (false, true, true), (true, false, false)]
+        {
+            let mut app = VectorcraftApp::new(Session::new(), Default::default());
+            app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+            let path = app.run("path.create", json!({"d": "M100 100 L180 100 L180 160 Z"})).unwrap()["id"].clone();
+            let fill = if filled { json!({"color": "#305080", "ids": [path]}) } else { json!({"none": true, "ids": [path]}) };
+            app.run("paint.setFill", fill).unwrap();
+            let stroke = if stroked { json!({"color": "#000000", "ids": [path]}) } else { json!({"none": true, "ids": [path]}) };
+            app.run("paint.setStroke", stroke).unwrap();
+            if !selected {
+                app.run("select.none", json!({})).unwrap();
+            }
+            let labels = selection_canvas_anchor_labels(&mut app, zoom, scale);
+            if labels != [true, true, false] {
+                missing.push((zoom, scale, filled, stroked, selected, labels));
+            }
+        }
+    }
+    assert!(missing.is_empty(), "zoom, density, filled, stroked, selected, at anchor / near / outside: {missing:?}");
+}
+
+#[test]
+fn selection_canvas_labels_an_unselected_one_point_path() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("path.create", json!({"anchors": [{"x": 100, "y": 100}]})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    assert_eq!(selection_canvas_anchor_labels(&mut app, 1.0, 1.0), [true, true, false]);
+}
+
+#[test]
+fn selection_canvas_labels_anchors_on_a_clip_boundary() {
+    let lone = json!({"anchors": [{"x": 100, "y": 100}]});
+    let closest_is_clipped = json!({"d": "M98 97 L100 100 L130 120 L130 80 Z"});
+    for (path, edge) in [(lone, 50), (closest_is_clipped, 100)] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        let path = app.run("path.create", path).unwrap()["id"].clone();
+        let mask = app.run("shape.rectangle", json!({"x": edge, "y": 70, "width": 50, "height": 60})).unwrap()["id"].clone();
+        app.run("select.set", json!({"ids": [path, mask]})).unwrap();
+        app.run("object.clippingMask.make", json!({})).unwrap();
+        app.run("select.none", json!({})).unwrap();
+        assert_eq!(selection_canvas_anchor_labels(&mut app, 1.0, 1.0), [true, true, false], "clip begins at {edge}");
+    }
+}
+
+#[test]
+fn selection_canvas_labels_a_source_anchor_retained_by_a_live_effect() {
+    for (copies, expected) in [(0, [false, false, false]), (1, [true, true, false])] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        let path = app.run("path.create", json!({"d": "M100 100 L180 100 L180 160 Z"})).unwrap()["id"].clone();
+        app.run("paint.setFill", json!({"color": "#305080", "ids": [path]})).unwrap();
+        app.run("effect.apply", json!({"ids": [path], "effect": "distort.transform", "item": null, "params": {"moveH": 100, "copies": copies}}))
+            .unwrap();
+        app.run("select.none", json!({})).unwrap();
+        assert_eq!(selection_canvas_anchor_labels(&mut app, 1.0, 1.0), expected, "effect copies: {copies}");
+    }
+}
+
+#[test]
+fn selection_canvas_labels_only_retained_compound_shape_anchors() {
+    for (mode, expected) in [("add", true), ("intersect", false)] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        let back = app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 80, "height": 60})).unwrap()["id"].clone();
+        let front = app.run("shape.rectangle", json!({"x": 130, "y": 70, "width": 90, "height": 110})).unwrap()["id"].clone();
+        app.run("paint.setFill", json!({"color": "#305080", "ids": [back, front]})).unwrap();
+        app.run("select.set", json!({"ids": [back, front]})).unwrap();
+        app.run("object.compoundShape.make", json!({"mode": mode})).unwrap();
+        app.run("select.none", json!({})).unwrap();
+        assert_eq!(selection_canvas_anchor_labels(&mut app, 1.0, 1.0)[1], expected, "{mode} near the back operand's corner");
+    }
+}
+
+#[test]
+fn selection_canvas_checks_effects_inside_a_shared_clip_group() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let layer = app.session.active().unwrap().doc.layers[0].id;
+    let path = app.run("path.create", json!({"d": "M100 100 L180 100 L180 160 Z"})).unwrap()["id"].clone();
+    app.run("paint.setFill", json!({"color": "#305080", "ids": [path]})).unwrap();
+    let mask = app.run("shape.rectangle", json!({"x": 50, "y": 70, "width": 280, "height": 120})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [path, mask]})).unwrap();
+    app.run("object.clippingMask.make", json!({})).unwrap();
+    let sibling = app.run("shape.rectangle", json!({"x": 280, "y": 220, "width": 30, "height": 30})).unwrap()["id"].clone();
+    app.run("paint.setFill", json!({"color": "#305080", "ids": [sibling]})).unwrap();
+    app.run("effect.apply", json!({"ids": [sibling], "effect": "distort.transform", "item": null, "params": {"moveH": 50}})).unwrap();
+    // The layer can return drawn art thanks to the sibling, while sharing the clip group.
+    app.run("effect.apply", json!({"ids": [layer.0], "effect": "stylize.dropShadow", "item": null})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    assert!(selection_canvas_anchor_labels(&mut app, 1.0, 1.0)[1]);
+    app.run("effect.apply", json!({"ids": [path], "effect": "distort.transform", "item": null, "params": {"moveH": 100}})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    assert!(!selection_canvas_anchor_labels(&mut app, 1.0, 1.0)[1]);
+}
+
+#[test]
+fn selection_canvas_labels_nearby_anchors_according_to_paint_order() {
+    let paint_rectangle = |app: &mut VectorcraftApp, left| {
+        let rect = app.run("shape.rectangle", json!({"x": left, "y": 30, "width": 190, "height": 210})).unwrap()["id"].clone();
+        app.run("paint.setFill", json!({"color": "#676767", "ids": [rect]})).unwrap();
+    };
+    let regular = json!({"d": "M100 100 L180 100 L180 160 Z"});
+    let lone = json!({"anchors": [{"x": 100, "y": 100}]});
+    for (covered, path, expected) in
+        [(false, regular.clone(), [true, true, false]), (true, regular, [false, false, false]), (true, lone, [false, false, false])]
+    {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        if !covered {
+            paint_rectangle(&mut app, 20);
+        }
+        let path = app.run("path.create", path).unwrap()["id"].clone();
+        app.run("paint.setFill", json!({"color": "#305080", "ids": [path]})).unwrap();
+        if covered {
+            paint_rectangle(&mut app, 98);
+        }
+        app.run("select.none", json!({})).unwrap();
+        assert_eq!(selection_canvas_anchor_labels(&mut app, 1.0, 1.0), expected, "anchor covered: {covered}");
+    }
+}
+
+#[test]
+fn selection_canvas_suppresses_nearby_anchor_label_under_locked_art() {
+    let mut app = selection_canvas_with_locked_anchor_cover();
+    assert!(!selection_canvas_anchor_labels(&mut app, 1.0, 1.0)[1]);
+}
+
+#[test]
+fn selection_canvas_suppresses_nearby_anchor_label_under_locked_art_in_path_only_mode() {
+    let mut app = selection_canvas_with_locked_anchor_cover();
+    app.session.prefs.object_selection_by_path_only = true;
+    assert!(!selection_canvas_anchor_labels(&mut app, 1.0, 1.0)[1], "the locked rectangle covers the anchor even in path-only mode");
+}
+
+fn selection_canvas_with_locked_anchor_cover() -> VectorcraftApp {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("path.create", json!({"anchors": [{"x": 100, "y": 100}]})).unwrap();
+    let rect = app.run("shape.rectangle", json!({"x": 90, "y": 70, "width": 90, "height": 80})).unwrap()["id"].clone();
+    app.run("paint.setFill", json!({"color": "#676767", "ids": [rect]})).unwrap();
+    app.run("object.lock", json!({})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app
+}
+
+#[test]
+fn selection_canvas_anchor_label_respects_template_visibility() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("path.create", json!({"anchors": [{"x": 100, "y": 100}]})).unwrap();
+    let layer = app.run("layer.new", json!({})).unwrap()["id"].clone();
+    let rect = app.run("shape.rectangle", json!({"x": 90, "y": 70, "width": 90, "height": 80})).unwrap()["id"].clone();
+    app.run("paint.setFill", json!({"color": "#676767", "ids": [rect]})).unwrap();
+    app.run("layer.template", json!({"ids": [layer], "on": true})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    let mut draw = selection_canvas_anchor_frames(&mut app, 1.0, 1.0);
+    let anchor = app.canvas_view().unwrap().to_screen(Point::new(100.0, 100.0));
+    draw(&mut app, vec![egui::Event::PointerMoved(anchor + vec2(-4.0, -4.0))]);
+    assert!(!draw(&mut app, vec![]), "the visible template covers the anchor");
+    app.run("view.template", json!({})).unwrap();
+    assert!(draw(&mut app, vec![]), "Hide Template exposes the anchor under the stationary pointer");
+    assert!(draw(&mut app, vec![]), "the anchor remains visible");
+    app.run("view.template", json!({})).unwrap();
+    assert!(!draw(&mut app, vec![]), "Show Template covers the anchor under the stationary pointer");
+    app.session.prefs.anchor_path_labels = false;
+    app.run("view.template", json!({})).unwrap();
+    assert!(!draw(&mut app, vec![]), "labels are off with the anchor exposed");
+    app.session.prefs.anchor_path_labels = true;
+    assert!(draw(&mut app, vec![]), "enabling labels refreshes the stationary hover");
+}
+
+#[test]
+fn selection_canvas_suppresses_nearby_anchor_label_only_under_image_frame() {
+    let img = image::RgbaImage::from_pixel(40, 40, image::Rgba([200, 120, 40, 255]));
+    let mut png = vec![];
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let data = vectorcraft_format::base64_encode(&png);
+    for (left, expected) in [(130, true), (99, false)] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        app.run("path.create", json!({"anchors": [{"x": 100, "y": 100}]})).unwrap();
+        app.run("file.place", json!({"name": "cover.png", "dataBase64": data, "link": false, "rect": [left, 80, 40, 40]})).unwrap();
+        app.run("select.none", json!({})).unwrap();
+        assert_eq!(selection_canvas_anchor_labels(&mut app, 1.0, 1.0)[1], expected, "image frame starts at {left}");
+    }
+}
+
+fn selection_canvas_anchor_labels(app: &mut VectorcraftApp, zoom: f64, scale: f32) -> [bool; 3] {
+    let mut draw = selection_canvas_anchor_frames(app, zoom, scale);
+    let anchor = app.canvas_view().unwrap().to_screen(Point::new(100.0, 100.0));
+    [vec2(0.0, 0.0), vec2(-4.0, -4.0), vec2(-12.0, -12.0)].map(|offset| {
+        draw(app, vec![egui::Event::PointerMoved(anchor + offset)]);
+        draw(app, vec![])
+    })
+}
+
+fn selection_canvas_anchor_frames(
+    app: &mut VectorcraftApp,
+    zoom: f64,
+    scale: f32,
+) -> impl FnMut(&mut VectorcraftApp, Vec<egui::Event>) -> bool + use<> {
+    app.select_tool("selection");
+    app.ui.task_bar = false;
+    app.ui.view.rulers = false;
+    app.ui.view.smart_guides = true;
+    app.ui.view.snap_to_grid = false;
+    app.ui.view.pixel_preview = false;
+    app.session.prefs.anchor_path_labels = true;
+    let view = app.view_mut().unwrap();
+    view.center = Point::new(200.0, 150.0);
+    view.zoom = zoom;
+    view.fitted = true;
+    let ctx = crate::testing::ui_context();
+    let mut time = 0.0;
+    let mut draw = move |app: &mut VectorcraftApp, events| {
+        time += 1.0;
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+        let mut output = ctx.run_ui(raw, |ui| show(app, ui));
+        output.textures_delta.clear();
+        flat_shapes(output.shapes).iter().any(|shape| matches!(shape, Shape::Text(t) if t.galley.text() == "anchor"))
+    };
+    draw(app, vec![]);
+    draw
+}
+
 /// A press between a Live Paint Bucket triple-click's clicks that the view tools take (a
 /// middle-button pan, a pan with Space held) counts as a press that paints nothing: the
 /// triple-click matches the fill the face had before the first click.
@@ -6460,7 +6698,10 @@ fn the_task_bar_lock_button_locks_selected_art_in_isolation_mode() {
     app.session.execute("select.set", &json!({"ids": [a.clone(), b.clone()]})).unwrap();
     let g = app.session.execute("object.group", &json!({})).unwrap()["id"].clone();
     app.select_tool("selection");
-    let click_lock = |app: &mut VectorcraftApp| click(app, "Lock (⌘2)");
+    let click_lock = |app: &mut VectorcraftApp| {
+        let name = lock_name(app);
+        click(app, &name);
+    };
     let locked = |app: &VectorcraftApp, id: &serde_json::Value| {
         app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id.as_u64().unwrap())).unwrap().locked
     };
@@ -6474,6 +6715,46 @@ fn the_task_bar_lock_button_locks_selected_art_in_isolation_mode() {
     app.session.execute("select.set", &json!({"ids": [g.clone()]})).unwrap();
     click_lock(&mut app);
     assert!(locked(&app, &g), "the group is locked outside isolation mode");
+}
+
+/// The name of the Contextual Task Bar's Lock button: Lock with the key Object › Lock › Selection has, as
+/// the menus write it on this platform.
+fn lock_name(app: &mut VectorcraftApp) -> String {
+    on_canvas(app, |rig| {
+        rig.fx.settle();
+        match crate::menus::shortcut_of(&rig.app(), "object.lock") {
+            Some(chord) => format!("Lock ({})", chord.display(crate::keymap::platform())),
+            None => "Lock".to_string(),
+        }
+    })
+}
+
+/// The Contextual Task Bar's Lock button names Lock's key as the menus write it on this platform
+/// (Ctrl+2 on Windows and Linux, ⌘2 on macOS), follows a key set in Keyboard Shortcuts, and names no
+/// key when Lock has none.
+#[test]
+fn the_task_bar_lock_button_names_the_key_of_this_platform() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let a = app.session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap()["id"].clone();
+    let b = app.session.execute("shape.rectangle", &json!({"x": 80, "y": 10, "width": 40, "height": 40})).unwrap()["id"].clone();
+    app.session.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    app.session.execute("object.group", &json!({})).unwrap();
+    app.select_tool("selection");
+    let shown = |app: &mut VectorcraftApp, name: &str| on_canvas(app, |rig| rig.target(name).is_some());
+    let mac = crate::keymap::platform() == craft::keymap::Platform::Mac;
+    let default = if mac { "Lock (⌘2)" } else { "Lock (Ctrl+2)" };
+    assert_eq!(lock_name(&mut app), default, "Lock's default key on this platform");
+    assert!(shown(&mut app, default), "the button is named {default:?}");
+    if !mac {
+        assert!(!shown(&mut app, "Lock (⌘2)"), "no macOS key name on this platform");
+    }
+    app.run("shortcuts.set", json!({"id": "object.lock", "shortcut": "Cmd+Shift+9", "force": true})).unwrap();
+    let rebound = if mac { "Lock (⇧⌘9)" } else { "Lock (Ctrl+Shift+9)" };
+    assert_eq!(lock_name(&mut app), rebound, "the key set in Keyboard Shortcuts");
+    assert!(shown(&mut app, rebound), "the button follows the key set in Keyboard Shortcuts");
+    app.run("shortcuts.set", json!({"id": "object.lock", "shortcut": ""})).unwrap();
+    assert!(shown(&mut app, "Lock"), "no key: the button is named Lock alone");
 }
 
 /// The Contextual Task Bar shows Image Trace first for a selected image: it traces the image

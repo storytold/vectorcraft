@@ -306,6 +306,9 @@ pub struct VectorcraftApp {
     pub(crate) edit_scopes: HashMap<GestureId, edits::OpenScope>,
     /// The engine interaction each preview gesture in progress opened with its first preview.
     pub(crate) edit_previews: HashMap<GestureId, edits::OpenPreview>,
+    /// The next command on the text the Type tool edits is the preview of a field's gesture
+    /// ([`panels::character::apply_text_event`]).
+    pub(crate) text_preview: bool,
     /// The gestures whose previews or undo scopes another edit ends, ignored until they end or are removed.
     pub(crate) settled_previews: HashSet<GestureId>,
     /// The parameter dialog of a command, while one is open.
@@ -334,6 +337,8 @@ pub struct VectorcraftApp {
     pub(crate) print_dialog: dialogs::print::PrintDialogs,
     /// The Save PDF dialog's record, while it is open.
     pub(crate) save_pdf: Option<dialogs::save_pdf::SavePdfOpen>,
+    /// Summary checks dropped while they were encoding, also by a closed Save PDF dialog: the next one waits for them.
+    pub(crate) pdf_checks_settling: dialogs::save_pdf::SettlingChecks,
     /// The open dialogs of the Object menu.
     pub(crate) object_dialogs: dialogs::object_dialogs::ObjectDialogs,
     /// The open dialogs of the colour area.

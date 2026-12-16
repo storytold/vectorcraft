@@ -140,7 +140,12 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Node {
                 *c = Arc::new(map_node(c, w));
             }
         }
-        NodeKind::Mesh(m) => m.map(w.f),
+        NodeKind::Mesh(m) => {
+            m.map(w.f);
+            if let Some(extras) = out.extras_if_any() {
+                extras.mesh_grid = None;
+            }
+        }
         NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {
             if let Some(d) = &deeper {
                 // The type's outlines in its art are type (an envelope inside the envelope, #6644).
@@ -641,7 +646,8 @@ fn subtree_has_drawn_live(n: &Node) -> bool {
 /// Largest stroke outset in a subtree (for visual bounds of envelopes, blends and repeats, and the
 /// reach of symbol art), type's character strokes included as type's own visual bounds measure them
 /// ([`crate::TextObject::char_stroke_outset`]): in an envelope they paint at their own weight
-/// around the bent glyphs, past its grid where the glyphs reach its edge (#6644). With
+/// around the bent glyphs, past its grid where the glyphs reach its edge (#6644). Strokes on
+/// type frames and baselines also count outside perspective, where the type path draws. With
 /// `symbols`, the outsets in the art of the symbols its instances show count too
 /// ([`crate::symbols::ArtBox::reach`]), grown by [`crate::SymbolBoxes::brush_pad`]. In boxes made
 /// by [`crate::SymbolBoxes::without_art_strokes`], the outsets in the art do not count, and the pad
@@ -653,6 +659,9 @@ pub(crate) fn max_outset(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxe
             o = o.max(c.appearance.outset());
             if let NodeKind::Text(t) = &c.kind {
                 o = o.max(t.char_stroke_outset());
+                if c.extras().perspective.is_none() {
+                    o = o.max(t.type_path_outset());
+                }
             }
             if let (Some(s), NodeKind::SymbolInstance { symbol, .. }) = (symbols, &c.kind)
                 && let Some(art) = s.art(symbol)

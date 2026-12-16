@@ -245,6 +245,38 @@ fn a_typed_millimeter_width_gives_the_nearest_size_a_pixel_aligned_rectangle_tak
     }
 }
 
+/// A hexagon with 30 mm sides stands 51.96 mm wide and 60 mm high; turned 90°, it shows 60 mm wide and 51.96 mm
+/// high in the Transform panel, Properties and the Control bar, and a height typed there sets the height it takes on
+/// the page while the width stays.
+#[test]
+fn a_quarter_turn_shows_and_takes_the_size_on_the_page() {
+    let side = 72.0 / 25.4 * 30.0;
+    let (narrow, tall) = (side * 3f64.sqrt(), 2.0 * side);
+    type Show = fn(&mut VectorcraftApp, &mut Ui);
+    let shows: [(&str, Show); 3] = [("Transform", transform::show), ("Properties", crate::panels::properties::show), ("Control bar", bar)];
+    for (name, show) in shows {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+        run(&mut app, "file.new", json!({"width": 300, "height": 300, "units": "Millimeters"}));
+        general_mm(&mut app);
+        run(&mut app, "shape.polygon", json!({"cx": 150, "cy": 150, "radius": side, "sides": 6}));
+        let mut p = Panel::new(app, show);
+        // The Control bar spans the window.
+        p.room(egui::vec2(1600.0, 400.0));
+        let size = |p: &Panel| (p.value("Width"), p.value("Height"));
+        let (w, h) = size(&p);
+        assert!(reads(w.clone(), Unit::Millimeters, narrow) && reads(h.clone(), Unit::Millimeters, tall), "{name}: {w:?} x {h:?}");
+        p.app().run("object.rotate", json!({"angle": 90})).unwrap();
+        p.frame();
+        let (w, h) = size(&p);
+        assert!(reads(w.clone(), Unit::Millimeters, tall) && reads(h.clone(), Unit::Millimeters, narrow), "{name}: {w:?} x {h:?}");
+        p.type_into("Height", "40");
+        let b = p.app().session.selection_page_bounds().unwrap();
+        let mm = |v: f64| Unit::Millimeters.from_pt(v);
+        assert!((mm(b.height()) - 40.0).abs() < 1e-6 && (mm(b.width()) - 60.0).abs() < 1e-6, "{name}: {b:?}");
+        assert!(reads(p.value("Height"), Unit::Millimeters, b.height()), "{name}: {:?}", p.value("Height"));
+    }
+}
+
 #[test]
 fn preferences_type_increments_follow_q_in_the_live_draft() {
     let mut app = app_with_rect();

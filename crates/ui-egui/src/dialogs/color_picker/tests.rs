@@ -495,6 +495,42 @@ fn gradient_picker_edits_selected_stop_and_keeps_gradient() {
     }
 }
 
+#[test]
+fn a_gradient_picker_rejects_a_change_to_solid_character_paint() {
+    let (mut app, ctx) = app();
+    let id = app.run("text.create", json!({"x": 20, "y": 100, "text": "AAAA BBBB"})).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setFill", json!({"ids": [id], "gradient": {"kind": "linear"}})).unwrap();
+    let pick = |app: &mut VectorcraftApp, anchor, caret| {
+        app.select_tool("type");
+        app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": anchor, "caret": caret}));
+    };
+    pick(&mut app, 5, 9);
+    app.run("paint.setFill", json!({"color": "#8030c0"})).unwrap();
+    app.select_tool("selection");
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    frame(&mut app, &ctx);
+    let target = app.color_dialogs.pickers.last().unwrap().target.clone();
+    let owner = app.session.proxy_source_id(false);
+    assert!(matches!(target, Target::GradientStop { .. }));
+    assert!(target.paint_row_problem(&app).is_none());
+
+    pick(&mut app, 0, 4);
+    assert!(target.paint_row_problem(&app).is_none(), "the original gradient still shows");
+
+    pick(&mut app, 5, 9);
+    assert_eq!(app.session.proxy_source_id(false), owner, "the object and row stay the same");
+    assert_eq!(fill_hex(&app), "#8030c0");
+    assert!(target.paint_row_problem(&app).is_some());
+    let before = app.session.active().unwrap().doc.clone();
+    let steps = undo_len(&app);
+    set_hex(&mut app, &ctx, "#008000");
+    ok(&mut app, &ctx);
+    assert_eq!(app.session.active().unwrap().doc, before);
+    assert_eq!(undo_len(&app), steps);
+    assert_eq!(app.ui.status, "The gradient changed while the Color Picker was open. Reopen this dialog to continue.");
+}
+
 /// The paint shown by the fill (or stroke) proxy.
 fn paint_of(app: &VectorcraftApp, stroke: bool) -> Paint {
     let (fill, line) = crate::panels::current_paints(app);
@@ -1662,6 +1698,51 @@ fn the_color_picker_samples_exposed_artboard_paper_without_screen_capture() {
 fn canvas_frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>) {
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 850.0));
     crate::testing::app_frame(app, ctx, egui::RawInput { screen_rect: Some(screen), events, ..Default::default() });
+}
+
+#[test]
+fn only_web_colors_keeps_the_fill_picker_preview_after_pointer_release() {
+    let (mut app, ctx) = app();
+    ctx.enable_accesskit();
+    app.run("file.documentColorMode", json!({"mode": "rgb"})).unwrap();
+    app.run("paint.setFill", json!({"color": "#336699"})).unwrap();
+    app.run("ui.colorPicker", json!({})).unwrap();
+    let picker = id(&app);
+    app.dialogs().unwrap().with(|host| {
+        host.set_json_field(&ctx, picker, "mode", json!("s")).unwrap();
+        host.set_json_field(&ctx, picker, "webColors", json!(true)).unwrap();
+    });
+    for _ in 0..3 {
+        canvas_frame(&mut app, &ctx, vec![]);
+    }
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 850.0));
+    let output = crate::testing::app_frame(&mut app, &ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() });
+    let field = output
+        .platform_output
+        .accesskit_update
+        .unwrap()
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("Hue and brightness"))
+        .and_then(|(_, node)| node.bounds())
+        .expect("the Saturation mode color field");
+    let pos = egui::pos2((field.x0 + 0.09 * (field.x1 - field.x0)) as f32, (field.y0 + 0.27 * (field.y1 - field.y0)) as f32);
+    let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let before = fill_hex(&app);
+    canvas_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(pos), button(true)]);
+    let preview = fill_hex(&app);
+    assert_ne!(preview, before, "the selected fill previews the chosen color");
+    let rgb = u32::from_str_radix(preview.strip_prefix('#').unwrap(), 16).unwrap();
+    assert!([16, 8, 0].into_iter().all(|shift| ((rgb >> shift) & 255).is_multiple_of(51)));
+    for _ in 0..2 {
+        canvas_frame(&mut app, &ctx, vec![]);
+    }
+    assert_eq!(fill_hex(&app), preview, "the preview survives the web-safe snap while held");
+    canvas_frame(&mut app, &ctx, vec![button(false)]);
+    canvas_frame(&mut app, &ctx, vec![]);
+    assert_eq!(fill_hex(&app), preview, "the preview survives pointer release");
+    ok(&mut app, &ctx);
+    assert_eq!(fill_hex(&app), preview, "confirmation keeps the preview on the selected fill");
 }
 
 fn click_canvas(app: &mut VectorcraftApp, ctx: &egui::Context, pos: egui::Pos2) {

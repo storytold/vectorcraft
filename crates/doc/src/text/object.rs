@@ -147,6 +147,24 @@ impl TextObject {
     pub fn plain_text(&self) -> String {
         self.runs.iter().map(|r| r.text.as_str()).collect()
     }
+    /// The styles of runs that hold characters, in text order, or the first insertion style for empty text.
+    pub fn proxy_styles(&self) -> impl Iterator<Item = &CharStyle> {
+        let shows = self.proxy_run_filter();
+        self.runs.iter().enumerate().filter(move |(i, run)| shows(*i, run)).map(|(_, run)| &run.style)
+    }
+    /// The runs whose existing paints the whole-text proxy represents.
+    pub fn proxy_runs_mut(&mut self) -> impl Iterator<Item = &mut TextRun> {
+        let shows = self.proxy_run_filter();
+        self.runs.iter_mut().enumerate().filter(move |(i, run)| shows(*i, run)).map(|(_, run)| run)
+    }
+    fn proxy_run_filter(&self) -> impl Fn(usize, &TextRun) -> bool + use<> {
+        let has_text = self.runs.iter().any(|run| !run.text.is_empty());
+        move |i, run| if has_text { !run.text.is_empty() } else { i == 0 }
+    }
+    /// The first nonempty run's style, or the insertion style for empty text.
+    pub(crate) fn proxy_style(&self) -> Option<&CharStyle> {
+        self.proxy_styles().next()
+    }
     /// The fonts the file this type came from carried ([`FileFonts`]) while its text is still the
     /// file's (at most [`MAX_FILE_FONTS`]); none once it was edited, and for other type.
     pub fn file_fonts_in_use(&self) -> &[FileFont] {
@@ -389,10 +407,17 @@ impl TextObject {
         let k = crate::node::Scaling::factor(self.xf).unwrap_or(1.0);
         self.runs.iter().map(|r| r.style.stroke_outset()).fold(0.0, f64::max) * k
     }
+    /// The horizontal and vertical visual margins of the character strokes. The transform maps
+    /// a circular outset in text space to an ellipse, whose extrema follow its two rows.
+    pub fn char_stroke_outsets(&self) -> Vec2 {
+        let margin = self.runs.iter().map(|r| r.style.stroke_outset()).fold(0.0, f64::max);
+        let [a, b, c, d, ..] = self.xf.as_coeffs();
+        Vec2::new(a.hypot(c) * margin, b.hypot(d) * margin)
+    }
     /// How far the characters' strokes can paint past their glyphs, their miter spikes and square
     /// caps included ([`StrokeLayer::reach`]), in document space: what a change of the type must
     /// redraw. They stretch with the type, so this is as far as its transform takes them on either
-    /// axis. The visual bounds take [`Self::char_stroke_outset`].
+    /// axis. The visual bounds take [`Self::char_stroke_outsets`].
     pub fn char_stroke_reach(&self) -> f64 {
         let reach = self.runs.iter().filter(|r| r.style.has_stroke()).map(|r| r.style.stroke_layer().reach()).fold(0.0, f64::max);
         let [a, b, c, d, ..] = self.xf.as_coeffs();
@@ -520,10 +545,15 @@ impl TextObject {
     fn reshape_area(&mut self, f: impl FnOnce(&mut PathData, Affine) -> bool) -> bool {
         matches!(self.kind, TextKind::Area { .. }) && self.reshape_local(f)
     }
+    /// Whether the object's transform can map an edit to its frame or type path.
+    pub fn can_reshape_path(&self) -> bool {
+        let det = self.xf.determinant();
+        det.is_finite() && det.abs() >= 1e-12 && matches!(self.kind, TextKind::Area { .. } | TextKind::OnPath { .. })
+    }
+
     /// [`Self::reshape_area`] for the area frame or type on a path's path.
     fn reshape_local(&mut self, f: impl FnOnce(&mut PathData, Affine) -> bool) -> bool {
-        let det = self.xf.determinant();
-        if !det.is_finite() || det.abs() < 1e-12 {
+        if !self.can_reshape_path() {
             return false;
         }
         let to_text = self.xf.inverse();

@@ -159,10 +159,12 @@ impl VectorcraftApp {
                 text_nodes: Default::default(),
                 plugin_overlays: None,
                 momentary: None,
+                type_keys_away: Default::default(),
                 hand: None,
                 zoom_tool: None,
                 rotate_view_tool: None,
                 selection_box: None,
+                selection_page_bounds: None,
                 selection_bounds: None,
                 selection_descriptions: Default::default(),
                 selection_document_uid: None,
@@ -291,6 +293,7 @@ impl VectorcraftApp {
             document_setup_source: None,
             edit_scopes: Default::default(),
             edit_previews: Default::default(),
+            text_preview: false,
             settled_previews: Default::default(),
             command_dialog: Default::default(),
             effect_dialogs: Default::default(),
@@ -305,6 +308,7 @@ impl VectorcraftApp {
             flatten_dialog: Default::default(),
             print_dialog: Default::default(),
             save_pdf: None,
+            pdf_checks_settling: Default::default(),
             object_dialogs: Default::default(),
             color_dialogs: Default::default(),
             plugin_dialog: None,
@@ -965,6 +969,7 @@ impl VectorcraftApp {
         }
         // Only a field's commit in the pass of the press is the one it made.
         self.canvas.committed_preview = false;
+        panels::properties::drop_unshown_tool_draft(self);
         self.drop_formats_after_egui_copy(&ctx);
         // A command run by a menu, panel or dialog in this pass may have queued its text copy
         // after the input. Publish it now: an idle web host may have no further frame to run it in.

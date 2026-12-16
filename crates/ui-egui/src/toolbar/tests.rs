@@ -164,6 +164,22 @@ fn shift_tab_hides_the_panels_and_keeps_the_tools() {
     }
 }
 
+/// A tool `has_options_dialog` names opens a dialog with nothing selected, so the Properties panel's Tool Options
+/// button works for it: a Liquify, a freehand and a drawing tool, and the Blend tool, whose options also have a menu
+/// command that needs a blend. A tool without options, or whose options are a panel or need a selection, is left out.
+#[test]
+fn tools_with_an_options_dialog_open_it_with_nothing_selected() {
+    for tool in ["scallop", "paintbrush", vectorcraft_tools::circle::ID, "blend", "shapeBuilder", "eyedropper"] {
+        assert!(has_options_dialog(tool), "{tool}");
+        let mut app = windowed(app_with(300, 200));
+        open_options(&mut app, tool).unwrap_or_else(|e| panic!("{tool}: {e}"));
+        assert!(tool_dialog(&app).is_some(), "{tool} opens a dialog");
+    }
+    for tool in ["pen", "gradient", "rotate", "typeOnPath", "artboard"] {
+        assert!(!has_options_dialog(tool), "{tool}");
+    }
+}
+
 /// A double-click on a tool's button opens what `open_options` opens: the artboard's, a graph's and the tools' dialogs
 /// (each with what it needs selected), the view fits for Hand and Zoom, and a tool without options refuses.
 #[test]
@@ -723,6 +739,258 @@ fn showing_tools_keeps_an_already_open_strip_floating() {
 
     assert_eq!(strip_rect(&app, "circle"), Some(rect));
     assert!(!app.ui.strips_hidden_with.contains_key(&owner.panel()));
+}
+
+/// A strip hidden with the Tools panel stays closed when Tools shows again after its group has gone: the Basic
+/// toolbar's Type group starts with Area Type, and no group of the Advanced toolbar does.
+#[test]
+fn showing_tools_leaves_closed_a_strip_whose_group_has_gone() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let strip = strip_id(&Owner::Tools, "areaType");
+    let open = |app: &VectorcraftApp| crate::panel_docking::layout_of(&app.ui).contains(&strip);
+    assert_eq!(app.run("window.floatTools", json!({"tool": "areaType", "floating": true})).unwrap(), json!(true));
+    assert!(open(&app));
+    set_shown(&mut app, false);
+    assert!(!open(&app) && !super::shown(&app.ui));
+    app.run("window.toolbarAdvanced", json!({"advanced": true})).unwrap();
+
+    set_shown(&mut app, true);
+
+    assert!(super::shown(&app.ui));
+    assert!(!open(&app), "the Area Type strip has no group in the Advanced toolbar and stays closed");
+    assert!(!app.ui.strips_hidden_with.contains_key(TOOLS));
+}
+
+/// A strip hidden with the Tools panel whose group Edit Toolbar left with one tool still opens when Tools shows again.
+#[test]
+fn showing_tools_reopens_a_one_tool_strip() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let owner = Owner::Tools;
+    let strip = strip_id(&owner, "ellipse");
+    let open = |app: &VectorcraftApp| crate::panel_docking::layout_of(&app.ui).contains(&strip);
+    app.ui.toolbar_edits = serde_json::from_value(json!({
+        "version": 0,
+        "basic": [{"name": "Shapes", "slots": [["ellipse", "star"], ["circle", "curvatureCircle"]]}],
+        "advanced": [{"slots": [["circle", "curvatureCircle"]]}],
+    }))
+    .unwrap();
+    app.run("window.floatTools", json!({"tool": "ellipse", "floating": true})).unwrap();
+    app.run("toolbar.removeTool", json!({"tool": "star"})).unwrap();
+    assert_eq!(strip_tools(&app, &owner, "ellipse"), vec!["ellipse"]);
+    assert!(open(&app));
+    assert_eq!(app.run("window.toolbar", json!({})).unwrap(), json!(false));
+    assert!(!open(&app) && !super::shown(&app.ui));
+
+    assert_eq!(app.run("window.toolbar", json!({})).unwrap(), json!(true));
+
+    assert!(super::shown(&app.ui));
+    assert!(open(&app), "the one-tool Ellipse strip reopens with Tools");
+}
+
+/// A strip hidden with a toolbar made with New Toolbar stays closed when the toolbar shows again after its group was
+/// taken out of the toolbar, or was left holding its first tool alone.
+#[test]
+fn showing_a_toolbar_leaves_closed_a_strip_whose_group_has_gone() {
+    for (case, removed) in [("group removed", json!({"tool": "pen", "group": true})), ("Pen left alone", json!({"tool": "curvature"}))] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
+        app.run("toolbar.addTool", json!({"tool": "pen", "toolbar": "Mine"})).unwrap();
+        app.run("toolbar.addTool", json!({"tool": "curvature", "toolbar": "Mine", "slot": 0, "place": "group"})).unwrap();
+        let owner = Owner::Toolbar(crate::custom_toolbars::find(&app.ui, "Mine").expect("the toolbar Mine").id);
+        let strip = strip_id(&owner, "pen");
+        let open = |app: &VectorcraftApp| crate::panel_docking::layout_of(&app.ui).contains(&strip);
+        assert_eq!(app.run("window.floatTools", json!({"tool": "pen", "floating": true, "toolbar": "Mine"})).unwrap(), json!(true));
+        assert!(open(&app), "{case}");
+        assert_eq!(app.run("window.toolbar.custom", json!({"name": "Mine", "show": false})).unwrap(), json!(false));
+        assert!(!open(&app), "{case}");
+        let mut removed = removed;
+        removed["toolbar"] = json!("Mine");
+        app.run("toolbar.removeTool", removed).unwrap();
+
+        assert_eq!(app.run("window.toolbar.custom", json!({"name": "Mine", "show": true})).unwrap(), json!(true));
+
+        assert!(!open(&app), "{case}: the toolbar no longer holds the Pen group, so its strip stays closed");
+        assert!(!app.ui.strips_hidden_with.contains_key(&owner.panel()), "{case}");
+    }
+}
+
+/// A strip that Edit Toolbar left with one tool on the Tools panel stays open, and `strips` and `is_floating` report
+/// it as floating.
+#[test]
+fn a_one_tool_tools_strip_counts_as_floating() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let strip = strip_id(&Owner::Tools, "ellipse");
+    app.ui.toolbar_edits = serde_json::from_value(json!({
+        "version": 0,
+        "basic": [{"name": "Shapes", "slots": [["ellipse", "star"], ["circle", "curvatureCircle"]]}],
+        "advanced": [{"slots": [["circle", "curvatureCircle"]]}],
+    }))
+    .unwrap();
+    app.run("window.floatTools", json!({"tool": "ellipse", "floating": true})).unwrap();
+
+    app.run("toolbar.removeTool", json!({"tool": "star"})).unwrap();
+
+    assert!(crate::panel_docking::layout_of(&app.ui).contains(&strip));
+    assert!(strips(&app, None).contains(&vec!["ellipse"]), "the one-tool Ellipse strip is listed");
+    assert!(is_floating(&app, None, "ellipse"), "the one-tool Ellipse strip floats");
+}
+
+/// `window.floatTools` puts back a strip that Edit Toolbar left with one tool on the Tools panel, by `floating: false`
+/// or by a toggle, and does not tear the one-tool group off again.
+#[test]
+fn window_float_tools_puts_back_a_one_tool_tools_strip() {
+    for close in [json!({"tool": "ellipse", "floating": false}), json!({"tool": "ellipse"})] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let strip = strip_id(&Owner::Tools, "ellipse");
+        app.ui.toolbar_edits = serde_json::from_value(json!({
+            "version": 0,
+            "basic": [{"name": "Shapes", "slots": [["ellipse", "star"], ["circle", "curvatureCircle"]]}],
+            "advanced": [{"slots": [["circle", "curvatureCircle"]]}],
+        }))
+        .unwrap();
+        let float = json!({"tool": "ellipse", "floating": true});
+        app.run("window.floatTools", float.clone()).unwrap();
+        app.run("toolbar.removeTool", json!({"tool": "star"})).unwrap();
+
+        assert_eq!(app.run("window.floatTools", float.clone()).unwrap(), json!(true));
+        assert!(crate::panel_docking::layout_of(&app.ui).contains(&strip));
+        assert_eq!(app.run("window.floatTools", close).unwrap(), json!(false));
+        assert!(!crate::panel_docking::layout_of(&app.ui).contains(&strip));
+        assert!(app.run("window.floatTools", float).is_err());
+        assert!(app.run("window.floatTools", json!({"tool": "ellipse"})).is_err());
+    }
+}
+
+/// An open strip torn off a toolbar made with New Toolbar closes when an edit takes its group out of the toolbar or
+/// leaves the group holding its first tool alone.
+#[test]
+fn an_open_toolbar_strip_closes_when_its_group_has_gone() {
+    for (case, removed) in [("group removed", json!({"tool": "pen", "group": true})), ("Pen left alone", json!({"tool": "curvature"}))] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
+        app.run("toolbar.addTool", json!({"tool": "pen", "toolbar": "Mine"})).unwrap();
+        app.run("toolbar.addTool", json!({"tool": "curvature", "toolbar": "Mine", "slot": 0, "place": "group"})).unwrap();
+        let owner = Owner::Toolbar(crate::custom_toolbars::find(&app.ui, "Mine").expect("the toolbar Mine").id);
+        let strip = strip_id(&owner, "pen");
+        let open = |app: &VectorcraftApp| crate::panel_docking::layout_of(&app.ui).contains(&strip);
+        assert_eq!(app.run("window.floatTools", json!({"tool": "pen", "floating": true, "toolbar": "Mine"})).unwrap(), json!(true));
+        assert!(open(&app), "{case}");
+        let mut removed = removed;
+        removed["toolbar"] = json!("Mine");
+
+        app.run("toolbar.removeTool", removed).unwrap();
+
+        assert!(!open(&app), "{case}: the toolbar no longer holds the Pen group, so its strip closes");
+    }
+}
+
+/// An open strip torn off the Tools panel closes when an Edit Toolbar edit leaves no group led by its first tool: the
+/// tool removed, its group removed, or the tool moved into another group. An edit that keeps the group's first tool
+/// keeps the strip.
+#[test]
+fn an_open_tools_strip_closes_when_an_edit_takes_its_group_away() {
+    let cases = [
+        ("Pen removed", json!({"tool": "pen"}), "toolbar.removeTool"),
+        ("group removed", json!({"tool": "pen", "group": true}), "toolbar.removeTool"),
+        ("Pen moved into the Selection group", json!({"tool": "pen", "slot": 0, "place": "group"}), "toolbar.addTool"),
+    ];
+    for (case, params, id) in cases {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let strip = strip_id(&Owner::Tools, "pen");
+        let open = |app: &VectorcraftApp| crate::panel_docking::layout_of(&app.ui).contains(&strip);
+        assert_eq!(app.run("window.floatTools", json!({"tool": "pen", "floating": true})).unwrap(), json!(true));
+        app.run("toolbar.removeTool", json!({"tool": "addAnchor"})).unwrap();
+        assert!(open(&app), "{case}: Pen still leads its group, so its strip stays");
+
+        app.run(id, params).unwrap();
+
+        assert!(!open(&app), "{case}: no group of the toolbar starts with Pen, so its strip closes");
+        assert!(!is_floating(&app, None, "pen"), "{case}");
+    }
+}
+
+/// The status bar reports a strip that an Edit Toolbar edit closes, and an edit that closes none leaves the status as
+/// it was.
+#[test]
+fn a_toolbar_edit_announces_an_automatic_strip_closure() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("toolbar.addTool", json!({"tool": "star", "slot": 0, "place": "after"})).unwrap();
+    app.run("toolbar.addTool", json!({"tool": "spiral", "slot": 1, "place": "group"})).unwrap();
+    app.run("window.floatTools", json!({"tool": "star", "floating": true})).unwrap();
+    app.status("Previous status");
+
+    app.run("toolbar.removeTool", json!({"tool": "addAnchor"})).unwrap();
+    assert_eq!(app.ui.status, "Previous status");
+
+    app.run("toolbar.reset", json!({})).unwrap();
+    assert_eq!(app.ui.status, "Closed a tool strip whose group is no longer in the toolbar.");
+}
+
+/// `toolbar.reset` on the Tools panel closes an open strip whose group the toolbar as it ships does not have, and keeps
+/// one whose group it has.
+#[test]
+fn resetting_the_tools_panel_closes_a_strip_whose_group_has_gone() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let (star, pen) = (strip_id(&Owner::Tools, "star"), strip_id(&Owner::Tools, "pen"));
+    let open = |app: &VectorcraftApp, strip: &String| crate::panel_docking::layout_of(&app.ui).contains(strip);
+    app.run("toolbar.addTool", json!({"tool": "star", "slot": 0, "place": "after"})).unwrap();
+    app.run("toolbar.addTool", json!({"tool": "spiral", "slot": 1, "place": "group"})).unwrap();
+    app.run("window.floatTools", json!({"tool": "star", "floating": true})).unwrap();
+    app.run("window.floatTools", json!({"tool": "pen", "floating": true})).unwrap();
+    assert!(open(&app, &star) && open(&app, &pen));
+
+    app.run("toolbar.reset", json!({})).unwrap();
+
+    assert!(!open(&app, &star), "the Basic toolbar as it ships has no group led by Star");
+    assert!(open(&app, &pen), "the Basic toolbar as it ships keeps the Pen group");
+}
+
+/// An Edit Toolbar command that leaves the Tools panel's toolbar as it was (a tool that isn't in it removed, a reset
+/// of the toolbar as it ships) keeps an open strip, even one whose group the toolbar does not have, as a restored
+/// workspace can leave.
+#[test]
+fn an_edit_that_changes_nothing_keeps_the_open_tools_strips() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let star = strip_id(&Owner::Tools, "star");
+    let open = |app: &VectorcraftApp| crate::panel_docking::layout_of(&app.ui).contains(&star);
+    let toolbar = |slots: serde_json::Value| serde_json::from_value(json!([{"name": "Shapes", "slots": slots}])).unwrap();
+    app.ui.toolbar_edits.basic = Some(toolbar(json!([["star", "spiral"], ["ellipse"]])));
+    app.run("window.floatTools", json!({"tool": "star", "floating": true})).unwrap();
+    assert!(open(&app));
+    // The toolbar changes without a command, as switching to a workspace that floats the strip leaves it.
+    app.ui.toolbar_edits.basic = None;
+
+    app.run("toolbar.reset", json!({})).unwrap();
+
+    assert!(open(&app), "the toolbar already ships as it is, so the reset keeps the Star strip");
+    app.ui.toolbar_edits.basic = Some(toolbar(json!([["ellipse"]])));
+
+    app.run("toolbar.removeTool", json!({"tool": "star"})).unwrap();
+
+    assert!(open(&app), "Star isn't in the toolbar, so removing it keeps the Star strip");
+
+    app.run("toolbar.removeTool", json!({"tool": "ellipse"})).unwrap();
+
+    assert!(!open(&app), "removing Ellipse changes the toolbar, so the Star strip closes");
+}
+
+/// Switching the Tools panel to the Advanced toolbar, by its value or by a toggle, closes an open strip whose group
+/// that toolbar does not have (Area Type), and keeps one whose group it has (Pen).
+#[test]
+fn switching_to_advanced_closes_a_strip_whose_group_has_gone() {
+    for params in [json!({"advanced": true}), json!({})] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let (area, pen) = (strip_id(&Owner::Tools, "areaType"), strip_id(&Owner::Tools, "pen"));
+        let open = |app: &VectorcraftApp, strip: &String| crate::panel_docking::layout_of(&app.ui).contains(strip);
+        app.run("window.floatTools", json!({"tool": "areaType", "floating": true})).unwrap();
+        app.run("window.floatTools", json!({"tool": "pen", "floating": true})).unwrap();
+        assert!(open(&app, &area) && open(&app, &pen) && super::shown(&app.ui), "{params}");
+
+        assert_eq!(app.run("window.toolbarAdvanced", params.clone()).unwrap(), json!(true));
+
+        assert!(!open(&app, &area), "{params}: no group of the Advanced toolbar starts with Area Type");
+        assert!(open(&app, &pen), "{params}: the Advanced toolbar's Pen group keeps its strip");
+    }
 }
 
 #[test]
