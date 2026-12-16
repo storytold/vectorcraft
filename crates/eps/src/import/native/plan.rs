@@ -462,7 +462,8 @@ fn see_page_type(infos: &[SlotInfo], content: &mut [Content], shown: &[Vec<Arc<N
 /// The text each frame of a story threaded through several frames shows, by slot: the story is made
 /// whole in its first frame's text object, and the later frames, empty here, are threaded to it after
 /// this and show the rest of it, as the opened document flows it through them
-/// ([`vectorcraft_text::thread::distribute`], in the fonts the import has). A story with a frame
+/// ([`vectorcraft_text::thread::distribute`], in the fonts the import has), the overflow that the
+/// last frame doesn't show left out ([`vectorcraft_text::thread::shown_bytes`]). A story with a frame
 /// whose type isn't made, or that a look draws, or two slots of one frame, isn't flowed: each of its
 /// frames has its own text.
 fn threaded_shares(infos: &[SlotInfo], content: &[Content]) -> std::collections::HashMap<usize, String> {
@@ -492,9 +493,25 @@ fn threaded_shares(infos: &[SlotInfo], content: &[Content]) -> std::collections:
         let Some(texts) = texts else { continue };
         let runs = vectorcraft_text::thread::story(&texts);
         let paras = vectorcraft_text::thread::story_paras(&texts, &[]);
-        let slices = vectorcraft_text::thread::distribute(vectorcraft_text::FontDb::global(), &texts, &runs, &paras);
-        for (&(_, slot), slice) in frames.iter().zip(slices) {
-            shares.insert(slot, slice.runs.iter().map(|r| r.text.as_str()).collect());
+        let db = vectorcraft_text::FontDb::global();
+        let slices = vectorcraft_text::thread::distribute(db, &texts, &runs, &paras);
+        let last = slices.len().saturating_sub(1);
+        for (k, ((&(_, slot), frame), slice)) in frames.iter().zip(&texts).zip(slices).enumerate() {
+            let mut text: String = slice.runs.iter().map(|r| r.text.as_str()).collect();
+            // The last frame takes the story's overflow too, which it doesn't show.
+            if k == last {
+                let mut shown = (*frame).clone();
+                shown.runs = slice.runs;
+                shown.set_paragraph_styles(slice.paras);
+                shown.first_para_continues = slice.continues;
+                shown.list_count = slice.list_count;
+                shown.list_level_counts = slice.list_level_counts;
+                let fits = vectorcraft_text::thread::shown_bytes(db, &shown);
+                if text.is_char_boundary(fits) {
+                    text.truncate(fits);
+                }
+            }
+            shares.insert(slot, text);
         }
     }
     shares

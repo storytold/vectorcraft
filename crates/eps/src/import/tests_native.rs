@@ -5827,24 +5827,26 @@ fn threaded_area_type_takes_the_pages_type_in_its_later_frames() {
 }
 
 /// A word of the page's type in a later frame of a thread is that frame's type only when the frame
-/// shows it: a word the story has in another frame doesn't make the page's type there its type, and
-/// the page's type is noted as left out.
+/// shows it: a word the story has in another frame, or in its overflow that no frame shows, doesn't
+/// make the page's type there its type, and the page's type is noted as left out.
 #[test]
 fn a_word_a_later_frame_doesnt_show_isnt_its_type() {
-    // The frames and story of `threaded_area_type_takes_the_pages_type_in_its_later_frames`: the
-    // second frame shows "TWO".
+    // The frames of `threaded_area_type_takes_the_pages_type_in_its_later_frames`, one line of 14
+    // point type each: the second frame shows "TWO". In the second story "THREE" doesn't fit.
     let frame = |rect: (f64, f64, f64, f64)| {
         format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {} ] >> /2 << /0 1 >> >> >>", canvas_rect(rect.0, rect.1, rect.2, rect.3))
     };
     let frames = [frame((10.0, 60.0, 45.0, 80.0)), frame((55.0, 60.0, 90.0, 80.0))];
-    let doc =
-        document_of(&frames, &[story("ONE\\rTWO\\r", &[0, 1], "/0 0", "/0 0 /1 14.0")]).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
-    let art = native_with_text(&layer("Art", true, &(frame_object(0, 0) + &frame_object(0, 1))), &doc);
-    // The page draws "ONE" in both frames: the second frame's is a word of the story, but of the
-    // first frame's share of it.
-    let page = "0 0 0 1 setcmykcolor /SourceSans3-Regular findfont 14 scalefont setfont 10 66 moveto (ONE) show 55 66 moveto (ONE) show";
-    let r = import(&eps(page, &art)).unwrap();
-    assert!(r.warnings.iter().any(|w| crate::is_loss(w) && w.contains("no text object in the layers")), "{:?}", r.warnings);
+    // The page draws "ONE" in the first frame and, in the second, a word of the first frame's share
+    // ("ONE") or of the overflow ("THREE").
+    for (text, second) in [("ONE\\rTWO\\r", "ONE"), ("ONE\\rTWO\\rTHREE\\r", "THREE")] {
+        let doc = document_of(&frames, &[story(text, &[0, 1], "/0 0", "/0 0 /1 14.0")]).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
+        let art = native_with_text(&layer("Art", true, &(frame_object(0, 0) + &frame_object(0, 1))), &doc);
+        let page =
+            format!("0 0 0 1 setcmykcolor /SourceSans3-Regular findfont 14 scalefont setfont 10 66 moveto (ONE) show 55 66 moveto ({second}) show");
+        let r = import(&eps(&page, &art)).unwrap();
+        assert!(r.warnings.iter().any(|w| crate::is_loss(w) && w.contains("no text object in the layers")), "{second}: {:?}", r.warnings);
+    }
 }
 
 /// The text each frame of `doc`'s thread `k` shows, in thread order, once the story flows through
