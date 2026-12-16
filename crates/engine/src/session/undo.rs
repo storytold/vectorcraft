@@ -565,11 +565,14 @@ impl Session {
     }
 }
 
-/// Restores the prior Reselect target if it still exists in the document or its history.
+/// Reconciles the Reselect target with the document and history after cancellation.
 fn restore_reselect_target(st: &mut crate::DocState, target: Option<crate::NodeId>, reselect_changed: bool) {
-    if !reselect_changed
-        && let Some(target) = target
-        && let Some(last) = &mut st.last_selection_cmd
+    let Some(last) = &mut st.last_selection_cmd else { return };
+    if reselect_changed {
+        last.target = last.target.or(last.undone_target.take()).or(target).filter(|id| st.doc.node(*id).is_some());
+        return;
+    }
+    if let Some(target) = target
         && last.target.is_none()
         && last.undone_target.is_none()
     {

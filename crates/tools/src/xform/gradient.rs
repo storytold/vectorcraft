@@ -116,9 +116,7 @@ impl Annotator {
     /// The first selected vector gradient, reading the frame paint when only type paths are selected.
     pub fn of(cx: &ToolContext) -> Option<Self> {
         let stroke = !cx.fill_active;
-        let (n, item) = gradient_source_matching(cx.doc, cx.selection, stroke, paint_item(cx), |kind| {
-            !matches!(kind, GradientKind::Freeform | GradientKind::Contour)
-        })?;
+        let (n, item) = vector_gradient_source(cx.doc, cx.selection, stroke, paint_item(cx))?;
         let (g, geom) = n.proxy_gradient(stroke, item)?;
         Some(Self { geom, gradient: g.gradient.clone() })
     }
@@ -375,6 +373,11 @@ pub fn gradient_source<'a>(
     freeform: bool,
 ) -> Option<(Cow<'a, Node>, Option<usize>)> {
     gradient_source_matching(doc, sel, stroke, item, |kind| (kind == GradientKind::Freeform) == freeform)
+}
+
+/// Finds the paint owner and appearance row for the Gradient tool's vector annotator.
+pub fn vector_gradient_source<'a>(doc: &'a Document, sel: &Selection, stroke: bool, item: Option<usize>) -> Option<(Cow<'a, Node>, Option<usize>)> {
+    gradient_source_matching(doc, sel, stroke, item, |kind| !matches!(kind, GradientKind::Freeform | GradientKind::Contour))
 }
 
 fn gradient_source_matching<'a>(

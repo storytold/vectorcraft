@@ -402,17 +402,37 @@ fn canceled_undo_group_does_not_rebind_a_new_reselect_layer() {
     run(&mut s, "graphicStyle.apply", json!({"id": replacement.0, "name": "Red"}));
     run(&mut s, "layer.target", json!({"id": replacement.0}));
     run(&mut s, "select.same.graphicStyle", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, [first]);
     run(&mut s, "edit.undo", json!({}));
     assert!(s.doc().unwrap().doc.node(replacement).is_none());
-    rect(&mut s, 40.0, 20.0, "#0000ff");
     s.end_undo_group(true);
 
     for command in ["edit.redo", "edit.redo"] {
         run(&mut s, command, json!({}));
     }
     run(&mut s, "select.none", json!({}));
-    let _ = s.execute("select.reselect", &json!({}));
-    assert_ne!(s.doc().unwrap().selection.objects, [first]);
+    assert!(s.execute("select.reselect", &json!({})).is_err());
+    assert!(s.doc().unwrap().selection.objects.is_empty());
+}
+
+#[test]
+fn canceled_undo_group_keeps_a_new_reselect_query_on_an_existing_layer() {
+    let (mut s, first, layer) = graphic_style_with_targeted_layer();
+    s.begin_undo_group();
+    run(&mut s, "layer.target", json!({"id": layer.0}));
+    run(&mut s, "select.same.graphicStyle", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, [first]);
+
+    run(&mut s, "layer.delete", json!({"id": layer.0}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
+    assert!(s.doc().unwrap().doc.node(layer).is_none());
+    s.end_undo_group(true);
+    assert!(s.doc().unwrap().doc.node(layer).is_some());
+
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "select.reselect", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, [first]);
 }
 
 /// The walk visits the objects it visited before, in the same order and with the same objects left

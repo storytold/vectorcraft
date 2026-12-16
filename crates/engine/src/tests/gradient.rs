@@ -857,6 +857,46 @@ fn gradient_annotator_resolves_the_active_frame_row_without_generated_type_paths
     assert_eq!(s.selected_stop(), Some(2), "a displayed stop of the lower fill can be selected");
 }
 
+#[test]
+fn gradient_stop_selection_uses_the_vector_gradient_before_contour() {
+    use vectorcraft_tools::Overlay;
+
+    let mut s = session();
+    let generated = rect(&mut s, 20.0, 100.0, 100.0, 100.0);
+    let contour = rect(&mut s, 200.0, 100.0, 100.0, 100.0);
+    let linear = rect(&mut s, 380.0, 100.0, 100.0, 100.0);
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(generated).unwrap().appearance.set_fill(marked_gradient(GradientKind::Freeform, 20.0, 2));
+    doc.node_mut(contour).unwrap().appearance.set_fill(marked_gradient(GradientKind::Contour, 200.0, 2));
+    doc.node_mut(linear).unwrap().appearance.set_fill(marked_gradient(GradientKind::Linear, 380.0, 4));
+    wrap_in_graph_design(doc, generated);
+
+    let view = ViewInfo::default();
+    s.select_tool("gradient", view).unwrap();
+    s.execute("select.set", &json!({"ids": [generated.0, contour.0, linear.0]})).unwrap();
+    let stops: Vec<_> = s
+        .overlays(view)
+        .into_iter()
+        .filter_map(|overlay| match overlay {
+            Overlay::Swatch { p, .. } => Some(p),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stops.len(), 4);
+    let last = stops[3];
+    gesture(&mut s, &[(PointerKind::Down, last.x, last.y), (PointerKind::Up, last.x, last.y)]);
+    assert_eq!(s.selected_stop(), Some(3));
+    assert_eq!(s.proxy_source_id(false), Some((linear, None)));
+    s.execute("gradient.selectMidpoint", &json!({"index": 2})).unwrap();
+    assert_eq!(s.selected_gradient_midpoint(), Some(2));
+    assert_eq!(s.selected_stop(), None);
+
+    s.execute("select.set", &json!({"ids": [contour.0]})).unwrap();
+    assert_eq!(s.proxy_source_id(false), Some((contour, None)));
+    s.execute("gradient.selectStop", &json!({"index": 1})).unwrap();
+    assert_eq!(s.selected_stop(), Some(1));
+}
+
 /// Without an active row, the proxy uses the selected group's member and the annotator draws no stops.
 #[test]
 fn gradient_annotator_skips_a_groups_own_gradient_without_an_active_row() {

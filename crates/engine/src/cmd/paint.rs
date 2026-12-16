@@ -7,6 +7,7 @@ use vectorcraft_color::{BlendMode, Color, GradientPaint, Paint};
 use vectorcraft_doc::appearance::{FillLayer, StrokeLayer};
 use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, GraySource, Node, NodeId, NodeKind, TextRun};
 use vectorcraft_tools::builder::{edges, faces, is_live_paint};
+use vectorcraft_tools::xform::{gradient_source, vector_gradient_source};
 
 use super::appearance::{ItemTarget, edit_items, edit_items_then, item_target, row_targets};
 use super::gradient::{item_paint_bounds, place_paint, place_run_paint, run_paint_mut, run_stroke_weight, unplaced};
@@ -298,9 +299,9 @@ impl Session {
             self.appearance_item().filter(|_| !gradient_tool || !st.doc.is_graph_design_art(first.id))
         };
         if gradient_tool
-            && let Some((n, row)) = [true, false]
-                .into_iter()
-                .find_map(|freeform| vectorcraft_tools::xform::gradient_source(&st.doc, &st.selection, stroke, item, freeform))
+            && let Some((n, row)) = gradient_source(&st.doc, &st.selection, stroke, item, true)
+                .or_else(|| vector_gradient_source(&st.doc, &st.selection, stroke, item))
+                .or_else(|| gradient_source(&st.doc, &st.selection, stroke, item, false))
         {
             let row = n.appearance.item_of_kind(row, !stroke);
             return Some((n, row));
