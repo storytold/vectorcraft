@@ -6592,12 +6592,19 @@ the appearance that draws each member. An explicit `item` and the fallback effec
 In isolation within a compound shape, including a group inside it, both the active item and an explicit `item` use the
 compound shape's stack and match against the appearance that draws each member. A compound path isolated inside a
 compound shape follows the compound path rule for an explicit `item`. After Deselect, `select.reselect {}` repeats the last selection command using its saved reference, including any
-still valid type-path selection, Layers target and active Appearance row. The saved row becomes active again only
-while the object it came from is still the command's reference: the equal row wherever the reordered stack holds it,
-else the row at the saved place while it is still a fill or stroke as before (edited in place); otherwise no row
-becomes active. When the reference object was deleted, hidden or locked, the next saved object that can be selected
-becomes the reference with no active row, so `appearanceAttribute` matches that object's first effect, or its
-topmost fill when it has no effect, rather than the original row. A call that gave `item` uses that index on the new
+still valid type-path selection, Layers target and active Appearance row. Saved type paths that are hidden or locked
+are left out, and the rest come back as their type objects when any of them can no longer have a type path, for
+example after it was attached to a perspective plane. The saved row becomes active again only while the object it
+came from is still the command's reference: the equal row wherever the reordered stack holds it, else the row at the
+saved place while the stack still holds the same fills and strokes in the same order (rows edited in place). For a
+selected type path, the stack is the type path's own, so edits to the type object's fills and strokes do not affect
+it. Otherwise no row becomes active, so a row that moved into the place of a deleted row is not used unless the stack
+again holds the same fills and strokes in the same order, and no row of another object's stack is used, such as the
+compound path's stack after the reference became one of its members. With a layer or object targeted and no `item`, the active
+row is read from the target's stack both when the command first runs and when Reselect repeats it. When
+the reference object was deleted, hidden or locked, the next saved object that can be selected becomes the reference
+with no active row, so `appearanceAttribute` matches that object's first effect, or its topmost fill when it has no
+effect, rather than the original row. A call that gave `item` uses that index on the new
 reference. If art is already selected or targeted, Reselect repeats the command using that current selection.
 
 `select.similar {by?}` is the Control bar's Select Similar Objects button and the Select Similar Options menu beside it
@@ -6963,18 +6970,21 @@ stand before the Quick Actions.
 The Global Edit controls stand after the Quick Actions. These fixed controls can't be moved or removed, and
 `ui.quickActions.list` leaves them out of `actions`. More Quick Actions leaves out the Type menu's font lists and
 the commands of installed plug-ins. A click on a row runs it, and its Add to Quick Actions submenu adds a row's
-command to the Quick Actions. An added command from a submenu shows the innermost submenu's translated name before
-its own, as in “Slice: Make”. A Quick Actions button's context menu has Move Left, Move Right and Remove from Quick
-Actions. The More Quick Actions menu's Edit Quick Actions submenu has the same items for each button, including
-dimmed buttons. The Properties panel menu has Reset Quick Actions. These are VectorCraft's own. The
-`ui.quickActions.*` commands run in the app's window, and headless automation refuses them.
+command to the Quick Actions. The Tools submenu of Add to Quick Actions lists every tool under the headings of
+the Add Tool… menu of a toolbar made with New Toolbar, and a click adds a button that chooses the tool. An added
+command from a submenu shows the innermost submenu's translated name before its own, as in “Slice: Make”. A Quick
+Actions button's context menu has Move Left, Move Right and Remove from Quick Actions. The More Quick Actions menu's
+Edit Quick Actions submenu has the same items for each button, including dimmed buttons. The Properties panel menu
+has Reset Quick Actions. These are VectorCraft's own. The `ui.quickActions.*` commands run in the app's window, and
+headless automation refuses them.
 
 - `ui.quickActions.add {command}` adds `command` at the end of the selection's Quick Actions. `command` is a default
   Quick Action's command or any built menu bar item a toolbar made with New Toolbar can hold, also one More Quick Actions
-  leaves out, by the id `toolbar.addCommand` takes for it. A default Quick Action that this selection does not offer,
-  such as Make Clipping Mask with a raster image in front or Create Outlines with perspective text that has stored
-  frame paint, is an error. Adding `select.globalEdit` is an error because the Global Edit control already runs it.
-  This applies even when the control is hidden.
+  leaves out, by the id `toolbar.addCommand` takes for it, or a tool as `tool:` and its id (`tool:pen`). `tool.select`
+  with a `tool` param names the same tool button, and a tool id that names no tool is an error. A default Quick
+  Action that this selection does not offer, such as Make Clipping Mask with a raster image in front or Create
+  Outlines with perspective text that has stored frame paint, is an error. Adding `select.globalEdit` is an error
+  because the Global Edit control already runs it. This applies even when the control is hidden.
 - `ui.quickActions.remove {command}` takes a button out. A default Quick Action stays out until it is added
   again or the kind is reset.
 - `ui.quickActions.move {command, by}` swaps a button with the previous (-1) or next (1) button shown for the
@@ -6983,9 +6993,10 @@ dimmed buttons. The Properties panel menu has Reset Quick Actions. These are Vec
   (omitted or null: the kind of the selection) and answers `{kind, reset}`. `reset` is true if it removed a saved
   arrangement for that kind, even if the visible buttons stayed the same.
 - `ui.quickActions.list {}` answers
-  `{kind, changed, actions: [{command, label}], more: [{command, label, shown, addable}]}`: the buttons the panel shows
-  and the rows of the More Quick Actions menu. `actions[].label` is the button's label. `shown` is true for a command
-  the Quick Actions show already, and `addable` is true for a command Add to Quick Actions can add. For one selected
+  `{kind, changed, actions: [{command, label}], more: [{command, label, shown, addable}], tools: [{command, label,
+  shown, addable}]}`: the buttons the panel shows, the rows of the More Quick Actions menu and the tools of its Tools
+  submenu. `actions[].label` is the button's label. `shown` is true for a command or tool the Quick Actions show
+  already, and `addable` is true for a command Add to Quick Actions can add. For one selected
   image, Object › Image Trace › Make counts as shown, since the Image Trace button before the Quick Actions runs it.
   `addable` is false for every command while the kind holds 64 commands. The answer is the selection's also with the
   Artboard tool, while the panel shows the artboard controls instead.
@@ -13443,6 +13454,15 @@ Guides change where a snapped point lands:
   angles through the point it leaves from (the Pen's or Curvature tool's last anchor, a line's start) lands on that
   line, where a target's alignment line crosses it if one does nearby. "90°" gives the horizontal and the vertical,
   "45°" the diagonals, "60°" and "30°" the multiples of those angles in between. Off, the point only lines up.
+- `typePathAngleTicks` (Angle Ticks for Type on a Path, off by default): on, dragging the start, center or end bracket
+  of type on a circle or an ellipse with the Selection or Direct Selection tool shows the pie widgets' angle ticks
+  every 5° around the path and snaps the bracket to the tick whose point on the path lies nearest where it lands, when
+  that point is within `snappingTolerance`, with the bracket's angle next to the pointer while `measurementLabels` is
+  on. Angles run counterclockwise from the right as the page shows them, on a turned ellipse from the axis nearest the
+  page's horizontal; an ellipse whose radii differ by 0.01% or less counts as a circle. The start and end brackets do
+  not snap onto or past each other, and a drag stays one undo step. Off, or with Smart Guides off, a bracket follows
+  the pointer. A path of one closed contour counts as a circle or an ellipse when 720 points spaced evenly along it
+  lie within 0.2% of the radius of the ellipse fitted to them and go once round its center.
 - `spacingGuides` (on by default): a moved selection (Selection tool / `pointer_gesture` with `selection`) snaps so
   the gap to a neighbour matches the equal spacing among other objects nearby; off, only alignment and construction
   guides pull.
@@ -17150,6 +17170,15 @@ the reply adds the `copies` and `collate` the queue is to make, while `pages` st
 with a `path` or PostScript. On macOS and Linux, the desktop app prints to an installed printer this way: the print
 queue receives one copy with the number of copies, so the printer counts them. A saved file, a `directPdf` job and
 the browser's print dialog get every copy in the PDF. On Windows, the desktop app puts every copy in the PDF and the print queue receives one copy.
+On Windows, `print.printerSetup {printer?}` shows the printer driver's own dialog, modal to the window, and waits until
+it closes; the jobs printed through the driver on that printer for the rest of the session carry the settings chosen
+there (print quality, media type and the driver's other options), and a `directPdf` job does not. The job's own copies, collation, paper, orientation and
+scaling win over the driver's standard ones, and the standard pages per sheet, binding and poster options are left out;
+a driver that also keeps such an option in its private settings can still apply it. A `printer` that is
+not an installed printer is an error. A driver without such a dialog opens the printer's preferences instead, and once they open the
+settings kept for that printer are dropped. When the printer's preferences do not start and the system's printer settings open
+instead, the settings kept for that printer stay. A job on the default printer takes the settings kept for the printer that is
+the default when it is sent.
 In the app, `file.print` with no params opens the Print dialog, and with params it prints through the system
 (`printer`: a name from `print.printers`, default the system's default printer) or, with `toFile`, a `path` or no printing available, saves the PDF. `paper` names the printer
 driver's keyword for the paper (`Letter`, `CR80`, `iso_a4_210x297mm`), which the job asks the print queue for as its
