@@ -18,7 +18,7 @@
 //! faces), nor scripts written for the reference app checked without running them (garbage,
 //! generated script text and mutated scripts).
 //!
-//! `PROPTEST_CASES=20000 cargo test -p vectorcraft-engine --test import_fuzz` runs a deeper search.
+//! `PROPTEST_CASES=20000 cargo test -p vectorcraft-engine --test it import_fuzz::` runs a deeper search.
 // Integration tests: unwrapping and panicking on failure is fine here, unlike in shipped code (AGENTS.md › Robustness).
 
 use proptest::prelude::*;
