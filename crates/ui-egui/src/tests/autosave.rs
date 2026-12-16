@@ -231,28 +231,38 @@ fn file_save_takes_over_a_waiting_automatic_save() {
     let (d, path, before, mut app) = held_behind("takeover");
     app.run("document.activate", json!({"index": 0})).unwrap();
     app.saves.held_from_thread = false;
+    let a = app.session.active().unwrap().uid;
     let r = app.run("file.save", json!({}));
+    // The new comparison is the user's: turning the preference off doesn't cancel it.
+    let users = !autosave::started(&app, a);
+    app.session.prefs.save_to_file_automatically = false;
+    autosave::frame(&mut app, 61.0);
     io::save::wait_for_checks(&mut app);
     background::wait_all(&mut app);
     let after = std::fs::read(&path).unwrap();
     let _ = std::fs::remove_dir_all(d);
     assert!(r.is_ok(), "File › Save is not refused as a save in progress: {r:?}");
+    assert!(users, "the timer no longer owns the document once File › Save takes it over");
     assert_ne!(after, before, "the file is written");
     assert!(!dirty(&app), "the document has no unsaved changes once saved");
 }
 
 #[test]
-fn automation_confined_to_agent_folders_cannot_turn_automatic_saves_on() {
-    let mut app = app();
-    let roots = vectorcraft_engine::file_access::AutomationRoots::none();
-    let on = vectorcraft_engine::file_access::confine(Some(&roots), || {
-        app.session.execute("prefs.set", &json!({"key": "saveToFileAutomatically", "value": true}))
-    });
-    let refused = (on.is_err(), app.session.prefs.save_to_file_automatically);
+fn automatic_saves_pause_while_agents_can_control_the_window() {
+    let d = dir("agents");
+    let (path, mut app) = saved_then_changed(&d, "a.vectorcraft");
+    let before = std::fs::read(&path).unwrap();
     app.session.prefs.save_to_file_automatically = true;
-    let off = vectorcraft_engine::file_access::confine(Some(&roots), || {
-        app.session.execute("prefs.set", &json!({"key": "saveToFileAutomatically", "value": false}))
-    });
-    assert_eq!(refused, (true, false), "turning it on is refused and leaves it off");
-    assert!(off.is_ok() && !app.session.prefs.save_to_file_automatically, "turning it off is allowed: {off:?}");
+    app.session.prefs.save_to_file_interval = 1;
+    let (_requests, rx) = std::sync::mpsc::channel();
+    app.channel = Some(craft::automation::ControlChannel::new(rx));
+    tick(&mut app, 0.0);
+    tick(&mut app, 60.0);
+    let paused = (std::fs::read(&path).unwrap() == before, dirty(&app));
+    app.channel = None;
+    tick(&mut app, 61.0);
+    let after = std::fs::read(&path).unwrap();
+    let _ = std::fs::remove_dir_all(d);
+    assert_eq!(paused, (true, true), "nothing is written while agents can control the window");
+    assert_ne!(after, before, "the save goes on once they can't");
 }

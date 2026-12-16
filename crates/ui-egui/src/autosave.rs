@@ -39,12 +39,23 @@ pub(crate) fn started(app: &VectorcraftApp, uid: u64) -> bool {
     app.autosave.started.contains(&uid) && io::save::checking(app, uid)
 }
 
+/// A save the user or an agent asks for takes document `uid` over: its pending automatic save is
+/// cancelled and the document is no longer the timer's, so the new save's comparison is never
+/// taken for an automatic one.
+pub(crate) fn hand_over(app: &mut VectorcraftApp, uid: u64) {
+    if started(app, uid) {
+        io::save::cancel_unasked(app, uid);
+    }
+    app.autosave.started.retain(|u| *u != uid);
+}
+
 /// Whether document `uid`'s automatic save, started while nothing was under way, has been
-/// overtaken since: the preference is off, another document is in front, or a drag, recording, undo group, plug-in run, script,
+/// overtaken since: the preference is off, agents can control the window, another document is in front, or a drag, recording, undo group, plug-in run, script,
 /// dialog, file picker, Close or Quit has begun. The save flow holds such a save ([`io::save`]) and
 /// the next [`frame`] cancels it, so it never resumes on a comparison of the file that has gone stale.
 pub(crate) fn overtaken(app: &VectorcraftApp, uid: u64) -> bool {
     !app.session.prefs.save_to_file_automatically
+        || agents_can_act(app)
         || app.session.active().map(|d| d.uid) != Some(uid)
         || app.ui.recording.is_some()
         || app.closing.is_some()
@@ -111,7 +122,8 @@ pub fn frame(app: &mut VectorcraftApp, now: f64) -> Option<f64> {
 /// Whether something under way would be cut into by a save now. Typing (the Type tool's open
 /// interaction) is not: File → Save saves it too.
 fn busy(app: &VectorcraftApp) -> bool {
-    app.closing.is_some()
+    agents_can_act(app)
+        || app.closing.is_some()
         || app.ui.recording.is_some()
         || app.session.plugin_calls_open()
         || crate::plugin_runs::any_running(app)
@@ -124,6 +136,14 @@ fn busy(app: &VectorcraftApp) -> bool {
                 || app.background.busy_with(st.uid)
                 || io::save::checking(app, st.uid)
         })
+}
+
+/// Whether agents can control this window (the control channel is open). Automatic saves pause
+/// then: a save the timer starts runs with the window's own file access, not inside the agent
+/// folders, so it could write an agent's edits, or let an agent answer the changed-on-disk question,
+/// where the agent may not save. Saves the user or an agent asks for are unchanged.
+fn agents_can_act(app: &VectorcraftApp) -> bool {
+    app.channel.is_some()
 }
 
 /// Whether the document in front has unsaved changes and a file it can be saved to without
