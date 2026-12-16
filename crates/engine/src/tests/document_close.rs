@@ -81,6 +81,27 @@ fn closing_another_tab_keeps_the_tool_and_the_documents_edits() {
     assert_ne!(s.tool_resets, resets, "closing the current document resets the tool");
 }
 
+/// [`Session::activations`] counts each switch to another document, inside a batch and in a batch that fails too.
+#[test]
+fn activations_count_each_switch_to_another_document() {
+    let mut s = four();
+    let switches = |s: &mut Session, id: &str, params: serde_json::Value| {
+        let before = s.activations();
+        let ok = s.execute(id, &params).is_ok();
+        (ok, s.activations() - before)
+    };
+    let activate = |index: usize| json!({"command": "document.activate", "params": {"index": index}});
+    assert_eq!(switches(&mut s, "document.activate", json!({"index": 0})), (true, 1));
+    assert_eq!(switches(&mut s, "document.activate", json!({"index": 0})), (true, 0), "the current document again");
+    assert_eq!(switches(&mut s, "document.activate", json!({"index": 9})), (false, 0), "no such document");
+    assert_eq!(switches(&mut s, "command.batch", json!({"commands": [activate(1), activate(0)]})), (true, 2), "there and back");
+    assert_eq!(switches(&mut s, "command.batch", json!({"commands": [activate(1), activate(9)]})), (false, 1), "a failed batch");
+    assert_eq!(current(&s), "A", "the failed batch puts the current document back");
+    assert_eq!(switches(&mut s, "file.close", json!({"index": 3})), (true, 0), "a document in the back closes");
+    assert_eq!(switches(&mut s, "file.close", json!({"index": 0})), (true, 1), "the current document closes");
+    assert_eq!(switches(&mut s, "file.new", json!({})), (true, 1), "a new document");
+}
+
 #[test]
 fn a_bad_index_closes_nothing() {
     let mut s = four();

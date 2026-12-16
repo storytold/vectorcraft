@@ -224,6 +224,12 @@ impl Writer<'_> {
             self.colorized_hrefs.insert(key.clone(), href.clone());
             href
         };
+        if let Some(observe) = self.observe_image {
+            observe(self.doc, &im.key, super::ImageSource::Pixels(blob));
+        }
+        if self.opts.images == ImageMode::Link && im.link.is_some() && blob.is_proxy() {
+            self.warn("SVG colorizes a linked image using its saved preview");
+        }
         let shared = if self.opts.images == ImageMode::Embed && self.colorized_counts.get(&key).is_some_and(|count| *count > 1) {
             if let Some(id) = self.shared_colorized.get(&key) {
                 Some(id.clone())
@@ -293,21 +299,28 @@ impl Writer<'_> {
     /// The `href` of image `im`: its file with [`ImageMode::Link`] (or when its pixels are
     /// missing), else its bytes. `None` when it has neither.
     pub(super) fn image_href(&mut self, im: &vectorcraft_doc::ImageObject) -> Option<String> {
-        if let Some(href) = self.linked_image_href(im) {
-            return Some(href.to_owned());
+        if let Some(link) = self.external_image_link(im) {
+            if let Some(observe) = self.observe_image {
+                observe(self.doc, &im.key, super::ImageSource::External { link, blob: self.doc.image_blob(im) });
+            }
+            return Some(link.path.clone());
         }
         let blob = self.doc.image_blob(im).filter(|b| !b.bytes.is_empty())?;
+        if let Some(observe) = self.observe_image {
+            observe(self.doc, &im.key, super::ImageSource::Pixels(blob));
+        }
         Some(self.blob_href(&web_image(blob)))
     }
 
-    fn linked_image_href<'a>(&self, im: &'a vectorcraft_doc::ImageObject) -> Option<&'a str> {
+    fn external_image_link<'a>(&self, im: &'a vectorcraft_doc::ImageObject) -> Option<&'a vectorcraft_doc::LinkInfo> {
         let link = im.link.as_ref()?;
         let external = self.opts.images == ImageMode::Link || self.doc.image_blob(im).is_none_or(|blob| blob.bytes.is_empty());
-        external.then_some(link.path.as_str())
+        external.then_some(link)
     }
 
     pub(super) fn shared_image_key(&self, im: &vectorcraft_doc::ImageObject) -> super::SharedImageKey {
-        (im.key.clone(), im.width, im.height, self.linked_image_href(im).map(str::to_owned))
+        let link = self.external_image_link(im).map(|link| (link.path.clone(), link.hash.clone(), link.plate_names.clone()));
+        (im.key.clone(), im.width, im.height, link)
     }
 
     /// Images drawn more than once in `art` (the pieces of a distorted image) go into the defs
@@ -365,7 +378,7 @@ impl Writer<'_> {
         let doc = self.doc;
         let def = doc.pattern(name)?;
         let m = self.xf * xf;
-        let key = format!("{name}|{:?}", m.as_coeffs());
+        let key = format!("{name}|{}|{:?}", self.decimals, m.as_coeffs());
         if let Some(id) = self.patterns.get(&key) {
             return Some(id.clone());
         }
@@ -990,10 +1003,9 @@ pub(super) fn pixel_gradient(p: &Paint, fill: bool) -> Option<&GradientPaint> {
     }
 }
 
-/// `a` as an SVG `matrix(…)` with every digit its numbers need to read back the same, whatever
-/// the export's decimals: the transforms around a turned SVG filter ([`Writer::turned_filter_space`])
-/// and their inverses still undo each other when one holds very small numbers.
-fn exact_matrix(a: Affine) -> String {
+/// `a` as an SVG `matrix(…)` that reads back exactly, regardless of export precision. This
+/// keeps small bitmap glyphs visible and lets the transforms around a turned filter undo each other.
+pub(super) fn exact_matrix(a: Affine) -> String {
     // (Without negative zeros.)
     let [a, b, c, d, e, f] = a.as_coeffs().map(|v| v + 0.0);
     format!("matrix({a} {b} {c} {d} {e} {f})")
