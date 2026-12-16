@@ -1040,11 +1040,49 @@ fn cap_points(ring: &mut Vec<(Point, bool)>, c: Point, u: Vec2, v: Vec2, r0: f64
             let steps = ((PI / step.max(1e-6)).ceil() as usize).clamp(8, 256);
             for k in 1..steps {
                 let a = PI * k as f64 / steps as f64;
-                let r = r0 + (r1 - r0) * (k as f64 / steps as f64);
-                ring.push((c + u * (a.cos() * r) + v * (a.sin() * r), false));
+                ring.push((c + round_cap_offset(u, v, r0, r1, a), false));
             }
         }
     }
+}
+
+fn round_cap_offset(side: Vec2, outward: Vec2, first: f64, last: f64, angle: f64) -> Vec2 {
+    let radius = first + (last - first) * (angle / PI);
+    let (sin, cos) = angle.sin_cos();
+    (side * cos + outward * sin) * radius
+}
+
+/// Offset of the round cap point farthest along a direction. The unit cap frame starts
+/// at `side * first`, extends along `outward`, and ends at `-side * last`.
+pub fn round_cap_support(side: Vec2, outward: Vec2, first: f64, last: f64, direction: Vec2) -> Vec2 {
+    let across = direction.dot(side);
+    let forward = direction.dot(outward);
+    if first == last {
+        let offset = side * across + outward * forward.max(0.0);
+        let length = offset.hypot();
+        return if length > 0.0 { offset / length * first } else { Vec2::ZERO };
+    }
+    let peak = forward.atan2(across);
+    let peak = if peak < -PI / 2.0 { peak + 2.0 * PI } else { peak };
+    // On the positive projection interval the cosine and the nonnegative linear radius
+    // are both log-concave, so their product has a single maximum.
+    let mut low = (peak - PI / 2.0).max(0.0);
+    let mut high = (peak + PI / 2.0).min(PI);
+    let slope = (last - first) / PI;
+    for _ in 0..48 {
+        let angle = low.midpoint(high);
+        let (sin, cos) = angle.sin_cos();
+        let derivative = slope * (across * cos + forward * sin) + (first + slope * angle) * (forward * cos - across * sin);
+        if derivative > 0.0 {
+            low = angle;
+        } else {
+            high = angle;
+        }
+    }
+    [side * first, -side * last, round_cap_offset(side, outward, first, last, low.midpoint(high))]
+        .into_iter()
+        .max_by(|a, b| a.dot(direction).total_cmp(&b.dot(direction)))
+        .unwrap_or_default()
 }
 
 /// Append `pts` as a closed contour (a width outline's ring or loop), through a smooth run's

@@ -38,7 +38,7 @@ mod symbol_nine_slice;
 pub mod symbol_overrides;
 mod symbol_pixel_aligned;
 mod symbol_registration;
-pub use inline::{InlineMeasured, InlinePass, SYMBOL_HALF, SYMBOL_SIZES};
+pub use inline::{InlineBounds, InlineMeasured, InlinePass, MAX_INLINE_DEPTH, SYMBOL_HALF, SYMBOL_SIZES};
 pub use shared::Shared;
 pub use symbol_export_type::{SYMBOL_EXPORT_TYPE, SymbolExportType};
 pub use symbol_nine_slice::{
@@ -111,6 +111,7 @@ pub use compound_shape::ShapeMode;
 pub use corners::{LiveCorners, edit_corner_anchors, insert_corner_anchor, rebase_relative_radii, remove_corner_anchors};
 pub use craft_geom as geom;
 pub use depth::{MAX_DEPTH, MAX_SYMBOL_NODES};
+pub use document::owns_members_appearance;
 pub use graph::{
     ColumnDesign, ColumnType, DEFAULT_FILLED_LINE_WIDTH, FILLED_LINE_OUTLINE_WIDTH, Fractions, GraphDesign, GraphKind, GraphSpec, LabelRows,
     LabelStyles, MAX_FILLED_LINE_WIDTH, MAX_GRAPH_CATEGORIES, MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, PiePosition, PieSort, SeriesPaint, TickLength,

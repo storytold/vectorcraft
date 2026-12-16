@@ -39,16 +39,12 @@ impl Spans {
     /// that [`open`] opens object by object in its art. Past [`MAX_SPANS`] parts, each object of
     /// `ids` is measured as one. The margins of the visual box without the strokes in symbols' art
     /// ([`scaling_box`]) scale with the strokes, and the rest stay. With `strokes` false, every
-    /// margin stays. The fit cannot use these spans if transformed symbol geometry ran out of work.
+    /// margin stays. A member is measured with the clip frames that the groups around it paint.
+    /// The fit cannot use these spans if transformed symbol geometry ran out of work.
     pub(super) fn measure(d: &Document, ids: &[NodeId], frame: &OrientedBox, strokes: bool) -> Result<Self, BoundsWorkLimit> {
         let symbols = d.symbol_boxes().with_exact_geometry();
         let without = d.symbol_boxes().with_exact_geometry().without_art_strokes();
         let to_local = frame.to_doc().inverse();
-        let measure = |n: &Node, s: &vectorcraft_doc::SymbolBoxes, visual: bool| match (frame.angle == 0.0, visual) {
-            (true, false) => n.geometric_bounds_with(s),
-            (true, true) => n.visual_bounds_with(s),
-            (false, _) => n.bounds_in_frame(s, to_local, visual),
-        };
         // The box the strokes of the plain groups around `n` paint along it, square to `frame`
         // (`Node::painted_by_container`).
         let painted = |n: &Node, groups: &[&Appearance], s: &vectorcraft_doc::SymbolBoxes| {
@@ -62,7 +58,7 @@ impl Spans {
         };
         let roots: Vec<&Node> = ids.iter().filter_map(|id| d.node(*id)).collect();
         let mut parts = vec![];
-        if !roots.iter().all(|n| open(n, &[], d, &symbols, to_local, &mut parts)) {
+        if !roots.iter().all(|n| open(n, &[], false, d, &symbols, to_local, &mut parts)) {
             parts = roots.iter().map(|n| Part::Object(n, vec![])).collect();
         }
         let mut out = Self { x: vec![], y: vec![], strokes };
@@ -72,9 +68,12 @@ impl Spans {
             }
             let (g, v, vs) = match part {
                 Part::Object(n, groups) => {
-                    let Some(g) = measure(n, &symbols, false) else { continue };
-                    let v = craft_geom::union_opt(measure(n, &symbols, true), painted(n, &groups, &symbols)).unwrap_or(g);
-                    let vs = if strokes { craft_geom::union_opt(measure(n, &without, true), painted(n, &groups, &without)).unwrap_or(g) } else { g };
+                    let member_paint = groups.iter().any(|a| a.paints_members());
+                    let measure =
+                        |s: &vectorcraft_doc::SymbolBoxes, visual| n.transform_bounds_with_member_paint_in(s, to_local, visual, member_paint);
+                    let Some(g) = measure(&symbols, false) else { continue };
+                    let v = craft_geom::union_opt(measure(&symbols, true), painted(n, &groups, &symbols)).unwrap_or(g);
+                    let vs = if strokes { craft_geom::union_opt(measure(&without, true), painted(n, &groups, &without)).unwrap_or(g) } else { g };
                     (g, v, vs)
                 }
                 // Measured as the instance's own box measures its art (`Node::visual_bounds_with`):
@@ -186,8 +185,11 @@ enum Part<'a> {
 
 /// Adds the parts that [`Spans::measure`] measures `n` by to `parts`, `groups` being the
 /// appearances of the plain groups around it ([`Part::Object`]); hidden members and guides stop
-/// those groups' strokes. A plain group ([`opens`]) adds the parts of each member. A symbol
-/// instance without effects or an opacity mask of its own adds the objects of its art, with plain
+/// those groups' strokes. A plain group ([`opens`]) adds the parts of members that contribute
+/// selection bounds, including clip frames that those groups paint. When none of a group's
+/// members contribute selection bounds, `editing` applies to its descendants. In that mode,
+/// every plain group opens all its editing children, including hidden ones.
+/// A symbol instance without effects or an opacity mask of its own adds the objects of its art, with plain
 /// groups there opened too ([`Part::Art`]), when its symbol's art
 /// measures it, it is not in perspective, and its transform keeps the art square to the frame (a
 /// turned or slanted instance is measured as a single part). Anything else is
@@ -195,18 +197,27 @@ enum Part<'a> {
 fn open<'a>(
     n: &'a Node,
     groups: &[&'a Appearance],
+    editing: bool,
     d: &'a Document,
     symbols: &vectorcraft_doc::SymbolBoxes,
     to_local: Affine,
     parts: &mut Vec<Part<'a>>,
 ) -> bool {
     let groups = if n.visible && !n.is_guide() { groups } else { &[] };
+    let painted = groups.iter().any(|a| a.paints_members());
     if opens(n) {
         match &n.kind {
-            NodeKind::Group { children, .. } => {
+            NodeKind::Group { .. } => {
                 let mut groups = groups.to_vec();
                 groups.push(&n.appearance);
-                return children.iter().all(|c| open(c, &groups, d, symbols, to_local, parts));
+                if editing || n.all_group_members_hidden(painted) {
+                    return n.editing_children().iter().all(|c| open(c, &groups, true, d, symbols, to_local, parts));
+                }
+                let painted = painted || n.appearance.paints_members();
+                return n
+                    .drawn_children()
+                    .filter(|c| !c.adds_no_selection_bounds(painted))
+                    .all(|c| open(c, &groups, false, d, symbols, to_local, parts));
             }
             NodeKind::SymbolInstance { symbol, xf } => {
                 let xf = to_local * *xf;

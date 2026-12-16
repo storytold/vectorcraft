@@ -26,6 +26,33 @@ fn node(app: &VectorcraftApp) -> Arc<Node> {
     first_subject(app).expect("an object")
 }
 
+#[test]
+fn activating_shared_contents_selects_members_of_both_groups() {
+    let mut app = app_with_a_selected_rectangle();
+    let mut members = Vec::new();
+    let mut groups = Vec::new();
+    for x in [0, 50] {
+        let first = app.run("shape.rectangle", json!({"x": x, "y": 30, "width": 10, "height": 15})).unwrap()["id"].as_u64().unwrap();
+        let second = app.run("shape.rectangle", json!({"x": x + 15, "y": 30, "width": 10, "height": 15})).unwrap()["id"].as_u64().unwrap();
+        members.extend([first, second]);
+        app.run("select.set", json!({"ids": [first, second]})).unwrap();
+        groups.push(app.run("object.group", json!({})).unwrap()["id"].clone());
+    }
+    app.run("select.set", json!({"ids": groups})).unwrap();
+    let owner = node(&app);
+    activate(&mut app, &owner, RowKey::Contents);
+    let mut selected: Vec<_> = app.session.active().unwrap().selection.objects.iter().map(|id| id.0).collect();
+    selected.sort_unstable();
+    assert_eq!(selected, members);
+    // For a group in a compound shape the panel lists the shape, whose members the row selects.
+    app.run("select.set", json!({"ids": groups})).unwrap();
+    app.run("object.compoundShape.make", json!({})).unwrap();
+    app.run("select.set", json!({"ids": [groups[0]]})).unwrap();
+    let owner = node(&app);
+    activate(&mut app, &owner, RowKey::Contents);
+    assert_eq!(json!(app.session.active().unwrap().selection.objects.iter().map(|id| id.0).collect::<Vec<_>>()), json!(groups));
+}
+
 /// The panel's picked rows, lead and anchor.
 fn picked(panel: &Panel) -> (Vec<RowKey>, Option<RowKey>, Option<RowKey>) {
     let app = panel.app();
@@ -787,7 +814,7 @@ fn fresh_summary(app: &mut VectorcraftApp) -> Arc<Summary> {
     let s = summary(app).unwrap();
     assert!(app.canvas.appearance_summary.as_ref().is_some_and(|held| Arc::ptr_eq(held, &s)), "the cache holds it");
     assert_eq!(s.label, object_label(app), "the kind label");
-    let parts = |m: &Mixed| (m.shared.clone(), m.transparency, m.fills_differ);
+    let parts = |m: &Mixed| (m.shared.clone(), m.transparency, m.fills_differ, m.edit_rows);
     assert_eq!(s.mixed(app).map(parts), mixed(app).as_ref().map(parts), "the mixed summary");
     s
 }
@@ -1070,6 +1097,175 @@ fn first_subject_is_the_node_the_document_holds() {
     assert!(std::sync::Arc::ptr_eq(&n, &held(&app)), "the targeted layer");
     app.run("select.none", json!({})).unwrap();
     assert!(first_subject(&app).is_none(), "nothing selected");
+}
+
+#[test]
+fn the_displayed_compound_contents_row_targets_its_members() {
+    let mut app = app_with_a_selected_rectangle();
+    let first = node(&app).id.0;
+    let other = app.run("shape.rectangle", json!({"x": 10, "y": 5, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [first, other]})).unwrap();
+    app.run("object.compoundShape.make", json!({})).unwrap();
+    app.run("select.set", json!({"ids": [other]})).unwrap();
+    let shown = node(&app);
+    activate(&mut app, &shown, RowKey::Contents);
+    let selection = &app.session.active().unwrap().selection.objects;
+    assert_eq!(selection, &[NodeId(first), NodeId(other)]);
+}
+
+#[test]
+fn a_compound_members_panel_names_and_redefines_the_compounds_style() {
+    let mut app = app_with_a_selected_rectangle();
+    let first = node(&app).id.0;
+    let member = app.run("shape.rectangle", json!({"x": 10, "y": 5, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [first, member]})).unwrap();
+    let owner = app.run("object.compoundPath.make", json!({})).unwrap()["id"].as_u64().unwrap();
+    app.run("graphicStyle.new", json!({"name": "Fancy", "id": owner})).unwrap();
+    app.run("select.set", json!({"ids": [member]})).unwrap();
+    let label = format!("{} Fancy", crate::i18n::colon(tl!(node(&app).kind_label())));
+    let panel = Panel::new(app, show);
+    assert!(panel.shows(&label), "no {label:?}");
+
+    let mut app = panel.app();
+    app.run("paint.setFill", json!({"color": "#cc3300", "ids": [owner]})).unwrap();
+    assert!(app.session.graphic_style_of(NodeId(owner)).is_some_and(|(_, linked)| !linked));
+    let command = menu_rows(&app)
+        .into_iter()
+        .find_map(|row| match row {
+            PanelRow::Command(c) if c.id == "graphicStyle.redefine" => Some(c),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(command.params, CommandRef::new("graphicStyle.redefine").params);
+    let mut states = CommandStates::new();
+    menu_states(&app, &mut states);
+    assert!(states.get(&command).is_some_and(CommandState::is_enabled));
+    app.run(&command.id, command.params).unwrap();
+    let st = app.session.active().unwrap();
+    assert_eq!(st.doc.graphic_style("Fancy").unwrap().appearance.fill_paint(), node(&app).appearance.fill_paint());
+    assert!(app.session.graphic_style_of(NodeId(owner)).is_some_and(|(_, linked)| linked));
+    assert!(app.session.graphic_style_of(NodeId(member)).is_none());
+    assert_eq!(st.selection.objects, [NodeId(member)]);
+}
+
+#[test]
+fn a_compound_members_active_row_edits_the_stack_that_draws_it() {
+    for command in ["object.compoundPath.make", "object.compoundShape.make"] {
+        let mut app = app_with_a_selected_rectangle();
+        let first = node(&app).id.0;
+        let member = app.run("shape.rectangle", json!({"x": 10, "y": 5, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [first, member]})).unwrap();
+        let owner = app.run(command, json!({})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [owner]})).unwrap();
+        app.run("appearance.addStroke", json!({})).unwrap();
+        let row = node(&app).appearance.items.iter().rposition(|item| !item.is_fill()).unwrap();
+        app.run("stroke.set", json!({"item": row, "weight": 7})).unwrap();
+        let member_appearance = app.session.active().unwrap().doc.node(NodeId(member)).unwrap().appearance.clone();
+
+        app.run("select.set", json!({"ids": [member]})).unwrap();
+        assert_eq!(node(&app).id, NodeId(owner), "the panel shows the compound's rows");
+        app.run("appearance.setActiveItem", json!({"index": row})).unwrap();
+        assert_eq!(app.session.appearance_item(), Some(row));
+        assert_eq!(crate::panels::current_stroke(&app).unwrap().width, 7.0);
+        app.run("stroke.set", json!({"weight": 13})).unwrap();
+        let st = app.session.active().unwrap();
+        assert_eq!(st.selection.objects, [NodeId(member)], "the member stays selected");
+        assert_eq!(st.doc.node(NodeId(member)).unwrap().appearance, member_appearance);
+        assert_eq!(node(&app).appearance.stroke_at(Some(row)).unwrap().width, 13.0);
+        assert_eq!(crate::panels::current_stroke(&app).unwrap().width, 13.0);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(node(&app).appearance.stroke_at(Some(row)).unwrap().width, 7.0);
+
+        app.run("appearance.addFill", json!({})).unwrap();
+        let fill = node(&app).appearance.items.iter().rposition(|item| item.is_fill()).unwrap();
+        app.run("appearance.setActiveItem", json!({"index": fill})).unwrap();
+        app.run("paint.setFill", json!({"color": "#cc3300"})).unwrap();
+        let paint = crate::panels::current_paints(&app).0;
+        assert_eq!(paint.color().map(|color| color.to_hex()), Some("#cc3300".into()));
+        assert_eq!(node(&app).appearance.fill_at(Some(fill)).unwrap().paint, paint);
+        let st = app.session.active().unwrap();
+        assert_eq!(st.selection.objects, [NodeId(member)]);
+        assert_eq!(st.doc.node(NodeId(member)).unwrap().appearance, member_appearance);
+
+        let lower = node(&app).appearance.items.iter().position(|item| item.is_fill()).unwrap();
+        assert_ne!(lower, fill, "the compound has two independently editable fills");
+        select_row(&mut app, Sel::ItemOpacity(fill));
+        let shown = node(&app);
+        assert_eq!(current_sel(&app, Some(&shown)), Sel::ItemOpacity(fill));
+        set_active(&mut app, Sel::Item(fill));
+        app.ui.appearance_panel.selection =
+            Selection::new(vec![RowKey::Item(lower), RowKey::Item(fill)], Some(RowKey::Item(fill)), Some(RowKey::Item(lower)));
+        assert_eq!(selected_items(&app, &shown, current_sel(&app, Some(&shown))), [lower, fill]);
+        let source = app.run("shape.rectangle", json!({"x": 60, "y": 60, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        app.run("paint.setFill", json!({"ids": [source], "color": "#0084ff"})).unwrap();
+        app.run("select.set", json!({"ids": [member]})).unwrap();
+        app.run("appearance.setActiveItem", json!({"index": lower})).unwrap();
+        app.run("appearance.copyFrom", json!({"source": source, "apply": {"appearance": {"fill": {"overprint": false}}}})).unwrap();
+        let shown = node(&app);
+        assert_eq!(shown.appearance.fill_at(Some(lower)).unwrap().paint.color().map(|c| c.to_hex()), Some("#0084ff".into()));
+        assert_eq!(shown.appearance.fill_at(Some(fill)).unwrap().paint, paint);
+        app.run("appearance.reduceToBasic", json!({})).unwrap();
+        let basic = node(&app);
+        assert_eq!(basic.appearance.items.iter().filter(|item| item.is_fill()).count(), 1);
+        assert_eq!(basic.appearance.fill_paint().color().map(|c| c.to_hex()), Some("#0084ff".into()));
+    }
+}
+
+/// The fills of `id` as hex colors, bottom first.
+fn fill_colors(app: &VectorcraftApp, id: u64) -> Vec<String> {
+    let n = app.session.active().unwrap().doc.node(NodeId(id)).unwrap();
+    n.appearance.items.iter().filter(|it| it.is_fill()).filter_map(|it| it.paint().color().map(|c| c.to_hex())).collect()
+}
+
+/// Two objects, the upper one selected first: the panel lists its rows, and a row's eye, Duplicate and Delete change that
+/// row and the equal one of the object below, plain objects and compound members alike.
+#[test]
+fn row_edits_follow_the_listed_object_when_it_paints_above_the_others() {
+    for compound in [false, true] {
+        let mut app = app_with_a_selected_rectangle();
+        let mut objects = Vec::new();
+        for (x, fills) in [(0, &["#ff0000", "#0000ff"][..]), (50, &["#0000ff"][..])] {
+            let mut rect = |x: i32| app.run("shape.rectangle", json!({"x": x, "y": 30, "width": 10, "height": 15})).unwrap()["id"].as_u64().unwrap();
+            let (member, other) = (rect(x), rect(x + 15));
+            let owner = if compound {
+                app.run("select.set", json!({"ids": [member, other]})).unwrap();
+                app.run("object.compoundShape.make", json!({})).unwrap()["id"].as_u64().unwrap()
+            } else {
+                member
+            };
+            app.run("appearance.clear", json!({"ids": [owner]})).unwrap();
+            app.run("appearance.removeItem", json!({"ids": [owner], "indices": [0, 1]})).unwrap();
+            for (index, color) in fills.iter().enumerate() {
+                app.run("appearance.addFill", json!({"ids": [owner]})).unwrap();
+                app.run("appearance.setItem", json!({"ids": [owner], "index": index, "color": color})).unwrap();
+            }
+            objects.push((member, owner));
+        }
+        let [(below, below_owner), (above, above_owner)] = objects[..] else { panic!("two objects") };
+        app.run("select.set", json!({"ids": [above, below]})).unwrap();
+        assert_eq!(node(&app).id.0, above_owner, "the panel lists the object selected first");
+        let visible = |app: &VectorcraftApp, id: u64| {
+            let n = app.session.active().unwrap().doc.node(NodeId(id)).unwrap();
+            n.appearance.items.iter().map(vectorcraft_doc::AppearanceItem::visible).collect::<Vec<_>>()
+        };
+
+        toggle_eye(&mut app, RowKey::Item(0), false);
+        assert_eq!((visible(&app, below_owner), visible(&app, above_owner)), (vec![true, false], vec![false]), "compound: {compound}");
+        app.run("edit.undo", json!({})).unwrap();
+
+        select_row(&mut app, Sel::Item(0));
+        let listed = node(&app);
+        duplicate_selected(&mut app, Some(&listed), Sel::Item(0)).unwrap();
+        assert_eq!(fill_colors(&app, below_owner), ["#ff0000", "#0000ff", "#0000ff"], "compound: {compound}");
+        assert_eq!(fill_colors(&app, above_owner), ["#0000ff", "#0000ff"], "compound: {compound}");
+        app.run("edit.undo", json!({})).unwrap();
+
+        select_row(&mut app, Sel::Item(0));
+        let listed = node(&app);
+        delete_selected(&mut app, Some(&listed), Sel::Item(0)).unwrap();
+        assert_eq!(fill_colors(&app, below_owner), ["#ff0000"], "compound: {compound}");
+        assert!(fill_colors(&app, above_owner).is_empty(), "compound: {compound}");
+    }
 }
 
 /// The effects of the selected objects, by object.
@@ -1399,4 +1595,67 @@ fn type_path_review_thumbnail_refuses_character_appearance_drag() {
     let from = thumbnail(&panel, "Path");
     panel.drag_hold_between(from, from + egui::vec2(90.0, 90.0));
     assert!(drag::active::<PanelDrag>(panel.ctx()).is_none());
+}
+
+#[test]
+fn review_aligned_eye_requires_the_displayed_anchor_to_be_editable() {
+    let mut app = app_with_a_selected_rectangle();
+    let child = node(&app).id.0;
+    let sibling = app.run("shape.rectangle", json!({"x": 30, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [child, sibling]})).unwrap();
+    let group = app.run("object.group", json!({})).unwrap()["id"].clone();
+    app.run("appearance.addFill", json!({"id": group})).unwrap();
+    app.run("appearance.setItem", json!({"id": group, "index": 0, "color": "#ffffff"})).unwrap();
+    let eye_enabled = |app: &VectorcraftApp| {
+        let node = node(app);
+        let mix = mixed(app);
+        let rows = panel_rows(app, Some(&node), &app.session.new_art(), mix.as_ref(), mix.as_ref().is_none_or(|m| m.edit_rows));
+        let fill = rows.keys().iter().position(|row| *row == RowKey::Item(0)).expect("shared fill");
+        rows.toggle_enabled(fill, &EYE)
+    };
+    app.run("select.set", json!({"ids": [child, group]})).unwrap();
+    assert!(app.run("appearance.setItem", json!({"index": 0, "visible": false, "aligned": true})).is_err());
+    assert!(!eye_enabled(&app));
+    assert!(node(&app).appearance.items[0].visible());
+    app.run("select.set", json!({"ids": [group, child]})).unwrap();
+    assert!(eye_enabled(&app));
+    toggle_eye(&mut app, RowKey::Item(0), false);
+    assert!(!node(&app).appearance.items[0].visible());
+}
+
+#[test]
+fn review_appearance_summary_follows_the_target_circle_with_the_same_subject() {
+    let mut app = app_with_a_selected_rectangle();
+    let member = node(&app).id.0;
+    let other = app.run("shape.rectangle", json!({"x": 30, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [member, other]})).unwrap();
+    let compound = app.run("object.compoundPath.make", json!({})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [member]})).unwrap();
+    let ordinary = fresh_summary(&mut app);
+    assert_eq!(node(&app).id.0, compound);
+    // Keep the revision and subject ID fixed to check the cache's selection key.
+    app.session.active_mut().unwrap().selection.target = Some(NodeId(member));
+    let targeted = fresh_summary(&mut app);
+    assert_eq!(node(&app).id.0, member);
+    assert_ne!(targeted.label, ordinary.label);
+    assert!(Arc::ptr_eq(&targeted, &fresh_summary(&mut app)));
+    app.session.active_mut().unwrap().selection.target = None;
+    assert_eq!(fresh_summary(&mut app).label, ordinary.label);
+}
+
+#[test]
+fn review_type_path_eyes_use_frame_rows_when_the_text_stacks_differ() {
+    let mut app = app_with_a_selected_rectangle();
+    let ids =
+        [0, 50].map(|x| app.run("text.create", json!({"x": x, "y": 25, "text": "Hi", "area": {"width": 40, "height": 60}})).unwrap()["id"].clone());
+    app.run("appearance.addFill", json!({"id": ids[1]})).unwrap();
+    app.run("select.typePath", json!({"ids": ids})).unwrap();
+    app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+    assert!(stacks_differ(&app));
+    assert!(can_edit_rows(&app));
+    toggle_eye(&mut app, RowKey::Item(0), false);
+    for id in ids {
+        app.run("select.typePath", json!({"ids": [id]})).unwrap();
+        assert!(!node(&app).appearance.items[0].visible());
+    }
 }

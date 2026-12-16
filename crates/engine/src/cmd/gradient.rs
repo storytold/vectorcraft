@@ -1481,7 +1481,7 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
         }
         return Ok(json!({"ids": type_paths.iter().filter(|id| rows.contains_key(*id)).map(|i| i.0).collect::<Vec<_>>()}));
     }
-    let of = super::appearance::reference_of(s, p, item, C)?;
+    let of = super::appearance::reference_of(s, p, &ids, item, C)?;
     // Only design art was given or selected: nothing changes, the defaults and the remembered paint included.
     if selected && ids.is_empty() {
         // An aligned `item` of the art alone is still checked: a row the art lacks, or that no other object has, is an error.
@@ -1719,15 +1719,11 @@ fn set_gradient_geom(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({"ids": type_paths.iter().filter(|id| rows.contains_key(*id)).map(|i| i.0).collect::<Vec<_>>()}));
     }
     let targets = match item {
-        ItemTarget::Top => {
+        ItemTarget::Top if !super::appearance::targets_contents(p)? => {
             let roots = super::given_objects(s, p, C)?.map_or_else(|| selected_roots(s), |ids| Ok(outermost(&s.doc()?.doc, ids)))?;
             // A Live Paint group's fill gradient is on its faces and its stroke gradient on its edges.
-            let (ids, skipped) = if super::appearance::targets_contents(p)? {
-                (super::contents_targets(s, &roots)?, super::paint::live_paint_contents_skipped(&s.doc()?.doc, &roots, !stroke))
-            } else {
-                (leaf_targets(s, &roots)?, super::paint::live_paint_parts_skipped(&s.doc()?.doc, &roots, !stroke))
-            };
-            ids.into_iter().filter(|id| !skipped.contains(id)).collect()
+            let skipped = super::paint::live_paint_parts_skipped(&s.doc()?.doc, &roots, !stroke);
+            leaf_targets(s, &roots)?.into_iter().filter(|id| !skipped.contains(id)).collect()
         }
         _ => item.targets_for(s, p, !stroke)?,
     };
@@ -1736,7 +1732,7 @@ fn set_gradient_geom(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let targets = super::appearance::drop_design_art_rows(s, targets, item, !stroke, C)?;
     let model = super::paint::new_color_model(s, &Value::Null);
-    let of = super::appearance::reference_of(s, p, item, C)?;
+    let of = super::appearance::reference_of(s, p, &targets, item, C)?;
     // The objects returned: with a design's art, those with a row equal to the art's.
     let targets = edit_items(s, &targets, item, of, C, "Gradient", !stroke, |n, index| {
         if index.is_none()

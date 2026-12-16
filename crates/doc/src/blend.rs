@@ -2273,6 +2273,11 @@ impl Lerp {
             },
         };
         let (mut a, mut b) = (a.clone(), b.clone());
+        if matches!(shape, Shape::Other) {
+            // Fallback steps transform a key copy and draw it without its root mask.
+            a.extras_mut().mask = None;
+            b.extras_mut().mask = None;
+        }
         let mut closure = (StrokeClosure::of(&a), StrokeClosure::of(&b));
         let mut heads_from = None;
         if let Shape::Path { pair, rules, members } = &mut shape {
@@ -2443,7 +2448,6 @@ impl Lerp {
                 for c in n.children_mut().into_iter().flatten() {
                     zero_ids(Arc::make_mut(c));
                 }
-                n.extras_mut().mask = None;
                 n
             }
         };
@@ -3741,6 +3745,18 @@ pub fn blend_expand(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<Node> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fallback_blend_skips_transforms_of_discarded_root_masks() {
+        let path = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let mut a = Node::group(NodeId(1), vec![Arc::new(path(2))]);
+        let mut b = path(3);
+        for key in [&mut a, &mut b] {
+            key.extras_mut().mask = Some(Box::new(crate::OpacityMask::new(path(4), true)));
+        }
+        let lerp = Lerp::new(&a, &b, (None, None));
+        assert!([&lerp.a, &lerp.b].iter().all(|key| key.extras().mask.is_none()));
+    }
+
     #[test]
     fn blend_start_eligibility_keeps_indices_through_skipped_paths() {
         let path = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 10.0), Point::new(20.0, 0.0)], false));
