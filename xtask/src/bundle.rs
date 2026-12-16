@@ -5,17 +5,19 @@ use std::path::Path;
 use std::process::Command;
 
 pub fn run(root: &Path) -> Result<(), String> {
-    let status = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
-        .current_dir(root)
-        .args(["build", "--release", "-p", "vectorcraft", "-p", "vectorcraft-cli"])
-        .status()
-        .map_err(|e| e.to_string())?;
+    let mut cargo = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    cargo.current_dir(root).args(["build", "--release", "-p", "vectorcraft", "-p", "vectorcraft-cli"]);
+    if cfg!(target_os = "macos") {
+        cargo.args(["-p", "vectorcraft-ql"]);
+    }
+    let status = cargo.status().map_err(|e| e.to_string())?;
     if !status.success() {
         return Err("release build failed".into());
     }
     let target = std::env::var("CARGO_TARGET_DIR").map(std::path::PathBuf::from).unwrap_or_else(|_| root.join("target"));
-    let app = root.join("dist/VectorCraft.app/Contents");
-    let _ = std::fs::remove_dir_all(root.join("dist/VectorCraft.app"));
+    let bundle = root.join("dist/VectorCraft.app");
+    let app = bundle.join("Contents");
+    let _ = std::fs::remove_dir_all(&bundle);
     std::fs::create_dir_all(app.join("MacOS")).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(app.join("Resources")).map_err(|e| e.to_string())?;
     std::fs::copy(target.join("release/vectorcraft"), app.join("MacOS/VectorCraft")).map_err(|e| format!("copy app: {e}"))?;
@@ -23,8 +25,39 @@ pub fn run(root: &Path) -> Result<(), String> {
     std::fs::copy(root.join("assets/app-icon/vectorcraft.icns"), app.join("Resources/VectorCraft.icns")).map_err(|e| format!("copy icon: {e}"))?;
     let sha = std::env::var("VECTORCRAFT_BUILD_SHA").unwrap_or_else(|_| "unknown".into());
     std::fs::write(app.join("Info.plist"), info_plist(env!("CARGO_PKG_VERSION"), &sha)).map_err(|e| e.to_string())?;
-    println!("built {}", root.join("dist/VectorCraft.app").display());
+    if cfg!(target_os = "macos") {
+        let quicklook = root.join("packaging/macos/quicklook");
+        let status = Command::new("bash")
+            .arg(quicklook.join("stage.sh"))
+            .arg(&bundle)
+            .arg(target.join("release"))
+            .arg(env!("CARGO_PKG_VERSION"))
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err("staging Finder extensions failed".into());
+        }
+        let entitlements = quicklook.join("entitlements.plist");
+        for name in ["VectorCraftThumbnail", "VectorCraftPreview"] {
+            let appex = app.join(format!("PlugIns/{name}.appex"));
+            codesign(&appex.join("Contents/MacOS").join(name), Some(&entitlements))?;
+            codesign(&appex, Some(&entitlements))?;
+        }
+        codesign(&app.join("MacOS/vectorcraft-cli"), None)?;
+        codesign(&bundle, None)?;
+    }
+    println!("built {}", bundle.display());
     Ok(())
+}
+
+fn codesign(path: &Path, entitlements: Option<&Path>) -> Result<(), String> {
+    let mut sign = Command::new("codesign");
+    sign.args(["--force", "--sign", "-", "--options", "runtime", "--timestamp=none"]);
+    if let Some(entitlements) = entitlements {
+        sign.arg("--entitlements").arg(entitlements);
+    }
+    let status = sign.arg(path).status().map_err(|e| format!("codesign: {e}"))?;
+    if status.success() { Ok(()) } else { Err(format!("codesign failed for {}", path.display())) }
 }
 
 /// The release `Info.plist` template, which `packaging/macos/package.sh` fills in the same way: the

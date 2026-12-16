@@ -25,6 +25,8 @@ pub struct Interaction {
     /// baseline advances it to the document's next revision.
     pub revision: u64,
     pub preview: Option<(String, Value)>,
+    /// Whether the stored matrix should report pixel alignment when reapplied.
+    pub(crate) preview_warn_on_snap: bool,
     /// The preview is queued for release rather than already applied.
     pub(crate) preview_queued: bool,
     /// Successful direct commands already applied, retained for replay on commit.

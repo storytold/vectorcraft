@@ -803,7 +803,7 @@ fn collect(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Whether `id` lies inside the isolated group or layer (always, outside isolation mode).
-fn in_isolation(doc: &Document, isolation: Option<NodeId>, id: NodeId) -> bool {
+pub(super) fn in_isolation(doc: &Document, isolation: Option<NodeId>, id: NodeId) -> bool {
     isolation.is_none_or(|iso| iso != id && doc.ancestry(id).is_some_and(|a| a.contains(&iso)))
 }
 

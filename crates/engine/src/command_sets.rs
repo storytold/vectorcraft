@@ -59,9 +59,9 @@ pub const DRAWS_NEW_ART: [&str; 12] = [
 /// [`ON_ACTIVE_ARTBOARD`] and [`FIT_ACTIVE_ARTBOARD`] commands and to a batch; the artboards the
 /// Artboard tool had selected for its commands and for Paste in Place, in Front and in Back; the artboards and art Cut and Copy took with that
 /// tool chosen; the matched artwork an Artboard tool drag carried; the view's center the app
-/// passes to Edit Symbol); an action leaves them out
+/// passes to Edit Symbol; and the source box inferred by Free Distort); an action leaves them out
 /// ([`Session::journal_for_action`]).
-const REPLAY_ONLY: [(&str, &str); 42] = [
+const REPLAY_ONLY: [(&str, &str); 43] = [
     ("edit.copy", "artboard"),
     ("edit.cut", "artboard"),
     ("file.new", "created"),
@@ -78,6 +78,7 @@ const REPLAY_ONLY: [(&str, &str); 42] = [
     ("object.align", "artboard"),
     ("object.distribute", "artboard"),
     ("object.distributeSpacing", "artboard"),
+    ("object.distort", "resolvedFrom"),
     ("artboard.fitToArt", "index"),
     ("artboard.fitToArt", "indices"),
     ("artboard.fitToSelection", "index"),

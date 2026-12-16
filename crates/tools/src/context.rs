@@ -232,6 +232,8 @@ pub struct ToolContext<'a> {
     pub guides: bool,
     /// Whether guide paths are drawn, including locked guides.
     pub guides_visible: bool,
+    /// View → Hide Template: omit template layers when checking what covers an anchor.
+    pub hide_templates: bool,
     pub snap_to_grid: bool,
     /// Always land on a gridline when Snap to Grid is on, regardless of its distance.
     pub force_snap_to_grid: bool,
@@ -563,6 +565,8 @@ impl ToolContext<'_> {
             outline: self.outline,
             path_only: self.path_only,
             fill_only: false,
+            painted_coverage: false,
+            hide_templates: false,
             type_path_only: self.type_path_only,
             scope: self.isolation,
             skip_guides: !self.guides,
