@@ -8,7 +8,7 @@
 //!   Stroke effect. The Outline Stroke command uses [`try_outline_region`].
 
 use craft_geom::{FillRule, PathData, SubPath};
-use craft_pathops::BoolOp;
+use craft_pathops::{BoolOp, DEFAULT_PRECISION, PathOpsError, stroke_region, try_boolean, try_unite_all};
 use kurbo::{BezPath, Rect, Shape};
 use vectorcraft_doc::{LineCap, LineJoin, StrokeAlign, StrokeLayer};
 
@@ -207,6 +207,60 @@ fn outline(path: &PathData, rule: FillRule, st: &StrokeLayer, allow_partial: boo
     };
     let region = craft_pathops::try_boolean(&region, FillRule::NonZero, path, rule, op, craft_pathops::DEFAULT_PRECISION).map_err(|_| TooComplex)?;
     Ok(Outlined { region, line_dropped })
+}
+
+/// The stroke region for contour sampling. Empty coverage succeeds, and incomplete geometry returns an error.
+pub fn contour_region(path: &PathData, rule: FillRule, st: &StrokeLayer, min_width: f64) -> Result<PathData, PathOpsError> {
+    if !(st.width > 0.0 && st.width.is_finite()) || path.is_empty() {
+        return Ok(PathData::default());
+    }
+    let bp = path.to_bezpath();
+    let closed = is_closed(&bp);
+    let pieces = stroke_pieces(&bp, st);
+    let width = aligned_width(st, closed).max(min_width);
+    let body = try_tidy_contour_outline(line_outline(&pieces.line, st, width, OUTLINE_TOL)).or_else(|err| {
+        if st.profile.is_some() {
+            return Err(err);
+        }
+        try_tidy_contour_outline(outline_by(plain_outline, &pieces.line, st, width, OUTLINE_TOL))
+    })?;
+    let region = if pieces.heads.is_empty() {
+        body
+    } else {
+        let parts: Vec<_> = std::iter::once(body).chain(pieces.heads.iter().map(|head| PathData::from_bezpath(&head.outline))).collect();
+        let refs: Vec<_> = parts.iter().map(|part| (part, FillRule::NonZero)).collect();
+        try_tidy_contour_outline(try_unite_all(&refs)?.to_bezpath())?
+    };
+    // Both alignment operations leave an empty stroke empty, regardless of the clip's complexity.
+    if region.is_empty() {
+        return Ok(region);
+    }
+    match alignment_clip(st.align, closed) {
+        Some(op) => try_boolean(&region, FillRule::NonZero, path, rule, op, DEFAULT_PRECISION),
+        None => Ok(region),
+    }
+}
+
+/// Use the shared stroke refit, which removes surplus anchors and chooses the sweep axis.
+fn try_tidy_contour_outline(outline: BezPath) -> Result<PathData, PathOpsError> {
+    if outline.elements().is_empty() {
+        return Ok(PathData::default());
+    }
+    // With one outline the cleanup can only fail as a whole. A fallible sweep is needed
+    // when its empty result could also represent genuinely empty coverage.
+    let region = stroke_region(std::slice::from_ref(&outline));
+    if region.is_empty() {
+        return try_unite_all(&[(&PathData::from_bezpath(&outline), FillRule::NonZero)]);
+    }
+    Ok(region)
+}
+
+fn alignment_clip(align: StrokeAlign, closed: bool) -> Option<BoolOp> {
+    match align {
+        StrokeAlign::Inside if closed => Some(BoolOp::Intersect),
+        StrokeAlign::Outside if closed => Some(BoolOp::Difference),
+        _ => None,
+    }
 }
 
 /// Clean a single outline, using normalization to distinguish a sliver from a failed sweep.

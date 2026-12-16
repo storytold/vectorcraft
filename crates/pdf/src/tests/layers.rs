@@ -375,6 +375,70 @@ fn a_white_spot_ink_keeps_overprinting_under_discard_white_overprint() {
 }
 
 #[test]
+fn contour_fallback_overprints_according_to_its_solid_paint() {
+    use vectorcraft_color::{ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Swatch};
+
+    let white = Color::cmyk(0.0, 0.0, 0.0, 0.0);
+    let mut d = overprinting(white);
+    d.swatches.push(Swatch { name: "Opaque White".into(), paint: Paint::solid(white), global: true, spot: true });
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    for (spot, discard, expected) in [(false, true, 0), (false, false, 4), (true, true, 4)] {
+        d.setup.discard_white_overprint = discard;
+        let mut stop = GradientStop::new(0.0, white);
+        stop.swatch = spot.then(|| "Opaque White".into());
+        stop.tint = if spot { 0.5 } else { 1.0 };
+        let gradient = Gradient::new(GradientKind::Contour, vec![stop, GradientStop::new(1.0, Color::BLACK)]);
+        let mut bad_outline = shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 40.0));
+        for _ in 0..1000 {
+            bad_outline.subpaths.extend(shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 40.0)).subpaths);
+        }
+        let mut contour = GradientPaint::new(gradient);
+        let layer = std::sync::Arc::make_mut(&mut d.layers[0]);
+        for n in layer.children_mut().into_iter().flatten() {
+            let n = std::sync::Arc::make_mut(n);
+            if let Some(f) = n.appearance.fill_mut().filter(|f| f.overprint) {
+                let NodeKind::Path { path, .. } = &mut n.kind else { panic!("expected a path") };
+                *path = bad_outline.clone();
+                f.paint = Paint::Gradient(Box::new(contour.clone()));
+            }
+            // An invalid distance forces the same sampling failure for short stroke and glyph outlines.
+            contour.contour = Some(ContourGradient { distance: 0.0, ..ContourGradient::default() });
+            let paint = Paint::Gradient(Box::new(contour.clone()));
+            if let Some(s) = n.appearance.stroke_mut().filter(|s| s.overprint) {
+                s.paint = paint.clone();
+            }
+            if let NodeKind::Text(t) = &mut n.kind {
+                for run in &mut t.runs {
+                    run.style.fill = paint.clone();
+                    run.style.stroke = paint.clone();
+                    run.style.stroke_width = 1.0;
+                    run.style.overprint_stroke = true;
+                }
+            }
+        }
+        let r = export(&d, json!({"compression": {"compressText": false}}));
+        assert!(r.warnings.iter().any(|w| w.contains("uses its first color stop")), "{:?}", r.warnings);
+        let text = String::from_utf8_lossy(&r.bytes);
+        assert_eq!(text.matches("stream\n/VCop gs\n").count(), expected, "spot={spot}, discard={discard}");
+    }
+}
+
+#[test]
+fn a_rasterized_contour_keeps_overprinting_with_a_white_first_stop() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+
+    let white = Color::cmyk(0.0, 0.0, 0.0, 0.0);
+    let mut d = overprinting(white);
+    let gradient = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, white), GradientStop::new(1.0, Color::BLACK)]);
+    let layer = std::sync::Arc::make_mut(&mut d.layers[0]);
+    let node = std::sync::Arc::make_mut(&mut layer.children_mut().unwrap()[0]);
+    node.appearance.fill_mut().unwrap().paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+    let r = export(&d, json!({"compression": {"compressText": false}}));
+    assert!(r.warnings.iter().any(|w| w.contains("exported as raster images")), "{:?}", r.warnings);
+    assert_eq!(String::from_utf8_lossy(&r.bytes).matches("stream\n/VCop gs\n").count(), 3);
+}
+
+#[test]
 fn pdf_a_overprint_mode_is_0() {
     let r = export(&overprinting(RED), json!({"standard": "pdfA2b", "compression": {"compressText": false}}));
     let text = String::from_utf8_lossy(&r.bytes);

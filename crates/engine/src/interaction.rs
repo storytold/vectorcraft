@@ -25,6 +25,8 @@ pub struct Interaction {
     /// baseline advances it to the document's next revision.
     pub revision: u64,
     pub preview: Option<(String, Value)>,
+    /// Whether the stored matrix should report pixel alignment when reapplied.
+    pub(crate) preview_warn_on_snap: bool,
     /// The preview is queued for release rather than already applied.
     pub(crate) preview_queued: bool,
     /// Successful direct commands already applied, retained for replay on commit.
@@ -236,8 +238,12 @@ pub struct UndoGroup {
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
     /// The selected gradient stop, midpoint and freeform point when the group began.
     pub(crate) gradient_marks: crate::cmd::gradient::GradientMarks,
-    /// The document before the group's first edit, as the undo step that edit recorded keeps it.
+    /// The document snapshot in the group's current undo step, while that step is on Undo.
     pub(crate) first: Option<Arc<Document>>,
+    /// The redo steps cleared by the group's latest undo step, which a joined scope can restore.
+    pub(crate) redo: Vec<crate::HistoryEntry>,
+    /// The earlier cleared redo steps that remain valid if the group is canceled.
+    pub(crate) earlier_redo: Vec<crate::HistoryEntry>,
     /// The numbers of the journal entries made in the group's document while it was open: a canceled
     /// group drops them. An entry that changed the active document has the index of the document it
     /// left active, and a canceled group turns it into that change.

@@ -84,6 +84,8 @@ pub struct Prefs {
     /// default.
     pub run_startup_scripts: bool,
     pub anti_aliased_artwork: bool,
+    /// General › Gradients › Show Contour Gradient Type.
+    pub show_contour_gradient: bool,
     pub select_same_tint_percent: bool,
     pub show_home_screen: bool,
     pub use_preview_bounds: bool,
@@ -682,6 +684,7 @@ impl Default for Prefs {
             show_external_script_warning: true,
             run_startup_scripts: false,
             anti_aliased_artwork: true,
+            show_contour_gradient: false,
             select_same_tint_percent: false,
             show_home_screen: true,
             use_preview_bounds: false,

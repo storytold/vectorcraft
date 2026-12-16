@@ -118,7 +118,7 @@ impl Annotator {
         cx.selection.objects.iter().find_map(|id| {
             let n = paint_node(cx, *id)?;
             let (g, geom) = n.proxy_gradient(!cx.fill_active, paint_item(cx))?;
-            (g.gradient.kind != GradientKind::Freeform).then(|| Self { geom, gradient: g.gradient.clone() })
+            (!matches!(g.gradient.kind, GradientKind::Freeform | GradientKind::Contour)).then(|| Self { geom, gradient: g.gradient.clone() })
         })
     }
     /// An annotator showing `stops` on `geom` (the state a drag started from).

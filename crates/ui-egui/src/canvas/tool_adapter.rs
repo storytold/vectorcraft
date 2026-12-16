@@ -414,6 +414,8 @@ impl CanvasTool for SessionTool<'_> {
             // An owned Tabs gesture ignores its late events through its settled record.
             app.canvas.committed_preview = tabs_gesture.is_none();
         }
+        // A tool option being typed in the Properties panel applies to the stroke this press begins.
+        crate::panels::properties::commit_tool_draft(&mut app);
         let mut ev = pointer_event(PointerKind::Down, pointer, cx);
         // Brush Options' Key Color pick samples the click whatever is held: Cmd or Ctrl lends no selection tool.
         let key_pick = crate::dialogs::brush_art_options::key_color_pick_active(&app);
@@ -534,7 +536,9 @@ impl CanvasTool for SessionTool<'_> {
     }
 
     fn hover(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
-        self.app().canvas.tool_hover = ToolHover::Picked(self.view.screen);
+        let mut app = self.app();
+        app.canvas.tool_hover = ToolHover::picked(self.view, app.session.prefs.anchor_path_labels);
+        drop(app);
         self.send_samples();
         self.send(PointerKind::Move, pointer, cx);
     }
@@ -1057,9 +1061,9 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
         }
     } else if let Some(view) = view {
         let settled = app.view_info();
-        match app.canvas.tool_hover {
-            ToolHover::Picked(screen) if screen == settled.screen => {}
-            _ => app.canvas.tool_hover = ToolHover::Pending,
+        let picked = ToolHover::picked(settled, app.session.prefs.anchor_path_labels);
+        if app.canvas.tool_hover != picked {
+            app.canvas.tool_hover = ToolHover::Pending;
         }
         if let (ToolHover::Pending, Some(ev), PressPhase::Hover) = (app.canvas.tool_hover, rehover, pass.press.phase)
             && free
@@ -1073,7 +1077,7 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
             if let Some(secs) = super::cursor::hover_wait(&mut app.canvas.view_moved, super::ViewKey::of(&view), now) {
                 ui.ctx().request_repaint_after_secs(secs as f32);
             } else if view_info.screen == settled.screen {
-                app.canvas.tool_hover = ToolHover::Picked(settled.screen);
+                app.canvas.tool_hover = picked;
                 dispatch(app, &ev, settled);
             } else {
                 ui.ctx().request_repaint();
