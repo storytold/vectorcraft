@@ -49,6 +49,9 @@ pub struct Hooks<'a> {
     pub symbols: Option<&'a crate::Document>,
     /// Charge generated nodes, or check cancellation with zero. After refusal, keep returning false.
     pub reserve: Option<&'a dyn Fn(usize) -> bool>,
+    /// A clip group whose clipping path is type, as its glyph clip with the type's paint as
+    /// separate art, before an envelope maps it (`None` when it has no such clip).
+    pub separate_clip: Outliner<'a>,
 }
 
 impl Hooks<'_> {
@@ -142,6 +145,14 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     }
     if w.hidden {
         return map_plain_node(n, w);
+    }
+    // The clip outline would replace clipping type with its unpainted glyphs, so its fills,
+    // strokes, frame and inline art are kept apart from the region first.
+    if n.clips()
+        && n.children().and_then(|c| c.first()).is_some_and(|first| first.visible && matches!(first.kind, NodeKind::Text(_)))
+        && let Some(separated) = w.hooks.separate_clip.and_then(|h| h(n))
+    {
+        return map_node(&separated, w);
     }
     let deeper = w.deeper();
     // Distort Appearance: strokes and geometry effects bend with the art.
@@ -607,7 +618,9 @@ fn blend_step_cost(a: &Node, b: &Node) -> usize {
         // Paired groups may retain members from both keys.
         (NodeKind::Group { children: a, clip: ac }, NodeKind::Group { children: b, clip: bc }) if ac == bc && (!ac || a.len() == b.len()) => {
             let paired = a.iter().zip(b).map(|(a, b)| blend_step_cost(a, b)).sum::<usize>();
-            let rest = a.iter().skip(b.len()).chain(b.iter().skip(a.len())).map(|n| n.count_with_masks()).sum::<usize>();
+            // An unmatched member interpolates against its collapsed copy, so it can expand as a
+            // pair of itself does (a compound split into one member per contour).
+            let rest = a.iter().skip(b.len()).chain(b.iter().skip(a.len())).map(|n| blend_step_cost(n, n).max(n.count_with_masks())).sum::<usize>();
             1 + paired + rest
         }
         // Compound interpolation can split the contours into individual members.

@@ -963,23 +963,36 @@ fn simulated_character_outlines_draw_hidden_definition_roots() {
 
 #[test]
 fn simulated_character_outlines_budget_a_nine_slice_placement() {
+    use vectorcraft_color::{Gradient, GradientPaint};
+
     let mut doc = Document::new(300.0, 100.0);
     let glyph = text(&mut doc, true, &[]);
-    define(&mut doc, "Glyph", glyph);
+    // Gradient bars across both guides are drawn once in each cell they reach, and outlining
+    // charges nothing for paths, so only the slice reservation pays for those copies.
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    let mut members = vec![Arc::new(glyph)];
+    for i in 0..40 {
+        let y = f64::from(i);
+        let bar = shapes::rectangle(Rect::new(0.0, y, 100.0, y + 60.0));
+        members.push(Arc::new(Node::path(doc.alloc_id(), bar, Appearance::basic(gradient.clone(), Paint::None, 0.0))));
+    }
+    let art = Node::group(doc.alloc_id(), members);
+    define(&mut doc, "Glyph", art);
     doc.set_symbol_nine_slice("Glyph", Some(vectorcraft_doc::SymbolNineSlice::default()));
     let xf = Affine::scale_non_uniform(2.0, 1.5);
     let art = &doc.symbols[0].art;
     let source_count = art.count_with_masks();
-    let growth = doc.symbol_slice_map("Glyph", xf).unwrap().most_placed(art, &doc);
-    assert!(growth > source_count as u64, "the frame spans multiple slice cells");
+    let growth = usize::try_from(doc.symbol_slice_map("Glyph", xf).unwrap().most_placed(art, &doc)).unwrap();
+    assert!(growth > source_count + 200, "the bars span multiple slice cells: {growth}");
     let placed = instance(&mut doc, "Sliced", "Glyph", xf);
     insert(&mut doc, placed);
     let original = doc.clone();
 
-    let error = outline_simulated_characters("file.print", &mut doc, source_count).unwrap_err();
+    // Room for the source copy and the glyph outlines, but not for the copies slicing makes.
+    let error = outline_simulated_characters("file.print", &mut doc, source_count + 100).unwrap_err();
     assert!(error.to_string().contains("print artwork limit"), "{error}");
     assert!(doc == original, "the refused placement leaves the source document intact");
-    outline_simulated_characters("file.print", &mut doc, 100).unwrap();
+    outline_simulated_characters("file.print", &mut doc, source_count + growth + 100).unwrap();
     assert!(matches!(named(&doc.layers[0], "Sliced").unwrap().kind, NodeKind::Group { .. }));
 }
 
@@ -1205,7 +1218,8 @@ fn simulated_character_outlines_ignore_inline_already_beyond_slice_depth() {
 
     with_deep_stack(|| {
         let mut doc = Document::new(300.0, 100.0);
-        let glyph = text(&mut doc, true, &[]);
+        let mut glyph = text(&mut doc, true, &[]);
+        glyph.name = Some("Inline glyph".into());
         define(&mut doc, "Glyph", glyph);
         let mut ink = text(&mut doc, true, &[]);
         ink.name = Some("Corner ink".into());
@@ -1231,9 +1245,7 @@ fn simulated_character_outlines_ignore_inline_already_beyond_slice_depth() {
             ink.walk(&mut |node| darkens |= node.appearance.items.iter().any(|item| item.blend() == BlendMode::Darken));
             assert!(darkens, "the corner text still simulates its ink");
             let carrier = named(&job.layers[0], "Carrier").expect("the carrier fits");
-            let mut live = false;
-            carrier.walk(&mut |node| live |= matches!(node.kind, NodeKind::Text(_)));
-            assert!(live, "the out-of-depth inline retains its fallback");
+            assert!(named(carrier, "Inline glyph").is_none(), "the source drawing depth already omits the inline, so it is not copied");
             let mut wrapped = false;
             job.layers[0].walk(&mut |node| {
                 wrapped |=
@@ -1580,7 +1592,7 @@ fn simulated_character_outlines_clip_warped_text_to_glyphs() {
         outline_simulated_characters("file.print", &mut doc, 100).unwrap();
         let clip = named(&doc.layers[0], "Warped clip").unwrap();
         assert!(clip.clips());
-        assert!(named(clip, "Inline chip").is_none(), "the clipping path must exclude the inline placement");
+        assert!(named(&clip.children().unwrap()[0], "Inline chip").is_none(), "the clipping path must exclude the inline placement");
         assert!(region(clip) == region(&expected.children().unwrap()[0]), "the warp clips to the glyphs alone (grouped mask: {grouped})");
         assert!(named(&doc.layers[0], "Inline chip").is_some(), "painted text still places inline graphics");
     }
@@ -1696,12 +1708,14 @@ fn simulated_character_outlines_respect_nested_envelope_inline_depth() {
             insert(&mut doc, art);
 
             outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
-            let ink = named(&doc.layers[0], "Envelope inline ink").expect("the inline placement keeps its artwork");
-            assert_eq!(
-                matches!(ink.kind, NodeKind::Text(_)),
-                parents == MAX_DRAWN_DEPTH - 6,
-                "outline the inline only if it fits at its actual depth"
-            );
+            // Outline the inline only if it fits at its actual depth. Past it, the inline is not
+            // drawn, so it is not copied either.
+            let ink = named(&doc.layers[0], "Envelope inline ink");
+            if parents == MAX_DRAWN_DEPTH - 6 {
+                assert!(ink.is_none(), "the inline beyond the drawing depth is not copied");
+            } else {
+                assert!(ink.is_some_and(|ink| !matches!(ink.kind, NodeKind::Text(_))), "the inline within the drawing depth is outlined");
+            }
         }
     });
 }
@@ -1768,4 +1782,351 @@ fn simulated_character_outlines_budget_paths_from_one_inline_text_node() {
     let error = outline_simulated_characters("file.print", &mut doc, 8).unwrap_err();
     assert!(error.to_string().contains("print artwork limit"), "{error}");
     assert!(doc == before, "the refusal leaves the document unchanged");
+}
+
+/// Does any fill or stroke under `root` draw `paint` with Darken?
+fn darkens_paint(root: &Node, paint: &Paint) -> bool {
+    let mut darkens = false;
+    root.walk(&mut |node| {
+        darkens |= node.appearance.items.iter().any(|item| item.blend() == vectorcraft_color::BlendMode::Darken && item.paint() == paint);
+    });
+    darkens
+}
+
+/// A clip group whose clipping path is area type with an overprinting stroke and no fill.
+fn stroked_type_clip(doc: &mut Document, stroke: &Paint) -> Node {
+    use vectorcraft_doc::TextKind;
+
+    let mut mask = text(doc, false, &[]);
+    let frame = Rect::new(10.0, 10.0, 180.0, 90.0);
+    let NodeKind::Text(t) = &mut mask.kind else { panic!("expected text") };
+    t.xf = Affine::IDENTITY;
+    t.kind = TextKind::Area { frame: shapes::rectangle(frame) };
+    let style = &mut t.runs[0].style;
+    style.fill = Paint::None;
+    style.stroke = stroke.clone();
+    style.stroke_width = 4.0;
+    style.overprint_stroke = true;
+    let art = patch(doc, "Clipped art", Color::rgb(0.0, 1.0, 1.0), frame);
+    let mut group = Node::group(doc.alloc_id(), vec![Arc::new(mask), Arc::new(art)]);
+    group.set_clips(true);
+    group
+}
+
+#[test]
+fn simulated_character_outlines_keep_the_paint_of_warped_clipping_type() {
+    let mut doc = Document::new(300.0, 100.0);
+    let magenta = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
+    let clip = stroked_type_clip(&mut doc, &magenta);
+    let envelope = print_envelope(&mut doc, vec![Arc::new(clip)], 55.0);
+    // A separate overprinting text object makes the containing instance enter the outline pass.
+    let companion = text(&mut doc, true, &[]);
+    let art = Node::group(doc.alloc_id(), vec![Arc::new(companion), Arc::new(envelope)]);
+    define(&mut doc, "Artwork", art);
+    let placed = effected_print_instance(&mut doc, Affine::IDENTITY);
+    insert(&mut doc, placed);
+
+    outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+    assert!(named(&doc.layers[0], "Clipped art").is_some(), "the warped clip keeps its contents");
+    assert!(darkens_paint(&doc.layers[0], &magenta), "the clipping type's stroke still prints with its simulated ink");
+}
+
+#[test]
+fn simulated_character_outlines_budget_unmatched_compound_blend_members() {
+    use craft_geom::{FillRule, PathData, SubPath};
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, NodeId, live};
+
+    let mut doc = Document::new(300.0, 100.0);
+    let squares = (0..200)
+        .map(|i| {
+            let (x, y) = (f64::from(i % 20) * 3.0, f64::from(i / 20) * 3.0);
+            SubPath::polyline(&[Point::new(x, y), Point::new(x + 2.0, y), Point::new(x + 2.0, y + 2.0)], true)
+        })
+        .collect();
+    let members = vec![
+        Arc::new(Node::path(NodeId(0), PathData::new(vec![]), Appearance::default())),
+        Arc::new(Node::path(NodeId(0), PathData::new(squares), Appearance::default())),
+    ];
+    let mut compound = Node::new(doc.alloc_id(), NodeKind::Compound { children: members, rule: FillRule::NonZero });
+    compound.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    let key = |doc: &mut Document, extra: Option<Node>| {
+        let rect = patch(doc, "Key", Color::BLACK, Rect::new(0.0, 0.0, 10.0, 10.0));
+        let glyph = text(doc, true, &[]);
+        let members = [rect, glyph].into_iter().chain(extra).map(Arc::new).collect();
+        Arc::new(Node::group(doc.alloc_id(), members))
+    };
+    let keys = vec![key(&mut doc, Some(compound)), key(&mut doc, None)];
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(100), ..Default::default() });
+    let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys, spec });
+    let generated = live::expanded_group(&blend, None).count();
+    assert!(generated > 15_000, "each step splits the unmatched compound into its contours: {generated}");
+    insert(&mut doc, blend);
+
+    let before = doc.clone();
+    let error = outline_simulated_characters("file.print", &mut doc, generated / 2).unwrap_err();
+    assert!(error.to_string().contains("print artwork limit"), "{error}");
+    assert!(doc == before, "the refused Blend leaves the document unchanged");
+    outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+}
+
+#[test]
+fn simulated_character_outlines_skip_transparent_text() {
+    let fixture = |opacity| {
+        let mut doc = Document::new(300.0, 100.0);
+        let chips = (0..100).map(|_| Arc::new(patch(&mut doc, "Inline chip", Color::BLACK, Rect::new(0.0, 0.0, 2.0, 2.0)))).collect();
+        let art = Node::group(doc.alloc_id(), chips);
+        define(&mut doc, "Chips", art);
+        let mut carrier = text(&mut doc, true, &["Chips"; 3]);
+        carrier.opacity = opacity;
+        insert(&mut doc, carrier);
+        doc
+    };
+
+    let mut transparent = fixture(0.0);
+    let before = transparent.clone();
+    outline_simulated_characters("file.print", &mut transparent, 20).unwrap();
+    assert!(transparent == before, "fully transparent text paints nothing and needs no copies");
+
+    let mut painted = fixture(0.5);
+    let error = outline_simulated_characters("file.print", &mut painted, 20).unwrap_err();
+    assert!(error.to_string().contains("print artwork limit"), "{error}");
+}
+
+#[test]
+fn simulated_character_outlines_budget_projected_linked_masks() {
+    use vectorcraft_doc::{OpacityMask, RepeatKind, RepeatSpec};
+
+    let fixture = |side| {
+        let mut doc = Document::new(300.0, 100.0);
+        let key = patch(&mut doc, "Mask key", Color::WHITE, Rect::new(0.0, 0.0, 0.5, 0.5));
+        let mut spec = RepeatSpec::grid(vec![Arc::new(key)], 0.1, 0.1);
+        if let RepeatKind::Grid { rows, cols, .. } = &mut spec.kind {
+            (*rows, *cols) = (side, side);
+        }
+        let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(spec));
+        let masked =
+            patch(&mut doc, "Masked", Color::BLACK, Rect::new(0.0, 0.0, 40.0, 40.0)).with_mask(Some(Box::new(OpacityMask::new(repeat, false))));
+        let glyph = text(&mut doc, true, &[]);
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(glyph), Arc::new(masked)]);
+        define(&mut doc, "Artwork", art);
+        let mut placed = instance(&mut doc, "Projected", "Artwork", Affine::IDENTITY);
+        attach_projection(&mut placed, Homography([[1.0, 0.0, 25.0], [0.0, 1.0, 0.0], [0.003, 0.0, 1.0]]).to_array());
+        insert(&mut doc, placed);
+        doc
+    };
+
+    let mut small = fixture(2);
+    outline_simulated_characters("file.print", &mut small, 100_000).unwrap();
+    let mask = named(&small.layers[0], "Masked").and_then(|node| node.extras().mask.clone()).expect("the projected art keeps its mask");
+    assert!(!matches!(mask.art.kind, NodeKind::Repeat(_)), "projection evaluates the linked mask");
+
+    let mut large = fixture(320);
+    let before = large.clone();
+    let error = outline_simulated_characters("file.print", &mut large, 100_000).unwrap_err();
+    assert!(error.to_string().contains("print artwork limit"), "{error}");
+    assert!(large == before, "the refusal leaves the document unchanged");
+}
+
+#[test]
+fn simulated_character_outlines_warp_placed_symbols_in_envelopes() {
+    let fixture = |bend| {
+        let mut doc = Document::new(300.0, 100.0);
+        let chip = patch(&mut doc, "Envelope chip", Color::BLACK, Rect::new(20.0, 20.0, 60.0, 60.0));
+        define(&mut doc, "Chip", chip);
+        let placed_chip = instance(&mut doc, "Chip instance", "Chip", Affine::IDENTITY);
+        let anchor = patch(&mut doc, "Warp bounds", Color::BLACK, Rect::new(0.0, 0.0, 200.0, 80.0));
+        let envelope = print_envelope(&mut doc, vec![Arc::new(anchor), Arc::new(placed_chip)], bend);
+        let companion = text(&mut doc, true, &[]);
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(companion), Arc::new(envelope)]);
+        define(&mut doc, "Artwork", art);
+        let placed = effected_print_instance(&mut doc, Affine::IDENTITY);
+        insert(&mut doc, placed);
+        doc
+    };
+    let chip = |bend| {
+        let mut doc = fixture(bend);
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+        let chip = named(&doc.layers[0], "Envelope chip").expect("the placed symbol art prints");
+        chip.path_data().unwrap().clone()
+    };
+    assert_ne!(chip(0.0), chip(55.0), "the symbol art follows the envelope's warp");
+
+    let mut refused = fixture(55.0);
+    let before = refused.clone();
+    let result = outline_simulated_characters("file.print", &mut refused, 6);
+    assert!(result.is_err_and(|error| error.to_string().contains("print artwork limit")));
+    assert!(refused == before, "a refused placement leaves the input unchanged");
+}
+
+#[test]
+fn simulated_character_outlines_distort_envelope_appearance() {
+    let fixture = |distort| {
+        let mut doc = Document::new(300.0, 100.0);
+        let mut wide = patch(&mut doc, "Wide stroke", Color::BLACK, Rect::new(10.0, 10.0, 190.0, 70.0));
+        wide.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0).into();
+        let mut envelope = print_envelope(&mut doc, vec![Arc::new(wide)], 55.0);
+        if let NodeKind::Envelope { options, .. } = &mut envelope.kind {
+            options.distort_appearance = distort;
+        }
+        let companion = text(&mut doc, true, &[]);
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(companion), Arc::new(envelope)]);
+        define(&mut doc, "Artwork", art);
+        let placed = effected_print_instance(&mut doc, Affine::IDENTITY);
+        insert(&mut doc, placed);
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+        let mut live_strokes = 0;
+        doc.layers[0].walk(&mut |node| {
+            live_strokes +=
+                node.appearance.items.iter().filter(|item| matches!(item, vectorcraft_doc::AppearanceItem::Stroke(s) if s.width == 10.0)).count();
+        });
+        live_strokes
+    };
+    assert_eq!(fixture(true), 0, "Distort Appearance bends the stroke as filled art");
+    assert!(fixture(false) > 0, "without Distort Appearance the stroke stays a stroke");
+}
+
+#[test]
+fn simulated_character_outlines_skip_contents_of_empty_glyph_clips() {
+    use vectorcraft_render::effects;
+
+    let mut doc = Document::new(300.0, 100.0);
+    let chips = (0..100).map(|_| Arc::new(patch(&mut doc, "Inline chip", Color::BLACK, Rect::new(0.0, 0.0, 2.0, 2.0)))).collect();
+    let art = Node::group(doc.alloc_id(), chips);
+    define(&mut doc, "Chips", art);
+    let blank = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 28.0), "   ", CharStyle::default()))));
+    assert!(effects::clip_outline(&blank).is_some_and(|(region, _)| region.elements().is_empty()), "whitespace gives an empty glyph region");
+    let mut hidden = text(&mut doc, true, &["Chips"]);
+    hidden.name = Some("Clipped ink".into());
+    let mut clip = Node::group(doc.alloc_id(), vec![Arc::new(blank), Arc::new(hidden)]);
+    clip.set_clips(true);
+    let glyph = text(&mut doc, true, &[]);
+    let art = Node::group(doc.alloc_id(), vec![Arc::new(glyph), Arc::new(clip)]);
+    define(&mut doc, "Artwork", art);
+    let placed = instance(&mut doc, "Placed", "Artwork", Affine::IDENTITY);
+    insert(&mut doc, placed);
+
+    outline_simulated_characters("file.print", &mut doc, 60).unwrap();
+    assert!(named(&doc.layers[0], "Clipped ink").is_none(), "nothing shows through an empty glyph clip");
+}
+
+#[test]
+fn simulated_character_outlines_charge_glyph_clip_wrappers() {
+    use std::cell::Cell;
+
+    use vectorcraft_render::effects;
+
+    let mut doc = Document::new(300.0, 100.0);
+    let magenta = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
+    let group = stroked_type_clip(&mut doc, &magenta);
+    let reserved = Cell::new(0);
+    let separated = effects::try_separate_type_clip_reserving(
+        &group,
+        |nodes| {
+            reserved.set(reserved.get() + nodes);
+            Ok::<_, ()>(())
+        },
+        |_| Ok(()),
+    )
+    .unwrap()
+    .unwrap();
+    let [inner, stroke] = separated.children().unwrap().as_slice() else { panic!("expected the glyph clip and the stroke") };
+    assert!(inner.clips() && !stroke.clips());
+    // The glyph clip path and the inner clip group are new; the clipped art and the stroke's
+    // source type are not.
+    assert_eq!(reserved.get(), 2, "the split charges the nodes it makes");
+
+    let refused = effects::try_separate_type_clip_reserving(&group, |_| Err(()), |_| Ok(()));
+    assert!(refused.is_err(), "a refused charge stops the split");
+}
+
+#[test]
+fn simulated_character_outlines_keep_unpainted_text_blends_live() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+
+    let fixture = |paint: Option<Paint>| {
+        let mut doc = Document::new(300.0, 100.0);
+        let key = |doc: &mut Document, fill: Paint| {
+            let mut members: Vec<_> =
+                (0..50).map(|i| Arc::new(patch(doc, "Rect", Color::BLACK, Rect::new(f64::from(i), 0.0, f64::from(i) + 1.0, 1.0)))).collect();
+            let style = CharStyle { size: 24.0, fill, overprint_fill: true, ..Default::default() };
+            members.push(Arc::new(Node::new(doc.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 28.0), "H", style))))));
+            Arc::new(Node::group(doc.alloc_id(), members))
+        };
+        let keys = vec![key(&mut doc, Paint::None), key(&mut doc, paint.clone().unwrap_or(Paint::None))];
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(400), ..Default::default() });
+        let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys, spec });
+        insert(&mut doc, blend);
+        doc
+    };
+
+    let mut unpainted = fixture(None);
+    let before = unpainted.clone();
+    outline_simulated_characters("file.print", &mut unpainted, 1_000).unwrap();
+    assert!(unpainted == before, "steps whose flagged characters take no paint stay live");
+
+    let mut painted = fixture(Some(Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0))));
+    let error = outline_simulated_characters("file.print", &mut painted, 1_000).unwrap_err();
+    assert!(error.to_string().contains("print artwork limit"), "interpolated paint can still ink a flagged step: {error}");
+}
+
+#[test]
+fn simulated_character_outlines_keep_text_blend_effects() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Effect};
+
+    let mut doc = Document::new(200.0, 100.0);
+    let keys = [(20.0, Color::BLACK), (120.0, Color::cmyk(0.0, 0.0, 1.0, 0.0))]
+        .into_iter()
+        .map(|(x, color)| {
+            let style = CharStyle { size: 24.0, fill: Paint::solid(color), overprint_fill: true, ..Default::default() };
+            Arc::new(Node::new(doc.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(x, 65.0), "H", style)))))
+        })
+        .collect();
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() });
+    let mut blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys, spec });
+    let shadow = Effect { id: "stylize.dropShadow".into(), params: json!({"blur": 2, "x": 2, "y": 2}), visible: true };
+    blend.appearance.effects.push(shadow.clone());
+    insert(&mut doc, blend);
+
+    outline_simulated_characters("file.print", &mut doc, 1_000).unwrap();
+    let prepared = &doc.layers[0].children().unwrap()[0];
+    assert!(matches!(prepared.kind, NodeKind::Group { .. }), "the text blend is evaluated");
+    assert_eq!(prepared.appearance.effects, [shadow], "the evaluated steps keep the Blend's object effects");
+}
+
+#[test]
+fn simulated_character_outlines_report_sliced_blend_depth_exhaustion() {
+    use vectorcraft_doc::depth::{MAX_DRAWN_DEPTH, with_deep_stack};
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+
+    with_deep_stack(|| {
+        let mut doc = Document::new(300.0, 100.0);
+        doc.setup.discard_white_overprint = true;
+        // The white key's overprint is discarded and the yellow key does not overprint, but a step
+        // can take the white key's flag with a paint mixed from both.
+        let keys = [(10.0, Color::WHITE, true), (60.0, Color::cmyk(0.0, 0.0, 1.0, 0.0), false)]
+            .into_iter()
+            .map(|(x, color, overprint_fill)| {
+                let style = CharStyle { size: 24.0, fill: Paint::solid(color), overprint_fill, ..Default::default() };
+                Arc::new(Node::new(doc.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(x, 28.0), "H", style)))))
+            })
+            .collect();
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() });
+        let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys, spec });
+        define(&mut doc, "Blend", blend);
+        let sliced = instance(&mut doc, "Sliced", "Blend", Affine::scale_non_uniform(2.0, 1.5));
+        // The Blend's steps fit unsliced. Slicing adds two levels, so the Blend itself reaches the limit.
+        let art = nested_instances(&mut doc, sliced, MAX_DRAWN_DEPTH - 4);
+        insert(&mut doc, art);
+        let mut unsliced = doc.clone();
+        outline_simulated_characters("file.print", &mut unsliced, 100_000).unwrap();
+        let mut live = false;
+        unsliced.layers[0].walk(&mut |node| live |= matches!(node.kind, NodeKind::Text(_) | NodeKind::Blend { .. }));
+        assert!(!live, "the unsliced steps are outlined");
+
+        doc.set_symbol_nine_slice("Blend", Some(vectorcraft_doc::SymbolNineSlice::default()));
+        let before = doc.clone();
+        let error = outline_simulated_characters("file.print", &mut doc, 100_000).unwrap_err();
+        assert!(error.to_string().contains("print artwork limit"), "{error}");
+        assert!(doc == before, "the refusal leaves all character flags intact");
+    });
 }

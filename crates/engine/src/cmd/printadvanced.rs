@@ -116,6 +116,37 @@ fn has_overprint_flags(style: &CharStyle) -> bool {
     style.overprint_fill || style.overprint_stroke
 }
 
+/// Hidden and fully transparent subtrees paint nothing, so they need no simulated copy.
+fn paints(node: &Node) -> bool {
+    node.visible && node.opacity > 0.0
+}
+
+/// Can interpolating `keys` give a step a flagged character row with paint? A step takes its
+/// flags from one key and its paint from both, so the flag and the paint may come from different
+/// keys. Symbol references can repaint characters, so keys holding them count as inking.
+fn blend_may_ink(keys: &[Arc<Node>]) -> bool {
+    let (mut fill_flag, mut fill_paint, mut stroke_flag, mut stroke_paint, mut stroke_width, mut references) =
+        (false, false, false, false, false, false);
+    for key in keys {
+        key.walk(&mut |node| match &node.kind {
+            NodeKind::Text(text) => {
+                for run in &text.runs {
+                    references |= run.inline.is_some();
+                    let style = &run.style;
+                    fill_flag |= style.overprint_fill;
+                    fill_paint |= !style.fill.is_none();
+                    stroke_flag |= style.overprint_stroke;
+                    stroke_paint |= !style.stroke.is_none();
+                    stroke_width |= style.stroke_width > 0.0;
+                }
+            }
+            NodeKind::SymbolInstance { .. } => references = true,
+            _ => {}
+        });
+    }
+    references || (fill_flag && fill_paint) || (stroke_flag && stroke_paint && stroke_width)
+}
+
 fn has_simulated_ink(style: &CharStyle, white: &DiscardWhite) -> bool {
     let inks = |flag: bool, paint: &Paint| flag && !paint.is_none() && !white.discards(paint);
     inks(style.overprint_fill, &style.fill) || (style.stroke_width > 0.0 && inks(style.overprint_stroke, &style.stroke))
@@ -216,8 +247,12 @@ impl<'a> CharacterOutlines<'a> {
                 let scan = if scan == CharacterScan::PossibleInk && repaints(node) { CharacterScan::PossibleFlags } else { scan };
                 return self.symbol_reaches_characters(symbol, depth - 1, inline_depth, scan);
             }
-            NodeKind::Blend { children, .. } if scan != CharacterScan::DrawnInk => {
+            NodeKind::Blend { children, .. } => {
                 // Interpolation can produce visible ink even when a key is hidden or has no drawn ink.
+                // At the drawing limit, a step can take a key's flag and a paint mixed from both keys.
+                if scan == CharacterScan::DrawnInk && !blend_may_ink(children) {
+                    return Ok(false);
+                }
                 for child in children {
                     if self.reaches_characters(child, depth - 1, inline_depth, CharacterScan::PossibleFlags)? {
                         return Ok(true);
@@ -227,7 +262,7 @@ impl<'a> CharacterOutlines<'a> {
             _ => {
                 // Symbol and inline roots draw as placed. Ordinary children obey visibility.
                 let skip_clip = node.clips() && clipping_text(node).is_none();
-                for child in node.children().into_iter().flatten().skip(usize::from(skip_clip)).filter(|child| child.visible) {
+                for child in node.children().into_iter().flatten().skip(usize::from(skip_clip)).filter(|child| paints(child)) {
                     if self.reaches_characters(child, depth - 1, inline_depth, scan)? {
                         return Ok(true);
                     }
@@ -307,7 +342,7 @@ impl<'a> CharacterOutlines<'a> {
 
     fn replace(&self, node: &mut Arc<Node>, placed: &mut Document, depth: usize) -> Result<()> {
         cancel::check()?;
-        if depth == 0 || !node.visible {
+        if depth == 0 || !paints(node) {
             return Ok(());
         }
         if matches!(node.kind, NodeKind::Blend { .. }) {
@@ -320,7 +355,8 @@ impl<'a> CharacterOutlines<'a> {
         }
         if let Some(clip) = clipping_text(node)
             && self.reaches_characters(clip, depth - 1, 0, CharacterScan::Ink)?
-            && let Some(mut separated) = effects::try_separate_type_clip(node, |child| self.replace(child, placed, depth - 1))?
+            && let Some(mut separated) =
+                effects::try_separate_type_clip_reserving(node, |nodes| self.charge(nodes), |child| self.replace(child, placed, depth - 1))?
         {
             effects::fresh_ids(placed, &mut separated, &mut Default::default());
             *node = Arc::new(separated);
@@ -346,7 +382,9 @@ impl<'a> CharacterOutlines<'a> {
     }
 
     fn expand_character_blend(&self, node: &Node, depth: usize, inline_depth: u32) -> Result<Option<Node>> {
-        if !self.reaches_characters(node, depth, inline_depth, CharacterScan::PossibleFlags)? {
+        let NodeKind::Blend { children, .. } = &node.kind else { return Ok(None) };
+        // Steps whose flagged rows can never take paint draw no simulated ink.
+        if !blend_may_ink(children) || !self.reaches_characters(node, depth, inline_depth, CharacterScan::PossibleFlags)? {
             return Ok(None);
         }
         let failure = Cell::new(None);
@@ -361,8 +399,11 @@ impl<'a> CharacterOutlines<'a> {
         if let Some(error) = failure.into_inner() {
             return Err(error);
         }
-        // Match the live expansion, including its knockout rule for opaque steps.
-        Ok(Some(live::expanded_group_with_children(node, steps)))
+        // Match the live expansion, including its knockout rule for opaque steps. The group
+        // keeps the Blend's object effects, as the flattener's own expansion does.
+        let mut group = live::expanded_group_with_children(node, steps);
+        group.appearance.effects = node.appearance.effects.clone();
+        Ok(Some(group))
     }
 
     /// Reserve the nodes a placement will copy before transforming or painting the definition.
@@ -434,7 +475,18 @@ impl<'a> CharacterOutlines<'a> {
         };
         if let Some(mut art) = art {
             if let Some(projection) = node.projection() {
-                effects::project_leaves(&mut art, &projection, Some(self.doc));
+                // Linked masks are evaluated and outlined for projection, so charge that art too.
+                let failure = Cell::new(None);
+                let reserve = |nodes| match self.charge(nodes) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        failure.set(Some(error));
+                        false
+                    }
+                };
+                if !effects::project_leaves_reserving(&mut art, &projection, Some(self.doc), &reserve) {
+                    return Err(failure.into_inner().unwrap_or_else(|| self.row_effect_error()));
+                }
             }
             let mut art = super::flatten::carry(node, art);
             art.knockout = Knockout::Off;
@@ -455,6 +507,14 @@ impl<'a> CharacterOutlines<'a> {
         cancel::check()?;
         if inline_depth >= MAX_INLINE_DEPTH {
             return Ok(None);
+        }
+        if depth.remaining == 0 {
+            // Ink the slice groups pushed past the boundary still needs the explicit limit error.
+            self.check_outline_depth(art, depth, inline_depth + 1)?;
+            if depth.slice_levels == 0 {
+                // The source drawing depth already omits this inline, so it needs no copy.
+                return Ok(None);
+            }
         }
         self.charge_copy(art)?;
         let depth = OutlineDepth { clip_groups: None, ..depth };
@@ -480,7 +540,9 @@ impl<'a> CharacterOutlines<'a> {
         let failure = RefCell::new(None);
         let reserve = |nodes| failure.borrow().is_none() && self.charge(nodes).is_ok();
         let outline = |node: &Node, levels, slice_levels, clipping| {
-            if !matches!(node.kind, NodeKind::Text(_)) || failure.borrow().is_some() {
+            // Symbol instances are placed before the warp, as ordinary evaluation places them.
+            let instance = matches!(node.kind, NodeKind::SymbolInstance { .. });
+            if !(instance || matches!(node.kind, NodeKind::Text(_))) || (instance && clipping) || failure.borrow().is_some() {
                 return None;
             }
             let depth = depth.descend(levels, slice_levels);
@@ -516,11 +578,11 @@ impl<'a> CharacterOutlines<'a> {
             self.check_outline_depth(clip, depth, inline_depth)?;
         }
         let mut outline = |child: &mut Arc<Node>| {
-            if child.visible { self.outline(child, depth, inline_depth, rows) } else { Ok(()) }
+            if paints(child) { self.outline(child, depth, inline_depth, rows) } else { Ok(()) }
         };
         if clip.is_some()
             && depth.remaining > 0
-            && let Some(separated) = effects::try_separate_type_clip(node, &mut outline)?
+            && let Some(separated) = effects::try_separate_type_clip_reserving(node, |nodes| self.charge(nodes), &mut outline)?
         {
             *node = Arc::new(separated);
             return Ok(());

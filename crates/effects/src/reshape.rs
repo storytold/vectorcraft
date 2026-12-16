@@ -549,7 +549,20 @@ fn evaluate_row_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
         accepted
     };
     let outline = |node: &Node, level, clipping| outline(node, transfer.level + level, transfer.slice_levels, clipping);
-    let hooks = Hooks { outline_at_depth: Some(DepthOutliner::new(&outline)), symbols: transfer.doc, reserve: Some(&charge), ..Default::default() };
+    // Distort Appearance bakes strokes and geometry effects as ordinary evaluation does. The
+    // envelope charges each baked or separated node before it maps it.
+    let appearance = |node: &Node| charge(0).then(|| crate::bake::bake_appearance(transfer.doc, node)).flatten();
+    let type_appearance = |node: &Node| charge(0).then(|| crate::bake::bake_type_appearance(transfer.doc, node)).flatten();
+    let separate_clip = |node: &Node| charge(0).then(|| separate_type_clip(node)).flatten();
+    let hooks = Hooks {
+        outline_at_depth: Some(DepthOutliner::new(&outline)),
+        appearance: Some(&appearance),
+        type_appearance: Some(&type_appearance),
+        separate_clip: Some(&separate_clip),
+        symbols: transfer.doc,
+        reserve: Some(&charge),
+        ..Default::default()
+    };
     let art = vectorcraft_doc::live::expand_deep_hooks(n, hooks);
     (!refused.get()).then_some(art)
 }
@@ -1336,7 +1349,27 @@ pub fn separate_type_clip(n: &Node) -> Option<Node> {
 /// Separate clipping type as in [`separate_type_clip`]. Visit the painted pieces and original
 /// contents at their source depth before assembling any wrapper groups. When there is no glyph
 /// region, only the frame paint and trailing guides survive.
-pub fn try_separate_type_clip<E>(n: &Node, mut visit: impl FnMut(&mut Arc<Node>) -> Result<(), E>) -> Result<Option<Node>, E> {
+pub fn try_separate_type_clip<E>(n: &Node, visit: impl FnMut(&mut Arc<Node>) -> Result<(), E>) -> Result<Option<Node>, E> {
+    separate_type_clip_with(n, None, visit)
+}
+
+/// [`try_separate_type_clip`] for print artwork, with `reserve` charged for the frame paint, the
+/// glyph clip path and the inner clip group before they are made. A glyph region without contours
+/// reveals nothing, so the original contents are not visited.
+pub fn try_separate_type_clip_reserving<E>(
+    n: &Node,
+    reserve: impl Fn(usize) -> Result<(), E>,
+    visit: impl FnMut(&mut Arc<Node>) -> Result<(), E>,
+) -> Result<Option<Node>, E> {
+    separate_type_clip_with(n, Some(&reserve), visit)
+}
+
+fn separate_type_clip_with<E>(
+    n: &Node,
+    charge: Option<&dyn Fn(usize) -> Result<(), E>>,
+    mut visit: impl FnMut(&mut Arc<Node>) -> Result<(), E>,
+) -> Result<Option<Node>, E> {
+    let reserve = |nodes| charge.map_or(Ok(()), |charge| charge(nodes));
     let Some((first, rest)) = n.children().and_then(|children| children.split_first()) else { return Ok(None) };
     if !n.clips() || !matches!(first.kind, NodeKind::Text(_)) {
         return Ok(None);
@@ -1344,10 +1377,13 @@ pub fn try_separate_type_clip<E>(n: &Node, mut visit: impl FnMut(&mut Arc<Node>)
     let paint = first.clip_paint();
     let mut background = paint.background.map(Arc::new);
     if let Some(frame) = &mut background {
+        reserve(frame.count_with_masks())?;
         visit(frame)?;
     }
     let mut m = n.clone();
-    let Some(clip) = clip_region_path(first) else {
+    reserve(1)?;
+    let empty = |clip: &Node| charge.is_some() && clip.path_data().is_some_and(|path| path.subpaths.is_empty());
+    let Some(clip) = clip_region_path(first).filter(|clip| !empty(clip)) else {
         let guides = &rest[Node::guide_run_start(rest)..];
         if let Some(children) = m.children_mut() {
             *children = background.into_iter().chain(guides.iter().cloned()).collect();
@@ -1372,6 +1408,7 @@ pub fn try_separate_type_clip<E>(n: &Node, mut visit: impl FnMut(&mut Arc<Node>)
         return Ok(Some(m));
     }
     let guides = members.split_off(Node::guide_run_start(&members));
+    reserve(1)?;
     let mut inner = Node::new(n.id, NodeKind::Group { children: members, clip: true });
     knockout_inside(&mut m, &mut inner);
     if let NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } = &mut m.kind {
@@ -1889,36 +1926,56 @@ pub(crate) fn own_effects_art(doc: Option<&Document>, n: &Node) -> Option<Node> 
 /// follow it. The type and live objects in the art of those masks are outlined and evaluated
 /// first, using the symbols of `doc`.
 pub fn project_leaves(art: &mut Node, h: &craft_geom::Homography, doc: Option<&Document>) {
-    project_art(art, h, doc, false);
+    project_art(art, h, doc, false, None);
+}
+
+/// [`project_leaves`] for print artwork: the art that evaluating and outlining linked masks makes
+/// is charged to `reserve`, live art while it is generated. `false` once `reserve` refuses, and
+/// `art` is then incomplete.
+pub fn project_leaves_reserving(art: &mut Node, h: &craft_geom::Homography, doc: Option<&Document>, reserve: &dyn Fn(usize) -> bool) -> bool {
+    let refused = Cell::new(false);
+    let charge = |nodes| {
+        let accepted = !refused.get() && reserve(nodes);
+        refused.set(!accepted);
+        accepted
+    };
+    project_art(art, h, doc, false, Some(&charge));
+    !refused.get()
 }
 
 /// [`project_leaves`], the linked opacity mask of `art` itself included when `own`.
-fn project_art(art: &mut Node, h: &craft_geom::Homography, doc: Option<&Document>, own: bool) {
+fn project_art(art: &mut Node, h: &craft_geom::Homography, doc: Option<&Document>, own: bool, reserve: Option<ReserveArtwork<'_>>) {
     project_paths(art, h);
     each_linked_mask_mut(art, own, 0, &mut |m| {
-        *m = outlined_mask_art(doc, m);
+        if reserve.is_some_and(|charge| !charge(0)) {
+            return;
+        }
+        *m = outlined_mask_art(doc, m, reserve);
         project_paths(m, h);
-        project_image_masks(m, h, doc);
+        project_image_masks(m, h, doc, reserve);
     });
-    project_image_masks(art, h, doc);
+    project_image_masks(art, h, doc, reserve);
 }
 
 /// The art of the linked opacity masks of the images under `art` (`art` itself, and in groups and
 /// layers, as [`project_images`] reaches them) projected through `h` as [`project_leaves`]
 /// projects art, the linked mask of that art's own root included, so that each mask stays on the
 /// object it masks. Unlinked masks stay where they are.
-fn project_image_masks(art: &mut Node, h: &craft_geom::Homography, doc: Option<&Document>) {
+fn project_image_masks(art: &mut Node, h: &craft_geom::Homography, doc: Option<&Document>, reserve: Option<ReserveArtwork<'_>>) {
+    if reserve.is_some_and(|charge| !charge(0)) {
+        return;
+    }
     match &mut art.kind {
         NodeKind::Image(_) => {
             if let Some(m) = art.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| m.linked) {
                 let a = Arc::make_mut(&mut m.art);
-                *a = outlined_mask_art(doc, a);
-                project_art(a, h, doc, true);
+                *a = outlined_mask_art(doc, a, reserve);
+                project_art(a, h, doc, true, reserve);
             }
         }
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
             for c in children.iter_mut() {
-                project_image_masks(Arc::make_mut(c), h, doc);
+                project_image_masks(Arc::make_mut(c), h, doc, reserve);
             }
         }
         _ => {}
@@ -1927,11 +1984,29 @@ fn project_image_masks(art: &mut Node, h: &craft_geom::Homography, doc: Option<&
 
 /// `art`, the art of an opacity mask, with type and live objects in it outlined and evaluated
 /// ([`outlined_members`]), and as art that keeps its look ([`as_art`]) when it is type itself.
-fn outlined_mask_art(doc: Option<&Document>, art: &Node) -> Node {
-    match art.kind {
+/// With `reserve`, live art is charged while it is evaluated and outlined type when it is made.
+fn outlined_mask_art(doc: Option<&Document>, art: &Node, reserve: Option<ReserveArtwork<'_>>) -> Node {
+    let Some(charge) = reserve else {
+        return match art.kind {
+            NodeKind::Text(_) => as_art(doc, art, None).unwrap_or_else(|| art.clone()),
+            _ => outlined_members(doc, art),
+        };
+    };
+    let before = art.count_with_masks();
+    let mut out = match art.kind {
         NodeKind::Text(_) => as_art(doc, art, None).unwrap_or_else(|| art.clone()),
-        _ => outlined_members(doc, art),
+        _ => {
+            // As `evaluated` evaluates it: type outlined and symbol instances left in place.
+            let hooks = Hooks { outline: Some(&outline_text), symbols: doc, reserve: Some(charge), ..Default::default() };
+            let mut out = vectorcraft_doc::live::expand_deep_hooks(art, hooks);
+            outline_nested_text(doc, &mut out, false);
+            out
+        }
+    };
+    if !charge(out.count_with_masks().saturating_sub(before)) {
+        out = art.clone();
     }
+    out
 }
 
 /// The paths of [`project_leaves`] outside the art of masks.
@@ -2071,7 +2146,7 @@ fn reshape_leaves_checked(
     }
     let masked = has_linked_mask(art, false);
     if masked {
-        each_linked_mask_mut(art, false, 0, &mut |m| *m = outlined_mask_art(doc, m));
+        each_linked_mask_mut(art, false, 0, &mut |m| *m = outlined_mask_art(doc, m, None));
     }
     let mut masks_safe = true;
     each_linked_mask(art, false, 0, &mut |_, m| masks_safe &= leaves_safe(m));
