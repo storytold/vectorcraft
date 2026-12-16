@@ -28,7 +28,14 @@ pub fn read_agents(dir: &Path) -> (AgentSettings, bool) {
     let connect_agents = saved.get(CONNECT_AGENTS).and_then(Value::as_bool).unwrap_or(false);
     let mut settings = AgentSettings::default();
     for (key, value) in saved {
-        let Ok(Value::Object(mut one)) = serde_json::to_value(&settings) else { continue };
+        let mut one = match serde_json::to_value(&settings) {
+            Ok(Value::Object(one)) => one,
+            Ok(_) => continue,
+            Err(e) => {
+                log::warn!("agent settings: couldn't read the current values while merging {key}: {e}");
+                continue;
+            }
+        };
         if one.contains_key(&key) {
             one.insert(key, value);
             if let Ok(next) = serde_json::from_value(Value::Object(one)) {
