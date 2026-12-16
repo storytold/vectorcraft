@@ -48,6 +48,8 @@ pub struct ViewInfo {
     pub smart_guides: bool,
     /// View → Show Guides: the ruler guides show (and, unlocked, can be picked).
     pub guides: bool,
+    /// View → Hide Template.
+    pub hide_templates: bool,
     pub snap_to_grid: bool,
     /// View → Pixel Preview: while it is on, the tools use no Smart Guides.
     pub pixel_preview: bool,
@@ -85,6 +87,7 @@ impl Default for ViewInfo {
             outline: false,
             smart_guides: true,
             guides: true,
+            hide_templates: false,
             snap_to_grid: false,
             pixel_preview: false,
             show_bbox: true,
@@ -679,6 +682,7 @@ impl Session {
             smart_guides,
             guides: view.guides && !self.menu.guides_locked,
             guides_visible: view.guides,
+            hide_templates: view.hide_templates,
             snap_to_grid: view.snap_to_grid,
             show_bbox: view.show_bbox,
             // Snap to Grid and Snap to Pixel are exclusive, as in Illustrator; left both on, the grid
@@ -2210,6 +2214,7 @@ impl Session {
                             let isolation = it.isolation;
                             let isolation_changes = it.isolation_changes;
                             it.preview = Some((cmd, p));
+                            it.preview_warn_on_snap = false;
                             it.preview_queued = true;
                             it.preview_commands.clear();
                             crate::deselect_hidden(&menu, &st.doc, &mut st.selection);
@@ -2363,6 +2368,7 @@ impl Session {
                 it.plane_placed,
                 it.preview_commands.clone(),
                 it.preview_queued,
+                it.preview_warn_on_snap,
             );
             (st.doc.clone(), st.selection.clone(), st.isolation, st.revision, self.pending_paint.clone(), interaction_fields)
         };
@@ -2393,6 +2399,7 @@ impl Session {
                 it.plane_placed = interaction_fields.3;
                 it.preview_commands = interaction_fields.4;
                 it.preview_queued = interaction_fields.5;
+                it.preview_warn_on_snap = interaction_fields.6;
             }
         }
         self.pending_paint = paint;

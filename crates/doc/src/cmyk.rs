@@ -633,6 +633,36 @@ pub fn icc_color_space(icc: &[u8]) -> Option<[u8; 4]> {
     icc.get(16..20)?.try_into().ok()
 }
 
+/// The most bytes an ICC profile carried by an image is written or read with (16 MiB).
+pub const MAX_ICC: usize = 16 << 20;
+
+/// Is `icc` a profile an image of color space `space` (`GRAY`, `RGB ` or `CMYK`) can be tagged
+/// with: at most [`MAX_ICC`] bytes, the size its header declares, the `acsp` signature, an input,
+/// display, output or color space profile of `space` colors, and a tag table whose tags lie
+/// within it?
+pub fn valid_icc(icc: &[u8], space: [u8; 4]) -> bool {
+    let be = |at: usize| icc.get(at..at + 4).and_then(|b| b.try_into().ok()).map(u32::from_be_bytes);
+    let fits = |at: u32, len: u32| u64::from(at) + u64::from(len) <= icc.len() as u64;
+    if icc.len() > MAX_ICC || be(0).and_then(|n| usize::try_from(n).ok()) != Some(icc.len()) {
+        return false;
+    }
+    let class = icc.get(12..16);
+    if icc.get(36..40) != Some(b"acsp".as_slice())
+        || icc.get(16..20) != Some(space.as_slice())
+        || ![b"scnr", b"mntr", b"prtr", b"spac"].iter().any(|c| class == Some(c.as_slice()))
+    {
+        return false;
+    }
+    let Some(count) = be(128) else { return false };
+    if !fits(132, count.saturating_mul(12)) {
+        return false;
+    }
+    (0..count as usize).all(|i| {
+        let at = 132 + i * 12;
+        matches!((be(at + 4), be(at + 8)), (Some(offset), Some(len)) if fits(offset, len))
+    })
+}
+
 /// The most bytes of an ICC profile a TIFF's tag 34675 is read with (16 MiB).
 const MAX_TIFF_ICC: u64 = 16 << 20;
 
@@ -784,6 +814,13 @@ pub fn tiff_icc_profile(bytes: &[u8]) -> Option<Vec<u8>> {
     tiff_icc(&mut d)
 }
 
+/// Whether the first TIFF image declares an ICC profile tag, even if its value cannot be read.
+pub fn tiff_has_icc_tag(bytes: &[u8]) -> bool {
+    let tag = if bytes.starts_with(b"II") { 34675u16.to_le_bytes() } else { 34675u16.to_be_bytes() };
+    // The decoder drops entries with an unknown field type. Read the tag IDs directly.
+    first_tiff_entries(bytes).is_some_and(|(_, entries)| entries.iter().any(|entry| entry[..2] == tag))
+}
+
 /// The byte length of a supported ICC tag, without reading its payload.
 fn tiff_icc_len(d: &mut tiff::decoder::Decoder<Cursor<&[u8]>>) -> Option<u64> {
     use tiff::tags::{Tag, Type};
@@ -810,23 +847,33 @@ pub fn tiff_icc_profile_stored_len(bytes: &[u8]) -> Option<u64> {
     (u64::try_from(at).ok()?.checked_add(len)? <= bytes.len() as u64).then_some(len)
 }
 
+/// The offset and raw entries of the first directory in a classic TIFF.
+fn first_tiff_entries(bytes: &[u8]) -> Option<(usize, &[[u8; 12]])> {
+    if !is_tiff(bytes) {
+        return None;
+    }
+    let le = bytes.starts_with(b"II");
+    let offset = bytes.get(4..8)?.try_into().ok()?;
+    let ifd = usize::try_from(if le { u32::from_le_bytes(offset) } else { u32::from_be_bytes(offset) }).ok()?;
+    if ifd < 8 {
+        return None;
+    }
+    let first = ifd.checked_add(2)?;
+    let count = bytes.get(ifd..first)?.try_into().ok()?;
+    let count = usize::from(if le { u16::from_le_bytes(count) } else { u16::from_be_bytes(count) });
+    let end = first.checked_add(count * 12)?;
+    Some((first, bytes.get(first..end)?.as_chunks::<12>().0))
+}
+
 /// The last entry of `tag` in the first directory of TIFF `bytes` whose field type the decoder
 /// knows, which is the entry the decoder keeps: its field type, its number of values, and where
 /// its values are (in the entry when they fit in its last four bytes, otherwise where those bytes
 /// point). `None` without one, and for bytes that aren't a TIFF (a BigTIFF included).
 fn last_entry(bytes: &[u8], tag: u16) -> Option<(u16, u64, usize)> {
-    let le = bytes.starts_with(b"II*\0");
-    if !le && !bytes.starts_with(b"MM\0*") {
-        return None;
-    }
-    let u16_at = |at: usize| -> Option<u16> {
-        let b: [u8; 2] = bytes.get(at..at.checked_add(2)?)?.try_into().ok()?;
-        Some(if le { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) })
-    };
-    let u32_at = |at: usize| -> Option<u32> {
-        let b: [u8; 4] = bytes.get(at..at.checked_add(4)?)?.try_into().ok()?;
-        Some(if le { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) })
-    };
+    let (first, entries) = first_tiff_entries(bytes)?;
+    let le = bytes.starts_with(b"II");
+    let read_u16 = |b| if le { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) };
+    let read_u32 = |b| if le { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) };
     // The bytes one value of each field type takes; 0 for types the decoder doesn't know.
     let width_of = |ty: u16| -> u64 {
         match ty {
@@ -837,20 +884,18 @@ fn last_entry(bytes: &[u8], tag: u16) -> Option<(u16, u64, usize)> {
             _ => 0,
         }
     };
-    let ifd = usize::try_from(u32_at(4)?).ok()?;
-    let mut found = None;
-    for i in 0..usize::from(u16_at(ifd)?) {
-        let e = ifd.checked_add(2)?.checked_add(i.checked_mul(12)?)?;
-        let (Some(t), Some(ty), Some(count)) = (u16_at(e), u16_at(e.checked_add(2)?), u32_at(e.checked_add(4)?)) else { break };
+    for (i, entry) in entries.iter().enumerate().rev() {
+        let [t0, t1, ty0, ty1, c0, c1, c2, c3, v0, v1, v2, v3] = *entry;
+        let t = read_u16([t0, t1]);
+        let ty = read_u16([ty0, ty1]);
         if t != tag || width_of(ty) == 0 {
             continue;
         }
-        let count = u64::from(count);
-        let value = e.checked_add(8)?;
-        let at = if width_of(ty).checked_mul(count).is_some_and(|n| n <= 4) { value } else { usize::try_from(u32_at(value)?).ok()? };
-        found = Some((ty, count, at));
+        let count = u64::from(read_u32([c0, c1, c2, c3]));
+        let at = if width_of(ty) * count <= 4 { first + i * 12 + 8 } else { usize::try_from(read_u32([v0, v1, v2, v3])).ok()? };
+        return Some((ty, count, at));
     }
-    found
+    None
 }
 
 /// The ICC profile of a JPEG, put together from all its numbered `ICC_PROFILE` APP2 segments;
@@ -2331,13 +2376,16 @@ mod tests {
             (278, 4, vec![1]),
             (279, 4, vec![1]),
         ];
-        assert!(tiff_icc_profile_len(&tiff_file(big, &base, &[90])).is_none());
-        for (ty, payload) in [(1, vec![10, 20, 30]), (7, vec![10, 20, 30]), (3, vec![10, 20, 30]), (7, vec![])] {
+        let untagged = tiff_file(big, &base, &[90]);
+        assert!(tiff_icc_profile_len(&untagged).is_none());
+        assert!(!tiff_has_icc_tag(&untagged));
+        for (ty, payload) in [(1, vec![10, 20, 30]), (7, vec![10, 20, 30]), (3, vec![10, 20, 30]), (7, vec![]), (u16::MAX, vec![10])] {
             let mut entries = base.clone();
             entries.push((34675, ty, payload.clone()));
             let bytes = tiff_file(big, &entries, &[90]);
             let supported = matches!(ty, 1 | 7) && !payload.is_empty();
             let len = tiff_icc_profile_len(&bytes);
+            assert!(tiff_has_icc_tag(&bytes), "field type {ty}");
             assert_eq!(len.is_some(), supported);
             if supported {
                 assert_eq!(len, Some(payload.len() as u64));
@@ -2364,6 +2412,18 @@ mod tests {
         // The profile reader continues to reject BigTIFF headers.
         assert!(tiff_icc_profile_len(&tiff_file(true, &entries, &[90])).is_none());
         assert!(tiff_icc_profile_len(b"not an image").is_none());
+    }
+
+    #[test]
+    fn tiff_icc_presence_only_reads_the_first_directory() {
+        let mut header = b"MM\0*\0\0\0\x08\0\0\0\0\0\x0e".to_vec();
+        // An empty IFD0 points to IFD1, which has an ICC tag with an unknown field type.
+        let second = b"\0\x01\x87\x73\xff\xff\0\0\0\x01\0\0\0\0\0\0\0\0";
+        header.extend_from_slice(second);
+        assert!(!tiff_has_icc_tag(&header));
+        header[7] = 14; // Make the ICC declaration part of IFD0.
+        assert!(tiff_has_icc_tag(&header));
+        assert!(!tiff_has_icc_tag(&header[..header.len() - 5]), "truncated entry");
     }
 
     /// A JPEG of four components whose progressive frame header declares `w` × `h` pixels, with a

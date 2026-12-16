@@ -9,6 +9,8 @@ thread_local! {
 /// One undo step.
 #[derive(Debug)]
 pub struct HistoryEntry {
+    /// Whether this redo step reapplies an edit from the open undo group.
+    pub(crate) group_redo: bool,
     pub label: String,
     /// Forward identity edits committed by this step, shared by Undo and Redo.
     pub(crate) swatch_edits: Vec<crate::swatch_state::SwatchEdit>,
@@ -59,6 +61,7 @@ impl Clone for HistoryEntry {
         #[cfg(test)]
         ENTRY_CLONES.with(|n| n.set(n.get() + 1));
         HistoryEntry {
+            group_redo: self.group_redo,
             label: self.label.clone(),
             swatch_edits: self.swatch_edits.clone(),
             svg_source_targets: self.svg_source_targets.clone(),
@@ -129,6 +132,7 @@ impl HistoryEntry {
             named: None,
             effect: None,
             serial: next_serial(),
+            group_redo: false,
             color_mode_paints: None,
             metadata_bytes: 0,
             unrecorded: Arc::new(crate::cmd::Unrecorded::of(next)),
@@ -182,6 +186,7 @@ impl HistoryEntry {
             named: None,
             effect: None,
             serial: next_serial(),
+            group_redo: false,
             color_mode_paints: None,
             metadata_bytes: 0,
             unrecorded: Arc::new(crate::cmd::Unrecorded::of(now)),
@@ -449,10 +454,15 @@ impl History {
         mark
     }
 
-    /// Removes the redo steps, as a new step does. While held ([`History::mark`]) the first call
-    /// keeps them for [`History::put_back`].
-    pub(crate) fn clear_redo(&mut self) {
-        if self.held && self.set_aside.is_none() {
+    /// Clears the redo steps, saving them for a cancelable group when given. A held checkpoint
+    /// ([`History::mark`]) also keeps its first cleared stack for [`History::put_back`].
+    pub(crate) fn clear_redo(&mut self, group_redo: Option<&mut Vec<HistoryEntry>>) {
+        if let Some(group_redo) = group_redo {
+            *group_redo = std::mem::take(&mut self.redo);
+            if self.held && self.set_aside.is_none() {
+                self.set_aside = Some(group_redo.clone());
+            }
+        } else if self.held && self.set_aside.is_none() {
             self.set_aside = Some(std::mem::take(&mut self.redo));
         } else {
             self.redo.clear();

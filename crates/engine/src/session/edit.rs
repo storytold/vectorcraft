@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use craft_geom::Affine;
 
@@ -10,7 +10,7 @@ use super::{
     Arc, Document, EngineError, Interaction, LastTransform, NamedStep, NodeKind, Result, Selection, Session, TOO_DEEP, Value, cmd, deselect_hidden,
     doc_sane, objects_in_range,
 };
-use crate::doc_state::{kept_from, objects_only};
+use crate::doc_state::{DocState, kept_from, objects_only};
 use vectorcraft_doc::{Node, NodeId};
 
 pub(crate) enum EditValidation<'a> {
@@ -25,20 +25,12 @@ pub(crate) enum EditValidation<'a> {
     },
 }
 
-fn refresh_edit_geometry(before: &Document, doc: &mut Document) {
-    cmd::refresh_positional_masks(before, doc);
-    cmd::refresh_pixel_aligned(before, doc);
-    // Color masks of images whose own pixels the edit replaced are made for the new ones.
-    cmd::refresh_color_masks(Some(before), doc);
-    let placed = cmd::objects_on_path::refresh(before, doc);
-    // Pixel-aligned members that placing moved go back on the pixel grid.
-    cmd::keep_aligned_in(doc, &placed);
-}
-
 #[cfg(test)]
 thread_local! {
     /// How many times [`Session::preview`] ran on this thread.
     static PREVIEWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many resize trials ran the derived geometry passes on this thread.
+    static SNAP_CANDIDATE_REFRESHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// How many times [`Session::preview`] has run on this thread.
@@ -47,22 +39,92 @@ pub(crate) fn previews_run() -> usize {
     PREVIEWS.get()
 }
 
-fn refresh_shaper_and_dimensions(before: &Document, doc: &mut Document) -> Result<(bool, bool)> {
+#[cfg(test)]
+pub(crate) fn snap_candidate_refreshes() -> usize {
+    SNAP_CANDIDATE_REFRESHES.get()
+}
+
+/// Rebuild derived geometry and put changed path attachments back at their stops.
+fn refresh_rebuilt_art(before: &Document, doc: &mut Document) -> Result<(bool, bool)> {
     let shaper_changed = cmd::shaper::refresh(before, doc)?;
     // A dimension on a generated face measures the geometry from this edit.
     let dimension_changed = cmd::dimension::refresh(before, doc)?;
-    Ok((shaper_changed, dimension_changed))
+    if shaper_changed {
+        cmd::refresh_positional_masks(before, doc);
+    }
+    let rebuilt = shaper_changed || dimension_changed;
+    let snapped = if rebuilt {
+        let placed = cmd::objects_on_path::refresh(before, doc);
+        cmd::keep_aligned_in(doc, &placed)
+    } else {
+        false
+    };
+    Ok((rebuilt, snapped))
 }
 
-fn refresh_connectors_after_art(doc: &mut Arc<Document>, selection: &mut Selection) -> Result<()> {
-    let Some(mut before_route) = cmd::connector::refresh(doc, None, selection, None) else { return Ok(()) };
+/// Refresh art attached to paths and ports after the initial pixel-alignment pass.
+fn refresh_path_attachments(
+    before: &Document,
+    before_sel: &Selection,
+    doc: &mut Arc<Document>,
+    selection: &mut Selection,
+    bound_art: Option<&mut Vec<NodeId>>,
+) -> bool {
+    let current = Arc::make_mut(doc);
+    let placed = cmd::objects_on_path::refresh(before, current);
+    let mut snapped = cmd::keep_aligned_in(current, &placed);
+    if let Some(before_route) = cmd::connector::refresh(doc, Some((before, before_sel)), selection, bound_art) {
+        let current = Arc::make_mut(doc);
+        let placed = cmd::objects_on_path::refresh(&before_route, current);
+        snapped |= cmd::keep_aligned_in(current, &placed);
+    }
+    snapped
+}
+
+/// Refresh a resize trial's snapped and derived geometry if it reached a required Global Edit partner.
+pub(crate) fn finish_snap_candidate(
+    st: &DocState,
+    doc: &mut Arc<Document>,
+    selection: &mut Selection,
+    required_partners: Option<&HashSet<NodeId>>,
+) -> Result<bool> {
+    let before = &st.doc;
+    let before_sel = &st.selection;
+    let current = Arc::make_mut(doc);
+    let spread = st
+        .global_edit
+        .as_ref()
+        .map(|ge| cmd::globaledit::propagate(before, current, ge, [&before_sel.objects, &selection.objects], MeshEffect::None, &|_, _| Ok(())))
+        .transpose()?
+        .unwrap_or_default();
+    if required_partners.is_some_and(|partners| !spread.edited.iter().any(|id| partners.contains(id))) {
+        return Ok(false);
+    }
+    #[cfg(test)]
+    SNAP_CANDIDATE_REFRESHES.set(SNAP_CANDIDATE_REFRESHES.get() + 1);
+    cmd::refresh_positional_masks(before, current);
+    cmd::refresh_pixel_aligned(before, current);
+    let mut bound_art = Vec::new();
+    refresh_path_attachments(before, before_sel, doc, selection, Some(&mut bound_art));
+    let bound_art = bound_art.into_iter().map(|id| (id, bound_node(doc, id))).collect::<Vec<_>>();
+    let (rebuilt, _) = refresh_rebuilt_art(before, Arc::make_mut(doc))?;
+    if rebuilt && bound_art_changed(doc, &bound_art) {
+        refresh_connectors_after_art(doc, selection)?;
+    }
+    cmd::symboledit::sync(before, Arc::make_mut(doc))?;
+    Ok(true)
+}
+
+fn refresh_connectors_after_art(doc: &mut Arc<Document>, selection: &mut Selection) -> Result<bool> {
+    let Some(mut before_route) = cmd::connector::refresh(doc, None, selection, None) else { return Ok(false) };
     let first_route = before_route.clone();
     let mut remaining = None;
+    let mut snapped = false;
     loop {
         let current = Arc::make_mut(doc);
         let shaper_changed = cmd::shaper::refresh(&before_route, current)?;
         let placed = cmd::objects_on_path::refresh(&before_route, current);
-        cmd::keep_aligned_in(current, &placed);
+        snapped |= cmd::keep_aligned_in(current, &placed);
         let dim_changed = cmd::dimension::refresh(&before_route, current)?;
         if !shaper_changed && !dim_changed && placed.is_empty() {
             break;
@@ -89,7 +151,7 @@ fn refresh_connectors_after_art(doc: &mut Arc<Document>, selection: &mut Selecti
     if !current.text_threads.is_empty() {
         cmd::threads::reflow(&first_route, current);
     }
-    Ok(())
+    Ok(snapped)
 }
 
 fn bound_art_changed(doc: &Document, before: &[(NodeId, Option<Arc<Node>>)]) -> bool {
@@ -113,35 +175,32 @@ fn refresh_after_edit(
     doc: &mut Arc<Document>,
     selection: &mut Selection,
     inline_resolved: Option<&cmd::inline::Resolved>,
-) -> Result<Option<cmd::inline::Resolved>> {
-    refresh_edit_geometry(before, Arc::make_mut(doc));
+) -> Result<(Option<cmd::inline::Resolved>, bool)> {
+    let current = Arc::make_mut(doc);
+    cmd::refresh_positional_masks(before, current);
+    // Pixel-aligned objects the edit changed go back on the pixel grid.
+    let mut snapped = cmd::refresh_pixel_aligned(before, current);
+    // Color masks of images whose own pixels the edit replaced are made for the new ones.
+    cmd::refresh_color_masks(Some(before), current);
+    // Objects attached to a path follow it, and dimensions follow the art they measure.
     let mut bound_art = vec![];
-    if let Some(before_route) = cmd::connector::refresh(doc, Some((before, before_sel)), selection, Some(&mut bound_art)) {
-        let doc = Arc::make_mut(doc);
-        let placed = cmd::objects_on_path::refresh(&before_route, doc);
-        cmd::keep_aligned_in(doc, &placed);
-    }
+    snapped |= refresh_path_attachments(before, before_sel, doc, selection, Some(&mut bound_art));
     let bound_art = bound_art.into_iter().map(|id| (id, bound_node(doc, id))).collect::<Vec<_>>();
-    let (shaper_changed, dim_changed) = refresh_shaper_and_dimensions(before, Arc::make_mut(doc))?;
-    if shaper_changed {
-        cmd::refresh_positional_masks(before, Arc::make_mut(doc));
-    }
-    // Attached Shaper groups whose art was rebuilt go back on their path.
-    if shaper_changed || dim_changed {
-        let doc = Arc::make_mut(doc);
-        let placed = cmd::objects_on_path::refresh(before, doc);
-        cmd::keep_aligned_in(doc, &placed);
-    }
+    let (rebuilt, rebuilt_snap) = refresh_rebuilt_art(before, Arc::make_mut(doc))?;
+    snapped |= rebuilt_snap;
     // Symbol editing: the symbol follows its art on the editing layer, before
     // inline graphics follow their symbols.
     let mut symbol_synced = if doc.symbol_edit.is_some() {
         // Store internal routes before instance bounds and inline graphics follow the symbol.
-        let refreshed =
-            if (shaper_changed || dim_changed) && bound_art_changed(doc, &bound_art) { refresh_connectors_after_art(doc, selection) } else { Ok(()) };
-        refreshed.and_then(|()| cmd::symboledit::sync(before, Arc::make_mut(doc)))
+        let refreshed = if rebuilt && bound_art_changed(doc, &bound_art) { refresh_connectors_after_art(doc, selection) } else { Ok(false) };
+        refreshed.and_then(|routed_snap| {
+            snapped |= routed_snap;
+            cmd::symboledit::sync(before, Arc::make_mut(doc))
+        })
     } else {
-        Ok(())
+        Ok(false)
     };
+    snapped |= symbol_synced.as_ref().copied().unwrap_or(false);
     // Inline graphics in text follow their symbols.
     let measured = cmd::inline::refresh(inline_resolved, before, Arc::make_mut(doc));
     let mut resolved = measured.map(|m| (doc.clone(), m));
@@ -173,6 +232,7 @@ fn refresh_after_edit(
         let art = |d: &Document| d.symbol_edit.as_ref().and_then(|e| d.symbols.iter().find(|x| x.name == e.symbol)).map(|x| x.art.clone());
         let old = art(doc);
         symbol_synced = cmd::symboledit::sync(synced, Arc::make_mut(doc));
+        snapped |= symbol_synced.as_ref().copied().unwrap_or(false);
         let new = art(doc);
         if symbol_synced.is_ok() && !matches!((&old, &new), (Some(a), Some(b)) if Arc::ptr_eq(a, b)) {
             let resynced = doc.clone();
@@ -185,13 +245,13 @@ fn refresh_after_edit(
             }
         }
     }
-    let synced_art = symbol_synced.and_then(|()| {
+    let synced_art = symbol_synced.and_then(|_| {
         // Final symbol art, Shaper fills and Dimension lines can move ports.
-        if doc.symbol_edit.is_some() || ((shaper_changed || dim_changed) && bound_art_changed(doc, &bound_art)) {
+        if doc.symbol_edit.is_some() || (rebuilt && bound_art_changed(doc, &bound_art)) {
             let before_route = doc.clone();
-            refresh_connectors_after_art(doc, selection)?;
+            snapped |= refresh_connectors_after_art(doc, selection)?;
             if doc.symbol_edit.is_some() {
-                cmd::symboledit::sync(&before_route, Arc::make_mut(doc))?;
+                snapped |= cmd::symboledit::sync(&before_route, Arc::make_mut(doc))?;
             }
             if doc.mask_edit.is_some() {
                 cmd::maskedit::sync(Arc::make_mut(doc));
@@ -208,7 +268,7 @@ fn refresh_after_edit(
         Arc::make_mut(doc).prune_variable_bindings();
     }
     synced_art?;
-    Ok(resolved)
+    Ok((resolved, snapped))
 }
 
 impl Session {
@@ -284,7 +344,7 @@ impl Session {
         to: &str,
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
     ) -> Result<T> {
-        self.revealing(|s| s.edit_unwatched(label, Some((from, to)), None, MeshEffect::None, f, |_| Ok(()))).map(|(value, _)| value)
+        self.revealing(|s| s.edit_unwatched(label, Some((from, to)), None, MeshEffect::None, f, |_| Ok(()))).map(|(value, _, _)| value)
     }
 
     /// Run `f` on a mutable copy of the active document. Outside an interaction this records one
@@ -300,7 +360,17 @@ impl Session {
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
         validate: impl Fn(EditValidation<'_>) -> Result<()>,
     ) -> Result<T> {
-        self.revealing(|s| s.edit_unwatched(label, None, None, MeshEffect::None, f, validate)).map(|(value, _)| value)
+        self.revealing(|s| s.edit_unwatched(label, None, None, MeshEffect::None, f, validate)).map(|(value, _, _)| value)
+    }
+
+    /// Also report whether the passes after `f` ran snapped geometry or rounded a painted stroke.
+    pub(crate) fn edit_reporting_snap<T>(
+        &mut self,
+        label: &str,
+        effect: MeshEffect<'_>,
+        f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
+    ) -> Result<(T, bool)> {
+        self.revealing(|s| s.edit_unwatched(label, None, None, effect, f, |_| Ok(()))).map(|(value, _, snapped)| (value, snapped))
     }
 
     /// Create meshes and use the same conversion settings for Global Edit peers.
@@ -312,6 +382,7 @@ impl Session {
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
     ) -> Result<(T, Propagation)> {
         self.revealing(|s| s.edit_unwatched(label, None, None, MeshEffect::Create { settings, requested }, f, |_| Ok(())))
+            .map(|(value, spread, _)| (value, spread))
     }
 
     /// Run an edit that expands a mesh or transforms the entire mesh or its expanded pieces.
@@ -321,7 +392,7 @@ impl Session {
         effect: MeshEffect<'_>,
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
     ) -> Result<T> {
-        self.revealing(|s| s.edit_unwatched(label, None, None, effect, f, |_| Ok(()))).map(|(value, _)| value)
+        self.edit_reporting_snap(label, effect, f).map(|(value, _)| value)
     }
 
     /// Record each whole object's affine transform, or identity to keep it in place.
@@ -359,7 +430,7 @@ impl Session {
         check_ids: &[NodeId],
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
     ) -> Result<T> {
-        self.revealing(|s| s.edit_unwatched(label, None, Some(check_ids), MeshEffect::None, f, |_| Ok(()))).map(|(value, _)| value)
+        self.revealing(|s| s.edit_unwatched(label, None, Some(check_ids), MeshEffect::None, f, |_| Ok(()))).map(|(value, _, _)| value)
     }
 
     fn edit_unwatched<T>(
@@ -370,7 +441,7 @@ impl Session {
         mesh_effect: MeshEffect<'_>,
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
         validate: impl Fn(EditValidation<'_>) -> Result<()>,
-    ) -> Result<(T, Propagation)> {
+    ) -> Result<(T, Propagation, bool)> {
         if self.script_running() {
             return Err(EngineError::Busy);
         }
@@ -393,6 +464,7 @@ impl Session {
         let before_sel = st.selection.clone();
         // The Global Edit members the edit reached besides the selection.
         let mut spread = Propagation::default();
+        let mut snapped = false;
         let edited = f(Arc::make_mut(&mut st.doc), &mut st.selection);
         let result = edited.and_then(|v| {
             let doc = Arc::make_mut(&mut st.doc);
@@ -404,7 +476,8 @@ impl Session {
                     validate(EditValidation::GlobalEditOutline { peer, replacement })
                 })?;
             }
-            let resolved = refresh_after_edit(&before, &before_sel, &mut st.doc, &mut st.selection, st.inline_resolved.as_ref())?;
+            let (resolved, refreshed_snap) = refresh_after_edit(&before, &before_sel, &mut st.doc, &mut st.selection, st.inline_resolved.as_ref())?;
+            snapped = refreshed_snap;
             if st.doc.too_deep(Some(&before)) {
                 // Deeper trees overflow the stack of what walks them.
                 return Err(EngineError::Other(TOO_DEEP.into()));
@@ -485,7 +558,7 @@ impl Session {
         if r.is_ok() && self.depth == 0 && !self.in_tool_actions {
             self.trim_histories();
         }
-        r.map(|value| (value, spread))
+        r.map(|value| (value, spread, snapped))
     }
 
     /// [`Session::edit`] with the step named `template`, its `{name}` placeholder filled with `name`
@@ -966,6 +1039,7 @@ impl Session {
             }
             if !field {
                 it.preview = None;
+                it.preview_warn_on_snap = false;
                 it.preview_commands.clear();
             }
         } else {
@@ -978,6 +1052,7 @@ impl Session {
         // The objects the drag's preview names leave out those the command removed, hid or locked.
         if it.preview.as_mut().is_some_and(|(_, p)| !drag_targets(p, &began, &st.doc)) {
             it.preview = None;
+            it.preview_warn_on_snap = false;
             it.preview_commands.clear();
         }
         it.copies = None;
@@ -985,6 +1060,7 @@ impl Session {
         // With Real-time Drawing off a queued preview waits for the commit, as it did before the command. A field's
         // preview is applied again even when it left the document unchanged, since the command can change what it sets.
         let again = it.preview.clone().filter(|_| active && (previewed || (field && !it.preview_queued)));
+        let warn_on_snap = it.preview_warn_on_snap;
         // Without a preview to apply, the drag's own selection is on show, as a preview would leave
         // it before it acts.
         if again.is_none() && st.selection != *it.selection {
@@ -1002,7 +1078,7 @@ impl Session {
         self.clear_deferred_overlay_cache();
         if let Some((cmd, p)) = again {
             let count = self.preview_count;
-            self.preview_again(&cmd, &p);
+            self.preview_again(&cmd, &p, warn_on_snap);
             // The field's gesture still holds the interaction's latest preview.
             if field {
                 self.preview_count = count;
@@ -1012,7 +1088,7 @@ impl Session {
 
     /// Runs the preview `cmd` again on the document a command from outside the interaction left, and keeps its warning
     /// or error for that command's result.
-    fn preview_again(&mut self, cmd: &str, p: &Value) {
+    fn preview_again(&mut self, cmd: &str, p: &Value, warn_on_snap: bool) {
         let mut draft;
         let p = if cmd == "document.editSvgSource" && p.get("source").is_some() && p.get("recorded").is_some() {
             draft = p.clone();
@@ -1023,7 +1099,7 @@ impl Session {
         } else {
             p
         };
-        match self.preview(cmd, p) {
+        match self.preview_with_snap_warning(cmd, p, warn_on_snap) {
             Ok(v) => {
                 if let Some(w) = v.get("warning").and_then(Value::as_str) {
                     self.note_settled_warning(w);
@@ -1095,6 +1171,7 @@ impl Session {
             appearance_rows_changed: false,
             revision: st.revision,
             preview: None,
+            preview_warn_on_snap: false,
             preview_queued: false,
             preview_commands: Vec::new(),
             tool: false,
@@ -1136,6 +1213,10 @@ impl Session {
 
     /// Re-apply `cmd` on top of the interaction snapshot (replacing the previous preview).
     pub fn preview(&mut self, cmd: &str, params: &Value) -> Result<Value> {
+        self.preview_with_snap_warning(cmd, params, false)
+    }
+
+    fn preview_with_snap_warning(&mut self, cmd: &str, params: &Value, stored_snap_warning: bool) -> Result<Value> {
         self.preview_count += 1;
         #[cfg(test)]
         PREVIEWS.set(PREVIEWS.get() + 1);
@@ -1232,16 +1313,30 @@ impl Session {
         // The previous preview's Assign Profile is undone with it.
         self.sync_front_profiles();
         cmd::compositefonts::sync(self);
-        let rw = cmd::distortcmds::perspective_rewrite(self, cmd, params).or_else(|| cmd::bounds_rewrite(self, cmd, params));
-        let (cmd, params) = rw.as_ref().map_or((cmd, params), |(c, p)| (c.as_str(), p));
+        let (rw, rewrite_error) = if let Some((c, p)) = cmd::distortcmds::perspective_rewrite(self, cmd, params) {
+            (Some((c, p, false)), None)
+        } else {
+            match cmd::bounds_rewrite(self, cmd, params) {
+                Ok(rw) => (rw, None),
+                Err(error) => (None, Some(error)),
+            }
+        };
+        let (cmd, params, warn_on_snap) = rw.as_ref().map_or((cmd, params, stored_snap_warning), |(c, p, warn)| (c.as_str(), p, *warn));
         // A selected object's converted appearance must not replace the current paints while
         // this tentative color-mode preview is still cancellable.
         let color_mode_paint = matches!(cmd, "file.documentColorMode" | "object.convertDocumentColorMode").then(|| self.paint.clone());
         let outer = std::mem::replace(&mut self.previewing, true);
-        let r = self.execute(cmd, params);
+        let rewrite_failed = rewrite_error.is_some();
+        let r = if let Some(error) = rewrite_error {
+            Err(error)
+        } else if warn_on_snap {
+            self.execute_with(cmd, params, |s, _, p| cmd::transform_with_snap_warning(s, p, true))
+        } else {
+            self.execute(cmd, params)
+        };
         self.previewing = outer;
         // A step inside a batch that changed only the defaults counts as well.
-        let ran_defaults_only = self.defaults_only_ran.is_some();
+        let ran_defaults_only = !rewrite_failed && self.defaults_only_ran.is_some();
         if let Some(paint) = color_mode_paint {
             self.paint = paint;
         }
@@ -1281,6 +1376,7 @@ impl Session {
             // A failed preview leaves the document at the snapshot, so nothing is left to commit
             // (not even an earlier successful preview, which the reset above already undid).
             it.preview = r.is_ok().then(|| (cmd.to_string(), params));
+            it.preview_warn_on_snap = r.is_ok() && warn_on_snap;
             it.preview_queued = false;
             it.preview_commands.clear();
             if r.is_err() {

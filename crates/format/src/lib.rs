@@ -928,6 +928,66 @@ pub fn preview_checked(bytes: &[u8]) -> Result<Option<Vec<u8>>, FormatError> {
     preview_checked_within(bytes, ReadCaps::default())
 }
 
+/// Read the preview from a plain or gzip stream within the given decoded byte limits.
+/// The stream is consumed only through the JSON and, for a blob-backed preview, through that
+/// entry. Callers can also cap the input stream to bound bytes read from disk.
+pub fn preview_from_reader(mut source: impl std::io::BufRead, caps: ReadCaps) -> Result<Option<Vec<u8>>, FormatError> {
+    use std::io::{BufReader, Cursor, Read as _};
+
+    let mut magic = [0; 2];
+    source.read_exact(&mut magic).map_err(preview_read_error)?;
+    let compressed = is_compressed(&magic);
+    let source = Cursor::new(magic).chain(source);
+    if compressed {
+        scan_preview(BufReader::new(flate2::bufread::GzDecoder::new(source)), caps.within_defaults())
+    } else {
+        scan_preview(source, caps.within_defaults())
+    }
+}
+
+fn preview_read_error(e: std::io::Error) -> FormatError {
+    FormatError::NotVectorcraft(format!("incomplete preview data: {e}"))
+}
+
+fn scan_preview(mut source: impl std::io::BufRead, caps: ReadCaps) -> Result<Option<Vec<u8>>, FormatError> {
+    use std::io::{BufRead as _, Read as _};
+
+    // A literal NUL is illegal in JSON. The writer puts the first one in the trailer marker.
+    let mut json = Vec::new();
+    source.by_ref().take(caps.json + 2).read_until(0, &mut json).map_err(preview_read_error)?;
+    let has_tail = json.last() == Some(&0);
+    if has_tail {
+        let n = json.len();
+        if !json.ends_with(&BLOB_MAGIC[..2]) {
+            return Err(FormatError::NotVectorcraft("invalid blob marker".into()));
+        }
+        json.truncate(n - 2);
+        let mut marker = [0; BLOB_MAGIC.len() - 2];
+        source.read_exact(&mut marker).map_err(preview_read_error)?;
+        if marker != BLOB_MAGIC[2..] {
+            return Err(FormatError::NotVectorcraft("invalid blob marker".into()));
+        }
+    }
+    if json.len() as u64 > caps.json {
+        return Err(FormatError::TooBig);
+    }
+    let Some(img) = checked_preview_member(&json)? else { return Ok(None) };
+    let png = if let Some([offset, length]) = img.blob {
+        if offset.saturating_add(length) > caps.blobs || length > MAX_BLOB {
+            return Err(FormatError::TooBig);
+        }
+        if !has_tail || std::io::copy(&mut source.by_ref().take(offset), &mut std::io::sink()).map_err(preview_read_error)? != offset {
+            return Err(FormatError::BadImage("preview".into()));
+        }
+        let mut bytes = Vec::new();
+        source.take(length).read_to_end(&mut bytes).map_err(preview_read_error)?;
+        (bytes.len() as u64 == length).then_some(bytes)
+    } else {
+        base64_decode(&img.data)
+    };
+    png.map(Some).ok_or_else(|| FormatError::BadImage("preview".into()))
+}
+
 /// [`preview_checked`] unpacking no more than `caps` allow ([`FormatError::TooBig`] past them):
 /// the JSON within `caps.json`, and the data after it (read only when the preview is kept there)
 /// within `caps.blobs`.

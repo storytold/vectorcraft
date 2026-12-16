@@ -1191,6 +1191,17 @@ impl Cms {
         }
     }
 
+    /// Build a CMYK-to-CMYK table for two loaded ICC profiles using the requested intent and
+    /// this context's black-point compensation. Returns `None` if the ICC conversion fails.
+    pub fn cmyk_icc_lut(&self, dest: &Cms, intent: Intent) -> Option<CmykLut> {
+        let (CmykSpace::Icc(source), CmykSpace::Icc(dest)) = (&self.cmyk, &dest.cmyk) else {
+            return None;
+        };
+        let convert = |inks: [f32; 4]| source.to_same_model_of(dest, &inks, intent, self.settings.bpc)?.try_into().ok();
+        let data = CmykLut::samples().map(convert).collect::<Option<_>>()?;
+        Some(CmykLut { data })
+    }
+
     /// How far (ΔE2000) the best CMYK reproduction of `c` is from `c` (0 for CMYK/grey colours).
     pub fn gamut_error(&self, c: &Color) -> f32 {
         match c {
@@ -1682,18 +1693,16 @@ pub struct CmykLut {
 
 impl CmykLut {
     pub fn build(f: impl Fn([f32; 4]) -> [f32; 4]) -> Self {
+        Self { data: Self::samples().map(f).collect() }
+    }
+
+    fn samples() -> impl Iterator<Item = [f32; 4]> {
         let s = (LUT_N - 1) as f32;
-        let mut data = Vec::with_capacity(LUT_N.pow(4));
-        for c in 0..LUT_N {
-            for m in 0..LUT_N {
-                for y in 0..LUT_N {
-                    for k in 0..LUT_N {
-                        data.push(f([c, m, y, k].map(|i| i as f32 / s)));
-                    }
-                }
-            }
-        }
-        Self { data }
+        (0..LUT_N.pow(4)).map(move |i| {
+            let n2 = LUT_N * LUT_N;
+            let n3 = n2 * LUT_N;
+            [i / n3, i / n2 % LUT_N, i / LUT_N % LUT_N, i % LUT_N].map(|v| v as f32 / s)
+        })
     }
 
     pub fn apply(&self, inks: [f32; 4]) -> [f32; 4] {

@@ -10,9 +10,7 @@ pub(crate) fn is_guide_path(d: &Document, id: NodeId) -> bool {
 pub(crate) fn deselect_guides(d: &Document, sel: &mut Selection) -> bool {
     let paths: Vec<NodeId> = sel.objects.iter().copied().filter(|id| is_guide_path(d, *id)).collect();
     let any = !paths.is_empty() || !sel.guides.is_empty();
-    for id in paths {
-        sel.remove(id);
-    }
+    sel.remove_all(paths);
     sel.guides.clear();
     sel.key_guide = None;
     // A key object kept only for the guides to line up on goes with them.

@@ -163,6 +163,7 @@ fn write(
         patterns: HashMap::new(),
         gradients: HashMap::new(),
         pattern_nest: 0,
+        filter_context: FilterContext::default(),
         brushes: None,
         knockout: doc.page_knockout,
         anonymous: false,
@@ -347,6 +348,26 @@ type SharedImageKey = (String, u32, u32, Option<SharedImageLink>);
 pub(crate) const GENERATED_CLASSES: &str = "data-vc-generated-classes";
 const CLASS_PREFIX_SLOT: &str = "\0vc-css-class\0";
 
+#[derive(Clone, Copy, Default)]
+struct FilterContext {
+    /// Art that contributes geometry to an emitted live SVG filter's input.
+    active: bool,
+    /// During a symbol definition, whether the inherited filter changes its art.
+    symbol_depends_on_filter: Option<bool>,
+}
+
+impl FilterContext {
+    fn check_clear_bounds(self) -> bool {
+        self.active || self.symbol_depends_on_filter == Some(false)
+    }
+
+    fn note_filter_dependent_art(&mut self) {
+        if let Some(depends) = &mut self.symbol_depends_on_filter {
+            *depends = true;
+        }
+    }
+}
+
 struct Writer<'a> {
     doc: &'a Document,
     opts: &'a ExportOptions,
@@ -375,6 +396,7 @@ struct Writer<'a> {
     /// Gradient def ids by content (everything but the id).
     gradients: HashMap<String, String>,
     pattern_nest: u32,
+    filter_context: FilterContext,
     /// Whether the group being written is a knockout group (what its neutral children inherit).
     knockout: bool,
     /// Writing a copy of an object (a knockout mask): no object ids, so they stay unique.

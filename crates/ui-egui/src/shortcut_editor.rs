@@ -597,6 +597,7 @@ const GROUPS: &[(&str, &str)] = &[
     ("ui.perspectiveUserPreset2.", "View › Perspective Grid › Two Point Perspective"),
     ("ui.perspectiveUserPreset3.", "View › Perspective Grid › Three Point Perspective"),
     ("ui.placementOptionsDialog", "Window › Links"),
+    ("ui.quickActions.", "Window › Properties"),
     ("ui.rasterEffectsSettingsDialog", "Effect"),
     ("ui.recolorRedo", "Edit › Edit Colors › Recolor Artwork"),
     ("ui.recolorUndo", "Edit › Edit Colors › Recolor Artwork"),

@@ -9,6 +9,8 @@ mod release;
 mod tests;
 mod text;
 
+pub use release::selection_has_releasable_container;
+
 use craft_geom::{PathData, SubPath};
 use craft_pathops::addons as po;
 use serde_json::{Map, Value, json};
