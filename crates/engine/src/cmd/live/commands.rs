@@ -227,7 +227,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand",
             ["Object", "Envelope Distort"],
             None,
-            "{} replace the selected envelopes by groups of their distorted content (type outlined), keeping name, opacity, blend mode, isolation, knockout and opacity mask → {ids}",
+            "{} replace the selected envelopes by groups of their distorted content (type outlined), keeping name, opacity, blend mode, isolation, knockout and opacity mask; fails and changes nothing when Distort Appearance needs the outline of a stroke that is too complex to outline → {ids}",
             has_envelope,
             env_expand
         ),

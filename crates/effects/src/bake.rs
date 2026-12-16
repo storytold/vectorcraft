@@ -31,7 +31,7 @@ use crate::reshape::{
     as_art, clip_region_path, clipping_text_outline, dressed, geometry_effects, glyph_outlines, knockout_inside, outline_nested_text,
     paint_type_clip, reshape_leaves,
 };
-use crate::stroke::{TooComplex, outline_region, try_outline_region};
+use crate::stroke::{TooComplex, try_outline_region};
 use crate::{
     GeomContext, adjust_in_document, apply_geometry_carrying, crop_marks_art, evaluate_container, has_adjustment, has_crop_marks, has_geometry,
     has_instance_row_raster, has_item_geometry, has_pathfinder, is_pathfinder, merged_params, needs_outline, reshape,
@@ -973,9 +973,11 @@ pub fn expand_art(d: &mut Document, n: &mut Node, stroke_art: StrokeArt) {
 /// with [`has_transform_art`](crate::has_transform_art) is first made into the art [`reshape`]
 /// makes of it, and each copy is baked this way; the swatches and patterns that live-effect plug-ins
 /// painting their pieces name are looked up in `doc`. `None` when it has neither a stroke to
-/// outline nor a geometry effect, so bending first changes nothing.
+/// outline nor a geometry effect, so bending first changes nothing. Inside an evaluation that
+/// requires complete outlines ([`try_live_outlines`](crate::try_live_outlines)), a stroke too
+/// complex to outline completely is reported as that evaluation's failure.
 pub fn bake_appearance(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    bake_appearance_as(doc, n, Some(|path, rule, st| Ok(outline_region(path, rule, st)))).ok().flatten()
+    bake_appearance_as(doc, n, Some(|path, rule, st| Ok(crate::geometry::live_outline_region(path, rule, st)))).ok().flatten()
 }
 
 /// [`bake_appearance`] with an error if a stroke it outlines is too complex to outline completely.

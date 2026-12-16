@@ -588,6 +588,25 @@ pub fn try_live_outlines<T>(evaluate: impl FnOnce() -> T) -> Result<T, stroke::T
     if LIVE_OUTLINE_FAILED.get() == Some(true) { Err(stroke::TooComplex) } else { Ok(output) }
 }
 
+/// Has a live stroke outline failed in the current evaluation that requires complete outlines
+/// ([`try_live_outlines`])? `false` outside one.
+pub fn live_outlines_failed() -> bool {
+    LIVE_OUTLINE_FAILED.get() == Some(true)
+}
+
+/// The filled outline of stroke `st` along `path`. When the caller requires complete outlines
+/// ([`try_live_outlines`]), a stroke too complex to outline completely gives an empty path and
+/// is reported as a failure of the enclosing evaluation.
+pub(crate) fn live_outline_region(path: &PathData, rule: FillRule, st: &StrokeLayer) -> PathData {
+    if !requires_complete_outlines() {
+        return stroke::outline_region(path, rule, st);
+    }
+    stroke::try_outline_region(path, rule, st).unwrap_or_else(|_| {
+        LIVE_OUTLINE_FAILED.set(Some(true));
+        PathData::default()
+    })
+}
+
 /// Does geometry effect `id` build within the anchors it is given?
 fn builds_within(id: &str) -> bool {
     matches!(id, "distort.freeDistort" | "distort.roughen" | "distort.transform" | "distort.twist" | "distort.zigZag") || id.starts_with("warp.")
@@ -637,14 +656,7 @@ fn apply_unchecked(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomCont
             if st.width.is_nan() || st.width <= 0.0 {
                 return path.clone();
             }
-            if !requires_complete_outlines() {
-                stroke::outline_region(path, ctx.rule, &st)
-            } else {
-                stroke::try_outline_region(path, ctx.rule, &st).unwrap_or_else(|_| {
-                    LIVE_OUTLINE_FAILED.set(Some(true));
-                    PathData::default()
-                })
-            }
+            live_outline_region(path, ctx.rule, &st)
         }
         "convertToShape.rectangle" | "convertToShape.roundedRectangle" | "convertToShape.ellipse" => stylize::convert_to_shape(id, b, p),
         "stylize.roundCorners" => stylize::round_corners(path, num(p, "radius", 10.0)),

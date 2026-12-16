@@ -139,7 +139,7 @@ pub use distort::transform_translation;
 pub(crate) use geometry::{Budget, apply_one};
 pub use geometry::{
     Carry, GeomContext, Steps, apply_geometry, apply_geometry_bez, apply_geometry_bez_carrying, apply_geometry_bez_showing, apply_geometry_carrying,
-    apply_geometry_with, requires_complete_outlines, try_live_outlines,
+    apply_geometry_with, live_outlines_failed, requires_complete_outlines, try_live_outlines,
 };
 #[cfg(test)]
 pub(crate) use geometry::{MAX_EFFECT_LINES, apply_geometry_within};

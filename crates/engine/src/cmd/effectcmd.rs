@@ -1151,6 +1151,24 @@ fn is_container(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
 }
 
+/// Evaluate each visible envelope with Distort Appearance in art `n` that an image is made of
+/// ([`effects::expand_live_deep`]); hidden objects, template layers and what they hold are skipped,
+/// as the image leaves them out. Inside an expansion that requires complete outlines
+/// ([`RasterBudget::try_complete`]), a stroke that such an envelope cannot outline completely then
+/// fails the expansion ([`effects::live_outlines_failed`]).
+fn check_envelope_outlines(d: &Document, n: &Node) {
+    if !n.visible || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
+        return;
+    }
+    if matches!(&n.kind, NodeKind::Envelope { options, .. } if options.distort_appearance) {
+        effects::expand_live_deep(Some(d), n);
+        return;
+    }
+    for c in n.children().into_iter().flatten() {
+        check_envelope_outlines(d, c);
+    }
+}
+
 /// The raster effects of `n` (its own, and those of its fills and strokes below `row`, see
 /// [`rasterfx::split_at`]) as an embedded image rendered at the document's raster effects
 /// resolution or a Rasterize effect's finer one, with whether they all paint below it (shadows
@@ -1170,6 +1188,10 @@ fn raster_image(d: &mut Document, n: &Node, row: usize, budget: &mut RasterBudge
         rasterfx::strip_raster_rows(lower.to_mut(), row);
     }
     let n = &*lower;
+    check_envelope_outlines(d, n);
+    if effects::live_outlines_failed() {
+        return Ok(None);
+    }
     let below = fx.iter().all(effects::RasterFx::is_below);
     let (images, pixels) = (rasterfx::raster_images(d, n, below, true), rasterfx::raster_pixels(d, n, below, true));
     budget.take(images, pixels)?;

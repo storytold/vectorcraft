@@ -462,6 +462,55 @@ fn expand_appearance_checks_live_outlines_in_halftone_art() {
     }
 }
 
+/// Expand Appearance reports a stroke that an envelope with Distort Appearance cannot outline
+/// completely, and leaves the blurred envelope as it was.
+#[test]
+fn expand_appearance_checks_strokes_an_envelope_outlines() {
+    let (mut s, id) = filled_path_with_complex_stroke();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let envelope = s.execute("object.envelope.makeWithWarp", &json!({"style": "arch", "bend": 20})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.envelope.options", &json!({"distortAppearance": true})).unwrap();
+    s.execute("effect.apply", &json!({"ids": [envelope], "effect": "blur.gaussian", "item": null, "params": {"radius": 3}})).unwrap();
+    let before = s.doc().unwrap();
+    let doc = before.doc.clone();
+    let undo = before.history.undo.len();
+    let node = doc.node(NodeId(envelope)).unwrap().clone();
+    let evaluated = vectorcraft_render::effects::try_live_outlines(|| vectorcraft_render::effects::expand_live(Some(&doc), &node));
+    assert!(evaluated.is_err(), "the envelope's evaluation reports the failed outline");
+
+    let error = s.execute("effect.expandAppearance", &json!({"ids": [envelope]})).unwrap_err();
+
+    assert_eq!(error.to_string(), "Expand Appearance: the stroke is too complex to outline");
+    for (command, params) in [("object.envelope.expand", json!({})), ("object.expand", json!({"object": true, "fill": false, "stroke": false}))] {
+        s.execute("select.set", &json!({"ids": [envelope]})).unwrap();
+        assert!(s.execute(command, &params).is_err(), "{command}");
+        let after = s.doc().unwrap();
+        assert_eq!(after.doc, doc, "{command}");
+        assert_eq!(after.history.undo.len(), undo, "{command}");
+    }
+}
+
+/// A hidden envelope whose stroke cannot be outlined does not keep Expand Appearance from making
+/// the image of the blurred group that holds it.
+#[test]
+fn expand_appearance_skips_a_hidden_envelope_in_a_blurred_group() {
+    let (mut s, id) = filled_path_with_complex_stroke();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let envelope = s.execute("object.envelope.makeWithWarp", &json!({"style": "arch", "bend": 20})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.envelope.options", &json!({"distortAppearance": true})).unwrap();
+    let sibling = translucent_rectangle(&mut s);
+    s.execute("select.set", &json!({"ids": [envelope, sibling]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.edit("Hide the envelope", |d, _| {
+        d.node_mut(NodeId(envelope)).unwrap().visible = false;
+        Ok(())
+    })
+    .unwrap();
+    s.execute("effect.apply", &json!({"ids": [group], "effect": "blur.gaussian", "item": null, "params": {"radius": 3}})).unwrap();
+
+    s.execute("effect.expandAppearance", &json!({"ids": [group]})).unwrap();
+}
+
 #[test]
 fn expand_appearance_refuses_incomplete_pattern_renders() {
     for (effect, params) in [("blur.gaussian", json!({"radius": 3})), ("addon.color.halftone", json!({"frequency": 6, "clip": false}))] {
