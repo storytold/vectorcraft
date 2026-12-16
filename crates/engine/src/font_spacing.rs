@@ -1,9 +1,11 @@
 use craft_geom::{Affine, BezPath, PathEl, Point, Shape, kurbo};
 
+pub(crate) const MAX_AUTO_ADVANCE: u16 = 16_000;
+
 pub fn spacing(path: &BezPath, margin: u16) -> Result<(BezPath, u16), String> {
     let bounds = path.bounding_box();
     let width = bounds.width().ceil() + 2. * f64::from(margin);
-    if !path.is_finite() || bounds.width() <= 0. || bounds.height() <= 0. || width > 16000. {
+    if !path.is_finite() || bounds.width() <= 0. || bounds.height() <= 0. || width > f64::from(MAX_AUTO_ADVANCE) {
         return Err("Use a nonempty outline and margins that fit a 16,000-unit advance.".into());
     }
     let fitted = Affine::translate((f64::from(margin) - bounds.x0, 0.)) * path.clone();

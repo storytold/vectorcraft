@@ -189,6 +189,8 @@ pub(crate) fn save_settings(session: &mut crate::Session, p: &Value) -> crate::R
     let (mut letters, _) =
         map_artboards(&st.doc.without_edit_modes(), &settings.sequence, settings.baseline, settings.auto_space, None).map_err(|e| bad(CMD, e))?;
     settings.features.apply(&mut letters).map_err(|e| bad(CMD, e))?;
+    let advance_limit = settings.auto_space.then_some(crate::font_spacing::MAX_AUTO_ADVANCE);
+    crate::font_opentype::validate_ligature_caret_bounds(&letters, advance_limit).map_err(|e| bad(CMD, e))?;
     crate::font_design::validate_settings(&letters, &settings.family, &settings.pairs).map_err(|e| bad(CMD, e))?;
     if st.doc.unknown.get(KEY).and_then(|saved| serde_json::from_value::<Settings>(saved.clone()).ok()).as_ref() == Some(&settings) {
         return Ok(json!({"changed":false}));
@@ -626,6 +628,48 @@ mod tests {
         assert_eq!(result["changed"], false);
         assert_eq!(session.journal.len(), before);
         assert!(session.execute("document.exportFont", &json!({"format":"ttf"})).is_err());
+        Ok(())
+    }
+
+    fn ligature_caret_draft() -> crate::Session {
+        let mut doc = Document::new(600., 1000.);
+        doc.artboards[0].name = "ﬁ".into();
+        for (offset, name) in [(1, "f"), (2, "i")] {
+            let mut board = doc.artboards[0].clone();
+            board.id += offset;
+            board.name = name.into();
+            let x = f64::from(offset) * 650.;
+            board.rect = Rect::new(x, 0., x + 600., 1000.);
+            doc.artboards.push(board);
+        }
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        session
+    }
+
+    #[test]
+    fn draft_ligature_caret_bounds_are_checked_for_fixed_width_settings() -> Result<(), String> {
+        let mut session = ligature_caret_draft();
+        let mut settings = json!({"family":"Draft","autoSpace":false,"features":{"ligatures":"fi=ﬁ","ligatureCarets":"ﬁ=600"}});
+        let error = session.execute("document.setFontSettings", &settings).err().ok_or("A caret at the fixed advance was accepted")?.to_string();
+        assert!(error.ends_with("Place each ligature caret inside the glyph advance.\nﬁ"), "{error}");
+
+        settings["autoSpace"] = json!(true);
+        let result = session.execute("document.setFontSettings", &settings).map_err(|e| e.to_string())?;
+        assert_eq!(result["changed"], true);
+        Ok(())
+    }
+
+    #[test]
+    fn auto_spaced_draft_rejects_carets_at_the_advance_limit() -> Result<(), String> {
+        let mut session = ligature_caret_draft();
+        let mut settings = json!({"family":"Draft","autoSpace":true,"features":{"ligatures":"fi=ﬁ","ligatureCarets":"ﬁ=16000"}});
+        let error = session.execute("document.setFontSettings", &settings).err().ok_or("A caret at the auto-spacing limit was accepted")?.to_string();
+        assert!(error.ends_with("Place each ligature caret inside the glyph advance.\nﬁ"), "{error}");
+
+        settings["features"]["ligatureCarets"] = json!("ﬁ=15999");
+        let result = session.execute("document.setFontSettings", &settings).map_err(|e| e.to_string())?;
+        assert_eq!(result["changed"], true);
         Ok(())
     }
 
