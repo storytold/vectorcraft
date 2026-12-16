@@ -438,8 +438,15 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
     if option("features").is_some_and(|v| !v.is_object()) {
         return Err(bad(cmd, "Use an object for font features."));
     }
-    let features: Features =
+    let mut features: Features =
         option("features").map(|v| serde_json::from_value(v.clone()).map_err(|e| bad(cmd, e.to_string()))).transpose()?.unwrap_or_default();
+    if suggest && p.get("features").is_none() {
+        // Saved metrics for characters a sequence override leaves unmapped do not
+        // affect the outlines; suggestions list those characters as unmapped.
+        let mapped: BTreeSet<char> =
+            glyph_artboards(&st.doc, text("sequence")?.unwrap_or("")).map_err(|e| bad(cmd, e))?.into_iter().map(|(ch, _)| ch).collect();
+        features.glyph_metrics.retain(|ch, _| mapped.contains(ch));
+    }
     let requested = if suggest { Some(text("sample")?.unwrap_or("")) } else { None };
     let use_for = requested.map_or(OutlineUse::Output(format), OutlineUse::Kerning);
     let mut letters = collect_outlines(&st.doc, text("sequence")?.unwrap_or(""), baseline as u16, auto_space, margin, use_for, &features)
@@ -452,10 +459,6 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
             .unwrap_or(50);
         let default: String = letters.keys().take(80).collect();
         let sample: String = text("sample")?.filter(|s| !s.is_empty()).unwrap_or(&default).chars().take(80).collect();
-        let mut features = features;
-        if p.get("features").is_none() {
-            features.glyph_metrics.retain(|ch, _| letters.contains_key(ch) || sample.contains(*ch));
-        }
         features.apply_kerning_metrics(&mut letters, &sample).map_err(|e| bad(cmd, e))?;
         if sample.char_indices().any(|(i, _)| vectorcraft_text::char_is_rtl(&sample, None, i)) {
             return Err(bad(cmd, "Kerning suggestions require a left-to-right sample."));
@@ -995,7 +998,7 @@ mod tests {
     }
 
     #[test]
-    fn font_metric_suggestions_ignore_inherited_metrics_for_remapped_unsampled_glyphs() -> crate::Result<()> {
+    fn font_metric_suggestions_ignore_inherited_metrics_for_remapped_glyphs() -> crate::Result<()> {
         let block = Rect::new(0., 0., 200., 200.).to_path(0.1);
         let mut session = crate::Session::new();
         session.add_document(metric_artboards([('A', block.clone()), ('V', block.clone()), ('B', block)])?, None);
@@ -1005,7 +1008,9 @@ mod tests {
         let original = session.execute(command, &json!({"sample":"AV"}))?;
         let remapped = session.execute(command, &json!({"sample":"AV","sequence":"AVC"}))?;
         assert_eq!(remapped["pairs"], original["pairs"]);
-        assert!(session.execute(command, &json!({"sample":"AB","sequence":"AVC"})).is_err(), "a sampled inherited metric is still validated");
+        let sampled = session.execute(command, &json!({"sample":"AVB","sequence":"AVC"}))?;
+        assert_eq!(sampled["unmapped"], "B", "a remapped sampled character is skipped");
+        assert_eq!(sampled["pairs"], original["pairs"]);
         assert!(
             session.execute(command, &json!({"sample":"AV","sequence":"AVC","features":features})).is_err(),
             "explicit invalid input is still rejected"

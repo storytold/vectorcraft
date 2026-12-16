@@ -103,7 +103,8 @@ Use `document.setFontSettings` with `family` and optional `sequence`, `pairs`,
 Omitted text fields default to empty strings. The baseline defaults to 800.
 By default, `autoSpace` is false. Set it to true to use the outline width
 rounded up to a whole unit plus `margin` on each side. The margin accepts
-integers from 0 to 500 and defaults to 50. The original artwork stays in place.
+integers from 0 to 500 and defaults to 50. Glyphs with saved `glyphMetrics`
+keep their saved advance. The original artwork stays in place.
 
 Use `document.suggestKerning` to read suggested adjustments without changing
 the document. It accepts optional `sequence`, `baseline`, `pairs`, `sample`,
@@ -114,7 +115,10 @@ before passing them to `document.setFontSettings`. Wait for pending tool edits
 to finish before requesting suggestions. An explicit `features` object
 replaces the saved features for the suggestion. Copy the saved `glyphMetrics`
 and `trueTypeBearings` into the override to keep imported advances and the
-bearing convention. With CFF bearings, suggestions measure both outlines
+bearing convention. Without an override, saved metrics for characters that
+a `sequence` override leaves unmapped are ignored, and sampled characters
+among them appear in `unmapped`. An override must list mapped characters
+only. With CFF bearings, suggestions measure both outlines
 after rounding to CFF coordinates. With TrueType bearings and custom metrics
 on any mapped glyph, suggestions measure the outlines in TrueType coordinates.
 CFF suggestions with custom metrics use complete weight rules in draft settings

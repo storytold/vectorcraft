@@ -36,7 +36,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save Font Settings",
             [],
             None,
-            "{family, sequence?, baseline?, pairs?, sample?, autoSpace?, margin?, features?} checks the current artboard mapping and replaces the font settings in the document. The features object accepts ligatures, alternates, layers, weightMasters, previewWeight, previewAlternate, palettes, previewPalette, smallCaps, stylisticSets, fractions, contextual, previewFeatures, style, italicAngle, weightInstances, intermediateMasters, widthAxis, slantAxis, previewWidth, previewSlant, glyphMetrics and trueTypeBearings. Omitting features or glyphMetrics clears the saved glyph metrics. Include the current metrics to keep them. The baseline defaults to 800 of 1,000 units. Omitted text fields default to empty strings. Set autoSpace to true to fit each advance to the outline plus a margin on each side (0 to 500 units, default 50).",
+            "{family, sequence?, baseline?, pairs?, sample?, autoSpace?, margin?, features?} checks the current artboard mapping and replaces the font settings in the document. The features object accepts ligatures, alternates, layers, weightMasters, previewWeight, previewAlternate, palettes, previewPalette, smallCaps, stylisticSets, fractions, contextual, previewFeatures, style, italicAngle, weightInstances, intermediateMasters, widthAxis, slantAxis, previewWidth, previewSlant, glyphMetrics and trueTypeBearings. Omitting features or glyphMetrics clears the saved glyph metrics. Include the current metrics to keep them. The baseline defaults to 800 of 1,000 units. Omitted text fields default to empty strings. Set autoSpace to true to fit each advance to the outline plus a margin on each side (0 to 500 units, default 50). Glyphs with saved glyphMetrics keep their saved advance.",
             has_doc,
             crate::font_export::save_settings
         ),
@@ -45,7 +45,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Suggest Kerning",
             [],
             None,
-            "{sequence?, baseline?, pairs?, sample?, autoSpace?, margin?, features?, gap?} returns {pairs, unmapped, atCapacity} for up to 80 left-to-right sample characters before substitutions and keeps existing pairs. Suggestions stop at 10,920 total pairs. The target gap accepts 0 to 500 units and defaults to 50. The features object supplies custom glyph metrics. Omitted font settings use saved values.",
+            "{sequence?, baseline?, pairs?, sample?, autoSpace?, margin?, features?, gap?} returns {pairs, unmapped, atCapacity} for up to 80 left-to-right sample characters before substitutions and keeps existing pairs. Suggestions stop at 10,920 total pairs. The target gap accepts 0 to 500 units and defaults to 50. The features object supplies custom glyph metrics for mapped characters. Omitted font settings use saved values, and saved metrics for characters that sequence leaves unmapped are ignored.",
             has_doc,
             crate::font_export::suggest
         ),
@@ -54,7 +54,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export Font",
             [],
             None,
-            "{format: ttf|otf|woff|woff2|svg|ufoz|png, family?, sequence?, baseline?, pairs?, sample?, autoSpace?, margin?, features?, path?, acknowledgeLoss?} exports character artboards or a PNG proof with up to 20 sample lines of up to 80 characters per line. Omitted settings use saved values. The family is required unless saved. The features object accepts ligatures, alternates, layers, weightMasters, previewWeight, previewAlternate, palettes, previewPalette, smallCaps, stylisticSets, fractions, contextual, previewFeatures, style, italicAngle, weightInstances, intermediateMasters, widthAxis, slantAxis, previewWidth, previewSlant, glyphMetrics and trueTypeBearings. The baseline defaults to 800 of 1,000 units. Set autoSpace to false for artboard widths or true for margins fitted to visible outlines (margin from 0 to 500 units, default 50). Choose a path other than an open drawing or omit path for dataBase64.",
+            "{format: ttf|otf|woff|woff2|svg|ufoz|png, family?, sequence?, baseline?, pairs?, sample?, autoSpace?, margin?, features?, path?, acknowledgeLoss?} exports character artboards or a PNG proof with up to 20 sample lines of up to 80 characters per line. Omitted settings use saved values. The family is required unless saved. The features object accepts ligatures, alternates, layers, weightMasters, previewWeight, previewAlternate, palettes, previewPalette, smallCaps, stylisticSets, fractions, contextual, previewFeatures, style, italicAngle, weightInstances, intermediateMasters, widthAxis, slantAxis, previewWidth, previewSlant, glyphMetrics and trueTypeBearings. The baseline defaults to 800 of 1,000 units. Set autoSpace to false for artboard widths or true for margins fitted to visible outlines (margin from 0 to 500 units, default 50). Glyphs with glyphMetrics use those metrics in either mode. Choose a path other than an open drawing or omit path for dataBase64.",
             has_doc,
             crate::font_export::command
         ),
