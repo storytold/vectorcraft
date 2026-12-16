@@ -9722,7 +9722,10 @@ override it, at the top level or in `options`. An image that would be larger tha
 rasterized whole. `balance: 0` rasterizes everything; lower balances rasterize groups
 that split into many regions. For art it flattens and art it keeps as an object with `strokesToOutlines` on,
 the command retries failed outlines without 0% opacity stroke rows that have no visible effects, provided
-the object has no visible effect of its own. If that leaves no stroke to outline, the flattened art uses
+the object has no visible effect of its own or visible plug-in effect on a visible fill or stroke.
+It does not retry when a visible fill has an Outline Stroke effect and leaving the rows out would change the
+stroke that effect takes its settings from (the topmost painted stroke). If the retry
+leaves no stroke to outline, the flattened art uses
 the remaining rows and the kept object retains its original rows. If outlining still fails, the command fails
 without changes for art it flattens or visible art it keeps. A hidden object it keeps stays with its strokes.
 The result reports `{ids, vector, rasterized, options}`. When an image in the art

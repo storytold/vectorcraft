@@ -1710,21 +1710,32 @@ pub(super) fn is_outline_too_complex(e: &EngineError) -> bool {
 }
 
 /// Leave out stroke rows at 0% opacity with no visible effects when retrying a failed outline.
-/// Keep the node unchanged if any effect of its own is visible, since that effect can take its
-/// extent or settings from the stroke rows.
+/// Keep the node unchanged when a visible effect can read the stroke rows or use their extent: an
+/// effect of the node's own, a plug-in effect on a visible row, or an Outline Stroke effect on a
+/// visible fill when leaving the rows out changes the stroke that effect outlines with.
 pub(super) fn without_transparent_strokes(n: &Node) -> std::borrow::Cow<'_, Node> {
-    if n.appearance.effects.iter().any(|e| e.visible) {
+    if n.appearance.effects.iter().any(|e| e.visible)
+        || n.appearance
+            .items
+            .iter()
+            .filter(|item| item.visible())
+            .any(|item| item.effects().iter().any(|e| e.visible && vectorcraft_plugins::effect::plugin_id(&e.id).is_some()))
+    {
         return std::borrow::Cow::Borrowed(n);
     }
     let transparent =
         |item: &AppearanceItem| matches!(item, AppearanceItem::Stroke(st) if st.opacity <= 0.0 && !st.effects.iter().any(|e| e.visible));
-    if n.appearance.items.iter().any(transparent) {
-        let mut filtered = n.clone();
-        filtered.appearance.items.retain(|item| !transparent(item));
-        std::borrow::Cow::Owned(filtered)
-    } else {
-        std::borrow::Cow::Borrowed(n)
+    if !n.appearance.items.iter().any(transparent) {
+        return std::borrow::Cow::Borrowed(n);
     }
+    let mut filtered = n.clone();
+    filtered.appearance.items.retain(|item| !transparent(item));
+    let fill_outline = n.appearance.items.iter().any(|item| item.visible() && item.is_fill() && item.effects().iter().any(is_live_outline));
+    let outlined_with = |n: &Node| vectorcraft_render::effects::GeomContext::of(n).stroke.cloned();
+    if fill_outline && outlined_with(n) != outlined_with(&filtered) {
+        return std::borrow::Cow::Borrowed(n);
+    }
+    std::borrow::Cow::Owned(filtered)
 }
 
 /// The art stroke `st` of a path (`path`, `rule`) paints, as fills: its brush art (with the
@@ -1787,11 +1798,16 @@ pub(crate) fn outlined_stroke(
     Ok(Some(n))
 }
 
+/// Is `e` a visible live Outline Stroke effect?
+fn is_live_outline(e: &Effect) -> bool {
+    e.visible && e.id == "path.outlineStroke"
+}
+
 /// Check whether any visible live Outline Stroke failed on its input, even if part of it survived.
 fn check_live_outline(effects: &[Effect], path: &PathData, ctx: &vectorcraft_render::effects::GeomContext<'_>) -> Result<()> {
     use vectorcraft_render::effects::{apply_geometry_with, merged_params, stroke::try_outline_region};
 
-    let mut outlines = effects.iter().enumerate().filter(|(_, e)| e.visible && e.id == "path.outlineStroke").peekable();
+    let mut outlines = effects.iter().enumerate().filter(|(_, e)| is_live_outline(e)).peekable();
     if outlines.peek().is_none() {
         return Ok(());
     }
