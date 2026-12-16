@@ -9,7 +9,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Font Outlines",
             [],
             None,
-            "{path, characters} or {name, dataBase64, characters} opens an editable drawing with the selected characters from one TTF or OTF font. Enter 1 to 256 distinct characters with outlines. The drawing saves the normalized advances and left bearings. A TrueType composite with inherited metrics saves its inherited advance and the positioned outline's left bearing. Inline data records no source path. Export to a different file to preserve the original font.",
+            "{path, characters} or {name, dataBase64, characters} opens an editable drawing with the selected characters from one TTF, OTF, or WOFF 1.0 font. WOFF data may expand to at most 32 MiB. Enter 1 to 256 distinct characters with outlines. The drawing saves the normalized advances and left bearings. A TrueType composite with inherited metrics saves its inherited advance and the positioned outline's left bearing. Inline data records no source path. Export to a different file to preserve the original font.",
             always,
             crate::font_import::command
         ),
@@ -36,7 +36,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save Font Settings",
             [],
             None,
-            "{family, sequence?, baseline?, pairs?, sample?, autoSpace?, margin?, features?} checks the current artboard mapping and replaces the font settings in the document. The features object accepts ligatures, alternates, layers, weightMasters, previewWeight, previewAlternate, palettes, previewPalette, smallCaps, stylisticSets, fractions, contextual, previewFeatures, style, italicAngle, weightInstances, intermediateMasters, widthAxis, slantAxis, previewWidth, previewSlant, glyphMetrics and trueTypeBearings. Omitting features or glyphMetrics clears the saved glyph metrics. Include the current metrics to keep them. The baseline defaults to 800 of 1,000 units. Omitted text fields default to empty strings. Set autoSpace to true to fit advances for glyphs without custom metrics to their outlines plus a margin on each side (0 to 500 units, default 50).",
+            "{family, sequence?, baseline?, pairs?, sample?, autoSpace?, margin?, features?} checks the current artboard mapping and replaces the font settings in the document. The features object accepts ligatures, alternates, layers, weightMasters, previewWeight, previewAlternate, palettes, previewPalette, smallCaps, stylisticSets, fractions, contextual, previewFeatures, style, italicAngle, weightInstances, intermediateMasters, widthAxis, slantAxis, previewWidth, previewSlant, glyphMetrics and trueTypeBearings. Omitting features or glyphMetrics clears the saved glyph metrics. Copy both glyphMetrics and trueTypeBearings to keep imported advances and placement. The baseline defaults to 800 of 1,000 units. Omitted text fields default to empty strings. Set autoSpace to true to fit advances for glyphs without custom metrics to their outlines plus a margin on each side (0 to 500 units, default 50).",
             has_doc,
             crate::font_export::save_settings
         ),
@@ -45,7 +45,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Suggest Kerning",
             [],
             None,
-            "{sequence?, baseline?, pairs?, sample?, autoSpace?, margin?, features?, gap?} returns {pairs, unmapped, atCapacity} for up to 80 left-to-right sample characters before substitutions and keeps existing pairs. Suggestions stop at 10,920 total pairs. The target gap accepts 0 to 500 units and defaults to 50. The features object supplies custom glyph metrics. Omitted font settings use saved values.",
+            "{sequence?, baseline?, pairs?, sample?, autoSpace?, margin?, features?, gap?} returns {pairs, unmapped, atCapacity} for up to 80 left-to-right sample characters before substitutions and keeps existing pairs. Suggestions stop at 10,920 total pairs. The target gap accepts 0 to 500 units and defaults to 50. The features object supplies custom glyph metrics for mapped characters. Omitted font settings use saved values, and saved metrics for characters that sequence leaves unmapped are ignored. A weight source without custom metrics or masters of its own can use its source outline for kerning if TrueType rounding collapses a contour.",
             has_doc,
             crate::font_export::suggest
         ),

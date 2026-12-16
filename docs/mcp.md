@@ -115,9 +115,17 @@ before passing them to `document.setFontSettings`. Wait for pending tool edits
 to finish before requesting suggestions. An explicit `features` object
 replaces the saved features for the suggestion. Copy the saved `glyphMetrics`
 and `trueTypeBearings` into the override to keep imported advances and the
-bearing convention. With CFF bearings, suggestions measure both outlines
-after rounding to CFF coordinates. You can save spacing settings while
-glyphs are blank or paths are open. Saving rechecks the current artboard
+bearing convention. Without an override, saved metrics for characters that
+a `sequence` override leaves unmapped are ignored, and sampled characters
+among them appear in `unmapped`. An override must list mapped characters
+only. With CFF bearings, suggestions measure both outlines
+after rounding to CFF coordinates. With TrueType bearings and custom metrics
+on any mapped glyph, suggestions measure the outlines in TrueType coordinates.
+A weight source without custom metrics or masters of its own can use its
+source outline for kerning if rounding collapses a contour.
+CFF suggestions with custom metrics use complete weight rules in draft settings
+and enforce the 4,096-byte limit per weight field. You can save spacing settings
+while glyphs are blank or paths are open. Saving rechecks the current artboard
 mapping even when the settings match the saved values. Suggestions check
 the advances of sampled glyphs
 and stop at 10,920 total pairs. The result sets `atCapacity` to true at
@@ -186,11 +194,14 @@ of a line is clipped.
 
 Open **Type > Create Font** with or without a drawing. Under
 **Import font outlines**, enter 1 to 256 distinct characters with outlines,
-then choose a standalone TTF or OTF file. The
+then choose a standalone TTF, OTF, or WOFF 1.0 file. The
 editor creates a new drawing with a separate artboard for each character
 and saves the original advances and left bearings scaled to the drawing's
 font units. For a TrueType composite with inherited metrics, the drawing
 saves the inherited advance and the positioned outline's left bearing.
+If import discards a degenerate TrueType contour that set the left edge,
+it adjusts the saved bearing to keep the remaining outline in place.
+Import checks that all retained contours fit at the saved bearing.
 Use **Glyph metrics** to edit these values or set custom
 metrics for a drawn glyph. Import reads the
 default outlines and metrics of one face. Layout rules, variable axes and
@@ -200,6 +211,7 @@ color layers require separate authoring.
 `path` or both `name` and `dataBase64`. It returns the new document
 `index`, the number of `glyphs`, and a `warning` about omitted font
 features. Local files may be up to 32 MiB.
+WOFF data may expand to at most 32 MiB.
 Use `path` for files that would exceed the transport's inline request limit.
 Export to a different file to preserve the original font. An inline
 import stores no source path. An import from `path` requires
@@ -253,7 +265,7 @@ and use the artboard widths or fitted margins. Copy `glyphMetrics` and
 `trueTypeBearings` from the saved features into the override to keep the
 imported advances and horizontal placement.
 When calling `document.setFontSettings`, include the existing
-`features.glyphMetrics` and `features.trueTypeBearings` to retain imported advances and bearings.
+`features.glyphMetrics` and `features.trueTypeBearings` to retain imported advances and placement.
 Omitting `features` clears both. Omitting only `glyphMetrics` clears the
 custom metrics.
 Each rule field accepts up to 4,096 UTF-8 bytes. Keep each ligature within
