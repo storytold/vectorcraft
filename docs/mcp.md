@@ -6660,10 +6660,11 @@ references: [View artwork](https://helpx.adobe.com/illustrator/using/viewing-art
 ## Info panel
 
 `info.readout` takes no params and returns what Window › Info shows for the selection and the tool in use:
-`{tool, width?, height?, readout?}`. `tool` is the active tool's id. `width` and `height` are the sides of the
-selection's bounding box in points (of the box around the anchors selected with Direct Selection when there are
-some), measured as the `usePreviewBounds` preference says, and are left out with nothing selected. `readout` is left
-out unless the tool has something of its own to show:
+`{tool, width?, height?, boundsApproximate?, readout?}`. `tool` is the active tool's id. `width` and `height` are the selection's size
+on the page in points, square to the page even when its bounding box is rotated. With Direct Selection, the
+measurements include selected anchors and any whole objects. They follow `usePreviewBounds` and are omitted
+when the selection has no measurable bounds. `boundsApproximate` is true when the bounds reach the transformed geometry or preview effect work limit
+and use an estimate. `readout` is included when the tool has its own value to show:
 
 - `{kind: "drag", dx, dy, distance, angle}` while the Selection, Direct Selection or Group Selection tool moves the
   selection, or the Gradient tool draws a gradient vector on the art.
@@ -6679,10 +6680,11 @@ Lengths are in points. A drag's `angle` is in degrees counter-clockwise from the
 selection's bounding box as the drag has carried it, in document coordinates. A param is an error. In the app's panel, X and Y show the
 pointer's position from the rulers' zero point, or `center` during a Rotate, Reflect or Shear tool drag. W and H show
 the selection's size, `dx` and `dy` during a drag (with the distance and the angle under them), or the Scale tool's
-percentages. The Zoom tool adds the view's magnification and the Paintbrush its brush's name. Several selected objects
-show only the fill, stroke and type values they share, and Show Options adds a tint's swatch and percentage and the
-name of a gradient's swatch. The number formats, the rows shown between drags and the Direct Selection and Group
-Selection readouts are VectorCraft's own. Behavior reference: the Info panel overview in the
+percentages. Between drags, Show Options measures the pointer's distance and angle from the center of the selection's
+bounding box at its stored angle. The Zoom tool adds the view's magnification and the Paintbrush its brush's name.
+Several selected objects show only the fill, stroke and type values they share. Show Options adds a tint's swatch
+and percentage and the name of a gradient's swatch. The number formats, the rows shown between drags and the Direct
+Selection and Group Selection readouts are VectorCraft's own. Behavior reference: the Info panel overview in the
 [archived user guide](https://web.archive.org/web/20220911143322/https://helpx.adobe.com/pdf/cs6/illustrator_reference.pdf#page=76).
 
 ```json
@@ -11783,6 +11785,51 @@ records the `basis` used, so a recorded action replays in the same frame; a save
 journal entry recorded before it) plays along the page's axes, as it did when it was recorded. `object.transformAgain` repeats the transform's page matrix, also after Reset Bounding Box. The Scale
 and Reflect dialogs, the Transform and Properties panels' flips, the Scale tool and the Reflect tool's default axis
 and Shift steps follow the box the same way; a Reflect axis drawn with the tool is the line drawn on the page.
+
+The X, Y, W and H fields of the Transform panel, Properties and the Control bar and the Info panel's W and H measure the
+selection square to the page, also after a rotation: a 100 × 50 pt rectangle turned 90° shows W 50 and H 100, and
+turned 45° shows 106.066 × 106.066. The bounding box and its handles stay turned. The size shown beside the pointer
+during a handle drag is the projection of the dragged box onto the page axes. A W or H typed in the panels or Control
+bar applies `object.setBounds` with `basis: "page"` to size the selection about its page-aligned reference point.
+Those numeric previews pass `clampPreview: false` so they can go below the handle drag minimum.
+With preview clamping enabled for whole-object sizing, page basis applies the minimum to the magnitude of a mirrored scale.
+Box basis clamps nonnegative scales. In an unlinked Page preview, if one scale reaches the
+minimum, the other can still fit its requested dimension. `clampPreview: false` disables the minimum scale.
+With Use Preview Bounds, a negative size adds twice any fixed margin that increases the measured size to the
+requested magnitude, regardless of the minimum scale.
+The command accepts `basis: "box"` by default, which uses the bounding box's stored angle, or `basis: "page"`.
+Nonuniform resizes fit rebuilt Repeat layout and live corners in the requested frame. Repeat copies are laid out
+in document space, then measured along the requested axes. This includes flipped grid copies that rebuild nested
+Repeat layouts inside symbols.
+For either basis, a size edit is refused when measuring exact bounds exceeds the work limit. The allowance includes
+path geometry, Repeat layout and copies, and symbol effects and nine-slice placements in Preview Bounds. Position edits can
+use the approximate readout, which can miss edges of rebuilt art.
+With directly selected anchors and no copy, either basis uses the page-aligned bounds of the selected anchors
+and any whole objects. Page sizing measures the resized objects together with the moved anchors before applying
+the fit. If pixel snapping leaves the fit more than half a point off its target, the same selection is tried at
+the nearest whole-point size. Page sizing retains the requested reflection. With Preview Bounds, Page sizing
+accounts for fixed visual margins when rounding the geometric size and compares the result with the fitted visual target.
+The retry is kept only if it comes closer. Pixel-aligned Global Edit partners qualify the fit for a retry only
+when they receive the resize. The comparison uses rebuilt linked dimensions, connector routes
+at their bound ports after Global Edit propagates, and Objects on Path members at their stops. Resized copies
+are measured at their own path stops when attached, with any connector bindings released. Box sizing measures whole
+objects along their resulting box axes after placement. Page sizing uses the page axes throughout.
+With either basis, a proportional edit fits the requested side when resizing recuts legacy rounded rectangles inside a symbol.
+With `"page"`, an unlinked one-side edit scales along the page axes and slants art rotated away from them. A proportional
+edit fits the requested side with a single scale on both axes (see Constrain proportions). With geometric bounds,
+an unlinked edit uses a scale of one on a zero-size axis. With Preview Bounds on, an unlinked edit can change
+a dimension that comes entirely from a scalable stroke.
+For example, a 100 pt vertical line with a 10 pt butt-cap stroke can reach 20 pt wide with scales of 4 along x
+and 1 along y. If a fixed stroke supplies the entire visible size of a linked edit's leading axis, the edit reports an error.
+With Use Registration Point for Symbol, typing W or H for a symbol instance uses its registration point.
+When that point differs from the nearest box reference, the edit passes it as `origin: [x, y]`. If `origin`
+is omitted or `null`, the edit uses the reference point. An `origin` must be two finite numbers
+and cannot be combined with `x`, `y`, or a direct selection of anchor points that move on their own. Pixel alignment
+applies after the edit and takes precedence over either point. A page-based edit or an edit with an explicit origin
+reports a `warning` if snapping moves geometry or rounds a painted stroke, including when Objects on Path places its
+members again. A pixel-aligned symbol instance can snap if the edit leaves it at its natural size without rotation or
+shear. A reflection across one axis is allowed.
+
 With the Reflect tool, a plain click (a `pointer_gesture` `down` and `up` without Alt) sets the first point of an axis, and a second
 click reflects the selection across the line through both points as one `object.transform` and one undo step. An
 Alt-click opens the Reflect dialog and sets no axis, so the plain click after it sets a first point. With
@@ -11814,9 +11861,12 @@ counter-clockwise direction on the page and the 0° starting value are VectorCra
 
 `object.distort` maps the corners of `from` (TL, TR, BR, BL) onto `corners`, which are page coordinates. With
 `angle` (counter-clockwise degrees), `from` is a box in the frame turned by that angle, as a rotated object's bounding
-box is; without `from`, that box is the selection's bounds measured in the turned frame. An `angle` that is not a
-number is an error. Without `angle`, `from` is a box on the page, as before. The Free Transform tool's Perspective Distort and Free Distort send the selection's turned box
-this way, so after a rotation they start from the corners the canvas shows.
+box is; without `from`, that box is the selection's bounds measured in the turned frame. Supply `from` when exact
+measurement reaches its work limit. The command journal saves any inferred box for replay. Reusable actions measure
+the selection at playback unless the original call supplied `from`. Journal steps without a saved source box also
+measure the selection at playback. Without `angle`, `from` is a box on the page. An `angle`
+that is not a number is an error. The Free Transform tool's Perspective Distort and Free Distort send the selection's
+turned box, so after a rotation they start from the corners the canvas shows.
 
 After the warp, each warped object's bounding box stands at the angle the warp turns the object's own x axis to at
 the object's center, as measured before the warp. This covers the objects inside a warped group, compound path or clip
@@ -11972,14 +12022,16 @@ It returns `{ids}`, the objects whose property changed. While the property is on
   of an Objects on Path group snaps again after the group places it on its path.
 - When the snap would leave a width or height given to `object.setBounds` (the Transform fields) more than half a
   point off, `object.setBounds` tries the whole size nearest it and keeps that result only when its snapped size is
-  nearer the size given. Without `proportional`, the misses of the width and height given are added together. 2 mm
+  nearer the fitted size. Page sizing rounds the geometry under fixed preview margins, compares visual magnitudes
+  when Preview Bounds is on, and preserves reflections. Without `proportional`, the
+  misses of the width and height given are added together. 2 mm
   (5.67 pt) on a rectangle whose sides both snap gives 6 pt. A side not given is not rounded on its own and does not
-  count toward how near a size is, though the snap can still change its size. With `proportional`, the width leads
-  when it is given and the height otherwise; the other side follows it in proportion, and only the leading side counts
-  toward how near a size is (3 × 20 pt given a width of 5.67 pt becomes 6 × 40 pt). The size measured includes the snap
-  of pixel-aligned symbols' instances left at their natural size. When a width and height given are in the proportion
-  the objects have, the second size keeps that proportion and only the side the snap leaves further off counts; the
-  snap after it can still change the proportion. A side without a horizontal or vertical segment at its edge is not
+  count toward how near a size is, though the snap can still change its size. With `proportional`, only the leading
+  side counts toward how near a size is. The retry adjusts both requested dimensions by the same factor. For example,
+  a 3 × 20 pt path given a width of 5.67 pt becomes 6 × 40 pt. The size measured includes the snap
+  of pixel-aligned symbols' instances left at their natural size. Without `proportional`, when the signed width and
+  height requests give both axes the same scale, the retry keeps that proportion and uses only the side further off. The snap
+  after it can still change the proportion. A side without a horizontal or vertical segment at its edge is not
   snapped itself, but a curve there moves with an anchor it shares with a snapped segment, so its size can differ from
   the size given.
 - A live rectangle, polygon, line or pie is moved and scaled as a whole to the snapped bounds, and stays live. A full
@@ -12563,6 +12615,8 @@ flyout's Use Preview Bounds), the Transform panel's and Control bar's X, Y, W an
 stroke (see Stroke bounds and clicks); off, they measure the paths. The three Align commands also take
 `bounds: "preview"|"geometric"` for one call. `object.setBounds` then sets the visual box: with Scale Strokes &
 Effects off a 100 pt wide rectangle with a 10 pt stroke set to `width: 220` gets a 210 pt path.
+When Direct Selection includes both anchors and whole objects, the selection bounds combine the anchor positions
+with the bounds of the whole objects, measured according to this preference.
 
 With Use Preview Bounds on, these measures take in each object as it is drawn after its geometry effects. A path is
 measured by its effected shape, and a fill or stroke with geometry effects of its own is measured by the shape it
@@ -12926,7 +12980,12 @@ Guides change where a snapped point lands:
 - `smartGuideColor` (`#ff3dfc` by default): the colour of the smart guides' lines and labels.
 - `alignmentGuides` (on by default): off, no line is drawn along the edge or centre the art lines up with; the art
   still snaps into line.
-- `anchorPathLabels` (on by default): off, no "anchor", "center", "path" or "align" label.
+- `anchorPathLabels` (on by default): off, no "anchor", "center", "path" or "align" label. With the Selection tool,
+  when the pointer is not over artwork or a selected path's anchor, the nearby "anchor" label requires View › Smart
+  Guides on and Pixel Preview off. For this label, an anchor on an editable path must be within 6 screen points of
+  the pointer, remain drawn at that spot after clipping and live effects, and be clear of any fill or image frame
+  in front of it. Locked art can cover the anchor. Hidden art, hidden templates, and zero-opacity art cannot cover
+  it. Each hover check has a work limit.
 - `measurementLabels` (on by default): off, no size or offset readout while drawing, moving (Free Transform's move
   too), dragging a ruler guide, drawing and resizing an artboard, or moving and resizing a slice.
 - `transformToolsGuides` (on by default): off, no readout while scaling, rotating or shearing with the Selection
@@ -16766,8 +16825,10 @@ Every object keeps the angle of its own axes (counter-clockwise degrees; `docume
 turn it with the object while its path geometry is still baked, so after a rotation the bounding box and its handles
 stay square to it, as in the reference app. `object.distort` turns it as the warp turns the object at its center
 (see Free Distort on a turned bounding box). `object.rotate {angle, absolute: true}` turns the selection to an angle
-(the Transform and Properties panels' Rotate field), and `object.setBounds` measures width, height and the reference
-point along the turned box (x, y stay page coordinates). Objects turned together share the box. A new group starts
+(the Transform and Properties panels' Rotate field), and `object.setBounds` with its default `basis: "box"` measures
+whole-object width, height and the reference point along the turned box. The x and y values stay in page coordinates.
+During an object edit without copy, directly selected anchors use page-aligned bounds. The panels' X, Y, W and H
+send `basis: "page"` and measure the box square to the page. Objects turned together share the box. A new group starts
 square to the page. `object.rotateBoundingBox {angle}` turns the selection's box by `angle` without moving the art
 (`absolute: true` turns it to `angle`; the menu's Rotate Bounding Box… asks for the angle). Selected objects with
 different angles get one shared angle, and the objects inside them keep their angle relative to them. A path of a
@@ -19060,11 +19121,16 @@ outside 0 to 100,000 pt opens at the nearer end.
 
 The link between W and H in the Transform panel, the Properties panel and the Control bar is the
 `constrainProportions` preference (`prefs.get` / `prefs.set`). With it on, those fields send `proportional: true`
-to `object.setBounds`, which scales the other dimension by the same factor; agents pass `proportional` themselves.
+to `object.setBounds` with `basis: "page"` to fit the requested dimension with a single scale on both axes.
+This also applies after Reset Bounding Box. A linked edit of a line's zero geometric dimension leaves the
+scale at one when Preview Bounds are off. If both dimensions are supplied, the dimension with size can lead.
+Fixed corner radii or fixed preview margins can change the resulting ratio of page width to height.
+For example, a rotated rounded rectangle keeps its corner radius with Scale Corners off, so its page height
+can change by a different factor than its page width. When calling the command, pass `proportional` and `basis` explicitly.
 
 ```json
 {"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"constrainProportions","value":true}}}
-{"name":"run_command","arguments":{"command":"object.setBounds","params":{"width":200,"proportional":true}}}
+{"name":"run_command","arguments":{"command":"object.setBounds","params":{"width":200,"proportional":true,"basis":"page"}}}
 ```
 
 ## Transform panel menu
@@ -21034,10 +21100,10 @@ Commands:
   whole shape, rounded corners are rounded before the cut, and the other kinds ignore both values. → `{id, shape}`.
 - `addon.pathtools.shape.set {id, …}` changes a parametric shape's numbers (the same keys; a new `kind` takes its own
   defaults for the values not given) and redraws it in place. With `reference` (0 to 8 on the 9-point grid of the
-  bounding box as `object.setBounds` measures it, rotated with rotated objects) and no `center`, that point of the box
-  keeps its place, as with the Transform panel's W and H; with `center`, the shape's center moves to it; otherwise the shape's center stays. Snapping to the pixel
-  grid and an attachment to a path apply after that, as they do for the Transform panel's W and H, and can move the
-  point. A `reference` outside 0 to 8 is an error. A new center, size or rotation moves, scales or turns the object as
+  bounding box, measured using the box's stored angle, which may differ from the shape's rotation) and no `center`,
+  that point of the box keeps its place. With `center`, the shape moves to that center. With both omitted, its center
+  stays in place. Snapping to the pixel grid and an attachment to a path apply afterward and can move the point.
+  A `reference` outside 0 to 8 is an error. A new center, size or rotation moves, scales or turns the object as
   a transform does: a linked opacity mask and placed gradients go with it, pattern tiles go with it when `patterns` (or
   General › Transform Pattern Tiles) is on, and strokes and effects scale when `strokes` (or Scale Strokes & Effects)
   is on. With no change it makes no step. → `{id, shape}` (its numbers now, so `{id}` alone reads them;
@@ -22420,10 +22486,11 @@ px, ft & in, m, yd, ft, Q, Ha) in that order, with the unit's key, its label, th
 text with it, rounded as the number fields round them (3 decimals in pt, px, picas, Q and Ha, 4 in the others). Pixels
 are points.
 
-`addon.units.selectionSize {}` gives the selection's width and height as the Transform panel shows them: the bounding
-box (rotated with rotated objects), the visual bounds with Use Preview Bounds, or the box around the selected anchor
-points with Direct Selection. It fails with nothing selected. Result: `{width, height}`, each as
-`addon.units.convert` gives a length.
+`addon.units.selectionSize {}` gives the selection's width and height as the Transform panel shows them: its bounds
+square to the page, using visual bounds with Use Preview Bounds. With Direct Selection, the bounds include
+selected anchors and any objects selected whole. It fails with nothing selected. Result: `{width, height}`, each as
+`addon.units.convert` gives a length. A readout that reaches the transformed geometry or preview effect work limit
+also includes `boundsApproximate: true`.
 
 The panel has one field per unit. A value typed in any field updates the others as it is typed, and text that does not
 read leaves them as they were. Each field's copy button puts its value on the clipboard, with the unit when Copy with

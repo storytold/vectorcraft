@@ -586,10 +586,15 @@ impl TextObject {
     fn reshape_area(&mut self, f: impl FnOnce(&mut PathData, Affine) -> bool) -> bool {
         matches!(self.kind, TextKind::Area { .. }) && self.reshape_local(f)
     }
+    /// Whether the object's transform can map an edit to its frame or type path.
+    pub fn can_reshape_path(&self) -> bool {
+        let det = self.xf.determinant();
+        det.is_finite() && det.abs() >= 1e-12 && matches!(self.kind, TextKind::Area { .. } | TextKind::OnPath { .. })
+    }
+
     /// [`Self::reshape_area`] for the area frame or type on a path's path.
     fn reshape_local(&mut self, f: impl FnOnce(&mut PathData, Affine) -> bool) -> bool {
-        let det = self.xf.determinant();
-        if !det.is_finite() || det.abs() < 1e-12 {
+        if !self.can_reshape_path() {
             return false;
         }
         let to_text = self.xf.inverse();

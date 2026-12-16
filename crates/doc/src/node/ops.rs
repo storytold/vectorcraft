@@ -412,8 +412,8 @@ impl Node {
         self.geometric(None)
     }
 
-    /// [`Node::geometric_bounds`] with each symbol instance measured as its transform applied to
-    /// its symbol's art box from `symbols`. An instance is measured as the square when its symbol
+    /// [`Node::geometric_bounds`] with each symbol instance measured by its artwork from `symbols`.
+    /// An instance is measured as the square when its symbol
     /// is missing, when its symbol or a symbol nested in its art holds an instance of itself, and
     /// when symbols nest 32 deep in its art.
     pub fn geometric_bounds_with(&self, symbols: &SymbolBoxes) -> Option<Rect> {
@@ -467,8 +467,12 @@ impl Node {
             }
             NodeKind::Image(im) => Some(im.xf.transform_rect_bbox(Rect::new(0.0, 0.0, im.width as f64, im.height as f64))),
             NodeKind::SymbolInstance { symbol, xf } => {
-                let art = symbols.and_then(|s| s.art(symbol)).map_or(SYMBOL_SQUARE, |a| a.geometric);
-                self.projected(Some(xf.transform_rect_bbox(art)))
+                let bounds = symbols.and_then(|s| s.placed_geometric(symbol, *xf)).unwrap_or_else(|| {
+                    // At the work limit this is an estimate of rebuilt live layouts.
+                    let art = symbols.and_then(|s| s.art(symbol)).map_or(SYMBOL_SQUARE, |a| a.geometric);
+                    xf.transform_rect_bbox(art)
+                });
+                self.projected(Some(bounds))
             }
             NodeKind::Blend { children, spec } => craft_geom::union_opt(union(children), spec.spine.as_ref().and_then(|s| s.bounds())),
             NodeKind::Envelope { content, kind, frame, options, .. } => crate::live::envelope_bounds(content, kind, **frame, *options),
@@ -477,6 +481,7 @@ impl Node {
             // copies out by the source's bounds measured without the document.
             NodeKind::Repeat(r) => match symbols {
                 None => r.bounds(None),
+                Some(symbols) if symbols.measures_exact_geometry() => r.bounds_in_frame(symbols, Affine::IDENTITY, false),
                 Some(symbols) => r.copies_bounds(union(r.repeated())?, Some(symbols.document())),
             },
             NodeKind::PlacedDocument(p) => Some(p.bounds()),
@@ -514,7 +519,9 @@ impl Node {
     /// in [`Node::reach_bounds_with`]. In boxes made by [`SymbolBoxes::with_brush_art`], the box of
     /// an instance whose art holds brushed strokes grows by as far as their brush art can paint. In
     /// boxes made by [`SymbolBoxes::without_art_strokes`], an instance is measured as its art's
-    /// geometric box placed by its transform, grown by its own strokes.
+    /// geometric box placed by its transform, grown by its own strokes. With
+    /// [`SymbolBoxes::with_exact_geometry`], these boxes follow oblique and rebuilt outlines.
+    /// At the work limit, the rectangle is an estimate and can miss edges of rebuilt artwork.
     pub fn visual_bounds_with(&self, symbols: &SymbolBoxes) -> Option<Rect> {
         self.visual(Some(symbols))
     }
@@ -595,7 +602,7 @@ impl Node {
     /// ([`crate::NodeExtras::clip_intersect`]) the box of the region where its visible members
     /// overlap, measured when the engine has registered how ([`crate::hit::set_clip_region`]), else
     /// the box all of its visible members' boxes share; `None` when they share none.
-    fn clip_box(&self, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
+    pub(crate) fn clip_box(&self, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
         if !matches!(self.kind, NodeKind::Group { clip: false, .. }) || !self.extras().clip_intersect {
             return self.geometric(symbols);
         }
@@ -660,13 +667,16 @@ impl Node {
                 let o = crate::live::max_outset(content, symbols);
                 self.geometric(symbols).map(|b| b.inflate(o, o))
             }
+            NodeKind::Repeat(r) if symbols.is_some_and(SymbolBoxes::measures_exact_geometry) => r.bounds_in_frame(symbols?, Affine::IDENTITY, true),
             NodeKind::Repeat(r) => {
                 let o = crate::live::max_outset(r.repeated(), symbols);
                 self.geometric(symbols).map(|b| b.inflate(o, o))
             }
             NodeKind::Path { .. } | NodeKind::Compound { .. } => self.stroked_by(&self.appearance, symbols),
             NodeKind::SymbolInstance { symbol, xf } => {
-                let b = match symbols.and_then(|s| Some((s, s.art(symbol)?))) {
+                let art = symbols.and_then(|s| Some((s, s.art(symbol)?)));
+                let rebuilt = art.and_then(|(s, art)| s.rebuilt_visual(symbol, *xf, art));
+                let b = rebuilt.unwrap_or_else(|| match art {
                     Some((s, art)) if !s.art_strokes() => xf.transform_rect_bbox(art.geometric),
                     // A symbol drawn at other than its natural size goes through its 9-slice guides.
                     Some((s, art)) if moves_only(*xf) && s.document().symbol_slice_map_of(symbol, art.geometric, *xf).is_none() => {
@@ -674,7 +684,9 @@ impl Node {
                     }
                     Some((s, art)) => {
                         let placed = xf.transform_rect_bbox(art.geometric);
-                        match s.placed_visual(symbol, *xf).or_else(|| s.sliced_visual(symbol, *xf)) {
+                        let visual =
+                            (!s.geometric_work_limit_hit()).then(|| s.placed_visual(symbol, *xf).or_else(|| s.sliced_visual(symbol, *xf))).flatten();
+                        match visual {
                             Some(v) => v.union(placed),
                             // Art placed through 9-slice guides can draw outside `placed`.
                             None => s
@@ -685,7 +697,7 @@ impl Node {
                         }
                     }
                     None => xf.transform_rect_bbox(SYMBOL_SQUARE),
-                };
+                });
                 let o = self.appearance.outset() + symbols.map_or(0.0, |s| s.brush_pad(symbol));
                 self.projected(Some(b)).map(|b| b.inflate(o, o))
             }
