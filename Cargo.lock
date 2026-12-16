@@ -1364,6 +1364,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-cfb"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=0c5dc4d0b3f94e8cf0e53a4d511774790d2a472a#0c5dc4d0b3f94e8cf0e53a4d511774790d2a472a"
+
+[[package]]
 name = "craft-cloud-ui"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=a4363336e19f4bdace98c2a4ea05e420e02ebe1c#a4363336e19f4bdace98c2a4ea05e420e02ebe1c"
@@ -8661,6 +8666,7 @@ dependencies = [
  "cfb",
  "chrono",
  "craft-cdr",
+ "craft-cfb",
  "craft-codepage",
  "craft-doc",
  "craft-docpath",
