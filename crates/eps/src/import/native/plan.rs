@@ -546,14 +546,18 @@ type Placed = Vec<(String, At)>;
 /// place, and copies two cells (a point) apart or more never are.
 const SAME_PLACE: f64 = 0.5;
 
-/// The page's words a made text object has taken. A word is taken as many times as the text object
-/// spells it ([`spelling`], one time after another, never two overlapping), so a word it shows once
-/// is one of the page's text objects that draw it, and another one is left. The page's copies of a
-/// word at one place (it paints type once for its fill and again for its stroke) take it once.
+/// The page's words that made type's text (a made text object's, or a threaded frame's share) has
+/// taken. A word is taken as many times as the text spells it ([`spelling`], one time after another,
+/// never two overlapping), so a word the text shows once is one of the page's text objects that draw
+/// it, and another one is left. It is found in the text's spelling, as made type is matched, so a
+/// piece of a word, or two words the page joined, is found too, and words don't take from each
+/// other: a word inside another the text spells is found there too, and the order the page gives
+/// them in doesn't change what is found. The page's copies of a word at one place (it paints type
+/// once for its fill and again for its stroke, line by line or in two passes) take it once.
 #[derive(Default)]
 struct Takes(std::collections::HashMap<String, Taken>);
 
-/// One word a made text object has taken: where in its spelling the next time it spells it is
+/// One word made type's text has taken: where in the text's spelling the next time it spells it is
 /// looked for, and the places on the page that took it ([`Place`]).
 #[derive(Default)]
 struct Taken {
@@ -566,13 +570,13 @@ struct Taken {
 type Place = (i64, i64, [i64; 5], usize);
 
 impl Takes {
-    /// Take the words of one of the page's text objects that the text object, spelled `spelled`, has
-    /// left, leaving the others in `words`.
+    /// Take the words of one of the page's text objects that made type's text, spelled `spelled`,
+    /// has left, leaving the others in `words`.
     fn take(&mut self, words: &mut Placed, spelled: &str) {
         words.retain(|(w, at)| !self.take_one(w, *at, spelled));
     }
 
-    /// Take the page's word `w` at `at`, if a copy of it there took it already or the text object
+    /// Take the page's word `w` at `at`, if a copy of it there took it already or made type's text
     /// spells it once more.
     fn take_one(&mut self, w: &str, ([a, b, c, d, x, y], size, k): At, spelled: &str) -> bool {
         let taken = match self.0.get_mut(w) {
@@ -1079,6 +1083,10 @@ mod tests {
             NodeKind::Text(Box::new(TextObject::point(first, "TOP", CharStyle { size: 6.0, ..CharStyle::default() }))),
         ));
         assert!(left_out(vec![word(2, first), small]));
+        // So is a copy at the same start turned a little.
+        let mut turned = TextObject::point(first, "TOP", CharStyle { size: 8.0, ..CharStyle::default() });
+        turned.xf = Affine::new([0.998, 0.05, -0.05, 0.998, first.x, first.y]);
+        assert!(left_out(vec![word(2, first), Arc::new(Node::new(NodeId(3), NodeKind::Text(Box::new(turned))))]));
     }
 
     /// The page's word that type on a path's own box holds takes the word from its text first: a
@@ -1110,7 +1118,14 @@ mod tests {
             warn.iter().any(|w| w == PAGE_TYPE_LEFT_OUT)
         };
         assert!(!left_out(&[vec![on_path.clone()]]));
-        assert!(left_out(&[vec![on_path], vec![on_glyphs]]));
+        assert!(left_out(&[vec![on_path.clone()], vec![on_glyphs.clone()]]));
+        // The path's box takes its words first, whatever the order of the page's objects.
+        assert!(left_out(&[vec![on_glyphs], vec![on_path.clone()]]));
+        // What the path's box holds is never refused: two words there clear against one, as before.
+        let again = word(4, Point::new(60.0, 108.0));
+        let c = again.visual_bounds().unwrap();
+        assert!(near(path, c) >= 0.5 * c.area() && c.intersect(a).is_zero_area(), "{a:?} {c:?}");
+        assert!(!left_out(&[vec![on_path], vec![again]]));
     }
 
     /// The object's own path frames turned area type where the path is on the page: the frame is
