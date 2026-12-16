@@ -1305,6 +1305,47 @@ fn a_typed_rotation_keeps_its_thousandths_in_every_3d_dialog() {
     }
 }
 
+/// The Up arrow in Rotation X, Y and Z steps by a tenth of a degree in Revolve and by a hundredth in the other 3D
+/// effects, from a typed 35.264° to the next step.
+#[test]
+fn the_up_arrow_steps_a_rotation_by_its_old_step_in_every_3d_dialog() {
+    use craft::ui::contract::Role;
+    const ROWS: [(&str, &str); 3] = [("rotationX", "Rotation X"), ("rotationY", "Rotation Y"), ("rotationZ", "Rotation Z")];
+    for (effect, expected) in [
+        (REVOLVE, 35.3),
+        (EXTRUDE, 35.27),
+        (INFLATE, 35.27),
+        (ROTATE, 35.27),
+        (CLASSIC_EXTRUDE, 35.27),
+        (CLASSIC_REVOLVE, 35.27),
+        (CLASSIC_ROTATE, 35.27),
+    ] {
+        let mut h = drawn(SQUARE, effect);
+        h.set("__page", json!("rotation"));
+        for (key, name) in ROWS {
+            let field = |h: &ThreeD| {
+                let tree = h.fixture.tree();
+                h.fixture
+                    .by_role(Role::SPIN_BUTTON)
+                    .into_iter()
+                    .find(|t| tree.name_of(t.node) == Some(name))
+                    .unwrap_or_else(|| panic!("{effect}: no {name} field"))
+            };
+            let target = field(&h);
+            h.fixture.click(&target);
+            h.fixture.key(Key::A, Modifiers::COMMAND).type_text(&crate::tests::regional_text("35.264")).key(Key::Tab, Modifiers::NONE);
+            h.settle();
+            let target = field(&h);
+            h.fixture.click(&target);
+            h.fixture.key(Key::ArrowUp, Modifiers::NONE);
+            h.settle();
+            let stepped = h.json(key).as_f64();
+            assert!(stepped.is_some_and(|v| (v - expected).abs() < 1e-9), "{effect} {key}: Up moves 35.264 to {expected}: {stepped:?}");
+        }
+        h.cancel();
+    }
+}
+
 /// Choosing an isometric preset applies its exact tilt, atan(1/√2), and opening the dialog again and pressing OK
 /// leaves it unrounded. A document saved with a tilt of 35.26° still shows the preset's name.
 #[test]
