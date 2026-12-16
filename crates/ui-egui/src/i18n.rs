@@ -741,6 +741,12 @@ pub(crate) fn msg_list(warnings: &[String]) -> String {
     remembered_in(&LAST, warnings, |lang| warnings.iter().map(|warning| message(lang, warning)).collect::<Vec<_>>().join("; "))
 }
 
+/// Translate a print receipt and each warning it shows before joining them for display.
+pub(crate) fn msg_print_parts(parts: &[String]) -> String {
+    static LAST: LastMessage = Mutex::new(None);
+    remembered_in(&LAST, parts, |lang| parts.iter().map(|part| message(lang, part)).collect::<Vec<_>>().join(" — "))
+}
+
 /// Translate an export status and its file-manager error with one status-bar cache entry.
 pub(crate) fn msg_with_reveal_error(status: &str, error: &str) -> String {
     remembered(&[status, error], |lang| format!("{} ({})", message(lang, status), message(lang, error)))

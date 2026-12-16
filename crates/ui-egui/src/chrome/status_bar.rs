@@ -1061,6 +1061,11 @@ pub(crate) fn status_message(app: &VectorcraftApp) -> String {
     {
         return crate::i18n::msg_list(warnings);
     }
+    if let Some((original, parts)) = &app.ui.status_print_parts
+        && original == status
+    {
+        return crate::i18n::msg_print_parts(parts);
+    }
     if let Some((original, notice)) = &app.ui.status_plugin_event
         && original == status
     {
