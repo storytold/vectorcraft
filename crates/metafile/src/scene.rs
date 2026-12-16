@@ -1,8 +1,9 @@
 //! The document walk both writers share: each visible object over the region becomes drawing
 //! operations ([`Op`]) in paint order, in document space. What a format can't hold is decided
-//! here once: with clipping (EMF), gradients become images clipped to what they paint and
-//! patterns their tiles clipped to the shape; without (WMF), clipped art is written whole and
-//! gradients and patterns as one colour.
+//! here once: with clipping (EMF), gradients other than contour become images clipped to what
+//! they paint and patterns become tiles clipped to the shape. Without clipping (WMF), clipped
+//! art is written whole and gradients and patterns as one colour. Contour gradients are written
+//! as one colour in both formats.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -36,6 +37,7 @@ const RASTER_FX: &str = "raster effects (shadows, glows, blurs, feathering) are 
 const CLIPPING: &str = "clipping masks are not applied: the art they clip is written whole";
 const DISTORTED_IMAGES: &str = "images changed by Perspective Distort or Free Distort are written as the nearest parallelogram";
 const FLAT_GRADIENTS: &str = "gradients are written as one colour, the average of their stops";
+const FLAT_CONTOUR_GRADIENTS: &str = "contour gradients in metafile output are converted to one colour, the average of their stops";
 const FLAT_PATTERNS: &str = "pattern fills are written as one colour";
 const TOO_MANY_TILES: &str = "pattern fills past 250,000 tiles in all are written as one colour";
 const TOO_MANY_GRADIENT_PIXELS: &str = "gradients past 64,000,000 pixels in all are written as one color";
@@ -384,7 +386,7 @@ impl<'a> Scene<'a> {
     fn fill(&mut self, bp: &BezPath, rule: FillRule, paint: &Paint, opacity: f32, bounds: Rect) {
         match paint {
             Paint::None => {}
-            Paint::Gradient(g) if self.clips => {
+            Paint::Gradient(g) if self.clips && g.gradient.kind != GradientKind::Contour => {
                 if !self.gradient(bp, rule, g, opacity, bounds) {
                     self.warn(TOO_MANY_GRADIENT_PIXELS);
                     self.flat_fill(bp, rule, paint, opacity);
@@ -455,7 +457,7 @@ impl<'a> Scene<'a> {
             Paint::None => None,
             Paint::Solid { color, .. } => Some(rgb_of(color)),
             Paint::Gradient(g) => {
-                self.warn(FLAT_GRADIENTS);
+                self.warn(if g.gradient.kind == GradientKind::Contour { FLAT_CONTOUR_GRADIENTS } else { FLAT_GRADIENTS });
                 let stops = &g.gradient.stops;
                 let n = stops.len().max(1) as f64;
                 let sum = stops.iter().map(|s| rgb_of(&s.color)).fold([0.0; 3], |a, c| [0, 1, 2].map(|i| a[i] + f64::from(c[i])));

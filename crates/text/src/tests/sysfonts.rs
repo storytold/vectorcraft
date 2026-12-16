@@ -653,7 +653,7 @@ fn rescanning_reloads_fallback_and_searched_faces_written_again() {
     let searched = FontDb::with_font_dirs(vec![dir.clone()]);
     assert_eq!(searched.load_system_fonts(), 1);
     let read = searched.read_unloaded_file(&file, u64::MAX).faces.into_iter().next().unwrap();
-    let read = searched.load_read_face(read);
+    let read = searched.load_read_face(read).expect("the file is unchanged since the read");
     write_again(&file, &first);
     searched.load_system_fonts();
     assert!(searched.face_by_id(read.id()).is_none(), "the searched face of the old version is dropped");
