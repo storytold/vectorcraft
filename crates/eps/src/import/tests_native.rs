@@ -6281,6 +6281,34 @@ fn a_line_the_page_draws_slanted_is_the_type_of_the_text_objects_set_along_it() 
     assert!(left_out(&r), "{:?}", r.warnings);
 }
 
+/// A ligature along a line the page draws as one piece is the word of a text object only where the
+/// page names the letters it draws. The page draws "fine" with its "fi" as one glyph: named `fi`, a
+/// glyph whose letters are known, it is the text object's "fine" and nothing is noted as left out;
+/// named `uniE028` (a private-use character), at the same place, it could stand for other letters,
+/// so the page's word keeps the loss note.
+#[test]
+fn a_ligature_along_a_line_is_its_text_object_s_word_only_where_its_letters_are_known() {
+    let doc = sans_text_document(&[("20\r", 0, (8161.5, 8180.0), (0.0, 0.0), 0.0), ("fine\r", 0, (8203.5, 8180.0), (0.0, 0.0), 0.0)]);
+    let art = native_with_text(&layer("Art", true, &(text_object(0) + &text_object(1))), &doc);
+    let open = |glyph: &str| {
+        // The page's font with code 127 naming the ligature glyph, under the font's own name.
+        let page = format!(
+            "0 1 0 0 setcmykcolor /SourceSans3-Regular findfont dup length dict copy \
+             dup /Encoding StandardEncoding 256 array copy dup 127 /{glyph} put put /SourceSans3-Regular exch definefont \
+             14 scalefont setfont 20 61.5 moveto (20          \\177ne) show"
+        );
+        import(&eps(&page, &art)).unwrap()
+    };
+    let left_out = |r: &crate::import::Imported| r.warnings.iter().any(|w| w.contains("some of the page's type has no text object in the layers"));
+    let r = open("fi");
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    assert_eq!(text_of(&r.document.layers[0]).iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["20", "fine"], "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|w| crate::is_loss(w)), "{:?}", r.warnings);
+    let r = open("uniE028");
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    assert!(left_out(&r) && r.warnings.iter().any(|w| crate::is_loss(w)), "{:?}", r.warnings);
+}
+
 /// A ligature the page shows by a glyph its font's encoding names `uniE028` (a private-use
 /// character, without the letters it stands for) is the letters of its text object: the page's type
 /// has one, and nothing is noted as left out.

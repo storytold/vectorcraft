@@ -1,7 +1,7 @@
 use super::layers::closed_where_ends_meet;
 use super::slots::{
     Content, MAX_PAIRS, OUTLINE_REACH, PAGE_TYPE_LEFT_OUT, PAGE_TYPE_UNCHECKED, SlotInfo, assign, covered, drawn_box, extent, join_pieces, letters,
-    private_use, same_type, word_pieces, words,
+    same_type, word_pieces, words,
 };
 use super::{Affine, Arc, Node, NodeId, NodeKind, Point, Rect, Story, TextKind};
 
@@ -597,26 +597,37 @@ fn in_its_own_font(n: &Node) -> bool {
 }
 
 /// Is `page` (a word of the page's type) `made` (a made text object's word, as it shows)? Written the
-/// same, case and marks too, where each private-use character of `page` stands for one or more
-/// characters: a ligature glyph the page names that way ("Qual\u{E028}y" for "Quality", see
-/// [`word_pieces`]). Linear in the words' length.
+/// same, case and marks too, where a ligature the page names by a character Unicode gives its
+/// letters ([`ligature_letters`]: "\u{FB01}ne" for "fine") stands for those letters, or for itself.
+/// A private-use character, which a page names a ligature glyph by when its font gives the glyph no
+/// letters ("Qual\u{E028}y", see [`word_pieces`]), is only itself: which letters it draws isn't
+/// known, so a word round it with the same letters either side ("Quality", "Qualify") isn't taken
+/// as the page's, and the page's word keeps the loss note. Linear in the words' length.
 fn written_as(page: &str, made: &str) -> bool {
-    let mut parts = page.split(private_use);
-    let Some(first) = parts.next() else { return page == made };
-    let Some(mut rest) = made.strip_prefix(first) else { return false };
-    // Each part after a ligature: the ligature takes at least one character, then the part follows
-    // as early as it can (the last one ends the word).
-    let mut parts = parts.peekable();
-    while let Some(part) = parts.next() {
-        let Some(c) = rest.chars().next() else { return false };
-        rest = &rest[c.len_utf8()..];
-        if parts.peek().is_none() {
-            return rest.ends_with(part);
-        }
-        let Some(at) = rest.find(part) else { return false };
-        rest = &rest[at + part.len()..];
+    let mut rest = made;
+    for c in page.chars() {
+        // Made type has the ligature's letters, or the ligature's character itself.
+        let Some(after) = ligature_letters(c).and_then(|letters| rest.strip_prefix(letters)).or_else(|| rest.strip_prefix(c)) else {
+            return false;
+        };
+        rest = after;
     }
     rest.is_empty()
+}
+
+/// The letters of `c` if it is one of the Latin ligatures Unicode has a character for (U+FB00 to
+/// U+FB04 and U+FB06: ff, fi, fl, ffi, ffl, st), which a page names a font's ligature glyph by (the
+/// glyph names `fi` and `fl` read so).
+fn ligature_letters(c: char) -> Option<&'static str> {
+    Some(match c {
+        '\u{FB00}' => "ff",
+        '\u{FB01}' => "fi",
+        '\u{FB02}' => "fl",
+        '\u{FB03}' => "ffi",
+        '\u{FB04}' => "ffl",
+        '\u{FB06}' => "st",
+        _ => return None,
+    })
 }
 
 /// Each word of the page's text object `o` as it is written (split at spaces) with where the
@@ -633,8 +644,8 @@ fn words_drawn(o: &[Arc<Node>]) -> Vec<(String, Placed)> {
         }
         let text = t.plain_text();
         // Each word with the bytes of `text` it spans, in order (`word` is a slice of `text` after
-        // the words before it). A ligature the page names by a private-use character stays in its
-        // word ([`written_as`]).
+        // the words before it). A ligature glyph stays in its word, whatever character the page
+        // names it by ([`written_as`]).
         let mut words: Vec<(&str, std::ops::Range<usize>, Option<Rect>)> = vec![];
         let mut at = 0;
         for word in text.split_whitespace() {
@@ -663,10 +674,11 @@ fn words_drawn(o: &[Arc<Node>]) -> Vec<(String, Placed)> {
 /// words `written` (a made text object's, as it shows them) where `page` (the object's words with
 /// where the page draws each, [`words_drawn`]) has them following one another, none of them one
 /// another text object took there (`claimed`, by the index of the page's word), each still left,
-/// written the same (case and marks too, a ligature the page names by a private-use character
-/// standing for its letters: [`written_as`]), running the way the made type's lines run (within about a
-/// degree), and drawn in about the place `made` where the made type draws: it holds half of each
-/// word's box and the words half of it, or round them across the line as far as strokes reach.
+/// written the same (case and marks too, a ligature Unicode gives the letters of standing for
+/// them, a private-use character for nothing but itself: [`written_as`]), running the way the made
+/// type's lines run (within about a degree), and drawn in about the place `made` where the made
+/// type draws: it holds half of each word's box and the words half of it, or round them across the
+/// line as far as strokes reach.
 /// The boxes are compared square to the made type's lines, so on a slanted line they don't grow
 /// along it. Whether they were taken (and their places marked in `claimed`); nothing is otherwise.
 fn take_words_drawn_at(page: &[(String, Placed)], claimed: &mut [bool], left: &mut Vec<String>, written: &[String], made: Placed) -> bool {
@@ -1057,16 +1069,29 @@ mod tests {
             assert!(!take(&mut state, written, x0, x1), "{written:?}");
             assert_eq!(state, all());
         }
-        // A ligature the page names by a private-use character is the letters it stands for, at
-        // least one: "Qual\u{E028}y" is "Quality", its pieces "qual" and "y" taken from those left,
-        // but not "Qualy" or "Quantity".
-        let page_lig = [word("Qual\u{E028}y", 0.0), word("here", 100.0)];
-        let lig = || (vec!["qual".to_string(), "y".to_string(), "here".to_string()], vec![false; 2]);
-        for (written, taken) in [("Quality", true), ("Qualy", false), ("Quantity", false), ("quality", false)] {
+        // A ligature the page names by a character Unicode gives the letters of is those letters:
+        // "Of\u{FB01}ce" is "Office", its piece taken from those left, but not "Offce" or "Ofce". One
+        // named by a private-use character draws letters nobody knows: "Qual\u{E028}y" is neither
+        // "Quality" nor "Qualify", which have the same letters round it, and its pieces stay left.
+        // Only made type with that character itself is that word.
+        let lig_page = [word("Of\u{FB01}ce", 0.0), word("Qual\u{E028}y", 100.0), word("here", 200.0)];
+        let lig = || (["of\u{FB01}ce", "qual", "y", "here"].map(String::from).to_vec(), vec![false; 3]);
+        for (written, x0, taken) in [
+            ("Office", 0.0, true),
+            ("Offce", 0.0, false),
+            ("Ofce", 0.0, false),
+            ("Of\u{FB01}ce", 0.0, true),
+            ("Quality", 100.0, false),
+            ("Qualify", 100.0, false),
+            ("Qualy", 100.0, false),
+            ("Qual\u{E028}y", 100.0, true),
+        ] {
             let (mut left, mut claimed) = lig();
             let w = [written.to_string()];
-            assert_eq!(take_words_drawn_at(&page_lig, &mut claimed, &mut left, &w, level(Rect::new(0.0, 0.0, 20.0, 14.0))), taken, "{written}");
-            assert_eq!(left.len(), if taken { 1 } else { 3 }, "{written}");
+            let made = level(Rect::new(x0, 0.0, x0 + 20.0, 14.0));
+            assert_eq!(take_words_drawn_at(&lig_page, &mut claimed, &mut left, &w, made), taken, "{written}");
+            let pieces = if x0 == 0.0 { 1 } else { 2 };
+            assert_eq!(left.len(), if taken { 4 - pieces } else { 4 }, "{written}");
         }
         // A word in a box many times its size isn't the word.
         assert!(!take(&mut all(), &["20"], 0.0, 320.0));
