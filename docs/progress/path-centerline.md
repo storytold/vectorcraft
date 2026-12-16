@@ -1,0 +1,18 @@
+# Centerline paths
+
+Path Precision Tools can approximate center paths from closed filled paths and compound paths with
+`addon.pathtools.centerline`. A half-tolerance binary mask supplies the medial skeleton; short terminal branches are
+pruned before curve fitting. Source fills become strokes, with mean sampled width or a sampled variable-width
+profile on open branches, with round caps and joins. Rings remain closed; variable-width rings are refused.
+Source strokes and effects are ignored. The command refuses unsupported input and
+work beyond its explicit budgets before changing artwork.
+
+The menu entry is enabled through Show Centerline Command in Preferences, off by default. Automation remains
+available while the menu entry is hidden. The standard parameter dialog supplies themed, keyboard-accessible
+fields and Preview, Cancel and OK through the existing dialog host. Each accepted edit is one undo step.
+
+Each object is limited to 200,000 source anchors, 4,000,000 mask cells, 512 skeleton nodes, 1,024 skeleton branches
+and 200,000 fitted anchors. Cell-anchor tests across the command are limited to 200,000,000. Clipping boundaries
+and components too small to produce a center path are refused. Cancellation is cooperative through sampling,
+distance calculation, thinning, graph extraction and fitting. Errors preserve the whole selection. The result is
+an approximation rather than exact reconstruction of arbitrary outlines.

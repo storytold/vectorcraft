@@ -26,6 +26,8 @@
 
 mod distance;
 mod graph;
+#[cfg(test)]
+mod mask_tests;
 mod thin;
 
 use craft_geom::{PathData, Point};
@@ -33,6 +35,143 @@ use craft_geom::{PathData, Point};
 use crate::Raster;
 use crate::fit;
 use crate::logo::Style;
+
+/// A fitted branch of a binary shape's medial skeleton, in mask-pixel coordinates.
+#[derive(Clone, Debug)]
+pub struct CenterlineBranch {
+    pub path: PathData,
+    /// Mean diameter measured at the branch's skeleton samples, in pixels.
+    pub width: f64,
+    /// Normalized arc positions and diameter factors relative to `width` (empty for closed rings).
+    pub widths: Vec<(f64, f64)>,
+}
+
+/// Fit the medial skeleton of a binary mask. The caller chooses the pixel size in document
+/// units. `tolerance` and `minimum_branch_length` are in pixels. Closed skeleton rings retain
+/// their topology; terminal branches shorter than the requested minimum are removed.
+pub fn mask_centerlines(
+    mask: &[bool],
+    width: usize,
+    height: usize,
+    tolerance: f64,
+    minimum_branch_length: f64,
+) -> Result<Vec<CenterlineBranch>, crate::TraceError> {
+    mask_centerlines_watched(mask, width, height, tolerance, minimum_branch_length, || false)
+}
+
+/// Extract centerlines with cooperative cancellation between stages, thinning rounds and branches.
+pub fn mask_centerlines_watched(
+    mask: &[bool],
+    width: usize,
+    height: usize,
+    tolerance: f64,
+    minimum_branch_length: f64,
+    mut cancelled: impl FnMut() -> bool,
+) -> Result<Vec<CenterlineBranch>, crate::TraceError> {
+    let invalid = || crate::TraceError::Decode("invalid centerline mask or fitting parameters".into());
+    let n = width.checked_mul(height).filter(|&n| n > 0 && n <= 4_000_000 && n == mask.len()).ok_or_else(invalid)?;
+    if !tolerance.is_finite() || tolerance <= 0.0 || !minimum_branch_length.is_finite() || minimum_branch_length < 0.0 {
+        return Err(invalid());
+    }
+    if !mask.iter().any(|&on| on) {
+        return Ok(vec![]);
+    }
+    let complex = || crate::TraceError::TooComplex { max: 200_000 };
+    let mut grid = Grid::from_mask(mask, width, height).ok_or_else(complex)?;
+    if grid.on.len() > n.saturating_mul(4).max(16) {
+        return Err(complex());
+    }
+    if cancelled() {
+        return Err(crate::TraceError::Cancelled);
+    }
+    let distances = distance::squared_watched(&grid.on, grid.w, grid.h, &mut cancelled);
+    if cancelled() {
+        return Err(crate::TraceError::Cancelled);
+    }
+    let distances = distances.ok_or_else(complex)?;
+    if !thin::thin_watched(&mut grid, &mut cancelled) {
+        return Err(crate::TraceError::Cancelled);
+    }
+    if grid.on.iter().enumerate().any(|(i, &on)| on && grid.degree(i) == 0) {
+        return Err(crate::TraceError::Decode("a component is too small to have a centerline".into()));
+    }
+    let graph = graph::build_watched(&grid, &distances, &mut cancelled);
+    if cancelled() {
+        return Err(crate::TraceError::Cancelled);
+    }
+    let mut graph = graph.ok_or_else(complex)?;
+    if graph.nodes.len() > 512 {
+        return Err(crate::TraceError::TooComplex { max: 512 });
+    }
+    if graph.branches.len() > 1024 {
+        return Err(crate::TraceError::TooComplex { max: 1024 });
+    }
+    let simplified = graph.simplify_watched(width.max(height) as f64, &mut cancelled);
+    if cancelled() {
+        return Err(crate::TraceError::Cancelled);
+    }
+    simplified.ok_or_else(complex)?;
+    let degrees = graph.degrees().ok_or_else(complex)?;
+    let style = Style { tol: tolerance, max_dev: tolerance.max(0.5), snap: false, restore: None, ..Style::default() };
+    let mut result = vec![];
+    let mut anchors = 0usize;
+    for branch in graph.branches {
+        if cancelled() {
+            return Err(crate::TraceError::Cancelled);
+        }
+        let terminal = branch.ends.iter().flatten().any(|&i| degrees.get(i).copied() == Some(1));
+        if terminal && branch.length() < minimum_branch_length {
+            continue;
+        }
+        let mut points = branch.pts.clone();
+        if branch.closed
+            && let Some(&first) = points.first()
+        {
+            points.push(first);
+        }
+        let mut segments = vec![];
+        let mut at = 0;
+        while at + 1 < points.len() {
+            if cancelled() {
+                return Err(crate::TraceError::Cancelled);
+            }
+            let end = (at + 255).min(points.len() - 1);
+            let part = fit::fit_piece(&points[at..=end], &style, true);
+            if segments.len().checked_add(part.len()).is_none_or(|n| n > 200_000) {
+                return Err(complex());
+            }
+            segments.extend(part);
+            at = end;
+        }
+        let Some(sub) = fit::subpath(&segments, branch.closed) else {
+            return Err(complex());
+        };
+        let path = PathData::single(sub);
+        anchors = anchors.checked_add(path.anchor_count()).filter(|&n| n <= 200_000).ok_or_else(complex)?;
+        let width = branch.d.iter().map(|d| (2.0 * d - 1.0).max(1.0)).sum::<f64>() / branch.d.len().max(1) as f64;
+        let length = branch.length();
+        let mut along = 0.0;
+        let stride = (branch.pts.len() / 512).max(1);
+        let mut widths = vec![];
+        for (i, point) in branch.pts.iter().enumerate() {
+            if i > 0 {
+                along += point.distance(branch.pts[i - 1]);
+            }
+            if i % stride == 0 || i + 1 == branch.pts.len() {
+                let diameter = branch.d.get(i).copied().map_or(width, |d| (2.0 * d - 1.0).max(1.0));
+                widths.push(((along / length.max(1e-9)).clamp(0.0, 1.0), diameter / width.max(1e-9)));
+            }
+        }
+        if branch.closed {
+            widths.clear();
+        }
+        result.push(CenterlineBranch { path, width, widths });
+    }
+    if cancelled() {
+        return Err(crate::TraceError::Cancelled);
+    }
+    Ok(result)
+}
 
 /// One line of a colour layer: its centre lines and the width to stroke them with.
 pub(crate) struct Line {
@@ -60,7 +199,9 @@ pub(crate) fn lines(
     style: &Style,
 ) -> (Vec<bool>, Vec<Line>) {
     let mut out = vec![];
-    let Some(n) = w.checked_mul(h).filter(|&n| n > 0 && n as u64 <= crate::MAX_PIXELS && n == labels.len()) else { return (vec![], out) };
+    let Some(n) = w.checked_mul(h).filter(|&n| n > 0 && n as u64 <= crate::MAX_PIXELS && n == labels.len()) else {
+        return (vec![], out);
+    };
     let mut thin = vec![false; n];
     if w == 0 || h == 0 || !max_width.is_finite() || max_width <= 0.0 || !ink.iter().all(|v| v.is_finite()) {
         return (thin, out);
@@ -91,10 +232,16 @@ pub(crate) fn lines(
                 }
             }
         }
-        let Some(g) = Grid::from_component(&comp, w) else { continue };
-        let Some(left) = cells_left.checked_sub(g.w.saturating_mul(g.h)) else { break };
+        let Some(g) = Grid::from_component(&comp, w) else {
+            continue;
+        };
+        let Some(left) = cells_left.checked_sub(g.w.saturating_mul(g.h)) else {
+            break;
+        };
         cells_left = left;
-        let Some(dt) = distance::squared(&g.on, g.w, g.h) else { continue };
+        let Some(dt) = distance::squared(&g.on, g.w, g.h) else {
+            continue;
+        };
         let widest = 2.0 * f64::from(dt.iter().copied().fold(0.0f32, f32::max)).sqrt() - 1.0;
         let found = if widest > max_width {
             // A wider shape keeps its wide part as an area; its thin features are lines.
@@ -131,8 +278,12 @@ fn arm_lines(
     let mut out = vec![];
     for arm in arms(g, dt, w, max_width).unwrap_or_default() {
         let pixels: Vec<usize> = arm.iter().map(|&(i, _)| i).collect();
-        let Some(ag) = Grid::from_component(&pixels, w) else { continue };
-        let Some(left) = cells_left.checked_sub(ag.w.saturating_mul(ag.h)) else { break };
+        let Some(ag) = Grid::from_component(&pixels, w) else {
+            continue;
+        };
+        let Some(left) = cells_left.checked_sub(ag.w.saturating_mul(ag.h)) else {
+            break;
+        };
         *cells_left = left;
         let mut cut = vec![false; ag.on.len()];
         for &(i, at_cut) in &arm {
@@ -140,7 +291,9 @@ fn arm_lines(
                 *c = at_cut;
             }
         }
-        let Some(adt) = distance::squared(&ag.on, ag.w, ag.h) else { continue };
+        let Some(adt) = distance::squared(&ag.on, ag.w, ag.h) else {
+            continue;
+        };
         if 2.0 * f64::from(adt.iter().copied().fold(0.0f32, f32::max)).sqrt() - 1.0 > max_width {
             continue;
         }
@@ -249,7 +402,6 @@ impl Grid {
         }
         Some(g)
     }
-    #[cfg(test)]
     fn from_mask(mask: &[bool], w: usize, h: usize) -> Option<Self> {
         if w.checked_mul(h)? != mask.len() {
             return None;
@@ -361,7 +513,9 @@ fn trace_line(
                 continue;
             }
             let upright = d.x.abs() >= d.y.abs();
-            let Some(across) = ink.across(*old.get(i)?, upright) else { continue };
+            let Some(across) = ink.across(*old.get(i)?, upright) else {
+                continue;
+            };
             *r.pts.get_mut(i)? = *old.get(i)? + if upright { kurbo::Vec2::new(0.0, across.middle) } else { kurbo::Vec2::new(across.middle, 0.0) };
             widths.push(across.width * if upright { d.x.abs() } else { d.y.abs() } / d.hypot());
             read += 1;
@@ -382,7 +536,9 @@ fn trace_line(
                 continue;
             }
             let n = r.pts.len();
-            let at = |i: usize| if k == 0 { i.min(n - 1) } else { n - 1 - i.min(n - 1) };
+            let at = |i: usize| {
+                if k == 0 { i.min(n - 1) } else { n - 1 - i.min(n - 1) }
+            };
             // The last points of a wide line's skeleton turn towards a corner of its end: the end
             // lies where the line was going a width back, and they are put on that line.
             let back = (width.round().clamp(0.0, n as f64) as usize + 2).max(3);
