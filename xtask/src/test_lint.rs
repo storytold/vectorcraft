@@ -53,8 +53,11 @@
 //!   loop, and the delay inside a closure passed to `spawn` whose thread handle the test drops;
 //! * `wall-clock`: an assertion in test code whose condition or compared operands read the clock
 //!   (`Instant::now()`, `SystemTime::now()`, `.elapsed()`), or that expects a wait to time out.
-//!   The rule skips Tokio's controllable clock and skips `.elapsed()` in files that use Tokio's
-//!   `Instant`. It checks `timed_out()` on condition variable waits and error checks such as
+//!   The rule skips Tokio's controllable clock. It decides each `.elapsed()` by its receiver: a
+//!   local or parameter of the standard `Instant` or `SystemTime` reads the clock, while one of
+//!   Tokio's `Instant` or of a type the file gives an inherent `elapsed` method does not. When the
+//!   receiver cannot be resolved, it skips `.elapsed()` in modules that use Tokio's `Instant`.
+//!   It checks `timed_out()` on condition variable waits and error checks such as
 //!   `is_err()` or a `Timeout` variant on channel and future waits. It skips Tokio timeouts in
 //!   `#[tokio::test(start_paused = true)]` tests. An assertion may read the value directly or
 //!   through a local in scope, including a value assigned to it in a branch, loop or closure that
@@ -10488,6 +10491,36 @@ fn wall_clock_hits(file: &File) -> Vec<Hit> {
         .filter(|&at| active(at) && item_at(m, at).is_some_and(|(name, _, _, _)| name == b"timeout"))
         .map(|at| modules.at(at))
         .collect();
+    // Whether a cfg gate that may be off in a test build covers `at` but not `use_at`.
+    let gated = |at: usize, use_at: usize| {
+        let covers = |cfg: &CfgSpan, at: usize| cfg.span.0 <= at && at <= cfg.span.1;
+        file.cfgs
+            .iter()
+            .any(|cfg| covers(cfg, at) && !covers(cfg, use_at) && cfg_expr_value(&cfg.pred, &|atom| (atom == "test").then_some(true)) != Some(true))
+    };
+    let own_elapsed: Vec<OwnElapsed> = functions
+        .iter()
+        .copied()
+        .filter(|&at| active(at) && item_at(m, at).is_some_and(|(name, _, _, _)| name == b"elapsed"))
+        .filter_map(|at| {
+            let ty = impl_self_type(m, at)?;
+            let module = modules.at(at);
+            // The block that holds the `impl`, unless it is the module's own.
+            let (_, start) = enclosing_block(m, at)?;
+            let block = enclosing_block(m, start)
+                .map(|(open, _)| open)
+                .filter(|&open| Some(open) != module)
+                .and_then(|open| Some((open, matching(m, open)?)));
+            Some((ty, module, block, at))
+        })
+        .collect();
+    // The parameter lists of the functions in test code, by the opening brace of their bodies.
+    let params: Vec<(usize, Option<(usize, usize)>)> = functions
+        .iter()
+        .copied()
+        .filter(|&at| in_regions(&file.regions, at))
+        .filter_map(|at| item_at(m, at).map(|(_, _, open, _)| (open, fn_params(m, at, open))))
+        .collect();
     // The bodies of the functions in test code, for the locals an assertion reads.
     let bodies: Vec<(usize, usize)> = functions
         .into_iter()
@@ -10550,9 +10583,25 @@ fn wall_clock_hits(file: &File) -> Vec<Hit> {
                 })
             };
             let module = modules.at(a.at);
-            let elapsed =
+            // An `.elapsed()` whose receiver cannot be resolved reads the clock unless the module uses Tokio's `Instant`.
+            let module_elapsed =
                 !tokio_clock_uses.contains(&module) && !time_modules.iter().any(|i| i.item == "Instant" && i.tokio && i.visible_in(a.at, module));
-            let reads = |f, t| clock_read_spans(operands, f, t, elapsed, &tokio_path, &time_modules, &modules);
+            let scope = ElapsedScope {
+                body: body.copied(),
+                params: body.and_then(|&(open, _)| params.iter().find(|&&(o, _)| o == open)).and_then(|&(_, p)| p),
+                active: &binding_active,
+                gated: &gated,
+                tokio_path: &tokio_path,
+                imports: &time_modules,
+                modules: &modules,
+                own_elapsed: &own_elapsed,
+            };
+            let elapsed = |at| match elapsed_receiver(operands, at, &scope) {
+                Receiver::Clock(sources) => Some(sources),
+                Receiver::NotClock => None,
+                Receiver::Unknown => module_elapsed.then(Vec::new),
+            };
+            let reads = |f, t| clock_read_spans(operands, f, t, &elapsed, &tokio_path, &time_modules, &modules);
             let reads_local =
                 |code: &[u8], name: &str, decl, from, to| names_local(code, name.as_bytes(), from, to, &patterns, |at| visible(name, decl, at));
             let mut lets: Vec<_> = checked
@@ -10641,12 +10690,13 @@ fn starts_paused(attr: &[u8]) -> bool {
     })
 }
 
-/// The compared clock readings and their contributing imports in `m[from..to]`.
+/// The compared clock readings and their contributing imports in `m[from..to]`. `elapsed` gives the
+/// sources of an `.elapsed()` call at an offset that reads the clock, or `None` when it does not.
 fn clock_read_spans(
     m: &[u8],
     from: usize,
     to: usize,
-    elapsed: bool,
+    elapsed: &dyn Fn(usize) -> Option<Vec<(usize, usize)>>,
     tokio_path: &dyn Fn(usize) -> bool,
     imports: &[TimeImport],
     modules: &ModuleIndex,
@@ -10654,24 +10704,18 @@ fn clock_read_spans(
     let mut spans = vec![];
     for (at, name, method) in calls_at(m, from, to) {
         if method {
-            if elapsed && name == "elapsed" && compared(m, from, at) {
+            if name == "elapsed"
+                && compared(m, from, at)
+                && let Some(sources) = elapsed(at)
+            {
                 spans.push((at, at));
+                spans.extend(sources);
             }
             continue;
         }
         let path = m[..at].trim_ascii_end();
         let Some(head) = path.strip_suffix(b"::").map(<[u8]>::trim_ascii_end).filter(|_| name == "now") else { continue };
-        let n = head.iter().rev().take_while(|&&c| is_ident(c)).count();
-        let (prefix, ty) = head.split_at(head.len() - n);
-        let qualified = prefix.trim_ascii_end().ends_with(b"::");
-        let import = if qualified {
-            time_module_qualifier(prefix).and_then(|name| time_import_at(at, imports, modules, "", name))
-        } else {
-            time_import_at(at, imports, modules, "Instant", ty).or_else(|| time_import_at(at, imports, modules, "SystemTime", ty))
-        };
-        if (CLOCK_TYPES.contains(&ty) || !qualified && import.is_some())
-            && !import.is_some_and(|i| i.tokio)
-            && (ty != b"Instant" || !tokio_path(prefix.len()))
+        if let Some(PathClock::Std(import)) = path_clock(m, head.len(), at, tokio_path, imports, modules)
             && compared(m, from, at)
         {
             spans.push((at, at));
@@ -10681,6 +10725,369 @@ fn clock_read_spans(
         }
     }
     spans
+}
+
+/// The clock that a type path reads.
+enum PathClock<'a> {
+    /// The standard clock, with the import that names its type, if any.
+    Std(Option<&'a TimeImport>),
+    /// Tokio's controllable clock, with the import that names its type, if any.
+    Tokio(Option<&'a TimeImport>),
+}
+
+/// The clock of the type path that ends at `end`: `Instant`, `SystemTime`, a path to either or an
+/// imported name for either, looked up where it is used, at `at`.
+fn path_clock<'a>(
+    m: &[u8],
+    end: usize,
+    at: usize,
+    tokio_path: &dyn Fn(usize) -> bool,
+    imports: &'a [TimeImport],
+    modules: &ModuleIndex,
+) -> Option<PathClock<'a>> {
+    let head = &m[..end];
+    let n = head.iter().rev().take_while(|&&c| is_ident(c)).count();
+    let (prefix, ty) = head.split_at(head.len() - n);
+    let qualified = prefix.trim_ascii_end().ends_with(b"::");
+    let import = if qualified {
+        time_module_qualifier(prefix).and_then(|name| time_import_at(at, imports, modules, "", name))
+    } else {
+        // The nearest import of the name, whichever clock type it brings in.
+        [time_import_at(at, imports, modules, "Instant", ty), time_import_at(at, imports, modules, "SystemTime", ty)]
+            .into_iter()
+            .flatten()
+            .max_by_key(|i| (i.open, !i.glob))
+    };
+    if !(CLOCK_TYPES.contains(&ty) || !qualified && import.is_some()) {
+        return None;
+    }
+    if import.is_some_and(|i| i.tokio) || ty == b"Instant" && tokio_path(prefix.len()) {
+        return Some(PathClock::Tokio(import));
+    }
+    Some(PathClock::Std(import))
+}
+
+/// What an `.elapsed()` call's receiver is resolved against.
+struct ElapsedScope<'a> {
+    /// The body of the function the assertion is in.
+    body: Option<(usize, usize)>,
+    /// That function's parameter list, from its `(` to its `)`.
+    params: Option<(usize, usize)>,
+    /// Whether a `let` at an offset is active in this build.
+    active: &'a dyn Fn(usize) -> bool,
+    /// Whether an offset is under a cfg gate that may be off in a test build and that does not
+    /// also cover the second offset.
+    gated: &'a dyn Fn(usize, usize) -> bool,
+    tokio_path: &'a dyn Fn(usize) -> bool,
+    imports: &'a [TimeImport],
+    modules: &'a ModuleIndex,
+    /// The types that the file gives an `elapsed` method of their own.
+    own_elapsed: &'a [OwnElapsed<'a>],
+}
+
+/// A type that the file gives an `elapsed` method of its own: its name, the module of its `impl`,
+/// the block that holds the `impl` when a function body does, and the offset of the method.
+type OwnElapsed<'a> = (&'a [u8], Option<usize>, Option<(usize, usize)>, usize);
+
+impl ElapsedScope<'_> {
+    /// The nearest `impl` that gives the type `name`, used at `at`, an `elapsed` method of its own
+    /// in every build that has `at`: `Some(Some(open))` for one in an enclosing block that opens at
+    /// `open`, `Some(None)` for one at module level.
+    fn own_elapsed_at(&self, name: &[u8], at: usize) -> Option<Option<usize>> {
+        let module = self.modules.at(at);
+        self.own_elapsed
+            .iter()
+            .filter(|&&(ty, impl_module, block, method)| {
+                ty == name && impl_module == module && !(self.gated)(method, at) && block.is_none_or(|(open, close)| open < at && at < close)
+            })
+            .map(|&(_, _, block, _)| block.map(|(open, _)| open))
+            .max()
+    }
+}
+
+/// Whether an `.elapsed()` call's receiver reads the clock.
+enum Receiver {
+    /// It holds a standard clock reading; the spans are the `let` or parameter that says so.
+    Clock(Vec<(usize, usize)>),
+    /// It holds Tokio's clock or a value of a type with its own `elapsed`.
+    NotClock,
+    /// It cannot be resolved.
+    Unknown,
+}
+
+/// Whether the `.elapsed()` call at `at` reads the clock, decided by the local or parameter it is
+/// called on: its type annotation, or the value its `let` binds.
+fn elapsed_receiver(m: &[u8], at: usize, scope: &ElapsedScope<'_>) -> Receiver {
+    let Some(receiver) = m[..at].trim_ascii_end().strip_suffix(b".").map(<[u8]>::trim_ascii_end) else { return Receiver::Unknown };
+    let n = receiver.iter().rev().take_while(|&&c| is_ident(c)).count();
+    let (before, name) = receiver.split_at(receiver.len() - n);
+    let before = before.trim_ascii_end();
+    if n == 0 || name[0].is_ascii_digit() || name == b"self" || before.ends_with(b".") || before.ends_with(b"::") {
+        return Receiver::Unknown;
+    }
+    let Some((open, close)) = scope.body.filter(|&(open, close)| open < at && at < close) else { return Receiver::Unknown };
+    let body = &m[open..=close];
+    let decl = let_binding_for(body, name, at - open, &|x| (scope.active)(x + open));
+    // A later `let` under a cfg gate may bind the receiver instead in some builds.
+    if let_binding_for(body, name, at - open, &|_| true) != decl {
+        return Receiver::Unknown;
+    }
+    let inner = inner_binding(body, &String::from_utf8_lossy(name), at - open);
+    match (decl, inner) {
+        (Some(decl), inner) if inner.is_none_or(|inner| inner < decl) => let_receiver(m, open + decl, scope),
+        (None, None) => param_receiver(m, name, scope),
+        _ => Receiver::Unknown,
+    }
+}
+
+/// Whether the plain local that the `let` at `at` binds holds a clock reading.
+fn let_receiver(m: &[u8], at: usize, scope: &ElapsedScope<'_>) -> Receiver {
+    let start = at + 3;
+    let end = let_pattern_end(m, start);
+    let annotation = annotation_start(m, start, end);
+    let pattern = m[start..annotation].trim_ascii();
+    let pattern = pattern.strip_prefix(b"mut").filter(|rest| rest.first().is_some_and(u8::is_ascii_whitespace)).map_or(pattern, <[u8]>::trim_ascii);
+    if pattern.is_empty() || !pattern.iter().all(|&c| is_ident(c)) {
+        return Receiver::Unknown;
+    }
+    let statement = (at, statement_end(m, at));
+    if annotation < end {
+        match type_receiver(m, annotation + 1, end, scope) {
+            Receiver::Clock(mut sources) => {
+                sources.push(statement);
+                return Receiver::Clock(sources);
+            }
+            Receiver::NotClock => return Receiver::NotClock,
+            Receiver::Unknown => {}
+        }
+    }
+    if m.get(end) != Some(&b'=') {
+        return Receiver::Unknown;
+    }
+    let (from, to) = (end + 1, statement.1);
+    // Only the calls of the value's own chain decide its type, not the arguments passed to them
+    // (`Instant::from_std(std::time::Instant::now())` is Tokio's).
+    let calls: Vec<_> = calls_at(m, from, to).into_iter().filter(|&(call, _, _)| enclosing_open(m, call).is_none_or(|o| o < from)).collect();
+    // `Instant::now()` or Tokio's `Instant::from_std(…)`, at the start of the value: the end of
+    // its type path.
+    let start = skip_ws(m, from);
+    let head = calls
+        .first()
+        .filter(|(_, name, method)| !method && (name == "now" || name == "from_std"))
+        .and_then(|&(call, _, _)| Some(m[..call].trim_ascii_end().strip_suffix(b"::")?.trim_ascii_end().len()));
+    let keeps_type =
+        |calls: &[(usize, String, bool)]| calls.iter().all(|(_, name, method)| *method && INSTANT_KEEPING_CALLS.contains(&name.as_str()));
+    // Tokio's `Instant::into_std` ends the chain with a standard clock reading.
+    if let [_, between @ .., (_, last, true)] = calls.as_slice()
+        && *last == "into_std"
+        && keeps_type(between)
+        && let Some(Ok(PathClock::Tokio(import))) = head.map(|end| resolved_path_clock(m, start, end, scope))
+    {
+        let mut sources = vec![statement];
+        sources.extend(import.into_iter().flat_map(|i| i.sources.iter().copied()));
+        return Receiver::Clock(sources);
+    }
+    // The head followed only by calls that keep the type. A `now` of a type with its own `elapsed`
+    // may return another type, so only a clock type decides.
+    let head = head.filter(|_| keeps_type(calls.get(1..).unwrap_or_default())).map(|end| resolved_path_clock(m, start, end, scope));
+    match head {
+        Some(Ok(PathClock::Std(import))) => {
+            let mut sources = vec![statement];
+            sources.extend(import.into_iter().flat_map(|i| i.sources.iter().copied()));
+            Receiver::Clock(sources)
+        }
+        Some(Ok(PathClock::Tokio(_))) => Receiver::NotClock,
+        _ if constructed_type(&m[from..to]).is_some_and(|ty| scope.own_elapsed_at(ty, start).is_some()) => Receiver::NotClock,
+        _ => Receiver::Unknown,
+    }
+}
+
+/// Methods of an `Instant` that give an `Instant` again, or unwrap one.
+const INSTANT_KEEPING_CALLS: &[&str] = &["checked_add", "checked_sub", "clone", "unwrap", "expect"];
+
+/// Whether the parameter `name` of the function the assertion is in holds a clock reading.
+fn param_receiver(m: &[u8], name: &[u8], scope: &ElapsedScope<'_>) -> Receiver {
+    let Some((open, close)) = scope.params else { return Receiver::Unknown };
+    for (from, to) in split_args(m, open + 1, close) {
+        let Some(colon) = (from..to).find(|&i| m[i] == b':' && m.get(i + 1) != Some(&b':') && m[i - 1] != b':') else { continue };
+        let pattern = m[from..colon].trim_ascii();
+        let pattern =
+            pattern.strip_prefix(b"mut").filter(|rest| rest.first().is_some_and(u8::is_ascii_whitespace)).map_or(pattern, <[u8]>::trim_ascii);
+        if pattern == name {
+            return match type_receiver(m, colon + 1, to, scope) {
+                Receiver::Clock(mut sources) => {
+                    sources.push((from, to));
+                    Receiver::Clock(sources)
+                }
+                other => other,
+            };
+        }
+    }
+    Receiver::Unknown
+}
+
+/// Whether the type written in `m[from..to]` (a path, optionally behind `&` or `&mut`) is a clock's.
+fn type_receiver(m: &[u8], from: usize, to: usize, scope: &ElapsedScope<'_>) -> Receiver {
+    let mut start = skip_ws(m, from);
+    if m.get(start) == Some(&b'&') {
+        start = skip_ws(m, start + 1);
+        if m[start..].starts_with(b"mut") && !m.get(start + 3).copied().is_some_and(is_ident) {
+            start = skip_ws(m, start + 3);
+        }
+    }
+    let end = start + m[start..to.max(start)].trim_ascii_end().len();
+    typed_clock(m, start, end, scope)
+}
+
+/// Whether a value of the type path in `m[start..end]` reads the clock. A path reads the standard
+/// clock when it is `std::time::Instant` or `std::time::SystemTime`, or a name an import of either
+/// brings in. Tokio's `Instant` and a type the file gives its own `elapsed` do not read it. Any other
+/// path, a bare `Instant` that no import names included (it may be an alias), is not resolved.
+fn typed_clock(m: &[u8], start: usize, end: usize, scope: &ElapsedScope<'_>) -> Receiver {
+    match resolved_path_clock(m, start, end, scope) {
+        Ok(PathClock::Std(import)) => Receiver::Clock(import.into_iter().flat_map(|i| i.sources.iter().copied()).collect()),
+        Ok(PathClock::Tokio(_)) => Receiver::NotClock,
+        Err(receiver) => receiver,
+    }
+}
+
+/// The clock that the type path in `m[start..end]` names for certain, or the [`Receiver`] that
+/// a nearer declaration decides: a type with its own `elapsed`, or a type, alias or cfg-gated
+/// import that may name another type.
+fn resolved_path_clock<'a>(m: &[u8], start: usize, end: usize, scope: &ElapsedScope<'a>) -> Result<PathClock<'a>, Receiver> {
+    if start >= end || !m[start..end].iter().all(|&c| is_ident(c) || c == b':' || c.is_ascii_whitespace()) {
+        return Err(Receiver::Unknown);
+    }
+    let path = norm(&m[start..end]);
+    let path = path.trim_start_matches("::");
+    let last = path.rsplit("::").next().unwrap_or(path).as_bytes();
+    let clock = path_clock(m, end, start, scope.tokio_path, scope.imports, scope.modules);
+    if !path.contains("::") {
+        let import_open = match &clock {
+            Some(PathClock::Std(Some(i)) | PathClock::Tokio(Some(i))) => Some(i.open),
+            _ => None,
+        };
+        let own = scope.own_elapsed_at(last, start);
+        // A type declared in an enclosing block is nearer than an alias or an import outside it.
+        if let Some(Some(block)) = own
+            && import_open.is_none_or(|open| open <= block)
+        {
+            return Err(Receiver::NotClock);
+        }
+        // An import inside a function body is nearer than the module's own declarations.
+        let module = scope.modules.at(start);
+        let nearer_import = import_open.is_some_and(|open| open != module.unwrap_or(0));
+        let in_module = |at| scope.modules.at(at) == module;
+        if !nearer_import {
+            if declares_alias(m, last, &in_module) {
+                return Err(Receiver::Unknown);
+            }
+            if own.is_some() {
+                return Err(Receiver::NotClock);
+            }
+            // A type the module declares may shadow an imported clock type.
+            if declares_type(m, last, &in_module) {
+                return Err(Receiver::Unknown);
+            }
+        }
+    }
+    // An import under a cfg gate that does not also cover the receiver may be missing from a build.
+    if let Some(PathClock::Std(Some(import)) | PathClock::Tokio(Some(import))) = &clock
+        && import.sources.iter().any(|&(from, _)| (scope.gated)(from, start))
+    {
+        return Err(Receiver::Unknown);
+    }
+    match clock {
+        // Another module's `Instant` (`fixture::Instant`, also of a local `mod fixture`, which has
+        // no `use` of its own) or an alias may not be the standard one.
+        Some(PathClock::Std(None)) if !matches!(path, "std::time::Instant" | "std::time::SystemTime") => Err(Receiver::Unknown),
+        Some(PathClock::Std(Some(import))) if import.sources.is_empty() => Err(Receiver::Unknown),
+        Some(clock) => Ok(clock),
+        None => Err(Receiver::Unknown),
+    }
+}
+
+/// The type a value expression builds when the whole expression is `Fake`, `Fake { … }` or
+/// `Fake(…)`, optionally behind `&`. A path (`other::Fake`), an associated function such as
+/// `Fake::new(…)` or a projection such as `Fake(…).0` may give another type, so they give `None`.
+fn constructed_type(init: &[u8]) -> Option<&[u8]> {
+    let init = init.trim_ascii();
+    let init = init.strip_prefix(b"&").map_or(init, <[u8]>::trim_ascii_start);
+    let len = init.iter().take_while(|&&c| is_ident(c)).count();
+    let (name, rest) = init.split_at(len);
+    let rest = rest.trim_ascii_start();
+    let whole = rest.is_empty() || matches!(rest.first(), Some(b'(' | b'{')) && matching(rest, 0) == Some(rest.len() - 1);
+    (whole && name.first().is_some_and(u8::is_ascii_uppercase)).then_some(name)
+}
+
+/// The type named by the inherent `impl` block whose body holds the item at `at`: `Fake` for
+/// `impl Fake` or `impl<T> Fake<T>`.
+fn impl_self_type(m: &[u8], at: usize) -> Option<&[u8]> {
+    let (open, start) = enclosing_block(m, at)?;
+    let mut header = m[start..open].trim_ascii();
+    // Outer attributes such as `#[cfg(test)]` come before `impl`.
+    while header.starts_with(b"#[") {
+        header = header[matching(header, 1)? + 1..].trim_ascii_start();
+    }
+    let mut rest = header.strip_prefix(b"impl").filter(|rest| !rest.first().copied().is_some_and(is_ident))?.trim_ascii_start();
+    if rest.first() == Some(&b'<') {
+        let mut depth = 0usize;
+        let close = rest.iter().position(|&c| {
+            match c {
+                b'<' => depth += 1,
+                b'>' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            depth == 0
+        })?;
+        rest = rest[close + 1..].trim_ascii_start();
+    }
+    // A trait's `elapsed` may be out of scope where it is called, so only inherent impls count.
+    if !words(rest, b"for", 0, rest.len()).is_empty() {
+        return None;
+    }
+    // A qualified path (`impl fixture::Instant`) names a type the receiver's bare name may not be.
+    let len = rest.iter().take_while(|&&c| is_ident(c)).count();
+    let name = &rest[..len];
+    (!name.is_empty() && !rest[len..].trim_ascii_start().starts_with(b"::")).then_some(name)
+}
+
+/// Whether the file declares a type alias named `name` at an offset `in_module` accepts.
+fn declares_alias(m: &[u8], name: &[u8], in_module: &dyn Fn(usize) -> bool) -> bool {
+    declares(m, &[b"type"], name, in_module)
+}
+
+/// Whether the file declares a `struct` or `enum` named `name` at an offset `in_module` accepts.
+fn declares_type(m: &[u8], name: &[u8], in_module: &dyn Fn(usize) -> bool) -> bool {
+    declares(m, &[b"struct", b"enum"], name, in_module)
+}
+
+/// Whether one of `keywords` followed by `name` appears at an offset `in_module` accepts.
+fn declares(m: &[u8], keywords: &[&[u8]], name: &[u8], in_module: &dyn Fn(usize) -> bool) -> bool {
+    keywords.iter().any(|keyword| {
+        words(m, keyword, 0, m.len()).into_iter().any(|at| {
+            let start = skip_ws(m, at + keyword.len());
+            in_module(at) && m[start..].starts_with(name) && !m.get(start + name.len()).copied().is_some_and(is_ident)
+        })
+    })
+}
+
+/// The parameter list of the function whose `fn` is at `at` and whose body opens at `open`.
+fn fn_params(m: &[u8], at: usize, open: usize) -> Option<(usize, usize)> {
+    let mut depth = 0usize;
+    let paren = (at + 2..open).find(|&i| match m[i] {
+        b'<' => {
+            depth += 1;
+            false
+        }
+        b'>' if m[i - 1] != b'-' => {
+            depth = depth.saturating_sub(1);
+            false
+        }
+        b'(' => depth == 0,
+        _ => false,
+    })?;
+    Some((paren, matching(m, paren)?))
 }
 
 /// The names a normalized use tree imports for `path`.
@@ -18394,6 +18801,138 @@ mod tests {
         for src in cases {
             assert_eq!(wall_clock_lines("crates/x/src/tests.rs", src), Vec::<usize>::new(), "{src}");
         }
+    }
+
+    #[test]
+    fn elapsed_is_decided_by_its_receiver() {
+        let projected = concat!(
+            "struct Sample(std::time::Instant);\n",
+            "impl Sample { fn elapsed(&self) -> Duration { Duration::ZERO } }\n",
+            "#[test]\nfn t() {\n",
+            "    let start = Sample(make_start()).0;\n",
+            "    assert!(start.elapsed() < LIMIT);\n}\n",
+        );
+        let local_type = concat!(
+            "type Instant = std::time::Instant;\n",
+            "#[test]\nfn fixture() {\n",
+            "    struct Instant;\n",
+            "    impl Instant { fn elapsed(&self) -> Duration { Duration::ZERO } }\n",
+            "    let start: Instant = Instant;\n",
+            "    assert!(start.elapsed() < LIMIT);\n}\n",
+            "#[test]\nfn t() {\n",
+            "    let start: Instant = make_start();\n",
+            "    assert!(start.elapsed() < LIMIT);\n}\n",
+        );
+        let fixture_conversion = concat!(
+            "use tokio::time::Instant;\n",
+            "struct Sample;\n",
+            "impl Sample {\n",
+            "    fn now() -> Self { Self }\n",
+            "    fn into_std(self) -> Self { self }\n",
+            "    fn elapsed(&self) -> Duration { Duration::ZERO }\n}\n",
+            "#[test]\nfn t() {\n",
+            "    let start = Sample::now().into_std();\n",
+            "    assert!(start.elapsed() < LIMIT);\n}\n",
+        );
+        assert_eq!(
+            [projected, local_type, fixture_conversion].map(|src| wall_clock_lines("crates/x/src/tests.rs", src)),
+            [vec![6], vec![12], vec![]],
+        );
+
+        // A standard clock reading is reported in a module that also uses Tokio's `Instant`.
+        let reported = [
+            "use tokio::time::Instant;\n#[tokio::test]\nasync fn t() {\n    let start: std::time::Instant = make();\n    assert!(start.elapsed() < LIMIT);\n}\n",
+            "use tokio::time::Instant;\n#[tokio::test]\nasync fn t() {\n    let start = Instant::now().into_std();\n    assert!(start.elapsed() < LIMIT);\n}\n",
+            "use tokio::time::Instant;\n#[tokio::test]\nasync fn t() {\n    let mut start = std::time::Instant::now();\n    assert!(start.elapsed() < LIMIT);\n}\n",
+            "use tokio::time::Instant;\n#[test]\nfn t() {\n    let start = std::time::SystemTime::now();\n    assert!(start.elapsed().unwrap() < LIMIT);\n}\n",
+        ];
+        for src in reported {
+            assert_eq!(wall_clock_lines("crates/x/src/tests.rs", src), [5], "{src}");
+        }
+        let helper = "#[cfg(test)]\nmod tests {\n    use tokio::time::Instant;\n    fn wait(start: std::time::Instant) {\n        assert!(start.elapsed() < LIMIT);\n    }\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/lib.rs", helper), [5], "a parameter of the standard clock's type");
+        // Another module's `Instant` with its own `elapsed` does not hide the standard one.
+        let sibling = "mod fake {\n    pub struct Instant;\n    impl Instant { pub fn elapsed(&self) -> Duration { Duration::ZERO } }\n}\n#[cfg(test)]\nmod tests {\n    fn wait(start: std::time::Instant) {\n        assert!(start.elapsed() < LIMIT);\n    }\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/lib.rs", sibling), [8], "a standard path is the standard type");
+        let alias =
+            sibling.replace("    fn wait(start: std::time::Instant) {", "    type Instant = std::time::Instant;\n    fn wait(start: Instant) {");
+        assert_eq!(wall_clock_lines("crates/x/src/lib.rs", &alias), [9], "another module's `impl Instant` is another type");
+        // An associated function of a type with its own `elapsed` may return a standard reading.
+        let factory = "struct Sample;\nimpl Sample { fn elapsed(&self) -> Duration { Duration::ZERO } }\n#[test]\nfn t() {\n    let start = Sample::started_at();\n    assert!(start.elapsed() < LIMIT);\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", factory), [6]);
+        // A trait's `elapsed` does not replace the inherent one of an alias of the standard type.
+        let trait_on_alias = "type Instant = std::time::Instant;\ntrait Since { fn elapsed(&self) -> Duration; }\nimpl Since for Instant { fn elapsed(&self) -> Duration { Duration::ZERO } }\n#[test]\nfn t() {\n    let start: Instant = make();\n    assert!(start.elapsed() < LIMIT);\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", trait_on_alias), [7]);
+        // An `impl` of another module's type does not exempt a bare name that an alias gives the standard type.
+        let qualified_impl = "mod fixture { pub struct Instant; }\nimpl fixture::Instant { fn elapsed(&self) -> Duration { Duration::ZERO } }\ntype Instant = std::time::Instant;\n#[test]\nfn t() {\n    let start: Instant = make();\n    assert!(start.elapsed() < LIMIT);\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", qualified_impl), [7]);
+        // A binding under a cfg gate may hold the standard clock in some builds.
+        let gated_let = "#[test]\nfn t() {\n    struct Fake;\n    impl Fake { fn elapsed(&self) -> Duration { Duration::ZERO } }\n    let start = Fake;\n    #[cfg(unix)]\n    let start: std::time::Instant = make_start();\n    assert!(start.elapsed() < LIMIT);\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", gated_let), [8]);
+        // A trait's `elapsed` may be out of scope where it is called, so it does not exempt the receiver.
+        let trait_method = "struct Fake(u64);\nimpl Clock for Fake { fn elapsed(&self) -> Duration { Duration::from_millis(self.0) } }\n#[test]\nfn t() {\n    let fake = Fake(5);\n    assert_eq!(fake.elapsed(), Duration::from_millis(5));\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", trait_method), [6]);
+        // An alias in the body shadows the module's type with its own `elapsed`.
+        let alias_in_body = "struct Timer;\nimpl Timer { fn elapsed(&self) -> Duration { Duration::ZERO } }\n#[test]\nfn t() {\n    type Timer = std::time::Instant;\n    let start: Timer = make();\n    assert!(start.elapsed() < LIMIT);\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", alias_in_body), [7]);
+        // An import under the same cfg gate as the test is present wherever the test runs.
+        let same_gate = "#[cfg(unix)]\nmod tests {\n    use std::time::Instant as WallInstant;\n    use tokio::time::Instant;\n    #[tokio::test]\n    async fn t() {\n        let start: WallInstant = make();\n        assert!(start.elapsed() < LIMIT);\n    }\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", same_gate), [8]);
+        // A `now` of a type with its own `elapsed` may return the standard type.
+        let factory_now = "struct Fixture;\nimpl Fixture { fn now() -> std::time::Instant { std::time::Instant::now() } fn elapsed(&self) -> Duration { Duration::ZERO } }\n#[test]\nfn t() {\n    let start = Fixture::now();\n    assert!(start.elapsed() < LIMIT);\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", factory_now), [6]);
+        // An import in the body is nearer than the module's type of the same name.
+        let nearer_import = "struct Clock;\nimpl Clock { fn elapsed(&self) -> Duration { Duration::ZERO } }\n#[test]\nfn t() {\n    use std::time::Instant as Clock;\n    let start: Clock = make();\n    assert!(start.elapsed() < LIMIT);\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", nearer_import), [7]);
+        // An alias in another module does not shadow this module's import.
+        let other_module = "mod other {\n    type Instant = u64;\n}\nuse std::time::Instant;\n#[tokio::test]\nasync fn t() {\n    let start: Instant = make();\n    let other = tokio::time::Instant::now();\n    assert!(start.elapsed() < LIMIT);\n    drop(other);\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", other_module), [9]);
+        // An import in a nested block is nearer than a type the enclosing block declares.
+        let nested_import = "#[test]\nfn t() {\n    struct Timer;\n    impl Timer { fn elapsed(&self) -> Duration { Duration::ZERO } }\n    {\n        use std::time::Instant as Timer;\n        let start: Timer = make();\n        assert!(start.elapsed() < LIMIT);\n    }\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", nested_import), [8]);
+        // An `impl` under a cfg gate that the test does not share may be missing from its build.
+        let gated_impl = "#[cfg(unix)]\nstruct Timer;\n#[cfg(unix)]\nimpl Timer { fn elapsed(&self) -> Duration { Duration::ZERO } }\n#[cfg(not(unix))]\nuse std::time::Instant as Timer;\n#[test]\nfn t() {\n    let start: Timer = helper();\n    assert!(start.elapsed() < LIMIT);\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", gated_impl), [10]);
+        // The nearest import of a name decides, whichever clock type it brings in.
+        let nearest_type = "use tokio::time::Instant as Clock;\n#[tokio::test]\nasync fn t() {\n    use std::time::SystemTime as Clock;\n    let start: Clock = helper();\n    assert!(start.elapsed().unwrap() < LIMIT);\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", nearest_type), [6]);
+        // The import that makes `into_std` a conversion from Tokio's clock counts as a change to the hit.
+        let renamed = "use tokio::time::Instant as Clock;\n#[tokio::test]\nasync fn t() {\n    let start = Clock::now().into_std();\n    assert!(start.elapsed() < LIMIT);\n}\n";
+        let found: Vec<Hit> = lint_file("crates/x/src/tests.rs", renamed, &ctx()).into_iter().filter(|h| h.rule == Rule::WallClock).collect();
+        assert_eq!(found.iter().map(|h| (h.line, h.gates.clone())).collect::<Vec<_>>(), [(5, vec![1, 4, 5])]);
+        // The `let` of the receiver counts as a change to the hit.
+        let found: Vec<Hit> = lint_file("crates/x/src/tests.rs", reported[0], &ctx()).into_iter().filter(|h| h.rule == Rule::WallClock).collect();
+        assert_eq!(found.iter().map(|h| (h.line, h.gates.clone())).collect::<Vec<_>>(), [(5, vec![4, 5])]);
+        // Tokio's clock and a type with its own `elapsed` are not wall-clock reads.
+        let exempt = [
+            "use tokio::time::Instant;\n#[tokio::test]\nasync fn t() {\n    let start = Instant::now();\n    let other = std::time::Instant::now();\n    assert!(start.elapsed() < LIMIT);\n    drop(other);\n}\n",
+            "use std::time::Instant;\n#[tokio::test]\nasync fn t() {\n    let start = tokio::time::Instant::now();\n    assert!(start.elapsed() < LIMIT);\n}\n",
+            // Only the value's own chain decides its type, not the arguments of its calls.
+            "use tokio::time::Instant;\n#[tokio::test(start_paused = true)]\nasync fn t() {\n    let start = Instant::from_std(std::time::Instant::now());\n    assert!(start.elapsed() < LIMIT);\n}\n",
+            // Another module's `Instant` is not resolved, so the module's use of Tokio's clock decides.
+            "use tokio::time::Instant;\n#[tokio::test]\nasync fn t() {\n    let start: fixture::Instant = make();\n    assert!(start.elapsed() < LIMIT);\n}\n",
+            "use tokio::time::Instant;\nmod fixture {\n    pub struct Instant;\n}\n#[tokio::test]\nasync fn t() {\n    let start: fixture::Instant = make();\n    assert!(start.elapsed() < LIMIT);\n}\n",
+            // An alias of Tokio's `Instant` is not resolved, so the module's use of Tokio's clock decides.
+            "type Instant = tokio::time::Instant;\n#[tokio::test]\nasync fn t() {\n    let start: Instant = make();\n    assert!(start.elapsed() < LIMIT);\n}\n",
+            // A type alias in the body shadows the module's import.
+            "use std::time::Instant;\n#[tokio::test(start_paused = true)]\nasync fn t() {\n    type Instant = tokio::time::Instant;\n    let start: Instant = make();\n    assert!(start.elapsed() < LIMIT);\n}\n",
+            // Imports under cfg gates are not resolved, so the module's use of Tokio's clock decides.
+            "#[cfg(unix)]\nuse tokio::time::Instant;\n#[cfg(not(unix))]\nuse std::time::Instant;\n#[cfg(unix)]\n#[tokio::test(start_paused = true)]\nasync fn t() {\n    let start: Instant = make();\n    assert!(start.elapsed() < LIMIT);\n}\n",
+            // A conversion after `into_std` may give Tokio's `Instant` again.
+            "use tokio::time::Instant;\n#[tokio::test(start_paused = true)]\nasync fn t() {\n    let start = Instant::now().into_std().into();\n    assert!(start.elapsed() < LIMIT);\n}\n",
+            "#[test]\nfn t() {\n    struct Fake;\n    impl Fake { fn elapsed(&self) -> Duration { Duration::ZERO } }\n    let fake = Fake;\n    assert!(fake.elapsed() < LIMIT);\n}\n",
+            "struct Fake(u64);\nimpl Fake { fn elapsed(&self) -> Duration { Duration::from_millis(self.0) } }\n#[test]\nfn t() {\n    let fake = Fake(5);\n    assert_eq!(fake.elapsed(), Duration::from_millis(5));\n}\n",
+            // A fixture's own `now` and `into_std` in the body shadow Tokio's imported `Instant`.
+            "use tokio::time::Instant as Clock;\n#[tokio::test]\nasync fn t() {\n    struct Clock;\n    impl Clock { fn now() -> Self { Clock } fn into_std(self) -> Self { self } fn elapsed(&self) -> Duration { Duration::ZERO } }\n    let start = Clock::now().into_std();\n    assert!(start.elapsed() < LIMIT);\n}\n",
+            "struct Fake;\nimpl<T> Fake { fn elapsed(&self) -> Duration { Duration::ZERO } }\n#[test]\nfn t() {\n    let fake: Fake = make();\n    assert!(fake.elapsed() < LIMIT);\n}\n",
+            "struct Fake;\n#[cfg(test)]\nimpl Fake { fn elapsed(&self) -> Duration { Duration::ZERO } }\n#[test]\nfn t() {\n    let fake = Fake;\n    assert!(fake.elapsed() < LIMIT);\n}\n",
+        ];
+        for src in exempt {
+            assert_eq!(wall_clock_lines("crates/x/src/tests.rs", src), Vec::<usize>::new(), "{src}");
+        }
+        // A local type with its own `elapsed` does not hide a clock reading.
+        let control = "struct Fake;\nimpl Fake { fn elapsed(&self) -> Duration { Duration::ZERO } }\n#[test]\nfn t() {\n    let start = Instant::now();\n    assert!(start.elapsed() < LIMIT);\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", control), [6]);
     }
 
     #[test]

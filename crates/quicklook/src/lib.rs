@@ -5,7 +5,7 @@
 #![doc(test(attr(forbid(unsafe_code))))]
 
 use std::fs::File;
-use std::io::Read as _;
+use std::io::{BufReader, Read as _};
 use std::path::Path;
 use vectorcraft_format::{FormatError, ReadCaps};
 
@@ -20,6 +20,11 @@ pub const MAX_EMBEDDED_SIDE: u32 = 4096;
 const MAX_DECODE_ALLOC: u64 = 64 << 20;
 /// Limits on the JSON and on the data after it when the preview is stored there: 256 MiB each.
 pub const PREVIEW_CAPS: ReadCaps = ReadCaps { json: 256 << 20, blobs: 256 << 20 };
+// Finder may make many requests per folder. Independently bound disk reads, decoded JSON,
+// decoded tail work through the preview entry, and the PNG's pixel dimensions.
+const FINDER_INPUT_LIMIT: u64 = 32 << 20;
+const FINDER_CAPS: ReadCaps = ReadCaps { json: 16 << 20, blobs: 16 << 20 };
+const FINDER_IMAGE_SIDE: u32 = 2048;
 
 /// Why a file's embedded preview can't be shown.
 #[derive(Debug, thiserror::Error)]
@@ -30,6 +35,8 @@ pub enum QuickLookError {
     TooLarge(u64),
     #[error("the file exceeds the preview reader's limits ({} MiB of JSON or {} MiB of data after it when the preview is stored there)", PREVIEW_CAPS.json >> 20, PREVIEW_CAPS.blobs >> 20)]
     ReadLimit,
+    #[error("the file exceeds Finder's preview read budget")]
+    FinderReadLimit,
     #[error(transparent)]
     Format(#[from] FormatError),
     #[error("the file has no preview")]
@@ -45,6 +52,24 @@ pub type Result<T> = std::result::Result<T, QuickLookError>;
 /// file that grows meanwhile is still capped).
 pub fn read_file(path: &Path, max: u64) -> Result<Vec<u8>> {
     let read_err = |e: std::io::Error| QuickLookError::Read(e.to_string());
+    let f = open_regular(path)?;
+    let len = f.metadata().map_err(read_err)?.len();
+    if len > max {
+        return Err(QuickLookError::TooLarge(len));
+    }
+    let capacity = usize::try_from(len).map_err(|_| QuickLookError::TooLarge(len))?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(capacity).map_err(|e| QuickLookError::Read(e.to_string()))?;
+    f.take(max.saturating_add(1)).read_to_end(&mut bytes).map_err(read_err)?;
+    let read = bytes.len() as u64;
+    if read > max {
+        return Err(QuickLookError::TooLarge(read));
+    }
+    Ok(bytes)
+}
+
+fn open_regular(path: &Path) -> Result<File> {
+    let read_err = |e: std::io::Error| QuickLookError::Read(e.to_string());
     // Opening a FIFO can block before the descriptor can be checked. Nonblocking open still
     // permits regular files and lets the check below reject special files via the descriptor.
     #[cfg(unix)]
@@ -58,19 +83,7 @@ pub fn read_file(path: &Path, max: u64) -> Result<Vec<u8>> {
     if !metadata.is_file() {
         return Err(QuickLookError::Read("not a regular file".into()));
     }
-    let len = metadata.len();
-    if len > max {
-        return Err(QuickLookError::TooLarge(len));
-    }
-    let capacity = usize::try_from(len).map_err(|_| QuickLookError::TooLarge(len))?;
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(capacity).map_err(|e| QuickLookError::Read(e.to_string()))?;
-    f.take(max.saturating_add(1)).read_to_end(&mut bytes).map_err(read_err)?;
-    let read = bytes.len() as u64;
-    if read > max {
-        return Err(QuickLookError::TooLarge(read));
-    }
-    Ok(bytes)
+    Ok(f)
 }
 
 /// Straight-alpha RGBA8 pixels, row by row.
@@ -157,12 +170,12 @@ fn rgba_within_budget(img: image::DynamicImage, max_alloc: u64) -> Result<image:
 }
 
 /// An embedded preview, decoded within [`MAX_EMBEDDED_SIDE`] and a memory cap.
-fn decode_png(png: &[u8]) -> Result<image::DynamicImage> {
+fn decode_png(png: &[u8], side_limit: u32) -> Result<image::DynamicImage> {
     let bad = |e: image::ImageError| QuickLookError::BadPreview(e.to_string());
     let mut reader = image::ImageReader::with_format(std::io::Cursor::new(png), image::ImageFormat::Png);
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_EMBEDDED_SIDE);
-    limits.max_image_height = Some(MAX_EMBEDDED_SIDE);
+    limits.max_image_width = Some(side_limit);
+    limits.max_image_height = Some(side_limit);
     limits.max_alloc = Some(MAX_DECODE_ALLOC);
     reader.limits(limits);
     let img = reader.decode().map_err(bad)?;
@@ -182,7 +195,37 @@ fn embedded_preview(bytes: &[u8]) -> Result<image::DynamicImage> {
             e => e.into(),
         })?
         .ok_or(QuickLookError::NoPreview)?;
-    decode_png(&png)
+    decode_png(&png, MAX_EMBEDDED_SIDE)
+}
+
+fn finder_png(path: &Path) -> Result<Vec<u8>> {
+    let mut input = open_regular(path)?.take(FINDER_INPUT_LIMIT);
+    let png = vectorcraft_format::preview_from_reader(BufReader::new(&mut input), FINDER_CAPS);
+    match png {
+        Err(FormatError::TooBig) => Err(QuickLookError::FinderReadLimit),
+        Err(_) if input.limit() == 0 => Err(QuickLookError::FinderReadLimit),
+        result => result?.ok_or(QuickLookError::NoPreview),
+    }
+}
+
+/// Finder's thumbnail, read within Finder's I/O and decoding budgets.
+pub fn finder_thumbnail(path: &Path, max_w: f64, max_h: f64) -> Result<Picture> {
+    let png = finder_png(path)?;
+    scaled(decode_png(&png, FINDER_IMAGE_SIDE)?, max_w, max_h)
+}
+
+/// The PNG and dimensions to give Quick Look after bounded decoding has validated it.
+pub struct Preview {
+    pub png: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Finder's Space-bar preview, subject to the same I/O and decoding budgets as thumbnails.
+pub fn finder_preview(path: &Path) -> Result<Preview> {
+    let png = finder_png(path)?;
+    let img = decode_png(&png, FINDER_IMAGE_SIDE)?;
+    Ok(Preview { png, width: img.width(), height: img.height() })
 }
 
 #[cfg(test)]

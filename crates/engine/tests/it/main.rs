@@ -13,6 +13,7 @@ mod align_automatic_reference;
 mod artboard_click;
 mod beyond_canvas;
 mod blend_render_consistency;
+mod bounds_global_edit;
 mod clear_commands;
 mod cmd_drag_snapping;
 mod color_contrast;
