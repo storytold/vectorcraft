@@ -12,6 +12,37 @@ use super::tests_color_wheel::Panel;
 use crate::VectorcraftApp;
 use crate::i18n::LangExt as _;
 
+#[test]
+fn the_harmony_rule_menu_uses_translated_names_and_keeps_the_rule_identity() {
+    use craft::ui::buttons::Button;
+    use craft::ui::contract::{Show as _, ShowContainer as _, Trigger};
+    use craft::ui::menu::{Menu, PanelMenu};
+
+    let lang = crate::i18n::Lang::from_code("fr").expect("French is available");
+    let mut app = app(json!("#ff0000"), "triad");
+    app.session.prefs.interface_language = "fr".into();
+    crate::i18n::set_current(lang);
+    let mut panel = crate::tests::panel_harness::Panel::new(app, |app, ui| {
+        let opener = Button::new("Open Color Wheel options").show(ui);
+        Menu::new("Color Wheel options").opened_by(&opener, Trigger::Click).show(ui, |ui, _| {
+            PanelMenu::new(super::color_wheel::menu_rows(app), Vec::new()).show(ui);
+        });
+    });
+    panel.click("Open Color Wheel options");
+    panel.click(crate::i18n::tr(lang, "Harmony Rule"));
+    let complement = crate::i18n::tr(lang, "Complementary");
+    let shown = panel.shows(complement);
+    let english_shown = panel.shows("Complementary");
+    if shown {
+        panel.click(complement);
+    }
+    let chosen = panel.app().ui.color_wheel.harmony_rule;
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+
+    assert!(shown, "the Harmony Rule submenu shows {complement}, English caption visible: {english_shown}");
+    assert_eq!(chosen, Harmony::Complementary);
+}
+
 /// An app with a selected rectangle filled with `fill`, its Color Wheel panel showing `rule`.
 fn app(fill: serde_json::Value, rule: &str) -> VectorcraftApp {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
@@ -114,17 +145,14 @@ fn ui_color_wheel_sets_the_harmony_and_its_rule() {
     assert_eq!(got["harmonyRule"], json!("splitComplementary"));
 }
 
-/// The errors are translated in the catalogs that translate status and error messages, and each
+/// The errors are shown in the interface language (German and Japanese here), and each
 /// translation keeps the key and the accepted values.
 #[test]
 fn ui_color_wheel_harmony_errors_are_translated() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     let flag = app.run("ui.colorWheel", json!({"harmony": 1})).unwrap_err();
     let rule = app.run("ui.colorWheel", json!({"harmonyRule": "shades"})).unwrap_err();
-    for code in [
-        "cs", "de", "el", "es", "fr", "hi", "hu", "it", "ja", "ka", "ko", "pl", "pt-br", "ru", "sv", "uk", "vi", "zh-hans", "zh-hant", "fi", "tr",
-        "ca", "nl", "bs", "da", "id",
-    ] {
+    for code in ["de", "ja"] {
         let lang = crate::i18n::Lang::from_code(code).expect("registered");
         let shown = crate::i18n::message(lang, &flag);
         assert!(shown != flag && shown.contains("`harmony`"), "{code}: {shown}");

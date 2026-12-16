@@ -3,9 +3,9 @@
 //! image, with a warning; read back, the SVG looks as the canvas paints the gradient, its seam
 //! still sharp.
 
+use craft_geom::{Point, Rect, shapes};
 use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId};
-use vectorcraft_geom::{Point, Rect, shapes};
 use vectorcraft_svg::{ExportOptions, export_full, import};
 use vectorcraft_testkit::raster::{assert_similar, render_artboard};
 

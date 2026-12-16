@@ -2,19 +2,24 @@
 //! Document Health Check on the selection, or the document while nothing is selected, lists what it
 //! found, and shows or fixes the issues picked in the list (Fix All: every issue listed), each fix
 //! one undo step. Below, the add-on's one-click tools open their options as their menu items do,
-//! and its text tools, which the panel can hide, act on the selected type.
+//! and its text tools, which the panel can hide, act on the selected type. Release All
+//! Containers… opens its own dialog ([`release`]).
+
+pub mod release;
 
 use craft::behavior::{DisplayOrder, ItemSource, Selection};
 use craft::keymap::Mods;
 use craft::menu::Node;
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, Props as _, Show as _, ShowCollection as _, ShowContainer as _};
+use craft::ui::contract::{Bind, CollectionEvent, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
 use craft::ui::display::{Divider, Text};
 use craft::ui::layout_components::Row;
 use craft::ui::list::{List, ListRow};
+use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::sections::Section;
 use egui::Ui;
 use serde_json::{Value, json};
+use vectorcraft_render::effects::stroke::trim_key;
 
 use crate::VectorcraftApp;
 use crate::menus::{Sep, c, cp, sub};
@@ -97,7 +102,7 @@ fn modified(id: &str, mut p: Value, held: Mods) -> Value {
 pub fn menu() -> Vec<Node> {
     let mut items = vec![cp("Document Health Check", "window.panel", json!({ "panel": ID })), Sep];
     items.extend(tools().into_iter().map(|(label, id, p)| cp(label, id, p)));
-    items.extend([Sep, c("Fix All Issues", "addon.cleanup.fix"), Sep]);
+    items.extend([c("Release All Containers…", release::COMMAND), Sep, c("Fix All Issues", "addon.cleanup.fix"), Sep]);
     let by = |b: &str| json!({ "by": b });
     let align = |a: &str| json!({ "align": a });
     items.extend([
@@ -132,10 +137,14 @@ pub(crate) struct Results {
     doc: u64,
     /// The revision of that document it looked at.
     revision: u64,
+    /// The stroke trimming key when the check ran.
+    trim: u64,
     /// What it found: (kind, label, count).
     rows: Vec<(String, String, u64)>,
     /// The rows picked in the list, by position in `rows`.
     picked: Selection<usize>,
+    /// The clicked finding and the kinds to fix, captured when its menu opens.
+    menu: Option<(String, Vec<String>)>,
     /// What the last fix did.
     status: String,
 }
@@ -144,7 +153,11 @@ impl Results {
     /// An empty result for `scope` of the active document as it is now.
     fn blank(app: &VectorcraftApp, scope: &str) -> Results {
         let (doc, revision) = app.session.active().map_or((0, 0), |st| (st.uid, st.revision));
-        Results { scope: scope.to_string(), doc, revision, ..Results::default() }
+        Results { scope: scope.to_string(), doc, revision, trim: trim_key(), ..Results::default() }
+    }
+
+    fn is_stale(&self, revision: u64) -> bool {
+        self.revision != revision || self.trim != trim_key()
     }
 
     /// The kinds of the picked rows.
@@ -196,6 +209,9 @@ fn check(app: &mut VectorcraftApp, scope: Option<&str>) {
             let row = |f: &Value| Some((f["kind"].as_str()?.to_string(), f["label"].as_str()?.to_string(), f["count"].as_u64()?));
             r.rows = v["findings"].as_array().into_iter().flatten().filter_map(row).collect();
             app.addon_panels.cleanup = Some(r);
+            if let Some(warning) = v["warning"].as_str() {
+                app.status(warning);
+            }
         }
         Err(e) => app.status(e.to_string()),
     }
@@ -255,7 +271,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     if let Some(r) = app.addon_panels.cleanup.as_mut() {
         results(ui, r, &mut action);
-        if r.revision != revision {
+        if r.is_stale(revision) {
             Text::new(tl!("Changed since the last check.").to_string()).show(ui);
         }
     }
@@ -305,7 +321,7 @@ fn text_tools(ui: &mut Ui, selected: bool, editing: bool, action: &mut Option<Ac
         if let Some(h) = heading {
             Text::new(tl!(h).to_string()).show(ui);
         }
-        Row::new().show(ui, |ui, _| {
+        Row::new().wrap(true).show(ui, |ui, _| {
             for (label, tip, id, p) in buttons.clone() {
                 button(ui, label, tip, id, p);
             }
@@ -320,18 +336,45 @@ fn text_tools(ui: &mut Ui, selected: bool, editing: bool, action: &mut Option<Ac
 /// last fix's status, and Show, Fix Selected and Fix All.
 fn results(ui: &mut Ui, r: &mut Results, action: &mut Option<Action>) {
     let source = Positional { rows: &r.rows, label: |row| row.1.as_str() };
-    List::<usize>::new(tl!("Issues").to_string()).empty(tl!("No issues found.").to_string()).selection(Bind::bound(&mut r.picked)).show_items(
-        ui,
-        &source,
-        &mut |key, _| match r.rows.get(*key) {
-            Some((_, label, count)) => ListRow::new(tl!(label).to_string()).trailing(count.to_string()),
+    let mut selection = r.picked.clone();
+    let out = List::<usize>::new(tl!("Issues"))
+        .id(ui.scope_id().with(("cleanup-issues", r.doc)))
+        .select(SelectMode::Multi)
+        .row_menu()
+        .empty(tl!("No issues found.").to_string())
+        .selection(Bind::bound(&mut selection))
+        .show_items(ui, &source, &mut |key, item| match r.rows.get(*key) {
+            Some((_, label, count)) => ListRow::new(tl!(label).to_string()).trailing(count.to_string()).state(item.row.clone()),
             None => ListRow::spacer(),
-        },
-    );
+        });
+    if let Some(key) = out.events.iter().find_map(|event| match event {
+        CollectionEvent::ContextMenu(request) => Some(request.key),
+        _ => None,
+    }) {
+        if !r.picked.items.contains(&key) {
+            r.picked = Selection::single(key);
+        }
+        r.menu = r.rows.get(key).map(|row| (row.0.clone(), r.picked_kinds()));
+    } else {
+        r.picked = selection;
+    }
+    if let Some((kind, kinds)) = &r.menu {
+        let menu = Menu::context(tl!("Issues"), &out.response).show(ui, |ui, _| {
+            if MenuItem::new(tl!("Show Affected Artwork")).show(ui).ran {
+                *action = Some(Action::Show(kind.clone()));
+            }
+            if MenuItem::new(tl!("Fix Selected")).show(ui).ran {
+                *action = Some(Action::Fix(kinds.clone()));
+            }
+        });
+        if menu.output.closed.is_some() || action.is_some() {
+            r.menu = None;
+        }
+    }
     if !r.status.is_empty() {
         Text::new(r.status.clone()).show(ui);
     }
-    Row::new().show(ui, |ui, _| {
+    Row::new().wrap(true).show(ui, |ui, _| {
         let picked = r.picked_kinds();
         let show = push(ui, tl!("Show"), picked.len() == 1, None).is_some();
         if show && let [kind] = picked.as_slice() {

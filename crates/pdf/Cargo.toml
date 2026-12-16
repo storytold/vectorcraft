@@ -14,7 +14,7 @@ workspace = true
 read-count = []
 
 [dependencies]
-vectorcraft-geom = { workspace = true }
+craft-geom = { workspace = true }
 vectorcraft-doc = { workspace = true }
 vectorcraft-effects = { workspace = true }
 vectorcraft-brush = { workspace = true }
@@ -34,6 +34,7 @@ log = { workspace = true }
 chrono = { workspace = true }
 smallvec = "1"
 siphasher = "1"
+unicode-script = "0.5"
 serde = { workspace = true }
 # The XMP packet that File Info is read from (file_info.rs).
 craft-xml = { workspace = true }

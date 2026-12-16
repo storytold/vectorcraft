@@ -16,6 +16,7 @@ use vectorcraft_plugins::{registry, wat as tpl};
 
 use super::plugins::{approve, window};
 use crate::dialogs::plugin::InstallPrompt;
+use crate::i18n::LangExt as _;
 use crate::{VectorcraftApp, dialogs, export_progress, plugin_runs};
 
 /// An app with a new 200 × 200 pt document.
@@ -133,6 +134,38 @@ fn installing_a_heavy_filter_asks_first() {
     answer(&mut h, false);
     assert!(registry::get(id).is_none());
     assert!(h.state().pending_plugin_install.is_none());
+}
+
+/// The heavy-budget question gives the filter's ID and file SHA-256, and also the manifest's own
+/// name when the name it asks with is a translation.
+#[test]
+fn the_heavy_budget_question_shows_the_id_hash_and_manifest_name() {
+    let mut h = window(app());
+    let id = "test.ui.heavy.translated";
+    let manifest =
+        format!(r#"{{"id":"{id}","name":"Route","version":"1","kind":"filter","budget":"heavy","translations":{{"de":{{"name":"Fräsen"}}}}}}"#);
+    let bytes = wat::parse_str(tpl::spinning(&manifest, 1, r#"{"objects":[]}"#)).unwrap();
+    let hash = vectorcraft_plugins::permissions::sha256_hex(&bytes);
+    let data = vectorcraft_format::base64_encode(&bytes);
+    let ask = |h: &mut Harness<'static, VectorcraftApp>, lang: &str| {
+        crate::i18n::set_current(crate::i18n::Lang::from_code(lang).unwrap());
+        let r = h.state_mut().run("ui.installPlugin", json!({ "dataBase64": data }));
+        let pending = h.state().pending_plugin_install.as_ref().map(|p| (p.message.clone(), p.detail.clone()));
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        frame(h);
+        answer(h, false);
+        assert_eq!(r.unwrap()["pending"], dialogs::plugin::INSTALL_KIND);
+        pending.unwrap()
+    };
+    let (message, detail) = ask(&mut h, "de");
+    assert!(message.contains("Fräsen") && !message.contains("Route"), "{message}");
+    for shown in [id, "Route", hash.as_str()] {
+        assert!(detail.contains(shown), "{shown}: {detail}");
+    }
+    let (message, detail) = ask(&mut h, "en");
+    assert_eq!(message, "Install “Route”, which asks for a heavy budget?");
+    assert!(detail.starts_with(&format!("ID: {id}\nFile SHA-256: {hash}\n\n")), "no second name line: {detail}");
+    assert!(registry::get(id).is_none());
 }
 
 /// The dialog has no Preview; OK closes it and the filter runs in the background, the status bar
@@ -535,6 +568,10 @@ fn answer_open(app: &mut VectorcraftApp, ok: bool) {
     let id = open_id(app).unwrap();
     app.dialogs().unwrap().with(|host| if ok { host.confirm_by_id(&ctx, id) } else { host.cancel_by_id(&ctx, id) });
     pump(app);
+    if ok && app.dialogs().unwrap().with(|host| host.held_state(id)) == Some(craft::ui::dialog::HeldOk::Accepted) {
+        assert!(app.dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, id)));
+        pump(app);
+    }
 }
 
 /// On the web a filter without a progress report runs in a worker too: nothing runs on the page,
@@ -721,6 +758,49 @@ fn on_the_web_a_command_dialog_automation_confirms_runs_on_the_page() {
     assert_eq!(app.session.doc().unwrap().history.undo.last().unwrap().label, "Same", "it applied at once");
 }
 
+#[test]
+fn web_control_confirmation_reports_the_command_error_and_keeps_the_dialog() {
+    let (mut app, _fake) = web_app();
+    let (tx, rx) = std::sync::mpsc::channel();
+    app = app.with_control(rx);
+    let id = "test.ui.web.controlconfirmation";
+    let manifest = format!(
+        r#"{{"id":"{id}","name":"Test {id}","kind":"filter","api":2,"permissions":["doc.read","doc.write"],"commands":[{{"id":"same","label":"Same","params":{{"size":{{"type":"number","min":1,"max":9,"default":3}}}}}}]}}"#
+    );
+    let module = tpl::when_given_else(&manifest, tpl::Given::Params, r#""size":3"#, r#"{"error":"Choose another size"}"#, TRIANGLE);
+    let data = vectorcraft_format::base64_encode(&wat::parse_str(module).unwrap());
+    app.run("plugin.install", json!({"dataBase64": data, "grant": ["doc.read", "doc.write"]})).unwrap();
+    assert!(dialogs::plugin::open_command(&mut app, &format!("plugin.{id}.same"), &serde_json::Value::Null));
+    pump(&mut app);
+    let dialog = open_id(&app).unwrap();
+    let undo = app.session.doc().unwrap().history.undo.len();
+    let ctx = app.ui_ctx.clone().unwrap();
+    let confirm = |app: &mut VectorcraftApp, method: &str, params| {
+        let (request, reply) = craft::automation::ControlRequest::new(method, params);
+        tx.send(request).unwrap();
+        app.run_control(&ctx);
+        assert!(!app.ui.answering_control);
+        assert!(matches!(reply.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+        pump(app);
+        app.poll_held();
+        reply.try_recv().unwrap()
+    };
+
+    let error = confirm(&mut app, "ui.dialog.confirm", json!({"dialog": "top"}));
+    assert_eq!(error["ok"], false, "{error}");
+    assert!(error.to_string().contains("Choose another size"), "{error}");
+    assert_eq!(open_id(&app), Some(dialog));
+    let dialogs = app.dialogs().unwrap().with(|host| craft::automation::dialogs::inspect(host));
+    assert_eq!(dialogs.as_array().unwrap().last().unwrap()["fields"]["size"].as_f64(), Some(3.0));
+    assert!(app.plugin_runs.running.is_empty());
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo);
+
+    let success = confirm(&mut app, "ui.dialog.set", json!({"dialog": "top", "fields": [{"field": "size", "value": 4}], "action": "confirm"}));
+    assert_eq!(success["ok"], true, "{success}");
+    assert!(app.plugin_runs.running.is_empty());
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1);
+}
+
 /// While a dialog is open a worker still gets its run, and Cancel and the time budget still end it;
 /// only an output waits for the dialog to close.
 #[test]
@@ -901,6 +981,25 @@ fn on_the_web_a_module_is_checked_in_a_worker_before_it_installs() {
     registry::remove(id);
 }
 
+/// On the web, a module checked in a worker while a panel shows in its icon column's flyout installs once the check
+/// ends: the flyout is not a dialog, and the install does not wait for it to close.
+#[test]
+fn on_the_web_a_checked_module_installs_while_a_panel_shows_in_its_flyout() {
+    let (app, fake) = web_app();
+    let (mut app, _frame) = crate::opening::tests::panel_in_flyout(app);
+    let id = "test.ui.web.flyoutinstall";
+    let good = wat::parse_str(tpl::returning(&tpl::manifest(id, "filter", "{}"), TRIANGLE)).unwrap();
+    let r = app.run("ui.installPlugin", json!({"dataBase64": vectorcraft_format::base64_encode(&good)})).unwrap();
+    assert_eq!(r, json!({"pending": true}));
+    fake.ready(0);
+    plugin_runs::poll(&mut app);
+    fake.serve(0);
+    plugin_runs::poll(&mut app);
+    assert!(registry::get(id).is_some(), "the checked module installs");
+    assert_eq!(app.ui.open_panel.as_deref(), Some("imageTrace"), "the flyout stays open");
+    registry::remove(id);
+}
+
 /// A plug-in file opened on the web whose check in a worker fails is reported as File › Open
 /// reports a file it can't open: in a dialog, as well as in the status bar.
 #[test]
@@ -945,6 +1044,32 @@ fn on_the_web_checked_installs_ask_one_at_a_time() {
     answer_open(&mut app, false);
     plugin_runs::poll(&mut app);
     assert!(asks(&app).contains(second), "{}", asks(&app));
+}
+
+/// Plug-in files picked together in File › Open on the web are checked one at a time: the second
+/// file's check starts once the first one has been checked and installed (#11373).
+#[test]
+fn on_the_web_plugin_files_picked_together_are_checked_in_turn() {
+    let (mut app, fake) = web_app();
+    let module = |id: &str| wat::parse_str(tpl::returning(&tpl::manifest(id, "filter", "{}"), TRIANGLE)).unwrap();
+    let (first, second) = ("test.ui.web.pickedfirst", "test.ui.web.pickedsecond");
+    crate::opening::queue(&mut app, [("first.wasm".to_string(), Some(module(first))), ("second.wasm".to_string(), Some(module(second)))]);
+    assert_eq!(fake.started.borrow().len(), 1, "the second file waits while the first is checked");
+    assert_eq!(app.opening.queued.len(), 1);
+    fake.ready(0);
+    plugin_runs::poll(&mut app);
+    fake.serve(0);
+    plugin_runs::poll(&mut app);
+    assert!(registry::get(first).is_some());
+    crate::opening::poll(&mut app);
+    assert_eq!(fake.started.borrow().len(), 2, "the second file's check starts once the first installed");
+    fake.ready(1);
+    plugin_runs::poll(&mut app);
+    fake.serve(1);
+    plugin_runs::poll(&mut app);
+    assert!(registry::get(second).is_some());
+    registry::remove(first);
+    registry::remove(second);
 }
 
 /// A worker's inbox keeps its latest progress report and a few other messages; one more, a message

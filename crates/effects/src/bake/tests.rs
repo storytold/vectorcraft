@@ -1,8 +1,8 @@
 use super::*;
+use craft_geom::{Point, Rect, Shape, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{CharStyle, Effect, NodeId, TextObject};
-use vectorcraft_geom::{Point, Rect, Shape, shapes};
 
 /// Type tests need glyph outlines, which only the optional craft-fonts build input provides.
 fn skip_without_craft_fonts() -> bool {
@@ -47,6 +47,33 @@ fn plain_documents_are_not_copied() {
 }
 
 #[test]
+fn baked_stroke_fallback_stays_with_its_baked_member() {
+    use crate::stroke::{note_lobe_fallback, with_lobe_fallback, with_raster_lobe_fallbacks};
+
+    let mut d = Document::new(100.0, 100.0);
+    let mut path = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    path.appearance.effects.push(fx("path.outlineStroke", json!({"width": 2})));
+    let parent = d.alloc_id();
+    let (baked, unscoped) = with_lobe_fallback(|| {
+        with_raster_lobe_fallbacks(|| {
+            baked_with_lobes(|| {
+                let baked = baked_with_lobes(|| {
+                    note_lobe_fallback();
+                    bake_node_inner(&mut d, &path)
+                })?;
+                Some(Node::group(parent, vec![Arc::new(baked)]))
+            })
+        })
+    });
+    let baked = baked.unwrap();
+    assert!(!unscoped);
+    assert!(!baked.extras().baked_stroke_lobes);
+    assert!(baked.children().unwrap()[0].extras().baked_stroke_lobes);
+    let reopened: Node = serde_json::from_value(serde_json::to_value(&baked).unwrap()).unwrap();
+    assert!(!reopened.children().unwrap()[0].extras().baked_stroke_lobes);
+}
+
+#[test]
 fn object_effects_become_geometry_and_raster_effects_stay() {
     let mut n = Node::path(NodeId(50), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
     n.appearance.effects.push(fx("path.offsetPath", json!({"offset": 10.0})));
@@ -79,7 +106,7 @@ fn path_fills(d: &Document) -> Vec<Color> {
 fn a_stained_instance_is_baked_in_its_stained_colors() {
     let blue = Color::rgb8(30, 90, 220);
     let art = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(Paint::solid(blue), Paint::None, 0.0));
-    let mut inst = Node::new(NodeId(50), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: vectorcraft_geom::Affine::translate((20.0, 20.0)) });
+    let mut inst = Node::new(NodeId(50), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: craft_geom::Affine::translate((20.0, 20.0)) });
     inst.appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0).into();
     inst.appearance.items.retain(|i| i.is_fill());
     if let vectorcraft_doc::AppearanceItem::Fill(f) = &mut inst.appearance.items[0] {
@@ -670,7 +697,7 @@ fn a_baked_transform_copy_keeps_its_scaled_stroke() {
 
 #[test]
 fn a_baked_transform_copy_keeps_its_moved_pattern() {
-    let paint = Paint::Pattern { pattern: "p".into(), xf: vectorcraft_geom::Affine::IDENTITY };
+    let paint = Paint::Pattern { pattern: "p".into(), xf: craft_geom::Affine::IDENTITY };
     let n = transformed(paint, Paint::None, 0.0, json!({"moveH": 30, "copies": 1, "patterns": true}));
     let m = bake_appearance(None, &n).unwrap();
     let xs: Vec<f64> = baked_paths(&m)
@@ -1069,7 +1096,7 @@ fn type_is_copied_only_when_the_effect_makes_every_copy() {
     // A 10 pt line with `n` anchors.
     let line = |n: usize| {
         let pts: Vec<Point> = (0..n).map(|i| Point::new(i as f64 * 10.0 / n as f64, 0.0)).collect();
-        PathData::new(vec![vectorcraft_geom::SubPath::polyline(&pts, false)])
+        PathData::new(vec![craft_geom::SubPath::polyline(&pts, false)])
     };
     let right = json!({"moveH": 10, "copies": 1000});
     let down = json!({"moveV": 10, "copies": 1});
@@ -1126,7 +1153,7 @@ fn moved_square(id: u64) -> Node {
     n
 }
 
-fn instance(id: u64, symbol: &str, xf: vectorcraft_geom::Affine) -> Node {
+fn instance(id: u64, symbol: &str, xf: craft_geom::Affine) -> Node {
     Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf })
 }
 
@@ -1147,7 +1174,7 @@ fn near_rect(a: Rect, b: Rect) -> bool {
 /// it, not 200 pt. Plain baking leaves the instances and the symbols' art as they are.
 #[test]
 fn placing_symbols_bakes_their_art_where_each_instance_places_it() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     let mut d = doc_with(instance(900, "S", Affine::IDENTITY));
     let layer = d.layers[0].id;
     d.insert(Some(layer), 0, instance(901, "S", Affine::translate((0.0, 100.0)) * Affine::scale(2.0))).unwrap();
@@ -1164,7 +1191,7 @@ fn placing_symbols_bakes_their_art_where_each_instance_places_it() {
 /// art with its effects too.
 #[test]
 fn placing_symbols_reaches_the_art_of_nested_instances() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     let mut d = doc_with(instance(900, "Outer", Affine::IDENTITY));
     add_symbol(&mut d, "Inner", moved_square(800));
     add_symbol(&mut d, "Outer", Node::group(NodeId(801), vec![Arc::new(instance(802, "Inner", Affine::translate((0.0, 100.0))))]));
@@ -1193,7 +1220,7 @@ fn mask_art(n: &Node) -> (bool, Option<Rect>) {
 /// a ruler guide's mask, stays as it is.
 #[test]
 fn placing_symbols_reaches_instances_in_opacity_masks() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     let mut d = doc_with(masked_square(700, instance(900, "S", Affine::IDENTITY), false));
     let layer = d.layers[0].id;
     d.insert(Some(layer), 1, masked_square(701, instance(901, "S", Affine::IDENTITY), true)).unwrap();
@@ -1205,7 +1232,7 @@ fn placing_symbols_reaches_instances_in_opacity_masks() {
         *c = true;
     }
     d.insert(Some(layer), 3, Node::group(NodeId(704), vec![Arc::new(clipping)])).unwrap();
-    let mut guide = Node::new(NodeId(705), NodeKind::RulerGuide { vertical: false, pos: 5.0, artboard: None });
+    let mut guide = Node::new(NodeId(705), NodeKind::RulerGuide { vertical: false, pos: 5.0, angle: 0.0, artboard: None });
     guide.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(instance(905, "S", Affine::IDENTITY), false)));
     d.insert(Some(layer), 4, guide).unwrap();
     add_symbol(&mut d, "S", moved_square(800));
@@ -1224,7 +1251,7 @@ fn placing_symbols_reaches_instances_in_opacity_masks() {
 /// instance in its mask is placed with it.
 #[test]
 fn placing_symbols_reaches_instances_in_the_masks_of_symbol_art() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     let mut d = doc_with(instance(900, "Outer", Affine::IDENTITY));
     add_symbol(&mut d, "Inner", moved_square(800));
     add_symbol(&mut d, "Outer", masked_square(803, instance(802, "Inner", Affine::IDENTITY), false));
@@ -1244,7 +1271,7 @@ fn placing_symbols_reaches_instances_in_the_masks_of_symbol_art() {
 /// ends.
 #[test]
 fn placing_a_symbol_that_holds_itself_stops() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     let mut d = doc_with(instance(900, "Loop", Affine::IDENTITY));
     add_symbol(
         &mut d,
@@ -1269,7 +1296,7 @@ fn placing_a_symbol_that_holds_itself_stops() {
 /// paints in the instance's red, and its sibling keeps the symbol's paint.
 #[test]
 fn placing_symbols_keeps_dynamic_instances_changes() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
     let mut square = Node::path(NodeId(800), shapes::rectangle(Rect::new(10.0, 40.0, 20.0, 50.0)), Appearance::default_art());
     if let Some(AppearanceItem::Fill(f)) = square.appearance.items.iter_mut().find(|i| matches!(i, AppearanceItem::Fill(_))) {
@@ -1299,7 +1326,7 @@ fn placing_symbols_keeps_dynamic_instances_changes() {
 /// inverts the stained color.
 #[test]
 fn placing_symbols_keeps_the_instances_stain() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     let blue = Color::rgb8(30, 90, 220);
     let mut inst = instance(900, "Mark", Affine::IDENTITY);
     inst.appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0).into();
@@ -1342,7 +1369,7 @@ fn is_instance(d: &Document, id: u64) -> bool {
 /// holds the baked art of the instances placed, exactly.
 #[test]
 fn placing_symbols_counts_the_baked_art() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     let mut d = doc_with(instance(900, "S", Affine::IDENTITY));
     let layer = d.layers[0].id;
     d.insert(Some(layer), 0, instance(901, "S", Affine::translate((0.0, 100.0)))).unwrap();
@@ -1361,7 +1388,7 @@ fn placing_symbols_counts_the_baked_art() {
 /// the outer instance's baked art places both.
 #[test]
 fn placing_symbols_counts_nested_art_once() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     let mut d = doc_with(instance(900, "Outer", Affine::IDENTITY));
     add_symbol(&mut d, "Inner", gradient_copies(800));
     add_symbol(&mut d, "Outer", Node::group(NodeId(801), vec![Arc::new(instance(802, "Inner", Affine::IDENTITY))]));
@@ -1378,7 +1405,7 @@ fn placing_symbols_counts_nested_art_once() {
 /// placed around it.
 #[test]
 fn placing_symbols_holds_the_outer_art_while_it_bakes() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     let mut d = doc_with(instance(900, "Outer", Affine::IDENTITY));
     add_symbol(&mut d, "Inner", Node::group(NodeId(803), vec![Arc::new(gradient_copies(800))]));
     let mut art: Vec<Arc<Node>> = (0..5)
@@ -1401,7 +1428,7 @@ fn placing_symbols_holds_the_outer_art_while_it_bakes() {
 /// room for both places both.
 #[test]
 fn placing_symbols_counts_the_art_it_drops() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     let mut d = doc_with(instance(901, "Small", Affine::IDENTITY));
     let layer = d.layers[0].id;
     d.insert(Some(layer), 0, instance(900, "Big", Affine::IDENTITY)).unwrap();
@@ -1425,7 +1452,7 @@ fn placing_symbols_counts_the_art_it_drops() {
 /// is placed. An export that writes those layers places their instances first.
 #[test]
 fn placing_symbols_skips_instances_the_export_leaves_out() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     let mut d = doc_with(instance(900, "S", Affine::IDENTITY));
     add_symbol(&mut d, "S", gradient_copies(800));
     let each = bake(&d, Some((true, u64::MAX, ALL))).unwrap().node(NodeId(900)).map_or(0, |n| n.count_with_masks() as u64);
@@ -1483,8 +1510,8 @@ fn in_groups(id: u64, levels: u64, leaf: Node) -> Node {
 /// a level past it stays an instance, and the instances around it are placed.
 #[test]
 fn placing_symbols_keeps_the_baked_art_within_the_drawn_depth() {
+    use craft_geom::Affine;
     use vectorcraft_doc::depth::{DrawnHeights, MAX_DRAWN_DEPTH};
-    use vectorcraft_geom::Affine;
     // The instance on the layer is 2 deep; A to D each hold the next 31 objects down, and E's
     // square is 2 deep in its art: 2 + 4 × 31 + 2 = MAX_DRAWN_DEPTH.
     let mut d = doc_with(instance(900, "A", Affine::IDENTITY));
@@ -1511,7 +1538,7 @@ fn placing_symbols_keeps_the_baked_art_within_the_drawn_depth() {
 /// not once they do.
 #[test]
 fn placing_symbols_counts_art_dropped_for_depth_against_later_baked_art() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     // The chain of placing_symbols_keeps_the_baked_art_within_the_drawn_depth, then F, whose
     // square becomes a group of copies once baked.
     let mut d = doc_with(instance(900, "A", Affine::IDENTITY));
@@ -1541,7 +1568,7 @@ fn placing_symbols_counts_art_dropped_for_depth_against_later_baked_art() {
 
 /// Instance `id` of `symbol` with a geometry effect, so baking it reshapes its art.
 fn offset_instance(id: u64, symbol: &str) -> Node {
-    let mut n = instance(id, symbol, vectorcraft_geom::Affine::IDENTITY);
+    let mut n = instance(id, symbol, craft_geom::Affine::IDENTITY);
     n.appearance.effects.push(fx("path.offsetPath", json!({"offset": 1.0})));
     n
 }

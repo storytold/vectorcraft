@@ -73,6 +73,29 @@ try {
   Clear-SigningFixtures
   Write-Output 'PASS: supported-configuration-presence-without-signing'
 
+  # The unsigned message is captured here, so it does not become an annotation of this job.
+  $optInFile = Join-Path $root 'opt-in-sentinel.exe'
+  [IO.File]::WriteAllText($optInFile, 'generated sentinel, not a real executable')
+  $savedActions = $env:GITHUB_ACTIONS
+  try {
+    $env:GITHUB_ACTIONS = 'true'
+    $env:CRAFT_ALLOW_UNSIGNED = $null
+    $default = (& $sign $optInFile) -join "`n"
+    Assert-Policy ($default.Contains('::warning::Windows signing secrets not set')) "unsigned output without the opt-in must warn; got: $default"
+    $env:CRAFT_ALLOW_UNSIGNED = '1'
+    $optedIn = (& $sign $optInFile) -join "`n"
+    Assert-Policy ($optedIn.Contains('::notice::Windows signing secrets not set')) "opted-in unsigned output must be a notice; got: $optedIn"
+    Assert-Policy (-not $optedIn.Contains('::warning::')) "opted-in unsigned output must not warn; got: $optedIn"
+    foreach ($value in @('true', '0', 'yes')) {
+      $env:CRAFT_ALLOW_UNSIGNED = $value
+      Invoke-Refusal { & $sign $optInFile } 'CRAFT_ALLOW_UNSIGNED must be 1 or unset'
+    }
+  } finally {
+    $env:CRAFT_ALLOW_UNSIGNED = $null
+    $env:GITHUB_ACTIONS = $savedActions
+  }
+  Write-Output 'PASS: opted-in-unsigned-output-is-a-notice'
+
   # Load the policy function without signing. These objects are not crypto evidence.
   . $sign -CheckOnly
   foreach ($value in @($null, [pscustomobject]@{Status='NotSigned';SignerCertificate='fixture'}, [pscustomobject]@{Status='HashMismatch';SignerCertificate='fixture'}, [pscustomobject]@{Status='Valid';SignerCertificate=$null})) {
@@ -84,7 +107,14 @@ try {
   $file = Join-Path $root 'owned-sentinel.exe'
   [IO.File]::WriteAllText($file, 'generated sentinel, not a real executable')
   $before = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
-  & $sign -Files $file
+  # With GITHUB_ACTIONS set, sign.ps1 prints its unsigned-files warning as a workflow annotation.
+  # The test clears it for this call, reads the warning from the warning stream and restores it.
+  $actions = $env:GITHUB_ACTIONS
+  $env:GITHUB_ACTIONS = $null
+  try { $signOutput = @(& $sign -Files $file 3>&1) } finally { $env:GITHUB_ACTIONS = $actions }
+  $warnings = @($signOutput | Where-Object { $_ -is [Management.Automation.WarningRecord] })
+  Assert-Policy ($warnings.Count -eq 1 -and $warnings[0].Message.Contains('Windows signing secrets not set')) 'optional stable policy did not warn about unsigned files'
+  Assert-Policy (-not ($signOutput | Where-Object { "$_".StartsWith('::') })) 'optional stable policy printed a workflow command'
   Assert-Policy ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ceq $before) 'optional stable policy changed unsigned bytes'
   Write-Output 'PASS: stable-optional-policy-preserves-owned-bytes'
 } finally {

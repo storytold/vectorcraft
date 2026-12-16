@@ -8,11 +8,15 @@ use vectorcraft_engine::Session;
 
 use crate::VectorcraftApp;
 
-/// Send one control request (it must succeed).
+/// Send one control request (it must succeed). A confirm that files a dialog's held OK is answered in the frames the
+/// test runs after it, which check what the OK did.
 pub(crate) fn control(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, params: Value) {
     let (req, _rx) = ControlRequest::new(method, params);
-    let Reply::Done(r) = crate::control::handle(app, ctx, &req) else { panic!("not done") };
-    assert_eq!(r["ok"], true, "{r}");
+    match crate::control::handle(app, ctx, &req) {
+        Reply::Done(r) => assert_eq!(r["ok"], true, "{r}"),
+        Reply::AfterHeldOk { .. } => {}
+        _ => panic!("not done"),
+    }
 }
 
 /// One whole app frame (`tick` and `ui`, as production runs them) in an 800 × 600 window with

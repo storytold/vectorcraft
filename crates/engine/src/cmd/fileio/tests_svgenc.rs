@@ -133,7 +133,7 @@ fn nib_line(d: &mut Document, x: f64, paint: vectorcraft_color::Paint, brushed: 
     if brushed {
         look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
     }
-    let line = vectorcraft_geom::shapes::line((x, 40.0).into(), (x, 60.0).into());
+    let line = craft_geom::shapes::line((x, 40.0).into(), (x, 60.0).into());
     vectorcraft_doc::Node::path(d.alloc_id(), line, look)
 }
 
@@ -186,7 +186,7 @@ fn a_chosen_artboard_s_svg_keeps_nested_brush_art_but_not_unpainted_or_clipped_a
     // A clipping group whose clip, far left of the artboard, holds a brushed line just off it.
     let mut clip = Node::path(
         d.alloc_id(),
-        vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(x0 - 100.0, 40.0, x0 - 90.0, 60.0)),
+        craft_geom::shapes::rectangle(craft_geom::Rect::new(x0 - 100.0, 40.0, x0 - 90.0, 60.0)),
         vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::None, vectorcraft_color::Paint::None, 0.0),
     );
     if let NodeKind::Path { clipping, .. } = &mut clip.kind {
@@ -199,8 +199,7 @@ fn a_chosen_artboard_s_svg_keeps_nested_brush_art_but_not_unpainted_or_clipped_a
     let mut compounds = vec![];
     for own in [false, true] {
         let member = nib_line(&mut d, x, black(), true);
-        let mut compound =
-            Node::new(d.alloc_id(), NodeKind::Compound { children: vec![Arc::new(member)], rule: vectorcraft_geom::FillRule::NonZero });
+        let mut compound = Node::new(d.alloc_id(), NodeKind::Compound { children: vec![Arc::new(member)], rule: craft_geom::FillRule::NonZero });
         compound.appearance = nib_line(&mut d, x, black(), own).appearance;
         compounds.push(d.insert(Some(layer), 0, compound).unwrap());
     }
@@ -218,10 +217,10 @@ fn a_chosen_artboard_s_svg_keeps_nested_brush_art_but_not_unpainted_or_clipped_a
 fn art_over_an_artboard_reads_the_symbol_list_once() {
     let mut d = Document::new(100.0, 100.0);
     let square = |d: &mut Document, side: f64| {
-        let r = vectorcraft_geom::Rect::new(-side, -side, side, side);
+        let r = craft_geom::Rect::new(-side, -side, side, side);
         let ap =
             vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
-        Arc::new(Node::path(d.alloc_id(), vectorcraft_geom::shapes::rectangle(r), ap))
+        Arc::new(Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), ap))
     };
     for i in 0..2000 {
         let art = square(&mut d, 0.5);
@@ -233,7 +232,7 @@ fn art_over_an_artboard_reads_the_symbol_list_once() {
     // Twenty rows of 15: the first ten over the artboard, the rest below it.
     let ids: Vec<_> = (0..300)
         .map(|i| {
-            let xf = vectorcraft_geom::Affine::translate((f64::from(i % 15) * 6.0 + 5.0, f64::from(i / 15) * 10.0 + 5.0));
+            let xf = craft_geom::Affine::translate((f64::from(i % 15) * 6.0 + 5.0, f64::from(i / 15) * 10.0 + 5.0));
             let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf });
             n.appearance.effects.push(vectorcraft_doc::Effect {
                 id: "stylize.dropShadow".into(),
@@ -248,6 +247,32 @@ fn art_over_an_artboard_reads_the_symbol_list_once() {
     let read = vectorcraft_doc::symbols_read() - before;
     assert!(read <= d.symbols.len(), "{read} symbols read, {} in the document", d.symbols.len());
     assert_eq!(ids.iter().filter(|id| kept.node(**id).is_some()).count(), 150);
+}
+
+/// A Shaper group's source art off an artboard stays in that artboard's crop, so each face over
+/// the artboard stays one of the group's faces (a PDF page draws a Shaper group's faces, not its
+/// first member); a face off the artboard is still left out.
+#[test]
+fn art_over_an_artboard_keeps_a_shaper_group_s_source_art() {
+    let mut d = Document::new(100.0, 100.0);
+    let (layer, x0) = (d.layers[0].id, d.artboards[0].rect.x0);
+    let square = |d: &mut Document, x: f64| {
+        let r = craft_geom::Rect::new(x, 10.0, x + 20.0, 30.0);
+        Arc::new(Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), vectorcraft_doc::Appearance::default_art()))
+    };
+    let source = square(&mut d, x0 - 200.0);
+    let mut sources = Node::group(d.alloc_id(), vec![source]);
+    sources.name = Some(vectorcraft_doc::shaper::SOURCES.into());
+    let sources = Arc::new(sources);
+    let faces = [square(&mut d, x0 + 10.0), square(&mut d, x0 + 50.0), square(&mut d, x0 - 100.0)];
+    let mut shaper = Node::group(d.alloc_id(), [sources.clone()].into_iter().chain(faces.iter().cloned()).collect());
+    shaper.extras_mut().shaper = Some(Box::default());
+    let shaper = d.insert(Some(layer), 0, shaper).unwrap();
+    let kept = export::art_over(&d, d.artboards[0].rect, &mut vectorcraft_render::Renderer::new());
+    let group = kept.node(shaper).expect("the Shaper group is over the artboard");
+    let ids = |nodes: &[Arc<Node>]| nodes.iter().map(|n| n.id).collect::<Vec<_>>();
+    assert_eq!(ids(group.children().unwrap()), [sources.id, faces[0].id, faces[1].id]);
+    assert_eq!(ids(group.editing_children()), [faces[0].id, faces[1].id], "both faces over the artboard stay faces");
 }
 
 /// #3544: an SVG of one artboard on its own (an `artboard` or `range`, Export for Screens, an asset)

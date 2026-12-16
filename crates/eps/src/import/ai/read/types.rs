@@ -245,6 +245,8 @@ pub(super) struct SymbolHead {
     /// `AI13PatternRegistrationType` in the dictionary after the art.
     pub(super) registration: Option<f64>,
     pub(super) dynamic: bool,
+    /// The writer declares its pattern matrices to be in symbol-art coordinates (version 1).
+    pub(super) pattern_space: bool,
     /// Art the reader left out (type, a placed file, non-native art, an image it can't read or
     /// place, a gradient it can't read): the symbol isn't kept, and its instances come in as the
     /// page draws them, within the box of the rest.
@@ -289,6 +291,8 @@ pub(super) struct Raster {
     /// `XI`'s operands when its samples follow as hex in comment lines (`%FF00…`) up to
     /// `%AI5_EndRaster`, the form the version 7 specification documents (§8).
     pub(super) operands: Option<Vec<V>>,
+    /// A binary `XI` or linked `XF` header was read directly, without pending hex samples.
+    pub(super) header_read: bool,
     /// The bytes of those hex digits, up to `max`.
     pub(super) samples: Vec<u8>,
     /// The bytes of samples the image reads (0 when it isn't read).
@@ -449,6 +453,10 @@ pub(super) const SKIPPED: &[(&str, &str)] = &[
 /// The note for versioned content whose `%AI17_End_Versioned_Content` is missing: every
 /// alternative after the first is read too, so some art may come in twice.
 pub const VERSIONED_UNENDED: &str = "versioned content that doesn't end was read whole: some art may come in twice";
+
+/// The note for a style list (`%AI9_BeginArtStyleList`) that lists something but yields no graphic
+/// style: the art styles it names are missing or can't be read, so the default graphic styles stay.
+pub const STYLES_UNREAD: &str = "the graphic styles its style list names couldn't be read: the default graphic styles stay in their place";
 
 /// The note for a `/ForeignObject` (non-native art, the content of a placed PDF, which the editor
 /// shows but doesn't edit) whose PDF can't be read.

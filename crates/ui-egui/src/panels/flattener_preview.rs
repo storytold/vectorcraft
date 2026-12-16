@@ -12,16 +12,19 @@
 use std::sync::Arc;
 
 use craft::behavior::CanvasTransform;
+use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _, Sizing};
+use craft::ui::contract::{Bind, Entry, Politeness, Props as _, Show as _, ShowContainer as _, Sizing};
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::menu::PanelRow;
+use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::patterns::form_dialogs::{DialogFields, ParamRows, PreviewPane, PreviewView, PreviewZoom};
 use craft::ui::pickers::Select;
 use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
 use craft::ui::runtime::env::Env;
 use craft::ui::style::{TypeRole, rgba_color};
+use craft_geom::{Affine, Rect as DRect};
 use egui::load::SizedTexture;
 use egui::{Ui, vec2};
 use serde::{Deserialize, Serialize};
@@ -29,8 +32,8 @@ use serde_json::{Value, json};
 use vectorcraft_doc::Document;
 use vectorcraft_engine::cmd::FlattenOptions;
 use vectorcraft_engine::cmd::flatten::{FlattenReport, Highlight, Overprints};
-use vectorcraft_geom::{Affine, Rect as DRect};
 use vectorcraft_render::RenderOptions;
+use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_trim_inner_lobes};
 
 use crate::VectorcraftApp;
 use crate::dialogs::{flatten, form};
@@ -73,6 +76,8 @@ struct Shot {
     /// The settings it was taken with.
     options: FlattenOptions,
     overprints: Overprints,
+    /// The stroke trimming setting used to compute the report.
+    trim_inner_stroke_lobes: bool,
     report: FlattenReport,
     /// What the preview shows at its widest: the artboards and the art.
     fit: DRect,
@@ -119,7 +124,8 @@ struct Drawn {
 /// `flattener.preview`'s answer for the panel's highlight.
 pub fn refresh(app: &mut VectorcraftApp) -> Result<Value, String> {
     let set = &app.ui.flattener_preview;
-    let (o, report) = app.session.flattener_report(&set.params()).map_err(|e| e.to_string())?;
+    let trim_inner_stroke_lobes = trims_inner_lobes();
+    let (o, report) = with_trim_inner_lobes(trim_inner_stroke_lobes, || app.session.flattener_report(&set.params())).map_err(|e| e.to_string())?;
     let (options, overprints) = (set.options.clone(), set.overprints);
     let st = app.session.active().ok_or("no document open")?;
     let doc_uid = st.uid;
@@ -133,7 +139,7 @@ pub fn refresh(app: &mut VectorcraftApp) -> Result<Value, String> {
     let (doc, revision) = (st.doc.clone(), st.revision);
     let m = &mut app.flattener_preview;
     m.generation += 1;
-    m.shot = Some(Shot { doc, doc_uid, revision, options, overprints, report, fit, generation: m.generation });
+    m.shot = Some(Shot { doc, doc_uid, revision, options, overprints, trim_inner_stroke_lobes, report, fit, generation: m.generation });
     m.view = fitting_view();
     Ok(out)
 }
@@ -177,7 +183,11 @@ fn merged(base: &FlattenOptions, over: &Value) -> Value {
 fn stale(app: &VectorcraftApp) -> bool {
     let (Some(st), Some(s)) = (app.session.active(), app.flattener_preview.shot.as_ref()) else { return false };
     let set = &app.ui.flattener_preview;
-    s.doc_uid != st.uid || s.revision != st.revision || s.options != set.options || s.overprints != set.overprints
+    s.doc_uid != st.uid
+        || s.revision != st.revision
+        || s.options != set.options
+        || s.overprints != set.overprints
+        || s.trim_inner_stroke_lobes != trims_inner_lobes()
 }
 
 /// Whether the options are no preset's: the preset field then reads `[Custom]`.
@@ -260,6 +270,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             crate::i18n::tn(n, "{n} object highlighted", "{n} objects highlighted")
         };
         Text::new(msg).shade(Shade::Muted).show(ui);
+    }
+    if let Some(warning) = app.flattener_preview.shot.as_ref().and_then(|s| s.report.warning) {
+        Notice::new(Tone::Warn, crate::i18n::msg(warning)).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
     }
     if stale(app) {
         Text::new(tl!("Changed since the last Refresh.")).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
@@ -364,24 +377,27 @@ fn render(
         overprint_preview: overprints == Overprints::Simulate,
         ..Default::default()
     };
-    let mut img = r.render(&shot.doc, w, hh, view, &opts);
-    if h != Highlight::None {
-        let mask = shot
-            .report
-            .highlight_art(&shot.doc, h)
-            .map(|art| r.render(&art, w, hh, view, &RenderOptions { skip_templates: true, ..Default::default() }));
-        let red = [color.r(), color.g(), color.b()].map(f32::from);
-        for (i, p) in img.pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            // A light grey of the art, so the highlight stands out.
-            let luma = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
-            let grey = 96.0 + luma * 0.62;
-            let a = mask.as_ref().map_or(0.0, |m| m.pixels[i * 4 + 3] as f32 / 255.0);
-            for c in 0..3 {
-                p[c] = (grey + (red[c] - grey) * a).round() as u8;
+    with_trim_inner_lobes(shot.trim_inner_stroke_lobes, || {
+        let mut img = r.render_words(&shot.doc, w, hh, view, &opts);
+        if h != Highlight::None {
+            let mask = shot
+                .report
+                .highlight_art(&shot.doc, h)
+                .map(|art| r.render(&art, w, hh, view, &RenderOptions { skip_templates: true, ..Default::default() }));
+            let red = [color.r(), color.g(), color.b()].map(f32::from);
+            let pixels: &mut [u8] = bytemuck::cast_slice_mut(&mut img.pixels);
+            for (i, p) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                // A light grey of the art, so the highlight stands out.
+                let luma = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+                let grey = 96.0 + luma * 0.62;
+                let a = mask.as_ref().map_or(0.0, |m| m.pixels[i * 4 + 3] as f32 / 255.0);
+                for c in 0..3 {
+                    p[c] = (grey + (red[c] - grey) * a).round() as u8;
+                }
             }
         }
-    }
-    crate::canvas::color_image(&img)
+        crate::canvas::color_image_owned(img)
+    })
 }
 
 const REFRESH: &str = "ui.flattenerPreview.refresh";
@@ -397,8 +413,10 @@ pub(crate) fn menu_rows(_app: &VectorcraftApp) -> Vec<PanelRow> {
 
 /// The states of the menu's rows: Refresh needs a document, Show Options is checked while the options show.
 pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
-    states.set(CommandRef::new(REFRESH), CommandState::new().enabled(app.session.active().is_some()));
-    states.set(CommandRef::new(SHOW_OPTIONS), CommandState::new().checked(app.ui.flattener_preview.show_options));
+    states.set(CommandRef::new(REFRESH), CommandState::new().enabled(app.session.active().is_some()).title(tl!("Refresh")));
+    states.set(CommandRef::new(SHOW_OPTIONS), CommandState::new().checked(app.ui.flattener_preview.show_options).title(tl!("Show Options")));
+    states.set(CommandRef::new(FIT_IN_WINDOW), CommandState::new().title(tl!("Fit in Window")));
+    states.set(CommandRef::new(SAVE_PRESET), CommandState::new().title(tl!("Save Transparency Flattener Preset…")));
 }
 
 /// Runs a menu row; `None` for an id that is not this panel's.
@@ -431,8 +449,8 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+    use craft_geom::Point;
     use vectorcraft_engine::Session;
-    use vectorcraft_geom::Point;
 
     /// A half-transparent blue rectangle over type, and a green square apart.
     fn app() -> VectorcraftApp {
@@ -532,6 +550,40 @@ mod tests {
         // The settings persist with the UI state.
         let back: crate::UiState = serde_json::from_value(serde_json::to_value(&app.ui).unwrap()).unwrap();
         assert_eq!(back.flattener_preview, app.ui.flattener_preview);
+    }
+
+    /// A snapshot stays current only while its stroke trimming setting matches.
+    #[test]
+    fn stroke_trimming_changes_wait_for_refresh() {
+        let mut app = app();
+        with_trim_inner_lobes(false, || {
+            refresh(&mut app).unwrap();
+            assert!(!stale(&app));
+            with_trim_inner_lobes(true, || {
+                assert!(stale(&app));
+                refresh(&mut app).unwrap();
+                assert!(!stale(&app));
+            });
+            assert!(stale(&app));
+        });
+    }
+
+    /// The panel exposes its snapshot's outline warning as a status and clears it after a clean refresh.
+    #[test]
+    fn the_snapshot_announces_its_stroke_outline_warning() {
+        use vectorcraft_render::effects::stroke::STROKE_OUTLINE_LOBES;
+
+        with_trim_inner_lobes(true, || {
+            let mut panel = crate::tests::panel_harness::Panel::new(app(), show);
+            let warning = crate::i18n::msg(STROKE_OUTLINE_LOBES);
+            panel.app().flattener_preview.shot.as_mut().unwrap().report.warning = Some(STROKE_OUTLINE_LOBES);
+            panel.frame();
+            assert!(panel.announces(&warning));
+
+            refresh(&mut panel.app()).unwrap();
+            panel.frame();
+            assert!(!panel.announces(&warning));
+        });
     }
 
     #[test]

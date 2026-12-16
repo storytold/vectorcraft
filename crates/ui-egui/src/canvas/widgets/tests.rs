@@ -1,8 +1,10 @@
 //! The bounding box, Live Corners and the shape widgets, through the real pointer path and the inputs of the
 //! controls that draw them.
 
+use super::super::tests::painted_points;
 use super::*;
 use serde_json::{Value, json};
+use vectorcraft_doc::LiveCorners;
 use vectorcraft_engine::Session;
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
@@ -67,7 +69,7 @@ fn count(marks: &[Mark], form: Form, radius: f32) -> usize {
 
 fn corner_count(app: &VectorcraftApp) -> usize {
     let zoom = app.view_info().zoom;
-    corners(app, app.session.tool_id(), zoom).map_or(0, |groups| groups.iter().flat_map(|(_, targets)| targets).map(|t| t.corners.len()).sum())
+    corners(app, app.session.tool_id(), zoom).map_or(0, |groups| groups.iter().flat_map(|(_, _, targets)| targets).map(|t| t.corners.len()).sum())
 }
 
 #[test]
@@ -101,6 +103,41 @@ fn corner_widgets_hide_above_the_preference_angle() {
     assert!(corners(&app, app.session.tool_id(), app.view_info().zoom).is_none());
 }
 
+#[test]
+fn direct_selection_groups_corner_targets_by_transform_on_the_same_layer() {
+    let mut app = new_app(&[]);
+    let a = make(&mut app, "path.create", json!({"d": "M20 20 H100 V100 H20 Z"}));
+    let b = make(&mut app, "path.create", json!({"d": "M120 20 H200 V100 H120 Z"}));
+    let rect = make(&mut app, "shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100}));
+    let shear = [1.0, 0.0, 0.5, 1.0, 220.0, 35.0];
+    app.session.execute("object.transform", &json!({"ids": [rect], "matrix": shear})).unwrap();
+    app.select_tool("directSelection");
+    app.session.execute("select.set", &json!({"ids": [a, b, rect]})).unwrap();
+
+    let doc = &app.session.active().unwrap().doc;
+    let layer_id = doc.layer_of(NodeId(a)).unwrap();
+    assert_eq!(doc.layer_of(NodeId(b)), Some(layer_id));
+    assert_eq!(doc.layer_of(NodeId(rect)), Some(layer_id));
+    let color = layer(&app, a);
+    let groups = corners(&app, app.session.tool_id(), 1.0).unwrap();
+    assert_eq!(groups.len(), 2);
+    let keys = |xf| {
+        let (group_color, _, targets) = groups.iter().find(|(_, transform, _)| *transform == xf).unwrap();
+        assert_eq!(*group_color, color);
+        let mut keys: Vec<_> = targets.iter().map(|t| t.key).collect();
+        keys.sort_unstable();
+        keys
+    };
+    assert_eq!(keys(Affine::IDENTITY), [a.min(b), a.max(b)]);
+    assert_eq!(keys(Affine::new(shear)), [rect]);
+}
+
+/// The tools hit-test corner widgets at the inset the canvas draws them at.
+#[test]
+fn corner_widgets_are_hit_tested_at_the_inset_they_are_drawn_at() {
+    assert_eq!(vectorcraft_tools::corners::MIN_INSET_PX, f64::from(CornerWidgets::INSET));
+}
+
 /// #1232: the pointer within 5 screen points of a corner widget gives the cut of the corner it controls, in the
 /// layer colour, with Direct Selection, the Selection tool and the Rectangle tool. It gives none with a mouse button
 /// down (a press on the widget or a pan), during a drag from the widget, off the canvas, away from the widgets, or
@@ -112,11 +149,11 @@ fn hovering_a_corner_widget_highlights_its_corner() {
     app.session.execute("object.setLiveShape", &json!({"id": id, "radius": 20})).unwrap();
     let color = layer(&app, id);
     let zoom = app.view_info().zoom;
-    let bounds = |cut: &vectorcraft_geom::BezPath| {
-        let b = vectorcraft_geom::Shape::bounding_box(cut);
+    let bounds = |cut: &craft_geom::BezPath| {
+        let b = craft_geom::Shape::bounding_box(cut);
         [b.x0, b.y0, b.x1, b.y1].map(|v| (v * 1e6).round() / 1e6)
     };
-    let mut top_left = vectorcraft_geom::Point::ZERO;
+    let mut top_left = craft_geom::Point::ZERO;
     for tool in ["directSelection", "selection", "rectangle"] {
         app.select_tool(tool);
         let st = app.session.active().unwrap();
@@ -125,11 +162,11 @@ fn hovering_a_corner_widget_highlights_its_corner() {
         let (got, cut) = corner_hover(&app, tool, zoom, Some(top_left), false).unwrap_or_else(|| panic!("{tool}: over the widget"));
         assert_eq!(got, color, "{tool}");
         assert_eq!(bounds(&cut), [100.0, 100.0, 120.0, 120.0], "{tool}: the top-left arc");
-        let near = top_left + vectorcraft_geom::Vec2::new(3.0 / zoom, -3.0 / zoom);
+        let near = top_left + craft_geom::Vec2::new(3.0 / zoom, -3.0 / zoom);
         assert!(corner_hover(&app, tool, zoom, Some(near), false).is_some(), "{tool}: within reach");
-        let far = top_left + vectorcraft_geom::Vec2::new(7.0 / zoom, 0.0);
+        let far = top_left + craft_geom::Vec2::new(7.0 / zoom, 0.0);
         assert!(corner_hover(&app, tool, zoom, Some(far), false).is_none(), "{tool}: past a press's reach");
-        assert!(corner_hover(&app, tool, zoom, Some(vectorcraft_geom::Point::new(150.0, 150.0)), false).is_none(), "{tool}: away from the widgets");
+        assert!(corner_hover(&app, tool, zoom, Some(craft_geom::Point::new(150.0, 150.0)), false).is_none(), "{tool}: away from the widgets");
         assert!(corner_hover(&app, tool, zoom, None, false).is_none(), "{tool}: off the canvas");
         assert!(corner_hover(&app, tool, zoom, Some(top_left), true).is_none(), "{tool}: a button down");
         let inward = (top_left.x + 8.0, top_left.y + 8.0);
@@ -307,6 +344,22 @@ fn a_star_shows_corner_widgets_with_direct_selection() {
     assert_eq!(corner_count(&app), 10);
     app.run("view.cornerWidget", json!({})).unwrap();
     assert_eq!(corner_count(&app), 0);
+}
+
+/// #1232: with two of a star's corners picked, Direct Selection still shows all ten widgets: the two picked ones
+/// with their dot, the other eight hollow in the layer color. With the star selected whole, every widget is picked.
+#[test]
+fn direct_selection_shows_the_widgets_of_corners_not_picked_hollow() {
+    let mut app = new_app(&[]);
+    let id = make(&mut app, "shape.star", json!({"cx": 200, "cy": 150, "radius1": 80, "radius2": 40}));
+    app.session.execute("select.anchors", &json!({"id": id, "anchors": [[0, 0], [0, 2]], "mode": "set"})).unwrap();
+    app.select_tool("directSelection");
+    let zoom = app.view_info().zoom;
+    let hollow = hollow_corners(&app, app.session.tool_id(), zoom);
+    assert_eq!((corner_count(&app), hollow.len()), (2, 8));
+    assert!(hollow.iter().all(|&(_, color)| color == layer(&app, id)));
+    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    assert_eq!((corner_count(&app), hollow_corners(&app, app.session.tool_id(), zoom).len()), (10, 0));
 }
 
 #[test]
@@ -509,4 +562,142 @@ fn a_selected_objects_on_path_group_shows_a_select_move_widget_per_object() {
     app.select_tool("selection");
     app.run("select.set", json!({"ids": [members[0]]})).unwrap();
     assert_eq!(by_filling(&mut app), (0, 0), "an object in the group, not the group");
+}
+
+/// The sharp outline of path `id` in the document and the radius its corner `k` is drawn with, as Direct Selection
+/// numbers the corners.
+fn outline_and_radius(app: &VectorcraftApp, id: u64, k: usize) -> (Vec<craft_geom::Point>, f64) {
+    let st = app.session.active().unwrap();
+    let lc = LiveCorners::for_widgets(st.doc.node(NodeId(id)).unwrap()).unwrap();
+    (lc.base.anchors().map(|(_, _, a)| lc.xf * a.p).collect(), lc.drawn_radius(k))
+}
+
+/// Whether `p` is inside the closed polygon through `outline`'s points (even-odd).
+fn inside(outline: &[craft_geom::Point], p: craft_geom::Point) -> bool {
+    let mut odd = false;
+    for (a, b) in outline.iter().zip(outline.iter().cycle().skip(1)) {
+        if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x) {
+            odd = !odd;
+        }
+    }
+    odd
+}
+
+/// The canvas paints a rounded corner's widget where Direct Selection takes the press, on live, expanded,
+/// transformed and curved shapes, including a polygon rounded to its limit. Dragging the widget toward the vertex
+/// shrinks the radius without moving the outline.
+#[test]
+fn a_rounded_corners_widget_drags_where_the_canvas_draws_it() {
+    let cases = [
+        ("polygon", "shape.polygon", json!({"cx": 200, "cy": 150, "radius": 100, "sides": 6}), 60.0, false, None),
+        ("fully rounded polygon", "shape.polygon", json!({"cx": 200, "cy": 150, "radius": 100, "sides": 6}), 50.0 * 3.0_f64.sqrt(), false, None),
+        ("expanded polygon", "shape.polygon", json!({"cx": 200, "cy": 150, "radius": 100, "sides": 6}), 60.0, true, None),
+        ("sheared polygon", "shape.polygon", json!({"cx": 200, "cy": 150, "radius": 100, "sides": 6}), 40.0, false, Some([1, 0, 1, 1, -150, 0])),
+        ("star", "shape.star", json!({"cx": 200, "cy": 150, "radius1": 120, "radius2": 80, "points": 5}), 30.0, false, None),
+        ("rectangle", "shape.rectangle", json!({"x": 100, "y": 60, "width": 200, "height": 160}), 60.0, false, None),
+        (
+            "sheared rectangle",
+            "shape.rectangle",
+            json!({"x": 0, "y": 0, "width": 100, "height": 100}),
+            40.0 * 5.0_f64.sqrt(),
+            false,
+            Some([1, -2, 1, 2, 100, 200]),
+        ),
+        (
+            "sheared rectangle rounded near its limit",
+            "shape.rectangle",
+            json!({"x": 0, "y": 0, "width": 100, "height": 100}),
+            95.0,
+            false,
+            Some([1, -2, 1, 2, 100, 200]),
+        ),
+        (
+            "curved sides",
+            "path.create",
+            json!({"anchors": [{"x": 60, "y": 240}, {"x": 200, "y": 60, "in": [160, 100], "out": [240, 100]}, {"x": 340, "y": 240}]}),
+            40.0,
+            false,
+            None,
+        ),
+        (
+            "rounded past half a side",
+            "path.create",
+            json!({"anchors": [{"x": 150, "y": 146.6025}, {"x": 200, "y": 60}, {"x": 250, "y": 146.6025}]}),
+            40.0,
+            false,
+            None,
+        ),
+    ];
+    for (what, command, params, radius, expand, transform) in cases {
+        let mut app = new_app(&[]);
+        let id = make(&mut app, command, params);
+        let k = if let Some(matrix) = transform {
+            app.session.execute("object.transform", &json!({"ids": [id], "matrix": matrix})).unwrap();
+            0
+        } else {
+            1
+        };
+        let fully_rounded = what == "fully rounded polygon";
+        let rounding = if fully_rounded { json!({"id": id, "radius": radius * 2.0}) } else { json!({"id": id, "corners": [k], "radius": radius}) };
+        app.session.execute("object.setLiveShape", &rounding).unwrap();
+        if expand {
+            app.session.execute("object.expandShape", &json!({})).unwrap();
+        }
+        app.select_tool("directSelection");
+        if transform.is_some() {
+            // Pick this corner alone, so its two neighbors stay square during the drag.
+            let doc = &app.session.active().unwrap().doc;
+            let live = LiveCorners::for_widgets(doc.node(NodeId(id)).unwrap()).unwrap();
+            let anchors: Vec<_> = live.anchors_of(&[k].into()).into_iter().collect();
+            app.session.execute("select.anchors", &json!({"id": id, "anchors": anchors, "mode": "set"})).unwrap();
+        }
+        app.canvas.worker_started = true;
+        app.ui.task_bar = false;
+        let ctx = crate::testing::ui_context();
+        painted_points(&mut app, &ctx, vec![]);
+        let zoom = app.view_info().zoom;
+        let (outline, before) = outline_and_radius(&app, id, k);
+        assert!((before - radius).abs() < 1e-6, "{what}: rounded to {before}");
+        let vertex = doc_point(outline[k]);
+        let (xf, drawn) = corners(&app, "directSelection", zoom)
+            .into_iter()
+            .flatten()
+            .flat_map(|(_, xf, targets)| targets.into_iter().flat_map(move |t| t.corners.into_iter().map(move |c| (xf, c))))
+            .find(|(xf, c)| (*xf * c.vertex).distance(vertex) < 1e-6)
+            .unwrap_or_else(|| panic!("{what}: the canvas draws no widget in the rounded corner"));
+        let at = xf * craft::draw::geometry::fillet::fillet(drawn.prev, drawn.vertex, drawn.next, drawn.radius).unwrap().centre;
+        let st = app.session.active().unwrap();
+        let tool = vectorcraft_tools::corners::CornerWidgets::of(&st.doc, &st.selection, zoom, true).unwrap();
+        let hit = tool.visible_on().zip(tool.corners()).find(|(_, index)| *index == k).map(|((_, p, _), _)| p).unwrap();
+        if fully_rounded {
+            let vertex = outline[k];
+            let center = vertex.midpoint(outline[(k + 3) % outline.len()]);
+            let hit_reach = 5.0 / zoom;
+            let from_vertex = hit.distance(vertex);
+            let from_center = hit.distance(center);
+            assert!(from_center >= hit_reach, "{what}: the press point is within hit reach of the polygon center");
+            assert!(
+                from_vertex > 0.0 && (from_vertex + from_center - vertex.distance(center)).abs() < 1e-6,
+                "{what}: the press point lies between the vertex and the polygon center"
+            );
+        }
+        assert!(hit.distance(craft_geom::Point::new(at.x, at.y)) < 1e-6, "{what}: the tool takes the press at {hit:?}, the canvas draws at {at:?}");
+        let screen = app.canvas_view().unwrap().to_screen(doc_point(hit));
+        let painted = painted_points(&mut app, &ctx, vec![]);
+        assert!(painted.iter().any(|p| p.distance(screen) < 0.5), "{what}: the canvas paints a widget at the press point {screen:?}");
+        // The widget center stays inside the transformed shape.
+        assert!(transform.is_none() || inside(&outline, hit), "{what}: the widget at {hit:?} is inside the shape");
+        let toward = (vertex - at).normalize() * (10.0 / zoom);
+        pointer(&mut app, PointerKind::Down, (at.x, at.y));
+        pointer(&mut app, PointerKind::Drag, (at.x + toward.x, at.y + toward.y));
+        assert!(app.session.tool_busy(), "{what}: the press is on the widget");
+        pointer(&mut app, PointerKind::Up, (at.x + toward.x, at.y + toward.y));
+        let (after_outline, after) = outline_and_radius(&app, id, k);
+        assert!(after < before - 1.0, "{what}: the drag toward the corner made it smaller ({before} to {after})");
+        if fully_rounded {
+            assert!(before - after <= toward.hypot() + 1e-6, "{what}: the drag starts at the drawn radius");
+        }
+        assert_eq!(after_outline.len(), outline.len(), "{what}");
+        assert!(after_outline.iter().zip(&outline).all(|(a, b)| a.distance(*b) < 1e-6), "{what}: the outline did not move");
+    }
 }

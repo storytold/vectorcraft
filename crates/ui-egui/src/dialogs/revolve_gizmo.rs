@@ -22,10 +22,10 @@ use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDia
 use craft::ui::primitives::{ContentPainterCx, TextRun};
 use craft::ui::runtime::focus::KeyUse;
 use craft::ui::style::{ComponentStyle, StyleColor, StyleCx, TypeRole};
+use craft_geom::Point;
 use egui::{Pos2, Rect, Response, Stroke, Ui, Vec2, vec2};
 use serde_json::json;
 use vectorcraft_effects::{CLASSIC_REVOLVE, REVOLVE};
-use vectorcraft_geom::Point;
 use vectorcraft_three_d::Revolve;
 
 use super::revolve::{light_options, set_light_value};
@@ -101,7 +101,7 @@ impl GizmoValues {
 /// What the gizmo works on: the dialog's values and the bounds of the art it turns.
 struct Subject {
     fields: DialogFields,
-    bounds: vectorcraft_geom::Rect,
+    bounds: craft_geom::Rect,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -147,7 +147,7 @@ struct Geometry {
 
 impl Geometry {
     /// The gizmo of the art in `bounds` under `view`; `None` when its centre is off the canvas.
-    fn new(view: &CanvasView, fields: &DialogFields, bounds: vectorcraft_geom::Rect) -> Option<Self> {
+    fn new(view: &CanvasView, fields: &DialogFields, bounds: craft_geom::Rect) -> Option<Self> {
         let options = light_options(fields);
         // Both Revolves turn about their axis; the others about the centre of the art's bounds.
         let id = fields.text("__effect").unwrap_or_default();
@@ -749,7 +749,7 @@ impl Paint<'_> {
 }
 
 /// The bounds of the first selected object, which the gizmo turns.
-fn selected_bounds(app: &VectorcraftApp) -> Option<vectorcraft_geom::Rect> {
+fn selected_bounds(app: &VectorcraftApp) -> Option<craft_geom::Rect> {
     let state = app.session.active()?;
     state.doc.node(*state.selection.objects.first()?)?.geometric_bounds()
 }

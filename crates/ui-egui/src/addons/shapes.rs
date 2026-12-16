@@ -16,15 +16,16 @@ use craft::ui::form::Field;
 use craft::ui::layout_components::Row;
 use craft::ui::runtime::env::{Env, LengthUnits, UnitKind};
 use craft::ui::text::NumberField;
+use craft_geom::shapes::EllipseMode;
 use egui::Ui;
 use serde_json::{Map, Value, json};
-use vectorcraft_geom::shapes::EllipseMode;
 use vectorcraft_tools::addons::box3d::{self, CustomShape};
 
 use crate::VectorcraftApp;
 use crate::canvas::rulers::general_lengths;
 use crate::chrome::rank;
 use crate::edits::{self, EditPath};
+use crate::icons::ToolIcons;
 use crate::menus::cp;
 use crate::panels::{Live, live_run};
 
@@ -51,9 +52,10 @@ pub fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
 
     divider(ui);
     if tool == "box3d" {
+        let tools = ToolIcons::of(&app.session.prefs);
         let shapes: [Choice; 6] =
             [("box3d", "3D Box"), ("rectangle", "Rectangle"), ("ellipse", "Ellipse"), ("polygon", "Polygon"), ("star", "Star"), ("spiral", "Spiral")]
-                .map(|(id, label)| (id, label, icon_for_shape(id)));
+                .map(|(id, label)| (id, label, icon_for_shape(id, tools)));
         if let Some(shape) = choice(ui, "Shape", &active_shape, &shapes) {
             app.run("tool.setOption", json!({ "key": "shape", "value": shape })).ok();
         }
@@ -155,21 +157,21 @@ fn length(caption: &str, value: f64, lengths: LengthUnits) -> NumberField<'stati
     NumberField::length(caption_of(caption), Bind::given(Some(value)), lengths).range(0.0..=f64::MAX)
 }
 
-/// A member with `field` under a scrubbable side label. A committed or scrubbed value goes to `apply`
-/// with its phase, so a scrub is one live edit; an emptied field changes nothing.
+/// A member with the number field `field` builds under a scrubbable side label. The row may run the member
+/// more than once to measure it, so each run builds the field anew. A committed or scrubbed value goes to
+/// `apply` with its phase, so a scrub is one live edit; an emptied field changes nothing.
 fn number(
     app: &mut VectorcraftApp,
     ui: &mut Ui,
     key: &'static str,
     caption: &str,
-    field: NumberField<'static>,
+    field: impl Fn(&Ui) -> NumberField<'static>,
     mut apply: impl FnMut(&mut VectorcraftApp, f64, Live),
 ) {
-    let mut field = Some(field.scrub_by_label());
     member(ui, |ui| {
         let mut response: Option<EditResponse<Option<f64>>> = None;
         Field::new(caption_of(caption)).id_salt(("cb-shape", key)).side(SideLabel::new().scrub(true)).show(ui, |ui, _| {
-            response = field.take().map(|field| field.show(ui).edit);
+            response = Some(field(ui).scrub_by_label().show(ui).edit);
         });
         if let Some(response) = response {
             shape_number_edits(app, ui.ctx(), key, &response, |app, value, phase| {
@@ -298,11 +300,11 @@ fn shape_edit(app: &mut VectorcraftApp, tool_kvs: &[(&str, Value)], live_patch: 
 fn draw_arc_controls(app: &mut VectorcraftApp, ui: &mut Ui, start_deg: f64, end_deg: f64, mode: &str) {
     // A whole ellipse becomes a pie once an angle is typed.
     let next_mode = if mode == "whole" { "pie" } else { mode };
-    let start = plain(tl!("Start:"), start_deg, Some(UnitKind::Degrees), 1, None, ui);
+    let start = |ui: &Ui| plain(tl!("Start:"), start_deg, Some(UnitKind::Degrees), 1, None, ui);
     number(app, ui, "arc-start", "Start:", start, |app, v, phase| {
         shape_edit(app, &[("arcStart", json!(v)), ("arcMode", json!(next_mode))], json!({ "startAngle": v, "arcMode": next_mode }), phase);
     });
-    let end = plain(tl!("End:"), end_deg, Some(UnitKind::Degrees), 1, None, ui);
+    let end = |ui: &Ui| plain(tl!("End:"), end_deg, Some(UnitKind::Degrees), 1, None, ui);
     number(app, ui, "arc-end", "End:", end, |app, v, phase| {
         shape_edit(app, &[("arcEnd", json!(v)), ("arcMode", json!(next_mode))], json!({ "endAngle": v, "arcMode": next_mode }), phase);
     });
@@ -358,13 +360,15 @@ fn draw_rectangle_controls(app: &mut VectorcraftApp, ui: &mut Ui, opts: &Value, 
         apply_shape(app, &[("cornerSymmetry", json!(next_sym))], if next_sym { json!({ "radius": radii[0] }) } else { json!({ "radii": radii }) });
     }
     if sym {
-        number(app, ui, "rect-r", "Radius:", length("Radius:", radii[0], lengths), |app, v, phase| {
+        let radius = |_: &Ui| length("Radius:", radii[0], lengths);
+        number(app, ui, "rect-r", "Radius:", radius, |app, v, phase| {
             let r = v.max(0.0);
             shape_edit(app, &[("cornerRadius", json!(r)), ("cornerRadii", json!([r, r, r, r]))], json!({ "radius": r }), phase);
         });
     } else {
         for (i, (key, caption)) in [("rect-tl", "TL"), ("rect-tr", "TR"), ("rect-br", "BR"), ("rect-bl", "BL")].into_iter().enumerate() {
-            number(app, ui, key, caption, length(caption, radii[i], lengths), |app, v, phase| {
+            let radius = |_: &Ui| length(caption, radii[i], lengths);
+            number(app, ui, key, caption, radius, |app, v, phase| {
                 let mut next = radii;
                 next[i] = v.max(0.0);
                 shape_edit(app, &[("cornerRadii", json!(next))], json!({ "radii": next }), phase);
@@ -408,28 +412,33 @@ fn draw_polygon_controls(app: &mut VectorcraftApp, ui: &mut Ui, opts: &Value, ac
         end_deg = a1;
         mode = mode_str(arc_mode);
     }
-    let kinds: [Choice; 2] = [("polygon", "Polygon", icon_for_shape("polygon")), ("star", "Star", icon_for_shape("star"))];
+    let tools = ToolIcons::of(&app.session.prefs);
+    let kinds: [Choice; 2] = [("polygon", "Polygon", icon_for_shape("polygon", tools)), ("star", "Star", icon_for_shape("star", tools))];
     match choice(ui, "Shape", if is_star { "star" } else { "polygon" }, &kinds) {
         Some("star") => apply_shape(app, &[("polyIsStar", json!(true))], json!({ "isStar": true, "spokeRatio": spoke })),
         Some(_) => apply_shape(app, &[("polyIsStar", json!(false))], json!({ "isStar": false })),
         None => {}
     }
     let corners = if is_star { "Points:" } else { "Sides:" };
-    number(app, ui, "poly-corners", corners, plain(corners, f64::from(count), None, 0, Some(3.0..=1000.0), ui), |app, v, phase| {
+    let field = |ui: &Ui| plain(corners, f64::from(count), None, 0, Some(3.0..=1000.0), ui);
+    number(app, ui, "poly-corners", corners, field, |app, v, phase| {
         let c = (v.round() as i64).clamp(3, 1000) as u32;
         shape_edit(app, &[("sides", json!(c)), ("points", json!(c))], json!({ "sides": c }), phase);
     });
     if is_star {
-        number(app, ui, "poly-spoke", "Ratio", plain("Ratio", spoke, None, 2, Some(0.01..=1.0), ui), |app, v, phase| {
+        let field = |ui: &Ui| plain("Ratio", spoke, None, 2, Some(0.01..=1.0), ui);
+        number(app, ui, "poly-spoke", "Ratio", field, |app, v, phase| {
             let sr = v.clamp(0.01, 1.0);
             shape_edit(app, &[("starRatio", json!(sr))], json!({ "spokeRatio": sr }), phase);
         });
     }
-    number(app, ui, "poly-round", "Round", plain("Round", rounded, None, 2, Some(-10.0..=10.0), ui), |app, v, phase| {
+    let field = |ui: &Ui| plain("Round", rounded, None, 2, Some(-10.0..=10.0), ui);
+    number(app, ui, "poly-round", "Round", field, |app, v, phase| {
         let rnd = v.clamp(-10.0, 10.0);
         shape_edit(app, &[("rounded", json!(rnd))], json!({ "rounded": rnd }), phase);
     });
-    number(app, ui, "poly-rand", "Random", plain("Random", randomized, None, 2, Some(-10.0..=10.0), ui), |app, v, phase| {
+    let field = |ui: &Ui| plain("Random", randomized, None, 2, Some(-10.0..=10.0), ui);
+    number(app, ui, "poly-rand", "Random", field, |app, v, phase| {
         let rand = v.clamp(-10.0, 10.0);
         shape_edit(app, &[("randomized", json!(rand))], json!({ "randomized": rand }), phase);
     });
@@ -452,15 +461,18 @@ fn draw_spiral_controls(app: &mut VectorcraftApp, ui: &mut Ui, opts: &Value, sel
         divergence = div_v;
         inner_r = ir_v;
     }
-    number(app, ui, "spiral-turns", "Segments", plain("Segments", turns, None, 2, Some(0.01..=1024.0), ui), |app, v, phase| {
+    let field = |ui: &Ui| plain("Segments", turns, None, 2, Some(0.01..=1024.0), ui);
+    number(app, ui, "spiral-turns", "Segments", field, |app, v, phase| {
         let tv = v.clamp(0.01, 1024.0);
         shape_edit(app, &[("turns", json!(tv))], json!({ "turns": tv }), phase);
     });
-    number(app, ui, "spiral-div", "Ratio", plain("Ratio", divergence, None, 2, Some(0.0..=1000.0), ui), |app, v, phase| {
+    let field = |ui: &Ui| plain("Ratio", divergence, None, 2, Some(0.0..=1000.0), ui);
+    number(app, ui, "spiral-div", "Ratio", field, |app, v, phase| {
         let dv = v.clamp(0.0, 1000.0);
         shape_edit(app, &[("divergence", json!(dv))], json!({ "divergence": dv }), phase);
     });
-    number(app, ui, "spiral-inner", "Inner Radius:", plain("Inner Radius:", inner_r, None, 2, Some(0.0..=0.999), ui), |app, v, phase| {
+    let field = |ui: &Ui| plain("Inner Radius:", inner_r, None, 2, Some(0.0..=0.999), ui);
+    number(app, ui, "spiral-inner", "Inner Radius:", field, |app, v, phase| {
         let iv = v.clamp(0.0, 0.999);
         shape_edit(app, &[("innerRadius", json!(iv))], json!({ "innerRadius": iv }), phase);
     });
@@ -485,7 +497,8 @@ fn draw_box3d_controls(app: &mut VectorcraftApp, ui: &mut Ui, opts: &Value, sele
     for (lbl, a_key, p_key, a_val, p_val) in
         [("X:", "angleX", "parallelX", ax, px), ("Y:", "angleY", "parallelY", ay, py), ("Angle:", "angleZ", "parallelZ", az, pz)]
     {
-        number(app, ui, a_key, lbl, plain(lbl, a_val, Some(UnitKind::Degrees), 1, None, ui), |app, v, phase| {
+        let field = |ui: &Ui| plain(lbl, a_val, Some(UnitKind::Degrees), 1, None, ui);
+        number(app, ui, a_key, lbl, field, |app, v, phase| {
             shape_edit(app, &[(a_key, json!(v))], json!({ a_key: v }), phase);
         });
         if let Some(next) = link(ui, p_val, IconId::new("dc-line"), None) {
@@ -508,9 +521,10 @@ fn draw_box3d_controls(app: &mut VectorcraftApp, ui: &mut Ui, opts: &Value, sele
     }
 }
 
-/// The toolbar icon of the shape tool `id`, so the Control bar's shape buttons show the same icon.
-fn icon_for_shape(id: &str) -> &'static str {
-    vectorcraft_tools::tool_info(id).map_or("square-dashed", |t| crate::icons::tool_icon(t.icon))
+/// The toolbar icon of the shape tool `id` in the set `tools` (Tool Icons), so the Control bar's shape buttons show the
+/// same icon.
+fn icon_for_shape(id: &str, tools: ToolIcons) -> &'static str {
+    vectorcraft_tools::tool_info(id).map_or("square-dashed", |t| tools.tool_icon(t.icon))
 }
 
 fn mode_str(m: EllipseMode) -> &'static str {
@@ -659,7 +673,7 @@ mod cancel_tests {
         panel.frame();
         panel.click_role("TL", Role::SPIN_BUTTON);
         panel.key(Key::A, Modifiers::COMMAND);
-        panel.type_text("4.125");
+        panel.type_text(&crate::tests::regional_text("4.125"));
         panel.frame();
         let proposed = panel.app().session.tool_options();
         assert_ne!(proposed["cornerRadii"], before["cornerRadii"]);
@@ -709,20 +723,27 @@ mod cancel_tests {
 #[cfg(test)]
 mod tests {
     use craft::behavior::IconId;
-    use craft::ui::primitives::{has_icon, register_app_icons};
+    use craft::ui::primitives::has_icon;
 
-    use super::icon_for_shape;
+    use super::{ToolIcons, icon_for_shape};
 
     /// The Control bar's shape buttons look their icons up by tool id; an id that names no tool
-    /// would show the placeholder instead of the toolbar's icon.
+    /// would show the placeholder instead of the toolbar's icon. In each Tool Icons set they show
+    /// the toolbar's icon of that set. Spiral shares its icon; Rectangle changes with the set.
     #[test]
     fn every_shape_button_shows_its_tools_icon() {
-        register_app_icons(&crate::icons::APP_ICONS);
-        for id in ["box3d", "rectangle", "ellipse", "polygon", "star", "spiral"] {
-            let tool = vectorcraft_tools::tool_info(id).unwrap_or_else(|| panic!("{id} is a tool"));
-            assert_eq!(icon_for_shape(id), crate::icons::tool_icon(tool.icon), "{id}");
-            assert!(has_icon(&IconId::new(icon_for_shape(id))), "{id}'s icon {} isn't an icon", icon_for_shape(id));
+        crate::icons::register();
+        craft::ui::primitives::register_app_icons(&crate::icons::CLASSIC_ICONS);
+        for set in [ToolIcons::Current, ToolIcons::Classic] {
+            for id in ["box3d", "rectangle", "ellipse", "polygon", "star", "spiral"] {
+                let tool = vectorcraft_tools::tool_info(id).unwrap_or_else(|| panic!("{id} is a tool"));
+                let icon = icon_for_shape(id, set);
+                assert_eq!(icon, set.tool_icon(tool.icon), "{id} in {set:?}");
+                assert!(has_icon(&IconId::new(icon)), "{id}'s icon {icon} in {set:?} isn't an icon");
+            }
+            assert_eq!(icon_for_shape("no-such-tool", set), "square-dashed");
         }
-        assert_eq!(icon_for_shape("no-such-tool"), "square-dashed");
+        assert_eq!(icon_for_shape("spiral", ToolIcons::Classic), icon_for_shape("spiral", ToolIcons::Current));
+        assert_ne!(icon_for_shape("rectangle", ToolIcons::Classic), icon_for_shape("rectangle", ToolIcons::Current));
     }
 }

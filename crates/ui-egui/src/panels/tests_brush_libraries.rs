@@ -20,20 +20,11 @@ fn app() -> VectorcraftApp {
 
 /// One frame of `draw` with `events`; the texts it painted.
 fn frame(ctx: &egui::Context, events: Vec<Event>, time: f64, mut draw: impl FnMut(&mut egui::Ui)) -> Vec<String> {
-    fn texts(s: &egui::Shape, out: &mut Vec<String>) {
-        match s {
-            egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
-            egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
-            _ => {}
-        }
-    }
     let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0)));
     let input = egui::RawInput { events, time: Some(time), screen_rect, ..Default::default() };
     let mut out = ctx.run_ui(input, &mut draw);
     out.textures_delta.clear();
-    let mut v = vec![];
-    out.shapes.iter().for_each(|c| texts(&c.shape, &mut v));
-    v
+    crate::tests_labels::text_shapes(&out).into_iter().map(|(t, _)| t.galley.text().to_string()).collect()
 }
 
 fn undo_len(app: &VectorcraftApp) -> usize {
@@ -81,7 +72,7 @@ fn clicking_a_library_brush_adds_it_to_the_documents_brushes_in_one_step() {
     // List rows give the type.
     let lib = BrushLibraries::get(&app, "art-ribbons").unwrap().1;
     let rows = BrushLibraries::rows(&lib, "art-ribbons");
-    let teardrop = rows.iter().find(|r| r.name == "Teardrop").and_then(|r| r.item).expect("Teardrop is listed");
+    let (teardrop, _) = rows.iter().find(|r| r.name == "Teardrop").and_then(|r| r.item).expect("Teardrop is listed");
     assert_eq!(BrushLibraries::describe(teardrop), "Art");
     assert!(app.run("window.brushLibrary", json!({"library": "nope"})).is_err());
     app.run("window.brushLibrary", json!({"library": null})).unwrap();
@@ -148,6 +139,7 @@ fn the_window_menu_and_the_brushes_panel_open_brush_libraries() {
             json!("game-trails"),
             json!("energy-beams"),
             json!("dry-media"),
+            json!("impact-bursts"),
             json!("tech-circuit"),
             json!("engraving"),
             json!("arrows"),

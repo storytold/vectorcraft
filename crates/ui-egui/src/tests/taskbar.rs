@@ -9,12 +9,12 @@ use std::cell::{RefCell, RefMut};
 use std::rc::Rc;
 
 use craft::ui::testing::{Fixture, Target};
+use craft_geom::Point;
 use egui::{Key, Modifiers, Pos2, Rect, Ui, Vec2, vec2};
 use serde_json::json;
 use vectorcraft_doc::text::TextKind;
 use vectorcraft_doc::{NodeId, NodeKind};
 use vectorcraft_engine::Session;
-use vectorcraft_geom::Point;
 
 use crate::canvas::task_bar::{Offer, chip_paints, images_with_other_art, offered};
 use crate::dialogs::simplify_slider::StripKind;
@@ -327,15 +327,42 @@ fn thread(app: &mut VectorcraftApp, t: u64) {
 
 /// Places a 2 by 2 pixel image from `dir` and returns its id.
 fn place_image(app: &mut VectorcraftApp, dir: &crate::tests_folder::Folder) -> u64 {
+    place_tile(app, dir, false)
+}
+
+/// Places a 2 by 2 pixel image from `dir`, `link`ed or embedded, and returns its id.
+fn place_tile(app: &mut VectorcraftApp, dir: &crate::tests_folder::Folder, link: bool) -> u64 {
     let raw = [0u8, 128, 255, 255].repeat(4);
     let image = craft_image_codecs::Image::from_raw(2, 2, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, raw).unwrap();
     let png = craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
     let path = dir.file("tile.png", &png);
     app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
-    app.run("file.place", json!({"path": path, "link": false})).unwrap();
+    app.run("file.place", json!({"path": path, "link": link})).unwrap();
     let img = app.session.active().unwrap().selection.objects[0].0;
-    assert!(matches!(kind(app, img), NodeKind::Image(_)));
+    assert!(matches!(kind(app, img), NodeKind::Image(im) if im.link.is_some() == link));
     img
+}
+
+/// Gives `app` a file service that can ask for a file, as the desktop's does, and returns it.
+fn can_pick(app: &mut VectorcraftApp) -> std::sync::Arc<craft::host::ScriptedFiles> {
+    let files = std::sync::Arc::new(craft::host::ScriptedFiles::held());
+    crate::tests::picks::install_files(app, files.clone());
+    files
+}
+
+/// Saves a document holding a rectangle in `dir`, places it linked in the document that was active and
+/// returns the placed document's id.
+fn place_document(app: &mut VectorcraftApp, dir: &crate::tests_folder::Folder) -> u64 {
+    let path = dir.join("badge.vectorcraft").to_string_lossy().into_owned();
+    app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
+    app.run("document.save", json!({ "path": path })).unwrap();
+    app.run("file.close", json!({})).unwrap();
+    app.run("file.place", json!({"path": path, "link": true})).unwrap();
+    let placed = app.session.active().unwrap().selection.objects[0].0;
+    assert!(matches!(kind(app, placed), NodeKind::PlacedDocument(_)));
+    placed
 }
 
 /// An image selected with a new ellipse.
@@ -364,7 +391,7 @@ fn set_selection(app: &mut VectorcraftApp, ids: &[u64], anchors: &[u64]) {
 }
 
 /// The path's anchors (its first subpath).
-fn anchors(app: &VectorcraftApp, id: u64) -> Vec<vectorcraft_geom::Anchor> {
+fn anchors(app: &VectorcraftApp, id: u64) -> Vec<craft_geom::Anchor> {
     match kind(app, id) {
         NodeKind::Path { path, .. } => path.subpaths[0].anchors.to_vec(),
         k => panic!("not a path: {k:?}"),
@@ -382,14 +409,13 @@ fn locked(app: &VectorcraftApp, id: u64) -> bool {
     app.session.active().unwrap().doc.node(NodeId(id)).unwrap().locked
 }
 
-/// The basic shape tools: the tool ids, and the Shape Properties heading each tool's shape shows
-/// (none for the star, a plain path).
-const SHAPE_TOOLS: [(&str, Option<&str>); 5] = [
-    ("rectangle", Some("Rectangle Properties:")),
-    ("roundedRectangle", Some("Rectangle Properties:")),
-    ("ellipse", Some("Ellipse Properties:")),
-    ("polygon", Some("Polygon Properties:")),
-    ("star", None),
+/// The basic shape tools: the tool ids, and the Shape Properties heading each tool's shape shows.
+const SHAPE_TOOLS: [(&str, &str); 5] = [
+    ("rectangle", "Rectangle Properties:"),
+    ("roundedRectangle", "Rectangle Properties:"),
+    ("ellipse", "Ellipse Properties:"),
+    ("polygon", "Polygon Properties:"),
+    ("star", "Star Properties:"),
 ];
 
 /// The Type tools whose bar shows the font and Fill controls.
@@ -446,7 +472,54 @@ fn selection_kinds_offer_their_actions() {
         app.run("tool.select", json!({"tool": "directSelection"})).unwrap();
         select(app, &[l]);
     };
+    let files = std::rc::Rc::new(crate::tests_folder::Folder::new("ui-taskbar-links"));
+    let (linked, embedded, placed, unpicked, web) = (files.clone(), files.clone(), files.clone(), files.clone(), files);
     check(vec![
+        row(
+            "a linked image",
+            move |app| {
+                can_pick(app);
+                place_tile(app, &linked, true);
+            },
+            &["Image Trace", "Embed", "Relink…", "Edit Original", "embed", "relink", "editOriginal", "Duplicate"],
+            &[],
+        ),
+        row(
+            "an embedded image",
+            move |app| {
+                can_pick(app);
+                place_tile(app, &embedded, false);
+            },
+            &["Image Trace", "Relink…", "relink"],
+            &["Embed", "Edit Original"],
+        ),
+        row(
+            "a placed document",
+            move |app| {
+                can_pick(app);
+                place_document(app, &placed);
+            },
+            &["Embed", "Relink…", "Edit Original", "embed", "relink", "editOriginal", "Duplicate"],
+            &["Edit Path", "Offset Path", "Simplify", "Image Trace"],
+        ),
+        row(
+            "an embedded image where no file can be picked",
+            move |app| {
+                place_tile(app, &unpicked, false);
+            },
+            &["Image Trace"],
+            &["Relink…", "relink"],
+        ),
+        row(
+            "a linked image in the web build",
+            move |app| {
+                can_pick(app);
+                app.services.download = Some(Box::new(|_, _| Ok(())));
+                place_tile(app, &web, true);
+            },
+            &["Embed", "Edit Original"],
+            &["Relink…", "relink"],
+        ),
         row(
             "an open path",
             |app| {
@@ -539,17 +612,17 @@ fn selection_kinds_offer_their_actions() {
             &["lock"],
             &["shapeProperties"],
         ),
-        row("a star keeps Lock", basic("shape.star", json!({"cx": 200, "cy": 150, "radius1": 40})), &["lock"], &["shapeProperties"]),
+        row("a star", basic("shape.star", json!({"cx": 200, "cy": 150, "radius1": 40})), &["shapeProperties"], &["lock"]),
         row(
-            "a star with live corners keeps Lock",
+            "a star with live corners",
             |app| {
                 let s = id(app.run("shape.star", json!({"cx": 300, "cy": 150, "radius1": 40})).unwrap());
                 select(app, &[s]);
                 app.run("object.setLiveShape", json!({"radius": 4})).unwrap();
-                assert!(matches!(live(app, s), vectorcraft_doc::LiveShape::Path { .. }));
+                assert!(matches!(live(app, s), vectorcraft_doc::LiveShape::Star { radii, .. } if !radii.is_empty()));
             },
-            &["lock"],
             &["shapeProperties"],
+            &["lock"],
         ),
         row(
             "a group keeps Lock",
@@ -875,7 +948,7 @@ fn rearrange_app(selected: serde_json::Value) -> VectorcraftApp {
     app
 }
 
-fn artboard_rects(app: &VectorcraftApp) -> Vec<vectorcraft_geom::Rect> {
+fn artboard_rects(app: &VectorcraftApp) -> Vec<craft_geom::Rect> {
     app.session.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect()
 }
 
@@ -1143,7 +1216,7 @@ fn clicking_an_action_runs_it() {
     let mut app = self::app();
     let g = clipping_group(&mut app);
     click(&mut app, "Release Clipping Mask");
-    assert!(!matches!(kind(&app, g), NodeKind::Group { clip: true, .. }), "no longer clipped");
+    assert!(app.session.active().unwrap().doc.node(NodeId(g)).is_none(), "the generated wrapper is removed");
     app.run("edit.undo", json!({})).unwrap();
     assert!(matches!(kind(&app, g), NodeKind::Group { clip: true, .. }));
 
@@ -1152,6 +1225,53 @@ fn clicking_an_action_runs_it() {
     click(&mut app, "Make Clipping Mask");
     let st = app.session.active().unwrap();
     assert!(matches!(st.doc.node(st.selection.objects[0]).unwrap().kind, NodeKind::Group { clip: true, .. }));
+}
+
+/// A selected placed document's Edit Original opens its file as a document of its own, and Embed embeds it with the
+/// Links panel's report; a linked image's Embed embeds its pixels.
+#[test]
+fn the_link_actions_run_on_the_selected_file() {
+    let dir = crate::tests_folder::Folder::new("ui-taskbar-link-actions");
+    let mut app = app();
+    let placed = place_document(&mut app, &dir);
+    let tabs = app.session.documents().len();
+    click(&mut app, "Edit Original");
+    assert_eq!(app.session.documents().len(), tabs + 1, "the placed file opens in a tab of its own");
+    app.run("file.close", json!({})).unwrap();
+    select(&mut app, &[placed]);
+    click(&mut app, "Embed");
+    assert!(app.session.active().unwrap().doc.node(NodeId(placed)).is_none_or(|n| !matches!(n.kind, NodeKind::PlacedDocument(_))));
+    assert!(app.ui.status.starts_with("Embedded 1 linked file"), "the Links panel's report: {}", app.ui.status);
+
+    let mut app = self::app();
+    let img = place_tile(&mut app, &dir, true);
+    click(&mut app, "Embed");
+    assert!(matches!(kind(&app, img), NodeKind::Image(im) if im.link.is_none()));
+    assert_eq!(app.ui.status, "Embedded 1 image");
+}
+
+/// Relink… opens the Links panel's Relink dialog on the selected image, linked or embedded, or placed document.
+#[test]
+fn relink_opens_the_relink_dialog_on_the_selected_file() {
+    let dir = crate::tests_folder::Folder::new("ui-taskbar-relink");
+    let relink_ids = |app: &VectorcraftApp| {
+        crate::tests::picks::open_dialogs(app)
+            .into_iter()
+            .find(|d| d.key.as_deref() == Some("relink"))
+            .and_then(|d| d.fields)
+            .map(|f| f["ids"].clone())
+    };
+    for (case, linked) in [("a linked image", Some(true)), ("an embedded image", Some(false)), ("a placed document", None)] {
+        let mut app = app();
+        can_pick(&mut app);
+        let id = match linked {
+            Some(link) => place_tile(&mut app, &dir, link),
+            None => place_document(&mut app, &dir),
+        };
+        assert_eq!(relink_ids(&app), None, "{case}: no Relink dialog before the click");
+        click(&mut app, "Relink…");
+        assert_eq!(relink_ids(&app), Some(json!([id])), "{case}: Relink opens on the selected object");
+    }
 }
 
 /// The early-exit walk gives the count's answer for every selection: empty, one object, paths only,
@@ -1284,6 +1404,7 @@ fn a_basic_shape_shows_its_properties_in_place_of_lock() {
         (id(app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": 80, "height": 60})).unwrap()), "Rectangle Properties:"),
         (id(app.run("shape.ellipse", json!({"x": 40, "y": 40, "width": 80, "height": 60})).unwrap()), "Ellipse Properties:"),
         (id(app.run("shape.polygon", json!({"cx": 100, "cy": 100, "radius": 40, "sides": 6})).unwrap()), "Polygon Properties:"),
+        (id(app.run("shape.star", json!({"cx": 100, "cy": 100, "radius1": 40})).unwrap()), "Star Properties:"),
     ];
     app.run("tool.select", json!({"tool": "selection"})).unwrap();
     for (shape, heading) in shapes {
@@ -1340,6 +1461,26 @@ fn the_shape_properties_popup_edits_the_shape() {
     assert_eq!(sides(&app), 5);
     app.run("edit.undo", json!({})).unwrap();
     assert_eq!(sides(&app), 6);
+
+    let star = id(app.run("shape.star", json!({"cx": 100, "cy": 100, "radius1": 40, "radius2": 20, "points": 7})).unwrap());
+    select(&mut app, &[star]);
+    let star_shape = |app: &VectorcraftApp| match live(app, star) {
+        vectorcraft_doc::LiveShape::Star { r1, r2, points, .. } => (points, r1, r2),
+        l => panic!("{l:?}"),
+    };
+    let undo = app.session.active().unwrap().history.undo.len();
+    edit(&mut app, "7", "9");
+    assert_eq!(star_shape(&app), (9, 40.0, 20.0), "Points");
+    on_canvas(&mut app, |rig| {
+        rig.click("Shape Properties");
+        let ratio = rig.field_after("Ratio");
+        rig.enter_value(ratio, "0.25");
+    });
+    assert_eq!(star_shape(&app), (9, 40.0, 10.0), "Ratio");
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 2, "one undo step each");
+    app.run("edit.undo", json!({})).unwrap();
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(star_shape(&app), (7, 40.0, 20.0));
 }
 
 /// The popup stays open while a polygon's Corner dropdown is open, so a corner type can be picked from it.
@@ -1356,7 +1497,7 @@ fn the_shape_properties_popup_keeps_its_corner_dropdown() {
         rig.click_text("Chamfer", false);
     });
     let vectorcraft_doc::LiveShape::Polygon { kinds, .. } = live(&app, polygon) else { panic!("not a polygon") };
-    assert!(!kinds.is_empty() && kinds.iter().all(|k| *k == vectorcraft_geom::shapes::CornerKind::Chamfer), "{kinds:?}");
+    assert!(!kinds.is_empty() && kinds.iter().all(|k| *k == craft_geom::shapes::CornerKind::Chamfer), "{kinds:?}");
 }
 
 /// A rectangle's Corner menu in the popup sets the kind of all four corners in one undo step while
@@ -1364,7 +1505,7 @@ fn the_shape_properties_popup_keeps_its_corner_dropdown() {
 /// menu sets that corner alone.
 #[test]
 fn the_shape_properties_popup_changes_a_rectangle_corner_type() {
-    use vectorcraft_geom::shapes::CornerKind::{Chamfer, Round};
+    use craft_geom::shapes::CornerKind::{Chamfer, Round};
     let mut app = app();
     app.run("tool.select", json!({"tool": "selection"})).unwrap();
     app.run("prefs.set", json!({"key": "singleCornerRadius", "value": true})).unwrap();
@@ -1420,7 +1561,7 @@ fn on_transform<R>(app: &mut VectorcraftApp, width: f32, f: impl FnOnce(&mut Rig
 /// them, also when the rectangle the panel shows already has it, and leaves a selected polygon as it is.
 #[test]
 fn the_linked_corner_menu_sets_every_selected_rectangle() {
-    use vectorcraft_geom::shapes::CornerKind::{Chamfer, Round};
+    use craft_geom::shapes::CornerKind::{Chamfer, Round};
     let mut app = app();
     app.run("prefs.set", json!({"key": "singleCornerRadius", "value": true})).unwrap();
     let a = id(app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 80, "height": 60, "radius": 8})).unwrap());
@@ -1477,10 +1618,9 @@ fn the_unlinked_corner_menus_fit_a_narrow_panel() {
     assert!(menus.iter().all(|(_, r)| r.right() <= width), "{menus:?}");
 }
 
-/// Each basic shape tool, just after it draws a shape, shows Edit Path, Fill and Stroke for it, and
-/// Shape Properties for a live rectangle, rounded rectangle, ellipse or polygon. The bar leaves out the
-/// selection tools' Duplicate, Offset Path, Simplify, Recolor Artwork and Lock, and shows nothing
-/// during the drag that draws the shape.
+/// Each basic shape tool, just after it draws a shape, shows Edit Path, Fill, Stroke and Shape Properties
+/// for it. The bar leaves out the selection tools' Duplicate, Offset Path, Simplify, Recolor Artwork and
+/// Lock, and shows nothing during the drag that draws the shape.
 #[test]
 fn shape_tools_show_edit_path_paint_and_properties_after_drawing() {
     let mut app = app();
@@ -1493,19 +1633,16 @@ fn shape_tools_show_edit_path_paint_and_properties_after_drawing() {
         assert_eq!(st.selection.objects.len(), 1, "{tool} drew and selected a shape");
         let shape = st.selection.objects[0].0;
         let o = offer(&mut app).unwrap_or_else(|| panic!("{tool}: the bar shows"));
-        for what in ["editPath", "fill", "stroke"] {
+        for what in ["editPath", "fill", "stroke", "shapeProperties"] {
             assert!(offers(&o, what), "{tool}: {what} in {:?}", names_of(&o));
         }
-        assert_eq!(offers(&o, "shapeProperties"), heading.is_some(), "{tool}: {:?}", names_of(&o));
         for what in ["duplicate", "offsetPath", "simplify", "recolor", "lock"] {
             assert!(!offers(&o, what), "{tool}: {what} is left out of {:?}", names_of(&o));
         }
         on_canvas(&mut app, |rig| {
-            assert!(rig.target("More options").is_some(), "{tool}: More options");
-            if let Some(heading) = heading {
-                rig.click("Shape Properties");
-                assert!(rig.has_text(heading), "{tool}: {heading}");
-            }
+            assert!(rig.target("More Options").is_some(), "{tool}: More Options");
+            rig.click("Shape Properties");
+            assert!(rig.has_text(heading), "{tool}: {heading}");
         });
         assert!(!locked(&app, shape), "{tool}: the button doesn't lock the shape");
     }
@@ -1570,7 +1707,7 @@ fn the_smooth_tool_shows_fidelity_and_tool_options_for_a_path() {
     select(&mut app, &[path]);
     app.run("tool.select", json!({"tool": "smooth"})).unwrap();
     on_canvas(&mut app, |rig| {
-        assert!(rig.target("Tool Options…").is_some() && rig.target("More options").is_some());
+        assert!(rig.target("Tool Options…").is_some() && rig.target("More Options").is_some());
         let field = rig.field_after("Fidelity:");
         rig.enter_value(field, "7");
     });
@@ -1582,6 +1719,32 @@ fn the_smooth_tool_shows_fidelity_and_tool_options_for_a_path() {
         let open = rig.app().dialogs().map(|d| d.with(|host| host.open_dialogs())).unwrap_or_default();
         assert!(open.iter().any(|d| d.key.as_deref() == Some(crate::dialogs::freehand::KIND)), "the Smooth tool's options");
     });
+}
+
+/// The Smooth tool's Fidelity field sets the tool's Fidelity only once a typed value is committed: while it is typed
+/// and after Escape the tool keeps its Fidelity, and Enter sets it without an undo step.
+#[test]
+fn the_smooth_tools_fidelity_is_set_only_when_the_typed_value_is_committed() {
+    let mut app = app();
+    let path = id(app.run("shape.ellipse", json!({"x": 60, "y": 60, "width": 120, "height": 80})).unwrap());
+    select(&mut app, &[path]);
+    app.run("tool.select", json!({"tool": "smooth"})).unwrap();
+    app.run("tool.setOption", json!({"tool": "smooth", "values": {"fidelity": 2.5}})).unwrap();
+    let undo = app.session.active().unwrap().history.undo.len();
+    on_canvas(&mut app, |rig| {
+        let field = rig.field_after("Fidelity:");
+        rig.fx.click_at(field);
+        rig.fx.key(Key::A, Modifiers::COMMAND);
+        rig.fx.type_text("7");
+        rig.settle();
+        assert_eq!(rig.app().session.tool_options()["fidelity"].as_f64(), Some(2.5), "a value being typed leaves the tool");
+        rig.fx.key(Key::Escape, Modifiers::NONE);
+        rig.settle();
+        assert_eq!(rig.app().session.tool_options()["fidelity"].as_f64(), Some(2.5), "Escape leaves the tool's Fidelity");
+        rig.enter_value(field, "7");
+    });
+    assert_eq!(app.session.tool_options()["fidelity"].as_f64(), Some(7.0), "Enter sets it");
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
 }
 
 /// The Smooth tool's "Fidelity:" label is a framework text in the bar: a label node in the access tree, drawn on one
@@ -1598,7 +1761,7 @@ fn the_smooth_tools_fidelity_label_is_one_line_beside_its_field() {
         let labels = tree.with_role(craft::ui::contract::Role::LABEL);
         assert!(labels.iter().any(|key| tree.name_of(*key) == Some("Fidelity:")), "the label is in the access tree");
         let run = |text: &str| fx.texts().iter().find(|t| t.text == text).cloned().unwrap_or_else(|| panic!("no `{text}` painted"));
-        let (label, value) = (run("Fidelity:"), run("2.50 px"));
+        let (label, value) = (run("Fidelity:"), run(&crate::tests::regional_text("2.50 px")));
         assert!(label.rect.height() < 2.0 * value.rect.height(), "the label is one line: {:?}", label.rect);
         assert!((label.baseline - value.baseline).abs() <= 1.0, "the label sits on the field's baseline: {label:?} {value:?}");
     });
@@ -1941,12 +2104,58 @@ fn more_options_bar_actions_turns_an_action_off_and_on() {
     show_action(&mut app, "offsetPath", false);
     assert!(!shows(&offer(&mut app).unwrap(), "Offset Path"));
     on_canvas(&mut app, |rig| {
-        rig.click("More options");
+        rig.click("More Options");
         assert!(rig.target("Bar Actions").is_some(), "More lists Bar Actions");
         rig.click("Reset Bar Actions");
     });
     assert!(app.ui.task_bar_hidden_actions.is_empty(), "{:?}", app.ui.task_bar_hidden_actions);
     assert!(shows(&offer(&mut app).unwrap(), "Offset Path"));
+}
+
+/// The title of the command `id`.
+pub(crate) fn command_title(id: &str) -> &'static str {
+    crate::menus::UI_COMMANDS.iter().find(|c| c.0 == id).map(|c| c.1).unwrap_or_else(|| panic!("no command {id}"))
+}
+
+/// The bar's More Options button, its grip and its menu's rows read in title case, as the rows of the
+/// bar's own Bar Actions and the commands Pin and Reset run do, and Pin Bar Position pins the bar.
+#[test]
+fn more_options_rows_read_as_their_commands() {
+    let mut app = app();
+    app.run("tool.select", json!({"tool": "selection"})).unwrap();
+    let line = id(app.run("shape.line", json!({"x1": 50, "y1": 50, "x2": 200, "y2": 120})).unwrap());
+    select(&mut app, &[line]);
+    on_canvas(&mut app, |rig| {
+        assert!(rig.target("Move Bar").is_some(), "the grip");
+        rig.click("More Options");
+        let (pin, reset) = (command_title("window.taskBar.pin"), command_title("window.taskBar.reset"));
+        for row in ["Hide Bar", pin, reset] {
+            assert!(rig.target(row).is_some(), "More Options lists {row}");
+        }
+        rig.click(pin);
+    });
+    assert!(app.ui.task_bar_place.place.pinned, "Pin Bar Position pins the bar");
+}
+
+/// Outside English, a bar's word takes VectorCraft's translation where its catalog has one and the framework's
+/// otherwise; a command that does not exist leaves its row to the framework.
+#[test]
+fn bar_words_keep_the_framework_translation_without_a_catalog_row() {
+    use crate::i18n::LangExt as _;
+    use craft::i18n::WordSet as _;
+    use craft::ui::canvas_controls::CanvasControlWords;
+    let word = |id: &str| CanvasControlWords::word(id).unwrap_or_else(|| panic!("no word {id}"));
+    let de = crate::i18n::Lang::from_code("de").unwrap();
+    let rows = canvas::task_bar::bar_words(de, "Move Bar", "Hide Bar", "window.taskBar.pin", "no.such.command");
+    let german = crate::i18n::tr(de, "More Options");
+    assert_ne!(german, "More Options", "the German catalog translates More Options");
+    assert_eq!(rows.text(word("taskBar.more")), Some(german));
+    assert_eq!(rows.text(word("taskBar.pin")), Some(crate::i18n::tr_id(de, "window.taskBar.pin", command_title("window.taskBar.pin"))));
+    assert_eq!(rows.text(word("taskBar.move")), None, "no German row for Move Bar");
+    assert_eq!(rows.text(word("taskBar.reset")), None, "no such command");
+    let english = canvas::task_bar::bar_words(crate::i18n::Lang::EN, "Move Bar", "Hide Bar", "window.taskBar.pin", "window.taskBar.reset");
+    assert_eq!(english.text(word("taskBar.move")), Some("Move Bar"));
+    assert_eq!(english.text(word("taskBar.reset")), Some(command_title("window.taskBar.reset")));
 }
 
 /// Every action and chip the bar offers, for every kind of selection and tool, has an id in Bar
@@ -2128,8 +2337,127 @@ fn every_action_the_bar_offers_can_be_turned_off() {
         let off = offer(&mut app).unwrap_or_else(|| panic!("{case}: the bar still shows"));
         assert!(off.actions.is_empty() && off.chips.is_empty(), "{case}: every action is off: {:?}", names_of(&off));
         assert_eq!(off.listed.len(), o.listed.len(), "{case}: Bar Actions still lists them");
-        // The bar still shows, with More options, where Bar Actions turns them back on.
-        let more = on_canvas(&mut app, |rig| rig.target(BAR).is_some() && rig.target("More options").is_some());
-        assert!(more, "{case}: the bar still shows its More options");
+        // The bar still shows, with More Options, where Bar Actions turns them back on.
+        let more = on_canvas(&mut app, |rig| rig.target(BAR).is_some() && rig.target("More Options").is_some());
+        assert!(more, "{case}: the bar still shows its More Options");
+    }
+}
+
+/// The bar's edge is the framework's accent edge: one outline in the accent border color on the floating surface's
+/// corners, in place of the surface's own border.
+#[test]
+fn the_bar_is_outlined_in_the_accent_on_its_surface() {
+    use craft::theme::Tokens;
+    use craft::ui::runtime::env::Env;
+    use craft::ui::style::{UiTokens, rgba_color};
+
+    let mut tokens = None;
+    crate::testing::ui_context().run_ui(Default::default(), |ui| tokens = Some(Tokens::clone(Env::of(ui).tokens.tokens()))).textures_delta.clear();
+    let tokens = tokens.expect("the frame ran");
+    let accent = rgba_color(tokens.color.accent.border);
+    let corners = UiTokens::corner(tokens.shape.radius.window);
+    let mut app = app();
+    app.run("tool.select", json!({"tool": "selection"})).unwrap();
+    let ids = two_shapes(&mut app);
+    select(&mut app, &ids);
+    let (bar, outlines) = on_canvas(&mut app, |rig| {
+        let bar = rig.target(BAR).expect("the bar shows").rect;
+        let around = |r: Rect| r.expand(1.0).contains_rect(bar) && bar.expand(1.0).contains_rect(r);
+        let outlines: Vec<_> = rig
+            .fx
+            .frame_shapes()
+            .into_iter()
+            .filter_map(|shape| match shape {
+                egui::Shape::Rect(drawn) if drawn.stroke.width > 0.0 && around(drawn.rect) => {
+                    Some((drawn.rect, drawn.stroke.color, drawn.corner_radius))
+                }
+                _ => None,
+            })
+            .collect();
+        (bar, outlines)
+    });
+    assert!(corners.nw > 0, "the floating surface has rounded corners: {corners:?}");
+    let edged = outlines.iter().find(|o| o.1 == accent).unwrap_or_else(|| panic!("the bar at {bar:?} has an accent outline: {outlines:?}"));
+    assert_eq!(edged.2, corners, "the accent outline takes the floating surface's corners");
+    // The outline lies on the bar's surface rect, which the surface rounds to whole pixels.
+    let off = (edged.0.min - bar.min).abs().max_elem().max((edged.0.max - bar.max).abs().max_elem());
+    assert!(off <= 0.5, "the accent outline {:?} lies on the bar's surface {bar:?}, off by {off}", edged.0);
+    assert_eq!(outlines.len(), 1, "the accent outline replaces the surface's own border, so the bar has one edge: {outlines:?}");
+}
+
+/// The Contextual Task Bar's Shape Properties popover anchors to its Shape Properties button rather than opening
+/// on the left side of the window.
+#[test]
+fn the_task_bar_shape_properties_popover_anchors_to_its_button() {
+    let mut app = app();
+    app.run("tool.select", json!({"tool": "selection"})).unwrap();
+    let rect = id(app.run("shape.rectangle", json!({"x": 240, "y": 120, "width": 120, "height": 80, "radius": 10})).unwrap());
+    select(&mut app, &[rect]);
+    on_canvas(&mut app, |rig| {
+        let button = rig.target("Shape Properties").expect("Shape Properties button");
+        assert!(button.rect.left() > 100.0, "taskbar button {:?} sits past the left edge", button.rect);
+        rig.click("Shape Properties");
+        let headings = rig.painted("Rectangle Properties:");
+        assert_eq!(headings.len(), 1, "Rectangle Properties heading appears once: {headings:?}");
+        let heading = headings[0];
+        assert!(
+            heading.bottom() <= button.rect.top() + 2.0 || heading.top() >= button.rect.bottom() - 2.0,
+            "popover {heading:?} opens above or below {:?}",
+            button.rect
+        );
+        assert!(
+            (heading.center().x - button.rect.center().x).abs() < 200.0 && heading.left() > 40.0,
+            "popover {heading:?} anchors horizontally near {:?}, not on the left side",
+            button.rect
+        );
+    });
+}
+
+/// On a canvas too narrow for its row, the bar for selected point type wraps inside the canvas: it stays clear of
+/// both scroll bars and keeps a gap from the canvas's left edge. The bar for a selection larger than the view, at
+/// the bottom of the canvas, stays above the horizontal scroll bar.
+#[test]
+fn the_task_bar_stays_clear_of_the_scroll_bars_and_the_canvas_edge() {
+    let mut app = app();
+    app.run("tool.select", json!({"tool": "selection"})).unwrap();
+    let t = id(app.run("text.create", json!({"x": 60, "y": 120, "text": "Hello", "size": 20})).unwrap());
+    let large = id(app.run("shape.rectangle", json!({"x": -3000, "y": -3000, "width": 6000, "height": 6000})).unwrap());
+    for (case, selected) in [("point type", t), ("a rectangle larger than the view", large)] {
+        select(&mut app, &[selected]);
+        let (bar, vertical, horizontal) = driven(
+            &mut app,
+            vec2(520.0, 600.0),
+            |app, ui| {
+                canvas::show(app, ui);
+            },
+            |rig| {
+                let bar = rig.target(BAR).expect("the bar shows").rect;
+                let vertical = rig.target("Vertical scroll bar").expect("the vertical scroll bar shows").rect;
+                let horizontal = rig.target("Horizontal scroll bar").expect("the horizontal scroll bar shows").rect;
+                (bar, vertical, horizontal)
+            },
+        );
+        assert!(bar.right() <= vertical.left(), "{case}: the bar {bar:?} reaches over the vertical scroll bar {vertical:?}");
+        assert!(bar.bottom() <= horizontal.top(), "{case}: the bar {bar:?} reaches over the horizontal scroll bar {horizontal:?}");
+        assert!(bar.left() > horizontal.left(), "{case}: the bar {bar:?} touches the canvas's left edge at {}", horizontal.left());
+    }
+}
+
+/// Floating controls disappear when the scroll bars leave no canvas area and return after the canvas grows.
+#[test]
+fn floating_controls_return_after_the_canvas_has_no_usable_area() {
+    for (tool, control) in
+        [("selection", BAR), ("quickPen", "Quick Pen"), ("contour", "Bake"), ("freeTransform", "Perspective Distort"), ("dimension", "Tool Options…")]
+    {
+        let mut app = app();
+        app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 80, "height": 60})).unwrap();
+        app.select_tool(tool);
+        on_canvas(&mut app, |rig| {
+            assert!(rig.target(control).is_some(), "{tool}: the control initially shows");
+            rig.fx.room(vec2(8.0, 8.0));
+            assert!(rig.target(control).is_none(), "{tool}: no control reaches into the scroll bar strips");
+            rig.fx.room(CANVAS_ROOM);
+            assert!(rig.target(control).is_some(), "{tool}: the control returns when there is room again");
+        });
     }
 }

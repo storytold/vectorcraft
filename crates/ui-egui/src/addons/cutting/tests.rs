@@ -35,10 +35,6 @@ fn rect(app: &mut VectorcraftApp, x: f64, y: f64, width: f64, height: f64) -> u6
     id_of(app.run("shape.rectangle", json!({"x": x, "y": y, "width": width, "height": height})).unwrap())
 }
 
-fn circle(app: &mut VectorcraftApp, cx: f64, cy: f64, r: f64) -> u64 {
-    id_of(app.run("shape.ellipse", json!({"x": cx - r, "y": cy - r, "width": 2.0 * r, "height": 2.0 * r})).unwrap())
-}
-
 fn select(app: &mut VectorcraftApp, ids: &[u64]) {
     app.run("select.set", json!({ "ids": ids })).unwrap();
 }
@@ -222,35 +218,6 @@ fn each_addon_dialog_opens_on_its_items_values_and_runs_its_command() {
                 let (a, b) = (left(app, ids[0]), left(app, ids[1]));
                 assert!(a < 100.0, "the first object moved onto the artboard: {a}");
                 assert!(b > a, "the second object lies right of the first: {a}, {b}");
-            },
-        },
-        Row {
-            name: "common tangents",
-            menu: "Path Precision Tools",
-            label: "Common Tangents…",
-            command: crate::addons::pathtools::COMMON_TANGENTS,
-            setup: |app| {
-                let (a, b) = (circle(app, 60.0, 150.0, 20.0), circle(app, 220.0, 150.0, 40.0));
-                select(app, &[a, b]);
-            },
-            opens: || json!({"tangents": "all", "centerline": false}),
-            set: || json!({}),
-            check: |app, start| {
-                assert_eq!(nodes(app), start.node_count() + 4, "four tangent lines");
-                // Each kind the list offers is one the command takes.
-                for (_, kind) in crate::addons::pathtools::TANGENT_KINDS {
-                    let params = json!({"tangents": kind});
-                    assert!(vectorcraft_engine::check_params(crate::addons::pathtools::COMMON_TANGENTS, &params).is_ok(), "{kind}");
-                }
-                // A circle inside another: nothing changes, and a message says why.
-                let ids = children(start);
-                let inner = circle(app, 220.0, 150.0, 10.0);
-                select(app, &[ids[1], inner]);
-                let (n, count) = (steps(app), nodes(app));
-                open_item(app, "Path Precision Tools", "Common Tangents…");
-                answer(app, true);
-                assert_eq!((steps(app), nodes(app)), (n, count));
-                assert!(app.ui.status.contains("inside the other"), "{}", app.ui.status);
             },
         },
         Row {

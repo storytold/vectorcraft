@@ -8,12 +8,12 @@
 
 use craft_cdr::Limits;
 use craft_cdr::model as cd;
+use craft_geom::{BezPath, FillRule, Point};
 use kurbo::PathEl;
 use serde_json::Value;
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Paint, Swatch};
 use vectorcraft_doc::{Document, LineCap, LineJoin, StrokeLayer};
-use vectorcraft_geom::{BezPath, FillRule, Point};
 use vectorcraft_metafile::Painted;
 
 use super::super::{Result, bad};
@@ -103,7 +103,15 @@ pub(super) fn encode(doc: &Document, f: &super::Format, p: &Value, use_artboards
             .collect();
         pages.push(cd::Page { size: Some((r.width().abs(), r.height().abs())), layers });
     }
-    let drawing = cd::Drawing { version: 0, page_size: None, pages, master: Vec::new(), guides: Vec::new(), warnings: Vec::new() };
+    let drawing = cd::Drawing {
+        version: 0,
+        page_size: None,
+        pages,
+        master: Vec::new(),
+        guides: Vec::new(),
+        warnings: Vec::new(),
+        left_out: Default::default(),
+    };
     // The limits `document.open` reads `.cmx` files with, so the file opens whole again.
     let written = craft_cdr::write_cmx(&drawing, Limits::default()).map_err(|e| bad(C, e.to_string()))?;
     for (set, w) in [

@@ -96,6 +96,93 @@ fn selected(app: &VectorcraftApp) -> Vec<u64> {
 }
 
 #[test]
+fn selecting_and_clearing_art_do_not_rescan_the_links_menu() {
+    let mut app = new_app();
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("shape.rectangle", json!({"x": 20, "y": 30, "width": 40, "height": 50})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    let first = 1.0;
+    refresh(&mut app, first);
+
+    app.run("select.all", json!({})).unwrap();
+    assert_eq!(selected(&app).len(), 1);
+    refresh(&mut app, first + 1.0);
+    assert_eq!(app.ui.link_statuses.at, first, "Select All should keep the completed link scan");
+
+    app.run("select.none", json!({})).unwrap();
+    assert!(selected(&app).is_empty());
+    refresh(&mut app, first + 2.0);
+    assert_eq!(app.ui.link_statuses.at, first, "clearing the selection should keep the completed link scan");
+}
+
+#[test]
+fn linked_files_are_still_rechecked_when_the_drawing_does_not_change() {
+    let dir = Folder::new("cached-linked-file");
+    let mut app = new_app();
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let path = dir.file("linked.png", &png(20, 20));
+    app.run("file.place", json!({"path": path, "at": [100, 100], "link": true})).unwrap();
+    refresh(&mut app, 0.0);
+    assert_eq!(app.ui.link_statuses.has, [true, false, false, false]);
+
+    std::fs::remove_file(&path).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    refresh(&mut app, 1.0);
+    assert_eq!(app.ui.link_statuses.has, [true, false, false, false], "selection does not advance the disk recheck");
+    refresh(&mut app, 3.0);
+    assert_eq!(app.ui.link_statuses.has, [false, false, true, false], "the linked file disappearing is noticed");
+}
+
+#[test]
+fn links_menu_refreshes_when_tabs_switch_and_when_undo_restores_art() {
+    let dir = Folder::new("cached-tabs-undo");
+    let (mut app, _, harbour, _) = app(&dir);
+    let original = [true, true, true, false];
+    refresh(&mut app, 1.0);
+    assert_eq!(app.ui.link_statuses.has, original);
+
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    refresh(&mut app, 1.1);
+    assert_eq!(app.ui.link_statuses.has, [false; 4], "switching tabs clears the old tab's menu statuses immediately");
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    refresh(&mut app, 1.2);
+    assert_eq!(app.ui.link_statuses.has, original);
+
+    app.run("select.set", json!({"ids": [harbour]})).unwrap();
+    app.run("edit.clear", json!({})).unwrap();
+    refresh(&mut app, 2.0);
+    assert_eq!(app.ui.link_statuses.has, [true, true, false, false]);
+    app.run("edit.undo", json!({})).unwrap();
+    refresh(&mut app, 3.0);
+    assert_eq!(app.ui.link_statuses.has, original, "Undo restores the omitted linked artwork and its menu status");
+}
+
+#[test]
+fn links_menu_refreshes_when_either_link_base_changes() {
+    let original = Folder::new("cached-links-original");
+    let relocated = Folder::new("cached-links-relocated");
+    let (mut app, _, _, _) = app(&original);
+    let drawing = |folder: &Folder| folder.0.join("drawing.vectorcraft").to_string_lossy().into_owned();
+    let current = drawing(&original);
+    let other = drawing(&relocated);
+    relocated.file("harbour.png", &png(30, 20));
+    app.session.doc_mut().unwrap().path = Some(current.clone());
+    refresh(&mut app, 1.0);
+    assert!(app.ui.link_statuses.has[2]);
+
+    app.session.doc_mut().unwrap().path = Some(other.clone());
+    refresh(&mut app, 1.75);
+    assert!(!app.ui.link_statuses.has[2], "the current document's folder can resolve the link");
+    app.session.doc_mut().unwrap().path = Some(current);
+    refresh(&mut app, 2.5);
+    assert!(app.ui.link_statuses.has[2]);
+
+    app.session.doc_mut().unwrap().links_from = Some(other);
+    refresh(&mut app, 3.25);
+    assert!(!app.ui.link_statuses.has[2], "the link source folder can resolve the link too");
+}
+
+#[test]
 fn canceling_a_keyboard_show_filter_restores_all_rows_before_selecting() {
     use craft::ui::contract::Role;
 
@@ -178,14 +265,20 @@ fn menu_items_are_on_for_the_statuses_present_and_shift_adds() {
     {
         assert_eq!(item(label).enabled, on, "{label}");
     }
-    // The Links panel's rows follow the statuses present, per status.
-    let enabled_of = |app: &VectorcraftApp| {
+    // The Links panel's rows follow the statuses present, per status, and each row and its Shift alternate is named
+    // for its status.
+    let enabled_of = |app: &VectorcraftApp, shift: bool| {
         let mut all = CommandStates::new();
         states(app, &mut all);
-        STATUSES.map(|(status, ..)| all.get(&CommandRef::with_params(COMMAND, json!({ "status": status }))).cloned())
+        STATUSES.map(|(status, ..)| {
+            let p = json!({ "status": status });
+            all.get(&CommandRef::with_params(COMMAND, if shift { with_shift(p) } else { p })).cloned()
+        })
     };
-    let on = Some(CommandState::new().enabled(true));
-    assert_eq!(enabled_of(&app), [on.clone(), on.clone(), on.clone(), Some(CommandState::new().enabled(false))]);
+    let named = |on: bool, label: &str| Some(CommandState::new().enabled(on).title(label));
+    let want = [named(true, "Select Linked"), named(true, "Select Embedded"), named(true, "Select Missing"), named(false, "Select Modified")];
+    assert_eq!(enabled_of(&app, false), want);
+    assert_eq!(enabled_of(&app, true), want, "the Shift alternates");
     // The item's params run as the menu runs them: Shift's alternate is `with_shift` of them.
     let run = |app: &mut VectorcraftApp, status: &str, shift: bool| {
         let p = json!({ "status": status });
@@ -207,9 +300,9 @@ fn menu_items_are_on_for_the_statuses_present_and_shift_adds() {
     app.run("select.set", json!({"ids": [harbour]})).unwrap();
     app.run("edit.clear", json!({})).unwrap();
     refresh(&mut app, 1.0);
-    let after = enabled_of(&app);
-    assert_eq!(after[2], Some(CommandState::new().enabled(false)), "no missing image is left");
-    assert_eq!(after[1], on, "the embedded one stays");
+    let after = enabled_of(&app, false);
+    assert_eq!(after[2], named(false, "Select Missing"), "no missing image is left");
+    assert_eq!(after[1], named(true, "Select Embedded"), "the embedded one stays");
 }
 
 /// A missing link kept only in a symbol's art can't be selected: Select Missing stays off and

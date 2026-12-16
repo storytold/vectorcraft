@@ -39,7 +39,7 @@ use craft::ui::list::ThumbAspect;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamKind};
 use craft::ui::pickers::Select;
 use craft::ui::popover::Popover;
-use craft::ui::primitives::IconSpec;
+use craft::ui::primitives::{IconSpec, Revision};
 use craft::ui::runtime::env::UnitKind;
 use craft::ui::runtime::requests::EyedropperRequest;
 use craft::ui::text::NumberField;
@@ -673,6 +673,7 @@ fn tiles_row() -> Param {
     let keys = TILES.map(|(field, _)| tile_key(field));
     let (own, companions) = (keys[0].clone(), keys[1..].to_vec());
     Param::custom(own, tl!("Tiles"), move |ui, f, _| {
+        let revision = Revision::new(vectorcraft_render::effects::stroke::trim_key());
         let preview_def = edited_def(f);
         Row::new()
             .show(ui, |ui, _| {
@@ -699,7 +700,7 @@ fn tiles_row() -> Param {
                         match &art {
                             Some(art) => {
                                 let image = || blank_if_none([152, 88], |w, h| tile_doc(art, w, h));
-                                Picture::new(name, key_hash, &image).aspect(ThumbAspect::new(76, 44)).show(ui);
+                                Picture::new(name, key_hash, &image).revision(revision).aspect(ThumbAspect::new(76, 44)).show(ui);
                             }
                             None => {
                                 Text::new(label.clone()).show(ui);
@@ -813,11 +814,12 @@ fn tips(ui: &mut Ui, def: &Value, ty: &str, key: Color) {
         tl!("Black and white stay as they are. Dark colors become shades of the stroke color and light colors become tints of it."),
         tl!("The key color becomes the stroke color. The other colors shift their hue by the same amount and keep their saturation and brightness."),
     ];
+    let revision = Revision::new(vectorcraft_render::effects::stroke::trim_key());
     for ((id, name), about) in Colorization::IDS.into_iter().zip(names).zip(about) {
         let Some(method) = Colorization::parse(id, key) else { continue };
         Row::new().show(ui, |ui, _| {
             let image = || blank_if_none([240, 88], |w, h| tip_doc(def, ty, method, w, h));
-            Picture::new(name, art_hash(&json!([def, method])), &image).aspect(ThumbAspect::new(120, 44)).show(ui);
+            Picture::new(name, art_hash(&json!([def, method])), &image).revision(revision).aspect(ThumbAspect::new(120, 44)).show(ui);
             Stack::new().show(ui, |ui, _| {
                 Text::new(name).show(ui);
                 Text::new(about).show(ui);
@@ -839,7 +841,7 @@ pub(super) fn tip_doc(def: &Value, ty: &str, method: Colorization, w: f64, h: f6
     def.insert("colorization".into(), serde_json::to_value(method).ok()?);
     let brush: Brush = serde_json::from_value(Value::Object(def)).ok()?;
     let ap = Appearance::basic(Paint::None, Paint::solid(TIP_STROKE), 1.0);
-    let mut bp = vectorcraft_geom::BezPath::new();
+    let mut bp = craft_geom::BezPath::new();
     bp.move_to((0.0, 20.0));
     bp.curve_to((35.0, 6.0), (65.0, 34.0), (100.0, 20.0));
     let pieces = vectorcraft_brush::stroke_pieces(&Document::new(w, h), &brush, &bp, ap.stroke()?);
@@ -855,9 +857,7 @@ fn tile_doc(art: &Node, w: f64, h: f64) -> Option<Document> {
     }
     let mut doc = Document::new(w, h);
     let mut n = doc.reid(art);
-    let xf = vectorcraft_geom::Affine::translate((w / 2.0, h / 2.0))
-        * vectorcraft_geom::Affine::scale(k)
-        * vectorcraft_geom::Affine::translate(-b.center().to_vec2());
+    let xf = craft_geom::Affine::translate((w / 2.0, h / 2.0)) * craft_geom::Affine::scale(k) * craft_geom::Affine::translate(-b.center().to_vec2());
     n.transform(xf, true);
     let l = doc.layers.first()?.id;
     doc.insert(Some(l), 0, n).ok()?;

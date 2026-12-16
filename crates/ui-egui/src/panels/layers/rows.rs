@@ -1,17 +1,19 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
+use std::sync::{Arc, Weak};
 
-use craft::behavior::{EditEvent, SelectionChange};
+use craft::behavior::{CancelReason, EditEvent, GestureId, SelectionChange};
 use craft::keymap::{CommandRef, Mods};
 use craft::layers::ui::panel::{ActivateOn, LayerColumn, LayerDrop, LayerMove, LayerPosition, LayerSelect, LayerToggle, LayersEvent};
 use craft::layers::ui::tree::{LayerRowKey, LayerTree};
 use craft::ui::contract::{DropPayload, OpenChange, ReorderMove};
+use vectorcraft_doc::Selection;
 use vectorcraft_engine::DocState;
 use vectorcraft_tools::intertwine::{in_intertwine, refused_member};
 
 use super::cells::ArtDrag;
 use super::model::{DocLayers, RowId, opens};
 use super::{Document, LayerFilter, Node, NodeId, NodeKind, Value, VectorcraftApp, json};
-use crate::edits::{EditPath, apply_event};
+use crate::edits::end_preview;
 use crate::panels::Live;
 
 /// Whether row `n` can take what is moved (`moving`, objects only when `objects`) inside it. A
@@ -150,6 +152,37 @@ pub(super) fn full_layers(doc: &Document, sel: &HashSet<NodeId>) -> HashSet<Node
     out
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many nodes [`holding`] visited on this thread.
+    pub(super) static HOLDING_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The nodes of `doc` that hold an object of `sel` below them, found in one pass over the tree: the rows whose
+/// selection square shows the small mark when they are not full.
+pub(super) fn holding(doc: &Document, sel: &HashSet<NodeId>) -> HashSet<NodeId> {
+    /// Adds `n` to `out` when an object of `sel` is below it, and returns whether `n` or one below it is in `sel`.
+    fn visit(n: &Node, sel: &HashSet<NodeId>, out: &mut HashSet<NodeId>) -> bool {
+        #[cfg(test)]
+        HOLDING_VISITS.with(|v| v.set(v.get() + 1));
+        let mut below = false;
+        for c in n.children().into_iter().flatten() {
+            below |= visit(c, sel, out);
+        }
+        if below {
+            out.insert(n.id);
+        }
+        below || sel.contains(&n.id)
+    }
+    let mut out = HashSet::new();
+    if !sel.is_empty() {
+        for n in &doc.layers {
+            visit(n, sel, &mut out);
+        }
+    }
+    out
+}
+
 /// The `layer.target` of a click with `mods` on the target circle of `id`, by the rules of a row click (#8639): plain
 /// targets it, Ctrl/Cmd adds it to the selection or takes it out, Shift selects the art of every row `filter` lists
 /// from `anchor` (the last circle clicked, else the targeted row) to it, and Shift+Ctrl/Cmd adds that art. With it,
@@ -215,23 +248,20 @@ fn listed_nodes(tree: &DocLayers<'_>, filter: &LayerFilter) -> Vec<NodeId> {
 pub(super) const TARGET_RADIUS: f32 = 5.0;
 /// The radius of the inner ring of a targeted item's target circle (the double ring).
 pub(super) const TARGET_RING: f32 = 2.8;
-// PLAN: the sheet keeps `TARGET_STROKE`; the circle's rings take the theme's thin stroke (`StrokeWidth::Thin`), so it is gone.
-/// The radius of the dot filling the circle of an item that has an appearance of its own and is
-/// not targeted.
-pub(super) const TARGET_DOT: f32 = 3.2;
-/// The radius of that dot inside a targeted item's inner ring: clear of the ring, so a targeted
-/// item with an appearance of its own shows both (#8711).
-pub(super) const TARGET_DOT_IN_RING: f32 = 1.5;
+/// The radius of the outlined diamond marking an item's own appearance or transparency.
+pub(super) const APPEARANCE_MARK: f32 = 2.5;
+/// A mitered thin stroke extends a diamond's corner by width / sqrt(2). Radius 1 keeps
+/// the diamond clear of the targeted ring's inner edge (#8711).
+pub(super) const APPEARANCE_MARK_IN_RING: f32 = 1.0;
 
-/// The marks inside a target circle's outer ring: the inner ring's radius when the item is
-/// `targeted`, and the appearance dot's radius when it is `styled` (has an appearance of its own).
-/// Each of the four combinations looks different, as the Layers panel's target icons do.
+/// The inner target ring's radius and the own-appearance diamond's radius. Each of the four
+/// combinations differs, and the diamond inside a targeted ring leaves that ring visible.
 pub(super) fn target_marks(targeted: bool, styled: bool) -> (Option<f32>, Option<f32>) {
-    let dot = if targeted { TARGET_DOT_IN_RING } else { TARGET_DOT };
-    (targeted.then_some(TARGET_RING), styled.then_some(dot))
+    let mark = if targeted { APPEARANCE_MARK_IN_RING } else { APPEARANCE_MARK };
+    (targeted.then_some(TARGET_RING), styled.then_some(mark))
 }
 
-/// Whether an object's target circle is filled: its appearance is not basic (a group or layer:
+/// Whether an object's target circle shows its appearance mark: its appearance is not basic (a group or layer:
 /// it has fills, strokes or effects of its own) or its transparency (opacity, blend mode,
 /// isolation, knockout or an opacity mask) is not the default.
 pub(super) fn has_styled_target(n: &Node) -> bool {
@@ -242,6 +272,10 @@ pub(super) fn has_styled_target(n: &Node) -> bool {
 
 /// Applies what the panel reported this pass, in order, each through its commands.
 pub(super) fn apply(app: &mut VectorcraftApp, events: Vec<LayersEvent<RowId>>) {
+    let document = app.session.active().map(|st| (st.uid, st.reverts));
+    if app.ui.layers_ui.sweep.as_ref().is_some_and(|sweep| Some(sweep.document) != document) {
+        app.ui.layers_ui.sweep = None;
+    }
     for event in events {
         match event {
             LayersEvent::Toggle(toggle) => apply_toggle(app, &toggle),
@@ -286,8 +320,23 @@ fn commands(app: &VectorcraftApp, st: &DocState, event: LayersEvent<RowId>) -> V
         }
         LayersEvent::Delete(rows) => delete_command(&rows).into_iter().collect(),
         LayersEvent::Menu { command, .. } => CommandRef::parse_key(&command).map(|c| (c.id, c.params)).into_iter().collect(),
+        LayersEvent::LabelColor { rows, color, .. } => label_color_command(&st.doc, &rows, color).into_iter().collect(),
         _ => vec![],
     }
+}
+
+/// A pick in the Label Color submenu or the eye menu: the layer and sublayer rows among `rows` take the layer color
+/// that `color` sets ([`label_layer_color`](super::model::label_layer_color)) in one `layer.setProps`, one undo step.
+/// Other rows have no layer color of their own and are left alone; with no layer row there is no command.
+pub(super) fn label_color_command(doc: &Document, rows: &[RowId], color: Option<craft::theme::LabelColor>) -> Option<(String, Value)> {
+    let ids: Vec<u64> = rows
+        .iter()
+        .filter_map(|row| match row {
+            RowId::Node(id) if doc.node(*id).is_some_and(Node::is_layer) => Some(id.0),
+            _ => None,
+        })
+        .collect();
+    (!ids.is_empty()).then(|| ("layer.setProps".into(), json!({ "ids": ids, "color": super::model::label_layer_color(color) })))
 }
 
 /// Whether isolation mode is on: the other layers are outside the isolated art, so the Alt and
@@ -380,25 +429,97 @@ fn cell_click(st: &DocState, row: &RowId, column: LayerColumn, mods: Mods) -> Op
     }
 }
 
-/// A sweep down the eye or lock column: live while it runs, one undo step at its release, taken
-/// back by Escape. A ruler guide's row sets its guide alone.
+/// The rows visited by one sweep and the preview it may finish or cancel.
+#[derive(Clone, Debug)]
+pub(super) struct ToggleSweep {
+    document: (u64, u64),
+    id: GestureId,
+    column: LayerColumn,
+    visited: BTreeSet<u64>,
+    preview: Option<Weak<Selection>>,
+}
+
+impl ToggleSweep {
+    fn owns_preview(&self, app: &VectorcraftApp) -> bool {
+        app.session.active().is_some_and(|st| {
+            (st.uid, st.reverts) == self.document
+                && st.interaction.as_ref().zip(self.preview.as_ref()).is_some_and(|(it, owner)| Arc::as_ptr(&it.selection) == owner.as_ptr())
+        })
+    }
+}
+
+/// A removed cell ends its sweep, keeping the last preview as the other panel edits do.
+pub(crate) fn end_removed_sweep(app: &mut VectorcraftApp, removed: &[GestureId]) {
+    if app.ui.layers_ui.sweep.as_ref().is_some_and(|sweep| removed.contains(&sweep.id))
+        && let Some(sweep) = app.ui.layers_ui.sweep.take()
+        && sweep.owns_preview(app)
+    {
+        end_preview(app, CancelReason::Removed);
+    }
+}
+
+/// Each batch contains only this pass's rows. Replay the whole sweep against the interaction's
+/// original snapshot, so release keeps every visited row in one undo step.
 fn apply_toggle(app: &mut VectorcraftApp, toggle: &LayerToggle<RowId>) {
     let Some(st) = app.session.active() else { return };
-    let ids: Vec<u64> = toggle
-        .rows
-        .iter()
-        .filter_map(|key| match key {
-            LayerRowKey::Layer(row) => row_node(st, row).map(|n| n.id.0),
-            _ => None,
-        })
-        .collect();
+    let document = (st.uid, st.reverts);
+    if let EditEvent::Begin { id, .. } = &toggle.edit {
+        app.ui.layers_ui.sweep = Some(ToggleSweep { document, id: *id, column: toggle.column, visited: BTreeSet::new(), preview: None });
+        return;
+    }
+    let mut sweep = match toggle.edit.id() {
+        None if matches!(toggle.edit, EditEvent::Set { .. }) => None,
+        Some(id) if app.ui.layers_ui.sweep.as_ref().is_some_and(|s| (s.document, s.id, s.column) == (document, id, toggle.column)) => {
+            app.ui.layers_ui.sweep.take()
+        }
+        _ => return,
+    };
+    if let Some(sweep) = &sweep
+        && sweep.preview.is_some()
+        && !sweep.owns_preview(app)
+    {
+        return;
+    }
+    if let EditEvent::Cancel { reason, .. } = &toggle.edit {
+        if sweep.as_ref().is_some_and(|sweep| sweep.owns_preview(app)) {
+            end_preview(app, *reason);
+        }
+        return;
+    }
+    let (on, phase) = match &toggle.edit {
+        EditEvent::Update { value, .. } => (*value, Live::Dragging),
+        EditEvent::Commit { after, .. } | EditEvent::Set { after, .. } => (*after, Live::Released),
+        _ => return,
+    };
+    let rows = toggle.rows.iter().filter_map(|key| match key {
+        LayerRowKey::Layer(row) => row_node(st, row).map(|n| n.id.0),
+        _ => None,
+    });
+    let ids: Vec<u64> = if let Some(sweep) = &mut sweep {
+        sweep.visited.extend(rows);
+        // A command may have removed a row from the snapshot while the sweep was held.
+        if let Some(it) = st.interaction.as_ref() {
+            sweep.visited.retain(|id| it.doc.node(NodeId(*id)).is_some());
+        }
+        sweep.visited.iter().copied().collect()
+    } else {
+        rows.collect()
+    };
     let (prop, label) = match toggle.column {
         LayerColumn::Visibility => ("visible", "Visibility"),
         _ => ("locked", "Lock"),
     };
-    apply_event(app, &toggle.edit, &EditPath::Preview, &mut |app: &mut VectorcraftApp, on: &bool, phase: Live| {
+    if !ids.is_empty() {
         crate::panels::live_run(app, label, "layer.setProps", json!({"ids": ids, prop: on}), phase);
-    });
+    }
+    if phase == Live::Dragging
+        && let Some(mut sweep) = sweep
+    {
+        if !ids.is_empty() {
+            sweep.preview = app.session.active().and_then(|st| st.interaction.as_ref()).map(|it| Arc::downgrade(&it.selection));
+        }
+        app.ui.layers_ui.sweep = Some(sweep);
+    }
 }
 
 /// A row opened or closed; Alt opens or closes every row inside it too. A view change: no undo step.
@@ -429,11 +550,13 @@ fn place(position: LayerPosition) -> &'static str {
 }
 
 /// Rows dropped above, below or into a row (Alt copies): layers, groups and objects move there
-/// (`layer.move`); ruler guides go to the layer of the row, its own for a layer (`guide.setLayer`).
+/// (`layer.move`); ruler guides go to the layer the place is in: a layer dropped into, or the layer
+/// that holds the row they land beside, and beside a top-level layer that layer (`guide.setLayer`).
 /// A place beside a ruler guide's row is at the top of its layer's art; a place just above a
-/// spine's row is below the blend's last key object. Rows dropped in the empty space under the last
+/// spine's row is below the blend's last key object. Layers dropped in the empty space under the last
 /// row arrive as a place after the bottom layer (`layer_drop` in craft-layers' `panel/drag.rs`); the
-/// engine's `layer.move` takes the bottom layer there only as a copy (#8237).
+/// engine's `layer.move` takes the bottom layer there only as a copy (#8237). Objects dropped there
+/// arrive as a place in the bottom layer ([`LayerTree::top_level_takes`](craft::layers::ui::tree::LayerTree)).
 fn drop_command(tree: &DocLayers<'_>, mv: &LayerMove<RowId>) -> Option<(String, Value)> {
     // Only where the list takes the rows (in isolation mode, inside the isolated art): the group they
     // land in is the target, or the one holding it.
@@ -457,8 +580,10 @@ fn drop_command(tree: &DocLayers<'_>, mv: &LayerMove<RowId>) -> Option<(String, 
     };
     let guides: Vec<usize> = mv.layers.iter().filter_map(|r| if let RowId::Guide(i) = r { Some(*i) } else { None }).collect();
     if !guides.is_empty() {
-        let n = doc.node(target)?;
-        let layer = if n.is_layer() { target } else { doc.layer_containing(target)? };
+        // Into a row: that layer, or the layer holding the object. Beside a row: the layer holding the row, as the line
+        // shows, so beside a sublayer the guide goes to its parent layer; beside a top-level layer, to that layer.
+        let holder = if position == LayerPosition::Into { Some(target) } else { doc.parent_of(target) };
+        let layer = doc.layer_containing(holder.unwrap_or(target))?;
         return (guides.len() == mv.layers.len()).then(|| ("guide.setLayer".into(), json!({"indexes": guides, "layer": layer.0})));
     }
     let ids: Vec<u64> = mv.layers.iter().filter_map(|r| if let RowId::Node(id) = r { Some(id.0) } else { None }).collect();

@@ -371,6 +371,557 @@ fn web_save_as_names_the_file_and_picks_the_format() {
     assert!(!ok(&mut app) || open_dialogs(&mut app) == 1);
 }
 
+/// A browser app embedded in a page that hands it files, with File Handling ›
+/// `hostSaveInPlace` set to `save_in_place`.
+fn hosted(save_in_place: bool) -> (VectorcraftApp, Written, crate::services::Inbox) {
+    let (written, page) = (Written::default(), crate::services::Inbox::default());
+    let w = written.clone();
+    let services = Services {
+        download: Some(Box::new(move |name: &str, b: &[u8]| {
+            w.borrow_mut().push((name.to_string(), b.to_vec()));
+            Ok(())
+        })),
+        page_inbox: Some(page.clone()),
+        host_bridge: true,
+        ..Default::default()
+    };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.run("prefs.set", json!({"key": "hostSaveInPlace", "value": save_in_place})).unwrap();
+    (app, written, page)
+}
+
+/// The page hands over `name`, and the app opens it, then draws on it.
+fn host_opens(app: &mut VectorcraftApp, page: &crate::services::Inbox, name: &str, bytes: &[u8]) {
+    page.lock().unwrap().push((name.to_string(), bytes.to_vec()));
+    app.drain_inbox();
+    frame(app);
+    app.run("shape.ellipse", json!({"x": 50, "y": 10, "width": 20, "height": 20})).unwrap();
+}
+
+const HOSTED_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="80"><rect x="10" y="10" width="30" height="20"/></svg>"#;
+
+/// With `hostSaveInPlace` on, Save sends a file the page opened back under its name (without the
+/// folders the page gave) in its own format, without asking; Save As and Save a Copy still ask.
+#[test]
+fn a_file_the_page_opened_saves_back_under_its_name_with_host_save_in_place_on() {
+    let (mut app, written, page) = hosted(true);
+    host_opens(&mut app, &page, "drafts/figure.svg", HOSTED_SVG);
+    let st = app.session.active().unwrap();
+    assert_eq!((st.path.as_deref(), st.format), (Some("figure.svg"), "svg"));
+    app.run("file.save", json!({})).unwrap();
+    frame(&mut app);
+    assert_eq!(open_dialogs(&mut app), 0, "Save asks nothing");
+    let (name, bytes) = written.borrow()[0].clone();
+    assert_eq!(name, "figure.svg");
+    assert!(String::from_utf8_lossy(&bytes).contains("<svg"), "written as SVG");
+    assert!(!app.session.active().unwrap().is_dirty());
+    for cmd in ["file.saveAs", "file.saveCopy"] {
+        save_as(&mut app, cmd);
+        assert_eq!(open_dialogs(&mut app), 1, "{cmd} asks");
+        assert_eq!(written.borrow().len(), 1, "{cmd} writes nothing before OK");
+        let (ctx, id) = (app.ui_ctx.clone().unwrap(), top(&mut app));
+        host(&app, |h| h.cancel_by_id(&ctx, id));
+        frame(&mut app);
+        assert_eq!(open_dialogs(&mut app), 0, "{cmd}: canceled");
+    }
+    // A file that isn't a document still opens from its bytes (a swatch library, in its panel).
+    let documents = app.session.documents().len();
+    page.lock().unwrap().push(("Brand.ase".into(), vectorcraft_testkit::ase::sample()));
+    app.drain_inbox();
+    assert!(!app.ui.status.starts_with("Couldn't open"), "{}", app.ui.status);
+    assert_eq!(app.session.documents().len(), documents, "not opened as a document");
+}
+
+/// Off (the default), a file the page opened has no file of its own: its first Save asks for a
+/// name and a format. On, a file in a format Save does not write asks the same way.
+#[test]
+fn a_file_the_page_opened_asks_on_save_when_host_save_in_place_is_off_or_cannot_save_it() {
+    let plt: &[u8] = b"IN;SP1;PA0,0;PD1016,0;PU;";
+    for (on, name, bytes) in [(false, "figure.svg", HOSTED_SVG), (true, "line.plt", plt)] {
+        let (mut app, written, page) = hosted(on);
+        host_opens(&mut app, &page, name, bytes);
+        assert_eq!(app.session.active().unwrap().path, None, "{name}, on {on}");
+        app.run("file.save", json!({})).unwrap();
+        frame(&mut app);
+        assert_eq!(open_dialogs(&mut app), 1, "{name}, on {on}: Save asks");
+        assert!(written.borrow().is_empty(), "{name}, on {on}");
+    }
+}
+
+/// With `hostSaveInPlace` on, a second copy of a file the page opened while the first is still
+/// open opens untitled: its Save asks rather than writing over the first document's file. Names
+/// compare as the page receives them, so a folder or surrounding space makes no other name.
+#[test]
+fn a_second_copy_of_a_file_the_page_opened_asks_on_save() {
+    let (mut app, written, page) = hosted(true);
+    host_opens(&mut app, &page, " figure.svg ", HOSTED_SVG);
+    assert_eq!(app.session.active().unwrap().path.as_deref(), Some("figure.svg"), "kept as the page receives it");
+    host_opens(&mut app, &page, "other/figure.svg", HOSTED_SVG);
+    let named = app.session.documents().iter().filter(|st| st.path.as_deref() == Some("figure.svg")).count();
+    assert_eq!(named, 1, "only the first copy has the file");
+    assert_eq!(app.session.active().unwrap().path, None, "the second copy opens untitled");
+    app.run("file.save", json!({})).unwrap();
+    frame(&mut app);
+    assert_eq!(open_dialogs(&mut app), 1, "the second copy's Save asks");
+    assert!(written.borrow().is_empty());
+}
+
+/// On the web, Save with a null path suggests the first free numbered name when the document
+/// shares a file name.
+#[test]
+fn a_web_save_to_a_name_another_document_saves_under_asks() {
+    let (mut app, written, page) = hosted(true);
+    host_opens(&mut app, &page, "figure.svg", HOSTED_SVG);
+    host_opens(&mut app, &page, "figure-2.svg", HOSTED_SVG);
+    host_opens(&mut app, &page, "copy.svg", HOSTED_SVG);
+    app.session.doc_mut().unwrap().path = Some("drafts/figure.svg".into());
+    assert_eq!(app.run("file.save", json!({"path": null})).unwrap()["pending"], KIND);
+    frame(&mut app);
+    assert_eq!(open_dialogs(&mut app), 1, "Save asks");
+    assert!(written.borrow().is_empty());
+    assert_eq!(dialog(&mut app).text("path"), Some("figure-3.svg"), "Save skips both names in use");
+    ok(&mut app); // Save As opens SVG Options.
+    ok(&mut app);
+    let written = written.borrow();
+    assert_eq!(written.first().map(|(name, _)| name.as_str()), Some("figure-3.svg"), "OK writes under the suggested name");
+}
+
+/// Opens `figure.svg` and a second document whose file name is also `figure.svg` from the page, and
+/// starts Save of the second one, which suggests `figure-2.svg`; answers the second one's index.
+fn suggesting_figure_2(app: &mut VectorcraftApp, page: &crate::services::Inbox) -> usize {
+    host_opens(app, page, "figure.svg", HOSTED_SVG);
+    host_opens(app, page, "copy.svg", HOSTED_SVG);
+    app.session.doc_mut().unwrap().path = Some("drafts/figure.svg".into());
+    let index = app.session.active_index().unwrap();
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], KIND);
+    frame(app);
+    assert_eq!(dialog(app).text("path"), Some("figure-2.svg"));
+    index
+}
+
+/// The page opens `name`, and the document at `index` becomes the active one again.
+fn page_takes(app: &mut VectorcraftApp, page: &crate::services::Inbox, name: &str, index: usize) {
+    let bytes = if name.ends_with(".pdf") {
+        vectorcraft_testkit::pdf::pdf(&[vectorcraft_testkit::pdf::PdfPage::new(100.0, 80.0, "0 0 10 10 re f")], None)
+    } else {
+        HOSTED_SVG.to_vec()
+    };
+    page.lock().unwrap().push((name.into(), bytes));
+    app.drain_inbox();
+    frame(app);
+    assert!(app.session.documents().iter().any(|st| st.path.as_deref() == Some(name)), "the page's file took {name}");
+    assert!(app.session.set_active(index));
+}
+
+/// The page opens a file under the name Save suggested while the Save As dialog or the SVG Options
+/// dialog after it waits: the OK writes nothing and asks again with the next unused name, which
+/// the next OK writes.
+#[test]
+fn a_suggested_name_another_document_takes_before_ok_is_asked_again() {
+    for before_svg_options in [true, false] {
+        let (mut app, written, page) = hosted(true);
+        let index = suggesting_figure_2(&mut app, &page);
+        if before_svg_options {
+            page_takes(&mut app, &page, "figure-2.svg", index);
+        } else {
+            ok(&mut app); // Save As opens SVG Options.
+            page_takes(&mut app, &page, "figure-2.svg", index);
+            assert_eq!(open_dialogs(&mut app), 1, "SVG Options still open");
+        }
+        ok(&mut app);
+        assert!(written.borrow().is_empty(), "before SVG Options {before_svg_options}: nothing written under the taken name");
+        assert_eq!(open_dialogs(&mut app), 1, "before SVG Options {before_svg_options}: asked again");
+        assert_eq!(dialog(&mut app).text("path"), Some("figure-3.svg"), "before SVG Options {before_svg_options}: asks again");
+        ok(&mut app);
+        ok(&mut app);
+        assert_eq!(written.borrow().first().map(|(name, _)| name.clone()).as_deref(), Some("figure-3.svg"));
+    }
+}
+
+#[test]
+fn a_suggested_name_with_the_same_host_filename_is_checked_again() {
+    for path in ["drafts/figure-2.svg", "drafts\\figure-2.svg", "figu\u{7f}re-2.svg"] {
+        let (mut app, written, page) = hosted(true);
+        let index = suggesting_figure_2(&mut app, &page);
+        page_takes(&mut app, &page, "figure-2.svg", index);
+        set(&mut app, "path", json!(path));
+        ok(&mut app);
+        assert!(written.borrow().is_empty(), "{path:?}: nothing written under the taken name");
+        assert_eq!(dialog(&mut app).text("path"), Some("figure-3.svg"), "{path:?}: asks for the next name");
+    }
+}
+
+/// A suggested name whose extension followed a change of format is still the suggestion: it is
+/// checked in the new format and the next name keeps that format.
+#[test]
+fn a_suggested_name_in_another_format_is_checked_again() {
+    let (mut app, written, page) = hosted(true);
+    let index = suggesting_figure_2(&mut app, &page);
+    page_takes(&mut app, &page, "taken.svg", index);
+    let taken = app.session.documents().iter().find(|st| st.path.as_deref() == Some("taken.svg")).unwrap().uid;
+    app.session.document_mut(taken).unwrap().path = Some("figure-2.vectorcraft".into());
+    set(&mut app, "format", json!("vectorcraft"));
+    frame(&mut app);
+    assert_eq!(dialog(&mut app).text("path"), Some("figure-2.vectorcraft"), "the name follows the format");
+    ok(&mut app);
+    assert!(written.borrow().is_empty(), "nothing written under the taken name");
+    assert_eq!(dialog(&mut app).text("path"), Some("figure-3.vectorcraft"));
+}
+
+/// A suggested name at the hosting page's length limit that a longer extension pushes past it is
+/// asked about again, with the stem shortened so the whole name fits.
+#[test]
+fn a_suggested_name_a_longer_extension_pushes_past_the_limit_is_refitted() {
+    let (mut app, written, page) = hosted(true);
+    let long = format!("{}.svg", "a".repeat(260));
+    host_opens(&mut app, &page, "figure.svg", HOSTED_SVG);
+    host_opens(&mut app, &page, "copy.svg", HOSTED_SVG);
+    let first = app.session.documents()[0].uid;
+    app.session.document_mut(first).unwrap().path = Some(long.clone());
+    app.session.doc_mut().unwrap().path = Some(long);
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], KIND);
+    frame(&mut app);
+    let suggested = dialog(&mut app).text("path").unwrap().to_string();
+    assert_eq!(suggested.chars().count(), 255);
+    set(&mut app, "format", json!("vectorcraft"));
+    frame(&mut app);
+    assert!(dialog(&mut app).text("path").unwrap().chars().count() > 255, "the extension made it longer");
+    ok(&mut app);
+    assert!(written.borrow().is_empty(), "nothing written under a name the page would cut");
+    let refitted = dialog(&mut app).text("path").unwrap().to_string();
+    assert_eq!(refitted.chars().count(), 255);
+    assert!(refitted.ends_with("-2.vectorcraft"), "{refitted}");
+}
+
+#[test]
+fn a_suggested_legacy_save_checks_the_artboard_filenames_before_writing() {
+    for (taken, long, typed) in [(true, false, false), (false, true, false), (false, false, false), (true, false, true)] {
+        let (mut app, written, page) = hosted(true);
+        suggesting_figure_2(&mut app, &page);
+        let board = if long { "é".repeat(245) } else { "Back".into() };
+        app.run("artboard.new", json!({"x": 200, "y": 0, "width": 100, "height": 80, "name": board})).unwrap();
+        if taken {
+            let owner = app.session.documents()[0].uid;
+            let name = if typed { "chosen-Back.ai" } else { "figure-2-Back.ai" };
+            app.session.document_mut(owner).unwrap().path = Some(format!("drafts/{name}"));
+        }
+        set(&mut app, "format", json!("ai"));
+        frame(&mut app);
+        set(&mut app, "aiVersion", json!("7"));
+        if typed {
+            set(&mut app, "path", json!("chosen.ai"));
+        }
+        ok(&mut app);
+        if (taken || long) && !typed {
+            assert!(written.borrow().is_empty(), "the entire save must stop before writing its first file");
+            assert!(app.session.active().unwrap().is_dirty());
+            let reason = if long { "is too long" } else { "figure-2-Back.ai” is already in use" };
+            assert!(app.ui.status.contains(reason), "{}", app.ui.status);
+        } else {
+            let names: Vec<_> = written.borrow().iter().map(|(name, _)| name.clone()).collect();
+            let stem = if typed { "chosen" } else { "figure-2" };
+            assert_eq!(names.len(), 2);
+            assert!(names.contains(&format!("{stem}-Back.ai")), "{names:?}");
+        }
+    }
+}
+
+#[test]
+fn an_in_place_web_save_checks_separate_native_artboard_filenames_before_writing() {
+    let (mut app, written, page) = hosted(true);
+    host_opens(&mut app, &page, "owner.svg", HOSTED_SVG);
+    host_opens(&mut app, &page, "figure.svg", HOSTED_SVG);
+    app.run("artboard.new", json!({"x": 200, "y": 0, "width": 100, "height": 80, "name": "Back"})).unwrap();
+    let owner = app.session.documents()[0].uid;
+    app.session.document_mut(owner).unwrap().path = Some("drafts/figure-Back.vectorcraft".into());
+    let st = app.session.doc_mut().unwrap();
+    st.path = Some("figure.vectorcraft".into());
+    st.format = "vectorcraft";
+    let params = json!({"options": {"separateArtboards": true}});
+    let result = app.run("file.save", params.clone());
+    assert!(written.borrow().is_empty(), "the master file must not be written before checking its siblings");
+    assert!(result.unwrap_err().contains("figure-Back.vectorcraft"));
+    assert!(app.session.active().unwrap().is_dirty());
+
+    app.session.document_mut(owner).unwrap().path = None;
+    app.run("file.save", params).unwrap();
+    let names: Vec<_> = written.borrow().iter().map(|(name, _)| name.clone()).collect();
+    assert!(names.iter().any(|name| name == "figure.vectorcraft"), "{names:?}");
+    assert!(names.iter().any(|name| name == "figure-Back.vectorcraft"), "{names:?}");
+}
+
+#[test]
+fn an_automatic_host_save_checks_companions_of_other_open_documents() {
+    let (mut app, written, page) = hosted(true);
+    let params = json!({"options": {"separateArtboards": true}});
+    let shared = "figure-Back-Detail.vectorcraft";
+    host_opens(&mut app, &page, "figure.svg", HOSTED_SVG);
+    let owner = app.session.active_index().unwrap();
+    let st = app.session.doc_mut().unwrap();
+    st.path = Some("figure.vectorcraft".into());
+    st.format = "vectorcraft";
+    app.run("artboard.new", json!({"x": 200, "y": 0, "width": 100, "height": 80, "name": "Back-Detail"})).unwrap();
+    for _ in 0..2 {
+        written.borrow_mut().clear();
+        app.run("file.save", params.clone()).unwrap();
+        assert!(written.borrow().iter().any(|(name, _)| name == shared), "a document can write its own companion again");
+    }
+
+    host_opens(&mut app, &page, "other.svg", HOSTED_SVG);
+    let st = app.session.doc_mut().unwrap();
+    st.path = Some("figure-Back.vectorcraft".into());
+    st.format = "vectorcraft";
+    app.run("artboard.new", json!({"x": 200, "y": 0, "width": 100, "height": 80, "name": "Detail"})).unwrap();
+    written.borrow_mut().clear();
+    let result = app.run("file.save", params.clone());
+    assert!(written.borrow().is_empty(), "the collision must stop the entire save");
+    assert!(result.unwrap_err().contains(shared));
+    assert!(app.session.active().unwrap().is_dirty());
+
+    app.run("file.close", json!({"index": owner})).unwrap();
+    app.run("file.save", params).unwrap();
+    assert!(written.borrow().iter().any(|(name, _)| name == shared), "only open documents reserve names");
+}
+
+#[test]
+fn automatic_host_saves_share_identical_linked_images() {
+    let (mut app, written, page) = hosted(true);
+    // Reuse the one-pixel PNG from the SVG import tests.
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="80">
+        <image width="20" height="20" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAwS2OUAAAAABJRU5ErkJggg=="/>
+    </svg>"#;
+    let params = json!({"options": {"images": "link"}});
+    host_opens(&mut app, &page, "first.svg", svg);
+    host_opens(&mut app, &page, "second.svg", svg);
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    let first = app.run("file.save", params.clone()).unwrap();
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    let second = app.run("file.save", params).unwrap();
+    assert_eq!(first["path"], "first.svg");
+    assert_eq!(second["path"], "second.svg");
+    assert_eq!(first["linked"], second["linked"]);
+    let linked = first["linked"][0].as_str().unwrap();
+    let written = written.borrow();
+    let mut images = written.iter().filter(|(name, _)| name == linked);
+    assert_eq!(images.next().unwrap(), images.next().unwrap());
+}
+
+#[test]
+fn a_browser_download_accepts_a_companion_name_longer_than_the_host_limit() {
+    let (mut app, written) = web();
+    // A standalone page can also open files through the scripting API.
+    app.services.page_inbox = Some(crate::services::Inbox::default());
+    let st = app.session.doc_mut().unwrap();
+    st.path = Some("figure.vectorcraft".into());
+    st.format = "vectorcraft";
+    let board = "é".repeat(245);
+    app.run("artboard.new", json!({"x": 200, "y": 0, "width": 100, "height": 80, "name": board})).unwrap();
+    let params = json!({"options": {"separateArtboards": true}});
+    let companion = format!("figure-{board}.vectorcraft");
+    app.run("file.save", params).unwrap();
+    assert!(written.borrow().iter().any(|(name, _)| name == &companion));
+}
+
+/// A file the page hands over with space around its name is read in the format of the name it
+/// saves back under: a `.ai` file without VectorCraft's document still asks on Save instead of
+/// sending a plain PDF back under that name.
+#[test]
+fn a_page_file_is_read_under_the_name_it_saves_back_under() {
+    let (mut app, written, page) = hosted(true);
+    let pdf = vectorcraft_testkit::pdf::pdf(&[vectorcraft_testkit::pdf::PdfPage::new(100.0, 80.0, "0 0 10 10 re f")], None);
+    host_opens(&mut app, &page, "logo.ai ", &pdf);
+    assert_eq!(app.session.active().unwrap().path, None, "{}", app.ui.status);
+    app.run("file.save", json!({})).unwrap();
+    frame(&mut app);
+    assert_eq!(open_dialogs(&mut app), 1, "Save asks");
+    assert!(written.borrow().is_empty());
+}
+
+/// Count characters after cleaning the direct page API's filename. At the limit Save writes
+/// the whole name, and one character over the limit opens untitled and asks on Save.
+#[test]
+fn opening_a_page_file_uses_the_cleaned_names_character_limit() {
+    for (stem_len, keeps_name) in [(251, true), (252, false)] {
+        let (mut app, written, page) = hosted(true);
+        let documents = app.session.documents().len();
+        let name = format!("{}.svg", "é".repeat(stem_len));
+        host_opens(&mut app, &page, &format!("drafts/ {name}"), HOSTED_SVG);
+        assert_eq!(app.session.documents().len(), documents + 1, "opened as SVG");
+        assert_eq!(app.session.active().unwrap().path.as_deref(), keeps_name.then_some(name.as_str()));
+        app.run("file.save", json!({})).unwrap();
+        frame(&mut app);
+        if keeps_name {
+            assert_eq!(open_dialogs(&mut app), 0);
+            assert_eq!(written.borrow().first().map(|(path, _)| path.as_str()), Some(name.as_str()));
+        } else {
+            assert_eq!(open_dialogs(&mut app), 1);
+            assert!(written.borrow().is_empty());
+        }
+    }
+}
+
+/// A name typed over the suggestion is written as typed. After a canceled dialog, the next Save
+/// suggests again and writes the suggestion while no other document has it.
+#[test]
+fn a_typed_name_is_written_and_a_canceled_suggestion_is_offered_again() {
+    let (mut app, written, page) = hosted(true);
+    suggesting_figure_2(&mut app, &page);
+    set(&mut app, "path", json!("mine.svg"));
+    ok(&mut app);
+    ok(&mut app);
+    assert_eq!(written.borrow().first().map(|(name, _)| name.clone()).as_deref(), Some("mine.svg"), "typed name written");
+
+    let (mut app, written, page) = hosted(true);
+    suggesting_figure_2(&mut app, &page);
+    let (ctx, id) = (app.ui_ctx.clone().unwrap(), top(&mut app));
+    host(&app, |h| h.cancel_by_id(&ctx, id));
+    frame(&mut app);
+    assert_eq!(open_dialogs(&mut app), 0, "canceled");
+    assert!(written.borrow().is_empty(), "a canceled dialog writes nothing");
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], KIND);
+    frame(&mut app);
+    assert_eq!(dialog(&mut app).text("path"), Some("figure-2.svg"), "suggested again");
+    ok(&mut app);
+    ok(&mut app);
+    assert_eq!(written.borrow().first().map(|(name, _)| name.clone()).as_deref(), Some("figure-2.svg"));
+}
+
+#[test]
+fn a_typed_extension_with_different_case_is_an_explicit_name() {
+    let (mut app, written, page) = hosted(true);
+    let index = suggesting_figure_2(&mut app, &page);
+    page_takes(&mut app, &page, "figure-2.SVG", index);
+    set(&mut app, "path", json!("figure-2.SVG"));
+    ok(&mut app);
+    ok(&mut app);
+    assert_eq!(written.borrow().first().map(|(name, _)| name.as_str()), Some("figure-2.SVG"));
+}
+
+#[test]
+fn a_canceled_format_dialog_releases_its_suggestion_for_a_fresh_save_as() {
+    for (format, name) in [("svg", "figure-2.svg"), ("pdf", "figure-2.pdf")] {
+        let (mut app, written, page) = hosted(true);
+        let index = suggesting_figure_2(&mut app, &page);
+        set(&mut app, "format", json!(format));
+        frame(&mut app);
+        ok(&mut app);
+        let (ctx, id) = (app.ui_ctx.clone().unwrap(), top(&mut app));
+        host(&app, |h| h.cancel_by_id(&ctx, id));
+        frame(&mut app);
+        assert_eq!(open_dialogs(&mut app), 0, "{format}: format dialog canceled");
+        page_takes(&mut app, &page, name, index);
+        save_as(&mut app, "file.saveAs");
+        set(&mut app, "format", json!(format));
+        frame(&mut app);
+        set(&mut app, "path", json!(name));
+        ok(&mut app);
+        ok(&mut app);
+        assert_eq!(written.borrow().first().map(|(name, _)| name.as_str()), Some(name), "{format}: fresh Save As writes the typed name");
+    }
+}
+
+#[test]
+fn retrying_a_failed_suggested_save_checks_the_name_again() {
+    for (format, name, next) in [("svg", "figure-2.svg", "figure-3.svg"), ("pdf", "figure-2.pdf", "figure-3.pdf")] {
+        let (mut app, written, page) = hosted(true);
+        let index = suggesting_figure_2(&mut app, &page);
+        set(&mut app, "format", json!(format));
+        frame(&mut app);
+        ok(&mut app);
+        let options = top(&mut app);
+        let download = app.services.download.take();
+        let attempted = Rc::new(RefCell::new(Vec::new()));
+        let seen = attempted.clone();
+        app.services.download = Some(Box::new(move |name: &str, _: &[u8]| {
+            seen.borrow_mut().push(name.to_owned());
+            Err("host refused the save".into())
+        }));
+        assert!(!ok(&mut app), "{format}: the format dialog rejects the failed write");
+        assert_eq!(&*attempted.borrow(), &[name], "{format}: tried the suggested name");
+        assert_eq!(top(&mut app), options, "{format}: options remain open for retry");
+
+        app.services.download = download;
+        page_takes(&mut app, &page, name, index);
+        ok(&mut app);
+        assert!(written.borrow().is_empty(), "{format}: retry cannot overwrite the other drawing");
+        assert_eq!(dialog(&mut app).text("path"), Some(next), "{format}: retry asks for the next unused name");
+        ok(&mut app);
+        ok(&mut app);
+        assert_eq!(written.borrow().first().map(|(name, _)| name.as_str()), Some(next));
+        assert!(!app.session.active().unwrap().is_dirty(), "{format}: the successful retry saves the document");
+    }
+}
+
+#[test]
+fn an_accepted_loss_warning_checks_the_suggested_name_again() {
+    for (format, name, next) in [("svg", "figure-2.svg", "figure-3.svg"), ("pdf", "figure-2.pdf", "figure-3.pdf")] {
+        for taken in [false, true] {
+            let (mut app, written, page) = hosted(true);
+            let index = suggesting_figure_2(&mut app, &page);
+            let st = app.session.doc_mut().unwrap();
+            st.imported_from = Some(name.into());
+            st.import_losses.push("an unsupported layer".into());
+            set(&mut app, "format", json!(format));
+            frame(&mut app);
+            ok(&mut app);
+            ok(&mut app);
+            assert!(host(&app, |h| h.open_dialogs().iter().any(|d| d.key.as_deref() == Some(crate::dialogs::confirm::KIND))));
+            assert!(written.borrow().is_empty(), "the loss warning asks before writing");
+            if taken {
+                page_takes(&mut app, &page, name, index);
+            }
+            ok(&mut app);
+            if taken {
+                assert!(written.borrow().is_empty(), "accepting the warning cannot overwrite the other drawing");
+                assert_eq!(dialog(&mut app).text("path"), Some(next));
+            } else {
+                assert_eq!(written.borrow().first().map(|(name, _)| name.as_str()), Some(name), "{format}: the name is still available");
+            }
+        }
+    }
+}
+
+/// Save As asks before replacing a hosted EPS that opened with losses, even with a folder prefix or
+/// a trailing slash.
+#[test]
+fn web_save_as_asks_before_replacing_a_lossy_import_by_host_name() {
+    let eps = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\n0 0 10 10 rectfill 1 0 div\nshowpage\n%%EOF\n";
+    for path in ["drafts/poster.eps", "drafts/poster.eps/"] {
+        let (mut app, written, page) = hosted(true);
+        host_opens(&mut app, &page, "poster.eps", eps);
+
+        let result = app.run("file.saveAs", json!({"path": path})).unwrap();
+        frame(&mut app);
+        assert_eq!(result["pending"], crate::dialogs::confirm::KIND);
+        assert!(written.borrow().is_empty(), "Save As writes nothing before confirmation");
+    }
+}
+
+/// Save in the Close dialog of a web document whose file name another open document shares opens
+/// Save As instead of writing, and the document stays open until it is answered.
+#[test]
+fn a_web_save_during_close_asks_when_another_document_shares_the_name() {
+    use craft::quit::CloseAnswer;
+    use craft::ui::dialog::HostedUnsavedChangesDialog;
+
+    let (mut app, written, page) = hosted(true);
+    host_opens(&mut app, &page, "figure.svg", HOSTED_SVG);
+    host_opens(&mut app, &page, "copy.svg", HOSTED_SVG);
+    app.session.doc_mut().unwrap().path = Some("drafts/figure.svg".into());
+    let documents = app.session.documents().len();
+    let index = app.session.active_index().unwrap();
+    assert_eq!(app.run("file.close", json!({"index": index})).unwrap()["pending"], crate::unsaved::KIND);
+    let ctx = app.ui_ctx.clone().unwrap();
+    host(&app, |h| {
+        h.get_mut::<HostedUnsavedChangesDialog>().unwrap().set_answer(CloseAnswer::Save);
+        assert!(h.confirm::<HostedUnsavedChangesDialog>(&ctx));
+    });
+    crate::unsaved::pump(&mut app, &ctx);
+    assert!(written.borrow().is_empty(), "Save writes nothing before OK");
+    assert_eq!(app.session.documents().len(), documents, "Close waits for Save As");
+    assert_eq!(host(&app, |h| h.open_dialogs().last().and_then(|d| d.key.clone())).as_deref(), Some(KIND));
+}
+
 #[test]
 fn save_as_pdf_asks_with_the_save_pdf_dialog_and_remembers_its_options() {
     let (mut app, written, _) = desktop("art.pdf");
@@ -400,6 +951,35 @@ fn save_as_pdf_asks_with_the_save_pdf_dialog_and_remembers_its_options() {
 fn bounding_box(eps: &[u8]) -> String {
     let ps = std::str::from_utf8(vectorcraft_eps::sections(eps).unwrap().0).unwrap();
     ps.lines().find(|l| l.starts_with("%%BoundingBox:")).expect("a bounding box").to_string()
+}
+
+#[test]
+fn eps_save_as_refuses_an_editing_copy_of_a_scoped_document() {
+    for (several, use_artboards) in [(false, true), (true, false)] {
+        let (mut app, written, _) = desktop("art.eps");
+        if several {
+            app.run("artboard.new", json!({"name": "Second"})).unwrap();
+        }
+        save_as(&mut app, "file.saveAs");
+        set(&mut app, "useArtboards", json!(use_artboards));
+        set(&mut app, "editableEps", json!(true));
+        assert!(!ok(&mut app));
+        assert_eq!(open_dialogs(&mut app), 1);
+        assert!(written.borrow().is_empty());
+    }
+}
+
+#[test]
+fn eps_save_as_can_include_an_editing_copy_with_use_artboards_off() {
+    let (mut app, written, _) = desktop("art.eps");
+    save_as(&mut app, "file.saveAs");
+    assert_eq!(dialog(&mut app).bool("useArtboards"), Some(false));
+    set(&mut app, "editableEps", json!(true));
+    assert!(ok(&mut app), "saved: {}", app.ui.status);
+    assert_eq!(open_dialogs(&mut app), 0);
+    let written = written.borrow();
+    let [(_, bytes)] = written.as_slice() else { panic!("expected one saved EPS") };
+    assert!(vectorcraft_eps::has_editable_eps_data(bytes));
 }
 
 #[test]
@@ -511,6 +1091,125 @@ fn eps_save_transparency_follows_the_color_preview() {
     let fonts = rows.iter().find(|p| p.key == "embedFonts").expect("the Embed Fonts row");
     assert!(!fonts.enabled(&dialog(&mut app)), "Embed Fonts is fixed on");
     assert_eq!(dialog(&mut app).bool("embedFonts"), Some(true));
+}
+
+/// The open dialog's labelled controls with their bounds, as a screen reader is told them, after a few frames of a
+/// 1440x900 window. Text fields are left out: the Range field carries the Range choice's name, and the nodes come in
+/// no fixed order, so a lookup by name could return the field.
+fn labelled_controls(app: &mut VectorcraftApp) -> Vec<(String, egui::Rect)> {
+    accessible_nodes(app)
+        .iter()
+        .filter(|(_, node)| node.role() != egui::accesskit::Role::TextInput)
+        .filter_map(|(_, node)| {
+            let b = node.bounds()?;
+            Some((node.label()?.to_string(), egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32))))
+        })
+        .collect()
+}
+
+/// The nodes a screen reader is told of after a few frames of a 1440x900 window.
+fn accessible_nodes(app: &mut VectorcraftApp) -> Vec<(egui::accesskit::NodeId, egui::accesskit::Node)> {
+    last_frame(app).platform_output.accesskit_update.map_or_else(Vec::new, |u| u.nodes)
+}
+
+/// The output of the last of a few frames of a 1440x900 window.
+fn last_frame(app: &mut VectorcraftApp) -> egui::FullOutput {
+    let ctx = app.ui_ctx.clone().unwrap();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0));
+    let mut out = egui::FullOutput::default();
+    for _ in 0..4 {
+        let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        out = crate::testing::app_frame(app, &ctx, input);
+    }
+    out
+}
+
+/// The bounds of the control labelled `label` in `controls`, with or without a final colon. A check box and the text of
+/// its label are two nodes with the same name side by side, so the bounds take in every node so named on the topmost
+/// one's line. The Range choice and the Range field under it share a name, and the nodes come in no fixed order, so the
+/// topmost is the choice.
+fn control(controls: &[(String, egui::Rect)], label: &str) -> egui::Rect {
+    let bare = |l: &str| l.trim_end_matches(':').to_string();
+    let named: Vec<egui::Rect> = controls.iter().filter(|(l, _)| bare(l) == bare(label)).map(|(_, r)| *r).collect();
+    let first = *named
+        .iter()
+        .min_by(|a, b| a.top().total_cmp(&b.top()).then(a.left().total_cmp(&b.left())))
+        .unwrap_or_else(|| panic!("no control labelled {label:?} in {:?}", controls.iter().map(|(l, _)| l).collect::<Vec<_>>()));
+    named.iter().filter(|r| r.top() < first.bottom() && first.top() < r.bottom()).fold(first, |all, r| all.union(*r))
+}
+
+/// The All and Range radios stand right under the artboard check box, and EPS's Transparent and Opaque radios right
+/// under the Preview menu, with no empty caption over them: an empty caption leaves a band about a row tall.
+#[test]
+fn save_options_radios_have_no_empty_caption_over_them() {
+    for (picked, check) in [("art.eps", "Use Artboards"), ("art.ai", "Save each artboard to a separate file")] {
+        let (mut app, _, _) = desktop(picked);
+        save_as(&mut app, "file.saveAs");
+        let controls = labelled_controls(&mut app);
+        let (check, all, range) = (control(&controls, check), control(&controls, "All"), control(&controls, "Range:"));
+        assert!(all.top() - check.bottom() <= check.height() / 2.0, "{picked}: All at {all:?}, the check box at {check:?}");
+        assert!(range.top() - all.bottom() <= all.height() / 2.0, "{picked}: Range at {range:?}, All at {all:?}");
+        let reversed: Vec<(String, egui::Rect)> = controls.iter().rev().cloned().collect();
+        assert_eq!(control(&reversed, "Range:"), range, "{picked}: the Range choice, whatever order the nodes come in");
+        if picked == "art.eps" {
+            let transparent = control(&controls, "Transparent");
+            // The Preview menu: the nearest control so named above the radios (the window has other Preview controls).
+            let preview = controls
+                .iter()
+                .filter(|(l, r)| l.trim_end_matches(':') == "Preview" && r.bottom() <= transparent.top())
+                .map(|(_, r)| *r)
+                .max_by(|a, b| a.bottom().total_cmp(&b.bottom()))
+                .expect("the Preview menu above Transparent");
+            assert!(transparent.top() - preview.bottom() <= check.height() / 2.0, "Transparent at {transparent:?}, Preview at {preview:?}");
+        }
+    }
+}
+
+/// The All and Range radios start where the artboard check box above them starts, in the control column past the
+/// captions, and EPS's Transparent and Opaque radios start where the Preview menu starts.
+#[test]
+fn save_options_radios_start_in_the_control_column() {
+    for (picked, check) in [("art.eps", "Use Artboards"), ("art.ai", "Save each artboard to a separate file")] {
+        let (mut app, _, _) = desktop(picked);
+        save_as(&mut app, "file.saveAs");
+        let controls = labelled_controls(&mut app);
+        let (check, all, range) = (control(&controls, check), control(&controls, "All"), control(&controls, "Range:"));
+        assert!((all.left() - check.left()).abs() < 1.0, "{picked}: All at {all:?}, the check box at {check:?}");
+        assert!((range.left() - check.left()).abs() < 1.0, "{picked}: Range at {range:?}, the check box at {check:?}");
+        if picked == "art.eps" {
+            let (transparent, opaque) = (control(&controls, "Transparent"), control(&controls, "Opaque"));
+            let preview = controls
+                .iter()
+                .filter(|(l, r)| l.trim_end_matches(':') == "Preview" && r.bottom() <= transparent.top())
+                .map(|(_, r)| *r)
+                .max_by(|a, b| a.bottom().total_cmp(&b.bottom()))
+                .expect("the Preview menu above Transparent");
+            assert!((transparent.left() - preview.left()).abs() < 1.0, "Transparent at {transparent:?}, Preview at {preview:?}");
+            assert!((opaque.left() - preview.left()).abs() < 1.0, "Opaque at {opaque:?}, Preview at {preview:?}");
+        }
+    }
+}
+
+/// The artboard range field under the Range choice is named Range for assistive technology, and the Range choice stays
+/// the only Range drawn.
+#[test]
+fn save_options_name_the_range_field() {
+    for picked in ["art.eps", "art.ai"] {
+        let (mut app, _, _) = desktop(picked);
+        save_as(&mut app, "file.saveAs");
+        let out = last_frame(&mut app);
+        let fields: Vec<String> = out
+            .platform_output
+            .accesskit_update
+            .iter()
+            .flat_map(|u| &u.nodes)
+            .filter(|(_, n)| n.role() == egui::accesskit::Role::TextInput)
+            .filter_map(|(_, n)| n.label().map(|l| l.trim_end_matches(':').to_owned()))
+            .collect();
+        assert!(fields.iter().any(|l| l == "Range"), "{picked}: no text field named Range in {fields:?}");
+        let drawn = crate::tests_labels::text_shapes(&out).iter().filter(|(t, _)| t.galley.text().trim().trim_end_matches(':') == "Range").count();
+        assert_eq!(drawn, 1, "{picked}: Range drawn once");
+    }
 }
 
 #[test]

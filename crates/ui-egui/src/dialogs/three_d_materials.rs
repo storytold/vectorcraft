@@ -15,12 +15,13 @@ use craft::ui::contract::{ActivateOn, Bind, CollectionEvent, Props as _, Show as
 use craft::ui::display::{Shade, Text};
 use craft::ui::layout_components::Stack;
 use craft::ui::list::ThumbAspect;
-use craft::ui::patterns::form_dialogs::{CustomContext, DialogFields, FieldValue, Param, ParamRows};
+use craft::ui::patterns::form_dialogs::{CustomContext, DialogFields, FieldValue, Param, ParamKind, ParamRows};
 use craft::ui::sections::DropAction;
 use craft::ui::tile_grid::{Tile, TileGrid};
+use craft::ui::value_drag::SliderScale;
 use egui::{Response, Ui};
 use serde_json::{Value, json};
-use vectorcraft_effects::{GRAPHICS, INFLATE, MappedGraphic, PlanarFace, REVOLVE, ROTATE};
+use vectorcraft_effects::{GRAPHICS, INFLATE, MATERIAL, MappedGraphic, PlanarFace, REVOLVE, ROTATE};
 
 use super::three_d::Data;
 use crate::panel_drag::PanelDrag;
@@ -30,6 +31,9 @@ use crate::panel_drag::PanelDrag;
 pub(crate) const ACTION: &str = "__graphicAction";
 /// The field that holds the index of the mapped graphic the page edits.
 pub(crate) const SELECTED: &str = "__graphic";
+
+/// The material properties edited separately before the panel merges them into each object's material.
+pub(crate) const MATERIAL_KEYS: [(&str, &str, f64); 2] = [("__materialRoughness", "roughness", 1.0), ("__materialMetallic", "metallic", 0.0)];
 
 /// What a click in the Graphics list asks the panel to do.
 #[derive(Clone, Debug, PartialEq)]
@@ -165,6 +169,43 @@ fn body(ui: &mut Ui, fields: &mut DialogFields, cx: &mut CustomContext, data: &D
     }
     if remove || list.get(index).is_some_and(|now| *now != g) {
         fields.set(GRAPHICS, FieldValue::Json(Value::Array(list.iter().map(MappedGraphic::to_value).collect())));
+    }
+}
+
+/// Materials › Properties: the Roughness and Metallic of the selected 3D objects' surface, written into
+/// separate fields so an edit preserves each object's other property.
+pub(crate) fn properties_row() -> Param {
+    Param::custom(MATERIAL, tl!("Properties"), |ui, fields, cx| {
+        let out = Stack::new().show(ui, |ui, _| properties(ui, fields, cx));
+        out.output
+    })
+    .full_width()
+}
+
+fn properties(ui: &mut Ui, fields: &mut DialogFields, cx: &mut CustomContext) {
+    let stored = json_of(fields, MATERIAL).unwrap_or(Value::Null);
+    let params = [
+        Param::new("roughness", tl!("Roughness"), ParamKind::range(0.0, 1.0, 1.0, SliderScale::Linear)).decimals(2).resettable(),
+        Param::new("metallic", tl!("Metallic"), ParamKind::range(0.0, 1.0, 0.0, SliderScale::Linear)).decimals(2).resettable(),
+    ];
+    let mut numbers = DialogFields::new();
+    for (field, key, default) in MATERIAL_KEYS {
+        if fields.is_mixed(field) {
+            numbers.set_mixed(key);
+        } else {
+            numbers.set(key, fields.number(field).or_else(|| stored.get(key).and_then(Value::as_f64)).unwrap_or(default));
+        }
+    }
+    let rows = ParamRows::new(tl!("Properties"), &params, Bind::given(numbers.clone())).show(ui);
+    // A drag of a slider is one step of the outer rows.
+    cx.gesture(&rows.events);
+    let Some(v) = &rows.values else { return };
+    for (field, key, _) in MATERIAL_KEYS {
+        if let Some(value) = v.number(key)
+            && (numbers.is_mixed(key) || numbers.number(key) != Some(value))
+        {
+            fields.set(field, value);
+        }
     }
 }
 

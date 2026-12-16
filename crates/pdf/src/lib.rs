@@ -42,6 +42,7 @@
 //!   security handler, the algorithm following the compatibility ([`Encryption`]); either password
 //!   opens an encrypted file.
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 mod editing;
 mod encrypt;
@@ -62,6 +63,7 @@ mod lab_spot;
 mod linearize;
 mod marks;
 mod output;
+mod page_widths;
 mod pages;
 mod patch;
 mod pdfx;
@@ -74,11 +76,12 @@ mod surface;
 mod syntax;
 
 pub use editing::{EDITING_FILE, Editing, LEGACY_EDITING_FILE, editing, editing_with};
-pub use export::{check_page_sizes, export, export_with_report, page_areas};
+pub use export::{CMYK_DOCUMENT, check_page_sizes, export, export_with_report, page_areas};
 pub use file_info::{FileInfo, MAX_TEMPLATE_BYTES, file_info, metadata_template, read_template};
 pub use import::{
-    INVISIBLE_TEXT_NOTE, OFF_ARTBOARD_NOTE, OUTLINED_TEXT_NOTE, PAST_PAGE_NOTE, RESHAPED_TEXT_NOTE, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE,
-    holds_outlines, import, import_opened, import_with_report, is_glyph_outlines, is_outlines_note,
+    CONFLICTING_GLYPHS_NOTE, INVISIBLE_TEXT_NOTE, OFF_ARTBOARD_NOTE, OUTLINED_TEXT_NOTE, PAGE_STEP, PAST_PAGE_NOTE, RESHAPED_TEXT_NOTE,
+    UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, holds_outlines, import, import_opened, import_with_report, is_glyph_outlines, is_outlines_note,
+    page_step,
 };
 #[cfg(any(test, feature = "read-count"))]
 pub use import::{form_content_of, function_evaluations_of, imports_of};
@@ -88,12 +91,13 @@ pub use import_scan::form_content_limit;
 pub use import_shading::function_evaluation_limit;
 pub use marks::{leaves_out_bleed, page_bleed, printer_marks};
 pub use output::ActiveProfiles;
-#[cfg(any(test, feature = "read-count"))]
-pub use pages::reads_of;
+pub use page_widths::{FontWidths, PageWidths};
 pub use pages::{
     IllustratorData, Opened, PageInfo, PdfInfo, TrimPages, has_illustrator_data, illustrator_data, illustrator_data_without_pdf_part, info,
     is_postscript, open_pdf, read_illustrator_data_without_pdf_part, read_illustrator_data_without_pdf_part_with,
 };
+#[cfg(any(test, feature = "read-count"))]
+pub use pages::{read_mark, reads_of, reads_of_since};
 pub use piece_info::{PRIVATE_CHUNK, PrivateData};
 pub use post::{THUMBNAIL_SIZE, Thumbnail};
 pub use print::*;
@@ -216,6 +220,11 @@ pub struct ImportReport {
     /// Every page shows only text, over an editor's private data: that data, where it reads,
     /// is the file's art (a file saved without its PDF part shows a notice there instead).
     pub only_text: bool,
+    /// The original frame of a single page with Illustrator editing data before bounding crop.
+    pub bounding_source: Option<kurbo::Rect>,
+    /// The first imported page's unrotated trim frame in points, mapped into the document.
+    /// Absent when the imported pages use different rotations or scales for their art.
+    pub graphic_style_trim_transform: Option<kurbo::Affine>,
     /// The size in points of a unit of the first page read's user space: the `UserUnit` the PDF
     /// reader applies to that page (1 for a page without one). The page came in at its size in
     /// points, its numbers times this.

@@ -161,6 +161,214 @@ fn screens_and_rasterize_take_anti_aliasing() {
     assert!(s.execute("object.rasterize", &json!({"antiAlias": "fuzzy"})).is_err());
 }
 
+/// Bitmap on a transparent background makes white art clear and dark art black, from Object ›
+/// Rasterize and from a live Rasterize effect's Expand Appearance, and the image stays so in a
+/// saved document, a PDF and an SVG. On an opaque background every pixel is black or white.
+#[test]
+fn rasterize_bitmap_is_black_and_clear_on_a_transparent_background() {
+    for command in ["object.rasterize", "effect.apply"] {
+        let mut s = session(40.0, 20.0, 1);
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        let mut ids = Vec::new();
+        for (x, color) in [(0, "#ffffff"), (20, "#000000")] {
+            s.execute("select.none", &json!({})).unwrap();
+            s.execute("paint.setFill", &json!({"color": color})).unwrap();
+            let result = s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 20, "height": 20})).unwrap();
+            ids.push(result["id"].as_u64().unwrap());
+        }
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        s.execute("object.group", &json!({})).unwrap();
+        let options = json!({"colorModel": "bitmap", "background": "transparent"});
+        if command == "effect.apply" {
+            s.execute(command, &json!({"effect": "rasterize", "params": options})).unwrap();
+            s.execute("effect.expandAppearance", &json!({})).unwrap();
+        } else {
+            s.execute(command, &options).unwrap();
+        }
+        let doc = s.doc().unwrap().doc.clone();
+        let mut images = vec![];
+        doc.walk(|n| {
+            if let vectorcraft_doc::NodeKind::Image(im) = &n.kind {
+                images.push(rgba(&doc.images[&im.key].bytes));
+            }
+        });
+        let [bitmap] = images.as_slice() else { panic!("{command}: {} images", images.len()) };
+        let want = |x: u32| if x < 20 { 0 } else { 255 };
+        assert!(bitmap.enumerate_pixels().all(|(x, _, p)| p[3] == want(x) && (x < 20 || p.0 == [0, 0, 0, 255])), "{command}");
+        let files = [
+            ("a.vectorcraft", vectorcraft_format::save_file(&doc)),
+            ("a.pdf", b64(&s.execute("document.export", &json!({"format": "pdf"})).unwrap())),
+            ("a.svg", b64(&s.execute("document.export", &json!({"format": "svg"})).unwrap())),
+        ];
+        for (name, bytes) in files {
+            s.execute("document.open", &json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(&bytes)})).unwrap();
+            let shown = rgba(&b64(&s.execute("document.export", &json!({"format": "png", "ppi": 72})).unwrap()));
+            assert_eq!((shown.get_pixel(10, 10)[3], shown.get_pixel(30, 10).0), (0, [0, 0, 0, 255]), "{command}, {name}");
+        }
+    }
+    // A dark circle, whose edge covers part of some pixels.
+    let mut s = session(40.0, 30.0, 1);
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#400000"})).unwrap();
+    let id = s.execute("shape.ellipse", &json!({"x": 5.3, "y": 4.7, "width": 25.8, "height": 21.5})).unwrap()["id"].as_u64().unwrap();
+    for (background, corner) in [("white", 255), ("#ffff00", 255), ("black", 0), ("#ff0000", 0)] {
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        s.execute("object.rasterize", &json!({"ppi": 72, "colorModel": "bitmap", "background": background})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let vectorcraft_doc::NodeKind::Image(im) = &doc.layers[0].children().unwrap()[0].kind else { panic!("rasterized to an image") };
+        let bitmap = rgba(&doc.images[&im.key].bytes);
+        assert!(bitmap.pixels().all(|p| p.0 == [0, 0, 0, 255] || p.0 == [255; 4]), "{background}");
+        assert_eq!((bitmap.get_pixel(0, 0)[0], bitmap.get_pixel(13, 11)[0]), (corner, 0), "{background}");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+}
+
+fn transparent_bitmap(s: &mut Session, expand: bool) -> (image::RgbaImage, f32) {
+    if expand {
+        let params = json!({"colorModel": "bitmap", "background": "transparent", "useDocumentResolution": false, "resolution": 72});
+        s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+        s.execute("effect.expandAppearance", &json!({})).unwrap();
+    } else {
+        s.execute("object.rasterize", &json!({"colorModel": "bitmap", "background": "transparent", "ppi": 72})).unwrap();
+    }
+    let doc = &s.doc().unwrap().doc;
+    let node = &doc.layers[0].children().unwrap()[0];
+    let vectorcraft_doc::NodeKind::Image(im) = &node.kind else { panic!("rasterized to an image (expand: {expand})") };
+    (rgba(&doc.images[&im.key].bytes), node.opacity)
+}
+
+#[test]
+fn rasterize_transparent_bitmap_tests_alpha_on_fully_covered_pixels() {
+    for expand in [false, true] {
+        let mut s = session(20.0, 10.0, 1);
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+        let mut ids = Vec::new();
+        for (x, opacity) in [(0, 40), (10, 60)] {
+            let shape = s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 10, "height": 10})).unwrap();
+            let id = shape["id"].as_u64().unwrap();
+            s.execute("transparency.set", &json!({"ids": [id], "opacity": opacity})).unwrap();
+            ids.push(id);
+        }
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        s.execute("object.group", &json!({})).unwrap();
+
+        let (bitmap, _) = transparent_bitmap(&mut s, expand);
+        assert_eq!(bitmap.get_pixel(5, 5)[3], 0, "40% child opacity clears a fully covered pixel (expand: {expand})");
+        assert_eq!(bitmap.get_pixel(15, 5).0, [0, 0, 0, 255], "60% child opacity yields opaque black (expand: {expand})");
+    }
+}
+
+#[test]
+fn rasterize_after_a_copying_transform_uses_its_own_bitmap_options() {
+    for (copies, move_h) in [(0, 0), (1, 44)] {
+        let mut s = session(90.0, 20.0, 1);
+        s.execute("document.rasterEffectsSettings", &json!({"background": "white"})).unwrap();
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+        let mut ids = Vec::new();
+        for (x, opacity) in [(0, 40), (10, 60)] {
+            let shape = s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 10, "height": 10})).unwrap();
+            let id = shape["id"].as_u64().unwrap();
+            s.execute("transparency.set", &json!({"ids": [id], "opacity": opacity})).unwrap();
+            ids.push(id);
+        }
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        s.execute("object.group", &json!({})).unwrap();
+        let shadow_offset = 22.0;
+        let shadow = json!({"x": shadow_offset, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#000000"});
+        s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "params": shadow})).unwrap();
+        s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"moveH": move_h, "copies": copies}})).unwrap();
+
+        let (bitmap, _) = transparent_bitmap(&mut s, true);
+        let doc = &s.doc().unwrap().doc;
+        let node = &doc.layers[0].children().unwrap()[0];
+        let vectorcraft_doc::NodeKind::Image(im) = &node.kind else { panic!("expanded to an image") };
+        // The shadow can extend the image beyond the original artwork.
+        let world_to_pixel = im.xf.inverse();
+        let at = |x| {
+            let p = world_to_pixel * craft_geom::Point::new(x, 5.0);
+            assert!(p.x >= 0.0 && p.y >= 0.0, "the image covers the sampled artwork");
+            bitmap.get_pixel(p.x.floor() as u32, p.y.floor() as u32).0
+        };
+        if copies == 0 {
+            assert_eq!(at(5.0)[3], 255, "the combined stack uses the document's white background");
+        } else {
+            for x in [5.0, 49.0] {
+                let source_x = x + 10.0;
+                assert_eq!(at(x)[3], 0, "Rasterize clears the 40%-opaque art at x={x}");
+                assert_eq!(at(source_x), [0, 0, 0, 255], "Rasterize makes the 60%-opaque art black at x={source_x}");
+                assert_eq!(at(source_x + shadow_offset), [0, 0, 0, 255], "Rasterize keeps the shadow cast by the 60%-opaque art at x={source_x}");
+            }
+        }
+    }
+}
+
+#[test]
+fn copying_path_export_uses_rasterize_background_when_the_shadow_moves() {
+    for fill_geometry in [false, true] {
+        let mut s = session(90.0, 20.0, 1);
+        s.execute("document.rasterEffectsSettings", &json!({"background": "white"})).unwrap();
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        if fill_geometry {
+            // A fill geometry effect keeps the object-level shadow on the parent during baking.
+            s.execute("effect.apply", &json!({"effect": "path.offsetPath", "item": 0, "params": {"offset": 1}})).unwrap();
+        }
+        let shadow = json!({"x": 22, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#000000"});
+        s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "params": shadow})).unwrap();
+        s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"moveH": 44, "copies": 1}})).unwrap();
+        let bitmap = json!({"colorModel": "bitmap", "background": "transparent", "useDocumentResolution": false, "resolution": 72});
+        s.execute("effect.apply", &json!({"effect": "rasterize", "params": bitmap})).unwrap();
+
+        let files = ["pdf", "svg"].map(|format| {
+            let exported = s.execute("document.export", &json!({"format": format, "preserveEditing": false})).unwrap();
+            (format, b64(&exported))
+        });
+        let render =
+            |s: &mut Session| rgba(&b64(&s.execute("document.export", &json!({"format": "png", "ppi": 72, "background": "transparent"})).unwrap()));
+        s.execute("effect.expandAppearance", &json!({})).unwrap();
+        assert_eq!(render(&mut s).get_pixel(16, 5).0, [255; 4], "Expand Appearance uses the document background in the gap");
+
+        for (format, bytes) in files {
+            let data = vectorcraft_format::base64_encode(&bytes);
+            s.execute("document.open", &json!({"name": format!("copies.{format}"), "dataBase64": data})).unwrap();
+            let shown = render(&mut s);
+            for x in [5, 27, 49, 71] {
+                assert_eq!(shown.get_pixel(x, 5).0, [0, 0, 0, 255], "{format} preserves art and shadows at x={x}");
+            }
+            let gap = shown.get_pixel(16, 5).0;
+            if fill_geometry {
+                assert_eq!(gap, [255; 4], "{format} uses the document background when the shadow stays on the parent");
+            } else {
+                assert_eq!(gap[3], 0, "{format} uses the Rasterize effect's transparent background when the shadow moves");
+            }
+        }
+    }
+}
+
+#[test]
+fn rasterize_transparent_bitmap_distinguishes_target_opacity_from_pixel_alpha() {
+    for expand in [false, true] {
+        let mut s = session(10.0, 10.0, 1);
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        s.execute("transparency.set", &json!({"opacity": 40})).unwrap();
+
+        let (bitmap, opacity) = transparent_bitmap(&mut s, expand);
+        let center = bitmap.get_pixel(5, 5);
+        if expand {
+            assert_eq!(center.0, [0, 0, 0, 255], "Expand Appearance stores opaque black");
+            assert_eq!(opacity, 0.4, "Expand Appearance keeps the target's opacity on the image");
+        } else {
+            assert_eq!(center[3], 0, "Object Rasterize clears the pixel at 40% rendered alpha");
+            assert_eq!(opacity, 1.0, "Object Rasterize applies the source opacity to the pixels");
+        }
+    }
+}
+
 /// Appearance of Black › Printing / Exporting (#394): Output All Blacks as Rich Black makes an
 /// RGB PNG of a CMYK document draw pure black ink as RGB black; Accurately (the default) shows it
 /// through the CMYK profile. `blackOnScreen` does not change the export; a rich black is the same
@@ -191,9 +399,8 @@ fn black_output_rich_draws_pure_cmyk_black_as_rgb_black_in_png() {
     assert_eq!(centre(&mut s), rich, "a rich black shows the same either way");
 }
 
-/// Output All Blacks as Rich Black reaches a CMYK document composed from ink planes (one with a
-/// blending mode) as it does one drawn directly, and leaves CMYK-model exports alone: only RGB
-/// output changes.
+/// Output All Blacks as Rich Black reaches a CMYK document, which is composed from ink planes (here
+/// with a blending mode), and leaves CMYK-model exports alone: only RGB output changes.
 #[test]
 fn black_output_rich_covers_ink_plane_documents_and_leaves_cmyk_exports_alone() {
     let mut s = Session::new();
@@ -227,6 +434,31 @@ fn png_says_it_is_srgb_unless_embed_icc_is_false() {
     let r = s.execute("document.formats", &json!({})).unwrap();
     let f = r["formats"].as_array().unwrap().iter().find(|f| f["id"] == "png").unwrap();
     assert!(f["options"].get("embedIcc").is_some(), "png lists embedIcc");
+}
+
+/// WebP, lossless or lossy, holds the sRGB profile in an `ICCP` chunk unless `embedIcc` is false,
+/// in Export As and in Export for Screens' `settings.webp`, without a note on an unused option.
+#[test]
+fn webp_embeds_the_srgb_profile_unless_embed_icc_is_false() {
+    let mut s = session(40.0, 30.0, 1);
+    s.execute("shape.rectangle", &json!({"x": 5, "y": 5, "width": 20, "height": 10})).unwrap();
+    let has_iccp = |file: &[u8]| file.windows(4).any(|w| w == b"ICCP");
+    for lossless in [true, false] {
+        let on = s.execute("document.export", &json!({"format": "webp", "lossless": lossless})).unwrap();
+        assert!(has_iccp(&b64(&on)), "lossless {lossless}");
+        let off = s.execute("document.export", &json!({"format": "webp", "lossless": lossless, "embedIcc": false})).unwrap();
+        assert!(!has_iccp(&b64(&off)), "lossless {lossless}");
+        assert_eq!(off["warnings"], json!([]), "lossless {lossless}: embedIcc is a WebP option");
+    }
+    let screens = |s: &mut Session, settings: Value| {
+        let r = s.execute("document.exportForScreens", &json!({"formats": [{"format": "webp"}], "settings": settings})).unwrap();
+        b64(&r["files"][0])
+    };
+    assert!(has_iccp(&screens(&mut s, json!({}))));
+    assert!(!has_iccp(&screens(&mut s, json!({"webp": {"embedIcc": false}}))));
+    let r = s.execute("document.formats", &json!({})).unwrap();
+    let f = r["formats"].as_array().unwrap().iter().find(|f| f["id"] == "webp").unwrap();
+    assert!(f["options"].get("embedIcc").is_some(), "webp lists embedIcc");
 }
 
 #[test]
@@ -300,7 +532,7 @@ fn a_raster_export_says_nothing_of_images_another_thread_could_not_decode() {
         key: "broken".into(),
         width: 2,
         height: 1,
-        xf: vectorcraft_geom::Affine::scale(20.0),
+        xf: craft_geom::Affine::scale(20.0),
         link: None,
         placement: Default::default(),
         pixels: None,
@@ -395,6 +627,30 @@ fn width_or_height_sets_the_pixel_size_of_a_raster_export() {
     assert_eq!(size(&mut s, json!({"format": "png", "height": 50, "ppi": 300})), (100, 50), "height wins over ppi");
     assert_eq!(size(&mut s, json!({"format": "webp", "width": 400, "height": null})), (400, 200), "a null height is no height");
     assert_eq!(size(&mut s, json!({"format": "png", "width": 1})), (2, 1), "the scale stays at 0.01 pixels per point or more");
+}
+
+#[test]
+fn raster_pixel_size_clamping_reports_the_requested_and_written_size() {
+    for (points, axis, requested, written, limit, direction) in [
+        ((16.0, 8.0), "width", 1920, 1024, "more than 64", "wide"),
+        ((16.0, 8.0), "height", 1920, 512, "more than 64", "high"),
+        ((200.0, 100.0), "width", 1, 2, "less than 0.01", "wide"),
+        ((100.0, 200.0), "height", 1, 2, "less than 0.01", "high"),
+    ] {
+        let mut s = session(points.0, points.1, 1);
+        s.paint.stroke = vectorcraft_color::Paint::None;
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": points.0, "height": points.1})).unwrap();
+        for extra in [json!({}), json!({"rect": [0, 0, points.0, points.1]}), json!({"useArtboards": false})] {
+            let mut p = json!({"format": "png"});
+            p[axis] = json!(requested);
+            p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let r = s.execute("document.export", &p).unwrap();
+            let size = rgba(&b64(&r)).dimensions();
+            assert_eq!(if axis == "width" { size.0 } else { size.1 }, written, "{p}");
+            let note = format!("{axis} {requested} px needs {limit} pixels per point: artboard 1 was written {written} px {direction}");
+            assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str() == Some(note.as_str())), "{p}: {r}");
+        }
+    }
 }
 
 #[test]

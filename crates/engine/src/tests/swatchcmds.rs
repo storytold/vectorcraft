@@ -722,7 +722,8 @@ fn a_cmyk_document_starts_with_cmyk_swatches_and_stores_new_colours_as_cmyk() {
         json!({"ids": [a.0], "gradient": {"stops": [{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#0000ff"}]}}),
     );
     let Paint::Gradient(g) = fill(&s, a) else { panic!("a gradient") };
-    assert!(g.gradient.stops.iter().all(|st| matches!(st.color, Color::Cmyk { .. })));
+    assert_eq!(g.gradient.stops.len(), 2, "{:?}", g.gradient.stops);
+    assert!(g.gradient.stops.iter().all(|st| matches!(st.color, Color::Cmyk { .. })), "{:?}", g.gradient.stops);
     // A swatch made from a hex colour is CMYK as well; the document round-trips natively.
     let name = run(&mut s, "swatch.new", json!({"color": "#00ff00"}))["name"].as_str().unwrap().to_string();
     assert_eq!(doc(&s).swatch(&name).and_then(|w| w.paint.color()), Some(managed(Color::rgb(0.0, 1.0, 0.0))));
@@ -798,13 +799,16 @@ fn the_swatch_commands_refuse_a_keep_model_given_as_text() {
         assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg == "`keepModel` must be true or false"), "{cmd} {p}: {r:?}");
         assert_eq!((doc(&s).clone(), undo_len(&s)), before, "{cmd} {p}");
     }
-    let r = run(&mut s, "swatch.new", json!({"color": "#ff0000", "keepModel": null}));
+    let r = s.execute("swatch.new", &json!({"color": "#ff0000", "keepModel": null}));
+    assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg == "`keepModel` must be true or false"), "{r:?}");
+    assert_eq!((doc(&s).clone(), undo_len(&s)), before);
+    let r = run(&mut s, "swatch.new", json!({"color": "#ff0000"}));
     assert_eq!(doc(&s).swatch(r["name"].as_str().unwrap()).and_then(|w| w.paint.color()), Some(managed(Color::rgb(1.0, 0.0, 0.0))));
 }
 
 /// The swatch commands refuse an on/off option given as text or as another value that is not true
 /// or false, and `swatch.move` a `to` that is not a number, naming the key; the swatches and the
-/// undo history stay as they were. True, false, numbers and null still work.
+/// undo history stay as they were; so does a null. True, false and numbers still work.
 #[test]
 fn the_swatch_commands_refuse_a_boolean_or_number_given_as_text() {
     use crate::tests::{not_a_number, not_a_switch, not_refused};
@@ -823,6 +827,7 @@ fn the_swatch_commands_refuse_a_boolean_or_number_given_as_text() {
         ("swatch.edit", json!({"name": name, "global": [true]}), "global"),
         ("swatch.addUsedColors", json!({"global": "true"}), "global"),
         ("swatch.addUsedColors", json!({"selection": 1}), "selection"),
+        ("swatch.edit", json!({"name": name, "global": true, "spot": null}), "spot"),
     ]
     .into_iter()
     .map(|(cmd, p, key)| not_a_switch(cmd, p, key))
@@ -830,7 +835,7 @@ fn the_swatch_commands_refuse_a_boolean_or_number_given_as_text() {
     calls.push(not_a_number("swatch.move", json!({"name": name, "to": "0"}), "to"));
     let wrong = not_refused(&mut s, &calls);
     assert!(wrong.is_empty(), "not refused: {wrong:#?}");
-    run(&mut s, "swatch.edit", json!({"name": name, "global": true, "spot": null}));
+    run(&mut s, "swatch.edit", json!({"name": name, "global": true}));
     run(&mut s, "swatch.move", json!({"name": name, "to": 0}));
     assert!(doc(&s).swatch(name.as_str().unwrap()).is_some_and(|w| w.global && !w.spot));
 }

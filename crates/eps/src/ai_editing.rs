@@ -92,6 +92,12 @@
 //!   `%AI5_EndRaster`, `N`. The matrix (to ten decimals) is an art-space matrix applied to the
 //!   pixels with their rows running downwards. In a part on `%_` lines, `XI` and the samples are
 //!   not, and `%_%%EndData` ends them.
+//!   An image colorized with a spot ink or Registration is in that ink's Separation space
+//!   instead: `0 O` or `1 O` (its color's overprint), then `1 [c m y k /DeviceCMYK (name)
+//!   /Separation] XC` (`r g b /DeviceRGB` for an ink that isn't CMYK) in place of `XN`, the
+//!   samples the ink's tints (255 at 100 %, scaled by the paint's tint) and 3 for the `Xh` flag
+//!   and the number after the encoding, as in the files users sent whose samples are tints. One
+//!   colorized with another color, or linked, is written in its own gray, with a warning.
 //! - Linked images (version 7 specification §16, with the newer sections): `%AI5_BeginPlace`,
 //!   `%%FileType: 1`, `[matrix] llx lly urx ury 4 4 0` and `(path)` with `` ` ``, `%%IncludeFile:`,
 //!   the folder relative to the document's between `%AI28_BeginPlacedRelativePath` and its end,
@@ -181,7 +187,7 @@
 //! (gradients that dither are written without dither's noise, Perceptual gradients and gradients
 //! mixed around the hue wheel as the stops on their curve in process colors, at most 256, and
 //! gradient stops linked to global process colors as their colors), pattern fills whose tiles aren't a grid, whose art reaches past
-//! the tile or is painted with patterns, and pattern fills in symbols, as their tiles cut
+//! the tile or is painted with patterns, and pattern fills in large-canvas symbols, as their tiles cut
 //! to the shape, clipping groups and clipping layers whose clipping object isn't a path,
 //! and the clipping groups inside them, as their art cut to that object (its fill cut too, its
 //! stroke not; an image in a clipping group of the region it is cut to), images that can't be
@@ -212,20 +218,22 @@
 //! reader counts them, is left out.
 //!
 //! The data streams hold the program compressed with Zstandard after `%AI24_ZStandard_Data`, with
-//! the version numbers of the newest files users sent ([`private_data`]).
+//! the version numbers of the newest files users sent ([`private_data`]). An image written
+//! several times, its copies at most 64 MB apart, mostly takes the space of its samples once.
 
 use std::collections::HashSet;
 use std::fmt::Write;
 use std::sync::Arc;
 
+use craft_geom::{Affine, Rect};
 use vectorcraft_doc::{Document, Node, Unit};
-use vectorcraft_geom::{Affine, Rect};
 use vectorcraft_pdf::PrivateData;
 
 use crate::ps;
 
 mod writer;
-pub(crate) use writer::{DYNAMIC_KEY, OVERRIDES_KEY, hex_decode};
+mod zstd;
+pub(crate) use writer::{DYNAMIC_KEY, OVERRIDES_KEY, PATTERN_SPACE_KEY, hex_decode};
 
 use writer::Writer;
 
@@ -290,14 +298,38 @@ pub fn export_ai_editing(doc: &Document, o: &AiEditingOptions) -> Result<AiEditi
 
 /// [`export_ai_editing`] writing at most `max_objects` objects, counted as the reader counts them.
 fn export_within(doc: &Document, o: &AiEditingOptions, max_objects: usize) -> Result<AiEditingOutput, String> {
-    export_held(doc, o, max_objects, true)
+    export_held(doc, o, max_objects, true, None)
 }
 
 /// [`export_within`]; with `keep_wraps`, wrapped area type the reader wraps the same is written as
 /// type ([`writer::wraps_held`]). When such type is written and art is left out at the object
 /// limit, the wrap objects above it may be among what is left out, and the document is written
 /// again with that type as its outlines.
-fn export_held(source: &Document, o: &AiEditingOptions, max_objects: usize, keep_wraps: bool) -> Result<AiEditingOutput, String> {
+fn export_held(
+    source: &Document,
+    o: &AiEditingOptions,
+    max_objects: usize,
+    keep_wraps: bool,
+    eps_page: Option<Rect>,
+) -> Result<AiEditingOutput, String> {
+    use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
+
+    let (out, fallback) = with_lobe_fallback(|| export_held_inner(source, o, max_objects, keep_wraps, eps_page));
+    let mut out = out?;
+    if fallback {
+        out.warnings.push(STROKE_OUTLINE_LOBES.into());
+    }
+    Ok(out)
+}
+
+/// Bake and write the editing data, retrying with type outlined if needed.
+fn export_held_inner(
+    source: &Document,
+    o: &AiEditingOptions,
+    max_objects: usize,
+    keep_wraps: bool,
+    eps_page: Option<Rect>,
+) -> Result<AiEditingOutput, String> {
     let doc = source;
     let board = doc.artboards.first().ok_or("the document has no artboard")?.rect;
     if !(board.is_finite() && board.width() > 0.0 && board.height() > 0.0) {
@@ -364,7 +396,7 @@ fn export_held(source: &Document, o: &AiEditingOptions, max_objects: usize, keep
         w.layer(layer);
     }
     if w.wrapped_type_cut() {
-        return export_held(source, o, max_objects, false);
+        return export_held_inner(source, o, max_objects, false, eps_page);
     }
     // The symbols no instance uses too; their art adds definitions.
     w.symbols();
@@ -379,15 +411,19 @@ fn export_held(source: &Document, o: &AiEditingOptions, max_objects: usize, keep
     }
     let library = w.variable_library();
     let first = to_art.transform_rect_bbox(board);
-    let art = doc
-        .layers
-        .iter()
-        .filter(|l| l.visible)
-        .filter_map(|l| l.visual_bounds())
-        .map(|b| to_art.transform_rect_bbox(b))
-        .filter(|b| b.is_finite())
-        .reduce(|a, b| a.union(b))
-        .unwrap_or(first);
+    let art = match eps_page {
+        // The reader aligns the private bounding box with the actual printed EPS page.
+        Some(page) => (to_art * Affine::scale(1.0 / scale)).transform_rect_bbox(page.abs()),
+        None => doc
+            .layers
+            .iter()
+            .filter(|l| l.visible)
+            .filter_map(|l| l.visual_bounds())
+            .map(|b| to_art.transform_rect_bbox(b))
+            .filter(|b| b.is_finite())
+            .reduce(|a, b| a.union(b))
+            .unwrap_or(first),
+    };
     let header = header(doc, o, &w, art, first, origin, scale);
     let mut s = header.clone();
     s.push_str("%%BeginProlog\n%%EndProlog\n%%BeginSetup\n");
@@ -461,7 +497,12 @@ fn baked_art(doc: &Document) -> Option<Document> {
     let patterns = d.patterns.iter().map(|p| Arc::new(Node::group(vectorcraft_doc::NodeId(0), p.art.clone())));
     art.layers = symbols.chain(patterns).collect();
     // The copy keeps what baking adds to the document (the images color adjustments make).
-    let Some(mut out) = vectorcraft_effects::bake_document(&art) else { return baked };
+    let Some(mut out) = ({
+        let _reads = art.use_prepared_placed_reads();
+        vectorcraft_effects::bake_document(&art)
+    }) else {
+        return baked;
+    };
     let layers = std::mem::replace(&mut out.layers, d.layers.clone());
     let mut members = layers.iter().map(|l| l.children().cloned().unwrap_or_default());
     for s in out.symbols.iter_mut() {
@@ -499,7 +540,12 @@ fn baked_masks(doc: &Document) -> Option<Document> {
         // Each art baked as a layer of a copy of the document, as [`baked_art`] bakes symbols.
         let mut copy = d.clone();
         copy.layers = arts.iter().map(|a| Arc::new(Node::group(vectorcraft_doc::NodeId(0), vec![a.clone()]))).collect();
-        let Some(mut next) = vectorcraft_effects::bake_document(&copy) else { break };
+        let Some(mut next) = ({
+            let _reads = copy.use_prepared_placed_reads();
+            vectorcraft_effects::bake_document(&copy)
+        }) else {
+            break;
+        };
         let layers = std::mem::replace(&mut next.layers, d.layers.clone());
         let mut baked = layers.iter().map(|l| l.children().and_then(|c| c.first().cloned()));
         for l in next.layers.iter_mut() {
@@ -577,7 +623,7 @@ fn with_baked_masks(n: &Arc<Node>, done: &HashSet<vectorcraft_doc::NodeId>, bake
 pub fn private_data(doc: &Document, o: &AiEditingOptions) -> Result<(PrivateData, Vec<String>), String> {
     let out = export_ai_editing(doc, o)?;
     let mut data = ZSTD_MARKER.to_vec();
-    data.extend(ruzstd::encoding::compress_to_vec(out.program.as_slice(), ruzstd::encoding::CompressionLevel::Fastest));
+    data.extend(zstd::compress(&out.program));
     let p = PrivateData {
         data,
         metadata: out.header,
@@ -587,6 +633,31 @@ pub fn private_data(doc: &Document, o: &AiEditingOptions) -> Result<(PrivateData
         roundtrip_stream_type: ROUNDTRIP_STREAM_TYPE,
     };
     Ok((p, out.warnings))
+}
+
+/// The editing section of an EPS, encoded as PostScript comments.
+#[derive(Clone, Debug)]
+pub struct EpsEditingData(pub(crate) String);
+
+/// Write the editing program for an EPS printed over `page`, in document coordinates.
+pub fn eps_editing_data(doc: &Document, options: &AiEditingOptions, page: Rect) -> Result<(EpsEditingData, Vec<String>), String> {
+    let out = export_held(doc, options, crate::import::MAX_EDITING_OBJECTS, true, Some(page))?;
+    let bounding_box = b"\n%%BoundingBox:";
+    let split = out.header.windows(bounding_box.len()).position(|line| line == bounding_box).ok_or("editing data has no bounding box")? + 1;
+    let (header, program) = out.program.split_at(split);
+    let header = std::str::from_utf8(header).map_err(|_| "editing data has an invalid header")?;
+    let header = header.strip_prefix(PS_HEADER).ok_or("editing data has an invalid version line")?;
+    let compressed = ruzstd::encoding::compress_to_vec(program, ruzstd::encoding::CompressionLevel::Fastest);
+    let mut section = String::from("%AI9_PrivateDataBegin\n%!PS-Adobe-3.0 EPSF-3.0"); // brand-ok: DSC EPS header
+    section.push_str(header);
+    section.push_str("%AI24_DataStream\n");
+    for line in ps::ascii85(&compressed).lines() {
+        section.push('%');
+        section.push_str(line);
+        section.push('\n');
+    }
+    section.push_str("%AI9_PrivateDataEnd\n");
+    Ok((EpsEditingData(section), out.warnings))
 }
 
 /// Where art space's origin lies on the canvas (y down, [`CANVAS_SIZE`] points square): the

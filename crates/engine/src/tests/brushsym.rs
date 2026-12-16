@@ -1,8 +1,8 @@
 //! Brushes and symbols: commands, tools, rendering and persistence.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_doc::{AngleProfile, Document, Node, NodeKind, PressureProfile};
-use vectorcraft_geom::Rect;
 use vectorcraft_tools::{Mods, PenPose, PointerEvent, PointerKind};
 
 use crate::*;
@@ -63,6 +63,19 @@ fn brush_list_has_the_default_library() {
     let def = s.execute("brush.get", &json!({"name": "6 pt. Flat"})).unwrap();
     assert_eq!(def["type"], "calligraphic");
     assert_eq!(def["angle"], json!(45.0));
+}
+
+/// A current brush name that is not a string is refused and keeps the current brush; null clears it.
+#[test]
+fn set_current_brush_refuses_a_name_that_is_not_a_string() {
+    let mut s = session();
+    let current = |s: &mut Session| s.execute("brush.list", &json!({})).unwrap()["current"].clone();
+    s.execute("brush.setCurrent", &json!({"name": "Charcoal"})).unwrap();
+    let e = s.execute("brush.setCurrent", &json!({"name": 5})).unwrap_err().to_string();
+    assert!(e.contains("`name` must be a string"), "{e}");
+    assert_eq!(current(&mut s), "Charcoal");
+    s.execute("brush.setCurrent", &json!({"name": null})).unwrap();
+    assert!(current(&mut s).is_null());
 }
 
 #[test]
@@ -593,7 +606,7 @@ fn placed_art_with_a_symbol_instance_is_centered_by_the_symbols_art() {
     d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Off".into(), art: std::sync::Arc::new(art) });
     let layer = d.layers[0].id;
     let inst = d.alloc_id();
-    let xf = vectorcraft_geom::Affine::translate((50.0, 50.0));
+    let xf = craft_geom::Affine::translate((50.0, 50.0));
     d.insert(Some(layer), usize::MAX, Node::new(inst, NodeKind::SymbolInstance { symbol: "Off".into(), xf })).unwrap();
     let inst = inst.0;
     s.execute("brush.new", &json!({"type": "art", "name": "Stamp", "ids": [inst]})).unwrap();
@@ -789,8 +802,7 @@ fn a_symbol_whose_art_has_no_width_makes_no_brush_art() {
     d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Flat".into(), art: std::sync::Arc::new(art) });
     let layer = d.layers[0].id;
     let inst = d.alloc_id();
-    d.insert(Some(layer), usize::MAX, Node::new(inst, NodeKind::SymbolInstance { symbol: "Flat".into(), xf: vectorcraft_geom::Affine::IDENTITY }))
-        .unwrap();
+    d.insert(Some(layer), usize::MAX, Node::new(inst, NodeKind::SymbolInstance { symbol: "Flat".into(), xf: craft_geom::Affine::IDENTITY })).unwrap();
     assert!(node(&s, inst).geometric_bounds().is_some_and(|b| b.width() > 1.0), "the box an instance has without its document");
     for (cmd, p) in [("brush.new", json!({"type": "art", "ids": [inst.0]})), ("brush.replaceArt", json!({"name": "Arrow", "ids": [inst.0]}))] {
         let e = s.execute(cmd, &p).unwrap_err();
@@ -911,6 +923,77 @@ fn brush_options_rename_duplicate_and_delete_update_strokes() {
     assert_eq!(brush_of(&s, a), None);
     assert!(s.execute("brush.get", &json!({"name": "5 pt. Round"})).is_err());
     assert!(s.execute("brush.delete", &json!({"name": "5 pt. Round"})).is_err());
+}
+
+/// `brush.options` that leaves the brush as it is changes neither the document nor its revision,
+/// and records no undo step, whether the library is stored or still the defaults.
+#[test]
+fn brush_options_that_change_nothing_record_no_undo_step() {
+    let mut s = session();
+    let state = |s: &Session| {
+        let st = s.doc().unwrap();
+        (st.doc.clone(), st.revision, st.history.undo.len())
+    };
+    let before = state(&s);
+    s.execute("brush.options", &json!({"name": "Arrow", "params": {}})).unwrap();
+    assert_eq!(state(&s), before, "unchanged options of a default library change nothing");
+    s.execute("brush.options", &json!({"name": "Arrow", "params": {"width": 110.25}})).unwrap();
+    assert_eq!(undo_steps(&s), before.2 + 1, "a changed option is one undo step");
+    let before = state(&s);
+    for p in [
+        json!({"name": "Arrow"}),
+        json!({"name": "Arrow", "params": {}}),
+        json!({"name": "Arrow", "params": {"width": 110.25}}),
+        json!({"name": "Arrow", "newName": " Arrow "}),
+        json!({"name": "Arrow", "newName": ""}),
+    ] {
+        assert_eq!(s.execute("brush.options", &p).unwrap()["name"], "Arrow");
+        assert_eq!(state(&s), before, "{p} changes nothing");
+    }
+    s.execute("brush.options", &json!({"name": "Arrow", "newName": "Arrow 2"})).unwrap();
+    assert_eq!(undo_steps(&s), before.2 + 1, "a rename is one undo step");
+}
+
+/// `brush.apply` of the brush that the strokes and the current brush already have changes neither
+/// the document nor its revision, and records no undo step.
+#[test]
+fn brush_apply_that_changes_nothing_records_no_undo_step() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0, 50.0, 50.0);
+    let state = |s: &Session| {
+        let st = s.doc().unwrap();
+        (st.doc.clone(), st.revision, st.history.undo.len())
+    };
+    let before = state(&s);
+    s.execute("brush.apply", &json!({"name": "Charcoal", "ids": [a.0]})).unwrap();
+    assert_eq!(undo_steps(&s), before.2 + 1);
+    let before = state(&s);
+    s.execute("brush.apply", &json!({"name": "Charcoal", "ids": [a.0]})).unwrap();
+    assert_eq!(state(&s), before, "applying the brush again changes nothing");
+    s.execute("brush.setCurrent", &json!({"name": "Arrow"})).unwrap();
+    s.execute("brush.apply", &json!({"name": "Charcoal", "ids": [a.0]})).unwrap();
+    assert_eq!(undo_steps(&s), before.2 + 1, "making the brush current again is one undo step");
+    assert_eq!(s.execute("brush.list", &json!({})).unwrap()["current"], "Charcoal");
+    let b = rect(&mut s, 80.0, 10.0, 50.0, 50.0);
+    let steps = undo_steps(&s);
+    s.execute("brush.apply", &json!({"name": "Charcoal", "ids": [a.0, b.0]})).unwrap();
+    assert_eq!((brush_of(&s, a).as_deref(), brush_of(&s, b).as_deref()), (Some("Charcoal"), Some("Charcoal")));
+    assert_eq!(undo_steps(&s), steps + 1, "a new stroke to paint is one undo step");
+}
+
+/// Applying the current brush again to a stroke with settings of its own clears them as one undo step.
+#[test]
+fn brush_apply_clears_object_options_as_one_undo_step() {
+    let mut s = session();
+    let a = line(&mut s);
+    select(&mut s, &[a]);
+    s.execute("brush.apply", &json!({"name": "Arrow"})).unwrap();
+    s.execute("brush.objectOptions", &json!({"params": {"width": 50}})).unwrap();
+    assert_eq!(own_options(&s, a), json!({"width": 50.0}));
+    let steps = undo_steps(&s);
+    s.execute("brush.apply", &json!({"name": "Arrow"})).unwrap();
+    assert_eq!(own_options(&s, a), json!({}), "applying the brush clears the stroke's own settings");
+    assert_eq!(undo_steps(&s), steps + 1, "clearing the settings is one undo step");
 }
 
 /// A document whose brushes repeat a name opens with the later brush numbered: strokes of the name
@@ -1247,7 +1330,8 @@ fn brush_freehand_paints_with_a_brush_in_one_step() {
 
 /// `brush.freehand` refuses a `brush` that is not a string or names no brush in the document,
 /// and a `style` other than "pencil" or "brush", before it draws: the document, the selection
-/// and the undo history stay as they were. A `brush` left out or null draws the plain path.
+/// and the undo history stay as they were; so is a null `brush`. A `brush` left out draws the plain
+/// path.
 #[test]
 fn brush_freehand_refuses_a_brush_or_style_it_cannot_use() {
     let mut s = session();
@@ -1260,6 +1344,7 @@ fn brush_freehand_refuses_a_brush_or_style_it_cannot_use() {
         (json!({"brush": 5}), "`brush` must be a string"),
         (json!({"brush": {"name": "Charcoal"}}), "`brush` must be a string"),
         (json!({"brush": true}), "`brush` must be a string"),
+        (json!({"brush": null}), "`brush` must be a string"),
         (json!({"brush": "Charcoal", "style": "marker"}), "`style` must be \"pencil\" or \"brush\", not \"marker\""),
         (json!({"brush": "Charcoal", "style": 1}), "`style` must be \"pencil\" or \"brush\", not 1"),
     ] {
@@ -1272,7 +1357,7 @@ fn brush_freehand_refuses_a_brush_or_style_it_cannot_use() {
         assert_eq!(s.doc().unwrap().selection.objects, [a], "{extra} leaves the selection");
         assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{extra} records no undo step");
     }
-    for extra in [json!({}), json!({"brush": null, "style": null})] {
+    for extra in [json!({}), json!({"style": null})] {
         let mut p = extra.clone();
         p["points"] = points.clone();
         let id = NodeId(s.execute("brush.freehand", &p).unwrap()["id"].as_u64().unwrap());
@@ -1409,7 +1494,7 @@ fn brush_freehand_refuses_a_brush_on_a_path_without_a_stroke() {
         assert_eq!(selected(&s), [p], "{what}: the selection stays");
         assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{what}: no undo step");
     }
-    let r = s.execute("brush.freehand", &json!({"points": [[20, 90], [0, 120], [-10, 150]], "extend": extend, "brush": null})).unwrap();
+    let r = s.execute("brush.freehand", &json!({"points": [[20, 90], [0, 120], [-10, 150]], "extend": extend})).unwrap();
     assert_eq!(r["id"], json!(p.0));
     assert_eq!(brush_of(&s, p), None, "without a brush the path is continued as it is");
 }
@@ -1421,7 +1506,10 @@ fn brush_freehand_refuses_unknown_keys() {
     let spec = crate::cmd::find_command("brush.freehand").unwrap();
     let mut keys = crate::cmd::params::accepted_keys(spec.params).expect("the description names every key");
     keys.sort_unstable();
-    assert_eq!(keys, ["brush", "closed", "connect", "extend", "fidelity", "fill", "fit", "keepSelected", "points", "preview", "redraw", "style"]);
+    assert_eq!(
+        keys,
+        ["brush", "closed", "connect", "extend", "fidelity", "fill", "fit", "keepSelected", "points", "preview", "redraw", "select", "style"]
+    );
     let mut s = session();
     let a = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
     select(&mut s, &[a]);
@@ -2086,14 +2174,13 @@ fn art_brush_options_keep_the_scale_fields_an_edit_leaves_out() {
 
 #[test]
 fn pattern_tile_choices_copy_whole_swatch_art_and_reject_invalid_side() {
+    use craft_geom::BezPath;
     use std::sync::Arc;
     use vectorcraft_doc::{PatternDef, StrokeLayer};
-    use vectorcraft_geom::BezPath;
 
     let mut s = session();
     s.edit("Pattern", |d, _| {
-        let art =
-            Node::path(d.alloc_id(), vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 4.0)), vectorcraft_doc::Appearance::default_art());
+        let art = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 4.0)), vectorcraft_doc::Appearance::default_art());
         d.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 4.0), ..PatternDef::new("Wide", vec![Arc::new(art)]) });
         Ok(())
     })
@@ -2217,11 +2304,8 @@ fn pattern_tile_object_selects_reserved_swatch_names() {
     let names = ["none", "original", "autoCentered", "autoBetween", "autoSliced", "autoOverlap"];
     s.edit("Patterns", |doc, _| {
         for name in names {
-            let art = Node::path(
-                doc.alloc_id(),
-                vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 4.0)),
-                vectorcraft_doc::Appearance::default_art(),
-            );
+            let art =
+                Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 4.0)), vectorcraft_doc::Appearance::default_art());
             doc.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 4.0), ..PatternDef::new(name, vec![Arc::new(art)]) });
         }
         Ok(())
@@ -2248,8 +2332,8 @@ fn pattern_tile_object_selects_reserved_swatch_names() {
 
 #[test]
 fn pattern_end_tile_none_choices_leave_side_art_at_both_path_ends() {
+    use craft_geom::BezPath;
     use vectorcraft_doc::StrokeLayer;
-    use vectorcraft_geom::BezPath;
 
     let mut s = session();
     let side = s.execute("brush.get", &json!({"name":"Diamonds"})).unwrap()["side"].clone();
@@ -2268,7 +2352,7 @@ fn pattern_end_tile_none_choices_leave_side_art_at_both_path_ends() {
         &path,
         &StrokeLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), 1.0),
     );
-    let bounds = pieces.iter().fold(None, |bounds, node| vectorcraft_geom::union_opt(bounds, node.geometric_bounds())).unwrap();
+    let bounds = pieces.iter().fold(None, |bounds, node| craft_geom::union_opt(bounds, node.geometric_bounds())).unwrap();
     assert!((bounds.x0 - 0.0).abs() < 1e-6 && (bounds.x1 - 100.0).abs() < 1e-6, "{bounds:?}");
 }
 
@@ -2688,7 +2772,7 @@ fn redefine_refuses_art_holding_an_instance_of_the_symbol() {
 /// A linked opacity mask of a 10 × 10 square at (100, 50).
 fn square_mask(s: &mut Session) -> Box<vectorcraft_doc::OpacityMask> {
     let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-    let art = Node::path(doc.alloc_id(), vectorcraft_geom::shapes::rectangle(Rect::new(100.0, 50.0, 110.0, 60.0)), Default::default());
+    let art = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(100.0, 50.0, 110.0, 60.0)), Default::default());
     Box::new(vectorcraft_doc::OpacityMask::new(art, true))
 }
 
@@ -2731,7 +2815,7 @@ fn break_link_counts_the_instances_mask_art() {
     let (inst, _, _) = make_symbol(&mut s);
     let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     let square =
-        std::sync::Arc::new(Node::path(doc.alloc_id(), vectorcraft_geom::shapes::rectangle(Rect::new(100.0, 50.0, 110.0, 60.0)), Default::default()));
+        std::sync::Arc::new(Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(100.0, 50.0, 110.0, 60.0)), Default::default()));
     let art = Node::group(doc.alloc_id(), vec![square; 1_000_000]);
     doc.node_mut(inst).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
     assert!(s.execute("symbol.breakLink", &json!({"ids": [inst.0]})).is_err(), "too many objects");
@@ -2860,14 +2944,14 @@ fn delete_duplicate_and_replace_symbols() {
     assert!(s.execute("symbol.delete", &json!({"name": "Small"})).is_err());
 }
 
-fn xf_of(s: &Session, id: NodeId) -> vectorcraft_geom::Affine {
+fn xf_of(s: &Session, id: NodeId) -> craft_geom::Affine {
     match node(s, id).kind {
         NodeKind::SymbolInstance { xf, .. } => xf,
         _ => panic!("{id:?} is not a symbol instance"),
     }
 }
 
-fn close_xf(a: vectorcraft_geom::Affine, b: vectorcraft_geom::Affine) -> bool {
+fn close_xf(a: craft_geom::Affine, b: craft_geom::Affine) -> bool {
     a.as_coeffs().iter().zip(b.as_coeffs()).all(|(x, y)| (x - y).abs() < 1e-9)
 }
 
@@ -2883,7 +2967,7 @@ fn reset_transformation_restores_the_symbols_scale_and_keeps_the_center() {
     let (a, name, placed) = make_symbol(&mut s);
     let b = NodeId(s.execute("symbol.place", &json!({"name": name, "x": 300, "y": 200})).unwrap()["id"].as_u64().unwrap());
     let c = NodeId(s.execute("symbol.place", &json!({"name": name, "x": 100, "y": 220})).unwrap()["id"].as_u64().unwrap());
-    let master = xf_of(&s, b).with_translation(vectorcraft_geom::Vec2::ZERO);
+    let master = xf_of(&s, b).with_translation(craft_geom::Vec2::ZERO);
     select(&mut s, &[a]);
     s.execute("object.rotate", &json!({"angle": 30})).unwrap();
     s.execute("object.scale", &json!({"sx": 150, "sy": 50})).unwrap();
@@ -2907,7 +2991,7 @@ fn reset_transformation_restores_the_symbols_scale_and_keeps_the_center() {
         assert!((got.width() - placed.width()).abs() < 1e-9 && (got.height() - placed.height()).abs() < 1e-9, "{id:?}: {got:?}");
         assert!((got.center() - *center).hypot() < 1e-9, "{id:?} keeps its center: {got:?} vs {center:?}");
         let xf = xf_of(&s, id);
-        assert!(close_xf(xf.with_translation(vectorcraft_geom::Vec2::ZERO), master), "{id:?}: {xf:?}");
+        assert!(close_xf(xf.with_translation(craft_geom::Vec2::ZERO), master), "{id:?}: {xf:?}");
     }
     assert!(node(&s, plain) == plain_before, "other objects are left as they are");
     s.execute("edit.undo", &json!({})).unwrap();
@@ -2929,7 +3013,7 @@ fn reset_transformation_keeps_the_center_of_art_away_from_the_origin() {
     d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Off".into(), art: std::sync::Arc::new(art) });
     let layer = d.layers[0].id;
     let id = d.alloc_id();
-    let xf = vectorcraft_geom::Affine::translate((100.0, 100.0)) * vectorcraft_geom::Affine::rotate(0.5);
+    let xf = craft_geom::Affine::translate((100.0, 100.0)) * craft_geom::Affine::rotate(0.5);
     d.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::SymbolInstance { symbol: "Off".into(), xf })).unwrap();
     let measured = |s: &Session| s.doc().unwrap().doc.bounds_of(&[id], false).unwrap();
     let before = measured(&s);
@@ -2955,12 +3039,12 @@ fn reset_transformation_ignores_a_stored_size_that_is_not_positive() {
         d.unknown.insert(vectorcraft_doc::SYMBOL_SIZES.to_string(), json!({ "Flat": size }));
         let layer = d.layers[0].id;
         let id = d.alloc_id();
-        let xf = vectorcraft_geom::Affine::translate((100.0, 100.0)) * vectorcraft_geom::Affine::rotate(0.5);
+        let xf = craft_geom::Affine::translate((100.0, 100.0)) * craft_geom::Affine::rotate(0.5);
         d.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::SymbolInstance { symbol: "Flat".into(), xf })).unwrap();
         assert_eq!(s.execute("symbol.instance.resetTransform", &json!({"ids": [id.0]})).unwrap()["ids"], json!([id.0]), "{size}");
         let after = s.doc().unwrap().doc.bounds_of(&[id], false).unwrap();
         assert!((after.width() - 20.0).abs() < 1e-9 && (after.height() - 20.0).abs() < 1e-9, "{size}: {after:?}");
-        assert!(close_xf(xf_of(&s, id).with_translation(vectorcraft_geom::Vec2::ZERO), vectorcraft_geom::Affine::IDENTITY), "{size}: not mirrored");
+        assert!(close_xf(xf_of(&s, id).with_translation(craft_geom::Vec2::ZERO), craft_geom::Affine::IDENTITY), "{size}: not mirrored");
     }
 }
 
@@ -3000,7 +3084,7 @@ fn reset_transformation_leaves_unchanged_instances_and_refuses_bad_ids() {
     assert_eq!(s.execute("symbol.instance.resetTransform", &json!({})).unwrap()["ids"], json!([inst.0]));
     assert_eq!(undo_len(&s), before + 1, "one undo step");
     assert!(close_xf(xf_of(&s, projected), xf), "the instance in perspective stays as it was");
-    let reset = xf_of(&s, inst).with_translation(vectorcraft_geom::Vec2::ZERO);
+    let reset = xf_of(&s, inst).with_translation(craft_geom::Vec2::ZERO);
     assert!(close_xf(reset, s.doc().unwrap().doc.symbol_natural_xf(&name)), "the turned instance is reset: {reset:?}");
 }
 
@@ -3046,6 +3130,61 @@ fn symbol_export_type_defaults_to_movie_clip_and_round_trips() {
     assert_eq!(r["exportType"], "graphic");
     assert!(s.execute("symbol.new", &json!({"exportType": "bogus"})).is_err());
     assert!(s.execute("symbol.options", &json!({"name": "Renamed"})).is_err());
+}
+
+/// `symbol.options` whose values are the ones the symbol already has changes neither the document
+/// nor its revision, and records no undo step.
+#[test]
+fn symbol_options_that_change_nothing_record_no_undo_step() {
+    let mut s = session();
+    make_symbol(&mut s);
+    let state = |s: &Session| {
+        let st = s.doc().unwrap();
+        (st.doc.clone(), st.revision, st.history.undo.len())
+    };
+    let unchanged = [
+        json!({"name": "Box", "newName": "Box"}),
+        json!({"name": "Box", "newName": " Box "}),
+        json!({"name": "Box", "registration": 4}),
+        json!({"name": "Box", "exportType": "movieClip"}),
+        json!({"name": "Box", "nineSlice": false}),
+        json!({"name": "Box", "type": "static"}),
+        json!({"name": "Box", "alignToPixelGrid": false}),
+        json!({"name": "Box", "newName": "Box", "registration": 4, "exportType": "movieClip", "type": "static", "alignToPixelGrid": false}),
+    ];
+    let before = state(&s);
+    for p in &unchanged {
+        assert_eq!(s.execute("symbol.options", p).unwrap()["name"], "Box");
+        assert_eq!(state(&s), before, "{p} changes nothing");
+    }
+    s.execute("symbol.options", &json!({"name": "Box", "registration": 0, "exportType": "graphic", "type": "dynamic"})).unwrap();
+    assert_eq!(undo_steps(&s), before.2 + 1, "changed options are one undo step");
+    let before = state(&s);
+    let r = s.execute("symbol.options", &json!({"name": "Box", "registration": 0, "exportType": "graphic", "type": "dynamic"})).unwrap();
+    assert_eq!((r["registration"].clone(), r["exportType"].clone(), r["type"].clone()), (json!(0), json!("graphic"), json!("dynamic")));
+    assert_eq!(state(&s), before, "setting the options again changes nothing");
+    s.execute("symbol.options", &json!({"name": "Box", "newName": "Logo"})).unwrap();
+    assert_eq!(undo_steps(&s), before.2 + 1, "a rename is one undo step");
+}
+
+/// `symbol.replace` with the symbol the instances already show changes neither the document nor
+/// its revision, and records no undo step.
+#[test]
+fn symbol_replace_with_the_same_symbol_records_no_undo_step() {
+    let mut s = session();
+    let (inst, _, _) = make_symbol(&mut s);
+    rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+    s.execute("symbol.new", &json!({"name": "Small"})).unwrap();
+    let state = |s: &Session| {
+        let st = s.doc().unwrap();
+        (st.doc.clone(), st.revision, st.history.undo.len())
+    };
+    let before = state(&s);
+    assert_eq!(s.execute("symbol.replace", &json!({"name": "Box", "ids": [inst.0]})).unwrap()["ids"], json!([inst.0]));
+    assert_eq!(state(&s), before, "replacing an instance with its own symbol changes nothing");
+    s.execute("symbol.replace", &json!({"name": "Small", "ids": [inst.0]})).unwrap();
+    assert!(matches!(&node(&s, inst).kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Small"));
+    assert_eq!(undo_steps(&s), before.2 + 1, "replacing it with another symbol is one undo step");
 }
 
 #[test]
@@ -3144,14 +3283,15 @@ fn symbol_stainer_refuses_a_keep_model_given_as_text() {
         assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg == "`keepModel` must be true or false"), "{p}: {r:?}");
         assert_eq!(state(&s), before, "{p}");
     }
-    s.execute("symbol.adjust", &json!({"tool": "stain", "points": at, "color": "#ff0000", "intensity": 10, "keepModel": null})).unwrap();
+    s.execute("symbol.adjust", &json!({"tool": "stain", "points": at, "color": "#ff0000", "intensity": 10})).unwrap();
     let red = cms::active().convert(&Color::rgb(1.0, 0.0, 0.0), cms::Model::Cmyk, cms::active().settings().intent);
     assert_eq!(node(&s, inst).appearance.fill().map(|f| f.paint.clone()), Some(Paint::solid(red)));
 }
 
 /// Place Symbol Instance, Delete Symbol, the Symbol Sprayer and the symbolism tools refuse a number
 /// or an on/off option given as text or as another value of the wrong kind, naming the key; the
-/// document and the undo history stay as they were. Numbers, true, false and null still work.
+/// document and the undo history stay as they were; so does a null. Numbers, true and false still
+/// work.
 #[test]
 fn symbol_commands_refuse_a_number_or_boolean_given_as_text() {
     use crate::tests::{not_a_number, not_a_switch, not_refused};
@@ -3166,6 +3306,7 @@ fn symbol_commands_refuse_a_number_or_boolean_given_as_text() {
         ("symbol.spray", json!({"name": name, "points": at, "scale": true}), "scale"),
         ("symbol.adjust", json!({"tool": "size", "points": at, "radius": "40"}), "radius"),
         ("symbol.adjust", json!({"tool": "size", "points": at, "intensity": "10"}), "intensity"),
+        ("symbol.place", json!({"name": name, "x": 200, "y": null}), "y"),
     ]
     .into_iter()
     .map(|(cmd, p, key)| not_a_number(cmd, p, key))
@@ -3180,7 +3321,7 @@ fn symbol_commands_refuse_a_number_or_boolean_given_as_text() {
     );
     let wrong = not_refused(&mut s, &calls);
     assert!(wrong.is_empty(), "not refused: {wrong:#?}");
-    s.execute("symbol.place", &json!({"name": name, "x": 200, "y": null})).unwrap();
+    s.execute("symbol.place", &json!({"name": name, "x": 200})).unwrap();
     s.execute("symbol.spray", &json!({"name": name, "points": at, "radius": 40, "alt": false})).unwrap();
     s.execute("symbol.delete", &json!({"name": name, "expandInstances": true})).unwrap();
     assert!(s.doc().unwrap().doc.symbols.is_empty());

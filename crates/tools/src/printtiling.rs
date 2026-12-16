@@ -4,8 +4,8 @@
 //! back where the placement puts them (`print.tiling.set {reset}`). The canvas shows the pages
 //! while the tool is active (as View → Show Print Tiling does).
 
+use craft_geom::{Point, Rect};
 use serde_json::json;
-use vectorcraft_geom::{Point, Rect};
 
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 

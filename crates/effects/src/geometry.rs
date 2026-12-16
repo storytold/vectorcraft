@@ -3,7 +3,10 @@ use super::{
     Appearance, AppearanceItem, BezPath, Effect, FillRule, Node, NodeKind, PathData, Rect, StrokeLayer, Value, WarpStyle, distort, stroke, stylize,
     util, warp,
 };
+use std::sync::Arc;
+
 use vectorcraft_doc::Document;
+use vectorcraft_plugins::effect::{Overlay, Paints};
 
 /// Context the geometry effects may need from the object's appearance.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -33,6 +36,12 @@ pub struct GeomContext<'a> {
 }
 
 impl<'a> GeomContext<'a> {
+    /// What a live-effect plug-in is given of the object's paints (its stage left out: the cache
+    /// doesn't key by it).
+    fn paints(&self) -> Paints<'a> {
+        Paints { appearance: self.appearance, item: self.item, at: None }
+    }
+
     /// The context of `n`'s object-level effects.
     pub fn of(n: &'a Node) -> Self {
         let rule = match &n.kind {
@@ -139,7 +148,7 @@ fn is_terminal_offset_eligible(e: &Effect) -> bool {
         return false;
     }
     let p = merged_params(&e.id, &e.params);
-    util::join(&p, "joins") == vectorcraft_pathops::Join::Round && util::num(&p, "offset", 10.0) >= 0.0
+    util::join(&p, "joins") == craft_pathops::Join::Round && util::num(&p, "offset", 10.0) >= 0.0
 }
 
 /// Optimize a list of visible geometry effects: move pure-translation Transform effects with
@@ -211,7 +220,7 @@ pub struct Carry(Vec<CarryStep>, Vec<usize>);
 /// would not reproduce the map (a turn, a reflection or an uneven scale) and `m` keeps area: a map
 /// that flattens the geometry to a line (a scale of 0) leaves the gradient fitted, since mapping it
 /// would flatten it to one color ([`vectorcraft_doc::node::flattens`]).
-pub(crate) fn fixes_fit(m: vectorcraft_geom::Affine) -> bool {
+pub(crate) fn fixes_fit(m: craft_geom::Affine) -> bool {
     !vectorcraft_doc::node::flattens(m) && !vectorcraft_doc::node::keeps_gradient_fit(m)
 }
 
@@ -219,7 +228,7 @@ pub(crate) fn fixes_fit(m: vectorcraft_geom::Affine) -> bool {
 enum CarryStep {
     /// Map `m`; `from` is the geometric bounds of the geometry it takes, which a fitted gradient
     /// fits before `m` moves it (none: fitted gradients stay fitted).
-    Affine { m: vectorcraft_geom::Affine, from: Option<Rect> },
+    Affine { m: craft_geom::Affine, from: Option<Rect> },
     /// From box `from` to box `to` (strokes: their stroke-inflated boxes).
     Boxes { from: Rect, to: Rect },
 }
@@ -234,7 +243,7 @@ impl Carry {
         match id {
             "distort.transform" => {
                 let (m, copies) = distort::transform_map(b, p, seed);
-                copies == 0 && m != vectorcraft_geom::Affine::IDENTITY && m.is_finite()
+                copies == 0 && m != craft_geom::Affine::IDENTITY && m.is_finite()
             }
             "distort.freeDistort" => {
                 let corners = distort::free_distort_corners(b, p);
@@ -378,8 +387,93 @@ pub(crate) fn apply_geometry_carrying_within(
     bounds: Rect,
     ctx: &GeomContext,
     budget: Budget,
-    mut carry: Option<&mut Carry>,
+    carry: Option<&mut Carry>,
 ) -> PathData {
+    // Without overlays to show, the chain runs its plug-ins and always comes to its end.
+    chain(effects, path, bounds, ctx, budget, (carry, None)).unwrap_or_else(|| path.clone())
+}
+
+/// [`apply_geometry_bez_carrying`], also gathering what its live-effect plug-ins show besides
+/// geometry into `overlays`, in the order they run. Their results come from their cache alone, as
+/// drawing the same geometry left it: this never runs a plug-in, and is `None` when one hasn't run
+/// on what it is given here, or the cache has let the result go since. What the other effects make
+/// is kept in `steps`, the object's own, so that looking again runs only what hasn't run.
+pub fn apply_geometry_bez_showing(
+    effects: &[Effect],
+    path: &BezPath,
+    bounds: Rect,
+    ctx: &GeomContext,
+    (overlays, steps): (&mut Vec<Arc<Overlay>>, &mut Steps),
+) -> Option<(BezPath, Carry)> {
+    let mut carry = Carry::default();
+    let out = chain(effects, &PathData::from_bezpath(path), bounds, ctx, Budget::EFFECTS, (Some(&mut carry), Some((overlays, steps))))?;
+    Some((out.to_bezpath(), carry))
+}
+
+/// What the effects other than live-effect plug-ins made of one object while its overlays were
+/// looked for ([`apply_geometry_bez_showing`]). Kept with an object whose plug-ins' results aren't
+/// all in their cache yet, it lets the next look, when the cache changes, repeat only the plug-ins'
+/// lookups and the effects after a plug-in whose result has come. Each object has its own, and a
+/// changed object starts a new one.
+#[derive(Clone, Debug, Default)]
+pub struct Steps(Vec<Step>);
+
+/// One effect's result in [`Steps`], and what it was given.
+#[derive(Clone, Debug)]
+struct Step {
+    /// The list the effect is in (the object's, or the index of the fill or stroke whose effects
+    /// it is in, [`GeomContext::item`]) and its place among those the chain runs.
+    at: (Option<usize>, usize),
+    bounds: Rect,
+    limit: Budget,
+    input: PathData,
+    /// What it made: `None` when the result didn't fit `limit`.
+    made: Option<PathData>,
+}
+
+impl Steps {
+    /// Whether it holds no result yet.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// What the effect at `at` made of `input` with reference box `bounds` within `limit`, when it
+    /// was given just that last time; else it runs `make` and keeps what it makes.
+    fn made(
+        &mut self,
+        at: (Option<usize>, usize),
+        (input, bounds, limit): (&PathData, Rect, Budget),
+        make: impl FnOnce() -> Option<PathData>,
+    ) -> Option<PathData> {
+        let i = self.0.iter().position(|s| s.at == at);
+        if let Some(s) = i.and_then(|i| self.0.get(i)).filter(|s| s.bounds == bounds && s.limit == limit && s.input == *input) {
+            return s.made.clone();
+        }
+        let made = make();
+        let step = Step { at, bounds, limit, input: input.clone(), made: made.clone() };
+        match i.and_then(|i| self.0.get_mut(i)) {
+            Some(s) => *s = step,
+            None => self.0.push(step),
+        }
+        made
+    }
+}
+
+/// Where [`chain`] gathers what live-effect plug-ins show, and keeps what the other effects make.
+pub(crate) type Showing<'a> = (&'a mut Vec<Arc<Overlay>>, &'a mut Steps);
+
+/// [`apply_geometry_carrying_within`]. Given `showing`, it gathers what its live-effect plug-ins
+/// show besides geometry into its overlays and takes their results from their cache alone
+/// ([`vectorcraft_plugins::effect::cached`]): `None` when one isn't there. The other effects' results
+/// then come from its [`Steps`] when they ran on the same input before.
+pub(crate) fn chain(
+    effects: &[Effect],
+    path: &PathData,
+    bounds: Rect,
+    ctx: &GeomContext,
+    budget: Budget,
+    (mut carry, mut showing): (Option<&mut Carry>, Option<Showing<'_>>),
+) -> Option<PathData> {
     // `budget` raised to what `path` costs, measured once, and only for a path that has geometry
     // effects.
     let has_stroke = match (ctx.item, ctx.appearance) {
@@ -397,7 +491,7 @@ pub(crate) fn apply_geometry_carrying_within(
     let mut cur = path.clone();
     let mut b = bounds;
     let mut first = true;
-    for e in fx {
+    for (at, e) in fx.into_iter().enumerate() {
         if !first {
             b = cur.bounds().unwrap_or(b);
         }
@@ -407,7 +501,22 @@ pub(crate) fn apply_geometry_carrying_within(
         }
         let p = merged_params(&e.id, &e.params);
         let limit = *limit.get_or_insert_with(|| budget.at_least(Budget::of(path)));
-        if let Some(next) = apply_one(&e.id, &p, &cur, b, &ctx.at(effects, e), limit) {
+        let next = match (showing.as_mut(), vectorcraft_plugins::effect::plugin_id(&e.id)) {
+            (Some((out, _)), Some(plugin)) => {
+                let ran = vectorcraft_plugins::effect::cached(plugin, &p, &cur, b, ctx.rule, ctx.paints())?;
+                // Kept as `apply_one` keeps a plug-in's geometry: only when it fits. The overlay goes
+                // with it, so that the canvas shows nothing for geometry drawing left out.
+                if limit.fits(Budget::of(&ran.path)) {
+                    out.extend(ran.overlay);
+                    Some(ran.path)
+                } else {
+                    None
+                }
+            }
+            (Some((_, steps)), None) => steps.made((ctx.item, at), (&cur, b, limit), || apply_one(&e.id, &p, &cur, b, &ctx.at(effects, e), limit)),
+            (None, _) => apply_one(&e.id, &p, &cur, b, &ctx.at(effects, e), limit),
+        };
+        if let Some(next) = next {
             if let Some(c) = carry.as_deref_mut() {
                 c.push(Carry::of(&e.id, &p, b, cur.bounds(), next.bounds(), ctx.seed));
             }
@@ -421,7 +530,7 @@ pub(crate) fn apply_geometry_carrying_within(
             c.skip(i);
         }
     }
-    cur
+    Some(cur)
 }
 
 /// Convenience wrapper on kurbo paths.
@@ -463,7 +572,7 @@ fn apply_unchecked(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomCont
     use util::{join, num};
     if let Some(plugin) = vectorcraft_plugins::effect::plugin_id(id) {
         crate::params::check_returned_effects();
-        let paints = vectorcraft_plugins::effect::Paints { appearance: ctx.appearance, item: ctx.item, at: ctx.stage };
+        let paints = Paints { at: ctx.stage, ..ctx.paints() };
         return vectorcraft_plugins::effect::apply(plugin, p, path, b, ctx.rule, paints, ctx.doc).unwrap_or_else(|| path.clone());
     }
     match id {
@@ -481,7 +590,7 @@ fn apply_unchecked(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomCont
             }
             #[cfg(test)]
             OFFSET_SUBPATHS.with(|n| n.set(n.get() + path.subpaths.len()));
-            vectorcraft_pathops::offset_path(path, off, join(p, "joins"), num(p, "miterLimit", 4.0).clamp(1.0, 500.0))
+            craft_pathops::offset_path(path, off, join(p, "joins"), num(p, "miterLimit", 4.0).clamp(1.0, 500.0))
         }
         // Outline Object returns the geometry unchanged. Type reaches every geometry effect as its
         // glyph outlines (`reshape::reshape`), so type that carries it is drawn as those outlines.

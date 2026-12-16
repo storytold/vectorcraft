@@ -1,6 +1,7 @@
 //! Perspective Grid definition, presets and view options (`perspective.grid.get` / `define`,
 //! `perspective.presets.*`, View → Perspective Grid toggles, the grid widgets).
 
+use craft_geom::Shape as _;
 use serde_json::{Value, json};
 use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Rgb};
 
@@ -270,14 +271,14 @@ fn presets_import_refuses_replace_given_as_text() {
         refuses_non_boolean(&mut s, "perspective.presets.import", &json!({"data": text, "replace": v}), "replace");
         assert_eq!(s.prefs.perspective_presets, before, "{v}");
     }
-    assert_eq!(run(&mut s, "perspective.presets.import", json!({"data": text, "replace": null}))["imported"], json!(["Street 2"]));
+    assert_eq!(run(&mut s, "perspective.presets.import", json!({"data": text}))["imported"], json!(["Street 2"]));
     assert_eq!(run(&mut s, "perspective.presets.import", json!({"data": text, "replace": true}))["imported"], json!(["Street"]));
     assert_eq!(s.prefs.perspective_presets.len(), 2);
 }
 
 // ---------- M8.10: view options ----------
 
-use vectorcraft_geom::Point;
+use craft_geom::Point;
 use vectorcraft_tools::distort::perspective::Plane;
 use vectorcraft_tools::{Overlay, PointerEvent, PointerKind};
 
@@ -496,18 +497,277 @@ fn snap_to_grid_lands_drawn_and_moved_art_on_gridlines() {
         let n = s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().clone();
         n.anchors().map(|(_, _, an)| g.to_plane(Plane::Left, an.p).unwrap()).collect()
     };
-    assert!(corners(&s).iter().all(|q| on_line(q.x) && on_line(q.y)), "{:?}", corners(&s));
+    let drawn = corners(&s);
+    assert!(drawn.len() == 4 && drawn.iter().all(|q| on_line(q.x) && on_line(q.y)), "{drawn:?}");
     // Moved a cell and a bit: it lands a whole cell over.
     let from = g.to_page(Plane::Left, Point::new(3.0 * g.cell, 2.0 * g.cell)).unwrap();
     let to = g.to_page(Plane::Left, Point::new(4.0 * g.cell + 2.0, 2.0 * g.cell)).unwrap();
     run(&mut s, "perspective.move", json!({"ids": [id.0], "from": [from.x, from.y], "to": [to.x, to.y]}));
-    assert!(corners(&s).iter().all(|q| on_line(q.x) && on_line(q.y)), "{:?}", corners(&s));
+    let moved = corners(&s);
+    assert!(moved.len() == 4 && moved.iter().all(|q| on_line(q.x) && on_line(q.y)), "{moved:?}");
     // Without snapping it moves exactly.
     let before = corners(&s);
     run(&mut s, "perspective.move", json!({"ids": [id.0], "from": [from.x, from.y], "to": [to.x, to.y], "snap": false}));
     for (p, q) in before.iter().zip(corners(&s)) {
         assert!((q.x - p.x - (g.cell + 2.0)).abs() < 1e-6 && (q.y - p.y).abs() < 1e-6);
     }
+}
+
+/// `select: false` on the drawn shape changes only the selection: a shape whose projection
+/// reaches past the canvas is refused either way, and the documents stay alike.
+#[test]
+fn drawing_in_perspective_checks_the_projected_shape_even_when_it_stays_unselected() {
+    let objects = |s: &Session| s.doc().unwrap().doc.layers.iter().map(|l| l.children().map_or(0, |c| c.len())).sum::<usize>();
+    let start = || {
+        let mut s = session();
+        run(&mut s, "perspective.grid.preset", json!({"kind": 3}));
+        run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}));
+        s
+    };
+    let (mut selected, mut unselected) = (start(), start());
+    let prior = unselected.doc().unwrap().selection.objects.clone();
+    let g = grid(&selected);
+    let at = [0.5 * (g.vp_left + g.vp_right), g.horizon + 100.0];
+    // Toward the far side of the left plane a wide enough rectangle's corner runs off the canvas.
+    let draw = |s: &mut Session, width: f64, select: bool| {
+        let rect = json!({"x": at[0], "y": at[1], "width": width, "height": 10, "select": select});
+        s.execute("perspective.draw", &json!({"command": "shape.rectangle", "params": rect, "plane": "left", "at": at, "snap": false}))
+    };
+    let out_of_range = |e: &EngineError| e.to_string().contains("coordinates out of range");
+    let mut refused = 0;
+    for i in 0..5000 {
+        let width = 615.0 + 0.002 * f64::from(i);
+        match (draw(&mut selected, width, true), draw(&mut unselected, width, false)) {
+            (Ok(_), Ok(_)) => {
+                assert_eq!(unselected.doc().unwrap().selection.objects, prior, "{width}: the drawn shape stays unselected");
+                run(&mut selected, "edit.undo", json!({}));
+                run(&mut unselected, "edit.undo", json!({}));
+            }
+            (Err(a), Err(b)) => {
+                assert_eq!(out_of_range(&a), out_of_range(&b), "{width}: {a} / {b}");
+                refused += usize::from(out_of_range(&a));
+            }
+            (a, b) => panic!("{width}: selected {a:?}, unselected {b:?}"),
+        }
+        assert_eq!((objects(&selected), undo_len(&selected)), (objects(&unselected), undo_len(&unselected)), "{width}");
+        assert_eq!(unselected.doc().unwrap().selection.objects, prior, "{width}");
+    }
+    assert!(refused > 0, "some widths reach past the canvas");
+}
+
+/// A drawing in perspective that is refused leaves the document, its selection and its undo and
+/// redo steps as they were, whether or not the shape would be selected; one that is kept is one
+/// undo step.
+#[test]
+fn a_refused_drawing_in_perspective_leaves_the_document_and_its_history_as_they_were() {
+    let start = || {
+        let mut s = session();
+        run(&mut s, "perspective.grid.preset", json!({"kind": 3}));
+        s
+    };
+    let mut s = start();
+    let g = grid(&s);
+    let at = [0.5 * (g.vp_left + g.vp_right), g.horizon + 100.0];
+    let draw = |s: &mut Session, width: f64, select: bool| {
+        let rect = json!({"x": at[0], "y": at[1], "width": width, "height": 10, "select": select});
+        s.execute("perspective.draw", &json!({"command": "shape.rectangle", "params": rect, "plane": "left", "at": at, "snap": false}))
+    };
+    let out_of_range = |e: &EngineError| e.to_string().contains("coordinates out of range");
+    // Toward the far side of the left plane a wide enough rectangle's corner runs off the canvas.
+    let mut probe = start();
+    let width = (0..5000)
+        .map(|i| 615.0 + 0.002 * f64::from(i))
+        .find(|&w| match draw(&mut probe, w, true) {
+            Ok(_) => {
+                run(&mut probe, "edit.undo", json!({}));
+                false
+            }
+            Err(e) => out_of_range(&e),
+        })
+        .expect("some width reaches past the canvas");
+
+    run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}));
+    run(&mut s, "shape.rectangle", json!({"x": 40, "y": 10, "width": 20, "height": 20}));
+    run(&mut s, "edit.undo", json!({}));
+    let state = |s: &Session| {
+        let st = s.doc().unwrap();
+        ((*st.doc).clone(), st.selection.objects.clone(), st.history.step(), st.history.undo.len(), st.history.redo.len())
+    };
+    let before = state(&s);
+    assert_eq!(before.4, 1, "a step to redo");
+    // Refused before it changes anything, it leaves the revision too: nothing needs redrawing.
+    let revision = s.doc().unwrap().revision;
+    assert!(s.execute("perspective.draw", &json!({})).is_err());
+    assert!(state(&s) == before && s.doc().unwrap().revision == revision, "a bad param changes nothing");
+    for select in [true, false] {
+        let error = draw(&mut s, width, select).unwrap_err();
+        assert!(out_of_range(&error), "{select}: {error}");
+        assert!(state(&s) == before, "{select}: the refused drawing left nothing behind");
+    }
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc().unwrap().doc.layers.iter().map(|l| l.children().map_or(0, |c| c.len())).sum::<usize>(), 2, "the step kept to redo");
+
+    let kept = state(&s);
+    draw(&mut s, 100.0, false).unwrap();
+    assert_eq!(undo_len(&s), kept.3 + 1, "one step");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc().unwrap().doc.as_ref() == &kept.0, "one undo takes the drawing back");
+}
+
+/// A failed projection rolls back the shape and keeps deferred typing as its own edit.
+#[test]
+fn a_refused_drawing_in_perspective_keeps_deferred_typing() {
+    let mut s = session();
+    run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+    let g = grid(&s);
+    // The flat rectangle's left edge lies on the left plane's vanishing line.
+    let rect = json!({"x": g.vp_left, "y": g.horizon + 100.0, "width": 20, "height": 10});
+    let id = NodeId(run(&mut s, "text.create", json!({"x": 100, "y": 100, "text": "Original", "size": 20}))["id"].as_u64().unwrap());
+    let text = |s: &Session| match &s.doc().unwrap().doc.node(id).unwrap().kind {
+        NodeKind::Text(t) => t.plain_text(),
+        _ => panic!("the object should be text"),
+    };
+    let view = ViewInfo::default();
+    s.prefs.real_time_drawing = false;
+    s.select_tool("type", view).unwrap();
+    s.set_tool_option("textSelection", &json!({"id": id.0, "start": 0, "end": "Original".len()}));
+    s.tool_text("Pending", view).unwrap();
+    assert!(s.unapplied_interaction_preview().is_some());
+    assert_eq!(text(&s), "Original");
+    let steps = undo_len(&s);
+
+    let params = json!({"command": "shape.rectangle", "params": rect, "plane": "left", "snap": false});
+    let error = s.execute("perspective.draw", &params).unwrap_err();
+    assert!(error.to_string().contains("beyond the plane's horizon"), "{error}");
+    assert!(!s.in_interaction());
+    assert_eq!(text(&s), "Pending");
+    assert_eq!(s.doc().unwrap().doc.layers[0].children().unwrap().len(), 1);
+    assert_eq!(undo_len(&s), steps + 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(text(&s), "Original");
+}
+
+#[test]
+fn a_perspective_arc_records_easing_only_on_the_drawing() {
+    let mut s = session();
+    run(&mut s, "perspective.grid.preset", json!({"kind": 3}));
+    let g = grid(&s);
+    let at = [0.5 * (g.vp_left + g.vp_right), g.horizon + 100.0];
+    let id = run(&mut s, "text.create", json!({"x": 100, "y": 100, "text": "Original"}))["id"].clone();
+    let view = ViewInfo::default();
+    s.prefs.real_time_drawing = false;
+    s.prefs.ease_arc_ends = true;
+    s.select_tool("type", view).unwrap();
+    s.set_tool_option("textSelection", &json!({"id": id, "start": 0, "end": "Original".len()}));
+    s.tool_text("Pending", view).unwrap();
+    let start = s.journal.len();
+
+    let arc = json!({"x1": 0, "y1": 0, "x2": 20, "y2": 10, "slope": 50});
+    run(&mut s, "perspective.draw", json!({"command": "shape.arc", "params": arc, "plane": "left", "at": at, "snap": false}));
+
+    let steps = s.journal_for_action(start);
+    assert_eq!(steps[0].0, "text.editRange");
+    assert!(steps[0].1.get("easeEnds").is_none(), "{steps:?}");
+    assert_eq!(steps[1].0, "perspective.draw");
+    assert_eq!(steps[1].1["params"]["easeEnds"], true);
+}
+
+#[test]
+fn a_refused_edit_preflight_preserves_the_outer_journal_notes() {
+    let mut s = session();
+    s.note_depth = s.depth;
+    s.note_journal("outer", json!(true));
+    let error = s.check_before_edit(|s| {
+        s.note_journal("outer", json!(false));
+        s.note_journal("preflight", json!(true));
+        Err(crate::EngineError::Other("refused before editing".into()))
+    });
+    assert!(error.is_err());
+    assert_eq!(s.journal_note, serde_json::from_value(json!({"outer": true})).unwrap());
+}
+
+/// A malformed drawing request is refused before it commits deferred typing.
+#[test]
+fn a_malformed_drawing_request_leaves_deferred_typing_pending() {
+    let mut s = session();
+    run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+    let id = NodeId(run(&mut s, "text.create", json!({"x": 100, "y": 100, "text": "Original", "size": 20}))["id"].as_u64().unwrap());
+    let view = ViewInfo::default();
+    s.prefs.real_time_drawing = false;
+    s.select_tool("type", view).unwrap();
+    s.set_tool_option("textSelection", &json!({"id": id.0, "start": 0, "end": "Original".len()}));
+    s.tool_text("Pending", view).unwrap();
+    let steps = undo_len(&s);
+
+    let params = json!({"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 20, "height": 10}, "plane": "sideways"});
+    assert!(s.execute("perspective.draw", &params).is_err());
+    assert!(s.execute("perspective.draw", &json!({"command": "text.create", "plane": "left"})).is_err());
+    for (command, shape) in [
+        ("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 10, "select": "no"})),
+        ("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 10, "sides": 3})),
+        ("shape.rectangle", json!({"x": 0, "y": 0, "width": 20})),
+        ("shape.rectangle", json!({"x": 0, "y": 0, "width": "wide", "height": 10})),
+        ("shape.ellipse", json!({"x": 0, "y": 0, "width": 20, "height": 10, "anchors": 1})),
+    ] {
+        let params = json!({"command": command, "params": shape, "plane": "left"});
+        assert!(s.execute("perspective.draw", &params).is_err(), "{params}");
+        assert!(s.unapplied_interaction_preview().is_some(), "{params}: the typing is still pending");
+    }
+
+    assert_eq!(undo_len(&s), steps);
+}
+
+/// A script's savepoint can roll back a successful draw and restore all pending redo steps.
+#[test]
+fn a_perspective_drawing_keeps_redo_for_the_enclosing_script_savepoint() {
+    let mut s = session();
+    run(&mut s, "perspective.grid.preset", json!({"kind": 3}));
+    let g = grid(&s);
+    let at = [0.5 * (g.vp_left + g.vp_right), g.horizon + 100.0];
+    let ids = [10, 40].map(|x| NodeId(run(&mut s, "shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20}))["id"].as_u64().unwrap()));
+    for _ in 0..ids.len() {
+        run(&mut s, "edit.undo", json!({}));
+    }
+    assert_eq!(s.doc().unwrap().history.redo.len(), ids.len());
+    let save = crate::script::Savepoint::take(&mut s, "perspective.draw");
+    let rect = json!({"x": at[0], "y": at[1], "width": 100, "height": 10});
+    let params = json!({"command": "shape.rectangle", "params": rect, "plane": "left", "at": at, "snap": false});
+    let drawn = NodeId(run(&mut s, "perspective.draw", params)["id"].as_u64().unwrap());
+    assert!(s.doc().unwrap().doc.node(drawn).is_some());
+
+    // Reject the result after the draw, as the script does when it exceeds its growth budget.
+    assert!(save.restore(&mut s));
+    assert!(s.doc().unwrap().doc.node(drawn).is_none());
+    for id in ids {
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.doc().unwrap().selection.objects, [id]);
+    }
+}
+
+/// Inside a script's savepoint, a refused projection leaves the undo and redo steps as they were
+/// and the savepoint still holds the history.
+#[test]
+fn a_refused_drawing_inside_a_script_savepoint_leaves_its_history_as_it_was() {
+    let mut s = session();
+    run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+    let g = grid(&s);
+    run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}));
+    run(&mut s, "shape.rectangle", json!({"x": 40, "y": 10, "width": 20, "height": 20}));
+    run(&mut s, "edit.undo", json!({}));
+    let (undo, redo) = (undo_len(&s), s.doc().unwrap().history.redo.len());
+    assert_eq!(redo, 1);
+    let save = crate::script::Savepoint::take(&mut s, "perspective.draw");
+    // The flat rectangle's left edge lies on the left plane's vanishing line.
+    let rect = json!({"x": g.vp_left, "y": g.horizon + 100.0, "width": 20, "height": 10});
+    let params = json!({"command": "shape.rectangle", "params": rect, "plane": "left", "snap": false});
+    let error = s.execute("perspective.draw", &params).unwrap_err();
+    assert!(error.to_string().contains("beyond the plane's horizon"), "{error}");
+
+    let history = &s.doc().unwrap().history;
+    assert_eq!((history.undo.len(), history.redo.len()), (undo, redo));
+    assert!(history.held, "the savepoint keeps its hold");
+    save.keep(&mut s);
+    assert!(!s.doc().unwrap().history.held);
 }
 
 #[test]
@@ -555,8 +815,8 @@ use vectorcraft_tools::{Mods, ScreenFrame, ToolKey};
 fn screen() -> ScreenFrame {
     ScreenFrame {
         origin: Point::new(100.0, 50.0),
-        right: vectorcraft_geom::Vec2::new(0.5, 0.0),
-        down: vectorcraft_geom::Vec2::new(0.0, 0.5),
+        right: craft_geom::Vec2::new(0.5, 0.0),
+        down: craft_geom::Vec2::new(0.0, 0.5),
         size: (1000.0, 700.0),
     }
 }
@@ -622,6 +882,44 @@ fn the_plane_widget_stays_on_screen_and_takes_clicks_with_any_tool() {
 }
 
 #[test]
+fn direct_selection_leaves_a_mesh_point_under_the_plane_widget_unmarked() {
+    let mut s = session();
+    run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+    let view = windowed();
+    let panned = ViewInfo { screen: Some(ScreenFrame { origin: Point::new(0.0, 50.0), ..screen() }), ..view };
+    let p = face(&s, view, WidgetCorner::TopLeft, Plane::Right);
+    let rect = run(&mut s, "shape.rectangle", json!({"x": p.x, "y": p.y, "width": 100, "height": 80}));
+    run(&mut s, "object.mesh.create", json!({"ids": [rect["id"]], "rows": 1, "cols": 1}));
+    s.select_tool("directSelection", view).unwrap();
+    let marked = |s: &mut Session, view| {
+        s.overlays(view).iter().any(|o| {
+            let Overlay::Path { path, .. } = o else { return false };
+            // The widget's face outline shares this center, so look for the curved ring.
+            near(path.bounding_box().center().distance(p), 0.0) && path.elements().iter().any(|el| matches!(el, craft_geom::PathEl::CurveTo(..)))
+        })
+    };
+
+    s.pointer(&PointerEvent::new(PointerKind::Move, p.x, p.y), view).unwrap();
+    assert!(!marked(&mut s, view), "the visible widget takes priority over the mesh point");
+    assert!(!marked(&mut s, panned), "panning under the resting pointer keeps the point unmarked");
+    run(&mut s, "perspective.widget.options", json!({"show": false}));
+    assert!(marked(&mut s, view), "hiding the widget lets the resting pointer mark the mesh point");
+    assert!(!marked(&mut s, panned), "panning clears a visible mark");
+    s.pointer(&PointerEvent::new(PointerKind::Move, p.x, p.y), panned).unwrap();
+    assert!(marked(&mut s, panned), "a move over the point in the panned view marks it again");
+    s.pointer(&PointerEvent::new(PointerKind::Move, p.x, p.y), view).unwrap();
+    run(&mut s, "perspective.widget.options", json!({"show": true}));
+    assert!(!marked(&mut s, view), "showing the widget hides the mark under the resting pointer");
+    run(&mut s, "perspective.grid.show", json!({"visible": false}));
+    assert!(marked(&mut s, view), "hiding the grid also hides the widget and lets the point be marked");
+    run(&mut s, "perspective.grid.show", json!({"visible": true}));
+    assert!(!marked(&mut s, view), "showing the grid brings back the widget and hides the mark");
+
+    click(&mut s, p, view);
+    assert_eq!(grid(&s).plane, Plane::Right);
+}
+
+#[test]
 fn digit_keys_pick_the_plane_while_the_grid_shows() {
     let mut s = session();
     let view = ViewInfo::default();
@@ -644,7 +942,7 @@ fn ground_level_points_move_the_whole_grid() {
     // The left ground-level point sits 24 px from the origin along the left wall's ground line.
     let towards = g.to_page(Plane::Left, Point::new(g.cell, 0.0)).unwrap();
     let gl = o + (towards - o).normalize() * 24.0;
-    drag(&mut s, "perspectiveGrid", gl, gl + vectorcraft_geom::Vec2::new(30.0, -20.0));
+    drag(&mut s, "perspectiveGrid", gl, gl + craft_geom::Vec2::new(30.0, -20.0));
     let n = grid(&s);
     let moved = [n.origin[0] - o.x, n.origin[1] - o.y, n.horizon - g.horizon, n.vp_left - g.vp_left, n.vp_right - g.vp_right];
     for (got, want) in moved.into_iter().zip([30.0, -20.0, -20.0, 30.0, 30.0]) {
@@ -653,7 +951,7 @@ fn ground_level_points_move_the_whole_grid() {
     assert_eq!((n.cell, n.viewing_angle()), (g.cell, g.viewing_angle()), "the same grid, elsewhere");
     // Shift keeps it on one axis.
     s.execute("edit.undo", &json!({})).unwrap();
-    gesture_mods(&mut s, gl, gl + vectorcraft_geom::Vec2::new(30.0, -8.0), Mods { shift: true, ..Default::default() });
+    gesture_mods(&mut s, gl, gl + craft_geom::Vec2::new(30.0, -8.0), Mods { shift: true, ..Default::default() });
     let n = grid(&s);
     assert!(near(n.origin[0], o.x + 30.0) && n.origin[1] == o.y && n.horizon == g.horizon);
 }

@@ -67,14 +67,21 @@ fi
 
 echo "==> VectorCraft $VERSION for Linux $ARCH ($FORMATS, channel=${VECTORCRAFT_BUILD_CHANNEL:-stable})"
 
+# Nightly builds use Cargo.toml's nightly profile; stable releases keep the release profile.
+CARGO_PROFILE=release
+if [[ "$IS_NIGHTLY" = 1 ]]; then
+  CARGO_PROFILE=nightly
+  # Nightly programs compile their fonts in and have no font folder.
+  export VECTORCRAFT_EMBED_FONTS=1
+fi
 if [[ "$SKIP_BUILD" = 0 ]]; then
   if [[ -n "${CROSS_TARGET:-}" ]]; then
-    (cd "$ROOT" && cargo build --release --locked -p vectorcraft -p vectorcraft-cli --target "$CROSS_TARGET")
+    (cd "$ROOT" && cargo build --profile "$CARGO_PROFILE" --locked -p vectorcraft -p vectorcraft-cli --target "$CROSS_TARGET")
   else
-    (cd "$ROOT" && cargo build --release --locked -p vectorcraft -p vectorcraft-cli)
+    (cd "$ROOT" && cargo build --profile "$CARGO_PROFILE" --locked -p vectorcraft -p vectorcraft-cli)
   fi
 fi
-BIN="$CARGO_TARGET_DIR/${CROSS_TARGET:+$CROSS_TARGET/}release"
+BIN="$CARGO_TARGET_DIR/${CROSS_TARGET:+$CROSS_TARGET/}$CARGO_PROFILE"
 WORK="$CARGO_TARGET_DIR/linux-package"
 STAGE="$WORK/root"
 rm -rf "$WORK"
@@ -104,6 +111,10 @@ mkdir -p "$STAGE/usr/share/icons"
 cp -R "$ROOT/assets/app-icon/hicolor" "$STAGE/usr/share/icons/"
 mkdir -p "$STAGE/usr/share/doc/vectorcraft"
 copy_docs "$STAGE/usr/share/doc/vectorcraft"
+if [[ "$IS_NIGHTLY" != 1 ]]; then
+  # The fonts the programs read from ../share/vectorcraft/fonts beside usr/bin.
+  write_font_folder "$STAGE/usr/share/vectorcraft/fonts" "$STAGE/usr/bin/vectorcraft" "$STAGE/usr/bin/vectorcraft-cli"
+fi
 
 if command -v desktop-file-validate >/dev/null; then
   desktop-file-validate "$STAGE/usr/share/applications/$APP_ID.desktop"

@@ -161,6 +161,69 @@ fn restored_recovery_copies_keep_the_original_pdf_preference() {
 }
 
 #[test]
+fn recovered_standard_svg_save_as_keeps_physical_size() {
+    let dir = crate::tests_links::Folder::new("recovered-standard-svg-sizing");
+    let source = dir.file("source.svg");
+    std::fs::write(&source, r#"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="48"><rect width="96" height="48"/></svg>"#).unwrap();
+    let store = Arc::new(MemoryStore::default());
+    let mut s = relaunch(&store);
+    let opened = s.execute("document.open", &json!({"path": source, "svgSizing": "standard"})).unwrap();
+    assert_eq!(opened["restored"], false, "{opened}");
+    assert_eq!(s.doc().unwrap().doc.artboards[0].rect.width(), 72.0);
+    s.execute("shape.ellipse", &json!({"x": 1, "y": 1, "width": 5, "height": 5})).unwrap();
+    let copied = s.execute("file.recovery.save", &json!({})).unwrap();
+    assert_eq!(copied["saved"].as_array().unwrap().len(), 1, "{copied}");
+    drop(s);
+
+    let mut s = relaunch(&store);
+    assert_eq!(restored(s.execute("file.recovery.restore", &json!({})).unwrap()), 1);
+    let path = dir.file("recovered.svg");
+    s.execute("file.saveAs", &json!({"path": path, "svg": {"decimals": 2}})).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let root = text.split_once("<svg ").unwrap().1.split_once('>').unwrap().0;
+    assert!(root.contains("width=\"72pt\""), "{root}");
+    let mut reopened = Session::new();
+    let opened = reopened.execute("document.open", &json!({"path": path, "svgSizing": "standard"})).unwrap();
+    assert_eq!(opened["restored"], false, "reopen reads the SVG output: {opened}");
+    assert_eq!(reopened.doc().unwrap().doc.artboards[0].rect.width(), 72.0);
+}
+
+#[test]
+fn recovered_restored_svg_preserve_editing_keeps_external_size() {
+    for physical in [false, true] {
+        let dir = crate::tests_links::Folder::new("recovered-restored-svg-sizing");
+        let input = dir.file("source.svg");
+        let mut source = Session::new();
+        source.execute("file.new", &json!({"width": 96, "height": 48})).unwrap();
+        source.execute("document.setUnits", &json!({"units": "pixels"})).unwrap();
+        source
+            .execute("document.save", &json!({"path": input, "svg": {"preserveEditing": true, "units": if physical { "pt" } else { "px" }}}))
+            .unwrap();
+        let store = Arc::new(MemoryStore::default());
+        let mut s = relaunch(&store);
+        let opened = s.execute("document.open", &json!({"path": input, "svgSizing": "standard"})).unwrap();
+        assert_eq!(opened["restored"], true);
+        let rect = s.doc().unwrap().doc.artboards[0].rect;
+        s.execute("shape.ellipse", &json!({"x": 1, "y": 1, "width": 5, "height": 5})).unwrap();
+        s.execute("file.recovery.save", &json!({})).unwrap();
+        drop(s);
+        let mut s = relaunch(&store);
+        assert_eq!(restored(s.execute("file.recovery.restore", &json!({})).unwrap()), 1);
+        let output = dir.file("recovered.svg");
+        s.execute("file.saveAs", &json!({"path": output, "svg": {"preserveEditing": true}, "useRememberedOptions": false})).unwrap();
+        let text = std::fs::read_to_string(&output).unwrap();
+        let (external, _, _) = vectorcraft_svg::import_finding_with_sizing(
+            &text,
+            &Default::default(),
+            &Default::default(),
+            if physical { vectorcraft_svg::ImportSizing::Standard } else { vectorcraft_svg::ImportSizing::Legacy },
+        )
+        .unwrap();
+        assert_eq!(external.artboards[0].rect, rect, "{text}");
+    }
+}
+
+#[test]
 fn recovered_unsaved_documents_keep_inheriting_the_current_pdf_preference() {
     let dir = crate::tests_links::Folder::new("recovered-inherited-pdf-choice");
     let (mut s, store) = session();
@@ -260,6 +323,93 @@ fn a_crash_leaves_copies_that_restore_modified_and_titled() {
     assert!(s.execute("file.recovery.restore", &json!({"file": format!("{mine}/Poster-1")})).is_err(), "an open document's copy");
 }
 
+#[test]
+fn canceled_restore_leaves_the_copy_available_for_retry() {
+    use vectorcraft_doc::cancel::{CancelToken, scope};
+
+    let (mut s, store) = session();
+    let saved = s.execute("file.recovery.save", &json!({})).unwrap();
+    let file = saved["saved"][0]["file"].as_str().unwrap();
+    drop(s);
+
+    let mut s = relaunch(&store);
+    let token = CancelToken::new();
+    token.cancel();
+    for params in [json!({"file": file}), json!({})] {
+        let result = scope(&token, None, || s.execute("file.recovery.restore", &params));
+        assert!(matches!(result, Err(EngineError::Cancelled)));
+        assert!(s.documents().is_empty());
+        let listed = s.execute("file.recovery.list", &json!({})).unwrap();
+        assert_eq!(listed["copies"][0]["file"], file);
+    }
+
+    assert_eq!(restored(s.execute("file.recovery.restore", &json!({})).unwrap()), 1);
+    assert_eq!(s.documents().len(), 1);
+}
+
+#[test]
+fn canceled_restore_returns_the_copy_already_opened() {
+    use vectorcraft_doc::cancel::{CancelToken, scope};
+
+    struct CancelOnRead {
+        inner: Arc<MemoryStore>,
+        entry: String,
+        token: CancelToken,
+    }
+
+    impl RecoveryStore for CancelOnRead {
+        fn list(&self) -> std::result::Result<Vec<String>, String> {
+            self.inner.list()
+        }
+        fn read(&self, name: &str) -> std::result::Result<Vec<u8>, String> {
+            if name == self.entry {
+                self.token.cancel();
+            }
+            self.inner.read(name)
+        }
+        fn write(&self, name: &str, bytes: &[u8]) -> std::result::Result<(), String> {
+            self.inner.write(name, bytes)
+        }
+        fn remove(&self, name: &str) -> std::result::Result<(), String> {
+            self.inner.remove(name)
+        }
+        fn location(&self) -> String {
+            self.inner.location()
+        }
+        fn lock(&self, area: &str) -> std::result::Result<cmd::recovery::Lock, String> {
+            self.inner.lock(area)
+        }
+    }
+
+    let (mut s, store) = session();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 20})).unwrap();
+    let saved = s.execute("file.recovery.save", &json!({})).unwrap();
+    let mut files: Vec<_> = saved["saved"].as_array().unwrap().iter().map(|row| row["file"].as_str().unwrap()).collect();
+    files.sort_unstable();
+    let second = files[1];
+    drop(s);
+
+    let token = CancelToken::new();
+    let mut s = Session::new();
+    s.recovery.set_store(Arc::new(CancelOnRead { inner: store, entry: format!("{second}.vectorcraft"), token: token.clone() }));
+    let result = scope(&token, None, || s.execute("file.recovery.restore", &json!({}))).unwrap();
+    assert!(token.is_cancelled());
+    assert_eq!(result["cancelled"], true);
+    assert_eq!(s.documents().len(), 1);
+    assert_eq!(result["restored"].as_array().unwrap().len(), 1);
+    assert_eq!(result["restored"][0]["file"], s.doc().unwrap().recovery.as_ref().unwrap().file.as_str());
+    assert_eq!(result["failed"], json!([]));
+
+    let listed = s.execute("file.recovery.list", &json!({})).unwrap();
+    let pending = listed["copies"].as_array().unwrap().iter().find(|row| row["file"] == second).unwrap();
+    assert_eq!(pending["open"], false);
+    let result = s.execute("file.recovery.restore", &json!({"file": second})).unwrap();
+    assert!(result.get("cancelled").is_none());
+    assert_eq!(restored(result), 1);
+    assert_eq!(s.documents().len(), 2);
+}
+
 /// A threaded frame whose first paragraph continues from the frame before is restored without
 /// that paragraph's first-line indent.
 #[test]
@@ -301,6 +451,23 @@ fn a_restored_copy_still_refuses_to_replace_the_file_an_import_left_things_out_o
     let st = s.doc().unwrap();
     assert_eq!(st.imported_from.as_deref(), Some("/art/Poster.eps"));
     assert_eq!(st.import_losses, ["hidden layers have art this can't read"]);
+}
+
+/// A restored copy of a PDF opened with its text as outlines reverts to the PDF that way.
+#[test]
+fn a_restored_copy_keeps_the_text_choice_its_pdf_opened_with() {
+    let (mut s, store) = session();
+    s.doc_mut().unwrap().path = Some("/art/Flyer.pdf".into());
+    s.doc_mut().unwrap().format = "pdf";
+    s.doc_mut().unwrap().opened_text_as = vectorcraft_pdf::TextAs::Outlines;
+    s.doc_mut().unwrap().opened_from_pdf_content = true;
+    s.execute("file.recovery.save", &json!({})).unwrap();
+    drop(s);
+
+    let mut s = relaunch(&store);
+    s.execute("file.recovery.restore", &json!({})).unwrap();
+    let st = s.doc().unwrap();
+    assert_eq!((st.opened_text_as, st.opened_from_pdf_content), (vectorcraft_pdf::TextAs::Outlines, true));
 }
 
 #[test]
@@ -1352,8 +1519,8 @@ fn a_complex_documents_copy_left_behind_is_asked_for_once() {
     let layer = d.layers[0].id;
     for i in 0..cmd::recovery::COMPLEX_OBJECTS {
         let id = d.alloc_id();
-        let r = vectorcraft_geom::Rect::new((i % 200) as f64, (i / 200) as f64, (i % 200) as f64 + 1.0, (i / 200) as f64 + 1.0);
-        let n = vectorcraft_doc::Node::path(id, vectorcraft_geom::shapes::rectangle(r), vectorcraft_doc::Appearance::default_art());
+        let r = craft_geom::Rect::new((i % 200) as f64, (i / 200) as f64, (i % 200) as f64 + 1.0, (i / 200) as f64 + 1.0);
+        let n = vectorcraft_doc::Node::path(id, craft_geom::shapes::rectangle(r), vectorcraft_doc::Appearance::default_art());
         d.insert(Some(layer), i, n).unwrap();
     }
     a.add_document(d, None);
@@ -1398,6 +1565,64 @@ fn a_copy_finished_after_the_folder_changed_goes_from_its_own_folder() {
     assert!(new.join(format!("{mine}.vectorcraft")).is_file());
     drop(a);
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A pending save writes an older snapshot. Its completion must keep the newer recovery copy,
+/// including when the next save (such as Save in the close prompt) fails.
+#[test]
+fn overlapping_saves_keep_recovery_until_the_current_edits_are_written() {
+    use crate::cmd::fileio::{SaveMode, save_job, save_plan, save_with};
+
+    let dir = crate::tests_links::Folder::new("overlap-recovery");
+    for modified in [json!(null), json!(123)] {
+        let (mut s, store) = session();
+        let uid = s.doc().unwrap().uid;
+        let params = json!({"path": dir.file("overlap.vectorcraft"), "pdfCompatible": false, "modified": modified});
+        let plan = save_plan(&s, SaveMode::Save, &params).unwrap();
+        let earlier = save_job(&mut s, plan).unwrap();
+        let mut written = Vec::new();
+        earlier
+            .write(|_, bytes| {
+                written = bytes.to_vec();
+                Ok(())
+            })
+            .unwrap();
+        s.execute("shape.ellipse", &json!({"x": 100, "y": 10, "width": 20, "height": 20})).unwrap();
+        s.execute("file.recovery.save", &json!({})).unwrap();
+        let before = store.list().unwrap();
+        let nodes = s.doc().unwrap().doc.node_count();
+        assert!(nodes > vectorcraft_format::load(&written).unwrap().node_count());
+        // A clean tab in front must not make this document's unsaved edits count as saved.
+        s.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
+        earlier.complete(&mut s, uid);
+        assert!(s.documents()[0].is_dirty());
+        assert!(s.documents()[0].recovery.is_some());
+        assert_eq!(store.list().unwrap(), before, "the older save must leave the newer copy intact");
+
+        s.execute("document.activate", &json!({"index": 0})).unwrap();
+        let plan = save_plan(&s, SaveMode::Save, &params).unwrap();
+        let error = save_with(&mut s, plan, |_, _| Err(EngineError::Other("disk full".into()))).unwrap_err();
+        assert_eq!(error.to_string(), "disk full");
+        assert!(s.doc().unwrap().is_dirty());
+        assert_eq!(store.list().unwrap(), before, "a failed later save must keep the copy too");
+        drop(s);
+
+        let mut recovered = relaunch(&store);
+        assert_eq!(restored(recovered.execute("file.recovery.restore", &json!({})).unwrap()), 1);
+        assert_eq!(recovered.doc().unwrap().doc.node_count(), nodes, "recovery includes the edits after the earlier snapshot");
+        let plan = save_plan(&recovered, SaveMode::Save, &params).unwrap();
+        let current = save_job(&mut recovered, plan).unwrap();
+        current.write(|_, _| Ok(())).unwrap();
+        let uid = recovered.doc().unwrap().uid;
+        // An unsaved tab in front must not prevent cleanup of the document that was saved.
+        recovered.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
+        recovered.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        current.complete(&mut recovered, uid);
+        assert!(!recovered.documents()[0].is_dirty());
+        assert!(recovered.documents()[0].recovery.is_none());
+        assert!(recovered.doc().unwrap().is_dirty());
+        assert!(copies(store.as_ref()).is_empty(), "writing the current edits removes the copy");
+    }
 }
 
 #[test]
@@ -1457,8 +1682,8 @@ fn complex_documents_are_skipped_when_the_preference_says() {
     let layer = d.layers[0].id;
     for i in 0..cmd::recovery::COMPLEX_OBJECTS {
         let id = d.alloc_id();
-        let r = vectorcraft_geom::Rect::new((i % 200) as f64, (i / 200) as f64, (i % 200) as f64 + 1.0, (i / 200) as f64 + 1.0);
-        let n = vectorcraft_doc::Node::path(id, vectorcraft_geom::shapes::rectangle(r), vectorcraft_doc::Appearance::default_art());
+        let r = craft_geom::Rect::new((i % 200) as f64, (i / 200) as f64, (i % 200) as f64 + 1.0, (i / 200) as f64 + 1.0);
+        let n = vectorcraft_doc::Node::path(id, craft_geom::shapes::rectangle(r), vectorcraft_doc::Appearance::default_art());
         d.insert(Some(layer), i, n).unwrap();
     }
     s.add_document(d, None);
@@ -1654,7 +1879,7 @@ fn recovery_brush_links_keep_proxy_and_embedded_full_bytes() {
                     key: "k".into(),
                     width: 4,
                     height: 4,
-                    xf: vectorcraft_geom::Affine::IDENTITY,
+                    xf: craft_geom::Affine::IDENTITY,
                     link,
                     placement: Default::default(),
                     pixels: None,

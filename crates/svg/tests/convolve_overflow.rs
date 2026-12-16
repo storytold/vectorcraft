@@ -8,7 +8,16 @@
 // Integration tests: unwrapping and panicking on failure is fine here, unlike in shipped code (AGENTS.md › Robustness).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use vectorcraft_doc::NodeKind;
 use vectorcraft_svg::import;
+
+/// How many paths `svg` imports as: each file here holds one filtered rectangle.
+fn paths(svg: &str) -> usize {
+    let d = import(svg).unwrap_or_else(|e| panic!("{e}: {svg}"));
+    let mut n = 0;
+    d.walk(|node| n += usize::from(matches!(node.kind, NodeKind::Path { .. })));
+    n
+}
 
 /// An overflowing `order` with a `kernelMatrix` that parses (usvg `parser/filter.rs`).
 #[test]
@@ -44,7 +53,7 @@ fn convolve_matrix_large_but_fitting_order_still_imports() {
         let svg = format!(
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><filter id="f"><feConvolveMatrix order="{order}"/></filter><rect width="4" height="4" filter="url(#f)"/></svg>"#
         );
-        assert!(import(&svg).is_ok(), "order={order} fits the u32 multiply and must keep importing");
+        assert_eq!(paths(&svg), 1, "order={order} fits the u32 multiply and must keep importing");
     }
 }
 
@@ -56,7 +65,7 @@ fn convolve_matrix_nonpositive_or_unparseable_order_still_imports() {
         let svg = format!(
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><filter id="f"><feConvolveMatrix order="{order}" {kernel}/></filter><rect width="4" height="4" filter="url(#f)"/></svg>"#
         );
-        assert!(import(&svg).is_ok(), "order={order} is usvg's pass-through and must keep importing");
+        assert_eq!(paths(&svg), 1, "order={order} is usvg's pass-through and must keep importing");
     }
 }
 
@@ -65,18 +74,18 @@ fn convolve_matrix_nonpositive_or_unparseable_order_still_imports() {
 #[test]
 fn convolve_matrix_unparseable_or_mismatched_kernel_still_imports() {
     let mismatched = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><filter id="f"><feConvolveMatrix order="3" kernelMatrix="0 0 0 0 1 0 0 0"/></filter><rect width="4" height="4" filter="url(#f)"/></svg>"#;
-    assert!(import(mismatched).is_ok(), "a kernel of the wrong length is usvg's pass-through");
+    assert_eq!(paths(mismatched), 1, "a kernel of the wrong length is usvg's pass-through");
     let unparseable = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><filter id="f"><feConvolveMatrix order="3" kernelMatrix="1e999 0 0 0 0 0 0 0 0"/></filter><rect width="4" height="4" filter="url(#f)"/></svg>"#;
-    assert!(import(unparseable).is_ok(), "an unparseable kernel is usvg's pass-through");
+    assert_eq!(paths(unparseable), 1, "an unparseable kernel is usvg's pass-through");
 }
 
 /// Sane kernels keep importing: 3×3, 2×2, and a defaulted order.
 #[test]
 fn sane_convolve_matrices_still_import() {
     let three = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><filter id="f"><feConvolveMatrix order="3" kernelMatrix="0 0 0 0 1 0 0 0 0"/></filter><rect width="4" height="4" filter="url(#f)"/></svg>"#;
-    assert!(import(three).is_ok(), "an ordinary filter must still import");
+    assert_eq!(paths(three), 1, "an ordinary filter must still import");
     let two = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><filter id="f"><feConvolveMatrix order="2" kernelMatrix="0 1 1 0"/></filter><rect width="4" height="4" filter="url(#f)"/></svg>"#;
-    assert!(import(two).is_ok(), "a small kernel must still import");
+    assert_eq!(paths(two), 1, "a small kernel must still import");
     let defaulted = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><filter id="f"><feConvolveMatrix kernelMatrix="0 0 0 0 1 0 0 0 0"/></filter><rect width="4" height="4" filter="url(#f)"/></svg>"#;
-    assert!(import(defaulted).is_ok(), "a filter without order must still import");
+    assert_eq!(paths(defaulted), 1, "a filter without order must still import");
 }

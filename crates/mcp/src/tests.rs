@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 
 use crate::{Backend, Headless, PROTOCOL_VERSION, Remote, Server, tool_definitions};
 
+mod agents;
 mod batchdraw;
 mod concurrency;
 mod conventions;
@@ -46,6 +47,27 @@ fn call(s: &mut Server, id: u64, name: &str, args: Value) -> Value {
 
 fn text_of(result: &Value) -> String {
     result["content"].as_array().unwrap().iter().filter(|c| c["type"] == "text").map(|c| c["text"].as_str().unwrap().to_string()).collect()
+}
+
+#[test]
+fn font_folder_warnings_appear_once_as_they_arrive() {
+    let mut server = server();
+    let mut warnings = vec!["Folder ID differs".to_owned(), "First font file is missing".to_owned()];
+    let original = crate::ToolResult::text("Tool output");
+    let mut result = original.clone();
+    server.report_font_folder_warnings(&mut result, &warnings);
+    assert_eq!(result.content.len(), 2);
+    assert_eq!(result.content[0], original.content[0]);
+    assert_eq!(result.content[1], json!({"type": "text", "text": "Font folder:\nFolder ID differs\nFirst font file is missing"}));
+
+    let mut result = original.clone();
+    server.report_font_folder_warnings(&mut result, &warnings);
+    assert_eq!(result.content, original.content);
+
+    warnings.push("Second font file is missing".to_owned());
+    server.report_font_folder_warnings(&mut result, &warnings);
+    assert_eq!(result.content.len(), 2);
+    assert_eq!(result.content[1], json!({"type": "text", "text": "Font folder:\nSecond font file is missing"}));
 }
 
 /// A test's own folder under the temp dir, `vectorcraft-mcp-<tag>-<pid>`, made empty when created
@@ -228,10 +250,12 @@ fn initialize_negotiates_version() {
 #[test]
 fn tool_schemas_are_valid() {
     let tools = tool_definitions();
+    assert!(!tools.is_empty(), "no tools defined");
     let mut names = std::collections::HashSet::new();
     for t in &tools {
         let name = t["name"].as_str().expect("name");
-        assert!(!name.is_empty() && name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'), "{name}");
+        assert!(!name.is_empty(), "empty tool name");
+        assert!(name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'), "{name}");
         assert!(names.insert(name), "duplicate tool {name}");
         assert!(t["description"].as_str().is_some_and(|d| d.len() > 10), "{name} description");
         let schema = &t["inputSchema"];
@@ -279,10 +303,11 @@ fn tool_schemas_are_valid() {
         "transform",
         "create_graph",
         "text_wrap",
+        "agent_folders",
     ] {
         assert!(names.contains(want), "missing tool {want}");
     }
-    assert_eq!(tools.len(), 33, "parity docs and #6460 expect 33 MCP tools");
+    assert_eq!(tools.len(), 34, "parity docs and #6460 expect 34 MCP tools (agent_folders: #10621)");
 }
 
 /// Headless `command_list` must expose engine commands that a stale release CLI used to omit (#6460).
@@ -335,7 +360,7 @@ fn headless_command_list_includes_ui_commands() {
     }
     let r = call(&mut s, 40, "command_run", json!({"id": "view.fitArtboard", "params": {}}));
     assert_eq!(r["isError"], true, "{r}");
-    assert!(text_of(&r).contains("--connect"), "{r}");
+    assert!(text_of(&r).contains("needs the open VectorCraft window"), "{r}");
 }
 
 /// Desktop commands that the app refuses for every automated request are not offered through
@@ -896,7 +921,7 @@ fn errors_are_tool_results_not_crashes() {
         ("type_text", json!({"text": "hi"})),
         ("screenshot", json!({"window": true})),
         ("open_file", json!({"path": "/definitely/not/here.svg"})),
-        ("export", json!({"path": "/tmp/out.dwg"})),
+        ("export", json!({"path": "/tmp/out.pmd"})),
         ("redo", json!({})),
         ("press_key", json!({"key": "F13"})),
     ];
@@ -1102,7 +1127,7 @@ fn answer_dialog_needs_the_desktop_app() {
     let mut s = server();
     let r = call(&mut s, 1, "answer_dialog", json!({"action": "confirm"}));
     assert_eq!(r["isError"], true, "{r}");
-    assert!(text_of(&r).contains("needs the desktop app"), "{r}");
+    assert!(text_of(&r).contains("needs the open VectorCraft window"), "{r}");
 }
 
 /// How long a fake app waits for [`Remote`] to connect or to send, and how long a test waits for
@@ -1500,13 +1525,27 @@ fn signed_in_with(listener: &std::net::TcpListener, connect: crate::backend::Con
     })
 }
 
-/// Waits until the app's end of the remote's connection closed or wrote a line nobody asked for.
+/// Waits until the app's end of the remote's connection closed or wrote a line nobody asked for:
+/// another thread checks the connection until it is unusable and then reports it, and the test
+/// fails when no report comes within [`WAIT`].
 fn wait_until_unusable(remote: &Remote) {
-    let deadline = std::time::Instant::now() + WAIT;
-    while remote.is_usable() {
-        assert!(std::time::Instant::now() < deadline, "the connection stayed usable");
-        std::thread::yield_now();
-    }
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let give_up = AtomicBool::new(false);
+    let (unusable, seen) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !give_up.load(Ordering::Relaxed) {
+                if !remote.is_usable() {
+                    let _ = unusable.send(());
+                    return;
+                }
+                std::thread::yield_now();
+            }
+        });
+        let reported = seen.recv_timeout(WAIT);
+        give_up.store(true, Ordering::Relaxed);
+        reported.expect("the connection stayed usable");
+    });
 }
 
 #[test]
@@ -1955,10 +1994,11 @@ fn selection_preferences_apply_to_pointer_gestures() {
     assert_eq!(click(&mut s, 7, 250.0, json!({})), json!([front]), "the path does");
 }
 
-/// A Selection tool click inside a closed shape with no fill selects it (#9175), and with Object
-/// Selection by Path Only on it selects nothing.
+/// A Selection tool click inside a closed shape with no fill selects nothing by default; with
+/// Select Inside Unfilled Shapes on it selects the shape (#9175), unless Object Selection by Path
+/// Only is on too.
 #[test]
-fn a_click_inside_an_unfilled_shape_selects_it_unless_by_path_only() {
+fn a_click_inside_an_unfilled_shape_selects_it_only_with_the_preference() {
     let mut s = server();
     let r = call(
         &mut s,
@@ -1975,10 +2015,13 @@ fn a_click_inside_an_unfilled_shape_selects_it_unless_by_path_only() {
         assert_eq!(r["isError"], false, "{r}");
         serde_json::from_str::<Value>(&text_of(&r)).unwrap()["selection"].clone()
     };
-    assert_eq!(click(&mut s, 2), json!([id]));
-    let r = call(&mut s, 4, "run_command", json!({"command": "prefs.set", "params": {"key": "objectSelectionByPathOnly", "value": true}}));
+    assert_eq!(click(&mut s, 2), json!([]), "off by default");
+    let r = call(&mut s, 4, "run_command", json!({"command": "prefs.set", "params": {"key": "selectInsideUnfilledShapes", "value": true}}));
     assert_eq!(r["isError"], false, "{r}");
-    assert_eq!(click(&mut s, 5), json!([]), "path only");
+    assert_eq!(click(&mut s, 5), json!([id]));
+    let r = call(&mut s, 7, "run_command", json!({"command": "prefs.set", "params": {"key": "objectSelectionByPathOnly", "value": true}}));
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(click(&mut s, 8), json!([]), "path only");
 }
 
 #[test]
@@ -2286,6 +2329,33 @@ fn highlight_alternate_glyphs_pref_round_trips_for_agents() {
     let r = call(&mut s, 3, "run_command", json!({"command": "prefs.get", "params": {"key": "highlightAlternateGlyphs"}}));
     assert_eq!(r["isError"], false, "{r}");
     assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap(), json!(true));
+}
+
+/// After a Type click has finished, deletion keys still edit the text at the caret.
+#[test]
+fn headless_type_delete_keys_preserve_the_edited_object() {
+    for (key, from_end, expected) in [("Backspace", true, "HELL"), ("Delete", false, "ELLO")] {
+        let mut s = server();
+        let create = call(&mut s, 1, "run_command", json!({"command": "text.create", "params": {"x": 100, "y": 100, "text": "HELLO", "size": 48}}));
+        assert_eq!(create["isError"], false, "{create}");
+        let made: Value = serde_json::from_str(&text_of(&create)).unwrap();
+        let id = made["id"].as_u64().unwrap();
+        let bounds = &made["bounds"];
+        let left = bounds["x"].as_f64().unwrap();
+        let x = if from_end { left + bounds["width"].as_f64().unwrap() - 1.0 } else { left + 1.0 };
+        let point = json!([{"kind": "down", "x": x, "y": 80}, {"kind": "up", "x": x, "y": 80}]);
+        let press = call(&mut s, 2, "pointer_gesture", json!({"tool": "type", "events": point}));
+        assert_eq!(press["isError"], false, "{press}");
+        let active: Value = serde_json::from_str(&text_of(&press)).unwrap();
+        assert_eq!(active["selection"], json!([id]));
+        assert_eq!(active["tool"], "type");
+
+        let r = call(&mut s, 3, "press_key", json!({"key": key}));
+        assert_eq!(r["isError"], false, "{r}");
+        let text = call(&mut s, 4, "run_command", json!({"command": "text.getRange", "params": {"id": id}}));
+        assert_eq!(text["isError"], false, "{key} must preserve the edited text object: {text}");
+        assert_eq!(serde_json::from_str::<Value>(&text_of(&text)).unwrap()["text"], expected, "{key} edits the text");
+    }
 }
 
 /// Type preferences reach agents (#394): type the Type tool places starts with placeholder text,

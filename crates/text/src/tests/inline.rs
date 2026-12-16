@@ -1,10 +1,10 @@
 //! Inline graphics in text: a symbol's art laid out like a glyph.
 
 use crate::*;
+use craft_geom::PathData;
 use kurbo::{Affine, Shape};
 use vectorcraft_doc::text::INLINE_CHAR;
 use vectorcraft_doc::{CharStyle, InlineArt, Justify, TextKind, TextRun};
-use vectorcraft_geom::PathData;
 
 use crate::edit;
 

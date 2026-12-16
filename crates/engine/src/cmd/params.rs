@@ -43,7 +43,7 @@ use std::sync::OnceLock;
 use serde_json::Value;
 use vectorcraft_apischema::shown_key;
 
-use super::{bad, command_specs, find_command};
+use super::{bad, color_is_finite, command_specs, find_command};
 use crate::Result;
 
 /// What a params description says about the keys of the params object.
@@ -376,7 +376,10 @@ pub fn check_keys(id: &str, doc: &'static str, params: &Value) -> Result<()> {
         }
     };
     let Some(keys) = keys else { return Ok(()) };
-    match given.keys().find(|k| !keys.contains(&k.as_str())) {
+    match given.keys().find(|key| {
+        let key = key.as_str();
+        !(keys.contains(&key) || id == "select.segments" && key == super::select::RECORDED_SEGMENT_ENDPOINTS)
+    }) {
         Some(key) => Err(unknown(id, key, keys)),
         None => Ok(()),
     }
@@ -388,6 +391,7 @@ const EXCLUSIVE_KEYS: &[(&str, &str, &str)] = &[
     ("addon.pathtools.cornerSet", "items", "ids"),
     ("addon.pathtools.cornerRemove", "items", "ids"),
     ("addon.pathtools.bridge", "radius", "gap"),
+    ("addon.pathtools.commonTangents", "radius", "gap"),
     ("links.unembed", "id", "ids"),
     ("links.unembed", "path", "folder"),
 ];
@@ -462,9 +466,11 @@ fn check_member_keys(id: &str, params: &Value) -> Result<()> {
 /// effect takes (those of its dialog defaults and of its params description), each of the type
 /// the effect reads ([`check_effect_types`]), a `color` the effect can draw ([`check_effect_color`])
 /// a Levels or Curves `channel` the effect has ([`check_effect_channel`]) and a Drop Shadow's or
-/// glow's `mode` that names a blend mode ([`check_effect_blend`]). Numbers out of range
-/// pass: the effect clamps them when it draws. An installed effect plug-in's are checked against its
-/// manifest, and an unknown effect is the command's to report.
+/// glow's `mode` that names a blend mode ([`check_effect_blend`]). A stored `_textureBasis`
+/// for Angled Strokes or Texturizer must have four finite coefficients and a finite inverse.
+/// Except for Halftone's `minDot`, `spread` and `seed`, numbers out of range pass: the effect clamps
+/// them when it draws. An installed effect plug-in's parameters are checked against its manifest,
+/// and an unknown effect is the command's to report.
 pub fn check_effect_params(id: &str, effect: &str, params: &Value) -> Result<()> {
     let Value::Object(given) = params else { return Ok(()) };
     if effect.starts_with(vectorcraft_plugins::effect::PREFIX) {
@@ -481,6 +487,12 @@ pub fn check_effect_params(id: &str, effect: &str, params: &Value) -> Result<()>
     }
     if let Some(key) = given.keys().find(|k| !keys.contains(&k.as_str())) {
         return Err(unknown(id, key, &keys));
+    }
+    if matches!(effect, "brushStrokes.angledStrokes" | "texture.texturizer")
+        && let Some(basis) = given.get("_textureBasis")
+        && vectorcraft_render::effects::pixel::valid_texture_basis(basis).is_none()
+    {
+        return Err(bad(id, "`_textureBasis` must be four finite coefficients [a, b, c, d] with a finite inverse"));
     }
     check_effect_blend(id, effect, params)?;
     check_effect_types(id, effect, params)?;
@@ -524,7 +536,31 @@ pub fn check_effect_params(id: &str, effect: &str, params: &Value) -> Result<()>
     check_effect_color(id, effect, params)?;
     check_effect_channel(id, effect, params)?;
     check_effect_center(id, effect, params)?;
+    check_effect_halftone_style(id, effect, params)?;
+    check_effect_halftone_screening(id, effect, params)?;
     check_effect_pathfinder(id, effect, params)
+}
+
+/// The `style` in `params` of Vector Halftone (`effect`), as command `id` was given it: a parameter
+/// error unless it names Custom or one of the named styles, in any letter case. `effect.apply` and
+/// `effect.setParams` run this themselves before they edit, as they run [`check_effect_channel`].
+pub(crate) fn check_effect_halftone_style(id: &str, effect: &str, params: &Value) -> Result<()> {
+    use vectorcraft_render::effects::addons::halftone::{HALFTONE, style, style_ids};
+    let Some(v) = params.get("style") else { return Ok(()) };
+    if effect != HALFTONE || v.as_str().and_then(style).is_some() {
+        return Ok(());
+    }
+    Err(bad(id, format!("`style` must be one of {}", style_ids(", "))))
+}
+
+/// The `screening`, `minDot`, `spread` and `seed` in `params` of Vector Halftone (`effect`), as
+/// command `id` was given them ([`super::halftone::screening_param`]). `effect.apply` and `effect.setParams` run
+/// this themselves before they edit, as they run [`check_effect_halftone_style`].
+pub(crate) fn check_effect_halftone_screening(id: &str, effect: &str, params: &Value) -> Result<()> {
+    if effect != vectorcraft_render::effects::addons::halftone::HALFTONE {
+        return Ok(());
+    }
+    super::halftone::screening_param(id, params).map(|_| ())
 }
 
 /// The Pathfinder Options in `params` of a Pathfinder effect (`effect`), as command `id` was given
@@ -554,7 +590,7 @@ pub(crate) fn check_effect_pathfinder(id: &str, effect: &str, params: &Value) ->
 /// effect's params description names takes the type the effect reads ([`undefaulted_type`]), and
 /// an installed effect plug-in's take the types its manifest gives them. The `style` of Crop Marks
 /// is `roman` or `japanese`. A number given as text (`"10 pt"`), `true` for a number, `1` for a
-/// switch and `null` for either are refused.
+/// switch and `null` for either are refused, except the null defaults for Halftone screening.
 fn check_effect_types(id: &str, effect: &str, params: &Value) -> Result<()> {
     let Value::Object(given) = params else { return Ok(()) };
     if effect.starts_with(vectorcraft_plugins::effect::PREFIX) {
@@ -565,6 +601,11 @@ fn check_effect_types(id: &str, effect: &str, params: &Value) -> Result<()> {
     }
     let Some(info) = vectorcraft_render::effects::effect_info(effect) else { return Ok(()) };
     for (key, v) in given {
+        // Halftone reads null screening settings as their defaults, just as the object command
+        // does. Validate those defaults before the generic number check can reject null.
+        let screening =
+            effect == vectorcraft_render::effects::addons::halftone::HALFTONE && matches!(key.as_str(), "screening" | "minDot" | "spread" | "seed");
+        let v = if screening && v.is_null() { info.defaults.get(key).unwrap_or(v) } else { v };
         let want = info.defaults.get(key).cloned().or_else(|| undefaulted_type(effect, key));
         match want {
             Some(Value::Number(_)) if !v.is_number() => return Err(bad(id, format!("`{key}` must be a number"))),
@@ -608,16 +649,16 @@ pub(crate) fn undefaulted_type(effect: &str, key: &str) -> Option<Value> {
 
 /// Can an effect read `v` as its `color`: a string [`Color::from_hex`] reads (`#rrggbb`, `#rgb`,
 /// `#rrggbbaa`, black, white, red, green, blue), `[r, g, b]` whose first three entries are numbers
-/// (read on a 0..1 scale) or a color object (`{"model": "rgb", "r": …}`)? The effect draws its
-/// default color for any other value, except that an array of three or more entries draws an
-/// entry that isn't a number as 0.
+/// (read on a 0..1 scale) or a color object (`{"model": "rgb", "r": …}`), with no component too
+/// large to store ([`color_is_finite`])? The effect draws its default color for any other value,
+/// except that an array of three or more entries draws an entry that isn't a number as 0.
 ///
 /// [`Color::from_hex`]: vectorcraft_color::Color::from_hex
 fn is_effect_color(v: &Value) -> bool {
     match v {
         Value::String(s) => vectorcraft_color::Color::from_hex(s).is_some(),
-        Value::Array(a) => a.len() >= 3 && a.iter().take(3).all(Value::is_number),
-        Value::Object(_) => serde_json::from_value::<vectorcraft_color::Color>(v.clone()).is_ok(),
+        Value::Array(a) => a.len() >= 3 && a.iter().take(3).all(|n| n.as_f64().is_some_and(|n| (n as f32).is_finite())),
+        Value::Object(_) => serde_json::from_value::<vectorcraft_color::Color>(v.clone()).is_ok_and(|c| color_is_finite(&c)),
         _ => false,
     }
 }
@@ -780,7 +821,6 @@ pub const UNCHECKED: &[&str] = &[
     "object.puppetWarp",
     "object.rasterize",
     "object.repeat.options",
-    "object.setBounds",
     "object.setOverprint",
     "object.setProps",
     "object.slice.divide",
@@ -956,11 +996,10 @@ fn option_trees() -> Value {
     let mut trees = pdf_option_tree();
     if let Some(tree) = trees.as_object_mut() {
         tree.insert("flattener".into(), serde_json::to_value(super::flatten::FlattenOptions::default()).unwrap_or_default());
-        let mut svg = serde_json::to_value(vectorcraft_svg::ExportOptions::default()).unwrap_or_default();
-        if let Some(svg) = svg.as_object_mut() {
-            svg.extend(super::fileio::ARTBOARD_PARAMS.iter().chain(&["useArtboards"]).map(|k| (k.to_string(), Value::Null)));
-        }
-        tree.insert("svg".into(), svg);
+        // Serialized defaults omit optional overrides such as units; the registry lists every key.
+        let svg = super::fileio::FORMATS.iter().find(|f| f.id == "svg").into_iter().flat_map(|f| f.options);
+        let svg = svg.filter(|o| o.name != "svg").map(|o| (o.name.to_string(), Value::Null)).collect();
+        tree.insert("svg".into(), Value::Object(svg));
     }
     trees
 }
@@ -1041,7 +1080,7 @@ fn check_export_options(id: &str, params: &Value) -> Result<()> {
             if let Some(Value::Object(o)) = given.get("options") {
                 inner = Some((o, options.clone()));
             }
-            keys.extend(["options", "modified"]);
+            keys.extend(["options", "modified", "useRememberedOptions", "rememberCompression"]);
             keys.extend(options);
             NO_SAVE_FORMAT
         }
@@ -1085,10 +1124,12 @@ pub fn check_params(id: &str, params: &Value) -> Result<()> {
     check_params_in(id, params, false)
 }
 
-/// [`check_params`] for a step of a batch when `in_batch`: batches can't nest, so the steps of a
-/// `command.batch` or `action.batch` step aren't checked (running it reports that), however deep they go.
+/// Check each step of a top-level batch and each basic shape in a bounded drawing trail.
 fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
     let Some(spec) = find_command(id) else { return Ok(()) };
+    if id == "addon.document.floodFillArtboards" && !params.is_null() && !params.is_object() {
+        return Err(bad(id, "params must be an object or null"));
+    }
     if let ("effect.apply" | "appearance.addEffect", Some(effect), Some(given)) =
         (id, super::effectcmd::requested_effect(params), params.get("params"))
     {
@@ -1104,15 +1145,18 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
     if in_batch {
         crate::schemas::check(spec, params, false)?;
     }
-    if matches!(id, "command.batch" | "action.batch") && !in_batch {
-        for (i, step) in params.get("commands").and_then(Value::as_array).into_iter().flatten().enumerate() {
-            if let Some(step_id) = step.get("command").and_then(Value::as_str) {
-                let checked = check_params_in(step_id, step.get("params").unwrap_or(&Value::Null), true);
-                // An `action.batch` names the step it refuses by its place, from 1, as its own checks and its steps' errors do.
-                match checked {
-                    Err(e) if id == "action.batch" => return Err(bad(id, super::fileio::action_step(i, step_id, &e.to_string()))),
-                    checked => checked?,
-                }
+    let steps = match id {
+        "shape.drawTrail" => Some(super::fileio::checked_shape_trail_steps(params)?),
+        "command.batch" | "action.batch" if !in_batch => params.get("commands").and_then(Value::as_array).map(Vec::as_slice),
+        _ => None,
+    };
+    for (i, step) in steps.into_iter().flatten().enumerate() {
+        if let Some(step_id) = step.get("command").and_then(Value::as_str) {
+            let checked = check_params_in(step_id, step.get("params").unwrap_or(&Value::Null), true);
+            // An `action.batch` names the step it refuses by its place, from 1, as its own checks and its steps' errors do.
+            match checked {
+                Err(e) if id == "action.batch" => return Err(bad(id, super::fileio::action_step(i, step_id, &e.to_string()))),
+                checked => checked?,
             }
         }
     }

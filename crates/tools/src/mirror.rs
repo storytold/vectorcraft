@@ -1,8 +1,8 @@
 //! Mirror Repeat's on-canvas axis. Drawing and hit testing share document-space geometry;
 //! gestures preview the existing Repeat Options command and commit as one undo step.
+use craft_geom::{Point, Vec2};
 use serde_json::json;
 use vectorcraft_doc::{Document, NodeId, NodeKind, Selection, pattern::RepeatKind};
-use vectorcraft_geom::{Point, Vec2};
 
 use crate::{Action, Cursor, Mods, ToolContext};
 

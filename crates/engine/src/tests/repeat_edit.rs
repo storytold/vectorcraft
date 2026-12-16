@@ -129,7 +129,7 @@ fn an_isolated_repeat_is_not_dimmed() {
     let doc = s.doc().unwrap().doc.clone();
     let render = |iso: Option<u64>| {
         let opts = vectorcraft_render::RenderOptions { isolated: iso.map(NodeId), ..Default::default() };
-        vectorcraft_render::Renderer::new().render(&doc, 200, 200, vectorcraft_geom::Affine::IDENTITY, &opts)
+        vectorcraft_render::Renderer::new().render(&doc, 200, 200, craft_geom::Affine::IDENTITY, &opts)
     };
     let alpha = |img: &vectorcraft_render::Rendered, x: usize, y: usize| img.pixels[(y * 200 + x) * 4 + 3];
     let plain = render(None);

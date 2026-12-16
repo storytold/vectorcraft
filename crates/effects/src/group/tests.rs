@@ -1,7 +1,7 @@
 use super::*;
+use craft_geom::{Point, Rect, shapes};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{CharStyle, Effect, FillLayer, NodeId, TextObject};
-use vectorcraft_geom::{Point, Rect, shapes};
 
 /// Type tests need glyph outlines, which only the optional craft-fonts build input provides.
 fn skip_without_craft_fonts() -> bool {
@@ -357,6 +357,116 @@ fn type_h() -> Node {
     Node::new(NodeId(2), NodeKind::Text(Box::new(TextObject::point(Point::new(70.0, 80.0), "H", style))))
 }
 
+/// A frame paints behind outlined characters but never adds area to their clipping region.
+#[test]
+fn type_path_review_clipping_outlines_exclude_frame_art() {
+    check_frame_clipping(false);
+}
+
+/// The geometry-effect route must use the same glyph-only clipping geometry.
+#[test]
+fn type_path_review_effected_clipping_outlines_exclude_frame_art() {
+    check_frame_clipping(true);
+}
+
+/// Frame effects must finish before the enclosing type scales the resulting artwork.
+#[test]
+fn type_path_review_frame_effects_precede_text_effects() {
+    check_frame_effect_order(false);
+}
+
+/// Fill effects on the frame use the same ordering as frame stack effects.
+#[test]
+fn type_path_review_frame_row_effects_precede_text_effects() {
+    check_frame_effect_order(true);
+}
+
+fn effect_order_type(on_path: bool) -> Node {
+    let mut text = TextObject::point(Point::ZERO, "", CharStyle::default());
+    let path = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 40.0));
+    text.kind =
+        if on_path { vectorcraft_doc::TextKind::OnPath { path, start: 0.0, end: None } } else { vectorcraft_doc::TextKind::Area { frame: path } };
+    text.type_path_paint = Some(Box::new(Appearance::default_art()));
+    Node::new(NodeId(70), NodeKind::Text(Box::new(text)))
+}
+
+fn check_frame_effect_order(row: bool) {
+    for on_path in [false, true] {
+        let mut text = effect_order_type(on_path);
+        let NodeKind::Text(t) = &mut text.kind else { panic!("text fixture") };
+        let ap = t.type_path_paint.as_deref_mut().unwrap();
+        let turn_frame = Effect { id: "distort.transform".into(), params: serde_json::json!({"rotate": 90.0}), visible: true };
+        if row {
+            ap.items[0].effects_mut().push(turn_frame);
+        } else {
+            ap.effects.push(turn_frame);
+        }
+        let frame = crate::reshape::own_effects_art(None, &text.type_path_shape().unwrap()).unwrap();
+        let mut expected = Node::group(NodeId(71), vec![Arc::new(frame)]);
+        let scale = Effect { id: "distort.transform".into(), params: serde_json::json!({"scaleH": 200.0}), visible: true };
+        expected.appearance.effects.push(scale.clone());
+        text.appearance.effects.push(scale);
+        let expected = evaluate_container(None, &expected).unwrap().geometric_bounds().unwrap();
+        let mut drawn = crate::reshape::as_art(None, &text, None).unwrap();
+        members_as_drawn(None, &mut drawn);
+        let actual = drawn.geometric_bounds().unwrap();
+        assert!(
+            (actual.origin() - expected.origin()).hypot() < 1e-6
+                && (actual.size().width - expected.size().width).abs() < 1e-6
+                && (actual.size().height - expected.size().height).abs() < 1e-6,
+            "frame then text effects: {actual:?}, expected {expected:?}; on_path={on_path}, row={row}"
+        );
+    }
+}
+
+/// Export preparation must preserve the original text's single knockout element.
+#[test]
+fn type_path_review_baked_frame_stays_one_knockout_element() {
+    for on_path in [false, true] {
+        let mut text = effect_order_type(on_path);
+        let NodeKind::Text(t) = &mut text.kind else { panic!("text fixture") };
+        t.runs = TextObject::point(Point::ZERO, "H", CharStyle::default()).runs;
+        t.type_path_paint.as_deref_mut().unwrap().effects.push(Effect {
+            id: "path.offsetPath".into(),
+            params: serde_json::json!({"offset": 5.0}),
+            visible: true,
+        });
+        text.appearance = Appearance::default_art().into();
+        let AppearanceItem::Fill(fill) = &mut text.appearance.items[0] else { panic!("fill fixture") };
+        fill.opacity = 0.5;
+        let mut knockout = Node::group(NodeId(71), vec![Arc::new(text)]);
+        knockout.knockout = vectorcraft_doc::Knockout::On;
+        let mut doc = Document::new(400.0, 400.0);
+        doc.insert(Some(doc.layers[0].id), 0, knockout).unwrap();
+        let baked = crate::bake_document(&doc).unwrap();
+        let group = baked.node(NodeId(71)).unwrap();
+        let elements = Node::knockout_elements(group.children().unwrap());
+        assert_eq!(elements.len(), 1, "frame and translucent characters composite together");
+        assert!(elements[0].children().unwrap().iter().any(|n| matches!(n.kind, NodeKind::Text(_))), "characters stay editable");
+    }
+}
+
+fn check_frame_clipping(effected: bool) {
+    let mut text = TextObject::point(Point::ZERO, "H", CharStyle::default());
+    text.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 500.0, 500.0)) };
+    let mut unpainted = Node::new(NodeId(70), NodeKind::Text(Box::new(text)));
+    if effected {
+        unpainted.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 30.0}), visible: true });
+    }
+    let mut painted = unpainted.clone();
+    let NodeKind::Text(t) = &mut painted.kind else { panic!("text fixture") };
+    t.type_path_paint = Some(Box::new(Appearance::default_art()));
+    let drawable = crate::outline_text(&painted).unwrap();
+    assert!(drawable.geometric_bounds().unwrap().width() >= 500.0, "drawable outlines keep the frame");
+    let outline = crate::reshape::clipping_text_outline(&painted).unwrap();
+    let expected = crate::reshape::clipping_text_outline(&unpainted).unwrap();
+    assert_eq!(crate::clip_outline(&outline), crate::clip_outline(&expected), "frame paint must not widen outlined clipping text");
+    assert_eq!(crate::clip_outline(&painted), crate::clip_outline(&unpainted), "direct clipping uses the same glyph region");
+    let mut nested = Node::group(NodeId(71), vec![Arc::new(painted)]);
+    crate::reshape::outline_nested_text(None, &mut nested, true);
+    assert_eq!(crate::clip_outline(&nested.children().unwrap()[0]), crate::clip_outline(&expected));
+}
+
 /// Returns a group with `effect` that holds a red 100 x 100 square and `front` in front of it.
 fn square_and(front: Option<Node>, effect: &str) -> Node {
     let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
@@ -436,7 +546,7 @@ fn a_random_transform_on_a_group_moves_its_members_together() {
 /// in a group with a square and Offset Path 0, which leaves every path as it is.
 fn type_in_group(style: impl FnOnce(&mut Node)) -> Node {
     let ts = vectorcraft_doc::CharStyle { size: 40.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
-    let text = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::new(5.0, 60.0), "IIII", ts);
+    let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(5.0, 60.0), "IIII", ts);
     let mut t = Node::new(NodeId(3), NodeKind::Text(Box::new(text)));
     style(&mut t);
     let mut g = Node::group(NodeId(10), vec![sq(1, 0.0, Color::BLACK), Arc::new(t)]);
@@ -487,7 +597,7 @@ fn a_transform_on_a_group_moves_the_gradients_of_its_type_and_those_placed_on_it
     let ramp = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
     // The type's characters fit the gradient to its layout; the square has it placed across itself.
     let style = vectorcraft_doc::CharStyle { size: 40.0, fill: Paint::Gradient(Box::new(ramp.clone())), ..Default::default() };
-    let text = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::new(5.0, 60.0), "IIII", style);
+    let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(5.0, 60.0), "IIII", style);
     let t = Arc::new(Node::new(NodeId(3), NodeKind::Text(Box::new(text))));
     let geom = GradientGeom { start: (0.0, 5.0).into(), end: (10.0, 5.0).into(), aspect: 1.0, focal: None };
     let placed = Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), ..ramp }));
@@ -571,7 +681,7 @@ fn shape_art_moves_the_gradient_of_a_symbol_instances_art_with_its_transform() {
     let mut art = Node::group(NodeId(20), vec![sq(21, 0.0, Color::BLACK)]);
     art.appearance.items.push(AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(placed)));
     let hook = move |_: &Node| Some(art.clone());
-    let mut instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "s".into(), xf: vectorcraft_geom::Affine::IDENTITY });
+    let mut instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "s".into(), xf: craft_geom::Affine::IDENTITY });
     instance.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 30}), visible: true });
     let out = shape_art(None, &instance, Some(&hook)).unwrap();
     let Paint::Gradient(g) = out.appearance.fill_paint() else { panic!("a gradient: {:?}", out.appearance) };
@@ -605,7 +715,7 @@ fn shape_art_moves_the_gradients_of_a_symbol_instances_art_and_a_compound_shape_
         let mut art = Node::group(NodeId(20), vec![sq(21, 0.0, Color::BLACK)]);
         art.appearance.items.push(AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(placed.clone())));
         let hook = move |_: &Node| Some(art.clone());
-        let mut instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "s".into(), xf: vectorcraft_geom::Affine::IDENTITY });
+        let mut instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "s".into(), xf: craft_geom::Affine::IDENTITY });
         instance.appearance.effects.push(warp());
         check(&shape_art(None, &instance, Some(&hook)).unwrap(), Rect::new(0.0, 0.0, 10.0, 10.0), &format!("warp.{style} on a symbol instance"));
         let mut shape = compound_shape(ShapeMode::Add);
@@ -928,8 +1038,7 @@ fn shape_art_of_a_group_applies_its_members_effects_first() {
 #[test]
 fn a_symbol_instances_effects_run_after_its_symbols_members_own() {
     let art = Node::group(NodeId(20), vec![Arc::new(with_effect(square_at_100(), offset_10()))]);
-    let instance =
-        with_effect(Node::new(NodeId(6), NodeKind::SymbolInstance { symbol: "s".into(), xf: vectorcraft_geom::Affine::IDENTITY }), scaled(50.0));
+    let instance = with_effect(Node::new(NodeId(6), NodeKind::SymbolInstance { symbol: "s".into(), xf: craft_geom::Affine::IDENTITY }), scaled(50.0));
     let drawn = crate::reshape(None, &instance, Some(&art)).unwrap();
     let w = drawn_bounds(&drawn).unwrap().width();
     assert!((w - 60.0).abs() < 1e-6, "drawn: {w}");
@@ -1142,13 +1251,13 @@ fn a_groups_transform_moves_the_gradients_placed_on_an_images_own_fills() {
             key: "k".into(),
             width: 10,
             height: 10,
-            xf: vectorcraft_geom::Affine::IDENTITY,
+            xf: craft_geom::Affine::IDENTITY,
             link: None,
             placement: Default::default(),
             pixels: None,
         }))
     };
-    let instance = || NodeKind::SymbolInstance { symbol: "s".into(), xf: vectorcraft_geom::Affine::IDENTITY };
+    let instance = || NodeKind::SymbolInstance { symbol: "s".into(), xf: craft_geom::Affine::IDENTITY };
     let starts = |kind: NodeKind, params: serde_json::Value| {
         let mut object = Node::new(NodeId(1), kind);
         object.appearance = Appearance::basic(placed.clone(), Paint::None, 0.0).into();
@@ -1188,7 +1297,7 @@ fn a_groups_transform_turns_the_gradients_fitted_to_its_members_and_its_own_fill
             key: "k".into(),
             width: 10,
             height: 10,
-            xf: vectorcraft_geom::Affine::translate((30.0, 0.0)),
+            xf: craft_geom::Affine::translate((30.0, 0.0)),
             link: None,
             placement: Default::default(),
             pixels: None,
@@ -1197,7 +1306,7 @@ fn a_groups_transform_turns_the_gradients_fitted_to_its_members_and_its_own_fill
     image.appearance = Appearance::basic(fitted.clone(), Paint::None, 0.0).into();
     // A symbol instance whose symbol is not in a document is measured as the 20 pt square about
     // its origin: here 22.5..27.5 across and 2.5..7.5 down.
-    let at = vectorcraft_geom::Affine::translate((25.0, 5.0)) * vectorcraft_geom::Affine::scale(0.25);
+    let at = craft_geom::Affine::translate((25.0, 5.0)) * craft_geom::Affine::scale(0.25);
     let mut instance = Node::new(NodeId(6), NodeKind::SymbolInstance { symbol: "s".into(), xf: at });
     instance.appearance = Appearance::basic(fitted.clone(), Paint::None, 0.0).into();
     // Ends of each gradient by object id; none for a gradient still fitted.
@@ -1494,7 +1603,7 @@ fn a_groups_transform_moves_an_image_members_linked_mask() {
                 key: "k".into(),
                 width: 10,
                 height: 10,
-                xf: vectorcraft_geom::Affine::IDENTITY,
+                xf: craft_geom::Affine::IDENTITY,
                 link: None,
                 placement: Default::default(),
                 pixels: None,
@@ -1624,7 +1733,7 @@ fn a_compound_paths_and_a_layers_members_masks_take_the_effects() {
 /// A group's Transform effect moves a symbol instance member's linked mask with the instance.
 #[test]
 fn a_groups_transform_moves_a_symbol_instance_members_linked_mask() {
-    let instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "s".into(), xf: vectorcraft_geom::Affine::IDENTITY });
+    let instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "s".into(), xf: craft_geom::Affine::IDENTITY });
     let mut g = Node::group(NodeId(10), vec![Arc::new(masked_by(instance, white_square(4), true)), sq(2, 20.0, Color::BLACK)]);
     g.appearance.effects.push(reshaping_effects()[0].clone());
     let art = evaluate_container(None, &g).unwrap();
@@ -1645,7 +1754,7 @@ fn a_transform_with_scale_strokes_scales_the_masks_of_images_and_paths_alike() {
         key: "k".into(),
         width: 10,
         height: 10,
-        xf: vectorcraft_geom::Affine::IDENTITY,
+        xf: craft_geom::Affine::IDENTITY,
         link: None,
         placement: Default::default(),
         pixels: None,
@@ -1708,7 +1817,7 @@ fn image_node(id: u64) -> Node {
         key: "k".into(),
         width: 10,
         height: 10,
-        xf: vectorcraft_geom::Affine::IDENTITY,
+        xf: craft_geom::Affine::IDENTITY,
         link: None,
         placement: Default::default(),
         pixels: None,
@@ -1768,7 +1877,7 @@ fn art_with_a_masked_image_keeps_its_shape_under_a_warp() {
 #[test]
 fn perspective_projects_the_masks_in_a_symbols_art() {
     let art = Node::group(NodeId(20), vec![Arc::new(masked_by(white_square(21), white_square(22), true))]);
-    let mut instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "s".into(), xf: vectorcraft_geom::Affine::IDENTITY });
+    let mut instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "s".into(), xf: craft_geom::Affine::IDENTITY });
     let mut at = vectorcraft_doc::PerspectiveAttachment::new("left", 0.0);
     at.projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.01, 0.0, 1.0]);
     instance.extras_mut().perspective = Some(Box::new(at));
@@ -1778,6 +1887,44 @@ fn perspective_projects_the_masks_in_a_symbols_art() {
     let [(path, mask)] = masked.as_slice() else { panic!("one masked path: {masked:?}") };
     assert!(path != &white_square(21).path_data().cloned(), "the path is projected");
     assert_eq!(mask, path, "and so is its mask");
+}
+
+/// The images in the art of a symbol instance drawn through a projection have their corners where
+/// the projection takes them, beside a path, in a group and in the art of a linked mask, and an
+/// image's own linked mask is projected with it.
+#[test]
+fn a_projection_puts_the_corners_of_the_images_in_a_symbols_art_where_it_takes_them() {
+    let masked = masked_by(white_square(22), image_node(23), true);
+    let art = Node::group(NodeId(20), vec![Arc::new(image_node(21)), Arc::new(Node::group(NodeId(24), vec![Arc::new(masked)]))]);
+    // An image with a linked mask of its own, whose path has a linked mask too.
+    let inner = masked_by(white_square(32), white_square(33), true);
+    let own = Node::group(NodeId(30), vec![Arc::new(masked_by(image_node(31), inner, true))]);
+    let at = vectorcraft_doc::PerspectiveAttachment { projection: Some([1.0, 0.2, 3.0, 0.1, 1.0, 2.0, 0.01, 0.02, 1.0]), ..Default::default() };
+    let h = at.homography().unwrap();
+    let mut instance = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "t".into(), xf: craft_geom::Affine::IDENTITY });
+    instance.extras_mut().perspective = Some(Box::new(at.clone()));
+    let out = crate::reshape::reshape(None, &instance, Some(&own)).unwrap();
+    let mut masks = vec![];
+    out.walk(&mut |c| masks.extend(c.image_corners().and(c.extras().mask.as_deref()).map(|m| m.art.clone())));
+    let [mask] = masks.as_slice() else { panic!("one masked image: {out:?}") };
+    assert!(mask.path_data() != white_square(32).path_data(), "the image's mask is projected");
+    let inner = mask.extras().mask.as_deref().map(|m| m.art.path_data().cloned());
+    assert_eq!(inner, Some(mask.path_data().cloned()), "and so is the mask on that mask's path");
+    let mut instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "s".into(), xf: craft_geom::Affine::IDENTITY });
+    instance.extras_mut().perspective = Some(Box::new(at));
+    let out = crate::reshape::reshape(None, &instance, Some(&art)).unwrap();
+    let want = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)].map(|(x, y)| h.apply(craft_geom::Point::new(x, y)).unwrap());
+    let mut images = vec![];
+    out.walk(&mut |c| {
+        images.extend(c.image_corners());
+        images.extend(c.extras().mask.as_deref().and_then(|m| m.art.image_corners()));
+    });
+    assert_eq!(images.len(), 2, "{out:?}");
+    for q in images {
+        for (got, want) in q.iter().zip(want) {
+            assert!(got.distance(want) < 1e-9, "{q:?} against {want:?}");
+        }
+    }
 }
 
 /// A group with `effect` holding `n` vertical then `n` horizontal bars, 2 wide on a 4-unit
@@ -1933,7 +2080,7 @@ fn nested_compound_shapes_take_part_as_their_area() {
 #[test]
 fn a_layers_ruler_guides_stay_last_through_its_effects() {
     use vectorcraft_doc::LayerColor;
-    let guide = |id, pos| Arc::new(Node::new(NodeId(id), NodeKind::RulerGuide { vertical: true, pos, artboard: None }));
+    let guide = |id, pos| Arc::new(Node::new(NodeId(id), NodeKind::RulerGuide { vertical: true, pos, angle: 0.0, artboard: None }));
     let layer = |effect: &str, params: serde_json::Value| {
         let mut l = Node::layer(NodeId(10), "Layer 1", LayerColor::Preset(0));
         if let Some(ch) = l.children_mut() {
@@ -1981,7 +2128,7 @@ fn a_sublayers_ruler_guides_survive_its_layers_effects() {
         if let Some(ch) = sub.children_mut() {
             *ch = vec![
                 sq(2, 5.0, Color::rgb(0.0, 0.0, 1.0)),
-                Arc::new(Node::new(NodeId(20), NodeKind::RulerGuide { vertical: true, pos: 3.0, artboard: None })),
+                Arc::new(Node::new(NodeId(20), NodeKind::RulerGuide { vertical: true, pos: 3.0, angle: 0.0, artboard: None })),
             ];
         }
         let mut l = Node::layer(NodeId(10), "Layer 1", LayerColor::Preset(0));
@@ -2021,7 +2168,7 @@ fn a_sublayers_ruler_guide_in_a_hidden_or_locked_group_stays_hidden_or_locked() 
         if let Some(ch) = sub.children_mut() {
             *ch = vec![
                 sq(2, 5.0, Color::rgb(0.0, 0.0, 1.0)),
-                Arc::new(Node::new(NodeId(20), NodeKind::RulerGuide { vertical: true, pos: 3.0, artboard: None })),
+                Arc::new(Node::new(NodeId(20), NodeKind::RulerGuide { vertical: true, pos: 3.0, angle: 0.0, artboard: None })),
             ];
         }
         let mut group = Node::group(NodeId(12), vec![Arc::new(sub)]);
@@ -2045,7 +2192,7 @@ fn gathering_sublayer_ruler_guides_looks_at_each_member_once() {
     use std::cell::Cell;
     use vectorcraft_doc::LayerColor;
     const CHAIN: u64 = 6;
-    let guide = |id| Arc::new(Node::new(NodeId(id), NodeKind::RulerGuide { vertical: true, pos: id as f64, artboard: None }));
+    let guide = |id| Arc::new(Node::new(NodeId(id), NodeKind::RulerGuide { vertical: true, pos: id as f64, angle: 0.0, artboard: None }));
     let layer = |id, children: Vec<Arc<Node>>| {
         let mut l = Node::layer(NodeId(id), "Sub", LayerColor::Preset(1));
         if let Some(ch) = l.children_mut() {
@@ -2152,7 +2299,7 @@ fn a_ruler_guide_below_a_guide_free_sublayer_and_a_group_survives_its_layers_eff
         (g.visible, g.locked) = (!hidden, locked);
         Arc::new(g)
     };
-    let kind = NodeKind::RulerGuide { vertical: false, pos: 7.0, artboard: None };
+    let kind = NodeKind::RulerGuide { vertical: false, pos: 7.0, angle: 0.0, artboard: None };
     let states = [(false, false), (true, false), (false, true)];
     for (effect, params) in [("pathfinder.add", serde_json::json!({})), ("distort.transform", serde_json::json!({"moveH": 30, "copies": 2}))] {
         for depth in 1..=3_u64 {
@@ -2193,7 +2340,7 @@ fn a_ruler_guide_below_a_guide_free_sublayer_and_a_group_survives_its_layers_eff
 #[test]
 fn a_ruler_guide_in_a_group_survives_its_containers_effects() {
     use vectorcraft_doc::LayerColor;
-    let kind = NodeKind::RulerGuide { vertical: true, pos: 4.0, artboard: None };
+    let kind = NodeKind::RulerGuide { vertical: true, pos: 4.0, angle: 0.0, artboard: None };
     let guide = || Arc::new(Node::new(NodeId(20), kind.clone()));
     for (effect, params) in [("pathfinder.add", serde_json::json!({})), ("distort.transform", serde_json::json!({"moveH": 30, "copies": 2}))] {
         for (hidden, locked) in [(false, false), (true, false), (false, true)] {
@@ -2233,7 +2380,7 @@ fn a_ruler_guide_in_a_group_survives_its_containers_effects() {
 #[test]
 fn a_containers_ruler_guides_keep_their_order_through_its_effects() {
     use vectorcraft_doc::LayerColor;
-    let guide = |id| Arc::new(Node::new(NodeId(id), NodeKind::RulerGuide { vertical: false, pos: 3.0, artboard: None }));
+    let guide = |id| Arc::new(Node::new(NodeId(id), NodeKind::RulerGuide { vertical: false, pos: 3.0, angle: 0.0, artboard: None }));
     for (effect, params) in [("pathfinder.add", serde_json::json!({})), ("distort.transform", serde_json::json!({"moveH": 30, "copies": 2}))] {
         let members = || vec![sq(1, 0.0, Color::BLACK), guide(20), sq(2, 5.0, Color::BLACK), guide(21)];
         let fx = Effect { id: effect.into(), params: params.clone(), visible: true };
@@ -2290,4 +2437,262 @@ fn a_groups_own_fill_follows_a_clip_groups_clipping_path_not_its_hidden_art() {
     assert_eq!(member_shapes(None, &own).len(), 1);
     let b = member_shapes(None, &own)[0].0.bounds().unwrap();
     assert!(near(b, Rect::new(100.0, 100.0, 200.0, 200.0)), "the clipping path's region: {b:?}");
+}
+
+#[test]
+fn type_path_review_frame_only_effect_preserves_baked_clip() {
+    let mut t = TextObject::point(Point::ZERO, "H", CharStyle::default());
+    t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 500.0, 500.0)) };
+    let mut ap = Appearance::default_art();
+    ap.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 30.0}), visible: true });
+    t.type_path_paint = Some(Box::new(ap));
+    let text = Node::new(NodeId(70), NodeKind::Text(Box::new(t)));
+    let expected = crate::clip_outline(&text);
+    let frame_bounds = text.type_path_shape().unwrap().geometric_bounds().unwrap();
+    for layer in [false, true] {
+        let children = vec![Arc::new(text.clone()), sq(71, 0.0, Color::BLACK)];
+        let mut group = Node::group(NodeId(72), children);
+        if layer {
+            let mut doc = Document::new(600.0, 600.0);
+            group = (*doc.layers.remove(0)).clone();
+            *group.children_mut().unwrap() = vec![Arc::new(text.clone()), sq(71, 0.0, Color::BLACK)];
+            group.id = NodeId(72);
+        }
+        match &mut group.kind {
+            NodeKind::Group { clip, .. } | NodeKind::Layer { clip, .. } => *clip = true,
+            _ => panic!("container fixture"),
+        }
+        let mut doc = Document::new(600.0, 600.0);
+        doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+        let result = crate::bake_document(&doc).unwrap();
+        let baked = result.node(NodeId(72)).unwrap();
+        let children = baked.children().unwrap();
+        let background = children.first().unwrap();
+        assert!(background.visual_bounds().unwrap().x0 > frame_bounds.x0, "the frame moves independently");
+        let inner = children.iter().find(|n| n.clips()).expect("glyph clipping group");
+        let clip = inner.children().unwrap().first().unwrap();
+        assert_eq!(crate::clip_outline(clip), expected, "frame effects must not enlarge the clip");
+    }
+}
+
+#[test]
+fn type_path_review_hidden_frame_is_not_a_solid_profile() {
+    let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
+    t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 500.0, 500.0)) };
+    let mut ap = Appearance::default_art();
+    for item in &mut ap.items {
+        match item {
+            AppearanceItem::Fill(f) => f.visible = false,
+            AppearanceItem::Stroke(s) => s.visible = false,
+        }
+    }
+    t.type_path_paint = Some(Box::new(ap));
+    let mut text = Node::new(NodeId(70), NodeKind::Text(Box::new(t)));
+    assert!(crate::solids::profile(&text).is_none(), "hidden frame cannot supply a solid profile");
+    assert!(crate::solids::solid_paints(&text).is_empty(), "hidden frame cannot supply solid paint");
+    let NodeKind::Text(t) = &mut text.kind else { panic!("text fixture") };
+    for item in &mut t.type_path_paint.as_mut().unwrap().items {
+        match item {
+            AppearanceItem::Fill(f) => f.visible = true,
+            AppearanceItem::Stroke(s) => s.visible = true,
+        }
+    }
+    assert!(crate::solids::profile(&text).is_some(), "visible frame still contributes geometry");
+}
+
+#[test]
+fn clipping_preview_retains_plain_frame_beside_effected_strokes() {
+    check_clipping_preview_paint(false);
+}
+
+#[test]
+fn clipping_preview_retains_plain_strokes_beside_effected_frame() {
+    check_clipping_preview_paint(true);
+}
+
+fn check_clipping_preview_paint(frame_effect: bool) {
+    let doc = Document::new(600.0, 600.0);
+    let style = CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 2.0, ..Default::default() };
+    let mut t = TextObject::point(Point::ZERO, "H", style);
+    t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 500.0, 500.0)) };
+    let mut frame = Appearance::default_art();
+    if frame_effect {
+        frame.effects.push(offset_10());
+    }
+    t.type_path_paint = Some(Box::new(frame));
+    let mut text = Node::new(NodeId(70), NodeKind::Text(Box::new(t)));
+    if !frame_effect {
+        text.appearance.items = vec![AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 2.0))];
+        text.appearance.items[0].effects_mut().push(offset_10());
+    }
+    let paint = text.clip_paint();
+    let plain = if frame_effect { paint.stroke.unwrap() } else { paint.background.unwrap() };
+    assert!(crate::preview::drawn_art(&doc.symbol_boxes(), &plain).is_none());
+    let group = Node::new(NodeId(72), NodeKind::Group { children: vec![Arc::new(text)], clip: true });
+    let art = crate::preview::drawn_art(&doc.symbol_boxes(), &group).unwrap();
+    let children = art.children().unwrap();
+    assert!(!children.is_empty());
+    assert!(children.iter().any(|part| **part == plain), "unchanged paint must remain in replacement geometry");
+    if !frame_effect {
+        let bounds = crate::preview::visual_bounds(&doc.symbol_boxes(), &group).unwrap();
+        assert!(bounds.x1 >= plain.visual_bounds().unwrap().x1, "frame must contribute to preview bounds");
+    }
+}
+
+#[test]
+fn separating_empty_type_clip_preserves_trailing_guides() {
+    check_empty_type_clip_guides(false);
+}
+
+#[test]
+fn outlining_empty_type_clip_preserves_trailing_guides() {
+    check_empty_type_clip_guides(true);
+}
+
+fn check_empty_type_clip_guides(outline: bool) {
+    for painted_frame in [false, true] {
+        let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
+        t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 500.0, 500.0)) };
+        if painted_frame {
+            let mut frame = Appearance::default_art();
+            frame.effects.push(offset_10());
+            t.type_path_paint = Some(Box::new(frame));
+        }
+        let mut text = Node::new(NodeId(70), NodeKind::Text(Box::new(t)));
+        text.appearance.effects.push(offset_10());
+        assert!(crate::reshape::clip_region_path(&text).is_none());
+        let guides = vec![
+            Arc::new(Node::new(NodeId(80), NodeKind::RulerGuide { vertical: true, pos: 17.0, angle: 0.0, artboard: None })),
+            Arc::new(Node::new(NodeId(81), NodeKind::RulerGuide { vertical: false, pos: 29.0, angle: 0.0, artboard: None })),
+        ];
+        let mut layer = Node::layer(NodeId(72), "Test", vectorcraft_doc::LayerColor::Preset(0));
+        *layer.children_mut().unwrap() = vec![Arc::new(text), sq(71, 0.0, Color::BLACK)].into_iter().chain(guides.iter().cloned()).collect();
+        layer.set_clips(true);
+        let result = if outline {
+            let mut result = layer.clone();
+            crate::reshape::paint_type_clip(None, &mut result);
+            result
+        } else {
+            crate::reshape::separate_type_clip(&layer).unwrap()
+        };
+        let children = result.children().unwrap();
+        assert!(children.len() >= guides.len(), "guides survive an empty glyph region");
+        assert_eq!(&children[children.len() - guides.len()..], guides.as_slice());
+        assert!(!children.iter().any(|n| n.id == NodeId(71)), "hidden artwork is removed");
+        assert_eq!(children.iter().any(|n| n.id == NodeId(70)), painted_frame, "frame paint survives independently");
+        assert!(!result.clips());
+    }
+}
+
+#[test]
+fn outlining_nonempty_type_clip_preserves_plain_and_effected_frames() {
+    for effected in [false, true] {
+        let mut t = TextObject::point(Point::ZERO, "H", CharStyle::default());
+        t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 500.0, 500.0)) };
+        let mut frame = Appearance::default_art();
+        if effected {
+            frame.effects.push(offset_10());
+        }
+        t.type_path_paint = Some(Box::new(frame));
+        let text = Node::new(NodeId(70), NodeKind::Text(Box::new(t)));
+        let original = text.clip_paint().background.unwrap();
+        let mut group = Node::new(NodeId(72), NodeKind::Group { children: vec![Arc::new(text)], clip: true });
+        crate::reshape::paint_type_clip(None, &mut group);
+        let children = group.children().unwrap();
+        assert!(!children.is_empty());
+        let background = &children[0];
+        assert_eq!(background.id, original.id, "frame stays behind the glyph clip");
+        assert!(!group.clips(), "frame is outside the glyph clip");
+        assert!(children.iter().any(|n| n.clips()), "glyph clipping survives");
+        if effected {
+            assert!(background.visual_bounds().unwrap().width() > original.visual_bounds().unwrap().width(), "frame effect is evaluated");
+        } else {
+            assert_eq!(**background, original, "plain frame is retained unchanged");
+        }
+    }
+}
+
+/// Baking keeps a clipping layer's guides outside wrappers for frame and character paint.
+#[test]
+fn baking_nonempty_type_clip_keeps_guides_at_the_outer_level() {
+    for frame in [false, true] {
+        for stroke in [false, true] {
+            let mut doc = Document::new(500.0, 500.0);
+            let paint = if stroke { Paint::solid(Color::BLACK) } else { Paint::None };
+            let style = CharStyle { stroke: paint, stroke_width: 2.0, ..Default::default() };
+            let mut t = TextObject::point(Point::ZERO, "H", style);
+            t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 500.0, 500.0)) };
+            if frame {
+                t.type_path_paint = Some(Box::new(Appearance::default_art()));
+            }
+            let mut text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+            text.appearance.effects.push(offset_10());
+            assert!(crate::reshape::clip_region_path(&text).is_some(), "fixture has a nonempty glyph clip");
+            let guides = vec![
+                Arc::new(Node::new(doc.alloc_id(), NodeKind::RulerGuide { vertical: true, pos: 17.0, angle: 0.0, artboard: None })),
+                Arc::new(Node::new(doc.alloc_id(), NodeKind::RulerGuide { vertical: false, pos: 29.0, angle: 0.0, artboard: None })),
+            ];
+            let mut layer = Node::layer(doc.alloc_id(), "Test", vectorcraft_doc::LayerColor::Preset(0));
+            *layer.children_mut().unwrap() = std::iter::once(Arc::new(text)).chain(guides.iter().cloned()).collect();
+            layer.set_clips(true);
+            let baked = crate::bake_art(&mut doc, &layer).unwrap();
+            let children = baked.children().unwrap();
+            assert!(children.len() >= guides.len(), "guides survive baking");
+            assert_eq!(&children[children.len() - guides.len()..], guides.as_slice(), "guides stay last, outside the glyph clip");
+            assert_eq!(baked.clips(), !frame && !stroke, "only painted wrappers remove outer clipping");
+            let mut all = vec![];
+            ruler_guides_in(&baked, &mut all);
+            assert_eq!(all.len(), guides.len(), "guides occur once");
+        }
+    }
+}
+
+/// Clipping backgrounds keep frame row effects inside the enclosing text effects in both bake routes.
+#[test]
+fn review11_clipping_frame_effect_order() {
+    for row in [false, true] {
+        let mut text = effect_order_type(false);
+        let turn = Effect { id: "distort.transform".into(), params: serde_json::json!({"rotate": 90}), visible: true };
+        let NodeKind::Text(t) = &mut text.kind else { panic!("text") };
+        let ap = t.type_path_paint.as_deref_mut().unwrap();
+        ap.items.retain(|i| i.is_fill());
+        if row {
+            ap.items[0].effects_mut().push(turn);
+        } else {
+            ap.effects.push(turn);
+        }
+        text.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"scaleH": 200}), visible: true });
+        let background = text.clip_paint().background.unwrap();
+        let expected = Rect::new(0.0, 0.0, 80.0, 100.0).size();
+        for bake in [false, true] {
+            let art = if bake {
+                crate::bake_art(&mut Document::new(400.0, 400.0), &background).unwrap()
+            } else {
+                evaluate_container(None, &background).or_else(|| crate::reshape::own_effects_art(None, &background)).unwrap()
+            };
+            let b = art.geometric_bounds().unwrap();
+            assert!((b.width() - expected.width).abs() < 1e-6 && (b.height() - expected.height).abs() < 1e-6, "row={row}, bake={bake}: {b:?}");
+        }
+    }
+}
+
+/// A transformed clipping group's own paint goes inside the glyph clip, above its frame background.
+#[test]
+fn review11_clipping_container_keeps_own_paint() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let mut text = type_h();
+    let NodeKind::Text(t) = &mut text.kind else { panic!("text") };
+    t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)) };
+    t.type_path_paint = Some(Box::new(Appearance::default_art()));
+    let mut group = Node::group(NodeId(81), vec![Arc::new(text)]);
+    group.set_clips(true);
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    group.appearance.set_fill(red.clone());
+    group.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 10}), visible: true });
+    let art = evaluate_container(None, &group).unwrap();
+    let mut found = false;
+    art.walk(&mut |n| found |= n.appearance.fill_paint() == red);
+    assert!(found, "container fill survives the frame-first wrapper");
 }

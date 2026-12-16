@@ -1,0 +1,1 @@
+Paste shows `Couldn't paste from the clipboard: what was copied could not be read` when another app's copy is on the clipboard but can't be read, a busy clipboard reader included, instead of pasting the internal clipboard's last copy (#11299). Headline numbers unchanged.

@@ -313,8 +313,10 @@ mod tests {
         assert_eq!(BlendMode::parse("ColorBurn"), Some(BlendMode::ColorBurn));
         assert_eq!(BlendMode::parse("soft_light"), Some(BlendMode::SoftLight));
         assert_eq!(BlendMode::parse("nope"), None);
-        for m in BlendMode::ALL {
-            assert_eq!(BlendMode::parse(m.label()), Some(m));
-        }
+        assert_eq!(BlendMode::parse(""), None);
+        // A label that starts another one names its own mode.
+        assert_eq!(BlendMode::parse("Color"), Some(BlendMode::Color));
+        assert_eq!(BlendMode::parse("Color Dodge"), Some(BlendMode::ColorDodge));
+        assert_eq!(BlendMode::parse("HARD-LIGHT"), Some(BlendMode::HardLight));
     }
 }

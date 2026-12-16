@@ -193,6 +193,42 @@ pub fn plain(path: PathBuf) -> PathBuf {
     }
 }
 
+/// The real path of the existing file or folder `path` ([`std::fs::canonicalize`]), [`plain`].
+pub fn real_path(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path).map(plain)
+}
+
+/// Whether `a` and `b` are one path: they have the same names in the same order, whatever
+/// separators and `.` names stand between them. On Windows the comparison ignores the letter case
+/// of UTF-8 paths, and a `\\?\` prefix that [`plain`] removes. Links and `..` are not resolved.
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if !cfg!(windows) {
+        return false;
+    }
+    let (a, b) = (plain(a.to_path_buf()), plain(b.to_path_buf()));
+    match (a.to_str(), b.to_str()) {
+        (Some(a), Some(b)) => Path::new(&windows_upper(a)) == Path::new(&windows_upper(b)),
+        _ => false,
+    }
+}
+
+/// `path` with each character in upper case, except those whose upper case is several characters
+/// or is ASCII when they are not (`ı`, `ſ`).
+fn windows_upper(path: &str) -> String {
+    path.chars()
+        .map(|c| {
+            let mut upper = c.to_uppercase();
+            match (upper.next(), upper.next()) {
+                (Some(u), None) if c.is_ascii() || !u.is_ascii() => u,
+                _ => c,
+            }
+        })
+        .collect()
+}
+
 /// The Windows path `p` without its `\\?\` prefix, when it has one for a drive or a share: `C:\…`
 /// for `\\?\C:\…` and `\\server\…` for `\\?\UNC\server\…`.
 pub(crate) fn unprefixed(p: &str) -> Option<String> {

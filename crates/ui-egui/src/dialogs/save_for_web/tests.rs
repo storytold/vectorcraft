@@ -74,6 +74,16 @@ pub(super) fn set(app: &mut VectorcraftApp, key: &str, value: Value) {
     host(app).with(|h| h.set_json_field(&ctx, id, key, value)).unwrap();
 }
 
+#[test]
+fn visible_dialog_options_take_precedence_over_remembered_engine_values() {
+    let options = SaveForWebOptions::default();
+    let shown = serde_json::to_value(&options).unwrap();
+    let kept = json!({"dither": "noise", "engineOnlyOption": true});
+    let settings = settings_of(&options, &Value::Null, &kept, None);
+    assert_eq!(settings["dither"], shown["dither"]);
+    assert_eq!(settings["engineOnlyOption"], kept["engineOnlyOption"]);
+}
+
 /// One frame of the host and the pump; returns what the frame asked the platform to open.
 fn frame_opened(app: &mut VectorcraftApp) -> Vec<String> {
     let ctx = app.ui_ctx.clone().expect("the app has a window");
@@ -184,6 +194,7 @@ fn opens_on_the_active_artboard_with_the_selection_tool_and_exports_it() {
     }
 }
 
+/// The preview and saved pixels follow the chosen artboard, including an Original refresh after a trim toggle.
 #[test]
 fn explicit_artboard_changes_update_the_preview_and_saved_pixels() {
     let dir = vectorcraft_testkit::temp_dir("sfw-explicit-artboard");
@@ -210,6 +221,22 @@ fn explicit_artboard_changes_update_the_preview_and_saved_pixels() {
             app.run("file.saveForWeb", json!({})).unwrap();
         }
     }
+
+    with_trim_inner_lobes(false, || {
+        app.run("file.saveForWeb", json!({})).unwrap();
+        set(&mut app, "view", json!("twoUp"));
+        set(&mut app, "artboard", json!(0));
+        settle(&mut app);
+        assert!(!app.web_export.variants.is_empty());
+        set(&mut app, "view", json!("original"));
+        set(&mut app, "artboard", json!(1));
+        with_trim_inner_lobes(true, || settle(&mut app));
+        let (_, render) = app.web_export.render.as_ref().unwrap();
+        let render = render.as_ref().unwrap();
+        assert_eq!((render.width, render.height), (32, 24));
+        assert!(render.rgba.as_chunks::<4>().0.iter().all(|pixel| *pixel == [0, 0, 255, 255]));
+        assert_eq!(app.web_export.original.unwrap().size, egui::vec2(32.0, 24.0));
+    });
 }
 
 #[test]
@@ -312,6 +339,41 @@ fn save_remembers_and_writes_and_done_only_remembers() {
     assert!(!dir.join("Untitled-1.png").exists());
 }
 
+const CONTROL_VIEW: [&str; 2] = ["`view` (`original`, `optimized`, `twoUp`, `fourUp`)", "`zoom` (`fit` or a scale, 1 for 100%)"];
+const CONTROL_DONE: &str = r#"ui.dialog.set {field: "choice", value: "done"}"#;
+
+#[test]
+fn the_documented_view_fields_and_done_answer_save_for_web() {
+    crate::testing::assert_documented(
+        "docs/control-protocol.md",
+        include_str!("../../../../../docs/control-protocol.md"),
+        &CONTROL_VIEW.into_iter().chain([CONTROL_DONE]).collect::<Vec<_>>(),
+    );
+    let dir = vectorcraft_testkit::temp_dir("sfw-documented");
+    let (mut app, _) = app(&dir, false);
+    app.run("file.saveForWeb", json!({})).unwrap();
+    frame(&mut app);
+    let send = |app: &mut VectorcraftApp, method: &str, params: Value| {
+        let r = crate::testing::control_reply(app, method, params.clone());
+        assert_eq!(r["ok"], true, "{method} {params} is refused: {r}");
+    };
+    assert_ne!(fields(&app)["view"], json!("fourUp"));
+    for (field, value) in [("view", json!("fourUp")), ("zoom", json!(1)), ("format", json!("png24"))] {
+        send(&mut app, "ui.dialog.set", json!({"field": field, "value": value}));
+    }
+    frame(&mut app);
+    assert_eq!((fields(&app)["view"].clone(), fields(&app)["zoom"].as_f64()), (json!("fourUp"), Some(1.0)), "the dialog shows the view and zoom set");
+    let path = dir.join("done.png");
+    send(&mut app, "ui.dialog.set", json!({"field": "path", "value": path}));
+    send(&mut app, "ui.dialog.set", json!({"field": "choice", "value": "done"}));
+    send(&mut app, "ui.dialog.confirm", json!({}));
+    settle(&mut app);
+    assert!(!is_open(&app), "Done closes the dialog");
+    assert_eq!(app.session.last_web_settings().format, vectorcraft_engine::cmd::webexport::WebFormat::Png24, "Done remembers the settings");
+    assert!(!path.exists(), "Done writes no file at the explicit path");
+    assert!(!dir.join("Untitled-1.png").exists(), "Done writes no file");
+}
+
 #[test]
 fn save_for_web_download_waits_for_the_original_drawing() {
     let dir = vectorcraft_testkit::temp_dir("sfw-original-download");
@@ -391,8 +453,7 @@ fn save_for_web_requires_a_fresh_approval_after_file_revert() {
     assert!(std::fs::read(&outputs[0]).unwrap().starts_with(b"\x89PNG"));
 }
 
-/// The remembered Transparency Dither, which the dialog does not show, reaches the file Save writes
-/// and stays remembered after Done.
+/// The remembered Transparency Dither reaches the file Save writes and stays remembered after Done.
 #[test]
 fn save_keeps_the_remembered_transparency_dither() {
     let dir = vectorcraft_testkit::temp_dir("sfw-tdither");
@@ -725,6 +786,7 @@ fn a_browser_preview_skips_a_folder_an_earlier_process_left() {
     assert_eq!(std::fs::read_dir(&root).unwrap().count(), 202);
 }
 
+/// Save for Web reports a missing image when saving, previewing in the browser or optimizing.
 #[test]
 fn saving_says_in_the_status_bar_when_an_image_could_not_be_decoded() {
     const NOTE: &str = "with 1 note: an image couldn't be decoded and is missing from the picture";
@@ -782,6 +844,18 @@ fn saving_says_in_the_status_bar_when_an_image_could_not_be_decoded() {
     desktop.status("");
     desktop.run("file.saveForWeb.browser", json!({"format": "gif"})).unwrap();
     assert!(desktop.ui.status.ends_with(NOTE), "Preview in Browser: {}", desktop.ui.status);
+    let warning = NOTE.strip_prefix("with 1 note: ").unwrap();
+    desktop.run("file.saveForWeb", json!({})).unwrap();
+    settle(&mut desktop);
+    set(&mut desktop, "optimizeOpen", json!(true));
+    settle(&mut desktop);
+    desktop.status("");
+    set(&mut desktop, "optimizeK", json!(64));
+    set(&mut desktop, "optimizeGo", json!(true));
+    settle(&mut desktop);
+    assert!(desktop.web_export.optimized.is_some());
+    assert_eq!(desktop.ui.status, warning);
+    assert_eq!(desktop.ui.status_notes.as_ref().unwrap().1.as_slice(), &[warning]);
     let (mut web, _) = app(&dir, true);
     place(&mut web);
     web.run("file.saveForWeb", json!({"format": "png8"})).unwrap();
@@ -897,4 +971,19 @@ fn optimize_to_file_size_starts_at_the_size_of_the_art_as_it_is_now() {
     settle(&mut app);
     let bytes = fields(&app)["optimizeK"].as_f64().unwrap() * 1024.0;
     assert!(bytes >= after as f64 && bytes < after as f64 + 2.0, "{bytes} for {after}");
+}
+
+/// `file.saveForWeb` without settings opens the dialog whose `key` its params text names, as `ui.inspect` lists it.
+#[test]
+fn params_text_names_the_dialog_key_ui_inspect_lists() {
+    const COMMAND: &str = "file.saveForWeb";
+    let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == COMMAND).expect("registered").3;
+    let dir = vectorcraft_testkit::temp_dir("sfw-dialog-key");
+    let (mut app, _) = app(&dir, false);
+    app.run(COMMAND, json!({})).unwrap();
+    let ctx = app.ui_ctx.clone().unwrap();
+    let ui = crate::control::inspect(&app, &ctx);
+    let key = ui["dialogs"].as_array().and_then(|d| d.last()).and_then(|d| d["key"].as_str()).expect("a dialog with a key");
+    assert_eq!(key, "save-for-web");
+    assert!(doc.contains(&format!("dialog `{key}`")), "{COMMAND} opens `{key}`, which its params text does not name");
 }

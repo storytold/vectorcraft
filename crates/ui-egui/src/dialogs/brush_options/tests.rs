@@ -9,6 +9,102 @@ fn app() -> VectorcraftApp {
     app
 }
 
+#[test]
+fn unchanged_normal_brush_approval_keeps_the_document_and_undo_history_exact() {
+    use crate::tests::panel_harness::Panel;
+
+    for name in ["6 pt. Flat", "Bristle Round", "Confetti", "Arrow", "Diamonds"] {
+        let mut app = app();
+        let params = if name == "Arrow" { json!({"width": 100.25}) } else { json!({}) };
+        // Establish a saved library before testing a normal approval of an existing brush.
+        app.run("brush.options", json!({"name": name, "params": params})).unwrap();
+        let brush = app.run("brush.get", json!({"name": name})).unwrap();
+        let document = app.session.active().unwrap().doc.clone();
+        let revision = app.session.active().unwrap().revision;
+        let undo = app.session.active().unwrap().history.undo.len();
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(vec2(1200.0, 1200.0));
+        panel.app().run("ui.brushOptions", json!({"name": name})).unwrap();
+        panel.frame();
+        panel.click("OK");
+        panel.frame();
+        panel.frame();
+        assert!(!is_open(&panel.app()), "the unchanged {name} dialog closes normally");
+        assert_eq!(panel.app().run("brush.get", json!({"name": name})).unwrap(), brush);
+        let app = panel.app();
+        let st = app.session.active().unwrap();
+        assert_eq!(st.doc, document, "unchanged {name} approval preserves the entire stored library");
+        assert_eq!(st.revision, revision);
+        assert_eq!(st.history.undo.len(), undo, "unchanged {name} approval adds no Undo step");
+    }
+}
+
+#[test]
+fn brush_automation_approval_skips_noop_but_saves_changed_options_in_one_step() {
+    let mut app = app();
+    app.run("brush.options", json!({"name": "Arrow", "params": {"width": 100.25}})).unwrap();
+    let original = app.session.active().unwrap().doc.clone();
+    let revision = app.session.active().unwrap().revision;
+    let undo = app.session.active().unwrap().history.undo.len();
+    open(&mut app, "Arrow");
+    confirm(&mut app).unwrap();
+    assert_eq!(app.session.active().unwrap().doc, original);
+    assert_eq!(app.session.active().unwrap().revision, revision);
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+    for name in [" Arrow ", ""] {
+        open(&mut app, "Arrow");
+        set(&mut app, json!({"name": name}));
+        confirm(&mut app).unwrap();
+        assert_eq!(app.session.active().unwrap().doc, original, "a command-equivalent name does not rewrite the brush");
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+    }
+    open(&mut app, "Arrow");
+    set(&mut app, json!({"width": 110.25}));
+    confirm(&mut app).unwrap();
+    assert_eq!(app.run("brush.get", json!({"name": "Arrow"})).unwrap()["width"], json!(110.25));
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.session.active().unwrap().doc, original);
+}
+
+#[test]
+fn normal_brush_rename_still_saves_and_a_deleted_brush_still_refuses_approval() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    let mut app = app();
+    app.run("brush.options", json!({"name": "Arrow", "params": {}})).unwrap();
+    let original = app.session.active().unwrap().doc.clone();
+    let undo = app.session.active().unwrap().history.undo.len();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(vec2(1200.0, 1200.0));
+    panel.app().run("ui.brushOptions", json!({"name": "Arrow"})).unwrap();
+    panel.frame();
+    panel.click_role("Name", Role::TEXT_INPUT);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("Renamed Arrow");
+    panel.key(Key::Tab, Modifiers::NONE);
+    panel.click("OK");
+    panel.frame();
+    panel.frame();
+    assert!(!is_open(&panel.app()));
+    assert!(panel.app().run("brush.get", json!({"name": "Renamed Arrow"})).is_ok());
+    assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo + 1);
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(panel.app().session.active().unwrap().doc, original);
+
+    open(&mut panel.app(), "Arrow");
+    panel.app().run("brush.delete", json!({"name": "Arrow"})).unwrap();
+    let deleted = panel.app().session.active().unwrap().doc.clone();
+    let undo = panel.app().session.active().unwrap().history.undo.len();
+    assert!(confirm(&mut panel.app()).unwrap_err().contains("no brush named"));
+    assert!(is_open(&panel.app()), "the stale unchanged dialog reports its normal error");
+    assert_eq!(panel.app().session.active().unwrap().doc, deleted);
+    assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo);
+    cancel(&mut panel.app());
+}
+
 fn ctx(app: &VectorcraftApp) -> egui::Context {
     app.ui_ctx.clone().expect("the test app has a context")
 }
@@ -264,6 +360,52 @@ fn canceled_pattern_scale_edits_do_not_reach_the_brush() {
     assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo + 1);
     panel.app().run("edit.undo", json!({})).unwrap();
     assert_eq!(panel.app().run("brush.get", json!({"name": "Diamonds"})).unwrap(), original);
+}
+
+/// Bristle Brush Options' sliders: a held drag ended with Escape leaves the open dialog's field as it
+/// opened, and OK then leaves the brush as it was; a released drag is kept by OK.
+#[test]
+fn canceled_bristle_slider_drags_do_not_reach_the_brush() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    for (key, label, _) in BRISTLE {
+        let mut app = app();
+        let params = json!({"length": 150.0, "density": 50.0, "thickness": 50.0, "opacity": 50.0, "stiffness": 50.0});
+        app.run("brush.options", json!({"name": "Bristle Round", "params": params})).unwrap();
+        let original = app.run("brush.get", json!({"name": "Bristle Round"})).unwrap();
+        let undo = app.session.active().unwrap().history.undo.len();
+        let mut panel = Panel::new(app, draw_hosted_options);
+        panel.room(egui::vec2(1000.0, 1000.0));
+        open(&mut panel.app(), "Bristle Round");
+        panel.frame();
+        let initial = fields_of(&panel.app()).number(key).unwrap();
+        panel.drag_hold_role(label, Role::SLIDER, egui::vec2(40.0, 0.0));
+        assert_ne!(fields_of(&panel.app()).number(key), Some(initial), "the held drag previews another {key}");
+        panel.key(Key::Escape, Modifiers::NONE);
+        panel.release();
+        assert!(is_open(&panel.app()));
+        assert_eq!(fields_of(&panel.app()).number(key), Some(initial), "the canceled drag restores the opening {key}");
+        panel.click("OK");
+        panel.frame();
+        assert!(!is_open(&panel.app()));
+        assert_eq!(panel.app().run("brush.get", json!({"name": "Bristle Round"})).unwrap(), original, "OK after a canceled {key} drag");
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo);
+
+        open(&mut panel.app(), "Bristle Round");
+        panel.frame();
+        panel.drag_hold_role(label, Role::SLIDER, egui::vec2(40.0, 0.0));
+        panel.release();
+        let accepted = fields_of(&panel.app()).number(key).unwrap();
+        assert_ne!(accepted, initial);
+        panel.click("OK");
+        panel.frame();
+        assert_eq!(panel.app().run("brush.get", json!({"name": "Bristle Round"})).unwrap()[key], accepted);
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo + 1);
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(panel.app().run("brush.get", json!({"name": "Bristle Round"})).unwrap(), original);
+    }
 }
 
 /// What a step of the table expects at a JSON pointer of the saved brush.
@@ -602,6 +744,99 @@ fn brush_key_color_eyedropper_updates_the_open_dialog() {
     assert_ne!(fields_of(&app).bool("keyColorPick"), Some(true), "the pick is over");
 }
 
+#[test]
+fn the_key_color_eyedropper_samples_the_original_art_in_the_brush_preview() {
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app();
+    app.run("paint.setFill", json!({"color": "#d03368"})).unwrap();
+    app.run("paint.setStroke", json!({"none": true})).unwrap();
+    let shape = app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": 70, "height": 20})).unwrap()["id"].clone();
+    app.run("brush.new", json!({"name": "Preview color", "type": "art", "ids": [shape]})).unwrap();
+    app.select_tool("paintbrush");
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(vec2(1200.0, 1200.0));
+    open(&mut panel.app(), "Preview color");
+    set(&mut panel.app(), json!({"colorization": "hueShift", "keyColor": "#446688", "keyColorPick": true}));
+    panel.frame();
+    assert_eq!(panel.app().session.tool_id(), "eyedropper");
+    let blank = panel.rect("Sample Key Color from Brush Preview").left_top() + vec2(1.0, 1.0);
+    panel.click_at(blank);
+    assert_eq!(fields_of(&panel.app()).bool("keyColorPick"), Some(true), "transparent space keeps sampling active");
+    assert_eq!(panel.app().session.tool_id(), "eyedropper");
+    panel.click("Sample Key Color from Brush Preview");
+    panel.frame();
+    let app = panel.app();
+    let fields = fields_of(&app);
+    assert_eq!(preview_key_color(&fields).to_hex(), "#d03368");
+    assert_eq!(app.session.tool_id(), "paintbrush");
+    assert_ne!(fields.bool("keyColorPick"), Some(true));
+    assert!(is_open(&app));
+}
+
+#[test]
+fn sampling_the_scatter_preview_uses_source_color_and_preserves_jitter_settings() {
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app();
+    app.run("paint.setFill", json!({"color": "#d03368"})).unwrap();
+    app.run("paint.setStroke", json!({"none": true})).unwrap();
+    let shape = app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": 90, "height": 22})).unwrap()["id"].clone();
+    app.run("brush.new", json!({"name": "Preview color", "type": "scatter", "ids": [shape]})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(vec2(1200.0, 1200.0));
+    open(&mut panel.app(), "Preview color");
+    set(
+        &mut panel.app(),
+        json!({"colorization": "hueShift", "keyColor": "#446688", "keyColorPick": true,
+               "hueJitter": 90, "saturationJitter": 50, "brightnessJitter": 30}),
+    );
+    panel.frame();
+    panel.click("Sample Key Color from Brush Preview");
+    panel.frame();
+
+    let mut app = panel.app();
+    let fields = fields_of(&app);
+    assert_eq!(preview_key_color(&fields).to_hex(), "#d03368");
+    assert_ne!(fields.bool("keyColorPick"), Some(true));
+    confirm(&mut app).unwrap();
+    let brush = app.run("brush.get", json!({"name": "Preview color"})).unwrap();
+    assert_eq!(brush["hue_jitter"], 90.0);
+    assert_eq!(brush["saturation_jitter"], 50.0);
+    assert_eq!(brush["brightness_jitter"], 30.0);
+}
+
+fn preview_key_color(fields: &DialogFields) -> vectorcraft_color::Color {
+    serde_json::from_value(brush_art_options::params(fields)["colorization"]["key"].clone()).expect("the preview supplied a color")
+}
+
+#[test]
+fn sampling_the_brush_preview_preserves_the_document_rgb_profile() {
+    use crate::tests::panel_harness::Panel;
+    use vectorcraft_color::cms;
+
+    let mut app = app();
+    app.run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+    let source = json!({"model": "rgb", "r": 1.0, "g": 0.0, "b": 0.0});
+    app.run("paint.setFill", json!({"color": source})).unwrap();
+    app.run("paint.setStroke", json!({"none": true})).unwrap();
+    let shape = app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": 70, "height": 20})).unwrap()["id"].clone();
+    app.run("brush.new", json!({"name": "Preview color", "type": "art", "ids": [shape]})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(vec2(1200.0, 1200.0));
+    open(&mut panel.app(), "Preview color");
+    set(&mut panel.app(), json!({"colorization": "hueShift", "keyColor": "#446688", "keyColorPick": true}));
+    panel.frame();
+    panel.click("Sample Key Color from Brush Preview");
+
+    let actual = json!(preview_key_color(&fields_of(&panel.app())));
+    for channel in ["r", "g", "b"] {
+        let expected = source[channel].as_f64().unwrap();
+        let got = actual[channel].as_f64().unwrap();
+        assert!((got - expected).abs() < 0.01, "Display P3 channel {channel}: got {got}, expected {expected}");
+    }
+}
+
 /// #8024: the first Escape ends the Key Color pick and returns to the tool that armed it, leaving
 /// Brush Options open with its Key Color. The dialog half (Escape ends a sampling row before it
 /// cancels the dialog) is the framework's; this is the app half.
@@ -702,18 +937,15 @@ fn pattern_options_tiles_open_empty_and_show_the_brushs_own_tile() {
 
 #[test]
 fn pattern_tile_menus_use_document_patterns_and_side_none_keeps_dialog_open() {
+    use craft_geom::Rect;
     use std::sync::Arc;
     use vectorcraft_doc::{Node, PatternDef};
-    use vectorcraft_geom::Rect;
 
     let mut app = app();
     app.session
         .edit("Pattern", |doc, _| {
-            let art = Node::path(
-                doc.alloc_id(),
-                vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 4.0)),
-                vectorcraft_doc::Appearance::default_art(),
-            );
+            let art =
+                Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 4.0)), vectorcraft_doc::Appearance::default_art());
             doc.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 4.0), ..PatternDef::new("Wide", vec![Arc::new(art)]) });
             Ok(())
         })
@@ -780,19 +1012,16 @@ fn pattern_tile_menus_use_document_patterns_and_side_none_keeps_dialog_open() {
 
 #[test]
 fn new_pattern_brush_keeps_a_tile_swatch_choice() {
+    use craft_geom::Rect;
     use std::sync::Arc;
     use vectorcraft_doc::{Node, PatternDef};
-    use vectorcraft_geom::Rect;
 
     let mut app = app();
     app.run("shape.rectangle", json!({"x":0,"y":0,"width":20,"height":4})).unwrap();
     app.session
         .edit("Pattern", |doc, _| {
-            let art = Node::path(
-                doc.alloc_id(),
-                vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 4.0)),
-                vectorcraft_doc::Appearance::default_art(),
-            );
+            let art =
+                Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 4.0)), vectorcraft_doc::Appearance::default_art());
             doc.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 4.0), ..PatternDef::new("Wide", vec![Arc::new(art)]) });
             Ok(())
         })
@@ -826,7 +1055,7 @@ fn pattern_options_keep_the_corner_art_a_corner_borrows() {
 
 #[test]
 fn pattern_options_preview_and_save_borrowed_corner_before_clearing_source() {
-    use vectorcraft_geom::Rect;
+    use craft_geom::Rect;
 
     let mut app = app();
     let chain = app.run("brush.get", json!({"name": "Chain"})).unwrap();
@@ -854,18 +1083,15 @@ fn pattern_options_preview_and_save_borrowed_corner_before_clearing_source() {
 
 #[test]
 fn pattern_options_borrowed_swatch_corner_keeps_its_frame() {
+    use craft_geom::Rect;
     use std::sync::Arc;
     use vectorcraft_doc::{Node, PatternDef};
-    use vectorcraft_geom::Rect;
 
     let mut app = app();
     app.session
         .edit("Pattern", |doc, _| {
-            let art = Node::path(
-                doc.alloc_id(),
-                vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 4.0)),
-                vectorcraft_doc::Appearance::default_art(),
-            );
+            let art =
+                Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 4.0)), vectorcraft_doc::Appearance::default_art());
             doc.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 4.0), ..PatternDef::new("Corner", vec![Arc::new(art)]) });
             Ok(())
         })
@@ -885,9 +1111,9 @@ fn pattern_options_borrowed_swatch_corner_keeps_its_frame() {
 
 #[test]
 fn pattern_options_selects_swatches_with_reserved_names() {
+    use craft_geom::Rect;
     use std::sync::Arc;
     use vectorcraft_doc::{Node, PatternDef};
-    use vectorcraft_geom::Rect;
 
     let mut app = app();
     let names = ["none", "original", "autoCentered", "autoBetween", "autoSliced", "autoOverlap"];
@@ -896,7 +1122,7 @@ fn pattern_options_selects_swatches_with_reserved_names() {
             for name in names {
                 let art = Node::path(
                     doc.alloc_id(),
-                    vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 4.0)),
+                    craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 4.0)),
                     vectorcraft_doc::Appearance::default_art(),
                 );
                 doc.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 4.0), ..PatternDef::new(name, vec![Arc::new(art)]) });
@@ -1136,6 +1362,30 @@ fn options_of_selected_object_keep_the_modes_they_show_when_a_value_changes() {
     assert_eq!(drawn_modes(&app, c, "6 pt. Flat")[0], Variation::Fixed);
 }
 
+/// With a member of a compound selected, Brush Options opens on the compound's brush and Options of
+/// Selected Object edits the compound's stroke.
+#[test]
+fn a_compounds_member_opens_the_compounds_brush() {
+    for make in ["object.compoundPath.make", "object.compoundShape.make"] {
+        let mut app = app();
+        let members = [50.0, 100.0].map(|y| brushed_line(&mut app, y, "6 pt. Flat"));
+        select(&mut app, &members);
+        let compound = app.run(make, json!({})).unwrap()["id"].as_u64().unwrap();
+        let member_appearance = |app: &VectorcraftApp| app.session.active().unwrap().doc.node(NodeId(members[0])).unwrap().appearance.clone();
+        let before = member_appearance(&app);
+        app.run("brush.apply", json!({"name": "Arrow", "ids": [compound]})).unwrap();
+        app.run("brush.setCurrent", json!({"name": "Dots"})).unwrap();
+        select(&mut app, &members[..1]);
+        assert_eq!(target(&app).as_deref(), Some("Arrow"), "{make}");
+        assert!(object_available(&app), "{make}");
+        app.run("ui.brushObjectOptions", json!({})).unwrap();
+        set(&mut app, json!({"width": 150}));
+        confirm(&mut app).unwrap();
+        assert_eq!(own_options(&app, compound), json!({"width": 150.0}), "{make}");
+        assert_eq!(member_appearance(&app), before, "{make}: the selected member keeps its appearance");
+    }
+}
+
 #[test]
 fn options_of_selected_object_show_what_a_path_can_set_for_each_type() {
     let mut app = app();
@@ -1196,4 +1446,26 @@ fn options_of_selected_object_change_nothing_after_another_document_became_activ
     assert_eq!(own_options(&app, other), json!({}), "the second document's path keeps the brush's settings");
     app.run("document.activate", json!({"index": 0})).unwrap();
     assert_eq!(own_options(&app, a), json!({}), "the first document's path keeps the brush's settings");
+}
+
+#[test]
+fn object_options_follow_targeted_layers_selected_objects() {
+    let mut app = app();
+    let path = NodeId(brushed_line(&mut app, 40.0, "Arrow"));
+    app.run("brush.setCurrent", json!({"name": "Dots"})).unwrap();
+    let layer = app.session.active().unwrap().doc.parent_of(path).unwrap();
+    for (visible, locked, available) in [(true, false, true), (false, false, false), (true, true, false)] {
+        app.session
+            .edit("Object availability", |d, _| {
+                let n = d.node_mut(path).unwrap();
+                n.visible = visible;
+                n.locked = locked;
+                Ok(())
+            })
+            .unwrap();
+        app.run("layer.target", json!({"id": layer.0})).unwrap();
+        assert_eq!(object_available(&app), available, "visible={visible}, locked={locked}");
+        assert_eq!(target(&app).as_deref(), Some(if available { "Arrow" } else { "Dots" }));
+        assert_eq!(app.run("brush.objectOptions", json!({})).is_ok(), available);
+    }
 }

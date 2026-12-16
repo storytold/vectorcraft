@@ -23,6 +23,9 @@ mkdir -p "$STAGE"
 # launcher is craft-common-actions' canonical template rendered for this app (scripts/nightly_app.py
 # launcher); the formats package.sh stages keep their own launcher.
 cp "$NIGHTLY_GUI" "$STAGE/vectorcraft-bin"
+# Stripped as package.sh strips every other Linux package. Unstripped, the nightly-profile GUI is about
+# 506 MiB, close to nightly-archive.py's 512 MiB limit for one member; stripped it is about 376 MiB.
+strip "$STAGE/vectorcraft-bin" || nightly_die 'could not strip the staged GUI'
 chmod 755 "$STAGE/vectorcraft-bin"
 cp "$ROOT/packaging/linux/nightly-tar-launch.sh" "$STAGE/vectorcraft"
 chmod 755 "$STAGE/vectorcraft"

@@ -5,17 +5,17 @@
 
 use craft::behavior::ColumnWidth;
 use craft::keymap::CommandRef;
-use craft::ui::contract::{Show as _, ShowContainer as _};
+use craft::ui::contract::{Gap, Show as _, ShowContainer as _};
 use craft::ui::display::{Divider, Picture};
 use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::list::ThumbAspect;
 use craft::ui::menu::PanelRow;
 use craft::ui::runtime::commands::{CommandState, CommandStates};
+use craft_geom::Point;
 use egui::Ui;
 use serde_json::Value;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{NodeKind, Unit};
-use vectorcraft_geom::Point;
 use vectorcraft_tools::Readout;
 
 use super::{current_paints, mixed_paints, swatches};
@@ -127,7 +127,7 @@ struct Shown<'a> {
     origin: Point,
     /// The document point under the pointer.
     pointer: Point,
-    /// The sides and the center of the selection's bounding box.
+    /// The page-aligned dimensions and the center of the selection's turned bounding box.
     size: Option<(f64, f64, Point)>,
     readout: Option<&'a Readout>,
     /// Show Options is on.
@@ -205,9 +205,8 @@ fn shared_type(app: &VectorcraftApp) -> Option<(String, f64, f64)> {
 /// What the panel shows for the document, the tool in use and the selection.
 pub(crate) fn lines(app: &mut VectorcraftApp, ctx: &egui::Context) -> InfoLines {
     let options = !app.ui.info_hide_options;
-    // W and H are the sides of the bounding box the Transform panel shows, measured as Use Preview
-    // Bounds says.
-    let size = app.selection_box().map(|b| (b.rect.width(), b.rect.height(), b.center()));
+    // W and H match Transform. With Show Options, D and A are measured from the turned box's center.
+    let size = app.selection_box().zip(app.selection_page_box()).map(|(turned, page)| (page.rect.width(), page.rect.height(), turned.center()));
     let readout = app.session.tool_readout();
     let rows = Rows::of(&Shown {
         units: app.session.general_unit(),
@@ -249,34 +248,43 @@ const HALVES: &[ColumnWidth] = &[ColumnWidth::fill(1.0); 2];
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let l = lines(app, ui.ctx());
     let mut copy = None;
-    // Two equal halves of the panel, as the reference app's columns were.
-    let _ = Grid::new(HALVES).show(ui, |ui, _| {
-        for column in [&l.left, &l.right] {
-            Stack::new().show(ui, |ui, _| {
-                for s in column {
-                    if mono(ui, s) {
-                        copy = Some(s.clone());
+    // The numbers, the paints and the type are groups a section gap sets apart from the dividers between them.
+    Stack::new().fill_width().gap(Gap::Section).show(ui, |ui, _| {
+        Stack::new().fill_width().show(ui, |ui, _| {
+            // Two equal halves of the panel, as the reference app's columns were.
+            let _ = Grid::new(HALVES).show(ui, |ui, _| {
+                for column in [&l.left, &l.right] {
+                    Stack::new().show(ui, |ui, _| {
+                        for s in column {
+                            if mono(ui, s) {
+                                copy = Some(s.clone());
+                            }
+                        }
+                    });
+                }
+            });
+            for s in l.zoom.iter().chain(&l.brush) {
+                if mono(ui, s) {
+                    copy = Some(s.clone());
+                }
+            }
+        });
+        Divider::horizontal().show(ui);
+        Stack::new().fill_width().show(ui, |ui, _| {
+            copy = paint_block(ui, &l.fill).or(copy.take());
+            copy = paint_block(ui, &l.stroke).or(copy.take());
+        });
+        if let Some((font, size)) = &l.type_block {
+            Divider::horizontal().show(ui);
+            Stack::new().fill_width().show(ui, |ui, _| {
+                for value in [font, size] {
+                    if mono(ui, value) {
+                        copy = Some(value.clone());
                     }
                 }
             });
         }
     });
-    for s in l.zoom.iter().chain(&l.brush) {
-        if mono(ui, s) {
-            copy = Some(s.clone());
-        }
-    }
-    Divider::horizontal().show(ui);
-    copy = paint_block(ui, &l.fill).or(copy);
-    copy = paint_block(ui, &l.stroke).or(copy);
-    if let Some((font, size)) = &l.type_block {
-        Divider::horizontal().show(ui);
-        for value in [font, size] {
-            if mono(ui, value) {
-                copy = Some(value.clone());
-            }
-        }
-    }
     if let Some(text) = copy {
         app.clipboard_out = Some(text);
         app.status("Copied the value");
@@ -387,6 +395,25 @@ mod tests {
         assert!(has(&mut app, "W: 100 pt") && has(&mut app, "H: 100 pt"), "{:?}", texts(&mut app));
         run(&mut app, "prefs.set", json!({"key": "usePreviewBounds", "value": true}));
         assert!(has(&mut app, "W: 110 pt") && has(&mut app, "H: 110 pt"), "{:?}", texts(&mut app));
+    }
+
+    #[test]
+    fn info_measures_the_page_size_and_the_distance_from_the_turned_box() {
+        let mut app = app_with_rect();
+        run(&mut app, "path.create", json!({"d": "M20 20 L120 20 L20 60 Z"}));
+        run(&mut app, "object.rotate", json!({"angle": 45}));
+        let page = app.selection_page_box().unwrap();
+        let turned = app.selection_box().unwrap();
+        assert!(page.center().distance(turned.center()) > 1.0);
+        app.ui.info_hide_options = false;
+        app.hover_doc = Some(turned.center() + craft_geom::Vec2::new(30.0, -40.0));
+
+        let info = lines(&mut app, &crate::testing::ui_context());
+        let units = app.session.general_unit();
+        assert!(info.left.contains(&format!("D: {}", units.format(50.0))), "{:?}", info.left);
+        assert!(info.right.iter().any(|value| value == "A: 53.1°"), "{:?}", info.right);
+        assert_eq!(info.right[0], format!("W: {}", units.format(page.rect.width())));
+        assert_eq!(info.right[1], format!("H: {}", units.format(page.rect.height())));
     }
 
     #[test]
