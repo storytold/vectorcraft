@@ -754,22 +754,24 @@ fn gradient_proxy_skips_a_graph_with_only_generated_paint() {
     assert_eq!(s.proxy_source_id(false), Some((editable, None)));
 }
 
+fn freeform_frame(s: &mut Session, x: f64, count: usize) -> NodeId {
+    use vectorcraft_doc::{Appearance, NodeKind};
+
+    let reply = s.execute("text.create", &json!({"x": x, "y": 100, "area": {"width": 100, "height": 100}, "text": "Frame"})).unwrap();
+    let id = NodeId(reply["id"].as_u64().unwrap());
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("expected a type frame") };
+    t.type_path_paint = Some(Box::new(Appearance::basic(marked_gradient(GradientKind::Freeform, x, count), Paint::None, 0.0)));
+    id
+}
+
 #[test]
 fn gradient_annotator_excludes_generated_type_paths_in_a_mixed_selection() {
-    use vectorcraft_doc::{Appearance, NodeKind};
     use vectorcraft_tools::Overlay;
 
     let mut s = session();
-    let frame = |s: &mut Session, x: f64, count: usize| {
-        let reply = s.execute("text.create", &json!({"x": x, "y": 100, "area": {"width": 100, "height": 100}, "text": "Frame"})).unwrap();
-        let id = NodeId(reply["id"].as_u64().unwrap());
-        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-        let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("expected a type frame") };
-        t.type_path_paint = Some(Box::new(Appearance::basic(marked_gradient(GradientKind::Freeform, x, count), Paint::None, 0.0)));
-        id
-    };
-    let generated = frame(&mut s, 20.0, 2);
-    let editable = frame(&mut s, 200.0, 4);
+    let generated = freeform_frame(&mut s, 20.0, 2);
+    let editable = freeform_frame(&mut s, 200.0, 4);
     wrap_in_graph_design(std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc), generated);
     let view = ViewInfo::default();
     s.select_tool("gradient", view).unwrap();
@@ -792,6 +794,34 @@ fn gradient_annotator_excludes_generated_type_paths_in_a_mixed_selection() {
     let before = node(&s, generated).clone();
     s.execute("paint.freeform.setPoint", &json!({"index": 0, "color": "#f00000"})).unwrap();
     assert_eq!(node(&s, generated), &before);
+}
+
+#[test]
+fn freeform_queries_and_implicit_point_edits_skip_generated_type_paths() {
+    let mut s = session();
+    let generated = freeform_frame(&mut s, 20.0, 2);
+    let editable = freeform_frame(&mut s, 200.0, 4);
+    wrap_in_graph_design(std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc), generated);
+    s.select_tool("selection", ViewInfo::default()).unwrap();
+    s.execute("select.typePath", &json!({"ids": [generated.0, editable.0]})).unwrap();
+
+    let generated_before = node(&s, generated).clone();
+    let editable_points = |s: &Session| node(s, editable).type_path_shape().unwrap().proxy_freeform(false, None).unwrap().0;
+    let before = editable_points(&s);
+    let index = before.points.len() - 1;
+    s.execute("paint.freeform.selectPoint", &json!({"index": index})).unwrap();
+    assert_eq!(s.selected_freeform_point(), Some(index));
+    assert_eq!(s.proxy_freeform(false).unwrap().0, before);
+    let reported = s.execute("paint.freeform.get", &json!({})).unwrap();
+    assert_eq!(reported["points"].as_array().unwrap().len(), before.points.len());
+    assert_eq!(reported["selected"], json!(index));
+
+    s.execute("paint.freeform.setPoint", &json!({"opacity": 0.25})).unwrap();
+    let after = editable_points(&s);
+    assert_eq!(after.points[index].opacity, 0.25);
+    assert_eq!(node(&s, generated), &generated_before);
+    let reported = s.execute("paint.freeform.get", &json!({})).unwrap();
+    assert_eq!(reported["points"][index]["opacity"], json!(0.25));
 }
 
 /// The active row is resolved against the editable frames only, so the proxy and the annotator show

@@ -1544,6 +1544,7 @@ pub(super) fn select_and_remember(s: &mut Session, cmd: &str, p: &Value, ids: Ve
         params: selection_params(p),
         objects: sel.objects.clone(),
         target: sel.target,
+        undone_target: None,
         type_paths: sel.is_type_paths(),
         reference: refn.map(|n| n.id),
         appearance_item: s.appearance_item().and_then(|i| Some((i, refn?.appearance.items.get(i)?.clone()))),

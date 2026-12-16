@@ -294,6 +294,63 @@ fn reselect_source_restores_a_type_path_and_a_targeted_layer() {
     assert_eq!(s.doc().unwrap().last_selection_cmd.as_ref().unwrap().target, None);
 }
 
+#[test]
+fn reselect_graphic_style_ignores_a_layer_id_reused_after_undo() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 800, "height": 600}));
+    let first = rect(&mut s, 20.0, 20.0, "#ff0000");
+    run(&mut s, "graphicStyle.new", json!({"id": first.0, "name": "Red"}));
+    let second = rect(&mut s, 40.0, 20.0, "#0000ff");
+    run(&mut s, "graphicStyle.new", json!({"id": second.0, "name": "Blue"}));
+
+    let layer = id(&run(&mut s, "layer.new", json!({"top": true})));
+    run(&mut s, "graphicStyle.apply", json!({"id": layer.0, "name": "Red"}));
+    run(&mut s, "layer.target", json!({"id": layer.0}));
+    run(&mut s, "select.same.graphicStyle", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, [first]);
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc().unwrap().last_selection_cmd.as_ref().unwrap().target, Some(layer));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc().unwrap().doc.node(layer).is_none());
+
+    let replacement = id(&run(&mut s, "layer.new", json!({"top": true})));
+    assert_eq!(replacement, layer);
+    run(&mut s, "graphicStyle.apply", json!({"id": replacement.0, "name": "Blue"}));
+    for command in ["edit.undo", "edit.undo", "edit.redo", "edit.redo"] {
+        run(&mut s, command, json!({}));
+    }
+    run(&mut s, "select.none", json!({}));
+    assert!(s.execute("select.reselect", &json!({})).is_err());
+    assert_eq!(s.doc().unwrap().selection, Default::default());
+}
+
+#[test]
+fn reselect_graphic_style_restores_the_targeted_layer_after_redo() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 800, "height": 600}));
+    let first = rect(&mut s, 20.0, 20.0, "#ff0000");
+    run(&mut s, "graphicStyle.new", json!({"id": first.0, "name": "Red"}));
+
+    let layer = id(&run(&mut s, "layer.new", json!({"top": true})));
+    run(&mut s, "graphicStyle.apply", json!({"id": layer.0, "name": "Red"}));
+    run(&mut s, "layer.target", json!({"id": layer.0}));
+    assert!(s.doc().unwrap().selection.objects.is_empty());
+    run(&mut s, "select.same.graphicStyle", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, [first]);
+
+    for command in ["edit.undo", "edit.undo"] {
+        run(&mut s, command, json!({}));
+    }
+    assert!(s.doc().unwrap().doc.node(layer).is_none());
+    for command in ["edit.redo", "edit.redo"] {
+        run(&mut s, command, json!({}));
+    }
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "select.reselect", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, [first]);
+}
+
 /// The walk visits the objects it visited before, in the same order and with the same objects left
 /// out, and hands each the node that `Document::parent_of` names for it.
 #[test]

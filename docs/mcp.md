@@ -6501,8 +6501,10 @@ reference. If art is already selected or targeted, Reselect repeats the command 
 
 `select.same.graphicStyle` uses the targeted layer's linked style, even for an empty layer. Otherwise it uses the
 linked style of the first selected object that can be selected. After Deselect, Reselect restores the layer reference
-and repeats the query. If the layer was deleted, surviving reference objects supply the style. A replay that fails
-leaves nothing selected and keeps the current layer and the highlighted Layers panel rows.
+and repeats the query. If Undo removes the layer and Redo brings it back, Reselect can use that layer again. A new
+undo step recorded while the layer is absent discards the saved layer reference. If the layer was deleted,
+surviving reference objects supply the style. A replay that fails leaves nothing selected and keeps the current
+layer and the highlighted Layers panel rows.
 
 `select.similar {by?}` is the Control bar's Select Similar Objects button and the Select Similar Options menu beside it
 ([help](https://help.adobe.com/archive/en_US/illustrator/cs5/illustrator_cs5_help.pdf#page=165)). It selects the
@@ -8544,7 +8546,8 @@ linked:
 `graphicStyle.new` can make a style from it, and `graphicStyle.redefine` leaves its look as it was and unlinks it,
 whether it is the source or a linked object. `graphicStyle.list` returns each style with the ids linked to it and reports
 the linked style of the appearance target or first selected object. `select.same.graphicStyle` selects the objects linked
-to the targeted layer's graphic style, or to the first selected object's style when no layer is targeted.
+to the targeted layer's graphic style, or to the style of the first selected object that can be selected when no layer
+is targeted.
 Styles keep placed gradients relative to the bounds of the object they were made from, and each object a
 style is applied to gets them at the same place relative to its own bounds.
 

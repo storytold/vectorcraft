@@ -21,6 +21,8 @@ pub struct LastSelectionCommand {
     pub params: Value,
     pub objects: Vec<NodeId>,
     pub target: Option<NodeId>,
+    /// Redo can restore this layer target.
+    pub(crate) undone_target: Option<NodeId>,
     pub type_paths: bool,
     /// The object a Select Same command took its reference from, when it had one.
     pub reference: Option<NodeId>,
@@ -962,6 +964,9 @@ impl DocState {
             &mut group.redo
         });
         self.history.clear_redo(group_redo);
+        if let Some(last) = &mut self.last_selection_cmd {
+            last.undone_target = None;
+        }
         self.history.trim();
     }
     /// Whether the interaction whose selection snapshot `selection` points to was canceled. Only an interaction
