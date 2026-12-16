@@ -19029,8 +19029,13 @@ stops when every such shape matches the fonts it has read. It leaves out files l
 faces past 2 GiB read or 500,000 glyphs drawn in all. A file is read for the search and then released; a font whose
 glyphs match a shape, or complete the glyphs of a split compound path with the fonts found before it, is loaded from
 what the search read, without the family's other files. A font whose file now has another size or modification
-time than when the search read it is not loaded and is not found; the next search reads the file as it is now. The
-fonts found are then matched with every selected shape, the shapes that matched already included, as the first 96 fonts are. A plain
+time than when the search read it is not loaded and is not found; the next search reads the file as it is now. Retype
+loads the fonts that match a split compound path together. If any of their files changed after the search read them,
+or if another font of the same family, style and version as one of the earlier fonts loaded after that font was read,
+none of the fonts in that group loads. When Retype checks the font that completes the match, it uses the glyphs of any
+already loaded font of the same family, style and version to match the shape again. If the shape still matches, Retype
+can load the earlier fonts with it. The fonts found are then matched with every selected shape, the shapes that matched
+already included, as the first 96 fonts are. A plain
 shape (one contour of up to four straight edges, such as a rectangle or a hyphen) does not start the search, and
 matches only a font the other shapes found. With `installed: false` the installed fonts are not read; `installed` true, omitted or null reads them,
 and any other value is an error. The result's `installed` is `{read, skipped}`: the installed faces compared, and the
