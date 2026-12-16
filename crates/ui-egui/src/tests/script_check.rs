@@ -1,11 +1,10 @@
 //! File › Scripts › Check Script… (`ui.checkScript`): the report on a script written for the reference
-//! app, read without running it, in the framework's hosted report; File › Open of `.jsx`, `.jsxinc`
-//! and `.jsxbin` files.
+//! app, read without running it. File › Open and the script picker show the same report.
 
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
 
-use super::picks::{poll, scripted};
+use super::picks::{poll, scripted, scripted_browser};
 use crate::{VectorcraftApp, dialogs, io, menus};
 
 /// An app reading files from disk, whose window has a dialog host.
@@ -100,6 +99,8 @@ fn each_kind_of_file_draws_its_verdict() {
         ("a.jsx", b"import a from 'a';\n".as_slice(), "module"),
         ("a.jsx", b"\0\0\0".as_slice(), "notText"),
         ("a.jsx", b"".as_slice(), "script"),
+        ("a.js", b"var color = 1;\n".as_slice(), "script"),
+        ("a.MJS", b"export default 1;\n".as_slice(), "module"),
     ] {
         let mut app = app();
         io::open_bytes(&mut app, name, bytes, None).unwrap();
@@ -111,6 +112,39 @@ fn each_kind_of_file_draws_its_verdict() {
         }
         frame(&app);
     }
+}
+
+#[test]
+fn the_browser_script_picker_reports_oversized_files() {
+    let mut app = app();
+    let picker = scripted_browser(&mut app);
+    let ctx = window(&app);
+    let ask = |app: &mut VectorcraftApp| {
+        assert_eq!(menus::run_ui_command(app, "ui.checkScript", &json!({})).unwrap().unwrap()["pending"], "fileDialog");
+    };
+    ask(&mut app);
+    picker.answer_contents(&[]);
+    poll(&mut app, &ctx);
+    assert!(app.dialogs().unwrap().with(|h| h.open_dialogs().is_empty()));
+
+    ask(&mut app);
+    picker.answer_contents(&[("normal.js", b"var x = 1;")]);
+    poll(&mut app, &ctx);
+    assert_eq!(name(&app), "normal.js");
+    assert!(fields(&app)["groups"].to_string().contains("Needs nothing beyond plain JavaScript"));
+    close_all(&app);
+
+    ask(&mut app);
+    let oversized = vec![b' '; (8 << 20) + 512];
+    picker.answer_contents(&[("large.mjs", &oversized)]);
+    poll(&mut app, &ctx);
+    assert_eq!(name(&app), "large.mjs");
+    let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 900.0))), ..Default::default() };
+    let host = app.dialogs().unwrap();
+    ctx.run_ui(raw.clone(), |ui| host.with(|h| h.run(ui))).textures_delta.clear();
+    let mut out = ctx.run_ui(raw, |ui| host.with(|h| h.run(ui)));
+    out.textures_delta.clear();
+    assert!(crate::tests_labels::text_shapes(&out).iter().any(|(t, _)| t.galley.text() == "Too large to check"));
 }
 
 #[test]
@@ -149,7 +183,7 @@ fn file_open_of_a_script_checks_it_with_what_it_includes() {
     assert_eq!(requests.len(), 1);
     let filters: Vec<(&str, Vec<&str>)> =
         requests[0].filters.iter().map(|f| (f.name.as_str(), f.extensions.iter().map(String::as_str).collect())).collect();
-    assert_eq!(filters, [("Scripts", vec!["jsx", "jsxinc", "jsxbin"])]);
+    assert_eq!(filters, [("Scripts", vec!["js", "mjs", "jsx", "jsxinc", "jsxbin"])]);
     picker.answer(&[&path]);
     let ctx = window(&app);
     poll(&mut app, &ctx);

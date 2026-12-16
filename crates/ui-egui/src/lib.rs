@@ -334,6 +334,8 @@ pub struct VectorcraftApp {
     pub(crate) print_dialog: dialogs::print::PrintDialogs,
     /// The Save PDF dialog's record, while it is open.
     pub(crate) save_pdf: Option<dialogs::save_pdf::SavePdfOpen>,
+    /// Summary checks dropped while they were encoding, also by a closed Save PDF dialog: the next one waits for them.
+    pub(crate) pdf_checks_settling: dialogs::save_pdf::SettlingChecks,
     /// The open dialogs of the Object menu.
     pub(crate) object_dialogs: dialogs::object_dialogs::ObjectDialogs,
     /// The open dialogs of the colour area.
