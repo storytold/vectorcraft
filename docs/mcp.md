@@ -320,8 +320,9 @@ anchors**. For example, `Á=A+´@300:720` places A at the origin and adds the
 acute accent with X and Y offsets of 300 and 720 font units. The composed
 glyph uses the first component's advance and horizontal placement, including
 custom metrics and automatic margins. Set glyph metrics on the first component
-instead of the composed glyph. Edits to either source artboard appear in the
-next preview and export.
+instead of the composed glyph. If a glyph or one of its weight masters uses a
+custom TrueType bearing, draw the glyph and all its weight masters. Edits to
+either source artboard appear in the next preview and export.
 
 Use `A=top:300:700` as a base anchor and assign a matching `top` or
 `bottom` mark anchor to the accent artboard. For example, with `´=top:0:0`
@@ -335,13 +336,17 @@ Spacing accent glyphs keep their artboard advances when used as components.
 Anchors move horizontally with their source outlines when automatic margins
 or a custom left bearing move the outline.
 An anchor on a composed glyph follows the first component's shift.
-A spacing glyph must start with a component with an advance.
+A spacing glyph must start with a component with a nonzero advance. Save
+Settings checks custom advances inherited through nested component recipes.
 If you assign a weight master to a spacing glyph, the master must have a nonzero advance.
 Mark-positioning anchors stay fixed as weight changes. When both a glyph
 and one of its weight masters supply active positioning anchors, their roles,
 classes, and coordinates must match after margins have been fitted.
 **Save Settings** stores recipes before the artwork is finished. Preview
 and export require empty target artboards and drawn component sources.
+TrueType kerning suggestions include sources of composed weight masters when
+custom metrics require TrueType outline measurement. CFF kerning suggestions
+allow unfinished weight rules such as `B=`.
 
 Automation accepts `components`, `baseAnchors`, and `markAnchors` in
 `features`. Separate recipes or anchors with commas. Each field accepts

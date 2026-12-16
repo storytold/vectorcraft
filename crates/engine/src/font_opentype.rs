@@ -1,6 +1,6 @@
 use crate::font_design::Letters;
 use crate::font_metadata::FontMetadata;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use unicode_script::{Script as WritingSystem, UnicodeScript};
 use write_fonts::{
     FontBuilder,
@@ -329,25 +329,22 @@ impl Features {
         self.apply_features(letters, false, !auto_space)
     }
 
-    /// Composes the glyphs that a kerning sample uses from outlines that already carry their placements.
-    pub(crate) fn apply_spacing(&self, letters: &mut Letters, sample: &str) -> Result<(), String> {
-        self.check_composed_metrics()?;
-        letters.plan.anchors = self.component_plan(letters, Some(sample), true, &|_| 0)?;
-        Ok(())
-    }
-
-    /// The characters a kerning sample needs measured, with component sources in place of composed glyphs.
-    pub(crate) fn kerning_sources(&self, sample: &str) -> Result<String, String> {
-        let mut used: std::collections::BTreeSet<char> = sample.chars().collect();
-        crate::font_components::include_sources(&mut used, &self.components)?;
-        let composed = crate::font_components::targets(&self.components)?;
-        Ok(used.into_iter().filter(|ch| !composed.contains(ch)).collect())
-    }
-
-    fn check_composed_metrics(&self) -> Result<(), String> {
+    pub(crate) fn check_composed_metrics(&self) -> Result<(), String> {
         let composed = crate::font_components::targets(&self.components)?;
         if let Some(ch) = self.glyph_metrics.keys().find(|ch| composed.contains(ch)) {
             return Err(format!("Set glyph metrics on the first component instead of the composed glyph.\n{ch}"));
+        }
+        if composed.is_empty() || self.glyph_metrics.is_empty() || self.true_type_bearings == Some(false) {
+            return Ok(());
+        }
+        // Custom bearings measure the drawn weight masters together before components are joined.
+        for (base, masters) in self.metric_masters()? {
+            let family = || std::iter::once(base).chain(masters.iter().copied());
+            if family().any(|ch| self.glyph_metrics.contains_key(&ch))
+                && let Some(ch) = family().find(|ch| composed.contains(ch))
+            {
+                return Err(format!("Draw the weight masters of a glyph with custom metrics instead of composing them.\n{ch}"));
+            }
         }
         Ok(())
     }
@@ -672,42 +669,73 @@ impl Features {
         self.true_type_bearings != Some(false) && self.glyph_metrics.keys().any(|ch| letters.contains_key(ch))
     }
 
+    pub(crate) fn kerning_outline_sources(
+        &self,
+        sample: &str,
+        masters: &BTreeMap<char, Vec<char>>,
+    ) -> Result<(BTreeSet<char>, BTreeSet<char>), String> {
+        let mut sampled: BTreeSet<_> = sample.chars().collect();
+        crate::font_components::include_sources(&mut sampled, &self.components)?;
+        let mut required = sampled.clone();
+        if !masters.is_empty() {
+            let composed = crate::font_components::targets(&self.components)?;
+            required.extend(sampled.iter().filter_map(|ch| masters.get(ch)).flatten().copied().filter(|ch| composed.contains(ch)));
+            if required.len() != sampled.len() {
+                crate::font_components::include_sources(&mut required, &self.components)?;
+            }
+        }
+        Ok((sampled, required))
+    }
+
     pub(crate) fn apply_kerning_metrics(&self, letters: &mut Letters, sample: &str) -> Result<(), String> {
         self.validate_metrics(letters)?;
+        self.check_composed_metrics()?;
         self.apply_advances(letters);
         let cff = self.true_type_bearings == Some(false);
         if !cff && !self.kerning_uses_true_type_outlines(letters) {
+            letters.plan.anchors = self.component_plan(letters, Some(sample), true, &|_| 0)?;
             return Ok(());
         }
         let masters = if cff { BTreeMap::new() } else { self.metric_masters()? };
-        let weight_sources: std::collections::BTreeSet<_> = masters.values().flatten().copied().collect();
-        let sampled: std::collections::BTreeSet<_> = sample.chars().collect();
-        let mut positioned = Vec::new();
-        for &ch in &sampled {
-            let Some((source, _)) = letters.get(&ch) else { continue };
+        let weight_sources: BTreeSet<_> = masters.values().flatten().copied().collect();
+        // Component sources are measured too. Composed glyphs are joined first and converted afterward, as export does.
+        let (sampled, required) = self.kerning_outline_sources(sample, &masters)?;
+        let position = |letters: &Letters, ch: char| -> Result<Option<(craft_geom::BezPath, i32)>, String> {
+            let Some((source, _)) = letters.get(&ch) else { return Ok(None) };
             let metric = self.glyph_metrics.get(&ch);
-            let (path, offset) = if cff {
-                Self::cff_kerning_outline(source, metric).map_err(|error| format!("{error}\n{ch}"))?
-            } else {
-                let sources = masters.get(&ch).into_iter().flatten().copied();
-                let glyph = match Self::true_type_metric_outline(letters, ch, sources) {
-                    // A master with no custom bearing can still be measured from its source path.
-                    Err(_) if metric.is_none() && !masters.contains_key(&ch) && weight_sources.contains(&ch) => continue,
-                    result => result?,
-                };
-                let offset = metric.map_or(0, |metric| crate::font_design::bearing_translation(&glyph, metric.left_bearing));
-                let glyph = crate::font_design::translate_glyph(glyph, offset)?;
-                (crate::font_design::glyph_path(&glyph).ok_or("Remove stray points and collapsed contours.")?, offset)
+            if cff {
+                return Self::cff_kerning_outline(source, metric).map(Some).map_err(|error| format!("{error}\n{ch}"));
+            }
+            let sources = masters.get(&ch).into_iter().flatten().copied();
+            let glyph = match Self::true_type_metric_outline(letters, ch, sources) {
+                // A master with no custom bearing can still be measured from its source path.
+                Err(_) if metric.is_none() && !masters.contains_key(&ch) && weight_sources.contains(&ch) => return Ok(None),
+                result => result?,
             };
-            positioned.push((ch, path, offset));
+            let offset = metric.map_or(0, |metric| crate::font_design::bearing_translation(&glyph, metric.left_bearing));
+            let glyph = crate::font_design::translate_glyph(glyph, offset)?;
+            Ok(Some((crate::font_design::glyph_path(&glyph).ok_or("Remove stray points and collapsed contours.")?, offset)))
+        };
+        // Glyphs with custom metrics are placed first. Their weight families contain no composed glyphs.
+        let mut positioned = Vec::new();
+        for &ch in required.iter().filter(|ch| self.glyph_metrics.contains_key(ch)) {
+            if let Some((path, offset)) = position(letters, ch)? {
+                positioned.push((ch, path, offset));
+            }
+        }
+        // Components join the unconverted sources at their placements, as export does, and anchors
+        // follow the same offsets. Composed weight masters of sampled glyphs are joined as well.
+        let offsets: BTreeMap<_, _> = positioned.iter().map(|(ch, _, offset)| (*ch, *offset)).collect();
+        let joined: String = required.into_iter().collect();
+        letters.plan.anchors = self.component_plan(letters, Some(&joined), true, &|ch| offsets.get(&ch).copied().unwrap_or(0))?;
+        for &ch in sampled.iter().filter(|ch| !self.glyph_metrics.contains_key(ch)) {
+            if let Some((path, offset)) = position(letters, ch)? {
+                positioned.push((ch, path, offset));
+            }
         }
         // Every placement measures the original paths, including any sampled master.
-        for (ch, path, offset) in positioned {
+        for (ch, path, _) in positioned {
             letters.glyphs.get_mut(&ch).ok_or("Enter one mapped character.")?.0 = path;
-            // Anchors drawn on the artboard follow the outline to its placement.
-            if offset != 0 {
-                *letters.fitted_offsets.entry(ch).or_default() += f64::from(offset);
-            }
         }
         // Use the visible fill of the positioned outlines. For CFF, resolving before
         // rounding could snap intersections that the exported outline leaves fractional.

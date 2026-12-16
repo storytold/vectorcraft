@@ -214,6 +214,9 @@ fn resolve(ch: char, sources: &Sources<'_>, cache: &mut BTreeMap<char, Glyph>, w
     let get = |part: &char| cache.get(part).unwrap_or(&inputs[part]);
     let base = parts[0].0;
     let advance = if anchors.attaches(ch) || anchors.attaches(base) { 0 } else { get(&base).1 };
+    if advance == 0 && !is_nonspacing_mark(ch) {
+        return Err(format!("Start a spacing glyph with a component that has an advance.\n{ch}"));
+    }
     let mut paths = Vec::new();
     for (part, [x, y]) in parts {
         let path = &get(part).0;
@@ -326,7 +329,11 @@ pub(crate) fn apply(
             parts.push((part, placement));
         }
         let first_components = std::iter::successors(origins.get(&ch).copied(), |source| origins.get(source).copied());
-        if !is_nonspacing_mark(ch) && first_components.take(8).any(|source| anchors.attaches(source)) {
+        if !is_nonspacing_mark(ch)
+            && first_components
+                .take(8)
+                .any(|source| anchors.attaches(source) || !origins.contains_key(&source) && letters.get(&source).is_some_and(|glyph| glyph.1 == 0))
+        {
             return Err(format!("Start a spacing glyph with a component that has an advance.\n{ch}"));
         }
         if !(1..=8).contains(&parts.len()) || composites.insert(ch, parts).is_some() {
