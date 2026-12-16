@@ -1328,6 +1328,13 @@ impl HoldShortcutTest {
         }
     }
 
+    fn system_shortcut(&mut self, now: f64, delay: f64) {
+        self.settle_wait(now, delay);
+        if !matches!(self.feedback, HoldTestFeedback::Passed | HoldTestFeedback::TooShort) {
+            self.feedback = HoldTestFeedback::SystemShortcut;
+        }
+    }
+
     fn modifiers_changed(&mut self, modifiers: egui::Modifiers, now: f64, delay: f64) {
         if self.modifiers.alt != modifiers.alt
             || self.modifiers.ctrl != modifiers.ctrl
@@ -1440,8 +1447,7 @@ pub(crate) fn capture_hold_test_input(app: &mut VectorcraftApp, ctx: &egui::Cont
                         test.release_quarantined(current);
                     }
                     if *pressed && (modifiers.command || modifiers.ctrl || modifiers.mac_cmd) {
-                        test.settle_wait(now, delay);
-                        test.feedback = HoldTestFeedback::SystemShortcut;
+                        test.system_shortcut(now, delay);
                     } else {
                         test.key_event(current, *pressed, *repeat, now, delay);
                     }
@@ -2330,6 +2336,24 @@ mod tests {
         test.key_event(c, true, false, 11.0, 0.25);
         test.settle_wait(11.25, 0.25);
         assert_eq!(test.feedback, HoldTestFeedback::Passed, "the settled press still passes at the inclusive delay");
+    }
+
+    #[test]
+    fn system_shortcut_keeps_the_measured_result_and_warns_when_nothing_was_measured() {
+        let a = HeldTestKey { logical: egui::Key::A, physical: Some(egui::Key::A) };
+        let mut test = HoldShortcutTest::default();
+
+        test.system_shortcut(10.0, 0.25);
+        assert_eq!(test.feedback, HoldTestFeedback::SystemShortcut, "an initial unsupported chord gets the explanatory warning");
+
+        test.clear_press();
+        test.key_event(a, true, false, 11.0, 0.25);
+        test.system_shortcut(11.25, 0.25);
+        assert_eq!(test.feedback, HoldTestFeedback::Passed, "a chord after the delay preserves the measured pass");
+
+        test.key_event(a, true, false, 12.0, 0.25);
+        test.system_shortcut(12.1, 0.25);
+        assert_eq!(test.feedback, HoldTestFeedback::TooShort, "a chord before the delay preserves the measured early release result");
     }
 
     #[test]
