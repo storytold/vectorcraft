@@ -6273,13 +6273,13 @@ fn masked_text_object_and_page() -> (String, Document) {
     let style = vectorcraft_doc::CharStyle { size: 14.0, ..Default::default() };
     let first = page.layers[0].id;
     for (i, (s, y)) in [("Hi", 38.5), ("there", 53.0), ("now", 67.5)].into_iter().enumerate() {
-        let t = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::new(58.5, y), s, style.clone());
+        let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(58.5, y), s, style.clone());
         let mut n = Node::new(page.alloc_id(), NodeKind::Text(Box::new(t)));
         if i == 0 {
             let fill = vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(vectorcraft_color::Paint::solid(
                 vectorcraft_color::Color::rgb(0.5, 0.5, 0.5),
             )));
-            let rect = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(-10.0, -10.0, 110.0, 110.0));
+            let rect = craft_geom::shapes::rectangle(craft_geom::Rect::new(-10.0, -10.0, 110.0, 110.0));
             let mask_art = Node::path(page.alloc_id(), rect, vectorcraft_doc::Appearance { items: vec![fill], ..Default::default() });
             n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask_art, true)));
         }
@@ -6296,7 +6296,7 @@ fn masked_text_object_and_page() -> (String, Document) {
 #[test]
 fn a_masked_text_object_masks_each_of_its_page_parts_once() {
     let (art, page) = masked_text_object_and_page();
-    let (d, w, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0);
+    let (d, w, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
     assert!(read, "{w:?}");
     let mut parts = vec![];
     d.walk(|n| {
@@ -6317,7 +6317,7 @@ fn a_masked_text_object_masks_each_of_its_page_parts_once() {
         }
         unmask(l);
     }
-    let ink = |doc: &Document, r: vectorcraft_geom::Rect| -> f64 {
+    let ink = |doc: &Document, r: craft_geom::Rect| -> f64 {
         let px = vectorcraft_render::Renderer::new().render_region(doc, r, 4.0, true);
         px.pixels.chunks(4).map(|p| f64::from(255 - p[1])).sum()
     };
@@ -6333,7 +6333,7 @@ fn a_masked_text_object_masks_each_of_its_page_parts_once() {
 #[test]
 fn masked_type_past_the_budget_for_mask_copies_comes_from_the_pdf_part() {
     let (art, page) = masked_text_object_and_page();
-    let (_, w, read) = super::native::with_mask_copies(0, || crate::layered_ai(&private(&art), page, vec![], false, false, 1.0));
+    let (_, w, read) = super::native::with_mask_copies(0, || crate::layered_ai(&private(&art), page, vec![], false, false, 1.0)).unwrap();
     assert!(!read, "{w:?}");
     assert!(w.iter().any(|n| n.contains("layers weren't read") && n.contains("opacity masks") && crate::is_loss(n)), "{w:?}");
 }

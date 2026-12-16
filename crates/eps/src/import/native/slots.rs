@@ -851,7 +851,7 @@ mod tests {
     #[test]
     fn a_masked_slot_hands_its_opacity_mask_to_its_type() {
         let mut doc = Document::new(100.0, 100.0);
-        let art = Node::path(doc.alloc_id(), vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 60.0)), Default::default());
+        let art = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 60.0)), Default::default());
         let mask = vectorcraft_doc::OpacityMask::new(art, true);
         let text = |doc: &mut Document, x: f64| {
             let t = vectorcraft_doc::TextObject::point(Point::new(x, 50.0), "SCHOOL", Default::default());
@@ -914,7 +914,7 @@ mod tests {
     #[test]
     fn copies_of_slot_masks_stay_within_one_budget() {
         let mut doc = Document::new(100.0, 100.0);
-        let art = Node::path(doc.alloc_id(), vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 60.0)), Default::default());
+        let art = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 60.0)), Default::default());
         let mask = vectorcraft_doc::OpacityMask::new(art, true);
         let own = vectorcraft_doc::OpacityMask::new(Node::group(doc.alloc_id(), vec![]), false);
         // A part with a mask of its own and two plain parts: the second plain part takes a copy.
@@ -949,7 +949,7 @@ mod tests {
     #[test]
     fn slots_in_a_group_share_the_budget_for_mask_copies() {
         let mut doc = Document::new(100.0, 100.0);
-        let art = Node::path(doc.alloc_id(), vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 60.0)), Default::default());
+        let art = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 60.0)), Default::default());
         let mask = vectorcraft_doc::OpacityMask::new(art, true);
         let weight = ai::art_weight(&mask.art);
         // Each slot's page parts: one with a mask of its own and two plain ones, which take one copy.
