@@ -23,7 +23,7 @@ fn thin_arc() -> BezPath {
 #[test]
 fn a_thin_stroke_uses_the_trimmed_outline_on_a_tight_turn() {
     use crate::effects::stroke::{line_outline_untrimmed, with_trim_inner_lobes};
-    use kurbo::{Point, Shape as _};
+    use kurbo::Point;
 
     let (width, tol) = (0.3, 0.125);
     let path = thin_arc();

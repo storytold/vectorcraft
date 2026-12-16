@@ -985,3 +985,42 @@ fn review10_clip_frame_background_precedes_glyph_clip() {
         }
     }
 }
+
+#[test]
+fn pattern_merge_reports_lobe_fallbacks_only_from_retained_art() {
+    use vectorcraft_effects::stroke::{record_raster_lobe_fallback, with_raster_lobe_fallbacks};
+
+    let fill = Rect::new(0.0, 0.0, 200.0, 100.0);
+    let mut d = doc_with(200.0, 100.0, vec![path(shapes::rectangle(fill), pattern("images"), Paint::None, 0.0)]);
+    let ordinary = image_node(&mut d, png(4, 4, [0, 0, 0, 255]), 4, 4, Affine::translate((20.0, 20.0)));
+    let tracked = image_node(&mut d, png(4, 4, [255, 0, 0, 255]), 4, 4, Affine::translate((150.0, 20.0)));
+    let NodeKind::Image(im) = &tracked.kind else { panic!("expected an image") };
+    let bytes = d.image_blob(im).unwrap().bytes.clone();
+    let mut def = PatternDef::new("images", vec![Arc::new(ordinary.clone()), Arc::new(tracked)]);
+    def.tile = fill;
+    d.patterns.push(def);
+    let left = Rect::new(0.0, 0.0, 100.0, 100.0);
+    with_raster_lobe_fallbacks(|| {
+        record_raster_lobe_fallback(&bytes);
+        let outputs = export_regions(&d, &[left, fill], Kind::Emf).unwrap();
+        for (out, expected) in outputs.iter().zip([false, true]) {
+            assert!(out.warnings.iter().any(|w| w.contains("written as their tiles")), "{:?}", out.warnings);
+            assert_eq!(out.warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES), expected, "{:?}", out.warnings);
+        }
+    });
+
+    let mut kept = path(shapes::rectangle(Rect::new(20.0, 30.0, 25.0, 35.0)), red(), Paint::None, 0.0);
+    kept.extras_mut().baked_stroke_lobes = true;
+    d.patterns[0].art = vec![Arc::new(kept.clone())];
+    let out = export(&d, left, Kind::Emf).unwrap();
+    assert!(out.warnings.iter().any(|w| w.contains("one shape for each part of the tile")), "{:?}", out.warnings);
+    assert!(out.warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES), "{:?}", out.warnings);
+
+    // A report from earlier artwork survives a rejected trial.
+    d.patterns[0].art = vec![Arc::new(ordinary)];
+    kept.id = d.alloc_id();
+    d.insert(Some(d.layers[0].id), 0, kept).unwrap();
+    let out = export(&d, left, Kind::Emf).unwrap();
+    assert!(out.warnings.iter().any(|w| w.contains("written as their tiles")), "{:?}", out.warnings);
+    assert!(out.warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES), "{:?}", out.warnings);
+}

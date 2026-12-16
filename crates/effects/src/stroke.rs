@@ -153,11 +153,11 @@ pub fn note_baked_compound_lobe_fallback(n: &vectorcraft_doc::Node) {
 
 /// Sets whether the stroke outlines of [`line_outline`], [`outline_region`] and [`for_writer`]
 /// leave out the inner lobes of tight turns, for the whole process (Preferences › General › Trim
-/// Inner Stroke Lobes on Tight Curves, off by default). Where a stroke's half width is more than
-/// the radius a curve turns with, each point of the curve paints out to half the width on both
-/// sides, and on the inner side that reaches past the center of the turn: the swept area then
-/// holds a lobe beyond the centers. Set, the inner side stops at the centers, so such a curve
-/// paints its outer band and its caps. Off, every outline is the swept area, as before.
+/// Inner Stroke Lobes on Tight Curves, off by default). For a solid, centered stroke, a
+/// turn whose radius is less than half the stroke width sweeps past its center and can
+/// paint a lobe there. With trimming on, the inner side of a qualifying turn stops at
+/// the center of curvature. Outlining can still retain the full stroke if a trimmed
+/// outline cannot be filled.
 pub fn set_trim_inner_lobes(on: bool) {
     let mut trim = TRIM_INNER_LOBES.lock().unwrap_or_else(PoisonError::into_inner);
     if *trim != on {
@@ -311,6 +311,13 @@ pub fn has_inner_lobe(line: &BezPath, st: &StrokeLayer, width: f64, tol: f64) ->
 pub fn loses_inner_lobe(bp: &BezPath, st: &StrokeLayer) -> bool {
     let width = aligned_width(st, is_closed(bp));
     (st.profile.is_some() || may_have_inner_lobe(bp, st, width)) && lobe_outline(&stroke_pieces(bp, st).line, st, width, OUTLINE_TOL).is_some()
+}
+
+/// Whether trimming removes an inner lobe when a centered stroke of constant `width` follows
+/// the full path with its dash pattern applied.
+pub fn centered_stroke_loses_inner_lobe(bp: &BezPath, st: &StrokeLayer, width: f64) -> bool {
+    let centered = StrokeLayer { align: StrokeAlign::Center, profile: None, ..st.clone() };
+    has_inner_lobe(bp, &centered, width, OUTLINE_TOL)
 }
 
 /// The trimmed [`line_outline`] of `st` along `line` at `width` and `tol`, when trimming leaves out

@@ -898,10 +898,15 @@ impl<'a> Scene<'a> {
     /// The DXF lineweight nearest to `width` points (scaled with the drawing when asked).
     fn lineweight(&mut self, width: f64) -> i32 {
         let hundredths = self.hundredths(width);
-        let max = LINEWEIGHTS[LINEWEIGHTS.len() - 1];
-        if hundredths > f64::from(max) + 5.0 {
+        if hundredths > f64::from(LINEWEIGHTS[LINEWEIGHTS.len() - 1]) + 5.0 {
             self.warn(WIDE_LINES);
         }
+        Self::nearest_lineweight(hundredths)
+    }
+
+    /// The DXF lineweight nearest to `hundredths` of a millimeter.
+    fn nearest_lineweight(hundredths: f64) -> i32 {
+        let max = LINEWEIGHTS[LINEWEIGHTS.len() - 1];
         LINEWEIGHTS.into_iter().min_by(|a, b| (f64::from(*a) - hundredths).abs().total_cmp(&(f64::from(*b) - hundredths).abs())).unwrap_or(max)
     }
 
@@ -918,6 +923,17 @@ impl<'a> Scene<'a> {
     fn line_keeps_width(&self, width: f64) -> bool {
         let v = self.o.version;
         !v.handles() || (v.r2000() && self.hundredths(width).round() <= f64::from(LINEWEIGHTS[LINEWEIGHTS.len() - 1]))
+    }
+
+    /// The width in points of the line written for a stroke `width` points wide: the R12
+    /// polyline width, or the lineweight from 2000. R13 and R14 lines have no width.
+    fn written_line_width(&self, width: f64) -> Option<f64> {
+        let v = self.o.version;
+        if v.r2000() {
+            Some(f64::from(Self::nearest_lineweight(self.hundredths(width))) / self.hundredths(1.0))
+        } else {
+            (!v.handles()).then_some(width)
+        }
     }
 
     /// A linetype for dash pattern `d` (one per distinct pattern).
@@ -997,14 +1013,24 @@ impl<'a> Scene<'a> {
                 return;
             }
             self.warn(STROKE_TRIMMED_LOBES_FALLBACK);
-        } else if !plain {
-            self.warn(STROKE_EXTRAS);
-        } else if !plain_along {
-            self.warn(STROKE_TRIMMED_LOBES);
+        } else {
+            self.warn_stroke_losses(bp, st, plain);
         }
         let linetype = st.dash.as_ref().filter(|d| d.is_dashed()).map(|d| self.linetype(d));
         let style = self.style(rgb, st.opacity, Some(st.width), linetype);
         self.lines(bp, &style, st.width);
+    }
+
+    fn warn_stroke_losses(&mut self, bp: &BezPath, st: &StrokeLayer, plain: bool) {
+        if !plain {
+            self.warn(STROKE_EXTRAS);
+        }
+        if st.brush.is_none()
+            && stroke::trims_inner_lobes()
+            && self.written_line_width(st.width).is_some_and(|width| stroke::centered_stroke_loses_inner_lobe(bp, st, width))
+        {
+            self.warn(STROKE_TRIMMED_LOBES);
+        }
     }
 
     fn brush_art(&mut self, bp: &BezPath, st: &StrokeLayer) -> Option<Vec<Node>> {

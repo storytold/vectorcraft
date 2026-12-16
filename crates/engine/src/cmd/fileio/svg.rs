@@ -244,11 +244,7 @@ fn encode_flattening(
     // Render effects SVG cannot represent faithfully, including source-model Darkness shadows.
     let filters = opts.profile != vectorcraft_svg::Profile::Tiny12;
     let flatten = |source: &Document| {
-        if links {
-            crate::cmd::rasterfx::flatten_svg_link_effects(source, filters)
-        } else {
-            (flatten(source, filters), None)
-        }
+        if links { crate::cmd::rasterfx::flatten_svg_link_effects(source, filters) } else { (flatten(source, filters), None) }
     };
     // Preparation attaches fallbacks to the artwork or image pixels it produced.
     // Check any remaining preparation warning against the selected source art.
@@ -485,7 +481,9 @@ fn selected_artboards_report_only_their_raster_outline_fallbacks() {
             assert_eq!(propagated, expected, "{p}");
             assert_eq!(svg.warnings.iter().filter(|w| *w == STROKE_OUTLINE_LOBES).count(), usize::from(expected), "{p}");
         }
-        assert!(encode_flattening(&doc, &json!({"artboard": 2}), false, LinkBase::default(), |_, _| panic!("validation precedes flattening")).is_err());
+        assert!(
+            encode_flattening(&doc, &json!({"artboard": 2}), false, LinkBase::default(), |_, _| panic!("validation precedes flattening")).is_err()
+        );
 
         let mut shape = doc.node(bad).unwrap().clone();
         shape.id = doc.alloc_id();

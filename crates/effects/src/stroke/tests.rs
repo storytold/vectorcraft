@@ -929,3 +929,28 @@ fn trimming_leaves_out_only_the_inner_lobe_of_a_tight_arc() {
     assert!(!gentle_lobes, "an arc twice as wide as the stroke has room");
     assert_eq!(gentle_trimmed.elements(), gentle_swept.elements(), "and trimming leaves it as it is");
 }
+
+#[test]
+fn collinear_cubic_with_endpoint_handles_keeps_its_outline() {
+    let path = BezPath::from_svg("M0 0 C0 0 30 40 30 40").unwrap();
+    let st = kurbo::Stroke::new(20.0);
+    let (untrimmed, _) = expand::expand_lobes(&path, &st, OUTLINE_TOL, false);
+    let (trimmed, lobes) = expand::expand_lobes(&path, &st, OUTLINE_TOL, true);
+    assert!(!lobes);
+    assert_eq!(trimmed.elements(), untrimmed.elements());
+}
+
+#[test]
+fn nearly_collinear_turns_keep_the_same_lobe_classification_at_each_fit() {
+    let st = StrokeLayer::new(Paint::solid(Color::BLACK), 20.0);
+    for (svg, has_lobe) in [("M0 0 C1 0 1 .005 0 .005", true), ("M0 0 C1 0 1 0 0 0", false)] {
+        let path = BezPath::from_svg(svg).unwrap();
+        for tol in [0.001, OUTLINE_TOL] {
+            assert_eq!(has_inner_lobe(&path, &st, st.width, tol), has_lobe, "{svg} at {tol}");
+        }
+        for trim in [true, false] {
+            let written = with_trim_inner_lobes(trim, || for_writer(&path, &st));
+            assert_eq!(matches!(written.shape, WrittenShape::Fill(_)), trim && has_lobe, "{svg} with trimming {trim}");
+        }
+    }
+}

@@ -1051,7 +1051,19 @@ fn job_for_stamped(s: &Session, st: &DocState, plan: SavePlan, stamped: Option<i
     super::access::check_native_images(cmd, plan.format.id, &st.doc, crate::cmd::links::LinkBase::of(st), &checked)?;
     let redact_paths = !plan.path_given;
     let link_paths = (st.path.clone(), st.links_from.clone());
-    Ok(SaveJob { plan, doc, params, recording_options, snapshot, trim_inner_lobes, source: st.doc.clone(), link_paths, stamped, boards, redact_paths })
+    Ok(SaveJob {
+        plan,
+        doc,
+        params,
+        recording_options,
+        snapshot,
+        trim_inner_lobes,
+        source: st.doc.clone(),
+        link_paths,
+        stamped,
+        boards,
+        redact_paths,
+    })
 }
 
 impl SaveJob {

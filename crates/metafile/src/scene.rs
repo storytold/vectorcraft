@@ -423,29 +423,14 @@ impl<'a> Scene<'a> {
                 self.opacity *= opacity.clamp(0.0, 1.0);
                 self.ops.push(Op::Clip { path: bp.clone(), rule });
                 self.nest += 1;
-                let mut chunks = Vec::new();
-                let (whole, left, gradient_px, warned) = (self.whole_tiles, self.tiles_left, self.gradient_px_left, self.warnings.len());
-                self.whole_tiles = per_tile.is_some();
-                for (i, t) in tiles.iter().enumerate() {
-                    if per_tile.is_some_and(|k| k > 0 && i % k == 0) {
-                        chunks.push(self.ops.len());
-                    }
-                    self.node(t, true);
-                }
-                self.whole_tiles = whole;
-                let merged = per_tile.is_some() && merge_tiles(&mut self.ops, &chunks);
-                // Tiles that couldn't merge are written as before, their parts off the page left out.
-                if per_tile.is_some() && !merged {
-                    if let Some(&first) = chunks.first() {
-                        self.ops.truncate(first);
-                    }
-                    // Patterns and gradients inside the tiles take from their budgets once, and
-                    // only the second pass reports what it wrote.
-                    self.tiles_left = left;
-                    self.gradient_px_left = gradient_px;
-                    self.warnings.truncate(warned);
+                let merged = if let Some(per_tile) = per_tile {
+                    self.try_merge_tiles(&tiles, per_tile)
+                } else {
+                    let whole = std::mem::replace(&mut self.whole_tiles, false);
                     tiles.iter().for_each(|t| self.node(t, true));
-                }
+                    self.whole_tiles = whole;
+                    false
+                };
                 self.nest -= 1;
                 if !tiles.is_empty() {
                     self.warn(if merged { PATTERN_SHAPES } else { PATTERN_TILES });
@@ -455,6 +440,38 @@ impl<'a> Scene<'a> {
             }
             p => self.flat_fill(bp, rule, p, opacity),
         }
+    }
+
+    /// Try whole tiles first. If they cannot merge, replay the visible parts with the
+    /// original budgets and diagnostics.
+    fn try_merge_tiles(&mut self, tiles: &[Node], per_tile: usize) -> bool {
+        let (first, whole, left, gradient_px, warned) =
+            (self.ops.len(), self.whole_tiles, self.tiles_left, self.gradient_px_left, self.warnings.len());
+        self.whole_tiles = true;
+        let mut chunks = Vec::new();
+        let (_, fallback) = stroke::without_lobe_fallback(|| {
+            stroke::with_lobe_fallback(|| {
+                for (i, tile) in tiles.iter().enumerate() {
+                    if i.is_multiple_of(per_tile) {
+                        chunks.push(self.ops.len());
+                    }
+                    self.node(tile, true);
+                }
+            })
+        });
+        self.whole_tiles = whole;
+        if merge_tiles(&mut self.ops, &chunks) {
+            if fallback {
+                stroke::note_lobe_fallback();
+            }
+            return true;
+        }
+        self.ops.truncate(first);
+        self.tiles_left = left;
+        self.gradient_px_left = gradient_px;
+        self.warnings.truncate(warned);
+        tiles.iter().for_each(|t| self.node(t, true));
+        false
     }
 
     /// Fill `bp` with one colour for `paint` at `opacity`.

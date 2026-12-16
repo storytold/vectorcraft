@@ -1293,10 +1293,9 @@ fn load_preview(
         app.session.poll_fonts();
         let format = if postscript { "postscript" } else { "pdf" };
         let params = json!({ "settings": settings, "format": format });
-        let result = with_trim_inner_lobes(trim & 1 != 0, || {
-            vectorcraft_engine::cmd::print::preview_with_art(&app.session, &params, &mut open.preview_art)
-        })
-        .map_err(|e| e.to_string());
+        let result =
+            with_trim_inner_lobes(trim & 1 != 0, || vectorcraft_engine::cmd::print::preview_with_art(&app.session, &params, &mut open.preview_art))
+                .map_err(|e| e.to_string());
         let previous_art = open.preview.as_ref().and_then(|(_, p)| p.as_ref().as_ref().ok()).map(|(_, art)| art);
         if !previous_art.zip(result.as_ref().ok()).is_some_and(|(previous, (_, art))| Arc::ptr_eq(previous, art)) {
             clear_preview_textures(open);

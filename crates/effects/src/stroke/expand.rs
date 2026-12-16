@@ -205,13 +205,10 @@ impl Expander<'_> {
             return;
         }
         let cutoff = if self.trim { OUTLINE_TOL } else { self.tol };
-        // Use the finer fitting tolerance for straightening and keep coarse fits
-        // from simplifying curves before they reach the lobe test.
-        let turns = folds(&c, self.tol.min(cutoff));
         // A curve too small to have directions goes straight between its turns, if any.
         if [c.p0, c.p1, c.p2].iter().all(|p| (c.p3 - *p).hypot2() <= SHORT2) {
             let mut join = self.style.join;
-            for p in turns.unwrap_or_else(|| vec![c.p3]) {
+            for p in folds(&c, self.tol.min(cutoff)).unwrap_or_else(|| vec![c.p3]) {
                 self.line_joined(join, p);
                 join = Join::Round;
             }
@@ -220,33 +217,45 @@ impl Expander<'_> {
         let (t0, t1) = ends(&c);
         self.join(self.style.join, t0, (c.p3 - c.p0).hypot());
         self.dir = t0.normalize();
-        if let Some(turns) = turns {
+        // A nearly straight fold can still make a tight turn. Classify it on the
+        // original curve before replacing it with straight segments.
+        let parts = if self.trim && !is_collinear(&c) { tight_parts(&c, self.half, cutoff, self.tol) } else { Vec::new() };
+        if parts.is_empty()
+            && let Some(turns) = folds(&c, self.tol.min(cutoff))
+        {
             // A curve along a line: where it turns back it is round, as a very tight curve is.
             for p in turns {
                 self.line_joined(Join::Round, p);
             }
             self.join(Join::Round, t1, 0.0);
+        } else if self.trim {
+            self.curve_parts(&c, &parts);
         } else {
-            let parts = tight_parts(&c, self.half, cutoff, self.tol);
-            if parts.is_empty() {
-                self.parallel(&c);
-            }
-            // Parts this close leave nothing to draw between them.
-            const GAP: f64 = 1e-8;
-            let mut from = 0.0;
-            for part in &parts {
-                if part.t0 > from + GAP {
-                    self.part(&c.subsegment(from..part.t0), None);
-                }
-                self.part(&c.subsegment(part.t0..part.t1), Some(part));
-                from = part.t1;
-            }
-            if !parts.is_empty() && from < 1.0 - GAP {
-                self.part(&c.subsegment(from..1.0), None);
-            }
+            self.curve_parts(&c, &tight_parts(&c, self.half, cutoff, self.tol));
         }
         self.dir = t1.normalize();
         self.at = c.p3;
+    }
+
+    /// Draw the curve's tight parts and the ordinary offsets between them.
+    fn curve_parts(&mut self, c: &CubicBez, parts: &[Tight]) {
+        if parts.is_empty() {
+            self.parallel(c);
+            return;
+        }
+        // Parts this close leave nothing to draw between them.
+        const GAP: f64 = 1e-8;
+        let mut from = 0.0;
+        for part in parts {
+            if part.t0 > from + GAP {
+                self.part(&c.subsegment(from..part.t0), None);
+            }
+            self.part(&c.subsegment(part.t0..part.t1), Some(part));
+            from = part.t1;
+        }
+        if from < 1.0 - GAP {
+            self.part(&c.subsegment(from..1.0), None);
+        }
     }
 
     /// The next part `c` of a curve, `tight` when it turns tighter than half the width. A cusp
@@ -350,6 +359,12 @@ impl Expander<'_> {
         self.far.truncate(0);
         self.sides.iter_mut().for_each(|s| s.truncate(0));
     }
+}
+
+fn is_collinear(c: &CubicBez) -> bool {
+    let chord = c.p3 - c.p0;
+    let (a, b) = (c.p1 - c.p0, c.p2 - c.p0);
+    if chord == Vec2::ZERO { a.cross(b) == 0.0 } else { chord.cross(a) == 0.0 && chord.cross(b) == 0.0 }
 }
 
 /// The points curve `c` goes straight between, its end last, when it runs along a line (within

@@ -2030,3 +2030,83 @@ fn review11_editable_text_keeps_frame() {
         assert_eq!(out.iter().filter(|e| kind(e) != "TEXT").cloned().collect::<Vec<_>>(), reference);
     }
 }
+
+#[test]
+fn editable_dxf_reports_lobes_independently_of_stroke_extras() {
+    use vectorcraft_doc::StrokeAlign;
+    use vectorcraft_effects::stroke::with_trim_inner_lobes;
+
+    for (svg, tight) in [("M60 30 C60 46.57 46.57 60 30 60", true), ("M60 30 L30 60", false)] {
+        let d = doc_with(|d| {
+            let p = PathData::from_bezpath(&craft_geom::BezPath::from_svg(svg).unwrap());
+            let mut n = path(d, p, Paint::None, Paint::solid(Color::BLACK), 150.0);
+            n.appearance.stroke_mut().unwrap().align = StrokeAlign::Inside;
+            vec![n]
+        });
+        for (trim, alter_paths) in [(true, false), (false, false), (true, true)] {
+            let o = DxfOptions { version: DxfVersion::R12, preserve: Preserve::Editability, alter_paths, ..opts(&d) };
+            let out = with_trim_inner_lobes(trim, || export(&d, &o)).unwrap();
+            let lines = entities(&out);
+            let line = lines.iter().find(|e| kind(e) == "POLYLINE").expect("a polyline");
+            assert_eq!(all(line, 40).iter().any(|w| *w > 0.0), !alter_paths, "{:?}", out.warnings);
+            assert_eq!(out.warnings.iter().any(|w| w.contains("stroke alignment")), !alter_paths, "{:?}", out.warnings);
+            assert_eq!(out.warnings.iter().any(|w| w.contains("paint the inner lobes")), tight && trim && !alter_paths, "{:?}", out.warnings);
+        }
+    }
+}
+
+#[test]
+fn editable_dxf_checks_for_lobes_at_the_written_width() {
+    use vectorcraft_doc::StrokeAlign;
+    use vectorcraft_effects::stroke::with_trim_inner_lobes;
+
+    let d = doc_with(|d| {
+        let circle = shapes::ellipse(Rect::new(20.0, 20.0, 40.0, 40.0));
+        let mut n = path(d, circle, Paint::None, Paint::solid(Color::BLACK), 15.0);
+        n.appearance.stroke_mut().unwrap().align = StrokeAlign::Outside;
+        vec![n]
+    });
+    let o = DxfOptions { version: DxfVersion::R12, preserve: Preserve::Editability, alter_paths: false, ..opts(&d) };
+    let out = with_trim_inner_lobes(true, || export(&d, &o)).unwrap();
+    assert!(out.warnings.iter().any(|w| w.contains("stroke alignment")), "{:?}", out.warnings);
+    assert!(!out.warnings.iter().any(|w| w.contains("paint the inner lobes")), "{:?}", out.warnings);
+}
+
+#[test]
+fn editable_dxf_lobe_warning_uses_the_version_line_width() {
+    use vectorcraft_doc::StrokeAlign;
+    use vectorcraft_effects::stroke::with_trim_inner_lobes;
+
+    for align in [StrokeAlign::Center, StrokeAlign::Inside] {
+        let d = doc_with(|d| {
+            let p = PathData::from_bezpath(&craft_geom::BezPath::from_svg("M60 30 C60 46.57 46.57 60 30 60").unwrap());
+            let mut n = path(d, p, Paint::None, Paint::solid(Color::BLACK), 150.0);
+            n.appearance.stroke_mut().unwrap().align = align;
+            vec![n]
+        });
+        for (version, warns) in [(DxfVersion::R12, true), (DxfVersion::R14, false), (DxfVersion::R2000, false)] {
+            let o = DxfOptions { version, preserve: Preserve::Editability, alter_paths: false, ..opts(&d) };
+            let out = with_trim_inner_lobes(true, || export(&d, &o)).unwrap();
+            assert_eq!(out.warnings.iter().any(|w| w.contains("paint the inner lobes")), warns, "{version:?}, {align:?}: {:?}", out.warnings);
+        }
+    }
+}
+
+#[test]
+fn editable_dxf_reports_lobes_on_a_turn_covered_by_an_arrowhead() {
+    use vectorcraft_doc::{ArrowAlign, Arrowhead};
+    use vectorcraft_effects::stroke::with_trim_inner_lobes;
+
+    let d = doc_with(|d| {
+        let p = PathData::from_bezpath(&craft_geom::BezPath::from_svg("M60 5 L60 60 C60 76.57 46.57 90 30 90").unwrap());
+        let mut n = path(d, p, Paint::None, Paint::solid(Color::BLACK), 150.0);
+        let st = n.appearance.stroke_mut().unwrap();
+        st.end_arrow = Some(Arrowhead::Triangle);
+        st.arrow_align = ArrowAlign::Tip;
+        st.arrow_scale.1 = 25.0;
+        vec![n]
+    });
+    let o = DxfOptions { version: DxfVersion::R12, preserve: Preserve::Editability, alter_paths: false, ..opts(&d) };
+    let out = with_trim_inner_lobes(true, || export(&d, &o)).unwrap();
+    assert!(out.warnings.iter().any(|w| w.contains("paint the inner lobes")), "{:?}", out.warnings);
+}
