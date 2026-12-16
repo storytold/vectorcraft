@@ -20,7 +20,7 @@ use super::{
     text_param,
 };
 use crate::DocState;
-use crate::inspect::{ALIGNS, CAPS, JOINS, StrokeMixed, node_stroke, scale_layer, text_strokes};
+use crate::inspect::{ALIGNS, CAPS, JOINS, StrokeMixed, node_stroke, proxy_text_strokes, scale_layer, text_strokes};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -566,7 +566,7 @@ impl Session {
         None
     }
 
-    /// Returns the stroke of the object whose paint the Stroke proxy shows ([`Session::proxy_source`]).
+    /// Returns the whole-object stroke behind the Stroke proxy ([`Session::proxy_source`]).
     /// A group with a stroke of its own gives paints to its contents, unlike the Stroke panel's
     /// options ([`Session::shown_stroke`]). Where the proxy shows the paint for new art, this returns
     /// that stroke. Returns `None` without a document, for an object without a stroke, or
@@ -575,7 +575,10 @@ impl Session {
     pub(crate) fn proxy_stroke(&self) -> Option<StrokeLayer> {
         match self.proxy_source(true) {
             Some((n, Some(item))) => n.appearance.stroke_at(Some(item)).cloned(),
-            Some((n, None)) => node_stroke(&n),
+            Some((n, None)) => match &n.kind {
+                NodeKind::Text(t) => Some(proxy_text_strokes(t).next().unwrap_or_else(|| CharStyle::default().stroke_layer())),
+                _ => node_stroke(&n),
+            },
             None if self.active()?.selection.objects.is_empty() || self.tool_paints(true) => Some(self.new_art_stroke()),
             None => None,
         }
@@ -731,20 +734,19 @@ impl DocState {
 
     /// Compare selected strokes, using `item` for type path strokes and their top strokes when absent.
     fn stroke_mixed_at(&self, item: Option<usize>) -> StrokeMixed {
-        self.stroke_mixed_of_at(edited_by_stroke_set, item)
+        self.stroke_mixed_at_scope(item, false)
     }
 
     /// Whether the weights of the strokes the Stroke proxy shows ([`painted`]) differ.
     pub(crate) fn proxy_weight_mixed(&self) -> bool {
-        self.stroke_mixed_of(|n, out| painted(n, true, true, out)).weight
+        self.stroke_mixed_at_scope(None, true).weight
     }
 
-    /// [`DocState::stroke_mixed`] of the objects `read` lists for each selected object.
-    fn stroke_mixed_of(&self, read: impl for<'a> Fn(&'a Node, &mut Vec<&'a Node>)) -> StrokeMixed {
-        self.stroke_mixed_of_at(read, None)
-    }
-
-    fn stroke_mixed_of_at(&self, read: impl for<'a> Fn(&'a Node, &mut Vec<&'a Node>), item: Option<usize>) -> StrokeMixed {
+    fn stroke_mixed_at_scope(&self, item: Option<usize>, proxy: bool) -> StrokeMixed {
+        fn proxy_strokes<'a>(n: &'a Node, out: &mut Vec<&'a Node>) {
+            painted(n, true, true, out);
+        }
+        let read = if proxy { proxy_strokes } else { edited_by_stroke_set };
         let part = self.selected_symbol_part();
         let mut nodes = vec![];
         let type_paths = self.selection.is_type_paths();
@@ -771,6 +773,7 @@ impl DocState {
         let mut can_align = true;
         for n in &nodes {
             match &n.kind {
+                NodeKind::Text(t) if proxy => strokes.extend(proxy_text_strokes(t)),
                 NodeKind::Text(t) => {
                     // The characters' stroke aligns to the glyph outlines, which are closed.
                     strokes.extend(text_strokes(t));
