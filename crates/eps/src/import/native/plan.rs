@@ -432,9 +432,11 @@ fn made_content(infos: &[SlotInfo], made: Vec<Option<Made>>, laid: bool) -> Made
 /// Mark the made type that has at least half of a piece of the page's type where it draws (or round
 /// it, as far as strokes round type reach) as type the page draws. Where it draws is either of its
 /// two `boxes` (`None`: its box, or its own box for made type that doesn't show), not the box round
-/// both. How many of the page's text objects no made type takes, shown or not: none that holds a
-/// piece of the object has its words ([`spelling`]). Past `MAX_PAIRS` comparisons nothing is marked
-/// or counted (`None`).
+/// both. A piece only the second box (type on a path's glyphs) holds takes each of its words from
+/// the made type's text once ([`take_one`]): a word the made type spells once holds one object.
+/// How many of the page's text objects no made type takes, shown or not: none that holds a piece
+/// of the object has its words ([`spelling`]). Past `MAX_PAIRS` comparisons nothing is marked or
+/// counted (`None`).
 ///
 /// The page can draw two text objects as one word: a word and a letter set apart from it (a swash
 /// "h" after "Spirit") come out of the page as one piece, "Spirith", that neither spells. A word
@@ -443,9 +445,10 @@ fn made_content(infos: &[SlotInfo], made: Vec<Option<Made>>, laid: bool) -> Made
 /// ([`joined_by_two`]).
 fn see_page_type(content: &mut [Content], boxes: &[Option<[Rect; 2]>], shown: &[Vec<Arc<Node>>]) -> Option<usize> {
     let texts = |o: &[Arc<Node>]| o.iter().filter_map(|n| if let NodeKind::Text(_) = &n.kind { Some(n.clone()) } else { None }).collect::<Vec<_>>();
-    // Each object's pieces of type, and the words of them that no made type holding it has yet.
-    let mut objects: Vec<(Vec<Rect>, Vec<String>, bool)> =
-        shown.iter().map(|o| (texts(o).iter().filter_map(|n| n.visual_bounds()).collect(), object_words(o), false)).collect();
+    // Each object's pieces of type, and the words of them (with where they are) that no made type
+    // holding it has yet.
+    let mut objects: Vec<(Vec<Rect>, Placed, bool)> =
+        shown.iter().map(|o| (texts(o).iter().filter_map(|n| n.visual_bounds()).collect(), placed_words(o), false)).collect();
     let pieces: usize = objects.iter().map(|o| o.0.len()).sum();
     let mut budget = MAX_PAIRS.checked_sub(content.len().checked_mul(pieces)?)?;
     // The area of `r` in either box, each grown as far as strokes round type reach.
@@ -471,13 +474,22 @@ fn see_page_type(content: &mut [Content], boxes: &[Option<[Rect; 2]>], shown: &[
             }
             _ => (String::new(), None),
         };
+        let mut taken = Taken::new();
         for ((rects, words, held), by) in objects.iter_mut().zip(&mut holders) {
-            if rects.iter().any(|r| holds(parts, r)) {
+            let by_box = |b: [Rect; 2]| rects.iter().any(|r| holds(b, r));
+            let before = by_box([parts[0], parts[0]]);
+            if before || by_box(parts) {
                 *held = true;
                 if region.is_some() && seen_slots.last() != Some(&slot) {
                     seen_slots.push(slot);
                 }
-                words.retain(|w| !spelled.contains(w.as_str()));
+                if before {
+                    words.retain(|(w, _)| !spelled.contains(w.as_str()));
+                } else {
+                    // Held only by the glyphs' box: each word takes one of the made type's own, so
+                    // a word it spells once is that of one object on the page.
+                    words.retain(|(w, at)| !take_one(&mut taken, w, *at, &spelled));
+                }
                 by.extend(holder.clone());
             }
         }
@@ -486,7 +498,7 @@ fn see_page_type(content: &mut [Content], boxes: &[Option<[Rect; 2]>], shown: &[
         if !words.is_empty() && !by.is_empty() {
             // Each unmatched word can visit every ordered pair of holders, plus the first-holder scan.
             budget = budget.checked_sub(words.len().checked_mul(by.len())?.checked_mul(by.len().checked_add(1)?)?)?;
-            words.retain(|w| !joined_by_two(w, by));
+            words.retain(|(w, _)| !joined_by_two(w, by));
         }
     }
     for slot in seen_slots {
@@ -495,6 +507,50 @@ fn see_page_type(content: &mut [Content], boxes: &[Option<[Rect; 2]>], shown: &[
         }
     }
     Some(objects.iter().filter(|(_, words, held)| !held || !words.is_empty()).count())
+}
+
+/// About how far apart (points) two of the page's pieces of type may start for them to be at one
+/// place: a word drawn twice there (its fill, then its stroke) is drawn once.
+const SAME_PLACE: f64 = 0.5;
+
+/// Words of the page, each with where it is: where its text object starts and its place among that
+/// object's words.
+type Placed = Vec<(String, (f64, f64, usize))>;
+
+/// The words of the page's text object `o` as [`object_words`] has them, each with where it is.
+fn placed_words(o: &[Arc<Node>]) -> Placed {
+    o.iter()
+        .flat_map(|n| {
+            let [.., e, f] = if let NodeKind::Text(t) = &n.kind { t.xf.as_coeffs() } else { [0.0; 6] };
+            word_pieces(&plain_text(n)).map(spelling).filter(|w| !w.is_empty()).enumerate().map(|(k, w)| (w, (e, f, k))).collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// For each word, how far into a made text object's text it has been taken and the places
+/// ([`SAME_PLACE`] apart) that took it.
+type Taken = std::collections::HashMap<String, (usize, Vec<(i64, i64, usize)>)>;
+
+/// Take one more of `w` at `at` from `spelled` (a made text object's [`spelling`]) past those
+/// `taken` has: a word at a place that took it is that one again. Whether there was one.
+fn take_one(taken: &mut Taken, w: &str, (x, y, k): (f64, f64, usize), spelled: &str) -> bool {
+    let (next, places) = taken.entry(w.to_owned()).or_default();
+    let cell = |v: f64| (v / SAME_PLACE).round() as i64;
+    let (cx, cy) = (cell(x), cell(y));
+    if places.iter().any(|(px, py, pk)| *pk == k && (px - cx).abs() <= 1 && (py - cy).abs() <= 1) {
+        return true;
+    }
+    match spelled.get(*next..).and_then(|rest| rest.find(w)) {
+        Some(i) => {
+            *next += i + w.len();
+            places.push((cx, cy, k));
+            true
+        }
+        None => {
+            *next = spelled.len();
+            false
+        }
+    }
 }
 
 /// A made text object that holds a piece of the page's type: the centre of where it draws, the
@@ -933,6 +989,41 @@ mod tests {
         assert!(seen_past(Point::new(5.0, 100.0), Point::new(195.0, 100.0), &|g| Point::new(g.x1 + 7.0, 100.0)));
         // Upright: the page's word under the glyphs, across the path.
         assert!(seen_past(Point::new(100.0, 5.0), Point::new(100.0, 195.0), &|g| Point::new(75.0, g.y1 + 35.0)));
+    }
+
+    /// Type on a path holds one object of the page's type by its glyphs' box for each time it spells
+    /// its words: a second "TOP" the page draws apart from the first, only where the glyphs draw, is
+    /// noted as left out; the same word drawn twice at one place (its fill, then its stroke) is not.
+    #[test]
+    fn type_on_a_path_holds_a_word_by_its_glyphs_once_for_each_time_it_spells_it() {
+        // GUARDS: each piece the glyphs' box held cleared its words against the same text, so a
+        // second object with the same words, which no layer draws, was taken for that type.
+        let style = CharStyle { font_family: "Source Sans 3".into(), font_style: "Regular".into(), size: 30.0, ..CharStyle::default() };
+        let mut t = TextObject::point(Point::ZERO, "TOP", style);
+        t.xf = Affine::IDENTITY;
+        let points = [Point::new(5.0, 100.0), Point::new(195.0, 100.0), Point::new(198.0, 110.0)];
+        t.kind = TextKind::OnPath { path: craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, false)), start: 0.0, end: None };
+        let glyphs = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).bounds;
+        let made = Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
+        let path = made.visual_bounds().unwrap();
+        let word = |id, at| {
+            Arc::new(Node::new(NodeId(id), NodeKind::Text(Box::new(TextObject::point(at, "TOP", CharStyle { size: 8.0, ..CharStyle::default() })))))
+        };
+        let left_out = |page: Vec<Arc<Node>>| {
+            for n in &page {
+                let b = n.visual_bounds().unwrap();
+                assert!(!glyphs.is_zero_area() && path.intersect(b).is_zero_area() && glyphs.contains(b.center()), "{b:?} {path:?} {glyphs:?}");
+            }
+            let info = SlotInfo { story: Some(0), frame: 0, shown: true, art_path: None, look: None, group: None };
+            let page: Vec<Vec<Arc<Node>>> = page.into_iter().map(|n| vec![n]).collect();
+            let mut warn = vec![];
+            let _ = made_only(&[info], &[None], vec![Some((Box::new(made.clone()), None))], [&page, &[]], &mut warn);
+            warn.iter().any(|w| w == PAGE_TYPE_LEFT_OUT)
+        };
+        let (first, second) = (Point::new(glyphs.x0 + 5.0, glyphs.center().y), Point::new(glyphs.x0 + 25.0, glyphs.center().y));
+        assert!(!left_out(vec![word(2, first)]));
+        assert!(left_out(vec![word(2, first), word(3, second)]));
+        assert!(!left_out(vec![word(2, first), word(3, first)]));
     }
 
     /// The object's own path frames turned area type where the path is on the page: the frame is
