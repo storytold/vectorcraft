@@ -36,6 +36,7 @@ mod scene;
 
 use craft_geom::Rect;
 use vectorcraft_doc::{Document, Unit};
+use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_baked_lobe_fallbacks, with_lobe_fallback};
 
 pub use aci::{aci_rgb, nearest_aci};
 pub use dwg::is_dwg;
@@ -458,7 +459,7 @@ pub fn export(doc: &Document, opts: &DxfOptions) -> Result<DxfOutput, String> {
 /// [`export`] writes it with `opts` and that region and crop. Live geometry effects are applied
 /// once for all the drawings.
 pub fn export_drawings(doc: &Document, opts: &DxfOptions, drawings: &[(Rect, bool)]) -> Result<Vec<DxfOutput>, String> {
-    export_drawings_with(doc, opts, drawings, bake_for_drawings)
+    export_drawings_with(doc, opts, drawings, bake_for_drawings, write_drawing)
 }
 
 /// `doc` with its live geometry effects applied and its symbols' art placed, or `None` when
@@ -469,12 +470,13 @@ fn bake_for_drawings(doc: &Document) -> Option<Document> {
     vectorcraft_effects::bake_document_placing_symbols(doc, false, layers)
 }
 
-/// [`export_drawings`] with `bake` applying the live effects.
+/// Write the drawings with the given shared baking and per-drawing writing steps.
 fn export_drawings_with(
     doc: &Document,
     opts: &DxfOptions,
     drawings: &[(Rect, bool)],
-    bake: impl Fn(&Document) -> Option<Document>,
+    bake: impl FnOnce(&Document) -> Option<Document>,
+    write: impl Fn(&Document, &DxfOptions) -> DxfOutput,
 ) -> Result<Vec<DxfOutput>, String> {
     if !(opts.scale.is_finite() && SCALE_RANGE.contains(&opts.scale)) {
         return Err(format!("scale must be a number from {} to {}, not {}", SCALE_RANGE.start(), SCALE_RANGE.end(), opts.scale));
@@ -485,9 +487,23 @@ fn export_drawings_with(
     if drawings.is_empty() {
         return Ok(vec![]);
     }
-    let baked = bake(doc);
+    let baked = with_baked_lobe_fallbacks(|| bake(doc));
     let doc = baked.as_ref().unwrap_or(doc);
-    Ok(drawings.iter().map(|&(region, crop)| scene::Scene::new(doc, &DxfOptions { region, crop, ..opts.clone() }).run()).collect())
+    Ok(drawings
+        .iter()
+        .map(|&(region, crop)| {
+            let (mut out, fallback) = with_lobe_fallback(|| write(doc, &DxfOptions { region, crop, ..opts.clone() }));
+            if fallback {
+                out.warnings.push(STROKE_OUTLINE_LOBES.into());
+            }
+            out
+        })
+        .collect())
+}
+
+/// Write one drawing after baking.
+fn write_drawing(doc: &Document, opts: &DxfOptions) -> DxfOutput {
+    scene::Scene::new(doc, opts).run()
 }
 
 #[cfg(test)]

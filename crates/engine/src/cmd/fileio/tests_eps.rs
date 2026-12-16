@@ -211,6 +211,21 @@ fn flat_eps_with(s: &mut Session, preset: &str, extra: Value) -> (Vec<u8>, Strin
     (bytes, code, warnings(&r))
 }
 
+#[test]
+fn selected_level2_eps_keeps_the_flattener_raster_fringe() {
+    use vectorcraft_render::effects::stroke::with_trim_inner_lobes;
+
+    for (x, trim, writes_image) in [(100.5, false, true), (100.5, true, true), (130.0, true, false)] {
+        let mut s = session(100.0, 100.0, 1);
+        s.execute("shape.rectangle", &json!({"x": x, "y": 30, "width": 12, "height": 12})).unwrap();
+        s.execute("transparency.set", &json!({"opacity": 50})).unwrap();
+        let (_, _, warnings) = with_trim_inner_lobes(trim, || {
+            flat_eps_with(&mut s, "medium", json!({"level": 2, "flattener": {"balance": 0, "lineArtPpi": 72, "gradientPpi": 72}}))
+        });
+        assert_eq!(warnings.iter().any(|w| w.contains("transparent image pixels are written white")), writes_image, "source x={x}, trim={trim}");
+    }
+}
+
 /// The most any channel of a pixel inside `area` (but for those `edge` names) differs between the
 /// document of `s` and what the EPS `bytes` prints, both drawn over white at 1 px per point, and
 /// that pixel.

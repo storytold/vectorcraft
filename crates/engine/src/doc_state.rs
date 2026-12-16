@@ -390,6 +390,7 @@ struct ArtToFit {
     doc: std::sync::Weak<Document>,
     indices: Vec<usize>,
     outside: (u64, u64, u64),
+    trim: u64,
     any: bool,
 }
 
@@ -801,9 +802,8 @@ impl DocState {
     /// menu asks on every frame it is open, and measuring builds the solids of 3D effects, so the
     /// answer is kept for this version of the document and those artboards, and a change of the
     /// selection or the view keeps it. It is measured again when what the measure reads outside the
-    /// document changes: the installed plug-ins, whose effects draw art; the installed fonts and the
-    /// hyphenation exceptions, which set the bounds of all type; and the placed files read or let
-    /// go, whose art a Pathfinder effect draws.
+    /// document changes. Those inputs include the installed plug-ins, the fonts and hyphenation
+    /// exceptions, the placed files read or let go, and stroke trimming.
     pub fn any_art_to_fit(&self, indices: &[usize]) -> bool {
         self.any_art_to_fit_with(
             indices,
@@ -814,6 +814,7 @@ impl DocState {
     /// ([`vectorcraft_text::layout_inputs`]) and the placed files' reads
     /// ([`vectorcraft_doc::placed_document::reads_revision`]).
     pub(crate) fn any_art_to_fit_with(&self, indices: &[usize], outside: (u64, u64, u64)) -> bool {
+        let trim = vectorcraft_render::effects::stroke::trim_key();
         // Measuring runs renderer and plug-in code; should it ever ask again while measuring, it
         // is measured without being kept rather than borrowed twice.
         let Ok(mut last) = self.art_to_fit.try_borrow_mut() else {
@@ -824,6 +825,7 @@ impl DocState {
             && std::ptr::eq(k.doc.as_ptr(), Arc::as_ptr(&self.doc))
             && k.indices == indices
             && k.outside == outside
+            && k.trim == trim
         {
             return k.any;
         }
@@ -832,7 +834,7 @@ impl DocState {
         // One renderer measures every artboard: each object once.
         let mut r = vectorcraft_render::Renderer::new();
         let any = indices.iter().filter_map(|i| self.doc.artboards.get(*i)).any(|a| !a.locked && r.art_bounds_on(&self.doc, a.rect).is_some());
-        *last = Some(ArtToFit { doc: Arc::downgrade(&self.doc), indices: indices.to_vec(), outside, any });
+        *last = Some(ArtToFit { doc: Arc::downgrade(&self.doc), indices: indices.to_vec(), outside, trim, any });
         any
     }
     /// Unsaved changes: the document differs from the saved one (selection changes and changes that

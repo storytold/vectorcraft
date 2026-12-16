@@ -448,7 +448,12 @@ impl Renderer {
             let (iw, ih) = (f64::from(e.image.width()), f64::from(e.image.height()));
             let holds = ox <= x0 && oy <= y0 && ox + iw >= x0 + f64::from(w) && oy + ih >= y0 + f64::from(h);
             let fits = e.linear == linear && e.settings == settings && whole(d.x) && whole(d.y) && holds && e.inputs == *inputs && e.node == *n;
-            fits.then(|| (e.image.clone(), ox, oy, e.contour_fallbacks))
+            fits.then(|| {
+                if e.lobe_fallback {
+                    crate::effects::stroke::note_lobe_fallback();
+                }
+                (e.image.clone(), ox, oy, e.contour_fallbacks)
+            })
         });
         let (image, ox, oy) = match kept {
             Some((image, x, y, fallbacks)) => {
@@ -457,14 +462,24 @@ impl Renderer {
             }
             None => {
                 let before = self.stats.contour_fallbacks;
-                let pm = self.draw_type_pixels(&frame, n, t, g, geom_kept, (w, h), threshold);
+                let (pm, lobe_fallback) =
+                    crate::effects::stroke::with_lobe_fallback(|| self.draw_type_pixels(&frame, n, t, g, geom_kept, (w, h), threshold));
                 self.stats.type_edges += 1;
                 let image = Arc::new(pm);
                 if let Some(inputs) = inputs {
                     let bytes = usize::from(w) * usize::from(h) * 4 + lru::node_bytes(n);
                     let contour_fallbacks = self.stats.contour_fallbacks - before;
-                    let e =
-                        TypeEdgeEntry { node: n.clone(), linear, settings, inputs, shift, origin: (x0, y0), image: image.clone(), contour_fallbacks };
+                    let e = TypeEdgeEntry {
+                        node: n.clone(),
+                        linear,
+                        settings,
+                        inputs,
+                        shift,
+                        origin: (x0, y0),
+                        lobe_fallback,
+                        image: image.clone(),
+                        contour_fallbacks,
+                    };
                     self.type_edges.insert(key, e, bytes, self.stamp);
                 }
                 (image, x0, y0)

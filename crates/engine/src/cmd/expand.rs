@@ -25,7 +25,7 @@ use super::dimension::EndedLink;
 use super::edit::selected_roots;
 use super::menucmds::{run_raw, squash};
 use super::object::as_clipping_path;
-use super::pathops::{assemble, node_path, outlinable, outline_strokes, replace_leaves, styled_copy, with_transparency};
+use super::pathops::{assemble, node_path, outlinable, outline_strokes, replace_leaves, styled_copy, with_transparency, with_trim_param};
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_selection, number_or, switch_or, text_param};
 
 const C: &str = "object.expand";
@@ -47,7 +47,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand…",
             ["Object"],
             None,
-            "{object?: true (symbol instances without effects (their fills' and strokes' included) and not in perspective → their art, as Break Link to Symbol places it (the instances that art holds stay instances), type → outlines (its own fills and strokes on paths of its whole outline, which Fill and Stroke expand), live shapes → paths, effects baked, blends → groups of their steps, including blends inside generated steps (too many generated objects fail the entire Expand), repeats → groups of their instances, Intertwine groups → groups of their objects and of the parts drawn over the others (clip groups), gradient meshes → groups of flat-colored pieces in their place (as object.mesh.expand), envelopes → their distorted content, placed documents → editable copies of their art, as placing the file without link gives, its symbols, patterns, swatches and images joining the document), fill?: true (gradient fills → `gradient` art, pattern fills → their tiles in a clip group shaped like the object), stroke?: true (strokes → filled outlines, the stroked paths that baking effects leaves included), gradient?: \"objects\" (default: `steps` solid strips, concentric ellipses for radial gradients, wedges around the center for conic ones, nested squares for diamond ones) | \"mesh\" (a gradient mesh); both in a clip group shaped like the object (freeform gradients always become a mesh shaped like it), steps?: 1..1000 (255; a gradient that repeats or reflects gets the same whole number of them in each run, at least one, so a run starts on an object's edge; one that needs more than 256 runs across the box stays a gradient)} one undo step; a dimension whose art an option changes becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines and label stay as they are, and if the new art no longer fits its link it stays where it was, no longer linked → {ids}",
+            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry), object?: true (symbol instances without effects (their fills' and strokes' included) and not in perspective → their art, as Break Link to Symbol places it (the instances that art holds stay instances), type → outlines (its own fills and strokes on paths of its whole outline, which Fill and Stroke expand), live shapes → paths, effects baked, blends → groups of their steps, including blends inside generated steps (too many generated objects fail the entire Expand), repeats → groups of their instances, Intertwine groups → groups of their objects and of the parts drawn over the others (clip groups), gradient meshes → groups of flat-colored pieces in their place (as object.mesh.expand), envelopes → their distorted content, placed documents → editable copies of their art, as placing the file without link gives, its symbols, patterns, swatches and images joining the document), fill?: true (gradient fills → `gradient` art, pattern fills → their tiles in a clip group shaped like the object), stroke?: true (strokes → filled outlines, the stroked paths that baking effects leaves included), gradient?: \"objects\" (default: `steps` solid strips, concentric ellipses for radial gradients, wedges around the center for conic ones, nested squares for diamond ones) | \"mesh\" (a gradient mesh); both in a clip group shaped like the object (freeform gradients always become a mesh shaped like it), steps?: 1..1000 (255; a gradient that repeats or reflects gets the same whole number of them in each run, at least one, so a run starts on an object's edge; one that needs more than 256 runs across the box stays a gradient)} one undo step; a dimension whose art an option changes becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines and label stay as they are, and if the new art no longer fits its link it stays where it was, no longer linked → {ids, warning?: a stroke outline was too complex to trim}",
             has_selection,
             expand
         ),
@@ -380,26 +380,28 @@ fn pattern_fill<'a, 'd>(d: &'d Document, i: &'a AppearanceItem) -> Option<(&'a F
 }
 
 fn expand(s: &mut Session, p: &Value) -> Result<Value> {
-    // Inside an interaction the stages record no undo steps, so a failed Expand puts back the
-    // document and selection it started from while that interaction is still open.
-    let checkpoint = s.active().filter(|st| st.interaction.is_some()).map(|st| (st.uid, st.doc.clone(), st.selection.clone()));
-    let scope = s.begin_undo_scope();
-    let result = expand_steps(s, p);
-    if let Some(scope) = scope {
-        s.end_undo_scope(scope, result.is_err());
-    }
-    if result.is_err()
-        && let Some((uid, doc, selection)) = checkpoint
-        && let Some(st) = s.document_mut(uid)
-        && st.interaction.is_some()
-        && !Arc::ptr_eq(&st.doc, &doc)
-    {
-        st.doc = doc;
-        st.selection = selection;
-        st.revision += 1;
-        super::globaledit::follow_history(st);
-    }
-    result
+    with_trim_param(s, p, C, |s| {
+        // Inside an interaction the stages record no undo steps, so a failed Expand puts back the
+        // document and selection it started from while that interaction is still open.
+        let checkpoint = s.active().filter(|st| st.interaction.is_some()).map(|st| (st.uid, st.doc.clone(), st.selection.clone()));
+        let scope = s.begin_undo_scope();
+        let result = expand_steps(s, p);
+        if let Some(scope) = scope {
+            s.end_undo_scope(scope, result.is_err());
+        }
+        if result.is_err()
+            && let Some((uid, doc, selection)) = checkpoint
+            && let Some(st) = s.document_mut(uid)
+            && st.interaction.is_some()
+            && !Arc::ptr_eq(&st.doc, &doc)
+        {
+            st.doc = doc;
+            st.selection = selection;
+            st.revision += 1;
+            super::globaledit::follow_history(st);
+        }
+        result
+    })
 }
 
 fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {

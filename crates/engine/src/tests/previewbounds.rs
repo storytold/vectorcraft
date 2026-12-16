@@ -196,6 +196,44 @@ fn preview_3d_align_and_spacing_measure_projected_edges() {
     }
 }
 
+#[test]
+fn optical_center_keeps_preview_bounds_for_projected_art() {
+    let mut s = session();
+    let id = projected_rect(&mut s, "threeD.extrude", false);
+    assert!(projected(&s, id).center().distance(geometric(&s, id).center()) > 1.0);
+    run(&mut s, "prefs.set", json!({"key": "alignOpticalCenters", "value": true}));
+    preview(&mut s, true);
+    run(&mut s, "object.align", json!({"horizontal": "center", "vertical": "center", "to": "artboard"}));
+    let center = projected(&s, id).center();
+    assert!(center.distance(Point::new(200.0, 200.0)) < 1e-6, "{center:?}");
+
+    run(&mut s, "object.align", json!({"horizontal": "center", "vertical": "center", "to": "artboard", "bounds": "geometric"}));
+    let center = geometric(&s, id).center();
+    assert!(center.distance(Point::new(200.0, 200.0)) < 1e-6, "{center:?}");
+    assert!(projected(&s, id).center().distance(center) > 1.0);
+    assert!(s.execute("object.align", &json!({"horizontal": "center", "bounds": "visual"})).is_err());
+}
+
+#[test]
+fn optical_center_distribution_uses_preview_bounds_of_reshaped_art() {
+    let mut s = session();
+    let first = rect(&mut s, 0.0, 40.0, 0.0);
+    let last = rect(&mut s, 360.0, 40.0, 0.0);
+    let id = NodeId(run(&mut s, "path.create", json!({"d": "M80 0 H140 L80 90 Z"}))["id"].as_u64().unwrap());
+    run(&mut s, "effect.apply", json!({"effect": "path.offsetPath", "params": {"offset": 10}, "ids": [id.0], "item": null}));
+    run(&mut s, "prefs.set", json!({"key": "alignOpticalCenters", "value": true}));
+    run(&mut s, "select.set", json!({"ids": [first.0, id.0, last.0]}));
+    preview(&mut s, true);
+    let mid = (geometric(&s, first).center().x + geometric(&s, last).center().x) / 2.0;
+    let preview_center = s.transform_bounds(&[id]).unwrap().center().x;
+    let centroid = |r: Rect| r.x0 + r.width() / 3.0;
+    assert!((preview_center - centroid(geometric(&s, id))).abs() > 1.0);
+    run(&mut s, "object.distribute", json!({"horizontal": "center"}));
+    assert!((s.transform_bounds(&[id]).unwrap().center().x - mid).abs() < 1e-6);
+    run(&mut s, "object.distribute", json!({"horizontal": "center", "bounds": "geometric"}));
+    assert!((centroid(geometric(&s, id)) - mid).abs() < 1e-6);
+}
+
 /// A group's and a symbol's projected members are measured as art rather than flat source paths.
 #[test]
 fn preview_3d_measures_projected_group_and_symbol_members() {
@@ -1510,6 +1548,44 @@ fn set_bounds_gives_a_butt_path_with_slanted_corners_the_size_out_of_proportion(
     run(&mut s, "object.setBounds", json!({"width": 60, "height": 20, "reference": 0, "strokes": false}));
     let v = s.transform_bounds(&[id]).unwrap();
     assert!((v.width() - 60.0).abs() < 1e-6 && (v.height() - 20.0).abs() < 1e-6, "{v:?}");
+}
+
+/// Shrinking a broad curve can introduce an inner lobe without changing the stroke weight.
+#[test]
+fn set_bounds_refits_a_curve_that_becomes_tight() {
+    use vectorcraft_render::effects::{preview as bounds, stroke};
+
+    stroke::with_trim_inner_lobes(true, || {
+        let mut d = Document::new(1200.0, 700.0);
+        let mut path = craft_geom::BezPath::new();
+        path.move_to((200.0, 100.0));
+        path.curve_to((200.0 + 640.0 / 3.0, 100.0), (200.0 + 640.0 / 3.0, 420.0), (200.0, 420.0));
+        // Set the right edge far from the curve so a small change in scale cannot hide a miss
+        // on the left by moving the curve out of its tight range.
+        path.move_to((900.0, 220.0));
+        path.line_to((900.0, 300.0));
+        let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 150.0);
+        let pen = appearance.stroke_mut().unwrap();
+        pen.cap = vectorcraft_doc::LineCap::Butt;
+        pen.join = vectorcraft_doc::LineJoin::Round;
+        let id = d.alloc_id();
+        let n = Node::path(id, craft_geom::PathData::from_bezpath(&path), appearance);
+        let mut shrunk = n.clone();
+        shrunk.transform(Affine::scale(0.25), false);
+        let symbols = d.symbol_boxes();
+        assert!(!bounds::draws_geometry(&symbols, &n));
+        assert!(bounds::draws_geometry(&symbols, &shrunk));
+        let target = bounds::visual_bounds(&symbols, &shrunk).unwrap();
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+
+        let mut s = Session::new();
+        s.add_document(d, None);
+        preview(&mut s, true);
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+        run(&mut s, "object.setBounds", json!({"width": target.width(), "height": target.height(), "reference": 0, "strokes": false}));
+        let v = s.transform_bounds(&[id]).unwrap();
+        assert!((v.width() - target.width()).abs() < 0.05 && (v.height() - target.height()).abs() < 0.05, "{v:?}, target {target:?}");
+    });
 }
 
 #[test]
