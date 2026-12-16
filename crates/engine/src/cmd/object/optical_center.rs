@@ -194,9 +194,12 @@ fn brush_definition_coverage(doc: &Document, kind: &BrushKind) -> BrushArtCovera
     let bent = |art: &Node| brush_art_can_draw(doc, art, BrushPlacement::Bent, 0, 0);
     let stamped = |art: &Node| brush_art_can_draw(doc, art, BrushPlacement::Stamped, 0, 0);
     match kind {
-        BrushKind::Art(brush) => BrushArtCoverage { body: bent(&brush.art), ..Default::default() },
+        BrushKind::Art(brush) => BrushArtCoverage { body: vectorcraft_brush::art_brush_placeable(brush) && bent(&brush.art), ..Default::default() },
         BrushKind::Scatter(brush) => BrushArtCoverage { body: stamped(&brush.art), ..Default::default() },
         BrushKind::Pattern(brush) => {
+            if !vectorcraft_brush::pattern_side_placeable(brush) {
+                return BrushArtCoverage::default();
+            }
             let placeable = |outer| vectorcraft_brush::pattern_corner_placeable(brush, outer);
             let outer = brush.outer_corner.as_ref().filter(|_| placeable(true)).map(stamped);
             let inner = brush.inner_corner.as_ref().filter(|_| placeable(false)).map(stamped);

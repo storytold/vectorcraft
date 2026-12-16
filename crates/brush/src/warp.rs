@@ -351,6 +351,16 @@ fn oriented_pattern_corner(pb: &PatternBrush, outer: bool) -> Option<(Node, Rect
     oriented_tile(art.as_ref()?, frame, pb.flip_along, pb.flip_across)
 }
 
+/// Returns whether the renderer can orient the artwork in the brush's direction.
+pub fn art_brush_placeable(a: &ArtBrush) -> bool {
+    oriented(&a.art, a.direction, a.flip_along, a.flip_across).is_some()
+}
+
+/// Returns whether the renderer can orient the pattern brush side tile.
+pub fn pattern_side_placeable(pb: &PatternBrush) -> bool {
+    oriented_tile(&pb.side, pb.side_frame, pb.flip_along, pb.flip_across).is_some()
+}
+
 /// Returns whether the renderer can orient the requested pattern brush corner tile.
 pub fn pattern_corner_placeable(pb: &PatternBrush, outer: bool) -> bool {
     oriented_pattern_corner(pb, outer).is_some()

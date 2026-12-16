@@ -480,6 +480,59 @@ fn optical_center_uses_fallback_for_unplaceable_pattern_brush_corner() {
 }
 
 #[test]
+fn optical_center_uses_bounds_for_unplaceable_pattern_brush_side() {
+    use craft_geom::{PathData, Point, SubPath};
+    use vectorcraft_brush::{Brush, BrushKind, PatternBrush};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::Appearance;
+
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+    run(&mut s, "prefs.set", json!({"key": "alignOpticalCenters", "value": true}));
+    let source = id(run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})));
+    let mut corner = node_mut(&mut s, source).clone();
+    corner.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    let vertical = PathData::new(vec![SubPath::polyline(&[Point::ZERO, Point::new(0.0, 10.0)], false)]);
+    let side = Node::path(NodeId(0), vertical, Appearance::basic(Paint::None, Paint::None, 0.0));
+    let kind = BrushKind::Pattern(PatternBrush { side, outer_corner: Some(corner.clone()), inner_corner: Some(corner), ..Default::default() });
+    vectorcraft_brush::store(Arc::make_mut(&mut s.doc_mut().unwrap().doc), &[Brush { name: "Vertical side".into(), kind }]);
+
+    let triangle = id(run(&mut s, "path.create", json!({"d": "M0 0 V90 L60 0 Z"})));
+    let node = node_mut(&mut s, triangle);
+    node.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+    node.appearance.stroke_mut().unwrap().brush = Some("Vertical side".into());
+    run(&mut s, "object.align", json!({"horizontal": "center", "vertical": "center", "to": "artboard"}));
+
+    let bounds = em(&s, triangle);
+    assert!(bounds.center().distance(Point::new(300.0, 300.0)) < 1e-6, "{bounds:?}");
+}
+
+#[test]
+fn optical_center_uses_bounds_for_unplaceable_art_brush() {
+    use craft_geom::{PathData, Point, SubPath};
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Direction};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::Appearance;
+
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+    run(&mut s, "prefs.set", json!({"key": "alignOpticalCenters", "value": true}));
+    let horizontal = PathData::new(vec![SubPath::polyline(&[Point::ZERO, Point::new(10.0, 0.0)], false)]);
+    let art = Node::path(NodeId(0), horizontal, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+    let kind = BrushKind::Art(ArtBrush { art, direction: Direction::TopToBottom, ..Default::default() });
+    vectorcraft_brush::store(Arc::make_mut(&mut s.doc_mut().unwrap().doc), &[Brush { name: "Top to bottom".into(), kind }]);
+
+    let triangle = id(run(&mut s, "path.create", json!({"d": "M0 0 V90 L60 0 Z"})));
+    let node = node_mut(&mut s, triangle);
+    node.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+    node.appearance.stroke_mut().unwrap().brush = Some("Top to bottom".into());
+    run(&mut s, "object.align", json!({"horizontal": "center", "vertical": "center", "to": "artboard"}));
+
+    let bounds = em(&s, triangle);
+    assert!(bounds.center().distance(Point::new(300.0, 300.0)) < 1e-6, "{bounds:?}");
+}
+
+#[test]
 fn optical_center_counts_brush_text_frame_paint() {
     use craft_geom::{Point, shapes};
     use vectorcraft_brush::{ArtBrush, Brush, BrushKind, PatternBrush, Scatter};

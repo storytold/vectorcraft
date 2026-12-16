@@ -2,7 +2,9 @@ Optical center alignment and distribution measure painted outlines. For closed s
 calligraphic and bristle brushes use the base stroke paint, while art, scatter, and pattern brushes
 use their artwork's paint. A missing brush name leaves the plain stroke in use. A pattern whose tile
 draws nothing contributes no paint. Pattern brush corner tiles count only on paths where the brush
-places them. Pattern brush start and end tiles apply only to open paths.
+places them. Pattern brush start and end tiles apply only to open paths. An art brush whose artwork
+has no width along the brush direction, and a pattern brush whose side tile has no width or an empty tile frame, draw
+nothing, so the shape uses the center of its alignment bounds.
 
 Brush pieces can draw when their root is hidden. Descendant visibility and object opacity still
 apply. A painted type path, inline graphic, or color glyph can supply coverage when a brush stamps
