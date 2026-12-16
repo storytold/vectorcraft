@@ -517,14 +517,14 @@ mod x11 {
             let device = match Proxy::new(&connection, COLORD, &path, COLORD_DEVICE) {
                 Ok(device) => device,
                 Err(e) => {
-                    log::debug!("colord device {path}: {e}");
+                    log::debug!("colord device couldn't be reached: {e}");
                     continue;
                 }
             };
             let metadata = match device.get_property::<HashMap<String, String>>("Metadata") {
                 Ok(metadata) => metadata,
                 Err(e) => {
-                    log::debug!("colord device {path} has no readable metadata: {e}");
+                    log::debug!("colord device has no readable metadata: {e}");
                     continue;
                 }
             };
@@ -532,10 +532,18 @@ mod x11 {
                 continue;
             }
             // `*` asks for the device's default profile.
-            let Ok(profile_path) = device.call::<_, _, OwnedObjectPath>("GetProfileForQualifiers", &(vec!["*"],)) else { return Ok(None) };
+            let profile_path = match device.call::<_, _, OwnedObjectPath>("GetProfileForQualifiers", &(vec!["*"],)) {
+                Ok(profile_path) => profile_path,
+                Err(e) => {
+                    log::debug!("colord has no profile for the display: {e}");
+                    return Ok(None);
+                }
+            };
             let profile =
                 Proxy::new(&connection, COLORD, &profile_path, COLORD_PROFILE).map_err(|e| format!("couldn't reach colord's profile: {e}"))?;
-            return Ok(profile.get_property::<String>("Filename").ok().filter(|f| !f.is_empty()));
+            let filename =
+                profile.get_property::<String>("Filename").map_err(|e| log::debug!("colord's profile has no readable file name: {e}")).ok();
+            return Ok(filename.filter(|f| !f.is_empty()));
         }
         Ok(None)
     }
@@ -584,7 +592,11 @@ mod x11 {
         let longs = (MAX_PROFILE_BYTES / 4) as u32;
         let too_large = || Found::NoProfile(format!("the display's profile is larger than {} MiB", MAX_PROFILE_BYTES >> 20));
         if let Some(o) = shown
-            && let Ok(Ok(p)) = randr::get_output_property(&conn, o, atom, AtomEnum::ANY, 0, longs, false, false).map(|c| c.reply())
+            && let Some(p) = randr::get_output_property(&conn, o, atom, AtomEnum::ANY, 0, longs, false, false)
+                .map_err(|e| e.to_string())
+                .and_then(|c| c.reply().map_err(|e| e.to_string()))
+                .map_err(|e| log::debug!("X11 output _ICC_PROFILE read failed: {e}"))
+                .ok()
             && !p.data.is_empty()
         {
             if p.bytes_after > 0 {
@@ -595,7 +607,16 @@ mod x11 {
         if active != 1 {
             return Ok(None);
         }
-        let Ok(Ok(p)) = xproto::get_property(&conn, false, root, atom, AtomEnum::ANY, 0, longs).map(|c| c.reply()) else { return Ok(None) };
+        let p = match xproto::get_property(&conn, false, root, atom, AtomEnum::ANY, 0, longs)
+            .map_err(|e| e.to_string())
+            .and_then(|c| c.reply().map_err(|e| e.to_string()))
+        {
+            Ok(p) => p,
+            Err(e) => {
+                log::debug!("X11 root _ICC_PROFILE read failed: {e}");
+                return Ok(None);
+            }
+        };
         if p.value.is_empty() {
             return Ok(None);
         }

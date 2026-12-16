@@ -465,14 +465,14 @@ fn copied_file_within(paths: Vec<PathBuf>, mimes: &[&'static str], limit: usize)
             Ok(m) if m.is_file() => {}
             Ok(_) => return None,
             Err(e) => {
-                log::debug!("clipboard: reading a copied file failed: {:?}", e.kind());
+                log::debug!("clipboard: looking up a copied file failed: {:?}", e.kind());
                 return None;
             }
         }
         let mut file = match std::fs::File::open(&path) {
             Ok(file) => file,
             Err(e) => {
-                log::debug!("clipboard: reading a copied file failed: {:?}", e.kind());
+                log::debug!("clipboard: opening a copied file failed: {:?}", e.kind());
                 return None;
             }
         };
@@ -480,7 +480,7 @@ fn copied_file_within(paths: Vec<PathBuf>, mimes: &[&'static str], limit: usize)
         let meta = match file.metadata() {
             Ok(meta) => meta,
             Err(e) => {
-                log::debug!("clipboard: reading a copied file failed: {:?}", e.kind());
+                log::debug!("clipboard: reading a copied file's size failed: {:?}", e.kind());
                 return None;
             }
         };
@@ -1230,7 +1230,8 @@ mod loads {
                 drop(alive);
             };
             if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(work) {
-                log::warn!("clipboard: couldn't start the {name} worker: {e}");
+                // `Backend::open` retries after a failure, and `Reopen` warns once per outage: debug here.
+                log::debug!("clipboard: couldn't start the {name} worker: {e}");
                 return None;
             }
             Some(Self { line: Arc::new(Line { requests, open, sent: Mutex::default() }), done, finish, waits })
@@ -4201,7 +4202,8 @@ mod wayland {
                 drop(held);
             };
             if let Err(e) = std::thread::Builder::new().name("wayland-clipboard".into()).spawn(work) {
-                log::warn!("clipboard: couldn't start the wayland worker: {e}");
+                // `Backend::open` retries after a failure, and `Reopen` warns once per outage: debug here.
+                log::debug!("clipboard: couldn't start the wayland worker: {e}");
                 return None;
             }
             Some(Self { reads: Reads::new(loads, seen), objects, manager, conn, qh, stop, _window: window })

@@ -252,6 +252,9 @@ mod system {
         use std::io::Read as _;
         let mut text = String::new();
         let read = std::fs::File::open("/etc/cups/cupsd.conf").and_then(|f| f.take(1 << 20).read_to_string(&mut text));
+        if let Err(e) = &read {
+            log::debug!("printing: reading the CUPS scheduler config failed: {:?}", e.kind());
+        }
         cupsd_listen_sockets(if read.is_ok() { &text } else { "" })
     }
     /// CUPS's own domain sockets and the socket paths of the `Listen` lines of a `cupsd.conf`.

@@ -286,7 +286,12 @@ fn abandoned(locked: Result<(), std::fs::TryLockError>) -> bool {
 /// The report file at `path`, opened and locked, with its length, when it was abandoned
 /// ([`abandoned`]) and is not empty (an empty one may be being written).
 fn open_abandoned(path: &Path) -> Option<(Held, u64)> {
-    let file = File::options().read(true).write(true).open(path).ok()?;
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .open(path)
+        .inspect_err(|e| log::debug!("hang reports: opening a report file failed: {:?}", e.kind()))
+        .ok()?;
     if !abandoned(file.try_lock()) {
         return None;
     }
