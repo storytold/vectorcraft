@@ -21442,7 +21442,7 @@ Actions record the object edits and replay them on the original objects in their
 The same size limit applies during replay. During Global Edit, path changes can propagate to matching objects.
 The command refuses a draft or Action if propagation would overwrite an explicit path edit. It allows coordinate
 differences of up to half a unit in the seventh decimal place. The command checks drafts before pixel alignment.
-During Action replay, it checks outlines after pixel alignment and before Objects on Path updates placement.
+For drafts and Actions, it checks outlines after pixel alignment and Objects on Path placement.
 Independent path edits in matching groups can also be applied together.
 
 ### Smart Connectors

@@ -12,7 +12,7 @@ use vectorcraft_svg::source::{
 };
 
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc};
-use crate::session::{EditValidation, refresh_edit_outlines};
+use crate::session::{EditValidation, refresh_edit_geometry};
 
 const QUERY: &str = "document.svgSource";
 const EDIT: &str = "document.editSvgSource";
@@ -38,7 +38,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit SVG Source",
             [],
             None,
-            "{uid, revision, identity, source, baseSource?} or {recorded} edits existing objects' SVG IDs, classes and ordinary path data as one undo step. Get the revision, identity and source from document.svgSource. With an older revision, identity must still match and baseSource must exactly match the current unedited SVG. Invalid XML or unsupported changes leave the art unchanged. Global Edit refuses changes that would overwrite an explicit path edit at SVG Source's seven-decimal precision. The recorded form plays the edits kept by Actions on their original open drawing and checks path conflicts after pixel alignment and before Objects on Path placement → {changed}",
+            "{uid, revision, identity, source, baseSource?} or {recorded} edits existing objects' SVG IDs, classes and ordinary path data as one undo step. Get the revision, identity and source from document.svgSource. With an older revision, identity must still match and baseSource must exactly match the current unedited SVG. Invalid XML or unsupported changes leave the art unchanged. Global Edit refuses changes that would overwrite an explicit path edit at SVG Source's seven-decimal precision. It checks drafts before pixel alignment and checks drafts and Actions after pixel alignment and Objects on Path placement. The recorded form plays the edits kept by Actions on their original open drawing → {changed}",
             has_doc,
             edit
         ),
@@ -230,7 +230,7 @@ fn apply_changes(
             if let Some(ids) = &ids {
                 retain_ids(doc, ids, &old.assigned_ids).map_err(|error| bad(EDIT, error))?;
             }
-            if recorded && !explicit_paths.is_empty() {
+            if !explicit_paths.is_empty() {
                 let _ = explicit_doc.get_or_init(|| doc.clone());
             }
             Ok(())
@@ -241,7 +241,7 @@ fn apply_changes(
             EditValidation::AfterGlobalEdit { before, doc } => {
                 if let Some(explicit_doc) = explicit_doc.get() {
                     let mut expected = explicit_doc.clone();
-                    refresh_edit_outlines(before, &mut expected);
+                    refresh_edit_geometry(before, &mut expected);
                     for &id in &explicit_paths {
                         let expected_path = expected.node(id).and_then(Node::path_data);
                         let actual_path = doc.node(id).and_then(Node::path_data);
@@ -1028,6 +1028,66 @@ mod tests {
         let committed = session.execute(QUERY, &json!({})).unwrap();
         let source = committed["source"].as_str().unwrap();
         assert!(source.contains("M20 30 L60 30") && source.contains("M14 25 L26 25 L26 35 L14 35 Z"), "{source}");
+    }
+
+    #[test]
+    fn svg_source_rejects_replay_that_moves_an_explicitly_edited_path_via_its_carrier() {
+        let mut session = editing_session();
+        let carrier = session.execute("path.create", &json!({"d":"M20 20 L60 20"})).unwrap();
+        let attached = session.execute("path.create", &json!({"d":"M15 15 L25 15 L25 25 L15 25 Z"})).unwrap();
+        let model = session.execute("path.create", &json!({"d":"M20 50 L60 50"})).unwrap();
+        let base = session.execute(QUERY, &json!({})).unwrap();
+        let draft = base["source"]
+            .as_str()
+            .unwrap()
+            .replace("M20 50 L60 50", "M20 60 L60 60")
+            .replace("M15 15 L25 15 L25 25 L15 25 Z", "M14 15 L26 15 L26 25 L14 25 Z");
+        let start = session.journal.len();
+        assert_eq!(apply_source(&mut session, &base, draft)["changed"], 2);
+        let action = session.journal_for_action(start);
+        let [(command, params)] = action.as_slice() else { panic!("expected one recorded edit") };
+        session.execute("edit.undo", &json!({})).unwrap();
+
+        session.execute("select.set", &json!({"ids":[model["id"]]})).unwrap();
+        assert_eq!(session.execute("select.globalEdit", &json!({})).unwrap()["count"], 2);
+        session.execute("object.objectsOnPath.attach", &json!({"path":carrier["id"],"ids":[attached["id"]],"pivot":4,"rotate":0})).unwrap();
+        session.execute("select.set", &json!({"ids":[model["id"]]})).unwrap();
+        let before = session.execute(QUERY, &json!({})).unwrap();
+        let history = &session.doc().unwrap().history;
+        let (undo, redo) = (history.undo.len(), history.redo.len());
+
+        assert!(session.execute(command, params).unwrap_err().to_string().contains("Global Edit would overwrite an explicit SVG Source path edit"));
+        assert_eq!(session.execute(QUERY, &json!({})).unwrap(), before);
+        let history = &session.doc().unwrap().history;
+        assert_eq!((history.undo.len(), history.redo.len()), (undo, redo));
+    }
+
+    #[test]
+    fn svg_source_rejects_a_draft_when_global_edit_snaps_the_peer_to_a_different_pixel() {
+        let mut session = editing_session();
+        session.paint.fill = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+        session.paint.stroke = vectorcraft_color::Paint::None;
+        let peer = session.execute("path.create", &json!({"d":"M10 30 L26 30"})).unwrap();
+        let model = session.execute("path.create", &json!({"d":"M10 10 L50 10"})).unwrap();
+        for id in [&peer["id"], &model["id"]] {
+            session.execute("object.setPixelAligned", &json!({"id":id,"on":true})).unwrap();
+        }
+        session.execute("select.set", &json!({"ids":[model["id"]]})).unwrap();
+        assert_eq!(session.execute("select.globalEdit", &json!({})).unwrap()["count"], 2);
+        let base = session.execute(QUERY, &json!({})).unwrap();
+        let draft = base["source"]
+            .as_str()
+            .unwrap()
+            .replace("M10 10 L50 10", "M10 11.2500026 L50 11.2500026")
+            .replace("M10 30 L26 30", "M10 30.500001 L26 30.500001");
+        let request = json!({"uid":base["uid"],"revision":base["revision"],"identity":base["identity"],"source":draft});
+        let history = &session.doc().unwrap().history;
+        let (undo, redo) = (history.undo.len(), history.redo.len());
+
+        assert!(session.execute(EDIT, &request).unwrap_err().to_string().contains("Global Edit would overwrite an explicit SVG Source path edit"));
+        assert_eq!(session.execute(QUERY, &json!({})).unwrap(), base);
+        let history = &session.doc().unwrap().history;
+        assert_eq!((history.undo.len(), history.redo.len()), (undo, redo));
     }
 
     #[test]

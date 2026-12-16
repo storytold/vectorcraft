@@ -26,9 +26,14 @@ pub(crate) enum EditValidation<'a> {
     BeforeCommit(&'a Document),
 }
 
-pub(crate) fn refresh_edit_outlines(before: &Document, doc: &mut Document) {
+pub(crate) fn refresh_edit_geometry(before: &Document, doc: &mut Document) {
     cmd::refresh_positional_masks(before, doc);
     cmd::refresh_pixel_aligned(before, doc);
+    // Color masks of images whose own pixels the edit replaced are made for the new ones.
+    cmd::refresh_color_masks(Some(before), doc);
+    let placed = cmd::objects_on_path::refresh(before, doc);
+    // Pixel-aligned members that placing moved go back on the pixel grid.
+    cmd::keep_aligned_in(doc, &placed);
 }
 
 #[cfg(test)]
@@ -298,15 +303,10 @@ impl Session {
                     validate(EditValidation::GlobalEditOutline { peer, replacement })
                 })?;
             }
-            refresh_edit_outlines(&before, doc);
+            refresh_edit_geometry(&before, doc);
             if st.global_edit.is_some() {
                 validate(EditValidation::AfterGlobalEdit { before: &before, doc })?;
             }
-            // Color masks of images whose own pixels the edit replaced are made for the new ones.
-            cmd::refresh_color_masks(Some(&*before), doc);
-            let placed = cmd::objects_on_path::refresh(&before, doc);
-            // Pixel-aligned members that placing moved go back on the pixel grid.
-            cmd::keep_aligned_in(doc, &placed);
             if let Some(before_route) = cmd::connector::refresh(&mut st.doc, Some((&before, &before_sel)), &mut st.selection, Some(&mut bound_art)) {
                 let doc = Arc::make_mut(&mut st.doc);
                 let placed = cmd::objects_on_path::refresh(&before_route, doc);
