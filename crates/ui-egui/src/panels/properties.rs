@@ -37,6 +37,8 @@ pub struct PropertiesUi {
     focus_selection: Option<SelectionFocus>,
     /// The Stroke popover that the Appearance rows' Stroke link opens was open when the rows last ran.
     stroke_popover_open: bool,
+    /// The Tool Options value being typed or scrubbed, not committed yet.
+    tool_draft: Option<tool_section::ToolDraft>,
 }
 
 #[derive(Clone, Debug)]
@@ -124,7 +126,9 @@ pub(crate) struct QuickAction {
 }
 
 /// The panel for what is selected: the selection's kind as its heading, then its sections (Edit
-/// Artboards' with the Artboard tool, the document's with nothing selected).
+/// Artboards' with the Artboard tool; with no art or ruler guide selected, the document's, after the active tool's Tool
+/// Options when no slice is selected either and the tool's options are a dialog
+/// ([`crate::toolbar::has_options_dialog`])).
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     super::transform::end_interrupted_rotate_preview(app, ui);
     let inspector = Inspector::new(tl!("Properties")).title_strength(HeaderStrength::Quiet);
@@ -171,7 +175,12 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             } else if first.is_none() {
                 match guides {
                     Some(guides) => transform_section::guide_sections(app, ui, guides),
-                    None => document_sections::document_sections(app, ui),
+                    None => {
+                        if tool_section::eligible(app) {
+                            tool_section::tool_section(app, ui);
+                        }
+                        document_sections::document_sections(app, ui);
+                    }
                 }
             } else {
                 body(app, ui, first.as_deref(), n_sel, anchors);
@@ -478,11 +487,13 @@ mod appearance_section;
 mod artboard_sections;
 mod document_sections;
 mod object_sections;
+mod tool_section;
 mod transform_section;
 mod type_sections;
 
 pub(crate) use appearance_section::{GlobalEditKey, global_edit_popover};
 pub(crate) use artboard_sections::{ArtboardSizeChoice, artboard_presets, artboard_size_controls, artboard_size_row};
+pub(crate) use tool_section::{commit_tool_draft, drop_unshown_tool_draft};
 pub use transform_section::transform_section;
 pub use type_sections::type_sections;
 

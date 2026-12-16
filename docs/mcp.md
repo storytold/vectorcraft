@@ -6431,7 +6431,14 @@ such as a symbol instance just placed, is not passed over for being on a locked 
 the selection holds no other object, they return the error "nothing selected". `appearanceAttribute {item?}` takes
 the fill or stroke at appearance item `item`, or the Appearance panel's active item when the call gives none or null; a
 value that is not a whole number of 0 or more fails with "`item` must be a whole number" and leaves the selection as it
-was.
+was. After Deselect, `select.reselect {}` repeats the last selection command using its saved reference, including any
+still valid type-path selection, Layers target and active Appearance row. The saved row becomes active again only
+while the object it came from is still the command's reference: the equal row wherever the reordered stack holds it,
+else the row at the saved place while it is still a fill or stroke as before (edited in place); otherwise no row
+becomes active. When the reference object was deleted, hidden or locked, the next saved object that can be selected
+becomes the reference with no active row, so `appearanceAttribute` matches that object's first effect, or its
+topmost fill when it has no effect, rather than the original row. A call that gave `item` uses that index on the new
+reference. If art is already selected or targeted, Reselect repeats the command using that current selection.
 
 `select.similar {by?}` is the Control bar's Select Similar Objects button and the Select Similar Options menu beside it
 ([help](https://help.adobe.com/archive/en_US/illustrator/cs5/illustrator_cs5_help.pdf#page=165)). It selects the
@@ -14768,8 +14775,16 @@ When another app's copy is on the clipboard but can't be read (a bitmap over the
 decoded, an app that never sends its data, a clipboard reader still busy with an earlier paste's read), Paste inserts
 nothing and records no undo step. The status-bar message depends on the failure reason, for example
 `Couldn't paste from the clipboard: what was copied could not be read` for an unreadable bitmap.
-When the picture's address is on the clipboard beside it, the address pastes as text if the picture read succeeds
-without a usable picture. A worker read or picture decode error is reported and does not paste the address as text.
+When the clipboard offers a picture's address, Paste can use the address as text if it finds no usable bitmap
+or cannot read or convert the optional bitmap.
+If decoding the chosen picture fails, Paste reports the error and inserts nothing.
+Before replacing the address or markup with a usable picture, Paste checks for a clipboard change. If the check
+detects a change, Paste inserts nothing and reports `Couldn't paste from the clipboard: the system clipboard changed. Try pasting again.`
+Where a change counter is available, Paste checks it before and after requesting the picture. If the counter moves
+only during the picture read and the text still matches, Paste accepts the picture because the source may have
+supplied it on demand. When Paste relies on text comparison, it checks the text again after the bitmap transfer.
+Different or missing text can reveal a new copy. Identical text can hide one. If the text check fails, Paste can
+report a read error instead of a clipboard change.
 On the web Copy publishes SVG text, and Paste takes SVG text and the pictures and files a paste carries (a screenshot pastes as an embedded image). A `.ai`
 or `.ait` file that holds a PDF, copied in a file manager or carried by a paste, is loaded with `clipboard.importPdf
 {editingData: true}`, and its objects go into the active layer.
@@ -18672,10 +18687,11 @@ glyph it splits into matches. The search of the installed fonts reads their file
 stops when every such shape matches the fonts it has read. It leaves out files larger than 256 MiB, and the files and
 faces past 2 GiB read or 500,000 glyphs drawn in all. A file is read for the search and then released; a font whose
 glyphs match a shape, or complete the glyphs of a split compound path with the fonts found before it, is loaded from
-what the search read, without the family's other files. The fonts found are then matched with every selected shape,
-the shapes that matched already included, as the first 96 fonts are. A plain shape (one contour of up to
-four straight edges, such as a rectangle or a hyphen) does not start the search, and matches only a font the other
-shapes found. With `installed: false` the installed fonts are not read; `installed` true, omitted or null reads them,
+what the search read, without the family's other files. A font whose file now has another size or modification
+time than when the search read it is not loaded and is not found; the next search reads the file as it is now. The
+fonts found are then matched with every selected shape, the shapes that matched already included, as the first 96 fonts are. A plain
+shape (one contour of up to four straight edges, such as a rectangle or a hyphen) does not start the search, and
+matches only a font the other shapes found. With `installed: false` the installed fonts are not read; `installed` true, omitted or null reads them,
 and any other value is an error. The result's `installed` is `{read, skipped}`: the installed faces compared, and the
 faces the limits left out. These limits are VectorCraft's own.
 

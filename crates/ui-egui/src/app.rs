@@ -969,6 +969,7 @@ impl VectorcraftApp {
         }
         // Only a field's commit in the pass of the press is the one it made.
         self.canvas.committed_preview = false;
+        panels::properties::drop_unshown_tool_draft(self);
         self.drop_formats_after_egui_copy(&ctx);
         // A command run by a menu, panel or dialog in this pass may have queued its text copy
         // after the input. Publish it now: an idle web host may have no further frame to run it in.
