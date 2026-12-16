@@ -8,7 +8,9 @@
 //! closed subpaths become two loops of opposite orientation filled with the non-zero rule. Dashes
 //! are pieces of a longer subpath and read the profile where they sit along it ([`outline_spans`]).
 
+use std::cell::OnceCell;
 use std::f64::consts::PI;
+use std::ops::Range;
 
 use craft_pathops::fit_cubics_through;
 use kurbo::{BezPath, Line, ParamCurve, ParamCurveNearest, PathEl, PathSeg, Point, Rect, Vec2};
@@ -47,53 +49,41 @@ pub(super) fn width_outline_near(
             continue;
         }
         let count = n - 1;
-        let mut lengths = Vec::with_capacity(count);
-        let mut kept = Vec::with_capacity(count);
-        let mut total = 0.0;
-        for i in 0..count {
-            let (a, b) = (flat.pts[i], flat.pts[i + 1]);
-            let len = a.distance(b);
-            if !len.is_finite() {
-                return None;
-            }
-            total += len;
-            lengths.push(len);
-            kept.push(!(a.x.max(b.x) < near.x0 || a.x.min(b.x) > near.x1 || a.y.max(b.y) < near.y0 || a.y.min(b.y) > near.y1));
+        let distances = chord_distances(&flat.pts, false);
+        let total = distances[count];
+        if !total.is_finite() {
+            return None;
         }
+        let kept: Vec<_> = flat
+            .pts
+            .windows(2)
+            .map(|pair| {
+                let (a, b) = (pair[0], pair[1]);
+                !(a.x.max(b.x) < near.x0 || a.x.min(b.x) > near.x1 || a.y.max(b.y) < near.y0 || a.y.min(b.y) > near.y1)
+            })
+            .collect();
+        let span = (0.0, 1.0);
         if kept.iter().all(|v| *v) {
-            ctx.subpath(&mut out, &flat, &segs, closed, (0.0, 1.0));
+            let decided = ctx.decided(&segs, false, span);
+            ctx.subpath(&mut out, &flat, &segs, false, span, decided.as_ref().map_or(Lobes::Cutoff, Lobes::Spans));
             continue;
         }
         cut = true;
         if total <= 1e-12 {
             continue;
         }
-        let mut walked = 0.0;
-        let mut run: Option<Flat> = None;
-        let mut from = 0.0;
-        for i in 0..count {
-            if kept[i] {
-                if run.is_none() {
-                    from = walked / total;
-                    run = Some(Flat { pts: vec![flat.pts[i]], corner: vec![flat.corner[i]], seg_of: vec![], param: vec![] });
-                }
-                if let Some(part) = run.as_mut() {
-                    part.pts.push(flat.pts[i + 1]);
-                    part.corner.push(flat.corner[i + 1]);
-                    part.seg_of.push(flat.seg_of[i]);
-                    part.param.push(flat.param[i]);
-                }
-            } else if let Some(part) = run.take()
-                && part.pts.len() > 1
-            {
-                ctx.subpath(&mut out, &part, &segs, false, (from, walked / total));
+        let coarse = OnceCell::new();
+        let mut end = 0;
+        while let Some(skip) = kept[end..].iter().position(|v| *v) {
+            let start = end + skip;
+            end = start + kept[start..].iter().position(|v| !*v).unwrap_or(count - start);
+            let part = flat.open_slice(start..end);
+            let mut decided = ctx.decided(&segs, false, span);
+            if let Some(decided) = &mut decided {
+                decided.near = Some((&coarse, (flat.source_at(start, 0.0), flat.source_at(end - 1, 1.0))));
             }
-            walked += lengths[i];
-        }
-        if let Some(part) = run
-            && part.pts.len() > 1
-        {
-            ctx.subpath(&mut out, &part, &segs, false, (from, walked / total));
+            let fractions = (distances[start] / total, distances[end] / total);
+            ctx.subpath(&mut out, &part, &segs, false, fractions, decided.as_ref().map_or(Lobes::Cutoff, Lobes::Spans));
         }
     }
     cut.then_some(out)
@@ -119,7 +109,9 @@ pub(super) fn outline_spans(
         let flat = ctx.flatten(&segs, closed);
         if flat.pts.len() > 1 {
             let span = spans.get(i).copied().unwrap_or((0.0, 1.0));
-            lobes |= ctx.subpath(&mut out, &flat, &segs, closed, span);
+            let decided = ctx.decided(&segs, closed, span);
+            let found = ctx.subpath(&mut out, &flat, &segs, closed, span, decided.as_ref().map_or(Lobes::Cutoff, Lobes::Spans));
+            lobes |= decided.as_ref().map_or(found, Decided::any);
         }
     }
     (out, lobes)
@@ -143,9 +135,30 @@ pub(super) struct Flat {
     pub(super) param: Vec<(f64, f64)>,
 }
 
+impl Flat {
+    fn open_slice(&self, pieces: Range<usize>) -> Self {
+        let points = pieces.start..=pieces.end;
+        Self {
+            pts: self.pts[points.clone()].to_vec(),
+            corner: self.corner[points].to_vec(),
+            seg_of: self.seg_of[pieces.clone()].to_vec(),
+            param: self.param[pieces].to_vec(),
+        }
+    }
+
+    fn source_at(&self, piece: usize, t: f64) -> f64 {
+        let (seg, (t0, t1)) = self.seg_of.get(piece).copied().zip(self.param.get(piece).copied()).unwrap_or_default();
+        seg as f64 + t0 + (t1 - t0) * t
+    }
+}
+
 /// The flattened points of one subpath (consecutive duplicates removed; a closed one doesn't
 /// repeat its start), each marked when it is a corner of the path.
 pub(super) fn flatten(segs: &[PathSeg], closed: bool, tol: f64) -> Flat {
+    flatten_with_turns(segs, closed, tol, false)
+}
+
+fn flatten_with_turns(segs: &[PathSeg], closed: bool, tol: f64, keep_turns: bool) -> Flat {
     let Some(s0) = segs.first() else { return Flat { pts: vec![], corner: vec![], seg_of: vec![], param: vec![] } };
     let mut flat = Flat { pts: vec![s0.start()], corner: vec![false], seg_of: vec![], param: vec![] };
     // The last segment that drew something, and the last parameter it reached.
@@ -154,21 +167,30 @@ pub(super) fn flatten(segs: &[PathSeg], closed: bool, tol: f64) -> Flat {
     for (si, seg) in segs.iter().enumerate() {
         let at = flat.pts.len() - 1;
         let before = flat.pts.len();
-        let mut push = |p: Point| {
+        let push = |flat: &mut Flat, p: Point| {
             if flat.pts.last().is_none_or(|l| l.distance(p) > 1e-9) {
                 flat.pts.push(p);
                 flat.corner.push(false);
             }
         };
         match seg {
-            PathSeg::Line(l) => push(l.p1),
+            PathSeg::Line(l) => push(&mut flat, l.p1),
             // Bounded per curve: a projection can blow a small curve up enough that kurbo sizes
             // an enormous buffer from it.
-            _ => craft_geom::flatten([PathEl::MoveTo(seg.start()), seg.as_path_el()], tol, |el| {
-                if let PathEl::LineTo(p) = el {
-                    push(p);
+            _ => {
+                craft_geom::flatten([PathEl::MoveTo(seg.start()), seg.as_path_el()], tol, |el| {
+                    if let PathEl::LineTo(p) = el {
+                        push(&mut flat, p);
+                    }
+                });
+                // A curve that returns to its start can flatten to one point even when
+                // its wide offset crosses. Seed the turn before refining the outline.
+                if keep_turns && flat.pts.len() == before {
+                    for t in [1.0 / 3.0, 2.0 / 3.0, 1.0] {
+                        push(&mut flat, seg.eval(t));
+                    }
                 }
-            }),
+            }
         }
         if flat.pts.len() > before {
             let end = flat.pts.len() - 1;
@@ -305,12 +327,10 @@ fn refine(flat: Flat, segs: &[PathSeg], reach: f64, tol: f64) -> Flat {
     out
 }
 
-/// Insert samples where the profile has width points and between them, so its smooth curve is
-/// drawn as a smooth outline along straight runs too (the two points of a discontinuous point
-/// share one sample). `span` maps the subpath onto the profile (see [`outline_spans`]); `bend` is
-/// the gap (in width factor) the straight line between samples may leave the curve, the outline
-/// tolerance turned into the profile's units (see [`adaptive_samples`]).
-fn densify(flat: &Flat, segs: &[PathSeg], closed: bool, profile: &WidthProfile, span: (f64, f64), bend: f64) -> Samples {
+/// The distances at which to sample the profile between flattened vertices. `span` maps the
+/// subpath onto the profile (see [`outline_spans`]). `bend` is the gap the straight line between
+/// samples may leave the width curve, in profile units.
+fn profile_marks(distances: &[f64], points: usize, profile: &WidthProfile, span: (f64, f64), bend: f64) -> Vec<f64> {
     // Start at a midpoint per profile segment: the fit through those keeps a gentle taper smooth
     // with little path data. A stronger bend measures itself finer (see `adaptive_samples`): the
     // straight line between samples must stay within the outline tolerance, as a plain stroke's
@@ -318,10 +338,10 @@ fn densify(flat: &Flat, segs: &[PathSeg], closed: bool, profile: &WidthProfile, 
     // draws.
     const SAMPLES: usize = 2;
     const MAX_SAMPLES: usize = 64;
-    let total = length(&flat.pts, closed);
+    let total = distances.last().copied().unwrap_or_default();
     let range = span.1 - span.0;
     if total <= 1e-12 || range <= 1e-12 {
-        return split_at(flat, closed, &[], segs);
+        return Vec::new();
     }
     // Where the profile's points fall along this piece (a span past 1 wraps round a closed path).
     let mut ts: Vec<f64> = profile.points.iter().flat_map(|p| [p.0, p.0 + 1.0]).collect();
@@ -335,14 +355,7 @@ fn densify(flat: &Flat, segs: &[PathSeg], closed: bool, profile: &WidthProfile, 
     // the extra samples. This keeps curved, profiled art close to a uniform stroke's size.
     let mut marks = Vec::with_capacity(ts.len() * SAMPLES);
     // Where each flattened point falls on the profile, so a segment can see the points inside it.
-    let mut at = Vec::with_capacity(flat.pts.len());
-    let mut walked = 0.0;
-    for (i, p) in flat.pts.iter().enumerate() {
-        at.push(span.0 + walked / total * range);
-        if let Some(next) = flat.pts.get(i + 1) {
-            walked += p.distance(*next);
-        }
-    }
+    let at: Vec<_> = distances[..points].iter().map(|walked| span.0 + walked / total * range).collect();
     for w in ts.windows(2) {
         let (a, b) = (w[0], w[1]);
         let samples = if constant {
@@ -365,8 +378,7 @@ fn densify(flat: &Flat, segs: &[PathSeg], closed: bool, profile: &WidthProfile, 
     if let Some(&last) = ts.last() {
         marks.push(last);
     }
-    let marks: Vec<f64> = marks.into_iter().map(|t| (t - span.0) / range * total).collect();
-    split_at(flat, closed, &marks, segs)
+    marks.into_iter().map(|t| (t - span.0) / range * total).filter(|d| d.is_finite()).collect()
 }
 
 /// How many pieces one profile segment needs so the outline follows the width curve to within
@@ -435,13 +447,41 @@ pub(super) fn length(pts: &[Point], closed: bool) -> f64 {
     (0..seg_count).map(|i| pts[i].distance(pts[(i + 1) % n])).sum()
 }
 
+fn chord_distances(pts: &[Point], closed: bool) -> Vec<f64> {
+    let count = if closed { pts.len() } else { pts.len().saturating_sub(1) };
+    let mut distances = Vec::with_capacity(count + 1);
+    distances.push(0.0);
+    for i in 0..count {
+        distances.push(distances[i] + pts[i].distance(pts[(i + 1) % pts.len()]));
+    }
+    distances
+}
+
 /// The points of a subpath, which of them are corners, and the directions the path arrives at and
 /// leaves each in: the same one, except at a corner.
 type Samples = (Vec<Point>, Vec<bool>, Vec<(Vec2, Vec2)>);
 
+struct ProfileSamples {
+    samples: Samples,
+    distances: Vec<f64>,
+    total: f64,
+}
+
+impl ProfileSamples {
+    fn new(flat: &Flat, closed: bool, marks: &[f64], segs: &[PathSeg], origin: f64, total: f64) -> Self {
+        let mut distances = Vec::with_capacity(flat.pts.len() + marks.len());
+        let samples = split_at_from(flat, closed, marks, segs, origin, |d| distances.push(d));
+        Self { samples, distances, total }
+    }
+}
+
 /// A flattened subpath (see [`flatten`]) with points added `marks` along it (distances from its
 /// start; those on a point or off the subpath are ignored).
 pub(super) fn split_at(flat: &Flat, closed: bool, marks: &[f64], segs: &[PathSeg]) -> Samples {
+    split_at_from(flat, closed, marks, segs, 0.0, |_| {})
+}
+
+fn split_at_from(flat: &Flat, closed: bool, marks: &[f64], segs: &[PathSeg], mut acc: f64, mut distance: impl FnMut(f64)) -> Samples {
     let Flat { pts, corner, seg_of, param } = flat;
     let n = pts.len();
     let seg_count = if closed { n } else { n.saturating_sub(1) };
@@ -484,13 +524,13 @@ pub(super) fn split_at(flat: &Flat, closed: bool, marks: &[f64], segs: &[PathSeg
         }
     };
     let mut out = (Vec::with_capacity(n + marks.len()), Vec::with_capacity(n + marks.len()), Vec::with_capacity(n + marks.len()));
-    let mut acc = 0.0;
     for i in 0..seg_count {
         let (a, b) = (pts[i], pts[(i + 1) % n]);
         let len = a.distance(b);
         out.0.push(a);
         out.1.push(corner[i]);
         out.2.push(dir_at(i));
+        distance(acc);
         let mut inner: Vec<f64> = marks.iter().copied().filter(|d| *d > acc + 1e-9 && *d < acc + len - 1e-9).collect();
         inner.sort_by(f64::total_cmp);
         inner.dedup_by(|a, b| (*a - *b).abs() <= 1e-9);
@@ -498,8 +538,9 @@ pub(super) fn split_at(flat: &Flat, closed: bool, marks: &[f64], segs: &[PathSeg
             let p = a.lerp(b, (d - acc) / len);
             out.0.push(p);
             out.1.push(false);
-            let d = source_near(p, i);
-            out.2.push((d, d));
+            let dir = source_near(p, i);
+            out.2.push((dir, dir));
+            distance(d);
         }
         acc += len;
     }
@@ -507,11 +548,163 @@ pub(super) fn split_at(flat: &Flat, closed: bool, marks: &[f64], segs: &[PathSeg
         out.0.push(pts[n - 1]);
         out.1.push(corner[n - 1]);
         out.2.push(dir_at(n - 1));
+        distance(acc);
     }
     out
 }
 
+/// Where on the source segments each of `pts` lies, as the segment's index plus the curve
+/// parameter: `pts` are the points of `flat` with points added inside its pieces ([`split_at`]),
+/// and a closed subpath gets one more position for its return to the start. The positions do not
+/// depend on the flattening tolerance.
+fn source_positions(flat: &Flat, pts: &[Point], closed: bool) -> Vec<f64> {
+    let mut pos = Vec::with_capacity(pts.len() + 1);
+    // The next point of `flat` to come.
+    let mut next = 0;
+    for &p in pts {
+        if flat.pts.get(next) == Some(&p) {
+            pos.push(if next < flat.seg_of.len() { flat.source_at(next, 0.0) } else { flat.source_at(next.saturating_sub(1), 1.0) });
+            next += 1;
+        } else {
+            let piece = next.saturating_sub(1);
+            let ends = flat.pts.get(piece).zip(flat.pts.get(next).or(flat.pts.first()));
+            let t = ends.map_or(0.0, |(a, b)| if a.distance(*b) > 0.0 { a.distance(p) / a.distance(*b) } else { 0.0 });
+            pos.push(flat.source_at(piece, t));
+        }
+    }
+    if closed {
+        pos.push(flat.source_at(flat.seg_of.len().saturating_sub(1), 1.0));
+    }
+    pos
+}
+
+/// Which inner lobes [`Ctx::subpath`] leaves out when it trims them.
+enum Lobes<'r, 'a> {
+    /// Each one whose outline runs backward further than the cutoff.
+    Cutoff,
+    /// Those that overlap the spans decided on the same side.
+    Spans(&'r Decided<'a>),
+    /// Record crossing runs on both sides without writing an outline.
+    Record(&'r mut [Vec<Lobe>; 2]),
+}
+
+struct Lobe {
+    from: f64,
+    to: f64,
+    length: f64,
+}
+
+type LobeSpans = [Vec<(f64, f64)>; 2];
+
+/// The spans of a subpath (between [`source_positions`]) whose inner lobes trimming leaves out on
+/// its left and right sides, decided on points sampled at [`OUTLINE_TOL`] so that a finer
+/// tolerance leaves out the same lobes. Found when first needed.
+struct Decided<'a> {
+    ctx: Ctx<'a>,
+    segs: &'a [PathSeg],
+    closed: bool,
+    span: (f64, f64),
+    spans: OnceCell<LobeSpans>,
+    near: Option<(&'a OnceCell<Coarse>, (f64, f64))>,
+}
+
+impl Decided<'_> {
+    fn spans(&self) -> &LobeSpans {
+        self.spans.get_or_init(|| {
+            if let Some((coarse, visible)) = self.near {
+                let coarse = coarse.get_or_init(|| Coarse::new(&self.ctx, self.segs, self.span));
+                return coarse.spans(&self.ctx, self.segs, self.span, visible);
+            }
+            let mut lobes = [Vec::new(), Vec::new()];
+            let flat = self.ctx.flatten(self.segs, self.closed);
+            if flat.pts.len() > 1 {
+                self.ctx.subpath(&mut BezPath::new(), &flat, self.segs, self.closed, self.span, Lobes::Record(&mut lobes));
+            }
+            trimmed_spans(lobes)
+        })
+    }
+
+    /// Whether any inner lobe is left out, once a part with a crossing needed the spans. A
+    /// subpath whose outline at the finer tolerance has no crossing has no lobe to leave out.
+    fn any(&self) -> bool {
+        self.spans.get().is_some_and(|spans| spans.iter().any(|side| !side.is_empty()))
+    }
+
+    /// Whether the part of side `side` (0 left, 1 right) from `a` to `b` overlaps a span decided
+    /// on that side. The spans of a side are in order along the subpath and do not overlap.
+    fn overlaps(&self, side: usize, a: f64, b: f64) -> bool {
+        let spans = &self.spans()[side];
+        spans.get(spans.partition_point(|s| s.1 <= a)).is_some_and(|s| s.0 < b)
+    }
+}
+
+fn trimmed_spans(lobes: [Vec<Lobe>; 2]) -> LobeSpans {
+    lobes.map(|side| side.into_iter().filter(|lobe| lobe.length > OUTLINE_TOL).map(|lobe| (lobe.from, lobe.to)).collect())
+}
+
+/// Coarse profile positions and sample distances shared by the visible runs of an open subpath.
+struct Coarse {
+    flat: Flat,
+    positions: Vec<f64>,
+    distances: Vec<f64>,
+    marks: Vec<f64>,
+}
+
+impl Coarse {
+    fn new(ctx: &Ctx, segs: &[PathSeg], span: (f64, f64)) -> Self {
+        let flat = ctx.flatten(segs, false);
+        let count = flat.seg_of.len();
+        let mut positions: Vec<_> = (0..count).map(|i| flat.source_at(i, 0.0)).collect();
+        positions.push(flat.source_at(count.saturating_sub(1), 1.0));
+        let distances = chord_distances(&flat.pts, false);
+        let marks = profile_marks(&distances, flat.pts.len(), ctx.profile, span, ctx.bend());
+        Self { flat, positions, distances, marks }
+    }
+
+    fn spans(&self, ctx: &Ctx, segs: &[PathSeg], span: (f64, f64), (from, to): (f64, f64)) -> LobeSpans {
+        let count = self.flat.seg_of.len();
+        let mut start = self.positions.partition_point(|p| *p < from).saturating_sub(1);
+        let mut end = self.positions.partition_point(|p| *p <= to).min(count);
+        if start >= end {
+            return [Vec::new(), Vec::new()];
+        }
+        let mut step = 1;
+        loop {
+            // Give each edge of the recording window its neighboring chord for tangents and joins.
+            let lo = start.saturating_sub(1);
+            let hi = (end + 1).min(count);
+            let part = self.flat.open_slice(lo..hi);
+            let a = self.distances[lo];
+            let b = self.distances[hi];
+            let first = self.marks.partition_point(|d| *d < a);
+            let last = self.marks.partition_point(|d| *d <= b);
+            let total = self.distances[count];
+            let samples = ProfileSamples::new(&part, false, &self.marks[first..last], segs, a, total);
+            let mut lobes = [Vec::new(), Vec::new()];
+            ctx.outline_samples(&mut BezPath::new(), &part, false, span, samples, Lobes::Record(&mut lobes));
+            // A lobe can extend beyond the visible run. Follow its crossings to both ends before
+            // measuring it against the cutoff, including runs currently shorter than the cutoff.
+            for side in &mut lobes {
+                side.retain(|lobe| lobe.from < to && lobe.to > from);
+            }
+            let extends_left = start > 0 && lobes.iter().flatten().any(|lobe| lobe.from <= self.positions[start]);
+            let extends_right = end < count && lobes.iter().flatten().any(|lobe| lobe.to >= self.flat.source_at(end - 1, 1.0));
+            if !extends_left && !extends_right {
+                return trimmed_spans(lobes);
+            }
+            if extends_left {
+                start = start.saturating_sub(step);
+            }
+            if extends_right {
+                end = end.saturating_add(step).min(count);
+            }
+            step = step.saturating_mul(2);
+        }
+    }
+}
+
 /// What outlines one variable-width stroke.
+#[derive(Clone, Copy)]
 struct Ctx<'a> {
     half: f64,
     profile: &'a WidthProfile,
@@ -548,8 +741,17 @@ impl Side {
     /// lies past the crossing is wound against the rest of the stroke. The side then turns at the
     /// crossing, and the part past it becomes a contour wound like the rest. Its crossings move
     /// up to `tol` toward the path along their outline lines, overlapping within the side's painted
-    /// area. Parts where the outline runs backward by no more than `cutoff` are left as they are.
-    fn finish(self, closed: bool, sign: f64, cutoff: f64, tol: f64, far: &mut Vec<Vec<(Point, bool)>>) -> Vec<(Point, bool)> {
+    /// area. A part is left as it is unless `trims` accepts it: `trims(from, to, length)` gets the
+    /// first and last points of the path the part lies between and how far its outline runs
+    /// backward.
+    fn finish(
+        self,
+        closed: bool,
+        sign: f64,
+        trims: &mut dyn FnMut(usize, usize, f64) -> bool,
+        tol: f64,
+        far: &mut Vec<Vec<(Point, bool)>>,
+    ) -> Vec<(Point, bool)> {
         let n = self.starts.len();
         let of = |i: usize| {
             let (p, from) = self.starts[i % n];
@@ -579,7 +781,7 @@ impl Side {
         for (from, to) in runs {
             let mut rim = vec![of(from).1[of(from).1.len() - 1]];
             rim.extend((from + 1..=to).map(|i| of(i).1[0]));
-            if rim.windows(2).map(|w| w[0].0.distance(w[1].0)).sum::<f64>() <= cutoff {
+            if !trims(from, to, rim.windows(2).map(|w| w[0].0.distance(w[1].0)).sum::<f64>()) {
                 centers[from..to].fill(None);
                 continue;
             }
@@ -664,20 +866,50 @@ impl<'a> Ctx<'a> {
     /// The points of one subpath, as closely as its stroke needs them ([`flatten`], [`refine`]).
     fn flatten(&self, segs: &[PathSeg], closed: bool) -> Flat {
         let tol = self.sample_tol();
-        let flat = flatten(segs, closed, tol);
         // No points means unit width; explicit zero factors still mean zero reach.
         let factor = if self.profile.points.is_empty() { 1.0 } else { self.profile.points.iter().flat_map(|p| [p.1, p.2]).fold(0.0, f64::max) };
         let reach = self.half * factor;
-        if reach > 0.0 && reach.is_finite() && flat.pts.len() > 1 { refine(flat, segs, reach, tol) } else { flat }
+        let refine_turns = reach > 0.0 && reach.is_finite();
+        let flat = flatten_with_turns(segs, closed, tol, self.trim && refine_turns);
+        if refine_turns && flat.pts.len() > 1 { refine(flat, segs, reach, tol) } else { flat }
     }
 
-    /// Append the subpath's outline and report whether any inner lobes were found.
-    fn subpath(&self, out: &mut BezPath, flat: &Flat, segs: &[PathSeg], closed: bool, span: (f64, f64)) -> bool {
+    /// The lobes left out of the subpath of `segs` (covering `span` of the subpath it was cut
+    /// from), or `None` when the outline is not trimmed or is sampled at [`OUTLINE_TOL`] anyway.
+    fn decided<'s>(&self, segs: &'s [PathSeg], closed: bool, span: (f64, f64)) -> Option<Decided<'s>>
+    where
+        'a: 's,
+    {
+        (self.trim && self.tol < OUTLINE_TOL).then(|| Decided {
+            ctx: Ctx { tol: OUTLINE_TOL, ..*self },
+            segs,
+            closed,
+            span,
+            spans: OnceCell::new(),
+            near: None,
+        })
+    }
+
+    fn bend(&self) -> f64 {
         // The flattened edge and its cubic fit are already within `tol`, so a width bend that
         // strays further would show as a dent or a bulge that the plain stroke does not have.
-        let bend = self.sample_tol().max(1e-9) / self.half.max(1e-12);
-        let (pts, corner, dirs) = densify(flat, segs, closed, self.profile, span, bend);
+        self.sample_tol().max(1e-9) / self.half.max(1e-12)
+    }
+
+    /// Append the subpath's outline and report whether any inner lobes were left out.
+    fn subpath(&self, out: &mut BezPath, flat: &Flat, segs: &[PathSeg], closed: bool, span: (f64, f64), lobes_by: Lobes) -> bool {
+        let distances = chord_distances(&flat.pts, closed);
+        let marks = profile_marks(&distances, flat.pts.len(), self.profile, span, self.bend());
+        let samples = ProfileSamples::new(flat, closed, &marks, segs, 0.0, distances.last().copied().unwrap_or_default());
+        self.outline_samples(out, flat, closed, span, samples, lobes_by)
+    }
+
+    fn outline_samples(&self, out: &mut BezPath, flat: &Flat, closed: bool, span: (f64, f64), samples: ProfileSamples, mut lobes_by: Lobes) -> bool {
+        let ProfileSamples { samples: (pts, corner, dirs), distances, total } = samples;
         let n = pts.len();
+        if n < 2 || total <= 1e-12 {
+            return false;
+        }
         let seg_count = if closed { n } else { n - 1 };
         let seg_dir: Vec<Vec2> = (0..seg_count)
             .map(|i| {
@@ -686,14 +918,6 @@ impl<'a> Ctx<'a> {
                 if v.hypot() > 1e-9 { unit(v) } else { dirs[i].1 }
             })
             .collect();
-        let mut cum = vec![0.0; n + 1];
-        for i in 0..seg_count {
-            cum[i + 1] = cum[i] + pts[i].distance(pts[(i + 1) % n]);
-        }
-        let total = cum[seg_count];
-        if total <= 1e-12 {
-            return false;
-        }
         // Left and right offsets just before and just after `d` along this piece (they differ
         // at a discontinuous point).
         let width_at = |d: f64| {
@@ -712,7 +936,7 @@ impl<'a> Ctx<'a> {
         // Only a butt cap makes the side end at a corner; square and round caps stay tangent to it.
         let end_sharp = matches!(self.cap, LineCap::Butt);
         for (i, &p) in pts.iter().enumerate() {
-            let ((wl_b, wr_b), (wl_a, wr_a)) = width_at(cum[i]);
+            let ((wl_b, wr_b), (wl_a, wr_a)) = width_at(distances[i]);
             l.start(p);
             r.start(p);
             let (lpts, rpts) = (&mut l.pts, &mut r.pts);
@@ -730,7 +954,7 @@ impl<'a> Ctx<'a> {
             // How long the piece from point `i` is on the inner side of its own turn.
             let room = |i: usize| {
                 let (u, v) = (dirs[i].1, dirs[(i + 1) % n].0);
-                cum[i + 1] - cum[i] - wl_b.max(wl_a).max(wr_b).max(wr_a) * u.cross(v).atan2(u.dot(v)).abs()
+                pts[i].distance(pts[(i + 1) % n]) - wl_b.max(wl_a).max(wr_b).max(wr_a) * u.cross(v).atan2(u.dot(v)).abs()
             };
             let (la, lb) = if corner[i] { (room(ip), room(i)) } else { (0.0, 0.0) };
             let v = Vertex { p, a, b, n: dirs[i].1, la, lb, corner: corner[i] };
@@ -749,8 +973,24 @@ impl<'a> Ctx<'a> {
         }
         let mut far = Vec::new();
         let cutoff = if self.trim { OUTLINE_TOL } else { self.tol };
-        let lpts = l.finish(closed, 1.0, cutoff, self.tol, &mut far);
-        let rpts = r.finish(closed, -1.0, cutoff, self.tol, &mut far);
+        let pos = if matches!(lobes_by, Lobes::Cutoff) { Vec::new() } else { source_positions(flat, &pts, closed) };
+        let at = |i: usize| pos.get(i).copied().unwrap_or_default();
+        let record = matches!(lobes_by, Lobes::Record(_));
+        // Whether to leave out the part of side `side` (0 left, 1 right) between points `from`
+        // and `to` whose outline runs backward by `length`.
+        let mut trims = |side: usize, from: usize, to: usize, length: f64| match &mut lobes_by {
+            Lobes::Cutoff => length > cutoff,
+            Lobes::Spans(decided) => decided.overlaps(side, at(from), at(to)),
+            Lobes::Record(lobes) => {
+                lobes[side].push(Lobe { from: at(from), to: at(to), length });
+                false
+            }
+        };
+        let lpts = l.finish(closed, 1.0, &mut |from, to, length| trims(0, from, to, length), self.tol, &mut far);
+        let rpts = r.finish(closed, -1.0, &mut |from, to, length| trims(1, from, to, length), self.tol, &mut far);
+        if record {
+            return false;
+        }
         // The parts past the crossings are the inner lobes of tight turns.
         let lobes = !far.is_empty();
         if !self.trim {
@@ -1183,6 +1423,101 @@ mod tests {
                 assert_eq!(lobes, expected, "width {width}, tolerance {tol}");
             }
         }
+    }
+
+    #[test]
+    fn trimming_preserves_a_small_loop_with_a_wide_profile() {
+        let path = BezPath::from_svg("M0 0 C.002 0 0 .002 0 0").unwrap();
+        let profile = WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.25, 1.25)] };
+        let st = capped(LineCap::Butt);
+        let segs = segments(path.elements());
+        assert_eq!(flatten(&segs, false, OUTLINE_TOL).pts.len(), 1);
+        assert!(flatten(&segs, false, 0.0001).pts.len() > 1);
+
+        for tol in [0.0001, 0.001, OUTLINE_TOL, 1.0] {
+            let (outline, trimmed) = super::width_outline(&path, 0.2, &profile, &st, tol, true);
+            assert!(trimmed && !outline.elements().is_empty(), "tolerance {tol}");
+        }
+    }
+
+    #[test]
+    fn profile_lobes_are_decided_alike_at_fine_tolerances() {
+        // Half circles of growing radius at widths around it: tight turns whose lobes are just
+        // above or below the cutoff.
+        let st = StrokeLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), 0.3);
+        let profiles = [WidthProfile::default(), WidthProfile { points: vec![(0.0, 0.2, 0.2), (0.5, 1.0, 1.0), (1.0, 0.2, 0.2)] }];
+        let mut differ = Vec::new();
+        let mut found = [0, 0];
+        for (i, profile) in profiles.iter().enumerate() {
+            for k in 0..200 {
+                let r = 0.02 + 0.002 * f64::from(k);
+                let c = r * 0.5523;
+                // Every other path leads in with shallow curves, whose flattened length differs
+                // at each tolerance.
+                let lead = if k % 2 == 0 {
+                    format!("M{r} 0")
+                } else {
+                    let x = |j: i32| r - 160.0 + f64::from(j);
+                    let waves: String = (0..40).map(|j| format!(" C{} -1 {} -1 {} 0", x(4 * j + 1), x(4 * j + 3), x(4 * j + 4))).collect();
+                    format!("M{} 0{waves}", x(0))
+                };
+                let path = BezPath::from_svg(&format!("{lead} C{r} {c} {c} {r} 0 {r} C-{c} {r} -{r} {c} -{r} 0")).unwrap();
+                for width in [0.05, 0.1, 0.2, 0.3, 0.5] {
+                    let lobes = |tol: f64| super::width_outline(&path, width, profile, &st, tol, true).1;
+                    let expected = lobes(OUTLINE_TOL);
+                    found[usize::from(expected)] += 1;
+                    for tol in [0.0001, 0.0005, 0.001, 0.003, 0.1, 1.0] {
+                        if lobes(tol) != expected {
+                            differ.push(format!("profile {i}, radius {r:.3}, width {width}, tolerance {tol}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(found[0] > 0 && found[1] > 0, "{found:?}");
+        assert!(differ.is_empty(), "{} differ: {:?}", differ.len(), &differ[..differ.len().min(10)]);
+    }
+
+    #[test]
+    fn cropped_lobe_decisions_include_crossings_outside_the_visible_run() {
+        let path = BezPath::from_svg(
+            "M0.1 0 C0.1 0.05523 0.05523 0.1 0 0.1 C-0.05523 0.1 -0.1 0.05523 -0.1 0 L20.1 0 \
+             C20.1 0.05523 20.05523 0.1 20 0.1 C19.94477 0.1 19.9 0.05523 19.9 0",
+        )
+        .unwrap();
+        let profile = WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.45, 0.5, 0.9), (1.0, 1.0, 1.0)] };
+        let st = capped(LineCap::Butt);
+        let ctx = Ctx::new(0.6, &profile, &st, 0.0001, true);
+        let segs = segments(path.elements());
+        let span = (0.0, 1.0);
+        let visible = (0.25, 0.35);
+        let full = ctx.decided(&segs, false, span).unwrap();
+        let expected = (*full.spans()).clone().map(|mut side| {
+            side.retain(|&(from, to)| from < visible.1 && to > visible.0);
+            side
+        });
+        assert!(expected.iter().flatten().any(|&(from, to)| from < visible.0 && to > visible.1));
+        assert!(full.spans().iter().flatten().any(|&(from, _)| from >= 3.0));
+
+        let coarse = OnceCell::new();
+        let mut cropped = ctx.decided(&segs, false, span).unwrap();
+        cropped.near = Some((&coarse, visible));
+        assert_eq!(cropped.spans(), &expected);
+    }
+
+    #[test]
+    fn decided_lobes_match_only_overlapping_parts_of_their_own_side() {
+        let profile = WidthProfile::default();
+        let st = StrokeLayer::new(vectorcraft_color::Paint::None, 1.0);
+        let ctx = Ctx::new(1.0, &profile, &st, 0.001, true);
+        let Some(decided) = ctx.decided(&[], false, (0.0, 1.0)) else { panic!("a fine trimmed outline decides at the cutoff") };
+        assert!(decided.spans.set([vec![(0.1, 0.2), (0.5, 0.6)], vec![]]).is_ok());
+        assert!(decided.overlaps(0, 0.15, 0.3) && decided.overlaps(0, 0.55, 0.58) && decided.overlaps(0, 0.0, 1.0));
+        // A part that only touches a span, lies between spans or is on the other side.
+        assert!(!decided.overlaps(0, 0.2, 0.3) && !decided.overlaps(0, 0.0, 0.1) && !decided.overlaps(0, 0.3, 0.4));
+        assert!(!decided.overlaps(1, 0.15, 0.3));
+        assert!(Ctx::new(1.0, &profile, &st, OUTLINE_TOL, true).decided(&[], false, (0.0, 1.0)).is_none());
+        assert!(Ctx::new(1.0, &profile, &st, 0.001, false).decided(&[], false, (0.0, 1.0)).is_none());
     }
 
     #[test]
