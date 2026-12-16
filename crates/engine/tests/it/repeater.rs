@@ -900,6 +900,42 @@ fn mixed_pathfinder_selection_keeps_even_odd_boundary_members() {
 }
 
 #[test]
+fn pathfinder_unite_uses_the_repeater_boundary_fill_rule() {
+    use craft_geom::{FillRule, PathData, Point, SubPath, hit::fill_contains};
+
+    let mut s = session();
+    let star = rect(&mut s, 10.0, 10.0, 80.0, 80.0);
+    let other = rect(&mut s, 0.0, 0.0, 5.0, 5.0);
+    select(&mut s, &[star, other]);
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    let boundary = s.doc().unwrap().selection.objects[0];
+    let center = Point::new(50.0, 50.0);
+    s.edit("Set boundary fill rules", |doc, _| {
+        let NodeKind::Compound { rule, .. } = &mut doc.node_mut(boundary).unwrap().kind else { panic!("expected a compound") };
+        *rule = FillRule::EvenOdd;
+        let NodeKind::Path { path, rule, live, .. } = &mut doc.node_mut(star).unwrap().kind else { panic!("expected a path") };
+        let points = [(50.0, 10.0), (74.0, 82.0), (12.0, 38.0), (88.0, 38.0), (26.0, 82.0)].map(|(x, y)| Point::new(x, y));
+        *path = PathData::single(SubPath::polyline(&points, true));
+        *rule = FillRule::NonZero;
+        *live = None;
+        assert!(fill_contains(&path.to_bezpath(), *rule, center));
+        assert!(!fill_contains(&path.to_bezpath(), FillRule::EvenOdd, center));
+        Ok(())
+    })
+    .unwrap();
+    let source = rect(&mut s, 110.0, 0.0, 10.0, 10.0);
+    s.execute("object.repeater.make", &json!({"ids":[source.0, boundary.0], "boundary":boundary.0})).unwrap();
+
+    select(&mut s, &[star, other]);
+    s.execute("object.pathfinder.unite", &json!({})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let [member] = doc.node(boundary).unwrap().children().unwrap().as_slice() else { panic!("expected one boundary member") };
+    let result = member.path_data().unwrap().to_bezpath();
+    assert!(!fill_contains(&result, FillRule::EvenOdd, center), "Unite must preserve the hole at the center of the star");
+    assert!(fill_contains(&result, FillRule::EvenOdd, Point::new(50.0, 20.0)), "the star's tip must remain filled");
+}
+
+#[test]
 fn wrapping_into_a_compound_boundary_can_read_a_root_layer() {
     let mut s = session();
     let frame = rect(&mut s, 0.0, 0.0, 100.0, 100.0);

@@ -1218,6 +1218,26 @@ fn run_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
     with_trim_param(s, p, &format!("object.pathfinder.{name}"), |s| s.edit_effect(&format!("pathfinder.{name}"), |s| apply_pf(s, p, op)))
 }
 
+/// Whether `id` is the boundary of the Repeater that holds it.
+fn is_repeater_boundary(d: &Document, id: NodeId) -> bool {
+    d.parent_of(id).and_then(|p| d.node(p)).is_some_and(|n| matches!(&n.kind, NodeKind::Repeat(r) if r.boundary().is_some_and(|b| b.id == id)))
+}
+
+/// For a Shape Mode (`shape_mode`), give the leaves of `id`, a member of a Repeater boundary
+/// compound, the compound's fill rule, which is the rule the boundary draws them with.
+fn use_boundary_rule(d: &Document, id: NodeId, shape_mode: bool, leaves: &mut [ClippedLeaf]) {
+    if !shape_mode {
+        return;
+    }
+    let Some(parent) = d.parent_of(id).filter(|parent| is_repeater_boundary(d, *parent)) else { return };
+    let Some(NodeKind::Compound { rule, .. }) = d.node(parent).map(|n| &n.kind) else { return };
+    for (leaf, _) in leaves {
+        if let NodeKind::Path { rule: leaf_rule, .. } = &mut leaf.kind {
+            *leaf_rule = *rule;
+        }
+    }
+}
+
 /// Keep Repeater boundary operations inside one compound, and keep a partial NonZero
 /// replacement from changing the contribution of an untouched member.
 fn check_compound_members(d: &Document, roots: &[NodeId], destination: Option<NodeId>, label: &str) -> Result<()> {
@@ -1225,11 +1245,7 @@ fn check_compound_members(d: &Document, roots: &[NodeId], destination: Option<No
     let parents: BTreeSet<_> = roots.iter().map(|id| d.parent_of(*id)).collect();
     for id in parents.iter().flatten().copied() {
         let Some(NodeKind::Compound { children, rule }) = d.node(id).map(|n| &n.kind) else { continue };
-        let boundary = d
-            .parent_of(id)
-            .and_then(|p| d.node(p))
-            .is_some_and(|n| matches!(&n.kind, NodeKind::Repeat(r) if r.boundary().is_some_and(|b| b.id == id)));
-        if boundary && parents.len() > 1 {
+        if parents.len() > 1 && is_repeater_boundary(d, id) {
             return Err(EngineError::Other(format!("{label}: select only members of the same Repeater boundary")));
         }
         if *rule == FillRule::NonZero && Some(id) == destination && children.iter().any(|c| c.path_data().is_some() && !selected.contains(&c.id)) {
@@ -1275,6 +1291,7 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
             let n = d.node(*id).ok_or(EngineError::NoNode(*id))?;
             let mut leaves = Vec::new();
             clipped_pf_leaves(d, n, None, operand_precision, &mut leaves)?;
+            use_boundary_rule(d, *id, shape_mode, &mut leaves);
             prepared.push((n, leaves));
         }
         if op == PathfinderOp::Unite {

@@ -479,7 +479,15 @@ pub(crate) fn color_repeat_copy(node: &mut Node, color: &Paint) {
         for item in items {
             match item {
                 AppearanceItem::Fill(fill) => colorize(&mut fill.paint, &mut fill.source_inks),
-                AppearanceItem::Stroke(stroke) => colorize(&mut stroke.paint, &mut stroke.source_inks),
+                AppearanceItem::Stroke(stroke) => {
+                    if stroke.visible
+                        && !stroke.paint.is_none()
+                        && let Some(source) = stroke.plate_source.as_deref_mut()
+                    {
+                        *source = color.clone();
+                    }
+                    colorize(&mut stroke.paint, &mut stroke.source_inks);
+                }
             }
         }
     };
@@ -3082,6 +3090,36 @@ mod tests {
         color_repeat_copy(&mut nested, &paint);
         assert_eq!(nested.children().unwrap()[0].extras().repeater_color.as_deref(), Some(&paint));
         assert!(matches!(doc.symbols[0].art.appearance.fill_paint(), Paint::Gradient(_)));
+    }
+
+    #[test]
+    fn sampled_symbol_stroke_updates_its_retained_plate_paint() {
+        let mut instance = Node::new(NodeId(99), NodeKind::SymbolInstance { symbol: "Tone".into(), xf: Affine::IDENTITY });
+        let sampled = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        color_repeat_copy(&mut instance, &sampled);
+        let original_plate = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+        for (visible, paint, retained, expected) in [
+            (true, Paint::solid(Color::BLACK), Some(&original_plate), Some(&sampled)),
+            (true, Paint::solid(Color::BLACK), None, None),
+            (false, Paint::solid(Color::BLACK), Some(&original_plate), Some(&original_plate)),
+            (true, Paint::None, Some(&original_plate), Some(&original_plate)),
+        ] {
+            let mut art = (*sq(0.0, 0.0, 10.0)).clone();
+            let mut stroke = crate::StrokeLayer::new(paint.clone(), 1.0);
+            stroke.brush = Some("Pen".into());
+            stroke.visible = visible;
+            stroke.plate_source = retained.cloned().map(Box::new);
+            art.appearance.items.push(AppearanceItem::Stroke(stroke));
+
+            let placed = crate::symbol_overrides::instance_art(&art, &instance);
+            let AppearanceItem::Stroke(stroke) = placed.appearance.items.last().unwrap() else { panic!("expected sampled stroke") };
+            assert_eq!(stroke.plate_source.as_deref(), expected);
+            if paint.is_none() {
+                assert!(stroke.paint.is_none());
+            } else if visible {
+                assert_eq!(stroke.paint, sampled);
+            }
+        }
     }
 
     #[test]

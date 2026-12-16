@@ -229,7 +229,7 @@ impl Reuse {
             return;
         }
         let effects = |fx: &[vectorcraft_doc::Effect]| fx.iter().any(|e| e.visible);
-        for ap in node_appearances(n) {
+        for ap in node_appearances(n).filter(|_| !inline) {
             if effects(&ap.effects) || ap.items.iter().any(|i| effects(i.effects())) {
                 (self.turns, self.scales) = (false, false);
             }
@@ -256,17 +256,16 @@ impl Reuse {
             | NodeKind::Mesh(_)
             | NodeKind::Repeat(_)
             | NodeKind::PlacedDocument(_)
-            | NodeKind::Intertwine { .. } => (self.turns, self.scales) = (false, false),
-            NodeKind::Image(_) if n.is_distorted_image() => (self.turns, self.scales) = (false, false),
+            | NodeKind::Intertwine { .. }
+                if !inline =>
+            {
+                (self.turns, self.scales) = (false, false);
+            }
+            NodeKind::Image(_) if !inline && n.is_distorted_image() => (self.turns, self.scales) = (false, false),
             NodeKind::Text(text) => {
-                // Inline graphics scale their strokes with the placement, so from their art only
-                // what rules out every reuse counts: the nesting limit, patterns and unlinked masks.
-                let outer = *self;
+                // Inline graphics scale with the placement, including their own strokes.
                 for art in text.runs.iter().filter_map(|run| run.inline.as_ref()) {
                     self.scan_symbol(doc, find, &art.symbol, depth + 1, true, seen);
-                }
-                if self.moves {
-                    *self = outer;
                 }
             }
             NodeKind::SymbolInstance { symbol, .. } => {
@@ -286,7 +285,7 @@ impl Reuse {
                     self.scales = false;
                     self.turns = false;
                 }
-                self.scan_symbol(doc, find, symbol, depth + 1, inline, seen);
+                self.scan_symbol(doc, find, symbol, depth + 1, false, seen);
             }
             _ => {}
         }
@@ -1771,6 +1770,34 @@ mod path_format_tests {
         doc.symbols.push(vectorcraft_doc::Symbol { name: "deep".into(), art: std::sync::Arc::new(inline_refs(&["0"])), dynamic: false });
         let reuse = Reuse::of(&doc, &|name| doc.symbols.iter().find(|symbol| symbol.name == name), &inline_refs(&["0", "deep"]));
         assert!(!reuse.allows(Affine::IDENTITY), "a shallow visit must not hide a deeper branch that exceeds the limit");
+    }
+
+    #[test]
+    fn inline_graphics_keep_nested_ordinary_symbol_scaling_restrictions() {
+        use vectorcraft_doc::{Symbol, SymbolNineSlice};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let panel = Node::path(
+            doc.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 30.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        let holder = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Panel".into(), xf: Affine::IDENTITY });
+        let mut stroked = panel.clone();
+        stroked.id = doc.alloc_id();
+        stroked.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0).into();
+        for (name, art) in [("Panel", panel), ("Holder", holder), ("Stroke", stroked)] {
+            doc.symbols.push(Symbol { name: name.into(), art: std::sync::Arc::new(art), dynamic: false });
+        }
+        doc.set_symbol_nine_slice("Panel", Some(SymbolNineSlice::default()));
+        let find = |name: &str| doc.symbols.iter().find(|symbol| symbol.name == name);
+        let scale = Affine::scale(2.0);
+        let direct = inline_refs(&["Panel", "Stroke"]);
+        assert!(Reuse::of(&doc, &find, &direct).allows(scale));
+        let nested = inline_refs(&["Holder"]);
+        let reuse = Reuse::of(&doc, &find, &nested);
+        assert!(reuse.allows(Affine::IDENTITY));
+        assert!(!reuse.allows(scale), "scaling must preserve the fixed corners of the nested ordinary symbol");
     }
 
     #[test]
