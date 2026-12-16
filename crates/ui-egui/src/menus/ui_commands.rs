@@ -1081,6 +1081,36 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{command, label?, params?} open a parameter dialog for any command. A missing, empty, non-string or unknown command, a label that is neither a string nor null, or params that are neither an object nor null is an error, and no dialog opens. A null label or params is treated as omitted. A plug-in command that is not installed yet waits for the plug-ins still loading. With an active document, a plug-in command with parameters opens its own dialog (key plugin) when given no params or only ids. The dialog shows the manifest's fields at their defaults and the command's label. Without an active document, the request opens the generic parameter dialog for that plug-in command. Preview is available only for light commands that do not run in workers. Control confirmation waits for the plug-in command to finish and leaves the dialog open on an execution error. For commands other than edit.findReplace, params.__doc may be an unsigned document uid: the dialog previews and confirms only while that document is active, and OK after a document switch closes it without running the command. An invalid __doc is an error; omitting it keeps the existing behavior. For edit.findReplace it opens Find and Replace (listed last in ui.inspect's `dialogs`, with key null), which stays open: fields find, replace, matchCase, wholeWord, backwards, hiddenLayers, lockedLayers, and action (it also lists tab, more, goToKind, goToTarget and the read-only message), which ui.dialog.confirm runs: find (the next match, edit.findNext, shown in the dialog with its place among the matches), replace (the match found, edit.replaceMatch), replaceFind (both), replaceAll (edit.findReplace) or done (close). An action whose button the open tab does not show is refused: find runs on the Find and Replace tabs, replace, replaceFind and replaceAll on the Replace tab, done on every tab. After each one action is find again. Replace and Replace & Find change a match that find reached with the find text and options as they are now, and find one otherwise. The dialog opens on the last search, with the fields params gives in its place (a null field gives none; a field of the wrong type is an error, and ui.dialog.confirm then runs no action), and Edit › Find Next goes on from it in the same document while the dialog is closed",
     ),
     (
+        crate::panels::properties::quick_actions::ADD,
+        "Add to Quick Actions",
+        "",
+        "{command: id} add a button for `command` at the end of the Properties panel's Quick Actions for the kind of the selection (multiple, path, group, type, image, blend, symbol or other), as Add to Quick Actions in the panel's More Quick Actions menu does: a default Quick Action the user removed, or any built menu bar item a toolbar made with New Toolbar can hold, also one More Quick Actions leaves out, by the id toolbar.addCommand takes for it; the button of an item in a submenu shows the submenu's name before the item's (Slice: Make); kept in the preferences; a menu path or a command with params finds its menu bar item, as for toolbar.addCommand; nothing selected, an unknown command, one the Quick Actions or the Image Trace button show already, `select.globalEdit` (even when the Global Edit control is hidden), a default Quick Action this selection does not offer, or more than 64 commands for the kind is an error and leaves the Quick Actions arrangement unchanged → {kind, changed, actions: [{command, label}]}",
+    ),
+    (
+        crate::panels::properties::quick_actions::REMOVE,
+        "Remove from Quick Actions",
+        "",
+        "{command: id} take the button for `command` out of the Properties panel's Quick Actions for the kind of the selection, as Remove from Quick Actions in the button's context menu does; a default Quick Action stays out until ui.quickActions.add adds it again or ui.quickActions.reset; kept in the preferences; nothing selected, or a command the Quick Actions do not show, is an error and leaves the Quick Actions arrangement unchanged → {kind, changed, actions}",
+    ),
+    (
+        crate::panels::properties::quick_actions::MOVE,
+        "Move Quick Action",
+        "",
+        "{command: id, by: -1|1} swap the button for `command` with the previous (-1) or next (1) Quick Action shown for the selection, skipping hidden entries in the saved order. The order is saved in preferences. An empty selection, hidden or unknown button, invalid `by`, or move past either end is an error → {kind, changed, actions}",
+    ),
+    (
+        crate::panels::properties::quick_actions::RESET,
+        "Reset Quick Actions",
+        "",
+        "{kind?: multiple|path|group|type|image|blend|symbol|other} show the default Quick Actions again for `kind` (omitted or null: the kind of the selection), as Reset Quick Actions in the Properties panel menu does; an unknown kind, or no kind with nothing selected, is an error → {kind, reset} (`reset` is true if a saved arrangement for that kind was removed)",
+    ),
+    (
+        crate::panels::properties::quick_actions::LIST,
+        "List Quick Actions",
+        "",
+        "{} the Properties panel's Quick Actions for the selection and what its More Quick Actions menu lists: the default Quick Actions the selection offers that were removed, then every Object menu item, and Type menu item for a selection that holds type, that acts on the selection and is on in the menu bar, each command once (the Type menu's font lists and installed plug-ins' commands are left out); the Image Trace button of one image and the Embed and Unembed… buttons of several images stand before the Quick Actions, and the Global Edit controls stand after them. These fixed controls are left out of actions; nothing selected is an error → {kind, changed, actions: [{command, label}], more: [{command, label, shown, addable}]} (`addable` false for a command shown already or run by the Image Trace button a selected image shows, a default Quick Action this selection does not offer, or any command while the kind holds 64)",
+    ),
+    (
         "ui.recolorDialog",
         "Recolor Artwork…",
         "",

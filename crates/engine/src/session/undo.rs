@@ -1,6 +1,22 @@
-use crate::{BatchStepGroups, interaction::BatchUndoStep, swatch_state::Delivery};
+use std::collections::HashSet;
+
+use crate::{BatchStepGroups, History, HistoryEntry, interaction::BatchUndoStep, swatch_state::Delivery};
 
 use super::{Arc, BatchSteps, Document, Session, UndoGroup, UndoScope, Value, cmd, deselect_hidden};
+
+impl UndoGroup {
+    fn has_undo_step(&self, history: &History) -> bool {
+        self.first.as_ref().is_some_and(|first| history.undo.last().is_some_and(|e| Arc::ptr_eq(&e.doc, first)))
+    }
+
+    pub(crate) fn keeps_history_move(&self, id: &str, history: &History) -> bool {
+        match id {
+            "edit.undo" => history.redo.last().is_some_and(|e| !e.group_redo),
+            "edit.redo" => !self.has_undo_step(history),
+            _ => false,
+        }
+    }
+}
 
 impl Session {
     // ---------- undo groups (scrubbed numeric fields) ----------
@@ -22,8 +38,18 @@ impl Session {
         {
             let isolation = st.isolation;
             let isolation_changes = st.isolation_changes;
-            st.undo_group =
-                Some(UndoGroup { first: None, journal: vec![], steps: vec![], label, paint, gradient_marks, isolation, isolation_changes });
+            st.undo_group = Some(UndoGroup {
+                first: None,
+                redo: vec![],
+                earlier_redo: vec![],
+                journal: vec![],
+                steps: vec![],
+                label,
+                paint,
+                gradient_marks,
+                isolation,
+                isolation_changes,
+            });
         }
     }
 
@@ -42,6 +68,8 @@ impl Session {
                 let isolation_changes = st.isolation_changes;
                 st.undo_group = Some(UndoGroup {
                     first: None,
+                    redo: vec![],
+                    earlier_redo: vec![],
                     journal: vec![],
                     steps: vec![],
                     label: label.clone(),
@@ -70,7 +98,8 @@ impl Session {
         let to = self.journal.len();
         let active = self.active().map(|d| d.uid);
         let switched = if active == doc { None } else { self.active };
-        let batch = self.batch_steps.take().filter(|_| to > from && self.journal.get(to - 1).is_some_and(|(id, _)| id == "command.batch"));
+        let last = self.journal.since(from).last();
+        let batch = self.batch_steps.take().filter(|_| last.is_some_and(|(id, _)| id == "command.batch"));
         for st in &mut self.docs {
             let Some(g) = &mut st.undo_group else { continue };
             let started = doc == Some(st.uid) && active == doc;
@@ -99,7 +128,9 @@ impl Session {
                 // A committed interaction inside the command noted its entry already.
                 let noted = g.journal.partition_point(|&(n, _)| n < from);
                 g.journal.truncate(noted);
-                g.journal.extend((from..to).map(|n| (n, switched.filter(|_| n + 1 == to))));
+                let keep_last = started && last.is_some_and(|(id, _)| g.keeps_history_move(id, &st.history));
+                let end = if keep_last { to - 1 } else { to };
+                g.journal.extend((from..end).map(|n| (n, switched.filter(|_| n + 1 == to))));
                 g.steps.retain(|&(n, _)| n < from);
                 if let Some(steps) = own_steps {
                     g.steps.push((to - 1, steps));
@@ -137,7 +168,26 @@ impl Session {
             if only.is_some_and(|uid| uid != st.uid) {
                 continue;
             }
-            let Some(g) = st.undo_group.take() else { continue };
+            let Some(mut g) = st.undo_group.take() else { continue };
+            let group_step = g.has_undo_step(&st.history);
+            if cancel {
+                if group_step || st.history.redo.iter().chain(&g.redo).any(|e| e.group_redo) {
+                    journal.extend(g.journal);
+                    steps.extend(g.steps);
+                }
+                st.history.redo.retain(|e| !e.group_redo);
+                g.earlier_redo.extend(g.redo.into_iter().filter(|e| !e.group_redo));
+                if !g.earlier_redo.is_empty() {
+                    let mut seen: HashSet<_> = st.history.redo.iter().map(HistoryEntry::serial).collect();
+                    g.earlier_redo.retain(|e| seen.insert(e.serial()));
+                    g.earlier_redo.append(&mut st.history.redo);
+                    st.history.redo = g.earlier_redo;
+                }
+            } else {
+                for step in &mut st.history.redo {
+                    step.group_redo = false;
+                }
+            }
             // Redo of a group that changed document color mode restores the new-art colors the
             // whole group left, not the ones right after the conversion.
             if !cancel
@@ -151,8 +201,7 @@ impl Session {
             }
             // Only while the group's step is still the newest one.
             if cancel
-                && let Some(first) = g.first
-                && st.history.undo.last().is_some_and(|e| Arc::ptr_eq(&e.doc, &first))
+                && group_step
                 && let Some(e) = st.history.undo.pop()
             {
                 if active == Some(st.uid)
@@ -197,9 +246,6 @@ impl Session {
                 st.history_restores += 1;
                 swatches_restored.push((st.uid, e.swatch_edits));
                 st.revision += 1;
-                // The journal drops only the canceled groups' own entries and keeps the ones made in other documents meanwhile.
-                journal.extend(g.journal);
-                steps.extend(g.steps);
             }
         }
         for (uid, edits) in swatches_restored {
@@ -495,6 +541,8 @@ impl Session {
             // The scope's first edit recorded the group's step.
             None => {
                 st.history.undo.pop();
+                // The scope restores its own redo stack. The outer group can still restore earlier steps.
+                st.history.redo = std::mem::take(&mut g.redo);
                 g.first = None;
             }
             Some(f) if g.first.as_ref().is_some_and(|now| Arc::ptr_eq(now, f)) => {

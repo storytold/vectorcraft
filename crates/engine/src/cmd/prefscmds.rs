@@ -159,6 +159,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("showExternalScriptWarning", "General", "Options", "Show External Script Warning", bool),
     p!("runStartupScripts", "General", "Options", "Run Startup Scripts", bool),
     p!("antiAliasedArtwork", "General", "Options", "Anti-Aliased Artwork", bool),
+    p!("showContourGradient", "General", "Gradients", "Show Contour Gradient Type", bool),
     p!("selectSameTintPercent", "General", "Options", "Select Same Tint %", bool),
     p!("showHomeScreen", "General", "Options", "Show the Home Screen When No Documents Are Open", bool),
     p!("usePreviewBounds", "General", "Options", "Use Preview Bounds", bool),
