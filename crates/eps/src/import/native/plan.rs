@@ -377,14 +377,11 @@ fn plain_text(n: &Node) -> String {
 fn placed_words(o: &[Arc<Node>]) -> Placed {
     o.iter()
         .flat_map(|n| {
-            let at = match &n.kind {
-                NodeKind::Text(t) => {
-                    let [.., e, f] = t.xf.as_coeffs();
-                    (e, f)
-                }
-                _ => (0.0, 0.0),
+            let (xf, size) = match &n.kind {
+                NodeKind::Text(t) => (t.xf.as_coeffs(), t.runs.first().map_or(0.0, |r| r.style.size)),
+                _ => ([0.0; 6], 0.0),
             };
-            word_pieces(&plain_text(n)).map(spelling).filter(|w| !w.is_empty()).enumerate().map(|(k, w)| (w, (at.0, at.1, k))).collect::<Vec<_>>()
+            word_pieces(&plain_text(n)).map(spelling).filter(|w| !w.is_empty()).enumerate().map(|(k, w)| (w, (xf, size, k))).collect::<Vec<_>>()
         })
         .collect()
 }
@@ -482,15 +479,16 @@ fn see_page_type(infos: &[SlotInfo], content: &mut [Content], shown: &[Vec<Arc<N
     Some(objects.iter().filter(|(_, words, held)| !held || !words.is_empty()).count())
 }
 
-/// Where one of the page's words is: where its piece of type starts on the page, and which word of
-/// the piece it is.
-type At = (f64, f64, usize);
+/// Where one of the page's words is: its piece of type's matrix (where it starts on the page, how it
+/// is scaled and turned) and size, and which word of the piece it is.
+type At = ([f64; 6], f64, usize);
 
 /// Words of the page, each with where it is.
 type Placed = Vec<(String, At)>;
 
-/// About how far apart (points) two of the page's pieces of type may start for them to be at one
-/// place.
+/// The size (points) of the cells the page's pieces of type start in: two that start in one cell or
+/// in cells next to each other are at one place. So copies less than a cell apart are always at one
+/// place, and copies two cells (a point) apart or more never are.
 const SAME_PLACE: f64 = 0.5;
 
 /// The page's words a threaded frame's share has taken. A word is taken as many times as the
@@ -505,12 +503,16 @@ const SAME_PLACE: f64 = 0.5;
 struct Takes(std::collections::HashMap<String, Taken>);
 
 /// One word a threaded frame's share has taken: where in the share's spelling the next time it
-/// spells it is looked for, and the places ([`SAME_PLACE`] apart) on the page that took it.
+/// spells it is looked for, and the places on the page that took it ([`Place`]).
 #[derive(Default)]
 struct Taken {
     next: usize,
-    places: std::collections::HashSet<(i64, i64, usize)>,
+    places: std::collections::HashSet<Place>,
 }
+
+/// One of the page's words where it is ([`At`]), as a key: the cells ([`SAME_PLACE`]) its piece
+/// starts in, its piece's scale and turn and size to a hundredth, and which word of the piece it is.
+type Place = (i64, i64, [i64; 5], usize);
 
 impl Takes {
     /// Take the words of one of the page's text objects that the share, spelled `spelled`, has left,
@@ -521,21 +523,23 @@ impl Takes {
 
     /// Take the page's word `w` at `at`, if a copy of it there took it already or the share spells
     /// it once more.
-    fn take_one(&mut self, w: &str, (x, y, k): At, spelled: &str) -> bool {
+    fn take_one(&mut self, w: &str, ([a, b, c, d, x, y], size, k): At, spelled: &str) -> bool {
         let taken = match self.0.get_mut(w) {
             Some(taken) => taken,
             None => self.0.entry(w.to_owned()).or_default(),
         };
+        // Whole steps of `v`, kept far from where adding one would overflow (NaN is 0).
+        let steps = |v: f64, step: f64| (v / step).round().clamp(-1e15, 1e15) as i64;
+        let look = [a, b, c, d, size].map(|v| steps(v, 0.01));
         // The place's cell, and those round it: copies a cell apart are at one place too.
-        let cell = |v: f64| (v / SAME_PLACE).round() as i64;
-        let (cx, cy) = (cell(x), cell(y));
-        if (-1..=1).any(|dx| (-1..=1).any(|dy| taken.places.contains(&(cx + dx, cy + dy, k)))) {
+        let (cx, cy) = (steps(x, SAME_PLACE), steps(y, SAME_PLACE));
+        if (-1..=1).any(|dx| (-1..=1).any(|dy| taken.places.contains(&(cx + dx, cy + dy, look, k)))) {
             return true;
         }
         match spelled.get(taken.next..).and_then(|rest| rest.find(w)) {
             Some(i) => {
                 taken.next += i + w.len();
-                taken.places.insert((cx, cy, k));
+                taken.places.insert((cx, cy, look, k));
                 true
             }
             None => {
@@ -897,6 +901,13 @@ mod tests {
     /// frames shows all of `share` in its first frame (400 by 100 points, at the top left) and the
     /// page draws `objects` there, each as pieces of type `(text, x, y)`.
     fn left_out_of_a_thread(share: &str, objects: &[&[(&str, f64, f64)]]) -> Option<usize> {
+        let objects: Vec<Vec<(&str, Affine)>> =
+            objects.iter().map(|o| o.iter().map(|(s, x, y)| (*s, Affine::translate((*x, *y)))).collect()).collect();
+        left_out_of_a_thread_drawn(share, &objects.iter().map(Vec::as_slice).collect::<Vec<_>>())
+    }
+
+    /// [`left_out_of_a_thread`] with each piece of type drawn by its matrix.
+    fn left_out_of_a_thread_drawn(share: &str, objects: &[&[(&str, Affine)]]) -> Option<usize> {
         let frame = |id: u64, s: &str, r: Rect| {
             let mut t = TextObject::point(Point::ZERO, s, CharStyle { size: 12.0, ..CharStyle::default() });
             t.xf = Affine::IDENTITY;
@@ -912,11 +923,11 @@ mod tests {
             .iter()
             .map(|o| {
                 o.iter()
-                    .map(|(s, x, y)| {
+                    .map(|(s, xf)| {
                         id += 1;
                         let mut piece = text(id, s);
                         let NodeKind::Text(t) = &mut piece.kind else { panic!("type") };
-                        t.xf = Affine::translate((*x, *y));
+                        t.xf = *xf;
                         Arc::new(piece)
                     })
                     .collect()
@@ -934,6 +945,33 @@ mod tests {
         assert_eq!(left_out_of_a_thread("ONE TWO", &[&[("TWO", 20.0, 50.0)], &[("TWO", 20.0, 70.0)]]), Some(1));
         assert_eq!(left_out_of_a_thread("ONE TWO TWO", &[&[("TWO", 20.0, 50.0)], &[("TWO", 20.0, 70.0)]]), Some(0));
         assert_eq!(left_out_of_a_thread("ONE TWO NET", &[&[("NET ONE TWO", 20.0, 50.0)]]), Some(0));
+        // One piece of type with the word twice is two copies of it.
+        assert_eq!(left_out_of_a_thread("ONE TWO", &[&[("TWO TWO", 20.0, 50.0)]]), Some(1));
+    }
+
+    /// Copies of a word are at one place where their pieces of type start less than a cell
+    /// ([`SAME_PLACE`]) apart and are as big and turned the same: a copy 2 points along, or smaller
+    /// where the other starts, is another copy, that the frame showing the word once leaves out.
+    #[test]
+    fn copies_of_a_word_at_one_place_start_together_as_big_and_turned_the_same() {
+        assert_eq!(left_out_of_a_thread("ONE TWO", &[&[("TWO", 20.0, 50.0)], &[("TWO", 20.3, 50.0)]]), Some(0));
+        assert_eq!(left_out_of_a_thread("ONE TWO", &[&[("TWO", 20.0, 50.0)], &[("TWO", 22.0, 50.0)]]), Some(1));
+        let at = Affine::translate((20.0, 50.0));
+        assert_eq!(left_out_of_a_thread_drawn("ONE TWO", &[&[("TWO", at)], &[("TWO", at)]]), Some(0));
+        assert_eq!(left_out_of_a_thread_drawn("ONE TWO", &[&[("TWO", at)], &[("TWO", at * Affine::scale(0.3))]]), Some(1));
+        assert_eq!(left_out_of_a_thread_drawn("ONE TWO", &[&[("TWO", at)], &[("TWO", at * Affine::rotate(0.5))]]), Some(1));
+    }
+
+    /// A piece of type that starts far out, or nowhere, takes a word as any other does, without
+    /// overflowing where its place is worked out.
+    #[test]
+    fn a_word_far_out_on_the_page_is_taken_as_any_other() {
+        for x in [1e19, -1e19, f64::MAX, f64::INFINITY, f64::NAN] {
+            let at = ([1.0, 0.0, 0.0, 1.0, x, x], 12.0, 0);
+            let mut words = vec![("two".to_owned(), at), ("two".to_owned(), at), ("six".to_owned(), at)];
+            Takes::default().take(&mut words, "onetwo");
+            assert_eq!(words.iter().map(|(w, _)| w.as_str()).collect::<Vec<_>>(), ["six"], "{x}");
+        }
     }
 
     /// The page painting a threaded frame's lines twice, every line for the fill and then every line
