@@ -187,8 +187,7 @@ pub(super) fn made_only(
         rest = shown.iter().filter(|o| !o.iter().any(|n| taken.contains(&n.id))).cloned().collect();
         &rest
     };
-    let shares = threaded_shares(infos, &content);
-    match see_page_type(&mut content, untaken, Some(&shares)) {
+    match see_page_type(&mut content, untaken, Some(infos)) {
         Some(0) => {}
         Some(_) => warn.push(PAGE_TYPE_LEFT_OUT.into()),
         None => note_unchecked(warn),
@@ -415,30 +414,29 @@ fn made_content(infos: &[SlotInfo], made: Vec<Option<Made>>, laid: bool) -> Vec<
 /// Mark the made type that has at least half of a piece of the page's type where it draws (or round
 /// it, as far as strokes round type reach) as type the page draws. How many of the page's text
 /// objects no made type takes, shown or not: none that holds a piece of the object has its words
-/// ([`spelling`]). Made type in a frame of a story threaded through several has the words that frame
-/// shows (`shares`, from [`threaded_shares`]), as many times as it spells them ([`Takes`]). Past
-/// `MAX_PAIRS` comparisons nothing is marked or counted (`None`). Without `shares` no words are
-/// matched: the made type is marked all the same, and the count is only of the objects no made type
-/// holds.
+/// ([`spelling`]). Made type in a frame of a story threaded through several (`count`: the slots)
+/// has the words that frame shows ([`threaded_shares`]), as many times as it spells them
+/// ([`Takes`]). Past `MAX_PAIRS` comparisons nothing is marked or counted (`None`). Without `count`
+/// no words are matched and no story is flowed: the made type is marked all the same, and the count
+/// is only of the objects no made type holds.
 ///
 /// The page can draw two text objects as one word: a word and a letter set apart from it (a swash
 /// "h" after "Spirit") come out of the page as one piece, "Spirith", that neither spells. A word
 /// left that is the last word of one text object holding the piece joined to the first word of
 /// another that holds it and draws after it, along the first one's lines, is theirs
 /// ([`joined_by_two`]).
-fn see_page_type(content: &mut [Content], shown: &[Vec<Arc<Node>>], shares: Option<&std::collections::HashMap<usize, String>>) -> Option<usize> {
+fn see_page_type(content: &mut [Content], shown: &[Vec<Arc<Node>>], count: Option<&[SlotInfo]>) -> Option<usize> {
     let texts = |o: &[Arc<Node>]| o.iter().filter_map(|n| if let NodeKind::Text(_) = &n.kind { Some(n.clone()) } else { None }).collect::<Vec<_>>();
     // Each object's pieces of type, and the words of them that no made type holding it has yet,
     // each with where it is.
     let mut objects: Vec<(Vec<Rect>, Placed, bool)> = shown
         .iter()
-        .map(|o| (texts(o).iter().filter_map(|n| n.visual_bounds()).collect(), if shares.is_some() { placed_words(o) } else { vec![] }, false))
+        .map(|o| (texts(o).iter().filter_map(|n| n.visual_bounds()).collect(), if count.is_some() { placed_words(o) } else { vec![] }, false))
         .collect();
     let pieces: usize = objects.iter().map(|o| o.0.len()).sum();
     let mut budget = MAX_PAIRS.checked_sub(content.len().checked_mul(pieces)?)?;
     let holds = |drawn: Rect, r: &Rect| drawn.inflate(OUTLINE_REACH, OUTLINE_REACH).intersect(*r).area() >= 0.5 * r.area().max(1e-9);
-    let no_shares = std::collections::HashMap::new();
-    let shares = shares.unwrap_or(&no_shares);
+    let shares = count.map(|infos| threaded_shares(infos, content)).unwrap_or_default();
     // The made type holding each object, in order: where it draws and its words.
     let mut holders: Vec<Vec<Arc<Holder>>> = vec![vec![]; objects.len()];
     let mut seen_slots = Vec::new();
@@ -947,8 +945,7 @@ mod tests {
                     .collect()
             })
             .collect();
-        let shares = threaded_shares(&infos, &content);
-        see_page_type(&mut content, &shown, Some(&shares))
+        see_page_type(&mut content, &shown, Some(&infos))
     }
 
     /// `plan` marks the made type the page draws without flowing threaded stories, whose words it
