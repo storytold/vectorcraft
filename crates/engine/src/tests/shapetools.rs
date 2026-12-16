@@ -766,6 +766,72 @@ fn replay_of_a_rectangle_drag_only_restores_recorded_polygon_anchors() {
     }
 }
 
+/// A segment restored on a changed path must still join the anchors it joined when recorded,
+/// even when an independently picked anchor covers its new endpoint.
+#[test]
+fn replay_of_a_rectangle_drag_drops_a_segment_whose_endpoints_changed() {
+    let setup = |sides| {
+        let mut s = new_doc();
+        s.prefs.select_newly_drawn_objects = false;
+        let polygon = s.execute("shape.polygon", &json!({"cx": 40, "cy": 40, "radius": 15, "sides": sides})).unwrap()["id"].as_u64().unwrap();
+        (s, NodeId(polygon))
+    };
+    let (mut s, polygon) = setup(4);
+    s.execute("select.anchors", &json!({"id": polygon.0, "anchors": [[0, 0]]})).unwrap();
+    s.execute("select.segments", &json!({"id": polygon.0, "segments": [[0, 2]], "mode": "add"})).unwrap();
+    let start = s.journal.len();
+    rectangle_drag_in_a_panel_preview(&mut s);
+    s.execute("paint.setFill", &json!({"color": "#c03020"})).unwrap();
+    gesture(&mut s, NONE, &[(PointerKind::Up, 200.0, 180.0)]);
+    let expected = s.doc().unwrap().selection.clone();
+    assert_eq!(expected.segments.get(&polygon).map(|refs| refs.len()), Some(1));
+    let (cmd, params) = s.journal.get(start).unwrap();
+
+    let (mut same, _) = setup(4);
+    same.replay(cmd, params).unwrap();
+    let selection = &same.doc().unwrap().selection;
+    assert_eq!(selection.anchors, expected.anchors);
+    assert_eq!(selection.segments, expected.segments);
+
+    let (mut triangle, _) = setup(3);
+    triangle.replay(cmd, params).unwrap();
+    let selection = &triangle.doc().unwrap().selection;
+    assert!(selection.segments.is_empty(), "the triangle's segment 2 joins anchors 2 and 0, not 2 and 3");
+    assert!(!selection.objects.contains(&polygon));
+}
+
+/// `select.anchorsMany` in replace mode changes only the listed paths' point picks.
+#[test]
+fn replacing_anchor_picks_keeps_a_listed_group_selected() {
+    let mut s = new_doc();
+    let a = NodeId(s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let b = NodeId(s.execute("shape.rectangle", &json!({"x": 50, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let path = NodeId(s.execute("shape.rectangle", &json!({"x": 90, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    let group = s.doc().unwrap().selection.objects[0];
+    s.execute("select.set", &json!({"ids": [group.0, path.0]})).unwrap();
+    s.execute(
+        "select.anchorsMany",
+        &json!({"mode": "replace", "items": [{"id": group.0, "anchors": [[0, 0]]}, {"id": path.0, "anchors": [[0, 1]]}]}),
+    )
+    .unwrap();
+    let selection = &s.doc().unwrap().selection;
+    assert!(selection.objects.contains(&group), "a listed group stays selected");
+    assert_eq!(selection.anchors.get(&path).cloned(), Some([(0, 1)].into_iter().collect()));
+
+    // Playback of a recorded point pick on an object that is now a group drops the group.
+    s.execute("select.none", &json!({})).unwrap();
+    let restore = json!({"commands": [
+        {"command": "select.set", "params": {"ids": [group.0, path.0]}, "restoredSelection": true},
+        {"command": "select.anchorsMany", "params": {"mode": "replace", "items": [{"id": group.0, "anchors": [[0, 0]]}, {"id": path.0, "anchors": [[0, 1]]}]}, "restoredSelection": true},
+    ]});
+    s.replay("command.batch", &restore).unwrap();
+    let selection = &s.doc().unwrap().selection;
+    assert!(!selection.objects.contains(&group), "a recorded point pick does not select a group whole");
+    assert_eq!(selection.anchors.get(&path).cloned(), Some([(0, 1)].into_iter().collect()));
+}
+
 #[test]
 fn releasing_a_rectangle_drag_keeps_explicit_new_art_paint_in_live_use_and_replay() {
     let setup = |basic| {

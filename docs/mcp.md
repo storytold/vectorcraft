@@ -12565,7 +12565,10 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   Playback restores surviving picks using the document's current visibility and locks, including the exemption
   for newly drawn art still selected on a locked artboard. If none of the opening picks survive, the drawing
   stays unselected. Playback restores recorded anchor picks by index and leaves additional anchors unselected.
+  If a recorded segment now joins different anchors, playback deselects that path, including its other anchor
+  picks. A recorded point pick on an object that is no longer a path leaves that object unselected.
   A text frame that no longer has an eligible type path does not block restoration of the other frames.
+  When no recorded frame is eligible, the restoration before a document switch leaves the selection unchanged.
   Automatic reselection keeps the current layer and
   Layers row highlights. If the command changes the selection, its picks stay. An explicit change to the
   new-art paints made during the preview survives automatic reselection on release and in Actions panel and

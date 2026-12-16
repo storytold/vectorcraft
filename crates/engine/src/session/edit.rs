@@ -158,13 +158,13 @@ impl Session {
         to: &str,
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
     ) -> Result<T> {
-        self.revealing(|s| s.edit_unwatched(label, Some((from, to)), true, &[], MeshEffect::None, f, |_| None)).map(|(value, _)| value)
+        self.revealing(|s| s.edit_unwatched(label, Some((from, to)), None, MeshEffect::None, f, |_| None)).map(|(value, _)| value)
     }
 
     /// Run `f` on a mutable copy of the active document. Outside an interaction this records one
     /// undo step labelled `label`; inside one it just mutates (the interaction commits later).
     pub fn edit<T>(&mut self, label: &str, f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>) -> Result<T> {
-        self.revealing(|s| s.edit_unwatched(label, None, true, &[], MeshEffect::None, f, |_| None)).map(|(value, _)| value)
+        self.revealing(|s| s.edit_unwatched(label, None, None, MeshEffect::None, f, |_| None)).map(|(value, _)| value)
     }
 
     /// Like an ordinary edit, also validating an edited but unselected object, identified by
@@ -175,7 +175,7 @@ impl Session {
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
         unselected: impl FnOnce(&T) -> Option<crate::NodeId>,
     ) -> Result<T> {
-        self.revealing(|s| s.edit_unwatched(label, None, true, &[], MeshEffect::None, f, unselected)).map(|(value, _)| value)
+        self.revealing(|s| s.edit_unwatched(label, None, None, MeshEffect::None, f, unselected)).map(|(value, _)| value)
     }
 
     /// Create meshes and use the same conversion settings for Global Edit peers.
@@ -186,7 +186,7 @@ impl Session {
         requested: &[NodeId],
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
     ) -> Result<(T, Propagation)> {
-        self.revealing(|s| s.edit_unwatched(label, None, true, &[], MeshEffect::Create { settings, requested }, f, |_| None))
+        self.revealing(|s| s.edit_unwatched(label, None, None, MeshEffect::Create { settings, requested }, f, |_| None))
     }
 
     /// Run an edit that expands a mesh or transforms the entire mesh or its expanded pieces.
@@ -196,7 +196,7 @@ impl Session {
         effect: MeshEffect<'_>,
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
     ) -> Result<T> {
-        self.revealing(|s| s.edit_unwatched(label, None, true, &[], effect, f, |_| None)).map(|(value, _)| value)
+        self.revealing(|s| s.edit_unwatched(label, None, None, effect, f, |_| None)).map(|(value, _)| value)
     }
 
     /// Record each whole object's affine transform, or identity to keep it in place.
@@ -234,7 +234,7 @@ impl Session {
         check_ids: &[NodeId],
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
     ) -> Result<T> {
-        self.revealing(|s| s.edit_unwatched(label, None, false, check_ids, MeshEffect::None, f, |_| None)).map(|(value, _)| value)
+        self.revealing(|s| s.edit_unwatched(label, None, Some(check_ids), MeshEffect::None, f, |_| None)).map(|(value, _)| value)
     }
 
     /// Run the command `f` up to its first edit, which is not made: the error it is refused with
@@ -252,12 +252,13 @@ impl Session {
         }
     }
 
+    /// `trimmed` is `Some` for an edit that trims the selection: Global Edit passes the change on
+    /// from the selection `f` leaves only, and the listed objects are checked for in-range geometry.
     fn edit_unwatched<T>(
         &mut self,
         label: &str,
         rename: Option<(&str, &str)>,
-        propagate_from_before: bool,
-        check_ids: &[NodeId],
+        trimmed: Option<&[NodeId]>,
         mesh_effect: MeshEffect<'_>,
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
         unselected: impl FnOnce(&T) -> Option<NodeId>,
@@ -294,7 +295,7 @@ impl Session {
             let doc = Arc::make_mut(&mut st.doc);
             // Global Edit: the other members take what the edit changed about the one it edited.
             if let Some(ge) = &st.global_edit {
-                let selected_before = if propagate_from_before { before_sel.objects.as_slice() } else { &[] };
+                let selected_before = if trimmed.is_none() { before_sel.objects.as_slice() } else { &[] };
                 spread = cmd::globaledit::propagate(&before, doc, ge, [selected_before, &st.selection.objects], mesh_effect)?;
             }
             cmd::refresh_positional_masks(&before, doc);
@@ -413,7 +414,7 @@ impl Session {
                         Err(EngineError::Other(TOO_DEEP.into()))
                     } else if doc_sane(&st.doc, &st.selection)
                         && objects_in_range(&st.doc, &spread.edited)
-                        && objects_in_range(&st.doc, check_ids)
+                        && objects_in_range(&st.doc, trimmed.unwrap_or_default())
                         && unselected(&v).is_none_or(|id| objects_in_range(&st.doc, &[id]))
                     {
                         Ok(v)
@@ -630,11 +631,15 @@ impl Session {
     }
 
     /// Replay object picks through the live restoration filters, with any recorded new-art exemptions.
-    pub(crate) fn select_recorded_objects(&mut self, ids: Vec<NodeId>, new_art: std::collections::HashSet<NodeId>) -> Result<()> {
+    pub(crate) fn select_recorded_objects(&mut self, ids: Vec<NodeId>, new_art: std::collections::HashSet<NodeId>, type_paths: bool) -> Result<()> {
         let st = self.doc()?;
         let (uid, before) = (st.uid, (!self.restoring_selection).then(|| st.selection.objects.clone()));
         let mut selection = Selection { new_art: Arc::new(new_art), ..Selection::default() };
-        selection.set(ids);
+        if type_paths {
+            selection.set_type_paths(ids);
+        } else {
+            selection.set(ids);
+        }
         self.restore_selection(uid, selection)?;
         if let Some(before) = before {
             self.doc_mut()?.follow_selection_layer(&before);
@@ -1742,14 +1747,18 @@ fn object_steps(selection: &Selection, doc: &Document) -> Vec<(String, Value)> {
             steps.push(("select.anchorsMany".into(), json!({ "items": anchors, "mode": "replace" })));
         }
         for (id, refs) in &selection.segments {
-            steps.push(("select.segments".into(), json!({ "id": id.0, "segments": json_refs(&mut refs.iter()), "mode": "add" })));
+            let mut params = json!({ "id": id.0, "segments": json_refs(&mut refs.iter()), "mode": "add" });
+            if let Some(wrapping) = cmd::select::wrapping_segments(doc, *id, refs) {
+                params[cmd::select::RECORDED_WRAPPING_SEGMENTS] = wrapping;
+            }
+            steps.push(("select.segments".into(), params));
         }
         steps
     };
     if !selection.new_art.is_empty() {
         let mut new_art: Vec<_> = selection.new_art.iter().map(|id| id.0).collect();
         new_art.sort_unstable();
-        if let Some((_, params)) = steps.first_mut().filter(|(id, _)| id == "select.set") {
+        if let Some((_, params)) = steps.first_mut().filter(|(id, _)| matches!(id.as_str(), "select.set" | "select.typePath")) {
             params[cmd::select::RESTORED_NEW_ART] = json!(new_art);
         } else {
             let ids: Vec<_> = selection.objects.iter().map(|id| id.0).collect();

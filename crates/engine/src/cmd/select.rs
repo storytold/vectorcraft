@@ -112,7 +112,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Segments",
             [],
             None,
-            "{id, segments: [[subpath, segment]…], mode?: \"set\"|\"add\"|\"toggle\"} select path segments; their endpoints move with them, Delete removes only their connections",
+            "{id, segments: [[subpath, segment]…], mode?: \"set\"|\"add\"|\"toggle\"} select path segments; their endpoints move with them, Delete removes only their connections. Playback deselects the path and returns {skipped: true, reason} when a recorded segment no longer matches its endpoints",
             has_doc,
             segments
         ),
@@ -596,7 +596,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = selection_ids(s, p, "select.set")?;
     let new_art = if s.replaying() || s.batch_stash.is_some() { super::ids_param(p, RESTORED_NEW_ART, "select.set")? } else { None };
     if new_art.is_some() || s.restoring_selection {
-        s.select_recorded_objects(ids, new_art.unwrap_or_default().into_iter().collect())?;
+        s.select_recorded_objects(ids, new_art.unwrap_or_default().into_iter().collect(), false)?;
     } else {
         s.select(|_, sel| sel.set(ids.iter().copied()))?;
     }
@@ -639,6 +639,11 @@ fn type_path(s: &mut Session, p: &Value) -> Result<Value> {
         Some("toggle") => "toggle",
         Some(m) => return Err(bad(C, format!("unknown mode {m:?}"))),
     };
+    let new_art = if mode == "set" && (s.replaying() || s.batch_stash.is_some()) {
+        super::ids_param(p, RESTORED_NEW_ART, C)?.map(|ids| ids.into_iter().collect::<HashSet<_>>())
+    } else {
+        None
+    };
     let st = s.doc()?;
     let d = &st.doc;
     let locks = d.locked_artboards();
@@ -647,15 +652,35 @@ fn type_path(s: &mut Session, p: &Value) -> Result<Value> {
         if !has_selectable_type_path(n) {
             return Some(bad(C, format!("object {} is not area type or type on a path outside perspective", id.0)));
         }
-        if !d.is_editable_with(&locks, id) || !is_selectable(d, st.isolation, &locks, id) {
+        let selectable = if let Some(new_art) = &new_art {
+            is_selectable_on_any_artboard(d, st.isolation, id)
+                && !d.layer_object(id).is_some_and(|object| !new_art.contains(&object.id) && locks.overlaps(object))
+        } else {
+            d.is_editable_with(&locks, id) && is_selectable(d, st.isolation, &locks, id)
+        };
+        if !selectable {
             return Some(bad(C, format!("object {} is hidden, locked or outside the isolated object", id.0)));
         }
         None
     };
     if s.restoring_selection {
+        // A departing tool's restoration leaves the selection alone when no saved frame is eligible.
+        let first_error = ids.iter().copied().find_map(invalid);
+        let requested = !ids.is_empty();
         ids.retain(|id| invalid(*id).is_none());
+        if requested
+            && ids.is_empty()
+            && p[CLEAR_MISSING_SELECTION] != true
+            && let Some(error) = first_error
+        {
+            return Err(error);
+        }
     } else if let Some(error) = ids.iter().copied().find_map(invalid) {
         return Err(error);
+    }
+    if let Some(new_art) = new_art {
+        s.select_recorded_objects(ids, new_art, true)?;
+        return selection_result(s);
     }
     s.select(|_, sel| {
         let mut picked: Vec<NodeId> = if mode == "set" || !sel.is_type_paths() { vec![] } else { sel.objects.clone() };
@@ -984,6 +1009,23 @@ fn segment_endpoints(doc: &Document, id: NodeId, refs: &BTreeSet<(usize, usize)>
     Ok(endpoints)
 }
 
+/// The recorded segments that closed their subpath (ended at anchor 0). A segment `(si, seg)`
+/// starts at anchor `seg`, so its end differs on replay exactly when this changes.
+pub(crate) const RECORDED_WRAPPING_SEGMENTS: &str = "recordedWrappingSegments";
+
+/// The segments of `refs` that end at anchor 0 of their subpath, or `None` when one is missing.
+pub(crate) fn wrapping_segments(doc: &Document, id: NodeId, refs: &BTreeSet<(usize, usize)>) -> Option<Value> {
+    let path = doc.node(id).and_then(|n| n.path_data())?;
+    let mut wrapping = vec![];
+    for &(si, seg) in refs {
+        let sp = path.subpaths.get(si).filter(|sp| seg < sp.segment_count())?;
+        if (seg + 1).is_multiple_of(sp.anchors.len().max(1)) {
+            wrapping.push(serde_json::json!([si, seg]));
+        }
+    }
+    Some(Value::Array(wrapping))
+}
+
 fn segments(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "select.segments";
     let id = checked_id(s, p.get("id").ok_or_else(|| bad(C, "missing id"))?, C)?;
@@ -1001,12 +1043,15 @@ fn segments(s: &mut Session, p: &Value) -> Result<Value> {
     let endpoints = segment_endpoints(&st.doc, id, &refs, C);
     // The preceding anchor restoration supplies the recorded endpoints. If the segment
     // no longer fits those picks, drop the path's point selection so Delete cannot
-    // treat its former segment endpoints as individually selected anchors.
+    // treat its former segment endpoints as individually selected anchors. A segment whose
+    // endpoints differ from the recorded ones now connects other anchors, so it is dropped too.
+    let moved_ends = p.get(RECORDED_WRAPPING_SEGMENTS).is_some_and(|recorded| wrapping_segments(&st.doc, id, &refs).as_ref() != Some(recorded));
     if s.restoring_selection
-        && !endpoints.as_ref().is_ok_and(|endpoints| st.selection.anchors.get(&id).is_some_and(|anchors| endpoints.is_subset(anchors)))
+        && (moved_ends
+            || !endpoints.as_ref().is_ok_and(|endpoints| st.selection.anchors.get(&id).is_some_and(|anchors| endpoints.is_subset(anchors))))
     {
         s.select(|_, sel| sel.remove(id))?;
-        return ok();
+        return Ok(json!({"skipped": true, "reason": "recorded segment no longer matches the path or its selected anchors"}));
     }
     let endpoints = endpoints?;
     s.select(|d, sel| {
@@ -1153,13 +1198,16 @@ fn anchors_many(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let open = switch_or(p, "openGroups", true, C)? && matches!(mode, "toggle" | "subtract");
     let guides_locked = s.menu.guides_locked;
+    // A recorded point pick on an object that is no longer a path is dropped, so playback does not
+    // leave the whole object selected in its place.
+    let drop_non_paths = s.restoring_selection && mode == "replace";
     s.select(|d, sel| {
         if open {
             let parts: Vec<NodeId> =
                 items.iter().filter(|(id, refs)| !locked_guide_path(d, *id, guides_locked) && names_part(d, *id, refs)).map(|(id, _)| *id).collect();
             open_groups(d, sel, &parts);
         }
-        select_anchor_items(d, sel, items, mode);
+        select_anchor_items(d, sel, items, mode, drop_non_paths);
     })?;
     ok()
 }
@@ -1194,7 +1242,9 @@ fn names_part(d: &Document, id: NodeId, refs: &BTreeSet<AnchorRef>) -> bool {
 /// `select.anchorsMany`'s change to `sel`: each item in order, with the selected objects kept in a
 /// [`Members`] map while the items run, so that an item's membership check and change don't go
 /// through `sel.objects`.
-fn select_anchor_items(d: &Document, sel: &mut Selection, items: Vec<(NodeId, BTreeSet<AnchorRef>)>, mode: &str) {
+/// With `drop_non_paths`, replace mode deselects a listed object that is not a path instead of
+/// leaving it selected.
+fn select_anchor_items(d: &Document, sel: &mut Selection, items: Vec<(NodeId, BTreeSet<AnchorRef>)>, mode: &str, drop_non_paths: bool) {
     if mode == "set" {
         sel.clear();
     }
@@ -1207,7 +1257,12 @@ fn select_anchor_items(d: &Document, sel: &mut Selection, items: Vec<(NodeId, BT
         let all: BTreeSet<AnchorRef> =
             d.node(id).and_then(|n| n.path_data()).map(|p| p.anchors().map(|(s, i, _)| (s, i)).collect()).unwrap_or_default();
         if mode == "replace" {
-            if members.contains(id) {
+            // Only paths take point picks here; other listed objects keep their selection unless
+            // playback drops them.
+            let is_path = d.node(id).and_then(|n| n.path_data()).is_some();
+            if !is_path && drop_non_paths && members.contains(id) {
+                members.remove(sel, id);
+            } else if is_path && members.contains(id) {
                 let picked: BTreeSet<_> = refs.intersection(&all).copied().collect();
                 if picked.is_empty() {
                     members.remove(sel, id);

@@ -2818,6 +2818,49 @@ fn replaying_a_type_path_restoration_keeps_the_eligible_frames() {
     }
 }
 
+/// A departing tool's restoration whose only frame became point type leaves the current pick alone.
+#[test]
+fn replaying_a_type_path_restoration_with_no_eligible_frame_keeps_the_selection() {
+    let mut s = session();
+    let converted = area(&mut s);
+    let other = area(&mut s);
+    s.execute("type.convertToPointType", &json!({"ids": [converted.0]})).unwrap();
+    s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+    let params = json!({"ids": [converted.0]});
+    let result =
+        s.replay("command.batch", &json!({"commands": [{"command": "select.typePath", "params": params, "restoredSelection": true}]})).unwrap();
+    assert_eq!(result["results"][0]["skipped"], true);
+    assert_eq!(s.doc().unwrap().selection.objects, [other]);
+}
+
+#[test]
+fn replaying_a_type_path_restoration_with_new_art_keeps_the_selection_if_the_frame_became_point_type() {
+    let mut s = session();
+    let other = id_of(&s.execute("shape.rectangle", &json!({"x": 300, "y": 300, "width": 20, "height": 20})).unwrap());
+    s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
+    let frame = id_of(
+        &s.execute("text.create", &json!({"x": 20, "y": 20, "area": {"width": 160, "height": 120}, "text": "Hi"})).unwrap(),
+    );
+    s.execute("select.typePath", &json!({"ids": [frame.0]})).unwrap();
+    let st = s.doc().unwrap();
+    let uid = st.uid;
+    let saved = st.selection.clone();
+    assert!(saved.new_art.contains(&frame));
+    s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+    let start = s.journal.len();
+    s.restore_tool_selection(uid, saved).unwrap();
+    assert!(s.doc().unwrap().selection.new_art.contains(&frame));
+    let steps = s.journal.since(start).to_vec();
+
+    s.execute("type.convertToPointType", &json!({"ids": [frame.0]})).unwrap();
+    s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+    let before = s.doc().unwrap().selection.clone();
+    for (command, params) in steps {
+        s.replay(&command, &params).unwrap();
+    }
+    assert_eq!(s.doc().unwrap().selection, before);
+}
+
 /// Clearing a named mark validates the target and row, but needs no remaining gradient.
 #[test]
 fn review13_named_freeform_clear_after_repaint() {
