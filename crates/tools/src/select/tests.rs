@@ -3965,6 +3965,40 @@ fn selection_edge_hard_shadow_uses_the_painted_silhouette() {
     }
 }
 
+/// A hard shadow follows the remaining stroke band when trimming removes an inner lobe.
+#[test]
+fn hard_shadow_coverage_follows_trimmed_stroke_lobes() {
+    use craft_geom::{BezPath, PathData};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, AppearanceItem, Effect, LineCap, StrokeLayer};
+    use vectorcraft_effects::stroke::{
+        curve_may_have_inner_lobe, trimmed_stroke_hit, trimmed_stroke_hit_segment, trims_inner_lobes, with_trim_inner_lobes,
+    };
+
+    vectorcraft_doc::hit::set_trimmed_stroke_hit(trimmed_stroke_hit, trimmed_stroke_hit_segment, trims_inner_lobes, curve_may_have_inner_lobe);
+    let center = Point::new(200.0, 150.0);
+    let mut path = BezPath::new();
+    path.move_to(center + (30.0, 0.0));
+    let arc = kurbo::Arc::new(center, (30.0, 30.0), 0.0, 1.5 * std::f64::consts::PI, 0.0);
+    arc.to_cubic_beziers(0.01, |a, b, c| path.curve_to(a, b, c));
+    let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 150.0);
+    stroke.cap = LineCap::Butt;
+    let appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() };
+    let mut d = Document::new(800.0, 400.0);
+    let mut n = Node::path(d.alloc_id(), PathData::from_bezpath(&path), appearance);
+    let offset = Vec2::new(300.0, 0.0);
+    n.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({"x": offset.x, "y": offset.y, "blur": 0}), visible: true });
+    let (s, paint) = (Selection::default(), paint());
+    let c = cx(&d, &s, &paint);
+    let covers = |p| raster_coverage(&c, &n, p, &mut 100, &mut |_| None);
+    let lobe = center + offset + (14.0, -14.0);
+    assert!(with_trim_inner_lobes(false, || covers(lobe)));
+    with_trim_inner_lobes(true, || {
+        assert!(!covers(lobe));
+        assert!(covers(center + offset + (-42.0, 42.0)));
+    });
+}
+
 #[test]
 fn selection_edge_three_d_shadows_keep_conservative_coverage() {
     use vectorcraft_doc::{Appearance, Effect, Node};

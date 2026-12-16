@@ -1550,6 +1550,44 @@ fn set_bounds_gives_a_butt_path_with_slanted_corners_the_size_out_of_proportion(
     assert!((v.width() - 60.0).abs() < 1e-6 && (v.height() - 20.0).abs() < 1e-6, "{v:?}");
 }
 
+/// Shrinking a broad curve can introduce an inner lobe without changing the stroke weight.
+#[test]
+fn set_bounds_refits_a_curve_that_becomes_tight() {
+    use vectorcraft_render::effects::{preview as bounds, stroke};
+
+    stroke::with_trim_inner_lobes(true, || {
+        let mut d = Document::new(1200.0, 700.0);
+        let mut path = craft_geom::BezPath::new();
+        path.move_to((200.0, 100.0));
+        path.curve_to((200.0 + 640.0 / 3.0, 100.0), (200.0 + 640.0 / 3.0, 420.0), (200.0, 420.0));
+        // Set the right edge far from the curve so a small change in scale cannot hide a miss
+        // on the left by moving the curve out of its tight range.
+        path.move_to((900.0, 220.0));
+        path.line_to((900.0, 300.0));
+        let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 150.0);
+        let pen = appearance.stroke_mut().unwrap();
+        pen.cap = vectorcraft_doc::LineCap::Butt;
+        pen.join = vectorcraft_doc::LineJoin::Round;
+        let id = d.alloc_id();
+        let n = Node::path(id, craft_geom::PathData::from_bezpath(&path), appearance);
+        let mut shrunk = n.clone();
+        shrunk.transform(Affine::scale(0.25), false);
+        let symbols = d.symbol_boxes();
+        assert!(!bounds::draws_geometry(&symbols, &n));
+        assert!(bounds::draws_geometry(&symbols, &shrunk));
+        let target = bounds::visual_bounds(&symbols, &shrunk).unwrap();
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+
+        let mut s = Session::new();
+        s.add_document(d, None);
+        preview(&mut s, true);
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+        run(&mut s, "object.setBounds", json!({"width": target.width(), "height": target.height(), "reference": 0, "strokes": false}));
+        let v = s.transform_bounds(&[id]).unwrap();
+        assert!((v.width() - target.width()).abs() < 0.05 && (v.height() - target.height()).abs() < 0.05, "{v:?}, target {target:?}");
+    });
+}
+
 #[test]
 fn set_bounds_gives_a_closed_path_with_beveled_or_mitered_corners_the_size_out_of_proportion() {
     // The bevel at the triangle's tip, the miter the limit bevels there and the miter spikes it

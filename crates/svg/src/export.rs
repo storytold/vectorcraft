@@ -37,6 +37,18 @@ pub(crate) use output::sanitize_id;
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
 use text::FontUse;
 
+/// The space in which a stroke's weight and turns are measured.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum StrokeSpace {
+    /// Ordinary instances keep the stroke weight.
+    #[default]
+    Placed,
+    /// Inline graphics scale the stroke with the placement.
+    Inline,
+    /// Character strokes follow their glyph outlines in text space.
+    Text,
+}
+
 const UNIQUE_PLACEHOLDER: &str = "u_vc_unique_-";
 
 /// The source used by an emitted SVG image.
@@ -49,7 +61,12 @@ pub enum ImageSource<'a> {
 pub type ImageSourceObserver<'a> = dyn Fn(&Document, &str, ImageSource<'_>) + 'a;
 
 pub(crate) fn export(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, observe: Option<&ImageSourceObserver<'_>>) -> Output {
-    vectorcraft_doc::symbol_overrides::with_source_inks(|| export_scoped(doc, opts, native, observe))
+    let (mut out, fallback) =
+        stroke::with_lobe_fallback(|| vectorcraft_doc::symbol_overrides::with_source_inks(|| export_scoped(doc, opts, native, observe)));
+    if fallback {
+        out.warnings.push(stroke::STROKE_OUTLINE_LOBES.into());
+    }
+    out
 }
 
 fn export_scoped(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, observe: Option<&ImageSourceObserver<'_>>) -> Output {
@@ -155,6 +172,8 @@ fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix:
         linked: Vec::new(),
         observe_image,
         instance_xf: Affine::IDENTITY,
+        stroke_instance_xf: Affine::IDENTITY,
+        stroke_space: StrokeSpace::Placed,
         symbols: HashMap::new(),
         symbol_lookup: doc.symbol_boxes(),
         symbol_nest: 0,
@@ -389,6 +408,10 @@ struct Writer<'a> {
     /// The transform of the symbol instances written out as their own art around the object
     /// being written (document space; identity outside them and in symbol defs).
     instance_xf: Affine,
+    /// The full instance placement, including inline graphics, relative to the current definition.
+    stroke_instance_xf: Affine,
+    /// How the strokes of the current art follow its placement.
+    stroke_space: StrokeSpace,
     /// What each symbol's instances can share, by symbol name (see [`Writer::symbol_use`]).
     symbols: HashMap<String, SymbolDef>,
     /// The document's symbols, found by name ([`vectorcraft_doc::SymbolBoxes::symbol`]) in time

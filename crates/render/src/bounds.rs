@@ -34,9 +34,10 @@ impl crate::Renderer {
     /// artboard of an export, builds each solid once. What it keeps is measured with the symbol
     /// boxes it was first measured with, and found by the objects' addresses: give each document,
     /// and each kind of `symbols`, its own renderer. What it keeps is measured again when placed
-    /// files are read or let go, the fonts change, or plug-ins are installed or removed.
+    /// files are read or let go, the fonts change, plug-ins are installed or removed, or stroke trimming changes.
     pub fn effect_bounds(&mut self, symbols: &SymbolBoxes, n: &Arc<Node>) -> Option<Rect> {
         self.check_reads_and_fonts();
+        self.check_trim_lobes();
         if crate::effects::plugin_revision() != self.plugin_revision {
             self.check_plugins(symbols.document());
         }

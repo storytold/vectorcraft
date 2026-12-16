@@ -2299,7 +2299,8 @@ its `/Thumb` image. `fastWebView: true` writes a linearised file (the linearizat
 page with hint tables saying where every other page's objects are), which stays linearised when a password encrypts it.
 `compatibility: "1.3"` writes a PDF 1.3 file, which has no transparency: a copy of the document is flattened first
 with `flattenerPreset` (empty: High Resolution; `high`, `medium`, `low` or a saved preset, `flattener.presets.list`)
-and `flattener` options over it (as `object.flattenTransparency` takes them); images with see-through pixels count as
+and `flattener` options over it (the preset fields of `object.flattenTransparency`). Export trimming follows the
+General preference. Images with see-through pixels count as
 transparency and rasterized areas are clipped to their regions, with no alpha (`clipComplexRegions` and `preserveAlpha`
 given in `flattener` are not used). Layers the file leaves out (non-printing ones, unless
 `includeNonPrinting` or `createLayers` is set) are left out of the flattening. A file that would still have transparency fails the
@@ -7958,7 +7959,8 @@ already walks Image Trace. Short agent entry points:
   object or with Align to Artboard, else `selection`), so a later Align To choice does not change it, and a step that
   aligns to the key object fails in playback when the selection has no key then. In an action with `automaticAlignTo`
   on (`ui.action.new`), playback sends `to: "auto"` for every `object.align` step instead. With anchor points selected the click
-  sends no `to`, and neither does the step. These are VectorCraft's own rules. A
+  sends no `to`, and neither does the step. A command such as Outline Stroke that journals
+  `trimInnerStrokeLobes` also keeps the value in force at insertion for playback. These are VectorCraft's own rules. A
   View menu step plays as `ui.action.play` describes. Object › Collect for Export's As Single Asset and As Multiple
   Assets insert `assets.add {multiple: false}` and `assets.add {multiple: true}` respectively. Playback collects the
   current selection; ordinary menu clicks also show Asset Export through `ui.collectForExport`. With `set` and `action`, the
@@ -10472,11 +10474,13 @@ the preferences and work as `preset` in `object.flattenTransparency` (and anywhe
 
 ## Flattener Preview
 
-`flattener.preview {highlight?, overprints?, preset?, …options, ids?}` reports what flattening the document (or
+`flattener.preview {highlight?, overprints?, preset?, …options, ids?, trimInnerStrokeLobes?}` reports what flattening the document (or
 `ids`) would do without changing it: `counts` of transparent objects, all affected objects, patterns, outlined
 strokes and type, rasterized complex regions (areas the raster/vector balance rasterizes whole), all rasterized areas
 and flat-colour regions, plus `regions` (bounds, and `id` for objects) for the `highlight` asked for. `overprints:
 "discard"` or `"simulate"` flatten without preserving overprints.
+`trimInnerStrokeLobes` overrides the General preference for this preview. The result includes `warning` if an outline
+was too complex to trim and kept its inner stroke lobes.
 
 ```json
 {"name":"run_command","arguments":{"command":"flattener.preview","params":{"highlight":"allRasterized","preset":"low"}}}
@@ -12756,10 +12760,19 @@ preview bounds. [Align text](https://helpx.adobe.com/illustrator/desktop/design-
 
 With the preference `usePreviewBounds` on (`prefs.set {key: "usePreviewBounds", value: true}`; also the Align panel
 flyout's Use Preview Bounds), the Transform panel's and Control bar's X, Y, W and H, the bounding box, and
-`object.align`, `object.distribute` and `object.distributeSpacing` measure visual bounds, which take in the whole
-stroke (see Stroke bounds and clicks); off, they measure the paths. The three Align commands also take
+`object.align`, `object.distribute` and `object.distributeSpacing` measure visual bounds, which include the strokes
+(see Stroke bounds and clicks). With Trim Inner Stroke Lobes on Tight Curves enabled, a stroke without a brush
+that loses a lobe is measured by its outlined area, including painted type paths, clipping paths and strokes in
+groups or symbol instances. Preview Bounds uses the full stroke when the trimmed outline is empty. Character
+strokes and strokes in scaled symbols with nine-slice guides also keep their untrimmed measures. The preference is
+read each time a command measures, as Use
+Preview Bounds and Align to Glyph Bounds are, so an action's Align or Distribute step measures with the preferences
+in force when it plays.
+With Use Preview Bounds off, these commands measure the paths. The three Align commands also take
 `bounds: "preview"|"geometric"` for one call. `object.setBounds` then sets the visual box: with Scale Strokes &
 Effects off a 100 pt wide rectangle with a 10 pt stroke set to `width: 220` gets a 210 pt path.
+Fit to Artwork Bounds and the crop of Export Selection and exported assets measure the full swept stroke, including
+inner lobes, so a crop can have empty space where a lobe was left out.
 When Direct Selection includes both anchors and whole objects, the selection bounds combine the anchor positions
 with the bounds of the whole objects, measured according to this preference.
 
@@ -12979,7 +12992,22 @@ drawn; off, the box hides during both, except that a Selection tool move with `r
 box. `highlightAlternateGlyphs` (off by default: on, the canvas paints a pink cell behind glyphs OpenType features
 substituted — ligatures, contextual forms — on screen; Document Setup's Highlight Substituted Glyphs stays
 separate). `highlightSubstitutedFonts` (on by default: the canvas paints pink behind text drawn in a substitute for a
-missing font, in every document). `blackOnScreen`
+missing font, in every document). `trimInnerStrokeLobes` (General › Trim Inner Stroke Lobes on Tight Curves,
+VectorCraft's own, off by default): where half a stroke's width is more than the radius a curve turns with, the
+inner side of the stroke stops at the center of the turn, so the lobe the stroke would paint past that center is
+left out. The canvas, Outline Stroke and the PDF, EPS, SVG and metafile exports draw the same outline: a plain
+stroke with such a curve is written as its filled outline, and a stroke with a width profile leaves out the same
+lobes. Outline Stroke, Expand, Expand Appearance, Flatten Transparency, Create Outlines, Expand Envelope,
+Expand Compound Shape, Expand Brush Strokes, Rasterize, Arrange Intertwine Area, Fill Area, Weed Box and Lines,
+Fix All Issues and the Pathfinder operations from Unite through Minus Back accept a `trimInnerStrokeLobes` override, and the value used joins each command's journal entry.
+When a trimmed stroke outline is too complex to unite, it falls back to a simpler outline that keeps the lobes.
+These commands report the fallback in `warning` alongside any existing warning.
+A stroke that names a brush keeps its whole area for clicks and selection. Native `.ai` editing data keeps the
+stroke as a stroke, and opening a file reads the outlines it defines
+(PostScript `strokepath`, the art of `.ai` arrowheads) with their lobes. When SVG export keeps type as text,
+it writes ordinary character strokes with their lobes and warns. Outlining type preserves the trimmed appearance.
+Inside- and outside-aligned character strokes are written as outlines. With trimming off, a plain, solid, centered
+stroke paints up to half its width along the curve's normals. `blackOnScreen`
 (Appearance of Black › On Screen, `accurate` by default) sets how the canvas shows pure CMYK black, black ink alone
 at 100%: `accurate` shows it through the CMYK profile, a dark grey, and `rich` shows it as RGB black. Rich blacks,
 black tints and images show the same either way, and exports are unchanged. `blackOutput` (Appearance of Black ›
@@ -14936,7 +14964,11 @@ opens it in inches (2000 and later) or millimeters (R12 to R14)); `scaleLineweig
 width profiles, arrowheads, dashes offset into their pattern) as filled outlines; `"editability"` keeps type as text
 and every stroke a line. `alterPaths` writes as filled outlines those strokes (with `"editability"` too), strokes
 wider than the widest lineweight (2.11 mm), and every stroke in R13 and R14, which have no lineweights; it keeps other
-strokes as lines. `outlineText` outlines type. `groupBlocks: true` (Always Export Group as Block Reference; default
+strokes as lines. With stroke trimming on, a stroke written as a line adds a note to `warnings` when the line paints an
+inner lobe that trimming leaves out. The check uses the stroke width for polylines before 2000 and the lineweight from
+2000 onward. Native circles, arcs, ellipses, and splines in R13 and R14 carry no width. If DXF writes a line because
+it could not fill a trimmed outline, it reports the fallback separately.
+`outlineText` outlines type. `groupBlocks: true` (Always Export Group as Block Reference; default
 `false`, and `dxfPreset` does not set it) writes each group as a block definition holding its contents, placed by one
 INSERT on its layer at the origin, unscaled; a group inside it becomes a block placed inside that block, and a group
 that writes nothing writes no block. Block names come from the group names (`Group` for an unnamed one), made unique
@@ -15368,8 +15400,8 @@ from the picture" once for all such images.
 Colorized grayscale and 1-bit images use their process or spot ink; the flattener leaves them alone unless they have opacity, a blending mode, an opacity mask or effects, or overlap other transparent art. Binary coverage leaves underlying art untouched. For a grayscale image, Level 3 leaves white (zero-coverage) pixels out, Level 2 writes them white, and gray midtones are written over white at both levels.
 
 PostScript has no transparency: it is flattened first with `flattenerPreset` (`high`, `medium` (default), `low` or a
-saved preset, see `flattener.presets.list`) and `flattener: {…}` options over it (those of
-`object.flattenTransparency`); a warning says so. EPS flattens over white and does not use `preserveAlpha`.
+saved preset, see `flattener.presets.list`) and `flattener: {…}` options over it (the preset fields of
+`object.flattenTransparency`). A warning reports the flattening. Export trimming follows the General preference. EPS flattens over white and does not use `preserveAlpha`.
 Kept linear and radial gradients are smooth shadings at PostScript Level 3 and bands with `compatibleGradients` or
 Level 2. Colors are checked at sample points along each span, and stops are added until the sampled colors are within
 1/255 of the art's, color weighted by alpha. Gradient regions stay in the image when visible art in the region contributes
@@ -20024,8 +20056,10 @@ or group, directly above the object in it that holds that path. No area is found
 or compound path), is a Live Paint group, compound shape, Shaper group, graph, Image Trace result, dimension, flare or
 Objects on Path group, is a layer or group with a live effect or a clipping mask, or lies inside one of these or
 inside an envelope. A point in no enclosed area is the error "Fill Area: no enclosed area under the pointer" and records no undo
-step; a `gap` outside 0 to 72 is an error. It returns `{id, above}`. The command looks for the area among the paths
-near the point first. When the paths together have more than 65,536 segments and the paths near the point do not
+step; a `gap` outside 0 to 72 is an error. The command accepts `trimInnerStrokeLobes` for live clipping masks,
+defaults to the General preference and records the value used in the journal. It returns `{id, above, warning?}`.
+A stroke outline that was too complex to trim adds a warning. The command looks for the area among the paths near
+the point first. When the paths together have more than 65,536 segments and the paths near the point do not
 enclose it, the point counts as in no enclosed area. A path that this search leaves out to stay within that limit
 stops the command from finding the area only when it crosses the area or comes within the gap plus 0.05 pt of its
 outline.
@@ -20836,11 +20870,14 @@ The health check looks for issues in the selection, or in the whole document whi
 "selection"|"document"` picks one). Locked and hidden objects, and the insides of live or generated art (blends,
 envelopes, graphs, symbols), are left out.
 
-- `addon.cleanup.check {scope?, kinds?}` changes nothing and lists `findings`: for each kind found, its `count`, the
+- `addon.cleanup.check {scope?, kinds?, trimInnerStrokeLobes?}` changes nothing and lists `findings`: for each kind found, its `count`, the
   `ids` of the objects it is on (at most 1,000) and, for empty artboards, their indexes.
-- `addon.cleanup.show {kind, scope?}` selects the objects with that issue.
-- `addon.cleanup.fix {scope?, kinds?}` fixes the issues as one undo step and reports how many of each kind it fixed. When the fixes would delete the
-  artboard an open Create Font Sheet… dialog uses, it returns an error and fixes nothing; close the dialog or leave
+- `addon.cleanup.show {kind, scope?, trimInnerStrokeLobes?}` selects the objects with that issue. Both commands
+  accept a boolean `trimInnerStrokeLobes` override and default to the General preference. They include a `warning`
+  when a stroke outline was too complex to trim while evaluating a live clipping path.
+- `addon.cleanup.fix {scope?, kinds?, trimInnerStrokeLobes?}` fixes the issues as one undo step and reports how many of each kind it fixed.
+  For live clipping paths, trimming defaults to the General preference, the journal records the value used, and an outline
+  that was too complex to trim adds a `warning`. When the fixes would delete the artboard an open Create Font Sheet… dialog uses, it returns an error and fixes nothing; close the dialog or leave
   `emptyArtboards` out of `kinds`.
   The kinds run in a fixed order, so art removed by one kind can leave a group that a later kind unwraps, and they
   run again (three rounds at most) while a round still fixes something.
@@ -21622,7 +21659,7 @@ Crossing) and Keep Original.
 
 ### Weed Box and Lines
 
-`addon.cutting.weed {margin?, box?, direction?, count?, spacing?, gap?, weight?, swatch?}` adds a weed box around the
+`addon.cutting.weed {margin?, box?, direction?, count?, spacing?, gap?, weight?, swatch?, trimInnerStrokeLobes?}` adds a weed box around the
 selected art and weeding lines across the box, so the waste vinyl around the art lifts off in pieces
 ([what a weeding border is](https://help.arlon.com/what-is-a-weeding-border)). The ranges, defaults and rules below are
 VectorCraft's own. The weed box is a rectangle `margin` points (0 to 100000, default 9) outside the art's bounds;
@@ -21632,7 +21669,8 @@ or with `spacing` points instead (more than 0 and at most 100000), as few lines 
 `spacing` that needs more than 1000 lines each way is refused, and so is a request that gives both `count` and
 `spacing`. A line is left out over the art's area and within `gap` points of its outlines (0 to 100000, default 0: the
 lines stop at the outlines), so it ends in several pieces, each a straight path. The lines and the box are stroked `weight` points wide (0.01 to 1000, default 0.3) in the
-color swatch `swatch` (default `"[Registration]"`), with no fill.
+color swatch `swatch` (default `"[Registration]"`), with no fill. For live clipping paths, trimming defaults to the
+General preference, the journal records the value used, and an outline that was too complex to trim adds a `warning`.
 
 The art is measured by the outlines a cutter cuts. Closed paths enclose their area by their fill rule, so the hole of a
 compound path filled even-odd gets lines too, and open paths are lines with no area. Type is measured by its glyph

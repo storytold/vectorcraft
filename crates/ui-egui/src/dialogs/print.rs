@@ -47,6 +47,7 @@ use vectorcraft_pdf::{
     Choice, Emulsion, FontDownload, Media, Orientation, Origin, OutputMode, PostScriptLevel, PrintArtboards, PrintDataFormat, PrintImage,
     PrintLayers, PrintOverprints, PrintScaling, PrintSettings,
 };
+use vectorcraft_render::effects::stroke::{trim_key, with_trim_inner_lobes};
 
 use super::form;
 use crate::file_asks::{self, Owner};
@@ -156,7 +157,7 @@ struct Open {
     ppd_failed: Option<crate::print::PpdInstant>,
 }
 
-/// The settings, output format, document identity and paths, and external PPD state of a cached preview.
+/// The settings, output format, document identity and paths, external PPD state, and stroke trimming key of a cached preview.
 #[derive(PartialEq)]
 struct Stamp {
     settings: Value,
@@ -165,6 +166,7 @@ struct Stamp {
     ppd: Option<crate::print::PpdStamp>,
     path: Option<String>,
     links_from: Option<String>,
+    trim: u64,
 }
 type Preview = vectorcraft_engine::cmd::print::PreviewArtwork;
 type ShownPreview = Arc<Result<Preview, String>>;
@@ -193,8 +195,9 @@ struct SubmissionCheck {
 }
 
 /// The document (uid, revision), layers, area and size a picture of the art was made for, and for a plate its ink with
-/// the output and color settings, as JSON, plus composite overprint simulation, the sheet's pixel orientation and copy grid.
-type ArtKey = (u64, u64, PrintLayers, [u64; 4], u32, Option<String>, bool, PixelOrder, Option<CopyGrid>);
+/// the output and color settings, as JSON, plus composite overprint simulation, the sheet's pixel orientation, copy grid
+/// and the stroke trimming key.
+type ArtKey = (u64, u64, PrintLayers, [u64; 4], u32, Option<String>, bool, PixelOrder, Option<CopyGrid>, u64);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct PixelOrder {
@@ -1272,6 +1275,7 @@ fn load_preview(
     doc: (u64, u64),
     now: crate::print::PpdInstant,
 ) -> bool {
+    let trim = trim_key();
     check_preview_links(app, open, now);
     let state = app.session.active();
     let stamp = Stamp {
@@ -1281,6 +1285,7 @@ fn load_preview(
         ppd: open.ppd_stamp.clone(),
         path: state.and_then(|state| state.path.clone()),
         links_from: state.and_then(|state| state.links_from.clone()),
+        trim,
     };
     let has_ppd = settings["ppd"]["path"].as_str().is_some_and(|path| !path.trim().is_empty());
     let changed = open.preview.as_ref().is_none_or(|(s, _)| *s != stamp) || (has_ppd && crate::print::ppd_retry_due(open.preview_failed, now));
@@ -1288,7 +1293,9 @@ fn load_preview(
         app.session.poll_fonts();
         let format = if postscript { "postscript" } else { "pdf" };
         let params = json!({ "settings": settings, "format": format });
-        let result = vectorcraft_engine::cmd::print::preview_with_art(&app.session, &params, &mut open.preview_art).map_err(|e| e.to_string());
+        let result =
+            with_trim_inner_lobes(trim & 1 != 0, || vectorcraft_engine::cmd::print::preview_with_art(&app.session, &params, &mut open.preview_art))
+                .map_err(|e| e.to_string());
         let previous_art = open.preview.as_ref().and_then(|(_, p)| p.as_ref().as_ref().ok()).map(|(_, art)| art);
         if !previous_art.zip(result.as_ref().ok()).is_some_and(|(previous, (_, art))| Arc::ptr_eq(previous, art)) {
             clear_preview_textures(open);
@@ -1608,7 +1615,8 @@ fn art_key(
         Some((set, ink)) => Some(serde_json::to_string(&(ink, &set.output, &set.color)).ok()?),
         None => None,
     };
-    Some((st.uid, st.revision, layers, [area.x0, area.y0, area.x1, area.y1].map(f64::to_bits), ART_PX as u32, separated, simulate, order, copies))
+    let area = [area.x0, area.y0, area.x1, area.y1].map(f64::to_bits);
+    Some((st.uid, st.revision, layers, area, ART_PX as u32, separated, simulate, order, copies, trim_key()))
 }
 
 /// The art of `area` as it prints ([`art_image`]); kept until its pixel inputs change.
@@ -1621,8 +1629,9 @@ fn art_texture(app: &VectorcraftApp, open: &mut Open, area: DRect, plate: Option
         return Some(tex.clone());
     }
     let _reads = art.use_prepared_placed_reads();
-    let (_, _, layers, _, _, _, simulate, order, copies) = &key;
-    let mut image = order.apply(art_image(art, *layers, area, plate.as_ref().map(|(set, ink)| (set, *ink)), *simulate));
+    let (_, _, layers, _, _, _, simulate, order, copies, trim) = &key;
+    let plate = plate.as_ref().map(|(set, ink)| (set, *ink));
+    let mut image = order.apply(with_trim_inner_lobes(trim & 1 != 0, || art_image(art, *layers, area, plate, *simulate)));
     if let Some(copies) = copies {
         image = copies.paint(&image);
     }
@@ -2739,6 +2748,26 @@ mod plate_cache_tests {
             let pixel = image.pixels[(v * height as f64) as usize * width + (u * width as f64) as usize];
             assert!(pixel.r() > 160 && pixel.g() < 50 && pixel.b() < 50, "{name}: the red patch follows the page transform, got {pixel:?}");
         }
+    }
+
+    /// Changing stroke trimming redraws the same sheet even when the document revision stays put.
+    #[test]
+    fn art_texture_cache_tracks_stroke_trimming() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        app.run("file.print", json!({})).unwrap();
+        let mut open = app.print_dialog.open.take().unwrap();
+        let area = DRect::new(0.0, 0.0, 100.0, 100.0);
+        let layers = PrintSettings::default().print_layers;
+        let mut draw = |trim| {
+            with_trim_inner_lobes(trim, || {
+                let key = art_key(app.session.active().unwrap(), layers, area, None, false, (PixelOrder::default(), None)).unwrap();
+                art_texture(&app, &mut open, area, None, key).unwrap().id()
+            })
+        };
+        let original = draw(false);
+        assert_eq!(draw(false), original);
+        assert_ne!(draw(true), original);
     }
 
     #[test]

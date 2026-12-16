@@ -254,6 +254,50 @@ pub fn live_inputs() -> u64 {
     LIVE_ART.get().map_or(0, |(_, inputs)| inputs())
 }
 
+/// Hit a stroke's trimmed outline. Returns `None` when trimming is off or leaves out no lobe.
+pub type TrimmedStrokeHit = fn(&StrokeLayer, &BezPath, FillRule, Point, f64) -> Option<bool>;
+
+/// Probe a trimmed outline along a segment. Returns `None` when the untrimmed tester should decide.
+pub type TrimmedStrokeHitSegment = fn(&StrokeLayer, &BezPath, FillRule, Line) -> Option<bool>;
+
+/// The registered trimmed stroke hit testers and the check whether trimming is active on the calling
+/// thread.
+type TrimmedStrokeHitters = (TrimmedStrokeHit, TrimmedStrokeHitSegment, fn() -> bool, CurveMayHaveInnerLobe);
+
+/// Whether a cubic could have an inner lobe at the given half width.
+pub type CurveMayHaveInnerLobe = fn(craft_geom::kurbo::CubicBez, f64) -> bool;
+
+/// The trimmed stroke hit testers and whether trimming is active on the calling thread.
+static TRIMMED_STROKE_HIT: OnceLock<TrimmedStrokeHitters> = OnceLock::new();
+
+/// Register the trimmed stroke hit testers and their quick checks (the first registration stays).
+pub fn set_trimmed_stroke_hit(hit: TrimmedStrokeHit, segment: TrimmedStrokeHitSegment, active: fn() -> bool, may_trim: CurveMayHaveInnerLobe) {
+    let _ = TRIMMED_STROKE_HIT.set((hit, segment, active, may_trim));
+}
+
+/// Hit the painted stroke, using the trimmed outline when it leaves out a lobe.
+/// A stroke naming a brush, found or not, keeps its whole hit area.
+pub fn painted_stroke_hit(st: &StrokeLayer, bp: &BezPath, rule: FillRule, p: Point, tol: f64) -> bool {
+    // Trimming only takes paint away, so the trimmed outline is measured only where the whole
+    // stroke paints.
+    st.hits(bp, rule, p, tol)
+        && TRIMMED_STROKE_HIT
+            .get()
+            .filter(|(_, _, active, _)| active() && st.brush.is_none())
+            .and_then(|(hit, _, _, _)| hit(st, bp, rule, p, tol))
+            .unwrap_or(true)
+}
+
+/// Probe the painted stroke along a segment, using the trimmed outline when it leaves out a lobe.
+pub(crate) fn painted_stroke_hit_segment(st: &StrokeLayer, bp: &BezPath, rule: FillRule, a: Point, b: Point) -> bool {
+    st.hits_segment(bp, rule, a, b)
+        && TRIMMED_STROKE_HIT
+            .get()
+            .filter(|(_, _, active, _)| active() && st.brush.is_none())
+            .and_then(|(_, hit, _, _)| hit(st, bp, rule, Line::new(a, b)))
+            .unwrap_or(true)
+}
+
 /// An object evaluated by [`live_art`] or [`image_paint`] on this thread: the object, its
 /// document's symbols (by name and art), patterns, swatches and color groups, the document data
 /// that symbols' 9-slice guides and natural sizes are kept in, and the [`LiveInputs`] as they
@@ -2222,6 +2266,18 @@ fn hit_leaf(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Optio
     hit_leaf_at(n, p, opt, symbols).filter(|kind| !opt.fill_only || *kind == HitKind::Fill)
 }
 
+/// Whether `p` hits the trimmed outline of `s` on `path`, for a stroke whose whole outline `p` hits.
+/// `None` when trimming is off on this thread or no curved segment of `path` can have an inner lobe;
+/// the curvature is checked on the subpaths before the full stroke is assembled.
+fn trimmed_path_stroke_hit(path: &PathData, s: &StrokeLayer, rule: FillRule, p: Point, tol: f64) -> Option<bool> {
+    let (trimmed_hit, _, active, may_trim) = TRIMMED_STROKE_HIT.get()?;
+    let curved = || path.subpaths.iter().any(|sp| (0..sp.segment_count()).any(|i| !sp.segment_is_line(i) && may_trim(sp.segment(i), s.width / 2.0)));
+    if !active() || !curved() {
+        return None;
+    }
+    trimmed_hit(s, &path.to_bezpath(), rule, p, tol)
+}
+
 fn hit_leaf_at(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Option<HitKind> {
     #[cfg(test)]
     LEAVES_TESTED.with(|c| c.set(c.get() + 1));
@@ -2262,19 +2318,15 @@ fn hit_leaf_at(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Op
                 && s.start_arrow.is_none()
                 && s.end_arrow.is_none()
                 && s.brush.is_none()
-                && let Some((hit, near_decoration)) = near_path_body(
+                && let Some((hit, false)) = near_path_body(
                     path,
                     p,
                     s.width / 2.0 + opt.tol,
                     if s.join != crate::LineJoin::Round || s.cap != crate::LineCap::Round { s.reach() + opt.tol } else { 0.0 },
                 )
             {
-                if hit && !near_decoration {
-                    return Some(HitKind::Stroke);
-                }
-                if !near_decoration {
-                    return inside();
-                }
+                let hit = hit && trimmed_path_stroke_hit(path, s, *rule, p, opt.tol).unwrap_or(true);
+                return if hit { Some(HitKind::Stroke) } else { inside() };
             }
             let bp = path.to_bezpath();
             if let Some(k) = hit_stroke(n, &bp, *rule, p, opt) {
@@ -2429,7 +2481,7 @@ fn hit_painted(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Op
 /// tests them.
 fn painted_hit(painted: &Painted, p: Point, opt: HitOptions) -> Option<HitKind> {
     painted.iter().rev().find_map(|(bp, rule, item)| match item {
-        AppearanceItem::Stroke(s) => (!opt.fill_only && s.hits(bp, *rule, p, opt.tol)).then_some(HitKind::Stroke),
+        AppearanceItem::Stroke(s) => (!opt.fill_only && painted_stroke_hit(s, bp, *rule, p, opt.tol)).then_some(HitKind::Stroke),
         AppearanceItem::Fill(f) => {
             (!opt.path_only && (!opt.painted_coverage || f.opacity > 0.0) && fill_contains(bp, *rule, p)).then_some(HitKind::Fill)
         }
@@ -3499,7 +3551,7 @@ impl<'a> StrokeTest<'a> {
         match self {
             Self::None => false,
             Self::Appearance(ap, rule) => ap.stroke_hit_segment(bp, rule, a, b),
-            Self::Layer(st, rule) => st.hits_segment(bp, rule, a, b),
+            Self::Layer(st, rule) => painted_stroke_hit_segment(st, bp, rule, a, b),
         }
     }
 }

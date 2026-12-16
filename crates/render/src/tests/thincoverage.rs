@@ -14,6 +14,52 @@ fn lines_only(path: &BezPath) -> bool {
     path.elements().iter().all(|el| !matches!(el, kurbo::PathEl::QuadTo(..) | kurbo::PathEl::CurveTo(..)))
 }
 
+/// A fixed three-quarter circle with its missing section in the lower-right quadrant.
+fn thin_arc() -> BezPath {
+    BezPath::from_svg("M.1 0 C.1 .05523 .05523 .1 0 .1 C-.05523 .1 -.1 .05523 -.1 0 C-.1 -.05523 -.05523 -.1 0 -.1").unwrap()
+}
+
+/// The thin path uses the trimmed band rather than drawing the full swept area.
+#[test]
+fn a_thin_stroke_uses_the_trimmed_outline_on_a_tight_turn() {
+    use crate::effects::stroke::{line_outline_untrimmed, with_trim_inner_lobes};
+    use kurbo::Point;
+
+    let (width, tol) = (0.3, 0.125);
+    let path = thin_arc();
+    let st = StrokeLayer::new(Paint::solid(Color::BLACK), width);
+    let lobe = Point::new(0.025, -0.025);
+    let band = Point::new(-0.14, 0.14);
+    let full = line_outline_untrimmed(&path, &st, width, 0.005);
+    let trimmed = with_trim_inner_lobes(true, || raster_stroke_outline(&path, &st, width, tol));
+    assert_ne!(full.winding(lobe), 0, "the full outline paints the lobe");
+    assert_eq!(trimmed.winding(lobe), 0, "the trimmed outline leaves the lobe out");
+    assert_ne!(trimmed.winding(band), 0, "the outer band stays painted");
+}
+
+#[test]
+fn near_the_lobe_cutoff_raster_and_writer_agree_at_every_scale() {
+    use crate::effects::stroke::{WrittenShape, for_writer, with_trim_inner_lobes};
+
+    let path = thin_arc();
+    let width = 0.21;
+    let st = StrokeLayer::new(Paint::solid(Color::BLACK), width);
+    for tol in [0.0625, 0.25] {
+        let (off, on) = (
+            with_trim_inner_lobes(false, || raster_stroke_outline(&path, &st, width, tol)),
+            with_trim_inner_lobes(true, || raster_stroke_outline(&path, &st, width, tol)),
+        );
+        assert_eq!(on, off, "the trim setting does not change the thin band below the cutoff");
+    }
+    with_trim_inner_lobes(true, || {
+        assert!(matches!(for_writer(&path, &st).shape, WrittenShape::Stroke { .. }));
+        let wide = StrokeLayer::new(Paint::solid(Color::BLACK), 0.3);
+        assert!(matches!(for_writer(&path, &wide).shape, WrittenShape::Fill(_)));
+        let empty = with_trim_inner_lobes(false, || raster_stroke_outline(&BezPath::new(), &st, width, 0.25));
+        assert_eq!(raster_stroke_outline(&BezPath::new(), &st, width, 0.25), empty);
+    });
+}
+
 /// A thin curved stroke's outline takes at most twice the lines the stroke's plain outline takes
 /// at the raster tolerance (#7257). 200 cubic curves, each about 100 device pixels across.
 #[test]
