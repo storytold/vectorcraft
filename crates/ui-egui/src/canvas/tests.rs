@@ -3636,6 +3636,7 @@ fn cached_frames_keep_their_scale() {
                 reused: false,
                 view_sized: false,
                 deferred: false,
+                contour_fallback: false,
             })
             .unwrap();
         frame(&mut app, size, new_ppp);
@@ -3778,7 +3779,18 @@ fn a_pan_fills_the_area() {
     let img = app.canvas.renderer.render_words(&fill_job.doc, fill_job.w, fill_job.h, fill_job.view, &fill_job.opts);
     let (doc, opts) = (fill_job.doc, fill_job.opts);
     fill_completed
-        .send(crate::render_worker::Done { key: fill_job.key, doc, opts, img, ms: 5.0, moved: 0, reused: false, view_sized: false, deferred: false })
+        .send(crate::render_worker::Done {
+            key: fill_job.key,
+            doc,
+            opts,
+            img,
+            ms: 5.0,
+            moved: 0,
+            reused: false,
+            view_sized: false,
+            deferred: false,
+            contour_fallback: false,
+        })
         .unwrap();
     let (meshes, pixels) = frame(&mut app);
     assert!(fill_jobs.try_recv().is_err(), "the fill covers the canvas");
@@ -3835,6 +3847,7 @@ fn a_pan_fills_the_area() {
             reused: false,
             view_sized: false,
             deferred: false,
+            contour_fallback: false,
         })
         .unwrap();
     // The worker's frame arrives: it covers the canvas, and the fill is no longer drawn or kept.
@@ -3851,6 +3864,7 @@ fn a_pan_fills_the_area() {
             reused: false,
             view_sized: false,
             deferred: false,
+            contour_fallback: false,
         })
         .unwrap();
     let (meshes, _) = frame(&mut app);
@@ -7543,6 +7557,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
             reused: false,
             view_sized: false,
             deferred: false,
+            contour_fallback: false,
         })
         .unwrap();
 
@@ -7568,6 +7583,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
             reused: false,
             view_sized: false,
             deferred: false,
+            contour_fallback: false,
         })
         .unwrap();
 
@@ -7592,6 +7608,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
             reused: false,
             view_sized: false,
             deferred: false,
+            contour_fallback: false,
         })
         .unwrap();
 
@@ -7616,6 +7633,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
             reused: false,
             view_sized: false,
             deferred: false,
+            contour_fallback: false,
         })
         .unwrap();
 
@@ -7842,6 +7860,7 @@ fn finished(job: &crate::render_worker::Job) -> crate::render_worker::Done {
         reused: false,
         view_sized: false,
         deferred: false,
+        contour_fallback: false,
     }
 }
 
@@ -7977,6 +7996,7 @@ fn wheel_steps_of_part_of_a_pixel(rulers: bool, scaling: f64) {
                 reused,
                 view_sized: false,
                 deferred,
+                contour_fallback: frame.contour_fallback,
             })
             .unwrap();
         }
@@ -8852,6 +8872,7 @@ fn a_pan_after_the_settling_frame() {
             reused: f.reused,
             view_sized: f.view_sized,
             deferred: f.deferred,
+            contour_fallback: f.contour_fallback,
         };
         done_tx.send(done).unwrap();
     };
@@ -9809,6 +9830,7 @@ fn a_frame_that_left_stacks_renders_again() {
         reused: f.reused,
         view_sized: f.view_sized,
         deferred: f.deferred,
+        contour_fallback: f.contour_fallback,
     };
     done_tx.send(done).unwrap();
     frame(&mut app, 1.0);

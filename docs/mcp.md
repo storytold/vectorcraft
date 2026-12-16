@@ -115,9 +115,17 @@ before passing them to `document.setFontSettings`. Wait for pending tool edits
 to finish before requesting suggestions. An explicit `features` object
 replaces the saved features for the suggestion. Copy the saved `glyphMetrics`
 and `trueTypeBearings` into the override to keep imported advances and the
-bearing convention. With CFF bearings, suggestions measure both outlines
-after rounding to CFF coordinates. You can save spacing settings while
-glyphs are blank or paths are open. Saving rechecks the current artboard
+bearing convention. Without an override, saved metrics for characters that
+a `sequence` override leaves unmapped are ignored, and sampled characters
+among them appear in `unmapped`. An override must list mapped characters
+only. With CFF bearings, suggestions measure both outlines
+after rounding to CFF coordinates. With TrueType bearings and custom metrics
+on any mapped glyph, suggestions measure the outlines in TrueType coordinates.
+A weight source without custom metrics or masters of its own can use its
+source outline for kerning if rounding collapses a contour.
+CFF suggestions with custom metrics use complete weight rules in draft settings
+and enforce the 4,096-byte limit per weight field. You can save spacing settings
+while glyphs are blank or paths are open. Saving rechecks the current artboard
 mapping even when the settings match the saved values. Suggestions check
 the advances of sampled glyphs
 and stop at 10,920 total pairs. The result sets `atCapacity` to true at
@@ -186,11 +194,14 @@ of a line is clipped.
 
 Open **Type > Create Font** with or without a drawing. Under
 **Import font outlines**, enter 1 to 256 distinct characters with outlines,
-then choose a standalone TTF or OTF file. The
+then choose a standalone TTF, OTF, or WOFF 1.0 file. The
 editor creates a new drawing with a separate artboard for each character
 and saves the original advances and left bearings scaled to the drawing's
 font units. For a TrueType composite with inherited metrics, the drawing
 saves the inherited advance and the positioned outline's left bearing.
+If import discards a degenerate TrueType contour that set the left edge,
+it adjusts the saved bearing to keep the remaining outline in place.
+Import checks that all retained contours fit at the saved bearing.
 Use **Glyph metrics** to edit these values or set custom
 metrics for a drawn glyph. Import reads the
 default outlines and metrics of one face. Layout rules, variable axes and
@@ -200,6 +211,7 @@ color layers require separate authoring.
 `path` or both `name` and `dataBase64`. It returns the new document
 `index`, the number of `glyphs`, and a `warning` about omitted font
 features. Local files may be up to 32 MiB.
+WOFF data may expand to at most 32 MiB.
 Use `path` for files that would exceed the transport's inline request limit.
 Export to a different file to preserve the original font. An inline
 import stores no source path. An import from `path` requires
@@ -253,7 +265,7 @@ and use the artboard widths or fitted margins. Copy `glyphMetrics` and
 `trueTypeBearings` from the saved features into the override to keep the
 imported advances and horizontal placement.
 When calling `document.setFontSettings`, include the existing
-`features.glyphMetrics` and `features.trueTypeBearings` to retain imported advances and bearings.
+`features.glyphMetrics` and `features.trueTypeBearings` to retain imported advances and placement.
 Omitting `features` clears both. Omitting only `glyphMetrics` clears the
 custom metrics.
 Each rule field accepts up to 4,096 UTF-8 bytes. Keep each ligature within
@@ -742,6 +754,10 @@ holds at most 256 steps, and the step results it keeps (for later steps' `"$N.pa
 and the reply) total at most 8 MiB — past that the batch stops with the reason, closing its atomic
 undo group as usual. Replies from a connected app are refused past 256 MiB and the connection
 dropped; the call reports uncertainty like any reply that never arrived whole.
+
+Closing an undo group with `edit.undoGroup.end {cancel: true}` restores the document and the Redo
+steps available before its edits. An internal edit scope that rolls back after a command fails
+also restores those steps. Accepting a group with edits replaces the previous Redo history.
 
 `initialize` advertises:
 
@@ -2709,7 +2725,43 @@ space or an underscore for the hyphen, or without it.
 {"name":"run_command","arguments":{"command":"paint.editGradient","params":{"method":"hue-clockwise"}}}
 ```
 
-Freeform gradients: `paint.editGradient {kind: "freeform"}` places four or more colour points inside each selected
+### Contour gradients
+
+Enable **Show Contour Gradient Type** in Preferences › General › Gradients, or set
+`showContourGradient` with `prefs.set`, to choose the Contour type. Contour gradients remain
+visible in documents when the preference is off.
+
+`paint.setFill` and `paint.setStroke` accept a paint with `gradient.kind` set to `contour`
+and optional `gradient.contour` settings. `paint.editGradient` can change either setting
+without replacing the stops. `distance` is a positive length in points, up to 4,000,000.
+The defaults are 12 points and `inward`. An inward gradient starts at the outline and holds
+the last color beyond the chosen distance. An outward gradient uses the first color inside
+the shape and grades out to the last color at the edge of its painted extent. A contour stroke
+uses the stroke's outline, including its two sides, caps, and joins. Selection spanning
+requires a linear, radial, conic, or diamond gradient.
+
+```json
+{"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"showContourGradient","value":true}}}
+{"name":"run_command","arguments":{"command":"paint.editGradient","params":{"kind":"contour","contour":{"direction":"outward","distance":18}}}}
+```
+
+Native VectorCraft files keep the settings editable. SVG, PDF and EPS export their appearance
+as images and report the conversion. PDF 1.3 clips opaque contour images at their edges.
+PDF 1.3 requires flattening if a covered contour sample has ramp opacity below 100% or
+a solid fallback uses a translucent first stop. Zero-opacity paint rows are skipped.
+Editable `.ai` and metafile exports report their flat-color fallback.
+Resolution decreases for large or complex paths. When sampling exceeds its limits, the canvas
+and exports report the first-stop fallback when used. PDF and EPS warn when that fallback
+loses mixed inks. PDF, SVG, and EPS warn if a contour stroke outline cannot be written.
+EPS reports the omission if the fallback exceeds the remaining page budget.
+PDF omits artwork whose opacity mask cannot be fully written.
+`ui.inspect` sets `contourGradientFallback` when the canvas substitutes the first stop.
+Rasterize includes the outward band unless you enable Create Clipping Mask.
+CSS palette export skips contour swatches.
+
+### Freeform gradients
+
+`paint.editGradient {kind: "freeform"}` places four or more colour points inside each selected
 object (coloured along the stops; `mode: "points"|"lines"` is the Draw toggle). `paint.freeform.get` lists the points
 (document coordinates), lines and the selected point; `paint.freeform.addPoint {at, color?, opacity?, spread?,
 line?}`, `setPoint {index?, …}`, `deletePoint {index?}`, `addLine {points}`, `splitLine {line, segment, t?}` and
@@ -6232,6 +6284,12 @@ imported), or one that is hidden or has transparency settings (opacity, blend mo
 an appearance, an opacity mask or another setting of its own (a text wrap, for example), becomes a plain group
 instead, with the clipping path kept as its bottom member.
 
+`object.clippingMask.editContents` selects the clipped art of each selected clip group, or of the nearest clip group
+that holds a selected object. `object.clippingMask.editMask` selects the clipping path of the same groups. Each clip
+group is read once. Art that the selection filters leave out, such as a guide while Lock Guides is on, is skipped, and
+`count` gives the number of objects selected. When nothing is left to select, the command returns an error and keeps
+the selection.
+
 A path, compound path or text object used as the clipping path can be painted after Make (`paint.setFill`,
 `paint.setStroke`, `stroke.set` with its `ids`): its fill paints behind the clipped art and its stroke over it,
 not clipped, on screen and in SVG and PDF.
@@ -6425,7 +6483,14 @@ such as a symbol instance just placed, is not passed over for being on a locked 
 the selection holds no other object, they return the error "nothing selected". `appearanceAttribute {item?}` takes
 the fill or stroke at appearance item `item`, or the Appearance panel's active item when the call gives none or null; a
 value that is not a whole number of 0 or more fails with "`item` must be a whole number" and leaves the selection as it
-was.
+was. After Deselect, `select.reselect {}` repeats the last selection command using its saved reference, including any
+still valid type-path selection, Layers target and active Appearance row. The saved row becomes active again only
+while the object it came from is still the command's reference: the equal row wherever the reordered stack holds it,
+else the row at the saved place while it is still a fill or stroke as before (edited in place); otherwise no row
+becomes active. When the reference object was deleted, hidden or locked, the next saved object that can be selected
+becomes the reference with no active row, so `appearanceAttribute` matches that object's first effect, or its
+topmost fill when it has no effect, rather than the original row. A call that gave `item` uses that index on the new
+reference. If art is already selected or targeted, Reselect repeats the command using that current selection.
 
 `select.similar {by?}` is the Control bar's Select Similar Objects button and the Select Similar Options menu beside it
 ([help](https://help.adobe.com/archive/en_US/illustrator/cs5/illustrator_cs5_help.pdf#page=165)). It selects the
@@ -6776,6 +6841,57 @@ toolbar, Manage Toolbars' copy keeps them, and `toolbar.removeCommand` and `tool
 ```json
 {"name":"invoke_menu","arguments":{"command":"toolbar.addCommand","params":{"command":"object.group","toolbar":"Toolbar 1"}}}
 {"name":"invoke_menu","arguments":{"command":"toolbar.renameCommand","params":{"command":"object.group","toolbar":"Toolbar 1","label":"Grp"}}}
+```
+
+## Properties panel Quick Actions
+
+The Properties panel keeps its Quick Actions for each kind of selection: `multiple` (more than one object), `path`
+(a path or a compound path), `group`, `type`, `image` (an image or a placed document), `blend`, `symbol` and `other`.
+A kind the user has not changed shows the default Quick Actions. The More Quick Actions button (…) after them opens
+a menu. The menu lists the default Quick Actions the selection offers that were removed, then every Object menu item,
+and Type menu item for a selection that holds type, that acts on the selection and is on in the menu bar. Each
+command appears once. The Image Trace button of one image and the Embed and Unembed… buttons of several images
+stand before the Quick Actions.
+The Global Edit controls stand after the Quick Actions. These fixed controls can't be moved or removed, and
+`ui.quickActions.list` leaves them out of `actions`. More Quick Actions leaves out the Type menu's font lists and
+the commands of installed plug-ins. A click on a row runs it, and its Add to Quick Actions submenu adds a row's
+command to the Quick Actions. An added command from a submenu shows the innermost submenu's translated name before
+its own, as in “Slice: Make”. A Quick Actions button's context menu has Move Left, Move Right and Remove from Quick
+Actions. The More Quick Actions menu's Edit Quick Actions submenu has the same items for each button, including
+dimmed buttons. The Properties panel menu has Reset Quick Actions. These are VectorCraft's own. The
+`ui.quickActions.*` commands run in the app's window, and headless automation refuses them.
+
+- `ui.quickActions.add {command}` adds `command` at the end of the selection's Quick Actions. `command` is a default
+  Quick Action's command or any built menu bar item a toolbar made with New Toolbar can hold, also one More Quick Actions
+  leaves out, by the id `toolbar.addCommand` takes for it. A default Quick Action that this selection does not offer,
+  such as Make Clipping Mask with a raster image in front or Create Outlines with perspective text that has stored
+  frame paint, is an error. Adding `select.globalEdit` is an error because the Global Edit control already runs it.
+  This applies even when the control is hidden.
+- `ui.quickActions.remove {command}` takes a button out. A default Quick Action stays out until it is added
+  again or the kind is reset.
+- `ui.quickActions.move {command, by}` swaps a button with the previous (-1) or next (1) button shown for the
+  selection, skipping hidden entries in the saved order.
+- `ui.quickActions.reset {kind?}` shows the default Quick Actions again for `kind`
+  (omitted or null: the kind of the selection) and answers `{kind, reset}`. `reset` is true if it removed a saved
+  arrangement for that kind, even if the visible buttons stayed the same.
+- `ui.quickActions.list {}` answers
+  `{kind, changed, actions: [{command, label}], more: [{command, label, shown, addable}]}`: the buttons the panel shows
+  and the rows of the More Quick Actions menu. `actions[].label` is the button's label. `shown` is true for a command
+  the Quick Actions show already, and `addable` is true for a command Add to Quick Actions can add. For one selected
+  image, Object › Image Trace › Make counts as shown, since the Image Trace button before the Quick Actions runs it.
+  `addable` is false for every command while the kind holds 64 commands. The answer is the selection's also with the
+  Artboard tool, while the panel shows the artboard controls instead.
+
+`add`, `remove` and `move` answer `{kind, changed, actions}`. Errors leave the Quick Actions arrangement unchanged.
+All three require a selection and a known command. `add` refuses a command already shown or run by the Image Trace
+button, and a 65th command for one kind. `remove` and `move` require a shown button. `move` also requires `by` to
+be -1 or 1 and a shown neighbor in that direction. A default Quick Action shows only while the selection offers it,
+also after the user moved it. The changes are kept in the preferences, and a kind whose list is back to the default
+one is not kept.
+
+```json
+{"name":"invoke_menu","arguments":{"command":"ui.quickActions.add","params":{"command":"object.hide"}}}
+{"name":"invoke_menu","arguments":{"command":"ui.quickActions.move","params":{"command":"object.hide","by":-1}}}
 ```
 
 ## Help search
@@ -9972,7 +10088,8 @@ pixel and clear the stroke default. `clearStroke: true` requires `stroke: false`
 The Eyedropper tool's click on an image or a placed document (a linked PDF page among them) samples the color it shows
 at the pointer into the active fill or stroke through `paint.sampleColor {color}`: for a placed document, the color of
 its file's art there, an image on the page giving its own pixel, or the saved preview's pixel when only the preview can
-be read. Color sampling of solid path fills and strokes combines paint opacity with the artwork beneath,
+be read. The Eyedropper converts gray and RGB pixels with a usable embedded ICC profile to sRGB before averaging them.
+Color sampling of solid path fills and strokes combines paint opacity with the artwork beneath,
 for both native and placed art. CMYK samples combine ink amounts. In preview, translucent fills use their generated
 effect geometry. Linked files are read on a click, within the caller's read roots; hovering uses cached art or previews.
 Nested linked files use cached art when their full bytes are stored in the document or available from a cached source
@@ -10469,11 +10586,13 @@ one undo step. `object` (on by default) turns the symbol instances in the select
 or on its fills and strokes) and not in perspective, those in a placed document's art included, into their art as `symbol.breakLink` places it (the instances
 that art holds stay instances; a hidden or locked instance's art stays hidden or locked), outlines type, turns live shapes into paths, turns gradient meshes, those in blends, repeats and envelopes included,
 into groups of flat-colored pieces in their place in the stacking order (as `object.mesh.expand` does) and bakes effects.
+Blends become groups of their steps, and the blends inside those steps also become groups. Blends in the opacity mask
+art of an expanded object stay live. If these blends would exceed the shared generation limit, Expand returns an error and leaves the artwork as it was.
 A mesh's perspective plane, Text Wrap and any effect that could not be baked stay on its group. The pieces are cut and
 colored as in SVG export. If the mesh has no see-through points, and neither it nor a group it is in has Text Wrap,
 each piece extends under later pieces, except across a fold, to keep the background from showing at their shared edges. Area type that wrapped
 around the mesh's bounding box wraps around the group's pieces after expansion, as it does around any group. A mesh in a
-blend that stays live (the steps of a blend of blends) stays a mesh. Mesh expansion makes at most 4,000,000 objects, and
+blend that stays live stays a mesh. Mesh expansion makes at most 4,000,000 objects, and
 no more objects and anchor points than keep the document within the limits for opening a document (4,194,304
 objects and 33,554,432 anchor points, or 524,288 and 4,194,304 in the web build), counting its objects, the anchor
 points of its paths and the outlines area type wraps around. Past a limit, the whole Expand is an
@@ -14724,8 +14843,8 @@ detects a change, Paste inserts nothing and reports `Couldn't paste from the cli
 Where a change counter is available, Paste checks it before and after requesting the picture. If the counter moves
 only during the picture read and the text still matches, Paste accepts the picture because the source may have
 supplied it on demand. When Paste relies on text comparison, it checks the text again after the bitmap transfer.
-Different or missing text can reveal a new copy. Identical text can hide one. If the text check fails, Paste can
-report a read error instead of a clipboard change.
+Different, empty or missing text can reveal a new copy. Identical text can hide one. If the text transfer fails,
+Paste can report a read error instead of a clipboard change.
 On the web Copy publishes SVG text, and Paste takes SVG text and the pictures and files a paste carries (a screenshot pastes as an embedded image). A `.ai`
 or `.ait` file that holds a PDF, copied in a file manager or carried by a paste, is loaded with `clipboard.importPdf
 {editingData: true}`, and its objects go into the active layer.
@@ -16358,11 +16477,43 @@ flat image. The rest are VectorCraft's own rules:
   import's warnings. A file whose layers can't be read is embedded as its merged image with a warning.
 - `file.place.queue` and `file.place.info` take `layers` and `hiddenLayers` too.
 
+`layerComp` brings a PSD or PSB file's layers in as one of its layer comps, which the
+[PSD import options](https://helpx.adobe.com/illustrator/desktop/add-and-import-files/import-from-other-apps/photoshop-import-options.html)
+offer as Layer Comp. Give the comp's id (a whole number) or its name; the first comp with that name is taken. The
+comps are read from image resource 1065 as the
+[Photoshop File Formats Specification](https://www.adobe.com/devnet-apps/photoshop/fileformatashtml/) lists it,
+and each layer's settings for them from the `cmls` item of its `shmd` block, as the MIT-licensed
+[ag-psd](https://github.com/Agamnentzar/ag-psd) reads them. The rest are VectorCraft's own rules:
+
+- `document.open` takes `layerComp` with its layers (`layers`, default true); `file.place` takes it with
+  `layers: true`, and `file.place.info` takes it too. Without `layerComp`, the layers come in as the file stores
+  them.
+- A comp can record visibility, position and appearance for each layer. Visibility shows or hides the layer.
+  A layer's offset moves its pixels and mask from their stored positions. A group's offset moves only its mask.
+  Each child uses its own offset, if recorded. Appearance sets opacity, fill opacity, blend mode and knockout.
+  The importer counts knockouts it cannot apply in the warnings. Omitted settings keep their stored values.
+  A layer the comp hides is left out unless `hiddenLayers: true`.
+- A comp the file doesn't list is an error, and so are `layerComp` with `layers: false`, with a file that isn't a
+  PSD or PSB file or that an importer plug-in reads, and with `file.place.queue`, whose files each come in as they
+  store their layers. With a comp, a file without layers and layers that can't be read are an error instead of the
+  merged image, and so is placing a comp that shows no layer with art.
+- The importer reads only the visibility, position and appearance settings the selected comp records. If it
+  can't read those settings, the layer comes in as the file stores it, with a warning. This also happens when
+  no valid entry lists the comp and a list of comp IDs in the layer's settings can't be read, or when a move
+  would put a layer or mask edge outside VectorCraft's coordinate range after converting pixels to points
+  at the file's resolution. Layer effects a comp switches on aren't drawn, and the warnings count them with
+  the layer's own effects.
+- When a comp picks an internal layer comp for a placed layer, the importer keeps the layer's stored pixels
+  and counts the affected layer in the warnings.
+
 `document.psdInfo` reads a PSD or PSB file without opening it: its `format` (`psd` or `psb`), the canvas `width`
-and `height` in pixels, and the counts `layers` (group markers left out), `hiddenLayers`, `groups` and `slices`
-(the slices `importSlices` brings in). A file without layer records, or whose layer records can't be read, has
-`layers: 0`; a file without slices, or whose slices can't be read, has `slices: 0`. A file that is not a PSD or PSB
-file is an error.
+and `height` in pixels, the counts `layers` (group markers left out), `hiddenLayers`, `groups` and `slices`
+(the slices `importSlices` brings in), and `layerComps`, the comps it lists, each with its `id`, `name` and
+`comment`. A file without layer records, or whose layer records can't be read, has `layers: 0`; a file without
+slices, or whose slices can't be read, has `slices: 0`; a file without comps, or whose comps can't be read, has
+`layerComps: []`. When the comps can't be read, `layerCompsError` contains the error. This includes a comp
+resource with a missing or invalid list, a list item that isn't an object, or a comp without a numeric ID.
+A file that is not a PSD or PSB file is an error.
 
 `importSlices` brings a PSD or PSB file's slices in as user slices (Object › Slice), which Save for Web exports.
 The [PSD import options](https://helpx.adobe.com/illustrator/desktop/add-and-import-files/import-from-other-apps/photoshop-import-options.html)
@@ -16394,7 +16545,14 @@ show it. Several files placed together without Link load the place cursor withou
 on, each PSD or PSB file among them that would show the dialog shows it when it is clicked or dragged; with it off,
 each one comes in with the choices made last.
 
+For a file with layer comps, the dialog also shows Layer Comp, which lists Last Document State (the layers as the
+file stores them) and then the file's comps. The dialog displays the chosen comp's comments as read-only text.
+Layer Comp starts at Last Document State for each file and applies only to Convert Layers to Objects. A file with
+layer comps shows the dialog even with one layer. When the comps can't be read, the dialog shows a note and
+uses the stored layer settings for Convert Layers to Objects.
+
 ```json
+{"name":"run_command","arguments":{"command":"document.open","params":{"path":"/tmp/poster.psd","layerComp":"Summer"}}}
 {"name":"run_command","arguments":{"command":"file.place","params":{"path":"/tmp/poster.psd","layers":true,"hiddenLayers":true}}}
 {"name":"run_command","arguments":{"command":"document.psdInfo","params":{"path":"/tmp/poster.psd"}}}
 {"name":"run_command","arguments":{"command":"document.open","params":{"path":"/tmp/poster.psd","importSlices":false}}}
@@ -18628,10 +18786,11 @@ glyph it splits into matches. The search of the installed fonts reads their file
 stops when every such shape matches the fonts it has read. It leaves out files larger than 256 MiB, and the files and
 faces past 2 GiB read or 500,000 glyphs drawn in all. A file is read for the search and then released; a font whose
 glyphs match a shape, or complete the glyphs of a split compound path with the fonts found before it, is loaded from
-what the search read, without the family's other files. The fonts found are then matched with every selected shape,
-the shapes that matched already included, as the first 96 fonts are. A plain shape (one contour of up to
-four straight edges, such as a rectangle or a hyphen) does not start the search, and matches only a font the other
-shapes found. With `installed: false` the installed fonts are not read; `installed` true, omitted or null reads them,
+what the search read, without the family's other files. A font whose file now has another size or modification
+time than when the search read it is not loaded and is not found; the next search reads the file as it is now. The
+fonts found are then matched with every selected shape, the shapes that matched already included, as the first 96 fonts are. A plain
+shape (one contour of up to four straight edges, such as a rectangle or a hyphen) does not start the search, and
+matches only a font the other shapes found. With `installed: false` the installed fonts are not read; `installed` true, omitted or null reads them,
 and any other value is an error. The result's `installed` is `{read, skipped}`: the installed faces compared, and the
 faces the limits left out. These limits are VectorCraft's own.
 
@@ -20274,7 +20433,7 @@ images interpolate their transforms (type also its colours, stroke weight and si
 symbol switch halfway). New blends are knockout groups (`object.setProps {knockout}` changes it), drawn on the
 canvas as they export. `object.blend.expand` and `object.blend.release` keep the blend's name, transparency,
 opacity mask and appearance (Release on a group around the keys and spine when the blend has any), and
-`object.expand` with `object: true` expands the blends in the selection.
+`object.expand` with `object: true` expands the blends in the selection, including those inside generated steps. Blends in the opacity mask of an expanded object stay live.
 
 ## Objects on Path
 
@@ -20725,6 +20884,9 @@ lands where it was drawn.
   right with a space between them. Each line becomes a left-aligned paragraph whose leading is the distance from the
   baseline above, so the lines stay where they were. Character styles stay; the object takes the top-left piece's
   place and paint. Returns `{id, joined, lines}`.
+  Both point text commands skip pieces whose character contour would change when baking their scale. A partial
+  result includes `warning` and `skipped: [{id, reason}]`. If no pieces can be merged after a contour refusal, the
+  command returns the contour error.
 - `addon.cleanup.removeBreaks {kind, ids?}` removes the forced line breaks (`kind: "line"`) or paragraph returns
   (`"paragraph"`) in the characters selected with a Type tool, else in all the text of the selected type. After
   Select All in a frame of threaded text, it removes them from the text of every frame of the story, locked and hidden

@@ -38,6 +38,7 @@ use krilla::image::{BitsPerComponent, CustomImage, Image, ImageColorspace};
 use vectorcraft_color::cms::{IccProfile, Intent};
 use vectorcraft_doc::ImageBlob;
 use vectorcraft_doc::cmyk::{Inks, jpeg_components};
+pub(crate) use vectorcraft_doc::cmyk::{MAX_ICC, valid_icc};
 use vectorcraft_doc::resample::{Resample, premultiply, resized, unpremultiply};
 
 use crate::output::{CmykPixels, Pixels};
@@ -403,9 +404,6 @@ fn fitted(img: DynamicImage, (w, h): (u32, u32), gray: bool) -> DynamicImage {
     }
 }
 
-/// The most bytes an ICC profile carried by an image is written or read with (16 MiB).
-pub(crate) const MAX_ICC: usize = 16 << 20;
-
 /// The CMYK ICC profile image `blob` carries ([`ImageBlob::cmyk_icc_profile`]), when it is one a
 /// CMYK image can be tagged with ([`valid_icc`]). `None` for other images and other profiles.
 pub(crate) fn cmyk_icc(blob: &ImageBlob) -> Option<Vec<u8>> {
@@ -415,33 +413,6 @@ pub(crate) fn cmyk_icc(blob: &ImageBlob) -> Option<Vec<u8>> {
 /// Whether the image declares an ICC profile, even if its bytes cannot tag the CMYK samples.
 pub(crate) fn declares_icc(blob: &ImageBlob) -> bool {
     if blob.bytes.starts_with(&[0xff, 0xd8]) { jpeg_has_icc(&blob.bytes) } else { vectorcraft_doc::cmyk::tiff_has_icc_tag(&blob.bytes) }
-}
-
-/// Is `icc` a profile an image of colour space `space` (`GRAY`, `RGB ` or `CMYK`) can be tagged
-/// with: at most [`MAX_ICC`] bytes, the size its header declares, the `acsp` signature, an input,
-/// display, output or colour space profile of `space` colours, and a tag table whose tags lie
-/// within it?
-pub(crate) fn valid_icc(icc: &[u8], space: [u8; 4]) -> bool {
-    let be = |at: usize| icc.get(at..at + 4).and_then(|b| b.try_into().ok()).map(u32::from_be_bytes);
-    let fits = |at: u32, len: u32| u64::from(at) + u64::from(len) <= icc.len() as u64;
-    if icc.len() > MAX_ICC || be(0).and_then(|n| usize::try_from(n).ok()) != Some(icc.len()) {
-        return false;
-    }
-    let class = icc.get(12..16);
-    if icc.get(36..40) != Some(b"acsp".as_slice())
-        || icc.get(16..20) != Some(space.as_slice())
-        || ![b"scnr", b"mntr", b"prtr", b"spac"].iter().any(|c| class == Some(c.as_slice()))
-    {
-        return false;
-    }
-    let Some(count) = be(128) else { return false };
-    if !fits(132, count.saturating_mul(12)) {
-        return false;
-    }
-    (0..count as usize).all(|i| {
-        let at = 132 + i * 12;
-        matches!((be(at + 4), be(at + 8)), (Some(offset), Some(len)) if fits(offset, len))
-    })
 }
 
 /// [`from_rgba`] of pixels converted by `pixels` (when given).

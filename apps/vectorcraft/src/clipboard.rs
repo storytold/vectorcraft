@@ -4418,19 +4418,20 @@ mod wayland {
         mut read: impl FnMut(&str) -> Option<Vec<u8>>,
         string: bool,
     ) -> Result<Option<Flavour>, String> {
+        // None when the type is not offered or its transfer fails; Some(None) when the data is empty.
         let mut take = |mime: &'static str| match wire_type(mime, offered) {
-            Some(wire) => flavour(mime, read(wire)?),
+            Some(wire) => read(wire).map(|data| flavour(mime, data)),
             None if string && mime == TEXT => string_text(offered, &mut read),
             None => None,
         };
-        let Some(first) = mimes.iter().find_map(|&m| take(m)) else { return Ok(None) };
+        let Some(first) = mimes.iter().find_map(|&m| take(m).flatten()) else { return Ok(None) };
         if first.mime == TEXT && mimes.contains(&BITMAP) {
             let text = String::from_utf8_lossy(&first.data);
             if (text.trim().is_empty() || names_a_picture(&text))
-                && let Some(picture) = take(BITMAP)
+                && let Some(picture) = take(BITMAP).flatten()
             {
                 let now = take(TEXT).ok_or(super::TEXT_VERIFICATION_FAILED)?;
-                if now.data != first.data {
+                if now.is_none_or(|now| now.data != first.data) {
                     return Err(super::ClipboardReadError::OfferChanged.to_string());
                 }
                 return Ok(Some(picture));
@@ -4514,11 +4515,12 @@ mod wayland {
     }
 
     /// The text of an X11 owner's `STRING` offer: its bytes read as ISO Latin-1, as arboard reads
-    /// them, with line ends as `\n`. None when `offered` has no `STRING` or its data is empty.
-    fn string_text(offered: &[String], read: &mut impl FnMut(&str) -> Option<Vec<u8>>) -> Option<Flavour> {
+    /// them, with line ends as `\n`. None when `offered` has no `STRING` or its read fails, and
+    /// Some(None) when its data is empty.
+    fn string_text(offered: &[String], read: &mut impl FnMut(&str) -> Option<Vec<u8>>) -> Option<Option<Flavour>> {
         let wire = offered.iter().find(|o| o.as_str() == "STRING")?;
         let text: String = read(wire)?.into_iter().map(char::from).collect();
-        flavour(TEXT, text.into_bytes())
+        Some(flavour(TEXT, text.into_bytes()))
     }
 
     /// The time `idle` from now; None when that is past the clock's range (no limit).
@@ -5496,7 +5498,9 @@ mod wayland {
                     })
                 };
                 assert_eq!(paste(Some(first)).unwrap().expect("matching picture").mime, PNG);
-                assert_eq!(paste(Some(b"new text")).unwrap_err(), super::super::ClipboardReadError::OfferChanged.to_string());
+                for after in [&b"new text"[..], b""] {
+                    assert_eq!(paste(Some(after)).unwrap_err(), super::super::ClipboardReadError::OfferChanged.to_string());
+                }
                 assert_eq!(paste(None).unwrap_err(), "the clipboard's text could not be verified");
             }
         }
@@ -5857,10 +5861,10 @@ mod wayland {
         fn check_verification_after_local_copy(file_list: bool) {
             let text = b"https://example.com/art.png";
             let paste = |after| pasted_with_copy_during_bitmap(file_list, text, Ok(b"png".to_vec()), after);
-            assert_eq!(paste(Ok(b"new text".to_vec())).unwrap_err(), super::super::ClipboardReadError::OfferChanged.to_string());
-            for after in [Ok(vec![]), Err("the text transfer failed".to_string())] {
-                assert_eq!(paste(after).unwrap_err(), "the clipboard's text could not be verified");
+            for after in [b"new text".to_vec(), vec![]] {
+                assert_eq!(paste(Ok(after)).unwrap_err(), super::super::ClipboardReadError::OfferChanged.to_string());
             }
+            assert_eq!(paste(Err("the text transfer failed".to_string())).unwrap_err(), "the clipboard's text could not be verified");
             assert_eq!(paste(Ok(text.to_vec())).unwrap().unwrap().mime, PNG);
             let failed = pasted_with_copy_during_bitmap(file_list, b"", Err("the bitmap transfer failed".to_string()), Ok(vec![]));
             assert!(matches!(failed, Ok(None)));

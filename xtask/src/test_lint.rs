@@ -10498,6 +10498,13 @@ fn wall_clock_hits(file: &File) -> Vec<Hit> {
             .iter()
             .any(|cfg| covers(cfg, at) && !covers(cfg, use_at) && cfg_expr_value(&cfg.pred, &|atom| (atom == "test").then_some(true)) != Some(true))
     };
+    // Whether a cfg gate that is off in every test build (`#[cfg(not(test))]`) covers `at`.
+    let off_in_tests = |at: usize| {
+        file.cfgs
+            .iter()
+            .chain(&statement_cfgs)
+            .any(|cfg| cfg.span.0 <= at && at <= cfg.span.1 && cfg_expr_value(&cfg.pred, &|atom| (atom == "test").then_some(true)) == Some(false))
+    };
     let own_elapsed: Vec<OwnElapsed> = functions
         .iter()
         .copied()
@@ -10530,7 +10537,7 @@ fn wall_clock_hits(file: &File) -> Vec<Hit> {
     let patterns: Vec<_> = words(m, b"let", 0, m.len()).into_iter().map(|at| (at + 3, let_pattern_end(m, at + 3))).collect();
     assertions
         .iter()
-        .filter(|a| m[a.at] != b' ' && in_regions(&file.regions, a.at))
+        .filter(|a| m[a.at] != b' ' && in_regions(&file.regions, a.at) && !off_in_tests(a.at))
         .filter_map(|a| {
             let checked_args = &a.args[..guard_arg_count(&a.name).max(1).min(a.args.len())];
             let &(last_from, last_to) = checked_args.last()?;
@@ -10582,6 +10589,18 @@ fn wall_clock_hits(file: &File) -> Vec<Hit> {
                         == Some(decl - open)
                 })
             };
+            // Whether the `let` at `at` is bound wherever the code at `use_at` runs in a test build:
+            // every local cfg gate that may be off in a test build and covers the `let` also covers
+            // `use_at`, and none is off in every test build.
+            let binding_active_at = |at: usize, use_at: usize| {
+                !statement_cfgs.iter().any(|cfg| {
+                    let in_tests = cfg_expr_value(&cfg.pred, &|atom| (atom == "test").then_some(true));
+                    body.is_some_and(|&(open, _)| open < cfg.at)
+                        && cfg.span.0 <= at
+                        && at <= cfg.span.1
+                        && (in_tests == Some(false) || (in_tests != Some(true) && !(cfg.span.0 <= use_at && use_at <= cfg.span.1)))
+                })
+            };
             let module = modules.at(a.at);
             // An `.elapsed()` whose receiver cannot be resolved reads the clock unless the module uses Tokio's `Instant`.
             let module_elapsed =
@@ -10589,8 +10608,9 @@ fn wall_clock_hits(file: &File) -> Vec<Hit> {
             let scope = ElapsedScope {
                 body: body.copied(),
                 params: body.and_then(|&(open, _)| params.iter().find(|&&(o, _)| o == open)).and_then(|&(_, p)| p),
-                active: &binding_active,
+                active: &binding_active_at,
                 gated: &gated,
+                off_in_tests: &off_in_tests,
                 tokio_path: &tokio_path,
                 imports: &time_modules,
                 modules: &modules,
@@ -10598,7 +10618,7 @@ fn wall_clock_hits(file: &File) -> Vec<Hit> {
             };
             let elapsed = |at| match elapsed_receiver(operands, at, &scope) {
                 Receiver::Clock(sources) => Some(sources),
-                Receiver::NotClock => None,
+                Receiver::Tokio(_) | Receiver::NotClock => None,
                 Receiver::Unknown => module_elapsed.then(Vec::new),
             };
             let reads = |f, t| clock_read_spans(operands, f, t, &elapsed, &tokio_path, &time_modules, &modules);
@@ -10773,11 +10793,13 @@ struct ElapsedScope<'a> {
     body: Option<(usize, usize)>,
     /// That function's parameter list, from its `(` to its `)`.
     params: Option<(usize, usize)>,
-    /// Whether a `let` at an offset is active in this build.
-    active: &'a dyn Fn(usize) -> bool,
+    /// Whether a `let` at an offset is bound in every build that has the second offset.
+    active: &'a dyn Fn(usize, usize) -> bool,
     /// Whether an offset is under a cfg gate that may be off in a test build and that does not
     /// also cover the second offset.
     gated: &'a dyn Fn(usize, usize) -> bool,
+    /// Whether an offset is under a cfg gate that is off in every test build.
+    off_in_tests: &'a dyn Fn(usize) -> bool,
     tokio_path: &'a dyn Fn(usize) -> bool,
     imports: &'a [TimeImport],
     modules: &'a ModuleIndex,
@@ -10809,39 +10831,83 @@ impl ElapsedScope<'_> {
 enum Receiver {
     /// It holds a standard clock reading; the spans are the `let` or parameter that says so.
     Clock(Vec<(usize, usize)>),
-    /// It holds Tokio's clock or a value of a type with its own `elapsed`.
+    /// It holds Tokio's clock; the spans are the `let` or parameter and the import that say so.
+    Tokio(Vec<(usize, usize)>),
+    /// It holds a value of a type with its own `elapsed`.
     NotClock,
     /// It cannot be resolved.
     Unknown,
+}
+
+impl Receiver {
+    /// The receiver with `span` added to the declarations that decide it.
+    fn with(self, span: (usize, usize)) -> Self {
+        match self {
+            Receiver::Clock(mut sources) => {
+                sources.push(span);
+                Receiver::Clock(sources)
+            }
+            Receiver::Tokio(mut sources) => {
+                sources.push(span);
+                Receiver::Tokio(sources)
+            }
+            other => other,
+        }
+    }
+}
+
+/// The sources of an import that decides a receiver, if any.
+fn import_sources(import: Option<&TimeImport>) -> Vec<(usize, usize)> {
+    import.into_iter().flat_map(|i| i.sources.iter().copied()).collect()
 }
 
 /// Whether the `.elapsed()` call at `at` reads the clock, decided by the local or parameter it is
 /// called on: its type annotation, or the value its `let` binds.
 fn elapsed_receiver(m: &[u8], at: usize, scope: &ElapsedScope<'_>) -> Receiver {
     let Some(receiver) = m[..at].trim_ascii_end().strip_suffix(b".").map(<[u8]>::trim_ascii_end) else { return Receiver::Unknown };
-    let n = receiver.iter().rev().take_while(|&&c| is_ident(c)).count();
-    let (before, name) = receiver.split_at(receiver.len() - n);
-    let before = before.trim_ascii_end();
-    if n == 0 || name[0].is_ascii_digit() || name == b"self" || before.ends_with(b".") || before.ends_with(b"::") {
-        return Receiver::Unknown;
+    match receiver_name(receiver, receiver.len()) {
+        Some(name) => local_receiver(m, name, at, scope, 0),
+        None => Receiver::Unknown,
     }
-    let Some((open, close)) = scope.body.filter(|&(open, close)| open < at && at < close) else { return Receiver::Unknown };
+}
+
+/// The plain local name that ends at `end` in `m`: not a field or path segment, nor the end of a
+/// name with non-ASCII characters, which the ASCII scan would cut short.
+fn receiver_name(m: &[u8], end: usize) -> Option<&[u8]> {
+    let n = m[..end].iter().rev().take_while(|&&c| is_ident(c)).count();
+    let (before, name) = m[..end].split_at(end - n);
+    let joined = before.last().is_some_and(|c| !c.is_ascii());
+    let before = before.trim_ascii_end();
+    let field = before.ends_with(b".") || before.ends_with(b"::");
+    (n > 0 && !name[0].is_ascii_digit() && name != b"self" && !joined && !field).then_some(name)
+}
+
+/// How many locals bound from one another (`let b = a;`) a receiver is followed through.
+const MAX_LOCAL_HOPS: usize = 16;
+
+/// Whether the local or parameter `name`, read at `at`, holds a clock reading. `hops` counts the
+/// locals already followed to reach it.
+fn local_receiver(m: &[u8], name: &[u8], at: usize, scope: &ElapsedScope<'_>, hops: usize) -> Receiver {
+    let Some((open, close)) = scope.body.filter(|&(open, close)| open < at && at < close && hops <= MAX_LOCAL_HOPS) else {
+        return Receiver::Unknown;
+    };
     let body = &m[open..=close];
-    let decl = let_binding_for(body, name, at - open, &|x| (scope.active)(x + open));
+    let decl = let_binding_for(body, name, at - open, &|x| (scope.active)(x + open, at));
     // A later `let` under a cfg gate may bind the receiver instead in some builds.
     if let_binding_for(body, name, at - open, &|_| true) != decl {
         return Receiver::Unknown;
     }
     let inner = inner_binding(body, &String::from_utf8_lossy(name), at - open);
     match (decl, inner) {
-        (Some(decl), inner) if inner.is_none_or(|inner| inner < decl) => let_receiver(m, open + decl, scope),
+        (Some(decl), inner) if inner.is_none_or(|inner| inner < decl) => let_receiver(m, open + decl, scope, hops),
         (None, None) => param_receiver(m, name, scope),
         _ => Receiver::Unknown,
     }
 }
 
-/// Whether the plain local that the `let` at `at` binds holds a clock reading.
-fn let_receiver(m: &[u8], at: usize, scope: &ElapsedScope<'_>) -> Receiver {
+/// Whether the plain local that the `let` at `at` binds holds a clock reading. `hops` counts the
+/// locals already followed to reach it.
+fn let_receiver(m: &[u8], at: usize, scope: &ElapsedScope<'_>, hops: usize) -> Receiver {
     let start = at + 3;
     let end = let_pattern_end(m, start);
     let annotation = annotation_start(m, start, end);
@@ -10853,12 +10919,8 @@ fn let_receiver(m: &[u8], at: usize, scope: &ElapsedScope<'_>) -> Receiver {
     let statement = (at, statement_end(m, at));
     if annotation < end {
         match type_receiver(m, annotation + 1, end, scope) {
-            Receiver::Clock(mut sources) => {
-                sources.push(statement);
-                return Receiver::Clock(sources);
-            }
-            Receiver::NotClock => return Receiver::NotClock,
             Receiver::Unknown => {}
+            receiver => return receiver.with(statement),
         }
     }
     if m.get(end) != Some(&b'=') {
@@ -10877,26 +10939,40 @@ fn let_receiver(m: &[u8], at: usize, scope: &ElapsedScope<'_>) -> Receiver {
         .and_then(|&(call, _, _)| Some(m[..call].trim_ascii_end().strip_suffix(b"::")?.trim_ascii_end().len()));
     let keeps_type =
         |calls: &[(usize, String, bool)]| calls.iter().all(|(_, name, method)| *method && INSTANT_KEEPING_CALLS.contains(&name.as_str()));
+    // A local followed only by method calls (`let b = a;`, `a.clone()`, `tokio_start.into_std()`)
+    // holds what the local holds, or a standard reading converted from Tokio's. A type annotation
+    // that is not a clock's may coerce the value (`let c: &dyn Clock = a;`), so it is not followed.
+    let name_end = start + m[start..to].iter().take_while(|&&c| is_ident(c)).count();
+    if annotation >= end
+        && let Some(name) = receiver_name(m, name_end)
+        && method_chain(m, name_end, to, &calls)
+    {
+        let (convert, kept) = match calls.split_last() {
+            Some(((_, last, _), kept)) if last == "into_std" => (true, kept),
+            _ => (false, calls.as_slice()),
+        };
+        let receiver = if keeps_type(kept) { local_receiver(m, name, start, scope, hops + 1) } else { Receiver::Unknown };
+        match (convert, receiver) {
+            (true, Receiver::Tokio(sources)) => return Receiver::Clock(sources).with(statement),
+            (false, receiver @ (Receiver::Clock(_) | Receiver::Tokio(_))) => return receiver.with(statement),
+            (false, Receiver::NotClock) if calls.is_empty() => return Receiver::NotClock,
+            _ => {}
+        }
+    }
     // Tokio's `Instant::into_std` ends the chain with a standard clock reading.
     if let [_, between @ .., (_, last, true)] = calls.as_slice()
         && *last == "into_std"
         && keeps_type(between)
-        && let Some(Ok(PathClock::Tokio(import))) = head.map(|end| resolved_path_clock(m, start, end, scope))
+        && let Some(Ok((PathClock::Tokio(_), sources))) = head.map(|end| resolved_path_clock(m, start, end, scope))
     {
-        let mut sources = vec![statement];
-        sources.extend(import.into_iter().flat_map(|i| i.sources.iter().copied()));
-        return Receiver::Clock(sources);
+        return Receiver::Clock(sources).with(statement);
     }
     // The head followed only by calls that keep the type. A `now` of a type with its own `elapsed`
     // may return another type, so only a clock type decides.
     let head = head.filter(|_| keeps_type(calls.get(1..).unwrap_or_default())).map(|end| resolved_path_clock(m, start, end, scope));
     match head {
-        Some(Ok(PathClock::Std(import))) => {
-            let mut sources = vec![statement];
-            sources.extend(import.into_iter().flat_map(|i| i.sources.iter().copied()));
-            Receiver::Clock(sources)
-        }
-        Some(Ok(PathClock::Tokio(_))) => Receiver::NotClock,
+        Some(Ok((PathClock::Std(_), sources))) => Receiver::Clock(sources).with(statement),
+        Some(Ok((PathClock::Tokio(_), sources))) => Receiver::Tokio(sources).with(statement),
         _ if constructed_type(&m[from..to]).is_some_and(|ty| scope.own_elapsed_at(ty, start).is_some()) => Receiver::NotClock,
         _ => Receiver::Unknown,
     }
@@ -10904,6 +10980,21 @@ fn let_receiver(m: &[u8], at: usize, scope: &ElapsedScope<'_>) -> Receiver {
 
 /// Methods of an `Instant` that give an `Instant` again, or unwrap one.
 const INSTANT_KEEPING_CALLS: &[&str] = &["checked_add", "checked_sub", "clone", "unwrap", "expect"];
+
+/// Whether `m[from..to]` is nothing but the method calls `calls` chained one after another
+/// (`.clone().into_std()`), or nothing at all.
+fn method_chain(m: &[u8], from: usize, to: usize, calls: &[(usize, String, bool)]) -> bool {
+    let mut at = from;
+    for (call, name, method) in calls {
+        if !method || *call < at || m[at..*call].trim_ascii() != b"." {
+            return false;
+        }
+        let open = skip_ws(m, call + name.len());
+        let Some(close) = (m.get(open) == Some(&b'(')).then(|| matching(m, open)).flatten().filter(|&close| close < to) else { return false };
+        at = close + 1;
+    }
+    m[at..to.max(at)].trim_ascii().is_empty()
+}
 
 /// Whether the parameter `name` of the function the assertion is in holds a clock reading.
 fn param_receiver(m: &[u8], name: &[u8], scope: &ElapsedScope<'_>) -> Receiver {
@@ -10914,23 +11005,25 @@ fn param_receiver(m: &[u8], name: &[u8], scope: &ElapsedScope<'_>) -> Receiver {
         let pattern =
             pattern.strip_prefix(b"mut").filter(|rest| rest.first().is_some_and(u8::is_ascii_whitespace)).map_or(pattern, <[u8]>::trim_ascii);
         if pattern == name {
-            return match type_receiver(m, colon + 1, to, scope) {
-                Receiver::Clock(mut sources) => {
-                    sources.push((from, to));
-                    Receiver::Clock(sources)
-                }
-                other => other,
-            };
+            // The parameter's own text, from its first to its last non-blank byte: the span starts
+            // after the previous parameter's comma, on that parameter's line.
+            let first = skip_ws(m, from);
+            let last = first + m[first..to].trim_ascii_end().len().saturating_sub(1);
+            return type_receiver(m, colon + 1, to, scope).with((first, last));
         }
     }
     Receiver::Unknown
 }
 
-/// Whether the type written in `m[from..to]` (a path, optionally behind `&` or `&mut`) is a clock's.
+/// Whether the type written in `m[from..to]` (a path, optionally behind `&`, `&'a`, `&mut` or
+/// `&'a mut`) is a clock's.
 fn type_receiver(m: &[u8], from: usize, to: usize, scope: &ElapsedScope<'_>) -> Receiver {
     let mut start = skip_ws(m, from);
     if m.get(start) == Some(&b'&') {
         start = skip_ws(m, start + 1);
+        if m.get(start) == Some(&b'\'') {
+            start = skip_ws(m, start + 1 + m[start + 1..].iter().take_while(|&&c| is_ident(c)).count());
+        }
         if m[start..].starts_with(b"mut") && !m.get(start + 3).copied().is_some_and(is_ident) {
             start = skip_ws(m, start + 3);
         }
@@ -10945,16 +11038,17 @@ fn type_receiver(m: &[u8], from: usize, to: usize, scope: &ElapsedScope<'_>) -> 
 /// path, a bare `Instant` that no import names included (it may be an alias), is not resolved.
 fn typed_clock(m: &[u8], start: usize, end: usize, scope: &ElapsedScope<'_>) -> Receiver {
     match resolved_path_clock(m, start, end, scope) {
-        Ok(PathClock::Std(import)) => Receiver::Clock(import.into_iter().flat_map(|i| i.sources.iter().copied()).collect()),
-        Ok(PathClock::Tokio(_)) => Receiver::NotClock,
+        Ok((PathClock::Std(_), sources)) => Receiver::Clock(sources),
+        Ok((PathClock::Tokio(_), sources)) => Receiver::Tokio(sources),
         Err(receiver) => receiver,
     }
 }
 
-/// The clock that the type path in `m[start..end]` names for certain, or the [`Receiver`] that
-/// a nearer declaration decides: a type with its own `elapsed`, or a type, alias or cfg-gated
-/// import that may name another type.
-fn resolved_path_clock<'a>(m: &[u8], start: usize, end: usize, scope: &ElapsedScope<'a>) -> Result<PathClock<'a>, Receiver> {
+/// The clock that the type path in `m[start..end]` names for certain, with the spans that decide
+/// it, or the [`Receiver`] that a nearer declaration decides: a type with its own `elapsed`, or a
+/// type, alias or cfg-gated import that may name another type. The spans are the import's and
+/// those of same-named declarations in scope that no test build has, whose gates decide too.
+fn resolved_path_clock<'a>(m: &[u8], start: usize, end: usize, scope: &ElapsedScope<'a>) -> Result<(PathClock<'a>, Vec<(usize, usize)>), Receiver> {
     if start >= end || !m[start..end].iter().all(|&c| is_ident(c) || c == b':' || c.is_ascii_whitespace()) {
         return Err(Receiver::Unknown);
     }
@@ -10962,33 +11056,32 @@ fn resolved_path_clock<'a>(m: &[u8], start: usize, end: usize, scope: &ElapsedSc
     let path = path.trim_start_matches("::");
     let last = path.rsplit("::").next().unwrap_or(path).as_bytes();
     let clock = path_clock(m, end, start, scope.tokio_path, scope.imports, scope.modules);
+    let mut sources = import_sources(match &clock {
+        Some(PathClock::Std(import) | PathClock::Tokio(import)) => *import,
+        None => None,
+    });
     if !path.contains("::") {
         let import_open = match &clock {
             Some(PathClock::Std(Some(i)) | PathClock::Tokio(Some(i))) => Some(i.open),
             _ => None,
         };
-        let own = scope.own_elapsed_at(last, start);
-        // A type declared in an enclosing block is nearer than an alias or an import outside it.
-        if let Some(Some(block)) = own
-            && import_open.is_none_or(|open| open <= block)
-        {
-            return Err(Receiver::NotClock);
-        }
-        // An import inside a function body is nearer than the module's own declarations.
+        // The nearest declaration of the name that is in scope at the receiver decides: the one
+        // whose block opens last. In one block a type with its own `elapsed` comes first,
+        // then an alias, another type the block declares, and an import last.
         let module = scope.modules.at(start);
-        let nearer_import = import_open.is_some_and(|open| open != module.unwrap_or(0));
-        let in_module = |at| scope.modules.at(at) == module;
-        if !nearer_import {
-            if declares_alias(m, last, &in_module) {
-                return Err(Receiver::Unknown);
-            }
-            if own.is_some() {
-                return Err(Receiver::NotClock);
-            }
-            // A type the module declares may shadow an imported clock type.
-            if declares_type(m, last, &in_module) {
-                return Err(Receiver::Unknown);
-            }
+        let own = scope.own_elapsed_at(last, start).map(|block| block.unwrap_or(module.unwrap_or(0)));
+        let alias = declared_block(m, &[b"type"], last, start, scope, import_open, &mut sources);
+        let declared = declared_block(m, &[b"struct", b"enum"], last, start, scope, import_open, &mut sources);
+        let nearest = [(own, 3), (alias, 2), (declared, 1), (import_open, 0)]
+            .into_iter()
+            .filter_map(|(block, rank)| Some((block?, rank)))
+            .max()
+            .map(|(_, rank)| rank);
+        match nearest {
+            // An alias or a type of the same name may name another type.
+            Some(2 | 1) => return Err(Receiver::Unknown),
+            Some(3) => return Err(Receiver::NotClock),
+            _ => {}
         }
     }
     // An import under a cfg gate that does not also cover the receiver may be missing from a build.
@@ -11002,7 +11095,7 @@ fn resolved_path_clock<'a>(m: &[u8], start: usize, end: usize, scope: &ElapsedSc
         // no `use` of its own) or an alias may not be the standard one.
         Some(PathClock::Std(None)) if !matches!(path, "std::time::Instant" | "std::time::SystemTime") => Err(Receiver::Unknown),
         Some(PathClock::Std(Some(import))) if import.sources.is_empty() => Err(Receiver::Unknown),
-        Some(clock) => Ok(clock),
+        Some(clock) => Ok((clock, sources)),
         None => Err(Receiver::Unknown),
     }
 }
@@ -11020,15 +11113,21 @@ fn constructed_type(init: &[u8]) -> Option<&[u8]> {
     (whole && name.first().is_some_and(u8::is_ascii_uppercase)).then_some(name)
 }
 
+/// The header of a block (`impl Fake`, `fn t()`) without its outer attributes such as
+/// `#[cfg(test)]`, which come before it.
+fn block_header(mut header: &[u8]) -> Option<&[u8]> {
+    header = header.trim_ascii();
+    while header.starts_with(b"#[") {
+        header = header[matching(header, 1)? + 1..].trim_ascii_start();
+    }
+    Some(header)
+}
+
 /// The type named by the inherent `impl` block whose body holds the item at `at`: `Fake` for
 /// `impl Fake` or `impl<T> Fake<T>`.
 fn impl_self_type(m: &[u8], at: usize) -> Option<&[u8]> {
     let (open, start) = enclosing_block(m, at)?;
-    let mut header = m[start..open].trim_ascii();
-    // Outer attributes such as `#[cfg(test)]` come before `impl`.
-    while header.starts_with(b"#[") {
-        header = header[matching(header, 1)? + 1..].trim_ascii_start();
-    }
+    let header = block_header(&m[start..open])?;
     let mut rest = header.strip_prefix(b"impl").filter(|rest| !rest.first().copied().is_some_and(is_ident))?.trim_ascii_start();
     if rest.first() == Some(&b'<') {
         let mut depth = 0usize;
@@ -11052,24 +11151,92 @@ fn impl_self_type(m: &[u8], at: usize) -> Option<&[u8]> {
     (!name.is_empty() && !rest[len..].trim_ascii_start().starts_with(b"::")).then_some(name)
 }
 
-/// Whether the file declares a type alias named `name` at an offset `in_module` accepts.
-fn declares_alias(m: &[u8], name: &[u8], in_module: &dyn Fn(usize) -> bool) -> bool {
-    declares(m, &[b"type"], name, in_module)
+/// Whether the block with this header is an `impl` or `trait` body, whose items are associated
+/// items: a bare name does not refer to them (`Clock` is not `Self::Clock`).
+fn associated_item_block(header: &[u8]) -> bool {
+    let Some(mut header) = block_header(header) else { return false };
+    loop {
+        let end = header.iter().position(|&c| c.is_ascii() && !is_ident(c)).unwrap_or(header.len());
+        let (keyword, rest) = header.split_at(end);
+        header = rest.trim_ascii_start();
+        match keyword {
+            b"impl" | b"trait" => return true,
+            b"pub" if header.starts_with(b"(") => {
+                let Some(close) = matching(header, 0) else { return false };
+                header = header[close + 1..].trim_ascii_start();
+            }
+            b"pub" | b"unsafe" | b"auto" | b"default" | b"const" => {}
+            _ => return false,
+        }
+    }
 }
 
-/// Whether the file declares a `struct` or `enum` named `name` at an offset `in_module` accepts.
-fn declares_type(m: &[u8], name: &[u8], in_module: &dyn Fn(usize) -> bool) -> bool {
-    declares(m, &[b"struct", b"enum"], name, in_module)
+/// The end of the `type`, `struct` or `enum` declaration after `keyword` whose name ends at `from`:
+/// the `;` of an alias or a unit or tuple struct, or the `}` that closes a braced body.
+fn type_declaration_end(m: &[u8], from: usize, keyword: &[u8]) -> usize {
+    if keyword == b"type" {
+        return statement_end(m, from);
+    }
+    let mut at = from;
+    let mut depth = 0usize;
+    while at < m.len() {
+        match m[at] {
+            b';' => return at,
+            b'{' if depth == 0 => return matching(m, at).unwrap_or(m.len()),
+            b'(' | b'[' | b'{' => {
+                let Some(close) = matching(m, at) else { return m.len() };
+                at = close;
+            }
+            b'<' => depth += 1,
+            b'>' if m.get(at.wrapping_sub(1)) != Some(&b'-') => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        at += 1;
+    }
+    m.len()
 }
 
-/// Whether one of `keywords` followed by `name` appears at an offset `in_module` accepts.
-fn declares(m: &[u8], keywords: &[&[u8]], name: &[u8], in_module: &dyn Fn(usize) -> bool) -> bool {
-    keywords.iter().any(|keyword| {
-        words(m, keyword, 0, m.len()).into_iter().any(|at| {
-            let start = skip_ws(m, at + keyword.len());
-            in_module(at) && m[start..].starts_with(name) && !m.get(start + name.len()).copied().is_some_and(is_ident)
-        })
-    })
+/// The opening brace of the nearest block that declares `name` after one of `keywords` and that
+/// holds `at`, in the module of `at`: 0 for a declaration at the top of the file. A declaration in
+/// a sibling block, such as another function's body, is out of scope at `at`. If a cfg gate excludes
+/// a declaration from every test build, its statement goes to `skipped` only if it could shadow
+/// the selected import at `import_open` or if there is no selected import.
+fn declared_block(
+    m: &[u8],
+    keywords: &[&[u8]],
+    name: &[u8],
+    at: usize,
+    scope: &ElapsedScope<'_>,
+    import_open: Option<usize>,
+    skipped: &mut Vec<(usize, usize)>,
+) -> Option<usize> {
+    let module = scope.modules.at(at);
+    let mut nearest = None;
+    for keyword in keywords {
+        for d in words(m, keyword, 0, m.len()) {
+            let start = skip_ws(m, d + keyword.len());
+            // The whole name: a non-ASCII byte after it continues the identifier.
+            let named = m[start..].starts_with(name) && !m.get(start + name.len()).is_some_and(|&c| is_ident(c) || !c.is_ascii());
+            if !named || scope.modules.at(d) != module {
+                continue;
+            }
+            let block = match enclosing_block(m, d) {
+                None => Some(0),
+                Some((open, start)) => {
+                    (matching(m, open).is_some_and(|close| open < at && at < close) && !associated_item_block(&m[start..open])).then_some(open)
+                }
+            };
+            let Some(block) = block else { continue };
+            if (scope.off_in_tests)(d) {
+                if import_open.is_none_or(|open| open <= block) {
+                    skipped.push((d, type_declaration_end(m, start + name.len(), keyword)));
+                }
+            } else {
+                nearest = nearest.max(Some(block));
+            }
+        }
+    }
+    nearest
 }
 
 /// The parameter list of the function whose `fn` is at `at` and whose body opens at `open`.
@@ -18933,6 +19100,117 @@ mod tests {
         // A local type with its own `elapsed` does not hide a clock reading.
         let control = "struct Fake;\nimpl Fake { fn elapsed(&self) -> Duration { Duration::ZERO } }\n#[test]\nfn t() {\n    let start = Instant::now();\n    assert!(start.elapsed() < LIMIT);\n}\n";
         assert_eq!(wall_clock_lines("crates/x/src/tests.rs", control), [6]);
+    }
+
+    #[test]
+    fn elapsed_receiver_under_the_cfg_gate_of_its_assertion_is_resolved() {
+        let shared = "use tokio::time::Instant;\n#[tokio::test]\nasync fn t() {\n    #[cfg(unix)]\n    {\n        let start: std::time::Instant = make();\n        assert!(start.elapsed() < LIMIT);\n    }\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", shared), [7]);
+        // A gate that covers only the binding may change which binding reaches the call.
+        let binding_only = "use tokio::time::Instant;\n#[tokio::test]\nasync fn t() {\n    let start = Instant::now();\n    #[cfg(unix)]\n    let start: std::time::Instant = make();\n    assert!(start.elapsed() < LIMIT);\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", binding_only), Vec::<usize>::new());
+        // No test build has a binding under a gate that is off in tests, even with its assertion.
+        let off_in_tests = "use tokio::time::Instant;\n#[tokio::test]\nasync fn t() {\n    #[cfg(not(test))]\n    {\n        let start: std::time::Instant = make();\n        assert!(start.elapsed() < LIMIT);\n    }\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", off_in_tests), Vec::<usize>::new());
+        let assertion_off_in_tests = "use tokio::time::Instant;\n#[tokio::test]\nasync fn t() {\n    #[cfg(unix)]\n    {\n        let start: std::time::Instant = make();\n        #[cfg(not(test))]\n        assert!(start.elapsed() < LIMIT);\n    }\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", assertion_off_in_tests), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn elapsed_receiver_is_not_resolved_from_the_ascii_end_of_its_name() {
+        let src = "struct Fake;\nimpl Fake { fn elapsed(&self) -> Duration { Duration::ZERO } }\n#[test]\nfn t() {\n    let start = Fake;\n    let \u{e9}start: std::time::Instant = make();\n    assert!(\u{e9}start.elapsed() < LIMIT);\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", src), [7]);
+    }
+
+    #[test]
+    fn elapsed_receiver_follows_the_local_it_is_bound_from() {
+        let split = "use tokio::time::Instant;\n#[tokio::test]\nasync fn t() {\n    let tokio_start = Instant::now();\n    let start = tokio_start.into_std();\n    assert!(start.elapsed() < LIMIT);\n}\n";
+        let found: Vec<Hit> = lint_file("crates/x/src/tests.rs", split, &ctx()).into_iter().filter(|h| h.rule == Rule::WallClock).collect();
+        assert_eq!(found.iter().map(|h| h.line).collect::<Vec<_>>(), [6]);
+        assert!(found[0].gates.contains(&4), "{:?}", found[0].gates);
+        let copied = "use tokio::time::Instant;\n#[tokio::test]\nasync fn t() {\n    let first: std::time::Instant = make();\n    let start = first;\n    assert!(start.elapsed() < LIMIT);\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", copied), [6]);
+        // `into_std` of a local that is not known to hold Tokio's clock stays unresolved.
+        let unknown = "use tokio::time::Instant;\n#[tokio::test]\nasync fn t() {\n    let fixture = make();\n    let start = fixture.into_std();\n    assert!(start.elapsed() < LIMIT);\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", unknown), Vec::<usize>::new());
+        // An annotation may coerce the local to a type with another `elapsed`.
+        let coerced = "use tokio::time::Instant;\n#[tokio::test]\nasync fn t() {\n    let source: &std::time::Instant = make();\n    let fixture: &dyn FixtureClock = source;\n    assert!(fixture.elapsed() < LIMIT);\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", coerced), Vec::<usize>::new());
+        // A chain of locals is followed for a bounded number of links.
+        let chain = |links: usize| {
+            let lets: String = (1..=links).map(|i| format!("    let s{i} = s{};\n", i - 1)).collect();
+            format!(
+                "use tokio::time::Instant;\n#[tokio::test]\nasync fn t() {{\n    let s0: std::time::Instant = make();\n{lets}    assert!(s{links}.elapsed() < LIMIT);\n}}\n"
+            )
+        };
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", &chain(3)), [8]);
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", &chain(MAX_LOCAL_HOPS + 1)), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn elapsed_parameter_gate_leaves_out_the_previous_parameter() {
+        let src = "#[cfg(test)]\nmod tests {\n    use tokio::time::Instant;\n    fn wait(\n        unrelated: bool,\n        start: std::time::Instant,\n    ) {\n        assert!(start.elapsed() < LIMIT);\n    }\n}\n";
+        let found: Vec<Hit> = lint_file("crates/x/src/lib.rs", src, &ctx()).into_iter().filter(|h| h.rule == Rule::WallClock).collect();
+        assert_eq!(found.iter().map(|h| h.line).collect::<Vec<_>>(), [8]);
+        assert!(found[0].gates.contains(&6) && !found[0].gates.contains(&5), "{:?}", found[0].gates);
+    }
+
+    #[test]
+    fn elapsed_receiver_of_a_borrow_with_a_lifetime_is_resolved() {
+        let param = "#[cfg(test)]\nmod tests {\n    use tokio::time::Instant;\n    fn wait<'a>(start: &'a std::time::Instant) {\n        assert!(start.elapsed() < LIMIT);\n    }\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/lib.rs", param), [5]);
+        let local = "use tokio::time::Instant;\n#[tokio::test]\nasync fn t() {\n    let start: &'static mut std::time::Instant = make();\n    assert!(start.elapsed() < LIMIT);\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", local), [5]);
+    }
+
+    #[test]
+    fn elapsed_receiver_type_is_looked_up_by_block() {
+        // An alias in an inner block is nearer than the function's import.
+        let inner_alias = "#[tokio::test]\nasync fn t() {\n    use std::time::Instant as Clock;\n    {\n        type Clock = tokio::time::Instant;\n        let start: Clock = make();\n        assert!(start.elapsed() < LIMIT);\n    }\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", inner_alias), Vec::<usize>::new());
+        // An alias in a sibling function does not shadow the module's import.
+        let sibling_alias = "use std::time::Instant;\nfn other() {\n    type Instant = u8;\n}\n#[tokio::test]\nasync fn t() {\n    let start: Instant = make();\n    let tokio_start = tokio::time::Instant::now();\n    assert!(start.elapsed() < LIMIT);\n    drop(tokio_start);\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", sibling_alias), [9]);
+        // An alias that no test build has does not shadow the function's import.
+        let off_in_tests = "#[tokio::test]\nasync fn t() {\n    use std::time::Instant as Clock;\n    {\n        #[cfg(not(test))]\n        type Clock = u8;\n        let start: Clock = make();\n        let other = tokio::time::Instant::now();\n        assert!(start.elapsed() < LIMIT);\n        drop(other);\n    }\n}\n";
+        let found: Vec<Hit> = lint_file("crates/x/src/tests.rs", off_in_tests, &ctx()).into_iter().filter(|h| h.rule == Rule::WallClock).collect();
+        assert_eq!(found.iter().map(|h| h.line).collect::<Vec<_>>(), [9]);
+        // The gate that leaves the alias out of test builds counts as a change to the hit.
+        assert!(found[0].gates.contains(&5) && found[0].gates.contains(&6), "{:?}", found[0].gates);
+        let outer_alias = concat!(
+            "#[cfg(not(test))]\ntype Clock = u8;\nuse tokio::time::Instant;\n#[tokio::test]\nasync fn t() {\n",
+            "    use std::time::Instant as Clock;\n    let start: Clock = make();\n    assert!(start.elapsed() < LIMIT);\n}\n",
+        );
+        let found: Vec<Hit> = lint_file("crates/x/src/tests.rs", outer_alias, &ctx()).into_iter().filter(|h| h.rule == Rule::WallClock).collect();
+        assert_eq!(found.iter().map(|h| h.line).collect::<Vec<_>>(), [8]);
+        assert!(!found[0].gates.contains(&1) && !found[0].gates.contains(&2), "{:?}", found[0].gates);
+        let alias_with_elapsed = concat!(
+            "#[test]\nfn t() {\n    struct Fixture;\n    type Clock = Fixture;\n",
+            "    impl Clock { fn elapsed(&self) -> u64 { 0 } }\n",
+            "    let start: Clock = make();\n    assert!(start.elapsed() < LIMIT);\n}\n",
+        );
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", alias_with_elapsed), Vec::<usize>::new());
+        let braced_off_in_tests = concat!(
+            "#[tokio::test]\nasync fn t() {\n    use std::time::Instant as Clock;\n    {\n",
+            "        #[cfg(not(test))]\n        struct Clock {\n            start: u8,\n        }\n",
+            "        fn helper() {}\n        let start: Clock = make();\n",
+            "        let other = tokio::time::Instant::now();\n        assert!(start.elapsed() < LIMIT);\n        drop(other);\n    }\n}\n",
+        );
+        let found: Vec<Hit> =
+            lint_file("crates/x/src/tests.rs", braced_off_in_tests, &ctx()).into_iter().filter(|h| h.rule == Rule::WallClock).collect();
+        assert_eq!(found.iter().map(|h| h.line).collect::<Vec<_>>(), [12]);
+        assert!((5..=8).all(|line| found[0].gates.contains(&line)), "{:?}", found[0].gates);
+        assert!(!found[0].gates.contains(&9), "{:?}", found[0].gates);
+        let associated_type = concat!(
+            "use tokio::time::Instant;\n#[tokio::test]\nasync fn t() {\n    use std::time::Instant as Clock;\n",
+            "    trait Measure { type Clock; fn measure(); }\n    struct Timer;\n    impl Measure for Timer {\n",
+            "        type Clock = Instant;\n        fn measure() {\n            let start: Clock = make();\n",
+            "            assert!(start.elapsed() < LIMIT);\n        }\n    }\n    Timer::measure();\n}\n",
+        );
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", associated_type), [11]);
+        // A type whose name only starts with the imported name does not shadow it.
+        let longer_name = "#[tokio::test]\nasync fn t() {\n    use std::time::Instant as Clock;\n    struct Clock\u{e9};\n    let start: Clock = make();\n    let other = tokio::time::Instant::now();\n    assert!(start.elapsed() < LIMIT);\n    drop(other);\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", longer_name), [7]);
     }
 
     #[test]

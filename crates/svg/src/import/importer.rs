@@ -783,7 +783,7 @@ impl Importer {
             usvg::SpreadMethod::Reflect => GradientSpread::Reflect,
             usvg::SpreadMethod::Repeat => GradientSpread::Repeat,
         };
-        Paint::Gradient(Box::new(GradientPaint { gradient, geom: Some(geom), angle: geom.angle_deg(), swatch: None, freeform: None }))
+        Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), angle: geom.angle_deg(), ..GradientPaint::new(gradient) }))
     }
 
     /// `<pattern>` → a pattern swatch painted with the pattern's tile placement. The swatch art is
