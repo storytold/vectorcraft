@@ -306,12 +306,32 @@ fn placed_symbol_art(d: &Document, n: &Node) -> Option<(Node, u64)> {
     Some((g, most))
 }
 
+/// During export preparation, track a fallback with the geometry it produced.
+fn capture_baked_lobes<T>(bake: impl FnOnce() -> T) -> (T, bool) {
+    use crate::stroke::{tracks_baked_lobe_fallbacks, with_lobe_fallback, without_lobe_fallback};
+
+    if tracks_baked_lobe_fallbacks() { without_lobe_fallback(|| with_lobe_fallback(bake)) } else { (bake(), false) }
+}
+
 /// `n` with its geometry effects evaluated (`None` = unchanged), and the art of its enabled opacity
 /// mask baked one level deeper when it holds instances that [`bake_document_placing_symbols`]
 /// places ([`holds_placed_symbol`]), so the mask masks with the art the instances draw. The art is
 /// baked only while the object baked from `n` still carries `n`'s mask art; art already baked
 /// with `n`'s recolored or placed form is not baked again. A ruler guide's mask stays as it is.
 fn bake_node(d: &mut Document, n: &Node) -> Option<Node> {
+    baked_with_lobes(|| bake_node_inner(d, n))
+}
+
+fn baked_with_lobes(bake: impl FnOnce() -> Option<Node>) -> Option<Node> {
+    // A member's fallback belongs to that member, even when its parent also bakes.
+    let (mut baked, fallback) = capture_baked_lobes(bake);
+    if fallback && let Some(art) = &mut baked {
+        art.extras_mut().baked_stroke_lobes = true;
+    }
+    baked
+}
+
+fn bake_node_inner(d: &mut Document, n: &Node) -> Option<Node> {
     let out = bake_object(d, n);
     let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled && !n.is_ruler_guide() && !unwritten(n) && holds_placed_symbol(&m.art)) else {
         return out;
@@ -481,13 +501,18 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
         let baked: Vec<Arc<Node>> = ch
             .iter()
             .enumerate()
-            .map(|(i, c)| match (i < clip).then(|| crate::clip::with_clip_effects_applied(c)).flatten() {
-                Some(a) => {
-                    let mut a = one_deeper(|| bake_node(d, &a)).unwrap_or(a);
-                    fresh_ids(d, &mut a, &mut std::collections::HashSet::new());
-                    Arc::new(a)
-                }
-                None => one_deeper(|| bake_node(d, c)).map(Arc::new).unwrap_or_else(|| c.clone()),
+            .map(|(i, c)| {
+                let baked = if i < clip {
+                    baked_with_lobes(|| {
+                        let a = crate::clip::with_clip_effects_applied(c)?;
+                        let mut a = one_deeper(|| bake_node(d, &a)).unwrap_or(a);
+                        fresh_ids(d, &mut a, &mut std::collections::HashSet::new());
+                        Some(a)
+                    })
+                } else {
+                    None
+                };
+                baked.or_else(|| one_deeper(|| bake_node(d, c))).map_or_else(|| c.clone(), Arc::new)
             })
             .collect();
         if let Some(ch) = m.children_mut() {
@@ -854,9 +879,13 @@ pub(crate) fn leaf_base(n: &Node) -> Option<(PathData, FillRule, GeomContext<'_>
 }
 
 fn bake_leaf(d: &mut Document, n: &Node) -> Option<Node> {
-    let (g, rule, ctx, mut m) = leaf_base(n)?;
+    let (base, object_fallback) = capture_baked_lobes(|| leaf_base(n));
+    let (g, rule, ctx, mut m) = base?;
     if !n.appearance.items.iter().any(|i| has_geometry(item_effects(i))) {
         m.kind = path_kind(d, g, rule);
+        if object_fallback {
+            m.extras_mut().baked_stroke_lobes = true;
+        }
         return Some(m);
     }
     // Per-item geometry: one path per fill/stroke, grouped under the object's transparency and
@@ -867,9 +896,13 @@ fn bake_leaf(d: &mut Document, n: &Node) -> Option<Node> {
         .iter()
         .zip(&m.appearance.items)
         .map(|(item, carried)| {
-            let (ig, mut it) = apply_item(item, carried, &g, &ctx);
+            let ((ig, mut it), item_fallback) = capture_baked_lobes(|| apply_item(item, carried, &g, &ctx));
             clear_item_effects(&mut it);
-            Arc::new(piece(d, n, ig, rule, it))
+            let mut art = piece(d, n, ig, rule, it);
+            if object_fallback || item_fallback {
+                art.extras_mut().baked_stroke_lobes = true;
+            }
+            Arc::new(art)
         })
         .collect();
     m.appearance.items.clear();

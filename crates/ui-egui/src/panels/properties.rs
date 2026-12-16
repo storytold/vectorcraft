@@ -493,6 +493,9 @@ mod type_sections;
 
 pub(crate) use appearance_section::{GlobalEditKey, global_edit_popover};
 pub(crate) use artboard_sections::{ArtboardSizeChoice, artboard_presets, artboard_size_controls, artboard_size_row};
+pub use tool_section::install_tool_draft_input;
+#[cfg(test)]
+pub(crate) use tool_section::note_routed_text_input;
 pub(crate) use tool_section::{commit_tool_draft, drop_unshown_tool_draft};
 pub use transform_section::transform_section;
 pub use type_sections::type_sections;

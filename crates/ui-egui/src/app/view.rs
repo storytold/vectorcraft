@@ -458,7 +458,7 @@ impl VectorcraftApp {
     pub fn selection_box(&mut self) -> Option<vectorcraft_doc::OrientedBox> {
         let st = self.session.active()?;
         let measure = self.session.bounds_measure();
-        let key = (st.uid, st.revision, measure);
+        let key = (st.uid, st.revision, measure, measure.preview.then(vectorcraft_render::effects::stroke::trim_key));
         if let Some((k, b)) = self.canvas.selection_box
             && k == key
         {
@@ -481,7 +481,8 @@ impl VectorcraftApp {
     /// The panel readout is measured once per document revision and measurement preference.
     pub(crate) fn selection_page_readout(&mut self) -> Option<vectorcraft_effects::preview::PageBoundsReadout> {
         let st = self.session.active()?;
-        let key = (st.uid, st.revision, self.session.bounds_measure());
+        let measure = self.session.bounds_measure();
+        let key = (st.uid, st.revision, measure, measure.preview.then(vectorcraft_render::effects::stroke::trim_key));
         if let Some((k, measured)) = self.canvas.selection_page_bounds
             && k == key
         {

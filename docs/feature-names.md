@@ -5,6 +5,16 @@ The checks behind VectorCraft's user-visible feature names, as rule 4 of storyto
 owner's trademark list, the trademark registers, and descriptive use by unrelated products. This is a naming
 record, not trademark clearance; finding nothing doesn't mean a name is free.
 
+## Align by Optical Center
+
+General preference (`alignOpticalCenters`) and Align panel menu item. Center alignment and center distribution use the area centroid of supported artwork.
+
+- Checked on December 15, 2026.
+- Adobe's published trademark list contains no entry for “Optical Center.” [Adobe Trademark List](https://www.adobe.com/cc-shared/assets/pdf/legal/documents/adobe-trademark-database-external.pdf)
+- Searches of indexed USPTO, EUIPO and WIPO results found no entry matching “Align by Optical Center” or “Optical Center Alignment.” Direct register searches remain open.
+- Esri uses “optical center” for visually balanced placement in a composition, Lemma defines it in a design glossary, and Tool Bison uses it for a tool that measures centers of images. [Esri](https://content.esri.com/mappingcenter2007/resources/workshops/makingbettermaps_2008_cartographicdesignprinciples.pdf#page=3), [Lemma](https://lemmadesign.com/terms/optical-center/), [Tool Bison](https://www.tbison.com/t/color-and-design/optical-center/)
+- The feature uses the descriptive action label “Align by Optical Center.”
+
 ## Keep Handle Angles When Reshaping Segments
 
 Selection & Anchor Display › Selection preference (`reshapeKeepsHandleAngles`): dragging a curved segment keeps both of its handles'

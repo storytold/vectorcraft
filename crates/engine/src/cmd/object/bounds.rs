@@ -435,11 +435,13 @@ fn fitted_size(
             })
             .is_break()
         });
+    // A scale can also tighten or open up a curve enough to change whether its stroke loses an
+    // inner lobe, so such art is measured as drawn after each scale tried.
     let drawn = || {
         by_glyphs
             || preview_rebuilds_symbol
             || roots().any(|n| {
-                effects::preview::draws_geometry(&symbols, n)
+                effects::preview::draws_geometry_for_resize(&symbols, n)
                     || symbols.draws_sliced_symbols(n)
                     || n.has_slanted_stroke_corners(&symbols, to_local)
                     || page && has_lone_anchors(n)
@@ -1029,7 +1031,7 @@ fn scaling_box(d: &Document, ids: &[NodeId], frame: &OrientedBox) -> Result<Opti
     let symbols = d.symbol_boxes().with_exact_geometry().without_art_strokes();
     let to_local = frame.to_doc().inverse();
     ids.iter().filter_map(|id| d.node(*id)).try_fold(None, |acc, n| {
-        let b = n.bounds_in_frame(&symbols, to_local, true);
+        let b = n.transform_bounds_in(&symbols, to_local, true);
         if symbols.bounds_work_limit_hit() { Err(symbol_geometry_limit()) } else { Ok(craft_geom::union_opt(acc, b)) }
     })
 }

@@ -1,8 +1,9 @@
+use super::super::pathops::with_trim_param;
 use super::analysis::draws_image;
 use super::apply::{apply, plan};
 use super::presets::{FlattenerPreset, saved_preset};
 use super::report::target_roots;
-use super::{BTreeSet, Deserialize, Document, EngineError, Node, NodeKind, Paint, Result, Serialize, Session, Value, bad, json, str_param};
+use super::{BTreeSet, Deserialize, Document, EngineError, Node, NodeId, NodeKind, Paint, Result, Serialize, Session, Value, bad, json, str_param};
 
 /// Object → Flatten Transparency settings: a preset's, adjusted by the command's params.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -189,6 +190,19 @@ pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     if roots.is_empty() {
         return Err(EngineError::Other("Flatten Transparency: select objects to flatten".into()));
     }
+    let revision = s.doc()?.revision;
+    let mut out = with_trim_param(s, p, C, |s| flatten_roots(s, roots, o))?;
+    // Planning can encounter a fallback even when there is no edit to apply.
+    if s.doc()?.revision == revision
+        && let Some(fields) = out.as_object_mut()
+    {
+        fields.remove("warning");
+    }
+    Ok(out)
+}
+
+/// Plan and apply the flattening using the current trimming setting.
+fn flatten_roots(s: &mut Session, roots: Vec<NodeId>, o: FlattenOptions) -> Result<Value> {
     let src = s.doc()?.doc.clone();
     let failed = vectorcraft_render::decode_failures();
     let plan = plan(&src, &roots, &o, true, None)?;

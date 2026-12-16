@@ -1,6 +1,7 @@
 use crate::cmd::{bad, fileio};
 pub use crate::font_design::Letters;
 pub use crate::font_import::MAX_FONT_IMPORT_BYTES;
+pub use crate::font_metadata::FontMetadata;
 pub use crate::font_opentype::{Features, GlyphMetrics, Style};
 use craft_geom::{Affine, BezPath, FillRule, PathData, Shape};
 use serde_json::{Value, json};
@@ -182,11 +183,21 @@ fn proof_instance(
     letters: &Letters,
     features: &Features,
 ) -> Result<harfrust::ShaperInstance, String> {
-    let mut set_variation = |tag: &[u8; 4], value| face.set_variation(ttf_parser::Tag::from_bytes(tag), value).ok_or("A variation axis is missing.");
+    let mut set_variation = |tag: &[u8; 4], value| {
+        let tag = ttf_parser::Tag::from_bytes(tag);
+        if !face.variation_axes().into_iter().any(|axis| axis.tag == tag) {
+            return Err("A variation axis is missing.");
+        }
+        face.set_variation(tag, value).ok_or("A variation axis is missing.")
+    };
     if !letters.plan.masters.is_empty() {
         let weight = f32::from(features.preview_weight);
-        let coordinate = ((weight - 400.) * 16384. / 500.).round();
-        let weight = if (400. ..900.).contains(&weight) && weight > 400. { 400. + (coordinate + 0.25) * 500. / 16384. } else { weight };
+        let weight = if (400. ..900.).contains(&weight) && weight > 400. {
+            let coordinate = f32::from(crate::font_opentype::normalized_weight(features.preview_weight).to_bits());
+            400. + (coordinate + 0.25) * 500. / 16384.
+        } else {
+            weight
+        };
         set_variation(b"wght", weight)?;
     }
     if features.width_axis {
@@ -2924,6 +2935,18 @@ mod tests {
         let before = session.journal.len();
         assert!(session.execute("document.setFontSettings", &settings).is_err());
         assert_eq!(session.journal.len(), before);
+    }
+
+    #[test]
+    fn proof_rejects_a_missing_axis_in_a_variable_font() -> Result<(), String> {
+        let block = |w| (Rect::new(20., 0., w, 600.).to_path(0.1), 500);
+        let mut letters = Letters::from([('A', block(300.)), ('B', block(400.))]);
+        let mut features = Features { weight_masters: "A=B".into(), ..Default::default() };
+        features.apply(&mut letters)?;
+        let bytes = export(&letters, "Proof", "", "ttf")?;
+        features.width_axis = true;
+        assert!(proof(&bytes, "A", &letters, &features).is_err_and(|e| e == "A variation axis is missing."));
+        Ok(())
     }
 
     #[test]

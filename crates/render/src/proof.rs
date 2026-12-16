@@ -579,13 +579,22 @@ pub(crate) struct Prepared {
     patterns: Vec<ArtPair>,
 }
 
+impl Prepared {
+    /// Reuse the frame's white-ink classification when the text uses the same swatches.
+    pub(crate) fn discard_white_for(&self, doc: &Document) -> Option<Arc<DiscardWhite>> {
+        let spots = self.spots.as_ref()?;
+        (doc.setup.discard_white_overprint && Shared::ptr_eq(&spots.swatches, &doc.swatches) && Shared::ptr_eq(&spots.groups, &doc.swatch_groups))
+            .then(|| self.inputs.discard_white.clone())
+    }
+}
+
 type ArtPair = (Vec<Arc<Node>>, Vec<Arc<Node>>);
 
 /// What [`prepare`] reads besides the art.
 #[derive(PartialEq)]
 struct Inputs {
     /// Discard White Overprint, with the spot inks a white tint of which still overprints.
-    discard_white: DiscardWhite,
+    discard_white: Arc<DiscardWhite>,
     /// [`images_state`]: which pixels a colorized image shows, and whether they take its color
     /// ([`ImageBlob::takes_colorize`]), and so whether it darkens, depend on the document's images.
     images: u64,
@@ -660,12 +669,17 @@ impl How<'_> {
     /// Whether [`Self::apply`] can change `n`: with Separations Preview any node, else a node with
     /// an overprinting fill or stroke, or a colorized image whose color overprints.
     fn changes(&self, n: &Node) -> bool {
-        self.plates.is_some() || n.appearance.items.iter().any(|i| i.overprint()) || n.colorize_overprints() || self.white_characters(n)
+        self.plates.is_some() || n.appearance.items.iter().any(|i| i.overprint()) || n.colorize_overprints()
     }
 
     /// Whether type `n` has an overprinting character fill or stroke that Discard White Overprint
     /// knocks out ([`DiscardWhite::discards`]).
     fn white_characters(&self, n: &Node) -> bool {
+        // Composite drawing can still apply instance paints after preparation. The text
+        // renderer decides from the final paint, before applying Darken.
+        if self.plates.is_none() {
+            return false;
+        }
         let white = |r: &vectorcraft_doc::TextRun| {
             (r.style.overprint_fill && self.discard_white.discards(&r.style.fill))
                 || (r.style.overprint_stroke && self.discard_white.discards(&r.style.stroke))
@@ -713,7 +727,7 @@ pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Op
     let spots = doc.setup.discard_white_overprint.then(|| SpotSwatches { swatches: doc.swatches.clone(), groups: doc.swatch_groups.clone() });
     let read = kept.as_ref().filter(|k| k.spots == spots).map(|k| k.inputs.discard_white.clone());
     let inputs = Inputs {
-        discard_white: read.unwrap_or_else(|| DiscardWhite::of(doc)),
+        discard_white: read.unwrap_or_else(|| Arc::new(DiscardWhite::of(doc))),
         images: images_state(&doc.images),
         plates: seps.map(|(proof, _)| Plates::new(doc, proof, &c)),
     };
