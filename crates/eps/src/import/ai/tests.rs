@@ -3530,14 +3530,24 @@ fn separation_image_samples_marked_2_are_gray_levels() {
     assert_eq!((0..3).map(|x| img.get_pixel(x, 0).0[0]).collect::<Vec<_>>(), [0, 128, 255], "100 % ink, half, none");
 }
 
-/// Only 2 reads as gray levels: 0, and a number no file seen so far writes, keep the reading from
-/// before 2 was told apart, samples as the ink's tints (255 at 100 %), inverted as 3's are.
+/// Only 2 reads as gray levels: 0, a number no file seen so far writes, and no number at all (the
+/// operands end at bin-ascii) keep the reading from before 2 was told apart, samples as the ink's
+/// tints (255 at 100 %), inverted as 3's are.
 #[test]
 fn separation_image_samples_marked_0_or_unknown_are_still_tints() {
     let ink = "1 [0.835 0 0.078 /DeviceRGB (Red Ink) /Separation]";
-    for flag in [0, 7] {
-        let r = read(&ink_image(ink, 8, 1, flag, 3, &[0, 128, 255, 255, 255, 0])).unwrap();
-        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let samples = [0, 128, 255, 255, 255, 0];
+    let unmarked = {
+        let mut data = ink_image(ink, 8, 1, 0, 3, &samples);
+        let (from, to) = (b" 8 1 1 0 1 0 4 4 0 0\n".as_slice(), b" 8 1 1 0 1\n".as_slice());
+        let at = data.windows(from.len()).position(|w| w == from).unwrap();
+        data.splice(at..at + from.len(), to.iter().copied());
+        data
+    };
+    let cases = [("0", ink_image(ink, 8, 1, 0, 3, &samples)), ("7", ink_image(ink, 8, 1, 7, 3, &samples)), ("none", unmarked)];
+    for (flag, data) in cases {
+        let r = read(&data).unwrap();
+        assert!(r.warnings.is_empty(), "flag {flag}: {:?}", r.warnings);
         let a = art(&r.doc);
         assert!(
             matches!(a[0].extras().colorize.as_deref(), Some(Paint::Solid { swatch: Some(s), .. }) if s == "Red Ink"),
