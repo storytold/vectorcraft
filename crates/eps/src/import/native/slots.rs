@@ -668,10 +668,11 @@ pub(super) fn drawn_box(node: &Node) -> Option<Rect> {
 /// for type on a path, its visual box (its path's) and the box of its glyphs laid out in the fonts
 /// the import has (grown by their strokes). The glyphs stand off the path by their size: outside
 /// the path's box round the outside of a circle, under it where they hang from a path, above a
-/// shallow arc. The path's box stays in, so where the layout spaces the glyphs tighter than the page
-/// does, the page's type the path's box held is still held. The page's type is held by either box,
-/// not by the box round both: that also holds space neither draws in, beside the glyphs above a
-/// path that runs on past them. The node keeps no layout. The page comparison's type areas keep
+/// shallow arc. The path's box stays in (`made_content` puts the region where the story lies in its
+/// place for a level or upright straight path, whose box has no area), so where the layout spaces
+/// the glyphs tighter than the page does, the page's type it held is still held. The page's type is
+/// held by either box, not by the box round both: that also holds space neither draws in, beside
+/// the glyphs above a path that runs on past them and then bends. The node keeps no layout. The page comparison's type areas keep
 /// [`drawn_box`].
 pub(super) fn matched_box(node: &Node) -> Option<[Rect; 2]> {
     if let NodeKind::Text(t) = &node.kind

@@ -787,7 +787,7 @@ mod tests {
 
     /// Made type on a path holds the page's type where its glyphs draw and along its path, not in
     /// the box round both: the same word the page draws beside the glyphs, above a path that runs on
-    /// past them, is noted as type with no text object, and in the copy a look draws there it is the
+    /// past them and then bends, is noted as type with no text object, and in the copy a look draws there it is the
     /// copy's type. Where the glyphs draw, the word is the copy's too when a copy holds it.
     #[test]
     fn type_on_a_path_doesnt_hold_the_page_s_type_beside_its_glyphs() {
@@ -917,7 +917,11 @@ mod tests {
             let page = Arc::new(Node::new(NodeId(2), NodeKind::Text(Box::new(page))));
             let piece = page.visual_bounds().unwrap();
             let near = |b: Rect| b.inflate(OUTLINE_REACH, OUTLINE_REACH).intersect(piece).area();
-            let alone = path.is_zero_area() && region.union(piece) == region && near(glyphs) == 0.0 && near(path) < 0.5 * piece.area();
+            let alone = path.is_zero_area()
+                && !glyphs.is_zero_area()
+                && region.union(piece) == region
+                && near(glyphs) == 0.0
+                && near(path) < 0.5 * piece.area();
             assert!(alone, "{path:?} {glyphs:?} {piece:?}");
             let info = SlotInfo { story: Some(0), frame: 0, shown: true, art_path: None, look: None, group: None };
             let mut warn = vec![];
