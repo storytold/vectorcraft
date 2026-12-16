@@ -129,6 +129,7 @@ impl VectorcraftApp {
             services,
             host,
             canvas: CanvasCache {
+                contour_fallback: false,
                 renderer: vectorcraft_render::Renderer::new(),
                 texture: None,
                 key: None,

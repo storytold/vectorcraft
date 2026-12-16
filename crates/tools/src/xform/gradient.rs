@@ -118,7 +118,7 @@ impl Annotator {
         let stroke = !cx.fill_active;
         let (n, item) = gradient_source(cx.doc, cx.selection, stroke, paint_item(cx), false)?;
         let (g, geom) = n.proxy_gradient(stroke, item)?;
-        Some(Self { geom, gradient: g.gradient.clone() })
+        (!matches!(g.gradient.kind, GradientKind::Freeform | GradientKind::Contour)).then(|| Self { geom, gradient: g.gradient.clone() })
     }
     /// An annotator showing `stops` on `geom` (the state a drag started from).
     fn with(geom: GradientGeom, stops: &[GradientStop]) -> Self {
