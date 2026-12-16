@@ -6,17 +6,31 @@ use super::{
 use vectorcraft_doc::{NodeKind, TextKind};
 
 impl Session {
-    /// The bounds of `ids` the Transform panel and the bounding box measure: with Use Preview
+    /// The bounds of `ids` square to the page, as the Transform panel measures them: with Use Preview
     /// Bounds on, visual bounds as drawn (strokes and geometry effects included, see
     /// [`effects::preview`]), else geometric bounds; with Measure Type by Glyph Bounds on, point
     /// type by the ink of its glyphs ([`Session::bounds_measure`]).
     pub fn transform_bounds(&self, ids: &[NodeId]) -> Option<Rect> {
-        effects::preview::bounds_of_with(&self.doc().ok()?.doc, ids, self.bounds_measure())
+        effects::preview::page_bounds_readout_with(&self.doc().ok()?.doc, ids, self.bounds_measure()).map(|readout| readout.rect)
     }
     /// [`Session::transform_bounds`] square to the objects' own angle (their rotated bounding
     /// box, see [`Document::oriented_bounds`]).
     pub fn transform_box(&self, ids: &[NodeId]) -> Option<OrientedBox> {
         effects::preview::oriented_bounds_with(&self.doc().ok()?.doc, ids, self.bounds_measure())
+    }
+    /// The selection's page-aligned bounds used by Transform, Properties, the Control bar and Info.
+    /// With Direct Selection, the bounds include the selected anchors and any objects selected whole.
+    /// Returns `None` when the selection has no bounds.
+    pub fn selection_page_bounds(&self) -> Option<Rect> {
+        self.selection_page_readout().map(|readout| readout.rect)
+    }
+
+    /// The page bounds and whether the work limit for transformed geometry or preview effects leaves an approximate readout.
+    pub fn selection_page_readout(&self) -> Option<effects::preview::PageBoundsReadout> {
+        let st = self.active()?;
+        let measure = self.bounds_measure();
+        effects::preview::anchor_page_readout_with(&st.selection, &st.doc, measure)
+            .or_else(|| effects::preview::page_bounds_readout_with(&st.doc, &st.selection.objects, measure))
     }
     /// How the bounding box, the Transform panel and `object.setBounds` measure objects: Use
     /// Preview Bounds, and point type by its glyphs with Measure Type by Glyph Bounds
@@ -57,7 +71,7 @@ impl Measure {
             && let Some(ink) = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).ink_bounds()
         {
             let r = t.xf.transform_rect_bbox(ink);
-            return Some(if self.preview { r.inflate(t.char_stroke_outset(), t.char_stroke_outset()) } else { r });
+            return Some(if self.preview { r.inflate(t.char_paint_outset(), t.char_paint_outset()) } else { r });
         }
         effects::preview::bounds_of(d, &[id], self.preview)
     }

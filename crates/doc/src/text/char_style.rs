@@ -802,6 +802,9 @@ impl CharStyle {
         if !self.has_stroke() {
             return 0.0;
         }
+        self.stroke_weight_outset() + self.stroke.contour_outset()
+    }
+    pub(super) fn stroke_weight_outset(&self) -> f64 {
         match self.stroke_align {
             StrokeAlign::Center => self.stroke_width / 2.0,
             StrokeAlign::Outside => self.stroke_width,

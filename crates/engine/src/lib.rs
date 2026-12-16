@@ -13,6 +13,7 @@ pub mod file_access;
 mod font_design;
 pub mod font_export;
 mod font_formats;
+mod font_import;
 mod font_opentype;
 mod font_spacing;
 pub mod guard;
@@ -562,6 +563,8 @@ pub struct Session {
     pub(crate) plate_scan: Option<link_watch::PlateScan>,
     /// The Links panel asks for plate content checks while it is being shown.
     pub(crate) plate_scan_requested: bool,
+    /// Recovered print artwork retained between desktop Preflight panel refreshes.
+    pub(crate) preflight_print_art: cmd::print::PreviewArtCache,
     /// The Global Edit Options Start Global Edit matches with (`select.globalEditOptions`); not
     /// saved.
     pub global_edit_options: cmd::globaledit::Options,
@@ -621,7 +624,7 @@ pub(crate) use command_sets::SELECTS_GIVEN_IDS;
 #[cfg(test)]
 use command_sets::given_ids;
 pub use command_sets::{DRAWS_SHAPE, FIT_ACTIVE_ARTBOARD, ON_ACTIVE_ARTBOARD, waits_for_plugin_loads, waits_for_tool_edit};
-pub use doc_state::{DocState, LayersReveal, Moved, OpenRows, RecalledSelection, WindowView};
+pub use doc_state::{DocState, LastSelectionCommand, LayersReveal, Moved, OpenRows, RecalledSelection, WindowView};
 pub use error::{EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY};
 #[cfg(test)]
 use history::history_budget_for;

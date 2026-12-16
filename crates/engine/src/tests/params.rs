@@ -1230,7 +1230,7 @@ fn saved_same_appearance_can_be_reselected_without_null_item() {
         s.replay("select.same.appearanceAttribute", &json!({"item": item})).unwrap();
         let selected = s.doc().unwrap().selection.objects.clone();
         assert_eq!(selected.len(), 2);
-        let params = &s.doc().unwrap().last_selection_cmd.as_ref().unwrap().1;
+        let params = &s.doc().unwrap().last_selection_cmd.as_ref().unwrap().params;
         assert_eq!(params.get("item"), if item.is_null() { None } else { Some(&item) });
         s.execute("select.reselect", &json!({})).unwrap();
         assert_eq!(s.doc().unwrap().selection.objects, selected);
@@ -1265,7 +1265,7 @@ fn saved_selection_filters_can_be_reselected_without_null_options() {
         s.replay(command, &params).unwrap();
         let selected = s.doc().unwrap().selection.objects.clone();
         assert!(!selected.is_empty());
-        assert!(s.doc().unwrap().last_selection_cmd.as_ref().unwrap().1.get(key).is_none());
+        assert!(s.doc().unwrap().last_selection_cmd.as_ref().unwrap().params.get(key).is_none());
         s.execute("select.reselect", &json!({})).unwrap();
         assert_eq!(s.doc().unwrap().selection.objects, selected);
         assert!(s.execute(command, &params).is_err());

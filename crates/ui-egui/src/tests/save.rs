@@ -50,6 +50,23 @@ fn poll(app: &mut VectorcraftApp) {
 }
 
 #[test]
+fn revert_shows_warnings_from_the_reloaded_file() {
+    let folder = vectorcraft_testkit::TempDir::new("revert-warnings");
+    let path = folder.join("damaged.pdf");
+    let pdf = vectorcraft_testkit::ai::pdf(b"%AI12_CompressedData not zlib", "0 g 150 20 100 60 re f");
+    std::fs::write(&path, pdf).unwrap();
+    let mut app = app();
+    io::open_path(&mut app, path.to_str().unwrap()).unwrap();
+    rect(&mut app);
+    app.status("Before Revert");
+
+    let reply = app.run("file.revert", json!({"confirmed": true})).unwrap();
+    let warnings = io::notes_of(&reply);
+    assert!(warnings.iter().any(|note| note.contains("layers weren't read")), "{reply}");
+    assert!(warnings.iter().all(|note| app.ui.status.contains(note)), "{}", app.ui.status);
+}
+
+#[test]
 fn revert_asks_then_reloads_in_the_same_tab_keeping_every_zoom() {
     let d = dir("revert");
     let path = d.join("a.vectorcraft").to_string_lossy().to_string();

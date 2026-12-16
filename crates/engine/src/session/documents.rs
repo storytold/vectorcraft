@@ -199,6 +199,7 @@ impl Session {
             link_scan: None,
             plate_scan: None,
             plate_scan_requested: false,
+            preflight_print_art: Default::default(),
             global_edit_options: Default::default(),
             select_similar: crate::cmd::SIMILAR[0].0,
             keyboard_text: false,
@@ -277,11 +278,10 @@ impl Session {
         // the rest of the batch; one that keeps on a switch is kept; anything else in progress (a
         // drag) is cancelled.
         if self.batch_stash.is_none() {
-            let _ = if self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.keep_on_switch) {
-                self.commit_interaction()
-            } else {
-                self.cancel_interaction()
-            };
+            let interaction = self.active().and_then(|st| {
+                st.interaction.as_ref().or_else(|| self.held_interaction.as_ref().filter(|held| held.uid == st.uid).map(|held| &held.interaction))
+            });
+            let _ = if interaction.is_some_and(|it| it.keep_on_switch) { self.commit_interaction() } else { self.cancel_interaction() };
         }
         self.keep_tool_settings();
         self.tool = self.make_tool(self.tool.id());
@@ -428,19 +428,19 @@ impl Session {
     /// command, a script, a plug-in call or a tool's gesture is under way. A state that comes back
     /// later (Undo, Redo, a canceled preview, leaving symbol editing) is measured once it is
     /// current. The app calls it as its frames go by, and every command calls it before it runs
-    /// and once it has run ([`Session::execute`]). The active tool hears of type that changed
+    /// and once it has run ([`Session::execute`]). The active tool hears of type that changed in its document
     /// (the Type tool's caret follows the text that flowed).
     pub fn poll_fonts(&mut self) -> bool {
-        let (measured, waits) = self.poll_fonts_quietly();
-        if measured {
+        let (active_changed, waits) = self.poll_fonts_quietly();
+        if active_changed {
             self.notify_text_tool("text.relayout");
             self.after_command(None);
         }
         waits
     }
 
-    /// [`Session::poll_fonts`] without telling the active tool → (whether the type of some
-    /// document changed, whether some document still waits).
+    /// [`Session::poll_fonts`] without telling the active tool → (whether the type of the
+    /// active document changed, whether some document still waits).
     pub(crate) fn poll_fonts_quietly(&mut self) -> (bool, bool) {
         let now = cmd::fonts::generation();
         if self.docs.iter().all(|st| st.doc.type_measured.get() == now) {
@@ -454,12 +454,12 @@ impl Session {
 
     /// Measure the type of each open document measured before the fonts last changed, in the
     /// fonts now; with `wait_for_interactions`, not that of a document with an interaction open →
-    /// (whether the type of some document changed, whether some document waits). Refresh Font
+    /// (whether the type of the active document changed, whether some document waits). Refresh Font
     /// List measures every document at once, the one a command's interaction holds (a step of
     /// `command.batch`) included: only the document on show is measured, and the one the
     /// interaction goes back to is measured once it comes back.
     pub(crate) fn measure_type_in_fonts_now(&mut self, wait_for_interactions: bool) -> (bool, bool) {
-        let (mut measured, mut waits) = (false, false);
+        let (mut active_changed, mut waits) = (false, false);
         for index in 0..self.docs.len() {
             // Read before measuring: a change made meanwhile is measured by the next call.
             let now = cmd::fonts::generation();
@@ -480,7 +480,7 @@ impl Session {
             // A panic (a bug) leaves the document as it was, counted as measured so that it is not
             // tried again until the fonts next change.
             match crate::guard::catch_panic(|| measure_document(st, now)) {
-                Ok(changed) => measured |= changed,
+                Ok(changed) => active_changed |= changed && self.active == Some(index),
                 Err(_) => {
                     st.doc = kept;
                     st.doc.type_measured.set(now);
@@ -489,7 +489,7 @@ impl Session {
             }
             drop(lent);
         }
-        (measured, waits)
+        (active_changed, waits)
     }
 
     /// Register the composite fonts of open document `index`, which is in front, and measure its
@@ -668,6 +668,7 @@ impl Session {
         }
         // Closed (saved or discarded): nothing left to recover.
         let uid = self.docs[index].uid;
+        self.preflight_print_art.forget_document(uid);
         cmd::recovery::forget(self, uid);
         // In a batch, the jobs are dropped when the batch ends without an error.
         if self.batch_stash.is_none() {

@@ -599,6 +599,60 @@ fn a_drag_moves_the_members_with_each_preview_and_commits_one_step() {
     crate::tests_large_edits::undo_gives_back(&mut s, &before);
 }
 
+/// A connector from the right side of `from` to the left side of `to`.
+fn connect(s: &mut Session, from: NodeId, to: NodeId) -> NodeId {
+    let p = json!({"start": {"object": from.0, "port": "right"}, "end": {"object": to.0, "port": "left"}});
+    NodeId(s.execute("connector.create", &p).unwrap()["id"].as_u64().unwrap())
+}
+
+/// The connector's two endpoints.
+fn connector_ends(s: &mut Session, id: NodeId) -> [Point; 2] {
+    let points = s.execute("connector.get", &json!({"id": id.0})).unwrap()["points"].clone();
+    let at = |i: usize| Point::new(points[i][0].as_f64().unwrap(), points[i][1].as_f64().unwrap());
+    [at(0), at(1)]
+}
+
+/// The connector runs from the middle of `from`'s right side to the middle of `to`'s left side.
+fn joins(s: &mut Session, connector: NodeId, from: NodeId, to: NodeId) -> bool {
+    let (f, t) = (bounds(s, from), bounds(s, to));
+    let [a, b] = connector_ends(s, connector);
+    a.distance(Point::new(f.x1, (f.y0 + f.y1) / 2.0)) < 1e-6 && b.distance(Point::new(t.x0, (t.y0 + t.y1) / 2.0)) < 1e-6
+}
+
+#[test]
+fn a_connector_between_other_members_follows_them_in_the_same_undo_step() {
+    let mut s = session();
+    let [a, b, c, ..] = squares(&mut s);
+    let link = connect(&mut s, b, c);
+    start(&mut s, a, json!({}));
+    let before = (*s.doc().unwrap().doc).clone();
+    let steps = s.doc().unwrap().history.undo.len();
+    s.execute("object.setBounds", &json!({"height": 50, "reference": 0})).unwrap();
+    assert!(close(bounds(&s, b), Rect::new(300.0, 0.0, 400.0, 50.0)), "{:?}", bounds(&s, b));
+    assert!(close(bounds(&s, c), Rect::new(500.0, 0.0, 520.0, 10.0)), "{:?}", bounds(&s, c));
+    assert!(joins(&mut s, link, b, c), "the connector follows the members Global Edit changed: {:?}", connector_ends(&mut s, link));
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "one undo step");
+    crate::tests_large_edits::undo_gives_back(&mut s, &before);
+}
+
+#[test]
+fn a_connector_between_other_members_follows_each_drag_preview_and_the_commit() {
+    let mut s = session();
+    let [a, b, c, ..] = squares(&mut s);
+    let link = connect(&mut s, b, c);
+    start(&mut s, a, json!({}));
+    s.begin_interaction("Move").unwrap();
+    s.preview("object.move", &json!({"dx": 30, "dy": 20})).unwrap();
+    assert!(close(bounds(&s, b), Rect::new(330.0, 20.0, 430.0, 120.0)), "{:?}", bounds(&s, b));
+    assert!(close(bounds(&s, c), Rect::new(506.0, 4.0, 526.0, 24.0)), "{:?}", bounds(&s, c));
+    assert!(joins(&mut s, link, b, c), "the preview: {:?}", connector_ends(&mut s, link));
+    s.preview("object.move", &json!({"dx": 40, "dy": 20})).unwrap();
+    s.commit_interaction().unwrap();
+    assert!(close(bounds(&s, b), Rect::new(340.0, 20.0, 440.0, 120.0)), "{:?}", bounds(&s, b));
+    assert!(close(bounds(&s, c), Rect::new(508.0, 4.0, 528.0, 24.0)), "{:?}", bounds(&s, c));
+    assert!(joins(&mut s, link, b, c), "the commit: {:?}", connector_ends(&mut s, link));
+}
+
 #[test]
 fn any_selected_member_leads_and_fills_reach_the_others_only_when_they_change() {
     let mut s = session();

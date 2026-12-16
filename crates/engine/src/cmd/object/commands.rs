@@ -1,13 +1,20 @@
 use super::align::{align, can_distribute, distribute, distribute_spacing};
 use super::arrange::{Arrange, arrange, exit_isolation, group, hide, isolate, lock, new_group, send_to_current_layer, show_all, ungroup, unlock_all};
 use super::bounds::set_bounds;
-use super::compound::{clip_edit, clip_make, clip_release, compound_make, compound_release};
+use super::compound::{can_edit_clip, can_make_clip, clip_edit, clip_make, clip_release, compound_make, compound_release};
 use super::pixelgrid::set_pixel_aligned;
 use super::props::set_props;
 use super::shape::{expand_shape, set_live_shape};
 use super::transform::{move_cmd, nudge, reflect, rotate, scale, shear, transform, transform_again};
-use super::{CommandSpec, cmd, has_doc, has_multi, has_selection, has_selection_or_guides};
+use super::{CommandSpec, cmd, has_doc, has_selection, has_selection_or_guides};
+use crate::Session;
+use crate::cmd::edit::no_symbol_part;
 use crate::cmd::has_selected_member_or_guide;
+
+fn has_object_selection(s: &Session) -> std::result::Result<(), String> {
+    has_selection(s)?;
+    no_symbol_part(s)
+}
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -89,7 +96,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object", "Arrange"],
             Some("Cmd+Shift+]"),
             "{ids?: [id…] (selected first; default: the selection)}",
-            has_selection,
+            has_object_selection,
             |s, _| arrange(s, Arrange::Front)
         ),
         cmd!(
@@ -98,7 +105,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object", "Arrange"],
             Some("Cmd+]"),
             "{ids?: [id…] (selected first; default: the selection)}",
-            has_selection,
+            has_object_selection,
             |s, _| arrange(s, Arrange::Forward)
         ),
         cmd!(
@@ -107,7 +114,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object", "Arrange"],
             Some("Cmd+["),
             "{ids?: [id…] (selected first; default: the selection)}",
-            has_selection,
+            has_object_selection,
             |s, _| arrange(s, Arrange::Backward)
         ),
         cmd!(
@@ -116,7 +123,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object", "Arrange"],
             Some("Cmd+Shift+["),
             "{ids?: [id…] (selected first; default: the selection)}",
-            has_selection,
+            has_object_selection,
             |s, _| arrange(s, Arrange::Back)
         ),
         cmd!(
@@ -125,7 +132,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object", "Arrange"],
             None,
             "{ids?: [id…] (selected first; default: the selection)}",
-            has_selection,
+            has_object_selection,
             send_to_current_layer
         ),
         cmd!(
@@ -134,7 +141,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object"],
             Some("Cmd+G"),
             "{ids?: [id…] (selected first; default: the selection)} → {id}",
-            has_selection,
+            has_object_selection,
             group
         ),
         cmd!(
@@ -152,7 +159,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object"],
             Some("Cmd+Shift+G"),
             "{ids?: [id…] (selected first; default: the selection)}",
-            has_selection,
+            has_object_selection,
             ungroup
         ),
         cmd!(
@@ -215,7 +222,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object", "Clipping Mask"],
             Some("Cmd+7"),
             "{ids?: [id…] (selected first; default: the selection)} the topmost selected object (a path, compound path, text, or plain group of those; paths, compound paths and text lose their paint, and a group keeps its own appearance while its members lose their paint) clips the others: compound holes, even-odd fills and glyph outlines clip as drawn, and a group clips where all of its visible members overlap. Paint given to a path, compound path or text clipping path later (paint commands with its id) shows: its fill behind the clipped art, its stroke over it → {id} of the clip group",
-            has_multi,
+            can_make_clip,
             clip_make
         ),
         cmd!(
@@ -232,8 +239,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Contents",
             ["Object", "Clipping Mask"],
             None,
-            "{} select the clipped art of the selected clip groups → {count}",
-            has_selection,
+            "{} select the clipped art of each selected clip group, or of the nearest clip group holding a selected object; art the selection filters leave out, such as locked guides, is skipped, and an error is returned when nothing is left to select → {count}",
+            |s| can_edit_clip(s, false),
             |s, _| clip_edit(s, false)
         ),
         cmd!(
@@ -241,8 +248,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Clipping Path",
             ["Object", "Clipping Mask"],
             None,
-            "{} select the clipping paths of the selected clip groups → {count}",
-            has_selection,
+            "{} select the clipping path of each selected clip group, or of the nearest clip group holding a selected object; a path the selection filters leave out, such as a locked guide, is skipped, and an error is returned when nothing is left to select → {count}",
+            |s| can_edit_clip(s, true),
             |s, _| clip_edit(s, true)
         ),
         cmd!(
@@ -304,7 +311,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Bounds",
             [],
             None,
-            "{x?, y?, width?, height?, reference?: whole number >= 0 (9-point grid 0..8; 0.0 equals 0; a whole number past 8 is read as 8; omitted: center, 4), proportional?, strokes?, corners?, copy?: bool, patterns?: bool (Transform Patterns), typeAreas?: bool (area type: the frame is reshaped and the text reflows at its size), objects?: bool (Transform Objects, as object.move), interpolate?: bool (with anchor points selected and only x or y changed: as path.moveAnchors's; default: prefs interpolateControlPoints), guideBox?: bool (as object.rotate's), guideLines?: bool (as object.rotate's)} (Transform panel; width/height and the reference point follow the bounding box, rotated with rotated objects; hidden group members transform with the group; visible members set its box when any are present; x, y are page coordinates; with Use Preview Bounds the values measure the visual bounds; with the typeGlyphBounds preference, each point type object selected as an object (not inside a selected group) is measured by its glyphs' ink (underline and strikethrough included), which the scale gives the size asked for; strokes/corners as object.scale; when the pixel-grid snap would leave a width or height given more than half a point off, a pixel-aligned object is sized again for the whole-point size nearest it, kept only when its snapped size is nearer; with anchor points selected (Direct Selection) and no copy, the values are the box around those points, square to the page, and only they move or scale, as with object.move (#1824))",
+            "{x?, y?, width?, height?, reference?: whole number >= 0 (9-point grid 0..8; 0.0 equals 0; a whole number past 8 is read as 8; omitted: center, 4), proportional?, basis?: \"box\"|\"page\" (default: \"box\"; \"page\": width, height and the reference point are those of the bounds square to the page, as the Transform panel's fields set them, and a size scales along the page's axes, which slants art turned by an angle that is not a multiple of 90 unless the scale is proportional), origin?: [x, y] (a page point to keep in place before pixel snapping; omitted or null: use the reference point; an error with x or y, or with anchor points selected that move on their own), strokes?, corners?, copy?: bool, patterns?: bool (Transform Patterns), clampPreview?: bool (default true when previewing whole-object sizing: apply a minimum scale of 1e-4 on resizable axes; page basis also clamps the magnitude of mirrored scales and can refit the unclamped side of an unlinked preview; box basis clamps nonnegative scales; false disables the minimum scale; with Use Preview Bounds, a negative size adds twice any fixed margin that increases the measured size to the requested magnitude), typeAreas?: bool (area type: the frame is reshaped and the text reflows at its size; an explicit origin that moves the reshaped frame past its coordinate limit rejects the edit), objects?: bool (Transform Objects, as object.move), interpolate?: bool (with anchor points selected and only x or y changed: as path.moveAnchors's; default: prefs interpolateControlPoints), guideBox?: bool (as object.rotate's), guideLines?: bool (as object.rotate's)} (Transform panel; with basis \"box\", whole-object width/height and the reference point follow the bounding box, rotated with rotated objects; hidden group members transform with the group; visible members set its box when any are present; x, y are page coordinates; with Use Preview Bounds the values measure the visual bounds; with the typeGlyphBounds preference, each point type object selected as an object (not inside a selected group) is measured by its glyphs' ink (underline and strikethrough included), which the scale gives the size asked for; strokes/corners as object.scale; when the pixel-grid snap would leave a width or height given more than half a point off its fitted target, a pixel-aligned selection is sized again for the nearest whole-point size (Page sizing accounts for fixed preview margins when rounding the geometric size and keeps the reflection), kept only when its snapped size is nearer after Global Edit propagation, linked dimension rebuilds, path placement, and connector routing, with copies measured at their own path stops and with their bindings released; whole-object Box sizing compares the placed box axes, and Page sizing compares the page axes; sizing requires exact bounds within the work limit for transformed art and preview effects; position edits can use estimated bounds; page-based edits and edits with an explicit origin report a warning when pixel alignment takes precedence; with anchor points selected (Direct Selection) during an object edit without copy, the values are the combined bounds of those points and whole objects, square to the page regardless of basis, and only that selected art moves or scales, as with object.move (#1824))",
             has_selection,
             set_bounds
         ),
