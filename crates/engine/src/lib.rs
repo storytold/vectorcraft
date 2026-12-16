@@ -80,6 +80,11 @@ pub(crate) const MAX_SWATCH_RENAMES: usize = 64;
 /// The maximum retained identity notifications between frontend drains.
 pub(crate) const MAX_SWATCH_NOTIFICATIONS: usize = 4096;
 
+pub(crate) enum BatchStepGroups {
+    Command { documents: Vec<u64>, switched: Option<usize> },
+    Selection(Option<u64>),
+}
+
 pub struct Session {
     docs: Vec<DocState>,
     active: Option<usize>,
@@ -362,10 +367,15 @@ pub struct Session {
     /// While `command.batch` runs: the documents its steps closed or replaced (Revert), which an
     /// error brings back; `None` otherwise.
     pub(crate) batch_stash: Option<Vec<DocState>>,
+    /// Selection commands to replay before a batch step switches documents. Present only
+    /// while running that step. The optional document UID identifies the departing undo group.
+    pub(crate) batch_step_prefix: Option<Vec<(Option<u64>, journal::JournalEntry)>>,
+    /// The running command or tool is restoring a saved selection.
+    pub(crate) restoring_selection: bool,
     /// After `command.batch` ran its steps, until the top-level command notes its entry in the undo
     /// groups: for each step, the documents ([`DocState::uid`]) whose undo groups it belongs to, and
     /// the index of the document it left active when it changed the active document.
-    pub(crate) batch_steps: Option<Vec<(Vec<u64>, Option<usize>)>>,
+    pub(crate) batch_steps: Option<Vec<BatchStepGroups>>,
     /// After `command.batch` kept a color-mode step's new-art colors, or a pattern command recorded
     /// the new-art paints it changed, until the top-level command has inherited the selection's
     /// appearance: the documents ([`DocState::uid`]) whose newest history step takes the colors the
@@ -487,6 +497,8 @@ pub struct Session {
     /// While the active tool's actions run: their commands aren't "a command from outside the
     /// tool" ([`Session::after_command`]).
     pub(crate) in_tool_actions: bool,
+    /// A Deselect notification to deliver after the active tool's actions finish.
+    pub(crate) pending_deselection: bool,
     /// The events plug-ins react to that wait for delivery, and how the documents were at the last
     /// check ([`plugin_events`]).
     pub(crate) plugin_events: plugin_events::PluginEvents,
@@ -502,6 +514,8 @@ pub struct Session {
     held_interaction: Option<HeldInteraction>,
     /// While [`Session::preview`] runs its command: its edits are the interaction's own.
     previewing: bool,
+    /// While [`Session::check_before_edit`] runs a command: its first edit stops it.
+    checking_before_edit: bool,
     /// The images Remove Background decoded during the interaction's preview steps, emptied when
     /// it ends ([`cmd::DecodedImages`]).
     pub(crate) decoded_images: cmd::DecodedImages,
@@ -626,7 +640,7 @@ mod session;
 pub(crate) use command_sets::SELECTS_GIVEN_IDS;
 #[cfg(test)]
 use command_sets::given_ids;
-pub use command_sets::{DRAWS_SHAPE, FIT_ACTIVE_ARTBOARD, ON_ACTIVE_ARTBOARD, waits_for_plugin_loads, waits_for_tool_edit};
+pub use command_sets::{DRAWS_NEW_ART, DRAWS_SHAPE, FIT_ACTIVE_ARTBOARD, ON_ACTIVE_ARTBOARD, waits_for_plugin_loads, waits_for_tool_edit};
 pub use doc_state::{DocState, LastSelectionCommand, LayersReveal, Moved, OpenRows, RecalledSelection, WindowView};
 pub use error::{EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY};
 #[cfg(test)]

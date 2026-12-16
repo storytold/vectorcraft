@@ -519,6 +519,9 @@ pub(crate) fn run_spec(s: &mut Session, spec: &CommandSpec, p: &Value) -> Result
     if matches!(spec.id, "shape.rectangle" | "shape.ellipse" | "shape.polygon" | "shape.star" | "path.create") {
         return create::on_layer(s, p, spec.id, |s| (spec.run)(s, p));
     }
+    if crate::DRAWS_NEW_ART.contains(&spec.id) {
+        return create::unselected_if_asked(s, p, spec.id, |s| (spec.run)(s, p));
+    }
     if matches!(spec.id, "paint.setFill" | "paint.setStroke" | "stroke.set") {
         return paint::object_only(s, p, spec.id, |s| (spec.run)(s, p));
     }
