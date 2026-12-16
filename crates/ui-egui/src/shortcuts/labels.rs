@@ -57,6 +57,10 @@ pub(crate) fn run_left_by_labels(app: &mut VectorcraftApp, ctx: &egui::Context) 
 /// calls it in its own pass, the OS windows of floating panels and documents included: the key stage of each window
 /// leaves its Copy or Cut to the labels while text is selected in a label of any window.
 pub(crate) fn leave_to_labels(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    if crate::shortcut_editor::hold_test_active(ctx) {
+        ctx.input_mut(|input| input.events.retain(|event| !matches!(event, egui::Event::Copy | egui::Event::Cut)));
+        return;
+    }
     let viewport = ctx.viewport_id();
     let n = copies(ctx);
     ctx.data_mut(|d| d.insert_temp(copies_before_labels_id(viewport), n));
