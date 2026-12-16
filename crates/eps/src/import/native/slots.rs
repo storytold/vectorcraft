@@ -228,10 +228,13 @@ pub(super) fn text_objects(nodes: &[Arc<Node>], on: bool, shown: &mut Vec<Vec<Ar
     }
 }
 
-/// `n` and what it holds with ids of `doc`.
+/// `n` and what it holds, its opacity mask's art included, with ids of `doc`.
 fn reid(doc: &mut Document, n: &Arc<Node>) -> Arc<Node> {
     let mut n = n.as_ref().clone();
     n.id = doc.alloc_id();
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        mask.art = reid(doc, &mask.art);
+    }
     if let Some(children) = n.children_mut() {
         for c in children.iter_mut() {
             *c = reid(doc, c);
