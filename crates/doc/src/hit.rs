@@ -662,6 +662,12 @@ pub fn hit_test(doc: &Document, p: Point, opt: HitOptions) -> Option<Hit> {
     hit_test_skipping(doc, p, opt, &|_| false, true)
 }
 
+/// Topmost editable object under `p`, and whether the hit came only from the optional
+/// unfilled-interior pass. The first result is otherwise the same as [`hit_test`].
+pub fn hit_test_with_unfilled_interior_origin(doc: &Document, p: Point, opt: HitOptions) -> (Option<Hit>, bool) {
+    hit_test_skipping_with_unfilled_interior_origin(doc, p, opt, &|_| false, true)
+}
+
 /// Topmost editable painted fill under `p`, even when a stroke is in front of it.
 pub fn hit_test_fill(doc: &Document, p: Point, opt: HitOptions) -> Option<Hit> {
     if opt.outline || opt.path_only {
@@ -1162,13 +1168,30 @@ fn object_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes, editab
 /// only when the first, without it, hits nothing and passes an unfilled closed path holding `p`
 /// ([`InteriorProbe`]).
 fn hit_test_skipping(doc: &Document, p: Point, opt: HitOptions, skip: &dyn Fn(NodeId) -> bool, editable_only: bool) -> Option<Hit> {
+    hit_test_skipping_with_unfilled_interior_origin(doc, p, opt, skip, editable_only).0
+}
+
+/// The hit and whether it came from the optional interior-only pass. Keeping both passes here
+/// preserves `InteriorProbe`'s bounded discovery walk and avoids repeating a full hit test.
+fn hit_test_skipping_with_unfilled_interior_origin(
+    doc: &Document,
+    p: Point,
+    opt: HitOptions,
+    skip: &dyn Fn(NodeId) -> bool,
+    editable_only: bool,
+) -> (Option<Hit>, bool) {
     let probe = InteriorProbe::open(opt.unfilled_interiors && !opt.path_only && !opt.outline);
     let painted = hit_test_walk(doc, p, HitOptions { unfilled_interiors: false, ..opt }, skip, editable_only);
-    if painted.is_some() || !opt.unfilled_interiors || opt.path_only || opt.outline || !probe.seen() {
-        return painted;
+    if painted.is_some() {
+        return (painted, false);
+    }
+    if !opt.unfilled_interiors || opt.path_only || opt.outline || !probe.seen() {
+        return (None, false);
     }
     drop(probe);
-    hit_test_walk(doc, p, opt, skip, editable_only)
+    let interior = hit_test_walk(doc, p, opt, skip, editable_only);
+    let found_interior = interior.is_some();
+    (interior, found_interior)
 }
 
 /// One walk of [`hit_test_skipping`], with `opt` as given.

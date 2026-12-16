@@ -864,6 +864,27 @@ fn hovering_labels_the_centre_and_anchors_and_a_press_grabs_by_them() {
     assert!(!t.overlays(&off).iter().any(|o| matches!(o, Overlay::Label { .. })));
 }
 
+/// An unselected unfilled path shows its center guide without making its interior a press target.
+#[test]
+fn hovering_labels_an_unselected_unfilled_shapes_center_without_selecting_it() {
+    let (d, _) = doc_with_live_rect();
+    let selection = Selection::default();
+    let p = paint();
+    let cx = cx(&d, &selection, &p);
+    let center = Point::new(150.0, 150.0);
+    let mut t = SelectionTool::default();
+
+    t.pointer(&cx, &ev(PointerKind::Move, center.x, center.y));
+    assert!(
+        t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Label { p, text, .. } if *p == center && text == "center")),
+        "the unfilled path's center should be identified"
+    );
+
+    let press = t.pointer(&cx, &ev(PointerKind::Down, center.x, center.y));
+    assert!(press.is_empty(), "the guide label must not turn the interior into a selection hit: {press:?}");
+    assert!(matches!(t.overlays(&cx).first(), Some(Overlay::SelectionMarquee { .. })), "the ordinary marquee still starts");
+}
+
 /// [`doc_with_rect`] (100, 100)–(200, 200), selected, and a second rectangle `other`.
 fn two_rects(other: Rect) -> (vectorcraft_doc::Document, NodeId, NodeId) {
     let (mut d, a) = doc_with_rect();

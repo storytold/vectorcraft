@@ -581,11 +581,12 @@ struct Measured {
 }
 
 type HoverPoint = Option<(Point, &'static str)>;
+type HoverPoints = (HoverPoint, HoverPoint);
 type ScopedAnchors = (Option<NodeId>, std::sync::Arc<[(NodeId, Point)]>);
 
 struct MeasuredHoverPoint {
     key: HoverPointKey,
-    point: HoverPoint,
+    points: HoverPoints,
 }
 
 #[derive(PartialEq)]
@@ -1426,8 +1427,19 @@ impl SelectionTool {
     /// press there grabs the object by that point, so with Smart Guides or View → Snap to Point
     /// that point is the one that snaps (#1274).
     fn hover_point(cx: &ToolContext, p: Point) -> HoverPoint {
+        Self::hover_points(cx, p).0
+    }
+
+    /// The point and label to show while the pointer moves. This can include a center cue that is
+    /// deliberately not a press target when Select Inside Unfilled Shapes is off.
+    fn hover_label_point(cx: &ToolContext, p: Point) -> HoverPoint {
+        Self::hover_points(cx, p).1
+    }
+
+    /// Measure the press target and display label together so their hit walk and bounds are shared.
+    fn hover_points(cx: &ToolContext, p: Point) -> HoverPoints {
         if !cx.smart_guides && !cx.snap_to_point {
-            return None;
+            return (None, None);
         }
         let reach = cx.tol(HOVER_REACH);
         let Some(memo) = cx.preview_memo else {
@@ -1450,30 +1462,47 @@ impl SelectionTool {
             && let Some(kept) = &PreviewMemo::current(&mut state, cx).hover_point
             && kept.key == key
         {
-            return kept.point;
+            return kept.points;
         }
         let live = vectorcraft_doc::hit::live_inputs();
-        let point = Self::measure_hover_point(cx, p, reach);
+        let points = Self::measure_hover_point(cx, p, reach);
         if let Ok(mut state) = memo.0.try_borrow_mut() {
             let entry = PreviewMemo::current(&mut state, cx);
             if entry.live == live {
-                entry.hover_point = Some(MeasuredHoverPoint { key, point });
+                entry.hover_point = Some(MeasuredHoverPoint { key, points });
             }
         }
-        point
+        points
     }
 
-    /// Find the guide point when the pointer, document, selection or relevant settings changed.
-    fn measure_hover_point(cx: &ToolContext, p: Point, reach: f64) -> HoverPoint {
+    /// Find the press target and optional display-only unfilled center when relevant state changed.
+    fn measure_hover_point(cx: &ToolContext, p: Point, reach: f64) -> HoverPoints {
         #[cfg(test)]
         tests::HOVER_POINTS_MEASURED.with(|count| count.set(count.get() + 1));
+        let options = cx.selection_hit_options();
+        // Reuse the selection hit walk to find an unfilled closed path under the pointer. The
+        // resulting center is a guide label only; a press still uses the original preference.
+        let probe_unfilled = cx.smart_guides && !options.unfilled_interiors && !options.path_only && !options.outline;
         // The hit and the object that a press at `p` moves, found as the press finds them: a
         // selected Shaper original shape while a mask or a pattern is edited
         // ([`selected_source_hit`]), else the art under `p`.
-        let (hit, scope) = match selected_source_hit(cx, p) {
-            Some((h, sources)) => (Some(h), Some(sources)),
-            None => (hit_test(cx.doc, p, cx.selection_hit_options()), cx.isolation),
+        let (hit, scope, interior_only) = match selected_source_hit(cx, p) {
+            Some((h, sources)) => (Some(h), Some(sources), false),
+            None if probe_unfilled => {
+                let (hit, interior_only) = vectorcraft_doc::hit::hit_test_with_unfilled_interior_origin(
+                    cx.doc,
+                    p,
+                    vectorcraft_doc::hit::HitOptions { unfilled_interiors: true, ..options },
+                );
+                (hit, cx.isolation, interior_only)
+            }
+            None => (hit_test(cx.doc, p, options), cx.isolation, false),
         };
+        let label_only_center = if interior_only { hit.as_ref().map(|h| h.top_object(scope)) } else { None };
+        // When the preference is off, a hit explicitly produced by the interior-only pass is not
+        // actionable. Painted hits (including effect-painted unfilled paths) and selected-source
+        // hits retain their ordinary press behavior.
+        let hit = if interior_only { None } else { hit };
         let under = hit.as_ref().map(|h| h.top_object(scope));
         // The anchor of `n` (object `id`) near `p`: the hit path's first, when it is inside `id`,
         // then any of the other paths `id` holds.
@@ -1488,7 +1517,7 @@ impl SelectionTool {
         let under = kept.or(under);
         let selected = if hit.is_none() || kept.is_some() { &cx.selection.objects[..] } else { &[] };
         with_object_bounds(cx, |bounds| {
-            under.into_iter().chain(selected.iter().copied()).find_map(|id| {
+            let point = under.into_iter().chain(selected.iter().copied()).find_map(|id| {
                 let n = cx.doc.node(id)?;
                 let anchor = anchor_of(id, n);
                 anchor.map(|q| (q, "anchor")).or_else(|| {
@@ -1498,7 +1527,14 @@ impl SelectionTool {
                     let c = bounds(id)?.center();
                     (c.distance(p) <= reach).then_some((c, "center"))
                 })
-            })
+            });
+            let label = point.or_else(|| {
+                label_only_center.and_then(|id| {
+                    let center = bounds(id)?.center();
+                    (center.distance(p) <= reach).then_some((center, "center"))
+                })
+            });
+            (point, label)
         })
     }
 
@@ -1827,7 +1863,7 @@ impl Tool for SelectionTool {
         let m = ev.mods;
         self.hover = None;
         if matches!(ev.kind, PointerKind::Move) && matches!(self.state, State::Idle) {
-            self.hover = Self::hover_point(cx, p);
+            self.hover = Self::hover_label_point(cx, p);
         }
         match (ev.kind, self.state.clone()) {
             (PointerKind::DoubleClick, _) => self.double_click(cx, p, m),
