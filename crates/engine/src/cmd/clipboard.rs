@@ -10,6 +10,7 @@
 //! text besides it (see `flavours`).
 
 mod flavours;
+pub mod objects;
 pub(crate) mod resources;
 mod table;
 
