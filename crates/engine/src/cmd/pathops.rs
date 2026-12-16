@@ -1845,7 +1845,23 @@ pub(crate) fn try_outline_strokes(d: &mut Document, brushes: &[vectorcraft_brush
     if !source.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if outlinable(st))) {
         return Ok(None);
     }
-    if has_transform_art(source) {
+    // The object's live Outline Stroke effects are checked on the original path before reshaping
+    // replaces a failed outline with what is left of it. Transform art reshapes each copy on its
+    // own, so there only the effects before the first Transform effect are checked on the path.
+    let transform_art = has_transform_art(source);
+    let effects = &source.appearance.effects;
+    let checked = if transform_art {
+        &effects[..effects.iter().position(|e| e.visible && e.id == "distort.transform").unwrap_or(effects.len())]
+    } else {
+        &effects[..]
+    };
+    if checked.iter().any(is_live_outline)
+        && let Some((original, _)) = node_path(source)
+    {
+        let ctx = GeomContext { doc: Some(d), ..GeomContext::of(source) };
+        check_live_outline(checked, &original, &ctx)?;
+    }
+    if transform_art {
         let Some(mut art) = reshape(Some(&*d), source, None) else { return Ok(None) };
         outline_member_strokes(d, brushes, &mut art)?;
         return Ok(Some(d.reid(&art)));
@@ -1853,12 +1869,6 @@ pub(crate) fn try_outline_strokes(d: &mut Document, brushes: &[vectorcraft_brush
     let reshaped = reshaped(d, source);
     let l = reshaped.as_ref().unwrap_or(source);
     let Some((path, rule)) = node_path(l) else { return Ok(None) };
-    if reshaped.is_some()
-        && let Some((original, _)) = node_path(source)
-    {
-        let ctx = GeomContext { doc: Some(d), ..GeomContext::of(source) };
-        check_live_outline(&source.appearance.effects, &original, &ctx)?;
-    }
     let ctx = GeomContext::of(l);
     // A fill belongs to the source path, whether open or closed. Converting its stroke
     // preserves that fill on a separate copy (including compound member geometry).
