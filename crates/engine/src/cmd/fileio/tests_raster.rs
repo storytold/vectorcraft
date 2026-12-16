@@ -376,18 +376,7 @@ fn rasterize_transparent_bitmap_distinguishes_target_opacity_from_pixel_alpha() 
 #[test]
 fn a_large_transparent_bitmap_effect_is_cut_off_on_its_own_pixels_in_exports() {
     for blur in [false, true] {
-        let mut s = session(100.0, 100.0, 1);
-        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
-        s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
-        let id = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
-        s.execute("transparency.set", &json!({"ids": [id], "opacity": 40})).unwrap();
-        s.execute("select.set", &json!({"ids": [id]})).unwrap();
-        s.execute("object.group", &json!({})).unwrap();
-        let params = json!({"colorModel": "bitmap", "background": "transparent", "useDocumentResolution": false, "resolution": 2400});
-        s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
-        if blur {
-            s.execute("effect.apply", &json!({"effect": "blur.gaussian", "params": {"radius": 0.1}})).unwrap();
-        }
+        let mut s = large_transparent_bitmap(blur);
         let out = s.execute("document.export", &json!({"format": "png", "ppi": 72, "background": "transparent"})).unwrap();
         assert_eq!(out["warnings"], json!([]), "a completed banded draw has no warning");
         let png = rgba(&b64(&out));
@@ -409,6 +398,56 @@ fn a_large_transparent_bitmap_effect_is_cut_off_on_its_own_pixels_in_exports() {
         let shown = rgba(&b64(&s.execute("document.export", &json!({"format": "png", "ppi": 72, "background": "transparent"})).unwrap()));
         assert_eq!(shown.get_pixel(50, 50).0, [0; 4], "PDF");
     }
+}
+
+/// An opaque black 20 pt square covers the top-left corner of a 100 pt square of 40% black.
+/// The group has a transparent Bitmap Rasterize at 2400 ppi (more than 8.4 million pixels),
+/// followed by a Gaussian Blur when `blur` is set.
+fn large_transparent_bitmap(blur: bool) -> Session {
+    let mut s = session(100.0, 100.0, 1);
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    let opaque = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    s.execute("transparency.set", &json!({"ids": [id], "opacity": 40})).unwrap();
+    s.execute("select.set", &json!({"ids": [id, opaque]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    let params = json!({"colorModel": "bitmap", "background": "transparent", "useDocumentResolution": false, "resolution": 2400});
+    s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+    if blur {
+        s.execute("effect.apply", &json!({"effect": "blur.gaussian", "params": {"radius": 0.1}})).unwrap();
+    }
+    s
+}
+
+/// Save for Web cuts a large transparent Bitmap Rasterize off on the image's own pixels: the 40%
+/// black art is clear in a PNG-24.
+#[test]
+fn save_for_web_cuts_a_large_bitmap_effect_off_on_its_own_pixels() {
+    let mut s = large_transparent_bitmap(false);
+    let out = s.execute("document.exportForWeb", &json!({"format": "png24"})).unwrap();
+    let png = rgba(&vectorcraft_format::base64_decode(out["files"][0]["dataBase64"].as_str().unwrap()).unwrap());
+    assert_eq!(png.dimensions(), (100, 100));
+    assert_eq!(png.get_pixel(50, 50).0, [0; 4], "Save for Web PNG-24 cuts the art off on the image's own pixels");
+    assert_eq!(png.get_pixel(10, 10).0, [0, 0, 0, 255], "Save for Web PNG-24 keeps the opaque art");
+}
+
+/// Print as Bitmap cuts a large transparent Bitmap Rasterize off on the image's own pixels: the
+/// 40% black art leaves the printed image white.
+#[test]
+fn print_as_bitmap_cuts_a_large_bitmap_effect_off_on_its_own_pixels() {
+    let s = large_transparent_bitmap(false);
+    let set: vectorcraft_pdf::PrintSettings = serde_json::from_value(json!({"advanced": {"printAsBitmap": true}})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let bitmap = crate::cmd::printadvanced::prepare("file.print", doc, &set, &s.prefs.flattener_presets, false).unwrap().unwrap();
+    let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), ..Default::default() };
+    let img = vectorcraft_render::Renderer::new().render_region_with(&bitmap, craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0), 1.0, &opts);
+    let at = (50 * img.width as usize + 50) * 4;
+    let printed = &img.pixels[at..at + 4];
+    assert!(printed.iter().all(|&c| c >= 250), "Print as Bitmap cuts the art off on the image's own pixels: {printed:?}");
+    let at = (10 * img.width as usize + 10) * 4;
+    let printed = &img.pixels[at..at + 4];
+    assert!(printed[..3].iter().all(|&c| c <= 5) && printed[3] == 255, "Print as Bitmap keeps the opaque art: {printed:?}");
 }
 
 fn rasterize_with_incomplete_mask() -> Session {
