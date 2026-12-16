@@ -826,8 +826,7 @@ fn perspective_type_visual_bounds_use_the_larger_character_stroke_margin_on_both
     assert_eq!(n.visual_bounds(), Some(projected.inflate(margins.x, margins.x)));
 }
 
-/// Type in perspective draws as outlines in document space, where an outward contour keeps its
-/// distance: scaled-down type grows its visual bounds by the whole distance, on fills and strokes.
+/// Projected type keeps the full outward contour distance on fills and strokes at any scale.
 #[test]
 fn perspective_type_visual_bounds_keep_the_whole_contour_distance() {
     use crate::color::{Color, ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
@@ -838,9 +837,9 @@ fn perspective_type_visual_bounds_keep_the_whole_contour_distance() {
     }));
     let fill = CharStyle { fill: contour.clone(), ..Default::default() };
     let stroke = CharStyle { stroke: contour, stroke_width: 4.0, ..Default::default() };
-    for (style, grow, flat_grow) in [(fill, 20.0, 5.0), (stroke, 20.5, 5.5)] {
+    for (style, scale, grow, flat_grow) in [(fill, 0.25, 20.0, 5.0), (stroke.clone(), 0.25, 20.5, 5.5), (stroke, 2.0, 24.0, 44.0)] {
         let mut t = TextObject::point(craft_geom::Point::new(0.0, 0.0), "Ab", style);
-        t.xf = Affine::scale(0.25) * t.xf;
+        t.xf = Affine::scale(scale) * t.xf;
         let mut n = Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
         let flat = n.geometric_bounds().unwrap();
         assert_eq!(n.visual_bounds(), Some(flat.inflate(flat_grow, flat_grow)), "unprojected type scales the contour");

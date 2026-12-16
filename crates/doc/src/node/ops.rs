@@ -618,17 +618,15 @@ impl Node {
         })
     }
 
-    /// Returns the horizontal and vertical character stroke margins, or zero for objects other
-    /// than type. Projected type uses the largest of the two axis margins and the uniform text
-    /// stroke outset on both axes.
+    /// Returns the character stroke margins by axis, or zero for objects other than type.
+    /// Projected type uses the outlined stroke margin on both axes.
     pub fn char_stroke_outsets(&self) -> Vec2 {
         let NodeKind::Text(t) = &self.kind else { return Vec2::ZERO };
-        let chars = t.char_stroke_outsets();
         if self.projection().is_some() {
-            let margin = chars.x.max(chars.y).max(t.char_stroke_outset());
+            let margin = t.outlined_char_stroke_outset();
             Vec2::new(margin, margin)
         } else {
-            chars
+            t.char_stroke_outsets()
         }
     }
 
