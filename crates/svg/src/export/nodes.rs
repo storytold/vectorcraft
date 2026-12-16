@@ -365,25 +365,7 @@ impl Writer<'_> {
             && !items.iter().any(|i| pixel_gradient(i.paint(), matches!(i, AppearanceItem::Fill(_))).is_some())
             && plans.iter().flatten().all(|p| matches!(p, StrokePlan::Written(Written { shape: WrittenShape::Stroke { .. }, side: None })));
         if simple {
-            let mut p = Props::new();
-            match items.iter().find_map(|i| if let AppearanceItem::Fill(f) = i { Some(f) } else { None }) {
-                Some(f) => self.fill_props(f, rule, bounds, &mut p),
-                None => {
-                    p.push(("fill", "none".into()));
-                    if rule == FillRule::EvenOdd {
-                        p.push(("fill-rule", "evenodd".into()));
-                    }
-                }
-            }
-            if let Some(s) = items.iter().find_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s) } else { None }) {
-                self.stroke_props(s, s.width, paint_bounds(s), &mut p);
-                if matches!(items.first(), Some(AppearanceItem::Stroke(_))) && fills == 1 {
-                    p.push(("paint-order", "stroke".into()));
-                }
-            }
-            p.extend(css::transparency(n));
-            let a = self.attrs(&p);
-            self.line(&format!("<{tag}{id}{geom}{a}/>"));
+            self.simple_shape(n, (tag, &geom), &id, &items, fills, paint);
             return;
         }
         let a = self.attrs(&css::transparency(n));
@@ -549,6 +531,31 @@ impl Writer<'_> {
         }
         self.depth -= 1;
         self.line("</g>");
+    }
+
+    /// Writes a shape with its fill and stroke in one SVG element.
+    fn simple_shape(&mut self, n: &Node, element: (&str, &str), id: &str, items: &[&AppearanceItem], fills: usize, paint: ShapePaint) {
+        let (tag, geom) = element;
+        let ShapePaint { rule, bounds, .. } = paint;
+        let mut p = Props::new();
+        match items.iter().find_map(|i| if let AppearanceItem::Fill(f) = i { Some(f) } else { None }) {
+            Some(f) => self.fill_props(f, rule, bounds, &mut p),
+            None => {
+                p.push(("fill", "none".into()));
+                if rule == FillRule::EvenOdd {
+                    p.push(("fill-rule", "evenodd".into()));
+                }
+            }
+        }
+        if let Some(s) = items.iter().find_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s) } else { None }) {
+            self.stroke_props(s, s.width, bounds.map(|b| s.paint_bounds(b)), &mut p);
+            if matches!(items.first(), Some(AppearanceItem::Stroke(_))) && fills == 1 {
+                p.push(("paint-order", "stroke".into()));
+            }
+        }
+        p.extend(css::transparency(n));
+        let a = self.attrs(&p);
+        self.line(&format!("<{tag}{id}{geom}{a}/>"));
     }
 
     /// A stroke whose gradient runs along or across it ([`stroke::written_slices`]): a group (with
