@@ -10482,6 +10482,10 @@ fn wall_clock_hits(file: &File) -> Vec<Hit> {
     let active = |at| !disabled.iter().any(|&(from, to)| from <= at && at <= to);
     let time_modules = time_module_imports(m, &modules, &file.cfgs, &active);
     let tokio_path = |at| tokio_instant_path(m, at, &time_modules, &modules);
+    let rebound_clock_roots: Vec<_> = ["std", "tokio"]
+        .into_iter()
+        .flat_map(|name| clock_root_bindings(m, name, &modules).into_iter().map(move |binding| (name, binding)))
+        .collect();
     let tokio_clock_uses: Vec<_> =
         words(m, b"Instant", 0, m.len()).into_iter().filter(|&at| active(at) && tokio_path(at)).map(|at| modules.at(at)).collect();
     let functions = words(m, b"fn", 0, m.len());
@@ -10521,12 +10525,18 @@ fn wall_clock_hits(file: &File) -> Vec<Hit> {
             Some((ty, module, block, at))
         })
         .collect();
-    // The parameter lists of the functions in test code, by the opening brace of their bodies.
-    let params: Vec<(usize, Option<(usize, usize)>)> = functions
+    // The parameter and generic lists in test code, by the opening brace of the function body.
+    let signatures: Vec<_> = functions
         .iter()
         .copied()
         .filter(|&at| in_regions(&file.regions, at))
-        .filter_map(|at| item_at(m, at).map(|(_, _, open, _)| (open, fn_params(m, at, open))))
+        .filter_map(|at| {
+            let (name, _, open, _) = item_at(m, at)?;
+            let start = skip_ws(m, at + 2);
+            let end = start + name.len() + if m[start..].starts_with(b"r#") { 2 } else { 0 };
+            let generics = [generic_span(m, end, open), associated_generics(m, at)];
+            Some((open, fn_params(m, end, open, generics[0]), generics))
+        })
         .collect();
     // The bodies of the functions in test code, for the locals an assertion reads.
     let bodies: Vec<(usize, usize)> = functions
@@ -10605,13 +10615,16 @@ fn wall_clock_hits(file: &File) -> Vec<Hit> {
             // An `.elapsed()` whose receiver cannot be resolved reads the clock unless the module uses Tokio's `Instant`.
             let module_elapsed =
                 !tokio_clock_uses.contains(&module) && !time_modules.iter().any(|i| i.item == "Instant" && i.tokio && i.visible_in(a.at, module));
+            let signature = body.and_then(|&(open, _)| signatures.iter().find(|&&(o, _, _)| o == open));
             let scope = ElapsedScope {
                 body: body.copied(),
-                params: body.and_then(|&(open, _)| params.iter().find(|&&(o, _)| o == open)).and_then(|&(_, p)| p),
+                params: signature.and_then(|&(_, params, _)| params),
+                generics: signature.map_or([None; 2], |&(_, _, generics)| generics),
                 active: &binding_active_at,
                 gated: &gated,
                 off_in_tests: &off_in_tests,
                 tokio_path: &tokio_path,
+                rebound_clock_roots: &rebound_clock_roots,
                 imports: &time_modules,
                 modules: &modules,
                 own_elapsed: &own_elapsed,
@@ -10793,6 +10806,8 @@ struct ElapsedScope<'a> {
     body: Option<(usize, usize)>,
     /// That function's parameter list, from its `(` to its `)`.
     params: Option<(usize, usize)>,
+    /// The generic lists of the function and of its enclosing impl or trait.
+    generics: [Option<(usize, usize)>; 2],
     /// Whether a `let` at an offset is bound in every build that has the second offset.
     active: &'a dyn Fn(usize, usize) -> bool,
     /// Whether an offset is under a cfg gate that may be off in a test build and that does not
@@ -10801,6 +10816,7 @@ struct ElapsedScope<'a> {
     /// Whether an offset is under a cfg gate that is off in every test build.
     off_in_tests: &'a dyn Fn(usize) -> bool,
     tokio_path: &'a dyn Fn(usize) -> bool,
+    rebound_clock_roots: &'a [(&'static str, ClockRootBinding)],
     imports: &'a [TimeImport],
     modules: &'a ModuleIndex,
     /// The types that the file gives an `elapsed` method of their own.
@@ -10812,6 +10828,19 @@ struct ElapsedScope<'a> {
 type OwnElapsed<'a> = (&'a [u8], Option<usize>, Option<(usize, usize)>, usize);
 
 impl ElapsedScope<'_> {
+    fn rebinds_clock_root(&self, name: &str, at: usize, absolute: bool) -> bool {
+        let module = self.modules.at(at);
+        self.rebound_clock_roots.iter().any(|&(root, binding)| {
+            root == name
+                && match binding {
+                    ClockRootBinding::ExternPrelude => true,
+                    ClockRootBinding::Local { module: declared_in, block } => {
+                        !absolute && module == declared_in && block.is_none_or(|(open, close)| open < at && at < close)
+                    }
+                }
+        })
+    }
+
     /// The nearest `impl` that gives the type `name`, used at `at`, an `elapsed` method of its own
     /// in every build that has `at`: `Some(Some(open))` for one in an enclosing block that opens at
     /// `open`, `Some(None)` for one at module level.
@@ -10893,16 +10922,28 @@ fn local_receiver(m: &[u8], name: &[u8], at: usize, scope: &ElapsedScope<'_>, ho
     };
     let body = &m[open..=close];
     let decl = let_binding_for(body, name, at - open, &|x| (scope.active)(x + open, at));
-    // A later `let` under a cfg gate may bind the receiver instead in some builds.
-    if let_binding_for(body, name, at - open, &|_| true) != decl {
-        return Receiver::Unknown;
+    // A later `let` under a cfg gate may bind the receiver instead in some test builds. A `let`
+    // under a gate that is off in every test build (`#[cfg(not(test))]`) does not, but an edit to
+    // its gate can change the binding, so its statement decides the receiver too.
+    let mut skipped = vec![];
+    let mut pos = at - open;
+    loop {
+        match let_binding_for(body, name, pos, &|_| true) {
+            later if later == decl => break,
+            Some(later) if (scope.off_in_tests)(later + open) => {
+                skipped.push((open + later, statement_end(m, open + later)));
+                pos = later;
+            }
+            _ => return Receiver::Unknown,
+        }
     }
     let inner = inner_binding(body, &String::from_utf8_lossy(name), at - open);
-    match (decl, inner) {
+    let receiver = match (decl, inner) {
         (Some(decl), inner) if inner.is_none_or(|inner| inner < decl) => let_receiver(m, open + decl, scope, hops),
         (None, None) => param_receiver(m, name, scope),
         _ => Receiver::Unknown,
-    }
+    };
+    skipped.into_iter().fold(receiver, Receiver::with)
 }
 
 /// Whether the plain local that the `let` at `at` binds holds a clock reading. `hops` counts the
@@ -11046,21 +11087,32 @@ fn typed_clock(m: &[u8], start: usize, end: usize, scope: &ElapsedScope<'_>) -> 
 
 /// The clock that the type path in `m[start..end]` names for certain, with the spans that decide
 /// it, or the [`Receiver`] that a nearer declaration decides: a type with its own `elapsed`, or a
-/// type, alias or cfg-gated import that may name another type. The spans are the import's and
-/// those of same-named declarations in scope that no test build has, whose gates decide too.
+/// type, alias or cfg-gated import that may name another type. The spans include generic parameter
+/// lists and same-named declarations in scope that no test build has.
 fn resolved_path_clock<'a>(m: &[u8], start: usize, end: usize, scope: &ElapsedScope<'a>) -> Result<(PathClock<'a>, Vec<(usize, usize)>), Receiver> {
     if start >= end || !m[start..end].iter().all(|&c| is_ident(c) || c == b':' || c.is_ascii_whitespace()) {
         return Err(Receiver::Unknown);
     }
     let path = norm(&m[start..end]);
+    let absolute = path.starts_with("::");
     let path = path.trim_start_matches("::");
+    if path.split_once("::").is_some_and(|(root, _)| scope.rebinds_clock_root(root, start, absolute)) {
+        return Err(Receiver::Unknown);
+    }
     let last = path.rsplit("::").next().unwrap_or(path).as_bytes();
     let clock = path_clock(m, end, start, scope.tokio_path, scope.imports, scope.modules);
-    let mut sources = import_sources(match &clock {
+    let import_spans = import_sources(match &clock {
         Some(PathClock::Std(import) | PathClock::Tokio(import)) => *import,
         None => None,
     });
-    if !path.contains("::") {
+    let mut sources = vec![];
+    if !absolute && !path.contains("::") {
+        for span in scope.generics.into_iter().flatten() {
+            if declares_generic(m, span, last) {
+                return Err(Receiver::Unknown);
+            }
+            sources.push(span);
+        }
         let import_open = match &clock {
             Some(PathClock::Std(Some(i)) | PathClock::Tokio(Some(i))) => Some(i.open),
             _ => None,
@@ -11078,8 +11130,19 @@ fn resolved_path_clock<'a>(m: &[u8], start: usize, end: usize, scope: &ElapsedSc
             .max()
             .map(|(_, rank)| rank);
         match nearest {
-            // An alias or a type of the same name may name another type.
-            Some(2 | 1) => return Err(Receiver::Unknown),
+            // An alias of a qualified path to a clock type (`type Clock = std::time::Instant;`) names
+            // that clock. The import it shadows does not decide the receiver.
+            Some(2) => {
+                return match alias.and_then(|block| alias_clock(m, last, start, block, scope)) {
+                    Some((clock, alias_sources)) => {
+                        sources.extend(alias_sources);
+                        Ok((clock, sources))
+                    }
+                    None => Err(Receiver::Unknown),
+                };
+            }
+            // Another alias or a type of the same name may name another type.
+            Some(1) => return Err(Receiver::Unknown),
             Some(3) => return Err(Receiver::NotClock),
             _ => {}
         }
@@ -11095,9 +11158,104 @@ fn resolved_path_clock<'a>(m: &[u8], start: usize, end: usize, scope: &ElapsedSc
         // no `use` of its own) or an alias may not be the standard one.
         Some(PathClock::Std(None)) if !matches!(path, "std::time::Instant" | "std::time::SystemTime") => Err(Receiver::Unknown),
         Some(PathClock::Std(Some(import))) if import.sources.is_empty() => Err(Receiver::Unknown),
-        Some(clock) => Ok((clock, sources)),
+        Some(clock) => Ok((clock, import_spans.into_iter().chain(sources).collect())),
         None => Err(Receiver::Unknown),
     }
+}
+
+#[derive(Clone, Copy)]
+enum ClockRootBinding {
+    Local { module: Option<usize>, block: Option<(usize, usize)> },
+    ExternPrelude,
+}
+
+/// The scopes where the file binds `name` to a module or imports another item under that name.
+fn clock_root_bindings(m: &[u8], name: &str, modules: &ModuleIndex) -> Vec<ClockRootBinding> {
+    let same_name = |ident: &str| ident.strip_prefix("r#").unwrap_or(ident) == name;
+    let modules_named = words(m, b"mod", 0, m.len()).into_iter().filter(|&at| {
+        let start = skip_ws(m, at + 3);
+        let start = start + if m[start..].starts_with(b"r#") { 2 } else { 0 };
+        let (_, end) = name_at(m, start);
+        &m[start..end] == name.as_bytes()
+    });
+    let imports = words(m, b"use", 0, m.len()).into_iter().filter(|&at| {
+        let tree = norm_words(&m[at + 3..statement_end(m, at)]);
+        use_leaves(&tree).iter().any(|leaf| {
+            if let Some((_, alias)) = leaf.rsplit_once(" as ") {
+                same_name(alias)
+            } else {
+                let path = leaf.trim_start_matches("::");
+                path.rsplit_once("::")
+                    .is_some_and(|(prefix, ident)| same_name(ident) || ident == "self" && prefix.rsplit("::").next().is_some_and(same_name))
+            }
+        })
+    });
+    let mut bindings: Vec<_> = modules_named
+        .chain(imports)
+        .filter_map(|at| {
+            let block = match declaration_block(m, at, at)? {
+                0 => None,
+                open => Some((open, matching(m, open)?)),
+            };
+            Some(ClockRootBinding::Local { module: modules.at(at), block })
+        })
+        .collect();
+    if words(m, b"extern", 0, m.len()).into_iter().any(|at| {
+        let start = skip_ws(m, at + 6);
+        if !m[start..].starts_with(b"crate") || !m.get(start + 5).is_some_and(u8::is_ascii_whitespace) {
+            return false;
+        }
+        let declaration = norm_words(&m[start + 5..statement_end(m, start + 5)]);
+        declaration.rsplit_once(" as ").is_some_and(|(krate, alias)| !same_name(krate) && same_name(alias)) && enclosing_block(m, at).is_none()
+    }) {
+        bindings.push(ClockRootBinding::ExternPrelude);
+    }
+    bindings
+}
+
+/// The opening and closing angle brackets of a generic parameter list at `from`.
+fn generic_span(m: &[u8], from: usize, to: usize) -> Option<(usize, usize)> {
+    let open = skip_ws(&m[..to], from);
+    if open >= to || m[open] != b'<' {
+        return None;
+    }
+    let close = angle_end(&m[..to], open) - 1;
+    (m[close] == b'>').then_some((open, close))
+}
+
+/// Whether the generic parameter list declares the type parameter `name`.
+fn declares_generic(m: &[u8], (open, close): (usize, usize), name: &[u8]) -> bool {
+    let (mut at, mut depth, mut first) = (open + 1, 0usize, true);
+    while at < close {
+        let c = m[at];
+        if depth == 0 && first && is_ident(c) {
+            let start = at + if m[at..close].starts_with(b"r#") { 2 } else { 0 };
+            let (_, end) = name_at(&m[..close], start);
+            if &m[at..end] != b"const" && &m[start..end] == name {
+                return true;
+            }
+            first = false;
+            at = end;
+            continue;
+        }
+        match c {
+            b'#' if first && depth == 0 && m.get(at + 1) == Some(&b'[') => {
+                let Some(end) = matching(&m[..close], at + 1) else { return false };
+                at = end;
+            }
+            b'<' => depth += 1,
+            b'>' if m[at - 1] != b'-' => depth = depth.saturating_sub(1),
+            b'(' | b'[' | b'{' => {
+                let Some(end) = matching(&m[..close], at) else { return false };
+                at = end;
+            }
+            b',' if depth == 0 => first = true,
+            c if !c.is_ascii_whitespace() => first = false,
+            _ => {}
+        }
+        at += 1;
+    }
+    false
 }
 
 /// The type a value expression builds when the whole expression is `Fake`, `Fake { … }` or
@@ -11121,6 +11279,52 @@ fn block_header(mut header: &[u8]) -> Option<&[u8]> {
         header = header[matching(header, 1)? + 1..].trim_ascii_start();
     }
     Some(header)
+}
+
+/// The angle brackets of the generic parameter list on the block that holds the method.
+fn associated_generics(m: &[u8], at: usize) -> Option<(usize, usize)> {
+    let (open, _) = enclosing_block(m, at)?;
+    // Skip const arguments as part of the header, even when they contain braces or semicolons.
+    let (mut brackets, mut angles) = (0usize, 0usize);
+    let start = (0..open)
+        .rev()
+        .find(|&i| match m[i] {
+            b')' | b']' => {
+                brackets += 1;
+                false
+            }
+            b'}' if brackets > 0 || angles > 0 => {
+                brackets += 1;
+                false
+            }
+            b'(' | b'[' | b'{' if brackets > 0 => {
+                brackets -= 1;
+                false
+            }
+            _ if brackets > 0 => false,
+            b'>' if m.get(i.wrapping_sub(1)) != Some(&b'-') => {
+                angles += 1;
+                false
+            }
+            b'<' if angles > 0 => {
+                angles -= 1;
+                false
+            }
+            b';' | b'{' | b'}' => true,
+            _ => false,
+        })
+        .map_or(0, |i| i + 1);
+    let header = m[start..open].trim_ascii_end();
+    let (keyword, rest) = associated_item_header(header)?;
+    let rest = if keyword == b"trait" {
+        let name = rest.strip_prefix(b"r#").unwrap_or(rest);
+        let len = name.iter().take_while(|&&c| is_ident(c) || !c.is_ascii()).count();
+        name[len..].trim_ascii_start()
+    } else {
+        rest
+    };
+    let start = start + header.len() - rest.len();
+    generic_span(m, start, open)
 }
 
 /// The type named by the inherent `impl` block whose body holds the item at `at`: `Fake` for
@@ -11154,19 +11358,24 @@ fn impl_self_type(m: &[u8], at: usize) -> Option<&[u8]> {
 /// Whether the block with this header is an `impl` or `trait` body, whose items are associated
 /// items: a bare name does not refer to them (`Clock` is not `Self::Clock`).
 fn associated_item_block(header: &[u8]) -> bool {
-    let Some(mut header) = block_header(header) else { return false };
+    associated_item_header(header).is_some()
+}
+
+/// The associated item's keyword and the text after it, with attributes and modifiers skipped.
+fn associated_item_header(header: &[u8]) -> Option<(&[u8], &[u8])> {
+    let mut header = block_header(header)?;
     loop {
         let end = header.iter().position(|&c| c.is_ascii() && !is_ident(c)).unwrap_or(header.len());
         let (keyword, rest) = header.split_at(end);
         header = rest.trim_ascii_start();
         match keyword {
-            b"impl" | b"trait" => return true,
+            b"impl" | b"trait" => return Some((keyword, header)),
             b"pub" if header.starts_with(b"(") => {
-                let Some(close) = matching(header, 0) else { return false };
+                let close = matching(header, 0)?;
                 header = header[close + 1..].trim_ascii_start();
             }
             b"pub" | b"unsafe" | b"auto" | b"default" | b"const" => {}
-            _ => return false,
+            _ => return None,
         }
     }
 }
@@ -11220,13 +11429,7 @@ fn declared_block(
             if !named || scope.modules.at(d) != module {
                 continue;
             }
-            let block = match enclosing_block(m, d) {
-                None => Some(0),
-                Some((open, start)) => {
-                    (matching(m, open).is_some_and(|close| open < at && at < close) && !associated_item_block(&m[start..open])).then_some(open)
-                }
-            };
-            let Some(block) = block else { continue };
+            let Some(block) = declaration_block(m, d, at) else { continue };
             if (scope.off_in_tests)(d) {
                 if import_open.is_none_or(|open| open <= block) {
                     skipped.push((d, type_declaration_end(m, start + name.len(), keyword)));
@@ -11239,21 +11442,58 @@ fn declared_block(
     nearest
 }
 
-/// The parameter list of the function whose `fn` is at `at` and whose body opens at `open`.
-fn fn_params(m: &[u8], at: usize, open: usize) -> Option<(usize, usize)> {
-    let mut depth = 0usize;
-    let paren = (at + 2..open).find(|&i| match m[i] {
-        b'<' => {
-            depth += 1;
-            false
+/// The opening brace of the block that holds the declaration at `d` when that block also holds
+/// `at`: 0 for a declaration at the top of the file, `None` for one out of scope at `at` or an
+/// associated item.
+fn declaration_block(m: &[u8], d: usize, at: usize) -> Option<usize> {
+    match enclosing_block(m, d) {
+        None => Some(0),
+        Some((open, start)) => {
+            (matching(m, open).is_some_and(|close| open < at && at < close) && !associated_item_block(&m[start..open])).then_some(open)
         }
-        b'>' if m[i - 1] != b'-' => {
-            depth = depth.saturating_sub(1);
-            false
-        }
-        b'(' => depth == 0,
-        _ => false,
-    })?;
+    }
+}
+
+/// The clock that the alias `name` declared in the block that opens at `block` names, for an alias
+/// of a qualified path to a clock type (`type Clock = std::time::Instant;`), resolved where the
+/// alias is declared, with the spans that decide it and the alias's own. An alias of any other
+/// type, one under a cfg gate that does not also cover `at`, or a block with more than one such
+/// alias that a test build may have gives `None`.
+fn alias_clock<'a>(m: &[u8], name: &[u8], at: usize, block: usize, scope: &ElapsedScope<'a>) -> Option<(PathClock<'a>, Vec<(usize, usize)>)> {
+    let module = scope.modules.at(at);
+    let aliases: Vec<_> = words(m, b"type", 0, m.len())
+        .into_iter()
+        .filter_map(|d| {
+            let start = skip_ws(m, d + 4);
+            let named = m[start..].starts_with(name) && !m.get(start + name.len()).is_some_and(|&c| is_ident(c) || !c.is_ascii());
+            (named && scope.modules.at(d) == module && declaration_block(m, d, at) == Some(block) && !(scope.off_in_tests)(d))
+                .then_some((d, start + name.len()))
+        })
+        .collect();
+    let [(d, name_end)] = aliases.as_slice() else { return None };
+    let (d, name_end) = (*d, *name_end);
+    let end = type_declaration_end(m, name_end, b"type");
+    let eq = skip_ws(m, name_end);
+    if (scope.gated)(d, at) || m.get(eq) != Some(&b'=') || end <= eq {
+        return None;
+    }
+    let target = skip_ws(m, eq + 1);
+    let target_end = target + m[target..end].trim_ascii_end().len();
+    let path = norm(&m[target..target_end]);
+    if !matches!(path.strip_prefix("::").unwrap_or(&path), "std::time::Instant" | "std::time::SystemTime" | "tokio::time::Instant") {
+        return None;
+    }
+    let (clock, mut sources) = resolved_path_clock(m, target, target_end, scope).ok()?;
+    sources.push((d, end));
+    Some((clock, sources))
+}
+
+/// The parameter list after the function name and any generic parameters.
+fn fn_params(m: &[u8], name_end: usize, open: usize, generics: Option<(usize, usize)>) -> Option<(usize, usize)> {
+    let paren = skip_ws(m, generics.map_or(name_end, |(_, close)| close + 1));
+    if paren >= open || m[paren] != b'(' {
+        return None;
+    }
     Some((paren, matching(m, paren)?))
 }
 
@@ -11866,13 +12106,18 @@ fn in_sibling_arm(m: &[u8], from: usize, at: usize, to: usize, may_repeat: bool)
     })
 }
 
-fn block_arm_end(b: &[u8], mut first: usize) -> Option<usize> {
-    let finish = |close: usize| {
-        let next = skip_ws(b, close + 1);
-        (!b.get(next).is_some_and(|c| b".?([+-*/%&|^=<>".contains(c) || *c == b'!' && b.get(next + 1) == Some(&b'='))).then_some(close + 1)
-    };
+fn block_arm_end(b: &[u8], first: usize) -> Option<usize> {
+    let close = block_like_close(b, first)?;
+    let next = skip_ws(b, close + 1);
+    (!b.get(next).is_some_and(|c| b".?([+-*/%&|^=<>".contains(c) || *c == b'!' && b.get(next + 1) == Some(&b'='))).then_some(close + 1)
+}
+
+/// The closing brace of the block-like expression at `first`: a block, a labeled block or loop, or
+/// an `if`, `while`, `match`, `loop`, `unsafe`, `async`, `const` or `for` expression, with its
+/// `else` branches.
+fn block_like_close(b: &[u8], mut first: usize) -> Option<usize> {
     if b.get(first) == Some(&b'{') {
-        return matching(b, first).and_then(finish);
+        return matching(b, first);
     }
     if b.get(first) == Some(&b'\'') {
         let colon = b[first..].iter().position(|&c| c == b':').map(|at| first + at)?;
@@ -11899,12 +12144,23 @@ fn block_arm_end(b: &[u8], mut first: usize) -> Option<usize> {
         if keyword == b"if" && b[next..].starts_with(b"else") && !b.get(next + 4).copied().is_some_and(is_ident) {
             first = skip_ws(b, next + 4);
             if b.get(first) == Some(&b'{') {
-                return matching(b, first).and_then(finish);
+                return matching(b, first);
             }
             continue;
         }
-        return finish(close);
+        return Some(close);
     }
+}
+
+/// The closing brace of a block-like expression statement at `first` (`{ … }`, `unsafe { … }`,
+/// `match x { … }`): the statement ends there unless a method call or `?` continues it.
+fn block_statement_close(b: &[u8], first: usize) -> Option<usize> {
+    let (_, end) = name_at(b, first);
+    if &b[first..end] == b"async" {
+        return None;
+    }
+    let close = block_like_close(b, first)?;
+    (!matches!(b.get(skip_ws(b, close + 1)), Some(b'.' | b'?'))).then_some(close)
 }
 
 /// The conditional body for an `if` or `while`, skipping blocks in its condition.
@@ -14473,7 +14729,13 @@ fn cfg_spans_of(m: &[u8], src: &[u8], statements: bool) -> Vec<CfgSpan> {
                 let close = if item {
                     (m[stop] == b'{').then(|| matching(m, stop)).flatten()
                 } else {
-                    cfg_brace_macro_end(m, after).or_else(|| block_arm_end(m, skip_ws(m, after)).map(|end| end.saturating_sub(1)))
+                    // In statement position a block-like expression ends its statement at its
+                    // closing brace (`{ … } *out = 1;`); elsewhere an operator continues it.
+                    let statement = matches!(m[..start].trim_ascii_end().last(), None | Some(b'{' | b';' | b'}'));
+                    cfg_brace_macro_end(m, after).or_else(|| {
+                        let first = skip_ws(m, after);
+                        if statement { block_statement_close(m, first) } else { block_arm_end(m, first).map(|end| end.saturating_sub(1)) }
+                    })
                 };
                 match close {
                     Some(close) => (start, close),
@@ -19148,6 +19410,31 @@ mod tests {
     }
 
     #[test]
+    fn elapsed_receiver_skips_a_shadow_that_no_test_build_has() {
+        let src = "use tokio::time::Instant;\n#[tokio::test]\nasync fn t() {\n    let tokio_start = Instant::now();\n    #[cfg(not(test))]\n    let tokio_start = make();\n    let start = tokio_start.into_std();\n    assert!(start.elapsed() < LIMIT);\n}\n";
+        let found: Vec<Hit> = lint_file("crates/x/src/tests.rs", src, &ctx()).into_iter().filter(|h| h.rule == Rule::WallClock).collect();
+        assert_eq!(found.iter().map(|h| h.line).collect::<Vec<_>>(), [8]);
+        // An edit to the shadow or to its gate counts as a change to the hit.
+        assert!(found[0].gates.contains(&5) && found[0].gates.contains(&6), "{:?}", found[0].gates);
+        // A shadow under a gate that a test build may have still leaves the receiver unresolved.
+        let gated = "use tokio::time::Instant;\n#[tokio::test]\nasync fn t() {\n    let tokio_start = Instant::now();\n    #[cfg(unix)]\n    let tokio_start = make();\n    let start = tokio_start.into_std();\n    assert!(start.elapsed() < LIMIT);\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", gated), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn assertion_after_a_block_that_no_test_build_has_is_checked() {
+        let src = "#[test]\nfn t() {\n    let start = std::time::Instant::now();\n    let mut ok = false;\n    let out = &mut ok;\n    #[cfg(not(test))]\n    {\n        println!(\"off\");\n    }\n    *out = { assert!(start.elapsed() < LIMIT); true };\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", src), [10]);
+        let in_unsafe = "#[test]\nfn t() {\n    let start = std::time::Instant::now();\n    let mut ok = false;\n    let out = &mut ok;\n    #[cfg(not(test))]\n    unsafe {\n        println!(\"off\");\n    }\n    *out = { assert!(start.elapsed() < LIMIT); true };\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", in_unsafe), [10]);
+        // Outside statement position an operator after the block continues the attributed expression.
+        let element = "#[test]\nfn t() {\n    let start = std::time::Instant::now();\n    let pair = (\n        #[cfg(not(test))]\n        { 0 } + { assert!(start.elapsed() < LIMIT); 1 },\n        2,\n    );\n    drop(pair);\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", element), Vec::<usize>::new());
+        let async_operand = "#[test]\nfn t() {\n    let start = std::time::Instant::now();\n    #[cfg(not(test))]\n    async {} + { assert!(start.elapsed() < LIMIT); 0 };\n    assert!(start.elapsed() < LIMIT);\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", async_operand), [6]);
+    }
+
+    #[test]
     fn elapsed_parameter_gate_leaves_out_the_previous_parameter() {
         let src = "#[cfg(test)]\nmod tests {\n    use tokio::time::Instant;\n    fn wait(\n        unrelated: bool,\n        start: std::time::Instant,\n    ) {\n        assert!(start.elapsed() < LIMIT);\n    }\n}\n";
         let found: Vec<Hit> = lint_file("crates/x/src/lib.rs", src, &ctx()).into_iter().filter(|h| h.rule == Rule::WallClock).collect();
@@ -19168,6 +19455,75 @@ mod tests {
         // An alias in an inner block is nearer than the function's import.
         let inner_alias = "#[tokio::test]\nasync fn t() {\n    use std::time::Instant as Clock;\n    {\n        type Clock = tokio::time::Instant;\n        let start: Clock = make();\n        assert!(start.elapsed() < LIMIT);\n    }\n}\n";
         assert_eq!(wall_clock_lines("crates/x/src/tests.rs", inner_alias), Vec::<usize>::new());
+        // An alias of the standard clock's full path names the standard clock.
+        let std_alias = "use tokio::time::Instant;\n#[tokio::test]\nasync fn t() {\n    use std::time::Instant as Clock;\n    {\n        type Clock = std::time::Instant;\n        let start: Clock = make();\n        assert!(start.elapsed() < LIMIT);\n    }\n}\n";
+        let found: Vec<Hit> = lint_file("crates/x/src/tests.rs", std_alias, &ctx()).into_iter().filter(|h| h.rule == Rule::WallClock).collect();
+        assert_eq!(found.iter().map(|h| h.line).collect::<Vec<_>>(), [8]);
+        // An edit to the alias counts as a change to the hit, and one to the import it shadows does not.
+        assert!(found[0].gates.contains(&6) && !found[0].gates.contains(&4), "{:?}", found[0].gates);
+    }
+
+    #[test]
+    fn elapsed_receiver_alias_respects_generics_and_rebound_roots() {
+        // A type parameter of the function shadows the alias.
+        let generic = "#[cfg(test)]\nmod tests {\n    use tokio::time::Instant;\n    type Clock = std::time::Instant;\n    fn check<\n        const N: usize,\n        Clock: Measure<Out = [u8; N]>,\n    >(start: Clock) {\n        assert!(start.elapsed() < LIMIT);\n    }\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/lib.rs", generic), Vec::<usize>::new());
+        let not_generic = generic.replace("Clock: Measure", "Other: Measure");
+        let found: Vec<Hit> = lint_file("crates/x/src/lib.rs", &not_generic, &ctx()).into_iter().filter(|h| h.rule == Rule::WallClock).collect();
+        assert_eq!(found.iter().map(|h| h.line).collect::<Vec<_>>(), [9]);
+        assert!((5..=8).all(|line| found[0].gates.contains(&line)), "{:?}", found[0].gates);
+        let const_generic = generic.replace("const N: usize,\n        Clock: Measure<Out = [u8; N]>,", "const Clock: usize,");
+        assert_eq!(wall_clock_lines("crates/x/src/lib.rs", &const_generic), [8]);
+        for (item, tail) in [("impl", " Harness<Clock>"), ("impl", " Harness<Clock, { 1 }>"), ("pub(crate) trait Harness", "")] {
+            let generic = format!(
+                "#[cfg(test)]\nmod tests {{\n    use tokio::time::Instant;\n    type Clock = std::time::Instant;\n    {item}<\n        Clock: Measure,\n    >{tail} {{\n        fn check(start: Clock) {{\n            assert!(start.elapsed() < LIMIT);\n        }}\n    }}\n}}\n"
+            );
+            assert_eq!(wall_clock_lines("crates/x/src/lib.rs", &generic), Vec::<usize>::new(), "{item}{tail}");
+            let not_generic = generic.replace("Clock: Measure", "Other: Measure").replace("Harness<Clock", "Harness<Other");
+            let found: Vec<Hit> = lint_file("crates/x/src/lib.rs", &not_generic, &ctx()).into_iter().filter(|h| h.rule == Rule::WallClock).collect();
+            assert_eq!(found.iter().map(|h| h.line).collect::<Vec<_>>(), [9], "{item}");
+            assert!((5..=7).all(|line| found[0].gates.contains(&line)), "{item}: {:?}", found[0].gates);
+        }
+        for binding in ["use fixture as std;", "extern crate fixture as std;", "mod std {}", "use a::{b as std};"] {
+            let rebound = format!(
+                "{binding}\nuse tokio::time::Instant;\n#[test]\nfn t() {{\n    type Clock = std::time::Instant;\n    let aliased: Clock = make();\n    let direct: std::time::Instant = make();\n    assert!(aliased.elapsed() < LIMIT);\n    assert!(direct.elapsed() < LIMIT);\n}}\n"
+            );
+            assert_eq!(wall_clock_lines("crates/x/src/tests.rs", &rebound), Vec::<usize>::new(), "{binding}");
+            let absolute = rebound.replace("std::time::Instant", "::std::time::Instant");
+            let expected: &[usize] = if binding.starts_with("extern crate") { &[] } else { &[8, 9] };
+            assert_eq!(wall_clock_lines("crates/x/src/tests.rs", &absolute).as_slice(), expected, "{binding}");
+            for sibling in [format!("mod sibling {{ {binding} }}"), format!("fn sibling() {{ {binding} }}")] {
+                let sibling = rebound.replacen(binding, &sibling, 1);
+                assert_eq!(wall_clock_lines("crates/x/src/tests.rs", &sibling), [8, 9], "{sibling}");
+            }
+        }
+        let local_rebinding = concat!(
+            "use tokio::time::Instant;\n#[test]\nfn t() {\n",
+            "    {\n        use fixture as std;\n        let start: std::time::Instant = make();\n",
+            "        assert!(start.elapsed() < LIMIT);\n    }\n",
+            "    let start: std::time::Instant = make();\n    assert!(start.elapsed() < LIMIT);\n}\n",
+        );
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", local_rebinding), [10]);
+        let rebound_tokio = "use fixture as tokio;\nuse ::tokio::time::Instant;\n#[test]\nfn t() {\n    type Clock = tokio::time::Instant;\n    let raw: Clock = make();\n    let start = raw.into_std();\n    assert!(start.elapsed() < LIMIT);\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", rebound_tokio), Vec::<usize>::new());
+        let absolute = rebound_tokio.replace("= tokio::time::Instant", "= ::tokio::time::Instant");
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", &absolute), [8]);
+        let extern_prelude = absolute.replace("use fixture as tokio;", "extern crate fixture as tokio;");
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", &extern_prelude), Vec::<usize>::new());
+        for prefix in ["crate", "fixture"] {
+            let local_target = rebound_tokio.replace("use fixture as tokio;\n", "").replace("= tokio::", &format!("= {prefix}::tokio::"));
+            assert_eq!(wall_clock_lines("crates/x/src/tests.rs", &local_target), Vec::<usize>::new(), "{prefix}");
+        }
+    }
+
+    #[test]
+    fn elapsed_receiver_alias_lookup_skips_root_gated_and_sibling_aliases() {
+        // An alias of a root path to the same name is not followed.
+        let root = "use tokio::time::Instant;\n#[tokio::test]\nasync fn t() {\n    {\n        type Clock = ::Clock;\n        let start: Clock = make();\n        assert!(start.elapsed() < LIMIT);\n    }\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", root), Vec::<usize>::new());
+        // An alias under a gate that a test build may not have stays unresolved.
+        let gated_alias = "use tokio::time::Instant;\n#[tokio::test]\nasync fn t() {\n    {\n        #[cfg(unix)]\n        type Clock = std::time::Instant;\n        let start: Clock = make();\n        assert!(start.elapsed() < LIMIT);\n    }\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", gated_alias), Vec::<usize>::new());
         // An alias in a sibling function does not shadow the module's import.
         let sibling_alias = "use std::time::Instant;\nfn other() {\n    type Instant = u8;\n}\n#[tokio::test]\nasync fn t() {\n    let start: Instant = make();\n    let tokio_start = tokio::time::Instant::now();\n    assert!(start.elapsed() < LIMIT);\n    drop(tokio_start);\n}\n";
         assert_eq!(wall_clock_lines("crates/x/src/tests.rs", sibling_alias), [9]);
