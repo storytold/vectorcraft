@@ -84,6 +84,10 @@ brotli-decompressor = { version = "6", default-features = false, features = ["st
 # the file watcher takes. Already in Cargo.lock.
 sha2 = { version = "0.10", default-features = false }
 
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
+# Expire failures in the DWG conversion cache with the page clock.
+vectorcraft-cad = { workspace = true, features = ["web-clock"] }
+
 # Floating panels open in OS windows of their own on the desktop; on the web they stay in the page.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # The folder picker and the updater are native only (`craft/Cargo.toml`: rfd and getrandom have no wasm build).
