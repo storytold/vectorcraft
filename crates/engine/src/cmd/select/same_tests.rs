@@ -203,6 +203,70 @@ fn reselect_reuses_the_active_appearance_row() {
     assert_eq!(s.doc().unwrap().selection.objects, [other_fill], "an existing selection is the current reference");
 }
 
+/// Red fill below a black stroke on the reference; the rows of `reversed` are the other way round.
+fn red_and_blue_with_strokes(s: &mut Session) -> (NodeId, NodeId, NodeId) {
+    run(s, "file.new", json!({"width": 800, "height": 600}));
+    let reference = rect(s, 10.0, 10.0, "#ff0000");
+    let reversed = rect(s, 30.0, 10.0, "#ff0000");
+    let blue = rect(s, 50.0, 10.0, "#0000ff");
+    let rows = |s: &Session, id: NodeId| s.doc().unwrap().doc.node(id).unwrap().appearance.items.iter().map(|i| i.is_fill()).collect::<Vec<_>>();
+    assert_eq!(rows(s, reference), [true, false], "a rectangle paints its fill below its stroke");
+    assert_eq!(rows(s, blue), [true, false]);
+    run(s, "appearance.moveItem", json!({"ids": [reversed.0], "from": 0, "to": 1}));
+    assert_eq!(rows(s, reversed), [false, true]);
+    (reference, reversed, blue)
+}
+
+#[test]
+fn reselect_drops_the_saved_row_when_the_reference_object_changes() {
+    let mut s = Session::new();
+    let (reference, reversed, _) = red_and_blue_with_strokes(&mut s);
+    sel(&mut s, &[reference, reversed]);
+    run(&mut s, "appearance.setActiveItem", json!({"index": 0}));
+    run(&mut s, "select.same.appearanceAttribute", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, [reference, reversed], "both have the red fill");
+
+    sel(&mut s, &[reference]);
+    run(&mut s, "object.hide", json!({}));
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "select.reselect", json!({}));
+    // The hidden reference is passed over, so the other object's row 0, its stroke, must not be used.
+    assert_eq!(s.doc().unwrap().selection.objects, [reversed], "Reselect falls back to the new reference's fill");
+}
+
+#[test]
+fn reselect_follows_the_saved_row_when_the_stack_is_reordered() {
+    let mut s = Session::new();
+    let (reference, reversed, blue) = red_and_blue_with_strokes(&mut s);
+    sel(&mut s, &[reference]);
+    run(&mut s, "appearance.setActiveItem", json!({"index": 1}));
+    run(&mut s, "select.same.appearanceAttribute", json!({}));
+    let stroked = vec![reference, reversed, blue];
+    assert_eq!(s.doc().unwrap().selection.objects, stroked, "the black stroke");
+
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "appearance.moveItem", json!({"ids": [reference.0], "from": 1, "to": 0}));
+    run(&mut s, "select.reselect", json!({}));
+    // Without the row, Select Same would fall back to the red fill.
+    assert_eq!(s.doc().unwrap().selection.objects, stroked, "Reselect still matches the stroke at its new place");
+}
+
+#[test]
+fn reselect_keeps_a_saved_row_edited_in_place() {
+    let mut s = Session::new();
+    let (reference, ..) = red_and_blue_with_strokes(&mut s);
+    sel(&mut s, &[reference]);
+    run(&mut s, "appearance.setActiveItem", json!({"index": 1}));
+    run(&mut s, "select.same.appearanceAttribute", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects.len(), 3, "every object has the black stroke");
+
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "stroke.set", json!({"ids": [reference.0], "weight": 5}));
+    run(&mut s, "select.reselect", json!({}));
+    // The edited stroke is still the row; without it Select Same would fall back to the red fill.
+    assert_eq!(s.doc().unwrap().selection.objects, [reference], "Reselect matches the edited stroke");
+}
+
 #[test]
 fn reselect_source_restores_a_type_path_and_a_targeted_layer() {
     let mut s = Session::new();

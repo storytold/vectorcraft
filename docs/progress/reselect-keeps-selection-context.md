@@ -1,1 +1,1 @@
-Select › Reselect remembers the original type path, Layers target, and active Appearance row when it repeats a selection after Deselect. A saved reference that is gone no longer supplies an active row.
+Select › Reselect remembers the original type path, Layers target, and active Appearance row when it repeats a selection after Deselect. The row follows a reordered stack, and a saved reference that is gone, hidden or locked no longer supplies an active row.

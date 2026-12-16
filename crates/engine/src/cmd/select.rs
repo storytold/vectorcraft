@@ -572,13 +572,26 @@ fn restore_reselect_source(s: &mut Session, last: &LastSelectionCommand) -> Resu
         }
         sel.target = target;
     })?;
-    let sel = &s.doc()?.selection;
-    if let Some(index) = last.appearance_item
+    let st = s.doc()?;
+    let sel = &st.selection;
+    // The saved row goes back only on the object the command takes its reference from again: the
+    // equal row wherever the stack holds it now, else the row at the saved place while it is still
+    // of the same kind (a fill or stroke edited in place).
+    let refn = same_reference(st, &last.command).ok().map(|(n, _)| n);
+    if let Some((index, row)) = &last.appearance_item
+        && let Some(refn) = refn.filter(|n| Some(n.id) == last.reference)
         && sel.target == last.target
         && sel.is_type_paths() == last.type_paths
         && last.target.as_ref().or(last.objects.first()) == sel.subjects().first()
     {
-        s.reactivate_appearance_item(index);
+        let rows = &refn.appearance.items;
+        let at = match rows.get(*index) {
+            Some(r) if r == row => Some(*index),
+            r => rows.iter().position(|x| x == row).or(r.filter(|r| r.is_fill() == row.is_fill()).map(|_| *index)),
+        };
+        if let Some(index) = at {
+            s.reactivate_appearance_item(index);
+        }
     }
     Ok(true)
 }
@@ -1516,14 +1529,18 @@ pub(crate) fn select_where(s: &mut Session, cmd: &str, p: &Value, f: impl Fn(&Do
 
 /// Select the results of a repeatable command, remembering how it read its reference.
 pub(super) fn select_and_remember(s: &mut Session, cmd: &str, p: &Value, ids: Vec<NodeId>) -> Result<()> {
-    let sel = &s.doc()?.selection;
+    let st = s.doc()?;
+    let sel = &st.selection;
+    // The active row as Select Same reads it: at its index in the reference object's own stack.
+    let refn = same_reference(st, cmd).ok().map(|(n, _)| n);
     let last = LastSelectionCommand {
         command: cmd.to_string(),
         params: selection_params(p),
         objects: sel.objects.clone(),
         target: sel.target,
         type_paths: sel.is_type_paths(),
-        appearance_item: s.appearance_item(),
+        reference: refn.map(|n| n.id),
+        appearance_item: s.appearance_item().and_then(|i| Some((i, refn?.appearance.items.get(i)?.clone()))),
     };
     s.select(|_, sel| sel.set(ids))?;
     s.doc_mut()?.last_selection_cmd = Some(last);
