@@ -165,6 +165,7 @@ craft-cdr = { workspace = true, features = ["synth"] }
 craft-svg = { workspace = true, features = ["tree-text"] }
 getrandom = { version = "0.4", features = ["std", "sys_rng"] }
 krilla = { workspace = true, features = ["simple-text"] }
+toml = "1"
 vectorcraft-affinity = { workspace = true, features = ["synth"] }
 vectorcraft-doc = { workspace = true, features = ["locked-artboard-count", "spine-count", "swatch-scans", "symbol-read-count"] }
 # `default` is the feature Cargo turns on for a crate that is itself selected.
