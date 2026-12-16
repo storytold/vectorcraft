@@ -665,7 +665,11 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         }
         "window.toolbarAdvanced" => opt_bool(p, "advanced").and_then(|advanced| match advanced {
             Some(advanced) => crate::edit_toolbar::pick_layout(app, advanced).map(|()| json!(advanced)),
-            None => flag(&mut app.ui.toolbar_advanced),
+            None => {
+                let advanced = !app.ui.toolbar_advanced;
+                crate::edit_toolbar::set_layout(app, advanced);
+                Ok(json!(advanced))
+            }
         }),
         "imageTrace.preview" => opt_bool(p, "on").map(|on| {
             let on = on.unwrap_or(!app.ui.image_trace_preview);
