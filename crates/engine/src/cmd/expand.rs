@@ -497,12 +497,18 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if object && e.envelope {
         let roots = selected_roots(s)?;
-        s.edit("Expand", |d, _| {
+        let result = s.edit("Expand", |d, _| {
             for r in &roots {
                 super::live::expand_envelopes_under(d, *r)?;
             }
             Ok(())
-        })?;
+        });
+        if matches!(&appearance, AppearanceExpansion::Skipped { warning: STROKES_LEFT, .. })
+            && matches!(&result, Err(EngineError::Other(message)) if message == super::live::ENVELOPE_STROKE_TOO_COMPLEX)
+        {
+            return Err(appearance.no_change_error());
+        }
+        result?;
     }
     if object && e.live {
         let roots = selected_roots(s)?;

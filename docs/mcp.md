@@ -9849,6 +9849,8 @@ the command retries failed outlines without 0% opacity stroke rows that have no 
 the object has no visible effect of its own. If that leaves no stroke to outline, the flattened art uses
 the remaining rows and the kept object retains its original rows. If outlining still fails, the command fails
 without changes for art it flattens or visible art it keeps. A hidden object it keeps stays with its strokes.
+With `strokesToOutlines` off, compositing ignores an outline failure when the object has 0% effective
+opacity, including opacity from its ancestors, unless its parent is a knockout group.
 The result reports `{ids, vector, rasterized, options}`. When an image in the art
 can't be decoded, the image that replaces the art does not show it, and the result also carries `warning`: "an image
 couldn't be decoded and is missing from the picture", the note raster exports give.
@@ -10357,7 +10359,10 @@ Expand Appearance skips an object for stroke complexity when a missing brush req
 or when a live Outline Stroke effect fails while baking geometry, converting an adjusted symbol instance to art,
 sampling Vector Halftone, or rendering a raster effect. An ordinary complex stroke stays live during vector expansion.
 When Expand Appearance renders a raster effect on or around a Distort Appearance envelope, it checks the strokes
-that the envelope draws. Visible blend steps can use strokes from hidden keys.
+that the envelope draws. The check skips an envelope or a container holding one when its own opacity is 0%
+and its parent is not a knockout group. Inside a visible envelope that the check reaches, it still evaluates
+paths at 0% opacity.
+Visible blend steps can use strokes from hidden keys.
 If other objects expand, the result includes
 "Expand Appearance left some objects as they were because a stroke is too complex to outline"
 along with any other warnings. Otherwise the command fails with

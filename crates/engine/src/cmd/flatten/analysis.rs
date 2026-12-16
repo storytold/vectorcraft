@@ -122,6 +122,8 @@ pub(super) struct Scratch {
     /// Preparation exposes decorated placements while preserving live painting until rendering.
     preparing: bool,
     preserve_strokes: bool,
+    ancestor_opacity: f32,
+    parent_knockout: bool,
     /// Private names retain each placed file's definition until actual output regions choose it.
     pub(super) placed_swatches: std::collections::BTreeMap<String, vectorcraft_color::Swatch>,
     /// Keep placed definitions distinct while planning destination regions.
@@ -180,6 +182,8 @@ impl Scratch {
             depth: 0,
             preparing: false,
             preserve_strokes: false,
+            ancestor_opacity: 1.0,
+            parent_knockout: false,
             placed_swatches: Default::default(),
             alias_swatches: false,
         };
@@ -219,7 +223,7 @@ impl Scratch {
     /// object's transparency. Decorated placements stay whole during planning.
     /// A path or compound clipping path stays intact: outlining its
     /// strokes would change the clip region and lose which paint belongs inside or outside it.
-    /// A path whose strokes cannot be outlined keeps them, with the error recorded in `outline_error`.
+    /// A path whose strokes cannot be outlined keeps them. If the outline is required, record the error in `outline_error`.
     pub(super) fn plain(&mut self, n: &Node) -> Node {
         self.plain_in(n, None)
     }
@@ -284,7 +288,11 @@ impl Scratch {
                     match try_outline_strokes_with_retry(&mut self.doc, &self.brushes, n) {
                         Ok((outlined, filtered)) => outlined.or(filtered),
                         Err(error) => {
-                            if self.outline_error.is_none() && !output.is_some_and(|o| o.misses(&self.doc, n)) {
+                            let transparent = self.ancestor_opacity * n.opacity <= 0.0 && !self.parent_knockout;
+                            if (self.o.strokes_to_outlines || !transparent)
+                                && self.outline_error.is_none()
+                                && !output.is_some_and(|o| o.misses(&self.doc, n))
+                            {
                                 self.outline_error = Some(error);
                             }
                             None
@@ -308,6 +316,11 @@ impl Scratch {
         if !matches!(m.kind, NodeKind::Compound { .. })
             && let Some(ch) = m.children()
         {
+            let (ancestor_opacity, parent_knockout) = (self.ancestor_opacity, self.parent_knockout);
+            if !parent_knockout {
+                self.ancestor_opacity *= m.opacity;
+            }
+            self.parent_knockout = m.knocks_out(parent_knockout);
             let children = ch
                 .iter()
                 .enumerate()
@@ -320,6 +333,7 @@ impl Scratch {
                     Arc::new(self.plain_in(c, output.map(|o| OutlineOutput { parent: Some(&parent), ..o })))
                 })
                 .collect();
+            (self.ancestor_opacity, self.parent_knockout) = (ancestor_opacity, parent_knockout);
             if let Some(ch) = m.children_mut() {
                 *ch = children;
             }
@@ -431,8 +445,10 @@ impl Scratch {
         // Tile art can contain symbols and brushed strokes too. Classify and expand the art
         // they actually paint, with this file's brushes and composite fonts still in effect.
         if prepare {
-            // Resource tiles have their own coordinates regardless of the placement's parent.
+            // Resource tiles have their own coordinates and transparency context.
             let preserve_strokes = std::mem::replace(&mut self.preserve_strokes, false);
+            let ancestor_opacity = std::mem::replace(&mut self.ancestor_opacity, 1.0);
+            let parent_knockout = std::mem::take(&mut self.parent_knockout);
             let outline_error = self.outline_error.take();
             for source in &read.doc.patterns {
                 let name = format!("{prefix}{}", source.name);
@@ -450,6 +466,7 @@ impl Scratch {
             }
             self.outline_error = outline_error;
             self.preserve_strokes = preserve_strokes;
+            (self.ancestor_opacity, self.parent_knockout) = (ancestor_opacity, parent_knockout);
         }
         // Inspection counts live effects as transparency; coverage removes opacity before rendering.
         // Baking effects now can freeze translucent source paint into generated art that opaque()

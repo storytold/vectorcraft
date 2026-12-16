@@ -329,7 +329,7 @@ pub(super) fn env_options(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The error for an envelope whose Distort Appearance needs a stroke outline that cannot be made.
-const ENVELOPE_STROKE_TOO_COMPLEX: &str = "Expand Envelope: the stroke is too complex to outline";
+pub(in super::super) const ENVELOPE_STROKE_TOO_COMPLEX: &str = "Expand Envelope: the stroke is too complex to outline";
 
 /// Replace envelope `id` by a group of its distorted content (type outlined) with its id, name,
 /// transparency and opacity mask; the generated pieces get ids of their own. An error, with the

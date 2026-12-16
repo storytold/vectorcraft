@@ -98,7 +98,7 @@ fn effect_specs() -> Vec<CommandSpec> {
             "Expand Appearance",
             ["Object"],
             None,
-            "{ids?|id?: [..], target?} turn each object's appearance into objects: every fill and stroke becomes an object of its own (a stroke stays a stroke, with its weight, dashes, arrowheads and width profile, on its own copy of the path, which object.expand or object.path.outlineStroke outline; brushed strokes become their brush art, or their outline if the brush is missing) grouped in paint order under the object's id and transparency, geometry effects are baked, raster effects become an embedded image (shadows and outer glows below the art, those of a path's, group's or layer's upper fill or stroke over the art it paints on; blur, feather and inner glow replace it; an object whose only raster effect is its own Rasterize becomes the image object.rasterize makes with the effect's options), type with effects or fills of its own is outlined; Crop Marks become a group of the object and its marks; Vector Halftone (addon.color.halftone) becomes a group of its dot paths, one per ink; a group's or layer's own fills and strokes become objects among its members, which are expanded too; a symbol instance whose topmost fill or stroke is visible, has an opacity above 0 and has a geometry or raster effect becomes a group of its art, that fill's effects reshaping the art's filled shapes and that stroke's effects reshaping its stroked shapes, as the canvas draws them, its raster effects an image as for other objects; a symbol instance in that art whose topmost fill or stroke has such an effect (its own or one the outer instance passes on) becomes its art and image in turn. An outlined frame of threaded text leaves its thread with the text it shows, and a frame kept as type in a group stays in its thread. A dimension whose art it changes becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines and label stay as they are, and if the new art no longer fits its link it stays where it was, no longer linked. Hidden fills, strokes and effects are dropped. One expansion makes at most 1,024 images of raster effects, 256 megapixels in all (VectorCraft's own limits): an object or symbol instance whose image would go past them stays as it is, with its effects, and when nothing else expands that is an error. Raster effects check the strokes drawn by Distort Appearance envelopes, including visible blend steps that use strokes from hidden keys. Expand Appearance skips an object when a stroke it needs to outline is too complex or when the pattern nesting limit prevents a complete render. When nothing else expands that is an error. In Safe Mode, an object with a visible plug-in effect (in it, or in a symbol it places, a visible plain instance outside template layers in a group or layer whose raster effect makes an image of it included) is an error and nothing changes. Enabled when a selected or targeted object's appearance isn't basic (`ids` then pick which objects) → {ids, warning? (an image in the art couldn't be decoded, as object.rasterize says; raster effects were left past the limits; or Expand Appearance skipped objects because a stroke was too complex to outline or the pattern nesting limit prevented a complete render), rasterLeft? (how many objects were left because of the raster limits)}",
+            "{ids?|id?: [..], target?} turn each object's appearance into objects: every fill and stroke becomes an object of its own (a stroke stays a stroke, with its weight, dashes, arrowheads and width profile, on its own copy of the path, which object.expand or object.path.outlineStroke outline; brushed strokes become their brush art, or their outline if the brush is missing) grouped in paint order under the object's id and transparency, geometry effects are baked, raster effects become an embedded image (shadows and outer glows below the art, those of a path's, group's or layer's upper fill or stroke over the art it paints on; blur, feather and inner glow replace it; an object whose only raster effect is its own Rasterize becomes the image object.rasterize makes with the effect's options), type with effects or fills of its own is outlined; Crop Marks become a group of the object and its marks; Vector Halftone (addon.color.halftone) becomes a group of its dot paths, one per ink; a group's or layer's own fills and strokes become objects among its members, which are expanded too; a symbol instance whose topmost fill or stroke is visible, has an opacity above 0 and has a geometry or raster effect becomes a group of its art, that fill's effects reshaping the art's filled shapes and that stroke's effects reshaping its stroked shapes, as the canvas draws them, its raster effects an image as for other objects; a symbol instance in that art whose topmost fill or stroke has such an effect (its own or one the outer instance passes on) becomes its art and image in turn. An outlined frame of threaded text leaves its thread with the text it shows, and a frame kept as type in a group stays in its thread. A dimension whose art it changes becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines and label stay as they are, and if the new art no longer fits its link it stays where it was, no longer linked. Hidden fills, strokes and effects are dropped. One expansion makes at most 1,024 images of raster effects, 256 megapixels in all (VectorCraft's own limits): an object or symbol instance whose image would go past them stays as it is, with its effects, and when nothing else expands that is an error. Raster effects check the strokes drawn by Distort Appearance envelopes, including visible blend steps that use strokes from hidden keys. The check skips an envelope or a container holding one when its own opacity is 0% and its parent is not a knockout group. Inside a visible envelope that the check reaches, it still evaluates paths at 0% opacity. Expand Appearance skips an object when a stroke it needs to outline is too complex or when the pattern nesting limit prevents a complete render. When nothing else expands that is an error. In Safe Mode, an object with a visible plug-in effect (in it, or in a symbol it places, a visible plain instance outside template layers in a group or layer whose raster effect makes an image of it included) is an error and nothing changes. Enabled when a selected or targeted object's appearance isn't basic (`ids` then pick which objects) → {ids, warning? (an image in the art couldn't be decoded, as object.rasterize says; raster effects were left past the limits; or Expand Appearance skipped objects because a stroke was too complex to outline or the pattern nesting limit prevented a complete render), rasterLeft? (how many objects were left because of the raster limits)}",
             can_expand,
             expand_appearance
         ),
@@ -1152,20 +1152,21 @@ fn is_container(n: &Node) -> bool {
 }
 
 /// Evaluate each visible envelope with Distort Appearance in art `n` that an image is made of
-/// ([`effects::expand_live_deep_for_drawing`]); hidden objects, template layers and what they hold
-/// are skipped, as the image leaves them out. Inside an expansion that requires complete outlines
+/// ([`effects::expand_live_deep_for_drawing`]). Skip hidden objects, template layers, and objects
+/// at zero opacity outside a knockout group. Inside an expansion that requires complete outlines
 /// ([`RasterBudget::try_complete`]), a stroke that such an envelope cannot outline completely then
 /// fails the expansion ([`effects::live_outlines_failed`]).
-fn check_envelope_outlines(d: &Document, n: &Node) {
-    if !n.visible || n.is_template() {
+fn check_envelope_outlines(d: &Document, n: &Node, parent_knockout: bool) {
+    if !n.visible || n.is_template() || (n.opacity <= 0.0 && !parent_knockout) {
         return;
     }
     if matches!(&n.kind, NodeKind::Envelope { options, .. } if options.distort_appearance) {
         effects::expand_live_deep_for_drawing(Some(d), n);
         return;
     }
+    let knockout = n.knocks_out(parent_knockout);
     for c in n.children().into_iter().flatten() {
-        check_envelope_outlines(d, c);
+        check_envelope_outlines(d, c, knockout);
     }
 }
 
@@ -1188,7 +1189,7 @@ fn raster_image(d: &mut Document, n: &Node, row: usize, budget: &mut RasterBudge
         rasterfx::strip_raster_rows(lower.to_mut(), row);
     }
     let n = &*lower;
-    check_envelope_outlines(d, n);
+    check_envelope_outlines(d, n, false);
     if effects::live_outlines_failed() {
         return Ok(None);
     }

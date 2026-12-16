@@ -481,9 +481,12 @@ fn expand_appearance_checks_strokes_an_envelope_outlines() {
     let error = s.execute("effect.expandAppearance", &json!({"ids": [envelope]})).unwrap_err();
 
     assert_eq!(error.to_string(), "Expand Appearance: the stroke is too complex to outline");
-    for (command, params) in [("object.envelope.expand", json!({})), ("object.expand", json!({"object": true, "fill": false, "stroke": false}))] {
+    for (command, params, expected) in [
+        ("object.envelope.expand", json!({}), "Expand Envelope: the stroke is too complex to outline"),
+        ("object.expand", json!({"object": true, "fill": false, "stroke": false}), "Expand Appearance: the stroke is too complex to outline"),
+    ] {
         s.execute("select.set", &json!({"ids": [envelope]})).unwrap();
-        assert!(s.execute(command, &params).is_err(), "{command}");
+        assert_eq!(s.execute(command, &params).unwrap_err().to_string(), expected, "{command}");
         let after = s.doc().unwrap();
         assert_eq!(after.doc, doc, "{command}");
         assert_eq!(after.history.undo.len(), undo, "{command}");
@@ -509,6 +512,22 @@ fn expand_appearance_skips_a_hidden_envelope_in_a_blurred_group() {
     s.execute("effect.apply", &json!({"ids": [group], "effect": "blur.gaussian", "item": null, "params": {"radius": 3}})).unwrap();
 
     s.execute("effect.expandAppearance", &json!({"ids": [group]})).unwrap();
+}
+
+#[test]
+fn expand_appearance_skips_a_zero_opacity_envelope_in_a_blurred_group() {
+    let (mut s, id) = filled_path_with_complex_stroke();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let envelope = s.execute("object.envelope.makeWithWarp", &json!({"style": "arch", "bend": 20})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.envelope.options", &json!({"distortAppearance": true})).unwrap();
+    let sibling = translucent_rectangle(&mut s);
+    s.execute("select.set", &json!({"ids": [envelope, sibling]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("transparency.set", &json!({"ids": [envelope], "opacity": 0})).unwrap();
+    s.execute("effect.apply", &json!({"ids": [group], "effect": "blur.gaussian", "item": null, "params": {"radius": 3}})).unwrap();
+
+    s.execute("effect.expandAppearance", &json!({"ids": [group]})).unwrap();
+    assert!(matches!(s.doc().unwrap().doc.node(NodeId(group)).unwrap().kind, NodeKind::Image(_)));
 }
 
 fn envelope_with_hidden_complex_stroke() -> (Session, u64) {
@@ -742,6 +761,29 @@ fn flatten_transparency_reports_an_outline_failure_for_a_stroke_only_path() {
     s.execute("paint.setFill", &json!({"ids": [id.0], "none": true})).unwrap();
     s.execute("transparency.set", &json!({"ids": [id.0], "opacity": 50})).unwrap();
     assert_flatten_reports_outline_failure(&mut s, json!({"ids": [id.0], "strokesToOutlines": false}));
+}
+
+#[test]
+fn flatten_transparency_skips_outline_failure_at_zero_object_opacity() {
+    let (mut s, id) = filled_path_with_complex_stroke();
+    s.execute("transparency.set", &json!({"ids": [id.0], "opacity": 0})).unwrap();
+
+    s.execute("object.flattenTransparency", &json!({"ids": [id.0]})).unwrap();
+}
+
+#[test]
+fn flatten_transparency_reports_outline_failure_for_a_zero_opacity_knockout_member() {
+    let (mut s, _) = filled_path_with_complex_stroke();
+    let inner = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("transparency.set", &json!({"ids": [inner], "opacity": 0, "knockout": "off"})).unwrap();
+    let backdrop = s.execute("shape.rectangle", &json!({"x": -5, "y": -5, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [backdrop], "color": "#000000"})).unwrap();
+    s.execute("object.arrange.sendToBack", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [backdrop, inner]})).unwrap();
+    let outer = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("transparency.set", &json!({"ids": [outer], "knockout": "on"})).unwrap();
+
+    assert_flatten_reports_outline_failure(&mut s, json!({"ids": [outer]}));
 }
 
 #[test]
