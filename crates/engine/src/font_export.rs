@@ -841,24 +841,34 @@ fn apply_fitted_metric_origins(
     }
 }
 
-fn collect_outlines(
-    doc: &Document,
-    sequence: &str,
-    baseline: u16,
-    auto_space: bool,
-    margin: u16,
-    use_for: OutlineUse<'_>,
-    features: &Features,
-) -> Result<Letters, String> {
-    if margin > 500 {
-        return Err("Use an integer margin from 0 to 500.".into());
+type GlyphShapes = BTreeMap<char, Vec<(PathData, FillRule)>>;
+
+fn required_shared_glyphs(families: &[Vec<char>], sample: Option<&str>, auto_space: bool, features: &Features) -> BTreeSet<char> {
+    let required_families = families.iter().filter(|family| needs_shared_outline(family[0], sample));
+    let mut required: BTreeSet<_> = required_families.clone().flatten().copied().collect();
+    if !auto_space || sample.is_none() {
+        return required;
     }
-    let doc = &*doc.without_edit_modes();
-    let ArtboardMapping { mut letters, boards, sampled, mut families } = map_artboards(doc, sequence, baseline, auto_space, use_for, features)?;
-    let sample = sampled.as_deref();
-    let required_helpers: BTreeSet<_> = families.iter().filter(|family| needs_shared_outline(family[0], sample)).flatten().copied().collect();
-    let required = |ch| sample.is_none_or(|sample| sample.contains(ch)) || required_helpers.contains(&ch);
-    let mut shapes = BTreeMap::<char, Vec<(PathData, FillRule)>>::new();
+
+    // A retained contour can trigger the visible-fill fallback for a required
+    // custom origin through a shared metric. A standalone origin has no such dependency.
+    let mut connected: BTreeSet<_> = required_families.filter(|family| features.glyph_metrics.contains_key(&family[0])).flatten().copied().collect();
+    loop {
+        let count = connected.len();
+        for family in families {
+            if family.iter().any(|ch| connected.contains(ch) && features.glyph_metrics.contains_key(ch)) {
+                connected.extend(family);
+            }
+        }
+        if connected.len() == count {
+            required.extend(connected);
+            return required;
+        }
+    }
+}
+
+fn collect_glyph_shapes(doc: &Document, boards: &[GlyphBoard], required: impl Fn(char) -> bool) -> Result<GlyphShapes, String> {
+    let mut shapes = GlyphShapes::new();
     let mut unfinished = BTreeSet::new();
     let mut stack: Vec<_> = doc.layers.iter().map(|node| (node, false)).collect();
     let symbols = doc.symbol_boxes();
@@ -949,6 +959,27 @@ fn collect_outlines(
             }
         }
     }
+    Ok(shapes)
+}
+
+fn collect_outlines(
+    doc: &Document,
+    sequence: &str,
+    baseline: u16,
+    auto_space: bool,
+    margin: u16,
+    use_for: OutlineUse<'_>,
+    features: &Features,
+) -> Result<Letters, String> {
+    if margin > 500 {
+        return Err("Use an integer margin from 0 to 500.".into());
+    }
+    let doc = &*doc.without_edit_modes();
+    let ArtboardMapping { mut letters, boards, sampled, mut families } = map_artboards(doc, sequence, baseline, auto_space, use_for, features)?;
+    let sample = sampled.as_deref();
+    let required_helpers = required_shared_glyphs(&families, sample, auto_space, features);
+    let required = |ch| sample.is_none_or(|sample| sample.contains(ch)) || required_helpers.contains(&ch);
+    let shapes = collect_glyph_shapes(doc, &boards, required)?;
     let metric_defaults = matches!(use_for, OutlineUse::MetricDefaults(_));
     let preserve_metric_contours = if features.glyph_metrics.is_empty() || metric_defaults {
         BTreeSet::new()

@@ -121,6 +121,8 @@ among them appear in `unmapped`. An override must list mapped characters
 only. With CFF bearings, suggestions measure both outlines
 after rounding to CFF coordinates. With TrueType bearings and custom metrics
 on any mapped glyph, suggestions measure the outlines in TrueType coordinates.
+A weight source without custom metrics or masters of its own can use its
+source outline for kerning if rounding collapses a contour.
 CFF suggestions with custom metrics use complete weight rules in draft settings
 and enforce the 4,096-byte limit per weight field. You can save spacing settings
 while glyphs are blank or paths are open. Saving rechecks the current artboard
@@ -263,7 +265,7 @@ and use the artboard widths or fitted margins. Copy `glyphMetrics` and
 `trueTypeBearings` from the saved features into the override to keep the
 imported advances and horizontal placement.
 When calling `document.setFontSettings`, include the existing
-`features.glyphMetrics` and `features.trueTypeBearings` to retain imported advances and bearings.
+`features.glyphMetrics` and `features.trueTypeBearings` to retain imported advances and placement.
 Omitting `features` clears both. Omitting only `glyphMetrics` clears the
 custom metrics.
 Each rule field accepts up to 4,096 UTF-8 bytes. Keep each ligature within

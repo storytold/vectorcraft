@@ -602,6 +602,7 @@ impl Features {
             return Ok(());
         }
         let masters = if cff { BTreeMap::new() } else { self.metric_masters()? };
+        let weight_sources: std::collections::BTreeSet<_> = masters.values().flatten().copied().collect();
         let sampled: std::collections::BTreeSet<_> = sample.chars().collect();
         let mut positioned = Vec::new();
         for &ch in &sampled {
@@ -611,7 +612,11 @@ impl Features {
                 Self::cff_kerning_outline(source, metric).map_err(|error| format!("{error}\n{ch}"))?
             } else {
                 let sources = masters.get(&ch).into_iter().flatten().copied();
-                let glyph = Self::true_type_metric_outline(letters, ch, sources)?;
+                let glyph = match Self::true_type_metric_outline(letters, ch, sources) {
+                    // A master with no custom bearing can still be measured from its source path.
+                    Err(_) if metric.is_none() && !masters.contains_key(&ch) && weight_sources.contains(&ch) => continue,
+                    result => result?,
+                };
                 let offset = metric.map_or(0, |metric| crate::font_design::bearing_translation(&glyph, metric.left_bearing));
                 let glyph = crate::font_design::translate_glyph(glyph, offset)?;
                 crate::font_design::glyph_path(&glyph).ok_or("Remove stray points and collapsed contours.")?
