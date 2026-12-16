@@ -25,7 +25,8 @@
 //! with its geometry and 3D effects and trimmed strokes, and the other instances in it are measured
 //! without them.
 //! [`bounds_of_with`], [`oriented_bounds_with`] and [`anchor_bounds_with`] measure as these do and,
-//! with [`Measure::glyphs`], take point type by the ink of its glyphs (Measure Type by Glyph Bounds).
+//! for selection controls. They omit hidden group members and, with [`Measure::glyphs`], take
+//! point type by the ink of its glyphs (Measure Type by Glyph Bounds).
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -100,7 +101,7 @@ pub fn by_glyphs(symbols: &SymbolBoxes, n: &Node, m: Measure) -> bool {
     m.by_glyphs(&Drawn::new(symbols), n)
 }
 
-/// [`bounds_of`] measured by `m`.
+/// [`bounds_of`] measured by `m` for selection controls, leaving out hidden members of groups.
 pub fn bounds_of_with(doc: &Document, ids: &[NodeId], m: Measure) -> Option<Rect> {
     measure_selection(&doc.symbol_boxes(), ids, m, Affine::IDENTITY, false).ok().flatten()
 }
@@ -144,7 +145,8 @@ fn measure_selection(symbols: &SymbolBoxes, ids: &[NodeId], m: Measure, frame: A
     })
 }
 
-/// [`oriented_bounds`] measured by `m`, with cached art boxes as a fallback at the symbol work limit.
+/// [`oriented_bounds`] measured by `m` for selection controls, leaving out hidden members of
+/// groups, with cached art boxes as a fallback at the symbol work limit.
 pub fn oriented_bounds_with(doc: &Document, ids: &[NodeId], m: Measure) -> Option<OrientedBox> {
     measure_oriented_bounds(doc, ids, m, false).ok().flatten()
 }
@@ -186,8 +188,9 @@ pub fn anchor_page_readout_with(selection: &Selection, doc: &Document, m: Measur
     Some(PageBoundsReadout { rect, approximate })
 }
 
-/// Measure `n` in the frame `a` maps document coordinates to, with live layouts placed in
-/// document space. Use Preview Bounds and point-type glyph bounds as [`Measure`] says.
+/// The selection box of `n` in the frame `a` maps document coordinates to, with live layouts placed
+/// in document space. Use Preview Bounds and point-type glyph bounds as [`Measure`] says. Hidden
+/// members of groups do not contribute to this box.
 pub fn bounds_in_with(symbols: &SymbolBoxes, n: &Node, a: Affine, m: Measure) -> Option<Rect> {
     measured_in(&Drawn::new(symbols), n, a, m)
 }
@@ -202,11 +205,8 @@ fn measured_in(drawn: &Drawn, n: &Node, a: Affine, m: Measure) -> Option<Rect> {
         let o = if m.preview { n.appearance.outset().max(t.char_paint_outset()) } else { 0.0 };
         return Some(r.inflate(o, o));
     }
-    match (m.preview, a == Affine::IDENTITY) {
-        (true, _) => drawn.next().bounds_in(n, a),
-        (false, true) => n.geometric_bounds_with(drawn.symbols),
-        (false, false) => n.bounds_in_frame(drawn.symbols, a, false),
-    }
+    let art = if m.preview { drawn.next().drawn_art(n) } else { None };
+    art.as_ref().unwrap_or(n).transform_bounds_in(drawn.symbols, a, m.preview)
 }
 
 /// The box of the ink of type `t`'s glyphs with its text space mapped by `a * t.xf`: the cached
@@ -545,8 +545,10 @@ impl<'s, 'd> Drawn<'s, 'd> {
         }
         let mut m = n.clone();
         let children = m.children_mut()?;
-        for (i, c) in drawn {
+        for (i, mut c) in drawn {
             if let Some(slot) = children.get_mut(i) {
+                // Generating preview art cannot reveal a hidden member.
+                c.visible &= slot.visible;
                 *slot = Arc::new(c);
             }
         }

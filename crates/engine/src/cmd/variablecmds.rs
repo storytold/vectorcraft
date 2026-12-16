@@ -29,6 +29,7 @@ use super::{
 };
 
 mod csv;
+pub(crate) use csv::csv_escape;
 mod library;
 
 pub use csv::utf16_order_without_mark;

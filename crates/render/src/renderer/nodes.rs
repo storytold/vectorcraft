@@ -590,8 +590,8 @@ impl Renderer {
         let separating = f.opts.proof.as_ref().is_some_and(|p| p.separations.is_some());
         // Separation settings describe the object's inks, never the mask's luminance. This
         // applies to colorized images, ordinary images and generated art inside the mask.
-        let original = f.unseparated;
-        let symbols = original.map(|doc| doc.symbol_boxes().quick());
+        let symbols = f.unseparated;
+        let original = symbols.map(crate::SymbolBoxes::document);
         let opts = if original.is_some() {
             RenderOptions { proof: None, overprint_preview: false, ..f.opts.clone() }
         } else {
@@ -603,7 +603,7 @@ impl Renderer {
             ink: Ink::Display,
             plates: if preserving || separating || original.is_some() { None } else { f.plates },
             doc: original.unwrap_or(f.doc),
-            symbols: symbols.as_ref().unwrap_or(f.symbols),
+            symbols: symbols.unwrap_or(f.symbols),
             opts: &opts,
             unseparated: None,
             brush_plate: None,
@@ -984,10 +984,10 @@ impl Renderer {
                     self.symbol_nodes = used;
                     if let Some((art, kept)) = placed {
                         let original = f
-                            .unseparated
-                            .and_then(|doc| doc.symbols.iter().find(|s| s.name == *symbol))
+                            .source_symbol(symbol)
                             .map(|sym| vectorcraft_doc::symbol_overrides::instance_art(&sym.art, f.unseparated_node(n.id).unwrap_or(n)));
-                        let frame = Frame { unseparated_art: original.as_ref(), ..*f };
+                        let source = original.as_ref().map(crate::frame::SourceArt::new);
+                        let frame = Frame { unseparated_art: source.as_ref().map(|art| art as &dyn crate::frame::SourceNodes), ..*f };
                         self.draw_placed_art(ctx, &frame, &art, kept);
                     }
                 }

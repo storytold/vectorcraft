@@ -47,6 +47,9 @@ pub struct NodeExtras {
     /// outlines that effects make of the live type draw filled. The renderer sets it on the copy
     /// it draws; documents do not save it.
     pub converted_type: bool,
+    /// A filled text stroke on the temporary print copy. Inherited symbol effects still use
+    /// the stroke row after an Envelope maps this path. Documents do not save this flag.
+    pub outlined_text_stroke: bool,
     /// An image drawn without smoothing: each pixel of the picture takes the color of the image
     /// pixel nearest to it (an envelope's distorted image with Envelope Options › Anti-Alias off).
     pub pixelated: bool,
@@ -180,6 +183,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     graph_design_art: false,
     type_outlines: false,
     converted_type: false,
+    outlined_text_stroke: false,
     pixelated: false,
     shaper: None,
     graphic_style: None,
