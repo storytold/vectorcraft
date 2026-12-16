@@ -816,7 +816,13 @@ impl Session {
             }
             self.journal_in_undo_groups(Some(uid), &grouped, from);
         }
-        self.held_interaction = Some(crate::HeldInteraction { uid, interaction, shown, state, appearance_item, paint, journaled, refused: false });
+        let field_editing = if interaction.dialog && interaction.field_preview && interaction.preview.is_none() {
+            self.tool_options()["editing"].as_u64()
+        } else {
+            None
+        };
+        self.held_interaction =
+            Some(crate::HeldInteraction { uid, interaction, field_editing, shown, state, appearance_item, paint, journaled, refused: false });
         if previewed {
             self.sync_front_profiles();
         }
@@ -838,8 +844,12 @@ impl Session {
     /// and so does one with anchors or segments selected on a path the command changed in more
     /// than a move. A document the command left an interaction of its own on keeps that one.
     /// A dialog adopts the command's selection and paints and reruns its preview on its next pass.
+    /// The preview of a panel field that runs outside commands as a dialog does is applied again at once. The field's
+    /// interaction ends without a step when the command removes, hides or locks an object the preview names by `id` or
+    /// in `ids`, or changes the story's frame list or the plain text of any frame. Before a preview, the field checks
+    /// the story the Type tool is editing, or the stories of selected text if there is no active Type edit.
     pub(crate) fn put_back_interaction(&mut self) {
-        let Some(crate::HeldInteraction { uid, interaction: mut it, shown, state, appearance_item, paint, journaled, refused }) =
+        let Some(crate::HeldInteraction { uid, interaction: mut it, field_editing, shown, state, appearance_item, paint, journaled, refused }) =
             self.held_interaction.take()
         else {
             return;
@@ -941,10 +951,20 @@ impl Session {
             }
             return;
         }
-        // The drag's anchors and segments are numbered in the paths it began on. When the command
-        // changed one of those paths in more than a move, the numbers can name other points, and
-        // the drag ends without a step.
-        if renumbered(&it.selection, &it.doc, &st.doc) {
+        let field = it.dialog && it.field_preview;
+        let field_changed = field
+            && match (&it.preview, field_editing) {
+                (Some((_, params)), _) => field_target_changed(params, &it.doc, &st.doc),
+                (None, Some(id)) => field_target_changed(&serde_json::json!({"id": id}), &it.doc, &st.doc),
+                (None, None) => {
+                    let ids: Vec<_> =
+                        it.selection.objects.iter().filter(|&&id| matches!(it.doc.node(id).map(|n| &n.kind), Some(NodeKind::Text(_)))).collect();
+                    field_target_changed(&serde_json::json!({"ids": ids}), &it.doc, &st.doc)
+                }
+            };
+        // Path edits can change which points the drag's indices name, and text edits can change
+        // which characters a field's byte offsets name. An invalid target ends the interaction.
+        if renumbered(&it.selection, &it.doc, &st.doc) || field_changed {
             self.clear_deferred_overlay_cache();
             return;
         }
@@ -960,13 +980,16 @@ impl Session {
         // The drag acts on the objects it began with: a selection the command made (a paste, a
         // duplicate, Select All) does not change what the drag moves. A dialog's preview acts on
         // the selection the command left, and its dialog previews again on its next pass, from the
-        // values it shows then, so nothing is applied here.
+        // values it shows then, so nothing is applied here. A panel field ([`crate::Interaction::field_preview`])
+        // waits for another value before it previews on its own, so this code reapplies its last successful preview.
         if it.dialog {
             if st.selection != *it.selection {
                 it.selection = Arc::new(st.selection.clone());
             }
-            it.preview = None;
-            it.clear_preview_commands();
+            if !field {
+                it.preview = None;
+                it.clear_preview_commands();
+            }
         } else {
             it.selection = Arc::new(drag_selection(&it.selection, &st.doc));
         }
@@ -975,15 +998,15 @@ impl Session {
         let reselect = (active && st.selection != *it.selection)
             .then(|| selection_steps(&it.selection, &st.selection, &st.doc, st.active_layer, &st.highlighted_rows()));
         // The objects the drag's preview names leave out those the command removed, hid or locked.
-        // A preview left naming none has nothing to apply, and the drag records no step.
         if it.preview.as_mut().is_some_and(|(_, p)| !drag_targets(p, &began, &st.doc)) {
             it.preview = None;
             it.clear_preview_commands();
         }
         it.copies = None;
         it.move_box = std::sync::OnceLock::new();
-        // With Real-time Drawing off the preview waits for the commit, as it did before the command.
-        let again = it.preview.clone().filter(|_| previewed && active);
+        // With Real-time Drawing off a queued preview waits for the commit, as it did before the command. A field's
+        // preview is applied again even when it left the document unchanged, since the command can change what it sets.
+        let again = it.preview.clone().filter(|_| active && (previewed || (field && !it.preview_queued)));
         // Without a preview to apply, the drag's own selection is on show, as a preview would leave
         // it before it acts.
         if again.is_none() && st.selection != *it.selection {
@@ -1000,14 +1023,25 @@ impl Session {
         }
         self.clear_deferred_overlay_cache();
         if let Some((cmd, p)) = again {
-            match self.preview(&cmd, &p) {
-                Ok(v) => {
-                    if let Some(w) = v.get("warning").and_then(Value::as_str) {
-                        self.note_settled_warning(w);
-                    }
-                }
-                Err(e) => self.note_settled_warning(&e.to_string()),
+            let count = self.preview_count;
+            self.preview_again(&cmd, &p);
+            // The field's gesture still holds the interaction's latest preview.
+            if field {
+                self.preview_count = count;
             }
+        }
+    }
+
+    /// Runs the preview `cmd` again on the document a command from outside the interaction left, and keeps its warning
+    /// or error for that command's result.
+    fn preview_again(&mut self, cmd: &str, p: &Value) {
+        match self.preview(cmd, p) {
+            Ok(v) => {
+                if let Some(w) = v.get("warning").and_then(Value::as_str) {
+                    self.note_settled_warning(w);
+                }
+            }
+            Err(e) => self.note_settled_warning(&e.to_string()),
         }
     }
 
@@ -1101,13 +1135,15 @@ impl Session {
             copies: None,
             move_box: std::sync::OnceLock::new(),
             keep_on_switch: false,
+            field_preview: false,
             gradient_marks,
             shown_stop: None,
         });
         Ok(())
     }
 
-    /// Counts each preview run or queued and each tool drag that begins or joins an interaction.
+    /// Counts each preview run or queued and each tool drag that begins or joins an interaction. A panel field's preview
+    /// applied again after a command from outside it ([`Session::put_back_interaction`]) does not count.
     pub fn preview_count(&self) -> u64 {
         self.preview_count
     }
@@ -1125,8 +1161,8 @@ impl Session {
         let before_item = self.active_appearance_item.clone();
         // While the active tool paints with the chosen fill or stroke (the Live Paint Bucket, the
         // Shape Builder), paint previews of that kind change only the colors it paints with, so each
-        // preview starts from the colors the interaction began with; so does a preview with
-        // `defaultsOnly: true`, and one after it.
+        // preview starts from the colors the interaction began with. The same applies to an
+        // explicit default-only preview and to previews that follow it.
         let tool_paints = self.tool_paints(false) || self.tool_paints(true);
         let new_art_basic = self.prefs.new_art_basic;
         let discarded_swatches = self.active().and_then(|st| st.interaction.as_ref().map(|it| (st.uid, it.delivered_swatch_edits.clone())));
@@ -1147,13 +1183,13 @@ impl Session {
             let isolation_changes = it.isolation_changes;
             // A batch, or a preview that changed the new-art paints (a pattern rename), started from
             // the paints the interaction began with.
-            it.used_defaults_only |= cmd::asks_defaults_only(params);
+            it.used_defaults_only |= cmd::asks_defaults_only(cmd, params);
             it.preserve_paint_on_cancel |= cmd == "addon.document.floodFillArtboards";
             it.tool_paints |= tool_paints;
             let restore_paint = it.tool_paints
                 || cmd == "command.batch"
                 || it.used_defaults_only
-                || it.preview.iter().chain(&it.preview_commands).any(|(id, p)| id == "command.batch" || cmd::asks_defaults_only(p))
+                || it.preview.iter().chain(&it.preview_commands).any(|(id, p)| id == "command.batch" || cmd::asks_defaults_only(id, p))
                 || it.color_mode_paints.is_some()
                 || (!new_art_basic
                     && it.selection.is_empty()
@@ -1347,6 +1383,7 @@ impl Session {
         self.clear_deferred_overlay_cache();
         self.decoded_images.empty();
         self.put_back_interaction();
+        let field_preview = self.field_preview_open();
         if let Some(paint) = self.active().and_then(|st| st.interaction.as_ref()).and_then(|it| it.preview_paint.clone()) {
             self.paint = paint;
         }
@@ -1479,6 +1516,8 @@ impl Session {
         }
         if self.tool.id() == vectorcraft_tools::curvature_circle::ID {
             self.after_command(deselected.then_some("select.none"));
+        } else if changed && field_preview {
+            self.after_command(None);
         }
         Ok(())
     }
@@ -1508,7 +1547,7 @@ impl Session {
         self.pending_paint = None;
         // A color previewed while the active tool painted with the chosen fill or stroke is the
         // tool's color, which the cancel puts back as well, also after another tool was chosen, as
-        // it does a color previewed with `defaultsOnly: true`.
+        // it does a color previewed with an explicit request to change only defaults.
         let tool_paints = self.tool_paints(false) || self.tool_paints(true);
         let used_defaults_only = self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.used_defaults_only);
         let preserve_paint = self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.preserve_paint_on_cancel);
@@ -1533,7 +1572,7 @@ impl Session {
         cmd::compositefonts::sync(self);
         // With New Art Has Basic Appearance off, new art takes the appearance of the selection as
         // the document has it again, not as a preview left it. An interaction that changed only the
-        // defaults (`defaultsOnly: true`) leaves the defaults it began with.
+        // defaults by explicit request leaves the defaults it began with.
         if !used_defaults_only && !preserve_paint {
             self.inherit_new_art();
         }
@@ -1649,6 +1688,27 @@ fn drag_targets(params: &mut Value, began: &Document, doc: &Document) -> bool {
     let (was, now) = (began.editable(), doc.editable());
     ids.retain(|v| v.as_u64().map(vectorcraft_doc::NodeId).is_none_or(|id| doc.node(id).is_some() && (now(id) || !was(id))));
     !ids.is_empty()
+}
+
+/// Whether an object a field preview names by `id` or in `ids` is missing, loses editability, or belongs to a text story
+/// with a different frame list or different plain text in any frame.
+fn field_target_changed(params: &Value, began: &Document, doc: &Document) -> bool {
+    let plain_text = |d: &Document, id| match d.node(id).map(|n| &n.kind) {
+        Some(NodeKind::Text(t)) => Some(t.plain_text()),
+        _ => None,
+    };
+    let ids = params.get("ids").and_then(Value::as_array).into_iter().flatten();
+    let (was, now) = (began.editable(), doc.editable());
+    params.get("id").into_iter().chain(ids).filter_map(Value::as_u64).map(NodeId).any(|id| {
+        if doc.node(id).is_none() || (!now(id) && was(id)) {
+            return true;
+        }
+        if !matches!(began.node(id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
+            return false;
+        }
+        let frames = began.story_of(id);
+        frames != doc.story_of(id) || frames.into_iter().any(|frame| plain_text(began, frame) != plain_text(doc, frame))
+    })
 }
 
 /// Whether a path with anchors or segments in `selection` is other in `doc` than in `began`, the

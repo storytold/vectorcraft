@@ -2838,9 +2838,7 @@ fn replaying_a_type_path_restoration_with_new_art_keeps_the_selection_if_the_fra
     let mut s = session();
     let other = id_of(&s.execute("shape.rectangle", &json!({"x": 300, "y": 300, "width": 20, "height": 20})).unwrap());
     s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
-    let frame = id_of(
-        &s.execute("text.create", &json!({"x": 20, "y": 20, "area": {"width": 160, "height": 120}, "text": "Hi"})).unwrap(),
-    );
+    let frame = id_of(&s.execute("text.create", &json!({"x": 20, "y": 20, "area": {"width": 160, "height": 120}, "text": "Hi"})).unwrap());
     s.execute("select.typePath", &json!({"ids": [frame.0]})).unwrap();
     let st = s.doc().unwrap();
     let uid = st.uid;

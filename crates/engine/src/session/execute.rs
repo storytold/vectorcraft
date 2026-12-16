@@ -404,7 +404,7 @@ impl Session {
                 }
                 // Cancellation must preserve the baseline defaults even when the restored selection
                 // would otherwise replace them through appearance inheritance.
-                it.used_defaults_only |= ran_defaults_only || cmd::asks_defaults_only(&p);
+                it.used_defaults_only |= ran_defaults_only || cmd::asks_defaults_only(id, &p);
                 it.preview_selection_changed |= selection_changed;
                 it.preview_defaults_only = defaults_changed || ((basic || ran_defaults_only) && it.preview_defaults_only);
                 it.preview_commands.push((id.to_string(), p));
