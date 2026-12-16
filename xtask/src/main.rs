@@ -64,8 +64,8 @@ commands:
                   crates has a library whose doctests Cargo can run
   ci after-archive
                   ci doctests, then the tests built without the bundled fonts
-                  (no-bundled-fonts-tests) and the text library and CLI tests for the font folder
-                  (font-folder-tests), for the gate's build job
+                  (no-bundled-fonts-tests) and the text library, CLI and PDF tests for the font
+                  folder (font-folder-tests), for the gate's build job
   ci checks       the ci steps other than the tests, the doctests, the i18n report,
                   no-bundled-fonts-tests and font-folder-tests
   shards          list the crates each shard tests; fails when a member is in no shard or in two,
@@ -741,8 +741,8 @@ fn after_archive_steps() -> Vec<Step> {
 /// `no-bundled-fonts-tests` builds vectorcraft-text a second time without its default features and
 /// runs the one test that only fonts code can fail (`without_bundled_fonts`); the lint leg's
 /// `no-bundled-fonts` step already compiles and lints that crate and vectorcraft-ui-egui without
-/// the fonts on every run. `font-folder-tests` runs vectorcraft-text's library tests and the CLI's
-/// missing-folder test in builds that use a font folder. So a pull request whose test selection is
+/// the fonts on every run. `font-folder-tests` runs vectorcraft-text's library tests, the CLI's
+/// missing-folder test and the PDF craft-fonts test in builds that use a font folder. So a pull request whose test selection is
 /// `some` (GATE_TESTS) and whose changes touch no fonts code skips them. Every doubt runs them:
 /// pushes to main, the nightly run and `full-ci` (no selection), a selection of every test, a change
 /// list git cannot give, or any change that [`touches_fonts`].
@@ -861,11 +861,15 @@ fn run_steps(steps: &[Step]) -> Result<(), String> {
 }
 
 /// The `font-folder-tests` commands run without `VECTORCRAFT_EMBED_FONTS`. The text library tests
-/// read the build's font folder, and the CLI test checks the missing-folder warning in JSON and on
-/// stderr. The archives' tests compile the fonts in ([`archive_cargo`]).
-fn font_folder_tests_commands() -> [(Command, String); 2] {
-    let tests: [&[&str]; 2] =
-        [&["test", "-p", "vectorcraft-text", "--lib"], &["test", "-p", "vectorcraft-cli", "--test", "it", "cli::a_missing_font_folder_is_reported"]];
+/// read the build's font folder, the CLI test checks the missing-folder warning in JSON and on
+/// stderr, and the PDF test writes type in the folder's craft-fonts faces. The archives' tests
+/// compile the fonts in ([`archive_cargo`]).
+fn font_folder_tests_commands() -> [(Command, String); 3] {
+    let tests: [&[&str]; 3] = [
+        &["test", "-p", "vectorcraft-text", "--lib"],
+        &["test", "-p", "vectorcraft-cli", "--test", "it", "cli::a_missing_font_folder_is_reported"],
+        &["test", "-p", "vectorcraft-pdf", "--lib", "tests::realtext::japanese_and_arabic_type_is_written_in_the_craft_fonts_faces"],
+    ];
     tests.map(|args| {
         let mut c = cargo();
         c.args(args).env_remove(font_folder::EMBED_VAR);
@@ -1284,12 +1288,17 @@ mod tests {
     }
 
     #[test]
-    fn the_font_folder_tests_run_the_text_library_and_cli_tests_without_the_embed_setting() {
-        let [(text, _), (cli, _)] = font_folder_tests_commands();
+    fn the_font_folder_tests_run_the_text_library_cli_and_pdf_tests_without_the_embed_setting() {
+        let [(text, _), (cli, _), (pdf, _)] = font_folder_tests_commands();
         assert_eq!(text.get_args().collect::<Vec<_>>(), ["test", "-p", "vectorcraft-text", "--lib"]);
         let cli_args = cli.get_args().collect::<Vec<_>>();
         assert_eq!(cli_args, ["test", "-p", "vectorcraft-cli", "--test", "it", "cli::a_missing_font_folder_is_reported"]);
-        for command in [&text, &cli] {
+        let pdf_args = pdf.get_args().collect::<Vec<_>>();
+        assert_eq!(
+            pdf_args,
+            ["test", "-p", "vectorcraft-pdf", "--lib", "tests::realtext::japanese_and_arabic_type_is_written_in_the_craft_fonts_faces"]
+        );
+        for command in [&text, &cli, &pdf] {
             assert!(command.get_envs().any(|(key, value)| key == font_folder::EMBED_VAR && value.is_none()));
         }
     }
