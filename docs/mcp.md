@@ -12099,7 +12099,70 @@ has one unturned column or row. The copies then stay on the pixel grid and the o
 their places against each other. The grid is one undo step, at most 10,000 cells, and the copies are selected. A grid
 whose new copies (every cell but the first) would hold more than 250,000 objects in all is refused; the count includes
 the art of opacity masks and the group made for a selection of several objects.
-A single cell that neither moves nor groups the artwork and leaves the selection unchanged adds no undo step.
+For a single cell, the command adds no undo step if the artwork and selection stay the same and the command
+adds no bridges or cut layer output. `cutLayer` requires `cutId`.
+
+To leave uncut bridges, pass `bridges` with `width` measured in points along the original path and either `count`
+(1–512) or `spacing` (the maximum center-to-center distance along the path in points). The default
+`placement: "even"` spaces bridges evenly around the contour. `placement: "extremes"` starts with up to four
+positions at the top, bottom, left, and right, then divides the intervals as needed. When equal subdivision leaves
+a gap that is too narrow on the cutter's axes, fails a stroke clearance check, leaves a cut without verified paint,
+or exceeds the anchor limit, the command can retry by bisecting the longest intervals while keeping the extreme
+positions. The opened cuts may hold at most 1,000,000 anchors across all cells, including the first cell and cuts on
+a separate layer. The measurement includes every nonzero segment of the contour. At document size, each gap's
+endpoints must differ by more than one HP-GL step (0.025 mm, about 0.071 pt) on at least one axis. Each cut between
+bridges must also span more than one HP-GL step on at least one axis. The check allows for measurement rounding.
+A diagonal or curved gap can need a larger width. Recheck the gaps if the cutter layout scales or rotates the
+artwork, applies overcut, or uses a coarser coordinate grid.
+Specify a single closed cut path with `cutId`, or select it on its own. The command opens the path and removes its
+fills. Without `cutStroke`, if neither the cut nor its final containers supply a stroke that paints in export, the
+command uses the topmost drawn fill's paint for a new stroke, or black if none is usable. It skips plain strokes with
+no painted reach, fully transparent gradients, missing patterns, and tiles without visible export paint. This includes
+tiles painted only by plain strokes whose width rounds to zero. When only gradients with transparent stops can paint
+the cut, the command requires verified paint on every retained cut. With `cutStroke`, the command adds a 1 pt stroke
+in that color when the stroke it would recolor supplies no SVG paint because of its row opacity or width. The gray
+canvas placeholder for a missing pattern still counts in gap coverage. A gradient used for the new stroke must
+already have a fixed placement. Drawn strokes must be centered and undashed, with constant width. Brushes can draw
+their own artwork and are refused. The command rejects caps that touch each other or the neighboring stroke across
+a gap, as well as stroke bodies and caps that paint a gap's center.
+The cut must start outside clipped, masked, and live containers, including Live Paint groups, and outside
+containers with active geometry-changing effects. After grouping or on the destination cut layer, the cut's final
+containers must have no visible fill that paints. The cut and its final containers must have no visible live effects
+on the object or on any paint row that can draw effects and survives opening the cut.
+For placed linear and radial gradients with Classic interpolation that stay aligned with the cut,
+the center check can account for transparent stops. The command checks stroke geometry for gradients that
+may be rasterized because raster sampling can paint across a transparent point. When vector gradients with
+transparent stops supply the only candidate paint, the command samples points along each retained contour.
+SVG export writes opacity with three decimals, stop offsets with four, and coordinates and stroke widths with three
+by default. A stroke row whose opacity or width rounds to zero supplies no cut paint, and neither does a gradient
+whose rounded stops leave no range of offsets painted. A stroke with a width profile, a gradient across it, or a
+rasterized gradient needs a painted width above 0.0015 pt, because SVG writes its outline. A gradient across the
+stroke with transparent exported stops also has to paint farther than 0.0015 pt from the stroke's edges. A radial
+gradient that SVG writes as a vector does not count as cut paint when its aspect is below 0.002.
+Gradients that run along the stroke are refused. A gap center counts as clear only when the gradient is clear there
+both in the document and wherever the rounded SVG values can move it. The gap checks allow 0.0011 pt of rounding for
+each stroke edge, so stroke ends that face each other need more than 0.0022 pt between them, and more when short
+segments can round away and turn a cap. A straight horizontal or vertical run that survives rounding keeps the cap
+pointing along that run. The checks widen the stroke at mitered or beveled corners between short segments, where
+rounding moves the tip farther. When consecutive segments can round to a single point, the checks allow for
+movement of that point and bound where a miter can reach using the rounded directions of both surviving segments.
+This bound uses the stroke radius and possible miter tips directly,
+with clearance for movement of the shared point. Joins at the midpoint of a single retained span are checked
+against both neighboring caps, allowing for rounding on both edges and changes in the direction of SVG centerlines.
+The check preserves the direction of very short straight segments and includes asymmetric round reversals.
+For profiled strokes, the checks also cover the shallow miters the outline can use at bevel or round corners.
+Straight horizontal or vertical runs are checked as one segment when looking for collapsed joins.
+A bridge layout that leaves a cut within 0.001 pt on both axes is refused. An SVG export with fewer than
+three `decimals` can still close a narrow gap. The command refuses a cut that is hidden or fully
+transparent, or whose final containers are, after grouping or on the cut layer.
+If the only strokes use painted patterns, freeform gradients, or rasterized gradients whose alpha may round
+to zero, the command adds a fallback stroke. If the topmost drawn fill chosen for that stroke is a painted pattern,
+a freeform gradient, or a rasterized gradient whose alpha may round to zero, the command is refused because it
+cannot verify coverage of the new stroke. Use a solid `cutStroke` on a cut layer when the existing paint cannot
+establish coverage.
+Stroke coverage that is too complex to check is refused. The command does not check whether other artwork covers the
+cut or knocks it out of a knockout group. The gap checks cover each cut on its own. When neighboring
+contours touch or overlap, a neighbor's cut can cross a bridge, so leave a gap between them. Global Edit must be off.
 
 ```json
 {"name":"run_command","arguments":{"command":"object.stepAndRepeat","params":{"fill":true,"gap":3,"margin":9,"rotate":"columns"}}}
