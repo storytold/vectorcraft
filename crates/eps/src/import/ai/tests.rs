@@ -3513,22 +3513,39 @@ fn separation_images_are_colorized_with_their_ink() {
 
 /// Saved files write 2 after bin-ascii for most images in an ink: their samples are the gray the
 /// ink shows, 0 at 100 % (the PDF part's Separation image of the same art holds 255 minus each
-/// sample), so they open as they are, not inverted. Any number other than 3 reads that way.
+/// sample), so they open as they are, not inverted.
 #[test]
-fn separation_image_samples_are_gray_levels_unless_marked_as_tints() {
+fn separation_image_samples_marked_2_are_gray_levels() {
     let ink = "1 [0.835 0 0.078 /DeviceRGB (Red Ink) /Separation]";
-    for flag in [2, 0] {
+    let r = read(&ink_image(ink, 8, 1, 2, 3, &[0, 128, 255, 255, 255, 0])).unwrap();
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let a = art(&r.doc);
+    assert!(
+        matches!(a[0].extras().colorize.as_deref(), Some(Paint::Solid { swatch: Some(s), .. }) if s == "Red Ink"),
+        "{:?}",
+        a[0].extras().colorize
+    );
+    assert!(a[0].extras().mask.is_some(), "the alpha channel as an opacity mask");
+    let img = pixels(&r.doc).0;
+    assert_eq!((0..3).map(|x| img.get_pixel(x, 0).0[0]).collect::<Vec<_>>(), [0, 128, 255], "100 % ink, half, none");
+}
+
+/// Only 2 reads as gray levels: 0, and a number no file seen so far writes, keep the reading from
+/// before 2 was told apart, samples as the ink's tints (255 at 100 %), inverted as 3's are.
+#[test]
+fn separation_image_samples_marked_0_or_unknown_are_still_tints() {
+    let ink = "1 [0.835 0 0.078 /DeviceRGB (Red Ink) /Separation]";
+    for flag in [0, 7] {
         let r = read(&ink_image(ink, 8, 1, flag, 3, &[0, 128, 255, 255, 255, 0])).unwrap();
         assert!(r.warnings.is_empty(), "{:?}", r.warnings);
         let a = art(&r.doc);
         assert!(
             matches!(a[0].extras().colorize.as_deref(), Some(Paint::Solid { swatch: Some(s), .. }) if s == "Red Ink"),
-            "{:?}",
+            "flag {flag}: {:?}",
             a[0].extras().colorize
         );
-        assert!(a[0].extras().mask.is_some(), "the alpha channel as an opacity mask");
         let img = pixels(&r.doc).0;
-        assert_eq!((0..3).map(|x| img.get_pixel(x, 0).0[0]).collect::<Vec<_>>(), [0, 128, 255], "flag {flag}: 100 % ink, half, none");
+        assert_eq!((0..3).map(|x| img.get_pixel(x, 0).0[0]).collect::<Vec<_>>(), [255, 127, 0], "flag {flag}: no ink, half, 100 % ink");
     }
 }
 
@@ -3544,8 +3561,7 @@ fn separation_images_of_process_plates_and_registration() {
     assert_eq!(swatch.as_deref(), Some(vectorcraft_color::swatch::REGISTRATION));
 }
 
-/// The version 7 form, with samples in hex comment lines after `XI`, keeps the image's ink, and
-/// reads its samples as the other form does: here gray levels (0 after bin-ascii).
+/// The version 7 form, with samples in hex comment lines after `XI`, keeps the image's ink.
 #[test]
 fn a_separation_image_with_hex_comment_lines_keeps_its_ink() {
     let s = "%AI5_BeginLayer\n1 1 1 1 0 0 1 0 79 128 255 0 50 0 Lb\n(L) Ln\n%AI5_File:\n%AI5_BeginRaster\n() 1 XG\n\
@@ -3562,7 +3578,7 @@ fn a_separation_image_with_hex_comment_lines_keeps_its_ink() {
         a[0].extras().colorize
     );
     let img = pixels(&r.doc).0;
-    assert_eq!((0..3).map(|x| img.get_pixel(x, 0).0[0]).collect::<Vec<_>>(), [0, 128, 255]);
+    assert_eq!((0..3).map(|x| img.get_pixel(x, 0).0[0]).collect::<Vec<_>>(), [255, 127, 0]);
 }
 
 /// A Separation image reduced to fit the limits keeps its ink, and its alpha channel becomes its
@@ -3600,10 +3616,10 @@ fn images_and_their_masks_are_stored_with_fast_compression() {
     let rgb = image("[ 10 0 0 10 50 90 ]", (2, 1), ("DeviceRGB", 3, 1), &[255, 0, 0, 0, 255, 0, 255, 128], 10);
     assert_eq!(pngs(&read(&rgb).unwrap().doc), [true], "the RGB image");
     let black = "1 [0 0 0 1 /DeviceCMYK (Black Ink) /Separation]";
-    let ink = ink_image(black, 8, 1, 2, &[0, 255, 255, 64]);
+    let ink = ink_image(black, 8, 1, 2, 2, &[0, 255, 255, 64]);
     assert_eq!(pngs(&read(&ink).unwrap().doc), [true, true], "the Separation image and its mask");
     let samples = [255u8; 16].iter().chain([0u8; 16].iter()).copied().collect::<Vec<_>>();
-    let ink = ink_image(black, 8, 1, 16, &samples);
+    let ink = ink_image(black, 8, 1, 2, 16, &samples);
     let r = super::with_image_limits(4, 1 << 31, 512 << 20, || read(&ink).unwrap());
     assert!(r.warnings.iter().any(|w| w.contains("was reduced")), "{:?}", r.warnings);
     assert_eq!(pngs(&r.doc), [true, true], "the reduced Separation image and its mask");

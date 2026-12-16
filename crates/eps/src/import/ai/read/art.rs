@@ -626,12 +626,12 @@ impl<'a> Reader<'a> {
         // read. In the files seen so far it is 2 or 3 after `XC`. With 2 a sample is the gray the ink
         // shows, 0 at 100 % (the PDF part's Separation image of the same art holds 255 minus each
         // sample), so it's kept as it is. With 3 it is the ink's tint, 255 (or a set bit) at 100 %
-        // (the PDF part's image holds the same bytes), so it's inverted. Any other number reads as
-        // gray, as a one-channel image does.
+        // (the PDF part's image holds the same bytes), so it's inverted. Any other number, or none,
+        // is read as tints too, as before 2 was told apart: no file seen so far shows how it reads.
         let ink = if channels == 1 && !image_mask { self.raster.as_mut().and_then(|r| r.ink.take()) } else { None };
-        let tints = rest.first() == Some(&3.0);
+        let gray_levels = rest.first() == Some(&2.0);
         let inverted;
-        let samples = if ink.is_some() && tints {
+        let samples = if ink.is_some() && !gray_levels {
             inverted = samples.iter().map(|b| !b).collect::<Vec<u8>>();
             inverted.as_slice()
         } else {
